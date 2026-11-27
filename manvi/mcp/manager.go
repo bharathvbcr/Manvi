@@ -922,6 +922,12 @@ func (m *Manager) RegisterPlugin(p *PluginManifest) error {
 	if p.ManifestPath != "" {
 		origin, source = OriginWorkspace, p.ManifestPath
 	}
+	if p.describesOnly() {
+		// An Agent Plugins plugin.json: it runs nothing by design, and its
+		// servers arrive through the plugin's mcp.json. Reporting it would put
+		// a healthy plugin in Skipped beside the declarations that did fail.
+		return nil
+	}
 	cfg, err := p.ToServerConfig()
 	if err != nil {
 		// The manifest parsed, so DiscoverPlugins had no reason to skip it, but
