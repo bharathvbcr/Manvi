@@ -94,7 +94,10 @@ func (a *App) click(t ActionClick) []Effect {
 			return nil
 		}
 		if o.Sel() == idx {
-			// Second click on the highlighted row accepts it.
+			// Second click on the highlighted row accepts it. A click is a
+			// choice even on the row the filter highlighted, so it is recorded
+			// as one: the slash dropdown runs only a row the operator chose.
+			o.MoveTo(idx)
 			return a.accept()
 		}
 		o.MoveTo(idx)

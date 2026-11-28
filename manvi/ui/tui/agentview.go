@@ -104,7 +104,10 @@ func (v *AgentView) Apply(ev ui.Event) {
 	}
 
 	switch ev.Kind {
-	case ui.KindSessionStart:
+	case ui.KindSessionStart, ui.KindNotice:
+		// A notice carries a model only when the provider moved under a running
+		// session (/use, /flags set llm.*): the banner is never sent again, so
+		// without this the chip went on naming the model switched away from.
 		if ev.Model != "" {
 			v.Status.Model = ev.Model
 		}
@@ -616,7 +619,10 @@ func (v *AgentView) drawPrompt(b *render.Buffer, r render.Rect, th Theme, tick i
 
 	var subtitle render.Line
 	if v.err != "" {
-		subtitle = render.Styled(" "+render.TruncateWidth(v.err, r.W-8, "…")+" ",
+		// One row: an error of several lines keeps them apart with a separator
+		// rather than running "exit status 1" into the next line's first word.
+		oneRow := strings.Join(strings.FieldsFunc(v.err, func(r rune) bool { return r == '\n' || r == '\r' }), " · ")
+		subtitle = render.Styled(" "+render.TruncateWidth(oneRow, r.W-8, "…")+" ",
 			render.Style{Fg: th.Danger, Bg: th.Bg})
 	} else if chars := len(v.Prompt.Value()); chars >= draftCountFrom {
 		// A count for a draft long enough to wonder about, not for every word.

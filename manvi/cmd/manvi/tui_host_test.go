@@ -49,6 +49,9 @@ func sameKinds(got, want []ui.Kind) bool {
 // into the transcript and never returned: a failed command is not a reason to
 // end the session.
 func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
+	// A failure is answered with a failed result before the error: the start
+	// row is paired with its result, and one left unanswered read "Running
+	// /nope" for the rest of the session.
 	cases := []struct {
 		name, cmd, args string
 		busy            []string
@@ -58,11 +61,11 @@ func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
 	}{
 		{
 			name: "unreadable arguments", cmd: "flags", args: `set llm.local.stop "unterminated`,
-			want: []ui.Kind{ui.KindToolStart, ui.KindError}, text: "unterminated",
+			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult, ui.KindError}, text: "unterminated",
 		},
 		{
 			name: "unknown command", cmd: "nope",
-			want: []ui.Kind{ui.KindToolStart, ui.KindError}, text: `unknown command "nope"`,
+			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult, ui.KindError}, text: `unknown command "nope"`,
 		},
 		{
 			name: "a command handled by the face", cmd: "quit",
@@ -74,7 +77,7 @@ func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
 		},
 		{
 			name: "pull while another session is busy", cmd: "pull", busy: []string{"S2"},
-			want: []ui.Kind{ui.KindToolStart, ui.KindError}, text: "/pull needs every session idle; active sessions: S2",
+			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult, ui.KindError}, text: "/pull needs every session idle; active sessions: S2",
 		},
 	}
 	for _, c := range cases {

@@ -241,6 +241,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 		e.Body.WriteString(ev.Text)
 	}
 	e.Foldable = foldable(ev)
+	e.operator = ev.Kind == ui.KindToolStart && strings.HasPrefix(ev.Tool, "/")
 	switch ev.Kind {
 	case ui.KindReasoning:
 		// Shown as it arrives, and collapsed by settle once it has stopped.
@@ -270,6 +271,12 @@ func (s *Scrollback) Append(ev ui.Event) {
 		if at >= 0 && s.answers(at, ev) {
 			call := s.entries[at]
 			call.result = e
+			if call.operator {
+				// The output of a command the operator typed is the answer they are
+				// waiting for; folded it read "Ran /doctor · 33 lines" until they
+				// found the fold key. It stays Foldable so e/R/E still work.
+				e.operator, e.Folded = true, false
+			}
 			if at == n-1 {
 				e.call, call.absorbed = call, true
 				call.Invalidate()
@@ -485,7 +492,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 		// to the start of that contiguous work run.
 		if s.StackWork && slot.valid > 0 {
 			back := slot.valid
-			for back > 0 && isWorkEntry(s.entries[back-1].Event.Kind) {
+			for back > 0 && workEntry(s.entries[back-1]) {
 				back--
 			}
 			if back < slot.valid {
@@ -512,9 +519,9 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 			above--
 		}
 		for i := slot.valid; i < len(s.entries); i++ {
-			if s.StackWork && isWorkEntry(s.entries[i].Event.Kind) {
+			if s.StackWork && workEntry(s.entries[i]) {
 				end := i + 1
-				for end < len(s.entries) && isWorkEntry(s.entries[end].Event.Kind) {
+				for end < len(s.entries) && workEntry(s.entries[end]) {
 					end++
 				}
 				cap := buildWorkCapsule(s.entries, i, end)
@@ -737,15 +744,15 @@ func isEntryPinned(e *Entry) bool {
 // encloses idx when StackWork is active and the run has at least 2 visible
 // entries.
 func (s *Scrollback) capsuleRange(idx int) (start, end int, ok bool) {
-	if !s.StackWork || idx < 0 || idx >= len(s.entries) || !isWorkEntry(s.entries[idx].Event.Kind) {
+	if !s.StackWork || idx < 0 || idx >= len(s.entries) || !workEntry(s.entries[idx]) {
 		return -1, -1, false
 	}
 	start = idx
-	for start > 0 && isWorkEntry(s.entries[start-1].Event.Kind) {
+	for start > 0 && workEntry(s.entries[start-1]) {
 		start--
 	}
 	end = idx + 1
-	for end < len(s.entries) && isWorkEntry(s.entries[end].Event.Kind) {
+	for end < len(s.entries) && workEntry(s.entries[end]) {
 		end++
 	}
 	visible := 0

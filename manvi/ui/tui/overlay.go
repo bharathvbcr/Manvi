@@ -72,6 +72,11 @@ type Overlay struct {
 	listTop  int
 	// Searchable gives the overlay its own query editor.
 	Searchable bool
+	// navigated records that the operator moved the highlight themselves —
+	// arrow keys, page keys or the pointer — since the filter last changed.
+	// The inline command completer reads it: a highlight the operator chose is
+	// a choice, one that is merely the first filtered row is not.
+	navigated bool
 }
 
 // NewOverlay builds a list overlay.
@@ -116,6 +121,9 @@ func (o *Overlay) refilter() {
 	if o.query != nil {
 		q = strings.ToLower(o.query.Value())
 	}
+	// A new filter reorders the rows, so a highlight the operator chose under
+	// the old one no longer names what they were looking at.
+	o.navigated = false
 	if q == "" {
 		o.filtered = o.items
 		o.clampSel()
@@ -169,6 +177,7 @@ func (o *Overlay) Move(delta int) {
 		return
 	}
 	o.sel = (o.sel + delta + len(o.filtered)) % len(o.filtered)
+	o.navigated = true
 }
 
 // MovePage moves the highlight by a window of rows, for pgup/pgdn in a long
@@ -190,6 +199,56 @@ func (o *Overlay) MoveTo(i int) {
 		return
 	}
 	o.sel = i
+	o.navigated = true
+}
+
+// EnterChoice is the row Enter accepts in the inline slash-command dropdown, or
+// false when the typed text does not name one.
+//
+// The filter also matches a command's usage and summary, so "/use" lists /pull
+// (whose summary says it "refuses a dirty tree") first, and taking the first
+// row on Enter ran a mutating command the operator never named. Enter now takes
+// the highlighted row only when the operator moved to it, or the row whose name
+// is exactly what they typed, or the one command whose name starts with it
+// (an ambiguous start such as "/pu" names none). An exact name wins over a longer one that
+// sorts ahead of it, so "/tool" is not "/tools". Tab does not come here: it
+// only completes text.
+func (o *Overlay) EnterChoice() (Item, bool) {
+	item, ok := o.Selected()
+	if !ok {
+		return Item{}, false
+	}
+	if o.navigated {
+		return item, true
+	}
+	q := strings.ToLower(o.Trigger.Query)
+	if q == "" {
+		// A bare "/" names nothing, and every row's name starts with "".
+		return Item{}, false
+	}
+	for _, it := range o.filtered {
+		if strings.ToLower(it.Value) == q {
+			return it, true
+		}
+	}
+	// A prefix names a command only when one name starts with it: /pu could
+	// be /pull or /push, and taking whichever is highlighted guesses.
+	if m := o.PrefixMatches(); len(m) == 1 {
+		return m[0], true
+	}
+	return Item{}, false
+}
+
+// PrefixMatches are the listed rows whose name starts with the typed text.
+func (o *Overlay) PrefixMatches() []Item {
+	q := strings.ToLower(o.Trigger.Query)
+	var m []Item
+	for _, it := range o.filtered {
+		if strings.HasPrefix(strings.ToLower(it.Value), q) {
+			m = append(m, it)
+		}
+	}
+	return m
 }
 
 // Sel is the highlighted row's index.

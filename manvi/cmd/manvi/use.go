@@ -101,6 +101,20 @@ const maxLocalModelLen = 256
 // runUse is `manvi use`. reg is the registry main already loaded, rebuild loads
 // it again after a write so the status printed is what the next run will see.
 func runUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*flags.Registry, error)) error {
+	_, err := applyUse(out, reg, args, rebuild)
+	return err
+}
+
+// applyUse is runUse that also returns the keys it wrote, none for a status or
+// a help request. A host that keeps a registry alive (the face) needs them to
+// carry the choice into that registry; the CLI exits and has no use for them.
+func applyUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*flags.Registry, error)) ([]configPair, error) {
+	if helpRequested(args) {
+		// Anywhere: the flag set stops at the mode, so 'use --model X cloud
+		// --help' was refused as an unexpected argument rather than answered.
+		_, err := fmt.Fprintln(out, useUsage)
+		return nil, err
+	}
 	fs := flag.NewFlagSet("use", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "print the status as JSON")
@@ -113,11 +127,16 @@ func runUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*
 		mode, rest = rest[0], rest[1:]
 	}
 	if err := fs.Parse(rest); err != nil {
-		return fmt.Errorf("manvi use: %w\n\n%s", err, useUsage)
+		if errors.Is(err, flag.ErrHelp) {
+			// Asked for, so it is the answer and not a failure.
+			_, werr := fmt.Fprintln(out, useUsage)
+			return nil, werr
+		}
+		return nil, fmt.Errorf("manvi use: %w\n\n%s", err, useUsage)
 	}
 	if fs.NArg() > 0 {
 		if mode != "" || fs.NArg() > 1 {
-			return fmt.Errorf("manvi use: unexpected %q\n\n%s", strings.Join(fs.Args(), " "), useUsage)
+			return nil, fmt.Errorf("manvi use: unexpected %q\n\n%s", strings.Join(fs.Args(), " "), useUsage)
 		}
 		mode = fs.Arg(0)
 	}
@@ -125,46 +144,52 @@ func runUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 	if mode == "help" {
 		_, err := fmt.Fprintln(out, useUsage)
-		return err
+		return nil, err
 	}
 	if mode != "" && mode != modeCloud && mode != modeLocal {
-		return fmt.Errorf("manvi use: %q is not a mode; use 'cloud' or 'local'\n\n%s", mode, useUsage)
+		return nil, fmt.Errorf("manvi use: %q is not a mode; use 'cloud' or 'local'\n\n%s", mode, useUsage)
 	}
 	if (given["model"] || given["base-url"]) && mode == "" {
-		return fmt.Errorf("manvi use: --model and --base-url go with 'cloud' or 'local'\n\n%s", useUsage)
+		return nil, fmt.Errorf("manvi use: --model and --base-url go with 'cloud' or 'local'\n\n%s", useUsage)
 	}
 	if given["base-url"] && mode != modeLocal {
-		return fmt.Errorf("manvi use: --base-url goes with 'manvi use local'\n\n%s", useUsage)
+		return nil, fmt.Errorf("manvi use: --base-url goes with 'manvi use local'\n\n%s", useUsage)
 	}
 
+	var written []configPair
 	if mode != "" {
 		pairs, err := useChange(mode, *model, *baseURL, given)
 		if err != nil {
-			return fmt.Errorf("manvi use %s: %w", mode, err)
+			return nil, fmt.Errorf("manvi use %s: %w", mode, err)
 		}
 		path, err := userConfigPath()
 		if err != nil {
-			return fmt.Errorf("manvi use: %w", err)
+			return nil, fmt.Errorf("manvi use: %w", err)
 		}
 		if err := refuseUserConfigInside(path, projectRoot()); err != nil {
-			return fmt.Errorf("manvi use: %w", err)
+			return nil, fmt.Errorf("manvi use: %w", err)
 		}
 		if err := setUserConfigValues(path, pairs); err != nil {
-			return fmt.Errorf("manvi use: %w", err)
+			return nil, fmt.Errorf("manvi use: %w", err)
 		}
+		written = pairs
 		if reg, err = rebuild(); err != nil {
-			return fmt.Errorf("manvi use: saved, but the settings no longer load: %w", err)
+			return nil, fmt.Errorf("manvi use: %w: %w", errSavedButUnloadable, err)
 		}
 	}
 
 	status := useStatusFor(reg)
 	if *asJSON {
-		return json.NewEncoder(out).Encode(status)
+		return written, json.NewEncoder(out).Encode(status)
 	}
-	return printUseStatus(out, status)
+	return written, printUseStatus(out, status)
 }
 
 type configPair struct{ key, value string }
+
+// errSavedButUnloadable is a choice written to the user config that the
+// settings then failed to load with: on disk, and in force nowhere.
+var errSavedButUnloadable = errors.New("saved, but the settings no longer load")
 
 // useChange validates the request and names every key it writes. Nothing has
 // been written when it returns an error.
@@ -339,6 +364,22 @@ func setUserConfigValues(path string, pairs []configPair) error {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		path = resolved
 	}
+	// Read, edit, and write again when the file changed in between: another
+	// manvi (a face's /use, a shell's 'manvi use') that saved meanwhile would
+	// otherwise lose its edit to a file built from the contents before it.
+	for attempt := 0; ; attempt++ {
+		err := editUserConfig(path, pairs)
+		if !errors.Is(err, errUserConfigChanged) || attempt == 4 {
+			return err
+		}
+	}
+}
+
+// errUserConfigChanged is the user config changing between this edit's read
+// and its write.
+var errUserConfigChanged = errors.New("the user config changed while it was being edited")
+
+func editUserConfig(path string, pairs []configPair) error {
 	old, err := os.ReadFile(path) // #nosec G304 -- the operator's own user-config path from userConfigPath, symlink-resolved above; not external input
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("reading %s: %w", path, err)
@@ -391,8 +432,20 @@ func setUserConfigValues(path string, pairs []configPair) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
+	beforeUserConfigWrite(path)
+	now, err := os.ReadFile(path) // #nosec G304 -- the same operator-owned path read above
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading %s: %w", path, err)
+	}
+	if !bytes.Equal(now, old) {
+		return errUserConfigChanged
+	}
 	return writeFileAtomic(path, updated, 0o600)
 }
+
+// beforeUserConfigWrite runs just before the edited user config is written,
+// so a test can stand in for another process editing the file in that window.
+var beforeUserConfigWrite = func(string) {}
 
 // renameFile is os.Rename, replaceable so a test can fail the last step.
 var renameFile = os.Rename

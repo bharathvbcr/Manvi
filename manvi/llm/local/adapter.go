@@ -218,6 +218,11 @@ func (a *Adapter) Dimensions(ctx context.Context, model string) Dimensions {
 	return a.dimensionsFor(ctx, model)
 }
 
+// ErrNoModelsListed is what discovery wraps when a server answered its model
+// listing and the listing was empty: reachable, with nothing loaded. Scan reads
+// it to report such a server as present instead of absent.
+var ErrNoModelsListed = errors.New("the server listed no models; it is reachable but has nothing loaded")
+
 // Models reports what the server currently serves, for `manvi providers` and
 // for a refusal that can name the alternatives.
 func (a *Adapter) Models(ctx context.Context) ([]string, error) {
@@ -480,7 +485,7 @@ func (a *Adapter) fetchModels(ctx context.Context) (map[string]struct{}, error) 
 	if len(served) == 0 {
 		return nil, &ErrUndiscoverable{
 			BaseURL: a.cfg.BaseURL,
-			Err:     errors.New("the server listed no models; it is reachable but has nothing loaded"),
+			Err:     ErrNoModelsListed,
 		}
 	}
 	return served, nil

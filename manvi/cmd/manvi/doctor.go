@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -135,12 +138,11 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 	// Named before the settings that came out of it. "Why is this value what it
 	// is" is the question doctor exists to answer, and until now the config
 	// layer was never one of the possible answers.
-	_, _ = fmt.Fprintf(out, "  config          %s\n", configPath())
-	if keys := reg.ConfiguredKeys(); len(keys) > 0 {
-		_, _ = fmt.Fprintf(out, "                  read, %d setting(s): %s\n", len(keys), strings.Join(keys, ", "))
-	} else {
-		_, _ = fmt.Fprintln(out, "                  absent — every setting comes from the environment or its default")
-	}
+	//
+	// Two files, named separately: the registry's configured keys fold in the
+	// user config, so printing them under the repository's path credited that
+	// file with settings it does not hold and never named the one that does.
+	reportConfigFiles(out)
 
 	verifier := toolBinary("MANVI_VERIFY_BINARY", "dcverify")
 	_, _ = fmt.Fprintf(out, "  verifier        %s\n", verifier)
@@ -213,6 +215,11 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		} else {
 			_, _ = fmt.Fprintf(out, "  %-15s no credential — %s\n", status.Provider, status.Detail)
 		}
+		if status.Provider == anthropic.Name && !status.Present {
+			if note := anthropicAccountNote(); note != "" {
+				_, _ = fmt.Fprintf(out, "  %-15s %s\n", "", note)
+			}
+		}
 		if status.Provider == anthropic.Name {
 			facts, fault := anthropicFallbackFacts(statuses, status.Present)
 			if fault != "" {
@@ -237,6 +244,65 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		for _, v := range weak {
 			_, _ = fmt.Fprintf(out, "    %s = %s (%s)\n", v.Key, v.Raw, v.Origin)
 		}
+	}
+	return nil
+}
+
+// reportConfigFiles prints the user config and the repository's config.yaml,
+// each with only the settings that file sets.
+//
+// The user config is read after the repository file, so it wins for a key both
+// set. In practice that is llm.local.model alone: tier and endpoint keys are
+// refused in the repository file, and the user config carries nothing else.
+func reportConfigFiles(out io.Writer) {
+	userKeys := map[string]bool{}
+	userPath, err := userConfigPath()
+	switch {
+	case errors.Is(err, errNoUserConfigDir):
+		_, _ = fmt.Fprintf(out, "  user config     none — this machine has no user config directory; set %s to use one\n", envUserConfig)
+	case err != nil:
+		_, _ = fmt.Fprintf(out, "  user config     UNUSABLE: %v\n", err)
+	default:
+		_, _ = fmt.Fprintf(out, "  user config     %s\n", userPath)
+		for _, k := range reportConfigFile(out, userPath, os.Open) {
+			userKeys[k] = true
+		}
+	}
+	repoPath := configPath()
+	_, _ = fmt.Fprintf(out, "  config          %s\n", repoPath)
+	var both []string
+	for _, k := range reportConfigFile(out, repoPath, flags.OpenRegular) {
+		if userKeys[k] {
+			both = append(both, k)
+		}
+	}
+	if len(both) > 0 {
+		_, _ = fmt.Fprintf(out, "                  %s also set in the user config, which is read after this file and wins\n", strings.Join(both, ", "))
+	}
+}
+
+// reportConfigFile prints what one settings file holds, under a line naming it,
+// and returns its keys. open is the opener the loader of that file uses, so
+// this reads the file as the registry did and not under looser rules.
+func reportConfigFile(out io.Writer, path string, open func(string) (*os.File, error)) []string {
+	layer, err := readConfigFile(path, open)
+	switch {
+	case err != nil:
+		_, _ = fmt.Fprintf(out, "                  UNREADABLE: %v\n", err)
+		return nil
+	case len(layer.Values) > 0:
+		keys := make([]string, 0, len(layer.Values))
+		for k := range layer.Values {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		_, _ = fmt.Fprintf(out, "                  read, %d setting(s): %s\n", len(keys), strings.Join(keys, ", "))
+		return keys
+	}
+	if _, statErr := os.Stat(path); statErr == nil {
+		_, _ = fmt.Fprintln(out, "                  read, no settings in it")
+	} else {
+		_, _ = fmt.Fprintln(out, "                  absent — nothing is read from it")
 	}
 	return nil
 }

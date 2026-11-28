@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -91,6 +92,7 @@ func showLocal(ctx context.Context, out io.Writer, reg *flags.Registry, args []s
 		Timeout:      timeout,
 		Credential:   resolve,
 		Capabilities: true,
+		IncludeIdle:  true,
 	})
 
 	_, _ = fmt.Fprintln(out, "local model servers")
@@ -176,7 +178,7 @@ func summariseModels(srv local.Server) string {
 	case srv.AuthRequired:
 		return "requires a credential, so its models could not be listed"
 	case len(srv.Models) == 0:
-		return "no models"
+		return "answered, but serves no models; pull or load one, then run 'manvi local' again"
 	case known == 0:
 		return fmt.Sprintf("%d model(s); this server publishes no capabilities, so none could be checked",
 			len(srv.Models))
@@ -253,6 +255,11 @@ func humanTokens(n int) string {
 // what they exported, and a command that repeats settings back regardless is
 // one whose output stops being read.
 func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, servers []local.Server, pinned bool) {
+	if !slices.ContainsFunc(servers, func(s local.Server) bool { return len(s.Models) > 0 || s.AuthRequired }) {
+		// Every server found is idle: each one's line says to pull or load a
+		// model, and there is nothing to run against yet.
+		return
+	}
 	provider, _, _ := reg.String(flags.LLMDefaultProvider)
 	model, modelOrigin, _ := reg.String(flags.LLMLocalModel)
 
@@ -289,6 +296,11 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 
 	if chosen.AuthRequired {
 		_, _ = fmt.Fprintf(out, "  %s requires a credential, so its models cannot be listed or chosen until it accepts one.\n", chosen.BaseURL)
+		return
+	}
+	if len(chosen.Models) == 0 {
+		// Listed because it answered, and its line already says to pull or
+		// load a model; advice to run against it would be advice to fail.
 		return
 	}
 

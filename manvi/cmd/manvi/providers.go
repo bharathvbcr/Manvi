@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -869,6 +870,11 @@ func providerRows(reg *flags.Registry) []providerRow {
 		default:
 			row.state, row.facts = stateUnavailable, []string{status.Detail}
 		}
+		if status.Provider == anthropic.Name && !status.Present {
+			if note := anthropicAccountNote(); note != "" {
+				row.facts = append(row.facts, note)
+			}
+		}
 		if status.Provider == anthropic.Name {
 			// Outside the Present case so a fallback set beside a missing
 			// primary is still reported, as doctor reports it.
@@ -885,6 +891,25 @@ func providerRows(reg *flags.Registry) []providerRow {
 		return rows[i].state == stateReady && rows[j].state != stateReady
 	})
 	return rows
+}
+
+// anthropicAccountNote explains an absent Anthropic key to an operator whose
+// keys are kept by anthropic-account, or "" when this machine has no registry of
+// one. That tool hands a key to the command it launches and to nothing else, so
+// a shell that did not start manvi through it finds no key, and "not set" alone
+// reads as a key never added. Only the registry's presence is checked, never its
+// contents, and no credential is looked up or read here.
+func anthropicAccountNote() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	// The registry file anthropic-account reads from the home directory.
+	info, err := os.Stat(filepath.Join(home, ".anthropic-accounts"))
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	return "keys kept by anthropic-account reach manvi only through 'anthropic-account exec -- manvi …'"
 }
 
 // anthropicFallbackFacts describes the second Anthropic key from the statuses
@@ -988,7 +1013,9 @@ func providerLines(rows []providerRow, th tui.Theme) []render.Line {
 		for i, v := range row.setVars {
 			switch {
 			case i == 0:
-				line = line.Append("set ", muted)
+				// After a fact, the same separator the facts use; run straight on
+				// it read as one sentence ("…manvi …'set ANTHROPIC_API_KEY").
+				line = line.Append(sep+"set ", muted)
 			case i == len(row.setVars)-1:
 				line = line.Append(" or ", muted)
 			default:
@@ -1070,11 +1097,16 @@ func localReadiness(reg *flags.Registry) readiness {
 	// refused loopback connection four times made `manvi doctor` sit for three
 	// seconds to print a line it already knew.
 	pinned := localBaseURLNamed(declared, origin)
-	opts := local.ScanOptions{Credential: resolve}
+	opts := local.ScanOptions{Credential: resolve, IncludeIdle: true}
 	if pinned {
 		opts.Endpoints = []local.Endpoint{{BaseURL: declared, Named: true}}
 	}
-	servers := local.Scan(ctx, opts)
+	return localReadinessOf(local.Scan(ctx, opts), declared, origin, pinned)
+}
+
+// localReadinessOf judges what a scan found, apart from the scan so the
+// judgement can be tested on servers that are not running.
+func localReadinessOf(servers []local.Server, declared string, origin flags.Origin, pinned bool) readiness {
 	switch {
 	case len(servers) == 0 && pinned:
 		return readiness{stateUnavailable, fmt.Sprintf("nothing answered %s (%s)", declared, origin)}
@@ -1086,9 +1118,23 @@ func localReadiness(reg *flags.Registry) readiness {
 	case len(servers) == 1 && servers[0].AuthRequired:
 		return readiness{stateUnavailable, fmt.Sprintf("%s requires a credential; run 'manvi use local --base-url %s' to confirm it",
 			servers[0].BaseURL, servers[0].BaseURL)}
+	case len(servers) == 1 && len(servers[0].Models) == 0:
+		// Answered, which is not the same as nothing answering: the fix is a
+		// pulled or loaded model, not a started server.
+		return readiness{stateUnavailable, fmt.Sprintf("%s answered but serves no models; pull or load a model", servers[0].BaseURL)}
 	case len(servers) == 1:
 		return readiness{stateReady, fmt.Sprintf("%s, %d model(s)", servers[0].Describe(), len(servers[0].Models))}
-	default:
-		return readiness{stateReady, fmt.Sprintf("%d servers found; run 'manvi local'", len(servers))}
 	}
+	serving := 0
+	for _, s := range servers {
+		if len(s.Models) > 0 {
+			serving++
+		}
+	}
+	if serving == 0 {
+		// Every one answered with nothing loaded (or wants a key first): no
+		// turn can run on any of them, which is not ready.
+		return readiness{stateUnavailable, fmt.Sprintf("%d servers answered but none listed models (no models loaded, or a credential is needed); run 'manvi local'", len(servers))}
+	}
+	return readiness{stateReady, fmt.Sprintf("%d servers found, %d serving models; run 'manvi local'", len(servers), serving)}
 }

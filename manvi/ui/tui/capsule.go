@@ -53,6 +53,13 @@ func isWorkEntry(k ui.Kind) bool {
 	return false
 }
 
+// workEntry reports whether an entry may be gathered into a work capsule: a
+// work kind, and not an operator-typed command, whose output the operator
+// asked for and must not find summarised away.
+func workEntry(e *Entry) bool {
+	return isWorkEntry(e.Event.Kind) && !e.operator
+}
+
 // buildWorkCapsule inspects entries[start:end] and computes its summary stats
 // and safety-pinned rows.
 func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {

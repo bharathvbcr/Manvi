@@ -800,12 +800,34 @@ func (p *Prompt) ActiveTrigger() Trigger {
 }
 
 // ApplyCompletion replaces the active trigger's text with the chosen value.
+// wordFrom is the text from start to the next space or the end.
+func (p *Prompt) wordFrom(start int) string {
+	if start < 0 || start > len(p.runes) {
+		return ""
+	}
+	end := start
+	for end < len(p.runes) && !unicode.IsSpace(p.runes[end]) {
+		end++
+	}
+	return string(p.runes[start:end])
+}
+
 func (p *Prompt) ApplyCompletion(t Trigger, value string) {
 	if t.Kind == 0 {
 		return
 	}
 	head := append([]rune(nil), p.runes[:t.Start]...)
-	tail := append([]rune(nil), p.runes[p.cursor:]...)
+	// The rest of the word the caret is inside is part of what is completed:
+	// "/pu|ll" completes to "/pull", not "/pull ll".
+	end := p.cursor
+	for end < len(p.runes) && !unicode.IsSpace(p.runes[end]) {
+		end++
+	}
+	tail := append([]rune(nil), p.runes[end:]...)
+	if len(tail) > 0 && tail[0] == ' ' {
+		// The completion supplies its own trailing space; a line break stays.
+		tail = tail[1:]
+	}
 	inserted := []rune(string(t.Kind) + value + " ")
 	p.runes = append(append(head, inserted...), tail...)
 	p.cursor = t.Start + len(inserted)

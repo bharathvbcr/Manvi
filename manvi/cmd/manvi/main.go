@@ -45,7 +45,8 @@ Usage:
   manvi budget [reconcile]          Show Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD;
                                     reconcile retains reservations left by exited processes
   manvi tiers                       Show the model and effort each tier runs at, and where each came from
-  manvi local [--resolve]           Find local model servers; --resolve prints what a run would use
+  manvi local [--resolve]           Find local model servers; --resolve prints what a run would use,
+                                    --timeout DURATION bounds the scan
   manvi use [cloud|local] [--json]  Choose, for every app that runs manvi, the cloud (Claude) or a local model server;
                                     cloud takes --model, local takes --base-url and --model
   manvi pull                        Fast-forward the current branch; refuses a dirty tree
@@ -325,6 +326,26 @@ func run(out, notes io.Writer, args []string) error {
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		_, _ = fmt.Fprint(out, usage)
 		return nil
+	}
+
+	// '<command> ... --help' is a help request for every command, wherever it
+	// comes before '--', as the usage text says. The commands below with a parser of their own print their own help;
+	// the rest took --help as an argument — 'check --help' judged a write to a
+	// file of that name and 'watch --help' started watching — so they are
+	// answered here, before any of them runs, from their lines in the usage text.
+	if len(args) > 1 && helpRequested(args[1:]) {
+		switch args[0] {
+		case "run", "reflect", "serve", "use", "flags":
+		case "tools":
+			// Its stdout is parsed by hosts, so anything but --json is refused
+			// with nothing written (TestAdvB25ToolsRefusesLookAlikeAndFormVariants);
+			// the refusal names the usage.
+		default:
+			if lines := commandUsage(args[0]); lines != "" {
+				_, err := fmt.Fprint(out, "usage:\n"+lines)
+				return err
+			}
+		}
 	}
 
 	// Alongside help, and for the same reason it is here rather than in the
@@ -615,4 +636,44 @@ func takeYolo(args []string) ([]string, bool) {
 		kept = append(kept, a)
 	}
 	return kept, found
+}
+
+// commandUsage is the usage text's lines for one command, with the lines that
+// continue them, or "" when it lists none. Taken from usage rather than written
+// a second time, so the two cannot disagree.
+// helpRequested reports whether args ask for help: '-h' or '--help' anywhere
+// before '--', which ends the options so that a file named --help can still be
+// named after it.
+func helpRequested(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "--":
+			return false
+		case "-h", "--help":
+			return true
+		}
+	}
+	return false
+}
+
+func commandUsage(cmd string) string {
+	var b strings.Builder
+	in := false
+	for _, line := range strings.Split(usage, "\n") {
+		rest, ok := strings.CutPrefix(line, "  manvi ")
+		switch {
+		case ok:
+			name, _, _ := strings.Cut(strings.TrimRight(rest, " "), " ")
+			name = strings.TrimSuffix(name, ",")
+			in = name == cmd
+		case in && strings.HasPrefix(line, "        "):
+			// A continuation, indented under the description column.
+		default:
+			in = false
+		}
+		if in {
+			b.WriteString(line + "\n")
+		}
+	}
+	return b.String()
 }

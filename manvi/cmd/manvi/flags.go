@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,11 +23,21 @@ import (
 // that do — so the reload is the caller's to run and this reports rather than
 // performs it.
 func flagsCommand(out io.Writer, reg *flags.Registry, args []string, from surface) (string, error) {
+	if helpRequested(args) {
+		// Before 'set', so 'flags set --help' is answered rather than refused
+		// for want of a KEY.
+		_, err := fmt.Fprintln(out, flagsUsage)
+		return "", err
+	}
 	if len(args) > 0 && args[0] == "set" {
 		return setFlag(out, reg, args[1:], from)
 	}
 	return "", showFlags(out, reg, args)
 }
+
+const flagsUsage = `usage:
+  manvi flags [--all]            List the settings in force, where each came from, and who may move it
+  manvi flags set KEY VALUE      Move one setting for this process (a face session only; it is not saved)`
 
 // surface is who is running the command, because "what happens next" has
 // different true answers for each.
@@ -201,8 +212,30 @@ func effectiveFlagValue(reg *flags.Registry, key string) (flags.Value, error) {
 	}
 }
 
+// userConfigKeys is the settings the user config sets, so the origin column can
+// tell its layer from the repository file's: the registry folds both into
+// "config". The user config is read after the repository file and wins, so a
+// config-origin key it sets came from it. A file that cannot be read gives no
+// keys; the registry load already refused such a file, and this only labels.
+func userConfigKeys() map[string]bool {
+	path, err := userConfigPath()
+	if err != nil {
+		return nil
+	}
+	layer, err := readConfigFile(path, os.Open)
+	if err != nil {
+		return nil
+	}
+	keys := make(map[string]bool, len(layer.Values))
+	for k := range layer.Values {
+		keys[k] = true
+	}
+	return keys
+}
+
 func showFlags(out io.Writer, reg *flags.Registry, args []string) error {
 	all := slices.Contains(args, "--all")
+	user := userConfigKeys()
 	for _, key := range reg.Keys() {
 		def, _ := reg.Def(key)
 		value, err := effectiveFlagValue(reg, key)
@@ -224,7 +257,11 @@ func showFlags(out io.Writer, reg *flags.Registry, args []string) error {
 		if set, err := reg.Lookup(key); err == nil && set.Raw != value.Raw {
 			note = fmt.Sprintf("  (set to %s/%s)", set.Raw, set.Origin)
 		}
-		_, _ = fmt.Fprintf(out, "%s %-34s %-14s %-9s %s%s\n", marker, key, value.Raw, value.Origin, def.Mutable, note)
+		origin := string(value.Origin)
+		if value.Origin == flags.OriginConfig && user[key] {
+			origin = "user config"
+		}
+		_, _ = fmt.Fprintf(out, "%s %-34s %-14s %-11s %s%s\n", marker, key, value.Raw, origin, def.Mutable, note)
 	}
 	if !all {
 		_, _ = fmt.Fprintln(out, "\n(showing safety flags and anything moved off its default; --all for everything)")

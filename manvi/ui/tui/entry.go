@@ -52,6 +52,12 @@ type Entry struct {
 	// under marks a result whose call is still drawn above it, with a decision
 	// on the call between them. It does not name the call a second time.
 	under bool
+	// operator marks a command the operator typed (a call whose tool name starts
+	// with "/") and the result that answers it. It is held here rather than on
+	// ui.Event, which is a wire contract. Such an entry opens unfolded and is
+	// never gathered into a work capsule: it is what the operator asked to see,
+	// not intermediate agent work to summarise.
+	operator bool
 
 	cacheWidth  int
 	cacheFolded bool
@@ -1324,7 +1330,7 @@ func toolDetail(ev ui.Event) string {
 			continue
 		}
 		v := fields[k]
-		s := ""
+		var s string
 		switch t := v.(type) {
 		case string:
 			s = t
