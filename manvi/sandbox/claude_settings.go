@@ -31,15 +31,26 @@ type ClaudeSandboxConfig struct {
 // ClaudeSettings is the deterministic JSON shape passed to Claude Code via
 // --settings without reading or modifying ~/.claude/settings.json.
 type ClaudeSettings struct {
-	Sandbox ClaudeSandboxBlock `json:"sandbox"`
+	Sandbox     ClaudeSandboxBlock     `json:"sandbox"`
+	Permissions ClaudePermissionsBlock `json:"permissions"`
 }
 
 // ClaudeSandboxBlock maps directly to Claude Code's sandbox settings object.
 type ClaudeSandboxBlock struct {
-	Enabled           bool                    `json:"enabled"`
-	FailIfUnavailable bool                    `json:"failIfUnavailable"`
-	Filesystem        ClaudeFilesystemSandbox `json:"filesystem"`
-	Network           ClaudeNetworkSandbox    `json:"network"`
+	Enabled                  bool                    `json:"enabled"`
+	FailIfUnavailable        bool                    `json:"failIfUnavailable"`
+	AllowUnsandboxedCommands bool                    `json:"allowUnsandboxedCommands"`
+	Filesystem               ClaudeFilesystemSandbox `json:"filesystem"`
+	Network                  ClaudeNetworkSandbox    `json:"network"`
+}
+
+// ClaudePermissionsBlock restricts built-in Claude Code tools outside the Bash
+// sandbox (Read, Edit, WebFetch) and prevents enabling bypass permissions mode.
+// Per https://code.claude.com/docs/en/permissions, absolute paths in Read(...)
+// and Edit(...) rules use a double leading `//` (a single `/` is relative).
+type ClaudePermissionsBlock struct {
+	DisableBypassPermissionsMode string   `json:"disableBypassPermissionsMode"`
+	Deny                         []string `json:"deny"`
 }
 
 // ClaudeFilesystemSandbox holds denyRead and denyWrite path lists.
@@ -94,7 +105,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	}
 
 	if cfg.AutoDiscoverSecrets && len(cfg.RepoSecretFiles) == 0 && len(cfg.RepoSecretDirs) == 0 {
-		files, dirs, sErr := FindSecretPaths(ctx, cfg.WorktreeRoot, m)
+		files, dirs, sErr := FindSecretPaths(ctx, cfg.GitRepoRoot, m)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -136,10 +147,21 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	}
 	domains = dedupeSortedNonNil(domains)
 
+	knownSecretFiles := make(map[string]bool, len(cfg.RepoSecretFiles))
+	for _, f := range cfg.RepoSecretFiles {
+		knownSecretFiles[f] = true
+	}
+	knownGitFiles := make(map[string]bool, len(gitFiles))
+	for _, f := range gitFiles {
+		knownGitFiles[f] = true
+	}
+	permDeny := buildClaudePermissionDenyRules(filteredRead, knownSecretFiles, denyWrite, knownGitFiles, domains)
+
 	payload := ClaudeSettings{
 		Sandbox: ClaudeSandboxBlock{
-			Enabled:           true,
-			FailIfUnavailable: true,
+			Enabled:                  true,
+			FailIfUnavailable:        true,
+			AllowUnsandboxedCommands: false,
 			Filesystem: ClaudeFilesystemSandbox{
 				DenyRead:  filteredRead,
 				DenyWrite: denyWrite,
@@ -148,8 +170,90 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 				AllowedDomains: domains,
 			},
 		},
+		Permissions: ClaudePermissionsBlock{
+			DisableBypassPermissionsMode: "disable",
+			Deny:                         permDeny,
+		},
 	}
 	return json.Marshal(payload)
+}
+
+func buildClaudePermissionDenyRules(
+	denyRead []string,
+	knownReadFiles map[string]bool,
+	denyWrite []string,
+	knownWriteFiles map[string]bool,
+	allowedDomains []string,
+) []string {
+	rules := make([]string, 0, len(denyRead)*2+len(denyWrite)*2+1)
+	for _, p := range denyRead {
+		pat := claudePermissionPathPattern(p)
+		if pat == "" {
+			continue
+		}
+		rules = append(rules, "Read("+pat+"/**)", "Edit("+pat+"/**)")
+		if isLikelyClaudeFilePath(p, knownReadFiles) {
+			rules = append(rules, "Read("+pat+")", "Edit("+pat+")")
+		}
+	}
+	for _, p := range denyWrite {
+		pat := claudePermissionPathPattern(p)
+		if pat == "" {
+			continue
+		}
+		rules = append(rules, "Edit("+pat+"/**)")
+		if isLikelyClaudeFilePath(p, knownWriteFiles) {
+			rules = append(rules, "Edit("+pat+")")
+		}
+	}
+	if len(allowedDomains) == 0 {
+		rules = append(rules, "WebFetch")
+	}
+	return dedupeSortedNonNil(rules)
+}
+
+func claudePermissionPathPattern(p string) string {
+	norm := strings.TrimRight(strings.TrimSpace(filepath.ToSlash(p)), "/")
+	if norm == "" {
+		return ""
+	}
+	if strings.HasPrefix(norm, "//") {
+		return norm
+	}
+	if strings.HasPrefix(norm, "/") {
+		// Per https://code.claude.com/docs/en/permissions, a single leading `/`
+		// in Read(...)/Edit(...) rules is relative to the settings file;
+		// absolute filesystem paths require double leading `//`.
+		return "/" + norm
+	}
+	return norm
+}
+
+func isLikelyClaudeFilePath(p string, knownFiles map[string]bool) bool {
+	if knownFiles[p] {
+		return true
+	}
+	norm := strings.TrimRight(filepath.ToSlash(p), "/")
+	for _, suffix := range []string{
+		"/config",
+		"/commondir",
+		"/config.worktree",
+		"/.netrc",
+		"/.git-credentials",
+		"/.docker/config.json",
+		"/.npmrc",
+		"/.cargo/credentials.toml",
+		"/.pypirc",
+		"/.codex/auth.json",
+	} {
+		if strings.HasSuffix(norm, suffix) {
+			return true
+		}
+	}
+	if st, err := os.Lstat(p); err == nil && !st.IsDir() {
+		return true
+	}
+	return false
 }
 
 // WriteClaudeSandboxSettingsFile writes settingsJSON to a lane-scoped file inside

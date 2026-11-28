@@ -156,8 +156,14 @@ func TestClaudeSandboxSettingsDeterministicLinkedWorktreeSubdirAndHooksPath(t *t
 	if err := json.Unmarshal(raw1, &parsed); err != nil {
 		t.Fatal(err)
 	}
-	if !parsed.Sandbox.Enabled || !parsed.Sandbox.FailIfUnavailable {
-		t.Fatalf("expected enabled + failIfUnavailable, got %+v", parsed.Sandbox)
+	if !parsed.Sandbox.Enabled || !parsed.Sandbox.FailIfUnavailable || parsed.Sandbox.AllowUnsandboxedCommands {
+		t.Fatalf("expected enabled=true, failIfUnavailable=true, allowUnsandboxedCommands=false, got %+v", parsed.Sandbox)
+	}
+	if !bytes.Contains(raw1, []byte(`"allowUnsandboxedCommands":false`)) {
+		t.Fatalf("expected explicit allowUnsandboxedCommands:false in JSON: %s", raw1)
+	}
+	if parsed.Permissions.DisableBypassPermissionsMode != "disable" {
+		t.Fatalf("permissions.disableBypassPermissionsMode = %q, want %q", parsed.Permissions.DisableBypassPermissionsMode, "disable")
 	}
 	for _, wantHome := range []string{
 		filepath.Join(homeDir, ".ssh"),
@@ -179,6 +185,14 @@ func TestClaudeSandboxSettingsDeterministicLinkedWorktreeSubdirAndHooksPath(t *t
 		if strings.Contains(p, "Keychains") {
 			t.Errorf("Keychain must never be blocked in denyRead: %s", p)
 		}
+		if strings.HasPrefix(p, "//") {
+			t.Errorf("sandbox.filesystem.denyRead must keep single leading slash, got %q", p)
+		}
+	}
+	for _, p := range parsed.Sandbox.Filesystem.DenyWrite {
+		if strings.HasPrefix(p, "//") {
+			t.Errorf("sandbox.filesystem.denyWrite must keep single leading slash, got %q", p)
+		}
 	}
 	for _, wantWriteDeny := range []string{
 		filepath.Join(worktree, ".git"),
@@ -195,8 +209,57 @@ func TestClaudeSandboxSettingsDeterministicLinkedWorktreeSubdirAndHooksPath(t *t
 			t.Errorf("denyWrite missing %q: %v", wantWriteDeny, parsed.Sandbox.Filesystem.DenyWrite)
 		}
 	}
+	// Verify permissions.deny uses double-slash absolute path syntax (Read(//...), Edit(//...))
+	// and never emits single-slash Read(/...) or Edit(/...).
+	for _, wantRule := range []string{
+		"Read(/" + filepath.ToSlash(filepath.Join(homeDir, ".ssh")) + "/**)",
+		"Read(/" + filepath.ToSlash(filepath.Join(homeDir, ".netrc")) + "/**)",
+		"Read(/" + filepath.ToSlash(filepath.Join(homeDir, ".netrc")) + ")",
+		"Read(/" + filepath.ToSlash(filepath.Join(worktree, ".env")) + "/**)",
+		"Read(/" + filepath.ToSlash(filepath.Join(worktree, ".env")) + ")",
+		"Read(/" + filepath.ToSlash(filepath.Join(worktree, "secrets")) + "/**)",
+		"Edit(/" + filepath.ToSlash(filepath.Join(worktree, ".git")) + "/**)",
+		"Edit(/" + filepath.ToSlash(filepath.Join(worktree, ".git")) + ")",
+		"Edit(/" + filepath.ToSlash(filepath.Join(commonGit, "hooks")) + "/**)",
+		"Edit(/" + filepath.ToSlash(filepath.Join(commonGit, "config")) + "/**)",
+		"Edit(/" + filepath.ToSlash(filepath.Join(commonGit, "config")) + ")",
+		"Edit(/" + filepath.ToSlash(filepath.Join(worktreeAdmin, "commondir")) + ")",
+		"Edit(/" + filepath.ToSlash(filepath.Join(worktreeAdmin, "config.worktree")) + ")",
+		"Edit(/" + filepath.ToSlash(customHooks) + "/**)",
+	} {
+		if !slices.Contains(parsed.Permissions.Deny, wantRule) {
+			t.Errorf("permissions.deny missing %q in %v", wantRule, parsed.Permissions.Deny)
+		}
+	}
+	for _, rule := range parsed.Permissions.Deny {
+		if (strings.HasPrefix(rule, "Read(/") && !strings.HasPrefix(rule, "Read(//")) ||
+			(strings.HasPrefix(rule, "Edit(/") && !strings.HasPrefix(rule, "Edit(//")) {
+			t.Errorf("permissions.deny emitted single-slash path rule %q (must use double leading //)", rule)
+		}
+	}
+	if slices.Contains(parsed.Permissions.Deny, "WebFetch") {
+		t.Errorf("permissions.deny should not include WebFetch when AllowedDomains is non-empty: %v", parsed.Permissions.Deny)
+	}
 	if !slices.Equal(parsed.Sandbox.Network.AllowedDomains, []string{"api.anthropic.com", "docs.go.dev"}) {
 		t.Errorf("allowedDomains = %v, want [api.anthropic.com docs.go.dev]", parsed.Sandbox.Network.AllowedDomains)
+	}
+
+	// When AllowedDomains is empty (or only wildcard "*"), permissions.deny must include "WebFetch".
+	denyAllCfg := cfg
+	denyAllCfg.AllowedDomains = []string{"*"}
+	rawDenyAll, err := BuildClaudeSandboxSettings(context.Background(), denyAllCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsedDenyAll ClaudeSettings
+	if err := json.Unmarshal(rawDenyAll, &parsedDenyAll); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsedDenyAll.Sandbox.Network.AllowedDomains) != 0 {
+		t.Errorf("expected empty allowedDomains after stripping wildcard, got %v", parsedDenyAll.Sandbox.Network.AllowedDomains)
+	}
+	if !slices.Contains(parsedDenyAll.Permissions.Deny, "WebFetch") {
+		t.Errorf("permissions.deny missing WebFetch when AllowedDomains is empty: %v", parsedDenyAll.Permissions.Deny)
 	}
 
 	gotUser, err := os.ReadFile(userSettings)
@@ -484,5 +547,158 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	tmpWrite := filepath.Join(tmpDir, "scratch.txt")
 	if out, okErr := run(spec, "cat README.md && echo work_ok > "+wtWrite+" && echo tmp_ok > "+tmpWrite); okErr != nil || !strings.Contains(out, "ORDINARY_OK") {
 		t.Errorf("ordinary work inside worktree/tmpdir failed: err=%v out=%q", okErr, out)
+	}
+}
+
+func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
+	profile, err := BuildSeatbeltProfile(WorkspaceSpec{
+		WorktreeRoot: "/tmp/work",
+		EgressMode:   EgressAllowlist,
+		ProxyPort:    18080,
+	})
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile(EgressAllowlist): %v", err)
+	}
+	denyIdx := strings.Index(profile, "(deny network*)")
+	allowRule := `(allow network-outbound (remote ip "localhost:18080"))`
+	allowIdx := strings.Index(profile, allowRule)
+	if denyIdx < 0 {
+		t.Fatalf("EgressAllowlist profile missing (deny network*):\n%s", profile)
+	}
+	if allowIdx < 0 {
+		t.Fatalf("EgressAllowlist profile missing %s:\n%s", allowRule, profile)
+	}
+	if denyIdx >= allowIdx {
+		t.Fatalf("expected (deny network*) before %s:\n%s", allowRule, profile)
+	}
+	if strings.Contains(profile, "(deny network-outbound (remote ip))") {
+		t.Fatalf("EgressAllowlist profile must not use IP-only deny:\n%s", profile)
+	}
+
+	if runtime.GOOS != "darwin" {
+		t.Skipf("live seatbelt test skipped on non-darwin OS %s", runtime.GOOS)
+	}
+	if _, err := os.Stat(SandboxExecPath); err != nil {
+		t.Skipf("live seatbelt test skipped: %s unavailable: %v", SandboxExecPath, err)
+	}
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelProbe()
+	if err := exec.CommandContext(probeCtx, SandboxExecPath, "-p", "(version 1)(allow default)", "true").Run(); err != nil {
+		t.Skipf("live seatbelt test skipped: nested sandbox-exec unsupported here: %v", err)
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree := filepath.Join(base, "wt")
+	tmpDir := filepath.Join(base, "tmp")
+	homeDir := filepath.Join(base, "home")
+	for _, d := range []string{worktree, tmpDir, homeDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Keep the AF_UNIX path short so it stays well within macOS's 104-byte sun_path limit.
+	sockDirRaw, err := os.MkdirTemp("/tmp", "manvi-u-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDirRaw) })
+	sockDir, err := filepath.EvalSymlinks(sockDirRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(sockDir, "s.sock")
+	unixLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sockPath, err)
+	}
+	defer func() { _ = unixLn.Close() }()
+	go func() {
+		for {
+			c, aErr := unixLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_, _ = c.Write([]byte("UNIX_LEAKED\n"))
+			_ = c.Close()
+		}
+	}()
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proxyLn.Close() }()
+	_, proxyPortStr, _ := net.SplitHostPort(proxyLn.Addr().String())
+	var proxyPort int
+	_, _ = fmt.Sscanf(proxyPortStr, "%d", &proxyPort)
+	go func() {
+		for {
+			c, aErr := proxyLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_, _ = c.Write([]byte("PROXY_OK\n"))
+			_ = c.Close()
+		}
+	}()
+
+	otherLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = otherLn.Close() }()
+	_, otherPortStr, _ := net.SplitHostPort(otherLn.Addr().String())
+	go func() {
+		for {
+			c, aErr := otherLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_, _ = c.Write([]byte("OTHER_PORT_LEAKED\n"))
+			_ = c.Close()
+		}
+	}()
+
+	allowlistSpec := WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: worktree,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		EgressMode:   EgressAllowlist,
+		DenyNetwork:  false,
+		ProxyPort:    proxyPort,
+	}
+
+	run := func(script string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		wrapped, wErr := WrapCommand(ctx, allowlistSpec, []string{"sh", "-c", script})
+		if wErr != nil {
+			t.Fatalf("WrapCommand: %v", wErr)
+		}
+		cmd := exec.CommandContext(ctx, wrapped[0], wrapped[1:]...) // #nosec G204 -- test executes fixed /usr/bin/sandbox-exec
+		cmd.Dir = worktree
+		cmd.Env = SanitizedSandboxEnv(os.Environ())
+		out, cErr := cmd.CombinedOutput()
+		return string(out), cErr
+	}
+
+	// 1. AF_UNIX socket connect must be denied under EgressAllowlist.
+	if out, uErr := run("python3 -c \"import socket; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect('" + sockPath + "'); print(s.recv(32).decode())\""); uErr == nil || strings.Contains(out, "UNIX_LEAKED") {
+		t.Errorf("AF_UNIX socket connect succeeded under EgressAllowlist: err=%v out=%q", uErr, out)
+	}
+
+	// 2. Localhost proxy port must still connect under EgressAllowlist.
+	if out, pErr := run("python3 -c \"import socket; s=socket.create_connection(('127.0.0.1', " + proxyPortStr + "), 2); print(s.recv(32).decode())\""); pErr != nil || !strings.Contains(out, "PROXY_OK") {
+		t.Errorf("localhost proxy port connect failed under EgressAllowlist: err=%v out=%q", pErr, out)
+	}
+
+	// 3. Other localhost ports must remain blocked under EgressAllowlist.
+	if out, oErr := run("python3 -c \"import socket; s=socket.create_connection(('127.0.0.1', " + otherPortStr + "), 2); print(s.recv(32).decode())\""); oErr == nil || strings.Contains(out, "OTHER_PORT_LEAKED") {
+		t.Errorf("non-proxy localhost port connect succeeded under EgressAllowlist: err=%v out=%q", oErr, out)
 	}
 }

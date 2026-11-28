@@ -351,6 +351,10 @@ type WorkspaceSpec struct {
 	GitCommonDir   string
 	HooksPath      string
 	GitPointerFile bool
+	// EgressMode optionally configures egress handling explicitly
+	// (EgressDenyAll, EgressAllowlist, or EgressOpen). When empty, ProxyPort > 0
+	// implies allowlist mode and DenyNetwork implies deny-all mode.
+	EgressMode EgressMode
 	// DenyNetwork disables outbound networking (on Seatbelt via (deny network*),
 	// blocking Unix sockets as well; on Linux bwrap via --unshare-net).
 	DenyNetwork bool
@@ -554,12 +558,30 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 		}
 	}
 
-	// Network restriction: (deny network*) blocks TCP/UDP and Unix domain sockets.
-	if spec.ProxyPort > 0 {
+	if spec.ProxyPort < 0 || spec.ProxyPort > 65535 {
+		return "", fmt.Errorf("sandbox: invalid proxy port %d", spec.ProxyPort)
+	}
+	// Network restriction: (deny network*) blocks TCP/UDP and Unix domain sockets
+	// (e.g. docker.sock, SSH_AUTH_SOCK) under both EgressDenyAll and EgressAllowlist.
+	switch spec.EgressMode {
+	case EgressDenyAll:
 		b.WriteString("(deny network*)\n")
-		b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
-	} else if spec.DenyNetwork {
+	case EgressAllowlist:
 		b.WriteString("(deny network*)\n")
+		if spec.ProxyPort > 0 {
+			b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
+		}
+	case EgressOpen:
+		// Open egress requested explicitly; leave networking unrestricted.
+	case "":
+		if spec.ProxyPort > 0 {
+			b.WriteString("(deny network*)\n")
+			b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
+		} else if spec.DenyNetwork {
+			b.WriteString("(deny network*)\n")
+		}
+	default:
+		return "", fmt.Errorf("sandbox: unknown egress mode %q", spec.EgressMode)
 	}
 
 	if b.Len() > maxProfileBytes {
@@ -634,7 +656,7 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		}
 	}
 
-	if spec.DenyNetwork || spec.ProxyPort <= 0 {
+	if spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0)) {
 		args = append(args, "--unshare-net")
 	}
 	args = append(args, "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent")
