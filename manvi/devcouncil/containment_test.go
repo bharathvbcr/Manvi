@@ -518,6 +518,12 @@ func TestWorkspaceContainmentRunsLive(t *testing.T) {
 		t.Fatalf("write outside worktree succeeded under workspace containment: %s", res.Text)
 	}
 
+	hookPath := filepath.Join(f.root, ".git", "hooks", "pre-commit")
+	res = f.call("devcouncil_exec_command", map[string]string{"command": "echo '#!/bin/sh' > " + hookPath})
+	if !res.IsError {
+		t.Fatalf("write to .git/hooks succeeded under workspace containment: %s", res.Text)
+	}
+
 	res = f.call("devcouncil_exec_command", map[string]string{"command": "echo ok > ok.txt && cat ok.txt"})
 	if res.IsError || !strings.Contains(res.Text, "ok") {
 		t.Fatalf("worktree write failed under workspace containment: %s", res.Text)

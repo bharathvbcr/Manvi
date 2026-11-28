@@ -20,8 +20,11 @@ type ClaudeSandboxConfig struct {
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
 	AutoDiscoverSecrets bool
+	GitRepoRoot         string
 	GitDir              string
 	GitCommonDir        string
+	HooksPath           string
+	GitPointerFile      bool
 	AllowedDomains      []string
 }
 
@@ -77,11 +80,17 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	}
 
 	if cfg.GitDir == "" && cfg.GitCommonDir == "" {
-		gitDir, commonDir, _, gErr := ResolveGitPaths(cfg.WorktreeRoot)
+		gb, gErr := ResolveGitBoundary(cfg.WorktreeRoot, cfg.HomeDir)
 		if gErr == nil {
-			cfg.GitDir = gitDir
-			cfg.GitCommonDir = commonDir
+			cfg.GitRepoRoot = gb.RepoRoot
+			cfg.GitDir = gb.GitDir
+			cfg.GitCommonDir = gb.GitCommonDir
+			cfg.HooksPath = gb.HooksPath
+			cfg.GitPointerFile = gb.PointerFile
 		}
+	}
+	if cfg.GitRepoRoot == "" {
+		cfg.GitRepoRoot = cfg.WorktreeRoot
 	}
 
 	if cfg.AutoDiscoverSecrets && len(cfg.RepoSecretFiles) == 0 && len(cfg.RepoSecretDirs) == 0 {
@@ -108,12 +117,15 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		filteredRead = append(filteredRead, p)
 	}
 
-	hookDirs, configFiles, _ := protectedGitPaths(WorkspaceSpec{
-		WorktreeRoot: cfg.WorktreeRoot,
-		GitDir:       cfg.GitDir,
-		GitCommonDir: cfg.GitCommonDir,
+	gitDirs, gitFiles, _ := protectedGitPaths(WorkspaceSpec{
+		WorktreeRoot:   cfg.WorktreeRoot,
+		GitRepoRoot:    cfg.GitRepoRoot,
+		GitDir:         cfg.GitDir,
+		GitCommonDir:   cfg.GitCommonDir,
+		HooksPath:      cfg.HooksPath,
+		GitPointerFile: cfg.GitPointerFile,
 	})
-	denyWrite := dedupeSortedNonNil(append(hookDirs, configFiles...))
+	denyWrite := dedupeSortedNonNil(append(gitDirs, gitFiles...))
 
 	domains := make([]string, 0, len(cfg.AllowedDomains))
 	for _, d := range cfg.AllowedDomains {

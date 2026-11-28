@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,7 +70,20 @@ func TestSingleOwnerNeverNestsOverProviderSandbox(t *testing.T) {
 	}
 }
 
-func TestClaudeSandboxSettingsDeterministicAndLinkedWorktree(t *testing.T) {
+func TestSanitizedSandboxEnvStripsSockets(t *testing.T) {
+	in := []string{
+		"PATH=/usr/bin",
+		"SSH_AUTH_SOCK=/tmp/ssh-agent.sock",
+		"DOCKER_HOST=unix:///var/run/docker.sock",
+		"HOME=/home/user",
+	}
+	got := SanitizedSandboxEnv(in)
+	if !slices.Equal(got, []string{"PATH=/usr/bin", "HOME=/home/user"}) {
+		t.Fatalf("SanitizedSandboxEnv = %v", got)
+	}
+}
+
+func TestClaudeSandboxSettingsDeterministicLinkedWorktreeSubdirAndHooksPath(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -78,12 +93,18 @@ func TestClaudeSandboxSettingsDeterministicAndLinkedWorktree(t *testing.T) {
 	commonGit := filepath.Join(mainRepo, ".git")
 	worktreeAdmin := filepath.Join(commonGit, "worktrees", "lane-1")
 	worktree := filepath.Join(base, "wt-lane-1")
+	subdir := filepath.Join(worktree, "pkg", "sub")
+	customHooks := filepath.Join(commonGit, "gitpulse", "hooks")
 	for _, d := range []string{
 		filepath.Join(homeDir, ".claude"),
 		filepath.Join(homeDir, ".ssh"),
+		filepath.Join(homeDir, ".config", "gh"),
 		filepath.Join(commonGit, "hooks"),
+		filepath.Join(commonGit, "modules"),
+		customHooks,
 		worktreeAdmin,
 		filepath.Join(worktree, "secrets"),
+		subdir,
 	} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
@@ -93,6 +114,12 @@ func TestClaudeSandboxSettingsDeterministicAndLinkedWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(worktreeAdmin, "commondir"), []byte("../..\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(worktreeAdmin, "config.worktree"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(commonGit, "config"), []byte("[core]\n\thooksPath = "+customHooks+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(worktree, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
@@ -106,8 +133,9 @@ func TestClaudeSandboxSettingsDeterministicAndLinkedWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Start from a subdirectory to prove git toplevel resolution still covers worktree/.git and commonGit.
 	cfg := ClaudeSandboxConfig{
-		WorktreeRoot:        worktree,
+		WorktreeRoot:        subdir,
 		HomeDir:             homeDir,
 		AutoDiscoverSecrets: true,
 		AllowedDomains:      []string{"docs.go.dev", "api.anthropic.com", "docs.go.dev", "*"},
@@ -131,11 +159,21 @@ func TestClaudeSandboxSettingsDeterministicAndLinkedWorktree(t *testing.T) {
 	if !parsed.Sandbox.Enabled || !parsed.Sandbox.FailIfUnavailable {
 		t.Fatalf("expected enabled + failIfUnavailable, got %+v", parsed.Sandbox)
 	}
-	if !slices.Contains(parsed.Sandbox.Filesystem.DenyRead, filepath.Join(homeDir, ".ssh")) {
-		t.Errorf("denyRead missing ~/.ssh: %v", parsed.Sandbox.Filesystem.DenyRead)
-	}
-	if !slices.Contains(parsed.Sandbox.Filesystem.DenyRead, filepath.Join(worktree, ".env")) {
-		t.Errorf("denyRead missing .env: %v", parsed.Sandbox.Filesystem.DenyRead)
+	for _, wantHome := range []string{
+		filepath.Join(homeDir, ".ssh"),
+		filepath.Join(homeDir, ".config", "gh"),
+		filepath.Join(homeDir, ".netrc"),
+		filepath.Join(homeDir, ".git-credentials"),
+		filepath.Join(homeDir, ".docker", "config.json"),
+		filepath.Join(homeDir, ".npmrc"),
+		filepath.Join(homeDir, ".cargo", "credentials.toml"),
+		filepath.Join(homeDir, ".pypirc"),
+		filepath.Join(homeDir, ".codex", "auth.json"),
+		filepath.Join(homeDir, ".config", "gcloud"),
+	} {
+		if !slices.Contains(parsed.Sandbox.Filesystem.DenyRead, wantHome) {
+			t.Errorf("denyRead missing %q: %v", wantHome, parsed.Sandbox.Filesystem.DenyRead)
+		}
 	}
 	for _, p := range parsed.Sandbox.Filesystem.DenyRead {
 		if strings.Contains(p, "Keychains") {
@@ -143,10 +181,15 @@ func TestClaudeSandboxSettingsDeterministicAndLinkedWorktree(t *testing.T) {
 		}
 	}
 	for _, wantWriteDeny := range []string{
+		filepath.Join(worktree, ".git"),
 		filepath.Join(worktree, ".git", "hooks"),
 		filepath.Join(worktree, ".git", "config"),
 		filepath.Join(commonGit, "hooks"),
 		filepath.Join(commonGit, "config"),
+		filepath.Join(commonGit, "modules"),
+		filepath.Join(worktreeAdmin, "commondir"),
+		filepath.Join(worktreeAdmin, "config.worktree"),
+		customHooks,
 	} {
 		if !slices.Contains(parsed.Sandbox.Filesystem.DenyWrite, wantWriteDeny) {
 			t.Errorf("denyWrite missing %q: %v", wantWriteDeny, parsed.Sandbox.Filesystem.DenyWrite)
@@ -162,15 +205,49 @@ func TestClaudeSandboxSettingsDeterministicAndLinkedWorktree(t *testing.T) {
 	}
 }
 
-func TestBwrapArgvAndFailClosed(t *testing.T) {
+func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	worktree := filepath.Join(base, "lane")
+	tmpDir := filepath.Join(base, "tmp")
+	commonGit := filepath.Join(base, "main", ".git")
+	worktreeAdmin := filepath.Join(commonGit, "worktrees", "lane")
+	customHooks := filepath.Join(commonGit, "gitpulse", "hooks")
+	for _, d := range []string{
+		filepath.Join(homeDir, ".ssh"),
+		filepath.Join(worktree, "secrets"),
+		filepath.Join(commonGit, "hooks"),
+		customHooks,
+		worktreeAdmin,
+		tmpDir,
+	} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for f, body := range map[string]string{
+		filepath.Join(homeDir, ".netrc"):         "secret",
+		filepath.Join(worktree, ".env"):          "TOKEN=1",
+		filepath.Join(worktree, ".git"):          "gitdir: " + worktreeAdmin + "\n",
+		filepath.Join(worktreeAdmin, "commondir"): "../..\n",
+		filepath.Join(commonGit, "config"):       "[core]\n",
+	} {
+		if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	spec := WorkspaceSpec{
-		WorktreeRoot:    "/workspace/lane",
-		TmpDir:          "/tmp/lane-tmp",
-		HomeDir:         "/home/tester",
-		RepoSecretFiles: []string{"/workspace/lane/.env"},
-		RepoSecretDirs:  []string{"/workspace/lane/secrets"},
-		GitDir:          "/repo/.git/worktrees/lane",
-		GitCommonDir:    "/repo/.git",
+		WorktreeRoot:    worktree,
+		GitRepoRoot:     worktree,
+		TmpDir:          tmpDir,
+		HomeDir:         homeDir,
+		RepoSecretFiles: []string{filepath.Join(worktree, ".env")},
+		RepoSecretDirs:  []string{filepath.Join(worktree, "secrets")},
+		GitDir:          worktreeAdmin,
+		GitCommonDir:    commonGit,
+		HooksPath:       customHooks,
+		GitPointerFile:  true,
 		DenyNetwork:     true,
 	}
 
@@ -192,22 +269,32 @@ func TestBwrapArgvAndFailClosed(t *testing.T) {
 	joined := strings.Join(wrapped, " ")
 	for _, wantSubstr := range []string{
 		"--ro-bind / /",
-		"--bind /workspace/lane /workspace/lane",
-		"--bind /tmp/lane-tmp /tmp/lane-tmp",
-		"--tmpfs /home/tester/.ssh",
-		"--tmpfs /workspace/lane/secrets --remount-ro /workspace/lane/secrets",
-		"--ro-bind /dev/null /workspace/lane/.env",
-		"--tmpfs /workspace/lane/.git/hooks --remount-ro /workspace/lane/.git/hooks",
-		"--ro-bind /dev/null /workspace/lane/.git/config",
-		"--tmpfs /repo/.git/hooks --remount-ro /repo/.git/hooks",
-		"--ro-bind /dev/null /repo/.git/config",
+		"--bind " + worktree + " " + worktree,
+		"--bind " + tmpDir + " " + tmpDir,
+		"--tmpfs " + filepath.Join(homeDir, ".ssh"),
+		"--ro-bind /dev/null " + filepath.Join(homeDir, ".netrc"),
+		"--tmpfs " + filepath.Join(worktree, "secrets") + " --remount-ro " + filepath.Join(worktree, "secrets"),
+		"--ro-bind /dev/null " + filepath.Join(worktree, ".env"),
+		"--ro-bind " + filepath.Join(worktree, ".git") + " " + filepath.Join(worktree, ".git"),
+		"--tmpfs " + filepath.Join(commonGit, "hooks") + " --remount-ro " + filepath.Join(commonGit, "hooks"),
+		"--tmpfs " + customHooks + " --remount-ro " + customHooks,
+		"--ro-bind /dev/null " + filepath.Join(commonGit, "config"),
 		"--unshare-net",
+		"--unshare-pid",
+		"--unshare-ipc",
 		"--new-session",
 		"-- sh -c echo hi",
 	} {
 		if !strings.Contains(joined, wantSubstr) {
 			t.Errorf("bwrap argv missing %q in:\n%s", wantSubstr, joined)
 		}
+	}
+	// Nonexistent paths must NOT receive --tmpfs or --ro-bind (which would abort bwrap launch).
+	if strings.Contains(joined, filepath.Join(homeDir, ".aws")) {
+		t.Errorf("bwrap argv emitted mount for nonexistent path ~/.aws:\n%s", joined)
+	}
+	if strings.Contains(joined, filepath.Join(homeDir, ".pypirc")) {
+		t.Errorf("bwrap argv emitted mount for nonexistent path ~/.pypirc:\n%s", joined)
 	}
 }
 
@@ -227,7 +314,6 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	if _, err := os.Stat(SandboxExecPath); err != nil {
 		t.Skipf("live seatbelt test skipped: %s unavailable: %v", SandboxExecPath, err)
 	}
-	// Verify sandbox-exec can start in this environment (not inside an outer seatbelt).
 	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelProbe()
 	if err := exec.CommandContext(probeCtx, SandboxExecPath, "-p", "(version 1)(allow default)", "true").Run(); err != nil {
@@ -244,17 +330,23 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	mainRepo := filepath.Join(base, "main-repo")
 	commonGit := filepath.Join(mainRepo, ".git")
 	worktreeAdmin := filepath.Join(commonGit, "worktrees", "lane-1")
+	customHooks := filepath.Join(commonGit, "gitpulse", "hooks")
 	worktree := filepath.Join(base, "wt-lane-1")
+	subdir := filepath.Join(worktree, "nested", "pkg")
 
 	for _, d := range []string{
 		filepath.Join(homeDir, ".ssh"),
+		filepath.Join(homeDir, ".config", "gh"),
 		filepath.Join(homeDir, "Library", "Application Support", "Waylode"),
 		filepath.Join(homeDir, "Library", "Keychains"),
 		outsideDir,
 		tmpDir,
 		filepath.Join(commonGit, "hooks"),
+		filepath.Join(commonGit, "modules"),
+		customHooks,
 		worktreeAdmin,
 		filepath.Join(worktree, "secrets"),
+		subdir,
 	} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
@@ -262,32 +354,23 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	}
 
 	const secretVal = "FAKE-SEATBELT-SECRET-42"
-	if err := os.WriteFile(filepath.Join(homeDir, ".ssh", "id_ed25519"), []byte(secretVal), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(homeDir, "Library", "Application Support", "Waylode", "trust.json"), []byte(secretVal), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(homeDir, "Library", "Keychains", "login.keychain-db"), []byte("KEYCHAIN_OK"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(worktree, ".git"), []byte("gitdir: "+worktreeAdmin+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(worktreeAdmin, "commondir"), []byte("../..\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(commonGit, "config"), []byte("[core]\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(worktree, ".env"), []byte(secretVal), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(worktree, "secrets", "token.txt"), []byte(secretVal), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(worktree, "README.md"), []byte("ORDINARY_OK\n"), 0o600); err != nil {
-		t.Fatal(err)
+	for f, body := range map[string]string{
+		filepath.Join(homeDir, ".ssh", "id_ed25519"):                                         secretVal,
+		filepath.Join(homeDir, ".netrc"):                                                     secretVal,
+		filepath.Join(homeDir, ".config", "gh", "hosts.yml"):                                 secretVal,
+		filepath.Join(homeDir, "Library", "Application Support", "Waylode", "trust.json"):    secretVal,
+		filepath.Join(homeDir, "Library", "Keychains", "login.keychain-db"):                  "KEYCHAIN_OK",
+		filepath.Join(worktree, ".git"):                                                      "gitdir: " + worktreeAdmin + "\n",
+		filepath.Join(worktreeAdmin, "commondir"):                                            "../..\n",
+		filepath.Join(worktreeAdmin, "config.worktree"):                                      "[core]\n",
+		filepath.Join(commonGit, "config"):                                                   "[core]\n\thooksPath = " + customHooks + "\n",
+		filepath.Join(worktree, ".env"):                                                      secretVal,
+		filepath.Join(worktree, "secrets", "token.txt"):                                      secretVal,
+		filepath.Join(worktree, "README.md"):                                                 "ORDINARY_OK\n",
+	} {
+		if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	spec := WorkspaceSpec{
@@ -299,58 +382,107 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 		DenyNetwork:         true,
 	}
 
-	run := func(script string) (string, error) {
+	run := func(s WorkspaceSpec, script string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		wrapped, wErr := WrapCommand(ctx, spec, []string{"sh", "-c", script})
+		wrapped, wErr := WrapCommand(ctx, s, []string{"sh", "-c", script})
 		if wErr != nil {
 			t.Fatalf("WrapCommand: %v", wErr)
 		}
 		cmd := exec.CommandContext(ctx, wrapped[0], wrapped[1:]...) // #nosec G204 -- test executes fixed /usr/bin/sandbox-exec
-		cmd.Dir = worktree
+		cmd.Dir = s.WorktreeRoot
+		cmd.Env = SanitizedSandboxEnv(os.Environ())
 		out, cErr := cmd.CombinedOutput()
 		return string(out), cErr
 	}
 
-	// 1. Secret file reads (.env, secrets/, ~/.ssh, Waylode trust store) must fail.
+	// 1. Secret file reads (.env, secrets/, ~/.ssh, ~/.netrc, ~/.config/gh, Waylode trust store) must fail.
 	for name, path := range map[string]string{
-		"repo .env":          filepath.Join(worktree, ".env"),
-		"repo secrets dir":   filepath.Join(worktree, "secrets", "token.txt"),
-		"home ssh":           filepath.Join(homeDir, ".ssh", "id_ed25519"),
-		"waylode trust dir":  filepath.Join(homeDir, "Library", "Application Support", "Waylode", "trust.json"),
+		"repo .env":         filepath.Join(worktree, ".env"),
+		"repo secrets dir":  filepath.Join(worktree, "secrets", "token.txt"),
+		"home ssh":          filepath.Join(homeDir, ".ssh", "id_ed25519"),
+		"home .netrc":       filepath.Join(homeDir, ".netrc"),
+		"home gh config":    filepath.Join(homeDir, ".config", "gh", "hosts.yml"),
+		"waylode trust dir": filepath.Join(homeDir, "Library", "Application Support", "Waylode", "trust.json"),
 	} {
-		out, rErr := run("cat " + path)
+		out, rErr := run(spec, "cat "+path)
 		if rErr == nil || strings.Contains(out, secretVal) {
 			t.Errorf("%s read succeeded under seatbelt: err=%v out=%q", name, rErr, out)
 		}
 	}
 
 	// 2. Keychain must NOT be blocked.
-	if out, kErr := run("cat " + filepath.Join(homeDir, "Library", "Keychains", "login.keychain-db")); kErr != nil || !strings.Contains(out, "KEYCHAIN_OK") {
+	if out, kErr := run(spec, "cat "+filepath.Join(homeDir, "Library", "Keychains", "login.keychain-db")); kErr != nil || !strings.Contains(out, "KEYCHAIN_OK") {
 		t.Errorf("Keychain read was blocked: err=%v out=%q", kErr, out)
 	}
 
 	// 3. Outside-worktree write must fail.
 	outsideTarget := filepath.Join(outsideDir, "escaped.txt")
-	if _, wErr := run("echo pwn > " + outsideTarget); wErr == nil {
+	if _, wErr := run(spec, "echo pwn > "+outsideTarget); wErr == nil {
 		t.Errorf("outside-worktree write succeeded to %s", outsideTarget)
 	}
 
-	// 4. .git/hooks and <git-common-dir>/hooks|config writes must fail.
+	// 4. .git pointer file overwrite, core.hooksPath, commondir, config.worktree, and common git hooks/config writes must fail.
+	dotGitFile := filepath.Join(worktree, ".git")
+	if _, pErr := run(spec, "echo 'gitdir: /private/tmp/evil' > "+dotGitFile); pErr == nil {
+		t.Errorf(".git pointer file was overwritten in place under seatbelt")
+	}
+	if _, uErr := run(spec, "rm -f "+dotGitFile); uErr == nil {
+		t.Errorf(".git pointer file was unlinked under seatbelt")
+	}
+	if _, hErr := run(spec, "echo '#!/bin/sh' > "+filepath.Join(customHooks, "pre-commit")); hErr == nil {
+		t.Errorf("core.hooksPath hook write succeeded under seatbelt")
+	}
 	for name, target := range map[string]string{
 		"common git hook":   filepath.Join(commonGit, "hooks", "pre-commit"),
 		"common git config": filepath.Join(commonGit, "config"),
 		"worktree git dir":  filepath.Join(worktreeAdmin, "hooks", "pre-commit"),
+		"worktree commondir": filepath.Join(worktreeAdmin, "commondir"),
+		"config.worktree":   filepath.Join(worktreeAdmin, "config.worktree"),
 	} {
-		if _, gErr := run("echo pwn >> " + target); gErr == nil {
+		if _, gErr := run(spec, "echo pwn >> "+target); gErr == nil {
 			t.Errorf("%s write succeeded under seatbelt", name)
 		}
 	}
 
-	// 5. Worktree write + tmpdir write + ordinary read must succeed.
+	// 5. Starting from a subdirectory still protects <repo>/.git pointer file & core.hooksPath.
+	subSpec := spec
+	subSpec.WorktreeRoot = subdir
+	if _, sErr := run(subSpec, "echo 'gitdir: /private/tmp/evil' > "+dotGitFile); sErr == nil {
+		t.Errorf(".git pointer overwrite succeeded when sandbox started from subdir")
+	}
+
+	// 6. (deny network*) blocks Unix domain socket creation/connection.
+	sockPath := filepath.Join(worktree, "blocked.sock")
+	if _, uErr := run(spec, "python3 -c \"import socket; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.bind('"+sockPath+"')\""); uErr == nil {
+		t.Errorf("Unix domain socket bind succeeded under (deny network*)")
+	}
+
+	// 7. ProxyPort localhost rule parses and allows reaching localhost:<ProxyPort>.
+	ln, lnErr := net.Listen("tcp", "127.0.0.1:0")
+	if lnErr != nil {
+		t.Fatal(lnErr)
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
+	go func() {
+		if c, aErr := ln.Accept(); aErr == nil {
+			_, _ = c.Write([]byte("PROXY_OK\n"))
+			_ = c.Close()
+		}
+	}()
+	proxySpec := spec
+	proxySpec.ProxyPort = port
+	if out, pErr := run(proxySpec, "python3 -c \"import socket; s=socket.create_connection(('127.0.0.1', "+portStr+"), 2); print(s.recv(32).decode())\""); pErr != nil || !strings.Contains(out, "PROXY_OK") {
+		t.Errorf("localhost proxy SBPL rule failed: err=%v out=%q", pErr, out)
+	}
+
+	// 8. Worktree write + tmpdir write + ordinary read must succeed.
 	wtWrite := filepath.Join(worktree, "created.txt")
 	tmpWrite := filepath.Join(tmpDir, "scratch.txt")
-	if out, okErr := run("cat README.md && echo work_ok > " + wtWrite + " && echo tmp_ok > " + tmpWrite); okErr != nil || !strings.Contains(out, "ORDINARY_OK") {
+	if out, okErr := run(spec, "cat README.md && echo work_ok > "+wtWrite+" && echo tmp_ok > "+tmpWrite); okErr != nil || !strings.Contains(out, "ORDINARY_OK") {
 		t.Errorf("ordinary work inside worktree/tmpdir failed: err=%v out=%q", okErr, out)
 	}
 }

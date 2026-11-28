@@ -29,6 +29,16 @@ const (
 	PostureContainer IsolationPosture = "container"
 )
 
+// Valid reports whether p is a recognized IsolationPosture.
+func (p IsolationPosture) Valid() bool {
+	switch p {
+	case PostureNative, PostureContained, PostureContainer:
+		return true
+	default:
+		return false
+	}
+}
+
 // SandboxOwner identifies which single component owns process containment.
 // Seatbelt or bwrap must never be nested over a provider's own sandbox or a
 // container boundary.
@@ -46,6 +56,24 @@ const (
 	OwnerRemoteContainer SandboxOwner = "remote_container"
 )
 
+// Valid reports whether o is a recognized SandboxOwner.
+func (o SandboxOwner) Valid() bool {
+	switch o {
+	case OwnerNone,
+		OwnerProviderCodex,
+		OwnerProviderClaude,
+		OwnerProviderAgy,
+		OwnerWaylodeSeatbelt,
+		OwnerWaylodeBwrap,
+		OwnerOCIContainer,
+		OwnerAppleMicroVM,
+		OwnerRemoteContainer:
+		return true
+	default:
+		return false
+	}
+}
+
 // ContainerRuntimeKind identifies a Tier 2 container runtime.
 type ContainerRuntimeKind string
 
@@ -61,6 +89,24 @@ const (
 	RuntimeRemoteSSH      ContainerRuntimeKind = "remote_ssh"
 )
 
+// Valid reports whether r is a recognized ContainerRuntimeKind.
+func (r ContainerRuntimeKind) Valid() bool {
+	switch r {
+	case RuntimeAuto,
+		RuntimeDocker,
+		RuntimePodman,
+		RuntimeKiri,
+		RuntimeOrbstack,
+		RuntimeColima,
+		RuntimeRancher,
+		RuntimeAppleContainer,
+		RuntimeRemoteSSH:
+		return true
+	default:
+		return false
+	}
+}
+
 // EgressMode controls outbound network access for an isolated lane.
 type EgressMode string
 
@@ -70,6 +116,16 @@ const (
 	EgressDenyAll   EgressMode = "deny_all"
 )
 
+// Valid reports whether m is a recognized EgressMode.
+func (m EgressMode) Valid() bool {
+	switch m {
+	case EgressOpen, EgressAllowlist, EgressDenyAll:
+		return true
+	default:
+		return false
+	}
+}
+
 // EgressPolicy configures outbound network filtering and credential injection.
 type EgressPolicy struct {
 	Mode                    EgressMode `json:"mode"`
@@ -78,7 +134,7 @@ type EgressPolicy struct {
 	InjectCredentialOrigins []string   `json:"inject_credential_origins,omitempty"`
 }
 
-// ResourceLimits bounds memory, CPU, and PID usage for container lanes.
+// ResourceLimits bounds CPU, memory, and PID usage for container lanes.
 type ResourceLimits struct {
 	MemoryMiB int64   `json:"memory_mib,omitempty"`
 	CPUs      float64 `json:"cpus,omitempty"`
@@ -122,6 +178,7 @@ const (
 
 	maxContainmentWalk = 2_000_000
 	maxProfileBytes    = 256 * 1024
+	maxGitConfigBytes  = 1024 * 1024
 	subtreeProbe       = ".manvi-containment-probe"
 )
 
@@ -167,10 +224,18 @@ func DefaultProtectedHomeRelPaths() []string {
 		".claude-accounts",
 		".anthropic-accounts",
 		"Library/Application Support/Waylode",
-		".config/waylode",
-		".local/share/waylode",
 		"Library/Application Support/GitPulse",
+		".config/waylode",
 		".config/gitpulse",
+		".config/gh",
+		".netrc",
+		".git-credentials",
+		".docker/config.json",
+		".npmrc",
+		".cargo/credentials.toml",
+		".pypirc",
+		".codex/auth.json",
+		".config/gcloud",
 	}
 }
 
@@ -180,9 +245,28 @@ func ProtectedGitAdminRelPaths() []string {
 	return []string{
 		".git/hooks",
 		".git/config",
+		".git/commondir",
+		".git/modules",
 		"hooks",
 		"config",
+		"commondir",
+		"modules",
 	}
+}
+
+// SanitizedSandboxEnv returns environ with socket-forwarding / daemon-control
+// variables (SSH_AUTH_SOCK, DOCKER_HOST) removed so sandboxed children cannot
+// reach host agent sockets even before OS network deny takes effect.
+func SanitizedSandboxEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(name, "SSH_AUTH_SOCK") || strings.EqualFold(name, "DOCKER_HOST") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // ProviderHasNativeSandbox reports whether provider owns its own OS sandbox
@@ -229,14 +313,27 @@ func ResolveSandboxOwner(provider string, posture IsolationPosture, goos string)
 	}
 }
 
+// GitBoundary holds resolved git administrative paths for a checkout or subdir.
+type GitBoundary struct {
+	RepoRoot     string
+	GitDir       string
+	GitCommonDir string
+	HooksPath    string
+	IsWorktree   bool
+	PointerFile  bool
+}
+
 // WorkspaceSpec configures OS-level workspace containment for sandbox-less
 // tools and shells.
 type WorkspaceSpec struct {
 	// Provider, if set to codex/claude/agy, causes WrapCommand to refuse
 	// wrapping so OS sandboxes are never nested over provider sandboxes.
 	Provider string
-	// WorktreeRoot is the lane's writable repository checkout.
+	// WorktreeRoot is the lane's writable directory (checkout root or subdir).
 	WorktreeRoot string
+	// GitRepoRoot is the git toplevel holding .git (resolved automatically when
+	// empty so starting inside a subdirectory still protects <repo>/.git).
+	GitRepoRoot string
 	// TmpDir is the session temporary directory (defaults to os.TempDir()).
 	TmpDir string
 	// HomeDir overrides os.UserHomeDir() for sensitive $HOME denial rules.
@@ -247,19 +344,22 @@ type WorkspaceSpec struct {
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
 	AutoDiscoverSecrets bool
-	// GitDir and GitCommonDir protect hooks and config in standalone repos and
-	// linked worktrees. Resolved automatically when empty.
-	GitDir       string
-	GitCommonDir string
-	// DenyNetwork disables outbound networking (on Seatbelt, unless ProxyPort > 0;
-	// on Linux bwrap, adds --unshare-net).
+	// GitDir, GitCommonDir, HooksPath, and GitPointerFile protect hooks,
+	// config, commondir, modules, and .git pointer files in standalone repos
+	// and linked worktrees. Resolved automatically when empty.
+	GitDir         string
+	GitCommonDir   string
+	HooksPath      string
+	GitPointerFile bool
+	// DenyNetwork disables outbound networking (on Seatbelt via (deny network*),
+	// blocking Unix sockets as well; on Linux bwrap via --unshare-net).
 	DenyNetwork bool
 	// ProxyPort, when > 0 on Seatbelt, limits outbound TCP to localhost:<ProxyPort>.
 	ProxyPort int
 }
 
-// PrepareWorkspaceSpec resolves symlinks, git admin paths, and repository secret
-// paths for spec.
+// PrepareWorkspaceSpec resolves symlinks, git boundary paths (including
+// git toplevel and core.hooksPath), and repository secret paths for spec.
 func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matcher) (WorkspaceSpec, error) {
 	if ProviderHasNativeSandbox(spec.Provider) {
 		return WorkspaceSpec{}, fmt.Errorf("%w: provider %q manages its own sandbox", ErrNestedSandbox, spec.Provider)
@@ -298,11 +398,17 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	}
 
 	if spec.GitDir == "" && spec.GitCommonDir == "" {
-		gitDir, commonDir, _, gErr := ResolveGitPaths(spec.WorktreeRoot)
+		gb, gErr := ResolveGitBoundary(spec.WorktreeRoot, spec.HomeDir)
 		if gErr == nil {
-			spec.GitDir = gitDir
-			spec.GitCommonDir = commonDir
+			spec.GitRepoRoot = gb.RepoRoot
+			spec.GitDir = gb.GitDir
+			spec.GitCommonDir = gb.GitCommonDir
+			spec.HooksPath = gb.HooksPath
+			spec.GitPointerFile = gb.PointerFile
 		}
+	}
+	if spec.GitRepoRoot == "" {
+		spec.GitRepoRoot = spec.WorktreeRoot
 	}
 
 	if spec.AutoDiscoverSecrets && len(spec.RepoSecretFiles) == 0 && len(spec.RepoSecretDirs) == 0 {
@@ -382,8 +488,9 @@ func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, err
 // BuildSeatbeltProfile renders a macOS SBPL profile that:
 //   - Restricts writes to WorktreeRoot + TmpDir (+ /dev/null, /dev/zero, /dev/tty, /dev/fd)
 //   - Denies reads of sensitive $HOME paths and repository secrets (without blocking Keychain)
-//   - Denies writes, unlinks, links, and clones of .git/hooks|config and <git-common-dir>/hooks|config
-//   - Optionally restricts network to localhost:<ProxyPort> or denies network completely
+//   - Denies writes, unlinks, links, and clones of .git/hooks|config|commondir|modules,
+//     configured core.hooksPath, worktrees/*/config.worktree, and .git pointer files
+//   - Optionally restricts network to localhost:<ProxyPort> or denies network completely (incl. Unix sockets)
 func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 	if spec.WorktreeRoot == "" {
 		return "", errors.New("sandbox: worktree root is required for seatbelt profile")
@@ -433,10 +540,11 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 		}
 	}
 
-	// Deny writes/unlinks/links/clones on .git/hooks|config and <git-common-dir>/hooks|config.
-	gitHookDirs, gitConfigFiles, gitProtectedParents := protectedGitPaths(spec)
-	if len(gitHookDirs)+len(gitConfigFiles) > 0 {
-		if err := writeSBPLRule(&b, "file-write* file-write-unlink file-link file-clone", gitConfigFiles, gitHookDirs); err != nil {
+	// Deny writes/unlinks/links/clones on git administrative dirs, config files,
+	// core.hooksPath, modules, commondir, and .git pointer files.
+	gitProtectedDirs, gitProtectedFiles, gitProtectedParents := protectedGitPaths(spec)
+	if len(gitProtectedDirs)+len(gitProtectedFiles) > 0 {
+		if err := writeSBPLRule(&b, "file-write* file-write-unlink file-link file-clone", gitProtectedFiles, gitProtectedDirs); err != nil {
 			return "", err
 		}
 	}
@@ -446,7 +554,7 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 		}
 	}
 
-	// Network restriction.
+	// Network restriction: (deny network*) blocks TCP/UDP and Unix domain sockets.
 	if spec.ProxyPort > 0 {
 		b.WriteString("(deny network*)\n")
 		b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
@@ -461,7 +569,8 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 }
 
 // BuildBwrapArgs builds Linux bubblewrap argv flags (before "-- <cmd>") for
-// workspace containment.
+// workspace containment. Nonexistent paths are omitted from --tmpfs / --ro-bind
+// overlays because bwrap aborts launch on missing mount targets.
 func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	if spec.WorktreeRoot == "" {
 		return nil, errors.New("sandbox: worktree root is required for bwrap")
@@ -476,33 +585,59 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		args = append(args, "--bind", spec.TmpDir, spec.TmpDir)
 	}
 
-	// Hide sensitive $HOME directories with empty tmpfs mounts.
-	for _, hdir := range protectedHomePaths(spec.HomeDir) {
-		args = append(args, "--tmpfs", hdir)
+	// Mask existing sensitive $HOME directories (--tmpfs) and files (--ro-bind /dev/null).
+	for _, hpath := range protectedHomePaths(spec.HomeDir) {
+		info, err := os.Lstat(hpath)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			args = append(args, "--tmpfs", hpath)
+		} else {
+			args = append(args, "--ro-bind", "/dev/null", hpath)
+		}
 	}
 
-	// Hide repository secret directories with empty tmpfs mounts and secret
-	// files with read-only /dev/null overlays.
+	// Hide existing repository secret directories and secret files.
 	for _, sdir := range dedupeSorted(spec.RepoSecretDirs) {
-		args = append(args, "--tmpfs", sdir, "--remount-ro", sdir)
+		if info, err := os.Lstat(sdir); err == nil && info.IsDir() {
+			args = append(args, "--tmpfs", sdir, "--remount-ro", sdir)
+		}
 	}
 	for _, sfile := range dedupeSorted(spec.RepoSecretFiles) {
-		args = append(args, "--ro-bind", "/dev/null", sfile)
+		if info, err := os.Lstat(sfile); err == nil && !info.IsDir() {
+			args = append(args, "--ro-bind", "/dev/null", sfile)
+		}
 	}
 
-	// Overlay .git/hooks|config and <git-common-dir>/hooks|config read-only empty.
-	gitHookDirs, gitConfigFiles, _ := protectedGitPaths(spec)
-	for _, hdir := range gitHookDirs {
-		args = append(args, "--tmpfs", hdir, "--remount-ro", hdir)
+	// Overlay existing git hooks, modules, core.hooksPath, config files, and .git pointer file.
+	gitProtectedDirs, gitProtectedFiles, _ := protectedGitPaths(spec)
+	repoDotGit := ""
+	if repoRoot := gitRepoRootOf(spec); repoRoot != "" {
+		repoDotGit = filepath.Join(repoRoot, ".git")
 	}
-	for _, cfgFile := range gitConfigFiles {
-		args = append(args, "--ro-bind", "/dev/null", cfgFile)
+	for _, hdir := range gitProtectedDirs {
+		if info, err := os.Lstat(hdir); err == nil && info.IsDir() {
+			args = append(args, "--tmpfs", hdir, "--remount-ro", hdir)
+		}
+	}
+	for _, cfgFile := range gitProtectedFiles {
+		info, err := os.Lstat(cfgFile)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if spec.GitPointerFile && cfgFile == repoDotGit {
+			// Preserve readable gitdir: content while making the pointer file read-only.
+			args = append(args, "--ro-bind", cfgFile, cfgFile)
+		} else {
+			args = append(args, "--ro-bind", "/dev/null", cfgFile)
+		}
 	}
 
 	if spec.DenyNetwork || spec.ProxyPort <= 0 {
 		args = append(args, "--unshare-net")
 	}
-	args = append(args, "--new-session", "--die-with-parent")
+	args = append(args, "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent")
 	return args, nil
 }
 
@@ -591,59 +726,205 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 	return sortedMapKeys(fileSet), sortedMapKeys(dirSet), nil
 }
 
-// ResolveGitPaths resolves the git directory and git common directory for
-// worktreeRoot (handling both regular .git directories and linked worktree .git files).
-func ResolveGitPaths(worktreeRoot string) (gitDir, gitCommonDir string, isWorktree bool, err error) {
-	realRoot, err := filepath.EvalSymlinks(worktreeRoot)
+// ResolveGitBoundary walks upward from startDir to find the git toplevel and
+// resolves the git dir, git common dir, pointer-file flag, and core.hooksPath.
+func ResolveGitBoundary(startDir, homeDir string) (GitBoundary, error) {
+	realStart, err := filepath.EvalSymlinks(startDir)
 	if err != nil {
-		return "", "", false, err
+		return GitBoundary{}, err
 	}
-	dotGit := filepath.Join(realRoot, ".git")
-	info, err := os.Lstat(dotGit)
+	repoRoot, dotGit, info, err := findGitEntryUpward(realStart)
 	if err != nil {
-		return "", "", false, err
+		return GitBoundary{}, err
 	}
+	gb := GitBoundary{RepoRoot: repoRoot}
 	if info.IsDir() {
-		return dotGit, dotGit, false, nil
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > 4096 {
-		return "", "", false, errors.New("sandbox: invalid .git pointer file")
-	}
-	raw, err := readBoundedRegular(dotGit, 4096)
-	if err != nil {
-		return "", "", false, err
-	}
-	line, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
-	rawDir, ok := strings.CutPrefix(strings.TrimSpace(line), "gitdir:")
-	if !ok {
-		return "", "", false, errors.New("sandbox: .git file missing gitdir prefix")
-	}
-	gdir := strings.TrimSpace(rawDir)
-	if gdir == "" {
-		return "", "", false, errors.New("sandbox: empty gitdir in .git file")
-	}
-	if !filepath.IsAbs(gdir) {
-		gdir = filepath.Join(realRoot, gdir)
-	}
-	gdir = filepath.Clean(gdir)
-	if resolved, rErr := filepath.EvalSymlinks(gdir); rErr == nil {
-		gdir = resolved
-	}
-
-	common := gdir
-	if cRaw, cErr := readBoundedRegular(filepath.Join(gdir, "commondir"), 4096); cErr == nil {
-		if rel := strings.TrimSpace(string(cRaw)); rel != "" {
-			if filepath.IsAbs(rel) {
-				common = filepath.Clean(rel)
-			} else {
-				common = filepath.Clean(filepath.Join(gdir, rel))
-			}
-			if resolved, rErr := filepath.EvalSymlinks(common); rErr == nil {
-				common = resolved
+		gb.GitDir = dotGit
+		gb.GitCommonDir = dotGit
+	} else {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > 4096 {
+			return GitBoundary{}, errors.New("sandbox: invalid .git pointer file")
+		}
+		raw, rErr := readBoundedRegular(dotGit, 4096)
+		if rErr != nil {
+			return GitBoundary{}, rErr
+		}
+		line, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
+		rawDir, ok := strings.CutPrefix(strings.TrimSpace(line), "gitdir:")
+		if !ok {
+			return GitBoundary{}, errors.New("sandbox: .git file missing gitdir prefix")
+		}
+		gdir := strings.TrimSpace(rawDir)
+		if gdir == "" {
+			return GitBoundary{}, errors.New("sandbox: empty gitdir in .git file")
+		}
+		if !filepath.IsAbs(gdir) {
+			gdir = filepath.Join(repoRoot, gdir)
+		}
+		gdir = filepath.Clean(gdir)
+		if resolved, sErr := filepath.EvalSymlinks(gdir); sErr == nil {
+			gdir = resolved
+		}
+		common := gdir
+		if cRaw, cErr := readBoundedRegular(filepath.Join(gdir, "commondir"), 4096); cErr == nil {
+			if rel := strings.TrimSpace(string(cRaw)); rel != "" {
+				if filepath.IsAbs(rel) {
+					common = filepath.Clean(rel)
+				} else {
+					common = filepath.Clean(filepath.Join(gdir, rel))
+				}
+				if resolved, sErr := filepath.EvalSymlinks(common); sErr == nil {
+					common = resolved
+				}
 			}
 		}
+		gb.GitDir = gdir
+		gb.GitCommonDir = common
+		gb.IsWorktree = true
+		gb.PointerFile = true
 	}
-	return gdir, common, true, nil
+
+	gb.HooksPath = resolveCoreHooksPath(gb, homeDir)
+	return gb, nil
+}
+
+// ResolveGitPaths preserves the compact signature for callers inspecting
+// gitDir, gitCommonDir, and isWorktree.
+func ResolveGitPaths(worktreeRoot string) (gitDir, gitCommonDir string, isWorktree bool, err error) {
+	gb, err := ResolveGitBoundary(worktreeRoot, "")
+	if err != nil {
+		return "", "", false, err
+	}
+	return gb.GitDir, gb.GitCommonDir, gb.IsWorktree, nil
+}
+
+func findGitEntryUpward(start string) (repoRoot, dotGit string, info os.FileInfo, err error) {
+	for dir := filepath.Clean(start); ; {
+		candidate := filepath.Join(dir, ".git")
+		if st, sErr := os.Lstat(candidate); sErr == nil {
+			return dir, candidate, st, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", "", nil, os.ErrNotExist
+		}
+		dir = parent
+	}
+}
+
+func resolveCoreHooksPath(gb GitBoundary, homeDir string) string {
+	var candidates []string
+	if homeDir != "" {
+		candidates = append(candidates, filepath.Join(homeDir, ".gitconfig"))
+	}
+	if gb.GitCommonDir != "" {
+		candidates = append(candidates, filepath.Join(gb.GitCommonDir, "config"))
+	}
+	if gb.GitDir != "" && gb.GitDir != gb.GitCommonDir {
+		candidates = append(candidates,
+			filepath.Join(gb.GitDir, "config"),
+			filepath.Join(gb.GitDir, "config.worktree"),
+		)
+	}
+	if gb.GitCommonDir != "" {
+		candidates = append(candidates, filepath.Join(gb.GitCommonDir, "config.worktree"))
+	}
+
+	var hooksVal string
+	for _, cfgPath := range candidates {
+		if v, ok := parseCoreHooksPathFromConfig(cfgPath); ok {
+			hooksVal = v
+		}
+	}
+	if hooksVal == "" {
+		return ""
+	}
+	if hooksVal == "~" && homeDir != "" {
+		hooksVal = homeDir
+	} else if rest, ok := strings.CutPrefix(hooksVal, "~/"); ok && homeDir != "" {
+		hooksVal = filepath.Join(homeDir, rest)
+	}
+	if !filepath.IsAbs(hooksVal) {
+		hooksVal = filepath.Join(gb.RepoRoot, hooksVal)
+	}
+	hooksVal = filepath.Clean(hooksVal)
+	if resolved, err := filepath.EvalSymlinks(hooksVal); err == nil {
+		return resolved
+	}
+	return hooksVal
+}
+
+func parseCoreHooksPathFromConfig(cfgPath string) (string, bool) {
+	info, err := os.Lstat(cfgPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", false
+	}
+	raw, err := readBoundedRegular(cfgPath, maxGitConfigBytes)
+	if err != nil {
+		return "", false
+	}
+	section := ""
+	var found string
+	var ok bool
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			if end := strings.IndexByte(trimmed, ']'); end > 0 {
+				section = strings.ToLower(strings.TrimSpace(trimmed[1:end]))
+			}
+			continue
+		}
+		if section != "core" {
+			continue
+		}
+		key, val, hasEq := strings.Cut(trimmed, "=")
+		if !hasEq || !strings.EqualFold(strings.TrimSpace(key), "hookspath") {
+			continue
+		}
+		val = stripGitConfigComment(strings.TrimSpace(val))
+		val = strings.TrimSpace(val)
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		if val != "" {
+			found = val
+			ok = true
+		}
+	}
+	return found, ok
+}
+
+func stripGitConfigComment(val string) string {
+	inQuote := byte(0)
+	escaped := false
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if inQuote != 0 {
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inQuote = c
+			continue
+		}
+		if c == '#' || c == ';' {
+			return val[:i]
+		}
+	}
+	return val
 }
 
 func readBoundedRegular(path string, limit int64) ([]byte, error) {
@@ -681,17 +962,45 @@ func protectedHomePaths(home string) []string {
 	return dedupeSorted(out)
 }
 
-func protectedGitPaths(spec WorkspaceSpec) (hookDirs, configFiles, parents []string) {
+func gitRepoRootOf(spec WorkspaceSpec) string {
+	if spec.GitRepoRoot != "" {
+		return spec.GitRepoRoot
+	}
+	return spec.WorktreeRoot
+}
+
+func protectedGitPaths(spec WorkspaceSpec) (dirs, files, parents []string) {
 	addGitRoot := func(dir string) {
 		if dir == "" {
 			return
 		}
-		hookDirs = append(hookDirs, filepath.Join(dir, "hooks"))
-		configFiles = append(configFiles, filepath.Join(dir, "config"))
+		dirs = append(dirs,
+			filepath.Join(dir, "hooks"),
+			filepath.Join(dir, "modules"),
+		)
+		files = append(files,
+			filepath.Join(dir, "config"),
+			filepath.Join(dir, "commondir"),
+			filepath.Join(dir, "config.worktree"),
+		)
 		parents = append(parents, dir)
+		if entries, err := os.ReadDir(filepath.Join(dir, "worktrees")); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					files = append(files, filepath.Join(dir, "worktrees", ent.Name(), "config.worktree"))
+				}
+			}
+		}
 	}
-	if spec.WorktreeRoot != "" {
-		dotGit := filepath.Join(spec.WorktreeRoot, ".git")
+	if repoRoot := gitRepoRootOf(spec); repoRoot != "" {
+		dotGit := filepath.Join(repoRoot, ".git")
+		if spec.GitPointerFile {
+			files = append(files, dotGit)
+		} else {
+			if st, err := os.Lstat(dotGit); err == nil && !st.IsDir() {
+				files = append(files, dotGit)
+			}
+		}
 		addGitRoot(dotGit)
 	}
 	if spec.GitDir != "" {
@@ -700,7 +1009,11 @@ func protectedGitPaths(spec WorkspaceSpec) (hookDirs, configFiles, parents []str
 	if spec.GitCommonDir != "" {
 		addGitRoot(spec.GitCommonDir)
 	}
-	return dedupeSorted(hookDirs), dedupeSorted(configFiles), dedupeSorted(parents)
+	if spec.HooksPath != "" {
+		dirs = append(dirs, spec.HooksPath)
+		parents = append(parents, filepath.Dir(spec.HooksPath))
+	}
+	return dedupeSorted(dirs), dedupeSorted(files), dedupeSorted(parents)
 }
 
 func ancestorDirs(files, dirs []string) []string {
