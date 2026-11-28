@@ -39,6 +39,7 @@ This document provides a complete reference for MANVI's command-line interface, 
 | **Code Graph Status** | `manvi map status` | Report code graph freshness, indexed symbols, areas, and rule permissiveness. |
 | **Wire Probe** | `manvi probe PROVIDER` | Dispatch a live test request with a real tool call to certify provider wire contracts. |
 | **Mark** | `manvi logo [--svg]` | Draw the Fold M mark in the terminal from block characters, or print the published SVG. |
+| **Durable Log** | `manvi logs [--path] [--tail N] [--json]` | Print where `manvi serve` keeps its redacted, 7-day log, list its files, and with `--tail N` print the last N lines. `--json` prints one object. Reads a directory only; never opens or creates a log. See [Logs](#logs). |
 
 ---
 
@@ -192,6 +193,14 @@ held in the harness's credential store ahead of the environment outranks all of 
 | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `gemini` | In that order. A Google Cloud console API key; the same `x-goog-api-key` header either way. |
 | `LOCAL_API_KEY`, `OPENAI_API_KEY` | `local` | Optional: a local server that checks no key needs none. `OPENAI_API_KEY` is honoured only for a base URL on this machine, so a key set for another vendor's service is never sent to an arbitrary host. |
 | `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` | none | Never sent anywhere by the harness. They are read so the output scrubber of the quick-action commands can redact their values from what a command prints. |
+
+**Logging.** Read by `manvi serve` and `manvi logs`; see [Logs](#logs).
+
+| Variable | Effect |
+|---|---|
+| `MANVI_LOG_DIR` | Absolute directory for the log. A relative value is refused (it could land inside a repository) and file logging stays off, with one line on stderr saying so. |
+| `MANVI_FILE_LOG` | `0`, `false`, `off` or `no` turns the file log off. |
+| `MANVI_LOG_LEVEL` | `debug`, `info` (default), `warn` or `error`: the file log's threshold. |
 
 **Endpoints.**
 
@@ -627,7 +636,7 @@ or by listing it in MANVI_MCP_TRUST. Read the command above before you do: autho
 
 Commands that keep state prepare the repository in which they run, so there is no separate init step: the bare `manvi` face, `tui`, `run`, `reflect`, `serve`, `watch`, `doctor`, `tool`, `allow`, `lease list|acquire|release`, and `map build|rebuild`.
 
-Every other command leaves the working tree exactly as it found it: `help`, `version`, `flags`, `logo`, `providers`, `tools`, `local`, `probe`, `check`, `map status`, `pull`/`push`/`issues`, `gusset-check`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
+Every other command leaves the working tree exactly as it found it: `help`, `version`, `flags`, `logo`, `logs`, `providers`, `tools`, `local`, `probe`, `check`, `map status`, `pull`/`push`/`issues`, `gusset-check`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
 
 | Step | Behavior |
 |---|---|
@@ -638,3 +647,21 @@ Every other command leaves the working tree exactly as it found it: `help`, `ver
 The repository-wide rules earlier releases appended (`*.sqlite`, `*.db`, `.claude*`, `.cursor/`, `logs/`, `node_modules/`, `.env*`, and so on) are no longer written. A repository that already received them keeps them, and can delete any it does not want. The reasoning is recorded beside `Sections` in `manvi/bootstrap/bootstrap.go`.
 
 To disable automatic working-tree modifications, set `MANVI_HARNESS_INIT_ENABLED=false`.
+
+---
+
+## Logs
+
+`manvi serve` runs as a sidecar of a host (Waylode, an editor) that usually discards its stderr, so a failure left no trace. It now keeps a durable log. Nothing else does: the face, `run`, `watch`, `doctor` and the other commands write to the terminal or CI log that started them, as before. There is no hook or MCP-server mode in this binary.
+
+| | |
+|---|---|
+| **Location** | macOS `~/Library/Logs/Manvi/manvi.log`; Windows `%LOCALAPPDATA%\Manvi\logs\manvi.log`; elsewhere `$XDG_STATE_HOME/manvi/logs/manvi.log` (default `~/.local/state/manvi/logs/`). `MANVI_LOG_DIR` moves it; `manvi logs --path` prints the directory in force. The directory is created `0700` and the file `0600`; a symlink or non-regular file in its place is refused. |
+| **Format** | One line per record: `<RFC3339 UTC> <LEVEL> [<target>] <message>` plus any `key=value` pairs, bracketed by a `--- manvi serve start pid N ---` line and a `--- manvi serve end pid N (outcome ok or exit N) ---` line. Targets: `serve` (lifecycle), `stderr` (every line `manvi serve` writes to stderr, including the final error and a recovered panic's stack), `desktop` (the native broker's stderr). Lines are redacted for credentials before they are written. stdout, the protocol channel, is never written to. |
+| **Retention** | Rotated at 2 MiB or at the UTC day change. Archives older than 7 days are removed, then the oldest until the directory is under 64 MiB. Only `manvi serve` prunes, and only files named `manvi.*.log`. |
+| **Settings** | `MANVI_LOG_DIR`, `MANVI_FILE_LOG=0`, `MANVI_LOG_LEVEL`; see [Other environment variables](#other-environment-variables-the-process-reads). |
+| **Reading** | `manvi logs` (files and retention), `manvi logs --tail 200`, `manvi logs --json --tail 200` (one object: `dir`, `enabled`, `retention`, `files`, and `tail`). `manvi doctor` has a `log` row naming the directory or saying file logging is off. |
+
+**The native broker.** The Go host starts `manvi-desktop serve` as a child, and its stderr was discarded. It is now copied line by line, bounded and redacted, into the log under `[desktop]`. The log is a diagnostic sink, not evidence: broker stderr still never reaches a tool result, the transcript, the session log or a model, and the log is never read back by the harness. It leaves the machine only if you hand the file over. (No code path in this tree starts the broker yet; `manvi serve` registers the sink so the first caller that does is captured.)
+
+**Filing an issue, or handing the log to an agent.** Run `manvi logs --json --tail 500` and save the output (or attach `manvi.log` itself), and say which host launched `manvi serve`. Redaction is pattern-based and best-effort: read the file before you publish it. DevCouncil keeps its own log (`~/Library/Logs/DevCouncil`, `devcouncil logs`) and so does Waylode (`~/Library/Logs/Waylode`); a failure that crosses products may be in more than one.

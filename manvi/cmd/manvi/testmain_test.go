@@ -38,6 +38,17 @@ func TestMain(m *testing.M) {
 			}
 		}
 	}
+	// The built binaries this package starts (`manvi serve`) are not test
+	// binaries, so the durable log's own "go test" guard does not cover them:
+	// without this they would write ~/Library/Logs/Manvi. A child inherits
+	// os.Environ(); a test that wants the log sets MANVI_FILE_LOG and
+	// MANVI_LOG_DIR itself.
+	if err := os.Setenv(logDisableEnv, "0"); err != nil {
+		panic("disabling the durable log: " + err.Error())
+	}
+	if err := os.Unsetenv(logDirEnv); err != nil {
+		panic("clearing " + logDirEnv + ": " + err.Error())
+	}
 	isolated, err := os.MkdirTemp("", "manvi-user-config-")
 	if err != nil {
 		panic("creating an isolated user config directory: " + err.Error())

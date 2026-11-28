@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -89,5 +90,20 @@ func TestAPanicWithNoValueIsStillCaught(t *testing.T) {
 	}
 	if opErr.Code != ErrInternal {
 		t.Errorf("code = %q, want %q", opErr.Code, ErrInternal)
+	}
+}
+
+// The stack of a recovered panic goes where the process's diagnostics go, so a
+// host that discards stderr can still be given one from the durable log.
+func TestRecoveredToWritesTheStackToTheNamedStream(t *testing.T) {
+	var diagnostics bytes.Buffer
+	_, opErr := recoveredTo(&diagnostics, func() (any, *Error) { panic("boom") })
+	if opErr == nil || opErr.Code != ErrInternal {
+		t.Fatalf("opErr = %v", opErr)
+	}
+	for _, want := range []string{"manvi serve: internal defect: boom", "goroutine"} {
+		if !strings.Contains(diagnostics.String(), want) {
+			t.Errorf("diagnostics lack %q:\n%s", want, diagnostics.String())
+		}
 	}
 }

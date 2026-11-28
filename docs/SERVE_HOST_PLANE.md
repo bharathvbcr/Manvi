@@ -643,3 +643,4 @@ To embed MANVI in a VS Code extension, JetBrains plugin, or Python script:
 3. Stream file writes and command attempts through `policy.check.file` and `policy.check.command` before performing disk IO.
 4. Optionally call `local.scan` to discover runnable local servers before probing capabilities.
 5. Pass model completions through `chat.settle` to transparently recover function calls and sanitize chain-of-thought blocks.
+6. Do not rely on its stderr. `manvi serve` mirrors it, and the native broker's, into a redacted 7-day log (`manvi logs --path`; `MANVI_LOG_DIR`, `MANVI_FILE_LOG=0`). Set `MANVI_FILE_LOG=0` in the spawn environment if the host must leave no file. See [Logs](CLI_AND_CONFIGURATION.md#logs).
