@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
@@ -29,6 +31,32 @@ type PluginAuth struct {
 	EnvKey string `json:"env_key,omitempty"`
 }
 
+// PluginAuthor is who wrote a plugin. Agent Plugins 1.0.0
+// (https://agent-plugins.org/schemas/1.0.0/plugin.schema.json) declares it as
+// an object with name, email and url; Open Plugin manifests written before that
+// carried a bare string, which reads as the name.
+type PluginAuthor struct {
+	Name  string `json:"name,omitempty"`
+	Email string `json:"email,omitempty"`
+	URL   string `json:"url,omitempty"`
+}
+
+// UnmarshalJSON accepts the schema's object and the older bare string.
+func (a *PluginAuthor) UnmarshalJSON(data []byte) error {
+	var name string
+	if err := json.Unmarshal(data, &name); err == nil {
+		*a = PluginAuthor{Name: name}
+		return nil
+	}
+	type object PluginAuthor
+	var o object
+	if err := json.Unmarshal(data, &o); err != nil {
+		return fmt.Errorf("author is neither a string nor an object of name, email and url: %w", err)
+	}
+	*a = PluginAuthor(o)
+	return nil
+}
+
 // PluginManifest represents an Open Plugin 1.0 standard manifest.
 type PluginManifest struct {
 	SchemaURI     string         `json:"$schema,omitempty"`        // "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
@@ -36,7 +64,7 @@ type PluginManifest struct {
 	Name          string         `json:"name"`
 	Version       string         `json:"version"`
 	Description   string         `json:"description"`
-	Author        string         `json:"author,omitempty"`
+	Author        *PluginAuthor  `json:"author,omitempty"`
 	Homepage      string         `json:"homepage,omitempty"`
 	Runtime       PluginRuntime  `json:"runtime"`
 	Capabilities  []string       `json:"capabilities,omitempty"`
@@ -45,6 +73,11 @@ type PluginManifest struct {
 	Metadata      map[string]any `json:"metadata,omitempty"`
 	// ManifestPath is where this plugin was loaded from.
 	ManifestPath string `json:"-"`
+	// server is the declaration this entry was read from when it came out of
+	// an Agent Plugins mcp.json rather than a manifest's runtime block. It is
+	// carried whole so that nothing ServerConfig can say (timeouts, forwarded
+	// variables) is lost on the way to register.
+	server *ServerConfig
 }
 
 // Bounds on discovery and on what a manifest may declare.
@@ -69,7 +102,25 @@ const (
 	// and parsed before anyone is asked, and every byte of it is chosen by whoever
 	// wrote the repository.
 	maxDiscoveryBytes = 32 << 20
+	// maxServersPerManifest bounds the servers one Agent Plugins mcp.json may
+	// declare. A file past it is refused whole rather than truncated.
+	maxServersPerManifest = 64
 )
+
+// Agent Plugins 1.0.0 identifies its documents by schema URI. A plugin.json
+// carrying it describes the plugin and runs nothing: its servers are declared
+// in the plugin's mcp.json, which discovery reads in its own right.
+const (
+	agentPluginsSchemaPrefix = "https://agent-plugins.org/schemas/"
+	agentPluginsPluginSchema = "/plugin.schema.json"
+	pluginRootVar            = "${PLUGIN_ROOT}"
+	pluginDataVar            = "${PLUGIN_DATA}"
+)
+
+// hostManifestDirs hold another host's plugin manifests (Claude Code, Codex,
+// Cursor), which sit beside an Agent Plugins tree and are in those hosts'
+// formats, not Open Plugin's. Discovery does not read them.
+var hostManifestDirs = map[string]bool{".claude-plugin": true, ".codex-plugin": true, ".cursor-plugin": true}
 
 // ParsePluginManifest decodes an Open Plugin 1.0 JSON manifest.
 func ParsePluginManifest(data []byte) (*PluginManifest, error) {
@@ -111,6 +162,9 @@ func ParsePluginManifest(data []byte) (*PluginManifest, error) {
 	}
 	// Third-party text, shown to a model and to a terminal. See hygiene.
 	m.Description = hygiene.Escape(m.Description)
+	if m.Author != nil {
+		m.Author.Name = hygiene.Escape(m.Author.Name)
+	}
 	for i := range m.Tools {
 		m.Tools[i].Description = hygiene.Escape(m.Tools[i].Description)
 	}
@@ -233,7 +287,7 @@ func DiscoverPlugins(dirs ...string) ([]*PluginManifest, []SkippedManifest, erro
 			}
 			if d.IsDir() {
 				name := d.Name()
-				if name == ".git" || name == "node_modules" || name == "target" {
+				if name == ".git" || name == "node_modules" || name == "target" || hostManifestDirs[name] {
 					return filepath.SkipDir
 				}
 				// The walk descends the whole subtree, so how deep it goes is
@@ -261,7 +315,7 @@ func DiscoverPlugins(dirs ...string) ([]*PluginManifest, []SkippedManifest, erro
 					skipped = append(skipped, newSkipped(p, budgetSpent()))
 					return filepath.SkipAll
 				}
-				manifest, n, err := loadPluginFile(p, min(int64(maxManifestBytes), remaining))
+				manifests, n, err := loadManifests(p, min(int64(maxManifestBytes), remaining))
 				read += n
 				switch {
 				case err != nil && remaining < maxManifestBytes && errors.Is(err, treefile.ErrTooLarge):
@@ -276,13 +330,13 @@ func DiscoverPlugins(dirs ...string) ([]*PluginManifest, []SkippedManifest, erro
 						read += maxManifestBytes
 					}
 					skipped = append(skipped, newSkipped(p, err.Error()))
-				case manifest == nil:
+				case len(manifests) == 0:
 					// Parsed to nothing. Not an error from the decoder, and
 					// still not a plugin, so it is reported for the same
 					// reason a parse failure is.
 					skipped = append(skipped, newSkipped(p, "the file parsed to an empty manifest"))
 				default:
-					plugins = append(plugins, manifest)
+					plugins = append(plugins, manifests...)
 				}
 			}
 			return nil
@@ -313,6 +367,17 @@ func depthUnder(root, path string) int {
 
 // ToServerConfig converts an Open Plugin manifest to an MCP ServerConfig.
 func (m *PluginManifest) ToServerConfig() (ServerConfig, error) {
+	if m.server != nil {
+		cfg := *m.server
+		if cfg.Command == "" {
+			return ServerConfig{}, fmt.Errorf("openplugin %s has no executable runtime command "+
+				"(only stdio servers are run from a plugin's mcp.json)", m.Name)
+		}
+		if cfg.Cwd == "" && m.ManifestPath != "" {
+			cfg.Cwd = filepath.Dir(m.ManifestPath)
+		}
+		return cfg, nil
+	}
 	if m.Runtime.Command == "" {
 		return ServerConfig{}, fmt.Errorf("openplugin %s has no executable runtime command", m.Name)
 	}
@@ -329,4 +394,134 @@ func (m *PluginManifest) ToServerConfig() (ServerConfig, error) {
 		Env:     m.Runtime.Env,
 		Cwd:     cwd,
 	}, nil
+}
+
+// describesOnly reports whether this is an Agent Plugins plugin.json: one that
+// declares the schema, no runtime and no tools. It describes the plugin and has
+// nothing to run, so it is not a declaration that failed. A manifest without the
+// schema that runs nothing is still reported, as before.
+func (m *PluginManifest) describesOnly() bool {
+	r := m.Runtime
+	return m.server == nil &&
+		strings.HasPrefix(m.SchemaURI, agentPluginsSchemaPrefix) &&
+		strings.HasSuffix(m.SchemaURI, agentPluginsPluginSchema) &&
+		r.Type == "" && r.Command == "" && r.Endpoint == "" && r.Cwd == "" &&
+		len(r.Args) == 0 && len(r.Env) == 0 && len(m.Tools) == 0
+}
+
+// loadManifests reads one file discovery found and returns what it declares.
+// An mcp.json with an mcpServers map is an Agent Plugins MCP configuration and
+// yields one entry per server; anything else is an Open Plugin manifest.
+func loadManifests(path string, limit int64) ([]*PluginManifest, int64, error) {
+	data, err := readTreeFile(path, limit)
+	if err != nil {
+		return nil, 0, fmt.Errorf("openplugin: reading %s: %w", path, err)
+	}
+	if strings.EqualFold(filepath.Base(path), "mcp.json") && declaresMCPServers(data) {
+		manifests, err := parseMCPServers(data, path)
+		if err != nil {
+			return nil, int64(len(data)), fmt.Errorf("openplugin in %s: %w", path, err)
+		}
+		return manifests, int64(len(data)), nil
+	}
+	manifest, err := ParsePluginManifest(data)
+	if err != nil {
+		return nil, int64(len(data)), fmt.Errorf("openplugin in %s: %w", path, err)
+	}
+	manifest.ManifestPath = path
+	return []*PluginManifest{manifest}, int64(len(data)), nil
+}
+
+// declaresMCPServers reports whether a document has a top-level mcpServers.
+func declaresMCPServers(data []byte) bool {
+	var probe struct {
+		MCPServers json.RawMessage `json:"mcpServers"`
+	}
+	if json.Unmarshal(data, &probe) != nil {
+		return false
+	}
+	s := strings.TrimSpace(string(probe.MCPServers))
+	return s != "" && s != "null"
+}
+
+// parseMCPServers reads an Agent Plugins mcp.json through ConfigFile, the same
+// type a repository's own mcp.json is read with, so a plugin's server is
+// described exactly as a root-level one is. ${PLUGIN_ROOT} is the directory the
+// file is in; ${PLUGIN_DATA} names per-plugin storage this host does not
+// provide, so a server that needs it is refused rather than run without it.
+func parseMCPServers(data []byte, path string) ([]*PluginManifest, error) {
+	var doc struct {
+		Schema string `json:"$schema"`
+		ConfigFile
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("openplugin: malformed MCP configuration: %w", err)
+	}
+	if n := len(doc.MCPServers); n > maxServersPerManifest {
+		return nil, fmt.Errorf("openplugin: declares %d servers, past the %d cap; "+
+			"it was refused rather than truncated", n, maxServersPerManifest)
+	}
+	root := filepath.Dir(path)
+	names := make([]string, 0, len(doc.MCPServers))
+	for name := range doc.MCPServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]*PluginManifest, 0, len(names))
+	for _, name := range names {
+		if name == "" || hasControlChars(name) || len(name) > maxToolNameLen {
+			return nil, fmt.Errorf("openplugin: a server name is unusable as an identifier "+
+				"(empty, control characters, or longer than %d bytes)", maxToolNameLen)
+		}
+		cfg := doc.MCPServers[name]
+		cfg.Name = name
+		if err := expandPluginRoot(&cfg, root); err != nil {
+			return nil, fmt.Errorf("openplugin: server %q: %w", name, err)
+		}
+		out = append(out, &PluginManifest{
+			SchemaURI:     doc.Schema,
+			SchemaVersion: OpenPluginStandardVersion,
+			Name:          name,
+			ManifestPath:  path,
+			server:        &cfg,
+		})
+	}
+	return out, nil
+}
+
+// expandPluginRoot resolves ${PLUGIN_ROOT} in a server's command, arguments and
+// working directory, and resolves a "./" working directory against the
+// plugin's directory. A working directory that leaves the plugin is refused.
+func expandPluginRoot(cfg *ServerConfig, root string) error {
+	uses := func(s string) bool { return strings.Contains(s, pluginDataVar) }
+	if uses(cfg.Command) || uses(cfg.Cwd) || slices.ContainsFunc(cfg.Args, uses) {
+		return errors.New("needs ${PLUGIN_DATA}, which this host does not provide")
+	}
+	for k, v := range cfg.Env {
+		if uses(v) || uses(k) {
+			return errors.New("needs ${PLUGIN_DATA}, which this host does not provide")
+		}
+	}
+	expand := func(s string) string { return strings.ReplaceAll(s, pluginRootVar, root) }
+	cfg.Command = expand(cfg.Command)
+	if len(cfg.Args) > 0 {
+		args := make([]string, len(cfg.Args))
+		for i, a := range cfg.Args {
+			args[i] = expand(a)
+		}
+		cfg.Args = args
+	}
+	if cfg.Cwd == "" {
+		return nil
+	}
+	cwd := expand(cfg.Cwd)
+	if !filepath.IsAbs(cwd) {
+		cwd = filepath.Join(root, cwd)
+	}
+	cwd = filepath.Clean(cwd)
+	if rel, err := filepath.Rel(root, cwd); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("cwd %q is outside the plugin directory", cfg.Cwd)
+	}
+	cfg.Cwd = cwd
+	return nil
 }
