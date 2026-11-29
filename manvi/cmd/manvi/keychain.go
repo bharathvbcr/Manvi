@@ -145,7 +145,7 @@ func (k *keychainFallback) refuseInheritedBaseURL() error {
 // Resolve reads the chosen account's key, once per process.
 func (k *keychainFallback) Resolve(provider string) (credentials.Secret, bool, error) {
 	a, handled, err := k.account(provider)
-	if !handled || err != nil {
+	if !handled || err != nil || a == nil {
 		return credentials.Secret{}, false, err
 	}
 	if err := k.refuseInheritedBaseURL(); err != nil {
@@ -175,6 +175,9 @@ func (k *keychainFallback) Status(provider string) (string, bool, bool, error) {
 	if !handled || err != nil {
 		return "", false, handled, err
 	}
+	if a == nil {
+		return "", false, false, nil
+	}
 	if err := k.refuseInheritedBaseURL(); err != nil {
 		return "", false, true, err
 	}
@@ -196,7 +199,7 @@ func anthropicWorkspace(provider string) string {
 		key, workspace = os.Getenv(credentials.AnthropicFallbackKeyEnv), os.Getenv(credentials.AnthropicFallbackWorkspaceEnv)
 	}
 	if strings.TrimSpace(key) == "" && activeKeychain != nil {
-		if a, handled, err := activeKeychain.account(provider); handled && err == nil {
+		if a, handled, err := activeKeychain.account(provider); handled && err == nil && a != nil {
 			return a.Workspace
 		}
 	}

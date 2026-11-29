@@ -159,7 +159,11 @@ func TestAFailedOperatorCommandStillShowsWhatItPrinted(t *testing.T) {
 // "exit status 1no git remotes found".
 func TestAMultiLineErrorKeepsItsLinesApartOnTheComposerFrame(t *testing.T) {
 	a := newSlashApp()
-	a.Current().Apply(ui.Event{Kind: ui.KindError, Text: "issue report failed: exit status 1\nno git remotes found"})
+	v := a.Current()
+	if v == nil {
+		t.Fatal("the slash app has no current view")
+	}
+	v.Apply(ui.Event{Kind: ui.KindError, Text: "issue report failed: exit status 1\nno git remotes found"})
 	text := bufferText(drawAt(a, 100, 30))
 	if strings.Contains(text, "1no git") {
 		t.Fatalf("the error's lines ran together:\n%s", text)

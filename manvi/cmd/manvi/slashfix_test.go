@@ -72,7 +72,11 @@ func TestTheFaceOffersUseTiersAndVersion(t *testing.T) {
 // it started with, so the switch took effect in no process that was running.
 func TestUseInTheFaceSwitchesTheRunningHost(t *testing.T) {
 	h, sink, uh := slashHost(t)
-	h.sessions["S1"].model = "stale-cloud-model"
+	s1 := h.sessions["S1"]
+	if s1 == nil {
+		t.Fatal("slashHost has no session S1")
+	}
+	s1.model = "stale-cloud-model"
 
 	if err := h.Command(context.Background(), "S1", "use", "local --base-url http://127.0.0.1:9/v1 --model m"); err != nil {
 		t.Fatal(err)
@@ -89,8 +93,10 @@ func TestUseInTheFaceSwitchesTheRunningHost(t *testing.T) {
 	if model, _, _ := h.reg.String(flags.LLMLocalModel); model != "m" {
 		t.Errorf("host registry local model = %q", model)
 	}
-	if got := h.sessions["S1"].model; got != "" {
-		t.Errorf("session still holds model %q: its provider would not be re-attached", got)
+	if s := h.sessions["S1"]; s == nil {
+		t.Fatal("session S1 is gone after use")
+	} else if s.model != "" {
+		t.Errorf("session still holds model %q: its provider would not be re-attached", s.model)
 	}
 }
 
