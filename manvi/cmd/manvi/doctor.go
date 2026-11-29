@@ -209,16 +209,15 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		if status.Provider == credentials.AnthropicFallback {
 			continue
 		}
-		if status.Present {
+		switch {
+		case status.Present && status.Length == 0:
+			// Found by its presence (the Keychain's), not read, so no length.
+			_, _ = fmt.Fprintf(out, "  %-15s credential from %s\n", status.Provider, status.Source)
+		case status.Present:
 			_, _ = fmt.Fprintf(out, "  %-15s credential from %s (%d chars)\n",
 				status.Provider, status.Source, status.Length)
-		} else {
+		default:
 			_, _ = fmt.Fprintf(out, "  %-15s no credential — %s\n", status.Provider, status.Detail)
-		}
-		if status.Provider == anthropic.Name && !status.Present {
-			if note := anthropicAccountNote(); note != "" {
-				_, _ = fmt.Fprintf(out, "  %-15s %s\n", "", note)
-			}
 		}
 		if status.Provider == anthropic.Name {
 			facts, fault := anthropicFallbackFacts(statuses, status.Present)

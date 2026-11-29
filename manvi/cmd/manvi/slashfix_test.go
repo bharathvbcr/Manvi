@@ -321,8 +321,6 @@ func TestAClosedPortStillSaysNothingAnswered(t *testing.T) {
 
 // --- keys kept by anthropic-account ---
 
-const accountHint = "anthropic-account exec -- manvi"
-
 func noAnthropicKey(t *testing.T) {
 	t.Helper()
 	for _, s := range credentials.NewResolver().Statuses() {
@@ -331,47 +329,6 @@ func noAnthropicKey(t *testing.T) {
 				t.Setenv(name, "")
 			}
 		}
-	}
-}
-
-func TestProvidersAndDoctorPointAnAccountKeyHolderAtExec(t *testing.T) {
-	uh := newUseHarness(t)
-	_ = uh
-	noAnthropicKey(t)
-	reg, err := newRegistry("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	anthropicFacts := func() string {
-		for _, r := range providerRows(reg) {
-			if r.name == "anthropic" {
-				return strings.Join(r.facts, " ")
-			}
-		}
-		t.Fatal("no anthropic row")
-		return ""
-	}
-	doctorOut := func() string {
-		var out bytes.Buffer
-		if err := doctor(&out, reg); err != nil {
-			t.Fatal(err)
-		}
-		return out.String()
-	}
-
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	if strings.Contains(anthropicFacts(), accountHint) || strings.Contains(doctorOut(), accountHint) {
-		t.Fatal("the hint appeared with no account registry on this machine")
-	}
-	if err := os.WriteFile(filepath.Join(home, ".anthropic-accounts"), []byte("main\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := anthropicFacts(); !strings.Contains(got, accountHint) {
-		t.Errorf("providers anthropic facts = %q, want the exec hint", got)
-	}
-	if got := doctorOut(); !strings.Contains(got, accountHint) {
-		t.Errorf("doctor has no exec hint:\n%s", got)
 	}
 }
 
@@ -440,27 +397,6 @@ func TestUseInTheFaceTellsTheStatusBarTheNewModel(t *testing.T) {
 // TestTheAccountHintIsSeparatedFromWhatToSet. The hint is a fact on the
 // anthropic row and "set ANTHROPIC_API_KEY" follows it on the same line; run
 // together they read as one garbled sentence.
-func TestTheAccountHintIsSeparatedFromWhatToSet(t *testing.T) {
-	_ = newUseHarness(t)
-	noAnthropicKey(t)
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	if err := os.WriteFile(filepath.Join(home, ".anthropic-accounts"), []byte("main\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	reg, err := newRegistry("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	if err := showProviders(&out, reg); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "manvi …' · set ANTHROPIC_API_KEY") {
-		t.Fatalf("providers output does not separate the hint from what to set:\n%s", out.String())
-	}
-}
-
 // TestUseInTheFaceReachesTheServerItNamed. /use moves the base URL at human
 // authority in the running registry; readiness has to treat that URL as the
 // one the operator named, and report that server rather than the default scan.

@@ -1,6 +1,6 @@
 //go:build !unix
 
-package main
+package anthropicaccount
 
 import (
 	"fmt"

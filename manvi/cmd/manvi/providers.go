@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,7 +56,7 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 
 	switch name {
 	case anthropic.Name:
-		adapter, err := anthropic.NewForWorkspace(env("ANTHROPIC_BASE_URL", ""), os.Getenv(credentials.AnthropicWorkspaceEnv), resolve)
+		adapter, err := anthropic.NewForWorkspace(env("ANTHROPIC_BASE_URL", ""), anthropicWorkspace(anthropic.Name), resolve)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", credentials.AnthropicWorkspaceEnv, err)
 		}
@@ -184,7 +183,7 @@ func armAnthropicFallback(adapter *anthropic.Adapter, resolver *credentials.Reso
 		return nil
 	}
 	err = adapter.SetFallback(anthropic.Fallback{
-		Workspace: os.Getenv(credentials.AnthropicFallbackWorkspaceEnv),
+		Workspace: anthropicWorkspace(credentials.AnthropicFallback),
 		Resolve:   func() (credentials.Secret, error) { return resolver.Resolve(credentials.AnthropicFallback) },
 		OnFailover: func() {
 			if notes != nil {
@@ -853,11 +852,15 @@ func providerRows(reg *flags.Registry) []providerRow {
 			row.state, row.facts = r.State, []string{r.Detail}
 		case status.Present:
 			row.state, row.source = stateReady, status.Source
-			row.facts = []string{plural(status.Length, "char")}
+			if status.Length > 0 {
+				// A key found by its presence (the Keychain's) was not read, so
+				// it has no length to report.
+				row.facts = []string{plural(status.Length, "char")}
+			}
 			if status.Provider == anthropic.Name {
 				// Reported here because a workspace the API will refuse is the
 				// difference between a key that works and one that 400s.
-				id, err := anthropic.ParseWorkspaceID(os.Getenv(credentials.AnthropicWorkspaceEnv))
+				id, err := anthropic.ParseWorkspaceID(anthropicWorkspace(anthropic.Name))
 				switch {
 				case err != nil:
 					row.state, row.facts = stateMisconfigured, []string{credentials.AnthropicWorkspaceEnv + ": " + err.Error()}
@@ -869,11 +872,6 @@ func providerRows(reg *flags.Registry) []providerRow {
 			row.state, row.setVars, row.doc = stateNotSet, status.EnvVars, status.Doc
 		default:
 			row.state, row.facts = stateUnavailable, []string{status.Detail}
-		}
-		if status.Provider == anthropic.Name && !status.Present {
-			if note := anthropicAccountNote(); note != "" {
-				row.facts = append(row.facts, note)
-			}
 		}
 		if status.Provider == anthropic.Name {
 			// Outside the Present case so a fallback set beside a missing
@@ -893,25 +891,6 @@ func providerRows(reg *flags.Registry) []providerRow {
 	return rows
 }
 
-// anthropicAccountNote explains an absent Anthropic key to an operator whose
-// keys are kept by anthropic-account, or "" when this machine has no registry of
-// one. That tool hands a key to the command it launches and to nothing else, so
-// a shell that did not start manvi through it finds no key, and "not set" alone
-// reads as a key never added. Only the registry's presence is checked, never its
-// contents, and no credential is looked up or read here.
-func anthropicAccountNote() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	// The registry file anthropic-account reads from the home directory.
-	info, err := os.Stat(filepath.Join(home, ".anthropic-accounts"))
-	if err != nil || !info.Mode().IsRegular() {
-		return ""
-	}
-	return "keys kept by anthropic-account reach manvi only through 'anthropic-account exec -- manvi …'"
-}
-
 // anthropicFallbackFacts describes the second Anthropic key from the statuses
 // — where it came from, its length and its workspace, never its value — or
 // names the fault that would make buildProvider refuse it. It answers for
@@ -926,10 +905,9 @@ func anthropicFallbackFacts(statuses []credentials.Status, primaryPresent bool) 
 			fallback = s
 		}
 	}
-	workspace := os.Getenv(credentials.AnthropicFallbackWorkspaceEnv)
 	if !fallback.Present {
 		switch {
-		case strings.TrimSpace(workspace) != "":
+		case strings.TrimSpace(os.Getenv(credentials.AnthropicFallbackWorkspaceEnv)) != "":
 			return nil, credentials.AnthropicFallbackWorkspaceEnv + " is set but " +
 				credentials.AnthropicFallbackKeyEnv + " is not, so there is no fallback for it to scope"
 		case primaryPresent:
@@ -941,11 +919,14 @@ func anthropicFallbackFacts(statuses []credentials.Status, primaryPresent bool) 
 		return nil, credentials.AnthropicFallbackKeyEnv + " is set but the primary key is not; " +
 			"the fallback is used only after the primary is refused for credit"
 	}
-	id, err := anthropic.ParseWorkspaceID(workspace)
+	id, err := anthropic.ParseWorkspaceID(anthropicWorkspace(credentials.AnthropicFallback))
 	if err != nil {
 		return nil, credentials.AnthropicFallbackWorkspaceEnv + ": " + err.Error()
 	}
-	fact := "fallback from " + fallback.Source + " (" + plural(fallback.Length, "char") + ")"
+	fact := "fallback from " + fallback.Source
+	if fallback.Length > 0 {
+		fact += " (" + plural(fallback.Length, "char") + ")"
+	}
 	if id != "" {
 		fact += " in workspace " + id
 	}

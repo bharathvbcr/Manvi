@@ -187,7 +187,7 @@ held in the harness's credential store ahead of the environment outranks all of 
 
 | Variable | Provider | Notes |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | `anthropic` | |
+| `ANTHROPIC_API_KEY` | `anthropic` | On macOS, when no Anthropic key is in the environment and `~/.anthropic-accounts` exists, manvi reads the key `anthropic-account` keeps in the Keychain (`anthropic-api-key-<name>`) for the account `anthropic-account exec` would choose from the working directory: `ANTHROPIC_ACCOUNT`, then a `.anthropic-account` marker, then the registry's first line; the second listed account is the fallback organisation. The workspace is that account's registry line, never `ANTHROPIC_WORKSPACE_ID`. The key is not sent when `ANTHROPIC_BASE_URL` is set, and a read that takes over 10 s (a locked Keychain) fails. `providers` and `doctor` check the item's presence without reading it. A key in the environment always wins. `MANVI_KEYCHAIN=off` turns the Keychain read off. |
 | `XAI_API_KEY`, `GROK_API_KEY` | `xai` | In that order. |
 | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `gemini` | In that order. A Google Cloud console API key; the same `x-goog-api-key` header either way. |
 | `LOCAL_API_KEY`, `OPENAI_API_KEY` | `local` | Optional: a local server that checks no key needs none. `OPENAI_API_KEY` is honoured only for a base URL on this machine, so a key set for another vendor's service is never sent to an arbitrary host. |

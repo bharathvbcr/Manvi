@@ -196,7 +196,12 @@ func (a *answerWriter) Underlying() io.Writer { return a.to }
 // Err reports the first write that did not land, or nil.
 func (a *answerWriter) Err() error { return a.err }
 
-func main() { os.Exit(exitStatus(os.Stdout, os.Stderr, os.Args[1:])) }
+func main() {
+	// Here and not in run, which tests drive: only the real process may read
+	// the Keychain.
+	installKeychainFallback()
+	os.Exit(exitStatus(os.Stdout, os.Stderr, os.Args[1:]))
+}
 
 // exitStatus runs one invocation and returns the status the process exits with.
 //
