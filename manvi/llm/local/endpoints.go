@@ -206,6 +206,13 @@ type ScanOptions struct {
 	// only needs to know that a server answered — and on for the listing an
 	// operator reads.
 	Capabilities bool
+	// IncludeIdle reports a server that answered its listing with no models
+	// instead of dropping it with the addresses that did not answer. It is
+	// off by default because the callers that choose where a run goes, or hand
+	// the list to a host, have always seen only servers with something to
+	// serve; the two reports that tell an operator what is on this machine
+	// turn it on.
+	IncludeIdle bool
 }
 
 // ScanConcurrency is how many endpoints one scan probes at once, and
@@ -324,6 +331,14 @@ func probeEndpoint(ctx context.Context, ep Endpoint, timeout time.Duration, opts
 		// would report a protected server as absent.
 		if refusedForCredential(err) {
 			return &Server{BaseURL: ep.BaseURL, Runtime: RuntimeUnidentified, AuthRequired: true}
+		}
+		// An empty listing is an answer too: Ollama with nothing pulled says
+		// {"data":[]}. Reported, when the caller asks, as a server serving no
+		// models, so it can be told from an address nobody answered.
+		if opts.IncludeIdle && errors.Is(err, ErrNoModelsListed) {
+			idle := &Server{BaseURL: ep.BaseURL}
+			idle.Runtime, idle.Version = a.identify(ctx)
+			return idle
 		}
 		return nil
 	}

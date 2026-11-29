@@ -13,9 +13,11 @@
 //	anthropic-account list [--json]
 //	anthropic-account doctor
 //
-// It is the "inject at launch" half of Manvi's env-only credential policy:
-// Manvi itself still reads its key only from the environment, and this binary
-// is what puts it there. Keys stay in the login Keychain as
+// It puts the key into a child's environment. Manvi reads the same Keychain
+// item itself when its environment has no Anthropic key, choosing the account
+// by the same rules (package anthropicaccount holds them for both), so a
+// launch through exec and a bare manvi bill the same organisation from the
+// same directory. Keys stay in the login Keychain as
 // anthropic-api-key-<name>; ~/.anthropic-accounts lists the names, the first
 // being the default. exec replaces itself with CMD, so the key exists only in
 // CMD's environment and is never printed.

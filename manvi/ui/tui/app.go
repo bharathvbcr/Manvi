@@ -611,6 +611,29 @@ func (a *App) accept() []Effect {
 		if a.overlay.Kind == OverlayComplete {
 			o := a.overlay
 			item, ok := o.Selected()
+			if o.Trigger.Kind == '/' {
+				// Close the dropdown and send what was typed as typed: with no
+				// command named, runCommand says so rather than running a row the
+				// filter merely ranked first.
+				if item, ok = o.EnterChoice(); !ok {
+					if strings.TrimSpace(o.Trigger.Query) == "" {
+						// Nothing typed and nothing picked: there is no command to
+						// run and nothing to send, so the list stays to pick from.
+						return nil
+					}
+					if m := o.PrefixMatches(); len(m) > 1 {
+						names := make([]string, len(m))
+						for i, it := range m {
+							names[i] = "/" + it.Value
+						}
+						a.setNotice("/"+o.Trigger.Query+" could be "+strings.Join(names, ", ")+
+							" — type more, or pick one with ↑/↓", StatusInfo)
+						return nil
+					}
+					a.overlay = nil
+					return a.submit()
+				}
+			}
 			if ok {
 				if v := a.Current(); v != nil {
 					v.Prompt.ApplyCompletion(o.Trigger, item.Value)
@@ -620,10 +643,13 @@ func (a *App) accept() []Effect {
 			if o.Trigger.Kind != '/' || !ok {
 				return nil
 			}
-			if a.takesArgs(item.Value) {
-				// Completed into the composer and left there. Sending here is
-				// what made '/flags --all' unreachable: the dropdown's own
-				// footer names the option, and Enter ran the command without it.
+			if a.requiresArgs(item.Value) {
+				// Completed into the composer and left there: a command with a
+				// required argument cannot run without one. A command whose
+				// arguments are all optional runs, so Enter is not charged twice.
+				// '/flags --all' stays reachable by Tab, which completes without
+				// running, and by the palette, which arms every command that has
+				// a usage.
 				spec, _ := a.commandSpec(item.Value)
 				a.setNotice("/"+item.Value+" "+spec.Args+" — enter sends it", StatusInfo)
 				return nil
@@ -778,6 +804,15 @@ func (a *App) submit() []Effect {
 	if v.Prompt.Multiline {
 		v.Prompt.Insert('\n')
 		return nil
+	}
+	if draft := strings.TrimSpace(v.Prompt.Value()); a.Host != nil && strings.HasPrefix(draft, "/") {
+		// A name that runs nothing stays in the composer to be corrected: the
+		// refusal is a hint that fades, and clearing the text with it left
+		// nothing to say what was typed.
+		if name, _, _ := strings.Cut(strings.TrimPrefix(draft, "/"), " "); !a.knownCommand(name) {
+			a.setNotice("no command /"+name+" — ctrl+p to list", StatusWarn)
+			return nil
+		}
 	}
 	text := v.Prompt.Submit()
 	if text == "" {

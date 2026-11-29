@@ -38,6 +38,12 @@ func TestMain(m *testing.M) {
 			}
 		}
 	}
+	// Every manvi binary a test starts inherits this, so none of them reads
+	// the Keychain of the machine running the suite; the fallback's own tests
+	// build it over a fake.
+	if err := os.Setenv(keychainOffEnv, "off"); err != nil {
+		panic("keeping child binaries out of the Keychain: " + err.Error())
+	}
 	isolated, err := os.MkdirTemp("", "manvi-user-config-")
 	if err != nil {
 		panic("creating an isolated user config directory: " + err.Error())

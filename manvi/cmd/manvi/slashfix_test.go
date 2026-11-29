@@ -1,0 +1,421 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+)
+
+// slashHost is a host whose registry is built as main builds it (user config
+// and environment loaded, tier keys defined), with one idle session S1 and a
+// transcript to read. The user config is the useHarness's, in a temp dir.
+func slashHost(t *testing.T) (*harnessHost, *capturingSink, *useHarness) {
+	t.Helper()
+	uh := newUseHarness(t)
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &capturingSink{}
+	h := &harnessHost{
+		reg:       reg,
+		sessions:  map[string]*tuiSession{"S1": {id: "S1"}},
+		busyTurns: func(string) []string { return nil },
+		sinks:     func(string) ui.Sink { return sink },
+	}
+	return h, sink, uh
+}
+
+// transcript is everything a command put in front of the operator.
+func transcript(sink *capturingSink) string {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	var b strings.Builder
+	for _, e := range sink.events {
+		b.WriteString(e.Text + "\n")
+	}
+	return b.String()
+}
+
+func TestTheFaceOffersUseTiersAndVersion(t *testing.T) {
+	h := &harnessHost{}
+	specs := map[string]string{}
+	mutating := map[string]bool{}
+	for _, c := range h.Commands() {
+		specs[c.Name] = c.Args
+		mutating[c.Name] = c.Mutating
+	}
+	for _, name := range []string{"use", "tiers", "version"} {
+		if _, ok := specs[name]; !ok {
+			t.Errorf("Commands() has no %q", name)
+		}
+	}
+	if got := specs["use"]; got != "[cloud|local] [--model ID] [--base-url URL]" || !mutating["use"] {
+		t.Errorf("use spec = %q mutating=%v", got, mutating["use"])
+	}
+	if got := specs["lease"]; got != "[list|acquire|release]" {
+		t.Errorf("lease Args = %q; an empty argument already means list, so it is all-optional", got)
+	}
+}
+
+// TestUseInTheFaceSwitchesTheRunningHost. 'manvi use' wrote the user config and
+// printed a status read from a registry it rebuilt, while the face kept the one
+// it started with, so the switch took effect in no process that was running.
+func TestUseInTheFaceSwitchesTheRunningHost(t *testing.T) {
+	h, sink, uh := slashHost(t)
+	h.sessions["S1"].model = "stale-cloud-model"
+
+	if err := h.Command(context.Background(), "S1", "use", "local --base-url http://127.0.0.1:9/v1 --model m"); err != nil {
+		t.Fatal(err)
+	}
+	if got := uh.read(t); !strings.Contains(got, "llm.provider.default: local") {
+		t.Fatalf("user config = %q, want the saved choice\ntranscript:\n%s", got, transcript(sink))
+	}
+	if provider, _, _ := h.reg.String(flags.LLMDefaultProvider); provider != "local" {
+		t.Errorf("host registry provider = %q, want local\ntranscript:\n%s", provider, transcript(sink))
+	}
+	if base, _, _ := h.reg.String(flags.LLMLocalBaseURL); base != "http://127.0.0.1:9/v1" {
+		t.Errorf("host registry base URL = %q", base)
+	}
+	if model, _, _ := h.reg.String(flags.LLMLocalModel); model != "m" {
+		t.Errorf("host registry local model = %q", model)
+	}
+	if got := h.sessions["S1"].model; got != "" {
+		t.Errorf("session still holds model %q: its provider would not be re-attached", got)
+	}
+}
+
+func TestUseInTheFaceIsRefusedWhileAnotherSessionIsMidTurn(t *testing.T) {
+	h, sink, uh := slashHost(t)
+	h.busyTurns = func(string) []string { return []string{"S2"} }
+
+	if err := h.Command(context.Background(), "S1", "use", "local"); err != nil {
+		t.Fatal(err)
+	}
+	if got := uh.read(t); got != "" {
+		t.Errorf("config written during another session's turn: %q", got)
+	}
+	if text := transcript(sink); !strings.Contains(text, "S2") {
+		t.Errorf("refusal does not name the busy session:\n%s", text)
+	}
+	if provider, _, _ := h.reg.String(flags.LLMDefaultProvider); provider == "local" {
+		t.Error("host registry switched during another session's turn")
+	}
+}
+
+// TestUseInTheFaceDoesNotOverrideTheEnvironment. A human-authority Set beats the
+// environment, which 'manvi use' never does, so applying the saved value
+// blindly would make this face disagree with every process that honours it.
+func TestUseInTheFaceDoesNotOverrideTheEnvironment(t *testing.T) {
+	uh := newUseHarness(t)
+	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "anthropic")
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &capturingSink{}
+	h := &harnessHost{reg: reg, sessions: map[string]*tuiSession{"S1": {id: "S1"}},
+		busyTurns: func(string) []string { return nil }, sinks: func(string) ui.Sink { return sink }}
+
+	if err := h.Command(context.Background(), "S1", "use", "local"); err != nil {
+		t.Fatal(err)
+	}
+	if got := uh.read(t); !strings.Contains(got, "llm.provider.default: local") {
+		t.Errorf("the saved choice was not written: %q", got)
+	}
+	if provider, origin, _ := h.reg.String(flags.LLMDefaultProvider); provider != "anthropic" || origin != flags.OriginEnv {
+		t.Errorf("host registry = %q (%s), want anthropic from the environment", provider, origin)
+	}
+	text := transcript(sink)
+	if !strings.Contains(text, flags.EnvKey(flags.LLMDefaultProvider)) || !strings.Contains(text, "keeps") {
+		t.Errorf("the face does not say the environment still decides:\n%s", text)
+	}
+}
+
+func TestTiersAndVersionRunInTheFace(t *testing.T) {
+	h, sink, _ := slashHost(t)
+	if err := h.Command(context.Background(), "S1", "tiers", ""); err != nil {
+		t.Fatal(err)
+	}
+	if text := transcript(sink); !strings.Contains(text, "tier profile") {
+		t.Errorf("/tiers printed:\n%s", text)
+	}
+	*sink = capturingSink{}
+	if err := h.Command(context.Background(), "S1", "version", ""); err != nil {
+		t.Fatal(err)
+	}
+	if text := transcript(sink); !strings.Contains(text, "platform") || strings.Contains(text, "unknown command") {
+		t.Errorf("/version printed:\n%s", text)
+	}
+}
+
+// --- doctor and flags name the user config ---
+
+func TestDoctorNamesTheUserConfigAndTheRepositoryConfigSeparately(t *testing.T) {
+	uh := newUseHarness(t)
+	if err := os.MkdirAll(filepath.Dir(uh.config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uh.config, []byte("llm.provider.default: local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := newRegistry(configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(out.String(), "\n")
+	user, repo := -1, -1
+	for i, l := range lines {
+		switch {
+		case strings.HasPrefix(l, "  user config"):
+			user = i
+		case strings.HasPrefix(l, "  config  "):
+			repo = i
+		}
+	}
+	if user < 0 || repo < 0 {
+		t.Fatalf("doctor has no separate user config (%d) and config (%d) lines:\n%s", user, repo, out.String())
+	}
+	if !strings.Contains(lines[user], uh.config) || !strings.Contains(lines[user+1], "llm.provider.default") {
+		t.Errorf("user config lines = %q / %q, want the path and the key it holds", lines[user], lines[user+1])
+	}
+	if !strings.Contains(lines[repo], configPath()) || !strings.Contains(lines[repo+1], "absent") ||
+		strings.Contains(lines[repo+1], "llm.provider.default") {
+		t.Errorf("config lines = %q / %q, want the repository file, absent, with no key from the user file", lines[repo], lines[repo+1])
+	}
+}
+
+// TestDoctorSaysWhichConfigWinsForAKeyBothSet. llm.local.model is the one key
+// both files may carry; the user config is read after the repository file.
+func TestDoctorSaysWhichConfigWinsForAKeyBothSet(t *testing.T) {
+	uh := newUseHarness(t)
+	for path, body := range map[string]string{
+		uh.config:    "llm.local.model: from-user\n",
+		configPath(): "llm.local.model: from-repo\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg, err := newRegistry(configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model, _, _ := reg.String(flags.LLMLocalModel); model != "from-user" {
+		t.Fatalf("the registry reads %q; the doctor wording below assumes the user config wins", model)
+	}
+	var out bytes.Buffer
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "llm.local.model also set in the user config, which is read after this file and wins") {
+		t.Errorf("doctor does not say which layer wins:\n%s", out.String())
+	}
+}
+
+func TestFlagsLabelsTheUserConfigLayer(t *testing.T) {
+	uh := newUseHarness(t)
+	if err := os.MkdirAll(filepath.Dir(uh.config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uh.config, []byte("llm.provider.default: local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := newRegistry(configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := showFlags(&out, reg, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(out.String(), "\n") {
+		if strings.Contains(l, flags.LLMDefaultProvider+" ") {
+			if !strings.Contains(l, "user config") {
+				t.Errorf("row = %q, want the origin to say user config", l)
+			}
+			return
+		}
+	}
+	t.Fatalf("no row for %s:\n%s", flags.LLMDefaultProvider, out.String())
+}
+
+// --- a server that answered with no models ---
+
+func emptyModelServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func pinnedLocal(t *testing.T, base string) *flags.Registry {
+	t.Helper()
+	newUseHarness(t)
+	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), base)
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reg
+}
+
+func TestAServerWithNoModelsIsNotReportedAsNothingAnswering(t *testing.T) {
+	srv := emptyModelServer(t)
+	base := srv.URL + "/v1"
+	reg := pinnedLocal(t, base)
+
+	var out bytes.Buffer
+	if err := showLocal(context.Background(), &out, reg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "none answered") || !strings.Contains(out.String(), base) ||
+		!strings.Contains(out.String(), "no models") {
+		t.Errorf("manvi local = \n%s\nwant the address named and no models said", out.String())
+	}
+	detail := localReadiness(reg).Detail
+	if strings.Contains(detail, "nothing answered") || !strings.Contains(detail, base) || !strings.Contains(detail, "no models") {
+		t.Errorf("readiness = %q, want the address named and no models said", detail)
+	}
+}
+
+func TestAClosedPortStillSaysNothingAnswered(t *testing.T) {
+	srv := emptyModelServer(t)
+	base := srv.URL + "/v1"
+	srv.Close()
+	reg := pinnedLocal(t, base)
+
+	var out bytes.Buffer
+	if err := showLocal(context.Background(), &out, reg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "none answered") {
+		t.Errorf("manvi local = \n%s", out.String())
+	}
+	if detail := localReadiness(reg).Detail; !strings.Contains(detail, "nothing answered") {
+		t.Errorf("readiness = %q", detail)
+	}
+}
+
+// --- keys kept by anthropic-account ---
+
+func noAnthropicKey(t *testing.T) {
+	t.Helper()
+	for _, s := range credentials.NewResolver().Statuses() {
+		for _, name := range s.EnvVars {
+			if strings.Contains(strings.ToUpper(s.Provider), "ANTHROPIC") {
+				t.Setenv(name, "")
+			}
+		}
+	}
+}
+
+// --- help exits 0 ---
+
+func TestHelpFlagPrintsUsageAndSucceeds(t *testing.T) {
+	newUseHarness(t)
+	for _, args := range [][]string{{"use", "--help"}, {"use", "-h"}, {"flags", "--help"}, {"flags", "-h"}} {
+		out, err := runFlags(t, args...)
+		if err != nil {
+			t.Errorf("manvi %v failed: %v", args, err)
+		}
+		if !strings.Contains(out, "usage:") || !strings.Contains(out, "manvi "+args[0]) {
+			t.Errorf("manvi %v printed %q, want its usage", args, out)
+		}
+		if args[0] == "flags" && strings.Contains(out, "safety flag:") {
+			t.Errorf("manvi %v printed the table instead of usage", args)
+		}
+	}
+}
+
+// --- budget without a cap ---
+
+func TestBudgetWithoutACapSaysMeteringIsOff(t *testing.T) {
+	t.Setenv(envAnthropicLedger, filepath.Join(t.TempDir(), "ledger.json"))
+	t.Setenv(envAnthropicBudget, "")
+	var out strings.Builder
+	if err := showBudget(context.Background(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "metering is off") || !strings.Contains(out.String(), envAnthropicBudget) {
+		t.Errorf("manvi budget = \n%s", out.String())
+	}
+
+	t.Setenv(envAnthropicBudget, "50")
+	out.Reset()
+	if err := showBudget(context.Background(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "metering is off") {
+		t.Errorf("a capped run says metering is off:\n%s", out.String())
+	}
+}
+
+// TestUseInTheFaceTellsTheStatusBarTheNewModel. The settings notice after a
+// provider switch carries the model the next turn will run, so the face's chip
+// stops naming the model the operator just switched away from.
+func TestUseInTheFaceTellsTheStatusBarTheNewModel(t *testing.T) {
+	h, sink, _ := slashHost(t)
+	if err := h.Command(context.Background(), "S1", "use", "local --base-url http://127.0.0.1:9/v1 --model m"); err != nil {
+		t.Fatal(err)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for _, e := range sink.events {
+		if e.Kind == ui.KindNotice && strings.Contains(e.Text, flags.LLMDefaultProvider) {
+			if e.Model != "m" {
+				t.Fatalf("switch notice model = %q, want m", e.Model)
+			}
+			return
+		}
+	}
+	t.Fatal("no settings notice after /use local")
+}
+
+// TestTheAccountHintIsSeparatedFromWhatToSet. The hint is a fact on the
+// anthropic row and "set ANTHROPIC_API_KEY" follows it on the same line; run
+// together they read as one garbled sentence.
+// TestUseInTheFaceReachesTheServerItNamed. /use moves the base URL at human
+// authority in the running registry; readiness has to treat that URL as the
+// one the operator named, and report that server rather than the default scan.
+func TestUseInTheFaceReachesTheServerItNamed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m","object":"model"}]}`))
+	}))
+	defer srv.Close()
+	h, sink, _ := slashHost(t)
+	if err := h.Command(context.Background(), "S1", "use", "local --base-url "+srv.URL+"/v1 --model m"); err != nil {
+		t.Fatal(err)
+	}
+	got := localReadiness(h.reg)
+	if got.State != stateReady || !strings.Contains(got.Detail, srv.URL) {
+		t.Fatalf("readiness after /use = %+v, want ready on %s\ntranscript:\n%s", got, srv.URL, transcript(sink))
+	}
+}

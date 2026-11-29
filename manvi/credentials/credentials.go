@@ -324,6 +324,9 @@ type ErrMissing struct {
 	Provider string
 	EnvVars  []string
 	Doc      string
+	// Reason is why a fallback that has a key for this provider did not hand
+	// it over (a refused endpoint, a locked Keychain), or "".
+	Reason string
 }
 
 func (e *ErrMissing) Error() string {
@@ -331,7 +334,44 @@ func (e *ErrMissing) Error() string {
 	if e.Doc != "" {
 		msg += " (" + e.Doc + ")"
 	}
+	if e.Reason != "" {
+		msg += "; " + e.Reason
+	}
 	return msg
+}
+
+// Fallback supplies a credential the environment does not hold: on macOS, the
+// Anthropic key anthropic-account keeps in the Keychain for the account this
+// directory would be launched on.
+//
+// The environment always wins. A fallback is asked only for a provider none of
+// whose variables is set, so a launch through anthropic-account exec, which
+// puts the key in the environment, never reaches it.
+type Fallback interface {
+	// Resolve returns the provider's credential and true, false when this
+	// source has none for the provider, or an error when it has one it may not
+	// or could not hand over. The resolver reports such an error as a missing
+	// credential carrying the reason: nothing is held, and the operator, who
+	// did store a key, learns why it was not used.
+	Resolve(provider string) (Secret, bool, error)
+	// Status says where the provider's credential would come from and whether
+	// it is there, without reading the secret. handled is false when this
+	// source has none for the provider.
+	Status(provider string) (source string, present, handled bool, err error)
+}
+
+var (
+	fallbackMu      sync.RWMutex
+	defaultFallback Fallback
+)
+
+// SetFallback installs the source every Resolver made after it consults when
+// the environment has no key. A program's main installs it; nothing else does,
+// so a test that builds a resolver never reaches a real Keychain.
+func SetFallback(f Fallback) {
+	fallbackMu.Lock()
+	defer fallbackMu.Unlock()
+	defaultFallback = f
 }
 
 // Resolver answers credential lookups.
@@ -343,11 +383,17 @@ type Resolver struct {
 	// overrides hold credentials supplied in-process, which is how a test or an
 	// embedding program provides one without touching the environment.
 	overrides map[string]Secret
+	// fallback is the source installed by SetFallback when this resolver was
+	// made, or nil.
+	fallback Fallback
 }
 
 // NewResolver returns a resolver with the harness's provider requirements.
 func NewResolver() *Resolver {
-	r := &Resolver{requirements: map[string]Requirement{}, overrides: map[string]Secret{}}
+	fallbackMu.RLock()
+	fb := defaultFallback
+	fallbackMu.RUnlock()
+	r := &Resolver{requirements: map[string]Requirement{}, overrides: map[string]Secret{}, fallback: fb}
 	for _, req := range DefaultRequirements() {
 		r.requirements[req.Provider] = req
 	}
@@ -432,6 +478,12 @@ func (r *Resolver) Set(provider string, secret Secret) {
 // variable that would have satisfied it. The error is deliberately specific:
 // "authentication failed" sends an operator to the wrong place.
 func (r *Resolver) Resolve(provider string) (Secret, error) {
+	return r.resolve(provider, true)
+}
+
+// resolve is Resolve, consulting the fallback only when asked to: a report of
+// what is present must not read a secret to find out.
+func (r *Resolver) resolve(provider string, useFallback bool) (Secret, error) {
 	r.mu.RLock()
 	req, known := r.requirements[provider]
 	override, hasOverride := r.overrides[provider]
@@ -462,6 +514,18 @@ func (r *Resolver) Resolve(provider string) (Secret, error) {
 				continue
 			}
 			return seal(strings.TrimSpace(value), name)
+		}
+	}
+	if useFallback && r.fallback != nil {
+		secret, ok, err := r.fallback.Resolve(provider)
+		if err != nil {
+			// Still missing — this process holds no key for the provider, so a
+			// scrubber has nothing to watch and stays armed — with the reason
+			// the key that exists was not used.
+			return Secret{}, &ErrMissing{Provider: provider, EnvVars: req.EnvVars, Doc: req.Doc, Reason: err.Error()}
+		}
+		if ok {
+			return secret, nil
 		}
 	}
 	if req.Optional {
@@ -507,8 +571,26 @@ func (r *Resolver) Statuses() []Status {
 	names := r.providers()
 	out := make([]Status, 0, len(names))
 	for _, name := range names {
-		secret, err := r.Resolve(name)
+		secret, err := r.resolve(name, false)
 		status := Status{Provider: name}
+		var missing *ErrMissing
+		if errors.As(err, &missing) && r.fallback != nil {
+			// Not in the environment: say whether the fallback has it, from
+			// its presence alone.
+			if source, present, handled, ferr := r.fallback.Status(name); handled {
+				switch {
+				case ferr != nil:
+					status.Detail = ferr.Error()
+				case present:
+					status.Present, status.Source = true, source
+				default:
+					status.Detail = missing.Error() + "; " + source + " is not there"
+					status.EnvVars, status.Doc = missing.EnvVars, missing.Doc
+				}
+				out = append(out, status)
+				continue
+			}
+		}
 		switch {
 		case err != nil:
 			status.Detail = err.Error()

@@ -220,6 +220,8 @@ type FileCompleter interface {
 type CommandSpec struct {
 	Name string
 	// Args is a usage hint shown in the dropdown, e.g. "PATH --reason TEXT".
+	// Usage that starts with "[" means every argument is optional: Enter on the
+	// inline dropdown then runs the command bare instead of arming it.
 	Args string
 	// Summary is one line.
 	Summary string

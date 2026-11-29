@@ -287,7 +287,7 @@ func (ins *Inspector) CopyContent(v *AgentView) (label, text string) {
 	case TabSteps:
 		var lines []string
 		for _, e := range entries {
-			if isWorkEntry(e.Event.Kind) && !e.absorbed {
+			if workEntry(e) && !e.absorbed {
 				lines = append(lines, e.Summary(Dark(), 200).Text())
 			}
 		}
@@ -546,7 +546,7 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 
 	for i := turnStart; i < len(entries); i++ {
 		e := entries[i]
-		if e.absorbed || !isWorkEntry(e.Event.Kind) {
+		if e.absorbed || !workEntry(e) {
 			continue
 		}
 		if e.Event.Agent != "" {

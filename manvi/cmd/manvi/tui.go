@@ -327,6 +327,9 @@ type harnessHost struct {
 	// about concurrent turns that is never exercised by a test. Nil means ask
 	// the runner, which is what every production path does.
 	busyTurns func(exclude string) []string
+	// rebuildRegistry is injected in tests; nil builds the registry from the
+	// configuration as a new process would.
+	rebuildRegistry func() (*flags.Registry, error)
 	// sinks is injected in tests, for the same reason: without a runner every
 	// event a command or a turn reports goes nowhere, so what the transcript
 	// would have said could not be asserted at all. Nil means ask the runner.
@@ -390,12 +393,16 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 		{Name: "agents", Summary: "sub-agent roles, the tier each runs on, and that tier's model"},
 		{Name: "budget", Summary: "Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD"},
 		{Name: "local", Args: "[--resolve] [--timeout DURATION]", Summary: "find local model servers and what they serve"},
+		{Name: "use", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "run on the cloud or on a local model server, for this and every new manvi", Mutating: true},
+		{Name: "global", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "alias for /use — the same cloud/local switch", Mutating: true},
+		{Name: "tiers", Summary: "which model each agent tier runs, and where each value came from"},
+		{Name: "version", Summary: "which build this is"},
 		{Name: "pull", Summary: "fast-forward the current branch; refuses a dirty tree", Mutating: true},
 		{Name: "push", Summary: "push the current branch to its configured upstream", Mutating: true},
 		{Name: "issues", Summary: "report open GitHub issues, newest activity first"},
 		{Name: "tools", Summary: "the native DevCouncil tools an agent can call"},
 		{Name: "leases", Summary: "show active leases"},
-		{Name: "lease", Args: "list|acquire|release", Summary: "manage leases in the store"},
+		{Name: "lease", Args: "[list|acquire|release]", Summary: "manage leases in the store"},
 		{Name: "check", Args: "PATH [--task ID]", Summary: "evaluate a write against policy, and say why"},
 		{Name: "allow", Args: "PATH --reason TEXT", Summary: "record a human override", Mutating: true},
 		{Name: "tool", Args: "NAME [--json ARGS]", Summary: "call a native tool directly", Mutating: true},
@@ -685,6 +692,8 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 	var out bytes.Buffer
 	fields, err := splitArgs(args)
 	if err != nil {
+		// Answered as a failure, like any command that failed: see below.
+		sink.Emit(ui.Event{Kind: ui.KindToolResult, At: time.Now().UTC(), IsError: true})
 		sink.Emit(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: err.Error()})
 		return nil //nolint:nilerr // the argument error is reported to the transcript as an error event, which is where the user reads it
 	}
@@ -696,9 +705,10 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 
 	text := strings.TrimRight(out.String(), "\n")
 	if err != nil {
-		if text != "" {
-			sink.Emit(ui.Event{Kind: ui.KindToolResult, At: time.Now().UTC(), Text: text})
-		}
+		// Always answered, even with nothing printed: the start row is paired
+		// with its result, and one never answered read "Running /issues" for
+		// the rest of the session.
+		sink.Emit(ui.Event{Kind: ui.KindToolResult, At: time.Now().UTC(), Text: text, IsError: true})
 		sink.Emit(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: err.Error()})
 		// Reported into the transcript and not returned: a command that failed
 		// is not a reason to end the session, and the runner would render the
@@ -728,6 +738,15 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 // returns the flag a `/flags set` moved, or "".
 func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, name string,
 	fields []string, out *bytes.Buffer) (string, error) {
+	if name != "use" && name != "global" && name != "flags" && helpRequested(fields) {
+		// The same rule as the CLI's, which these commands do not pass
+		// through: '/check PATH --help' judged the write. use and flags answer
+		// help with their own fuller text.
+		if lines := commandUsage(name); lines != "" {
+			out.WriteString("usage:\n" + lines)
+			return "", nil
+		}
+	}
 	switch name {
 	case "doctor":
 		return "", doctor(out, h.reg)
@@ -744,6 +763,16 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 		return "", budgetCommand(ctx, out, fields)
 	case "local":
 		return "", showLocal(ctx, out, h.reg, fields)
+	case "use", "global":
+		return h.useCommand(sessionID, out, fields)
+	case "tiers":
+		return "", showTiers(out, h.reg)
+	case "version":
+		if len(fields) > 0 {
+			return "", errors.New("/version takes no arguments; 'manvi version --json' and '--check' run from a shell")
+		}
+		writeVersion(out)
+		return "", nil
 	case "pull", "push":
 		if h.busyTurns != nil {
 			if busy := h.busyTurns(sessionID); len(busy) > 0 {
@@ -812,14 +841,107 @@ func (h *harnessHost) refuseFlagMoveDuringATurn(sessionID string, fields []strin
 	if len(fields) == 0 || fields[0] != "set" {
 		return nil
 	}
+	return h.refuseWhileBusy(sessionID, "a setting")
+}
+
+// refuseWhileBusy is the refusal behind every command that moves what the
+// shared registry says: what names the thing being moved.
+func (h *harnessHost) refuseWhileBusy(sessionID, what string) error {
 	busy := h.busyElsewhere(sessionID)
 	if len(busy) == 0 {
 		return nil
 	}
-	return fmt.Errorf("a setting cannot be moved while a turn is running elsewhere: %s. "+
+	return fmt.Errorf("%s cannot be moved while a turn is running elsewhere: %s. "+
 		"Let it finish, or cancel it with ctrl+c in that session — a turn judged by rules "+
 		"that changed halfway through cannot report which ones it ran under",
-		strings.Join(busy, ", "))
+		what, strings.Join(busy, ", "))
+}
+
+// useCommand is /use: runUse, which validates and writes the user config
+// exactly as 'manvi use' does, and then the part a process that exits does not
+// need — carrying what was written into the registry this host keeps.
+//
+// runUse rebuilds a registry to print what the next run will see; this host's
+// is one object shared by every session and built before the write, so without
+// the step below the file would change and the running face would not. It
+// returns the key that reloads the provider, or "" when nothing moved here.
+func (h *harnessHost) useCommand(sessionID string, out *bytes.Buffer, fields []string) (string, error) {
+	if useWrites(fields) {
+		if err := h.refuseWhileBusy(sessionID, "the provider choice"); err != nil {
+			return "", err
+		}
+	}
+	rebuild := h.rebuildRegistry
+	if rebuild == nil {
+		rebuild = func() (*flags.Registry, error) { return newRegistry(configPath()) }
+	}
+	written, err := applyUse(out, h.reg, fields, rebuild)
+	if errors.Is(err, errSavedButUnloadable) {
+		return "", fmt.Errorf("%w; this face did not switch and runs on what it had", err)
+	}
+	if err != nil || len(written) == 0 {
+		return "", err
+	}
+	// Every key is checked before any is moved, so the face adopts the whole
+	// choice or none of it: a provider from the new choice with a model from
+	// the old one is a combination nobody asked for. Set refuses an unknown
+	// key, an invalid value, or one its mutability forbids; the values were
+	// just loaded by the rebuild, so mutability is what is left to check.
+	var adopt []configPair
+	for _, p := range written {
+		current, err := h.reg.Lookup(p.key)
+		if err != nil {
+			return "", fmt.Errorf("saved, but this face did not switch: it could not read %s: %w", p.key, err)
+		}
+		if current.Origin == flags.OriginEnv {
+			// A human-authority Set outranks the environment, which no other
+			// process lets the saved choice do. Applying it here would make the
+			// face run on something every new manvi will not.
+			_, _ = fmt.Fprintf(out, "%s is set in this environment, so this face keeps %s for %s; new manvi processes read the saved %s only where it is unset\n",
+				flags.EnvKey(p.key), current.Raw, p.key, p.value)
+			continue
+		}
+		if d, ok := h.reg.Def(p.key); !ok || (d.Mutable != flags.HumanOnly && d.Mutable != flags.AgentSettable) {
+			return "", fmt.Errorf("saved, but this face did not switch: %s is read once when manvi starts, so the saved choice takes effect in the next manvi", p.key)
+		}
+		adopt = append(adopt, p)
+	}
+	moved := false
+	for _, p := range adopt {
+		if err := h.reg.Set(flags.Human, p.key, p.value); err != nil {
+			return h.reloadedKey(moved), fmt.Errorf("saved, but this face could not adopt %s: %w", p.key, err)
+		}
+		moved = true
+	}
+	if !moved {
+		return "", nil
+	}
+	provider, _, _ := h.reg.String(flags.LLMDefaultProvider)
+	_, _ = fmt.Fprintf(out, "\nthis face now runs on %s; each session re-attaches on its next turn\n", provider)
+	return flags.LLMDefaultProvider, nil
+}
+
+// reloadedKey is the key applyFlagChange is given when /use moved something
+// before it stopped on an error, so the sessions do not keep a provider built
+// from values the registry no longer holds.
+func (h *harnessHost) reloadedKey(moved bool) string {
+	if moved {
+		h.applyFlagChange(flags.LLMDefaultProvider)
+	}
+	return ""
+}
+
+// useWrites reports whether /use's arguments ask for a change. A bare /use, its
+// --json status and a help request only read, and stay allowed mid-turn.
+func useWrites(fields []string) bool {
+	for _, f := range fields {
+		switch f {
+		case "--json", "-json", "-h", "--help", "help":
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // sinkFor is a session's event sink.
@@ -953,10 +1075,25 @@ func (h *harnessHost) settingsNotice(key string, plan reloadPlan) ui.Event {
 	if plan.any() {
 		text += "; this session's " + strings.Join(reloadedWhat(plan), " and ") + " reloaded"
 	}
-	return ui.Event{
+	ev := ui.Event{
 		Kind: ui.KindNotice, At: time.Now().UTC(),
 		Text: text, Posture: posture, Weakened: names,
 	}
+	if plan.provider {
+		// What the next turn will run, read from the registry alone: resolving
+		// it would ask the provider, which is what applyFlagChange avoids. An
+		// empty local model is left for that turn to name.
+		switch st := useStatusFor(h.reg); {
+		case st.Model != "":
+			ev.Model = st.Model
+		case st.Provider != "":
+			// No model named yet (a local server that serves one picks it on
+			// the next turn): the provider, rather than the model of the
+			// provider just switched away from.
+			ev.Model = st.Provider
+		}
+	}
+	return ev
 }
 
 func reloadedWhat(p reloadPlan) []string {

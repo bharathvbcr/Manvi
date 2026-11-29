@@ -56,7 +56,7 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 
 	switch name {
 	case anthropic.Name:
-		adapter, err := anthropic.NewForWorkspace(env("ANTHROPIC_BASE_URL", ""), os.Getenv(credentials.AnthropicWorkspaceEnv), resolve)
+		adapter, err := anthropic.NewForWorkspace(env("ANTHROPIC_BASE_URL", ""), anthropicWorkspace(anthropic.Name), resolve)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", credentials.AnthropicWorkspaceEnv, err)
 		}
@@ -183,7 +183,7 @@ func armAnthropicFallback(adapter *anthropic.Adapter, resolver *credentials.Reso
 		return nil
 	}
 	err = adapter.SetFallback(anthropic.Fallback{
-		Workspace: os.Getenv(credentials.AnthropicFallbackWorkspaceEnv),
+		Workspace: anthropicWorkspace(credentials.AnthropicFallback),
 		Resolve:   func() (credentials.Secret, error) { return resolver.Resolve(credentials.AnthropicFallback) },
 		OnFailover: func() {
 			if notes != nil {
@@ -852,11 +852,15 @@ func providerRows(reg *flags.Registry) []providerRow {
 			row.state, row.facts = r.State, []string{r.Detail}
 		case status.Present:
 			row.state, row.source = stateReady, status.Source
-			row.facts = []string{plural(status.Length, "char")}
+			if status.Length > 0 {
+				// A key found by its presence (the Keychain's) was not read, so
+				// it has no length to report.
+				row.facts = []string{plural(status.Length, "char")}
+			}
 			if status.Provider == anthropic.Name {
 				// Reported here because a workspace the API will refuse is the
 				// difference between a key that works and one that 400s.
-				id, err := anthropic.ParseWorkspaceID(os.Getenv(credentials.AnthropicWorkspaceEnv))
+				id, err := anthropic.ParseWorkspaceID(anthropicWorkspace(anthropic.Name))
 				switch {
 				case err != nil:
 					row.state, row.facts = stateMisconfigured, []string{credentials.AnthropicWorkspaceEnv + ": " + err.Error()}
@@ -901,10 +905,9 @@ func anthropicFallbackFacts(statuses []credentials.Status, primaryPresent bool) 
 			fallback = s
 		}
 	}
-	workspace := os.Getenv(credentials.AnthropicFallbackWorkspaceEnv)
 	if !fallback.Present {
 		switch {
-		case strings.TrimSpace(workspace) != "":
+		case strings.TrimSpace(os.Getenv(credentials.AnthropicFallbackWorkspaceEnv)) != "":
 			return nil, credentials.AnthropicFallbackWorkspaceEnv + " is set but " +
 				credentials.AnthropicFallbackKeyEnv + " is not, so there is no fallback for it to scope"
 		case primaryPresent:
@@ -916,11 +919,14 @@ func anthropicFallbackFacts(statuses []credentials.Status, primaryPresent bool) 
 		return nil, credentials.AnthropicFallbackKeyEnv + " is set but the primary key is not; " +
 			"the fallback is used only after the primary is refused for credit"
 	}
-	id, err := anthropic.ParseWorkspaceID(workspace)
+	id, err := anthropic.ParseWorkspaceID(anthropicWorkspace(credentials.AnthropicFallback))
 	if err != nil {
 		return nil, credentials.AnthropicFallbackWorkspaceEnv + ": " + err.Error()
 	}
-	fact := "fallback from " + fallback.Source + " (" + plural(fallback.Length, "char") + ")"
+	fact := "fallback from " + fallback.Source
+	if fallback.Length > 0 {
+		fact += " (" + plural(fallback.Length, "char") + ")"
+	}
 	if id != "" {
 		fact += " in workspace " + id
 	}
@@ -988,7 +994,9 @@ func providerLines(rows []providerRow, th tui.Theme) []render.Line {
 		for i, v := range row.setVars {
 			switch {
 			case i == 0:
-				line = line.Append("set ", muted)
+				// After a fact, the same separator the facts use; run straight on
+				// it read as one sentence ("…manvi …'set ANTHROPIC_API_KEY").
+				line = line.Append(sep+"set ", muted)
 			case i == len(row.setVars)-1:
 				line = line.Append(" or ", muted)
 			default:
@@ -1070,11 +1078,16 @@ func localReadiness(reg *flags.Registry) readiness {
 	// refused loopback connection four times made `manvi doctor` sit for three
 	// seconds to print a line it already knew.
 	pinned := localBaseURLNamed(declared, origin)
-	opts := local.ScanOptions{Credential: resolve}
+	opts := local.ScanOptions{Credential: resolve, IncludeIdle: true}
 	if pinned {
 		opts.Endpoints = []local.Endpoint{{BaseURL: declared, Named: true}}
 	}
-	servers := local.Scan(ctx, opts)
+	return localReadinessOf(local.Scan(ctx, opts), declared, origin, pinned)
+}
+
+// localReadinessOf judges what a scan found, apart from the scan so the
+// judgement can be tested on servers that are not running.
+func localReadinessOf(servers []local.Server, declared string, origin flags.Origin, pinned bool) readiness {
 	switch {
 	case len(servers) == 0 && pinned:
 		return readiness{stateUnavailable, fmt.Sprintf("nothing answered %s (%s)", declared, origin)}
@@ -1086,9 +1099,23 @@ func localReadiness(reg *flags.Registry) readiness {
 	case len(servers) == 1 && servers[0].AuthRequired:
 		return readiness{stateUnavailable, fmt.Sprintf("%s requires a credential; run 'manvi use local --base-url %s' to confirm it",
 			servers[0].BaseURL, servers[0].BaseURL)}
+	case len(servers) == 1 && len(servers[0].Models) == 0:
+		// Answered, which is not the same as nothing answering: the fix is a
+		// pulled or loaded model, not a started server.
+		return readiness{stateUnavailable, fmt.Sprintf("%s answered but serves no models; pull or load a model", servers[0].BaseURL)}
 	case len(servers) == 1:
 		return readiness{stateReady, fmt.Sprintf("%s, %d model(s)", servers[0].Describe(), len(servers[0].Models))}
-	default:
-		return readiness{stateReady, fmt.Sprintf("%d servers found; run 'manvi local'", len(servers))}
 	}
+	serving := 0
+	for _, s := range servers {
+		if len(s.Models) > 0 {
+			serving++
+		}
+	}
+	if serving == 0 {
+		// Every one answered with nothing loaded (or wants a key first): no
+		// turn can run on any of them, which is not ready.
+		return readiness{stateUnavailable, fmt.Sprintf("%d servers answered but none listed models (no models loaded, or a credential is needed); run 'manvi local'", len(servers))}
+	}
+	return readiness{stateReady, fmt.Sprintf("%d servers found, %d serving models; run 'manvi local'", len(servers), serving)}
 }

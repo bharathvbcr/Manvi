@@ -16,7 +16,7 @@ var uiCommands = []CommandSpec{
 	{Name: "settings", Summary: "browse every setting, its value, and where the value came from"},
 	{Name: "sessions", Summary: "switch between open sessions"},
 	{Name: "inspector", Summary: "toggle the right-hand thinking, steps, diffs, and info drawer (Ctrl+B)"},
-	{Name: "stack", Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O)"},
+	{Name: "stack", Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first)"},
 	{Name: "edit", Summary: "compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4)"},
 	{Name: "copy", Summary: "open the smart copy menu for replies, code blocks, diffs, and thinking"},
 	{Name: "theme", Summary: "choose a colour palette (dark, light, terminal, plain)"},
@@ -95,6 +95,64 @@ func (a *App) takesArgs(name string) bool {
 	return ok && spec.Args != ""
 }
 
+// requiresArgs reports whether a command cannot run bare: its usage has no
+// form made only of bracketed, optional groups.
+func (a *App) requiresArgs(name string) bool {
+	spec, ok := a.commandSpec(name)
+	return ok && !argsAllOptional(spec.Args)
+}
+
+// argsAllOptional reports whether a usage can be run with no argument: it is
+// empty, or one of its top-level alternatives ("a | b") is made only of
+// bracketed groups. "[a] REQUIRED" needs REQUIRED; "[--all] | set KEY VALUE"
+// runs bare as its first form.
+func argsAllOptional(args string) bool {
+	if strings.TrimSpace(args) == "" {
+		return true
+	}
+	depth, start := 0, 0
+	var alts []string
+	for i, r := range args {
+		switch r {
+		case '[':
+			depth++
+		case ']':
+			depth--
+		case '|':
+			if depth == 0 {
+				alts = append(alts, args[start:i])
+				start = i + 1
+			}
+		}
+	}
+	alts = append(alts, args[start:])
+	for _, alt := range alts {
+		if onlyBracketed(strings.TrimSpace(alt)) {
+			return true
+		}
+	}
+	return false
+}
+
+// onlyBracketed reports whether s is one or more "[...]" groups and spaces.
+func onlyBracketed(s string) bool {
+	if s == "" {
+		return false
+	}
+	depth := 0
+	for _, r := range s {
+		switch {
+		case r == '[':
+			depth++
+		case r == ']':
+			depth--
+		case depth == 0 && r != ' ':
+			return false
+		}
+	}
+	return depth == 0
+}
+
 // armCommand puts a command that takes arguments into the composer instead of
 // running it bare.
 //
@@ -168,39 +226,36 @@ func (a *App) armSetting(key string) []Effect {
 	return nil
 }
 
+// knownCommand reports whether a name runs: a host command, one of this
+// face's own, or an alias of one.
+func (a *App) knownCommand(name string) bool {
+	for _, spec := range a.Host.Commands() {
+		if spec.Name == name {
+			return true
+		}
+	}
+	for _, spec := range uiCommands {
+		if spec.Name == name {
+			return true
+		}
+	}
+	// The aliases. They are not listed in either menu — one spelling per
+	// command is enough to find it by — but they still resolve.
+	switch name {
+	case "exit", "cls":
+		return true
+	}
+	return false
+}
+
 func (a *App) runCommand(name, args string) []Effect {
 	v := a.Current()
 	if v == nil {
 		return nil
 	}
-	if a.Host != nil {
-		known := false
-		for _, spec := range a.Host.Commands() {
-			if spec.Name == name {
-				known = true
-				break
-			}
-		}
-		if !known {
-			for _, spec := range uiCommands {
-				if spec.Name == name {
-					known = true
-					break
-				}
-			}
-		}
-		if !known {
-			// The aliases. They are not listed in either menu — one spelling
-			// per command is enough to find it by — but they still resolve.
-			switch name {
-			case "exit", "cls":
-				known = true
-			}
-		}
-		if !known {
-			a.setNotice("no command /"+name+" — ctrl+p to list", StatusWarn)
-			return nil
-		}
+	if a.Host != nil && !a.knownCommand(name) {
+		a.setNotice("no command /"+name+" — ctrl+p to list", StatusWarn)
+		return nil
 	}
 	switch name {
 	case "quit", "exit":
@@ -297,6 +352,19 @@ func (a *App) refreshCompletion() {
 		return
 	}
 	trigger := v.Prompt.ActiveTrigger()
+	if trigger.Kind == '/' {
+		// A command list answers the whole word the caret is in, not the part
+		// before the caret: "/us|e" is still a question about "use", and
+		// moving the caret is not a new question.
+		trigger.Query = strings.TrimPrefix(v.Prompt.wordFrom(trigger.Start), string(trigger.Kind))
+	}
+	if o := a.overlay; o != nil && o.Kind == OverlayComplete && trigger.Kind == '/' &&
+		o.Trigger.Kind == trigger.Kind && o.Trigger.Start == trigger.Start && o.Trigger.Query == trigger.Query {
+		// The caret moved and the word did not: rebuilding the list would drop
+		// the row the operator had moved to, and Enter would then refuse it.
+		o.Trigger = trigger
+		return
+	}
 	switch trigger.Kind {
 	case '/':
 		var items []Item

@@ -155,6 +155,10 @@ func showBudget(ctx context.Context, out *strings.Builder) error {
 	var limit int64
 	if raw == "" {
 		_, _ = fmt.Fprintf(out, "  limit      none — set %s to cap spend (e.g. %s=200)\n", envAnthropicBudget, envAnthropicBudget)
+		// Metering is what writes the ledger, and it runs only under a cap
+		// (meterAnthropic). Without this line "spent $0.00" after paid runs
+		// reads as a measurement when it is the absence of one.
+		_, _ = fmt.Fprintf(out, "  note       metering is off: no request is recorded until %s is set, so the figures below are not what has been spent\n", envAnthropicBudget)
 	} else if limit, err = parseUSD(raw); err != nil {
 		return fmt.Errorf("%s: %w", envAnthropicBudget, err)
 	} else {
