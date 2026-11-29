@@ -25,15 +25,22 @@ func TestEverySharedDevCouncilToolIsRegistered(t *testing.T) {
 	// Manvi holds the active task and lease token inside Registry.session so an
 	// agent never handles raw lease_token credentials or supplies client_id/task_id
 	// on lease-bound tools.
+	//
+	// repo_path and root (DevCouncil c6cc7c78) let one DevCouncil MCP server
+	// address several checkouts per call. A Manvi session is bound to one
+	// repository, its handlers read only the session's state, and a per-call
+	// root would let a model aim a tool at another checkout; they are not
+	// offered.
+	repoRoot := []string{"repo_path", "root"}
 	expectedSessionOmissions := map[string][]string{
-		"devcouncil_get_diff":           {"task_id", "paths", "staged"},
-		"devcouncil_checkout_task":      {"client_id", "agent", "force"},
-		"devcouncil_renew_lease":        {"task_id", "lease_token"},
-		"devcouncil_release_task":       {"task_id", "lease_token"},
-		"devcouncil_next_task":          {"client_id"},
-		"devcouncil_verify_task":        {"task_id", "lease_token"},
-		"devcouncil_get_gaps":           {"task_id"},
-		"devcouncil_policy_check_write": {"task_id"},
+		"devcouncil_get_diff":           append([]string{"task_id", "paths", "staged"}, repoRoot...),
+		"devcouncil_checkout_task":      append([]string{"client_id", "agent", "force"}, repoRoot...),
+		"devcouncil_renew_lease":        append([]string{"task_id", "lease_token"}, repoRoot...),
+		"devcouncil_release_task":       append([]string{"task_id", "lease_token"}, repoRoot...),
+		"devcouncil_next_task":          append([]string{"client_id"}, repoRoot...),
+		"devcouncil_verify_task":        append([]string{"task_id", "lease_token"}, repoRoot...),
+		"devcouncil_get_gaps":           append([]string{"task_id"}, repoRoot...),
+		"devcouncil_policy_check_write": append([]string{"task_id"}, repoRoot...),
 	}
 
 	for _, name := range dc.SharedToolNames() {

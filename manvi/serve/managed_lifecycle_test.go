@@ -37,7 +37,7 @@ func newManagedLifecycle(t *testing.T, build func(context.Context, codingagent.O
 func newManagedLifecycleAt(t *testing.T, root, provider string, build func(context.Context, codingagent.Options) *managedTestSession) *managedLifecycle {
 	t.Helper()
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
-	common := filepath.Join(root, ".git")
+	common := fixtureGitDir(t, root)
 	enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
 	enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 	prepare := fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":%q,"permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, provider, root, common, common)
