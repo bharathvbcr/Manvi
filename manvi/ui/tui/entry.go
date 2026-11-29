@@ -1324,7 +1324,7 @@ func toolDetail(ev ui.Event) string {
 			continue
 		}
 		v := fields[k]
-		s := ""
+		var s string
 		switch t := v.(type) {
 		case string:
 			s = t
