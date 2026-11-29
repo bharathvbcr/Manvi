@@ -237,7 +237,7 @@ func TestManagedInitializationFailurePreservesBirthAndOnlyReapedAttemptsReleaseC
 		t.Run(fmt.Sprint(unreaped), func(t *testing.T) {
 			client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 			root := t.TempDir()
-			common := filepath.Join(root, ".git")
+			common := fixtureGitDir(t, root)
 			enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
 			enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 			prepare := fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":"codex","permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, root, common, common)
@@ -328,7 +328,7 @@ func TestManagedHostPersistsCallbacksAndRequiresNativeActivationBeforeOneTurn(t 
 		t.Run(fmt.Sprint(withRequest), func(t *testing.T) {
 			client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 			root := t.TempDir()
-			common := filepath.Join(root, ".git")
+			common := fixtureGitDir(t, root)
 			enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
 			enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 			enhancementCall(t, client, "runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":"codex","permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, root, common, common))
@@ -503,7 +503,7 @@ func TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim(t *testing.T) {
 func TestManagedPreparationBoundsTheTurnNotJustTheBrief(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	root := t.TempDir()
-	common := filepath.Join(root, ".git")
+	common := fixtureGitDir(t, root)
 	enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
 	put := func(revision, logs int) {
 		enhancementCall(t, client, "items.put", fmt.Sprintf(`{"id":"t","request_id":"t%d","expected_revision":%d,"title":"Inspect fixture","logs":%q,"repository_ids":["r"],"primary_repository_id":"r"}`, revision, revision, strings.Repeat("x", logs)))
@@ -555,7 +555,7 @@ func TestManagedPreparationBoundsTheTurnNotJustTheBrief(t *testing.T) {
 func TestManagedMissingExecutableEndsTheAttemptAndReleasesItsRepository(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	root := t.TempDir()
-	common := filepath.Join(root, ".git")
+	common := fixtureGitDir(t, root)
 	enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
 	enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 	prepare := func(id string) {
@@ -596,7 +596,7 @@ func TestManagedRunnerAdmitsEveryProviderWithAnAdapterAndNoOthers(t *testing.T) 
 		t.Run(provider, func(t *testing.T) {
 			client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 			root := t.TempDir()
-			common := filepath.Join(root, ".git")
+			common := fixtureGitDir(t, root)
 			enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
 			enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 			prepared := enhancementCallErr(client, "runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":%q,"permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, provider, root, common, common))
@@ -645,7 +645,7 @@ func TestManagedRunnerAdmitsEveryProviderWithAnAdapterAndNoOthers(t *testing.T) 
 func TestManagedUncertainFactoryFailureRetainsItsClaimWithoutCallingANilSession(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	root := t.TempDir()
-	common := filepath.Join(root, ".git")
+	common := fixtureGitDir(t, root)
 	enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
 	enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 	enhancementCall(t, client, "runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":"codex","permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, root, common, common))
