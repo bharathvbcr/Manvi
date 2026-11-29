@@ -40,7 +40,9 @@ const useUsage = `usage:
   manvi use cloud [--model ID]   Run on Claude through the Anthropic API; --model sets the main tier
   manvi use local [--base-url URL] [--model ID]
                                  Run on a local model server ('manvi local' finds them)
-  manvi use --json               The same status as JSON, for a host`
+  manvi use --json               The same status as JSON, for a host
+
+  ('manvi global' is an alias for 'manvi use')`
 
 // Modes as the operator names them, and the provider each one is.
 const (

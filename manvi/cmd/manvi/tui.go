@@ -394,6 +394,7 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 		{Name: "budget", Summary: "Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD"},
 		{Name: "local", Args: "[--resolve] [--timeout DURATION]", Summary: "find local model servers and what they serve"},
 		{Name: "use", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "run on the cloud or on a local model server, for this and every new manvi", Mutating: true},
+		{Name: "global", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "alias for /use — the same cloud/local switch", Mutating: true},
 		{Name: "tiers", Summary: "which model each agent tier runs, and where each value came from"},
 		{Name: "version", Summary: "which build this is"},
 		{Name: "pull", Summary: "fast-forward the current branch; refuses a dirty tree", Mutating: true},
@@ -737,7 +738,7 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 // returns the flag a `/flags set` moved, or "".
 func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, name string,
 	fields []string, out *bytes.Buffer) (string, error) {
-	if name != "use" && name != "flags" && helpRequested(fields) {
+	if name != "use" && name != "global" && name != "flags" && helpRequested(fields) {
 		// The same rule as the CLI's, which these commands do not pass
 		// through: '/check PATH --help' judged the write. use and flags answer
 		// help with their own fuller text.
@@ -762,7 +763,7 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 		return "", budgetCommand(ctx, out, fields)
 	case "local":
 		return "", showLocal(ctx, out, h.reg, fields)
-	case "use":
+	case "use", "global":
 		return h.useCommand(sessionID, out, fields)
 	case "tiers":
 		return "", showTiers(out, h.reg)

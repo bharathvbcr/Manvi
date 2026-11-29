@@ -340,7 +340,7 @@ func run(out, notes io.Writer, args []string) error {
 	// answered here, before any of them runs, from their lines in the usage text.
 	if len(args) > 1 && helpRequested(args[1:]) {
 		switch args[0] {
-		case "run", "reflect", "serve", "use", "flags":
+		case "run", "reflect", "serve", "use", "global", "flags":
 		case "tools":
 			// Its stdout is parsed by hosts, so anything but --json is refused
 			// with nothing written (TestAdvB25ToolsRefusesLookAlikeAndFormVariants);
@@ -492,7 +492,7 @@ func run(out, notes io.Writer, args []string) error {
 		return showTiers(out, reg)
 	case "budget":
 		return budgetCommand(context.Background(), out, args[1:])
-	case "use":
+	case "use", "global":
 		return runUse(out, reg, args[1:], func() (*flags.Registry, error) { return newRegistry(configPath()) })
 	case "local":
 		return showLocal(context.Background(), out, reg, args[1:])

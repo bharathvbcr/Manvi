@@ -152,6 +152,30 @@ func TestAConcurrentUserConfigEditIsNotLost(t *testing.T) {
 	}
 }
 
+// ~/.local/bin/manvi-global runs 'manvi global'; the alias is the same switch
+// as 'manvi use', on the command line and in the face.
+func TestGlobalIsUse(t *testing.T) {
+	uh := newUseHarness(t)
+	var out, notes bytes.Buffer
+	if err := run(&out, &notes, []string{"global", "local", "--base-url", "http://127.0.0.1:9/v1", "--model", "m"}); err != nil {
+		t.Fatalf("manvi global local: %v", err)
+	}
+	if got := uh.read(t); !strings.Contains(got, "llm.provider.default: local") {
+		t.Fatalf("manvi global local did not save the choice:\n%s", got)
+	}
+	out.Reset()
+	if err := run(&out, &notes, []string{"global", "--help"}); err != nil || !strings.Contains(out.String(), "manvi use") {
+		t.Fatalf("manvi global --help: err=%v\n%s", err, out.String())
+	}
+	h, sink, faceConfig := slashHost(t)
+	if err := h.Command(context.Background(), "S1", "global", "cloud"); err != nil {
+		t.Fatal(err)
+	}
+	if got := faceConfig.read(t); !strings.Contains(got, "llm.provider.default: anthropic") {
+		t.Fatalf("/global cloud did not save the choice:\n%s\n%s", got, transcript(sink))
+	}
+}
+
 // '--' ends the options, so what follows it is an argument even when it reads
 // like a help request: 'check -- --help' is a question about a file of that name.
 func TestHelpRequestedStopsAtTheEndOfOptions(t *testing.T) {
