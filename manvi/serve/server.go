@@ -41,6 +41,8 @@ type Server struct {
 	allowNeighbors bool
 	allowSameDir   bool
 	posture        Posture
+	// diagnostics is Options.Diagnostics; nil means os.Stderr.
+	diagnostics io.Writer
 
 	// out serializes writes. The read loop and every lane write to it (see
 	// lanes.go), and two goroutines interleaving partial lines would corrupt
@@ -87,6 +89,10 @@ type Options struct {
 	// Their order is configuration order and a failed configuration prevents
 	// Serve from reading or writing the protocol stream.
 	Modules []Module
+	// Diagnostics receives what the server reports about itself and never
+	// answers on the wire: today the stack of a recovered panic. Nil means
+	// os.Stderr. It must not be the protocol stream.
+	Diagnostics io.Writer
 }
 
 // New builds a Server.
@@ -101,6 +107,7 @@ func New(w io.Writer, opts Options) *Server {
 		allowSameDir:   opts.AllowSameDir,
 		posture:        posture,
 		out:            bufio.NewWriter(w),
+		diagnostics:    opts.Diagnostics,
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
@@ -307,12 +314,17 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 // session table are all careful about it. This is the bound that keeps a future
 // one from being an outage.
 func recovered(fn func() (any, *Error)) (result any, opErr *Error) {
+	return recoveredTo(os.Stderr, fn)
+}
+
+// recoveredTo is recovered with the destination of the stack named.
+func recoveredTo(diagnostics io.Writer, fn func() (any, *Error)) (result any, opErr *Error) {
 	defer func() {
 		panicked := recover()
 		if panicked == nil {
 			return
 		}
-		fmt.Fprintf(os.Stderr, "manvi serve: internal defect: %v\n%s\n", panicked, debug.Stack())
+		_, _ = fmt.Fprintf(diagnostics, "manvi serve: internal defect: %v\n%s\n", panicked, debug.Stack())
 		result = nil
 		opErr = &Error{
 			Code: ErrInternal,
@@ -327,7 +339,11 @@ func recovered(fn func() (any, *Error)) (result any, opErr *Error) {
 
 // dispatch runs one request and writes exactly one response.
 func (s *Server) dispatch(ctx context.Context, req Request) {
-	result, opErr := recovered(func() (any, *Error) { return s.handle(ctx, req) })
+	diagnostics := s.diagnostics
+	if diagnostics == nil {
+		diagnostics = os.Stderr
+	}
+	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
 		s.writeResponse(Response{ID: req.ID, OK: false, Error: opErr})
 		return

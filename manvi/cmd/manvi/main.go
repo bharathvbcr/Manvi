@@ -62,6 +62,7 @@ Usage:
   manvi probe PROVIDER              Make one real request and check the live wire contract
   manvi serve [--posture P]         Serve the policy and local-LLM planes to a host over stdio
   manvi logo [--svg]                Print the mark, or emit it as SVG
+  manvi logs [--path] [--tail N] [--json]  Where 'manvi serve' keeps its durable, redacted, 7-day log; print it
   manvi version, --version          Print which build this is: version, revision, toolchain
   manvi version --json              The same as JSON, with the provider env no child inherits
   manvi version --check [--prerelease]  Ask GitHub releases whether a newer release exists (only when you run it)
@@ -73,7 +74,7 @@ in: the state directory the harness writes into and, inside a git working tree,
 the .gitignore rules that keep that directory out of a commit. It is
 idempotent, it only ever adds, it never adds a rule that would ignore a tracked
 file, and it reports on stderr what it changed. Every other command — help,
-version, flags, logo, providers, tiers, agents, budget, tools, check, an unknown command, a
+version, flags, logo, logs, providers, tiers, agents, budget, tools, check, an unknown command, a
 missing or unknown subcommand, or '--help' after any command — leaves the
 working tree as it found it. 'manvi tui' also brings the navigation index up to date, in the
 background, so the first frame does not wait on a build whose cost scales with
@@ -122,6 +123,9 @@ Environment:
   MANVI_VERIFY_BINARY  path to dcverify  (default: PATH, then crates/target)
   MANVI_MAP_BINARY     path to devmap    (default: PATH, then crates/target)
   MANVI_GRAPH          code graph path   (default: <state dir>/code_graph.json)
+  MANVI_LOG_DIR        absolute directory for the 'manvi serve' log (default: per-OS; see 'manvi logs')
+  MANVI_FILE_LOG       0, false, off or no turns the 'manvi serve' file log off
+  MANVI_LOG_LEVEL      debug, info (default), warn or error: the file log's threshold
   MANVI_COVERAGE       Go coverprofile or LCOV report for the diff-coverage gate
   MANVI_MODEL          model id for 'manvi tui' (see: manvi providers)
   MANVI_TUI_THEME      dark | light | plain
@@ -211,6 +215,17 @@ func main() {
 // neither was reachable while they lived inside main. What is left in main is
 // one line with nothing in it to get wrong.
 func exitStatus(stdout, notes io.Writer, args []string) int {
+	// The one background mode keeps a durable log; every other command writes
+	// to the terminal that started it and nothing else. See durablelog.go.
+	if mode := backgroundMode(args); mode != "" {
+		return loggedExitStatus(mode, stdout, notes, args, answerStatus)
+	}
+	return answerStatus(stdout, notes, args)
+}
+
+// answerStatus is exitStatus without the durable log: one invocation, its
+// answer on stdout, its diagnostics on notes, and the status it exits with.
+func answerStatus(stdout, notes io.Writer, args []string) int {
 	answer := &answerWriter{to: stdout}
 	err := run(answer, notes, args)
 
@@ -366,6 +381,13 @@ func run(out, notes io.Writer, args []string) error {
 		return runVersion(out, v)
 	}
 
+	// Beside the version, and for the same reason: where the log is must be
+	// answerable when the configuration is what failed. It reads a directory
+	// and nothing else, so it also leaves the working tree alone.
+	if len(args) > 0 && args[0] == "logs" {
+		return logsCommand(out, args[1:])
+	}
+
 	// A setting that no longer applies must not look like a setting that did.
 	// This harness was called devharness until it was named manvi, and every
 	// variable it reads was renamed with it; an environment still exporting the
@@ -511,9 +533,14 @@ func run(out, notes io.Writer, args []string) error {
 	case "probe":
 		return probe(context.Background(), out, reg, args[1:])
 	case "serve":
-		return serveCommand(out, reg, args[1:])
+		return serveCommandNotes(out, notes, reg, args[1:])
 	case "logo":
 		return showLogo(out, args[1:])
+	case "logs":
+		// Answered before the registry loads (see above) so it works when the
+		// configuration is what is broken; listed here so this table stays the
+		// complete list of commands.
+		return logsCommand(out, args[1:])
 	default:
 		return fmt.Errorf("unknown command %q\n\n%s", args[0], usage)
 	}

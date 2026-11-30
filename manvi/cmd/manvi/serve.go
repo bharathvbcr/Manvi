@@ -79,6 +79,14 @@ leaves it running.
 // serveCommand runs the stdio server until stdin closes or the process is
 // signalled.
 func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
+	return serveCommandNotes(out, os.Stderr, reg, args)
+}
+
+// serveCommandNotes is serveCommand with the diagnostic stream named. notes is
+// where every line this server says about itself goes: it is stderr, wrapped by
+// exitStatus so the same lines also reach the durable log. It is never stdout,
+// which carries nothing but protocol.
+func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string) error {
 	posture := serve.PostureHost
 	workbenchDB := ""
 	// The socket flags are taken out first, so the loop below reads exactly the
@@ -143,7 +151,7 @@ func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
 	// silent about it, and a host reading protocol on stdout must not have to
 	// skip a banner to find its first response.
 	if !hardRules {
-		fmt.Fprintf(os.Stderr,
+		_, _ = fmt.Fprintf(notes,
 			"manvi serve: WEAKENED — hard rules are off (%s). Credential paths, restricted "+
 				"paths, the repository boundary and git safety are not enforced.\n", hardOrigin)
 	}
@@ -200,7 +208,7 @@ func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
 		if err != nil {
 			return err
 		}
-		configuration, err := workbenchEnhancementConfiguration(ctx, os.Stderr, reg)
+		configuration, err := workbenchEnhancementConfiguration(ctx, notes, reg)
 		if err != nil {
 			return err
 		}
@@ -283,9 +291,10 @@ func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
 		AllowSameDir:   sameDir,
 		Posture:        posture,
 		Modules:        modules,
+		Diagnostics:    notes,
 	}
 	if listenPath != "" {
-		err = serveOnSocket(ctx, listenPath, idleExit, options, managed)
+		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed)
 	} else {
 		err = serve.New(os.Stdout, options).Serve(ctx, os.Stdin)
 	}
@@ -307,7 +316,7 @@ func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
 	// never joined without a limit.
 	err = errors.Join(err, gussetcheck.Shutdown(2*time.Second))
 	// After Shutdown, so the drain sees anything the drain logged.
-	_, _ = gussetcheck.DrainLogs(os.Stderr)
+	_, _ = gussetcheck.DrainLogs(notes)
 	return err
 }
 
@@ -379,15 +388,15 @@ const defaultServeIdleExit = 5 * time.Minute
 // Caught rather than signal.Ignore'd: an ignored signal cannot be given back, and
 // a Notify is undone by Stop. Nothing reads the channel; the runtime never blocks
 // on a full one.
-func serveOnSocket(ctx context.Context, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner) error {
+func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner) error {
 	detached := make(chan os.Signal, 1)
 	signal.Notify(detached, syscall.SIGHUP, syscall.SIGPIPE)
 	defer signal.Stop(detached)
-	server, err := serve.ListenSocket(ctx, serve.SocketConfig{Path: path, Options: options, Managed: managed, IdleExit: idleExit, Log: os.Stderr})
+	server, err := serve.ListenSocket(ctx, serve.SocketConfig{Path: path, Options: options, Managed: managed, IdleExit: idleExit, Log: notes})
 	if err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(os.Stderr, "manvi serve: listening on %s (owner %s, pid %d); idle exit %s\n", server.Path(), server.OwnerID(), os.Getpid(), idleExit)
+	_, _ = fmt.Fprintf(notes, "manvi serve: listening on %s (owner %s, pid %d); idle exit %s\n", server.Path(), server.OwnerID(), os.Getpid(), idleExit)
 	return server.Serve(ctx)
 }
 

@@ -45,6 +45,17 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 	// cannot be compared against another run's.
 	_, _ = fmt.Fprintf(out, "  build           %s\n", currentBuild().Summary())
 
+	// Where `manvi serve` keeps its durable log. Reported, never created or
+	// opened here, and never a reason for a different exit status.
+	switch dir, on, err := logDirectory(); {
+	case err != nil:
+		_, _ = fmt.Fprintf(out, "  log             UNAVAILABLE: %v\n", err)
+	case !on:
+		_, _ = fmt.Fprintf(out, "  log             off (%s); manvi serve writes no file log\n", logDisableEnv)
+	default:
+		_, _ = fmt.Fprintf(out, "  log             %s (manvi serve, 7 days; see manvi logs)\n", dir)
+	}
+
 	posture, postureOrigin, err := reg.String(flags.HarnessPosture)
 	if err != nil {
 		return err

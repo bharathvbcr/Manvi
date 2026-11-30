@@ -18,6 +18,30 @@ import (
 	"time"
 )
 
+// brokerStderr is where a broker's stderr goes when a diagnostic sink has been
+// registered. Nil means discarded, which is what it has always been.
+var brokerStderr atomic.Pointer[io.Writer]
+
+// SetStderrSink routes the stderr of every broker started after this call to w,
+// and returns a function that undoes it. It is registered once by the process
+// that owns the durable diagnostic log (manvi serve), so a broker started by any
+// later caller is captured without that caller remembering to ask.
+//
+// The sink is a diagnostic file, not evidence. Broker stderr still never reaches
+// a tool result, a transcript, the session log or a model: nothing here is read
+// back into any of them, and the writer registered is the redacting, bounded,
+// never-blocking durable log (durablelog.Logger.StderrWriter), whose records an
+// agent only sees if the operator hands the file over. What this package keeps
+// out of "evidence or model logs" stays out; it is not copied into them.
+func SetStderrSink(w io.Writer) (restore func()) {
+	if w == nil {
+		brokerStderr.Store(nil)
+		return func() {}
+	}
+	brokerStderr.Store(&w)
+	return func() { brokerStderr.CompareAndSwap(&w, nil) }
+}
+
 const maxResponseBytes = 20 << 20
 const maxRequestBytes = 256 << 10
 
@@ -192,8 +216,13 @@ func Start(ctx context.Context, binary string) (*Client, error) {
 		in.Close()
 		return nil, err
 	}
-	// Child stderr is deliberately not forwarded to evidence or model logs.
+	// Child stderr is deliberately not forwarded to evidence or model logs. It
+	// goes to the diagnostic sink when one is registered (see SetStderrSink),
+	// and is otherwise discarded.
 	cmd.Stderr = io.Discard
+	if w := brokerStderr.Load(); w != nil {
+		cmd.Stderr = *w
+	}
 	if err := cmd.Start(); err != nil {
 		in.Close()
 		return nil, err
