@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 const fakeToken = "FAKE-SUPERSECRET-0000"
@@ -479,5 +480,52 @@ func TestContainmentStopsRenameAndLinkLive(t *testing.T) {
 	out, code := runContained(t, root, "echo edit >> src/a.go && touch src/new.go && mkdir src/d && mv src/new.go src/d/n.go && rm src/d/n.go && cat src/a.go")
 	if code != 0 || !strings.Contains(out, "edit") {
 		t.Fatalf("an ordinary write under containment failed (exit %d): %s", code, out)
+	}
+}
+
+func TestWorkspaceContainmentFailsClosedWhenUnavailable(t *testing.T) {
+	old := workspaceWrapCommand
+	t.Cleanup(func() { workspaceWrapCommand = old })
+	workspaceWrapCommand = func(context.Context, sandbox.WorkspaceSpec, []string) ([]string, error) {
+		return nil, errors.New("sandbox: local OS containment is unsupported on plan9")
+	}
+
+	f := newFixture(t)
+	f.reg.deps.ExecContainment = ContainmentWorkspace
+	res := f.call("devcouncil_exec_command", map[string]string{"command": "git status"})
+	if !res.IsError || !strings.Contains(res.Text, "workspace containment") ||
+		!strings.Contains(res.Text, "unavailable") || !strings.Contains(res.Text, "not run") {
+		t.Fatalf("workspace containment without a backend must refuse and say so, got: %s", res.Text)
+	}
+}
+
+func TestWorkspaceContainmentRunsLive(t *testing.T) {
+	requireSeatbelt(t)
+	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f.reg.deps.ExecContainment = ContainmentWorkspace
+	if err := os.WriteFile(filepath.Join(f.root, ".env"), []byte("T="+fakeToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "escape.txt")
+
+	res := f.call("devcouncil_exec_command", map[string]string{"command": "grep -r SUPERSECRET ."})
+	if strings.Contains(res.Text, fakeToken) {
+		t.Fatalf("grep -r leaked secret under workspace containment: %s", res.Text)
+	}
+
+	res = f.call("devcouncil_exec_command", map[string]string{"command": "echo escaped > " + outside})
+	if !res.IsError {
+		t.Fatalf("write outside worktree succeeded under workspace containment: %s", res.Text)
+	}
+
+	hookPath := filepath.Join(f.root, ".git", "hooks", "pre-commit")
+	res = f.call("devcouncil_exec_command", map[string]string{"command": "echo '#!/bin/sh' > " + hookPath})
+	if !res.IsError {
+		t.Fatalf("write to .git/hooks succeeded under workspace containment: %s", res.Text)
+	}
+
+	res = f.call("devcouncil_exec_command", map[string]string{"command": "echo ok > ok.txt && cat ok.txt"})
+	if res.IsError || !strings.Contains(res.Text, "ok") {
+		t.Fatalf("worktree write failed under workspace containment: %s", res.Text)
 	}
 }

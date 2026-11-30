@@ -22,8 +22,11 @@ package codingagent
 //     control_response, which is available before the turn, and `system/init`
 //     is re-checked against them when it does arrive.
 //
-// Unlike Codex, Claude Code has no sandbox: `Effective.Sandbox` reports that
-// plainly rather than describing a confinement that does not exist.
+// Claude Code sandbox ownership and `Effective.Sandbox` are resolved before
+// handshake from lane-scoped `--settings`, Claude's user/seat `settings.json`
+// (`sandbox.enabled`), or an outer container boundary. Seatbelt/bwrap is never
+// nested around Claude: either Claude owns its Bash sandbox or the outer
+// container owns isolation, and an uncontained run still reports `"none"`.
 import (
 	"bytes"
 	"context"
@@ -32,8 +35,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,6 +47,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 // Budgets mirror the Codex adapter: the same run is being protected, and a
@@ -79,6 +85,8 @@ type Claude struct {
 	ready        bool
 	wire         *connection
 	effective    Effective
+	sandbox      Sandbox
+	sandboxOwner sandbox.SandboxOwner
 	sessionID    string
 	turnID       string
 	build        string
@@ -261,18 +269,24 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	// in-process (cockpit's and blast-radius's selfcheck), which the flag does
 	// not cover.
 	args = append(args, "--strict-mcp-config")
+	args, resolvedSandbox, sandboxOwner, isoErr := resolveClaudeIsolation(ctx, cwd, options.Mode, args, seatOverrides)
+	if isoErr != nil {
+		return nil, beforeStart(isoErr)
+	}
 	wire, err := startConnectionOverrides(ctx, program, args, cwd, childenv.Inherit(), seatOverrides, validateClaudeFrame)
 	if err != nil {
 		return nil, err
 	}
 	return &Claude{
-		wire:      wire,
-		options:   options,
-		sessionID: session,
-		build:     build,
-		reported:  reported,
-		pending:   make(map[string]*claudePending),
-		seen:      make(map[string]bool),
+		wire:         wire,
+		options:      options,
+		sandbox:      resolvedSandbox,
+		sandboxOwner: sandboxOwner,
+		sessionID:    session,
+		build:        build,
+		reported:     reported,
+		pending:      make(map[string]*claudePending),
+		seen:         make(map[string]bool),
 	}, nil
 }
 
@@ -377,6 +391,14 @@ func (s *Claude) Effective() Effective {
 	return s.effective.clone()
 }
 
+// SandboxOwner reports the single containment owner active for this Claude
+// session (OwnerNone, OwnerProviderClaude, or an outer container owner).
+func (s *Claude) SandboxOwner() sandbox.SandboxOwner {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sandboxOwner
+}
+
 func (s *Claude) Close() (Exit, error) {
 	// Before the wire is closed, and without s.mu, which a blocked read holds:
 	// a ContinueTurn that raced this Close must still refuse.
@@ -477,20 +499,17 @@ func (s *Claude) Initialize(ctx context.Context) error {
 	if !opaque(identity.Account.Provider) {
 		return errors.New("Claude omitted its model provider identity")
 	}
+	reportedSandbox := s.sandbox
+	if reportedSandbox.Type == "" {
+		reportedSandbox = Sandbox{Type: "none", NetworkAccess: true}
+	}
 	s.effective = Effective{
 		ProviderUserAgent: "claude-code/" + s.build,
 		Cwd:               s.options.Cwd,
 		ApprovalPolicy:    identity.Mode,
 		ApprovalsReviewer: "user",
-		Sandbox: Sandbox{
-			// Claude Code confines nothing at the OS level, so there is no
-			// sandbox to describe. Saying "none" and admitting network access
-			// is the truth; naming a confinement class here would make an
-			// unsandboxed run read like a sandboxed one.
-			Type:          "none",
-			NetworkAccess: true,
-		},
-		ModelProvider: identity.Account.Provider,
+		Sandbox:           reportedSandbox,
+		ModelProvider:     identity.Account.Provider,
 	}
 	if s.options.Mode == "auto_review" {
 		s.effective.ApprovalsReviewer = "auto_review"
@@ -1309,4 +1328,184 @@ func (s *Claude) Respond(ctx context.Context, request Request, response Response
 			"response":   decision,
 		},
 	})
+}
+
+// claudeContainerMarkerPresent reports whether this process is running inside
+// an outer Linux/OCI container. Tests override this hook.
+var claudeContainerMarkerPresent = func() bool {
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveClaudeIsolation resolves single-owner containment for Claude Code:
+//  1. Outer container (WAYLODE_ISOLATION_POSTURE=container, container
+//     WAYLODE_SANDBOX_OWNER, or container marker files): container owns
+//     isolation; do not nest Claude's OS sandbox or Seatbelt.
+//  2. Claude's Bash sandbox (explicit --settings flag, lane-scoped settings
+//     injected for WAYLODE_ISOLATION_POSTURE=contained / MANVI_CLAUDE_SANDBOX=1,
+//     or active CLAUDE_CONFIG_DIR/settings.json with sandbox.enabled=true):
+//     Claude owns isolation; Seatbelt is never nested.
+//  3. Otherwise: uncontained ("none", NetworkAccess: true).
+func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string, seatOverrides envOverrides) ([]string, Sandbox, sandbox.SandboxOwner, error) {
+	if owner, ok := detectClaudeOuterContainer(); ok {
+		sb := Sandbox{
+			Type:          "workspaceWrite",
+			NetworkAccess: os.Getenv("WAYLODE_EGRESS_MODE") != string(sandbox.EgressDenyAll),
+			WritableRoots: []string{cwd},
+		}
+		if mode == "inspect" {
+			sb.Type = "readOnly"
+			sb.WritableRoots = nil
+		}
+		return args, sb, owner, nil
+	}
+
+	if parsed, ok := parseClaudeSettingsFromArgs(args); ok && parsed.Sandbox.Enabled {
+		return args, claudeSandboxFromSettings(cwd, mode, parsed), sandbox.OwnerProviderClaude, nil
+	}
+
+	if mode != "bypass" && (os.Getenv("WAYLODE_ISOLATION_POSTURE") == string(sandbox.PostureContained) || os.Getenv("MANVI_CLAUDE_SANDBOX") == "1") {
+		owner, err := sandbox.ResolveSandboxOwner("claude", sandbox.PostureContained, runtime.GOOS)
+		if err != nil {
+			return nil, Sandbox{}, sandbox.OwnerNone, err
+		}
+		settingsJSON, err := sandbox.BuildClaudeSandboxSettings(ctx, sandbox.ClaudeSandboxConfig{
+			WorktreeRoot:        cwd,
+			AutoDiscoverSecrets: true,
+			AllowedDomains:      parseAllowedDomainsEnv(),
+		}, nil)
+		if err != nil {
+			return nil, Sandbox{}, sandbox.OwnerNone, err
+		}
+		var parsed sandbox.ClaudeSettings
+		if uErr := json.Unmarshal(settingsJSON, &parsed); uErr != nil {
+			return nil, Sandbox{}, sandbox.OwnerNone, uErr
+		}
+		outArgs := append(append([]string(nil), args...), "--settings", string(settingsJSON))
+		return outArgs, claudeSandboxFromSettings(cwd, mode, parsed), owner, nil
+	}
+
+	if mode != "bypass" {
+		if parsed, ok := readClaudeSeatSandboxSettings(seatOverrides); ok && parsed.Sandbox.Enabled {
+			return args, claudeSandboxFromSettings(cwd, mode, parsed), sandbox.OwnerProviderClaude, nil
+		}
+	}
+
+	return args, Sandbox{Type: "none", NetworkAccess: true}, sandbox.OwnerNone, nil
+}
+
+func detectClaudeOuterContainer() (sandbox.SandboxOwner, bool) {
+	switch sandbox.SandboxOwner(strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_OWNER"))) {
+	case sandbox.OwnerOCIContainer:
+		return sandbox.OwnerOCIContainer, true
+	case sandbox.OwnerAppleMicroVM:
+		return sandbox.OwnerAppleMicroVM, true
+	case sandbox.OwnerRemoteContainer:
+		return sandbox.OwnerRemoteContainer, true
+	}
+	if strings.TrimSpace(os.Getenv("WAYLODE_ISOLATION_POSTURE")) == string(sandbox.PostureContainer) {
+		if strings.TrimSpace(os.Getenv("WAYLODE_CONTAINER_RUNTIME")) == string(sandbox.RuntimeAppleContainer) {
+			return sandbox.OwnerAppleMicroVM, true
+		}
+		return sandbox.OwnerOCIContainer, true
+	}
+	if claudeContainerMarkerPresent() {
+		return sandbox.OwnerOCIContainer, true
+	}
+	return sandbox.OwnerNone, false
+}
+
+func claudeSandboxFromSettings(cwd, mode string, parsed sandbox.ClaudeSettings) Sandbox {
+	sb := Sandbox{
+		Type:          "workspaceWrite",
+		NetworkAccess: len(parsed.Sandbox.Network.AllowedDomains) > 0,
+		WritableRoots: []string{cwd},
+	}
+	if mode == "inspect" {
+		sb.Type = "readOnly"
+		sb.WritableRoots = nil
+	}
+	return sb
+}
+
+func parseAllowedDomainsEnv() []string {
+	raw := strings.TrimSpace(os.Getenv("WAYLODE_ALLOWED_DOMAINS"))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func parseClaudeSettingsFromArgs(args []string) (sandbox.ClaudeSettings, bool) {
+	for i := 0; i < len(args); i++ {
+		val := ""
+		switch {
+		case args[i] == "--settings" && i+1 < len(args):
+			val = args[i+1]
+		case strings.HasPrefix(args[i], "--settings="):
+			val = strings.TrimPrefix(args[i], "--settings=")
+		default:
+			continue
+		}
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			continue
+		}
+		var raw []byte
+		if strings.HasPrefix(trimmed, "{") {
+			raw = []byte(trimmed)
+		} else {
+			fileBytes, err := readSmallRegularFile(trimmed, maxClaudeIdentityFileBytes)
+			if err != nil {
+				continue
+			}
+			raw = fileBytes
+		}
+		var parsed sandbox.ClaudeSettings
+		if json.Unmarshal(raw, &parsed) == nil {
+			return parsed, true
+		}
+	}
+	return sandbox.ClaudeSettings{}, false
+}
+
+func readClaudeSeatSandboxSettings(seatOverrides envOverrides) (sandbox.ClaudeSettings, bool) {
+	configDir := ""
+	for _, entry := range seatOverrides.set {
+		if v, ok := strings.CutPrefix(entry, "CLAUDE_CONFIG_DIR="); ok {
+			configDir = v
+			break
+		}
+	}
+	if configDir == "" {
+		// Only consult CLAUDE_CONFIG_DIR when explicitly set; do not couple
+		// default runs to ambient ~/.claude/settings.json unless explicitly configured.
+		unsetConfigDir := slices.Contains(seatOverrides.unsetKeys, "CLAUDE_CONFIG_DIR")
+		if !unsetConfigDir {
+			configDir = strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
+		}
+	}
+	if configDir == "" {
+		return sandbox.ClaudeSettings{}, false
+	}
+	raw, err := readSmallRegularFile(filepath.Join(configDir, "settings.json"), maxClaudeIdentityFileBytes)
+	if err != nil {
+		return sandbox.ClaudeSettings{}, false
+	}
+	var parsed sandbox.ClaudeSettings
+	if json.Unmarshal(raw, &parsed) != nil {
+		return sandbox.ClaudeSettings{}, false
+	}
+	return parsed, true
 }

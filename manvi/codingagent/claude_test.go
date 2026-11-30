@@ -15,9 +15,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 // The build the fixture claims to be. The adapter reads this from the
@@ -1141,4 +1144,128 @@ func TestRealClaudeBinaryStreamJSONHandshake(t *testing.T) {
 	if eff.Thread.ID == "" || eff.Thread.Ephemeral {
 		t.Fatalf("expected persisted session thread ID, got %+v", eff.Thread)
 	}
+}
+
+func TestClaudeSandboxEffectiveAndSingleOwnerCoordination(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("contained posture injects lane settings without nesting seatbelt", func(t *testing.T) {
+		root, rErr := filepath.EvalSymlinks(t.TempDir())
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if err := os.MkdirAll(filepath.Join(root, ".git", "hooks"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte("TOKEN=secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("WAYLODE_ISOLATION_POSTURE", "contained")
+		t.Setenv("WAYLODE_ALLOWED_DOMAINS", "api.anthropic.com")
+
+		s, err := startClaude(t.Context(), Options{Program: bin, Cwd: root, Mode: "ask"}, fixtureArgs("normal"))
+		if err != nil {
+			t.Fatalf("startClaude contained: %v", err)
+		}
+		defer func() { _, _ = s.Close() }()
+
+		if err := s.Initialize(t.Context()); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		if s.SandboxOwner() != sandbox.OwnerProviderClaude {
+			t.Fatalf("SandboxOwner = %q, want %q", s.SandboxOwner(), sandbox.OwnerProviderClaude)
+		}
+		eff := s.Effective()
+		if eff.Sandbox.Type != "workspaceWrite" || !eff.Sandbox.NetworkAccess {
+			t.Fatalf("unexpected Effective.Sandbox: %+v", eff.Sandbox)
+		}
+		if len(eff.Sandbox.WritableRoots) != 1 || eff.Sandbox.WritableRoots[0] != root {
+			t.Fatalf("WritableRoots = %v, want [%s]", eff.Sandbox.WritableRoots, root)
+		}
+	})
+
+	t.Run("contained inspect reports readOnly and deny network when no domains allowed", func(t *testing.T) {
+		root, rErr := filepath.EvalSymlinks(t.TempDir())
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		t.Setenv("MANVI_CLAUDE_SANDBOX", "1")
+		t.Setenv("WAYLODE_ALLOWED_DOMAINS", "")
+
+		outArgs, sb, owner, rErr := resolveClaudeIsolation(t.Context(), root, "inspect", claudeArgs("plan", "s1"), envOverrides{})
+		if rErr != nil {
+			t.Fatalf("resolveClaudeIsolation inspect: %v", rErr)
+		}
+		if owner != sandbox.OwnerProviderClaude {
+			t.Fatalf("owner = %q, want %q", owner, sandbox.OwnerProviderClaude)
+		}
+		if sb.Type != "readOnly" || sb.NetworkAccess {
+			t.Fatalf("unexpected inspect sandbox: %+v", sb)
+		}
+		settingsIdx := slices.Index(outArgs, "--settings")
+		if settingsIdx < 0 || settingsIdx+1 >= len(outArgs) {
+			t.Fatalf("expected --settings in args: %v", outArgs)
+		}
+		var parsed sandbox.ClaudeSettings
+		if jErr := json.Unmarshal([]byte(outArgs[settingsIdx+1]), &parsed); jErr != nil {
+			t.Fatalf("invalid --settings JSON: %v", jErr)
+		}
+		if !parsed.Sandbox.Enabled || !parsed.Sandbox.FailIfUnavailable {
+			t.Fatalf("expected enabled + failIfUnavailable in --settings: %+v", parsed.Sandbox)
+		}
+	})
+
+	t.Run("seat settings.json sandbox.enabled detected truthfully", func(t *testing.T) {
+		root, rErr := filepath.EvalSymlinks(t.TempDir())
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		seatDir := t.TempDir()
+		if wErr := os.WriteFile(filepath.Join(seatDir, "settings.json"), []byte(`{"sandbox":{"enabled":true,"network":{"allowedDomains":[]}}}`), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		t.Setenv("WAYLODE_ISOLATION_POSTURE", "")
+		t.Setenv("MANVI_CLAUDE_SANDBOX", "")
+
+		_, sb, owner, rErr := resolveClaudeIsolation(t.Context(), root, "edit", claudeArgs("acceptEdits", "s1"), envOverrides{
+			set: []string{"CLAUDE_CONFIG_DIR=" + seatDir},
+		})
+		if rErr != nil {
+			t.Fatalf("resolveClaudeIsolation seat settings: %v", rErr)
+		}
+		if owner != sandbox.OwnerProviderClaude || sb.Type != "workspaceWrite" || sb.NetworkAccess {
+			t.Fatalf("unexpected seat sandbox: owner=%q sb=%+v", owner, sb)
+		}
+	})
+
+	t.Run("outer container owns isolation without nesting claude settings", func(t *testing.T) {
+		root, rErr := filepath.EvalSymlinks(t.TempDir())
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		oldMarker := claudeContainerMarkerPresent
+		t.Cleanup(func() { claudeContainerMarkerPresent = oldMarker })
+		claudeContainerMarkerPresent = func() bool { return true }
+
+		t.Setenv("WAYLODE_EGRESS_MODE", "deny_all")
+		s, err := startClaude(t.Context(), Options{Program: bin, Cwd: root, Mode: "ask"}, fixtureArgs("normal"))
+		if err != nil {
+			t.Fatalf("startClaude container: %v", err)
+		}
+		defer func() { _, _ = s.Close() }()
+		if err := s.Initialize(t.Context()); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		if s.SandboxOwner() != sandbox.OwnerOCIContainer {
+			t.Fatalf("SandboxOwner = %q, want %q", s.SandboxOwner(), sandbox.OwnerOCIContainer)
+		}
+		eff := s.Effective()
+		if eff.Sandbox.Type != "workspaceWrite" || eff.Sandbox.NetworkAccess {
+			t.Fatalf("unexpected container sandbox: %+v", eff.Sandbox)
+		}
+	})
 }
