@@ -349,6 +349,10 @@ func refusedForCredential(err error) bool {
 func (a *Adapter) Survey(ctx context.Context, withCapabilities bool) (Server, error) {
 	ids, err := a.Models(ctx)
 	if err != nil {
+		if errors.Is(err, ErrNoModels) {
+			runtime, version := a.identify(ctx)
+			return Server{BaseURL: a.cfg.BaseURL, Runtime: runtime, Version: version}, nil
+		}
 		return Server{}, err
 	}
 

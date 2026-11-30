@@ -13,7 +13,7 @@ import (
 // The improvised manager this replaces made mcp.enabled unenforceable through
 // this path: the setting is applied where the manager is built, so a surface
 // that builds its own has already answered the question. The harness always
-// passes one now, which means the nil case is another embedder — DevPrism over
+// passes one now, which means the nil case is another embedder — Waylode over
 // the sidecar, or a caller not yet written — and silently turning MCP on for
 // exactly those callers is not a decision this package may make.
 func TestASurfaceBuiltWithoutAnMCPManagerRefusesRatherThanDiscovering(t *testing.T) {

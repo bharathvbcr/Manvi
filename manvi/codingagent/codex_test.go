@@ -636,3 +636,61 @@ func TestInstalledCodexReadOnlyTurn(t *testing.T) {
 	}
 	t.Log("Installed Codex completed one read-only marker turn and its process was reaped")
 }
+
+func TestCodexLaunchArgsBuildsTomlMcpServerConfig(t *testing.T) {
+	bare, err := codexLaunchArgs(nil)
+	if err != nil {
+		t.Fatalf("codexLaunchArgs(nil): %v", err)
+	}
+	if len(bare) != 1 || bare[0] != "app-server" {
+		t.Fatalf("bare args = %q, want [app-server]", bare)
+	}
+
+	args, err := codexLaunchArgs([]McpServer{
+		{
+			Name:    "waylode",
+			Command: "/usr/local/bin/waylode-mcp",
+			Args:    []string{},
+			Env:     []McpEnvVar{{Name: "WAYLODE_MCP_NO_DEVMAP", Value: "1"}},
+		},
+		{
+			Name:    "devmap",
+			Command: "/usr/local/bin/devmap",
+			Args:    []string{"mcp"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("codexLaunchArgs: %v", err)
+	}
+	want := []string{
+		"-c", `mcp_servers.waylode.command="/usr/local/bin/waylode-mcp"`,
+		"-c", `mcp_servers.waylode.args=[]`,
+		"-c", `mcp_servers.waylode.env={WAYLODE_MCP_NO_DEVMAP = "1"}`,
+		"-c", `mcp_servers.devmap.command="/usr/local/bin/devmap"`,
+		"-c", `mcp_servers.devmap.args=["mcp"]`,
+		"app-server",
+	}
+	if len(args) != len(want) {
+		t.Fatalf("args len = %d (%q), want %d (%q)", len(args), args, len(want), want)
+	}
+	for i := range want {
+		if args[i] != want[i] {
+			t.Errorf("args[%d] = %q, want %q", i, args[i], want[i])
+		}
+	}
+}
+
+func TestCodexStartRefusesInvalidMcpServerBeforeSpawn(t *testing.T) {
+	s, err := StartCodex(t.Context(), Options{
+		Program: "/nonexistent/codex",
+		Cwd:     t.TempDir(),
+		Mode:    "edit",
+		McpServers: []McpServer{{
+			Name:    "waylode",
+			Command: "relative/waylode-mcp",
+		}},
+	})
+	if s != nil || err == nil || !NoProcessStarted(err) {
+		t.Fatalf("StartCodex with relative MCP path = (%v, %v), want pre-spawn refusal", s, err)
+	}
+}

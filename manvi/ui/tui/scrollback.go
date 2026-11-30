@@ -242,14 +242,15 @@ func (s *Scrollback) Append(ev ui.Event) {
 	}
 	e.Foldable = foldable(ev)
 	switch ev.Kind {
+	case ui.KindNotice, ui.KindReport:
+		// A notice opens with its evidence folded: four rows of generation
+		// numbers and node counts under every startup headline was the wall
+		// an operator scrolled past to reach the prompt.
+		e.Folded = e.Foldable
 	case ui.KindReasoning:
 		// Shown as it arrives, and collapsed by settle once it has stopped.
 		e.live = true
 	case ui.KindToolResult:
-		// A result opens folded. A read of a large file or a chatty command is
-		// thousands of rows, and unfolded by default it pushed the reply it led
-		// to off the screen.
-		e.Folded = e.Foldable
 		// One that comes straight after its call takes the call's row: a call
 		// and its outcome are one thing that happened, and were two rows. Only
 		// straight after — with a policy decision between them the call keeps
@@ -286,6 +287,11 @@ func (s *Scrollback) Append(ev ui.Event) {
 				s.changed(at)
 			}
 		}
+		// Model tool results open folded so a large file read does not push the
+		// reply off screen. Operator slash-command results (/doctor, /providers,
+		// etc.) open unfolded because their output IS what the operator asked
+		// to see; they remain Foldable so the operator can collapse them later.
+		e.Folded = e.Foldable && !isSlashCommand(e)
 	}
 	s.entries = append(s.entries, e)
 	s.bytes += entryBytes(e)
@@ -433,18 +439,28 @@ func foldable(ev ui.Event) bool {
 		return strings.TrimSpace(ev.Text) != ""
 	case ui.KindText, ui.KindTurnStart:
 		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200
+	case ui.KindNotice, ui.KindReport:
+		// What folds is the detail, the evidence behind the headline; the
+		// headline and any qualification stay drawn either way. See Entry.build.
+		return strings.TrimSpace(ev.Detail) != ""
 	}
 	return false
 }
 
 // gapBefore reports whether a blank row separates an entry from the one above.
 //
-// The transcript is read in three kinds of block: what was said, by the
-// operator or the model; the work between — thoughts, calls, their results and
-// the decisions on them; and notices. A blank row goes between blocks and never
-// inside one, so the work of a turn is one run of rows, a row to a step, with
-// what was asked above it and the reply below.
+// Every entry is a segment of its own and gets a blank row above it — what
+// was said, by the operator or the model, each notice, report and usage line —
+// so a run of startup warnings reads as separate statements rather than one
+// wall of text. The one exception is the work of a turn — thoughts, calls,
+// their results and the decisions on them — which stays one run of rows, a row
+// to a step, with what was asked above it and the reply below: a blank row
+// between every call would double a long turn's height without separating
+// anything the reader needs separated.
 func gapBefore(prev, cur *Entry) bool {
+	if isSlashCommand(prev) || isSlashCommand(cur) {
+		return true
+	}
 	work := func(k ui.Kind) bool {
 		switch k {
 		case ui.KindReasoning, ui.KindToolStart, ui.KindToolResult,
@@ -453,22 +469,7 @@ func gapBefore(prev, cur *Entry) bool {
 		}
 		return false
 	}
-	said := func(k ui.Kind) bool {
-		switch k {
-		case ui.KindSessionStart, ui.KindTurnStart, ui.KindHarnessMessage, ui.KindText:
-			return true
-		}
-		return false
-	}
-	p, c := prev.Event.Kind, cur.Event.Kind
-	switch {
-	case work(c):
-		return !work(p)
-	case said(c):
-		return true
-	}
-	// Notices, lease changes, usage and reports: a run of them stacks.
-	return work(p) || said(p)
+	return !work(prev.Event.Kind) || !work(cur.Event.Kind)
 }
 
 // rows brings the flat row index at a width up to date and returns it.
@@ -485,7 +486,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 		// to the start of that contiguous work run.
 		if s.StackWork && slot.valid > 0 {
 			back := slot.valid
-			for back > 0 && isWorkEntry(s.entries[back-1].Event.Kind) {
+			for back > 0 && isWorkEntryNode(s.entries[back-1]) {
 				back--
 			}
 			if back < slot.valid {
@@ -512,9 +513,9 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 			above--
 		}
 		for i := slot.valid; i < len(s.entries); i++ {
-			if s.StackWork && isWorkEntry(s.entries[i].Event.Kind) {
+			if s.StackWork && isWorkEntryNode(s.entries[i]) {
 				end := i + 1
-				for end < len(s.entries) && isWorkEntry(s.entries[end].Event.Kind) {
+				for end < len(s.entries) && isWorkEntryNode(s.entries[end]) {
 					end++
 				}
 				cap := buildWorkCapsule(s.entries, i, end)
@@ -737,15 +738,15 @@ func isEntryPinned(e *Entry) bool {
 // encloses idx when StackWork is active and the run has at least 2 visible
 // entries.
 func (s *Scrollback) capsuleRange(idx int) (start, end int, ok bool) {
-	if !s.StackWork || idx < 0 || idx >= len(s.entries) || !isWorkEntry(s.entries[idx].Event.Kind) {
+	if !s.StackWork || idx < 0 || idx >= len(s.entries) || !isWorkEntryNode(s.entries[idx]) {
 		return -1, -1, false
 	}
 	start = idx
-	for start > 0 && isWorkEntry(s.entries[start-1].Event.Kind) {
+	for start > 0 && isWorkEntryNode(s.entries[start-1]) {
 		start--
 	}
 	end = idx + 1
-	for end < len(s.entries) && isWorkEntry(s.entries[end].Event.Kind) {
+	for end < len(s.entries) && isWorkEntryNode(s.entries[end]) {
 		end++
 	}
 	visible := 0

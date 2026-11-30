@@ -100,7 +100,9 @@ type Event struct {
 
 	// Text is the human-readable body.
 	Text string `json:"text,omitempty"`
-	// Detail is a secondary line: a path, a model name, a duration.
+	// Detail is secondary text. On a tool call it is a path, a model name or a
+	// duration beside the call; on a notice or report it is the evidence
+	// behind the headline, a paragraph per line, which the TUI opens folded.
 	Detail string `json:"detail,omitempty"`
 
 	// Tool fields.

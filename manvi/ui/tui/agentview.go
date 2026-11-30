@@ -380,8 +380,8 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 
 	// Adaptive Workbench split: when the Inspector Drawer is open and the
 	// terminal is wide enough (>= inspectorMinWidth), split 62% main / 38%
-	// drawer. When closed on wide screens in stacked mode, center the reading
-	// column to a comfortable ~104-column measure.
+	// drawer. Otherwise the session takes the terminal's whole width: the
+	// operator sized the window, and margins would only spend it.
 	var drawerRect render.Rect
 	if v.Inspector != nil && v.Inspector.Open && area.W >= inspectorMinWidth {
 		dw := area.W * 38 / 100
@@ -392,9 +392,12 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 			dw = 68
 		}
 		area, drawerRect = area.SplitRight(dw)
-	} else if v.Scroll.StackWork && area.W > 116 {
-		pad := (area.W - 104) / 2
-		area = area.Pad(0, pad, 0, pad)
+	}
+	// A fixed margin either side of the transcript and composer, so text does
+	// not run against the terminal's edges. It is the same at every width:
+	// what a wider window adds goes to the content, never to the margins.
+	if m := sessionMargin(area.W); m > 0 {
+		area = area.Pad(0, m, 0, m)
 	}
 	if drawerRect.Empty() && v.Focus == CtxInspector {
 		v.Focus = CtxPrompt
@@ -448,6 +451,10 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	v.retireWithdrawn()
 	v.retiredSincePaint = false
 
+	// spaced records that a blank row already separates the composer's stack
+	// from the transcript above it.
+	spaced := false
+
 	// The working row, between the transcript and whatever is typed under it.
 	// An approval card takes its place: the turn is then waiting on the
 	// operator, and the card says so itself.
@@ -476,7 +483,18 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 			var spacer render.Rect
 			area, spacer = area.SplitBottom(1)
 			b.Fill(spacer, ' ', th.Base())
+			spaced = true
 		}
+	}
+	// A blank row between what sits on the composer — its banner, queued
+	// follow-ups, the working row — and everything above, where there is the
+	// height: the last line of the transcript is not the first line of what
+	// the operator is typing. The working row sets its own spacer, and two
+	// blank rows would read as a section break.
+	if !spaced && area.H > composerGapMinRows {
+		var gap render.Rect
+		area, gap = area.SplitBottom(1)
+		b.Fill(gap, ' ', th.Base())
 	}
 
 	// A blocking approval takes the space above the composer. It is drawn last
@@ -547,6 +565,24 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	DrawFooter(b, footer, th, v.Status, ctx, tick, spark, fxOn, extra...)
 	return caret
 }
+
+// sessionMargin is the blank columns kept either side of the session's
+// transcript and composer: two on a terminal with room for them, one on a
+// narrow one, none on a very narrow one where every column is text.
+func sessionMargin(w int) int {
+	switch {
+	case w >= 80:
+		return 2
+	case w >= 50:
+		return 1
+	}
+	return 0
+}
+
+// composerGapMinRows is the height above the composer a session needs before
+// a blank row is set aside between the transcript and the composer; below it
+// the row goes to the transcript.
+const composerGapMinRows = 10
 
 // liveThoughtPreview returns the newest non-empty line of a live reasoning
 // entry for the compact single-slot thinking strip above the working row.

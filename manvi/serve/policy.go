@@ -4,10 +4,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 // Posture decides what a policy denial means when there is no DevCouncil task.
@@ -284,11 +290,8 @@ func (s *Server) evaluateHostWrite(
 ) policy.Decision {
 	task := scope.task(op)
 	fileGate := policy.FileGate{
-		Root: root,
-		// Subsystems is nil: the neighbour rung needs a repo map the host has
-		// not built, and the gate already marks the decision Degraded when it
-		// cannot run rather than pretending it did.
-		Subsystems:     nil,
+		Root:           root,
+		Subsystems:     s.subsystemsFor(root),
 		AllowNeighbors: s.allowNeighbors,
 		// Mirrors policy.scope.allow_same_dir, exactly as the harness's own
 		// gate resolves it. Deriving it from whether a scope was declared
@@ -317,6 +320,102 @@ func (s *Server) evaluateHostWrite(
 		return d
 	}
 	return s.posture.demote(d, "serve.posture=host: no task model in the embedding host")
+}
+
+// subsystemsFor resolves the subsystem map for root, returning an untyped nil
+// when no valid code_graph.json artifact is available so policy.FileGate
+// degrades honestly instead of boxing a typed-nil pointer.
+func (s *Server) subsystemsFor(root string) policy.SubsystemMap {
+	if s.subsystems != nil {
+		sub := s.subsystems(root)
+		if !nilInterface(sub) {
+			return sub
+		}
+		return nil
+	}
+	return s.graphCache.load(root)
+}
+
+type cachedSubsystemEntry struct {
+	path    string
+	size    int64
+	modTime time.Time
+	graph   *repomap.Map
+}
+
+// subsystemCache caches loaded *repomap.Map artifacts per repository root keyed
+// by file path, size and mtime so policy.check.file evaluates neighbor scope
+// without re-parsing code_graph.json on every write check.
+type subsystemCache struct {
+	mu      sync.Mutex
+	entries map[string]cachedSubsystemEntry
+}
+
+func (c *subsystemCache) load(root string) policy.SubsystemMap {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	canon := root
+	if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != "" {
+		canon = resolved
+	}
+	graphPath, info := findCodeGraphArtifact(canon)
+	if graphPath == "" || info == nil {
+		c.mu.Lock()
+		delete(c.entries, canon)
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Lock()
+	if prev, ok := c.entries[canon]; ok && prev.path == graphPath && prev.size == info.Size() && prev.modTime.Equal(info.ModTime()) {
+		g := prev.graph
+		c.mu.Unlock()
+		if g == nil {
+			return nil
+		}
+		return g
+	}
+	c.mu.Unlock()
+
+	m, err := repomap.LoadIfPresent(graphPath)
+	if err != nil || m == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[string]cachedSubsystemEntry)
+	}
+	// Keep the cache bounded for long-lived multi-repo sidecars.
+	if len(c.entries) >= maxWarmDevmapPoolEntries {
+		clear(c.entries)
+	}
+	c.entries[canon] = cachedSubsystemEntry{
+		path:    graphPath,
+		size:    info.Size(),
+		modTime: info.ModTime(),
+		graph:   m,
+	}
+	c.mu.Unlock()
+	return m
+}
+
+// findCodeGraphArtifact locates a repository's code_graph.json, preferring
+// DevMap's canonical .devcouncil/graph/code_graph.json before legacy and
+// .devmap/ layouts.
+func findCodeGraphArtifact(root string) (string, os.FileInfo) {
+	for _, rel := range []string{
+		filepath.Join(".devcouncil", "graph", "code_graph.json"),
+		filepath.Join(".devcouncil", "code_graph.json"),
+		filepath.Join(".devmap", "graph", "code_graph.json"),
+		filepath.Join(".devmap", "code_graph.json"),
+	} {
+		candidate := filepath.Join(root, rel)
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() {
+			return candidate, info
+		}
+	}
+	return "", nil
 }
 
 // checkCommand evaluates one command.

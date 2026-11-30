@@ -69,12 +69,12 @@ func main() {
 		home:   home,
 		cwd:    cwd,
 		getenv: os.Getenv,
-		// CMD's environment is built, not inherited: every provider credential
-		// this process holds is dropped here, and childEnv adds back only the
-		// chosen account's. A Gemini or xAI key in the caller's environment
-		// does not ride along to CMD; hosts that route to those providers
-		// start Manvi without this launcher.
-		environ:  childenv.Inherit(),
+		// CMD's environment starts from childenv.Inherit() (keeping /usr/bin/security
+		// free of provider credentials), restores non-Anthropic provider keys so
+		// multi-provider runs and `manvi providers` launched through the `manvi()`
+		// shell wrapper still see Gemini/xAI/local keys, and lets childEnv replace
+		// only the Anthropic variables with the chosen account's.
+		environ:  execBaseEnv(childenv.Inherit(), os.LookupEnv),
 		keychain: securityCLI{user: name, timeout: 2 * time.Minute},
 		lookPath: exec.LookPath,
 		execve:   syscall.Exec,

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
 func TestManagedMcpServersResolvesConfiguredExecutables(t *testing.T) {
@@ -171,5 +173,53 @@ func TestManagedMcpInspectSessionsGetOnlyDevmap(t *testing.T) {
 		if got := managedMcpServers(mode); len(got) != 2 {
 			t.Fatalf("%s: want waylode and devmap, got %+v", mode, got)
 		}
+	}
+}
+
+func TestManagedMcpDeduplicatesDevmapAndAttachesDevCouncil(t *testing.T) {
+	dir := t.TempDir()
+	wl := filepath.Join(dir, exe("waylode-mcp"))
+	dm := filepath.Join(dir, exe("devmap"))
+	dc := filepath.Join(dir, exe("devcouncil"))
+	off := filepath.Join(dir, "not-exec")
+	for _, p := range []string{wl, dm, dc} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil { //nolint:gosec // executable stand-in in t.TempDir
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(off, []byte("plain"), 0o644); err != nil { //nolint:gosec // non-executable test stand-in in t.TempDir
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("MANVI_WAYLODE_MCP_BINARY", wl)
+	t.Setenv("MANVI_GITPULSE_MCP_BINARY", "")
+	t.Setenv("MANVI_MAP_BINARY", dm)
+	t.Setenv("MANVI_DEVMAP_MCP_BINARY", "")
+	t.Setenv("MANVI_DEVCOUNCIL_MCP_BINARY", dc)
+
+	repoRoot := t.TempDir()
+	got := managedMcpServersFor("edit", repoRoot)
+	if len(got) != 3 {
+		t.Fatalf("want waylode, devmap, devcouncil; got %+v", got)
+	}
+	if got[0].Name != "waylode" || !reflect.DeepEqual(got[0].Env, []codingagent.McpEnvVar{{Name: "WAYLODE_MCP_NO_DEVMAP", Value: "1"}}) {
+		t.Fatalf("waylode must receive WAYLODE_MCP_NO_DEVMAP=1 when devmap is attached, got %+v", got[0])
+	}
+	if got[2].Name != "devcouncil" || got[2].Command != dc || !reflect.DeepEqual(got[2].Args, []string{"mcp"}) ||
+		!reflect.DeepEqual(got[2].Env, []codingagent.McpEnvVar{{Name: "DEVCOUNCIL_PROJECT_ROOT", Value: filepath.Clean(repoRoot)}}) {
+		t.Fatalf("unexpected devcouncil MCP server: %+v", got[2])
+	}
+
+	// In inspect mode, devcouncil and waylode are both omitted so only read-only devmap runs.
+	if inspectGot := managedMcpServersFor("inspect", repoRoot); len(inspectGot) != 1 || inspectGot[0].Name != "devmap" {
+		t.Fatalf("inspect must keep only devmap even when devcouncil is installed, got %+v", inspectGot)
+	}
+
+	// When devmap MCP is opted out, waylode keeps its embedded devmap_* tools (no WAYLODE_MCP_NO_DEVMAP).
+	t.Setenv("MANVI_DEVMAP_MCP_BINARY", off)
+	withoutDevmap := managedMcpServersFor("edit", repoRoot)
+	if len(withoutDevmap) != 2 || withoutDevmap[0].Name != "waylode" || len(withoutDevmap[0].Env) != 0 {
+		t.Fatalf("waylode should omit WAYLODE_MCP_NO_DEVMAP when standalone devmap MCP is absent, got %+v", withoutDevmap)
 	}
 }

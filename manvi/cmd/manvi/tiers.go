@@ -210,11 +210,57 @@ var endpointKeys = []string{
 func isEndpointKey(key string) bool { return slices.Contains(endpointKeys, key) }
 
 // isUserConfigKey reports whether the user config may set a key: tier keys, the
-// endpoint keys, and llm.local.model. That last one names a model id for the
-// local server and chooses no credential and no endpoint, so it is safe in a
-// file only the operator writes; 'manvi use local --model' saves it there.
+// endpoint keys, the hosted web search keys, and llm.local.model. That last one
+// names a model id for the local server and chooses no credential and no
+// endpoint, so it is safe in a file only the operator writes; 'manvi use local
+// --model' saves it there.
 func isUserConfigKey(key string) bool {
-	return isTierKey(key) || isEndpointKey(key) || key == flags.LLMLocalModel
+	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || key == flags.LLMLocalModel
+}
+
+// userConfigKeys returns the set of keys defined in the active user config
+// file, or nil when no user config exists or cannot be read.
+func userConfigKeys() map[string]bool {
+	path, err := userConfigPath()
+	if err != nil || path == "" {
+		return nil
+	}
+	if refuseUserConfigInside(path, projectRoot()) != nil {
+		return nil
+	}
+	layer, err := readConfigFile(path, os.Open)
+	if err != nil || len(layer.Values) == 0 {
+		return nil
+	}
+	keys := make(map[string]bool, len(layer.Values))
+	for k := range layer.Values {
+		keys[k] = true
+	}
+	return keys
+}
+
+// splitConfiguredKeys partitions reg.ConfiguredKeys() into keys supplied by the
+// repository config (.devcouncil/config.yaml) and keys supplied by the global
+// user config (<user config dir>/manvi/config.yaml).
+//
+// Operator-scope keys (tiers, endpoints, web_search) can only come from the
+// user config; shared keys such as llm.local.model belong to the user config
+// when the user config defines them (since user config loads last and wins) and
+// otherwise to the repository config.
+func splitConfiguredKeys(reg *flags.Registry) (repoKeys, userKeys []string) {
+	all := reg.ConfiguredKeys()
+	if len(all) == 0 {
+		return nil, nil
+	}
+	fromUser := userConfigKeys()
+	for _, k := range all {
+		if fromUser[k] || (isUserConfigKey(k) && k != flags.LLMLocalModel) {
+			userKeys = append(userKeys, k)
+		} else {
+			repoKeys = append(repoKeys, k)
+		}
+	}
+	return repoKeys, userKeys
 }
 
 // operatorScopeRules is the one table of what the repository file may not set.
@@ -448,9 +494,9 @@ func loadUserConfig(reg *flags.Registry, path, root string) error {
 	}
 	if len(other) > 0 {
 		slices.Sort(other)
-		return fmt.Errorf("user config %s sets %s; it carries %s*, provider endpoint settings (%s) and %s only — "+
+		return fmt.Errorf("user config %s sets %s; it carries %s*, provider endpoint settings (%s), %s/%s and %s only — "+
 			"put the rest in the repository's config.yaml or the environment",
-			path, strings.Join(other, ", "), tierPrefix, strings.Join(endpointKeys, ", "), flags.LLMLocalModel)
+			path, strings.Join(other, ", "), tierPrefix, strings.Join(endpointKeys, ", "), webSearchKey, webSearchMaxUsesKey, flags.LLMLocalModel)
 	}
 	if err := reg.LoadLayer(layer); err != nil {
 		return fmt.Errorf("user config %s: %w", path, err)

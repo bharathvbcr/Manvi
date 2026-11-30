@@ -484,3 +484,67 @@ func TestStripSetCoversTheCatalogue(t *testing.T) {
 		t.Errorf("key variable %q", names.key)
 	}
 }
+
+func TestExecBaseEnvPreservesNonAnthropicProviderCredentials(t *testing.T) {
+	inherited := map[string]string{
+		"GEMINI_API_KEY":             "gem-test-key",
+		"GOOGLE_API_KEY":             "goog-test-key",
+		"XAI_API_KEY":                "xai-test-key",
+		"GROK_API_KEY":               "grok-test-key",
+		"LOCAL_API_KEY":              "local-test-key",
+		"OPENAI_API_KEY":             "openai-test-key",
+		"ANTHROPIC_API_KEY":          "sk-ant-should-not-pass",
+		"ANTHROPIC_WORKSPACE_ID":     "wrkspc_should_not_pass",
+		"ANTHROPIC_AUTH_TOKEN":       "tok-should-not-pass",
+		"ANTHROPIC_API_KEY_FALLBACK": "sk-ant-fb-should-not-pass",
+	}
+	base := []string{
+		"PATH=/usr/bin:/bin",
+		"MANVI_LLM_PROVIDER_DEFAULT=anthropic",
+		"ANTHROPIC_BASE_URL=https://gateway.invalid",
+	}
+	combined := execBaseEnv(base, func(k string) (string, bool) {
+		v, ok := inherited[k]
+		return v, ok
+	})
+	names, err := anthropicEnvNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := envMap(childEnv(combined, names, account{Name: "main", Workspace: "wrkspc_01Main"}, mainKey, nil, ""))
+	for _, want := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY", "GROK_API_KEY", "LOCAL_API_KEY", "OPENAI_API_KEY"} {
+		if env[want] != inherited[want] {
+			t.Errorf("%s = %q, want %q", want, env[want], inherited[want])
+		}
+	}
+	if env["MANVI_LLM_PROVIDER_DEFAULT"] != "anthropic" {
+		t.Errorf("MANVI_LLM_PROVIDER_DEFAULT = %q, want anthropic", env["MANVI_LLM_PROVIDER_DEFAULT"])
+	}
+	if env["ANTHROPIC_API_KEY"] != mainKey || env["ANTHROPIC_WORKSPACE_ID"] != "wrkspc_01Main" {
+		t.Errorf("anthropic vars not replaced: key=%q ws=%q", env["ANTHROPIC_API_KEY"], env["ANTHROPIC_WORKSPACE_ID"])
+	}
+	for _, gone := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY_FALLBACK", "ANTHROPIC_BASE_URL"} {
+		if _, ok := env[gone]; ok {
+			t.Errorf("%s survived into child env", gone)
+		}
+	}
+}
+
+func TestNonAnthropicAllowlistCoversCatalogue(t *testing.T) {
+	have := map[string]bool{}
+	for _, k := range nonAnthropicProviderEnvAllowlist {
+		have[k] = true
+	}
+	for _, req := range credentials.DefaultRequirements() {
+		if req.Provider == "anthropic" || req.Provider == credentials.AnthropicFallback {
+			continue
+		}
+		for _, list := range [][]string{req.EnvVars, req.Related} {
+			for _, name := range list {
+				if !have[name] {
+					t.Errorf("nonAnthropicProviderEnvAllowlist lacks %s (provider %s)", name, req.Provider)
+				}
+			}
+		}
+	}
+}

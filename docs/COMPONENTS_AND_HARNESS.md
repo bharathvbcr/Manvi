@@ -75,7 +75,7 @@ that needed MANVI to run would stop being a building block.
 | **Ships** | Standalone binaries and crates, one contract each | One static Go binary, plus `manvi serve` | Desktop app that vendors selected crates and runs `manvi serve` |
 | **Owns** | Code intelligence, task/lease state, verification, search — and the planning council as it lands | Turn loop, provider seam, policy ladder, grants, session log, TUI, tool suite | Git UI, ledger, worktrees, and the surfaces that present Manvi/DevCouncil results |
 | **Consumed by** | MANVI, Waylode, and anything else that speaks JSON on stdio or links a crate | IDEs, editors, host applications, CI | Operators of the desktop app |
-| **Depends on** | Nothing in MANVI | Every component it wraps, at the process boundary only | Selected modules only — not the whole suite |
+| **Depends on** | Nothing in MANVI | DevCouncil's pure-Go `backend/go_orchestrator` module (`policy`, `gate`, `grants`, `flags`, `repomap`, `dc/*` clients), the Gusset policy archive, and every Rust DevCouncil component over the JSON/stdio process boundary | Selected modules only — not the whole suite |
 
 That one-way dependency is what keeps the components reusable: a component that
 had to be told about the harness would be a harness feature wearing a
@@ -94,14 +94,16 @@ MANVI is 100% free, open source (`MIT OR Apache-2.0`), local-first, and requires
 Every DevCouncil component, current or future, meets all of these. They are what
 make a component consumable by an agent that is not MANVI.
 
-1. **A process for the harness, a module for a host.** MANVI reaches every
-   component as JSON on stdio — one call per process, or a `serve` session
-   answering many over one, as `dcstore` does — or as an MCP server. It never
-   links a component: linking would forfeit static binaries, cross-compilation
-   and process isolation. The one exception is the Gusset umbrella archive,
-   which carries the policy matcher and is linked (statically on Linux). Other hosts may *also* link a
-   selected crate (Waylode vendors `devmap-query` in-process). Both seams are
-   valid; neither requires taking every module.
+1. **A process for every Rust component, a Go module for shared policy/clients.**
+   MANVI imports DevCouncil's pure-Go module
+   (`github.com/bharathvbcr/DevCouncil/backend/go_orchestrator` — `policy`,
+   `gate`, `grants`, `flags`, `repomap`, and the typed `dc/*` IPC clients) and
+   links the Gusset policy archive (statically on Linux), while reaching every
+   Rust DevCouncil component (`devmap`, `dcstore`, `dcverify`, `dcgrep`) strictly
+   as JSON on stdio — one call per process, or a warm `serve`/`mcp` session
+   answering many over one. MANVI never links Rust DevCouncil crates directly;
+   other hosts such as Waylode may vendor a selected crate (`devmap-query`)
+   in-process. Both seams are valid; neither requires taking every module.
 2. **Every outcome is JSON on stdout, including failures.** A caller never parses
    prose or infers from an exit code alone. The exit code is a coarse duplicate.
 3. **A contended or negative result is a normal answer, not an error.** `dcstore
@@ -136,12 +138,13 @@ manager behind it.
 token budget preparation and completion settling, over NDJSON on stdio. See
 [`SERVE_HOST_PLANE.md`](SERVE_HOST_PLANE.md).
 
-The cost is a rule that has to hold everywhere: **MANVI links no component.**
-Not by `cgo`, not by vendoring a crate, not by importing a Python module. The
-moment one component is linked, the harness stops being a static binary, stops
-cross-compiling instantly, and starts carrying that component's dependency tree
-into every application that embeds it. The boundary is what makes the embedding
-claim true, so it is not negotiable for convenience.
+The cost is a rule that has to hold everywhere: **MANVI never links Rust
+DevCouncil components (`devmap`, `dcstore`, `dcverify`, `dcgrep`) or a Python
+runtime.** Shared Go packages (`policy`, `gate`, `grants`, `flags`, `repomap`,
+`dc/*`) come through the Go module graph, and Gusset provides the optional
+native policy matcher archive; every Rust DevCouncil data/analysis plane stays
+behind the process boundary so the harness remains a self-contained Go binary
+with clean process isolation and independent component upgrades.
 
 ---
 

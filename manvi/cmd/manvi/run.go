@@ -251,11 +251,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 
 	posture, _, _ := reg.String(flags.HarnessPosture)
 	emitSessionStart(sink, time.Now().UTC(), posture, providerName+"/"+model, sessionID)
-	if weak := reg.Weakened(); len(weak) > 0 {
-		names := make([]string, 0, len(weak))
-		for _, v := range weak {
-			names = append(names, fmt.Sprintf("%s=%s (%s)", v.Key, v.Raw, v.Origin))
-		}
+	if names := weakenedNames(reg); len(names) > 0 {
 		sink.Emit(ui.Event{
 			Kind: ui.KindNotice, At: time.Now().UTC(),
 			Text: "results produced under these settings are not strict", Weakened: names,

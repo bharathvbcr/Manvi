@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -26,9 +27,12 @@ import (
 )
 
 const (
-	// SkillsDir is the only directory skills are read from, relative to the
-	// repository root. DevCouncil's `devmap skills install` writes here.
+	// SkillsDir is the primary repository-relative directory skills are read
+	// from. DevCouncil's `devmap skills install` writes here.
 	SkillsDir = ".agents/skills"
+	// ClaudeSkillsDir is the secondary repository-relative directory skills
+	// are discovered from when not shadowed by an entry in SkillsDir.
+	ClaudeSkillsDir = ".claude/skills"
 	// SkillFile is the one file read out of each skill directory.
 	SkillFile = "SKILL.md"
 
@@ -151,25 +155,119 @@ func (s SkillSet) Rejection(name string) (string, bool) {
 // imports this one. The loader does not trust it to enforce limit.
 type ReadFunc func(rel string, limit int64) ([]byte, error)
 
-// LoadSkills reads the skills under <root>/.agents/skills, at most MaxSkills of
-// them.
-//
-// A missing skills directory is "no skills" and not an error; one that exists
-// and cannot be listed is an error, because an empty list and "could not look"
-// must not be the same answer. Entries that are neither directories nor
-// symbolic links (a README, say) are not skills and are left alone; a symbolic
-// link is judged by the reader, which refuses one that leaves the repository.
-// A name that cannot be a skill costs no read.
+// RepoSkillDirs lists the repository-relative skill roots scanned in priority
+// order. Earlier directories take precedence when the same skill name appears
+// in more than one root.
+var RepoSkillDirs = []string{SkillsDir, ClaudeSkillsDir}
+
+// DiscoverUserSkillDirs returns existing user-level and plugin skill
+// directories (~/.agents/skills, ~/.claude/skills, ~/.gemini/config/skills,
+// and installed plugin skills under ~/.claude/plugins/*/skills and
+// ~/.gemini/config/plugins/*/skills) in deduplicated priority order.
+func DiscoverUserSkillDirs() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return nil
+	}
+	candidates := []string{
+		filepath.Join(home, ".agents", "skills"),
+		filepath.Join(home, ".claude", "skills"),
+		filepath.Join(home, ".gemini", "config", "skills"),
+	}
+	for _, pattern := range []string{
+		filepath.Join(home, ".claude", "plugins", "*", "skills"),
+		filepath.Join(home, ".gemini", "config", "plugins", "*", "skills"),
+	} {
+		matches, globErr := filepath.Glob(pattern)
+		if globErr == nil {
+			sort.Strings(matches)
+			candidates = append(candidates, matches...)
+		}
+	}
+	return existingSkillDirs(candidates)
+}
+
+// ConfiguredExtraSkillDirs resolves extra user/plugin skill directories from
+// operator environment configuration (MANVI_SKILL_DIRS path list, supporting
+// the "user" / "auto" sentinel, or MANVI_USER_SKILLS=1/true). Unset keeps
+// discovery strictly repository-scoped.
+func ConfiguredExtraSkillDirs() []string {
+	var raw []string
+	if v := strings.TrimSpace(os.Getenv("MANVI_SKILL_DIRS")); v != "" {
+		for _, entry := range filepath.SplitList(v) {
+			trimmed := strings.TrimSpace(entry)
+			switch strings.ToLower(trimmed) {
+			case "":
+				continue
+			case "user", "auto":
+				raw = append(raw, DiscoverUserSkillDirs()...)
+			default:
+				raw = append(raw, trimmed)
+			}
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("MANVI_USER_SKILLS"))); v == "1" || v == "true" || v == "yes" {
+		raw = append(raw, DiscoverUserSkillDirs()...)
+	}
+	return existingSkillDirs(raw)
+}
+
+func existingSkillDirs(candidates []string) []string {
+	seen := make(map[string]bool, len(candidates))
+	var out []string
+	for _, dir := range candidates {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			continue
+		}
+		canon := abs
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			canon = resolved
+		}
+		if seen[canon] {
+			continue
+		}
+		info, err := os.Stat(canon)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		seen[canon] = true
+		out = append(out, canon)
+	}
+	return out
+}
+
+type skillDirEntry struct {
+	name   string
+	dirRel string
+	// externalRoot is empty for repository-relative entries (read through the
+	// caller's ReadFunc) and set to an absolute directory path for extra user
+	// or plugin skill roots (read through os.OpenRoot containment).
+	externalRoot string
+}
+
+// LoadSkills reads the repository's skills under RepoSkillDirs (.agents/skills,
+// then .claude/skills), at most MaxSkills of them.
 func LoadSkills(ctx context.Context, root string, read ReadFunc) (SkillSet, error) {
-	names, cut, err := listSkillDirs(ctx, root)
+	return LoadSkillsWithExtraDirs(ctx, root, read, nil)
+}
+
+// LoadSkillsWithExtraDirs reads repository skills (RepoSkillDirs, highest
+// priority) followed by any configured external user/plugin skill directories,
+// deduplicating by skill name and enforcing MaxSkills and per-root containment.
+func LoadSkillsWithExtraDirs(ctx context.Context, root string, read ReadFunc, extraDirs []string) (SkillSet, error) {
+	entries, cut, err := listAllSkillDirs(ctx, root, extraDirs)
 	if err != nil {
 		return SkillSet{}, err
 	}
 	set := SkillSet{ListingCut: cut}
 	examined := 0
-	for _, name := range names {
-		if !ValidSkillName(name) {
-			set.reject(name, badNameReason)
+	for _, entry := range entries {
+		if !ValidSkillName(entry.name) {
+			set.reject(entry.name, badNameReason)
 			continue
 		}
 		if examined >= MaxSkills {
@@ -177,14 +275,14 @@ func LoadSkills(ctx context.Context, root string, read ReadFunc) (SkillSet, erro
 			continue
 		}
 		examined++
-		skill, reason, cancelled := readSkill(name, read)
+		skill, reason, cancelled := readSkillEntry(entry, read)
 		if cancelled != nil {
 			// The read was interrupted, not refused: blaming each remaining
 			// skill for it would tell the operator every one is malformed.
 			return SkillSet{}, cancelled
 		}
 		if reason != "" {
-			set.reject(name, reason)
+			set.reject(entry.name, reason)
 			continue
 		}
 		set.Skills = append(set.Skills, skill)
@@ -253,117 +351,161 @@ func LookupSkill(ctx context.Context, root string, read ReadFunc, name string) (
 // only skills not in listed: the names the prompt already shows are no help to
 // a model that asked for one it could not see.
 func LookupSkillExcluding(ctx context.Context, root string, read ReadFunc, name string, listed map[string]bool) (Lookup, error) {
+	return LookupSkillWithExtraDirs(ctx, root, read, nil, name, listed)
+}
+
+// LookupSkillWithExtraDirs resolves one skill by name across RepoSkillDirs and
+// any configured external user/plugin skill directories.
+func LookupSkillWithExtraDirs(ctx context.Context, root string, read ReadFunc, extraDirs []string, name string, listed map[string]bool) (Lookup, error) {
 	if !ValidSkillName(name) {
 		return Lookup{}, fmt.Errorf("%s is not a valid skill name", QuoteName(name))
 	}
-	names, cut, err := listSkillDirs(ctx, root)
+	entries, cut, err := listAllSkillDirs(ctx, root, extraDirs)
 	if err != nil {
 		return Lookup{}, err
 	}
-	dir := ""
-	for _, n := range names {
-		if n == name {
-			dir = n
+	var matched *skillDirEntry
+	for i := range entries {
+		if entries[i].name == name {
+			matched = &entries[i]
 			break
 		}
-		if dir == "" && strings.EqualFold(n, name) {
-			dir = n
+		if matched == nil && strings.EqualFold(entries[i].name, name) {
+			matched = &entries[i]
 		}
 	}
-	if dir == "" {
+	if matched == nil {
 		l := Lookup{Outcome: SkillMissing, ListingCut: cut}
-		for _, n := range names {
-			if !ValidSkillName(n) {
+		for _, e := range entries {
+			if !ValidSkillName(e.name) {
 				continue
 			}
 			l.Directories++
-			if !listed[n] {
+			if !listed[e.name] {
 				l.AvailableTotal++
 				if len(l.Available) < MaxListedNames {
-					l.Available = append(l.Available, n)
+					l.Available = append(l.Available, e.name)
 				}
 			}
 		}
 		return l, nil
 	}
-	if !ValidSkillName(dir) {
-		return Lookup{Outcome: SkillRejected, Dir: dir, Reason: badNameReason}, nil
+	if !ValidSkillName(matched.name) {
+		return Lookup{Outcome: SkillRejected, Dir: matched.name, Reason: badNameReason}, nil
 	}
-	skill, reason, cancelled := readSkill(dir, read)
+	skill, reason, cancelled := readSkillEntry(*matched, read)
 	if cancelled != nil {
 		return Lookup{}, cancelled
 	}
 	if reason != "" {
-		return Lookup{Outcome: SkillRejected, Dir: dir, Reason: reason}, nil
+		return Lookup{Outcome: SkillRejected, Dir: matched.name, Reason: reason}, nil
 	}
-	return Lookup{Outcome: SkillFound, Skill: skill, Dir: dir}, nil
+	return Lookup{Outcome: SkillFound, Skill: skill, Dir: matched.name}, nil
 }
 
-// listSkillDirs returns the sorted names of candidate skill entries, and whether
-// the directory held more than MaxSkillDirEntries entries so that the rest were
-// not read. The listing goes through os.Root, which refuses a skills directory
-// that is a symbolic link out of the repository.
-//
-// The path is judged before it is opened: a FIFO, socket, device or plain file
-// at .agents/skills is refused as a listing error, because opening a FIFO
-// blocks until a writer appears and a repository can plant one. The open and
-// the read are also bounded by ctx, since the judgement and the open are two
-// steps and a hung filesystem has no type to judge; a cancelled or timed-out
-// listing takes the same error path as any other listing failure.
-func listSkillDirs(ctx context.Context, root string) ([]string, bool, error) {
+func listAllSkillDirs(ctx context.Context, root string, extraDirs []string) ([]skillDirEntry, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, fmt.Errorf("listing %s: %w", SkillsDir, err)
 	}
 	type outcome struct {
-		names []string
-		cut   bool
-		err   error
+		entries []skillDirEntry
+		cut     bool
+		err     error
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		names, cut, err := readSkillDirs(ctx, root)
-		done <- outcome{names, cut, err}
+		entries, cut, err := readAllSkillDirs(ctx, root, extraDirs)
+		done <- outcome{entries, cut, err}
 	}()
 	select {
 	case o := <-done:
-		return o.names, o.cut, o.err
+		return o.entries, o.cut, o.err
 	case <-ctx.Done():
 		return nil, false, fmt.Errorf("listing %s: %w", SkillsDir, ctx.Err())
 	}
 }
 
-// readSkillDirs reads the directory in chunks of skillDirChunk entries, stops
-// after MaxSkillDirEntries, and checks ctx between chunks so a cancelled load
-// does not leave this goroutine reading on. A single ReadDir(-1) held every
-// entry of a hostile directory in memory and in the time of one turn.
-func readSkillDirs(ctx context.Context, root string) ([]string, bool, error) {
+func readAllSkillDirs(ctx context.Context, root string, extraDirs []string) ([]skillDirEntry, bool, error) {
 	r, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, false, fmt.Errorf("opening repository root: %w", err)
 	}
 	defer func() { _ = r.Close() }()
-	info, err := r.Stat(SkillsDir)
+
+	seen := make(map[string]bool)
+	var entries []skillDirEntry
+	anyCut := false
+	for _, dirRel := range RepoSkillDirs {
+		names, cut, listErr := readOneSkillDir(ctx, r, dirRel)
+		if listErr != nil {
+			return nil, false, listErr
+		}
+		if cut {
+			anyCut = true
+		}
+		for _, name := range names {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			entries = append(entries, skillDirEntry{name: name, dirRel: dirRel})
+		}
+	}
+
+	for _, extDir := range extraDirs {
+		if strings.TrimSpace(extDir) == "" {
+			continue
+		}
+		extRoot, openErr := os.OpenRoot(extDir)
+		if openErr != nil {
+			continue
+		}
+		names, cut, listErr := readOneSkillDir(ctx, extRoot, ".")
+		_ = extRoot.Close()
+		if listErr != nil {
+			continue
+		}
+		if cut {
+			anyCut = true
+		}
+		for _, name := range names {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			entries = append(entries, skillDirEntry{name: name, externalRoot: extDir})
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+	return entries, anyCut, nil
+}
+
+// readOneSkillDir reads dirRel inside r in chunks of skillDirChunk entries,
+// stops after MaxSkillDirEntries, and checks ctx between chunks.
+func readOneSkillDir(ctx context.Context, r *os.Root, dirRel string) ([]string, bool, error) {
+	info, err := r.Stat(dirRel)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, nil
 		}
-		return nil, false, fmt.Errorf("examining %s: %w", SkillsDir, err)
+		return nil, false, fmt.Errorf("examining %s: %w", dirRel, err)
 	}
 	if !info.IsDir() {
-		return nil, false, fmt.Errorf("%s is not a directory (%s), so it is not opened", SkillsDir, info.Mode().Type())
+		return nil, false, fmt.Errorf("%s is not a directory (%s), so it is not opened", dirRel, info.Mode().Type())
 	}
-	dir, err := r.Open(SkillsDir)
+	dir, err := r.Open(dirRel)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, nil
 		}
-		return nil, false, fmt.Errorf("opening %s: %w", SkillsDir, err)
+		return nil, false, fmt.Errorf("opening %s: %w", dirRel, err)
 	}
 	defer func() { _ = dir.Close() }()
 	var names []string
 	for read := 0; read < MaxSkillDirEntries; {
 		if err := ctx.Err(); err != nil {
-			return nil, false, fmt.Errorf("listing %s: %w", SkillsDir, err)
+			return nil, false, fmt.Errorf("listing %s: %w", dirRel, err)
 		}
 		entries, err := dir.ReadDir(min(skillDirChunk, MaxSkillDirEntries-read))
 		for _, e := range entries {
@@ -377,14 +519,14 @@ func readSkillDirs(ctx context.Context, root string) ([]string, bool, error) {
 			return names, false, nil
 		}
 		if err != nil {
-			return nil, false, fmt.Errorf("listing %s: %w", SkillsDir, err)
+			return nil, false, fmt.Errorf("listing %s: %w", dirRel, err)
 		}
 	}
 	// The bound is reached. One more entry is the difference between a
 	// directory of exactly the bound and one that was cut.
 	more, err := dir.ReadDir(1)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, false, fmt.Errorf("listing %s: %w", SkillsDir, err)
+		return nil, false, fmt.Errorf("listing %s: %w", dirRel, err)
 	}
 	sort.Strings(names)
 	return names, len(more) > 0, nil
@@ -392,25 +534,67 @@ func readSkillDirs(ctx context.Context, root string) ([]string, bool, error) {
 
 // loadSkill judges one directory. It returns a reason, never a partial skill.
 func loadSkill(dirName string, read ReadFunc) (Skill, string) {
-	skill, reason, _ := readSkill(dirName, read)
+	skill, reason, _ := readSkillEntry(skillDirEntry{name: dirName, dirRel: SkillsDir}, read)
 	return skill, reason
 }
 
-// readSkill judges one directory. The error is non-nil only when the read was
-// cancelled or timed out, which says nothing about the skill.
-func readSkill(dirName string, read ReadFunc) (Skill, string, error) {
-	if !ValidSkillName(dirName) {
+// readSkillEntry judges one discovered skill entry, using the repository's
+// gated ReadFunc for repo-local skills and a root-contained regular-file read
+// for configured external user/plugin skill directories.
+func readSkillEntry(entry skillDirEntry, read ReadFunc) (Skill, string, error) {
+	if !ValidSkillName(entry.name) {
 		return Skill{}, badNameReason, nil
 	}
-	data, err := read(path.Join(SkillsDir, dirName, SkillFile), MaxSkillBytes)
+	var data []byte
+	var err error
+	if entry.externalRoot != "" {
+		data, err = readExternalSkillFile(entry.externalRoot, path.Join(entry.name, SkillFile), MaxSkillBytes)
+	} else {
+		dirRel := entry.dirRel
+		if dirRel == "" {
+			dirRel = SkillsDir
+		}
+		data, err = read(path.Join(dirRel, entry.name, SkillFile), MaxSkillBytes)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return Skill{}, "", err
 		}
 		return Skill{}, fmt.Sprintf("cannot read %s: %v", SkillFile, err), nil
 	}
-	skill, reason := judgeSkill(dirName, data)
+	skill, reason := judgeSkill(entry.name, data)
 	return skill, reason, nil
+}
+
+func readExternalSkillFile(rootDir, rel string, limit int64) ([]byte, error) {
+	r, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Close() }()
+	info, err := r.Stat(rel)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", rel)
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("%s is %d bytes, over the %d limit", SkillFile, info.Size(), limit)
+	}
+	f, err := r.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s is over the %d limit", SkillFile, limit)
+	}
+	return data, nil
 }
 
 // judgeSkill validates the bytes of one SKILL.md. It returns a reason, never a

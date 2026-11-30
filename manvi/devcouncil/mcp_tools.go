@@ -63,7 +63,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 // is applied where the manager is built, so a surface that builds its own has
 // already decided the question. cmd/manvi now always passes one — a live
 // manager, or a disabled manager carrying the reason — so the nil case is no
-// longer the harness. It is some other embedder: DevPrism constructing Deps
+// longer the harness. It is some other embedder: Waylode constructing Deps
 // over the sidecar, or a caller yet to be written.
 //
 // Silently enabling MCP for exactly those callers is the wrong default. An

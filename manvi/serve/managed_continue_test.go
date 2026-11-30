@@ -801,3 +801,110 @@ func TestManagedContinueClaimThatCannotBeRecordedSendsNothing(t *testing.T) {
 		t.Fatalf("offered %q", got)
 	}
 }
+
+func TestManagedContinueQueuesWhileBusyAndDeliversOnTurnFinish(t *testing.T) {
+	m := continuable(t, func(s *managedTestSession) {
+		s.leaveOpen = true
+		s.continueOpen = true
+	})
+	m.startContinuable(2)
+	for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("first turn never began: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	sendQueued := func(reqID, msg string) (ManagedContinueResult, error) {
+		raw, err := json.Marshal(map[string]any{
+			"id":            "run",
+			"request_id":    reqID,
+			"message":       msg,
+			"queue_if_busy": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.runner.Continue(t.Context(), raw)
+	}
+
+	// Queue two peer follow-ups while Turn 1 is still in flight.
+	r1, err := sendQueued("q1", "Peer update 1")
+	if err != nil || r1.State != "queued" || r1.Turn != 2 || r1.MaxTurns != 3 {
+		t.Fatalf("first queued = %+v, %v", r1, err)
+	}
+	// Duplicate request_id with identical text is idempotent while queued.
+	r1Again, err := sendQueued("q1", "Peer update 1")
+	if err != nil || r1Again.State != "queued" || r1Again.Turn != 2 {
+		t.Fatalf("duplicate queued = %+v, %v", r1Again, err)
+	}
+	r2, err := sendQueued("q2", "Peer update 2")
+	if err != nil || r2.State != "queued" || r2.Turn != 3 || r2.MaxTurns != 3 {
+		t.Fatalf("second queued = %+v, %v", r2, err)
+	}
+	// A third queued message exceeds max_continuations=2.
+	if _, err := sendQueued("q3", "Too many"); err == nil {
+		t.Fatal("expected ErrContinueLimit when queue fills all remaining turns")
+	} else {
+		wantContinueCode(t, err, ErrContinueLimit)
+	}
+	if len(m.session.offered()) != 0 {
+		t.Fatalf("queued messages must wait until turn finishes: %q", m.session.offered())
+	}
+
+	// Finish Turn 1 -> q1 is delivered automatically without waiting for another caller.
+	m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
+	for deadline := time.Now().Add(10 * time.Second); len(m.session.offered()) < 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("q1 was not auto-delivered after Turn 1 completed (state=%+v)", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := m.session.offered(); got[0] != "Peer update 1" {
+		t.Fatalf("offered[0] = %q, want Peer update 1", got[0])
+	}
+	// Finish Turn 2 -> q2 is delivered automatically as the final turn.
+	m.session.events <- codingagent.Event{Text: "Turn 2 done", Status: "completed"}
+	for deadline := time.Now().Add(10 * time.Second); len(m.session.offered()) < 2; {
+		if time.Now().After(deadline) {
+			t.Fatalf("q2 was not auto-delivered after Turn 2 completed (state=%+v)", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := m.session.offered(); got[1] != "Peer update 2" {
+		t.Fatalf("offered[1] = %q, want Peer update 2", got[1])
+	}
+	// Finish Turn 3 -> run ends cleanly.
+	m.session.events <- codingagent.Event{Text: "Turn 3 done", Status: "completed"}
+	run, _ := m.finished()
+	if run.State != "exited" || run.ProviderState != "completed" {
+		t.Fatalf("run ended as %s/%s", run.State, run.ProviderState)
+	}
+}
+
+func TestManagedActivateSurfacesProviderThreadID(t *testing.T) {
+	m := continuable(t, func(s *managedTestSession) { s.leaveOpen = true })
+	prepared, err := m.runner.Prepare(t.Context(), json.RawMessage(`{"id":"run","request_id":"launch","expected_revision":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := m.runner.Activate(t.Context(), json.RawMessage(fmt.Sprintf(
+		`{"id":"run","owner_id":%q,"session_id":%q,"process_id":123,"process_start":"fixture-native-observation"}`,
+		prepared.Owner, prepared.Session,
+	)))
+	if err != nil {
+		t.Fatalf("Activate: %v", err)
+	}
+	var receipt struct {
+		Item struct {
+			ProviderThreadID string `json:"provider_thread_id"`
+			ProviderState    string `json:"provider_state"`
+		} `json:"item"`
+	}
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		t.Fatalf("unmarshal activate receipt: %v\n%s", err, raw)
+	}
+	if receipt.Item.ProviderThreadID != "thread" {
+		t.Fatalf("Activate receipt provider_thread_id = %q, want %q (raw=%s)", receipt.Item.ProviderThreadID, "thread", raw)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
@@ -1182,6 +1183,150 @@ func TestEmptyPaneMarkUnfoldsAndAnswersInput(t *testing.T) {
 	}
 }
 
+func TestLaunchSplashWaitsForFoldMUnfoldBeforeShowingFirstSession(t *testing.T) {
+	a := NewApp(Dark(), &stubHost{})
+	th := a.Theme
+	th.Unicode = true
+	a.Theme = th
+	a.Dispatch(ActionResize{W: 100, H: 30})
+	a.HoldLaunchSplash()
+
+	// Host announces the first session and its opening events right away,
+	// before any tick has elapsed.
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindSessionStart, Posture: "strict", Model: "splash-model",
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindNotice, Text: "repository index current",
+	}})
+	a.Dispatch(ActionSessionAdded{ID: "S1", Title: "session S1"})
+	a.Dispatch(ActionNotice{Text: "early stderr", Status: StatusBlock})
+
+	if a.Current() != nil {
+		t.Fatal("first session took the screen at tick 0 instead of waiting for the M unfold")
+	}
+
+	holdTicks := logo.UnfoldTicks + launchSettleTicks
+	var fullScreen string
+	for tick := 0; tick < holdTicks; tick++ {
+		if a.Current() != nil {
+			t.Fatalf("session appeared early at tick %d (want after %d ticks)", tick, holdTicks)
+		}
+		if tick == logo.UnfoldTicks {
+			fullScreen = strings.Join(screen(a, 100, 30), "\n")
+		}
+		a.Dispatch(ActionTick{})
+	}
+
+	for _, want := range []string{"▐███▙", "▟██▛", "▜██▙"} {
+		if !strings.Contains(fullScreen, want) {
+			t.Fatalf("completed Fold M frame at tick %d is missing %q:\n%s", logo.UnfoldTicks, want, fullScreen)
+		}
+	}
+
+	if !a.TickMoved() {
+		t.Fatal("the tick that ends the launch splash did not mark the frame dirty")
+	}
+	v := a.Current()
+	if v == nil || v.ID != "S1" {
+		t.Fatalf("session did not appear once the launch splash completed: %v", v)
+	}
+	if v.Status.Model != "splash-model" {
+		t.Fatalf("model = %q, want splash-model (held events were not replayed)", v.Status.Model)
+	}
+	if v.Scroll.Len() != 3 {
+		t.Fatalf("transcript has %d entries, want 3 (SessionStart, index notice, early stderr)", v.Scroll.Len())
+	}
+}
+
+func TestLaunchSplashRevealsImmediatelyWhenSessionArrivesLate(t *testing.T) {
+	a := NewApp(Dark(), &stubHost{})
+	th := a.Theme
+	th.Unicode = true
+	a.Theme = th
+	a.Dispatch(ActionResize{W: 100, H: 30})
+	a.HoldLaunchSplash()
+
+	for range logo.UnfoldTicks + launchSettleTicks {
+		a.Dispatch(ActionTick{})
+	}
+	a.Dispatch(ActionSessionAdded{ID: "S1", Title: "late"})
+	if v := a.Current(); v == nil || v.ID != "S1" {
+		t.Fatalf("late session was still deferred after the splash finished: %v", v)
+	}
+}
+
+func TestLaunchSplashSkippedWithoutAnimationOrBlocks(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*App)
+	}{
+		{
+			name:  "fx off",
+			setup: func(a *App) { a.fx = false },
+		},
+		{
+			name:  "plain theme",
+			setup: func(a *App) { a.Theme = NoColorTheme() },
+		},
+		{
+			name:  "no unicode blocks",
+			setup: func(a *App) { a.Theme.Unicode = false },
+		},
+		{
+			name:  "tiny terminal",
+			setup: func(a *App) { a.Dispatch(ActionResize{W: 8, H: 4}) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewApp(Dark(), &stubHost{})
+			a.Theme.Unicode = true
+			a.Dispatch(ActionResize{W: 100, H: 30})
+			tc.setup(a)
+			a.HoldLaunchSplash()
+			a.Dispatch(ActionSessionAdded{ID: "S1", Title: "session S1"})
+			if v := a.Current(); v == nil || v.ID != "S1" {
+				t.Fatalf("%s: session was deferred even though the M ribbon does not animate", tc.name)
+			}
+		})
+	}
+}
+
+func TestLaunchSplashFlushesOnThemeChangeToPlain(t *testing.T) {
+	a := NewApp(Dark(), &stubHost{})
+	a.Theme.Unicode = true
+	a.Dispatch(ActionResize{W: 100, H: 30})
+	a.HoldLaunchSplash()
+	a.Dispatch(ActionSessionAdded{ID: "S1", Title: "session S1"})
+	if a.Current() != nil {
+		t.Fatal("session appeared before theme changed")
+	}
+	a.Theme = NoColorTheme()
+	a.Dispatch(ActionTick{})
+	if !a.TickMoved() {
+		t.Fatal("tick after switching to plain did not mark frame dirty")
+	}
+	if v := a.Current(); v == nil || v.ID != "S1" {
+		t.Fatalf("deferred session did not flush after switching to plain: %v", v)
+	}
+}
+
+func TestLaunchSplashPreservesFirstSessionWhenSecondArrives(t *testing.T) {
+	a := NewApp(Dark(), &stubHost{})
+	a.Theme.Unicode = true
+	a.Dispatch(ActionResize{W: 100, H: 30})
+	a.HoldLaunchSplash()
+	a.Dispatch(ActionSessionAdded{ID: "S1", Title: "first"})
+	a.Dispatch(ActionSessionAdded{ID: "S2", Title: "second"})
+	if got := len(a.Views()); got != 2 {
+		t.Fatalf("views = %d, want 2", got)
+	}
+	if a.Views()[0].ID != "S1" || a.Views()[1].ID != "S2" {
+		t.Fatalf("unexpected session order: %q, %q", a.Views()[0].ID, a.Views()[1].ID)
+	}
+}
+
 // TestAutocompleteNavigationAndEnterExecution.
 //
 // This asserted that Enter on any highlighted row ran that command
@@ -1396,12 +1541,14 @@ func TestBuiltinSlashCommands(t *testing.T) {
 		t.Fatal("/clear did not reset scrollback")
 	}
 
-	// /quit arms quit confirmation
+	// /quit exits immediately when no turns are busy
 	typeText(a, "/quit")
-	key(a, "enter")
-	notice, _ := a.Notice()
-	if !strings.Contains(notice, "quit") {
-		t.Fatalf("notice = %q, want quit confirmation", notice)
+	effects := key(a, "enter")
+	if !a.Quitting() || len(effects) != 1 {
+		t.Fatalf("/quit while idle did not quit immediately: quitting=%v effects=%#v", a.Quitting(), effects)
+	}
+	if _, ok := effects[0].(EffectQuit); !ok {
+		t.Fatalf("got %#v, want EffectQuit", effects[0])
 	}
 }
 

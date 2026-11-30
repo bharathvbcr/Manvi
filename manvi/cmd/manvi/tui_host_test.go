@@ -53,16 +53,17 @@ func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
 		name, cmd, args string
 		busy            []string
 		want            []ui.Kind
+		wantIsError     bool
 		// text is a fragment the last event must carry.
 		text string
 	}{
 		{
 			name: "unreadable arguments", cmd: "flags", args: `set llm.local.stop "unterminated`,
-			want: []ui.Kind{ui.KindToolStart, ui.KindError}, text: "unterminated",
+			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult}, wantIsError: true, text: "unterminated",
 		},
 		{
 			name: "unknown command", cmd: "nope",
-			want: []ui.Kind{ui.KindToolStart, ui.KindError}, text: `unknown command "nope"`,
+			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult}, wantIsError: true, text: `unknown command "nope"`,
 		},
 		{
 			name: "a command handled by the face", cmd: "quit",
@@ -74,7 +75,7 @@ func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
 		},
 		{
 			name: "pull while another session is busy", cmd: "pull", busy: []string{"S2"},
-			want: []ui.Kind{ui.KindToolStart, ui.KindError}, text: "/pull needs every session idle; active sessions: S2",
+			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult}, wantIsError: true, text: "/pull needs every session idle; active sessions: S2",
 		},
 	}
 	for _, c := range cases {
@@ -91,6 +92,14 @@ func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
 			}
 			if start := sink.events[0]; start.Tool != "/"+c.cmd || start.Detail != c.args {
 				t.Errorf("tool start = %q %q, want %q %q", start.Tool, start.Detail, "/"+c.cmd, c.args)
+			}
+			if res := sink.events[1]; res.Kind == ui.KindToolResult {
+				if res.Tool != "/"+c.cmd {
+					t.Errorf("tool result Tool = %q, want %q", res.Tool, "/"+c.cmd)
+				}
+				if res.IsError != c.wantIsError {
+					t.Errorf("tool result IsError = %v, want %v", res.IsError, c.wantIsError)
+				}
 			}
 			if last := sink.events[len(sink.events)-1]; !strings.Contains(last.Text, c.text) {
 				t.Errorf("last event text = %q, want it to contain %q", last.Text, c.text)

@@ -53,8 +53,11 @@ func (s Status) StrictSummary() (bool, string) {
 	if effect := flags.DescribePosture(s.Posture); effect.Relaxed {
 		reasons = append(reasons, effect.Short)
 	}
-	if len(s.Weakened) > 0 {
-		reasons = append(reasons, itoa(len(s.Weakened))+" safety flag(s) off default")
+	// The posture's own entry is not counted a second time while the posture
+	// reason above already names it: "dev posture; 1 safety flag(s) off
+	// default" described one setting as two problems.
+	if weak := beyondPosture(s.Posture, s.Weakened); len(weak) > 0 {
+		reasons = append(reasons, itoa(len(weak))+" safety flag(s) off default")
 	}
 	if len(s.Degraded) > 0 {
 		reasons = append(reasons, itoa(len(s.Degraded))+" check(s) could not run")

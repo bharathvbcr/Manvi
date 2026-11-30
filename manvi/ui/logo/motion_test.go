@@ -44,7 +44,7 @@ const ribbonRunes = "▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"
 func isRibbon(r rune) bool { return strings.ContainsRune(ribbonRunes, r) }
 
 // settled is a tick at which a live mark has unfolded and no light is on it.
-const settled = unfoldTicks + glintTicks
+const settled = UnfoldTicks + glintTicks
 
 var motionSizes = []Size{SizeFull, SizeMedium, SizeCompact}
 
@@ -153,7 +153,7 @@ func TestUnfoldOnlyAddsCells(t *testing.T) {
 			t.Fatalf("size %d: %d ribbon cells are drawn before the unfold starts", size, n)
 		}
 		prev := at(0)
-		for tick := 0; tick <= unfoldTicks; tick++ {
+		for tick := 0; tick <= UnfoldTicks; tick++ {
 			frame := at(tick)
 			for y, row := range frame {
 				if len(row) != len(still[y]) {
@@ -186,7 +186,7 @@ func TestUnfoldOnlyAddsCells(t *testing.T) {
 
 		// It starts where the ribbon does. The first cells drawn are in the
 		// bottom row of the left half.
-		for tick := 1; tick <= unfoldTicks; tick++ {
+		for tick := 1; tick <= UnfoldTicks; tick++ {
 			frame := at(tick)
 			if count(frame) == 0 {
 				continue
@@ -271,7 +271,7 @@ func TestGlintRecoloursAndThenLeaves(t *testing.T) {
 			}
 		}
 		for period := range 2 {
-			base := unfoldTicks + period*glintEvery
+			base := UnfoldTicks + period*glintEvery
 			peak := 0
 			for phase := range glintEvery {
 				n := lit(t, size, Motion{Live: true, Tick: base + phase})
@@ -293,7 +293,7 @@ func TestGlintRecoloursAndThenLeaves(t *testing.T) {
 // A nudge sends a glint at once, in the long stillness between the scheduled
 // ones. A nudge from before the mark came on screen is not answered.
 func TestNudgeSendsAGlint(t *testing.T) {
-	const rest = unfoldTicks + glintTicks + 20
+	const rest = UnfoldTicks + glintTicks + 20
 	for _, size := range motionSizes {
 		if n := lit(t, size, Motion{Live: true, Tick: rest}); n != 0 {
 			t.Fatalf("size %d: %d cells are lit at a tick chosen for being still", size, n)
@@ -387,14 +387,14 @@ func TestWorkingMarkIsWholeAndNeverStill(t *testing.T) {
 func TestNoGlintColourMeansNoLight(t *testing.T) {
 	for _, size := range motionSizes {
 		still := Lines(size, testColors(), true, motionTag, 80)
-		for tick := unfoldTicks; tick < unfoldTicks+glintEvery+glintTicks; tick++ {
+		for tick := UnfoldTicks; tick < UnfoldTicks+glintEvery+glintTicks; tick++ {
 			got := LinesAt(size, testColors(), true, motionTag, 80, Motion{Live: true, Tick: tick, Nudge: tick - 2})
 			if !reflect.DeepEqual(got, still) {
 				t.Fatalf("size %d tick %d: the mark moved with no glint colour to move toward", size, tick)
 			}
 		}
 		// And the unfold's leading cells are in the faces' own colours.
-		for tick := range unfoldTicks {
+		for tick := range UnfoldTicks {
 			for _, row := range cellsOf(LinesAt(size, testColors(), true, motionTag, 80, Motion{Live: true, Tick: tick})) {
 				for _, c := range row {
 					if isRibbon(c.r) && c.s.Fg != testLit && c.s.Fg != testShade {
@@ -419,8 +419,8 @@ func TestFoldKeepsItsTwoFacesUnderLight(t *testing.T) {
 	}
 	for _, size := range []Size{SizeFull, SizeMedium} {
 		folds := 0
-		for tick := range unfoldTicks + glintEvery + glintTicks {
-			m := Motion{Live: true, Tick: tick, Nudge: unfoldTicks + 40}
+		for tick := range UnfoldTicks + glintEvery + glintTicks {
+			m := Motion{Live: true, Tick: tick, Nudge: UnfoldTicks + 40}
 			for _, row := range cellsOf(LinesAt(size, glintColors(), true, motionTag, 80, m)) {
 				for _, c := range row {
 					if !isRibbon(c.r) || c.s.Bg.IsDefault() {
@@ -453,7 +453,7 @@ func TestDrawAtCoversTheSameCellsAtEveryTick(t *testing.T) {
 				return b, DrawAt(b, r, glintColors(), true, motionTag, m)
 			}
 			still, used := draw(Motion{})
-			for tick := 0; tick < unfoldTicks+glintEvery+glintTicks; tick += 3 {
+			for tick := 0; tick < UnfoldTicks+glintEvery+glintTicks; tick += 3 {
 				got, n := draw(Motion{Live: true, Tick: tick, Nudge: tick - 4})
 				if n != used {
 					t.Fatalf("w=%d h=%d tick %d: used %d rows, %d at rest", w, h, tick, n, used)

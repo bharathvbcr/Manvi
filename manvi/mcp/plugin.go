@@ -47,6 +47,51 @@ type PluginManifest struct {
 	ManifestPath string `json:"-"`
 }
 
+// pluginAuthor accepts either a plain string ("Waylode Team") or an Agent
+// Plugins 1.0.0 object ({"name": "Waylode Team", "url": "..."}).
+type pluginAuthor string
+
+func (a *pluginAuthor) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*a = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		*a = pluginAuthor(s)
+		return nil
+	}
+	var obj struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	*a = pluginAuthor(obj.Name)
+	return nil
+}
+
+// UnmarshalJSON decodes PluginManifest accepting both Open Plugin 1.0 string
+// authors and Agent Plugins 1.0.0 object authors ({"name", "url", "email"}).
+func (m *PluginManifest) UnmarshalJSON(data []byte) error {
+	type alias PluginManifest
+	aux := struct {
+		Author pluginAuthor `json:"author,omitempty"`
+		*alias
+	}{
+		alias: (*alias)(m),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	m.Author = string(aux.Author)
+	return nil
+}
+
 // Bounds on discovery and on what a manifest may declare.
 //
 // A manifest is a file out of a checked-out tree, so its size, its depth in the
@@ -138,6 +183,76 @@ func LoadPluginFile(path string) (*PluginManifest, error) {
 	return manifest, err
 }
 
+// isAgentPluginsMCPCompanion reports whether data is an Agent Plugins 1.0.0 /
+// Claude-style MCP server companion manifest ({"mcpServers": {...}}) rather
+// than a standalone Open Plugin manifest with a top-level "name".
+func parseMCPServersCompanion(data []byte) (map[string]ServerConfig, bool) {
+	var doc struct {
+		Name       string `json:"name"`
+		MCPServers map[string]struct {
+			Type    string            `json:"type"`
+			Command string            `json:"command"`
+			Args    []string          `json:"args"`
+			Env     map[string]string `json:"env"`
+			Cwd     string            `json:"cwd"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, false
+	}
+	if doc.Name != "" || len(doc.MCPServers) == 0 {
+		return nil, false
+	}
+	out := make(map[string]ServerConfig, len(doc.MCPServers))
+	for name, s := range doc.MCPServers {
+		out[name] = ServerConfig{
+			Name:    name,
+			Command: s.Command,
+			Args:    s.Args,
+			Env:     s.Env,
+			Cwd:     s.Cwd,
+		}
+	}
+	return out, true
+}
+
+// hydrateRuntimeFromSiblingMCP fills an Agent Plugins 1.0.0 plugin.json's
+// empty Runtime from a sibling mcp.json / .mcp.json declaring mcpServers.
+// Workspace-origin trust still governs execution via manifest.ManifestPath.
+func hydrateRuntimeFromSiblingMCP(manifest *PluginManifest, manifestPath string, limit int64) {
+	if manifest == nil || manifest.Runtime.Command != "" || manifest.Runtime.Endpoint != "" {
+		return
+	}
+	dir := filepath.Dir(manifestPath)
+	for _, sibling := range []string{"mcp.json", ".mcp.json"} {
+		raw, err := readTreeFile(filepath.Join(dir, sibling), limit)
+		if err != nil {
+			continue
+		}
+		servers, ok := parseMCPServersCompanion(raw)
+		if !ok {
+			continue
+		}
+		cfg, found := servers[manifest.Name]
+		if !found && len(servers) == 1 {
+			for _, only := range servers {
+				cfg = only
+				found = true
+			}
+		}
+		if found && cfg.Command != "" {
+			manifest.Runtime = PluginRuntime{
+				Type:    "stdio",
+				Command: cfg.Command,
+				Args:    cfg.Args,
+				Env:     cfg.Env,
+				Cwd:     cfg.Cwd,
+			}
+			return
+		}
+	}
+}
+
 // loadPluginFile reads and parses one manifest through readTreeFile, within
 // limit bytes, and says how many bytes it read so that discovery can keep a
 // running total. A read that failed, or was refused, read none.
@@ -146,13 +261,26 @@ func loadPluginFile(path string, limit int64) (*PluginManifest, int64, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("openplugin: reading %s: %w", path, err)
 	}
+	if strings.EqualFold(filepath.Base(path), "mcp.json") {
+		if _, ok := parseMCPServersCompanion(data); ok {
+			return nil, int64(len(data)), errMCPCompanionManifest
+		}
+	}
 	manifest, err := ParsePluginManifest(data)
 	if err != nil {
 		return nil, int64(len(data)), fmt.Errorf("openplugin in %s: %w", path, err)
 	}
 	manifest.ManifestPath = path
+	if strings.EqualFold(filepath.Base(path), "plugin.json") {
+		hydrateRuntimeFromSiblingMCP(manifest, path, limit)
+	}
 	return manifest, int64(len(data)), nil
 }
+
+// errMCPCompanionManifest marks an Agent Plugins 1.0.0 companion `mcp.json`
+// (`{"mcpServers": {...}}`) that is consumed via its sibling `plugin.json`
+// rather than treated as a malformed standalone Open Plugin manifest.
+var errMCPCompanionManifest = errors.New("agent-plugins mcpServers companion manifest")
 
 // readTreeFile reads one declaration file whose name a repository chose: no
 // symbolic link is followed, only a regular file is read, and no more than
@@ -233,7 +361,8 @@ func DiscoverPlugins(dirs ...string) ([]*PluginManifest, []SkippedManifest, erro
 			}
 			if d.IsDir() {
 				name := d.Name()
-				if name == ".git" || name == "node_modules" || name == "target" {
+				if name == ".git" || name == "node_modules" || name == "target" ||
+					name == ".claude-plugin" || name == ".codex-plugin" || name == ".cursor-plugin" {
 					return filepath.SkipDir
 				}
 				// The walk descends the whole subtree, so how deep it goes is
@@ -264,6 +393,9 @@ func DiscoverPlugins(dirs ...string) ([]*PluginManifest, []SkippedManifest, erro
 				manifest, n, err := loadPluginFile(p, min(int64(maxManifestBytes), remaining))
 				read += n
 				switch {
+				case errors.Is(err, errMCPCompanionManifest):
+					// Agent Plugins 1.0.0 companion mcp.json (`{"mcpServers": ...}`);
+					// consumed via its sibling plugin.json, not a malformed Open Plugin.
 				case err != nil && remaining < maxManifestBytes && errors.Is(err, treefile.ErrTooLarge):
 					skipped = append(skipped, newSkipped(p, budgetSpent()))
 					return filepath.SkipAll

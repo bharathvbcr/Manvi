@@ -645,8 +645,8 @@ func TestAFoldNeverHidesAQualification(t *testing.T) {
 	}
 }
 
-// Blocks are separated by a blank row; a call, its outcome and the decisions on
-// it are one block.
+// Every entry is set apart by a blank row, notices included; a turn's work — a
+// call, its outcome and the decisions on it — is one compact run.
 func TestTheTranscriptIsSpacedInBlocks(t *testing.T) {
 	th := unicodeDark()
 	s := NewScrollback()
@@ -675,8 +675,9 @@ func TestTheTranscriptIsSpacedInBlocks(t *testing.T) {
 		}
 	}
 	// The last word of each row, blanks kept: enough to read the shape.
-	// What was said is set apart; the work between is one run, a row to a step.
-	want := []string{"it", "", "Thought", "", "Reading.", "", "read_file", "(soft)", "contents", "ok", "", "notice", "notice"}
+	// What was said and each notice are set apart; the work between is one
+	// run, a row to a step.
+	want := []string{"it", "", "Thought", "", "Reading.", "", "read_file", "(soft)", "contents", "ok", "", "notice", "", "notice"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("layout:\n got %q\nwant %q\n%s", got, want, strings.Join(rows, "\n"))
 	}
@@ -765,11 +766,12 @@ func TestTheWorkingRowSaysWhatTheTurnIsDoing(t *testing.T) {
 			t.Fatalf("after %s the working row is %q, want %q in it", c.ev.Kind, row, c.want)
 		}
 	}
-	// It is the row directly above the composer.
+	// It is the row directly above the composer (which sits inside the
+	// session's side margin).
 	rows := screen(a, 100, 30)
 	for i, r := range rows {
-		if strings.Contains(r, "to interrupt") && !strings.HasPrefix(rows[i+1], "╭") {
-			t.Fatalf("the working row is not on the composer:\n%s\n%s", r, rows[i+1])
+		if strings.Contains(r, "to interrupt") && !strings.HasPrefix(strings.TrimLeft(rows[i+1], " "), "╭") {
+			t.Fatalf("the working row is not on the composer:\n%q\n%q", r, rows[i+1])
 		}
 	}
 	// A label the host set is the host's, and is shown as it is.

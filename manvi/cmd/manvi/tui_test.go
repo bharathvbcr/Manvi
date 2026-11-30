@@ -345,13 +345,53 @@ func TestHarnessHostCommandsAreComplete(t *testing.T) {
 		found[c.Name] = true
 	}
 	for _, want := range []string{
-		"doctor", "flags", "providers", "agents", "budget", "tools", "leases", "lease",
-		"check", "allow", "tool", "map", "probe", "pull", "push", "issues",
-		"logo", "help", "clear", "quit",
+		"doctor", "flags", "providers", "use", "global", "tiers", "agents", "budget", "local",
+		"tools", "leases", "lease", "check", "allow", "tool", "map", "probe", "reflect",
+		"gusset-check", "version", "pull", "push", "issues", "logo", "help", "clear", "quit",
 	} {
 		if !found[want] {
 			t.Errorf("harnessHost.Commands() missing %q", want)
 		}
+	}
+}
+
+func TestTUISlashCommandsNewParityAndLogoBlocks(t *testing.T) {
+	for _, cmd := range []string{"version", "tiers", "use", "global", "logo"} {
+		t.Run(cmd, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			reg, err := newRegistry("")
+			if err != nil {
+				t.Fatalf("newRegistry: %v", err)
+			}
+			sink := &capturingSink{}
+			h := &harnessHost{
+				reg:       reg,
+				sessions:  map[string]*tuiSession{"S1": {id: "S1"}},
+				busyTurns: func(string) []string { return nil },
+				sinks:     func(string) ui.Sink { return sink },
+			}
+			if err := h.Command(context.Background(), "S1", cmd, ""); err != nil {
+				t.Fatalf("Command(%q) returned error: %v", cmd, err)
+			}
+			if len(sink.events) < 2 {
+				t.Fatalf("Command(%q) emitted %d events: %+v", cmd, len(sink.events), sink.events)
+			}
+			res := sink.events[1]
+			if res.Kind != ui.KindToolResult || res.Tool != "/"+cmd {
+				t.Fatalf("Command(%q) result = %+v, want KindToolResult with Tool=/%s", cmd, res, cmd)
+			}
+			if res.IsError {
+				t.Fatalf("Command(%q) errored unexpectedly: %s", cmd, res.Text)
+			}
+			if cmd == "logo" {
+				if !strings.ContainsAny(res.Text, "▟▙▛▜█") {
+					t.Fatalf("/logo in TUI did not draw Unicode Fold M blocks:\n%s", res.Text)
+				}
+				if strings.Contains(res.Text, "\x1b") {
+					t.Fatalf("/logo in TUI emitted raw ANSI escape sequences:\n%q", res.Text)
+				}
+			}
+		})
 	}
 }
 
@@ -610,9 +650,14 @@ func TestAFreshIndexWithADivergedArtifactIsStillRebuilt(t *testing.T) {
 	if len(plan.Degraded) == 0 {
 		t.Error("what answers wrongly until the rebuild lands must be named")
 	}
-	shown := plan.Text + " " + strings.Join(plan.Degraded, " ")
+	// The evidence is drawn under the headline as its detail, not run on
+	// into it: the headline is the sentence an operator reads.
+	shown := plan.Text + " " + plan.Detail + " " + strings.Join(plan.Degraded, " ")
 	if !strings.Contains(shown, "generation 2") {
 		t.Errorf("the operator must be told what diverged, not only that something did: %q", shown)
+	}
+	if strings.Contains(plan.Text, "generation 2") {
+		t.Errorf("headline = %q, want the divergence in the detail rather than the headline", plan.Text)
 	}
 	// The scope rung is the consumer that reads this file; naming the index
 	// would send an operator to the half that was correct.

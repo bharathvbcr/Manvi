@@ -387,20 +387,26 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 		{Name: "doctor", Summary: "configuration, store reachability, and weakened gates"},
 		{Name: "flags", Args: "[--all] | set KEY VALUE", Summary: "settings, their values, where each came from, and how to move one"},
 		{Name: "providers", Summary: "model backends and whether each one is usable"},
+		{Name: "use", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "show or switch the global cloud/local model mode"},
+		{Name: "global", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "alias for /use — global cloud/local model mode"},
+		{Name: "tiers", Summary: "show the model and effort each tier runs at"},
 		{Name: "agents", Summary: "sub-agent roles, the tier each runs on, and that tier's model"},
-		{Name: "budget", Summary: "Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD"},
+		{Name: "budget", Args: "[reconcile]", Summary: "Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD"},
 		{Name: "local", Args: "[--resolve] [--timeout DURATION]", Summary: "find local model servers and what they serve"},
 		{Name: "pull", Summary: "fast-forward the current branch; refuses a dirty tree", Mutating: true},
 		{Name: "push", Summary: "push the current branch to its configured upstream", Mutating: true},
 		{Name: "issues", Summary: "report open GitHub issues, newest activity first"},
-		{Name: "tools", Summary: "the native DevCouncil tools an agent can call"},
+		{Name: "tools", Args: "[--json]", Summary: "the native DevCouncil tools an agent can call"},
 		{Name: "leases", Summary: "show active leases"},
 		{Name: "lease", Args: "list|acquire|release", Summary: "manage leases in the store"},
 		{Name: "check", Args: "PATH [--task ID]", Summary: "evaluate a write against policy, and say why"},
 		{Name: "allow", Args: "PATH --reason TEXT", Summary: "record a human override", Mutating: true},
 		{Name: "tool", Args: "NAME [--json ARGS]", Summary: "call a native tool directly", Mutating: true},
-		{Name: "map", Args: "[status|build]", Summary: "repository index for navigation and the neighbour rule"},
+		{Name: "map", Args: "[status|build|rebuild]", Summary: "repository index for navigation and the neighbour rule"},
 		{Name: "probe", Args: "PROVIDER [--model NAME] [--effort LEVEL]", Summary: "test a real live request against a provider"},
+		{Name: "reflect", Args: "--session ID", Summary: "turn a finished session into a lesson artifact"},
+		{Name: "gusset-check", Summary: "verify the linked Rust Gusset engine"},
+		{Name: "version", Args: "[--json] [--check]", Summary: "show build version, revision, and toolchain"},
 		{Name: "logo", Args: "[--svg]", Summary: "show the DevCouncil harness logo mark"},
 		{Name: "help", Summary: "show keyboard shortcuts and help"},
 		{Name: "clear", Summary: "clear the transcript buffer"},
@@ -449,7 +455,12 @@ func (h *harnessHost) Settings() []tui.SettingSpec {
 		if !ok {
 			continue
 		}
-		value, err := h.reg.Lookup(key)
+		// What the harness obeys, not what is stored: under the dev posture
+		// policy.file.mode is stored "enforce" and obeyed as "advisory", and
+		// a picker reading the stored value marked the gate "at its safest"
+		// while it only reported. The same resolver as `manvi flags`, so the
+		// two cannot disagree.
+		value, err := effectiveFlagValue(h.reg, key)
 		if err != nil {
 			// Listed with the failure in place of the value rather than
 			// dropped. A setting missing from the picker reads as a setting the
@@ -508,34 +519,26 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	posture, _, _ := h.reg.String(flags.HarnessPosture)
 	provider, _, _ := h.reg.String(flags.LLMDefaultProvider)
 	model, unresolved := h.describeModel(provider)
+	// Weakened settings ride on the session's opening event rather than a
+	// notice of their own. They are still announced on every session and still
+	// held on the status bar, which folds them from whichever event carries
+	// them; what changed is that the banner, which already states the posture
+	// in a sentence, draws the rest beneath it instead of a second entry
+	// repeating "harness.posture=dev" under a headline that said nothing else.
 	sink.Emit(ui.Event{
 		Kind: ui.KindSessionStart, At: time.Now().UTC(),
-		Posture: posture, Model: model,
+		Posture: posture, Model: model, Weakened: weakenedNames(h.reg),
 	})
 	// The banner has room for a word and the reason is a sentence, so the
 	// reason goes here rather than being lost to the word. It is emitted per
-	// session on the same rule as the weakened-settings notice below: a session
+	// session on the same rule as the weakened settings above: a session
 	// that cannot send a turn is not a fact that stops being true because an
 	// earlier session already said it.
 	if unresolved != "" {
 		sink.Emit(ui.Event{
 			Kind: ui.KindNotice, At: time.Now().UTC(),
-			Text:     "no model is configured for provider " + provider + ": " + unresolved,
+			Text:     provider + " has no usable model: " + unresolved,
 			Degraded: []string{"a turn cannot be sent until a model is set"},
-		})
-	}
-	// Weakened settings are announced when the session opens and are also held
-	// on the status bar, because a banner in a transcript scrolls away and the
-	// fact does not stop being true when it does.
-	if weak := h.reg.Weakened(); len(weak) > 0 {
-		names := make([]string, 0, len(weak))
-		for _, v := range weak {
-			names = append(names, fmt.Sprintf("%s=%s (%s)", v.Key, v.Raw, v.Origin))
-		}
-		sink.Emit(ui.Event{
-			Kind: ui.KindNotice, At: time.Now().UTC(),
-			Text:     "results produced under these settings are not strict",
-			Weakened: names,
 		})
 	}
 	return s.id, s.title, nil
@@ -685,8 +688,13 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 	var out bytes.Buffer
 	fields, err := splitArgs(args)
 	if err != nil {
-		sink.Emit(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: err.Error()})
-		return nil //nolint:nilerr // the argument error is reported to the transcript as an error event, which is where the user reads it
+		// Always pair KindToolStart with a KindToolResult so the call row does
+		// not stay stuck in "Running /cmd" forever.
+		sink.Emit(ui.Event{
+			Kind: ui.KindToolResult, At: time.Now().UTC(),
+			Tool: "/" + name, IsError: true, Text: err.Error(),
+		})
+		return nil //nolint:nilerr // the argument error is reported to the transcript as an error result, which is where the user reads it
 	}
 	// changed is the flag a `/flags set` moved, or "". Returned rather than acted
 	// on inside runCommand because what a moved flag invalidates is this host's
@@ -696,10 +704,14 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 
 	text := strings.TrimRight(out.String(), "\n")
 	if err != nil {
+		combined := err.Error()
 		if text != "" {
-			sink.Emit(ui.Event{Kind: ui.KindToolResult, At: time.Now().UTC(), Text: text})
+			combined = text + "\n" + err.Error()
 		}
-		sink.Emit(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: err.Error()})
+		sink.Emit(ui.Event{
+			Kind: ui.KindToolResult, At: time.Now().UTC(),
+			Tool: "/" + name, IsError: true, Text: combined,
+		})
 		// Reported into the transcript and not returned: a command that failed
 		// is not a reason to end the session, and the runner would render the
 		// same string a second time.
@@ -708,7 +720,7 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 	if text == "" {
 		text = "(no output)"
 	}
-	sink.Emit(ui.Event{Kind: ui.KindToolResult, At: time.Now().UTC(), Text: text})
+	sink.Emit(ui.Event{Kind: ui.KindToolResult, At: time.Now().UTC(), Tool: "/" + name, Text: text})
 	if name == "flags" && changed == "" {
 		// Appended here rather than inside showFlags because /settings is this
 		// face's, and the CLI shares that function. A pointer to a command the
@@ -738,6 +750,10 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 		return flagsCommand(out, h.reg, fields, surfaceSession)
 	case "providers":
 		return "", showProviders(out, h.reg)
+	case "use", "global":
+		return "", runUse(out, h.reg, fields, func() (*flags.Registry, error) { return newRegistry(configPath()) })
+	case "tiers":
+		return "", showTiers(out, h.reg)
 	case "agents":
 		return "", showAgents(out, h.reg)
 	case "budget":
@@ -745,10 +761,8 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 	case "local":
 		return "", showLocal(ctx, out, h.reg, fields)
 	case "pull", "push":
-		if h.busyTurns != nil {
-			if busy := h.busyTurns(sessionID); len(busy) > 0 {
-				return "", fmt.Errorf("/%s needs every session idle; active sessions: %s", name, strings.Join(busy, ", "))
-			}
+		if busy := h.busyElsewhere(sessionID); len(busy) > 0 {
+			return "", fmt.Errorf("/%s needs every session idle; active sessions: %s", name, strings.Join(busy, ", "))
 		}
 		return "", runQuickAction(ctx, out, projectRoot(), name, fields, osQuickCommandRunner{})
 	case "issues":
@@ -787,8 +801,18 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 		return "", mapCommand(out, h.reg, fields)
 	case "probe":
 		return "", probe(ctx, out, h.reg, fields)
+	case "reflect":
+		return "", reflectCommand(out, out, h.reg, fields)
+	case "gusset-check":
+		return "", gussetCheck(out)
+	case "version":
+		v, err := parseVersionArgs(fields)
+		if err != nil {
+			return "", err
+		}
+		return "", runVersion(out, v)
 	case "logo":
-		return "", showLogo(out, fields)
+		return "", showLogoBlocks(out, logoWidth(), fields)
 	case "quit", "exit", "help", "clear", "cls":
 		return "", nil
 	}
@@ -934,6 +958,22 @@ func (h *harnessHost) applyFlagChange(key string) {
 	}
 }
 
+// weakenedNames renders the safety settings sitting off their defaults, each
+// as KEY=VALUE (ORIGIN). The key leads so a reader of the list — the session
+// banner among them, which drops the posture's own entry while it states the
+// posture in words — can tell which setting an entry is about.
+func weakenedNames(reg *flags.Registry) []string {
+	weak := reg.Weakened()
+	if len(weak) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(weak))
+	for _, v := range weak {
+		names = append(names, fmt.Sprintf("%s=%s (%s)", v.Key, v.Raw, v.Origin))
+	}
+	return names
+}
+
 // settingsNotice is what every session is told after a setting moves.
 //
 // It carries the posture and the full weakened list, not just the key that
@@ -943,11 +983,7 @@ func (h *harnessHost) applyFlagChange(key string) {
 // relaxed setting goes on saying so after the setting is put back.
 func (h *harnessHost) settingsNotice(key string, plan reloadPlan) ui.Event {
 	posture, _, _ := h.reg.String(flags.HarnessPosture)
-	weak := h.reg.Weakened()
-	names := make([]string, 0, len(weak))
-	for _, v := range weak {
-		names = append(names, fmt.Sprintf("%s=%s (%s)", v.Key, v.Raw, v.Origin))
-	}
+	names := weakenedNames(h.reg)
 	value, _ := h.reg.Lookup(key)
 	text := fmt.Sprintf("%s is now %s", key, value.Raw)
 	if plan.any() {

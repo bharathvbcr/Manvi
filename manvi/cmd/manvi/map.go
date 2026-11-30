@@ -71,16 +71,26 @@ func mapBuild(out io.Writer, client *devmap.Client, ctx context.Context) error {
 // the same fact twice. Nil when nothing has been printed yet.
 func mapStatus(out io.Writer, client *devmap.Client, ctx context.Context, said map[string]bool) error {
 	_, _ = fmt.Fprintln(out)
-	status, err := client.Available(ctx)
-	if err != nil {
+	status, err := client.Status(ctx)
+	switch {
+	case err != nil:
 		_, _ = fmt.Fprintf(out, "  index         UNAVAILABLE: %v\n", err)
+		_, _ = fmt.Fprintln(out, "                navigation tools will report unavailable; the scope rung falls back to same-directory")
+	case status.GenerationID <= 0:
+		_, _ = fmt.Fprintln(out, "  index         UNAVAILABLE: repo map unavailable: no generation has been committed; run `manvi map build`")
 		_, _ = fmt.Fprintln(out, "                the neighbour rule cannot run; unplanned writes will record repo_map.unavailable")
-		return nil
-	}
-	_, _ = fmt.Fprintf(out, "  index         generation %d — %d symbols, %d edges\n",
-		status.GenerationID, status.NodeCount, status.EdgeCount)
-	if !status.IsFresh {
-		_, _ = fmt.Fprintln(out, "                STALE: built before the current working tree; answers describe older code")
+	case status.NodeCount <= 0:
+		_, _ = fmt.Fprintln(out, "  index         UNAVAILABLE: index holds no symbols — run `manvi map build`")
+		_, _ = fmt.Fprintln(out, "                the neighbour rule cannot run; unplanned writes will record repo_map.unavailable")
+	default:
+		_, _ = fmt.Fprintf(out, "  index         generation %d — %d symbols, %d edges\n",
+			status.GenerationID, status.NodeCount, status.EdgeCount)
+		if !status.IsFresh {
+			_, _ = fmt.Fprintln(out, "                STALE: built before the current working tree; answers describe older code")
+		}
+		if status.DegradedReason != nil && *status.DegradedReason != "" {
+			_, _ = fmt.Fprintf(out, "                DEGRADED: %s\n", *status.DegradedReason)
+		}
 	}
 
 	m, err := loadGraph(graphArtifactPath())
@@ -103,8 +113,10 @@ func mapStatus(out io.Writer, client *devmap.Client, ctx context.Context, said m
 	}
 	_, _ = fmt.Fprintf(out, "  areas         %d over %d files, %d adjacencies from %d edges (%s)\n",
 		s.Areas, s.Files, s.Adjacencies, s.Edges, generation)
-	for _, note := range m.DisagreementsWith(status.GenerationID, status.NodeCount) {
-		_, _ = fmt.Fprintf(out, "                DIVERGED: %s\n", note)
+	if status != nil && status.GenerationID > 0 && status.NodeCount > 0 {
+		for _, note := range m.DisagreementsWith(status.GenerationID, status.NodeCount) {
+			_, _ = fmt.Fprintf(out, "                DIVERGED: %s\n", note)
+		}
 	}
 	for _, note := range m.Degraded() {
 		if said[note] {

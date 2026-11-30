@@ -53,6 +53,27 @@ func isWorkEntry(k ui.Kind) bool {
 	return false
 }
 
+// isSlashCommand reports whether e is an operator-invoked slash command
+// (KindToolStart or its paired/named KindToolResult with a "/" tool prefix).
+// Slash-command output is a direct answer to the operator, never intermediate
+// model work, so it opens unfolded and is excluded from collapsed work capsules.
+func isSlashCommand(e *Entry) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Event.Kind {
+	case ui.KindToolStart:
+		return strings.HasPrefix(e.Event.Tool, "/")
+	case ui.KindToolResult:
+		return strings.HasPrefix(e.Event.Tool, "/") || (e.call != nil && strings.HasPrefix(e.call.Event.Tool, "/"))
+	}
+	return false
+}
+
+func isWorkEntryNode(e *Entry) bool {
+	return e != nil && isWorkEntry(e.Event.Kind) && !isSlashCommand(e)
+}
+
 // buildWorkCapsule inspects entries[start:end] and computes its summary stats
 // and safety-pinned rows.
 func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {

@@ -486,6 +486,9 @@ func (r *Registry) invokeTask(s invokeRequest, role resolvedRole, req SubAgentRe
 
 			req := req
 			req.Leases = leaseSinkFor(holder)
+			req.ConsumeInbox = func() (<-chan string, func()) {
+				return inst.AttachInbox(), inst.DetachInbox
+			}
 
 			wt, err := r.provisionChildWorktree(childCtx, workspaceMode, s.Role)
 			if err != nil {
@@ -673,30 +676,19 @@ func (r *Registry) sendMessage(ctx context.Context, call tools.Call) tools.Resul
 		return tools.Errorf("message content is required")
 	}
 
-	// Refused, because it cannot be delivered.
-	//
-	// This answered {"delivered": true} into a channel nothing in this harness
-	// ever reads. The buffer is what proves it: ten sends succeeded and the
-	// eleventh failed with "inbox is full", so every one of the ten was still
-	// sitting there and the child had been told nothing. A sub-agent runs
-	// through SubAgentRunner — one prompt in, one result out — and there is no
-	// seam anywhere for a message that arrives after it started.
-	//
-	// Delivering it for real is a design change (the runner would have to drain
-	// the inbox between steps), not a wiring fix. Until something does, saying
-	// so is the only honest answer: a caller told "delivered" stops repeating
-	// the instruction and starts believing the child has it.
 	mgr := r.getSubagentManager()
-	known := "it is not a registered sub-agent"
-	if _, ok := mgr.Get(args.Recipient); ok {
-		known = "it is a registered sub-agent, but nothing delivers to a child mid-run"
+	inst, found := mgr.Get(args.Recipient)
+	if !found {
+		return tools.Errorf("nothing was delivered to %s: it is not a registered sub-agent", args.Recipient)
 	}
-	return tools.Errorf(
-		"nothing was delivered to %s: %s. This harness runs a sub-agent as one prompt in and one "+
-			"result out, with no seam for an instruction that arrives after it started — a message "+
-			"queued here would sit unread until the child finished. Put the instruction in the "+
-			"child's prompt when you dispatch it, or wait for its result and dispatch a follow-up",
-		args.Recipient, known)
+	if err := inst.Deliver(args.Message); err != nil {
+		return tools.Errorf("nothing was delivered to %s: %v", args.Recipient, err)
+	}
+	return ok(map[string]any{
+		"recipient":            args.Recipient,
+		"delivered":            true,
+		"queued_for_next_step": true,
+	})
 }
 
 func (r *Registry) manageSubagents(ctx context.Context, call tools.Call) tools.Result {
@@ -962,6 +954,11 @@ type SubAgentRequest struct {
 	// onto WorktreePath or fail closed rather than running against the parent's
 	// working tree.
 	WorktreePath string
+	// ConsumeInbox, when set, attaches this child's live in-process steering
+	// inbox and returns the receive channel plus its detach function. Runners
+	// that drain the inbox between steps call it so devcouncil_send_message can
+	// deliver honestly; runners that do not leave delivery closed.
+	ConsumeInbox func() (<-chan string, func())
 }
 
 // SubAgentResult is what one sub-agent actually produced.
@@ -1800,6 +1797,9 @@ func (s *childWorktreeState) annotate(m map[string]any) {
 		return
 	}
 	m["worktree_path"] = s.lease.Path
+	if s.lease.Branch != "" {
+		m["worktree_branch"] = s.lease.Branch
+	}
 	m["worktree_retained"] = s.retained
 	m["devmap_seeded"] = s.lease.DevmapSeeded
 	if s.lease.DevmapNote != "" {

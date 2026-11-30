@@ -29,6 +29,7 @@
 package local
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -227,6 +228,10 @@ func outputCapFor(declared, window int) int {
 	return declared
 }
 
+// ErrNoModels reports that a local server answered /v1/models with HTTP 200
+// and an empty model list: it is reachable, but has no models loaded.
+var ErrNoModels = errors.New("the server listed no models; it is reachable but has nothing loaded")
+
 // ErrUndiscoverable reports that the model list could not be read, which is a
 // different condition from a model being absent and must not be collapsed into
 // it.
@@ -236,6 +241,9 @@ type ErrUndiscoverable struct {
 }
 
 func (e *ErrUndiscoverable) Error() string {
+	if errors.Is(e.Err, ErrNoModels) {
+		return fmt.Sprintf("local: %s is running, but listed 0 models — pull or load a model, then retry", e.BaseURL)
+	}
 	return fmt.Sprintf("local: cannot reach %s to discover which models it serves: %v — "+
 		"this is not a negative result, the check did not run. Start the server, correct "+
 		"llm.local.base_url, or set llm.local.assume_model_served to take the configured "+

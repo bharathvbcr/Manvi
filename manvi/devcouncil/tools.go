@@ -101,6 +101,9 @@ type Deps struct {
 	// with `workspace: "worktree"`. Nil keeps workspace isolation disabled and
 	// omitted from schemas.
 	Workspaces WorkspaceCoordinator
+	// ExtraSkillDirs names optional external user/plugin skill roots scanned
+	// after the repository's own .agents/skills and .claude/skills directories.
+	ExtraSkillDirs []string
 
 	// Extended dynamic subsystems:
 	Artifacts *artifacts.Store

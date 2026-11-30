@@ -40,7 +40,9 @@ const useUsage = `usage:
   manvi use cloud [--model ID]   Run on Claude through the Anthropic API; --model sets the main tier
   manvi use local [--base-url URL] [--model ID]
                                  Run on a local model server ('manvi local' finds them)
-  manvi use --json               The same status as JSON, for a host`
+  manvi use --json               The same status as JSON, for a host
+
+  ('manvi global' is an alias for 'manvi use')`
 
 // Modes as the operator names them, and the provider each one is.
 const (
@@ -113,6 +115,10 @@ func runUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*
 		mode, rest = rest[0], rest[1:]
 	}
 	if err := fs.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, err := fmt.Fprintln(out, useUsage)
+			return err
+		}
 		return fmt.Errorf("manvi use: %w\n\n%s", err, useUsage)
 	}
 	if fs.NArg() > 0 {
@@ -296,25 +302,51 @@ func originName(o flags.Origin) string {
 	return string(o)
 }
 
+// humanConfigOrigin refines the "config" origin label for human output so an
+// operator can tell whether a setting came from the global user config or the
+// repository's .devcouncil/config.yaml. The JSON contract keeps "config".
+func humanConfigOrigin(origin, key string, fromUser map[string]bool) string {
+	if origin != string(flags.OriginConfig) {
+		return origin
+	}
+	if fromUser[key] || (isUserConfigKey(key) && key != flags.LLMLocalModel) {
+		return "user config"
+	}
+	return "repo config"
+}
+
 func printUseStatus(out io.Writer, s useStatus) error {
+	fromUser := userConfigKeys()
+	providerFrom := humanConfigOrigin(s.ProviderFrom, flags.LLMDefaultProvider, fromUser)
+	cloudFrom := humanConfigOrigin(s.Cloud.ModelFrom, tierModelKey(agents.TierMain), fromUser)
+	localBaseFrom := humanConfigOrigin(s.Local.BaseURLFrom, flags.LLMLocalBaseURL, fromUser)
+	localModelFrom := humanConfigOrigin(s.Local.ModelFrom, flags.LLMLocalModel, fromUser)
+	modelFrom := s.ModelFrom
+	switch s.Mode {
+	case modeCloud:
+		modelFrom = cloudFrom
+	case modeLocal:
+		modelFrom = localModelFrom
+	}
+
 	var b strings.Builder
 	if s.Mode == modeOther {
-		fmt.Fprintf(&b, "manvi runs on %s (from %s)\n", s.Provider, s.ProviderFrom)
+		fmt.Fprintf(&b, "manvi runs on %s (from %s)\n", s.Provider, providerFrom)
 	} else {
-		fmt.Fprintf(&b, "manvi runs on %s: %s (from %s)\n", s.Mode, s.Provider, s.ProviderFrom)
+		fmt.Fprintf(&b, "manvi runs on %s: %s (from %s)\n", s.Mode, s.Provider, providerFrom)
 	}
 	for _, name := range s.ShadowedBy {
 		fmt.Fprintf(&b, "  %s is set in this environment and wins over the saved value for this run\n", name)
 	}
 	if s.Model != "" {
-		fmt.Fprintf(&b, "model  %s (from %s)\n", s.Model, s.ModelFrom)
+		fmt.Fprintf(&b, "model  %s (from %s)\n", s.Model, modelFrom)
 	}
-	fmt.Fprintf(&b, "cloud  main tier %s (from %s)\n", s.Cloud.Model, s.Cloud.ModelFrom)
+	fmt.Fprintf(&b, "cloud  main tier %s (from %s)\n", s.Cloud.Model, cloudFrom)
 	local := s.Local.Model
 	if local == "" {
 		local = "whatever the server serves"
 	}
-	fmt.Fprintf(&b, "local  %s (from %s) · model %s (from %s)\n", s.Local.BaseURL, s.Local.BaseURLFrom, local, s.Local.ModelFrom)
+	fmt.Fprintf(&b, "local  %s (from %s) · model %s (from %s)\n", s.Local.BaseURL, localBaseFrom, local, localModelFrom)
 	for _, w := range s.Warnings {
 		fmt.Fprintf(&b, "warning: %s\n", w)
 	}

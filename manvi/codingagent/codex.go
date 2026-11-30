@@ -246,7 +246,7 @@ type Codex struct {
 	ledger turnLedger
 }
 
-// codexArgs is the app-server launch line.
+// codexArgs is the bare app-server launch line.
 //
 // No `--listen stdio://`. Codex carried that flag when this adapter was
 // written; codex-cli 0.153.4 no longer accepts it, and rather than failing it
@@ -255,10 +255,117 @@ type Codex struct {
 // stdio is the default, and asking for it by name is what broke.
 func codexArgs() []string { return []string{"app-server"} }
 
+// codexLaunchArgs builds the app-server CLI arguments, adding `-c` TOML config
+// overrides for any explicit stdio MCP servers so managed Codex runs receive
+// the same Waylode/DevMap/DevCouncil tool surface as managed Claude and Agy.
+func codexLaunchArgs(servers []McpServer) ([]string, error) {
+	if len(servers) == 0 {
+		return codexArgs(), nil
+	}
+	normalized, err := normalizeMcpServers("Codex", servers)
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, 1+len(normalized)*6)
+	for _, srv := range normalized {
+		key := codexTOMLKey(srv.Name)
+		args = append(args,
+			"-c", fmt.Sprintf("mcp_servers.%s.command=%s", key, codexTOMLString(srv.Command)),
+			"-c", fmt.Sprintf("mcp_servers.%s.args=%s", key, codexTOMLStringArray(srv.Args)),
+		)
+		if len(srv.Env) > 0 {
+			args = append(args, "-c", fmt.Sprintf("mcp_servers.%s.env=%s", key, codexTOMLInlineEnv(srv.Env)))
+		}
+	}
+	args = append(args, codexArgs()...)
+	return args, nil
+}
+
+func codexTOMLKey(name string) string {
+	if name != "" {
+		bare := true
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+				bare = false
+				break
+			}
+		}
+		if bare {
+			return name
+		}
+	}
+	return codexTOMLString(name)
+}
+
+func codexTOMLString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func codexTOMLStringArray(items []string) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, item := range items {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(codexTOMLString(item))
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func codexTOMLInlineEnv(env []McpEnvVar) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, ev := range env {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(codexTOMLKey(ev.Name))
+		b.WriteString(" = ")
+		b.WriteString(codexTOMLString(ev.Value))
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
 // StartCodex starts only the stdio process. The owner records its OS process
 // identity before Initialize negotiates the provider thread or StartTurn sends work.
 func StartCodex(ctx context.Context, options Options) (*Codex, error) {
-	return startCodex(ctx, options, codexArgs())
+	args, err := codexLaunchArgs(options.McpServers)
+	if err != nil {
+		return nil, beforeStart(err)
+	}
+	return startCodex(ctx, options, args)
 }
 func openCodex(ctx context.Context, options Options, args []string) (*Codex, error) {
 	s, err := startCodex(ctx, options, args)
@@ -272,6 +379,13 @@ func openCodex(ctx context.Context, options Options, args []string) (*Codex, err
 	return s, nil
 }
 func startCodex(ctx context.Context, options Options, args []string) (*Codex, error) {
+	if len(options.McpServers) > 0 {
+		mcpServers, err := normalizeMcpServers("Codex", options.McpServers)
+		if err != nil {
+			return nil, beforeStart(err)
+		}
+		options.McpServers = mcpServers
+	}
 	program, err := exec.LookPath(options.Program)
 	if err != nil {
 		return nil, beforeStart(fmt.Errorf("resolve managed Codex executable: %w", err))

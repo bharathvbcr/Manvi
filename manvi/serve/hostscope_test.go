@@ -1,6 +1,8 @@
 package serve
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -214,4 +216,53 @@ func containsDegraded(d policy.Decision, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestPolicyCheckFileUsesCodeGraphSubsystems(t *testing.T) {
+	root := t.TempDir()
+	graphPath := filepath.Join(root, ".devcouncil", "graph", "code_graph.json")
+	if err := os.MkdirAll(filepath.Dir(graphPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Two files in different directories placed into adjacent subsystems via code_graph.json.
+	graphJSON := `{
+		"schema_version": 2,
+		"nodes": [
+			{"id": "a", "path": "pkg/a/planned.go", "area": "pkg/a", "kind": "function"},
+			{"id": "b", "path": "pkg/b/neighbor.go", "area": "pkg/b", "kind": "function"},
+			{"id": "c", "path": "unrelated/far.go", "area": "unrelated", "kind": "function"}
+		],
+		"edges": [
+			{"source": "a", "target": "b", "kind": "calls", "confidence": "extracted"}
+		]
+	}`
+	if err := os.WriteFile(graphPath, []byte(graphJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := NewWarmDevmapPool("devmap")
+	t.Cleanup(func() { _ = pool.Close() })
+	s := New(&os.File{}, Options{
+		Posture:        PostureDevCouncil,
+		HardRules:      true,
+		AllowNeighbors: true,
+		AllowSameDir:   false,
+		Subsystems:     pool.SubsystemsForRoot,
+	})
+	scope := &HostScope{TaskID: "TASK-99", PlannedFiles: []string{"pkg/a/planned.go"}}
+
+	// Neighbor in the same connected subsystem (different directory) is allowed without repo_map.unavailable!
+	d := s.evaluateHostWrite(root, "pkg/b/neighbor.go", dc.OpModify, false, scope)
+	if d.Blocked() {
+		t.Fatalf("subsystem neighbor was blocked: rule=%q reason=%q degraded=%v", d.Rule, d.Reason, d.Degraded)
+	}
+	if containsDegraded(d, "repo_map.unavailable") {
+		t.Fatalf("neighbor decision unexpectedly reported repo_map.unavailable: %v", d.Degraded)
+	}
+
+	// Unrelated file outside the subsystem is still blocked.
+	far := s.evaluateHostWrite(root, "unrelated/far.go", dc.OpModify, false, scope)
+	if !far.Blocked() || far.Rule != policy.RuleUnplannedScope {
+		t.Fatalf("unrelated file: rule=%q action=%q, want deny/%q", far.Rule, far.Action, policy.RuleUnplannedScope)
+	}
 }

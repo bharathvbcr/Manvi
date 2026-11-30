@@ -137,38 +137,95 @@ func TestDevInspectNamesTheFixWhenTheCLIMissing(t *testing.T) {
 }
 
 // TestDevInspectDoesNotCallPATHDevOrDevcouncil pins the consumer-side guard:
-// a decoy on PATH that would succeed if called must never run. The Python
-// argv is not a live API; native tools replace it.
+// bare `dev` on PATH is never invoked, and a decoy `devcouncil` that does not
+// identify itself as Go DevCouncil on `--json --version` is refused before any
+// inspect subcommand runs.
 func TestDevInspectDoesNotCallPATHDevOrDevcouncil(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell decoy scripts require POSIX /bin/sh")
+	}
 	f := newFixture(t)
 	t.Setenv(devInspectEnvBinary, "")
 
 	dir := t.TempDir()
-	marker := filepath.Join(dir, "ran")
-	script := "#!/bin/sh\necho ran > " + marker + "\necho '{}'\n"
-	for _, name := range []string{"devcouncil", "dev"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	devMarker := filepath.Join(dir, "dev-ran")
+	inspectMarker := filepath.Join(dir, "inspect-ran")
+	devScript := "#!/bin/sh\necho ran > " + devMarker + "\necho '{}'\n"
+	decoyDevcouncil := "#!/bin/sh\nif [ \"$1\" != \"--json\" ] || [ \"$2\" != \"--version\" ]; then echo ran > " + inspectMarker + "; fi\necho '{}'\n"
+	if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(devScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "devcouncil"), []byte(decoyDevcouncil), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
 
 	res := f.call("devcouncil_dev_inspect", map[string]any{"section": "status"})
 	if !res.IsError {
-		t.Fatalf("unpinned inspect reported success: %s", res.Text)
+		t.Fatalf("decoy devcouncil reported success: %s", res.Text)
 	}
-	if _, err := os.Stat(marker); err == nil {
-		t.Fatal("PATH decoy was invoked; status/gaps/check must not be guessed from PATH")
+	if _, err := os.Stat(devMarker); err == nil {
+		t.Fatal("bare PATH `dev` was invoked")
 	}
-	// The routes are named individually rather than by asserting on
-	// devInspectNativeRoutes, which would pass just as happily if that const
-	// were emptied. What the refusal owes the reader is a tool it can actually
-	// call, so name one: devcouncil_verify_task is core, and returns the gaps
-	// the deleted CLI's `gaps` section used to answer.
+	if _, err := os.Stat(inspectMarker); err == nil {
+		t.Fatal("decoy PATH `devcouncil` ran an inspect subcommand without passing identity verification")
+	}
 	for _, want := range []string{devInspectEnvBinary, "devcouncil_verify_task", "manvi map"} {
 		if !strings.Contains(res.Text, want) {
 			t.Errorf("unavailable text %q is missing %q", res.Text, want)
 		}
+	}
+}
+
+func TestDevInspectRunsGoDevcouncilBinaryOnPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub scripts require POSIX /bin/sh")
+	}
+	f := newFixture(t)
+	t.Setenv(devInspectEnvBinary, "")
+
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "last-args.txt")
+	script := `#!/bin/sh
+if [ "$1" = "--json" ] && [ "$2" = "--version" ]; then
+  echo '{"ok":true,"id":"host","component":"devcouncil","version":"0.2.5"}'
+  exit 0
+fi
+printf '%s\n' "$@" > ` + argsFile + `
+echo '{"ok":true,"gate_mode":"enforce"}'
+`
+	if err := os.WriteFile(filepath.Join(dir, "devcouncil"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	// status -> doctor --json --project-root <root>
+	if res := f.call("devcouncil_dev_inspect", map[string]any{"section": "status"}); res.IsError {
+		t.Fatalf("status failed: %s", res.Text)
+	}
+	got, _ := os.ReadFile(argsFile)
+	if !strings.Contains(string(got), "doctor\n--json\n--project-root\n"+f.root) {
+		t.Fatalf("status args = %q", string(got))
+	}
+
+	// gaps -> tool call devcouncil_get_gaps --project-root <root> --args {"task_id":"TASK-7"}
+	if res := f.call("devcouncil_dev_inspect", map[string]any{"section": "gaps", "task_id": "TASK-7"}); res.IsError {
+		t.Fatalf("gaps failed: %s", res.Text)
+	}
+	got, _ = os.ReadFile(argsFile)
+	for _, want := range []string{"tool", "call", "devcouncil_get_gaps", "--project-root", f.root, `{"task_id":"TASK-7"}`} {
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("gaps args = %q, missing %q", string(got), want)
+		}
+	}
+
+	// check -> doctor --json --mcp --project-root <root>
+	if res := f.call("devcouncil_dev_inspect", map[string]any{"section": "check"}); res.IsError {
+		t.Fatalf("check failed: %s", res.Text)
+	}
+	got, _ = os.ReadFile(argsFile)
+	if !strings.Contains(string(got), "doctor\n--json\n--mcp\n--project-root\n"+f.root) {
+		t.Fatalf("check args = %q", string(got))
 	}
 }
 

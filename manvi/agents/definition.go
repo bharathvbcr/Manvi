@@ -372,8 +372,9 @@ type Instance struct {
 	// InstanceManager.Register. It was previously an unassigned field: nothing
 	// outside tests ever set it, so every kill found nil, cancelled nothing,
 	// and reported success.
-	cancel func()
-	inbox  chan string
+	cancel      func()
+	inbox       chan string
+	inboxActive bool
 }
 
 // NewInstance builds a live instance and binds the cancellation that makes Kill
@@ -417,7 +418,54 @@ func (inst *Instance) SetState(state, detail string) error {
 	}
 	inst.State = state
 	inst.StateDetail = detail
+	if terminal(state) {
+		inst.inboxActive = false
+	}
 	return nil
+}
+
+// AttachInbox activates and returns the bounded in-process inbox channel for
+// a running child whose loop drains it between steps. Deliver refuses any
+// message until a consumer attaches, and refuses again once DetachInbox runs
+// or the instance reaches a terminal state.
+func (inst *Instance) AttachInbox() <-chan string {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	if inst.inbox == nil {
+		inst.inbox = make(chan string, 16)
+	}
+	if !terminal(inst.State) {
+		inst.inboxActive = true
+	}
+	return inst.inbox
+}
+
+// DetachInbox marks the child's inbox consumer stopped so subsequent Deliver
+// calls refuse honestly instead of queueing unread messages.
+func (inst *Instance) DetachInbox() {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	inst.inboxActive = false
+}
+
+// Deliver enqueues a mid-run steering message for a live child that has an
+// active inbox consumer attached. It fails closed when the child has finished,
+// has no consumer attached, or its inbox buffer is full.
+func (inst *Instance) Deliver(msg string) error {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	if terminal(inst.State) {
+		return fmt.Errorf("sub-agent %q is already %s", inst.ConversationID, inst.State)
+	}
+	if !inst.inboxActive || inst.inbox == nil {
+		return fmt.Errorf("sub-agent %q has no active mid-run message consumer", inst.ConversationID)
+	}
+	select {
+	case inst.inbox <- msg:
+		return nil
+	default:
+		return fmt.Errorf("sub-agent %q inbox is full", inst.ConversationID)
+	}
 }
 
 // InstanceSnapshot is a point-in-time copy of one instance, taken under its own

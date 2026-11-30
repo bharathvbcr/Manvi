@@ -30,7 +30,8 @@ type Config struct {
 	In, Out *os.File
 	// Title is the window title.
 	Title string
-	// FirstSession, when set, is created before the first frame.
+	// FirstSession, when set, is created at launch and revealed once the
+	// startup Fold M unfold completes (or immediately when animation is off).
 	FirstSession bool
 	// Scrubber removes known credential values from everything on its way to
 	// the frame. Optional only in the sense that an empty one is used when it
@@ -317,15 +318,20 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 	defer close(r.done)
 
 	if r.cfg.FirstSession {
+		r.app.HoldLaunchSplash()
 		r.runEffect(ctx, EffectNewSession{})
+	}
+
+	if err := r.draw(); err != nil {
+		return err
 	}
 
 	ticker := time.NewTicker(tickRate)
 	defer ticker.Stop()
 
 	var (
-		dirty     = true
-		lastDraw  time.Time
+		dirty     = false
+		lastDraw  = time.Now()
 		frameWait <-chan time.Time
 		frameT    *time.Timer
 		// lastMotion coalesces the pointer stream: any-motion tracking can

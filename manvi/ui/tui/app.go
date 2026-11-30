@@ -59,6 +59,10 @@ type App struct {
 	// already repaints, so neither adds a repaint.
 	emptyAt int
 	nudgeAt int
+	// launchSplashUntil holds the tick at which the startup Fold M unfold
+	// finishes and deferredLaunch may take the screen; 0 means inactive.
+	launchSplashUntil int
+	deferredLaunch    *ActionSessionAdded
 	// tickMoved is set by each ActionTick; see TickMoved.
 	tickMoved bool
 	width     int
@@ -129,11 +133,50 @@ func NewApp(th Theme, host Host) *App {
 	}
 }
 
+// launchSettleTicks holds the completed Fold M ribbon briefly on screen
+// after UnfoldTicks so the final leg's frame renders before switching to the
+// initial session.
+const launchSettleTicks = 3
+
 // fxOn reports whether ambient animation is on for the current frame. The
 // plain theme reports NoColor and means it — an operator who chose it chose a
 // UI without motion as well as without colour, so one gate covers both.
 func (a *App) fxOn() bool {
 	return a.fx && a.Theme.Profile != render.NoColor
+}
+
+func (a *App) launchSplashVisible() bool {
+	if !a.fxOn() || !a.Theme.LogoBlocks() {
+		return false
+	}
+	return a.width <= 0 || a.height <= 0 || logo.Fit(a.width, a.height, true) >= logo.SizeCompact
+}
+
+// HoldLaunchSplash arms the startup splash window so an auto-created first
+// session waits until the Fold M unfold animation finishes before taking the
+// screen.
+func (a *App) HoldLaunchSplash() {
+	if !a.launchSplashVisible() {
+		return
+	}
+	a.emptyAt = a.tick
+	a.launchSplashUntil = a.tick + logo.UnfoldTicks + launchSettleTicks
+}
+
+func (a *App) holdingLaunchSplash() bool {
+	return a.launchSplashUntil > 0 && a.tick < a.launchSplashUntil && a.launchSplashVisible()
+}
+
+func (a *App) flushDeferredLaunch() bool {
+	a.launchSplashUntil = 0
+	if a.deferredLaunch == nil {
+		return false
+	}
+	added := a.deferredLaunch
+	a.deferredLaunch = nil
+	v := a.AddSession(added.ID, added.Title)
+	a.release(v)
+	return true
 }
 
 // Quitting reports whether the loop should stop.
@@ -320,6 +363,11 @@ func (a *App) Dispatch(act Action) []Effect {
 			v.retireWithdrawn()
 		}
 		a.tick++
+		if a.launchSplashUntil > 0 && !a.holdingLaunchSplash() {
+			if a.flushDeferredLaunch() {
+				a.tickMoved = true
+			}
+		}
 		if tip := a.tick / 50; tip != (a.tick-1)/50 {
 			// The composer's placeholder tip rotates every fifty ticks.
 			if v := a.Current(); v != nil && v.Prompt.Empty() {
@@ -342,6 +390,9 @@ func (a *App) Dispatch(act Action) []Effect {
 
 	case ActionResize:
 		a.width, a.height = t.W, t.H
+		if a.launchSplashUntil > 0 && !a.holdingLaunchSplash() {
+			a.flushDeferredLaunch()
+		}
 		// A card's subject is laid out at a width. At the new one the end of a
 		// long command may be off screen, so nothing painted before counts.
 		for _, v := range a.views {
@@ -360,11 +411,23 @@ func (a *App) Dispatch(act Action) []Effect {
 		return nil
 
 	case ActionSessionAdded:
+		if a.holdingLaunchSplash() && len(a.views) == 0 && a.deferredLaunch == nil {
+			added := t
+			a.deferredLaunch = &added
+			return nil
+		}
+		if a.deferredLaunch != nil {
+			a.flushDeferredLaunch()
+		}
 		v := a.AddSession(t.ID, t.Title)
 		a.release(v)
 		return nil
 
 	case actionRemoveSession:
+		if a.deferredLaunch != nil && a.deferredLaunch.ID == t.ID {
+			a.deferredLaunch = nil
+			return nil
+		}
 		a.RemoveSession(t.ID)
 		return nil
 
@@ -395,6 +458,12 @@ func (a *App) Dispatch(act Action) []Effect {
 				kind = ui.KindError
 			}
 			v.Apply(ui.Event{Kind: kind, At: time.Now().UTC(), Text: t.Text})
+		} else if a.deferredLaunch != nil && (t.SessionID == "" || t.SessionID == a.deferredLaunch.ID) {
+			kind := ui.KindNotice
+			if t.Status == StatusBlock {
+				kind = ui.KindError
+			}
+			a.hold(a.deferredLaunch.ID, ui.Event{Kind: kind, At: time.Now().UTC(), Text: t.Text})
 		}
 		return nil
 
@@ -620,10 +689,10 @@ func (a *App) accept() []Effect {
 			if o.Trigger.Kind != '/' || !ok {
 				return nil
 			}
-			if a.takesArgs(item.Value) {
-				// Completed into the composer and left there. Sending here is
-				// what made '/flags --all' unreachable: the dropdown's own
-				// footer names the option, and Enter ran the command without it.
+			if a.requiresArgs(item.Value) {
+				// Completed into the composer and left there for mandatory args.
+				// Optional-arg commands ([...]) run immediately on Enter; Tab
+				// still completes them into the composer when options are wanted.
 				spec, _ := a.commandSpec(item.Value)
 				a.setNotice("/"+item.Value+" "+spec.Args+" — enter sends it", StatusInfo)
 				return nil
@@ -712,6 +781,16 @@ func (a *App) clearDraft() []Effect {
 	}
 	a.setNotice("press again to clear the draft", StatusInfo)
 	return nil
+}
+
+func (a *App) quitCommand() []Effect {
+	for _, v := range a.views {
+		if v.Status.Busy {
+			return a.requestQuit()
+		}
+	}
+	a.quit = true
+	return []Effect{EffectQuit{}}
 }
 
 func (a *App) requestQuit() []Effect {
@@ -807,7 +886,7 @@ func (a *App) animating() bool {
 		return true
 	}
 	if len(a.views) == 0 {
-		return a.fxOn()
+		return a.fxOn() || a.deferredLaunch != nil
 	}
 	for _, v := range a.views {
 		if v.Status.Busy || v.Approval() != nil {

@@ -285,8 +285,26 @@ func configPath() string {
 // storeDBPath is the lease and task store database.
 func storeDBPath() string { return overridablePath("MANVI_STORE_DB", "state.sqlite") }
 
-// graphArtifactPath is where the code graph artifact is written.
-func graphArtifactPath() string { return overridablePath("MANVI_GRAPH", "code_graph.json") }
+// graphArtifactPath is where the code graph artifact is resolved.
+//
+// An explicit MANVI_GRAPH override wins verbatim (anchored at the project root
+// when relative). Otherwise devmap's canonical path (<stateDir>/graph/code_graph.json)
+// is preferred, falling back to the legacy location (<stateDir>/code_graph.json)
+// only when the canonical file is absent and the legacy file exists.
+func graphArtifactPath() string {
+	if os.Getenv("MANVI_GRAPH") != "" {
+		return overridablePath("MANVI_GRAPH", filepath.Join("graph", "code_graph.json"))
+	}
+	canonical := filepath.Join(stateDir(), "graph", "code_graph.json")
+	if _, err := os.Stat(canonical); err == nil {
+		return canonical
+	}
+	legacy := filepath.Join(stateDir(), "code_graph.json")
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return canonical
+}
 
 // overridablePath is name inside the state directory unless envKey names
 // another place: an absolute override is used as given, and a relative one is

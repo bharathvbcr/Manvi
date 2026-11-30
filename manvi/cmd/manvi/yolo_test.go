@@ -193,20 +193,14 @@ func readGitignore(t *testing.T, root string) []byte {
 
 // TestCommandsThatKeepStatePrepareTheRepository covers the promise the usage
 // text makes: it is the command the operator typed that scaffolds, not a
-// separate init they have to remember. 'doctor' is the exemplar because it
-// opens the store, and a store that cannot be opened for want of a directory
-// is the failure scaffolding exists to prevent.
-//
-// This test used 'flags' until the audit of 2026-10-09: the premise was that
-// if the least repository-shaped command prepared the directory, all of them
-// did. That premise was the defect — 'flags' keeps no state, and an agent
-// reading the flag table dirtied someone else's tree with it.
+// separate init they have to remember. 'allow' is the exemplar because it
+// writes grants into the state directory, while 'doctor' is strictly read-only.
 func TestCommandsThatKeepStatePrepareTheRepository(t *testing.T) {
 	root := gitWorkTree(t)
 	t.Chdir(root)
 
 	var out, notes bytes.Buffer
-	if err := run(&out, &notes, []string{"doctor"}); err != nil {
+	if err := run(&out, &notes, []string{"allow", "--cmd", "git status", "--reason", "scaffold check"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -232,7 +226,7 @@ func TestCommandsThatKeepStatePrepareTheRepository(t *testing.T) {
 
 	// And the second command through says nothing, because it changed nothing.
 	var second, secondNotes bytes.Buffer
-	if err := run(&second, &secondNotes, []string{"doctor"}); err != nil {
+	if err := run(&second, &secondNotes, []string{"allow", "--cmd", "git status", "--reason", "scaffold check"}); err != nil {
 		t.Fatal(err)
 	}
 	if secondNotes.Len() != 0 {
@@ -249,7 +243,7 @@ func TestNoGitignoreIsCreatedOutsideAGitWorkingTree(t *testing.T) {
 	t.Chdir(root)
 
 	var out, notes bytes.Buffer
-	if err := run(&out, &notes, []string{"doctor"}); err != nil {
+	if err := run(&out, &notes, []string{"allow", "--cmd", "git status", "--reason", "scaffold check"}); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(filepath.Join(root, ".devcouncil")); err != nil || !info.IsDir() {
@@ -263,7 +257,7 @@ func TestNoGitignoreIsCreatedOutsideAGitWorkingTree(t *testing.T) {
 	}
 }
 
-// TestCommandsThatOnlyReadLeaveTheTreeUntouched: help, the version, the flag
+// TestCommandsThatOnlyReadLeaveTheTreeUntouched: help, the version, doctor, the flag
 // table, the logo, the provider and tool listings, the budget, a typo, and a
 // usage error keep no state, so they prepare nothing. Each runs in a clean, committed
 // repository, and afterwards git must see no change at all — ignored files
@@ -271,6 +265,7 @@ func TestNoGitignoreIsCreatedOutsideAGitWorkingTree(t *testing.T) {
 func TestCommandsThatOnlyReadLeaveTheTreeUntouched(t *testing.T) {
 	for _, args := range [][]string{
 		{"--help"}, {"-h"}, {"help"}, {"version"}, {"--version"},
+		{"doctor"},
 		{"logo"}, {"flags"}, {"providers"}, {"budget"}, {"tools"},
 		{"no-such-command"},
 		{"lease"}, {"lease", "no-such-subcommand"},
@@ -315,7 +310,7 @@ func TestInitCanBeDeclined(t *testing.T) {
 	before := readGitignore(t, root)
 
 	var out, notes bytes.Buffer
-	if err := run(&out, &notes, []string{"doctor"}); err != nil {
+	if err := run(&out, &notes, []string{"allow", "--cmd", "git status", "--reason", "scaffold declined"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, ".devcouncil")); !os.IsNotExist(err) {

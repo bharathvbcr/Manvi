@@ -26,14 +26,14 @@ func TestEverySharedDevCouncilToolIsRegistered(t *testing.T) {
 	// agent never handles raw lease_token credentials or supplies client_id/task_id
 	// on lease-bound tools.
 	expectedSessionOmissions := map[string][]string{
-		"devcouncil_get_diff":           {"task_id", "paths", "staged"},
-		"devcouncil_checkout_task":      {"client_id", "agent", "force"},
-		"devcouncil_renew_lease":        {"task_id", "lease_token"},
-		"devcouncil_release_task":       {"task_id", "lease_token"},
-		"devcouncil_next_task":          {"client_id"},
-		"devcouncil_verify_task":        {"task_id", "lease_token"},
-		"devcouncil_get_gaps":           {"task_id"},
-		"devcouncil_policy_check_write": {"task_id"},
+		"devcouncil_get_diff":           {"task_id", "paths", "staged", "repo_path", "root"},
+		"devcouncil_checkout_task":      {"client_id", "agent", "force", "repo_path", "root"},
+		"devcouncil_renew_lease":        {"task_id", "lease_token", "repo_path", "root"},
+		"devcouncil_release_task":       {"task_id", "lease_token", "repo_path", "root"},
+		"devcouncil_next_task":          {"client_id", "repo_path", "root"},
+		"devcouncil_verify_task":        {"task_id", "lease_token", "repo_path", "root"},
+		"devcouncil_get_gaps":           {"task_id", "repo_path", "root"},
+		"devcouncil_policy_check_write": {"task_id", "repo_path", "root"},
 	}
 
 	for _, name := range dc.SharedToolNames() {

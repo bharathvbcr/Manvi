@@ -130,7 +130,7 @@ func setFlag(out io.Writer, reg *flags.Registry, args []string, from surface) (s
 func durableAdvice(key, raw string) string {
 	env := fmt.Sprintf("export %s=%s", flags.EnvKey(key), raw)
 	switch {
-	case isTierKey(key) || isEndpointKey(key):
+	case isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key):
 		return fmt.Sprintf("%s, or write %s: %s into %s (the user config; %s refuses it in the repository config)",
 			env, key, raw, userConfigHint(), key)
 	case key == harnessSpecKey || key == serialLookupsKey || key == execContainmentKey || isToolOfferingKey(key):

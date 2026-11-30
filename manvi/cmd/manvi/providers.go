@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -808,7 +809,77 @@ func stallTimeoutSetting(reg *flags.Registry) (time.Duration, error) {
 // bug report.
 func showProviders(out io.Writer, reg *flags.Registry) error {
 	profile := outputProfile(out)
-	return writeStyled(out, profile, providerLines(providerRows(reg), outputTheme(profile)))
+	th := outputTheme(profile)
+	lines := providerLines(providerRows(reg), th)
+	if footer := activeProviderLine(reg, th); footer != nil {
+		lines = append(lines, nil, footer)
+	}
+	return writeStyled(out, profile, lines)
+}
+
+// describeActiveModel reports the configured model and its origin for provider
+// without issuing network probes. An empty model means none is explicitly set
+// (e.g. local auto-discovery or unset MANVI_MODEL on gemini/xai).
+func describeActiveModel(reg *flags.Registry, provider string) (model, origin string) {
+	if m := strings.TrimSpace(os.Getenv("MANVI_MODEL")); m != "" {
+		return m, "env MANVI_MODEL"
+	}
+	if reg == nil {
+		return "", ""
+	}
+	switch provider {
+	case anthropic.Name:
+		if _, ok := reg.Def(tierModelKey(agents.TierMain)); ok {
+			if m, _, from, err := mainModel(reg); err == nil && m != "" {
+				return m, from
+			}
+		}
+		if def, ok := agents.DefaultTierProfile()[agents.TierMain]; ok && def.Model != "" {
+			return def.Model, string(flags.OriginDefault)
+		}
+	case local.Name:
+		if m, orig, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
+			return strings.TrimSpace(m), string(orig)
+		}
+	}
+	return "", ""
+}
+
+func activeProviderLine(reg *flags.Registry, th tui.Theme) render.Line {
+	if reg == nil {
+		return nil
+	}
+	provider, origin, err := reg.String(flags.LLMDefaultProvider)
+	if err != nil || provider == "" {
+		return nil
+	}
+	base, strong := render.Style{}, render.Style{Attrs: render.Bold}
+	muted := onTerminal(th.Muted())
+	line := render.Styled("  default provider: ", muted).Append(provider, strong)
+	model, modelOrigin := describeActiveModel(reg, provider)
+	if model != "" {
+		line = line.Append(" · ", muted).Append(model, base).Append(fmt.Sprintf(" (%s)", modelOrigin), muted)
+	} else {
+		line = line.Append(fmt.Sprintf(" (%s)", origin), muted)
+	}
+	return line
+}
+
+// anthropicAccountsHint returns a hint when anthropic has no API key in the
+// environment but ~/.anthropic-accounts exists on this machine — the common
+// case when ~/.local/bin/manvi is invoked directly rather than through the
+// shell wrapper or anthropic-account exec.
+func anthropicAccountsHint() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	path := filepath.Join(home, ".anthropic-accounts")
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	return fmt.Sprintf("accounts found in %s; run via 'manvi' shell wrapper or 'anthropic-account exec -- manvi ...' to inject Keychain credentials", path)
 }
 
 // stateNotSet is a provider whose credential is simply absent: not a fault,
@@ -827,6 +898,7 @@ type providerRow struct {
 	// credential, and doc is where such a key is issued.
 	setVars []string
 	doc     string
+	hint    string
 }
 
 // providerRows answers for every registered provider, ready ones first.
@@ -866,6 +938,9 @@ func providerRows(reg *flags.Registry) []providerRow {
 			}
 		case len(status.EnvVars) > 0:
 			row.state, row.setVars, row.doc = stateNotSet, status.EnvVars, status.Doc
+			if status.Provider == anthropic.Name {
+				row.hint = anthropicAccountsHint()
+			}
 		default:
 			row.state, row.facts = stateUnavailable, []string{status.Detail}
 		}
@@ -1000,6 +1075,9 @@ func providerLines(rows []providerRow, th tui.Theme) []render.Line {
 		if row.doc != "" {
 			lines = append(lines, render.Styled(strings.Repeat(" ", indent), base).Append(row.doc, subtle))
 		}
+		if row.hint != "" {
+			lines = append(lines, render.Styled(strings.Repeat(" ", indent), base).Append(row.hint, subtle))
+		}
 	}
 	return lines
 }
@@ -1086,9 +1164,21 @@ func localReadiness(reg *flags.Registry) readiness {
 	case len(servers) == 1 && servers[0].AuthRequired:
 		return readiness{stateUnavailable, fmt.Sprintf("%s requires a credential; run 'manvi use local --base-url %s' to confirm it",
 			servers[0].BaseURL, servers[0].BaseURL)}
+	case len(servers) == 1 && len(servers[0].Models) == 0:
+		return readiness{stateUnavailable, fmt.Sprintf("%s is running, 0 models loaded (pull or load a model)", servers[0].Describe())}
 	case len(servers) == 1:
 		return readiness{stateReady, fmt.Sprintf("%s, %d model(s)", servers[0].Describe(), len(servers[0].Models))}
 	default:
+		anyModels := false
+		for _, s := range servers {
+			if len(s.Models) > 0 {
+				anyModels = true
+				break
+			}
+		}
+		if !anyModels {
+			return readiness{stateUnavailable, fmt.Sprintf("%d servers running, 0 models loaded; run 'manvi local'", len(servers))}
+		}
 		return readiness{stateReady, fmt.Sprintf("%d servers found; run 'manvi local'", len(servers))}
 	}
 }

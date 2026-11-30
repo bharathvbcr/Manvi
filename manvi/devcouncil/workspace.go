@@ -35,9 +35,13 @@ type WorkspaceLease struct {
 	// Path is the canonical filesystem root of the provisioned worktree.
 	Path string
 	// ContainerDir is the private 0700 parent directory allocated for Path, if
-	// created by GitWorktreeCoordinator.
+	// created by GitWorktreeCoordinator in temp-dir layout. Empty for Waylode
+	// named-branch worktrees under <root>/.gitpulse/worktrees/.
 	ContainerDir string
-	// HeadSHA is the commit Path was detached at when provisioned.
+	// Branch is the named git branch checked out in Path when provisioned under
+	// the Waylode layout (`manvi/<slug>-...`), or empty for detached worktrees.
+	Branch string
+	// HeadSHA is the commit Path was branched or detached at when provisioned.
 	HeadSHA string
 	// DevmapSeeded reports whether `devmap seed --stacked` succeeded.
 	DevmapSeeded bool
@@ -53,13 +57,20 @@ type WorkspaceCoordinator interface {
 	ReleaseWorktree(ctx context.Context, lease *WorkspaceLease, retainDirty bool) (retained bool, err error)
 }
 
-// GitWorktreeCoordinator provisions detached git worktrees from Root in
-// owner-only temporary directories and seeds each worktree's DevMap overlay via
-// `devmap seed --stacked`.
+// GitWorktreeCoordinator provisions isolated git worktrees from Root and seeds
+// each worktree's DevMap overlay via `devmap seed --stacked`.
+//
+// When WaylodeLayout is true, MANVI_WORKTREE_LAYOUT=waylode is set, or BaseDir
+// is empty and `<Root>/.gitpulse/worktrees` exists, it provisions a named-branch
+// worktree under `<Root>/.gitpulse/worktrees/manvi-<slug>-<pid>-<seq>` on branch
+// `manvi/<slug>-<pid>-<seq>` so Waylode's collision radar and landing workflow
+// see the sub-agent lane directly. Otherwise it uses an owner-only detached
+// temporary directory under BaseDir (or os.TempDir()).
 type GitWorktreeCoordinator struct {
-	Root         string
-	BaseDir      string
-	DevmapBinary string
+	Root          string
+	BaseDir       string
+	DevmapBinary  string
+	WaylodeLayout bool
 
 	// gitMu serializes `git worktree add` and `git worktree remove`
 	// against Root's shared `.git/worktrees` admin directory so an 8-way
@@ -69,7 +80,21 @@ type GitWorktreeCoordinator struct {
 	gitMu sync.Mutex
 }
 
-// ProvisionWorktree creates a detached git worktree at Root's HEAD and seeds a
+func (c *GitWorktreeCoordinator) useWaylodeLayout() bool {
+	if c.WaylodeLayout {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("MANVI_WORKTREE_LAYOUT")), "waylode") {
+		return true
+	}
+	if strings.TrimSpace(c.BaseDir) != "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(c.Root, ".gitpulse", "worktrees"))
+	return err == nil && info.IsDir()
+}
+
+// ProvisionWorktree creates an isolated git worktree at Root's HEAD and seeds a
 // zero-copy stacked DevMap lease when Root has an index and DevmapBinary is
 // reachable.
 func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label string) (*WorkspaceLease, error) {
@@ -81,15 +106,28 @@ func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label st
 
 	slug := sanitizeWorktreeSlug(label)
 	seq := worktreeSeq.Add(1)
-	container, err := os.MkdirTemp(c.BaseDir, fmt.Sprintf("manvi-wt-%s-%d-", slug, seq))
-	if err != nil {
-		return nil, fmt.Errorf("allocating isolated worktree container: %w", err)
+
+	var container, wtRaw, branch string
+	if c.useWaylodeLayout() {
+		wtBase := filepath.Join(c.Root, ".gitpulse", "worktrees")
+		if err := os.MkdirAll(wtBase, 0o750); err != nil {
+			return nil, fmt.Errorf("preparing Waylode worktrees directory: %w", err)
+		}
+		tag := fmt.Sprintf("%s-%d-%d", slug, os.Getpid(), seq)
+		wtRaw = filepath.Join(wtBase, "manvi-"+tag)
+		branch = "manvi/" + tag
+	} else {
+		var err error
+		container, err = os.MkdirTemp(c.BaseDir, fmt.Sprintf("manvi-wt-%s-%d-", slug, seq))
+		if err != nil {
+			return nil, fmt.Errorf("allocating isolated worktree container: %w", err)
+		}
+		if err := os.Chmod(container, 0o700); err != nil { //nolint:gosec // G302: a directory needs its search bit, and 0700 is owner-only
+			_ = os.RemoveAll(container)
+			return nil, fmt.Errorf("securing isolated worktree container: %w", err)
+		}
+		wtRaw = filepath.Join(container, "checkout")
 	}
-	if err := os.Chmod(container, 0o700); err != nil { //nolint:gosec // G302: a directory needs its search bit, and 0700 is owner-only
-		_ = os.RemoveAll(container)
-		return nil, fmt.Errorf("securing isolated worktree container: %w", err)
-	}
-	wtRaw := filepath.Join(container, "checkout")
 
 	c.gitMu.Lock()
 	headOut, headErr := runGit(provCtx, c.Root, "rev-parse", "--verify", "HEAD")
@@ -97,16 +135,24 @@ func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label st
 	var addErr error
 	if headErr == nil {
 		headSHA = strings.TrimSpace(headOut)
-		_, addErr = runGit(provCtx, c.Root, "worktree", "add", "--detach", wtRaw, headSHA)
+		if branch != "" {
+			_, addErr = runGit(provCtx, c.Root, "worktree", "add", "-b", branch, wtRaw, headSHA)
+		} else {
+			_, addErr = runGit(provCtx, c.Root, "worktree", "add", "--detach", wtRaw, headSHA)
+		}
 	}
 	c.gitMu.Unlock()
 
 	if headErr != nil {
-		_ = os.RemoveAll(container)
+		if container != "" {
+			_ = os.RemoveAll(container)
+		}
 		return nil, fmt.Errorf("cannot provision isolated worktree from %s (repository must have a committed HEAD): %w", c.Root, headErr)
 	}
 	if addErr != nil {
-		_ = os.RemoveAll(container)
+		if container != "" {
+			_ = os.RemoveAll(container)
+		}
 		return nil, fmt.Errorf("git worktree add failed for %q: %w", label, addErr)
 	}
 	wtCanon := wtRaw
@@ -118,6 +164,7 @@ func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label st
 	return &WorkspaceLease{
 		Path:         wtCanon,
 		ContainerDir: container,
+		Branch:       branch,
 		HeadSHA:      headSHA,
 		DevmapSeeded: seeded,
 		DevmapNote:   note,
@@ -126,10 +173,10 @@ func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label st
 
 // ReleaseWorktree inspects the worktree for uncommitted or untracked changes or
 // new commits relative to Lease.HeadSHA. When retainDirty is true and work
-// exists in the worktree, the checkout is preserved so the parent or operator
-// can inspect and integrate it; otherwise the worktree's registration and its
-// container directory are removed. Registrations that are not this lease's are
-// left as they are.
+// exists in the worktree, the checkout (and its named branch, if any) is
+// preserved so the parent, Waylode, or operator can inspect and integrate it;
+// otherwise the worktree's registration, temporary branch, and container
+// directory are removed. Registrations that are not this lease's are left alone.
 func (c *GitWorktreeCoordinator) ReleaseWorktree(ctx context.Context, lease *WorkspaceLease, retainDirty bool) (bool, error) {
 	if c == nil || lease == nil || strings.TrimSpace(lease.Path) == "" {
 		return false, nil
@@ -155,6 +202,10 @@ func (c *GitWorktreeCoordinator) ReleaseWorktree(ctx context.Context, lease *Wor
 	// every registration of the operator's whose directory is missing for now (an
 	// unmounted volume, a move in progress).
 	_, removeErr := runGit(relCtx, c.Root, "worktree", "remove", "--force", lease.Path)
+	var branchErr error
+	if removeErr == nil && strings.TrimSpace(lease.Branch) != "" {
+		_, branchErr = runGit(relCtx, c.Root, "branch", "-D", lease.Branch)
+	}
 	c.gitMu.Unlock()
 
 	if lease.ContainerDir != "" {
@@ -162,6 +213,9 @@ func (c *GitWorktreeCoordinator) ReleaseWorktree(ctx context.Context, lease *Wor
 	}
 	if removeErr != nil {
 		return false, fmt.Errorf("removing clean worktree %s: %w", lease.Path, removeErr)
+	}
+	if branchErr != nil {
+		return false, fmt.Errorf("removing temporary worktree branch %s: %w", lease.Branch, branchErr)
 	}
 	return false, nil
 }
@@ -213,7 +267,8 @@ func porcelainHasUserChanges(porcelain string) bool {
 func isHarnessStateRelPath(rel string) bool {
 	clean := strings.TrimPrefix(filepath.ToSlash(rel), "./")
 	return clean == ".devcouncil" || strings.HasPrefix(clean, ".devcouncil/") ||
-		clean == ".devmap" || strings.HasPrefix(clean, ".devmap/")
+		clean == ".devmap" || strings.HasPrefix(clean, ".devmap/") ||
+		clean == ".gitpulse" || strings.HasPrefix(clean, ".gitpulse/")
 }
 
 func (c *GitWorktreeCoordinator) seedDevmapStacked(ctx context.Context, wtPath string) (bool, string) {

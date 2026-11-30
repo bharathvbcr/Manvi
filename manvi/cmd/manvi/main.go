@@ -46,7 +46,8 @@ Usage:
                                     reconcile retains reservations left by exited processes
   manvi tiers                       Show the model and effort each tier runs at, and where each came from
   manvi local [--resolve]           Find local model servers; --resolve prints what a run would use
-  manvi use [cloud|local] [--json]  Choose, for every app that runs manvi, the cloud (Claude) or a local model server;
+  manvi use|global [cloud|local] [--json]
+                                    Choose, for every app that runs manvi, the cloud (Claude) or a local model server;
                                     cloud takes --model, local takes --base-url and --model
   manvi pull                        Fast-forward the current branch; refuses a dirty tree
   manvi push                        Push the current branch to its configured upstream
@@ -66,13 +67,13 @@ Usage:
   manvi version --check [--prerelease]  Ask GitHub releases whether a newer release exists (only when you run it)
   manvi help, -h, --help            Show this help
 
-Commands that keep state — the face, run, reflect, serve, watch, doctor, tool, allow,
+Commands that keep state — the face, run, reflect, serve, watch, tool, allow,
 lease, and map build/rebuild — first prepare the repository they are standing
 in: the state directory the harness writes into and, inside a git working tree,
 the .gitignore rules that keep that directory out of a commit. It is
 idempotent, it only ever adds, it never adds a rule that would ignore a tracked
 file, and it reports on stderr what it changed. Every other command — help,
-version, flags, logo, providers, tiers, agents, budget, tools, check, an unknown command, a
+version, flags, doctor, logo, providers, tiers, agents, budget, tools, check, an unknown command, a
 missing or unknown subcommand, or '--help' after any command — leaves the
 working tree as it found it. 'manvi tui' also brings the navigation index up to date, in the
 background, so the first frame does not wait on a build whose cost scales with
@@ -120,7 +121,7 @@ Environment:
   MANVI_STORE_DB       path to the store (default: <state dir>/state.sqlite)
   MANVI_VERIFY_BINARY  path to dcverify  (default: PATH, then crates/target)
   MANVI_MAP_BINARY     path to devmap    (default: PATH, then crates/target)
-  MANVI_GRAPH          code graph path   (default: <state dir>/code_graph.json)
+  MANVI_GRAPH          code graph path   (default: <state dir>/graph/code_graph.json)
   MANVI_COVERAGE       Go coverprofile or LCOV report for the diff-coverage gate
   MANVI_MODEL          model id for 'manvi tui' (see: manvi providers)
   MANVI_TUI_THEME      dark | light | plain
@@ -333,11 +334,27 @@ func run(out, notes io.Writer, args []string) error {
 	// half-configured harness which binary it just ran must still get an
 	// answer.
 	if len(args) > 0 && (args[0] == "--version" || args[0] == "version") {
+		if wantsHelp(args[1:]) {
+			_, err := fmt.Fprintln(out, subcommandHelp["version"])
+			return err
+		}
 		v, err := parseVersionArgs(args[1:])
 		if err != nil {
 			return err
 		}
 		return runVersion(out, v)
+	}
+
+	// Subcommands that do not parse -h/--help themselves get clean, read-only
+	// usage output before configuration loading or repository scaffolding.
+	// Subcommands with their own help handling (run, serve, reflect, use,
+	// global) and `tools` (whose strict contract refuses every unknown flag)
+	// are intentionally not intercepted here.
+	if len(args) > 1 && wantsHelp(args[1:]) {
+		if text, ok := subcommandHelp[args[0]]; ok {
+			_, err := fmt.Fprintln(out, text)
+			return err
+		}
 	}
 
 	// A setting that no longer applies must not look like a setting that did.
@@ -411,23 +428,24 @@ func run(out, notes io.Writer, args []string) error {
 	// the scaffolding that would write through the link, goes on to diagnose, and
 	// reports the refusal as a finding (see doctorWithState).
 	var stateRefusal error
-	if preparesRepository(args) {
+	if len(args) > 0 && args[0] == "doctor" {
+		// Doctor is strictly read-only: never scaffold .devcouncil or mutate
+		// .gitignore. Still check the state directory so a committed symlink
+		// is reported as a finding without probing through it.
+		stateRefusal = verifyStateDir()
+	} else if preparesRepository(args) {
 		// Before scaffolding, which creates directories and writes files through
 		// whatever the state path names: a repository that commits it as a link
 		// out of the tree is refused here, by name, not discovered afterwards.
 		if err := verifyStateDir(); err != nil {
-			if len(args) == 0 || args[0] != "doctor" {
-				return err
-			}
-			stateRefusal = err
-		} else {
-			report, err := scaffold(reg)
-			if err != nil {
-				return err
-			}
-			for _, line := range report.Lines() {
-				_, _ = fmt.Fprintf(notes, "manvi: %s\n", line)
-			}
+			return err
+		}
+		report, err := scaffold(reg)
+		if err != nil {
+			return err
+		}
+		for _, line := range report.Lines() {
+			_, _ = fmt.Fprintf(notes, "manvi: %s\n", line)
 		}
 	}
 
@@ -466,7 +484,7 @@ func run(out, notes io.Writer, args []string) error {
 		return showTiers(out, reg)
 	case "budget":
 		return budgetCommand(context.Background(), out, args[1:])
-	case "use":
+	case "use", "global":
 		return runUse(out, reg, args[1:], func() (*flags.Registry, error) { return newRegistry(configPath()) })
 	case "local":
 		return showLocal(context.Background(), out, reg, args[1:])
@@ -541,7 +559,7 @@ func preparesRepository(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "tui", "run", "serve", "watch", "doctor", "reflect":
+	case "tui", "run", "serve", "watch", "reflect":
 		return true
 	case "tool", "allow":
 		// Each needs an argument to do anything; without one it is a usage
@@ -597,6 +615,40 @@ func flagValue(args []string, name string) string {
 		}
 	}
 	return ""
+}
+
+// wantsHelp reports whether a subcommand's argument list asks for help with -h
+// or --help as its first argument.
+func wantsHelp(args []string) bool {
+	return len(args) > 0 && (args[0] == "-h" || args[0] == "--help")
+}
+
+// subcommandHelp holds concise usage text for CLI subcommands that do not parse
+// -h/--help themselves. Subcommands with dedicated help parsers (run, serve,
+// reflect, use, global) and `tools` (which strictly refuses every flag other
+// than --json) are deliberately excluded.
+var subcommandHelp = map[string]string{
+	"doctor":       "usage: manvi doctor\n\nCheck configuration, store reachability, provider readiness, and weakened gates.",
+	"gusset-check": "usage: manvi gusset-check\n\nProve the linked Rust engine is dc-glob on Gusset.",
+	"flags":        "usage: manvi flags [--all] | manvi flags set KEY VALUE\n\nShow settings, their values, and where each came from, or move a setting on human authority.",
+	"lease":        "usage: manvi lease list | acquire TASK OWNER [--ttl 15m] | release TASK TOKEN\n\nInspect, acquire, or release task leases in the store.",
+	"check":        "usage: manvi check PATH [--task ID]\n\nEvaluate a write against policy, and say why (exits 0 allowed, 6 soft-blocked, 7 hard-blocked).",
+	"allow":        "usage: manvi allow PATH --reason TEXT\n\nGrant an audited human override for a soft-blocked write.",
+	"tool":         "usage: manvi tool NAME [--json ARGS]\n\nCall a native DevCouncil tool directly over the same path an agent takes.",
+	"providers":    "usage: manvi providers\n\nShow model providers, the active default provider, and whether each credential or server is ready.",
+	"agents":       "usage: manvi agents\n\nShow sub-agent roles: role → tier → model.",
+	"tiers":        "usage: manvi tiers\n\nShow the model and effort each tier runs at, and where each came from.",
+	"budget":       "usage: manvi budget [reconcile]\n\nShow Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD, or reconcile exited reservations.",
+	"local":        "usage: manvi local [--resolve] [--timeout DURATION]\n\nFind local model servers; --resolve prints the base URL and model a run would use.",
+	"pull":         "usage: manvi pull\n\nFast-forward the current branch (git pull --ff-only); refuses a dirty tree.",
+	"push":         "usage: manvi push\n\nPush the current branch to its configured upstream.",
+	"issues":       "usage: manvi issues\n\nReport open GitHub issues via gh, newest activity first.",
+	"watch":        "usage: manvi watch [--json]\n\nRender the event stream as a terminal face or NDJSON for CI.",
+	"tui":          "usage: manvi tui\n\nLaunch the full-screen interactive terminal face (same as running bare 'manvi').",
+	"map":          "usage: manvi map status | build | rebuild\n\nInspect, build, or rebuild the repository code graph index.",
+	"probe":        "usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n\nMake one real live request to verify a provider's wire contract (anthropic, gemini, local, xai).",
+	"logo":         "usage: manvi logo [--svg]\n\nPrint the Fold M mark in the terminal, or emit it as SVG.",
+	"version":      "usage: manvi version [--json] [--check [--prerelease]]\n\nPrint build identity (version, revision, toolchain), or check GitHub releases for updates.",
 }
 
 // takeYolo removes every --yolo from args and reports whether one was there.

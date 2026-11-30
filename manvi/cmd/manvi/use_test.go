@@ -384,3 +384,63 @@ func TestLocalModelPrecedenceAcrossRepositoryUserEnvironmentAndMANVIMODEL(t *tes
 		t.Fatalf("environment = %q from %s", got, origin)
 	}
 }
+
+func TestUseHelpExitsZeroWithoutWriting(t *testing.T) {
+	for _, arg := range []string{"--help", "-h", "help"} {
+		h := newUseHarness(t)
+		out, err := h.run(t, arg)
+		if err != nil {
+			t.Errorf("manvi use %s: err = %v", arg, err)
+		}
+		if !strings.Contains(out, "manvi use cloud") || !strings.Contains(out, "manvi global") {
+			t.Errorf("manvi use %s output missing usage:\n%s", arg, out)
+		}
+		if h.read(t) != "" {
+			t.Errorf("manvi use %s wrote user config", arg)
+		}
+	}
+}
+
+func TestUseHumanOutputDistinguishesUserAndRepoConfig(t *testing.T) {
+	h := newUseHarness(t)
+	repoCfg := filepath.Join(h.root, ".devcouncil", "config.yaml")
+	if err := os.MkdirAll(filepath.Dir(repoCfg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repoCfg, []byte("llm.local.model: qwen3.8:27b-mlx\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(h.config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.config, []byte("llm.provider.default: anthropic\nllm.tier.main: claude-sonnet-5-5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := newRegistry(repoCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := runUse(&out, reg, nil, func() (*flags.Registry, error) { return newRegistry(repoCfg) }); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "anthropic (from user config)") {
+		t.Errorf("provider origin not labelled user config:\n%s", got)
+	}
+	if !strings.Contains(got, "model qwen3.8:27b-mlx (from repo config)") {
+		t.Errorf("repo local model origin not labelled repo config:\n%s", got)
+	}
+	// JSON contract must remain "config" for host consumers.
+	var jsonOut bytes.Buffer
+	if err := runUse(&jsonOut, reg, []string{"--json"}, func() (*flags.Registry, error) { return newRegistry(repoCfg) }); err != nil {
+		t.Fatal(err)
+	}
+	var status useStatus
+	if err := json.Unmarshal(jsonOut.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.ProviderFrom != "config" || status.Local.ModelFrom != "config" {
+		t.Errorf("JSON contract changed: provider_from=%q local.model_from=%q", status.ProviderFrom, status.Local.ModelFrom)
+	}
+}

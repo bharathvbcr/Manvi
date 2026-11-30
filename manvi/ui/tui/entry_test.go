@@ -281,7 +281,7 @@ func TestWeakenedSettingsAreNotReportedAsUnrunChecks(t *testing.T) {
 	e := &Entry{Event: ui.Event{
 		Kind:     ui.KindNotice,
 		Text:     "results produced under these settings are not strict",
-		Weakened: []string{"harness.posture = dev (default)"},
+		Weakened: []string{"harness.posture=dev (default)"},
 	}}
 	got := lineText(e.Lines(th, 90))
 	if strings.Contains(got, "did not run") {

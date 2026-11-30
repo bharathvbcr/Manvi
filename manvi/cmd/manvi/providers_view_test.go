@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -225,5 +227,42 @@ func TestProviderColoursFollowTheStatusVocabulary(t *testing.T) {
 		if !s.Bg.IsDefault() {
 			t.Errorf("span %q paints a background into a terminal it does not own", text)
 		}
+	}
+}
+
+// TestProvidersReportsEmptyModelLocalServerAndActiveDefault verifies that a
+// reachable local server with 0 models loaded is reported as running with 0
+// models (not "no local server answered"), that the active default provider is
+// shown, and that ~/.anthropic-accounts triggers the Keychain wrapper hint when
+// ANTHROPIC_API_KEY is unset.
+func TestProvidersReportsEmptyModelLocalServerAndActiveDefault(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, ".anthropic-accounts"), []byte("main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	providersEnv(t, "", "")
+	t.Setenv("MANVI_MODEL", "")
+
+	emptyOllama := fakeOllama(t, map[string][]string{})
+	reg := pinnedTo(t, emptyOllama.URL+"/v1")
+
+	var out bytes.Buffer
+	if err := showProviders(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"providers  0 of 4 ready",
+		"ollama 0.32.13) is running, 0 models loaded (pull or load a model)",
+		"default provider: anthropic · claude-opus-5-5",
+		"anthropic-account exec",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("providers output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "no local server answered") {
+		t.Errorf("empty Ollama server was misreported as unreachable:\n%s", text)
 	}
 }
