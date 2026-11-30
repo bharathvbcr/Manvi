@@ -219,6 +219,9 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			switch options.Provider {
 			case "codex":
 				options.Program = toolBinary("MANVI_CODEX_BINARY", "codex")
+				if len(options.McpServers) == 0 {
+					options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
+				}
 				session, err := codingagent.StartCodex(ctx, options)
 				if err != nil {
 					return nil, err
@@ -227,7 +230,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			case "claude":
 				options.Program = managedAgentBinary("MANVI_CLAUDE_BINARY", "claude")
 				if len(options.McpServers) == 0 {
-					options.McpServers = managedMcpServers(options.Mode)
+					options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
 				}
 				// Started without this process's provider keys, budget or no
 				// budget: it runs on the CLI's own login. See childenv.
@@ -239,7 +242,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			case "agy":
 				options.Program = managedAgentBinary("MANVI_AGY_BINARY", "agy")
 				if len(options.McpServers) == 0 {
-					options.McpServers = managedMcpServers(options.Mode)
+					options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
 				}
 				session, err := codingagent.StartAgy(ctx, options)
 				if err != nil {
@@ -290,6 +293,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		AllowNeighbors: neighbors,
 		AllowSameDir:   sameDir,
 		Posture:        posture,
+		Subsystems:     devmapPool.SubsystemsForRoot,
 		Modules:        modules,
 		Diagnostics:    notes,
 	}
@@ -478,35 +482,57 @@ type closingGaps struct{ *store.Client }
 
 func (g closingGaps) Close() error { g.Client.Close(); return nil }
 
-// managedMcpServers is the MCP servers every managed agy and Claude session is
-// started with. Each is attached only when its binary resolves to an absolute
-// executable path, and each has its own opt-out: point its variable at a
-// non-empty path that is not an executable file (an empty value counts as
-// unset). The devmap server follows MANVI_DEVMAP_MCP_BINARY first, so it can be
-// turned off without touching MANVI_MAP_BINARY, which is also the devmap Manvi
-// itself navigates with. The waylode server follows MANVI_WAYLODE_MCP_BINARY /
-// waylode-mcp first, falling back to MANVI_GITPULSE_MCP_BINARY / gitpulse-mcp
-// when MANVI_WAYLODE_MCP_BINARY is unset and waylode-mcp is absent.
+// managedMcpServers is the MCP servers every managed Codex, Claude and Agy
+// session is started with. Each is attached only when its binary resolves to
+// an absolute executable path, and each has its own opt-out: point its
+// variable at a non-empty path that is not an executable file (an empty value
+// counts as unset). The devmap server follows MANVI_DEVMAP_MCP_BINARY first,
+// so it can be turned off without touching MANVI_MAP_BINARY, which is also the
+// devmap Manvi itself navigates with. The waylode server follows
+// MANVI_WAYLODE_MCP_BINARY / waylode-mcp first, falling back to
+// MANVI_GITPULSE_MCP_BINARY / gitpulse-mcp when MANVI_WAYLODE_MCP_BINARY is
+// unset and waylode-mcp is absent. When both waylode and devmap are attached,
+// waylode receives WAYLODE_MCP_NO_DEVMAP=1 so managed runs never register
+// duplicate devmap_* tools. The devcouncil server follows
+// MANVI_DEVCOUNCIL_MCP_BINARY / devcouncil when available.
 //
 // An inspect session gets only devmap, whose tools are all read-only: waylode
-// can merge and prune worktrees, open terminals and edit the task board, which a
-// session started not to change anything has no business holding, whatever the
-// operator would approve (owner decision, 2026-11-19).
+// and devcouncil expose mutating worktree, terminal, task and lease tools that
+// a read-only inspect session has no business holding (owner decision,
+// 2026-11-19).
 func managedMcpServers(mode string) []codingagent.McpServer {
+	return managedMcpServersFor(mode, "")
+}
+
+func managedMcpServersFor(mode, projectRoot string) []codingagent.McpServer {
 	devmap := toolBinary("MANVI_MAP_BINARY", "devmap")
 	if os.Getenv("MANVI_DEVMAP_MCP_BINARY") != "" {
 		devmap = toolBinary("MANVI_DEVMAP_MCP_BINARY", "devmap")
 	}
+	devmapUsable := isUsableMcpBinary(devmap, "devmap")
 	waylodeResolved, waylodeBin := resolveWaylodeMcpBinary()
+	devcouncilResolved := toolBinary("MANVI_DEVCOUNCIL_MCP_BINARY", "devcouncil")
+	devcouncilEnv := []codingagent.McpEnvVar{}
+	if filepath.IsAbs(projectRoot) {
+		devcouncilEnv = []codingagent.McpEnvVar{{Name: "DEVCOUNCIL_PROJECT_ROOT", Value: filepath.Clean(projectRoot)}}
+	}
 	var servers []codingagent.McpServer
 	for _, spec := range []struct {
 		name     string
 		resolved string
 		bin      string
 		args     []string
+		env      []codingagent.McpEnvVar
 	}{
-		{name: "waylode", resolved: waylodeResolved, bin: waylodeBin, args: []string{}},
-		{name: "devmap", resolved: devmap, bin: "devmap", args: []string{"mcp"}},
+		{
+			name:     "waylode",
+			resolved: waylodeResolved,
+			bin:      waylodeBin,
+			args:     []string{},
+			env:      waylodeMcpEnv(devmapUsable),
+		},
+		{name: "devmap", resolved: devmap, bin: "devmap", args: []string{"mcp"}, env: []codingagent.McpEnvVar{}},
+		{name: "devcouncil", resolved: devcouncilResolved, bin: "devcouncil", args: []string{"mcp"}, env: devcouncilEnv},
 	} {
 		if mode == "inspect" && spec.name != "devmap" {
 			continue
@@ -516,11 +542,18 @@ func managedMcpServers(mode string) []codingagent.McpServer {
 				Name:    spec.name,
 				Command: spec.resolved,
 				Args:    spec.args,
-				Env:     []codingagent.McpEnvVar{},
+				Env:     spec.env,
 			})
 		}
 	}
 	return servers
+}
+
+func waylodeMcpEnv(devmapAttached bool) []codingagent.McpEnvVar {
+	if !devmapAttached {
+		return []codingagent.McpEnvVar{}
+	}
+	return []codingagent.McpEnvVar{{Name: "WAYLODE_MCP_NO_DEVMAP", Value: "1"}}
 }
 
 func resolveWaylodeMcpBinary() (resolved, bin string) {

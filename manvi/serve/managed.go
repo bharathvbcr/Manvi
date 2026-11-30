@@ -154,18 +154,20 @@ type managedJob struct {
 	// ctx is the job's lifetime and cancel ends it: Stop, Close and the
 	// two-hour bound all act through it. Every provider call derives from it,
 	// so a session that owns no process still ends when the job does.
-	ctx           context.Context
-	cancel        context.CancelFunc
-	ready, done   chan struct{}
-	provider      ManagedSession
-	configuration string
-	phase         string
-	err           error
-	activated     bool
-	activation    json.RawMessage
-	callbacks     map[string]*managedCallback
-	output        strings.Builder
-	truncated     bool
+	ctx             context.Context
+	cancel          context.CancelFunc
+	ready, done     chan struct{}
+	initDone        chan struct{}
+	provider        ManagedSession
+	configuration   string
+	phase           string
+	err             error
+	activated       bool
+	activation      json.RawMessage
+	readyActivation json.RawMessage
+	callbacks       map[string]*managedCallback
+	output          strings.Builder
+	truncated       bool
 	// tools is the latest snapshot of each provider tool call, replaced by id.
 	// It is not appended to output until a protocol write, so the text the turn
 	// is still producing stays text. wake is a buffered hint that a decision
@@ -946,7 +948,7 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		// The job outlives the request that prepared it, so it keeps the request's
 		// values and drops its cancellation.
 		jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Hour)
-		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue)}
+		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue)}
 		r.jobs[request.ID] = job
 		go r.prepare(jobCtx, job)
 	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue {
@@ -994,7 +996,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			job.turnText = turnText
 		}
 	}
-	if err == nil && (run.State != "prepared" || run.Kind != "managed" || !codingagent.IsManagedProvider(run.Provider) || run.Revision != job.preparation.ExpectedRevision || len(withHarnessNote(managedTurn(run.Provider, run.Mode, run.Brief.Markdown), harnessFileFor(job.harnessRef, run.Provider))) > 128*1024 || strings.TrimSpace(run.Brief.Markdown) == "") {
+	if err == nil && (run.State != "prepared" || run.Kind != "managed" || !codingagent.IsManagedProvider(run.Provider) || run.Revision != job.preparation.ExpectedRevision || len(withHarnessNote(managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue), harnessFileFor(job.harnessRef, run.Provider))) > 128*1024 || strings.TrimSpace(run.Brief.Markdown) == "") {
 		err = errors.New("a managed attempt must be fresh, name a provider with a managed adapter, and carry a complete brief within 128 KiB")
 	}
 	if err == nil {
@@ -1201,11 +1203,31 @@ func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json
 	launched = true
 	// A follow-up's session already has the task. Sending the brief again would
 	// repeat the first turn. The queued message is the one turn this process gets.
-	brief := managedTurn(run.Provider, run.Mode, run.Brief.Markdown)
+	brief := managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue)
 	if job.parentID != "" {
 		brief = turnText
 	}
+	initDone := job.initDone
 	go r.drive(job, brief)
+	// Wait briefly for provider.Initialize + runs.protocol("ready") so the
+	// activate receipt (and immediate store reads) already carry the real
+	// provider_thread_id for Waylode agent_bus registration, without ever
+	// failing activation if provider init takes longer than the grace window.
+	if initDone != nil {
+		timer := time.NewTimer(managedActivateInitWait)
+		select {
+		case <-initDone:
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+		job.mu.Lock()
+		if len(job.readyActivation) > 0 {
+			result = append(json.RawMessage(nil), job.readyActivation...)
+			job.activation = append(json.RawMessage(nil), result...)
+		}
+		job.mu.Unlock()
+	}
 	return result, nil
 }
 
@@ -1253,10 +1275,23 @@ func (j *managedJob) claimActivation(owner, session string, pid int) (receipt js
 //     measured on Claude Code 2.1.289, the project CLAUDE.md is absent from
 //     the session's context. The agent must read those files itself, or it
 //     works with none of the repository's rules.
-func managedTurn(provider, mode, brief string) string {
-	parts := []string{
-		"You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is one unattended turn: permission requests go to the host's approval queue, but nobody can answer a question you ask in text before the turn ends, so when you need a person's decision, stop and say what is needed.",
+//
+// managedActivateInitWait bounds how long Activate waits for provider.Initialize
+// and runs.protocol("ready") to surface provider_thread_id in the activate
+// receipt before returning the confirmed runs.started receipt.
+var managedActivateInitWait = 2 * time.Second
+
+func managedTurn(provider, mode, brief string, maxContinue int) string {
+	var opening string
+	if maxContinue > 0 {
+		opening = fmt.Sprintf(
+			"You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is an unattended multi-turn session (up to %d follow-up turns after the first): permission requests go to the host's approval queue, and the host or peer agents may deliver follow-up messages between turns. Nobody can answer a question you ask in text while a turn is running, so when you finish a step or need a person's decision, stop cleanly and state what is done or needed.",
+			maxContinue,
+		)
+	} else {
+		opening = "You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is one unattended turn: permission requests go to the host's approval queue, but nobody can answer a question you ask in text before the turn ends, so when you need a person's decision, stop and say what is needed."
 	}
+	parts := []string{opening}
 	switch provider {
 	case "claude":
 		parts = append(parts, "This session loads user settings only, so the repository's project instructions, rules, skills and MCP servers were not loaded for you. Before anything else, read the repository's AGENTS.md and CLAUDE.md, and any rules or skills directories it has, and follow them.")
@@ -1266,7 +1301,7 @@ func managedTurn(provider, mode, brief string) string {
 	if mode == "inspect" {
 		parts = append(parts, "Inspect and propose a plan; do not modify files or change the task's status.")
 	} else {
-		parts = append(parts, "Carry out the saved task within the selected permission mode. When every acceptance criterion is met and your verification passed, mark the task done with the waylode_complete_task tool (a legacy gitpulse-mcp build names it gitpulse_complete_task), using the id on the brief's Task: line and a short summary of what changed and how you verified it; if anything is unfinished or needs a person's judgement, use status review instead and say what remains. If this session has neither tool (Manvi attaches it only when waylode-mcp or gitpulse-mcp resolves, and your own MCP servers are not loaded here), end your turn by stating the task id, the status you would have set and that summary.")
+		parts = append(parts, "Carry out the saved task within the selected permission mode. When coordinating with peer agents in this repository, use the attached waylode_agent_inbox, waylode_agent_send, and waylode_inbox_read tools to check and exchange handoffs. When every acceptance criterion is met and your verification passed, mark the task done with the waylode_complete_task tool (a legacy gitpulse-mcp build names it gitpulse_complete_task), using the id on the brief's Task: line and a short summary of what changed and how you verified it; if anything is unfinished or needs a person's judgement, use status review instead and say what remains. If this session has neither tool (Manvi attaches it only when waylode-mcp or gitpulse-mcp resolves, and your own MCP servers are not loaded here), end your turn by stating the task id, the status you would have set and that summary.")
 	}
 	parts = append(parts, "Do not publish changes (push, merge, release) on the user's behalf.")
 	// Say the brief carries guidance only when this brief does. Manvi and the
@@ -1300,18 +1335,23 @@ func (r *ManagedRunner) abandon(job *managedJob, cause error) {
 // adapter therefore has to be able to describe itself *before* its first turn,
 // rather than filling the record in as the stream reveals things.
 func (r *ManagedRunner) protocol(ctx context.Context, job *managedJob, state, thread string, turn *string) error {
+	_, err := r.protocolReceipt(ctx, job, state, thread, turn)
+	return err
+}
+
+func (r *ManagedRunner) protocolReceipt(ctx context.Context, job *managedJob, state, thread string, turn *string) (json.RawMessage, error) {
 	run, _, err := r.run(ctx, job.id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	id, err := generationID()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	output, truncated := savedOutput(job)
 	input, err := marshalProtocol(job, run.Revision, id, thread, turn, state, output, truncated)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if over := len(input) - maxProtocolRequest; over > 0 {
 		// The store refuses a request over 256 KiB, and the output is counted in
@@ -1322,11 +1362,10 @@ func (r *ManagedRunner) protocol(ctx context.Context, job *managedJob, state, th
 		budget := encodedLen(output) - over
 		output, truncated = fitOutput(job.output.String(), budget)
 		if input, err = marshalProtocol(job, run.Revision, id, thread, turn, state, output, truncated); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	_, err = r.client.Workbench(ctx, "runs.protocol", input)
-	return err
+	return r.client.Workbench(ctx, "runs.protocol", input)
 }
 
 // maxProtocolRequest is the store's cap on one workbench request.
@@ -1377,6 +1416,16 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	// Runs before done closes: no follow-up is taken once this loop is gone, and
 	// one that was claimed in the same instant is answered rather than left.
 	defer job.endContinuation()
+	initSignaled := false
+	signalInit := func() {
+		if !initSignaled {
+			initSignaled = true
+			if job.initDone != nil {
+				close(job.initDone)
+			}
+		}
+	}
+	defer signalInit()
 	// Derived from the job's context, never from Background: Stop and Close
 	// cancel the job, and that must end Initialize, StartTurn, Next and the
 	// decision round-trips for any ManagedSession, not only one whose reads die
@@ -1403,10 +1452,17 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 		if err == nil {
 			job.configuration = string(encoded)
 			thread = job.provider.Effective().Thread.ID
-			err = r.protocol(ctx, job, "ready", thread, nil)
+			var readyReceipt json.RawMessage
+			readyReceipt, err = r.protocolReceipt(ctx, job, "ready", thread, nil)
 			configured = err == nil
+			if configured && len(readyReceipt) > 0 {
+				job.mu.Lock()
+				job.readyActivation = append(json.RawMessage(nil), readyReceipt...)
+				job.mu.Unlock()
+			}
 		}
 	}
+	signalInit()
 	if err == nil {
 		job.startedFirstTurn()
 		err = job.provider.StartTurn(ctx, withHarnessNote(brief, job.harnessFile))

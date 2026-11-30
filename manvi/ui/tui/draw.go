@@ -157,6 +157,12 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 	default:
 		h := o.Height(r.H - 6)
 		w := r.W * 2 / 3
+		if o.Kind == OverlaySettings {
+			// Four columns and a note strip: at two-thirds of a hundred
+			// columns the value column was the last thing on the row and the
+			// description was cut after its first few words.
+			w = r.W * 9 / 10
+		}
 		if w < 50 {
 			w = r.W - 4
 		}

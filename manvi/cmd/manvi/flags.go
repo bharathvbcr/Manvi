@@ -141,7 +141,7 @@ func setFlag(out io.Writer, reg *flags.Registry, args []string, from surface) (s
 func durableAdvice(key, raw string) string {
 	env := fmt.Sprintf("export %s=%s", flags.EnvKey(key), raw)
 	switch {
-	case isTierKey(key) || isEndpointKey(key):
+	case isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key):
 		return fmt.Sprintf("%s, or write %s: %s into %s (the user config; %s refuses it in the repository config)",
 			env, key, raw, userConfigHint(), key)
 	case key == harnessSpecKey || key == serialLookupsKey || key == execContainmentKey || isToolOfferingKey(key):
@@ -219,7 +219,12 @@ func effectiveFlagValue(reg *flags.Registry, key string) (flags.Value, error) {
 // keys; the registry load already refused such a file, and this only labels.
 func userConfigKeys() map[string]bool {
 	path, err := userConfigPath()
-	if err != nil {
+	if err != nil || path == "" {
+		return nil
+	}
+	// A user config inside the project is refused by the loader, so none of
+	// its keys are in force and none may be credited to it.
+	if refuseUserConfigInside(path, projectRoot()) != nil {
 		return nil
 	}
 	layer, err := readConfigFile(path, os.Open)

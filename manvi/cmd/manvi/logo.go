@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
 // showLogo prints the mark, or emits it as SVG.
@@ -17,6 +18,17 @@ import (
 // that terminal would show at the top of a session. A second rendering path for
 // the same mark is a second thing to keep in step.
 func showLogo(out io.Writer, args []string) error {
+	return showLogoWith(out, outputProfile(out), false, logoWidth(), args)
+}
+
+// showLogoBlocks prints the Unicode Fold M block mark as plain text (no ANSI
+// escapes), for surfaces like the TUI transcript that capture command output
+// into a non-TTY buffer and render it inside an interactive terminal.
+func showLogoBlocks(out io.Writer, width int, args []string) error {
+	return showLogoWith(out, render.NoColor, true, width, args)
+}
+
+func showLogoWith(out io.Writer, profile render.Profile, forceBlocks bool, width int, args []string) error {
 	svg := false
 	for _, a := range args {
 		switch a {
@@ -31,7 +43,6 @@ func showLogo(out io.Writer, args []string) error {
 		return err
 	}
 
-	profile := outputProfile(out)
 	th := outputTheme(profile)
 	colors := th.Logo()
 	colors.Lit = onTerminal(colors.Lit)
@@ -39,8 +50,7 @@ func showLogo(out io.Writer, args []string) error {
 	colors.Word = onTerminal(colors.Word)
 	colors.Tag = onTerminal(colors.Tag)
 
-	width := logoWidth()
-	blocks := th.LogoBlocks()
+	blocks := forceBlocks || th.LogoBlocks()
 	lines := logo.Lines(logo.Fit(width, logo.SizeFull.Height(), blocks), colors, blocks,
 		"the DevCouncil execution harness", width)
 	if len(lines) == 0 {

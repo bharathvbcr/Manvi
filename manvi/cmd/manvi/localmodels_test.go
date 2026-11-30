@@ -555,3 +555,22 @@ func TestPreferredModelOverridesEnvWhenSettlingEndpoints(t *testing.T) {
 		t.Fatalf("MatchedModel = %q", res.MatchedModel)
 	}
 }
+
+func TestLocalEmptyServerDoesNotAdviseProbingEvenWhenRepoSetsModel(t *testing.T) {
+	srv := fakeOllama(t, map[string][]string{})
+	reg := registryWith(t, map[string]string{
+		flags.LLMLocalBaseURL: srv.URL + "/v1",
+		flags.LLMLocalModel:   "qwen3.8:27b-mlx",
+	})
+	var out bytes.Buffer
+	if err := showLocal(context.Background(), &out, reg, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "serves no models") || !strings.Contains(got, "pull or load one") {
+		t.Errorf("empty server output missing 0-model guidance:\n%s", got)
+	}
+	if strings.Contains(got, "manvi probe local") || strings.Contains(got, "To run against it:") {
+		t.Errorf("empty server output should not advise probing or running:\n%s", got)
+	}
+}

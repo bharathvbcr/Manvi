@@ -258,7 +258,7 @@ func TestServeContractMatchesGoTypes(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Fatalf("%s no longer matches the Go types in manvi/serve.\n"+
 			"Regenerate: MANVI_UPDATE_CONTRACT=1 go test ./serve -run TestServeContractMatchesGoTypes, "+
-			"then refresh contracts/CHECKSUMS and re-vendor into GitPulse.", contractPath)
+			"then refresh contracts/CHECKSUMS and re-vendor into Waylode.", contractPath)
 	}
 }
 

@@ -7,11 +7,12 @@ MANVI features a dedicated, highly optimized `local` provider designed specifica
 ## Quickstart
 
 ```bash
-# 1. Discover local LLM servers running on your machine
+# 1. Discover local LLM servers running on your machine (~30ms)
 manvi local
 
-# 2. Tell MANVI to default to the local provider
-export MANVI_LLM_PROVIDER_DEFAULT=local
+# 2. Switch MANVI (CLI, scripts, and Waylode) to local models persistently
+manvi use local
+# (Or override for a single shell session: export MANVI_LLM_PROVIDER_DEFAULT=local)
 
 # 3. Inspect the resolved endpoint and model candidate
 manvi local --resolve
@@ -19,7 +20,8 @@ manvi local --resolve
 # 4. Probe the live local server with a real tool call to certify the wire contract
 manvi probe local
 
-# 5. Execute an agent turn
+# 5. Verify overall setup and execute an agent turn
+manvi doctor
 manvi run -p "remove unused imports from helper.go"
 ```
 

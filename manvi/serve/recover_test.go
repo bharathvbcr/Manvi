@@ -9,7 +9,7 @@ import (
 
 // A panic must become an answer, not a dead process.
 //
-// The host is another program — DevPrism spawns this over stdio — so a panic
+// The host is another program — Waylode spawns this over stdio — so a panic
 // costs it the session, not one command, and leaves it waiting on an id whose
 // response will never arrive.
 func TestAPanicBecomesAnInternalErrorRatherThanAnExit(t *testing.T) {

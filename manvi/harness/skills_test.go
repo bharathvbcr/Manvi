@@ -53,6 +53,68 @@ func writeSkill(t *testing.T, root, dir, content string) {
 	}
 }
 
+func TestDiscoversClaudeSkillsAndExtraUserDirsWithPrecedence(t *testing.T) {
+	root := t.TempDir()
+	// Plant a skill in .agents/skills and another (plus an overlapping name) in .claude/skills.
+	writeSkill(t, root, "shared", "---\nname: shared\ndescription: from agents\n---\nagents body")
+	claudeDir := filepath.Join(root, ClaudeSkillsDir)
+	for name, desc := range map[string]string{"shared": "from claude", "claude-only": "claude skill"} {
+		dir := filepath.Join(claudeDir, name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		body := "---\nname: " + name + "\ndescription: " + desc + "\n---\n" + desc + " body"
+		if err := os.WriteFile(filepath.Join(dir, SkillFile), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Extra user/plugin skill root.
+	userDir := t.TempDir()
+	for name, desc := range map[string]string{"claude-only": "from user", "user-plugin": "plugin skill"} {
+		dir := filepath.Join(userDir, name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		body := "---\nname: " + name + "\ndescription: " + desc + "\n---\n" + desc + " body"
+		if err := os.WriteFile(filepath.Join(dir, SkillFile), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Repo-only LoadSkills discovers both .agents/skills and .claude/skills, with .agents winning.
+	repoSet := load(t, root)
+	if len(repoSet.Skills) != 2 {
+		t.Fatalf("repo skills = %+v, want 2", repoSet.Skills)
+	}
+	if s, ok := repoSet.Find("shared"); !ok || s.Description != "from agents" {
+		t.Fatalf("shared skill = (%+v, %v), want .agents/skills precedence", s, ok)
+	}
+	if s, ok := repoSet.Find("claude-only"); !ok || s.Description != "claude skill" {
+		t.Fatalf("claude-only skill = (%+v, %v)", s, ok)
+	}
+
+	// LoadSkillsWithExtraDirs adds user/plugin skills without overriding repo skills.
+	allSet, err := LoadSkillsWithExtraDirs(context.Background(), root, rootRead(root), []string{userDir})
+	if err != nil {
+		t.Fatalf("LoadSkillsWithExtraDirs: %v", err)
+	}
+	if len(allSet.Skills) != 3 {
+		t.Fatalf("all skills = %+v, want 3", allSet.Skills)
+	}
+	if s, ok := allSet.Find("claude-only"); !ok || s.Description != "claude skill" {
+		t.Fatalf("repo .claude/skills must outrank extra dir: %+v", s)
+	}
+	if s, ok := allSet.Find("user-plugin"); !ok || s.Description != "plugin skill" {
+		t.Fatalf("user-plugin skill missing: %+v", s)
+	}
+	// LookupSkillWithExtraDirs resolves the user/plugin skill cleanly.
+	lookup, err := LookupSkillWithExtraDirs(context.Background(), root, rootRead(root), []string{userDir}, "user-plugin", nil)
+	if err != nil || lookup.Outcome != SkillFound || lookup.Skill.Body != "plugin skill body" {
+		t.Fatalf("LookupSkillWithExtraDirs = (%+v, %v)", lookup, err)
+	}
+}
+
 func load(t *testing.T, root string) SkillSet {
 	t.Helper()
 	set, err := LoadSkills(context.Background(), root, rootRead(root))

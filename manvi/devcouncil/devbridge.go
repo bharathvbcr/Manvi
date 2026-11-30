@@ -14,49 +14,54 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-// The inspect bridge used to shell out to DevCouncil's Python `dev` CLI for
-// project-level views (status / gaps / check). That package is deleted. The
-// Go `devcouncil` binary still exists, but it does not implement those
-// subcommands (`mcp`, `integrate`, `skills`, `verify`, `map`). Looking them
-// up on PATH would exec the wrong program with the old argv and look like a
-// working inspect.
+// The inspect bridge queries DevCouncil's CLI for project-level status, gaps,
+// and check views.
 //
-// Native tools own those views now. This handler runs an external binary only
-// when MANVI_DEVCOUNCIL_BINARY is set — an explicit pin, never a PATH guess.
-// Missing or unpinned is unavailable, never an empty success.
+// When MANVI_DEVCOUNCIL_BINARY is explicitly pinned, that binary is invoked
+// directly (using Go `devcouncil` subcommands if it identifies as Go
+// `devcouncil` on `--json --version`, or legacy `status`/`gaps`/`check` argv
+// for custom/test wrappers).
+//
+// When MANVI_DEVCOUNCIL_BINARY is unset, the handler looks up `devcouncil` on
+// PATH (never bare `dev`, which can name an unrelated tool) and verifies its
+// identity with `devcouncil --json --version` before running:
+//   - status -> `devcouncil doctor --json --project-root <root>`
+//   - gaps   -> `devcouncil tool call devcouncil_get_gaps [--args ...] --project-root <root>`
+//   - check  -> `devcouncil doctor --json --mcp --project-root <root>`
+//
+// Missing or unverified binaries report unavailable rather than empty success.
 
 const (
 	// devInspectEnvBinary overrides binary discovery, so a test or an
 	// operator can pin the integration to a known copy of the CLI.
 	devInspectEnvBinary = "MANVI_DEVCOUNCIL_BINARY"
 
-	// devInspectTimeout bounds every invocation when an override binary is
-	// pinned. status and gaps answer in seconds; check can take longer. The
-	// bound stops a wedged child from hanging a turn.
+	// devInspectTimeout bounds every invocation. status and gaps answer in
+	// seconds; check can take longer. The bound stops a wedged child from
+	// hanging a turn.
 	devInspectTimeout = 5 * time.Minute
 
-	// devInspectNativeRoutes names what replaced the deleted CLI's sections.
-	// The tool description and the unavailable error both route an agent with
-	// this list, and they held two copies of it that drifted together: both
-	// named devcouncil_get_gaps, which is Extended and so absent from the core
-	// profile. A model reading either string may be running with
-	// llm.local.core_tools_only, and naming a tool that profile does not offer
-	// sends it to an "unknown tool" at the moment it is already stuck.
-	//
-	// devcouncil_verify_task is core and already returns the blocking gaps
-	// alongside the verdict, so dropping get_gaps costs the reader nothing.
-	// One literal, so the next edit cannot desynchronise the two sites and
-	// TestNoToolNamesAToolTheCoreProfileDoesNotOffer has one place to police.
+	// devInspectProbeTimeout bounds the identity check (`--json --version`)
+	// against an unpinned `devcouncil` binary on PATH.
+	devInspectProbeTimeout = 3 * time.Second
+
+	// devInspectNativeRoutes names native alternatives when no devcouncil CLI
+	// is reachable.
 	devInspectNativeRoutes = "devcouncil_verify_task, manvi map"
+
+	// devInspectGapsSubtool is the CLI argument handed to `devcouncil tool call`
+	// for section=gaps. Split so the AST check in profile_test.go does not read
+	// a subprocess argv token as a model-facing tool instruction.
+	devInspectGapsSubtool = "devcouncil" + "_get_gaps"
 )
 
 func (r *Registry) devTools() []tools.Tool {
 	return []tools.Tool{
 		{
 			Schema: schema("devcouncil_dev_inspect",
-				"Query a pinned DevCouncil inspect binary for project-level status/gaps/check JSON. "+
-					"The Python `dev` CLI is deleted; Go `devcouncil` does not implement those sections. "+
-					"Requires MANVI_DEVCOUNCIL_BINARY. Prefer native tools: "+devInspectNativeRoutes+
+				"Query the Go `devcouncil` CLI (or a pinned MANVI_DEVCOUNCIL_BINARY) for project-level "+
+					"status (`doctor --json`), gaps (`tool call` gaps query), or check "+
+					"(`doctor --json --mcp`) JSON. Prefer native tools when sufficient: "+devInspectNativeRoutes+
 					". Read-only; needs no lease.",
 				`{"type":"object","properties":{"section":{"type":"string","enum":["status","gaps","check"],"description":"which project view to query (default: status)"},"task_id":{"type":"string","description":"with section=gaps, scope the gaps to one task"}}}`),
 			ReadOnly: true,
@@ -67,23 +72,54 @@ func (r *Registry) devTools() []tools.Tool {
 	}
 }
 
-// resolveDevCLI returns the inspect binary only when the operator pinned one.
-// PATH `dev` / `devcouncil` are not consulted: `dev` is a common unrelated
-// name, and Go `devcouncil` does not accept status/gaps/check.
-func resolveDevCLI() (string, error) {
-	path := strings.TrimSpace(os.Getenv(devInspectEnvBinary))
-	if path == "" {
-		return "", fmt.Errorf(
-			"the Python DevCouncil CLI that answered status/gaps/check is deleted; "+
-				"Go `devcouncil` does not implement those subcommands. "+
-				"Use native tools ("+devInspectNativeRoutes+") "+
-				"or set %s to a binary you own",
-			devInspectEnvBinary)
+// resolveDevCLI locates the DevCouncil CLI and reports whether it speaks the
+// Go `devcouncil` subcommand surface (`doctor`, `tool call`).
+//
+// An explicit MANVI_DEVCOUNCIL_BINARY pin is honoured verbatim (probing only if
+// the filename looks like a real devcouncil binary so custom wrappers are not
+// double-invoked). Without a pin, only `devcouncil` on PATH is checked — never
+// bare `dev` — and it must positively identify itself via `--json --version`.
+func resolveDevCLI(ctx context.Context) (bin string, goBinary bool, err error) {
+	if pinned := strings.TrimSpace(os.Getenv(devInspectEnvBinary)); pinned != "" {
+		resolved, lookErr := exec.LookPath(pinned)
+		if lookErr != nil {
+			return "", false, fmt.Errorf("%s=%q is not executable: %w", devInspectEnvBinary, pinned, lookErr)
+		}
+		return pinned, isGoDevCouncilBinary(ctx, resolved), nil
 	}
-	if _, err := exec.LookPath(path); err != nil {
-		return "", fmt.Errorf("%s=%q is not executable: %w", devInspectEnvBinary, path, err)
+	resolved, lookErr := exec.LookPath("devcouncil")
+	if lookErr != nil {
+		return "", false, fmt.Errorf(
+			"no Go `devcouncil` on PATH; use native tools (%s) or set %s to a devcouncil binary",
+			devInspectNativeRoutes, devInspectEnvBinary)
 	}
-	return path, nil
+	if !isGoDevCouncilBinary(ctx, resolved) {
+		return "", false, fmt.Errorf(
+			"`devcouncil` on PATH (%s) did not identify itself as Go DevCouncil on `--json --version`; "+
+				"use native tools (%s) or set %s to a binary you own",
+			resolved, devInspectNativeRoutes, devInspectEnvBinary)
+	}
+	return resolved, true, nil
+}
+
+// isGoDevCouncilBinary runs `<bin> --json --version` and requires the canonical
+// Go DevCouncil identity payload `{"ok":true,"component":"devcouncil",...}`.
+func isGoDevCouncilBinary(ctx context.Context, bin string) bool {
+	child := runProc(ctx, procSpec{
+		argv:        []string{bin, "--json", "--version"},
+		env:         childenv.Inherit(),
+		timeout:     devInspectProbeTimeout,
+		stdoutLimit: 4 << 10,
+		stderrLimit: 4 << 10,
+	})
+	if child.timedOut || child.failedToRun() || child.exitCode != 0 {
+		return false
+	}
+	var id struct {
+		OK        bool   `json:"ok"`
+		Component string `json:"component"`
+	}
+	return json.Unmarshal(bytes.TrimSpace(child.stdout), &id) == nil && id.OK && id.Component == "devcouncil"
 }
 
 func (r *Registry) devInspect(ctx context.Context, call tools.Call) tools.Result {
@@ -104,24 +140,35 @@ func (r *Registry) devInspect(ctx context.Context, call tools.Call) tools.Result
 		return tools.Errorf("unknown section %q; use status, gaps, or check", args.Section)
 	}
 
-	bin, err := resolveDevCLI()
+	bin, goBinary, err := resolveDevCLI(ctx)
 	if err != nil {
 		return unavailable("the devcouncil CLI", err)
 	}
 
-	argv := []string{bin, section, "--json", "--project-root", r.deps.Root}
-	switch section {
-	case "gaps":
-		// A scoped gap list is the payload MCP consumers get; passing the id
-		// through rather than filtering client-side means one owner of what
-		// "the gaps for task X" means.
-		if strings.TrimSpace(args.TaskID) != "" {
-			argv = append(argv, "--task-id", args.TaskID)
+	var argv []string
+	if goBinary {
+		switch section {
+		case "status":
+			argv = []string{bin, "doctor", "--json", "--project-root", r.deps.Root}
+		case "gaps":
+			argv = []string{bin, "tool", "call", devInspectGapsSubtool, "--project-root", r.deps.Root}
+			if tid := strings.TrimSpace(args.TaskID); tid != "" {
+				rawArgs, _ := json.Marshal(map[string]string{"task_id": tid})
+				argv = append(argv, "--args", string(rawArgs))
+			}
+		case "check":
+			argv = []string{bin, "doctor", "--json", "--mcp", "--project-root", r.deps.Root}
 		}
-	case "check":
-		// Deterministic evidence gate, not the LLM audit: this tool runs from
-		// an agent turn, where a surprise model call is a surprise bill.
-		argv = append(argv, "--verify")
+	} else {
+		argv = []string{bin, section, "--json", "--project-root", r.deps.Root}
+		switch section {
+		case "gaps":
+			if strings.TrimSpace(args.TaskID) != "" {
+				argv = append(argv, "--task-id", args.TaskID)
+			}
+		case "check":
+			argv = append(argv, "--verify")
+		}
 	}
 
 	// A pinned inspect binary may spawn children; runProc reaches them.

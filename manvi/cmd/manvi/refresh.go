@@ -154,9 +154,11 @@ func describeIndex(report *devmap.BuildReport) string {
 	var line string
 	switch {
 	case report.Unchanged():
-		line = "index already current, nothing to rebuild"
+		// Not "nothing to rebuild": both callers rewrite the artifacts from
+		// the index next, so the line was false about the half that did run.
+		line = "index already current"
 		if files, ok := report.Stat("files"); ok {
-			line = fmt.Sprintf("index already current at %d files, nothing to rebuild", files)
+			line = fmt.Sprintf("index already current at %d files", files)
 		}
 	default:
 		line = fmt.Sprintf("indexed %s files, %s symbols, %s edges",
@@ -212,7 +214,7 @@ func (h *harnessHost) refreshIndexInBackground(ctx context.Context) {
 	// does not write and a failed manifest does not replace.
 	status, availErr := client.Available(ctx)
 	plan := planIndexRefresh(status, availErr, artifactDivergence(graphArtifactPath(), status))
-	sink.Emit(ui.Event{Kind: plan.Kind, At: time.Now().UTC(), Text: plan.Text, Degraded: plan.Degraded})
+	sink.Emit(ui.Event{Kind: plan.Kind, At: time.Now().UTC(), Text: plan.Text, Detail: plan.Detail, Degraded: plan.Degraded})
 	if !plan.Build {
 		return
 	}
@@ -234,6 +236,19 @@ func (h *harnessHost) refreshIndexInBackground(ctx context.Context) {
 			Degraded: degraded})
 		return
 	}
+	ev := refreshedEvent(report)
+	ev.At = time.Now().UTC()
+	sink.Emit(ev)
+}
+
+// refreshedEvent is what the transcript is told once a background refresh has
+// landed.
+//
+// The headline says the graph was rewritten because refreshIndex always
+// rewrites it. Without that, the line that answered "rebuilding the code graph
+// in the background" was "index already current", which read as the rebuild
+// having been skipped — the opposite of what happened.
+func refreshedEvent(report *devmap.BuildReport) ui.Event {
 	// A build that refused files is emitted as a notice rather than a report,
 	// on the same rule indexPlan uses below: a report is for an index that
 	// needs nothing, a notice for one that is less than it appears.
@@ -241,14 +256,14 @@ func (h *harnessHost) refreshIndexInBackground(ctx context.Context) {
 	if !report.Clean() {
 		kind = ui.KindNotice
 	}
-	sink.Emit(ui.Event{Kind: kind, At: time.Now().UTC(),
-		Text:     describeIndex(report),
+	// Sessions load the code graph when they open. This one opened first,
+	// which is how it got this report, and it is holding whatever the graph
+	// said then — so the advice is part of the headline, not a detail that
+	// opens folded.
+	return ui.Event{Kind: kind,
+		Text:     describeIndex(report) + "; code graph rewritten — open a new session to navigate and gate against it",
 		Degraded: report.Degraded(),
-		// Sessions load the code graph when they open. This one opened first,
-		// which is how it got this report, and it is holding whatever the graph
-		// said then.
-		Detail: "open a new session to navigate and gate against the rebuilt graph",
-	})
+	}
 }
 
 // indexPlan is what the background refresh decided about the index it found,
@@ -260,6 +275,10 @@ type indexPlan struct {
 	// notice when something about it is less than it appears.
 	Kind ui.Kind
 	Text string
+	// Detail is the evidence behind Text, drawn under it a step quieter, one
+	// paragraph per line. The headline is what an operator reads; the detail
+	// is there for the one who asks why.
+	Detail string
 	// Degraded names what will answer wrongly until the rebuild lands.
 	Degraded []string
 }
@@ -303,8 +322,8 @@ func planIndexRefresh(status *devmap.Status, err error, diverged []string) index
 		// operator away from the half that was wrong.
 		return indexPlan{
 			Build: true, Kind: ui.KindNotice,
-			Text: "the code graph the scope rung reads did not come from the current index; " +
-				"rebuilding it in the background: " + strings.Join(diverged, "; "),
+			Text:   "the code graph the scope rung reads is behind the current index; rewriting it in the background",
+			Detail: strings.Join(diverged, "\n"),
 			Degraded: []string{
 				"until it lands, the scope rung decides neighbour writes from an older graph " +
 					"while the navigation tools answer from the current index"},

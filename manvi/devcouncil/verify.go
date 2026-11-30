@@ -16,9 +16,12 @@ import (
 
 // Gap is one verification finding.
 //
-// The shape mirrors DevCouncil's typed next-actions contract on purpose: an
-// agent that already routes on `category` keeps working against this surface
-// without learning a second vocabulary.
+// The shape mirrors DevCouncil's typed next-actions contract (`category` and
+// `gap_type`) on purpose so agents keep one vocabulary across both surfaces.
+// Unlike DevCouncil's `devcouncil/verify.Gap` (which mirrors the Python MCP
+// golden payload with nullable pointer fields), Manvi's native `Gap`,
+// `NextAction`, and `Report` keep a compact wire shape pinned by
+// `contracts/serve.ops.schema.json` and `manvi/devcouncil/verify_test.go`.
 type Gap struct {
 	ID       string `json:"id"`
 	Type     string `json:"gap_type"`

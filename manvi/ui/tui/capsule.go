@@ -54,10 +54,28 @@ func isWorkEntry(k ui.Kind) bool {
 }
 
 // workEntry reports whether an entry may be gathered into a work capsule: a
-// work kind, and not an operator-typed command, whose output the operator
-// asked for and must not find summarised away.
+// work kind, and neither an operator-typed command nor a slash command's
+// call or result, whose output the operator asked for and must not find
+// summarised away.
 func workEntry(e *Entry) bool {
-	return isWorkEntry(e.Event.Kind) && !e.operator
+	return e != nil && isWorkEntry(e.Event.Kind) && !e.operator && !isSlashCommand(e)
+}
+
+// isSlashCommand reports whether e is an operator-invoked slash command
+// (KindToolStart or its paired/named KindToolResult with a "/" tool prefix).
+// Slash-command output is a direct answer to the operator, never intermediate
+// model work, so it opens unfolded and is excluded from collapsed work capsules.
+func isSlashCommand(e *Entry) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Event.Kind {
+	case ui.KindToolStart:
+		return strings.HasPrefix(e.Event.Tool, "/")
+	case ui.KindToolResult:
+		return strings.HasPrefix(e.Event.Tool, "/") || (e.call != nil && strings.HasPrefix(e.call.Event.Tool, "/"))
+	}
+	return false
 }
 
 // buildWorkCapsule inspects entries[start:end] and computes its summary stats

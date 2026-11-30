@@ -83,13 +83,7 @@ func (a *App) settingSpec(key string) (SettingSpec, bool) {
 	return SettingSpec{}, false
 }
 
-// takesArgs reports whether choosing this command from a menu should stop and
-// let the operator type its arguments.
-//
-// Both menus used to run the chosen command with no arguments at all. The
-// palette displayed the usage — "[--all]", "list|acquire|release",
-// "PATH --reason TEXT" — in the same row it then discarded, so every option
-// every command has was unreachable from the menus that advertised them.
+// takesArgs reports whether this command declares any arguments.
 func (a *App) takesArgs(name string) bool {
 	spec, ok := a.commandSpec(name)
 	return ok && spec.Args != ""
@@ -242,44 +236,52 @@ func (a *App) knownCommand(name string) bool {
 	// The aliases. They are not listed in either menu — one spelling per
 	// command is enough to find it by — but they still resolve.
 	switch name {
-	case "exit", "cls":
+	case "exit", "cls", "compact":
 		return true
 	}
 	return false
 }
 
 func (a *App) runCommand(name, args string) []Effect {
-	v := a.Current()
-	if v == nil {
-		return nil
-	}
 	if a.Host != nil && !a.knownCommand(name) {
 		a.setNotice("no command /"+name+" — ctrl+p to list", StatusWarn)
 		return nil
 	}
+	// Global UI commands work even when no session is open (e.g. on the empty
+	// screen or during launch splash).
 	switch name {
 	case "quit", "exit":
-		return a.requestQuit()
+		return a.quitCommand()
 	case "help":
 		a.overlay = HelpOverlay()
 		return nil
-	case "clear", "cls":
-		if v != nil {
-			v.Scroll = NewScrollback()
-		}
-		return nil
 	case "sessions":
-		// The picker and its selection handler were both written; nothing ever
-		// opened it. acceptOverlay has switched a.active on OverlaySessions
-		// since the overlay was added, so this line is the whole of the missing
-		// feature.
+		if len(a.views) == 0 {
+			a.setNotice("no open sessions — ctrl+n to open one", StatusInfo)
+			return nil
+		}
 		a.overlay = SessionsOverlay(a.views, a.active)
 		return nil
 	case "theme":
 		a.overlay = ThemeOverlay(a.Theme.Name)
 		return nil
+	case "settings":
+		return a.openSettings()
+	}
+
+	v := a.Current()
+	if v == nil {
+		a.setNotice("/"+name+" requires an open session — ctrl+n to open one", StatusWarn)
+		return nil
+	}
+	switch name {
+	case "clear", "cls":
+		stack := v.Scroll.StackWork
+		v.Scroll = NewScrollback()
+		v.Scroll.StackWork = stack
+		return nil
 	case "inspector":
-		if v != nil && v.Inspector != nil {
+		if v.Inspector != nil {
 			v.Inspector.Toggle()
 			if v.Inspector.Open {
 				a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
@@ -303,8 +305,6 @@ func (a *App) runCommand(name, args string) []Effect {
 			a.setNotice("nothing in this transcript to copy yet", StatusWarn)
 		}
 		return nil
-	case "settings":
-		return a.openSettings()
 	}
 
 	// Everything above this line is answered by the UI and stays available

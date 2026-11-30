@@ -109,6 +109,10 @@ type ManagedContinueParams struct {
 	// Message is the follow-up: nonblank, at most
 	// codingagent.MaxContinueMessageBytes. Absent makes the call a status read.
 	Message *string `json:"message,omitempty"`
+	// QueueIfBusy, when true, queues the follow-up while a turn is in flight
+	// instead of refusing with E_TURN_IN_FLIGHT, and delivers it automatically
+	// as soon as the in-flight turn completes.
+	QueueIfBusy bool `json:"queue_if_busy,omitempty"`
 }
 
 // ManagedContinueResult is work.runs.managed.continue's answer.
@@ -116,6 +120,8 @@ type ManagedContinueResult struct {
 	// State is one of:
 	//   delivered   the message was written to the provider; this does not say
 	//               the new turn has begun, which the state read shows
+	//   queued      accepted while a turn is in flight (queue_if_busy: true);
+	//               will be delivered automatically as soon as the turn completes
 	//   parked      between turns, ready for a message
 	//   running     a turn is in flight; also reported before the first turn
 	//               begins (turn 0) and while a finished turn is being settled,
@@ -169,6 +175,9 @@ type continuation struct {
 	// receipts is the answer to every request id the run has accepted and not
 	// rolled back. At most max entries: each holds a turn.
 	receipts map[string]*continueReceipt
+	// queued holds follow-ups admitted with queue_if_busy=true while a turn is
+	// in flight, delivered FIFO as soon as the current turn completes.
+	queued []*continueRequest
 	// requests carries the one request the parked drive loop is handed. Its
 	// capacity is one because a claim leaves parked false until the loop is done.
 	requests chan *continueRequest
@@ -184,6 +193,7 @@ func newContinuation(max int) *continuation {
 type continueReceipt struct {
 	digest string
 	turn   int
+	queued bool
 	done   chan struct{}
 	err    *Error
 }
@@ -238,6 +248,11 @@ func (j *managedJob) endContinuation() {
 		req.receipt.finish(runEnded("the managed run ended before the follow-up was sent; nothing was sent"))
 	default:
 	}
+	for _, req := range c.queued {
+		req.receipt.queued = false
+		req.receipt.finish(runEnded("the managed run ended before the queued follow-up was sent; nothing was sent"))
+	}
+	c.queued = nil
 }
 
 // Continue is work.runs.managed.continue. With a message it delivers one
@@ -274,7 +289,7 @@ func (r *ManagedRunner) Continue(ctx context.Context, raw json.RawMessage) (Mana
 		return ManagedContinueResult{}, badRequest("a follow-up is one nonblank message of at most %d bytes", codingagent.MaxContinueMessageBytes)
 	}
 	digest := sha256.Sum256([]byte(message))
-	return r.claimContinuation(ctx, job, in.RequestID, message, hex.EncodeToString(digest[:]))
+	return r.claimContinuation(ctx, job, in.RequestID, message, hex.EncodeToString(digest[:]), in.QueueIfBusy)
 }
 
 func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
@@ -304,10 +319,11 @@ func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
 	return res, nil
 }
 
-// claimContinuation admits one request and hands it to the parked drive loop.
+// claimContinuation admits one request and hands it to the parked drive loop,
+// or queues it when queueIfBusy is true and a turn is in flight.
 // Everything that can refuse a follow-up without sending anything is decided
 // here, under the job's lock, in one step with taking the slot.
-func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, requestID, message, digest string) (ManagedContinueResult, error) {
+func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, requestID, message, digest string, queueIfBusy bool) (ManagedContinueResult, error) {
 	job.mu.Lock()
 	c := job.cont
 	if c == nil {
@@ -315,9 +331,19 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 		return ManagedContinueResult{}, continueUnsupported("this run was prepared without max_continuations")
 	}
 	if rc := c.receipts[requestID]; rc != nil {
+		isQueued := rc.queued
+		turn := rc.turn
+		maxTurns := 1 + c.max
 		job.mu.Unlock()
 		if rc.digest != digest {
 			return ManagedContinueResult{}, badRequest("request_id %q already carried a different follow-up", requestID)
+		}
+		if isQueued {
+			select {
+			case <-rc.done:
+			default:
+				return ManagedContinueResult{State: "queued", RequestID: requestID, Turn: turn, MaxTurns: maxTurns}, nil
+			}
 		}
 		return job.awaitReceipt(ctx, requestID, rc)
 	}
@@ -327,24 +353,37 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 	default:
 	}
 	now := time.Now()
+	effectiveTurns := c.turns
+	if effectiveTurns < 1 {
+		effectiveTurns = 1
+	}
 	var refusal *Error
 	switch {
 	case c.unresolved:
 		refusal = &Error{Code: ErrContinueUnresolved, Message: "an earlier follow-up's delivery is unresolved, so no further follow-up is sent"}
 	case c.ended:
 		refusal = runEnded("the managed run no longer takes follow-ups")
-	case c.turns >= 1+c.max:
-		// Before the in-flight check: a run on its last turn never parks again, so
-		// waiting for it would be waiting for the end of the run.
+	case effectiveTurns+len(c.queued) >= 1+c.max:
+		// Before the in-flight check: a run on its last turn (or whose queued
+		// follow-ups already fill every remaining slot) has no turn left.
 		refusal = &Error{Code: ErrContinueLimit, Message: fmt.Sprintf("the run took all %d turns it was prepared for and ends when the last one completes", 1+c.max)}
-	case !c.parked:
+	case !c.parked && !queueIfBusy:
 		refusal = &Error{Code: ErrTurnInFlight, Message: "a turn is still in flight; read the run's state and send the follow-up when it is parked", Retryable: true}
-	case !c.last.IsZero() && now.Sub(c.last) < continueMinInterval:
+	case c.parked && !c.last.IsZero() && now.Sub(c.last) < continueMinInterval:
 		refusal = &Error{Code: ErrContinueRate, Message: fmt.Sprintf("follow-ups of one run are at least %s apart", continueMinInterval), Retryable: true}
 	}
 	if refusal != nil {
 		job.mu.Unlock()
 		return ManagedContinueResult{}, refusal
+	}
+	if !c.parked {
+		plannedTurn := effectiveTurns + len(c.queued) + 1
+		rc := &continueReceipt{digest: digest, turn: plannedTurn, queued: true, done: make(chan struct{})}
+		c.receipts[requestID] = rc
+		c.queued = append(c.queued, &continueRequest{id: requestID, message: message, receipt: rc})
+		maxTurns := 1 + c.max
+		job.mu.Unlock()
+		return ManagedContinueResult{State: "queued", RequestID: requestID, Turn: plannedTurn, MaxTurns: maxTurns}, nil
 	}
 	rc := &continueReceipt{digest: digest, turn: c.turns + 1, done: make(chan struct{})}
 	prevLast := c.last
@@ -420,39 +459,52 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 	}
 	idle := time.NewTimer(managedIdleBudget)
 	defer idle.Stop()
-	job.mu.Lock()
-	c.parked, c.idleUntil = true, time.Now().Add(managedIdleBudget)
-	job.mu.Unlock()
 	// Nothing reads the provider while the run waits for a message, so its exit is
 	// seen here and nowhere else. A nil channel (a session with no process of its
 	// own) never fires.
 	exited := job.provider.Done()
 	for {
 		var req *continueRequest
-		select {
-		case req = <-c.requests:
-		case <-idle.C:
-		case <-exited:
-			if job.ctx.Err() == nil {
-				return false, false, r.providerExitedWhileParked(job, c)
-			}
-		case <-job.ctx.Done():
+		job.mu.Lock()
+		if len(c.queued) > 0 && !c.unresolved && !c.ended && c.turns < 1+c.max {
+			req = c.queued[0]
+			c.queued = c.queued[1:]
+			c.turns++
+			req.receipt.turn = c.turns
+			req.receipt.queued = false
+			req.prevLast = c.last
+			c.last = time.Now()
+			c.parked = false
+		} else {
+			c.parked, c.idleUntil = true, time.Now().Add(managedIdleBudget)
 		}
+		job.mu.Unlock()
 		if req == nil {
-			job.mu.Lock()
-			if c.parked {
-				c.parked, c.ended = false, true
-				job.mu.Unlock()
-				return false, false, nil
-			}
-			// A claim landed beside the deadline; it was queued under this lock.
 			select {
 			case req = <-c.requests:
-			default:
+			case <-idle.C:
+			case <-exited:
+				if job.ctx.Err() == nil {
+					return false, false, r.providerExitedWhileParked(job, c)
+				}
+			case <-job.ctx.Done():
 			}
-			job.mu.Unlock()
 			if req == nil {
-				return false, false, nil
+				job.mu.Lock()
+				if c.parked {
+					c.parked, c.ended = false, true
+					job.mu.Unlock()
+					return false, false, nil
+				}
+				// A claim landed beside the deadline; it was queued under this lock.
+				select {
+				case req = <-c.requests:
+				default:
+				}
+				job.mu.Unlock()
+				if req == nil {
+					return false, false, nil
+				}
 			}
 		}
 		outcome, deliverErr := r.deliver(job, c, req, thread, turn)
@@ -482,6 +534,11 @@ func (r *ManagedRunner) providerExitedWhileParked(job *managedJob, c *continuati
 		req.receipt.finish(runEnded("the provider process exited before the follow-up was sent; nothing was sent"))
 	default:
 	}
+	for _, req := range c.queued {
+		req.receipt.queued = false
+		req.receipt.finish(runEnded("the provider process exited before the queued follow-up was sent; nothing was sent"))
+	}
+	c.queued = nil
 	job.mu.Unlock()
 	return errors.New("the provider process exited while the run was parked between turns")
 }

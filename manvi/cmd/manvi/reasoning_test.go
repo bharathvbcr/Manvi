@@ -38,6 +38,7 @@ func doctorText(t *testing.T, set map[string]string) string {
 // than as written.
 func TestDoctorReportsReasoningAsRequestedNotAsPermitted(t *testing.T) {
 	on := doctorText(t, map[string]string{
+		flags.LLMDefaultProvider:        "local",
 		flags.LLMLocalSupportsReasoning: "true",
 		flags.LLMEffort:                 "low",
 	})
@@ -46,7 +47,10 @@ func TestDoctorReportsReasoningAsRequestedNotAsPermitted(t *testing.T) {
 	}
 
 	// The trap: permitted, never asked for.
-	half := doctorText(t, map[string]string{flags.LLMLocalSupportsReasoning: "true"})
+	half := doctorText(t, map[string]string{
+		flags.LLMDefaultProvider:        "local",
+		flags.LLMLocalSupportsReasoning: "true",
+	})
 	if !strings.Contains(half, "not requested") {
 		t.Errorf("doctor reported a no-op reasoning setting as if it were working:\n%s", half)
 	}
@@ -54,7 +58,10 @@ func TestDoctorReportsReasoningAsRequestedNotAsPermitted(t *testing.T) {
 		t.Errorf("doctor did not name the setting that would fix it:\n%s", half)
 	}
 
-	off := doctorText(t, map[string]string{flags.LLMLocalSupportsReasoning: "false"})
+	off := doctorText(t, map[string]string{
+		flags.LLMDefaultProvider:        "local",
+		flags.LLMLocalSupportsReasoning: "false",
+	})
 	if !strings.Contains(off, "reasoning off") {
 		t.Errorf("doctor did not report reasoning as off:\n%s", off)
 	}

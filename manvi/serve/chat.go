@@ -433,7 +433,7 @@ type PrepareResult struct {
 // This stays documentation, not a behaviour, because teaching the op the
 // provider would add a field to PrepareParams, and that is a change to the
 // published serve contract (contracts/serve.ops.schema.json, vendored into
-// GitPulse) that the owner has to take on its own terms.
+// Waylode) that the owner has to take on its own terms.
 func (s *Server) prepare(raw json.RawMessage) (any, *Error) {
 	var p PrepareParams
 	if err := json.Unmarshal(raw, &p); err != nil {

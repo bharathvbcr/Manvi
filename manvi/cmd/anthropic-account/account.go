@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/anthropicaccount"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
@@ -95,6 +96,44 @@ func anthropicEnvNames() (envNames, error) {
 	}
 	names.strip[baseURLEnv] = true
 	return names, nil
+}
+
+// nonAnthropicProviderEnvAllowlist names the non-Anthropic provider credential
+// environment variables that `anthropic-account exec` preserves for CMD.
+// childenv.Inherit() strips every provider credential so /usr/bin/security
+// never sees them; execBaseEnv restores only these non-Anthropic keys so
+// `manvi providers` and multi-provider sessions launched through the `manvi()`
+// shell wrapper keep working while Anthropic credentials remain exclusively
+// controlled by this launcher.
+var nonAnthropicProviderEnvAllowlist = []string{
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+	"XAI_API_KEY",
+	"GROK_API_KEY",
+	"LOCAL_API_KEY",
+	"OPENAI_API_KEY",
+}
+
+// execBaseEnv returns base with any set non-Anthropic provider credentials from
+// lookup appended (deduplicating against names already in base).
+func execBaseEnv(base []string, lookup func(string) (string, bool)) []string {
+	env := make([]string, 0, len(base)+len(nonAnthropicProviderEnvAllowlist))
+	seen := make(map[string]bool, len(base))
+	for _, kv := range base {
+		name, _, _ := strings.Cut(kv, "=")
+		seen[childenv.Key(name)] = true
+		env = append(env, kv)
+	}
+	for _, k := range nonAnthropicProviderEnvAllowlist {
+		if seen[childenv.Key(k)] {
+			continue
+		}
+		if val, ok := lookup(k); ok {
+			seen[childenv.Key(k)] = true
+			env = append(env, k+"="+val)
+		}
+	}
+	return env
 }
 
 // childEnv is base with every inherited Anthropic credential, and the inherited

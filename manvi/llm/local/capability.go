@@ -29,6 +29,7 @@
 package local
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -236,6 +237,9 @@ type ErrUndiscoverable struct {
 }
 
 func (e *ErrUndiscoverable) Error() string {
+	if errors.Is(e.Err, ErrNoModelsListed) {
+		return fmt.Sprintf("local: %s is running, but listed 0 models — pull or load a model, then retry", e.BaseURL)
+	}
 	return fmt.Sprintf("local: cannot reach %s to discover which models it serves: %v — "+
 		"this is not a negative result, the check did not run. Start the server, correct "+
 		"llm.local.base_url, or set llm.local.assume_model_served to take the configured "+

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
 const (
@@ -60,6 +61,7 @@ type WarmDevmapPool struct {
 	pendingClose []*PooledDevmap
 	evictErrs    []error
 	evictDropped int
+	subsystems   subsystemCache
 }
 
 // PooledDevmap is the handle ForRoot returns: a client for one root whose every
@@ -401,6 +403,15 @@ func (p *WarmDevmapPool) Close() error {
 	return joined
 }
 
+// SubsystemsForRoot returns the cached subsystem map (code_graph.json) for
+// root when present, or an untyped nil when the repository has none.
+func (p *WarmDevmapPool) SubsystemsForRoot(root string) policy.SubsystemMap {
+	if p == nil {
+		return nil
+	}
+	return p.subsystems.load(root)
+}
+
 // DevmapClient is the narrow code-intelligence service a host module needs.
 // A host can supply the stock subprocess client or its own in-process adapter.
 type DevmapClient interface {
@@ -473,6 +484,14 @@ type devmapQueryParams struct {
 	Budget        int                 `json:"budget,omitempty"`
 	MinConfidence float64             `json:"min_confidence,omitempty"`
 	MinRung       string              `json:"min_rung,omitempty"`
+	Since         string              `json:"since,omitempty"`
+	At            string              `json:"at,omitempty"`
+	File          string              `json:"file,omitempty"`
+	Content       string              `json:"content,omitempty"`
+	Route         string              `json:"route,omitempty"`
+	Filter        string              `json:"filter,omitempty"`
+	Exact         bool                `json:"exact,omitempty"`
+	Limit         int                 `json:"limit,omitempty"`
 }
 
 func (m DevmapModule) query(ctx context.Context, raw json.RawMessage) (any, *Error) {
@@ -483,6 +502,27 @@ func (m DevmapModule) query(ctx context.Context, raw json.RawMessage) (any, *Err
 	client, root, e := m.client(ctx, "devmap query", p.Root)
 	if e != nil {
 		return nil, e
+	}
+	if isExtendedDevmapKind(p.Kind) {
+		extQuery, err := buildExtendedDevmapQuery(p)
+		if err != nil {
+			return nil, badRequest("devmap.query params: %v", err)
+		}
+		extClient, ok := client.(DevmapExtendedClient)
+		if !ok {
+			return nil, dependencyError("devmap query", fmt.Errorf("adapter does not support extended query kind %q", p.Kind))
+		}
+		result, err := extClient.ExtendedQuery(ctx, extQuery)
+		if err != nil {
+			return nil, dependencyError("devmap query", err)
+		}
+		if err := validateExtendedDevmapResult(result); err != nil {
+			return nil, dependencyError("devmap query", err)
+		}
+		if err := envelopeRootMatches(result.Data, root); err != nil {
+			return nil, dependencyError("devmap query", err)
+		}
+		return result, nil
 	}
 	query := mapclient.AdvancedQuery{
 		Kind: p.Kind, Query: p.Query, To: p.To, Targets: p.Targets,

@@ -263,11 +263,7 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 	provider, _, _ := reg.String(flags.LLMDefaultProvider)
 	model, modelOrigin, _ := reg.String(flags.LLMLocalModel)
 
-	var lines []string
-	if provider != local.Name {
-		lines = append(lines, fmt.Sprintf("export %s=%s",
-			flags.EnvKey(flags.LLMDefaultProvider), local.Name))
-	}
+	needProvider := provider != local.Name
 
 	// Which server a run resolves to, decided by the same function the run
 	// uses rather than re-derived here — a "how to use it" that disagreed with
@@ -287,10 +283,7 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 
 	if chosen == nil {
 		_, _ = fmt.Fprintln(out, "  Pin the one you want, then run 'manvi probe local':")
-		_, _ = fmt.Fprintf(out, "    export %s=%s\n", flags.EnvKey(flags.LLMLocalBaseURL), servers[0].BaseURL)
-		for _, l := range lines {
-			_, _ = fmt.Fprintf(out, "    %s\n", l)
-		}
+		_, _ = fmt.Fprintf(out, "    manvi use local --base-url %s\n", servers[0].BaseURL)
 		return
 	}
 
@@ -304,20 +297,23 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 		return
 	}
 
+	var suggestedModel string
 	switch sole, why := local.SoleUsableModel(*chosen); {
+	case len(chosen.Usable()) == 0:
+		// Nothing here can run a turn (0 models loaded, or only non-tool /
+		// embedding models), so there is no setting to suggest — even when
+		// llm.local.model is set in .devcouncil/config.yaml, advising
+		// 'manvi probe local' against an empty server sends the operator to
+		// an inevitable refusal.
+		_, _ = fmt.Fprintf(out, "  %s\n", why)
+		_, _ = fmt.Fprintln(out, "  Pull a model that can generate text and call tools, then run 'manvi local' again.")
+		return
 	case strings.TrimSpace(model) != "":
 		_, _ = fmt.Fprintf(out, "  %s is set to %s (%s)\n",
 			flags.EnvKey(flags.LLMLocalModel), model, modelOrigin)
 	case sole != "":
 		_, _ = fmt.Fprintf(out, "  %s serves one usable model, so a run needs no model set: %s\n",
 			chosen.BaseURL, sole)
-	case len(chosen.Usable()) == 0:
-		// Nothing here can run a turn, so there is no setting to suggest —
-		// printing an export line with a placeholder in it would be advice
-		// that cannot be followed.
-		_, _ = fmt.Fprintf(out, "  %s\n", why)
-		_, _ = fmt.Fprintln(out, "  Pull a model that can generate text and call tools, then run 'manvi local' again.")
-		return
 	default:
 		// The models are listed above; repeating them here would bury the one
 		// line that says what to do. What this cannot do is choose — the
@@ -326,19 +322,21 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 		// setting, not as a recommendation.
 		_, _ = fmt.Fprintf(out, "  %s serves several usable models, so a run must name one from the list above:\n",
 			chosen.BaseURL)
-		if suggestion := firstUsable(*chosen); suggestion != "" {
-			lines = append(lines, fmt.Sprintf("export %s=%s",
-				flags.EnvKey(flags.LLMLocalModel), suggestion))
-		}
+		suggestedModel = firstUsable(*chosen)
 	}
 
-	if len(lines) == 0 {
+	if !needProvider && suggestedModel == "" {
 		_, _ = fmt.Fprintln(out, "\n  Nothing to set — 'manvi probe local' will exercise this server now.")
 		return
 	}
 	_, _ = fmt.Fprintln(out, "\n  To run against it:")
-	for _, l := range lines {
-		_, _ = fmt.Fprintf(out, "    %s\n", l)
+	if suggestedModel != "" {
+		_, _ = fmt.Fprintf(out, "    manvi use local --model %s\n", suggestedModel)
+	} else if needProvider {
+		_, _ = fmt.Fprintln(out, "    manvi use local")
+	}
+	if needProvider {
+		_, _ = fmt.Fprintln(out, "    # or for a single local run without changing your global default: manvi-local")
 	}
 	_, _ = fmt.Fprintln(out, "    manvi probe local")
 }

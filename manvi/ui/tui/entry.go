@@ -434,6 +434,36 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			addWrapped(omittedMarker(rest), th.Subtle())
 		}
 	}
+	// addDetail draws a notice's secondary text a step quieter than its
+	// headline, a paragraph per line of it. It was set by the producers and
+	// drawn by nothing, so "open a new session to use the rebuilt graph" never
+	// reached the one operator it was written for.
+	addDetail := func(detail string) {
+		if strings.TrimSpace(detail) == "" {
+			return
+		}
+		if e.Folded {
+			// Folded, the detail is a marker on the headline's last row, or a
+			// row of its own when that row is full: still there, a keypress
+			// away, and said to be there.
+			marker := render.Styled(g.Collapsed+" details", th.Subtle())
+			if n := len(out); n > ready && out[n-1].Width()+2+marker.Width() <= body {
+				out[n-1] = out[n-1].Append("  ", th.Subtle()).Concat(marker)
+			} else {
+				add(marker)
+			}
+			return
+		}
+		for para := range strings.SplitSeq(detail, "\n") {
+			if para = strings.TrimSpace(para); para != "" {
+				shown, rest := capRendered(para)
+				addWrapped(shown, th.Subtle())
+				if rest != "" {
+					addWrapped(omittedMarker(rest), th.Subtle())
+				}
+			}
+		}
+	}
 
 	switch ev.Kind {
 	case ui.KindSessionStart:
@@ -686,9 +716,14 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 
 	case ui.KindReport:
 		add(render.Styled(ev.Text, th.Strong()))
+		addDetail(ev.Detail)
 
 	case ui.KindError:
 		addCapped(ev.Text, th.Status(StatusBlock))
+
+	case ui.KindNotice:
+		addCapped(e.text(), th.Muted())
+		addDetail(ev.Detail)
 
 	default:
 		addCapped(e.text(), th.Muted())
@@ -726,12 +761,64 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 	if len(ev.Degraded) > 0 {
 		// Printing nothing here is what would make an unexamined result look
 		// examined, so it is never folded away and never truncated to a count.
-		addWrapped("checks that did not run: "+ui.OneLine(strings.Join(ev.Degraded, ", ")),
-			th.Status(StatusDegraded))
+		out = append(out, qualList("checks that did not run", ev.Degraded, th, body, th.Status(StatusDegraded))...)
 	}
-	if len(ev.Weakened) > 0 {
-		addWrapped("safety settings off default: "+ui.OneLine(strings.Join(ev.Weakened, ", ")),
-			th.Status(StatusWarn))
+	weak := ev.Weakened
+	if ev.Kind == ui.KindSessionStart {
+		// The banner states the posture in a sentence of its own, so the
+		// posture's own entry is not said a second time beneath it.
+		weak = beyondPosture(ev.Posture, weak)
+	}
+	if len(weak) > 0 {
+		out = append(out, qualList("safety settings off default", weak, th, body, th.Status(StatusWarn))...)
+	}
+	return out
+}
+
+// qualList draws one qualification: beside its label when there is one item,
+// and under it a row per item when there are more. Several items joined with
+// commas into one paragraph read as a single run-on sentence, and a reader
+// could not tell where one caveat ended and the next began. Every item is
+// drawn in full either way; this changes the layout, never what is said.
+func qualList(label string, items []string, th Theme, body int, s render.Style) []render.Line {
+	if len(items) == 1 {
+		return render.WrapText(label+": "+ui.OneLine(items[0]), body, s)
+	}
+	out := render.WrapText(label+":", body, s)
+	bullet := "  " + th.Glyphs().Bullet + " "
+	hang := strings.Repeat(" ", render.StringWidth(bullet))
+	inner := max(body-len(hang), 8)
+	for _, item := range items {
+		for i, l := range render.WrapText(ui.OneLine(item), inner, s) {
+			lead := hang
+			if i == 0 {
+				lead = bullet
+			}
+			out = append(out, render.Styled(lead, s).Concat(l))
+		}
+	}
+	return out
+}
+
+// postureKey is the prefix a weakened entry for the posture flag carries.
+var postureKey = flags.HarnessPosture + "="
+
+// beyondPosture drops the weakened entry for the posture in force when that
+// posture is relaxed, because then whatever draws the posture has already said
+// it. It matches on the value as well as the key: an entry for any other
+// posture is a record that a turn ran under that one — yolo before the
+// operator moved to dev, or dev before strict — and nothing else says so.
+func beyondPosture(posture string, weak []string) []string {
+	if !flags.DescribePosture(posture).Relaxed {
+		return weak
+	}
+	current := postureKey + posture
+	out := make([]string, 0, len(weak))
+	for _, w := range weak {
+		if w == current || strings.HasPrefix(w, current+" ") {
+			continue
+		}
+		out = append(out, w)
 	}
 	return out
 }
@@ -740,7 +827,12 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 // folded tool result is not: it has a row of its own that names the call and
 // what came back, and one that failed keeps the head of what it printed.
 func (e *Entry) summarized() bool {
-	return e.Folded && e.Event.Kind != ui.KindToolResult
+	switch e.Event.Kind {
+	case ui.KindToolResult, ui.KindNotice, ui.KindReport:
+		// A notice or report folds its detail alone; see build.
+		return false
+	}
+	return e.Folded
 }
 
 // routine reports whether the entry is a row of the work log with nothing to
@@ -826,6 +918,10 @@ func (e *Entry) outcomeRow(head render.Line, text string, th Theme, body int, pl
 		return groupDigits(n) + " lines"
 	}
 	sep := "  " + g.Dot + " "
+	foldCue := ""
+	if e.Folded && e.Foldable && lines > 1 && (isSlashCommand(e) || len(head) == 0) {
+		foldCue = g.Collapsed + " "
+	}
 
 	if len(head) == 0 {
 		switch {
@@ -836,10 +932,10 @@ func (e *Entry) outcomeRow(head render.Line, text string, th Theme, body int, pl
 		case lines == 1:
 			return render.Styled(counted(1), th.Subtle())
 		}
-		more := sep + "+" + counted(lines-1)
+		more := sep + foldCue + "+" + counted(lines-1)
 		room := body - render.StringWidth(more)
 		if !fits(room) {
-			return render.Styled(counted(lines), th.Subtle())
+			return render.Styled(foldCue+counted(lines), th.Subtle())
 		}
 		return render.Styled(expandTabs(first), plain).Append(more, th.Subtle())
 	}
@@ -849,7 +945,7 @@ func (e *Entry) outcomeRow(head render.Line, text string, th Theme, body int, pl
 		// same thing twice. The line is still there when the row is opened.
 		return head.Truncate(body)
 	}
-	note, noteStyle := counted(lines), th.Subtle()
+	note, noteStyle := foldCue+counted(lines), th.Subtle()
 	switch {
 	case lines == 0:
 		note = "no output"

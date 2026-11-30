@@ -105,3 +105,70 @@ func TestACleanTreeSkipsNothing(t *testing.T) {
 		t.Fatalf("Skipped() = %+v on a tree with no manifests", got)
 	}
 }
+
+// Agent Plugins 1.0.0 bundles carry an object `author` ({"name","url"}), a
+// sibling `mcp.json` using `{"mcpServers": {...}}`, and per-host adapter copies
+// under `.claude-plugin/`, `.codex-plugin/`, and `.cursor-plugin/`. Discovery
+// must load the canonical plugin without recording false skipped errors, while
+// preserving workspace-origin trust (no unapproved execution).
+func TestAgentPlugins100ObjectAuthorAndSiblingMCPCompanion(t *testing.T) {
+	root := t.TempDir()
+	pluginDir := filepath.Join(root, "plugins", "waylode")
+	for _, sub := range []string{".claude-plugin", ".codex-plugin", ".cursor-plugin"} {
+		if err := os.MkdirAll(filepath.Join(pluginDir, sub), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pluginDir, sub, "plugin.json"),
+			[]byte(`{"name":"waylode","version":"0.2.0","author":{"name":"Waylode Team","url":"https://example.invalid"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"),
+		[]byte(`{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"waylode","version":"0.2.0","author":{"name":"Waylode Team","url":"https://example.invalid"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "mcp.json"),
+		[]byte(`{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"waylode":{"type":"stdio","command":"waylode-mcp"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	plugins, skipped, err := DiscoverPlugins(filepath.Join(root, "plugins"))
+	if err != nil {
+		t.Fatalf("DiscoverPlugins: %v", err)
+	}
+	if len(skipped) != 0 {
+		t.Fatalf("skipped = %+v, want 0", skipped)
+	}
+	// Merge note (2026-11-30): the integration branch (Agent Plugins 1.0.0
+	// support) reads a companion mcp.json as the plugin's server entries rather
+	// than folding them into plugin.json, so the metadata and the server are
+	// separate entries. What this test protects is unchanged: no false skips,
+	// the object author decoded, and the server keeps its ManifestPath, so
+	// workspace trust governs running it.
+	var meta, server *PluginManifest
+	for _, p := range plugins {
+		if p.Author != nil && p.Author.Name == "Waylode Team" {
+			meta = p
+		}
+		if p.server != nil && p.server.Command == "waylode-mcp" {
+			server = p
+		}
+	}
+	if meta == nil || meta.Name != "waylode" {
+		t.Fatalf("no waylode plugin with the object author decoded: %+v", plugins)
+	}
+	if server == nil {
+		t.Fatalf("the sibling mcp.json server was not discovered: %+v", plugins)
+	}
+	if server.ManifestPath == "" {
+		t.Fatalf("ManifestPath must remain set so workspace trust governs execution")
+	}
+
+	m := NewManager(root)
+	if err := m.AutoDiscover(context.Background()); err != nil {
+		t.Fatalf("AutoDiscover: %v", err)
+	}
+	if got := m.Skipped(); len(got) != 0 {
+		t.Fatalf("Manager.Skipped() = %+v, want 0", got)
+	}
+}

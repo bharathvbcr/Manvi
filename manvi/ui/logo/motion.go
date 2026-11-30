@@ -37,9 +37,9 @@ type Motion struct {
 
 // The choreography, in ticks. The TUI advances ten a second.
 const (
-	// unfoldTicks is how long the ribbon takes to draw itself. It is under the
+	// UnfoldTicks is how long the ribbon takes to draw itself. It is under the
 	// effects kit's cap on a reveal: an entrance is a courtesy, not a wait.
-	unfoldTicks = 12
+	UnfoldTicks = 12
 	// glintTicks is how long one glint takes to run the ribbon, and glintEvery
 	// how often one sets off unprompted. Most of the time the mark is still.
 	glintTicks = 18
@@ -74,10 +74,10 @@ func (m Motion) shown(n int) int {
 	switch {
 	case elapsed <= 0:
 		return 0
-	case elapsed >= unfoldTicks:
+	case elapsed >= UnfoldTicks:
 		return n
 	}
-	return n * elapsed / unfoldTicks
+	return n * elapsed / UnfoldTicks
 }
 
 // glow reports how brightly the step at is lit on an n-step ribbon, from 0
@@ -125,11 +125,11 @@ func (m Motion) glow(at, n int) (level, tail int) {
 	switch {
 	case elapsed <= 0:
 		return 0, tail
-	case elapsed < unfoldTicks:
+	case elapsed < UnfoldTicks:
 		// The step just drawn is the bright one.
 		return behind(m.shown(n) - 1), tail
 	}
-	level = run((elapsed - unfoldTicks) % glintEvery)
+	level = run((elapsed - UnfoldTicks) % glintEvery)
 	if m.Nudge > m.Start {
 		level = max(level, run(m.Tick-m.Nudge))
 	}

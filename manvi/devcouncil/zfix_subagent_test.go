@@ -2,6 +2,7 @@ package devcouncil
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -261,6 +262,72 @@ func TestZfixSendMessageDoesNotClaimDelivery(t *testing.T) {
 		if strings.Contains(res.Text, `"delivered":true`) || strings.Contains(res.Text, `"delivered": true`) {
 			t.Errorf("%s: claimed delivery: %s", recipient, res.Text)
 		}
+	}
+}
+
+type inboxStreamingRunner struct {
+	ready    chan struct{}
+	received chan string
+}
+
+func (r *inboxStreamingRunner) RunSubAgent(ctx context.Context, req SubAgentRequest) (SubAgentResult, error) {
+	if req.ConsumeInbox == nil {
+		return SubAgentResult{}, errors.New("missing ConsumeInbox")
+	}
+	inbox, detach := req.ConsumeInbox()
+	defer detach()
+	close(r.ready)
+	select {
+	case msg := <-inbox:
+		r.received <- msg
+		return SubAgentResult{Summary: "received: " + msg, Steps: 2}, nil
+	case <-ctx.Done():
+		return SubAgentResult{}, ctx.Err()
+	}
+}
+
+func TestSendMessageDeliversToActiveChildWithInboxConsumer(t *testing.T) {
+	runner := &inboxStreamingRunner{
+		ready:    make(chan struct{}),
+		received: make(chan string, 1),
+	}
+	f, _ := fixtureWithRoles(t, runner)
+
+	done := make(chan tools.Result, 1)
+	go func() {
+		done <- f.call("devcouncil_invoke_subagent", map[string]any{
+			"subagents": []map[string]any{
+				{"type_name": "self", "role": "worker", "prompt": "wait for steering"},
+			},
+		})
+	}()
+
+	<-runner.ready
+	id := zfixOneSubagentID(t, f)
+	sendRes := f.call("devcouncil_send_message", map[string]any{
+		"recipient": id, "message": "focus on edge cases",
+	})
+	if sendRes.IsError {
+		t.Fatalf("sendMessage to live child with active inbox failed: %s", sendRes.Text)
+	}
+	if !strings.Contains(sendRes.Text, `"delivered":true`) && !strings.Contains(sendRes.Text, `"delivered": true`) {
+		t.Fatalf("sendMessage missing delivered=true: %s", sendRes.Text)
+	}
+	gotMsg := <-runner.received
+	if gotMsg != "focus on edge cases" {
+		t.Fatalf("child received %q, want %q", gotMsg, "focus on edge cases")
+	}
+	invokeRes := <-done
+	if invokeRes.IsError {
+		t.Fatalf("invoke failed: %s", invokeRes.Text)
+	}
+
+	// Once finished, sending again must be refused.
+	after := f.call("devcouncil_send_message", map[string]any{
+		"recipient": id, "message": "too late",
+	})
+	if !after.IsError {
+		t.Fatalf("sendMessage to completed child must fail: %s", after.Text)
 	}
 }
 

@@ -117,7 +117,7 @@ func parseReflectArgs(args []string) (opts reflectOptions, help bool, err error)
 }
 
 // reflectCommand runs `manvi reflect`.
-func reflectCommand(out, notes io.Writer, reg *flags.Registry, args []string) error {
+func reflectCommand(ctx context.Context, out, notes io.Writer, reg *flags.Registry, args []string) error {
 	opts, help, err := parseReflectArgs(args)
 	if err != nil {
 		return err
@@ -160,12 +160,12 @@ func reflectCommand(out, notes io.Writer, reg *flags.Registry, args []string) er
 		return err
 	}
 
-	native, pipeline, err := nativeToolsWith(reg, nil)
+	native, pipeline, err := nativeToolsWith(reg, nil) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it (as in the tools command)
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), opts.timeout)
+	ctx, cancel := context.WithTimeout(ctx, opts.timeout)
 	defer cancel()
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)

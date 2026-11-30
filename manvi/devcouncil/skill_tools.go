@@ -66,7 +66,7 @@ func (r *Registry) LoadSkills(ctx context.Context) (harness.SkillSet, error) {
 }
 
 func (r *Registry) readSkills(ctx context.Context) (harness.SkillSet, error) {
-	return harness.LoadSkills(ctx, r.deps.Root, r.skillReader(ctx))
+	return harness.LoadSkillsWithExtraDirs(ctx, r.deps.Root, r.skillReader(ctx), r.deps.ExtraSkillDirs)
 }
 
 // loadSkillToolName is the one tool whose registration depends on the
@@ -165,7 +165,7 @@ func (r *Registry) loadSkill(ctx context.Context, call tools.Call) tools.Result 
 	if p := r.listedSkills.Load(); p != nil {
 		listed = *p
 	}
-	l, err := harness.LookupSkillExcluding(ctx, r.deps.Root, r.skillReader(ctx), args.Name, listed)
+	l, err := harness.LookupSkillWithExtraDirs(ctx, r.deps.Root, r.skillReader(ctx), r.deps.ExtraSkillDirs, args.Name, listed)
 	if err != nil {
 		return unavailable("the skills list", err)
 	}

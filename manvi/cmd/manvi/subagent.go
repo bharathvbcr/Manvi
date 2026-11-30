@@ -724,6 +724,21 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		systemPrompt = strings.TrimRight(systemPrompt, "\n") + "\n\n" + devcouncil.VerdictInstruction(verdictMarker)
 	}
 
+	var inbox <-chan string
+	if req.ConsumeInbox != nil {
+		var detach func()
+		inbox, detach = req.ConsumeInbox()
+		if detach != nil {
+			prevCleanup := cleanup
+			cleanup = func() {
+				detach()
+				if prevCleanup != nil {
+					prevCleanup()
+				}
+			}
+		}
+	}
+
 	loop, err := newTurnLoop(turnFace{
 		maxSteps:  maxSubAgentSteps,
 		maxTokens: req.MaxTokens,
@@ -750,6 +765,7 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		serialLookups:   cfg.serialLookups,
 		log:             log,
 		tools:           registry,
+		inbox:           inbox,
 	})
 	if err != nil {
 		if cleanup != nil {

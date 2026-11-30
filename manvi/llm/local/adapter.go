@@ -456,8 +456,22 @@ func (a *Adapter) fetchModels(ctx context.Context) (map[string]struct{}, error) 
 		return nil, &ErrUndiscoverable{BaseURL: a.cfg.BaseURL, Err: err}
 	}
 
+	var rawObj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &rawObj); err != nil {
+		return nil, &ErrUndiscoverable{
+			BaseURL: a.cfg.BaseURL,
+			Err:     fmt.Errorf("the model listing was not the documented shape: %w", err),
+		}
+	}
+	rawData, hasData := rawObj["data"]
+	if !hasData {
+		return nil, &ErrUndiscoverable{
+			BaseURL: a.cfg.BaseURL,
+			Err:     errors.New(`the model listing was not the documented shape: missing "data" field`),
+		}
+	}
 	var list modelList
-	if err := json.Unmarshal(body, &list); err != nil {
+	if err := json.Unmarshal(rawData, &list.Data); err != nil {
 		return nil, &ErrUndiscoverable{
 			BaseURL: a.cfg.BaseURL,
 			Err:     fmt.Errorf("the model listing was not the documented shape: %w", err),

@@ -412,6 +412,16 @@ func (a *App) key(binding string) []Effect {
 		return a.cycleSession(1)
 	case CmdPrevSession:
 		return a.cycleSession(-1)
+	case CmdSessions:
+		if len(a.views) == 0 {
+			a.setNotice("no open sessions — ctrl+n to open one", StatusInfo)
+			return nil
+		}
+		a.overlay = SessionsOverlay(a.views, a.active)
+		return nil
+	case CmdTheme:
+		a.overlay = ThemeOverlay(a.Theme.Name)
+		return nil
 	case CmdFocusToggle:
 		return a.toggleFocus()
 	case CmdToggleSelect:

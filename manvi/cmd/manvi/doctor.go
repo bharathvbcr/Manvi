@@ -12,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
@@ -104,46 +105,23 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 	}
 	_, _ = fmt.Fprintf(out, "  agent overrides %s (max %s)\n", ui.OnOff(agentGrants), ttl)
 
-	// Reported as what will actually be sent, for the same reason the gate
-	// modes are reported resolved rather than raw. supports_reasoning only
-	// permits the reasoning_effort field; llm.effort is what fills it. Set one
-	// without the other and both settings read back exactly as written while no
-	// reasoning is requested at all — a configuration that looks on and behaves
-	// off, which is the one thing doctor exists to catch.
-	reasoning, _, err := reg.Bool(flags.LLMLocalSupportsReasoning)
+	provider, providerOrigin, err := reg.String(flags.LLMDefaultProvider)
 	if err != nil {
 		return err
 	}
-	effort, _, err := reg.String(flags.LLMEffort)
-	if err != nil {
-		return err
-	}
+	_, _ = fmt.Fprintf(out, "  provider        %s (%s)\n", provider, providerOrigin)
+	modelLabel, modelOrigin := describeActiveModel(reg, provider)
 	switch {
-	case !reasoning:
-		_, _ = fmt.Fprintf(out, "  reasoning       off (%s=false)\n", flags.LLMLocalSupportsReasoning)
-	case effort == "":
-		_, _ = fmt.Fprintln(out, "  reasoning       not requested")
-		_, _ = fmt.Fprintf(out, "                  %s is on, but %s is empty, so no\n",
-			flags.LLMLocalSupportsReasoning, flags.LLMEffort)
-		_, _ = fmt.Fprintln(out, "                  reasoning_effort is sent and the model reasons at its own")
-		_, _ = fmt.Fprintf(out, "                  default; set %s to ask for it\n", flags.LLMEffort)
+	case modelLabel != "":
+		_, _ = fmt.Fprintf(out, "  model           %s (%s)\n", modelLabel, modelOrigin)
+	case provider == local.Name:
+		_, _ = fmt.Fprintln(out, "  model           auto (discovered from local server, or set llm.local.model / MANVI_MODEL)")
 	default:
-		_, _ = fmt.Fprintf(out, "  reasoning       requested at effort %q\n", effort)
-		// The ceiling belongs beside the base, not in a separate line item: a
-		// turn that goes in circles may climb from one to the other, and an
-		// operator reading only the base would be told half the answer.
-		ceiling, _, err := reg.String(flags.LLMEffortCeiling)
-		if err != nil {
-			return err
-		}
-		if ceiling == "" {
-			_, _ = fmt.Fprintf(out, "                  fixed for the whole turn; set %s to let a\n",
-				flags.LLMEffortCeiling)
-			_, _ = fmt.Fprintln(out, "                  turn that goes in circles raise it")
-		} else {
-			_, _ = fmt.Fprintf(out, "                  rising to at most %q if calls are refused for\n", ceiling)
-			_, _ = fmt.Fprintf(out, "                  going in circles (%s)\n", flags.LLMEffortCeiling)
-		}
+		_, _ = fmt.Fprintln(out, "  model           unset (run 'manvi use' or set MANVI_MODEL)")
+	}
+
+	if err := reportDoctorReasoning(out, reg, provider, modelLabel); err != nil {
+		return err
 	}
 
 	// Named before the settings that came out of it. "Why is this value what it
@@ -231,6 +209,11 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 			_, _ = fmt.Fprintf(out, "  %-15s no credential — %s\n", status.Provider, status.Detail)
 		}
 		if status.Provider == anthropic.Name {
+			if !status.Present {
+				if hint := anthropicAccountsHint(); hint != "" {
+					_, _ = fmt.Fprintf(out, "  %-15s %s\n", "", hint)
+				}
+			}
 			facts, fault := anthropicFallbackFacts(statuses, status.Present)
 			if fault != "" {
 				_, _ = fmt.Fprintf(out, "  %-15s MISCONFIGURED: %s\n", "", fault)
@@ -313,6 +296,87 @@ func reportConfigFile(out io.Writer, path string, open func(string) (*os.File, e
 		_, _ = fmt.Fprintln(out, "                  read, no settings in it")
 	} else {
 		_, _ = fmt.Fprintln(out, "                  absent — nothing is read from it")
+	}
+	return nil
+}
+
+// reportDoctorReasoning reports reasoning configuration for the active
+// provider. Local models gate reasoning_effort on llm.local.supports_reasoning;
+// hosted providers read model capability and effective effort directly so
+// cloud runs never misreport reasoning as off due to a local-only flag.
+func reportDoctorReasoning(out io.Writer, reg *flags.Registry, provider, model string) error {
+	if provider == local.Name {
+		reasoning, _, err := reg.Bool(flags.LLMLocalSupportsReasoning)
+		if err != nil {
+			return err
+		}
+		effort, _, err := reg.String(flags.LLMEffort)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !reasoning:
+			_, _ = fmt.Fprintf(out, "  reasoning       off (%s=false)\n", flags.LLMLocalSupportsReasoning)
+		case effort == "":
+			_, _ = fmt.Fprintln(out, "  reasoning       not requested")
+			_, _ = fmt.Fprintf(out, "                  %s is on, but %s is empty, so no\n",
+				flags.LLMLocalSupportsReasoning, flags.LLMEffort)
+			_, _ = fmt.Fprintln(out, "                  reasoning_effort is sent and the model reasons at its own")
+			_, _ = fmt.Fprintf(out, "                  default; set %s to ask for it\n", flags.LLMEffort)
+		default:
+			return reportEffortAndCeiling(out, reg, effort)
+		}
+		return nil
+	}
+
+	effort, _, err := reg.String(flags.LLMEffort)
+	if err != nil {
+		return err
+	}
+	effort = strings.TrimSpace(effort)
+	if effort == "" && provider == anthropic.Name {
+		if _, ok := reg.Def(tierEffortKey(agents.TierMain)); ok {
+			if tierEff, _, _, err := mainEffort(reg, provider); err == nil {
+				effort = tierEff
+			}
+		}
+	}
+
+	if cat, ok := shippedCatalogue(provider); ok && model != "" {
+		if cap, served := cat.Capability(model); served && !cap.SupportsReasoning {
+			_, _ = fmt.Fprintf(out, "  reasoning       unsupported by %s\n", model)
+			return nil
+		}
+	}
+	if effort != "" {
+		return reportEffortAndCeiling(out, reg, effort)
+	}
+	if model != "" {
+		_, _ = fmt.Fprintf(out, "  reasoning       adaptive (model default on %s; set %s to pin an effort level)\n",
+			model, flags.LLMEffort)
+	} else {
+		_, _ = fmt.Fprintf(out, "  reasoning       model default on %s (set %s to request an effort level)\n",
+			provider, flags.LLMEffort)
+	}
+	return nil
+}
+
+func reportEffortAndCeiling(out io.Writer, reg *flags.Registry, effort string) error {
+	_, _ = fmt.Fprintf(out, "  reasoning       requested at effort %q\n", effort)
+	// The ceiling belongs beside the base, not in a separate line item: a
+	// turn that goes in circles may climb from one to the other, and an
+	// operator reading only the base would be told half the answer.
+	ceiling, _, err := reg.String(flags.LLMEffortCeiling)
+	if err != nil {
+		return err
+	}
+	if ceiling == "" {
+		_, _ = fmt.Fprintf(out, "                  fixed for the whole turn; set %s to let a\n",
+			flags.LLMEffortCeiling)
+		_, _ = fmt.Fprintln(out, "                  turn that goes in circles raise it")
+	} else {
+		_, _ = fmt.Fprintf(out, "                  rising to at most %q if calls are refused for\n", ceiling)
+		_, _ = fmt.Fprintf(out, "                  going in circles (%s)\n", flags.LLMEffortCeiling)
 	}
 	return nil
 }

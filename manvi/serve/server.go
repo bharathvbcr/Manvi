@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
@@ -60,9 +61,11 @@ type Server struct {
 	// probe does not repeat its round trips. Unlike chat it is a cache: an
 	// entry only ever repeats an answer the server gave, and never one older
 	// than the discovery TTL. See probeAdapters.
-	probes    probeAdapters
-	router    *Router
-	configErr error
+	probes     probeAdapters
+	subsystems func(root string) policy.SubsystemMap
+	graphCache subsystemCache
+	router     *Router
+	configErr  error
 }
 
 // Options configures a Server.
@@ -85,6 +88,10 @@ type Options struct {
 	// since a process being driven over stdio by another program is by
 	// definition embedded.
 	Posture Posture
+	// Subsystems resolves the repository's subsystem map (code_graph.json) for
+	// policy.check.file's neighbor-scope rung. When nil, the server lazily reads
+	// and caches the root's code_graph.json when present.
+	Subsystems func(root string) policy.SubsystemMap
 	// Modules extend or explicitly replace the operations on this server.
 	// Their order is configuration order and a failed configuration prevents
 	// Serve from reading or writing the protocol stream.
@@ -106,6 +113,7 @@ func New(w io.Writer, opts Options) *Server {
 		allowNeighbors: opts.AllowNeighbors,
 		allowSameDir:   opts.AllowSameDir,
 		posture:        posture,
+		subsystems:     opts.Subsystems,
 		out:            bufio.NewWriter(w),
 		diagnostics:    opts.Diagnostics,
 	}
@@ -296,7 +304,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 // recovered runs one operation, converting a panic into an E_INTERNAL error.
 //
 // A sidecar is not a CLI. A CLI that panics has failed one command in front of
-// the person who ran it; this process is spawned by another program — DevPrism
+// the person who ran it; this process is spawned by another program — Waylode
 // drives it over stdio — and a panic here takes the whole integration down
 // mid-session, with the host left waiting on an id whose answer will never come.
 // The two failures are already treated as the same thing a few lines below,

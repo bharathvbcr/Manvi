@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -50,6 +51,7 @@ type turnDeps struct {
 	serialLookups   agent.SerialLookups
 	log             *session.Log
 	tools           *tools.Registry
+	inbox           <-chan string
 }
 
 // newTurnLoop builds the agent loop for one turn of any face.
@@ -88,6 +90,47 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 	}
 	if err := attachSensor(loopBus, face.check); err != nil {
 		return nil, fmt.Errorf("the end-of-turn check could not be attached: %w", err)
+	}
+	if deps.inbox != nil {
+		if _, err := bus.OnWaterfall(loopBus, func(e agent.PreStep, next bus.Next[agent.PreStep]) agent.PreStep {
+			var incoming []string
+		drain:
+			for {
+				select {
+				case msg, ok := <-deps.inbox:
+					if !ok {
+						break drain
+					}
+					if trimmed := strings.TrimSpace(msg); trimmed != "" {
+						incoming = append(incoming, trimmed)
+					}
+				default:
+					break drain
+				}
+			}
+			if len(incoming) > 0 {
+				for _, msg := range incoming {
+					if _, err := deps.log.Append(session.UserMessage, session.MessageData{
+						Message: llm.Message{
+							Role:    llm.RoleUser,
+							Content: []llm.ContentBlock{llm.TextBlock{Text: "[Message from parent agent]: " + msg}},
+						},
+					}); err != nil {
+						e.Reject = err
+						return e
+					}
+				}
+				updated, err := deps.log.DeriveMessages()
+				if err != nil {
+					e.Reject = err
+					return e
+				}
+				e.Messages = updated
+			}
+			return next(e)
+		}); err != nil {
+			return nil, fmt.Errorf("the sub-agent inbox consumer could not be attached: %w", err)
+		}
 	}
 	return loop, nil
 }

@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -617,5 +618,45 @@ func TestCancellingAScanEndsItWithoutLeakingWorkers(t *testing.T) {
 	}
 	if after := runtime.NumGoroutine(); after > before+4 {
 		t.Fatalf("goroutines %d before, %d after: workers leaked", before, after)
+	}
+}
+
+// TestEmptyModelServerIsDiscoveredByScanAndResolve verifies that a running
+// local server returning HTTP 200 {"object":"list","data":[]} (such as Ollama
+// with no models loaded) is discovered by Scan and ResolveEndpoint rather than
+// silently dropped as "none answered", while non-LLM JSON without "data" is
+// still rejected.
+func TestEmptyModelServerIsDiscoveredByScanAndResolve(t *testing.T) {
+	// Merge note (2026-11-30): a default Scan leaves idle servers out, because
+	// hosts and endpoint resolution rely on it (emptylist_test.go). A caller
+	// that wants them asks with IncludeIdle, and then the empty server is
+	// reported, identified, with no models.
+	emptyOllama := ollamaFleet(t, "0.32.13", map[string][]string{})
+	nonLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"status":"ok"}`)
+	}))
+	t.Cleanup(nonLLM.Close)
+
+	servers := Scan(context.Background(), ScanOptions{
+		Endpoints:   endpointsOf(emptyOllama.URL, nonLLM.URL),
+		Timeout:     5 * time.Second,
+		IncludeIdle: true,
+	})
+	if len(servers) != 1 {
+		t.Fatalf("Scan found %d servers (%+v), want 1 (the empty Ollama server only)", len(servers), servers)
+	}
+	if servers[0].BaseURL != emptyOllama.URL+"/v1" {
+		t.Errorf("BaseURL = %q, want %q", servers[0].BaseURL, emptyOllama.URL+"/v1")
+	}
+	if servers[0].Runtime != RuntimeOllama || servers[0].Version != "0.32.13" {
+		t.Errorf("Runtime/Version = %q/%q, want ollama/0.32.13", servers[0].Runtime, servers[0].Version)
+	}
+	if len(servers[0].Models) != 0 {
+		t.Errorf("Models = %v, want 0", servers[0].Models)
+	}
+
+	a := New(Config{BaseURL: emptyOllama.URL + "/v1", SupportsTools: true}, noCredential)
+	if _, err := a.Models(context.Background()); !errors.Is(err, ErrNoModelsListed) {
+		t.Errorf("Adapter.Models on empty server = %v, want ErrNoModelsListed", err)
 	}
 }

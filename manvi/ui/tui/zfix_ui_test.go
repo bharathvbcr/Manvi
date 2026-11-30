@@ -28,7 +28,7 @@ const fakeKey = "sk-ant-FAKE-TESTVALUE-1234567890abcdef"
 // App.Dispatch, and App is downstream of the seam that was missing. The fields
 // set below are the ones apply and draw touch, so this is the production path
 // with the tty replaced by a buffer.
-func paintFrame(t *testing.T, scrubber *credentials.Scrubber, act Action) string {
+func paintFrame(t *testing.T, scrubber *credentials.Scrubber, act Action, then ...func(*App)) string {
 	t.Helper()
 	const w, h = 100, 30
 
@@ -48,6 +48,9 @@ func paintFrame(t *testing.T, scrubber *credentials.Scrubber, act Action) string
 	r.apply(ctx, ActionResize{W: w, H: h})
 	app.AddSession("S1", "session one")
 	r.apply(ctx, act)
+	for _, f := range then {
+		f(app)
+	}
 
 	painter := render.NewPainter(w, h, render.NoColor)
 	caret := app.Draw(painter.Buffer())
@@ -100,7 +103,7 @@ var neverPainted = []string{
 // emits appears in the frame. It is here because the first compares a frame
 // against a frame, and a bug that damaged both renderings equally would satisfy
 // it while painting something dangerous.
-func assertFrameIsSanitized(t *testing.T, name string, mk func(string) Action, payload string) {
+func assertFrameIsSanitized(t *testing.T, name string, mk func(string) Action, payload string, then ...func(*App)) {
 	t.Helper()
 
 	// A field this frame does not draw cannot be examined here, and a subtest
@@ -109,17 +112,17 @@ func assertFrameIsSanitized(t *testing.T, name string, mk func(string) Action, p
 	// marker, and named in the output when it is not. CleanEvent's coverage of
 	// every field, drawn or not, is asserted structurally in package ui.
 	const marker = "zqxmarkerzqx"
-	if control := paintFrame(t, nil, mk(marker)); !strings.Contains(control, marker) {
+	if control := paintFrame(t, nil, mk(marker), then...); !strings.Contains(control, marker) {
 		t.Skipf("%s: this field is not drawn in the frame this action produces, so no frame assertion ran for it", name)
 	}
 
-	got := paintFrame(t, nil, mk(payload))
-	want := paintFrame(t, nil, mk(ui.Sanitize(payload)))
+	got := paintFrame(t, nil, mk(payload), then...)
+	want := paintFrame(t, nil, mk(ui.Sanitize(payload)), then...)
 	if got != want {
 		t.Errorf("%s: the frame from untrusted text differs from the frame from its sanitized form\n got: %q\nwant: %q",
 			name, got, want)
 	}
-	baseline := paintFrame(t, nil, mk("harmless text"))
+	baseline := paintFrame(t, nil, mk("harmless text"), then...)
 	for _, seq := range neverPainted {
 		if strings.Contains(baseline, seq) {
 			t.Fatalf("%s: the painter emits %q on its own, so its absence proves nothing", name, seq)

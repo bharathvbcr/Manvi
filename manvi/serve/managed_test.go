@@ -458,10 +458,13 @@ func TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim(t *testing.T) {
 	brief := "# Task brief v1\n\n## Agent guidance\nRead before you write.\n\n## Title\nKeep E42 `$(touch nope)` 🧪\n"
 	for _, provider := range []string{"claude", "codex", "agy"} {
 		for _, mode := range []string{"inspect", "ask", "edit", "auto_review", "preapproved", "bypass"} {
-			turn := managedTurn(provider, mode, brief)
+			turn := managedTurn(provider, mode, brief, 0)
 			preface, found := strings.CutSuffix(turn, "\n\n"+brief)
 			if !found {
 				t.Fatalf("%s/%s: the brief is not carried verbatim at the end:\n%s", provider, mode, turn)
+			}
+			if !strings.Contains(preface, "This is one unattended turn") {
+				t.Fatalf("%s/%s: single-turn prompt missing single-turn phrasing:\n%s", provider, mode, preface)
 			}
 			if strings.Contains(preface, "waylode_complete_task") == (mode == "inspect") {
 				t.Fatalf("%s/%s: completion rule is wrong for the mode:\n%s", provider, mode, preface)
@@ -469,6 +472,9 @@ func TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim(t *testing.T) {
 			// An inspect turn names neither spelling of the completion tool.
 			if mode == "inspect" && containsEither(preface, "waylode_complete_task", "gitpulse_complete_task") {
 				t.Fatalf("%s/inspect: names a completion tool it must not use:\n%s", provider, preface)
+			}
+			if mode != "inspect" && !strings.Contains(preface, "waylode_agent_inbox") {
+				t.Fatalf("%s/%s: non-inspect turn missing A2A peer guidance:\n%s", provider, mode, preface)
 			}
 			if mode == "inspect" && !strings.Contains(preface, "do not modify files or change the task's status") {
 				t.Fatalf("%s/inspect: not told to leave files and status alone:\n%s", provider, preface)
@@ -487,10 +493,15 @@ func TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim(t *testing.T) {
 			}
 		}
 	}
+	// Multi-turn runs must not falsely claim to be one single unattended turn.
+	multi := managedTurn("claude", "edit", brief, 4)
+	if strings.Contains(multi, "This is one unattended turn") || !strings.Contains(multi, "multi-turn session (up to 4 follow-up turns") {
+		t.Fatalf("multi-turn prompt misdescribed continuations:\n%s", multi)
+	}
 	// A store that predates the guidance section ships separately from this
 	// binary; its brief must not be described as carrying guidance it lacks.
 	old := "# Task brief v1\n\n## Title\nKeep E42\n"
-	turn := managedTurn("codex", "edit", old)
+	turn := managedTurn("codex", "edit", old, 0)
 	if strings.Contains(turn, "It opens with the agent guidance") || !strings.Contains(turn, "read the repository's own instructions") || !strings.HasSuffix(turn, "\n\n"+old) {
 		t.Fatalf("a brief without guidance was misdescribed:\n%s", turn)
 	}
@@ -526,7 +537,7 @@ func TestManagedPreparationBoundsTheTurnNotJustTheBrief(t *testing.T) {
 	if got := len(markdown(2)); got != target {
 		t.Fatalf("fixture brief is %d bytes, want %d", got, target)
 	}
-	if len(managedTurn("codex", "ask", markdown(2))) <= 128*1024 {
+	if len(managedTurn("codex", "ask", markdown(2), 0)) <= 128*1024 {
 		t.Fatal("fixture does not exercise the preface pushing the turn over the bound")
 	}
 	enhancementCall(t, client, "runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":2,"repository_id":"r","repository_revision":1,"provider":"codex","permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, root, common, common))

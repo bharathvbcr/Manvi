@@ -234,7 +234,7 @@ func TestStateDirAnchoredToProjectRoot(t *testing.T) {
 		t.Errorf("storeDBPath() = %q; want %q", db, expectedDB)
 	}
 
-	expectedGraph := filepath.Join(expectedDC, "code_graph.json")
+	expectedGraph := filepath.Join(expectedDC, "graph", "code_graph.json")
 	if gp := graphArtifactPath(); gp != expectedGraph {
 		t.Errorf("graphArtifactPath() = %q; want %q", gp, expectedGraph)
 	}
@@ -242,6 +242,54 @@ func TestStateDirAnchoredToProjectRoot(t *testing.T) {
 	expectedSessions := filepath.Join(expectedDC, "sessions")
 	if sp := sessionsDir(); sp != expectedSessions {
 		t.Errorf("sessionsDir() = %q; want %q", sp, expectedSessions)
+	}
+}
+
+func TestGraphArtifactPathPrefersCanonicalWithLegacyFallback(t *testing.T) {
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	cleanup := setProjectRootForTest(root)
+	defer cleanup()
+	t.Setenv("MANVI_STATE_DIR", "")
+	t.Setenv("MANVI_GRAPH", "")
+
+	canonical := filepath.Join(root, ".devcouncil", "graph", "code_graph.json")
+	legacy := filepath.Join(root, ".devcouncil", "code_graph.json")
+
+	// 1. Neither exists -> defaults to canonical devmap path.
+	if got := graphArtifactPath(); got != canonical {
+		t.Fatalf("neither present: got %q, want %q", got, canonical)
+	}
+
+	// 2. Only legacy exists -> falls back to legacy path.
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := graphArtifactPath(); got != legacy {
+		t.Fatalf("legacy only: got %q, want %q", got, legacy)
+	}
+
+	// 3. Both exist -> canonical path wins over legacy.
+	if err := os.MkdirAll(filepath.Dir(canonical), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(canonical, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := graphArtifactPath(); got != canonical {
+		t.Fatalf("both present: got %q, want %q", got, canonical)
+	}
+
+	// 4. Explicit MANVI_GRAPH override always wins.
+	t.Setenv("MANVI_GRAPH", "custom/graph.json")
+	wantCustom := filepath.Join(root, "custom", "graph.json")
+	if got := graphArtifactPath(); got != wantCustom {
+		t.Fatalf("MANVI_GRAPH override: got %q, want %q", got, wantCustom)
 	}
 }
 

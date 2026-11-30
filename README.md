@@ -389,41 +389,87 @@ Append-only compaction means warm requests reuse the cached KV prefix — **1.5s
 
 ## Quick Start
 
-```bash
-# Run the complete test & verification suite (gofmt+vet+test, fmt+clippy+test, parity+interop)
-./verify.sh
+### 1. Install `manvi`
 
-# Install from a release tag (no checkout; needs Go on PATH)
+```bash
+# Option A: Install directly with Go (no clone required; needs Go matching manvi/go.mod)
 go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest
 
-# Or install from this checkout (contributors)
-go -C manvi install ./cmd/manvi
+# Option B: Install from this checkout (checks Go, installs binary, verifies PATH)
+git clone https://github.com/bharathvbcr/Manvi.git
+cd Manvi
+bash scripts/install.sh                    # or: bash scripts/install.sh --prefix ~/.local
+```
 
-# Or build both planes without installing
-go -C manvi build -o /tmp/manvi ./cmd/manvi
-cargo build --manifest-path crates/Cargo.toml --bin dcstore --bin dcverify --bin dcgrep
+Ensure Go's bin directory (`"$(go env GOPATH)/bin"`, or `~/.local/bin` if `--prefix ~/.local`) is on `PATH`, then confirm:
+
+```bash
+manvi --version
+```
+
+### 2. Install companion DevCouncil components (recommended)
+
+MANVI works standalone, and degrades visibly when an external component is missing; installing the **Analysis suite** (`devmap`, `dcstore`, `dcverify`, `dcgrep`) enables code-graph navigation, crash-resilient task leases, diff rigor gates, and ignore-aware search:
+
+```bash
+# If DevCouncil is cloned beside Manvi:
+bash scripts/install.sh --with-components
+
+# Or from DevCouncil directly:
+#   bash ../DevCouncil/scripts/install.sh analysis
+```
+
+### 3. Choose Local or Cloud models (`manvi use`)
+
+```bash
+# Local models (Ollama, LM Studio, vLLM, llama.cpp, Jan)
+manvi local                # discover running local servers (~30ms)
+manvi use local            # persist local provider for CLI, scripts, and Waylode
+manvi probe local          # certify wire contract with a live tool call
+
+# Cloud API (Anthropic Claude / Gemini / xAI)
+export ANTHROPIC_API_KEY="sk-ant-..."
+manvi use cloud            # persist cloud provider for CLI, scripts, and Waylode
+```
+
+#### Managed Claude & Antigravity terminal sign-in (`manvi serve` / Waylode)
+
+MANVI itself is zero-sign-in and strips `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` when spawning managed coding agents (`childenv.Inherit`). Before launching managed **Claude Code** or **Antigravity (`agy acp`)** runs through MANVI, sign in once in your terminal using native executables (not shell wrappers):
+
+```bash
+# Claude Code (or use a .claude-account / ~/.claude-accounts seat; override binary via MANVI_CLAUDE_BINARY)
+claude auth login
+claude auth status
+
+# Antigravity (run `agy` interactively once to sign in, then verify; override binary via MANVI_AGY_BINARY)
+agy
+agy models
+```
+
+### 4. Verify and run
+
+```bash
+# Inspect resolved component paths, schemas, credentials, and effective policy posture
+manvi doctor
 
 # Interactive full-screen TUI
 manvi
-# (or /tmp/manvi if you built without install)
 
 # Headless single turn (exit codes: 0 ok · 1 failure · 2 step ceiling · 3 output cap · 4 no answer · 5 unfinished · 10 verification failed · 11 verification did not run)
 manvi run -p "fix the failing test in src/calc.go"
 manvi run -p "..." --json --max-steps 40 --timeout 10m
 
-# Local models: discover endpoints, then run against them
-manvi local
-export MANVI_LLM_PROVIDER_DEFAULT=local
-manvi run -p "remove unused imports from helper.go"
-
-# Expose gates + LLM prep over NDJSON stdio for IDE embedding
+# Expose gates + LLM prep over NDJSON stdio for IDE / Waylode embedding
 manvi serve
 ```
 
+> **Contributors:** Run `./verify.sh` from the repository root to execute the full test, lint, parity, and interop verification suite (`gofmt`, `go vet`, `go test`, `cargo fmt/clippy/test`, and cross-language parity gates).
+
 Hosts such as Waylode resolve `manvi` from PATH, `~/go/bin`, Homebrew, and
-`GITPULSE_MANVI_BIN`. Point `GITPULSE_MANVI_ROOT` at this checkout when installing
-from the app UI. A configured `GITPULSE_MANVI_BIN` that does not exist is refused
-rather than searched past.
+`WAYLODE_MANVI_BIN` (falling back to legacy `GITPULSE_MANVI_BIN`). Point
+`WAYLODE_MANVI_ROOT` (or legacy `GITPULSE_MANVI_ROOT`) at this checkout when
+installing from the app UI, or use Waylode's **Help → Set Up Optional Tools** wizard. A configured `WAYLODE_MANVI_BIN` / `GITPULSE_MANVI_BIN`
+that does not exist is refused rather than searched past.
 
 ---
 
@@ -435,8 +481,11 @@ rather than searched past.
 |---|---|
 | `manvi` | Full-screen interactive TUI (composer, transcript, approvals, dashboard) |
 | `manvi doctor` | Check configuration, store reachability, weakened gates |
+| `manvi use [cloud\|local]` | Choose once for CLI and host apps between Claude cloud and local servers |
 | `manvi run -p "..."` | One headless turn; exit 2 = step ceiling, 3 = output cap, 4 = no answer, 5 = unfinished, 10 = verification failed, 11 = verification did not run |
 | `manvi local` | Discover local model servers (~30ms) |
+| `manvi providers` / `manvi tiers` | Show configured model providers, credentials, and resolved model tiers |
+| `manvi map build` | Index the repository with DevMap for code navigation and scope checks |
 | `manvi pull` | Fast-forward the current branch; refuses a dirty tree |
 | `manvi push` | Push the current branch to its configured upstream (never force) |
 | `manvi issues` | Report up to 100 open GitHub issues, newest activity first |

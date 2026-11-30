@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -112,6 +113,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 			Root:         root,
 			DevmapBinary: toolBinary("MANVI_MAP_BINARY", "devmap"),
 		},
+		ExtraSkillDirs:    harness.ConfiguredExtraSkillDirs(),
 		WithholdBatch:     batchToolWithheld(reg),
 		ExecContainment:   execContainmentMode(reg),
 		KnownSecret:       knownSecretIn(toolScrubber, toolResolver),
