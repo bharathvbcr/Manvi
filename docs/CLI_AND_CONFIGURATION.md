@@ -260,6 +260,18 @@ is still honoured, because naming a root is a deliberate act.
 | `DC_VERIFY_LEAN_KERNEL` | DevCouncil's switch for the Lean kernel check, read here only to size the `dcverify` deadline. `auto` or `require` (any case; the only values `dcverify` accepts, and it fails closed on anything else, `1` and `true` included) raises the default deadline from 30s to the Lean step plus 60s, and at least 240s, so the kernel replay is not cut off. Any other value, or unset, leaves 30s. An explicit timeout always wins. |
 | `DC_LEAN_KERNEL_TIMEOUT_MS` | The Lean step in that sum, in milliseconds, clamped to 50..600000. Unset or not a whole number means 180000. Read only when `DC_VERIFY_LEAN_KERNEL` is on. |
 
+**Claude sandbox (isolation tiers).** Read when Manvi launches Claude Code as a coding agent (`codingagent/claude.go`). All of them are opt-in: with none set, Claude is launched exactly as before and reported as uncontained.
+
+| Variable | Effect |
+|---|---|
+| `MANVI_CLAUDE_SANDBOX` | `1` turns on Claude's own sandbox for the run. Manvi passes generated `--settings`: writes are confined to the worktree, discovered secret paths are denied, `failIfUnavailable` is on and `allowUnsandboxedCommands` is off. Ignored in `bypass` mode, which runs uncontained and is reported as `none`. |
+| `WAYLODE_ISOLATION_POSTURE` | Set by Waylode. `contained` has the same effect as `MANVI_CLAUDE_SANDBOX=1`. `container` tells Manvi it is already running inside an outer container, so the sandbox is reported as `workspaceWrite` without adding settings of its own. |
+| `WAYLODE_SANDBOX_OWNER` | Set by Waylode to name an outer sandbox that already contains this process: `oci_container`, `apple_microvm` or `remote_container`. Manvi then reports it rather than adding its own. |
+| `WAYLODE_CONTAINER_RUNTIME` | With `WAYLODE_ISOLATION_POSTURE=container`, `apple_container` reports the owner as the Apple microVM; anything else reports an OCI container. |
+| `WAYLODE_EGRESS_MODE` | With an outer container, `deny_all` reports network access as off. Manvi does not enforce it; the container does. |
+| `WAYLODE_ALLOWED_DOMAINS` | A comma-separated list of domains the generated Claude sandbox settings allow network access to. Read only when the sandbox is turned on as above. |
+| `CLAUDE_CONFIG_DIR` | Claude Code's own configuration directory. When it is set explicitly (for the run or in the environment), Manvi reads `settings.json` there only to report whether Claude's sandbox is enabled. It is never written, and the default `~/.claude` is not read. |
+
 **Terminal and display.** Conventions of the terminal, not of this harness, except
 `MANVI_FX`, `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS`.
 
