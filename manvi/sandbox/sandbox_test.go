@@ -289,11 +289,11 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 		}
 	}
 	for f, body := range map[string]string{
-		filepath.Join(homeDir, ".netrc"):         "secret",
-		filepath.Join(worktree, ".env"):          "TOKEN=1",
-		filepath.Join(worktree, ".git"):          "gitdir: " + worktreeAdmin + "\n",
+		filepath.Join(homeDir, ".netrc"):          "secret",
+		filepath.Join(worktree, ".env"):           "TOKEN=1",
+		filepath.Join(worktree, ".git"):           "gitdir: " + worktreeAdmin + "\n",
 		filepath.Join(worktreeAdmin, "commondir"): "../..\n",
-		filepath.Join(commonGit, "config"):       "[core]\n",
+		filepath.Join(commonGit, "config"):        "[core]\n",
 	} {
 		if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -418,18 +418,18 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 
 	const secretVal = "FAKE-SEATBELT-SECRET-42"
 	for f, body := range map[string]string{
-		filepath.Join(homeDir, ".ssh", "id_ed25519"):                                         secretVal,
-		filepath.Join(homeDir, ".netrc"):                                                     secretVal,
-		filepath.Join(homeDir, ".config", "gh", "hosts.yml"):                                 secretVal,
-		filepath.Join(homeDir, "Library", "Application Support", "Waylode", "trust.json"):    secretVal,
-		filepath.Join(homeDir, "Library", "Keychains", "login.keychain-db"):                  "KEYCHAIN_OK",
-		filepath.Join(worktree, ".git"):                                                      "gitdir: " + worktreeAdmin + "\n",
-		filepath.Join(worktreeAdmin, "commondir"):                                            "../..\n",
-		filepath.Join(worktreeAdmin, "config.worktree"):                                      "[core]\n",
-		filepath.Join(commonGit, "config"):                                                   "[core]\n\thooksPath = " + customHooks + "\n",
-		filepath.Join(worktree, ".env"):                                                      secretVal,
-		filepath.Join(worktree, "secrets", "token.txt"):                                      secretVal,
-		filepath.Join(worktree, "README.md"):                                                 "ORDINARY_OK\n",
+		filepath.Join(homeDir, ".ssh", "id_ed25519"):                                      secretVal,
+		filepath.Join(homeDir, ".netrc"):                                                  secretVal,
+		filepath.Join(homeDir, ".config", "gh", "hosts.yml"):                              secretVal,
+		filepath.Join(homeDir, "Library", "Application Support", "Waylode", "trust.json"): secretVal,
+		filepath.Join(homeDir, "Library", "Keychains", "login.keychain-db"):               "KEYCHAIN_OK",
+		filepath.Join(worktree, ".git"):                                                   "gitdir: " + worktreeAdmin + "\n",
+		filepath.Join(worktreeAdmin, "commondir"):                                         "../..\n",
+		filepath.Join(worktreeAdmin, "config.worktree"):                                   "[core]\n",
+		filepath.Join(commonGit, "config"):                                                "[core]\n\thooksPath = " + customHooks + "\n",
+		filepath.Join(worktree, ".env"):                                                   secretVal,
+		filepath.Join(worktree, "secrets", "token.txt"):                                   secretVal,
+		filepath.Join(worktree, "README.md"):                                              "ORDINARY_OK\n",
 	} {
 		if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -497,11 +497,11 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 		t.Errorf("core.hooksPath hook write succeeded under seatbelt")
 	}
 	for name, target := range map[string]string{
-		"common git hook":   filepath.Join(commonGit, "hooks", "pre-commit"),
-		"common git config": filepath.Join(commonGit, "config"),
-		"worktree git dir":  filepath.Join(worktreeAdmin, "hooks", "pre-commit"),
+		"common git hook":    filepath.Join(commonGit, "hooks", "pre-commit"),
+		"common git config":  filepath.Join(commonGit, "config"),
+		"worktree git dir":   filepath.Join(worktreeAdmin, "hooks", "pre-commit"),
 		"worktree commondir": filepath.Join(worktreeAdmin, "commondir"),
-		"config.worktree":   filepath.Join(worktreeAdmin, "config.worktree"),
+		"config.worktree":    filepath.Join(worktreeAdmin, "config.worktree"),
 	} {
 		if _, gErr := run(spec, "echo pwn >> "+target); gErr == nil {
 			t.Errorf("%s write succeeded under seatbelt", name)
@@ -522,7 +522,7 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	}
 
 	// 7. ProxyPort localhost rule parses and allows reaching localhost:<ProxyPort>.
-	ln, lnErr := net.Listen("tcp", "127.0.0.1:0")
+	ln, lnErr := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if lnErr != nil {
 		t.Fatal(lnErr)
 	}
@@ -611,7 +611,7 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	sockPath := filepath.Join(sockDir, "s.sock")
-	unixLn, err := net.Listen("unix", sockPath)
+	unixLn, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix %s: %v", sockPath, err)
 	}
@@ -627,7 +627,7 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 		}
 	}()
 
-	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	proxyLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,7 +646,7 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 		}
 	}()
 
-	otherLn, err := net.Listen("tcp", "127.0.0.1:0")
+	otherLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

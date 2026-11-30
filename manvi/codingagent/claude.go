@@ -1449,7 +1449,7 @@ func parseAllowedDomainsEnv() []string {
 
 func parseClaudeSettingsFromArgs(args []string) (sandbox.ClaudeSettings, bool) {
 	for i := 0; i < len(args); i++ {
-		val := ""
+		var val string
 		switch {
 		case args[i] == "--settings" && i+1 < len(args):
 			val = args[i+1]
