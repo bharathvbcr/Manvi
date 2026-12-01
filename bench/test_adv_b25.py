@@ -975,15 +975,29 @@ def p_reap():
                 PIDS.append(pp)
             except (OSError, ValueError):
                 pp = 0
+            # Whether the sysctl hides perl's environment is the host's call: it does
+            # under System Integrity Protection and does not where SIP is off (as on
+            # hosted CI runners). Either way the close must not be silent about it.
+            from mh import procscan
+            hidden = bool(pp) and not procscan._exec_environment(pp)
             sb4.close()
             time.sleep(0.3)
-            # Not killable (unattributable), so it must be REPORTED on the episode, never read as a clean close.
             listed = {u["pid"]: u for u in sb4.unverified}
-            check("test_adv_b25_a_setsid_hardened_binary_daemon_is_reported_unverified_not_silently_left",
-                  bool(pp) and _alive(pp) and pp in listed and "/perl" in listed[pp]["path"]
-                  and "cannot attribute" in listed[pp]["reason"], f"pid {pp} unverified={sorted(listed)}")
-            check("test_adv_b25_a_close_that_left_an_unattributed_process_is_not_a_clean_close",
-                  not sb4.clean_close, f"survivors={sb4.survivors} unverified={sorted(listed)}")
+            if hidden:
+                # Not killable (unattributable), so it must be REPORTED on the episode, never read as a clean close.
+                check("test_adv_b25_a_setsid_hardened_binary_daemon_is_reported_unverified_not_silently_left",
+                      bool(pp) and _alive(pp) and pp in listed and "/perl" in listed[pp]["path"]
+                      and "cannot attribute" in listed[pp]["reason"], f"pid {pp} unverified={sorted(listed)}")
+                check("test_adv_b25_a_close_that_left_an_unattributed_process_is_not_a_clean_close",
+                      not sb4.clean_close, f"survivors={sb4.survivors} unverified={sorted(listed)}")
+            else:
+                # Its environment carries the marker, so the reaper attributes and kills it.
+                check("test_adv_b25_a_setsid_daemon_whose_environment_is_readable_is_reaped_not_listed_unverified",
+                      bool(pp) and not _alive(pp) and pp not in listed,
+                      f"readable environment: pid {pp} alive={_alive(pp) if pp else None} unverified={sorted(listed)}")
+                check("test_adv_b25_a_close_whose_daemon_was_attributable_leaves_no_survivor",
+                      sb4.survivors == [] and sb4.reap_error is None,
+                      f"survivors={sb4.survivors} error={sb4.reap_error}")
     finally:
         for p in PIDS:
             try:
