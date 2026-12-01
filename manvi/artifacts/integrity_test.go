@@ -152,8 +152,10 @@ func TestAFailedWriteKeepsThePreviousRevision(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
 		// plan.md's entry lock stays: the lock file is never removed, so that two
-		// writers cannot lock two inodes of one name.
-		if e.Name() != "plan.md" && e.Name() != "plan.md.meta.json" && e.Name() != "."+"plan.md"+"."+lockNonce+".tmp" {
+		// writers cannot lock two inodes of one name. So does the directory's
+		// lock where the kernel cannot lock the directory itself (Windows): the
+		// Create above published under it (PublishOptions.AliasLock).
+		if e.Name() != "plan.md" && e.Name() != "plan.md.meta.json" && e.Name() != "."+"plan.md"+"."+lockNonce+".tmp" && e.Name() != dirLockName {
 			t.Errorf("a failed write left %q behind", e.Name())
 		}
 	}
