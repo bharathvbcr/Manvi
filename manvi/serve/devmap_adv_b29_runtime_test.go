@@ -543,10 +543,19 @@ func TestAdvB29RuntimeRootDeletedAndRecreatedGetsAFreshClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := p.ForRoot(root)
+	// The new directory is made while the old one still exists and renamed
+	// into place after the old one is gone, so the two are different
+	// directories on every filesystem. Removing and then making it again
+	// lets ext4 hand the freed inode straight back, and the test skipped on
+	// Linux.
+	fresh := root + ".recreated"
+	if err := os.Mkdir(fresh, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.RemoveAll(root); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(root, 0o700); err != nil {
+	if err := os.Rename(fresh, root); err != nil {
 		t.Fatal(err)
 	}
 	after, err := os.Stat(root)
