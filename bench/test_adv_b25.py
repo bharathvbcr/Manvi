@@ -871,17 +871,43 @@ def _alive(pid):
         return False
 
 
+# bwrap runs every episode command as PID 1 of a private PID namespace, so a
+# daemon the shell setsid()s away dies with the command, and the pid it can write
+# is a namespace pid that names some other process (or none) on the host.
+PID_NAMESPACED = toolmod.containment_backend() == "bwrap"
+
+
 def _start_daemon(sb, name):
-    """Run a double-forked, setsid'd python daemon in sb's shell; return its pid (or 0)."""
-    sb.run_shell(cmd="cat > $TMPDIR/d.py <<'EOF'\n" + DAEMON + "\nEOF\n")
+    """A double-forked, setsid'd python daemon carrying sb's episode marker; its host pid (or 0).
+
+    Where the episode shell has no PID namespace (macOS) the shell starts it, as a
+    model would. Under bwrap a daemon started there cannot outlive the command
+    (p_reap checks that separately), so the reaper is given one started beside the
+    episode with the marker every child of its shell inherits: what reap_marked
+    looks for, under a host pid the checks can follow.
+    """
     pidfile = os.path.join(sb.root, name)
-    sb.run_shell(cmd=f"python3 $TMPDIR/d.py '{pidfile}' </dev/null >/dev/null 2>&1; sleep 0.5")
+    if PID_NAMESPACED:
+        # The episode's shell has run, which is what puts its marker out: a scope
+        # whose shell never ran has nothing to reap and skips the scan.
+        sb.run_shell(cmd="true")
+        script = os.path.join(sb.root, "d.py")
+        open(script, "w").write(DAEMON)
+        from mh import procscan
+        subprocess.run([sys.executable, script, pidfile], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=30,
+                       env={**os.environ, procscan.MARKER_VAR: sb.scope.marker})
+        time.sleep(0.5)
+    else:
+        sb.run_shell(cmd="cat > $TMPDIR/d.py <<'EOF'\n" + DAEMON + "\nEOF\n")
+        sb.run_shell(cmd=f"python3 $TMPDIR/d.py '{pidfile}' </dev/null >/dev/null 2>&1; sleep 0.5")
     try:
         pid = int(open(pidfile).read())
     except (OSError, ValueError):
         return 0
     PIDS.append(pid)
     return pid
+
 
 
 def p_procscan_units():
@@ -932,6 +958,19 @@ guarded("test_adv_b25_procscan_units", p_procscan_units)
 def p_reap():
     """Episode end kills what setsid'd away, only that episode's, and says so when it cannot."""
     try:
+        if PID_NAMESPACED:
+            # The namespace, not the reaper, is what ends a daemon the shell itself
+            # setsid()s away: once the command returns nothing carries the marker.
+            from mh import procscan
+            sb0, _ = sandbox_for(CRYPTIC)
+            sb0.run_shell(cmd="cat > $TMPDIR/d.py <<'EOF'\n" + DAEMON + "\nEOF\n")
+            pf0 = os.path.join(sb0.root, "d0.pid")
+            sb0.run_shell(cmd=f"python3 $TMPDIR/d.py '{pf0}' </dev/null >/dev/null 2>&1; sleep 0.5")
+            started = os.path.exists(pf0)
+            left = procscan.marked_pids(sb0.scope.marker)
+            check("test_adv_b25_a_shell_setsid_daemon_dies_with_the_commands_pid_namespace",
+                  started and left == [], f"started={started} marked after the command={left}")
+            sb0.close()
         sb1, _ = sandbox_for(CRYPTIC)
         sb2, _ = sandbox_for(CRYPTIC)
         d1, d2 = _start_daemon(sb1, "d1.pid"), _start_daemon(sb2, "d2.pid")
