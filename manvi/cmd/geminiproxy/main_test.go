@@ -25,6 +25,9 @@ func TestProxyRecordsBodyAndHeaderNamesWithoutHeaderValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Closed before t.TempDir's cleanup removes it (cleanups run last-first):
+	// Windows will not delete a file that is still open.
+	t.Cleanup(func() { _ = capture.Close() })
 	// Closed before the temp directory goes: Windows will not remove a file
 	// that is still open.
 	t.Cleanup(func() { _ = capture.Close() })
@@ -66,6 +69,9 @@ func TestProxyReportsUpstreamTransportFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Closed before t.TempDir's cleanup removes it (cleanups run last-first):
+	// Windows will not delete a file that is still open.
+	t.Cleanup(func() { _ = capture.Close() })
 	// Closed before the temp directory goes: Windows will not remove a file
 	// that is still open.
 	t.Cleanup(func() { _ = capture.Close() })
@@ -109,6 +115,9 @@ func TestCaptureDropsTheQueryAndStillForwardsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Closed before t.TempDir's cleanup removes it (cleanups run last-first):
+	// Windows will not delete a file that is still open.
+	t.Cleanup(func() { _ = capture.Close() })
 	p := &proxy{capture: capture, upstream: upstream.URL, client: upstream.Client()}
 	for _, query := range []string{"key=query-key-value&alt=sse", "bare-key-token-value"} {
 		rec := httptest.NewRecorder()
@@ -143,6 +152,9 @@ func TestTransportFailureLeavesNoKeyInTheCaptureOrTheReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Closed before t.TempDir's cleanup removes it (cleanups run last-first):
+	// Windows will not delete a file that is still open.
+	t.Cleanup(func() { _ = capture.Close() })
 	p := &proxy{capture: capture, upstream: dead.URL, client: &http.Client{}}
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1beta/interactions?key=query-key-value", strings.NewReader("{}")))
