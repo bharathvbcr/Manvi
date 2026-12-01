@@ -647,6 +647,46 @@
         "go-test"
       ],
       "why": "Environment-dependent (b31-adv): APFS refuses a non-UTF-8 directory name (mkdir: illegal byte sequence), so the test cannot build its fixture on macOS and skips; Linux filesystems accept the name and run it."
+    },
+    {
+      "test": "github.com/bharathvbcr/Manvi/manvi/devcouncil.TestWorkspaceContainmentRunsLive",
+      "os": [
+        "ubuntu-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "ContainmentWorkspace is the darwin seatbelt seam (sandbox-exec), as for TestExecCommandRunsContainedLive; Linux has no sandbox-exec, so requireSeatbelt skips the live check there; macos-latest runs it. Unmasked 2026-12-01 (run 46734397329), when this leg first got past go test to the skip check."
+    },
+    {
+      "test": "github.com/bharathvbcr/Manvi/manvi/sandbox.TestSeatbeltWorkspaceIsolationLive",
+      "os": [
+        "ubuntu-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "A live check of the macOS Seatbelt profile through sandbox-exec, which exists only on darwin, so the test skips on any other OS; macos-latest runs it. Unmasked 2026-12-01 (run 46734397329)."
+    },
+    {
+      "test": "github.com/bharathvbcr/Manvi/manvi/sandbox.TestSeatbeltAllowlistBlocksUnixSocketLive",
+      "os": [
+        "ubuntu-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "A live check of the macOS Seatbelt profile through sandbox-exec, which exists only on darwin, so the test skips on any other OS; macos-latest runs it. Unmasked 2026-12-01 (run 46734397329)."
+    },
+    {
+      "test": "github.com/bharathvbcr/Manvi/manvi/serve.TestAdvB29RuntimeCaseVariantOfARootIsTheSameEntry",
+      "os": [
+        "ubuntu-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "Asserts that two case spellings of one root share a warm client, which only a case-insensitive volume can make one directory. The Linux runner's filesystem is case-sensitive, so the lower-case spelling does not exist and the test skips; macos-latest (APFS) runs it. Unmasked 2026-12-01 (run 46734397329)."
     }
   ],
   "fuzz_floors": [
