@@ -367,3 +367,22 @@ gate_nilaway_count() {
   fi
   printf '%s' "$found"
 }
+
+# crates_target_dir
+#
+# Prints where cargo puts what it builds in crates/: CARGO_TARGET_DIR when set,
+# resolved against crates/ when relative (cargo runs there and resolves a
+# relative value against its working directory), and crates/target otherwise.
+# A lane exports its own CARGO_TARGET_DIR (one target directory per lane); a gate
+# that assumed crates/target then found no dcstore after a build that had
+# succeeded, and failed with "No such file or directory".
+crates_target_dir() {
+  local dir="${CARGO_TARGET_DIR:-}"
+  if [[ -z "$dir" ]]; then
+    printf 'crates/target\n'
+  elif [[ "$dir" == /* ]]; then
+    printf '%s\n' "$dir"
+  else
+    printf 'crates/%s\n' "$dir"
+  fi
+}

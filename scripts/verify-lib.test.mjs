@@ -680,3 +680,31 @@ for (const shell of ["/bin/bash", "bash"]) {
     assert.equal(runOnExit("VERDICT_REACHED=1\nexit 0", shell).status, 0);
   });
 }
+
+// ---------------------------------------------------------------- cargo target
+
+/** Runs crates_target_dir with CARGO_TARGET_DIR set to value (undefined: unset). */
+function targetDir(value) {
+  const env = { ...process.env };
+  delete env.CARGO_TARGET_DIR;
+  if (value !== undefined) env.CARGO_TARGET_DIR = value;
+  const run = spawnSync("bash", ["-c", 'set -euo pipefail\nsource "$1"\ncrates_target_dir', "gate", LIB], { encoding: "utf8", env });
+  return { status: run.status, out: run.stdout.trim(), err: run.stderr };
+}
+
+// A lane exports its own CARGO_TARGET_DIR, and cargo (run in crates/) builds
+// there. The gate read crates/target/debug/dcstore regardless and failed with
+// "No such file or directory" after a build that had succeeded.
+test("the crates target directory follows CARGO_TARGET_DIR the way cargo does", () => {
+  assert.deepEqual(targetDir(undefined), { status: 0, out: "crates/target", err: "" });
+  assert.deepEqual(targetDir(""), { status: 0, out: "crates/target", err: "" });
+  assert.deepEqual(targetDir("/lane/target-pin"), { status: 0, out: "/lane/target-pin", err: "" });
+  // cargo resolves a relative value against its working directory, crates/.
+  assert.deepEqual(targetDir("out/t"), { status: 0, out: "crates/out/t", err: "" });
+});
+
+test("verify.sh names no Rust binary under a hard-coded crates/target", () => {
+  const body = readFileSync(path.join(ROOT, "verify.sh"), "utf8");
+  const hard = body.split("\n").map((l, i) => [i + 1, l]).filter(([, l]) => /crates\/target\/(debug|release)\//.test(l) && !/^\s*#/.test(l));
+  assert.deepEqual(hard, [], "resolve it through crates_target_dir");
+});

@@ -272,6 +272,8 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 # shellcheck source=scripts/verify-lib.sh
 source scripts/verify-lib.sh
+# The debug binaries cargo builds in crates/, wherever CARGO_TARGET_DIR puts them.
+RUST_DEBUG="$(crates_target_dir)/debug"
 # shellcheck source=scripts/tool-versions.env
 source scripts/tool-versions.env
 
@@ -775,7 +777,7 @@ tmpdb="$(mktemp -d)/state.sqlite"
 # which is the same class as every other "a check that could not run answered
 # like one that passed" defect in this file. The order below is now load-bearing
 # rather than incidental: a writing command creates, and health only reads.
-if crates/target/debug/dcstore --db "$(mktemp -d)/absent.sqlite" health >/dev/null 2>&1; then
+if "$RUST_DEBUG/dcstore" --db "$(mktemp -d)/absent.sqlite" health >/dev/null 2>&1; then
   fail "dcstore health reported a database that does not exist as healthy"
 fi
 printf '    covered: health refuses a store that does not exist rather than creating one\n'
@@ -783,10 +785,10 @@ printf '    covered: health refuses a store that does not exist rather than crea
 # Since store schema 10 a lease is refused for a task that is not a workbench
 # item of the repository, and the refusal is an `{"ok":false,…}` reply with exit
 # status 0. So the task is seeded first, and every call is judged by its reply.
-gate_seed_task crates/target/debug/dcstore "$tmpdb" VERIFY-1 || fail "dcstore could not seed VERIFY-1"
-gate_store_ok crates/target/debug/dcstore --db "$tmpdb" acquire --task VERIFY-1 --owner gate --ttl-seconds 60 >/dev/null \
+gate_seed_task "$RUST_DEBUG/dcstore" "$tmpdb" VERIFY-1 || fail "dcstore could not seed VERIFY-1"
+gate_store_ok "$RUST_DEBUG/dcstore" --db "$tmpdb" acquire --task VERIFY-1 --owner gate --ttl-seconds 60 >/dev/null \
   || fail "dcstore acquire"
-crates/target/debug/dcstore --db "$tmpdb" health >/dev/null || fail "dcstore health"
+"$RUST_DEBUG/dcstore" --db "$tmpdb" health >/dev/null || fail "dcstore health"
 if command -v sqlite3 >/dev/null; then
   held="$(sqlite3 "$tmpdb" "SELECT task_id FROM task_leases WHERE status='active';")"
   [[ "$held" == "VERIFY-1" ]] || fail "an independent reader saw '$held', not VERIFY-1"
@@ -807,8 +809,8 @@ fi
 # a conflicting one by the schema itself, Rust releases, Python sees it gone.
 step "Cross-language — Python interop"
 interopdb="$(mktemp -d)/state.sqlite"
-gate_seed_task crates/target/debug/dcstore "$interopdb" INTEROP-1 || fail "dcstore could not seed INTEROP-1"
-interop_acquire="$(gate_store_ok crates/target/debug/dcstore --db "$interopdb" acquire \
+gate_seed_task "$RUST_DEBUG/dcstore" "$interopdb" INTEROP-1 || fail "dcstore could not seed INTEROP-1"
+interop_acquire="$(gate_store_ok "$RUST_DEBUG/dcstore" --db "$interopdb" acquire \
   --task INTEROP-1 --owner rust --ttl-seconds 60)" \
   || fail "dcstore could not acquire the interop lease"
 interop_token="$(printf '%s' "$interop_acquire" \
@@ -844,7 +846,7 @@ finally:
 conn.close()
 PY
 printf '    covered: Python reads the lease Rust wrote, and the schema refuses it a second one\n'
-gate_store_ok crates/target/debug/dcstore --db "$interopdb" release --task INTEROP-1 --token "$interop_token" >/dev/null \
+gate_store_ok "$RUST_DEBUG/dcstore" --db "$interopdb" release --task INTEROP-1 --token "$interop_token" >/dev/null \
   || fail "dcstore could not release the interop lease"
 python3 - "$interopdb" <<'PY' || fail "Python still sees an active lease after Rust released it"
 import sqlite3, sys
@@ -869,14 +871,14 @@ printf '    covered: Python stdlib sqlite3 agrees with dcstore; the deleted Pyth
 step "Verifier — rigor gates fire"
 (cd crates && cargo build -q -p dc-verify --bin dcverify) || fail "building dcverify"
 rigor_out="$(printf 'diff --git a/src/a.go b/src/a.go\n--- a/src/a.go\n+++ b/src/a.go\n@@ -1,1 +1,2 @@\n package a\n+const k = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAA"\n' \
-  | crates/target/debug/dcverify check --planned 'src/a.go')"
+  | "$RUST_DEBUG/dcverify" check --planned 'src/a.go')"
 grep -q '"gate":"secret_scan"' <<<"$rigor_out" || fail "the secret scanner did not fire on a planted credential"
 grep -q '"severity":"blocking"' <<<"$rigor_out" || fail "a planted credential did not produce a blocking finding"
 grep -q 'AAAAAAAAAAAAAAAAAAAAAAAAAAAA' <<<"$rigor_out" && fail "the finding reproduced the credential it found"
 printf '    covered: a planted credential blocks, and the finding does not quote it\n'
 
 # A malformed diff must be an error, never an empty clean result.
-if printf 'this is not a diff\n' | crates/target/debug/dcverify check --planned 'src/a.go' >/dev/null 2>&1; then
+if printf 'this is not a diff\n' | "$RUST_DEBUG/dcverify" check --planned 'src/a.go' >/dev/null 2>&1; then
   fail "input that is not a diff parsed as a clean empty result"
 fi
 printf '    covered: unparseable input is an error, not an empty pass\n'
@@ -890,11 +892,11 @@ covdiff="$(printf 'diff --git a/gate/gate.go b/gate/gate.go\n--- a/gate/gate.go\
 tmpcov="$(mktemp)"
 printf 'mode: set\nmanvi/gate/gate.go:10.1,10.10 1 1\n' > "$tmpcov"
 
-blind="$(printf '%s' "$covdiff" | crates/target/debug/dcverify check --planned 'gate/gate.go')"
+blind="$(printf '%s' "$covdiff" | "$RUST_DEBUG/dcverify" check --planned 'gate/gate.go')"
 grep -q '"coverage_unmeasured":\["gate/gate.go"\]' <<<"$blind" \
   || fail "with no profile, the changed file must be reported unmeasured: $blind"
 
-measured="$(printf '%s' "$covdiff" | crates/target/debug/dcverify check --planned 'gate/gate.go' --coverage "$tmpcov")"
+measured="$(printf '%s' "$covdiff" | "$RUST_DEBUG/dcverify" check --planned 'gate/gate.go' --coverage "$tmpcov")"
 grep -q '"coverage_unmeasured":\[\]' <<<"$measured" \
   || fail "with a profile, the file must no longer be unmeasured: $measured"
 grep -q '"uncovered_lines":\[11\]' <<<"$measured" \
@@ -904,7 +906,7 @@ printf '    covered: no profile reports unmeasured; a real profile distinguishes
 # A broken profile must degrade the gate rather than report every line as
 # unexercised, which would turn a pipeline fault into a wall of false gaps.
 printf 'not a coverage file\n' > "$tmpcov"
-if printf '%s' "$covdiff" | crates/target/debug/dcverify check --planned 'gate/gate.go' --coverage "$tmpcov" >/dev/null 2>&1; then
+if printf '%s' "$covdiff" | "$RUST_DEBUG/dcverify" check --planned 'gate/gate.go' --coverage "$tmpcov" >/dev/null 2>&1; then
   fail "an unreadable coverage file was accepted as a measurement of zero"
 fi
 rm -f "$tmpcov"
@@ -927,7 +929,7 @@ printf 'func generated() { verifyNeedle() }\n' > "$grepdir/build/generated.go"
 printf 'verifyNeedle\n' > "$grepdir/.git/config"
 printf 'verifyNeedle\n' > "$grepdir/.devcouncil/log.json"
 
-grep_run() { printf '%s' "$1" | crates/target/debug/dcgrep search; }
+grep_run() { printf '%s' "$1" | "$RUST_DEBUG/dcgrep" search; }
 
 default_out="$(grep_run "{\"pattern\":\"verifyNeedle\",\"root\":\"$grepdir\"}")" \
   || fail "a valid search failed: $default_out"
@@ -954,7 +956,7 @@ fi
 if grep_run "{\"pattern\":\"verifyNeedle\",\"root\":\"$grepdir\",\"path\":\"../..\"}" >/dev/null 2>&1; then
   fail "a search root outside the repository was walked instead of refused"
 fi
-if printf 'not json\n' | crates/target/debug/dcgrep search >/dev/null 2>&1; then
+if printf 'not json\n' | "$RUST_DEBUG/dcgrep" search >/dev/null 2>&1; then
   fail "a malformed request was accepted"
 fi
 printf '    covered: a bad pattern, an uncontained root and a malformed request all error rather than return zero matches\n'
@@ -964,7 +966,7 @@ printf '    covered: a bad pattern, an uncontained root and a malformed request 
 # which one is about the tree it is editing. That is not hypothetical: while
 # only grep honoured ignore rules, find_files reported dist/generated.go and
 # grep would never open it.
-listed="$(printf '%s' "{\"root\":\"$grepdir\"}" | crates/target/debug/dcgrep files)" \
+listed="$(printf '%s' "{\"root\":\"$grepdir\"}" | "$RUST_DEBUG/dcgrep" files)" \
   || fail "listing failed: $listed"
 grep -q '"src/handler.go"' <<<"$listed" || fail "the listing must name the source file: $listed"
 grep -q '"build/generated.go"' <<<"$listed" && fail "the listing must honour ignore rules: $listed"
@@ -978,19 +980,19 @@ printf '    covered: the file listing and the search walk one tree, under one se
 big_request="$(mktemp)"
 python3 -c "import sys; sys.stdout.write('{\"pattern\":\"x\",\"root\":\"'+sys.argv[1]+'\",\"pad\":\"'+'A'*2000000+'\"}')" \
   "$grepdir" > "$big_request"
-if crates/target/debug/dcgrep search < "$big_request" >/dev/null 2>&1; then
+if "$RUST_DEBUG/dcgrep" search < "$big_request" >/dev/null 2>&1; then
   fail "a request over the size limit was accepted"
 fi
 rm -f "$big_request"
 
 long_pattern="$(python3 -c "import json,sys; sys.stdout.write(json.dumps({'pattern':'a'*5000,'root':sys.argv[1]}))" "$grepdir")"
-if printf '%s' "$long_pattern" | crates/target/debug/dcgrep search >/dev/null 2>&1; then
+if printf '%s' "$long_pattern" | "$RUST_DEBUG/dcgrep" search >/dev/null 2>&1; then
   fail "a pattern over the length limit was accepted"
 fi
 
 for explode in 'a{1000}{1000}' '((((a{50}){50}){50}){50})'; do
   payload="$(python3 -c "import json,sys; sys.stdout.write(json.dumps({'pattern':sys.argv[1],'root':sys.argv[2]}))" "$explode" "$grepdir")"
-  if printf '%s' "$payload" | crates/target/debug/dcgrep search >/dev/null 2>&1; then
+  if printf '%s' "$payload" | "$RUST_DEBUG/dcgrep" search >/dev/null 2>&1; then
     fail "a pattern compiling past the size ceiling was accepted: $explode"
   fi
 done
@@ -1001,11 +1003,11 @@ printf '    covered: request size, pattern length and compiled-regex size are al
 blinddir="$(mktemp -d)"
 printf '*\n' > "$blinddir/.gitignore"
 printf 'verifyNeedle\n' > "$blinddir/code.go"
-blind="$(printf '%s' "{\"pattern\":\"verifyNeedle\",\"root\":\"$blinddir\"}" | crates/target/debug/dcgrep search)" \
+blind="$(printf '%s' "{\"pattern\":\"verifyNeedle\",\"root\":\"$blinddir\"}" | "$RUST_DEBUG/dcgrep" search)" \
   || fail "search failed: $blind"
 grep -q '"files_searched":0' <<<"$blind" \
   || fail "a search that opened nothing must report zero files searched: $blind"
-reached="$(printf '%s' "{\"pattern\":\"verifyNeedle\",\"root\":\"$blinddir\",\"include_ignored\":true}" | crates/target/debug/dcgrep search)"
+reached="$(printf '%s' "{\"pattern\":\"verifyNeedle\",\"root\":\"$blinddir\",\"include_ignored\":true}" | "$RUST_DEBUG/dcgrep" search)"
 grep -q '"count":1' <<<"$reached" \
   || fail "include_ignored must reach a file the rules hid: $reached"
 rm -rf "$blinddir"
