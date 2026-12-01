@@ -454,7 +454,10 @@ func TestAnUnreadableTrustFileRefusesRatherThanAllowing(t *testing.T) {
 // what it would run: otherwise an authorized server could start forwarding the
 // harness's model key without needing to be authorized again.
 func TestTheFingerprintCoversTheForwardedEnvironment(t *testing.T) {
-	base := ServerConfig{Name: "s", Command: "/bin/echo", Args: []string{"hi"}}
+	// An absolute command, so the cwd below decides nothing about what runs.
+	// "/bin/echo" has no volume on Windows: it is a drive-relative path there,
+	// and the fingerprint rightly covers the cwd of a relative command.
+	base := ServerConfig{Name: "s", Command: filepath.Join(os.TempDir(), "bin", "echo"), Args: []string{"hi"}}
 	withPass := base
 	withPass.EnvPassthrough = []string{"ANTHROPIC_API_KEY"}
 	withEnv := base
