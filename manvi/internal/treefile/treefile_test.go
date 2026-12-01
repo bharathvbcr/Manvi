@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -138,7 +139,13 @@ func TestReadFileBoundsAndRefusals(t *testing.T) {
 	}
 	write("ok.md", "hello")
 	write("big.md", strings.Repeat("x", 100))
-	write("naïve\nname.md", "odd name")
+	// A line break is a legal file-name character on unix and not on NTFS, so
+	// the odd name keeps it only where the platform allows one.
+	oddName := "naïve\nname.md"
+	if runtime.GOOS == "windows" {
+		oddName = "naïve name.md"
+	}
+	write(oddName, "odd name")
 	link(t, secret, filepath.Join(anchor, "out.md"))
 	link(t, "ok.md", filepath.Join(anchor, "in.md"))
 	link(t, filepath.Join(outside, "absent"), filepath.Join(anchor, "dangling.md"))
@@ -153,7 +160,7 @@ func TestReadFileBoundsAndRefusals(t *testing.T) {
 	if got, err := ReadFile(root, "ok.md", o); err != nil || string(got) != "hello" {
 		t.Fatalf("ok.md: %q %v", got, err)
 	}
-	if got, err := ReadFile(root, "naïve\nname.md", o); err != nil || string(got) != "odd name" {
+	if got, err := ReadFile(root, oddName, o); err != nil || string(got) != "odd name" {
 		t.Fatalf("odd name: %q %v", got, err)
 	}
 	if _, err := ReadFile(root, "absent.md", o); !errors.Is(err, fs.ErrNotExist) {
@@ -292,8 +299,14 @@ func TestExactPermIsAppliedDespiteTheUmask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := info.Mode().Perm(); got != 0o664 {
-		t.Fatalf("mode %v, want 0664", got)
+	// Windows keeps one permission bit, the read-only attribute, which follows
+	// the owner's write bit; Go reports a writable file as 0666 there.
+	want := fs.FileMode(0o664)
+	if runtime.GOOS == "windows" {
+		want = 0o666
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("mode %v, want %v", got, want)
 	}
 }
 
