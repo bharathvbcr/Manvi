@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -118,9 +120,17 @@ func TestAdvB31StreamedListingFindsSecretFilesInEveryState(t *testing.T) {
 	write(t, f.root, ".gitignore", "ignored-dir/\n")
 	write(t, f.root, "ignored-dir/.env", "IGNORED_KEY=sk-ignored-AUDITvalueCCCCCCCCCCCC\n")
 	write(t, f.root, "secrets/inner.txt", "INNER_KEY=sk-inner-AUDITvalueDDDDDDDDDDDDD\n")
-	names := []string{"nl\nname/.env", "tab\tname/.env", "-dash/.env", "--help/.env", " space lead/.env", "unié/.env"}
-	for i, n := range names {
+	all := []string{"nl\nname/.env", "tab\tname/.env", "-dash/.env", "--help/.env", " space lead/.env", "unié/.env"}
+	var names []string
+	for i, n := range all {
+		// Windows refuses a control character in a file name, so the newline and
+		// tab names cannot exist there; every other platform must create them.
+		if runtime.GOOS == "windows" && strings.ContainsAny(n, "\n\t") {
+			t.Logf("%q: Windows file names cannot hold a control character; not created", n)
+			continue
+		}
 		write(t, f.root, n, fmt.Sprintf("AWK_KEY=sk-awk-AUDITvalue%02dEEEEEEEEEEEEE\n", i))
+		names = append(names, n)
 	}
 	set, err := f.reg.collectSecretFiles(t.Context())
 	if err != nil {
@@ -150,6 +160,15 @@ func TestAdvB31StreamedListingNonUTF8Name(t *testing.T) {
 	}
 	if err := os.WriteFile(path, []byte("BAD_KEY=sk-bad-AUDITvalueFFFFFFFFFFFFFFF\n"), 0o600); err != nil {
 		t.Skipf("this filesystem cannot create a non-UTF-8 file name: %v", err)
+	}
+	// Windows names are UTF-16: the create succeeds but stores U+FFFD for each
+	// invalid byte, so no non-UTF-8 name exists to be listed.
+	entries, err := os.ReadDir(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == filepath.Dir(bad) }) {
+		t.Skipf("this filesystem did not keep the non-UTF-8 name byte for byte (it holds %q)", dirNames(entries))
 	}
 	set, err := f.reg.collectSecretFiles(t.Context())
 	if err != nil {
@@ -540,3 +559,11 @@ func TestAdvB31StreamedListingNonUTF8TrackedName(t *testing.T) {
 }
 
 var _ = fmt.Sprint
+
+func dirNames(entries []os.DirEntry) []string {
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
