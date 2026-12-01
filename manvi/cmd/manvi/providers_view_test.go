@@ -238,6 +238,8 @@ func TestProviderColoursFollowTheStatusVocabulary(t *testing.T) {
 func TestProvidersReportsEmptyModelLocalServerAndActiveDefault(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	// os.UserHomeDir reads USERPROFILE on Windows, not HOME.
+	t.Setenv("USERPROFILE", home)
 	if err := os.WriteFile(filepath.Join(home, ".anthropic-accounts"), []byte("main\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
