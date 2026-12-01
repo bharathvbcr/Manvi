@@ -470,9 +470,12 @@ func TestTheFingerprintCoversTheForwardedEnvironment(t *testing.T) {
 	if Fingerprint(base) != Fingerprint(base) {
 		t.Error("the fingerprint is not stable")
 	}
-	// Cwd is deliberately excluded so an authorization survives a re-clone.
+	// An absolute cwd is deliberately excluded so an authorization survives a
+	// re-clone. "/somewhere/else" is not absolute on Windows (it has no volume)
+	// and is covered there as a repository-relative spelling, so the path is
+	// built absolute for the platform.
 	moved := base
-	moved.Cwd = "/somewhere/else"
+	moved.Cwd = filepath.Join(os.TempDir(), "somewhere", "else")
 	if Fingerprint(base) != Fingerprint(moved) {
 		t.Error("the fingerprint changed with cwd; an authorization would not survive a re-checkout")
 	}
