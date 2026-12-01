@@ -1,6 +1,7 @@
 package devcouncil
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -165,7 +166,9 @@ func devmapFailingDeps(args []string, failFile string) int {
 // other command to the real git unchanged.
 func gitListing(args []string, spec standinSpec) int {
 	if !slices.Contains(args, "ls-files") || spec.Listing == nil {
-		cmd := exec.Command(spec.RealGit, args...) // #nosec G204 -- the git this test found on PATH, with the caller's arguments
+		// A stand-in is a process of its own with nothing to cancel it but
+		// its caller, which kills it; Background is the honest context.
+		cmd := exec.CommandContext(context.Background(), spec.RealGit, args...) // #nosec G204 -- the git this test found on PATH, with the caller's arguments
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		err := cmd.Run()
 		var exit *exec.ExitError
