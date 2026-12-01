@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -201,7 +202,10 @@ func TestEditInExternalEditorRoundTripSanitizeAndCleanup(t *testing.T) {
 	if !strings.HasPrefix(filepath.Base(tmpPath), "manvi-prompt-") || !strings.HasSuffix(tmpPath, ".md") {
 		t.Fatalf("unexpected temp path %q", tmpPath)
 	}
-	if seenPerm&0o077 != 0 {
+	// Windows has no group/other mode bits to read: every writable file
+	// reports 0666 there, and the temp file's privacy is the ACL it inherits
+	// from the user's own temp directory.
+	if runtime.GOOS != "windows" && seenPerm&0o077 != 0 {
 		t.Fatalf("temp file permissions %o are accessible to group/other", seenPerm)
 	}
 	if seenInitial != "draft text" {
