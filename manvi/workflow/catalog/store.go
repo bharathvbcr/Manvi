@@ -98,11 +98,16 @@ func (s Store) Put(p *workflow.Program) (Entry, error) {
 	}
 	defer dir.Close()
 	name := c.Revision + ".json"
-	if err := treefile.CheckAlias(dir, name); err != nil {
-		return Entry{}, fmt.Errorf("catalog revision %q of %q: %w", c.Revision, c.ID, err)
-	}
 	entry := draftEntry(c.ID, c.Revision, p.Digest(), c.Description, filepath.Join(s.Root, c.ID, name))
-	if err := publish(dir, name, p.Bytes(), false); err != nil {
+	// A revision that differs from an existing one only in case is one file on a
+	// case-insensitive file system and two on any other. The check and the link
+	// are one step under the identity directory's lock, so two writers of two
+	// spellings have one winner either way, and the existing revision keeps the
+	// spelling it was stored with.
+	if err := publishNew(dir, name, p.Bytes()); err != nil {
+		if errors.Is(err, treefile.ErrAliased) {
+			return Entry{}, fmt.Errorf("catalog revision %q of %q: %w", c.Revision, c.ID, err)
+		}
 		if errors.Is(err, ErrPublishedUnsynced) {
 			// Published: the entry is real and comes back beside the error.
 			return entry, err

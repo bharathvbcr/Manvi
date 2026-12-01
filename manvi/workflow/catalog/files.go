@@ -329,6 +329,19 @@ func publish(root *os.Root, name string, raw []byte, replace bool) error {
 	return treefile.Publish(root, name, raw, treefile.PublishOptions{Perm: 0o600, Replace: replace, SyncDir: syncDir})
 }
 
+// revisionLockName is the lock in an identity directory under which a new
+// revision is checked against the spellings already there and linked into place
+// (treefile.PublishOptions.AliasLock). Where the kernel locks the directory
+// itself no file is made; elsewhere this file is, and it is not a revision (no
+// ".json" suffix), so listing skips it. It is never removed.
+const revisionLockName = ".revisions.lock"
+
+// publishNew publishes an immutable revision: by link, never replacing, and
+// refused with treefile.ErrAliased when another spelling of name is there.
+func publishNew(root *os.Root, name string, raw []byte) error {
+	return treefile.Publish(root, name, raw, treefile.PublishOptions{Perm: 0o600, SyncDir: syncDir, AliasLock: revisionLockName})
+}
+
 // ErrPublishedUnsynced is the answer of a catalog write that took effect but
 // whose directory sync failed, so after a crash the new name might not be
 // there. It is the same sentinel artifacts and bootstrap report, and the same

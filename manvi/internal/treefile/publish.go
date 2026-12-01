@@ -35,6 +35,16 @@ type PublishOptions struct {
 	SyncFile func(*os.File) error
 	// SyncDir flushes dir after the name lands. Nil is syncdir.Root.
 	SyncDir func(dir *os.Root) error
+	// AliasLock, for a store whose names must not alias, is the lock name (see
+	// ChildAliasSafe) under which the new name is checked with CheckAlias and
+	// published: the check and the link are one step under the exclusive kernel
+	// lock on dir, so two creators of two spellings of one name, in this process
+	// or another, have one winner and one ErrAliased. Without it a file system
+	// that does not fold case (ext4, case-sensitive APFS) lets both spellings
+	// land, because the link that arbitrates an exact name sees two names. It
+	// needs Replace to be false: a replace keeps the spelling that is already
+	// there.
+	AliasLock string
 }
 
 // stageName is the temporary sibling a publish builds: ".<name>.<16 hex>.tmp".
@@ -63,6 +73,21 @@ func Publish(dir *os.Root, name string, data []byte, o PublishOptions) (result e
 	}
 	if o.Perm == 0 {
 		o.Perm = 0o644
+	}
+	if o.AliasLock != "" {
+		if o.Replace {
+			return fmt.Errorf("treefile: publishing %s: an alias-safe publish creates a name and cannot replace one", name)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), aliasLockWait)
+		defer cancel()
+		unlock, err := lockParent(ctx, dir, o.AliasLock)
+		if err != nil {
+			return fmt.Errorf("treefile: locking %s to publish %s: %w", o.AliasLock, name, err)
+		}
+		defer unlock()
+		if err := CheckAlias(dir, name); err != nil {
+			return err
+		}
 	}
 	syncFile := o.SyncFile
 	if syncFile == nil {

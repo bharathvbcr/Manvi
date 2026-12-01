@@ -931,7 +931,7 @@ func (s *Store) writeContained(full string, data []byte, perm os.FileMode, exclu
 			return fmt.Errorf("artifacts: refusing to write %s: not a regular file", base)
 		}
 	}
-	err = treefile.Publish(dir, base, data, treefile.PublishOptions{
+	opts := treefile.PublishOptions{
 		Perm:     perm,
 		Replace:  !exclusive,
 		SyncFile: syncFile,
@@ -941,10 +941,20 @@ func (s *Store) writeContained(full string, data []byte, perm os.FileMode, exclu
 			}
 			return syncdir.Root(d)
 		},
-	})
+	}
+	if exclusive {
+		// A new name is checked against its spellings and published under the
+		// directory's lock, the one ChildAliasSafe takes for subdirectories, so
+		// two creators of "Foo" and "foo" have one winner on a file system that
+		// does not fold case as well as on one that does.
+		opts.AliasLock = dirLockName
+	}
+	err = treefile.Publish(dir, base, data, opts)
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, treefile.ErrAliased):
+		return fmt.Errorf("artifacts: refusing %q: %w", base, err)
 	case exclusive && errors.Is(err, fs.ErrExist):
 		return fmt.Errorf("artifacts: artifact %q %w; use Update to modify", base, ErrExists)
 	}
