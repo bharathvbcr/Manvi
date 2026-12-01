@@ -55,6 +55,9 @@ type harness struct {
 	stderr   bytes.Buffer
 	// failStdout replaces stdout with a writer that always errors.
 	failStdout bool
+	// fdPayloads records what credentialFD was asked to carry; fdFail makes it fail.
+	fdPayloads []string
+	fdFail     bool
 }
 
 func newHarness(t *testing.T, registry string) *harness {
@@ -114,6 +117,13 @@ func (h *harness) run(cwd string, args ...string) int {
 		execve: func(path string, argv, env []string) error {
 			h.launched = &launch{path: path, argv: argv, env: env}
 			return nil
+		},
+		credentialFD: func(payload []byte) (int, error) {
+			if h.fdFail {
+				return 0, errors.New("no pipe")
+			}
+			h.fdPayloads = append(h.fdPayloads, string(payload))
+			return 7, nil
 		},
 		stdout: stdout,
 		stderr: &h.stderr,
@@ -335,6 +345,74 @@ func TestExecReplacesInheritedCredentials(t *testing.T) {
 	}
 	if out := h.stdout.String() + h.stderr.String(); strings.Contains(out, mainKey) || strings.Contains(out, altKey) {
 		t.Fatal("a key was printed")
+	}
+}
+
+// With --credential-fd the key travels on a descriptor: it is in the payload,
+// and nowhere in the environment the child is exec'd with.
+func TestExecCredentialFDKeepsTheKeyOutOfTheEnvironment(t *testing.T) {
+	h := newHarness(t, "main wrkspc_01Main\nalt\n")
+	h.fdPayloads = nil
+	if code := h.run("", "exec", "--no-fallback", "--credential-fd", "--", "manvi", "serve"); code != 0 {
+		t.Fatalf("exit %d: %s", code, h.stderr.String())
+	}
+	l := h.launched
+	if l == nil || strings.Join(l.argv, " ") != "manvi serve" {
+		t.Fatalf("launch: %+v", l)
+	}
+	if len(h.fdPayloads) != 1 || h.fdPayloads[0] != "{\"ANTHROPIC_API_KEY\":\""+mainKey+"\"}" {
+		t.Fatalf("payload = %q, want exactly {ANTHROPIC_API_KEY: chosen key}", h.fdPayloads)
+	}
+	env := envMap(l.env)
+	if _, ok := env["ANTHROPIC_API_KEY"]; ok {
+		t.Error("ANTHROPIC_API_KEY is in the child's environment in --credential-fd mode")
+	}
+	if env[credentials.CredentialFDEnv] != "7" {
+		t.Errorf("%s = %q, want the descriptor number", credentials.CredentialFDEnv, env[credentials.CredentialFDEnv])
+	}
+	if env["ANTHROPIC_WORKSPACE_ID"] != "wrkspc_01Main" {
+		t.Errorf("workspace = %q, want the chosen account's (not a secret, so it stays in the environment)", env["ANTHROPIC_WORKSPACE_ID"])
+	}
+	for _, name := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", credentials.AnthropicFallbackKeyEnv, credentials.AnthropicFallbackWorkspaceEnv} {
+		if _, ok := env[name]; ok {
+			t.Errorf("inherited %s survived", name)
+		}
+	}
+	for _, kv := range l.env {
+		if strings.Contains(kv, mainKey) || strings.Contains(kv, "inherited") {
+			t.Errorf("a key reached the environment: %s", strings.SplitN(kv, "=", 2)[0])
+		}
+	}
+	if out := h.stdout.String() + h.stderr.String(); strings.Contains(out, mainKey) {
+		t.Fatal("the key was printed")
+	}
+}
+
+// An inherited MANVI_CREDENTIAL_FD would name a descriptor nobody here made.
+func TestExecDropsAnInheritedCredentialFDVariable(t *testing.T) {
+	names, err := anthropicEnvNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := childEnv([]string{"PATH=/bin", credentials.CredentialFDEnv + "=9"}, names, account{Name: "main"}, mainKey, nil, "")
+	if _, ok := envMap(env)[credentials.CredentialFDEnv]; ok {
+		t.Error("an inherited credential fd variable reached the child")
+	}
+}
+
+func TestExecCredentialFDRefusals(t *testing.T) {
+	h := newHarness(t, "main\nalt wrkspc_01Alt\n")
+	// A fallback key has no place in credential fd v1.
+	if code := h.run("", "exec", "--credential-fd", "--", "manvi"); code != 2 || h.launched != nil {
+		t.Errorf("without --no-fallback: exit %d, launched %+v; want a usage refusal and no launch", code, h.launched)
+	}
+	// A pipe that cannot be made is a failed launch, never a fall back to the environment.
+	h.fdFail = true
+	if code := h.run("", "exec", "--no-fallback", "--credential-fd", "--", "manvi"); code != 1 || h.launched != nil {
+		t.Errorf("pipe failure: exit %d, launched %+v; want exit 1 and no launch", code, h.launched)
+	}
+	if out := h.stderr.String(); strings.Contains(out, mainKey) || !strings.Contains(out, "credential fd") {
+		t.Errorf("stderr = %q", out)
 	}
 }
 

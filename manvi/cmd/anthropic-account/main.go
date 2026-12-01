@@ -8,7 +8,7 @@
 // two of them, a workspace id that belonged to the other organisation. This is
 // the one place the pick is made:
 //
-//	anthropic-account exec [--account NAME] [--repo DIR] [--no-fallback] [--keep-base-url] -- CMD [ARG...]
+//	anthropic-account exec [--account NAME] [--repo DIR] [--no-fallback] [--credential-fd] [--keep-base-url] -- CMD [ARG...]
 //	anthropic-account which [--account NAME] [--repo DIR] [--json]
 //	anthropic-account list [--json]
 //	anthropic-account doctor
@@ -20,7 +20,10 @@
 // same directory. Keys stay in the login Keychain as
 // anthropic-api-key-<name>; ~/.anthropic-accounts lists the names, the first
 // being the default. exec replaces itself with CMD, so the key exists only in
-// CMD's environment and is never printed.
+// CMD's environment and is never printed. With --credential-fd (and
+// --no-fallback) the key is not in CMD's environment at all: it is written to
+// a pipe whose read end CMD inherits, named by MANVI_CREDENTIAL_FD, which a
+// Manvi that reports accepts_credential_fd reads once at start.
 package main
 
 import (
@@ -48,8 +51,11 @@ type deps struct {
 	keychain keychain
 	lookPath func(string) (string, error)
 	execve   func(path string, argv, env []string) error
-	stdout   io.Writer
-	stderr   io.Writer
+	// credentialFD hands payload to the exec'd program on a new inherited
+	// descriptor and returns its number (credential fd v1); see fdpipe_unix.go.
+	credentialFD func(payload []byte) (int, error)
+	stdout       io.Writer
+	stderr       io.Writer
 }
 
 func main() {
@@ -76,17 +82,18 @@ func main() {
 		// multi-provider runs and `manvi providers` launched through the `manvi()`
 		// shell wrapper still see Gemini/xAI/local keys, and lets childEnv replace
 		// only the Anthropic variables with the chosen account's.
-		environ:  execBaseEnv(childenv.Inherit(), os.LookupEnv),
-		keychain: securityCLI{user: name, timeout: 2 * time.Minute},
-		lookPath: exec.LookPath,
-		execve:   syscall.Exec,
-		stdout:   os.Stdout,
-		stderr:   os.Stderr,
+		environ:      execBaseEnv(childenv.Inherit(), os.LookupEnv),
+		keychain:     securityCLI{user: name, timeout: 2 * time.Minute},
+		lookPath:     exec.LookPath,
+		execve:       syscall.Exec,
+		credentialFD: inheritablePipe,
+		stdout:       os.Stdout,
+		stderr:       os.Stderr,
 	}))
 }
 
 const usage = `usage:
-  anthropic-account exec [--account NAME] [--repo DIR] [--no-fallback] [--keep-base-url] -- CMD [ARG...]
+  anthropic-account exec [--account NAME] [--repo DIR] [--no-fallback] [--credential-fd] [--keep-base-url] -- CMD [ARG...]
   anthropic-account which [--account NAME] [--repo DIR] [--json]
   anthropic-account list [--json]
   anthropic-account doctor`
@@ -197,6 +204,7 @@ func runExec(args []string, d deps) error {
 	var sel selector
 	sel.bind(fs)
 	noFallback := fs.Bool("no-fallback", false, "do not hand the child a second organisation's key")
+	credentialFD := fs.Bool("credential-fd", false, "hand the key to CMD (a Manvi that reports accepts_credential_fd) on an inherited descriptor named by MANVI_CREDENTIAL_FD instead of in its environment; needs --no-fallback")
 	keepBaseURL := fs.Bool("keep-base-url", false, "pass an inherited ANTHROPIC_BASE_URL to the child (cleared by default, since it decides where the key is sent)")
 	if err := parse(fs, args); err != nil {
 		return err
@@ -204,6 +212,9 @@ func runExec(args []string, d deps) error {
 	argv := fs.Args()
 	if len(argv) == 0 {
 		return &usageError{msg: "exec: no command after --"}
+	}
+	if *credentialFD && !*noFallback {
+		return &usageError{msg: "exec: --credential-fd carries one key, so it needs --no-fallback"}
 	}
 	names, err := anthropicEnvNames()
 	if err != nil {
@@ -235,7 +246,20 @@ func runExec(args []string, d deps) error {
 	if err != nil {
 		return fmt.Errorf("exec %s: %w", argv[0], err)
 	}
-	env := childEnv(d.environ, names, chosen.Account, key, chosen.Fallback, fallbackKey)
+	var env []string
+	if *credentialFD {
+		payload, err := json.Marshal(map[string]string{names.key: key})
+		if err != nil {
+			return errors.New("exec: cannot encode the credential")
+		}
+		fd, err := d.credentialFD(payload)
+		if err != nil {
+			return fmt.Errorf("exec: credential fd: %w", err)
+		}
+		env = childEnvViaFD(d.environ, names, chosen.Account, fd)
+	} else {
+		env = childEnv(d.environ, names, chosen.Account, key, chosen.Fallback, fallbackKey)
+	}
 	if err := d.execve(path, argv, env); err != nil {
 		return fmt.Errorf("exec %s: %w", path, err)
 	}

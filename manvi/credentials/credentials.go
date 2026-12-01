@@ -16,7 +16,8 @@
 //     into the session log, or printed in a panic, and the value does not
 //     appear. Types that redact only under %s are the ones that leak.
 //
-//   - Keys come from the environment and from nowhere else. Not from a config
+//   - Keys come from the environment — or, for a host that will not put one
+//     there, from the credential fd (fdsource.go) — and from nowhere else. Not from a config
 //     file the gate would then have to protect, and explicitly not from .env —
 //     the policy layer refuses to write those paths, and a resolver that read
 //     them would be the one component reintroducing the risk the gate removes.
@@ -393,7 +394,8 @@ func NewResolver() *Resolver {
 	fallbackMu.RLock()
 	fb := defaultFallback
 	fallbackMu.RUnlock()
-	r := &Resolver{requirements: map[string]Requirement{}, overrides: map[string]Secret{}, fallback: fb}
+	// The credential fd, when the host handed one, outranks every other source.
+	r := &Resolver{requirements: map[string]Requirement{}, overrides: fdSource(), fallback: fb}
 	for _, req := range DefaultRequirements() {
 		r.requirements[req.Provider] = req
 	}

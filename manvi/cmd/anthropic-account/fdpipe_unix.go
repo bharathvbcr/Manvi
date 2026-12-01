@@ -1,0 +1,54 @@
+//go:build unix
+
+package main
+
+import (
+	"errors"
+	"os"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
+)
+
+// inheritedPipe is the read end handed to the exec'd program. It is kept here
+// because an *os.File closes its descriptor when collected, and the descriptor
+// has to survive until syscall.Exec replaces this process.
+var inheritedPipe *os.File
+
+// inheritablePipe writes payload into a new pipe, closes the write end, and
+// leaves the read end open across exec, returning its descriptor number. The
+// payload is written before any child exists, so it must fit the pipe buffer;
+// a larger one is refused rather than left to block.
+func inheritablePipe(payload []byte) (int, error) {
+	// credential fd v1 caps the payload at 16 KiB, which fits the smallest
+	// pipe buffer this runs on (macOS and the BSDs 16 KiB, Linux 64 KiB).
+	if len(payload) > credentials.MaxCredentialFDPayload {
+		return 0, errors.New("payload does not fit a pipe buffer")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return 0, errors.New("cannot create a pipe")
+	}
+	if _, err := w.Write(payload); err != nil {
+		_ = r.Close()
+		_ = w.Close()
+		return 0, errors.New("cannot write the payload")
+	}
+	if err := w.Close(); err != nil {
+		_ = r.Close()
+		return 0, errors.New("cannot close the write end")
+	}
+	fd := int(r.Fd()) // Fd switches the file to blocking mode, which the child's read wants
+	if fd < 3 {
+		_ = r.Close()
+		return 0, errors.New("pipe landed on a standard descriptor")
+	}
+	// os.Pipe sets close-on-exec; this one descriptor must cross exec.
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); err != nil {
+		_ = r.Close()
+		return 0, errors.New("cannot make the descriptor inheritable")
+	}
+	inheritedPipe = r
+	return fd, nil
+}

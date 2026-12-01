@@ -299,7 +299,13 @@ each provider's key variables above plus `ANTHROPIC_WORKSPACE_ID`,
 `ANTHROPIC_WORKSPACE_ID_FALLBACK` — and `manvi --version --json` prints them as
 `withheld_provider_env` (the serve `hello` repeats it). A host may therefore put a
 key and workspace in this process's environment for the `anthropic` provider
-without git hooks, coding agents or anything else Manvi starts seeing them.
+without git hooks, coding agents or anything else Manvi starts seeing them. A
+host that will not put the key in the environment at all uses credential fd v1:
+`manvi --version --json` prints `"accepts_credential_fd": 1`, and the host hands
+one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) on an inherited
+pipe descriptor named by `MANVI_CREDENTIAL_FD`; Manvi reads it once at start,
+keeps it in memory only, and exits non-zero without echoing it if it is malformed.
+`anthropic-account exec --no-fallback --credential-fd -- manvi ...` does this.
 `manvi/childenv` owns the rule, and `TestNoChildInheritsThisProcessEnvironment`
 fails on any production spawn site that does not assign an environment, or that
 reads `os.Environ()` outside that package.

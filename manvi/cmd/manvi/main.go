@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/bootstrap"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
 const usage = `manvi — the DevCouncil execution harness
@@ -202,6 +203,13 @@ func (a *answerWriter) Underlying() io.Writer { return a.to }
 func (a *answerWriter) Err() error { return a.err }
 
 func main() {
+	// First, before any resolver exists or any child can be started: take the
+	// provider credentials a host handed over on a descriptor instead of in the
+	// environment (credential fd v1). A failure exits here, fail closed.
+	if err := credentials.ClaimFD(); err != nil {
+		fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
+		os.Exit(1)
+	}
 	// Here and not in run, which tests drive: only the real process may read
 	// the Keychain.
 	installKeychainFallback()

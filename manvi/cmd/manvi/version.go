@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
 // stampedVersion is the release stamp, and is set at link time:
@@ -150,6 +151,12 @@ type versionReport struct {
 	// Update is present only for `version --check`: the outcome of the
 	// explicit release lookup, whatever it was.
 	Update *updateReport `json:"update_check,omitempty"`
+	// AcceptsCredentialFD is the credential fd protocol version this build
+	// reads at start (credentials.ClaimFD): a host may hand it a provider
+	// credential on an inherited descriptor named by MANVI_CREDENTIAL_FD
+	// instead of in the environment. Absent means a build that predates it,
+	// which can only be given a credential through its environment.
+	AcceptsCredentialFD int `json:"accepts_credential_fd"`
 	childenv.Capability
 }
 
@@ -161,7 +168,7 @@ func writeVersionJSON(out io.Writer, update *updateReport) error {
 		Name: "manvi", Version: id.Version, VersionFrom: id.VersionFrom,
 		Revision: id.Revision, TreeState: id.TreeState, Committed: id.Built, Module: id.Module,
 		Go: id.Go, Platform: id.Platform, Update: update,
-		Capability: childenv.Advertised(),
+		Capability: childenv.Advertised(), AcceptsCredentialFD: credentials.CredentialFDVersion,
 	})
 }
 

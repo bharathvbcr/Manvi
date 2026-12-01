@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -136,19 +137,39 @@ func execBaseEnv(base []string, lookup func(string) (string, bool)) []string {
 	return env
 }
 
+// strippedEnv is base without any inherited Anthropic credential (names.strip)
+// and without MANVI_CREDENTIAL_FD: that variable is this launcher's to set, and
+// an inherited one would point Manvi at a descriptor nobody here prepared.
+func strippedEnv(base []string, names envNames, extra int) []string {
+	env := make([]string, 0, len(base)+extra)
+	for _, kv := range base {
+		name, _, _ := strings.Cut(kv, "=")
+		if !names.strip[name] && name != credentials.CredentialFDEnv {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+// childEnvViaFD is childEnv for credential fd v1: the key is not in the result
+// at all. The child is told only the descriptor number, which is not secret;
+// the key travels on that descriptor (see runExec). A fallback key has no place
+// in the protocol, so runExec refuses the combination.
+func childEnvViaFD(base []string, names envNames, primary account, fd int) []string {
+	env := strippedEnv(base, names, 2)
+	if primary.Workspace != "" {
+		env = append(env, credentials.AnthropicWorkspaceEnv+"="+primary.Workspace)
+	}
+	return append(env, credentials.CredentialFDEnv+"="+strconv.Itoa(fd))
+}
+
 // childEnv is base with every inherited Anthropic credential, and the inherited
 // ANTHROPIC_BASE_URL unless the caller removed it from names.strip, removed and
 // the chosen ones set. Nothing from the parent survives under these names: an
 // inherited key would otherwise pair with the chosen workspace, or outlive a
 // --no-fallback, and bill an organisation nobody picked.
 func childEnv(base []string, names envNames, primary account, key string, fallback *account, fallbackKey string) []string {
-	env := make([]string, 0, len(base)+4)
-	for _, kv := range base {
-		name, _, _ := strings.Cut(kv, "=")
-		if !names.strip[name] {
-			env = append(env, kv)
-		}
-	}
+	env := strippedEnv(base, names, 4)
 	env = append(env, names.key+"="+key)
 	if primary.Workspace != "" {
 		env = append(env, credentials.AnthropicWorkspaceEnv+"="+primary.Workspace)

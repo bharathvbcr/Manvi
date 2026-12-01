@@ -26,6 +26,7 @@ func TestVersionJSONAdvertisesTheWithheldProviderEnvironment(t *testing.T) {
 			Platform                     string   `json:"platform"`
 			WithholdsProviderCredentials *bool    `json:"withholds_provider_credentials"`
 			WithheldProviderEnv          []string `json:"withheld_provider_env"`
+			AcceptsCredentialFD          *int     `json:"accepts_credential_fd"`
 		}
 		dec := json.NewDecoder(&out)
 		if err := dec.Decode(&got); err != nil {
@@ -39,6 +40,9 @@ func TestVersionJSONAdvertisesTheWithheldProviderEnvironment(t *testing.T) {
 		}
 		if got.WithholdsProviderCredentials == nil || !*got.WithholdsProviderCredentials {
 			t.Errorf("withholds_provider_credentials = %v, want true", got.WithholdsProviderCredentials)
+		}
+		if got.AcceptsCredentialFD == nil || *got.AcceptsCredentialFD != 1 {
+			t.Errorf("accepts_credential_fd = %v, want 1 (credential fd v1)", got.AcceptsCredentialFD)
 		}
 		if !slices.Equal(got.WithheldProviderEnv, childenv.Withheld()) {
 			t.Errorf("advertised %q, the spawn sites withhold %q", got.WithheldProviderEnv, childenv.Withheld())

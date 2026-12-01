@@ -198,7 +198,7 @@ func anthropicWorkspace(provider string) string {
 	if provider == credentials.AnthropicFallback {
 		key, workspace = os.Getenv(credentials.AnthropicFallbackKeyEnv), os.Getenv(credentials.AnthropicFallbackWorkspaceEnv)
 	}
-	if strings.TrimSpace(key) == "" && activeKeychain != nil {
+	if strings.TrimSpace(key) == "" && !credentials.FDHolds(provider) && activeKeychain != nil {
 		if a, handled, err := activeKeychain.account(provider); handled && err == nil && a != nil {
 			return a.Workspace
 		}
