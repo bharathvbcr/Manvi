@@ -25,6 +25,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -260,11 +261,34 @@ func openFailure(name string, err error) error {
 	switch {
 	case errors.Is(err, fs.ErrPermission),
 		errors.Is(err, syscall.EMFILE), errors.Is(err, syscall.ENFILE),
-		errors.Is(err, syscall.ENOMEM), errors.Is(err, syscall.EIO):
+		errors.Is(err, syscall.ENOMEM), errors.Is(err, syscall.EIO),
+		heldByAnotherProcess(err):
 		return fmt.Errorf("treefile: opening %q: %w", name, err)
 	}
 	return fmt.Errorf("%w: %q (a symbolic link, or not an ordinary path): %w", ErrRefused, name, err)
 }
+
+// heldByAnotherProcess reports a Windows open refused because another process
+// holds the file or directory without sharing it (ERROR_SHARING_VIOLATION) or
+// holds a byte-range lock over it (ERROR_LOCK_VIOLATION). An editor, an
+// indexer or a virus scanner does that to ordinary files. Like EACCES it is a
+// fact about the host at that moment, not about what the entry is, so it is
+// not a refusal: the open still fails, and is reported as the host's error.
+func heldByAnotherProcess(err error) bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	var errno syscall.Errno
+	return errors.As(err, &errno) && (errno == windowsSharingViolation || errno == windowsLockViolation)
+}
+
+// Windows error numbers this package tells apart. They are plain numbers so
+// the package builds on every platform from one file.
+const (
+	windowsAccessDenied     = 5
+	windowsSharingViolation = 32
+	windowsLockViolation    = 33
+)
 
 // openRegular opens name below root without following any link, FIFO-safe
 // (O_NONBLOCK) and checks the handle, not a separate lstat: it must be a

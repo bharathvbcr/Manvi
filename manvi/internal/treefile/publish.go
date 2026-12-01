@@ -176,7 +176,6 @@ func Publish(dir *os.Root, name string, data []byte, o PublishOptions) (result e
 // for microseconds, so the failure is a collision with a reader and not a
 // refusal. The wait is bounded; past it the error is the rename's.
 func renameOverReaders(dir *os.Root, from, to string) error {
-	const windowsAccessDenied, windowsSharingViolation = 5, 32
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		err := dir.Rename(from, to)

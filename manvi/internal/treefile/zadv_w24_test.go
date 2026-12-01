@@ -258,8 +258,8 @@ func TestZadvW24PermissionFailuresAreNotRefusals(t *testing.T) {
 			_ = f.Close()
 			t.Fatalf("premise: %s still opens after denyAccess", p)
 		}
-		if !errors.Is(err, fs.ErrPermission) {
-			t.Fatalf("premise: opening %s failed with %v, not a permission error", p, err)
+		if !isAccessDenial(err) {
+			t.Fatalf("premise: opening %s failed with %v, not the denial denyAccess provokes", p, err)
 		}
 	}
 	root, err := Open(anchor)

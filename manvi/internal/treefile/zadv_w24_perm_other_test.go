@@ -3,6 +3,8 @@
 package treefile
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"testing"
 )
@@ -20,6 +22,9 @@ func denyAccess(t *testing.T, path string) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(path, info.Mode().Perm()) }) // #nosec G302 -- a path under this test's own t.TempDir
 }
+
+// isAccessDenial is the error denyAccess provokes: EACCES.
+func isAccessDenial(err error) bool { return errors.Is(err, fs.ErrPermission) }
 
 // forbidRemoval makes dir unwritable, so no entry in it can be removed
 // (EACCES), and makes it writable again when the test ends.

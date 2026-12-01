@@ -3,83 +3,40 @@
 package treefile
 
 import (
+	"errors"
 	"syscall"
 	"testing"
 
 	"golang.org/x/sys/windows"
 )
 
-// fileAllAccess is FILE_ALL_ACCESS. An ACE is matched against specific
-// rights, so the generic GENERIC_ALL would deny nothing here.
-const fileAllAccess = 0x1F01FF
-
-// denyAccess is the Windows form of mode 000. Mode bits do not stop a read
-// there, so it puts an entry denying Everyone all access at the head of
-// path's DACL: opening path then fails with ERROR_ACCESS_DENIED, which is
-// fs.ErrPermission, as EACCES is on unix.
+// denyAccess is the Windows stand-in for mode 000: mode bits do not stop a
+// read there. It holds path open with no sharing at all until the test ends,
+// so every other open that reads it (or, for a directory, lists it) fails with
+// ERROR_SHARING_VIOLATION. That is the Windows form of "this process may not
+// open it right now", a fact about the host like EACCES, and
+// treefile.heldByAnotherProcess reports it as one.
 //
-// The DACL is set on a handle (SetKernelObjectSecurity) rather than by name,
-// because SetNamedSecurityInfo walks a directory's children to propagate
-// inheritance, and that walk runs into the deny it has just applied. The
-// handle is opened with READ_CONTROL and WRITE_DAC before the deny lands, so
-// the cleanup can put the saved DACL back whatever the deny covers.
+// A deny-all DACL was tried first (run 46734397329): the runner still opened
+// the file, as an elevated token with the backup privilege enabled may. A
+// sharing mode is not an access check, so no privilege passes it.
 func denyAccess(t *testing.T, path string) {
 	t.Helper()
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.WRITE_DAC,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
-		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	h, err := windows.CreateFile(p, windows.GENERIC_READ, 0, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	if err != nil {
-		t.Fatalf("opening %s to change its DACL: %v", path, err)
+		t.Fatalf("holding %s open without sharing: %v", path, err)
 	}
 	t.Cleanup(func() { _ = windows.CloseHandle(h) })
-	saved, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		t.Fatalf("reading the DACL of %s: %v", path, err)
-	}
-	current, _, err := saved.DACL()
-	if err != nil {
-		t.Fatalf("reading the DACL of %s: %v", path, err)
-	}
-	everyone, err := windows.CreateWellKnownSid(windows.WinWorldSid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	denied, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
-		AccessPermissions: fileAllAccess,
-		AccessMode:        windows.DENY_ACCESS,
-		Inheritance:       windows.NO_INHERITANCE,
-		Trustee: windows.TRUSTEE{
-			TrusteeForm:  windows.TRUSTEE_IS_SID,
-			TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
-			TrusteeValue: windows.TrusteeValueFromSID(everyone),
-		},
-	}}, current)
-	if err != nil {
-		t.Fatalf("building the deny DACL for %s: %v", path, err)
-	}
-	if err := setDACL(h, denied); err != nil {
-		t.Fatalf("denying access to %s: %v", path, err)
-	}
-	t.Cleanup(func() {
-		if err := setDACL(h, current); err != nil {
-			t.Errorf("restoring the DACL of %s: %v", path, err)
-		}
-	})
 }
 
-func setDACL(h windows.Handle, dacl *windows.ACL) error {
-	sd, err := windows.NewSecurityDescriptor()
-	if err != nil {
-		return err
-	}
-	if err := sd.SetDACL(dacl, true, false); err != nil {
-		return err
-	}
-	return windows.SetKernelObjectSecurity(h, windows.DACL_SECURITY_INFORMATION, sd)
+// isAccessDenial is the error denyAccess provokes: a sharing violation.
+func isAccessDenial(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
 // forbidRemoval holds entry open without FILE_SHARE_DELETE until the test
