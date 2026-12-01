@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -52,6 +53,13 @@ func TestSaveWritesOnlyUnderLessonsLibrary(t *testing.T) {
 		}
 		rel, _ := filepath.Rel(dir, p)
 		if !strings.HasPrefix(filepath.ToSlash(rel), "lessons/gitpulse/") {
+			// Where the kernel cannot lock a directory (Windows), the artifact store
+			// orders the creators of a directory's entries with a lock file in it,
+			// shaped like the store's own temporary files, which List skips. On unix
+			// the directory itself is locked and no file is left.
+			if runtime.GOOS == "windows" && d.Name() == ".dirs.0000000000000000.tmp" {
+				return nil
+			}
 			t.Errorf("file outside lessons/gitpulse/: %s", rel)
 		}
 		return nil
