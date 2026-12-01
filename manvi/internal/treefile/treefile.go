@@ -344,6 +344,26 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 				if again > 1 {
 					return nil, errors.Join(refusal(name, fmt.Sprintf("has %d hard links, so it may be a file outside the tree", again)), f.Close())
 				}
+				// Both counts can still read one for a file linked outside the tree
+				// while its in-tree name is being unlinked and relinked, on a kernel
+				// whose lookup finds a name after the unlink dropped the count (see
+				// handleStillNamed). The entry the handle was opened through, once
+				// unlinked, is never the name again, so asking about it settles what
+				// the two counts could not.
+				still, serr := handleStillNamed(root, f, name)
+				if serr != nil {
+					return nil, errors.Join(fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, serr), f.Close())
+				}
+				if !still {
+					if attempt < openRetries {
+						if err := f.Close(); err != nil {
+							return nil, fmt.Errorf("treefile: closing %q: %w", name, err)
+						}
+						attempt++
+						continue
+					}
+					return nil, errors.Join(unstableOpenError(name), f.Close())
+				}
 			case errors.Is(lerr, fs.ErrNotExist):
 				return nil, errors.Join(fmt.Errorf("treefile: %q went away while it was being read: %w", name, fs.ErrNotExist), f.Close())
 			case lerr == nil && attempt < openRetries:
