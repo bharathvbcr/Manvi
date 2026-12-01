@@ -31,7 +31,7 @@ func drainRunnerActions(ctx context.Context, r *Runner) {
 
 func makeFakeExecutable(t *testing.T, dir, name string) string {
 	t.Helper()
-	p := filepath.Join(dir, name)
+	p := filepath.Join(dir, exeFile(name))
 	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // test fixture executable
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestResolveExternalEditor(t *testing.T) {
 	makeFakeExecutable(t, plantedDir, "planted-ed")
 
 	// Symlink in trustedDir pointing into plantedDir must also be rejected after EvalSymlinks.
-	if err := os.Symlink(filepath.Join(plantedDir, "planted-ed"), filepath.Join(trustedDir, "sym-ed")); err != nil {
+	if err := os.Symlink(filepath.Join(plantedDir, exeFile("planted-ed")), filepath.Join(trustedDir, exeFile("sym-ed"))); err != nil {
 		t.Fatal(err)
 	}
 
@@ -78,14 +78,14 @@ func TestResolveExternalEditor(t *testing.T) {
 		},
 		{
 			name:     "falls back to EDITOR when VISUAL is whitespace",
-			env:      map[string]string{"VISUAL": "   \t ", "EDITOR": "/usr/bin/vi --clean"},
-			wantName: "/usr/bin/vi",
+			env:      map[string]string{"VISUAL": "   \t ", "EDITOR": osAbs("/usr/bin/vi") + " --clean"},
+			wantName: osAbs("/usr/bin/vi"),
 			wantArgs: []string{"--clean"},
 		},
 		{
 			name:     "accepts absolute path as operator-pinned",
-			env:      map[string]string{"EDITOR": "/opt/custom/editor --wait"},
-			wantName: "/opt/custom/editor",
+			env:      map[string]string{"EDITOR": osAbs("/opt/custom/editor") + " --wait"},
+			wantName: osAbs("/opt/custom/editor"),
 			wantArgs: []string{"--wait"},
 		},
 		{
@@ -223,7 +223,7 @@ func TestEditInExternalEditorEmptyCancelAndSizeCap(t *testing.T) {
 			"old draft",
 			func(k string) string {
 				if k == "EDITOR" {
-					return "/usr/bin/nano"
+					return osAbs("/usr/bin/nano")
 				}
 				return ""
 			},
@@ -250,7 +250,7 @@ func TestEditInExternalEditorEmptyCancelAndSizeCap(t *testing.T) {
 			"old draft",
 			func(k string) string {
 				if k == "EDITOR" {
-					return "/usr/bin/vim"
+					return osAbs("/usr/bin/vim")
 				}
 				return ""
 			},
@@ -277,7 +277,7 @@ func TestEditInExternalEditorEmptyCancelAndSizeCap(t *testing.T) {
 			"",
 			func(k string) string {
 				if k == "EDITOR" {
-					return "/usr/bin/vi"
+					return osAbs("/usr/bin/vi")
 				}
 				return ""
 			},

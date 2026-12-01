@@ -16,14 +16,39 @@ func envFromMap(vals map[string]string) func(string) string {
 	}
 }
 
-func writeExecScript(t *testing.T, path, body string) {
+// exeFile is the file name a PATH lookup finds for the command name: Windows
+// looks a bare name up with the PATHEXT extensions, so there a fixture called
+// "pbcopy" is never found and every "resolves"/"rejects" case about it would
+// pass or fail for that reason alone.
+func exeFile(name string) string {
+	if runtime.GOOS == "windows" && filepath.Ext(name) == "" {
+		return name + ".exe"
+	}
+	return name
+}
+
+// osAbs is unixPath as an absolute path of this platform: itself on unix, and on
+// Windows the same components under C:\, so an "operator-pinned absolute
+// path" case is absolute where it runs.
+func osAbs(unixPath string) string {
+	if runtime.GOOS == "windows" {
+		return `C:` + filepath.FromSlash(unixPath)
+	}
+	return unixPath
+}
+
+// writeExecScript writes a fixture executable at path (with exeFile's extension
+// on Windows) and returns the path it wrote.
+func writeExecScript(t *testing.T, path, body string) string {
 	t.Helper()
+	path = filepath.Join(filepath.Dir(path), exeFile(filepath.Base(path)))
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(body), 0o700); err != nil { // #nosec G306 -- executable test fixture inside t.TempDir
 		t.Fatal(err)
 	}
+	return path
 }
 
 func TestOSC52SequenceModesAndTruncation(t *testing.T) {
@@ -253,10 +278,9 @@ func TestClipboardResolveHardenedPATH(t *testing.T) {
 
 	t.Run("symlink from safe PATH dir into CWD is rejected", func(t *testing.T) {
 		workDir := t.TempDir()
-		planted := filepath.Join(workDir, "xclip")
-		writeExecScript(t, planted, "#!/bin/sh\nexit 0\n")
+		planted := writeExecScript(t, filepath.Join(workDir, "xclip"), "#!/bin/sh\nexit 0\n")
 		safeBin := t.TempDir()
-		link := filepath.Join(safeBin, "xclip")
+		link := filepath.Join(safeBin, exeFile("xclip"))
 		if err := os.Symlink(planted, link); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
@@ -291,14 +315,14 @@ func TestClipboardResolveHardenedPATH(t *testing.T) {
 
 		for _, tool := range allTools {
 			writeExecScript(t, filepath.Join(workDir, tool), "#!/bin/sh\nexit 1\n")
-			writeExecScript(t, filepath.Join(safeBin, tool), "#!/bin/sh\nexit 0\n")
+			safeTool := writeExecScript(t, filepath.Join(safeBin, tool), "#!/bin/sh\nexit 0\n")
 
 			pathEnv := strings.Join([]string{".", workDir, safeBin}, string(os.PathListSeparator))
 			got, err := resolveClipboardBinary(tool, envFromMap(map[string]string{"PATH": pathEnv}))
 			if err != nil {
 				t.Fatalf("resolveClipboardBinary(%q) failed: %v", tool, err)
 			}
-			want, _ := filepath.EvalSymlinks(filepath.Join(safeBin, tool))
+			want, _ := filepath.EvalSymlinks(safeTool)
 			if got != want {
 				t.Fatalf("resolveClipboardBinary(%q) = %q, want %q", tool, got, want)
 			}
