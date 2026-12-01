@@ -179,27 +179,27 @@ func TestAdvB31StreamedListingEmptyRepoDoesNotReportClean(t *testing.T) {
 	}
 }
 
-// advFakeGit puts a `git` first on PATH that runs script for ls-files and
-// the real git for everything else.
-func advFakeGit(t *testing.T, lsFilesScript string) {
+// advFakeGit puts a `git` first on PATH that answers ls-files with listing
+// and runs the real git for everything else. It is a stand-in (see
+// installStandin), not a shell script, so Windows finds and runs it too.
+func advFakeGit(t *testing.T, listing standinListing) {
 	t.Helper()
 	real, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("no git on PATH")
 	}
-	dir := t.TempDir()
-	body := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = ls-files ]; then\n" + lsFilesScript + "\n  fi\ndone\nexec " + real + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(body), 0o700); err != nil { // #nosec G306 -- a test shim must be executable
-		t.Fatal(err)
+	fake := installStandin(t, "git", standinSpec{Mode: "git-listing", RealGit: real, Listing: &listing})
+	t.Setenv("PATH", filepath.Dir(fake)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if got, err := exec.LookPath("git"); err != nil || got != fake {
+		t.Fatalf("premise: git on PATH is %q (%v), not the stand-in %q", got, err, fake)
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 // git dying after it wrote a good record: the check must fail closed, not
 // treat the records seen so far as the whole tree.
 func TestAdvB31ListingKilledMidStreamFailsClosed(t *testing.T) {
 	f := scanFixture(t)
-	advFakeGit(t, "    printf 'README\\0'; kill -9 $$")
+	advFakeGit(t, standinListing{Stdout: "README\x00", Kill: true})
 	if _, err := f.reg.collectSecretFiles(t.Context()); err == nil {
 		t.Fatal("git was killed mid-listing and the check reported success")
 	}
@@ -207,7 +207,7 @@ func TestAdvB31ListingKilledMidStreamFailsClosed(t *testing.T) {
 
 func TestAdvB31ListingExitingNonZeroFailsClosed(t *testing.T) {
 	f := scanFixture(t)
-	advFakeGit(t, "    printf 'README\\0'; echo boom >&2; exit 3")
+	advFakeGit(t, standinListing{Stdout: "README\x00", Stderr: "boom\n", Exit: 3})
 	if _, err := f.reg.collectSecretFiles(t.Context()); err == nil {
 		t.Fatal("git exited 3 after a partial listing and the check reported success")
 	}
@@ -216,7 +216,7 @@ func TestAdvB31ListingExitingNonZeroFailsClosed(t *testing.T) {
 // A listing that stops inside a record, exit 0: output git did not finish.
 func TestAdvB31ListingEndingInsideARecordFailsClosed(t *testing.T) {
 	f := scanFixture(t)
-	advFakeGit(t, "    printf 'secrets/ab'; exit 0")
+	advFakeGit(t, standinListing{Stdout: "secrets/ab"})
 	if _, err := f.reg.collectSecretFiles(t.Context()); err == nil {
 		t.Fatal("a listing that ended inside a path was accepted")
 	}
@@ -236,7 +236,7 @@ func TestAdvB31CorruptIndexFailsClosed(t *testing.T) {
 // A single record longer than the per-record bound is refused, not truncated.
 func TestAdvB31OverlongListedPathFailsClosed(t *testing.T) {
 	f := scanFixture(t)
-	advFakeGit(t, "    head -c 1100000 /dev/zero | tr '\\0' 'a'; printf '\\0'; exit 0")
+	advFakeGit(t, standinListing{Stdout: strings.Repeat("a", 1100000) + "\x00"})
 	if _, err := f.reg.collectSecretFiles(t.Context()); err == nil {
 		t.Fatal("a 1.1 MB path record was accepted")
 	}

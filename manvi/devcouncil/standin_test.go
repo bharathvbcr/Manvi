@@ -2,9 +2,11 @@ package devcouncil
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -28,10 +30,24 @@ const standinSidecar = "devcouncil-standin.json"
 
 // standinSpec is the sidecar's content.
 type standinSpec struct {
-	// Mode is "devmap-failing-deps" or "dcverify-slow".
+	// Mode is "devmap-failing-deps", "dcverify-slow" or "git-listing".
 	Mode string `json:"mode"`
 	// FailFile is the path whose deps query devmap-failing-deps fails.
 	FailFile string `json:"fail_file,omitempty"`
+	// RealGit is the git a git-listing stand-in runs for every command that
+	// is not ls-files.
+	RealGit string `json:"real_git,omitempty"`
+	// Listing is what a git-listing stand-in does for ls-files: it writes
+	// Stdout and Stderr, then kills itself when Kill is set and otherwise
+	// exits with Exit.
+	Listing *standinListing `json:"listing,omitempty"`
+}
+
+type standinListing struct {
+	Stdout string `json:"stdout,omitempty"`
+	Stderr string `json:"stderr,omitempty"`
+	Exit   int    `json:"exit,omitempty"`
+	Kill   bool   `json:"kill,omitempty"`
 }
 
 // installStandin copies this test binary into a fresh directory as name (with
@@ -101,6 +117,8 @@ func runStandinIfAsked() (int, bool) {
 		return 0, true
 	case "devmap-failing-deps":
 		return devmapFailingDeps(os.Args[1:], spec.FailFile), true
+	case "git-listing":
+		return gitListing(os.Args[1:], spec), true
 	default:
 		fmt.Fprintf(os.Stderr, "stand-in mode %q unknown\n", spec.Mode)
 		return 2, true
@@ -141,4 +159,37 @@ func devmapFailingDeps(args []string, failFile string) int {
 		fmt.Println(`{"items":[],"hidden":0}`)
 	}
 	return 0
+}
+
+// gitListing is a git that answers ls-files with spec.Listing and hands every
+// other command to the real git unchanged.
+func gitListing(args []string, spec standinSpec) int {
+	if !slices.Contains(args, "ls-files") || spec.Listing == nil {
+		cmd := exec.Command(spec.RealGit, args...) // #nosec G204 -- the git this test found on PATH, with the caller's arguments
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		err := cmd.Run()
+		var exit *exec.ExitError
+		switch {
+		case err == nil:
+			return 0
+		case errors.As(err, &exit) && exit.ExitCode() > 0:
+			return exit.ExitCode()
+		default:
+			fmt.Fprintf(os.Stderr, "git stand-in: running %s: %v\n", spec.RealGit, err)
+			return 128
+		}
+	}
+	l := spec.Listing
+	_, _ = os.Stdout.WriteString(l.Stdout)
+	_, _ = os.Stderr.WriteString(l.Stderr)
+	if l.Kill {
+		// A git that dies mid-listing: SIGKILL on unix, TerminateProcess on
+		// Windows. Kill does not return when it works; a failed kill still
+		// ends the stand-in as a killed process would, without exit 0.
+		if self, err := os.FindProcess(os.Getpid()); err == nil {
+			_ = self.Kill()
+		}
+		return 137
+	}
+	return l.Exit
 }
