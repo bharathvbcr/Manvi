@@ -2,6 +2,8 @@ package tui
 
 import (
 	"bytes"
+	"encoding/json"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -348,10 +350,22 @@ func rectString(b *render.Buffer, r render.Rect) string {
 
 func TestInspectorDiffsLinksHonestyAndSanitization(t *testing.T) {
 	a, _ := newTestApp()
+	// An absolute path of this platform and the file URL it links to:
+	// /repo/... on unix, C:\repo\... (file:///C:/repo/...) on Windows.
+	granted, grantedURL := "/repo/granted file.go", "file:///repo/granted%20file.go"
+	cleaned, cleanedURL := "/repo/sub/../clean file.go", "file:///repo/clean%20file.go"
+	if runtime.GOOS == "windows" {
+		granted, grantedURL = `C:\repo\granted file.go`, "file:///C:/repo/granted%20file.go"
+		cleaned, cleanedURL = `C:\repo\sub\..\clean file.go`, "file:///C:/repo/clean%20file.go"
+	}
+	grantedArgs, err := json.Marshal(map[string]string{"path": granted, "target_content": "a := 1", "replacement_content": "a := 2"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	// 1. Granted edit with absolute path: must carry granted glyph + [granted] and OSC 8 file:// link.
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
 		Kind: ui.KindToolStart, Tool: "patch_file",
-		Arguments: []byte(`{"path":"/repo/granted file.go","target_content":"a := 1","replacement_content":"a := 2"}`),
+		Arguments: grantedArgs,
 	}})
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
 		Kind: ui.KindToolResult, Tool: "patch_file", Text: "patched granted file.go",
@@ -398,7 +412,7 @@ func TestInspectorDiffsLinksHonestyAndSanitization(t *testing.T) {
 		t.Fatalf("granted edit missing [granted] qualifier:\n%s", frame)
 	}
 	// Absolute path must emit percent-encoded OSC 8 file:/// link.
-	if !strings.Contains(wireStr, "\x1b]8;;file:///repo/granted%20file.go\x1b\\") {
+	if !strings.Contains(wireStr, "\x1b]8;;"+grantedURL+"\x1b\\") {
 		t.Fatalf("Diffs tab did not emit percent-encoded OSC 8 file:// link:\n%q", wireStr)
 	}
 	// Hostile path must NOT inject OSC 52 or emit an OSC 8 link for that path.
@@ -419,8 +433,8 @@ func TestInspectorDiffsLinksHonestyAndSanitization(t *testing.T) {
 			t.Fatalf("fileLinkURL(%q) = %q, want empty (refused)", bad, got)
 		}
 	}
-	if got := fileLinkURL("/repo/sub/../clean file.go"); got != "file:///repo/clean%20file.go" {
-		t.Fatalf("fileLinkURL clean absolute = %q, want file:///repo/clean%%20file.go", got)
+	if got := fileLinkURL(cleaned); got != cleanedURL {
+		t.Fatalf("fileLinkURL clean absolute = %q, want %q", got, cleanedURL)
 	}
 }
 
