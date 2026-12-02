@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -442,7 +443,11 @@ var verifyStopGrace = 2 * time.Second
 // may still be reading the worktree, which it can only read.
 func (r *VerifyRunner) executeBounded(ctx context.Context, record VerifyRecord, item verifyItem, scope verifyScope) VerifyRecord {
 	done := make(chan VerifyRecord, 1)
-	go func() { done <- r.executeSafely(ctx, record, item, scope) }()
+	// The checks get their own copy, passed rather than captured: the
+	// abandoned goroutine may still be reading it when the timeout path below
+	// writes the record it returns, which the race detector reported
+	// (TestZadv_w24vb_ALeaseIsBoundedByTheJobDeadline).
+	go func(own VerifyRecord) { done <- r.executeSafely(ctx, own, item, scope) }(record)
 	select {
 	case settled := <-done:
 		return settled
@@ -457,7 +462,9 @@ func (r *VerifyRunner) executeBounded(ctx context.Context, record VerifyRecord, 
 	}
 	record.State, record.Outcome = verifySettled, VerifyDegraded
 	record.FinishedAt = r.deps.Now().UTC().Format(time.RFC3339)
-	record.Degraded = append(record.Degraded, fmt.Sprintf(
+	// Clipped, so the append cannot write into a backing array the
+	// abandoned checks' copy shares.
+	record.Degraded = append(slices.Clip(record.Degraded), fmt.Sprintf(
 		"the critic did not stop within %s of the job ending (%v), so it was abandoned and nothing was concluded; the worktree was released", verifyStopGrace, ctx.Err()))
 	return record
 }
