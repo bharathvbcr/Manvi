@@ -10,7 +10,7 @@ import (
 )
 
 // denyAccess takes every mode bit off path, so opening it fails with EACCES,
-// and puts the mode back when the test ends.
+// checks that it does, and puts the mode back when the test ends.
 func denyAccess(t *testing.T, path string) {
 	t.Helper()
 	info, err := os.Lstat(path)
@@ -21,10 +21,16 @@ func denyAccess(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(path, info.Mode().Perm()) }) // #nosec G302 -- a path under this test's own t.TempDir
-}
 
-// isAccessDenial is the error denyAccess provokes: EACCES.
-func isAccessDenial(err error) bool { return errors.Is(err, fs.ErrPermission) }
+	f, err := os.Open(path) // #nosec G304 -- a path under this test's own t.TempDir
+	if err == nil {
+		_ = f.Close()
+		t.Fatalf("premise: %s still opens after taking every mode bit off it", path)
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("premise: opening %s failed with %v, not EACCES", path, err)
+	}
+}
 
 // forbidRemoval makes dir unwritable, so no entry in it can be removed
 // (EACCES), and makes it writable again when the test ends.

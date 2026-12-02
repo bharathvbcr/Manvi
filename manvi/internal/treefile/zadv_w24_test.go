@@ -249,18 +249,10 @@ func TestZadvW24PermissionFailuresAreNotRefusals(t *testing.T) {
 	if err := os.WriteFile(locked, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Each platform's denyAccess checks its own premise: that this process can
+	// no longer open the entry, and that the reason is the denial it provoked.
 	for _, p := range []string{locked, sub} {
 		denyAccess(t, p)
-		// The premise, checked rather than assumed: this process can no longer
-		// open the entry, and the reason is a permission failure.
-		f, err := os.Open(p) // #nosec G304 -- a path under this test's own t.TempDir
-		if err == nil {
-			_ = f.Close()
-			t.Fatalf("premise: %s still opens after denyAccess", p)
-		}
-		if !isAccessDenial(err) {
-			t.Fatalf("premise: opening %s failed with %v, not the denial denyAccess provokes", p, err)
-		}
 	}
 	root, err := Open(anchor)
 	if err != nil {
