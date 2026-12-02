@@ -3,6 +3,7 @@ package devcouncil
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,21 +56,46 @@ func TestListingGateStillRefusesLaterSiblings(t *testing.T) {
 }
 
 // One load_skill call reads one skill however many directories sit beside it.
+// Loading one skill reads and validates that skill alone. The directory is
+// still listed (a name is matched against its entries, case-folded), so the
+// siblings cost one entry each in a listing; what must not happen is a read or
+// validation per sibling, which costs about what loading a skill costs.
+//
+// The call is timed alone and among 3000 sibling directories, each the fastest
+// of four, and the siblings may add at most what validating a fifth of them
+// would: 600 loads of one skill (about the old 250ms on a laptop). That scales
+// with the machine. The absolute
+// 250ms this test had measured the runner instead: windows-latest took 316ms
+// for the one listing, where a load per sibling would take seconds.
 func TestLoadSkillCostDoesNotGrowWithSiblings(t *testing.T) {
-	f := newSkillFixture(t)
-	for i := 0; i < 3000; i++ {
-		if err := os.MkdirAll(filepath.Join(f.root, harness.SkillsDir, fmt.Sprintf("s%05d", i)), 0o750); err != nil {
+	const siblings = 3000
+	timeLoad := func(f *skillFixture) time.Duration {
+		t.Helper()
+		best := time.Duration(math.MaxInt64)
+		for range 4 {
+			start := time.Now()
+			res := f.call("devcouncil_load_skill", map[string]string{"name": "target"})
+			el := time.Since(start)
+			if res.IsError || res.Text != "BODY\n" {
+				t.Fatalf("got %v %q", res.IsError, res.Text)
+			}
+			best = min(best, el)
+		}
+		return best
+	}
+	alone := newSkillFixture(t)
+	writeSkillFile(t, alone.root, "target", "---\nname: target\ndescription: d\n---\nBODY\n")
+	crowded := newSkillFixture(t)
+	for i := 0; i < siblings; i++ {
+		if err := os.MkdirAll(filepath.Join(crowded.root, harness.SkillsDir, fmt.Sprintf("s%05d", i)), 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
-	writeSkillFile(t, f.root, "target", "---\nname: target\ndescription: d\n---\nBODY\n")
-	start := time.Now()
-	res := f.call("devcouncil_load_skill", map[string]string{"name": "target"})
-	if res.IsError || res.Text != "BODY\n" {
-		t.Fatalf("got %v %q", res.IsError, res.Text)
-	}
-	if el := time.Since(start); el > 250*time.Millisecond {
-		t.Errorf("one skill among 3000 directories took %v", el)
+	writeSkillFile(t, crowded.root, "target", "---\nname: target\ndescription: d\n---\nBODY\n")
+	base, with := timeLoad(alone), timeLoad(crowded)
+	t.Logf("one skill alone: %v; among %d directories: %v", base, siblings, with)
+	if growth, bound := with-base, time.Duration(siblings/5)*base; growth > bound {
+		t.Errorf("%d sibling directories added %v to a %v load (bound %v: a fifth of them each costing a load)", siblings, growth, base, bound)
 	}
 }
 
