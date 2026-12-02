@@ -398,12 +398,20 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	r.jobs[params.RequestID] = job
 	r.wg.Add(1)
 	handedOver = true
+	// Released once, as soon as the checks are done with the worktree and
+	// before the verdict is recorded, so a caller that sees the verdict can
+	// take the worktree at once. Persisting first left a window in which a
+	// settled verification still refused a harness prepare (seen in the race
+	// leg: TestAHarnessPrepareIsRefusedWhileAVerificationHoldsTheWorktree). The
+	// deferred call covers a job that never reaches that line.
+	releaseOnce := sync.OnceFunc(release)
 	go func() {
 		defer r.wg.Done()
-		defer release()
+		defer releaseOnce()
 		defer close(job.done)
 		defer cancel()
 		settled := r.executeBounded(jobCtx, record, item, scope)
+		releaseOnce()
 		// Settled on a context of its own: the job context is exactly what ended
 		// when the deadline fired or the host shut down, and the verdict that
 		// says so still has to be recorded.
