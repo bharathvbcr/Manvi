@@ -454,7 +454,10 @@ func TestAnUnreadableTrustFileRefusesRatherThanAllowing(t *testing.T) {
 // what it would run: otherwise an authorized server could start forwarding the
 // harness's model key without needing to be authorized again.
 func TestTheFingerprintCoversTheForwardedEnvironment(t *testing.T) {
-	base := ServerConfig{Name: "s", Command: "/bin/echo", Args: []string{"hi"}}
+	// An absolute command, so the cwd below decides nothing about what runs.
+	// "/bin/echo" has no volume on Windows: it is a drive-relative path there,
+	// and the fingerprint rightly covers the cwd of a relative command.
+	base := ServerConfig{Name: "s", Command: filepath.Join(os.TempDir(), "bin", "echo"), Args: []string{"hi"}}
 	withPass := base
 	withPass.EnvPassthrough = []string{"ANTHROPIC_API_KEY"}
 	withEnv := base
@@ -470,9 +473,12 @@ func TestTheFingerprintCoversTheForwardedEnvironment(t *testing.T) {
 	if Fingerprint(base) != Fingerprint(base) {
 		t.Error("the fingerprint is not stable")
 	}
-	// Cwd is deliberately excluded so an authorization survives a re-clone.
+	// An absolute cwd is deliberately excluded so an authorization survives a
+	// re-clone. "/somewhere/else" is not absolute on Windows (it has no volume)
+	// and is covered there as a repository-relative spelling, so the path is
+	// built absolute for the platform.
 	moved := base
-	moved.Cwd = "/somewhere/else"
+	moved.Cwd = filepath.Join(os.TempDir(), "somewhere", "else")
 	if Fingerprint(base) != Fingerprint(moved) {
 		t.Error("the fingerprint changed with cwd; an authorization would not survive a re-checkout")
 	}

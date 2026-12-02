@@ -1,0 +1,198 @@
+package devcouncil
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"testing"
+	"time"
+)
+
+// A stand-in is this test binary copied under the name of a program the
+// package runs (devmap, dcverify), with a sidecar next to it naming how it
+// should behave. A #!/bin/sh script did the same job on unix and could not be
+// run at all on Windows, where the test then failed on the spawn instead of
+// reaching the behaviour it is about.
+//
+// The caller owns the stand-in's argv and environment (childenv scrubs the
+// environment), so the mode cannot ride on either; the sidecar beside the
+// executable is the one channel the caller cannot alter. The copy is a copy,
+// not a hard link: Windows refuses to delete any name of a file that a
+// running process has mapped, so a link to this binary would outlive the test
+// and fail TempDir's cleanup.
+const standinSidecar = "devcouncil-standin.json"
+
+// standinSpec is the sidecar's content.
+type standinSpec struct {
+	// Mode is "devmap-failing-deps", "dcverify-slow" or "git-listing".
+	Mode string `json:"mode"`
+	// FailFile is the path whose deps query devmap-failing-deps fails.
+	FailFile string `json:"fail_file,omitempty"`
+	// RealGit is the git a git-listing stand-in runs for every command that
+	// is not ls-files.
+	RealGit string `json:"real_git,omitempty"`
+	// Listing is what a git-listing stand-in does for ls-files: it writes
+	// Stdout and Stderr, then kills itself when Kill is set and otherwise
+	// exits with Exit.
+	Listing *standinListing `json:"listing,omitempty"`
+}
+
+type standinListing struct {
+	Stdout string `json:"stdout,omitempty"`
+	Stderr string `json:"stderr,omitempty"`
+	Exit   int    `json:"exit,omitempty"`
+	Kill   bool   `json:"kill,omitempty"`
+}
+
+// installStandin copies this test binary into a fresh directory as name (with
+// .exe on Windows) beside a sidecar holding spec, and returns its path.
+func installStandin(t *testing.T, name string, spec standinSpec) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locating the test binary: %v", err)
+	}
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	dst := filepath.Join(dir, name)
+	if err := copyExecutable(self, dst); err != nil {
+		t.Fatalf("installing the %s stand-in: %v", name, err)
+	}
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, standinSidecar), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+func copyExecutable(src, dst string) (err error) {
+	in, err := os.Open(src) // #nosec G304 -- the running test binary
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700) // #nosec G302 G304 -- an executable test double in a temp dir
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// runStandinIfAsked runs the stand-in behaviour when this process is a copy
+// installStandin made, and reports whether it did. TestMain calls it before
+// anything else, so a stand-in never parses test flags or runs a test.
+func runStandinIfAsked() (int, bool) {
+	self, err := os.Executable()
+	if err != nil {
+		return 0, false
+	}
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(self), standinSidecar)) // #nosec G304 -- beside this executable
+	if err != nil {
+		return 0, false
+	}
+	var spec standinSpec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		fmt.Fprintf(os.Stderr, "stand-in sidecar unreadable: %v\n", err)
+		return 2, true
+	}
+	switch spec.Mode {
+	case "dcverify-slow":
+		// Never answers within any bound the tests set.
+		time.Sleep(30 * time.Second)
+		return 0, true
+	case "devmap-failing-deps":
+		return devmapFailingDeps(os.Args[1:], spec.FailFile), true
+	case "git-listing":
+		return gitListing(os.Args[1:], spec), true
+	default:
+		fmt.Fprintf(os.Stderr, "stand-in mode %q unknown\n", spec.Mode)
+		return 2, true
+	}
+}
+
+// devmapFailingDeps is a devmap whose index is healthy but whose `deps` fails
+// for one file. args are what devmap.Client passes: "--json", the subcommand,
+// then its arguments, with the queried file last.
+func devmapFailingDeps(args []string, failFile string) int {
+	if slices.Contains(args, "--help") {
+		fmt.Println("      --graph-output <PATH>")
+		return 0
+	}
+	sub := ""
+	if len(args) > 1 {
+		sub = args[1]
+	}
+	switch sub {
+	case "status":
+		fmt.Println(stubHealthy)
+	case "deps":
+		last := args[len(args)-1]
+		if last == failFile {
+			fmt.Fprintln(os.Stderr, "no such file in the index")
+			return 3
+		}
+		item, err := json.Marshal(map[string]any{
+			"items":  []map[string]string{{"source_file": last, "target_file": "dep-of-" + last}},
+			"hidden": 0,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		fmt.Println(string(item))
+	default:
+		fmt.Println(`{"items":[],"hidden":0}`)
+	}
+	return 0
+}
+
+// gitListing is a git that answers ls-files with spec.Listing and hands every
+// other command to the real git unchanged.
+func gitListing(args []string, spec standinSpec) int {
+	if !slices.Contains(args, "ls-files") || spec.Listing == nil {
+		// A stand-in is a process of its own with nothing to cancel it but
+		// its caller, which kills it; Background is the honest context.
+		cmd := exec.CommandContext(context.Background(), spec.RealGit, args...) // #nosec G204 -- the git this test found on PATH, with the caller's arguments
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		err := cmd.Run()
+		var exit *exec.ExitError
+		switch {
+		case err == nil:
+			return 0
+		case errors.As(err, &exit) && exit.ExitCode() > 0:
+			return exit.ExitCode()
+		default:
+			fmt.Fprintf(os.Stderr, "git stand-in: running %s: %v\n", spec.RealGit, err)
+			return 128
+		}
+	}
+	l := spec.Listing
+	_, _ = os.Stdout.WriteString(l.Stdout)
+	_, _ = os.Stderr.WriteString(l.Stderr)
+	if l.Kill {
+		// A git that dies mid-listing: SIGKILL on unix, TerminateProcess on
+		// Windows. Kill does not return when it works; a failed kill still
+		// ends the stand-in as a killed process would, without exit 0.
+		if self, err := os.FindProcess(os.Getpid()); err == nil {
+			_ = self.Kill()
+		}
+		return 137
+	}
+	return l.Exit
+}

@@ -2,6 +2,7 @@ package codingagent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,14 +17,60 @@ import (
 // Adversarial tests for the w23-managed fix of ft-50d0119f (connection end,
 // close ordering, preferFailure). Prefix zadv_w23_.
 
-func advW23Start(t *testing.T, script string, validate func([]byte) error) *connection {
+// advW23Start starts this test binary as the managed provider, in one of the
+// modes runAdvW23Child plays. A test binary runs wherever the tests do; the
+// /bin/sh scripts these modes replace did not exist on windows-latest, so every
+// test here failed there before it reached the behaviour it is about.
+func advW23Start(t *testing.T, mode string, validate func([]byte) error) *connection {
 	t.Helper()
-	c, err := startConnection(t.Context(), "/bin/sh", []string{"-c", script}, t.TempDir(), validate)
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := startConnection(t.Context(), bin, []string{advW23ChildArg + mode}, t.TempDir(), validate)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = c.close() })
 	return c
+}
+
+// advW23ChildArg marks a run of this test binary as an advW23Start child. TestMain
+// looks for it before the test flags are parsed.
+const advW23ChildArg = "advw23-child:"
+
+// advW23ChildMode returns the mode an advW23Start child was started with.
+func advW23ChildMode(args []string) (string, bool) {
+	for _, a := range args {
+		if mode, ok := strings.CutPrefix(a, advW23ChildArg); ok {
+			return mode, true
+		}
+	}
+	return "", false
+}
+
+// runAdvW23Child plays one provider and returns its exit code:
+//
+//	drain     read stdin to its end and exit 0 (was: exec cat >/dev/null)
+//	overlong  write 3,000,000 bytes with no line break, then wait (was: head -c 3000000 /dev/zero | tr '\0' a; sleep 60)
+//	invalid   write a line that is not a JSON object, then wait (was: echo '{"type":'; sleep 60)
+//	exit      exit 0 at once (was: exit 0)
+func runAdvW23Child(mode string) int {
+	switch mode {
+	case "drain":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+	case "overlong":
+		_, _ = os.Stdout.Write(bytes.Repeat([]byte("a"), 3_000_000))
+		time.Sleep(60 * time.Second)
+	case "invalid":
+		_, _ = os.Stdout.WriteString("{\"type\":\n")
+		time.Sleep(60 * time.Second)
+	case "exit":
+	default:
+		fmt.Fprintf(os.Stderr, "unknown advW23 child mode %q\n", mode)
+		return 3
+	}
+	return 0
 }
 
 func advW23Ask(i int) []byte {
@@ -60,7 +107,7 @@ func TestAdvW23ReceiveAfterCloseReportsTheCancelNotTheClosedPipe(t *testing.T) {
 	bad := 0
 	var last error
 	for i := 0; i < 150; i++ {
-		c := advW23Start(t, "exec cat >/dev/null", func([]byte) error { return nil })
+		c := advW23Start(t, "drain", func([]byte) error { return nil })
 		if _, err := c.close(); err != nil {
 			t.Fatalf("run %d: close: %v", i, err)
 		}
@@ -83,7 +130,7 @@ func TestAdvW23BlockedReceiveWhenCloseLandsReportsTheCancel(t *testing.T) {
 	bad := 0
 	var last error
 	for i := 0; i < 150; i++ {
-		c := advW23Start(t, "exec cat >/dev/null", func([]byte) error { return nil })
+		c := advW23Start(t, "drain", func([]byte) error { return nil })
 		got := make(chan error, 1)
 		go func() {
 			ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
@@ -109,7 +156,7 @@ func TestAdvW23BlockedReceiveWhenCloseLandsReportsTheCancel(t *testing.T) {
 // run ends without a hang, and every callback is withdrawn at most once.
 func TestAdvW23ConcurrentCloseNextRespondOnARealProcess(t *testing.T) {
 	for i := 0; i < 80; i++ {
-		c := advW23Start(t, "exec cat >/dev/null", validateClaudeFrame)
+		c := advW23Start(t, "drain", validateClaudeFrame)
 		s, reqs := advW23Claude(t, c, 3)
 		var wg sync.WaitGroup
 		withdrawn := map[string]int{}
@@ -166,7 +213,7 @@ func TestAdvW23ConcurrentCloseNextRespondOnARealProcess(t *testing.T) {
 // over the scanner's error, records it, and the agent is killed rather than left
 // writing to a reader that has stopped.
 func TestAdvW23OverlongLineFailsTheConnectionAndEndsTheAgent(t *testing.T) {
-	c := advW23Start(t, "head -c 3000000 /dev/zero | tr '\\0' a; sleep 60", validateClaudeFrame)
+	c := advW23Start(t, "overlong", validateClaudeFrame)
 	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
 	defer stop()
 	_, err := c.receive(ctx)
@@ -193,7 +240,7 @@ func TestAdvW23OverlongLineFailsTheConnectionAndEndsTheAgent(t *testing.T) {
 // An invalid frame is refused the same way (recorded, agent ended), and the
 // recorded cause, not a bare EOF, is what the next read reports.
 func TestAdvW23InvalidFrameFailsTheConnectionAndEndsTheAgent(t *testing.T) {
-	c := advW23Start(t, "echo '{\"type\":'; sleep 60", validateClaudeFrame)
+	c := advW23Start(t, "invalid", validateClaudeFrame)
 	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
 	defer stop()
 	_, err := c.receive(ctx)
@@ -214,7 +261,7 @@ func TestAdvW23InvalidFrameFailsTheConnectionAndEndsTheAgent(t *testing.T) {
 // code and no error, and closing twice is the same answer.
 func TestAdvW23CloseOfAnAgentThatAlreadyExitedIsClean(t *testing.T) {
 	for i := 0; i < 40; i++ {
-		c := advW23Start(t, "exit 0", func([]byte) error { return nil })
+		c := advW23Start(t, "exit", func([]byte) error { return nil })
 		select {
 		case <-c.done:
 		case <-time.After(10 * time.Second):
@@ -234,7 +281,7 @@ func TestAdvW23CloseOfAnAgentThatAlreadyExitedIsClean(t *testing.T) {
 // pipe and not a cancel.
 func TestAdvW23WriteToADeadAgentIsNotReportedAsACancel(t *testing.T) {
 	for i := 0; i < 40; i++ {
-		c := advW23Start(t, "exit 0", func([]byte) error { return nil })
+		c := advW23Start(t, "exit", func([]byte) error { return nil })
 		select {
 		case <-c.done:
 		case <-time.After(10 * time.Second):

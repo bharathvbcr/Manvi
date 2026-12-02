@@ -143,8 +143,15 @@ func TestAdvB31OpsAnotherUsersProcessIsAliveAndReadable(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: pid 1 is not another user's")
 	}
-	if processGone(1) {
-		t.Fatal("processGone(1) = true for a live process of another user")
+	// pid 1 (init/launchd) is another user's live process on unix. Windows has
+	// no pid 1 (OpenProcess answers ERROR_INVALID_PARAMETER, which is gone);
+	// its always-live process of another account is System, pid 4.
+	other := 1
+	if runtime.GOOS == "windows" {
+		other = 4
+	}
+	if processGone(other) {
+		t.Fatalf("processGone(%d) = true for a live process of another user", other)
 	}
 	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		start, ok := processStartUnix(1)
@@ -154,8 +161,8 @@ func TestAdvB31OpsAnotherUsersProcessIsAliveAndReadable(t *testing.T) {
 			t.Fatalf("pid 1 start %d is in the future", start)
 		}
 	}
-	if ownerGone(Attempt{PID: 1, StartedUnix: time.Now().Unix()}) {
-		t.Fatal("ownerGone(pid 1, now) = true")
+	if ownerGone(Attempt{PID: other, StartedUnix: time.Now().Unix()}) {
+		t.Fatalf("ownerGone(pid %d, now) = true", other)
 	}
 }
 

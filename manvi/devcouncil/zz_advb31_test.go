@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -118,9 +120,17 @@ func TestAdvB31StreamedListingFindsSecretFilesInEveryState(t *testing.T) {
 	write(t, f.root, ".gitignore", "ignored-dir/\n")
 	write(t, f.root, "ignored-dir/.env", "IGNORED_KEY=sk-ignored-AUDITvalueCCCCCCCCCCCC\n")
 	write(t, f.root, "secrets/inner.txt", "INNER_KEY=sk-inner-AUDITvalueDDDDDDDDDDDDD\n")
-	names := []string{"nl\nname/.env", "tab\tname/.env", "-dash/.env", "--help/.env", " space lead/.env", "unié/.env"}
-	for i, n := range names {
+	all := []string{"nl\nname/.env", "tab\tname/.env", "-dash/.env", "--help/.env", " space lead/.env", "unié/.env"}
+	var names []string
+	for i, n := range all {
+		// Windows refuses a control character in a file name, so the newline and
+		// tab names cannot exist there; every other platform must create them.
+		if runtime.GOOS == "windows" && strings.ContainsAny(n, "\n\t") {
+			t.Logf("%q: Windows file names cannot hold a control character; not created", n)
+			continue
+		}
 		write(t, f.root, n, fmt.Sprintf("AWK_KEY=sk-awk-AUDITvalue%02dEEEEEEEEEEEEE\n", i))
+		names = append(names, n)
 	}
 	set, err := f.reg.collectSecretFiles(t.Context())
 	if err != nil {
@@ -151,6 +161,15 @@ func TestAdvB31StreamedListingNonUTF8Name(t *testing.T) {
 	if err := os.WriteFile(path, []byte("BAD_KEY=sk-bad-AUDITvalueFFFFFFFFFFFFFFF\n"), 0o600); err != nil {
 		t.Skipf("this filesystem cannot create a non-UTF-8 file name: %v", err)
 	}
+	// Windows names are UTF-16: the create succeeds but stores U+FFFD for each
+	// invalid byte, so no non-UTF-8 name exists to be listed.
+	entries, err := os.ReadDir(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == filepath.Dir(bad) }) {
+		t.Skipf("this filesystem did not keep the non-UTF-8 name byte for byte (it holds %q)", dirNames(entries))
+	}
 	set, err := f.reg.collectSecretFiles(t.Context())
 	if err != nil {
 		t.Fatalf("collectSecretFiles: %v", err)
@@ -179,27 +198,27 @@ func TestAdvB31StreamedListingEmptyRepoDoesNotReportClean(t *testing.T) {
 	}
 }
 
-// advFakeGit puts a `git` first on PATH that runs script for ls-files and
-// the real git for everything else.
-func advFakeGit(t *testing.T, lsFilesScript string) {
+// advFakeGit puts a `git` first on PATH that answers ls-files with listing
+// and runs the real git for everything else. It is a stand-in (see
+// installStandin), not a shell script, so Windows finds and runs it too.
+func advFakeGit(t *testing.T, listing standinListing) {
 	t.Helper()
 	real, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("no git on PATH")
 	}
-	dir := t.TempDir()
-	body := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = ls-files ]; then\n" + lsFilesScript + "\n  fi\ndone\nexec " + real + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(body), 0o700); err != nil { // #nosec G306 -- a test shim must be executable
-		t.Fatal(err)
+	fake := installStandin(t, "git", standinSpec{Mode: "git-listing", RealGit: real, Listing: &listing})
+	t.Setenv("PATH", filepath.Dir(fake)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if got, err := exec.LookPath("git"); err != nil || got != fake {
+		t.Fatalf("premise: git on PATH is %q (%v), not the stand-in %q", got, err, fake)
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 // git dying after it wrote a good record: the check must fail closed, not
 // treat the records seen so far as the whole tree.
 func TestAdvB31ListingKilledMidStreamFailsClosed(t *testing.T) {
 	f := scanFixture(t)
-	advFakeGit(t, "    printf 'README\\0'; kill -9 $$")
+	advFakeGit(t, standinListing{Stdout: "README\x00", Kill: true})
 	if _, err := f.reg.collectSecretFiles(t.Context()); err == nil {
 		t.Fatal("git was killed mid-listing and the check reported success")
 	}
@@ -207,7 +226,7 @@ func TestAdvB31ListingKilledMidStreamFailsClosed(t *testing.T) {
 
 func TestAdvB31ListingExitingNonZeroFailsClosed(t *testing.T) {
 	f := scanFixture(t)
-	advFakeGit(t, "    printf 'README\\0'; echo boom >&2; exit 3")
+	advFakeGit(t, standinListing{Stdout: "README\x00", Stderr: "boom\n", Exit: 3})
 	if _, err := f.reg.collectSecretFiles(t.Context()); err == nil {
 		t.Fatal("git exited 3 after a partial listing and the check reported success")
 	}
@@ -216,7 +235,7 @@ func TestAdvB31ListingExitingNonZeroFailsClosed(t *testing.T) {
 // A listing that stops inside a record, exit 0: output git did not finish.
 func TestAdvB31ListingEndingInsideARecordFailsClosed(t *testing.T) {
 	f := scanFixture(t)
-	advFakeGit(t, "    printf 'secrets/ab'; exit 0")
+	advFakeGit(t, standinListing{Stdout: "secrets/ab"})
 	if _, err := f.reg.collectSecretFiles(t.Context()); err == nil {
 		t.Fatal("a listing that ended inside a path was accepted")
 	}
@@ -236,7 +255,7 @@ func TestAdvB31CorruptIndexFailsClosed(t *testing.T) {
 // A single record longer than the per-record bound is refused, not truncated.
 func TestAdvB31OverlongListedPathFailsClosed(t *testing.T) {
 	f := scanFixture(t)
-	advFakeGit(t, "    head -c 1100000 /dev/zero | tr '\\0' 'a'; printf '\\0'; exit 0")
+	advFakeGit(t, standinListing{Stdout: strings.Repeat("a", 1100000) + "\x00"})
 	if _, err := f.reg.collectSecretFiles(t.Context()); err == nil {
 		t.Fatal("a 1.1 MB path record was accepted")
 	}
@@ -540,3 +559,11 @@ func TestAdvB31StreamedListingNonUTF8TrackedName(t *testing.T) {
 }
 
 var _ = fmt.Sprint
+
+func dirNames(entries []os.DirEntry) []string {
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}

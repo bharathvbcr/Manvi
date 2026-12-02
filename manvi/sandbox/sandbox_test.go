@@ -83,6 +83,17 @@ func TestSanitizedSandboxEnvStripsSockets(t *testing.T) {
 	}
 }
 
+// claudeAbsRule is the absolute-path form of p in a Read(...) or Edit(...) rule,
+// as https://code.claude.com/docs/en/permissions gives it: //Users/alice on
+// unix, and on Windows, whose paths are matched in POSIX form (C:\Users\alice
+// is /c/Users/alice), //c/Users/alice.
+func claudeAbsRule(p string) string {
+	if vol := filepath.VolumeName(p); len(vol) == 2 && vol[1] == ':' {
+		return "//" + strings.ToLower(vol[:1]) + filepath.ToSlash(p[len(vol):])
+	}
+	return "/" + filepath.ToSlash(p)
+}
+
 func TestClaudeSandboxSettingsDeterministicLinkedWorktreeSubdirAndHooksPath(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -212,20 +223,20 @@ func TestClaudeSandboxSettingsDeterministicLinkedWorktreeSubdirAndHooksPath(t *t
 	// Verify permissions.deny uses double-slash absolute path syntax (Read(//...), Edit(//...))
 	// and never emits single-slash Read(/...) or Edit(/...).
 	for _, wantRule := range []string{
-		"Read(/" + filepath.ToSlash(filepath.Join(homeDir, ".ssh")) + "/**)",
-		"Read(/" + filepath.ToSlash(filepath.Join(homeDir, ".netrc")) + "/**)",
-		"Read(/" + filepath.ToSlash(filepath.Join(homeDir, ".netrc")) + ")",
-		"Read(/" + filepath.ToSlash(filepath.Join(worktree, ".env")) + "/**)",
-		"Read(/" + filepath.ToSlash(filepath.Join(worktree, ".env")) + ")",
-		"Read(/" + filepath.ToSlash(filepath.Join(worktree, "secrets")) + "/**)",
-		"Edit(/" + filepath.ToSlash(filepath.Join(worktree, ".git")) + "/**)",
-		"Edit(/" + filepath.ToSlash(filepath.Join(worktree, ".git")) + ")",
-		"Edit(/" + filepath.ToSlash(filepath.Join(commonGit, "hooks")) + "/**)",
-		"Edit(/" + filepath.ToSlash(filepath.Join(commonGit, "config")) + "/**)",
-		"Edit(/" + filepath.ToSlash(filepath.Join(commonGit, "config")) + ")",
-		"Edit(/" + filepath.ToSlash(filepath.Join(worktreeAdmin, "commondir")) + ")",
-		"Edit(/" + filepath.ToSlash(filepath.Join(worktreeAdmin, "config.worktree")) + ")",
-		"Edit(/" + filepath.ToSlash(customHooks) + "/**)",
+		"Read(" + claudeAbsRule(filepath.Join(homeDir, ".ssh")) + "/**)",
+		"Read(" + claudeAbsRule(filepath.Join(homeDir, ".netrc")) + "/**)",
+		"Read(" + claudeAbsRule(filepath.Join(homeDir, ".netrc")) + ")",
+		"Read(" + claudeAbsRule(filepath.Join(worktree, ".env")) + "/**)",
+		"Read(" + claudeAbsRule(filepath.Join(worktree, ".env")) + ")",
+		"Read(" + claudeAbsRule(filepath.Join(worktree, "secrets")) + "/**)",
+		"Edit(" + claudeAbsRule(filepath.Join(worktree, ".git")) + "/**)",
+		"Edit(" + claudeAbsRule(filepath.Join(worktree, ".git")) + ")",
+		"Edit(" + claudeAbsRule(filepath.Join(commonGit, "hooks")) + "/**)",
+		"Edit(" + claudeAbsRule(filepath.Join(commonGit, "config")) + "/**)",
+		"Edit(" + claudeAbsRule(filepath.Join(commonGit, "config")) + ")",
+		"Edit(" + claudeAbsRule(filepath.Join(worktreeAdmin, "commondir")) + ")",
+		"Edit(" + claudeAbsRule(filepath.Join(worktreeAdmin, "config.worktree")) + ")",
+		"Edit(" + claudeAbsRule(customHooks) + "/**)",
 	} {
 		if !slices.Contains(parsed.Permissions.Deny, wantRule) {
 			t.Errorf("permissions.deny missing %q in %v", wantRule, parsed.Permissions.Deny)

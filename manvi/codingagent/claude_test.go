@@ -34,6 +34,11 @@ const fixtureBuild = "9.9.9-fixture"
 // flag — so every fixture session would fail before starting, for a reason
 // that looks nothing like its cause.
 func TestMain(m *testing.M) {
+	// A provider started by advW23Start: play it and exit, before the test
+	// flags are parsed and before any test runs.
+	if mode, ok := advW23ChildMode(os.Args[1:]); ok {
+		os.Exit(runAdvW23Child(mode))
+	}
 	// A host-level test needs a native `claude` it can name in
 	// MANVI_CLAUDE_BINARY — a shell wrapper is refused before launch — so it
 	// links this test binary under "claude-fixture-<scenario>" (see

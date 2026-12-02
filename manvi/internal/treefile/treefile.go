@@ -25,6 +25,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -260,11 +261,34 @@ func openFailure(name string, err error) error {
 	switch {
 	case errors.Is(err, fs.ErrPermission),
 		errors.Is(err, syscall.EMFILE), errors.Is(err, syscall.ENFILE),
-		errors.Is(err, syscall.ENOMEM), errors.Is(err, syscall.EIO):
+		errors.Is(err, syscall.ENOMEM), errors.Is(err, syscall.EIO),
+		heldByAnotherProcess(err):
 		return fmt.Errorf("treefile: opening %q: %w", name, err)
 	}
 	return fmt.Errorf("%w: %q (a symbolic link, or not an ordinary path): %w", ErrRefused, name, err)
 }
+
+// heldByAnotherProcess reports a Windows open refused because another process
+// holds the file or directory without sharing it (ERROR_SHARING_VIOLATION) or
+// holds a byte-range lock over it (ERROR_LOCK_VIOLATION). An editor, an
+// indexer or a virus scanner does that to ordinary files. Like EACCES it is a
+// fact about the host at that moment, not about what the entry is, so it is
+// not a refusal: the open still fails, and is reported as the host's error.
+func heldByAnotherProcess(err error) bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	var errno syscall.Errno
+	return errors.As(err, &errno) && (errno == windowsSharingViolation || errno == windowsLockViolation)
+}
+
+// Windows error numbers this package tells apart. They are plain numbers so
+// the package builds on every platform from one file.
+const (
+	windowsAccessDenied     = 5
+	windowsSharingViolation = 32
+	windowsLockViolation    = 33
+)
 
 // openRegular opens name below root without following any link, FIFO-safe
 // (O_NONBLOCK) and checks the handle, not a separate lstat: it must be a
@@ -343,6 +367,26 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 				}
 				if again > 1 {
 					return nil, errors.Join(refusal(name, fmt.Sprintf("has %d hard links, so it may be a file outside the tree", again)), f.Close())
+				}
+				// Both counts can still read one for a file linked outside the tree
+				// while its in-tree name is being unlinked and relinked, on a kernel
+				// whose lookup finds a name after the unlink dropped the count (see
+				// handleStillNamed). The entry the handle was opened through, once
+				// unlinked, is never the name again, so asking about it settles what
+				// the two counts could not.
+				still, serr := handleStillNamed(root, f, name)
+				if serr != nil {
+					return nil, errors.Join(fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, serr), f.Close())
+				}
+				if !still {
+					if attempt < openRetries {
+						if err := f.Close(); err != nil {
+							return nil, fmt.Errorf("treefile: closing %q: %w", name, err)
+						}
+						attempt++
+						continue
+					}
+					return nil, errors.Join(unstableOpenError(name), f.Close())
 				}
 			case errors.Is(lerr, fs.ErrNotExist):
 				return nil, errors.Join(fmt.Errorf("treefile: %q went away while it was being read: %w", name, fs.ErrNotExist), f.Close())

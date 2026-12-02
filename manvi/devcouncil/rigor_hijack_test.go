@@ -2,8 +2,6 @@ package devcouncil
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -255,11 +253,7 @@ func TestGapsFromUsesDevCouncilWording(t *testing.T) {
 // slowVerifier is a dcverify stand-in that never answers within any bound.
 func slowVerifier(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "dcverify")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700); err != nil { // #nosec G306 -- an executable test double in a temp dir
-		t.Fatal(err)
-	}
-	return bin
+	return installStandin(t, "dcverify", standinSpec{Mode: "dcverify-slow"})
 }
 
 func shrinkLeanCap(t *testing.T, d time.Duration) {

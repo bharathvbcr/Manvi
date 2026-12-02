@@ -32,6 +32,13 @@ func advNotOtherBreach(text string) bool {
 func advRunShape(t *testing.T, script string, maxCalls int) (string, time.Duration) {
 	t.Helper()
 	shortHeapBound(t, advHeapBound, 5*time.Millisecond)
+	// The bound measures process-wide heap growth from a baseline taken when
+	// the script starts. Garbage left by an earlier test is in that baseline,
+	// and the collection the script's own allocation triggers frees it: a
+	// 200 MiB allocation over 200 MiB of reclaimed garbage is no growth, and
+	// the bound rightly does not fire. Collect first, so the growth these
+	// shapes cause is what the baseline is compared with.
+	runtime.GC()
 	h := scriptHarness(t, script, maxCalls)
 	start := time.Now()
 	_, text := runScriptHarness(t, h)

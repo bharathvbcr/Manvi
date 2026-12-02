@@ -217,6 +217,15 @@ func claudePermissionPathPattern(p string) string {
 	if norm == "" {
 		return ""
 	}
+	// Per https://code.claude.com/docs/en/permissions, on Windows paths are
+	// normalized to POSIX form before matching: C:\Users\alice becomes
+	// /c/Users/alice, so the absolute rule for it is //c/Users/alice. Emitted
+	// as C:/Users/alice it had no leading slash, which the same table reads as
+	// relative to the current directory, so no deny rule matched the path it
+	// named.
+	if vol := filepath.VolumeName(strings.TrimSpace(p)); len(vol) == 2 && vol[1] == ':' {
+		return "//" + strings.ToLower(vol[:1]) + norm[len(vol):]
+	}
 	if strings.HasPrefix(norm, "//") {
 		return norm
 	}

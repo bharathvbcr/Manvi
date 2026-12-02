@@ -245,13 +245,15 @@ func TestZadvW24PermissionFailuresAreNotRefusals(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sub, "f"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(anchor, "locked"), []byte("x"), 0o000); err != nil {
+	locked := filepath.Join(anchor, "locked")
+	if err := os.WriteFile(locked, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(sub, 0o000); err != nil {
-		t.Fatal(err)
+	// Each platform's denyAccess checks its own premise: that this process can
+	// no longer open the entry, and that the reason is the denial it provoked.
+	for _, p := range []string{locked, sub} {
+		denyAccess(t, p)
 	}
-	t.Cleanup(func() { _ = os.Chmod(sub, 0o750) }) // #nosec G302 -- a path under this test's own t.TempDir
 	root, err := Open(anchor)
 	if err != nil {
 		t.Fatal(err)
@@ -270,8 +272,9 @@ func TestZadvW24PermissionFailuresAreNotRefusals(t *testing.T) {
 }
 
 // A stage that cannot be removed after the link landed is a published write.
-// Make the removal fail by making the directory unwritable between link and
-// removal: the sync hook is the moment.
+// Make the removal fail between link and removal: forbidRemoval makes the
+// directory unwritable on unix and holds the stage open without delete sharing
+// on Windows.
 func TestZadvW24AFailedStageRemovalByPermissionStillReportsPublished(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores mode bits")
@@ -291,18 +294,18 @@ func TestZadvW24AFailedStageRemovalByPermissionStillReportsPublished(t *testing.
 		t.Fatal(err)
 	}
 	defer func() { _ = child.Close() }()
-	t.Cleanup(func() { _ = os.Chmod(dirPath, 0o750) }) // #nosec G302 -- a path under this test's own t.TempDir
 	// The stage only outlives a publish that linked, and a link publish removes it
 	// before the directory sync, so the unremovable stage is arranged where the name
 	// lands: the stand-in for the rename links the stage onto the name itself, makes
-	// the directory read-only, and reports success, as a rename that landed would.
+	// the stage unremovable, and reports success, as a rename that landed would.
 	saved := noReplaceRename
 	defer func() { noReplaceRename = saved }()
 	noReplaceRename = func(dir *os.Root, stage, name string) error {
 		if err := dir.Link(stage, name); err != nil {
 			return err
 		}
-		return os.Chmod(dirPath, 0o500) // no removal possible
+		forbidRemoval(t, dirPath, filepath.Join(dirPath, stage))
+		return nil
 	}
 	err = Publish(child, "entry", []byte("p"), PublishOptions{})
 	if err == nil {

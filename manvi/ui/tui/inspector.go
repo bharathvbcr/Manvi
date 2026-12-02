@@ -689,6 +689,13 @@ func fileLinkURL(path string) string {
 		return ""
 	}
 	clean := filepath.ToSlash(filepath.Clean(path))
+	// A Windows drive path is file:///C:/dir/file (RFC 8089, appendix E.2):
+	// its slash form has no leading slash, which refused every local path there
+	// and left the Diffs tab without a link on Windows. A UNC volume is not a
+	// drive and stays refused below by its leading "//".
+	if vol := filepath.VolumeName(path); len(vol) == 2 && vol[1] == ':' {
+		clean = "/" + clean
+	}
 	if !strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "//") {
 		return ""
 	}

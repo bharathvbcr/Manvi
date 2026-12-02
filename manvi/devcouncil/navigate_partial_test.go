@@ -3,8 +3,6 @@ package devcouncil
 import (
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
@@ -16,19 +14,7 @@ import (
 func failingDepsDevmap(t *testing.T, failFile string) *Registry {
 	t.Helper()
 	dir := t.TempDir()
-	script := "#!/bin/sh\n" +
-		"case \" $* \" in *\" --help \"*) printf '      --graph-output <PATH>\\n'; exit 0;; esac\n" +
-		"case \"$2\" in\n" +
-		"  status) echo '" + stubHealthy + "';;\n" +
-		"  deps) for last; do :; done\n" +
-		"        if [ \"$last\" = '" + failFile + "' ]; then echo 'no such file in the index' >&2; exit 3; fi\n" +
-		"        printf '{\"items\":[{\"source_file\":\"%s\",\"target_file\":\"dep-of-%s\"}],\"hidden\":0}\\n' \"$last\" \"$last\";;\n" +
-		"  *) echo '{\"items\":[],\"hidden\":0}';;\n" +
-		"esac\n"
-	path := filepath.Join(dir, "devmap")
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil { //nolint:gosec // G306: a test stub the test must be able to execute
-		t.Fatal(err)
-	}
+	path := installStandin(t, "devmap", standinSpec{Mode: "devmap-failing-deps", FailFile: failFile})
 	return &Registry{deps: Deps{Root: dir, Map: devmap.New(path, dir)}, session: &Session{}}
 }
 

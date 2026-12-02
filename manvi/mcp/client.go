@@ -111,6 +111,11 @@ type Client struct {
 	initFlight *initFlight
 	closed     atomic.Bool
 	doneCh     chan struct{}
+	// streamEnded is set by the read loop as soon as stdout ends, before it
+	// releases the calls still waiting. doneCh closes only after that release,
+	// so a caller released by it could ask Alive in between and be handed this
+	// corpse again. See Alive.
+	streamEnded atomic.Bool
 	// exited is closed once the child has been reaped. One goroutine, reap,
 	// owns cmd.Wait; nothing else waits on the process. Nil on a Client built
 	// without a process, which is only ever a test's.
@@ -553,7 +558,7 @@ func truncateTo(s string, n int) string {
 // Manager uses this to replace a crashed or retired server instead of handing
 // out a corpse to every later call.
 func (c *Client) Alive() bool {
-	if c.closed.Load() {
+	if c.closed.Load() || c.streamEnded.Load() {
 		return false
 	}
 	select {
@@ -674,8 +679,12 @@ func (c *Client) readLoop() {
 		c.dispatch(line)
 	}
 
-	// stdout has ended. The server's explanation of that ending is often
-	// still in the stderr pipe. Failing the pending calls before it is read
+	// stdout has ended, and the client is dead from here: said before any
+	// waiting call is released below, so none of them can be handed it again.
+	c.streamEnded.Store(true)
+
+	// The server's explanation of that ending is often still in the stderr
+	// pipe. Failing the pending calls before it is read
 	// reports a bare close for a death the server already explained.
 	c.awaitStderr()
 

@@ -252,10 +252,19 @@ func FindMarker(dir, home string) (path, name string, err error) {
 // anything below them is part of the tree being walked.
 func symlinkedBelow(dir, home string) (string, error) {
 	home = filepath.Clean(home)
-	var prefix string
-	for _, part := range strings.Split(filepath.Clean(dir), string(filepath.Separator)) {
-		prefix = filepath.Join(prefix, string(filepath.Separator)+part)
-		if prefix == string(filepath.Separator) || filepath.Dir(prefix) == string(filepath.Separator) {
+	dir = filepath.Clean(dir)
+	// The walk starts at the root of dir's volume: "/" on unix, "C:\" (or a UNC
+	// share) on Windows. Joining each component onto a bare separator instead
+	// turned C:\Users into \C:\Users there, a path no call can open.
+	volume := filepath.VolumeName(dir)
+	root := volume + string(filepath.Separator)
+	prefix := root
+	for _, part := range strings.Split(dir[len(volume):], string(filepath.Separator)) {
+		if part == "" {
+			continue
+		}
+		prefix = filepath.Join(prefix, part)
+		if filepath.Dir(prefix) == root {
 			continue
 		}
 		if prefix == home || strings.HasPrefix(home, prefix+string(filepath.Separator)) {

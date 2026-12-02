@@ -8,4 +8,11 @@ import (
 )
 
 // TestMain fails the package when a test leaves a dcstore child process behind.
-func TestMain(m *testing.M) { os.Exit(storeguard.Run(m)) }
+// A copy of this binary installed as a stand-in (see installStandin) acts out
+// its stand-in instead of running tests.
+func TestMain(m *testing.M) {
+	if code, ok := runStandinIfAsked(); ok {
+		os.Exit(code)
+	}
+	os.Exit(storeguard.Run(m))
+}

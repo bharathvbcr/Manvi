@@ -107,7 +107,7 @@ func w23Stub(t *testing.T) string {
 		if w23Err = os.WriteFile(src, []byte(w23StubSource), 0o600); w23Err != nil {
 			return
 		}
-		bin := filepath.Join(dir, "w23bin")
+		bin := filepath.Join(dir, exeName("w23bin"))
 		if out, err := exec.CommandContext(context.Background(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil { //nolint:gosec // the test builds its own stub source with the toolchain on PATH
 			w23Err = fmt.Errorf("building the w23 stub: %w\n%s", err, out)
 			return

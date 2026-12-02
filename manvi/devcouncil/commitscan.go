@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -168,6 +169,37 @@ func literalSpecs(paths []string) []string {
 	return specs
 }
 
+// recordSpecs spells the secret paths as pathspecs for the index and HEAD
+// listings below, whose records are then kept only when they name one of the
+// paths exactly. A path that is valid UTF-8 is its own literal pathspec. One
+// that is not cannot travel on a Windows command line, which is UTF-16: Go
+// turns each invalid byte into U+FFFD, git looks up a different name, and the
+// index's and HEAD's copies of a tracked secret file named that way were never
+// read. Such a path is asked for by its longest run of leading directories
+// that are valid UTF-8, or the whole tree when the first one is not, and the
+// exact match on the records drops whatever else that lists. (ls-tree takes
+// no glob magic, so a byte-wise glob is not an option.)
+func recordSpecs(paths []string) []string {
+	specs := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if utf8.ValidString(p) {
+			specs = append(specs, ":(literal)"+p)
+			continue
+		}
+		parts := strings.Split(p, "/")
+		n := 0
+		for n < len(parts)-1 && utf8.ValidString(parts[n]) {
+			n++
+		}
+		prefix := strings.Join(parts[:n], "/")
+		if prefix == "" {
+			prefix = "."
+		}
+		specs = append(specs, ":(literal)"+prefix)
+	}
+	return specs
+}
+
 // headExists reports whether HEAD names a commit. An unborn branch is a state,
 // not a failure; any other way `rev-parse` can fail is.
 func headExists(ctx context.Context, root string) (bool, error) {
@@ -228,7 +260,7 @@ func (r *Registry) trackedSecretBlobs(ctx context.Context, secret []string) (map
 		return nil
 	}
 
-	specs := literalSpecs(secret)
+	specs := recordSpecs(secret)
 	staged, err := runGit(ctx, r.deps.Root, append([]string{"ls-files", "-s", "-z", "--"}, specs...)...)
 	if err != nil {
 		return nil, fmt.Errorf("reading the index versions of the secret-path files: %w", err)

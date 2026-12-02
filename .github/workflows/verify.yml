@@ -433,6 +433,13 @@ jobs:
     env:
       CGO_ENABLED: "0"
       MANVI_REQUIRE_MODULE_PINS: "1"
+      # devcouncil runs in two halves, each its own step and its own 20 minute
+      # bound (see "go test devcouncil" below). The first half is every
+      # top-level test whose name matches this; the second is every test,
+      # example and fuzz target that does not (-skip with the same pattern), so
+      # together they are the whole package by construction.
+      DEVCOUNCIL_PKG: github.com/bharathvbcr/Manvi/manvi/devcouncil
+      DEVCOUNCIL_FIRST_HALF: "^Test[A-G]"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -562,10 +569,39 @@ jobs:
       # go test's, not the last stage of the pipe. -timeout bounds each package's
       # test binary, not the suite: a wedged package is cut off at 20 minutes and
       # named in the report, and the packages after it still run.
+      #
+      # devcouncil is not in this step. Its tests run one after another and on
+      # this runner add up to more than 20 minutes: run 46700933262 (22b42473)
+      # finished 845 of them in 1194 s by their own Elapsed and was cut off with
+      # about 40 still to run. No few tests dominate (the slowest 10 are 30% of
+      # it; the rest are ~1 s each, a git repository and a dcstore per fixture),
+      # so it is run in two halves below rather than given a longer bound. By
+      # that run's timings the halves are ~550 s and ~650 s.
       - name: go test
         shell: bash
         working-directory: manvi
-        run: go test -json -count=1 -timeout 20m ./... | tee ../go-test.json | node ../scripts/go-test-report.mjs text
+        run: |
+          all="$(go list ./... | tr -d '\r')"
+          if ! grep -qxF "$DEVCOUNCIL_PKG" <<<"$all"; then
+            echo "$DEVCOUNCIL_PKG is not a package here, so the devcouncil steps below would test nothing" >&2
+            exit 1
+          fi
+          pkgs="$(grep -vxF "$DEVCOUNCIL_PKG" <<<"$all")"
+          # One import path per word: they hold no spaces or glob characters.
+          # shellcheck disable=SC2086
+          go test -json -count=1 -timeout 20m $pkgs | tee ../go-test.json | node ../scripts/go-test-report.mjs text
+      # Both halves run whatever the step above concluded: a failing package
+      # elsewhere must not leave devcouncil untested.
+      - name: go test devcouncil (first half)
+        if: ${{ !cancelled() && steps.gobuild.outcome == 'success' }}
+        shell: bash
+        working-directory: manvi
+        run: go test -json -count=1 -timeout 20m -run "$DEVCOUNCIL_FIRST_HALF" ./devcouncil | tee ../go-test-devcouncil-1.json | node ../scripts/go-test-report.mjs text
+      - name: go test devcouncil (second half)
+        if: ${{ !cancelled() && steps.gobuild.outcome == 'success' }}
+        shell: bash
+        working-directory: manvi
+        run: go test -json -count=1 -timeout 20m -skip "$DEVCOUNCIL_FIRST_HALF" ./devcouncil | tee ../go-test-devcouncil-2.json | node ../scripts/go-test-report.mjs text
       # Both caches are complete by the time the tests start, so a failing suite
       # does not make them partial. A failed prebuild or build does, and is not
       # saved.
@@ -592,16 +628,21 @@ jobs:
         if: always()
         shell: bash
         run: |
-          if [ -s go-test.json ]; then
-            GO_TEST_REPORT_TITLE='go test — windows-latest' node scripts/go-test-report.mjs report go-test.json >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'The Go test run left no event stream, so there is no report.' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          for run in go-test go-test-devcouncil-1 go-test-devcouncil-2; do
+            if [ -s "$run.json" ]; then
+              GO_TEST_REPORT_TITLE="go test — windows-latest — $run" node scripts/go-test-report.mjs report "$run.json" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "The Go test run $run left no event stream, so there is no report for it." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: go-test-windows
-          path: go-test.json
+          path: |
+            go-test.json
+            go-test-devcouncil-1.json
+            go-test-devcouncil-2.json
           retention-days: 14
 
   # The two opt-in gates. They take a flag each and cost real time, which is

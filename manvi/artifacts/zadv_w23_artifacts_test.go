@@ -99,6 +99,14 @@ func TestZadvStoreRootLinkAtEveryComponent(t *testing.T) {
 // the park is simply left). Nothing may ever land in the outside directory, and
 // the test requires that the attack fired: some Creates must have been refused
 // as a link and some must have succeeded.
+//
+// Each phase is held for the same time, the link and then the real directory.
+// The loop used to hold only the link: the real directory stood between the
+// restore and the next cycle's park, one symlink call apart. A Create has to
+// find the real directory for the whole of its walk, and under -race on a fast
+// Linux runner none did: run 46798238277 counted 2833 cycles, 88859 Creates
+// refused and none created, so the test failed on its own premise with the
+// containment intact (nothing reached the outside directory).
 func TestZadvStoreRootSwapLoop(t *testing.T) {
 	anchor, outside := zadvTree(t)
 	store := filepath.Join(anchor, "store")
@@ -112,6 +120,7 @@ func TestZadvStoreRootSwapLoop(t *testing.T) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	var cycles int
+	const phase = 200 * time.Microsecond
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -135,9 +144,10 @@ func TestZadvStoreRootSwapLoop(t *testing.T) {
 				continue
 			}
 			cycles++
-			time.Sleep(200 * time.Microsecond)
+			time.Sleep(phase)
 			_ = os.Remove(store)
 			_ = os.Rename(parked, store)
+			time.Sleep(phase)
 		}
 	}()
 	var refused, created int

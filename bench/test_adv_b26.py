@@ -130,7 +130,12 @@ def procargs_reader():
                 buf = ctypes.create_string_buffer(size.value)
                 rc = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0)
                 print("SYSCTL_RC", rc, size.value, "pid", pid)
-                print(buf.raw[:size.value].replace(b"\\0", b" ").decode("utf-8", "replace"))
+                # Only the entries a check looks for: a CI runner's environment
+                # is larger than the "tail -c" the probe keeps, and printing all
+                # of it cut the SYSCTL_RC line off the front.
+                for entry in buf.raw[:size.value].split(b"\\0"):
+                    if b"SENTINEL" in entry:
+                        print(entry.decode("utf-8", "replace"))
         '''))
     return path
 

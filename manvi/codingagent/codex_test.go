@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -646,16 +647,25 @@ func TestCodexLaunchArgsBuildsTomlMcpServerConfig(t *testing.T) {
 		t.Fatalf("bare args = %q, want [app-server]", bare)
 	}
 
+	// An absolute executable on this platform, and its TOML basic-string form:
+	// a unix path has nothing to escape, a Windows one has its backslashes
+	// doubled.
+	waylode, waylodeTOML := "/usr/local/bin/waylode-mcp", `"/usr/local/bin/waylode-mcp"`
+	devmap, devmapTOML := "/usr/local/bin/devmap", `"/usr/local/bin/devmap"`
+	if runtime.GOOS == "windows" {
+		waylode, waylodeTOML = `C:\tools\waylode-mcp.exe`, `"C:\\tools\\waylode-mcp.exe"`
+		devmap, devmapTOML = `C:\tools\devmap.exe`, `"C:\\tools\\devmap.exe"`
+	}
 	args, err := codexLaunchArgs([]McpServer{
 		{
 			Name:    "waylode",
-			Command: "/usr/local/bin/waylode-mcp",
+			Command: waylode,
 			Args:    []string{},
 			Env:     []McpEnvVar{{Name: "WAYLODE_MCP_NO_DEVMAP", Value: "1"}},
 		},
 		{
 			Name:    "devmap",
-			Command: "/usr/local/bin/devmap",
+			Command: devmap,
 			Args:    []string{"mcp"},
 		},
 	})
@@ -663,10 +673,10 @@ func TestCodexLaunchArgsBuildsTomlMcpServerConfig(t *testing.T) {
 		t.Fatalf("codexLaunchArgs: %v", err)
 	}
 	want := []string{
-		"-c", `mcp_servers.waylode.command="/usr/local/bin/waylode-mcp"`,
+		"-c", "mcp_servers.waylode.command=" + waylodeTOML,
 		"-c", `mcp_servers.waylode.args=[]`,
 		"-c", `mcp_servers.waylode.env={WAYLODE_MCP_NO_DEVMAP = "1"}`,
-		"-c", `mcp_servers.devmap.command="/usr/local/bin/devmap"`,
+		"-c", "mcp_servers.devmap.command=" + devmapTOML,
 		"-c", `mcp_servers.devmap.args=["mcp"]`,
 		"app-server",
 	}

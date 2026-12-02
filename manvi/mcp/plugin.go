@@ -502,7 +502,17 @@ func expandPluginRoot(cfg *ServerConfig, root string) error {
 			return errors.New("needs ${PLUGIN_DATA}, which this host does not provide")
 		}
 	}
-	expand := func(s string) string { return strings.ReplaceAll(s, pluginRootVar, root) }
+	expand := func(s string) string {
+		// A manifest spells paths with "/" whatever the host. A value that is a
+		// path under the plugin ("${PLUGIN_ROOT}/bin/tool") is given the host's
+		// separators, so on Windows the command is C:\...\bin\tool rather than
+		// C:\...\tool/bin/tool, one spelling of one file. Anything else has the
+		// variable replaced in place.
+		if rest, ok := strings.CutPrefix(s, pluginRootVar); ok {
+			return root + filepath.FromSlash(rest)
+		}
+		return strings.ReplaceAll(s, pluginRootVar, root)
+	}
 	cfg.Command = expand(cfg.Command)
 	if len(cfg.Args) > 0 {
 		args := make([]string, len(cfg.Args))

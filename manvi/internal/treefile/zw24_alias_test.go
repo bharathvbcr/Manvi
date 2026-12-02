@@ -2,9 +2,11 @@ package treefile
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -154,4 +156,89 @@ func TestCheckAliasFoldsWhatAPFSFolds(t *testing.T) {
 			t.Errorf("CheckAlias(%q) = %v, want it allowed", apart, err)
 		}
 	}
+}
+
+// An alias-safe publish refuses a spelling of an existing name on every file
+// system, not only where the file system folds the two into one entry: on ext4
+// or case-sensitive APFS the link that arbitrates an exact name sees two names
+// and would let both land.
+func TestAnAliasSafePublishRefusesAnotherSpellingOfAnExistingName(t *testing.T) {
+	anchor, _ := tree(t)
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	const lock = ".alias.lock"
+	if err := Publish(root, "Foo", []byte("first"), PublishOptions{AliasLock: lock}); err != nil {
+		t.Fatal(err)
+	}
+	err = Publish(root, "foo", []byte("second"), PublishOptions{AliasLock: lock})
+	if !errors.Is(err, ErrAliased) || !errors.Is(err, ErrRefused) {
+		t.Fatalf("publishing foo beside Foo = %v, want ErrAliased", err)
+	}
+	if err := Publish(root, "Foo", []byte("again"), PublishOptions{AliasLock: lock}); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("publishing Foo again = %v, want fs.ErrExist", err)
+	}
+	if data, err := ReadFile(root, "Foo", ReadOptions{Limit: 64}); err != nil || string(data) != "first" {
+		t.Fatalf("Foo = %q, %v; want the first write", data, err)
+	}
+	if err := Publish(root, "Bar", []byte("x"), PublishOptions{AliasLock: lock, Replace: true}); err == nil {
+		t.Fatal("an alias-safe publish that replaces was accepted")
+	}
+	for _, e := range mustNames(t, anchor) {
+		if e != "Foo" && e != lock {
+			t.Errorf("unexpected entry %q left in the directory", e)
+		}
+	}
+}
+
+// Two writers of two spellings racing: exactly one wins, whatever the file
+// system does with case.
+func TestConcurrentAliasSafePublishesOfTwoSpellingsHaveOneWinner(t *testing.T) {
+	for round := 0; round < 100; round++ {
+		anchor, _ := tree(t)
+		r1, err := Open(anchor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := Open(anchor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var e1, e2 error
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			e1 = Publish(r1, "Foo", []byte("one"), PublishOptions{AliasLock: ".alias.lock"})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			e2 = Publish(r2, "foo", []byte("two"), PublishOptions{AliasLock: ".alias.lock"})
+		}()
+		close(start)
+		wg.Wait()
+		_ = r1.Close()
+		_ = r2.Close()
+		if (e1 == nil) == (e2 == nil) {
+			t.Fatalf("round %d: Foo err=%v, foo err=%v: want exactly one winner", round, e1, e2)
+		}
+	}
+}
+
+func mustNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
 }
