@@ -87,7 +87,7 @@ func TestClaimFDNeverReachesAChild(t *testing.T) {
 		"inherited environment": nil, // os/exec reads nil as os.Environ()
 		"childenv.Inherit":      childenv.Inherit(),
 	} {
-		cmd := exec.Command("/usr/bin/env")
+		cmd := exec.CommandContext(t.Context(), "/usr/bin/env")
 		cmd.Env = env
 		out, err := cmd.Output()
 		if err != nil {
