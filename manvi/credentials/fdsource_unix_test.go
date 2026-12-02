@@ -112,7 +112,11 @@ func TestClaimFDUnsetChangesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := secret.Reveal(); got != "sk-ant-env-key" || secret.Source() != "ANTHROPIC_API_KEY" {
+	got, err := secret.Reveal()
+	if err != nil {
+		t.Fatalf("the resolved environment key would not open: %v", err)
+	}
+	if got != "sk-ant-env-key" || secret.Source() != "ANTHROPIC_API_KEY" {
 		t.Errorf("resolved %q from %q, want the environment's key", got, secret.Source())
 	}
 }
