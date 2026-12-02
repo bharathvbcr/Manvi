@@ -5,5 +5,5 @@
 # where the replace lines and the crates/* symlinks both resolve.
 # The release builds these commits. A newer sibling checkout is a different
 # product than the tag.
-DevCouncil	https://github.com/bharathvbcr/DevCouncil.git	48b114ee9f7c15e853c249431e756a47df67b1f4
+DevCouncil	https://github.com/bharathvbcr/DevCouncil.git	e3d399d2f94bab43f3e4e901e5229385f53d1d08
 gusset	https://github.com/bharathvbcr/gusset.git	cce5c673455b3be0869fe3bb42a81cad36df98c1
