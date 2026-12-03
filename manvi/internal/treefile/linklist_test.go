@@ -115,7 +115,7 @@ func TestLinkLayoutsHaveTheirDocumentedFixedParts(t *testing.T) {
 
 // A parent ID whose high half alone is all ones is a real 128-bit ID, and in the
 // 64-bit layout only the low half is read, so neither is mistaken for the invalid
-// ID.
+// ID; a 64-bit parent of all ones is the invalid ID, and refused.
 func TestLinkListRejectsOnlyTheInvalidIDItself(t *testing.T) {
 	var highOnes fileID128
 	for i := 8; i < 16; i++ {
@@ -126,6 +126,24 @@ func TestLinkListRejectsOnlyTheInvalidIDItself(t *testing.T) {
 	if err != nil || n != 1 || parent != highOnes {
 		t.Fatalf("full ID with the high half all ones = %d, %x, %v; want it read", n, parent, err)
 	}
+
+	// In the 64-bit layout the high half is never written, so this parent is read
+	// as its low half, 1, widened.
+	var low fileID128
+	low[0] = 1
+	n, parent, err = linkList(links64, linkBuffer(links64, 1, highOnes), linksHeaderSize+links64.nameOffset+2*nameUnits, false)
+	if err != nil || n != 1 || parent != low {
+		t.Fatalf("64-bit parent from an ID whose high half is all ones = %d, %x, %v; want %x", n, parent, err, low)
+	}
+
+	var lowOnes fileID128
+	for i := range 8 {
+		lowOnes[i] = 0xff
+	}
+	n, parent, err = linkList(links64, linkBuffer(links64, 1, lowOnes), linksHeaderSize+links64.nameOffset+2*nameUnits, false)
+	if err == nil || !strings.Contains(err.Error(), "invalid ID, all ones") {
+		t.Fatalf("64-bit parent of all ones = %d, %x, %v; want it refused as the invalid ID", n, parent, err)
+	}
 }
 
 func TestLinkPolicyBelievesNoHardLinksOnlyOfALocalFATDrive(t *testing.T) {
@@ -135,7 +153,8 @@ func TestLinkPolicyBelievesNoHardLinksOnlyOfALocalFATDrive(t *testing.T) {
 		want linkPolicy
 	}{
 		{"NTFS reporting hard links", volumeFacts{fileSystem: "NTFS", hardLinks: true, local: true}, policyFullIDThen64},
-		{"NTFS on a share", volumeFacts{fileSystem: "NTFS", hardLinks: true}, policyFullIDThen64},
+		{"NTFS on a share", volumeFacts{fileSystem: "NTFS", hardLinks: true}, policyFullID},
+		{"NTFS on a share leaving the flag out", volumeFacts{fileSystem: "NTFS"}, policyFullID},
 		{"NTFS leaving the flag out", volumeFacts{fileSystem: "NTFS", local: true}, policyFullIDThen64},
 		{"local FAT without hard links", volumeFacts{fileSystem: "FAT", local: true}, policyNoHardLinks},
 		{"local FAT32 without hard links", volumeFacts{fileSystem: "FAT32", local: true}, policyNoHardLinks},

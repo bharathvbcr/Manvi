@@ -158,7 +158,8 @@ const (
 	// (FileHardLinkFullIdInformation) and nothing else.
 	policyFullID
 	// policyFullIDThen64: as policyFullID, and where the file system does not
-	// answer that class, with 64-bit parent IDs (FileHardLinkInformation).
+	// answer that class, with 64-bit parent IDs (FileHardLinkInformation). Only a
+	// local NTFS drive gets it.
 	policyFullIDThen64
 )
 
@@ -174,14 +175,17 @@ var noHardLinkFileSystems = map[string]bool{"FAT": true, "FAT32": true, "exFAT":
 // file systems, VirtualBox shared folders. So "no hard links" is believed only
 // for a local drive whose file system is one whose format has no second names;
 // every other volume has its link list asked for, and fails closed where it has
-// none. The 64-bit list is asked only of NTFS, whose 64-bit file IDs are its
-// 128-bit ones with the high half zero (verify run 47163087220); another file
-// system's 64-bit ID may be a truncation, which a widened comparison would trust.
+// none. The 64-bit list is asked only of a local NTFS drive, whose 64-bit file
+// IDs are its 128-bit ones with the high half zero (verify run 47163087220).
+// Another file system's 64-bit ID may be a truncation, which a widened
+// comparison would trust, and "NTFS" on a share is only the server's word: Samba
+// reports it by default for a share on ext4. A remote volume gets the 128-bit
+// list or nothing.
 func linkPolicyFor(v volumeFacts) linkPolicy {
 	switch {
 	case v.local && !v.hardLinks && noHardLinkFileSystems[v.fileSystem]:
 		return policyNoHardLinks
-	case v.fileSystem == "NTFS":
+	case v.local && v.fileSystem == "NTFS":
 		return policyFullIDThen64
 	default:
 		return policyFullID

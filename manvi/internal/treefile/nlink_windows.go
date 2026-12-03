@@ -40,8 +40,9 @@ const fileIDInfoSize = 24
 //
 // How the list is asked for depends on the volume (linkPolicyFor): a local FAT,
 // FAT32 or exFAT drive is answered with one link and no list, because its format
-// has no second names; NTFS is asked in the 128-bit class and then the 64-bit
-// one; every other volume only in the 128-bit class. A volume that answers
+// has no second names; a local NTFS drive is asked in the 128-bit class and then
+// the 64-bit one; every other volume, a share named NTFS included, only in the
+// 128-bit class. A volume that answers
 // neither fails closed with ErrLinkListUnsupported.
 //
 // Residuals, accepted:
@@ -57,6 +58,11 @@ const fileIDInfoSize = 24
 //     types_windows.go gives name-surrogate reparse points no ModeDir). That is
 //     read from Go's source, not run on Windows. The anchor itself may be on a
 //     mounted volume; the comparison is then within that volume.
+//   - A user-mode file system (WinFsp, Dokan) installed as a fixed drive that
+//     names itself FAT, FAT32 or exFAT and leaves out FILE_SUPPORTS_HARD_LINKS
+//     gets the no-hard-links shortcut while its storage may have hard links. One
+//     that names itself NTFS gets the 64-bit list, whose IDs it reports itself.
+//     Installing either needs an administrator.
 //
 // Cost: two volume queries, one path query and a drive-type query, one directory
 // open and close, and two to four queries on the handle per confirmation; a
@@ -136,15 +142,17 @@ const finalPathDOS = 0
 // root GetVolumePathNameW finds for h's final path, says DRIVE_FIXED or
 // DRIVE_REMOVABLE. A share (\\server\share, \\wsl.localhost\...) is
 // DRIVE_REMOTE. Anything that cannot be answered is not local, which only takes
-// away the FAT shortcut: the link list is asked for instead.
+// away the FAT shortcut and the 64-bit list: the 128-bit list is asked for
+// instead.
 func localDrive(h windows.Handle) bool {
-	path := make([]uint16, windows.MAX_LONG_PATH)
-	n, err := windows.GetFinalPathNameByHandle(h, &path[0], windows.MAX_LONG_PATH, finalPathDOS)
-	if err != nil || n == 0 || n >= windows.MAX_LONG_PATH {
+	path, ok := finalPath(h)
+	if !ok {
 		return false
 	}
-	volume := make([]uint16, windows.MAX_LONG_PATH)
-	if err := windows.GetVolumePathName(&path[0], &volume[0], windows.MAX_LONG_PATH); err != nil {
+	// The volume path is a prefix of the path, with at most a backslash added, so
+	// the path's own length and two more units always hold it.
+	volume := make([]uint16, len(path)+2)
+	if err := windows.GetVolumePathName(&path[0], &volume[0], uint32(len(volume))); err != nil { // #nosec G115 -- len(path) is at most MAX_LONG_PATH units (finalPath)
 		return false
 	}
 	switch windows.GetDriveType(&volume[0]) {
@@ -153,6 +161,33 @@ func localDrive(h windows.Handle) bool {
 	default:
 		return false
 	}
+}
+
+// finalPath is h's final path, NUL-terminated, from GetFinalPathNameByHandleW. It
+// starts with a MAX_PATH+1 buffer and grows to the size the call asks for, which
+// it reports as a return value at least the buffer's length (or as
+// ERROR_INSUFFICIENT_BUFFER), up to MAX_LONG_PATH units and a few attempts, since
+// the path can change between calls.
+func finalPath(h windows.Handle) ([]uint16, bool) {
+	size := uint32(windows.MAX_PATH + 1)
+	for range 4 {
+		buf := make([]uint16, size)
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], size, finalPathDOS)
+		switch {
+		case errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER):
+			size *= 2
+		case err != nil || n == 0:
+			return nil, false
+		case n < size:
+			return buf[:n+1], true
+		default:
+			size = n + 1
+		}
+		if size > windows.MAX_LONG_PATH {
+			return nil, false
+		}
+	}
+	return nil, false
 }
 
 // fileID is a file's FILE_ID_INFO: its volume's serial number and its 128-bit ID.
@@ -204,8 +239,8 @@ func directoryFileID(root *os.Root, dir string) (fileID, error) {
 
 // queryLinks lists the names of the file h in one query (see linkList), in the
 // classes policy allows, in order: FileHardLinkFullIdInformation first and, for
-// NTFS only, FileHardLinkInformation where the file system rejects the first as
-// a class it does not answer. x/sys/windows v0.50.0 has
+// a local NTFS drive only, FileHardLinkInformation where the file system rejects
+// the first as a class it does not answer. x/sys/windows v0.50.0 has
 // neither class constant; they are linkLayout.class. layout is the answer that
 // was read and overflow whether it did not fit, for a test to see both.
 func queryLinks(h windows.Handle, policy linkPolicy) (n uint64, parent fileID128, layout linkLayout, overflow bool, err error) {

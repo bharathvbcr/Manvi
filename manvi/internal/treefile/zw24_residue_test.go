@@ -590,13 +590,18 @@ func outsideEntry(t *testing.T, rel string) (root *os.Root, entry, secret string
 // name's identity from the lookup and its count from anything later sees "one link,
 // still this name" for a file whose other name is outside the tree.
 //
-// On unix all three steps run, and the lookup's own stat counts two links, so the
-// read is refused; this test passed on unix before the fix too, because unix never
-// took the recount, and it is here to hold that. On Windows the first two steps
-// always run (both hooks come before the handle's count is acted on); whether the
-// third does depends on what the file system counted at the handle, so it is
-// logged, with the outcome: a refusal, or the name gone or unstable. NTFS on the
-// windows-latest runner refused with two links (verify run 47168844175).
+// All three steps must run on every platform. On unix the lookup's own stat
+// counts two links, so the read is refused; this test passed on unix before the
+// fix too, because unix never took the recount, and it is here to hold that. On
+// Windows it exercises the Windows confirmation: the handle's count reads one
+// after the first unlink (so the third step is reached), and the file's own list
+// of names, read after the third step, still shows two, so the read is refused
+// with two links. NTFS on the windows-latest runner did exactly that (verify run
+// 47188571251: all three steps ran, refused with 2 hard links), consistent with
+// the unlinked name the handle was opened through staying in the list while that
+// handle is open. A file system whose list drops it at once would show one name
+// outside the tree instead (errNotThisName), and the retried read would find the
+// name gone or unstable; both outcomes are accepted, and logged.
 // errNotThisName itself is reached directly by
 // TestAFileWhoseOneNameIsInAnotherDirectoryIsNotTheName.
 func TestAnOutsideFileIsNeverReadWhenTheNameIsUnlinkedAgainAfterTheLookup(t *testing.T) {
@@ -612,18 +617,15 @@ func TestAnOutsideFileIsNeverReadWhenTheNameIsUnlinkedAgainAfterTheLookup(t *tes
 				t.Fatalf("read %q, %v: the outside file was read through a name unlinked after its lookup", data, err)
 			}
 			all := []string{"unlink before the count", "relink before the lookup", "unlink after the lookup"}
+			if !slices.Equal(ran, all) {
+				t.Fatalf("steps that ran: %q; want all three, in order", ran)
+			}
 			if runtime.GOOS == "windows" {
-				if !slices.Equal(ran[:min(len(ran), 2)], all[:2]) {
-					t.Fatalf("steps that ran: %q; want at least the first two, in order", ran)
-				}
 				t.Logf("steps that ran: %q; outcome on this file system: %v", ran, err)
 				if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnstable) && !errors.Is(err, ErrRefused) {
 					t.Fatalf("read %q, %v: want the name refused, reported gone or unstable", data, err)
 				}
 				return
-			}
-			if !slices.Equal(ran, all) {
-				t.Fatalf("steps that ran: %q; want all three, in order", ran)
 			}
 			if !errors.Is(err, ErrRefused) {
 				t.Fatalf("read %q, %v: want a refusal of the two links the lookup counted", data, err)
