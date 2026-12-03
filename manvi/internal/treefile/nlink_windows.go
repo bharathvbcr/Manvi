@@ -64,28 +64,38 @@ const fileIDInfoSize = 24
 //     that names itself NTFS gets the 64-bit list, whose IDs it reports itself.
 //     Installing either needs an administrator.
 //
-// Cost: two volume queries, one path query and a drive-type query, one directory
-// open and close, and two to four queries on the handle per confirmation; a
-// SingleLink ReadFile confirms twice.
+// Cost: one directory open and close with its ID, volume, path, volume-path and
+// drive-type queries, and two to four queries on the file's handle, per
+// confirmation; a SingleLink ReadFile confirms twice.
 func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint64, bool, error) {
+	// The volume is asked about through the directory the name was looked up in,
+	// not through the file: a file that was just replaced or unlinked has no path
+	// left to ask GetFinalPathNameByHandleW about, and that must read as the name
+	// having moved on (a retry), not as an unknown volume. The file is tied to the
+	// directory's volume by its serial number.
+	dir, facts, err := directoryFacts(root, filepath.Dir(filepath.FromSlash(name)))
+	if err != nil {
+		return 0, false, err
+	}
 	var (
-		policy  linkPolicy
+		serial  uint32
 		file    fileID
 		links   uint64
 		parent  fileID128
 		queries error
 	)
+	policy := linkPolicyFor(facts.volumeFacts)
 	raw, err := f.SyscallConn()
 	if err != nil {
 		return 0, false, err
 	}
 	if err := raw.Control(func(fd uintptr) {
 		h := windows.Handle(fd)
-		var facts volumeFacts
-		if facts, queries = volumeOf(h); queries != nil {
+		if queries = windows.GetVolumeInformationByHandle(h, nil, 0, &serial, nil, nil, nil, 0); queries != nil {
+			queries = fmt.Errorf("asking the file's volume for its serial number: %w", queries)
 			return
 		}
-		if policy = linkPolicyFor(facts); policy == policyNoHardLinks {
+		if serial != facts.serial || policy == policyNoHardLinks {
 			return
 		}
 		if file, queries = handleFileID(h); queries != nil {
@@ -95,20 +105,17 @@ func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint
 	}); err != nil {
 		return 0, false, err
 	}
-	if queries != nil {
+	switch {
+	case queries != nil:
 		return 0, false, queries
-	}
-	if policy == policyNoHardLinks {
+	case serial != facts.serial:
+		// The file is not on the volume of the directory its name is in.
+		return 0, true, errNotThisName
+	case policy == policyNoHardLinks:
 		return 1, true, nil
-	}
-	if links != 1 {
+	case links != 1:
 		return links, true, nil
-	}
-	dir, err := directoryFileID(root, filepath.Dir(filepath.FromSlash(name)))
-	if err != nil {
-		return 0, false, err
-	}
-	if dir.volume != file.volume || dir.id != parent {
+	case dir.volume != file.volume || dir.id != parent:
 		return 0, true, errNotThisName
 	}
 	return 1, true, nil
@@ -118,17 +125,29 @@ func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint
 // GetVolumeInformationByHandleW fills, MAX_PATH+1 as its documentation gives.
 const fileSystemNameUnits = windows.MAX_PATH + 1
 
-// volumeOf reads the facts linkPolicyFor decides on for the volume h is on.
-func volumeOf(h windows.Handle) (volumeFacts, error) {
-	var flags uint32
+// windowsVolume is volumeFacts with the volume's 32-bit serial number, which ties
+// a file to the volume a directory's facts were read from.
+type windowsVolume struct {
+	volumeFacts
+	serial uint32
+}
+
+// volumeOf reads the facts linkPolicyFor decides on for the volume h is on. h
+// should be a handle with a path (a directory the caller holds): localDrive asks
+// for it.
+func volumeOf(h windows.Handle) (windowsVolume, error) {
+	var flags, serial uint32
 	var name [fileSystemNameUnits]uint16
-	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &flags, &name[0], fileSystemNameUnits); err != nil {
-		return volumeFacts{}, fmt.Errorf("asking the volume what it is: %w", err)
+	if err := windows.GetVolumeInformationByHandle(h, nil, 0, &serial, nil, &flags, &name[0], fileSystemNameUnits); err != nil {
+		return windowsVolume{}, fmt.Errorf("asking the volume what it is: %w", err)
 	}
-	return volumeFacts{
-		fileSystem: windows.UTF16ToString(name[:]),
-		hardLinks:  flags&windows.FILE_SUPPORTS_HARD_LINKS != 0,
-		local:      localDrive(h),
+	return windowsVolume{
+		volumeFacts: volumeFacts{
+			fileSystem: windows.UTF16ToString(name[:]),
+			hardLinks:  flags&windows.FILE_SUPPORTS_HARD_LINKS != 0,
+			local:      localDrive(h),
+		},
+		serial: serial,
 	}, nil
 }
 
@@ -210,31 +229,41 @@ func handleFileID(h windows.Handle) (fileID, error) {
 	return id, nil
 }
 
-// directoryFileID is the FILE_ID_INFO of the directory dir below root. os.Root
-// opens it sharing read, write and delete (Go's internal/syscall/windows Openat),
-// so this brief open blocks no rename or removal of the directory. A directory
-// that is not there is a failure to look the name up, not the file's absence: it
-// must not read as fs.ErrNotExist for the file.
-func directoryFileID(root *os.Root, dir string) (fileID, error) {
+// directoryFacts is the FILE_ID_INFO of the directory dir below root and the
+// facts of the volume it is on. os.Root opens it sharing read, write and delete
+// (Go's internal/syscall/windows Openat), so this brief open blocks no rename or
+// removal of the directory. A directory that is not there is a failure to look
+// the name up, not the file's absence: it must not read as fs.ErrNotExist for the
+// file.
+func directoryFacts(root *os.Root, dir string) (fileID, windowsVolume, error) {
 	d, err := root.Open(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			// Not wrapped: the directory's absence is a failed lookup of the name, and
 			// wrapping it would let it read as fs.ErrNotExist for the file.
-			return fileID{}, fmt.Errorf("looking up the directory %q of the name: %s", dir, err.Error())
+			return fileID{}, windowsVolume{}, fmt.Errorf("looking up the directory %q of the name: %s", dir, err.Error())
 		}
-		return fileID{}, fmt.Errorf("looking up the directory %q of the name: %w", dir, err)
+		return fileID{}, windowsVolume{}, fmt.Errorf("looking up the directory %q of the name: %w", dir, err)
 	}
-	var id fileID
-	var idErr error
+	var (
+		id      fileID
+		volume  windowsVolume
+		idErr   error
+		infoErr error
+	)
 	raw, err := d.SyscallConn()
 	if err == nil {
-		err = raw.Control(func(fd uintptr) { id, idErr = handleFileID(windows.Handle(fd)) })
+		err = raw.Control(func(fd uintptr) {
+			h := windows.Handle(fd)
+			if id, idErr = handleFileID(h); idErr == nil {
+				volume, infoErr = volumeOf(h)
+			}
+		})
 	}
-	if err = errors.Join(err, idErr, d.Close()); err != nil {
-		return fileID{}, fmt.Errorf("identifying the directory %q: %w", dir, err)
+	if err = errors.Join(err, idErr, infoErr, d.Close()); err != nil {
+		return fileID{}, windowsVolume{}, fmt.Errorf("identifying the directory %q: %w", dir, err)
 	}
-	return id, nil
+	return id, volume, nil
 }
 
 // queryLinks lists the names of the file h in one query (see linkList), in the

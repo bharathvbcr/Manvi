@@ -15,6 +15,17 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// rootOf opens anchor as a root for the test.
+func rootOf(t *testing.T, anchor string) *os.Root {
+	t.Helper()
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root
+}
+
 // withHandle runs fn on the Windows handle of the file or directory at path.
 func withHandle(t *testing.T, path string, fn func(windows.Handle)) {
 	t.Helper()
@@ -60,11 +71,11 @@ func TestTheLinkListLayoutMatchesTheFileSystem(t *testing.T) {
 		if file.volume != dir.volume {
 			t.Errorf("file volume %x, directory volume %x", file.volume, dir.volume)
 		}
-		facts, err := volumeOf(h)
+		_, facts, err := directoryFacts(rootOf(t, anchor), "sub")
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("the test volume: %+v, link policy %d", facts, linkPolicyFor(facts))
+		t.Logf("the test volume: %+v, link policy %d", facts, linkPolicyFor(facts.volumeFacts))
 		if !facts.local || !facts.hardLinks {
 			t.Errorf("the runner's temporary directory reads as %+v; want a local volume with hard links", facts)
 		}

@@ -751,3 +751,36 @@ func TestASingleLinkFileInASubdirectoryIsRead(t *testing.T) {
 		t.Fatalf("read %q, %v; want the in-tree file", data, err)
 	}
 }
+
+// The name is unlinked and a new file written under it between the lookup and the
+// count, so the count is asked about a file that has just lost its only name: the
+// answer must be that the name has moved on (a retry that reads the new file),
+// never an error about the volume. On Windows that file has no path left to ask
+// about, which is why the volume is learned through the directory (artifacts'
+// TestAGetRacingAnUpdateIsNeverRefused failed with ErrLinkListUnsupported when it
+// was learned through the file, verify run 47195565753). On darwin the lookup's
+// count is the one taken with it, so the read goes ahead and the check after the
+// read sees the new file.
+func TestANameReplacedBetweenTheLookupAndTheCountIsReadAgain(t *testing.T) {
+	anchor, _ := tree(t)
+	entry := filepath.Join(anchor, "entry")
+	if err := os.WriteFile(entry, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	var ran []string
+	hook(t, &afterNameLookup, onceLogged(t, &ran, "replace after the lookup", func() error {
+		return errors.Join(os.Remove(entry), os.WriteFile(entry, []byte("new"), 0o600))
+	}))
+	data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
+	if err != nil || string(data) != "new" {
+		t.Fatalf("read %q, %v (steps that ran: %q); want the new file", data, err, ran)
+	}
+	if len(ran) != 1 {
+		t.Fatalf("steps that ran: %q; want the replacement", ran)
+	}
+}
