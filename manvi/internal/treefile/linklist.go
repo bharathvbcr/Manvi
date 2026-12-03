@@ -192,6 +192,36 @@ func linkPolicyFor(v volumeFacts) linkPolicy {
 	}
 }
 
+// ErrVolumeLocalityUnknown marks a SingleLink read on a volume where how the
+// file's names are counted depends on whether the volume is local (a FAT-family
+// file system without hard links, or NTFS) and that could not be told. It is not
+// ErrLinkListUnsupported: the volume may well list names; this read could not
+// learn which way to ask.
+var ErrVolumeLocalityUnknown = errors.New("treefile: could not tell whether the volume is local, so a single-link read cannot be confirmed")
+
+// policyFor decides how a file's names are counted from what the file's own
+// volume reports (file: its file system name and hard-link flag; file.local is
+// not read) and whether the directory its name is in is on a local drive, the one
+// fact that needs a path and so is borrowed from the directory. localErr is why
+// that could not be told; it fails the read only where the answer would change
+// the policy.
+func policyFor(file volumeFacts, dirLocal bool, localErr error) (linkPolicy, error) {
+	file.local = true
+	ifLocal := linkPolicyFor(file)
+	file.local = false
+	ifRemote := linkPolicyFor(file)
+	switch {
+	case ifLocal == ifRemote:
+		return ifRemote, nil
+	case localErr != nil:
+		return policyUnknown, fmt.Errorf("%w: %w", ErrVolumeLocalityUnknown, localErr)
+	case dirLocal:
+		return ifLocal, nil
+	default:
+		return ifRemote, nil
+	}
+}
+
 // layouts are the link-list answers policy p asks for, in order.
 func (p linkPolicy) layouts() []linkLayout {
 	switch p {

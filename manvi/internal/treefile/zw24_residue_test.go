@@ -772,15 +772,29 @@ func TestANameReplacedBetweenTheLookupAndTheCountIsReadAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
-	var ran []string
-	hook(t, &afterNameLookup, onceLogged(t, &ran, "replace after the lookup", func() error {
+	// events is every lookup that matched the handle and every completed read, in
+	// order; the first lookup also replaces the name.
+	var events []string
+	replace := once(t, "replace after the lookup", func() error {
 		return errors.Join(os.Remove(entry), os.WriteFile(entry, []byte("new"), 0o600))
-	}))
+	})
+	hook(t, &afterNameLookup, func() { events = append(events, "lookup"); replace() })
+	hook(t, &afterRead, func() { events = append(events, "read") })
 	data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
 	if err != nil || string(data) != "new" {
-		t.Fatalf("read %q, %v (steps that ran: %q); want the new file", data, err, ran)
+		t.Fatalf("read %q, %v (events: %q); want the new file", data, err, events)
 	}
-	if len(ran) != 1 {
-		t.Fatalf("steps that ran: %q; want the replacement", ran)
+	if len(events) < 2 || events[0] != "lookup" {
+		t.Fatalf("events: %q; want the replacing lookup first", events)
+	}
+	// A read of the old file right after the replacing lookup means the check
+	// before the read let it through (the count came with the lookup, on darwin)
+	// and the check after the read sent it round; a second lookup first means the
+	// check before the read did (the name list on Windows, handleStillNamed on
+	// linux).
+	if events[1] == "read" {
+		t.Logf("sent round by the check after the read (events: %q)", events)
+	} else {
+		t.Logf("sent round by the check before the read (events: %q)", events)
 	}
 }

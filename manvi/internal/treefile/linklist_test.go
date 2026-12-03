@@ -2,6 +2,7 @@ package treefile
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -182,5 +183,48 @@ func TestLinkPolicyBelievesNoHardLinksOnlyOfALocalFATDrive(t *testing.T) {
 	}
 	if layouts := policyUnknown.layouts(); layouts != nil {
 		t.Errorf("the zero policy asks %v, want nothing", layouts)
+	}
+}
+
+// policyFor takes only "local" from the directory: the file system name and the
+// hard-link flag are the file's own volume's, so a directory whose facts would
+// earn a shortcut cannot lend it to a file whose volume does not, and an unknown
+// locality fails the read only where it would change the answer.
+func TestPolicyForBorrowsOnlyLocalFromTheDirectory(t *testing.T) {
+	localFAT := volumeFacts{fileSystem: "FAT32", local: true}
+	localNTFS := volumeFacts{fileSystem: "NTFS", hardLinks: true, local: true}
+	remote := volumeFacts{fileSystem: "FAT32"}
+	unknown := errors.New("no path")
+	for _, tc := range []struct {
+		name     string
+		file     volumeFacts
+		dir      volumeFacts
+		localErr error
+		want     linkPolicy
+		wantErr  error
+	}{
+		{"directory local FAT, file's volume NTFS without the flag", volumeFacts{fileSystem: "NTFS"}, localFAT, nil, policyFullIDThen64, nil},
+		{"directory local FAT, file's volume FAT32 with the flag", volumeFacts{fileSystem: "FAT32", hardLinks: true}, localFAT, nil, policyFullID, nil},
+		{"directory local FAT, file's volume unnamed", volumeFacts{}, localFAT, nil, policyFullID, nil},
+		{"directory local FAT, file's volume a share's 9P", volumeFacts{fileSystem: "9P"}, localFAT, nil, policyFullID, nil},
+		{"directory local NTFS, file's volume exFAT", volumeFacts{fileSystem: "exFAT"}, localNTFS, nil, policyNoHardLinks, nil},
+		{"file's volume says local but the directory's is remote", volumeFacts{fileSystem: "FAT32", local: true}, remote, nil, policyFullID, nil},
+		{"file NTFS on a remote directory", volumeFacts{fileSystem: "NTFS", hardLinks: true, local: true}, remote, nil, policyFullID, nil},
+		{"file NTFS, locality unknown", volumeFacts{fileSystem: "NTFS", hardLinks: true}, volumeFacts{}, unknown, policyUnknown, ErrVolumeLocalityUnknown},
+		{"file FAT32, locality unknown", volumeFacts{fileSystem: "FAT32"}, volumeFacts{}, unknown, policyUnknown, ErrVolumeLocalityUnknown},
+		{"file ReFS, locality unknown and not needed", volumeFacts{fileSystem: "ReFS", hardLinks: true}, volumeFacts{}, unknown, policyFullID, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := policyFor(tc.file, tc.dir.local, tc.localErr)
+			if got != tc.want || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Fatalf("policyFor(%+v, local %v, %v) = %d, %v; want %d, %v", tc.file, tc.dir.local, tc.localErr, got, err, tc.want, tc.wantErr)
+			}
+			if got == policyNoHardLinks && (tc.file.fileSystem == "NTFS" || tc.file.hardLinks) {
+				t.Fatalf("the shortcut was lent to a file whose own volume does not earn it")
+			}
+		})
+	}
+	if _, err := policyFor(volumeFacts{fileSystem: "NTFS"}, false, unknown); errors.Is(err, ErrLinkListUnsupported) || !errors.Is(err, unknown) {
+		t.Fatalf("an unknown locality = %v; want ErrVolumeLocalityUnknown with its cause, not ErrLinkListUnsupported", err)
 	}
 }

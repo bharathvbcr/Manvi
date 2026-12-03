@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,13 +72,19 @@ func TestTheLinkListLayoutMatchesTheFileSystem(t *testing.T) {
 		if file.volume != dir.volume {
 			t.Errorf("file volume %x, directory volume %x", file.volume, dir.volume)
 		}
-		_, facts, err := directoryFacts(rootOf(t, anchor), "sub")
+		d, err := directoryFacts(rootOf(t, anchor), "sub")
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("the test volume: %+v, link policy %d", facts, linkPolicyFor(facts.volumeFacts))
-		if !facts.local || !facts.hardLinks {
-			t.Errorf("the runner's temporary directory reads as %+v; want a local volume with hard links", facts)
+		facts, serial, err := fileVolume(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, err := policyFor(facts, d.local, d.localErr)
+		t.Logf("the file's volume: %+v, serial %d; the directory: local %v (%v), serial %d; link policy %d (%v)",
+			facts, serial, d.local, d.localErr, d.serial, policy, err)
+		if !d.local || d.localErr != nil || !facts.hardLinks || serial != d.serial || d.id.volume != file.volume {
+			t.Errorf("the runner's temporary directory and its file do not read as one local volume with hard links")
 		}
 		var ignored windows.IO_STATUS_BLOCK
 		probe := make([]uint64, linksBufferWords)
@@ -190,5 +197,61 @@ func TestAFileWhoseOneNameIsInAnotherDirectoryIsNotTheName(t *testing.T) {
 	}
 	if n, known, err := countNameLinks(root, f, nil, "here/entry"); !errors.Is(err, errNotThisName) {
 		t.Fatalf("another directory: countNameLinks = %d, %v, %v; want errNotThisName", n, known, err)
+	}
+}
+
+// A junction in the tree is never a directory: no read goes through one, by any
+// entry point. treefile's containment rests on os.Root refusing a link whose
+// target is absolute, as every junction's (and mount point's) is, and on Child
+// refusing an entry Lstat does not call a directory; this runs both on Windows
+// rather than reading them from Go's source. The junction points at a directory
+// on the same volume, outside the tree, holding an ordinary single-link file.
+// mklink /J needs no administrator.
+func TestAJunctionInTheTreeIsNeverADirectory(t *testing.T) {
+	anchor, outside := tree(t)
+	target := filepath.Join(outside, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "entry"), []byte("outside data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	junction := filepath.Join(anchor, "j")
+	out, err := exec.CommandContext(t.Context(), "cmd", "/c", "mklink", "/J", junction, target).CombinedOutput() // #nosec G204 -- cmd's own mklink, on paths under this test's t.TempDir
+	if err != nil {
+		t.Skipf("creating a junction failed, so there is nothing to test: %v: %s", err, out)
+	}
+	if info, err := os.Lstat(junction); err != nil || info.IsDir() {
+		t.Fatalf("Lstat of the junction = %v, %v; want an entry that is not a directory", info, err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	for _, single := range []bool{true, false} {
+		opts := ReadOptions{Limit: 1 << 10, SingleLink: single}
+		data, err := ReadFile(root, "j/entry", opts)
+		if err == nil || data != nil || !errors.Is(err, ErrRefused) {
+			t.Errorf("ReadFile(j/entry, SingleLink %v) = %q, %v; want a refusal", single, data, err)
+		} else {
+			t.Logf("ReadFile(j/entry, SingleLink %v): %v", single, err)
+		}
+		if err := Check(root, "j/entry", opts); err == nil || !errors.Is(err, ErrRefused) {
+			t.Errorf("Check(j/entry, SingleLink %v) = %v; want a refusal", single, err)
+		}
+	}
+	if child, err := Child(root, "j", 0); err == nil {
+		_ = child.Close()
+		t.Errorf("Child opened the junction as a directory")
+	} else if !errors.Is(err, ErrRefused) {
+		t.Errorf("Child(j) = %v; want a refusal", err)
+	}
+	if f, err := root.Open(filepath.Join("j", "entry")); err == nil {
+		_ = f.Close()
+		t.Errorf("os.Root followed the junction out of the tree")
+	} else {
+		t.Logf("os.Root.Open(j\\entry): %v", err)
 	}
 }
