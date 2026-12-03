@@ -149,6 +149,31 @@ func TestEvictionKeepsAContinuouslyUsedSession(t *testing.T) {
 	}
 }
 
+// A coarse clock (Windows' is about 15 ms) gives back-to-back get calls the
+// same stamp. Eviction must still order by use: with every stamp tied, the
+// session touched last has to outlive the ones touched before it. The frozen
+// clock forces the tie on any OS.
+func TestEvictionOrdersByUseWhenTheClockCannotTellUsesApart(t *testing.T) {
+	frozen := time.Now()
+	sessions := newSessionTableForTest()
+	sessions.now = func() time.Time { return frozen }
+	sessions.get("active")
+	for i := 0; i < maxChatSessions-1; i++ {
+		sessions.get(fmt.Sprintf("filler-%d", i))
+	}
+	for i := 0; i < 4*maxChatSessions; i++ {
+		sessions.get("active")
+		sessions.get(fmt.Sprintf("churn-%d", i))
+		if _, ok := sessions.byID["active"]; !ok {
+			t.Fatalf("round %d: the session used immediately before the new one was evicted on a tied clock", i)
+		}
+	}
+	// The oldest-used survivors go first: filler-0 was touched before filler-1.
+	if _, ok := sessions.byID["filler-0"]; ok {
+		t.Fatal("the least recently used session outlived newer ones on a tied clock")
+	}
+}
+
 func TestIdleSessionsAreDroppedOnTheNextAccess(t *testing.T) {
 	sessions := newSessionTableForTest()
 	stale := sessions.get("stale")

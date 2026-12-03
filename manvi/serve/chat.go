@@ -76,6 +76,11 @@ type ChatSession struct {
 	// A host that crashes — or simply abandons a tab without forget — leaves
 	// its ledger here; without a clock this table only ever grows.
 	lastUsed time.Time
+	// useSeq is the table's use counter as of this session's last touch. LRU
+	// order is this, never lastUsed: a coarse clock (Windows') gives
+	// back-to-back touches one stamp, and breaking that tie by map iteration
+	// order evicted the session the host was actively using.
+	useSeq uint64
 }
 
 func newChatSession() *ChatSession {
@@ -225,17 +230,28 @@ func (t *sessionTable) get(id string) *ChatSession {
 		t.byID[id] = s
 		t.evictLocked(id)
 	}
-	s.lastUsed = time.Now()
+	s.lastUsed = t.clock()
+	t.seq++
+	s.useSeq = t.seq
 	return s
+}
+
+// clock is the table's notion of now; time.Now unless a test froze it.
+func (t *sessionTable) clock() time.Time {
+	if t.now != nil {
+		return t.now()
+	}
+	return time.Now()
 }
 
 // evictLocked enforces the table's bounds. Caller holds mu; justCreated names
 // the session that must survive this call even if it is somehow the oldest.
 //
 // Two passes, both cheap at this table size: everything past the idle TTL
-// goes first (age is the fairer reason to drop), then LRU down to the cap.
+// goes first (age is the fairer reason to drop), then LRU by use order
+// (useSeq, so equal timestamps cannot tie) down to the cap.
 func (t *sessionTable) evictLocked(justCreated string) {
-	now := time.Now()
+	now := t.clock()
 	for id, s := range t.byID {
 		if id != justCreated && now.Sub(s.lastUsed) > chatSessionIdleTTL {
 			delete(t.byID, id)
@@ -243,14 +259,14 @@ func (t *sessionTable) evictLocked(justCreated string) {
 	}
 	for len(t.byID) > maxChatSessions {
 		oldestID := ""
-		var oldest time.Time
+		var oldest uint64
 		for id, s := range t.byID {
 			if id == justCreated {
 				continue
 			}
-			if oldestID == "" || s.lastUsed.Before(oldest) {
+			if oldestID == "" || s.useSeq < oldest {
 				oldestID = id
-				oldest = s.lastUsed
+				oldest = s.useSeq
 			}
 		}
 		if oldestID == "" {
@@ -269,6 +285,10 @@ func (t *sessionTable) evictLocked(justCreated string) {
 type sessionTable struct {
 	mu   sync.Mutex
 	byID map[string]*ChatSession
+	// now replaces time.Now when set; only tests set it.
+	now func() time.Time
+	// seq counts get calls; each session carries the value of its last one.
+	seq uint64
 }
 
 func (t *sessionTable) drop(id string) {
