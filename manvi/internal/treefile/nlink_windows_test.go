@@ -60,27 +60,28 @@ func TestTheLinkListLayoutMatchesTheFileSystem(t *testing.T) {
 		if file.volume != dir.volume {
 			t.Errorf("file volume %x, directory volume %x", file.volume, dir.volume)
 		}
-		n, parent, overflow, err := queryLinks(h)
+		n, parent, layout, overflow, err := queryLinks(h)
 		if err != nil || n != 1 || overflow || parent != dir.id {
-			t.Fatalf("queryLinks = %d, %x, %v, %v; want one name whose parent is %x", n, parent, overflow, err, dir.id)
+			t.Fatalf("queryLinks = %d, %x, class %d, %v, %v; want one name whose parent is %x", n, parent, layout.class, overflow, err, dir.id)
 		}
+		t.Logf("the file system answered class %d; the directory's ID is %x", layout.class, dir.id)
 
-		// The name sits at linkEntryName, its length at linkEntryNameLength.
+		// The name sits at layout.nameOffset, its length at layout.nameLengthOffset.
 		words := make([]uint64, linksBufferWords)
 		buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), len(words)*8)
 		var iosb windows.IO_STATUS_BLOCK
-		if err := windows.NtQueryInformationFile(h, &iosb, &buf[0], uint32(len(buf)), fileHardLinkFullIDInformation); err != nil {
+		if err := windows.NtQueryInformationFile(h, &iosb, &buf[0], uint32(len(buf)), layout.class); err != nil {
 			t.Fatal(err)
 		}
 		e := buf[linksHeaderSize:]
-		length := int(binary.LittleEndian.Uint32(e[linkEntryNameLength:]))
+		length := int(binary.LittleEndian.Uint32(e[layout.nameLengthOffset:]))
 		decode := func(units int) string {
-			if linkEntryName+2*units > len(e) {
+			if units < 0 || layout.nameOffset+2*units > len(e) {
 				return ""
 			}
 			u := make([]uint16, units)
 			for i := range u {
-				u[i] = binary.LittleEndian.Uint16(e[linkEntryName+2*i:])
+				u[i] = binary.LittleEndian.Uint16(e[layout.nameOffset+2*i:])
 			}
 			return string(utf16.Decode(u))
 		}
@@ -90,7 +91,7 @@ func TestTheLinkListLayoutMatchesTheFileSystem(t *testing.T) {
 		case decode(length/2) == "entry":
 			t.Logf("FileNameLength %d is in bytes", length)
 		default:
-			t.Fatalf("no name \"entry\" at offset %d with length %d: %q / %q", linkEntryName, length, decode(length), decode(length/2))
+			t.Fatalf("no name \"entry\" at offset %d with length %d: %q / %q", layout.nameOffset, length, decode(length), decode(length/2))
 		}
 	})
 
@@ -98,7 +99,7 @@ func TestTheLinkListLayoutMatchesTheFileSystem(t *testing.T) {
 		t.Fatal(err)
 	}
 	withHandle(t, entry, func(h windows.Handle) {
-		if n, _, _, err := queryLinks(h); err != nil || n != 2 {
+		if n, _, _, _, err := queryLinks(h); err != nil || n != 2 {
 			t.Fatalf("queryLinks after a second link = %d, %v; want 2", n, err)
 		}
 	})
@@ -113,7 +114,8 @@ func TestALinkListThatDoesNotFitIsMoreThanOneName(t *testing.T) {
 	if err := os.WriteFile(entry, []byte("inside"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Each name of 240 characters takes 24+480 bytes, so 12 of them overflow 4 KiB.
+	// Each name of 240 characters takes at least 20+480 bytes, so 12 of them
+	// overflow 4 KiB in either class.
 	for i := range 12 {
 		name := strings.Repeat(string(rune('a'+i)), 240)
 		if err := os.Link(entry, filepath.Join(anchor, name)); err != nil {
@@ -121,9 +123,9 @@ func TestALinkListThatDoesNotFitIsMoreThanOneName(t *testing.T) {
 		}
 	}
 	withHandle(t, entry, func(h windows.Handle) {
-		n, _, overflow, err := queryLinks(h)
+		n, _, layout, overflow, err := queryLinks(h)
 		if err != nil || !overflow || n < 2 {
-			t.Fatalf("queryLinks = %d, overflow %v, %v; want an overflow counted as at least two", n, overflow, err)
+			t.Fatalf("queryLinks = %d, class %d, overflow %v, %v; want an overflow counted as at least two", n, layout.class, overflow, err)
 		}
 	})
 	root, err := Open(anchor)

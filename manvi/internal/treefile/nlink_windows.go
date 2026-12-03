@@ -14,16 +14,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// fileHardLinkFullIDInformation is FileHardLinkFullIdInformation (62) in
-// FILE_INFORMATION_CLASS
-// (https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ne-wdm-_file_information_class).
-// NtQueryInformationFile answers it with FILE_LINKS_FULL_ID_INFORMATION: every
-// name the file has, each with its parent directory's 128-bit ID (see
-// linklist.go). x/sys/windows v0.50.0 has no constant for it.
-const fileHardLinkFullIDInformation = 62
-
 // linksBufferWords sizes the answer buffer, 4 KiB: the longest single name (255
-// UTF-16 units, 534 bytes with the header and fixed part) several times over.
+// UTF-16 units, 542 bytes with the header and the larger fixed part) several
+// times over.
 const linksBufferWords = 512
 
 // fileIDInfoSize is sizeof(FILE_ID_INFO): VolumeSerialNumber (ULONGLONG, offset
@@ -47,7 +40,8 @@ const fileIDInfoSize = 24
 // volume that supports them but will not list them fails closed with
 // ErrLinkListUnsupported.
 //
-// Cost: one directory open and close, and three queries on the handle, per
+// Cost: one directory open and close, and three or four queries on the handle
+// (the name list is asked in a second class where the first is not answered), per
 // confirmation; a SingleLink ReadFile confirms twice.
 func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint64, bool, error) {
 	var (
@@ -73,7 +67,7 @@ func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint
 		if file, queries = handleFileID(h); queries != nil {
 			return
 		}
-		links, parent, _, queries = queryLinks(h)
+		links, parent, _, _, queries = queryLinks(h)
 	}); err != nil {
 		return 0, false, err
 	}
@@ -140,25 +134,39 @@ func directoryFileID(root *os.Root, dir string) (fileID, error) {
 	return id, nil
 }
 
-// queryLinks lists the names of the file h in one query (see linkList). overflow
-// reports an answer that did not fit, for a test to see it was reached.
-func queryLinks(h windows.Handle) (n uint64, parent fileID128, overflow bool, err error) {
+// queryLinks lists the names of the file h in one query (see linkList), asking
+// FileHardLinkFullIdInformation first and FileHardLinkInformation where the file
+// system rejects that class as one it does not answer. x/sys/windows v0.50.0 has
+// neither class constant; they are linkLayout.class. layout is the answer that
+// was read and overflow whether it did not fit, for a test to see both.
+func queryLinks(h windows.Handle) (n uint64, parent fileID128, layout linkLayout, overflow bool, err error) {
 	// []uint64 for the 8-byte alignment the answer needs.
 	words := make([]uint64, linksBufferWords)
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), len(words)*8)
-	var iosb windows.IO_STATUS_BLOCK
-	status := windows.NtQueryInformationFile(h, &iosb, &buf[0], uint32(len(buf)), fileHardLinkFullIDInformation)
-	switch {
-	case errors.Is(status, windows.STATUS_BUFFER_OVERFLOW):
-		overflow = true
-	case errors.Is(status, windows.STATUS_INVALID_INFO_CLASS),
-		errors.Is(status, windows.STATUS_NOT_IMPLEMENTED),
-		errors.Is(status, windows.STATUS_NOT_SUPPORTED),
-		errors.Is(status, windows.STATUS_INVALID_PARAMETER):
-		return 0, parent, false, fmt.Errorf("%w (%v)", ErrLinkListUnsupported, status)
-	case status != nil:
-		return 0, parent, false, fmt.Errorf("listing the file's names: %w", status)
+	var rejected []error
+	for _, layout = range []linkLayout{linksFullID, links64} {
+		var iosb windows.IO_STATUS_BLOCK
+		status := windows.NtQueryInformationFile(h, &iosb, &buf[0], uint32(len(buf)), layout.class)
+		switch {
+		case errors.Is(status, windows.STATUS_BUFFER_OVERFLOW):
+			overflow = true
+		case unanswered(status):
+			rejected = append(rejected, fmt.Errorf("class %d: %w", layout.class, status))
+			continue
+		case status != nil:
+			return 0, parent, layout, false, fmt.Errorf("listing the file's names (class %d): %w", layout.class, status)
+		}
+		n, parent, err = linkList(layout, buf, uint64(iosb.Information), overflow)
+		return n, parent, layout, overflow, err
 	}
-	n, parent, err = linkList(buf, uint64(iosb.Information), overflow)
-	return n, parent, overflow, err
+	return 0, parent, layout, false, fmt.Errorf("%w (%w)", ErrLinkListUnsupported, errors.Join(rejected...))
+}
+
+// unanswered is a status by which a file system says it does not answer an
+// information class, rather than that the query failed.
+func unanswered(status error) bool {
+	return errors.Is(status, windows.STATUS_INVALID_INFO_CLASS) ||
+		errors.Is(status, windows.STATUS_NOT_IMPLEMENTED) ||
+		errors.Is(status, windows.STATUS_NOT_SUPPORTED) ||
+		errors.Is(status, windows.STATUS_INVALID_PARAMETER)
 }
