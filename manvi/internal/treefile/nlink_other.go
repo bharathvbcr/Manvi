@@ -1,9 +1,14 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package treefile
 
-import "io/fs"
+import (
+	"io/fs"
+	"os"
+)
 
-// nameLinks reports nothing here: the caller counts the handle again after it
-// looks the name up.
-func nameLinks(fs.FileInfo) (uint64, bool) { return 0, false }
+// countNameLinks reports nothing here: no count can be tied to the lookup, so a
+// single-link read fails closed (see errNoNameLinkCount).
+func countNameLinks(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, error) {
+	return 0, false, nil
+}

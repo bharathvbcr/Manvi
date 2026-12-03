@@ -238,6 +238,14 @@ var afterLinkCount = func() {}
 // beforeLinkCount runs just before the count; a variable for the same reason.
 var beforeLinkCount = func() {}
 
+// afterNameLookup runs between looking the name up again and counting its links,
+// and afterRead between reading the body and confirming the name; variables for
+// the same reason.
+var (
+	afterNameLookup = func() {}
+	afterRead       = func() {}
+)
+
 // ErrUnstable marks a name that kept being replaced while it was being opened,
 // so no handle that was the name's current file could be taken. It is neither a
 // refusal of what the entry is nor an absence: a caller may try again.
@@ -346,60 +354,25 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 			// A count of one is a fact about the file, not about the name: an
 			// attacker who unlinks the in-tree name of a file that is linked outside
 			// the tree leaves the handle with one link. So the name must still be
-			// this very file. If the name still points at an outside inode its count
-			// is two or more and was refused above; if it is gone or points at
-			// another file, the handle is not what the name says. A name replaced by
-			// rename since the open is a legitimate publish, and the open is retried.
-			named, lerr := root.Lstat(filepath.FromSlash(name))
-			switch {
-			case lerr == nil && os.SameFile(named, info):
-				// The handle's count and the name's identity came from two moments,
-				// and unlink-before-count with relink-before-lookup passes both. The
-				// lookup's own count, taken in the call that gave its identity, closes
-				// that where the platform reports it; elsewhere the handle is counted
-				// again after the lookup.
-				again, known := nameLinks(named)
-				if !known {
-					again, err = safefile.LinkCount(f)
-					if err != nil {
-						return nil, errors.Join(fmt.Errorf("treefile: counting the links of %q again: %w", name, err), f.Close())
-					}
-				}
-				if again > 1 {
-					return nil, errors.Join(refusal(name, fmt.Sprintf("has %d hard links, so it may be a file outside the tree", again)), f.Close())
-				}
-				// Both counts can still read one for a file linked outside the tree
-				// while its in-tree name is being unlinked and relinked, on a kernel
-				// whose lookup finds a name after the unlink dropped the count (see
-				// handleStillNamed). The entry the handle was opened through, once
-				// unlinked, is never the name again, so asking about it settles what
-				// the two counts could not.
-				still, serr := handleStillNamed(root, f, name)
-				if serr != nil {
-					return nil, errors.Join(fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, serr), f.Close())
-				}
-				if !still {
-					if attempt < openRetries {
-						if err := f.Close(); err != nil {
-							return nil, fmt.Errorf("treefile: closing %q: %w", name, err)
-						}
-						attempt++
-						continue
-					}
-					return nil, errors.Join(unstableOpenError(name), f.Close())
-				}
-			case errors.Is(lerr, fs.ErrNotExist):
+			// this very file, with one link, in one observation (see confirmNamed).
+			// A name replaced by rename since the open is a legitimate publish, and
+			// the open is retried.
+			verdict, err := confirmNamed(root, f, info, name)
+			if err != nil {
+				return nil, errors.Join(err, f.Close())
+			}
+			switch verdict {
+			case nameGone:
 				return nil, errors.Join(fmt.Errorf("treefile: %q went away while it was being read: %w", name, fs.ErrNotExist), f.Close())
-			case lerr == nil && attempt < openRetries:
-				if err := f.Close(); err != nil {
-					return nil, fmt.Errorf("treefile: closing %q: %w", name, err)
+			case nameReplaced:
+				if attempt < openRetries {
+					if err := f.Close(); err != nil {
+						return nil, fmt.Errorf("treefile: closing %q: %w", name, err)
+					}
+					attempt++
+					continue
 				}
-				attempt++
-				continue
-			case lerr == nil:
 				return nil, errors.Join(unstableOpenError(name), f.Close())
-			default:
-				return nil, errors.Join(fmt.Errorf("treefile: looking again at %q: %w", name, lerr), f.Close())
 			}
 		}
 		if info.Size() > o.Limit {
@@ -408,6 +381,85 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 		return f, nil
 	}
 }
+
+// nameVerdict is what confirmNamed found the name to be.
+type nameVerdict int
+
+const (
+	// nameIsHandle: the name is the opened file, and that file has one link.
+	nameIsHandle nameVerdict = iota
+	// nameGone: the name is not there.
+	nameGone
+	// nameReplaced: the name is there but is not the opened file, or the file's
+	// one link is not this name.
+	nameReplaced
+)
+
+// errNotThisName is a link count the platform could take with the name's lookup
+// that shows the file's one link is not that name.
+var errNotThisName = errors.New("the file's one link is not the name that was looked up")
+
+// errNoNameLinkCount is a platform that cannot report the name's link count in the
+// same observation as its identity. Counting the handle again in its place is not
+// an answer: the name can be unlinked between the lookup and that count, which then
+// reads one for a file whose other name is outside the tree. A single-link read
+// there is refused.
+var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name's links together with its lookup, so a single-link read is not offered: %w", errors.ErrUnsupported)
+
+// confirmNamed reports whether name below root is still the file f (whose Stat is
+// info) and has exactly one link, with the identity and the count taken from one
+// observation of the name: on unix the lookup's own stat, on Windows the file's
+// own list of its names (see countNameLinks). Two observations from two moments
+// can always be interleaved by an attacker who unlinks and relinks the in-tree name
+// of a file linked outside the tree, because "one link" and "this name is the
+// file" are never true at the same instant for such a file, only at different
+// ones. A count above one is a refusal; any error is the caller's to return.
+func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nameVerdict, error) {
+	named, err := root.Lstat(filepath.FromSlash(name))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nameGone, nil
+	case err != nil:
+		return 0, fmt.Errorf("treefile: looking again at %q: %w", name, err)
+	case !os.SameFile(named, info):
+		return nameReplaced, nil
+	}
+	afterNameLookup()
+	n, known, err := nameLinkCount(root, f, named, name)
+	switch {
+	case errors.Is(err, errNotThisName):
+		return nameReplaced, nil
+	case err != nil:
+		return 0, fmt.Errorf("treefile: counting the links of %q with its lookup: %w", name, err)
+	case !known:
+		return 0, errNoNameLinkCount
+	case n > 1:
+		return 0, refusal(name, fmt.Sprintf("has %d hard links, so it may be a file outside the tree", n))
+	case n == 0:
+		// A name that is there has a link; none means the file left between the
+		// lookup and the count.
+		return nameReplaced, nil
+	}
+	// The lookup's count can still read one for a file linked outside the tree
+	// while its in-tree name is being unlinked and relinked, on a kernel whose
+	// lookup finds a name after the unlink dropped the count (see
+	// handleStillNamed). The entry the handle was opened through, once unlinked,
+	// is never the name again, so asking about it settles what the count could
+	// not.
+	still, err := handleStillNamed(root, f, name)
+	if err != nil {
+		return 0, fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, err)
+	}
+	if !still {
+		return nameReplaced, nil
+	}
+	return nameIsHandle, nil
+}
+
+// nameLinkCount is the link count of the file the name was just looked up as,
+// taken in one observation with that lookup; known is false where the platform
+// cannot take one. A variable so a test can stand in for such a platform.
+var nameLinkCount = countNameLinks
 
 // Check opens name as ReadFile would and applies every refusal, without reading
 // the body.
@@ -422,18 +474,59 @@ func Check(root *os.Root, name string, o ReadOptions) error {
 // ReadFile reads the regular file name below root, through no link, within
 // o.Limit. A name that is absent altogether wraps fs.ErrNotExist; every other
 // failure to read an ordinary file wraps ErrRefused or names its cause.
-func ReadFile(root *os.Root, name string, o ReadOptions) (data []byte, err error) {
+//
+// With o.SingleLink the name is confirmed again after the body is read, as it was
+// before: still the file that was read, with one link, in one observation. A name
+// that went away during the read is reported gone, a second link is refused, and
+// a name replaced during the read is read again (a publish), within openRetries,
+// and then reported as ErrUnstable. The bytes of a file the name no longer is are
+// never returned as the name's.
+func ReadFile(root *os.Root, name string, o ReadOptions) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		data, verdict, err := readOnce(root, name, o)
+		switch {
+		case err != nil:
+			return nil, err
+		case verdict == nameGone:
+			return nil, fmt.Errorf("treefile: %q went away while it was being read: %w", name, fs.ErrNotExist)
+		case verdict == nameReplaced && attempt < openRetries:
+			continue
+		case verdict == nameReplaced:
+			return nil, unstableOpenError(name)
+		}
+		return data, nil
+	}
+}
+
+// readOnce is one open, read and (with o.SingleLink) confirmation of name.
+func readOnce(root *os.Root, name string, o ReadOptions) (data []byte, verdict nameVerdict, err error) {
 	f, err := openRegular(root, name, o)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	defer func() { err = errors.Join(err, f.Close()) }()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			data, err = nil, errors.Join(err, closeErr)
+		}
+	}()
 	data, err = io.ReadAll(io.LimitReader(f, o.Limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("treefile: reading %q: %w", name, err)
+		return nil, 0, fmt.Errorf("treefile: reading %q: %w", name, err)
 	}
 	if int64(len(data)) > o.Limit {
-		return nil, fmt.Errorf("%w: %q grew past the %d-byte limit: %w", ErrRefused, name, o.Limit, ErrTooLarge)
+		return nil, 0, fmt.Errorf("%w: %q grew past the %d-byte limit: %w", ErrRefused, name, o.Limit, ErrTooLarge)
 	}
-	return data, nil
+	afterRead()
+	if !o.SingleLink {
+		return data, nameIsHandle, nil
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, fmt.Errorf("treefile: inspecting %q after reading it: %w", name, err)
+	}
+	verdict, err = confirmNamed(root, f, info, name)
+	if err != nil || verdict != nameIsHandle {
+		return nil, verdict, err
+	}
+	return data, nameIsHandle, nil
 }
