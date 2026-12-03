@@ -459,9 +459,14 @@ var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name
 // What neither closes, and is accepted: the owner of the outside name can remove
 // it, after which the file's only name is in the tree and it is read as an
 // in-tree file. That needs the outside name's owner, not the repository. On unix
-// other than Linux, a lookup answered from a name cache entry that the kernel
-// has not yet purged after an unlink that has already set the change time would
-// pass the bracket; whether XNU can answer one is not known.
+// other than Linux, two more pass the bracket. A change time coarser than the
+// race (HFS+ keeps whole seconds; FAT, exFAT and network mounts can be as
+// coarse) does not move between a link and an unlink in the same tick, so there
+// the bracket compares equal times and the window is as open as before it. And
+// a lookup answered from a name cache entry that the kernel has not yet purged
+// after an unlink that has already set the change time would pass it; whether
+// XNU can answer one is not known. APFS keeps nanoseconds, and moved the change
+// time on every link-count change a probe observed.
 //
 // A count above one is a refusal; any error is the caller's to return, with the
 // verdict nameUnknown.

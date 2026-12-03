@@ -72,9 +72,11 @@ func TestReadFileRefusesALinkToADevice(t *testing.T) {
 // relinked once more after the read, so that a confirmation after the read that
 // repeats the same lookup is straddled again rather than finding the name gone.
 // Linux refuses this through handleStillNamed (the entry the handle was opened
-// through is gone); every unix refuses it through the change-time bracket around
-// the lookup (the unlink moved the file's change time between the handle's stat
-// before the lookup and the lookup's own).
+// through is gone); the other unix targets refuse it through the change-time
+// bracket around the lookup (the unlink moved the file's change time between
+// the handle's stat before the lookup and the lookup's own), on a file system
+// whose change time is finer than the race, as the test directory's is here
+// (APFS on macOS); on a coarser one the bracket cannot see it (see confirmNamed).
 func TestAnOutsideFileIsNeverReadThroughALookupThatStraddledAnUnlink(t *testing.T) {
 	root, entry, secret := outsideEntry(t, "entry")
 	var ran []string
