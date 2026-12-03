@@ -512,6 +512,16 @@ func TestZadvDescendCreateContention(t *testing.T) {
 // ReadFile racing Publish(Replace) of the same name: a reader sees the old or
 // the new bytes, never a refusal or an error for a file that exists throughout.
 // SingleLink is what the artifact store asks for; the catalog does not.
+//
+// "Never a refusal or an error" holds up to the documented bound: ReadFile
+// retries a name replaced under its open openRetries times and then answers
+// ErrUnstable, which says "try again" (TestANameReplacedAfterTheOpenIsNotRead
+// AsTheOldFile pins that a name replaced on every attempt gets it, and the
+// unbounded alternative would let a hostile writer pin a reader forever). A
+// replacer that publishes in a tight loop can win four attempts running on a
+// loaded host, so a reader here retries ErrUnstable the way its contract says
+// and the defect is anything else, or a reader still unstable after
+// zadvUnstableRetries tries.
 func TestZadvReadFileRacingReplaceNeverFailsDefect(t *testing.T) {
 	for _, single := range []bool{true, false} {
 		t.Run(fmt.Sprintf("single-link=%v", single), func(t *testing.T) {
@@ -549,7 +559,7 @@ func TestZadvReadFileRacingReplaceNeverFailsDefect(t *testing.T) {
 						default:
 						}
 						reads.Add(1)
-						if _, err := ReadFile(dir, "f", ReadOptions{Limit: 100, SingleLink: single}); err != nil {
+						if _, err := zadvReadRetryingUnstable(dir, "f", ReadOptions{Limit: 100, SingleLink: single}); err != nil {
 							failures.Add(1)
 							first.CompareAndSwap(nil, err.Error())
 						}
@@ -563,6 +573,57 @@ func TestZadvReadFileRacingReplaceNeverFailsDefect(t *testing.T) {
 				t.Fatalf("%d of %d reads of a file that existed throughout failed; first: %v", failures.Load(), reads.Load(), first.Load())
 			}
 		})
+	}
+}
+
+// zadvUnstableRetries bounds a caller's own retries of ErrUnstable.
+const zadvUnstableRetries = 64
+
+// zadvReadRetryingUnstable is ReadFile as ErrUnstable's contract asks a caller
+// to use it: try again, a bounded number of times.
+func zadvReadRetryingUnstable(root *os.Root, name string, o ReadOptions) ([]byte, error) {
+	var err error
+	for try := 0; try < zadvUnstableRetries; try++ {
+		var data []byte
+		if data, err = ReadFile(root, name, o); !errors.Is(err, ErrUnstable) {
+			return data, err
+		}
+	}
+	return nil, err
+}
+
+// The mechanism behind the flake in the test above, made deterministic: a name
+// replaced under every one of ReadFile's openRetries+1 attempts is answered with
+// ErrUnstable although the file existed throughout, and the caller's retry then
+// reads it. A strict "no read ever fails" assertion cannot hold against this.
+func TestZadvReadFileLosingEveryAttemptToAReplaceIsUnstableThenReadable(t *testing.T) {
+	anchor, _ := zadvDirs(t)
+	entry := filepath.Join(anchor, "f")
+	if err := os.WriteFile(entry, []byte("0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	saved := afterLinkCount
+	defer func() { afterLinkCount = saved }()
+	replaced := 0
+	afterLinkCount = func() {
+		if replaced < openRetries+1 {
+			replaced++
+			_ = os.Remove(entry)
+			_ = os.WriteFile(entry, []byte(strconv.Itoa(replaced)), 0o600)
+		}
+	}
+	o := ReadOptions{Limit: 100, SingleLink: true}
+	if _, err := ReadFile(root, "f", o); !errors.Is(err, ErrUnstable) {
+		t.Fatalf("a name replaced under all %d attempts = %v, want ErrUnstable", openRetries+1, err)
+	}
+	data, err := zadvReadRetryingUnstable(root, "f", o)
+	if err != nil || string(data) != strconv.Itoa(openRetries+1) {
+		t.Fatalf("the caller's retry = %q, %v; want the last replacement", data, err)
 	}
 }
 
