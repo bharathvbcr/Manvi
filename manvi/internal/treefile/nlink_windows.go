@@ -17,7 +17,10 @@ import (
 // linksBufferWords sizes the answer buffer, 4 KiB: the longest single name (255
 // UTF-16 units, 542 bytes with the header and the larger fixed part) several
 // times over.
-const linksBufferWords = 512
+const (
+	linksBufferWords = 512
+	linksBufferBytes = linksBufferWords * 8
+)
 
 // fileIDInfoSize is sizeof(FILE_ID_INFO): VolumeSerialNumber (ULONGLONG, offset
 // 0) and FileId (FILE_ID_128, offset 8)
@@ -98,8 +101,9 @@ type fileID struct {
 
 // handleFileID reads FILE_ID_INFO for h.
 func handleFileID(h windows.Handle) (fileID, error) {
+	// [3]uint64 for FILE_ID_INFO's 8-byte alignment, which the call checks.
 	var words [fileIDInfoSize / 8]uint64
-	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), fileIDInfoSize)
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), fileIDInfoSize) // #nosec G103 -- a byte view of words, which outlives the call
 	if err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, &buf[0], fileIDInfoSize); err != nil {
 		return fileID{}, fmt.Errorf("reading the file ID: %w", err)
 	}
@@ -118,7 +122,9 @@ func directoryFileID(root *os.Root, dir string) (fileID, error) {
 	d, err := root.Open(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return fileID{}, fmt.Errorf("looking up the directory %q of the name: %v", dir, err)
+			// Not wrapped: the directory's absence is a failed lookup of the name, and
+			// wrapping it would let it read as fs.ErrNotExist for the file.
+			return fileID{}, fmt.Errorf("looking up the directory %q of the name: %s", dir, err.Error())
 		}
 		return fileID{}, fmt.Errorf("looking up the directory %q of the name: %w", dir, err)
 	}
@@ -140,13 +146,14 @@ func directoryFileID(root *os.Root, dir string) (fileID, error) {
 // neither class constant; they are linkLayout.class. layout is the answer that
 // was read and overflow whether it did not fit, for a test to see both.
 func queryLinks(h windows.Handle) (n uint64, parent fileID128, layout linkLayout, overflow bool, err error) {
-	// []uint64 for the 8-byte alignment the answer needs.
+	// []uint64 for the 8-byte alignment the answer needs: the I/O manager refuses a
+	// buffer misaligned for the class.
 	words := make([]uint64, linksBufferWords)
-	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), len(words)*8)
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), linksBufferBytes) // #nosec G103 -- a byte view of words, which outlives the call
 	var rejected []error
 	for _, layout = range []linkLayout{linksFullID, links64} {
 		var iosb windows.IO_STATUS_BLOCK
-		status := windows.NtQueryInformationFile(h, &iosb, &buf[0], uint32(len(buf)), layout.class)
+		status := windows.NtQueryInformationFile(h, &iosb, &buf[0], linksBufferBytes, layout.class)
 		switch {
 		case errors.Is(status, windows.STATUS_BUFFER_OVERFLOW):
 			overflow = true

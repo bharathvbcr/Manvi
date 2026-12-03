@@ -68,19 +68,19 @@ func TestTheLinkListLayoutMatchesTheFileSystem(t *testing.T) {
 
 		// The name sits at layout.nameOffset, its length at layout.nameLengthOffset.
 		words := make([]uint64, linksBufferWords)
-		buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), len(words)*8)
+		buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), linksBufferBytes) // #nosec G103 -- a byte view of words, which outlives the call
 		var iosb windows.IO_STATUS_BLOCK
-		if err := windows.NtQueryInformationFile(h, &iosb, &buf[0], uint32(len(buf)), layout.class); err != nil {
+		if err := windows.NtQueryInformationFile(h, &iosb, &buf[0], linksBufferBytes, layout.class); err != nil {
 			t.Fatal(err)
 		}
 		e := buf[linksHeaderSize:]
-		length := int(binary.LittleEndian.Uint32(e[layout.nameLengthOffset:]))
-		decode := func(units int) string {
-			if units < 0 || layout.nameOffset+2*units > len(e) {
+		length := uint64(binary.LittleEndian.Uint32(e[layout.nameLengthOffset:]))
+		decode := func(units uint64) string {
+			if layout.nameOffset+2*units > uint64(len(e)) {
 				return ""
 			}
 			u := make([]uint16, units)
-			for i := range u {
+			for i := range units {
 				u[i] = binary.LittleEndian.Uint16(e[layout.nameOffset+2*i:])
 			}
 			return string(utf16.Decode(u))

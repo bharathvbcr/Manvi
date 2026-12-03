@@ -39,10 +39,10 @@ import (
 // (TestTheLinkListLayoutMatchesTheFileSystem).
 type linkLayout struct {
 	class            uint32
-	parentOffset     int
-	parentSize       int
-	nameLengthOffset int
-	nameOffset       int
+	parentOffset     uint64
+	parentSize       uint64
+	nameLengthOffset uint64
+	nameOffset       uint64
 }
 
 var (
@@ -57,7 +57,7 @@ const linksHeaderSize = 8
 
 // minimum is the fewest bytes an answer with one entry can be: the header and the
 // entry's fixed part (28 for the 64-bit answer, 32 for the full-ID one).
-func (l linkLayout) minimum() uint64 { return uint64(linksHeaderSize + l.nameOffset) }
+func (l linkLayout) minimum() uint64 { return linksHeaderSize + l.nameOffset }
 
 // fileID128 is a FILE_ID_128: a 128-bit file ID, unique on its volume on NTFS and
 // ReFS alike, where the 64-bit nFileIndex is not unique on ReFS
@@ -106,7 +106,7 @@ func linkList(l linkLayout, buf []byte, information uint64, overflow bool) (n ui
 	// in bytes in phnt for the full-ID one; the name is not used, so only the
 	// smaller reading is required to fit.
 	nameLength := uint64(binary.LittleEndian.Uint32(entry[l.nameLengthOffset:]))
-	if nameLength == 0 || uint64(l.nameOffset)+nameLength > uint64(len(entry)) {
+	if nameLength == 0 || l.nameOffset+nameLength > uint64(len(entry)) {
 		return 0, parent, fmt.Errorf("a link entry whose name length %d does not fit its %d bytes", nameLength, len(entry))
 	}
 	copy(parent[:], entry[l.parentOffset:l.parentOffset+l.parentSize])

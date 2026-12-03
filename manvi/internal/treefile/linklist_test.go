@@ -7,25 +7,31 @@ import (
 	"testing"
 )
 
+// The entries linkBuffer writes are each named "entry" and start linkStride bytes
+// apart, more than either layout's fixed part and name need.
+const (
+	nameUnits  = 5
+	linkStride = 64
+)
+
 // linkBuffer builds an answer in layout l: the header, then one entry per parent,
 // each with the name "entry" (FileNameLength in characters). A parent is written
 // in l's width, so a 64-bit layout keeps its low eight bytes.
 func linkBuffer(l linkLayout, entries uint32, parents ...fileID128) []byte {
 	buf := make([]byte, 4096)
 	binary.LittleEndian.PutUint32(buf[4:8], entries)
-	off := linksHeaderSize
-	name := []uint16{'e', 'n', 't', 'r', 'y'}
+	var off uint64 = linksHeaderSize
+	name := [nameUnits]uint16{'e', 'n', 't', 'r', 'y'}
 	for i, p := range parents {
-		size := (l.nameOffset + 2*len(name) + 7) &^ 7
 		if i < len(parents)-1 {
-			binary.LittleEndian.PutUint32(buf[off:], uint32(size))
+			binary.LittleEndian.PutUint32(buf[off:], linkStride)
 		}
 		copy(buf[off+l.parentOffset:], p[:l.parentSize])
-		binary.LittleEndian.PutUint32(buf[off+l.nameLengthOffset:], uint32(len(name)))
+		binary.LittleEndian.PutUint32(buf[off+l.nameLengthOffset:], nameUnits)
 		for j, c := range name {
-			binary.LittleEndian.PutUint16(buf[off+l.nameOffset+2*j:], c)
+			binary.LittleEndian.PutUint16(buf[off+l.nameOffset+2*uint64(j):], c)
 		}
-		off += size
+		off += linkStride
 	}
 	return buf
 }
@@ -43,7 +49,7 @@ func TestLinkListReadsTheFileSystemsAnswer(t *testing.T) {
 	other[0] = 0xff
 
 	for _, l := range []linkLayout{linksFullID, links64} {
-		used := uint64(linksHeaderSize + l.nameOffset + 2*len("entry"))
+		used := linksHeaderSize + l.nameOffset + 2*nameUnits
 		with := func(change func(b []byte)) []byte {
 			b := linkBuffer(l, 1, dir)
 			change(b)
@@ -60,7 +66,7 @@ func TestLinkListReadsTheFileSystemsAnswer(t *testing.T) {
 		}{
 			{name: "no entries", buf: linkBuffer(l, 0), information: linksHeaderSize, wantN: 0},
 			{name: "one entry", buf: linkBuffer(l, 1, dir), information: used, wantN: 1, wantParent: widened(l, dir)},
-			{name: "several entries", buf: linkBuffer(l, 3, dir, other, dir), information: linksHeaderSize + 3*48, wantN: 3},
+			{name: "several entries", buf: linkBuffer(l, 3, dir, other, dir), information: linksHeaderSize + 3*linkStride, wantN: 3},
 			{name: "overflow with one returned", buf: linkBuffer(l, 1, dir), overflow: true, wantN: 2},
 			{name: "overflow with none returned", buf: linkBuffer(l, 0), overflow: true, wantN: 2},
 			{name: "overflow with five returned", buf: linkBuffer(l, 5), overflow: true, wantN: 5},
@@ -69,7 +75,7 @@ func TestLinkListReadsTheFileSystemsAnswer(t *testing.T) {
 			{name: "more bytes than the buffer", buf: linkBuffer(l, 1, dir), information: 8192, wantErr: "claims"},
 			{name: "a buffer shorter than the header", buf: []byte{0, 0, 0}, information: 3, wantErr: "buffer shorter"},
 			{name: "a zero parent", buf: linkBuffer(l, 1, fileID128{}), information: used, wantErr: "parent directory ID is zero"},
-			{name: "one entry that points at another", buf: with(func(b []byte) { binary.LittleEndian.PutUint32(b[linksHeaderSize:], 48) }), information: used, wantErr: "points"},
+			{name: "one entry that points at another", buf: with(func(b []byte) { binary.LittleEndian.PutUint32(b[linksHeaderSize:], linkStride) }), information: used, wantErr: "points"},
 			{name: "a name of no length", buf: with(func(b []byte) { binary.LittleEndian.PutUint32(b[linksHeaderSize+l.nameLengthOffset:], 0) }), information: used, wantErr: "name length"},
 			{name: "a name longer than the answer", buf: with(func(b []byte) { binary.LittleEndian.PutUint32(b[linksHeaderSize+l.nameLengthOffset:], 4000) }), information: used, wantErr: "name length"},
 		} {
