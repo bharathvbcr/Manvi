@@ -224,7 +224,9 @@ type ReadOptions struct {
 	// from a hard link to a file outside the tree by looking at the handle, the
 	// count or the neighbours, because the attacker controls all three. Publish
 	// keeps the second name to a minimum instead (an atomic rename where the OS has
-	// one, and otherwise a stage removed before the directory sync).
+	// one, and otherwise a stage removed before the directory sync). ReadFile
+	// confirms the name again once the body is read (see confirmNamed for what
+	// decides on each platform, and the one case it accepts).
 	SingleLink bool
 }
 
@@ -362,6 +364,7 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 				return nil, errors.Join(err, f.Close())
 			}
 			switch verdict {
+			case nameIsHandle:
 			case nameGone:
 				return nil, errors.Join(fmt.Errorf("treefile: %q went away while it was being read: %w", name, fs.ErrNotExist), f.Close())
 			case nameReplaced:
@@ -373,6 +376,8 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 					continue
 				}
 				return nil, errors.Join(unstableOpenError(name), f.Close())
+			default:
+				return nil, errors.Join(noVerdict(name, verdict), f.Close())
 			}
 		}
 		if info.Size() > o.Limit {
@@ -386,14 +391,23 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 type nameVerdict int
 
 const (
+	// nameUnknown is the zero value and never a verdict confirmNamed gives with a
+	// nil error, so a path that forgets to set one cannot read as success.
+	nameUnknown nameVerdict = iota
 	// nameIsHandle: the name is the opened file, and that file has one link.
-	nameIsHandle nameVerdict = iota
+	nameIsHandle
 	// nameGone: the name is not there.
 	nameGone
 	// nameReplaced: the name is there but is not the opened file, or the file's
 	// one link is not this name.
 	nameReplaced
 )
+
+// noVerdict is the error for a verdict that is not one of the three; it fails
+// closed.
+func noVerdict(name string, v nameVerdict) error {
+	return fmt.Errorf("treefile: confirming %q gave no verdict (%d), so it was not read", name, v)
+}
 
 // errNotThisName is a link count the platform could take with the name's lookup
 // that shows the file's one link is not that name.
@@ -407,13 +421,28 @@ var errNotThisName = errors.New("the file's one link is not the name that was lo
 var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name's links together with its lookup, so a single-link read is not offered: %w", errors.ErrUnsupported)
 
 // confirmNamed reports whether name below root is still the file f (whose Stat is
-// info) and has exactly one link, with the identity and the count taken from one
-// observation of the name: on unix the lookup's own stat, on Windows the file's
-// own list of its names (see countNameLinks). Two observations from two moments
-// can always be interleaved by an attacker who unlinks and relinks the in-tree name
-// of a file linked outside the tree, because "one link" and "this name is the
-// file" are never true at the same instant for such a file, only at different
-// ones. A count above one is a refusal; any error is the caller's to return.
+// info) and has exactly one link. "One link" and "the in-tree name is this file"
+// are never true at the same instant for a file linked outside the tree, only at
+// different ones, so a decision built from a count taken at one moment and a
+// lookup taken at another can be interleaved by an attacker who unlinks and
+// relinks the in-tree name. What decides is therefore a single instant that shows
+// both:
+//
+//   - on unix, the lookup's own stat, which gives the name's identity and its link
+//     count in one call;
+//   - on Windows, the file's own list of its names, read from the handle in one
+//     query: at that instant it has one name, and that name's parent is the
+//     in-tree directory the name was looked up in, so it has no name outside the
+//     tree (see countNameLinks). The lookup that compares the name's identity
+//     with the handle happens at another moment; it is what tells a publish (the
+//     name replaced) from the file, not what makes the read safe.
+//
+// What neither closes, and is accepted: the owner of the outside name can remove
+// it, after which the file's only name is in the tree and it is read as an
+// in-tree file. That needs the outside name's owner, not the repository.
+//
+// A count above one is a refusal; any error is the caller's to return, with the
+// verdict nameUnknown.
 func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nameVerdict, error) {
 	named, err := root.Lstat(filepath.FromSlash(name))
 	switch {
@@ -487,14 +516,17 @@ func ReadFile(root *os.Root, name string, o ReadOptions) ([]byte, error) {
 		switch {
 		case err != nil:
 			return nil, err
+		case verdict == nameIsHandle:
+			return data, nil
 		case verdict == nameGone:
 			return nil, fmt.Errorf("treefile: %q went away while it was being read: %w", name, fs.ErrNotExist)
 		case verdict == nameReplaced && attempt < openRetries:
 			continue
 		case verdict == nameReplaced:
 			return nil, unstableOpenError(name)
+		default:
+			return nil, noVerdict(name, verdict)
 		}
-		return data, nil
 	}
 }
 

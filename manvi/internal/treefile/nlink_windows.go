@@ -14,108 +14,151 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// fileHardLinkInformation is FileHardLinkInformation in FILE_INFORMATION_CLASS
-// (wdm.h): NtQueryInformationFile answers it with FILE_LINKS_INFORMATION, every
-// name the file has, each as its parent directory's file ID and its own name.
-const fileHardLinkInformation = 46
+// fileHardLinkFullIDInformation is FileHardLinkFullIdInformation (62) in
+// FILE_INFORMATION_CLASS
+// (https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ne-wdm-_file_information_class).
+// NtQueryInformationFile answers it with FILE_LINKS_FULL_ID_INFORMATION: every
+// name the file has, each with its parent directory's 128-bit ID (see
+// linklist.go). x/sys/windows v0.50.0 has no constant for it.
+const fileHardLinkFullIDInformation = 62
 
-// linksBufferWords sizes the answer buffer: room for one link with the longest
-// NTFS name (255 UTF-16 units) several times over. A file whose names do not fit
-// has more than one, which is all a single-link read needs to know.
+// linksBufferWords sizes the answer buffer, 4 KiB: the longest single name (255
+// UTF-16 units, 534 bytes with the header and fixed part) several times over.
 const linksBufferWords = 512
 
-// countNameLinks takes the count from the file's own list of its names, which the
-// file system returns in one query, rather than from the lookup: the Windows lookup
-// (os.Root.Lstat) reports the name's identity but drops the count, and counting the
-// handle afterwards is a second moment at which the in-tree name of a file linked
-// outside the tree can be unlinked, so it reads one. The list is one moment. A
-// file it shows with one name whose parent is the directory name was looked up in
-// has no other name, so it is not a file outside the tree; a file with one name
+// fileIDInfoSize is sizeof(FILE_ID_INFO): VolumeSerialNumber (ULONGLONG, offset
+// 0) and FileId (FILE_ID_128, offset 8)
+// (https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info).
+// x/sys/windows v0.50.0 has the class (FileIdInfo) but not the structure.
+const fileIDInfoSize = 24
+
+// countNameLinks counts the file's names from the file's own list of them, read
+// from the handle in one query. The Windows lookup (os.Root.Lstat) reports the
+// name's identity but no count, and the handle's count is a fact about another
+// moment, at which the in-tree name of a file linked outside the tree can have
+// been unlinked. The list is one instant: if it shows one name, and that name's
+// parent is the directory name was looked up in (same volume, same 128-bit ID),
+// the file had no name outside the tree at that instant. A file with one name
 // elsewhere is not the name (errNotThisName). named is unused: its identity was
 // compared with the handle already.
+//
+// A volume that does not support hard links (FAT, exFAT) is answered with one
+// link without a list: there one name per file is a property of the volume. A
+// volume that supports them but will not list them fails closed with
+// ErrLinkListUnsupported.
+//
+// Cost: one directory open and close, and three queries on the handle, per
+// confirmation; a SingleLink ReadFile confirms twice.
 func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint64, bool, error) {
-	parent, err := directoryID(root, filepath.Dir(filepath.FromSlash(name)))
+	var (
+		flags   uint32
+		file    fileID
+		links   uint64
+		parent  fileID128
+		queries error
+	)
+	raw, err := f.SyscallConn()
 	if err != nil {
 		return 0, false, err
 	}
-	n, only, err := fileLinkParents(f)
+	if err := raw.Control(func(fd uintptr) {
+		h := windows.Handle(fd)
+		if queries = windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &flags, nil, 0); queries != nil {
+			queries = fmt.Errorf("asking the volume what it supports: %w", queries)
+			return
+		}
+		if flags&windows.FILE_SUPPORTS_HARD_LINKS == 0 {
+			return
+		}
+		if file, queries = handleFileID(h); queries != nil {
+			return
+		}
+		links, parent, _, queries = queryLinks(h)
+	}); err != nil {
+		return 0, false, err
+	}
+	if queries != nil {
+		return 0, false, queries
+	}
+	if flags&windows.FILE_SUPPORTS_HARD_LINKS == 0 {
+		return 1, true, nil
+	}
+	if links != 1 {
+		return links, true, nil
+	}
+	dir, err := directoryFileID(root, filepath.Dir(filepath.FromSlash(name)))
 	if err != nil {
 		return 0, false, err
 	}
-	if n == 1 && only != parent {
+	if dir.volume != file.volume || dir.id != parent {
 		return 0, true, errNotThisName
 	}
-	return n, true, nil
+	return 1, true, nil
 }
 
-// directoryID is the file ID of the directory dir below root, as
-// GetFileInformationByHandle reports it (FileIndexHigh:FileIndexLow), which is the
-// form FILE_LINK_ENTRY_INFORMATION.ParentFileId takes.
-func directoryID(root *os.Root, dir string) (uint64, error) {
+// fileID is a file's FILE_ID_INFO: its volume's serial number and its 128-bit ID.
+type fileID struct {
+	volume uint64
+	id     fileID128
+}
+
+// handleFileID reads FILE_ID_INFO for h.
+func handleFileID(h windows.Handle) (fileID, error) {
+	var words [fileIDInfoSize / 8]uint64
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), fileIDInfoSize)
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, &buf[0], fileIDInfoSize); err != nil {
+		return fileID{}, fmt.Errorf("reading the file ID: %w", err)
+	}
+	var id fileID
+	id.volume = binary.LittleEndian.Uint64(buf[0:8])
+	copy(id.id[:], buf[8:24])
+	return id, nil
+}
+
+// directoryFileID is the FILE_ID_INFO of the directory dir below root. os.Root
+// opens it sharing read, write and delete (Go's internal/syscall/windows Openat),
+// so this brief open blocks no rename or removal of the directory. A directory
+// that is not there is a failure to look the name up, not the file's absence: it
+// must not read as fs.ErrNotExist for the file.
+func directoryFileID(root *os.Root, dir string) (fileID, error) {
 	d, err := root.Open(dir)
 	if err != nil {
-		return 0, err
+		if errors.Is(err, fs.ErrNotExist) {
+			return fileID{}, fmt.Errorf("looking up the directory %q of the name: %v", dir, err)
+		}
+		return fileID{}, fmt.Errorf("looking up the directory %q of the name: %w", dir, err)
 	}
-	var info windows.ByHandleFileInformation
-	var infoErr error
+	var id fileID
+	var idErr error
 	raw, err := d.SyscallConn()
 	if err == nil {
-		err = raw.Control(func(fd uintptr) {
-			infoErr = windows.GetFileInformationByHandle(windows.Handle(fd), &info)
-		})
+		err = raw.Control(func(fd uintptr) { id, idErr = handleFileID(windows.Handle(fd)) })
 	}
-	err = errors.Join(err, infoErr, d.Close())
-	if err != nil {
-		return 0, fmt.Errorf("identifying the directory %q: %w", dir, err)
+	if err = errors.Join(err, idErr, d.Close()); err != nil {
+		return fileID{}, fmt.Errorf("identifying the directory %q: %w", dir, err)
 	}
-	return uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow), nil
+	return id, nil
 }
 
-// fileLinkParents lists the names of the file f in one query and returns how many
-// there are and, when there is one, its parent directory's file ID. An answer that
-// does not fit the buffer is a file with more than one name, reported as at least
-// two.
-func fileLinkParents(f *os.File) (n uint64, onlyParent uint64, err error) {
-	// []uint64 for the 8-byte alignment FILE_LINKS_INFORMATION needs.
+// queryLinks lists the names of the file h in one query (see linkList). overflow
+// reports an answer that did not fit, for a test to see it was reached.
+func queryLinks(h windows.Handle) (n uint64, parent fileID128, overflow bool, err error) {
+	// []uint64 for the 8-byte alignment the answer needs.
 	words := make([]uint64, linksBufferWords)
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), len(words)*8)
 	var iosb windows.IO_STATUS_BLOCK
-	var queryErr error
-	raw, err := f.SyscallConn()
-	if err != nil {
-		return 0, 0, err
+	status := windows.NtQueryInformationFile(h, &iosb, &buf[0], uint32(len(buf)), fileHardLinkFullIDInformation)
+	switch {
+	case errors.Is(status, windows.STATUS_BUFFER_OVERFLOW):
+		overflow = true
+	case errors.Is(status, windows.STATUS_INVALID_INFO_CLASS),
+		errors.Is(status, windows.STATUS_NOT_IMPLEMENTED),
+		errors.Is(status, windows.STATUS_NOT_SUPPORTED),
+		errors.Is(status, windows.STATUS_INVALID_PARAMETER):
+		return 0, parent, false, fmt.Errorf("%w (%v)", ErrLinkListUnsupported, status)
+	case status != nil:
+		return 0, parent, false, fmt.Errorf("listing the file's names: %w", status)
 	}
-	if err := raw.Control(func(fd uintptr) {
-		queryErr = windows.NtQueryInformationFile(windows.Handle(fd), &iosb, &buf[0], uint32(len(buf)), fileHardLinkInformation)
-	}); err != nil {
-		return 0, 0, err
-	}
-	if errors.Is(queryErr, windows.STATUS_BUFFER_OVERFLOW) {
-		return max(uint64(binary.LittleEndian.Uint32(buf[4:8])), 2), 0, nil
-	}
-	if queryErr != nil {
-		return 0, 0, fmt.Errorf("listing the names of the file: %w", queryErr)
-	}
-	return parseLinks(buf)
-}
-
-// parseLinks reads FILE_LINKS_INFORMATION: BytesNeeded (ULONG, offset 0),
-// EntriesReturned (ULONG, 4), then FILE_LINK_ENTRY_INFORMATION entries from offset
-// 8, each NextEntryOffset (ULONG, 0), ParentFileId (LONGLONG, 8, after padding),
-// FileNameLength (ULONG, 16) and FileName (WCHAR[], 20). Offsets are the C layout's,
-// read explicitly so no Go struct's alignment on a 32-bit target can shift them.
-func parseLinks(buf []byte) (n uint64, onlyParent uint64, err error) {
-	const (
-		header      = 8
-		entryParent = 8
-		entryFixed  = 20
-	)
-	if len(buf) < header+entryFixed {
-		return 0, 0, errors.New("a link list shorter than one entry")
-	}
-	entries := binary.LittleEndian.Uint32(buf[4:8])
-	if entries != 1 {
-		return uint64(entries), 0, nil
-	}
-	return 1, binary.LittleEndian.Uint64(buf[header+entryParent:]), nil
+	n, parent, err = linkList(buf, uint64(iosb.Information), overflow)
+	return n, parent, overflow, err
 }

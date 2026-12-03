@@ -1,0 +1,137 @@
+//go:build windows
+
+package treefile
+
+import (
+	"encoding/binary"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// withHandle runs fn on the Windows handle of the file or directory at path.
+func withHandle(t *testing.T, path string, fn func(windows.Handle)) {
+	t.Helper()
+	f, err := os.Open(path) // #nosec G304 -- a path under this test's own t.TempDir
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := f.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Control(func(fd uintptr) { fn(windows.Handle(fd)) }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The offsets linkList reads are checked against the file system itself: a file
+// with one name has that name's parent as the directory's FILE_ID_INFO ID, its
+// name where the layout puts it, and a second name is counted.
+func TestTheLinkListLayoutMatchesTheFileSystem(t *testing.T) {
+	anchor, outside := tree(t)
+	sub := filepath.Join(anchor, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(sub, "entry")
+	if err := os.WriteFile(entry, []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var dir fileID
+	withHandle(t, sub, func(h windows.Handle) {
+		var err error
+		if dir, err = handleFileID(h); err != nil {
+			t.Fatal(err)
+		}
+	})
+	withHandle(t, entry, func(h windows.Handle) {
+		file, err := handleFileID(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if file.volume != dir.volume {
+			t.Errorf("file volume %x, directory volume %x", file.volume, dir.volume)
+		}
+		n, parent, overflow, err := queryLinks(h)
+		if err != nil || n != 1 || overflow || parent != dir.id {
+			t.Fatalf("queryLinks = %d, %x, %v, %v; want one name whose parent is %x", n, parent, overflow, err, dir.id)
+		}
+
+		// The name sits at linkEntryName, its length at linkEntryNameLength.
+		words := make([]uint64, linksBufferWords)
+		buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), len(words)*8)
+		var iosb windows.IO_STATUS_BLOCK
+		if err := windows.NtQueryInformationFile(h, &iosb, &buf[0], uint32(len(buf)), fileHardLinkFullIDInformation); err != nil {
+			t.Fatal(err)
+		}
+		e := buf[linksHeaderSize:]
+		length := int(binary.LittleEndian.Uint32(e[linkEntryNameLength:]))
+		decode := func(units int) string {
+			if linkEntryName+2*units > len(e) {
+				return ""
+			}
+			u := make([]uint16, units)
+			for i := range u {
+				u[i] = binary.LittleEndian.Uint16(e[linkEntryName+2*i:])
+			}
+			return string(utf16.Decode(u))
+		}
+		switch {
+		case decode(length) == "entry":
+			t.Logf("FileNameLength %d is in characters", length)
+		case decode(length/2) == "entry":
+			t.Logf("FileNameLength %d is in bytes", length)
+		default:
+			t.Fatalf("no name \"entry\" at offset %d with length %d: %q / %q", linkEntryName, length, decode(length), decode(length/2))
+		}
+	})
+
+	if err := os.Link(entry, filepath.Join(outside, "second")); err != nil {
+		t.Fatal(err)
+	}
+	withHandle(t, entry, func(h windows.Handle) {
+		if n, _, _, err := queryLinks(h); err != nil || n != 2 {
+			t.Fatalf("queryLinks after a second link = %d, %v; want 2", n, err)
+		}
+	})
+}
+
+// A file with more names than the answer buffer holds is reached through
+// STATUS_BUFFER_OVERFLOW and counted as more than one, and a SingleLink read of it
+// is refused.
+func TestALinkListThatDoesNotFitIsMoreThanOneName(t *testing.T) {
+	anchor, _ := tree(t)
+	entry := filepath.Join(anchor, "entry")
+	if err := os.WriteFile(entry, []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Each name of 240 characters takes 24+480 bytes, so 12 of them overflow 4 KiB.
+	for i := range 12 {
+		name := strings.Repeat(string(rune('a'+i)), 240)
+		if err := os.Link(entry, filepath.Join(anchor, name)); err != nil {
+			t.Fatalf("linking name %d: %v", i, err)
+		}
+	}
+	withHandle(t, entry, func(h windows.Handle) {
+		n, _, overflow, err := queryLinks(h)
+		if err != nil || !overflow || n < 2 {
+			t.Fatalf("queryLinks = %d, overflow %v, %v; want an overflow counted as at least two", n, overflow, err)
+		}
+	})
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	if data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true}); !errors.Is(err, ErrRefused) {
+		t.Fatalf("read %q, %v; want a refusal", data, err)
+	}
+}
