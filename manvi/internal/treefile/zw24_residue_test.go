@@ -580,11 +580,17 @@ func outsideEntry(t *testing.T, rel string) (root *os.Root, entry, secret string
 // name's identity from the lookup and its count from anything later sees "one link,
 // still this name" for a file whose other name is outside the tree.
 //
-// On Windows the file's own list of names then shows one name, outside the tree,
-// so the name is not the file (errNotThisName); the read is retried, finds the
-// name gone, and reports it gone (or unstable). On unix the lookup's own stat
-// counts two links and the read is refused; this test passed on unix before the
-// fix too, because unix never took the recount, and it is here to hold that.
+// On unix the lookup's own stat counts two links and the read is refused; this
+// test passed on unix before the fix too, because unix never took the recount, and
+// it is here to hold that. On Windows the outcome depends on the file system:
+// where the unlinked name stops counting at once, the file's own list of names
+// shows one name, outside the tree, so the name is not the file (errNotThisName),
+// and the retried read finds the name gone (or unstable); NTFS on the
+// windows-latest runner instead still counted two links at the handle's count
+// (verify run 47168844175), consistent with a name removed while a handle opened
+// through it is open staying a link until that handle closes, and refused there.
+// errNotThisName itself is reached directly by
+// TestAFileWhoseOneNameIsInAnotherDirectoryIsNotTheName.
 func TestAnOutsideFileIsNeverReadWhenTheNameIsUnlinkedAgainAfterTheLookup(t *testing.T) {
 	for _, rel := range []string{"entry", "sub/entry"} {
 		t.Run(strings.ReplaceAll(rel, "/", "_"), func(t *testing.T) {
@@ -597,9 +603,10 @@ func TestAnOutsideFileIsNeverReadWhenTheNameIsUnlinkedAgainAfterTheLookup(t *tes
 				t.Fatalf("read %q, %v: the outside file was read through a name unlinked after its lookup", data, err)
 			}
 			if runtime.GOOS == "windows" {
-				if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnstable) {
-					t.Fatalf("read %q, %v: want the name reported gone or unstable", data, err)
+				if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnstable) && !errors.Is(err, ErrRefused) {
+					t.Fatalf("read %q, %v: want the name refused, reported gone or unstable", data, err)
 				}
+				t.Logf("outcome on this file system: %v", err)
 			} else if !errors.Is(err, ErrRefused) {
 				t.Fatalf("read %q, %v: want a refusal of the two links the lookup counted", data, err)
 			}

@@ -137,3 +137,34 @@ func TestALinkListThatDoesNotFitIsMoreThanOneName(t *testing.T) {
 		t.Fatalf("read %q, %v; want a refusal", data, err)
 	}
 }
+
+// A file whose one name is in another directory than the one the name was looked
+// up in is not the name, even with one link: countNameLinks says so with
+// errNotThisName, which confirmNamed turns into a retry.
+func TestAFileWhoseOneNameIsInAnotherDirectoryIsNotTheName(t *testing.T) {
+	anchor, _ := tree(t)
+	for _, d := range []string{"here", "there"} {
+		if err := os.Mkdir(filepath.Join(anchor, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(anchor, "there", "entry"), []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.Open(filepath.Join("there", "entry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if n, known, err := countNameLinks(root, f, nil, "there/entry"); err != nil || !known || n != 1 {
+		t.Fatalf("the name's own directory: countNameLinks = %d, %v, %v; want one link", n, known, err)
+	}
+	if n, known, err := countNameLinks(root, f, nil, "here/entry"); !errors.Is(err, errNotThisName) {
+		t.Fatalf("another directory: countNameLinks = %d, %v, %v; want errNotThisName", n, known, err)
+	}
+}
