@@ -58,7 +58,8 @@ func TestAdvB27ListStatErrorClassifiesWrappedErrors(t *testing.T) {
 // What a hidepid=1 host does to close(): every listing fails (the /proc scan
 // meets another user's pid). A group that the SIGKILL empties is still reported
 // gone, at once: the bare probe answers ESRCH, so the failed listing costs no
-// reapBudget in the common case.
+// reapBudget in the common case. "At once" is measured from the moment the
+// agent is reaped and swept, not from close() (see below).
 func TestAdvB27EveryListingFailingStillReportsAKilledGroupGoneAtOnce(t *testing.T) {
 	stubSnapshot(t, func(pgid int) ([]groupMember, error) {
 		return nil, fmt.Errorf("read /proc/1/stat while listing a process group: %w", &fs.PathError{Op: "open", Path: "/proc/1/stat", Err: syscall.EACCES})
@@ -69,6 +70,21 @@ func TestAdvB27EveryListingFailingStillReportsAKilledGroupGoneAtOnce(t *testing.
 		if ($g == 0) { open(F, ">$ARGV[0]"); print F $$; close F; $SIG{TERM} = 'IGNORE'; sleep 300; exit 0 }
 		select(undef, undef, undef, 0.01) until -s $ARGV[0];
 		exit 0`)
+	// The clock starts once the agent is reaped and sweepGroup has run, because
+	// that is what this test is about: how long the failed listing costs after
+	// the SIGKILL. The agent here exits on its own, leaving a grandchild that
+	// holds its stderr pipe, so os/exec's Wait (cmd.WaitDelay, 2s) does not
+	// return until that delay is up unless close() lands before the agent exits
+	// and cmd.Cancel kills the group. Which of the two happens is a race against
+	// the agent's exit (the pid file's writer and this test poll it at the same
+	// 10ms beat); started before c.done, the clock measured that race and
+	// failed 2 of 4 ubuntu runs at 2.004s (run 47013907116, attempts 1 and 4), with
+	// exit.GroupLive false, so the group was gone and nothing was waiting on it.
+	select {
+	case <-c.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the agent was never reaped")
+	}
 	start := time.Now()
 	exit, err := c.close()
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
