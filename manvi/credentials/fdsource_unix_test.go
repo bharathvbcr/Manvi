@@ -14,7 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
-const fdSecret = "sk-ant-fd-secret-0123456789"
+const fdSecret = "sk-ant-fd-secret-0123456789" //nolint:gosec // G101: a fake key the tests deliver and check for leaks
 
 // payloadFD returns a descriptor, not owned by any *os.File, whose content is
 // payload and then EOF. ClaimFD closes it, as a host's inherited one would be.

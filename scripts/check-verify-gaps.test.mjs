@@ -105,6 +105,10 @@ test("the macos verdict CI produced is fully expected", () => {
     // Since the 2026-11-25 consolidation: APFS refuses the non-UTF-8 directory
     // name this b31 adversarial test needs (mkdir: illegal byte sequence).
     "github.com/bharathvbcr/Manvi/manvi/devcouncil.TestAdvB31StreamedListingNonUTF8Name",
+    // Since 2026-12-02 (credential fd v1, bca2a7db and 100aba95): the two
+    // re-exec helpers skip when the suite reaches them directly.
+    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestCredentialFDMainHelper",
+    "github.com/bharathvbcr/Manvi/manvi/cmd/anthropic-account.TestExecCredentialFDRealExecHelper",
   ];
   const log = [
     "PASS with gates that did not run:",

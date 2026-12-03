@@ -101,6 +101,28 @@
       "why": "A re-exec helper, not a test of its own: the TUI signal tests run it as a child on a pty to drive the real entry point, and it skips when the suite reaches it directly."
     },
     {
+      "test": "github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestCredentialFDMainHelper",
+      "os": [
+        "ubuntu-latest",
+        "macos-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "A re-exec helper, not a test of its own: TestMainClaimsTheCredentialFD runs it as a child to drive the real main() with the credential descriptor, and it skips when the suite reaches it directly."
+    },
+    {
+      "test": "github.com/bharathvbcr/Manvi/manvi/cmd/anthropic-account.TestExecCredentialFDRealExecHelper",
+      "os": [
+        "ubuntu-latest",
+        "macos-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "A re-exec helper, not a test of its own: TestExecCredentialFDDeliversTheKeyOnTheDescriptorAcrossARealExec runs it as a child over a fake Keychain, and it skips when the suite reaches it directly."
+    },
+    {
       "test": "github.com/bharathvbcr/Manvi/manvi/session.TestSaveKillChild",
       "os": [
         "ubuntu-latest",

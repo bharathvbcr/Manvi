@@ -45,7 +45,7 @@ func TestExecCredentialFDDeliversTheKeyOnTheDescriptorAcrossARealExec(t *testing
 	write(t, filepath.Join(home, registryName), "main wrkspc_01Main\n")
 	script := filepath.Join(home, "probe.sh")
 	write(t, script, "#!/bin/sh\necho '--- env'\nenv\necho '--- fd'\neval \"cat <&$MANVI_CREDENTIAL_FD\"\necho\n")
-	if err := os.Chmod(script, 0o755); err != nil {
+	if err := os.Chmod(script, 0o755); err != nil { //nolint:gosec // G302: the fake keychain program must be executable; it is written under t.TempDir()
 		t.Fatal(err)
 	}
 	// #nosec G204,G702 -- re-executes this test binary with a literal -test.run.
