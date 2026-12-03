@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -550,6 +551,15 @@ func once(t *testing.T, what string, step func() error) func() {
 	}
 }
 
+// onceLogged is once that also appends what to ran when its step runs, so a test
+// can tell which steps of an interleaving happened.
+func onceLogged(t *testing.T, ran *[]string, what string, step func() error) func() {
+	return once(t, what, func() error {
+		*ran = append(*ran, what)
+		return step()
+	})
+}
+
 // outsideEntry is a tree whose name rel (one or two segments) is a hard link to a
 // file outside it.
 func outsideEntry(t *testing.T, rel string) (root *os.Root, entry, secret string) {
@@ -580,34 +590,42 @@ func outsideEntry(t *testing.T, rel string) (root *os.Root, entry, secret string
 // name's identity from the lookup and its count from anything later sees "one link,
 // still this name" for a file whose other name is outside the tree.
 //
-// On unix the lookup's own stat counts two links and the read is refused; this
-// test passed on unix before the fix too, because unix never took the recount, and
-// it is here to hold that. On Windows the outcome depends on the file system:
-// where the unlinked name stops counting at once, the file's own list of names
-// shows one name, outside the tree, so the name is not the file (errNotThisName),
-// and the retried read finds the name gone (or unstable); NTFS on the
-// windows-latest runner instead still counted two links at the handle's count
-// (verify run 47168844175), consistent with a name removed while a handle opened
-// through it is open staying a link until that handle closes, and refused there.
+// On unix all three steps run, and the lookup's own stat counts two links, so the
+// read is refused; this test passed on unix before the fix too, because unix never
+// took the recount, and it is here to hold that. On Windows the first two steps
+// always run (both hooks come before the handle's count is acted on); whether the
+// third does depends on what the file system counted at the handle, so it is
+// logged, with the outcome: a refusal, or the name gone or unstable. NTFS on the
+// windows-latest runner refused with two links (verify run 47168844175).
 // errNotThisName itself is reached directly by
 // TestAFileWhoseOneNameIsInAnotherDirectoryIsNotTheName.
 func TestAnOutsideFileIsNeverReadWhenTheNameIsUnlinkedAgainAfterTheLookup(t *testing.T) {
 	for _, rel := range []string{"entry", "sub/entry"} {
 		t.Run(strings.ReplaceAll(rel, "/", "_"), func(t *testing.T) {
 			root, entry, secret := outsideEntry(t, rel)
-			hook(t, &beforeLinkCount, once(t, "unlinking before the count", func() error { return os.Remove(entry) }))
-			hook(t, &afterLinkCount, once(t, "relinking before the lookup", func() error { return os.Link(secret, entry) }))
-			hook(t, &afterNameLookup, once(t, "unlinking after the lookup", func() error { return os.Remove(entry) }))
+			var ran []string
+			hook(t, &beforeLinkCount, onceLogged(t, &ran, "unlink before the count", func() error { return os.Remove(entry) }))
+			hook(t, &afterLinkCount, onceLogged(t, &ran, "relink before the lookup", func() error { return os.Link(secret, entry) }))
+			hook(t, &afterNameLookup, onceLogged(t, &ran, "unlink after the lookup", func() error { return os.Remove(entry) }))
 			data, err := ReadFile(root, rel, ReadOptions{Limit: 1 << 10, SingleLink: true})
 			if string(data) == "outside data" {
 				t.Fatalf("read %q, %v: the outside file was read through a name unlinked after its lookup", data, err)
 			}
+			all := []string{"unlink before the count", "relink before the lookup", "unlink after the lookup"}
 			if runtime.GOOS == "windows" {
+				if !slices.Equal(ran[:min(len(ran), 2)], all[:2]) {
+					t.Fatalf("steps that ran: %q; want at least the first two, in order", ran)
+				}
+				t.Logf("steps that ran: %q; outcome on this file system: %v", ran, err)
 				if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnstable) && !errors.Is(err, ErrRefused) {
 					t.Fatalf("read %q, %v: want the name refused, reported gone or unstable", data, err)
 				}
-				t.Logf("outcome on this file system: %v", err)
-			} else if !errors.Is(err, ErrRefused) {
+				return
+			}
+			if !slices.Equal(ran, all) {
+				t.Fatalf("steps that ran: %q; want all three, in order", ran)
+			}
+			if !errors.Is(err, ErrRefused) {
 				t.Fatalf("read %q, %v: want a refusal of the two links the lookup counted", data, err)
 			}
 		})
@@ -624,13 +642,19 @@ func TestWithoutACountFromTheLookupTheReadFailsClosedRatherThanRecountingTheHand
 	saved := nameLinkCount
 	t.Cleanup(func() { nameLinkCount = saved })
 	nameLinkCount = func(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, error) { return 0, false, nil }
-	hook(t, &beforeLinkCount, once(t, "unlinking before the count", func() error { return os.Remove(entry) }))
-	hook(t, &afterLinkCount, once(t, "relinking before the lookup", func() error { return os.Link(secret, entry) }))
-	hook(t, &afterNameLookup, once(t, "unlinking after the lookup", func() error { return os.Remove(entry) }))
-	hook(t, &afterRead, once(t, "relinking after the read", func() error { return os.Link(secret, entry) }))
+	var ran []string
+	hook(t, &beforeLinkCount, onceLogged(t, &ran, "unlink before the count", func() error { return os.Remove(entry) }))
+	hook(t, &afterLinkCount, onceLogged(t, &ran, "relink before the lookup", func() error { return os.Link(secret, entry) }))
+	hook(t, &afterNameLookup, onceLogged(t, &ran, "unlink after the lookup", func() error { return os.Remove(entry) }))
+	hook(t, &afterRead, onceLogged(t, &ran, "relink after the read", func() error { return os.Link(secret, entry) }))
 	data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
 	if !errors.Is(err, errors.ErrUnsupported) || data != nil {
-		t.Fatalf("read %q, %v: with no count from the lookup the read must fail closed as unsupported", data, err)
+		t.Fatalf("read %q, %v (steps that ran: %q): with no count from the lookup the read must fail closed as unsupported", data, err, ran)
+	}
+	// It failed closed at the count, after the lookup, so the read and the relink
+	// after it never happened.
+	if want := []string{"unlink before the count", "relink before the lookup", "unlink after the lookup"}; !slices.Equal(ran, want) {
+		t.Fatalf("steps that ran: %q; want %q", ran, want)
 	}
 }
 

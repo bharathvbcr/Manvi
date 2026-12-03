@@ -60,7 +60,20 @@ func TestTheLinkListLayoutMatchesTheFileSystem(t *testing.T) {
 		if file.volume != dir.volume {
 			t.Errorf("file volume %x, directory volume %x", file.volume, dir.volume)
 		}
-		n, parent, layout, overflow, err := queryLinks(h)
+		facts, err := volumeOf(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("the test volume: %+v, link policy %d", facts, linkPolicyFor(facts))
+		if !facts.local || !facts.hardLinks {
+			t.Errorf("the runner's temporary directory reads as %+v; want a local volume with hard links", facts)
+		}
+		var ignored windows.IO_STATUS_BLOCK
+		probe := make([]uint64, linksBufferWords)
+		probeBuf := unsafe.Slice((*byte)(unsafe.Pointer(&probe[0])), linksBufferBytes) // #nosec G103 -- a byte view of probe, which outlives the call
+		t.Logf("class %d asked directly: %v", linksFullID.class,
+			windows.NtQueryInformationFile(h, &ignored, &probeBuf[0], linksBufferBytes, linksFullID.class))
+		n, parent, layout, overflow, err := queryLinks(h, policyFullIDThen64)
 		if err != nil || n != 1 || overflow || parent != dir.id {
 			t.Fatalf("queryLinks = %d, %x, class %d, %v, %v; want one name whose parent is %x", n, parent, layout.class, overflow, err, dir.id)
 		}
@@ -99,7 +112,7 @@ func TestTheLinkListLayoutMatchesTheFileSystem(t *testing.T) {
 		t.Fatal(err)
 	}
 	withHandle(t, entry, func(h windows.Handle) {
-		if n, _, _, _, err := queryLinks(h); err != nil || n != 2 {
+		if n, _, _, _, err := queryLinks(h, policyFullIDThen64); err != nil || n != 2 {
 			t.Fatalf("queryLinks after a second link = %d, %v; want 2", n, err)
 		}
 	})
@@ -123,7 +136,7 @@ func TestALinkListThatDoesNotFitIsMoreThanOneName(t *testing.T) {
 		}
 	}
 	withHandle(t, entry, func(h windows.Handle) {
-		n, _, layout, overflow, err := queryLinks(h)
+		n, _, layout, overflow, err := queryLinks(h, policyFullIDThen64)
 		if err != nil || !overflow || n < 2 {
 			t.Fatalf("queryLinks = %d, class %d, overflow %v, %v; want an overflow counted as at least two", n, layout.class, overflow, err)
 		}

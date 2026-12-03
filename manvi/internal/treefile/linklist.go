@@ -109,11 +109,93 @@ func linkList(l linkLayout, buf []byte, information uint64, overflow bool) (n ui
 	if nameLength == 0 || l.nameOffset+nameLength > uint64(len(entry)) {
 		return 0, parent, fmt.Errorf("a link entry whose name length %d does not fit its %d bytes", nameLength, len(entry))
 	}
-	copy(parent[:], entry[l.parentOffset:l.parentOffset+l.parentSize])
-	if parent == (fileID128{}) {
+	raw := entry[l.parentOffset : l.parentOffset+l.parentSize]
+	switch {
+	case allBytes(raw, 0):
 		// A file system without IDs of this width sets the field to zero; zero names
 		// no directory, so it cannot show the name is in the tree.
 		return 0, parent, errors.New("a link entry whose parent directory ID is zero")
+	case allBytes(raw, 0xff):
+		// All ones is the invalid file ID (FILE_INVALID_FILE_ID, -1 as a LONGLONG);
+		// widened, it would be a directory ID no file system gives out.
+		return 0, parent, errors.New("a link entry whose parent directory ID is the invalid ID, all ones")
 	}
+	copy(parent[:], raw)
 	return 1, parent, nil
+}
+
+// allBytes reports whether every byte of b is v.
+func allBytes(b []byte, v byte) bool {
+	for _, c := range b {
+		if c != v {
+			return false
+		}
+	}
+	return true
+}
+
+// volumeFacts is what a SingleLink read on Windows learns about the volume a file
+// is on: the file system's name and its FILE_SUPPORTS_HARD_LINKS flag
+// (GetVolumeInformationByHandleW), and whether the volume is a local drive
+// (GetDriveTypeW on its root: DRIVE_FIXED or DRIVE_REMOVABLE).
+type volumeFacts struct {
+	fileSystem string
+	hardLinks  bool
+	local      bool
+}
+
+// linkPolicy is how a SingleLink read on a volume learns how many names a file
+// has.
+type linkPolicy int
+
+const (
+	// policyUnknown is the zero value and never a policy; it fails closed.
+	policyUnknown linkPolicy = iota
+	// policyNoHardLinks: the volume cannot give a file a second name, so one link
+	// is a fact about the volume and no list is asked for.
+	policyNoHardLinks
+	// policyFullID: the file's names are asked for with 128-bit parent IDs
+	// (FileHardLinkFullIdInformation) and nothing else.
+	policyFullID
+	// policyFullIDThen64: as policyFullID, and where the file system does not
+	// answer that class, with 64-bit parent IDs (FileHardLinkInformation).
+	policyFullIDThen64
+)
+
+// noHardLinkFileSystems are the file systems whose on-disk format has one name
+// per file. Their names are what GetVolumeInformationByHandleW reports for them.
+var noHardLinkFileSystems = map[string]bool{"FAT": true, "FAT32": true, "exFAT": true}
+
+// linkPolicyFor decides how the names of a file on volume v are counted.
+//
+// FILE_SUPPORTS_HARD_LINKS is the file system's own report, and a redirector or a
+// user-mode file system can leave it out while the storage behind it has hard
+// links: Samba on ext4, the WSL redirector (\\wsl.localhost\...), WinFsp or Dokan
+// file systems, VirtualBox shared folders. So "no hard links" is believed only
+// for a local drive whose file system is one whose format has no second names;
+// every other volume has its link list asked for, and fails closed where it has
+// none. The 64-bit list is asked only of NTFS, whose 64-bit file IDs are its
+// 128-bit ones with the high half zero (verify run 47163087220); another file
+// system's 64-bit ID may be a truncation, which a widened comparison would trust.
+func linkPolicyFor(v volumeFacts) linkPolicy {
+	switch {
+	case v.local && !v.hardLinks && noHardLinkFileSystems[v.fileSystem]:
+		return policyNoHardLinks
+	case v.fileSystem == "NTFS":
+		return policyFullIDThen64
+	default:
+		return policyFullID
+	}
+}
+
+// layouts are the link-list answers policy p asks for, in order.
+func (p linkPolicy) layouts() []linkLayout {
+	switch p {
+	case policyFullID:
+		return []linkLayout{linksFullID}
+	case policyFullIDThen64:
+		return []linkLayout{linksFullID, links64}
+	default:
+		return nil
+	}
 }

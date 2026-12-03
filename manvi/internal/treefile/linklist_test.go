@@ -47,6 +47,10 @@ func TestLinkListReadsTheFileSystemsAnswer(t *testing.T) {
 	dir := fileID128{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	var other fileID128
 	other[0] = 0xff
+	var allOnes fileID128
+	for i := range allOnes {
+		allOnes[i] = 0xff
+	}
 
 	for _, l := range []linkLayout{linksFullID, links64} {
 		used := linksHeaderSize + l.nameOffset + 2*nameUnits
@@ -75,6 +79,7 @@ func TestLinkListReadsTheFileSystemsAnswer(t *testing.T) {
 			{name: "more bytes than the buffer", buf: linkBuffer(l, 1, dir), information: 8192, wantErr: "claims"},
 			{name: "a buffer shorter than the header", buf: []byte{0, 0, 0}, information: 3, wantErr: "buffer shorter"},
 			{name: "a zero parent", buf: linkBuffer(l, 1, fileID128{}), information: used, wantErr: "parent directory ID is zero"},
+			{name: "an all-ones parent", buf: linkBuffer(l, 1, allOnes), information: used, wantErr: "invalid ID, all ones"},
 			{name: "one entry that points at another", buf: with(func(b []byte) { binary.LittleEndian.PutUint32(b[linksHeaderSize:], linkStride) }), information: used, wantErr: "points"},
 			{name: "a name of no length", buf: with(func(b []byte) { binary.LittleEndian.PutUint32(b[linksHeaderSize+l.nameLengthOffset:], 0) }), information: used, wantErr: "name length"},
 			{name: "a name longer than the answer", buf: with(func(b []byte) { binary.LittleEndian.PutUint32(b[linksHeaderSize+l.nameLengthOffset:], 4000) }), information: used, wantErr: "name length"},
@@ -105,5 +110,58 @@ func TestLinkLayoutsHaveTheirDocumentedFixedParts(t *testing.T) {
 	}
 	if got := linksFullID.minimum(); got != 32 {
 		t.Errorf("FileHardLinkFullIdInformation fixed part = %d, want 32", got)
+	}
+}
+
+// A parent ID whose high half alone is all ones is a real 128-bit ID, and in the
+// 64-bit layout only the low half is read, so neither is mistaken for the invalid
+// ID.
+func TestLinkListRejectsOnlyTheInvalidIDItself(t *testing.T) {
+	var highOnes fileID128
+	for i := 8; i < 16; i++ {
+		highOnes[i] = 0xff
+	}
+	highOnes[0] = 1
+	n, parent, err := linkList(linksFullID, linkBuffer(linksFullID, 1, highOnes), linksHeaderSize+linksFullID.nameOffset+2*nameUnits, false)
+	if err != nil || n != 1 || parent != highOnes {
+		t.Fatalf("full ID with the high half all ones = %d, %x, %v; want it read", n, parent, err)
+	}
+}
+
+func TestLinkPolicyBelievesNoHardLinksOnlyOfALocalFATDrive(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v    volumeFacts
+		want linkPolicy
+	}{
+		{"NTFS reporting hard links", volumeFacts{fileSystem: "NTFS", hardLinks: true, local: true}, policyFullIDThen64},
+		{"NTFS on a share", volumeFacts{fileSystem: "NTFS", hardLinks: true}, policyFullIDThen64},
+		{"NTFS leaving the flag out", volumeFacts{fileSystem: "NTFS", local: true}, policyFullIDThen64},
+		{"local FAT without hard links", volumeFacts{fileSystem: "FAT", local: true}, policyNoHardLinks},
+		{"local FAT32 without hard links", volumeFacts{fileSystem: "FAT32", local: true}, policyNoHardLinks},
+		{"local exFAT without hard links", volumeFacts{fileSystem: "exFAT", local: true}, policyNoHardLinks},
+		{"a remote volume named FAT32", volumeFacts{fileSystem: "FAT32"}, policyFullID},
+		{"a remote volume named exFAT", volumeFacts{fileSystem: "exFAT"}, policyFullID},
+		{"a local FAT that says it has hard links", volumeFacts{fileSystem: "FAT32", hardLinks: true, local: true}, policyFullID},
+		{"a name in another case", volumeFacts{fileSystem: "fat32", local: true}, policyFullID},
+		{"an unknown local file system without the flag", volumeFacts{fileSystem: "WinFsp-FUSE", local: true}, policyFullID},
+		{"an unknown remote file system without the flag", volumeFacts{fileSystem: "9P"}, policyFullID},
+		{"ReFS", volumeFacts{fileSystem: "ReFS", hardLinks: true, local: true}, policyFullID},
+		{"no name at all", volumeFacts{local: true}, policyFullID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := linkPolicyFor(tc.v); got != tc.want {
+				t.Fatalf("linkPolicyFor(%+v) = %d, want %d", tc.v, got, tc.want)
+			}
+		})
+	}
+	if layouts := policyFullID.layouts(); len(layouts) != 1 || layouts[0] != linksFullID {
+		t.Errorf("policyFullID asks %v, want the 128-bit class only", layouts)
+	}
+	if layouts := policyFullIDThen64.layouts(); len(layouts) != 2 || layouts[0] != linksFullID || layouts[1] != links64 {
+		t.Errorf("policyFullIDThen64 asks %v, want the 128-bit class then the 64-bit one", layouts)
+	}
+	if layouts := policyUnknown.layouts(); layouts != nil {
+		t.Errorf("the zero policy asks %v, want nothing", layouts)
 	}
 }

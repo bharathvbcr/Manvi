@@ -33,22 +33,37 @@ const fileIDInfoSize = 24
 // name's identity but no count, and the handle's count is a fact about another
 // moment, at which the in-tree name of a file linked outside the tree can have
 // been unlinked. The list is one instant: if it shows one name, and that name's
-// parent is the directory name was looked up in (same volume, same 128-bit ID),
-// the file had no name outside the tree at that instant. A file with one name
-// elsewhere is not the name (errNotThisName). named is unused: its identity was
-// compared with the handle already.
+// parent is the directory name was looked up in (same volume serial, same 128-bit
+// ID), the file had no name outside the tree at that instant. A file with one
+// name elsewhere is not the name (errNotThisName). named is unused: its identity
+// was compared with the handle already.
 //
-// A volume that does not support hard links (FAT, exFAT) is answered with one
-// link without a list: there one name per file is a property of the volume. A
-// volume that supports them but will not list them fails closed with
-// ErrLinkListUnsupported.
+// How the list is asked for depends on the volume (linkPolicyFor): a local FAT,
+// FAT32 or exFAT drive is answered with one link and no list, because its format
+// has no second names; NTFS is asked in the 128-bit class and then the 64-bit
+// one; every other volume only in the 128-bit class. A volume that answers
+// neither fails closed with ErrLinkListUnsupported.
 //
-// Cost: one directory open and close, and three or four queries on the handle
-// (the name list is asked in a second class where the first is not answered), per
-// confirmation; a SingleLink ReadFile confirms twice.
+// Residuals, accepted:
+//   - Two volumes with one serial number, as a cloned virtual disk has, can hold
+//     a directory with the same ID as the tree's. A file whose one name is in
+//     that directory on the clone would pass the parent comparison. The clone
+//     has to be mounted, which needs an administrator.
+//   - Mount points and junctions inside the tree are not followed to another
+//     volume: Go 1.27's os.Root opens each component with O_NOFOLLOW_ANY and
+//     rejects a link whose target is absolute (os/root.go splitPathInRoot,
+//     errPathEscapes), which a junction's or mount point's target always is, and
+//     Child refuses an entry Lstat does not report as a directory (os
+//     types_windows.go gives name-surrogate reparse points no ModeDir). That is
+//     read from Go's source, not run on Windows. The anchor itself may be on a
+//     mounted volume; the comparison is then within that volume.
+//
+// Cost: two volume queries, one path query and a drive-type query, one directory
+// open and close, and two to four queries on the handle per confirmation; a
+// SingleLink ReadFile confirms twice.
 func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint64, bool, error) {
 	var (
-		flags   uint32
+		policy  linkPolicy
 		file    fileID
 		links   uint64
 		parent  fileID128
@@ -60,24 +75,24 @@ func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint
 	}
 	if err := raw.Control(func(fd uintptr) {
 		h := windows.Handle(fd)
-		if queries = windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &flags, nil, 0); queries != nil {
-			queries = fmt.Errorf("asking the volume what it supports: %w", queries)
+		var facts volumeFacts
+		if facts, queries = volumeOf(h); queries != nil {
 			return
 		}
-		if flags&windows.FILE_SUPPORTS_HARD_LINKS == 0 {
+		if policy = linkPolicyFor(facts); policy == policyNoHardLinks {
 			return
 		}
 		if file, queries = handleFileID(h); queries != nil {
 			return
 		}
-		links, parent, _, _, queries = queryLinks(h)
+		links, parent, _, _, queries = queryLinks(h, policy)
 	}); err != nil {
 		return 0, false, err
 	}
 	if queries != nil {
 		return 0, false, queries
 	}
-	if flags&windows.FILE_SUPPORTS_HARD_LINKS == 0 {
+	if policy == policyNoHardLinks {
 		return 1, true, nil
 	}
 	if links != 1 {
@@ -91,6 +106,53 @@ func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint
 		return 0, true, errNotThisName
 	}
 	return 1, true, nil
+}
+
+// fileSystemNameUnits is the size of the file system name buffer
+// GetVolumeInformationByHandleW fills, MAX_PATH+1 as its documentation gives.
+const fileSystemNameUnits = windows.MAX_PATH + 1
+
+// volumeOf reads the facts linkPolicyFor decides on for the volume h is on.
+func volumeOf(h windows.Handle) (volumeFacts, error) {
+	var flags uint32
+	var name [fileSystemNameUnits]uint16
+	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &flags, &name[0], fileSystemNameUnits); err != nil {
+		return volumeFacts{}, fmt.Errorf("asking the volume what it is: %w", err)
+	}
+	return volumeFacts{
+		fileSystem: windows.UTF16ToString(name[:]),
+		hardLinks:  flags&windows.FILE_SUPPORTS_HARD_LINKS != 0,
+		local:      localDrive(h),
+	}, nil
+}
+
+// Flags for GetFinalPathNameByHandleW
+// (https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew):
+// FILE_NAME_NORMALIZED (0) with VOLUME_NAME_DOS (0), the path with its drive
+// letter or UNC share. x/sys/windows v0.50.0 has neither constant.
+const finalPathDOS = 0
+
+// localDrive reports whether h is on a local drive: GetDriveTypeW, on the volume
+// root GetVolumePathNameW finds for h's final path, says DRIVE_FIXED or
+// DRIVE_REMOVABLE. A share (\\server\share, \\wsl.localhost\...) is
+// DRIVE_REMOTE. Anything that cannot be answered is not local, which only takes
+// away the FAT shortcut: the link list is asked for instead.
+func localDrive(h windows.Handle) bool {
+	path := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(h, &path[0], windows.MAX_LONG_PATH, finalPathDOS)
+	if err != nil || n == 0 || n >= windows.MAX_LONG_PATH {
+		return false
+	}
+	volume := make([]uint16, windows.MAX_LONG_PATH)
+	if err := windows.GetVolumePathName(&path[0], &volume[0], windows.MAX_LONG_PATH); err != nil {
+		return false
+	}
+	switch windows.GetDriveType(&volume[0]) {
+	case windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE:
+		return true
+	default:
+		return false
+	}
 }
 
 // fileID is a file's FILE_ID_INFO: its volume's serial number and its 128-bit ID.
@@ -140,18 +202,23 @@ func directoryFileID(root *os.Root, dir string) (fileID, error) {
 	return id, nil
 }
 
-// queryLinks lists the names of the file h in one query (see linkList), asking
-// FileHardLinkFullIdInformation first and FileHardLinkInformation where the file
-// system rejects that class as one it does not answer. x/sys/windows v0.50.0 has
+// queryLinks lists the names of the file h in one query (see linkList), in the
+// classes policy allows, in order: FileHardLinkFullIdInformation first and, for
+// NTFS only, FileHardLinkInformation where the file system rejects the first as
+// a class it does not answer. x/sys/windows v0.50.0 has
 // neither class constant; they are linkLayout.class. layout is the answer that
 // was read and overflow whether it did not fit, for a test to see both.
-func queryLinks(h windows.Handle) (n uint64, parent fileID128, layout linkLayout, overflow bool, err error) {
+func queryLinks(h windows.Handle, policy linkPolicy) (n uint64, parent fileID128, layout linkLayout, overflow bool, err error) {
 	// []uint64 for the 8-byte alignment the answer needs: the I/O manager refuses a
 	// buffer misaligned for the class.
 	words := make([]uint64, linksBufferWords)
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), linksBufferBytes) // #nosec G103 -- a byte view of words, which outlives the call
+	layouts := policy.layouts()
+	if len(layouts) == 0 {
+		return 0, parent, layout, false, fmt.Errorf("treefile: no way to list a file's names under link policy %d", policy)
+	}
 	var rejected []error
-	for _, layout = range []linkLayout{linksFullID, links64} {
+	for _, layout = range layouts {
 		var iosb windows.IO_STATUS_BLOCK
 		status := windows.NtQueryInformationFile(h, &iosb, &buf[0], linksBufferBytes, layout.class)
 		switch {
