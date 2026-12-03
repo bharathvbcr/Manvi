@@ -81,6 +81,59 @@ func (o *ptyOutput) contains(s string) bool {
 	return bytes.Contains(o.buf.Bytes(), []byte(s))
 }
 
+// ptyReadLag is how long a check waits for bytes the child already wrote.
+var ptyReadLag = 5 * time.Second
+
+// tailHas returns what the child wrote after mark once it holds every one of
+// wants, waiting up to ptyReadLag for that, else what it holds then and false.
+//
+// The child's last words (its exit message, a panic's trace) go to the pty
+// after the restore sequences restoredAfter waits for, and the reader goroutine
+// that fills out is not synchronized with the process exiting: a check made
+// the moment the process is reaped and the restore is seen can run before the
+// reader has delivered bytes that are already in the pty. Manvi main 817095b2
+// (run 47005498996, macOS) read the restore sequences and nothing after them,
+// and failed "the stop was not reported".
+func (o *ptyOutput) tailHas(mark int, wants ...string) (string, bool) {
+	deadline := time.Now().Add(ptyReadLag)
+	for {
+		tail := o.from(mark)
+		all := true
+		for _, w := range wants {
+			all = all && strings.Contains(tail, w)
+		}
+		if all || time.Now().After(deadline) {
+			return tail, all
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The reader goroutine can deliver the child's last line after the restore
+// sequences have been seen; tailHas waits for it instead of judging the buffer
+// at that instant. Here the line arrives 100ms after the check starts.
+func TestTailHasWaitsForBytesTheReaderHasNotDeliveredYet(t *testing.T) {
+	out := &ptyOutput{}
+	_, _ = out.Write([]byte("\x1b[?1049l"))
+	mark := 0
+	if tail := out.from(mark); strings.Contains(tail, "stopped by terminated") {
+		t.Fatal("the line was already there; the test would prove nothing")
+	}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_, _ = out.Write([]byte("manvi: stopped by terminated\r\n"))
+	}()
+	if tail, ok := out.tailHas(mark, "stopped by terminated"); !ok {
+		t.Fatalf("a line delivered after the restore sequences was missed: %q", tail)
+	}
+	saved := ptyReadLag
+	ptyReadLag = 200 * time.Millisecond
+	defer func() { ptyReadLag = saved }()
+	if _, ok := out.tailHas(mark, "never written"); ok {
+		t.Fatal("tailHas reported text that was never written")
+	}
+}
+
 // tuiOnAPty starts `manvi tui` as its own session on a fresh pty, waits for it
 // to take the screen, and returns the process, the pty ends and its output.
 func tuiOnAPty(t *testing.T) (cmd *exec.Cmd, master, slave *os.File, out *ptyOutput) {
@@ -225,7 +278,7 @@ func TestTUIStopSignalsRestoreTheTerminal(t *testing.T) {
 				t.Fatalf("exit status %d, want 1", ee.ExitCode())
 			}
 			restoredAfter(t, slave, out, mark)
-			if tail := out.from(mark); !strings.Contains(tail, tc.said) {
+			if tail, ok := out.tailHas(mark, tc.said); !ok {
 				t.Fatalf("the stop was not reported (want %q): %q", tc.said, tail)
 			}
 		})

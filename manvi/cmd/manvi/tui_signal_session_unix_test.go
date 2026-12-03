@@ -227,7 +227,7 @@ func TestTUIStopSignalsReleaseLeasesAndPersistTheInFlightTurn(t *testing.T) {
 				t.Fatalf("exit status %d, want 1", ee.ExitCode())
 			}
 			restoredAfter(t, slave, out, mark)
-			if tail := out.from(mark); !strings.Contains(tail, tc.said) {
+			if tail, ok := out.tailHas(mark, tc.said); !ok {
 				t.Fatalf("the stop was not reported (want %q): %q", tc.said, tail)
 			}
 			if leases := f.activeLeases(t); len(leases) != 0 {
@@ -286,8 +286,8 @@ func TestTUITurnPanicIsAnErrorWithTheTerminalRestored(t *testing.T) {
 		}
 	}
 	restoredAfter(t, slave, out, mark)
-	tail := out.from(mark)
-	if !strings.Contains(tail, "a turn panicked") || !strings.Contains(tail, "index out of range") {
+	tail, ok := out.tailHas(mark, "a turn panicked", "index out of range")
+	if !ok {
 		t.Fatalf("the panic's trace was not written to the restored terminal: %q", tail)
 	}
 	if !containsText(f.savedSession(t), "this turn will panic") {

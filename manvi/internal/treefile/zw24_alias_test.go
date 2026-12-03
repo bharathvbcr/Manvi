@@ -116,19 +116,23 @@ func TestCheckAliasDoesNotRefuseTheExactNameAnotherWriterJustMade(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; i < 200; i++ {
-			name := "gitpulse" + string(rune('a'+i%26)) + string(rune('a'+i/26%26))
-			go func() { _ = root.Mkdir(name, 0o750) }()
-			if err := CheckAlias(root, name); err != nil {
-				t.Errorf("CheckAlias(%q) = %v while another writer created that name", name, err)
-				return
-			}
+	// Every writer is joined before the test returns: one still inside Mkdir
+	// when t.TempDir's RemoveAll runs leaves "directory not empty" behind (CI
+	// run 47013907116 attempt 3).
+	var writers sync.WaitGroup
+	defer writers.Wait()
+	for i := 0; i < 200; i++ {
+		name := "gitpulse" + string(rune('a'+i%26)) + string(rune('a'+i/26%26))
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			_ = root.Mkdir(name, 0o750)
+		}()
+		if err := CheckAlias(root, name); err != nil {
+			t.Errorf("CheckAlias(%q) = %v while another writer created that name", name, err)
+			return
 		}
-	}()
-	<-done
+	}
 }
 
 // The folding is Unicode simple case folding, which is what APFS applies: the long
