@@ -12,7 +12,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
-const credentialFDMainEnv = "MANVI_TEST_CREDENTIAL_FD_MAIN"
+const credentialFDMainEnv = "MANVI_TEST_CREDENTIAL_FD_MAIN" //nolint:gosec // G101: the name of a test environment variable, not a credential
 
 // TestCredentialFDMainHelper is the body of the re-executed binary: the real
 // main(), running `manvi version --json`. It does nothing in an ordinary run.
@@ -28,7 +28,7 @@ func TestCredentialFDMainHelper(t *testing.T) {
 // command run, a bad one is fail closed — non-zero, a message on stderr, the
 // command's answer never printed, and the payload nowhere in either stream.
 func TestMainClaimsTheCredentialFD(t *testing.T) {
-	const secret = "sk-ant-main-fd-secret-0123456789"
+	const secret = "sk-ant-main-fd-secret-0123456789" //nolint:gosec // G101: a fake key; the test asserts it never reaches either output stream
 	cases := []struct {
 		name, payload, fdEnv string
 		wantExit             bool

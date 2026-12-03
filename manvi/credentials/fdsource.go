@@ -20,7 +20,7 @@ import (
 // closes the write end, and hands the read end to this process as a descriptor
 // number >= 3. ClaimFD reads it once at process start, closes it, removes the
 // variable, and keeps the values in memory only.
-const CredentialFDEnv = "MANVI_CREDENTIAL_FD"
+const CredentialFDEnv = "MANVI_CREDENTIAL_FD" //nolint:gosec // G101: the name of the environment variable that says which descriptor carries the key, not a key
 
 // CredentialFDVersion is the protocol version `manvi version --json` reports as
 // accepts_credential_fd. Absent from that JSON means a build that predates it.
