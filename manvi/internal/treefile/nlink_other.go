@@ -12,3 +12,7 @@ import (
 func countNameLinks(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, error) {
 	return 0, false, nil
 }
+
+// unchangedAcross has nothing to compare here: without a count from the lookup a
+// single-link read has already failed closed before it is asked.
+func unchangedAcross(_, _, _ fs.FileInfo) bool { return true }

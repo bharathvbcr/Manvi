@@ -4,8 +4,10 @@ package treefile
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -54,5 +56,97 @@ func TestReadFileRefusesALinkToADevice(t *testing.T) {
 		if _, err := ReadFile(root, name, ReadOptions{Limit: 10}); !errors.Is(err, ErrRefused) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// The macOS CI leak (Manvi#33, go-test (macos-latest), zw24_residue_test.go:398:
+// 1 of 252928 reads returned the outside file), injected rather than raced. One
+// lstat is a lookup of the name and then a read of the attributes of the file it
+// found, and those are two moments: an unlink of the in-tree name that lands
+// between them gives a lookup that found the name and a link count, read after
+// the unlink, of one. The lookup here finds the name, the name is unlinked, and
+// the attributes returned are the file's own after the unlink (read through its
+// outside name), which is what such a straddled lstat reports. The name is
+// unlinked before the handle is counted and relinked before the lookup, as in
+// TestAnOutsideFileIsNeverReadWhenTheNameIsUnlinkedAgainAfterTheLookup, and
+// relinked once more after the read, so that a confirmation after the read that
+// repeats the same lookup is straddled again rather than finding the name gone.
+// Linux refuses this through handleStillNamed (the entry the handle was opened
+// through is gone); every unix refuses it through the change-time bracket around
+// the lookup (the unlink moved the file's change time between the handle's stat
+// before the lookup and the lookup's own).
+func TestAnOutsideFileIsNeverReadThroughALookupThatStraddledAnUnlink(t *testing.T) {
+	root, entry, secret := outsideEntry(t, "entry")
+	var ran []string
+	hook(t, &beforeLinkCount, onceLogged(t, &ran, "unlink before the count", func() error { return os.Remove(entry) }))
+	hook(t, &afterLinkCount, onceLogged(t, &ran, "relink before the lookup", func() error { return os.Link(secret, entry) }))
+	hook(t, &afterRead, onceLogged(t, &ran, "relink after the read", func() error { return os.Link(secret, entry) }))
+	saved := lookupName
+	t.Cleanup(func() { lookupName = saved })
+	straddled := 0
+	lookupName = func(r *os.Root, name string) (fs.FileInfo, error) {
+		found, err := saved(r, name)
+		if err != nil {
+			return found, err
+		}
+		// The lookup found the name; the unlink lands before its attributes are read.
+		if err := os.Remove(entry); err != nil {
+			t.Errorf("unlink inside the lookup: %v", err)
+			return found, nil
+		}
+		straddled++
+		return os.Lstat(secret)
+	}
+	data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
+	t.Logf("steps that ran: %q; lookups straddled: %d; outcome: %v", ran, straddled, err)
+	if string(data) == "outside data" {
+		t.Fatalf("read %q, %v: the outside file was read through a lookup whose count was read after the name's unlink", data, err)
+	}
+	if want := []string{"unlink before the count", "relink before the lookup"}; len(ran) < 2 || !slices.Equal(ran[:2], want) || straddled == 0 {
+		t.Fatalf("steps that ran: %q, lookups straddled: %d; want %q and at least one straddled lookup", ran, straddled, want)
+	}
+	if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnstable) {
+		t.Fatalf("read %q, %v: want the name reported gone or unstable once its lookup is seen to have straddled the unlink", data, err)
+	}
+}
+
+// The bracket's other side: a change to the file's status between the handle's
+// stat before the lookup and the lookup's own, here a chmod, is not told apart
+// from a link or an unlink, so the read goes round again rather than trusting the
+// count, and the second round, with nothing changing, reads the in-tree file.
+func TestAStatusChangeDuringTheLookupSendsTheReadRoundAgain(t *testing.T) {
+	anchor, _ := tree(t)
+	entry := filepath.Join(anchor, "entry")
+	if err := os.WriteFile(entry, []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A change time that is coarser than this test must still move at the chmod.
+	time.Sleep(50 * time.Millisecond)
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	saved := lookupName
+	t.Cleanup(func() { lookupName = saved })
+	lookups, chmods := 0, 0
+	lookupName = func(r *os.Root, name string) (fs.FileInfo, error) {
+		if lookups++; lookups == 1 {
+			if err := os.Chmod(entry, 0o640); err != nil {
+				t.Errorf("chmod before the lookup: %v", err)
+			} else {
+				chmods++
+			}
+		}
+		return saved(r, name)
+	}
+	data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
+	if err != nil || string(data) != "inside" {
+		t.Fatalf("read %q, %v; want the in-tree file", data, err)
+	}
+	// One lookup in the open that saw the chmod, one in the open that did not, and
+	// one after the read.
+	if chmods != 1 || lookups != 3 {
+		t.Fatalf("lookups: %d, chmods: %d; want 3 lookups, the first of them sent round again by the chmod", lookups, chmods)
 	}
 }

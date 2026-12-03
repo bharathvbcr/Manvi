@@ -399,6 +399,7 @@ func TestAnOutsideFileIsNeverReadWhileTheInTreeNameIsChurned(t *testing.T) {
 	if leaks != 0 {
 		t.Fatalf("%d of %d reads returned the outside file while its in-tree name was unlinked and relinked", leaks, reads)
 	}
+	t.Logf("0 of %d reads returned the outside file", reads)
 }
 
 // A name replaced by an unrelated regular file after the handle was opened and

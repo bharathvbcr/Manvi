@@ -248,6 +248,13 @@ var (
 	afterRead       = func() {}
 )
 
+// lookupName is confirmNamed's look at the name: root's lstat of it, not
+// following a final link. A variable so a test can stand in for a lookup that
+// found the name before an unlink and read the file's attributes after it.
+var lookupName = func(root *os.Root, name string) (fs.FileInfo, error) {
+	return root.Lstat(filepath.FromSlash(name))
+}
+
 // ErrUnstable marks a name that kept being replaced while it was being opened,
 // so no handle that was the name's current file could be taken. It is neither a
 // refusal of what the entry is nor an absence: a caller may try again.
@@ -429,7 +436,19 @@ var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name
 // both:
 //
 //   - on unix, the lookup's own stat, which gives the name's identity and its link
-//     count in one call;
+//     count, bracketed by two stats of the handle. One lstat is a lookup of the
+//     name and then a read of the attributes of the file it found, and those are
+//     two moments: an unlink of the in-tree name that lands between them gives a
+//     lookup that found the name and a count, read after the unlink, of one
+//     (macOS did this in CI, on Manvi#33). Every link and unlink of any of the
+//     file's names sets its change time, so the handle's change time before the
+//     lookup, the lookup's and the handle's after the count must all be equal
+//     (unchangedAcross): then no link count moved between the moment before the
+//     name was found and the moment after its count was read, and the lookup's
+//     identity and count are one observation. A change in between, an attack or
+//     an ordinary write, sends the read round again. Where the file system's
+//     change-time clock is coarser than the race, Linux closes it through
+//     handleStillNamed as well;
 //   - on Windows, the file's own list of its names, read from the handle in one
 //     query: at that instant it has one name, and that name's parent is the
 //     in-tree directory the name was looked up in, so it has no name outside the
@@ -439,12 +458,19 @@ var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name
 //
 // What neither closes, and is accepted: the owner of the outside name can remove
 // it, after which the file's only name is in the tree and it is read as an
-// in-tree file. That needs the outside name's owner, not the repository.
+// in-tree file. That needs the outside name's owner, not the repository. On unix
+// other than Linux, a lookup answered from a name cache entry that the kernel
+// has not yet purged after an unlink that has already set the change time would
+// pass the bracket; whether XNU can answer one is not known.
 //
 // A count above one is a refusal; any error is the caller's to return, with the
 // verdict nameUnknown.
 func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nameVerdict, error) {
-	named, err := root.Lstat(filepath.FromSlash(name))
+	before, err := f.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("treefile: inspecting %q before looking at its name again: %w", name, err)
+	}
+	named, err := lookupName(root, name)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nameGone, nil
@@ -480,6 +506,13 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 		return 0, fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, err)
 	}
 	if !still {
+		return nameReplaced, nil
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("treefile: inspecting %q after counting its links: %w", name, err)
+	}
+	if !unchangedAcross(before, named, after) {
 		return nameReplaced, nil
 	}
 	return nameIsHandle, nil
