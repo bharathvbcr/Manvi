@@ -38,7 +38,7 @@ sha2 = "0.10.9"
 libc = "0.2"
 # dc-verify's AST-aware stub and test-rigor detection (src/stub_ast.rs).
 tree-sitter = "0.25"
-tree-sitter-rust = "0.23"
+tree-sitter-rust = "0.24"
 tree-sitter-go = "0.23"
 tree-sitter-python = "0.23"
 tree-sitter-typescript = "0.23"
