@@ -381,3 +381,45 @@ func TestAPublishForASingleLinkReadOnARefusedFileSystemLeavesNothing(t *testing.
 		t.Fatalf("a write whose file system could not be asked landed: %v", err)
 	}
 }
+
+// A probe asks the directory itself, or the nearest one that exists when it
+// does not, and creates nothing; it answers supported, refused or could not be
+// determined with the read's own decision.
+func TestAProbeAsksTheNearestExistingDirectoryAndCreatesNothing(t *testing.T) {
+	base := t.TempDir()
+	missing := filepath.Join(base, "state", "artifacts")
+	probe, err := ProbeSingleLinkFileSystem(missing)
+	if err != nil || probe.Probed != base || !singleLinkFileSystemAllowed(runtime.GOOS, probe.FileSystem) {
+		t.Fatalf("probe of a missing store = %+v, %v; want %s on an allowed file system", probe, err, base)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "state")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the probe created something: %v", err)
+	}
+	if probe, err := ProbeSingleLinkFileSystem(base); err != nil || probe.Probed != base {
+		t.Fatalf("probe of an existing directory = %+v, %v", probe, err)
+	}
+
+	saved := fileSystemOf
+	t.Cleanup(func() { fileSystemOf = saved })
+	fileSystemOf = func(*os.File) (string, error) { return "nfs", nil }
+	probe, err = ProbeSingleLinkFileSystem(missing)
+	var typed *UnsupportedFileSystemError
+	if !errors.As(err, &typed) || typed.FileSystem != "nfs" || probe.FileSystem != "nfs" || probe.Probed != base {
+		t.Fatalf("probe on nfs = %+v, %v; want the typed refusal", probe, err)
+	}
+	fileSystemOf = func(*os.File) (string, error) { return "", syscall.EIO }
+	probe, err = ProbeSingleLinkFileSystem(missing)
+	if !errors.Is(err, ErrFileSystemUnknown) || !errors.Is(err, syscall.EIO) || errors.As(err, &typed) {
+		t.Fatalf("probe that could not ask = %+v, %v; want could-not-determine", probe, err)
+	}
+	fileSystemOf = saved
+
+	// A file where a directory of the path should be cannot be probed through.
+	blocker := filepath.Join(base, "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProbeSingleLinkFileSystem(filepath.Join(blocker, "artifacts")); !errors.Is(err, ErrFileSystemUnknown) || errors.As(err, &typed) {
+		t.Fatalf("probe through a file = %v; want could-not-determine", err)
+	}
+}

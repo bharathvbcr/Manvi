@@ -341,3 +341,53 @@ func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
 	}
 	return err
 }
+
+// errLinkListUnproven is a volume on which a single-link read would ask for the
+// file's names with the 128-bit class only (linkPolicyFor: a volume that is not
+// a local NTFS or FAT-family drive). Whether it answers is known only when a
+// file is read, so a probe of a directory cannot say it is supported.
+var errLinkListUnproven = errors.New("whether this volume lists a file's names is known only when a file on it is read")
+
+// probeDirectory asks the volume that holds the directory root what a
+// single-link read there would do, from what a read asks first: the file
+// system's own report and whether the drive is local (policyFor). A local
+// FAT-family drive (no hard links) or a local NTFS drive is supported; a
+// volume whose locality could not be told, or one that would be asked for the
+// 128-bit list alone, cannot be determined without a file to read.
+func probeDirectory(root *os.Root) (string, error) {
+	d, err := root.Open(".")
+	if err != nil {
+		return "", fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, root.Name(), err)
+	}
+	defer func() { _ = d.Close() }()
+	raw, err := d.SyscallConn()
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
+	}
+	var (
+		facts    volumeFacts
+		local    bool
+		localErr error
+		queries  error
+	)
+	if err := raw.Control(func(fd uintptr) {
+		h := windows.Handle(fd)
+		if facts, _, queries = fileVolume(h); queries != nil {
+			return
+		}
+		local, localErr = localDrive(h)
+	}); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
+	}
+	if queries != nil {
+		return "", fmt.Errorf("%w: %w", ErrFileSystemUnknown, queries)
+	}
+	policy, err := policyFor(facts, local, localErr)
+	switch {
+	case err != nil:
+		return facts.fileSystem, err
+	case policy == policyNoHardLinks || policy == policyFullIDThen64:
+		return facts.fileSystem, nil
+	}
+	return facts.fileSystem, fmt.Errorf("a %s volume that is not a local NTFS or FAT drive: %w", facts.fileSystem, errLinkListUnproven)
+}

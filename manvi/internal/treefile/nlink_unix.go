@@ -39,21 +39,39 @@ func countNameLinks(root *os.Root, f *os.File, named fs.FileInfo, name string) (
 // singleLinkFileSystem asks which file system holds f, whose name below root is
 // name, and answers an *UnsupportedFileSystemError where a single-link read
 // cannot be confirmed on it (singleLinkFileSystemAllowed). It is the one
-// decision both a read (countNameLinks) and a publish of a file that will be
-// read that way (PublishOptions.SingleLink) take.
+// decision a read (countNameLinks), a publish of a file that will be read that
+// way (PublishOptions.SingleLink) and a probe of a directory
+// (ProbeSingleLinkFileSystem) all take.
 func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
+	_, err := singleLinkFileSystemNamed(root, f, name)
+	return err
+}
+
+// singleLinkFileSystemNamed is singleLinkFileSystem that also names the file
+// system it asked about, empty where it could not be asked.
+func singleLinkFileSystemNamed(root *os.Root, f *os.File, name string) (string, error) {
 	fileSystem, err := fileSystemOf(f)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
+		return "", fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
 	}
 	if !singleLinkFileSystemAllowed(runtime.GOOS, fileSystem) {
-		return &UnsupportedFileSystemError{
+		return fileSystem, &UnsupportedFileSystemError{
 			Path:       filepath.Join(root.Name(), filepath.FromSlash(name)),
 			FileSystem: fileSystem,
 			Platform:   runtime.GOOS,
 		}
 	}
-	return nil
+	return fileSystem, nil
+}
+
+// probeDirectory asks the decision above of the directory root itself.
+func probeDirectory(root *os.Root) (string, error) {
+	d, err := root.Open(".")
+	if err != nil {
+		return "", fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, root.Name(), err)
+	}
+	defer func() { _ = d.Close() }()
+	return singleLinkFileSystemNamed(root, d, ".")
 }
 
 // errNoChangeTime is a stat that carries no change time, so the name's lookup
