@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -45,6 +46,17 @@ type PublishOptions struct {
 	// needs Replace to be false: a replace keeps the spelling that is already
 	// there.
 	AliasLock string
+	// SingleLink is a file that will be read with ReadOptions.SingleLink. Before
+	// its name lands, the staged file's file system is asked whether such a read
+	// can be confirmed there, the same decision a read takes; where it cannot,
+	// the stage is removed, nothing is published, and the error is an
+	// *UnsupportedFileSystemError with OnWrite set. A store must not take a write
+	// it will refuse to read back. What the refused publish leaves is what it
+	// made before the question could be asked: with AliasLock, the directory's
+	// lock file (never removed, as no lock file is: another writer may hold it).
+	// Where the file system cannot be asked, or its answer is not one name in
+	// dir, nothing is published either, and the error says it could not tell.
+	SingleLink bool
 }
 
 // stageName is the temporary sibling a publish builds: ".<name>.<16 hex>.tmp".
@@ -136,6 +148,20 @@ func Publish(dir *os.Root, name string, data []byte, o PublishOptions) (result e
 		}
 	}()
 
+	if o.SingleLink {
+		if err := singleLinkFileSystem(dir, f, stage); err != nil {
+			var unsupported *UnsupportedFileSystemError
+			if errors.As(err, &unsupported) {
+				published := *unsupported
+				published.Path = filepath.Join(dir.Name(), name)
+				published.OnWrite = true
+				err = &published
+			} else {
+				err = fmt.Errorf("treefile: could not tell whether %s could be read back as a single-link file: %w", name, err)
+			}
+			return errors.Join(err, f.Close())
+		}
+	}
 	if o.ExactPerm {
 		if err := f.Chmod(o.Perm); err != nil {
 			return errors.Join(fmt.Errorf("treefile: setting the mode of %s: %w", name, err), f.Close())

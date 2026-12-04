@@ -262,6 +262,12 @@ func (s *Store) contentPath(cleanName string) string {
 // An error that matches ErrPublishedUnsynced is not a failure: the artifact is
 // written and readable, and the returned *Artifact is non-nil beside it. See
 // that sentinel.
+//
+// On a file system where the store could not read the artifact back
+// single-link, Create is refused with an *UnsupportedFileSystemError (OnWrite)
+// before anything is published: no entry and no content or record. Empty
+// directories this write created on the way, and their directory-lock files,
+// may remain; they are not entries, and List does not show them.
 func (s *Store) Create(name, content string, meta Metadata) (*Artifact, error) {
 	clean, err := s.sanitizeName(name)
 	if err != nil {
@@ -473,6 +479,9 @@ func (s *Store) update(name, content string, meta *Metadata, expected int) (*Art
 	if nameErr != nil {
 		return nil, notFound
 	}
+	if errors.Is(err, ErrUnsupportedFileSystem) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, fmt.Errorf("artifacts: the metadata of %q is unreadable, so its revision history cannot be continued: %w", clean, err)
 	}
@@ -611,10 +620,13 @@ func checkSize(clean, content string) error {
 	return nil
 }
 
-// EntryError names one store entry List could not return and why.
+// EntryError names one store entry List could not return and why: Reason is the
+// text, Err the error itself, so a caller can match it (errors.Is with
+// ErrUnsupportedFileSystem, ErrRefused-style refusals) rather than parse it.
 type EntryError struct {
 	Name   string
 	Reason string
+	Err    error
 }
 
 // PartialListError is what List returns beside the artifacts it could read when
@@ -630,6 +642,22 @@ func (e *PartialListError) Error() string {
 		parts[i] = s.Name + ": " + s.Reason
 	}
 	return fmt.Sprintf("artifacts: %d entries could not be listed: %s", len(e.Skipped), strings.Join(parts, "; "))
+}
+
+// Unwrap gives each skipped entry's error, so errors.Is and errors.As see why
+// entries were left out. A mixed result therefore matches every reason any entry
+// had (ErrUnsupportedFileSystem, fs.ErrNotExist from a dangling link, and so
+// on): a caller should errors.As to *PartialListError first, and only then ask
+// errors.Is of the whole error or of each EntryError.Err, or a partial list
+// reads as a store-level failure.
+func (e *PartialListError) Unwrap() []error {
+	errs := make([]error, 0, len(e.Skipped))
+	for _, s := range e.Skipped {
+		if s.Err != nil {
+			errs = append(errs, s.Err)
+		}
+	}
+	return errs
 }
 
 // readArtifact reads an artifact's content and sidecar through root. A missing
@@ -653,6 +681,8 @@ func readArtifact(root *os.Root, clean, fullPath string, withContent bool) (*Art
 		if err := json.Unmarshal(metaBytes, art); err != nil {
 			return nil, fmt.Errorf("artifacts: the metadata of %q is corrupt: %w", clean, err)
 		}
+	case errors.Is(err, ErrUnsupportedFileSystem):
+		return nil, err
 	case !errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("artifacts: the metadata of %q is unreadable: %w", clean, err)
 	}
@@ -677,18 +707,65 @@ func readContained(root *os.Root, rel string, limit int64, load bool) ([]byte, e
 		err  error
 	)
 	if load {
-		data, err = treefile.ReadFile(root, rel, opts)
+		data, err = readTree(root, rel, opts)
 	} else {
-		err = treefile.Check(root, rel, opts)
+		err = checkTree(root, rel, opts)
 	}
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
-			return nil, err
-		}
+	switch {
+	case err == nil:
+		return data, nil
+	case errors.Is(err, treefile.ErrUnsupportedFileSystem):
+		// Not a refusal of this file: its single link cannot be confirmed on the
+		// store's file system, and the error says so, where, and what to do.
+		return nil, fmt.Errorf("artifacts: %w", err)
+	case errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused):
+		return nil, err
+	case errors.Is(err, treefile.ErrRefused):
+		// Something was found wrong with the entry: a link, a second hard link,
+		// not a regular file, over the limit.
 		return nil, fmt.Errorf("artifacts: refusing to read %q: %w", rel, err)
+	case couldNotVerify(err):
+		// Nothing was found wrong with it, and nothing was confirmed either.
+		return nil, fmt.Errorf("artifacts: could not verify that %q is a single-link file (%w)", rel, err)
 	}
-	return data, nil
+	// An ordinary failure to read it (permissions, I/O), not about its links.
+	return nil, fmt.Errorf("artifacts: could not read %q: %w", rel, err)
 }
+
+// couldNotVerify reports whether err is a single-link check that could not be
+// made, as opposed to one that found the entry wrong (ErrRefused), one that
+// knows the file system cannot make it (ErrUnsupportedFileSystem, worded on
+// its own) or an ordinary failure to read: the platform cannot tie a count to
+// the lookup or has no change time (errors.ErrUnsupported), the name kept
+// changing (ErrUnstable), a Windows volume's locality could not be told, or
+// which file system holds the file could not be asked.
+func couldNotVerify(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, treefile.ErrUnstable) ||
+		errors.Is(err, treefile.ErrVolumeLocalityUnknown) || errors.Is(err, treefile.ErrFileSystemUnknown)
+}
+
+// readTree, checkTree and publishTree are treefile's ReadFile, Check and
+// Publish, variables so a test can stand in for a file system on which a
+// single-link read is unsupported, which no test host provides on demand.
+var (
+	readTree    = treefile.ReadFile
+	checkTree   = treefile.Check
+	publishTree = treefile.Publish
+)
+
+// ErrUnsupportedFileSystem marks a read or a write the store did not make
+// because its file system cannot confirm that an entry's one link is its name
+// in the store (treefile.ErrUnsupportedFileSystem). A refused write
+// (UnsupportedFileSystemError.OnWrite) publishes neither the entry nor its
+// record; directories the write made on the way, and their lock files, can
+// remain, empty of entries. It is not ErrRefused-style damage: the
+// entry was not found wrong, the store is on a file system where it cannot be
+// checked. It matches errors.ErrUnsupported; errors.As with
+// *UnsupportedFileSystemError gives the file system and the path.
+var ErrUnsupportedFileSystem = treefile.ErrUnsupportedFileSystem
+
+// UnsupportedFileSystemError is the typed form of ErrUnsupportedFileSystem.
+type UnsupportedFileSystemError = treefile.UnsupportedFileSystemError
 
 // List returns the artifacts in the store, sorted by name, with their metadata
 // but not their content (Content is empty: the one production caller discards
@@ -700,7 +777,10 @@ func readContained(root *os.Root, rel string, limit int64, load bool) ([]byte, e
 // oversized or unreadable file) does not hide the others: the artifacts that
 // could be read are returned together with a *PartialListError naming each
 // skipped entry and why. A failure on the store directory itself returns no
-// artifacts and a plain error.
+// artifacts and a plain error, and so does a store none of whose entries can be
+// read because its file system cannot confirm a single-link read: that error
+// matches ErrUnsupportedFileSystem (and errors.As gives the
+// *UnsupportedFileSystemError), never a *PartialListError.
 func (s *Store) List() ([]*Artifact, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -726,7 +806,7 @@ func (s *Store) List() ([]*Artifact, error) {
 			if name == "." {
 				return fmt.Errorf("artifacts: walking %s: %w", s.dir, err)
 			}
-			skipped = append(skipped, EntryError{Name: name, Reason: err.Error()})
+			skipped = append(skipped, EntryError{Name: name, Reason: err.Error(), Err: err})
 			return nil
 		}
 		if d.IsDir() || isSidecarName(d.Name()) || isStoreTemp(d.Name()) {
@@ -738,7 +818,7 @@ func (s *Store) List() ([]*Artifact, error) {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil // removed while the walk was running
 			}
-			skipped = append(skipped, EntryError{Name: name, Reason: err.Error()})
+			skipped = append(skipped, EntryError{Name: name, Reason: err.Error(), Err: err})
 			return nil
 		}
 		arts = append(arts, art)
@@ -753,9 +833,26 @@ func (s *Store) List() ([]*Artifact, error) {
 	})
 	if len(skipped) > 0 {
 		sort.Slice(skipped, func(i, j int) bool { return skipped[i].Name < skipped[j].Name })
+		if len(arts) == 0 && allUnsupportedFileSystem(skipped) {
+			// Not a store of damaged entries: none of them can be checked on this
+			// file system, which is one fact about the store, said once.
+			return nil, fmt.Errorf("artifacts: the store at %s was not listed: none of its %d entries can be confirmed single-link on its file system: %w",
+				s.dir, len(skipped), skipped[0].Err)
+		}
 		return arts, &PartialListError{Skipped: skipped}
 	}
 	return arts, nil
+}
+
+// allUnsupportedFileSystem reports whether every skipped entry was left out
+// because the store's file system cannot confirm a single-link read.
+func allUnsupportedFileSystem(skipped []EntryError) bool {
+	for _, s := range skipped {
+		if !errors.Is(s.Err, ErrUnsupportedFileSystem) {
+			return false
+		}
+	}
+	return true
 }
 
 // --- containment ---
@@ -932,9 +1029,13 @@ func (s *Store) writeContained(full string, data []byte, perm os.FileMode, exclu
 		}
 	}
 	opts := treefile.PublishOptions{
-		Perm:     perm,
-		Replace:  !exclusive,
-		SyncFile: syncFile,
+		Perm:    perm,
+		Replace: !exclusive,
+		// Every entry is read back single-link (readContained), so a store on a
+		// file system where that read cannot be confirmed refuses the write
+		// before anything lands, rather than take one it will never return.
+		SingleLink: true,
+		SyncFile:   syncFile,
 		SyncDir: func(d *os.Root) error {
 			if s.dirSync != nil {
 				return s.dirSync(filepath.Dir(full))
@@ -949,7 +1050,7 @@ func (s *Store) writeContained(full string, data []byte, perm os.FileMode, exclu
 		// does not fold case as well as on one that does.
 		opts.AliasLock = dirLockName
 	}
-	err = treefile.Publish(dir, base, data, opts)
+	err = publishTree(dir, base, data, opts)
 	switch {
 	case err == nil:
 		return nil
