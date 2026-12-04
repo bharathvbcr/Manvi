@@ -28,10 +28,22 @@ type advFaultStore struct {
 	managedStore
 	failFinish atomic.Int32
 	finishes   atomic.Int32
+
+	// parkAfter, when positive, counts runs.finish calls down and parks the one
+	// that reaches zero (before it is counted or answered) until release is
+	// closed; parked is closed when it is waiting. It holds a revision at a
+	// chosen attempt, so a test can act while it is in flight.
+	parkAfter atomic.Int32
+	parked    chan struct{}
+	release   chan struct{}
 }
 
 func (s *advFaultStore) Workbench(ctx context.Context, method string, input json.RawMessage) (json.RawMessage, error) {
 	if method == "runs.finish" {
+		if s.parkAfter.Load() > 0 && s.parkAfter.Add(-1) == 0 {
+			close(s.parked)
+			<-s.release
+		}
 		s.finishes.Add(1)
 		if s.failFinish.Add(-1) >= 0 {
 			return nil, errors.New("injected: the store refused runs.finish")

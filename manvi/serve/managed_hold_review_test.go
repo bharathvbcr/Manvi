@@ -34,6 +34,20 @@ func heldRun(t *testing.T, files map[string]string, configure ...func(*managedTe
 	return root, session, m
 }
 
+// heldCheckout is the hold a run's unconfirmed exit took.
+func heldCheckout(t *testing.T, m *managedLifecycle) *blockedCheckout {
+	t.Helper()
+	m.runner.mu.Lock()
+	defer m.runner.mu.Unlock()
+	for _, b := range m.runner.blocked {
+		if b.session != nil {
+			return b
+		}
+	}
+	t.Fatal("no hold was taken")
+	return nil
+}
+
 func noHolds(m *managedLifecycle) func() bool {
 	return func() bool {
 		m.runner.mu.Lock()
@@ -358,17 +372,7 @@ func TestRevisingAHeldRunIsIdempotentAndNeverRewritesAFinalisedRun(t *testing.T)
 		s.groupLive = true
 		s.liveGroupErr = errors.New("managed provider process group 123 still has a live member after SIGKILL")
 	})
-	m.runner.mu.Lock()
-	var held *blockedCheckout
-	for _, b := range m.runner.blocked {
-		if b.session != nil {
-			held = b
-		}
-	}
-	m.runner.mu.Unlock()
-	if held == nil {
-		t.Fatal("no hold was taken")
-	}
+	held := heldCheckout(t, m)
 	session.confirmed.Store(true)
 	waitFor(t, "the checkout to be released", func() bool { return m.runner.HarnessBusy(root) == nil })
 	waitFor(t, "the stored run to be revised", func() bool { run, _ := storedRun(t, m); return run.State == "exited" })
@@ -515,26 +519,38 @@ func TestAHoldInASubdirectoryRefusesTheRootButNotASibling(t *testing.T) {
 	}
 }
 
+// A hold's reaper gives up after maxReapAttempts asks, reapInterval apart, and
+// once it has the exit being confirmed releases nothing until an attempt on the
+// checkout restarts it. The fixture's reapInterval is 5ms, so the shipped 60
+// attempts are 300ms of wall clock, and the store is a real process whose calls
+// took 3s to 6s on a loaded Windows runner (run 47232529227: "timed out waiting
+// for the checkout to be released"). A run that has not chosen its own budget
+// must keep being asked however slow the store is between the hold and the
+// confirmation.
+func TestAReaperStillAsksAfterASlowStoreCallBetweenTheHoldAndTheConfirmation(t *testing.T) {
+	root, session, m := heldRun(t, map[string]string{"CLAUDE.md": "project rules\n"})
+	time.Sleep(2 * reapInterval * time.Duration(productionReapAttempts))
+	session.confirmed.Store(true)
+	waitFor(t, "the checkout to be released", func() bool { return m.runner.HarnessBusy(root) == nil })
+}
+
 // A revision the store keeps refusing is retried a bounded number of times and
 // then logged for the operator, not dropped into a job error nothing reads.
 func TestARevisionTheStoreKeepsRefusingIsLoggedAfterBoundedRetries(t *testing.T) {
 	prevBackoff := reviseBackoff
 	reviseBackoff = time.Millisecond
 	t.Cleanup(func() { reviseBackoff = prevBackoff })
-	var logged strings.Builder
-	var mu sync.Mutex
-	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return logged.Write(p) }))
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	logged := captureLog(t)
 	root, session, m, fault := advPlainRun(t, 0, liveGroup)
+	job := heldCheckout(t, m).job
 	fault.failFinish.Store(1 << 20)
 	before := fault.finishes.Load()
 	session.confirmed.Store(true)
 	waitFor(t, "the checkout to be released", func() bool { return m.runner.HarnessBusy(root) == nil })
-	waitFor(t, "the revision to be logged", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return strings.Contains(logged.String(), "revising run run")
-	})
+	waitFor(t, "the revision to be refused", func() bool { return revisionRefused(job) })
+	if !strings.Contains(logged(), "revising run run") {
+		t.Fatalf("the revision was refused but not logged for the operator:\n%s", logged())
+	}
 	if got := fault.finishes.Load() - before; int(got) != reviseAttempts {
 		t.Fatalf("the revision was attempted %d times, want %d", got, reviseAttempts)
 	}
@@ -543,7 +559,76 @@ func TestARevisionTheStoreKeepsRefusingIsLoggedAfterBoundedRetries(t *testing.T)
 	}
 }
 
+// captureLog redirects the process-wide logger into a buffer for the test and
+// returns what it holds. The logger is shared by every goroutine in the process,
+// so a line in it says that something logged, not who.
+func captureLog(t *testing.T) func() string {
+	t.Helper()
+	var logged strings.Builder
+	var mu sync.Mutex
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return logged.Write(p) }))
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return func() string { mu.Lock(); defer mu.Unlock(); return logged.String() }
+}
+
+// revisionRefused says whether the revision of this job's run has ended refused:
+// reviseHeldRun writes its log line and records the error on the job under one
+// hold of the job's lock, so the error is seen only after the line is written.
+// It asks the job and not the log: a revision from a test that has already
+// ended, still retrying against its torn-down store, logs the same words.
+func revisionRefused(job *managedJob) bool {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	return job.err != nil && strings.Contains(job.err.Error(), "revising run run")
+}
+
 type writerFunc func([]byte) (int, error)
+
+// The revision of a held run that has not finished must not be mistaken for the
+// run's end because something else logged the same words. Another test's
+// revision, still retrying when that test ended and its store was torn down,
+// logs "revising run run ..." into whatever the process logger then is
+// (run 45862166263: "the revision was attempted 2 times, want 3"). The run's
+// own revision is parked at its third attempt here while that line arrives.
+func TestAnotherRevisionsLogLineDoesNotStandInForThisRunsRevision(t *testing.T) {
+	prevBackoff := reviseBackoff
+	reviseBackoff = time.Millisecond
+	t.Cleanup(func() { reviseBackoff = prevBackoff })
+	logged := captureLog(t)
+	root, session, m, fault := advPlainRun(t, 0, liveGroup)
+	job := heldCheckout(t, m).job
+	fault.failFinish.Store(1 << 20)
+	before := fault.finishes.Load()
+	fault.parked, fault.release = make(chan struct{}), make(chan struct{})
+	fault.parkAfter.Store(int32(reviseAttempts))
+	var releaseOnce sync.Once
+	releaseRevision := func() { releaseOnce.Do(func() { close(fault.release) }) }
+	t.Cleanup(releaseRevision)
+	session.confirmed.Store(true)
+	waitFor(t, "the checkout to be released", func() bool { return m.runner.HarnessBusy(root) == nil })
+	waitFor(t, "the revision to reach its last attempt", func() bool {
+		select {
+		case <-fault.parked:
+			return true
+		default:
+			return false
+		}
+	})
+	log.Printf("revising run run after its agent was confirmed gone, after %d attempts: store: starting dcstore: context canceled", reviseAttempts)
+	if !strings.Contains(logged(), "revising run run") {
+		t.Fatal("the other revision's line never reached the log, so the test would prove nothing")
+	}
+	for end := time.Now().Add(200 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if revisionRefused(job) {
+			t.Fatalf("the revision was taken as over after %d of %d attempts, on a log line that is not its own", fault.finishes.Load()-before, reviseAttempts)
+		}
+	}
+	releaseRevision()
+	waitFor(t, "the revision to be refused", func() bool { return revisionRefused(job) })
+	if got := fault.finishes.Load() - before; int(got) != reviseAttempts {
+		t.Fatalf("the revision was attempted %d times, want %d", got, reviseAttempts)
+	}
+}
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
