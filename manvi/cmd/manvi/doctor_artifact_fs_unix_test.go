@@ -14,7 +14,7 @@ import (
 func TestDoctorReportsAStoreOnARealRefusedFileSystem(t *testing.T) {
 	dir := t.TempDir()
 	treefile.StubFileSystemForTest(t, "nfs")
-	text := reportFor(dir)
+	text := reportFor(t, dir, ".")
 	if !strings.Contains(text, "artifact fs     REFUSED: ") || !strings.Contains(text, "nfs") || strings.Contains(text, "supported:") {
 		t.Fatalf("doctor on a refused file system:\n%s", text)
 	}

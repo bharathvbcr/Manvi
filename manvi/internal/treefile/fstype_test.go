@@ -112,6 +112,15 @@ func TestARefusedFileSystemIsUnsupportedAndNamed(t *testing.T) {
 	if m := remote.Error(); !strings.Contains(m, "not a local drive") || strings.Contains(m, "on a NTFS file system") {
 		t.Fatalf("%v: want the volume called not local, not an NTFS file system", m)
 	}
+	// No refusal renders an empty file-system name, whatever was left unset.
+	for _, notLocal := range []bool{false, true} {
+		for _, platform := range []string{"windows", "linux", "freebsd"} {
+			m := (&UnsupportedFileSystemError{Path: "p", Platform: platform, NotLocal: notLocal}).Error()
+			if strings.Contains(m, "reports  ") || strings.Contains(m, "reports (") || strings.Contains(m, "a  file") || strings.Contains(m, "on a  ") {
+				t.Fatalf("NotLocal=%v on %s: %q renders an empty file-system name", notLocal, platform, m)
+			}
+		}
+	}
 	// A refused write says it was not written, a refused read that it was not read.
 	if w := (&UnsupportedFileSystemError{Path: "/s/p", FileSystem: "nfs", Platform: "linux", OnWrite: true}).Error(); !strings.Contains(w, "was not written") || strings.Contains(w, "was not read.") {
 		t.Fatalf("%v: want it worded as a write", w)

@@ -388,82 +388,159 @@ func TestAPublishForASingleLinkReadOnARefusedFileSystemLeavesNothing(t *testing.
 // determined with the read's own decision.
 func TestAProbeAsksTheNearestExistingDirectoryAndCreatesNothing(t *testing.T) {
 	base := t.TempDir()
-	missing := filepath.Join(base, "state", "artifacts")
-	probe, err := ProbeSingleLinkFileSystem(missing)
-	if err != nil || probe.Probed != base || !singleLinkFileSystemAllowed(runtime.GOOS, probe.FileSystem) {
-		t.Fatalf("probe of a missing store = %+v, %v; want %s on an allowed file system", probe, err, base)
+	rel := filepath.Join("state", "artifacts")
+	probe, err := ProbeSingleLinkFileSystemUnder(base, rel)
+	if err != nil || probe.Probed != base || !probe.Ancestor || probe.Dir != filepath.Join(base, rel) ||
+		!singleLinkFileSystemAllowed(runtime.GOOS, probe.FileSystem) {
+		t.Fatalf("probe of a missing store = %+v, %v; want %s, as an ancestor, on an allowed file system", probe, err, base)
 	}
 	if _, err := os.Lstat(filepath.Join(base, "state")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the probe created something: %v", err)
 	}
-	if probe, err := ProbeSingleLinkFileSystem(base); err != nil || probe.Probed != base {
-		t.Fatalf("probe of an existing directory = %+v, %v", probe, err)
+	if probe, err := ProbeSingleLinkFileSystemUnder(base, "."); err != nil || probe.Probed != base || probe.Ancestor {
+		t.Fatalf("probe of an existing directory = %+v, %v; want it, not an ancestor", probe, err)
+	}
+	// An anchor that does not exist yet is answered for its nearest ancestor.
+	if probe, err := ProbeSingleLinkFileSystemUnder(filepath.Join(base, "fresh"), "artifacts"); err != nil || probe.Probed != base || !probe.Ancestor {
+		t.Fatalf("probe under a missing anchor = %+v, %v; want %s as an ancestor", probe, err, base)
 	}
 
-	saved := fileSystemOf
-	t.Cleanup(func() { fileSystemOf = saved })
-	fileSystemOf = func(*os.File) (string, error) { return "nfs", nil }
-	probe, err = ProbeSingleLinkFileSystem(missing)
+	StubFileSystemForTest(t, "nfs")
+	probe, err = ProbeSingleLinkFileSystemUnder(base, rel)
 	var typed *UnsupportedFileSystemError
-	if !errors.As(err, &typed) || typed.FileSystem != "nfs" || probe.FileSystem != "nfs" || probe.Probed != base {
-		t.Fatalf("probe on nfs = %+v, %v; want the typed refusal", probe, err)
+	if !errors.As(err, &typed) || typed.FileSystem != "nfs" || probe.FileSystem != "nfs" || probe.Probed != base || !probe.Ancestor {
+		t.Fatalf("probe on nfs = %+v, %v; want the typed refusal, for the ancestor", probe, err)
 	}
+	saved := fileSystemOf
 	fileSystemOf = func(*os.File) (string, error) { return "", syscall.EIO }
-	probe, err = ProbeSingleLinkFileSystem(missing)
-	if !errors.Is(err, ErrFileSystemUnknown) || !errors.Is(err, syscall.EIO) || errors.As(err, &typed) {
-		t.Fatalf("probe that could not ask = %+v, %v; want could-not-determine", probe, err)
-	}
+	probe, err = ProbeSingleLinkFileSystemUnder(base, rel)
 	fileSystemOf = saved
+	if !errors.Is(err, ErrFileSystemUnknown) || !errors.Is(err, syscall.EIO) || errors.As(err, &typed) || probe.Ancestor {
+		t.Fatalf("probe that could not ask = %+v, %v; want could-not-determine, not said of an ancestor", probe, err)
+	}
+}
 
-	// A file where a directory of the path should be cannot be probed through.
-	blocker := filepath.Join(base, "file")
-	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+// What blocks the way to the store is never answered for, and never said to be
+// an ancestor that was probed: a file where a directory should be, a directory
+// that cannot be entered, a link below the anchor (which the store would not
+// walk through, wherever it points), and a path that climbs out of the anchor.
+func TestAProbeNeverAnswersThroughWhatTheStoreWouldRefuse(t *testing.T) {
+	base := t.TempDir()
+	var typed *UnsupportedFileSystemError
+	undetermined := func(what string, probe FileSystemProbe, err error) {
+		t.Helper()
+		if err == nil || !errors.Is(err, ErrFileSystemUnknown) || errors.As(err, &typed) || probe.Ancestor {
+			t.Fatalf("%s: %+v, %v; want could-not-determine, not an ancestor's answer", what, probe, err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(base, "file"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ProbeSingleLinkFileSystem(filepath.Join(blocker, "artifacts")); !errors.Is(err, ErrFileSystemUnknown) || errors.As(err, &typed) {
-		t.Fatalf("probe through a file = %v; want could-not-determine", err)
+	probe, err := ProbeSingleLinkFileSystemUnder(base, filepath.Join("file", "artifacts"))
+	undetermined("through a file", probe, err)
+	probe, err = ProbeSingleLinkFileSystemUnder(filepath.Join(base, "file", "anchor"), "artifacts")
+	undetermined("an anchor under a file", probe, err)
+
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.MkdirAll(filepath.Join(elsewhere, "artifacts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(base, "state")); err != nil {
+		t.Fatal(err)
+	}
+	probe, err = ProbeSingleLinkFileSystemUnder(base, filepath.Join("state", "artifacts"))
+	undetermined("through a link", probe, err)
+	if !errors.Is(err, ErrRefused) {
+		t.Fatalf("through a link: %v; want the link refused", err)
+	}
+	if err := os.Symlink(filepath.Join(elsewhere, "artifacts"), filepath.Join(base, "artifacts")); err != nil {
+		t.Fatal(err)
+	}
+	probe, err = ProbeSingleLinkFileSystemUnder(base, "artifacts")
+	undetermined("a store that is a link", probe, err)
+
+	probe, err = ProbeSingleLinkFileSystemUnder(base, filepath.Join("..", "artifacts"))
+	undetermined("climbing out of the anchor", probe, err)
+
+	if os.Geteuid() != 0 {
+		locked := filepath.Join(base, "locked")
+		// Empty, so t.TempDir removes it without its permissions given back.
+		if err := os.Mkdir(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		probe, err = ProbeSingleLinkFileSystemUnder(base, filepath.Join("locked", "artifacts"))
+		undetermined("through a directory that cannot be entered", probe, err)
 	}
 }
 
 // The exported stub cannot fail open: asked to stand in for a file system the
 // decision allows here, it panics instead of making reads pass on it.
 func TestStubFileSystemForTestRefusesAnAllowedFileSystem(t *testing.T) {
-	allowed := ""
-	for _, name := range []string{"apfs", "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "f2fs"} {
-		if singleLinkFileSystemAllowed(runtime.GOOS, name) {
-			allowed = name
-			break
-		}
+	f, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if allowed == "" {
-		// No file system is allowed on this platform, so no name could fail open.
-		for _, name := range []string{"apfs", "ext2/ext3/ext4", "ufs", "zfs", "nfs"} {
-			if singleLinkFileSystemAllowed(runtime.GOOS, name) {
-				t.Fatalf("%s allows %q but the probe list above missed it", runtime.GOOS, name)
-			}
-		}
-		return
+	t.Cleanup(func() { _ = f.Close() })
+	actual, err := handleFileSystem(f)
+	if err != nil {
+		t.Fatal(err)
 	}
-	saved := fileSystemOf
-	func() {
-		defer func() {
-			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "stubs only a refused file system") {
-				t.Fatalf("stubbing the allowed %q: recovered %v; want a panic", allowed, r)
-			}
+	asks := func() string {
+		t.Helper()
+		name, err := fileSystemOf(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
+	allowed := singleLinkFileSystems[runtime.GOOS]
+	for _, name := range allowed {
+		func() {
+			defer func() {
+				if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "stubs only a refused file system") {
+					t.Fatalf("stubbing the allowed %q: recovered %v; want a panic", name, r)
+				}
+			}()
+			StubFileSystemForTest(t, name)
 		}()
-		StubFileSystemForTest(t, allowed)
-	}()
-	if fmt.Sprintf("%p", fileSystemOf) != fmt.Sprintf("%p", saved) {
-		t.Fatal("a refused stub still replaced the file-system question")
+		if got := asks(); got != actual {
+			t.Fatalf("after the refused stub of %q the file system reads as %q; want the actual %q", name, got, actual)
+		}
 	}
-	// A refused name is stubbed, restored by restore and again by the cleanup.
-	restore := StubFileSystemForTest(t, "nfs")
-	if name, _ := fileSystemOf(nil); name != "nfs" {
-		t.Fatalf("stubbed name = %q", name)
+	if len(allowed) == 0 && singleLinkFileSystemAllowed(runtime.GOOS, actual) {
+		t.Fatalf("%s allows %q, which its allow-list does not name", runtime.GOOS, actual)
 	}
-	restore()
-	restore()
-	if fmt.Sprintf("%p", fileSystemOf) != fmt.Sprintf("%p", saved) {
-		t.Fatal("restore did not put the real question back")
+	// A refused name is stubbed, and restored by restore and again by the
+	// cleanup; nested stubs restore last in, first out.
+	outer := StubFileSystemForTest(t, "nfs")
+	inner := StubFileSystemForTest(t, "fuse")
+	if got := asks(); got != "fuse" {
+		t.Fatalf("inner stub reads as %q", got)
+	}
+	inner()
+	if got := asks(); got != "nfs" {
+		t.Fatalf("after the inner restore the file system reads as %q; want the outer stub's nfs", got)
+	}
+	outer()
+	outer()
+	if got := asks(); got != actual {
+		t.Fatalf("restore did not put the actual question back: %q, want %q", got, actual)
+	}
+}
+
+// On unix a stat with no change time, and a confirmation step answered ENOTSUP,
+// say the single link could not be confirmed (ErrCannotConfirmSingleLink).
+func TestUnixCausesThatCannotConfirmASingleLinkSaySo(t *testing.T) {
+	if !errors.Is(errNoChangeTime, ErrCannotConfirmSingleLink) {
+		t.Fatalf("errNoChangeTime = %v; want ErrCannotConfirmSingleLink", errNoChangeTime)
+	}
+	for _, errno := range []syscall.Errno{syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.ENOSYS} {
+		if err := cannotConfirm(errno); !errors.Is(err, ErrCannotConfirmSingleLink) || !errors.Is(err, errno) {
+			t.Fatalf("cannotConfirm(%v) = %v; want ErrCannotConfirmSingleLink, keeping the errno", errno, err)
+		}
+	}
+	if err := cannotConfirm(syscall.EIO); errors.Is(err, ErrCannotConfirmSingleLink) {
+		t.Fatalf("cannotConfirm(EIO) = %v; an I/O error is not a step the platform lacks", err)
 	}
 }

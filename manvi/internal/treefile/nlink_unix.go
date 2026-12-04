@@ -106,8 +106,10 @@ func unchangedAcross(before, named, after fs.FileInfo) (bool, error) {
 // real refused write or read end to end on a host whose file system is
 // allowed. It cannot make a refused file system read as allowed, whoever calls
 // it: it panics outside go test (testing.Testing) and when name is a file
-// system the decision allows on this platform. It is not safe to use from
-// parallel tests.
+// system the decision allows on this platform. Stubs nest: each restores the
+// question it replaced, so nested stubs restore last in, first out, which is
+// also the order t.Cleanup runs them in. It is not safe to use from parallel
+// tests.
 func StubFileSystemForTest(t testing.TB, name string) (restore func()) {
 	t.Helper()
 	if !testing.Testing() {

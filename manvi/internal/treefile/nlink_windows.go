@@ -339,7 +339,7 @@ func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
 	if errors.Is(err, errNotThisName) {
 		return fmt.Errorf("%w: %w", errStageNotNamed, err)
 	}
-	return err
+	return cannotConfirm(err)
 }
 
 // errLinkListUnproven is a volume on which a single-link read would ask for the

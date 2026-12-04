@@ -126,6 +126,15 @@ func newStore(anchor, rel string) (*Store, error) {
 	return &Store{dir: dir, anchor: anchor, rel: rel}, nil
 }
 
+// ProbeFileSystem asks, creating nothing, whether the store's entries can be
+// read and written single-link on the file system that holds its directory,
+// reaching that directory as every read and write does: from the store's anchor,
+// through no link (treefile.ProbeSingleLinkFileSystemUnder). A store not made
+// yet is answered for the directory it would be made in.
+func (s *Store) ProbeFileSystem() (treefile.FileSystemProbe, error) {
+	return treefile.ProbeSingleLinkFileSystemUnder(s.anchor, s.rel)
+}
+
 // syncFile is the durability step of a write, a variable so a test can make it
 // fail. Nothing else assigns it.
 var syncFile = func(f *os.File) error { return f.Sync() }

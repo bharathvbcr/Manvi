@@ -239,7 +239,8 @@ type ReadOptions struct {
 	// matches ErrUnsupportedFileSystem and errors.ErrUnsupported and never
 	// ErrRefused: the three answers are a verified read, a link detected
 	// (ErrRefused) and a link that could not be verified there. A platform with
-	// no way to confirm it at all is answered errors.ErrUnsupported alone.
+	// no way to confirm it at all, or a confirmation step the platform says it
+	// cannot take, is answered ErrCannotConfirmSingleLink.
 	SingleLink bool
 }
 
@@ -448,6 +449,22 @@ var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name
 // asks errors.Is with this sentinel.
 var ErrCannotConfirmSingleLink = fmt.Errorf("a single-link read cannot be confirmed here: %w", errors.ErrUnsupported)
 
+// cannotConfirm marks err, from a step that confirms a name's single link (its
+// count with the lookup, the kernel's entry for the handle, the change-time
+// bracket, and on Windows the volume, ID and name-list queries), as
+// ErrCannotConfirmSingleLink where the platform answered that it does not
+// support the step (an error matching errors.ErrUnsupported: ENOTSUP, ENOSYS,
+// ERROR_NOT_SUPPORTED and the like). Such an answer says the single link could
+// not be confirmed, not that the file could not be read. Any other error, and
+// one already carrying a more precise sentinel, is returned as it is.
+func cannotConfirm(err error) error {
+	if err == nil || !errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, ErrCannotConfirmSingleLink) || errors.Is(err, ErrUnsupportedFileSystem) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrCannotConfirmSingleLink, err)
+}
+
 // confirmNamed reports whether name below root is still the file f (whose Stat is
 // info) and has exactly one link. "One link" and "the in-tree name is this file"
 // are never true at the same instant for a file linked outside the tree, only at
@@ -517,7 +534,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 		// Its own message names the file, the file system and the remedy.
 		return 0, err
 	case err != nil:
-		return 0, fmt.Errorf("treefile: counting the links of %q with its lookup: %w", name, err)
+		return 0, fmt.Errorf("treefile: counting the links of %q with its lookup: %w", name, cannotConfirm(err))
 	case !known:
 		return 0, errNoNameLinkCount
 	case n > 1:
@@ -535,7 +552,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	// not.
 	still, err := handleStillNamed(root, f, name)
 	if err != nil {
-		return 0, fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, err)
+		return 0, fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, cannotConfirm(err))
 	}
 	if !still {
 		return nameReplaced, nil
@@ -546,7 +563,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	}
 	same, err := unchangedAcross(before, named, after)
 	if err != nil {
-		return 0, fmt.Errorf("treefile: confirming %q: %w", name, err)
+		return 0, fmt.Errorf("treefile: confirming %q: %w", name, cannotConfirm(err))
 	}
 	if !same {
 		return nameReplaced, nil

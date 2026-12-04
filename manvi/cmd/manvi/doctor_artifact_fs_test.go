@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 )
 
@@ -18,12 +19,18 @@ func stubArtifactProbe(t *testing.T, probe treefile.FileSystemProbe, err error) 
 	t.Helper()
 	saved := probeArtifactFileSystem
 	t.Cleanup(func() { probeArtifactFileSystem = saved })
-	probeArtifactFileSystem = func(string) (treefile.FileSystemProbe, error) { return probe, err }
+	probeArtifactFileSystem = func(*artifacts.Store) (treefile.FileSystemProbe, error) { return probe, err }
 }
 
-func reportFor(dir string) string {
+// reportFor is doctor's row for a store over rel below anchor.
+func reportFor(t *testing.T, anchor, rel string) string {
+	t.Helper()
+	store, err := artifacts.NewStoreUnder(anchor, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var out bytes.Buffer
-	reportArtifactFileSystem(&out, dir)
+	reportArtifactFileSystem(&out, store)
 	return out.String()
 }
 
@@ -32,7 +39,7 @@ func reportFor(dir string) string {
 // naming it and the directory it asked.
 func TestDoctorReportsASupportedArtifactFileSystem(t *testing.T) {
 	dir := t.TempDir()
-	text := reportFor(dir)
+	text := reportFor(t, dir, ".")
 	if !strings.HasPrefix(text, "  artifact fs     supported: ") || !strings.Contains(text, dir) ||
 		strings.Contains(text, "REFUSED") || strings.Contains(text, "UNDETERMINED") || strings.Contains(text, "does not exist yet") {
 		t.Fatalf("doctor on the test host:\n%s", text)
@@ -43,10 +50,10 @@ func TestDoctorReportsASupportedArtifactFileSystem(t *testing.T) {
 // does, which is said, and nothing is created.
 func TestDoctorProbesTheNearestExistingDirectoryOfAStoreNotMadeYet(t *testing.T) {
 	base := t.TempDir()
-	store := filepath.Join(base, ".devcouncil", "artifacts")
-	text := reportFor(store)
+	rel := filepath.Join(".devcouncil", "artifacts")
+	text := reportFor(t, base, rel)
 	if !strings.Contains(text, "supported: ") || !strings.Contains(text, " at "+base+"\n") ||
-		!strings.Contains(text, store+" does not exist yet; probed its nearest existing directory") {
+		!strings.Contains(text, filepath.Join(base, rel)+" does not exist yet; probed its nearest existing directory") {
 		t.Fatalf("doctor on a store not made yet:\n%s", text)
 	}
 	if _, err := os.Lstat(filepath.Join(base, ".devcouncil")); !errors.Is(err, os.ErrNotExist) {
@@ -54,13 +61,53 @@ func TestDoctorProbesTheNearestExistingDirectoryOfAStoreNotMadeYet(t *testing.T)
 	}
 }
 
+// The nearest-directory line is said only when the probe answered for an
+// ancestor: never for a probe that stopped somewhere without answering, and
+// never from comparing two spellings of one path.
+func TestDoctorSaysANearestDirectoryWasProbedOnlyWhenItWas(t *testing.T) {
+	dir := t.TempDir()
+	stubArtifactProbe(t, treefile.FileSystemProbe{Dir: "relative/artifacts", Probed: dir, FileSystem: "apfs"}, nil)
+	if text := reportFor(t, dir, "."); strings.Contains(text, "does not exist yet") {
+		t.Fatalf("a probe of the store itself, spelled differently, read as an ancestor's:\n%s", text)
+	}
+	stubArtifactProbe(t, treefile.FileSystemProbe{Dir: filepath.Join(dir, "a", "artifacts"), Probed: dir},
+		errors.Join(treefile.ErrFileSystemUnknown, syscall.EACCES))
+	if text := reportFor(t, dir, "."); strings.Contains(text, "does not exist yet") || !strings.Contains(text, "UNDETERMINED") {
+		t.Fatalf("a probe that could not ask was said to have probed an ancestor:\n%s", text)
+	}
+	blocked := filepath.Join(dir, "file")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if text := reportFor(t, dir, filepath.Join("file", "artifacts")); strings.Contains(text, "does not exist yet") || !strings.Contains(text, "UNDETERMINED") {
+		t.Fatalf("a file blocking the store's path read as a store not made yet:\n%s", text)
+	}
+}
+
+// A store reached through a link below its anchor is never reported for the
+// directory the link points at: the store will not write through it.
+func TestDoctorNeverReportsAStoreThroughALinkAsSupported(t *testing.T) {
+	base := t.TempDir()
+	elsewhere := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(elsewhere, "artifacts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(base, ".devcouncil")); err != nil {
+		t.Skipf("cannot make a link here: %v", err)
+	}
+	text := reportFor(t, base, filepath.Join(".devcouncil", "artifacts"))
+	if strings.Contains(text, "supported:") || !strings.Contains(text, "UNDETERMINED") || strings.Contains(text, "does not exist yet") {
+		t.Fatalf("a store through a link:\n%s", text)
+	}
+}
+
 // A refused file system is REFUSED, with treefile's reason (the file system,
 // the path and the remedy), and is never shown as supported.
 func TestDoctorReportsARefusedArtifactFileSystem(t *testing.T) {
 	dir := t.TempDir()
-	stubArtifactProbe(t, treefile.FileSystemProbe{Probed: dir, FileSystem: "nfs"},
+	stubArtifactProbe(t, treefile.FileSystemProbe{Dir: dir, Probed: dir, FileSystem: "nfs"},
 		&treefile.UnsupportedFileSystemError{Path: dir, FileSystem: "nfs", Platform: "linux"})
-	text := reportFor(dir)
+	text := reportFor(t, dir, ".")
 	for _, want := range []string{"artifact fs     REFUSED: ", "nfs", dir, "safety refusal", "Move the artifact store", "will be refused there"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("want %q in:\n%s", want, text)
@@ -75,16 +122,19 @@ func TestDoctorReportsARefusedArtifactFileSystem(t *testing.T) {
 // pass, and never shown as supported or as REFUSED.
 func TestDoctorNeverShowsAnUndeterminedArtifactFileSystemAsSupported(t *testing.T) {
 	dir := t.TempDir()
-	stubArtifactProbe(t, treefile.FileSystemProbe{Probed: dir}, errors.Join(treefile.ErrFileSystemUnknown, syscall.EIO))
-	text := reportFor(dir)
+	stubArtifactProbe(t, treefile.FileSystemProbe{Dir: dir, Probed: dir}, errors.Join(treefile.ErrFileSystemUnknown, syscall.EIO))
+	text := reportFor(t, dir, ".")
 	if !strings.Contains(text, "artifact fs     UNDETERMINED (not a pass): ") || !strings.Contains(text, syscall.EIO.Error()) ||
 		strings.Contains(text, "supported:") || strings.Contains(text, "REFUSED") {
 		t.Fatalf("doctor on an undetermined file system:\n%s", text)
 	}
 }
 
-// The row is in doctor's report, for the store under the state directory, and
-// a refused state directory is not probed through.
+// The row is in doctor's report and answers for the directory the store itself
+// writes to: before the first write, for the directory it would be made in;
+// after, for the store's own directory, found by writing an artifact through
+// newArtifactStore and looking for it there. A store that is a link, and a
+// refused state directory, are not probed through.
 func TestDoctorReportIncludesTheArtifactFileSystem(t *testing.T) {
 	isolatedUserConfig(t)
 	t.Setenv("MANVI_MODEL", "")
@@ -95,26 +145,60 @@ func TestDoctorReportIncludesTheArtifactFileSystem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var asked string
-	stubArtifactProbe(t, treefile.FileSystemProbe{}, nil)
-	probeArtifactFileSystem = func(dir string) (treefile.FileSystemProbe, error) {
-		asked = dir
-		return treefile.FileSystemProbe{Probed: dir, FileSystem: "apfs"}, nil
-	}
-	var out bytes.Buffer
-	if err := doctor(&out, reg); err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(state, "artifacts"); asked != want || !strings.Contains(out.String(), "artifact fs     supported: apfs at "+want) {
-		t.Fatalf("doctor asked about %q; want %q, reported:\n%s", asked, want, out.String())
+	report := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := doctor(&out, reg); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
 	}
 
-	asked = ""
-	out.Reset()
+	text := report()
+	if !strings.Contains(text, "artifact fs     supported: ") || !strings.Contains(text, " at "+state+"\n") ||
+		!strings.Contains(text, " does not exist yet; probed its nearest existing directory") {
+		t.Fatalf("doctor before the store's first write:\n%s", text)
+	}
+
+	store, err := newArtifactStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	art, err := store.Create("probe-target.md", "x", artifacts.Metadata{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := filepath.Dir(art.Path)
+	if _, err := os.Stat(filepath.Join(written, "probe-target.md")); err != nil {
+		t.Fatalf("the artifact is not where the store says: %v", err)
+	}
+	text = report()
+	if !strings.Contains(text, "artifact fs     supported: ") || !strings.Contains(text, " at "+written+"\n") ||
+		strings.Contains(text, "does not exist yet") {
+		t.Fatalf("doctor did not answer for %s, where the store wrote:\n%s", written, text)
+	}
+
+	asked := false
+	stubArtifactProbe(t, treefile.FileSystemProbe{}, nil)
+	probeArtifactFileSystem = func(*artifacts.Store) (treefile.FileSystemProbe, error) {
+		asked = true
+		return treefile.FileSystemProbe{}, nil
+	}
+	if err := os.RemoveAll(written); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), written); err != nil {
+		t.Fatal(err)
+	}
+	if text := report(); asked || !strings.Contains(text, "artifact fs     NOT PROBED: the artifact store was refused") {
+		t.Fatalf("a store that is a link was probed (%v) or not said:\n%s", asked, text)
+	}
+
+	var out bytes.Buffer
 	if err := doctorWithState(&out, reg, errors.New("the state directory is a link")); err != nil {
 		t.Fatal(err)
 	}
-	if asked != "" || !strings.Contains(out.String(), "artifact fs     NOT PROBED: the state directory was refused") {
-		t.Fatalf("a refused state directory was probed (%q) or not said:\n%s", asked, out.String())
+	if asked || !strings.Contains(out.String(), "artifact fs     NOT PROBED: the state directory was refused") {
+		t.Fatalf("a refused state directory was probed (%v) or not said:\n%s", asked, out.String())
 	}
 }
