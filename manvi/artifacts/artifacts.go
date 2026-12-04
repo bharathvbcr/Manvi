@@ -956,7 +956,7 @@ func (s *Store) dirFor(full string, create bool) (dir *os.Root, leaf string, err
 	}
 	rel, err := filepath.Rel(absDir, absFull)
 	if err != nil || !filepath.IsLocal(rel) {
-		return nil, "", fmt.Errorf("artifacts: %q is not inside the store", full)
+		return nil, "", fmt.Errorf("artifacts: %s is not inside the store", treefile.QuotePath(full))
 	}
 	dir, err = openDirNamed(s.anchor, s.rel, filepath.Dir(rel), mode)
 	return dir, filepath.Base(rel), err

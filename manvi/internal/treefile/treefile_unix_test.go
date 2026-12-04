@@ -202,7 +202,7 @@ func TestASingleLinkReadOnAFileSystemItCannotConfirmFailsClosedAsUnsupported(t *
 	if !errors.As(err, &typed) || typed.FileSystem != "nfs" || typed.Path != filepath.Join(anchor, "entry") {
 		t.Fatalf("%v (%+v): want an *UnsupportedFileSystemError naming nfs and the file", err, typed)
 	}
-	if !strings.Contains(err.Error(), "nfs") || !strings.Contains(err.Error(), filepath.Join(anchor, "entry")) {
+	if !strings.Contains(err.Error(), "nfs") || !strings.Contains(err.Error(), QuotePath(filepath.Join(anchor, "entry"))) {
 		t.Fatalf("%v: want the file system and the path named", err)
 	}
 	if err := Check(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true}); !errors.Is(err, errors.ErrUnsupported) {

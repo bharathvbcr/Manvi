@@ -3,6 +3,7 @@ package treefile
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -112,6 +113,16 @@ func TestARefusedFileSystemIsUnsupportedAndNamed(t *testing.T) {
 	if m := remote.Error(); !strings.Contains(m, "not a local drive") || strings.Contains(m, "on a NTFS file system") {
 		t.Fatalf("%v: want the volume called not local, not an NTFS file system", m)
 	}
+	// A Windows path is named as a Windows user reads it, separators undoubled;
+	// a unix path is quoted as %q quotes it.
+	winPath := &UnsupportedFileSystemError{Path: `C:\Users\RUNNER~1\store\plan.md`, FileSystem: "FAT32", Platform: "windows"}
+	if m := winPath.Error(); !strings.Contains(m, `treefile: "C:\Users\RUNNER~1\store\plan.md" was not read.`) || strings.Contains(m, `C:\\`) {
+		t.Fatalf("%v: want the Windows path quoted with its separators as they are", m)
+	}
+	unixPath := &UnsupportedFileSystemError{Path: "/store/a\\b.md", FileSystem: "nfs", Platform: "linux"}
+	if m := unixPath.Error(); !strings.Contains(m, "treefile: "+strconv.Quote("/store/a\\b.md")+" was not read.") {
+		t.Fatalf("%v: want the unix path quoted as strconv.Quote quotes it", m)
+	}
 	// No refusal renders an empty file-system name, whatever was left unset.
 	for _, notLocal := range []bool{false, true} {
 		for _, platform := range []string{"windows", "linux", "freebsd"} {
@@ -128,5 +139,31 @@ func TestARefusedFileSystemIsUnsupportedAndNamed(t *testing.T) {
 	var typed *UnsupportedFileSystemError
 	if wrapped := fmt.Errorf("artifacts: %w", err); !errors.As(wrapped, &typed) || typed.FileSystem != "nfs" {
 		t.Fatalf("errors.As through a wrap = %v, %+v", wrapped, typed)
+	}
+}
+
+// QuotePath leaves a Windows path's separators as they are, and falls back to
+// strconv.Quote, which never reads two ways, whenever anything else in the path
+// would need escaping; on a slash platform it is strconv.Quote.
+func TestQuotePathReadsAsThePlatformsOwnPath(t *testing.T) {
+	for _, c := range []struct {
+		path string
+		sep  rune
+		want string
+	}{
+		{`C:\Users\x\artifacts`, '\\', `"C:\Users\x\artifacts"`},
+		{`\\server\share\a b`, '\\', `"\\server\share\a b"`},
+		{"C:\\a\nb", '\\', strconv.Quote("C:\\a\nb")},
+		{"C:\\a\"b", '\\', strconv.Quote("C:\\a\"b")},
+		{"C:\\a\u202eb", '\\', strconv.Quote("C:\\a\u202eb")},
+		{"/home/u/a\\b", '/', strconv.Quote("/home/u/a\\b")},
+		{"/home/u/a\nb", '/', strconv.Quote("/home/u/a\nb")},
+	} {
+		if got := quotePath(c.path, c.sep); got != c.want {
+			t.Errorf("quotePath(%q, %q) = %s; want %s", c.path, c.sep, got, c.want)
+		}
+	}
+	if got, want := QuotePath("x"), `"x"`; got != want {
+		t.Errorf("QuotePath(x) = %s; want %s", got, want)
 	}
 }

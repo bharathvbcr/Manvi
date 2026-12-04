@@ -138,14 +138,23 @@ func (e *UnsupportedFileSystemError) Error() string {
 	if e.OnWrite {
 		did = "was not written, because it could not be read back"
 	}
-	msg := fmt.Sprintf("treefile: %q %s. This is a safety refusal, not a bad or corrupt file: it is %s, "+
+	msg := fmt.Sprintf("treefile: %s %s. This is a safety refusal, not a bad or corrupt file: it is %s, "+
 		"where it cannot be confirmed that the file's only link is its name in the tree, so a hard link to a file "+
 		"outside the tree cannot be ruled out. Move the artifact store or checkout to a supported file system: %s",
-		e.Path, did, where, supportedFileSystems(e.Platform))
+		quotePath(e.Path, separatorOn(e.Platform)), did, where, supportedFileSystems(e.Platform))
 	if e.Cause != nil {
 		msg += " (" + e.Cause.Error() + ")"
 	}
 	return msg
+}
+
+// separatorOn is the path separator of the platform goos, whose path a refusal
+// names (Path is a path on Platform, the GOOS the read ran on).
+func separatorOn(goos string) rune {
+	if goos == "windows" {
+		return '\\'
+	}
+	return '/'
 }
 
 // Unwrap gives ErrUnsupportedFileSystem, and the platform's own answer where

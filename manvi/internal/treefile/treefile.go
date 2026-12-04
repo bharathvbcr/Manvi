@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -49,6 +50,31 @@ var (
 	// as "not written" gets ErrExist on the retry or a second revision.
 	ErrPublishedUnsynced = errors.New("published, durability unconfirmed")
 )
+
+// QuotePath quotes the operating-system path p for a message a person reads:
+// as strconv.Quote does, so a control character or an invisible rune in it is
+// shown escaped and the path cannot forge text around it, except that on a
+// platform whose separator is a backslash the separators are left as they are
+// (C:\Users\x reads as "C:\Users\x", not "C:\\Users\\x", which names no path
+// a Windows user would recognise). That form is used only when nothing but the
+// separators would need escaping, which Windows' own rules for names make the
+// ordinary case; any other path falls back to strconv.Quote, so the quoted form
+// never reads two ways. A name inside the tree is quoted with %q instead, as
+// every message here does: it is slash-separated and chosen by whoever named
+// the entry.
+func QuotePath(p string) string { return quotePath(p, filepath.Separator) }
+
+// quotePath is QuotePath for a platform whose separator is sep.
+func quotePath(p string, sep rune) string {
+	if sep != '\\' {
+		return strconv.Quote(p)
+	}
+	slashed := strings.ReplaceAll(p, "\\", "/")
+	if quoted := strconv.Quote(slashed); quoted[1:len(quoted)-1] == slashed {
+		return `"` + p + `"`
+	}
+	return strconv.Quote(p)
+}
 
 func refusal(name, why string) error {
 	return fmt.Errorf("%w: %q %s", ErrRefused, name, why)

@@ -180,7 +180,7 @@ func localDrive(h windows.Handle) (bool, error) {
 	// the path's own length and two more units always hold it.
 	volume := make([]uint16, len(path)+2)
 	if err := windows.GetVolumePathName(&path[0], &volume[0], uint32(len(volume))); err != nil { // #nosec G115 -- len(path) is at most MAX_LONG_PATH units (finalPath)
-		return false, fmt.Errorf("finding the volume of %q: %w", windows.UTF16ToString(path), err)
+		return false, fmt.Errorf("finding the volume of %s: %w", QuotePath(windows.UTF16ToString(path)), err)
 	}
 	switch windows.GetDriveType(&volume[0]) {
 	case windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE:
@@ -250,9 +250,9 @@ func directoryFacts(root *os.Root, dir string) (dirFacts, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			// Not wrapped: the directory's absence is a failed lookup of the name, and
 			// wrapping it would let it read as fs.ErrNotExist for the file.
-			return dirFacts{}, fmt.Errorf("looking up the directory %q of the name: %s", dir, err.Error())
+			return dirFacts{}, fmt.Errorf("looking up the directory %s of the name: %s", QuotePath(dir), err.Error())
 		}
-		return dirFacts{}, fmt.Errorf("looking up the directory %q of the name: %w", dir, err)
+		return dirFacts{}, fmt.Errorf("looking up the directory %s of the name: %w", QuotePath(dir), err)
 	}
 	var (
 		facts dirFacts
@@ -272,7 +272,7 @@ func directoryFacts(root *os.Root, dir string) (dirFacts, error) {
 		})
 	}
 	if err = errors.Join(err, qErr, d.Close()); err != nil {
-		return dirFacts{}, fmt.Errorf("identifying the directory %q: %w", dir, err)
+		return dirFacts{}, fmt.Errorf("identifying the directory %s: %w", QuotePath(dir), err)
 	}
 	return facts, nil
 }

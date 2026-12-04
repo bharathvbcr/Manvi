@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -75,6 +76,12 @@ func TestDoctorSaysANearestDirectoryWasProbedOnlyWhenItWas(t *testing.T) {
 	if text := reportFor(t, dir, "."); strings.Contains(text, "does not exist yet") || !strings.Contains(text, "UNDETERMINED") {
 		t.Fatalf("a probe that could not ask was said to have probed an ancestor:\n%s", text)
 	}
+}
+
+// With the real probe: a file where a directory of the store's path should be
+// is UNDETERMINED, and is not said to be a store not made yet.
+func TestDoctorDoesNotCallAStoreBlockedByAFileNotMadeYet(t *testing.T) {
+	dir := t.TempDir()
 	blocked := filepath.Join(dir, "file")
 	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -106,9 +113,11 @@ func TestDoctorNeverReportsAStoreThroughALinkAsSupported(t *testing.T) {
 func TestDoctorReportsARefusedArtifactFileSystem(t *testing.T) {
 	dir := t.TempDir()
 	stubArtifactProbe(t, treefile.FileSystemProbe{Dir: dir, Probed: dir, FileSystem: "nfs"},
-		&treefile.UnsupportedFileSystemError{Path: dir, FileSystem: "nfs", Platform: "linux"})
+		&treefile.UnsupportedFileSystemError{Path: dir, FileSystem: "nfs", Platform: runtime.GOOS})
 	text := reportFor(t, dir, ".")
-	for _, want := range []string{"artifact fs     REFUSED: ", "nfs", dir, "safety refusal", "Move the artifact store", "will be refused there"} {
+	// The path in the exact form the refusal prints it (treefile.QuotePath):
+	// on Windows its backslashes are not doubled.
+	for _, want := range []string{"artifact fs     REFUSED: treefile: " + treefile.QuotePath(dir) + " was not read.", "nfs", "safety refusal", "Move the artifact store", "will be refused there"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("want %q in:\n%s", want, text)
 		}
