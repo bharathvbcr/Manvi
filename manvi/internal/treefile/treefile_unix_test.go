@@ -4,6 +4,7 @@ package treefile
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -421,5 +422,48 @@ func TestAProbeAsksTheNearestExistingDirectoryAndCreatesNothing(t *testing.T) {
 	}
 	if _, err := ProbeSingleLinkFileSystem(filepath.Join(blocker, "artifacts")); !errors.Is(err, ErrFileSystemUnknown) || errors.As(err, &typed) {
 		t.Fatalf("probe through a file = %v; want could-not-determine", err)
+	}
+}
+
+// The exported stub cannot fail open: asked to stand in for a file system the
+// decision allows here, it panics instead of making reads pass on it.
+func TestStubFileSystemForTestRefusesAnAllowedFileSystem(t *testing.T) {
+	allowed := ""
+	for _, name := range []string{"apfs", "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "f2fs"} {
+		if singleLinkFileSystemAllowed(runtime.GOOS, name) {
+			allowed = name
+			break
+		}
+	}
+	if allowed == "" {
+		// No file system is allowed on this platform, so no name could fail open.
+		for _, name := range []string{"apfs", "ext2/ext3/ext4", "ufs", "zfs", "nfs"} {
+			if singleLinkFileSystemAllowed(runtime.GOOS, name) {
+				t.Fatalf("%s allows %q but the probe list above missed it", runtime.GOOS, name)
+			}
+		}
+		return
+	}
+	saved := fileSystemOf
+	func() {
+		defer func() {
+			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "stubs only a refused file system") {
+				t.Fatalf("stubbing the allowed %q: recovered %v; want a panic", allowed, r)
+			}
+		}()
+		StubFileSystemForTest(t, allowed)
+	}()
+	if fmt.Sprintf("%p", fileSystemOf) != fmt.Sprintf("%p", saved) {
+		t.Fatal("a refused stub still replaced the file-system question")
+	}
+	// A refused name is stubbed, restored by restore and again by the cleanup.
+	restore := StubFileSystemForTest(t, "nfs")
+	if name, _ := fileSystemOf(nil); name != "nfs" {
+		t.Fatalf("stubbed name = %q", name)
+	}
+	restore()
+	restore()
+	if fmt.Sprintf("%p", fileSystemOf) != fmt.Sprintf("%p", saved) {
+		t.Fatal("restore did not put the real question back")
 	}
 }

@@ -239,11 +239,22 @@ func TestAnEntryThatCouldNotBeReadIsNotCalledUnverified(t *testing.T) {
 	if m := err.Error(); !strings.Contains(m, "could not read") || strings.Contains(m, "could not verify") || strings.Contains(m, "refusing") {
 		t.Fatalf("Get = %v; want it worded as could-not-read", m)
 	}
+	// An ordinary read's "operation not supported" also matches
+	// errors.ErrUnsupported, and is still could-not-read.
+	for _, errno := range []error{syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.ENOSYS} {
+		readTree = func(*os.Root, string, treefile.ReadOptions) ([]byte, error) {
+			return nil, fmt.Errorf("treefile: reading %q: %w", "a.md", errno)
+		}
+		_, err := s.Get("a.md")
+		if !errors.Is(err, errno) || !strings.Contains(err.Error(), "could not read") || strings.Contains(err.Error(), "could not verify") {
+			t.Errorf("Get with a read's %v = %v; want could-not-read", errno, err)
+		}
+	}
 	// Each could-not-verify cause is worded as one.
 	for _, cause := range []error{
 		treefile.ErrUnstable,
 		treefile.ErrVolumeLocalityUnknown,
-		fmt.Errorf("no count with the lookup: %w", errors.ErrUnsupported),
+		fmt.Errorf("no count with the lookup: %w", treefile.ErrCannotConfirmSingleLink),
 		fmt.Errorf("%w: %w", treefile.ErrFileSystemUnknown, syscall.EIO),
 	} {
 		readTree = func(*os.Root, string, treefile.ReadOptions) ([]byte, error) { return nil, cause }

@@ -736,11 +736,13 @@ func readContained(root *os.Root, rel string, limit int64, load bool) ([]byte, e
 // made, as opposed to one that found the entry wrong (ErrRefused), one that
 // knows the file system cannot make it (ErrUnsupportedFileSystem, worded on
 // its own) or an ordinary failure to read: the platform cannot tie a count to
-// the lookup or has no change time (errors.ErrUnsupported), the name kept
+// the lookup or has no change time (ErrCannotConfirmSingleLink), the name kept
 // changing (ErrUnstable), a Windows volume's locality could not be told, or
-// which file system holds the file could not be asked.
+// which file system holds the file could not be asked. Only treefile's own
+// sentinels: errors.ErrUnsupported is not asked, because an ordinary read's
+// ENOTSUP, EOPNOTSUPP or ENOSYS matches it too, and that is could-not-read.
 func couldNotVerify(err error) bool {
-	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, treefile.ErrUnstable) ||
+	return errors.Is(err, treefile.ErrCannotConfirmSingleLink) || errors.Is(err, treefile.ErrUnstable) ||
 		errors.Is(err, treefile.ErrVolumeLocalityUnknown) || errors.Is(err, treefile.ErrFileSystemUnknown)
 }
 

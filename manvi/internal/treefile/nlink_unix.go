@@ -3,13 +3,14 @@
 package treefile
 
 import (
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
+	"testing"
 )
 
 // fileSystemOf names the file system that holds a handle (handleFileSystem); a
@@ -77,7 +78,7 @@ func probeDirectory(root *os.Root) (string, error) {
 // errNoChangeTime is a stat that carries no change time, so the name's lookup
 // cannot be bracketed (see unchangedAcross). It fails the read closed, as
 // unsupported, rather than sending it round until it is reported unstable.
-var errNoChangeTime = fmt.Errorf("a stat carried no change time, so the name's lookup cannot be confirmed as one observation: %w", errors.ErrUnsupported)
+var errNoChangeTime = fmt.Errorf("a stat carried no change time, so the name's lookup cannot be confirmed as one observation: %w", ErrCannotConfirmSingleLink)
 
 // unchangedAcross reports whether the file's status did not change between the
 // handle's stat taken before the name was looked up (before), the lookup's own
@@ -98,14 +99,27 @@ func unchangedAcross(before, named, after fs.FileInfo) (bool, error) {
 	return sameChangeTime(b, n) && sameChangeTime(n, a), nil
 }
 
-// StubFileSystemForTest makes every single-link decision in this process, read
-// and publish, see the file system named name, and returns the function that
-// puts the real question back. It exists so a test in another package (the
-// artifact store, lessons) can drive a real refused write or read end to end on
-// a host whose file system is allowed; nothing outside tests calls it. It is
-// not safe to use from parallel tests.
-func StubFileSystemForTest(name string) (restore func()) {
+// StubFileSystemForTest makes every single-link decision in this process, read,
+// publish and probe, see the file system named name until the test ends (or
+// restore is called, which may be called any number of times). It exists so a
+// test in another package (the artifact store, lessons, doctor) can drive a
+// real refused write or read end to end on a host whose file system is
+// allowed. It cannot make a refused file system read as allowed, whoever calls
+// it: it panics outside go test (testing.Testing) and when name is a file
+// system the decision allows on this platform. It is not safe to use from
+// parallel tests.
+func StubFileSystemForTest(t testing.TB, name string) (restore func()) {
+	t.Helper()
+	if !testing.Testing() {
+		panic("treefile: StubFileSystemForTest called outside go test")
+	}
+	if singleLinkFileSystemAllowed(runtime.GOOS, name) {
+		panic(fmt.Sprintf("treefile: StubFileSystemForTest stubs only a refused file system, and %q is allowed on %s", name, runtime.GOOS))
+	}
 	saved := fileSystemOf
 	fileSystemOf = func(*os.File) (string, error) { return name, nil }
-	return func() { fileSystemOf = saved }
+	var once sync.Once
+	restore = func() { once.Do(func() { fileSystemOf = saved }) }
+	t.Cleanup(restore)
+	return restore
 }

@@ -438,7 +438,15 @@ var errNotThisName = errors.New("the file's one link is not the name that was lo
 // an answer: the name can be unlinked between the lookup and that count, which then
 // reads one for a file whose other name is outside the tree. A single-link read
 // there is refused.
-var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name's links together with its lookup, so a single-link read is not offered: %w", errors.ErrUnsupported)
+var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name's links together with its lookup: %w", ErrCannotConfirmSingleLink)
+
+// ErrCannotConfirmSingleLink marks a single-link read this platform has no way
+// to confirm at all (no link count tied to the lookup, no change time to
+// bracket it with): could not verify, not a link detected and not a file system
+// known to be unsupported. It wraps errors.ErrUnsupported; a caller that must
+// tell it from an ordinary read's ENOTSUP or ENOSYS, which also match that,
+// asks errors.Is with this sentinel.
+var ErrCannotConfirmSingleLink = fmt.Errorf("a single-link read cannot be confirmed here: %w", errors.ErrUnsupported)
 
 // confirmNamed reports whether name below root is still the file f (whose Stat is
 // info) and has exactly one link. "One link" and "the in-tree name is this file"

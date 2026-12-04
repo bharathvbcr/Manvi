@@ -13,9 +13,8 @@ import (
 // doctor's probe: a store on a refused file system is REFUSED, naming it.
 func TestDoctorReportsAStoreOnARealRefusedFileSystem(t *testing.T) {
 	dir := t.TempDir()
-	restore := treefile.StubFileSystemForTest("nfs")
+	treefile.StubFileSystemForTest(t, "nfs")
 	text := reportFor(dir)
-	restore()
 	if !strings.Contains(text, "artifact fs     REFUSED: ") || !strings.Contains(text, "nfs") || strings.Contains(text, "supported:") {
 		t.Fatalf("doctor on a refused file system:\n%s", text)
 	}

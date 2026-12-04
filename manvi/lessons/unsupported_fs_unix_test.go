@@ -17,8 +17,7 @@ import (
 // the second save is refused the same way, not as a damaged entry.
 func TestSaveOnARealRefusedStoreStoresNothing(t *testing.T) {
 	store := mustStore(t)
-	restore := treefile.StubFileSystemForTest("nfs")
-	defer restore()
+	restore := treefile.StubFileSystemForTest(t, "nfs")
 	for i, session := range []string{"sess-1", "sess-2"} {
 		_, _, err := Save(store, "gitpulse", session, parsed(t))
 		var typed *artifacts.UnsupportedFileSystemError
