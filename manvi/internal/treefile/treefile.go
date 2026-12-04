@@ -227,6 +227,15 @@ type ReadOptions struct {
 	// one, and otherwise a stage removed before the directory sync). ReadFile
 	// confirms the name again once the body is read (see confirmNamed for what
 	// decides on each platform, and the one case it accepts).
+	//
+	// Any change to the file's status while its name is being confirmed (a link,
+	// an unlink, a write, a chmod) is not told apart from an attack, and the
+	// read goes round again; a file whose status changes continuously, such as
+	// one being appended to, can therefore be answered with ErrUnstable. A file
+	// system on which the confirmation is not known to hold (on unix, anything
+	// but APFS on macOS and ext2/3/4, xfs, btrfs, tmpfs or f2fs on Linux; see
+	// singleLinkFileSystemAllowed) is answered with an error wrapping
+	// errors.ErrUnsupported, as is a platform with no way to confirm it.
 	SingleLink bool
 }
 
@@ -446,9 +455,12 @@ var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name
 //     (unchangedAcross): then no link count moved between the moment before the
 //     name was found and the moment after its count was read, and the lookup's
 //     identity and count are one observation. A change in between, an attack or
-//     an ordinary write, sends the read round again. Where the file system's
-//     change-time clock is coarser than the race, Linux closes it through
-//     handleStillNamed as well;
+//     an ordinary write, sends the read round again. On macOS the bracket is
+//     the guarantee, and only APFS, whose change times are in nanoseconds, is
+//     allowed. On Linux the guarantee is handleStillNamed, and the bracket is a
+//     backstop, since a Linux change time can be as coarse as a scheduler
+//     tick. A file system where neither is known to hold refuses the read as
+//     unsupported (singleLinkFileSystemAllowed);
 //   - on Windows, the file's own list of its names, read from the handle in one
 //     query: at that instant it has one name, and that name's parent is the
 //     in-tree directory the name was looked up in, so it has no name outside the
@@ -458,15 +470,15 @@ var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name
 //
 // What neither closes, and is accepted: the owner of the outside name can remove
 // it, after which the file's only name is in the tree and it is read as an
-// in-tree file. That needs the outside name's owner, not the repository. On unix
-// other than Linux, two more pass the bracket. A change time coarser than the
-// race (HFS+ keeps whole seconds; FAT, exFAT and network mounts can be as
-// coarse) does not move between a link and an unlink in the same tick, so there
-// the bracket compares equal times and the window is as open as before it. And
-// a lookup answered from a name cache entry that the kernel has not yet purged
-// after an unlink that has already set the change time would pass it; whether
-// XNU can answer one is not known. APFS keeps nanoseconds, and moved the change
-// time on every link-count change a probe observed.
+// in-tree file. That needs the outside name's owner, not the repository. A
+// change time coarser than the race (HFS+ keeps whole seconds; FAT, exFAT and
+// network mounts can be as coarse) does not move between a link and an unlink in
+// the same tick, which would blind the bracket; that is why macOS allows APFS
+// only, whose change times are in nanoseconds and moved on every link-count
+// change a probe observed. What APFS still leaves open: a lookup answered from a
+// name cache entry that the kernel has not yet purged after an unlink that has
+// already set the change time would pass the bracket; whether XNU can answer one
+// is not known.
 //
 // A count above one is a refusal; any error is the caller's to return, with the
 // verdict nameUnknown.
@@ -517,7 +529,11 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	if err != nil {
 		return 0, fmt.Errorf("treefile: inspecting %q after counting its links: %w", name, err)
 	}
-	if !unchangedAcross(before, named, after) {
+	same, err := unchangedAcross(before, named, after)
+	if err != nil {
+		return 0, err
+	}
+	if !same {
 		return nameReplaced, nil
 	}
 	return nameIsHandle, nil

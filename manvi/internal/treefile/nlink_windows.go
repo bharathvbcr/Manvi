@@ -315,4 +315,4 @@ func unanswered(status error) bool {
 // unchangedAcross has nothing to add on Windows: the count is the file's own list
 // of its names, read from the handle in one query (countNameLinks), not a lookup
 // whose name and attributes could come from two moments.
-func unchangedAcross(_, _, _ fs.FileInfo) bool { return true }
+func unchangedAcross(_, _, _ fs.FileInfo) (bool, error) { return true, nil }

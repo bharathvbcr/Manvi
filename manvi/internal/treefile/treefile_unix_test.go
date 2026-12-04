@@ -7,7 +7,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -150,5 +152,95 @@ func TestAStatusChangeDuringTheLookupSendsTheReadRoundAgain(t *testing.T) {
 	// one after the read.
 	if chmods != 1 || lookups != 3 {
 		t.Fatalf("lookups: %d, chmods: %d; want 3 lookups, the first of them sent round again by the chmod", lookups, chmods)
+	}
+}
+
+// The file systems this suite's trees and checkout sit on must be ones a
+// single-link read is allowed on, or every single-link test here would be
+// testing the refusal instead; logged, so CI shows what its runners use.
+func TestTheTestTreeIsOnAFileSystemSingleLinkReadsAllow(t *testing.T) {
+	for what, dir := range map[string]string{"t.TempDir": t.TempDir(), "the package directory": "."} {
+		d, err := os.Open(dir) // #nosec G304 -- this test's own directories
+		if err != nil {
+			t.Fatal(err)
+		}
+		name, err := handleFileSystem(d)
+		_ = d.Close()
+		if err != nil {
+			t.Fatalf("%s (%s): %v", what, dir, err)
+		}
+		allowed := singleLinkFileSystemAllowed(runtime.GOOS, name)
+		t.Logf("%s (%s) is on %q on %s: single-link reads allowed: %v", what, dir, name, runtime.GOOS, allowed)
+		if !allowed && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+			t.Errorf("%s is on %q, where single-link reads are refused; the single-link tests here would only see the refusal", what, name)
+		}
+	}
+}
+
+// A single-link read on a file system it cannot confirm on fails closed as
+// unsupported, naming the file system, for an ordinary in-tree file: not a
+// refusal of the file, not a race reported after retries.
+func TestASingleLinkReadOnAFileSystemItCannotConfirmFailsClosedAsUnsupported(t *testing.T) {
+	anchor, _ := tree(t)
+	if err := os.WriteFile(filepath.Join(anchor, "entry"), []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	saved := fileSystemOf
+	t.Cleanup(func() { fileSystemOf = saved })
+	fileSystemOf = func(*os.File) (string, error) { return "nfs", nil }
+	data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
+	if data != nil || !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, ErrRefused) || errors.Is(err, ErrUnstable) {
+		t.Fatalf("read %q, %v: want unsupported", data, err)
+	}
+	if !strings.Contains(err.Error(), "nfs") {
+		t.Fatalf("%v: want the file system named", err)
+	}
+	if err := Check(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("Check: %v; want unsupported", err)
+	}
+	// Without SingleLink the file system is not asked.
+	if data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10}); err != nil || string(data) != "inside" {
+		t.Fatalf("a read without SingleLink = %q, %v", data, err)
+	}
+	// A file system that cannot be asked fails closed too.
+	fileSystemOf = func(*os.File) (string, error) { return "", syscall.EIO }
+	if _, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true}); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("a file system that could not be asked: %v; want its error", err)
+	}
+}
+
+// statOnly is a FileInfo that carries no stat.
+type statOnly struct{ fs.FileInfo }
+
+func (statOnly) Sys() any { return nil }
+
+// A stat without a change time cannot be bracketed: that is unsupported, not a
+// change to be retried until it is reported unstable.
+func TestAStatWithoutAChangeTimeIsUnsupported(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	real, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same, err := unchangedAcross(real, real, real); err != nil || !same {
+		t.Fatalf("three equal stats = %v, %v; want unchanged", same, err)
+	}
+	for i, infos := range [][3]fs.FileInfo{
+		{statOnly{real}, real, real},
+		{real, statOnly{real}, real},
+		{real, real, statOnly{real}},
+	} {
+		same, err := unchangedAcross(infos[0], infos[1], infos[2])
+		if same || !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, ErrUnstable) {
+			t.Errorf("stat %d without a change time = %v, %v; want unsupported", i, same, err)
+		}
 	}
 }

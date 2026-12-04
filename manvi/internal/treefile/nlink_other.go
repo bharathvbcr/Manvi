@@ -3,6 +3,8 @@
 package treefile
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 )
@@ -13,6 +15,9 @@ func countNameLinks(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, erro
 	return 0, false, nil
 }
 
-// unchangedAcross has nothing to compare here: without a count from the lookup a
-// single-link read has already failed closed before it is asked.
-func unchangedAcross(_, _, _ fs.FileInfo) bool { return true }
+// unchangedAcross has nothing to compare here, and answers changed and
+// unsupported: without a count from the lookup a single-link read has already
+// failed closed before it is asked, and if it ever were asked, it must not pass.
+func unchangedAcross(_, _, _ fs.FileInfo) (bool, error) {
+	return false, fmt.Errorf("treefile: this platform has no change time to confirm a name's lookup with: %w", errors.ErrUnsupported)
+}
