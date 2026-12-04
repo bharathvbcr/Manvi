@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -17,8 +18,11 @@ import (
 // (TestMCPPassthroughSecretIsScrubbedFromToolResultAndSessionLog, run
 // 47240715050).
 //
-// The stderr reader is held back here, and the diagnostic is recorded only after
-// the call has been made: a call that does not wait for it cannot carry it.
+// The stderr reader is held open and nothing in the test is timed against the
+// client's own bounds: the call is made, the test waits until it is either
+// answered (the old behaviour: it did not wait) or parked in awaitExit, and only
+// then records the diagnostic and lets stderr end. A call that does not wait for
+// stderr cannot carry the diagnostic whatever the machine's speed.
 func TestACallAfterStdoutEndedWaitsForTheStderrDiagnostics(t *testing.T) {
 	stderrDone := make(chan struct{})
 	c := &Client{
@@ -29,20 +33,36 @@ func TestACallAfterStdoutEndedWaitsForTheStderrDiagnostics(t *testing.T) {
 		stdout:     io.NopCloser(strings.NewReader("")),
 	}
 	go c.readLoop()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for c.Alive() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	if c.Alive() {
 		t.Fatal("the client never noticed its stdout had ended")
 	}
-	time.AfterFunc(200*time.Millisecond, func() {
-		c.recordError("the server said: refused token tok-1234")
-		close(stderrDone)
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	_, _, err := c.send(ctx, "tools/call", nil)
+	answered := make(chan error, 1)
+	go func() {
+		_, _, err := c.send(ctx, "tools/call", nil)
+		answered <- err
+	}()
+	for !parkedInAwaitExit() {
+		select {
+		case err := <-answered:
+			t.Fatalf("send answered %q without waiting for the server's stderr to end", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("send neither answered nor waited for stderr")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	c.recordError("the server said: refused token tok-1234")
+	close(stderrDone)
+	err := <-answered
 	if err == nil || !strings.Contains(err.Error(), "has exited") {
 		t.Fatalf("send on a dead client = %v, want the has-exited error", err)
 	}
@@ -50,4 +70,10 @@ func TestACallAfterStdoutEndedWaitsForTheStderrDiagnostics(t *testing.T) {
 		t.Fatalf("the error does not carry what the server said on stderr: %v", err)
 	}
 	<-c.Done()
+}
+
+// parkedInAwaitExit reports whether some goroutine is waiting in awaitExit.
+func parkedInAwaitExit() bool {
+	buf := make([]byte, 1<<20)
+	return strings.Contains(string(buf[:runtime.Stack(buf, true)]), "mcp.(*Client).awaitExit")
 }
