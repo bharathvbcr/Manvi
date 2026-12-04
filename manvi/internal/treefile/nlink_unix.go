@@ -24,16 +24,8 @@ var fileSystemOf = handleFileSystem
 // *UnsupportedFileSystemError. known is false only if the
 // lookup carries no stat, which does not happen on unix.
 func countNameLinks(root *os.Root, f *os.File, named fs.FileInfo, name string) (n uint64, known bool, err error) {
-	fileSystem, err := fileSystemOf(f)
-	if err != nil {
-		return 0, false, fmt.Errorf("asking which file system holds it: %w", err)
-	}
-	if !singleLinkFileSystemAllowed(runtime.GOOS, fileSystem) {
-		return 0, false, &UnsupportedFileSystemError{
-			Path:       filepath.Join(root.Name(), filepath.FromSlash(name)),
-			FileSystem: fileSystem,
-			Platform:   runtime.GOOS,
-		}
+	if err := singleLinkFileSystem(root, f, name); err != nil {
+		return 0, false, err
 	}
 	st, isStat := named.Sys().(*syscall.Stat_t)
 	if !isStat {
@@ -42,6 +34,26 @@ func countNameLinks(root *os.Root, f *os.File, named fs.FileInfo, name string) (
 	// Nlink is uint16 on darwin, uint32 on linux/arm64 and uint64 on linux/amd64,
 	// so the conversion is needed on some unix targets and redundant on others.
 	return uint64(st.Nlink), true, nil //nolint:unconvert,gosec // Stat_t field widths differ per GOOS; a link count is not negative
+}
+
+// singleLinkFileSystem asks which file system holds f, whose name below root is
+// name, and answers an *UnsupportedFileSystemError where a single-link read
+// cannot be confirmed on it (singleLinkFileSystemAllowed). It is the one
+// decision both a read (countNameLinks) and a publish of a file that will be
+// read that way (PublishOptions.SingleLink) take.
+func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
+	fileSystem, err := fileSystemOf(f)
+	if err != nil {
+		return fmt.Errorf("asking which file system holds it: %w", err)
+	}
+	if !singleLinkFileSystemAllowed(runtime.GOOS, fileSystem) {
+		return &UnsupportedFileSystemError{
+			Path:       filepath.Join(root.Name(), filepath.FromSlash(name)),
+			FileSystem: fileSystem,
+			Platform:   runtime.GOOS,
+		}
+	}
+	return nil
 }
 
 // errNoChangeTime is a stat that carries no change time, so the name's lookup

@@ -272,6 +272,32 @@ func TestASingleLinkReadAnswersVerifiedLinkDetectedOrUnsupportedAndNeverConfuses
 	}
 	defer func() { _ = root.Close() }()
 	o := ReadOptions{Limit: 1 << 10, SingleLink: true}
+	var typed *UnsupportedFileSystemError
+	isUnsupported := func(err error) bool {
+		return errors.Is(err, ErrUnsupportedFileSystem) && errors.Is(err, errors.ErrUnsupported) &&
+			errors.As(err, &typed) && !errors.Is(err, ErrRefused)
+	}
+
+	// Where the test tree's own file system is not allowed (every unix but
+	// macOS and Linux), every single-link read is the unsupported answer, the
+	// in-tree file and the linked one alike.
+	d, err := os.Open(anchor) // #nosec G304 -- this test's own directory
+	if err != nil {
+		t.Fatal(err)
+	}
+	here, fsErr := handleFileSystem(d)
+	_ = d.Close()
+	if fsErr != nil {
+		t.Fatal(fsErr)
+	}
+	if !singleLinkFileSystemAllowed(runtime.GOOS, here) {
+		for _, name := range []string{"single", "linked"} {
+			if data, err := ReadFile(root, name, o); data != nil || !isUnsupported(err) {
+				t.Errorf("%s on %q (%s): %q, %v; want the unsupported answer", name, here, runtime.GOOS, data, err)
+			}
+		}
+		return
+	}
 
 	data, err := ReadFile(root, "single", o)
 	if err != nil || string(data) != "inside" {
@@ -279,7 +305,6 @@ func TestASingleLinkReadAnswersVerifiedLinkDetectedOrUnsupportedAndNeverConfuses
 	}
 
 	_, linked := ReadFile(root, "linked", o)
-	var typed *UnsupportedFileSystemError
 	if !errors.Is(linked, ErrRefused) || errors.Is(linked, ErrUnsupportedFileSystem) ||
 		errors.Is(linked, errors.ErrUnsupported) || errors.As(linked, &typed) {
 		t.Fatalf("link detected: %v; want ErrRefused alone", linked)
@@ -289,12 +314,70 @@ func TestASingleLinkReadAnswersVerifiedLinkDetectedOrUnsupportedAndNeverConfuses
 	t.Cleanup(func() { fileSystemOf = saved })
 	fileSystemOf = func(*os.File) (string, error) { return "nfs", nil }
 	_, unsupported := ReadFile(root, "single", o)
-	if !errors.Is(unsupported, ErrUnsupportedFileSystem) || !errors.Is(unsupported, errors.ErrUnsupported) ||
-		!errors.As(unsupported, &typed) || errors.Is(unsupported, ErrRefused) {
+	if !isUnsupported(unsupported) {
 		t.Fatalf("unsupported: %v; want ErrUnsupportedFileSystem, errors.ErrUnsupported and the type, never ErrRefused", unsupported)
 	}
 	if linked.Error() == unsupported.Error() || strings.Contains(unsupported.Error(), "refused:") ||
 		strings.Contains(linked.Error(), "safety refusal, not a bad") {
 		t.Fatalf("the two messages are not distinct:\n%v\n%v", linked, unsupported)
+	}
+}
+
+// A publish of a file that will be read single-link is refused before its name
+// lands on a file system where that read is refused, and leaves nothing behind:
+// no name, no stage, and a file it would have replaced untouched. Without
+// SingleLink the file system is not asked.
+func TestAPublishForASingleLinkReadOnARefusedFileSystemLeavesNothing(t *testing.T) {
+	anchor, _ := tree(t)
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := os.WriteFile(filepath.Join(anchor, "kept"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := fileSystemOf
+	t.Cleanup(func() { fileSystemOf = saved })
+	fileSystemOf = func(*os.File) (string, error) { return "nfs", nil }
+
+	for _, c := range []struct {
+		name    string
+		replace bool
+	}{{"entry", false}, {"kept", true}} {
+		err := Publish(root, c.name, []byte("new"), PublishOptions{Replace: c.replace, SingleLink: true})
+		var typed *UnsupportedFileSystemError
+		if !errors.As(err, &typed) || !typed.Written || typed.FileSystem != "nfs" ||
+			typed.Path != filepath.Join(anchor, c.name) || errors.Is(err, ErrRefused) {
+			t.Fatalf("%s: %v (%+v); want the typed refusal of the write, naming the file", c.name, err, typed)
+		}
+		if !strings.Contains(err.Error(), "was not written") || !strings.Contains(err.Error(), "nfs") {
+			t.Fatalf("%s: %v; want it worded as a write refused on nfs", c.name, err)
+		}
+	}
+	entries, err := os.ReadDir(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "kept" {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("left behind: %q; want kept alone", names)
+	}
+	if got, err := os.ReadFile(filepath.Join(anchor, "kept")); err != nil || string(got) != "old" { // #nosec G304 -- this test's own tree
+		t.Fatalf("the file a refused replace would have replaced is %q, %v", got, err)
+	}
+	if err := Publish(root, "entry", []byte("new"), PublishOptions{}); err != nil {
+		t.Fatalf("a publish without SingleLink asked the file system: %v", err)
+	}
+	// A file system that cannot be asked refuses the write too, as could-not-tell.
+	fileSystemOf = func(*os.File) (string, error) { return "", syscall.EIO }
+	if err := Publish(root, "other", []byte("x"), PublishOptions{SingleLink: true}); !errors.Is(err, syscall.EIO) || errors.Is(err, ErrUnsupportedFileSystem) {
+		t.Fatalf("a file system that could not be asked: %v; want its error, not the unsupported answer", err)
+	}
+	if _, err := os.Lstat(filepath.Join(anchor, "other")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a write whose file system could not be asked landed: %v", err)
 	}
 }

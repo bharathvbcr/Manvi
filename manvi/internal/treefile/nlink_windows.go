@@ -113,6 +113,7 @@ func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint
 			Path:       filepath.Join(root.Name(), filepath.FromSlash(name)),
 			FileSystem: facts.fileSystem,
 			Platform:   "windows",
+			NotLocal:   dir.localErr == nil && !dir.local,
 			Cause:      queries,
 		}
 	case queries != nil:
@@ -323,3 +324,15 @@ func unanswered(status error) bool {
 // of its names, read from the handle in one query (countNameLinks), not a lookup
 // whose name and attributes could come from two moments.
 func unchangedAcross(_, _, _ fs.FileInfo) (bool, error) { return true, nil }
+
+// singleLinkFileSystem asks f's volume, as a read would (countNameLinks), whether
+// a single-link read of f, whose name below root is name, can be confirmed
+// there. Only the refusals are kept: a file just created has one name, and the
+// count itself is the read's to take.
+func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
+	_, _, err := countNameLinks(root, f, nil, name)
+	if errors.Is(err, errNotThisName) {
+		return nil
+	}
+	return err
+}

@@ -21,3 +21,7 @@ func countNameLinks(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, erro
 func unchangedAcross(_, _, _ fs.FileInfo) (bool, error) {
 	return false, fmt.Errorf("treefile: this platform has no change time to confirm a name's lookup with: %w", errors.ErrUnsupported)
 }
+
+// singleLinkFileSystem refuses here: no count can be tied to a lookup, so a file
+// published to be read single-link could never be read back.
+func singleLinkFileSystem(*os.Root, *os.File, string) error { return errNoNameLinkCount }

@@ -66,8 +66,11 @@ type fileID128 [16]byte
 
 // ErrLinkListUnsupported marks a SingleLink read on a volume that says it supports
 // hard links but would not list a file's names in either class. Without that list
-// no single instant shows the file with one name in the tree, so the read is
-// refused. It is not ErrUnstable: retrying will not change the volume.
+// no single instant shows the file with one name in the tree, so the read is not
+// made: its single link could not be verified there, which is not a link
+// detected (ErrRefused). A read returns it as the Cause of an
+// *UnsupportedFileSystemError. It is not ErrUnstable: retrying will not change
+// the volume.
 var ErrLinkListUnsupported = fmt.Errorf("treefile: the volume supports hard links but did not list the file's names, so a single-link read cannot be confirmed: %w", errors.ErrUnsupported)
 
 // linkList reads one answer in layout l: buf is the buffer, information the byte

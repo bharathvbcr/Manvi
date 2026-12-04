@@ -105,6 +105,12 @@ type UnsupportedFileSystemError struct {
 	FileSystem string
 	// Platform is the GOOS the read ran on.
 	Platform string
+	// NotLocal is a Windows volume known not to be a local drive, which is
+	// refused whatever file system it reports (see linkPolicyFor).
+	NotLocal bool
+	// Written is a publish refused before its name landed (PublishOptions.SingleLink),
+	// rather than a read.
+	Written bool
 	// Cause is what the platform answered, where there was more than the name of
 	// the file system (on Windows, ErrLinkListUnsupported); nil otherwise.
 	Cause error
@@ -112,13 +118,20 @@ type UnsupportedFileSystemError struct {
 
 func (e *UnsupportedFileSystemError) Error() string {
 	where := fmt.Sprintf("on a %s file system (%s)", e.FileSystem, e.Platform)
-	if e.FileSystem == "" {
+	switch {
+	case e.NotLocal:
+		where = fmt.Sprintf("on a volume that is not a local drive, which reports %s (%s)", e.FileSystem, e.Platform)
+	case e.FileSystem == "":
 		where = "on " + e.Platform + ", where no file system is supported"
 	}
-	msg := fmt.Sprintf("treefile: %q was not read. This is a safety refusal, not a bad or corrupt file: it is %s, "+
+	did := "was not read"
+	if e.Written {
+		did = "was not written, because it could not be read back"
+	}
+	msg := fmt.Sprintf("treefile: %q %s. This is a safety refusal, not a bad or corrupt file: it is %s, "+
 		"where it cannot be confirmed that the file's only link is its name in the tree, so a hard link to a file "+
 		"outside the tree cannot be ruled out. Move the artifact store or checkout to a supported file system: %s",
-		e.Path, where, supportedFileSystems(e.Platform))
+		e.Path, did, where, supportedFileSystems(e.Platform))
 	if e.Cause != nil {
 		msg += " (" + e.Cause.Error() + ")"
 	}

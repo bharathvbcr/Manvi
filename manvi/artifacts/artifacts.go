@@ -639,7 +639,11 @@ func (e *PartialListError) Error() string {
 }
 
 // Unwrap gives each skipped entry's error, so errors.Is and errors.As see why
-// entries were left out.
+// entries were left out. A mixed result therefore matches every reason any entry
+// had (ErrUnsupportedFileSystem, fs.ErrNotExist from a dangling link, and so
+// on): a caller should errors.As to *PartialListError first, and only then ask
+// errors.Is of the whole error or of each EntryError.Err, or a partial list
+// reads as a store-level failure.
 func (e *PartialListError) Unwrap() []error {
 	errs := make([]error, 0, len(e.Skipped))
 	for _, s := range e.Skipped {
@@ -710,16 +714,24 @@ func readContained(root *os.Root, rel string, limit int64, load bool) ([]byte, e
 		return nil, fmt.Errorf("artifacts: %w", err)
 	case errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused):
 		return nil, err
+	case errors.Is(err, treefile.ErrRefused):
+		// Something was found wrong with the entry: a link, a second hard link,
+		// not a regular file, over the limit.
+		return nil, fmt.Errorf("artifacts: refusing to read %q: %w", rel, err)
 	}
-	return nil, fmt.Errorf("artifacts: refusing to read %q: %w", rel, err)
+	// Nothing was found wrong with it, and nothing was confirmed either: the
+	// file system could not be asked, the platform cannot tie a count to the
+	// lookup, the volume's locality could not be told, the name kept changing.
+	return nil, fmt.Errorf("artifacts: could not verify that %q is a single-link file (%w)", rel, err)
 }
 
-// readTree and checkTree are treefile's ReadFile and Check, variables so a test
-// can stand in for a file system on which a single-link read is unsupported,
-// which no test host provides on demand.
+// readTree, checkTree and publishTree are treefile's ReadFile, Check and
+// Publish, variables so a test can stand in for a file system on which a
+// single-link read is unsupported, which no test host provides on demand.
 var (
-	readTree  = treefile.ReadFile
-	checkTree = treefile.Check
+	readTree    = treefile.ReadFile
+	checkTree   = treefile.Check
+	publishTree = treefile.Publish
 )
 
 // ErrUnsupportedFileSystem marks a read the store did not make because its file
@@ -995,9 +1007,13 @@ func (s *Store) writeContained(full string, data []byte, perm os.FileMode, exclu
 		}
 	}
 	opts := treefile.PublishOptions{
-		Perm:     perm,
-		Replace:  !exclusive,
-		SyncFile: syncFile,
+		Perm:    perm,
+		Replace: !exclusive,
+		// Every entry is read back single-link (readContained), so a store on a
+		// file system where that read cannot be confirmed refuses the write
+		// before anything lands, rather than take one it will never return.
+		SingleLink: true,
+		SyncFile:   syncFile,
 		SyncDir: func(d *os.Root) error {
 			if s.dirSync != nil {
 				return s.dirSync(filepath.Dir(full))
@@ -1012,7 +1028,7 @@ func (s *Store) writeContained(full string, data []byte, perm os.FileMode, exclu
 		// does not fold case as well as on one that does.
 		opts.AliasLock = dirLockName
 	}
-	err = treefile.Publish(dir, base, data, opts)
+	err = publishTree(dir, base, data, opts)
 	switch {
 	case err == nil:
 		return nil

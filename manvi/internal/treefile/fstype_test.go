@@ -107,6 +107,15 @@ func TestARefusedFileSystemIsUnsupportedAndNamed(t *testing.T) {
 	if !errors.Is(win, cause) || !errors.Is(win, ErrUnsupportedFileSystem) || !strings.Contains(win.Error(), "NTFS") {
 		t.Fatalf("%v: want its cause kept and the Windows remedy given", win)
 	}
+	// A volume that is not a local drive is said to be one, whatever it reports.
+	remote := &UnsupportedFileSystemError{Path: "S:\\plan.md", FileSystem: "NTFS", Platform: "windows", NotLocal: true}
+	if m := remote.Error(); !strings.Contains(m, "not a local drive") || strings.Contains(m, "on a NTFS file system") {
+		t.Fatalf("%v: want the volume called not local, not an NTFS file system", m)
+	}
+	// A refused write says it was not written, a refused read that it was not read.
+	if w := (&UnsupportedFileSystemError{Path: "/s/p", FileSystem: "nfs", Platform: "linux", Written: true}).Error(); !strings.Contains(w, "was not written") || strings.Contains(w, "was not read.") {
+		t.Fatalf("%v: want it worded as a write", w)
+	}
 	var typed *UnsupportedFileSystemError
 	if wrapped := fmt.Errorf("artifacts: %w", err); !errors.As(wrapped, &typed) || typed.FileSystem != "nfs" {
 		t.Fatalf("errors.As through a wrap = %v, %+v", wrapped, typed)

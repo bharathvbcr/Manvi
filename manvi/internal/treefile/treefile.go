@@ -538,7 +538,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	}
 	same, err := unchangedAcross(before, named, after)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("treefile: confirming %q: %w", name, err)
 	}
 	if !same {
 		return nameReplaced, nil
