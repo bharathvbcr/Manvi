@@ -389,3 +389,51 @@ func TestLockFirstUseUnderContentionNeverFails(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+// Every cause that says a single link could not be confirmed, rather than that
+// the file could not be read, carries ErrCannotConfirmSingleLink, which the
+// artifact store words "could not verify": the platform's own lack of a way
+// (errNoNameLinkCount) and a confirmation step the platform answers it does
+// not support. A step's other failures, and the typed file-system refusal,
+// keep their own meaning.
+func TestEveryCauseThatCannotConfirmASingleLinkSaysSo(t *testing.T) {
+	if !errors.Is(errNoNameLinkCount, ErrCannotConfirmSingleLink) {
+		t.Fatalf("errNoNameLinkCount = %v; want ErrCannotConfirmSingleLink", errNoNameLinkCount)
+	}
+	unsupported := errors.Join(errors.New("the step"), errors.ErrUnsupported)
+	if err := cannotConfirm(unsupported); !errors.Is(err, ErrCannotConfirmSingleLink) || !errors.Is(err, unsupported) {
+		t.Fatalf("cannotConfirm(unsupported) = %v; want ErrCannotConfirmSingleLink, keeping the cause", err)
+	}
+	other := errors.New("an I/O error")
+	if err := cannotConfirm(other); !errors.Is(err, other) || errors.Is(err, ErrCannotConfirmSingleLink) {
+		t.Fatalf("cannotConfirm(other) = %v; want it unchanged", err)
+	}
+	typed := &UnsupportedFileSystemError{Path: "p", FileSystem: "nfs", Platform: "linux"}
+	var stillTyped *UnsupportedFileSystemError
+	if err := cannotConfirm(typed); !errors.As(err, &stillTyped) || stillTyped != typed || errors.Is(err, ErrCannotConfirmSingleLink) {
+		t.Fatalf("cannotConfirm(typed) = %v; want the typed refusal unchanged", err)
+	}
+	if cannotConfirm(nil) != nil {
+		t.Fatal("cannotConfirm(nil) is not nil")
+	}
+
+	anchor, _ := tree(t)
+	if err := os.WriteFile(filepath.Join(anchor, "entry"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	saved := nameLinkCount
+	t.Cleanup(func() { nameLinkCount = saved })
+	for i, answer := range []error{unsupported, other} {
+		nameLinkCount = func(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, error) { return 0, false, answer }
+		data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
+		if data != nil || err == nil || errors.Is(err, ErrCannotConfirmSingleLink) != (i == 0) ||
+			errors.Is(err, ErrRefused) || errors.Is(err, ErrUnsupportedFileSystem) {
+			t.Fatalf("a count that answered %v: %v, %v; want ErrCannotConfirmSingleLink only for the unsupported step", answer, data, err)
+		}
+	}
+}

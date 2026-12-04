@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -49,6 +50,31 @@ var (
 	// as "not written" gets ErrExist on the retry or a second revision.
 	ErrPublishedUnsynced = errors.New("published, durability unconfirmed")
 )
+
+// QuotePath quotes the operating-system path p for a message a person reads:
+// as strconv.Quote does, so a control character or an invisible rune in it is
+// shown escaped and the path cannot forge text around it, except that on a
+// platform whose separator is a backslash the separators are left as they are
+// (C:\Users\x reads as "C:\Users\x", not "C:\\Users\\x", which names no path
+// a Windows user would recognise). That form is used only when nothing but the
+// separators would need escaping, which Windows' own rules for names make the
+// ordinary case; any other path falls back to strconv.Quote, so the quoted form
+// never reads two ways. A name inside the tree is quoted with %q instead, as
+// every message here does: it is slash-separated and chosen by whoever named
+// the entry.
+func QuotePath(p string) string { return quotePath(p, filepath.Separator) }
+
+// quotePath is QuotePath for a platform whose separator is sep.
+func quotePath(p string, sep rune) string {
+	if sep != '\\' {
+		return strconv.Quote(p)
+	}
+	slashed := strings.ReplaceAll(p, "\\", "/")
+	if quoted := strconv.Quote(slashed); quoted[1:len(quoted)-1] == slashed {
+		return `"` + p + `"`
+	}
+	return strconv.Quote(p)
+}
 
 func refusal(name, why string) error {
 	return fmt.Errorf("%w: %q %s", ErrRefused, name, why)
@@ -239,7 +265,8 @@ type ReadOptions struct {
 	// matches ErrUnsupportedFileSystem and errors.ErrUnsupported and never
 	// ErrRefused: the three answers are a verified read, a link detected
 	// (ErrRefused) and a link that could not be verified there. A platform with
-	// no way to confirm it at all is answered errors.ErrUnsupported alone.
+	// no way to confirm it at all, or a confirmation step the platform says it
+	// cannot take, is answered ErrCannotConfirmSingleLink.
 	SingleLink bool
 }
 
@@ -438,7 +465,31 @@ var errNotThisName = errors.New("the file's one link is not the name that was lo
 // an answer: the name can be unlinked between the lookup and that count, which then
 // reads one for a file whose other name is outside the tree. A single-link read
 // there is refused.
-var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name's links together with its lookup, so a single-link read is not offered: %w", errors.ErrUnsupported)
+var errNoNameLinkCount = fmt.Errorf("treefile: this platform cannot count a name's links together with its lookup: %w", ErrCannotConfirmSingleLink)
+
+// ErrCannotConfirmSingleLink marks a single-link read this platform has no way
+// to confirm at all (no link count tied to the lookup, no change time to
+// bracket it with): could not verify, not a link detected and not a file system
+// known to be unsupported. It wraps errors.ErrUnsupported; a caller that must
+// tell it from an ordinary read's ENOTSUP or ENOSYS, which also match that,
+// asks errors.Is with this sentinel.
+var ErrCannotConfirmSingleLink = fmt.Errorf("a single-link read cannot be confirmed here: %w", errors.ErrUnsupported)
+
+// cannotConfirm marks err, from a step that confirms a name's single link (its
+// count with the lookup, the kernel's entry for the handle, the change-time
+// bracket, and on Windows the volume, ID and name-list queries), as
+// ErrCannotConfirmSingleLink where the platform answered that it does not
+// support the step (an error matching errors.ErrUnsupported: ENOTSUP, ENOSYS,
+// ERROR_NOT_SUPPORTED and the like). Such an answer says the single link could
+// not be confirmed, not that the file could not be read. Any other error, and
+// one already carrying a more precise sentinel, is returned as it is.
+func cannotConfirm(err error) error {
+	if err == nil || !errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, ErrCannotConfirmSingleLink) || errors.Is(err, ErrUnsupportedFileSystem) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrCannotConfirmSingleLink, err)
+}
 
 // confirmNamed reports whether name below root is still the file f (whose Stat is
 // info) and has exactly one link. "One link" and "the in-tree name is this file"
@@ -509,7 +560,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 		// Its own message names the file, the file system and the remedy.
 		return 0, err
 	case err != nil:
-		return 0, fmt.Errorf("treefile: counting the links of %q with its lookup: %w", name, err)
+		return 0, fmt.Errorf("treefile: counting the links of %q with its lookup: %w", name, cannotConfirm(err))
 	case !known:
 		return 0, errNoNameLinkCount
 	case n > 1:
@@ -527,7 +578,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	// not.
 	still, err := handleStillNamed(root, f, name)
 	if err != nil {
-		return 0, fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, err)
+		return 0, fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, cannotConfirm(err))
 	}
 	if !still {
 		return nameReplaced, nil
@@ -538,7 +589,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	}
 	same, err := unchangedAcross(before, named, after)
 	if err != nil {
-		return 0, fmt.Errorf("treefile: confirming %q: %w", name, err)
+		return 0, fmt.Errorf("treefile: confirming %q: %w", name, cannotConfirm(err))
 	}
 	if !same {
 		return nameReplaced, nil

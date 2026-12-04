@@ -3,6 +3,7 @@ package treefile
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Linux file-system magic numbers, the f_type statfs(2) reports, as
@@ -73,16 +74,17 @@ func linuxFileSystemName(magic uint32) string {
 //     entry is never found again through them.
 //   - every other unix: none, since neither guarantee has been verified there.
 func singleLinkFileSystemAllowed(goos, name string) bool {
-	switch goos {
-	case "darwin", "ios":
-		return name == "apfs"
-	case "linux", "android":
-		switch name {
-		case "ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "f2fs":
-			return true
-		}
-	}
-	return false
+	return slices.Contains(singleLinkFileSystems[goos], name)
+}
+
+// singleLinkFileSystems is the allow-list singleLinkFileSystemAllowed decides
+// by, per GOOS, in the names handleFileSystem gives; a GOOS that is not here
+// allows none.
+var singleLinkFileSystems = map[string][]string{
+	"darwin":  {"apfs"},
+	"ios":     {"apfs"},
+	"linux":   {"ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "f2fs"},
+	"android": {"ext2/ext3/ext4", "xfs", "btrfs", "tmpfs", "f2fs"},
 }
 
 // ErrUnsupportedFileSystem marks a single-link read that was not made because
@@ -125,6 +127,8 @@ type UnsupportedFileSystemError struct {
 func (e *UnsupportedFileSystemError) Error() string {
 	where := fmt.Sprintf("on a %s file system (%s)", e.FileSystem, e.Platform)
 	switch {
+	case e.NotLocal && e.FileSystem == "":
+		where = fmt.Sprintf("on a volume that is not a local drive, which did not name its file system (%s)", e.Platform)
 	case e.NotLocal:
 		where = fmt.Sprintf("on a volume that is not a local drive, which reports %s (%s)", e.FileSystem, e.Platform)
 	case e.FileSystem == "":
@@ -134,14 +138,23 @@ func (e *UnsupportedFileSystemError) Error() string {
 	if e.OnWrite {
 		did = "was not written, because it could not be read back"
 	}
-	msg := fmt.Sprintf("treefile: %q %s. This is a safety refusal, not a bad or corrupt file: it is %s, "+
+	msg := fmt.Sprintf("treefile: %s %s. This is a safety refusal, not a bad or corrupt file: it is %s, "+
 		"where it cannot be confirmed that the file's only link is its name in the tree, so a hard link to a file "+
 		"outside the tree cannot be ruled out. Move the artifact store or checkout to a supported file system: %s",
-		e.Path, did, where, supportedFileSystems(e.Platform))
+		quotePath(e.Path, separatorOn(e.Platform)), did, where, supportedFileSystems(e.Platform))
 	if e.Cause != nil {
 		msg += " (" + e.Cause.Error() + ")"
 	}
 	return msg
+}
+
+// separatorOn is the path separator of the platform goos, whose path a refusal
+// names (Path is a path on Platform, the GOOS the read ran on).
+func separatorOn(goos string) rune {
+	if goos == "windows" {
+		return '\\'
+	}
+	return '/'
 }
 
 // Unwrap gives ErrUnsupportedFileSystem, and the platform's own answer where

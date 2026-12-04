@@ -3,7 +3,6 @@
 package treefile
 
 import (
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -19,9 +18,14 @@ func countNameLinks(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, erro
 // unsupported: without a count from the lookup a single-link read has already
 // failed closed before it is asked, and if it ever were asked, it must not pass.
 func unchangedAcross(_, _, _ fs.FileInfo) (bool, error) {
-	return false, fmt.Errorf("treefile: this platform has no change time to confirm a name's lookup with: %w", errors.ErrUnsupported)
+	return false, fmt.Errorf("treefile: this platform has no change time to confirm a name's lookup with: %w", ErrCannotConfirmSingleLink)
 }
 
 // singleLinkFileSystem refuses here: no count can be tied to a lookup, so a file
 // published to be read single-link could never be read back.
 func singleLinkFileSystem(*os.Root, *os.File, string) error { return errNoNameLinkCount }
+
+// probeDirectory answers what a read or a publish here answers
+// (errNoNameLinkCount): a single link cannot be confirmed on this platform,
+// which is could not be determined, not a file system to move the store off.
+func probeDirectory(*os.Root) (string, error) { return "", errNoNameLinkCount }

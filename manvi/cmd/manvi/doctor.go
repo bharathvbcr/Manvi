@@ -13,9 +13,11 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -163,6 +165,7 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		_, _ = fmt.Fprintf(out, "  state dir       REFUSED: %s\n", hygiene.EscapeLine(stateRefusal.Error()))
 		_, _ = fmt.Fprintln(out, "                  the store, the index and the code graph were not probed, and nothing was")
 		_, _ = fmt.Fprintln(out, "                  created or written through it; commands that keep state will refuse")
+		_, _ = fmt.Fprintln(out, "  artifact fs     NOT PROBED: the state directory was refused")
 	} else {
 		client := storeClient()
 		// Closed when the probe is done: doctor is a command, not a long-lived
@@ -179,6 +182,12 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		}
 
 		reportDevMap(out, ctx, mapClient(projectRoot()))
+
+		if store, err := newArtifactStore(); err != nil {
+			_, _ = fmt.Fprintf(out, "  artifact fs     NOT PROBED: the artifact store was refused: %s\n", hygiene.EscapeLine(err.Error()))
+		} else {
+			reportArtifactFileSystem(out, store)
+		}
 	}
 
 	reportMCPDoctor(out, reg, projectRoot())
@@ -470,4 +479,40 @@ func staleSuffix(status *devmap.Status) string {
 		return ""
 	}
 	return " — STALE, built before the current working tree"
+}
+
+// probeArtifactFileSystem is the artifact store's probe of its own file
+// system; a variable so a test can stand in for one that cannot be asked.
+var probeArtifactFileSystem = (*artifacts.Store).ProbeFileSystem
+
+// reportArtifactFileSystem says whether the artifact store is on a file system
+// where its entries can be read and written single-link, with the same decision
+// every read and write of the store takes, asked of the directory those reach
+// (newArtifactStore's, from its anchor and through no link). It creates
+// nothing: a store that does not exist yet is answered for the nearest
+// directory that does, which is where it would be made, and the line says so,
+// only when the probe did answer for that directory.
+//
+// Three answers, never confused: supported; REFUSED, which is what every
+// artifact read and write will answer there (the reason names the file system
+// and the remedy); and UNDETERMINED, which is not a pass. Like every other row
+// that is not a pass, neither changes doctor's exit status: the report is the
+// answer.
+func reportArtifactFileSystem(out io.Writer, store *artifacts.Store) {
+	probe, err := probeArtifactFileSystem(store)
+	var refused *treefile.UnsupportedFileSystemError
+	switch {
+	case err == nil:
+		_, _ = fmt.Fprintf(out, "  artifact fs     supported: %s at %s\n", hygiene.EscapeLine(probe.FileSystem), hygiene.EscapeLine(probe.Probed))
+	case errors.As(err, &refused):
+		_, _ = fmt.Fprintf(out, "  artifact fs     REFUSED: %s\n", hygiene.EscapeLine(err.Error()))
+		_, _ = fmt.Fprintln(out, "                  every artifact read and write (plans, notes, lessons) will be refused there")
+	default:
+		_, _ = fmt.Fprintf(out, "  artifact fs     UNDETERMINED (not a pass): %s\n", hygiene.EscapeLine(err.Error()))
+		_, _ = fmt.Fprintln(out, "                  whether artifacts can be read and written single-link there is unknown;")
+		_, _ = fmt.Fprintln(out, "                  reads and writes that cannot confirm it will refuse")
+	}
+	if probe.Ancestor {
+		_, _ = fmt.Fprintf(out, "                  %s does not exist yet; probed its nearest existing directory\n", hygiene.EscapeLine(probe.Dir))
+	}
 }

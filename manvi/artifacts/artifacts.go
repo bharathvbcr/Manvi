@@ -126,6 +126,15 @@ func newStore(anchor, rel string) (*Store, error) {
 	return &Store{dir: dir, anchor: anchor, rel: rel}, nil
 }
 
+// ProbeFileSystem asks, creating nothing, whether the store's entries can be
+// read and written single-link on the file system that holds its directory,
+// reaching that directory as every read and write does: from the store's anchor,
+// through no link (treefile.ProbeSingleLinkFileSystemUnder). A store not made
+// yet is answered for the directory it would be made in.
+func (s *Store) ProbeFileSystem() (treefile.FileSystemProbe, error) {
+	return treefile.ProbeSingleLinkFileSystemUnder(s.anchor, s.rel)
+}
+
 // syncFile is the durability step of a write, a variable so a test can make it
 // fail. Nothing else assigns it.
 var syncFile = func(f *os.File) error { return f.Sync() }
@@ -736,11 +745,13 @@ func readContained(root *os.Root, rel string, limit int64, load bool) ([]byte, e
 // made, as opposed to one that found the entry wrong (ErrRefused), one that
 // knows the file system cannot make it (ErrUnsupportedFileSystem, worded on
 // its own) or an ordinary failure to read: the platform cannot tie a count to
-// the lookup or has no change time (errors.ErrUnsupported), the name kept
+// the lookup or has no change time (ErrCannotConfirmSingleLink), the name kept
 // changing (ErrUnstable), a Windows volume's locality could not be told, or
-// which file system holds the file could not be asked.
+// which file system holds the file could not be asked. Only treefile's own
+// sentinels: errors.ErrUnsupported is not asked, because an ordinary read's
+// ENOTSUP, EOPNOTSUPP or ENOSYS matches it too, and that is could-not-read.
 func couldNotVerify(err error) bool {
-	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, treefile.ErrUnstable) ||
+	return errors.Is(err, treefile.ErrCannotConfirmSingleLink) || errors.Is(err, treefile.ErrUnstable) ||
 		errors.Is(err, treefile.ErrVolumeLocalityUnknown) || errors.Is(err, treefile.ErrFileSystemUnknown)
 }
 
@@ -945,7 +956,7 @@ func (s *Store) dirFor(full string, create bool) (dir *os.Root, leaf string, err
 	}
 	rel, err := filepath.Rel(absDir, absFull)
 	if err != nil || !filepath.IsLocal(rel) {
-		return nil, "", fmt.Errorf("artifacts: %q is not inside the store", full)
+		return nil, "", fmt.Errorf("artifacts: %s is not inside the store", treefile.QuotePath(full))
 	}
 	dir, err = openDirNamed(s.anchor, s.rel, filepath.Dir(rel), mode)
 	return dir, filepath.Base(rel), err

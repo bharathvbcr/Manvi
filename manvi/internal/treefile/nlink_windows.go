@@ -180,7 +180,7 @@ func localDrive(h windows.Handle) (bool, error) {
 	// the path's own length and two more units always hold it.
 	volume := make([]uint16, len(path)+2)
 	if err := windows.GetVolumePathName(&path[0], &volume[0], uint32(len(volume))); err != nil { // #nosec G115 -- len(path) is at most MAX_LONG_PATH units (finalPath)
-		return false, fmt.Errorf("finding the volume of %q: %w", windows.UTF16ToString(path), err)
+		return false, fmt.Errorf("finding the volume of %s: %w", QuotePath(windows.UTF16ToString(path)), err)
 	}
 	switch windows.GetDriveType(&volume[0]) {
 	case windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE:
@@ -250,9 +250,9 @@ func directoryFacts(root *os.Root, dir string) (dirFacts, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			// Not wrapped: the directory's absence is a failed lookup of the name, and
 			// wrapping it would let it read as fs.ErrNotExist for the file.
-			return dirFacts{}, fmt.Errorf("looking up the directory %q of the name: %s", dir, err.Error())
+			return dirFacts{}, fmt.Errorf("looking up the directory %s of the name: %s", QuotePath(dir), err.Error())
 		}
-		return dirFacts{}, fmt.Errorf("looking up the directory %q of the name: %w", dir, err)
+		return dirFacts{}, fmt.Errorf("looking up the directory %s of the name: %w", QuotePath(dir), err)
 	}
 	var (
 		facts dirFacts
@@ -272,7 +272,7 @@ func directoryFacts(root *os.Root, dir string) (dirFacts, error) {
 		})
 	}
 	if err = errors.Join(err, qErr, d.Close()); err != nil {
-		return dirFacts{}, fmt.Errorf("identifying the directory %q: %w", dir, err)
+		return dirFacts{}, fmt.Errorf("identifying the directory %s: %w", QuotePath(dir), err)
 	}
 	return facts, nil
 }
@@ -339,5 +339,55 @@ func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
 	if errors.Is(err, errNotThisName) {
 		return fmt.Errorf("%w: %w", errStageNotNamed, err)
 	}
-	return err
+	return cannotConfirm(err)
+}
+
+// errLinkListUnproven is a volume on which a single-link read would ask for the
+// file's names with the 128-bit class only (linkPolicyFor: a volume that is not
+// a local NTFS or FAT-family drive). Whether it answers is known only when a
+// file is read, so a probe of a directory cannot say it is supported.
+var errLinkListUnproven = errors.New("whether this volume lists a file's names is known only when a file on it is read")
+
+// probeDirectory asks the volume that holds the directory root what a
+// single-link read there would do, from what a read asks first: the file
+// system's own report and whether the drive is local (policyFor). A local
+// FAT-family drive (no hard links) or a local NTFS drive is supported; a
+// volume whose locality could not be told, or one that would be asked for the
+// 128-bit list alone, cannot be determined without a file to read.
+func probeDirectory(root *os.Root) (string, error) {
+	d, err := root.Open(".")
+	if err != nil {
+		return "", fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, root.Name(), err)
+	}
+	defer func() { _ = d.Close() }()
+	raw, err := d.SyscallConn()
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
+	}
+	var (
+		facts    volumeFacts
+		local    bool
+		localErr error
+		queries  error
+	)
+	if err := raw.Control(func(fd uintptr) {
+		h := windows.Handle(fd)
+		if facts, _, queries = fileVolume(h); queries != nil {
+			return
+		}
+		local, localErr = localDrive(h)
+	}); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
+	}
+	if queries != nil {
+		return "", fmt.Errorf("%w: %w", ErrFileSystemUnknown, queries)
+	}
+	policy, err := policyFor(facts, local, localErr)
+	switch {
+	case err != nil:
+		return facts.fileSystem, err
+	case policy == policyNoHardLinks || policy == policyFullIDThen64:
+		return facts.fileSystem, nil
+	}
+	return facts.fileSystem, fmt.Errorf("a %s volume that is not a local NTFS or FAT drive: %w", facts.fileSystem, errLinkListUnproven)
 }

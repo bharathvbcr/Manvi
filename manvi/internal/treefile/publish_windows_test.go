@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 // publishAnswering publishes "entry" with SingleLink into a fresh tree while the
@@ -97,5 +99,25 @@ func TestASingleLinkPublishOnTheRunnersVolumeReadsBack(t *testing.T) {
 	}
 	if data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true}); err != nil || string(data) != "data" {
 		t.Fatalf("read back = %q, %v", data, err)
+	}
+}
+
+// A volume that answers a confirmation query with ERROR_NOT_SUPPORTED (the
+// volume or ID query, raw) refuses the write as could-not-confirm
+// (ErrCannotConfirmSingleLink, which the artifact store words "could not
+// verify"), not as an ordinary failure, and publishes nothing.
+func TestAPublishAVolumeCannotConfirmIsCouldNotConfirm(t *testing.T) {
+	if !errors.Is(windows.ERROR_NOT_SUPPORTED, errors.ErrUnsupported) {
+		t.Skip("ERROR_NOT_SUPPORTED does not match errors.ErrUnsupported on this Go")
+	}
+	left, err := publishAnswering(t, func(*os.Root, string) error {
+		return fmt.Errorf("asking the volume what it is: %w", windows.ERROR_NOT_SUPPORTED)
+	})
+	var typed *UnsupportedFileSystemError
+	if !errors.Is(err, ErrCannotConfirmSingleLink) || !errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.As(err, &typed) || errors.Is(err, ErrRefused) {
+		t.Fatalf("Publish = %v; want ErrCannotConfirmSingleLink keeping ERROR_NOT_SUPPORTED", err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("a refused publish left %q", left)
 	}
 }
