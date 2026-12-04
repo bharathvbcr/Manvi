@@ -527,9 +527,17 @@ func TestAHoldInASubdirectoryRefusesTheRootButNotASibling(t *testing.T) {
 // for the checkout to be released"). A run that has not chosen its own budget
 // must keep being asked however slow the store is between the hold and the
 // confirmation.
+//
+// The slow store call is stood in for by waiting until the provider has been
+// asked twice the shipped budget, which a reaper that has given up never is
+// (it asks at most the budget, plus the run's own Close): a count, not a sleep,
+// so a loaded runner cannot let the old fixture through. Only then is the exit
+// confirmed.
 func TestAReaperStillAsksAfterASlowStoreCallBetweenTheHoldAndTheConfirmation(t *testing.T) {
 	root, session, m := heldRun(t, map[string]string{"CLAUDE.md": "project rules\n"})
-	time.Sleep(2 * reapInterval * time.Duration(productionReapAttempts))
+	waitFor(t, "the provider to be asked twice the shipped budget", func() bool {
+		return int(session.closes.Load()) >= 2*productionReapAttempts
+	})
 	session.confirmed.Store(true)
 	waitFor(t, "the checkout to be released", func() bool { return m.runner.HarnessBusy(root) == nil })
 }
@@ -537,9 +545,8 @@ func TestAReaperStillAsksAfterASlowStoreCallBetweenTheHoldAndTheConfirmation(t *
 // A revision the store keeps refusing is retried a bounded number of times and
 // then logged for the operator, not dropped into a job error nothing reads.
 func TestARevisionTheStoreKeepsRefusingIsLoggedAfterBoundedRetries(t *testing.T) {
-	prevBackoff := reviseBackoff
-	reviseBackoff = time.Millisecond
-	t.Cleanup(func() { reviseBackoff = prevBackoff })
+	// reviseBackoff is left alone: a revision from an earlier test can still be
+	// retrying and reads it, so writing it here is a data race under -race.
 	logged := captureLog(t)
 	root, session, m, fault := advPlainRun(t, 0, liveGroup)
 	job := heldCheckout(t, m).job
@@ -591,9 +598,8 @@ type writerFunc func([]byte) (int, error)
 // (run 45862166263: "the revision was attempted 2 times, want 3"). The run's
 // own revision is parked at its third attempt here while that line arrives.
 func TestAnotherRevisionsLogLineDoesNotStandInForThisRunsRevision(t *testing.T) {
-	prevBackoff := reviseBackoff
-	reviseBackoff = time.Millisecond
-	t.Cleanup(func() { reviseBackoff = prevBackoff })
+	// reviseBackoff is left alone: a revision from an earlier test can still be
+	// retrying and reads it, so writing it here is a data race under -race.
 	logged := captureLog(t)
 	root, session, m, fault := advPlainRun(t, 0, liveGroup)
 	job := heldCheckout(t, m).job

@@ -39,14 +39,17 @@ func unconfirmedLifecycle(t *testing.T, root string, session **managedTestSessio
 	t.Helper()
 	var atStart atomic.Value
 	var starts atomic.Int32
-	m := harnessLifecycle(t, root, "claude", &atStart, &starts)
-	prevInterval := reapInterval
+	// Restored before the runner is built, so after its Close: t.Cleanup is
+	// LIFO, and a run still ending when the test ends reads both when it takes
+	// its hold. A test that set its own maxReapAttempts did so before this call
+	// and keeps it.
+	prevInterval, prevAttempts := reapInterval, maxReapAttempts
+	t.Cleanup(func() { reapInterval, maxReapAttempts = prevInterval, prevAttempts })
 	reapInterval = 5 * time.Millisecond
-	t.Cleanup(func() { reapInterval = prevInterval })
 	if maxReapAttempts == productionReapAttempts {
 		maxReapAttempts = math.MaxInt
-		t.Cleanup(func() { maxReapAttempts = productionReapAttempts })
 	}
+	m := harnessLifecycle(t, root, "claude", &atStart, &starts)
 	m.runner.factory = func(ctx context.Context, o codingagent.Options) (ManagedSession, error) {
 		s := m.fixtureSession(ctx, o)
 		s.withRequest = false
