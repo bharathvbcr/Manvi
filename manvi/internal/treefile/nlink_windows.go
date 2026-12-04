@@ -325,14 +325,19 @@ func unanswered(status error) bool {
 // whose name and attributes could come from two moments.
 func unchangedAcross(_, _, _ fs.FileInfo) (bool, error) { return true, nil }
 
-// singleLinkFileSystem asks f's volume, as a read would (countNameLinks), whether
-// a single-link read of f, whose name below root is name, can be confirmed
-// there. Only the refusals are kept: a file just created has one name, and the
-// count itself is the read's to take.
+// errStageNotNamed is a file just created in a directory whose own list of
+// names does not show it there: what a read of it would decide cannot be told.
+var errStageNotNamed = errors.New("the file just created is not listed under its name in its directory")
+
+// singleLinkFileSystem asks f's volume, as a read would (nameLinkCount, which is
+// countNameLinks), whether a single-link read of f, whose name below root is
+// name, can be confirmed there. f was just created, so it has one name, in
+// root: an answer that its one name is elsewhere (errNotThisName) is not that,
+// and fails closed rather than passing.
 func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
-	_, _, err := countNameLinks(root, f, nil, name)
+	_, _, err := nameLinkCount(root, f, nil, name)
 	if errors.Is(err, errNotThisName) {
-		return nil
+		return fmt.Errorf("%w: %w", errStageNotNamed, err)
 	}
 	return err
 }

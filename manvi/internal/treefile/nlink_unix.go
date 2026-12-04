@@ -44,7 +44,7 @@ func countNameLinks(root *os.Root, f *os.File, named fs.FileInfo, name string) (
 func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
 	fileSystem, err := fileSystemOf(f)
 	if err != nil {
-		return fmt.Errorf("asking which file system holds it: %w", err)
+		return fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
 	}
 	if !singleLinkFileSystemAllowed(runtime.GOOS, fileSystem) {
 		return &UnsupportedFileSystemError{
@@ -59,7 +59,7 @@ func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
 // errNoChangeTime is a stat that carries no change time, so the name's lookup
 // cannot be bracketed (see unchangedAcross). It fails the read closed, as
 // unsupported, rather than sending it round until it is reported unstable.
-var errNoChangeTime = fmt.Errorf("treefile: a stat carried no change time, so the name's lookup cannot be confirmed as one observation: %w", errors.ErrUnsupported)
+var errNoChangeTime = fmt.Errorf("a stat carried no change time, so the name's lookup cannot be confirmed as one observation: %w", errors.ErrUnsupported)
 
 // unchangedAcross reports whether the file's status did not change between the
 // handle's stat taken before the name was looked up (before), the lookup's own
@@ -78,4 +78,16 @@ func unchangedAcross(before, named, after fs.FileInfo) (bool, error) {
 		return false, errNoChangeTime
 	}
 	return sameChangeTime(b, n) && sameChangeTime(n, a), nil
+}
+
+// StubFileSystemForTest makes every single-link decision in this process, read
+// and publish, see the file system named name, and returns the function that
+// puts the real question back. It exists so a test in another package (the
+// artifact store, lessons) can drive a real refused write or read end to end on
+// a host whose file system is allowed; nothing outside tests calls it. It is
+// not safe to use from parallel tests.
+func StubFileSystemForTest(name string) (restore func()) {
+	saved := fileSystemOf
+	fileSystemOf = func(*os.File) (string, error) { return name, nil }
+	return func() { fileSystemOf = saved }
 }

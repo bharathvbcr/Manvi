@@ -347,7 +347,7 @@ func TestAPublishForASingleLinkReadOnARefusedFileSystemLeavesNothing(t *testing.
 	}{{"entry", false}, {"kept", true}} {
 		err := Publish(root, c.name, []byte("new"), PublishOptions{Replace: c.replace, SingleLink: true})
 		var typed *UnsupportedFileSystemError
-		if !errors.As(err, &typed) || !typed.Written || typed.FileSystem != "nfs" ||
+		if !errors.As(err, &typed) || !typed.OnWrite || typed.FileSystem != "nfs" ||
 			typed.Path != filepath.Join(anchor, c.name) || errors.Is(err, ErrRefused) {
 			t.Fatalf("%s: %v (%+v); want the typed refusal of the write, naming the file", c.name, err, typed)
 		}

@@ -94,6 +94,12 @@ func singleLinkFileSystemAllowed(goos, name string) bool {
 // returns for it is an *UnsupportedFileSystemError.
 var ErrUnsupportedFileSystem = fmt.Errorf("treefile: the file system cannot confirm a single-link read: %w", errors.ErrUnsupported)
 
+// ErrFileSystemUnknown marks a single-link read or publish that could not ask
+// which file system holds the file (fstatfs failed): its single link could not
+// be verified, which is neither a link detected nor a file system known to be
+// unsupported. The platform's error is wrapped beside it.
+var ErrFileSystemUnknown = errors.New("could not ask which file system holds it")
+
 // UnsupportedFileSystemError is a single-link read refused, for safety, on a
 // file system that cannot confirm it. errors.Is matches it to
 // ErrUnsupportedFileSystem and errors.ErrUnsupported, never to ErrRefused.
@@ -108,9 +114,9 @@ type UnsupportedFileSystemError struct {
 	// NotLocal is a Windows volume known not to be a local drive, which is
 	// refused whatever file system it reports (see linkPolicyFor).
 	NotLocal bool
-	// Written is a publish refused before its name landed (PublishOptions.SingleLink),
-	// rather than a read.
-	Written bool
+	// OnWrite is a refusal that happened on a write (PublishOptions.SingleLink):
+	// nothing was published. Without it the refusal was of a read.
+	OnWrite bool
 	// Cause is what the platform answered, where there was more than the name of
 	// the file system (on Windows, ErrLinkListUnsupported); nil otherwise.
 	Cause error
@@ -125,7 +131,7 @@ func (e *UnsupportedFileSystemError) Error() string {
 		where = "on " + e.Platform + ", where no file system is supported"
 	}
 	did := "was not read"
-	if e.Written {
+	if e.OnWrite {
 		did = "was not written, because it could not be read back"
 	}
 	msg := fmt.Sprintf("treefile: %q %s. This is a safety refusal, not a bad or corrupt file: it is %s, "+

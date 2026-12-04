@@ -71,7 +71,7 @@ type fileID128 [16]byte
 // detected (ErrRefused). A read returns it as the Cause of an
 // *UnsupportedFileSystemError. It is not ErrUnstable: retrying will not change
 // the volume.
-var ErrLinkListUnsupported = fmt.Errorf("treefile: the volume supports hard links but did not list the file's names, so a single-link read cannot be confirmed: %w", errors.ErrUnsupported)
+var ErrLinkListUnsupported = fmt.Errorf("the volume supports hard links but did not list the file's names, so a single-link read cannot be confirmed: %w", errors.ErrUnsupported)
 
 // linkList reads one answer in layout l: buf is the buffer, information the byte
 // count the query reported writing (IO_STATUS_BLOCK.Information), and overflow
@@ -200,7 +200,7 @@ func linkPolicyFor(v volumeFacts) linkPolicy {
 // file system without hard links, or NTFS) and that could not be told. It is not
 // ErrLinkListUnsupported: the volume may well list names; this read could not
 // learn which way to ask.
-var ErrVolumeLocalityUnknown = errors.New("treefile: could not tell whether the volume is local, so a single-link read cannot be confirmed")
+var ErrVolumeLocalityUnknown = errors.New("could not tell whether the volume is local, so a single-link read cannot be confirmed")
 
 // policyFor decides how a file's names are counted from what the file's own
 // volume reports (file: its file system name and hard-link flag; file.local is

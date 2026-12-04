@@ -53,7 +53,7 @@ func (s *newOnUnsupportedStore) Get(name string) (*artifacts.Artifact, error) {
 
 func (s *newOnUnsupportedStore) Create(name, _ string, _ artifacts.Metadata) (*artifacts.Artifact, error) {
 	s.creates++
-	return nil, fmt.Errorf("artifacts: %w", &artifacts.UnsupportedFileSystemError{Path: "/store/" + name, FileSystem: "nfs", Platform: "linux", Written: true})
+	return nil, fmt.Errorf("artifacts: %w", &artifacts.UnsupportedFileSystemError{Path: "/store/" + name, FileSystem: "nfs", Platform: "linux", OnWrite: true})
 }
 
 func (s *newOnUnsupportedStore) UpdateIfRevision(string, string, *artifacts.Metadata, int) (*artifacts.Artifact, error) {
@@ -63,12 +63,14 @@ func (s *newOnUnsupportedStore) UpdateIfRevision(string, string, *artifacts.Meta
 
 // A first lesson on such a store is refused when it is written, at once, with
 // the typed reason, instead of being written and then refused on every later
-// save.
+// save. This pins save's handling of the refusal (one Get, one Create, no
+// retry, the error returned as it came); that the store really refuses the
+// write is TestSaveOnARealRefusedStoreStoresNothing's.
 func TestSaveOfANewLessonOnAnUnsupportedFileSystemIsRefusedAtTheWrite(t *testing.T) {
 	st := &newOnUnsupportedStore{}
 	_, _, err := save(st, "gitpulse", "sess-1", parsed(t))
 	var typed *artifacts.UnsupportedFileSystemError
-	if !errors.As(err, &typed) || !typed.Written || strings.Contains(err.Error(), "kept changing") {
+	if !errors.As(err, &typed) || !typed.OnWrite || strings.Contains(err.Error(), "kept changing") {
 		t.Fatalf("save = %v; want the typed refusal of the write", err)
 	}
 	if st.gets != 1 || st.creates != 1 || st.updates != 0 {

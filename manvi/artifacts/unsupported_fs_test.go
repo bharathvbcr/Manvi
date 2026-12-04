@@ -162,21 +162,18 @@ func TestCreateOnAnUnsupportedFileSystemWritesNothing(t *testing.T) {
 			t.Errorf("%s was published without asking whether it can be read back single-link", name)
 		}
 		asked++
-		return &treefile.UnsupportedFileSystemError{Path: filepath.Join(dir.Name(), name), FileSystem: "nfs", Platform: "linux", Written: true}
+		return &treefile.UnsupportedFileSystemError{Path: filepath.Join(dir.Name(), name), FileSystem: "nfs", Platform: "linux", OnWrite: true}
 	}
 	_, err := s.Create("a.md", "content", Metadata{Summary: "a"})
 	var typed *UnsupportedFileSystemError
-	if !errors.Is(err, ErrUnsupportedFileSystem) || !errors.As(err, &typed) || !typed.Written || errors.Is(err, ErrExists) {
+	if !errors.Is(err, ErrUnsupportedFileSystem) || !errors.As(err, &typed) || !typed.OnWrite || errors.Is(err, ErrExists) {
 		t.Fatalf("Create = %v; want the typed refusal of the write", err)
 	}
 	if asked != 1 {
 		t.Fatalf("published %d times; the content's refusal must stop the record's write", asked)
 	}
-	for _, name := range []string{"a.md", "a.md" + metaSuffix} {
-		if _, err := os.Lstat(filepath.Join(s.dir, name)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("%s was left behind: %v", name, err)
-		}
-	}
+	// The stub never touched the disk; what a real refused write leaves is
+	// TestARealRefusedCreateLeavesNoEntry's (unix).
 	publishTree = saved
 	if arts, err := s.List(); err != nil || len(arts) != 0 {
 		t.Fatalf("List after a refused Create = %v, %v; want an empty store", arts, err)
@@ -191,7 +188,7 @@ func TestAnEntryThatCouldNotBeVerifiedIsNotCalledRefused(t *testing.T) {
 	s := storeWith(t, "a.md", "b.md")
 	savedRead, savedCheck := readTree, checkTree
 	t.Cleanup(func() { readTree, checkTree = savedRead, savedCheck })
-	cause := fmt.Errorf("treefile: counting the links of %q with its lookup: asking which file system holds it: %w", "a.md", syscall.EIO)
+	cause := fmt.Errorf("treefile: counting the links of %q with its lookup: %w: %w", "a.md", treefile.ErrFileSystemUnknown, syscall.EIO)
 	readTree = func(root *os.Root, rel string, o treefile.ReadOptions) ([]byte, error) {
 		if strings.HasPrefix(rel, "a.md") {
 			return nil, cause
@@ -223,5 +220,36 @@ func TestAnEntryThatCouldNotBeVerifiedIsNotCalledRefused(t *testing.T) {
 	checkTree = func(*os.Root, string, treefile.ReadOptions) error { return refusedErr }
 	if _, err := s.Get("a.md"); !errors.Is(err, treefile.ErrRefused) || !strings.Contains(err.Error(), "refusing to read") {
 		t.Fatalf("Get of a link detected = %v; want the refusal", err)
+	}
+}
+
+// An ordinary failure to read an entry is worded as that, not as a single-link
+// check that could not be made, and keeps its cause.
+func TestAnEntryThatCouldNotBeReadIsNotCalledUnverified(t *testing.T) {
+	s := storeWith(t, "a.md")
+	savedRead := readTree
+	t.Cleanup(func() { readTree = savedRead })
+	readTree = func(*os.Root, string, treefile.ReadOptions) ([]byte, error) {
+		return nil, fmt.Errorf("treefile: reading %q: %w", "a.md", syscall.EIO)
+	}
+	_, err := s.Get("a.md")
+	if !errors.Is(err, syscall.EIO) || errors.Is(err, treefile.ErrRefused) || errors.Is(err, ErrUnsupportedFileSystem) {
+		t.Fatalf("Get = %v; want its cause alone", err)
+	}
+	if m := err.Error(); !strings.Contains(m, "could not read") || strings.Contains(m, "could not verify") || strings.Contains(m, "refusing") {
+		t.Fatalf("Get = %v; want it worded as could-not-read", m)
+	}
+	// Each could-not-verify cause is worded as one.
+	for _, cause := range []error{
+		treefile.ErrUnstable,
+		treefile.ErrVolumeLocalityUnknown,
+		fmt.Errorf("no count with the lookup: %w", errors.ErrUnsupported),
+		fmt.Errorf("%w: %w", treefile.ErrFileSystemUnknown, syscall.EIO),
+	} {
+		readTree = func(*os.Root, string, treefile.ReadOptions) ([]byte, error) { return nil, cause }
+		_, err := s.Get("a.md")
+		if !errors.Is(err, cause) || !strings.Contains(err.Error(), "could not verify that") || strings.Contains(err.Error(), "could not read") {
+			t.Errorf("Get with %v = %v; want could-not-verify, keeping the cause", cause, err)
+		}
 	}
 }

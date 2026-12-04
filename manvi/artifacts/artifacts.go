@@ -262,6 +262,12 @@ func (s *Store) contentPath(cleanName string) string {
 // An error that matches ErrPublishedUnsynced is not a failure: the artifact is
 // written and readable, and the returned *Artifact is non-nil beside it. See
 // that sentinel.
+//
+// On a file system where the store could not read the artifact back
+// single-link, Create is refused with an *UnsupportedFileSystemError (OnWrite)
+// before anything is published: no entry and no content or record. Empty
+// directories this write created on the way, and their directory-lock files,
+// may remain; they are not entries, and List does not show them.
 func (s *Store) Create(name, content string, meta Metadata) (*Artifact, error) {
 	clean, err := s.sanitizeName(name)
 	if err != nil {
@@ -718,11 +724,24 @@ func readContained(root *os.Root, rel string, limit int64, load bool) ([]byte, e
 		// Something was found wrong with the entry: a link, a second hard link,
 		// not a regular file, over the limit.
 		return nil, fmt.Errorf("artifacts: refusing to read %q: %w", rel, err)
+	case couldNotVerify(err):
+		// Nothing was found wrong with it, and nothing was confirmed either.
+		return nil, fmt.Errorf("artifacts: could not verify that %q is a single-link file (%w)", rel, err)
 	}
-	// Nothing was found wrong with it, and nothing was confirmed either: the
-	// file system could not be asked, the platform cannot tie a count to the
-	// lookup, the volume's locality could not be told, the name kept changing.
-	return nil, fmt.Errorf("artifacts: could not verify that %q is a single-link file (%w)", rel, err)
+	// An ordinary failure to read it (permissions, I/O), not about its links.
+	return nil, fmt.Errorf("artifacts: could not read %q: %w", rel, err)
+}
+
+// couldNotVerify reports whether err is a single-link check that could not be
+// made, as opposed to one that found the entry wrong (ErrRefused), one that
+// knows the file system cannot make it (ErrUnsupportedFileSystem, worded on
+// its own) or an ordinary failure to read: the platform cannot tie a count to
+// the lookup or has no change time (errors.ErrUnsupported), the name kept
+// changing (ErrUnstable), a Windows volume's locality could not be told, or
+// which file system holds the file could not be asked.
+func couldNotVerify(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, treefile.ErrUnstable) ||
+		errors.Is(err, treefile.ErrVolumeLocalityUnknown) || errors.Is(err, treefile.ErrFileSystemUnknown)
 }
 
 // readTree, checkTree and publishTree are treefile's ReadFile, Check and
@@ -734,9 +753,12 @@ var (
 	publishTree = treefile.Publish
 )
 
-// ErrUnsupportedFileSystem marks a read the store did not make because its file
-// system cannot confirm that an entry's one link is its name in the store
-// (treefile.ErrUnsupportedFileSystem). It is not ErrRefused-style damage: the
+// ErrUnsupportedFileSystem marks a read or a write the store did not make
+// because its file system cannot confirm that an entry's one link is its name
+// in the store (treefile.ErrUnsupportedFileSystem). A refused write
+// (UnsupportedFileSystemError.OnWrite) publishes neither the entry nor its
+// record; directories the write made on the way, and their lock files, can
+// remain, empty of entries. It is not ErrRefused-style damage: the
 // entry was not found wrong, the store is on a file system where it cannot be
 // checked. It matches errors.ErrUnsupported; errors.As with
 // *UnsupportedFileSystemError gives the file system and the path.
