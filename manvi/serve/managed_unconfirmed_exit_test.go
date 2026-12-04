@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,16 +25,31 @@ import (
 // refused; the restore is not executed while held; a later confirmation restores
 // and releases; HarnessBusy refuses while held.
 
+// productionReapAttempts is the reaper's budget as shipped, read before any test
+// changes it. With reapInterval at 5ms below it is 300ms of wall clock, which a
+// store call between the hold and a test confirming the exit can outlast on a
+// loaded runner, after which nothing is asking and nothing is released. A test
+// that has not set its own maxReapAttempts is given one it cannot exhaust: the
+// reaper then ends with the runner's Close, as it does in production.
+var productionReapAttempts = maxReapAttempts
+
 // unconfirmedLifecycle is a harness run whose session answers Close with the
 // given reaping state; the test flips it to confirm the exit later.
 func unconfirmedLifecycle(t *testing.T, root string, session **managedTestSession, configure ...func(*managedTestSession)) *managedLifecycle {
 	t.Helper()
 	var atStart atomic.Value
 	var starts atomic.Int32
-	m := harnessLifecycle(t, root, "claude", &atStart, &starts)
-	prevInterval := reapInterval
+	// Restored before the runner is built, so after its Close: t.Cleanup is
+	// LIFO, and a run still ending when the test ends reads both when it takes
+	// its hold. A test that set its own maxReapAttempts did so before this call
+	// and keeps it.
+	prevInterval, prevAttempts := reapInterval, maxReapAttempts
+	t.Cleanup(func() { reapInterval, maxReapAttempts = prevInterval, prevAttempts })
 	reapInterval = 5 * time.Millisecond
-	t.Cleanup(func() { reapInterval = prevInterval })
+	if maxReapAttempts == productionReapAttempts {
+		maxReapAttempts = math.MaxInt
+	}
+	m := harnessLifecycle(t, root, "claude", &atStart, &starts)
 	m.runner.factory = func(ctx context.Context, o codingagent.Options) (ManagedSession, error) {
 		s := m.fixtureSession(ctx, o)
 		s.withRequest = false
