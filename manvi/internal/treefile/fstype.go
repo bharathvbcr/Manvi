@@ -85,13 +85,66 @@ func singleLinkFileSystemAllowed(goos, name string) bool {
 	return false
 }
 
-// unsupportedFileSystem is the refusal of a single-link read on a file system
-// singleLinkFileSystemAllowed does not allow. It wraps errors.ErrUnsupported, as
-// errNoNameLinkCount does: the file is not refused for what it is, the platform
-// cannot confirm it.
-func unsupportedFileSystem(goos, name string) error {
-	if name == "" {
-		return fmt.Errorf("treefile: a single-link read is not offered on %s, where no file system is known to let a name's links be confirmed with its lookup: %w", goos, errors.ErrUnsupported)
+// ErrUnsupportedFileSystem marks a single-link read that was not made because
+// the file system holding the file cannot confirm that the file's one link is
+// its in-tree name (singleLinkFileSystemAllowed, and on Windows a volume that
+// does not list a file's names). It is neither a verified read nor a link
+// detected (ErrRefused): nothing was found wrong with the file, its single link
+// could not be proven there. It wraps errors.ErrUnsupported. The error a read
+// returns for it is an *UnsupportedFileSystemError.
+var ErrUnsupportedFileSystem = fmt.Errorf("treefile: the file system cannot confirm a single-link read: %w", errors.ErrUnsupported)
+
+// UnsupportedFileSystemError is a single-link read refused, for safety, on a
+// file system that cannot confirm it. errors.Is matches it to
+// ErrUnsupportedFileSystem and errors.ErrUnsupported, never to ErrRefused.
+type UnsupportedFileSystemError struct {
+	// Path is the file that was not read.
+	Path string
+	// FileSystem names the file system, as the platform reports it; empty where
+	// it was not asked, because no file system on Platform is supported.
+	FileSystem string
+	// Platform is the GOOS the read ran on.
+	Platform string
+	// Cause is what the platform answered, where there was more than the name of
+	// the file system (on Windows, ErrLinkListUnsupported); nil otherwise.
+	Cause error
+}
+
+func (e *UnsupportedFileSystemError) Error() string {
+	where := fmt.Sprintf("on a %s file system (%s)", e.FileSystem, e.Platform)
+	if e.FileSystem == "" {
+		where = "on " + e.Platform + ", where no file system is supported"
 	}
-	return fmt.Errorf("treefile: a single-link read is not offered on a %s file system on %s, where a name's links cannot be confirmed with its lookup: %w", name, goos, errors.ErrUnsupported)
+	msg := fmt.Sprintf("treefile: %q was not read. This is a safety refusal, not a bad or corrupt file: it is %s, "+
+		"where it cannot be confirmed that the file's only link is its name in the tree, so a hard link to a file "+
+		"outside the tree cannot be ruled out. Move the artifact store or checkout to a supported file system: %s",
+		e.Path, where, supportedFileSystems(e.Platform))
+	if e.Cause != nil {
+		msg += " (" + e.Cause.Error() + ")"
+	}
+	return msg
+}
+
+// Unwrap gives ErrUnsupportedFileSystem, and the platform's own answer where
+// there is one.
+func (e *UnsupportedFileSystemError) Unwrap() []error {
+	if e.Cause == nil {
+		return []error{ErrUnsupportedFileSystem}
+	}
+	return []error{ErrUnsupportedFileSystem, e.Cause}
+}
+
+// supportedFileSystems lists, for a refusal's remedy, the file systems a
+// single-link read is offered on.
+func supportedFileSystems(goos string) string {
+	const unix = "APFS on macOS; ext2/ext3/ext4, xfs, btrfs, tmpfs or f2fs on Linux"
+	switch goos {
+	case "darwin", "ios":
+		return "APFS"
+	case "linux", "android":
+		return "ext2/ext3/ext4, xfs, btrfs, tmpfs or f2fs"
+	case "windows":
+		return "a local NTFS drive, or a local FAT, FAT32 or exFAT drive"
+	}
+	return "none on " + goos + " yet (" + unix + ")"
 }

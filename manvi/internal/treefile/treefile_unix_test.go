@@ -197,8 +197,12 @@ func TestASingleLinkReadOnAFileSystemItCannotConfirmFailsClosedAsUnsupported(t *
 	if data != nil || !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, ErrRefused) || errors.Is(err, ErrUnstable) {
 		t.Fatalf("read %q, %v: want unsupported", data, err)
 	}
-	if !strings.Contains(err.Error(), "nfs") {
-		t.Fatalf("%v: want the file system named", err)
+	var typed *UnsupportedFileSystemError
+	if !errors.As(err, &typed) || typed.FileSystem != "nfs" || typed.Path != filepath.Join(anchor, "entry") {
+		t.Fatalf("%v (%+v): want an *UnsupportedFileSystemError naming nfs and the file", err, typed)
+	}
+	if !strings.Contains(err.Error(), "nfs") || !strings.Contains(err.Error(), filepath.Join(anchor, "entry")) {
+		t.Fatalf("%v: want the file system and the path named", err)
 	}
 	if err := Check(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true}); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("Check: %v; want unsupported", err)
@@ -242,5 +246,55 @@ func TestAStatWithoutAChangeTimeIsUnsupported(t *testing.T) {
 		if same || !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, ErrUnstable) {
 			t.Errorf("stat %d without a change time = %v, %v; want unsupported", i, same, err)
 		}
+	}
+}
+
+// The three answers a single-link read gives never share an error value or a
+// message: a verified read, a link detected (ErrRefused) and a link that could
+// not be verified because the file system cannot confirm it
+// (ErrUnsupportedFileSystem). A caller tells them apart with errors.Is and
+// errors.As alone.
+func TestASingleLinkReadAnswersVerifiedLinkDetectedOrUnsupportedAndNeverConfusesThem(t *testing.T) {
+	anchor, outside := tree(t)
+	if err := os.WriteFile(filepath.Join(anchor, "single"), []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outside, "secret")
+	if err := os.WriteFile(secret, []byte("outside data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(secret, filepath.Join(anchor, "linked")); err != nil {
+		t.Skipf("hard links are not available: %v", err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	o := ReadOptions{Limit: 1 << 10, SingleLink: true}
+
+	data, err := ReadFile(root, "single", o)
+	if err != nil || string(data) != "inside" {
+		t.Fatalf("verified: %q, %v", data, err)
+	}
+
+	_, linked := ReadFile(root, "linked", o)
+	var typed *UnsupportedFileSystemError
+	if !errors.Is(linked, ErrRefused) || errors.Is(linked, ErrUnsupportedFileSystem) ||
+		errors.Is(linked, errors.ErrUnsupported) || errors.As(linked, &typed) {
+		t.Fatalf("link detected: %v; want ErrRefused alone", linked)
+	}
+
+	saved := fileSystemOf
+	t.Cleanup(func() { fileSystemOf = saved })
+	fileSystemOf = func(*os.File) (string, error) { return "nfs", nil }
+	_, unsupported := ReadFile(root, "single", o)
+	if !errors.Is(unsupported, ErrUnsupportedFileSystem) || !errors.Is(unsupported, errors.ErrUnsupported) ||
+		!errors.As(unsupported, &typed) || errors.Is(unsupported, ErrRefused) {
+		t.Fatalf("unsupported: %v; want ErrUnsupportedFileSystem, errors.ErrUnsupported and the type, never ErrRefused", unsupported)
+	}
+	if linked.Error() == unsupported.Error() || strings.Contains(unsupported.Error(), "refused:") ||
+		strings.Contains(linked.Error(), "safety refusal, not a bad") {
+		t.Fatalf("the two messages are not distinct:\n%v\n%v", linked, unsupported)
 	}
 }

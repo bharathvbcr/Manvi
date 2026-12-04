@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
 	"syscall"
 )
@@ -19,15 +20,20 @@ var fileSystemOf = handleFileSystem
 // the lookup that gave its identity (named, the lookup's lstat), which
 // confirmNamed brackets with the handle's change time. It first asks which file
 // system holds f, and fails closed, unsupported, on one where that confirmation
-// is not known to hold (singleLinkFileSystemAllowed). known is false only if the
+// is not known to hold (singleLinkFileSystemAllowed), with an
+// *UnsupportedFileSystemError. known is false only if the
 // lookup carries no stat, which does not happen on unix.
-func countNameLinks(_ *os.Root, f *os.File, named fs.FileInfo, _ string) (n uint64, known bool, err error) {
-	name, err := fileSystemOf(f)
+func countNameLinks(root *os.Root, f *os.File, named fs.FileInfo, name string) (n uint64, known bool, err error) {
+	fileSystem, err := fileSystemOf(f)
 	if err != nil {
 		return 0, false, fmt.Errorf("asking which file system holds it: %w", err)
 	}
-	if !singleLinkFileSystemAllowed(runtime.GOOS, name) {
-		return 0, false, unsupportedFileSystem(runtime.GOOS, name)
+	if !singleLinkFileSystemAllowed(runtime.GOOS, fileSystem) {
+		return 0, false, &UnsupportedFileSystemError{
+			Path:       filepath.Join(root.Name(), filepath.FromSlash(name)),
+			FileSystem: fileSystem,
+			Platform:   runtime.GOOS,
+		}
 	}
 	st, isStat := named.Sys().(*syscall.Stat_t)
 	if !isStat {

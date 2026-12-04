@@ -234,8 +234,12 @@ type ReadOptions struct {
 	// one being appended to, can therefore be answered with ErrUnstable. A file
 	// system on which the confirmation is not known to hold (on unix, anything
 	// but APFS on macOS and ext2/3/4, xfs, btrfs, tmpfs or f2fs on Linux; see
-	// singleLinkFileSystemAllowed) is answered with an error wrapping
-	// errors.ErrUnsupported, as is a platform with no way to confirm it.
+	// singleLinkFileSystemAllowed; on Windows, a volume that does not list a
+	// file's names) is answered with an *UnsupportedFileSystemError, which
+	// matches ErrUnsupportedFileSystem and errors.ErrUnsupported and never
+	// ErrRefused: the three answers are a verified read, a link detected
+	// (ErrRefused) and a link that could not be verified there. A platform with
+	// no way to confirm it at all is answered errors.ErrUnsupported alone.
 	SingleLink bool
 }
 
@@ -501,6 +505,9 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	switch {
 	case errors.Is(err, errNotThisName):
 		return nameReplaced, nil
+	case errors.Is(err, ErrUnsupportedFileSystem):
+		// Its own message names the file, the file system and the remedy.
+		return 0, err
 	case err != nil:
 		return 0, fmt.Errorf("treefile: counting the links of %q with its lookup: %w", name, err)
 	case !known:

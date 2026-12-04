@@ -108,6 +108,13 @@ func countNameLinks(root *os.Root, f *os.File, _ fs.FileInfo, name string) (uint
 		return 0, false, err
 	}
 	switch {
+	case errors.Is(queries, ErrLinkListUnsupported):
+		return 0, false, &UnsupportedFileSystemError{
+			Path:       filepath.Join(root.Name(), filepath.FromSlash(name)),
+			FileSystem: facts.fileSystem,
+			Platform:   "windows",
+			Cause:      queries,
+		}
 	case queries != nil:
 		return 0, false, queries
 	case serial != dir.serial || file.volume != dir.id.volume:

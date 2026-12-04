@@ -2,6 +2,7 @@ package treefile
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -81,14 +82,33 @@ func TestLinuxFileSystemsAreNamedFromTheirMagic(t *testing.T) {
 }
 
 func TestARefusedFileSystemIsUnsupportedAndNamed(t *testing.T) {
-	err := unsupportedFileSystem("linux", "nfs")
-	if !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, ErrRefused) || errors.Is(err, ErrUnstable) {
-		t.Fatalf("%v: want unsupported, neither a refusal of the file nor a race", err)
+	err := error(&UnsupportedFileSystemError{Path: "/store/plan.md", FileSystem: "nfs", Platform: "linux"})
+	if !errors.Is(err, errors.ErrUnsupported) || !errors.Is(err, ErrUnsupportedFileSystem) {
+		t.Fatalf("%v: want ErrUnsupportedFileSystem and errors.ErrUnsupported", err)
 	}
-	if !strings.Contains(err.Error(), "nfs") || !strings.Contains(err.Error(), "linux") {
-		t.Fatalf("%v: want the file system and the platform named", err)
+	if errors.Is(err, ErrRefused) || errors.Is(err, ErrUnstable) {
+		t.Fatalf("%v: want neither a refusal of the file nor a race", err)
 	}
-	if err := unsupportedFileSystem("freebsd", ""); !errors.Is(err, errors.ErrUnsupported) || !strings.Contains(err.Error(), "freebsd") {
-		t.Fatalf("%v: want unsupported, naming the platform", err)
+	for _, want := range []string{"/store/plan.md", "nfs", "linux", "safety refusal", "not a bad or corrupt file",
+		"Move the artifact store or checkout", "ext2/ext3/ext4, xfs, btrfs, tmpfs or f2fs"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%v: want %q in it", err, want)
+		}
+	}
+	// On a platform where no file system is asked about, the platform is named
+	// instead, and the remedy says where single-link reads are offered.
+	other := &UnsupportedFileSystemError{Path: "/store/plan.md", Platform: "freebsd"}
+	if !errors.Is(other, ErrUnsupportedFileSystem) || !strings.Contains(other.Error(), "freebsd") || !strings.Contains(other.Error(), "APFS on macOS") {
+		t.Fatalf("%v: want it unsupported, naming the platform and where reads are offered", other)
+	}
+	// What the platform answered stays matchable.
+	cause := errors.New("the volume did not list the file's names")
+	win := &UnsupportedFileSystemError{Path: "C:\\store\\plan.md", FileSystem: "FAT32", Platform: "windows", Cause: cause}
+	if !errors.Is(win, cause) || !errors.Is(win, ErrUnsupportedFileSystem) || !strings.Contains(win.Error(), "NTFS") {
+		t.Fatalf("%v: want its cause kept and the Windows remedy given", win)
+	}
+	var typed *UnsupportedFileSystemError
+	if wrapped := fmt.Errorf("artifacts: %w", err); !errors.As(wrapped, &typed) || typed.FileSystem != "nfs" {
+		t.Fatalf("errors.As through a wrap = %v, %+v", wrapped, typed)
 	}
 }
