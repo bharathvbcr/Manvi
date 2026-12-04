@@ -1025,6 +1025,13 @@ func (c *Client) send(ctx context.Context, method string, params any) (int64, ch
 		return 0, nil, c.closedReason()
 	}
 	if !c.Alive() {
+		// Alive turns false when stdout ends, which the read loop marks before
+		// it has waited for stderr (so that a released call finds the client
+		// already dead). A call in that window would be told the server had
+		// exited with whatever diagnostics had been read so far, often none.
+		// The wait is the one the read loop itself is in: it ends when the read
+		// loop does, at the latest stderrDrainBound, and at once when it has.
+		c.awaitExit(ctx)
 		return 0, nil, fmt.Errorf("mcp: server %s has exited%s", c.cfg.Name, c.diagnosticsSuffix())
 	}
 
