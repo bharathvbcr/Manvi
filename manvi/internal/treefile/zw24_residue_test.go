@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -397,6 +399,7 @@ func TestAnOutsideFileIsNeverReadWhileTheInTreeNameIsChurned(t *testing.T) {
 	if leaks != 0 {
 		t.Fatalf("%d of %d reads returned the outside file while its in-tree name was unlinked and relinked", leaks, reads)
 	}
+	t.Logf("0 of %d reads returned the outside file", reads)
 }
 
 // A name replaced by an unrelated regular file after the handle was opened and
@@ -522,5 +525,277 @@ func TestTheLookupsOwnLinkCountRefusesWhatTheHandlesCountMissed(t *testing.T) {
 	afterLinkCount = func() { _ = os.Link(secret, entry) }
 	if data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true}); err == nil {
 		t.Fatalf("read %q although the name had two links at the lookup", data)
+	}
+}
+
+// hook installs fn as the hook the variable at p names, restoring it when the
+// test ends.
+func hook(t *testing.T, p *func(), fn func()) {
+	t.Helper()
+	saved := *p
+	t.Cleanup(func() { *p = saved })
+	*p = fn
+}
+
+// once is a hook that runs step on its first call only and reports step's error,
+// so an interleaving that did not happen fails the test instead of passing it.
+func once(t *testing.T, what string, step func() error) func() {
+	done := false
+	return func() {
+		if done {
+			return
+		}
+		done = true
+		if err := step(); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+}
+
+// onceLogged is once that also appends what to ran when its step runs, so a test
+// can tell which steps of an interleaving happened.
+func onceLogged(t *testing.T, ran *[]string, what string, step func() error) func() {
+	return once(t, what, func() error {
+		*ran = append(*ran, what)
+		return step()
+	})
+}
+
+// outsideEntry is a tree whose name rel (one or two segments) is a hard link to a
+// file outside it.
+func outsideEntry(t *testing.T, rel string) (root *os.Root, entry, secret string) {
+	t.Helper()
+	anchor, outside := tree(t)
+	secret = filepath.Join(outside, "secret")
+	if err := os.WriteFile(secret, []byte("outside data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry = filepath.Join(anchor, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(entry), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(secret, entry); err != nil {
+		t.Skipf("hard links are not available: %v", err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root, entry, secret
+}
+
+// The Windows CI leak, injected rather than raced. The in-tree name is unlinked
+// before the handle is counted (one link), relinked before the name is looked up
+// (the same file), and unlinked again after the lookup. A reader that takes the
+// name's identity from the lookup and its count from anything later sees "one link,
+// still this name" for a file whose other name is outside the tree.
+//
+// All three steps must run on every platform. On unix the lookup's own stat
+// counts two links, so the read is refused; this test passed on unix before the
+// fix too, because unix never took the recount, and it is here to hold that. On
+// Windows it exercises the Windows confirmation: the handle's count reads one
+// after the first unlink (so the third step is reached), and the file's own list
+// of names, read after the third step, still shows two, so the read is refused
+// with two links. NTFS on the windows-latest runner did exactly that (verify run
+// 47188571251: all three steps ran, refused with 2 hard links), consistent with
+// the unlinked name the handle was opened through staying in the list while that
+// handle is open. A file system whose list drops it at once would show one name
+// outside the tree instead (errNotThisName), and the retried read would find the
+// name gone or unstable; both outcomes are accepted, and logged.
+// errNotThisName itself is reached directly by
+// TestAFileWhoseOneNameIsInAnotherDirectoryIsNotTheName.
+func TestAnOutsideFileIsNeverReadWhenTheNameIsUnlinkedAgainAfterTheLookup(t *testing.T) {
+	for _, rel := range []string{"entry", "sub/entry"} {
+		t.Run(strings.ReplaceAll(rel, "/", "_"), func(t *testing.T) {
+			root, entry, secret := outsideEntry(t, rel)
+			var ran []string
+			hook(t, &beforeLinkCount, onceLogged(t, &ran, "unlink before the count", func() error { return os.Remove(entry) }))
+			hook(t, &afterLinkCount, onceLogged(t, &ran, "relink before the lookup", func() error { return os.Link(secret, entry) }))
+			hook(t, &afterNameLookup, onceLogged(t, &ran, "unlink after the lookup", func() error { return os.Remove(entry) }))
+			data, err := ReadFile(root, rel, ReadOptions{Limit: 1 << 10, SingleLink: true})
+			if string(data) == "outside data" {
+				t.Fatalf("read %q, %v: the outside file was read through a name unlinked after its lookup", data, err)
+			}
+			all := []string{"unlink before the count", "relink before the lookup", "unlink after the lookup"}
+			if !slices.Equal(ran, all) {
+				t.Fatalf("steps that ran: %q; want all three, in order", ran)
+			}
+			if runtime.GOOS == "windows" {
+				t.Logf("steps that ran: %q; outcome on this file system: %v", ran, err)
+				if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrUnstable) && !errors.Is(err, ErrRefused) {
+					t.Fatalf("read %q, %v: want the name refused, reported gone or unstable", data, err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrRefused) {
+				t.Fatalf("read %q, %v: want a refusal of the two links the lookup counted", data, err)
+			}
+		})
+	}
+}
+
+// The same interleaving where the lookup reports no count, which is what every
+// platform without one does: the handle must not be counted again in its place,
+// because that count comes from a moment the name was not looked at. Before the
+// fix the name was also relinked after the read, so that a check of identity
+// alone passed there too; now the read fails closed before it.
+func TestWithoutACountFromTheLookupTheReadFailsClosedRatherThanRecountingTheHandle(t *testing.T) {
+	root, entry, secret := outsideEntry(t, "entry")
+	saved := nameLinkCount
+	t.Cleanup(func() { nameLinkCount = saved })
+	nameLinkCount = func(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, error) { return 0, false, nil }
+	var ran []string
+	hook(t, &beforeLinkCount, onceLogged(t, &ran, "unlink before the count", func() error { return os.Remove(entry) }))
+	hook(t, &afterLinkCount, onceLogged(t, &ran, "relink before the lookup", func() error { return os.Link(secret, entry) }))
+	hook(t, &afterNameLookup, onceLogged(t, &ran, "unlink after the lookup", func() error { return os.Remove(entry) }))
+	hook(t, &afterRead, onceLogged(t, &ran, "relink after the read", func() error { return os.Link(secret, entry) }))
+	data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
+	if !errors.Is(err, errors.ErrUnsupported) || data != nil {
+		t.Fatalf("read %q, %v (steps that ran: %q): with no count from the lookup the read must fail closed as unsupported", data, err, ran)
+	}
+	// It failed closed at the count, after the lookup, so the read and the relink
+	// after it never happened.
+	if want := []string{"unlink before the count", "relink before the lookup", "unlink after the lookup"}; !slices.Equal(ran, want) {
+		t.Fatalf("steps that ran: %q; want %q", ran, want)
+	}
+}
+
+// After the read the name is looked at again, and its count is read through the name:
+// the same file under the same name with a second link is not a single-link file,
+// whenever the link appeared.
+func TestAFileGivenASecondLinkDuringTheReadIsRefused(t *testing.T) {
+	anchor, outside := tree(t)
+	entry := filepath.Join(anchor, "entry")
+	if err := os.WriteFile(entry, []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(outside, "probe")
+	if err := os.Link(entry, probe); err != nil {
+		t.Skipf("hard links are not available: %v", err)
+	}
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	hook(t, &afterRead, once(t, "linking outside during the read", func() error {
+		return os.Link(entry, filepath.Join(outside, "copy"))
+	}))
+	data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
+	if !errors.Is(err, ErrRefused) || data != nil {
+		t.Fatalf("read %q, %v: a file with a second link when the read finished was not refused", data, err)
+	}
+}
+
+// After the read the name must still be the file that was read. A name unlinked
+// during the read is gone; one replaced once is read again and the new file
+// returned; one replaced on every attempt is unstable. The old bytes are never
+// returned as the name's.
+func TestANameChangedDuringTheReadIsNotReturnedAsTheOldFile(t *testing.T) {
+	anchor, _ := tree(t)
+	entry := filepath.Join(anchor, "entry")
+	if err := os.WriteFile(entry, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	opts := ReadOptions{Limit: 1 << 10, SingleLink: true}
+	replace := func(with string) func() error {
+		return func() error {
+			return errors.Join(os.Remove(entry), os.WriteFile(entry, []byte(with), 0o600))
+		}
+	}
+
+	hook(t, &afterRead, once(t, "replacing the name during the read", replace("new")))
+	if data, err := ReadFile(root, "entry", opts); err != nil || string(data) != "new" {
+		t.Fatalf("a read whose name was replaced once during it = %q, %v; want the new file", data, err)
+	}
+
+	afterRead = func() {
+		if err := replace("again")(); err != nil {
+			t.Errorf("replacing the name during the read: %v", err)
+		}
+	}
+	if data, err := ReadFile(root, "entry", opts); !errors.Is(err, ErrUnstable) || data != nil {
+		t.Fatalf("a name replaced during every read = %q, %v; want ErrUnstable", data, err)
+	}
+
+	afterRead = once(t, "unlinking the name during the read", func() error { return os.Remove(entry) })
+	if data, err := ReadFile(root, "entry", opts); !errors.Is(err, fs.ErrNotExist) || data != nil {
+		t.Fatalf("a name unlinked during the read = %q, %v; want it reported as gone", data, err)
+	}
+}
+
+// A single-link file in a subdirectory is read: the directory its one name is in
+// is the subdirectory the name was looked up in, not the root.
+func TestASingleLinkFileInASubdirectoryIsRead(t *testing.T) {
+	anchor, _ := tree(t)
+	if err := os.Mkdir(filepath.Join(anchor, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(anchor, "sub", "entry"), []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	if data, err := ReadFile(root, "sub/entry", ReadOptions{Limit: 1 << 10, SingleLink: true}); err != nil || string(data) != "inside" {
+		t.Fatalf("read %q, %v; want the in-tree file", data, err)
+	}
+}
+
+// The name is unlinked and a new file written under it between the lookup and the
+// count, so the count is asked about a file that has just lost its only name: the
+// answer must be that the name has moved on (a retry that reads the new file),
+// never an error about the volume. On Windows that file has no path left to ask
+// about, which is why the volume is learned through the directory (artifacts'
+// TestAGetRacingAnUpdateIsNeverRefused failed with ErrLinkListUnsupported when it
+// was learned through the file, verify run 47195565753). On darwin the lookup's
+// count is the one taken with it, so the read goes ahead and the check after the
+// read sees the new file.
+func TestANameReplacedBetweenTheLookupAndTheCountIsReadAgain(t *testing.T) {
+	anchor, _ := tree(t)
+	entry := filepath.Join(anchor, "entry")
+	if err := os.WriteFile(entry, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	// events is every lookup that matched the handle and every completed read, in
+	// order; the first lookup also replaces the name.
+	var events []string
+	replace := once(t, "replace after the lookup", func() error {
+		return errors.Join(os.Remove(entry), os.WriteFile(entry, []byte("new"), 0o600))
+	})
+	hook(t, &afterNameLookup, func() { events = append(events, "lookup"); replace() })
+	hook(t, &afterRead, func() { events = append(events, "read") })
+	data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
+	if err != nil || string(data) != "new" {
+		t.Fatalf("read %q, %v (events: %q); want the new file", data, err, events)
+	}
+	if len(events) < 2 || events[0] != "lookup" {
+		t.Fatalf("events: %q; want the replacing lookup first", events)
+	}
+	// A read of the old file right after the replacing lookup means the check
+	// before the read let it through (the count came with the lookup, on darwin)
+	// and the check after the read sent it round; a second lookup first means the
+	// check before the read did (the name list on Windows, handleStillNamed on
+	// linux).
+	if events[1] == "read" {
+		t.Logf("sent round by the check after the read (events: %q)", events)
+	} else {
+		t.Logf("sent round by the check before the read (events: %q)", events)
 	}
 }

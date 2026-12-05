@@ -423,6 +423,11 @@ func save(store entryStore, library, sessionID string, r Result) (string, int, e
 			// Another writer created it between the Get and the Create. It is
 			// a revision now.
 			last = err
+		case errors.Is(err, artifacts.ErrUnsupportedFileSystem):
+			// The store's file system cannot confirm a single-link read: nothing
+			// another writer does changes that, so it is said at once, not
+			// retried into "kept changing".
+			return "", 0, err
 		default:
 			// A read that refuses is, for the instant another process's Create
 			// holds the new file under its temporary and its final name or has
