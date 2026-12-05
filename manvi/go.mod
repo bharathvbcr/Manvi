@@ -13,7 +13,7 @@ require (
 
 require (
 	github.com/awnumar/memcall v0.4.0 // indirect
-	golang.org/x/crypto v0.56.0 // indirect
+	golang.org/x/crypto v0.59.0 // indirect
 )
 
 replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator
