@@ -503,7 +503,7 @@ func RestoreLog(events []Event) (*Log, error) {
 	// that cannot be projected is not a session that resumes with a shorter
 	// history; it is a session that cannot be resumed, and the difference has
 	// to be visible at the point the operator can still choose another one.
-	if _, err := l.DeriveMessages(); err != nil {
+	if _, err := l.projected(); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -596,10 +596,11 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 
 // flushPending groups accumulated tool results into one user message.
 func (p *projection) flushPending(out *[]llm.Message) {
-	if len(p.pending) == 0 {
+	n := len(p.pending)
+	if n == 0 {
 		return
 	}
-	appendMessage(out, llm.Message{Role: llm.RoleUser, Content: p.pending})
+	appendMessage(out, llm.Message{Role: llm.RoleUser, Content: p.pending[:n:n]})
 	p.pending = nil
 }
 
@@ -1263,12 +1264,24 @@ func (l *Log) DeriveMessages() ([]llm.Message, error) {
 	return llm.CloneMessages(shared)
 }
 
+// DeriveMessagesView projects the log into the message history without
+// deep-cloning its content blocks.
+//
+// The returned top-level slice is fresh, but its ContentBlock slices,
+// ImageBlock.Data, and json.RawMessage buffers are shared read-only snapshots
+// of the log's projection. Callers must treat them as read-only and
+// copy-on-write before editing, or call DeriveMessages for an owned deep copy.
+func (l *Log) DeriveMessagesView() ([]llm.Message, error) {
+	return l.projected()
+}
+
 // projected is DeriveMessages without the copy: the returned messages share
-// their blocks with the projection, so it is only for a caller in this package
-// that reads them and lets go. That is sound because the projection never
+// their blocks with the projection, so it is only for callers that treat the
+// returned blocks as read-only. That is sound because the projection never
 // mutates a message once it is visible — appends add messages, a flush hands
-// pending over and starts a fresh slice, and a compaction replaces the whole
-// projection rather than editing it.
+// pending over and starts a fresh slice, pending is clipped to its length so
+// future ToolResult appends cannot alias caller-visible capacity, and a
+// compaction replaces the whole projection rather than editing it.
 func (l *Log) projected() ([]llm.Message, error) {
 	// Fast path: the warm projection is extended by every Append, so a
 	// steady-state step copies the slice of message headers — the blocks are
@@ -1279,8 +1292,8 @@ func (l *Log) projected() ([]llm.Message, error) {
 	if l.proj.valid {
 		out = make([]llm.Message, 0, len(l.proj.messages)+1)
 		out = append(out, l.proj.messages...)
-		if len(l.proj.pending) > 0 {
-			out = append(out, llm.Message{Role: llm.RoleUser, Content: l.proj.pending})
+		if n := len(l.proj.pending); n > 0 {
+			out = append(out, llm.Message{Role: llm.RoleUser, Content: l.proj.pending[:n:n]})
 		}
 	}
 	l.mu.RUnlock()
@@ -1309,8 +1322,8 @@ func (l *Log) projected() ([]llm.Message, error) {
 	defer l.mu.RUnlock()
 	result := make([]llm.Message, 0, len(l.proj.messages)+1)
 	result = append(result, l.proj.messages...)
-	if len(l.proj.pending) > 0 {
-		result = append(result, llm.Message{Role: llm.RoleUser, Content: l.proj.pending})
+	if n := len(l.proj.pending); n > 0 {
+		result = append(result, llm.Message{Role: llm.RoleUser, Content: l.proj.pending[:n:n]})
 	}
 	return result, nil
 }
