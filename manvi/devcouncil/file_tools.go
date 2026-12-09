@@ -482,6 +482,19 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 	if refusal != nil {
 		return *refusal
 	}
+	// Delete is pinned BEFORE policy evaluation and before any approval prompt,
+	// matching writeFile and patchFile: a directory or leaf swapped while the
+	// prompt sits open must void the removal rather than unlinking whatever the
+	// swapped path now resolves to.
+	normalizedDelete, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
+	var pinned *pinnedTarget
+	if !outside {
+		var err error
+		pinned, err = pinForOp(r.deps.Root, normalizedDelete, "remove")
+		if err != nil {
+			return tools.Errorf("%v", err)
+		}
+	}
 	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpDelete)
 	if err != nil {
 		return unavailable("policy decision", err)
@@ -494,14 +507,8 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		decision = escalated
 	}
 
-	// Delete is pinned like write: a directory swapped to an escaping symlink
-	// between evaluation and unlink would otherwise delete wherever the link
-	// points. The pin happens after escalation here — unlink has no
-	// deliberation payload — so the residual race is only the microsecond
-	// between pin and syscall, not the whole approval window.
-	normalizedDelete, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
-	if !outside {
-		if err := RemovePinned(r.deps.Root, normalizedDelete); err != nil {
+	if pinned != nil {
+		if err := pinned.Remove(); err != nil {
 			return tools.Errorf("%v", err)
 		}
 		// A path that comes back is a new file the agent has not read, and the
