@@ -519,6 +519,17 @@
   .steps li strong { color: var(--ink); }
   footer.foot { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--ink-3); }
   footer.foot a { color: var(--ink-2); }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
 </style>
 </head>
 <body>
@@ -547,7 +558,8 @@
         <p class="sub">A visual tour of how MANVI turns a language model into a coding agent you can audit: what runs where, what the policy gate decides, and why a turn can be trusted to have ended.</p>
       </div>
     </div>
-    <button class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
+    <button type="button" class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
+    <span id="themeStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
   </header>
 
   <nav class="nav-bar" aria-label="Sections">
@@ -768,7 +780,7 @@
     <h2>5. Interactive Policy &amp; Posture Simulator</h2>
     <p class="lead">Try a file write against the ladder. The trace shows which rung decided and which were never reached. This is an illustrative model of the documented ladder, not the real gate; the real one lives in <code>DevCouncil/backend/go_orchestrator/gate</code> and <code>policy</code> (imported by <code>manvi/go.mod</code>).</p>
 
-    <div class="presets" aria-label="Presets">
+    <div class="presets" role="group" aria-label="Presets">
       <button type="button" onclick="preset('src/main.go','dev','src/main.go,src/util.go','unrelated','none','tui')">In-plan write</button>
       <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','tui')">Unplanned, strict</button>
       <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','ci')">Unplanned, strict, CI</button>
@@ -780,11 +792,11 @@
       <div class="sim-controls">
         <div class="sim-field">
           <label for="simPath">Target file path</label>
-          <input type="text" id="simPath" value="src/helper.go" oninput="runSim()">
+          <input type="text" id="simPath" value="src/helper.go" oninput="scheduleSim()">
         </div>
         <div class="sim-field">
           <label for="simPosture">Harness posture</label>
-          <select id="simPosture" onchange="runSim()">
+          <select id="simPosture" onchange="runSim({ announce: true })">
             <option value="dev">dev (shipped default)</option>
             <option value="strict">strict (enforce all)</option>
             <option value="yolo">yolo (gates off)</option>
@@ -792,18 +804,18 @@
         </div>
         <div class="sim-field">
           <label for="simPlanned">Task planned files</label>
-          <input type="text" id="simPlanned" value="src/main.go,src/util.go" oninput="runSim()">
+          <input type="text" id="simPlanned" value="src/main.go,src/util.go" oninput="scheduleSim()">
         </div>
         <div class="sim-field">
           <label for="simGraph">Relation to planned files</label>
-          <select id="simGraph" onchange="runSim()">
+          <select id="simGraph" onchange="runSim({ announce: true })">
             <option value="unrelated">Unrelated subsystem</option>
             <option value="neighbour">Declared neighbour / same subsystem</option>
           </select>
         </div>
         <div class="sim-field">
           <label for="simGrant">Active grant</label>
-          <select id="simGrant" onchange="runSim()">
+          <select id="simGrant" onchange="runSim({ announce: true })">
             <option value="none">No grant</option>
             <option value="human">Human grant (G-101)</option>
             <option value="agent">Agent grant (15 min TTL)</option>
@@ -811,13 +823,14 @@
         </div>
         <div class="sim-field">
           <label for="simSession">Session (matters under strict)</label>
-          <select id="simSession" onchange="runSim()">
+          <select id="simSession" onchange="runSim({ announce: true })">
             <option value="tui">Attended TUI</option>
             <option value="ci">Unattended / CI</option>
           </select>
         </div>
       </div>
-      <div class="sim-result" id="simResult" aria-live="polite">Evaluating...</div>
+      <div id="simStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div class="sim-result" id="simResult">Evaluating...</div>
     </div>
   </section>
 
@@ -901,13 +914,15 @@ function toggleTheme() {
   const root = document.documentElement;
   const current = root.getAttribute('data-theme');
   const next = current === 'dark' ? 'light' : current === 'light' ? 'auto' : 'dark';
+  const label = next === 'auto' ? 'Auto' : next.charAt(0).toUpperCase() + next.slice(1);
   if (next === 'auto') {
     root.removeAttribute('data-theme');
-    document.querySelector('.theme-toggle').textContent = 'Theme: Auto';
   } else {
     root.setAttribute('data-theme', next);
-    document.querySelector('.theme-toggle').textContent = 'Theme: ' + next.charAt(0).toUpperCase() + next.slice(1);
   }
+  document.querySelector('.theme-toggle').textContent = 'Theme: ' + label;
+  const status = document.getElementById('themeStatus');
+  if (status) status.textContent = 'Theme set to ' + label;
 }
 
 function esc(s) {
@@ -1016,6 +1031,36 @@ function selectComponent(i) {
 }
 
 /* ---------- Policy simulator (illustrative model of the documented ladder) ---------- */
+let simTimer = null;
+let simStatusRaf = null;
+
+function announceSimStatus(msg) {
+  const status = document.getElementById('simStatus');
+  if (!status) return;
+  if (simStatusRaf !== null) {
+    cancelAnimationFrame(simStatusRaf);
+    simStatusRaf = null;
+  }
+  if (status.textContent === msg) {
+    status.textContent = '';
+    simStatusRaf = requestAnimationFrame(() => {
+      simStatusRaf = null;
+      status.textContent = msg;
+    });
+  } else {
+    status.textContent = msg;
+  }
+}
+
+function scheduleSim() {
+  runSim({ announce: false });
+  clearTimeout(simTimer);
+  simTimer = setTimeout(() => {
+    simTimer = null;
+    runSim({ announce: true });
+  }, 350);
+}
+
 function preset(path, posture, planned, graph, grant, session) {
   document.getElementById('simPath').value = path;
   document.getElementById('simPosture').value = posture;
@@ -1023,10 +1068,14 @@ function preset(path, posture, planned, graph, grant, session) {
   document.getElementById('simGraph').value = graph;
   document.getElementById('simGrant').value = grant;
   document.getElementById('simSession').value = session;
-  runSim();
+  runSim({ announce: true });
 }
 
-function runSim() {
+function runSim({ announce = false } = {}) {
+  if (announce && simTimer !== null) {
+    clearTimeout(simTimer);
+    simTimer = null;
+  }
   const path = document.getElementById('simPath').value.trim();
   const posture = document.getElementById('simPosture').value;
   const planned = document.getElementById('simPlanned').value.split(',').map(s => s.trim()).filter(Boolean);
@@ -1039,18 +1088,28 @@ function runSim() {
                  '4. Grants ledger', '5. Posture demotion', '6. Operator escalation'];
   const trace = names.map(n => ({ name: n, state: 'skip', detail: 'Not reached.' }));
   const set = (i, state, detail) => { trace[i].state = state; trace[i].detail = detail; };
-  const marks = { pass: ['✓', 'm-pass'], stop: ['✕', 'm-stop'], fire: ['!', 'm-fire'], skip: ['–', 'm-skip'] };
+  const marks = {
+    pass: ['✓', 'm-pass', 'Passed: '],
+    stop: ['✕', 'm-stop', 'Blocked: '],
+    fire: ['!', 'm-fire', 'Rule fired: '],
+    skip: ['–', 'm-skip', 'Skipped: ']
+  };
   const finish = (cls, label, rule, why) => {
     out.innerHTML =
       '<div class="sim-headline"><span class="chip ' + cls + '">' + esc(label) + '</span>' + (rule ? ' <code>' + esc(rule) + '</code>' : '') + '</div>' +
       '<p class="sim-why">' + why + '</p>' +
       '<ol class="trace">' + trace.map(t => {
         const m = marks[t.state];
-        return '<li><span class="mark ' + m[1] + '">' + m[0] + '</span><span><span class="t-name">' + esc(t.name) + '</span><span class="t-detail">' + esc(t.detail) + '</span></span></li>';
+        return '<li><span class="mark ' + m[1] + '" aria-hidden="true">' + m[0] + '</span><span><span class="sr-only">' + m[2] + '</span><span class="t-name">' + esc(t.name) + '</span><span class="t-detail">' + esc(t.detail) + '</span></span></li>';
       }).join('') + '</ol>';
+    if (announce) announceSimStatus(rule ? label + ': ' + rule : label);
   };
 
-  if (!path) { out.textContent = 'Enter a target path.'; return; }
+  if (!path) {
+    out.textContent = 'Enter a target path.';
+    if (announce) announceSimStatus('Enter a target path.');
+    return;
+  }
   const p = path.replace(/^\.\//, '');
 
   // Rung 1: root containment holds under strict and dev; yolo turns it off
@@ -1133,7 +1192,7 @@ function runSim() {
 }
 
 renderExplorer();
-runSim();
+runSim({ announce: false });
 </script>
 
 </body>
