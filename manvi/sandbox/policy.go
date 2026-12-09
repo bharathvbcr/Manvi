@@ -591,12 +591,17 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 }
 
 // BuildBwrapArgs builds Linux bubblewrap argv flags (before "-- <cmd>") for
-// workspace containment. Nonexistent paths are omitted from --tmpfs / --ro-bind
-// overlays because bwrap aborts launch on missing mount targets.
+// workspace containment. Nonexistent $HOME paths under the read-only "/" root
+// are omitted because bwrap aborts launch on missing mount targets. Protected
+// git administrative paths under writable mounts (WorktreeRoot or TmpDir) are
+// never silently skipped: existing git metadata directories are overlaid
+// read-only with --ro-bind, and uncovered absent git admin paths fail closed
+// without mutating the host repository.
 func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	if spec.WorktreeRoot == "" {
 		return nil, errors.New("sandbox: worktree root is required for bwrap")
 	}
+	writableRoots := []string{spec.WorktreeRoot}
 	args := []string{
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
@@ -605,6 +610,7 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	}
 	if spec.TmpDir != "" && spec.TmpDir != spec.WorktreeRoot {
 		args = append(args, "--bind", spec.TmpDir, spec.TmpDir)
+		writableRoots = append(writableRoots, spec.TmpDir)
 	}
 
 	// Mask existing sensitive $HOME directories (--tmpfs) and files (--ro-bind /dev/null).
@@ -632,28 +638,103 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		}
 	}
 
-	// Overlay existing git hooks, modules, core.hooksPath, config files, and .git pointer file.
+	// Overlay git metadata directories, hooks, modules, core.hooksPath, config
+	// files, and .git pointer files. Never leave nonexistent git admin paths
+	// writable under WorktreeRoot or TmpDir.
 	gitProtectedDirs, gitProtectedFiles, _ := protectedGitPaths(spec)
 	repoDotGit := ""
 	if repoRoot := gitRepoRootOf(spec); repoRoot != "" {
 		repoDotGit = filepath.Join(repoRoot, ".git")
 	}
-	for _, hdir := range gitProtectedDirs {
-		if info, err := os.Lstat(hdir); err == nil && info.IsDir() {
-			args = append(args, "--tmpfs", hdir, "--remount-ro", hdir)
+	hasGitRepo := spec.GitDir != "" || spec.GitCommonDir != "" || spec.GitPointerFile
+	if !hasGitRepo && repoDotGit != "" {
+		if _, err := os.Lstat(repoDotGit); err == nil {
+			hasGitRepo = true
 		}
 	}
-	for _, cfgFile := range gitProtectedFiles {
-		info, err := os.Lstat(cfgFile)
-		if err != nil || info.IsDir() {
+
+	var roProtected []string
+	mountedFiles := map[string]bool{}
+
+	// First, if repoDotGit is an existing non-symlink file (e.g. linked worktree
+	// pointer file), bind-mount it read-only before inspecting children under it.
+	if repoDotGit != "" {
+		if info, err := os.Lstat(repoDotGit); err == nil && !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			if spec.GitPointerFile {
+				// Preserve readable gitdir: content while making the pointer file read-only.
+				args = append(args, "--ro-bind", repoDotGit, repoDotGit)
+			} else {
+				args = append(args, "--ro-bind", "/dev/null", repoDotGit)
+			}
+			roProtected = append(roProtected, repoDotGit)
+			mountedFiles[repoDotGit] = true
+		}
+	}
+
+	// Overlay existing git metadata directories that lie inside writable mounts
+	// read-only so absent children (hooks, modules, config.worktree, commondir,
+	// etc.) cannot be created without mutating the host repository.
+	for _, metaDir := range dedupeSorted([]string{repoDotGit, spec.GitDir, spec.GitCommonDir}) {
+		if !isPathWithinAny(metaDir, writableRoots) || isPathWithinAny(metaDir, roProtected) {
 			continue
 		}
-		if spec.GitPointerFile && cfgFile == repoDotGit {
-			// Preserve readable gitdir: content while making the pointer file read-only.
-			args = append(args, "--ro-bind", cfgFile, cfgFile)
-		} else {
-			args = append(args, "--ro-bind", "/dev/null", cfgFile)
+		if info, err := os.Lstat(metaDir); err == nil && info.IsDir() {
+			args = append(args, "--ro-bind", metaDir, metaDir)
+			roProtected = append(roProtected, metaDir)
 		}
+	}
+
+	isSyntheticNonGitPath := func(p string) bool {
+		return !hasGitRepo && repoDotGit != "" && isPathWithin(p, repoDotGit)
+	}
+
+	for _, hdir := range gitProtectedDirs {
+		info, err := os.Lstat(hdir)
+		if err == nil {
+			switch {
+			case info.IsDir():
+				args = append(args, "--tmpfs", hdir, "--remount-ro", hdir)
+				roProtected = append(roProtected, hdir)
+				continue
+			case info.Mode()&os.ModeSymlink == 0:
+				args = append(args, "--ro-bind", "/dev/null", hdir)
+				roProtected = append(roProtected, hdir)
+				continue
+			}
+		}
+		if isPathWithinAny(hdir, roProtected) || !isPathWithinAny(hdir, writableRoots) || isSyntheticNonGitPath(hdir) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: cannot protect absent writable git path %q under bwrap without mutating host workspace: %w", hdir, err)
+		}
+		return nil, fmt.Errorf("sandbox: cannot protect symlinked writable git path %q under bwrap", hdir)
+	}
+
+	for _, cfgFile := range gitProtectedFiles {
+		if mountedFiles[cfgFile] {
+			continue
+		}
+		info, err := os.Lstat(cfgFile)
+		if err == nil {
+			switch {
+			case !info.IsDir() && info.Mode()&os.ModeSymlink == 0:
+				args = append(args, "--ro-bind", "/dev/null", cfgFile)
+				roProtected = append(roProtected, cfgFile)
+				continue
+			case info.IsDir():
+				args = append(args, "--tmpfs", cfgFile, "--remount-ro", cfgFile)
+				roProtected = append(roProtected, cfgFile)
+				continue
+			}
+		}
+		if isPathWithinAny(cfgFile, roProtected) || !isPathWithinAny(cfgFile, writableRoots) || isSyntheticNonGitPath(cfgFile) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: cannot protect absent writable git path %q under bwrap without mutating host workspace: %w", cfgFile, err)
+		}
+		return nil, fmt.Errorf("sandbox: cannot protect symlinked writable git path %q under bwrap", cfgFile)
 	}
 
 	if spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0)) {
@@ -1119,4 +1200,58 @@ func sortedMapKeys(set map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func isPathWithinAny(path string, roots []string) bool {
+	if path == "" {
+		return false
+	}
+	for _, root := range roots {
+		if isPathWithin(path, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPathWithin(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	if isCleanedPathWithin(filepath.Clean(path), filepath.Clean(root)) {
+		return true
+	}
+	return isCleanedPathWithin(resolveExistingPrefix(path), resolveExistingPrefix(root))
+}
+
+func isCleanedPathWithin(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// resolveExistingPrefix resolves symlinks on the longest existing ancestor of
+// path and re-attaches any nonexistent trailing components so containment checks
+// remain accurate when an absent path traverses a symlinked parent directory.
+func resolveExistingPrefix(path string) string {
+	cur := filepath.Clean(path)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(path)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }

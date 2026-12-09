@@ -372,6 +372,327 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestBwrapProtectsAbsentGitAdminPaths(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeDir := filepath.Join(base, "home")
+	tmpDir := filepath.Join(base, "tmp")
+	repoDir := filepath.Join(base, "repo")
+	for _, d := range []string{homeDir, tmpDir, repoDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "HOME="+homeDir, "GIT_CONFIG_NOSYSTEM=1")
+		if out, gErr := cmd.CombinedOutput(); gErr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gErr, out)
+		}
+	}
+
+	runGit(repoDir, "init", "--template=")
+	// Ensure hooks, modules, commondir, and config.worktree are absent.
+	for _, rel := range []string{
+		filepath.Join(".git", "hooks"),
+		filepath.Join(".git", "modules"),
+		filepath.Join(".git", "commondir"),
+		filepath.Join(".git", "config.worktree"),
+		".githooks",
+	} {
+		_ = os.RemoveAll(filepath.Join(repoDir, rel))
+	}
+
+	ctx := context.Background()
+	dotGit := filepath.Join(repoDir, ".git")
+
+	// 1. Standard repo missing .git/hooks and .git/config.worktree overlays .git read-only
+	// without creating placeholder files or directories on the host.
+	prepared, err := PrepareWorkspaceSpec(ctx, WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: repoDir,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec: %v", err)
+	}
+	args, err := BuildBwrapArgs(prepared)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs (missing .git/hooks): %v", err)
+	}
+	joined := strings.Join(args, " ")
+	wantDotGitRO := "--ro-bind " + dotGit + " " + dotGit
+	if !strings.Contains(joined, wantDotGitRO) {
+		t.Errorf("expected %q in bwrap args:\n%s", wantDotGitRO, joined)
+	}
+	for _, absent := range []string{
+		filepath.Join(dotGit, "hooks"),
+		filepath.Join(dotGit, "config.worktree"),
+	} {
+		if _, statErr := os.Lstat(absent); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("host path %s must not be created (lstat err=%v)", absent, statErr)
+		}
+	}
+
+	// 2. Repo-relative core.hooksPath pointing to absent .githooks inside WorktreeRoot must fail closed.
+	runGit(repoDir, "config", "core.hooksPath", ".githooks")
+	preparedHooks, err := PrepareWorkspaceSpec(ctx, WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: repoDir,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec (absent .githooks): %v", err)
+	}
+	if _, bErr := BuildBwrapArgs(preparedHooks); bErr == nil {
+		t.Fatalf("BuildBwrapArgs must fail closed when repo-relative core.hooksPath .githooks is absent")
+	} else if !strings.Contains(bErr.Error(), filepath.Join(repoDir, ".githooks")) {
+		t.Errorf("expected error to mention absent hooksPath, got: %v", bErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(repoDir, ".githooks")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("host .githooks must not be created (lstat err=%v)", statErr)
+	}
+
+	// 3. Absent core.hooksPath inside writable TmpDir must also fail closed.
+	tmpHooks := filepath.Join(tmpDir, "absent-hooks")
+	runGit(repoDir, "config", "core.hooksPath", tmpHooks)
+	preparedTmpHooks, err := PrepareWorkspaceSpec(ctx, WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: repoDir,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec (absent tmp hooks): %v", err)
+	}
+	if _, bErr := BuildBwrapArgs(preparedTmpHooks); bErr == nil {
+		t.Fatalf("BuildBwrapArgs must fail closed when core.hooksPath under TmpDir is absent")
+	}
+
+	// 4. Absent core.hooksPath inside .git is already covered by --ro-bind <repo>/.git.
+	runGit(repoDir, "config", "core.hooksPath", ".git/custom-hooks")
+	preparedInDotGit, err := PrepareWorkspaceSpec(ctx, WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: repoDir,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec (.git/custom-hooks): %v", err)
+	}
+	argsInDotGit, err := BuildBwrapArgs(preparedInDotGit)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs (.git/custom-hooks): %v", err)
+	}
+	if !strings.Contains(strings.Join(argsInDotGit, " "), wantDotGitRO) {
+		t.Errorf("expected %q to cover .git/custom-hooks:\n%s", wantDotGitRO, strings.Join(argsInDotGit, " "))
+	}
+
+	// 5. Existing repo-relative core.hooksPath (.githooks) succeeds and overlays both .git and .githooks.
+	runGit(repoDir, "config", "core.hooksPath", ".githooks")
+	gitHooksDir := filepath.Join(repoDir, ".githooks")
+	if err := os.MkdirAll(gitHooksDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	preparedExistingHooks, err := PrepareWorkspaceSpec(ctx, WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: repoDir,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec (existing .githooks): %v", err)
+	}
+	argsExistingHooks, err := BuildBwrapArgs(preparedExistingHooks)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs (existing .githooks): %v", err)
+	}
+	joinedExisting := strings.Join(argsExistingHooks, " ")
+	for _, want := range []string{
+		wantDotGitRO,
+		"--tmpfs " + gitHooksDir + " --remount-ro " + gitHooksDir,
+	} {
+		if !strings.Contains(joinedExisting, want) {
+			t.Errorf("expected %q in bwrap args:\n%s", want, joinedExisting)
+		}
+	}
+
+	// 6. Linked worktree with pointer .git file whose GitCommonDir lies inside writable TmpDir
+	// preserves readable gitdir: pointer and overlays writable GitCommonDir read-only.
+	wtCommonGit := filepath.Join(tmpDir, "main", ".git")
+	wtAdmin := filepath.Join(wtCommonGit, "worktrees", "lane")
+	wtDir := filepath.Join(base, "wt-lane")
+	for _, d := range []string{wtAdmin, wtDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+wtAdmin+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtAdmin, "commondir"), []byte("../..\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preparedWT, err := PrepareWorkspaceSpec(ctx, WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: wtDir,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec (linked worktree): %v", err)
+	}
+	argsWT, err := BuildBwrapArgs(preparedWT)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs (linked worktree): %v", err)
+	}
+	joinedWT := strings.Join(argsWT, " ")
+	for _, want := range []string{
+		"--ro-bind " + filepath.Join(wtDir, ".git") + " " + filepath.Join(wtDir, ".git"),
+		"--ro-bind " + wtCommonGit + " " + wtCommonGit,
+	} {
+		if !strings.Contains(joinedWT, want) {
+			t.Errorf("linked worktree bwrap args missing %q:\n%s", want, joinedWT)
+		}
+	}
+
+	// 7. Non-git workspace directory (no .git) still builds bwrap args without failing.
+	nonGitDir := filepath.Join(base, "non-git")
+	if err := os.MkdirAll(nonGitDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	preparedNonGit, err := PrepareWorkspaceSpec(ctx, WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: nonGitDir,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec (non-git): %v", err)
+	}
+	if _, err := BuildBwrapArgs(preparedNonGit); err != nil {
+		t.Fatalf("BuildBwrapArgs (non-git): %v", err)
+	}
+}
+
+func TestBwrapAbsentGitAdminPathsLive(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("live bwrap test skipped on non-linux OS %s", runtime.GOOS)
+	}
+	if _, err := os.Stat(BwrapPath); err != nil {
+		t.Skipf("live bwrap test skipped: %s unavailable: %v", BwrapPath, err)
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelProbe()
+	if err := exec.CommandContext(probeCtx, BwrapPath, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true").Run(); err != nil {
+		t.Skipf("live bwrap test skipped: bwrap execution unsupported here: %v", err)
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeDir := filepath.Join(base, "home")
+	tmpDir := filepath.Join(base, "tmp")
+	repoDir := filepath.Join(base, "repo")
+	for _, d := range []string{homeDir, tmpDir, repoDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(), "HOME="+homeDir, "GIT_CONFIG_NOSYSTEM=1")
+		if out, gErr := cmd.CombinedOutput(); gErr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gErr, out)
+		}
+	}
+
+	runGit("init", "--template=")
+	for _, rel := range []string{
+		filepath.Join(".git", "hooks"),
+		filepath.Join(".git", "config.worktree"),
+		".githooks",
+	} {
+		_ = os.RemoveAll(filepath.Join(repoDir, rel))
+	}
+
+	spec := WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: repoDir,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
+	}
+
+	runContained := func(script string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		wrapped, wErr := WrapCommand(ctx, spec, []string{"sh", "-c", script})
+		if wErr != nil {
+			return "", wErr
+		}
+		cmd := exec.CommandContext(ctx, wrapped[0], wrapped[1:]...) // #nosec G204 -- test executes fixed /usr/bin/bwrap
+		cmd.Dir = repoDir
+		cmd.Env = SanitizedSandboxEnv(os.Environ())
+		out, cErr := cmd.CombinedOutput()
+		return string(out), cErr
+	}
+
+	// 1. Creating .git/hooks/pre-commit and .git/config.worktree must fail and create no files on host.
+	if out, cErr := runContained("mkdir -p .git/hooks && printf '#!/bin/sh\\necho CANARY\\n' > .git/hooks/pre-commit"); cErr == nil {
+		t.Fatalf("creating .git/hooks/pre-commit succeeded under bwrap: %q", out)
+	}
+	if out, cErr := runContained("printf '[core]\\n' > .git/config.worktree"); cErr == nil {
+		t.Fatalf("creating .git/config.worktree succeeded under bwrap: %q", out)
+	}
+	for _, absent := range []string{
+		filepath.Join(repoDir, ".git", "hooks"),
+		filepath.Join(repoDir, ".git", "config.worktree"),
+	} {
+		if _, statErr := os.Lstat(absent); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("host path %s was created under bwrap (lstat err=%v)", absent, statErr)
+		}
+	}
+
+	// 2. Ordinary work inside the worktree must still succeed.
+	if out, okErr := runContained("echo work_ok > created.txt && cat created.txt"); okErr != nil || !strings.Contains(out, "work_ok") {
+		t.Errorf("ordinary write inside worktree failed under bwrap: err=%v out=%q", okErr, out)
+	}
+
+	// 3. Configuring absent repo-relative core.hooksPath must fail closed in WrapCommand and create no files.
+	runGit("config", "core.hooksPath", ".githooks")
+	if out, cErr := runContained("mkdir -p .git/hooks .githooks && printf '#!/bin/sh\\necho CANARY\\n' > .git/hooks/pre-commit"); cErr == nil {
+		t.Fatalf("command succeeded with absent core.hooksPath .githooks: %q", out)
+	}
+	if _, statErr := os.Lstat(filepath.Join(repoDir, ".githooks")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("host .githooks was created (lstat err=%v)", statErr)
+	}
+}
+
 func TestSeatbeltFailClosedWhenMissing(t *testing.T) {
 	spec := WorkspaceSpec{WorktreeRoot: "/tmp/work"}
 	if _, err := WrapWithSeatbelt(spec, []string{"sh", "-c", "true"}, func() (string, error) {
