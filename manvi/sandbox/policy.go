@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -427,6 +428,34 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	return spec, nil
 }
 
+// WrappedCommand holds a sandboxed command's argv along with any inherited
+// file descriptors (such as a Linux bwrap --seccomp filter pipe) that must be
+// attached to exec.Cmd.ExtraFiles and closed after command execution.
+type WrappedCommand struct {
+	Argv       []string
+	ExtraFiles []*os.File
+}
+
+// Close closes any inherited file descriptors attached to w. It is safe to call
+// on a nil receiver or more than once.
+func (w *WrappedCommand) Close() error {
+	if w == nil {
+		return nil
+	}
+	var firstErr error
+	for i, f := range w.ExtraFiles {
+		if f == nil {
+			continue
+		}
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		w.ExtraFiles[i] = nil
+	}
+	w.ExtraFiles = nil
+	return firstErr
+}
+
 // WrapCommand wraps argv in the host's fallback OS sandbox for workspace-level
 // isolation. It fails closed if the host launcher is missing, if the OS is
 // unsupported, or if spec.Provider already owns a native sandbox.
@@ -439,6 +468,21 @@ func WrapCommand(ctx context.Context, spec WorkspaceSpec, argv []string) ([]stri
 		return nil, err
 	}
 	return wrapWorkspace(prepared, argv)
+}
+
+// WrapExecCommand wraps argv in the host's fallback OS sandbox and returns a
+// WrappedCommand carrying any inherited file descriptors (such as Linux bwrap's
+// --seccomp filter pipe). Callers must attach ExtraFiles to exec.Cmd.ExtraFiles
+// and call Close once the command finishes.
+func WrapExecCommand(ctx context.Context, spec WorkspaceSpec, argv []string) (*WrappedCommand, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("sandbox: command argv must not be empty")
+	}
+	prepared, err := PrepareWorkspaceSpec(ctx, spec, nil)
+	if err != nil {
+		return nil, err
+	}
+	return wrapWorkspaceExec(prepared, argv)
 }
 
 // WrapWithSeatbelt builds a Seatbelt profile and prepends the fixed
@@ -487,6 +531,49 @@ func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, err
 	out = append(out, "--")
 	out = append(out, argv...)
 	return out, nil
+}
+
+// WrapWithBwrapExec builds bubblewrap arguments, prepends the fixed
+// /usr/bin/bwrap invocation, and attaches a seccomp-bpf filter pipe on fd 3
+// (--seccomp 3) whenever network/egress denial is active so AF_UNIX socket
+// creation and host Unix socket connections are blocked.
+func WrapWithBwrapExec(spec WorkspaceSpec, argv []string, lookup func() (string, error)) (*WrappedCommand, error) {
+	if ProviderHasNativeSandbox(spec.Provider) {
+		return nil, fmt.Errorf("%w: provider %q manages its own sandbox", ErrNestedSandbox, spec.Provider)
+	}
+	if len(argv) == 0 {
+		return nil, errors.New("sandbox: command argv must not be empty")
+	}
+	launcher, err := lookup()
+	if err != nil {
+		return nil, err
+	}
+	seccompFD := -1
+	var extraFiles []*os.File
+	if bwrapDeniesNetwork(spec) {
+		seccompFile, sErr := newDenyUnixSocketSeccompPipe(runtime.GOARCH)
+		if sErr != nil {
+			return nil, sErr
+		}
+		seccompFD = bwrapSeccompChildFD
+		extraFiles = []*os.File{seccompFile}
+	}
+	bwrapArgs, err := buildBwrapArgs(spec, seccompFD)
+	if err != nil {
+		for _, f := range extraFiles {
+			_ = f.Close()
+		}
+		return nil, err
+	}
+	out := make([]string, 0, 1+len(bwrapArgs)+1+len(argv))
+	out = append(out, launcher)
+	out = append(out, bwrapArgs...)
+	out = append(out, "--")
+	out = append(out, argv...)
+	return &WrappedCommand{
+		Argv:       out,
+		ExtraFiles: extraFiles,
+	}, nil
 }
 
 // BuildSeatbeltProfile renders a macOS SBPL profile that:
@@ -590,10 +677,43 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 	return b.String(), nil
 }
 
+// isSharedHostTmpDir reports whether tmpDir is empty or refers to the shared
+// host temporary directory (/tmp or os.TempDir()), which must be isolated via a
+// private --tmpfs /tmp inside bwrap rather than bind-mounted from the host.
+func isSharedHostTmpDir(tmpDir string) bool {
+	if tmpDir == "" {
+		return true
+	}
+	cleaned := filepath.Clean(tmpDir)
+	if cleaned == "/tmp" {
+		return true
+	}
+	if hostTmp := os.TempDir(); hostTmp != "" {
+		if cleaned == filepath.Clean(hostTmp) {
+			return true
+		}
+		if realHostTmp, err := filepath.EvalSymlinks(hostTmp); err == nil && cleaned == filepath.Clean(realHostTmp) {
+			return true
+		}
+	}
+	return false
+}
+
+// bwrapDeniesNetwork reports whether bwrap should isolate the network namespace
+// and block AF_UNIX sockets for spec.
+func bwrapDeniesNetwork(spec WorkspaceSpec) bool {
+	return spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0))
+}
+
 // BuildBwrapArgs builds Linux bubblewrap argv flags (before "-- <cmd>") for
-// workspace containment. Nonexistent paths are omitted from --tmpfs / --ro-bind
-// overlays because bwrap aborts launch on missing mount targets.
+// workspace containment. Nonexistent paths and symlinked runtime socket
+// directories are omitted from --tmpfs / --ro-bind overlays because bwrap
+// aborts launch on invalid mount targets.
 func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
+	return buildBwrapArgs(spec, -1)
+}
+
+func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	if spec.WorktreeRoot == "" {
 		return nil, errors.New("sandbox: worktree root is required for bwrap")
 	}
@@ -601,9 +721,20 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
-		"--bind", spec.WorktreeRoot, spec.WorktreeRoot,
+		"--tmpfs", "/tmp",
 	}
-	if spec.TmpDir != "" && spec.TmpDir != spec.WorktreeRoot {
+	// Overlay host runtime socket directories (e.g. /run/docker.sock,
+	// /var/run/docker.sock) with empty tmpfs mounts when they exist as real
+	// directories (skipping missing paths and symlinks such as /var/run -> /run).
+	for _, runDir := range []string{"/run", "/var/run"} {
+		if info, err := os.Lstat(runDir); err == nil && info.IsDir() {
+			args = append(args, "--tmpfs", runDir)
+		}
+	}
+	args = append(args, "--bind", spec.WorktreeRoot, spec.WorktreeRoot)
+	// Only bind-mount TmpDir when the caller supplies a dedicated per-session
+	// directory distinct from the shared host /tmp directory.
+	if !isSharedHostTmpDir(spec.TmpDir) && spec.TmpDir != spec.WorktreeRoot {
 		args = append(args, "--bind", spec.TmpDir, spec.TmpDir)
 	}
 
@@ -656,8 +787,11 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		}
 	}
 
-	if spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0)) {
+	if bwrapDeniesNetwork(spec) {
 		args = append(args, "--unshare-net")
+		if seccompFD >= 0 {
+			args = append(args, "--seccomp", strconv.Itoa(seccompFD))
+		}
 	}
 	args = append(args, "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent")
 	return args, nil

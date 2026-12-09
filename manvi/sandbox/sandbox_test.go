@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -343,6 +344,7 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 	joined := strings.Join(wrapped, " ")
 	for _, wantSubstr := range []string{
 		"--ro-bind / /",
+		"--tmpfs /tmp",
 		"--bind " + worktree + " " + worktree,
 		"--bind " + tmpDir + " " + tmpDir,
 		"--tmpfs " + filepath.Join(homeDir, ".ssh"),
@@ -363,12 +365,205 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 			t.Errorf("bwrap argv missing %q in:\n%s", wantSubstr, joined)
 		}
 	}
+	if strings.Index(joined, "--tmpfs /tmp") >= strings.Index(joined, "--bind "+worktree) {
+		t.Errorf("expected --tmpfs /tmp before --bind %s in:\n%s", worktree, joined)
+	}
+	// Existing real /run and /var/run directories must be masked with --tmpfs;
+	// missing paths or symlinks (e.g. /var/run -> /run) must be skipped.
+	for _, runDir := range []string{"/run", "/var/run"} {
+		info, lErr := os.Lstat(runDir)
+		isRealDir := lErr == nil && info.IsDir()
+		hasMask := strings.Contains(joined, "--tmpfs "+runDir)
+		if isRealDir && !hasMask {
+			t.Errorf("bwrap argv missing --tmpfs %s for existing directory:\n%s", runDir, joined)
+		}
+		if !isRealDir && hasMask {
+			t.Errorf("bwrap argv emitted --tmpfs %s for nonexistent or symlink path:\n%s", runDir, joined)
+		}
+	}
 	// Nonexistent paths must NOT receive --tmpfs or --ro-bind (which would abort bwrap launch).
 	if strings.Contains(joined, filepath.Join(homeDir, ".aws")) {
 		t.Errorf("bwrap argv emitted mount for nonexistent path ~/.aws:\n%s", joined)
 	}
 	if strings.Contains(joined, filepath.Join(homeDir, ".pypirc")) {
 		t.Errorf("bwrap argv emitted mount for nonexistent path ~/.pypirc:\n%s", joined)
+	}
+
+	// Empty TmpDir or shared host os.TempDir() must NOT be bind-mounted; /tmp stays isolated via --tmpfs /tmp.
+	for _, sharedTmp := range []string{"", "/tmp", os.TempDir()} {
+		sharedSpec := spec
+		sharedSpec.TmpDir = sharedTmp
+		args, bErr := BuildBwrapArgs(sharedSpec)
+		if bErr != nil {
+			t.Fatalf("BuildBwrapArgs(TmpDir=%q): %v", sharedTmp, bErr)
+		}
+		sharedJoined := strings.Join(args, " ")
+		if !strings.Contains(sharedJoined, "--tmpfs /tmp") {
+			t.Errorf("BuildBwrapArgs(TmpDir=%q) missing --tmpfs /tmp:\n%s", sharedTmp, sharedJoined)
+		}
+		if sharedTmp != "" && strings.Contains(sharedJoined, "--bind "+filepath.Clean(sharedTmp)+" ") {
+			t.Errorf("BuildBwrapArgs(TmpDir=%q) must not bind-mount shared host tmp:\n%s", sharedTmp, sharedJoined)
+		}
+	}
+
+	// WrapWithBwrapExec must attach a seccomp-bpf pipe on fd 3 when DenyNetwork or EgressDenyAll is active.
+	for _, tc := range []struct {
+		name        string
+		egress      EgressMode
+		denyNet     bool
+		wantSeccomp bool
+	}{
+		{name: "DenyNetwork", denyNet: true, wantSeccomp: true},
+		{name: "EgressDenyAll", egress: EgressDenyAll, wantSeccomp: true},
+		{name: "EgressOpen", egress: EgressOpen, denyNet: false, wantSeccomp: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := spec
+			s.EgressMode = tc.egress
+			s.DenyNetwork = tc.denyNet
+			wc, wErr := WrapWithBwrapExec(s, []string{"sh", "-c", "true"}, func() (string, error) {
+				return BwrapPath, nil
+			})
+			if wErr != nil {
+				t.Fatalf("WrapWithBwrapExec(%s): %v", tc.name, wErr)
+			}
+			defer func() { _ = wc.Close() }()
+			cmdStr := strings.Join(wc.Argv, " ")
+			if tc.wantSeccomp {
+				if !strings.Contains(cmdStr, "--seccomp 3") {
+					t.Errorf("%s: missing --seccomp 3 in:\n%s", tc.name, cmdStr)
+				}
+				if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
+					t.Fatalf("%s: expected 1 seccomp ExtraFile, got %v", tc.name, wc.ExtraFiles)
+				}
+				gotBPF, rErr := io.ReadAll(wc.ExtraFiles[0])
+				if rErr != nil {
+					t.Fatalf("%s: reading seccomp pipe: %v", tc.name, rErr)
+				}
+				wantBPF, bErr := BuildDenyUnixSocketBPF(runtime.GOARCH)
+				if bErr != nil {
+					t.Fatalf("BuildDenyUnixSocketBPF: %v", bErr)
+				}
+				if !bytes.Equal(gotBPF, wantBPF) {
+					t.Errorf("%s: seccomp pipe bytes mismatch (got %d bytes, want %d)", tc.name, len(gotBPF), len(wantBPF))
+				}
+			} else {
+				if strings.Contains(cmdStr, "--seccomp") {
+					t.Errorf("%s: unexpected --seccomp in:\n%s", tc.name, cmdStr)
+				}
+				if len(wc.ExtraFiles) != 0 {
+					t.Errorf("%s: unexpected ExtraFiles %v", tc.name, wc.ExtraFiles)
+				}
+			}
+		})
+	}
+}
+
+func TestBwrapWorkspaceIsolationLive(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("live bwrap test skipped on non-linux OS %s", runtime.GOOS)
+	}
+	if _, err := os.Stat(BwrapPath); err != nil {
+		t.Skipf("live bwrap test skipped: %s unavailable: %v", BwrapPath, err)
+	}
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelProbe()
+	if err := exec.CommandContext(probeCtx, BwrapPath, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true").Run(); err != nil {
+		t.Skipf("live bwrap test skipped: user namespaces/bwrap unsupported here: %v", err)
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree := filepath.Join(base, "wt")
+	homeDir := filepath.Join(base, "home")
+	for _, d := range []string{worktree, homeDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create a host /tmp sentinel file and an escape target path on host /tmp.
+	hostSentinelFile, err := os.CreateTemp("/tmp", "manvi-host-sentinel-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSentinelPath := hostSentinelFile.Name()
+	if _, err := hostSentinelFile.WriteString("HOST_TMP_SECRET\n"); err != nil {
+		_ = hostSentinelFile.Close()
+		t.Fatal(err)
+	}
+	_ = hostSentinelFile.Close()
+	t.Cleanup(func() { _ = os.Remove(hostSentinelPath) })
+
+	hostEscapePath := hostSentinelPath + ".escaped"
+	t.Cleanup(func() { _ = os.Remove(hostEscapePath) })
+
+	// Create a live AF_UNIX listener inside the bind-mounted worktree so the
+	// socket path is visible in the mount namespace and only seccomp blocks it.
+	sockPath := filepath.Join(worktree, "host.sock")
+	unixLn, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sockPath, err)
+	}
+	defer func() { _ = unixLn.Close() }()
+	go func() {
+		for {
+			c, aErr := unixLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_, _ = c.Write([]byte("UNIX_LEAKED\n"))
+			_ = c.Close()
+		}
+	}()
+
+	spec := WorkspaceSpec{
+		Provider:     "shell",
+		WorktreeRoot: worktree,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
+	}
+
+	run := func(script string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		wc, wErr := WrapExecCommand(ctx, spec, []string{"sh", "-c", script})
+		if wErr != nil {
+			t.Fatalf("WrapExecCommand: %v", wErr)
+		}
+		defer func() { _ = wc.Close() }()
+		cmd := exec.CommandContext(ctx, wc.Argv[0], wc.Argv[1:]...) // #nosec G204 -- test executes fixed /usr/bin/bwrap
+		cmd.Dir = worktree
+		cmd.Env = SanitizedSandboxEnv(os.Environ())
+		cmd.ExtraFiles = wc.ExtraFiles
+		out, cErr := cmd.CombinedOutput()
+		return string(out), cErr
+	}
+
+	// 1. Host /tmp sentinel must be hidden inside bwrap's private --tmpfs /tmp.
+	if out, rErr := run("cat " + hostSentinelPath); rErr == nil || strings.Contains(out, "HOST_TMP_SECRET") {
+		t.Errorf("host /tmp sentinel was readable inside bwrap: err=%v out=%q", rErr, out)
+	}
+
+	// 2. Writes to /tmp inside bwrap must stay private and never appear on host /tmp.
+	if out, wErr := run("echo sandbox_tmp > " + hostEscapePath + " && cat " + hostEscapePath); wErr != nil || !strings.Contains(out, "sandbox_tmp") {
+		t.Errorf("private /tmp write inside bwrap failed: err=%v out=%q", wErr, out)
+	}
+	if _, statErr := os.Stat(hostEscapePath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("write to /tmp inside bwrap leaked onto host %s (stat err=%v)", hostEscapePath, statErr)
+	}
+
+	// 3. Connecting to a visible AF_UNIX socket must fail under seccomp.
+	if out, uErr := run("python3 -c \"import socket; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect('" + sockPath + "'); print(s.recv(32).decode())\""); uErr == nil || strings.Contains(out, "UNIX_LEAKED") {
+		t.Errorf("AF_UNIX socket connect succeeded under bwrap DenyNetwork: err=%v out=%q", uErr, out)
+	}
+
+	// 4. Worktree writes must still succeed.
+	wtFile := filepath.Join(worktree, "ok.txt")
+	if out, okErr := run("echo work_ok > " + wtFile + " && cat " + wtFile); okErr != nil || !strings.Contains(out, "work_ok") {
+		t.Errorf("worktree write failed under bwrap: err=%v out=%q", okErr, out)
 	}
 }
 

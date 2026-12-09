@@ -192,13 +192,15 @@ func sbplString(s string) (string, error) {
 	return b.String(), nil
 }
 
-var workspaceWrapCommand = sandbox.WrapCommand
+var workspaceWrapCommand = sandbox.WrapExecCommand
 
-func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, argv []string) ([]string, error) {
+func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, argv []string) (*sandbox.WrappedCommand, error) {
 	files, dirs, err := sandbox.FindSecretPaths(ctx, root, m)
 	if err != nil {
 		return nil, err
 	}
+	// Leave TmpDir empty so Linux bwrap mounts a private --tmpfs /tmp instead
+	// of bind-mounting the shared host /tmp directory.
 	return workspaceWrapCommand(ctx, sandbox.WorkspaceSpec{
 		Provider:        "shell",
 		WorktreeRoot:    root,
@@ -208,22 +210,22 @@ func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, ar
 	}, argv)
 }
 
-// containedShellArgv is the argv exec_command runs for command under mode.
-// Anything other than off, secrets, or workspace is refused, as is a host that
-// cannot contain: the command is not run, and the message says containment was
-// unavailable.
-func (r *Registry) containedShellArgv(ctx context.Context, command string) ([]string, error) {
+// containedShellArgv is the argv (and any sandbox extra file descriptors) that
+// exec_command runs for command under mode. Anything other than off, secrets,
+// or workspace is refused, as is a host that cannot contain: the command is not
+// run, and the message says containment was unavailable.
+func (r *Registry) containedShellArgv(ctx context.Context, command string) (*sandbox.WrappedCommand, error) {
 	argv := []string{"sh", "-c", command}
 	switch r.deps.ExecContainment {
 	case "", ContainmentOff:
-		return argv, nil
+		return &sandbox.WrappedCommand{Argv: argv}, nil
 	case ContainmentSecrets:
 		wrapped, err := containArgv(ctx, r.deps.Root, r.matcher(), argv)
 		if err != nil {
 			return nil, fmt.Errorf("secret-file containment is on (harness.exec_containment=secrets) but unavailable: %w; "+
 				"the command was not run", err)
 		}
-		return wrapped, nil
+		return &sandbox.WrappedCommand{Argv: wrapped}, nil
 	case ContainmentWorkspace:
 		wrapped, err := workspaceContainArgv(ctx, r.deps.Root, r.matcher(), argv)
 		if err != nil {
