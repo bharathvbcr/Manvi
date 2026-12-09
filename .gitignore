@@ -261,3 +261,6 @@ wandb/
 /docs/01-language-decision.html
 /docs/02-build-plan.html
 /docs/03-devcouncil-harness-strategy.html
+
+# Stitch CLI repo binding (stitch config set workspace); local only
+.stitch.json
