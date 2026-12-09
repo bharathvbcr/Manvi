@@ -49,6 +49,13 @@ type Adapter struct {
 	// listedWindows holds max_model_len values seen on the model listing, so
 	// the vLLM answer costs no extra request.
 	listedWindows map[string]int
+	// runtime, llamaDims, hasLlamaDims, and runtimeAt cache the server identity
+	// and llama.cpp /props dimensions established by identify or a successful
+	// probe, scoped to DiscoveryTTL.
+	runtime      Runtime
+	llamaDims    Dimensions
+	hasLlamaDims bool
+	runtimeAt    time.Time
 }
 
 // New builds an adapter for the configured server.
