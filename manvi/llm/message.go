@@ -294,6 +294,26 @@ func (m Message) HasSendableContent() bool {
 	return slices.ContainsFunc(m.Content, BlockSendable)
 }
 
+// MessageReasoningReplayable reports whether msg's reasoning blocks and
+// provenance replay state will be kept when sent to target/targetModel.
+//
+// This is the single replayability rule shared by PrepareHistoryFor (wire
+// stripping) and agent compaction token counting. A nil target, a non-assistant
+// message, or an assistant message without provenance is treated as replayable
+// because PrepareHistoryFor leaves it untouched.
+func MessageReasoningReplayable(msg Message, target Provider, targetModel string) bool {
+	if target == nil || msg.Role != RoleAssistant || msg.Provenance == nil {
+		return true
+	}
+	if msg.Provenance.Provider != target.Name() {
+		return false
+	}
+	if replayer, ok := target.(ReasoningReplayer); ok {
+		return replayer.ReplayableOn(msg.Provenance.Model, targetModel)
+	}
+	return msg.Provenance.Model == targetModel
+}
+
 // PrepareHistoryFor adapts a message history for a target adapter and model.
 //
 // An assistant message keeps its ReplayState and its reasoning blocks only when
@@ -316,27 +336,16 @@ func PrepareHistoryFor(messages []Message, target Provider, targetModel string) 
 		// it actually has.
 		return messages, nil
 	}
-	replayer, _ := target.(ReasoningReplayer)
-	return prepareHistory(messages, target.Name(), targetModel, replayer)
+	return prepareHistory(messages, target, targetModel)
 }
 
-func prepareHistory(messages []Message, targetProvider, targetModel string, replayer ReasoningReplayer) ([]Message, []Drop) {
+func prepareHistory(messages []Message, target Provider, targetModel string) ([]Message, []Drop) {
 	out := make([]Message, 0, len(messages))
 	var drops []Drop
+	targetProvider := target.Name()
 
 	for i, msg := range messages {
-		if msg.Role != RoleAssistant || msg.Provenance == nil {
-			out = append(out, msg)
-			continue
-		}
-
-		sameProvider := msg.Provenance.Provider == targetProvider
-		sameModel := sameProvider && msg.Provenance.Model == targetModel
-		replayable := sameModel
-		if sameProvider && replayer != nil {
-			replayable = replayer.ReplayableOn(msg.Provenance.Model, targetModel)
-		}
-		if replayable {
+		if msg.Role != RoleAssistant || msg.Provenance == nil || MessageReasoningReplayable(msg, target, targetModel) {
 			out = append(out, msg)
 			continue
 		}
