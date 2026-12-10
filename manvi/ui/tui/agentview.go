@@ -527,10 +527,11 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		st := v.Status
 		st.BusyLabel = v.activity()
 		DrawActivity(b, working, th, st, tick, fxOn)
-		// When the Inspector Drawer is closed and stacked mode is active,
+		// When the Inspector Drawer is not visible (closed or hidden because the
+		// terminal is narrower than inspectorMinWidth) and stacked mode is active,
 		// regenerate the active thinking trace in one compact line directly
 		// above the working row so it never floods the transcript.
-		if (v.Inspector == nil || !v.Inspector.Open) && v.Scroll.StackWork && area.H > 6 {
+		if drawerRect.Empty() && v.Scroll.StackWork && area.H > 6 {
 			if thought := v.liveThoughtPreview(); thought != "" {
 				var thinkRow render.Rect
 				area, thinkRow = area.SplitBottom(1)

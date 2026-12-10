@@ -439,7 +439,11 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		field := render.Rect{X: inner.X + 1, Y: inner.Y, W: inner.W - 2, H: 1}
 		b.Fill(field, ' ', render.Style{Fg: th.Fg, Bg: th.BgInset})
 		caret = o.query.Draw(b, field, th, true)
-		inner = inner.Pad(2, 0, 0, 0)
+		padTop := 2
+		if inner.H <= 4 {
+			padTop = 1
+		}
+		inner = inner.Pad(padTop, 0, 0, 0)
 	}
 
 	// The note strip takes the bottom of the box when there is room for it
