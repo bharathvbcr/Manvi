@@ -11,12 +11,16 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -180,6 +184,7 @@ const (
 	maxProfileBytes    = 256 * 1024
 	maxGitConfigBytes  = 1024 * 1024
 	subtreeProbe       = ".manvi-containment-probe"
+	fnmatchMaxUnits    = 16384
 )
 
 var (
@@ -188,6 +193,10 @@ var (
 	ErrNestedSandbox = errors.New("sandbox: refusing to nest OS sandbox over provider-owned sandbox")
 	// ErrUnsupportedOS is returned on platforms without local OS workspace sandboxing.
 	ErrUnsupportedOS = errors.New("sandbox: local OS containment is unsupported on this OS")
+
+	// containmentWalkLimit is the active entry bound for FindSecretPaths.
+	// It equals maxContainmentWalk in production and may be overridden in tests.
+	containmentWalkLimit = maxContainmentWalk
 )
 
 // CanSpawnChild enforces monotonic containment: a contained parent cannot spawn
@@ -344,6 +353,9 @@ type WorkspaceSpec struct {
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
 	AutoDiscoverSecrets bool
+	// SecretWalk optionally configures secret-path discovery when
+	// AutoDiscoverSecrets is true. The zero value preserves default pruning.
+	SecretWalk SecretWalkOptions
 	// GitDir, GitCommonDir, HooksPath, and GitPointerFile protect hooks,
 	// config, commondir, modules, and .git pointer files in standalone repos
 	// and linked worktrees. Resolved automatically when empty.
@@ -416,7 +428,7 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	}
 
 	if spec.AutoDiscoverSecrets && len(spec.RepoSecretFiles) == 0 && len(spec.RepoSecretDirs) == 0 {
-		files, dirs, sErr := FindSecretPaths(ctx, spec.WorktreeRoot, m)
+		files, dirs, sErr := FindSecretPathsWithOptions(ctx, spec.WorktreeRoot, m, spec.SecretWalk)
 		if sErr != nil {
 			return WorkspaceSpec{}, sErr
 		}
@@ -663,85 +675,571 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	return args, nil
 }
 
+// DefaultPruneDirs returns the well-known dependency and build directory names
+// skipped when SecretWalkOptions.PruneDependencyDirs is enabled.
+func DefaultPruneDirs() []string {
+	return []string{
+		"node_modules",
+		"vendor",
+		"target",
+	}
+}
+
+// SecretWalkOptions configures optional behavior for FindSecretPathsWithOptions.
+// The zero value preserves full security parity with policy.SecretPathPatterns
+// (pruning only .git/objects and matched secret directories).
+type SecretWalkOptions struct {
+	// PruneDependencyDirs, when true, skips well-known dependency and build
+	// directories returned by DefaultPruneDirs (node_modules, vendor, target)
+	// during traversal. Off by default because secret-named files inside those
+	// directories would otherwise not be discovered.
+	PruneDependencyDirs bool
+	// PruneDirs specifies additional directory names (e.g. "dist") or
+	// slash-separated relative paths (e.g. "web/build") to skip during
+	// traversal. Empty by default.
+	PruneDirs []string
+}
+
+type secretPathPrefilter struct {
+	exactBasenames   map[string]struct{}
+	exactSegments    map[string]struct{}
+	basenameSuffixes []string
+	segmentPrefixes  []string
+	hasFallback      bool
+	probeMayMatch    bool
+}
+
+type compiledSecretPrefilter struct {
+	patterns []string
+	filter   *secretPathPrefilter
+}
+
+var cachedSecretPrefilter atomic.Pointer[compiledSecretPrefilter]
+
+func getSecretPathPrefilter(patterns []string) *secretPathPrefilter {
+	if cached := cachedSecretPrefilter.Load(); cached != nil && slices.Equal(cached.patterns, patterns) {
+		return cached.filter
+	}
+	f := compileSecretPathPrefilter(patterns)
+	cachedSecretPrefilter.Store(&compiledSecretPrefilter{
+		patterns: slices.Clone(patterns),
+		filter:   f,
+	})
+	return f
+}
+
+func compileSecretPathPrefilter(patterns []string) *secretPathPrefilter {
+	f := &secretPathPrefilter{
+		exactBasenames: make(map[string]struct{}),
+		exactSegments:  make(map[string]struct{}),
+	}
+	suffixSet := make(map[string]struct{})
+	prefixSet := make(map[string]struct{})
+
+	for _, raw := range patterns {
+		if fnmatch.Oversized(raw) {
+			f.hasFallback = true
+			continue
+		}
+		p := fnmatch.Fold(raw)
+		if p == "" {
+			continue
+		}
+		switch {
+		case !strings.ContainsAny(p, "*?["):
+			base := p
+			if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+				base = p[idx+1:]
+			}
+			f.exactBasenames[base] = struct{}{}
+		case strings.HasPrefix(p, "**/"):
+			rest := p[3:]
+			switch {
+			case !strings.ContainsAny(rest, "*?["):
+				base := rest
+				if idx := strings.LastIndexByte(rest, '/'); idx >= 0 {
+					base = rest[idx+1:]
+				}
+				f.exactBasenames[base] = struct{}{}
+			case strings.HasSuffix(rest, "/**"):
+				mid := rest[:len(rest)-3]
+				if mid != "" && !strings.ContainsAny(mid, "/*?[") {
+					f.exactSegments[mid] = struct{}{}
+				} else {
+					f.hasFallback = true
+				}
+			default:
+				pref := strings.TrimRight(rest, "*")
+				if len(pref) < len(rest) && pref != "" && !strings.ContainsAny(pref, "/*?[") {
+					prefixSet[pref] = struct{}{}
+				} else {
+					f.hasFallback = true
+				}
+			}
+		case strings.HasSuffix(p, "/**"):
+			mid := p[:len(p)-3]
+			if mid != "" && !strings.ContainsAny(mid, "/*?[") {
+				f.exactSegments[mid] = struct{}{}
+			} else {
+				f.hasFallback = true
+			}
+		case strings.HasPrefix(p, "*"):
+			suf := strings.TrimLeft(p, "*")
+			if suf != "" && !strings.ContainsAny(suf, "/*?[") {
+				suffixSet[suf] = struct{}{}
+			} else {
+				f.hasFallback = true
+			}
+		case strings.HasSuffix(p, "*"):
+			pref := strings.TrimRight(p, "*")
+			if pref != "" && !strings.ContainsAny(pref, "/*?[") {
+				prefixSet[pref] = struct{}{}
+			} else {
+				f.hasFallback = true
+			}
+		default:
+			f.hasFallback = true
+		}
+	}
+
+	for suf := range suffixSet {
+		f.basenameSuffixes = append(f.basenameSuffixes, suf)
+	}
+	sort.Strings(f.basenameSuffixes)
+	for pref := range prefixSet {
+		f.segmentPrefixes = append(f.segmentPrefixes, pref)
+	}
+	sort.Strings(f.segmentPrefixes)
+
+	f.probeMayMatch = f.mayMatchFile(subtreeProbe, len(subtreeProbe))
+	return f
+}
+
+func (f *secretPathPrefilter) mayMatchFile(name string, relLen int) bool {
+	if f.hasFallback || relLen > fnmatchMaxUnits {
+		return true
+	}
+	isASCII, hasUpper := scanASCII(name)
+	if !isASCII {
+		return f.matchFileFolded(fnmatch.Fold(name))
+	}
+	if !hasUpper {
+		return f.matchFileFolded(name)
+	}
+	if len(name) <= 256 {
+		var buf [256]byte
+		lowerASCII(buf[:len(name)], name)
+		return f.matchFileFoldedBytes(buf[:len(name)])
+	}
+	return f.matchFileFolded(strings.ToLower(name))
+}
+
+func (f *secretPathPrefilter) mayMatchDirSegment(name string, probeRelLen int) bool {
+	if f.hasFallback || probeRelLen > fnmatchMaxUnits {
+		return true
+	}
+	isASCII, hasUpper := scanASCII(name)
+	if !isASCII {
+		return f.matchDirFolded(fnmatch.Fold(name))
+	}
+	if !hasUpper {
+		return f.matchDirFolded(name)
+	}
+	if len(name) <= 256 {
+		var buf [256]byte
+		lowerASCII(buf[:len(name)], name)
+		return f.matchDirFoldedBytes(buf[:len(name)])
+	}
+	return f.matchDirFolded(strings.ToLower(name))
+}
+
+func (f *secretPathPrefilter) matchFileFolded(folded string) bool {
+	if _, ok := f.exactBasenames[folded]; ok {
+		return true
+	}
+	for _, suf := range f.basenameSuffixes {
+		if strings.HasSuffix(folded, suf) {
+			return true
+		}
+	}
+	for _, pref := range f.segmentPrefixes {
+		if strings.HasPrefix(folded, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *secretPathPrefilter) matchFileFoldedBytes(folded []byte) bool {
+	if _, ok := f.exactBasenames[string(folded)]; ok {
+		return true
+	}
+	for _, suf := range f.basenameSuffixes {
+		if bytesHasSuffixString(folded, suf) {
+			return true
+		}
+	}
+	for _, pref := range f.segmentPrefixes {
+		if bytesHasPrefixString(folded, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *secretPathPrefilter) matchDirFolded(folded string) bool {
+	if _, ok := f.exactSegments[folded]; ok {
+		return true
+	}
+	for _, pref := range f.segmentPrefixes {
+		if strings.HasPrefix(folded, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *secretPathPrefilter) matchDirFoldedBytes(folded []byte) bool {
+	if _, ok := f.exactSegments[string(folded)]; ok {
+		return true
+	}
+	for _, pref := range f.segmentPrefixes {
+		if bytesHasPrefixString(folded, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanASCII(s string) (isASCII, hasUpper bool) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return false, false
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		}
+	}
+	return true, hasUpper
+}
+
+func lowerASCII(dst []byte, src string) {
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst[i] = c
+	}
+}
+
+func bytesHasPrefixString(b []byte, prefix string) bool {
+	if len(b) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if b[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func bytesHasSuffixString(b []byte, suffix string) bool {
+	if len(b) < len(suffix) {
+		return false
+	}
+	off := len(b) - len(suffix)
+	for i := 0; i < len(suffix); i++ {
+		if b[off+i] != suffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type dirPruner struct {
+	names    map[string]struct{}
+	relPaths map[string]struct{}
+}
+
+func newDirPruner(opts SecretWalkOptions) dirPruner {
+	var p dirPruner
+	add := func(raw string) {
+		cleaned := strings.Trim(filepath.ToSlash(strings.TrimSpace(raw)), "/")
+		if cleaned == "" || cleaned == "." {
+			return
+		}
+		if strings.ContainsRune(cleaned, '/') {
+			if p.relPaths == nil {
+				p.relPaths = make(map[string]struct{})
+			}
+			p.relPaths[cleaned] = struct{}{}
+		} else {
+			if p.names == nil {
+				p.names = make(map[string]struct{})
+			}
+			p.names[cleaned] = struct{}{}
+		}
+	}
+	if opts.PruneDependencyDirs {
+		for _, d := range DefaultPruneDirs() {
+			add(d)
+		}
+	}
+	for _, d := range opts.PruneDirs {
+		add(d)
+	}
+	return p
+}
+
+func (p dirPruner) shouldPrune(name, rel string) bool {
+	if rel == ".git/objects" {
+		return true
+	}
+	if len(p.names) > 0 {
+		if _, ok := p.names[name]; ok {
+			return true
+		}
+	}
+	if len(p.relPaths) > 0 {
+		if _, ok := p.relPaths[rel]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+type walkDirTask struct {
+	path             string
+	rel              string
+	ancestorMayMatch bool
+}
+
 // FindSecretPaths enumerates repository paths matching policy.SecretPathPatterns.
 func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files, dirs []string, err error) {
+	return FindSecretPathsWithOptions(ctx, root, m, SecretWalkOptions{})
+}
+
+// FindSecretPathsWithOptions enumerates repository paths matching
+// policy.SecretPathPatterns using a bounded concurrent directory walker and a
+// compiled pattern pre-filter. Optional directory pruning is controlled by opts.
+func FindSecretPathsWithOptions(ctx context.Context, root string, m policy.Matcher, opts SecretWalkOptions) (files, dirs []string, err error) {
 	if m == nil {
 		m = policy.GoMatcher
+	}
+	if cErr := ctx.Err(); cErr != nil {
+		return nil, nil, fmt.Errorf("enumerating secret files under %s: %w", root, cErr)
 	}
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolving %s: %w", root, err)
 	}
-	fileSet, dirSet := map[string]bool{}, map[string]bool{}
-	matches := func(rel string) (bool, error) { return m.MatchAnyFold(policy.SecretPathPatterns, rel) }
-	deny := func(realPath string, isDir bool) {
-		if isDir {
-			dirSet[realPath] = true
-		} else {
-			fileSet[realPath] = true
+	rootInfo, statErr := os.Stat(realRoot)
+	if statErr != nil {
+		return nil, nil, fmt.Errorf("enumerating secret files under %s: walking %s: %w", root, realRoot, statErr)
+	}
+	if !rootInfo.IsDir() {
+		return nil, nil, nil
+	}
+
+	patterns := policy.SecretPathPatterns
+	prefilter := getSecretPathPrefilter(patterns)
+	pruner := newDirPruner(opts)
+	maxEntries := int64(containmentWalkLimit)
+
+	var (
+		mu      sync.Mutex
+		cond    = sync.NewCond(&mu)
+		queue   = []walkDirTask{{path: realRoot, rel: "", ancestorMayMatch: false}}
+		active  int
+		walkErr error
+		fileSet = map[string]bool{}
+		dirSet  = map[string]bool{}
+
+		seen atomic.Int64
+		stop atomic.Bool
+	)
+	seen.Store(1) // root entry, matching filepath.WalkDir accounting
+
+	fail := func(e error) {
+		stop.Store(true)
+		mu.Lock()
+		if walkErr == nil {
+			walkErr = e
+		}
+		cond.Broadcast()
+		mu.Unlock()
+	}
+
+	processDir := func(task walkDirTask) {
+		if stop.Load() {
+			return
+		}
+		if cErr := ctx.Err(); cErr != nil {
+			fail(cErr)
+			return
+		}
+		entries, rErr := os.ReadDir(task.path)
+		if rErr != nil {
+			fail(fmt.Errorf("walking %s: %w", task.path, rErr))
+			return
+		}
+		if total := seen.Add(int64(len(entries))); total > maxEntries {
+			fail(fmt.Errorf("more than %d entries under %s", maxEntries, realRoot))
+			return
+		}
+
+		var (
+			localFiles []string
+			localDirs  []string
+			subdirs    []walkDirTask
+		)
+		baseRelLen := len(task.rel)
+		if baseRelLen > 0 {
+			baseRelLen++ // for "/"
+		}
+
+		for i, d := range entries {
+			if i&1023 == 1023 {
+				if stop.Load() {
+					return
+				}
+				if cErr := ctx.Err(); cErr != nil {
+					fail(cErr)
+					return
+				}
+			}
+			name := d.Name()
+			switch {
+			case d.Type()&fs.ModeSymlink != 0:
+				if !task.ancestorMayMatch && !prefilter.mayMatchFile(name, baseRelLen+len(name)) {
+					continue
+				}
+				childRel := name
+				if task.rel != "" {
+					childRel = task.rel + "/" + name
+				}
+				hit, mErr := m.MatchAnyFold(patterns, childRel)
+				if mErr != nil {
+					fail(mErr)
+					return
+				}
+				if !hit {
+					continue
+				}
+				childPath := filepath.Join(task.path, name)
+				target, lErr := filepath.EvalSymlinks(childPath)
+				if lErr != nil {
+					localFiles = append(localFiles, childPath)
+					continue // dangling link is denied by name
+				}
+				info, sErr := os.Stat(target)
+				if sErr != nil {
+					fail(sErr)
+					return
+				}
+				if info.IsDir() {
+					localDirs = append(localDirs, target)
+				} else {
+					localFiles = append(localFiles, target)
+				}
+			case d.IsDir():
+				childRel := name
+				if task.rel != "" {
+					childRel = task.rel + "/" + name
+				}
+				if pruner.shouldPrune(name, childRel) {
+					continue
+				}
+				childPath := filepath.Join(task.path, name)
+				nameMayMatch := prefilter.mayMatchDirSegment(name, len(childRel)+1+len(subtreeProbe))
+				if task.ancestorMayMatch || nameMayMatch || prefilter.probeMayMatch {
+					hit, mErr := m.MatchAnyFold(patterns, childRel+"/"+subtreeProbe)
+					if mErr != nil {
+						fail(mErr)
+						return
+					}
+					if hit {
+						localDirs = append(localDirs, childPath)
+						continue
+					}
+				}
+				subdirs = append(subdirs, walkDirTask{
+					path:             childPath,
+					rel:              childRel,
+					ancestorMayMatch: task.ancestorMayMatch || nameMayMatch,
+				})
+			default:
+				if !task.ancestorMayMatch && !prefilter.mayMatchFile(name, baseRelLen+len(name)) {
+					continue
+				}
+				childRel := name
+				if task.rel != "" {
+					childRel = task.rel + "/" + name
+				}
+				hit, mErr := m.MatchAnyFold(patterns, childRel)
+				if mErr != nil {
+					fail(mErr)
+					return
+				}
+				if hit {
+					localFiles = append(localFiles, filepath.Join(task.path, name))
+				}
+			}
+		}
+
+		if len(localFiles) > 0 || len(localDirs) > 0 || len(subdirs) > 0 {
+			mu.Lock()
+			for _, f := range localFiles {
+				fileSet[f] = true
+			}
+			for _, d := range localDirs {
+				dirSet[d] = true
+			}
+			if walkErr == nil && len(subdirs) > 0 {
+				queue = append(queue, subdirs...)
+				cond.Broadcast()
+			}
+			mu.Unlock()
 		}
 	}
 
-	seen := 0
-	walkErr := filepath.WalkDir(realRoot, func(path string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return fmt.Errorf("walking %s: %w", path, wErr)
-		}
-		if seen++; seen > maxContainmentWalk {
-			return fmt.Errorf("more than %d entries under %s", maxContainmentWalk, realRoot)
-		}
-		if seen%1024 == 0 {
-			if cErr := ctx.Err(); cErr != nil {
-				return cErr
+	numWorkers := max(1, min(runtime.GOMAXPROCS(0), 8))
+	var wg sync.WaitGroup
+	wg.Add(numWorkers)
+	for range numWorkers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				for walkErr == nil && len(queue) == 0 && active > 0 {
+					cond.Wait()
+				}
+				if walkErr != nil || len(queue) == 0 {
+					mu.Unlock()
+					return
+				}
+				last := len(queue) - 1
+				task := queue[last]
+				queue = queue[:last]
+				active++
+				mu.Unlock()
+
+				processDir(task)
+
+				mu.Lock()
+				active--
+				if walkErr != nil || (active == 0 && len(queue) == 0) {
+					cond.Broadcast()
+				}
+				mu.Unlock()
 			}
-		}
-		rel, rErr := filepath.Rel(realRoot, path)
-		if rErr != nil || rel == "." {
-			return rErr
-		}
-		rel = filepath.ToSlash(rel)
-		switch {
-		case d.Type()&fs.ModeSymlink != 0:
-			hit, mErr := matches(rel)
-			if mErr != nil {
-				return mErr
-			}
-			if !hit {
-				return nil
-			}
-			target, lErr := filepath.EvalSymlinks(path)
-			if lErr != nil {
-				deny(path, false)
-				return nil //nolint:nilerr // dangling link is denied by name
-			}
-			info, sErr := os.Stat(target)
-			if sErr != nil {
-				return sErr
-			}
-			deny(target, info.IsDir())
-		case d.IsDir():
-			if rel == ".git/objects" {
-				return fs.SkipDir
-			}
-			hit, mErr := matches(rel + "/" + subtreeProbe)
-			if mErr != nil {
-				return mErr
-			}
-			if hit {
-				deny(path, true)
-				return fs.SkipDir
-			}
-		default:
-			hit, mErr := matches(rel)
-			if mErr != nil {
-				return mErr
-			}
-			if hit {
-				deny(path, false)
-			}
-		}
-		return nil
-	})
+		}()
+	}
+	wg.Wait()
+
 	if walkErr != nil {
 		return nil, nil, fmt.Errorf("enumerating secret files under %s: %w", root, walkErr)
 	}

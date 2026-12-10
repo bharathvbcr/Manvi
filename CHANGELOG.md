@@ -27,6 +27,14 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `sandbox.FindSecretPaths`: replaced the single-threaded `filepath.WalkDir`
+  loop with a bounded concurrent directory walker and a compiled
+  `policy.SecretPathPatterns` pre-filter that rejects non-matching basenames
+  and path segments before calling `m.MatchAnyFold`, while preserving exact
+  case-folding, Unicode, fail-closed bounds, and deterministic sorted output.
+  Added `FindSecretPathsWithOptions`, `SecretWalkOptions`, and
+  `DefaultPruneDirs` for opt-in pruning of dependency and build directories
+  (`node_modules`, `vendor`, `target`; off by default).
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

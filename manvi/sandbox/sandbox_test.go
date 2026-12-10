@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -15,6 +16,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
 func TestCanSpawnChildMonotonic(t *testing.T) {
@@ -711,5 +715,380 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 	// 3. Other localhost ports must remain blocked under EgressAllowlist.
 	if out, oErr := run("python3 -c \"import socket; s=socket.create_connection(('127.0.0.1', " + otherPortStr + "), 2); print(s.recv(32).decode())\""); oErr == nil || strings.Contains(out, "OTHER_PORT_LEAKED") {
 		t.Errorf("non-proxy localhost port connect succeeded under EgressAllowlist: err=%v out=%q", oErr, out)
+	}
+}
+
+func writeTestFiles(t testing.TB, root string, files map[string]string) {
+	t.Helper()
+	for rel, body := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestFindSecretPathsParityWithOddAndUnicodeNames(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := map[string]string{
+		"README.md":                     "ok",
+		"src/main.go":                   "package main",
+		".git/objects/ab/cdef":          "blob",
+		".git/objects/.env":             "pruned inside .git/objects",
+		".env":                          "secret",
+		".ENV.LOCAL":                    "secret",
+		"sub/.envrc":                    "secret",
+		"app/.aws/credentials":          "secret",
+		"secrets/a.txt":                 "secret",
+		"nested/Credentials/tok.txt":    "secret",
+		"nested/id_r\u017fa":            "unicode long-s orbit -> id_rsa",
+		"\u017fecrets/vault.txt":        "unicode long-s orbit -> secrets/",
+		"certs/cert.\u212aey":           "unicode kelvin orbit -> .key",
+		"odd/we\"ird.key":               "secret",
+		"odd/back\\slash.pem":           "secret",
+		"odd/ключ-ünï.key":              "secret",
+		"odd/tab\there.key":             "secret",
+		"odd/new\nline.pem":             "secret",
+		"ordinary/notes.txt":            "ok",
+		"target_file.txt":               "ok",
+		"target_dir/inside.txt":         "ok",
+		"dir_with_secret_name_as_file":  "ok",
+		"sub/credentials":               "ordinary file named credentials outside .aws",
+		"deep/nested/server.p12":        "secret",
+		"deep/nested/ID_ED25519":        "secret",
+		"deep/nested/.git-credentials":  "secret",
+		"deep/nested/.npmrc":            "secret",
+		"deep/nested/.pypirc":           "secret",
+		"deep/nested/.netrc":            "secret",
+		"deep/nested/ordinary_file.txt": "ok",
+	}
+	writeTestFiles(t, root, seed)
+
+	if err := os.Symlink(filepath.Join(root, "target_file.txt"), filepath.Join(root, "link.key")); err != nil {
+		t.Skipf("symlinks unsupported here: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "target_dir"), filepath.Join(root, "dirlink.pem")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "does-not-exist"), filepath.Join(root, "dangling.key")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "target_file.txt"), filepath.Join(root, "ordinary_link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build expected sets with a simple sequential reference walk using fnmatch directly.
+	wantFiles, wantDirs := map[string]bool{}, map[string]bool{}
+	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		rel, rErr := filepath.Rel(root, path)
+		if rErr != nil || rel == "." {
+			return rErr
+		}
+		rel = filepath.ToSlash(rel)
+		switch {
+		case d.Type()&fs.ModeSymlink != 0:
+			if !fnmatch.MatchAnyFold(policy.SecretPathPatterns, rel) {
+				return nil
+			}
+			target, lErr := filepath.EvalSymlinks(path)
+			if lErr != nil {
+				wantFiles[path] = true
+				return nil
+			}
+			info, sErr := os.Stat(target)
+			if sErr != nil {
+				return sErr
+			}
+			if info.IsDir() {
+				wantDirs[target] = true
+			} else {
+				wantFiles[target] = true
+			}
+		case d.IsDir():
+			if rel == ".git/objects" {
+				return fs.SkipDir
+			}
+			if fnmatch.MatchAnyFold(policy.SecretPathPatterns, rel+"/"+subtreeProbe) {
+				wantDirs[path] = true
+				return fs.SkipDir
+			}
+		default:
+			if fnmatch.MatchAnyFold(policy.SecretPathPatterns, rel) {
+				wantFiles[path] = true
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotFiles, gotDirs, err := FindSecretPaths(context.Background(), root, nil)
+	if err != nil {
+		t.Fatalf("FindSecretPaths: %v", err)
+	}
+	if !slices.Equal(gotFiles, sortedMapKeys(wantFiles)) {
+		t.Fatalf("files mismatch:\ngot:  %q\nwant: %q", gotFiles, sortedMapKeys(wantFiles))
+	}
+	if !slices.Equal(gotDirs, sortedMapKeys(wantDirs)) {
+		t.Fatalf("dirs mismatch:\ngot:  %q\nwant: %q", gotDirs, sortedMapKeys(wantDirs))
+	}
+}
+
+func TestFindSecretPathsOptInPruning(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFiles(t, root, map[string]string{
+		".env":                        "root secret",
+		"src/app.key":                 "src secret",
+		"node_modules/pkg/.env":       "dep secret",
+		"vendor/lib/server.key":       "vendor secret",
+		"target/debug/secrets/tok":    "build secret",
+		"custom/skip/.env":            "custom secret",
+		"src/ordinary.go":             "package src",
+		"node_modules/pkg/index.js":   "module.exports = {}",
+		"vendor/lib/mod.go":           "package lib",
+		"target/debug/build.out":      "ok",
+		"custom/skip/ordinary.txt":    "ok",
+		"custom/keep/kept.pem":        "kept secret",
+		"nested/node_modules/a/b.key": "nested dep secret",
+	})
+
+	// Default mode MUST discover secrets inside node_modules, vendor, target, and custom/skip.
+	defFiles, defDirs, err := FindSecretPaths(context.Background(), root, nil)
+	if err != nil {
+		t.Fatalf("FindSecretPaths default: %v", err)
+	}
+	for _, wantFile := range []string{
+		filepath.Join(root, ".env"),
+		filepath.Join(root, "src", "app.key"),
+		filepath.Join(root, "node_modules", "pkg", ".env"),
+		filepath.Join(root, "vendor", "lib", "server.key"),
+		filepath.Join(root, "custom", "skip", ".env"),
+		filepath.Join(root, "custom", "keep", "kept.pem"),
+		filepath.Join(root, "nested", "node_modules", "a", "b.key"),
+	} {
+		if !slices.Contains(defFiles, wantFile) {
+			t.Errorf("default mode missed secret file %q in %v", wantFile, defFiles)
+		}
+	}
+	wantTargetSecrets := filepath.Join(root, "target", "debug", "secrets")
+	if !slices.Contains(defDirs, wantTargetSecrets) {
+		t.Errorf("default mode missed secret dir %q in %v", wantTargetSecrets, defDirs)
+	}
+
+	// Opt-in PruneDependencyDirs skips node_modules, vendor, and target (including nested).
+	prunedFiles, prunedDirs, err := FindSecretPathsWithOptions(context.Background(), root, nil, SecretWalkOptions{
+		PruneDependencyDirs: true,
+	})
+	if err != nil {
+		t.Fatalf("FindSecretPathsWithOptions(PruneDependencyDirs): %v", err)
+	}
+	wantPrunedFiles := []string{
+		filepath.Join(root, ".env"),
+		filepath.Join(root, "custom", "keep", "kept.pem"),
+		filepath.Join(root, "custom", "skip", ".env"),
+		filepath.Join(root, "src", "app.key"),
+	}
+	if !slices.Equal(prunedFiles, wantPrunedFiles) {
+		t.Fatalf("pruned files = %q, want %q", prunedFiles, wantPrunedFiles)
+	}
+	if len(prunedDirs) != 0 {
+		t.Fatalf("pruned dirs = %q, want empty", prunedDirs)
+	}
+
+	// Custom PruneDirs skips relative path "custom/skip" without skipping dependency dirs.
+	customFiles, _, err := FindSecretPathsWithOptions(context.Background(), root, nil, SecretWalkOptions{
+		PruneDirs: []string{"custom/skip"},
+	})
+	if err != nil {
+		t.Fatalf("FindSecretPathsWithOptions(PruneDirs): %v", err)
+	}
+	if slices.Contains(customFiles, filepath.Join(root, "custom", "skip", ".env")) {
+		t.Errorf("custom PruneDirs did not skip custom/skip/.env: %v", customFiles)
+	}
+	if !slices.Contains(customFiles, filepath.Join(root, "custom", "keep", "kept.pem")) {
+		t.Errorf("custom PruneDirs unexpectedly skipped custom/keep/kept.pem: %v", customFiles)
+	}
+	if !slices.Contains(customFiles, filepath.Join(root, "node_modules", "pkg", ".env")) {
+		t.Errorf("custom PruneDirs unexpectedly skipped node_modules when PruneDependencyDirs=false: %v", customFiles)
+	}
+
+	// PrepareWorkspaceSpec propagates SecretWalk options when AutoDiscoverSecrets is true.
+	spec, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
+		WorktreeRoot:        root,
+		AutoDiscoverSecrets: true,
+		SecretWalk:          SecretWalkOptions{PruneDependencyDirs: true},
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec: %v", err)
+	}
+	if !slices.Equal(spec.RepoSecretFiles, wantPrunedFiles) {
+		t.Fatalf("PrepareWorkspaceSpec secret files = %q, want %q", spec.RepoSecretFiles, wantPrunedFiles)
+	}
+}
+
+type cancelOnMatchMatcher struct {
+	cancel context.CancelFunc
+}
+
+func (c cancelOnMatchMatcher) MatchAny(patterns []string, name string) (bool, error) {
+	return policy.GoMatcher.MatchAny(patterns, name)
+}
+
+func (c cancelOnMatchMatcher) MatchAnyFold(patterns []string, name string) (bool, error) {
+	c.cancel()
+	return policy.GoMatcher.MatchAnyFold(patterns, name)
+}
+
+type failingMatcher struct {
+	err error
+}
+
+func (f failingMatcher) MatchAny([]string, string) (bool, error)     { return false, f.err }
+func (f failingMatcher) MatchAnyFold([]string, string) (bool, error) { return false, f.err }
+
+func TestFindSecretPathsEnforcesWalkLimitAndCancellation(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := map[string]string{}
+	for d := 0; d < 8; d++ {
+		for f := 0; f < 10; f++ {
+			seed[fmt.Sprintf("dir%02d/file%02d.go", d, f)] = "package x\n"
+		}
+		seed[fmt.Sprintf("dir%02d/.env", d)] = "SECRET=1\n"
+	}
+	writeTestFiles(t, root, seed)
+
+	// 1. Walk limit rejection under concurrent traversal.
+	prevLimit := containmentWalkLimit
+	containmentWalkLimit = 25
+	t.Cleanup(func() { containmentWalkLimit = prevLimit })
+
+	if _, _, err := FindSecretPaths(context.Background(), root, nil); err == nil || !strings.Contains(err.Error(), "more than 25 entries") {
+		t.Fatalf("FindSecretPaths over limit = %v, want 'more than 25 entries' error", err)
+	}
+	containmentWalkLimit = prevLimit
+
+	// 2. Pre-canceled context is rejected immediately.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, _, err := FindSecretPaths(canceledCtx, root, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FindSecretPaths with canceled ctx = %v, want context.Canceled", err)
+	}
+
+	// 3. Mid-walk context cancellation under concurrent traversal.
+	midCtx, midCancel := context.WithCancel(context.Background())
+	defer midCancel()
+	if _, _, err := FindSecretPaths(midCtx, root, cancelOnMatchMatcher{cancel: midCancel}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FindSecretPaths mid-walk cancel = %v, want context.Canceled", err)
+	}
+
+	// 4. Matcher error fails closed.
+	boom := errors.New("matcher engine failed")
+	if _, _, err := FindSecretPaths(context.Background(), root, failingMatcher{err: boom}); !errors.Is(err, boom) {
+		t.Fatalf("FindSecretPaths with failing matcher = %v, want %v", err, boom)
+	}
+}
+
+func TestFindSecretPathsDeterministicOrder(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := map[string]string{}
+	for d := 0; d < 20; d++ {
+		seed[fmt.Sprintf("pkg%02d/.env", d)] = "x"
+		seed[fmt.Sprintf("pkg%02d/cert.key", d)] = "x"
+		seed[fmt.Sprintf("pkg%02d/secrets/tok.txt", d)] = "x"
+		for f := 0; f < 10; f++ {
+			seed[fmt.Sprintf("pkg%02d/f%02d.go", d, f)] = "package x\n"
+		}
+	}
+	writeTestFiles(t, root, seed)
+
+	baseFiles, baseDirs, err := FindSecretPaths(context.Background(), root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.IsSorted(baseFiles) || !slices.IsSorted(baseDirs) {
+		t.Fatalf("results not sorted: files=%v dirs=%v", baseFiles, baseDirs)
+	}
+	for i := 0; i < 20; i++ {
+		files, dirs, err := FindSecretPaths(context.Background(), root, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(files, baseFiles) || !slices.Equal(dirs, baseDirs) {
+			t.Fatalf("iteration %d produced different results:\ngot files=%v dirs=%v\nwant files=%v dirs=%v",
+				i, files, dirs, baseFiles, baseDirs)
+		}
+	}
+}
+
+func TestSecretPathPrefilterFallback(t *testing.T) {
+	defaultFilter := compileSecretPathPrefilter(policy.SecretPathPatterns)
+	if defaultFilter.hasFallback {
+		t.Fatalf("expected default policy.SecretPathPatterns to compile without fallback")
+	}
+	for _, pat := range []string{"foo?bar", "[ab].txt", "*", "a/*/b", "**/a/*/b"} {
+		f := compileSecretPathPrefilter([]string{pat})
+		if !f.hasFallback {
+			t.Errorf("pattern %q should set hasFallback=true", pat)
+		}
+		if !f.mayMatchFile("ordinary.go", len("ordinary.go")) {
+			t.Errorf("fallback filter for %q must never reject ordinary.go", pat)
+		}
+	}
+}
+
+func BenchmarkFindSecretPaths(b *testing.B) {
+	for _, size := range []struct{ dirs, files int }{{10, 10}, {100, 50}} {
+		b.Run(fmt.Sprintf("entries=%d", size.dirs*size.files), func(b *testing.B) {
+			root := b.TempDir()
+			seed := map[string]string{
+				".env":              "x",
+				"secrets/a.txt":     "x",
+				"deploy/server.key": "x",
+			}
+			for d := 0; d < size.dirs; d++ {
+				for f := 0; f < size.files; f++ {
+					seed[fmt.Sprintf("pkg%03d/file%03d.go", d, f)] = "package x\n"
+				}
+			}
+			for rel, body := range seed {
+				p := filepath.Join(root, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+					b.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			ctx := context.Background()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				files, dirs, err := FindSecretPaths(ctx, root, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(files) != 2 || len(dirs) != 1 {
+					b.Fatalf("unexpected secret counts: files=%d dirs=%d", len(files), len(dirs))
+				}
+			}
+		})
 	}
 }
