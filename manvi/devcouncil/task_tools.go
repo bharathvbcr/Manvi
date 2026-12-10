@@ -265,12 +265,10 @@ func refuseInherited(state SessionState, verb string) *tools.Result {
 	if !state.Inherited {
 		return nil
 	}
-	res := tools.Errorf(
+	res := tools.Refuse("lease.not_owned", "hard",
 		"this sub-agent did not check %s out — it inherited that lease from the agent that dispatched it, "+
 			"and cannot %s a lease it does not own. Report what you found and let the dispatching agent "+
 			"decide; or check out a task of your own if this work belongs to a different one",
 		state.TaskID, verb)
-	res.Rule = "lease.not_owned"
-	res.Severity = "hard"
 	return &res
 }

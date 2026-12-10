@@ -807,15 +807,14 @@ func (r *Registry) refuseDynamicRoles() *tools.Result {
 	// profile does not offer, because a model narrowed to that profile would be
 	// sent to call something it has not been given. Sub-agent dispatch is
 	// Extended. See TestNoToolNamesAToolTheCoreProfileDoesNotOffer.
-	res := tools.Errorf(
+	// The session log records why a call was refused, and "a setting said no"
+	// is a why. Without this the log holds an error string and nothing an
+	// operator could group or count.
+	res := tools.Refuse(flags.SubagentsDynamicEnabled, "hard",
 		"defining subagent types at runtime is off: %s=false. Nothing was registered. "+
 			"The roles this harness already holds can still be dispatched by type_name (%s). "+
 			"Use one of those, or ask the operator to change the setting",
 		flags.SubagentsDynamicEnabled, strings.Join(available, ", "))
-	// The session log records why a call was refused, and "a setting said no"
-	// is a why. Without this the log holds an error string and nothing an
-	// operator could group or count.
-	res.Rule = flags.SubagentsDynamicEnabled
 	return &res
 }
 
@@ -1422,12 +1421,11 @@ func (r *Registry) delegationBounds() (agents.Bounds, *tools.Result) {
 		if bounds.DepthReason != "" {
 			cause = bounds.DepthReason
 		}
-		res := tools.Errorf(
+		res := tools.Refuse(flags.AgentsMaxSpawnDepth, "hard",
 			"delegation is off: %s, so no sub-agent may be dispatched at any width. "+
 				"Nothing was dispatched and no child ran — this is not a report of zero results. "+
 				"Carry out the work in this turn.",
 			cause)
-		res.Rule = flags.AgentsMaxSpawnDepth
 		return bounds, &res
 	}
 	return bounds, nil

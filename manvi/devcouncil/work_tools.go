@@ -275,11 +275,7 @@ func refuse(code, message string, extra ...any) tools.Result {
 			payload[key] = extra[i+1]
 		}
 	}
-	res := ok(payload)
-	res.IsError = true
-	res.Rule = "work." + code
-	res.Severity = "hard"
-	return res
+	return tools.RefuseJSON("work."+code, "hard", payload)
 }
 
 // notFound is the one answer for an id that is absent, deleted, linked to
