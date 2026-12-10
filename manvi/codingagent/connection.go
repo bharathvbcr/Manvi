@@ -146,6 +146,32 @@ func startConnection(parent context.Context, program string, args []string, cwd 
 	return startConnectionOverrides(parent, program, args, cwd, childenv.Inherit(), envOverrides{}, validate)
 }
 
+func startConnectionWithExtraEnv(parent context.Context, program string, args []string, cwd string, extraEnv []string, validate func([]byte) error) (*connection, error) {
+	return startConnectionOverrides(parent, program, args, cwd, mergeExtraEnv(childenv.Inherit(), extraEnv), envOverrides{}, validate)
+}
+
+func mergeExtraEnv(base []string, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	drop := make(map[string]struct{}, len(extra))
+	for _, entry := range extra {
+		if k, _, ok := strings.Cut(entry, "="); ok && k != "" {
+			drop[strings.ToUpper(k)] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, entry := range base {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			if _, found := drop[strings.ToUpper(k)]; found {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return append(out, extra...)
+}
+
 func startConnectionOverrides(parent context.Context, program string, args []string, cwd string, baseEnv []string, overrides envOverrides, validate func([]byte) error) (*connection, error) {
 	return startConnectionEnv(parent, program, args, cwd, applyEnvOverrides(baseEnv, overrides), validate)
 }
