@@ -118,6 +118,9 @@ var (
 	socketWriteStall = 30 * time.Second
 	// waitingIdle is how long a waiting connection may sit without a request.
 	waitingIdle = 30 * time.Second
+	// idlePollInterval overrides watchIdle's tick interval when positive. Tests
+	// set it to verify sub-millisecond connections against a 1-second poll.
+	idlePollInterval time.Duration
 )
 
 var errIdleExit = errors.New("no client and no live managed job for the idle period")
@@ -133,6 +136,15 @@ type SocketConfig struct {
 	// Managed is the runner whose jobs keep the server alive and which
 	// serve.status and serve.stop_all report on. Nil for a server that hosts none.
 	Managed *ManagedRunner
+	// BackgroundActivity, when set, returns the number of active background
+	// operations (managed jobs, reapers, armed follow-up queues, verifications,
+	// scans, or enhancements) that should keep the server alive. When nil, the
+	// server falls back to Managed.ActiveCount().
+	BackgroundActivity func() int
+	// OnShutdown, when set, runs during server shutdown after listeners and
+	// client connections have stopped and before the socket file is unlinked
+	// and the sibling lockfile is released.
+	OnShutdown func() error
 	// IdleExit is how long the server waits with no client and no live managed
 	// job before it exits. Required, positive, at most MaxIdleExit.
 	IdleExit time.Duration
@@ -144,24 +156,36 @@ type SocketConfig struct {
 	peer func(*net.UnixConn) (uint32, error)
 }
 
+// CombineBackgroundActivity returns a BackgroundActivity callback aggregating
+// active background work across all workbench runners. Any nil runner is ignored.
+func CombineBackgroundActivity(managed *ManagedRunner, verify *VerifyRunner, scan *ScanRunner, enhancements *EnhancementRunner) func() int {
+	return func() int {
+		return managed.ActiveCount() + verify.ActiveCount() + scan.ActiveCount() + enhancements.ActiveCount()
+	}
+}
+
 // SocketServer is a bound socket and the controller state of the server on it.
 type SocketServer struct {
-	cfg      SocketConfig
-	listener *net.UnixListener
-	path     string
-	made     os.FileInfo
-	owner    string
-	pid      int
-	uid      uint32
-	opts     Options
-	server   *Server
+	cfg         SocketConfig
+	listener    *net.UnixListener
+	lock        *socketLock
+	path        string
+	made        os.FileInfo
+	owner       string
+	pid         int
+	uid         uint32
+	opts        Options
+	server      *Server
+	cleanupOnce sync.Once
 
-	mu      sync.Mutex
-	ctrl    *controller
-	queue   []*waiter
-	conns   map[net.Conn]struct{}
-	closing bool
-	wg      sync.WaitGroup
+	mu           sync.Mutex
+	ctrl         *controller
+	queue        []*waiter
+	conns        map[net.Conn]struct{}
+	connSeq      uint64
+	lastActivity time.Time
+	closing      bool
+	wg           sync.WaitGroup
 }
 
 // controller is the one connection that controls the server.
@@ -225,6 +249,16 @@ func ListenSocket(ctx context.Context, cfg SocketConfig) (*SocketServer, error) 
 	if s.owner, err = managedOwnerID(); err != nil {
 		return nil, err
 	}
+	lock, err := acquireSocketLock(path, uid)
+	if err != nil {
+		return nil, err
+	}
+	keepLock := false
+	defer func() {
+		if !keepLock {
+			_ = lock.Release()
+		}
+	}()
 	if err := clearStaleSocket(ctx, path, uid); err != nil {
 		return nil, err
 	}
@@ -236,10 +270,12 @@ func ListenSocket(ctx context.Context, cfg SocketConfig) (*SocketServer, error) 
 	// not be our file; shutdown removes it only after checking.
 	listener.SetUnlinkOnClose(false)
 	s.listener = listener
+	s.lock = lock
 	if err := s.secureSocket(); err != nil {
 		_ = listener.Close()
 		return nil, err
 	}
+	keepLock = true
 	return s, nil
 }
 
@@ -414,14 +450,35 @@ func (s *SocketServer) Serve(ctx context.Context) error {
 	case err = <-acceptErr:
 		stop(err)
 	}
-	s.shutdown()
+	shutdownErr := s.shutdown()
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, errIdleExit):
 		s.logf("exiting: %v", cause)
 	case err != nil:
 		s.logf("exiting: %v", err)
 	}
-	return err
+	return errors.Join(err, shutdownErr)
+}
+
+// Close closes the listener, unlinks the socket if it is still this server's
+// file, and releases the sibling lockfile. It is safe to call more than once
+// and is intended for callers that obtained a server from ListenSocket without
+// running Serve.
+func (s *SocketServer) Close() error {
+	var closeErr error
+	if s.listener != nil {
+		if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
+	return errors.Join(closeErr, s.cleanup())
+}
+
+func (s *SocketServer) backgroundActivity() int {
+	if s.cfg.BackgroundActivity != nil {
+		return s.cfg.BackgroundActivity()
+	}
+	return s.cfg.Managed.ActiveCount()
 }
 
 func (s *SocketServer) acceptLoop(ctx context.Context) error {
@@ -452,51 +509,73 @@ func (s *SocketServer) acceptLoop(ctx context.Context) error {
 			continue
 		}
 		s.conns[conn] = struct{}{}
+		s.connSeq++
+		s.lastActivity = time.Now()
 		s.wg.Add(1)
 		s.mu.Unlock()
 		go s.handle(ctx, conn)
 	}
 }
 
-// watchIdle ends the server once there has been no client and no live managed job
-// for IdleExit. A client or a job resets the clock.
+// watchIdle ends the server once there has been no client and no active
+// background work for IdleExit. Any client connection (including one that
+// finishes between poll ticks) or active background work resets the clock.
 func (s *SocketServer) watchIdle(ctx context.Context, stop context.CancelCauseFunc) {
 	tick := min(max(s.cfg.IdleExit/4, 5*time.Millisecond), time.Second)
+	if idlePollInterval > 0 {
+		tick = idlePollInterval
+	}
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	var idleSince time.Time
+	var seenSeq uint64
+	var seenActivity time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		// Jobs are counted before the lock: they can only be added by a client,
-		// and a client holds a connection, which the lock checks.
-		jobs := s.cfg.Managed.LiveJobCount()
+		// Background work is counted before the lock: new work is started by a
+		// client, which holds a connection or advances connSeq/lastActivity.
+		active := s.backgroundActivity()
 		s.mu.Lock()
-		idle := len(s.conns) == 0 && jobs == 0
-		due := idle && !idleSince.IsZero() && time.Since(idleSince) >= s.cfg.IdleExit
+		now := time.Now()
+		idle := len(s.conns) == 0 && active == 0
+		advanced := s.connSeq != seenSeq || !s.lastActivity.Equal(seenActivity)
+		if advanced {
+			seenSeq = s.connSeq
+			seenActivity = s.lastActivity
+		}
+		switch {
+		case !idle:
+			idleSince = time.Time{}
+		case advanced:
+			if !seenActivity.IsZero() {
+				idleSince = seenActivity
+			} else {
+				idleSince = now
+			}
+		case idleSince.IsZero():
+			idleSince = now
+		}
+		due := idle && !advanced && !idleSince.IsZero() && now.Sub(idleSince) >= s.cfg.IdleExit
 		if due {
 			// Under the same lock as the check, so a client that arrives after it
 			// is refused rather than accepted into a server that is leaving.
 			s.closing = true
 		}
 		s.mu.Unlock()
-		switch {
-		case due:
+		if due {
 			stop(errIdleExit)
 			return
-		case !idle:
-			idleSince = time.Time{}
-		case idleSince.IsZero():
-			idleSince = time.Now()
 		}
 	}
 }
 
-// shutdown stops accepting, ends every connection and removes the socket file.
-func (s *SocketServer) shutdown() {
+// shutdown stops accepting, ends every connection, runs OnShutdown, and then
+// removes the socket file and releases the sibling lockfile.
+func (s *SocketServer) shutdown() error {
 	s.mu.Lock()
 	s.closing = true
 	conns := make([]net.Conn, 0, len(s.conns))
@@ -519,10 +598,28 @@ func (s *SocketServer) shutdown() {
 	case <-time.After(shutdownWait):
 		s.logf("%d connection handlers had not finished after %s; leaving them to the process exit", len(conns), shutdownWait)
 	}
-	// Only the file this server made: a successor may already be bound at the path.
-	if info, err := os.Lstat(s.path); err == nil && os.SameFile(info, s.made) {
-		_ = os.Remove(s.path)
+	var shutdownErr error
+	if s.cfg.OnShutdown != nil {
+		shutdownErr = s.cfg.OnShutdown()
 	}
+	_ = s.cleanup()
+	return shutdownErr
+}
+
+// cleanup unlinks the socket file (if it is still the one this server bound)
+// and releases the sibling lockfile.
+func (s *SocketServer) cleanup() error {
+	var releaseErr error
+	s.cleanupOnce.Do(func() {
+		// Only the file this server made: a successor may already be bound at the path.
+		if s.made != nil {
+			if info, err := os.Lstat(s.path); err == nil && os.SameFile(info, s.made) {
+				_ = os.Remove(s.path)
+			}
+		}
+		releaseErr = s.lock.Release()
+	})
+	return releaseErr
 }
 
 // handle serves one accepted connection from its first byte to its last.
@@ -532,6 +629,8 @@ func (s *SocketServer) handle(ctx context.Context, conn *net.UnixConn) {
 		_ = conn.Close()
 		s.mu.Lock()
 		delete(s.conns, conn)
+		s.connSeq++
+		s.lastActivity = time.Now()
 		s.mu.Unlock()
 	}()
 	uid, err := s.cfg.peer(conn)

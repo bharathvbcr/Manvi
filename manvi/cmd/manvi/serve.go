@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -171,12 +172,13 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
 	modules := []serve.Module{serve.DevmapModule{ForRoot: forRoot}, serve.HarnessModule{Resolver: resolver}}
+	var client *store.Client
 	var runner *serve.EnhancementRunner
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
 	var verify *serve.VerifyRunner
 	if workbenchDB != "" {
-		client := store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
+		client = store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
 		defer client.Close()
 		scrubber := newArmedScrubber(nil)
 		runner, err = serve.NewEnhancementRunner(client, func(ctx context.Context, name, model string) (llm.Provider, error) {
@@ -298,24 +300,40 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		Modules:         modules,
 		Diagnostics:     notes,
 	}
+	var closeOnce sync.Once
+	var runnersClosed bool
+	closeRunners := func() error {
+		var closeErr error
+		closeOnce.Do(func() {
+			runnersClosed = true
+			if managed != nil {
+				closeErr = errors.Join(closeErr, managed.Close())
+			}
+			if runner != nil {
+				closeErr = errors.Join(closeErr, runner.Close())
+			}
+			if scan != nil {
+				closeErr = errors.Join(closeErr, scan.Close())
+			}
+			if verify != nil {
+				closeErr = errors.Join(closeErr, verify.Close())
+			}
+			closeErr = errors.Join(closeErr, devmapPool.Close())
+			if client != nil {
+				client.Close()
+			}
+		})
+		return closeErr
+	}
 	if listenPath != "" {
-		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed)
+		activity := serve.CombineBackgroundActivity(managed, verify, scan, runner)
+		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed, activity, closeRunners)
 	} else {
 		err = serve.New(os.Stdout, options).Serve(ctx, os.Stdin)
 	}
-	if managed != nil {
-		err = errors.Join(err, managed.Close())
+	if !runnersClosed {
+		err = errors.Join(err, closeRunners())
 	}
-	if runner != nil {
-		err = errors.Join(err, runner.Close())
-	}
-	if scan != nil {
-		err = errors.Join(err, scan.Close())
-	}
-	if verify != nil {
-		err = errors.Join(err, verify.Close())
-	}
-	err = errors.Join(err, devmapPool.Close())
 	// The policy plane's engine handle, if this build links one. Bounded: a
 	// stuck engine is reported as a shutdown error and left to process exit,
 	// never joined without a limit.
@@ -380,9 +398,8 @@ func takeSocketFlags(args []string) (path string, idle time.Duration, rest []str
 const defaultServeIdleExit = 5 * time.Minute
 
 // serveOnSocket runs the host plane on a unix socket until ctx ends or the
-// server has been idle for idleExit. It returns once the socket is gone; the
-// caller then closes the runners, which is what ends any managed run still going
-// when the process is signalled.
+// server has been idle for idleExit. It invokes onShutdown (closing runners and
+// the store) before unlinking the socket and releasing the sibling lockfile.
 //
 // The process is meant to outlive the program that started it, which stdio never
 // had to cope with. A closed terminal sends SIGHUP and a closed stderr pipe makes
@@ -393,11 +410,19 @@ const defaultServeIdleExit = 5 * time.Minute
 // Caught rather than signal.Ignore'd: an ignored signal cannot be given back, and
 // a Notify is undone by Stop. Nothing reads the channel; the runtime never blocks
 // on a full one.
-func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner) error {
+func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner, activity func() int, onShutdown func() error) error {
 	detached := make(chan os.Signal, 1)
 	signal.Notify(detached, syscall.SIGHUP, syscall.SIGPIPE)
 	defer signal.Stop(detached)
-	server, err := serve.ListenSocket(ctx, serve.SocketConfig{Path: path, Options: options, Managed: managed, IdleExit: idleExit, Log: notes})
+	server, err := serve.ListenSocket(ctx, serve.SocketConfig{
+		Path:               path,
+		Options:            options,
+		Managed:            managed,
+		BackgroundActivity: activity,
+		OnShutdown:         onShutdown,
+		IdleExit:           idleExit,
+		Log:                notes,
+	})
 	if err != nil {
 		return err
 	}

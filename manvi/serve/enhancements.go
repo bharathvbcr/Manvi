@@ -304,6 +304,27 @@ func (r *EnhancementRunner) settle(job *enhancementJob, proposal enhancementProp
 	return errors.New("enhancement changed repeatedly while its result was being recorded")
 }
 
+// ActiveCount reports active inference calls and running automatic enhancement
+// work that should keep a long-lived server alive.
+func (r *EnhancementRunner) ActiveCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	if r.active != nil {
+		n++
+	}
+	if r.automatic != nil {
+		switch r.automatic.status.State {
+		case "checking", "generating", "stopping", "waiting":
+			n++
+		}
+	}
+	return n
+}
+
 // Close cancels the worker and waits for actual return, bounded to five seconds.
 // A provider that ignores cancellation remains an unresolved durable claim.
 func (r *EnhancementRunner) Close() error {

@@ -44,6 +44,13 @@ under **Unreleased** in the same commit as the code.
   (`none`, `active`, `draining`), and `waiting_clients`, and a timed-out
   `serve.takeover` returns an explicit draining error while preserving
   front-of-queue handover priority.
+- `manvi serve --listen`: idle exit now counts all background work through
+  `SocketConfig.BackgroundActivity` (managed jobs, reapers, armed follow-up
+  queues, verifications, scans and enhancement workers) and notices
+  connections that open and close between idle polls. Startup takes a
+  non-blocking `flock` on a sibling `<socket>.lock` before clearing a stale
+  socket, and shutdown runs `OnShutdown` (closing the runners and the store)
+  before unlinking the socket and releasing the lock.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

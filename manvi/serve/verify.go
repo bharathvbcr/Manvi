@@ -706,6 +706,16 @@ type verifyItem struct {
 	CriteriaCapped bool
 }
 
+// ActiveCount is how many verification jobs are currently running.
+func (r *VerifyRunner) ActiveCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.jobs)
+}
+
 // Close cancels running jobs and waits, bounded, for them to settle. A job
 // that ignores cancellation stays a running claim, which a later read by this
 // process (or by another once this one has exited) settles as degraded.
