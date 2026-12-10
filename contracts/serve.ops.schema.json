@@ -9,6 +9,8 @@
       "chat.settle",
       "hello",
       "local.scan",
+      "policy.bundle.load",
+      "policy.bundle.status",
       "policy.check.command",
       "policy.check.file"
     ],
@@ -1054,6 +1056,181 @@
         },
         "request_id": {
           "type": "string",
+          "required": false
+        }
+      }
+    },
+    "PolicyBundleLoadParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "bundle_json": {
+          "type": "string",
+          "required": true
+        },
+        "pinned_public_key_b64": {
+          "type": "string",
+          "required": false
+        },
+        "sha256": {
+          "type": "string",
+          "required": false
+        },
+        "signature_b64": {
+          "type": "string",
+          "required": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": true
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleRemoteControls": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allow_pty_input": {
+          "type": "boolean",
+          "required": false
+        },
+        "relay_url": {
+          "type": "string",
+          "required": false
+        },
+        "remote_approval": {
+          "type": "string",
+          "required": false
+        }
+      }
+    },
+    "PolicyBundleSpec": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allowed_commands": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "forbidden_changes": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "name": {
+          "type": "string",
+          "required": true
+        },
+        "remote_controls": {
+          "type": "object",
+          "required": false,
+          "nullable": true,
+          "fields": {
+            "allow_pty_input": {
+              "type": "boolean",
+              "required": false
+            },
+            "relay_url": {
+              "type": "string",
+              "required": false
+            },
+            "remote_approval": {
+              "type": "string",
+              "required": false
+            }
+          }
+        },
+        "sample_commands": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "sample_paths": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "version": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleStatusResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active": {
+          "type": "boolean",
+          "required": true
+        },
+        "allowed_commands_count": {
+          "type": "integer",
+          "required": true
+        },
+        "bundle_id": {
+          "type": "string",
+          "required": false
+        },
+        "bundle_name": {
+          "type": "string",
+          "required": false
+        },
+        "bundle_version": {
+          "type": "string",
+          "required": false
+        },
+        "forbidden_changes_count": {
+          "type": "integer",
+          "required": true
+        },
+        "loaded_at": {
+          "type": "string",
+          "required": false
+        },
+        "sha256": {
+          "type": "string",
+          "required": false
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false
+        },
+        "signer_fingerprint_sha256": {
+          "type": "string",
+          "required": false
+        },
+        "space_id": {
+          "type": "string",
+          "required": false
+        },
+        "version": {
+          "type": "integer",
           "required": false
         }
       }

@@ -157,6 +157,10 @@ const (
 	OpPolicyCheckFile = "policy.check.file"
 	// OpPolicyCheckCommand evaluates one shell command against the command gate.
 	OpPolicyCheckCommand = "policy.check.command"
+	// OpPolicyBundleLoad verifies and activates a signed org policy bundle.
+	OpPolicyBundleLoad = "policy.bundle.load"
+	// OpPolicyBundleStatus reports the active verified org policy bundle state.
+	OpPolicyBundleStatus = "policy.bundle.status"
 	// OpCapabilityProbe reports a model's discovered dimensions and their
 	// provenance.
 	OpCapabilityProbe = "capability.probe"

@@ -61,11 +61,12 @@ type Server struct {
 	// probe does not repeat its round trips. Unlike chat it is a cache: an
 	// entry only ever repeats an answer the server gave, and never one older
 	// than the discovery TTL. See probeAdapters.
-	probes     probeAdapters
-	subsystems func(root string) policy.SubsystemMap
-	graphCache subsystemCache
-	router     *Router
-	configErr  error
+	probes      probeAdapters
+	subsystems  func(root string) policy.SubsystemMap
+	graphCache  subsystemCache
+	bundleState policyBundleState
+	router      *Router
+	configErr   error
 }
 
 // Options configures a Server.
@@ -100,6 +101,11 @@ type Options struct {
 	// answers on the wire: today the stack of a recovered panic. Nil means
 	// os.Stderr. It must not be the protocol stream.
 	Diagnostics io.Writer
+	// PinnedOrgPolicyKeys optionally pins 32-byte Ed25519 verifying keys per
+	// space_id at server construction time. When a space_id is present here,
+	// policy.bundle.load requires the bundle signature to verify against this
+	// key (and refuses any mismatched pinned_public_key_b64).
+	PinnedOrgPolicyKeys map[string][]byte
 }
 
 // New builds a Server.
@@ -116,12 +122,15 @@ func New(w io.Writer, opts Options) *Server {
 		subsystems:     opts.Subsystems,
 		out:            bufio.NewWriter(w),
 		diagnostics:    opts.Diagnostics,
+		bundleState:    newPolicyBundleState(opts.PinnedOrgPolicyKeys),
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
 		OpHello:              func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) },
 		OpPolicyCheckFile:    func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) },
 		OpPolicyCheckCommand: func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) },
+		OpPolicyBundleLoad:   func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.loadPolicyBundle(raw) },
+		OpPolicyBundleStatus: func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.policyBundleStatus(raw) },
 		OpCapabilityProbe:    s.probe,
 		OpLocalScan:          s.localScan,
 		OpChatPrepare:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
@@ -155,6 +164,8 @@ var ops = []string{
 	OpHello,
 	OpPolicyCheckFile,
 	OpPolicyCheckCommand,
+	OpPolicyBundleLoad,
+	OpPolicyBundleStatus,
 	OpCapabilityProbe,
 	OpLocalScan,
 	OpChatPrepare,
