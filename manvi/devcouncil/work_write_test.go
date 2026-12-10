@@ -903,8 +903,9 @@ func TestWorkOpenProposalCapCountsLabelledBacklogTasks(t *testing.T) {
 	env.success(env.call("work_create_item", map[string]string{"title": "after a move to ready"}))
 }
 
-// A backlog too large to count completely refuses creation rather than being
-// guessed at, and says "backlog".
+// On a legacy dcstore binary that rejects server-side label filtering, a
+// backlog too large to count completely via client-side pagination refuses
+// creation rather than being guessed at, and says "backlog".
 func TestWorkOpenProposalCountRefusesAnIncompleteBacklog(t *testing.T) {
 	env := newWorkEnv(t, "run1")
 	env.api.caps.listLimit, env.api.caps.countPages = 2, 1
@@ -913,11 +914,89 @@ func TestWorkOpenProposalCountRefusesAnIncompleteBacklog(t *testing.T) {
 		env.seed(id, "")
 		env.hostPut(id, map[string]any{"status": "backlog"})
 	}
+	env.board.failMethod = func(method string, n int) error {
+		if method == "items.list" && n == 1 {
+			return &store.WorkbenchError{Code: "invalid_input", Message: "unknown field label"}
+		}
+		return nil
+	}
 	p := env.refusal(env.call("work_create_item", map[string]string{"title": "x"}))
 	if p.Error != "count_unavailable" || p.Cap != "open_proposed_per_repository" {
 		t.Fatalf("an uncountable backlog answered %+v, want count_unavailable", p)
 	}
 	if !strings.Contains(p.Message, "backlog") || strings.Contains(strings.ToLower(p.Message), "inbox") {
 		t.Errorf("the refusal names the wrong status: %q", p.Message)
+	}
+}
+
+// With server-side label and updated_since filtering, checkRepositoryCaps
+// completes in exactly 2 items.list IPC calls and does not fail with
+// count_unavailable on backlogs larger than countPages * listLimit.
+func TestWorkCheckRepositoryCapsUsesServerSideLabelFilter(t *testing.T) {
+	env := newWorkEnv(t, "run1")
+	env.api.caps.listLimit, env.api.caps.countPages = 2, 1
+	env.checkout("TASK-001")
+	for _, id := range []string{"b1", "b2", "b3", "b4", "b5"} {
+		env.seed(id, "")
+		env.hostPut(id, map[string]any{"status": "backlog"})
+	}
+	env.board.reset()
+
+	out := env.success(env.call("work_create_item", map[string]string{"title": "fits on large backlog"}))
+	if out["status"] != "backlog" {
+		t.Fatalf("status = %v, want backlog", out["status"])
+	}
+
+	calls := env.board.called("items.list")
+	if len(calls) != 2 {
+		t.Fatalf("checkRepositoryCaps made %d items.list calls, want 2", len(calls))
+	}
+	var first, second map[string]any
+	if err := json.Unmarshal(calls[0].input, &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(calls[1].input, &second); err != nil {
+		t.Fatal(err)
+	}
+	if first["label"] != agentProposedLabel || first["status"] != "backlog" || first["limit"] != float64(1) {
+		t.Errorf("first items.list = %v, want label=%q status=backlog limit=1", first, agentProposedLabel)
+	}
+	if second["label"] != agentProposedLabel || second["limit"] != float64(1) {
+		t.Errorf("second items.list = %v, want label=%q limit=1", second, agentProposedLabel)
+	}
+	if _, hasSince := second["updated_since"]; !hasSince {
+		t.Errorf("second items.list missing updated_since: %v", second)
+	}
+}
+
+// A legacy dcstore binary that rejects unknown field label falls back to
+// client-side pagination and still enforces the open-proposal cap.
+func TestWorkCountProposedFallsBackOnLegacyStore(t *testing.T) {
+	env := newWorkEnv(t, "run1")
+	env.api.caps.openProposed, env.api.caps.createsPerTask, env.api.caps.writesPerTask = 1, 100, 100
+	env.checkout("TASK-001")
+	env.seed("p1", "")
+	env.hostPut("p1", map[string]any{"status": "backlog", "labels": []string{agentProposedLabel}})
+
+	rejectingLabel := 0
+	env.board.failMethod = func(method string, _ int) error {
+		if method != "items.list" {
+			return nil
+		}
+		calls := env.board.called("items.list")
+		last := calls[len(calls)-1].input
+		if strings.Contains(string(last), `"label"`) {
+			rejectingLabel++
+			return &store.WorkbenchError{Code: "invalid_input", Message: "unknown field label"}
+		}
+		return nil
+	}
+
+	p := env.refusal(env.call("work_create_item", map[string]string{"title": "over cap on legacy store"}))
+	if p.Error != "cap_exceeded" || p.Cap != "open_proposed_per_repository" || p.Got != 1 {
+		t.Fatalf("legacy fallback answered %+v, want cap_exceeded got=1", p)
+	}
+	if rejectingLabel == 0 {
+		t.Fatal("expected label-filtered request to be attempted before falling back")
 	}
 }
