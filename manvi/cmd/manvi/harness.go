@@ -279,6 +279,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// every tool surface passes through — so servers and warm map clients die
 	// with their harness instead of outliving it.
 	onProcessExit(func() {
+		wh.native.Close()
 		_ = wh.core.plugins.Close()
 	})
 	rememberHarness(wh.pipeline, subRunner, wh.caps, wh.core)

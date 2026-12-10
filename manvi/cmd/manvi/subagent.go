@@ -650,7 +650,10 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		}
 		wh.pipeline.CopyModeFrom(cfg.registry)
 		baseRegistry = wh.pipeline
-		cleanup = func() { _ = wh.core.plugins.Close() }
+		cleanup = func() {
+			wh.native.Close()
+			_ = wh.core.plugins.Close()
+		}
 	}
 
 	registry := baseRegistry.Subset(floor)
