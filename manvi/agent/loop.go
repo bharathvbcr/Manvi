@@ -328,6 +328,11 @@ type Config struct {
 	// switch rates on the size of a single request's prompt: two short requests
 	// priced as their sum would be charged at the long-prompt rate.
 	Price func(llm.Usage) (int64, error)
+	// Calibrator, when non-nil, carries token-estimate calibration across
+	// turns of the same session so turn 2+ step 1 compaction sees the
+	// tokenizer ratio learned in earlier turns instead of resetting to 1.0.
+	// Nil allocates a fresh per-loop calibrator.
+	Calibrator *Calibrator
 }
 
 // RepeatLimit is the maximum number of times an identical tool call may run
@@ -387,8 +392,8 @@ type Loop struct {
 	effort string
 	// calib corrects the token estimator against the counts the server
 	// reports, so the budget converges on the tokenizer's answer instead of a
-	// heuristic's.
-	calib Calibrator
+	// heuristic's. Never nil after NewLoop returns.
+	calib *Calibrator
 	// lastEstimate is what the harness thought the request it just sent would
 	// cost, held so the server's reply can be compared against it.
 	lastEstimate int
@@ -449,11 +454,17 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 		return nil, err
 	}
 
+	calib := cfg.Calibrator
+	if calib == nil {
+		calib = &Calibrator{}
+	}
+
 	l := &Loop{
 		cfg: cfg, bus: b, log: log, tools: registry,
 		repeats:    newRepeatTracker(),
 		effortPlan: plan,
 		effort:     cfg.Effort, // openingEffort, before the Loop exists
+		calib:      calib,
 	}
 
 	// Compaction runs in the pre-step waterfall, but it does not rewrite the
@@ -563,7 +574,7 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 		return nil, err
 	}
 
-	plan := PlanCompactionCalibrated(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, &l.calib, done...)
+	plan := PlanCompactionCalibrated(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, l.calib, done...)
 	if plan.Empty() {
 		if plan.Insufficient {
 			if err := l.reportOverflow(plan); err != nil {

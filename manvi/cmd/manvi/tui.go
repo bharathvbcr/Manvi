@@ -260,6 +260,11 @@ type tuiSession struct {
 	roster agents.Roster
 	// fallbacks are the tiers' fallbacks, resolved at attach with the tiers.
 	fallbacks map[agents.Tier]agents.TierSpec
+	// calib carries token-estimate calibration across turns of this session so
+	// turn 2+ step 1 compaction keeps the tokenizer ratio learned on earlier
+	// turns. Replaced (never mutated in place) by detach so a provider or model
+	// switch starts uncalibrated without racing any in-flight turn.
+	calib *agent.Calibrator
 }
 
 // persist writes a session's log to the same store the headless face resumes
@@ -297,15 +302,19 @@ type attached struct {
 	tiers         agents.TierProfile
 	roster        agents.Roster
 	fallbacks     map[agents.Tier]agents.TierSpec
+	calib         *agent.Calibrator
 }
 
-// attachment reads the block under the lock. A caller that read the five fields
+// attachment reads the block under the lock. A caller that read the fields
 // separately could pick up a provider from before a settings change and a model
 // from after it.
 func (s *tuiSession) attachment() attached {
 	s.attachMu.Lock()
 	defer s.attachMu.Unlock()
-	return attached{s.provider, s.registry, s.model, s.effort, s.effortCeiling, s.tiers, s.roster, s.fallbacks}
+	if s.calib == nil {
+		s.calib = &agent.Calibrator{}
+	}
+	return attached{s.provider, s.registry, s.model, s.effort, s.effortCeiling, s.tiers, s.roster, s.fallbacks, s.calib}
 }
 
 // detach drops the resolved provider so the next turn resolves it again.
@@ -316,6 +325,7 @@ func (s *tuiSession) detach() {
 	s.tiers = nil
 	s.roster = agents.Roster{}
 	s.fallbacks = nil
+	s.calib = &agent.Calibrator{}
 }
 
 type harnessHost struct {
@@ -441,6 +451,7 @@ func newSessionState(reg *flags.Registry, id, storeID string, approver ui.Approv
 		gate:   native.Gate(),
 		native: native, pipeline: pipeline,
 		subMeter: &subAgentMeter{},
+		calib:    &agent.Calibrator{},
 	}, nil
 }
 
@@ -1239,6 +1250,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		assertInvariant: assertInvariant(h.reg),
 		serialLookups:   serialLookupMode(h.reg),
 		log:             s.log, tools: s.pipeline,
+		calibrator:      at.calib,
 	})
 	if err != nil {
 		return err
@@ -1460,6 +1472,9 @@ func (h *harnessHost) attachProvider(ctx context.Context, s *tuiSession) error {
 	s.tiers = tiers.Profile()
 	s.roster = tiers.Roster
 	s.fallbacks = tiers.Fallbacks()
+	if s.calib == nil {
+		s.calib = &agent.Calibrator{}
+	}
 	s.attachMu.Unlock()
 	return nil
 }

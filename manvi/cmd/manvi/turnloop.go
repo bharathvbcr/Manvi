@@ -52,6 +52,7 @@ type turnDeps struct {
 	log             *session.Log
 	tools           *tools.Registry
 	inbox           <-chan string
+	calibrator      *agent.Calibrator
 }
 
 // newTurnLoop builds the agent loop for one turn of any face.
@@ -84,6 +85,7 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 		AssertInvariant: deps.assertInvariant,
 		SerialLookups:   deps.serialLookups,
 		Price:           stepPrice(deps.provider, deps.model),
+		Calibrator:      deps.calibrator,
 	}, loopBus, deps.log, deps.tools)
 	if err != nil {
 		return nil, err
