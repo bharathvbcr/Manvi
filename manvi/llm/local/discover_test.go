@@ -620,3 +620,155 @@ func TestOllamaVisionModelRejectsImagesDuringValidation(t *testing.T) {
 		t.Fatalf("/v1/chat/completions was called %d times; image request must be rejected before wire encoding", chatCalls)
 	}
 }
+
+func TestDirectDimensionsReusesCachedRuntimeAndLlamaProps(t *testing.T) {
+	var propsCalls, showCalls, healthCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "m1"}, {"id": "m2"}},
+			})
+		case "/props":
+			propsCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"default_generation_settings": map[string]any{"n_ctx": 16384},
+			})
+		case "/api/show":
+			showCalls++
+			w.WriteHeader(http.StatusNotFound)
+		case "/health":
+			healthCalls++
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, DiscoveryTTL: time.Hour}, noCredential)
+	if _, err := a.Survey(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if propsCalls != 1 {
+		t.Fatalf("propsCalls after Survey = %d, want 1", propsCalls)
+	}
+
+	d1 := a.Dimensions(context.Background(), "m1")
+	d2 := a.Dimensions(context.Background(), "m2")
+	if d1.ContextWindow != 16384 || d1.Source != SourceLlamaCPP {
+		t.Fatalf("d1 = %+v, want 16384 from llama.cpp", d1)
+	}
+	if d2.ContextWindow != 16384 || d2.Source != SourceLlamaCPP {
+		t.Fatalf("d2 = %+v, want 16384 from llama.cpp", d2)
+	}
+	if propsCalls != 1 || showCalls != 0 || healthCalls != 0 {
+		t.Fatalf("unexpected extra probes: props=%d show=%d health=%d", propsCalls, showCalls, healthCalls)
+	}
+}
+
+func TestMLXHealthRemainsUncachedAcrossDimensionsCalls(t *testing.T) {
+	loaded := "model-a"
+	window := 65536
+	var showCalls, propsCalls, healthCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "model-a"}, {"id": "model-b"}},
+			})
+		case "/health":
+			healthCalls++
+			_ = json.NewEncoder(w).Encode(mlxHealthBody(loaded, window, window, nil))
+		case "/api/show":
+			showCalls++
+			w.WriteHeader(http.StatusNotFound)
+		case "/props":
+			propsCalls++
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, DiscoveryTTL: time.Hour}, noCredential)
+	dA := a.Dimensions(context.Background(), "model-a")
+	if dA.ContextWindow != 65536 || dA.Source != SourceMLX {
+		t.Fatalf("dA = %+v, want 65536 from MLX", dA)
+	}
+	if healthCalls != 1 {
+		t.Fatalf("healthCalls = %d, want 1", healthCalls)
+	}
+
+	// Simulate an on-demand model swap on the MLX server.
+	loaded = "model-b"
+	window = 131072
+	dB := a.Dimensions(context.Background(), "model-b")
+	if dB.ContextWindow != 131072 || dB.Source != SourceMLX {
+		t.Fatalf("dB = %+v, want 131072 from MLX after model swap", dB)
+	}
+	if healthCalls != 2 {
+		t.Fatalf("healthCalls = %d, want 2 (fresh /health read on swap)", healthCalls)
+	}
+	if showCalls != 1 || propsCalls != 1 {
+		t.Fatalf("expected runtime cache to skip /api/show and /props on second call: show=%d props=%d", showCalls, propsCalls)
+	}
+}
+
+func TestCachedRuntimeExpiresAfterDiscoveryTTL(t *testing.T) {
+	isOllama := false
+	var propsCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "m1"}, {"id": "m2"}},
+			})
+		case "/props":
+			propsCalls++
+			if !isOllama {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"default_generation_settings": map[string]any{"n_ctx": 8192},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/show":
+			if isOllama {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model_info": map[string]any{"qwen3_5.context_length": 262144},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Now()
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, DiscoveryTTL: time.Minute}, noCredential)
+	a.now = func() time.Time { return now }
+
+	if _, err := a.Survey(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	d1 := a.Dimensions(context.Background(), "m1")
+	if d1.ContextWindow != 8192 || d1.Source != SourceLlamaCPP {
+		t.Fatalf("d1 = %+v, want 8192 from llama.cpp", d1)
+	}
+	if propsCalls != 1 {
+		t.Fatalf("propsCalls = %d, want 1", propsCalls)
+	}
+
+	// Switch the server behind the port and expire DiscoveryTTL.
+	isOllama = true
+	now = now.Add(time.Minute + time.Second)
+
+	d2 := a.Dimensions(context.Background(), "m2")
+	if d2.ContextWindow != 262144 || d2.Source != SourceOllama {
+		t.Fatalf("d2 = %+v, want 262144 from Ollama after DiscoveryTTL expiry", d2)
+	}
+}

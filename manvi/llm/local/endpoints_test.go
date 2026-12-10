@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -707,6 +708,413 @@ func TestOllamaModelWithEmptyCapabilitiesRemainsUsable(t *testing.T) {
 			model, why := SoleUsableModel(servers[0])
 			if model != "legacy-chat:7b" || why != "" {
 				t.Fatalf("SoleUsableModel = (%q, %q), want (%q, %q)", model, why, "legacy-chat:7b", "")
+			}
+		})
+	}
+}
+
+func TestSurveyRequestCountsByRuntime(t *testing.T) {
+	const modelCount = 6
+	models := make([]string, modelCount)
+	for i := range models {
+		models[i] = fmt.Sprintf("model-%d", i)
+	}
+
+	cases := []struct {
+		name        string
+		wantRuntime Runtime
+		wantTotal   int64
+		wantPaths   map[string]int64
+		handler     func(w http.ResponseWriter, r *http.Request)
+		check       func(t *testing.T, srv Server)
+	}{
+		{
+			name:        "vllm",
+			wantRuntime: RuntimeVLLM,
+			wantTotal:   1,
+			wantPaths:   map[string]int64{"/v1/models": 1},
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/models" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				entries := make([]map[string]any, 0, len(models))
+				for _, m := range models {
+					entries = append(entries, map[string]any{"id": m, "max_model_len": 131072})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
+			},
+			check: func(t *testing.T, srv Server) {
+				for _, m := range srv.Models {
+					if m.ContextWindow != 131072 || m.Source != SourceVLLM {
+						t.Errorf("model %s: dims = %+v, want 131072 from vLLM", m.ID, m.Dimensions)
+					}
+				}
+			},
+		},
+		{
+			name:        "ollama",
+			wantRuntime: RuntimeOllama,
+			wantTotal:   modelCount + 2,
+			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/api/show": modelCount},
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					entries := make([]map[string]any, 0, len(models))
+					for _, m := range models {
+						entries = append(entries, map[string]any{"id": m})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
+				case "/api/version":
+					_ = json.NewEncoder(w).Encode(map[string]any{"version": "0.32.13"})
+				case "/api/show":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"model_info":   map[string]any{"qwen3_5.context_length": 262144},
+						"capabilities": []string{"completion", "tools"},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+			check: func(t *testing.T, srv Server) {
+				for _, m := range srv.Models {
+					if m.ContextWindow != 262144 || m.Source != SourceOllama || !m.CapabilitiesKnown || !m.SupportsTools {
+						t.Errorf("model %s: dims = %+v, want 262144 from Ollama with tools", m.ID, m.Dimensions)
+					}
+				}
+			},
+		},
+		{
+			name:        "llama.cpp",
+			wantRuntime: RuntimeLlamaCPP,
+			wantTotal:   3,
+			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/props": 1},
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					entries := make([]map[string]any, 0, len(models))
+					for _, m := range models {
+						entries = append(entries, map[string]any{"id": m})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
+				case "/props":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"default_generation_settings": map[string]any{"n_ctx": 16384},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+			check: func(t *testing.T, srv Server) {
+				for _, m := range srv.Models {
+					if m.ContextWindow != 16384 || m.Source != SourceLlamaCPP {
+						t.Errorf("model %s: dims = %+v, want 16384 from llama.cpp", m.ID, m.Dimensions)
+					}
+				}
+			},
+		},
+		{
+			name:        "mlx",
+			wantRuntime: RuntimeUnidentified,
+			wantTotal:   5,
+			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/props": 1, "/api/v1/models": 1, "/health": 1},
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					entries := make([]map[string]any, 0, len(models))
+					for _, m := range models {
+						entries = append(entries, map[string]any{"id": m})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
+				case "/health":
+					_ = json.NewEncoder(w).Encode(mlxHealthBody("model-0", 262144, 65536, 65536))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+			check: func(t *testing.T, srv Server) {
+				for _, m := range srv.Models {
+					if m.ID == "model-0" {
+						if m.ContextWindow != 65536 || m.Source != SourceMLX {
+							t.Errorf("loaded model %s: dims = %+v, want 65536 from MLX", m.ID, m.Dimensions)
+						}
+					} else {
+						if m.ContextWindow != 32768 || m.Source != SourceDeclared {
+							t.Errorf("unloaded model %s: dims = %+v, want declared 32768", m.ID, m.Dimensions)
+						}
+					}
+				}
+			},
+		},
+		{
+			name:        "lm-studio",
+			wantRuntime: RuntimeLMStudio,
+			wantTotal:   5,
+			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/props": 1, "/api/v1/models": 1, "/health": 1},
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					entries := make([]map[string]any, 0, len(models))
+					for _, m := range models {
+						entries = append(entries, map[string]any{"id": m})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
+				case "/api/v1/models":
+					_ = json.NewEncoder(w).Encode(map[string]any{"models": []any{}})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+			check: func(t *testing.T, srv Server) {
+				for _, m := range srv.Models {
+					if m.ContextWindow != 32768 || m.Source != SourceDeclared || m.ProbeFailed {
+						t.Errorf("model %s: dims = %+v, want declared 32768", m.ID, m.Dimensions)
+					}
+				}
+			},
+		},
+		{
+			name:        "generic",
+			wantRuntime: RuntimeUnidentified,
+			wantTotal:   5,
+			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/props": 1, "/api/v1/models": 1, "/health": 1},
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/models" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				entries := make([]map[string]any, 0, len(models))
+				for _, m := range models {
+					entries = append(entries, map[string]any{"id": m})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
+			},
+			check: func(t *testing.T, srv Server) {
+				for _, m := range srv.Models {
+					if m.ContextWindow != 32768 || m.Source != SourceDeclared || m.ProbeFailed {
+						t.Errorf("model %s: dims = %+v, want declared 32768", m.ID, m.Dimensions)
+					}
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var total atomic.Int64
+			var mu sync.Mutex
+			paths := map[string]int64{}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				total.Add(1)
+				mu.Lock()
+				paths[r.URL.Path]++
+				mu.Unlock()
+				tc.handler(w, r)
+			}))
+			defer srv.Close()
+
+			a := New(Config{
+				BaseURL:          srv.URL + "/v1",
+				ContextWindow:    32768,
+				SupportsTools:    true,
+				DiscoveryTimeout: 5 * time.Second,
+			}, noCredential)
+
+			got, err := a.Survey(context.Background(), true)
+			if err != nil {
+				t.Fatalf("Survey error: %v", err)
+			}
+			if got.Runtime != tc.wantRuntime {
+				t.Fatalf("Runtime = %q, want %q", got.Runtime, tc.wantRuntime)
+			}
+			if len(got.Models) != modelCount {
+				t.Fatalf("len(Models) = %d, want %d", len(got.Models), modelCount)
+			}
+			if n := total.Load(); n != tc.wantTotal {
+				mu.Lock()
+				t.Fatalf("total requests = %d, want %d (paths=%v)", n, tc.wantTotal, paths)
+			}
+			mu.Lock()
+			for path, want := range tc.wantPaths {
+				if paths[path] != want {
+					t.Errorf("path %s hits = %d, want %d (all=%v)", path, paths[path], want, paths)
+				}
+			}
+			for path, count := range paths {
+				if _, ok := tc.wantPaths[path]; !ok {
+					t.Errorf("unexpected probe to %s (%d hits)", path, count)
+				}
+			}
+			mu.Unlock()
+			tc.check(t, got)
+		})
+	}
+}
+
+func TestSurveySkipsDimensionProbesWhenDeclaredOrAssumed(t *testing.T) {
+	var showCalls, healthCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "m1"}, {"id": "m2"}},
+			})
+		case "/api/version":
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": "0.32.13"})
+		case "/api/show":
+			showCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case "/health":
+			healthCalls.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{"TrustDeclaredContext", Config{BaseURL: srv.URL + "/v1", ContextWindow: 12345, TrustDeclaredContext: true}},
+		{"AssumeModelServed", Config{BaseURL: srv.URL + "/v1", ContextWindow: 12345, AssumeModelServed: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			showCalls.Store(0)
+			healthCalls.Store(0)
+			a := New(tc.cfg, noCredential)
+			got, err := a.Survey(context.Background(), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if showCalls.Load() != 0 || healthCalls.Load() != 0 {
+				t.Fatalf("unexpected dimension probes: /api/show=%d /health=%d", showCalls.Load(), healthCalls.Load())
+			}
+			for _, m := range got.Models {
+				if m.ContextWindow != 12345 || m.Source != SourceDeclared {
+					t.Errorf("model %s: dims = %+v, want declared 12345", m.ID, m.Dimensions)
+				}
+			}
+		})
+	}
+}
+
+func TestSurveySharedHealthTransportErrorSetsProbeFailed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "m1"}, {"id": "m2"}},
+			})
+		case "/health":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, DiscoveryTimeout: 2 * time.Second}, noCredential)
+	got, err := a.Survey(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range got.Models {
+		if m.Source != SourceDeclared || !m.ProbeFailed {
+			t.Errorf("model %s: dims = %+v, want SourceDeclared with ProbeFailed=true", m.ID, m.Dimensions)
+		}
+	}
+}
+
+func BenchmarkSurveyMultiModel(b *testing.B) {
+	const modelCount = 16
+	models := make([]string, modelCount)
+	for i := range models {
+		models[i] = fmt.Sprintf("model-%d", i)
+	}
+
+	benches := []struct {
+		name    string
+		handler func(w http.ResponseWriter, r *http.Request)
+	}{
+		{
+			name: "llama.cpp",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					entries := make([]map[string]any, 0, len(models))
+					for _, m := range models {
+						entries = append(entries, map[string]any{"id": m})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
+				case "/props":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"default_generation_settings": map[string]any{"n_ctx": 16384},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+		},
+		{
+			name: "mlx",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					entries := make([]map[string]any, 0, len(models))
+					for _, m := range models {
+						entries = append(entries, map[string]any{"id": m})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
+				case "/health":
+					_ = json.NewEncoder(w).Encode(mlxHealthBody("model-0", 262144, 65536, 65536))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+		},
+		{
+			name: "generic",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/models" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				entries := make([]map[string]any, 0, len(models))
+				for _, m := range models {
+					entries = append(entries, map[string]any{"id": m})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": entries})
+			},
+		},
+	}
+
+	for _, bc := range benches {
+		b.Run(bc.name, func(b *testing.B) {
+			srv := httptest.NewServer(http.HandlerFunc(bc.handler))
+			defer srv.Close()
+
+			b.ResetTimer()
+			for b.Loop() {
+				a := New(Config{
+					BaseURL:          srv.URL + "/v1",
+					ContextWindow:    32768,
+					SupportsTools:    true,
+					DiscoveryTimeout: 5 * time.Second,
+				}, noCredential)
+				if _, err := a.Survey(context.Background(), true); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
