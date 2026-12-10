@@ -10,7 +10,8 @@
       "hello",
       "local.scan",
       "policy.check.command",
-      "policy.check.file"
+      "policy.check.file",
+      "serve.cancel"
     ],
     "optional": [
       "devmap.query",
@@ -90,6 +91,7 @@
       "work.store.upgrade",
       "work.tasks.organize",
       "work.tasks.suggest",
+      "work.verify.cancel",
       "work.verify.get",
       "work.verify.task",
       "work.workspaces.delete",
@@ -1416,6 +1418,30 @@
         }
       }
     },
+    "ServeCancelParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ServeCancelResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "cancelled": {
+          "type": "boolean",
+          "required": true
+        },
+        "id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
     "ServeJob": {
       "type": "object",
       "required": false,
@@ -1808,6 +1834,30 @@
               "required": true
             }
           }
+        }
+      }
+    },
+    "VerifyCancelParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "request_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "VerifyCancelResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "cancelled": {
+          "type": "boolean",
+          "required": true
+        },
+        "request_id": {
+          "type": "string",
+          "required": true
         }
       }
     },

@@ -1017,9 +1017,14 @@ func TestSocketRefusesAConfigurationThatCannotServeBeforeBinding(t *testing.T) {
 // stdio is unchanged: a server built without the socket layer advertises none
 // of its ops, and the lane of every op it always served is as it was.
 func TestStdioServerDoesNotServeTheSocketOps(t *testing.T) {
+	socketOps := map[string]bool{
+		OpServeStatus:   true,
+		OpServeStopAll:  true,
+		OpServeTakeover: true,
+	}
 	for _, op := range opsOf(t, hostOpts()) {
-		if strings.HasPrefix(op, "serve.") {
-			t.Fatalf("a stdio server advertises %s", op)
+		if socketOps[op] {
+			t.Fatalf("a stdio server advertises socket op %s", op)
 		}
 	}
 	resp := roundTrip(t, hostOpts(), Request{ID: "s", Op: OpServeStatus})[0]

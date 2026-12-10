@@ -300,7 +300,13 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if listenPath != "" {
 		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed)
 	} else {
-		err = serve.New(os.Stdout, options).Serve(ctx, os.Stdin)
+		stdioCtx, stdioCancel := context.WithCancel(ctx)
+		defer stdioCancel()
+		outWriter := newWriteWatchdog(os.Stdout, defaultStdioWriteTimeout, func() {
+			_, _ = fmt.Fprintf(notes, "manvi serve: stdout write stalled for %s; cancelling server\n", defaultStdioWriteTimeout)
+			stdioCancel()
+		})
+		err = serve.New(outWriter, options).Serve(stdioCtx, os.Stdin)
 	}
 	if managed != nil {
 		err = errors.Join(err, managed.Close())
@@ -377,6 +383,32 @@ func takeSocketFlags(args []string) (path string, idle time.Duration, rest []str
 // defaultServeIdleExit is how long a socket-served process with no client and no
 // live managed run waits before it exits.
 const defaultServeIdleExit = 5 * time.Minute
+
+// defaultStdioWriteTimeout bounds one stdout Write call in stdio mode. If the
+// host stops draining stdout past this window, the watchdog cancels the server
+// context so the sidecar terminates instead of hanging forever.
+const defaultStdioWriteTimeout = 30 * time.Second
+
+// writeWatchdog wraps an io.Writer and invokes onStall if any single Write call
+// does not finish within timeout.
+type writeWatchdog struct {
+	w       io.Writer
+	timeout time.Duration
+	onStall func()
+}
+
+func newWriteWatchdog(w io.Writer, timeout time.Duration, onStall func()) *writeWatchdog {
+	return &writeWatchdog{w: w, timeout: timeout, onStall: onStall}
+}
+
+func (ww *writeWatchdog) Write(p []byte) (int, error) {
+	if ww.timeout <= 0 || ww.onStall == nil {
+		return ww.w.Write(p)
+	}
+	timer := time.AfterFunc(ww.timeout, ww.onStall)
+	defer timer.Stop()
+	return ww.w.Write(p)
+}
 
 // serveOnSocket runs the host plane on a unix socket until ctx ends or the
 // server has been idle for idleExit. It returns once the socket is gone; the
