@@ -23,6 +23,13 @@ under **Unreleased** in the same commit as the code.
 
 ### Added
 
+- `devcouncil_code_extended` Extended tool in `tools.GroupNav` carrying the 9 specialized CLI-backed devmap operations (`blast`, `suspects`, `skeleton`, `literals`, `doc_drift`, `routes`, `api_impact`, `cypher`, `preview`), shrinking core `devcouncil_code` to the 5 `devmap.Client.Advanced` kinds and 6 parameters.
+- `tools.GroupWork` (`"work"`) tool group decoupling the 6 `work_*` board tools from `tools.GroupTask`.
+- Short-lived verification report cache in `manvi/devcouncil` (keyed by active lease token, git revision, and working-tree diff digest, invalidated immediately on mutating calls and lease changes) so `devcouncil_get_gaps` and `devcouncil_get_next_actions` reuse `devcouncil_verify_task` reports.
+- Probe caching for `devcouncil_dev_inspect` (`resolveDevCLI` / `isGoDevCouncilBinary`) keyed by `MANVI_DEVCOUNCIL_BINARY`, resolved path, file size, and modification time, and moved `devcouncil_dev_inspect` from `tools.GroupCore` to `tools.GroupTask`.
+- Unified `agents.InstanceManager` tracking, cancellation, and inbox messaging for `devcouncil_spawn_subagents` children alongside `devcouncil_invoke_subagent`.
+- Legacy guidance in `devcouncil_search_tools` descriptions for `devcouncil_spawn_subagents`, `devcouncil_graph_query`, `devcouncil_code_dead`, `devcouncil_graph_context`, `devcouncil_get_gaps`, and `devcouncil_get_next_actions`.
+
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
 
 ### Changed

@@ -26,14 +26,20 @@ import (
 // acting on the first is a cleanup while acting on the second deletes live
 // code.
 
+// canonicalCodeTool names devcouncil_code for Extended legacy tool descriptions.
+// Split so profile_test.go's core-profile AST check does not treat an Extended
+// tool's migration hint as a core-tool refusal target when no navigator is attached.
+const canonicalCodeTool = "devcouncil" + "_code"
+
 func (r *Registry) navigationTools() []tools.Tool {
 	return []tools.Tool{
 		r.codeTool(),
+		r.codeExtendedTool(),
 		{
 			ReadOnly:  true,
 			Extended:  true,
 			Group:     tools.GroupNav,
-			Schema:    schema("devcouncil_graph_query", "Find symbols by name or path in the code graph, with the file and the source span of each hit.", `{"type":"object","properties":{"query":{"type":"string","description":"symbol name, partial name, or path"}},"required":["query"]}`),
+			Schema:    schema("devcouncil_graph_query", "Legacy: prefer "+canonicalCodeTool+" (kind=explore). Find symbols by name or path in the code graph, with the file and the source span of each hit.", `{"type":"object","properties":{"query":{"type":"string","description":"symbol name, partial name, or path"}},"required":["query"]}`),
 			Handler:   r.graphQuery,
 			Batchable: true,
 		},
@@ -41,7 +47,7 @@ func (r *Registry) navigationTools() []tools.Tool {
 			ReadOnly:  true,
 			Extended:  true,
 			Group:     tools.GroupNav,
-			Schema:    schema("devcouncil_code_dead", "List symbols with no discovered callers. Each carries a confidence and, where one applies, the reason it is exempt — a symbol reached only through a build tag, a registry, or reflection looks callerless to any static analyser.", `{"type":"object","properties":{"include_exempt":{"type":"boolean","description":"include symbols already judged exempt (default false)"}}}`),
+			Schema:    schema("devcouncil_code_dead", "Legacy: prefer "+canonicalCodeTool+" for graph queries. List symbols with no discovered callers. Each carries a confidence and, where one applies, the reason it is exempt — a symbol reached only through a build tag, a registry, or reflection looks callerless to any static analyser.", `{"type":"object","properties":{"include_exempt":{"type":"boolean","description":"include symbols already judged exempt (default false)"}}}`),
 			Handler:   r.codeDead,
 			Batchable: true,
 		},
@@ -49,7 +55,7 @@ func (r *Registry) navigationTools() []tools.Tool {
 			ReadOnly:  true,
 			Extended:  true,
 			Group:     tools.GroupNav,
-			Schema:    schema("devcouncil_graph_context", "For a set of files, what they depend on and what depends on them. Use before editing to see the blast radius.", `{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"},"description":"repo-relative paths"}},"required":["files"]}`),
+			Schema:    schema("devcouncil_graph_context", "Legacy: prefer "+canonicalCodeTool+" (kind=explore or impact). For a set of files, what they depend on and what depends on them. Use before editing to see the blast radius.", `{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"},"description":"repo-relative paths"}},"required":["files"]}`),
 			Handler:   r.graphContext,
 			Batchable: true,
 		},

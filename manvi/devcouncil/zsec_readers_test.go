@@ -180,7 +180,11 @@ func TestEveryContentReaderAppliesTheReadGate(t *testing.T) {
 	}
 	// graph_query returns source spans from the index, which needs the DevMap
 	// binary; its gate is asserted at the source below.
-	sourceGated := map[string]string{"devcouncil_graph_query": "navigate.go", "devcouncil_code": "codegraph.go"}
+	sourceGated := map[string]string{
+		"devcouncil_graph_query":   "navigate.go",
+		"devcouncil_code":          "codegraph.go",
+		"devcouncil_code_extended": "codegraph.go",
+	}
 	noContent := map[string]string{
 		"devcouncil_activate_tools":     "tool catalogue",
 		"devcouncil_batch":              "runs only Batchable tools, each classified here; adds no bytes of its own",

@@ -1,6 +1,6 @@
 # DevCouncil Native Tool Suite Reference
 
-MANVI implements the DevCouncil development tool suite natively in Go and Rust — **54 core tools**, as reported by `manvi tools` in a repository with no skills: 44 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (55 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
+MANVI implements the DevCouncil development tool suite natively in Go and Rust — **55 core tools**, as reported by `manvi tools` in a repository with no skills: 45 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (56 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
 
 ---
 
@@ -13,7 +13,7 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust �
 | **Multi-Agent Coordination** | 1 | Dispatch and coordinate concurrent sub-agent execution pools. |
 | **Override Seam** | 1 | Request audited Human or Agent overrides for soft policy denials. |
 | **Verification & Evidence** | 4 | Inspect git diffs, run verification rigor gates, and obtain typed repair actions. |
-| **Code Graph & Navigation** | 4 | Explore definitions, impact, traces and affected tests; query AST symbol definitions, detect dead code, and analyze blast radii. |
+| **Code Graph & Navigation** | 5 | Explore definitions, impact, traces and affected tests; run specialized CLI code-graph queries; query AST symbol definitions, detect dead code, and analyze blast radii. |
 | **Git Integration** | 6 | Structured version-control reads (status, log, branches, show) plus gate-arbitrated staging and committing. |
 | **External CLI Bridge** | 1 | Optional pin (`MANVI_DEVCOUNCIL_BINARY`) for a status/gaps/check inspect binary. The Python `dev` CLI is deleted; Go `devcouncil` does not implement those sections. Prefer native tools. |
 | **Tool Discovery & Activation** | 2 | Search the registry by capability and pull tools or whole groups into the model's active context. |
@@ -28,7 +28,7 @@ it is registered only when an operator sets `MANVI_FETCH_HOSTS`, so an
 unconfigured harness offers the counted set and a configured one offers exactly
 one more. See [Documentation lookup](#documentation-lookup).
 
-The fourteen rows above sum to the 55 tools `manvi tools` reports when the repository has skills: the 54 core tools, plus `devcouncil_load_skill`.
+The fourteen rows above sum to the 56 tools `manvi tools` reports when the repository has skills: the 55 core tools, plus `devcouncil_load_skill`.
 
 `devcouncil_load_skill` is the one tool counted above that is **registered only
 when the repository has skills**. It is decided once, when a session opens: the
@@ -115,7 +115,8 @@ schema means.
 
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
-| `devcouncil_code` | Read-only | `kind` (`explore`\|`impact`\|`trace`\|`affected`), `query`, `to`, `targets`, `depth` (1–8, default 2), `budget` (default 3000 tokens) | Asks the code graph through DevCouncil's `devmap.Client.Advanced`, the same generation-qualified query `manvi serve` uses. Returns devmap's envelope with its completeness fields (`truncated`, `walk_incomplete`, unresolved namesakes) intact; every source excerpt is passed through the read gate, and one that cannot be attributed to a file is withheld. Core whenever a navigator is attached, Extended otherwise. When the index is behind the tree, the payload opens with `index_notice` naming the paths this session wrote that the index has not seen and saying an empty or partial answer is not a negative. A completeness field devmap repeats identically on every sub-envelope (`source_freshness`, and `walk_incomplete` when every envelope carries the same one) is hoisted once into `shared_envelope` and removed from each copy; differing values stay in place. |
+| `devcouncil_code` | Read-only | `kind` (`explore`\|`impact`\|`trace`\|`affected`\|`ask_evidence`), `query`, `to`, `targets`, `depth` (1–8, default 2), `budget` (default 3000 tokens) | Asks the code graph through DevCouncil's `devmap.Client.Advanced`, the same generation-qualified query `manvi serve` uses. Returns devmap's envelope with its completeness fields (`truncated`, `walk_incomplete`, unresolved namesakes) intact; every source excerpt is passed through the read gate, and one that cannot be attributed to a file is withheld. Core whenever a navigator is attached, Extended otherwise. When the index is behind the tree, the payload opens with `index_notice` naming the paths this session wrote that the index has not seen and saying an empty or partial answer is not a negative. A completeness field devmap repeats identically on every sub-envelope (`source_freshness`, and `walk_incomplete` when every envelope carries the same one) is hoisted once into `shared_envelope` and removed from each copy; differing values stay in place. |
+| `devcouncil_code_extended` | Read-only | `kind` (`blast`\|`suspects`\|`skeleton`\|`literals`\|`doc_drift`\|`routes`\|`api_impact`\|`cypher`\|`preview`), `query`, `targets`, `since`, `at`, `file`, `content`, `route`, `filter`, `exact`, `limit`, `min_confidence`, `depth`, `budget` | Specialized CLI-backed devmap code-graph operations (`blast`, `suspects`, `skeleton`, `literals`, `doc_drift`, `routes`, `api_impact`, `cypher`, `preview`). Always Extended in `tools.GroupNav` so `core_tools_only` sessions do not pay for its schema; passes source excerpts through the same read gate and envelope hoisting as `devcouncil_code`. |
 | `devcouncil_graph_query` | Read-only | `symbol` (string), `kind` (string, optional) | Searches AST symbol definitions and references with file paths and line spans. |
 | `devcouncil_code_dead` | Read-only | `path` (string, optional) | Identifies callerless dead code functions and structs with exemption annotations. |
 | `devcouncil_graph_context` | Read-only | `path` (string) | Performs blast-radius analysis: lists incoming callers and outgoing dependencies. |

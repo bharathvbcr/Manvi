@@ -599,6 +599,7 @@ func (r *Registry) gitCommit(ctx context.Context, call tools.Call) tools.Result 
 	}
 	res := r.gatedGit(ctx, "committing", commandLine, argv, extra, gitRunOptions{afterSuccess: landed})
 	if !res.IsError {
+		r.invalidateVerifyCache()
 		res.Degraded = append(res.Degraded, degradedList(scanNotes)...)
 	}
 	return res

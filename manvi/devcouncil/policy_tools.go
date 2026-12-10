@@ -407,6 +407,7 @@ func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.R
 			"suggested_action": humanPath(decision),
 		})
 	}
+	r.invalidateVerifyCache()
 	payload := map[string]any{
 		"granted":    true,
 		"grant_id":   grant.ID,

@@ -45,6 +45,7 @@ import (
 const (
 	GroupCore     = "core"
 	GroupTask     = "task"
+	GroupWork     = "work"
 	GroupNav      = "nav"
 	GroupSubagent = "subagent"
 	GroupMCP      = "mcp"

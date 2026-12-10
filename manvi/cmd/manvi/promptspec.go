@@ -385,7 +385,7 @@ func reservedPromptNames(reg *flags.Registry, opts PromptOptions) []string {
 	full.SpecSources = nil
 	full.TaskToolsOffered, full.DynamicTools = true, true
 	full.CodeMapAvailable, full.DocLookupAvailable = true, true
-	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupNav, tools.GroupSubagent,
+	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupWork, tools.GroupNav, tools.GroupSubagent,
 		tools.GroupMCP, tools.GroupArtifact, tools.GroupQuestion, tools.GroupWeb}
 	full.Areas = []repomap.AreaSummary{{Name: "area", Files: 1}}
 	full.Skills = prompt.Static(skillsSourceName, skillsSectionOrder, false, "x")
