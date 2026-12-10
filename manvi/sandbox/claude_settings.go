@@ -128,7 +128,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		filteredRead = append(filteredRead, p)
 	}
 
-	gitDirs, gitFiles, _ := protectedGitPaths(WorkspaceSpec{
+	gitDirs, gitFiles := protectedGitPaths(WorkspaceSpec{
 		WorktreeRoot:   cfg.WorktreeRoot,
 		GitRepoRoot:    cfg.GitRepoRoot,
 		GitDir:         cfg.GitDir,
