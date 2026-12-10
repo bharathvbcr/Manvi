@@ -954,6 +954,12 @@ func renderID(v any) string {
 // defaultCallTimeout when that is unset: an unbounded wait on a wedged server
 // would freeze the whole tool surface, and nothing in this protocol is worth
 // waiting forever for.
+//
+// When ctx already carries a deadline, Call honors that caller deadline as-is
+// without capping it to callCeiling(), so direct callers can explicitly
+// override the timeout for a single RPC. Callers holding a long parent deadline
+// (such as a turn timeout) should route through Manager methods or wrap ctx
+// with a per-operation timeout before calling Client directly.
 func (c *Client) Call(ctx context.Context, method string, params any, result any) error {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc

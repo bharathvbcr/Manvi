@@ -1193,8 +1193,45 @@ func (m *Manager) AutoDiscover(ctx context.Context) error {
 // out the initialize handshake — happens outside every lock. Holding the
 // write lock through it serialized every other manager operation behind one
 // slow server's ten-second timeout.
+//
+// Client returns the raw *Client without applying the server's per-operation
+// timeout budget. Direct calls on the returned *Client with a context that
+// already carries a deadline (for example a turn deadline) bypass callCeiling
+// and will run up to that caller deadline. Prefer Manager.CallTool,
+// Manager.ReadResource, Manager.ListTools, Manager.ListResources, or Survey
+// methods so each operation is bounded by the server's configured timeout.
 func (m *Manager) Client(ctx context.Context, name string) (*Client, error) {
 	return m.client(ctx, name, access{})
+}
+
+// serverTimeout resolves the per-operation timeout budget for a registered
+// server: cfg.Timeout, cfg.TimeoutSeconds, or defaultCallTimeout.
+func (m *Manager) serverTimeout(name string) time.Duration {
+	m.mu.RLock()
+	cfg := m.configs[name]
+	m.mu.RUnlock()
+	switch {
+	case cfg.Timeout > 0:
+		return cfg.Timeout
+	case cfg.TimeoutSeconds > 0:
+		return time.Duration(cfg.TimeoutSeconds) * time.Second
+	}
+	return defaultCallTimeout
+}
+
+// withOperationBudget derives an operation context bounded by serverName's
+// configured timeout and returns an error annotator that distinguishes a
+// server timeout from a parent (e.g. turn) context expiration.
+func (m *Manager) withOperationBudget(ctx context.Context, serverName string) (context.Context, context.CancelFunc, func(error) error) {
+	timeout := m.serverTimeout(serverName)
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
+	annotate := func(err error) error {
+		if err != nil && errors.Is(opCtx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return fmt.Errorf("mcp: server %s timed out after %s: %w", serverName, timeout, err)
+		}
+		return err
+	}
+	return opCtx, cancel, annotate
 }
 
 // access says how a caller reaches client: from which read of the authorization
@@ -1620,6 +1657,23 @@ func (s *Survey) Client(ctx context.Context, name string, decided bool) (*Client
 	return s.m.client(ctx, name, access{trust: &s.trust, gated: true, decided: decided})
 }
 
+// ListServerTools lists the tools of a single named server under its
+// configured timeout budget, using this survey's authorization read and gate
+// decision.
+func (s *Survey) ListServerTools(ctx context.Context, name string, decided bool) ([]Tool, error) {
+	client, err := s.Client(ctx, name, decided)
+	if err != nil {
+		return nil, err
+	}
+	opCtx, cancel, annotate := s.m.withOperationBudget(ctx, name)
+	defer cancel()
+	tools, err := client.ListTools(opCtx)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return tools, nil
+}
+
 // ListTools surveys the tools of the named servers, in the order given, for a
 // caller that consulted its gate for the names in decided. It is ListServerTools
 // for a caller that has already decided which servers it may reach.
@@ -1683,9 +1737,11 @@ func (s *Survey) surveyTools(ctx context.Context, name string, decided map[strin
 	if err != nil {
 		return ServerTools{Server: name, Error: err.Error()}
 	}
-	tools, err := client.ListTools(ctx)
+	opCtx, cancel, annotate := s.m.withOperationBudget(ctx, name)
+	defer cancel()
+	tools, err := client.ListTools(opCtx)
 	if err != nil {
-		return ServerTools{Server: name, Error: err.Error()}
+		return ServerTools{Server: name, Error: annotate(err).Error()}
 	}
 	return ServerTools{Server: name, Tools: tools}
 }
@@ -1713,22 +1769,68 @@ func (m *Manager) Diagnostics(name string) []string {
 	return client.Diagnostics()
 }
 
-// CallTool routes a tool execution to the appropriate MCP server.
+// ListTools lists the tools offered by a target MCP server under its
+// configured timeout budget.
+func (m *Manager) ListTools(ctx context.Context, serverName string) ([]Tool, error) {
+	client, err := m.Client(ctx, serverName)
+	if err != nil {
+		return nil, err
+	}
+	opCtx, cancel, annotate := m.withOperationBudget(ctx, serverName)
+	defer cancel()
+	tools, err := client.ListTools(opCtx)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return tools, nil
+}
+
+// ListResources lists the resources exposed by a target MCP server under its
+// configured timeout budget.
+func (m *Manager) ListResources(ctx context.Context, serverName string) ([]Resource, error) {
+	client, err := m.Client(ctx, serverName)
+	if err != nil {
+		return nil, err
+	}
+	opCtx, cancel, annotate := m.withOperationBudget(ctx, serverName)
+	defer cancel()
+	resources, err := client.ListResources(opCtx)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return resources, nil
+}
+
+// CallTool routes a tool execution to the appropriate MCP server under its
+// configured timeout budget.
 func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, arguments map[string]any) (*CallToolResult, error) {
 	client, err := m.Client(ctx, serverName)
 	if err != nil {
 		return nil, err
 	}
-	return client.CallTool(ctx, toolName, arguments)
+	opCtx, cancel, annotate := m.withOperationBudget(ctx, serverName)
+	defer cancel()
+	res, err := client.CallTool(opCtx, toolName, arguments)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return res, nil
 }
 
-// ReadResource fetches resource contents from a target server.
+// ReadResource fetches resource contents from a target server under its
+// configured timeout budget.
 func (m *Manager) ReadResource(ctx context.Context, serverName, uri string) ([]ResourceContent, error) {
 	client, err := m.Client(ctx, serverName)
 	if err != nil {
 		return nil, err
 	}
-	return client.ReadResource(ctx, uri)
+	opCtx, cancel, annotate := m.withOperationBudget(ctx, serverName)
+	defer cancel()
+	contents, err := client.ReadResource(opCtx, uri)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return contents, nil
 }
 
 // CloseAll closes all active MCP client processes.
