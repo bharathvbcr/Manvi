@@ -14,14 +14,14 @@ import (
 )
 
 const (
-	sigV4Algorithm   = "AWS4-HMAC-SHA256"
-	sigV4Service     = "bedrock"
-	amzDateFormat    = "20060102T150405Z"
-	shortDateFormat  = "20060102"
-	headerAmzDate    = "X-Amz-Date"
-	headerAmzSHA256  = "X-Amz-Content-Sha256"
-	headerAmzToken   = "X-Amz-Security-Token"
-	headerAuth       = "Authorization"
+	sigV4Algorithm  = "AWS4-HMAC-SHA256"
+	sigV4Service    = "bedrock"
+	amzDateFormat   = "20060102T150405Z"
+	shortDateFormat = "20060102"
+	headerAmzDate   = "X-Amz-Date"
+	headerAmzSHA256 = "X-Amz-Content-Sha256"
+	headerAmzToken  = "X-Amz-Security-Token"
+	headerAuth      = "Authorization"
 )
 
 // SignRequest signs an HTTP request in place using AWS Signature Version 4.
