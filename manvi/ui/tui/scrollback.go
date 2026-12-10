@@ -276,6 +276,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 		if at >= 0 && s.answers(at, ev) {
 			call := s.entries[at]
 			call.result = e
+			e.call = call
 			if call.operator {
 				// The output of a command the operator typed is the answer they are
 				// waiting for; folded it read "Ran /doctor · 33 lines" until they
@@ -283,7 +284,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 				e.operator, e.Folded = true, false
 			}
 			if at == n-1 {
-				e.call, call.absorbed = call, true
+				call.absorbed = true
 				call.Invalidate()
 				s.changed(at)
 				if s.selected == at && !s.selectedHeader {
@@ -294,6 +295,12 @@ func (s *Scrollback) Append(ev ui.Event) {
 				// The call keeps its row, which now says how it came out.
 				e.under = true
 				e.absorbed = s.restates(at, n, ev)
+				if e.absorbed && !ev.IsError {
+					if _, ok := extractFileEdit(call.Event, 0); ok {
+						call.Foldable = true
+						call.Folded = true
+					}
+				}
 				call.Invalidate()
 				s.changed(at)
 			}

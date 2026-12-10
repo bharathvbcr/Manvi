@@ -140,7 +140,7 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 			}
 			cap.countTool(ev, e.result != nil && !e.result.Event.IsError)
 		case ui.KindToolResult:
-			// Unpaired tool result (no ToolStart absorbed into it).
+			// Unpaired tool result (no paired ToolStart).
 			if e.call == nil && !e.under {
 				cap.other++
 			}
