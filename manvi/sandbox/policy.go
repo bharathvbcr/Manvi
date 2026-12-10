@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // IsolationPosture names the three ordered isolation tiers.
@@ -371,7 +371,7 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	if strings.TrimSpace(spec.WorktreeRoot) == "" {
 		return WorkspaceSpec{}, errors.New("sandbox: worktree root is required")
 	}
-	realRoot, err := filepath.EvalSymlinks(spec.WorktreeRoot)
+	realRoot, err := safefile.ResolvePath(spec.WorktreeRoot)
 	if err != nil {
 		return WorkspaceSpec{}, fmt.Errorf("sandbox: resolving worktree %s: %w", spec.WorktreeRoot, err)
 	}
@@ -381,7 +381,7 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 		spec.TmpDir = os.TempDir()
 	}
 	if spec.TmpDir != "" {
-		if realTmp, tErr := filepath.EvalSymlinks(spec.TmpDir); tErr == nil {
+		if realTmp, tErr := safefile.ResolvePath(spec.TmpDir); tErr == nil {
 			spec.TmpDir = realTmp
 		} else {
 			spec.TmpDir = filepath.Clean(spec.TmpDir)
@@ -394,7 +394,7 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 		}
 	}
 	if spec.HomeDir != "" {
-		if realHome, hErr := filepath.EvalSymlinks(spec.HomeDir); hErr == nil {
+		if realHome, hErr := safefile.ResolvePath(spec.HomeDir); hErr == nil {
 			spec.HomeDir = realHome
 		} else {
 			spec.HomeDir = filepath.Clean(spec.HomeDir)
@@ -668,10 +668,16 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 	if m == nil {
 		m = policy.GoMatcher
 	}
-	realRoot, err := filepath.EvalSymlinks(root)
+	realRoot, err := safefile.ResolvePath(root)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolving %s: %w", root, err)
 	}
+	rootHandle, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("opening %s: %w", root, err)
+	}
+	defer rootHandle.Close()
+
 	fileSet, dirSet := map[string]bool{}, map[string]bool{}
 	matches := func(rel string) (bool, error) { return m.MatchAnyFold(policy.SecretPathPatterns, rel) }
 	deny := func(realPath string, isDir bool) {
@@ -682,67 +688,98 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 		}
 	}
 
-	seen := 0
-	walkErr := filepath.WalkDir(realRoot, func(path string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return fmt.Errorf("walking %s: %w", path, wErr)
+	seen := 1 // counts the root directory itself, matching filepath.WalkDir
+	if seen > maxContainmentWalk {
+		return nil, nil, fmt.Errorf("enumerating secret files under %s: more than %d entries under %s", root, maxContainmentWalk, realRoot)
+	}
+	var walk func(dir *os.Root, relPrefix, absPrefix string) error
+	walk = func(dir *os.Root, relPrefix, absPrefix string) error {
+		f, openErr := dir.Open(".")
+		if openErr != nil {
+			return fmt.Errorf("walking %s: %w", absPrefix, openErr)
 		}
-		if seen++; seen > maxContainmentWalk {
-			return fmt.Errorf("more than %d entries under %s", maxContainmentWalk, realRoot)
+		ents, readErr := f.ReadDir(-1)
+		_ = f.Close()
+		if readErr != nil {
+			return fmt.Errorf("walking %s: %w", absPrefix, readErr)
 		}
-		if seen%1024 == 0 {
-			if cErr := ctx.Err(); cErr != nil {
-				return cErr
+		sort.Slice(ents, func(i, j int) bool {
+			return ents[i].Name() < ents[j].Name()
+		})
+		for _, d := range ents {
+			if seen++; seen > maxContainmentWalk {
+				return fmt.Errorf("more than %d entries under %s", maxContainmentWalk, realRoot)
 			}
-		}
-		rel, rErr := filepath.Rel(realRoot, path)
-		if rErr != nil || rel == "." {
-			return rErr
-		}
-		rel = filepath.ToSlash(rel)
-		switch {
-		case d.Type()&fs.ModeSymlink != 0:
-			hit, mErr := matches(rel)
-			if mErr != nil {
-				return mErr
+			if seen%1024 == 0 {
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
 			}
-			if !hit {
-				return nil
+			name := d.Name()
+			rel := name
+			if relPrefix != "" {
+				rel = relPrefix + "/" + name
 			}
-			target, lErr := filepath.EvalSymlinks(path)
-			if lErr != nil {
-				deny(path, false)
-				return nil //nolint:nilerr // dangling link is denied by name
-			}
-			info, sErr := os.Stat(target)
-			if sErr != nil {
-				return sErr
-			}
-			deny(target, info.IsDir())
-		case d.IsDir():
-			if rel == ".git/objects" {
-				return fs.SkipDir
-			}
-			hit, mErr := matches(rel + "/" + subtreeProbe)
-			if mErr != nil {
-				return mErr
-			}
-			if hit {
-				deny(path, true)
-				return fs.SkipDir
-			}
-		default:
-			hit, mErr := matches(rel)
-			if mErr != nil {
-				return mErr
-			}
-			if hit {
-				deny(path, false)
+			fullPath := filepath.Join(absPrefix, name)
+			switch {
+			case safefile.IsReparseDirEntry(d):
+				hit, mErr := matches(rel)
+				if mErr != nil {
+					return mErr
+				}
+				if !hit {
+					hit, mErr = matches(rel + "/" + subtreeProbe)
+					if mErr != nil {
+						return mErr
+					}
+				}
+				if !hit {
+					continue
+				}
+				target, lErr := safefile.ResolvePath(fullPath)
+				if lErr != nil {
+					deny(fullPath, false)
+					continue // dangling link or unreadable reparse point is denied by name
+				}
+				info, sErr := os.Stat(target)
+				if sErr != nil {
+					return sErr
+				}
+				deny(target, info.IsDir())
+			case d.IsDir():
+				if rel == ".git/objects" {
+					continue
+				}
+				hit, mErr := matches(rel + "/" + subtreeProbe)
+				if mErr != nil {
+					return mErr
+				}
+				if hit {
+					deny(fullPath, true)
+					continue
+				}
+				child, cErr := dir.OpenRoot(name)
+				if cErr != nil {
+					return fmt.Errorf("walking %s: %w", fullPath, cErr)
+				}
+				wErr := walk(child, rel, fullPath)
+				_ = child.Close()
+				if wErr != nil {
+					return wErr
+				}
+			default:
+				hit, mErr := matches(rel)
+				if mErr != nil {
+					return mErr
+				}
+				if hit {
+					deny(fullPath, false)
+				}
 			}
 		}
 		return nil
-	})
-	if walkErr != nil {
+	}
+	if walkErr := walk(rootHandle, "", realRoot); walkErr != nil {
 		return nil, nil, fmt.Errorf("enumerating secret files under %s: %w", root, walkErr)
 	}
 	return sortedMapKeys(fileSet), sortedMapKeys(dirSet), nil
@@ -751,7 +788,7 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 // ResolveGitBoundary walks upward from startDir to find the git toplevel and
 // resolves the git dir, git common dir, pointer-file flag, and core.hooksPath.
 func ResolveGitBoundary(startDir, homeDir string) (GitBoundary, error) {
-	realStart, err := filepath.EvalSymlinks(startDir)
+	realStart, err := safefile.ResolvePath(startDir)
 	if err != nil {
 		return GitBoundary{}, err
 	}
@@ -760,11 +797,11 @@ func ResolveGitBoundary(startDir, homeDir string) (GitBoundary, error) {
 		return GitBoundary{}, err
 	}
 	gb := GitBoundary{RepoRoot: repoRoot}
-	if info.IsDir() {
+	if info.IsDir() && !safefile.IsReparsePoint(info) {
 		gb.GitDir = dotGit
 		gb.GitCommonDir = dotGit
 	} else {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > 4096 {
+		if safefile.IsReparsePoint(info) || !info.Mode().IsRegular() || info.Size() > 4096 {
 			return GitBoundary{}, errors.New("sandbox: invalid .git pointer file")
 		}
 		raw, rErr := readBoundedRegular(dotGit, 4096)
@@ -784,7 +821,7 @@ func ResolveGitBoundary(startDir, homeDir string) (GitBoundary, error) {
 			gdir = filepath.Join(repoRoot, gdir)
 		}
 		gdir = filepath.Clean(gdir)
-		if resolved, sErr := filepath.EvalSymlinks(gdir); sErr == nil {
+		if resolved, sErr := safefile.ResolvePath(gdir); sErr == nil {
 			gdir = resolved
 		}
 		common := gdir
@@ -795,7 +832,7 @@ func ResolveGitBoundary(startDir, homeDir string) (GitBoundary, error) {
 				} else {
 					common = filepath.Clean(filepath.Join(gdir, rel))
 				}
-				if resolved, sErr := filepath.EvalSymlinks(common); sErr == nil {
+				if resolved, sErr := safefile.ResolvePath(common); sErr == nil {
 					common = resolved
 				}
 			}
@@ -870,7 +907,7 @@ func resolveCoreHooksPath(gb GitBoundary, homeDir string) string {
 		hooksVal = filepath.Join(gb.RepoRoot, hooksVal)
 	}
 	hooksVal = filepath.Clean(hooksVal)
-	if resolved, err := filepath.EvalSymlinks(hooksVal); err == nil {
+	if resolved, err := safefile.ResolvePath(hooksVal); err == nil {
 		return resolved
 	}
 	return hooksVal
@@ -878,7 +915,7 @@ func resolveCoreHooksPath(gb GitBoundary, homeDir string) string {
 
 func parseCoreHooksPathFromConfig(cfgPath string) (string, bool) {
 	info, err := os.Lstat(cfgPath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if err != nil || safefile.IsReparsePoint(info) || !info.Mode().IsRegular() {
 		return "", false
 	}
 	raw, err := readBoundedRegular(cfgPath, maxGitConfigBytes)

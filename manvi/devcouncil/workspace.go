@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
@@ -156,7 +157,7 @@ func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label st
 		return nil, fmt.Errorf("git worktree add failed for %q: %w", label, addErr)
 	}
 	wtCanon := wtRaw
-	if resolved, evalErr := filepath.EvalSymlinks(wtRaw); evalErr == nil {
+	if resolved, evalErr := safefile.ResolvePath(wtRaw); evalErr == nil {
 		wtCanon = resolved
 	}
 

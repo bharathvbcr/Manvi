@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // renderUntrackedBatch renders every untracked path with one `git diff`
@@ -107,7 +109,7 @@ func splitDiffSections(diff string) []string {
 func linksToDirectory(root, path string) bool {
 	full := filepath.Join(root, path)
 	info, err := os.Lstat(full)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+	if err != nil || !safefile.IsReparsePoint(info) {
 		return false
 	}
 	target, err := os.Stat(full)
