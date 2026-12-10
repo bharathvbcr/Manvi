@@ -56,17 +56,21 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
-- DevCouncil pin moved from `3a001e5b` to `48330b06`, the DevCouncil
-  integration branch tip (195 commits, not yet on DevCouncil main), which
+- DevCouncil pin moved from `3a001e5b` to `f9e1977d`, the DevCouncil
+  integration branch tip (314 commits, not yet on DevCouncil main), which
   includes that branch's post-merge compile fixes (among them the missing
   `io/fs` import in `policy/file.go`, `c9333a8b`). It carries DevCouncil
   #183's `safefile.ResolvePath`, `safefile.IsReparsePoint` and
   `safefile.IsReparseDirEntry`, which the sandbox and devcouncil file tools
-  (#166) need. Workbench schema moves 17 to 18 (optional structured
+  (#166) need, and `flags.DeclareRuntimeEnv` / `flags.IsRuntimeEnv`
+  (`83e0c88f`), with which `flags.NewHarnessRegistry` accepts a consumer's
+  `MANVI_*` runtime variables instead of refusing them as unknown. Workbench
+  schema moves 17 to 18 (optional structured
   `owner_account_id` assignee; a schema 17 host refuses an upgraded profile)
-  and the devmap store 30 to 33; dc-store stays 11, and the docs schema
-  re-read gate is re-read at the new pin. The pin must move again once that
-  branch lands on DevCouncil main. gusset stays at `cce5c673`.
+  and the devmap store 30 to 34 (minimum reader stays 30); dc-store stays 11,
+  and the docs schema re-read gate is re-read at the new pin. The pin must
+  move again once that branch lands on DevCouncil main. gusset stays at
+  `cce5c673`.
 
 - `llm/local`: reuse runtime identity and llama.cpp `/props` probe results
   across `Adapter.identify`, `Adapter.Survey`, and `Adapter.probeDimensions`,
