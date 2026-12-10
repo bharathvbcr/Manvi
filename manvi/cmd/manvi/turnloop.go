@@ -416,6 +416,32 @@ func assertInvariant(reg *flags.Registry) bool {
 	return err == nil && on
 }
 
+// buildTurnSurface projects the tool registry one turn runs with from the
+// session's base registry, so prompt options, sub-agents, the reflector and the
+// loop all read one surface.
+//
+// Under ToolSurfaceModeCoreOnly it returns a Registry.Subset that structurally
+// excludes every Extended tool and the discovery tools
+// (devcouncil_search_tools, devcouncil_activate_tools), with dynamic mode off;
+// Subset rebuilds the devcouncil_batch and devcouncil_script descriptions from
+// the batchable tools that remain. The shared session registry is not touched.
+//
+// Under Full and Dynamic the base registry itself is returned: dynamic mode,
+// activations and idle eviction are session state that prepareSessionTools
+// keeps on the base pipeline across turns.
+func buildTurnSurface(base *tools.Registry, mode ToolSurfaceMode) *tools.Registry {
+	if base == nil || mode != ToolSurfaceModeCoreOnly {
+		return base
+	}
+	sub := base.Subset(func(t tools.Tool) bool {
+		return !t.Extended &&
+			t.Schema.Name != tools.SearchToolName &&
+			t.Schema.Name != tools.ActivateToolName
+	})
+	sub.SetDynamicMode(false)
+	return sub
+}
+
 // resolveToolProfile resolves the effective tool profile for provider. The
 // surface mode (resolveToolSurfaceMode) decides whether tools load on demand:
 // Full and CoreOnly map to ProfileFull (dynamic mode off, discovery tools

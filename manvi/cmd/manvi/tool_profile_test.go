@@ -201,7 +201,7 @@ func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 	}
 
 	// Turn 1 prepareTurn initializes minimal profile.
-	if _, _, _, err := host.prepareTurn(context.Background(), s, "S1", at); err != nil {
+	if _, _, _, _, err := host.prepareTurn(context.Background(), s, "S1", at); err != nil {
 		t.Fatalf("turn 1 prepareTurn: %v", err)
 	}
 	if _, err := s.log.Append(session.TurnStart, nil); err != nil {
@@ -216,7 +216,7 @@ func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 	}
 
 	// Turn 2 prepareTurn must preserve the activated git group instead of wiping it.
-	if _, _, _, err := host.prepareTurn(context.Background(), s, "S1", at); err != nil {
+	if _, _, _, _, err := host.prepareTurn(context.Background(), s, "S1", at); err != nil {
 		t.Fatalf("turn 2 prepareTurn: %v", err)
 	}
 	var names []string
@@ -231,7 +231,7 @@ func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 	if err := reg.Set(flags.Human, toolProfileKey, string(tools.ProfileFull)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := host.prepareTurn(context.Background(), s, "S1", at); err != nil {
+	if _, _, _, _, err := host.prepareTurn(context.Background(), s, "S1", at); err != nil {
 		t.Fatalf("full profile prepareTurn: %v", err)
 	}
 	if s.pipeline.IsDynamic() {

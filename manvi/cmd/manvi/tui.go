@@ -1240,7 +1240,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		return errors.New("no model provider is attached to this session")
 	}
 
-	systemPrompt, subRunner, surfaceMode, err := h.prepareTurn(ctx, s, sessionID, at)
+	systemPrompt, subRunner, turnTools, surfaceMode, err := h.prepareTurn(ctx, s, sessionID, at)
 	if err != nil {
 		return err
 	}
@@ -1266,7 +1266,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		assertInvariant:   assertInvariant(h.reg),
 		serialLookups:     serialLookupMode(h.reg),
 		checkpointBounces: checkpointBounces(h.reg),
-		log:               s.log, tools: s.pipeline,
+		log:               s.log, tools: turnTools,
 		calibrator: at.calib,
 	})
 	if err != nil {
@@ -1308,9 +1308,10 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 // prepareTurn assembles what one submission's turn runs with — the system
 // prompt, recorded with any fault in its assembly, and the sub-agent runner
 // re-attached to the session's current provider, model and effort — and
-// returns the prompt, the runner and whether the turn is narrowed to the core
-// tools.
-func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, ToolSurfaceMode, error) {
+// returns the prompt, the runner, the turn's tool registry (buildTurnSurface:
+// a core-only projection of s.pipeline, or s.pipeline itself) and the turn's
+// tool surface mode.
+func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, *tools.Registry, ToolSurfaceMode, error) {
 	surfaceMode, surfaceWarn := resolveToolSurfaceMode(h.reg, at.provider.Name())
 	// prepareSessionTools syncs the profile rather than calling EnableDynamic:
 	// it keeps the groups the model activated on earlier dynamic turns, turns
@@ -1318,20 +1319,21 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	// extended groups left idle past harness.tool_idle_turns.
 	prepareSessionTools(h.reg, s.log, s.pipeline, at.provider.Name())
 	subRunner, caps := harnessFor(s.pipeline)
+	turnTools := buildTurnSurface(s.pipeline, surfaceMode)
 	promptOpts := PromptOptions{
 		Provider:             at.provider.Name(),
-		TaskToolsOffered:     taskToolsOffered(s.pipeline, surfaceMode),
-		BatchOffered:         batchToolOffered(s.pipeline, surfaceMode),
-		ArtifactToolsOffered: artifactToolsOffered(s.pipeline, surfaceMode),
-		SubagentToolsOffered: subagentToolsOffered(s.pipeline, surfaceMode),
+		TaskToolsOffered:     taskToolsOffered(turnTools, surfaceMode),
+		BatchOffered:         batchToolOffered(turnTools, surfaceMode),
+		ArtifactToolsOffered: artifactToolsOffered(turnTools, surfaceMode),
+		SubagentToolsOffered: subagentToolsOffered(turnTools, surfaceMode),
 		ToolSurface:          surfaceMode,
-		ActiveGroups:         s.pipeline.ActiveGroups(),
-		CodeMapAvailable:     codeMapAvailable(caps, s.pipeline, surfaceMode),
+		ActiveGroups:         turnTools.ActiveGroups(),
+		CodeMapAvailable:     codeMapAvailable(caps, turnTools, surfaceMode),
 		DocLookupAvailable:   caps.DocLookup,
 		Areas:                caps.Areas,
 	}
 	spec := resolveTurnInputs(ctx, h.reg, turnInputs{
-		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: s.pipeline,
+		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: turnTools,
 	}, &s.turn, &promptOpts)
 	systemPrompt, promptReport, promptFaults := assemblePromptReported(h.reg, promptOpts)
 	// Surfaced in the transcript rather than on stderr. Under the alternate
@@ -1352,7 +1354,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	}
 	if err := recordPromptAssembly(s.log, promptReport, systemPrompt,
 		promptTokenBudget(h.reg, at.provider.Name()), spec); err != nil {
-		return "", nil, "", err
+		return "", nil, nil, "", err
 	}
 
 	// Re-attached on every submission rather than once at session start: the
@@ -1369,7 +1371,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			tiers:           at.tiers,
 			roster:          at.roster,
 			fallbacks:       at.fallbacks,
-			registry:        s.pipeline,
+			registry:        turnTools,
 			native:          s.native,
 			meter:           s.subMeter,
 			toolSurface:     surfaceMode,
@@ -1382,7 +1384,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			sink: h.sinkFor(sessionID),
 		})
 	}
-	return systemPrompt, subRunner, surfaceMode, nil
+	return systemPrompt, subRunner, turnTools, surfaceMode, nil
 }
 
 // reportTurn puts a finished turn's spend and outcome in front of the

@@ -1364,7 +1364,35 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 	for g, turn := range r.groupLastUsed {
 		out.groupLastUsed[g] = turn
 	}
+	out.rebuildContainersLocked()
 	return out
+}
+
+// rebuildContainersLocked regenerates devcouncil_batch and devcouncil_script
+// descriptions from the Batchable tools currently registered on r, so a
+// projected subset never advertises excluded tools inside container schemas.
+func (r *Registry) rebuildContainersLocked() {
+	_, hasBatch := r.tools[BatchToolName]
+	_, hasScript := r.tools[ScriptToolName]
+	if !hasBatch && !hasScript {
+		return
+	}
+	var batchable []string
+	for _, t := range r.tools {
+		if t.Batchable {
+			batchable = append(batchable, t.Schema.Name)
+		}
+	}
+	if hasBatch {
+		t := r.tools[BatchToolName]
+		t.Schema.Description = BatchTool(batchable...).Schema.Description
+		r.tools[BatchToolName] = t
+	}
+	if hasScript {
+		t := r.tools[ScriptToolName]
+		t.Schema.Description = ScriptTool(batchable...).Schema.Description
+		r.tools[ScriptToolName] = t
+	}
 }
 
 // CloneEmpty returns an empty registry sharing this registry's event bus and

@@ -298,7 +298,7 @@ func runReflector(ctx context.Context, notes io.Writer, reg *flags.Registry,
 	}
 	meter := &subAgentMeter{}
 	surfaceMode, _ := resolveToolSurfaceMode(reg, env.provider.Name())
-	cfg := env.subAgentConfig(reg, pipeline, native, meter, surfaceMode)
+	cfg := env.subAgentConfig(reg, buildTurnSurface(pipeline, surfaceMode), native, meter, surfaceMode)
 	cfg.sink = ui.SinkFunc(func(ui.Event) {})
 	runner.attach(cfg)
 

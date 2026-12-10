@@ -148,7 +148,7 @@ func buildCriticRuntime(ctx context.Context, reg *flags.Registry) (*criticRuntim
 		return nil, errors.New("the harness built no sub-agent runner")
 	}
 	surfaceMode, _ := resolveToolSurfaceMode(reg, env.provider.Name())
-	runner.attach(env.subAgentConfig(reg, pipeline, native, &subAgentMeter{}, surfaceMode))
+	runner.attach(env.subAgentConfig(reg, buildTurnSurface(pipeline, surfaceMode), native, &subAgentMeter{}, surfaceMode))
 	return &criticRuntime{runner: runner, def: def}, nil
 }
 

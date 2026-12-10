@@ -648,8 +648,14 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		if err != nil {
 			return childTurn{}, fmt.Errorf("sub-agent %q could not build isolated worktree surface: %w", req.Label, err)
 		}
-		wh.pipeline.CopyModeFrom(cfg.registry)
-		baseRegistry = wh.pipeline
+		// Intersected with the parent's surface, so an isolated worktree child
+		// cannot widen a projected (for example core-only) parent registry
+		// with tools the re-rooted harness registers and the parent lacks.
+		reRooted := wh.pipeline.Subset(func(t tools.Tool) bool {
+			return cfg.registry.Has(t.Schema.Name)
+		})
+		reRooted.CopyModeFrom(cfg.registry)
+		baseRegistry = reRooted
 		cleanup = func() {
 			wh.native.Close()
 			_ = wh.core.plugins.Close()
