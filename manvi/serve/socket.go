@@ -792,6 +792,14 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 // serve.takeover, or (nil, nil) when the connection is to be closed.
 func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufio.Reader) (*controller, io.Reader) {
 	conn := w.conn
+	// leave gives up the waiting slot (or releases a controller promoted in
+	// the meantime) when a reply to this connection cannot be written.
+	leave := func() (*controller, io.Reader) {
+		if c := s.dequeueOrClaim(w); c != nil {
+			s.releaseController(ctx, c)
+		}
+		return nil, nil
+	}
 	for {
 		s.mu.Lock()
 		if w.ctrl != nil {
@@ -825,6 +833,24 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 				}
 				return c, reader
 			}
+			// An oversized line is answered with E_TOO_LARGE (recovering its
+			// id where the head allows) rather than silently dropping the
+			// connection; the reader is already at the next line boundary.
+			if oversized := (errLineTooLarge{}); errors.As(err, &oversized) && ctx.Err() == nil {
+				if conn.SetReadDeadline(time.Time{}) != nil {
+					return leave()
+				}
+				if !s.reply(conn, Response{
+					ID: recoverID(oversized.head),
+					Error: &Error{
+						Code:    ErrTooLarge,
+						Message: fmt.Sprintf("request line exceeds %d bytes", maxWaitingLine),
+					},
+				}) {
+					return leave()
+				}
+				continue
+			}
 			if c := s.dequeueOrClaim(w); c != nil {
 				s.releaseController(ctx, c)
 			}
@@ -849,18 +875,27 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 		if c := s.promotedCtrl(w); c != nil {
 			return c, replayLine(line, reader)
 		}
+		if len(line) == 0 {
+			continue
+		}
 		var req Request
 		if json.Unmarshal(line, &req) != nil || req.ID == "" {
-			s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")})
+			if !s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")}) {
+				return leave()
+			}
 			continue
 		}
 		switch req.Op {
 		case OpServeStatus:
-			s.replyResult(conn, req.ID, s.status(false))
+			if !s.replyResult(conn, req.ID, s.status(false)) {
+				return leave()
+			}
 		case OpServeTakeover:
 			c, tookOver, e := s.takeover(ctx, w)
 			if e != nil {
-				s.reply(conn, Response{ID: req.ID, Error: e})
+				if !s.reply(conn, Response{ID: req.ID, Error: e}) {
+					return leave()
+				}
 				continue
 			}
 			s.replyResult(conn, req.ID, ServeTakeoverResult{Controller: true, TookOver: tookOver})
@@ -872,12 +907,14 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 			if c, ok := s.waitForDisconnectDrain(ctx, w); ok {
 				return c, replayLine(line, reader)
 			}
-			s.reply(conn, Response{ID: req.ID, Error: &Error{
+			if !s.reply(conn, Response{ID: req.ID, Error: &Error{
 				Code:      ErrControllerBusy,
 				Retryable: true,
 				Message: "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover +
 					" to replace it; " + OpServeStatus + " says who and what is running",
-			}})
+			}}) {
+				return leave()
+			}
 		}
 	}
 }
@@ -999,10 +1036,16 @@ func readWaitingLine(r *bufio.Reader, max int) (line, partial []byte, err error)
 	for {
 		chunk, readErr := r.ReadSlice('\n')
 		if len(buf)+len(chunk) > max {
+			// Keep the line's head (copied before the drain reuses the reader's
+			// buffer) so the E_TOO_LARGE reply can recover the request id.
+			head := append([]byte(nil), buf[:min(len(buf), idHeadBytes)]...)
+			if len(head) < idHeadBytes {
+				head = append(head, chunk[:min(len(chunk), idHeadBytes-len(head))]...)
+			}
 			if errors.Is(readErr, bufio.ErrBufferFull) {
 				_ = discardTo(r, '\n')
 			}
-			return nil, nil, errLineTooLarge{max: max}
+			return nil, nil, errLineTooLarge{max: max, head: head}
 		}
 		buf = append(buf, chunk...)
 		if errors.Is(readErr, bufio.ErrBufferFull) {
@@ -1018,21 +1061,21 @@ func readWaitingLine(r *bufio.Reader, max int) (line, partial []byte, err error)
 	}
 }
 
-func (s *SocketServer) reply(conn net.Conn, resp Response) {
+func (s *SocketServer) reply(conn net.Conn, resp Response) bool {
 	encoded, err := json.Marshal(resp)
 	if err != nil {
-		return
+		return false
 	}
-	_, _ = stallWriter{conn}.Write(append(encoded, '\n'))
+	_, err = stallWriter{conn}.Write(append(encoded, '\n'))
+	return err == nil
 }
 
-func (s *SocketServer) replyResult(conn net.Conn, id string, result any) {
+func (s *SocketServer) replyResult(conn net.Conn, id string, result any) bool {
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		s.reply(conn, Response{ID: id, Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding the answer: %v", err)}})
-		return
+		return s.reply(conn, Response{ID: id, Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding the answer: %v", err)}})
 	}
-	s.reply(conn, Response{ID: id, OK: true, Result: encoded})
+	return s.reply(conn, Response{ID: id, OK: true, Result: encoded})
 }
 
 // endWatch tells its owner when the stream under it has ended or failed.

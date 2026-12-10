@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -258,6 +259,86 @@ func TestABadLineIsAnswered_AndTheStreamSurvivesIt(t *testing.T) {
 	}
 	if !responses[3].OK || responses[3].ID != "2" {
 		t.Fatalf("the request after three bad lines did not succeed: %+v", responses[3])
+	}
+}
+
+// On a live pipe, malformed JSON and missing-id errors must flush immediately
+// rather than sitting in the 4 KiB output buffer until EOF or later output.
+func TestBadRequestLinesFlushBeforeEOF(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+		_ = outR.Close()
+	})
+
+	srv := New(outW, hostOpts())
+	serveErr := make(chan error, 1)
+	go func() {
+		err := srv.Serve(context.Background(), inR)
+		_ = outW.Close()
+		serveErr <- err
+	}()
+
+	reader := bufio.NewReader(outR)
+	readLineWithTimeout := func(label string) Response {
+		t.Helper()
+		type readResult struct {
+			line string
+			err  error
+		}
+		ch := make(chan readResult, 1)
+		go func() {
+			line, err := reader.ReadString('\n')
+			ch <- readResult{line: line, err: err}
+		}()
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				t.Fatalf("%s: read response: %v", label, res.err)
+			}
+			var resp Response
+			if err := json.Unmarshal([]byte(res.line), &resp); err != nil {
+				t.Fatalf("%s: decode response %q: %v", label, res.line, err)
+			}
+			return resp
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: timed out waiting for flushed response before EOF", label)
+			return Response{}
+		}
+	}
+
+	if _, err := io.WriteString(inW, "{not json\n"); err != nil {
+		t.Fatal(err)
+	}
+	malformed := readLineWithTimeout("malformed JSON")
+	if malformed.OK || malformed.Error == nil || malformed.Error.Code != ErrBadRequest {
+		t.Fatalf("malformed JSON response = %+v, want %s", malformed, ErrBadRequest)
+	}
+
+	if _, err := io.WriteString(inW, `{"id":"","op":"hello"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	missingID := readLineWithTimeout("empty id")
+	if missingID.OK || missingID.Error == nil || missingID.Error.Code != ErrBadRequest {
+		t.Fatalf("empty id response = %+v, want %s", missingID, ErrBadRequest)
+	}
+
+	if _, err := io.WriteString(inW, `{"id":"live","op":"hello"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	okResp := readLineWithTimeout("valid hello after bad lines")
+	if !okResp.OK || okResp.ID != "live" {
+		t.Fatalf("hello after bad lines = %+v, want ok with id live", okResp)
+	}
+
+	if err := inW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveErr; err != nil {
+		t.Fatalf("Serve returned %v, want nil", err)
 	}
 }
 
