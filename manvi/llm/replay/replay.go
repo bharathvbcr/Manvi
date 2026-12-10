@@ -15,12 +15,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"sync"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 // Turn is one recorded model response.
@@ -253,6 +256,16 @@ type Record struct {
 	fixture Fixture
 }
 
+var (
+	_ transport.AttemptGatedProvider = (*Record)(nil)
+	_ budget.Pricer                  = (*Record)(nil)
+	_ budget.UnbilledRejector        = (*Record)(nil)
+	_ budget.MaxTokensReporter       = (*Record)(nil)
+	_ budget.SearchBounder           = (*Record)(nil)
+	_ llm.ReasoningReplayer          = (*Record)(nil)
+	_ budget.UsageReporter           = (*recordingStream)(nil)
+)
+
 // NewRecord wraps a provider.
 func NewRecord(inner llm.Provider) *Record {
 	return &Record{inner: inner, fixture: Fixture{Provider: inner.Name()}}
@@ -262,27 +275,89 @@ func (r *Record) Name() string { return r.inner.Name() }
 
 func (r *Record) Capability(model string) (llm.Capability, bool) {
 	capability, ok := r.inner.Capability(model)
-	if ok {
-		r.mu.Lock()
-		r.fixture.Capabilities = appendUnique(r.fixture.Capabilities, capability)
-		r.mu.Unlock()
+	if !ok {
+		return llm.Capability{}, false
 	}
-	return capability, ok
+	stored := cloneStored(capability)
+	r.mu.Lock()
+	r.fixture.Capabilities = appendUnique(r.fixture.Capabilities, stored)
+	r.mu.Unlock()
+	return cloneStored(stored), true
+}
+
+// AttemptGateSupported forwards the inner provider's transport admission contract.
+func (r *Record) AttemptGateSupported() bool {
+	gated, ok := r.inner.(transport.AttemptGatedProvider)
+	return ok && gated.AttemptGateSupported()
+}
+
+// PriceOf forwards the inner provider's price table.
+func (r *Record) PriceOf(model string) (budget.Prices, bool) {
+	pricer, ok := r.inner.(budget.Pricer)
+	if !ok {
+		return budget.Prices{}, false
+	}
+	return pricer.PriceOf(model)
+}
+
+// RejectionUnbilled forwards the inner provider's unbilled HTTP status rule.
+func (r *Record) RejectionUnbilled(status int) bool {
+	rejector, ok := r.inner.(budget.UnbilledRejector)
+	return ok && rejector.RejectionUnbilled(status)
+}
+
+// AppliedMaxTokens forwards the inner provider's output token bound, falling
+// back to req.MaxTokens or the inner capability's MaxOutputTokens without
+// mutating recorded capabilities.
+func (r *Record) AppliedMaxTokens(req llm.Request) int {
+	if reporter, ok := r.inner.(budget.MaxTokensReporter); ok {
+		return reporter.AppliedMaxTokens(req)
+	}
+	if req.MaxTokens > 0 {
+		return req.MaxTokens
+	}
+	if capability, ok := r.inner.Capability(req.Model); ok {
+		return capability.MaxOutputTokens
+	}
+	return 0
+}
+
+// MaxSearches forwards the inner provider's web search bound.
+func (r *Record) MaxSearches(req llm.Request) int {
+	if bounder, ok := r.inner.(budget.SearchBounder); ok {
+		return bounder.MaxSearches(req)
+	}
+	return 0
+}
+
+// ReplayableOn forwards the inner provider's reasoning replay rule.
+func (r *Record) ReplayableOn(fromModel, toModel string) bool {
+	if replayer, ok := r.inner.(llm.ReasoningReplayer); ok {
+		return replayer.ReplayableOn(fromModel, toModel)
+	}
+	return fromModel == toModel
 }
 
 func (r *Record) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	owned, err := clone(req)
 	if err != nil {
 		return nil, err
 	}
 	inner, err := r.inner.Stream(ctx, req)
 	if err != nil {
-		r.mu.Lock()
-		r.fixture.Turns = append(r.fixture.Turns, Turn{Request: &owned, Err: err.Error()})
-		r.mu.Unlock()
+		if !isCanceled(ctx, err) {
+			r.mu.Lock()
+			r.fixture.Turns = append(r.fixture.Turns, Turn{Request: &owned, Err: err.Error()})
+			r.mu.Unlock()
+		}
 		return nil, err
 	}
-	return &recordingStream{parent: r, inner: inner, turn: Turn{Request: &owned}}, nil
+	return &recordingStream{ctx: ctx, parent: r, inner: inner, turn: Turn{Request: &owned}}, nil
 }
 
 // Fixture returns what has been recorded so far.
@@ -302,6 +377,7 @@ func (r *Record) Save(path string) error {
 }
 
 type recordingStream struct {
+	ctx      context.Context
 	parent   *Record
 	inner    llm.Stream
 	turn     Turn
@@ -316,10 +392,23 @@ func (s *recordingStream) Next() (llm.Chunk, error) {
 	return chunk, err
 }
 
+func (s *recordingStream) UsageSoFar() (llm.Usage, bool) {
+	reporter, ok := s.inner.(budget.UsageReporter)
+	if !ok {
+		return llm.Usage{}, false
+	}
+	return reporter.UsageSoFar()
+}
+
 func (s *recordingStream) Response() (llm.Response, error) {
 	resp, err := s.inner.Response()
 	if err != nil {
 		return resp, err
+	}
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			return llm.Response{}, err
+		}
 	}
 	s.turn.Message = resp.Message
 	s.turn.StopReason = resp.StopReason
@@ -342,6 +431,13 @@ func (s *recordingStream) Response() (llm.Response, error) {
 }
 
 func (s *recordingStream) Close() error { return s.inner.Close() }
+
+func isCanceled(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
 
 func clone[T any](value T) (T, error) {
 	var copied T
