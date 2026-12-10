@@ -60,11 +60,27 @@ func runServeRequests(t *testing.T, opts Options, reqs []Request) []Response {
 	if len(lines) != len(reqs) {
 		t.Fatalf("expected %d responses, got %d:\n%s", len(reqs), len(lines), out.String())
 	}
-	resps := make([]Response, len(lines))
+	// Responses are correlated by id, not by position: policy.check.file runs
+	// on the multi-worker policy lane (laneWidth("policy")), so its answers
+	// may be written after those of inline ops sent later on the same stream.
+	byID := make(map[string]Response, len(lines))
 	for i, line := range lines {
-		if err := json.Unmarshal([]byte(line), &resps[i]); err != nil {
+		var resp Response
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
 			t.Fatalf("decode response %d (%s): %v", i, line, err)
 		}
+		if _, dup := byID[resp.ID]; dup {
+			t.Fatalf("duplicate response for id %q:\n%s", resp.ID, out.String())
+		}
+		byID[resp.ID] = resp
+	}
+	resps := make([]Response, len(reqs))
+	for i, req := range reqs {
+		resp, ok := byID[req.ID]
+		if !ok {
+			t.Fatalf("no response for request id %q:\n%s", req.ID, out.String())
+		}
+		resps[i] = resp
 	}
 	return resps
 }
