@@ -170,7 +170,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	defer func() { _ = devmapPool.Close() }()
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
-	modules := []serve.Module{serve.DevmapModule{ForRoot: forRoot}, serve.HarnessModule{Resolver: resolver}}
+	modules := []serve.Module{serve.HarnessModule{Resolver: resolver}}
 	var runner *serve.EnhancementRunner
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
