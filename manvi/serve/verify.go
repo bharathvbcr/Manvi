@@ -146,6 +146,12 @@ type VerifyDeps struct {
 	Timeout time.Duration
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// BudgetKey, when set, verifies work.verify.task budget_envelope tokens and
+	// requires a valid envelope on every new verification.
+	BudgetKey *[32]byte
+	// RequireBudgetEnvelope forces verification requests to supply a valid
+	// signed budget_envelope even when BudgetKey is resolved from WAYLODE_BUDGET_KEY_PATH.
+	RequireBudgetEnvelope bool
 }
 
 // VerifyRunner owns verification jobs. Storage claims make a request replay
@@ -191,11 +197,12 @@ func NewVerifyRunner(deps VerifyDeps) (*VerifyRunner, error) {
 // path list and no criteria: the changed paths come from git and the criteria
 // from the stored board item.
 type VerifyTaskParams struct {
-	RequestID string `json:"request_id"`
-	ItemID    string `json:"item_id"`
-	Worktree  string `json:"worktree"`
-	Base      string `json:"base"`
-	Head      string `json:"head"`
+	RequestID      string `json:"request_id"`
+	ItemID         string `json:"item_id"`
+	Worktree       string `json:"worktree"`
+	Base           string `json:"base"`
+	Head           string `json:"head"`
+	BudgetEnvelope string `json:"budget_envelope,omitempty"`
 }
 
 // VerifyGetParams is the work.verify.get request.
@@ -388,6 +395,9 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 	if len(r.jobs) >= verifyMaxActive {
 		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "too many verifications are running"}
+	}
+	if err := r.authorizeVerifyBudget(ctx, params); err != nil {
+		return VerifyResult{}, err
 	}
 
 	item, err := r.item(ctx, params.ItemID)
