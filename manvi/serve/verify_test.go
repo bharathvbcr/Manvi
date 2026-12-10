@@ -604,8 +604,8 @@ func TestVerifyRequestIDCannotBeReusedForAnotherRange(t *testing.T) {
 	h.change()
 	h.settled("t", "req-1")
 	raw := fmt.Sprintf(`{"request_id":"req-1","item_id":"t","worktree":%q,"base":"HEAD","head":"HEAD"}`, h.repo)
-	if _, err := h.runner.Start(context.Background(), json.RawMessage(raw)); err == nil || !strings.Contains(err.Error(), "request_conflict") {
-		t.Fatalf("err = %v, want request_conflict", err)
+	if _, err := h.runner.Start(context.Background(), json.RawMessage(raw)); err == nil || !strings.Contains(err.Error(), ErrConflict) {
+		t.Fatalf("err = %v, want %s", err, ErrConflict)
 	}
 }
 

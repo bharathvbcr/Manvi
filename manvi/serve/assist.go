@@ -9,7 +9,6 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 )
@@ -141,13 +140,12 @@ func (s *assistState) begin(r *EnhancementRunner, cancel context.CancelFunc) (in
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return 0, &store.WorkbenchError{Code: "busy", Message: "the enhancement worker is busy or closed"}
+		return 0, shuttingDownError(ErrBusy, "the enhancement worker is busy or closed")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.inflight) >= maxAssistInFlight {
-		return 0, &Error{Code: ErrBusy, Retryable: true,
-			Message: fmt.Sprintf("%d assist calls are already in flight; retry when one finishes", maxAssistInFlight)}
+		return 0, busyError("%d assist calls are already in flight; retry when one finishes", maxAssistInFlight)
 	}
 	if s.inflight == nil {
 		s.inflight = map[int]context.CancelFunc{}
@@ -198,7 +196,7 @@ func (r *EnhancementRunner) Assist(ctx context.Context, params AssistParams, sel
 	})
 	if err != nil {
 		if anthropic.CredentialRejected(err) {
-			return nil, &Error{Code: ErrProviderAuth, Message: r.errorText(err)}
+			return nil, newWireError(ErrProviderAuth, r.errorText(err))
 		}
 		return nil, r.assistError(err)
 	}
@@ -217,7 +215,7 @@ func (r *EnhancementRunner) assistDryRun(ctx context.Context, params AssistParam
 	closed := r.closed
 	r.mu.Unlock()
 	if closed {
-		return nil, &store.WorkbenchError{Code: "busy", Message: "the enhancement worker is busy or closed"}
+		return nil, shuttingDownError(ErrBusy, "the enhancement worker is busy or closed")
 	}
 	_, capability, err := r.resolveModel(ctx, selection.Provider, selection.Model, assistUnavailable)
 	if err != nil {

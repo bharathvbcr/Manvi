@@ -171,7 +171,7 @@ func (h *HarnessResolver) catalogue() *harness.Catalogue {
 
 // refused is a spec the host must fix. The message carries the whole list.
 func harnessRefused(format string, args ...any) *Error {
-	return &Error{Code: ErrHarnessRefused, Message: fmt.Sprintf(format, args...)}
+	return newWireError(ErrHarnessRefused, fmt.Sprintf(format, args...))
 }
 
 // resolveSpec finds, strictly decodes and validates one spec. root is needed for
@@ -208,7 +208,7 @@ func (h *HarnessResolver) resolveSpec(ctx context.Context, provider, root string
 		var missing *harness.NoSuchSpecError
 		switch {
 		case errors.As(err, &missing):
-			return spec, &Error{Code: ErrHarnessNotFound, Message: err.Error()}
+			return spec, newWireError(ErrHarnessNotFound, err.Error())
 		case ctx.Err() != nil:
 			return spec, dependencyError("harness resolve", ctx.Err())
 		case err != nil:

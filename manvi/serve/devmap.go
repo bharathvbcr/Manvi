@@ -573,5 +573,5 @@ func envelopeRootMatches(data json.RawMessage, root string) error {
 
 func dependencyError(operation string, err error) *Error {
 	retryable := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
-	return &Error{Code: ErrDependency, Message: fmt.Sprintf("%s unavailable: %v", operation, err), Retryable: retryable}
+	return newWireErrorRetryable(ErrDependency, fmt.Sprintf("%s unavailable: %v", operation, err), retryable)
 }

@@ -182,23 +182,19 @@ func probeWith(ctx context.Context, adapter *local.Adapter, cfg local.Config, p 
 		if err != nil {
 			var undiscoverable *local.ErrUndiscoverable
 			if errors.As(err, &undiscoverable) {
-				return ProbeResult{}, &Error{
-					Code:    ErrUnreachable,
-					Message: undiscoverable.Error(),
-					// The server may simply not be up yet — a host that pulls a
-					// model or starts Ollama and retries will succeed.
-					Retryable: true,
-				}, false
+				// The server may simply not be up yet — a host that pulls a
+				// model or starts Ollama and retries will succeed.
+				return ProbeResult{}, newWireError(ErrUnreachable, undiscoverable.Error()), false
 			}
-			return ProbeResult{}, &Error{Code: ErrUnreachable, Message: err.Error(), Retryable: true}, false
+			return ProbeResult{}, newWireError(ErrUnreachable, err.Error()), false
 		}
 		if !slices.Contains(served, p.Model) {
-			return ProbeResult{}, &Error{
-				Code: ErrNotServed,
-				Message: (&local.ErrNotServed{
+			return ProbeResult{}, newWireError(
+				ErrNotServed,
+				(&local.ErrNotServed{
 					BaseURL: cfg.BaseURL, Model: p.Model, Served: served,
 				}).Error(),
-			}, false
+			), false
 		}
 	}
 

@@ -334,7 +334,7 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 		return nil, dependencyError("devmap status", err)
 	}
 	if err := scanReady(status, root); err != nil {
-		return nil, &Error{Code: ErrDependency, Message: err.Error()}
+		return nil, newWireError(ErrDependency, err.Error())
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, dependencyError("scan", err)
@@ -342,17 +342,17 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 
 	id, err := generationID()
 	if err != nil {
-		return nil, &Error{Code: ErrInternal, Message: err.Error()}
+		return nil, internalError(newDiagnosticID(), "the harness failed to generate a scan identifier; this is a defect in manvi, not in the request")
 	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return nil, &Error{Code: ErrBusy, Message: "the scan runner is shutting down", Retryable: true}
+		return nil, shuttingDownError(ErrBusy, "the scan runner is shutting down")
 	}
 	if job := r.active[root]; job != nil {
 		defer r.mu.Unlock()
 		if job.view.Since != p.Since || job.view.MaxProposals != p.MaxProposals {
-			return nil, &Error{Code: ErrBusy, Message: "a scan of this root with different parameters is running; read it with work.scan.get or cancel it", Retryable: true}
+			return nil, busyError("a scan of this root with different parameters is running; read it with work.scan.get or cancel it")
 		}
 		v := job.view.clone()
 		v.Joined = true
@@ -360,7 +360,7 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 	}
 	if len(r.active)+r.stopping >= scanMaxActive {
 		r.mu.Unlock()
-		return nil, &Error{Code: ErrBusy, Message: "too many scans are running", Retryable: true}
+		return nil, busyError("too many scans are running")
 	}
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.deps.Deadline)
 	job := &scanJob{cancel: cancel, view: ScanView{

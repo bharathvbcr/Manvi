@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -228,9 +227,7 @@ func (l *lanes) drain() {
 
 // busy is the answer to a request its lane cannot take.
 func busy(req Request, lane string) Response {
-	return Response{ID: req.ID, OK: false, Error: &Error{
-		Code:      ErrBusy,
-		Message:   fmt.Sprintf("the %s lane already has %d requests waiting; retry when an earlier one is answered", lane, laneQueue),
-		Retryable: true,
-	}}
+	return Response{ID: req.ID, OK: false, Error: busyError(
+		"the %s lane already has %d requests waiting; retry when an earlier one is answered", lane, laneQueue,
+	)}
 }

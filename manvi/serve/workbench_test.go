@@ -51,7 +51,7 @@ func TestEnhancementConfigurationIsNegotiatedWithoutOpeningStorageOrProviders(t 
 		}
 	}
 	for _, response := range responses[3:] {
-		if response.OK || response.Error == nil || response.Error.Code != "invalid_input" {
+		if response.OK || response.Error == nil || response.Error.Code != ErrBadRequest {
 			t.Fatalf("configuration accepted controls: %+v", response)
 		}
 	}
@@ -76,7 +76,7 @@ func TestWorkbenchHostProtocolReachesTheRealPersistentStore(t *testing.T) {
 		Request{ID: "board", Op: "work.items.list", Params: json.RawMessage(`{"workspace_id":"ws"}`)})
 	for _, r := range responses {
 		if r.ID == "bad" {
-			if r.OK || r.Error == nil || r.Error.Code != "revision_conflict" {
+			if r.OK || r.Error == nil || r.Error.Code != ErrConflict {
 				t.Fatalf("typed conflict lost: %+v", r)
 			}
 		} else if !r.OK {
@@ -127,7 +127,7 @@ func TestEnhancementLifecycleUsesTheHostBoundaryAndPreservesTaskEvidence(t *test
 	)
 	for _, response := range responses {
 		if response.ID == "undo-stale" {
-			if response.OK || response.Error == nil || response.Error.Code != "revision_conflict" {
+			if response.OK || response.Error == nil || response.Error.Code != ErrConflict {
 				t.Fatalf("lost stale-undo refusal: %+v", response)
 			}
 		} else if !response.OK {

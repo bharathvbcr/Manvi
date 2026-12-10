@@ -322,16 +322,16 @@ func decodeStrict(raw json.RawMessage, into any) error {
 func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyResult, error) {
 	var params VerifyTaskParams
 	if err := decodeStrict(raw, &params); err != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+		return VerifyResult{}, badRequest("%v", err)
 	}
 	if err := params.validate(); err != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+		return VerifyResult{}, badRequest("%v", err)
 	}
 	// The worktree is the only root this job reads. It must exist and be the
 	// top of a git work tree; nothing falls back to the process's directory.
 	root, e := canonicalRepoRoot(ctx, "worktree", params.Worktree)
 	if e != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
+		return VerifyResult{}, e
 	}
 	// What is verified is the agent's diff. While a managed harness block is in
 	// the worktree the diff is not, so the check refuses and does not judge it;
@@ -343,7 +343,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	if lease := r.deps.Lease; lease != nil {
 		held, e := lease(root)
 		if e != nil {
-			return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
+			return VerifyResult{}, e
 		}
 		release = held
 	}
@@ -359,19 +359,18 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "the verification worker is closed"}
+		return VerifyResult{}, shuttingDownError(ErrBusy, "the verification worker is closed")
 	}
 	if known, err := r.lookupLocked(ctx, params.ItemID, params.RequestID); err != nil {
 		return VerifyResult{}, err
 	} else if known != nil {
 		if known.Worktree != params.Worktree || known.Base != params.Base || known.Head != params.Head {
-			return VerifyResult{}, &store.WorkbenchError{Code: "request_conflict",
-				Message: "request_id was already used for a different worktree or revision range"}
+			return VerifyResult{}, conflictError("request_id was already used for a different worktree or revision range")
 		}
 		return VerifyResult{Record: *known, Replayed: true}, nil
 	}
 	if len(r.jobs) >= verifyMaxActive {
-		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "too many verifications are running"}
+		return VerifyResult{}, busyError("too many verifications are running")
 	}
 
 	item, err := r.item(ctx, params.ItemID)
@@ -380,7 +379,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 	scope, err := resolveVerifyScope(ctx, params)
 	if err != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+		return VerifyResult{}, badRequest("%v", err)
 	}
 
 	now := r.deps.Now().UTC().Format(time.RFC3339)
@@ -490,10 +489,10 @@ func (r *VerifyRunner) executeSafely(ctx context.Context, record VerifyRecord, i
 func (r *VerifyRunner) Get(ctx context.Context, raw json.RawMessage) (VerifyResult, error) {
 	var params VerifyGetParams
 	if err := decodeStrict(raw, &params); err != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+		return VerifyResult{}, badRequest("%v", err)
 	}
 	if strings.TrimSpace(params.ItemID) == "" || len(params.ItemID) > 128 || len(params.RequestID) > 128 {
-		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: "item_id is required"}
+		return VerifyResult{}, badRequest("item_id is required")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -502,7 +501,7 @@ func (r *VerifyRunner) Get(ctx context.Context, raw json.RawMessage) (VerifyResu
 		return VerifyResult{}, err
 	}
 	if record == nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: "not_found", Message: "no verification record for that item and request"}
+		return VerifyResult{}, notFoundError("no verification record for that item and request")
 	}
 	return VerifyResult{Record: *record, Replayed: true}, nil
 }
@@ -547,8 +546,8 @@ func (r *VerifyRunner) lookupLocked(ctx context.Context, itemID, requestID strin
 	if truncated {
 		// Absence cannot be established from a capped listing, and acting on it
 		// could re-run a verification that already has a record.
-		return nil, &store.WorkbenchError{Code: "unavailable",
-			Message: "the item's evidence history is too long to establish whether this request was already verified"}
+		return nil, newWireError(ErrDependency,
+			"the item's evidence history is too long to establish whether this request was already verified")
 	}
 	return nil, nil
 }
@@ -643,7 +642,7 @@ func (r *VerifyRunner) item(ctx context.Context, id string) (verifyItem, error) 
 		return verifyItem{}, err
 	}
 	if result.Item.ID != id {
-		return verifyItem{}, &store.WorkbenchError{Code: "not_found", Message: "no such board item"}
+		return verifyItem{}, notFoundError("no such board item")
 	}
 	item := verifyItem{Title: result.Item.Title}
 	for _, text := range result.Item.AcceptanceCriteria {

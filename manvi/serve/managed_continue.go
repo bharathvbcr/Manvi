@@ -139,11 +139,11 @@ type ManagedContinueResult struct {
 }
 
 func continueUnsupported(format string, args ...any) *Error {
-	return &Error{Code: ErrContinueUnsupported, Message: fmt.Sprintf(format, args...)}
+	return newWireError(ErrContinueUnsupported, fmt.Sprintf(format, args...))
 }
 
 func runEnded(format string, args ...any) *Error {
-	return &Error{Code: ErrRunEnded, Message: fmt.Sprintf(format, args...)}
+	return newWireError(ErrRunEnded, fmt.Sprintf(format, args...))
 }
 
 // continuationBudget decodes the optional max_continuations of a preparation.
@@ -360,17 +360,17 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 	var refusal *Error
 	switch {
 	case c.unresolved:
-		refusal = &Error{Code: ErrContinueUnresolved, Message: "an earlier follow-up's delivery is unresolved, so no further follow-up is sent"}
+		refusal = newWireError(ErrContinueUnresolved, "an earlier follow-up's delivery is unresolved, so no further follow-up is sent")
 	case c.ended:
 		refusal = runEnded("the managed run no longer takes follow-ups")
 	case effectiveTurns+len(c.queued) >= 1+c.max:
 		// Before the in-flight check: a run on its last turn (or whose queued
 		// follow-ups already fill every remaining slot) has no turn left.
-		refusal = &Error{Code: ErrContinueLimit, Message: fmt.Sprintf("the run took all %d turns it was prepared for and ends when the last one completes", 1+c.max)}
+		refusal = newWireError(ErrContinueLimit, fmt.Sprintf("the run took all %d turns it was prepared for and ends when the last one completes", 1+c.max))
 	case !c.parked && !queueIfBusy:
-		refusal = &Error{Code: ErrTurnInFlight, Message: "a turn is still in flight; read the run's state and send the follow-up when it is parked", Retryable: true}
+		refusal = newWireError(ErrTurnInFlight, "a turn is still in flight; read the run's state and send the follow-up when it is parked")
 	case c.parked && !c.last.IsZero() && now.Sub(c.last) < continueMinInterval:
-		refusal = &Error{Code: ErrContinueRate, Message: fmt.Sprintf("follow-ups of one run are at least %s apart", continueMinInterval), Retryable: true}
+		refusal = newWireError(ErrContinueRate, fmt.Sprintf("follow-ups of one run are at least %s apart", continueMinInterval))
 	}
 	if refusal != nil {
 		job.mu.Unlock()
@@ -407,8 +407,8 @@ func (j *managedJob) awaitReceipt(ctx context.Context, requestID string, rc *con
 		defer j.mu.Unlock()
 		return ManagedContinueResult{State: "delivered", RequestID: requestID, Turn: rc.turn, MaxTurns: 1 + j.cont.max}, nil
 	case <-ctx.Done():
-		return ManagedContinueResult{}, &Error{Code: ErrContinuePending, Retryable: true,
-			Message: fmt.Sprintf("the outcome of follow-up %q is not known yet; ask again with the same request_id, which never sends it twice", requestID)}
+		return ManagedContinueResult{}, newWireError(ErrContinuePending,
+			fmt.Sprintf("the outcome of follow-up %q is not known yet; ask again with the same request_id, which never sends it twice", requestID))
 	}
 }
 
@@ -577,7 +577,7 @@ func (r *ManagedRunner) deliver(job *managedJob, c *continuation, req *continueR
 	job.mu.Lock()
 	c.unresolved, c.parked = true, false
 	job.mu.Unlock()
-	req.receipt.finish(&Error{Code: ErrContinueUnresolved, Message: fmt.Sprintf("follow-up %q may or may not have been delivered and will not be sent again; the run ends unresolved", req.id)})
+	req.receipt.finish(newWireError(ErrContinueUnresolved, fmt.Sprintf("follow-up %q may or may not have been delivered and will not be sent again; the run ends unresolved", req.id)))
 	return continueUnresolved, fmt.Errorf("follow-up %d delivery is unresolved: %w", n, err)
 }
 

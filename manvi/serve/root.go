@@ -16,7 +16,7 @@ import (
 const ErrBadRoot = "E_BAD_ROOT"
 
 func badRoot(format string, args ...any) *Error {
-	return &Error{Code: ErrBadRoot, Message: fmt.Sprintf(format, args...)}
+	return newWireError(ErrBadRoot, fmt.Sprintf(format, args...))
 }
 
 // CanonicalWorktree is canonicalRepoRoot for callers outside the package that

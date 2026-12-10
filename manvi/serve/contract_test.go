@@ -29,6 +29,7 @@ const contractPath = "../../contracts/serve.ops.schema.json"
 var contractTypes = map[string]reflect.Type{
 	"HelloParams":        reflect.TypeFor[HelloParams](),
 	"HelloResult":        reflect.TypeFor[HelloResult](),
+	"Error":              reflect.TypeFor[Error](),
 	"OpLimit":            reflect.TypeFor[OpLimit](),
 	"DevmapStatusParams": reflect.TypeFor[devmapStatusParams](),
 	"DevmapQueryParams":  reflect.TypeFor[devmapQueryParams](),
@@ -149,7 +150,11 @@ func describeType(t reflect.Type) *contractField {
 // opsOf reports the ops a server advertises in hello.
 func opsOf(t *testing.T, opts Options) []string {
 	t.Helper()
-	resp := roundTrip(t, opts, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+	params, err := json.Marshal(HelloParams{Protocol: ProtocolVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := roundTrip(t, opts, Request{ID: "hello", Op: OpHello, Params: params})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}
@@ -281,8 +286,8 @@ func TestServeContractDeclaresTheHarnessPlaneAdditively(t *testing.T) {
 	if slices.Contains(committed.Ops.Always, OpHarnessResolve) {
 		t.Fatalf("%s is under ops.always: an op added within protocol 1 is optional, so a host without it degrades to no harness", OpHarnessResolve)
 	}
-	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
-		t.Fatalf("protocol = %d: this change is additive and does not move it", committed.Protocol)
+	if committed.Protocol != ProtocolVersion || ProtocolVersion != 2 {
+		t.Fatalf("protocol = %d: committed contract must match ProtocolVersion %d", committed.Protocol, ProtocolVersion)
 	}
 	for _, c := range []struct{ typ, field string }{
 		{"PrepareParams", "harness_digest"},
@@ -346,8 +351,8 @@ func TestServeContractDeclaresManagedContinueAdditively(t *testing.T) {
 	if !slices.Contains(committed.Ops.Optional, opManagedContinue) || slices.Contains(committed.Ops.Always, opManagedContinue) {
 		t.Fatalf("%s must be under ops.optional and not ops.always in the committed contract", opManagedContinue)
 	}
-	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
-		t.Fatalf("protocol = %d: this change is additive and does not move it", committed.Protocol)
+	if committed.Protocol != ProtocolVersion || ProtocolVersion != 2 {
+		t.Fatalf("protocol = %d: committed contract must match ProtocolVersion %d", committed.Protocol, ProtocolVersion)
 	}
 	for _, c := range []struct {
 		typ, field string
@@ -397,8 +402,8 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 			t.Errorf("%s must be under ops.optional and not ops.always in the committed contract", op)
 		}
 	}
-	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
-		t.Fatalf("protocol = %d: this change is additive and does not move it", committed.Protocol)
+	if committed.Protocol != ProtocolVersion || ProtocolVersion != 2 {
+		t.Fatalf("protocol = %d: committed contract must match ProtocolVersion %d", committed.Protocol, ProtocolVersion)
 	}
 	for _, c := range []struct {
 		typ, field string

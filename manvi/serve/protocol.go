@@ -41,7 +41,7 @@ import "encoding/json"
 // those compatible. It moves when an existing field changes meaning, which is
 // the only case a host cannot absorb silently — and the case where continuing
 // to talk is worse than refusing to.
-const ProtocolVersion = 1
+const ProtocolVersion = 2
 
 // maxTokenCount bounds every token count a host may state.
 //
@@ -98,20 +98,44 @@ type Response struct {
 	Error  *Error          `json:"error,omitempty"`
 }
 
+// ErrorCategory classifies a wire failure so a host can handle unknown future
+// codes without hardcoding code-name tables.
+type ErrorCategory string
+
+const (
+	CategoryValidation ErrorCategory = "validation"
+	CategoryConflict   ErrorCategory = "conflict"
+	CategoryBusy       ErrorCategory = "busy"
+	CategoryAuth       ErrorCategory = "auth"
+	CategoryDependency ErrorCategory = "dependency"
+	CategoryInternal   ErrorCategory = "internal"
+)
+
+// ErrorSideEffects states whether the failed request could have caused side
+// effects before failing.
+type ErrorSideEffects string
+
+const (
+	SideEffectsNone    ErrorSideEffects = "none"
+	SideEffectsUnknown ErrorSideEffects = "unknown"
+	SideEffectsApplied ErrorSideEffects = "applied"
+)
+
 // Error is a failure the host can branch on.
 //
-// Code is the part a host should switch on and Message the part it should
-// show. They are separate because the host renders in a GUI: a message that
-// has to be pattern-matched to be understood forces the host to depend on
-// wording, and wording is the thing most likely to be improved later.
+// Code is the canonical uppercase E_* identifier, Category classifies the
+// failure, Retryable explicitly reports whether reissuing the identical request
+// could plausibly succeed (never omitted), SideEffects states whether the
+// operation could have mutated state before failing, Message is safe display
+// text, and DiagnosticID optionally correlates an internal failure to stderr /
+// diagnostics logs without leaking raw panic or internal payloads on the wire.
 type Error struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	// Retryable reports whether reissuing the identical request could
-	// plausibly succeed. It is stated rather than inferred from the code so
-	// that a host does not have to maintain its own list of which transport
-	// failures are transient — that list is exactly the thing that goes stale.
-	Retryable bool `json:"retryable,omitempty"`
+	Code         string           `json:"code"`
+	Category     ErrorCategory    `json:"category"`
+	Retryable    bool             `json:"retryable"`
+	SideEffects  ErrorSideEffects `json:"side_effects"`
+	Message      string           `json:"message"`
+	DiagnosticID string           `json:"diagnostic_id,omitempty"`
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -144,6 +168,14 @@ const (
 	// controlling client and this connection is not it. Retryable: the slot frees
 	// when that client disconnects, and serve.takeover replaces it on purpose.
 	ErrControllerBusy = "E_CONTROLLER_BUSY"
+	// ErrNotFound means a requested entity or record does not exist.
+	ErrNotFound = "E_NOT_FOUND"
+	// ErrConflict means the request conflicted with current state (stale
+	// revision, idempotency conflict, or invalid state transition).
+	ErrConflict = "E_CONFLICT"
+	// ErrSchemaUpgradeRequired means the shared profile database is on an older
+	// schema that the host must upgrade before the worker can use it.
+	ErrSchemaUpgradeRequired = "E_SCHEMA_UPGRADE_REQUIRED"
 )
 
 // Operations.

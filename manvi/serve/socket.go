@@ -600,12 +600,11 @@ func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, rea
 			s.replyResult(conn, req.ID, ServeTakeoverResult{Controller: true, TookOver: tookOver})
 			return c
 		default:
-			s.reply(conn, Response{ID: req.ID, Error: &Error{
-				Code:      ErrControllerBusy,
-				Retryable: true,
-				Message: "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover +
-					" to replace it; " + OpServeStatus + " says who and what is running",
-			}})
+			s.reply(conn, Response{ID: req.ID, Error: newWireError(
+				ErrControllerBusy,
+				"another client controls this server: reconnect when it has gone, or send "+OpServeTakeover+
+					" to replace it; "+OpServeStatus+" says who and what is running",
+			)})
 		}
 	}
 }
@@ -620,7 +619,7 @@ func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller
 	old := s.ctrl
 	if s.closing {
 		s.mu.Unlock()
-		return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
+		return nil, false, shuttingDownError(ErrControllerBusy, "the server is shutting down")
 	}
 	if old != nil {
 		old.cancel()
@@ -631,17 +630,20 @@ func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller
 		select {
 		case <-old.done:
 		case <-time.After(takeoverWait):
-			return nil, false, &Error{Code: ErrControllerBusy, Retryable: true,
-				Message: fmt.Sprintf("the controlling client was cancelled but its requests had not ended after %s; nothing changed hands", takeoverWait)}
+			return nil, false, newWireError(ErrControllerBusy,
+				fmt.Sprintf("the controlling client was cancelled but its requests had not ended after %s; nothing changed hands", takeoverWait))
 		case <-ctx.Done():
-			return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down"}
+			return nil, false, shuttingDownError(ErrControllerBusy, "the server is shutting down")
 		}
 		s.logf("a new client took over from the controlling client")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctrl != nil || s.closing {
-		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
+	if s.closing {
+		return nil, false, shuttingDownError(ErrControllerBusy, "the server is shutting down")
+	}
+	if s.ctrl != nil {
+		return nil, false, newWireError(ErrControllerBusy, "another client took the slot first")
 	}
 	return s.claimLocked(ctx, conn), old != nil, nil
 }
@@ -657,7 +659,9 @@ func (s *SocketServer) reply(conn net.Conn, resp Response) {
 func (s *SocketServer) replyResult(conn net.Conn, id string, result any) {
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		s.reply(conn, Response{ID: id, Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding the answer: %v", err)}})
+		diagID := newDiagnosticID()
+		s.logf("internal marshal defect [%s]: %v", diagID, err)
+		s.reply(conn, Response{ID: id, Error: internalError(diagID, "the harness failed to encode the response; this is a defect in manvi, not in the request")})
 		return
 	}
 	s.reply(conn, Response{ID: id, OK: true, Result: encoded})

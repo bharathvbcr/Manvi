@@ -244,12 +244,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 				// outcome the protocol refuses to accept for a bad request —
 				// and the host would read it as "the sidecar exited".
 				s.writeResponse(Response{
-					ID: recoverID(oversized.head),
-					OK: false,
-					Error: &Error{
-						Code:    ErrTooLarge,
-						Message: fmt.Sprintf("request line exceeds %d bytes; send fewer messages or compact first", maxLineBytes),
-					},
+					ID:    recoverID(oversized.head),
+					OK:    false,
+					Error: newWireError(ErrTooLarge, fmt.Sprintf("request line exceeds %d bytes; send fewer messages or compact first", maxLineBytes)),
 				})
 				if flushErr := s.flush(); flushErr != nil {
 					return flushErr
@@ -332,15 +329,13 @@ func recoveredTo(diagnostics io.Writer, fn func() (any, *Error)) (result any, op
 		if panicked == nil {
 			return
 		}
-		_, _ = fmt.Fprintf(diagnostics, "manvi serve: internal defect: %v\n%s\n", panicked, debug.Stack())
+		diagID := newDiagnosticID()
+		_, _ = fmt.Fprintf(diagnostics, "manvi serve: internal defect: %v (diagnostic_id=%s)\n%s\n", panicked, diagID, debug.Stack())
 		result = nil
-		opErr = &Error{
-			Code: ErrInternal,
-			Message: fmt.Sprintf(
-				"the harness failed while serving this request: %v; "+
-					"this is a defect in manvi, not in the request", panicked),
-			Retryable: false,
-		}
+		opErr = internalError(
+			diagID,
+			"the harness failed while serving this request; this is a defect in manvi, not in the request",
+		)
 	}()
 	return fn()
 }
@@ -353,7 +348,7 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 	}
 	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
-		s.writeResponse(Response{ID: req.ID, OK: false, Error: opErr})
+		s.writeResponse(Response{ID: req.ID, OK: false, Error: normalizeWireError(opErr)})
 		return
 	}
 	encoded, err := json.Marshal(result)
@@ -361,9 +356,11 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 		// The handler produced something unserialisable. That is a defect
 		// here, not in the request, and it is reported as one rather than
 		// dropped — a host waiting on this id would otherwise hang forever.
+		diagID := newDiagnosticID()
+		_, _ = fmt.Fprintf(diagnostics, "manvi serve: internal marshal defect [%s] op=%s: %v\n", diagID, req.Op, err)
 		s.writeResponse(Response{
 			ID: req.ID, OK: false,
-			Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding %s result: %v", req.Op, err)},
+			Error: internalError(diagID, "the harness failed to encode the response; this is a defect in manvi, not in the request"),
 		})
 		return
 	}
@@ -388,14 +385,11 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		}
 	}
 	if p.Protocol != 0 && p.Protocol != ProtocolVersion {
-		return nil, &Error{
-			Code: ErrBadRequest,
-			Message: fmt.Sprintf(
-				"protocol mismatch: host speaks %d, this harness speaks %d — "+
-					"a field that changed meaning would be mis-decoded rather than rejected, "+
-					"so the mismatch is refused here instead of surfacing as a wrong policy decision",
-				p.Protocol, ProtocolVersion),
-		}
+		return nil, badRequest(
+			"protocol mismatch: host speaks %d, this harness speaks %d — "+
+				"a field that changed meaning would be mis-decoded rather than rejected, "+
+				"so the mismatch is refused here instead of surfacing as a wrong policy decision",
+			p.Protocol, ProtocolVersion)
 	}
 	capability := childenv.Advertised()
 	return HelloResult{
@@ -719,8 +713,4 @@ func trimSuffixByte(b []byte, c byte) []byte {
 		return b[:len(b)-1]
 	}
 	return b
-}
-
-func badRequest(format string, args ...any) *Error {
-	return &Error{Code: ErrBadRequest, Message: fmt.Sprintf(format, args...)}
 }
