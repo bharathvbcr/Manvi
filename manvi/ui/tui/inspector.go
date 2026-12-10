@@ -45,8 +45,16 @@ type Inspector struct {
 	thoughtIdx int
 	// diffIdx selects which edited file to preview in TabDiffs; -1 means latest.
 	diffIdx int
+	// agentIdx selects which sub-agent header is focused in TabSteps.
+	agentIdx int
 	// scroll is the vertical row scroll offset inside the active tab body.
 	scroll int
+	// followThink pins TabThink to the bottom while a live thought streams;
+	// scrolling up disables it until the operator scrolls back to the bottom
+	// or changes thought/tab.
+	followThink bool
+	// thinkMaxScroll records the last rendered bottom offset in TabThink.
+	thinkMaxScroll int
 	// collapsedAgents tracks which sub-agent sections are collapsed in TabSteps.
 	collapsedAgents map[string]bool
 
@@ -68,6 +76,7 @@ type inspectorItemRect struct {
 }
 
 type inspectorAgentRect struct {
+	idx   int
 	agent string
 	rect  render.Rect
 }
@@ -89,7 +98,16 @@ type inspectorCache struct {
 	thoughts    []*Entry
 	edits       []inspectorEdit
 
-	diffIdx     int
+	thinkEntry *Entry
+	thinkLen   int
+	thinkWidth int
+	thinkTheme string
+	thinkLines []render.Line
+
+	diffEntry   int
+	diffDropped int
+	diffPending bool
+	diffStatus  StatusKind
 	diffWidth   int
 	diffTheme   string
 	diffUnicode bool
@@ -101,6 +119,7 @@ func NewInspector() *Inspector {
 	return &Inspector{
 		thoughtIdx:      -1,
 		diffIdx:         -1,
+		followThink:     true,
 		collapsedAgents: map[string]bool{},
 	}
 }
@@ -109,6 +128,7 @@ func NewInspector() *Inspector {
 func (ins *Inspector) Toggle() {
 	ins.Open = !ins.Open
 	ins.scroll = 0
+	ins.followThink = true
 }
 
 // SetTab switches the active inspector tab and resets its scroll offset.
@@ -118,6 +138,7 @@ func (ins *Inspector) SetTab(tab InspectorTab) {
 	}
 	ins.Tab = tab
 	ins.scroll = 0
+	ins.followThink = true
 }
 
 // NextTab cycles to the next or previous tab.
@@ -125,13 +146,20 @@ func (ins *Inspector) NextTab(delta int) {
 	n := int(inspectorTabCount)
 	ins.Tab = InspectorTab((int(ins.Tab) + delta + n) % n)
 	ins.scroll = 0
+	ins.followThink = true
 }
 
 // ScrollBy scrolls the drawer body by delta rows.
 func (ins *Inspector) ScrollBy(delta int) {
+	if ins.Tab == TabThink && delta < 0 && ins.followThink {
+		ins.followThink = false
+	}
 	ins.scroll += delta
 	if ins.scroll < 0 {
 		ins.scroll = 0
+	}
+	if ins.Tab == TabThink && delta > 0 && ins.scroll >= ins.thinkMaxScroll {
+		ins.followThink = true
 	}
 }
 
@@ -159,9 +187,10 @@ func (ins *Inspector) StepThought(delta int, total int) {
 		ins.thoughtIdx = cur
 	}
 	ins.scroll = 0
+	ins.followThink = true
 }
 
-// StepDiff moves between edited files in TabDiffs.
+// StepDiff moves between file edits in TabDiffs.
 func (ins *Inspector) StepDiff(delta int, total int) {
 	if total <= 0 {
 		return
@@ -170,16 +199,85 @@ func (ins *Inspector) StepDiff(delta int, total int) {
 	if cur < 0 || cur >= total {
 		cur = total - 1
 	}
+	next := cur + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= total {
+		next = total - 1
+	}
+	if next != cur {
+		ins.scroll = 0
+	}
+	if next >= total-1 {
+		ins.diffIdx = -1
+	} else {
+		ins.diffIdx = next
+	}
+}
+
+// StepAgent moves the focused sub-agent cursor in TabSteps.
+func (ins *Inspector) StepAgent(delta int, total int) {
+	if total <= 0 {
+		ins.agentIdx = 0
+		return
+	}
+	cur := ins.agentIdx
+	if cur < 0 {
+		cur = 0
+	}
+	if cur >= total {
+		cur = total - 1
+	}
 	cur += delta
 	if cur < 0 {
 		cur = 0
 	}
-	if cur >= total-1 {
-		ins.diffIdx = -1 // back to following latest
-	} else {
-		ins.diffIdx = cur
+	if cur >= total {
+		cur = total - 1
 	}
-	ins.scroll = 0
+	ins.agentIdx = cur
+}
+
+// stepSubagentsOf returns the ordered sub-agent names present in the latest turn.
+func stepSubagentsOf(entries []*Entry) []string {
+	turnStart := 0
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Event.Kind == ui.KindTurnStart {
+			turnStart = i + 1
+			break
+		}
+	}
+	seen := map[string]bool{}
+	var order []string
+	for i := turnStart; i < len(entries); i++ {
+		e := entries[i]
+		if e.absorbed || !workEntry(e) || e.Event.Agent == "" {
+			continue
+		}
+		if !seen[e.Event.Agent] {
+			seen[e.Event.Agent] = true
+			order = append(order, e.Event.Agent)
+		}
+	}
+	return order
+}
+
+// ToggleFocusedAgent toggles the fold state of the currently focused sub-agent
+// in TabSteps, clamping agentIdx safely if sub-agents disappeared.
+func (ins *Inspector) ToggleFocusedAgent(entries []*Entry) {
+	subOrder := stepSubagentsOf(entries)
+	if len(subOrder) == 0 {
+		ins.agentIdx = 0
+		return
+	}
+	if ins.agentIdx < 0 {
+		ins.agentIdx = 0
+	}
+	if ins.agentIdx >= len(subOrder) {
+		ins.agentIdx = len(subOrder) - 1
+	}
+	ins.ToggleAgent(subOrder[ins.agentIdx])
 }
 
 // thoughtsOf collects every reasoning entry from the transcript.
@@ -311,8 +409,10 @@ func (ins *Inspector) cachedData(v *AgentView, entries []*Entry) ([]*Entry, []in
 	var lastResult *Entry
 	if n := len(entries); n > 0 {
 		last = entries[n-1]
-		lastTextLen = last.Body.Len()
-		lastLive = last.live
+		if last.Event.Kind == ui.KindReasoning {
+			lastTextLen = last.Body.Len()
+			lastLive = last.live
+		}
 		lastResult = last.result
 	}
 	dropped := 0
@@ -338,8 +438,6 @@ func (ins *Inspector) cachedData(v *AgentView, entries []*Entry) ([]*Entry, []in
 	c.lastResult = lastResult
 	c.thoughts = thoughtsOf(entries)
 	c.edits = inspectorEditsOf(entries)
-	c.diffWidth = -1
-	c.diffLines = nil
 	return c.thoughts, c.edits
 }
 
@@ -440,6 +538,7 @@ func (ins *Inspector) Click(x, y int, v *AgentView) (copiedLabel, copiedText str
 	}
 	for _, ar := range ins.agentRects {
 		if ar.rect.Contains(x, y) {
+			ins.agentIdx = ar.idx
 			ins.ToggleAgent(ar.agent)
 			return "", ""
 		}
@@ -605,20 +704,42 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 
 	_, body = body.SplitTop(1)
 	if body.Empty() {
+		ins.thinkMaxScroll = 0
 		return
 	}
 
-	shown, rest := capRendered(cur.text())
-	lines := render.WrapText(shown, body.W, th.Muted().With(render.Italic))
-	if rest != "" {
-		lines = append(lines, render.WrapText(omittedMarker(rest), body.W, th.Subtle())...)
+	lines := ins.cachedThinkLines(cur, th, body.W)
+	maxOff := len(lines) - body.H
+	if maxOff < 0 {
+		maxOff = 0
 	}
-	// Follow bottom automatically when viewing a live thought unless scrolled.
+	ins.thinkMaxScroll = maxOff
+	// Follow bottom automatically when viewing a live thought unless scrolled up.
 	start := ins.scroll
-	if cur.live && ins.thoughtIdx < 0 && len(lines) > body.H {
-		start = len(lines) - body.H
+	if cur.live && ins.thoughtIdx < 0 && ins.followThink {
+		start = maxOff
+		ins.scroll = maxOff
 	}
 	ins.drawLines(b, body, lines, start)
+}
+
+func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render.Line {
+	c := &ins.cache
+	textLen := len(cur.text())
+	if c.thinkEntry == cur && c.thinkLen == textLen && c.thinkWidth == width && c.thinkTheme == th.Name && c.thinkLines != nil {
+		return c.thinkLines
+	}
+	shown, rest := capRendered(cur.text())
+	lines := render.WrapText(shown, width, th.Muted().With(render.Italic))
+	if rest != "" {
+		lines = append(lines, render.WrapText(omittedMarker(rest), width, th.Subtle())...)
+	}
+	c.thinkEntry = cur
+	c.thinkLen = textLen
+	c.thinkWidth = width
+	c.thinkTheme = th.Name
+	c.thinkLines = lines
+	return lines
 }
 
 func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, entries []*Entry) {
@@ -669,12 +790,24 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 		lines = append(lines, render.Styled(mark+" ", th.Status(e.Status())).Concat(row).Truncate(r.W))
 	}
 
-	agentLines := make(map[int]string, len(subOrder))
-	if len(subOrder) > 0 {
+	type agentRow struct {
+		idx   int
+		agent string
+	}
+	agentLines := make(map[int]agentRow, len(subOrder))
+	if len(subOrder) == 0 {
+		ins.agentIdx = 0
+	} else {
+		if ins.agentIdx < 0 {
+			ins.agentIdx = 0
+		}
+		if ins.agentIdx >= len(subOrder) {
+			ins.agentIdx = len(subOrder) - 1
+		}
 		lines = append(lines, render.Line{})
 		lines = append(lines, render.Styled("Subagents", th.Strong()))
 		g := th.Glyphs()
-		for _, ag := range subOrder {
+		for idx, ag := range subOrder {
 			list := subagents[ag]
 			collapsed := ins.collapsedAgents != nil && ins.collapsedAgents[ag]
 			chev := g.Expanded
@@ -699,22 +832,39 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 					warns++
 				}
 			}
-			hdr := render.Styled(chev+" ["+ag+"] ", th.Status(StatusInfo)).
-				Append(fmt.Sprintf("%d events", len(list)), th.Subtle())
+			sel := idx == ins.agentIdx
+			bg := th.Bg
+			caret := "  "
+			if sel {
+				bg = th.Selection
+				caret = g.Caret + " "
+			}
+			infoSt := th.Status(StatusInfo).Background(bg)
+			if sel {
+				infoSt = infoSt.With(render.Bold)
+			}
+			hdr := render.Styled(caret+chev+" ["+ag+"] ", infoSt).
+				Append(fmt.Sprintf("%d events", len(list)), th.Subtle().Background(bg))
 			if blocks > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d failed", blocks), th.Status(StatusBlock))
+				hdr = hdr.Append(fmt.Sprintf(" · %d failed", blocks), th.Status(StatusBlock).Background(bg))
 			}
 			if grants > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d granted", grants), th.Status(StatusGranted))
+				hdr = hdr.Append(fmt.Sprintf(" · %d granted", grants), th.Status(StatusGranted).Background(bg))
 			}
 			if degraded > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d unrun", degraded), th.Status(StatusDegraded))
+				hdr = hdr.Append(fmt.Sprintf(" · %d unrun", degraded), th.Status(StatusDegraded).Background(bg))
 			}
 			if warns > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d warn", warns), th.Status(StatusWarn))
+				hdr = hdr.Append(fmt.Sprintf(" · %d warn", warns), th.Status(StatusWarn).Background(bg))
 			}
-			agentLines[len(lines)] = ag
-			lines = append(lines, hdr.Truncate(r.W))
+			hdr = hdr.Truncate(r.W)
+			if sel {
+				if pad := r.W - hdr.Width(); pad > 0 {
+					hdr = hdr.Append(strings.Repeat(" ", pad), render.Style{Bg: bg})
+				}
+			}
+			agentLines[len(lines)] = agentRow{idx: idx, agent: ag}
+			lines = append(lines, hdr)
 			visible := list
 			if collapsed {
 				// Policy-honesty invariant: a collapsed sub-agent section must
@@ -734,9 +884,10 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 	}
 	start := ins.drawLines(b, r, lines, ins.scroll)
 	for row := 0; row < r.H && start+row < len(lines); row++ {
-		if ag, ok := agentLines[start+row]; ok {
+		if ar, ok := agentLines[start+row]; ok {
 			ins.agentRects = append(ins.agentRects, inspectorAgentRect{
-				agent: ag,
+				idx:   ar.idx,
+				agent: ar.agent,
 				rect:  render.Rect{X: r.X, Y: r.Y + row, W: r.W, H: 1},
 			})
 		}
@@ -916,13 +1067,20 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 	y++
 
 	diffRect := render.Rect{X: r.X, Y: y, W: r.W, H: r.Bottom() - y}
-	diffLines := ins.cachedDiffLines(edits[idx], idx, th, diffRect.W)
+	diffLines := ins.cachedDiffLines(edits[idx], th, diffRect.W)
 	ins.drawLines(b, diffRect, diffLines, ins.scroll)
 }
 
-func (ins *Inspector) cachedDiffLines(ie inspectorEdit, idx int, th Theme, width int) []render.Line {
+func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []render.Line {
 	c := &ins.cache
-	if c.diffIdx == idx && c.diffWidth == width && c.diffTheme == th.Name && c.diffUnicode == th.Unicode && c.diffLines != nil {
+	if c.diffEntry == ie.edit.Entry &&
+		c.diffDropped == c.dropped &&
+		c.diffPending == ie.pending &&
+		c.diffStatus == ie.status &&
+		c.diffWidth == width &&
+		c.diffTheme == th.Name &&
+		c.diffUnicode == th.Unicode &&
+		c.diffLines != nil {
 		return c.diffLines
 	}
 	ed := ie.edit
@@ -935,7 +1093,10 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, idx int, th Theme, width
 		lines = append(lines, render.WrapText("Full-file write — no prior baseline in transcript", max(1, width), th.Subtle())...)
 	}
 	lines = append(lines, renderEditDiff(ed, th, width, 0)...)
-	c.diffIdx = idx
+	c.diffEntry = ie.edit.Entry
+	c.diffDropped = c.dropped
+	c.diffPending = ie.pending
+	c.diffStatus = ie.status
 	c.diffWidth = width
 	c.diffTheme = th.Name
 	c.diffUnicode = th.Unicode

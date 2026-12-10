@@ -346,6 +346,20 @@ func (e *Entry) Lines(th Theme, width int) []render.Line {
 	return lines
 }
 
+// linesAt renders the entry to a width without overwriting its cache slot.
+// Secondary surfaces (such as the dashboard preview pane) use this so they
+// do not evict the main scrollback's cached lines.
+func (e *Entry) linesAt(th Theme, width int) []render.Line {
+	if width <= 0 || e.absorbed {
+		return []render.Line{}
+	}
+	if e.cacheLines != nil && e.cacheWidth == width &&
+		e.cacheFolded == e.Folded && e.cacheTheme == th.Name {
+		return e.cacheLines
+	}
+	return e.build(th, width)
+}
+
 // Invalidate drops the cached rendering, for an entry whose body grew.
 //
 // The stream slots survive it. They are checked against the text itself on
