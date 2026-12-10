@@ -749,12 +749,21 @@ func (r *Registry) CloneEmpty() *Registry {
 // MergeMissingFrom copies any tools registered on src whose names are not yet
 // registered on r.
 func (r *Registry) MergeMissingFrom(src *Registry) {
+	r.MergeMissingFromExcluding(src, nil)
+}
+
+// MergeMissingFromExcluding copies any tools registered on src whose names are
+// not yet registered on r and are not listed in exclude.
+func (r *Registry) MergeMissingFromExcluding(src *Registry, exclude map[string]bool) {
 	if src == nil {
 		return
 	}
 	src.mu.RLock()
-	extra := make([]Tool, 0)
+	extra := make([]Tool, 0, len(src.tools))
 	for _, t := range src.tools {
+		if exclude[t.Schema.Name] {
+			continue
+		}
 		extra = append(extra, t)
 	}
 	src.mu.RUnlock()

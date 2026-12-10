@@ -9,12 +9,12 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -629,31 +629,48 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 				req.Label, wtRoot)
 		}
 		parentGate := cfg.native.Gate()
-		wtGate := &gate.Gate{
-			Flags:                 parentGate.Flags,
-			Ledger:                parentGate.Ledger,
-			Root:                  wtRoot,
-			Subsystems:            parentGate.Subsystems,
-			GlobalAllowedCommands: append([]string(nil), parentGate.GlobalAllowedCommands...),
-			Matcher:               parentGate.Matcher,
-			OnIssue:               parentGate.OnIssue,
-			OnChange:              parentGate.OnChange,
+		wtGate := parentGate.ForRoot(wtRoot)
+		wtArtifacts, wtArtifactsErr := newArtifactStoreFor(wtRoot)
+		if wtArtifactsErr != nil {
+			wtArtifacts = nil
+		}
+		var wtMCP *mcp.Manager
+		if parentGate != nil && parentGate.Flags != nil {
+			var err error
+			wtMCP, err = buildMCP(parentGate.Flags, wtRoot)
+			if err != nil {
+				return childTurn{}, fmt.Errorf("sub-agent %q could not configure isolated worktree MCP: %w", req.Label, err)
+			}
+		} else {
+			wtMCP = mcp.NewDisabledManager(wtRoot, "no flag registry attached to worktree sub-agent")
 		}
 		wtMap := warmMapClient(wtRoot)
-		wtNative, err := cfg.native.ForWorktree(wtRoot, wtGate, wtMap, grepClient(wtRoot))
-		if err != nil {
+		closeWT := func() {
+			wtMCP.CloseAll()
 			_ = wtMap.Close()
+		}
+		wtNative, err := cfg.native.ForWorktree(devcouncil.WorktreeDeps{
+			Root:         wtRoot,
+			Gate:         wtGate,
+			Map:          wtMap,
+			Grep:         grepClient(wtRoot),
+			Artifacts:    wtArtifacts,
+			ArtifactsErr: wtArtifactsErr,
+			MCP:          wtMCP,
+		})
+		if err != nil {
+			closeWT()
 			return childTurn{}, fmt.Errorf("sub-agent %q could not build isolated worktree surface: %w", req.Label, err)
 		}
 		reRooted := cfg.registry.CloneEmpty()
 		if err := wtNative.Register(reRooted); err != nil {
-			_ = wtMap.Close()
+			closeWT()
 			return childTurn{}, fmt.Errorf("sub-agent %q could not register isolated worktree tools: %w", req.Label, err)
 		}
-		reRooted.MergeMissingFrom(cfg.registry)
+		reRooted.MergeMissingFromExcluding(cfg.registry, nativeToolNames(cfg.native))
 		reRooted.CopyModeFrom(cfg.registry)
 		baseRegistry = reRooted
-		cleanup = func() { _ = wtMap.Close() }
+		cleanup = closeWT
 	}
 
 	registry := baseRegistry.Subset(floor)
@@ -980,4 +997,20 @@ func (m *subAgentMeter) Since(before []devcouncil.SubAgentUsage) []devcouncil.Su
 		}
 	}
 	return out
+}
+
+// nativeToolNames returns the full set of tool names in native's catalogue,
+// including conditionally registered tools like devcouncil_load_skill, so a
+// worktree child's filtered merge never pulls a parent-rooted native tool back
+// into the child registry.
+func nativeToolNames(native *devcouncil.Registry) map[string]bool {
+	if native == nil {
+		return nil
+	}
+	catalogue := native.Tools()
+	names := make(map[string]bool, len(catalogue))
+	for _, t := range catalogue {
+		names[t.Schema.Name] = true
+	}
+	return names
 }

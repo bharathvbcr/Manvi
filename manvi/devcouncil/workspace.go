@@ -14,7 +14,9 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
 const (
@@ -368,25 +370,54 @@ func validateWorkspaceMode(coordinator WorkspaceCoordinator, raw string) (string
 	}
 }
 
+// WorktreeDeps holds the per-worktree dependencies required to build an
+// isolated child Registry via ForWorktree. Every root-scoped dependency
+// (Root, Gate, Map, Grep, Artifacts/ArtifactsErr, MCP) must be explicitly
+// supplied so parent-rooted instances never leak into a worktree child.
+type WorktreeDeps struct {
+	Root         string
+	Gate         *gate.Gate
+	Map          *devmap.Client
+	Grep         *dcgrep.Client
+	Artifacts    *artifacts.Store
+	ArtifactsErr error
+	MCP          *mcp.Manager
+}
+
 // ForWorktree builds a child Registry whose filesystem, git, policy gate,
-// navigator, and repository search are hermetically rooted at worktreeRoot,
-// while sharing the parent's task/lease Store, role catalogue, instance
-// manager, and secret scrubbers.
-func (r *Registry) ForWorktree(worktreeRoot string, wtGate *gate.Gate, wtMap *devmap.Client, wtGrep *dcgrep.Client) (*Registry, error) {
+// navigator, repository search, artifact store, and MCP manager are
+// hermetically rooted at wt.Root, while sharing the parent's task/lease Store,
+// role catalogue, instance manager, and secret scrubbers.
+func (r *Registry) ForWorktree(wt WorktreeDeps) (*Registry, error) {
 	if r == nil {
 		return nil, fmt.Errorf("devcouncil: nil parent registry")
 	}
-	if strings.TrimSpace(worktreeRoot) == "" {
+	if strings.TrimSpace(wt.Root) == "" {
 		return nil, fmt.Errorf("devcouncil: empty worktree root")
 	}
-	if wtGate == nil {
+	if wt.Gate == nil {
 		return nil, fmt.Errorf("devcouncil: nil worktree gate")
 	}
+	if wt.Artifacts == nil && wt.ArtifactsErr == nil {
+		return nil, fmt.Errorf("devcouncil: nil worktree artifact store")
+	}
+	if r.deps.Artifacts != nil && wt.Artifacts == r.deps.Artifacts {
+		return nil, fmt.Errorf("devcouncil: worktree artifact store must not be shared with parent")
+	}
+	if wt.MCP == nil {
+		return nil, fmt.Errorf("devcouncil: nil worktree MCP manager")
+	}
+	if r.deps.MCP != nil && wt.MCP == r.deps.MCP {
+		return nil, fmt.Errorf("devcouncil: worktree MCP manager must not be shared with parent")
+	}
 	deps := r.deps
-	deps.Root = worktreeRoot
-	deps.Gate = wtGate
-	deps.Map = wtMap
-	deps.Grep = wtGrep
+	deps.Root = wt.Root
+	deps.Gate = wt.Gate
+	deps.Map = wt.Map
+	deps.Grep = wt.Grep
+	deps.Artifacts = wt.Artifacts
+	deps.ArtifactsErr = wt.ArtifactsErr
+	deps.MCP = wt.MCP
 	// Child registries never dispatch nested sub-agents (enforced structurally by
 	// floor), so clear Workspaces and SubAgent on the child surface too.
 	deps.SubAgent = nil
