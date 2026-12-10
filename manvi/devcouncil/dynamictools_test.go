@@ -85,3 +85,54 @@ func TestActivatingAnUnknownToolIsRefused(t *testing.T) {
 		t.Fatalf("activating an unknown tool reported success: %s", res.Text)
 	}
 }
+
+func TestBootstrapExcludesGitAndDevInspectAndActivatesOnDemand(t *testing.T) {
+	f := newFixtureRunner(t, &recordingRunner{})
+	f.pipe.SyncDynamicMode(true)
+
+	activeSet := func() map[string]bool {
+		out := map[string]bool{}
+		for _, s := range f.pipe.ActiveSchemas() {
+			out[s.Name] = true
+		}
+		return out
+	}
+
+	excluded := []string{
+		"devcouncil_dev_inspect",
+		"devcouncil_git_status",
+		"devcouncil_git_log",
+		"devcouncil_git_branches",
+		"devcouncil_git_show",
+		"devcouncil_git_stage",
+		"devcouncil_git_commit",
+	}
+	before := activeSet()
+	for _, name := range excluded {
+		if before[name] {
+			t.Errorf("%s appeared in ActiveSchemas() before activation", name)
+		}
+	}
+
+	res := f.call("devcouncil_activate_tools", map[string]any{"tools": []string{"git", "devcouncil_dev_inspect"}})
+	if res.IsError {
+		t.Fatalf("activate_tools failed: %s", res.Text)
+	}
+	after := activeSet()
+	for _, name := range excluded {
+		if !after[name] {
+			t.Errorf("%s was not in ActiveSchemas() after activation", name)
+		}
+	}
+}
+
+func TestDiscoveryToolsOmittedWhenDynamicModeOff(t *testing.T) {
+	f := newFixtureRunner(t, &recordingRunner{})
+	f.pipe.SyncDynamicMode(false)
+
+	for _, s := range f.pipe.ActiveSchemas() {
+		if s.Name == "devcouncil_search_tools" || s.Name == "devcouncil_activate_tools" {
+			t.Errorf("%s should be omitted from ActiveSchemas() when dynamic mode is off", s.Name)
+		}
+	}
+}

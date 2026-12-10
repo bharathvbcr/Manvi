@@ -283,9 +283,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 
 	coreOnly := coreToolsOnly(reg, provider.Name())
 	dynamic := dynamicToolsEnabled(reg, provider.Name())
-	if dynamic {
-		pipeline.EnableDynamic()
-	}
+	pipeline.SyncDynamicMode(dynamic)
 	// Read once, under the lock, before either the prompt or the runner needs
 	// it. Two lookups would be two chances to see different state.
 	subRunner, caps := harnessFor(pipeline)

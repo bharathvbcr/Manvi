@@ -40,15 +40,36 @@ func firstRequest(t *testing.T, set map[string]string) llm.Request {
 	return reqs[0]
 }
 
-// Every provider can ask for the core set or for dynamic activation, and the
-// defaults stay what they were: a non-local provider is offered everything.
+// Every provider defaults to dynamic activation, and operators can opt into
+// eager loading (harness.dynamic_tools=false) or the core set alone.
 // Observed from the request the model was sent.
 func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
-	full := firstRequest(t, nil)
+	def := firstRequest(t, nil)
+	defNames := offeredNames(def)
+	if !defNames[tools.BatchToolName] || !defNames[tools.ActivateToolName] || !defNames["devcouncil_search_tools"] {
+		t.Fatalf("the default dynamic surface lost a bootstrap tool: batch=%v activate=%v search=%v",
+			defNames[tools.BatchToolName], defNames[tools.ActivateToolName], defNames["devcouncil_search_tools"])
+	}
+	for _, excluded := range []string{"devcouncil_spawn_subagents", "devcouncil_dev_inspect", "devcouncil_git_status"} {
+		if defNames[excluded] {
+			t.Errorf("the default dynamic surface offered extended tool %s up front", excluded)
+		}
+	}
+	if !strings.Contains(def.System, tools.ActivateToolName) {
+		t.Error("default dynamic mode offered discovery tools but the prompt does not describe discovery")
+	}
+
+	full := firstRequest(t, map[string]string{dynamicKey: "false"})
 	fullNames := offeredNames(full)
-	if !fullNames[tools.BatchToolName] || !fullNames["devcouncil_spawn_subagents"] {
-		t.Fatalf("the default surface lost a tool it offered before: batch=%v spawn=%v",
-			fullNames[tools.BatchToolName], fullNames["devcouncil_spawn_subagents"])
+	if len(def.Tools) >= len(full.Tools) {
+		t.Fatalf("default dynamic mode offered %d tools, eager set is %d", len(def.Tools), len(full.Tools))
+	}
+	if !fullNames[tools.BatchToolName] || !fullNames["devcouncil_spawn_subagents"] || !fullNames["devcouncil_git_status"] {
+		t.Fatalf("eager mode lost an expected tool: batch=%v spawn=%v git_status=%v",
+			fullNames[tools.BatchToolName], fullNames["devcouncil_spawn_subagents"], fullNames["devcouncil_git_status"])
+	}
+	if fullNames["devcouncil_search_tools"] || fullNames[tools.ActivateToolName] {
+		t.Error("eager mode (harness.dynamic_tools=false) should omit discovery-only tools")
 	}
 
 	t.Run("core only", func(t *testing.T) {
@@ -64,23 +85,10 @@ func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
 		}
 	})
 
-	t.Run("dynamic", func(t *testing.T) {
-		req := firstRequest(t, map[string]string{dynamicKey: "true"})
-		if len(req.Tools) >= len(full.Tools) {
-			t.Fatalf("dynamic_tools offered %d tools, the full set is %d", len(req.Tools), len(full.Tools))
-		}
-		if !offeredNames(req)[tools.ActivateToolName] {
-			t.Error("dynamic_tools did not offer the activation tool, so an omitted tool cannot be fetched")
-		}
-		if !strings.Contains(req.System, tools.ActivateToolName) {
-			t.Error("dynamic_tools offered the tools but the prompt does not describe discovery")
-		}
-	})
-
 	t.Run("local flags keep working off the local provider only", func(t *testing.T) {
 		req := firstRequest(t, map[string]string{"llm.local.core_tools_only": "true"})
-		if len(req.Tools) != len(full.Tools) {
-			t.Fatalf("a local-only setting changed a non-local offer: %d vs %d", len(req.Tools), len(full.Tools))
+		if len(req.Tools) != len(def.Tools) {
+			t.Fatalf("a local-only setting changed a non-local offer: %d vs %d", len(req.Tools), len(def.Tools))
 		}
 	})
 }

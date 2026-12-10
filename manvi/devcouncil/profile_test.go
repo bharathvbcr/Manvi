@@ -125,6 +125,12 @@ func TestNoToolNamesAToolTheCoreProfileDoesNotOffer(t *testing.T) {
 					t.Errorf("%s:%d names %q, which is not a registered tool", path, line, name)
 					continue
 				}
+				// git_tools.go defines only Extended tools in GroupGit, so a
+				// core_tools_only model never receives its schemas or errors;
+				// sibling GroupGit references inside it are unreachable from core.
+				if path == "git_tools.go" && strings.HasPrefix(name, "devcouncil_git_") {
+					continue
+				}
 				if !core[name] {
 					t.Errorf("%s:%d names %q, which the core profile does not offer; "+
 						"a model running with llm.local.core_tools_only cannot call it",

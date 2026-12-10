@@ -27,6 +27,15 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- Dynamic tool loading: `harness.dynamic_tools` now defaults to `true` across all
+  providers (preserving explicit `llm.local.dynamic_tools` overrides for local
+  providers and `harness.dynamic_tools=false` for eager loading). `tools.Registry.SyncDynamicMode`
+  preserves tools activated in earlier TUI turns and cleanly disables dynamic mode
+  when toggled off mid-session. Initial bootstrap activation now uses `!t.Extended`
+  (preventing `devcouncil_dev_inspect` from leaking via `GroupCore`), the six
+  `devcouncil_git_*` tools moved to `Extended: true` under `GroupGit` (`git`), and
+  `devcouncil_search_tools` / `devcouncil_activate_tools` are omitted from offered
+  schemas when dynamic mode is off.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

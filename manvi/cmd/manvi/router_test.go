@@ -230,7 +230,7 @@ func TestDynamicToolsPromptTellsTheModelHowToLoadMore(t *testing.T) {
 	if len(faults) != 0 {
 		t.Fatalf("%v", faults)
 	}
-	for _, want := range []string{"devcouncil_search_tools", "devcouncil_activate_tools", "working set"} {
+	for _, want := range []string{"devcouncil_search_tools", "devcouncil_activate_tools", "working set", "git"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("dynamic prompt does not mention %q", want)
 		}
@@ -253,20 +253,56 @@ func TestStaticToolsPromptKeepsTheFlatRule(t *testing.T) {
 	}
 }
 
-// The shipped local defaults must be the optimized pair. This is the whole of
-// the token claim: a default that has to be turned on is not a default.
+// The shipped defaults enable dynamic tools for every provider (while keeping
+// the guidance router local-only), and preserve operator overrides for both
+// harness.dynamic_tools and llm.local.dynamic_tools.
 func TestLocalDefaultsAreTheOptimizedPair(t *testing.T) {
-	reg := routerRegistry(t, nil)
+	reg := newTestRegistry(t)
 	if !dynamicToolsEnabled(reg, local.Name) {
 		t.Error("dynamic tools are off by default for local")
 	}
 	if !guidanceRouterEnabled(reg, local.Name) {
 		t.Error("the guidance router is off by default for local")
 	}
-	// And neither may leak to a frontier provider, where the prompt has never
-	// been the scarce resource and the tool set is chosen for accuracy.
-	if dynamicToolsEnabled(reg, "anthropic") || guidanceRouterEnabled(reg, "anthropic") {
-		t.Error("a local-only optimization is enabled for a frontier provider")
+	if !dynamicToolsEnabled(reg, "anthropic") {
+		t.Error("dynamic tools should default on for frontier providers")
+	}
+	if guidanceRouterEnabled(reg, "anthropic") {
+		t.Error("the local-only guidance router is enabled for a frontier provider")
+	}
+
+	// Operator override: harness.dynamic_tools=false disables dynamic mode for frontier and default local.
+	if err := reg.Set(flags.Human, dynamicToolsKey, "false"); err != nil {
+		t.Fatal(err)
+	}
+	if dynamicToolsEnabled(reg, "anthropic") {
+		t.Error("harness.dynamic_tools=false did not disable dynamic mode for frontier")
+	}
+	if dynamicToolsEnabled(reg, local.Name) {
+		t.Error("harness.dynamic_tools=false did not disable dynamic mode for local when local override is default")
+	}
+
+	// Explicit local override takes precedence for local without affecting frontier.
+	if err := reg.Set(flags.Human, flags.LLMLocalDynamicTools, "true"); err != nil {
+		t.Fatal(err)
+	}
+	if !dynamicToolsEnabled(reg, local.Name) {
+		t.Error("explicit llm.local.dynamic_tools=true did not override for local")
+	}
+	if dynamicToolsEnabled(reg, "anthropic") {
+		t.Error("llm.local.dynamic_tools=true leaked to frontier")
+	}
+
+	// Conversely, explicit llm.local.dynamic_tools=false disables local while frontier stays on.
+	reg2 := newTestRegistry(t)
+	if err := reg2.Set(flags.Human, flags.LLMLocalDynamicTools, "false"); err != nil {
+		t.Fatal(err)
+	}
+	if dynamicToolsEnabled(reg2, local.Name) {
+		t.Error("explicit llm.local.dynamic_tools=false did not disable dynamic mode for local")
+	}
+	if !dynamicToolsEnabled(reg2, "anthropic") {
+		t.Error("llm.local.dynamic_tools=false affected frontier")
 	}
 }
 

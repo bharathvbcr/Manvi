@@ -44,6 +44,7 @@ import (
 // Group constants for logical categorization of tools.
 const (
 	GroupCore     = "core"
+	GroupGit      = "git"
 	GroupTask     = "task"
 	GroupNav      = "nav"
 	GroupSubagent = "subagent"
@@ -237,6 +238,11 @@ type Tool struct {
 	// lets a caller offer the ten tools that do the work without maintaining a
 	// second list that drifts from this one.
 	Extended bool
+	// DynamicOnly marks a tool that only exists to discover or activate other
+	// tools in dynamic mode (devcouncil_search_tools, devcouncil_activate_tools).
+	// When dynamic mode is off, every tool is already offered so DynamicOnly
+	// tools are omitted from offered schemas.
+	DynamicOnly bool
 	// Requires names the tools this one's only path to success runs through.
 	//
 	// It exists because narrowing the offered set used to be able to produce a
@@ -397,14 +403,14 @@ func (r *Registry) Register(t Tool) error {
 		return fmt.Errorf("tools: %q has no handler", t.Schema.Name)
 	}
 	r.tools[t.Schema.Name] = t
-	if r.dynamicMode && (!t.Extended || t.Group == GroupCore) {
+	if r.dynamicMode && !t.Extended {
 		r.active[t.Schema.Name] = true
 	}
 	return nil
 }
 
 // EnableDynamic turns on dynamic tool activation mode and activates the initial set of tools.
-// If initial is empty, defaults to activating all non-extended (or GroupCore) tools.
+// If initial is empty, defaults to activating all non-extended tools.
 func (r *Registry) EnableDynamic(initial ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -413,7 +419,7 @@ func (r *Registry) EnableDynamic(initial ...string) {
 
 	if len(initial) == 0 {
 		for name, t := range r.tools {
-			if !t.Extended || t.Group == GroupCore {
+			if !t.Extended {
 				r.active[name] = true
 			}
 		}
@@ -434,6 +440,31 @@ func (r *Registry) IsDynamic() bool {
 	return r.dynamicMode
 }
 
+// SyncDynamicMode aligns dynamic tool activation mode with enabled.
+// When enabled is true and dynamic mode is already on, the active tool set is
+// preserved intact so tools activated in earlier turns remain active.
+// When enabled is false, dynamic mode is disabled cleanly.
+func (r *Registry) SyncDynamicMode(enabled bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !enabled {
+		r.dynamicMode = false
+		r.active = make(map[string]bool)
+		return
+	}
+	if r.dynamicMode {
+		return
+	}
+	r.dynamicMode = true
+	r.active = make(map[string]bool)
+	for name, t := range r.tools {
+		if !t.Extended {
+			r.active[name] = true
+		}
+	}
+	r.resolveDependenciesLocked()
+}
+
 // SetDynamicMode explicitly enables or disables dynamic mode.
 func (r *Registry) SetDynamicMode(enabled bool) {
 	r.mu.Lock()
@@ -441,7 +472,7 @@ func (r *Registry) SetDynamicMode(enabled bool) {
 	r.dynamicMode = enabled
 	if enabled && len(r.active) == 0 {
 		for name, t := range r.tools {
-			if !t.Extended || t.Group == GroupCore {
+			if !t.Extended {
 				r.active[name] = true
 			}
 		}
@@ -553,12 +584,12 @@ func (r *Registry) CoreReadOnlySchemas() []llm.ToolSchema {
 }
 
 // ActiveSchemas returns schemas of all active tools when dynamic mode is on,
-// or all schemas when dynamic mode is off, sorted deterministically by name.
+// or all non-discovery schemas when dynamic mode is off, sorted deterministically by name.
 func (r *Registry) ActiveSchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return true })
+		return r.schemasLocked(func(t Tool) bool { return !t.DynamicOnly })
 	}
 	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] })
 }
@@ -568,7 +599,7 @@ func (r *Registry) ActiveCoreSchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return !t.Extended })
+		return r.schemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly })
 	}
 	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended })
 }
@@ -578,7 +609,7 @@ func (r *Registry) ActiveReadOnlySchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly })
+		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly && !t.DynamicOnly })
 	}
 	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && t.ReadOnly })
 }
@@ -588,7 +619,7 @@ func (r *Registry) ActiveCoreReadOnlySchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return !t.Extended && t.ReadOnly })
+		return r.schemasLocked(func(t Tool) bool { return !t.Extended && t.ReadOnly && !t.DynamicOnly })
 	}
 	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended && t.ReadOnly })
 }

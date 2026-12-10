@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -155,5 +156,78 @@ func TestATurnReportsItsSpendAndOutcomeIntoTheTranscript(t *testing.T) {
 		if text := sink.events[i+1].Text; !strings.Contains(text, fragment) {
 			t.Errorf("report %d = %q, want it to mention %q", i, text, fragment)
 		}
+	}
+}
+
+// TestPrepareTurnPreservesActivatedToolsAndSyncsMode verifies that:
+//  1. Turn 1 starts in dynamic mode without extended tools (git, dev_inspect).
+//  2. Tools activated in turn 1 remain present in s.pipeline.ActiveSchemas() on turn 2.
+//  3. Switching harness.dynamic_tools=false between turns sets IsDynamic()==false and
+//     removes discovery-only tools from offered schemas.
+func TestPrepareTurnPreservesActivatedToolsAndSyncsMode(t *testing.T) {
+	h := tuiTurnHost(t, truncatedThenDone(), nil)
+	s := h.sessions["S1"]
+	at := attached{provider: s.provider, registry: s.registry, model: s.model}
+
+	activeSet := func() map[string]bool {
+		out := map[string]bool{}
+		for _, sc := range s.pipeline.ActiveSchemas() {
+			out[sc.Name] = true
+		}
+		return out
+	}
+
+	// Turn 1: dynamic mode enabled by default, git tools excluded from bootstrap.
+	if _, _, _, err := h.prepareTurn(context.Background(), s, "S1", at); err != nil {
+		t.Fatalf("turn 1 prepareTurn: %v", err)
+	}
+	if !s.pipeline.IsDynamic() {
+		t.Fatal("turn 1: expected s.pipeline.IsDynamic() == true")
+	}
+	if activeSet()["devcouncil_git_status"] {
+		t.Fatal("turn 1: devcouncil_git_status should not be active before activation")
+	}
+	if !activeSet()["devcouncil_search_tools"] || !activeSet()[tools.ActivateToolName] {
+		t.Fatal("turn 1: discovery tools must be offered in dynamic mode")
+	}
+
+	// Activate git group during turn 1.
+	res := s.pipeline.Run(context.Background(), tools.Call{
+		ID: "act-1", Name: tools.ActivateToolName, Arguments: []byte(`{"tools":["git"]}`),
+	})
+	if res.IsError {
+		t.Fatalf("activating git group failed: %s", res.Text)
+	}
+	if !activeSet()["devcouncil_git_status"] {
+		t.Fatal("turn 1: devcouncil_git_status not active after activation")
+	}
+
+	// Turn 2: prepareTurn must keep previously activated tools intact.
+	if _, _, _, err := h.prepareTurn(context.Background(), s, "S1", at); err != nil {
+		t.Fatalf("turn 2 prepareTurn: %v", err)
+	}
+	if !s.pipeline.IsDynamic() {
+		t.Fatal("turn 2: expected s.pipeline.IsDynamic() == true")
+	}
+	if !activeSet()["devcouncil_git_status"] {
+		t.Fatal("turn 2: devcouncil_git_status activated in turn 1 was lost by prepareTurn")
+	}
+
+	// Turn 3: switch harness.dynamic_tools=false between turns.
+	if err := h.reg.Set(flags.Human, dynamicToolsKey, "false"); err != nil {
+		t.Fatalf("set %s=false: %v", dynamicToolsKey, err)
+	}
+	if _, _, _, err := h.prepareTurn(context.Background(), s, "S1", at); err != nil {
+		t.Fatalf("turn 3 prepareTurn: %v", err)
+	}
+	if s.pipeline.IsDynamic() {
+		t.Fatal("turn 3: expected s.pipeline.IsDynamic() == false after switching harness.dynamic_tools=false")
+	}
+	turn3 := activeSet()
+	if turn3["devcouncil_search_tools"] || turn3[tools.ActivateToolName] {
+		t.Fatal("turn 3: discovery tools should be omitted from offered schemas when dynamic mode is off")
+	}
+	if !turn3["devcouncil_git_status"] || !turn3["devcouncil_dev_inspect"] {
+		t.Fatal("turn 3: expected all non-discovery tools to be offered when dynamic mode is off")
 	}
 }

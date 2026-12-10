@@ -711,11 +711,11 @@ func toolContractSection(dynamic, codeMap bool) string {
 // present, which is how "which task next?" gets answered by list_dir.
 func toolDiscoverySection() string {
 	return "Loading more tools:\n" +
-		"  - The listed tools are a working set. Task lifecycle, code-graph navigation,\n" +
+		"  - The listed tools are a working set. Git, task lifecycle, code-graph navigation,\n" +
 		"    sub-agents, artifacts and MCP tools exist but are not loaded yet.\n" +
 		"  - devcouncil_search_tools finds them by keyword or group and costs no context.\n" +
-		"  - devcouncil_activate_tools loads them by name or by group — task, nav, subagent,\n" +
-		"    artifact, mcp — and they are callable from the next step onward.\n" +
+		"  - devcouncil_activate_tools loads them by name or by group — git, task, nav,\n" +
+		"    subagent, artifact, mcp — and they are callable from the next step onward.\n" +
 		"  - When no listed tool does what the step needs, search and activate. Do not\n" +
 		"    substitute the closest listed tool, and do not report the work impossible."
 }

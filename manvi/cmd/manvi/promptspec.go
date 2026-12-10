@@ -73,11 +73,11 @@ func harnessFlagDefs() []flags.Def {
 			"same for the local provider alone; either one turns it on. Operator scope: never read from the " +
 			"repository's config.yaml.",
 	}, {
-		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
+		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "true", Mutable: flags.HumanOnly,
 		Description: "Start every provider from the core tool set and let the model load the rest on demand with " +
 			"devcouncil_search_tools and devcouncil_activate_tools, instead of sending every schema each request. " +
-			"llm.local.dynamic_tools does the same for the local provider alone (and defaults on there); either " +
-			"one turns it on. Operator scope: never read from the repository's config.yaml.",
+			"Defaults on for every provider; llm.local.dynamic_tools overrides it for the local provider alone. " +
+			"Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
@@ -385,7 +385,7 @@ func reservedPromptNames(reg *flags.Registry, opts PromptOptions) []string {
 	full.SpecSources = nil
 	full.TaskToolsOffered, full.DynamicTools = true, true
 	full.CodeMapAvailable, full.DocLookupAvailable = true, true
-	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupNav, tools.GroupSubagent,
+	full.ActiveGroups = []string{tools.GroupCore, tools.GroupGit, tools.GroupTask, tools.GroupNav, tools.GroupSubagent,
 		tools.GroupMCP, tools.GroupArtifact, tools.GroupQuestion, tools.GroupWeb}
 	full.Areas = []repomap.AreaSummary{{Name: "area", Files: 1}}
 	full.Skills = prompt.Static(skillsSourceName, skillsSectionOrder, false, "x")

@@ -217,3 +217,103 @@ func TestDynamicToolActivationAndSearch(t *testing.T) {
 		t.Fatalf("expected 4 active schemas after deactivating nav, got %d", len(r.ActiveSchemas()))
 	}
 }
+
+func TestSyncDynamicModeAndBootstrapPredicates(t *testing.T) {
+	b := bus.New()
+	r := NewRegistry(b)
+
+	mustReg := func(tl Tool) {
+		t.Helper()
+		tl.Handler = func(context.Context, Call) Result { return Result{Text: tl.Schema.Name + " ok"} }
+		if err := r.Register(tl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "read_file"}, Group: GroupCore, ReadOnly: true})
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "write_file"}, Group: GroupCore})
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "dev_inspect"}, Group: GroupCore, ReadOnly: true, Extended: true})
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "git_status"}, Group: GroupGit, ReadOnly: true, Extended: true})
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "search_tools"}, Group: GroupCore, ReadOnly: true, DynamicOnly: true})
+	mustReg(Tool{Schema: llm.ToolSchema{Name: ActivateToolName}, Group: GroupCore, ReadOnly: true, DynamicOnly: true})
+
+	has := func(schemas []llm.ToolSchema, name string) bool {
+		for _, s := range schemas {
+			if s.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Dynamic mode off: DynamicOnly tools are omitted from Active*Schemas.
+	if r.IsDynamic() {
+		t.Fatal("expected dynamic mode off initially")
+	}
+	for _, set := range [][]llm.ToolSchema{
+		r.ActiveSchemas(),
+		r.ActiveCoreSchemas(),
+		r.ActiveReadOnlySchemas(),
+		r.ActiveCoreReadOnlySchemas(),
+	} {
+		if has(set, "search_tools") || has(set, ActivateToolName) {
+			t.Fatalf("DynamicOnly tools leaked into offered schemas while dynamic mode is off: %v", set)
+		}
+	}
+	if !has(r.ActiveSchemas(), "git_status") || !has(r.ActiveSchemas(), "dev_inspect") {
+		t.Fatal("expected extended tools to be offered when dynamic mode is off")
+	}
+
+	// SyncDynamicMode(true): activates only !Extended tools (no GroupCore Extended leak).
+	r.SyncDynamicMode(true)
+	if !r.IsDynamic() {
+		t.Fatal("expected dynamic mode on after SyncDynamicMode(true)")
+	}
+	active := r.ActiveSchemas()
+	if !has(active, "read_file") || !has(active, "write_file") || !has(active, "search_tools") || !has(active, ActivateToolName) {
+		t.Fatalf("bootstrap missing core/discovery tools: %v", active)
+	}
+	if has(active, "dev_inspect") {
+		t.Fatal("Extended tool in GroupCore leaked into bootstrap set")
+	}
+	if has(active, "git_status") {
+		t.Fatal("Extended GroupGit tool leaked into bootstrap set")
+	}
+
+	// Registering an Extended GroupCore tool while dynamic mode is on must not activate it.
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "late_core_ext"}, Group: GroupCore, Extended: true})
+	if has(r.ActiveSchemas(), "late_core_ext") {
+		t.Fatal("late-registered Extended GroupCore tool leaked into active set")
+	}
+
+	// Activate git_status and verify SyncDynamicMode(true) is idempotent and preserves it.
+	if _, err := r.Activate(GroupGit); err != nil {
+		t.Fatalf("Activate(GroupGit): %v", err)
+	}
+	if !has(r.ActiveSchemas(), "git_status") {
+		t.Fatal("git_status not active after Activate(GroupGit)")
+	}
+	r.SyncDynamicMode(true)
+	if !has(r.ActiveSchemas(), "git_status") {
+		t.Fatal("SyncDynamicMode(true) wiped previously activated git_status")
+	}
+
+	// SyncDynamicMode(false): disables dynamic mode cleanly and hides DynamicOnly tools.
+	r.SyncDynamicMode(false)
+	if r.IsDynamic() {
+		t.Fatal("expected dynamic mode off after SyncDynamicMode(false)")
+	}
+	off := r.ActiveSchemas()
+	if has(off, "search_tools") || has(off, ActivateToolName) {
+		t.Fatalf("DynamicOnly tools still offered after SyncDynamicMode(false): %v", off)
+	}
+	if !has(off, "dev_inspect") || !has(off, "git_status") {
+		t.Fatalf("expected all non-discovery tools offered after SyncDynamicMode(false): %v", off)
+	}
+
+	// Re-enabling dynamic mode starts fresh with the bootstrap set.
+	r.SyncDynamicMode(true)
+	if has(r.ActiveSchemas(), "git_status") {
+		t.Fatal("re-enabling dynamic mode should start with a fresh bootstrap set")
+	}
+}

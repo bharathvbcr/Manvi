@@ -751,27 +751,15 @@ func (l *Loop) schemas() []llm.ToolSchema {
 	if l.tools == nil {
 		return nil
 	}
-	if l.tools.IsDynamic() {
-		switch {
-		case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
-			return l.tools.ActiveCoreReadOnlySchemas()
-		case l.cfg.ReadOnly:
-			return l.tools.ActiveReadOnlySchemas()
-		case l.cfg.CoreToolsOnly:
-			return l.tools.ActiveCoreSchemas()
-		default:
-			return l.tools.ActiveSchemas()
-		}
-	}
 	switch {
 	case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
-		return l.tools.CoreReadOnlySchemas()
+		return l.tools.ActiveCoreReadOnlySchemas()
 	case l.cfg.ReadOnly:
-		return l.tools.ReadOnlySchemas()
+		return l.tools.ActiveReadOnlySchemas()
 	case l.cfg.CoreToolsOnly:
-		return l.tools.CoreSchemas()
+		return l.tools.ActiveCoreSchemas()
 	default:
-		return l.tools.Schemas()
+		return l.tools.ActiveSchemas()
 	}
 }
 

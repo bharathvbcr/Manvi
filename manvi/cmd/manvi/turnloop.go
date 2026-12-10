@@ -283,17 +283,20 @@ func assertInvariant(reg *flags.Registry) bool {
 	return err == nil && on
 }
 
-// dynamicToolsEnabled reports whether tools load on demand. The operator's
-// harness.dynamic_tools asks for it on any provider; llm.local.dynamic_tools
-// (default on) asks for it on the local provider alone.
+// dynamicToolsEnabled reports whether tools load on demand. harness.dynamic_tools
+// controls all providers (default on); an explicit llm.local.dynamic_tools
+// setting overrides it for the local provider alone.
 func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
-	if harnessBool(reg, dynamicToolsKey) {
-		return true
+	if provider == local.Name {
+		if on, origin, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil && origin != flags.OriginDefault {
+			return on
+		}
+		if on, _, err := reg.Bool(dynamicToolsKey); err == nil {
+			return on
+		}
+		return harnessBool(reg, flags.LLMLocalDynamicTools)
 	}
-	if provider != local.Name {
-		return false
-	}
-	return harnessBool(reg, flags.LLMLocalDynamicTools)
+	return harnessBool(reg, dynamicToolsKey)
 }
 
 func guidanceRouterEnabled(reg *flags.Registry, provider string) bool {
