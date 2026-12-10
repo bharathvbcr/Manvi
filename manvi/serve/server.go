@@ -66,6 +66,12 @@ type Server struct {
 	graphCache subsystemCache
 	router     *Router
 	configErr  error
+
+	// bundleMu guards the stateless in-memory org policy bundle applied via
+	// policy.bundle.verify_and_apply for this serve session. Anti-rollback
+	// persistence remains owned by the host (policy-bundle-state.json).
+	bundleMu     sync.RWMutex
+	activeBundle *appliedPolicyBundle
 }
 
 // Options configures a Server.
@@ -119,14 +125,15 @@ func New(w io.Writer, opts Options) *Server {
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
-		OpHello:              func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) },
-		OpPolicyCheckFile:    func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) },
-		OpPolicyCheckCommand: func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) },
-		OpCapabilityProbe:    s.probe,
-		OpLocalScan:          s.localScan,
-		OpChatPrepare:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
-		OpChatSettle:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) },
-		OpChatForget:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) },
+		OpHello:                      func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) },
+		OpPolicyCheckFile:            func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) },
+		OpPolicyCheckCommand:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) },
+		OpPolicyBundleVerifyAndApply: func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.verifyAndApplyBundle(raw) },
+		OpCapabilityProbe:            s.probe,
+		OpLocalScan:                  s.localScan,
+		OpChatPrepare:                func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
+		OpChatSettle:                 func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) },
+		OpChatForget:                 func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) },
 	}
 	for _, name := range ops {
 		if err := router.Register(name, builtins[name]); err != nil {
@@ -155,6 +162,7 @@ var ops = []string{
 	OpHello,
 	OpPolicyCheckFile,
 	OpPolicyCheckCommand,
+	OpPolicyBundleVerifyAndApply,
 	OpCapabilityProbe,
 	OpLocalScan,
 	OpChatPrepare,

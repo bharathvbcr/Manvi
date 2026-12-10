@@ -1,6 +1,10 @@
 package serve
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
@@ -288,7 +293,8 @@ func (s *Server) evaluateHostWrite(
 	internal bool,
 	scope *HostScope,
 ) policy.Decision {
-	task := scope.task(op)
+	effectiveScope := s.mergeActiveBundleFileScope(root, scope)
+	task := effectiveScope.task(op)
 	fileGate := policy.FileGate{
 		Root:           root,
 		Subsystems:     s.subsystemsFor(root),
@@ -303,9 +309,10 @@ func (s *Server) evaluateHostWrite(
 	}
 	d := fileGate.EvaluateFileChange(path, task, op, internal)
 	if task != nil {
-		// The host declared a task model, so the demotion's own justification —
-		// "no task model in the embedding host" — is no longer true, and
-		// applying it anyway is the failure this guard exists to prevent.
+		// The host declared a task model (or an org policy bundle is active),
+		// so the demotion's own justification — "no task model in the embedding
+		// host" — is no longer true, and applying it anyway is the failure this
+		// guard exists to prevent.
 		//
 		// Before this, a GitPulse write outside planned_files came back
 		// action=allow carrying rule=scope.unplanned and that false reason. The
@@ -429,6 +436,22 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	// which no absolute path is treated as this tree's own dev CLI.
 	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
 
+	// If an org policy bundle with allowed_commands is active for this session,
+	// enforce it fail-closed before any host allowlist or posture demotion so a
+	// caller cannot widen org policy by omitting enforce_allowlist or passing
+	// extra allowed_commands.
+	if bundle := s.getActiveBundle(); bundle != nil && len(bundle.Spec.AllowedCommands) > 0 {
+		bundleTask := &dc.Task{
+			ID:              "bundle:" + strings.TrimSpace(bundle.Spec.ID),
+			Title:           "org policy bundle " + bundle.Spec.Name,
+			AllowedCommands: bundle.Spec.AllowedCommands,
+		}
+		bd := cmdGate.EvaluateCommand(p.Command, bundleTask)
+		if bd.Blocked() {
+			return bd, nil
+		}
+	}
+
 	// The host's declared scope, carried as the task the ladder expects. With
 	// no task at all the ladder stops at RuleCommandNoLease and never reaches
 	// an allowlist rung, so a host could neither widen nor narrow what it
@@ -531,4 +554,269 @@ func parseOperation(raw string) (dc.Operation, error) {
 	default:
 		return "", fmt.Errorf("unknown file operation %q (want create, modify, delete, or write)", raw)
 	}
+}
+
+const (
+	maxPolicyBundleBytes        = 128 * 1024
+	maxPolicyBundleItemsPerList = 128
+	maxPolicyBundleItemLen      = 512
+	policyBundleSigningPrefix   = "gitpulse-policy-bundle/v1\x00"
+)
+
+// PolicyBundleSpec is the execution-policy rule set carried inside a signed
+// org policy bundle (matching Waylode's PolicyBundleSpec).
+type PolicyBundleSpec struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Version          string   `json:"version"`
+	AllowedCommands  []string `json:"allowed_commands,omitempty"`
+	ForbiddenChanges []string `json:"forbidden_changes,omitempty"`
+	SampleCommands   []string `json:"sample_commands,omitempty"`
+	SamplePaths      []string `json:"sample_paths,omitempty"`
+}
+
+// CompositePolicyBundlePayload is the unified Primary/Labs envelope payload
+// carrying execution_policy alongside optional relay_policy.
+type CompositePolicyBundlePayload struct {
+	ExecutionPolicy *PolicyBundleSpec `json:"execution_policy"`
+	RelayPolicy     json.RawMessage   `json:"relay_policy,omitempty"`
+}
+
+// PolicyBundleVerifyAndApplyParams is the wire request for
+// `policy.bundle.verify_and_apply`.
+//
+// Manvi remains stateless across restarts: the Tauri host retains anti-rollback
+// persistence in `policy-bundle-state.json` and supplies its pinned Ed25519
+// verifying key and signed bundle on startup or bundle refresh.
+type PolicyBundleVerifyAndApplyParams struct {
+	SpaceID            string `json:"space_id"`
+	Version            int64  `json:"version"`
+	SignerDeviceID     string `json:"signer_device_id,omitempty"`
+	PinnedPublicKeyB64 string `json:"pinned_public_key_b64"`
+	SignatureB64       string `json:"signature_b64"`
+	SHA256             string `json:"sha256,omitempty"`
+	// BundleJSON is the JSON manifest (either PolicyBundleSpec or
+	// CompositePolicyBundlePayload) whose execution_policy rules will be
+	// enforced in memory for this session.
+	BundleJSON string `json:"bundle_json"`
+	// SignedPayload is optional. When the host decrypted an E2EE envelope whose
+	// outer ciphertext JSON was signed by the org key, the host passes that
+	// outer wire JSON here so Manvi verifies SHA-256 and Ed25519 over the exact
+	// signed bytes. When empty, BundleJSON itself is the signed payload.
+	SignedPayload string `json:"signed_payload,omitempty"`
+}
+
+// PolicyBundleApplyResult confirms an org policy bundle was verified and
+// activated in memory for this serve session.
+type PolicyBundleApplyResult struct {
+	Applied               bool   `json:"applied"`
+	SpaceID               string `json:"space_id"`
+	Version               int64  `json:"version"`
+	BundleID              string `json:"bundle_id"`
+	BundleName            string `json:"bundle_name"`
+	BundleVersion         string `json:"bundle_version"`
+	SignerDeviceID        string `json:"signer_device_id,omitempty"`
+	SHA256                string `json:"sha256"`
+	AllowedCommandsCount  int    `json:"allowed_commands_count"`
+	ForbiddenChangesCount int    `json:"forbidden_changes_count"`
+}
+
+type appliedPolicyBundle struct {
+	SpaceID        string
+	Version        int64
+	SignerDeviceID string
+	SHA256         string
+	Spec           PolicyBundleSpec
+}
+
+func (s *Server) getActiveBundle() *appliedPolicyBundle {
+	s.bundleMu.RLock()
+	b := s.activeBundle
+	s.bundleMu.RUnlock()
+	return b
+}
+
+func (s *Server) mergeActiveBundleFileScope(root string, scope *HostScope) *HostScope {
+	bundle := s.getActiveBundle()
+	if bundle == nil || len(bundle.Spec.ForbiddenChanges) == 0 {
+		return scope
+	}
+	if scope != nil {
+		merged := *scope
+		merged.ForbiddenChanges = append([]string(nil), scope.ForbiddenChanges...)
+		for _, pattern := range bundle.Spec.ForbiddenChanges {
+			exists := false
+			for _, cur := range merged.ForbiddenChanges {
+				if cur == pattern {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				merged.ForbiddenChanges = append(merged.ForbiddenChanges, pattern)
+			}
+		}
+		return &merged
+	}
+	// Synthesize a bundle scope with PlannedFiles: ["**"] so FileGate enforces
+	// all hard rules plus the bundle's ForbiddenChanges without falsely blocking
+	// unrelated repository files as scope.unplanned.
+	return &HostScope{
+		TaskID:           "bundle:" + strings.TrimSpace(bundle.Spec.ID),
+		PlannedFiles:     []string{"**"},
+		ForbiddenChanges: append([]string(nil), bundle.Spec.ForbiddenChanges...),
+		Worktree:         root,
+	}
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePolicyBundleSpec(spec *PolicyBundleSpec) error {
+	if spec == nil {
+		return errors.New("policy bundle spec is missing")
+	}
+	for _, check := range []struct {
+		field  string
+		val    string
+		maxLen int
+	}{
+		{"id", spec.ID, 80},
+		{"name", spec.Name, 120},
+		{"version", spec.Version, 40},
+	} {
+		trimmed := strings.TrimSpace(check.val)
+		if trimmed == "" || len(trimmed) > check.maxLen || hasControlChar(trimmed) {
+			return fmt.Errorf("policy bundle %s is invalid", check.field)
+		}
+	}
+	for _, list := range []struct {
+		field string
+		items []string
+	}{
+		{"allowed_commands", spec.AllowedCommands},
+		{"forbidden_changes", spec.ForbiddenChanges},
+		{"sample_commands", spec.SampleCommands},
+		{"sample_paths", spec.SamplePaths},
+	} {
+		if len(list.items) > maxPolicyBundleItemsPerList {
+			return fmt.Errorf("policy bundle %s exceeds maximum length (%d)", list.field, maxPolicyBundleItemsPerList)
+		}
+		for _, item := range list.items {
+			if len(item) > maxPolicyBundleItemLen || hasControlChar(item) {
+				return fmt.Errorf("policy bundle %s contains an invalid entry", list.field)
+			}
+		}
+	}
+	return nil
+}
+
+func parsePolicyBundleSpecJSON(raw string) (PolicyBundleSpec, error) {
+	var composite CompositePolicyBundlePayload
+	if err := json.Unmarshal([]byte(raw), &composite); err == nil && composite.ExecutionPolicy != nil {
+		if err := validatePolicyBundleSpec(composite.ExecutionPolicy); err != nil {
+			return PolicyBundleSpec{}, err
+		}
+		return *composite.ExecutionPolicy, nil
+	}
+	var spec PolicyBundleSpec
+	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+		return PolicyBundleSpec{}, fmt.Errorf("malformed policy bundle JSON: %w", err)
+	}
+	if err := validatePolicyBundleSpec(&spec); err != nil {
+		return PolicyBundleSpec{}, err
+	}
+	return spec, nil
+}
+
+// verifyAndApplyBundle verifies an org-signed policy bundle against the
+// host-supplied pinned Ed25519 key and activates its rules in memory for this
+// session. Any validation or cryptographic failure fails closed without
+// mutating any previously applied bundle.
+func (s *Server) verifyAndApplyBundle(raw json.RawMessage) (any, *Error) {
+	var p PolicyBundleVerifyAndApplyParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, badRequest("policy.bundle.verify_and_apply params: %v", err)
+	}
+	spaceID := strings.TrimSpace(p.SpaceID)
+	if spaceID == "" || hasControlChar(spaceID) {
+		return nil, badRequest("policy.bundle.verify_and_apply requires a valid space_id")
+	}
+	if p.Version <= 0 {
+		return nil, badRequest("policy.bundle.verify_and_apply requires a positive version")
+	}
+	if p.BundleJSON == "" || len(p.BundleJSON) > maxPolicyBundleBytes {
+		return nil, badRequest("policy.bundle.verify_and_apply bundle_json is empty or exceeds %d bytes", maxPolicyBundleBytes)
+	}
+	if len(p.SignedPayload) > maxPolicyBundleBytes {
+		return nil, badRequest("policy.bundle.verify_and_apply signed_payload exceeds %d bytes", maxPolicyBundleBytes)
+	}
+
+	pubBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.PinnedPublicKeyB64))
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		return nil, badRequest("policy.bundle.verify_and_apply pinned_public_key_b64 must decode to a 32-byte Ed25519 public key")
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.SignatureB64))
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return nil, &Error{
+			Code:    ErrSignatureInvalid,
+			Message: "policy bundle signature_b64 must decode to a 64-byte Ed25519 signature",
+		}
+	}
+
+	payload := p.SignedPayload
+	if payload == "" {
+		payload = p.BundleJSON
+	}
+	sum := sha256.Sum256([]byte(payload))
+	computedSHA := hex.EncodeToString(sum[:])
+	if wantSHA := strings.TrimSpace(p.SHA256); wantSHA != "" && !strings.EqualFold(wantSHA, computedSHA) {
+		return nil, &Error{
+			Code:    ErrSignatureInvalid,
+			Message: "policy bundle SHA-256 digest does not match signed payload",
+		}
+	}
+
+	signingMsg := fmt.Sprintf("%s%s\x00%d\x00%s", policyBundleSigningPrefix, spaceID, p.Version, computedSHA)
+	if !ed25519.Verify(ed25519.PublicKey(pubBytes), []byte(signingMsg), sigBytes) {
+		return nil, &Error{
+			Code:    ErrSignatureInvalid,
+			Message: "policy bundle Ed25519 signature verification failed",
+		}
+	}
+
+	spec, err := parsePolicyBundleSpecJSON(p.BundleJSON)
+	if err != nil {
+		return nil, badRequest("policy.bundle.verify_and_apply: %v", err)
+	}
+
+	applied := &appliedPolicyBundle{
+		SpaceID:        spaceID,
+		Version:        p.Version,
+		SignerDeviceID: strings.TrimSpace(p.SignerDeviceID),
+		SHA256:         computedSHA,
+		Spec:           spec,
+	}
+	s.bundleMu.Lock()
+	s.activeBundle = applied
+	s.bundleMu.Unlock()
+
+	return PolicyBundleApplyResult{
+		Applied:               true,
+		SpaceID:               applied.SpaceID,
+		Version:               applied.Version,
+		BundleID:              spec.ID,
+		BundleName:            spec.Name,
+		BundleVersion:         spec.Version,
+		SignerDeviceID:        applied.SignerDeviceID,
+		SHA256:                computedSHA,
+		AllowedCommandsCount:  len(spec.AllowedCommands),
+		ForbiddenChangesCount: len(spec.ForbiddenChanges),
+	}, nil
 }

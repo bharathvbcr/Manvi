@@ -144,6 +144,10 @@ const (
 	// controlling client and this connection is not it. Retryable: the slot frees
 	// when that client disconnects, and serve.takeover replaces it on purpose.
 	ErrControllerBusy = "E_CONTROLLER_BUSY"
+	// ErrSignatureInvalid means cryptographic verification (such as an org
+	// policy bundle Ed25519 signature or SHA-256 digest) failed. Never retryable
+	// with the same bytes; enforcement fails closed.
+	ErrSignatureInvalid = "E_SIGNATURE_INVALID"
 )
 
 // Operations.
@@ -157,6 +161,10 @@ const (
 	OpPolicyCheckFile = "policy.check.file"
 	// OpPolicyCheckCommand evaluates one shell command against the command gate.
 	OpPolicyCheckCommand = "policy.check.command"
+	// OpPolicyBundleVerifyAndApply verifies an org-signed policy bundle against
+	// a host-supplied pinned Ed25519 verifying key and applies its rules in
+	// memory for this serve session (GAP-LABS-BUNDLE-01).
+	OpPolicyBundleVerifyAndApply = "policy.bundle.verify_and_apply"
 	// OpCapabilityProbe reports a model's discovered dimensions and their
 	// provenance.
 	OpCapabilityProbe = "capability.probe"
