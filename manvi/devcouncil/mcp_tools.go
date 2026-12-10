@@ -365,6 +365,9 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	if strings.TrimSpace(args.ToolName) == "" {
 		return tools.Errorf("tool_name is required")
 	}
+	if args.Arguments == nil {
+		return tools.Errorf("arguments is required")
+	}
 	if err := checkMCPName("server_name", args.ServerName); err != nil {
 		return tools.Errorf("%v", err)
 	}

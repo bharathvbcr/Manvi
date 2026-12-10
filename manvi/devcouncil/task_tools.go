@@ -67,6 +67,9 @@ func (r *Registry) getTask(ctx context.Context, call tools.Call) tools.Result {
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return tools.Errorf("task_id is required")
+	}
 	task, err := r.deps.Store.Task(ctx, args.TaskID)
 	if err != nil {
 		return unavailable("task", err)
@@ -123,6 +126,9 @@ func (r *Registry) checkout(ctx context.Context, call tools.Call) tools.Result {
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return tools.Errorf("task_id is required")
 	}
 	sess := r.sessionFor(ctx)
 	// The identity this agent is known by to the policy ledger comes from the

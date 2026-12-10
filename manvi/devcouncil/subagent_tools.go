@@ -326,6 +326,15 @@ func (r *Registry) invokeSubagents(ctx context.Context, call tools.Call) tools.R
 	}
 	workspaceModes := make([]string, len(args.Subagents))
 	for i, s := range args.Subagents {
+		// Empty type_name is deliberately left to resolveRole (which fails
+		// closed to a read-only child and records it in unknown_types, pinned
+		// by TestInvokeWithAnEmptyRoleNameIsReadOnly).
+		if strings.TrimSpace(s.Role) == "" {
+			return tools.Errorf("subagents[%d] requires role", i)
+		}
+		if strings.TrimSpace(s.Prompt) == "" {
+			return tools.Errorf("subagents[%d] (%s) requires prompt", i, s.Role)
+		}
 		mode, err := validateWorkspaceMode(r.deps.Workspaces, s.Workspace)
 		if err != nil {
 			return tools.Errorf("subagents[%d] (%s) asks for workspace %q: %v",
@@ -837,11 +846,16 @@ const unimplementedWorkspace = "this harness has no workspace isolation — " +
 // ignored exactly as before. A retired permission has to say it is retired
 // once, out loud, or its removal is indistinguishable from the bug.
 func refuseRetiredRoleKeys(call tools.Call) *tools.Result {
+	if len(bytes.TrimSpace(call.Arguments)) == 0 {
+		return nil
+	}
 	var retired struct {
 		Workspace           string `json:"workspace"`
 		EnableSubagentTools *bool  `json:"enable_subagent_tools"`
 	}
-	if err := decode(call, &retired); err != nil {
+	// Permissive unmarshal on purpose: call.Arguments also holds valid
+	// authoredRole fields, which authored.decode validates strictly right after.
+	if err := json.Unmarshal(call.Arguments, &retired); err != nil {
 		// Unreadable arguments are the caller's own decode error to report.
 		return nil
 	}
