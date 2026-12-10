@@ -53,12 +53,19 @@
       "work.enhancements.wake",
       "work.enhancements.worker",
       "work.events.list",
+      "work.github_sync.accept",
+      "work.github_sync.dismiss",
+      "work.github_sync.get",
+      "work.github_sync.link",
+      "work.github_sync.list",
+      "work.github_sync.observe",
       "work.items.brief.get",
       "work.items.delete",
       "work.items.get",
       "work.items.history",
       "work.items.list",
       "work.items.put",
+      "work.items.readiness",
       "work.items.restore",
       "work.notifications.ack",
       "work.notifications.activate",
@@ -69,10 +76,30 @@
       "work.notifications.pending.list",
       "work.notifications.settings.get",
       "work.notifications.settings.put",
+      "work.outbox.cancel",
+      "work.outbox.claim",
+      "work.outbox.complete",
+      "work.outbox.enqueue",
+      "work.outbox.fail",
+      "work.outbox.get",
+      "work.outbox.list",
+      "work.outbox.mark_unknown",
+      "work.outbox.preflight",
+      "work.outbox.preview",
+      "work.outbox.sweep_restart",
+      "work.queue.acquire",
+      "work.queue.cancel",
+      "work.queue.enqueue",
+      "work.queue.get",
+      "work.queue.list",
+      "work.queue.member.update",
+      "work.queue.sweep",
+      "work.queue.verify",
       "work.repositories.get",
       "work.repositories.list",
       "work.repositories.put",
       "work.repositories.relink",
+      "work.runs.bind_thread",
       "work.runs.cancel",
       "work.runs.claim",
       "work.runs.finish",
@@ -86,6 +113,7 @@
       "work.runs.managed.wake",
       "work.runs.prepare",
       "work.runs.protocol",
+      "work.runs.reconcile",
       "work.runs.started",
       "work.scan.cancel",
       "work.scan.gaps",
@@ -152,12 +180,19 @@
     "work.enhancements.wake": "reject",
     "work.enhancements.worker": "reject",
     "work.events.list": "reject",
+    "work.github_sync.accept": "reject",
+    "work.github_sync.dismiss": "reject",
+    "work.github_sync.get": "reject",
+    "work.github_sync.link": "reject",
+    "work.github_sync.list": "reject",
+    "work.github_sync.observe": "reject",
     "work.items.brief.get": "reject",
     "work.items.delete": "reject",
     "work.items.get": "reject",
     "work.items.history": "reject",
     "work.items.list": "reject",
     "work.items.put": "reject",
+    "work.items.readiness": "reject",
     "work.items.restore": "reject",
     "work.notifications.ack": "reject",
     "work.notifications.activate": "reject",
@@ -168,10 +203,30 @@
     "work.notifications.pending.list": "reject",
     "work.notifications.settings.get": "reject",
     "work.notifications.settings.put": "reject",
+    "work.outbox.cancel": "reject",
+    "work.outbox.claim": "reject",
+    "work.outbox.complete": "reject",
+    "work.outbox.enqueue": "reject",
+    "work.outbox.fail": "reject",
+    "work.outbox.get": "reject",
+    "work.outbox.list": "reject",
+    "work.outbox.mark_unknown": "reject",
+    "work.outbox.preflight": "reject",
+    "work.outbox.preview": "reject",
+    "work.outbox.sweep_restart": "reject",
+    "work.queue.acquire": "reject",
+    "work.queue.cancel": "reject",
+    "work.queue.enqueue": "reject",
+    "work.queue.get": "reject",
+    "work.queue.list": "reject",
+    "work.queue.member.update": "reject",
+    "work.queue.sweep": "reject",
+    "work.queue.verify": "reject",
     "work.repositories.get": "reject",
     "work.repositories.list": "reject",
     "work.repositories.put": "reject",
     "work.repositories.relink": "reject",
+    "work.runs.bind_thread": "reject",
     "work.runs.cancel": "reject",
     "work.runs.claim": "reject",
     "work.runs.finish": "reject",
@@ -185,6 +240,7 @@
     "work.runs.managed.wake": "ignore",
     "work.runs.prepare": "reject",
     "work.runs.protocol": "reject",
+    "work.runs.reconcile": "reject",
     "work.runs.started": "reject",
     "work.scan.cancel": "reject",
     "work.scan.gaps": "reject",
@@ -365,6 +421,24 @@
     "work.events.list": {
       "passthrough": "dc-store"
     },
+    "work.github_sync.accept": {
+      "passthrough": "dc-store"
+    },
+    "work.github_sync.dismiss": {
+      "passthrough": "dc-store"
+    },
+    "work.github_sync.get": {
+      "passthrough": "dc-store"
+    },
+    "work.github_sync.link": {
+      "passthrough": "dc-store"
+    },
+    "work.github_sync.list": {
+      "passthrough": "dc-store"
+    },
+    "work.github_sync.observe": {
+      "passthrough": "dc-store"
+    },
     "work.items.brief.get": {
       "passthrough": "dc-store"
     },
@@ -381,6 +455,9 @@
       "passthrough": "dc-store"
     },
     "work.items.put": {
+      "passthrough": "dc-store"
+    },
+    "work.items.readiness": {
       "passthrough": "dc-store"
     },
     "work.items.restore": {
@@ -413,6 +490,63 @@
     "work.notifications.settings.put": {
       "passthrough": "dc-store"
     },
+    "work.outbox.cancel": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.claim": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.complete": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.enqueue": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.fail": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.get": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.list": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.mark_unknown": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.preflight": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.preview": {
+      "passthrough": "dc-store"
+    },
+    "work.outbox.sweep_restart": {
+      "passthrough": "dc-store"
+    },
+    "work.queue.acquire": {
+      "passthrough": "dc-store"
+    },
+    "work.queue.cancel": {
+      "passthrough": "dc-store"
+    },
+    "work.queue.enqueue": {
+      "passthrough": "dc-store"
+    },
+    "work.queue.get": {
+      "passthrough": "dc-store"
+    },
+    "work.queue.list": {
+      "passthrough": "dc-store"
+    },
+    "work.queue.member.update": {
+      "passthrough": "dc-store"
+    },
+    "work.queue.sweep": {
+      "passthrough": "dc-store"
+    },
+    "work.queue.verify": {
+      "passthrough": "dc-store"
+    },
     "work.repositories.get": {
       "passthrough": "dc-store"
     },
@@ -423,6 +557,9 @@
       "passthrough": "dc-store"
     },
     "work.repositories.relink": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.bind_thread": {
       "passthrough": "dc-store"
     },
     "work.runs.cancel": {
@@ -468,6 +605,9 @@
       "passthrough": "dc-store"
     },
     "work.runs.protocol": {
+      "passthrough": "dc-store"
+    },
+    "work.runs.reconcile": {
       "passthrough": "dc-store"
     },
     "work.runs.started": {
@@ -736,27 +876,33 @@
         "secret_gate": {
           "type": "object",
           "required": false,
+          "omitempty": true,
           "nullable": true,
           "fields": {
             "engine": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "gate": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "hits_total": {
               "type": "integer",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "reason": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "skipped_total": {
               "type": "integer",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "status": {
               "type": "string",
@@ -2228,78 +2374,6 @@
         }
       }
     },
-    "PolicyDecision": {
-      "type": "object",
-      "required": false,
-      "fields": {
-        "action": {
-          "type": "string",
-          "required": true,
-          "enum": [
-            "allow",
-            "warn",
-            "deny"
-          ]
-        },
-        "degraded": {
-          "type": "array",
-          "required": false,
-          "omitempty": true,
-          "nullable": true,
-          "items": {
-            "type": "string",
-            "required": false
-          }
-        },
-        "demoted": {
-          "type": "string",
-          "required": false,
-          "omitempty": true
-        },
-        "grant_id": {
-          "type": "string",
-          "required": false,
-          "omitempty": true
-        },
-        "granted_by": {
-          "type": "string",
-          "required": false,
-          "omitempty": true
-        },
-        "reason": {
-          "type": "string",
-          "required": true
-        },
-        "rule": {
-          "type": "string",
-          "required": true
-        },
-        "severity": {
-          "type": "string",
-          "required": true,
-          "enum": [
-            "hard",
-            "soft",
-            "warn",
-            "none"
-          ]
-        },
-        "target": {
-          "type": "string",
-          "required": true
-        },
-        "task_id": {
-          "type": "string",
-          "required": false,
-          "omitempty": true
-        },
-        "widened": {
-          "type": "string",
-          "required": false,
-          "omitempty": true
-        }
-      }
-    },
     "PolicyBundleLoadParams": {
       "type": "object",
       "required": false,
@@ -2496,6 +2570,78 @@
         },
         "version": {
           "type": "integer",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "PolicyDecision": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "action": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "allow",
+            "warn",
+            "deny"
+          ]
+        },
+        "degraded": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "demoted": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "grant_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "granted_by": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "reason": {
+          "type": "string",
+          "required": true
+        },
+        "rule": {
+          "type": "string",
+          "required": true
+        },
+        "severity": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "hard",
+            "soft",
+            "warn",
+            "none"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "required": true
+        },
+        "task_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "widened": {
+          "type": "string",
           "required": false,
           "omitempty": true
         }
