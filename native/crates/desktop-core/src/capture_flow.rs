@@ -8,6 +8,7 @@
 //! so it is exercised with a scripted source instead; a backend only supplies
 //! the three primitive reads.
 use crate::{Node, Result, Screenshot, Window, err, state_difference, state_fingerprint};
+use std::future::Future;
 
 /// Pause between the first tree walk and the image. Long enough that an
 /// asynchronous repaint triggered by the walk has landed before the pixels are
@@ -37,6 +38,19 @@ pub trait CaptureSource {
     fn pause_ms(&mut self, ms: u64);
 }
 
+/// Asynchronous equivalent of [`CaptureSource`] for backends whose
+/// accessibility or settle waits run on an async runtime.
+pub trait AsyncCaptureSource {
+    /// One window enumeration; metadata only, no image.
+    fn window(&mut self) -> impl Future<Output = Result<Window>>;
+    /// One accessibility walk of `window`.
+    fn tree(&mut self, window: &Window) -> impl Future<Output = Result<TreeRead>>;
+    /// One window enumeration plus one image of the window it selected.
+    fn image(&mut self, window: &Window) -> impl Future<Output = Result<(Window, Screenshot)>>;
+    fn now_ms(&self) -> u64;
+    fn pause_ms(&mut self, ms: u64) -> impl Future<Output = ()>;
+}
+
 /// An observation whose tree and image passed the bracketing checks.
 #[derive(Debug)]
 pub struct BracketedObservation {
@@ -52,6 +66,42 @@ fn same_tree(a: &TreeRead, b: &TreeRead) -> Result<bool> {
     Ok(a.complete == b.complete && state_fingerprint(&a.nodes)? == state_fingerprint(&b.nodes)?)
 }
 
+fn check_process_identity(window: &Window, expected_identity: &str) -> Result<()> {
+    if window.process_identity != expected_identity {
+        return Err(err(
+            "process_changed",
+            "Application process identity changed",
+        ));
+    }
+    Ok(())
+}
+
+fn check_capture_geometry(window: &Window, captured: &Window) -> Result<()> {
+    if captured.process_identity != window.process_identity
+        || !captured.bounds.near(window.bounds, 0.0)
+        || captured.scale != window.scale
+    {
+        return Err(err(
+            "observation_inconsistent",
+            "Window geometry changed between accessibility and image capture",
+        ));
+    }
+    Ok(())
+}
+
+fn check_stable_tree(first: &TreeRead, stable: &TreeRead) -> Result<()> {
+    if !same_tree(first, stable)? {
+        return Err(err(
+            "observation_inconsistent",
+            format!(
+                "Accessibility state changed between two scoped captures: {}",
+                state_difference(&first.nodes, &stable.nodes)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Observe once: window metadata, tree, pause, image, tree.
 ///
 /// Two window enumerations (one for the metadata the walk needs, one inside the
@@ -64,36 +114,42 @@ pub fn observe_bracketed<S: CaptureSource>(
     expected_identity: &str,
 ) -> Result<BracketedObservation> {
     let mut window = src.window()?;
-    if window.process_identity != expected_identity {
-        return Err(err(
-            "process_changed",
-            "Application process identity changed",
-        ));
-    }
+    check_process_identity(&window, expected_identity)?;
     let tree_at_ms = src.now_ms();
     let first = src.tree(&window)?;
     window.foreground = first.foreground;
     src.pause_ms(OBSERVE_SETTLE_MS);
     let (captured, screenshot) = src.image(&window)?;
-    if captured.process_identity != window.process_identity
-        || !captured.bounds.near(window.bounds, 0.0)
-        || captured.scale != window.scale
-    {
-        return Err(err(
-            "observation_inconsistent",
-            "Window geometry changed between accessibility and image capture",
-        ));
-    }
+    check_capture_geometry(&window, &captured)?;
     let stable = src.tree(&window)?;
-    if !same_tree(&first, &stable)? {
-        return Err(err(
-            "observation_inconsistent",
-            format!(
-                "Accessibility state changed between two scoped captures: {}",
-                state_difference(&first.nodes, &stable.nodes)
-            ),
-        ));
-    }
+    check_stable_tree(&first, &stable)?;
+    window.foreground = stable.foreground;
+    Ok(BracketedObservation {
+        window,
+        nodes: first.nodes,
+        complete: first.complete,
+        tree_at_ms,
+        captured_at_ms: src.now_ms(),
+        screenshot,
+    })
+}
+
+/// Asynchronous mirror of [`observe_bracketed`]: window metadata, tree, pause,
+/// image, tree, sharing the exact same identity, geometry, and tree checks.
+pub async fn observe_bracketed_async<S: AsyncCaptureSource>(
+    src: &mut S,
+    expected_identity: &str,
+) -> Result<BracketedObservation> {
+    let mut window = src.window().await?;
+    check_process_identity(&window, expected_identity)?;
+    let tree_at_ms = src.now_ms();
+    let first = src.tree(&window).await?;
+    window.foreground = first.foreground;
+    src.pause_ms(OBSERVE_SETTLE_MS).await;
+    let (captured, screenshot) = src.image(&window).await?;
+    check_capture_geometry(&window, &captured)?;
+    let stable = src.tree(&window).await?;
+    check_stable_tree(&first, &stable)?;
     window.foreground = stable.foreground;
     Ok(BracketedObservation {
         window,
@@ -432,5 +488,132 @@ mod tests {
         let ready = settle_attach(&mut src, &window(), POLICY, false).unwrap();
         assert!(!ready.complete, "completeness comes from the stable pair");
         assert_eq!(src.walks, 3);
+    }
+
+    struct YieldOnce<T> {
+        yielded: bool,
+        value: Option<T>,
+    }
+    impl<T> Unpin for YieldOnce<T> {}
+    impl<T> YieldOnce<T> {
+        fn new(value: T) -> Self {
+            Self {
+                yielded: false,
+                value: Some(value),
+            }
+        }
+    }
+    impl<T> Future for YieldOnce<T> {
+        type Output = T;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            if !self.yielded {
+                self.yielded = true;
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(self.value.take().expect("polled after completion"))
+            }
+        }
+    }
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            if let std::task::Poll::Ready(output) = fut.as_mut().poll(&mut cx) {
+                return output;
+            }
+        }
+    }
+
+    impl AsyncCaptureSource for Fake {
+        async fn window(&mut self) -> Result<Window> {
+            let result = CaptureSource::window(self);
+            YieldOnce::new(result).await
+        }
+        async fn tree(&mut self, window: &Window) -> Result<TreeRead> {
+            let result = CaptureSource::tree(self, window);
+            YieldOnce::new(result).await
+        }
+        async fn image(&mut self, window: &Window) -> Result<(Window, Screenshot)> {
+            let result = CaptureSource::image(self, window);
+            YieldOnce::new(result).await
+        }
+        fn now_ms(&self) -> u64 {
+            CaptureSource::now_ms(self)
+        }
+        async fn pause_ms(&mut self, ms: u64) {
+            CaptureSource::pause_ms(self, ms);
+            YieldOnce::new(()).await;
+        }
+    }
+
+    #[test]
+    fn observe_async_reads_in_exactly_this_order() {
+        let mut src = Fake::new(vec![read(20)]);
+        let observed = block_on(observe_bracketed_async(&mut src, "7:1:2:/x")).unwrap();
+        assert_eq!(observed.nodes.len(), 20);
+        assert_eq!(
+            src.log,
+            ["window", "tree", "pause:150", "image", "tree"],
+            "window read, walk, pause, window read and image, walk"
+        );
+        assert_eq!(src.images, 1, "an image that is not returned is not taken");
+        assert_eq!(src.enumerations, 2);
+        assert_eq!(src.walks, 2);
+        assert_eq!(src.pauses, vec![OBSERVE_SETTLE_MS]);
+    }
+
+    #[test]
+    fn observe_async_refuses_a_tree_that_changes_across_the_image() {
+        let mut src = Fake::new(vec![read(19), read(20)]);
+        let failure = block_on(observe_bracketed_async(&mut src, "7:1:2:/x")).unwrap_err();
+        assert_eq!(failure.code, "observation_inconsistent");
+
+        let mut partial = read(20);
+        partial.complete = false;
+        let mut src = Fake::new(vec![read(20), partial]);
+        let failure = block_on(observe_bracketed_async(&mut src, "7:1:2:/x")).unwrap_err();
+        assert_eq!(failure.code, "observation_inconsistent");
+    }
+
+    #[test]
+    fn observe_async_refuses_moved_window_and_changed_scale_and_process() {
+        let mut src = Fake::new(vec![read(3)]);
+        src.image_window.bounds.x += 1.0;
+        assert_eq!(
+            block_on(observe_bracketed_async(&mut src, "7:1:2:/x"))
+                .unwrap_err()
+                .code,
+            "observation_inconsistent"
+        );
+        let mut src = Fake::new(vec![read(3)]);
+        src.image_window.scale = 1.0;
+        assert_eq!(
+            block_on(observe_bracketed_async(&mut src, "7:1:2:/x"))
+                .unwrap_err()
+                .code,
+            "observation_inconsistent"
+        );
+        let mut src = Fake::new(vec![read(3)]);
+        src.image_window.process_identity = "other".into();
+        assert_eq!(
+            block_on(observe_bracketed_async(&mut src, "7:1:2:/x"))
+                .unwrap_err()
+                .code,
+            "observation_inconsistent"
+        );
+        let mut src = Fake::new(vec![read(3)]);
+        assert_eq!(
+            block_on(observe_bracketed_async(&mut src, "other"))
+                .unwrap_err()
+                .code,
+            "process_changed"
+        );
+        assert_eq!(src.images, 0, "identity is checked before any image");
     }
 }

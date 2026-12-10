@@ -2,8 +2,8 @@
 mod capture_flow;
 mod visual;
 pub use capture_flow::{
-    BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
-    observe_bracketed, settle_attach,
+    AsyncCaptureSource, BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy,
+    TreeRead, observe_bracketed, observe_bracketed_async, settle_attach,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
