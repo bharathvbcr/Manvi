@@ -61,9 +61,15 @@ type Server struct {
 	// diagnostics is Options.Diagnostics; nil means os.Stderr.
 	diagnostics io.Writer
 
+	// attachMu enforces single-session attachment: two connections may never
+	// attach to the same Server concurrently.
+	attachMu sync.Mutex
+	// defaultOut is the writer passed to New, used by Serve for stdio mode.
+	defaultOut io.Writer
+
 	// mu and out are used directly only when dispatch/writeResponse is called
-	// outside Serve (unit tests). During Serve, all responses flow through
-	// writer's bounded channel and single writer goroutine.
+	// outside Serve/Attach (unit tests). During a session, all responses flow
+	// through writer's bounded channel and single writer goroutine.
 	mu                sync.Mutex
 	out               *bufio.Writer
 	writeStallTimeout time.Duration
@@ -136,6 +142,9 @@ func New(w io.Writer, opts Options) *Server {
 	if stallTimeout <= 0 {
 		stallTimeout = defaultWriteStallTimeout
 	}
+	if w == nil {
+		w = io.Discard
+	}
 	s := &Server{
 		hardRules:         opts.HardRules,
 		hardRulesOrigin:   opts.HardRulesOrigin,
@@ -143,6 +152,7 @@ func New(w io.Writer, opts Options) *Server {
 		allowSameDir:      opts.AllowSameDir,
 		posture:           posture,
 		subsystems:        opts.Subsystems,
+		defaultOut:        w,
 		out:               bufio.NewWriter(w),
 		writeStallTimeout: stallTimeout,
 		diagnostics:       opts.Diagnostics,
@@ -206,10 +216,35 @@ var ops = []string{
 // producer may end up parked on a read of a stdin nobody will ever close; it
 // exits when cancellation fires, which is exactly the case where it matters,
 // and dies with the process otherwise.
-func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
+func (s *Server) Serve(ctx context.Context, r io.Reader) error {
+	return s.Attach(ctx, r, s.defaultOut)
+}
+
+// Attach serves one connection's transport pair (r, w) on this Server until r
+// is exhausted, ctx is cancelled, or the stream fails. Long-lived state (chat
+// sessions, capability probe cache, subsystem graph cache, router) persists
+// across sequential Attach calls. Two connections may never attach
+// concurrently.
+//
+// Before returning, Attach drains every in-flight lane response, flushes w,
+// and resets connection-scoped write state so no response or error from this
+// session can leak onto the next connection.
+func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
+	if !s.attachMu.TryLock() {
+		return errors.New("server already has an attached session")
+	}
+	defer s.attachMu.Unlock()
+
+	if w == nil {
+		w = io.Discard
+	}
+	s.mu.Lock()
+	s.out = bufio.NewWriter(w)
+	s.mu.Unlock()
+
 	serveCtx, cancelServe := context.WithCancelCause(ctx)
 	defer cancelServe(nil)
 
@@ -229,6 +264,11 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		if err == nil {
 			err = writer.err()
 		}
+		// Reset connection-scoped write state so nothing from this session
+		// can leak onto the next connection's stream.
+		s.mu.Lock()
+		s.out = bufio.NewWriter(io.Discard)
+		s.mu.Unlock()
 	}()
 	reader := bufio.NewReaderSize(r, 64<<10)
 
