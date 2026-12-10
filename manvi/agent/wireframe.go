@@ -115,7 +115,7 @@ func (l *Loop) planFrame() (*session.FrameData, error) {
 	if state.Frame != nil {
 		return l.growFrame(state.Frame, wanted)
 	}
-	history, err := l.log.DeriveMessages()
+	history, err := l.log.DeriveMessagesView()
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +143,7 @@ func (l *Loop) growFrame(frame *session.FrameData, wanted []llm.ToolSchema) (*se
 	if len(added) == 0 {
 		return nil, nil
 	}
-	history, err := l.log.DeriveMessages()
+	history, err := l.log.DeriveMessagesView()
 	if err != nil {
 		return nil, err
 	}

@@ -120,7 +120,7 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 						return e
 					}
 				}
-				updated, err := deps.log.DeriveMessages()
+				updated, err := deps.log.DeriveMessagesView()
 				if err != nil {
 					e.Reject = err
 					return e
