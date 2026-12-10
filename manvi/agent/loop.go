@@ -2362,7 +2362,10 @@ func (l *Loop) step(ctx context.Context, messages []llm.Message) (llm.Response, 
 	}
 	resp, err := l.streamResponse(ctx, request)
 	if err != nil {
-		return llm.Response{}, err
+		// The response is returned with the error, not dropped: it carries the
+		// usage the stream settled or observed before failing, which Run still
+		// records against the step.
+		return resp, err
 	}
 	l.commitPendingShown()
 	return resp, nil
