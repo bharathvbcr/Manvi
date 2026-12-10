@@ -44,6 +44,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -249,6 +250,12 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 		if err != nil {
 			return nil, beforeStart(err)
 		}
+	}
+	if options.Instructions != "" {
+		if !utf8.ValidString(options.Instructions) || strings.ContainsRune(options.Instructions, 0) {
+			return nil, beforeStart(errors.New("managed Claude instructions must be valid UTF-8 without NUL bytes"))
+		}
+		args = append(args, "--append-system-prompt", options.Instructions)
 	}
 	if len(options.McpServers) > 0 {
 		mcpConfig, mcpErr := claudeMcpConfigJSON(options.McpServers)

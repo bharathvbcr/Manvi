@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -398,16 +397,16 @@ func TestServeRefusesOnlyTheTierAnOpUses(t *testing.T) {
 			}
 			host.request("work.repositories.put", `{"request_id":"r","id":"r","expected_revision":0,"name":"repo","identity_key":"r"}`)
 			host.request("work.items.put", `{"request_id":"t","id":"t","expected_revision":0,"title":"fix E42","repository_ids":["r"],"primary_repository_id":"r"}`)
-			refined := host.call("work.enhancements.refine", `{"id":"t","request_id":"w","expected_revision":1,"repo_root":`+strconv.Quote(host.repo)+`}`)
+			refined := host.call("work.assist.complete", `{"system":"Respond concisely.","user":"fix E42","max_output_tokens":256}`)
 			if tc.refused {
 				named := refined.Error != nil && strings.Contains(refined.Error.Message, "tier main") && strings.Contains(refined.Error.Message, "llm.tier.main")
 				if refined.OK || !named || reached.Load() != 0 {
-					t.Fatalf("refinement = %+v after %d requests; want the main tier named before any request", refined, reached.Load())
+					t.Fatalf("assist = %+v after %d requests; want the main tier named before any request", refined, reached.Load())
 				}
 			} else {
 				body, _ := wire.Load().(string)
 				if !refined.OK || reached.Load() == 0 || body == "" || strings.Contains(body, "temperature") {
-					t.Fatalf("refinement = %+v after %d requests with body %q; an unrelated tier must not refuse it and no temperature may reach the provider", refined, reached.Load(), body)
+					t.Fatalf("assist = %+v after %d requests with body %q; an unrelated tier must not refuse it and no temperature may reach the provider", refined, reached.Load(), body)
 				}
 			}
 			if err := host.stdin.Close(); err != nil {
@@ -478,10 +477,10 @@ func TestServeAutomaticEnhancementNeedsAnExplicitModel(t *testing.T) {
 				t.Fatalf("configuration = %s; want a model from %s", configuration, tc.source)
 			}
 			if !tc.explicit {
-				// Interactive refinement keeps the run-parity default.
-				refined := host.call("work.enhancements.refine", `{"id":"t","request_id":"w","expected_revision":1,"repo_root":`+strconv.Quote(host.repo)+`}`)
-				if !refined.OK || reached.Load() == 0 {
-					t.Fatalf("interactive refinement on the default: %+v after %d requests", refined, reached.Load())
+				// Interactive one-shot assist keeps the run-parity default.
+				assisted := host.call("work.assist.complete", `{"system":"Respond concisely.","user":"fix E42","max_output_tokens":256}`)
+				if !assisted.OK || reached.Load() == 0 {
+					t.Fatalf("interactive assist on the default: %+v after %d requests", assisted, reached.Load())
 				}
 			}
 			if err := host.stdin.Close(); err != nil {

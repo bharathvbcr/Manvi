@@ -60,13 +60,9 @@ func laneFor(op string) string {
 		return "local"
 	}
 	switch {
-	case op == OpWorkRefine:
-		// One model call that outlives the work lane's minute: on its own lane it
-		// cannot hold the board reads and writes queued behind it.
-		return "refine"
 	case op == OpWorkAssistComplete:
-		// A model call of the host's own, independent of the refine and
-		// enhancement slots. Its lane runs assistLaneWidth calls at once (see
+		// A model call of the host's own, independent of the
+		// enhancement slot. Its lane runs assistLaneWidth calls at once (see
 		// laneWidth), so the second does not wait for the first.
 		return "assist"
 	case op == opManagedContinue:
@@ -74,8 +70,6 @@ func laneFor(op string) string {
 		// continueSendBudget. Behind a prepare's handshake (up to three minutes) it
 		// would not be answered inside its own deadline, so it has its own lane.
 		return "managed-continue"
-	case strings.HasPrefix(op, "devmap."):
-		return "devmap"
 	case strings.HasPrefix(op, "work.scan."):
 		// Its own lane: a scan claim checks the index and must not queue
 		// behind, or hold up, board reads and writes.
@@ -138,16 +132,13 @@ func opDeadline(op string) time.Duration {
 		// Claim and provider start: two bounded store calls, a version probe
 		// and a handshake of up to 30s. The job itself outlives this.
 		return 3 * time.Minute
-	case op == OpWorkRefine:
-		// The model call (enhancementJobTimeout) plus the grounding and board reads around it.
-		return enhancementJobTimeout + 30*time.Second
 	case op == OpWorkAssistComplete:
 		// The model call (enhancementJobTimeout) plus provider resolution around it.
 		return enhancementJobTimeout + 30*time.Second
 	case op == OpServeStopAll:
 		// The longest wait the op accepts (maxStopAllWait) plus the cancels around it.
 		return maxStopAllWait + 30*time.Second
-	case strings.HasPrefix(op, "devmap."), strings.HasPrefix(op, "work."):
+	case strings.HasPrefix(op, "work."):
 		return time.Minute
 	default:
 		return 2 * time.Minute

@@ -515,7 +515,7 @@ func TestAssistResultOnTheWireCarriesTheDeclaredFields(t *testing.T) {
 }
 
 func TestAssistIsAHostOperationOnItsOwnLane(t *testing.T) {
-	if got := laneFor(OpWorkAssistComplete); got != "assist" || got == laneFor(OpWorkRefine) || got == laneFor("work.items.list") {
+	if got := laneFor(OpWorkAssistComplete); got != "assist" || got == laneFor("work.items.list") {
 		t.Fatalf("lane = %q", got)
 	}
 	if got := opDeadline(OpWorkAssistComplete); got != enhancementJobTimeout+30*time.Second {

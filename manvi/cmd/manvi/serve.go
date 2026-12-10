@@ -168,9 +168,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	// `devmap mcp` stdio session per canonical root (`P0.3`).
 	devmapPool := serve.NewWarmDevmapPool(toolBinary("MANVI_MAP_BINARY", "devmap"))
 	defer func() { _ = devmapPool.Close() }()
-	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
-	modules := []serve.Module{serve.DevmapModule{ForRoot: forRoot}, serve.HarnessModule{Resolver: resolver}}
+	modules := []serve.Module{serve.HarnessModule{Resolver: resolver}}
 	var runner *serve.EnhancementRunner
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
@@ -286,7 +285,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err != nil {
 			return err
 		}
-		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Devmap: forRoot, Scan: scan, Verify: verify})
+		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Scan: scan, Verify: verify})
 	}
 	options := serve.Options{
 		HardRules:      hardRules,

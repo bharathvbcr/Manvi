@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
@@ -30,9 +31,6 @@ var contractTypes = map[string]reflect.Type{
 	"HelloParams":        reflect.TypeFor[HelloParams](),
 	"HelloResult":        reflect.TypeFor[HelloResult](),
 	"OpLimit":            reflect.TypeFor[OpLimit](),
-	"DevmapStatusParams": reflect.TypeFor[devmapStatusParams](),
-	"DevmapQueryParams":  reflect.TypeFor[devmapQueryParams](),
-	"RefineParams":       reflect.TypeFor[refineRequest](),
 	"FileCheckParams":    reflect.TypeFor[FileCheckParams](),
 	"CommandCheckParams": reflect.TypeFor[CommandCheckParams](),
 	"HostScope":          reflect.TypeFor[HostScope](),
@@ -44,10 +42,6 @@ var contractTypes = map[string]reflect.Type{
 	"VerifyTaskParams":   reflect.TypeFor[VerifyTaskParams](),
 	"VerifyGetParams":    reflect.TypeFor[VerifyGetParams](),
 	"VerifyResult":       reflect.TypeFor[VerifyResult](),
-	"SuggestParams":      reflect.TypeFor[SuggestParams](),
-	"SuggestResult":      reflect.TypeFor[SuggestResult](),
-	"OrganizeParams":     reflect.TypeFor[OrganizeParams](),
-	"OrganizeResult":     reflect.TypeFor[OrganizeResult](),
 	// The harness plane. PrepareParams and PrepareResult are the chat plane's
 	// existing shapes, declared here for the first time so that the optional
 	// harness_digest and prefix_moved fields are part of what a host mirrors.
@@ -69,6 +63,16 @@ var contractTypes = map[string]reflect.Type{
 	// The host-only one-shot completion: work.assist.complete.
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
+}
+
+type contractFakeDevmap struct{}
+
+func (contractFakeDevmap) Status(context.Context) (*devmap.Status, error) {
+	return &devmap.Status{}, nil
+}
+
+func (contractFakeDevmap) Advanced(context.Context, devmap.AdvancedQuery) (devmap.AdvancedResult, error) {
+	return devmap.AdvancedResult{}, nil
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -182,7 +186,7 @@ func currentContract(t *testing.T) serveContract {
 	t.Cleanup(func() { _ = runner.Close() })
 
 	verify, err := NewVerifyRunner(VerifyDeps{
-		Client: client, Critic: &scriptedCritic{}, Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+		Client: client, Critic: &scriptedCritic{}, Devmap: func(string) DevmapClient { return contractFakeDevmap{} },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -201,10 +205,20 @@ func currentContract(t *testing.T) serveContract {
 	t.Cleanup(func() { _ = scan.Close() })
 	full := opsOf(t, Options{Modules: []Module{
 		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}},
-		DevmapModule{ForRoot: func(string) DevmapClient { return &fakeDevmap{} }},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
 	}})
+	for _, retired := range []string{
+		"devmap.status",
+		"devmap.query",
+		"work.enhancements.refine",
+		"work.tasks.organize",
+		"work.tasks.suggest",
+	} {
+		if slices.Contains(full, retired) {
+			t.Fatalf("hello still advertises retired op %q: %v", retired, full)
+		}
+	}
 	var optional []string
 	for _, op := range full {
 		if !slices.Contains(always, op) {

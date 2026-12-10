@@ -17,10 +17,6 @@ type WorkbenchModule struct {
 	Runner        *EnhancementRunner
 	Configuration *EnhancementConfiguration
 	Managed       *ManagedRunner
-	// Devmap builds the code-index client for a validated repository root that
-	// grounds refinements. Optional: without it a refinement is served
-	// ungrounded and says so.
-	Devmap func(root string) DevmapClient
 	// Scan enables work.scan.gaps, .get and .cancel: a deterministic repository
 	// audit that proposes backlog tasks and never writes the board itself.
 	Scan *ScanRunner
@@ -147,24 +143,6 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			return err
 		}
 	}
-	if err := r.Register(OpTasksSuggest, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-		result, err := Suggest(ctx, m.Client, raw)
-		if err != nil {
-			return nil, workbenchHostError("task suggestion", err)
-		}
-		return result, nil
-	}); err != nil {
-		return err
-	}
-	if err := r.Register(OpTasksOrganize, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-		result, err := Organize(ctx, m.Client, raw)
-		if err != nil {
-			return nil, workbenchHostError("organising the board", err)
-		}
-		return result, nil
-	}); err != nil {
-		return err
-	}
 	if m.Scan != nil {
 		for op, handler := range map[string]func(context.Context, json.RawMessage) (any, *Error){
 			OpScanGaps:   m.Scan.Start,
@@ -217,32 +195,6 @@ func (m WorkbenchModule) Configure(r *Router) error {
 					return err
 				}
 			}
-			if err := r.Register(OpWorkRefine, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-				// The grounding lookups run in the repository the request names,
-				// never this process's working directory. A task record carries
-				// repository ids, not paths, so the host supplies the root.
-				var p struct {
-					RepoRoot string `json:"repo_root"`
-				}
-				if err := json.Unmarshal(raw, &p); err != nil {
-					return nil, badRequest("refinement params: %v", err)
-				}
-				root, e := canonicalRepoRoot(ctx, "repo_root", p.RepoRoot)
-				if e != nil {
-					return nil, e
-				}
-				var devmap DevmapClient
-				if m.Devmap != nil {
-					devmap = m.Devmap(root)
-				}
-				result, err := m.Runner.Refine(ctx, raw, configuration, devmap)
-				if err != nil {
-					return nil, workbenchHostError("refinement", err)
-				}
-				return result, nil
-			}); err != nil {
-				return err
-			}
 			if err := r.Register(OpWorkAssistComplete, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 				params, refused := decodeAssistParams(raw)
 				if refused != nil {
@@ -289,10 +241,6 @@ func workbenchHostError(dependency string, err error) *Error {
 	var typed *Error
 	if errors.As(err, &typed) && typed != nil {
 		return typed
-	}
-	var materialise *harnessMaterialiseError
-	if errors.As(err, &materialise) {
-		return &Error{Code: ErrHarnessMaterialise, Message: materialise.cause.Error()}
 	}
 	return dependencyError(dependency, err)
 }

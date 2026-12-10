@@ -37,6 +37,10 @@ type Options struct {
 	// `agy acp --include-default-customizations=false`) that accept per-session
 	// MCP definitions during session creation and resumption.
 	McpServers []McpServer
+	// Instructions carries ephemeral session-channel instructions (such as a
+	// resolved harness spec) delivered over the provider protocol or launch
+	// flags without mutating checkout files on disk.
+	Instructions string
 }
 
 // McpEnvVar is a single environment variable passed to an explicit ACP MCP server.
@@ -402,6 +406,9 @@ func startCodex(ctx context.Context, options Options, args []string) (*Codex, er
 	if _, _, _, err := policy(options); err != nil {
 		return nil, beforeStart(err)
 	}
+	if options.Instructions != "" && (!utf8.ValidString(options.Instructions) || strings.ContainsRune(options.Instructions, 0)) {
+		return nil, beforeStart(errors.New("managed Codex instructions must be valid UTF-8 without NUL bytes"))
+	}
 	wire, err := startConnection(ctx, program, args, cwd, validateCodexFrame)
 	if err != nil {
 		return nil, err
@@ -444,20 +451,22 @@ func (s *Codex) Initialize(ctx context.Context) error {
 		// ephemeral:true: that would ask Codex to mint a new thread.
 		method = "thread/resume"
 		params, err = json.Marshal(struct {
-			ThreadID string `json:"threadId"`
-			Cwd      string `json:"cwd"`
-			Approval string `json:"approvalPolicy"`
-			Reviewer string `json:"approvalsReviewer"`
-			Sandbox  string `json:"sandbox"`
-		}{options.Resume, options.Cwd, approval, reviewer, sandbox})
+			ThreadID              string `json:"threadId"`
+			Cwd                   string `json:"cwd"`
+			Approval              string `json:"approvalPolicy"`
+			Reviewer              string `json:"approvalsReviewer"`
+			Sandbox               string `json:"sandbox"`
+			DeveloperInstructions string `json:"developerInstructions,omitempty"`
+		}{options.Resume, options.Cwd, approval, reviewer, sandbox, options.Instructions})
 	} else {
 		params, err = json.Marshal(struct {
-			Cwd       string `json:"cwd"`
-			Approval  string `json:"approvalPolicy"`
-			Reviewer  string `json:"approvalsReviewer"`
-			Sandbox   string `json:"sandbox"`
-			Ephemeral bool   `json:"ephemeral"`
-		}{options.Cwd, approval, reviewer, sandbox, true})
+			Cwd                   string `json:"cwd"`
+			Approval              string `json:"approvalPolicy"`
+			Reviewer              string `json:"approvalsReviewer"`
+			Sandbox               string `json:"sandbox"`
+			Ephemeral             bool   `json:"ephemeral"`
+			DeveloperInstructions string `json:"developerInstructions,omitempty"`
+		}{options.Cwd, approval, reviewer, sandbox, true, options.Instructions})
 	}
 	if err != nil {
 		return err

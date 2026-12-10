@@ -35,7 +35,6 @@ type EnhancementRunner struct {
 	active      *enhancementJob
 	automatic   *automaticWorker
 	closed      bool
-	refines     refineState
 	assist      assistState
 }
 
@@ -309,7 +308,6 @@ func (r *EnhancementRunner) settle(job *enhancementJob, proposal enhancementProp
 func (r *EnhancementRunner) Close() error {
 	r.mu.Lock()
 	r.closed = true
-	r.refines.cancelAll()
 	r.assist.cancelAll()
 	job := r.active
 	automatic := r.automatic

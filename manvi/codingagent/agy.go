@@ -119,6 +119,9 @@ func startAgy(ctx context.Context, options Options, argv func(mode string) []str
 	if _, _, _, _, err := agyPolicy(options); err != nil {
 		return nil, beforeStart(err)
 	}
+	if options.Instructions != "" && (!utf8.ValidString(options.Instructions) || strings.ContainsRune(options.Instructions, 0)) {
+		return nil, beforeStart(errors.New("managed Antigravity instructions must be valid UTF-8 without NUL bytes"))
+	}
 	mcpServers, err := normalizeAgyMcpServers(options.McpServers)
 	if err != nil {
 		return nil, beforeStart(err)
@@ -504,20 +507,23 @@ func (s *Agy) StartTurn(ctx context.Context, brief string) error {
 	}
 	s.started = true
 	s.ledger.turns = 1
-	return s.sendPrompt(ctx, brief)
+	return s.sendPrompt(ctx, brief, s.options.Instructions)
 }
 
-func (s *Agy) sendPrompt(ctx context.Context, text string) error {
+func (s *Agy) sendPrompt(ctx context.Context, text, instructions string) error {
 	id := s.wire.nextID()
 	turnID := fmt.Sprintf("turn-%d", s.ledger.turns)
+	blocks := make([]map[string]string, 0, 2)
+	if instructions != "" {
+		blocks = append(blocks, map[string]string{"type": "text", "text": instructions})
+	}
+	blocks = append(blocks, map[string]string{"type": "text", "text": text})
 	err := s.send(ctx, agyOutbound{
 		ID:     id,
 		Method: "session/prompt",
 		Params: map[string]any{
 			"sessionId": s.sessionID,
-			"prompt": []map[string]string{
-				{"type": "text", "text": text},
-			},
+			"prompt":    blocks,
 		},
 	})
 	if err != nil {
@@ -550,7 +556,7 @@ func (s *Agy) ContinueTurn(ctx context.Context, message string) error {
 	}
 	s.finished = false
 	s.ledger.turns++
-	if err := s.sendPrompt(ctx, message); err != nil {
+	if err := s.sendPrompt(ctx, message, ""); err != nil {
 		s.ledger.halted = true
 		s.haltedAtomic.Store(true)
 		return &unresolvedDelivery{cause: err}

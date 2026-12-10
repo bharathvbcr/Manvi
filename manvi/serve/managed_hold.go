@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -32,34 +34,18 @@ import (
 //     there is one, or when Manvi restarts: the hold is process memory, and
 //     the record on disk is then applied as any dead run's is.
 type blockedCheckout struct {
-	info   os.FileInfo
-	reason string
-
-	// Set on a hold only. job is the held run, and revisable says its stored
-	// outcome may be revised when the hold ends (see reviseHeldRun). block is
-	// whether a harness block was left in file (a plain run leaves none: nothing
-	// is restored when its hold ends, and file and nonce are empty).
-	block     bool
+	info      os.FileInfo
 	session   ManagedSession
 	job       *managedJob
 	revisable bool
 	runID     string
 	since     time.Time
 	root      string
-	file      string
-	nonce     string
-	// interval and attempts are the reaper's pause and bound, taken when the hold
-	// is, so the reaper reads no package variable; gaveUp is set when it has used
-	// its attempts without a confirmation.
-	interval time.Duration
-	attempts int
-	gaveUp   bool
-	// lastClose is what the provider's latest unconfirmed Close said (for a live
-	// process group, which group), so a refusal can name what holds the checkout.
+	interval  time.Duration
+	attempts  int
+	gaveUp    bool
 	lastClose string
-	// rechecks counts the times an attempt on the checkout restarted a reaper that
-	// had used its attempts.
-	rechecks int
+	rechecks  int
 }
 
 // reapInterval is the pause between the reaper's asks and maxReapAttempts how
@@ -74,9 +60,6 @@ var (
 // a hold. It names the run, since when, and how it ends.
 func (b *blockedCheckout) holdMessage() string {
 	release := "releases the checkout when it confirms the exit"
-	if b.block {
-		release = "releases the checkout, taking the block out, when it confirms the exit"
-	}
 	waiting := "Manvi keeps asking the provider and " + release
 	switch {
 	case b.gaveUp:
@@ -87,30 +70,8 @@ func (b *blockedCheckout) holdMessage() string {
 	if b.lastClose != "" {
 		waiting = fmt.Sprintf("The provider last answered: %s. %s", b.lastClose, waiting)
 	}
-	if !b.block {
-		return fmt.Sprintf("managed run %s ended at %s without confirmation that its agent process, and every member of its process group, exited, so something it started may still be writing this checkout: no harness block was written, but the checkout is held. %s. To recover without waiting, or if it never confirms, restart `manvi serve`: the hold is process memory and ends with it, so a restart frees the checkout while that process group may still be writing it",
-			b.runID, b.since.UTC().Format(time.RFC3339), waiting)
-	}
-	return fmt.Sprintf("managed run %s ended at %s without confirmation that its agent process exited, so the agent may still be running: its harness block (nonce=%s) stays in %s and this checkout is held. %s. To recover without waiting, or if it never confirms, restart `manvi serve`: the record on disk is then applied as a dead run's block is, and that frees the checkout while the agent's process group may still be writing it",
-		b.runID, b.since.UTC().Format(time.RFC3339), b.nonce, b.file, waiting)
-}
-
-// setBlocked remembers why the block on a checkout could not be taken out,
-// replacing what was remembered for that directory.
-func (r *ManagedRunner) setBlocked(info os.FileInfo, reason string) {
-	if info == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.dropBlocked(info)
-	r.blocked = append(r.blocked, &blockedCheckout{info: info, reason: reason})
-}
-
-func (r *ManagedRunner) clearBlocked(info os.FileInfo) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.dropBlocked(info)
+	return fmt.Sprintf("managed run %s ended at %s without confirmation that its agent process, and every member of its process group, exited, so something it started may still be writing this checkout: the checkout is held. %s. To recover without waiting, or if it never confirms, restart `manvi serve`: the hold is process memory and ends with it, so a restart frees the checkout while that process group may still be writing it",
+		b.runID, b.since.UTC().Format(time.RFC3339), waiting)
 }
 
 // dropBlocked forgets a checkout; mu is held.
@@ -118,35 +79,16 @@ func (r *ManagedRunner) dropBlocked(info os.FileInfo) {
 	r.blocked = slices.DeleteFunc(r.blocked, func(b *blockedCheckout) bool { return sameCheckout(b.info, info) })
 }
 
-// blockedReason is why the block on a checkout was not taken out, or "".
-func (r *ManagedRunner) blockedReason(info os.FileInfo) string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, b := range r.blocked {
-		if b.session == nil && sameCheckout(b.info, info) {
-			return b.reason
-		}
-	}
-	return ""
-}
-
 // holdCheckout keeps a checkout held after a run whose agent process, or a member
-// of its process group, is not confirmed gone: no run is admitted on the checkout
-// and no verification is judged on it until the reaper confirms the exit. A run
-// with a harness block (m) also leaves the block and its record in place; a plain
-// run has none, and m is nil. It starts the reaper, one per held run, and reports
-// whether it held: a run with no resolved checkout has nothing to hold.
-func (r *ManagedRunner) holdCheckout(job *managedJob, session ManagedSession, m *harnessMaterialisation) bool {
+// of its process group, is not confirmed gone.
+func (r *ManagedRunner) holdCheckout(job *managedJob, session ManagedSession) bool {
 	job.mu.Lock()
 	info, root, revisable := job.checkoutInfo, job.checkout, job.revisableHold
 	job.mu.Unlock()
 	if info == nil {
 		return false
 	}
-	b := &blockedCheckout{info: info, session: session, job: job, revisable: revisable, block: m != nil, runID: job.id, since: time.Now(), root: root, interval: reapInterval, attempts: maxReapAttempts}
-	if m != nil {
-		b.file, b.nonce = m.File, m.pending.Nonce
-	}
+	b := &blockedCheckout{info: info, session: session, job: job, revisable: revisable, runID: job.id, since: time.Now(), root: root, interval: reapInterval, attempts: maxReapAttempts}
 	r.mu.Lock()
 	r.dropBlocked(info)
 	r.blocked = append(r.blocked, b)
@@ -154,7 +96,7 @@ func (r *ManagedRunner) holdCheckout(job *managedJob, session ManagedSession, m 
 		r.reapStop = make(chan struct{})
 	}
 	if r.closed {
-		r.stopOnce.Do(func() { close(r.reapStop) }) // a hold taken while closing is not asked about
+		r.stopOnce.Do(func() { close(r.reapStop) })
 	}
 	stop := r.reapStop
 	r.mu.Unlock()
@@ -162,12 +104,27 @@ func (r *ManagedRunner) holdCheckout(job *managedJob, session ManagedSession, m 
 	return true
 }
 
+func pathWithin(root, sub string) bool {
+	if root == "" || sub == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, sub)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func holdMatches(b *blockedCheckout, dir string, info os.FileInfo) bool {
+	return sameCheckout(b.info, info) || pathWithin(b.root, dir) || pathWithin(dir, b.root)
+}
+
 // heldReason is why a checkout is held for an unconfirmed exit, or "".
-func (r *ManagedRunner) heldReason(path string, info os.FileInfo) string {
+func (r *ManagedRunner) heldReason(dir string, info os.FileInfo) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, b := range r.blocked {
-		if b.session != nil && checkoutsOverlap(b.info, b.root, info, path) {
+		if b.session != nil && holdMatches(b, dir, info) {
 			return b.holdMessage()
 		}
 	}
@@ -223,24 +180,11 @@ func (r *ManagedRunner) releaseHold(b *blockedCheckout) bool {
 	defer r.checkoutMu.Unlock()
 	r.mu.Lock()
 	held := slices.Contains(r.blocked, b)
+	if held {
+		r.blocked = slices.DeleteFunc(r.blocked, func(e *blockedCheckout) bool { return e == b })
+	}
 	r.mu.Unlock()
-	if !held {
-		return false
-	}
-	// Restore first and only then stop holding, so no attempt is admitted between.
-	// A plain run left no block, so there is nothing to take out of the file.
-	var err error
-	if b.block {
-		err = restoreHeldBlock(b.root, b.nonce)
-	}
-	r.mu.Lock()
-	r.blocked = slices.DeleteFunc(r.blocked, func(e *blockedCheckout) bool { return e == b })
-	r.mu.Unlock()
-	if err != nil {
-		err = fmt.Errorf("run %s, whose agent process has since exited: %w", b.runID, err)
-	}
-	r.settleBlocked(b.info, b.root, err)
-	return true
+	return held
 }
 
 // reviseAttempts and reviseBackoff bound the revision's retries: the hold has
@@ -300,14 +244,14 @@ func (r *ManagedRunner) reviseHeldRun(b *blockedCheckout, exit codingagent.Exit,
 // recheckHeld restarts the reaper of a hold whose attempts ran out, when an attempt
 // on the checkout comes in: the agent may have exited since. It starts the same
 // bounded reaper off the lane and returns at once; the attempt is refused either way.
-func (r *ManagedRunner) recheckHeld(path string, info os.FileInfo) {
+func (r *ManagedRunner) recheckHeld(dir string, info os.FileInfo) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed || r.reapStop == nil {
 		return
 	}
 	for _, b := range r.blocked {
-		if b.session != nil && b.gaveUp && checkoutsOverlap(b.info, b.root, info, path) {
+		if b.session != nil && b.gaveUp && holdMatches(b, dir, info) {
 			b.gaveUp = false
 			b.rechecks++
 			go r.reap(b, r.reapStop)
@@ -348,15 +292,4 @@ func unconfirmedSession(session ManagedSession, exit codingagent.Exit) ManagedSe
 		return nil
 	}
 	return session
-}
-
-// settleBlocked is what an attempt to take a block out came to: err is its
-// error. A record still on disk means the block may still be in the file, and
-// why is remembered; with none there is nothing left to say.
-func (r *ManagedRunner) settleBlocked(info os.FileInfo, root string, err error) {
-	if err == nil || !harnessRecordPending(root) {
-		r.clearBlocked(info)
-		return
-	}
-	r.setBlocked(info, err.Error())
 }

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -100,35 +98,18 @@ func TestAnUnconfirmedExitKeepsTheCheckoutHeldAndTheBlockInPlace(t *testing.T) {
 	if session == nil {
 		t.Fatal("the factory never built the session")
 	}
-	// Restore is not executed while held: the reaper keeps asking (Close is called
-	// again and again) and never writes the instruction file.
-	var writes atomic.Int32
-	prevWrite := pinnedWrite
-	pinnedWrite = func(r, rel string, data []byte) (bool, error) {
-		if rel == "CLAUDE.md" {
-			writes.Add(1)
-		}
-		return prevWrite(r, rel, data)
-	}
-	t.Cleanup(func() { pinnedWrite = prevWrite })
 	asked := session.closes.Load()
 	waitFor(t, "the reaper to ask the provider again", func() bool { return session.closes.Load() >= asked+3 })
-	if writes.Load() != 0 {
-		t.Errorf("the instruction file was written %d times while the agent was unconfirmed", writes.Load())
-	}
 
-	if got := readFile(t, root, "CLAUDE.md"); !strings.Contains(got, harnessBeginMarker) {
-		t.Errorf("the block was taken out from under a process that may be alive:\n%s", got)
-	}
-	if _, err := os.Stat(filepath.Join(root, harnessPendingFile)); err != nil {
-		t.Errorf("the record of a block that is still in the file was removed: %v", err)
+	if got := readFile(t, root, "CLAUDE.md"); got != "project rules\n" {
+		t.Errorf("CLAUDE.md was modified on disk:\n%s", got)
 	}
 	// HarnessBusy refuses while held, naming the run, since when, and the way out.
 	e := m.runner.HarnessBusy(root)
 	if e == nil || e.Code != ErrHarnessBusy {
 		t.Fatalf("HarnessBusy = %v, want the checkout busy while the exit is unconfirmed", e)
 	}
-	for _, want := range []string{"managed run run ", "without confirmation", "nonce=", "CLAUDE.md", "restart `manvi serve`"} {
+	for _, want := range []string{"managed run run ", "without confirmation", "restart `manvi serve`"} {
 		if !strings.Contains(e.Message, want) {
 			t.Errorf("the busy refusal lacks %q:\n%s", want, e.Message)
 		}
@@ -140,18 +121,14 @@ func TestAnUnconfirmedExitKeepsTheCheckoutHeldAndTheBlockInPlace(t *testing.T) {
 	}
 	plain := m.otherAttempt("plain", ManagedHarness{})
 	if err := m.runner.enterCheckout(plain, managedRun{Cwd: root}); busyCode(err) != ErrHarnessBusy {
-		t.Errorf("a plain run was admitted beside a possibly live agent with a block: %v", err)
+		t.Errorf("a plain run was admitted beside a possibly live agent: %v", err)
 	}
 
-	// The provider confirms the exit: the reaper takes the block out and releases
-	// the checkout, with nobody asking.
+	// The provider confirms the exit: the reaper releases the checkout, with nobody asking.
 	session.confirmed.Store(true)
 	waitFor(t, "the checkout to be released", func() bool { return m.runner.HarnessBusy(root) == nil })
 	if got := readFile(t, root, "CLAUDE.md"); got != "project rules\n" {
-		t.Fatalf("the block was not taken out exactly: %q", got)
-	}
-	if _, err := os.Stat(filepath.Join(root, harnessPendingFile)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("the record outlived the restore")
+		t.Fatalf("CLAUDE.md was modified on disk: %q", got)
 	}
 	if _, err := secondHarnessAttempt(m, root); err != nil {
 		t.Fatalf("the checkout was not released once the exit was confirmed: %v", err)
@@ -215,8 +192,8 @@ func TestAnAbandonedRunWhoseExitIsUnconfirmedKeepsTheBlock(t *testing.T) {
 		t.Fatal("the prepared run is not registered")
 	}
 	m.runner.abandon(job, errors.New("activation did not produce a receipt"))
-	if got := readFile(t, root, "CLAUDE.md"); !strings.Contains(got, harnessBeginMarker) {
-		t.Fatalf("an abandoned run with an unconfirmed process had its block taken out:\n%s", got)
+	if got := readFile(t, root, "CLAUDE.md"); got != "project rules\n" {
+		t.Fatalf("CLAUDE.md was modified on disk:\n%s", got)
 	}
 	if _, err := secondHarnessAttempt(m, root); busyCode(err) != ErrHarnessBusy {
 		t.Fatalf("a second run was admitted: %v", err)
@@ -301,8 +278,8 @@ func TestAReapedAgentWithALiveProcessGroupKeepsTheCheckoutHeld(t *testing.T) {
 	if run.State != "unresolved" {
 		t.Fatalf("a run whose process group is still alive is recorded %s, want unresolved: %s", run.State, raw)
 	}
-	if got := readFile(t, root, "CLAUDE.md"); !strings.Contains(got, harnessBeginMarker) {
-		t.Errorf("the block was taken out from under a live process group:\n%s", got)
+	if got := readFile(t, root, "CLAUDE.md"); got != "project rules\n" {
+		t.Errorf("CLAUDE.md was modified on disk:\n%s", got)
 	}
 	if e := m.runner.HarnessBusy(root); e == nil || e.Code != ErrHarnessBusy {
 		t.Fatalf("HarnessBusy = %v, want the checkout held while the group is alive", e)

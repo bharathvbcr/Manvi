@@ -1036,3 +1036,14 @@ func (r *ScanRunner) scanDocs(ctx context.Context, st *scanState) {
 		st.note(scanDocs, "ok", fmt.Sprintf("%d document(s) checked", len(docs)), 0)
 	}
 }
+
+// truncateRunes keeps at most n runes of s, never splitting one.
+func truncateRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len([]rune(s)) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
+}
