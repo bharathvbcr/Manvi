@@ -363,3 +363,318 @@ func TestConcurrentSavesRespectTheBudget(t *testing.T) {
 		}
 	}
 }
+
+func sameTargetDrops(provider, model string, count int) DropData {
+	drops := make([]llm.Drop, count)
+	for i := 0; i < count; i++ {
+		drops[i] = llm.Drop{
+			MessageIndex: i*2 + 1,
+			FromProvider: provider,
+			FromModel:    model,
+			ToProvider:   provider,
+			ToModel:      model,
+			Blocks:       []string{string(llm.KindReasoning)},
+		}
+	}
+	return DropData{Drops: drops}
+}
+
+func TestPersistableEncodedCoalescesRepeatedSameTargetDrops(t *testing.T) {
+	log := NewLog()
+	mustAppend(t, log, TurnStart, nil)
+	mustAppend(t, log, UserMessage, MessageData{Message: llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "start"}},
+	}})
+
+	var lastSeq int
+	for step := 1; step <= 10; step++ {
+		ev, err := log.Append(ProvenanceDropped, sameTargetDrops("local", "qwen3", step))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lastSeq = ev.Seq
+	}
+	mustAppend(t, log, TurnEnd, nil)
+
+	kept, perEvent, err := log.persistableEncoded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != len(perEvent) {
+		t.Fatalf("kept (%d) and perEvent (%d) length mismatch", len(kept), len(perEvent))
+	}
+
+	var dropEvents []Event
+	for _, e := range kept {
+		if e.Type == ProvenanceDropped {
+			dropEvents = append(dropEvents, e)
+		}
+	}
+	if len(dropEvents) != 1 {
+		t.Fatalf("got %d ProvenanceDropped events, want 1", len(dropEvents))
+	}
+	if dropEvents[0].Seq != lastSeq {
+		t.Fatalf("kept ProvenanceDropped seq = %d, want newest %d", dropEvents[0].Seq, lastSeq)
+	}
+	var data DropData
+	if err := json.Unmarshal(dropEvents[0].Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Drops) != 10 {
+		t.Fatalf("kept ProvenanceDropped has %d drops, want 10", len(data.Drops))
+	}
+
+	// Appending another same-target drop and re-calling persistableEncoded must
+	// reuse encMeta and supersede the previous newest event.
+	newest, err := log.Append(ProvenanceDropped, sameTargetDrops("local", "qwen3", 11))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept2, perEvent2, err := log.persistableEncoded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept2) != len(perEvent2) {
+		t.Fatalf("kept2 (%d) and perEvent2 (%d) length mismatch", len(kept2), len(perEvent2))
+	}
+	dropEvents = nil
+	for _, e := range kept2 {
+		if e.Type == ProvenanceDropped {
+			dropEvents = append(dropEvents, e)
+		}
+	}
+	if len(dropEvents) != 1 || dropEvents[0].Seq != newest.Seq {
+		t.Fatalf("second persistableEncoded kept %d drop events (seqs), want only seq %d", len(dropEvents), newest.Seq)
+	}
+	if got, want := joinArray(perEvent2), func() json.RawMessage {
+		b, err := json.Marshal(kept2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}(); !bytes.Equal(got, want) {
+		t.Fatalf("joined encoding does not match marshalling kept2")
+	}
+}
+
+func TestPersistableEncodedPreservesCrossTargetAndReasonDrops(t *testing.T) {
+	log := NewLog()
+	appendEvent := func(typ Type, payload any) Event {
+		t.Helper()
+		ev, err := log.Append(typ, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+	appendEvent(TurnStart, nil)
+
+	// 1. Same-target drops on local/qwen3 (two events -> coalesce to second).
+	appendEvent(ProvenanceDropped, sameTargetDrops("local", "qwen3", 1))
+	sameTargetKept := appendEvent(ProvenanceDropped, sameTargetDrops("local", "qwen3", 2))
+
+	// 2. Cross-target handoff to local/qwen3 (must NOT coalesce with same-target).
+	handoffLocal := appendEvent(ProvenanceDropped, DropData{
+		Drops: []llm.Drop{
+			{
+				MessageIndex: 1,
+				FromProvider: "anthropic", FromModel: "claude-sonnet",
+				ToProvider: "local", ToModel: "qwen3",
+				Blocks: []string{string(llm.KindReasoning)},
+			},
+			{
+				MessageIndex: 3,
+				FromProvider: "local", FromModel: "qwen3",
+				ToProvider: "local", ToModel: "qwen3",
+				Blocks: []string{string(llm.KindReasoning)},
+			},
+		},
+	})
+
+	// 3. Cross-target handoff to a different target (openai/gpt-4o) must also be preserved.
+	handoffOpenAI := appendEvent(ProvenanceDropped, DropData{
+		Drops: []llm.Drop{
+			{
+				MessageIndex: 1,
+				FromProvider: "anthropic", FromModel: "claude-sonnet",
+				ToProvider: "openai", ToModel: "gpt-4o",
+				Blocks: []string{string(llm.KindReasoning)},
+			},
+		},
+	})
+
+	// 4. RecordStale events with non-empty Reason must NEVER be coalesced even
+	// if repeated for the same target.
+	staleTrim1 := appendEvent(ProvenanceDropped, DropData{
+		Reason: DropReasonRetentionTrim,
+		Drops:  sameTargetDrops("anthropic", "claude-sonnet", 1).Drops,
+	})
+	staleTrim2 := appendEvent(ProvenanceDropped, DropData{
+		Reason: DropReasonRetentionTrim,
+		Drops:  sameTargetDrops("anthropic", "claude-sonnet", 2).Drops,
+	})
+	staleEdit := appendEvent(ProvenanceDropped, DropData{
+		Reason: DropReasonHistoryEdit,
+		Drops:  sameTargetDrops("anthropic", "claude-sonnet", 2).Drops,
+	})
+
+	appendEvent(TurnEnd, nil)
+
+	kept, _, err := log.persistableEncoded()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotSeqs []int
+	for _, e := range kept {
+		if e.Type == ProvenanceDropped {
+			gotSeqs = append(gotSeqs, e.Seq)
+		}
+	}
+	wantSeqs := []int{
+		sameTargetKept.Seq,
+		handoffLocal.Seq,
+		handoffOpenAI.Seq,
+		staleTrim1.Seq,
+		staleTrim2.Seq,
+		staleEdit.Seq,
+	}
+	if len(gotSeqs) != len(wantSeqs) {
+		t.Fatalf("kept ProvenanceDropped seqs = %v, want %v", gotSeqs, wantSeqs)
+	}
+	for i := range wantSeqs {
+		if gotSeqs[i] != wantSeqs[i] {
+			t.Fatalf("kept ProvenanceDropped seqs = %v, want %v", gotSeqs, wantSeqs)
+		}
+	}
+}
+
+func TestPersistableEncodedPreservesMalformedProvenanceDropped(t *testing.T) {
+	// Construct a restored log containing a malformed ProvenanceDropped payload
+	// alongside normal same-target drops.
+	valid1, err := json.Marshal(sameTargetDrops("local", "qwen3", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid2, err := json.Marshal(sameTargetDrops("local", "qwen3", 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawEvents := []Event{
+		{Seq: 1, Type: TurnStart, Turn: 1},
+		{Seq: 2, Type: ProvenanceDropped, Turn: 1, Data: valid1},
+		{Seq: 3, Type: ProvenanceDropped, Turn: 1, Data: json.RawMessage(`{"drops":"not-an-array"}`)},
+		{Seq: 4, Type: ProvenanceDropped, Turn: 1, Data: valid2},
+		{Seq: 5, Type: TurnEnd, Turn: 1},
+	}
+	log, err := RestoreLog(rawEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kept, _, err := log.persistableEncoded()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotSeqs []int
+	for _, e := range kept {
+		if e.Type == ProvenanceDropped {
+			gotSeqs = append(gotSeqs, e.Seq)
+		}
+	}
+	// Seq 2 is superseded by Seq 4; Seq 3 (malformed) MUST be preserved.
+	wantSeqs := []int{3, 4}
+	if len(gotSeqs) != len(wantSeqs) || gotSeqs[0] != wantSeqs[0] || gotSeqs[1] != wantSeqs[1] {
+		t.Fatalf("kept ProvenanceDropped seqs = %v, want %v", gotSeqs, wantSeqs)
+	}
+}
+
+func TestSaveLoadCompactsBloatedRestoredSessionAndAvoidsTrim(t *testing.T) {
+	// Simulate a bloated session file from an older build: 30 turns with
+	// quadratic same-target ProvenanceDropped events (1+2+...+30 = 465 Drop entries).
+	var bloated []Event
+	seq := 0
+	next := func(typ Type, turn int, payload any) {
+		seq++
+		var raw json.RawMessage
+		if payload != nil {
+			b, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = b
+		}
+		bloated = append(bloated, Event{Seq: seq, Type: typ, Turn: turn, Data: raw})
+	}
+	for turn := 1; turn <= 30; turn++ {
+		next(TurnStart, turn, nil)
+		next(UserMessage, turn, MessageData{Message: llm.Message{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: fmt.Sprintf("turn %d", turn)}},
+		}})
+		next(ProvenanceDropped, turn, sameTargetDrops("local", "qwen3", turn))
+		next(AssistantMessage, turn, MessageData{Message: llm.Message{
+			Role:    llm.RoleAssistant,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: fmt.Sprintf("reply %d", turn)}},
+		}})
+		next(TurnEnd, turn, nil)
+	}
+
+	bloatedBytes := encodedLen(t, bloated)
+
+	restored, err := RestoreLog(bloated)
+	if err != nil {
+		t.Fatalf("RestoreLog: %v", err)
+	}
+
+	// Measure compacted size and set the store budget strictly smaller than the
+	// bloated size, so only compaction prevents trimming early turns.
+	keptEvents, perEvent, err := restored.persistableEncoded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactedBytes := arrayLen(perEvent)
+	if compactedBytes >= bloatedBytes/2 {
+		t.Fatalf("expected significant compaction: bloated=%d bytes, compacted=%d bytes", bloatedBytes, compactedBytes)
+	}
+	if len(keptEvents) != len(bloated)-29 {
+		t.Fatalf("kept %d events, want %d (29 superseded drops omitted)", len(keptEvents), len(bloated)-29)
+	}
+
+	store := NewStore(t.TempDir())
+	store.setLimits(compactedBytes, 0)
+	id := newID(t)
+	report, err := store.Save(id, restored)
+	if err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if report.TrimmedTurns != 0 || report.Oversize {
+		t.Fatalf("compacted session should fit without trimming: %+v", report)
+	}
+
+	reloaded, loadReport, err := store.Load(id)
+	if err != nil {
+		t.Fatalf("Load after compacted Save failed: %v", err)
+	}
+	if loadReport.Turns != 30 {
+		t.Fatalf("reloaded turns = %d, want 30", loadReport.Turns)
+	}
+	var dropEvents []Event
+	for _, e := range reloaded.Events() {
+		if e.Type == ProvenanceDropped {
+			dropEvents = append(dropEvents, e)
+		}
+	}
+	if len(dropEvents) != 1 {
+		t.Fatalf("reloaded ProvenanceDropped count = %d, want 1", len(dropEvents))
+	}
+	var data DropData
+	if err := json.Unmarshal(dropEvents[0].Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Drops) != 30 {
+		t.Fatalf("reloaded coalesced ProvenanceDropped has %d drops, want 30", len(data.Drops))
+	}
+}

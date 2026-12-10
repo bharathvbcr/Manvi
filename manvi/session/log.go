@@ -401,9 +401,26 @@ type Log struct {
 	// encodes only what was appended since the last one: an event is never
 	// changed once appended, and re-encoding a long session's every event
 	// each turn was the bulk of what a save cost. Empty for an event not yet
-	// needed, and always for a chunk, which is never saved. It can be shorter
-	// than events, and is only ever extended.
-	enc []json.RawMessage
+	// needed, always nil for a chunk or a superseded provenance drop, which
+	// are never saved. It can be shorter than events, and is only ever
+	// extended, in lockstep with encMeta.
+	enc     []json.RawMessage
+	encMeta []encMeta
+}
+
+// dropCoalesceKey identifies a family of empty-reason ProvenanceDropped events
+// whose newest entry supersedes earlier entries on disk.
+type dropCoalesceKey struct {
+	toProvider string
+	toModel    string
+	sameTarget bool
+}
+
+// encMeta holds save-time metadata derived once per event, aligned with Log.enc
+// so repeated saves avoid re-unmarshaling Event.Data.
+type encMeta struct {
+	coalesce    bool
+	coalesceKey dropCoalesceKey
 }
 
 // projection is DeriveMessages' answer, kept warm across appends. Guarded by
@@ -1004,10 +1021,11 @@ func (l *Log) snapshot() []Event {
 	return append([]Event(nil), l.events...)
 }
 
-// persistableEncoded returns the events a save writes — everything but stream
-// chunks — and each one's encoding, in order. Encodings made by an earlier call
-// are reused; the rest are made outside the lock, so appends are not held up by
-// a first save of a long log.
+// persistableEncoded returns the events a save writes — everything except
+// stream chunks and superseded provenance drops — and each one's encoding, in
+// order. Encodings and metadata made by an earlier call are reused; the rest
+// are computed outside the lock, so appends are not held up by a first save of
+// a long log.
 //
 // AssistantChunk is the stream of a reply the AssistantMessage that follows it
 // already holds whole, and the projection ignores it. Persisting it costs the
@@ -1016,15 +1034,52 @@ func (l *Log) snapshot() []Event {
 // scrubber redacted from the message back to disk in pieces, because an
 // exact-value scrubber cannot match a value split across fragments. Observers
 // still see every chunk live; only the file omits them.
+//
+// Similarly, PrepareHistoryFor emits a full ProvenanceDropped event on every
+// step for adapters that cannot replay their own reasoning, which grows
+// quadratically on disk. For each coalescing key (target provider, target
+// model, and whether all drops are same-target) among empty-reason drops, only
+// the newest event is persisted; earlier superseded events are omitted while
+// live observers still see every step. Events with a non-empty Reason
+// (RecordStale), cross-target handoffs to distinct targets, and malformed
+// payloads are always preserved.
 func (l *Log) persistableEncoded() ([]Event, []json.RawMessage, error) {
 	l.mu.RLock()
 	events := append([]Event(nil), l.events...)
 	known := l.enc
+	knownMeta := l.encMeta
 	l.mu.RUnlock()
 
-	fresh := make([]json.RawMessage, 0, len(events)-len(known))
+	freshMeta := make([]encMeta, 0, len(events)-len(known))
 	for _, event := range events[len(known):] {
-		if event.Type == AssistantChunk {
+		if event.Type == ProvenanceDropped {
+			freshMeta = append(freshMeta, classifyDropEvent(event.Data))
+		} else {
+			freshMeta = append(freshMeta, encMeta{})
+		}
+	}
+
+	var latest map[dropCoalesceKey]int
+	for i := range events {
+		var meta encMeta
+		if i < len(knownMeta) {
+			meta = knownMeta[i]
+		} else {
+			meta = freshMeta[i-len(knownMeta)]
+		}
+		if meta.coalesce {
+			if latest == nil {
+				latest = make(map[dropCoalesceKey]int)
+			}
+			latest[meta.coalesceKey] = i
+		}
+	}
+
+	fresh := make([]json.RawMessage, 0, len(events)-len(known))
+	for offset, event := range events[len(known):] {
+		idx := len(known) + offset
+		meta := freshMeta[offset]
+		if event.Type == AssistantChunk || (meta.coalesce && latest[meta.coalesceKey] != idx) {
 			fresh = append(fresh, nil)
 			continue
 		}
@@ -1039,6 +1094,7 @@ func (l *Log) persistableEncoded() ([]Event, []json.RawMessage, error) {
 	l.mu.Lock()
 	if len(l.enc) == len(known) {
 		l.enc = append(l.enc, fresh...)
+		l.encMeta = append(l.encMeta, freshMeta...)
 	}
 	l.mu.Unlock()
 
@@ -1048,14 +1104,68 @@ func (l *Log) persistableEncoded() ([]Event, []json.RawMessage, error) {
 		if event.Type == AssistantChunk {
 			continue
 		}
-		kept = append(kept, event)
-		if i < len(known) {
-			perEvent = append(perEvent, known[i])
+		var meta encMeta
+		if i < len(knownMeta) {
+			meta = knownMeta[i]
 		} else {
-			perEvent = append(perEvent, fresh[i-len(known)])
+			meta = freshMeta[i-len(knownMeta)]
 		}
+		if meta.coalesce && latest[meta.coalesceKey] != i {
+			continue
+		}
+		var raw json.RawMessage
+		if i < len(known) {
+			raw = known[i]
+		} else {
+			raw = fresh[i-len(known)]
+		}
+		if raw == nil {
+			encoded, err := json.Marshal(event)
+			if err != nil {
+				return nil, nil, fmt.Errorf("session: encoding event %d: %w", event.Seq, err)
+			}
+			raw = encoded
+		}
+		kept = append(kept, event)
+		perEvent = append(perEvent, raw)
 	}
 	return kept, perEvent, nil
+}
+
+// classifyDropEvent derives the save-time coalescing metadata for a
+// ProvenanceDropped event payload. Malformed payloads, RecordStale records
+// (non-empty Reason), empty drop lists, or events without a uniform target
+// pair are left uncoalesced.
+func classifyDropEvent(raw json.RawMessage) encMeta {
+	var data DropData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return encMeta{}
+	}
+	if data.Reason != "" || len(data.Drops) == 0 {
+		return encMeta{}
+	}
+	toProvider := data.Drops[0].ToProvider
+	toModel := data.Drops[0].ToModel
+	if toProvider == "" {
+		return encMeta{}
+	}
+	sameTarget := true
+	for _, d := range data.Drops {
+		if d.ToProvider != toProvider || d.ToModel != toModel {
+			return encMeta{}
+		}
+		if !d.SameTarget() {
+			sameTarget = false
+		}
+	}
+	return encMeta{
+		coalesce: true,
+		coalesceKey: dropCoalesceKey{
+			toProvider: toProvider,
+			toModel:    toModel,
+			sameTarget: sameTarget,
+		},
+	}
 }
 
 func cloneEvent(event Event) Event {

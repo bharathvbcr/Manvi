@@ -27,6 +27,14 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `session.Store.Save`: coalesce superseded empty-reason `ProvenanceDropped`
+  events on disk by target `(to_provider, to_model)` and same-target status
+  before evaluating `DefaultMaxBytes`, cutting persisted drop storage for long
+  local reasoning sessions from `O(N^2)` to `O(N)` and compacting previously
+  bloated session files on re-save. Live `session.Log` observers still receive
+  every per-step event, and `RecordStale` events (non-empty `reason`),
+  cross-target handoffs across distinct targets, and malformed payloads are
+  preserved.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
