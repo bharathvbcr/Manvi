@@ -303,12 +303,19 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 // context). serve.managedTurn therefore tells the agent to read the
 // repository's instruction files itself; they are content, not settings, so
 // reading them widens nothing.
+const (
+	defaultClaudeMaxTurns     = "50"
+	defaultClaudeMaxBudgetUSD = "10.00"
+)
+
 func claudeArgs(mode, session string) []string {
 	return []string{
 		"--print",
 		"--output-format", "stream-json",
 		"--input-format", "stream-json",
 		"--verbose",
+		"--max-turns", defaultClaudeMaxTurns,
+		"--max-budget-usd", defaultClaudeMaxBudgetUSD,
 		"--permission-mode", mode,
 		// Without this, `ask` silently becomes auto-deny. See the file comment.
 		"--permission-prompt-tool", "stdio",

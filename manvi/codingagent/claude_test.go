@@ -761,6 +761,8 @@ func TestClaudeLaunchLineKeepsItsApprovalSurfaceAndScopesRepositorySettings(t *t
 		"--output-format stream-json",
 		"--setting-sources user",
 		"--session-id session-1",
+		"--max-turns " + defaultClaudeMaxTurns,
+		"--max-budget-usd " + defaultClaudeMaxBudgetUSD,
 		"--print",
 		"--verbose",
 	} {
@@ -788,6 +790,9 @@ func TestClaudeResumeArgsSwapsOnlyTheSessionFlag(t *testing.T) {
 	}
 	if !strings.Contains(joined, "--permission-prompt-tool stdio") || !strings.Contains(joined, "--setting-sources user") {
 		t.Fatalf("resume dropped a load-bearing flag: %s", joined)
+	}
+	if !strings.Contains(joined, "--max-turns "+defaultClaudeMaxTurns) || !strings.Contains(joined, "--max-budget-usd "+defaultClaudeMaxBudgetUSD) {
+		t.Fatalf("resume dropped turn or budget ceiling flags: %s", joined)
 	}
 	if _, err := claudeResumeArgs([]string{"--print"}); err == nil {
 		t.Fatal("resume without a session flag was accepted")
