@@ -79,7 +79,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 		if err != nil {
 			return nil, err
 		}
-		id, err := p.Ledger.reserve(ctx, req.Model, amount)
+		id, err := p.Ledger.reserveFor(ctx, p.Inner.Name(), req.Model, amount)
 		if err != nil {
 			return nil, err
 		}

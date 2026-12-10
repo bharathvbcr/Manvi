@@ -837,7 +837,7 @@ func planTiers(table tierTable, cat tierCatalogue, capped bool, ceiling string) 
 				// the built provider before any child runs.
 				continue
 			}
-			rowCat, rowCapped = shipped, capped && r.Provider == anthropic.Name
+			rowCat, rowCapped = shipped, capped
 		}
 		capability, ok := rowCat.Capability(r.Model)
 		if !ok {
@@ -846,9 +846,8 @@ func planTiers(table tierTable, cat tierCatalogue, capped bool, ceiling string) 
 			continue
 		}
 		if _, priced := rowCat.PriceOf(r.Model); rowCapped && !priced {
-			errs = append(errs, fmt.Errorf("tier %s: %s=%q (%s) has no price, and %s caps spend: "+
-				"a request a capped run cannot price is refused", r.Tier, r.ModelKey, r.Model, r.ModelFrom,
-				envAnthropicBudget))
+			errs = append(errs, fmt.Errorf("tier %s: %s=%q (%s) has no price, and a budget cap is active: "+
+				"a request a capped run cannot price is refused", r.Tier, r.ModelKey, r.Model, r.ModelFrom))
 		}
 		plan, err := agent.PlanTierEffort(capability, r.Effort, ceiling)
 		if err != nil {
@@ -899,9 +898,9 @@ func planRoster(roster agents.Roster, capped bool, ceiling string) []error {
 				rosterKey, m.Name, m.Spec.Model, m.Spec.Provider))
 			continue
 		}
-		if _, priced := cat.PriceOf(m.Spec.Model); capped && m.Spec.Provider == anthropic.Name && !priced {
-			errs = append(errs, fmt.Errorf("%s: member %q runs %q, which has no price, and %s caps spend",
-				rosterKey, m.Name, m.Spec.Model, envAnthropicBudget))
+		if _, priced := cat.PriceOf(m.Spec.Model); capped && !priced {
+			errs = append(errs, fmt.Errorf("%s: member %q runs %q, which has no price, and a budget cap is active",
+				rosterKey, m.Name, m.Spec.Model))
 		}
 		if _, err := agent.PlanTierEffort(capability, m.Spec.Effort, ceiling); err != nil {
 			errs = append(errs, fmt.Errorf("%s: member %q effort %q on %s: %w",
@@ -918,26 +917,30 @@ func shippedCatalogue(provider string) (tierCatalogue, bool) {
 	case anthropic.Name:
 		return anthropicTiers{}, true
 	case gemini.Name:
-		return staticCatalogue{capability: gemini.Capability}, true
+		return staticCatalogue{capability: gemini.Capability, priceOf: gemini.PriceOf}, true
 	case xai.Name:
-		return staticCatalogue{capability: xai.Capability}, true
+		return staticCatalogue{capability: xai.Capability, priceOf: xai.PriceOf}, true
 	default:
 		return nil, false
 	}
 }
 
-// staticCatalogue is a shipped catalogue with no price table. A model in it is
-// served; none of them is priced, so a cap could not meter one — and no cap
-// meters these providers.
+// staticCatalogue wraps a provider's shipped capability and price functions.
 type staticCatalogue struct {
 	capability func(string) (llm.Capability, bool)
+	priceOf    func(string) (budget.Prices, bool)
 }
 
 func (s staticCatalogue) Capability(model string) (llm.Capability, bool) { return s.capability(model) }
-func (staticCatalogue) PriceOf(string) (budget.Prices, bool)             { return budget.Prices{}, false }
+func (s staticCatalogue) PriceOf(model string) (budget.Prices, bool) {
+	if s.priceOf == nil {
+		return budget.Prices{}, false
+	}
+	return s.priceOf(model)
+}
 
 // checkTiers resolves and checks the profile a session on provider will run,
-// against the shipped catalogue, the spend cap meterAnthropic reads, and the
+// against the shipped catalogue, the spend cap meterProvider reads, and the
 // session's effort ceiling. A session refuses to start on its error.
 func checkTiers(reg *flags.Registry, provider string) (tierTable, error) {
 	table, err := resolveTiers(reg, provider)
@@ -952,10 +955,9 @@ func checkTiers(reg *flags.Registry, provider string) (tierTable, error) {
 }
 
 // planAnthropicTiers checks a table against the shipped catalogue and the spend
-// cap meterAnthropic reads.
+// cap meterProvider reads.
 func planAnthropicTiers(table tierTable, ceiling string) (tierTable, error) {
-	capped := strings.TrimSpace(os.Getenv(envAnthropicBudget)) != ""
-	return planTiers(table, anthropicTiers{}, capped, ceiling)
+	return planTiers(table, anthropicTiers{}, budgetConfigured(), ceiling)
 }
 
 // checkMainTierFor refuses a main tier the catalogue does not hold, or the spend

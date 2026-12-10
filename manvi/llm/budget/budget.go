@@ -27,13 +27,15 @@ import (
 )
 
 const (
-	schemaVersion = 2
+	schemaVersion = 3
 	// maxInFlight bounds concurrent unresolved attempts, which is also the
 	// bound on what a crash can leave behind in the file.
 	maxInFlight = 256
 	// maxLedgerBytes rejects a file no valid ledger could grow to: settled
 	// attempts are folded into totals, so size tracks only what is in flight.
 	maxLedgerBytes = 1 << 20
+	// maxLimitNanoUSD is the upper bound on any single configured cap ($1M).
+	maxLimitNanoUSD = 1_000_000_000_000_000
 	// resolveTimeout bounds the ledger write that resolves an attempt. Those
 	// writes run after the request's own context may be gone, and a reservation
 	// must never be refunded merely because a deadline elapsed — a write that
@@ -56,6 +58,7 @@ var ErrExhausted = errors.New("budget exhausted")
 // Attempt is one in-flight HTTP attempt holding a reservation.
 type Attempt struct {
 	ID              uint64 `json:"id"`
+	Provider        string `json:"provider,omitempty"`
 	Model           string `json:"model"`
 	State           string `json:"state"`
 	ReservedNanoUSD int64  `json:"reserved_nano_usd"`
@@ -68,6 +71,24 @@ type Attempt struct {
 	// neither, and are judged by pid and StartedUnix alone.
 	Owner      string `json:"owner,omitempty"`
 	OwnerStart int64  `json:"owner_start,omitempty"`
+	// Day is the UTC calendar date ("YYYY-MM-DD") when this attempt was reserved.
+	Day string `json:"day,omitempty"`
+	// RunID identifies the run/session that owns this attempt.
+	RunID string `json:"run_id,omitempty"`
+}
+
+// Bucket tracks settled spend and retained reservations for one slice of the
+// ledger (a UTC calendar day, a run, or a provider).
+type Bucket struct {
+	SpentNanoUSD     int64 `json:"spent_nano_usd"`
+	RetainedNanoUSD  int64 `json:"retained_nano_usd"`
+	Settled          int64 `json:"settled"`
+	RetainedAttempts int64 `json:"retained_attempts"`
+}
+
+// CommittedNanoUSD is the bucket's settled plus retained spend.
+func (b Bucket) CommittedNanoUSD() int64 {
+	return b.SpentNanoUSD + b.RetainedNanoUSD
 }
 
 // Snapshot is the persisted ledger.
@@ -87,9 +108,12 @@ type Snapshot struct {
 	// reservation. The charge is recorded in full either way; a non-zero count
 	// means the reservation bound was too tight and the limit could have been
 	// passed by the difference.
-	Overruns int64     `json:"overruns"`
-	NextID   uint64    `json:"next_id"`
-	InFlight []Attempt `json:"in_flight"`
+	Overruns  int64             `json:"overruns"`
+	NextID    uint64            `json:"next_id"`
+	InFlight  []Attempt         `json:"in_flight"`
+	Daily     map[string]Bucket `json:"daily,omitempty"`
+	Runs      map[string]Bucket `json:"runs,omitempty"`
+	Providers map[string]Bucket `json:"providers,omitempty"`
 }
 
 // InFlightNanoUSD totals the reservations still awaiting resolution.
@@ -106,9 +130,97 @@ func (s Snapshot) CommittedNanoUSD() int64 {
 	return s.SpentNanoUSD + s.RetainedNanoUSD + s.InFlightNanoUSD()
 }
 
+// DayCommittedNanoUSD returns the spend, retained, and in-flight reservations
+// recorded against a UTC calendar date ("YYYY-MM-DD").
+func (s Snapshot) DayCommittedNanoUSD(day string) int64 {
+	total := s.Daily[day].CommittedNanoUSD()
+	for _, a := range s.InFlight {
+		if a.Day == day {
+			total += a.ReservedNanoUSD
+		}
+	}
+	return total
+}
+
+// RunCommittedNanoUSD returns the spend, retained, and in-flight reservations
+// recorded against runID.
+func (s Snapshot) RunCommittedNanoUSD(runID string) int64 {
+	total := s.Runs[runID].CommittedNanoUSD()
+	for _, a := range s.InFlight {
+		if a.RunID == runID {
+			total += a.ReservedNanoUSD
+		}
+	}
+	return total
+}
+
+// ProviderCommittedNanoUSD returns the spend, retained, and in-flight
+// reservations recorded against provider.
+func (s Snapshot) ProviderCommittedNanoUSD(provider string) int64 {
+	total := s.Providers[provider].CommittedNanoUSD()
+	for _, a := range s.InFlight {
+		if a.Provider == provider {
+			total += a.ReservedNanoUSD
+		}
+	}
+	return total
+}
+
+func cloneBuckets(m map[string]Bucket) map[string]Bucket {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]Bucket, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
 func (s Snapshot) clone() Snapshot {
 	s.InFlight = append([]Attempt(nil), s.InFlight...)
+	s.Daily = cloneBuckets(s.Daily)
+	s.Runs = cloneBuckets(s.Runs)
+	s.Providers = cloneBuckets(s.Providers)
 	return s
+}
+
+func recordBucketSpend(m *map[string]Bucket, key string, charge int64) {
+	if key == "" {
+		return
+	}
+	if *m == nil {
+		*m = map[string]Bucket{}
+	}
+	b := (*m)[key]
+	b.SpentNanoUSD += charge
+	b.Settled++
+	(*m)[key] = b
+}
+
+func recordBucketRetain(m *map[string]Bucket, key string, amount int64) {
+	if key == "" {
+		return
+	}
+	if *m == nil {
+		*m = map[string]Bucket{}
+	}
+	b := (*m)[key]
+	b.RetainedNanoUSD += amount
+	b.RetainedAttempts++
+	(*m)[key] = b
+}
+
+func (s *Snapshot) recordAttemptSpend(a Attempt, charge int64) {
+	recordBucketSpend(&s.Daily, a.Day, charge)
+	recordBucketSpend(&s.Runs, a.RunID, charge)
+	recordBucketSpend(&s.Providers, a.Provider, charge)
+}
+
+func (s *Snapshot) recordAttemptRetain(a Attempt, amount int64) {
+	recordBucketRetain(&s.Daily, a.Day, amount)
+	recordBucketRetain(&s.Runs, a.RunID, amount)
+	recordBucketRetain(&s.Providers, a.Provider, amount)
 }
 
 func (s Snapshot) find(id uint64) int {
@@ -124,6 +236,21 @@ func (s *Snapshot) remove(i int) Attempt {
 	a := s.InFlight[i]
 	s.InFlight = append(s.InFlight[:i], s.InFlight[i+1:]...)
 	return a
+}
+
+func validateBuckets(name string, m map[string]Bucket) error {
+	for k, b := range m {
+		if k == "" {
+			return fmt.Errorf("budget: empty %s bucket key", name)
+		}
+		if b.SpentNanoUSD < 0 || b.RetainedNanoUSD < 0 || b.Settled < 0 || b.RetainedAttempts < 0 {
+			return fmt.Errorf("budget: negative total in %s bucket %q", name, k)
+		}
+		if b.SpentNanoUSD > math.MaxInt64-b.RetainedNanoUSD {
+			return fmt.Errorf("budget: total overflows in %s bucket %q", name, k)
+		}
+	}
+	return nil
 }
 
 func validate(s Snapshot) error {
@@ -161,6 +288,46 @@ func validate(s Snapshot) error {
 		}
 		total += a.ReservedNanoUSD
 	}
+	if err := validateBuckets("daily", s.Daily); err != nil {
+		return err
+	}
+	if err := validateBuckets("runs", s.Runs); err != nil {
+		return err
+	}
+	if err := validateBuckets("providers", s.Providers); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Limits configures the spend caps a Ledger enforces atomically on every
+// reservation. At least one cap must be positive; zero leaves that axis
+// uncapped.
+type Limits struct {
+	// LifetimeNanoUSD caps cumulative spend across the entire ledger.
+	LifetimeNanoUSD int64
+	// DailyNanoUSD caps UTC daily spend ("YYYY-MM-DD").
+	DailyNanoUSD int64
+	// RunNanoUSD caps spend for RunID.
+	RunNanoUSD int64
+	// RunID identifies this process or session's run bucket. Empty defaults to
+	// the current process's run ID so multiple providers in one process share
+	// the same per-run budget.
+	RunID string
+	// Now returns the current time for UTC day bucketing. Nil uses time.Now.
+	Now func() time.Time
+}
+
+// ProcessRunID returns the default per-process run identifier shared across
+// providers opened without an explicit RunID.
+func ProcessRunID() string {
+	return ownerToken
+}
+
+func validateLimit(name string, v int64) error {
+	if v < 0 || v > maxLimitNanoUSD {
+		return fmt.Errorf("budget: %s limit %d nano-USD outside [0, $1M]", name, v)
+	}
 	return nil
 }
 
@@ -172,13 +339,29 @@ type Ledger struct {
 	// one-slot channel rather than a sync.Mutex because a Mutex cannot be
 	// abandoned: a caller whose context ended would otherwise sit in the
 	// queue for as long as whoever is ahead of it waits on the file lock.
-	turn  chan struct{}
-	path  string
-	limit int64
+	turn   chan struct{}
+	path   string
+	limits Limits
+	runID  string
+	now    func() time.Time
 }
 
-func newLedger(path string, limit int64) *Ledger {
-	return &Ledger{turn: make(chan struct{}, 1), path: path, limit: limit}
+func newLedger(path string, limits Limits) *Ledger {
+	runID := limits.RunID
+	if runID == "" {
+		runID = ProcessRunID()
+	}
+	nowFn := limits.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Ledger{
+		turn:   make(chan struct{}, 1),
+		path:   path,
+		limits: limits,
+		runID:  runID,
+		now:    nowFn,
+	}
 }
 
 // takeTurn waits for this handle's other goroutines, no longer than ctx allows.
@@ -196,31 +379,67 @@ func (l *Ledger) releaseTurn() { <-l.turn }
 // Open validates the ledger at path, creating its directory if needed. A
 // missing file is an empty ledger; a corrupt one is refused rather than reset.
 func Open(ctx context.Context, path string, limitNanoUSD int64) (*Ledger, error) {
+	if limitNanoUSD <= 0 || limitNanoUSD > maxLimitNanoUSD {
+		return nil, fmt.Errorf("budget: limit %d nano-USD outside (0, $1M]", limitNanoUSD)
+	}
+	return OpenWithLimits(ctx, path, Limits{LifetimeNanoUSD: limitNanoUSD})
+}
+
+// OpenWithLimits validates the ledger at path and enforces the configured
+// lifetime, UTC daily, and per-run caps atomically under the file lock.
+func OpenWithLimits(ctx context.Context, path string, limits Limits) (*Ledger, error) {
 	if path == "" || !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("budget: ledger path %q must be absolute", path)
 	}
-	if limitNanoUSD <= 0 || limitNanoUSD > 1_000_000_000_000_000 {
-		return nil, fmt.Errorf("budget: limit %d nano-USD outside (0, $1M]", limitNanoUSD)
+	if err := validateLimit("lifetime", limits.LifetimeNanoUSD); err != nil {
+		return nil, err
 	}
-	// #nosec G703 -- the ledger path is the operator's own (anthropicLedgerPath), refused above unless absolute.
+	if err := validateLimit("daily", limits.DailyNanoUSD); err != nil {
+		return nil, err
+	}
+	if err := validateLimit("per-run", limits.RunNanoUSD); err != nil {
+		return nil, err
+	}
+	if limits.LifetimeNanoUSD == 0 && limits.DailyNanoUSD == 0 && limits.RunNanoUSD == 0 {
+		return nil, errors.New("budget: at least one positive limit (lifetime, daily, or per-run) is required")
+	}
+	// #nosec G703 -- the ledger path is the operator's own, refused above unless absolute.
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	l := newLedger(path, limitNanoUSD)
+	l := newLedger(path, limits)
 	if _, err := l.Snapshot(ctx); err != nil {
 		return nil, err
 	}
 	return l, nil
 }
 
-// Limit is the cap this handle enforces.
-func (l *Ledger) Limit() int64 { return l.limit }
+// Limit is the lifetime cap this handle enforces (or the tightest active cap
+// when no lifetime cap is configured).
+func (l *Ledger) Limit() int64 {
+	if l.limits.LifetimeNanoUSD > 0 {
+		return l.limits.LifetimeNanoUSD
+	}
+	var tightest int64
+	for _, v := range []int64{l.limits.DailyNanoUSD, l.limits.RunNanoUSD} {
+		if v > 0 && (tightest == 0 || v < tightest) {
+			tightest = v
+		}
+	}
+	return tightest
+}
+
+// Limits returns the configured lifetime, daily, and per-run caps.
+func (l *Ledger) Limits() Limits { return l.limits }
+
+// RunID returns the run bucket identifier this handle records against.
+func (l *Ledger) RunID() string { return l.runID }
 
 // Path is the ledger file.
 func (l *Ledger) Path() string { return l.path }
 
-// Headroom is what may still be reserved: the limit less everything spent,
-// retained or in flight, and never below zero.
+// Headroom is what may still be reserved: the tightest remaining allowance
+// across all active caps (lifetime, UTC daily, per-run), never below zero.
 //
 // It reads the file as it stands, so an attempt left in flight by a process
 // that has since exited still counts against it. That errs towards refusing a
@@ -230,7 +449,26 @@ func (l *Ledger) Headroom(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return max(l.limit-s.CommittedNanoUSD(), 0), nil
+	day := l.now().UTC().Format("2006-01-02")
+	var headroom int64
+	have := false
+	tighten := func(rem int64) {
+		rem = max(rem, 0)
+		if !have || rem < headroom {
+			headroom = rem
+			have = true
+		}
+	}
+	if l.limits.LifetimeNanoUSD > 0 {
+		tighten(l.limits.LifetimeNanoUSD - s.CommittedNanoUSD())
+	}
+	if l.limits.DailyNanoUSD > 0 {
+		tighten(l.limits.DailyNanoUSD - s.DayCommittedNanoUSD(day))
+	}
+	if l.limits.RunNanoUSD > 0 {
+		tighten(l.limits.RunNanoUSD - s.RunCommittedNanoUSD(l.runID))
+	}
+	return headroom, nil
 }
 
 // Snapshot reads the current ledger, waiting for the file lock no longer than
@@ -248,14 +486,14 @@ func (l *Ledger) Snapshot(ctx context.Context) (Snapshot, error) {
 
 // Inspect reads a ledger without enforcing a limit, for reporting.
 func Inspect(ctx context.Context, path string) (Snapshot, error) {
-	l := newLedger(path, 1)
+	l := newLedger(path, Limits{LifetimeNanoUSD: 1})
 	return l.Snapshot(ctx)
 }
 
 // ReconcileAt reclaims the dead attempts in the ledger at path without
 // enforcing a limit, for an operator command that has none to hand.
 func ReconcileAt(ctx context.Context, path string) ([]Attempt, error) {
-	l := newLedger(path, 1)
+	l := newLedger(path, Limits{LifetimeNanoUSD: 1})
 	return l.Reconcile(ctx)
 }
 
@@ -328,6 +566,9 @@ func load(path string) (Snapshot, error) {
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
 		return Snapshot{}, fmt.Errorf("budget: ledger %s has trailing data", path)
 	}
+	if s.SchemaVersion == 2 {
+		s.SchemaVersion = schemaVersion
+	}
 	if s.InFlight == nil {
 		s.InFlight = []Attempt{}
 	}
@@ -395,6 +636,7 @@ func reclaimDead(s *Snapshot, gone func(Attempt) bool) []Attempt {
 			reclaimed = append(reclaimed, a)
 			s.RetainedNanoUSD += a.ReservedNanoUSD
 			s.RetainedAttempts++
+			s.recordAttemptRetain(a, a.ReservedNanoUSD)
 			continue
 		}
 		kept = append(kept, a)
@@ -418,6 +660,10 @@ func (l *Ledger) Reconcile(ctx context.Context) ([]Attempt, error) {
 }
 
 func (l *Ledger) reserve(ctx context.Context, model string, amount int64) (uint64, error) {
+	return l.reserveFor(ctx, "", model, amount)
+}
+
+func (l *Ledger) reserveFor(ctx context.Context, provider, model string, amount int64) (uint64, error) {
 	if model == "" || amount <= 0 {
 		return 0, errors.New("budget: a reservation needs a model and a positive amount")
 	}
@@ -427,17 +673,36 @@ func (l *Ledger) reserve(ctx context.Context, model string, amount int64) (uint6
 		if len(s.InFlight) >= maxInFlight {
 			return fmt.Errorf("budget: %d attempts already in flight", maxInFlight)
 		}
-		committed := s.CommittedNanoUSD()
-		if amount > l.limit-committed {
-			return fmt.Errorf("%w: this request may cost up to %s, and %s of the %s limit is already spent or reserved",
-				ErrExhausted, USD(amount), USD(committed), USD(l.limit))
+		now := l.now().UTC()
+		day := now.Format("2006-01-02")
+		if l.limits.LifetimeNanoUSD > 0 {
+			committed := s.CommittedNanoUSD()
+			if amount > l.limits.LifetimeNanoUSD-committed {
+				return fmt.Errorf("%w: this request may cost up to %s, and %s of the %s limit is already spent or reserved",
+					ErrExhausted, USD(amount), USD(committed), USD(l.limits.LifetimeNanoUSD))
+			}
+		}
+		if l.limits.DailyNanoUSD > 0 {
+			dayCommitted := s.DayCommittedNanoUSD(day)
+			if amount > l.limits.DailyNanoUSD-dayCommitted {
+				return fmt.Errorf("%w: this request may cost up to %s, and %s of the %s daily (%s UTC) limit is already spent or reserved",
+					ErrExhausted, USD(amount), USD(dayCommitted), USD(l.limits.DailyNanoUSD), day)
+			}
+		}
+		if l.limits.RunNanoUSD > 0 {
+			runCommitted := s.RunCommittedNanoUSD(l.runID)
+			if amount > l.limits.RunNanoUSD-runCommitted {
+				return fmt.Errorf("%w: this request may cost up to %s, and %s of the %s per-run limit is already spent or reserved",
+					ErrExhausted, USD(amount), USD(runCommitted), USD(l.limits.RunNanoUSD))
+			}
 		}
 		id = s.NextID
 		s.NextID++
 		s.InFlight = append(s.InFlight, Attempt{
-			ID: id, Model: model, State: stateReserved, ReservedNanoUSD: amount,
-			PID: os.Getpid(), StartedUnix: time.Now().Unix(),
+			ID: id, Provider: provider, Model: model, State: stateReserved, ReservedNanoUSD: amount,
+			PID: os.Getpid(), StartedUnix: now.Unix(),
 			Owner: ownerToken, OwnerStart: ownStartUnix(),
+			Day: day, RunID: l.runID,
 		})
 		return nil
 	})
@@ -481,12 +746,14 @@ func (l *Ledger) transportResult(ctx context.Context, id uint64, r transport.Att
 			a := s.remove(i)
 			s.RetainedNanoUSD += a.ReservedNanoUSD
 			s.RetainedAttempts++
+			s.recordAttemptRetain(a, a.ReservedNanoUSD)
 		case transport.AttemptAccepted:
 			s.InFlight[i].State = stateAccepted
 		case transport.AttemptUnknown:
 			a := s.remove(i)
 			s.RetainedNanoUSD += a.ReservedNanoUSD
 			s.RetainedAttempts++
+			s.recordAttemptRetain(a, a.ReservedNanoUSD)
 		default:
 			return fmt.Errorf("budget: invalid transport state %q", r.State)
 		}
@@ -511,6 +778,7 @@ func (l *Ledger) settle(ctx context.Context, id uint64, charge int64) error {
 		a := s.remove(i)
 		s.SpentNanoUSD += charge
 		s.Settled++
+		s.recordAttemptSpend(a, charge)
 		if charge > a.ReservedNanoUSD {
 			s.Overruns++
 		}
@@ -544,6 +812,7 @@ func (l *Ledger) retainAt(ctx context.Context, id uint64, bound int64) error {
 		}
 		s.RetainedNanoUSD += amount
 		s.RetainedAttempts++
+		s.recordAttemptRetain(a, amount)
 		return nil
 	})
 }
