@@ -1018,7 +1018,8 @@ func TestSocketRefusesAConfigurationThatCannotServeBeforeBinding(t *testing.T) {
 // of its ops, and the lane of every op it always served is as it was.
 func TestStdioServerDoesNotServeTheSocketOps(t *testing.T) {
 	for _, op := range opsOf(t, hostOpts()) {
-		if strings.HasPrefix(op, "serve.") {
+		switch op {
+		case OpServeStatus, OpServeStopAll, OpServeTakeover:
 			t.Fatalf("a stdio server advertises %s", op)
 		}
 	}

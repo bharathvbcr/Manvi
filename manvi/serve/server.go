@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -45,14 +46,15 @@ type Server struct {
 	// diagnostics is Options.Diagnostics; nil means os.Stderr.
 	diagnostics io.Writer
 
-	// out serializes writes. The read loop and every lane write to it (see
-	// lanes.go), and two goroutines interleaving partial lines would corrupt
-	// the stream in a way neither side could resynchronise.
-	mu  sync.Mutex
-	out *bufio.Writer
-	// laneErr is the first write failure a lane hit. A lane cannot return it
-	// to anyone, so Serve reports it when it ends.
-	laneErr error
+	// transport owns the bounded outbound NDJSON write queue and enforces write
+	// deadlines uniformly for stdio and socket modes without holding a mutex
+	// across blocking I/O.
+	transport Transport
+
+	// schedMu protects sched, the active keyed scheduler while Serve runs, so
+	// inline serve.cancel calls can abort queued or running jobs.
+	schedMu sync.Mutex
+	sched   *lanes
 
 	// chat holds per-conversation compaction ledgers and calibrators. It is
 	// what makes compaction one-way rather than recomputed each step.
@@ -100,6 +102,13 @@ type Options struct {
 	// answers on the wire: today the stack of a recovered panic. Nil means
 	// os.Stderr. It must not be the protocol stream.
 	Diagnostics io.Writer
+	// Transport overrides the outbound NDJSON transport. When nil, New builds a
+	// deadline-enforcing Transport over w using WriteStallTimeout.
+	Transport Transport
+	// WriteStallTimeout bounds how long a stalled consumer may block outbound
+	// writes before the server cancels its session context and exits. Zero uses
+	// the default write-stall timeout (socketWriteStall).
+	WriteStallTimeout time.Duration
 }
 
 // New builds a Server.
@@ -108,13 +117,17 @@ func New(w io.Writer, opts Options) *Server {
 	if posture == "" {
 		posture = PostureHost
 	}
+	transport := opts.Transport
+	if nilInterface(transport) {
+		transport = NewTransport(w, opts.WriteStallTimeout)
+	}
 	s := &Server{
 		hardRules:      opts.HardRules,
 		allowNeighbors: opts.AllowNeighbors,
 		allowSameDir:   opts.AllowSameDir,
 		posture:        posture,
 		subsystems:     opts.Subsystems,
-		out:            bufio.NewWriter(w),
+		transport:      transport,
 		diagnostics:    opts.Diagnostics,
 	}
 	router := &Router{handlers: map[string]Handler{}}
@@ -127,6 +140,7 @@ func New(w io.Writer, opts Options) *Server {
 		OpChatPrepare:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
 		OpChatSettle:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) },
 		OpChatForget:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) },
+		OpServeCancel:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.cancelOp(raw) },
 	}
 	for _, name := range ops {
 		if err := router.Register(name, builtins[name]); err != nil {
@@ -160,6 +174,7 @@ var ops = []string{
 	OpChatPrepare,
 	OpChatSettle,
 	OpChatForget,
+	OpServeCancel,
 }
 
 // Serve reads requests until r is exhausted or ctx is cancelled.
@@ -178,19 +193,31 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	stopFailWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-s.transport.Failed():
+			cancelServe()
+		case <-stopFailWatch:
+		}
+	}()
+
 	pool := newLanes(s)
-	// Every way out of the loop waits for the lanes: their requests were
-	// accepted, so each is owed its one response.
+	s.setScheduler(pool)
+	// Every way out of the loop waits for the scheduler: accepted requests are
+	// owed their one response (or cancel unwinding when the transport stalls).
 	defer func() {
 		pool.drain()
-		if flushErr := s.flush(); err == nil {
-			err = flushErr
+		s.setScheduler(nil)
+		if closeErr := s.transport.Close(); err == nil {
+			err = closeErr
 		}
-		s.mu.Lock()
-		if err == nil {
-			err = s.laneErr
+		if tErr := s.transport.Err(); err == nil {
+			err = tErr
 		}
-		s.mu.Unlock()
+		close(stopFailWatch)
+		cancelServe()
 	}()
 	reader := bufio.NewReaderSize(r, 64<<10)
 
@@ -205,7 +232,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 			line, _, err := readLine(reader, maxLineBytes)
 			select {
 			case lines <- readResult{line, err}:
-			case <-ctx.Done():
+			case <-serveCtx.Done():
 				return
 			}
 			if err != nil {
@@ -224,7 +251,10 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		var line []byte
 		var readErr error
 		select {
-		case <-ctx.Done():
+		case <-serveCtx.Done():
+			if tErr := s.transport.Err(); tErr != nil {
+				return tErr
+			}
 			return s.flush()
 		case rr, ok := <-lines:
 			if !ok {
@@ -287,13 +317,13 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		// a lane it could be overtaken by a later request and wait behind a
 		// slow one, for an answer that needs no work at all.
 		if lane := s.laneOf(req.Op); lane != "" {
-			if !pool.submit(ctx, lane, req) {
+			if !pool.submit(serveCtx, metaFor(req.Op), req) {
 				s.writeResponse(busy(req, lane))
 			} else {
 				continue
 			}
 		} else {
-			s.dispatch(ctx, req)
+			s.dispatch(serveCtx, req)
 		}
 		if err := s.flush(); err != nil {
 			return err
@@ -347,12 +377,25 @@ func recoveredTo(diagnostics io.Writer, fn func() (any, *Error)) (result any, op
 
 // dispatch runs one request and writes exactly one response.
 func (s *Server) dispatch(ctx context.Context, req Request) {
+	s.dispatchWithCancel(ctx, req, nil)
+}
+
+// dispatchJob runs one scheduled job and normalizes errors from explicit
+// serve.cancel into E_CANCELLED.
+func (s *Server) dispatchJob(ctx context.Context, job *laneJob) {
+	s.dispatchWithCancel(ctx, job.req, job)
+}
+
+func (s *Server) dispatchWithCancel(ctx context.Context, req Request, job *laneJob) {
 	diagnostics := s.diagnostics
 	if diagnostics == nil {
 		diagnostics = os.Stderr
 	}
 	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
+		if job != nil && job.cancelled.Load() {
+			opErr = &Error{Code: ErrCancelled, Message: "request was cancelled"}
+		}
 		s.writeResponse(Response{ID: req.ID, OK: false, Error: opErr})
 		return
 	}
@@ -368,6 +411,39 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 		return
 	}
 	s.writeResponse(Response{ID: req.ID, OK: true, Result: encoded})
+}
+
+func (s *Server) setScheduler(l *lanes) {
+	s.schedMu.Lock()
+	s.sched = l
+	s.schedMu.Unlock()
+}
+
+func (s *Server) cancelInFlight(id string) bool {
+	s.schedMu.Lock()
+	sched := s.sched
+	s.schedMu.Unlock()
+	if sched == nil {
+		return false
+	}
+	return sched.cancel(id)
+}
+
+func (s *Server) cancelOp(raw json.RawMessage) (any, *Error) {
+	var p ServeCancelParams
+	if len(raw) == 0 {
+		return nil, badRequest("serve.cancel requires params with a non-empty id")
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, badRequest("serve.cancel params: %v", err)
+	}
+	if p.ID == "" {
+		return nil, badRequest("serve.cancel requires a non-empty id")
+	}
+	return ServeCancelResult{
+		ID:        p.ID,
+		Cancelled: s.cancelInFlight(p.ID),
+	}, nil
 }
 
 func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {
@@ -424,32 +500,17 @@ func (s *Server) opLimits() map[string]OpLimit {
 	return limits
 }
 
-// writeResponse writes one terminal line for a request.
+// writeResponse enqueues one terminal line on the server's Transport.
 func (s *Server) writeResponse(resp Response) {
 	encoded, err := json.Marshal(resp)
 	if err != nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.out.Write(encoded)
-	_ = s.out.WriteByte('\n')
+	_ = s.transport.Send(append(encoded, '\n'))
 }
 
 func (s *Server) flush() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.out.Flush()
-}
-
-// flushLane flushes after a lane's response and keeps the first failure for
-// Serve to report.
-func (s *Server) flushLane() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.out.Flush(); err != nil && s.laneErr == nil {
-		s.laneErr = err
-	}
+	return s.transport.Flush()
 }
 
 // errLineTooLarge reports a request line past the cap.

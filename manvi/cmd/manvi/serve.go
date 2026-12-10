@@ -300,7 +300,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if listenPath != "" {
 		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed)
 	} else {
-		err = serve.New(os.Stdout, options).Serve(ctx, os.Stdin)
+		options.Transport = serve.NewTransport(os.Stdout, 0)
+		err = serve.New(nil, options).Serve(ctx, os.Stdin)
 	}
 	if managed != nil {
 		err = errors.Join(err, managed.Close())

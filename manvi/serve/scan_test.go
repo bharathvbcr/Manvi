@@ -743,7 +743,7 @@ func TestScanOpsAreServedOnTheirOwnLaneAndRefuseBadRoots(t *testing.T) {
 			t.Errorf("%s: %+v", r.ID, r)
 		}
 	}
-	if laneFor(OpScanGaps) != "scan" || laneFor(OpScanGet) != "scan" {
-		t.Fatal("scan ops share a lane with board traffic")
+	if laneFor(OpScanGaps) != "scan" || laneFor(OpScanGet) != "" || laneFor(OpScanCancel) != "" {
+		t.Fatalf("scan lanes = gaps:%q get:%q cancel:%q, want scan / inline / inline", laneFor(OpScanGaps), laneFor(OpScanGet), laneFor(OpScanCancel))
 	}
 }

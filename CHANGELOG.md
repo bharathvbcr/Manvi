@@ -23,9 +23,12 @@ under **Unreleased** in the same commit as the code.
 
 ### Added
 
+- `manvi serve` protocol: added inline `serve.cancel` (`OpServeCancel`), inline `work.verify.cancel` (`OpVerifyCancel`), and error code `E_CANCELLED` (`ErrCancelled`) while keeping `ProtocolVersion = 1`. Hosts can cancel queued or in-flight scheduled requests by correlation ID and stop running verification jobs (releasing their `CheckoutLease` within `verifyStopGrace`) without closing the connection.
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
 
 ### Changed
+
+- `manvi serve` scheduler and transport: replaced static prefix-based lane routing with an explicit operation metadata table (`execInline`, `execConcurrentRead`, `execKeyedSerial`) and per-request cancellation registry. `work.scan.get`, `work.scan.cancel`, `serve.cancel`, and `work.verify.cancel` execute inline; `policy.check.file`, `work.tasks.organize`, and `work.tasks.suggest` execute concurrently on the bounded `read` pool; all `store.WorkbenchMethods()` serialize in arrival order on the `work` key. Both stdio and unix socket modes now share one `Transport` abstraction with a bounded write queue and write-stall deadline enforcement.
 
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,

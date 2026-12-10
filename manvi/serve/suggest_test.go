@@ -381,7 +381,7 @@ func (c *cancelStore) Workbench(ctx context.Context, m string, in json.RawMessag
 }
 
 func TestSuggestIsServedAsAHostOp(t *testing.T) {
-	if laneFor(OpTasksSuggest) != "work" {
+	if laneFor(OpTasksSuggest) != "read" {
 		t.Fatalf("lane = %q", laneFor(OpTasksSuggest))
 	}
 }

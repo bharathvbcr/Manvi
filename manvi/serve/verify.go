@@ -56,6 +56,8 @@ const (
 	OpVerifyTask = "work.verify.task"
 	// OpVerifyGet reads a verification record.
 	OpVerifyGet = "work.verify.get"
+	// OpVerifyCancel cancels a running verification job.
+	OpVerifyCancel = "work.verify.cancel"
 
 	// verifyEvidenceType is the dc-store evidence type a record is stored under.
 	// Evidence rows are append-only; the newest row for a request_id is its
@@ -160,6 +162,7 @@ type VerifyRunner struct {
 }
 
 type verifyJob struct {
+	itemID string
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -198,6 +201,18 @@ type VerifyTaskParams struct {
 type VerifyGetParams struct {
 	ItemID    string `json:"item_id"`
 	RequestID string `json:"request_id,omitempty"`
+}
+
+// VerifyCancelParams is the work.verify.cancel request.
+type VerifyCancelParams struct {
+	RequestID string `json:"request_id"`
+	ItemID    string `json:"item_id,omitempty"`
+}
+
+// VerifyCancelResult is work.verify.cancel's answer.
+type VerifyCancelResult struct {
+	RequestID string `json:"request_id"`
+	Cancelled bool   `json:"cancelled"`
 }
 
 // VerifyChanges describes the change set the verdict is about.
@@ -395,7 +410,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.deps.Timeout)
-	job := &verifyJob{cancel: cancel, done: make(chan struct{})}
+	job := &verifyJob{itemID: params.ItemID, cancel: cancel, done: make(chan struct{})}
 	r.jobs[params.RequestID] = job
 	r.wg.Add(1)
 	handedOver = true
@@ -505,6 +520,29 @@ func (r *VerifyRunner) Get(ctx context.Context, raw json.RawMessage) (VerifyResu
 		return VerifyResult{}, &store.WorkbenchError{Code: "not_found", Message: "no verification record for that item and request"}
 	}
 	return VerifyResult{Record: *record, Replayed: true}, nil
+}
+
+// Cancel stops a running verification job by request_id without blocking.
+// The job's bounded execution goroutine settles and releases its CheckoutLease
+// within verifyStopGrace.
+func (r *VerifyRunner) Cancel(raw json.RawMessage) (VerifyCancelResult, error) {
+	var params VerifyCancelParams
+	if err := decodeStrict(raw, &params); err != nil {
+		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+	}
+	if strings.TrimSpace(params.RequestID) == "" || len(params.RequestID) > 128 || len(params.ItemID) > 128 {
+		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: "request_id is required"}
+	}
+	r.mu.Lock()
+	job := r.jobs[params.RequestID]
+	if job == nil || (params.ItemID != "" && job.itemID != params.ItemID) {
+		r.mu.Unlock()
+		return VerifyCancelResult{RequestID: params.RequestID, Cancelled: false}, nil
+	}
+	cancel := job.cancel
+	r.mu.Unlock()
+	cancel()
+	return VerifyCancelResult{RequestID: params.RequestID, Cancelled: true}, nil
 }
 
 // lookupLocked finds the newest stored record for an item, optionally for one

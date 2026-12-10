@@ -43,6 +43,8 @@ var contractTypes = map[string]reflect.Type{
 	"ScanView":           reflect.TypeFor[ScanView](),
 	"VerifyTaskParams":   reflect.TypeFor[VerifyTaskParams](),
 	"VerifyGetParams":    reflect.TypeFor[VerifyGetParams](),
+	"VerifyCancelParams": reflect.TypeFor[VerifyCancelParams](),
+	"VerifyCancelResult": reflect.TypeFor[VerifyCancelResult](),
 	"VerifyResult":       reflect.TypeFor[VerifyResult](),
 	"SuggestParams":      reflect.TypeFor[SuggestParams](),
 	"SuggestResult":      reflect.TypeFor[SuggestResult](),
@@ -66,6 +68,8 @@ var contractTypes = map[string]reflect.Type{
 	"ServeStopAllParams":  reflect.TypeFor[ServeStopAllParams](),
 	"ServeStopAllResult":  reflect.TypeFor[ServeStopAllResult](),
 	"ServeTakeoverResult": reflect.TypeFor[ServeTakeoverResult](),
+	"ServeCancelParams":   reflect.TypeFor[ServeCancelParams](),
+	"ServeCancelResult":   reflect.TypeFor[ServeCancelResult](),
 	// The host-only one-shot completion: work.assist.complete.
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),

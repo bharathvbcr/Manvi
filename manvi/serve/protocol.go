@@ -144,6 +144,9 @@ const (
 	// controlling client and this connection is not it. Retryable: the slot frees
 	// when that client disconnects, and serve.takeover replaces it on purpose.
 	ErrControllerBusy = "E_CONTROLLER_BUSY"
+	// ErrCancelled means the request was cancelled before it completed, via
+	// serve.cancel.
+	ErrCancelled = "E_CANCELLED"
 )
 
 // Operations.
@@ -183,7 +186,21 @@ const (
 	OpServeStatus   = "serve.status"
 	OpServeStopAll  = "serve.stop_all"
 	OpServeTakeover = "serve.takeover"
+	// OpServeCancel cancels a queued or in-flight scheduled request by id.
+	OpServeCancel = "serve.cancel"
 )
+
+// ServeCancelParams is serve.cancel's request.
+type ServeCancelParams struct {
+	// ID is the correlation id of the request to cancel.
+	ID string `json:"id"`
+}
+
+// ServeCancelResult is serve.cancel's answer.
+type ServeCancelResult struct {
+	ID        string `json:"id"`
+	Cancelled bool   `json:"cancelled"`
+}
 
 // HelloParams is what the host declares about itself.
 type HelloParams struct {

@@ -776,7 +776,7 @@ func TestVerifyOpsAreRegisteredOnlyWithARunner(t *testing.T) {
 	h := newVerifyHarness(t, []string{"adds A"}, nil)
 	with := opsOf(t, Options{Modules: []Module{WorkbenchModule{Client: h.client, Verify: h.runner}}})
 	without := opsOf(t, Options{Modules: []Module{WorkbenchModule{Client: h.client}}})
-	for _, op := range []string{OpVerifyTask, OpVerifyGet} {
+	for _, op := range []string{OpVerifyTask, OpVerifyGet, OpVerifyCancel} {
 		if !slices.Contains(with, op) || slices.Contains(without, op) {
 			t.Fatalf("%s advertised with=%v without=%v", op, slices.Contains(with, op), slices.Contains(without, op))
 		}

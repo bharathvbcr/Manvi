@@ -3,90 +3,144 @@ package serve
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 )
 
-// Dispatch model.
+// Dispatch model: keyed execution scheduler.
 //
-// The read loop never runs an operation that can block. Cheap operations —
-// hello, the policy checks, chat bookkeeping, stopping a managed run, and
-// waking one — are answered inline, in arrival order. Everything else runs on
-// a lane: one
-// goroutine per operation family, taking its requests in arrival order (assist,
-// whose calls are independent, has a few: see laneWidth).
+// Operations are classified explicitly by opMetadata rather than by static
+// string prefixes, so a new operation cannot accidentally inherit head-of-line
+// blocking from an unrelated family:
 //
-// This replaced fully serial dispatch, under which one slow call held every
-// other one: a capability.probe allowed ten minutes, or a managed.prepare
-// waiting on a provider's handshake, and work.runs.managed.stop — an instant
-// cancel — sat unanswered behind it. A host that timed out then tore the whole
-// sidecar down, taking every managed session it hosted with it.
+//   - execInline: instant control and cheap stateless ops answered directly on
+//     the read loop (hello, policy.check.command, chat.*, serve.status,
+//     serve.takeover, serve.cancel, work.scan.get, work.scan.cancel,
+//     work.verify.cancel, work.runs.managed.stop/wake/follow).
+//   - execConcurrentRead: bounded worker pools for independent read-only or
+//     model-assist calls (policy.check.file, work.tasks.organize,
+//     work.tasks.suggest, devmap.*, work.assist.complete).
+//   - execKeyedSerial: 1-wide FIFO queues keyed by resource domain so pipelined
+//     mutations (all store.WorkbenchMethods() on "work", managed lifecycle on
+//     "managed", scan claim on "scan", etc.) never reorder.
 //
-// Lanes keep the two properties serial dispatch had for free:
-//
-//   - Order within a family. Two workbench writes a host pipelines still run in
-//     the order it sent them, so nothing that relied on serial execution of
-//     store operations can observe a reordering.
-//   - A bound. The number of goroutines is the number of lanes, fixed at
-//     build time, and each lane queues at most laneQueue requests. A request
-//     that finds its lane's queue full is answered E_BUSY at once rather than
-//     buffered without limit.
-//
-// Responses are correlated by id, as protocol.go has always stated: a host
-// with calls on two lanes can see the later one answered first.
-//
-// Each lane request runs under its own deadline, derived from the server
-// context, so a stuck dependency costs one request rather than its lane
-// forever. Work an operation hands to a background job — a managed run, an
-// enhancement — runs on its own context and is not bounded by the request's.
+// Every scheduled request is tracked in the scheduler's per-request
+// cancellation registry so serve.cancel aborts both queued and running jobs
+// and guarantees every accepted request receives exactly one NDJSON response.
 
-// laneQueue is how many requests one lane holds beyond the one it is running.
+// laneQueue is how many requests one scheduler lane holds waiting beyond the
+// ones currently running.
 const laneQueue = 32
 
-// laneFor names the lane op runs on, or "" for inline.
+// concurrentReadWidth bounds concurrent workers on a shared concurrent-read
+// pool so a hostile host cannot spawn unbounded goroutines.
+const concurrentReadWidth = 8
+
+type execClass int
+
+const (
+	execInline execClass = iota
+	execConcurrentRead
+	execKeyedSerial
+)
+
+// opMeta declares an operation's execution class, lane/key name (reported in
+// hello.op_limits), concurrency width, and server-side deadline.
+type opMeta struct {
+	class    execClass
+	lane     string
+	deadline time.Duration
+	width    int
+}
+
+var (
+	opMetadata = buildOpMetadata()
+	// defaultModuleMeta is the fallback for dynamically registered module ops
+	// not present in the built-in metadata table.
+	defaultModuleMeta = opMeta{
+		class:    execKeyedSerial,
+		lane:     "module",
+		deadline: 2 * time.Minute,
+		width:    1,
+	}
+)
+
+func buildOpMetadata() map[string]opMeta {
+	m := map[string]opMeta{
+		// Inline operations: instant control, cancel, and cheap stateless ops.
+		OpHello:              {class: execInline},
+		OpPolicyCheckCommand: {class: execInline},
+		OpChatPrepare:        {class: execInline},
+		OpChatSettle:         {class: execInline},
+		OpChatForget:         {class: execInline},
+		opManagedStop:        {class: execInline},
+		opManagedWake:        {class: execInline},
+		opManagedFollow:      {class: execInline},
+		OpServeStatus:        {class: execInline},
+		OpServeTakeover:      {class: execInline},
+		OpServeCancel:        {class: execInline},
+		OpScanGet:            {class: execInline},
+		OpScanCancel:         {class: execInline},
+		OpVerifyCancel:       {class: execInline},
+
+		// Concurrent read operations: bounded parallel worker pools.
+		OpPolicyCheckFile:    {class: execConcurrentRead, lane: "read", deadline: 30 * time.Second, width: concurrentReadWidth},
+		OpTasksOrganize:      {class: execConcurrentRead, lane: "read", deadline: time.Minute, width: concurrentReadWidth},
+		OpTasksSuggest:       {class: execConcurrentRead, lane: "read", deadline: time.Minute, width: concurrentReadWidth},
+		OpWorkAssistComplete: {class: execConcurrentRead, lane: "assist", deadline: enhancementJobTimeout + 30*time.Second, width: assistLaneWidth},
+
+		// Keyed serial operations: strictly FIFO per resource key.
+		OpDevmapStatus:                {class: execKeyedSerial, lane: "devmap", deadline: time.Minute, width: 1},
+		OpDevmapQuery:                 {class: execKeyedSerial, lane: "devmap", deadline: time.Minute, width: 1},
+		OpServeStopAll:                {class: execKeyedSerial, lane: "control", deadline: maxStopAllWait + 30*time.Second, width: 1},
+		OpCapabilityProbe:             {class: execKeyedSerial, lane: "local", deadline: time.Duration(maxProbeTimeoutMS)*time.Millisecond + 30*time.Second, width: 1},
+		OpLocalScan:                   {class: execKeyedSerial, lane: "local", deadline: 45 * time.Second, width: 1},
+		OpWorkRefine:                  {class: execKeyedSerial, lane: "refine", deadline: enhancementJobTimeout + 30*time.Second, width: 1},
+		opManagedContinue:             {class: execKeyedSerial, lane: "managed-continue", deadline: time.Minute, width: 1},
+		"work.runs.managed.prepare":   {class: execKeyedSerial, lane: "managed", deadline: 3 * time.Minute, width: 1},
+		"work.runs.managed.activate":  {class: execKeyedSerial, lane: "managed", deadline: time.Minute, width: 1},
+		OpScanGaps:                    {class: execKeyedSerial, lane: "scan", deadline: time.Minute, width: 1},
+		OpVerifyTask:                  {class: execKeyedSerial, lane: "work", deadline: time.Minute, width: 1},
+		OpVerifyGet:                   {class: execKeyedSerial, lane: "work", deadline: time.Minute, width: 1},
+		"work.enhancements.generate":  {class: execKeyedSerial, lane: "work", deadline: time.Minute, width: 1},
+		"work.enhancements.wake":      {class: execKeyedSerial, lane: "work", deadline: time.Minute, width: 1},
+		"work.enhancements.worker":    {class: execKeyedSerial, lane: "work", deadline: time.Minute, width: 1},
+		"work.enhancements.configuration": {class: execKeyedSerial, lane: "work", deadline: time.Minute, width: 1},
+		OpHarnessResolve:              {class: execKeyedSerial, lane: "module", deadline: 2 * time.Minute, width: 1},
+	}
+	// Every workbench store method (all mutating ops and store reads that may
+	// follow pipelined mutations) is explicitly classified as keyed serial on
+	// the "work" key so pipelined writes never reorder.
+	for _, method := range store.WorkbenchMethods() {
+		m["work."+method] = opMeta{
+			class:    execKeyedSerial,
+			lane:     "work",
+			deadline: time.Minute,
+			width:    1,
+		}
+	}
+	return m
+}
+
+// metaFor returns the explicit execution metadata for op, or defaultModuleMeta
+// for dynamically registered module operations.
+func metaFor(op string) opMeta {
+	if meta, ok := opMetadata[op]; ok {
+		return meta
+	}
+	return defaultModuleMeta
+}
+
+// laneFor names the lane/key op runs on, or "" for inline.
 func laneFor(op string) string {
-	switch op {
-	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpChatPrepare, OpChatSettle, OpChatForget,
-		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover:
-		// serve.status only reads, and serve.takeover on a controlling connection
-		// only says it already controls: neither may queue behind a slow lane.
+	meta := metaFor(op)
+	if meta.class == execInline {
 		return ""
-	case OpServeStopAll:
-		// It waits, up to a bound, for the jobs it cancelled to end. A lane of its
-		// own, so it neither holds the read loop nor queues behind a prepare.
-		return "control"
-	case OpCapabilityProbe, OpLocalScan:
-		return "local"
 	}
-	switch {
-	case op == OpWorkRefine:
-		// One model call that outlives the work lane's minute: on its own lane it
-		// cannot hold the board reads and writes queued behind it.
-		return "refine"
-	case op == OpWorkAssistComplete:
-		// A model call of the host's own, independent of the refine and
-		// enhancement slots. Its lane runs assistLaneWidth calls at once (see
-		// laneWidth), so the second does not wait for the first.
-		return "assist"
-	case op == opManagedContinue:
-		// It waits for the drive loop to write the follow-up, which is bounded by
-		// continueSendBudget. Behind a prepare's handshake (up to three minutes) it
-		// would not be answered inside its own deadline, so it has its own lane.
-		return "managed-continue"
-	case strings.HasPrefix(op, "devmap."):
-		return "devmap"
-	case strings.HasPrefix(op, "work.scan."):
-		// Its own lane: a scan claim checks the index and must not queue
-		// behind, or hold up, board reads and writes.
-		return "scan"
-	case strings.HasPrefix(op, "work.runs.managed."):
-		return "managed"
-	case strings.HasPrefix(op, "work."):
-		return "work"
-	default:
-		return "module"
-	}
+	return meta.lane
 }
 
 // laneOf is laneFor for an op this server serves, and inline for one it does
@@ -111,102 +165,154 @@ const opManagedWake = "work.runs.managed.wake"
 // miss the moment the turn ends.
 const opManagedFollow = "work.runs.managed.follow"
 
-// laneWidth is how many requests a lane runs at once. Every lane but assist is
-// one: that is what keeps order within a family. Assist calls are independent
-// model calls with no order to keep, and the runner bounds them to
-// maxAssistInFlight; the lane is one wider so the call over the bound reaches
-// the handler and is refused at once rather than queued behind the others.
-func laneWidth(name string) int {
-	if name == "assist" {
-		return assistLaneWidth
+func laneWidthFor(meta opMeta) int {
+	if meta.class == execConcurrentRead {
+		if meta.width > 0 {
+			return meta.width
+		}
+		return concurrentReadWidth
 	}
 	return 1
 }
 
-// deadlineFor bounds one lane request. A variable so a test can shorten it.
+// deadlineFor bounds one scheduled request. A variable so a test can shorten it.
 var deadlineFor = opDeadline
 
-// opDeadline is each operation's own worst case with headroom, so the deadline
-// only ever ends a request that is stuck.
+// opDeadline returns the operation's configured deadline from opMetadata.
 func opDeadline(op string) time.Duration {
-	switch {
-	case op == OpCapabilityProbe:
-		return time.Duration(maxProbeTimeoutMS)*time.Millisecond + 30*time.Second
-	case op == OpLocalScan:
-		return 45 * time.Second
-	case op == "work.runs.managed.prepare":
-		// Claim and provider start: two bounded store calls, a version probe
-		// and a handshake of up to 30s. The job itself outlives this.
-		return 3 * time.Minute
-	case op == OpWorkRefine:
-		// The model call (enhancementJobTimeout) plus the grounding and board reads around it.
-		return enhancementJobTimeout + 30*time.Second
-	case op == OpWorkAssistComplete:
-		// The model call (enhancementJobTimeout) plus provider resolution around it.
-		return enhancementJobTimeout + 30*time.Second
-	case op == OpServeStopAll:
-		// The longest wait the op accepts (maxStopAllWait) plus the cancels around it.
-		return maxStopAllWait + 30*time.Second
-	case strings.HasPrefix(op, "devmap."), strings.HasPrefix(op, "work."):
-		return time.Minute
-	default:
-		return 2 * time.Minute
-	}
+	return metaFor(op).deadline
 }
+
+const (
+	jobQueued int32 = iota
+	jobRunning
+	jobCancelledQueued
+)
 
 type laneJob struct {
-	ctx context.Context
-	req Request
+	ctx       context.Context
+	cancel    context.CancelFunc
+	req       Request
+	state     atomic.Int32
+	cancelled atomic.Bool
 }
 
-// lanes runs lane requests. The zero value is unusable; build with newLanes.
+// lanes is the keyed execution scheduler and per-request cancellation registry.
+// The zero value is unusable; build with newLanes.
 type lanes struct {
-	s      *Server
-	mu     sync.Mutex
-	queues map[string]chan laneJob
-	closed bool
-	wg     sync.WaitGroup
+	s        *Server
+	mu       sync.Mutex
+	queues   map[string]chan *laneJob
+	inFlight map[string][]*laneJob
+	closed   bool
+	wg       sync.WaitGroup
 }
 
 func newLanes(s *Server) *lanes {
-	return &lanes{s: s, queues: map[string]chan laneJob{}}
+	return &lanes{
+		s:        s,
+		queues:   map[string]chan *laneJob{},
+		inFlight: map[string][]*laneJob{},
+	}
 }
 
-// submit queues req on its lane, starting the lane on first use. It reports
-// false when the lane is full or the server is draining; the caller answers
-// E_BUSY.
-func (l *lanes) submit(ctx context.Context, name string, req Request) bool {
+// submit queues req on its lane/key, starting its bounded worker(s) on first
+// use, and registers it for serve.cancel. It reports false when the lane is
+// full or the scheduler is draining; the caller answers E_BUSY.
+func (l *lanes) submit(ctx context.Context, meta opMeta, req Request) bool {
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	job := &laneJob{
+		ctx:    jobCtx,
+		cancel: jobCancel,
+		req:    req,
+	}
+
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.closed {
+		l.mu.Unlock()
+		jobCancel()
 		return false
 	}
-	q, ok := l.queues[name]
+	q, ok := l.queues[meta.lane]
 	if !ok {
-		q = make(chan laneJob, laneQueue)
-		l.queues[name] = q
-		// The lane outlives the request that started it and serves every later
-		// job on it; each job carries its own ctx, which run honours.
-		for range laneWidth(name) {
+		q = make(chan *laneJob, laneQueue)
+		l.queues[meta.lane] = q
+		// Workers outlive the request that started them and serve every later
+		// job on this key/pool; each job carries its own ctx, which run honours.
+		for range laneWidthFor(meta) {
 			l.wg.Add(1)
 			go l.run(q) //nolint:contextcheck // server-lifetime worker; see above
 		}
 	}
 	select {
-	case q <- laneJob{ctx: ctx, req: req}:
+	case q <- job:
+		l.inFlight[req.ID] = append(l.inFlight[req.ID], job)
+		l.mu.Unlock()
 		return true
 	default:
+		l.mu.Unlock()
+		jobCancel()
 		return false
 	}
 }
 
-func (l *lanes) run(q chan laneJob) {
+// cancel aborts any queued or running scheduled job(s) matching id. Queued jobs
+// are answered E_CANCELLED immediately and skipped by their worker; running
+// jobs have their context cancelled and return E_CANCELLED when their handler
+// unwinds.
+func (l *lanes) cancel(id string) bool {
+	l.mu.Lock()
+	jobs := l.inFlight[id]
+	if len(jobs) == 0 {
+		l.mu.Unlock()
+		return false
+	}
+	delete(l.inFlight, id)
+	l.mu.Unlock()
+
+	for _, job := range jobs {
+		job.cancelled.Store(true)
+		if job.state.CompareAndSwap(jobQueued, jobCancelledQueued) {
+			job.cancel()
+			l.s.writeResponse(cancelledResponse(job.req.ID))
+			continue
+		}
+		job.cancel()
+	}
+	return true
+}
+
+func (l *lanes) finishJob(job *laneJob) {
+	l.mu.Lock()
+	if list := l.inFlight[job.req.ID]; len(list) > 0 {
+		kept := list[:0]
+		for _, candidate := range list {
+			if candidate != job {
+				kept = append(kept, candidate)
+			}
+		}
+		if len(kept) == 0 {
+			delete(l.inFlight, job.req.ID)
+		} else {
+			l.inFlight[job.req.ID] = kept
+		}
+	}
+	l.mu.Unlock()
+	job.cancel()
+}
+
+func (l *lanes) run(q chan *laneJob) {
 	defer l.wg.Done()
 	for job := range q {
-		ctx, cancel := context.WithTimeout(job.ctx, deadlineFor(job.req.Op))
-		l.s.dispatch(ctx, job.req)
-		cancel()
-		l.s.flushLane()
+		if !job.state.CompareAndSwap(jobQueued, jobRunning) {
+			// Cancelled while queued; E_CANCELLED was already sent.
+			l.finishJob(job)
+			continue
+		}
+		ctx, cancelTimeout := context.WithTimeout(job.ctx, deadlineFor(job.req.Op))
+		l.s.dispatchJob(ctx, job)
+		cancelTimeout()
+		l.finishJob(job)
 	}
 }
 
@@ -232,5 +338,12 @@ func busy(req Request, lane string) Response {
 		Code:      ErrBusy,
 		Message:   fmt.Sprintf("the %s lane already has %d requests waiting; retry when an earlier one is answered", lane, laneQueue),
 		Retryable: true,
+	}}
+}
+
+func cancelledResponse(id string) Response {
+	return Response{ID: id, OK: false, Error: &Error{
+		Code:    ErrCancelled,
+		Message: "request was cancelled",
 	}}
 }
