@@ -1,9 +1,15 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // Measured against Qwen3.8-27B's own tokenizer, the byte heuristic runs about
@@ -95,5 +101,173 @@ func TestCalibrationLetsMoreHistorySurvive(t *testing.T) {
 	if calibrated.Before >= uncalibrated.Before {
 		t.Fatalf("calibrated estimate %d not below uncalibrated %d",
 			calibrated.Before, uncalibrated.Before)
+	}
+}
+
+// Two sequential agent.NewLoop instances sharing one *Calibrator via
+// Config.Calibrator retain the ratio learned on turn 1 and perform zero
+// premature compactions on turn 2 step 1. Without a shared calibrator (nil
+// Config.Calibrator), turn 2 resets to ratio 1.0 and prematurely compacts the
+// turn 1 tool results.
+func TestSharedCalibratorPreventsPrematureCompactionAcrossTurns(t *testing.T) {
+	runTwoTurns := func(t *testing.T, shareCalibrator bool) ([]llm.ResultKey, *Calibrator) {
+		t.Helper()
+		log := session.NewLog()
+		cap := llm.Capability{
+			Provider: "replay", Model: "local-qwen",
+			ContextWindow: 7168, MaxOutputTokens: 1024,
+			SupportsTools: true, SupportsStreaming: true,
+		}
+
+		// Two large multi-line tool results (~3300 raw est tokens each) plus
+		// four small tail results push raw history (~6700 tokens) above the
+		// compaction threshold (~4915), while a ~0.64 calibrated ratio keeps
+		// it well below threshold (~4300 tokens).
+		bigText := bigOutput(250, "payload")
+		toolCall := func(id, name, args string, inputTokens int) replay.Turn {
+			return replay.Turn{
+				Chunks: []llm.Chunk{{Kind: llm.ChunkToolCallStart, ToolCallID: llm.CallID(id), ToolName: name}},
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{ID: llm.CallID(id), Name: name, Arguments: json.RawMessage(args)},
+					},
+				},
+				StopReason: llm.StopToolUse,
+				Usage:      llm.Usage{InputTokens: inputTokens, OutputTokens: 16},
+			}
+		}
+		doneTurn := func(text string, inputTokens int) replay.Turn {
+			return replay.Turn{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: text}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: text}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: inputTokens, OutputTokens: 16},
+			}
+		}
+
+		registerTools := func(b *bus.Bus) *tools.Registry {
+			reg := tools.NewRegistry(b)
+			if err := reg.Register(tools.Tool{
+				Schema:   llm.ToolSchema{Name: "big_read", Description: "return a large payload"},
+				ReadOnly: true,
+				Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: bigText} },
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.Register(tools.Tool{
+				Schema:   llm.ToolSchema{Name: "small_read", Description: "return a small payload"},
+				ReadOnly: true,
+				Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return reg
+		}
+
+		var shared *Calibrator
+		if shareCalibrator {
+			shared = &Calibrator{}
+		}
+
+		// Turn 1: provider reports ~64% of the raw heuristic estimate on each
+		// step, so the calibrator converges around 0.64 and turn 1 stays under
+		// the compaction threshold.
+		turn1Bus := bus.New()
+		turn1Tools := registerTools(turn1Bus)
+		turn1Provider := replay.New(replay.Fixture{
+			Provider:     "replay",
+			Capabilities: []llm.Capability{cap},
+			Turns: []replay.Turn{
+				toolCall("call-1", "big_read", `{"n":1}`, 30),
+				toolCall("call-2", "big_read", `{"n":2}`, 1400),
+				toolCall("call-3", "small_read", `{"n":1}`, 2800),
+				toolCall("call-4", "small_read", `{"n":2}`, 2810),
+				toolCall("call-5", "small_read", `{"n":3}`, 2820),
+				toolCall("call-6", "small_read", `{"n":4}`, 2830),
+				doneTurn("turn 1 done", 2840),
+			},
+		})
+		turn1Models := llm.NewRegistry()
+		if err := turn1Models.Register(turn1Provider); err != nil {
+			t.Fatal(err)
+		}
+		loop1, err := NewLoop(Config{
+			Provider:        turn1Provider,
+			Registry:        turn1Models,
+			Model:           "local-qwen",
+			SystemPrompt:    "you are a builder",
+			MaxSteps:        16,
+			MaxTokens:       1024,
+			AssertInvariant: true,
+			Calibrator:      shared,
+		}, turn1Bus, log, turn1Tools)
+		if err != nil {
+			t.Fatalf("turn 1 NewLoop: %v", err)
+		}
+		if _, err := loop1.Run(context.Background(), userMsg("gather files")); err != nil {
+			t.Fatalf("turn 1 Run: %v", err)
+		}
+
+		afterTurn1, err := log.CompactedResults()
+		if err != nil {
+			t.Fatalf("CompactedResults after turn 1: %v", err)
+		}
+		if len(afterTurn1) != 0 {
+			t.Fatalf("turn 1 unexpectedly compacted %d result(s): %v", len(afterTurn1), afterTurn1)
+		}
+
+		// Turn 2: fresh Loop against the same log.
+		turn2Bus := bus.New()
+		turn2Tools := registerTools(turn2Bus)
+		turn2Provider := replay.New(replay.Fixture{
+			Provider:     "replay",
+			Capabilities: []llm.Capability{cap},
+			Turns:        []replay.Turn{doneTurn("turn 2 done", 2860)},
+		})
+		turn2Models := llm.NewRegistry()
+		if err := turn2Models.Register(turn2Provider); err != nil {
+			t.Fatal(err)
+		}
+		loop2, err := NewLoop(Config{
+			Provider:        turn2Provider,
+			Registry:        turn2Models,
+			Model:           "local-qwen",
+			SystemPrompt:    "you are a builder",
+			MaxSteps:        8,
+			MaxTokens:       1024,
+			AssertInvariant: true,
+			Calibrator:      shared,
+		}, turn2Bus, log, turn2Tools)
+		if err != nil {
+			t.Fatalf("turn 2 NewLoop: %v", err)
+		}
+		if _, err := loop2.Run(context.Background(), userMsg("follow up")); err != nil {
+			t.Fatalf("turn 2 Run: %v", err)
+		}
+
+		afterTurn2, err := log.CompactedResults()
+		if err != nil {
+			t.Fatalf("CompactedResults after turn 2: %v", err)
+		}
+		return afterTurn2, shared
+	}
+
+	compactedShared, shared := runTwoTurns(t, true)
+	if len(compactedShared) != 0 {
+		t.Fatalf("shared calibrator compacted %d result(s) on turn 2 step 1 (%v); want 0", len(compactedShared), compactedShared)
+	}
+	if shared.Samples() < 7 {
+		t.Fatalf("shared calibrator Samples = %d, want >= 7", shared.Samples())
+	}
+	if r := shared.Ratio(); r >= 0.85 {
+		t.Fatalf("shared calibrator Ratio = %.4f, want < 0.85", r)
+	}
+
+	// Control: nil Config.Calibrator allocates a fresh uncalibrated instance
+	// without panicking, demonstrating that without sharing turn 2 compacts.
+	compactedReset, _ := runTwoTurns(t, false)
+	if len(compactedReset) == 0 {
+		t.Fatal("control run with nil Config.Calibrator did not compact on turn 2; test threshold setup is too loose")
 	}
 }
