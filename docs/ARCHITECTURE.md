@@ -440,9 +440,10 @@ Manvi/
 `crates/` holds seven members (`dc-glob`, `dc-grep`, `dc-store`, `dc-verify`, `dc-evidence`, `dc-proc`, `dc-redact`), each a symlink into DevCouncil's `rust/`, and no more. `devmap` is deliberately absent from
 that list: it is a separate tool this repository does not build, resolved at run
 time from `PATH` or `MANVI_MAP_BINARY`, and DevCouncil's `dc/devmap` is only the client
-that execs it. That is why the client probes capability rather than comparing
-versions — every build of it reports the same `devmap 0.1.0` — and why its
-absence is not fatal. Without it the neighbour rule answers
+that execs it. Although `devmap --version` prints the workspace version alongside
+its schema numbers (store schema, code graph schema, extract schema, stack lease
+format, and resolution reuse epoch), the client probes capability rather than
+coupling to a release string, and its absence is not fatal. Without it the neighbour rule answers
 `repo_map.unavailable`, and `verify.sh` records repo navigation as a gate that
 did not run rather than one that passed.
 
