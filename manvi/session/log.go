@@ -360,10 +360,6 @@ type Log struct {
 	// sequence number that restarted at 1 would make two different events in
 	// one session's history carry the same id.
 	seq int
-	// stripped is the wire state recomputed for an edited log (Log.Wire), as of
-	// the event strippedAt.
-	stripped   *WireState
-	strippedAt int
 	// observers are notified after each append. They exist so a live face — a
 	// terminal, an editor plugin — can render a turn as it happens without
 	// keeping its own copy of the conversation.
@@ -429,7 +425,37 @@ type projection struct {
 	// records, and back.
 	results  []resultRef
 	messages []llm.Message
-	pending  []llm.ContentBlock
+	// meta mirrors messages in lockstep, recording each projected message's
+	// event sequence number and classification flags so StripStale and Wire do
+	// not have to replay and re-unmarshal l.events.
+	meta    []msgMeta
+	pending []llm.ContentBlock
+	// pendingSeq is the sequence number of the newest ToolResult in pending.
+	pendingSeq int
+	// toolsPrefix is the leading stale message count set by WhyToolsAdded frames.
+	toolsPrefix int
+	// through is the retention trim floor folded into this projection.
+	through int
+	// trimmed is the count of leading entries in meta with seq <= through.
+	trimmed int
+	// suffixStart is the earliest projected message index made stale by a
+	// ToolResultCompacted edit, or -1 when no compaction edits a held result.
+	suffixStart int
+	// extraFlushes counts WhyToolsAdded frames that arrived between consecutive
+	// ToolResult events, matching staleSpans' eager flush on WhyToolsAdded.
+	extraFlushes      int
+	toolsSplitPending bool
+	// strippedWire is the wire state evaluated against the stale regions,
+	// updated incrementally in extendProjection and rebuilt in rebuildProjection.
+	strippedWire wireState
+}
+
+// msgMeta records per-message metadata kept in lockstep with projection.messages.
+type msgMeta struct {
+	seq     int
+	notice  bool
+	hollow  bool
+	emptied bool
 }
 
 // keyedCompaction is a compaction that names its result: the call id it was
@@ -539,6 +565,16 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		// full replay.
 		l.proj.valid = false
 		return
+	case WireFrame:
+		data, ok := payload.(FrameData)
+		if !ok || data.Why == WhyToolsAdded || data.Through > 0 {
+			l.proj.valid = false
+			return
+		}
+		if !l.proj.valid {
+			return
+		}
+		l.proj.strippedWire.foldFrame(data)
 	case UserMessage, AssistantMessage:
 		data, ok := payload.(MessageData)
 		if !ok {
@@ -554,8 +590,19 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		if !l.proj.valid {
 			return
 		}
-		l.proj.flushPending(&l.proj.messages)
-		appendMessage(&l.proj.messages, data.Message)
+		l.proj.flushPending()
+		if t == UserMessage {
+			l.proj.appendMessage(data.Message, msgMeta{seq: seq})
+			l.proj.strippedWire.foldUser()
+			return
+		}
+		sendable := data.Message.HasSendableContent()
+		emptied := emptiedByStrip(data.Message)
+		idx := len(l.proj.meta)
+		l.proj.appendMessage(data.Message, msgMeta{seq: seq, hollow: !sendable, emptied: emptied})
+		prefix := max(l.proj.toolsPrefix, l.proj.trimmed)
+		isStale := idx < prefix || (l.proj.suffixStart >= 0 && idx >= l.proj.suffixStart)
+		l.proj.strippedWire.foldAssistant(sendable, isStale && emptied)
 	case WireNotice:
 		data, ok := payload.(NoticeData)
 		if !ok {
@@ -565,8 +612,9 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		if !l.proj.valid {
 			return
 		}
-		l.proj.flushPending(&l.proj.messages)
-		l.proj.messages = append(l.proj.messages, NoticeMessage(data))
+		l.proj.flushPending()
+		l.proj.appendMessage(NoticeMessage(data), msgMeta{seq: seq, notice: true})
+		l.proj.strippedWire.foldNotice(data)
 	case ToolResult:
 		data, ok := payload.(ToolResultData)
 		if !ok {
@@ -583,47 +631,102 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		if short, ok := l.proj.shortened(seq, data.ToolCallID); ok {
 			content = llm.Content{llm.TextBlock{Text: short}}
 		}
+		if l.proj.toolsSplitPending {
+			l.proj.extraFlushes++
+			l.proj.toolsSplitPending = false
+		}
 		l.proj.results = append(l.proj.results, resultRef{seq: seq, id: data.ToolCallID})
 		l.proj.pending = append(l.proj.pending, llm.ToolResultBlock{
 			ToolCallID: data.ToolCallID,
 			Content:    content,
 			IsError:    data.IsError,
 		})
+		l.proj.pendingSeq = seq
+		l.proj.strippedWire.foldUser()
 	default:
 		// No effect on model-visible history.
 	}
 }
 
 // flushPending groups accumulated tool results into one user message.
-func (p *projection) flushPending(out *[]llm.Message) {
+func (p *projection) flushPending() {
 	if len(p.pending) == 0 {
 		return
 	}
-	appendMessage(out, llm.Message{Role: llm.RoleUser, Content: p.pending})
+	p.appendMessage(llm.Message{Role: llm.RoleUser, Content: p.pending}, msgMeta{seq: p.pendingSeq})
 	p.pending = nil
+	p.pendingSeq = 0
+	p.toolsSplitPending = false
 }
 
-// appendMessage adds msg to a projected history. A mid-conversation system
-// message that no assistant message answered before the next user-role message
-// is dropped when that message arrives: its request failed, nothing was acted on
-// it, and the provider refuses a system message followed by a user message
-// (shared/prompt-caching.md, "Mid-conversation system messages": the last entry
-// or followed by an assistant turn). Dropping it edits no signed block, which
-// binds the messages before it and not the ones after, and a notice no assistant
-// turn followed has no later block to invalidate. wireState.fold counts it as
-// never delivered, so what it said is said again.
+// appendMessage adds msg and its metadata in lockstep to a projected history. A
+// mid-conversation system message that no assistant message answered before the
+// next user-role message is dropped when that message arrives: its request
+// failed, nothing was acted on it, and the provider refuses a system message
+// followed by a user message (shared/prompt-caching.md, "Mid-conversation
+// system messages": the last entry or followed by an assistant turn). Dropping
+// it edits no signed block, which binds the messages before it and not the ones
+// after, and a notice no assistant turn followed has no later block to
+// invalidate. wireState.fold counts it as never delivered, so what it said is
+// said again.
 //
 // "Answered" means by an assistant message that survives encoding
 // (llm.Message.HasSendableContent). A reply with nothing the encoder can send
 // (whitespace text, thinking cut off before its signature) is omitted from the
 // wire, so the notice would be followed by the user message anyway.
-func appendMessage(out *[]llm.Message, msg llm.Message) {
+func (p *projection) appendMessage(msg llm.Message, m msgMeta) {
 	if msg.Role == llm.RoleUser {
-		*out = withoutUnansweredNotices(*out,
-			func(m llm.Message) bool { return m.Role == llm.RoleSystem },
-			func(m llm.Message) bool { return m.Role == llm.RoleAssistant && !m.HasSendableContent() })
+		start := len(p.meta)
+		for start > 0 && (p.meta[start-1].notice || p.meta[start-1].hollow) {
+			start--
+		}
+		if start < len(p.meta) {
+			for _, item := range p.meta[start:] {
+				if item.notice && item.seq <= p.through {
+					p.trimmed--
+				}
+			}
+			p.messages = withoutUnansweredNotices(p.messages,
+				func(msg llm.Message) bool { return msg.Role == llm.RoleSystem },
+				func(msg llm.Message) bool { return msg.Role == llm.RoleAssistant && !msg.HasSendableContent() })
+			p.meta = withoutUnansweredNotices(p.meta,
+				func(meta msgMeta) bool { return meta.notice },
+				func(meta msgMeta) bool { return meta.hollow })
+		}
 	}
-	*out = append(*out, msg)
+	p.messages = append(p.messages, msg)
+	p.meta = append(p.meta, m)
+	if p.trimmed == len(p.meta)-1 && m.seq <= p.through {
+		p.trimmed++
+	}
+}
+
+// staleWindow returns the effective projected message count, stale prefix end,
+// retention-trimmed count, and compaction suffix start, accounting for any
+// unflushed pending tool results without mutating p.
+func (p *projection) staleWindow() (projLen, prefix, trimmed, suffixStart int) {
+	projLen = len(p.meta)
+	trimmed = p.trimmed
+	if len(p.pending) > 0 {
+		dropped, droppedBeforeThrough := 0, 0
+		for i := len(p.meta) - 1; i >= 0 && (p.meta[i].notice || p.meta[i].hollow); i-- {
+			if p.meta[i].notice {
+				dropped++
+				if p.meta[i].seq <= p.through {
+					droppedBeforeThrough++
+				}
+			}
+		}
+		baseLen := len(p.meta) - dropped
+		trimmed -= droppedBeforeThrough
+		if trimmed == baseLen && p.pendingSeq <= p.through {
+			trimmed++
+		}
+		projLen = baseLen + 1
+	}
+	projLen += p.extraFlushes
+	prefix = max(p.toolsPrefix, trimmed)
+	return projLen, prefix, trimmed, p.suffixStart
 }
 
 // withoutUnansweredNotices removes the notices from the trailing run of items
@@ -645,13 +748,41 @@ func withoutUnansweredNotices[T any](items []T, notice, hollow func(T) bool) []T
 	return out
 }
 
-// rebuildProjection reproduces DeriveMessages' original full replay exactly;
-// it runs only on the cold path (first derive, after a compaction, or after a
-// load).
+// rebuildProjection reproduces DeriveMessages' original full replay along with
+// stale-span metadata and stripped wire state in a single pass; it runs only on
+// the cold path (first derive, after a compaction, WhyToolsAdded, restore, or
+// assumeTrimmedThrough).
 func (l *Log) rebuildProjection() error {
 	events := l.events
 
-	proj := projection{valid: true, compacted: make(map[llm.CallID]string), bySeq: make(map[int]keyedCompaction)}
+	type compaction struct {
+		seq int
+		ref CompactionData
+	}
+	type wireEventKind uint8
+	const (
+		wireEventUser wireEventKind = iota
+		wireEventAssistant
+		wireEventFrame
+		wireEventNotice
+	)
+	type wireEvent struct {
+		kind     wireEventKind
+		seq      int
+		sendable bool
+		emptied  bool
+		frame    FrameData
+		notice   NoticeData
+	}
+
+	proj := projection{
+		valid:       true,
+		compacted:   make(map[llm.CallID]string),
+		bySeq:       make(map[int]keyedCompaction),
+		through:     l.wire.through,
+		suffixStart: -1,
+	}
+	var edits []compaction
 	for _, event := range events {
 		if event.Type != ToolResultCompacted {
 			continue
@@ -660,11 +791,30 @@ func (l *Log) rebuildProjection() error {
 		if err := json.Unmarshal(event.Data, &data); err != nil {
 			return fmt.Errorf("session: event %d: %w", event.Seq, err)
 		}
+		edits = append(edits, compaction{seq: event.Seq, ref: data})
 		if data.ResultSeq > 0 {
 			proj.bySeq[data.ResultSeq] = keyedCompaction{id: data.ToolCallID, text: data.Text}
 		} else {
 			proj.compacted[data.ToolCallID] = data.Text
 		}
+	}
+
+	var (
+		resultAt    = map[int]int{}
+		resultsBy   = map[llm.CallID][]int{}
+		pendingSeqs []int
+		wireEvents  []wireEvent
+	)
+	flushWithResults := func() {
+		if len(proj.pending) == 0 {
+			return
+		}
+		proj.flushPending()
+		idx := len(proj.meta) - 1 + proj.extraFlushes
+		for _, s := range pendingSeqs {
+			resultAt[s] = idx
+		}
+		pendingSeqs = nil
 	}
 
 	for _, event := range events {
@@ -677,16 +827,54 @@ func (l *Log) rebuildProjection() error {
 			if event.Type == AssistantMessage && len(data.Message.Content) == 0 {
 				continue
 			}
-			proj.flushPending(&proj.messages)
-			appendMessage(&proj.messages, data.Message)
+			flushWithResults()
+			if event.Type == UserMessage {
+				proj.appendMessage(data.Message, msgMeta{seq: event.Seq})
+				wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
+			} else {
+				sendable := data.Message.HasSendableContent()
+				emptied := emptiedByStrip(data.Message)
+				proj.appendMessage(data.Message, msgMeta{seq: event.Seq, hollow: !sendable, emptied: emptied})
+				wireEvents = append(wireEvents, wireEvent{
+					kind:     wireEventAssistant,
+					seq:      event.Seq,
+					sendable: sendable,
+					emptied:  emptied,
+				})
+			}
 
 		case WireNotice:
 			var data NoticeData
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}
-			proj.flushPending(&proj.messages)
-			proj.messages = append(proj.messages, NoticeMessage(data))
+			flushWithResults()
+			proj.appendMessage(NoticeMessage(data), msgMeta{seq: event.Seq, notice: true})
+			wireEvents = append(wireEvents, wireEvent{kind: wireEventNotice, notice: data})
+
+		case WireFrame:
+			var data FrameData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			if data.Why == WhyToolsAdded {
+				if len(proj.pending) > 0 {
+					dropped := 0
+					for i := len(proj.meta) - 1; i >= 0 && (proj.meta[i].notice || proj.meta[i].hollow); i-- {
+						if proj.meta[i].notice {
+							dropped++
+						}
+					}
+					proj.toolsPrefix = len(proj.meta) - dropped + 1 + proj.extraFlushes
+					proj.toolsSplitPending = true
+				} else {
+					proj.toolsPrefix = len(proj.meta) + proj.extraFlushes
+				}
+			}
+			if data.Through > proj.through {
+				proj.through = data.Through
+			}
+			wireEvents = append(wireEvents, wireEvent{kind: wireEventFrame, frame: data})
 
 		case ToolResult:
 			var data ToolResultData
@@ -695,6 +883,10 @@ func (l *Log) rebuildProjection() error {
 			}
 			if err := validateToolContent(data); err != nil {
 				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			if proj.toolsSplitPending {
+				proj.extraFlushes++
+				proj.toolsSplitPending = false
 			}
 			content := data.Content
 			if len(content) == 0 {
@@ -709,8 +901,73 @@ func (l *Log) rebuildProjection() error {
 				Content:    content,
 				IsError:    data.IsError,
 			})
+			proj.pendingSeq = event.Seq
+			pendingSeqs = append(pendingSeqs, event.Seq)
+			resultsBy[data.ToolCallID] = append(resultsBy[data.ToolCallID], event.Seq)
+			wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
 		}
 	}
+
+	proj.trimmed = 0
+	for proj.trimmed < len(proj.meta) && proj.meta[proj.trimmed].seq <= proj.through {
+		proj.trimmed++
+	}
+	if len(pendingSeqs) > 0 {
+		dropped := 0
+		for i := len(proj.meta) - 1; i >= 0 && (proj.meta[i].notice || proj.meta[i].hollow); i-- {
+			if proj.meta[i].notice {
+				dropped++
+			}
+		}
+		virtualIdx := len(proj.meta) - dropped + proj.extraFlushes
+		for _, s := range pendingSeqs {
+			resultAt[s] = virtualIdx
+		}
+	}
+	for _, edit := range edits {
+		var edited []int
+		if edit.ref.ResultSeq > 0 {
+			edited = []int{edit.ref.ResultSeq}
+		} else {
+			edited = resultsBy[edit.ref.ToolCallID]
+		}
+		first := -1
+		for _, seq := range edited {
+			if seq >= edit.seq {
+				continue
+			}
+			if at, ok := resultAt[seq]; ok && (first < 0 || at < first) {
+				first = at
+			}
+		}
+		if first >= 0 && (proj.suffixStart < 0 || first+1 < proj.suffixStart) {
+			proj.suffixStart = first + 1
+		}
+	}
+
+	_, prefix, _, suffixStart := proj.staleWindow()
+	var staleEmptied map[int]bool
+	for i, m := range proj.meta {
+		if m.emptied && (i < prefix || (suffixStart >= 0 && i >= suffixStart)) {
+			if staleEmptied == nil {
+				staleEmptied = make(map[int]bool)
+			}
+			staleEmptied[m.seq] = true
+		}
+	}
+	for _, ev := range wireEvents {
+		switch ev.kind {
+		case wireEventUser:
+			proj.strippedWire.foldUser()
+		case wireEventAssistant:
+			proj.strippedWire.foldAssistant(ev.sendable, staleEmptied[ev.seq])
+		case wireEventFrame:
+			proj.strippedWire.foldFrame(ev.frame)
+		case wireEventNotice:
+			proj.strippedWire.foldNotice(ev.notice)
+		}
+	}
+
 	held := make(map[int]llm.CallID, len(proj.results))
 	for _, r := range proj.results {
 		held[r.seq] = r.id
@@ -792,6 +1049,9 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 		var probe wireState
 		if err := probe.fold(0, t, raw); err != nil {
 			return Event{}, err
+		}
+		if probe.Frame != nil {
+			projected = *probe.Frame
 		}
 	case ToolResult:
 		var data ToolResultData
