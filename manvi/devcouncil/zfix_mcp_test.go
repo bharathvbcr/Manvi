@@ -1,6 +1,7 @@
 package devcouncil
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
@@ -272,11 +274,15 @@ func TestCheckingOutARepositoryDoesNotLetMCPListToolsRunItsCommands(t *testing.T
 // stated rather than left to look like the whole answer.
 func TestAnOversizedMCPReplyIsBoundedAndSaysSo(t *testing.T) {
 	blocks := []mcp.ContentBlock{{Type: "text", Text: strings.Repeat("a", maxMCPResultBytes+1024)}}
-	text, note := renderMCPContent(blocks)
-	if len(text) > maxMCPResultBytes {
-		t.Errorf("the rendered reply is %d bytes, past the %d cap", len(text), maxMCPResultBytes)
+	payload, notes := buildMCPEnvelope("demo", "big", &mcp.CallToolResult{Content: blocks})
+	res := okDegraded(payload, notes)
+	if len(res.Text) > maxMCPResultBytes {
+		t.Errorf("the rendered reply is %d bytes, past the %d cap", len(res.Text), maxMCPResultBytes)
 	}
-	if note == "" {
+	if !utf8.ValidString(res.Text) {
+		t.Error("the rendered reply is not valid UTF-8")
+	}
+	if len(notes) == 0 || len(res.Degraded) == 0 {
 		t.Error("a truncated reply was returned with nothing saying it had been truncated")
 	}
 
@@ -284,13 +290,36 @@ func TestAnOversizedMCPReplyIsBoundedAndSaysSo(t *testing.T) {
 	for i := range many {
 		many[i] = mcp.ContentBlock{Type: "text", Text: "x"}
 	}
-	if _, note := renderMCPContent(many); note == "" {
+	if _, manyNotes := buildMCPEnvelope("demo", "many", &mcp.CallToolResult{Content: many}); len(manyNotes) == 0 {
 		t.Error("a reply with more blocks than the cap was rendered with no note saying so")
 	}
 
 	// And an ordinary reply is untouched, or the note would stop meaning
 	// anything.
-	if text, note := renderMCPContent([]mcp.ContentBlock{{Type: "text", Text: "fine"}}); text != "fine" || note != "" {
-		t.Errorf("an ordinary reply was altered: %q %q", text, note)
+	ordPayload, ordNotes := buildMCPEnvelope("demo", "ok", &mcp.CallToolResult{
+		Content: []mcp.ContentBlock{{Type: "text", Text: "fine"}},
+	})
+	if len(ordNotes) != 0 {
+		t.Errorf("an ordinary reply carried degradation notes: %v", ordNotes)
+	}
+	raw, err := json.Marshal(ordPayload)
+	if err != nil {
+		t.Fatalf("marshal ordinary envelope: %v", err)
+	}
+	var decoded struct {
+		Server  string `json:"server"`
+		Tool    string `json:"tool"`
+		IsError bool   `json:"is_error"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal ordinary envelope: %v", err)
+	}
+	if decoded.Server != "demo" || decoded.Tool != "ok" || decoded.IsError ||
+		len(decoded.Content) != 1 || decoded.Content[0].Text != "fine" {
+		t.Errorf("unexpected ordinary envelope: %s", raw)
 	}
 }

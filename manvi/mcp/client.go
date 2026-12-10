@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,8 +32,19 @@ type serverError struct {
 	rpc    *RPCError
 }
 
+const (
+	maxRPCErrorMessageBytes = 1024
+	maxRPCErrorDataBytes    = 1024
+)
+
 func (e *serverError) Error() string {
-	return fmt.Sprintf("mcp: %s returned error: %s (code %d)", e.server, e.rpc.Message, e.rpc.Code)
+	msg := hygiene.EscapeLine(truncateTo(strings.TrimSpace(e.rpc.Message), maxRPCErrorMessageBytes))
+	data := bytes.TrimSpace(e.rpc.Data)
+	if len(data) > 0 && !bytes.Equal(data, []byte("null")) {
+		safeData := hygiene.EscapeLine(truncateTo(string(data), maxRPCErrorDataBytes))
+		return fmt.Sprintf("mcp: %s returned error: %s (code %d, data: %s)", e.server, msg, e.rpc.Code, safeData)
+	}
+	return fmt.Sprintf("mcp: %s returned error: %s (code %d)", e.server, msg, e.rpc.Code)
 }
 
 func (e *serverError) Unwrap() error { return e.rpc }
@@ -176,7 +188,10 @@ const (
 	maxToolsPerServer     = 4096
 	maxToolNameLen        = 256
 	maxToolDescLen        = 64 << 10
-	maxToolSchemaBytes    = 256 << 10
+	// MaxToolSchemaBytes bounds a single tool's JSON Schema advertised by an
+	// MCP server. Exported so callers validating schemas enforce the same cap.
+	MaxToolSchemaBytes    = 256 << 10
+	maxToolSchemaBytes    = MaxToolSchemaBytes
 	maxResourcesPerServer = 4096
 	maxResourceFieldLen   = 8 << 10
 	// maxResourceReadBytes bounds one resources/read reply. The frame cap
@@ -1637,6 +1652,9 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments map[string
 		return nil, err
 	}
 
+	if arguments == nil {
+		arguments = map[string]any{}
+	}
 	params := CallToolParams{
 		Name:      name,
 		Arguments: arguments,

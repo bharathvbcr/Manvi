@@ -1,12 +1,15 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -135,6 +138,7 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 		if err != nil {
 			return annotate(tools.Errorf("listing tools from %q: %v", args.ServerName, err), decision)
 		}
+		r.mcpSchemas.store(mgr, args.ServerName, tList)
 		return annotate(ok(map[string]any{
 			"server": args.ServerName,
 			"tools":  tList,
@@ -183,6 +187,9 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 	byName := make(map[string]mcp.ServerTools, len(listed))
 	for _, entry := range listed {
 		byName[entry.Server] = entry
+		if entry.Error == "" {
+			r.mcpSchemas.store(mgr, entry.Server, entry.Tools)
+		}
 	}
 	servers := make([]mcp.ServerTools, 0, len(names))
 	for _, name := range names {
@@ -352,9 +359,9 @@ func (r *Registry) gateMCPAccess(ctx context.Context, verb, target string) (poli
 
 func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		ServerName string         `json:"server_name"`
-		ToolName   string         `json:"tool_name"`
-		Arguments  map[string]any `json:"arguments"`
+		ServerName string          `json:"server_name"`
+		ToolName   string          `json:"tool_name"`
+		Arguments  json.RawMessage `json:"arguments"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -370,6 +377,18 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	}
 	if err := checkMCPName("tool_name", args.ToolName); err != nil {
 		return tools.Errorf("%v", err)
+	}
+
+	rawArgs := bytes.TrimSpace(args.Arguments)
+	if len(rawArgs) == 0 || bytes.Equal(rawArgs, []byte("null")) {
+		return tools.Errorf("arguments is required and must be a JSON object")
+	}
+	if rawArgs[0] != '{' {
+		return tools.Errorf("arguments must be a JSON object")
+	}
+	argMap := make(map[string]any)
+	if err := json.Unmarshal(rawArgs, &argMap); err != nil {
+		return tools.Errorf("bad arguments: %v", err)
 	}
 
 	mgr := r.getMCPManager()
@@ -407,7 +426,54 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		decision = escalated
 	}
 
-	res, err := mgr.CallTool(ctx, args.ServerName, args.ToolName, args.Arguments)
+	// Resolve and validate against the target tool's InputSchema after policy
+	// authorization (so lazy tools/list never starts a server the gate refused)
+	// and before sending tools/call.
+	var client *mcp.Client
+	compiled, serverCached, toolFound, schemaErr := r.mcpSchemas.getCompiled(mgr, args.ServerName, args.ToolName)
+	if !serverCached {
+		client, err = mgr.Client(ctx, args.ServerName)
+		if err != nil {
+			return annotate(tools.Result{
+				Text:    fmt.Sprintf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err),
+				IsError: true,
+			}, decision)
+		}
+		tList, err := client.ListTools(ctx)
+		if err != nil {
+			return annotate(tools.Result{
+				Text:    fmt.Sprintf("listing tools from %s before calling %s: %v", args.ServerName, args.ToolName, err),
+				IsError: true,
+			}, decision)
+		}
+		r.mcpSchemas.store(mgr, args.ServerName, tList)
+		compiled, _, toolFound, schemaErr = r.mcpSchemas.getCompiled(mgr, args.ServerName, args.ToolName)
+	}
+	if !toolFound {
+		return annotate(tools.Result{
+			Text:    fmt.Sprintf("MCP tool %s/%s was not found in the server's tool listing", args.ServerName, args.ToolName),
+			IsError: true,
+		}, decision)
+	}
+	if schemaErr != nil {
+		return annotate(tools.Result{
+			Text:    fmt.Sprintf("MCP tool %s/%s schema error: %v", args.ServerName, args.ToolName, schemaErr),
+			IsError: true,
+		}, decision)
+	}
+	if err := validateMCPArguments(compiled, rawArgs); err != nil {
+		return annotate(tools.Result{
+			Text:    fmt.Sprintf("invalid arguments for MCP tool %s/%s: %v", args.ServerName, args.ToolName, err),
+			IsError: true,
+		}, decision)
+	}
+
+	var res *mcp.CallToolResult
+	if client != nil {
+		res, err = client.CallTool(ctx, args.ToolName, argMap)
+	} else {
+		res, err = mgr.CallTool(ctx, args.ServerName, args.ToolName, argMap)
+	}
 	if err != nil {
 		return annotate(tools.Result{
 			Text:    fmt.Sprintf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err),
@@ -415,62 +481,250 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		}, decision)
 	}
 
-	outText, truncated := renderMCPContent(res.Content)
-	if outText == "" && !res.IsError {
-		outText = fmt.Sprintf("tool %s/%s completed successfully", args.ServerName, args.ToolName)
+	payload, notes := buildMCPEnvelope(args.ServerName, args.ToolName, res)
+	var out tools.Result
+	if len(notes) > 0 {
+		out = okDegraded(payload, notes)
+	} else {
+		out = ok(payload)
 	}
-	if truncated != "" {
-		// Said out loud, and inside the text the model reads. A capped sample
-		// presented as the whole reply is how a partial answer comes to be
-		// treated as a complete one.
-		outText += "\n[" + truncated + "]"
+	if res.IsError {
+		out.IsError = true
 	}
-
-	return annotate(tools.Result{
-		Text:    outText,
-		IsError: res.IsError,
-	}, decision)
+	return annotate(out, decision)
 }
 
-// renderMCPContent flattens a tool reply into text, bounded, saying so when it
-// had to cut.
-func renderMCPContent(blocks []mcp.ContentBlock) (text string, truncated string) {
-	notes := make([]string, 0, 2)
+const (
+	// mcpEnvelopeDegradedHeadroom reserves enough bytes inside maxMCPResultBytes
+	// for degradation notes and envelope keys so appending notes never pushes
+	// the serialized JSON past the cap.
+	mcpEnvelopeDegradedHeadroom = 512
+	// maxMCPErrorSummaryBytes bounds the top-level "error" summary field when a
+	// tool returns isError=true.
+	maxMCPErrorSummaryBytes = 512
+)
+
+// buildMCPEnvelope constructs a bounded, hygiene-escaped JSON envelope from an
+// MCP tools/call result, enforcing maxMCPContentParts and maxMCPResultBytes on
+// valid UTF-8 rune boundaries.
+func buildMCPEnvelope(server, tool string, res *mcp.CallToolResult) (map[string]any, []string) {
+	if res == nil {
+		res = &mcp.CallToolResult{}
+	}
+	blocks := res.Content
+	notes := make([]string, 0, 3)
 	if len(blocks) > maxMCPContentParts {
 		notes = append(notes, fmt.Sprintf("the server returned %d content blocks; only the first %d are shown",
 			len(blocks), maxMCPContentParts))
 		blocks = blocks[:maxMCPContentParts]
 	}
 
-	var b strings.Builder
-	cut := false
+	payload := map[string]any{
+		"server":   server,
+		"tool":     tool,
+		"content":  []map[string]any{},
+		"is_error": res.IsError,
+	}
+	if res.IsError {
+		payload["error"] = mcpErrorSummary(server, tool, blocks)
+	}
+
+	baseBytes, _ := json.Marshal(payload)
+	remaining := maxMCPResultBytes - len(baseBytes) - mcpEnvelopeDegradedHeadroom
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	contentOut := make([]map[string]any, 0, len(blocks))
+	var resourcesOut []map[string]any
+	bytesCut := false
+
 	for _, block := range blocks {
-		var part string
-		switch {
-		case block.Text != "":
-			part = block.Text
-		case block.Data != "":
-			part = fmt.Sprintf("[%s data: %d bytes]", block.MIMEType, len(block.Data))
-		default:
+		entry, isResource, okEntry := normalizeMCPBlock(block)
+		if !okEntry {
 			continue
 		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		if remaining := maxMCPResultBytes - b.Len(); len(part) > remaining {
-			if remaining > 0 {
-				b.WriteString(part[:remaining])
+		if isResource && len(resourcesOut) == 0 {
+			// Account for the ,"resources":[] key overhead the first time a
+			// resource is added.
+			remaining -= len(`,"resources":[]`)
+			if remaining < 0 {
+				remaining = 0
 			}
-			cut = true
+		}
+		fitted, cut := fitMCPEntry(entry, remaining)
+		if fitted != nil {
+			marshaled, _ := json.Marshal(fitted)
+			if isResource {
+				resourcesOut = append(resourcesOut, fitted)
+			} else {
+				contentOut = append(contentOut, fitted)
+			}
+			remaining -= len(marshaled) + 1
+			if remaining < 0 {
+				remaining = 0
+			}
+		}
+		if cut {
+			bytesCut = true
 			break
 		}
-		b.WriteString(part)
 	}
-	if cut {
+
+	if rawSC := bytes.TrimSpace(res.StructuredContent); len(rawSC) > 0 && !bytes.Equal(rawSC, []byte("null")) {
+		if !json.Valid(rawSC) {
+			notes = append(notes, "the server returned invalid structuredContent JSON; it was omitted")
+		} else {
+			escapedSC := hygiene.EscapeJSON(string(rawSC))
+			needed := len(escapedSC) + len(`,"structured_content":`)
+			if needed <= remaining {
+				payload["structured_content"] = json.RawMessage(escapedSC)
+				remaining -= needed
+			} else {
+				notes = append(notes, fmt.Sprintf("structured_content (%d bytes) was omitted because the reply hit the %d-byte cap",
+					len(escapedSC), maxMCPResultBytes))
+			}
+		}
+	}
+
+	if bytesCut {
 		notes = append(notes, fmt.Sprintf("the reply was cut at %d bytes; this is not the whole of what "+
 			"the server returned", maxMCPResultBytes))
 	}
-	return b.String(), strings.Join(notes, "; ")
+
+	payload["content"] = contentOut
+	if len(resourcesOut) > 0 {
+		payload["resources"] = resourcesOut
+	}
+	return payload, notes
+}
+
+func mcpErrorSummary(server, tool string, blocks []mcp.ContentBlock) string {
+	for _, b := range blocks {
+		if t := strings.TrimSpace(b.Text); t != "" {
+			escaped := hygiene.Escape(t)
+			if len(escaped) > maxMCPErrorSummaryBytes {
+				return truncateUTF8Bytes(escaped, maxMCPErrorSummaryBytes) + "…"
+			}
+			return escaped
+		}
+	}
+	return fmt.Sprintf("MCP tool %s/%s returned an error with empty content", server, tool)
+}
+
+func normalizeMCPBlock(block mcp.ContentBlock) (entry map[string]any, isResource bool, ok bool) {
+	switch {
+	case block.Type == "resource" || block.Resource != nil:
+		if block.Resource == nil {
+			return nil, true, false
+		}
+		m := map[string]any{
+			"type": "resource",
+			"uri":  hygiene.Escape(block.Resource.URI),
+		}
+		if block.Resource.MIMEType != "" {
+			m["mime_type"] = hygiene.Escape(block.Resource.MIMEType)
+		}
+		if block.Resource.Text != "" {
+			m["text"] = hygiene.Escape(block.Resource.Text)
+		}
+		if block.Resource.Blob != "" {
+			m["blob_bytes"] = len(block.Resource.Blob)
+		}
+		return m, true, true
+
+	case block.Type == "resource_link":
+		m := map[string]any{
+			"type": "resource_link",
+			"uri":  hygiene.Escape(block.URI),
+		}
+		if block.Name != "" {
+			m["name"] = hygiene.Escape(block.Name)
+		}
+		if block.Title != "" {
+			m["title"] = hygiene.Escape(block.Title)
+		}
+		if block.Description != "" {
+			m["description"] = hygiene.Escape(block.Description)
+		}
+		if block.MIMEType != "" {
+			m["mime_type"] = hygiene.Escape(block.MIMEType)
+		}
+		if block.Size != nil {
+			m["size"] = *block.Size
+		}
+		return m, true, true
+
+	case block.Text != "" || block.Type == "text":
+		return map[string]any{
+			"type": "text",
+			"text": hygiene.Escape(block.Text),
+		}, false, true
+
+	case block.Data != "":
+		blockType := hygiene.Escape(block.Type)
+		if blockType == "" {
+			blockType = "data"
+		}
+		m := map[string]any{
+			"type":       blockType,
+			"data_bytes": len(block.Data),
+		}
+		if block.MIMEType != "" {
+			m["mime_type"] = hygiene.Escape(block.MIMEType)
+		}
+		return m, false, true
+
+	default:
+		return nil, false, false
+	}
+}
+
+// fitMCPEntry checks whether entry fits in budget bytes when JSON-marshaled
+// (including 1 byte for an array separator). If it exceeds budget and carries a
+// "text" field, it binary-searches the longest valid UTF-8 prefix of "text"
+// that fits. Returns (entry-or-nil, wasCut).
+func fitMCPEntry(entry map[string]any, budget int) (map[string]any, bool) {
+	if budget <= 1 {
+		return nil, true
+	}
+	marshaled, err := json.Marshal(entry)
+	if err != nil {
+		return nil, true
+	}
+	if len(marshaled)+1 <= budget {
+		return entry, false
+	}
+	text, hasText := entry["text"].(string)
+	if !hasText || text == "" {
+		return nil, true
+	}
+	// Check whether the entry fits with empty text first.
+	candidate := make(map[string]any, len(entry))
+	for k, v := range entry {
+		candidate[k] = v
+	}
+	candidate["text"] = ""
+	emptyBytes, err := json.Marshal(candidate)
+	if err != nil || len(emptyBytes)+1 > budget {
+		return nil, true
+	}
+	lo, hi := 0, len(text)
+	best := ""
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		prefix := truncateUTF8Bytes(text, mid)
+		candidate["text"] = prefix
+		b, err := json.Marshal(candidate)
+		if err == nil && len(b)+1 <= budget {
+			best = prefix
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	candidate["text"] = best
+	return candidate, true
 }
 
 func (r *Registry) mcpListResources(ctx context.Context, call tools.Call) tools.Result {

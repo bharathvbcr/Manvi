@@ -164,6 +164,9 @@ type Registry struct {
 	// written is the paths this session wrote and the index generation current
 	// at each write; see writeimpact.go.
 	written writtenSet
+	// mcpSchemas caches compiled InputSchemas for external MCP tools; see
+	// mcp_schema.go.
+	mcpSchemas mcpSchemaCache
 }
 
 // New builds the tool surface.

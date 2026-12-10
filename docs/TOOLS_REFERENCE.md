@@ -231,7 +231,7 @@ the refusal `mcp.enabled=false` produces, because the remedies differ.
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
 | `mcp_list_tools` | Read-only | `server_name` (string, optional) | Lists tools from configured MCP 2.0 servers and Open Plugins. With a server named, returns that server's tools; without one, returns every server's. |
-| `mcp_call_tool` | Write | `server_name` (string), `tool_name` (string), `arguments` (object) | Calls a tool on an external server over stateless JSON-RPC, through the command gate and the approver, with the result bounded as above. |
+| `mcp_call_tool` | Write | `server_name` (string), `tool_name` (string), `arguments` (object) | Calls a tool on an external server over stateless JSON-RPC, through the command gate and the approver, validating `arguments` against the tool's `inputSchema` and returning a bounded structured JSON envelope (`server`, `tool`, `content`, `resources`, `structured_content`, `is_error`, and `degraded`). |
 | `mcp_list_resources` | Read-only | `server_name` (string) | Lists the resources a target server exposes. |
 | `mcp_read_resource` | Read-only | `server_name` (string), `uri` (string) | Reads one resource's contents from a target server by URI. |
 
