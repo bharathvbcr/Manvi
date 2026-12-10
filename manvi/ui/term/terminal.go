@@ -624,3 +624,41 @@ func DetectProfile(out *os.File) render.Profile { return detectProfile(out) }
 
 // DetectUnicode reports whether block elements are safe, for the same reason.
 func DetectUnicode() bool { return detectUnicode() }
+
+// DetectLightBackground reports whether COLORFGBG indicates a light terminal
+// background. It inspects only the environment with zero terminal I/O and
+// defaults to false (dark) when COLORFGBG is unset or unparseable.
+func DetectLightBackground() bool {
+	return parseColorFGBGLight(os.Getenv("COLORFGBG"))
+}
+
+// parseColorFGBGLight parses the background slot (the final semicolon-separated
+// field) of COLORFGBG (e.g. "0;15", "0;7", "0;default;15"). Standard ANSI
+// light background slots are 7 (light gray/white) and 9..15 (bright colors,
+// including 15 for bright white).
+func parseColorFGBGLight(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return false
+	}
+	parts := strings.Split(v, ";")
+	if len(parts) < 2 {
+		return false
+	}
+	bgStr := strings.TrimSpace(parts[len(parts)-1])
+	if bgStr == "" {
+		return false
+	}
+	bg := 0
+	for i := 0; i < len(bgStr); i++ {
+		c := bgStr[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		bg = bg*10 + int(c-'0')
+		if bg > 15 {
+			return false
+		}
+	}
+	return bg == 7 || (bg >= 9 && bg <= 15)
+}

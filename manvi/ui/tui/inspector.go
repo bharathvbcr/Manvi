@@ -373,19 +373,16 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 	}
 	ins.rect = r
 
+	g := th.Glyphs()
 	// Left vertical rule separating transcript from drawer.
 	divider, pane := r.SplitLeft(1)
 	divColor := th.ruleColor()
 	if focused {
 		divColor = th.Accent
 	}
-	divGlyph := "│"
-	if !th.Unicode {
-		divGlyph = "|"
-	}
 	divStyle := render.Style{Fg: divColor, Bg: th.Bg}
 	for y := divider.Y; y < divider.Bottom(); y++ {
-		b.SetString(divider.X, y, divGlyph, divStyle)
+		b.SetString(divider.X, y, g.VBar, divStyle)
 	}
 
 	b.Fill(pane, ' ', th.Base())
@@ -430,21 +427,14 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 		cx += w + 1
 	}
 
-	closeLbl := "[×]"
-	if !th.Unicode {
-		closeLbl = "[x]"
-	}
+	closeLbl := "[" + g.Close + "]"
 	closeW := render.StringWidth(closeLbl)
 	if tabRow.Right()-closeW >= cx {
 		render.Styled(closeLbl, th.Subtle()).Draw(b, tabRow.Right()-closeW, tabRow.Y)
 		ins.closeBtn = render.Rect{X: tabRow.Right() - closeW, Y: tabRow.Y, W: closeW, H: 1}
 	}
 
-	hBar := "─"
-	if !th.Unicode {
-		hBar = "-"
-	}
-	render.Styled(strings.Repeat(hBar, sepRow.W), render.Style{Fg: th.ruleColor(), Bg: th.Bg}).
+	render.Styled(strings.Repeat(g.HBar, sepRow.W), render.Style{Fg: th.ruleColor(), Bg: th.Bg}).
 		Draw(b, sepRow.X, sepRow.Y)
 
 	if body.Empty() {
@@ -482,19 +472,16 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 	head := render.Styled(g.Thought+" ", th.AccentStyle()).
 		Append(fmt.Sprintf("Step %d/%d", idx+1, len(thoughts)), th.Strong())
 	if cur.live {
-		head = head.Append(" · live", render.Style{Fg: th.Accent, Bg: th.Bg})
+		head = head.Append(" "+g.Dot+" live", render.Style{Fg: th.Accent, Bg: th.Bg})
 	} else if d := cur.until.Sub(cur.Event.At); !cur.Event.At.IsZero() && d >= time.Second {
-		head = head.Append(" · "+shortDuration(d), th.Subtle())
+		head = head.Append(" "+g.Dot+" "+shortDuration(d), th.Subtle())
 	}
 	if cur.Event.Agent != "" {
 		head = head.Append(" ["+cur.Event.Agent+"]", th.Subtle())
 	}
 
-	// Controls on the right: [◀] [▶] [y]
-	prevTxt, nextTxt, copyTxt := "[<]", "[>]", "[y]"
-	if th.Unicode {
-		prevTxt, nextTxt = "[◀]", "[▶]"
-	}
+	// Controls on the right: [◀] [▶] [y] (ASCII: [<] [>] [y])
+	prevTxt, nextTxt, copyTxt := "["+g.Prev+"]", "["+g.Next+"]", "[y]"
 	ctrlW := render.StringWidth(prevTxt) + 1 + render.StringWidth(nextTxt) + 1 + render.StringWidth(copyTxt)
 	head.Truncate(max(hdr.W-ctrlW-1, 8)).Draw(b, hdr.X, hdr.Y)
 	if hdr.W >= ctrlW+12 {
@@ -611,16 +598,16 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 			hdr := render.Styled(chev+" ["+ag+"] ", th.Status(StatusInfo)).
 				Append(fmt.Sprintf("%d events", len(list)), th.Subtle())
 			if blocks > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d failed", blocks), th.Status(StatusBlock))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d failed", g.Dot, blocks), th.Status(StatusBlock))
 			}
 			if grants > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d granted", grants), th.Status(StatusGranted))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d granted", g.Dot, grants), th.Status(StatusGranted))
 			}
 			if degraded > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d unrun", degraded), th.Status(StatusDegraded))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d unrun", g.Dot, degraded), th.Status(StatusDegraded))
 			}
 			if warns > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d warn", warns), th.Status(StatusWarn))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d warn", g.Dot, warns), th.Status(StatusWarn))
 			}
 			agentLines[len(lines)] = ag
 			lines = append(lines, hdr.Truncate(r.W))
@@ -809,7 +796,7 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, idx int, th Theme, width
 	ed.Path = sanitizeHeaderPath(ed.Path)
 	var lines []render.Line
 	if ie.pending {
-		lines = append(lines, render.Styled("Pending approval — proposed diff (not yet applied)", th.Status(StatusWarn)))
+		lines = append(lines, render.Styled("Pending approval "+th.Glyphs().Dash+" proposed diff (not yet applied)", th.Status(StatusWarn)))
 	}
 	lines = append(lines, renderEditDiff(ed, th, width, 0)...)
 	c.diffIdx = idx
@@ -826,8 +813,9 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 	kv := func(k, val string, valStyle render.Style) {
 		lines = append(lines, render.Styled(fmt.Sprintf("%-9s ", k), th.Subtle()).Append(val, valStyle))
 	}
-	kv("Posture", orDash(st.Posture), th.Strong())
-	kv("Model", orDash(st.Model), th.Base())
+	g := th.Glyphs()
+	kv("Posture", g.OrDash(st.Posture), th.Strong())
+	kv("Model", g.OrDash(st.Model), th.Base())
 	if st.TaskID != "" {
 		kv("Lease", st.TaskID, th.Status(StatusInfo))
 	}

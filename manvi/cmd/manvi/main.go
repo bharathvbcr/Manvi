@@ -130,7 +130,7 @@ Environment:
   MANVI_LOG_LEVEL      debug, info (default), warn or error: the file log's threshold
   MANVI_COVERAGE       Go coverprofile or LCOV report for the diff-coverage gate
   MANVI_MODEL          model id for 'manvi tui' (see: manvi providers)
-  MANVI_TUI_THEME      dark | light | plain
+  MANVI_TUI_THEME      dark | light | terminal | plain
   ANTHROPIC_WORKSPACE_ID  workspace for an API key not scoped to one (wrkspc_...)
   ANTHROPIC_API_KEY_FALLBACK       key from a second organisation, used when the
                                    first is out of credit

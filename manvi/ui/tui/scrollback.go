@@ -1312,7 +1312,7 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		// Never silent. A transcript missing its beginning must say so where
 		// the beginning was.
 		render.Styled(
-			"… "+itoa(s.dropped)+" earlier entries retired by the retention bound",
+			th.Glyphs().Ellipsis+" "+itoa(s.dropped)+" earlier entries retired by the retention bound",
 			th.Status(StatusDegraded),
 		).DrawIn(b, render.Rect{X: body.X, Y: body.Y + row, W: body.W, H: 1})
 		row++
@@ -1340,25 +1340,25 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			// A lighter wash of the selection's own colour for the other
 			// matches, so the selected one is the stronger of the same thing.
 			band := render.Rect{X: r.X, Y: y, W: r.W, H: 1}
-			b.BlendBackground(band, th.Selection, 0.3)
+			th.HighlightSearchMatch(b, band)
 		}
 		if rows[i].entry == s.selected {
 			// A tint rather than a fill, so the severity colouring underneath —
 			// which is the thing the operator is selecting in order to read —
 			// survives the highlight.
 			band := render.Rect{X: r.X, Y: y, W: r.W, H: 1}
-			b.BlendBackground(band, th.Selection, 0.65)
+			th.HighlightSelectedBand(b, band)
 			if focused && rows[i].first {
-				b.SetString(r.X, y, th.Glyphs().Caret, render.Style{Fg: th.Accent, Bg: th.Selection})
+				b.SetString(r.X, y, th.Glyphs().Caret, th.SelectionStyle(render.Style{Fg: th.Accent, Bg: th.Bg}))
 			}
 		} else if s.hoverEntry >= 0 && rows[i].entry == s.hoverEntry && rows[i].capsuleStart >= 0 {
 			// Gentle hover wash on interactive capsule headers so they read as clickable.
 			band := render.Rect{X: body.X, Y: y, W: body.W, H: 1}
-			b.BlendBackground(band, th.Selection, 0.25)
+			th.HighlightHoverBand(b, band)
 		}
 		if c0, c1, ok := s.sel.RowSpan(i, body.W); ok {
 			band := render.Rect{X: body.X + c0, Y: y, W: c1 - c0 + 1, H: 1}
-			b.BlendBackground(band, th.Info, 0.45)
+			th.HighlightDragSpan(b, band)
 		}
 		row++
 	}

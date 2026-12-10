@@ -311,11 +311,11 @@ func (c *ApprovalCard) options() []string {
 		return append(out, writeInOption)
 	}
 	if !c.Request.Grantable {
-		return []string{"acknowledge — this rule is never grantable [esc/enter]"}
+		return []string{"acknowledge - this rule is never grantable [esc/enter]"}
 	}
 	return []string{
-		"deny — the operation is refused [esc]",
-		"allow once — record a scoped, reasoned grant [enter]",
+		"deny - the operation is refused [esc]",
+		"allow once - record a scoped, reasoned grant [enter]",
 	}
 }
 
@@ -552,7 +552,7 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 			shown := rows[top : top+subjectRowBudget]
 			rows = append(append([]render.Line{}, shown...),
 				render.Styled(padLabel("")+"rows "+itoa(top+1)+"-"+itoa(top+subjectRowBudget)+" of "+itoa(len(rows))+
-					" — pgup/pgdn to scroll; allow needs the last row shown", muted))
+					" "+g.Dash+" pgup/pgdn to scroll; allow needs the last row shown", muted))
 			c.subjectLastLine = len(lines) + subjectRowBudget - 1
 		} else {
 			c.subjectLastLine = len(lines) + len(rows) - 1
@@ -561,7 +561,7 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 			add(l)
 		}
 		if hidden {
-			add(render.Styled("too long to show or approve here — deny it and ask for a smaller step",
+			add(render.Styled("too long to show or approve here "+g.Dash+" deny it and ask for a smaller step",
 				render.Style{Fg: th.Danger, Bg: th.BgOverlay, Attrs: render.Bold}))
 		}
 	}
@@ -589,11 +589,11 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 				toggleHint = "  [v expand]"
 			}
 		}
-		add(render.Styled("┌─ diff preview ", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}).
+		add(render.Styled(g.BoxTopLeft+g.HBar+" diff preview ", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}).
 			Append(toggleHint, muted))
 		for idx, dl := range diffLines {
 			if idx >= maxDiff {
-				add(render.Styled(fmt.Sprintf("│ … %d more diff lines (press v to toggle)", len(diffLines)-maxDiff), muted))
+				add(render.Styled(fmt.Sprintf("%s %s %d more diff lines (press v to toggle)", g.VBar, g.Ellipsis, len(diffLines)-maxDiff), muted))
 				break
 			}
 			st := muted
@@ -605,9 +605,9 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 			case strings.HasPrefix(dl, "@@"):
 				st = render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}
 			}
-			add(render.Styled("│ ", muted).Append(render.TruncateWidth(dl, width-3, "…"), st))
+			add(render.Styled(g.VBar+" ", muted).Append(render.TruncateWidth(dl, width-3, g.Ellipsis), st))
 		}
-		add(render.Styled("└─", muted))
+		add(render.Styled(g.BoxBottomLeft+g.HBar, muted))
 		blank()
 	}
 
@@ -646,7 +646,7 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 		if c.isQuestion() {
 			add(render.Styled("your answer (goes back to the model as you type it)", muted))
 		} else {
-			add(render.Styled("reason (required — a grant nobody can review later is not issued)", muted))
+			add(render.Styled("reason (required "+g.Dash+" a grant nobody can review later is not issued)", muted))
 		}
 		reasonRow = len(lines)
 		blank()
@@ -737,7 +737,7 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 		if y >= inner.Bottom() {
 			// The card was given less room than it asked for. Say so rather
 			// than letting an option fall off the bottom unannounced.
-			render.Styled("… card truncated; widen or lengthen the terminal to answer",
+			render.Styled(g.Ellipsis+" card truncated; widen or lengthen the terminal to answer",
 				render.Style{Fg: th.Danger, Bg: th.BgOverlay, Attrs: render.Bold}).
 				DrawIn(b, render.Rect{X: inner.X, Y: inner.Bottom() - 1, W: inner.W, H: 1})
 			break
@@ -749,10 +749,15 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 			field := render.Rect{X: inner.X, Y: y, W: inner.W, H: 1}
 			c.reasonRect = field
 			b.Fill(field, ' ', render.Style{Fg: th.Fg, Bg: th.BgInset})
+			origPlaceholder := c.reason.Placeholder
+			if !th.Unicode {
+				c.reason.Placeholder = strings.ReplaceAll(origPlaceholder, "—", g.Dash)
+			}
 			caret = c.reason.Draw(b, field, th, true)
+			c.reason.Placeholder = origPlaceholder
 			continue
 		}
-		l.Truncate(inner.W).Draw(b, inner.X, y)
+		th.TruncateLine(l, inner.W).Draw(b, inner.X, y)
 		if i == c.subjectLastLine && c.subjectAtEnd && !c.isQuestion() {
 			// The last row of the subject is on screen: nothing an allow would
 			// cover is still hidden.
