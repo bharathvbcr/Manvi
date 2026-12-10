@@ -714,6 +714,37 @@
               "omitempty": true
             }
           }
+        },
+        "secret_gate": {
+          "type": "object",
+          "required": false,
+          "nullable": true,
+          "fields": {
+            "engine": {
+              "type": "string",
+              "required": false
+            },
+            "gate": {
+              "type": "string",
+              "required": false
+            },
+            "hits_total": {
+              "type": "integer",
+              "required": false
+            },
+            "reason": {
+              "type": "string",
+              "required": false
+            },
+            "skipped_total": {
+              "type": "integer",
+              "required": false
+            },
+            "status": {
+              "type": "string",
+              "required": true
+            }
+          }
         }
       }
     },

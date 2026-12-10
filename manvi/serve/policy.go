@@ -251,6 +251,30 @@ type CommandCheckParams struct {
 	// A host that wants the full ladder sets this true and supplies a real
 	// allowlist. That is a tightening, so it is opt-in rather than default.
 	EnforceAllowlist bool `json:"enforce_allowlist,omitempty"`
+	// SecretGate carries an optional secret-scan outcome reported by a host
+	// enforcement gate (such as Waylode's PATH git shim running dc-redact).
+	// When present and not "clean", checkCommand returns a Hard denial under
+	// policy.RuleSecretPath so desktop and harness policy reporting stay unified.
+	SecretGate *SecretGateReport `json:"secret_gate,omitempty"`
+}
+
+// SecretGateReport describes a secret-scan verdict produced by an external
+// enforcement gate (such as Waylode's PATH git shim or ODB landing gate) for
+// a command evaluated through policy.check.command.
+type SecretGateReport struct {
+	// Status is "blocked", "error", or "clean". Any value other than "clean"
+	// fails closed as a Hard denial.
+	Status string `json:"status"`
+	// Gate names the guarded write operation ("commit", "push", or "land").
+	Gate string `json:"gate,omitempty"`
+	// Engine names the scanner that produced the verdict (e.g. "dc-redact").
+	Engine string `json:"engine,omitempty"`
+	// Reason is a redacted human-readable summary of findings or scan failure.
+	Reason string `json:"reason,omitempty"`
+	// HitsTotal is the number of redacted credential findings.
+	HitsTotal int `json:"hits_total,omitempty"`
+	// SkippedTotal is the number of inputs the scanner could not read.
+	SkippedTotal int `json:"skipped_total,omitempty"`
 }
 
 // errCommandRootMissing is what the redirect rung's write evaluator reports
@@ -466,6 +490,11 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 			AllowedCommands: p.AllowedCommands,
 		}
 	}
+	if p.SecretGate != nil {
+		if refusal, blocked := secretGateRefusal(p.Command, id, p.SecretGate); blocked {
+			return refusal, nil
+		}
+	}
 	d := cmdGate.EvaluateCommand(p.Command, scope)
 
 	// The files this command line redirects into are judged before the
@@ -524,6 +553,53 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 		d = policy.WithUnreadableOnly(d)
 	}
 	return d, nil
+}
+
+// secretGateRefusal converts a non-clean SecretGateReport into a Hard denial
+// under policy.RuleSecretPath. Failing closed on any status other than "clean"
+// ensures an unrecognized or error status from a host shim is never reported
+// as an allow.
+func secretGateRefusal(command, taskID string, report *SecretGateReport) (policy.Decision, bool) {
+	status := strings.ToLower(strings.TrimSpace(report.Status))
+	if status == "clean" {
+		return policy.Decision{}, false
+	}
+	reason := strings.TrimSpace(report.Reason)
+	if reason == "" {
+		gateName := strings.TrimSpace(report.Gate)
+		if gateName == "" {
+			gateName = "git"
+		}
+		engine := strings.TrimSpace(report.Engine)
+		if engine == "" {
+			engine = "secret-gate"
+		}
+		switch status {
+		case "blocked":
+			reason = fmt.Sprintf(
+				"secret gate (%s/%s) blocked %s: %d finding(s), %d skipped",
+				engine, gateName, gateName, report.HitsTotal, report.SkippedTotal,
+			)
+		case "error":
+			reason = fmt.Sprintf(
+				"secret gate (%s/%s) failed closed: scan did not complete",
+				engine, gateName,
+			)
+		default:
+			reason = fmt.Sprintf(
+				"secret gate (%s/%s) returned unrecognized status %q; failing closed",
+				engine, gateName, report.Status,
+			)
+		}
+	}
+	return policy.Decision{
+		Action:   policy.Deny,
+		Rule:     policy.RuleSecretPath,
+		Severity: policy.Hard,
+		Reason:   reason,
+		Target:   command,
+		TaskID:   taskID,
+	}, true
 }
 
 // parseOperation maps the wire spelling to dc.Operation, refusing anything
