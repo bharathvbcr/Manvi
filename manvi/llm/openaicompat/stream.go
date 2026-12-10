@@ -633,6 +633,7 @@ func (s *stream) Response() (llm.Response, error) {
 	sort.Ints(s.callOrder)
 	// Calls are settled first, together, because whether one may dispatch can
 	// depend on another: two calls sharing an id are both refused.
+	hitCap := llm.HitOutputCap(s.stopReason, s.usage.OutputTokens, s.maxTokensApplied)
 	accs := make([]*callAccumulator, len(s.callOrder))
 	ids := make([]llm.CallID, len(s.callOrder))
 	settlements := make([]llm.CallSettlement, len(s.callOrder))
@@ -658,7 +659,7 @@ func (s *stream) Response() (llm.Response, error) {
 		// because only it knows how the stream ended.
 		raw := acc.args.String()
 		args := raw
-		if strings.TrimSpace(raw) != "" && s.stopReason != llm.StopMaxTokens {
+		if strings.TrimSpace(raw) != "" && !hitCap {
 			repairedArgs, repaired := sanitizeJSONArgumentsReport(raw)
 			if repaired {
 				s.repaired = true
@@ -670,7 +671,7 @@ func (s *stream) Response() (llm.Response, error) {
 		// terminal frame (already required above) is all the framing there is.
 		settlements[i] = llm.SettleCall(llm.CallEvidence{
 			ID: ids[i], Name: acc.name, Arguments: args,
-			Framing: llm.FramingNone, Stop: s.stopReason,
+			Framing: llm.FramingNone, Stop: s.stopReason, OutputCapHit: hitCap,
 		})
 	}
 	llm.RefuseDuplicateIDs(ids, settlements)

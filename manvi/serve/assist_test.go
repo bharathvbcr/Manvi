@@ -139,6 +139,12 @@ func TestAssistReportsTruncationAtTheOutputCap(t *testing.T) {
 	if err != nil || complete.Truncated {
 		t.Fatalf("an end_turn answer is not truncated: %+v %v", complete, err)
 	}
+	cappedStop, err := newAssistEnv(t, func(_ context.Context, req llm.Request) (llm.Stream, error) {
+		return assistAnswer(req, llm.StopEndTurn, "a partial ans", "", llm.Usage{OutputTokens: 100}), nil
+	}).runner.Assist(t.Context(), assistParams("s", "u", 100), assistConfig)
+	if err != nil || !cappedStop.Truncated || cappedStop.StopReason != "end_turn" {
+		t.Fatalf("an end_turn answer at the output cap must report Truncated: %+v %v", cappedStop, err)
+	}
 }
 
 func TestAssistRefusesWhatIsNotACompleteOrCappedAnswer(t *testing.T) {

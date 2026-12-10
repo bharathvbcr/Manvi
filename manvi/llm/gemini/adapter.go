@@ -1245,6 +1245,7 @@ func (s *stream) Response() (llm.Response, error) {
 	)
 	// Each call is settled by the one rule. A reused id is not refused on this
 	// wire; it is made distinct where the calls are built, below.
+	hitCap := llm.HitOutputCap(stop, s.usage.OutputTokens, s.maxTokensApplied)
 	ids := make([]llm.CallID, len(s.order))
 	settlements := make([]llm.CallSettlement, len(s.order))
 	for i, acc := range s.order {
@@ -1256,7 +1257,7 @@ func (s *stream) Response() (llm.Response, error) {
 		// function name when the call carries no id, so the id is optional.
 		settlements[i] = llm.SettleCall(llm.CallEvidence{
 			ID: ids[i], Name: acc.name, Arguments: acc.args.String(),
-			Closed: acc.sealed, Framing: llm.FramingOptional, IDOptional: true, Stop: stop,
+			Closed: acc.sealed, Framing: llm.FramingOptional, IDOptional: true, Stop: stop, OutputCapHit: hitCap,
 		})
 	}
 	dispatchedID := make(map[string]int, len(s.order))

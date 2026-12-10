@@ -1133,6 +1133,7 @@ func (s *stream) Response() (llm.Response, error) {
 	hostedContent := false
 	// Calls are settled first, together, because whether one may dispatch can
 	// depend on another: two calls sharing an id are both refused.
+	hitCap := llm.HitOutputCap(s.stopReason, s.usage.OutputTokens, s.maxTokensApplied)
 	callIndexes := make([]int, 0, len(s.order))
 	callIDs := make([]llm.CallID, 0, len(s.order))
 	settlements := make([]llm.CallSettlement, 0, len(s.order))
@@ -1142,7 +1143,7 @@ func (s *stream) Response() (llm.Response, error) {
 			callIDs = append(callIDs, llm.CallID(acc.toolID))
 			settlements = append(settlements, llm.SettleCall(llm.CallEvidence{
 				ID: llm.CallID(acc.toolID), Name: acc.toolName, Arguments: acc.args.String(),
-				Closed: acc.sealed, Framing: llm.FramingRequired, Stop: s.stopReason,
+				Closed: acc.sealed, Framing: llm.FramingRequired, Stop: s.stopReason, OutputCapHit: hitCap,
 			}))
 		}
 	}
@@ -1174,7 +1175,7 @@ func (s *stream) Response() (llm.Response, error) {
 			// Complete when sealed, like a client call; a prefix is never kept,
 			// because a replayed half-query is a request the API refuses.
 			if !acc.sealed {
-				if s.stopReason == llm.StopMaxTokens {
+				if hitCap {
 					continue
 				}
 				return llm.Response{}, fmt.Errorf(

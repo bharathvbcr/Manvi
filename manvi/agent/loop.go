@@ -669,19 +669,16 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 // and the loop does not know the number to compare against, so that case still
 // rests on the stop reason.
 func (l *Loop) hitOutputCap(response llm.Response) bool {
-	if response.StopReason == llm.StopMaxTokens {
-		return true
-	}
 	// The adapter's own number first: it built the request and is the only
 	// thing that knows what bound went on the wire. effectiveMaxTokens is a
 	// fallback for adapters that do not report one, and it is an estimate —
 	// Capability.MaxOutputTokens is the model's ceiling, which on three of the
 	// four providers is a different number from the one actually sent.
 	budget := response.MaxTokensApplied
-	if budget <= 0 {
+	if budget <= 0 && response.StopReason != llm.StopMaxTokens {
 		budget = l.effectiveMaxTokens()
 	}
-	return budget > 0 && response.Usage.OutputTokens >= budget
+	return llm.HitOutputCap(response.StopReason, response.Usage.OutputTokens, budget)
 }
 
 // effectiveMaxTokens is the output budget actually in force, which is not the
