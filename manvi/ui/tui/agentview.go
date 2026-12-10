@@ -36,7 +36,8 @@ type AgentView struct {
 	retiredSincePaint bool
 
 	// queued holds follow-up prompts typed while a turn was running.
-	queued []string
+	queued      []string
+	queuePaused bool
 
 	// phase is what the running turn was last seen doing, and outcome how the
 	// last turn ended, until the operator has seen it. Both are for the
@@ -288,15 +289,23 @@ func (v *AgentView) PendingApprovals() int {
 }
 
 // Queue adds a follow-up to run when the current turn ends.
-func (v *AgentView) Queue(text string) { v.queued = append(v.queued, text) }
+func (v *AgentView) Queue(text string) {
+	if v == nil {
+		return
+	}
+	v.queued = append(v.queued, text)
+}
 
 // Dequeue takes the next queued follow-up.
 func (v *AgentView) Dequeue() (string, bool) {
-	if len(v.queued) == 0 {
+	if v == nil || len(v.queued) == 0 {
 		return "", false
 	}
 	next := v.queued[0]
 	v.queued = v.queued[1:]
+	if len(v.queued) == 0 {
+		v.queuePaused = false
+	}
 	return next, true
 }
 
@@ -308,15 +317,57 @@ func (v *AgentView) Queued() []string {
 	return v.queued
 }
 
-// ClearQueue discards all pending follow-up prompts and returns how many were
-// removed.
+// RemoveQueued removes and returns the queued prompt at index i.
+func (v *AgentView) RemoveQueued(i int) (string, bool) {
+	if v == nil || i < 0 || i >= len(v.queued) {
+		return "", false
+	}
+	removed := v.queued[i]
+	v.queued = append(v.queued[:i], v.queued[i+1:]...)
+	if len(v.queued) == 0 {
+		v.queuePaused = false
+	}
+	return removed, true
+}
+
+// MoveQueued moves the queued prompt at index from to index to.
+func (v *AgentView) MoveQueued(from, to int) bool {
+	if v == nil || from < 0 || from >= len(v.queued) || to < 0 || to >= len(v.queued) || from == to {
+		return false
+	}
+	item := v.queued[from]
+	if from < to {
+		copy(v.queued[from:to], v.queued[from+1:to+1])
+	} else {
+		copy(v.queued[to+1:from+1], v.queued[to:from])
+	}
+	v.queued[to] = item
+	return true
+}
+
+// ClearQueue drops all queued follow-ups, clears the paused state, and returns
+// the number of prompts removed.
 func (v *AgentView) ClearQueue() int {
 	if v == nil {
 		return 0
 	}
 	n := len(v.queued)
 	v.queued = nil
+	v.queuePaused = false
 	return n
+}
+
+// QueuePaused reports whether automatic queue submission is paused.
+func (v *AgentView) QueuePaused() bool {
+	return v != nil && v.queuePaused
+}
+
+// SetQueuePaused pauses or resumes automatic queue submission.
+func (v *AgentView) SetQueuePaused(paused bool) {
+	if v == nil {
+		return
+	}
+	v.queuePaused = paused
 }
 
 // EscapePressed implements the double-Escape rule and reports whether this
@@ -675,15 +726,33 @@ func (v *AgentView) drawQueue(b *render.Buffer, r render.Rect, th Theme) {
 	}
 	b.Fill(r, ' ', th.Base())
 	g := th.Glyphs()
-	render.Styled("queued while busy — sent when this turn ends", th.Subtle()).
+	header := "queued while busy — sent when this turn ends (/queue)"
+	headerStyle := th.Subtle()
+	if v.queuePaused {
+		header = "queue paused — /queue to inspect, edit, or send"
+		headerStyle = th.Status(StatusWarn)
+	}
+	render.Styled(header, headerStyle).
 		DrawIn(b, render.Rect{X: r.X + 1, Y: r.Y, W: r.W - 2, H: 1})
-	for i, q := range v.queued {
-		if i+1 >= r.H {
-			break
-		}
+	avail := r.H - 1
+	if avail <= 0 {
+		return
+	}
+	shown := len(v.queued)
+	overflow := false
+	if shown > avail {
+		shown = avail - 1
+		overflow = true
+	}
+	for i := 0; i < shown; i++ {
 		render.Styled("  "+g.Arrow+" ", th.Status(StatusInfo)).
-			Append(strings.ReplaceAll(q, "\n", " "), th.Muted()).
+			Append(strings.ReplaceAll(v.queued[i], "\n", " "), th.Muted()).
 			Truncate(r.W-2).Draw(b, r.X+1, r.Y+1+i)
+	}
+	if overflow {
+		more := len(v.queued) - shown
+		render.Styled("  +"+itoa(more)+" more (/queue)", th.Subtle()).
+			Truncate(r.W-2).Draw(b, r.X+1, r.Y+1+shown)
 	}
 }
 

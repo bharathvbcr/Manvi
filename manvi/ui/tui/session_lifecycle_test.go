@@ -55,8 +55,8 @@ func TestCancelDuringTurnWithQueuedPromptsDoesNotAutoSubmit(t *testing.T) {
 	if v.Status.Busy {
 		t.Fatal("session remained busy after cancelled turn ended")
 	}
-	if v.outcome != outcomeNone {
-		t.Fatalf("outcome = %v, want outcomeNone", v.outcome)
+	if v.outcome != outcomeCanceled {
+		t.Fatalf("outcome = %v, want outcomeCanceled", v.outcome)
 	}
 	if len(v.Queued()) != 2 {
 		t.Fatalf("queued prompts were consumed on cancel: got %v", v.Queued())
@@ -79,8 +79,10 @@ func TestFailedTurnDoesNotAutoSubmitQueuedPrompts(t *testing.T) {
 	if v.outcome != outcomeFailed {
 		t.Fatalf("outcome = %v, want outcomeFailed", v.outcome)
 	}
-	if len(v.Queued()) != 1 {
-		t.Fatalf("queued prompt was consumed on failure: %v", v.Queued())
+	// A single queued prompt with an empty composer is restored into the
+	// composer rather than submitted; it must not be lost either way.
+	if len(v.Queued()) != 0 || v.Prompt.Value() != "queued after failure" {
+		t.Fatalf("queued prompt not restored on failure: queue=%v prompt=%q", v.Queued(), v.Prompt.Value())
 	}
 }
 

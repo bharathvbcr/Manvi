@@ -565,7 +565,14 @@ func (r *Runner) apply(ctx context.Context, act Action) {
 		}
 	case ActionTurnEnded:
 		if !r.focused && !r.ttyPaused {
-			r.term.Notify("MANVI: Turn Finished", "Session "+t.SessionID+" completed")
+			switch {
+			case t.Canceled:
+				r.term.Notify("MANVI: Turn Cancelled", "Session "+t.SessionID+" cancelled")
+			case t.Err != nil:
+				r.term.Notify("MANVI: Turn Failed", "Session "+t.SessionID+" failed")
+			default:
+				r.term.Notify("MANVI: Turn Finished", "Session "+t.SessionID+" completed")
+			}
 		}
 	}
 	for _, e := range r.app.Dispatch(cleanAction(act, r.clean)) {

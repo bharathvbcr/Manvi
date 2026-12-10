@@ -207,7 +207,8 @@ func (a *App) Current() *AgentView {
 // time it spends there is not time the operator spent reading it.
 func (a *App) setActive(idx int) {
 	a.leaveCurrent()
-	if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+	if a.overlay != nil && (a.overlay.Kind == OverlayComplete ||
+		(a.active != idx && a.overlay.Kind == OverlayQueue)) {
 		a.overlay = nil
 	}
 	a.active = idx
@@ -653,22 +654,46 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 		v.SetBusy(false, "")
 	}
 	switch {
+	case t.Canceled:
+		v.outcome = outcomeCanceled
+		v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: "turn cancelled"})
 	case t.Err != nil:
 		v.outcome = outcomeFailed
 		v.Apply(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: t.Err.Error()})
-	case t.Canceled:
-		v.outcome = outcomeNone
 	default:
 		v.outcome = outcomeDone
 	}
-	if closing || t.Err != nil || t.Canceled {
+	if closing {
+		// A session being closed takes its queue with it; nothing is
+		// restored or submitted into a view that is going away.
 		return nil
 	}
-	// A follow-up typed during the turn goes now. It is sent rather than
-	// silently dropped, and it is sent one at a time so a queue of three does
-	// not start three concurrent turns on one session.
-	if next, ok := v.Dequeue(); ok {
-		return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+
+	if t.Canceled || t.Err != nil {
+		// Never auto-submit queued prompts after a cancelled or failed turn.
+		if len(v.Queued()) > 0 {
+			if len(v.Queued()) == 1 && v.Prompt.Empty() {
+				if next, ok := v.Dequeue(); ok {
+					v.Prompt.SetValue(next)
+					a.setNotice("restored queued prompt to composer", StatusInfo)
+				}
+			} else {
+				v.SetQueuePaused(true)
+				a.setNotice("queue paused ("+itoa(len(v.Queued()))+" queued) — /queue to manage or resume", StatusWarn)
+			}
+			a.syncQueueOverlay(v, false)
+		}
+		return nil
+	}
+
+	// A follow-up typed during the turn goes now unless the queue is paused.
+	// It is sent one at a time so a queue of three does not start three
+	// concurrent turns on one session.
+	if !v.QueuePaused() {
+		if next, ok := v.Dequeue(); ok {
+			a.syncQueueOverlay(v, true)
+			return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+		}
 	}
 	return nil
 }
@@ -1045,7 +1070,11 @@ func (a *App) submitDraft(force bool) []Effect {
 		// interleave their writes into one session log, and the log is the only
 		// thing the model's history is projected from.
 		v.Queue(text)
-		a.setNotice("queued — sends when this turn ends", StatusInfo)
+		if v.QueuePaused() {
+			a.setNotice("queued (paused) — /queue to manage or resume", StatusInfo)
+		} else {
+			a.setNotice("queued — sends when this turn ends", StatusInfo)
+		}
 		return nil
 	}
 	return []Effect{EffectSubmit{SessionID: v.ID, Text: text}}
