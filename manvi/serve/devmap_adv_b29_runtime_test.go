@@ -324,7 +324,10 @@ func TestAdvB29RuntimeCloseDuringRealCallLeavesNoChildBehind(t *testing.T) {
 	p := NewWarmDevmapPool(script)
 	h := p.ForRoot(root)
 	errc := make(chan error, 1)
-	go func() { _, err := h.Status(context.Background()); errc <- err }()
+	// A query, not Status: the pinned mapclient reads status from the CLI and
+	// never starts the warm child for it, so Status would no longer be a call
+	// that is mid-handshake when Close arrives.
+	go func() { _, err := h.Dead(context.Background()); errc <- err }()
 	deadline := time.Now().Add(20 * time.Second)
 	var pids []string
 	for time.Now().Before(deadline) {
@@ -741,7 +744,9 @@ func TestAdvB29RuntimeCallReachingAClientAfterPoolCloseLeaksNoChild(t *testing.T
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = c.Status(context.Background()) // the call arrives late
+	// The late call is a query: the pinned mapclient reads status from the CLI
+	// and starts no warm child for it, so Status would leave nothing to leak.
+	_, _ = c.Dead(context.Background()) // the call arrives late
 	done()
 	time.Sleep(300 * time.Millisecond)
 	if alive := liveMCPChildren(logPath); len(alive) > 0 {
@@ -756,7 +761,9 @@ func TestAdvB29RuntimeCloseDuringAnInFlightWarmCallLeaksNoChild(t *testing.T) {
 	p := NewWarmDevmapPool(script)
 	h := p.ForRoot(resolvedDir(t))
 	errc := make(chan error, 1)
-	go func() { _, err := h.Status(context.Background()); errc <- err }()
+	// A query, not Status: the pinned mapclient reads status from the CLI, so
+	// Status never reaches the warm session this test holds a call open on.
+	go func() { _, err := h.Dead(context.Background()); errc <- err }()
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(calledPath); err == nil {

@@ -89,6 +89,21 @@ func TestWorkspaceWarmMCPHelperProcess(t *testing.T) {
 		os.Exit(0)
 	}
 
+	// The pinned client reads status from the CLI only: warm MCP devmap_status
+	// omits the host-contract fields (host_contract_version, reader_ready,
+	// query_ready, capabilities), so this is the complete payload a real
+	// `devmap status` prints, agreeing with what the warm session answers below.
+	if len(args) >= 1 && args[len(args)-1] == "status" {
+		record("cli_status")
+		_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":7,"node_count":50,"edge_count":90,`+
+			`"pending_count":0,"quarantined_count":0,"is_fresh":true,"host_contract_version":2,`+
+			`"binary_version":"0.2.5-test","schema_version":19,"expected_schema_version":19,`+
+			`"schema_relation":"current","reader_ready":true,"query_ready":true,`+
+			`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n",
+			filepath.Join(repoRoot, ".devcouncil", "codeintel", "devmap.sqlite"))
+		os.Exit(0)
+	}
+
 	if len(args) == 0 || args[len(args)-1] != "mcp" {
 		record("cli:" + strings.Join(args, "_"))
 		os.Exit(2)
@@ -143,17 +158,20 @@ func TestWorkspaceWarmMCPHelperProcess(t *testing.T) {
 			var structured map[string]any
 			switch toolName {
 			case "devmap_status":
-				structured = map[string]any{
-					"generation_id":     7,
-					"node_count":        50,
-					"edge_count":        90,
-					"pending_count":     0,
-					"quarantined_count": 0,
-					"is_fresh":          true,
-					"degraded_reason":   nil,
-					"coverage_gaps":     map[string]any{},
-					"repository":        repoAttr,
-				}
+				// Status over the warm session is a client that went back to
+				// the incomplete payload; refuse it so the test hears about it.
+				record("mcp_status")
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": map[string]any{
+						"isError": true,
+						"content": []map[string]any{
+							{"type": "text", "text": "unexpected warm MCP devmap_status call: status must route through the CLI"},
+						},
+					},
+				})
+				continue
 			case "devmap_dependencies":
 				target, _ := toolArgs["target"].(string)
 				structured = map[string]any{
@@ -268,19 +286,30 @@ func TestGraphContext25FilesUsesSingleWarmMCPProcess(t *testing.T) {
 		t.Fatalf("warm code_dead failed: %s", dRes.Text)
 	}
 
+	// Three tool calls ran: graph_context, graph_query and code_dead. Each is
+	// one call scope (graphReady), and the pinned client reads status from the
+	// CLI once per scope and remembers it, so the 25 files of graph_context
+	// cost one status process, not 25. Every query stays on the one warm
+	// process: a "cli:" entry is a query that fell back to a cold process.
+	const toolCalls = 3
 	entries := readLog()
-	mcpSpawns, cliSpawns := 0, 0
+	mcpSpawns, cliSpawns, statusSpawns, warmStatus := 0, 0, 0, 0
 	for _, e := range entries {
-		if e == "mcp" {
+		switch {
+		case e == "mcp":
 			mcpSpawns++
-		}
-		if strings.HasPrefix(e, "cli:") {
+		case e == "cli_status":
+			statusSpawns++
+		case e == "mcp_status":
+			warmStatus++
+		case strings.HasPrefix(e, "cli:"):
 			cliSpawns++
 		}
 	}
-	if mcpSpawns != 1 || cliSpawns != 0 {
-		t.Fatalf("warm client spawned mcp=%d cli=%d (entries=%v); want exactly 1 warm mcp process and 0 cold CLI fallbacks",
-			mcpSpawns, cliSpawns, entries)
+	if mcpSpawns != 1 || cliSpawns != 0 || statusSpawns != toolCalls || warmStatus != 0 {
+		t.Fatalf("warm client spawned mcp=%d cli=%d cli_status=%d and asked the warm session for status %d time(s) (entries=%v); "+
+			"want exactly 1 warm mcp process, 0 cold CLI query fallbacks, %d CLI status reads (one per tool call) and no warm status",
+			mcpSpawns, cliSpawns, statusSpawns, warmStatus, entries, toolCalls)
 	}
 	if err := mc.Close(); err != nil {
 		t.Fatalf("Close warm client: %v", err)
