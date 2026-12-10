@@ -41,13 +41,32 @@ var ErrLockedMemory = errors.New("credentials: locked memory is unavailable")
 // variable so the watchdog test can shorten it.
 var memguardBound = 10 * time.Second
 
-// memguardSlot serialises this package's memguard allocations. The probe in
-// guarded is only meaningful if nothing else in the process consumes locked
-// memory between the probe and the call; this package is the only importer of
-// memguard in the module, so serialising here closes that window for every
-// in-process caller. A channel rather than a mutex because acquiring it must
-// itself be bounded: a slot held by a deadlocked call is never released.
-var memguardSlot = make(chan struct{}, 1)
+// memguardConcurrency bounds how many memguard allocations may run in parallel.
+// Sized to fit within the ~50-page default Windows minimum working set
+// (8 * 5 = 40 pages) while removing single-slot serialization under burst load.
+const (
+	memguardConcurrency = 8
+	memguardSlotPages   = enclavePages + 1
+	memguardBudgetPages = memguardConcurrency * memguardSlotPages
+	memguardProbeTTL    = 250 * time.Millisecond
+)
+
+// memguardSlot bounds this package's concurrent memguard allocations. A channel
+// rather than a mutex because acquiring it must itself be bounded: a slot held
+// by a deadlocked call is never released.
+var memguardSlot = make(chan struct{}, memguardConcurrency)
+
+// memguardBudgetMu coordinates atomic multi-slot locked-memory probing so
+// concurrent callers arriving together share one probe for the full slot budget
+// rather than running probeLockedMemory on every individual open. When active
+// drops to zero, the verified budget resets so subsequent calls probe fresh.
+var (
+	memguardBudgetMu   sync.Mutex
+	memguardActive     int
+	memguardReserved   int
+	memguardVerified   int
+	memguardVerifiedAt time.Time
+)
 
 // memguardStuck counts guarded calls that overran memguardBound and have not
 // returned since. While it is non-zero, memguard's global locks are probably
@@ -81,19 +100,71 @@ func pagesFor(n int) int {
 	return (n + page - 1) / page
 }
 
+// acquireLockedMemoryBudget reserves pages from the verified multi-slot budget,
+// probing atomically when no fresh budget covers the request.
+func acquireLockedMemoryBudget(pages int) error {
+	memguardBudgetMu.Lock()
+	defer memguardBudgetMu.Unlock()
+
+	now := time.Now()
+	budgetValid := memguardActive > 0 && memguardVerified > 0 && now.Sub(memguardVerifiedAt) < memguardProbeTTL
+	if budgetValid && memguardReserved+pages <= memguardVerified {
+		memguardActive++
+		memguardReserved += pages
+		return nil
+	}
+
+	want := memguardBudgetPages - memguardReserved
+	if want < pages {
+		want = pages
+	}
+	if err := lockedMemoryProbe(want); err != nil {
+		if want > pages && isLockedMemoryQuotaErr(err) {
+			if singleErr := lockedMemoryProbe(pages); singleErr != nil {
+				memguardVerified = 0
+				return fmt.Errorf("%w: %d page(s) could not be locked: %w", ErrLockedMemory, pages, singleErr)
+			}
+			want = pages
+		} else {
+			memguardVerified = 0
+			return fmt.Errorf("%w: %d page(s) could not be locked: %w", ErrLockedMemory, pages, err)
+		}
+	}
+
+	memguardVerified = memguardReserved + want
+	memguardVerifiedAt = now
+	memguardActive++
+	memguardReserved += pages
+	return nil
+}
+
+// releaseLockedMemoryBudget returns pages to the pool and clears the verified
+// budget once no guarded calls remain in flight.
+func releaseLockedMemoryBudget(pages int) {
+	memguardBudgetMu.Lock()
+	memguardActive--
+	memguardReserved -= pages
+	if memguardActive == 0 {
+		memguardVerified = 0
+		memguardVerifiedAt = time.Time{}
+	}
+	memguardBudgetMu.Unlock()
+}
+
 // guarded runs one memguard call that allocates locked memory, so that it
 // returns an error instead of deadlocking or purging.
 //
 // First it checks that the pages the call will lock can be locked right now,
-// by locking and releasing that many itself; if they cannot, memguard is never
-// called. That turns every deterministic case — an RLIMIT_MEMLOCK too low, a
-// wired-memory ceiling already reached — into ErrLockedMemory before memguard
-// can panic. What remains is a race: locked memory taken by another process
-// between the probe and the call. For that the call runs on its own goroutine
-// and the caller waits at most memguardBound, then gets ErrLockedMemory and the
-// package refuses further calls until the overrunning one returns. If it never
-// does, that goroutine is leaked with memguard's locks — nothing in this
-// process can release them — and the refusal is permanent, which is correct.
+// by locking and releasing a multi-slot page budget atomically before admitting
+// concurrent calls; if they cannot, memguard is never called. That turns every
+// deterministic case — an RLIMIT_MEMLOCK too low, a wired-memory ceiling
+// already reached — into ErrLockedMemory before memguard can panic. What
+// remains is a race: locked memory taken by another process between the probe
+// and the call. For that the call runs on its own goroutine and the caller
+// waits at most memguardBound, then gets ErrLockedMemory and the package
+// refuses further calls until the overrunning one returns. If it never does,
+// that goroutine is leaked with memguard's locks — nothing in this process can
+// release them — and the refusal is permanent, which is correct.
 //
 // A panic inside op is re-raised on the caller's goroutine, not converted to
 // an error. Reaching one means memguard completed a Purge: the key has rotated
@@ -113,9 +184,13 @@ func guarded[T any](pages int, op func() T, discard func(T)) (T, error) {
 	case <-deadline.C:
 		return zero, fmt.Errorf("%w: waited %s for another memguard call to return", ErrLockedMemory, memguardBound)
 	}
-	if err := lockedMemoryProbe(pages); err != nil {
+	if n := memguardStuck.Load(); n > 0 {
 		<-memguardSlot
-		return zero, fmt.Errorf("%w: %d page(s) could not be locked: %w", ErrLockedMemory, pages, err)
+		return zero, fmt.Errorf("%w: %d earlier memguard call(s) have not returned after %s", ErrLockedMemory, n, memguardBound)
+	}
+	if err := acquireLockedMemoryBudget(pages); err != nil {
+		<-memguardSlot
+		return zero, err
 	}
 
 	type outcome struct {
@@ -129,7 +204,6 @@ func guarded[T any](pages int, op func() T, discard func(T)) (T, error) {
 		done      = make(chan outcome, 1)
 	)
 	go func() {
-		defer func() { <-memguardSlot }()
 		var out outcome
 		func() {
 			defer func() {
@@ -139,6 +213,8 @@ func guarded[T any](pages int, op func() T, discard func(T)) (T, error) {
 			}()
 			out.value = op()
 		}()
+		releaseLockedMemoryBudget(pages)
+		<-memguardSlot
 		mu.Lock()
 		if !abandoned {
 			done <- out

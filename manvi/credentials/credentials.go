@@ -24,6 +24,9 @@
 package credentials
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -105,6 +108,41 @@ func NewSecret(value, source string) Secret {
 		return Secret{source: source, length: len(value), err: err}
 	}
 	return s
+}
+
+// sealFn is seal, as a variable so tests can observe seal invocations.
+var sealFn = seal
+
+// envCacheKeyOnce generates a process-wide random HMAC key once so cached
+// environment-value digests cannot be reversed to recover plaintext.
+var (
+	envCacheKeyOnce sync.Once
+	envCacheKeyData [32]byte
+)
+
+func envCacheKey() []byte {
+	envCacheKeyOnce.Do(func() {
+		if _, err := rand.Read(envCacheKeyData[:]); err != nil {
+			panic(fmt.Errorf("credentials: generating env cache HMAC key: %w", err))
+		}
+	})
+	return envCacheKeyData[:]
+}
+
+func envDigest(value string) [sha256.Size]byte {
+	mac := hmac.New(sha256.New, envCacheKey())
+	_, _ = mac.Write([]byte(value))
+	var out [sha256.Size]byte
+	mac.Sum(out[:0])
+	return out
+}
+
+// cachedEnvSecret stores a sealed enclave for a provider along with the
+// environment variable name and process-keyed HMAC digest of the raw value.
+type cachedEnvSecret struct {
+	source string
+	digest [sha256.Size]byte
+	secret Secret
 }
 
 // seal is NewSecret with the failure returned.
@@ -387,6 +425,10 @@ type Resolver struct {
 	// fallback is the source installed by SetFallback when this resolver was
 	// made, or nil.
 	fallback Fallback
+	// envCache caches the sealed Secret per provider keyed by the environment
+	// variable name and a process-keyed HMAC digest of the raw environment
+	// value. Zero plaintext is retained in the cache.
+	envCache map[string]cachedEnvSecret
 }
 
 // NewResolver returns a resolver with the harness's provider requirements.
@@ -395,7 +437,12 @@ func NewResolver() *Resolver {
 	fb := defaultFallback
 	fallbackMu.RUnlock()
 	// The credential fd, when the host handed one, outranks every other source.
-	r := &Resolver{requirements: map[string]Requirement{}, overrides: fdSource(), fallback: fb}
+	r := &Resolver{
+		requirements: map[string]Requirement{},
+		overrides:    fdSource(),
+		fallback:     fb,
+		envCache:     map[string]cachedEnvSecret{},
+	}
 	for _, req := range DefaultRequirements() {
 		r.requirements[req.Provider] = req
 	}
@@ -467,6 +514,7 @@ func (r *Resolver) Require(req Requirement) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.requirements[req.Provider] = req
+	delete(r.envCache, req.Provider)
 }
 
 // Set supplies a credential in-process, bypassing the environment.
@@ -474,6 +522,7 @@ func (r *Resolver) Set(provider string, secret Secret) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.overrides[provider] = secret
+	delete(r.envCache, provider)
 }
 
 // Resolve returns the credential for a provider, or *ErrMissing naming every
@@ -512,10 +561,32 @@ func (r *Resolver) resolve(provider string, useFallback bool) (Secret, error) {
 			// A variable that is set but empty is a misconfiguration, not a
 			// credential. Treating it as present produces a 401 that looks like
 			// a bad key rather than a missing one.
-			if strings.TrimSpace(value) == "" {
+			trimmed := strings.TrimSpace(value)
+			if trimmed == "" {
 				continue
 			}
-			return seal(strings.TrimSpace(value), name)
+			digest := envDigest(value)
+			r.mu.RLock()
+			cached, hit := r.envCache[provider]
+			r.mu.RUnlock()
+			if hit && cached.source == name && hmac.Equal(cached.digest[:], digest[:]) && !lockedMemoryLimitExhausted(enclavePages) {
+				return cached.secret, nil
+			}
+			s, err := sealFn(trimmed, name)
+			if err != nil {
+				return Secret{}, err
+			}
+			r.mu.Lock()
+			if r.envCache == nil {
+				r.envCache = map[string]cachedEnvSecret{}
+			}
+			r.envCache[provider] = cachedEnvSecret{
+				source: name,
+				digest: digest,
+				secret: s,
+			}
+			r.mu.Unlock()
+			return s, nil
 		}
 	}
 	if useFallback && r.fallback != nil {
