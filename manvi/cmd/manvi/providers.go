@@ -50,10 +50,11 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 	if !knownProvider(name) {
 		return nil, fmt.Errorf("unknown provider %q (%s)", name, strings.Join(providerNames(), ", "))
 	}
-	if _, err := resolver.Resolve(name); err != nil {
+	secret, err := resolver.Resolve(name)
+	if err != nil {
 		return nil, err
 	}
-	resolve := func() (credentials.Secret, error) { return resolver.Resolve(name) }
+	resolve := func() (credentials.Secret, error) { return secret, nil }
 
 	switch name {
 	case anthropic.Name:
@@ -185,7 +186,7 @@ func armAnthropicFallback(adapter *anthropic.Adapter, resolver *credentials.Reso
 	}
 	err = adapter.SetFallback(anthropic.Fallback{
 		Workspace: anthropicWorkspace(credentials.AnthropicFallback),
-		Resolve:   func() (credentials.Secret, error) { return resolver.Resolve(credentials.AnthropicFallback) },
+		Resolve:   func() (credentials.Secret, error) { return secret, nil },
 		OnFailover: func() {
 			if notes != nil {
 				_, _ = fmt.Fprintf(notes, "anthropic: the primary key's organisation is out of credit; "+
