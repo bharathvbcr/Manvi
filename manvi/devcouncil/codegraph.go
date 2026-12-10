@@ -71,8 +71,8 @@ func (r *Registry) codeTool() tools.Tool {
 				`"exact":{"type":"boolean","description":"exact match flag (literals)"},`+
 				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher)"},`+
 				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
-				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
-				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`+
+				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2 (explore, impact, trace, affected, blast, suspects)"},`+
+				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000 (explore, impact, trace, affected, ask_evidence, skeleton, literals, doc_drift, preview)"}`+
 				`},"required":["kind"]}`),
 		ReadOnly: true,
 		// Core whenever a navigator is attached: the graph is the first thing
@@ -332,17 +332,49 @@ func safeCodeArg(name, value string, allowDash bool) (string, error) {
 	return trimmed, nil
 }
 
+func extendedKindSupportsDepth(kind string) bool {
+	switch kind {
+	case "blast", "suspects":
+		return true
+	default:
+		return false
+	}
+}
+
+func extendedKindSupportsBudget(kind string) bool {
+	switch kind {
+	case "skeleton", "literals", "doc_drift", "preview":
+		return true
+	default:
+		return false
+	}
+}
+
 func extendedCodeArgs(root string, args codeQueryArgs) (cliArgs []string, stdinContent string, err error) {
+	if !isExtendedCodeKind(args.Kind) {
+		return nil, "", fmt.Errorf("unsupported kind %q", args.Kind)
+	}
 	depth := args.Depth
-	if depth < 0 || depth > codeMaxDepth {
-		return nil, "", fmt.Errorf("depth must be in 1..%d, got %d", codeMaxDepth, depth)
+	if extendedKindSupportsDepth(args.Kind) {
+		if depth == 0 {
+			depth = 2
+		}
+		if depth < 1 || depth > codeMaxDepth {
+			return nil, "", fmt.Errorf("depth must be in 1..%d, got %d", codeMaxDepth, depth)
+		}
+	} else if depth != 0 {
+		return nil, "", fmt.Errorf("%s takes no depth, got %d", args.Kind, depth)
 	}
 	budget := args.Budget
-	if budget == 0 {
-		budget = codeDefaultBudget
-	}
-	if budget < 1 || budget > codeMaxBudget {
-		return nil, "", fmt.Errorf("budget must be in 1..%d, got %d", codeMaxBudget, budget)
+	if extendedKindSupportsBudget(args.Kind) {
+		if budget == 0 {
+			budget = codeDefaultBudget
+		}
+		if budget < 1 || budget > codeMaxBudget {
+			return nil, "", fmt.Errorf("budget must be in 1..%d, got %d", codeMaxBudget, budget)
+		}
+	} else if budget != 0 {
+		return nil, "", fmt.Errorf("%s takes no budget, got %d", args.Kind, budget)
 	}
 	if args.Limit < 0 || args.Limit > 500 {
 		return nil, "", fmt.Errorf("limit must be in 1..500, got %d", args.Limit)
@@ -491,17 +523,46 @@ func extendedCodeArgs(root string, args codeQueryArgs) (cliArgs []string, stdinC
 	}
 }
 
-func runExtendedCodeCLI(ctx context.Context, client *devmap.Client, kind string, cliArgs []string, stdinContent string) (devmap.AdvancedResult, error) {
-	status, err := client.Status(devmap.WithCall(ctx))
-	if err != nil {
-		return devmap.AdvancedResult{}, err
+func validateExtendedStatus(status *devmap.Status, kind string) error {
+	if status == nil {
+		return fmt.Errorf("devmap status is missing")
 	}
+	if status.HostContractVersion != 1 {
+		return fmt.Errorf("devmap host contract %d is unsupported; this build requires 1", status.HostContractVersion)
+	}
+	if !status.ReaderReady || !status.QueryReady {
+		return fmt.Errorf("devmap query is not ready (schema_relation=%q reader_ready=%t query_ready=%t)",
+			status.SchemaRelation, status.ReaderReady, status.QueryReady)
+	}
+	if strings.TrimSpace(status.DBPath) == "" || status.GenerationID <= 0 {
+		return fmt.Errorf("devmap status lacks a concrete snapshot identity (db_path=%q generation_id=%d)",
+			status.DBPath, status.GenerationID)
+	}
+	if raw, exists := status.Capabilities[kind]; exists {
+		available, ok := raw.(bool)
+		if !ok || !available {
+			return fmt.Errorf("devmap capability %q is disabled; this operation is unavailable", kind)
+		}
+	}
+	return nil
+}
+
+func runExtendedCodeCLI(ctx context.Context, client *devmap.Client, kind string, cliArgs []string, stdinContent string) (devmap.AdvancedResult, error) {
 	timeout := client.Timeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	before, err := client.Status(runCtx)
+	if err != nil {
+		return devmap.AdvancedResult{}, fmt.Errorf("check %s readiness: %w", kind, err)
+	}
+	if err := validateExtendedStatus(before, kind); err != nil {
+		return devmap.AdvancedResult{}, err
+	}
+
 	// #nosec G204 -- client.Binary is the operator-configured devmap binary; cliArgs are validated above.
 	cmd := exec.CommandContext(runCtx, client.Binary, cliArgs...)
 	cmd.Dir = client.Root
@@ -525,6 +586,18 @@ func runExtendedCodeCLI(ctx context.Context, client *devmap.Client, kind string,
 	raw := bytes.TrimSpace(stdout.Bytes())
 	if len(raw) == 0 || !jsontext.Value(raw).IsValid() {
 		return devmap.AdvancedResult{}, fmt.Errorf("devmap %s returned invalid JSON", kind)
+	}
+
+	status, err := client.Status(runCtx)
+	if err != nil {
+		return devmap.AdvancedResult{}, fmt.Errorf("qualify %s result with index status: %w", kind, err)
+	}
+	if err := validateExtendedStatus(status, kind); err != nil {
+		return devmap.AdvancedResult{}, err
+	}
+	if status.DBPath != before.DBPath || status.GenerationID != before.GenerationID {
+		return devmap.AdvancedResult{}, fmt.Errorf("devmap index changed during %s (before db=%q generation=%d; after db=%q generation=%d); the answer cannot be qualified atomically",
+			kind, before.DBPath, before.GenerationID, status.DBPath, status.GenerationID)
 	}
 	return devmap.AdvancedResult{
 		Data:  append([]byte(nil), raw...),
@@ -564,13 +637,16 @@ func withholdGraphSources(raw []byte, refuse func(string) string) ([]byte, graph
 		return nil, graphWithheld{}, fmt.Errorf("unparseable graph answer: %w", err)
 	}
 	var withheld graphWithheld
-	var walk func(v any, parent string)
-	walk = func(v any, parent string) {
+	var walk func(v any, parent, inheritedPath string)
+	walk = func(v any, parent, inheritedPath string) {
 		switch node := v.(type) {
 		case map[string]any:
 			// Judged first, from the object as devmap wrote it: nothing below
 			// may have touched a path key before the gate reads it.
 			path := nodePath(node)
+			if path == "" && parent != "evidence" {
+				path = inheritedPath
+			}
 			for _, key := range sourceKeys {
 				value, ok := node[key].(string)
 				if !ok {
@@ -602,15 +678,15 @@ func withholdGraphSources(raw []byte, refuse func(string) string) ([]byte, graph
 				}
 			}
 			for name, child := range node {
-				walk(child, name)
+				walk(child, name, path)
 			}
 		case []any:
 			for _, child := range node {
-				walk(child, parent)
+				walk(child, parent, inheritedPath)
 			}
 		}
 	}
-	walk(root, "")
+	walk(root, "", "")
 	out, err := json.Marshal(root, json.Deterministic(true))
 	if err != nil {
 		return nil, graphWithheld{}, err
@@ -688,9 +764,10 @@ func withholdProse(v any) (any, int) {
 }
 
 // pathKeys are the keys under which an envelope object names its file:
-// file_path, path, and source_file (an unresolved call site). The gate reads a
-// path from these, so no redaction may rewrite their values.
-var pathKeys = []string{"file_path", "path", "source_file"}
+// file_path, path, source_file (an unresolved call site), and file (a
+// SkeletonReport). The gate reads a path from these, so no redaction may
+// rewrite their values.
+var pathKeys = []string{"file_path", "path", "source_file", "file"}
 
 func isPathKey(key string) bool { return slices.Contains(pathKeys, key) }
 
