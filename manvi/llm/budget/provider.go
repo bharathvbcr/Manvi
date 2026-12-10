@@ -154,14 +154,17 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 		return requestLimits{}, fmt.Errorf("budget: no price for %s model %q; it cannot be metered", p.Inner.Name(), req.Model)
 	}
 	capability, ok := p.Inner.Capability(req.Model)
-	if !ok || capability.ContextWindow <= 0 || capability.MaxOutputTokens <= 0 {
+	if !ok || capability.ContextWindow <= 0 {
 		return requestLimits{}, fmt.Errorf("budget: %s model %q has no known limits to bound a reservation", p.Inner.Name(), req.Model)
 	}
 	outputBound := capability.MaxOutputTokens
 	if reporter, ok := p.Inner.(MaxTokensReporter); ok {
 		outputBound = reporter.AppliedMaxTokens(req)
-	} else if req.MaxTokens > 0 {
+	} else if outputBound > 0 && req.MaxTokens > 0 {
 		outputBound = req.MaxTokens
+	}
+	if outputBound <= 0 {
+		return requestLimits{}, fmt.Errorf("budget: %s model %q has no known limits to bound a reservation", p.Inner.Name(), req.Model)
 	}
 	searches := 0
 	if bounder, ok := p.Inner.(SearchBounder); ok {

@@ -98,3 +98,70 @@ func TestReplayabilityIsClaimedOnlyWhenDocumented(t *testing.T) {
 			"produce silent quality loss instead of a reported drop")
 	}
 }
+
+func TestPricedModelsValidateAndTierAt200k(t *testing.T) {
+	for _, model := range []string{
+		"grok-4.6",
+		"grok-4.5",
+		"grok-4.3",
+		"grok-4.20-0309-reasoning",
+		"grok-4.20-0309-non-reasoning",
+	} {
+		p, ok := PriceOf(model)
+		if !ok {
+			t.Fatalf("%s missing from price table", model)
+		}
+		if err := p.Validate(); err != nil {
+			t.Fatalf("%s price table invalid: %v", model, err)
+		}
+		if p.ReasoningInOutput {
+			t.Errorf("%s sets ReasoningInOutput=true, but xAI reports reasoning_tokens separately from completion_tokens", model)
+		}
+		c, ok := Capability(model)
+		if !ok || c.ContextWindow <= 0 {
+			t.Fatalf("%s is priced but lacks positive ContextWindow: %+v", model, c)
+		}
+	}
+	if _, ok := PriceOf("grok-build-0.1"); ok {
+		t.Error("grok-build-0.1 is absent from current xAI pricing docs and should remain unpriced")
+	}
+	// Verify long-context step-up at exactly 200,000 prompt tokens.
+	p, _ := PriceOf("grok-4.6")
+	under, err := p.Charge(llm.Usage{InputTokens: 199_999, OutputTokens: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at, err := p.Charge(llm.Usage{InputTokens: 200_000, OutputTokens: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if under != 199_999*2_000+6_000 {
+		t.Errorf("under 200k charge = %d", under)
+	}
+	if at != 200_000*4_000+12_000 {
+		t.Errorf("at 200k charge = %d", at)
+	}
+}
+
+func TestAdapterBudgetContracts(t *testing.T) {
+	a := New("", nil)
+	if !a.AttemptGateSupported() {
+		t.Fatal("xai.Adapter must declare AttemptGateSupported() == true")
+	}
+	if got := a.AppliedMaxTokens(llm.Request{Model: "grok-4.6"}); got != DefaultMaxTokens {
+		t.Fatalf("AppliedMaxTokens(default) = %d, want %d", got, DefaultMaxTokens)
+	}
+	if got := a.AppliedMaxTokens(llm.Request{Model: "grok-4.6", MaxTokens: 1234}); got != 1234 {
+		t.Fatalf("AppliedMaxTokens(explicit) = %d, want 1234", got)
+	}
+	for _, status := range []int{400, 401, 402, 403, 404, 405, 413, 415, 422, 429} {
+		if !a.RejectionUnbilled(status) {
+			t.Errorf("status %d should be marked unbilled", status)
+		}
+	}
+	for _, status := range []int{200, 500, 502, 503, 504} {
+		if a.RejectionUnbilled(status) {
+			t.Errorf("status %d must fail closed (billed/uncertain)", status)
+		}
+	}
+}

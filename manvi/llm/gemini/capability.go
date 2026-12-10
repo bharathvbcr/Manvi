@@ -13,6 +13,7 @@ package gemini
 
 import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 )
 
 // Name is the adapter's stable identifier.
@@ -167,8 +168,13 @@ var catalogue = llm.Catalogue{
 		SupportsReasoning: true,
 		EffortLevels:      thinkingLevels,
 	},
+	// Models below whose limits are stated have been read from their model
+	// pages (aistudio.google.com/docs/models/<model>, read 2026-12-10). Models
+	// whose pages or current pricing were not read stay at zero and unpriced
+	// so budget.Provider fails closed.
 	"gemini-3.6-flash": {
 		Provider: Name, Model: "gemini-3.6-flash",
+		ContextWindow: 1_048_576, MaxOutputTokens: 65_536,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 		SupportsReasoning: true,
 		EffortLevels:      thinkingLevels,
@@ -181,10 +187,12 @@ var catalogue = llm.Catalogue{
 	},
 	"gemini-3.5-flash-lite": {
 		Provider: Name, Model: "gemini-3.5-flash-lite",
+		ContextWindow: 1_048_576, MaxOutputTokens: 65_536,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 	},
 	"gemini-3.1-flash-lite": {
 		Provider: Name, Model: "gemini-3.1-flash-lite",
+		ContextWindow: 1_048_576, MaxOutputTokens: 65_536,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 	},
 	"gemini-2.5-pro": {
@@ -199,8 +207,49 @@ var catalogue = llm.Catalogue{
 	},
 	"gemini-2.5-flash-lite": {
 		Provider: Name, Model: "gemini-2.5-flash-lite",
+		ContextWindow: 1_048_576, MaxOutputTokens: 65_536,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 	},
+}
+
+// prices are first-party Gemini Developer API Paid Tier Standard rates in
+// nano-USD per token ($1/MTok = 1000), transcribed from
+// https://aistudio.google.com/docs/pricing (read 2026-12-10).
+//
+// The Interactions API reports total_thought_tokens separately from
+// total_output_tokens, and thinking tokens are billed at the output rate, so
+// ReasoningInOutput is false. Gemini does not charge a separate per-token
+// cache-write premium (cache writes are billed at the standard input rate).
+//
+// Note: gemini-3.8-flash and gemini-3.6-flash list $0.75/$3.75/$0.075 per 1M
+// tokens through December 31, 2026 ($1.50/$7.50/$0.15 starting January 1,
+// 2027). Models absent from the current pricing page are intentionally omitted
+// so budget.Provider refuses them fail-closed.
+var prices = map[string]budget.Prices{
+	"gemini-4-hydrogen":     flat(1_500, 7_500, 75),
+	"gemini-3.8-flash":      flat(750, 3_750, 75),
+	"gemini-3.6-flash":      flat(750, 3_750, 75),
+	"gemini-3.5-flash-lite": flat(300, 2_500, 30),
+	"gemini-3.1-flash-lite": flat(250, 1_500, 25),
+	"gemini-2.5-flash-lite": flat(100, 400, 10),
+}
+
+func flat(input, output, cacheRead int64) budget.Prices {
+	return budget.Prices{
+		Rates: budget.Rates{
+			Input:      input,
+			Output:     output,
+			CacheWrite: input,
+			CacheRead:  cacheRead,
+		},
+		ReasoningInOutput: false,
+	}
+}
+
+// PriceOf returns what a model costs, for budget metering.
+func PriceOf(model string) (budget.Prices, bool) {
+	p, ok := prices[model]
+	return p, ok
 }
 
 // thinkingLevels are the values accepted by generation_config.thinking_level.

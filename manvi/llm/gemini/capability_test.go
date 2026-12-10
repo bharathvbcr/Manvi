@@ -188,3 +188,46 @@ func TestGemini38FlashIsServedWithItsStatedLimits(t *testing.T) {
 		t.Fatalf("a served effort level was refused: %v", err)
 	}
 }
+
+func TestPricedModelsValidateAndHavePositiveLimits(t *testing.T) {
+	for _, model := range []string{
+		"gemini-4-hydrogen",
+		"gemini-3.8-flash",
+		"gemini-3.6-flash",
+		"gemini-3.5-flash-lite",
+		"gemini-3.1-flash-lite",
+		"gemini-2.5-flash-lite",
+	} {
+		p, ok := PriceOf(model)
+		if !ok {
+			t.Fatalf("%s missing from price table", model)
+		}
+		if err := p.Validate(); err != nil {
+			t.Fatalf("%s price table invalid: %v", model, err)
+		}
+		if p.ReasoningInOutput {
+			t.Errorf("%s sets ReasoningInOutput=true, but Interactions API reports total_thought_tokens separately", model)
+		}
+		c, ok := Capability(model)
+		if !ok || c.ContextWindow <= 0 || c.MaxOutputTokens <= 0 {
+			t.Fatalf("%s is priced but lacks positive limits: %+v", model, c)
+		}
+	}
+	if _, ok := PriceOf("gemini-3.7-flash"); ok {
+		t.Error("gemini-3.7-flash should remain unpriced while its limits and pricing are unverified")
+	}
+}
+
+func TestRejectionUnbilled(t *testing.T) {
+	var a Adapter
+	for _, status := range []int{400, 401, 402, 403, 404, 413, 416, 429} {
+		if !a.RejectionUnbilled(status) {
+			t.Errorf("status %d should be marked unbilled", status)
+		}
+	}
+	for _, status := range []int{200, 409, 499, 500, 502, 503, 504} {
+		if a.RejectionUnbilled(status) {
+			t.Errorf("status %d must fail closed (billed/uncertain)", status)
+		}
+	}
+}

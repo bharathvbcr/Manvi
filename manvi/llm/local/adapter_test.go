@@ -811,3 +811,10 @@ func TestNonOllamaServerReceivesNoNumCtxField(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalAdapterIsNotAttemptGated(t *testing.T) {
+	a := New(Config{BaseURL: "http://127.0.0.1:1/v1"}, noCredential)
+	if gated, ok := any(a).(interface{ AttemptGateSupported() bool }); ok && gated.AttemptGateSupported() {
+		t.Fatal("local.Adapter must not declare AttemptGateSupported() == true because discovery probes bypass the attempt gate")
+	}
+}

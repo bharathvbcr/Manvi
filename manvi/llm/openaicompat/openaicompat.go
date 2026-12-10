@@ -312,12 +312,13 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(ctx, respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)), nil
+	return newStream(ctx, respBody, req.Model, req.Tools, a.opts, a.AppliedMaxTokens(req)), nil
 }
 
-// appliedMaxTokens is the bound this adapter will actually send. One owner, so
-// the number on the wire and the number reported back cannot drift.
-func (a *Adapter) appliedMaxTokens(req llm.Request) int {
+// AppliedMaxTokens is the bound this adapter will actually send, answering
+// budget.MaxTokensReporter. One owner, so the number on the wire and the
+// number reported back cannot drift.
+func (a *Adapter) AppliedMaxTokens(req llm.Request) int {
 	if req.MaxTokens > 0 {
 		return req.MaxTokens
 	}
@@ -325,7 +326,7 @@ func (a *Adapter) appliedMaxTokens(req llm.Request) int {
 }
 
 func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
-	maxTokens := a.appliedMaxTokens(req)
+	maxTokens := a.AppliedMaxTokens(req)
 	effort := req.Effort
 	if !a.opts.SendReasoningEffort {
 		effort = ""
