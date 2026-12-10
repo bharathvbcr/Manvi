@@ -414,9 +414,9 @@ func ollamaStub(t *testing.T, model string, contextLength int, capabilities []st
 			t.Error(err)
 			return
 		}
-		// Arch-prefixed, exactly as Ollama returns it.
-		_, _ = fmt.Fprintf(w, `{"model_info":{"qwen3.context_length":%d},"capabilities":%s}`,
-			contextLength, caps)
+		// Arch-prefixed, exactly as Ollama returns it, with Modelfile num_ctx.
+		_, _ = fmt.Fprintf(w, `{"model_info":{"qwen3.context_length":%d},"parameters":"num_ctx %d","capabilities":%s}`,
+			contextLength, contextLength, caps)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -456,8 +456,8 @@ func TestProbeDiscoveryBeatsTheHostsDeclaration(t *testing.T) {
 	if !got.Discovered {
 		t.Error("Discovered = false for a window read off the server")
 	}
-	if got.Source != "ollama:/api/show" {
-		t.Errorf("Source = %q, want ollama:/api/show", got.Source)
+	if got.Source != "ollama:/api/show (parameters)" {
+		t.Errorf("Source = %q, want ollama:/api/show (parameters)", got.Source)
 	}
 	if !got.CapabilitiesKnown || !got.SupportsTools {
 		t.Errorf("capabilities not carried through: known=%v tools=%v",

@@ -369,7 +369,7 @@ developing the Gemini adapter and is not part of the shipped binary.
 | `llm.effort` | `MANVI_LLM_EFFORT` | `""` | No | `human` | Reasoning effort level passed to provider (`low`, `medium`, `high`). On `anthropic`, when empty, the main tier's effort (`llm.tier.main.effort`) applies instead. |
 | `llm.local.base_url` | `MANVI_LLM_LOCAL_BASE_URL` | `http://127.0.0.1:8000/v1` | No | `human` | Local OpenAI-compatible server URL. |
 | `llm.local.model` | `MANVI_LLM_LOCAL_MODEL` | `""` | No | `human` | Local model ID. If empty, falls back to `MANVI_MODEL`. |
-| `llm.local.context_window` | `MANVI_LLM_LOCAL_CONTEXT_WINDOW` | `32768` | No | `human` | Fallback token budget when server publishes no window. |
+| `llm.local.context_window` | `MANVI_LLM_LOCAL_CONTEXT_WINDOW` | `32768` | No | `human` | Fallback token budget when server publishes no runtime window. On Ollama, enforced via `options.num_ctx` (clamped to the model's GGUF training maximum); changing `num_ctx` reloads the model and reallocates KV-cache VRAM, which can OOM if larger than GPU memory. |
 | `llm.local.max_output_tokens` | `MANVI_LLM_LOCAL_MAX_OUTPUT_TOKENS`| `16384` | No | `human` | Output token ceiling per request to prevent truncation. |
 | `llm.local.temperature` | `MANVI_LLM_LOCAL_TEMPERATURE` | `0.7` | No | `human` | Sampling temperature for local model completions, 0 to 2. Deliberately below the `1.0` Qwen3's `generation_config.json` recommends, and above the `0.1` this once shipped: near-greedy decoding is a documented cause of repetition loops. Empty omits the field. |
 | `llm.local.top_p` | `MANVI_LLM_LOCAL_TOP_P` | `0.95` | No | `human` | Nucleus sampling probability threshold. |

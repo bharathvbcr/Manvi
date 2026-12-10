@@ -37,17 +37,25 @@ func ollamaServer(t *testing.T, model string, contextLength int, caps []string) 
 
 func TestContextWindowIsDiscoveredFromOllama(t *testing.T) {
 	const model = "qwen3.8:27b-mlx"
+	// A cold Ollama server whose /api/show only reports model_info (the GGUF
+	// training maximum) must NOT treat 262144 as a verified runtime window.
 	srv := ollamaServer(t, model, 262144, []string{"completion", "vision", "tools", "thinking"})
 
 	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
 
 	dims := a.Dimensions(context.Background(), model)
-	if dims.ContextWindow != 262144 {
-		t.Fatalf("ContextWindow = %d, want 262144 — the declared 32768 wastes 94%% of the model",
+	if dims.ContextWindow != 32768 {
+		t.Fatalf("ContextWindow = %d, want declared 32768 when neither /api/ps nor parameters specifies a runtime window",
 			dims.ContextWindow)
 	}
-	if !dims.Discovered() || dims.Source != SourceOllama {
-		t.Fatalf("Source = %q, want %q", dims.Source, SourceOllama)
+	if dims.TrainingContextWindow != 262144 {
+		t.Fatalf("TrainingContextWindow = %d, want 262144 from model_info", dims.TrainingContextWindow)
+	}
+	if !dims.IsOllama {
+		t.Fatal("IsOllama = false, want true")
+	}
+	if dims.Discovered() {
+		t.Fatalf("Source = %q; raw model_info must not be reported as a discovered runtime window", dims.Source)
 	}
 	if !strings.Contains(dims.Describe(), "ollama") {
 		t.Errorf("Describe() hides the provenance: %q", dims.Describe())
@@ -61,11 +69,88 @@ func TestContextWindowIsDiscoveredFromOllama(t *testing.T) {
 	if !ok {
 		t.Fatal("the model was not served")
 	}
-	if cap.ContextWindow != 262144 {
-		t.Fatalf("capability window = %d; discovery did not reach the budget", cap.ContextWindow)
+	if cap.ContextWindow != 32768 {
+		t.Fatalf("capability window = %d, want 32768", cap.ContextWindow)
 	}
 	if cap.SupportsImages {
 		t.Error("cap.SupportsImages = true; openaicompat does not send images so capability validation must reject them")
+	}
+
+	// When /api/show parameters declares num_ctx, that runtime window IS discovered.
+	paramSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": model, "object": "model"}},
+			})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3_5.context_length": 262144},
+				"parameters":   "temperature 0.7\nnum_ctx 65536\n",
+				"capabilities": []string{"completion", "vision", "tools", "thinking"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(paramSrv.Close)
+
+	aParam := New(Config{BaseURL: paramSrv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	pDims := aParam.Dimensions(context.Background(), model)
+	if pDims.ContextWindow != 65536 || pDims.Source != SourceOllamaParameters || !pDims.Discovered() {
+		t.Fatalf("dims = %+v, want 65536 from %q", pDims, SourceOllamaParameters)
+	}
+	if pDims.TrainingContextWindow != 262144 || !pDims.IsOllama {
+		t.Fatalf("dims = %+v, want TrainingContextWindow=262144 and IsOllama=true", pDims)
+	}
+}
+
+func TestOllamaDiscoveryUsesPSBeforeReloading(t *testing.T) {
+	const model = "qwen3.8:27b"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": model, "object": "model"}},
+			})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3_5.context_length": 262144},
+				"parameters":   "num_ctx 65536",
+				"capabilities": []string{"completion", "tools"},
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"name": model, "model": model, "context_length": 8192},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.ContextWindow != 8192 {
+		t.Fatalf("ContextWindow = %d, want warm /api/ps 8192 to avoid model reload", dims.ContextWindow)
+	}
+	if dims.Source != SourceOllamaPS || !dims.Discovered() {
+		t.Fatalf("Source = %q, want %q", dims.Source, SourceOllamaPS)
+	}
+	if dims.TrainingContextWindow != 262144 || !dims.IsOllama {
+		t.Fatalf("dims = %+v, want TrainingContextWindow=262144 and IsOllama=true", dims)
+	}
+	cap, ok := a.Capability(model)
+	if !ok {
+		t.Fatal("model not served")
+	}
+	if cap.ContextWindow != 8192 {
+		t.Fatalf("cap.ContextWindow = %d, want 8192", cap.ContextWindow)
+	}
+	if cap.MaxOutputTokens != 4096 {
+		t.Fatalf("cap.MaxOutputTokens = %d, want 4096 (clamped to window/2)", cap.MaxOutputTokens)
 	}
 }
 
@@ -269,7 +354,8 @@ func TestAnImplausibleDiscoveredWindowIsNotBelieved(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
 		case "/api/show":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"model_info": map[string]any{"x.context_length": 10000000000},
+				"model_info": map[string]any{"x.context_length": 262144},
+				"parameters": "num_ctx 10000000000",
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -305,6 +391,7 @@ func TestAPlausibleLargeWindowIsStillBelieved(t *testing.T) {
 		case "/api/show":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"model_info": map[string]any{"qwen3_5.context_length": 262144},
+				"parameters": "num_ctx 262144",
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -348,8 +435,8 @@ func TestTheTextContextLengthKeyWinsOverAComponentKey(t *testing.T) {
 	// one lucky first answer.
 	for i := 0; i < 40; i++ {
 		a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
-		if got := a.Dimensions(context.Background(), model).ContextWindow; got != 262144 {
-			t.Fatalf("run %d: ContextWindow = %d, want the text window 262144 rather than the vision sub-key",
+		if got := a.Dimensions(context.Background(), model).TrainingContextWindow; got != 262144 {
+			t.Fatalf("run %d: TrainingContextWindow = %d, want the text window 262144 rather than the vision sub-key",
 				i, got)
 		}
 	}
@@ -381,8 +468,8 @@ func TestTheContextLengthKeyIsChosenDeterministicallyWithoutAnArchitecture(t *te
 
 	for i := 0; i < 40; i++ {
 		a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
-		if got := a.Dimensions(context.Background(), model).ContextWindow; got != 131072 {
-			t.Fatalf("run %d: ContextWindow = %d, want the top-level 131072", i, got)
+		if got := a.Dimensions(context.Background(), model).TrainingContextWindow; got != 131072 {
+			t.Fatalf("run %d: TrainingContextWindow = %d, want the top-level 131072", i, got)
 		}
 	}
 }
@@ -525,8 +612,10 @@ func TestEmptyOllamaCapabilitiesPreserveToolsAndContextWindow(t *testing.T) {
 
 			a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
 			dims := a.Dimensions(context.Background(), model)
-			if dims.ContextWindow != 262144 || dims.Source != SourceOllama {
-				t.Fatalf("dims = %+v, want ContextWindow 262144 from %q", dims, SourceOllama)
+			// model_info is the training maximum, not a runtime window: with no
+			// /api/ps or num_ctx the declared window stands.
+			if dims.ContextWindow != 32768 || dims.TrainingContextWindow != 262144 || !dims.IsOllama {
+				t.Fatalf("dims = %+v, want declared ContextWindow 32768, TrainingContextWindow 262144, IsOllama", dims)
 			}
 			if dims.CapabilitiesKnown {
 				t.Fatalf("CapabilitiesKnown = true for %s capabilities; unknown metadata must not be treated as known", tc.name)
@@ -738,6 +827,7 @@ func TestCachedRuntimeExpiresAfterDiscoveryTTL(t *testing.T) {
 			if isOllama {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"model_info": map[string]any{"qwen3_5.context_length": 262144},
+					"parameters": "num_ctx 262144",
 				})
 				return
 			}
@@ -768,7 +858,7 @@ func TestCachedRuntimeExpiresAfterDiscoveryTTL(t *testing.T) {
 	now = now.Add(time.Minute + time.Second)
 
 	d2 := a.Dimensions(context.Background(), "m2")
-	if d2.ContextWindow != 262144 || d2.Source != SourceOllama {
+	if d2.ContextWindow != 262144 || d2.Source != SourceOllamaParameters {
 		t.Fatalf("d2 = %+v, want 262144 from Ollama after DiscoveryTTL expiry", d2)
 	}
 }

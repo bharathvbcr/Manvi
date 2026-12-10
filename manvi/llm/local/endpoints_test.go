@@ -695,8 +695,9 @@ func TestOllamaModelWithEmptyCapabilitiesRemainsUsable(t *testing.T) {
 			if usable[0].CapabilitiesKnown {
 				t.Error("CapabilitiesKnown = true, want false when Ollama omits capabilities")
 			}
-			if usable[0].ContextWindow != 262144 || usable[0].Source != SourceOllama {
-				t.Errorf("dims = %+v, want discovered ContextWindow 262144 from %q", usable[0].Dimensions, SourceOllama)
+			// model_info is the training maximum, not a runtime window.
+			if usable[0].TrainingContextWindow != 262144 || !usable[0].IsOllama {
+				t.Errorf("dims = %+v, want TrainingContextWindow 262144 from model_info and IsOllama", usable[0].Dimensions)
 			}
 			if usable[0].Embedding() {
 				t.Error("Embedding() = true, want false when capabilities are unknown")
@@ -755,8 +756,8 @@ func TestSurveyRequestCountsByRuntime(t *testing.T) {
 		{
 			name:        "ollama",
 			wantRuntime: RuntimeOllama,
-			wantTotal:   modelCount + 2,
-			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/api/show": modelCount},
+			wantTotal:   2*modelCount + 2,
+			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/api/show": modelCount, "/api/ps": modelCount},
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/models":
@@ -770,6 +771,7 @@ func TestSurveyRequestCountsByRuntime(t *testing.T) {
 				case "/api/show":
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"model_info":   map[string]any{"qwen3_5.context_length": 262144},
+						"parameters":   "num_ctx 262144",
 						"capabilities": []string{"completion", "tools"},
 					})
 				default:
@@ -778,7 +780,7 @@ func TestSurveyRequestCountsByRuntime(t *testing.T) {
 			},
 			check: func(t *testing.T, srv Server) {
 				for _, m := range srv.Models {
-					if m.ContextWindow != 262144 || m.Source != SourceOllama || !m.CapabilitiesKnown || !m.SupportsTools {
+					if m.ContextWindow != 262144 || m.Source != SourceOllamaParameters || !m.CapabilitiesKnown || !m.SupportsTools {
 						t.Errorf("model %s: dims = %+v, want 262144 from Ollama with tools", m.ID, m.Dimensions)
 					}
 				}
