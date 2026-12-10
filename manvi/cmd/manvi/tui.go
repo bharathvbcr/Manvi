@@ -1213,7 +1213,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		return errors.New("no model provider is attached to this session")
 	}
 
-	systemPrompt, subRunner, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
+	systemPrompt, subRunner, surfaceMode, err := h.prepareTurn(ctx, s, sessionID, at)
 	if err != nil {
 		return err
 	}
@@ -1235,7 +1235,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		provider: at.provider, models: at.registry, model: at.model,
 		effort: at.effort, effortCeiling: at.effortCeiling,
 		systemPrompt:    systemPrompt,
-		coreToolsOnly:   coreOnly,
+		toolSurface:     surfaceMode,
 		assertInvariant: assertInvariant(h.reg),
 		serialLookups:   serialLookupMode(h.reg),
 		log:             s.log, tools: s.pipeline,
@@ -1281,18 +1281,20 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 // re-attached to the session's current provider, model and effort — and
 // returns the prompt, the runner and whether the turn is narrowed to the core
 // tools.
-func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, bool, error) {
-	coreOnly := coreToolsOnly(h.reg, at.provider.Name())
-	dynamic := dynamicToolsEnabled(h.reg, at.provider.Name())
-	s.pipeline.SetDynamicMode(dynamic)
+func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, ToolSurfaceMode, error) {
+	surfaceMode, surfaceWarn := resolveToolSurfaceMode(h.reg, at.provider.Name())
+	// SetDynamicMode rather than EnableDynamic: it keeps the groups the model
+	// activated on earlier dynamic turns, and turns dynamic mode off when the
+	// surface is full or core-only.
+	s.pipeline.SetDynamicMode(surfaceMode == ToolSurfaceModeDynamic)
 	subRunner, caps := harnessFor(s.pipeline)
 	promptOpts := PromptOptions{
 		Provider:           at.provider.Name(),
-		TaskToolsOffered:   taskToolsOffered(s.pipeline, coreOnly),
-		BatchOffered:       batchToolOffered(s.pipeline, coreOnly),
-		DynamicTools:       dynamic,
+		TaskToolsOffered:   taskToolsOffered(s.pipeline, surfaceMode),
+		BatchOffered:       batchToolOffered(s.pipeline, surfaceMode),
+		ToolSurface:        surfaceMode,
 		ActiveGroups:       s.pipeline.ActiveGroups(),
-		CodeMapAvailable:   codeMapAvailable(caps, s.pipeline, dynamic, coreOnly),
+		CodeMapAvailable:   codeMapAvailable(caps, s.pipeline, surfaceMode),
 		DocLookupAvailable: caps.DocLookup,
 		Areas:              caps.Areas,
 	}
@@ -1304,6 +1306,12 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	// screen stderr goes nowhere a person can read, which is how a prompt
 	// missing four of its sections came to look identical to a whole one.
 	promptSink := h.sinkFor(sessionID)
+	if surfaceWarn != "" {
+		promptSink.Emit(ui.Event{
+			Kind: ui.KindNotice, At: time.Now().UTC(),
+			Text: surfaceWarn,
+		})
+	}
 	for _, fault := range promptFaults {
 		promptSink.Emit(ui.Event{
 			Kind: ui.KindNotice, At: time.Now().UTC(),
@@ -1312,7 +1320,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	}
 	if err := recordPromptAssembly(s.log, promptReport, systemPrompt,
 		promptTokenBudget(h.reg, at.provider.Name()), spec); err != nil {
-		return "", nil, false, err
+		return "", nil, "", err
 	}
 
 	// Re-attached on every submission rather than once at session start: the
@@ -1332,7 +1340,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			registry:        s.pipeline,
 			native:          s.native,
 			meter:           s.subMeter,
-			coreToolsOnly:   coreOnly,
+			toolSurface:     surfaceMode,
 			assertInvariant: assertInvariant(h.reg),
 			serialLookups:   serialLookupMode(h.reg),
 			systemPrompt:    systemPrompt,
@@ -1342,7 +1350,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			sink: h.sinkFor(sessionID),
 		})
 	}
-	return systemPrompt, subRunner, coreOnly, nil
+	return systemPrompt, subRunner, surfaceMode, nil
 }
 
 // reportTurn puts a finished turn's spend and outcome in front of the

@@ -39,7 +39,7 @@ type runEnv struct {
 // only it knows — the system prompt a child inherits and the sink its evidence
 // is forwarded to.
 func (e runEnv) subAgentConfig(reg *flags.Registry, pipeline *tools.Registry, native *devcouncil.Registry,
-	meter *subAgentMeter, coreOnly bool) subAgentConfig {
+	meter *subAgentMeter, surfaceMode ToolSurfaceMode) subAgentConfig {
 	return subAgentConfig{
 		provider:        e.provider,
 		models:          e.models,
@@ -52,7 +52,7 @@ func (e runEnv) subAgentConfig(reg *flags.Registry, pipeline *tools.Registry, na
 		registry:        pipeline,
 		native:          native,
 		meter:           meter,
-		coreToolsOnly:   coreOnly,
+		toolSurface:     surfaceMode,
 		assertInvariant: assertInvariant(reg),
 		serialLookups:   serialLookupMode(reg),
 	}

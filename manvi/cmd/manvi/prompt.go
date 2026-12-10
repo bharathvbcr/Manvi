@@ -36,16 +36,14 @@ type PromptOptions struct {
 	// the same rule as TaskToolsOffered: the operating contract tells the
 	// model to batch only when there is a batch tool to call.
 	BatchOffered bool
-	// DynamicTools reports whether the offered set can grow during the turn.
+	// ToolSurface selects the turn's mutually exclusive tool surface mode
+	// (Full, Dynamic, or CoreOnly).
 	//
-	// It changes what is true about an unlisted tool, which the tool contract
-	// otherwise states flatly: without dynamic loading a tool that is not
-	// listed does not exist and naming it wastes a step, and with it the tool
-	// exists and there is a call that fetches it. A model told the first while
-	// the second is true does not decline — it substitutes the nearest listed
-	// tool, which is the failure llm.local.core_tools_only was measured
-	// producing (0/32 on tasks needing an omitted tool, never once declining).
-	DynamicTools bool
+	// In ToolSurfaceModeDynamic, the offered set can grow during the turn, so
+	// the tool contract and tool-discovery section explain how to search and
+	// activate unloaded groups. In Full and CoreOnly modes, unlisted tools do
+	// not exist and toolDiscoverySection() is omitted.
+	ToolSurface ToolSurfaceMode
 	// ActiveGroups names the tool groups the model can actually reach this
 	// turn, from tools.Registry.ActiveGroups. Guidance for a group the model
 	// does not hold is context spent on a capability that is not there.
@@ -412,12 +410,13 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 	// contract requires literally, how to proceed when unsure — and they are
 	// the sections whose absence shows up as malformed calls rather than as
 	// worse judgement.
+	dynamic := opts.ToolSurface == ToolSurfaceModeDynamic
 	onLocal := prompt.WhenProvider(local.Name)
 	r.Vary("environment", 15, true, func(prompt.RouterConfig) string { return environmentSection() }, onLocal)
 	r.Vary("tool-contract", 45, true, func(prompt.RouterConfig) string {
-		return toolContractSection(opts.DynamicTools, opts.CodeMapAvailable)
+		return toolContractSection(dynamic, opts.CodeMapAvailable)
 	}, onLocal)
-	if opts.DynamicTools {
+	if dynamic {
 		// Essential, and not only for local. The offered set is smaller than
 		// the registry whenever this is on, and a model that does not know the
 		// rest can be fetched reaches for the nearest listed tool instead of

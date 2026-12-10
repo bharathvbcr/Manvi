@@ -38,6 +38,15 @@ type turnFace struct {
 	chatOnly bool
 }
 
+// ToolSurfaceMode is the mutually exclusive tool surface mode for one turn.
+type ToolSurfaceMode = tools.ToolSurfaceMode
+
+const (
+	ToolSurfaceModeFull     = tools.ToolSurfaceModeFull
+	ToolSurfaceModeDynamic  = tools.ToolSurfaceModeDynamic
+	ToolSurfaceModeCoreOnly = tools.ToolSurfaceModeCoreOnly
+)
+
 // turnDeps is what every face supplies the same way.
 type turnDeps struct {
 	provider        llm.Provider
@@ -46,7 +55,7 @@ type turnDeps struct {
 	effort          string
 	effortCeiling   string
 	systemPrompt    string
-	coreToolsOnly   bool
+	toolSurface     ToolSurfaceMode
 	assertInvariant bool
 	serialLookups   agent.SerialLookups
 	log             *session.Log
@@ -80,7 +89,7 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 		ReadOnly:        face.readOnly,
 		ChatOnly:        face.chatOnly,
 		EndOfTurnCheck:  face.check != nil,
-		CoreToolsOnly:   deps.coreToolsOnly,
+		ToolSurface:     deps.toolSurface,
 		AssertInvariant: deps.assertInvariant,
 		SerialLookups:   deps.serialLookups,
 		Price:           stepPrice(deps.provider, deps.model),
@@ -214,19 +223,92 @@ func maxSteps(reg *flags.Registry) int {
 	return n
 }
 
-// coreToolsOnly reports whether to offer the reduced tool surface. The
-// operator's harness.core_tools_only asks for it on any provider;
-// llm.local.core_tools_only asks for it on the local provider alone, because
-// that setting is about a smaller model choosing from a long list and names
-// that provider for the same reason every other llm.local.* setting does.
-func coreToolsOnly(reg *flags.Registry, provider string) bool {
-	if harnessBool(reg, coreToolsOnlyKey) {
-		return true
+// resolveToolSurfaceMode resolves the single mutually exclusive tool surface
+// mode for one turn from harness.tool_surface, llm.local.tool_surface, and
+// deprecated boolean fallbacks. When legacy booleans are used, it returns a
+// deprecation (and, if conflicting, conflict-resolution) notice.
+//
+// Precedence:
+//  1. harness.tool_surface (when non-empty) applies to every provider.
+//  2. On the local provider, llm.local.tool_surface applies when explicitly set
+//     (origin != OriginDefault).
+//  3. Deprecated booleans (harness.core_tools_only, harness.dynamic_tools, and
+//     on local llm.local.core_tools_only, llm.local.dynamic_tools) apply when
+//     no enum flag is explicitly set, with CoreOnly taking precedence if both
+//     core_tools_only and dynamic_tools are true.
+//  4. Defaults: Dynamic for local (from llm.local.tool_surface), Full otherwise.
+func resolveToolSurfaceMode(reg *flags.Registry, provider string) (ToolSurfaceMode, string) {
+	if reg == nil {
+		if provider == local.Name {
+			return ToolSurfaceModeDynamic, ""
+		}
+		return ToolSurfaceModeFull, ""
 	}
+
+	if v, _, err := reg.String(toolSurfaceKey); err == nil && v != "" {
+		return ToolSurfaceMode(v), ""
+	}
+
+	hCore, _, _ := reg.Bool(coreToolsOnlyKey)
+	hDyn, _, _ := reg.Bool(dynamicToolsKey)
+
 	if provider != local.Name {
-		return false
+		switch {
+		case hCore && hDyn:
+			return ToolSurfaceModeCoreOnly,
+				"deprecated conflicting flags harness.core_tools_only=true and harness.dynamic_tools=true; " +
+					"using core_only mode — set harness.tool_surface=core_only instead"
+		case hCore:
+			return ToolSurfaceModeCoreOnly,
+				"harness.core_tools_only is deprecated; set harness.tool_surface=core_only instead"
+		case hDyn:
+			return ToolSurfaceModeDynamic,
+				"harness.dynamic_tools is deprecated; set harness.tool_surface=dynamic instead"
+		default:
+			return ToolSurfaceModeFull, ""
+		}
 	}
-	return harnessBool(reg, flags.LLMLocalCoreToolsOnly)
+
+	localVal, localOrigin, localErr := reg.String(flags.LLMLocalToolSurface)
+	if localErr == nil && localVal != "" && localOrigin != flags.OriginDefault {
+		return ToolSurfaceMode(localVal), ""
+	}
+
+	lCore, _, _ := reg.Bool(flags.LLMLocalCoreToolsOnly)
+	lDyn, lDynOrigin, _ := reg.Bool(flags.LLMLocalDynamicTools)
+
+	coreOn := hCore || lCore
+	dynExplicitOn := hDyn || (lDynOrigin != flags.OriginDefault && lDyn)
+	dynExplicitOff := !hDyn && lDynOrigin != flags.OriginDefault && !lDyn
+
+	switch {
+	case coreOn && dynExplicitOn:
+		return ToolSurfaceModeCoreOnly,
+			"deprecated conflicting core_tools_only and dynamic_tools flags are both true; " +
+				"using core_only mode — set llm.local.tool_surface=core_only (or harness.tool_surface=core_only) instead"
+	case coreOn:
+		if hCore {
+			return ToolSurfaceModeCoreOnly,
+				"harness.core_tools_only is deprecated; set harness.tool_surface=core_only instead"
+		}
+		return ToolSurfaceModeCoreOnly,
+			"llm.local.core_tools_only is deprecated; set llm.local.tool_surface=core_only instead"
+	case dynExplicitOn:
+		if hDyn {
+			return ToolSurfaceModeDynamic,
+				"harness.dynamic_tools is deprecated; set harness.tool_surface=dynamic instead"
+		}
+		return ToolSurfaceModeDynamic,
+			"llm.local.dynamic_tools is deprecated; set llm.local.tool_surface=dynamic instead"
+	case dynExplicitOff:
+		return ToolSurfaceModeFull,
+			"llm.local.dynamic_tools is deprecated; set llm.local.tool_surface=full instead"
+	}
+
+	if localErr == nil && localVal != "" {
+		return ToolSurfaceMode(localVal), ""
+	}
+	return ToolSurfaceModeDynamic, ""
 }
 
 // taskCheckoutTool is the task lifecycle's entry point, and the one tool whose
@@ -236,38 +318,29 @@ const taskCheckoutTool = "devcouncil_checkout_task"
 // taskToolsOffered reports whether the profile this turn will actually offer
 // still contains the task-lifecycle entry point.
 //
-// It asks the registry rather than reading llm.local.core_tools_only, because
+// It asks the registry rather than reading the surface flag directly, because
 // the flag is a request for a smaller surface, not a statement about what is
-// in it. The prompt used to compute `!coreToolsOnly(...)`, which was a second,
-// hand-maintained copy of devcouncil's profile rule living in a different
-// package from the rule — and it went stale the first time the rule moved.
-// Closing the core profile under its own prerequisites made
-// devcouncil_checkout_task core, so core_tools_only stopped removing it; the
-// prompt went on saying "There is no task to check out here" while the tool
-// sat in the model's list, and `manvi run --task T` held a lease while telling
-// the model there was no task to hold.
-//
-// Derived from the same two inputs agent.Loop uses to pick the set, so the
+// in it. Derived from the same inputs agent.Loop uses to pick the set, so the
 // prompt and the offered tools cannot drift apart again without the loop's own
 // selection changing with them.
-func taskToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
-	return toolOffered(pipeline, coreOnly, taskCheckoutTool)
+func taskToolsOffered(pipeline *tools.Registry, mode ToolSurfaceMode) bool {
+	return toolOffered(pipeline, mode, taskCheckoutTool)
 }
 
 // batchToolOffered reports whether devcouncil_batch is in the profile the
 // model is handed, so the prompt names it only when it can be called.
-func batchToolOffered(pipeline *tools.Registry, coreOnly bool) bool {
-	return toolOffered(pipeline, coreOnly, tools.BatchToolName)
+func batchToolOffered(pipeline *tools.Registry, mode ToolSurfaceMode) bool {
+	return toolOffered(pipeline, mode, tools.BatchToolName)
 }
 
 // toolOffered reports whether name is in the schemas the profile offers: the
-// whole registry, or its core when core_tools_only narrows it.
-func toolOffered(pipeline *tools.Registry, coreOnly bool, name string) bool {
+// whole registry, or its core when ToolSurfaceModeCoreOnly narrows it.
+func toolOffered(pipeline *tools.Registry, mode ToolSurfaceMode, name string) bool {
 	if pipeline == nil {
 		return false
 	}
 	offered := pipeline.Schemas()
-	if coreOnly {
+	if mode == ToolSurfaceModeCoreOnly {
 		offered = pipeline.CoreSchemas()
 	}
 	for _, s := range offered {
@@ -281,19 +354,6 @@ func toolOffered(pipeline *tools.Registry, coreOnly bool, name string) bool {
 func assertInvariant(reg *flags.Registry) bool {
 	on, _, err := reg.Bool(flags.LogModelVisibleAssert)
 	return err == nil && on
-}
-
-// dynamicToolsEnabled reports whether tools load on demand. The operator's
-// harness.dynamic_tools asks for it on any provider; llm.local.dynamic_tools
-// (default on) asks for it on the local provider alone.
-func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
-	if harnessBool(reg, dynamicToolsKey) {
-		return true
-	}
-	if provider != local.Name {
-		return false
-	}
-	return harnessBool(reg, flags.LLMLocalDynamicTools)
 }
 
 func guidanceRouterEnabled(reg *flags.Registry, provider string) bool {

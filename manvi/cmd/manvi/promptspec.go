@@ -67,17 +67,28 @@ func harnessFlagDefs() []flags.Def {
 			"sandbox-exec. secrets turns it on; where sandbox-exec is unavailable the command is refused, never " +
 			"run uncontained. Operator scope: never read from the repository's config.yaml.",
 	}, {
+		Key: toolSurfaceKey, Kind: flags.KindEnum, Default: "",
+		Values:  []string{flags.ToolSurfaceFull, flags.ToolSurfaceDynamic, flags.ToolSurfaceCoreOnly},
+		Mutable: flags.HumanOnly,
+		Description: "Tool surface mode for every provider: full (offer every non-discovery tool), dynamic (start " +
+			"with the core set and load extended tools on demand via devcouncil_search_tools / devcouncil_activate_tools), " +
+			"or core_only (offer only core edit-loop tools, omitting discovery and extended tools). Empty leaves the " +
+			"provider default in force (dynamic for local via llm.local.tool_surface, full for other providers). " +
+			"Replaces the deprecated harness.core_tools_only and harness.dynamic_tools booleans. Operator scope: " +
+			"never read from the repository's config.yaml.",
+	}, {
 		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
-		Description: "Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, " +
-			"artifact and other extended tools are left out of every request. llm.local.core_tools_only does the " +
-			"same for the local provider alone; either one turns it on. Operator scope: never read from the " +
-			"repository's config.yaml.",
+		Description: "Deprecated: use harness.tool_surface=core_only instead. Offer only the core tool set, " +
+			"whichever provider is in use: task lifecycle, sub-agent, artifact and other extended tools are left " +
+			"out of every request. llm.local.core_tools_only does the same for the local provider alone; either " +
+			"one turns it on. Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
-		Description: "Start every provider from the core tool set and let the model load the rest on demand with " +
-			"devcouncil_search_tools and devcouncil_activate_tools, instead of sending every schema each request. " +
-			"llm.local.dynamic_tools does the same for the local provider alone (and defaults on there); either " +
-			"one turns it on. Operator scope: never read from the repository's config.yaml.",
+		Description: "Deprecated: use harness.tool_surface=dynamic instead. Start every provider from the core " +
+			"tool set and let the model load the rest on demand with devcouncil_search_tools and " +
+			"devcouncil_activate_tools, instead of sending every schema each request. llm.local.dynamic_tools " +
+			"does the same for the local provider alone (and defaults on there); either one turns it on. " +
+			"Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
@@ -116,6 +127,7 @@ const serialLookupsKey = "harness.serial_lookups"
 // every provider; the llm.local.* pair they sit beside names the local provider
 // only. All three change what the agent can reach, so they are operator scope.
 const (
+	toolSurfaceKey   = "harness.tool_surface"
 	coreToolsOnlyKey = "harness.core_tools_only"
 	dynamicToolsKey  = "harness.dynamic_tools"
 	batchToolKey     = "harness.batch_tool"
@@ -383,7 +395,7 @@ func dropSpec(in turnInputs, st *turnState, reasons ...string) (*harness.Spec, [
 func reservedPromptNames(reg *flags.Registry, opts PromptOptions) []string {
 	full := opts
 	full.SpecSources = nil
-	full.TaskToolsOffered, full.DynamicTools = true, true
+	full.TaskToolsOffered, full.ToolSurface = true, ToolSurfaceModeDynamic
 	full.CodeMapAvailable, full.DocLookupAvailable = true, true
 	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupNav, tools.GroupSubagent,
 		tools.GroupMCP, tools.GroupArtifact, tools.GroupQuestion, tools.GroupWeb}

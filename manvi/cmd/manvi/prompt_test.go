@@ -148,15 +148,15 @@ func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 	for _, provider := range []string{"anthropic", "gemini", "xai", local.Name} {
 		for _, profile := range []string{"full", "core-only", "dynamic"} {
 			t.Run(provider+"/"+profile, func(t *testing.T) {
-				pipeline, coreOnly, dynamic := pipeline, false, false
+				pipeline, mode := pipeline, ToolSurfaceModeFull
 				switch profile {
 				case "core-only":
-					coreOnly = true
+					mode = ToolSurfaceModeCoreOnly
 				case "dynamic":
-					pipeline, dynamic = dynamicPipeline, true
+					pipeline, mode = dynamicPipeline, ToolSurfaceModeDynamic
 				}
 				offered := pipeline.Schemas()
-				if coreOnly {
+				if mode == ToolSurfaceModeCoreOnly {
 					offered = pipeline.CoreSchemas()
 				}
 				inProfile := make(map[string]bool, len(offered))
@@ -166,15 +166,15 @@ func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 
 				text := promptText(reg, PromptOptions{
 					Provider:         provider,
-					TaskToolsOffered: taskToolsOffered(pipeline, coreOnly),
-					DynamicTools:     dynamic,
+					TaskToolsOffered: taskToolsOffered(pipeline, mode),
+					ToolSurface:      mode,
 					ActiveGroups:     pipeline.ActiveGroups(),
 					// Resolved the same way the faces resolve it, so this test
 					// exercises the decision that ships rather than a second
 					// one written for the test.
 					CodeMapAvailable: codeMapAvailable(
 						harnessCapability{CodeMapConfigured: true, Areas: someAreas},
-						pipeline, dynamic, coreOnly),
+						pipeline, mode),
 					DocLookupAvailable: true,
 					Areas:              someAreas,
 				})
@@ -188,7 +188,7 @@ func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 				// it. Naming one without that section is the same defect as
 				// before, so the exemption is conditional on the section being
 				// there rather than on the mode being on.
-				fetchable := dynamic && strings.Contains(text, "activate_tools")
+				fetchable := mode == ToolSurfaceModeDynamic && strings.Contains(text, "activate_tools")
 				for _, s := range allTools {
 					if !strings.Contains(text, s) || inProfile[s] {
 						continue

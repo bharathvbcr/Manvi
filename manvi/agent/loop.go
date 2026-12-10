@@ -307,10 +307,12 @@ type Config struct {
 	MaxTokens int
 	// ReadOnly offers only non-mutating tools, for search agents.
 	ReadOnly bool
+	// ToolSurface selects the mutually exclusive tool surface mode for this turn:
+	// Full, Dynamic, or CoreOnly. Empty falls back to CoreToolsOnly (if set),
+	// dynamic registry state (if enabled), or Full.
+	ToolSurface tools.ToolSurfaceMode
 	// CoreToolsOnly omits tools marked Extended — task lifecycle, code graph,
-	// sub-agent dispatch. It removes capability as well as tokens, so it is a
-	// deliberate choice for a model that picks badly from a long list rather
-	// than something to turn on for the saving alone.
+	// sub-agent dispatch. Deprecated in favor of ToolSurface = ToolSurfaceModeCoreOnly.
 	CoreToolsOnly bool
 	// ChatOnly offers the model no tools. The native tool set is still
 	// constructed, so Session, RepoReader, and Roles stay available; an empty
@@ -751,6 +753,19 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 	return err
 }
 
+func (l *Loop) toolSurfaceMode() tools.ToolSurfaceMode {
+	if l.cfg.ToolSurface != "" {
+		return l.cfg.ToolSurface
+	}
+	if l.cfg.CoreToolsOnly {
+		return tools.ToolSurfaceModeCoreOnly
+	}
+	if l.tools != nil && l.tools.IsDynamic() {
+		return tools.ToolSurfaceModeDynamic
+	}
+	return tools.ToolSurfaceModeFull
+}
+
 func (l *Loop) schemas() []llm.ToolSchema {
 	if l.cfg.ChatOnly {
 		return nil
@@ -758,28 +773,7 @@ func (l *Loop) schemas() []llm.ToolSchema {
 	if l.tools == nil {
 		return nil
 	}
-	if l.tools.IsDynamic() {
-		switch {
-		case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
-			return l.tools.ActiveCoreReadOnlySchemas()
-		case l.cfg.ReadOnly:
-			return l.tools.ActiveReadOnlySchemas()
-		case l.cfg.CoreToolsOnly:
-			return l.tools.ActiveCoreSchemas()
-		default:
-			return l.tools.ActiveSchemas()
-		}
-	}
-	switch {
-	case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
-		return l.tools.CoreReadOnlySchemas()
-	case l.cfg.ReadOnly:
-		return l.tools.ReadOnlySchemas()
-	case l.cfg.CoreToolsOnly:
-		return l.tools.CoreSchemas()
-	default:
-		return l.tools.Schemas()
-	}
+	return l.tools.SurfaceSchemas(l.toolSurfaceMode(), l.cfg.ReadOnly)
 }
 
 // Outcome summarises a completed turn.
@@ -1633,7 +1627,7 @@ func (l *Loop) allows(name string) bool {
 // cannot deliver); otherwise the hint would point at something the model cannot
 // call.
 func (l *Loop) notOfferedText(name string) string {
-	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.cfg.ReadOnly && !l.cfg.CoreToolsOnly && l.tools != nil {
+	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.cfg.ReadOnly && l.toolSurfaceMode() == tools.ToolSurfaceModeDynamic && l.tools != nil {
 		if note, ok := l.tools.InactiveNote(name); ok {
 			return note
 		}

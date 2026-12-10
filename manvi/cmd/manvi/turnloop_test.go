@@ -434,7 +434,9 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		p := simpleProvider("local", 4)
 		h := tuiTurnHost(t, p, nil)
 		s := h.sessions["S1"]
-		allCount := len(s.pipeline.Schemas())
+		// The full surface omits the DynamicOnly discovery tools (#119), so
+		// "all schemas" is what full mode offers, not the whole catalog.
+		allCount := len(s.pipeline.SurfaceSchemas(tools.ToolSurfaceModeFull, false))
 
 		// Turn 1: local with dynamic tools enabled activates core tools only.
 		if err := h.Submit(ctx, "S1", "turn 1"); err != nil {
@@ -524,7 +526,9 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		localProv := simpleProvider("local", 3)
 		h := tuiTurnHost(t, localProv, nil)
 		s := h.sessions["S1"]
-		allCount := len(s.pipeline.Schemas())
+		// The full surface omits the DynamicOnly discovery tools (#119), so
+		// "all schemas" is what full mode offers, not the whole catalog.
+		allCount := len(s.pipeline.SurfaceSchemas(tools.ToolSurfaceModeFull, false))
 
 		// Turn 1 on local activates core tools.
 		if err := h.Submit(ctx, "S1", "turn 1"); err != nil {

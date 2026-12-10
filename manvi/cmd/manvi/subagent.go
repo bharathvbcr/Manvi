@@ -60,7 +60,7 @@ type subAgentConfig struct {
 	// provider is unavailable; see failover.
 	fallbacks       map[agents.Tier]agents.TierSpec
 	registry        *tools.Registry
-	coreToolsOnly   bool
+	toolSurface     ToolSurfaceMode
 	assertInvariant bool
 	serialLookups   agent.SerialLookups
 	systemPrompt    string
@@ -760,7 +760,7 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		effort:          placed.effort,
 		effortCeiling:   placed.effortCeiling,
 		systemPrompt:    systemPrompt,
-		coreToolsOnly:   cfg.coreToolsOnly,
+		toolSurface:     cfg.toolSurface,
 		assertInvariant: cfg.assertInvariant,
 		serialLookups:   cfg.serialLookups,
 		log:             log,
