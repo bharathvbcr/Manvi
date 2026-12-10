@@ -644,6 +644,8 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (*
 	}
 
 	var last *Error
+	var extra http.Header
+	var headersResolved bool
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, &Error{Provider: c.Provider, Attempts: attempt - 1, Err: err, cancelled: true}
@@ -653,7 +655,19 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (*
 		if denied != nil {
 			return nil, denied
 		}
-		resp, failure := c.attempt(ctx, method, path, payload)
+		var resp *http.Response
+		var failure *Error
+		if err := ctx.Err(); err != nil {
+			failure = &Error{Provider: c.Provider, Err: err, cancelled: true, notSent: true}
+		} else if !headersResolved {
+			extra, failure = c.resolveHeaders()
+			if failure == nil {
+				headersResolved = true
+			}
+		}
+		if failure == nil {
+			resp, failure = c.attempt(ctx, method, path, payload, extra)
+		}
 		if err := c.finishAttempt(finish, resp, failure, attempt); err != nil {
 			return nil, err
 		}
@@ -685,7 +699,25 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (*
 	return nil, last
 }
 
-func (c *Client) attempt(ctx context.Context, method, path string, payload []byte) (*http.Response, *Error) {
+// resolveHeaders invokes c.Header once per logical request so retries reuse the
+// same headers without re-opening sealed credentials on every attempt.
+func (c *Client) resolveHeaders() (http.Header, *Error) {
+	if c.Header == nil {
+		return nil, nil
+	}
+	extra, err := c.Header()
+	if err != nil {
+		// A credential that cannot be resolved is not a transient failure —
+		// retrying it just delays the same error. Marked permanent so the
+		// retry loop honours that rather than treating it as the Status-0
+		// dial failure it superficially resembles.
+		return nil, &Error{Provider: c.Provider, permanent: true, notSent: true,
+			Err: fmt.Errorf("resolving credentials: %w", err)}
+	}
+	return extra, nil
+}
+
+func (c *Client) attempt(ctx context.Context, method, path string, payload []byte, extra http.Header) (*http.Response, *Error) {
 	if err := ctx.Err(); err != nil {
 		return nil, &Error{Provider: c.Provider, Err: err, cancelled: true, notSent: true}
 	}
@@ -705,20 +737,9 @@ func (c *Client) attempt(ctx context.Context, method, path string, payload []byt
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	if c.Header != nil {
-		extra, err := c.Header()
-		if err != nil {
-			// A credential that cannot be resolved is not a transient failure —
-			// retrying it just delays the same error. Marked permanent so the
-			// retry loop honours that rather than treating it as the Status-0
-			// dial failure it superficially resembles.
-			return nil, &Error{Provider: c.Provider, permanent: true, notSent: true,
-				Err: fmt.Errorf("resolving credentials: %w", err)}
-		}
-		for key, values := range extra {
-			for _, value := range values {
-				req.Header.Add(key, value)
-			}
+	for key, values := range extra {
+		for _, value := range values {
+			req.Header.Add(key, value)
 		}
 	}
 
@@ -1711,6 +1732,8 @@ func (c *Client) PostStream(
 	}
 
 	var last *Error
+	var extra http.Header
+	var headersResolved bool
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, &Error{Provider: c.Provider, Attempts: attempt - 1, Err: err, cancelled: true}
@@ -1720,7 +1743,19 @@ func (c *Client) PostStream(
 		if denied != nil {
 			return nil, denied
 		}
-		resp, failure := c.attempt(ctx, http.MethodPost, path, payload)
+		var resp *http.Response
+		var failure *Error
+		if err := ctx.Err(); err != nil {
+			failure = &Error{Provider: c.Provider, Err: err, cancelled: true, notSent: true}
+		} else if !headersResolved {
+			extra, failure = c.resolveHeaders()
+			if failure == nil {
+				headersResolved = true
+			}
+		}
+		if failure == nil {
+			resp, failure = c.attempt(ctx, http.MethodPost, path, payload, extra)
+		}
 		if failure == nil {
 			if accept == nil {
 				if err := c.finishAttempt(finish, resp, nil, attempt); err != nil {
