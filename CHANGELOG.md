@@ -61,6 +61,14 @@ under **Unreleased** in the same commit as the code.
   640px with `data-label` field labels and explicit ARIA table roles (WCAG 2.2
   SC 1.3.1), and made the SQLite task-lease `pre.code` block keyboard focusable
   with a visible `:focus-visible` outline (WCAG 2.2 SC 2.1.1 and SC 2.4.7).
+- Gemini continuation (`manvi/llm/gemini`): stripped human-readable `summary`
+  fields from `thought` steps before persisting version 2 `ReplayState`
+  (preserving `signature` and unknown opaque fields, while keeping
+  `llm.ReasoningBlock.Text` in the neutral message for UI and scrubbing).
+  `validateContinuation` now fails closed on legacy v2 journals whose retained
+  `thought` summary disagrees with `llm.ReasoningBlock.Text` and rejects
+  unrecognized non-text blocks inside `model_output` `content` or `thought`
+  `summary`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
