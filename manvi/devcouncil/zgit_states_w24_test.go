@@ -78,10 +78,6 @@ func TestRefGuardAndExecCommandAnswerInOrdinaryRepositoryStates(t *testing.T) {
 			tc.setup(t, f)
 			checkout(t, f)
 
-			snap, err := f.reg.snapshotRefs(t.Context())
-			if err != nil || snap == nil {
-				t.Fatalf("snapshotRefs: %v, %v", snap, err)
-			}
 			if res := shell(f, "true"); res.IsError || strings.Contains(res.Text, "shell_commit") {
 				t.Fatalf("a command that does nothing was refused: %+v", res)
 			}

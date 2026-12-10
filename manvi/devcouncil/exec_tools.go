@@ -71,13 +71,8 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		}
 	}
 
-	// The refs as they stand before the shell runs; see refguard.go. A command
-	// string cannot be read well enough to say what it will commit, so the check
-	// is on the refs it leaves behind. Where the refs cannot be recorded in a
-	// repository, nothing runs: an unrecorded start is a check that cannot run.
-	run, err := r.guardBegin(ctx)
-	if err != nil {
-		return unavailable("the ref snapshot taken before the command", err)
+	if _, err := ensureManagedHooksDir(); err != nil {
+		return unavailable("managed git hooks", err)
 	}
 
 	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -94,17 +89,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	outText, exitCode, timedOut, runErr := runArgv(cmdCtx, r.deps.Root, argv)
 	elapsed := time.Since(start)
 
-	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
-	// After the command however it ended, including a timeout or a failure.
-	violation, between := r.guardFinish(ctx, run, args.Command)
-	if violation != nil {
-		res = violation.withViolation(res)
-	}
-	if between != nil {
-		res = between.withViolation(res)
-	}
-	res.Degraded = append(res.Degraded, run.notes...)
-	return res
+	return r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
 }
 
 // commandResult is what the model is told about a command that ran.
@@ -187,7 +172,7 @@ func runArgv(ctx context.Context, dir string, argv []string) (string, int, bool,
 // Nothing matching a credential shape is on the list, and a name not on the
 // list does not reach the child at all.
 func sanitizedEnv(dir string) []string {
-	env := make([]string, 0, len(childEnvAllowlist)+1)
+	env := make([]string, 0, len(childEnvAllowlist)+2)
 	for _, name := range childEnvAllowlist {
 		if value, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+value)
@@ -196,6 +181,9 @@ func sanitizedEnv(dir string) []string {
 	// PWD is the shell's own idea of where it is; leaving the operator's would
 	// contradict cmd.Dir.
 	env = append(env, "PWD="+dir)
+	if hooksDir, err := ensureManagedHooksDir(); err == nil && hooksDir != "" {
+		env = append(env, "GIT_CONFIG_PARAMETERS="+gitConfigParam("core.hooksPath", hooksDir))
+	}
 	return env
 }
 

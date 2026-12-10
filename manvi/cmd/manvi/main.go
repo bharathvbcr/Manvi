@@ -23,6 +23,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/bootstrap"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 )
 
 const usage = `manvi — the DevCouncil execution harness
@@ -399,6 +400,16 @@ func run(out, notes io.Writer, args []string) error {
 	// and nothing else, so it also leaves the working tree alone.
 	if len(args) > 0 && args[0] == "logs" {
 		return logsCommand(out, args[1:])
+	}
+
+	// Managed git hook helper invoked via GIT_CONFIG_PARAMETERS core.hooksPath.
+	// Runs without repository scaffolding or store startup so git hooks stay fast
+	// and leave the working tree untouched.
+	if len(args) > 0 && args[0] == "git-hook" {
+		if len(args) < 2 {
+			return errors.New("usage: manvi git-hook <pre-commit|pre-push|reference-transaction> [args...]")
+		}
+		return devcouncil.RunGitHook(context.Background(), args[1], "", args[2:], os.Stdin, out, notes)
 	}
 
 	// Subcommands that do not parse -h/--help themselves get clean, read-only

@@ -11,6 +11,9 @@ import (
 // A copy of this binary installed as a stand-in (see installStandin) acts out
 // its stand-in instead of running tests.
 func TestMain(m *testing.M) {
+	if code, ok := runGitHookIfAsked(); ok {
+		os.Exit(code)
+	}
 	if code, ok := runStandinIfAsked(); ok {
 		os.Exit(code)
 	}

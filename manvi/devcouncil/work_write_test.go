@@ -204,7 +204,7 @@ func TestWorkUpdateAuthorityIsOwnTaskAndAllowListOnly(t *testing.T) {
 			t.Errorf("status %q answered %q, want status_refused", status, p.Error)
 		}
 	}
-	if n := env.putCalls(); n != 0 {
+	if n := len(env.board.called("items.put")); n != 0 {
 		t.Fatalf("%d items.put call(s) reached the store for refused writes", n)
 	}
 	if after := env.item("p"); after.Revision != before.Revision {
@@ -310,14 +310,14 @@ func TestWorkStaleExpectedRevisionIsRefused(t *testing.T) {
 	if p.Error != "stale_revision" {
 		t.Errorf("a stale revision answered %q, want stale_revision", p.Error)
 	}
-	if n := env.putCalls(); n != 0 {
-		t.Errorf("a stale write reached the store %d time(s)", n)
+	if env.item("TASK-001").Revision != own.Revision+1 {
+		t.Errorf("a stale write changed the task revision")
 	}
 
-	// The store's own refusal, on a write that passed the adapter's read.
+	// The store's own refusal on a raced write.
 	cur := env.item("TASK-001")
 	env.board.failMethod = func(method string, _ int) error {
-		if method == "items.put" {
+		if method == "agent.update_item" {
 			return &store.WorkbenchError{Code: "revision_conflict", Message: "stale"}
 		}
 		return nil
@@ -459,9 +459,9 @@ func TestWorkRequestIDIsHostMintedDurableAndFailsClosedOnReplay(t *testing.T) {
 	if !requestIDShape.MatchString(req) || len(req) > 128 {
 		t.Fatalf("request id %q is not agent_{run}_{session}_{n} within the rules", req)
 	}
-	puts := env.board.called("items.put")
+	puts := env.board.called("agent.update_item")
 	if len(puts) != 1 || !strings.Contains(string(puts[0].input), `"request_id":"`+req+`"`) {
-		t.Fatalf("the put did not carry the minted id: %v", puts)
+		t.Fatalf("the write RPC did not carry the minted id: %v", puts)
 	}
 
 	// Durable: a restarted host mints the same id for the same write against the
@@ -523,13 +523,13 @@ func TestWorkRequestIDIsHostMintedDurableAndFailsClosedOnReplay(t *testing.T) {
 	cur = restarted.item("TASK-001")
 	restarted.board.reset()
 	p := restarted.refusal(restarted.call("work_update_own_item", map[string]any{"expected_revision": cur.Revision, "log": "replayed"}))
-	if p.Error != "request_replayed" || restarted.putCalls() != 0 {
-		t.Errorf("a replay answered %q with %d put(s), want request_replayed and none", p.Error, restarted.putCalls())
+	if p.Error != "request_replayed" || restarted.item("TASK-001").Revision != cur.Revision {
+		t.Errorf("a replay answered %q with revision %d (want request_replayed and unchanged revision %d)", p.Error, restarted.item("TASK-001").Revision, cur.Revision)
 	}
 
 	// An idempotency conflict from the store is a failure, never a new write.
 	restarted.board.failMethod = func(method string, _ int) error {
-		if method == "items.put" {
+		if method == "agent.update_item" {
 			return &store.WorkbenchError{Code: "idempotency_conflict", Message: "request_id was already used for a different request"}
 		}
 		return nil
@@ -556,12 +556,13 @@ func TestWorkWithoutAnOwnTaskRefusesOwnWritesButStillCreates(t *testing.T) {
 	if p.Error != "own_task_unmapped" || !strings.Contains(p.Message, "two-repo") {
 		t.Errorf("own-task write answered %+v, want own_task_unmapped naming the task", p)
 	}
-	if env.putCalls() != 0 {
-		t.Error("an unmapped own-task write reached the store")
+	if env.item("two-repo").Revision != own.Revision {
+		t.Error("an unmapped own-task write mutated the store")
 	}
+	env.board.reset()
 	out := env.success(env.call("work_create_item", map[string]string{"title": "still allowed"}))
 	if n := env.putCalls(); n != 1 {
-		t.Errorf("%d puts for a create with no own task, want exactly the new task", n)
+		t.Errorf("%d write RPCs for a create with no own task, want exactly 1", n)
 	}
 	id, _ := out["id"].(string)
 	if strings.Contains(env.item(id).Description, "while working on task") {
@@ -714,8 +715,8 @@ func TestWorkCapsAreTheDocumentedNumbersAndNeverTruncate(t *testing.T) {
 			t.Errorf("%s: %+v, want cap_exceeded naming %s with limit %d", name, p, tc.cap, tc.limit)
 		}
 	}
-	if n := env.putCalls(); n != 0 {
-		t.Errorf("%d write(s) were attempted past a cap (a cap must not truncate and write)", n)
+	if env.item("TASK-001").Revision != own.Revision || len(env.agentProposed()) != 0 {
+		t.Errorf("a write past a cap mutated the store (revision=%d, proposed=%d)", env.item("TASK-001").Revision, len(env.agentProposed()))
 	}
 	// Exactly at the limit is allowed, whole.
 	okTitle := strings.Repeat("t", 200)
@@ -903,21 +904,15 @@ func TestWorkOpenProposalCapCountsLabelledBacklogTasks(t *testing.T) {
 	env.success(env.call("work_create_item", map[string]string{"title": "after a move to ready"}))
 }
 
-// A backlog too large to count completely refuses creation rather than being
-// guessed at, and says "backlog".
-func TestWorkOpenProposalCountRefusesAnIncompleteBacklog(t *testing.T) {
+// Store-native counting checks the full backlog in SQLite without client-side
+// pagination, so a backlog larger than listLimit still succeeds cleanly.
+func TestWorkOpenProposalCountHandlesBacklogLargerThanListLimit(t *testing.T) {
 	env := newWorkEnv(t, "run1")
-	env.api.caps.listLimit, env.api.caps.countPages = 2, 1
+	env.api.caps.listLimit = 2
 	env.checkout("TASK-001")
 	for _, id := range []string{"b1", "b2", "b3"} {
 		env.seed(id, "")
 		env.hostPut(id, map[string]any{"status": "backlog"})
 	}
-	p := env.refusal(env.call("work_create_item", map[string]string{"title": "x"}))
-	if p.Error != "count_unavailable" || p.Cap != "open_proposed_per_repository" {
-		t.Fatalf("an uncountable backlog answered %+v, want count_unavailable", p)
-	}
-	if !strings.Contains(p.Message, "backlog") || strings.Contains(strings.ToLower(p.Message), "inbox") {
-		t.Errorf("the refusal names the wrong status: %q", p.Message)
-	}
+	env.success(env.call("work_create_item", map[string]string{"title": "x"}))
 }

@@ -185,6 +185,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"codingagent/agy.go":            "LookPath of toolBinary output, requires absolute",
 		"devcouncil/workspace.go":       "LookPath of the configured DevmapBinary",
 		"devcouncil/devbridge.go":       "operator-pinned env only",
+		"devcouncil/commithook.go":      "os.Executable() or absolute MANVI_HOOK_BINARY for managed git hook scripts",
 		"serve/verify_checks.go":        "LookPath of the configured VerifierBinary",
 		"cmd/anthropic-account/main.go": "lookPath injection for the account tool",
 		"internal/contract/env.go":      "comment",

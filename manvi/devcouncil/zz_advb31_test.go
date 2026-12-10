@@ -16,83 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
-
-// ---- probe 1: between-calls ref report --------------------------------------
-
-// A leak parked between calls must still come back as an error that names the
-// rule, the operation and the hard severity, and must carry the command's own
-// output. (Blocked is covered by the next test; this is the model-facing half.)
-func TestAdvB31BetweenCallsLeakIsAnErrorNamingTheRule(t *testing.T) {
-	f := shellCommitFixture(t, true)
-	if res := shell(f, "echo one"); res.IsError {
-		t.Fatalf("a plain call failed: %+v", res)
-	}
-	run(t, f.root, "commit", "-qm", "leak made between calls")
-	res := f.call("devcouncil_exec_command", map[string]string{"command": "echo two"})
-	if !res.IsError {
-		t.Fatalf("not an error: %+v", res)
-	}
-	if res.Rule != string(policy.RuleSecretPath) || res.Severity != string(policy.Hard) {
-		t.Fatalf("rule/severity = %q/%q", res.Rule, res.Severity)
-	}
-	for _, want := range []string{"ref_changed_between_calls", "\"rule\":\"" + string(policy.RuleSecretPath) + "\"", "notes.txt", "two"} {
-		if !strings.Contains(res.Text, want) {
-			t.Errorf("text lacks %q: %s", want, res.Text)
-		}
-	}
-	if strings.Contains(res.Text, "AUDITsecretVALUE") {
-		t.Errorf("the report carries the secret value: %s", res.Text)
-	}
-}
-
-// A call whose OWN command moved a ref and leaked still gets Blocked true.
-func TestAdvB31OwnCommandMovedRefStillBlocked(t *testing.T) {
-	f := shellCommitFixture(t, true)
-	headBefore := headOf(t, f.root)
-	res := shell(f, "git commit -m x")
-	requireViolation(t, res, f.root, headBefore)
-}
-
-// Between-calls leak AND the command's own leak in the same call: the call's own
-// refusal must keep Blocked true (the report is "once", the own one is a refusal).
-func TestAdvB31BetweenPlusOwnViolationIsBlocked(t *testing.T) {
-	f := shellCommitFixture(t, true)
-	if res := shell(f, "echo one"); res.IsError {
-		t.Fatalf("a plain call failed: %+v", res)
-	}
-	run(t, f.root, "commit", "-qm", "leak made between calls")
-	write(t, f.root, "notes2.txt", secretBody)
-	run(t, f.root, "add", "notes2.txt")
-	res := shell(f, "git commit -m own")
-	if !res.IsError || res.Rule != string(policy.RuleSecretPath) {
-		t.Fatalf("not reported: %+v", res)
-	}
-	if !res.Blocked {
-		t.Fatalf("a call whose own command leaked lost Blocked because a between-calls move was also reported: %+v", res)
-	}
-}
-
-// Unscanned between calls (no credential found) is the other withViolation
-// branch: it must be an error with the unscanned rule and must not claim a
-// refusal either.
-func TestAdvB31BetweenCallsReportedOnlyOnce(t *testing.T) {
-	f := shellCommitFixture(t, true)
-	if res := shell(f, "echo one"); res.IsError {
-		t.Fatalf("a plain call failed: %+v", res)
-	}
-	run(t, f.root, "commit", "-qm", "leak made between calls")
-	first := shell(f, "echo two")
-	if !first.IsError {
-		t.Fatalf("first report missing: %+v", first)
-	}
-	second := shell(f, "echo three")
-	if second.IsError && strings.Contains(second.Text, "ref_changed_between_calls") {
-		t.Fatalf("the same between-calls leak was reported twice; the second report hides nothing but the first has gone: %+v", second)
-	}
-}
 
 // ---- probe 2: commitscan streaming parity ------------------------------------
 
@@ -375,18 +300,17 @@ func advCreate(api *workAPI, ctx context.Context) tools.Result {
 	return api.create(ctx, sess, tools.Call{ID: "c", Arguments: raw})
 }
 
-func TestAdvB31WorkCreateHolderPanicReleasesTheLock(t *testing.T) {
+func TestAdvB31WorkCreateHolderPanicDoesNotBlockSubsequentCreates(t *testing.T) {
 	board := &panicOnceBoard{}
 	api, err := newWorkAPI(board, WorkBinding{RunID: "panicrun"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	api.repo = localRepositoryID
-	api.lockWait = 3 * time.Second
 	func() {
 		defer func() {
 			if recover() == nil {
-				t.Log("the create did not panic: the fixture no longer reaches the board inside the lock")
+				t.Log("the create did not panic")
 			}
 		}()
 		advCreate(api, context.Background())
@@ -396,7 +320,7 @@ func TestAdvB31WorkCreateHolderPanicReleasesTheLock(t *testing.T) {
 	select {
 	case res := <-done:
 		if strings.Contains(res.Text, "\"busy\"") || strings.Contains(res.Text, "work.busy") || res.Rule == "work.busy" {
-			t.Fatalf("the lock was not released by a panicking holder: %+v", res)
+			t.Fatalf("subsequent create unexpectedly refused as busy: %+v", res)
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("the second create never returned after a holder panicked")
@@ -421,9 +345,8 @@ func (b *slowBoard) Workbench(ctx context.Context, _ string, _ json.RawMessage) 
 
 func (b *slowBoard) Valid(context.Context, string, string) (bool, error) { return true, nil }
 
-// 50 concurrent creates against a parked holder: every one returns (refused
-// busy or finished), none is left waiting, and the injected bound is what ends
-// the wait, not a real two-minute sleep.
+// 50 concurrent creates against a parked board: with no client-side lock, all
+// reach the store concurrently and return cleanly once released.
 func TestAdvB31WorkCreateFiftyConcurrentAllReturn(t *testing.T) {
 	board := &slowBoard{release: make(chan struct{}), entered: make(chan struct{})}
 	api, err := newWorkAPI(board, WorkBinding{RunID: "fiftyrun"})
@@ -431,7 +354,6 @@ func TestAdvB31WorkCreateFiftyConcurrentAllReturn(t *testing.T) {
 		t.Fatal(err)
 	}
 	api.repo = localRepositoryID
-	api.lockWait = 300 * time.Millisecond
 	const n = 50
 	results := make(chan tools.Result, n)
 	var wg sync.WaitGroup
@@ -447,27 +369,21 @@ func TestAdvB31WorkCreateFiftyConcurrentAllReturn(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("no create reached the board")
 	}
-	time.Sleep(1500 * time.Millisecond) // past every waiter's bound
 	close(board.release)
 	allDone := make(chan struct{})
 	go func() { wg.Wait(); close(allDone) }()
 	select {
 	case <-allDone:
 	case <-time.After(30 * time.Second):
-		t.Fatal("a create is still blocked after the holder was released and every wait bound passed")
+		t.Fatal("a create is still blocked after the board was released")
 	}
 	close(results)
-	busy, other := 0, 0
-	for res := range results {
-		if strings.Contains(res.Text, "busy") {
-			busy++
-		} else {
-			other++
-		}
+	count := 0
+	for range results {
+		count++
 	}
-	t.Logf("busy=%d other=%d", busy, other)
-	if busy < n-1 {
-		t.Fatalf("expected the %d waiters to refuse as busy, got busy=%d other=%d", n-1, busy, other)
+	if count != n {
+		t.Fatalf("expected %d results, got %d", n, count)
 	}
 }
 

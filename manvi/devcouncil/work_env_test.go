@@ -316,4 +316,6 @@ func unframeBoard(text string) (string, error) {
 	return body, nil
 }
 
-func (e *workEnv) putCalls() int { return len(e.board.called("items.put")) }
+func (e *workEnv) putCalls() int {
+	return len(e.board.called("items.put")) + len(e.board.called("agent.propose_item")) + len(e.board.called("agent.update_item"))
+}
