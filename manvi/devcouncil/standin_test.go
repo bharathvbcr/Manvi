@@ -227,7 +227,12 @@ func dcgrepConcurrency(args []string, spec standinSpec) int {
 		if json.Unmarshal(body, &req) == nil && req.Path != "" && req.Path != "." {
 			if spec.CoordinatorURL != "" {
 				endpoint := spec.CoordinatorURL + "/enter?target=" + url.QueryEscape(req.Path)
-				resp, reqErr := http.Get(endpoint) // #nosec G107 -- test stand-in talking to local httptest server
+				httpReq, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, nil)
+				if reqErr != nil {
+					fmt.Fprintf(os.Stderr, "dcgrep stand-in: building coordinator request %s: %v\n", endpoint, reqErr)
+					return 2
+				}
+				resp, reqErr := http.DefaultClient.Do(httpReq) // #nosec G107 G704 -- test stand-in talking to local httptest server
 				if reqErr != nil {
 					fmt.Fprintf(os.Stderr, "dcgrep stand-in: coordinator %s: %v\n", endpoint, reqErr)
 					return 2
@@ -241,7 +246,7 @@ func dcgrepConcurrency(args []string, spec standinSpec) int {
 			}
 		}
 	}
-	cmd := exec.CommandContext(context.Background(), spec.RealGrep, args...) // #nosec G204 -- real dcgrep binary from test fixture
+	cmd := exec.CommandContext(context.Background(), spec.RealGrep, args...) // #nosec G204 G702 -- real dcgrep binary from test fixture
 	cmd.Stdin = bytes.NewReader(body)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	runErr := cmd.Run()
