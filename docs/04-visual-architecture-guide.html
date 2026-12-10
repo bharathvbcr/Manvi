@@ -40,16 +40,16 @@
     --sunken:     #E5E2DA;
     --ink:        #181B1A;
     --ink-2:      #414644;
-    --ink-3:      #6E7673;
+    --ink-3:      #545B58;
     --rule:       #D4D0C7;
     --rule-soft:  #E2DFD7;
     --brand:      #9E2A2B;
     --brand-soft: #F7EAE9;
-    --accent:     #C9384A;
+    --accent:     #B32B3D;
     --accent-soft:#FBECEE;
-    --go:         #0A7E9E;
+    --go:         #086B87;
     --go-soft:    #E0F2F7;
-    --rust:       #BA4E18;
+    --rust:       #A84412;
     --rust-soft:  #FBEFE8;
     --amber:      #995A19;
     --amber-soft: #FBF0E4;
@@ -70,10 +70,10 @@
       --sunken:     #282D2B;
       --ink:        #EAECEB;
       --ink-2:      #B2B8B6;
-      --ink-3:      #7C8582;
+      --ink-3:      #959E9B;
       --rule:       #2A302E;
       --rule-soft:  #222725;
-      --brand:      #E05A5D;
+      --brand:      #EB6C6F;
       --brand-soft: #381B1C;
       --accent:     #F06577;
       --accent-soft:#3D1A1E;
@@ -97,10 +97,10 @@
     --sunken:     #282D2B;
     --ink:        #EAECEB;
     --ink-2:      #B2B8B6;
-    --ink-3:      #7C8582;
+    --ink-3:      #959E9B;
     --rule:       #2A302E;
     --rule-soft:  #222725;
-    --brand:      #E05A5D;
+    --brand:      #EB6C6F;
     --brand-soft: #381B1C;
     --accent:     #F06577;
     --accent-soft:#3D1A1E;
@@ -123,16 +123,16 @@
     --sunken:     #E5E2DA;
     --ink:        #181B1A;
     --ink-2:      #414644;
-    --ink-3:      #6E7673;
+    --ink-3:      #545B58;
     --rule:       #D4D0C7;
     --rule-soft:  #E2DFD7;
     --brand:      #9E2A2B;
     --brand-soft: #F7EAE9;
-    --accent:     #C9384A;
+    --accent:     #B32B3D;
     --accent-soft:#FBECEE;
-    --go:         #0A7E9E;
+    --go:         #086B87;
     --go-soft:    #E0F2F7;
-    --rust:       #BA4E18;
+    --rust:       #A84412;
     --rust-soft:  #FBEFE8;
     --amber:      #995A19;
     --amber-soft: #FBF0E4;
@@ -152,6 +152,27 @@
     margin: 0;
     padding: 0 24px 100px;
     -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--go); }
+
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 0;
+    z-index: 1000;
+    padding: 8px 14px;
+    background: var(--surface);
+    color: var(--ink);
+    border: 2px solid var(--accent);
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 13px;
+    text-decoration: none;
+  }
+  .skip-link:focus-visible {
+    position: fixed;
+    left: 16px;
+    top: 16px;
   }
 
   .wrap { max-width: 1060px; margin: 0 auto; }
@@ -435,6 +456,9 @@
 
   /* ---- Added: descriptive panels, explorer, trace, tables ---- */
   html { scroll-behavior: smooth; scroll-padding-top: 16px; }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+  }
   .sub { color: var(--ink-3); font-size: 14px; margin: 6px 0 0; max-width: 62ch; }
   .tldr {
     background: var(--surface); border: 1px solid var(--rule); border-left: 4px solid var(--brand);
@@ -470,7 +494,13 @@
   .comp-btn[data-kind="link"] { border-left-color: var(--accent); }
   .comp-btn:hover { background: var(--surface-2); }
   .comp-btn[aria-pressed="true"] { background: var(--surface-2); border-color: var(--ink-3); outline: 2px solid var(--ink-3); outline-offset: -2px; }
-  .comp-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  a:focus-visible,
+  button:focus-visible,
+  .comp-btn:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  summary:focus-visible,
+  [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .detail-panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 22px 24px; box-shadow: var(--shadow); }
   .detail-panel h3 { margin: 0 0 4px; font-family: var(--mono); font-size: 18px; }
   .detail-panel .lang { font-family: var(--mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 12px; }
@@ -481,7 +511,7 @@
   /* Cards */
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin: 16px 0 32px; }
   .card { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 20px; }
-  .card h4 { margin: 0 0 6px; font-size: 15px; }
+  .card h3, .card h4 { margin: 0 0 6px; font-size: 15px; }
   .card p { margin: 0; font-size: 14px; color: var(--ink-2); }
   .card .tag { font-family: var(--mono); font-size: 11px; color: var(--ink-3); display: block; margin-bottom: 6px; letter-spacing: .08em; text-transform: uppercase; }
 
@@ -524,6 +554,7 @@
 <body>
 
 <div class="wrap">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="mast">
     <div class="brand-title">
       <div class="logo-box">
@@ -547,7 +578,7 @@
         <p class="sub">A visual tour of how MANVI turns a language model into a coding agent you can audit: what runs where, what the policy gate decides, and why a turn can be trusted to have ended.</p>
       </div>
     </div>
-    <button class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
+    <button type="button" class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
   </header>
 
   <nav class="nav-bar" aria-label="Sections">
@@ -564,6 +595,7 @@
     <a href="AGENT_AND_TURN_LIFECYCLE.md" class="nav-link">LIFECYCLE.md</a>
   </nav>
 
+  <main id="main-content" tabindex="-1">
   <div class="tldr">
     <strong>MANVI in four sentences.</strong> MANVI is a coding-agent <em>harness</em>: it runs the model loop, enforces what the agent may touch, and records everything. It is written in Go for the IO-bound parts and delegates the CPU-bound, determinism-critical parts to DevCouncil components written in Rust.
     <ul>
@@ -872,9 +904,9 @@
     <p class="lead">A full source build needs Go 1.27.4, Rust 1.100.0 and a C compiler (<code>dc-store</code> compiles SQLite from source rather than trusting the host's <code>libsqlite3</code>). The dependency set is a gate: <code>verify.sh</code> fails on any Go package outside the allowlist.</p>
 
     <div class="cards">
-      <div class="card"><span class="tag">Go module</span><h4>Small, audited surface</h4><p><code>memguard</code> seals credentials at rest, and the ruleguard DSL is lint-only and excluded from every build. Everything else is the standard library, plus the pinned DevCouncil and Gusset modules.</p></div>
-      <div class="card"><span class="tag">Rust crates</span><h4>Two external families</h4><p><code>rusqlite</code> (bundled) for the store, and ripgrep's engine crates for <code>dc-grep</code>. <code>dc-glob</code> and <code>dc-verify</code> have no external dependencies, and <code>cargo audit</code> runs on every gate.</p></div>
-      <div class="card"><span class="tag">Docs tooling</span><h4>Dev-time only</h4><p>Mermaid diagrams are parsed with the real grammar on node, provisioned by bun from <code>bun.lock</code>, and <code>bun audit</code> checks the lockfile. Nothing here reaches the <code>manvi</code> binary.</p></div>
+      <div class="card"><span class="tag">Go module</span><h3>Small, audited surface</h3><p><code>memguard</code> seals credentials at rest, and the ruleguard DSL is lint-only and excluded from every build. Everything else is the standard library, plus the pinned DevCouncil and Gusset modules.</p></div>
+      <div class="card"><span class="tag">Rust crates</span><h3>Two external families</h3><p><code>rusqlite</code> (bundled) for the store, and ripgrep's engine crates for <code>dc-grep</code>. <code>dc-glob</code> and <code>dc-verify</code> have no external dependencies, and <code>cargo audit</code> runs on every gate.</p></div>
+      <div class="card"><span class="tag">Docs tooling</span><h3>Dev-time only</h3><p>Mermaid diagrams are parsed with the real grammar on node, provisioned by bun from <code>bun.lock</code>, and <code>bun audit</code> checks the lockfile. Nothing here reaches the <code>manvi</code> binary.</p></div>
     </div>
 
     <h3 class="sec">What happens when a component is missing</h3>
@@ -890,6 +922,7 @@
     </div>
     <p class="note">Binaries are discovered through the <code>MANVI_*_BINARY</code> environment variables first, then <code>PATH</code>, then sibling build artifacts in <code>crates/target/{release,debug}</code>. <code>manvi doctor</code> reports what it found.</p>
   </section>
+  </main>
 
   <footer class="foot">
     Continue with <a href="ARCHITECTURE.md">ARCHITECTURE.md</a>, <a href="POLICY_AND_SAFETY.md">POLICY_AND_SAFETY.md</a>, <a href="AGENT_AND_TURN_LIFECYCLE.md">AGENT_AND_TURN_LIFECYCLE.md</a> and <a href="TRADE_OFFS.md">TRADE_OFFS.md</a>, or return to the <a href="README.md">documentation index</a>.
