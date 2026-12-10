@@ -207,6 +207,31 @@ jobs:
           key: cargo-${{ matrix.os }}-${{ matrix.leg }}-${{ hashFiles('crates/Cargo.lock', 'native/Cargo.lock', 'scripts/tool-versions.env') }}
           restore-keys: cargo-${{ matrix.os }}-${{ matrix.leg }}-
 
+      # Build and cache the pinned DevCouncil devmap binary for go-test and
+      # checks legs so live devmap contract tests and repo-navigation checks run
+      # against the pinned kernel rather than skipping.
+      - name: Restore pinned devmap binary
+        id: devmap-cache
+        if: matrix.leg == 'go-test' || matrix.leg == 'checks'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/devmap
+          key: devmap-${{ matrix.os }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+
+      - name: Build pinned devmap binary
+        if: (matrix.leg == 'go-test' || matrix.leg == 'checks') && steps.devmap-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo build --manifest-path ../DevCouncil/rust/Cargo.toml --locked --release -p devmap-cli --bin devmap
+          mkdir -p "$HOME/.local/bin"
+          cp ../DevCouncil/rust/target/release/devmap "$HOME/.local/bin/devmap"
+
+      - name: Save pinned devmap binary
+        if: (matrix.leg == 'go-test' || matrix.leg == 'checks') && steps.devmap-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/devmap
+          key: devmap-${{ matrix.os }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+
       # Every tool verify.sh will otherwise report as NOT COVERED, at the
       # versions in scripts/tool-versions.env. They used to float so the gate
       # would catch a new linter's new rule while the change that trips it was
@@ -279,6 +304,11 @@ jobs:
             fi
           fi
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build repo navigation index for checks
+        if: matrix.leg == 'checks'
+        run: devmap build --manifest .
 
       # Tee rather than pipe: the exit status being checked is verify.sh's own,
       # and `set -o pipefail` is not on by default in an Actions step. The two
@@ -320,10 +350,10 @@ jobs:
           key: cargo-${{ matrix.os }}-${{ matrix.leg }}-${{ hashFiles('crates/Cargo.lock', 'native/Cargo.lock', 'scripts/tool-versions.env') }}
 
       # verify.sh always ends with gates it could not run — the hosted provider
-      # adapters are checked against scripted servers, devmap is not built by
-      # this repository, and no local model server is listening here. Those are
-      # expected and listed, with reasons and the leg each belongs to, in
-      # scripts/verify-expected-gaps.json. A missing *analysis tool* is not: it
+      # adapters are checked against scripted servers, and no local model server
+      # is listening here. Those are expected and listed, with reasons and the
+      # leg each belongs to, in scripts/verify-expected-gaps.json. A missing
+      # *analysis tool* is not: it
       # means the step above failed to provision and the gate that did not run
       # would have been read as a gate that passed. Any other NOT COVERED line,
       # and any skipped test that is not listed for this runner and leg, fails
@@ -747,6 +777,25 @@ jobs:
             ${{ matrix.cargo }}
           key: cargo-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('crates/Cargo.lock', 'native/Cargo.lock', 'scripts/tool-versions.env') }}
           restore-keys: cargo-ubuntu-latest-${{ matrix.leg }}-
+      - name: Restore pinned devmap binary
+        id: devmap-cache
+        if: matrix.leg == 'go-test' || matrix.leg == 'checks'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/devmap
+          key: devmap-ubuntu-latest-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+      - name: Build pinned devmap binary
+        if: (matrix.leg == 'go-test' || matrix.leg == 'checks') && steps.devmap-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo build --manifest-path ../DevCouncil/rust/Cargo.toml --locked --release -p devmap-cli --bin devmap
+          mkdir -p "$HOME/.local/bin"
+          cp ../DevCouncil/rust/target/release/devmap "$HOME/.local/bin/devmap"
+      - name: Save pinned devmap binary
+        if: (matrix.leg == 'go-test' || matrix.leg == 'checks') && steps.devmap-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/devmap
+          key: devmap-ubuntu-latest-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
       # Only the fuzz leg is the checks leg, and it runs the Go analysis tools
       # as part of its steps; the race leg runs none of them.
       - name: Analysis tools
@@ -778,6 +827,10 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build repo navigation index for checks
+        if: matrix.leg == 'checks'
+        run: devmap build --manifest .
       # --race turns cgo on. verify.sh takes DevCouncil's gusset-engine/cgo-env.sh
       # exports before that link; without the umbrella archive the detector dies
       # on -lgusset. 90 minutes is above the serialised race run's measured 4.4

@@ -21,8 +21,12 @@ func (f *fakeExtendedDevmap) ExtendedQuery(_ context.Context, q ExtendedDevmapQu
 
 func TestDevmapModuleRoutesAllExtendedKindsAndValidatesParams(t *testing.T) {
 	status := &mapclient.Status{
-		DBPath: "db", HostContractVersion: 1, SchemaVersion: 29, ExpectedSchemaVersion: 29,
+		DBPath: "db", HostContractVersion: 1, SchemaVersion: 30, ExpectedSchemaVersion: 30,
 		SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 7, IsFresh: true,
+		Capabilities: map[string]any{
+			"blast": true, "suspects": true, "skeleton": true, "literals": true,
+			"doc_drift": true, "routes": true, "api_impact": true, "cypher": true, "preview": true,
+		},
 	}
 	cases := []struct {
 		name   string
@@ -53,11 +57,24 @@ func TestDevmapModuleRoutesAllExtendedKindsAndValidatesParams(t *testing.T) {
 			if fake.extQuery.Kind != tc.kind {
 				t.Fatalf("got kind %q, want %q", fake.extQuery.Kind, tc.kind)
 			}
-			args := extendedDevmapArgs("/repo", fake.extQuery)
-			if len(args) == 0 || !strings.Contains(strings.Join(args, " "), "--json") {
-				t.Fatalf("unexpected cli args for %s: %q", tc.name, args)
+			args, _, err := mapclient.ExtendedQueryArgs(fake.extQuery)
+			if err != nil || len(args) == 0 {
+				t.Fatalf("unexpected cli args for %s: %q (err=%v)", tc.name, args, err)
 			}
 		})
+	}
+
+	// Missing capability in status is refused as E_DEPENDENCY.
+	missingCapStatus := *status
+	missingCapStatus.Capabilities = map[string]any{"blast": false}
+	missingCapFake := &fakeExtendedDevmap{fakeDevmap: fakeDevmap{result: mapclient.AdvancedResult{
+		Data:  json.RawMessage(`{"complete":true}`),
+		Index: &missingCapStatus,
+	}}}
+	missingResp := roundTrip(t, Options{Modules: []Module{DevmapModule{ForRoot: func(string) DevmapClient { return missingCapFake }}}},
+		Request{ID: "nocap", Op: OpDevmapQuery, Params: rootParams(t, `"kind":"blast","since":"HEAD~1"`)})[0]
+	if missingResp.OK || missingResp.Error == nil || missingResp.Error.Code != ErrDependency || !strings.Contains(missingResp.Error.Message, `capability "blast"`) {
+		t.Errorf("missing capability: got %+v, want E_DEPENDENCY naming capability", missingResp)
 	}
 
 	// Missing required parameters are refused as E_BAD_REQUEST before touching the adapter.

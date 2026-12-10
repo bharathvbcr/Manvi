@@ -516,7 +516,7 @@ func (m DevmapModule) query(ctx context.Context, raw json.RawMessage) (any, *Err
 		if err != nil {
 			return nil, dependencyError("devmap query", err)
 		}
-		if err := validateExtendedDevmapResult(result); err != nil {
+		if err := validateExtendedDevmapResult(extQuery.Kind, result); err != nil {
 			return nil, dependencyError("devmap query", err)
 		}
 		if err := envelopeRootMatches(result.Data, root); err != nil {

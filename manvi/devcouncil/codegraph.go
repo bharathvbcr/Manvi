@@ -1,20 +1,14 @@
 package devcouncil
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
-	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
-	"time"
-	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -118,12 +112,12 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		return unavailable("code graph", err)
 	}
 	var res devmap.AdvancedResult
-	if isExtendedCodeKind(args.Kind) {
-		cliArgs, stdinContent, valErr := extendedCodeArgs(client.Root, args)
+	if devmap.IsExtendedQueryKind(devmap.QueryKind(args.Kind)) {
+		extQ, valErr := extendedCodeQueryFor(args)
 		if valErr != nil {
 			return tools.Errorf("%v", valErr)
 		}
-		res, err = runExtendedCodeCLI(ctx, client, args.Kind, cliArgs, stdinContent)
+		res, err = client.Extended(devmap.WithCall(ctx), extQ)
 		if err != nil {
 			return unavailable("code graph "+args.Kind, err)
 		}
@@ -309,227 +303,40 @@ func codeQueryFor(kind, query, to string, targets []string, depth, budget int) (
 	return q, nil
 }
 
-func isExtendedCodeKind(kind string) bool {
-	switch kind {
-	case "blast", "suspects", "skeleton", "literals", "doc_drift", "routes", "api_impact", "cypher", "preview":
-		return true
-	default:
-		return false
-	}
-}
-
-func safeCodeArg(name, value string, allowDash bool) (string, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return "", nil
-	}
-	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, 0) {
-		return "", fmt.Errorf("%s contains invalid Unicode or NUL", name)
-	}
-	if !allowDash && strings.HasPrefix(trimmed, "-") {
-		return "", fmt.Errorf("%s must not start with '-'", name)
-	}
-	return trimmed, nil
-}
-
-func extendedCodeArgs(root string, args codeQueryArgs) (cliArgs []string, stdinContent string, err error) {
+// extendedCodeQueryFor applies this tool's depth/budget bounds and delegates
+// all query validation to DevCouncil's shared dc/devmap package.
+func extendedCodeQueryFor(args codeQueryArgs) (devmap.ExtendedQuery, error) {
 	depth := args.Depth
 	if depth < 0 || depth > codeMaxDepth {
-		return nil, "", fmt.Errorf("depth must be in 1..%d, got %d", codeMaxDepth, depth)
+		return devmap.ExtendedQuery{}, fmt.Errorf("depth must be in 1..%d, got %d", codeMaxDepth, depth)
 	}
 	budget := args.Budget
 	if budget == 0 {
 		budget = codeDefaultBudget
 	}
 	if budget < 1 || budget > codeMaxBudget {
-		return nil, "", fmt.Errorf("budget must be in 1..%d, got %d", codeMaxBudget, budget)
+		return devmap.ExtendedQuery{}, fmt.Errorf("budget must be in 1..%d, got %d", codeMaxBudget, budget)
 	}
-	if args.Limit < 0 || args.Limit > 500 {
-		return nil, "", fmt.Errorf("limit must be in 1..500, got %d", args.Limit)
+	q := devmap.ExtendedQuery{
+		Kind:          devmap.QueryKind(args.Kind),
+		Query:         args.Query,
+		Targets:       args.Targets,
+		Depth:         depth,
+		Budget:        budget,
+		MinConfidence: args.MinConfidence,
+		Since:         args.Since,
+		At:            args.At,
+		File:          args.File,
+		Content:       args.Content,
+		Route:         args.Route,
+		Filter:        args.Filter,
+		Exact:         args.Exact,
+		Limit:         args.Limit,
 	}
-	if args.MinConfidence < 0 || args.MinConfidence > 1 {
-		return nil, "", fmt.Errorf("min_confidence must be in 0..1, got %v", args.MinConfidence)
+	if err := devmap.ValidateExtendedQuery(q); err != nil {
+		return devmap.ExtendedQuery{}, err
 	}
-
-	query, err := safeCodeArg("query", args.Query, args.Kind == "literals")
-	if err != nil {
-		return nil, "", err
-	}
-	since, err := safeCodeArg("since", args.Since, false)
-	if err != nil {
-		return nil, "", err
-	}
-	at, err := safeCodeArg("at", args.At, false)
-	if err != nil {
-		return nil, "", err
-	}
-	file, err := safeCodeArg("file", args.File, false)
-	if err != nil {
-		return nil, "", err
-	}
-	route, err := safeCodeArg("route", args.Route, false)
-	if err != nil {
-		return nil, "", err
-	}
-	filter, err := safeCodeArg("filter", args.Filter, false)
-	if err != nil {
-		return nil, "", err
-	}
-	var targets []string
-	for _, t := range args.Targets {
-		tok, err := safeCodeArg("targets", t, false)
-		if err != nil {
-			return nil, "", err
-		}
-		if tok != "" {
-			targets = append(targets, tok)
-		}
-	}
-
-	base := []string{"--root", root, "--json"}
-	switch args.Kind {
-	case "blast":
-		if since == "" && at == "" {
-			return nil, "", fmt.Errorf("blast requires since or at")
-		}
-		if since != "" && at != "" {
-			return nil, "", fmt.Errorf("blast accepts either since or at, not both")
-		}
-		out := append([]string{"blast"}, base...)
-		if since != "" {
-			out = append(out, "--since", since)
-		}
-		if at != "" {
-			out = append(out, "--at", at)
-		}
-		if depth > 0 {
-			out = append(out, "--depth", strconv.Itoa(depth))
-		}
-		return out, "", nil
-	case "suspects":
-		if query == "" || since == "" {
-			return nil, "", fmt.Errorf("suspects requires query (symptom) and since")
-		}
-		out := append([]string{"suspects"}, base...)
-		out = append(out, "--since", since)
-		if depth > 0 {
-			out = append(out, "--depth", strconv.Itoa(depth))
-		}
-		return append(out, query), "", nil
-	case "skeleton":
-		if file == "" {
-			file = query
-		}
-		if file == "" {
-			return nil, "", fmt.Errorf("skeleton requires file (or query)")
-		}
-		out := append([]string{"skeleton"}, base...)
-		out = append(out, "--budget", strconv.Itoa(budget), file)
-		return out, "", nil
-	case "literals":
-		if query == "" {
-			return nil, "", fmt.Errorf("literals requires query")
-		}
-		out := append([]string{"literals"}, base...)
-		if args.Exact {
-			out = append(out, "--exact")
-		}
-		out = append(out, "--budget", strconv.Itoa(budget), "--", query)
-		return out, "", nil
-	case "doc_drift":
-		out := append([]string{"doc-drift"}, base...)
-		out = append(out, "--budget", strconv.Itoa(budget))
-		return append(out, targets...), "", nil
-	case "routes":
-		if filter == "" {
-			filter = query
-		}
-		out := append([]string{"routes"}, base...)
-		if filter != "" {
-			out = append(out, "--filter", filter)
-		}
-		return out, "", nil
-	case "api_impact":
-		if route == "" {
-			route = query
-		}
-		if route == "" {
-			return nil, "", fmt.Errorf("api_impact requires route (or query)")
-		}
-		out := append([]string{"api-impact"}, base...)
-		return append(out, route), "", nil
-	case "cypher":
-		if query == "" {
-			return nil, "", fmt.Errorf("cypher requires query")
-		}
-		out := append([]string{"cypher"}, base...)
-		if args.Limit > 0 {
-			out = append(out, "--limit", strconv.Itoa(args.Limit))
-		}
-		return append(out, query), "", nil
-	case "preview":
-		if file == "" {
-			return nil, "", fmt.Errorf("preview requires file")
-		}
-		if args.Content == "" {
-			return nil, "", fmt.Errorf("preview requires content")
-		}
-		if !utf8.ValidString(args.Content) || strings.ContainsRune(args.Content, 0) {
-			return nil, "", fmt.Errorf("content contains invalid Unicode or NUL")
-		}
-		if len(args.Content) > 512<<10 {
-			return nil, "", fmt.Errorf("preview content exceeds 512 KiB")
-		}
-		out := append([]string{"preview"}, base...)
-		out = append(out, "--file", file, "--content", "-", "--budget", strconv.Itoa(budget))
-		if args.MinConfidence > 0 {
-			out = append(out, "--min-confidence", strconv.FormatFloat(args.MinConfidence, 'f', -1, 64))
-		}
-		return out, args.Content, nil
-	default:
-		return nil, "", fmt.Errorf("unsupported kind %q", args.Kind)
-	}
-}
-
-func runExtendedCodeCLI(ctx context.Context, client *devmap.Client, kind string, cliArgs []string, stdinContent string) (devmap.AdvancedResult, error) {
-	status, err := client.Status(devmap.WithCall(ctx))
-	if err != nil {
-		return devmap.AdvancedResult{}, err
-	}
-	timeout := client.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	// #nosec G204 -- client.Binary is the operator-configured devmap binary; cliArgs are validated above.
-	cmd := exec.CommandContext(runCtx, client.Binary, cliArgs...)
-	cmd.Dir = client.Root
-	cmd.Env = childenv.Inherit()
-	if kind == "preview" {
-		cmd.Stdin = strings.NewReader(stdinContent)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = strings.TrimSpace(stdout.String())
-		}
-		if detail != "" {
-			return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", err, detail)
-		}
-		return devmap.AdvancedResult{}, err
-	}
-	raw := bytes.TrimSpace(stdout.Bytes())
-	if len(raw) == 0 || !jsontext.Value(raw).IsValid() {
-		return devmap.AdvancedResult{}, fmt.Errorf("devmap %s returned invalid JSON", kind)
-	}
-	return devmap.AdvancedResult{
-		Data:  append([]byte(nil), raw...),
-		Index: status,
-	}, nil
+	return q, nil
 }
 
 // sourceKeys are the envelope fields that carry file content. The list is

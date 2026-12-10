@@ -62,9 +62,13 @@ func TestExtendedCodeArgsValidatesAndBuildsAll9ExtendedKinds(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cli, stdin, err := extendedCodeArgs("/repo", tc.args)
+			q, err := extendedCodeQueryFor(tc.args)
 			if err != nil {
-				t.Fatalf("extendedCodeArgs(%s): %v", tc.name, err)
+				t.Fatalf("extendedCodeQueryFor(%s): %v", tc.name, err)
+			}
+			cli, stdin, err := devmap.ExtendedQueryArgs(q)
+			if err != nil {
+				t.Fatalf("ExtendedQueryArgs(%s): %v", tc.name, err)
 			}
 			if len(cli) == 0 || cli[0] != tc.wantFirst {
 				t.Fatalf("cli[0] = %q, want %q (all=%q)", cli, tc.wantFirst, cli)
@@ -72,7 +76,7 @@ func TestExtendedCodeArgsValidatesAndBuildsAll9ExtendedKinds(t *testing.T) {
 			if !strings.Contains(strings.Join(cli, " "), tc.wantHas) {
 				t.Fatalf("cli %q missing %q", cli, tc.wantHas)
 			}
-			if tc.args.Kind == "preview" && stdin != tc.args.Content {
+			if tc.args.Kind == "preview" && string(stdin) != tc.args.Content {
 				t.Fatalf("preview stdin = %q, want %q", stdin, tc.args.Content)
 			}
 		})
