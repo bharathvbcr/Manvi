@@ -82,10 +82,12 @@ type (
 	}
 	// ActionTurnStarted marks a session busy.
 	ActionTurnStarted struct{ SessionID string }
-	// ActionTurnEnded marks it idle. Err is non-nil if the turn failed.
+	// ActionTurnEnded marks it idle. Err is non-nil if the turn failed; Canceled
+	// is true when the turn stopped because its context was cancelled.
 	ActionTurnEnded struct {
 		SessionID string
 		Err       error
+		Canceled  bool
 	}
 	// ActionSessionAdded registers a new session.
 	ActionSessionAdded struct {

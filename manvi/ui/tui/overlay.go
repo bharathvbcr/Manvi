@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,6 +40,8 @@ const (
 	OverlayCopy
 	// OverlayHistory is the fuzzy prompt history picker (Ctrl+R).
 	OverlayHistory
+	// OverlayQueue manages queued follow-up prompts for the active session.
+	OverlayQueue
 )
 
 // Item is one row in an overlay.
@@ -1012,6 +1015,175 @@ func HistoryOverlay(history []string) *Overlay {
 	return NewOverlay(OverlayHistory, "prompt history", items, true)
 }
 
+const (
+	queueActionResume = "resume"
+	queueItemPrefix   = "item:"
+)
+
+func queueItemIndex(val string) (int, bool) {
+	s, ok := strings.CutPrefix(val, queueItemPrefix)
+	if !ok {
+		return -1, false
+	}
+	idx, err := strconv.Atoi(s)
+	if err != nil || idx < 0 {
+		return -1, false
+	}
+	return idx, true
+}
+
+// QueueOverlay builds a non-searchable list of all queued follow-up prompts.
+// Keeping it non-searchable ensures Delete/Backspace remove highlighted items
+// directly without conflicting with a filter editor.
+func QueueOverlay(items []string, paused bool) *Overlay {
+	rows := make([]Item, 0, len(items)+1)
+	if paused && len(items) > 0 {
+		rows = append(rows, Item{
+			Label:  "Resume queue",
+			Detail: fmt.Sprintf("send next of %d paused prompt(s)", len(items)),
+			Value:  queueActionResume,
+			Status: StatusPass,
+			Note:   "Resume the paused queue and submit the next prompt if the session is idle.\nEnter resumes · Esc closes",
+		})
+	}
+	for i, q := range items {
+		preview := render.TruncateWidth(oneLine(q), 64, "…")
+		detail := fmt.Sprintf("%d chars", len(q))
+		if lines := strings.Count(q, "\n") + 1; lines > 1 {
+			detail = fmt.Sprintf("%d lines · %s", lines, detail)
+		}
+		rows = append(rows, Item{
+			Label:  fmt.Sprintf("[%d] %s", i+1, preview),
+			Detail: detail,
+			Value:  queueItemPrefix + itoa(i),
+			Status: StatusInfo,
+			Note:   q + "\nEnter edits in composer · Del/Backspace removes · Alt+↑/↓ reorders · Esc closes",
+		})
+	}
+	title := "queued prompts (" + itoa(len(items)) + ")"
+	if paused && len(items) > 0 {
+		title = "queued prompts (" + itoa(len(items)) + ", paused)"
+	}
+	return NewOverlay(OverlayQueue, title, rows, false)
+}
+
+func (a *App) rebuildQueueOverlay(v *AgentView, selQueueIdx int) {
+	if v == nil || len(v.Queued()) == 0 {
+		a.overlay = nil
+		return
+	}
+	ov := QueueOverlay(v.Queued(), v.QueuePaused())
+	if selQueueIdx >= 0 {
+		if selQueueIdx >= len(v.Queued()) {
+			selQueueIdx = len(v.Queued()) - 1
+		}
+		row := selQueueIdx
+		if v.QueuePaused() {
+			row++
+		}
+		ov.MoveTo(row)
+	}
+	a.overlay = ov
+}
+
+// syncQueueOverlay keeps an open OverlayQueue consistent with v's queue after
+// turn completion or background mutations.
+func (a *App) syncQueueOverlay(v *AgentView, dequeuedHead bool) {
+	if a.overlay == nil || a.overlay.Kind != OverlayQueue || a.Current() != v {
+		return
+	}
+	if len(v.Queued()) == 0 {
+		a.overlay = nil
+		return
+	}
+	selIdx := -1
+	if it, ok := a.overlay.Selected(); ok {
+		if idx, isItem := queueItemIndex(it.Value); isItem {
+			selIdx = idx
+			if dequeuedHead && selIdx > 0 {
+				selIdx--
+			}
+		}
+	}
+	a.rebuildQueueOverlay(v, selIdx)
+}
+
+func (a *App) queueOverlayDelete() {
+	if a.overlay == nil || a.overlay.Kind != OverlayQueue || a.overlay.Query() != nil {
+		return
+	}
+	v := a.Current()
+	if v == nil {
+		a.overlay = nil
+		return
+	}
+	it, ok := a.overlay.Selected()
+	if !ok {
+		return
+	}
+	idx, isItem := queueItemIndex(it.Value)
+	if !isItem {
+		return
+	}
+	if _, removed := v.RemoveQueued(idx); !removed {
+		return
+	}
+	a.setNotice("removed queued prompt #"+itoa(idx+1), StatusInfo)
+	a.rebuildQueueOverlay(v, idx)
+}
+
+func (a *App) queueOverlayMove(delta int) {
+	if a.overlay == nil || a.overlay.Kind != OverlayQueue {
+		return
+	}
+	v := a.Current()
+	if v == nil {
+		return
+	}
+	it, ok := a.overlay.Selected()
+	if !ok {
+		return
+	}
+	idx, isItem := queueItemIndex(it.Value)
+	if !isItem {
+		return
+	}
+	to := idx + delta
+	if !v.MoveQueued(idx, to) {
+		return
+	}
+	a.rebuildQueueOverlay(v, to)
+}
+
+func (a *App) resumeQueue(v *AgentView) []Effect {
+	if v == nil {
+		return nil
+	}
+	if len(v.Queued()) == 0 {
+		v.SetQueuePaused(false)
+		if a.overlay != nil && a.overlay.Kind == OverlayQueue {
+			a.overlay = nil
+		}
+		a.setNotice("no queued prompts to send", StatusInfo)
+		return nil
+	}
+	v.SetQueuePaused(false)
+	if v.Status.Busy {
+		a.setNotice("queue resumed — sends when this turn ends", StatusInfo)
+		a.syncQueueOverlay(v, false)
+		return nil
+	}
+	next, ok := v.Dequeue()
+	if !ok {
+		return nil
+	}
+	if a.overlay != nil && a.overlay.Kind == OverlayQueue {
+		a.overlay = nil
+	}
+	a.setNotice("sending next queued prompt", StatusInfo)
+	return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+}
+
 func (a *App) acceptOverlay() []Effect {
 	o := a.overlay
 	if o == nil {
@@ -1099,6 +1271,33 @@ func (a *App) acceptOverlay() []Effect {
 		if v := a.Current(); v != nil {
 			v.Focus = CtxPrompt
 			v.Prompt.SetValue(item.Value)
+		}
+		return nil
+	case OverlayQueue:
+		v := a.Current()
+		if v == nil {
+			a.overlay = nil
+			return nil
+		}
+		if item.Value == queueActionResume {
+			a.overlay = nil
+			return a.resumeQueue(v)
+		}
+		idx, isItem := queueItemIndex(item.Value)
+		if !isItem {
+			return nil
+		}
+		if !v.Prompt.Empty() {
+			a.overlay = nil
+			a.setNotice("the composer has a draft, so it was not replaced; clear it with esc and try again", StatusWarn)
+			return nil
+		}
+		text, removed := v.RemoveQueued(idx)
+		a.overlay = nil
+		if removed {
+			v.Focus = CtxPrompt
+			v.Prompt.SetValue(text)
+			a.setNotice("moved queued prompt to composer", StatusInfo)
 		}
 		return nil
 	case OverlayHelp:

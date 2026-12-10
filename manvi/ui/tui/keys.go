@@ -89,6 +89,8 @@ const (
 	CmdDismiss
 	CmdNextItem
 	CmdPrevItem
+	CmdMoveItemUp
+	CmdMoveItemDown
 	CmdToggleSelect
 	CmdToggleApprovalDiff
 )
@@ -131,6 +133,8 @@ var bindings = []Binding{
 	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxOverlay, Label: "select", Hint: true},
 	{Keys: []string{"down", "ctrl+n"}, Cmd: CmdNextItem, Ctx: CtxOverlay, Label: "next"},
 	{Keys: []string{"up", "ctrl+p"}, Cmd: CmdPrevItem, Ctx: CtxOverlay, Label: "prev"},
+	{Keys: []string{"alt+up"}, Cmd: CmdMoveItemUp, Ctx: CtxOverlay, Label: "move item up"},
+	{Keys: []string{"alt+down"}, Cmd: CmdMoveItemDown, Ctx: CtxOverlay, Label: "move item down"},
 	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxOverlay, Label: "page down"},
 	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxOverlay, Label: "page up"},
 	{Keys: []string{"tab"}, Cmd: CmdComplete, Ctx: CtxOverlay, Label: "complete", Hint: true},
@@ -548,6 +552,17 @@ func (a *App) key(binding string) []Effect {
 	case CmdPrevItem:
 		a.moveSelection(-1)
 		return nil
+	case CmdMoveItemUp:
+		a.queueOverlayMove(-1)
+		return nil
+	case CmdMoveItemDown:
+		a.queueOverlayMove(1)
+		return nil
+	case CmdBackspace, CmdDelete:
+		if a.overlay != nil && a.overlay.Kind == OverlayQueue && a.overlay.Query() == nil {
+			a.queueOverlayDelete()
+			return nil
+		}
 	case CmdClearDraft:
 		return a.clearDraft()
 	case CmdCopy:
