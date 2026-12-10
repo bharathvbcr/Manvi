@@ -269,7 +269,23 @@ type Tool struct {
 	// all three are marked ReadOnly. A tool added later is therefore outside
 	// every batch until someone decides it belongs.
 	Batchable bool
+	// DynamicOnly marks a tool that only exists to discover or activate
+	// extended tools on demand (devcouncil_search_tools, devcouncil_activate_tools).
+	// It is offered only in ToolSurfaceModeDynamic and omitted in Full and CoreOnly.
+	DynamicOnly bool
 }
+
+// ToolSurfaceMode selects which tool schemas are offered to a model.
+// Full offers every non-discovery tool; Dynamic starts with the core set plus
+// discovery/activation tools and loads extended groups on demand; CoreOnly
+// offers only non-extended, non-discovery core tools.
+type ToolSurfaceMode string
+
+const (
+	ToolSurfaceModeFull     ToolSurfaceMode = "full"
+	ToolSurfaceModeDynamic  ToolSurfaceMode = "dynamic"
+	ToolSurfaceModeCoreOnly ToolSurfaceMode = "core_only"
+)
 
 // PreExecute is the waterfall event for the pre-execute stage. A listener may
 // rewrite Call, or set Decided to short-circuit.
@@ -529,38 +545,72 @@ func (r *Registry) resolveDependenciesLocked() {
 	}
 }
 
-// Schemas returns the tool schemas to offer a model, sorted by name so a
-// request is byte-identical across runs.
+// Schemas returns all registered tool schemas, sorted by name so a request is
+// byte-identical across runs. Callers that build the offered set for a turn
+// should use SurfaceSchemas so discovery tools are omitted outside dynamic mode.
 func (r *Registry) Schemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.schemasLocked(func(t Tool) bool { return true })
+	return r.schemasLocked(func(t Tool) bool { return true }, false)
+}
+
+// SurfaceSchemas returns the tool schemas offered to a model for the given
+// ToolSurfaceMode and readOnly flag, sorted deterministically by name.
+//
+//   - ToolSurfaceModeFull: all registered tools except DynamicOnly discovery tools.
+//   - ToolSurfaceModeDynamic: active tools (including DynamicOnly discovery tools)
+//     when dynamic mode is enabled, or all non-DynamicOnly tools otherwise.
+//   - ToolSurfaceModeCoreOnly: non-extended, non-DynamicOnly tools, with
+//     devcouncil_batch and devcouncil_script descriptions filtered to core
+//     batchable tools only.
+func (r *Registry) SurfaceSchemas(mode ToolSurfaceMode, readOnly bool) []llm.ToolSchema {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	switch mode {
+	case ToolSurfaceModeCoreOnly:
+		return r.schemasLocked(func(t Tool) bool {
+			return !t.Extended && !t.DynamicOnly && (!readOnly || t.ReadOnly)
+		}, true)
+	case ToolSurfaceModeDynamic:
+		if r.dynamicMode {
+			return r.schemasLocked(func(t Tool) bool {
+				return r.active[t.Schema.Name] && (!readOnly || t.ReadOnly)
+			}, false)
+		}
+		return r.schemasLocked(func(t Tool) bool {
+			return !t.DynamicOnly && (!readOnly || t.ReadOnly)
+		}, false)
+	default:
+		return r.schemasLocked(func(t Tool) bool {
+			return !t.DynamicOnly && (!readOnly || t.ReadOnly)
+		}, false)
+	}
 }
 
 // CoreSchemas returns the tools in the core edit loop, omitting those marked
-// Extended.
+// Extended or DynamicOnly.
 func (r *Registry) CoreSchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.schemasLocked(func(t Tool) bool { return !t.Extended })
+	return r.schemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly }, true)
 }
 
 // CoreReadOnlySchemas is the intersection: core tools that cannot mutate.
 func (r *Registry) CoreReadOnlySchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.schemasLocked(func(t Tool) bool { return !t.Extended && t.ReadOnly })
+	return r.schemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly && t.ReadOnly }, true)
 }
 
 // ActiveSchemas returns schemas of all active tools when dynamic mode is on,
-// or all schemas when dynamic mode is off, sorted deterministically by name.
+// or all non-discovery schemas when dynamic mode is off, sorted deterministically by name.
 func (r *Registry) ActiveSchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return true })
+		return r.schemasLocked(func(t Tool) bool { return !t.DynamicOnly }, false)
 	}
-	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] })
+	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] }, false)
 }
 
 // ActiveCoreSchemas returns core active schemas.
@@ -568,9 +618,9 @@ func (r *Registry) ActiveCoreSchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return !t.Extended })
+		return r.schemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly }, true)
 	}
-	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended })
+	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended && !t.DynamicOnly }, true)
 }
 
 // ActiveReadOnlySchemas returns read-only active schemas.
@@ -578,9 +628,9 @@ func (r *Registry) ActiveReadOnlySchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly })
+		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly && !t.DynamicOnly }, false)
 	}
-	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && t.ReadOnly })
+	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && t.ReadOnly }, false)
 }
 
 // ActiveCoreReadOnlySchemas returns core read-only active schemas.
@@ -588,16 +638,37 @@ func (r *Registry) ActiveCoreReadOnlySchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return !t.Extended && t.ReadOnly })
+		return r.schemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly && t.ReadOnly }, true)
 	}
-	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended && t.ReadOnly })
+	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended && !t.DynamicOnly && t.ReadOnly }, true)
 }
 
-func (r *Registry) schemasLocked(filter func(Tool) bool) []llm.ToolSchema {
+func (r *Registry) schemasLocked(filter func(Tool) bool, coreOnly bool) []llm.ToolSchema {
+	var hasBatchable bool
+	var coreBatchable []string
+	if coreOnly {
+		for _, t := range r.tools {
+			if t.Batchable {
+				hasBatchable = true
+				if !t.Extended && !t.DynamicOnly {
+					coreBatchable = append(coreBatchable, t.Schema.Name)
+				}
+			}
+		}
+	}
 	out := make([]llm.ToolSchema, 0, len(r.tools))
 	for _, t := range r.tools {
 		if filter(t) {
-			out = append(out, t.Schema)
+			s := t.Schema
+			if coreOnly && hasBatchable {
+				switch s.Name {
+				case BatchToolName:
+					s.Description = batchToolDescription(coreBatchable)
+				case ScriptToolName:
+					s.Description = scriptToolDescription(coreBatchable)
+				}
+			}
+			out = append(out, s)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -706,7 +777,7 @@ func (r *Registry) UnsatisfiedIn(offered []llm.ToolSchema) []string {
 func (r *Registry) ReadOnlySchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.schemasLocked(func(t Tool) bool { return t.ReadOnly })
+	return r.schemasLocked(func(t Tool) bool { return t.ReadOnly }, false)
 }
 
 // Subset returns a registry holding only the tools that pass keep, sharing this
@@ -1055,7 +1126,7 @@ const MaxBatchCalls = 16
 // tools the surface marks Batchable; the description names exactly those, so it
 // cannot drift from what the loop admits. With none it says only that the
 // lookups are the read-only ones the tool list marks as batchable.
-func BatchTool(batchable ...string) Tool {
+func batchToolDescription(batchable []string) string {
 	names := slices.Clone(batchable)
 	slices.Sort(names)
 	names = slices.Compact(names)
@@ -1063,15 +1134,19 @@ func BatchTool(batchable ...string) Tool {
 	if len(names) > 0 {
 		lookups = strings.Join(names, ", ")
 	}
+	return "Run up to 16 independent read-only lookups in one step, concurrently, and get back " +
+		"only the lines you ask for. Name each tool in full. The tools a batch may carry: " + lookups + ". " +
+		"Use it whenever you would otherwise make several lookups one step at a time. Calls cannot " +
+		"use each other's results; anything that writes, runs a command or activates tools is refused " +
+		"inside a batch. Per call: match keeps only lines matching a regular expression, max_lines " +
+		"caps the lines kept (default 200)."
+}
+
+func BatchTool(batchable ...string) Tool {
 	return Tool{
 		Schema: llm.ToolSchema{
-			Name: BatchToolName,
-			Description: "Run up to 16 independent read-only lookups in one step, concurrently, and get back " +
-				"only the lines you ask for. Name each tool in full. The tools a batch may carry: " + lookups + ". " +
-				"Use it whenever you would otherwise make several lookups one step at a time. Calls cannot " +
-				"use each other's results; anything that writes, runs a command or activates tools is refused " +
-				"inside a batch. Per call: match keeps only lines matching a regular expression, max_lines " +
-				"caps the lines kept (default 200).",
+			Name:        BatchToolName,
+			Description: batchToolDescription(batchable),
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"tool":{"type":"string"},"args":{"type":"object"},"match":{"type":"string","description":"RE2 regular expression; keep only matching lines"},"max_lines":{"type":"integer","minimum":1,"maximum":2000}},"required":["tool"]}}},"required":["calls"]}`),
 		},
 		Group:    GroupCore,
@@ -1098,10 +1173,7 @@ const (
 	MaxScriptBytes = 16 << 10
 )
 
-// ScriptTool is the script tool's registration, with its schema owned here
-// beside the name the loop dispatches on. callable is the full names of the
-// lookups the surface marks Batchable; the description names exactly those.
-func ScriptTool(callable ...string) Tool {
+func scriptToolDescription(callable []string) string {
 	names := slices.Clone(callable)
 	slices.Sort(names)
 	names = slices.Compact(names)
@@ -1109,18 +1181,25 @@ func ScriptTool(callable ...string) Tool {
 	if len(names) > 0 {
 		lookups = strings.Join(names, ", ")
 	}
+	return "Chain read-only lookups in one step with a short Starlark script (Python-like; no imports, " +
+		"files or network). Use it when a lookup needs the answer of the one before it; independent lookups " +
+		"belong in devcouncil_batch. Callable, by full name with keyword arguments only: " + lookups + ". " +
+		"Each call returns a struct with .text (the answer, cut at 32 KiB), .error (true when the call failed or " +
+		"was refused) and .truncated; json.decode parses a JSON answer. Output is what print() writes. " +
+		"Example: r = devcouncil_grep(pattern=\"func Run\"); print(r.text). " +
+		"Bounds: max_calls (default 16, at most 32), 1e6 interpreter steps, 30 s, 128 KiB of output; a breach " +
+		"ends the script and keeps its output so far. A file read inside a script is never counted as read in " +
+		"full, so read it on its own before writing it."
+}
+
+// ScriptTool is the script tool's registration, with its schema owned here
+// beside the name the loop dispatches on. callable is the full names of the
+// lookups the surface marks Batchable; the description names exactly those.
+func ScriptTool(callable ...string) Tool {
 	return Tool{
 		Schema: llm.ToolSchema{
-			Name: ScriptToolName,
-			Description: "Chain read-only lookups in one step with a short Starlark script (Python-like; no imports, " +
-				"files or network). Use it when a lookup needs the answer of the one before it; independent lookups " +
-				"belong in devcouncil_batch. Callable, by full name with keyword arguments only: " + lookups + ". " +
-				"Each call returns a struct with .text (the answer, cut at 32 KiB), .error (true when the call failed or " +
-				"was refused) and .truncated; json.decode parses a JSON answer. Output is what print() writes. " +
-				"Example: r = devcouncil_grep(pattern=\"func Run\"); print(r.text). " +
-				"Bounds: max_calls (default 16, at most 32), 1e6 interpreter steps, 30 s, 128 KiB of output; a breach " +
-				"ends the script and keeps its output so far. A file read inside a script is never counted as read in " +
-				"full, so read it on its own before writing it.",
+			Name:        ScriptToolName,
+			Description: scriptToolDescription(callable),
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"script":{"type":"string","maxLength":16384},"max_calls":{"type":"integer","minimum":1,"maximum":32}},"required":["script"]}`),
 		},
 		Group:    GroupCore,

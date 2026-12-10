@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json/v2"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -16,6 +20,7 @@ import (
 // registry load, which is the failure these tests should show before the keys
 // exist.
 const (
+	surfaceKey  = "harness.tool_surface"
 	coreOnlyKey = "harness.core_tools_only"
 	dynamicKey  = "harness.dynamic_tools"
 	batchKey    = "harness.batch_tool"
@@ -130,13 +135,16 @@ func TestBatchToolSwitchWithholdsTheToolTheLineAndTheRule(t *testing.T) {
 // The three settings change what the agent can reach, so a repository config
 // the agent can write may not set them.
 func TestToolOfferingSettingsAreRefusedFromTheRepository(t *testing.T) {
-	for _, key := range []string{coreOnlyKey, dynamicKey, batchKey} {
+	for _, key := range []string{surfaceKey, coreOnlyKey, dynamicKey, batchKey} {
 		t.Run(key, func(t *testing.T) {
 			isolatedUserConfig(t)
 			dir := t.TempDir()
 			value := "true"
-			if key == batchKey {
+			switch key {
+			case batchKey:
 				value = "off"
+			case surfaceKey:
+				value = "core_only"
 			}
 			writeFile(t, dir, "config.yaml", key+": "+value+"\n")
 			if _, err := newRegistry(filepath.Join(dir, "config.yaml")); err == nil ||
@@ -175,3 +183,202 @@ func TestCoreSurfaceIsSmallerThanTheFullSurface(t *testing.T) {
 		t.Fatalf("core set estimates %d tokens, full set %d", coreTokens, fullTokens)
 	}
 }
+
+func TestResolveToolSurfaceMode(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider string
+		set      map[string]string
+		wantMode ToolSurfaceMode
+		wantWarn bool
+	}{
+		{"default non-local", "anthropic", nil, ToolSurfaceModeFull, false},
+		{"default local", local.Name, nil, ToolSurfaceModeDynamic, false},
+		{"harness enum core_only on non-local", "anthropic", map[string]string{surfaceKey: "core_only"}, ToolSurfaceModeCoreOnly, false},
+		{"harness enum dynamic on non-local", "anthropic", map[string]string{surfaceKey: "dynamic"}, ToolSurfaceModeDynamic, false},
+		{"harness enum full overrides local default", local.Name, map[string]string{surfaceKey: "full"}, ToolSurfaceModeFull, false},
+		{"local enum core_only on local", local.Name, map[string]string{flags.LLMLocalToolSurface: "core_only"}, ToolSurfaceModeCoreOnly, false},
+		{"local enum full on local", local.Name, map[string]string{flags.LLMLocalToolSurface: "full"}, ToolSurfaceModeFull, false},
+		{"local enum does not leak to non-local", "anthropic", map[string]string{flags.LLMLocalToolSurface: "core_only"}, ToolSurfaceModeFull, false},
+		{"legacy local core_tools_only", local.Name, map[string]string{flags.LLMLocalCoreToolsOnly: "true"}, ToolSurfaceModeCoreOnly, true},
+		{"legacy local dynamic_tools=false -> full", local.Name, map[string]string{flags.LLMLocalDynamicTools: "false"}, ToolSurfaceModeFull, true},
+		{"legacy local conflict -> core_only", local.Name, map[string]string{flags.LLMLocalCoreToolsOnly: "true", flags.LLMLocalDynamicTools: "true"}, ToolSurfaceModeCoreOnly, true},
+		{"legacy harness conflict -> core_only", "anthropic", map[string]string{coreOnlyKey: "true", dynamicKey: "true"}, ToolSurfaceModeCoreOnly, true},
+		{"legacy harness core_tools_only on local", local.Name, map[string]string{coreOnlyKey: "true"}, ToolSurfaceModeCoreOnly, true},
+		{"legacy harness dynamic_tools on non-local", "anthropic", map[string]string{dynamicKey: "true"}, ToolSurfaceModeDynamic, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := registryWith(t, tc.set)
+			got, warn := resolveToolSurfaceMode(reg, tc.provider)
+			if got != tc.wantMode {
+				t.Errorf("mode = %q, want %q", got, tc.wantMode)
+			}
+			if tc.wantWarn && warn == "" {
+				t.Errorf("expected deprecation warning, got empty")
+			}
+			if !tc.wantWarn && warn != "" {
+				t.Errorf("unexpected warning: %q", warn)
+			}
+			if tc.wantWarn && !strings.Contains(warn, "tool_surface") {
+				t.Errorf("deprecation warning %q does not mention tool_surface", warn)
+			}
+		})
+	}
+}
+
+func TestToolSurfaceEnumRejectsUnknownValues(t *testing.T) {
+	reg := registryWith(t, nil)
+	for _, key := range []string{surfaceKey, flags.LLMLocalToolSurface} {
+		err := reg.Set(flags.Human, key, "invalid_mode")
+		if err == nil {
+			t.Errorf("%s accepted invalid_mode", key)
+			continue
+		}
+		for _, allowed := range []string{"full", "dynamic", "core_only"} {
+			if !strings.Contains(err.Error(), allowed) {
+				t.Errorf("%s error %q does not name allowed value %q", key, err.Error(), allowed)
+			}
+		}
+	}
+}
+
+func TestToolSurfaceModesEndToEnd(t *testing.T) {
+	schemaByName := func(req llm.Request) map[string]llm.ToolSchema {
+		m := make(map[string]llm.ToolSchema, len(req.Tools))
+		for _, s := range req.Tools {
+			m[s.Name] = s
+		}
+		return m
+	}
+
+	t.Run("full omits discovery tools and offers extended tools", func(t *testing.T) {
+		req := firstRequest(t, map[string]string{surfaceKey: "full"})
+		names := offeredNames(req)
+		if names["devcouncil_search_tools"] || names[tools.ActivateToolName] {
+			t.Error("full mode should omit devcouncil_search_tools and devcouncil_activate_tools")
+		}
+		if !names["devcouncil_spawn_subagents"] {
+			t.Error("full mode should offer extended tools such as devcouncil_spawn_subagents")
+		}
+		if strings.Contains(req.System, "Loading more tools:") {
+			t.Error("full mode should omit toolDiscoverySection()")
+		}
+	})
+
+	t.Run("core_only omits discovery tools, extended tools, discovery section, and extended batch lookups", func(t *testing.T) {
+		req := firstRequest(t, map[string]string{surfaceKey: "core_only"})
+		byName := schemaByName(req)
+		for _, absent := range []string{"devcouncil_search_tools", tools.ActivateToolName, "devcouncil_spawn_subagents", "devcouncil_graph_query"} {
+			if _, ok := byName[absent]; ok {
+				t.Errorf("core_only mode should omit %s", absent)
+			}
+		}
+		if strings.Contains(req.System, "Loading more tools:") {
+			t.Error("core_only mode should omit toolDiscoverySection()")
+		}
+		batchDesc := byName[tools.BatchToolName].Description
+		if !strings.Contains(batchDesc, "devcouncil_read_file") {
+			t.Errorf("core_only batch description missing core lookup devcouncil_read_file: %s", batchDesc)
+		}
+		if strings.Contains(batchDesc, "devcouncil_graph_query") || strings.Contains(batchDesc, "devcouncil_code_dead") {
+			t.Errorf("core_only batch description advertised extended lookup: %s", batchDesc)
+		}
+		scriptDesc := byName[tools.ScriptToolName].Description
+		if !strings.Contains(scriptDesc, "devcouncil_read_file") {
+			t.Errorf("core_only script description missing core lookup devcouncil_read_file: %s", scriptDesc)
+		}
+		if strings.Contains(scriptDesc, "devcouncil_graph_query") || strings.Contains(scriptDesc, "devcouncil_code_dead") {
+			t.Errorf("core_only script description advertised extended lookup: %s", scriptDesc)
+		}
+	})
+
+	t.Run("conflicting legacy booleans resolve to core_only without dynamic discovery", func(t *testing.T) {
+		req := firstRequest(t, map[string]string{coreOnlyKey: "true", dynamicKey: "true"})
+		names := offeredNames(req)
+		if names["devcouncil_search_tools"] || names[tools.ActivateToolName] || names["devcouncil_spawn_subagents"] {
+			t.Error("conflicting legacy booleans should resolve to core_only and omit discovery/extended tools")
+		}
+		if strings.Contains(req.System, "Loading more tools:") {
+			t.Error("conflicting legacy booleans should omit toolDiscoverySection()")
+		}
+	})
+}
+
+func TestTUIMidSessionToolSurfaceSwitch(t *testing.T) {
+	doneTurn := func(msg string) replay.Turn {
+		return replay.Turn{
+			Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: msg}},
+			Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: msg}}},
+			StopReason: llm.StopEndTurn,
+		}
+	}
+	p := replay.New(replay.Fixture{
+		Provider: "replay",
+		Capabilities: []llm.Capability{{
+			Provider: "replay", Model: "m", ContextWindow: 32768,
+			MaxOutputTokens: 16384, SupportsTools: true, SupportsStreaming: true,
+		}},
+		Turns: []replay.Turn{
+			doneTurn("turn 1 done"),
+			doneTurn("turn 2 done"),
+			doneTurn("turn 3 done"),
+		},
+	})
+	h := tuiTurnHost(t, p, map[string]string{surfaceKey: "dynamic"})
+
+	// Turn 1: dynamic mode.
+	if err := h.Submit(context.Background(), "S1", "turn 1"); err != nil {
+		t.Fatalf("turn 1 Submit: %v", err)
+	}
+	if !h.sessions["S1"].pipeline.IsDynamic() {
+		t.Fatal("expected registry dynamic mode enabled in dynamic turn")
+	}
+
+	// Switch to core_only mid-session.
+	if err := h.reg.Set(flags.Human, surfaceKey, "core_only"); err != nil {
+		t.Fatalf("Set core_only: %v", err)
+	}
+	if err := h.Submit(context.Background(), "S1", "turn 2"); err != nil {
+		t.Fatalf("turn 2 Submit: %v", err)
+	}
+	if h.sessions["S1"].pipeline.IsDynamic() {
+		t.Fatal("expected registry dynamic mode reset to false after switching to core_only")
+	}
+
+	// Switch to full mid-session.
+	if err := h.reg.Set(flags.Human, surfaceKey, "full"); err != nil {
+		t.Fatalf("Set full: %v", err)
+	}
+	if err := h.Submit(context.Background(), "S1", "turn 3"); err != nil {
+		t.Fatalf("turn 3 Submit: %v", err)
+	}
+	if h.sessions["S1"].pipeline.IsDynamic() {
+		t.Fatal("expected registry dynamic mode false in full mode")
+	}
+
+	reqs := p.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("got %d requests, want 3", len(reqs))
+	}
+	// Turn 1 (dynamic): discovery tools present, extended tools absent initially.
+	t1 := offeredNames(reqs[0])
+	if !t1[tools.ActivateToolName] || t1["devcouncil_spawn_subagents"] {
+		t.Errorf("turn 1 (dynamic): activate=%v spawn=%v, want true/false", t1[tools.ActivateToolName], t1["devcouncil_spawn_subagents"])
+	}
+	// Turn 2 (core_only): discovery tools absent, extended tools absent, no discovery prompt section.
+	t2 := offeredNames(reqs[1])
+	if t2[tools.ActivateToolName] || t2["devcouncil_spawn_subagents"] {
+		t.Errorf("turn 2 (core_only): activate=%v spawn=%v, want false/false", t2[tools.ActivateToolName], t2["devcouncil_spawn_subagents"])
+	}
+	if strings.Contains(reqs[1].System, "Loading more tools:") {
+		t.Error("turn 2 (core_only) still carried toolDiscoverySection()")
+	}
+	// Turn 3 (full): discovery tools absent, extended tools present.
+	t3 := offeredNames(reqs[2])
+	if t3[tools.ActivateToolName] || !t3["devcouncil_spawn_subagents"] {
+		t.Errorf("turn 3 (full): activate=%v spawn=%v, want false/true", t3[tools.ActivateToolName], t3["devcouncil_spawn_subagents"])
+	}
+}
+

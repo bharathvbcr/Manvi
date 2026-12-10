@@ -80,7 +80,7 @@ func repoOrientationSection(areas []repomap.AreaSummary, density prompt.Density)
 // index that was never built, a binary that is not installed, a group the model
 // has not activated on a surface that starts small — and a prompt that assumes
 // all three because one of them is true is the defect this replaces.
-func codeMapAvailable(caps harnessCapability, pipeline *tools.Registry, dynamic, coreOnly bool) bool {
+func codeMapAvailable(caps harnessCapability, pipeline *tools.Registry, mode ToolSurfaceMode) bool {
 	// Deliberately not conditioned on the repository areas. Those come from the
 	// code_graph.json artifact and the navigation tools come from the devmap
 	// binary and its own index: two artifacts, either of which can be present
@@ -93,7 +93,7 @@ func codeMapAvailable(caps harnessCapability, pipeline *tools.Registry, dynamic,
 	if pipeline == nil {
 		return false
 	}
-	if dynamic {
+	if mode == ToolSurfaceModeDynamic {
 		// The group is Extended, so it is not offered at the start of a
 		// dynamic turn — but the model has search_tools and activate_tools and
 		// can fetch it, and tool-discovery tells it so. The capability is real;
@@ -101,12 +101,12 @@ func codeMapAvailable(caps harnessCapability, pipeline *tools.Registry, dynamic,
 		return true
 	}
 	// The profile the model is actually handed, not the registry behind it.
-	// core_tools_only narrows the offered schemas without touching the group
+	// core_only narrows the offered schemas without touching the group
 	// list, so asking which groups are "active" answers a different question
 	// than the one that matters — and answering it produced a prompt that named
 	// the graph tools to a model that had been given neither.
 	offered := pipeline.Schemas()
-	if coreOnly {
+	if mode == ToolSurfaceModeCoreOnly {
 		offered = pipeline.CoreSchemas()
 	}
 	for _, schema := range offered {

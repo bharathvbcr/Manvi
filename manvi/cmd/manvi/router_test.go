@@ -225,7 +225,7 @@ func TestBothDensitiesCarryTheEngineeringPrinciples(t *testing.T) {
 // instead of loading the right one.
 func TestDynamicToolsPromptTellsTheModelHowToLoadMore(t *testing.T) {
 	reg := routerRegistry(t, nil)
-	opts := PromptOptions{Provider: local.Name, TaskToolsOffered: true, DynamicTools: true}
+	opts := PromptOptions{Provider: local.Name, TaskToolsOffered: true, ToolSurface: ToolSurfaceModeDynamic}
 	text, _, faults := assemblePromptReported(reg, opts)
 	if len(faults) != 0 {
 		t.Fatalf("%v", faults)
@@ -243,7 +243,7 @@ func TestDynamicToolsPromptTellsTheModelHowToLoadMore(t *testing.T) {
 // And with dynamic loading off, the flat rule is correct and must stay.
 func TestStaticToolsPromptKeepsTheFlatRule(t *testing.T) {
 	reg := routerRegistry(t, nil)
-	opts := PromptOptions{Provider: local.Name, TaskToolsOffered: true, DynamicTools: false}
+	opts := PromptOptions{Provider: local.Name, TaskToolsOffered: true, ToolSurface: ToolSurfaceModeFull}
 	text, _, _ := assemblePromptReported(reg, opts)
 	if !strings.Contains(text, "A tool that is not listed does not exist") {
 		t.Error("without dynamic loading the prompt must still say an unlisted tool does not exist")
@@ -257,16 +257,16 @@ func TestStaticToolsPromptKeepsTheFlatRule(t *testing.T) {
 // the token claim: a default that has to be turned on is not a default.
 func TestLocalDefaultsAreTheOptimizedPair(t *testing.T) {
 	reg := routerRegistry(t, nil)
-	if !dynamicToolsEnabled(reg, local.Name) {
-		t.Error("dynamic tools are off by default for local")
+	if mode, warn := resolveToolSurfaceMode(reg, local.Name); mode != ToolSurfaceModeDynamic || warn != "" {
+		t.Errorf("local default surface = (%q, %q), want (%q, \"\")", mode, warn, ToolSurfaceModeDynamic)
 	}
 	if !guidanceRouterEnabled(reg, local.Name) {
 		t.Error("the guidance router is off by default for local")
 	}
 	// And neither may leak to a frontier provider, where the prompt has never
 	// been the scarce resource and the tool set is chosen for accuracy.
-	if dynamicToolsEnabled(reg, "anthropic") || guidanceRouterEnabled(reg, "anthropic") {
-		t.Error("a local-only optimization is enabled for a frontier provider")
+	if mode, _ := resolveToolSurfaceMode(reg, "anthropic"); mode != ToolSurfaceModeFull || guidanceRouterEnabled(reg, "anthropic") {
+		t.Errorf("a local-only optimization leaked to a frontier provider: surface=%q", mode)
 	}
 }
 
@@ -282,7 +282,7 @@ func TestGroupGuidanceFollowsTheActiveGroups(t *testing.T) {
 	// asserted: activating the nav group on a harness with no index would give
 	// the model guidance for tools whose backing service is not there.
 	base := PromptOptions{
-		Provider: local.Name, TaskToolsOffered: true, DynamicTools: true,
+		Provider: local.Name, TaskToolsOffered: true, ToolSurface: ToolSurfaceModeDynamic,
 		CodeMapAvailable: true, Areas: someAreas,
 	}
 
@@ -318,7 +318,7 @@ func TestGroupGuidanceFollowsTheActiveGroups(t *testing.T) {
 func TestToolDiscoveryNamesGroupsThatAreNotYetActive(t *testing.T) {
 	reg := routerRegistry(t, nil)
 	text, _, _ := assemblePromptReported(reg, PromptOptions{
-		Provider: local.Name, TaskToolsOffered: true, DynamicTools: true,
+		Provider: local.Name, TaskToolsOffered: true, ToolSurface: ToolSurfaceModeDynamic,
 		ActiveGroups: []string{tools.GroupCore},
 	})
 	for _, group := range []string{"nav", "subagent", "mcp"} {

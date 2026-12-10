@@ -421,18 +421,20 @@ func (r *Registry) Tools() []tools.Tool {
 				"Search registered tools by capability or keyword without loading full schemas into context. "+
 					"Returns names, groups, descriptions, and active state.",
 				`{"type":"object","properties":{"query":{"type":"string","description":"search query (e.g. 'subagent', 'nav', 'mcp', 'artifact', 'task')"}},"required":[]}`),
-			ReadOnly: true,
-			Group:    tools.GroupCore,
-			Handler:  r.searchTools,
+			ReadOnly:    true,
+			Group:       tools.GroupCore,
+			DynamicOnly: true,
+			Handler:     r.searchTools,
 		},
 		{
 			Schema: schema(tools.ActivateToolName,
 				"Dynamically activate tools or entire tool groups into the model's active context. "+
 					"Prerequisites declared in requires are resolved and activated automatically.",
 				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['subagent', 'nav', 'mcp', 'artifact', 'task'])"}},"required":["tools"]}`),
-			ReadOnly: true,
-			Group:    tools.GroupCore,
-			Handler:  r.activateTools,
+			ReadOnly:    true,
+			Group:       tools.GroupCore,
+			DynamicOnly: true,
+			Handler:     r.activateTools,
 		},
 		{
 			Schema: schema("devcouncil_spawn_subagents",

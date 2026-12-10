@@ -281,21 +281,25 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		}
 	}()
 
-	coreOnly := coreToolsOnly(reg, provider.Name())
-	dynamic := dynamicToolsEnabled(reg, provider.Name())
-	if dynamic {
+	surfaceMode, surfaceWarn := resolveToolSurfaceMode(reg, provider.Name())
+	if surfaceWarn != "" {
+		_, _ = fmt.Fprintf(notes, "manvi: %s\n", surfaceWarn)
+	}
+	if surfaceMode == ToolSurfaceModeDynamic {
 		pipeline.EnableDynamic()
+	} else {
+		pipeline.SetDynamicMode(false)
 	}
 	// Read once, under the lock, before either the prompt or the runner needs
 	// it. Two lookups would be two chances to see different state.
 	subRunner, caps := harnessFor(pipeline)
 	promptOpts := PromptOptions{
 		Provider:         provider.Name(),
-		TaskToolsOffered: taskToolsOffered(pipeline, coreOnly),
-		BatchOffered:     batchToolOffered(pipeline, coreOnly),
-		DynamicTools:     dynamic,
+		TaskToolsOffered: taskToolsOffered(pipeline, surfaceMode),
+		BatchOffered:     batchToolOffered(pipeline, surfaceMode),
+		ToolSurface:      surfaceMode,
 		ActiveGroups:     pipeline.ActiveGroups(),
-		CodeMapAvailable: codeMapAvailable(caps, pipeline, dynamic, coreOnly),
+		CodeMapAvailable: codeMapAvailable(caps, pipeline, surfaceMode),
 		// No first-party fetch exists here, so this is false on any harness
 		// without an MCP server attached — and the prompt then says nothing
 		// about checking documentation rather than instructing work whose only
@@ -328,7 +332,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// wide; see the floor predicate in subagent.go.
 	meter := &subAgentMeter{}
 	if runner := subRunner; runner != nil {
-		cfg := env.subAgentConfig(reg, pipeline, native, meter, coreOnly)
+		cfg := env.subAgentConfig(reg, pipeline, native, meter, surfaceMode)
 		cfg.systemPrompt = systemPrompt
 		cfg.sink = sink
 		runner.attach(cfg)
@@ -347,7 +351,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		provider: provider, models: registry, model: model,
 		effort: effort, effortCeiling: effortCeiling,
 		systemPrompt:    systemPrompt,
-		coreToolsOnly:   coreOnly,
+		toolSurface:     surfaceMode,
 		assertInvariant: assertInvariant(reg),
 		serialLookups:   serialLookupMode(reg),
 		log:             log, tools: pipeline,

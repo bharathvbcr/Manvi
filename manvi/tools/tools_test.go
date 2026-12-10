@@ -217,3 +217,83 @@ func TestDynamicToolActivationAndSearch(t *testing.T) {
 		t.Fatalf("expected 4 active schemas after deactivating nav, got %d", len(r.ActiveSchemas()))
 	}
 }
+
+func TestDynamicOnlyAndCoreBatchFiltering(t *testing.T) {
+	b := bus.New()
+	r := NewRegistry(b)
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+
+	for _, tool := range []Tool{
+		{Schema: llm.ToolSchema{Name: "core_read"}, Group: GroupCore, ReadOnly: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "ext_read"}, Group: GroupNav, ReadOnly: true, Extended: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "devcouncil_search_tools"}, Group: GroupCore, ReadOnly: true, DynamicOnly: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: ActivateToolName}, Group: GroupCore, ReadOnly: true, DynamicOnly: true, Handler: noop},
+		BatchTool("core_read", "ext_read"),
+		ScriptTool("core_read", "ext_read"),
+	} {
+		if err := r.Register(tool); err != nil {
+			t.Fatalf("register %s: %v", tool.Schema.Name, err)
+		}
+	}
+
+	byName := func(schemas []llm.ToolSchema) map[string]llm.ToolSchema {
+		m := make(map[string]llm.ToolSchema, len(schemas))
+		for _, s := range schemas {
+			m[s.Name] = s
+		}
+		return m
+	}
+
+	// Full mode (SurfaceSchemas): omits DynamicOnly, keeps ext_read in batch/script descriptions.
+	full := byName(r.SurfaceSchemas(ToolSurfaceModeFull, false))
+	if _, ok := full["devcouncil_search_tools"]; ok {
+		t.Error("SurfaceSchemas(Full) should omit DynamicOnly tool devcouncil_search_tools")
+	}
+	if _, ok := full[ActivateToolName]; ok {
+		t.Error("SurfaceSchemas(Full) should omit DynamicOnly tool devcouncil_activate_tools")
+	}
+	if !strings.Contains(full[BatchToolName].Description, "ext_read") {
+		t.Errorf("SurfaceSchemas(Full) batch description should include ext_read: %s", full[BatchToolName].Description)
+	}
+	if !strings.Contains(full[ScriptToolName].Description, "ext_read") {
+		t.Errorf("SurfaceSchemas(Full) script description should include ext_read: %s", full[ScriptToolName].Description)
+	}
+	// Schemas() still returns the complete registered catalog (including DynamicOnly).
+	if len(r.Schemas()) != 6 {
+		t.Errorf("Schemas() catalog returned %d tools, want 6", len(r.Schemas()))
+	}
+
+	// CoreOnly mode (CoreSchemas / CoreReadOnlySchemas): omits DynamicOnly & Extended, filters batch/script descriptions.
+	for _, schemas := range [][]llm.ToolSchema{r.CoreSchemas(), r.CoreReadOnlySchemas()} {
+		core := byName(schemas)
+		for _, absent := range []string{"ext_read", "devcouncil_search_tools", ActivateToolName} {
+			if _, ok := core[absent]; ok {
+				t.Errorf("core schemas should omit %s", absent)
+			}
+		}
+		if !strings.Contains(core[BatchToolName].Description, "core_read") || strings.Contains(core[BatchToolName].Description, "ext_read") {
+			t.Errorf("core batch description = %q, want core_read only", core[BatchToolName].Description)
+		}
+		if !strings.Contains(core[ScriptToolName].Description, "core_read") || strings.Contains(core[ScriptToolName].Description, "ext_read") {
+			t.Errorf("core script description = %q, want core_read only", core[ScriptToolName].Description)
+		}
+	}
+
+	// Dynamic mode: includes DynamicOnly tools when active, and activating ext_read works.
+	r.EnableDynamic()
+	dyn := byName(r.ActiveSchemas())
+	if _, ok := dyn["devcouncil_search_tools"]; !ok {
+		t.Error("ActiveSchemas() in dynamic mode should include devcouncil_search_tools")
+	}
+	if _, ok := dyn[ActivateToolName]; !ok {
+		t.Error("ActiveSchemas() in dynamic mode should include devcouncil_activate_tools")
+	}
+
+	// Resetting dynamic mode off omits DynamicOnly again.
+	r.SetDynamicMode(false)
+	reset := byName(r.ActiveSchemas())
+	if _, ok := reset[ActivateToolName]; ok {
+		t.Error("ActiveSchemas() after SetDynamicMode(false) should omit devcouncil_activate_tools")
+	}
+}
+
