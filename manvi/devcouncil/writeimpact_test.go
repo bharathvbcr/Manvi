@@ -255,3 +255,37 @@ func TestWrittenSetBoundsAndSaysWhatItDropped(t *testing.T) {
 		t.Fatalf("a fresh index left %d paths and %d dropped", len(paths), dropped)
 	}
 }
+
+func TestWriteImpactSurfacesWalkIncompleteUnresolvedNamesakesAndCoverageGaps(t *testing.T) {
+	f := newFixture(t)
+	checkedOut(t, f)
+	s := newStubIndex(t, f, 6, true)
+	s.set(t, "status", `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
+		`"generation_id":6,"node_count":10,"edge_count":20,"is_fresh":true,`+
+		`"coverage_gaps":{"call_blind":{"total":2,"shown":2,"truncated":false,"paths":[]},"parse_failed":{"total":0,"shown":0,"truncated":false,"paths":[]}},`+
+		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`)
+	s.set(t, "impact", `{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":10,"truncated":false,`+
+		`"walk_incomplete":"infra/main.tf (hcl) has no call extractor in this build",`+
+		`"unresolved_namesakes":{"generation_id":6,"names":["Add"],"names_not_checked":1,"sites":[{"source_file":"x.go","source_symbol":"x.go::Run","callee_name":"Add","classification":"untyped"}],"sites_omitted":2,"truncated":true}}`)
+
+	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
+	if res.IsError {
+		t.Fatalf("write refused: %s", res.Text)
+	}
+	for _, want := range []string{
+		"Walk incomplete:",
+		"no call extractor",
+		"Unresolved namesakes:",
+		"at least 3 unresolved namesake call site(s)",
+		"1 name(s) not checked",
+		"Index coverage gaps: call_blind=2",
+	} {
+		if !strings.Contains(res.Text, want) {
+			t.Errorf("write impact missing %q:\n%s", want, res.Text)
+		}
+	}
+	if strings.Contains(res.Text, "parse_failed") {
+		t.Errorf("zero-total coverage_gaps bucket should not be listed:\n%s", res.Text)
+	}
+}
