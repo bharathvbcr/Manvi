@@ -320,8 +320,13 @@ func (a *Adapter) probeOllama(ctx context.Context, model string) (Dimensions, bo
 		return Dimensions{}, false
 	}
 
-	d := Dimensions{ContextWindow: window, Source: SourceOllama, CapabilitiesKnown: true}
-	for _, c := range show.Capabilities {
+	d := Dimensions{ContextWindow: window, Source: SourceOllama}
+	for _, raw := range show.Capabilities {
+		c := strings.TrimSpace(raw)
+		if c == "" {
+			continue
+		}
+		d.CapabilitiesKnown = true
 		switch c {
 		case "tools":
 			d.SupportsTools = true
