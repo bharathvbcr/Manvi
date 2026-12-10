@@ -201,6 +201,23 @@ type HelloResult struct {
 	Ops []string `json:"ops"`
 	// Posture names how taskless policy decisions are resolved. See Posture.
 	Posture string `json:"posture"`
+	// HardRules reports whether the hard policy rungs (credential paths,
+	// restricted paths, repository boundary, git safety) are enforced by this
+	// server process. Detached socket clients cannot see the startup stderr
+	// warning when hard rules are disabled, so hello states it on the wire.
+	HardRules bool `json:"hard_rules"`
+	// HardRulesOrigin records where HardRules came from (for example "default",
+	// "env", or a yolo posture origin from flags.EffectiveHardRules). Empty when
+	// an in-process embedder did not supply an origin.
+	HardRulesOrigin string `json:"hard_rules_origin"`
+	// AllowNeighbors reports whether policy.scope.allow_neighbors is enabled.
+	AllowNeighbors bool `json:"allow_neighbors"`
+	// AllowSameDir reports whether policy.scope.allow_same_dir is enabled.
+	AllowSameDir bool `json:"allow_same_dir"`
+	// CommandAllowlistDefault reports how policy.check.command handles unlisted
+	// commands when enforce_allowlist is not set: "demote" under PostureHost and
+	// "enforce" under PostureDevCouncil.
+	CommandAllowlistDefault string `json:"command_allowlist_default"`
 	// ManagedProviders names the coding agents this build has a managed
 	// adapter for. Ops alone cannot answer that: `work.runs.managed.prepare`
 	// is registered whenever a ManagedRunner exists, so a codex-only build and
