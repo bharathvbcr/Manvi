@@ -44,6 +44,10 @@ under **Unreleased** in the same commit as the code.
   batch); the read result says so. The write-impact lookup
   keeps its 8 s cap, now documented with a measurement.
 
+### Removed
+
+- `devcouncil_script` and the embedded Starlark script runtime (`go.starlark.net`), shrinking core tool schemas, simplifying `Loop.runCall` and `admitInner`, and removing the 10 ms process-wide heap-polling goroutine. Use `devcouncil_batch` for parallel read-only lookups or standard sequential tool calls for multi-hop chains.
+
 
 **The 2026-11-23 land** (one entry per landed lane)
 

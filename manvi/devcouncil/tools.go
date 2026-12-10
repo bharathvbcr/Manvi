@@ -46,8 +46,7 @@ type Deps struct {
 	// WithholdBatch leaves devcouncil_batch out of the surface. The operator's
 	// harness.batch_tool=off sets it; everything that names the batch tool —
 	// the prompt line, the loop's serial-lookup rule — reads the offered set,
-	// so withholding it here withholds them too. devcouncil_script, which
-	// chains lookups the way the batch runs them side by side, goes with it.
+	// so withholding it here withholds them too.
 	WithholdBatch bool
 	// ExecContainment is the operator's harness.exec_containment: "" or "off"
 	// runs devcouncil_exec_command as before, "secrets" runs it under a
@@ -547,7 +546,7 @@ func (r *Registry) Tools() []tools.Tool {
 				batchable = append(batchable, tool.Schema.Name)
 			}
 		}
-		set = append(set, tools.BatchTool(batchable...), tools.ScriptTool(batchable...))
+		set = append(set, tools.BatchTool(batchable...))
 	}
 	return set
 }
