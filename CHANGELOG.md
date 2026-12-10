@@ -27,6 +27,13 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `workflow` / `computer`: `workflow.Compile` and `workflow.DecodeOverlay` now
+  reject target `Strategies` ladders that mix semantic and visual rungs, and
+  `workflow.Compile` inspects every rung of `Ladder()` to reject visual targets
+  in `Recoveries`, non-click steps, and read-effect steps. In `computer`,
+  `resolveLadder` enforces `validateVisualPrivacy` before every visual rung and
+  post-approval revalidation now resolves via `resolveLadder` so purely semantic
+  multi-rung fallback ladders succeed after approval.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
