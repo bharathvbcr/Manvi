@@ -109,6 +109,7 @@ func startSocketServer(t *testing.T, cfg SocketConfig) *socketHarness {
 		case <-time.After(20 * time.Second):
 			t.Error("the socket server did not stop")
 		}
+		srv.RemoveSocket()
 	})
 	return h
 }
@@ -877,8 +878,14 @@ func TestSocketShutdownLeavesManagedJobsToTheirOwner(t *testing.T) {
 		t.Fatalf("Serve returned %v on a signal", err)
 	}
 	c.expectClosed()
+	// Serve leaves the socket file in place until the caller closes runners and
+	// invokes RemoveSocket.
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("Serve removed the socket before RemoveSocket was called: %v", err)
+	}
+	h.srv.RemoveSocket()
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the socket file outlived the server: %v", err)
+		t.Fatalf("the socket file outlived RemoveSocket: %v", err)
 	}
 	// Ending the server is not ending the run: the caller owns the runner.
 	if len(m.runner.Jobs()) != 1 {
@@ -978,11 +985,210 @@ func TestSocketExitsWhenIdleButNotWhileAClientOrAJobIsThere(t *testing.T) {
 	if h.err != nil {
 		t.Fatalf("an idle exit is not an error: %v", h.err)
 	}
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("Serve removed the socket before RemoveSocket was called: %v", err)
+	}
+	h.srv.RemoveSocket()
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the socket file outlived an idle exit: %v", err)
+		t.Fatalf("the socket file outlived RemoveSocket: %v", err)
 	}
 	if !strings.Contains(h.log.String(), "no client and no live managed job") {
 		t.Fatalf("the idle exit was not explained:\n%s", h.log.String())
+	}
+}
+
+func TestSocketIsBusyPreventsIdleExitForAllBackgroundWorkTypes(t *testing.T) {
+	idle := 120 * time.Millisecond
+
+	t.Run("active process reaper", func(t *testing.T) {
+		m := &ManagedRunner{
+			blocked: []*blockedCheckout{{session: &managedTestSession{}, gaveUp: false}},
+		}
+		h := startSocketServer(t, SocketConfig{Options: hostOpts(), IdleExit: idle, IsBusy: m.IsBusy})
+		time.Sleep(3 * idle)
+		if h.hasExited() {
+			t.Fatal("the server exited while a process reaper was active")
+		}
+		m.mu.Lock()
+		m.blocked[0].gaveUp = true
+		m.mu.Unlock()
+		h.await()
+		if h.err != nil {
+			t.Fatal(h.err)
+		}
+	})
+
+	t.Run("armed follow queue", func(t *testing.T) {
+		m := &ManagedRunner{
+			follows: map[string]*armedFollow{
+				"run-1": {threadID: "thread-1", message: "continue", taken: false},
+			},
+		}
+		h := startSocketServer(t, SocketConfig{Options: hostOpts(), IdleExit: idle, IsBusy: m.IsBusy})
+		time.Sleep(3 * idle)
+		if h.hasExited() {
+			t.Fatal("the server exited while a follow-up was armed")
+		}
+		m.mu.Lock()
+		m.follows["run-1"].taken = true
+		m.mu.Unlock()
+		h.await()
+		if h.err != nil {
+			t.Fatal(h.err)
+		}
+	})
+
+	t.Run("active verify job", func(t *testing.T) {
+		v := &VerifyRunner{
+			jobs: map[string]*verifyJob{"req-1": {}},
+		}
+		h := startSocketServer(t, SocketConfig{Options: hostOpts(), IdleExit: idle, IsBusy: v.IsBusy})
+		time.Sleep(3 * idle)
+		if h.hasExited() {
+			t.Fatal("the server exited while a verification job was active")
+		}
+		v.mu.Lock()
+		delete(v.jobs, "req-1")
+		v.mu.Unlock()
+		h.await()
+		if h.err != nil {
+			t.Fatal(h.err)
+		}
+	})
+
+	t.Run("active and stopping scan jobs", func(t *testing.T) {
+		sc := &ScanRunner{
+			active: map[string]*scanJob{"/repo": {}},
+		}
+		h := startSocketServer(t, SocketConfig{Options: hostOpts(), IdleExit: idle, IsBusy: sc.IsBusy})
+		time.Sleep(3 * idle)
+		if h.hasExited() {
+			t.Fatal("the server exited while a scan was active")
+		}
+		// Moving from active to stopping still keeps the daemon alive.
+		sc.mu.Lock()
+		delete(sc.active, "/repo")
+		sc.stopping = 1
+		sc.mu.Unlock()
+		time.Sleep(3 * idle)
+		if h.hasExited() {
+			t.Fatal("the server exited while a cancelled scan was still stopping")
+		}
+		sc.mu.Lock()
+		sc.stopping = 0
+		sc.mu.Unlock()
+		h.await()
+		if h.err != nil {
+			t.Fatal(h.err)
+		}
+	})
+
+	t.Run("active enhancement work", func(t *testing.T) {
+		e := &EnhancementRunner{
+			active: &enhancementJob{id: "enh-1"},
+		}
+		h := startSocketServer(t, SocketConfig{Options: hostOpts(), IdleExit: idle, IsBusy: e.IsBusy})
+		time.Sleep(3 * idle)
+		if h.hasExited() {
+			t.Fatal("the server exited while an enhancement job was active")
+		}
+		// Hand off to an active automatic worker pass; still busy.
+		e.mu.Lock()
+		e.active = nil
+		e.automatic = &automaticWorker{status: AutomaticStatus{State: "waiting"}}
+		e.mu.Unlock()
+		time.Sleep(3 * idle)
+		if h.hasExited() {
+			t.Fatal("the server exited while the automatic enhancement worker was active")
+		}
+		// Settling to idle allows idle exit.
+		e.mu.Lock()
+		e.automatic.status.State = "idle"
+		e.mu.Unlock()
+		h.await()
+		if h.err != nil {
+			t.Fatal(h.err)
+		}
+	})
+}
+
+func TestSocketBriefConnectionBetweenIdleTicksResetsIdleDeadline(t *testing.T) {
+	idle := 240 * time.Millisecond
+	h := startSocketServer(t, SocketConfig{Options: hostOpts(), IdleExit: idle})
+
+	// Send brief health checks every ~100ms (> 1 tick of 60ms, < idle of 240ms)
+	// for well past the idle period. Each connection closes in milliseconds,
+	// between polling ticks, so watchIdle must rely on connSeq to reset idleSince.
+	for i := range 6 {
+		time.Sleep(90 * time.Millisecond)
+		if h.hasExited() {
+			t.Fatalf("the server exited on iteration %d despite periodic health checks", i)
+		}
+		c := dialSocket(t, h.srv.Path())
+		if !c.call(OpServeStatus, nil).OK {
+			t.Fatalf("health check %d failed", i)
+		}
+		c.close()
+	}
+
+	h.srv.mu.Lock()
+	seq := h.srv.connSeq
+	h.srv.mu.Unlock()
+	if seq < 6 {
+		t.Fatalf("connSeq = %d, want >= 6", seq)
+	}
+	if h.hasExited() {
+		t.Fatal("the server exited while receiving periodic brief health checks")
+	}
+
+	// Once health checks stop, the server exits after IdleExit.
+	h.await()
+	if h.err != nil {
+		t.Fatalf("an idle exit is not an error: %v", h.err)
+	}
+}
+
+func TestListenSocketSkipsClearStaleSocketWhenPathIsFree(t *testing.T) {
+	var calls atomic.Int32
+	setForTest(t, &clearStaleSocketFn, func(ctx context.Context, path string, uid uint32) error {
+		calls.Add(1)
+		return clearStaleSocket(ctx, path, uid)
+	})
+
+	dir := socketTestDir(t)
+	freshPath := filepath.Join(dir, "fresh")
+	srv, err := ListenSocket(t.Context(), SocketConfig{Path: freshPath, Options: hostOpts(), IdleExit: time.Hour})
+	if err != nil {
+		t.Fatalf("ListenSocket on free path: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = srv.listener.Close()
+		srv.RemoveSocket()
+	})
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("clearStaleSocket called %d times on a free path, want 0", got)
+	}
+
+	// On EADDRINUSE with a stale socket, clearStaleSocket runs once and retry binds.
+	stalePath := filepath.Join(dir, "stale")
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: stalePath, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.SetUnlinkOnClose(false)
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
+	srv2, err := ListenSocket(t.Context(), SocketConfig{Path: stalePath, Options: hostOpts(), IdleExit: time.Hour})
+	if err != nil {
+		t.Fatalf("ListenSocket on stale socket: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = srv2.listener.Close()
+		srv2.RemoveSocket()
+	})
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("clearStaleSocket called %d times on a stale socket, want 1", got)
 	}
 }
 

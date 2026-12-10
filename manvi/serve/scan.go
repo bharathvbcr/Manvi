@@ -420,6 +420,17 @@ func (r *ScanRunner) Cancel(raw json.RawMessage) (any, *Error) {
 	return view, nil
 }
 
+// IsBusy reports whether any scan is currently running or still stopping. A nil
+// runner is not busy.
+func (r *ScanRunner) IsBusy() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.active) > 0 || r.stopping > 0
+}
+
 // Close cancels every scan and waits for them, bounded.
 func (r *ScanRunner) Close() error {
 	r.mu.Lock()

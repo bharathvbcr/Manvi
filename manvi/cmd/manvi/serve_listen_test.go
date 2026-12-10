@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -136,5 +138,42 @@ func TestServeCommandListensOnASocketAndExitsWhenIdle(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatalf("the socket outlived the server: %v", err)
+	}
+}
+
+func TestTeardownServeRemovesSocketOnlyAfterAllClosersReturn(t *testing.T) {
+	var order []string
+	record := func(name string, retErr error) func() error {
+		return func() error {
+			order = append(order, name)
+			return retErr
+		}
+	}
+	closeErr := errors.New("runner close failed")
+	closers := []func() error{
+		record("managed.Close", nil),
+		record("runner.Close", closeErr),
+		record("scan.Close", nil),
+		record("verify.Close", nil),
+		record("devmapPool.Close", nil),
+		record("client.Close", nil),
+	}
+	err := teardownServe(closers, func() {
+		order = append(order, "server.RemoveSocket")
+	})
+	if !errors.Is(err, closeErr) {
+		t.Fatalf("teardownServe error = %v, want %v", err, closeErr)
+	}
+	want := []string{
+		"managed.Close",
+		"runner.Close",
+		"scan.Close",
+		"verify.Close",
+		"devmapPool.Close",
+		"client.Close",
+		"server.RemoveSocket",
+	}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("teardown order = %v, want %v", order, want)
 	}
 }

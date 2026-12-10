@@ -117,6 +117,9 @@ var (
 	socketWriteStall = 30 * time.Second
 	// waitingIdle is how long a waiting connection may sit without a request.
 	waitingIdle = 30 * time.Second
+	// clearStaleSocketFn probes and removes a stale socket on EADDRINUSE; tests
+	// may wrap it to observe whether probing was skipped on a clean bind.
+	clearStaleSocketFn = clearStaleSocket
 )
 
 var errIdleExit = errors.New("no client and no live managed job for the idle period")
@@ -132,6 +135,10 @@ type SocketConfig struct {
 	// Managed is the runner whose jobs keep the server alive and which
 	// serve.status and serve.stop_all report on. Nil for a server that hosts none.
 	Managed *ManagedRunner
+	// IsBusy reports whether background work is active and should prevent idle
+	// exit. When non-nil, watchIdle treats the server as busy whenever either
+	// Managed.LiveJobCount() > 0 or IsBusy() returns true.
+	IsBusy func() bool
 	// IdleExit is how long the server waits with no client and no live managed
 	// job before it exits. Required, positive, at most MaxIdleExit.
 	IdleExit time.Duration
@@ -157,6 +164,7 @@ type SocketServer struct {
 	mu      sync.Mutex
 	ctrl    *controller
 	conns   map[net.Conn]struct{}
+	connSeq uint64
 	closing bool
 	wg      sync.WaitGroup
 }
@@ -202,15 +210,19 @@ func ListenSocket(ctx context.Context, cfg SocketConfig) (*SocketServer, error) 
 	if s.owner, err = managedOwnerID(); err != nil {
 		return nil, err
 	}
-	if err := clearStaleSocket(ctx, path, uid); err != nil {
-		return nil, err
+	addr := &net.UnixAddr{Name: path, Net: "unix"}
+	listener, err := net.ListenUnix("unix", addr)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		if clearErr := clearStaleSocketFn(ctx, path, uid); clearErr != nil {
+			return nil, clearErr
+		}
+		listener, err = net.ListenUnix("unix", addr)
 	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return nil, fmt.Errorf("listen on %s: %w", path, err)
 	}
 	// The unlink on close would remove whatever is at the path, which by then may
-	// not be our file; shutdown removes it only after checking.
+	// not be our file; RemoveSocket removes it only after checking.
 	listener.SetUnlinkOnClose(false)
 	s.listener = listener
 	if err := s.secureSocket(); err != nil {
@@ -362,8 +374,9 @@ func (s *SocketServer) logf(format string, args ...any) {
 }
 
 // Serve accepts clients until ctx ends, the idle period passes, or the listener
-// fails, then closes the socket and removes its file. Managed jobs are not
-// touched: the caller owns the runner and closes it.
+// fails, then stops accepting and closes active connections. Managed jobs are
+// not touched, and the socket file is left on disk until the caller invokes
+// RemoveSocket (typically after closing shared runners and storage).
 func (s *SocketServer) Serve(ctx context.Context) error {
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -414,30 +427,38 @@ func (s *SocketServer) acceptLoop(ctx context.Context) error {
 			continue
 		}
 		s.conns[conn] = struct{}{}
+		s.connSeq++
 		s.wg.Add(1)
 		s.mu.Unlock()
 		go s.handle(ctx, conn)
 	}
 }
 
-// watchIdle ends the server once there has been no client and no live managed job
-// for IdleExit. A client or a job resets the clock.
+// watchIdle ends the server once there has been no client and no background
+// work for IdleExit. Any connection (including a brief one completing between
+// ticks) or active work resets the clock.
 func (s *SocketServer) watchIdle(ctx context.Context, stop context.CancelCauseFunc) {
 	tick := min(max(s.cfg.IdleExit/4, 5*time.Millisecond), time.Second)
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	var idleSince time.Time
+	s.mu.Lock()
+	lastSeq := s.connSeq
+	s.mu.Unlock()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		// Jobs are counted before the lock: they can only be added by a client,
-		// and a client holds a connection, which the lock checks.
-		jobs := s.cfg.Managed.LiveJobCount()
+		// Background work is checked before the lock: it can only be started by
+		// a client, and a client holds a connection (or increments connSeq),
+		// which the lock checks.
+		busy := s.cfg.Managed.LiveJobCount() > 0 || (s.cfg.IsBusy != nil && s.cfg.IsBusy())
 		s.mu.Lock()
-		idle := len(s.conns) == 0 && jobs == 0
+		seq := s.connSeq
+		idle := len(s.conns) == 0 && !busy && seq == lastSeq
+		lastSeq = seq
 		due := idle && !idleSince.IsZero() && time.Since(idleSince) >= s.cfg.IdleExit
 		if due {
 			// Under the same lock as the check, so a client that arrives after it
@@ -457,7 +478,8 @@ func (s *SocketServer) watchIdle(ctx context.Context, stop context.CancelCauseFu
 	}
 }
 
-// shutdown stops accepting, ends every connection and removes the socket file.
+// shutdown stops accepting and ends every connection. The socket file is left
+// in place for the caller to remove via RemoveSocket after runners close.
 func (s *SocketServer) shutdown() {
 	s.mu.Lock()
 	s.closing = true
@@ -480,6 +502,16 @@ func (s *SocketServer) shutdown() {
 	case <-finished:
 	case <-time.After(shutdownWait):
 		s.logf("%d connection handlers had not finished after %s; leaving them to the process exit", len(conns), shutdownWait)
+	}
+}
+
+// RemoveSocket unlinks the socket file if it is still the one this server
+// bound. Callers must invoke it after Serve returns and after closing shared
+// runners and storage, so a successor does not bind the path while teardown is
+// still running. It is safe to call more than once.
+func (s *SocketServer) RemoveSocket() {
+	if s == nil || s.made == nil {
+		return
 	}
 	// Only the file this server made: a successor may already be bound at the path.
 	if info, err := os.Lstat(s.path); err == nil && os.SameFile(info, s.made) {

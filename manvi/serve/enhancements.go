@@ -304,6 +304,37 @@ func (r *EnhancementRunner) settle(job *enhancementJob, proposal enhancementProp
 	return errors.New("enhancement changed repeatedly while its result was being recorded")
 }
 
+// IsBusy reports whether the runner has an active enhancement job, an active
+// automatic enhancement pass, or an in-flight refine/assist call. A nil runner
+// is not busy.
+func (r *EnhancementRunner) IsBusy() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	busy := r.active != nil
+	if !busy && r.automatic != nil {
+		switch r.automatic.status.State {
+		case "checking", "generating", "waiting", "stopping":
+			busy = true
+		}
+	}
+	r.mu.Unlock()
+	if busy {
+		return true
+	}
+	r.refines.mu.Lock()
+	busy = len(r.refines.inflight) > 0
+	r.refines.mu.Unlock()
+	if busy {
+		return true
+	}
+	r.assist.mu.Lock()
+	busy = len(r.assist.inflight) > 0
+	r.assist.mu.Unlock()
+	return busy
+}
+
 // Close cancels the worker and waits for actual return, bounded to five seconds.
 // A provider that ignores cancellation remains an unresolved durable claim.
 func (r *EnhancementRunner) Close() error {

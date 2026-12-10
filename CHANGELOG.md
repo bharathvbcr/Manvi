@@ -27,6 +27,15 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `manvi serve --listen`: idle exit now honors a `SocketConfig.IsBusy` predicate
+  covering active verifications, scans (including stopping scans), enhancements,
+  checkout process reapers, and armed follow-up queues; short-lived connections
+  completing between idle-check ticks increment a connection sequence counter
+  (`connSeq`) and reset the idle timer; `SocketServer.shutdown` defers socket
+  file removal to `SocketServer.RemoveSocket()`, which `manvi serve` calls only
+  after all runners, the devmap pool, and the store client close; and
+  `ListenSocket` attempts `net.ListenUnix` before probing a stale socket on
+  `EADDRINUSE`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

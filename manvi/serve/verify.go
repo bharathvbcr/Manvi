@@ -662,6 +662,17 @@ type verifyItem struct {
 	CriteriaCapped bool
 }
 
+// IsBusy reports whether any verification job is currently running. A nil
+// runner is not busy.
+func (r *VerifyRunner) IsBusy() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.jobs) > 0
+}
+
 // Close cancels running jobs and waits, bounded, for them to settle. A job
 // that ignores cancellation stays a running claim, which a later read by this
 // process (or by another once this one has exited) settles as degraded.

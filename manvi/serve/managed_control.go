@@ -33,6 +33,35 @@ func (r *ManagedRunner) liveJobs() []*managedJob {
 // LiveJobCount is how many managed jobs have not ended.
 func (r *ManagedRunner) LiveJobCount() int { return len(r.liveJobs()) }
 
+// IsBusy reports whether the runner holds any live managed job, active checkout
+// reaper, or armed (untaken) follow-up queue that should keep a socket-served
+// daemon alive. A nil runner is not busy.
+func (r *ManagedRunner) IsBusy() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, j := range r.jobs {
+		select {
+		case <-j.done:
+		default:
+			return true
+		}
+	}
+	for _, b := range r.blocked {
+		if b != nil && b.session != nil && !b.gaveUp {
+			return true
+		}
+	}
+	for _, f := range r.follows {
+		if f != nil && !f.taken {
+			return true
+		}
+	}
+	return false
+}
+
 // Jobs describes the managed jobs that have not ended. It reads and changes
 // nothing, so a host may ask at any time, including before it has decided
 // whether it owns what it finds.

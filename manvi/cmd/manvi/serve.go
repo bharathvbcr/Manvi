@@ -171,13 +171,18 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
 	modules := []serve.Module{serve.DevmapModule{ForRoot: forRoot}, serve.HarnessModule{Resolver: resolver}}
+	var client *store.Client
 	var runner *serve.EnhancementRunner
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
 	var verify *serve.VerifyRunner
 	if workbenchDB != "" {
-		client := store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
-		defer client.Close()
+		client = store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
+		defer func() {
+			if client != nil {
+				client.Close()
+			}
+		}()
 		scrubber := newArmedScrubber(nil)
 		runner, err = serve.NewEnhancementRunner(client, func(ctx context.Context, name, model string) (llm.Provider, error) {
 			if err := ctx.Err(); err != nil {
@@ -297,30 +302,61 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		Modules:        modules,
 		Diagnostics:    notes,
 	}
+	var socketServer *serve.SocketServer
 	if listenPath != "" {
-		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed)
+		isBusy := func() bool {
+			return managed.IsBusy() || verify.IsBusy() || scan.IsBusy() || runner.IsBusy()
+		}
+		socketServer, err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed, isBusy)
 	} else {
 		err = serve.New(os.Stdout, options).Serve(ctx, os.Stdin)
 	}
+	var closeFns []func() error
 	if managed != nil {
-		err = errors.Join(err, managed.Close())
+		closeFns = append(closeFns, managed.Close)
 	}
 	if runner != nil {
-		err = errors.Join(err, runner.Close())
+		closeFns = append(closeFns, runner.Close)
 	}
 	if scan != nil {
-		err = errors.Join(err, scan.Close())
+		closeFns = append(closeFns, scan.Close)
 	}
 	if verify != nil {
-		err = errors.Join(err, verify.Close())
+		closeFns = append(closeFns, verify.Close)
 	}
-	err = errors.Join(err, devmapPool.Close())
+	closeFns = append(closeFns, devmapPool.Close)
+	if client != nil {
+		c := client
+		client = nil
+		closeFns = append(closeFns, func() error { c.Close(); return nil })
+	}
+	var removeSocket func()
+	if socketServer != nil {
+		removeSocket = socketServer.RemoveSocket
+	}
+	err = errors.Join(err, teardownServe(closeFns, removeSocket))
 	// The policy plane's engine handle, if this build links one. Bounded: a
 	// stuck engine is reported as a shutdown error and left to process exit,
 	// never joined without a limit.
 	err = errors.Join(err, gussetcheck.Shutdown(2*time.Second))
 	// After Shutdown, so the drain sees anything the drain logged.
 	_, _ = gussetcheck.DrainLogs(notes)
+	return err
+}
+
+// teardownServe closes every shared runner and store in order and only then
+// removes the socket file, so a successor cannot bind the path while teardown
+// is still releasing locks or stopping child processes.
+func teardownServe(closeFns []func() error, removeSocket func()) error {
+	var err error
+	for _, fn := range closeFns {
+		if fn != nil {
+			err = errors.Join(err, fn())
+		}
+	}
+	if removeSocket != nil {
+		removeSocket()
+	}
 	return err
 }
 
@@ -379,9 +415,8 @@ func takeSocketFlags(args []string) (path string, idle time.Duration, rest []str
 const defaultServeIdleExit = 5 * time.Minute
 
 // serveOnSocket runs the host plane on a unix socket until ctx ends or the
-// server has been idle for idleExit. It returns once the socket is gone; the
-// caller then closes the runners, which is what ends any managed run still going
-// when the process is signalled.
+// server has been idle for idleExit. It returns the server so the caller can
+// close all runners and storage before calling RemoveSocket.
 //
 // The process is meant to outlive the program that started it, which stdio never
 // had to cope with. A closed terminal sends SIGHUP and a closed stderr pipe makes
@@ -392,16 +427,16 @@ const defaultServeIdleExit = 5 * time.Minute
 // Caught rather than signal.Ignore'd: an ignored signal cannot be given back, and
 // a Notify is undone by Stop. Nothing reads the channel; the runtime never blocks
 // on a full one.
-func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner) error {
+func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner, isBusy func() bool) (*serve.SocketServer, error) {
 	detached := make(chan os.Signal, 1)
 	signal.Notify(detached, syscall.SIGHUP, syscall.SIGPIPE)
 	defer signal.Stop(detached)
-	server, err := serve.ListenSocket(ctx, serve.SocketConfig{Path: path, Options: options, Managed: managed, IdleExit: idleExit, Log: notes})
+	server, err := serve.ListenSocket(ctx, serve.SocketConfig{Path: path, Options: options, Managed: managed, IsBusy: isBusy, IdleExit: idleExit, Log: notes})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_, _ = fmt.Fprintf(notes, "manvi serve: listening on %s (owner %s, pid %d); idle exit %s\n", server.Path(), server.OwnerID(), os.Getpid(), idleExit)
-	return server.Serve(ctx)
+	return server, server.Serve(ctx)
 }
 
 // serveHarnessResolver is what harness.resolve and a managed attempt's harness
