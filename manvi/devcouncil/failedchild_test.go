@@ -33,10 +33,7 @@ func dispatchBoth(t *testing.T, runner SubAgentRunner) map[string]tools.Result {
 		Name: "writer", Role: "Writer", EnableWriteTools: true,
 	})
 	return map[string]tools.Result{
-		"invoke_subagent": f.call("devcouncil_invoke_subagent", map[string]any{
-			"subagents": []map[string]any{{"type_name": "writer", "role": "w", "prompt": "change it"}},
-		}),
-		"spawn_subagents": f.call("devcouncil_spawn_subagents", map[string]any{
+		"subagent_dispatch": f.call("devcouncil_subagent_dispatch", map[string]any{
 			"tasks": []map[string]any{{"label": "w", "prompt": "change it", "type": "writer"}},
 		}),
 	}
@@ -159,7 +156,7 @@ func TestAMixedFanOutReportsEveryChildsWritesInDispatchOrder(t *testing.T) {
 	}
 	for round := range 20 {
 		f, _ := fixtureWithRoles(t, runner)
-		res := f.call("devcouncil_spawn_subagents", map[string]any{"tasks": tasks})
+		res := f.call("devcouncil_subagent_dispatch", map[string]any{"tasks": tasks})
 		if res.IsError {
 			t.Fatalf("round %d: a partly failed fan-out was reported as a total failure: %s", round, res.Text)
 		}

@@ -122,16 +122,9 @@ func TestAnUnknownRoleIsReadOnlyAtLiteOnBothDispatchersAndNeverTakesARawModel(t 
 	for _, tool := range dispatchTools {
 		runner := &captureRunner{}
 		f, _ := fixtureWithRoles(t, runner)
-		var out string
-		if tool == "invoke_subagent" {
-			r := f.call("devcouncil_invoke_subagent", map[string]any{"subagents": []map[string]any{
-				{"type_name": "no-such-role", "role": "x", "prompt": "p"}}})
-			out = r.Text
-		} else {
-			r := f.call("devcouncil_spawn_subagents", map[string]any{"tasks": []map[string]any{
-				{"label": "x", "prompt": "p", "type": "no-such-role"}}})
-			out = r.Text
-		}
+		r := f.call("devcouncil_subagent_dispatch", map[string]any{"tasks": []map[string]any{
+			{"label": "x", "prompt": "p", "type": "no-such-role"}}})
+		out := r.Text
 		if len(runner.reqs) != 1 {
 			t.Fatalf("%s: %d children ran: %s", tool, len(runner.reqs), out)
 		}
@@ -147,8 +140,8 @@ func TestAnUnknownRoleIsReadOnlyAtLiteOnBothDispatchersAndNeverTakesARawModel(t 
 
 	runner := &captureRunner{}
 	f, _ := fixtureWithRoles(t, runner)
-	res := f.call("devcouncil_invoke_subagent", map[string]any{"subagents": []map[string]any{
-		{"type_name": "no-such-role", "role": "x", "prompt": "p", "model": "claude-fable-5-1"}}})
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{"tasks": []map[string]any{
+		{"type": "no-such-role", "label": "x", "prompt": "p", "model": "claude-fable-5-1"}}})
 	if !res.IsError || len(runner.reqs) != 0 {
 		t.Fatalf("a raw model id on an unknown role was dispatched: %v %s", len(runner.reqs), res.Text)
 	}

@@ -193,7 +193,6 @@ func TestEveryToolIsRegistered(t *testing.T) {
 		"devcouncil_delete_file", "devcouncil_exec_command", "devcouncil_list_dir", "devcouncil_grep",
 		"devcouncil_request_override",
 		"devcouncil_get_diff", "devcouncil_verify_task",
-		"devcouncil_get_gaps", "devcouncil_get_next_actions",
 		"devcouncil_git_status", "devcouncil_git_log", "devcouncil_git_branches",
 		"devcouncil_git_show", "devcouncil_git_stage", "devcouncil_git_commit",
 		"devcouncil_dev_inspect", "devcouncil_load_skill",
@@ -997,7 +996,7 @@ func TestSpawnSubagentsDeliversThePromptAndReportsWhatCameBack(t *testing.T) {
 	runner := &recordingRunner{}
 	f := newFixtureRunner(t, runner)
 
-	res := f.call("devcouncil_spawn_subagents", map[string]any{
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{
 			{"label": "worker-1", "prompt": "analyze structure", "read_only": true},
 			{"label": "worker-2", "prompt": "check dependencies"},
@@ -1069,7 +1068,7 @@ func TestSpawnSubagentsReportsAChildThatFailedAsFailed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixtureRunner(t, tc.runner)
-			payload := f.payload("devcouncil_spawn_subagents", map[string]any{
+			payload := f.payload("devcouncil_subagent_dispatch", map[string]any{
 				"tasks": []map[string]any{{"label": "worker-1", "prompt": "analyze structure"}},
 			})
 			report, _ := payload["report"].(map[string]any)
@@ -1091,7 +1090,7 @@ func TestSpawnSubagentsRefusesAnEmptyPromptBeforeTakingALease(t *testing.T) {
 	runner := &recordingRunner{}
 	f := newFixtureRunner(t, runner)
 
-	res := f.call("devcouncil_spawn_subagents", map[string]any{
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{
 			{"label": "worker-1", "prompt": "real work", "task_id": "TASK-001"},
 			{"label": "worker-2", "prompt": "   "},
@@ -1174,7 +1173,7 @@ func TestGrepRefusesAnUnparseablePatternRatherThanReportingNoMatches(t *testing.
 func TestSpawnSubagentsNeverReportsWorkItDidNotDo(t *testing.T) {
 	f := newFixture(t)
 
-	res := f.call("devcouncil_spawn_subagents", map[string]any{
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{
 			{"label": "worker-1", "prompt": "analyze structure"},
 		},
@@ -1206,11 +1205,11 @@ func TestInvokeSubagentDoesNotReportWorkItDidNotDo(t *testing.T) {
 		t.Fatalf("defining a subagent type failed: %s", res.Text)
 	}
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{{
-			"type_name": "analyst",
-			"role":      "parser-review",
-			"prompt":    "review the parser and report what you find",
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{{
+			"type":   "analyst",
+			"label":  "parser-review",
+			"prompt": "review the parser and report what you find",
 		}},
 	})
 
@@ -1240,7 +1239,7 @@ func TestInvokeSubagentDoesNotReportWorkItDidNotDo(t *testing.T) {
 func TestAWhollyFailedFanOutIsAnErrorResult(t *testing.T) {
 	f := newFixtureRunner(t, &recordingRunner{fail: errors.New("the child could not start")})
 
-	res := f.call("devcouncil_spawn_subagents", map[string]any{
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{
 			{"label": "worker-1", "prompt": "do a thing"},
 			{"label": "worker-2", "prompt": "do another thing"},

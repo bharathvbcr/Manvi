@@ -40,18 +40,12 @@ func TestEachDispatchToolKeepsItsOwnOutputShape(t *testing.T) {
 	want := map[string]struct {
 		payload []string
 		child   []string
-		// leases is whether the child's own lease is reported on its
-		// outcome. spawn_subagents reports what its pool released or
-		// orphaned; invoke_subagent never has.
+		// leases is whether the child's own lease is reported on its outcome.
 		leases bool
 	}{
-		"invoke_subagent": {
+		"subagent_dispatch": {
 			payload: []string{"dispatched", "report", "clean", "results", "usage"},
 			child:   append([]string{"conversation_id", "role", "type"}, shared...),
-		},
-		"spawn_subagents": {
-			payload: []string{"report", "clean", "results", "usage"},
-			child:   append([]string{"task_id"}, shared...),
 			leases:  true,
 		},
 	}

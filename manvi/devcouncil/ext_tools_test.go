@@ -86,13 +86,13 @@ func TestDynamicSubagentTools(t *testing.T) {
 		t.Errorf("unexpected define result: %s", defRes.Text)
 	}
 
-	// 2. Invoke subagent
-	invokeRes := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
+	// 2. Dispatch subagent
+	invokeRes := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
 			{
-				"type_name": "frontend_designer",
-				"role":      "UI Designer",
-				"prompt":    "Create index.css with dark and light themes",
+				"type":   "frontend_designer",
+				"label":  "UI Designer",
+				"prompt": "Create index.css with dark and light themes",
 			},
 		},
 	})
@@ -219,7 +219,7 @@ func TestDynamicToolSearchAndActivationNative(t *testing.T) {
 	if searchRes.IsError {
 		t.Fatalf("search tools failed: %s", searchRes.Text)
 	}
-	if !strings.Contains(searchRes.Text, "devcouncil_define_subagent") || !strings.Contains(searchRes.Text, "devcouncil_invoke_subagent") {
+	if !strings.Contains(searchRes.Text, "devcouncil_define_subagent") || !strings.Contains(searchRes.Text, "devcouncil_subagent_dispatch") {
 		t.Errorf("expected subagent tools in search result: %s", searchRes.Text)
 	}
 

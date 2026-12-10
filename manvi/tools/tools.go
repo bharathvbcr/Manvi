@@ -55,6 +55,13 @@ const (
 	// and an operator deciding what a child may reach needs to be able to name
 	// that separately from everything else.
 	GroupWeb = "web"
+	// GroupInspect is external CLI project inspection (devcouncil_dev_inspect),
+	// kept separate from GroupCore so it is only loaded when requested.
+	GroupInspect = "inspect"
+	// GroupWork is the repository work-board tool surface (work_*), kept
+	// separate from GroupTask so task-lease activation does not pull in board
+	// tools.
+	GroupWork = "work"
 )
 
 // ToolSummary is a compact descriptive summary of a registered tool for discovery.
@@ -62,9 +69,12 @@ type ToolSummary struct {
 	Name        string `json:"name"`
 	Group       string `json:"group,omitempty"`
 	Description string `json:"description"`
-	Active      bool   `json:"active"`
-	ReadOnly    bool   `json:"read_only"`
-	Extended    bool   `json:"extended"`
+	// Params carries a compact parameter signature (e.g. "query* (string), depth (integer)")
+	// for inactive Extended tools so a model can choose and activate the exact tool in one step.
+	Params   string `json:"params,omitempty"`
+	Active   bool   `json:"active"`
+	ReadOnly bool   `json:"read_only"`
+	Extended bool   `json:"extended"`
 }
 
 // Call is one tool invocation as the model asked for it.
@@ -319,7 +329,13 @@ type Registry struct {
 	tools       map[string]Tool
 	active      map[string]bool
 	dynamicMode bool
-	bus         *bus.Bus
+	// turn, lastUsed, and idleEvictTurns implement optional idle-schema eviction
+	// for dynamically activated Extended tools. idleEvictTurns <= 0 disables
+	// automatic eviction on AdvanceTurn.
+	turn           int
+	lastUsed       map[string]int
+	idleEvictTurns int
+	bus            *bus.Bus
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -376,9 +392,10 @@ func (r *Registry) scrubText(text string) string {
 // NewRegistry returns a registry bound to an event bus.
 func NewRegistry(b *bus.Bus) *Registry {
 	return &Registry{
-		tools:  map[string]Tool{},
-		active: map[string]bool{},
-		bus:    b,
+		tools:    map[string]Tool{},
+		active:   map[string]bool{},
+		lastUsed: map[string]int{},
+		bus:      b,
 	}
 }
 
@@ -410,17 +427,20 @@ func (r *Registry) EnableDynamic(initial ...string) {
 	defer r.mu.Unlock()
 	r.dynamicMode = true
 	r.active = make(map[string]bool)
+	r.lastUsed = make(map[string]int)
 
 	if len(initial) == 0 {
 		for name, t := range r.tools {
 			if !t.Extended || t.Group == GroupCore {
 				r.active[name] = true
+				r.lastUsed[name] = r.turn
 			}
 		}
 	} else {
 		for _, name := range initial {
 			if _, ok := r.tools[name]; ok {
 				r.active[name] = true
+				r.lastUsed[name] = r.turn
 			}
 		}
 	}
@@ -458,7 +478,18 @@ func (r *Registry) Activate(namesOrGroups ...string) ([]string, error) {
 	var newlyActivated []string
 	for _, target := range namesOrGroups {
 		matched := false
-		// Check if target is a group name
+		// Check if target is a specific tool name first so activating one tool
+		// never accidentally pulls in sibling tools from its group.
+		if t, ok := r.tools[target]; ok {
+			matched = true
+			if !r.active[t.Schema.Name] {
+				r.active[t.Schema.Name] = true
+				newlyActivated = append(newlyActivated, t.Schema.Name)
+			}
+			r.touchLocked(t.Schema.Name)
+			continue
+		}
+		// Otherwise check if target is a group name.
 		for name, t := range r.tools {
 			if strings.EqualFold(t.Group, target) {
 				matched = true
@@ -466,14 +497,7 @@ func (r *Registry) Activate(namesOrGroups ...string) ([]string, error) {
 					r.active[name] = true
 					newlyActivated = append(newlyActivated, name)
 				}
-			}
-		}
-		// Check if target is a specific tool name
-		if t, ok := r.tools[target]; ok {
-			matched = true
-			if !r.active[t.Schema.Name] {
-				r.active[t.Schema.Name] = true
-				newlyActivated = append(newlyActivated, t.Schema.Name)
+				r.touchLocked(name)
 			}
 		}
 		if !matched {
@@ -497,6 +521,7 @@ func (r *Registry) Deactivate(namesOrGroups ...string) []string {
 			if strings.EqualFold(t.Group, target) || name == target {
 				if r.active[name] {
 					delete(r.active, name)
+					delete(r.lastUsed, name)
 					deactivated = append(deactivated, name)
 				}
 			}
@@ -504,6 +529,102 @@ func (r *Registry) Deactivate(namesOrGroups ...string) []string {
 	}
 	sort.Strings(deactivated)
 	return deactivated
+}
+
+// SetIdleEvictTurns configures optional idle-schema eviction for dynamically
+// activated Extended tools. When turns > 0, AdvanceTurn evicts Extended tools
+// that have not been activated or invoked for at least that many turns. Setting
+// turns <= 0 disables automatic eviction.
+func (r *Registry) SetIdleEvictTurns(turns int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if turns < 0 {
+		turns = 0
+	}
+	r.idleEvictTurns = turns
+}
+
+// AdvanceTurn increments the registry's turn counter and, when dynamic mode and
+// idle eviction are enabled, evicts idle Extended tools. Returns the sorted
+// names of any evicted tools.
+func (r *Registry) AdvanceTurn() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.turn++
+	if !r.dynamicMode || r.idleEvictTurns <= 0 {
+		return nil
+	}
+	return r.evictIdleLocked(r.idleEvictTurns)
+}
+
+// EvictIdle deactivates any active Extended tool that has not been activated or
+// invoked for at least maxIdleTurns turns. Core (non-Extended) tools and tools
+// still required by another surviving active tool are never evicted.
+func (r *Registry) EvictIdle(maxIdleTurns int) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.dynamicMode || maxIdleTurns <= 0 {
+		return nil
+	}
+	return r.evictIdleLocked(maxIdleTurns)
+}
+
+func (r *Registry) touchLocked(name string) {
+	if r.lastUsed == nil {
+		r.lastUsed = make(map[string]int)
+	}
+	r.lastUsed[name] = r.turn
+}
+
+func (r *Registry) evictIdleLocked(maxIdleTurns int) []string {
+	// Identify idle Extended candidates first.
+	candidates := make(map[string]bool)
+	for name, active := range r.active {
+		if !active {
+			continue
+		}
+		t, ok := r.tools[name]
+		if !ok || !t.Extended {
+			continue
+		}
+		if r.turn-r.lastUsed[name] >= maxIdleTurns {
+			candidates[name] = true
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	// Preserve any candidate that is transitively required by a surviving active tool.
+	protected := make(map[string]bool)
+	var markDeps func(name string)
+	markDeps = func(name string) {
+		t, ok := r.tools[name]
+		if !ok {
+			return
+		}
+		for _, req := range t.Requires {
+			if !protected[req] {
+				protected[req] = true
+				markDeps(req)
+			}
+		}
+	}
+	for name, active := range r.active {
+		if active && !candidates[name] {
+			markDeps(name)
+		}
+	}
+	var evicted []string
+	for name := range candidates {
+		if protected[name] {
+			continue
+		}
+		delete(r.active, name)
+		delete(r.lastUsed, name)
+		evicted = append(evicted, name)
+	}
+	sort.Strings(evicted)
+	return evicted
 }
 
 // resolveDependenciesLocked transitively activates prerequisites in Requires for all active tools.
@@ -522,6 +643,7 @@ func (r *Registry) resolveDependenciesLocked() {
 			for _, req := range t.Requires {
 				if _, exists := r.tools[req]; exists && !r.active[req] {
 					r.active[req] = true
+					r.touchLocked(req)
 					changed = true
 				}
 			}
@@ -616,11 +738,17 @@ func (r *Registry) Search(query string) []ToolSummary {
 		groupMatch := strings.Contains(strings.ToLower(t.Group), q)
 		descMatch := strings.Contains(strings.ToLower(t.Schema.Description), q)
 		if q == "" || nameMatch || groupMatch || descMatch {
+			active := !r.dynamicMode || r.active[t.Schema.Name]
+			params := ""
+			if t.Extended && !active {
+				params = compactParamHints(t.Schema.InputSchema)
+			}
 			out = append(out, ToolSummary{
 				Name:        t.Schema.Name,
 				Group:       t.Group,
 				Description: t.Schema.Description,
-				Active:      !r.dynamicMode || r.active[t.Schema.Name],
+				Params:      params,
+				Active:      active,
 				ReadOnly:    t.ReadOnly,
 				Extended:    t.Extended,
 			})
@@ -628,6 +756,62 @@ func (r *Registry) Search(query string) []ToolSummary {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// compactParamHints summarizes a tool's JSON Schema parameters into a compact,
+// deterministic signature (e.g. "query* (string), depth (integer)") so a model
+// browsing inactive Extended tools can pick and activate the exact tool in one
+// discovery step without loading full schemas.
+func compactParamHints(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var spec struct {
+		Properties map[string]struct {
+			Type string   `json:"type"`
+			Enum []string `json:"enum"`
+		} `json:"properties"`
+		Required []string `json:"required"`
+	}
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return ""
+	}
+	if len(spec.Properties) == 0 {
+		return "{}"
+	}
+	reqSet := make(map[string]bool, len(spec.Required))
+	for _, k := range spec.Required {
+		reqSet[k] = true
+	}
+	var reqNames, optNames []string
+	for k := range spec.Properties {
+		if reqSet[k] {
+			reqNames = append(reqNames, k)
+		} else {
+			optNames = append(optNames, k)
+		}
+	}
+	sort.Strings(reqNames)
+	sort.Strings(optNames)
+	ordered := append(reqNames, optNames...)
+	parts := make([]string, 0, len(ordered))
+	for _, name := range ordered {
+		prop := spec.Properties[name]
+		label := name
+		if reqSet[name] {
+			label += "*"
+		}
+		typ := prop.Type
+		if len(prop.Enum) > 0 && len(prop.Enum) <= 4 {
+			typ = strings.Join(prop.Enum, "|")
+		}
+		if typ != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s)", label, typ))
+		} else {
+			parts = append(parts, label)
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 // ListSummaries returns summaries of all registered tools.
@@ -715,17 +899,21 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := &Registry{
-		tools:       make(map[string]Tool, len(r.tools)),
-		active:      make(map[string]bool, len(r.active)),
-		dynamicMode: r.dynamicMode,
-		bus:         r.bus,
-		scrub:       r.scrub,
+		tools:          make(map[string]Tool, len(r.tools)),
+		active:         make(map[string]bool, len(r.active)),
+		lastUsed:       make(map[string]int, len(r.lastUsed)),
+		dynamicMode:    r.dynamicMode,
+		turn:           r.turn,
+		idleEvictTurns: r.idleEvictTurns,
+		bus:            r.bus,
+		scrub:          r.scrub,
 	}
 	for name, t := range r.tools {
 		if keep(t) {
 			out.tools[name] = t
 			if r.active[name] {
 				out.active[name] = true
+				out.lastUsed[name] = r.lastUsed[name]
 			}
 		}
 	}
@@ -739,10 +927,12 @@ func (r *Registry) CloneEmpty() *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return &Registry{
-		tools:  make(map[string]Tool, len(r.tools)),
-		active: make(map[string]bool, len(r.active)),
-		bus:    r.bus,
-		scrub:  r.scrub,
+		tools:          make(map[string]Tool, len(r.tools)),
+		active:         make(map[string]bool, len(r.active)),
+		lastUsed:       make(map[string]int, len(r.lastUsed)),
+		idleEvictTurns: r.idleEvictTurns,
+		bus:            r.bus,
+		scrub:          r.scrub,
 	}
 }
 
@@ -1007,6 +1197,7 @@ func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 	r.mu.RLock()
 	tool, ok := r.tools[call.Name]
 	isActive := !r.dynamicMode || r.active[call.Name]
+	needsTouch := ok && isActive && r.dynamicMode
 	r.mu.RUnlock()
 	if !ok {
 		// An unknown tool is an error result rather than a panic or an empty
@@ -1016,6 +1207,11 @@ func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 	}
 	if !isActive {
 		return Errorf("%s", inactiveMessage(tool))
+	}
+	if needsTouch {
+		r.mu.Lock()
+		r.touchLocked(call.Name)
+		r.mu.Unlock()
 	}
 	return tool.Handler(withDispatcher(ctx, r), call)
 }

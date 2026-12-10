@@ -445,10 +445,11 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 	// had not been given it.
 	navGuidance := func(prompt.RouterConfig) string {
 		return "Dev map navigation:\n" +
-			"  - devcouncil_code answers from the code graph: explore (definitions with callers\n" +
-			"    and callees), impact (what depends on it), trace (how A reaches B) and affected\n" +
-			"    (which tests reach it). Ask it before grep for \"who calls this\", \"what\n" +
-			"    breaks\" and \"which tests cover this\".\n" +
+			"  - devcouncil_code_explore (definitions, source, callers, callees, blast) and\n" +
+			"    devcouncil_code_impact (inbound callers) are core graph tools. Specialized\n" +
+			"    devcouncil_code_* operations (trace, affected, ask_evidence, blast, suspects,\n" +
+			"    skeleton, literals, doc_drift, routes, api_impact, cypher, preview, dead) can\n" +
+			"    be discovered via devcouncil_search_tools and activated individually.\n" +
 			"  - The graph is built from an index that can be stale. When it disagrees with\n" +
 			"    the file you just read, the file wins."
 	}
@@ -711,11 +712,14 @@ func toolContractSection(dynamic, codeMap bool) string {
 // present, which is how "which task next?" gets answered by list_dir.
 func toolDiscoverySection() string {
 	return "Loading more tools:\n" +
-		"  - The listed tools are a working set. Task lifecycle, code-graph navigation,\n" +
-		"    sub-agents, artifacts and MCP tools exist but are not loaded yet.\n" +
-		"  - devcouncil_search_tools finds them by keyword or group and costs no context.\n" +
-		"  - devcouncil_activate_tools loads them by name or by group — task, nav, subagent,\n" +
-		"    artifact, mcp — and they are callable from the next step onward.\n" +
+		"  - The listed tools are a working set. Task lifecycle, specialized code-graph\n" +
+		"    operations, sub-agents, work board, CLI inspection, artifacts and MCP tools\n" +
+		"    exist but are not loaded yet.\n" +
+		"  - devcouncil_search_tools finds them by keyword or group with compact parameter\n" +
+		"    hints and costs no schema context.\n" +
+		"  - devcouncil_activate_tools loads one or more named tools (or a group — task,\n" +
+		"    nav, subagent, work, inspect, artifact, mcp) and they are callable from the\n" +
+		"    next step onward.\n" +
 		"  - When no listed tool does what the step needs, search and activate. Do not\n" +
 		"    substitute the closest listed tool, and do not report the work impossible."
 }

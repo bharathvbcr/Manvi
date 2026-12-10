@@ -34,7 +34,7 @@ func TestSpawnedChildLeaseOwnerIsAgentPrefixedAndBounded(t *testing.T) {
 		probe := &ownerProbeRunner{task: "TASK-001"}
 		f, _ := fixtureWithRoles(t, probe, agents.Definition{Name: "writer", Role: "Writer", EnableWriteTools: true})
 		probe.fixture = f
-		res := f.call("devcouncil_spawn_subagents", map[string]any{
+		res := f.call("devcouncil_subagent_dispatch", map[string]any{
 			"tasks": []map[string]any{{"label": label, "prompt": "work", "type": "writer", "task_id": "TASK-001"}},
 		})
 		if res.IsError {

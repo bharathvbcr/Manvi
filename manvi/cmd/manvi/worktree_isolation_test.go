@@ -194,11 +194,11 @@ func TestParallelWorktreeSubagentsMutateSameFileWithoutTouchingParentCheckout(t 
 
 	res := pipeline.Run(context.Background(), tools.Call{
 		ID:        "fanout-1",
-		Name:      "devcouncil_spawn_subagents",
+		Name:      "devcouncil_subagent_dispatch",
 		Arguments: args,
 	})
 	if res.IsError {
-		t.Fatalf("devcouncil_spawn_subagents failed: %s", res.Text)
+		t.Fatalf("devcouncil_subagent_dispatch failed: %s", res.Text)
 	}
 	if len(res.Wrote) != 0 {
 		t.Fatalf("parent res.Wrote = %v, want empty because all mutations stayed in isolated child worktrees", res.Wrote)

@@ -23,9 +23,9 @@ func TestInvokeSubagentCarriesTheRoleToolSurface(t *testing.T) {
 		AllowedTools:     []string{"devcouncil_read_file", "devcouncil_grep"},
 	})
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "critic", "role": "c-1", "prompt": "review it"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "critic", "label": "c-1", "prompt": "review it"},
 		},
 	})
 	if res.IsError {
@@ -55,17 +55,17 @@ func TestUndeclaredSurfaceForUntypedAndUnknownDispatch(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 
-	if res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "no_such_role", "role": "r", "prompt": "work"},
+	if res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "no_such_role", "label": "r", "prompt": "work"},
 		},
 	}); res.IsError {
-		t.Fatalf("invoke_subagent failed: %s", res.Text)
+		t.Fatalf("subagent_dispatch failed: %s", res.Text)
 	}
-	if res := f.call("devcouncil_spawn_subagents", map[string]any{
+	if res := f.call("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{{"label": "untyped", "prompt": "work"}},
 	}); res.IsError {
-		t.Fatalf("spawn_subagents failed: %s", res.Text)
+		t.Fatalf("subagent_dispatch failed: %s", res.Text)
 	}
 
 	if len(runner.seen) != 2 {
@@ -90,10 +90,10 @@ func TestSpawnSubagentsCarriesTheRoleToolSurface(t *testing.T) {
 		AllowedTools:     []string{"devcouncil_read_file"},
 	})
 
-	if res := f.call("devcouncil_spawn_subagents", map[string]any{
+	if res := f.call("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{{"label": "typed", "prompt": "do it", "type": "worker"}},
 	}); res.IsError {
-		t.Fatalf("spawn_subagents failed: %s", res.Text)
+		t.Fatalf("subagent_dispatch failed: %s", res.Text)
 	}
 	if len(runner.seen) != 1 {
 		t.Fatalf("the runner was asked for %d children, want 1", len(runner.seen))
@@ -114,7 +114,7 @@ func TestSpawnSubagentsCarriesTheRoleToolSurface(t *testing.T) {
 // the caller believes the child's writes are contained.
 func TestNoSchemaAdvertisesWorkspaceIsolation(t *testing.T) {
 	f := newFixture(t)
-	for _, name := range []string{"devcouncil_define_subagent", "devcouncil_invoke_subagent"} {
+	for _, name := range []string{"devcouncil_define_subagent", "devcouncil_subagent_dispatch"} {
 		raw := schemaFor(t, f, name)
 		if strings.Contains(raw, "workspace") {
 			t.Errorf("%s still advertises a workspace mode: %s", name, raw)
@@ -170,9 +170,9 @@ func TestDefineSubagentRefusesSubagentToolPermission(t *testing.T) {
 func TestInvokeSubagentRefusesAnUnsupportedWorkspace(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "self", "role": "r", "prompt": "work", "workspace": "scratch"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "self", "label": "r", "prompt": "work", "workspace": "scratch"},
 		},
 	})
 	if !res.IsError {

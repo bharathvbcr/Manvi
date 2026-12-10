@@ -2,38 +2,57 @@ package devcouncil
 
 import (
 	"encoding/json"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 )
 
-func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
-	r := &Registry{session: &Session{}}
-	tl := r.codeTool()
-	var schema struct {
-		Properties struct {
-			Kind struct {
-				Enum []string `json:"enum"`
-			} `json:"kind"`
-		} `json:"properties"`
-	}
-	if err := json.Unmarshal(tl.Schema.InputSchema, &schema); err != nil {
-		t.Fatalf("unmarshal code tool schema: %v", err)
-	}
-	want := []string{
-		"explore", "impact", "trace", "affected", "ask_evidence",
-		"blast", "suspects", "skeleton", "literals", "doc_drift",
-		"routes", "api_impact", "cypher", "preview",
-	}
-	for _, k := range want {
-		if !slices.Contains(schema.Properties.Kind.Enum, k) {
-			t.Errorf("devcouncil_code schema missing kind %q (got %v)", k, schema.Properties.Kind.Enum)
+func TestCodeGraphToolsExpose14SinglePurposeOps(t *testing.T) {
+	r := &Registry{deps: Deps{Map: &devmap.Client{}}, session: &Session{}}
+	ops := r.codeGraphTools()
+	byName := map[string]int{}
+	coreNavBytes := 0
+	for _, tl := range ops {
+		byName[tl.Schema.Name] = len(tl.Schema.Name) + len(tl.Schema.Description) + len(tl.Schema.InputSchema)
+		var schema struct {
+			Properties map[string]any `json:"properties"`
+		}
+		if err := json.Unmarshal(tl.Schema.InputSchema, &schema); err != nil {
+			t.Fatalf("unmarshal %s schema: %v", tl.Schema.Name, err)
+		}
+		if _, hasKind := schema.Properties["kind"]; hasKind {
+			t.Errorf("%s exposes a multiplexer 'kind' property", tl.Schema.Name)
+		}
+		isCoreOp := tl.Schema.Name == "devcouncil_code_explore" || tl.Schema.Name == "devcouncil_code_impact"
+		if isCoreOp && tl.Extended {
+			t.Errorf("%s must be core when Map != nil", tl.Schema.Name)
+		}
+		if !isCoreOp && !tl.Extended {
+			t.Errorf("%s must be Extended in GroupNav", tl.Schema.Name)
+		}
+		if isCoreOp {
+			coreNavBytes += byName[tl.Schema.Name]
 		}
 	}
-	if len(schema.Properties.Kind.Enum) != len(want) {
-		t.Errorf("devcouncil_code enum has %d kinds, want %d: %v", len(schema.Properties.Kind.Enum), len(want), schema.Properties.Kind.Enum)
+	want := []string{
+		"devcouncil_code_explore", "devcouncil_code_impact", "devcouncil_code_trace",
+		"devcouncil_code_affected", "devcouncil_code_ask_evidence", "devcouncil_code_blast",
+		"devcouncil_code_suspects", "devcouncil_code_skeleton", "devcouncil_code_literals",
+		"devcouncil_code_doc_drift", "devcouncil_code_routes", "devcouncil_code_api_impact",
+		"devcouncil_code_cypher", "devcouncil_code_preview",
+	}
+	if len(ops) != len(want) {
+		t.Fatalf("codeGraphTools returned %d tools, want %d", len(ops), len(want))
+	}
+	for _, name := range want {
+		if _, ok := byName[name]; !ok {
+			t.Errorf("missing single-purpose code graph tool %q", name)
+		}
+	}
+	// Baseline monolithic devcouncil_code schema was 2,379 bytes; core explore+impact must be >60% smaller (<951 bytes).
+	if coreNavBytes >= 951 {
+		t.Errorf("core navigation schema size = %d bytes, want < 951 bytes (>60%% reduction from 2379)", coreNavBytes)
 	}
 
 	// ask_evidence validates cleanly through codeQueryFor.

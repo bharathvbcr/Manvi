@@ -228,7 +228,7 @@ func writeWarmHelperScript(t *testing.T, root string) (string, func() []string) 
 	}
 }
 
-func TestGraphContext25FilesUsesSingleWarmMCPProcess(t *testing.T) {
+func TestCodeDeadUsesSingleWarmMCPProcess(t *testing.T) {
 	rawDir := t.TempDir()
 	root, err := filepath.EvalSymlinks(rawDir)
 	if err != nil {
@@ -240,32 +240,10 @@ func TestGraphContext25FilesUsesSingleWarmMCPProcess(t *testing.T) {
 	t.Cleanup(func() { _ = mc.Close() })
 
 	reg := &Registry{deps: Deps{Root: root, Map: mc}, session: &Session{}}
-	in := files(25)
-	res := reg.graphContext(context.Background(), callOf(t, map[string][]string{"files": in}))
-	if res.IsError {
-		t.Fatalf("warm graph_context failed: %s", res.Text)
-	}
-	var answer contextAnswer
-	if err := json.Unmarshal([]byte(res.Text), &answer); err != nil {
-		t.Fatal(err)
-	}
-	if len(answer.Files) != len(in) {
-		t.Fatalf("got %d files, want %d", len(answer.Files), len(in))
-	}
-	for i, f := range answer.Files {
-		if f.Path != in[i] {
-			t.Fatalf("slot %d = %s, want %s", i, f.Path, in[i])
+	for i := 0; i < 5; i++ {
+		if dRes := reg.codeDead(context.Background(), callOf(t, map[string]bool{})); dRes.IsError {
+			t.Fatalf("warm code_dead #%d failed: %s", i, dRes.Text)
 		}
-		if len(f.DependsOn) != 1 || f.DependsOn[0] != "dep-of-"+in[i] {
-			t.Fatalf("slot %d deps = %+v", i, f)
-		}
-	}
-
-	if qRes := reg.graphQuery(context.Background(), callOf(t, map[string]string{"query": "A"})); qRes.IsError {
-		t.Fatalf("warm graph_query failed: %s", qRes.Text)
-	}
-	if dRes := reg.codeDead(context.Background(), callOf(t, map[string]bool{})); dRes.IsError {
-		t.Fatalf("warm code_dead failed: %s", dRes.Text)
 	}
 
 	entries := readLog()
@@ -569,7 +547,7 @@ func TestSubagentWorkspaceSchemaAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, toolName := range []string{"devcouncil_invoke_subagent", "devcouncil_spawn_subagents"} {
+	for _, toolName := range []string{"devcouncil_subagent_dispatch"} {
 		raw := schemaFor(t, f, toolName)
 		if !strings.Contains(raw, `"workspace"`) || !strings.Contains(raw, `"worktree"`) {
 			t.Fatalf("%s did not advertise workspace enum when coordinator is attached: %s", toolName, raw)
@@ -578,23 +556,14 @@ func TestSubagentWorkspaceSchemaAndValidation(t *testing.T) {
 
 	// Unsupported modes fail closed before any child executes, even in mixed batches.
 	for _, badMode := range []string{"scratch", "branch", "container"} {
-		res := f.call("devcouncil_invoke_subagent", map[string]any{
-			"subagents": []map[string]any{
-				{"type_name": "worker", "role": "ok", "prompt": "work", "workspace": "inherit"},
-				{"type_name": "worker", "role": "bad", "prompt": "work", "workspace": badMode},
+		res := f.call("devcouncil_subagent_dispatch", map[string]any{
+			"tasks": []map[string]any{
+				{"type": "worker", "label": "ok", "prompt": "work", "workspace": "inherit"},
+				{"type": "worker", "label": "bad", "prompt": "work", "workspace": badMode},
 			},
 		})
 		if !res.IsError || !strings.Contains(res.Text, badMode) {
-			t.Fatalf("invoke_subagent accepted unsupported mode %q: %s", badMode, res.Text)
-		}
-		sRes := f.call("devcouncil_spawn_subagents", map[string]any{
-			"tasks": []map[string]any{
-				{"label": "ok", "prompt": "work", "workspace": "inherit"},
-				{"label": "bad", "prompt": "work", "workspace": badMode},
-			},
-		})
-		if !sRes.IsError || !strings.Contains(sRes.Text, badMode) {
-			t.Fatalf("spawn_subagents accepted unsupported mode %q: %s", badMode, sRes.Text)
+			t.Fatalf("subagent_dispatch accepted unsupported mode %q: %s", badMode, res.Text)
 		}
 	}
 	if len(runner.seen) != 0 {

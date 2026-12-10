@@ -112,9 +112,9 @@ func TestZfixKillTerminatesTheChildAndTheFanOutDoesNotReportCompletion(t *testin
 
 	dispatched := make(chan tools.Result, 1)
 	go func() {
-		dispatched <- f.call("devcouncil_invoke_subagent", map[string]any{
-			"subagents": []map[string]any{
-				{"type_name": "self", "role": "long-runner", "prompt": "keep working"},
+		dispatched <- f.call("devcouncil_subagent_dispatch", map[string]any{
+			"tasks": []map[string]any{
+				{"type": "self", "label": "long-runner", "prompt": "keep working"},
 			},
 		})
 	}()
@@ -210,9 +210,9 @@ func TestZfixKillAllWithNothingRegisteredIsAnError(t *testing.T) {
 func TestZfixKillingAFinishedChildIsAnError(t *testing.T) {
 	f, _ := fixtureWithRoles(t, &recordingRunner{})
 
-	if res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "self", "role": "worker", "prompt": "do the work"},
+	if res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "self", "label": "worker", "prompt": "do the work"},
 		},
 	}); res.IsError {
 		t.Fatalf("dispatch failed: %s", res.Text)
@@ -243,9 +243,9 @@ func TestZfixKillingAFinishedChildIsAnError(t *testing.T) {
 func TestZfixSendMessageDoesNotClaimDelivery(t *testing.T) {
 	f, _ := fixtureWithRoles(t, &recordingRunner{})
 
-	if res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "self", "role": "worker", "prompt": "do the work"},
+	if res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "self", "label": "worker", "prompt": "do the work"},
 		},
 	}); res.IsError {
 		t.Fatalf("dispatch failed: %s", res.Text)
@@ -295,9 +295,9 @@ func TestSendMessageDeliversToActiveChildWithInboxConsumer(t *testing.T) {
 
 	done := make(chan tools.Result, 1)
 	go func() {
-		done <- f.call("devcouncil_invoke_subagent", map[string]any{
-			"subagents": []map[string]any{
-				{"type_name": "self", "role": "worker", "prompt": "wait for steering"},
+		done <- f.call("devcouncil_subagent_dispatch", map[string]any{
+			"tasks": []map[string]any{
+				{"type": "self", "label": "worker", "prompt": "wait for steering"},
 			},
 		})
 	}()
@@ -336,9 +336,9 @@ func TestSendMessageDeliversToActiveChildWithInboxConsumer(t *testing.T) {
 func TestZfixInvokeReportsAChildThatProducedNothingAsFailed(t *testing.T) {
 	f, _ := fixtureWithRoles(t, &recordingRunner{emptyOut: true})
 
-	payload := f.payload("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "self", "role": "worker", "prompt": "do the work"},
+	payload := f.payload("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "self", "label": "worker", "prompt": "do the work"},
 		},
 	})
 	report, _ := payload["report"].(map[string]any)
@@ -365,10 +365,10 @@ func TestZfixAnUnknownRoleDoesNotProduceAWritingChild(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 
-	payload := f.payload("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
+	payload := f.payload("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
 			// "critic" with one letter missing.
-			{"type_name": "critc", "role": "reviewer", "prompt": "review it"},
+			{"type": "critc", "label": "reviewer", "prompt": "review it"},
 		},
 	})
 
@@ -443,11 +443,11 @@ func TestZfixListingDuringAnInFlightFanOutIsRaceFree(t *testing.T) {
 
 	dispatched := make(chan tools.Result, 1)
 	go func() {
-		dispatched <- f.call("devcouncil_invoke_subagent", map[string]any{
-			"subagents": []map[string]any{
-				{"type_name": "self", "role": "w1", "prompt": "work"},
-				{"type_name": "self", "role": "w2", "prompt": "work"},
-				{"type_name": "self", "role": "w3", "prompt": "work"},
+		dispatched <- f.call("devcouncil_subagent_dispatch", map[string]any{
+			"tasks": []map[string]any{
+				{"type": "self", "label": "w1", "prompt": "work"},
+				{"type": "self", "label": "w2", "prompt": "work"},
+				{"type": "self", "label": "w3", "prompt": "work"},
 			},
 		})
 	}()
@@ -494,9 +494,9 @@ func TestZfixTheControlPlaneOutlivesTheCallThatWroteToIt(t *testing.T) {
 		t.Fatalf("defining a role failed: %s", res.Text)
 	}
 
-	payload := f.payload("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "surveyor", "role": "s-1", "prompt": "map it"},
+	payload := f.payload("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "surveyor", "label": "s-1", "prompt": "map it"},
 		},
 	})
 	if _, unknown := payload["unknown_types"]; unknown {

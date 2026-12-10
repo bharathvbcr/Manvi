@@ -46,9 +46,9 @@ func firstRequest(t *testing.T, set map[string]string) llm.Request {
 func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
 	full := firstRequest(t, nil)
 	fullNames := offeredNames(full)
-	if !fullNames[tools.BatchToolName] || !fullNames["devcouncil_spawn_subagents"] {
-		t.Fatalf("the default surface lost a tool it offered before: batch=%v spawn=%v",
-			fullNames[tools.BatchToolName], fullNames["devcouncil_spawn_subagents"])
+	if !fullNames[tools.BatchToolName] || !fullNames["devcouncil_subagent_dispatch"] {
+		t.Fatalf("the default surface lost a tool it offered before: batch=%v dispatch=%v",
+			fullNames[tools.BatchToolName], fullNames["devcouncil_subagent_dispatch"])
 	}
 
 	t.Run("core only", func(t *testing.T) {
@@ -56,7 +56,7 @@ func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
 		if len(req.Tools) >= len(full.Tools) {
 			t.Fatalf("core_tools_only offered %d tools, the full set is %d", len(req.Tools), len(full.Tools))
 		}
-		if offeredNames(req)["devcouncil_spawn_subagents"] {
+		if offeredNames(req)["devcouncil_subagent_dispatch"] {
 			t.Error("core_tools_only still offered a sub-agent tool")
 		}
 		if !offeredNames(req)[tools.BatchToolName] {

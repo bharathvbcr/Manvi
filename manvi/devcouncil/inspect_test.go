@@ -14,14 +14,16 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-const codeToolName = "devcouncil_code"
-
 // batchableTools is what a devcouncil_batch call may carry, written out so the
 // registry's Batchable flags are checked against a decision rather than
 // against themselves.
 var batchableTools = map[string]struct{}{
 	"devcouncil_read_file": {}, "devcouncil_grep": {}, "devcouncil_find_files": {}, "devcouncil_list_dir": {},
-	codeToolName: {}, "devcouncil_graph_query": {}, "devcouncil_graph_context": {}, "devcouncil_code_dead": {},
+	"devcouncil_code_explore": {}, "devcouncil_code_impact": {}, "devcouncil_code_trace": {},
+	"devcouncil_code_affected": {}, "devcouncil_code_ask_evidence": {}, "devcouncil_code_blast": {},
+	"devcouncil_code_suspects": {}, "devcouncil_code_skeleton": {}, "devcouncil_code_literals": {},
+	"devcouncil_code_doc_drift": {}, "devcouncil_code_routes": {}, "devcouncil_code_api_impact": {},
+	"devcouncil_code_cypher": {}, "devcouncil_code_preview": {}, "devcouncil_code_dead": {},
 	"devcouncil_git_status": {}, "devcouncil_git_log": {}, "devcouncil_git_show": {},
 	"devcouncil_git_branches": {}, "devcouncil_get_diff": {},
 }
@@ -199,16 +201,24 @@ func TestCodeQueryArguments(t *testing.T) {
 	}
 }
 
-// devcouncil_code is core exactly when a navigator is attached: forced when it
-// can answer, absent from narrowed profiles when it cannot.
+// devcouncil_code_explore and devcouncil_code_impact are core exactly when a
+// navigator is attached; all other graph operations remain Extended.
 func TestCodeToolIsCoreOnlyWithANavigator(t *testing.T) {
 	without := &Registry{}
-	if !without.codeTool().Extended {
-		t.Error("with no navigator the graph tool must stay Extended")
+	for _, tl := range without.codeGraphTools() {
+		if !tl.Extended {
+			t.Errorf("with no navigator %s must stay Extended", tl.Schema.Name)
+		}
 	}
 	with := &Registry{deps: Deps{Map: &devmap.Client{}}}
-	if with.codeTool().Extended {
-		t.Error("with a navigator the graph tool must be core")
+	for _, tl := range with.codeGraphTools() {
+		wantCore := tl.Schema.Name == "devcouncil_code_explore" || tl.Schema.Name == "devcouncil_code_impact"
+		if wantCore && tl.Extended {
+			t.Errorf("with a navigator %s must be core", tl.Schema.Name)
+		}
+		if !wantCore && !tl.Extended {
+			t.Errorf("specialized tool %s must remain Extended even with a navigator", tl.Schema.Name)
+		}
 	}
 }
 
@@ -235,7 +245,7 @@ func TestBatchableToolsAreRegisteredLookups(t *testing.T) {
 			t.Errorf("%s is marked Batchable but is not on the decided list", name)
 		}
 	}
-	for _, never := range []string{tools.BatchToolName, tools.ActivateToolName, "devcouncil_spawn_subagents",
+	for _, never := range []string{tools.BatchToolName, tools.ActivateToolName, "devcouncil_subagent_dispatch",
 		"devcouncil_write_file", "devcouncil_exec_command", "devcouncil_fetch_url"} {
 		if byName[never].Batchable {
 			t.Errorf("%s must not run inside a batch", never)
@@ -352,19 +362,30 @@ func TestEveryBatchableToolToleratesConcurrentCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := map[string]map[string]any{
-		"devcouncil_read_file":     {"path": "a.go"},
-		"devcouncil_grep":          {"pattern": "Needle"},
-		"devcouncil_find_files":    {"pattern": "*.go"},
-		"devcouncil_list_dir":      {"path": "."},
-		codeToolName:               {"kind": "explore", "query": "Needle"},
-		"devcouncil_graph_query":   {"query": "Needle"},
-		"devcouncil_graph_context": {"files": []string{"a.go"}},
-		"devcouncil_code_dead":     {},
-		"devcouncil_git_status":    {},
-		"devcouncil_git_log":       {},
-		"devcouncil_git_show":      {},
-		"devcouncil_git_branches":  {},
-		"devcouncil_get_diff":      {},
+		"devcouncil_read_file":         {"path": "a.go"},
+		"devcouncil_grep":              {"pattern": "Needle"},
+		"devcouncil_find_files":        {"pattern": "*.go"},
+		"devcouncil_list_dir":          {"path": "."},
+		"devcouncil_code_explore":      {"query": "Needle"},
+		"devcouncil_code_impact":       {"query": "Needle"},
+		"devcouncil_code_trace":        {"query": "A", "to": "B"},
+		"devcouncil_code_affected":     {"targets": []string{"a.go"}},
+		"devcouncil_code_ask_evidence": {"query": "Needle"},
+		"devcouncil_code_blast":        {"since": "HEAD~1"},
+		"devcouncil_code_suspects":     {"query": "err", "since": "HEAD~1"},
+		"devcouncil_code_skeleton":     {"file": "a.go"},
+		"devcouncil_code_literals":     {"query": "Needle"},
+		"devcouncil_code_doc_drift":    {},
+		"devcouncil_code_routes":       {},
+		"devcouncil_code_api_impact":   {"route": "/v1"},
+		"devcouncil_code_cypher":       {"query": "MATCH (n) RETURN n"},
+		"devcouncil_code_preview":      {"file": "a.go", "content": "package a\n"},
+		"devcouncil_code_dead":         {},
+		"devcouncil_git_status":        {},
+		"devcouncil_git_log":           {},
+		"devcouncil_git_show":          {},
+		"devcouncil_git_branches":      {},
+		"devcouncil_get_diff":          {},
 	}
 	if len(args) != len(batchableTools) {
 		t.Fatalf("this test covers %d tools and the allowlist names %d", len(args), len(batchableTools))

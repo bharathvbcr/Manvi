@@ -1,6 +1,6 @@
 # DevCouncil Native Tool Suite Reference
 
-MANVI implements the DevCouncil development tool suite natively in Go and Rust — **54 core tools**, as reported by `manvi tools` in a repository with no skills: 44 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (55 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
+MANVI implements the DevCouncil development tool suite natively in Go and Rust — **62 core tools**, as reported by `manvi tools` in a repository with no skills: 52 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (63 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), and the dynamically activated surface (search/activation, per-operation code graph tools, MCP, artifacts, questions, sub-agent management, board). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
 
 ---
 
@@ -10,25 +10,25 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust �
 |---|---|---|
 | **Task Lifecycle** | 5 | Discover tasks, manage exclusive SQLite leases, and track progress. |
 | **Guarded Mutation & Workspace** | 12 | Read/write files, apply exact-match patches, run audited commands, query directories, batch independent lookups into one step, and chain dependent ones with a script. |
-| **Multi-Agent Coordination** | 1 | Dispatch and coordinate concurrent sub-agent execution pools. |
+| **Multi-Agent Coordination** | 1 | Dispatch and coordinate concurrent sub-agent execution pools with role resolution, leases, and placement control. |
 | **Override Seam** | 1 | Request audited Human or Agent overrides for soft policy denials. |
-| **Verification & Evidence** | 4 | Inspect git diffs, run verification rigor gates, and obtain typed repair actions. |
-| **Code Graph & Navigation** | 4 | Explore definitions, impact, traces and affected tests; query AST symbol definitions, detect dead code, and analyze blast radii. |
+| **Verification & Evidence** | 2 | Inspect git diffs, run verification rigor gates, and project gaps or typed repair actions via `fields`. |
+| **Code Graph & Navigation** | 15 | Single-purpose `devcouncil_code_*` operations: core `explore` and `impact` plus 13 lazily activated Extended operations (`trace`, `affected`, `ask_evidence`, `blast`, `suspects`, `skeleton`, `literals`, `doc_drift`, `routes`, `api_impact`, `cypher`, `preview`, `dead`). |
 | **Git Integration** | 6 | Structured version-control reads (status, log, branches, show) plus gate-arbitrated staging and committing. |
-| **External CLI Bridge** | 1 | Optional pin (`MANVI_DEVCOUNCIL_BINARY`) for a status/gaps/check inspect binary. The Python `dev` CLI is deleted; Go `devcouncil` does not implement those sections. Prefer native tools. |
-| **Tool Discovery & Activation** | 2 | Search the registry by capability and pull tools or whole groups into the model's active context. |
-| **Sub-Agent Management** | 5 | Define, invoke, message, and terminate specialized sub-agents by conversation ID, and run a structured debate between models. |
+| **External CLI Bridge** | 1 | Optional Go `devcouncil` CLI or pinned `MANVI_DEVCOUNCIL_BINARY` inspect bridge (`GroupInspect`). Prefer native tools. |
+| **Tool Discovery & Activation** | 2 | Search the registry by capability (with compact parameter hints for inactive tools) and activate individual tools or groups on demand. |
+| **Sub-Agent Management** | 4 | Define, message, and terminate specialized sub-agents by conversation ID, and run a structured debate between models. |
 | **Artifacts** | 3 | Create, list, and revise persistent structured artifacts under `.devcouncil/artifacts/`. |
 | **Interactive Questions** | 1 | Ask the operator to resolve underspecified requirements or pick between options. |
 | **MCP 2.0 & Open Plugins** | 4 | List and call tools, and list and read resources, on external MCP servers over stateless JSON-RPC. |
-| **Board (`work_*`)** | 6 | Read this repository's task board, propose backlog tasks, and update the one task the session holds. Offered by `manvi run` and the TUI only; see [section 14](#14-board-work_-tools). |
+| **Board (`work_*`)** | 6 | Read this repository's task board, propose backlog tasks, and update the one task the session holds (`GroupWork`). Offered by `manvi run` and the TUI only; see [section 14](#14-board-work_-tools). |
 
 One further tool, `devcouncil_fetch_url`, is **conditional and not counted above**:
 it is registered only when an operator sets `MANVI_FETCH_HOSTS`, so an
 unconfigured harness offers the counted set and a configured one offers exactly
 one more. See [Documentation lookup](#documentation-lookup).
 
-The fourteen rows above sum to the 55 tools `manvi tools` reports when the repository has skills: the 54 core tools, plus `devcouncil_load_skill`.
+The fourteen rows above sum to the 63 tools `manvi tools` reports when the repository has skills: the 62 core tools, plus `devcouncil_load_skill`.
 
 `devcouncil_load_skill` is the one tool counted above that is **registered only
 when the repository has skills**. It is decided once, when a session opens: the
@@ -88,7 +88,7 @@ schema means.
 
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
-| `devcouncil_spawn_subagents` | Write | `subagents` (array of agent configs) | Concurrently dispatches sub-agents in a bounded worker pool. Manages child leases and cleans up held locks on cancellation. Under an Anthropic spend cap the fan-out is admitted before any child starts; a child held back because the cap could not cover it is reported with status `not_started` and reason `budget`, never as a failure with partial writes. |
+| `devcouncil_subagent_dispatch` | Write | `tasks` (array of `{label, prompt, type?, task_id?, read_only?, model?, workspace?}`) | Concurrently dispatches one or more sub-agents in a bounded worker pool, unifying role resolution (`type`), optional task leases (`task_id`), read-only restriction (`read_only`), tier/team placement (`model`), optional worktree isolation (`workspace` when a workspace coordinator is attached), and `InstanceManager` tracking. Under an Anthropic spend cap the fan-out is admitted before any child starts; a child held back because the cap could not cover it is reported with status `not_started` and reason `budget`, never as a failure with partial writes. |
 
 ---
 
@@ -105,20 +105,31 @@ schema means.
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
 | `devcouncil_get_diff` | Read-only | `task_id` (string, optional) | Inspects the current working-tree git unified diff for the active task. |
-| `devcouncil_verify_task` | Read-only | `task_id` (string) | Runs the Rust `dc-verify` engine: checks scope conformance, anti-stub rigor gates, and diff coverage. |
-| `devcouncil_get_gaps` | Read-only | `task_id` (string) | Enumerates outstanding verification gaps blocking task acceptance. |
-| `devcouncil_get_next_actions` | Read-only | `task_id` (string) | Returns machine-routable typed repair actions for identified verification gaps. |
+| `devcouncil_verify_task` | Read-only | `fields` (array of `gaps`\|`next_actions`\|`files`\|`verdict`, optional) | Runs the Rust `dc-verify` engine: checks scope conformance, anti-stub rigor gates, and diff coverage. When `fields` is omitted, returns the full verification report; when `fields` is supplied, returns a compact projection containing `verdict`, `degraded`, and only the requested sections. |
 
 ---
 
 ### 6. Code Graph & Navigation Tools
 
+Every `devcouncil_code_*` operation answers through DevCouncil's `devmap.Client.Advanced` (or `devmap` dead-symbol query for `devcouncil_code_dead`), passes source excerpts through the read gate, hoists identical repeated envelope fields into `shared_envelope`, and leads with `index_notice` when the index is behind the tree. Only `devcouncil_code_explore` and `devcouncil_code_impact` stay core when a navigator is attached; the other 13 operations are Extended in `tools.GroupNav` and activated individually on demand.
+
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
-| `devcouncil_code` | Read-only | `kind` (`explore`\|`impact`\|`trace`\|`affected`), `query`, `to`, `targets`, `depth` (1–8, default 2), `budget` (default 3000 tokens) | Asks the code graph through DevCouncil's `devmap.Client.Advanced`, the same generation-qualified query `manvi serve` uses. Returns devmap's envelope with its completeness fields (`truncated`, `walk_incomplete`, unresolved namesakes) intact; every source excerpt is passed through the read gate, and one that cannot be attributed to a file is withheld. Core whenever a navigator is attached, Extended otherwise. When the index is behind the tree, the payload opens with `index_notice` naming the paths this session wrote that the index has not seen and saying an empty or partial answer is not a negative. A completeness field devmap repeats identically on every sub-envelope (`source_freshness`, and `walk_incomplete` when every envelope carries the same one) is hoisted once into `shared_envelope` and removed from each copy; differing values stay in place. |
-| `devcouncil_graph_query` | Read-only | `symbol` (string), `kind` (string, optional) | Searches AST symbol definitions and references with file paths and line spans. |
-| `devcouncil_code_dead` | Read-only | `path` (string, optional) | Identifies callerless dead code functions and structs with exemption annotations. |
-| `devcouncil_graph_context` | Read-only | `path` (string) | Performs blast-radius analysis: lists incoming callers and outgoing dependencies. |
+| `devcouncil_code_explore` | Read-only | `query` (string, required), `depth` (1–8, default 2), `budget` (default 3000) | Explores a symbol or file in the code graph (definitions, source, callers, callees, blast). Core when a navigator is attached. |
+| `devcouncil_code_impact` | Read-only | `query` (string, required), `depth` (1–8, default 2), `budget` (default 3000) | Finds inbound callers and impact for a symbol or file in the code graph. Core when a navigator is attached. |
+| `devcouncil_code_trace` | Read-only | `query` (string, required), `to` (string, required), `depth` (1–8), `budget` | Traces call paths in the code graph from `query` to destination symbol `to`. Extended (`nav`). |
+| `devcouncil_code_affected` | Read-only | `targets` (array of strings, required), `depth` (1–8), `budget` | Finds tests reachable in the code graph from the given files or symbols. Extended (`nav`). |
+| `devcouncil_code_ask_evidence` | Read-only | `query` (string, required), `budget` | Asks the code graph for ranked files, edges, and tests answering a behavior question. Extended (`nav`). |
+| `devcouncil_code_blast` | Read-only | `since` (string), `at` (string `path:line` or `path:start-end`), `depth` (1–8) | Computes downstream symbols and tests impacted since a base revision or at a file span. Extended (`nav`). |
+| `devcouncil_code_suspects` | Read-only | `query` (string, required), `since` (string, required), `depth` (1–8) | Ranks commits since a base revision that could cause a symptom. Extended (`nav`). |
+| `devcouncil_code_skeleton` | Read-only | `file` (string, required), `budget` | Lists symbol signatures and line spans for a repository file from the code graph. Extended (`nav`). |
+| `devcouncil_code_literals` | Read-only | `query` (string, required), `exact` (bool), `budget` | Finds string constant occurrence sites in the code graph. Extended (`nav`). |
+| `devcouncil_code_doc_drift` | Read-only | `targets` (array of strings), `budget` | Finds stale markdown references to symbols or files in the code graph. Extended (`nav`). |
+| `devcouncil_code_routes` | Read-only | `filter` (string) | Lists HTTP routes and their callers from the code graph. Extended (`nav`). |
+| `devcouncil_code_api_impact` | Read-only | `route` (string, required) | Finds callers and risk for an HTTP route in the code graph. Extended (`nav`). |
+| `devcouncil_code_cypher` | Read-only | `query` (string, required), `limit` (1–500) | Runs a bounded openCypher query against the code graph. Extended (`nav`). |
+| `devcouncil_code_preview` | Read-only | `file` (string, required), `content` (string, required), `min_confidence` (0–1), `budget` | Previews unsaved edit impact for candidate file content against the code graph. Extended (`nav`). |
+| `devcouncil_code_dead` | Read-only | `include_tests` (bool), `limit` (int) | Identifies callerless dead code functions and structs with exemption annotations. Extended (`nav`). |
 
 ---
 
@@ -166,8 +177,7 @@ and inspects what is running. Depth and width come from `agents.max_spawn_depth`
 
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
-| `devcouncil_define_subagent` | Write | `name` (string), `description` (string), `system_prompt` (string), `role` (string, optional), `model` or `tier` (string, optional — a tier, `basic`/`lite`/`heavy`, at or below the role's ceiling: heavy when `enable_write_tools` is true, lite otherwise; a model id or provider is refused), `enable_write_tools` (bool, optional), `enable_mcp_tools` (bool, optional), `allowed_tools` (array of strings, optional) | Registers or updates a runtime role. Refused entirely when `subagents.dynamic.enabled=false`, with the already-registered roles named so dispatch by `type_name` remains possible. A role this harness *ships* can never be redefined at runtime whatever that setting says — otherwise "define a role" and "rewrite the reviewed read-only critic to permit writes" would be the same call, under a name every later dispatch still reads as the reviewed one. `allowed_tools` only ever narrows; it cannot widen what the two booleans permit. |
-| `devcouncil_invoke_subagent` | Write | `subagents` (array of objects: `type_name`, `role`, `prompt` required; `model` optional — a tier, or the name of a member of the operator's team (`llm.tier.roster`), at or below the role's tier; never a model id) | Dispatches the named roles concurrently and returns a conversation ID and outcome per child. A team member is admitted by its own tier, so naming one never buys more than naming that tier could; the child runs on the member's provider and model. A `model` that is neither, or is above the role's tier, refuses the whole dispatch before any child runs, naming the tiers and members allowed. `agents.max_spawn_depth=0` means this harness delegates nothing at all: nothing is dispatched, and the refusal says so explicitly rather than returning an empty result that reads as zero findings. A `workspace` key is still decoded purely so it can be refused — a silently dropped isolation request is the defect its removal was for. A child that returns without a summary is a failure, never a completion. Under an Anthropic spend cap the fan-out is admitted before any child starts; a child held back because the cap could not cover it is reported with status `not_started` and reason `budget`, never as a failure with partial writes. |
+| `devcouncil_define_subagent` | Write | `name` (string), `description` (string), `system_prompt` (string), `role` (string, optional), `model` or `tier` (string, optional — a tier, `basic`/`lite`/`heavy`, at or below the role's ceiling: heavy when `enable_write_tools` is true, lite otherwise; a model id or provider is refused), `enable_write_tools` (bool, optional), `enable_mcp_tools` (bool, optional), `allowed_tools` (array of strings, optional) | Registers or updates a runtime role. Refused entirely when `subagents.dynamic.enabled=false`, with the already-registered roles named so dispatch by `type` remains possible. A role this harness *ships* can never be redefined at runtime whatever that setting says — otherwise "define a role" and "rewrite the reviewed read-only critic to permit writes" would be the same call, under a name every later dispatch still reads as the reviewed one. `allowed_tools` only ever narrows; it cannot widen what the two booleans permit. |
 | `devcouncil_debate` | Write | `question` (string, required), `participants` (two to four names, each a tier or a team member; required), `rounds` (1–3, default 2), `judge` (tier or member, default `advisor`), `context` (string) | Runs a structured debate on read-only children. Round one is blind; each later round shows every participant the others' latest answers, labelled by letter, never by model. A judge who is also not told which model wrote which answer decides and must end with `DECISION:`, `CONFIDENCE:` (low, medium or high) and `DISSENT:` lines; a judge that writes no `DECISION:` line comes back `decided: false`, which is not agreement. Every participant and the judge are placed as a dispatching model places any child: by tier or team member, at or below the advisor, never by id. Participants that all run one model are refused (a debate between copies of one model is one model agreeing with itself). A participant that fails drops out; a debate left with fewer than two answers stops without a judge. Each round is admitted against the spend cap before it starts, and the fan-out width is narrowed for a participant on a local model. In the sub-agent group, so no child can start a debate. Returns every round's answers and positions, the participants' placements, and the verdict. One call runs at most 13 child turns (four participants over three rounds, and the judge), each on the tier or member named, so a debate among advisor-tier members is priced like thirteen advisor dispatches. |
 | `devcouncil_manage_subagents` | Write | `action` (`list`\|`kill`\|`kill_all`), `conversation_ids` (array of strings, required for `kill`) | `list` returns a snapshot of each instance's live state — a snapshot rather than the instances themselves, because marshalling those raced with the pool goroutines writing them. `kill` accounts for every ID it was given: any that could not be terminated come back under `not_terminated` with the reason, so a caller cannot mistake "never existed" for "stopped". `kill_all` over a manager holding nothing is an error, not a claim to have terminated children that do not exist. |
 | `devcouncil_send_message` | Write | `recipient` (string), `message` (string) | **Refuses every call, by design** — and stays registered for that reason rather than in spite of it: unregistering it would answer a model that reaches for it with `unknown tool`, which says nothing about what to do instead, while the refusal below names the alternative. It is `Extended`, so it reaches the surface only once the sub-agent group is activated. `TestZfixSendMessageDoesNotClaimDelivery` holds the invariant.<br><br>A sub-agent here runs as one prompt in and one result out; there is no seam through which an instruction arriving mid-run could be delivered. This tool previously answered `{"delivered": true}` into a channel nothing reads. The refusal states whether the recipient is a registered sub-agent, and directs the caller to put the instruction in the dispatch prompt or to wait for the result and dispatch a follow-up. |

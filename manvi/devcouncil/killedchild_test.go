@@ -25,8 +25,8 @@ func TestChildKilledMidFlightEndsErroredNotCanceling(t *testing.T) {
 	runner := &killingRunner{}
 	f, _ := fixtureWithRoles(t, runner, agents.Definition{Name: "w", Role: "W", EnableWriteTools: true})
 	runner.mgr = f.reg.deps.SubagentMgr
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{{"type_name": "w", "role": "w-1", "prompt": "go"}},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{{"type": "w", "label": "w-1", "prompt": "go"}},
 	})
 	_ = res
 	snaps := f.reg.deps.SubagentMgr.Snapshot()

@@ -15,9 +15,9 @@ func TestInvokeSubagentRefusesARawModelIDOnResearch(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "research", "role": "surveyor", "prompt": "survey it", "model": "claude-fable-5-1"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "research", "label": "surveyor", "prompt": "survey it", "model": "claude-fable-5-1"},
 		},
 	})
 	if !res.IsError {
@@ -41,10 +41,10 @@ func TestInvokeSubagentRefusesATierAboveTheRolesCeiling(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "builder", "role": "b", "prompt": "build it"},
-			{"type_name": "research", "role": "r", "prompt": "survey it", "model": "advisor"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "builder", "label": "b", "prompt": "build it"},
+			{"type": "research", "label": "r", "prompt": "survey it", "model": "advisor"},
 		},
 	})
 	if !res.IsError || !strings.Contains(res.Text, "above") {
@@ -140,9 +140,9 @@ func TestDefineSubagentStoresATierWithinItsCeiling(t *testing.T) {
 // read-only children are basic once the fan-out is wide, lite while it is not.
 func TestDispatchRoutesEachChildToItsTier(t *testing.T) {
 	children := func(research int) []map[string]any {
-		subs := []map[string]any{{"type_name": "builder", "role": "builder", "prompt": "build"}}
+		subs := []map[string]any{{"type": "builder", "label": "builder", "prompt": "build"}}
 		for i := 0; i < research; i++ {
-			subs = append(subs, map[string]any{"type_name": "research", "role": "research", "prompt": "survey"})
+			subs = append(subs, map[string]any{"type": "research", "label": "research", "prompt": "survey"})
 		}
 		return subs
 	}
@@ -155,8 +155,8 @@ func TestDispatchRoutesEachChildToItsTier(t *testing.T) {
 	} {
 		runner := &recordingRunner{}
 		f, _ := fixtureWithRoles(t, runner)
-		if res := f.call("devcouncil_invoke_subagent", map[string]any{"subagents": children(tc.research)}); res.IsError {
-			t.Fatalf("invoke_subagent: %s", res.Text)
+		if res := f.call("devcouncil_subagent_dispatch", map[string]any{"tasks": children(tc.research)}); res.IsError {
+			t.Fatalf("subagent_dispatch: %s", res.Text)
 		}
 		runner.mu.Lock()
 		for _, req := range runner.seen {
@@ -174,14 +174,14 @@ func TestDispatchRoutesEachChildToItsTier(t *testing.T) {
 	// The other dispatcher routes the same way, including a task with no role.
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
-	if res := f.call("devcouncil_spawn_subagents", map[string]any{
+	if res := f.call("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{
 			{"label": "writer", "prompt": "do it"},
 			{"label": "reader", "prompt": "look", "read_only": true},
 			{"label": "planner", "prompt": "plan", "type": "planner"},
 		},
 	}); res.IsError {
-		t.Fatalf("spawn_subagents: %s", res.Text)
+		t.Fatalf("subagent_dispatch: %s", res.Text)
 	}
 	want := map[string]agents.Tier{"writer": agents.TierHeavy, "reader": agents.TierLite, "planner": agents.TierLite}
 	runner.mu.Lock()

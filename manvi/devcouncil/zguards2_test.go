@@ -82,7 +82,7 @@ func TestDeleteIsRecordedAsWrittenForTheStaleNotice(t *testing.T) {
 	if res := f.call("devcouncil_delete_file", map[string]string{"path": deletable}); res.IsError {
 		t.Fatalf("delete: %s", res.Text)
 	}
-	res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "Sub"})
+	res := f.call("devcouncil_code_explore", map[string]string{"query": "Sub"})
 	if res.IsError {
 		t.Fatalf("explore: %s", res.Text)
 	}

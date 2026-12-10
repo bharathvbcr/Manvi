@@ -15,17 +15,13 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-// devcouncil_code is the one graph tool every session with a code map holds.
-//
-// One tool with a kind rather than four: every schema is paid for on every
-// request and selection accuracy falls as the offered set grows (see
-// tools.Tool.Extended), so the graph's questions share a single entry point.
-// It answers through DevCouncil's devmap.Client.Advanced — the same bounded,
-// generation-qualified query manvi serve already uses — so the agent and the
-// workbench ask one owner, not two.
+// The devcouncil_code_* tools answer code-graph questions through DevCouncil's
+// devmap.Client.Advanced — the same bounded, generation-qualified query
+// manvi serve already uses — so the agent and the workbench ask one owner.
 
 const (
 	// codeDefaultBudget is the token budget devmap spends on one answer when
@@ -41,52 +37,85 @@ const (
 	maxCodeAnswerBytes = 256 << 10
 )
 
-func (r *Registry) codeTool() tools.Tool {
-	return tools.Tool{
-		Schema: schema("devcouncil_code",
-			"Ask the code graph. Supports all 14 devmap operations: "+
-				"explore (definitions+source+callers+callees+blast), impact (inbound callers), "+
-				"trace (how query reaches to), affected (tests reachable from targets), "+
-				"ask_evidence (ranked files+edges+tests for a behavior question), "+
-				"blast (downstream symbols/tests from --since or --at), "+
-				"suspects (commits since --since that could cause symptom query), "+
-				"skeleton (signatures+spans for file), literals (string constant sites), "+
-				"doc_drift (stale markdown refs), routes (HTTP routes+callers), "+
-				"api_impact (callers+risk for route), cypher (bounded openCypher query), "+
-				"and preview (unsaved edit impact for file+content). "+
-				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes): "+
-				"an empty list on a truncated answer is not 'nothing exists'. The source in an answer can "+
-				"be older than the file; when they disagree, the file wins.",
-			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["explore","impact","trace","affected","ask_evidence","blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview"]},`+
-				`"query":{"type":"string","description":"symbol, file, question, symptom, literal, or Cypher query"},`+
-				`"to":{"type":"string","description":"trace destination"},`+
-				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (affected, doc_drift)"},`+
-				`"since":{"type":"string","description":"base revision for blast or suspects"},`+
-				`"at":{"type":"string","description":"path:line or path:start-end for blast"},`+
-				`"file":{"type":"string","description":"repo-relative file path (skeleton, preview)"},`+
-				`"content":{"type":"string","description":"candidate unsaved file content (preview)"},`+
-				`"route":{"type":"string","description":"HTTP route path or VERB /path (api_impact)"},`+
-				`"filter":{"type":"string","description":"optional route filter (routes)"},`+
-				`"exact":{"type":"boolean","description":"exact match flag (literals)"},`+
-				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher)"},`+
-				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
-				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
-				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`+
-				`},"required":["kind"]}`),
-		ReadOnly: true,
-		// Core whenever a navigator is attached: the graph is the first thing
-		// an agent should ask, so it is not something to discover and activate.
-		// With no navigator it stays Extended and the profiles drop it, which is
-		// the rule for a tool that cannot answer.
-		Extended: r.deps.Map == nil,
-		Group:    tools.GroupNav,
-		Handler:  r.codeQuery,
-		// Admitted inside devcouncil_batch: a lookup, safe to run concurrently.
-		// Batchable is set where each tool is defined, never from a list of
-		// names beside the registry, so a tool is in a batch because its own
-		// definition says so.
-		Batchable: true,
+// codeGraphTools returns the 14 single-purpose devmap code-graph tools.
+//
+// Only the two high-frequency operations (explore and impact) stay core when a
+// navigator is attached; the 12 specialized operations stay Extended in
+// tools.GroupNav so models discover and activate only the exact operation they
+// need without paying for a 15-parameter multiplexer schema on every turn.
+func (r *Registry) codeGraphTools() []tools.Tool {
+	coreWhenMapped := r.deps.Map == nil
+	makeOp := func(sc llm.ToolSchema, kind string, extended bool) tools.Tool {
+		return tools.Tool{
+			Schema:    sc,
+			ReadOnly:  true,
+			Extended:  extended,
+			Group:     tools.GroupNav,
+			Handler:   r.codeOpHandler(kind),
+			Batchable: true,
+		}
+	}
+	const (
+		depthProp  = `"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"}`
+		budgetProp = `"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`
+	)
+	return []tools.Tool{
+		makeOp(schema("devcouncil_code_explore",
+			"Explore a symbol or file in the code graph (definitions, source, callers, callees, blast). Check truncated/walk_incomplete; file on disk wins if stale.",
+			`{"type":"object","properties":{"query":{"type":"string","description":"symbol or file"},`+depthProp+`,`+budgetProp+`},"required":["query"]}`),
+			"explore", coreWhenMapped),
+		makeOp(schema("devcouncil_code_impact",
+			"Find inbound callers and impact for a symbol or file in the code graph. Check truncated/walk_incomplete; file on disk wins if stale.",
+			`{"type":"object","properties":{"query":{"type":"string","description":"symbol or file"},`+depthProp+`,`+budgetProp+`},"required":["query"]}`),
+			"impact", coreWhenMapped),
+		makeOp(schema("devcouncil_code_trace",
+			"Trace call paths in the code graph from query to destination symbol.",
+			`{"type":"object","properties":{"query":{"type":"string","description":"source symbol"},"to":{"type":"string","description":"destination symbol"},`+depthProp+`,`+budgetProp+`},"required":["query","to"]}`),
+			"trace", true),
+		makeOp(schema("devcouncil_code_affected",
+			"Find tests reachable in the code graph from the given files or symbols.",
+			`{"type":"object","properties":{"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols"},`+depthProp+`,`+budgetProp+`},"required":["targets"]}`),
+			"affected", true),
+		makeOp(schema("devcouncil_code_ask_evidence",
+			"Ask the code graph for ranked files, edges, and tests answering a behavior question.",
+			`{"type":"object","properties":{"query":{"type":"string","description":"behavior question"},`+budgetProp+`},"required":["query"]}`),
+			"ask_evidence", true),
+		makeOp(schema("devcouncil_code_blast",
+			"Compute downstream symbols and tests impacted since a base revision or at a file span.",
+			`{"type":"object","properties":{"since":{"type":"string","description":"base revision"},"at":{"type":"string","description":"path:line or path:start-end"},`+depthProp+`}}`),
+			"blast", true),
+		makeOp(schema("devcouncil_code_suspects",
+			"Rank commits since a base revision that could cause a symptom.",
+			`{"type":"object","properties":{"query":{"type":"string","description":"symptom description"},"since":{"type":"string","description":"base revision"},`+depthProp+`},"required":["query","since"]}`),
+			"suspects", true),
+		makeOp(schema("devcouncil_code_skeleton",
+			"List symbol signatures and line spans for a repository file from the code graph.",
+			`{"type":"object","properties":{"file":{"type":"string","description":"repo-relative file path"},`+budgetProp+`},"required":["file"]}`),
+			"skeleton", true),
+		makeOp(schema("devcouncil_code_literals",
+			"Find string constant occurrence sites in the code graph.",
+			`{"type":"object","properties":{"query":{"type":"string","description":"literal text to search"},"exact":{"type":"boolean","description":"exact match flag"},`+budgetProp+`},"required":["query"]}`),
+			"literals", true),
+		makeOp(schema("devcouncil_code_doc_drift",
+			"Find stale markdown references to symbols or files in the code graph.",
+			`{"type":"object","properties":{"targets":{"type":"array","items":{"type":"string"},"description":"optional files or symbols to check"},`+budgetProp+`}}`),
+			"doc_drift", true),
+		makeOp(schema("devcouncil_code_routes",
+			"List HTTP routes and their callers from the code graph.",
+			`{"type":"object","properties":{"filter":{"type":"string","description":"optional route filter"}}}`),
+			"routes", true),
+		makeOp(schema("devcouncil_code_api_impact",
+			"Find callers and risk for an HTTP route in the code graph.",
+			`{"type":"object","properties":{"route":{"type":"string","description":"HTTP route path or VERB /path"}},"required":["route"]}`),
+			"api_impact", true),
+		makeOp(schema("devcouncil_code_cypher",
+			"Run a bounded openCypher query against the code graph.",
+			`{"type":"object","properties":{"query":{"type":"string","description":"openCypher query"},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit"}},"required":["query"]}`),
+			"cypher", true),
+		makeOp(schema("devcouncil_code_preview",
+			"Preview unsaved edit impact for candidate file content against the code graph.",
+			`{"type":"object","properties":{"file":{"type":"string","description":"repo-relative file path"},"content":{"type":"string","description":"candidate unsaved file content"},"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence"},`+budgetProp+`},"required":["file","content"]}`),
+			"preview", true),
 	}
 }
 
@@ -108,11 +137,18 @@ type codeQueryArgs struct {
 	Budget        int      `json:"budget"`
 }
 
-func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result {
-	var args codeQueryArgs
-	if err := decode(call, &args); err != nil {
-		return tools.Errorf("bad arguments: %v", err)
+func (r *Registry) codeOpHandler(kind string) tools.Handler {
+	return func(ctx context.Context, call tools.Call) tools.Result {
+		var args codeQueryArgs
+		if err := decode(call, &args); err != nil {
+			return tools.Errorf("bad arguments: %v", err)
+		}
+		args.Kind = kind
+		return r.runCodeQuery(ctx, args)
 	}
+}
+
+func (r *Registry) runCodeQuery(ctx context.Context, args codeQueryArgs) tools.Result {
 	client, err := r.navigator()
 	if err != nil {
 		return unavailable("code graph", err)

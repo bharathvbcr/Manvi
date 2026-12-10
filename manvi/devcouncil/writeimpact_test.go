@@ -197,7 +197,7 @@ func TestCodeAnswerLeadsWithAStaleNoticeAfterAWrite(t *testing.T) {
 		t.Fatal(res.Text)
 	}
 
-	res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "Sub"})
+	res := f.call("devcouncil_code_explore", map[string]string{"query": "Sub"})
 	if res.IsError {
 		t.Fatalf("explore failed: %s", res.Text)
 	}
@@ -216,7 +216,7 @@ func TestCodeAnswerLeadsWithAStaleNoticeAfterAWrite(t *testing.T) {
 
 	// The index catches up: a newer generation and a fresh tree, so no notice.
 	s.set(t, "status", statusDoc(5, true))
-	res = f.call(codeToolName, map[string]string{"kind": "explore", "query": "Sub"})
+	res = f.call("devcouncil_code_explore", map[string]string{"query": "Sub"})
 	if strings.Contains(res.Text, "index_notice") {
 		t.Errorf("a fresh index still carried the notice:\n%.400s", res.Text)
 	}
@@ -235,7 +235,7 @@ func TestStaleNoticeNamesOnlyPathsTheIndexHasNotSeen(t *testing.T) {
 	// The index is rebuilt (generation 5) but some other file differs, so it is
 	// still not fresh. src/calc.go was in that build.
 	s.set(t, "status", statusDoc(5, false))
-	res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "Sub"})
+	res := f.call("devcouncil_code_explore", map[string]string{"query": "Sub"})
 	head := res.Text[:strings.Index(res.Text, "\"answer\"")]
 	if !strings.Contains(head, "behind the tree") || strings.Contains(head, "src/calc.go") {
 		t.Errorf("notice should be generic and omit the seen path:\n%s", head)

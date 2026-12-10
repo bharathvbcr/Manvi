@@ -79,9 +79,9 @@ func (r *Registry) fallbackPlane() *subagentPlane {
 }
 
 func (r *Registry) subagentTools() []tools.Tool {
-	invokeParams := `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"}},"required":["type_name","role","prompt"]}}},"required":["subagents"]}`
+	dispatchParams := `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string","description":"short identifier or role description for this child"},"prompt":{"type":"string","description":"actionable task description"},"type":{"type":"string","description":"optional subagent role name; the role's model, system prompt, and tool surface are used (default: inherit this agent's)"},"task_id":{"type":"string","description":"optional task ID to lease for this child"},"read_only":{"type":"boolean","description":"restrict this child to read-only tools"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"}},"required":["label","prompt"]}}},"required":["tasks"]}`
 	if r.deps.Workspaces != nil {
-		invokeParams = `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["type_name","role","prompt"]}}},"required":["subagents"]}`
+		dispatchParams = `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string","description":"short identifier or role description for this child"},"prompt":{"type":"string","description":"actionable task description"},"type":{"type":"string","description":"optional subagent role name; the role's model, system prompt, and tool surface are used (default: inherit this agent's)"},"task_id":{"type":"string","description":"optional task ID to lease for this child"},"read_only":{"type":"boolean","description":"restrict this child to read-only tools"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["label","prompt"]}}},"required":["tasks"]}`
 	}
 	return append(r.debateTools(),
 		tools.Tool{
@@ -93,11 +93,11 @@ func (r *Registry) subagentTools() []tools.Tool {
 			Extended: true,
 		},
 		tools.Tool{
-			Schema: schema("devcouncil_invoke_subagent",
-				"Invoke one or more subagents concurrently by name with custom task prompts, returning their unique conversation IDs and execution outcomes.",
-				invokeParams),
+			Schema: schema("devcouncil_subagent_dispatch",
+				"Concurrently dispatch one or more subagents in a bounded worker pool with role resolution, optional task leases, placement control, and InstanceManager tracking, returning conversation IDs and execution outcomes.",
+				dispatchParams),
 			Group:    tools.GroupSubagent,
-			Handler:  r.invokeSubagents,
+			Handler:  r.dispatchSubagents,
 			Extended: true,
 		},
 		tools.Tool{
@@ -305,31 +305,43 @@ func authoredTier(def agents.Definition) (agents.Tier, error) {
 	return fromModel, nil
 }
 
-// invokeRequest is one entry of devcouncil_invoke_subagent's subagents array.
-type invokeRequest struct {
-	TypeName  string `json:"type_name"`
-	Role      string `json:"role"`
+// dispatchRequest is one entry of devcouncil_subagent_dispatch's tasks array.
+type dispatchRequest struct {
+	Label     string `json:"label"`
 	Prompt    string `json:"prompt"`
+	Type      string `json:"type,omitempty"`
+	TaskID    string `json:"task_id,omitempty"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
 	Model     string `json:"model,omitempty"`
 	Workspace string `json:"workspace,omitempty"`
 }
 
-func (r *Registry) invokeSubagents(ctx context.Context, call tools.Call) tools.Result {
+// dispatchSubagents is the sole sub-agent fan-out dispatcher, unifying role
+// resolution, optional task leases, read_only, model/tier placement, workspace
+// isolation, and agents.InstanceManager tracking.
+func (r *Registry) dispatchSubagents(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Subagents []invokeRequest `json:"subagents"`
+		Tasks []dispatchRequest `json:"tasks"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
-	if len(args.Subagents) == 0 {
-		return tools.Errorf("subagents array is required and must not be empty")
+	if len(args.Tasks) == 0 {
+		return tools.Errorf("tasks array is required and must not be empty")
 	}
-	workspaceModes := make([]string, len(args.Subagents))
-	for i, s := range args.Subagents {
-		mode, err := validateWorkspaceMode(r.deps.Workspaces, s.Workspace)
+
+	workspaceModes := make([]string, len(args.Tasks))
+	for i, t := range args.Tasks {
+		if strings.TrimSpace(t.Label) == "" {
+			return tools.Errorf("tasks[%d] has no label; a fan-out result nobody can attribute is not a result", i)
+		}
+		if strings.TrimSpace(t.Prompt) == "" {
+			return tools.Errorf("tasks[%d] (%s) has an empty prompt; there is nothing to delegate", i, t.Label)
+		}
+		mode, err := validateWorkspaceMode(r.deps.Workspaces, t.Workspace)
 		if err != nil {
-			return tools.Errorf("subagents[%d] (%s) asks for workspace %q: %v",
-				i, s.Role, strings.TrimSpace(s.Workspace), err)
+			return tools.Errorf("tasks[%d] (%s) asks for workspace %q: %v",
+				i, t.Label, strings.TrimSpace(t.Workspace), err)
 		}
 		workspaceModes[i] = mode
 	}
@@ -337,32 +349,29 @@ func (r *Registry) invokeSubagents(ctx context.Context, call tools.Call) tools.R
 	reg := r.getSubagentRegistry()
 	mgr := r.getSubagentManager()
 
-	// A per-call model is the dispatching model choosing a placement, so it
-	// may name only a tier or a member of the operator's team, and only one at
-	// or below the role's ceiling.
-	// Checked for every child before any runs: a fan-out half of which was
-	// refused would report the other half as the dispatch the caller asked
-	// for.
+	// Validate role resolution and per-call model placement for every child
+	// before acquiring any lease or starting any child.
 	roster := teamRoster(r.deps.SubAgent)
-	tiers := make([]agents.Tier, len(args.Subagents))
-	members := make([]string, len(args.Subagents))
-	roles := make([]resolvedRole, len(args.Subagents))
-	for i, s := range args.Subagents {
-		roles[i] = resolveRole(reg, s.TypeName, s.Role, false, true)
-		def := roles[i].Def
-		tier, member, err := roster.MemberPlacement(s.Model, def.Ceiling())
-		if err != nil {
-			return tools.Errorf("subagents[%d] (%s, type %q): model: %v. Nothing was dispatched",
-				i, s.Role, s.TypeName, err)
+	tiers := make([]agents.Tier, len(args.Tasks))
+	members := make([]string, len(args.Tasks))
+	roles := make([]resolvedRole, len(args.Tasks))
+	for i, t := range args.Tasks {
+		roles[i] = resolveRole(reg, t.Type, t.Label, t.ReadOnly, false)
+		var ceiling agents.Tier
+		if roles[i].Named {
+			ceiling = roles[i].Def.Ceiling()
+		} else {
+			ceiling = (agents.Definition{EnableWriteTools: !t.ReadOnly}).Ceiling()
 		}
-		// An operator who pinned a role to a model decided where it runs; a
-		// tier named in the call cannot move it. Refused rather than ignored,
-		// because a field that is accepted and has no effect tells the model
-		// it has control it does not have.
-		if tier != "" && !agents.ParsePlacement(def.Model, nil).Inherits() {
-			return tools.Errorf("subagents[%d] (%s, type %q): model: the operator placed this role on %q, "+
+		tier, member, err := roster.MemberPlacement(t.Model, ceiling)
+		if err != nil {
+			return tools.Errorf("tasks[%d] (%s, type %q): model: %v. Nothing was dispatched",
+				i, t.Label, t.Type, err)
+		}
+		if roles[i].Known && tier != "" && !agents.ParsePlacement(roles[i].Def.Model, nil).Inherits() {
+			return tools.Errorf("tasks[%d] (%s, type %q): model: the operator placed this role on %q, "+
 				"and a per-call tier cannot move it; omit model. Nothing was dispatched",
-				i, s.Role, s.TypeName, def.Model)
+				i, t.Label, t.Type, roles[i].Def.Model)
 		}
 		tiers[i] = tier
 		if member != nil {
@@ -370,37 +379,30 @@ func (r *Registry) invokeSubagents(ctx context.Context, call tools.Call) tools.R
 		}
 	}
 
-	runner := r.deps.SubAgent
-
 	bounds, refusal := r.delegationBounds()
 	if refusal != nil {
 		return *refusal
 	}
 
-	// The same narrowing the other dispatcher applies, from the same function:
-	// how many children may run at once depends on where they will run, and the
-	// bound above was resolved from the session's default provider.
-	placements := make([]string, 0, len(args.Subagents))
-	for _, sub := range args.Subagents {
-		if role := resolveRole(reg, sub.TypeName, sub.Role, false, true); role.Known {
-			placements = append(placements, role.Def.Model)
-		}
+	runner := r.deps.SubAgent
+	if runner == nil {
+		return tools.Errorf(
+			"sub-agent dispatch is not available: this harness has no sub-agent runner attached, " +
+				"so no child could be run — this is not a report of zero results, nothing was delegated; " +
+				"carry out the work in this turn instead of fanning it out")
 	}
 
-	// unknownTypes names every type_name that is not a registered role. A typo
-	// in a role name used to be invisible: the dispatch fell back to a
-	// synthetic definition with EnableWriteTools true, so "critc" produced a
-	// child with the parent's whole tool surface and write access, and the
-	// result said nothing about it. The fallback is now read-only, and the
-	// names are reported, so a caller can tell "the role I named" from "a role
-	// this harness has never heard of".
+	placements := make([]string, 0, len(args.Tasks))
 	var unknownTypes []string
-	requests := make([]SubAgentRequest, 0, len(args.Subagents))
-	for i, s := range args.Subagents {
-		if roles[i].Unknown {
-			unknownTypes = append(unknownTypes, s.TypeName)
+	requests := make([]SubAgentRequest, 0, len(args.Tasks))
+	for i, t := range args.Tasks {
+		if roles[i].Known {
+			placements = append(placements, roles[i].Def.Model)
 		}
-		req := invokeChildRequest(s, roles[i], tiers[i], len(args.Subagents))
+		if roles[i].Unknown {
+			unknownTypes = append(unknownTypes, t.Type)
+		}
+		req := dispatchChildRequest(t, roles[i], tiers[i], len(args.Tasks))
 		req.Member = members[i]
 		requests = append(requests, req)
 	}
@@ -411,14 +413,21 @@ func (r *Registry) invokeSubagents(ctx context.Context, call tools.Call) tools.R
 		runner:     runner,
 		requests:   requests,
 		task: func(i int, req SubAgentRequest) agents.Task {
-			return r.invokeTask(args.Subagents[i], roles[i], req, workspaceModes[i], mgr, runner)
+			return r.dispatchTask(args.Tasks[i], roles[i], req, workspaceModes[i], mgr, runner)
 		},
-		runFailure: "invoking subagents failed",
+		runFailure: "subagent dispatch failed",
 		verb:       "dispatched",
 		payload: func(payload map[string]any) {
-			// "dispatched" counts what was asked for, not what ran.
-			payload["dispatched"] = len(args.Subagents)
+			payload["dispatched"] = len(args.Tasks)
 			reportUnknownRoles(payload, unknownTypes)
+		},
+		outcome: func(outcome map[string]any, res agents.Result) {
+			if len(res.ReleasedLeases) > 0 {
+				outcome["released_leases"] = res.ReleasedLeases
+			}
+			if len(res.OrphanedLeases) > 0 {
+				outcome["orphaned_leases"] = res.OrphanedLeases
+			}
 		},
 	})
 }
@@ -431,57 +440,60 @@ func ApplyRole(req *SubAgentRequest, def agents.Definition, callerReadOnly bool)
 	knownRole(def.Name, def, callerReadOnly).apply(req)
 }
 
-// invokeChildRequest is what one devcouncil_invoke_subagent child is asked to
-// do, under the role resolveRole made of s's type. tier is the caller's own
-// placement, already checked against the role's ceiling, or empty; width is how
-// many children this dispatch holds. Built before the fan-out runs so the
-// runner can admit every child against a spend cap before any starts.
-func invokeChildRequest(s invokeRequest, role resolvedRole, tier agents.Tier, width int) SubAgentRequest {
-	req := SubAgentRequest{Label: s.Role, Prompt: s.Prompt}
+func dispatchChildRequest(t dispatchRequest, role resolvedRole, tier agents.Tier, width int) SubAgentRequest {
+	req := SubAgentRequest{Label: t.Label, Prompt: t.Prompt, TaskID: t.TaskID, ReadOnly: t.ReadOnly}
 	role.apply(&req)
-	// The router decides the tier from the role and the dispatch; a caller's
-	// own placement, already held to the role's ceiling, replaces it.
 	req.Tier = agents.Route(role.routeDef(), req.ReadOnly, false, width)
 	if tier != "" {
 		req.Tier = tier
 	}
-
 	return req
 }
 
-// invokeTask is one devcouncil_invoke_subagent child: a tracked instance the
-// control plane can list and kill, running req under the role s names, as
-// resolved by resolveRole.
-func (r *Registry) invokeTask(s invokeRequest, role resolvedRole, req SubAgentRequest,
+func (r *Registry) dispatchTask(t dispatchRequest, role resolvedRole, req SubAgentRequest,
 	workspaceMode string, mgr *agents.InstanceManager, runner SubAgentRunner) agents.Task {
 	convID := fmt.Sprintf("subagent-%d-%d", time.Now().UnixMilli(), conversationCounter.Add(1))
 
 	return agents.Task{
-		Label: s.Role,
+		Label: t.Label,
 		Run: func(childCtx context.Context, holder *agents.Holder) (any, error) {
 			childCtx, cancel := context.WithCancel(childCtx)
 			defer cancel()
 
-			// This is the cancellation the control plane delivers, bound to
-			// the instance before it is registered. Instance.cancel was
-			// never assigned anywhere outside a test, so every kill found
-			// nil, cancelled nothing, moved the state to canceling and
-			// answered {"killed":[id]} — while the child ran to completion
-			// and went on writing to the tree.
-			inst, err := agents.NewInstance(convID, s.TypeName, s.Role, cancel)
+			inst, err := agents.NewInstance(convID, t.Type, t.Label, cancel)
 			if err != nil {
-				return nil, fmt.Errorf("sub-agent %q could not be tracked: %w", s.Role, err)
+				return nil, fmt.Errorf("sub-agent %q could not be tracked: %w", t.Label, err)
 			}
-			// Refused rather than dispatched untracked: a child nothing can
-			// list or terminate is one the control plane would answer
-			// questions about that it cannot answer.
 			if err := mgr.Register(inst); err != nil {
-				return nil, fmt.Errorf("sub-agent %q could not be registered: %w", s.Role, err)
+				return nil, fmt.Errorf("sub-agent %q could not be registered: %w", t.Label, err)
 			}
 
-			if runner == nil {
-				return nil, recordFailure(inst, fmt.Errorf(
-					"sub-agent %q cannot run: no model is attached to this invocation", s.Role))
+			wt, err := r.provisionChildWorktree(childCtx, workspaceMode, t.Label)
+			if err != nil {
+				return nil, recordFailure(inst, err)
+			}
+			if wt.lease != nil {
+				defer wt.ensureReleased(childCtx, r.deps.Workspaces)
+			}
+
+			if t.TaskID != "" {
+				owner := agentLeaseOwner(t.Label)
+				if owner == "" {
+					owner = "agent:subagent"
+				}
+				acquire := store.AcquireRequest{
+					TaskID: t.TaskID,
+					Owner:  owner,
+					TTL:    r.deps.LeaseTTL,
+				}
+				lease, err := r.deps.Store.Acquire(childCtx, acquire)
+				if err != nil {
+					return nil, recordFailure(inst, fmt.Errorf("acquiring task %s: %w", t.TaskID, err))
+				}
+				if lease == nil {
+					return nil, recordFailure(inst, fmt.Errorf("task %s is already held by another agent", t.TaskID))
+				}
+				holder.Add(agents.Lease{TaskID: lease.TaskID, Token: lease.Token})
 			}
 
 			req := req
@@ -489,43 +501,33 @@ func (r *Registry) invokeTask(s invokeRequest, role resolvedRole, req SubAgentRe
 			req.ConsumeInbox = func() (<-chan string, func()) {
 				return inst.AttachInbox(), inst.DetachInbox
 			}
-
-			wt, err := r.provisionChildWorktree(childCtx, workspaceMode, s.Role)
-			if err != nil {
-				return nil, recordFailure(inst, err)
-			}
 			if wt.lease != nil {
 				req.WorktreePath = wt.lease.Path
-				defer wt.ensureReleased(childCtx, r.deps.Workspaces)
 			}
 
 			out, err := runner.RunSubAgent(childCtx, req)
 			wt.settle(childCtx, r.deps.Workspaces, &out)
 			if err != nil {
+				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, fmt.Errorf("sub-agent %s: %w", t.Label, err))
+			}
+			if err := requireSummary(t.Label, out.Summary); err != nil {
 				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, err)
 			}
-			// The same judgement the other dispatcher makes, from the same
-			// function rather than a second copy of it: a child that came
-			// back with nothing to say is not a completion.
-			if err := requireSummary(s.Role, out.Summary); err != nil {
-				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, err)
-			}
-
-			// Only now, with a result in hand, is "completed" claimed — and
-			// only if the lifecycle still allows it. The one move this
-			// refuses is completed-after-canceling, which is a child the
-			// control plane terminated mid-flight; reporting that as
-			// completed work is exactly the fabrication this file exists to
-			// prevent.
 			if err := inst.SetState(agents.StateCompleted, "done"); err != nil {
 				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, fmt.Errorf(
-					"sub-agent %q was terminated before it could report its work: %w", s.Role, err))
+					"sub-agent %q was terminated before it could report its work: %w", t.Label, err))
 			}
+
 			outcome := completedOutcome(out)
 			wt.annotate(outcome)
 			outcome["conversation_id"] = convID
-			outcome["role"] = s.Role
-			outcome["type"] = s.TypeName
+			outcome["role"] = t.Label
+			if t.Type != "" {
+				outcome["type"] = t.Type
+			}
+			if t.TaskID != "" {
+				outcome["task_id"] = t.TaskID
+			}
 			role.annotate(outcome)
 			return outcome, nil
 		},
@@ -1176,214 +1178,7 @@ type SubAgentAdmitter interface {
 	AdmitSubAgents(reqs []SubAgentRequest) (agents.Budget, []int64, error)
 }
 
-// spawnRequest is one entry of devcouncil_spawn_subagents' tasks array.
-type spawnRequest struct {
-	Label     string `json:"label"`
-	Prompt    string `json:"prompt"`
-	TaskID    string `json:"task_id,omitempty"`
-	ReadOnly  bool   `json:"read_only,omitempty"`
-	Type      string `json:"type,omitempty"`
-	Workspace string `json:"workspace,omitempty"`
-}
-
-// spawnSubagents fans delegated work out across a bounded worker pool.
-//
-// What this must never do is the thing it used to do. The handler decoded
-// `prompt` — required by its own schema — and then never read it; each worker
-// took a lease and returned {"status":"completed"} for work no model had been
-// asked to perform. Because agents.Result drops its Value from the JSON, even
-// that fiction never reached the caller: a fan-out of four analyses came back
-// as {"children":4,"failed":0}, which reads as four successes and is the
-// strongest possible claim the payload can make. An agent fanning out four
-// investigations was told all four had landed and reported the work done.
-//
-// So the capability is now either present or refused. With no runner attached
-// the dispatch fails before it acquires anything — refusing after taking leases
-// would leave every named task locked against other builders until its TTL
-// lapsed, on behalf of work that never started.
-func (r *Registry) spawnSubagents(ctx context.Context, call tools.Call) tools.Result {
-	var args struct {
-		Tasks []spawnRequest `json:"tasks"`
-	}
-	if err := decode(call, &args); err != nil {
-		return tools.Errorf("bad arguments: %v", err)
-	}
-	if len(args.Tasks) == 0 {
-		return tools.Errorf("tasks array is required and must not be empty")
-	}
-
-	// Validated before anything is acquired. The schema marks prompt required,
-	// but the schema is a request to the model, not a guarantee about what
-	// arrives, and a child dispatched with an empty prompt is a child that
-	// cannot do anything except report that it finished.
-	workspaceModes := make([]string, len(args.Tasks))
-	for i, t := range args.Tasks {
-		if strings.TrimSpace(t.Label) == "" {
-			return tools.Errorf("tasks[%d] has no label; a fan-out result nobody can attribute is not a result", i)
-		}
-		if strings.TrimSpace(t.Prompt) == "" {
-			return tools.Errorf("tasks[%d] (%s) has an empty prompt; there is nothing to delegate", i, t.Label)
-		}
-		mode, err := validateWorkspaceMode(r.deps.Workspaces, t.Workspace)
-		if err != nil {
-			return tools.Errorf("tasks[%d] (%s) asks for workspace %q: %v",
-				i, t.Label, strings.TrimSpace(t.Workspace), err)
-		}
-		workspaceModes[i] = mode
-	}
-
-	bounds, refusal := r.delegationBounds()
-	if refusal != nil {
-		return *refusal
-	}
-
-	// Checked after the depth bound above. Both refuse the same call, and when
-	// both apply the setting is the more useful answer: "no runner is attached"
-	// sends an operator to look at how the harness was built, when what
-	// actually decided it was a value they can change.
-	runner := r.deps.SubAgent
-	if runner == nil {
-		// Named as a missing capability rather than as a failed fan-out, so the
-		// dispatching agent stops delegating and does the work itself instead
-		// of retrying a tool that cannot ever answer.
-		return tools.Errorf(
-			"sub-agent dispatch is not available: this harness has no sub-agent runner attached, " +
-				"so no child could be run — this is not a report of zero results, nothing was delegated; " +
-				"carry out the work in this turn instead of fanning it out")
-	}
-
-	roles := r.getSubagentRegistry()
-
-	// Where the children will actually run decides how many may run at once.
-	// The bound above came from the session's default provider, which is the
-	// wrong answer for a mixed team: a frontier parent placing builders on a
-	// local model resolved to the frontier width and dispatched all of them
-	// onto the one device the local cap exists to protect.
-	rolesOf := make([]resolvedRole, len(args.Tasks))
-	placements := make([]string, 0, len(args.Tasks))
-	for i, t := range args.Tasks {
-		rolesOf[i] = resolveRole(roles, t.Type, t.Label, t.ReadOnly, false)
-		if rolesOf[i].Known {
-			placements = append(placements, rolesOf[i].Def.Model)
-		}
-	}
-
-	// The children's changed paths are carried onto this call's own result so
-	// the parent turn's terminal checkpoint can see them. Without this hop the
-	// paths stop at the child's log: the parent's checkpoint would be told the
-	// turn mutated — a dispatch is a mutating tool — and handed no file to
-	// look at, which is a check that runs against nothing and passes.
-	var unknownTypes []string
-	requests := make([]SubAgentRequest, 0, len(args.Tasks))
-	for _, role := range rolesOf {
-		if role.Unknown {
-			unknownTypes = append(unknownTypes, role.Name)
-		}
-	}
-	for i, t := range args.Tasks {
-		requests = append(requests, spawnChildRequest(t, rolesOf[i], len(args.Tasks)))
-	}
-	placements = append(placements, teamPlacements(runner, requests)...)
-	return r.runFanout(ctx, bounds, fanout{
-		placements: placements,
-		runner:     runner,
-		requests:   requests,
-		task: func(i int, req SubAgentRequest) agents.Task {
-			return r.spawnTask(args.Tasks[i], req, rolesOf[i], workspaceModes[i], runner)
-		},
-		payload:    func(payload map[string]any) { reportUnknownRoles(payload, unknownTypes) },
-		runFailure: "subagent fan-out failed",
-		verb:       "delegated",
-		outcome: func(outcome map[string]any, res agents.Result) {
-			if len(res.ReleasedLeases) > 0 {
-				outcome["released_leases"] = res.ReleasedLeases
-			}
-			if len(res.OrphanedLeases) > 0 {
-				outcome["orphaned_leases"] = res.OrphanedLeases
-			}
-		},
-	})
-}
-
-// spawnChildRequest is what one devcouncil_spawn_subagents child is asked to
-// do, under the role resolveRole made of its type, if it named one. width is how
-// many children this dispatch holds, which the router reads. Built before the
-// fan-out runs so the runner can admit every child against a spend cap before
-// any of them starts.
-func spawnChildRequest(t spawnRequest, role resolvedRole, width int) SubAgentRequest {
-	// A task may name a role, which is what lets one fan-out put a planner on
-	// one model and its workers on another. A task that names none keeps the
-	// placement this tool has always had: the parent's.
-	req := SubAgentRequest{Label: t.Label, Prompt: t.Prompt, TaskID: t.TaskID, ReadOnly: t.ReadOnly}
-	role.apply(&req)
-	req.Tier = agents.Route(role.routeDef(), req.ReadOnly, false, width)
-	return req
-}
-
-// spawnTask is one devcouncil_spawn_subagents child: it holds a lease on the
-// task it names, if it names one, and runs req under the role it was resolved to.
-func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedRole, workspaceMode string, runner SubAgentRunner) agents.Task {
-	return agents.Task{
-		Label: t.Label,
-		Run: func(childCtx context.Context, holder *agents.Holder) (any, error) {
-			wt, err := r.provisionChildWorktree(childCtx, workspaceMode, t.Label)
-			if err != nil {
-				return nil, err
-			}
-			if wt.lease != nil {
-				defer wt.ensureReleased(childCtx, r.deps.Workspaces)
-			}
-
-			if t.TaskID != "" {
-				// The label is the model's, so the owner goes through the
-				// same prefix and bound checkout applies; spawn requires a
-				// non-empty label, and the fallback keeps an unnameable one
-				// from reading as anyone else.
-				owner := agentLeaseOwner(t.Label)
-				if owner == "" {
-					owner = "agent:subagent"
-				}
-				acquire := store.AcquireRequest{
-					TaskID: t.TaskID,
-					Owner:  owner,
-					TTL:    r.deps.LeaseTTL,
-				}
-				lease, err := r.deps.Store.Acquire(childCtx, acquire)
-				if err != nil {
-					return nil, fmt.Errorf("acquiring task %s: %w", t.TaskID, err)
-				}
-				if lease == nil {
-					return nil, fmt.Errorf("task %s is already held by another agent", t.TaskID)
-				}
-				// Registered before the child does any work with it, so a
-				// cancellation always finds it. See agents.Holder.
-				holder.Add(agents.Lease{TaskID: lease.TaskID, Token: lease.Token})
-			}
-
-			// So a lease this child takes for itself is released by the same
-			// cleanup that releases one the dispatch named.
-			req := req
-			req.Leases = leaseSinkFor(holder)
-			if wt.lease != nil {
-				req.WorktreePath = wt.lease.Path
-			}
-
-			out, err := runner.RunSubAgent(childCtx, req)
-			wt.settle(childCtx, r.deps.Workspaces, &out)
-			if err != nil {
-				return wt.attachLeftBehind(leftBehind(out)), fmt.Errorf("sub-agent %s: %w", t.Label, err)
-			}
-			if err := requireSummary(t.Label, out.Summary); err != nil {
-				return wt.attachLeftBehind(leftBehind(out)), err
-			}
-			child := completedOutcome(out)
-			wt.annotate(child)
-			child["task_id"] = t.TaskID
-			role.annotate(child)
-			return child, nil
-		},
-	}
-}
+// (Legacy spawnSubagents/spawnTask removed — unified into dispatchSubagents/dispatchTask above.)
 
 // delegationBounds resolves the bounds a fan-out runs under, and refuses the
 // dispatch outright when the depth bound allows no delegation at all.

@@ -16,7 +16,7 @@ func TestCodeAnswerHoistsIdenticalEnvelopeFields(t *testing.T) {
 	s := newStubIndex(t, f, 4, true)
 	s.set(t, "explore", realExplore(t))
 
-	res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "codeQuery"})
+	res := f.call("devcouncil_code_explore", map[string]string{"query": "codeQuery"})
 	if res.IsError {
 		t.Fatalf("explore failed: %s", res.Text)
 	}

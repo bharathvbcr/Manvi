@@ -1072,33 +1072,50 @@ func (r *Registry) getDiff(ctx context.Context, call tools.Call) tools.Result {
 }
 
 func (r *Registry) verify(ctx context.Context, call tools.Call) tools.Result {
+	var args struct {
+		Fields []string `json:"fields"`
+	}
+	if err := decode(call, &args); err != nil {
+		return tools.Errorf("bad arguments: %v", err)
+	}
+	want := make(map[string]bool, len(args.Fields))
+	for _, f := range args.Fields {
+		switch f {
+		case "gaps", "next_actions", "files", "verdict":
+			want[f] = true
+		default:
+			return tools.Errorf("unknown fields entry %q; use gaps, next_actions, files, or verdict", f)
+		}
+	}
 	report, err := r.report(ctx)
 	if err != nil {
 		return unavailable("verification", err)
 	}
-	return reported(report, report)
-}
-
-func (r *Registry) getGaps(ctx context.Context, call tools.Call) tools.Result {
-	report, err := r.report(ctx)
-	if err != nil {
-		return unavailable("gaps", err)
+	if len(want) == 0 {
+		return reported(report, report)
 	}
-	return reported(map[string]any{
-		"gaps": report.Gaps, "blocking": report.BlockingCount(),
-		"verdict": report.Verdict, "degraded": report.Degraded,
-	}, report)
-}
-
-func (r *Registry) getNextActions(ctx context.Context, call tools.Call) tools.Result {
-	report, err := r.report(ctx)
-	if err != nil {
-		return unavailable("next actions", err)
+	out := map[string]any{
+		"verdict":  report.Verdict,
+		"degraded": report.Degraded,
 	}
-	return reported(map[string]any{
-		"next_actions": report.NextActions,
-		"verdict":      report.Verdict, "degraded": report.Degraded,
-	}, report)
+	if want["verdict"] {
+		out["task_id"] = report.TaskID
+		out["passed"] = report.Passed
+	}
+	if want["gaps"] {
+		out["gaps"] = report.Gaps
+		out["blocking"] = report.BlockingCount()
+	}
+	if want["next_actions"] {
+		out["next_actions"] = report.NextActions
+	}
+	if want["files"] {
+		out["changed_files"] = report.ChangedFile
+		out["in_scope"] = report.InScope
+		out["orphan_files"] = report.Orphans
+		out["untouched_planned"] = report.Untouched
+	}
+	return reported(out, report)
 }
 
 // reported carries a verification's degradations onto the tool result.

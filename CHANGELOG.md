@@ -27,6 +27,20 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- **Per-operation lazy tool discovery & multiplexer decomposition**: replaced
+  `devcouncil_code`, `devcouncil_graph_query`, and `devcouncil_graph_context`
+  with 15 single-purpose `devcouncil_code_*` tools (`explore` and `impact` stay
+  core when a navigator is attached, cutting core navigation schema bytes by
+  >60%; the remaining 13 operations are Extended in `tools.GroupNav`). Extended
+  `manvi/tools` with per-tool lazy activation (without pulling sibling tools in
+  the same group), multi-tool activation in one call, compact parameter hints on
+  `devcouncil_search_tools` for inactive Extended tools, and optional turn-based
+  idle-schema eviction. Unified `devcouncil_spawn_subagents` and
+  `devcouncil_invoke_subagent` into `devcouncil_subagent_dispatch`, replaced
+  `devcouncil_get_gaps` and `devcouncil_get_next_actions` with an optional
+  `fields` projection on `devcouncil_verify_task`, moved `devcouncil_dev_inspect`
+  to `tools.GroupInspect` with cached `--json --version` probing, and moved the
+  six `work_*` board tools to `tools.GroupWork`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

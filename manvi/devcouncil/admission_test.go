@@ -63,21 +63,17 @@ func (r *cappedRunner) RunSubAgent(_ context.Context, req SubAgentRequest) (SubA
 	return SubAgentResult{Summary: "done", Usage: SubAgentUsage{Model: "anthropic/m", InputTokens: 10}}, nil
 }
 
-var dispatchTools = []string{"invoke_subagent", "spawn_subagents"}
+var dispatchTools = []string{"subagent_dispatch"}
 
-// dispatchThree sends one three-child fan-out through the named dispatch tool.
-func dispatchThree(t *testing.T, tool string, runner SubAgentRunner) tools.Result {
+// dispatchThree sends one three-child fan-out through the unified dispatch tool.
+func dispatchThree(t *testing.T, _ string, runner SubAgentRunner) tools.Result {
 	t.Helper()
 	f, _ := fixtureWithRoles(t, runner, agents.Definition{Name: "writer", Role: "Writer", EnableWriteTools: true})
-	var invoke, spawn []map[string]any
+	var tasks []map[string]any
 	for _, label := range []string{"first", "second", "third"} {
-		invoke = append(invoke, map[string]any{"type_name": "writer", "role": label, "prompt": "change it"})
-		spawn = append(spawn, map[string]any{"label": label, "prompt": "change it", "type": "writer"})
+		tasks = append(tasks, map[string]any{"label": label, "prompt": "change it", "type": "writer"})
 	}
-	if tool == "invoke_subagent" {
-		return f.call("devcouncil_invoke_subagent", map[string]any{"subagents": invoke})
-	}
-	return f.call("devcouncil_spawn_subagents", map[string]any{"tasks": spawn})
+	return f.call("devcouncil_subagent_dispatch", map[string]any{"tasks": tasks})
 }
 
 // TestBothDispatchersRefuseAFanOutWhoseChildrenCannotFitAlone. Three children at

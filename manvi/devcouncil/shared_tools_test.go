@@ -31,6 +31,12 @@ func TestEverySharedDevCouncilToolIsRegistered(t *testing.T) {
 	// repository, its handlers read only the session's state, and a per-call
 	// root would let a model aim a tool at another checkout; they are not
 	// offered.
+	// Tools intentionally superseded in Manvi's in-process surface without
+	// changing DevCouncil's external MCP contract.
+	intentionallySuperseded := map[string]string{
+		"devcouncil_get_gaps": "superseded by devcouncil_verify_task with fields: [\"gaps\"]",
+	}
+
 	repoRoot := []string{"repo_path", "root"}
 	expectedSessionOmissions := map[string][]string{
 		"devcouncil_get_diff":           append([]string{"task_id", "paths", "staged"}, repoRoot...),
@@ -39,11 +45,13 @@ func TestEverySharedDevCouncilToolIsRegistered(t *testing.T) {
 		"devcouncil_release_task":       append([]string{"task_id", "lease_token"}, repoRoot...),
 		"devcouncil_next_task":          append([]string{"client_id"}, repoRoot...),
 		"devcouncil_verify_task":        append([]string{"task_id", "lease_token"}, repoRoot...),
-		"devcouncil_get_gaps":           append([]string{"task_id"}, repoRoot...),
 		"devcouncil_policy_check_write": append([]string{"task_id"}, repoRoot...),
 	}
 
 	for _, name := range dc.SharedToolNames() {
+		if _, skipped := intentionallySuperseded[name]; skipped {
+			continue
+		}
 		if !f.pipe.Has(name) {
 			t.Errorf("canonical shared tool %q missing from Manvi tool surface", name)
 		}

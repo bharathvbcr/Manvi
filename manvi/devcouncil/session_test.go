@@ -209,10 +209,10 @@ func TestDelegationIsOffAtDepthZero(t *testing.T) {
 		name string
 		args any
 	}{
-		{"devcouncil_spawn_subagents", map[string]any{
+		{"devcouncil_subagent_dispatch", map[string]any{
 			"tasks": []map[string]any{{"label": "a", "prompt": "do a thing"}}}},
-		{"devcouncil_invoke_subagent", map[string]any{
-			"subagents": []map[string]any{{"type_name": "self", "role": "a", "prompt": "do a thing"}}}},
+		{"devcouncil_subagent_dispatch", map[string]any{
+			"tasks": []map[string]any{{"type": "self", "label": "a", "prompt": "do a thing"}}}},
 	} {
 		res := f.call(tc.name, tc.args)
 		if !res.IsError {

@@ -38,9 +38,9 @@ func TestInvokeSubagentCarriesTheRolePlacement(t *testing.T) {
 		EnableWriteTools: true,
 	})
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "local_worker", "role": "worker-1", "prompt": "do the work"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "local_worker", "label": "worker-1", "prompt": "do the work"},
 		},
 	})
 	if res.IsError {
@@ -70,9 +70,9 @@ func TestInvokeSubagentPerCallTierOverridesTheRouting(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "research", "role": "r", "prompt": "survey it", "model": "basic"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "research", "label": "r", "prompt": "survey it", "model": "basic"},
 		},
 	})
 	if res.IsError {
@@ -96,9 +96,9 @@ func TestInvokeSubagentPerCallTierCannotMoveAnOperatorPinnedRole(t *testing.T) {
 		Model: "local/qwen3-27b-mlx",
 	})
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "local_reader", "role": "p", "prompt": "read it", "model": "lite"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "local_reader", "label": "p", "prompt": "read it", "model": "lite"},
 		},
 	})
 	if !res.IsError {
@@ -118,9 +118,9 @@ func TestInvokeSubagentUnknownTypeInherits(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "no_such_role", "role": "r", "prompt": "work"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "no_such_role", "label": "r", "prompt": "work"},
 		},
 	})
 	if res.IsError {
@@ -146,7 +146,7 @@ func TestSpawnSubagentsHonoursAPerTaskType(t *testing.T) {
 		EnableWriteTools: true,
 	})
 
-	res := f.call("devcouncil_spawn_subagents", map[string]any{
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{
 			{"label": "typed", "prompt": "do it", "type": "worker"},
 			{"label": "untyped", "prompt": "do it too"},

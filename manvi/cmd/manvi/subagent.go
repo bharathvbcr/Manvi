@@ -862,7 +862,7 @@ func turnUsage(provider llm.Provider, model string, outcome agent.Outcome) devco
 }
 
 // spawnSubagentsTool is the dispatching tool a child must never be given.
-const spawnSubagentsTool = "devcouncil_spawn_subagents"
+const spawnSubagentsTool = "devcouncil_subagent_dispatch"
 
 // surfaceDeadEnds names the tools a role's own narrowing stranded: offered to
 // the child while the prerequisite they cannot succeed without was removed.

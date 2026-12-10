@@ -13,7 +13,7 @@ func TestSpawnWithAnUnknownRoleDoesNotProduceAWritingChild(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 
-	payload := f.payload("devcouncil_spawn_subagents", map[string]any{
+	payload := f.payload("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{
 			{"label": "reviewer", "prompt": "review it", "type": "critc"},
 		},
@@ -44,7 +44,7 @@ func TestSpawnWithAnUnknownRoleDoesNotProduceAWritingChild(t *testing.T) {
 func TestSpawnWithNoRoleIsNotReportedUnknown(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
-	payload := f.payload("devcouncil_spawn_subagents", map[string]any{
+	payload := f.payload("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{{"label": "plain", "prompt": "do it"}},
 	})
 	if _, present := payload["unknown_types"]; present {
@@ -52,22 +52,21 @@ func TestSpawnWithNoRoleIsNotReportedUnknown(t *testing.T) {
 	}
 }
 
-// invoke has no "no role" reading: an empty type_name is a miss like any other
-// and must not become a writing child.
-func TestInvokeWithAnEmptyRoleNameIsReadOnly(t *testing.T) {
+// An unknown role stays read-only even when the caller explicitly passes read_only: false.
+func TestDispatchWithAnUnknownRoleIgnoresReadOnlyFalse(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
-	payload := f.payload("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{{"role": "reviewer", "prompt": "review it"}},
+	payload := f.payload("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{{"label": "reviewer", "type": "nonexistent", "prompt": "review it", "read_only": false}},
 	})
 	runner.mu.Lock()
 	seen := append([]SubAgentRequest(nil), runner.seen...)
 	runner.mu.Unlock()
 	if len(seen) != 1 || !seen[0].ReadOnly {
-		t.Fatalf("an unnamed role produced a writable child: %v", seen)
+		t.Fatalf("an unknown role produced a writable child: %v", seen)
 	}
 	if unknown, _ := payload["unknown_types"].([]any); len(unknown) != 1 {
-		t.Fatalf("empty type_name not reported: %v", payload)
+		t.Fatalf("unknown type not reported: %v", payload)
 	}
 }
 

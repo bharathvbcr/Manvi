@@ -105,9 +105,9 @@ func TestBuiltInRolesSurviveDynamicSubagentsBeingOff(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := roleFixture(t, dynamicOff(), runner)
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "research", "role": "surveyor", "prompt": "map the package layout"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "research", "label": "surveyor", "prompt": "map the package layout"},
 		},
 	})
 	if res.IsError {

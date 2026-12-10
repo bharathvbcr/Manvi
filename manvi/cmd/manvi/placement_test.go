@@ -220,17 +220,17 @@ func TestRoleModelAndPromptReachTheWire(t *testing.T) {
 			registry: pipeline, systemPrompt: "PARENT PROMPT",
 		})
 
-		subs := []map[string]any{{"type_name": "builder", "role": "builder", "prompt": "build it"}}
+		subs := []map[string]any{{"type": "builder", "label": "builder", "prompt": "build it"}}
 		for i := 0; i < 7; i++ {
-			subs = append(subs, map[string]any{"type_name": "research", "role": "research", "prompt": "survey it"})
+			subs = append(subs, map[string]any{"type": "research", "label": "research", "prompt": "survey it"})
 		}
-		raw, err := json.Marshal(map[string]any{"subagents": subs})
+		raw, err := json.Marshal(map[string]any{"tasks": subs})
 		if err != nil {
 			t.Fatal(err)
 		}
-		res := pipeline.Run(context.Background(), tools.Call{ID: "c1", Name: "devcouncil_invoke_subagent", Arguments: raw})
+		res := pipeline.Run(context.Background(), tools.Call{ID: "c1", Name: "devcouncil_subagent_dispatch", Arguments: raw})
 		if res.IsError {
-			t.Fatalf("invoke_subagent: %s", res.Text)
+			t.Fatalf("subagent_dispatch: %s", res.Text)
 		}
 
 		byModel := map[string]int{}

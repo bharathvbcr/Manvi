@@ -197,15 +197,14 @@ func TestAChildCannotReachAnySubAgentDispatchTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const invokeTool = "devcouncil_invoke_subagent"
-	if !pipeline.Has(invokeTool) || !pipeline.Has(spawnSubagentsTool) {
-		t.Fatalf("the dispatch tools are not registered; this test no longer proves anything")
+	if !pipeline.Has(spawnSubagentsTool) {
+		t.Fatalf("the dispatch tool %s is not registered; this test no longer proves anything", spawnSubagentsTool)
 	}
 
 	p := &scriptedProvider{
 		name: "p", serves: []string{"m"},
 		script: []llm.Response{
-			wantToolCall(invokeTool, `{"subagents":[{"type_name":"self","role":"grandchild","prompt":"go"}]}`),
+			wantToolCall(spawnSubagentsTool, `{"tasks":[{"type":"self","label":"grandchild","prompt":"go"}]}`),
 			endTurn("done"),
 		},
 	}
@@ -218,7 +217,7 @@ func TestAChildCannotReachAnySubAgentDispatchTool(t *testing.T) {
 	}
 
 	offered := offeredTools(t, p)
-	for _, dispatch := range []string{invokeTool, spawnSubagentsTool,
+	for _, dispatch := range []string{spawnSubagentsTool,
 		"devcouncil_define_subagent", "devcouncil_send_message", "devcouncil_manage_subagents", "devcouncil_debate"} {
 		if offered[dispatch] {
 			t.Errorf("a child was offered %s", dispatch)
@@ -226,7 +225,7 @@ func TestAChildCannotReachAnySubAgentDispatchTool(t *testing.T) {
 	}
 	// Absence, not a hidden schema: the child named the tool anyway.
 	if got := toolResultText(t, p); !strings.Contains(got, "was not offered") {
-		t.Errorf("a child that named %s reached something: %q", invokeTool, got)
+		t.Errorf("a child that named %s reached something: %q", spawnSubagentsTool, got)
 	}
 }
 

@@ -217,3 +217,103 @@ func TestDynamicToolActivationAndSearch(t *testing.T) {
 		t.Fatalf("expected 4 active schemas after deactivating nav, got %d", len(r.ActiveSchemas()))
 	}
 }
+
+func TestPerToolLazyActivationAndIdleEviction(t *testing.T) {
+	b := bus.New()
+	r := NewRegistry(b)
+
+	reg := func(name, group string, extended bool, schema string, requires ...string) {
+		if err := r.Register(Tool{
+			Schema:   llm.ToolSchema{Name: name, Description: name + " desc", InputSchema: json.RawMessage(schema)},
+			Group:    group,
+			Extended: extended,
+			ReadOnly: true,
+			Requires: requires,
+			Handler:  func(context.Context, Call) Result { return Result{Text: name + " ok"} },
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reg("devcouncil_code_explore", GroupNav, false, `{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`)
+	reg("devcouncil_code_cypher", GroupNav, true, `{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}`)
+	reg("devcouncil_code_routes", GroupNav, true, `{"type":"object","properties":{"filter":{"type":"string"}}}`)
+	reg("devcouncil_code_dead", GroupNav, true, `{"type":"object","properties":{"include_exempt":{"type":"boolean"}}}`)
+	reg("ext_parent", GroupTask, true, `{"type":"object","properties":{}}`, "ext_dep")
+	reg("ext_dep", GroupTask, true, `{"type":"object","properties":{}}`)
+
+	r.EnableDynamic()
+
+	// Search returns compact parameter hints for inactive Extended tools, and omits them for active tools.
+	summaries := r.Search("code_")
+	byName := map[string]ToolSummary{}
+	for _, s := range summaries {
+		byName[s.Name] = s
+	}
+	if byName["devcouncil_code_explore"].Params != "" {
+		t.Errorf("active core tool should omit params hint, got %q", byName["devcouncil_code_explore"].Params)
+	}
+	if want := "query* (string), limit (integer)"; byName["devcouncil_code_cypher"].Params != want {
+		t.Errorf("cypher params = %q, want %q", byName["devcouncil_code_cypher"].Params, want)
+	}
+	if want := "filter (string)"; byName["devcouncil_code_routes"].Params != want {
+		t.Errorf("routes params = %q, want %q", byName["devcouncil_code_routes"].Params, want)
+	}
+
+	// Activating one specialized GroupNav tool does not activate sibling GroupNav tools.
+	activated, err := r.Activate("devcouncil_code_cypher")
+	if err != nil {
+		t.Fatalf("Activate cypher: %v", err)
+	}
+	if len(activated) != 1 || activated[0] != "devcouncil_code_cypher" {
+		t.Fatalf("activated = %v, want [devcouncil_code_cypher]", activated)
+	}
+	activeNames := map[string]bool{}
+	for _, s := range r.ActiveSchemas() {
+		activeNames[s.Name] = true
+	}
+	if !activeNames["devcouncil_code_cypher"] || !activeNames["devcouncil_code_explore"] {
+		t.Fatalf("expected explore and cypher active, got %v", activeNames)
+	}
+	if activeNames["devcouncil_code_routes"] || activeNames["devcouncil_code_dead"] {
+		t.Fatalf("activating one nav tool must not activate sibling nav tools: %v", activeNames)
+	}
+
+	// Multi-tool activation in a single call.
+	activated, err = r.Activate("devcouncil_code_routes", "ext_parent")
+	if err != nil {
+		t.Fatalf("Activate multiple: %v", err)
+	}
+	if len(activated) != 2 {
+		t.Fatalf("activated = %v, want 2 tools", activated)
+	}
+
+	// Optional idle-schema eviction: keep recently used tools, core tools, and dependencies of active tools.
+	r.SetIdleEvictTurns(2)
+	if evicted := r.AdvanceTurn(); len(evicted) != 0 {
+		t.Fatalf("turn 1 should not evict yet, got %v", evicted)
+	}
+	// Invoke cypher and ext_parent on turn 1 so they stay fresh (ext_dep is protected as ext_parent's prerequisite).
+	if res := r.Run(context.Background(), Call{ID: "1", Name: "devcouncil_code_cypher"}); res.IsError {
+		t.Fatalf("run cypher: %s", res.Text)
+	}
+	if res := r.Run(context.Background(), Call{ID: "2", Name: "ext_parent"}); res.IsError {
+		t.Fatalf("run ext_parent: %s", res.Text)
+	}
+	// Turn 2: devcouncil_code_routes was idle since turn 0 (age 2) -> evicted;
+	// devcouncil_code_explore is core -> kept; devcouncil_code_cypher & ext_parent used at turn 1 -> kept;
+	// ext_dep idle since turn 0 but required by ext_parent -> kept.
+	evicted := r.AdvanceTurn()
+	if len(evicted) != 1 || evicted[0] != "devcouncil_code_routes" {
+		t.Fatalf("turn 2 evicted = %v, want [devcouncil_code_routes]", evicted)
+	}
+	activeNames = map[string]bool{}
+	for _, s := range r.ActiveSchemas() {
+		activeNames[s.Name] = true
+	}
+	for _, want := range []string{"devcouncil_code_explore", "devcouncil_code_cypher", "ext_parent", "ext_dep"} {
+		if !activeNames[want] {
+			t.Errorf("expected %s to remain active after turn 2, got %v", want, activeNames)
+		}
+	}
+}

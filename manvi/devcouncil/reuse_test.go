@@ -182,7 +182,7 @@ func TestCallerReadOnlyBeatsARolesWriteException(t *testing.T) {
 	runner := &recordingRunner{}
 	f := newFixtureRunner(t, runner)
 
-	res := f.call("devcouncil_spawn_subagents", map[string]any{
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
 		"tasks": []map[string]any{
 			{"label": "p1", "prompt": "plan it", "type": "planner"},
 			{"label": "p2", "prompt": "plan it", "type": "planner", "read_only": true},

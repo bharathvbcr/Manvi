@@ -257,14 +257,22 @@ func TestZadv_w24va_EveryVerificationToolCarriesDegradedAsAnEmptyListWhenClean(t
 	if res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"}); res.IsError {
 		t.Fatalf("planned write refused: %s", res.Text)
 	}
-	for _, name := range []string{"devcouncil_verify_task", "devcouncil_get_gaps", "devcouncil_get_next_actions"} {
-		body := f.payload(name, map[string]any{})
+	cases := []struct {
+		label string
+		args  map[string]any
+	}{
+		{"full", map[string]any{}},
+		{"gaps", map[string]any{"fields": []string{"gaps"}}},
+		{"next_actions", map[string]any{"fields": []string{"next_actions"}}},
+	}
+	for _, tc := range cases {
+		body := f.payload("devcouncil_verify_task", tc.args)
 		if body["verdict"] != VerdictPassed {
-			t.Fatalf("%s: setup is not a clean run: %v", name, body)
+			t.Fatalf("%s: setup is not a clean run: %v", tc.label, body)
 		}
 		list, ok := body["degraded"].([]any)
 		if !ok || list == nil || len(list) != 0 {
-			t.Errorf("%s: degraded = %#v (present=%v), want []", name, body["degraded"], ok)
+			t.Errorf("%s: degraded = %#v (present=%v), want []", tc.label, body["degraded"], ok)
 		}
 	}
 }

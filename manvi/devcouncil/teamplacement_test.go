@@ -37,9 +37,9 @@ func TestInvokeSubagentPlacesAChildOnANamedTeamMember(t *testing.T) {
 	runner := newTeamRunner(t, "scout=basic:gemini/gemini-4-hydrogen")
 	f, _ := fixtureWithRoles(t, runner)
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "research", "role": "surveyor", "prompt": "survey it", "model": "scout"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "research", "label": "surveyor", "prompt": "survey it", "model": "scout"},
 		},
 	})
 	if res.IsError {
@@ -61,9 +61,9 @@ func TestInvokeSubagentRefusesAMemberAboveTheRolesCeiling(t *testing.T) {
 	runner := newTeamRunner(t, "fable=advisor:anthropic/claude-fable-5-1,scout=basic:gemini/gemini-4-hydrogen")
 	f, _ := fixtureWithRoles(t, runner)
 
-	res := f.call("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{
-			{"type_name": "research", "role": "r", "prompt": "survey it", "model": "fable"},
+	res := f.call("devcouncil_subagent_dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"type": "research", "label": "r", "prompt": "survey it", "model": "fable"},
 		},
 	})
 	if !res.IsError || !strings.Contains(res.Text, "ceiling") || !strings.Contains(res.Text, "scout") {
