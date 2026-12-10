@@ -358,3 +358,74 @@ func TestGlobalUICommandsWorkWithNoOpenSession(t *testing.T) {
 	}
 	_ = context.Background()
 }
+
+func TestSlashTriggerCursorAtZeroDoesNotPanic(t *testing.T) {
+	for _, binding := range []string{"left", "home", "ctrl+a", "alt+left", "alt+b"} {
+		t.Run("key/"+binding, func(t *testing.T) {
+			a := newSlashTestApp()
+			typeText(a, "/")
+			if a.overlay == nil || a.overlay.Kind != OverlayComplete {
+				t.Fatal("expected OverlayComplete after typing '/'")
+			}
+
+			a.Dispatch(ActionKey{Binding: binding})
+			if got := a.Current().Prompt.cursor; got != 0 {
+				t.Fatalf("after %q: cursor = %d, want 0", binding, got)
+			}
+			if a.overlay != nil {
+				t.Fatalf("after %q at cursor 0: overlay = %+v, want nil", binding, a.overlay)
+			}
+			if got := a.Current().Prompt.Value(); got != "/" {
+				t.Fatalf("after %q: prompt = %q, want \"/\"", binding, got)
+			}
+
+			a.Dispatch(ActionKey{Binding: "right"})
+			if got := a.Current().Prompt.cursor; got != 1 {
+				t.Fatalf("after right: cursor = %d, want 1", got)
+			}
+			if a.overlay == nil || a.overlay.Kind != OverlayComplete {
+				t.Fatalf("after right: overlay = %+v, want OverlayComplete", a.overlay)
+			}
+			if got := a.Current().Prompt.Value(); got != "/" {
+				t.Fatalf("after right: prompt = %q, want \"/\"", got)
+			}
+		})
+	}
+
+	t.Run("set-cursor-zero-then-key", func(t *testing.T) {
+		a := newSlashTestApp()
+		typeText(a, "/check")
+		if a.overlay == nil || a.overlay.Kind != OverlayComplete {
+			t.Fatal("expected OverlayComplete after typing '/check'")
+		}
+		// Match composer mouse click at column 0 (mouse.go), which sets cursor
+		// without immediately calling refreshCompletion.
+		a.Current().Prompt.SetCursor(0)
+		a.Dispatch(ActionKey{Binding: "left"})
+		if a.overlay != nil {
+			t.Fatalf("overlay = %+v, want nil at cursor 0", a.overlay)
+		}
+		if got := a.Current().Prompt.Value(); got != "/check" {
+			t.Fatalf("prompt = %q, want \"/check\"", got)
+		}
+	})
+
+	t.Run("set-cursor-zero-then-paste", func(t *testing.T) {
+		a := newSlashTestApp()
+		typeText(a, "/check")
+		a.Current().Prompt.SetCursor(0)
+		// Empty paste leaves cursor at 0 and still invokes refreshCompletion.
+		a.Dispatch(ActionPaste{Text: ""})
+		if a.overlay != nil {
+			t.Fatalf("overlay = %+v, want nil at cursor 0 after empty paste", a.overlay)
+		}
+		// Non-empty paste before '/' turns buffer into non-slash text without panicking.
+		a.Dispatch(ActionPaste{Text: "run "})
+		if got := a.Current().Prompt.Value(); got != "run /check" {
+			t.Fatalf("prompt = %q, want \"run /check\"", got)
+		}
+		if a.overlay != nil {
+			t.Fatalf("overlay = %+v, want nil after pasting before '/'", a.overlay)
+		}
+	})
+}
