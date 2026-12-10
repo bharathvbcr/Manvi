@@ -468,7 +468,7 @@ func writeFailure(target, what string, err error) tools.Result {
 // as os.WriteFile did, and the permission bits of an existing file are kept.
 func writeUnpinned(full string, data []byte) error {
 	mode := fs.FileMode(0o644)
-	if resolved, err := filepath.EvalSymlinks(full); err == nil {
+	if resolved, err := safefile.ResolvePath(full); err == nil {
 		full = resolved
 		if info, err := os.Stat(full); err == nil {
 			mode = info.Mode().Perm()
@@ -553,6 +553,87 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		decision)
 }
 
+// beforeFlatListDir is a test seam that runs between policy path evaluation and
+// the os.Root directory open in flat listDir, so race tests can deterministically
+// swap a directory for a symlink or junction in that window.
+var beforeFlatListDir = func() {}
+
+// readDirContained opens rel beneath repoRoot through os.Root one component at
+// a time, rejecting any symbolic link or Windows reparse point along the path
+// and verifying directory identity across each OpenRoot step. Entries are
+// returned sorted by name to match os.ReadDir.
+func readDirContained(repoRoot, rel string) ([]fs.DirEntry, error) {
+	realRoot, err := safefile.ResolvePath(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	rootHandle, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer rootHandle.Close()
+
+	cur := rootHandle
+	closeCur := func() {
+		if cur != nil && cur != rootHandle {
+			_ = cur.Close()
+		}
+	}
+	defer func() { closeCur() }()
+
+	clean := path.Clean(filepath.ToSlash(rel))
+	if clean != "." && clean != "" {
+		if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
+			return nil, fmt.Errorf("path %q is outside the repository", rel)
+		}
+		for _, part := range strings.Split(clean, "/") {
+			named, lErr := cur.Lstat(part)
+			if lErr != nil {
+				return nil, lErr
+			}
+			if !named.IsDir() || safefile.IsReparsePoint(named) {
+				return nil, fmt.Errorf("directory component %q is not an ordinary directory", part)
+			}
+			next, oErr := cur.OpenRoot(part)
+			if oErr != nil {
+				return nil, oErr
+			}
+			opened, sErr := next.Stat(".")
+			if sErr != nil {
+				_ = next.Close()
+				return nil, sErr
+			}
+			after, aErr := cur.Lstat(part)
+			if aErr != nil {
+				_ = next.Close()
+				return nil, aErr
+			}
+			if safefile.IsReparsePoint(after) || !os.SameFile(named, opened) || !os.SameFile(after, opened) {
+				_ = next.Close()
+				return nil, fmt.Errorf("directory component %q changed identity or became a link", part)
+			}
+			if cur != rootHandle {
+				_ = cur.Close()
+			}
+			cur = next
+		}
+	}
+
+	dirFile, err := cur.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+	return entries, nil
+}
+
 func (r *Registry) listDir(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
 		Path      string `json:"path"`
@@ -586,7 +667,13 @@ func (r *Registry) listDir(ctx context.Context, call tools.Call) tools.Result {
 	const maxEntries = 500
 
 	if !args.Recursive {
-		dirEntries, err := os.ReadDir(full)
+		beforeFlatListDir()
+		var dirEntries []fs.DirEntry
+		if rel, contained := containedRelOf(r.deps.Root, full); contained {
+			dirEntries, err = readDirContained(r.deps.Root, rel)
+		} else {
+			dirEntries, err = os.ReadDir(full)
+		}
 		if err != nil {
 			return tools.Errorf("reading directory %s: %v", targetPath, err)
 		}
@@ -1423,7 +1510,7 @@ func (p *plainDirs) plain(dir string) bool {
 		return verdict
 	}
 	fi, err := safefile.Lstat(filepath.Join(p.root, filepath.FromSlash(dir)))
-	verdict = err == nil && fi != nil && fi.IsDir() && fi.Mode()&fs.ModeSymlink == 0 && p.plain(path.Dir(dir))
+	verdict = err == nil && fi != nil && fi.IsDir() && !safefile.IsReparsePoint(fi) && p.plain(path.Dir(dir))
 	p.mu.Lock()
 	p.known[dir] = verdict
 	p.mu.Unlock()

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -502,7 +503,7 @@ func hasRefSource(admin string, hashLen int) bool {
 }
 
 func realPath(p string) string {
-	if r, err := filepath.EvalSymlinks(p); err == nil {
+	if r, err := safefile.ResolvePath(p); err == nil {
 		return r
 	}
 	return filepath.Clean(p)

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // ClaudeSandboxConfig describes the lane-scoped filesystem and network rules
@@ -71,7 +72,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	if strings.TrimSpace(cfg.WorktreeRoot) == "" {
 		return nil, errors.New("sandbox: worktree root is required for Claude sandbox settings")
 	}
-	realRoot, err := filepath.EvalSymlinks(cfg.WorktreeRoot)
+	realRoot, err := safefile.ResolvePath(cfg.WorktreeRoot)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: resolving worktree %s: %w", cfg.WorktreeRoot, err)
 	}
@@ -83,7 +84,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		}
 	}
 	if cfg.HomeDir != "" {
-		if realHome, hErr := filepath.EvalSymlinks(cfg.HomeDir); hErr == nil {
+		if realHome, hErr := safefile.ResolvePath(cfg.HomeDir); hErr == nil {
 			cfg.HomeDir = realHome
 		} else {
 			cfg.HomeDir = filepath.Clean(cfg.HomeDir)
