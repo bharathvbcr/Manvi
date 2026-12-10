@@ -777,3 +777,151 @@ func TestUnboundedMaxTokensReliesOnFinishReasonOnly(t *testing.T) {
 		}
 	})
 }
+
+// --- output-cap detection with finish_reason="stop" ---------------------
+
+func toolCallStopSSE(t *testing.T, toolName, args string, completionTokens int) string {
+	t.Helper()
+	var b strings.Builder
+	startFrame, err := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{
+			"delta": map[string]any{
+				"tool_calls": []any{map[string]any{
+					"index":    0,
+					"id":       "call_cap_1",
+					"function": map[string]any{"name": toolName, "arguments": args},
+				}},
+			},
+			"finish_reason": "stop",
+		}},
+		"usage": map[string]any{
+			"prompt_tokens":     128,
+			"completion_tokens": completionTokens,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.WriteString("data: ")
+	b.Write(startFrame)
+	b.WriteString("\n\ndata: [DONE]\n\n")
+	return b.String()
+}
+
+// TestOutputCapWithFinishReasonStopBlocksTruncatedToolCalls verifies that a
+// server emitting finish_reason="stop" at completion_tokens == MaxTokens never
+// dispatches empty, prefix-repaired, or unparseable tool calls.
+func TestOutputCapWithFinishReasonStopBlocksTruncatedToolCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"empty arguments", ""},
+		{"repairable prefix arguments", `{"command":"echo hi"}{"extra":`},
+		{"unparseable arguments", `{"command":"echo hi`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, _ := serveBodies(t, toolCallStopSSE(t, "bash", tc.args, 2048))
+			resp, err := settleRequest(t, adapterAt(url, nil), llm.Request{
+				Model:     "m",
+				MaxTokens: 2048,
+				Tools:     offered("bash"),
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if calls := resp.Message.ToolCalls(); len(calls) != 0 {
+				t.Fatalf("dispatched %d tool call(s) on capped stream: %+v", len(calls), calls)
+			}
+			if resp.Decoding.ArgumentsRepaired {
+				t.Fatalf("ArgumentsRepaired = true on capped stream, want false")
+			}
+			if len(resp.Malformed) != 1 {
+				t.Fatalf("len(Malformed) = %d, want 1 (%+v)", len(resp.Malformed), resp.Malformed)
+			}
+			if !strings.Contains(resp.Malformed[0].Reason, "output limit") {
+				t.Fatalf("Malformed[0].Reason = %q, want output-limit reason", resp.Malformed[0].Reason)
+			}
+			if resp.StopReason != llm.StopEndTurn {
+				t.Fatalf("StopReason = %q, want wire-level %q", resp.StopReason, llm.StopEndTurn)
+			}
+		})
+	}
+}
+
+// TestOutputCapWithCompleteValidArgumentsDispatchesIntact verifies that a valid
+// complete JSON tool call finishing on the exact token of MaxTokensApplied
+// dispatches normally without destructive prefix repair.
+func TestOutputCapWithCompleteValidArgumentsDispatchesIntact(t *testing.T) {
+	url, _ := serveBodies(t, toolCallStopSSE(t, "bash", `{"command":"pwd"}`, 2048))
+	resp, err := settleRequest(t, adapterAt(url, nil), llm.Request{
+		Model:     "m",
+		MaxTokens: 2048,
+		Tools:     offered("bash"),
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	calls := resp.Message.ToolCalls()
+	if len(calls) != 1 {
+		t.Fatalf("len(calls) = %d, want 1 (malformed=%+v)", len(calls), resp.Malformed)
+	}
+	if string(calls[0].Arguments) != `{"command":"pwd"}` {
+		t.Fatalf("arguments = %s, want %s", calls[0].Arguments, `{"command":"pwd"}`)
+	}
+	if resp.Decoding.ArgumentsRepaired {
+		t.Fatalf("ArgumentsRepaired = true, want false")
+	}
+	if len(resp.Malformed) != 0 {
+		t.Fatalf("len(Malformed) = %d, want 0", len(resp.Malformed))
+	}
+	if resp.StopReason != llm.StopToolUse {
+		t.Fatalf("StopReason = %q, want %q", resp.StopReason, llm.StopToolUse)
+	}
+}
+
+// TestBelowOutputCapPreservesEmptyCallAndRepairControl verifies that non-capped
+// streams with finish_reason="stop" continue to dispatch empty zero-argument
+// calls as {} and repair malformed JSON as before.
+func TestBelowOutputCapPreservesEmptyCallAndRepairControl(t *testing.T) {
+	t.Run("empty zero-argument call", func(t *testing.T) {
+		url, _ := serveBodies(t, toolCallStopSSE(t, "pwd", "", 100))
+		resp, err := settleRequest(t, adapterAt(url, nil), llm.Request{
+			Model:     "m",
+			MaxTokens: 2048,
+			Tools:     offered("pwd"),
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 || string(calls[0].Arguments) != "{}" {
+			t.Fatalf("calls = %+v, malformed = %+v, want single {} call", calls, resp.Malformed)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("Malformed = %+v, want none", resp.Malformed)
+		}
+	})
+
+	t.Run("non-truncated malformed JSON is repaired", func(t *testing.T) {
+		url, _ := serveBodies(t, toolCallStopSSE(t, "bash", `{"command":"ls","flag":True,}`, 100))
+		resp, err := settleRequest(t, adapterAt(url, nil), llm.Request{
+			Model:     "m",
+			MaxTokens: 2048,
+			Tools:     offered("bash"),
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 {
+			t.Fatalf("calls = %+v, malformed = %+v, want 1 repaired call", calls, resp.Malformed)
+		}
+		if !resp.Decoding.ArgumentsRepaired {
+			t.Fatalf("ArgumentsRepaired = false, want true")
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("Malformed = %+v, want none", resp.Malformed)
+		}
+	})
+}

@@ -66,6 +66,9 @@ type CallEvidence struct {
 	IDOptional bool
 	// Stop is the settled stop reason of the whole response.
 	Stop StopReason
+	// OutputCapHit is true when the response reached its output token budget
+	// even if the wire reported a normal stop reason.
+	OutputCapHit bool
 }
 
 // CallSettlement is the verdict and what to do with it.
@@ -82,6 +85,18 @@ type CallSettlement struct {
 	// Reason says why a call was not complete, in words fit for a MalformedCall
 	// or an error. It never names a provider: the adapter adds that.
 	Reason string
+}
+
+// HitOutputCap reports whether a response ran to the end of its output budget,
+// either because the wire reported StopMaxTokens or because the output token
+// count reached the bound the request carried. A zero or negative
+// maxTokensApplied means no explicit output bound is known, so stop stands
+// alone.
+func HitOutputCap(stop StopReason, outputTokens, maxTokensApplied int) bool {
+	if stop == StopMaxTokens {
+		return true
+	}
+	return maxTokensApplied > 0 && outputTokens >= maxTokensApplied
 }
 
 // SettleCall is the single rule for what a complete tool call is. A call is
@@ -102,7 +117,7 @@ func SettleCall(e CallEvidence) CallSettlement {
 	if strings.TrimSpace(string(e.ID)) == "" && !e.IDOptional {
 		return unusable("arrived with no id; the result answering it would reference nothing and the next request would be rejected")
 	}
-	limit := e.Stop == StopMaxTokens
+	limit := e.Stop == StopMaxTokens || e.OutputCapHit
 	cut := CallSettlement{Verdict: CallCutByLimit, Reason: fmt.Sprintf(
 		"the arguments were cut off by the output limit after %d bytes and are not a complete JSON object", len(e.Arguments))}
 

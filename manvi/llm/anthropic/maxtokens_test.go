@@ -41,13 +41,17 @@ func quote(s string) string {
 }
 
 func finish(stopReason string) string {
-	return `event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"` + stopReason + `"},"usage":{"output_tokens":4096}}
+	return finishWithTokens(stopReason, 4096)
+}
+
+func finishWithTokens(stopReason string, outputTokens int) string {
+	return fmt.Sprintf(`event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":%q},"usage":{"output_tokens":%d}}
 
 event: message_stop
 data: {"type":"message_stop"}
 
-`
+`, stopReason, outputTokens)
 }
 
 func settle(t *testing.T, body string) (llm.Response, error) {
@@ -125,7 +129,7 @@ func TestACompleteCallBeforeATruncatedOneIsKept(t *testing.T) {
 func TestInvalidArgumentsWithoutAnOutputLimitAreStillAnError(t *testing.T) {
 	for _, stop := range []string{"tool_use", "end_turn"} {
 		t.Run(stop, func(t *testing.T) {
-			resp, err := settle(t, startFrame+toolFrames(0, "toolu_1", `{"path":"a.go","content":"x`, true)+finish(stop))
+			resp, err := settle(t, startFrame+toolFrames(0, "toolu_1", `{"path":"a.go","content":"x`, true)+finishWithTokens(stop, 100))
 			if err == nil {
 				t.Fatalf("settled with calls=%+v malformed=%+v; invalid arguments on a %s stop must fail",
 					resp.Message.ToolCalls(), resp.Malformed, stop)
@@ -140,7 +144,7 @@ func TestInvalidArgumentsWithoutAnOutputLimitAreStillAnError(t *testing.T) {
 // TestAnUnsealedCallWithoutAnOutputLimitIsStillAnError keeps the existing rule
 // for the case where the stream, not the model, lost the framing event.
 func TestAnUnsealedCallWithoutAnOutputLimitIsStillAnError(t *testing.T) {
-	if _, err := settle(t, startFrame+toolFrames(0, "toolu_1", `{"path":"a.go"}`, false)+finish("tool_use")); err == nil {
+	if _, err := settle(t, startFrame+toolFrames(0, "toolu_1", `{"path":"a.go"}`, false)+finishWithTokens("tool_use", 100)); err == nil {
 		t.Fatal("an unsealed call on a tool_use stop was dispatched")
 	}
 }

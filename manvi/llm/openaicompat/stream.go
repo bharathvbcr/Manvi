@@ -623,20 +623,6 @@ func (s *stream) hasExplicitIndex(acc *callAccumulator) bool {
 	return false
 }
 
-// effectiveStopReason returns the stop reason for settling tool calls.
-//
-// Some OpenAI-compatible servers (such as omlx 0.6.2) emit finish_reason="stop"
-// even when generation reached the requested max_tokens cap. Cross-checking
-// reported output usage against maxTokensApplied ensures capped streams skip
-// JSON repair and classify truncated tool calls as cut by the output limit
-// while preserving the wire's raw stopReason on Response.StopReason.
-func (s *stream) effectiveStopReason() llm.StopReason {
-	if s.stopReason == llm.StopMaxTokens || (s.maxTokensApplied > 0 && s.usage.OutputTokens >= s.maxTokensApplied) {
-		return llm.StopMaxTokens
-	}
-	return s.stopReason
-}
-
 func (s *stream) Response() (llm.Response, error) {
 	if s.ctx != nil {
 		if err := s.ctx.Err(); err != nil {
@@ -698,10 +684,10 @@ func (s *stream) Response() (llm.Response, error) {
 	sort.Ints(s.callOrder)
 	// Calls are settled first, together, because whether one may dispatch can
 	// depend on another: two calls sharing an id are both refused.
+	hitCap := llm.HitOutputCap(s.stopReason, s.usage.OutputTokens, s.maxTokensApplied)
 	accs := make([]*callAccumulator, len(s.callOrder))
 	ids := make([]llm.CallID, len(s.callOrder))
 	settlements := make([]llm.CallSettlement, len(s.callOrder))
-	effectiveStop := s.effectiveStopReason()
 	for i, index := range s.callOrder {
 		acc := s.calls[index]
 		if acc == nil {
@@ -724,7 +710,7 @@ func (s *stream) Response() (llm.Response, error) {
 		// because only it knows how the stream ended.
 		raw := acc.args.String()
 		args := raw
-		if strings.TrimSpace(raw) != "" && effectiveStop != llm.StopMaxTokens {
+		if strings.TrimSpace(raw) != "" && !hitCap {
 			repairedArgs, repaired := sanitizeJSONArgumentsReport(raw)
 			if repaired {
 				s.repaired = true
@@ -736,7 +722,7 @@ func (s *stream) Response() (llm.Response, error) {
 		// terminal frame (already required above) is all the framing there is.
 		settlements[i] = llm.SettleCall(llm.CallEvidence{
 			ID: ids[i], Name: acc.name, Arguments: args,
-			Framing: llm.FramingNone, Stop: effectiveStop,
+			Framing: llm.FramingNone, Stop: s.stopReason, OutputCapHit: hitCap,
 		})
 	}
 	llm.RefuseDuplicateIDs(ids, settlements)
