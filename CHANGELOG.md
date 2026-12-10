@@ -44,6 +44,18 @@ under **Unreleased** in the same commit as the code.
   batch); the read result says so. The write-impact lookup
   keeps its 8 s cap, now documented with a measurement.
 
+### Fixed
+
+- `llm/transport`, `llm/anthropic`, `llm/openaicompat`, `llm/gemini`: centralized
+  stream context cancellation in `transport.PreflightStream` /
+  `PreflightStreamContext`, `Client.PostStream`, and `transport.SSE`, and added
+  `ctx.Err()` checks to `anthropic` and `openaicompat` `Next()` and
+  `Response()`. Cancelled preflight calls now close the response body, report
+  `AttemptUnknown` to `AttemptGate` (retaining reservations in
+  `budget.Provider`), and never construct a live stream; `PreflightStream` now
+  synchronizes its timeout callback with `settled`/`expired` flags under `mu` so
+  a late timer can never close an accepted stream body.
+
 
 **The 2026-11-23 land** (one entry per landed lane)
 

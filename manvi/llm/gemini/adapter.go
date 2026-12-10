@@ -158,7 +158,10 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		return nil, err
 	}
 	s := newStream(stream, req.Model, req.MaxTokens)
-	s.ctx = ctx
+	if ctx != nil {
+		s.ctx = ctx
+		s.sse.WithContext(ctx)
+	}
 	return s, nil
 }
 
@@ -701,8 +704,10 @@ func decodeFrame(data []byte) (ev wireEvent, env continuationEnvelope, ok bool) 
 
 func (s *stream) Next() (llm.Chunk, error) {
 	for {
-		if err := s.ctx.Err(); err != nil {
-			return llm.Chunk{}, err
+		if s.ctx != nil {
+			if err := s.ctx.Err(); err != nil {
+				return llm.Chunk{}, err
+			}
 		}
 		if s.closed {
 			return llm.Chunk{}, errStreamClosed
@@ -1220,8 +1225,10 @@ func wireCallID(id llm.CallID) string {
 }
 
 func (s *stream) Response() (llm.Response, error) {
-	if err := s.ctx.Err(); err != nil {
-		return llm.Response{}, err
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			return llm.Response{}, err
+		}
 	}
 	if s.failure != nil {
 		return llm.Response{}, s.failure

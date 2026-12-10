@@ -801,6 +801,7 @@ type Event struct {
 // and put the type inside the JSON, and some terminate with a literal
 // "[DONE]" sentinel while others just close the stream.
 type SSE struct {
+	ctx    context.Context
 	reader *bufio.Reader
 	closer io.Closer
 	// Done is the sentinel payload that terminates the stream, e.g. "[DONE]".
@@ -1229,7 +1230,7 @@ func NewSSEWithLimits(body io.ReadCloser, done string, firstToken, idle time.Dur
 
 // NewSSE wraps a response body.
 func NewSSE(body io.ReadCloser, done string) *SSE {
-	s := &SSE{closer: body, Done: done}
+	s := &SSE{ctx: context.Background(), closer: body, Done: done}
 	// The payloadReader sits under the buffer, not over it, so the watchdog is
 	// re-armed by bytes arriving from the socket rather than by lines being
 	// assembled out of the buffer.
@@ -1244,6 +1245,17 @@ func NewSSE(body io.ReadCloser, done string) *SSE {
 	}
 	s.reader = reader
 	s.reader.Reset(&payloadReader{src: body, sse: s})
+	return s
+}
+
+// WithContext binds ctx to the stream so Next checks ctx.Err() before draining
+// buffered lines. A nil context is treated as context.Background(). Must be
+// called before the first Next.
+func (s *SSE) WithContext(ctx context.Context) *SSE {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.ctx = ctx
 	return s
 }
 
@@ -1435,6 +1447,13 @@ func (s *SSE) Next() (Event, error) {
 	if s.err != nil {
 		return Event{}, s.err
 	}
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			s.err = err
+			s.release()
+			return Event{}, err
+		}
+	}
 	event, err := s.next()
 	if s.err != nil {
 		s.release()
@@ -1449,6 +1468,12 @@ func (s *SSE) next() (Event, error) {
 	var data []byte
 
 	for {
+		if s.ctx != nil {
+			if err := s.ctx.Err(); err != nil {
+				s.err = err
+				return Event{}, err
+			}
+		}
 		line, err := s.readLine()
 		if s.watchdog != nil {
 			if stalled := s.watchdog.stalled(); stalled != nil {
@@ -1456,6 +1481,12 @@ func (s *SSE) next() (Event, error) {
 				// the "use of closed network connection" that closing produced.
 				s.err = stalled
 				return Event{}, s.err
+			}
+		}
+		if s.ctx != nil {
+			if ctxErr := s.ctx.Err(); ctxErr != nil {
+				s.err = ctxErr
+				return Event{}, ctxErr
 			}
 		}
 		if len(line) == 0 && err != nil {
@@ -1723,6 +1754,14 @@ func (c *Client) PostStream(
 		resp, failure := c.attempt(ctx, http.MethodPost, path, payload)
 		if failure == nil {
 			if accept == nil {
+				if err := ctx.Err(); err != nil {
+					_ = resp.Body.Close()
+					failure = &Error{Provider: c.Provider, Attempts: attempt, Err: err, cancelled: true}
+					if accErr := c.finishAttempt(finish, resp, failure, attempt); accErr != nil {
+						return nil, accErr
+					}
+					return nil, failure
+				}
 				if err := c.finishAttempt(finish, resp, nil, attempt); err != nil {
 					return nil, err
 				}
@@ -1730,6 +1769,18 @@ func (c *Client) PostStream(
 			}
 			accepted, rejected := accept(resp)
 			if rejected == nil {
+				if err := ctx.Err(); err != nil {
+					if accepted.Body != nil {
+						_ = accepted.Body.Close()
+					} else {
+						_ = resp.Body.Close()
+					}
+					failure = &Error{Provider: c.Provider, Attempts: attempt, Err: err, cancelled: true}
+					if accErr := c.finishAttempt(finish, resp, failure, attempt); accErr != nil {
+						return nil, accErr
+					}
+					return nil, failure
+				}
 				if err := c.finishAttempt(finish, resp, nil, attempt); err != nil {
 					if accepted.Body != nil {
 						_ = accepted.Body.Close()
