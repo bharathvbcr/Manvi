@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	liveDevmapTestTimeout    = 30 * time.Second
+	liveDevmapTestTimeout     = 30 * time.Second
 	liveDevmapLiteralSentinel = "manvi-live-contract-sentinel"
-	liveDevmapSecretToken    = "LIVE_CONTRACT_TOP_SECRET_VALUE_987654"
+	liveDevmapSecretToken     = "LIVE_CONTRACT_TOP_SECRET_VALUE_987654"
 )
 
 func requireLiveDevmapBinary(t *testing.T) string {
