@@ -147,6 +147,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if err != nil {
 		return err
 	}
+	harnessPosture, _, _ := reg.String(flags.HarnessPosture)
+	weakened := weakenedNames(reg)
 
 	// Announced on stderr, never stdout. A gate that was turned off must not be
 	// silent about it, and a host reading protocol on stdout must not have to
@@ -296,6 +298,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		AllowNeighbors:  neighbors,
 		AllowSameDir:    sameDir,
 		Posture:         posture,
+		PostureTier:     harnessPosture,
+		WeakenedFlags:   weakened,
 		Subsystems:      devmapPool.SubsystemsForRoot,
 		Modules:         modules,
 		Diagnostics:     notes,

@@ -54,11 +54,17 @@ type Server struct {
 	// the process lifetime, because they are operator posture rather than
 	// per-request arguments — a host that could weaken hard rules per call
 	// would make the gate advisory.
-	hardRules       bool
-	hardRulesOrigin string
-	allowNeighbors  bool
-	allowSameDir    bool
-	posture         Posture
+	hardRules        bool
+	hardRulesOrigin  string
+	allowNeighbors   bool
+	allowSameDir     bool
+	posture          Posture
+	postureTier      string
+	weakenedFlags    []string
+	degradedMu       sync.Mutex
+	degradedChecks   []string
+	activeGrantCount int
+	activeGrants     func(root string) int
 	// diagnostics is Options.Diagnostics; nil means os.Stderr.
 	diagnostics io.Writer
 
@@ -115,6 +121,21 @@ type Options struct {
 	// since a process being driven over stdio by another program is by
 	// definition embedded.
 	Posture Posture
+	// PostureTier optionally supplies the operator's canonical harness posture
+	// ("strict", "dev", or "yolo") from flags.HarnessPosture. When empty, it is
+	// derived from Posture and HardRules via ResolvePostureTier.
+	PostureTier string
+	// WeakenedFlags names safety flags off their safest defaults (formatted as
+	// KEY=VALUE (ORIGIN) matching the TUI status bar).
+	WeakenedFlags []string
+	// DegradedChecks seeds checks known to be unable to run at server startup.
+	DegradedChecks []string
+	// ActiveGrantCount seeds the active override grant count for governance
+	// summaries when ActiveGrants is nil or no root is supplied.
+	ActiveGrantCount int
+	// ActiveGrants optionally resolves the active grant count for a repository
+	// root when governance.status is queried with a root parameter.
+	ActiveGrants func(root string) int
 	// Subsystems resolves the repository's subsystem map (code_graph.json) for
 	// policy.check.file's neighbor-scope rung. When nil, the server lazily reads
 	// and caches the root's code_graph.json when present.
@@ -146,12 +167,22 @@ func New(w io.Writer, opts Options) *Server {
 	if w == nil {
 		w = io.Discard
 	}
+	postureTier := ResolvePostureTier(posture, opts.PostureTier, opts.HardRules)
+	weakened := make([]string, len(opts.WeakenedFlags))
+	copy(weakened, opts.WeakenedFlags)
+	degraded := make([]string, len(opts.DegradedChecks))
+	copy(degraded, opts.DegradedChecks)
 	s := &Server{
 		hardRules:         opts.HardRules,
 		hardRulesOrigin:   opts.HardRulesOrigin,
 		allowNeighbors:    opts.AllowNeighbors,
 		allowSameDir:      opts.AllowSameDir,
 		posture:           posture,
+		postureTier:       postureTier,
+		weakenedFlags:     weakened,
+		degradedChecks:    degraded,
+		activeGrantCount:  opts.ActiveGrantCount,
+		activeGrants:      opts.ActiveGrants,
 		subsystems:        opts.Subsystems,
 		defaultOut:        w,
 		out:               bufio.NewWriter(w),
@@ -163,6 +194,7 @@ func New(w io.Writer, opts Options) *Server {
 		OpHello:              func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) },
 		OpPolicyCheckFile:    func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) },
 		OpPolicyCheckCommand: func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) },
+		OpGovernanceStatus:   func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.governanceStatus(raw) },
 		OpCapabilityProbe:    s.probe,
 		OpLocalScan:          s.localScan,
 		OpChatPrepare:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
@@ -197,6 +229,7 @@ var ops = []string{
 	OpHello,
 	OpPolicyCheckFile,
 	OpPolicyCheckCommand,
+	OpGovernanceStatus,
 	OpCapabilityProbe,
 	OpLocalScan,
 	OpChatPrepare,
@@ -537,6 +570,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		}
 	}
 	capability := childenv.Advertised()
+	governance := s.governanceSummary("")
 	return HelloResult{
 		Protocol:                     negotiatedMax,
 		MinProtocol:                  MinProtocolVersion,
@@ -548,6 +582,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		AllowNeighbors:               s.allowNeighbors,
 		AllowSameDir:                 s.allowSameDir,
 		CommandAllowlistDefault:      s.posture.commandAllowlistDefault(),
+		Governance:                   &governance,
 		ManagedProviders:             s.router.managed(),
 		OpLimits:                     s.opLimits(),
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,

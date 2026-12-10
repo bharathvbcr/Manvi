@@ -834,10 +834,11 @@
         <tr><td>Operator escalation (TUI)</td><td>Prompts a modal</td><td>No prompts</td><td>No prompts</td></tr>
         <tr><td>Run classification</td><td>Strict</td><td>Weakened</td><td>Weakened</td></tr>
         <tr><td>Who may grant</td><td>Human / agent</td><td>Human / agent</td><td>Human only</td></tr>
+        <tr><td><code>manvi serve --posture</code></td><td><code>devcouncil</code> (hard rules on)</td><td><code>host</code> (demotes taskless soft rules)</td><td><code>host</code> / <code>devcouncil</code> with hard rules off</td></tr>
       </tbody>
     </table>
     </div>
-    <p class="note">Posture constrains <em>writing</em>, never <em>looking</em>: <code>devcouncil_read_file</code>, <code>devcouncil_list_dir</code>, <code>devcouncil_grep</code> and <code>devcouncil_find_files</code> are limited by root containment alone and never enter the policy gate. A <code>dev</code> run that denied nothing is not evidence that nothing would have been denied, which is why a demoted run is never reported as strictly clean.</p>
+    <p class="note">Posture constrains <em>writing</em>, never <em>looking</em>: <code>devcouncil_read_file</code>, <code>devcouncil_list_dir</code>, <code>devcouncil_grep</code> and <code>devcouncil_find_files</code> are limited by root containment alone and never enter the policy gate. A <code>dev</code> run that denied nothing is not evidence that nothing would have been denied, which is why a demoted run is never reported as strictly clean. Over the sidecar plane, <code>manvi serve</code> maps <code>devcouncil</code> onto <code>strict</code> (when hard rules and flags are intact), <code>host</code> onto <code>dev</code>, and disabled hard rules onto <code>yolo</code>, emitting the same canonical <code>posture_tier</code> and non-strict reasons as the TUI.</p>
   </section>
 
   <section id="simulator">

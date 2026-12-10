@@ -56,7 +56,7 @@ const policyFileDeadline = 10 * time.Second
 // laneFor names the lane op runs on, or "" for inline.
 func laneFor(op string) string {
 	switch op {
-	case OpHello, OpPolicyCheckCommand, OpChatPrepare, OpChatSettle, OpChatForget,
+	case OpHello, OpPolicyCheckCommand, OpGovernanceStatus, OpChatPrepare, OpChatSettle, OpChatForget,
 		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover,
 		OpServeCancel, OpVerifyCancel, OpScanGet, OpScanCancel:
 		// Inline ops perform only in-memory reads/writes or instant cancels:

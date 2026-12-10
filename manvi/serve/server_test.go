@@ -11,12 +11,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
 // roundTrip drives the server over one in-memory stdio pair and returns the
@@ -854,5 +857,161 @@ func TestServerAttachRejectsConcurrentAttachment(t *testing.T) {
 	_ = pw.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("first Attach returned %v", err)
+	}
+}
+
+func TestGovernanceSummaryMatchesTUIStrictSummary(t *testing.T) {
+	cases := []struct {
+		name           string
+		opts           Options
+		wantTier       string
+		wantServe      string
+		wantStrict     bool
+		wantReasons    []string
+		wantGrantCount int
+	}{
+		{
+			name:       "strict devcouncil with hard rules",
+			opts:       Options{HardRules: true, Posture: PostureDevCouncil, PostureTier: flags.PostureStrict},
+			wantTier:   flags.PostureStrict,
+			wantServe:  string(PostureDevCouncil),
+			wantStrict: true,
+		},
+		{
+			name:        "host posture maps to dev tier",
+			opts:        Options{HardRules: true, Posture: PostureHost},
+			wantTier:    flags.PostureDev,
+			wantServe:   string(PostureHost),
+			wantStrict:  false,
+			wantReasons: []string{flags.DescribePosture(flags.PostureDev).Short},
+		},
+		{
+			name: "dev posture does not double count its own weakened flag",
+			opts: Options{
+				HardRules:     true,
+				Posture:       PostureHost,
+				PostureTier:   flags.PostureDev,
+				WeakenedFlags: []string{"harness.posture=dev (default)"},
+			},
+			wantTier:    flags.PostureDev,
+			wantServe:   string(PostureHost),
+			wantStrict:  false,
+			wantReasons: []string{flags.DescribePosture(flags.PostureDev).Short},
+		},
+		{
+			name: "yolo with extra weakened flag, degraded checks, and active grants",
+			opts: Options{
+				HardRules:        false,
+				Posture:          PostureHost,
+				PostureTier:      flags.PostureYolo,
+				WeakenedFlags:    []string{"harness.posture=yolo (cli)", "policy.file.mode=advisory (override)"},
+				DegradedChecks:   []string{"repomap"},
+				ActiveGrantCount: 2,
+			},
+			wantTier:   flags.PostureYolo,
+			wantServe:  string(PostureHost),
+			wantStrict: false,
+			wantReasons: []string{
+				flags.DescribePosture(flags.PostureYolo).Short,
+				"1 safety flag(s) off default",
+				"1 check(s) could not run",
+				"2 override(s) applied",
+			},
+			wantGrantCount: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			responses := roundTrip(t, tc.opts,
+				Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+				Request{ID: "g", Op: OpGovernanceStatus},
+			)
+			if len(responses) != 2 || !responses[0].OK || !responses[1].OK {
+				t.Fatalf("unexpected responses: %+v", responses)
+			}
+			var hello HelloResult
+			if err := json.Unmarshal(responses[0].Result, &hello); err != nil {
+				t.Fatal(err)
+			}
+			if hello.Protocol != ProtocolVersion {
+				t.Fatalf("protocol = %d, want %d", hello.Protocol, ProtocolVersion)
+			}
+			if !slices.Contains(hello.Ops, OpGovernanceStatus) {
+				t.Fatalf("hello ops missing %q: %v", OpGovernanceStatus, hello.Ops)
+			}
+			if hello.Governance == nil {
+				t.Fatal("hello.governance is nil")
+			}
+
+			var gov GovernanceSummary
+			if err := json.Unmarshal(responses[1].Result, &gov); err != nil {
+				t.Fatal(err)
+			}
+			if gov.PostureTier != tc.wantTier || hello.Governance.PostureTier != tc.wantTier {
+				t.Fatalf("posture_tier = %q (hello %q), want %q", gov.PostureTier, hello.Governance.PostureTier, tc.wantTier)
+			}
+			if gov.ServePosture != tc.wantServe {
+				t.Fatalf("serve_posture = %q, want %q", gov.ServePosture, tc.wantServe)
+			}
+			if gov.StrictRun != tc.wantStrict {
+				t.Fatalf("strict_run = %v, want %v", gov.StrictRun, tc.wantStrict)
+			}
+			if gov.ActiveGrantCount != tc.wantGrantCount {
+				t.Fatalf("active_grant_count = %d, want %d", gov.ActiveGrantCount, tc.wantGrantCount)
+			}
+			if !slices.Equal(gov.NonStrictReasons, tc.wantReasons) && (len(gov.NonStrictReasons) != 0 || len(tc.wantReasons) != 0) {
+				t.Fatalf("non_strict_reasons = %v, want %v", gov.NonStrictReasons, tc.wantReasons)
+			}
+
+			// Cross-surface parity: verify exact match with tui.Status.StrictSummary.
+			tuiStrict, tuiWhy := tui.Status{
+				Posture:  gov.PostureTier,
+				Weakened: gov.WeakenedFlags,
+				Degraded: gov.DegradedChecks,
+				Grants:   gov.ActiveGrantCount,
+			}.StrictSummary()
+			if tuiStrict != gov.StrictRun {
+				t.Fatalf("TUI StrictSummary strict = %v, serve strict_run = %v", tuiStrict, gov.StrictRun)
+			}
+			if gotWhy := strings.Join(gov.NonStrictReasons, "; "); gotWhy != tuiWhy {
+				t.Fatalf("serve non_strict_reasons = %q, TUI StrictSummary = %q", gotWhy, tuiWhy)
+			}
+		})
+	}
+}
+
+func TestGovernanceStatusResolvesRootGrantsAndDegradedChecks(t *testing.T) {
+	opts := Options{
+		HardRules:   true,
+		Posture:     PostureDevCouncil,
+		PostureTier: flags.PostureStrict,
+		ActiveGrants: func(root string) int {
+			if root == "/repo/a" {
+				return 3
+			}
+			return 0
+		},
+	}
+	params, err := json.Marshal(GovernanceStatusParams{Root: "/repo/a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses := roundTrip(t, opts,
+		Request{ID: "g1", Op: OpGovernanceStatus},
+		Request{ID: "g2", Op: OpGovernanceStatus, Params: params},
+	)
+	var g1, g2 GovernanceSummary
+	if err := json.Unmarshal(responses[0].Result, &g1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(responses[1].Result, &g2); err != nil {
+		t.Fatal(err)
+	}
+	if !g1.StrictRun || g1.ActiveGrantCount != 0 {
+		t.Fatalf("without root: got %+v, want strict with 0 grants", g1)
+	}
+	if g2.StrictRun || g2.ActiveGrantCount != 3 || len(g2.NonStrictReasons) != 1 || g2.NonStrictReasons[0] != "3 override(s) applied" {
+		t.Fatalf("with root /repo/a: got %+v, want non-strict with 3 overrides", g2)
 	}
 }
