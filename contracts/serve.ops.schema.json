@@ -745,6 +745,10 @@
               "required": true
             }
           }
+        },
+        "user_initiated": {
+          "type": "boolean",
+          "required": false
         }
       }
     },
