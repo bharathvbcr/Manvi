@@ -375,18 +375,17 @@ func advCreate(api *workAPI, ctx context.Context) tools.Result {
 	return api.create(ctx, sess, tools.Call{ID: "c", Arguments: raw})
 }
 
-func TestAdvB31WorkCreateHolderPanicReleasesTheLock(t *testing.T) {
+func TestAdvB31WorkCreateHolderPanicDoesNotBlockSubsequentCreates(t *testing.T) {
 	board := &panicOnceBoard{}
 	api, err := newWorkAPI(board, WorkBinding{RunID: "panicrun"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	api.repo = localRepositoryID
-	api.lockWait = 3 * time.Second
 	func() {
 		defer func() {
 			if recover() == nil {
-				t.Log("the create did not panic: the fixture no longer reaches the board inside the lock")
+				t.Log("the create did not panic: the fixture no longer reaches the board")
 			}
 		}()
 		advCreate(api, context.Background())
@@ -396,7 +395,7 @@ func TestAdvB31WorkCreateHolderPanicReleasesTheLock(t *testing.T) {
 	select {
 	case res := <-done:
 		if strings.Contains(res.Text, "\"busy\"") || strings.Contains(res.Text, "work.busy") || res.Rule == "work.busy" {
-			t.Fatalf("the lock was not released by a panicking holder: %+v", res)
+			t.Fatalf("subsequent create was blocked after a panic: %+v", res)
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("the second create never returned after a holder panicked")
@@ -421,9 +420,8 @@ func (b *slowBoard) Workbench(ctx context.Context, _ string, _ json.RawMessage) 
 
 func (b *slowBoard) Valid(context.Context, string, string) (bool, error) { return true, nil }
 
-// 50 concurrent creates against a parked holder: every one returns (refused
-// busy or finished), none is left waiting, and the injected bound is what ends
-// the wait, not a real two-minute sleep.
+// 50 concurrent creates against a slow store: without a client-side repository
+// lock, all 50 reach the store and return promptly once released.
 func TestAdvB31WorkCreateFiftyConcurrentAllReturn(t *testing.T) {
 	board := &slowBoard{release: make(chan struct{}), entered: make(chan struct{})}
 	api, err := newWorkAPI(board, WorkBinding{RunID: "fiftyrun"})
@@ -431,7 +429,6 @@ func TestAdvB31WorkCreateFiftyConcurrentAllReturn(t *testing.T) {
 		t.Fatal(err)
 	}
 	api.repo = localRepositoryID
-	api.lockWait = 300 * time.Millisecond
 	const n = 50
 	results := make(chan tools.Result, n)
 	var wg sync.WaitGroup
@@ -447,27 +444,21 @@ func TestAdvB31WorkCreateFiftyConcurrentAllReturn(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("no create reached the board")
 	}
-	time.Sleep(1500 * time.Millisecond) // past every waiter's bound
 	close(board.release)
 	allDone := make(chan struct{})
 	go func() { wg.Wait(); close(allDone) }()
 	select {
 	case <-allDone:
 	case <-time.After(30 * time.Second):
-		t.Fatal("a create is still blocked after the holder was released and every wait bound passed")
+		t.Fatal("a create is still blocked after the board was released")
 	}
 	close(results)
-	busy, other := 0, 0
-	for res := range results {
-		if strings.Contains(res.Text, "busy") {
-			busy++
-		} else {
-			other++
-		}
+	count := 0
+	for range results {
+		count++
 	}
-	t.Logf("busy=%d other=%d", busy, other)
-	if busy < n-1 {
-		t.Fatalf("expected the %d waiters to refuse as busy, got busy=%d other=%d", n-1, busy, other)
+	if count != n {
+		t.Fatalf("expected %d results, got %d", n, count)
 	}
 }
 

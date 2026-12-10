@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -528,4 +529,82 @@ func TestWorkspaceContainmentRunsLive(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Text, "ok") {
 		t.Fatalf("worktree write failed under workspace containment: %s", res.Text)
 	}
+}
+
+// Running devcouncil_exec_command under ContainmentSecrets or
+// ContainmentWorkspace must invoke zero refguard git subprocesses (rev-parse,
+// for-each-ref, worktree list, cat-file), while ContainmentOff keeps refguard
+// active as the uncontained fallback.
+func TestExecCommandSkipsRefguardWhenContained(t *testing.T) {
+	// Create a passthrough launcher script so containmentLookup /
+	// workspaceWrapCommand succeed deterministically on any OS (Linux/macOS)
+	// while still exercising the full containedShellArgv + execCommand path.
+	shimDir := t.TempDir()
+	fakeLauncher := filepath.Join(shimDir, "fake-sandbox")
+	if err := os.WriteFile(fakeLauncher, []byte("#!/bin/sh\nshift 2\nexec \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Place a recording git wrapper ahead of real git on PATH to observe every
+	// git subprocess spawned during devcouncil_exec_command.
+	gitLog := filepath.Join(shimDir, "git.log")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("git not found on PATH: %v", err)
+	}
+	fakeGit := filepath.Join(shimDir, "git")
+	gitScript := "#!/bin/sh\necho \"$*\" >> \"" + gitLog + "\"\nexec \"" + realGit + "\" \"$@\"\n"
+	if err := os.WriteFile(fakeGit, []byte(gitScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	oldLookup := containmentLookup
+	oldWrap := workspaceWrapCommand
+	t.Cleanup(func() {
+		containmentLookup = oldLookup
+		workspaceWrapCommand = oldWrap
+	})
+	containmentLookup = func() (string, error) { return fakeLauncher, nil }
+	workspaceWrapCommand = func(_ context.Context, _ sandbox.WorkspaceSpec, argv []string) ([]string, error) {
+		return argv, nil
+	}
+
+	for _, mode := range []string{ContainmentSecrets, ContainmentWorkspace} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+			f.reg.deps.ExecContainment = mode
+			_ = os.Remove(gitLog)
+			t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			res := f.call("devcouncil_exec_command", map[string]string{"command": "echo hello"})
+			if res.IsError || !strings.Contains(res.Text, "hello") {
+				t.Fatalf("%s: echo hello failed: %s", mode, res.Text)
+			}
+			if raw, err := os.ReadFile(gitLog); err == nil && strings.TrimSpace(string(raw)) != "" {
+				t.Fatalf("%s: expected zero git guard subprocesses, got:\n%s", mode, string(raw))
+			}
+			if f.reg.guard.baseline != nil {
+				t.Fatalf("%s: refguard baseline was populated although containment was active", mode)
+			}
+		})
+	}
+
+	t.Run("off_keeps_refguard", func(t *testing.T) {
+		f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+		f.reg.deps.ExecContainment = ContainmentOff
+		_ = os.Remove(gitLog)
+		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		res := f.call("devcouncil_exec_command", map[string]string{"command": "echo hello"})
+		if res.IsError || !strings.Contains(res.Text, "hello") {
+			t.Fatalf("off: echo hello failed: %s", res.Text)
+		}
+		raw, err := os.ReadFile(gitLog)
+		if err != nil || !strings.Contains(string(raw), "for-each-ref") {
+			t.Fatalf("off: expected refguard git subprocesses on uncontained host, got err=%v log=%q", err, string(raw))
+		}
+		if f.reg.guard.baseline == nil {
+			t.Fatalf("off: expected refguard baseline to be recorded on uncontained host")
+		}
+	})
 }

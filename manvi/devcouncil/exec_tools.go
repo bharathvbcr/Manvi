@@ -71,23 +71,28 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		}
 	}
 
-	// The refs as they stand before the shell runs; see refguard.go. A command
-	// string cannot be read well enough to say what it will commit, so the check
-	// is on the refs it leaves behind. Where the refs cannot be recorded in a
-	// repository, nothing runs: an unrecorded start is a check that cannot run.
-	run, err := r.guardBegin(ctx)
-	if err != nil {
-		return unavailable("the ref snapshot taken before the command", err)
-	}
-
 	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
 	// Containment is built after the gate and before anything runs, and an
-	// argv that could not be contained is never run uncontained.
-	argv, err := r.containedShellArgv(cmdCtx, args.Command)
+	// argv that could not be contained is never run uncontained. When OS
+	// containment (secrets or workspace) is verified active for this command,
+	// refguard's per-command git snapshots are skipped; secret-path access is
+	// blocked by the OS sandbox and staged blobs remain scanned on commit.
+	argv, contained, err := r.containedShellArgv(cmdCtx, args.Command)
 	if err != nil {
 		return tools.Errorf("%v", err)
+	}
+
+	var run *guardRun
+	if !contained {
+		// Uncontained fallback: snapshot refs before the shell runs; see
+		// refguard.go. Where refs cannot be recorded in a repository, nothing
+		// runs: an unrecorded start is a check that cannot run.
+		run, err = r.guardBegin(ctx)
+		if err != nil {
+			return unavailable("the ref snapshot taken before the command", err)
+		}
 	}
 
 	start := time.Now()
@@ -95,15 +100,17 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	elapsed := time.Since(start)
 
 	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
-	// After the command however it ended, including a timeout or a failure.
-	violation, between := r.guardFinish(ctx, run, args.Command)
-	if violation != nil {
-		res = violation.withViolation(res)
+	if !contained && run != nil {
+		// After the command however it ended, including a timeout or a failure.
+		violation, between := r.guardFinish(ctx, run, args.Command)
+		if violation != nil {
+			res = violation.withViolation(res)
+		}
+		if between != nil {
+			res = between.withViolation(res)
+		}
+		res.Degraded = append(res.Degraded, run.notes...)
 	}
-	if between != nil {
-		res = between.withViolation(res)
-	}
-	res.Degraded = append(res.Degraded, run.notes...)
 	return res
 }
 

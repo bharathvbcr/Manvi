@@ -109,14 +109,13 @@ type workCaps struct {
 	listLimit                    int
 	checklistEntries             int
 	checklistChars               int
-	countPages                   int
 }
 
 var defaultWorkCaps = workCaps{
 	titleChars: 200, descriptionBytes: 16 << 10, logAppendBytes: 16 << 10, regionBytes: 64 << 10,
 	createsPerTask: 5, writesPerTask: 30,
 	createsPerHour: 10, openProposed: 50,
-	listLimit: 30, checklistEntries: 32, checklistChars: 300, countPages: 20,
+	listLimit: 30, checklistEntries: 32, checklistChars: 300,
 }
 
 const (
@@ -160,35 +159,10 @@ type workAPI struct {
 	// and the put" in front of the code.
 	beforePut func(ctx context.Context)
 
-	// lockWait overrides workLockWait; a test sets it to reach the timeout.
-	lockWait time.Duration
-
 	mu       sync.Mutex
 	repo     string
 	sessions map[*Session]string
-	// storeKey names the store this adapter writes, so the process-wide lock
-	// below is per (store, repository) and two stores that happen to share a
-	// repository id do not serialise each other.
-	storeKey string
 }
-
-// workRepoLocks serialises count-then-create per (store, repository) across every
-// Registry in the process. It is package-level on purpose: two Registries over
-// one store each held their own mutex and could both pass a count that only one
-// of them fits.
-//
-// A lock is a one-slot channel and not a sync.Mutex because a create waiting for
-// it has to be able to give up: a Mutex cannot be abandoned, so a cancelled call
-// sat behind a slow store until the create ahead of it finished.
-var (
-	workRepoLocksMu sync.Mutex
-	workRepoLocks   = map[string]chan struct{}{}
-)
-
-// workLockWait bounds how long one create waits for the repository lock. The
-// create ahead of it is itself bounded, by a store call at a time, so this is
-// the longest a healthy queue is worth waiting out.
-const workLockWait = 2 * time.Minute
 
 func newWorkAPI(board workBoard, binding WorkBinding) (*workAPI, error) {
 	if err := binding.validate(); err != nil {
@@ -204,7 +178,7 @@ func newWorkAPI(board workBoard, binding WorkBinding) (*workAPI, error) {
 	}
 	return &workAPI{
 		board: board, runID: runID, caps: defaultWorkCaps, now: time.Now,
-		sessions: map[*Session]string{}, storeKey: storeKeyOf(board),
+		sessions: map[*Session]string{},
 	}, nil
 }
 
@@ -220,48 +194,6 @@ func (a *workAPI) sessionID(s *Session) string {
 		a.sessions[s] = id
 	}
 	return id
-}
-
-func storeKeyOf(board workBoard) string {
-	if client, isClient := board.(*store.Client); isClient {
-		return client.DB
-	}
-	return ""
-}
-
-func (a *workAPI) repoLock(repo string) chan struct{} {
-	key := a.storeKey + "\x00" + repo
-	workRepoLocksMu.Lock()
-	defer workRepoLocksMu.Unlock()
-	lock, ok := workRepoLocks[key]
-	if !ok {
-		lock = make(chan struct{}, 1)
-		workRepoLocks[key] = lock
-	}
-	return lock
-}
-
-// lockRepo takes the repository's lock, or reports why it did not: the call was
-// cancelled while waiting, or the wait ran out. The returned release is nil
-// exactly when a refusal is returned.
-func (a *workAPI) lockRepo(ctx context.Context, repo string) (release func(), refused *tools.Result) {
-	lock := a.repoLock(repo)
-	wait := a.lockWait
-	if wait <= 0 {
-		wait = workLockWait
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case lock <- struct{}{}:
-		return func() { <-lock }, nil
-	case <-ctx.Done():
-		res := refuse("cancelled", "the call was cancelled while it waited for another proposal to this repository to finish; nothing was written")
-		return nil, &res
-	case <-timer.C:
-		res := refuse("busy", "another proposal to this repository did not finish in time, so this one was not attempted; nothing was written")
-		return nil, &res
-	}
 }
 
 // --- refusals ---
@@ -306,6 +238,18 @@ func storeRefusal(what string, err error) tools.Result {
 			return refuse("request_conflict", "the store already holds a different request under this host-minted request id; nothing was written and this is not retried as a new write")
 		case "not_found":
 			return notFound()
+		case "cap_exceeded":
+			var extra []any
+			if refusal.Cap != "" {
+				extra = append(extra, "cap", refusal.Cap)
+			}
+			if refusal.Limit != nil {
+				extra = append(extra, "limit", int(*refusal.Limit))
+			}
+			if refusal.Current != nil {
+				extra = append(extra, "got", int(*refusal.Current))
+			}
+			return refuse("cap_exceeded", refusal.Message, extra...)
 		}
 		return refuse("store_refused", fmt.Sprintf("%s was refused by the store: %s", what, refusal.Code), "store_code", refusal.Code)
 	}
@@ -845,37 +789,6 @@ func (a *workAPI) create(ctx context.Context, sess *Session, call tools.Call) to
 		return *refused
 	}
 
-	// Count-then-create is one critical section per repository, so two
-	// concurrent creates cannot both pass a check that only one of them fits.
-	release, refused := a.lockRepo(ctx, repo)
-	if refused != nil {
-		return *refused
-	}
-	defer release()
-
-	own, refused := a.ownTaskIfMapped(ctx, repo, state)
-	if refused != nil {
-		return *refused
-	}
-	var ownRegion logRegion
-	var ownStats regionStats
-	if own != nil {
-		var err error
-		if ownRegion, err = findLogRegion(own.Logs); err != nil {
-			return refuse("log_region_damaged", err.Error())
-		}
-		ownStats = statsOf(own.Logs, ownRegion)
-		if ownStats.creates+1 > a.caps.createsPerTask {
-			return capRefusal("created_tasks_per_task", a.caps.createsPerTask, ownStats.creates+1)
-		}
-		if ownStats.entries+1 > a.caps.writesPerTask {
-			return capRefusal("writes_per_task", a.caps.writesPerTask, ownStats.entries+1)
-		}
-	}
-	if refused := a.checkRepositoryCaps(ctx, repo); refused != nil {
-		return *refused
-	}
-
 	itemID, err := a.newItemID()
 	if err != nil {
 		return unavailable("minting a task id", err)
@@ -888,26 +801,9 @@ func (a *workAPI) create(ctx context.Context, sess *Session, call tools.Call) to
 		return refuse("request_replayed", "a task already exists under the host-minted id; this is a replay, not a new write")
 	}
 
-	if own != nil {
-		reserveReq, refused := a.requestID(sess, "reserve", own.ID, own.Revision, map[string]string{"create": itemID})
-		if refused != nil {
-			return *refused
-		}
-		if ownStats.reqs[reserveReq] {
-			return refuse("request_replayed", "this request id is already recorded in the task's agent log; it is not applied again", "request_id", reserveReq)
-		}
-		entry := a.entryPrefix(sess, "create", reserveReq) + " created backlog task " + itemID
-		if ownStats.bytes+len(entry)+1 > a.caps.regionBytes {
-			return capRefusal("agent_log_bytes", a.caps.regionBytes, ownStats.bytes+len(entry)+1)
-		}
-		// The own task's audit line is written before the task it names, so a
-		// failure leaves a counted slot that nothing used rather than a task the
-		// budget never saw. That bias is the safe one.
-		body := own.resend(reserveReq, own.Status)
-		body["logs"] = appendLogEntry(own.Logs, ownRegion, entry)
-		if _, refused := a.put(ctx, sess, state, body); refused != nil {
-			return *refused
-		}
+	own, refused := a.reserveCreateSlot(ctx, sess, state, repo, itemID)
+	if refused != nil {
+		return *refused
 	}
 
 	req, refused := a.requestID(sess, "create", itemID, 0, map[string]any{"title": title, "description": description, "checklist": checklist})
@@ -928,6 +824,11 @@ func (a *workAPI) create(ctx context.Context, sess *Session, call tools.Call) to
 		"repository_ids": []string{repo}, "primary_repository_id": repo,
 		"locked_fields": []string{"title", "description"},
 		"logs":          newLogBlock(origin),
+		"caps": map[string]any{
+			"label":                           agentProposedLabel,
+			"open_proposed_per_repository":    a.caps.openProposed,
+			"created_per_repository_per_hour": a.caps.createsPerHour,
+		},
 	}
 	if len(entries) > 0 {
 		body["checklist"] = entries
@@ -940,6 +841,58 @@ func (a *workAPI) create(ctx context.Context, sess *Session, call tools.Call) to
 		"ok": true, "id": itemID, "revision": receiptRevision(receipt), "request_id": req,
 		"status": "backlog", "enhancement_queued": receipt["automatic_enhancement_queued"] == true,
 	})
+}
+
+// reserveCreateSlot records the creation in the session's own task audit log
+// before the new task is written, so a subsequent failure leaves a counted slot
+// that nothing used rather than an uncounted task. Concurrent creates sharing
+// the same own task retry on stale_revision, re-reading the task and re-checking
+// all per-task caps on each attempt.
+func (a *workAPI) reserveCreateSlot(ctx context.Context, sess *Session, state SessionState, repo, itemID string) (*boardItem, *tools.Result) {
+	const maxAttempts = 16
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		own, refused := a.ownTaskIfMapped(ctx, repo, state)
+		if refused != nil || own == nil {
+			return own, refused
+		}
+		ownRegion, err := findLogRegion(own.Logs)
+		if err != nil {
+			res := refuse("log_region_damaged", err.Error())
+			return nil, &res
+		}
+		ownStats := statsOf(own.Logs, ownRegion)
+		if ownStats.creates+1 > a.caps.createsPerTask {
+			res := capRefusal("created_tasks_per_task", a.caps.createsPerTask, ownStats.creates+1)
+			return nil, &res
+		}
+		if ownStats.entries+1 > a.caps.writesPerTask {
+			res := capRefusal("writes_per_task", a.caps.writesPerTask, ownStats.entries+1)
+			return nil, &res
+		}
+		reserveReq, refused := a.requestID(sess, "reserve", own.ID, own.Revision, map[string]string{"create": itemID})
+		if refused != nil {
+			return nil, refused
+		}
+		if ownStats.reqs[reserveReq] {
+			res := refuse("request_replayed", "this request id is already recorded in the task's agent log; it is not applied again", "request_id", reserveReq)
+			return nil, &res
+		}
+		entry := a.entryPrefix(sess, "create", reserveReq) + " created backlog task " + itemID
+		if ownStats.bytes+len(entry)+1 > a.caps.regionBytes {
+			res := capRefusal("agent_log_bytes", a.caps.regionBytes, ownStats.bytes+len(entry)+1)
+			return nil, &res
+		}
+		body := own.resend(reserveReq, own.Status)
+		body["logs"] = appendLogEntry(own.Logs, ownRegion, entry)
+		_, refused = a.put(ctx, sess, state, body)
+		if refused == nil {
+			return own, nil
+		}
+		if refused.Rule != "work.stale_revision" || attempt == maxAttempts-1 {
+			return nil, refused
+		}
+	}
+	return nil, nil
 }
 
 func (a *workAPI) newItemID() (string, error) {
@@ -963,101 +916,6 @@ func (a *workAPI) ownTaskIfMapped(ctx context.Context, repo string, state Sessio
 		return nil, nil
 	}
 	return item, nil
-}
-
-// checkRepositoryCaps enforces the repository-wide bounds from the store, not
-// from a counter beside it: the open agent-proposed backlog tasks, and the
-// agent-proposed tasks touched in the last hour (an upper bound on those
-// created, because an edit moves a task's update time forward). A count the
-// listing could not complete refuses; it is never read as zero.
-//
-// The open-proposal cap counts the tasks in "backlog" that still carry the
-// agent-proposed label. Security impact: this does not widen agent access, and
-// it is stricter than the inbox count it replaces. A proposal a person parks in
-// the backlog keeps counting until it moves to Ready or Done, or the label is
-// removed; the old inbox count dropped it as soon as it was triaged into the
-// backlog. The scan now pages through the whole backlog (countPages x listLimit
-// = 600 items) before it refuses with count_unavailable, so a backlog larger
-// than that refuses creation rather than being guessed at.
-func (a *workAPI) checkRepositoryCaps(ctx context.Context, repo string) *tools.Result {
-	open, complete, err := a.countProposed(ctx, repo, "backlog", 0)
-	if err != nil {
-		res := unavailable("open agent-proposed count", err)
-		return &res
-	}
-	if open >= a.caps.openProposed {
-		res := refuse("cap_exceeded",
-			fmt.Sprintf("cap open_proposed_per_repository exceeded: %d of %d open agent-proposed backlog tasks; nothing was written", open, a.caps.openProposed),
-			"cap", "open_proposed_per_repository", "limit", a.caps.openProposed, "got", open)
-		return &res
-	}
-	if !complete {
-		res := refuse("count_unavailable", "the backlog is too large to count agent-proposed tasks completely, so creation is refused rather than guessed", "cap", "open_proposed_per_repository")
-		return &res
-	}
-	cutoff := a.now().Add(-time.Hour).Unix()
-	recent, complete, err := a.countProposed(ctx, repo, "", cutoff)
-	if err != nil {
-		res := unavailable("hourly agent-proposed count", err)
-		return &res
-	}
-	if recent >= a.caps.createsPerHour {
-		res := refuse("cap_exceeded",
-			fmt.Sprintf("cap created_per_repository_per_hour exceeded: %d of %d in the last hour; nothing was written", recent, a.caps.createsPerHour),
-			"cap", "created_per_repository_per_hour", "limit", a.caps.createsPerHour, "got", recent)
-		return &res
-	}
-	if !complete {
-		res := refuse("count_unavailable", "the board is too large to count the last hour's agent-proposed tasks completely, so creation is refused rather than guessed", "cap", "created_per_repository_per_hour")
-		return &res
-	}
-	return nil
-}
-
-// countProposed pages the repository's live tasks and counts those carrying the
-// agent-proposed label. items.list has no label filter, so the filter is
-// client-side. With a status it reads that status; with a cutoff it reads by
-// recent update and stops at the first task older than the cutoff. complete is
-// false when the page bound ran out first.
-func (a *workAPI) countProposed(ctx context.Context, repo, status string, cutoff int64) (int, bool, error) {
-	count := 0
-	var cursor json.RawMessage
-	for page := 0; page < a.caps.countPages; page++ {
-		req := map[string]any{"repository_id": repo, "deleted": false, "limit": a.caps.listLimit}
-		if status != "" {
-			req["status"] = status
-		} else {
-			req["order"] = "updated"
-		}
-		if len(cursor) > 0 && string(cursor) != "null" {
-			req["cursor"] = cursor
-		}
-		raw, err := a.call(ctx, "items.list", req)
-		if err != nil {
-			return 0, false, err
-		}
-		var reply struct {
-			Items      []boardItem     `json:"items"`
-			HasMore    bool            `json:"has_more"`
-			NextCursor json.RawMessage `json:"next_cursor"`
-		}
-		if err := json.Unmarshal(raw, &reply); err != nil {
-			return 0, false, err
-		}
-		for _, item := range reply.Items {
-			if cutoff > 0 && item.UpdatedAt < cutoff {
-				return count, true, nil
-			}
-			if slices.Contains(item.Labels, agentProposedLabel) {
-				count++
-			}
-		}
-		if !reply.HasMore {
-			return count, true, nil
-		}
-		cursor = reply.NextCursor
-	}
-	return count, false, nil
 }
 
 // --- update the agent's own task ---

@@ -211,26 +211,27 @@ func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, ar
 // containedShellArgv is the argv exec_command runs for command under mode.
 // Anything other than off, secrets, or workspace is refused, as is a host that
 // cannot contain: the command is not run, and the message says containment was
-// unavailable.
-func (r *Registry) containedShellArgv(ctx context.Context, command string) ([]string, error) {
+// unavailable. The returned boolean is true only when OS containment
+// (ContainmentSecrets or ContainmentWorkspace) is verified active for argv.
+func (r *Registry) containedShellArgv(ctx context.Context, command string) ([]string, bool, error) {
 	argv := []string{"sh", "-c", command}
 	switch r.deps.ExecContainment {
 	case "", ContainmentOff:
-		return argv, nil
+		return argv, false, nil
 	case ContainmentSecrets:
 		wrapped, err := containArgv(ctx, r.deps.Root, r.matcher(), argv)
 		if err != nil {
-			return nil, fmt.Errorf("secret-file containment is on (harness.exec_containment=secrets) but unavailable: %w; "+
+			return nil, false, fmt.Errorf("secret-file containment is on (harness.exec_containment=secrets) but unavailable: %w; "+
 				"the command was not run", err)
 		}
-		return wrapped, nil
+		return wrapped, true, nil
 	case ContainmentWorkspace:
 		wrapped, err := workspaceContainArgv(ctx, r.deps.Root, r.matcher(), argv)
 		if err != nil {
-			return nil, fmt.Errorf("workspace containment is on (harness.exec_containment=workspace) but unavailable: %w; "+
+			return nil, false, fmt.Errorf("workspace containment is on (harness.exec_containment=workspace) but unavailable: %w; "+
 				"the command was not run", err)
 		}
-		return wrapped, nil
+		return wrapped, true, nil
 	}
-	return nil, errors.New("harness.exec_containment has an unknown value " + r.deps.ExecContainment + "; the command was not run")
+	return nil, false, errors.New("harness.exec_containment has an unknown value " + r.deps.ExecContainment + "; the command was not run")
 }

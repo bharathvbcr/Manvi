@@ -3,25 +3,23 @@ package devcouncil
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // parkedBoard answers every liveness check and parks every Workbench call
-// until released, standing for a store that is slow to answer. entered is
-// closed when the first Workbench call arrives.
+// until released, standing for a store that is slow to answer.
 type parkedBoard struct {
 	release chan struct{}
 	entered chan struct{}
 	once    sync.Once
-
-	mu     sync.Mutex
-	valids int
-	valid2 chan struct{}
 }
 
 func (b *parkedBoard) Workbench(ctx context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
@@ -35,64 +33,15 @@ func (b *parkedBoard) Workbench(ctx context.Context, _ string, _ json.RawMessage
 }
 
 func (b *parkedBoard) Valid(context.Context, string, string) (bool, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.valids++
-	if b.valids == 2 {
-		close(b.valid2)
-	}
 	return true, nil
 }
 
-// The wait for the lock is bounded too: a create that cannot get it in time
-// refuses as busy and writes nothing.
-func TestWorkCreateWaitingForTheRepositoryLockTimesOut(t *testing.T) {
-	board := &parkedBoard{release: make(chan struct{}), entered: make(chan struct{}), valid2: make(chan struct{})}
-	api, err := newWorkAPI(board, WorkBinding{RunID: "lockrun"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	api.repo = localRepositoryID
-	api.lockWait = 100 * time.Millisecond
-	create := func(ctx context.Context) tools.Result {
-		sess := &Session{}
-		sess.adopt("task-1", "token", "owner")
-		raw, _ := json.Marshal(map[string]string{"title": "a proposal"})
-		return api.create(ctx, sess, tools.Call{ID: "c", Arguments: raw})
-	}
-	firstDone := make(chan struct{})
-	go func() {
-		defer close(firstDone)
-		create(context.Background())
-	}()
-	t.Cleanup(func() {
-		close(board.release)
-		<-firstDone
-	})
-	select {
-	case <-board.entered:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the first create never reached the board")
-	}
-	second := make(chan tools.Result, 1)
-	go func() { second <- create(context.Background()) }()
-	select {
-	case res := <-second:
-		if !res.IsError || !strings.Contains(res.Text, "busy") {
-			t.Fatalf("a create that could not get the lock did not refuse as busy: %+v", res)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the wait for the repository lock was not bounded")
-	}
-}
-
-// The repository lock is held across the store calls of a create. A second
-// create waiting for it has to be able to give up when its call is cancelled; a
-// bare sync.Mutex.Lock cannot, so the cancelled call sat behind a slow store
-// until the first create finished.
-func TestWorkCreateWaitingForTheRepositoryLockHonoursCancellation(t *testing.T) {
-	board := &parkedBoard{release: make(chan struct{}), entered: make(chan struct{}), valid2: make(chan struct{})}
-	api, err := newWorkAPI(board, WorkBinding{RunID: "lockrun"})
+// Without a process-wide repository lock, a slow create does not block a
+// second create from reaching the store, and cancelling a create's context
+// returns promptly.
+func TestWorkCreateHonoursCancellationWithoutRepoLock(t *testing.T) {
+	board := &parkedBoard{release: make(chan struct{}), entered: make(chan struct{})}
+	api, err := newWorkAPI(board, WorkBinding{RunID: "cancelrun"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,21 +77,106 @@ func TestWorkCreateWaitingForTheRepositoryLockHonoursCancellation(t *testing.T) 
 	defer cancel()
 	second := make(chan tools.Result, 1)
 	go func() { second <- create(ctx) }()
-	select {
-	case <-board.valid2:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the second create never passed its liveness check")
-	}
-	// It is past every check that reads ctx and is now waiting for the lock.
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	cancel()
 
 	select {
 	case res := <-second:
-		if !res.IsError || !strings.Contains(res.Text, "cancelled") {
+		if !res.IsError || !strings.Contains(strings.ToLower(res.Text), "cancel") {
 			t.Fatalf("the cancelled create did not report cancellation: %+v", res)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("a cancelled create stayed blocked on the repository lock while another create held it")
+		t.Fatal("a cancelled create did not return promptly")
+	}
+}
+
+// Cross-process cap accuracy relies on SQLite transaction isolation in dc-store,
+// not in-memory Go locks. Two separate store.Client instances (each spawning its
+// own dcstore subprocess) racing on the same SQLite database cannot both exceed
+// open_proposed_per_repository or created_per_repository_per_hour.
+func TestWorkCreateSeparateStoreProcessesCannotExceedCaps(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		openCap   int
+		hourlyCap int
+		wantCap   string
+	}{
+		{"open_proposed_per_repository", 1, 50, "open_proposed_per_repository"},
+		{"created_per_repository_per_hour", 50, 1, "created_per_repository_per_hour"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			envA := f.workEnvFor(t, "procA")
+			// Separate store.Client pointing at the exact same SQLite DB spawns
+			// an independent dcstore process with no shared Go state.
+			clientB := store.New(envA.store.Binary, envA.store.DB)
+			t.Cleanup(clientB.Close)
+
+			depsB := f.reg.deps
+			depsB.Store = clientB
+			depsB.Work = &WorkBinding{RunID: "procB"}
+			regB, err := New(depsB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pipeB := tools.NewRegistry(bus.New())
+			if err := regB.Register(pipeB); err != nil {
+				t.Fatal(err)
+			}
+
+			envA.seed("T2", "")
+			envA.checkout("TASK-001")
+			chkArgs, _ := json.Marshal(map[string]string{"task_id": "T2", "owner": "owner-b"})
+			if res := pipeB.Run(context.Background(), tools.Call{ID: "chk", Name: "devcouncil_checkout_task", Arguments: chkArgs}); res.IsError {
+				t.Fatalf("checkout T2 for process B failed: %s", res.Text)
+			}
+
+			envA.api.caps.openProposed, envA.api.caps.createsPerHour = tc.openCap, tc.hourlyCap
+			envA.api.caps.createsPerTask, envA.api.caps.writesPerTask = 100, 100
+			regB.work.caps.openProposed, regB.work.caps.createsPerHour = tc.openCap, tc.hourlyCap
+			regB.work.caps.createsPerTask, regB.work.caps.writesPerTask = 100, 100
+
+			start := make(chan struct{})
+			results := make([]tools.Result, 4)
+			var wg sync.WaitGroup
+			for i := 0; i < 4; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					raw, _ := json.Marshal(map[string]string{"title": "cross-proc-" + strconv.Itoa(idx)})
+					call := tools.Call{ID: "w1", Name: "work_create_item", Arguments: raw}
+					if idx%2 == 0 {
+						results[idx] = envA.pipe.Run(context.Background(), call)
+					} else {
+						results[idx] = pipeB.Run(context.Background(), call)
+					}
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+
+			created, capped := 0, 0
+			for _, res := range results {
+				if !res.IsError {
+					created++
+					continue
+				}
+				var p refusalPayload
+				if err := json.Unmarshal([]byte(res.Text), &p); err != nil {
+					t.Fatalf("unexpected non-JSON refusal: %q", res.Text)
+				}
+				if p.Error != "cap_exceeded" || p.Cap != tc.wantCap {
+					t.Errorf("unexpected refusal: %+v, want cap_exceeded/%s", p, tc.wantCap)
+				}
+				capped++
+			}
+			if created != 1 || capped != 3 {
+				t.Fatalf("got created=%d capped=%d across 4 concurrent cross-process creates at cap=1", created, capped)
+			}
+			if got := len(envA.agentProposed()); got != 1 {
+				t.Fatalf("store holds %d agent-proposed items, want 1", got)
+			}
+		})
 	}
 }

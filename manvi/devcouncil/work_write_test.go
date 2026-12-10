@@ -903,21 +903,29 @@ func TestWorkOpenProposalCapCountsLabelledBacklogTasks(t *testing.T) {
 	env.success(env.call("work_create_item", map[string]string{"title": "after a move to ready"}))
 }
 
-// A backlog too large to count completely refuses creation rather than being
-// guessed at, and says "backlog".
-func TestWorkOpenProposalCountRefusesAnIncompleteBacklog(t *testing.T) {
+// A repository with more than 600 plain backlog items succeeds when open
+// proposals are below openProposed, refuses with cap_exceeded at the limit, and
+// issues zero client-side items.list scans.
+func TestWorkOpenProposalCapWorksPast600BacklogItems(t *testing.T) {
 	env := newWorkEnv(t, "run1")
-	env.api.caps.listLimit, env.api.caps.countPages = 2, 1
+	env.api.caps.openProposed, env.api.caps.createsPerTask, env.api.caps.writesPerTask = 2, 100, 100
 	env.checkout("TASK-001")
-	for _, id := range []string{"b1", "b2", "b3"} {
-		env.seed(id, "")
-		env.hostPut(id, map[string]any{"status": "backlog"})
+	for i := 0; i < 605; i++ {
+		id := "b" + strconv.Itoa(i)
+		req := fmt.Sprintf(`{"request_id":"seed-%s","id":"%s","expected_revision":0,"title":"plain %s","status":"backlog","repository_ids":["this-repo"],"primary_repository_id":"this-repo"}`, id, id, id)
+		env.workbench("items.put", req)
 	}
-	p := env.refusal(env.call("work_create_item", map[string]string{"title": "x"}))
-	if p.Error != "count_unavailable" || p.Cap != "open_proposed_per_repository" {
-		t.Fatalf("an uncountable backlog answered %+v, want count_unavailable", p)
+	env.board.reset()
+	env.success(env.call("work_create_item", map[string]string{"title": "prop 1"}))
+	env.success(env.call("work_create_item", map[string]string{"title": "prop 2"}))
+	p := env.refusal(env.call("work_create_item", map[string]string{"title": "prop 3"}))
+	if p.Error != "cap_exceeded" || p.Cap != "open_proposed_per_repository" || p.Limit != 2 || p.Got != 2 {
+		t.Fatalf("at openProposed=2 with >600 backlog items answered %+v, want cap_exceeded 2/2", p)
 	}
 	if !strings.Contains(p.Message, "backlog") || strings.Contains(strings.ToLower(p.Message), "inbox") {
 		t.Errorf("the refusal names the wrong status: %q", p.Message)
+	}
+	if calls := env.board.called("items.list"); len(calls) != 0 {
+		t.Fatalf("work_create_item issued %d items.list scans, want 0", len(calls))
 	}
 }
