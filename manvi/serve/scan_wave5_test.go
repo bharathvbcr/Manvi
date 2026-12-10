@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -16,109 +15,154 @@ import (
 )
 
 // contractViolations reports every way a JSON value departs from the committed
-// serve contract's description of typeName: a null where the contract does not
-// mark the field nullable, a wrong type, an absent required field, a field the
-// contract does not declare.
+// serve contract's Draft 2020-12 description of typeName: a null where the
+// contract does not allow null, a wrong type, an absent required field, or a
+// field the contract does not declare.
 func contractViolations(t *testing.T, typeName string, raw []byte) []string {
 	t.Helper()
-	committed, err := os.ReadFile(contractPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var contract serveContract
-	if err := json.Unmarshal(committed, &contract); err != nil {
-		t.Fatal(err)
-	}
-	field, ok := contract.Types[typeName]
+	contract := loadCommittedContract(t)
+	schema, ok := contract.Defs[typeName].(map[string]any)
 	if !ok {
-		t.Fatalf("the contract has no type %s", typeName)
+		t.Fatalf("the contract has no $defs.%s", typeName)
 	}
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatal(err)
 	}
 	var out []string
-	checkContractField(typeName, field, v, &out)
+	checkJSONSchema(typeName, schema, contract.Defs, v, &out)
 	return out
 }
 
-func checkContractField(path string, f *contractField, v any, out *[]string) {
-	if f == nil {
+func checkJSONSchema(path string, schema map[string]any, defs map[string]any, v any, out *[]string) {
+	if schema == nil {
 		*out = append(*out, path+": the contract describes no such field")
 		return
 	}
+	if ref, ok := schema["$ref"].(string); ok {
+		const prefix = "#/$defs/"
+		if len(ref) > len(prefix) && ref[:len(prefix)] == prefix {
+			target, _ := defs[ref[len(prefix):]].(map[string]any)
+			checkJSONSchema(path, target, defs, v, out)
+			return
+		}
+	}
+	if anyOf, ok := schema["anyOf"].([]any); ok {
+		for _, branch := range anyOf {
+			var branchOut []string
+			if bm, ok := branch.(map[string]any); ok {
+				checkJSONSchema(path, bm, defs, v, &branchOut)
+				if len(branchOut) == 0 {
+					return
+				}
+			}
+		}
+		*out = append(*out, fmt.Sprintf("%s: value %T matched no anyOf branch", path, v))
+		return
+	}
+	var types []string
+	switch t := schema["type"].(type) {
+	case string:
+		types = []string{t}
+	case []any:
+		for _, e := range t {
+			if s, ok := e.(string); ok {
+				types = append(types, s)
+			}
+		}
+	}
+	if len(types) == 0 {
+		// Empty schema {} accepts any JSON value (e.g. json.RawMessage).
+		return
+	}
+	allows := func(want string) bool {
+		for _, t := range types {
+			if t == want {
+				return true
+			}
+		}
+		return false
+	}
 	if v == nil {
-		if !f.Nullable {
+		if !allows("null") {
 			*out = append(*out, fmt.Sprintf("%s: null, but the contract does not mark it nullable", path))
 		}
 		return
 	}
 	bad := func(want string) { *out = append(*out, fmt.Sprintf("%s: %T, want %s", path, v, want)) }
-	switch f.Type {
-	case "any":
-	case "string":
+	switch {
+	case allows("string"):
 		if _, ok := v.(string); !ok {
 			bad("string")
 		}
-	case "boolean":
+	case allows("boolean"):
 		if _, ok := v.(bool); !ok {
 			bad("boolean")
 		}
-	case "number":
+	case allows("number"):
 		if _, ok := v.(float64); !ok {
 			bad("number")
 		}
-	case "integer":
+	case allows("integer"):
 		if n, ok := v.(float64); !ok || n != math.Trunc(n) {
 			bad("integer")
 		}
-	case "array":
+	case allows("array"):
 		arr, ok := v.([]any)
 		if !ok {
 			bad("array")
 			return
 		}
+		itemSchema, _ := schema["items"].(map[string]any)
 		for i, e := range arr {
-			checkContractField(fmt.Sprintf("%s[%d]", path, i), f.Items, e, out)
+			checkJSONSchema(fmt.Sprintf("%s[%d]", path, i), itemSchema, defs, e, out)
 		}
-	case "map":
-		m, ok := v.(map[string]any)
-		if !ok {
-			bad("map")
-			return
-		}
-		for k, e := range m {
-			checkContractField(path+"."+k, f.Items, e, out)
-		}
-	case "object":
+	case allows("object"):
 		m, ok := v.(map[string]any)
 		if !ok {
 			bad("object")
 			return
 		}
-		names := make([]string, 0, len(f.Fields))
-		for n := range f.Fields {
+		props, hasProps := schema["properties"].(map[string]any)
+		if !hasProps {
+			if addl, ok := schema["additionalProperties"].(map[string]any); ok {
+				for k, e := range m {
+					checkJSONSchema(path+"."+k, addl, defs, e, out)
+				}
+			}
+			return
+		}
+		reqSet := map[string]bool{}
+		if reqRaw, ok := schema["required"].([]any); ok {
+			for _, r := range reqRaw {
+				if s, ok := r.(string); ok {
+					reqSet[s] = true
+				}
+			}
+		}
+		names := make([]string, 0, len(props))
+		for n := range props {
 			names = append(names, n)
 		}
 		sort.Strings(names)
 		for _, n := range names {
-			child := f.Fields[n]
+			child, _ := props[n].(map[string]any)
 			val, present := m[n]
 			if !present {
-				if child != nil && child.Required {
+				if reqSet[n] {
 					*out = append(*out, fmt.Sprintf("%s.%s: required field absent", path, n))
 				}
 				continue
 			}
-			checkContractField(path+"."+n, child, val, out)
+			checkJSONSchema(path+"."+n, child, defs, val, out)
 		}
 		for n := range m {
-			if _, known := f.Fields[n]; !known {
+			if _, known := props[n]; !known {
 				*out = append(*out, fmt.Sprintf("%s.%s: field not declared in the contract", path, n))
 			}
 		}
 	default:
-		*out = append(*out, fmt.Sprintf("%s: unknown contract type %q", path, f.Type))
+		*out = append(*out, fmt.Sprintf("%s: unknown contract types %v", path, types))
 	}
 }
 

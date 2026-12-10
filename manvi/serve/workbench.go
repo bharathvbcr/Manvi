@@ -46,6 +46,44 @@ type EnhancementConfiguration struct {
 	Providers   []string `json:"providers"`
 }
 
+// ManagedActivateParams is work.runs.managed.activate's request.
+type ManagedActivateParams struct {
+	ID      string `json:"id"`
+	Owner   string `json:"owner_id"`
+	Session string `json:"session_id"`
+	PID     int    `json:"process_id"`
+	Birth   string `json:"process_start"`
+}
+
+// ManagedStopParams is work.runs.managed.stop's request.
+type ManagedStopParams struct {
+	ID string `json:"id"`
+}
+
+// ManagedWakeParams is work.runs.managed.wake's request.
+type ManagedWakeParams struct {
+	ID string `json:"id,omitempty"`
+}
+
+// ManagedFollowParams is work.runs.managed.follow's request.
+type ManagedFollowParams struct {
+	ID      string  `json:"id"`
+	Message *string `json:"message,omitempty"`
+}
+
+// ManagedOKResult is the acknowledgment returned by managed stop/wake ops.
+type ManagedOKResult struct {
+	OK bool `json:"ok"`
+}
+
+// WorkbenchItemReply is the canonical single-item reply returned by store-backed
+// workbench operations such as managed activation and enhancement generation.
+type WorkbenchItemReply struct {
+	OK       bool            `json:"ok"`
+	Item     json.RawMessage `json:"item"`
+	Sequence *int64          `json:"sequence,omitempty"`
+}
+
 func (m WorkbenchModule) Configure(r *Router) error {
 	if m.Client == nil {
 		return errors.New("workbench module has no client")
@@ -59,8 +97,18 @@ func (m WorkbenchModule) Configure(r *Router) error {
 	if m.Verify != nil && m.Verify.deps.Client != m.Client {
 		return errors.New("verify runner and host module must share the same profile client")
 	}
+	methodSchemas := store.WorkbenchMethodSchemas()
 	for _, method := range store.WorkbenchMethods() {
-		if err := r.Register("work."+method, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		ms, ok := methodSchemas[method]
+		if !ok {
+			return errors.New("workbench method missing canonical dc-store schema: " + method)
+		}
+		errCodes := append([]string{ErrBadRequest, ErrDependency, ErrBusy}, ms.Errors...)
+		if err := r.RegisterSpec("work."+method, OpSpec{
+			ParamsSchema: ms.ParamsSchema,
+			ResultSchema: ms.ResultSchema,
+			Errors:       errCodes,
+		}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Client.Workbench(ctx, method, raw)
 			if err != nil {
 				return nil, workbenchHostError("workbench", err)
@@ -90,7 +138,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		// repository's capacity. Read from the adapter set itself rather than
 		// restated here: a transcribed list is the drift this exists to stop.
 		r.managedProviders = append([]string(nil), codingagent.ManagedProviders...)
-		if err := r.Register("work.runs.managed.prepare", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTyped[ManagedPrepareParams, ManagedPrepared](r, "work.runs.managed.prepare", []string{
+			ErrBadRequest, ErrDependency, ErrBusy, ErrHarnessBusy, ErrHarnessRefused, ErrHarnessNotFound, ErrHarnessMaterialise,
+		}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Managed.Prepare(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("managed preparation", err)
@@ -99,7 +149,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
-		if err := r.Register("work.runs.managed.activate", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTyped[ManagedActivateParams, WorkbenchItemReply](r, "work.runs.managed.activate", []string{
+			ErrBadRequest, ErrDependency, ErrBusy,
+		}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Managed.Activate(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("managed activation", err)
@@ -108,27 +160,29 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
-		if err := r.Register("work.runs.managed.stop", func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTyped[ManagedStopParams, ManagedOKResult](r, "work.runs.managed.stop", []string{
+			ErrBadRequest, ErrDependency,
+		}, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			if err := m.Managed.Stop(raw); err != nil {
 				return nil, workbenchHostError("managed stop", err)
 			}
-			return struct {
-				OK bool `json:"ok"`
-			}{true}, nil
+			return ManagedOKResult{OK: true}, nil
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(opManagedWake, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTyped[ManagedWakeParams, ManagedOKResult](r, opManagedWake, []string{
+			ErrBadRequest, ErrDependency,
+		}, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			if err := m.Managed.Wake(raw); err != nil {
 				return nil, workbenchHostError("managed wake", err)
 			}
-			return struct {
-				OK bool `json:"ok"`
-			}{true}, nil
+			return ManagedOKResult{OK: true}, nil
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(opManagedFollow, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTyped[ManagedFollowParams, followResult](r, opManagedFollow, []string{
+			ErrBadRequest, ErrDependency,
+		}, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Managed.Follow(raw)
 			if err != nil {
 				return nil, workbenchHostError("managed follow", err)
@@ -137,7 +191,11 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(opManagedContinue, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTyped[ManagedContinueParams, ManagedContinueResult](r, opManagedContinue, []string{
+			ErrBadRequest, ErrDependency, ErrBusy,
+			ErrContinueUnsupported, ErrTurnInFlight, ErrContinueLimit, ErrContinueRate,
+			ErrContinueUnresolved, ErrContinuePending, ErrRunEnded,
+		}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Managed.Continue(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("managed continue", err)
@@ -147,7 +205,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			return err
 		}
 	}
-	if err := r.Register(OpTasksSuggest, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTyped[SuggestParams, SuggestResult](r, OpTasksSuggest, []string{
+		ErrBadRequest, ErrDependency, ErrBusy,
+	}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		result, err := Suggest(ctx, m.Client, raw)
 		if err != nil {
 			return nil, workbenchHostError("task suggestion", err)
@@ -156,7 +216,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 	}); err != nil {
 		return err
 	}
-	if err := r.Register(OpTasksOrganize, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTyped[OrganizeParams, OrganizeResult](r, OpTasksOrganize, []string{
+		ErrBadRequest, ErrDependency, ErrBusy,
+	}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		result, err := Organize(ctx, m.Client, raw)
 		if err != nil {
 			return nil, workbenchHostError("organising the board", err)
@@ -166,18 +228,26 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		return err
 	}
 	if m.Scan != nil {
-		for op, handler := range map[string]func(context.Context, json.RawMessage) (any, *Error){
-			OpScanGaps:   m.Scan.Start,
-			OpScanGet:    func(_ context.Context, raw json.RawMessage) (any, *Error) { return m.Scan.Get(raw) },
-			OpScanCancel: func(_ context.Context, raw json.RawMessage) (any, *Error) { return m.Scan.Cancel(raw) },
-		} {
-			if err := r.Register(op, handler); err != nil {
-				return err
-			}
+		if err := RegisterTyped[GapScanParams, ScanView](r, OpScanGaps, []string{
+			ErrBadRequest, ErrBadRoot, ErrDependency, ErrBusy,
+		}, m.Scan.Start); err != nil {
+			return err
+		}
+		if err := RegisterTyped[GapScanReadParams, ScanView](r, OpScanGet, []string{
+			ErrBadRequest, ErrDependency,
+		}, func(_ context.Context, raw json.RawMessage) (any, *Error) { return m.Scan.Get(raw) }); err != nil {
+			return err
+		}
+		if err := RegisterTyped[GapScanReadParams, ScanView](r, OpScanCancel, []string{
+			ErrBadRequest, ErrDependency,
+		}, func(_ context.Context, raw json.RawMessage) (any, *Error) { return m.Scan.Cancel(raw) }); err != nil {
+			return err
 		}
 	}
 	if m.Verify != nil {
-		if err := r.Register(OpVerifyTask, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTyped[VerifyTaskParams, VerifyResult](r, OpVerifyTask, []string{
+			ErrBadRequest, ErrBadRoot, ErrDependency, ErrBusy,
+		}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Verify.Start(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("verification", err)
@@ -186,7 +256,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(OpVerifyGet, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTyped[VerifyGetParams, VerifyResult](r, OpVerifyGet, []string{
+			ErrBadRequest, ErrDependency,
+		}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Verify.Get(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("verification", err)
@@ -201,7 +273,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			configuration := *m.Configuration
 			configuration.Providers = append([]string(nil), m.Configuration.Providers...)
 			for _, op := range []string{"wake", "worker"} {
-				if err := r.Register("work.enhancements."+op, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+				if err := RegisterTyped[EmptyParams, AutomaticStatus](r, "work.enhancements."+op, []string{
+					ErrBadRequest, ErrDependency, ErrBusy,
+				}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 					if err := automaticInput(raw); err != nil {
 						return nil, &Error{Code: "invalid_input", Message: err.Error()}
 					}
@@ -217,7 +291,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 					return err
 				}
 			}
-			if err := r.Register(OpWorkRefine, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+			if err := RegisterTyped[refineRequest, RefineResult](r, OpWorkRefine, []string{
+				ErrBadRequest, ErrBadRoot, ErrDependency, ErrBusy,
+			}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 				// The grounding lookups run in the repository the request names,
 				// never this process's working directory. A task record carries
 				// repository ids, not paths, so the host supplies the root.
@@ -243,7 +319,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			}); err != nil {
 				return err
 			}
-			if err := r.Register(OpWorkAssistComplete, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+			if err := RegisterTyped[AssistParams, AssistResult](r, OpWorkAssistComplete, []string{
+				ErrBadRequest, ErrProviderAuth, ErrDependency, ErrBusy,
+			}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 				params, refused := decodeAssistParams(raw)
 				if refused != nil {
 					return nil, refused
@@ -256,7 +334,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			}); err != nil {
 				return err
 			}
-			if err := r.Register("work.enhancements.configuration", func(_ context.Context, raw json.RawMessage) (any, *Error) {
+			if err := RegisterTyped[EmptyParams, EnhancementConfiguration](r, "work.enhancements.configuration", []string{
+				ErrBadRequest,
+			}, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 				if len(raw) == 0 {
 					raw = json.RawMessage(`{}`)
 				}
@@ -268,7 +348,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 				return err
 			}
 		}
-		return r.Register("work.enhancements.generate", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return RegisterTyped[generationRequest, WorkbenchItemReply](r, "work.enhancements.generate", []string{
+			ErrBadRequest, ErrDependency, ErrBusy,
+		}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Runner.Generate(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("enhancement", err)

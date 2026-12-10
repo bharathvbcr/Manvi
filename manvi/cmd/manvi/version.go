@@ -20,6 +20,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
 // stampedVersion is the release stamp, and is set at link time:
@@ -157,6 +158,9 @@ type versionReport struct {
 	// instead of in the environment. Absent means a build that predates it,
 	// which can only be given a credential through its environment.
 	AcceptsCredentialFD int `json:"accepts_credential_fd"`
+	// ServeCapabilities declares structured `manvi serve` transport capabilities
+	// so hosts can detect socket-hosting support without parsing `--help` text.
+	ServeCapabilities *serve.ServeCapabilities `json:"serve_capabilities,omitempty"`
 	childenv.Capability
 }
 
@@ -168,7 +172,9 @@ func writeVersionJSON(out io.Writer, update *updateReport) error {
 		Name: "manvi", Version: id.Version, VersionFrom: id.VersionFrom,
 		Revision: id.Revision, TreeState: id.TreeState, Committed: id.Built, Module: id.Module,
 		Go: id.Go, Platform: id.Platform, Update: update,
-		Capability: childenv.Advertised(), AcceptsCredentialFD: credentials.CredentialFDVersion,
+		Capability:          childenv.Advertised(),
+		AcceptsCredentialFD: credentials.CredentialFDVersion,
+		ServeCapabilities:   &serve.ServeCapabilities{SocketListen: true},
 	})
 }
 

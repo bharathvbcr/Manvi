@@ -231,10 +231,51 @@ type HelloResult struct {
 	// which does not withhold them.
 	WithholdsProviderCredentials bool     `json:"withholds_provider_credentials"`
 	WithheldProviderEnv          []string `json:"withheld_provider_env"`
+	// Capabilities declares structured server capabilities so hosts do not
+	// probe CLI --help output. Absent on older builds.
+	Capabilities *ServeCapabilities `json:"capabilities,omitempty"`
+}
+
+// ServeCapabilities declares structured transport and feature capabilities of
+// this `manvi serve` build.
+type ServeCapabilities struct {
+	// SocketListen reports whether this build supports `manvi serve --listen`.
+	SocketListen bool `json:"socket_listen"`
 }
 
 // OpLimit is one op's lane and server-side deadline.
 type OpLimit struct {
 	Lane       string `json:"lane"`
 	DeadlineMS int64  `json:"deadline_ms"`
+}
+
+// EmptyParams is the wire parameter object for operations that take no fields.
+type EmptyParams struct{}
+
+// AllErrorCodes returns all 21 E_* wire error codes declared in manvi/serve,
+// sorted alphabetically.
+func AllErrorCodes() []string {
+	return []string{
+		ErrBadRequest,
+		ErrBadRoot,
+		ErrBusy,
+		ErrContinueLimit,
+		ErrContinuePending,
+		ErrContinueRate,
+		ErrContinueUnresolved,
+		ErrContinueUnsupported,
+		ErrControllerBusy,
+		ErrDependency,
+		ErrHarnessBusy,
+		ErrHarnessMaterialise,
+		ErrHarnessNotFound,
+		ErrHarnessRefused,
+		ErrInternal,
+		ErrNotServed,
+		ErrProviderAuth,
+		ErrRunEnded,
+		ErrTooLarge,
+		ErrTurnInFlight,
+		ErrUnreachable,
+	}
 }

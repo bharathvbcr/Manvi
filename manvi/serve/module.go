@@ -57,14 +57,95 @@ func configureModule(module Module, router *Router) (err error) {
 	return err
 }
 
+// OpSpec declares the wire contract for one registered operation: its parameter
+// type or explicit JSON Schema, its result type or explicit JSON Schema, and
+// the wire error codes it may return.
+type OpSpec struct {
+	ParamsType   reflect.Type
+	ResultType   reflect.Type
+	ParamsSchema json.RawMessage
+	ResultSchema json.RawMessage
+	Errors       []string
+}
+
+func (s OpSpec) hasParams() bool {
+	return s.ParamsType != nil || len(s.ParamsSchema) > 0
+}
+
+func (s OpSpec) hasResult() bool {
+	return s.ResultType != nil || len(s.ResultSchema) > 0
+}
+
 // Router is the configuration seam for host-plane operations.
 type Router struct {
 	handlers map[string]Handler
+	specs    map[string]OpSpec
 	frozen   bool
 	// managedProviders is the adapter set a configured managed lane owns, kept
 	// here because the router is what `hello` already reads to describe this
 	// build. Nil means no managed lane was configured; see HelloResult.
 	managedProviders []string
+}
+
+// RegisterTyped adds an operation with Go parameter and result types and its
+// declared wire error codes.
+func RegisterTyped[P, R any](r *Router, name string, errCodes []string, handler Handler) error {
+	return r.RegisterSpec(name, OpSpec{
+		ParamsType: reflect.TypeFor[P](),
+		ResultType: reflect.TypeFor[R](),
+		Errors:     append([]string(nil), errCodes...),
+	}, handler)
+}
+
+// RegisterSpec adds an operation with an explicit wire contract specification.
+func (r *Router) RegisterSpec(name string, spec OpSpec, handler Handler) error {
+	if !spec.hasParams() {
+		return fmt.Errorf("operation %q spec has no parameter schema or type", name)
+	}
+	if !spec.hasResult() {
+		return fmt.Errorf("operation %q spec has no result schema or type", name)
+	}
+	if err := r.Register(name, handler); err != nil {
+		return err
+	}
+	if r.specs == nil {
+		r.specs = map[string]OpSpec{}
+	}
+	r.specs[name] = spec
+	return nil
+}
+
+// ReplaceSpec swaps an existing operation and its wire contract specification.
+func (r *Router) ReplaceSpec(name string, spec OpSpec, handler Handler) error {
+	if !spec.hasParams() {
+		return fmt.Errorf("operation %q spec has no parameter schema or type", name)
+	}
+	if !spec.hasResult() {
+		return fmt.Errorf("operation %q spec has no result schema or type", name)
+	}
+	if err := r.Replace(name, handler); err != nil {
+		return err
+	}
+	if r.specs == nil {
+		r.specs = map[string]OpSpec{}
+	}
+	r.specs[name] = spec
+	return nil
+}
+
+// Specs returns a copy of the registered operation contracts.
+func (r *Router) Specs() map[string]OpSpec {
+	out := make(map[string]OpSpec, len(r.specs))
+	for name, spec := range r.specs {
+		out[name] = OpSpec{
+			ParamsType:   spec.ParamsType,
+			ResultType:   spec.ResultType,
+			ParamsSchema: append(json.RawMessage(nil), spec.ParamsSchema...),
+			ResultSchema: append(json.RawMessage(nil), spec.ResultSchema...),
+			Errors:       append([]string(nil), spec.Errors...),
+		}
+	}
+	return out
 }
 
 // Register adds an operation and refuses accidental collisions.

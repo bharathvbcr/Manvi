@@ -117,19 +117,41 @@ func New(w io.Writer, opts Options) *Server {
 		out:            bufio.NewWriter(w),
 		diagnostics:    opts.Diagnostics,
 	}
-	router := &Router{handlers: map[string]Handler{}}
-	builtins := map[string]Handler{
-		OpHello:              func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) },
-		OpPolicyCheckFile:    func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) },
-		OpPolicyCheckCommand: func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) },
-		OpCapabilityProbe:    s.probe,
-		OpLocalScan:          s.localScan,
-		OpChatPrepare:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
-		OpChatSettle:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) },
-		OpChatForget:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) },
+	router := &Router{handlers: map[string]Handler{}, specs: map[string]OpSpec{}}
+	registerBuiltins := []func() error{
+		func() error {
+			return RegisterTyped[HelloParams, HelloResult](router, OpHello, []string{ErrBadRequest},
+				func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) })
+		},
+		func() error {
+			return RegisterTyped[FileCheckParams, policy.Decision](router, OpPolicyCheckFile, []string{ErrBadRequest, ErrInternal},
+				func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) })
+		},
+		func() error {
+			return RegisterTyped[CommandCheckParams, policy.Decision](router, OpPolicyCheckCommand, []string{ErrBadRequest, ErrInternal},
+				func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) })
+		},
+		func() error {
+			return RegisterTyped[ProbeParams, ProbeResult](router, OpCapabilityProbe, []string{ErrBadRequest, ErrUnreachable, ErrNotServed, ErrBusy}, s.probe)
+		},
+		func() error {
+			return RegisterTyped[ScanParams, ScanResult](router, OpLocalScan, []string{ErrBadRequest, ErrBusy}, s.localScan)
+		},
+		func() error {
+			return RegisterTyped[PrepareParams, PrepareResult](router, OpChatPrepare, []string{ErrBadRequest},
+				func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) })
+		},
+		func() error {
+			return RegisterTyped[SettleParams, SettleResult](router, OpChatSettle, []string{ErrBadRequest},
+				func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) })
+		},
+		func() error {
+			return RegisterTyped[ForgetParams, ForgetResult](router, OpChatForget, []string{ErrBadRequest},
+				func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) })
+		},
 	}
-	for _, name := range ops {
-		if err := router.Register(name, builtins[name]); err != nil {
+	for _, reg := range registerBuiltins {
+		if err := reg(); err != nil {
 			s.configErr = err
 			break
 		}
@@ -406,6 +428,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		OpLimits:                     s.opLimits(),
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
+		Capabilities:                 &ServeCapabilities{SocketListen: true},
 	}, nil
 }
 

@@ -116,19 +116,19 @@ func (m ControlModule) Configure(r *Router) error {
 	if nilInterface(m.Control) {
 		return errNoServerControl
 	}
-	if err := r.Register(OpServeStatus, func(context.Context, json.RawMessage) (any, *Error) {
+	if err := RegisterTyped[EmptyParams, ServeStatusResult](r, OpServeStatus, []string{ErrBadRequest, ErrControllerBusy}, func(context.Context, json.RawMessage) (any, *Error) {
 		return m.Control.Status(), nil
 	}); err != nil {
 		return err
 	}
-	if err := r.Register(OpServeTakeover, func(context.Context, json.RawMessage) (any, *Error) {
+	if err := RegisterTyped[EmptyParams, ServeTakeoverResult](r, OpServeTakeover, []string{ErrBadRequest}, func(context.Context, json.RawMessage) (any, *Error) {
 		// A connection served by the router already controls the server; a
 		// connection that does not is answered before the router (socket.go).
 		return ServeTakeoverResult{Controller: true}, nil
 	}); err != nil {
 		return err
 	}
-	return r.Register(OpServeStopAll, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	return RegisterTyped[ServeStopAllParams, ServeStopAllResult](r, OpServeStopAll, []string{ErrBadRequest, ErrControllerBusy}, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		var p ServeStopAllParams
 		if len(raw) > 0 {
 			if e := strictParams(raw, OpServeStopAll, &p); e != nil {

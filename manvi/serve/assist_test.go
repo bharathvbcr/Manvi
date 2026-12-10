@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -622,32 +621,23 @@ func TestAssistWireIsIndependentOfAnEnhancementInFlight(t *testing.T) {
 // --- the contract ---
 
 func TestServeContractDeclaresAssistComplete(t *testing.T) {
-	raw, err := os.ReadFile(contractPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var committed serveContract
-	if err := json.Unmarshal(raw, &committed); err != nil {
-		t.Fatal(err)
-	}
+	committed := loadCommittedContract(t)
 	if !slices.Contains(committed.Ops.Optional, OpWorkAssistComplete) || slices.Contains(committed.Ops.Always, OpWorkAssistComplete) {
 		t.Fatalf("%s must be under ops.optional only", OpWorkAssistComplete)
 	}
-	params, result := committed.Types["AssistCompleteParams"], committed.Types["AssistCompleteResult"]
-	if params == nil || result == nil {
-		t.Fatalf("types: params %v, result %v", params, result)
-	}
-	if f := params.Fields["max_output_tokens"]; f == nil || !f.Required {
-		t.Errorf("max_output_tokens = %+v; it is required, a dry run included", f)
+	paramProps, paramReq := defObject(t, committed, "AssistCompleteParams")
+	resultProps, resultReq := defObject(t, committed, "AssistCompleteResult")
+	if paramProps["max_output_tokens"] == nil || !slices.Contains(paramReq, "max_output_tokens") {
+		t.Errorf("max_output_tokens = %+v (req=%v); it is required, a dry run included", paramProps["max_output_tokens"], paramReq)
 	}
 	for _, name := range []string{"system", "user", "dry_run"} {
-		if f := params.Fields[name]; f == nil || f.Required {
-			t.Errorf("%s = %+v; it may be absent on a dry run", name, f)
+		if paramProps[name] == nil || slices.Contains(paramReq, name) {
+			t.Errorf("%s = %+v (req=%v); it may be absent on a dry run", name, paramProps[name], paramReq)
 		}
 	}
 	for _, name := range []string{"ok", "provider", "model", "context_window", "max_output_tokens", "text", "reasoning", "stop_reason", "truncated", "input_tokens", "output_tokens", "redactions"} {
-		if f := result.Fields[name]; f == nil || !f.Required {
-			t.Errorf("result %s = %+v", name, f)
+		if resultProps[name] == nil || !slices.Contains(resultReq, name) {
+			t.Errorf("result %s = %+v (req=%v)", name, resultProps[name], resultReq)
 		}
 	}
 }

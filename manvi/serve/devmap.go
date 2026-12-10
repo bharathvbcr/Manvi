@@ -432,10 +432,10 @@ func (m DevmapModule) Configure(r *Router) error {
 	if m.ForRoot == nil {
 		return errors.New("devmap module has no client source")
 	}
-	if err := r.Register(OpDevmapStatus, m.status); err != nil {
+	if err := RegisterTyped[devmapStatusParams, mapclient.Status](r, OpDevmapStatus, []string{ErrBadRequest, ErrBadRoot, ErrDependency, ErrBusy}, m.status); err != nil {
 		return err
 	}
-	return r.Register(OpDevmapQuery, m.query)
+	return RegisterTyped[devmapQueryParams, mapclient.AdvancedResult](r, OpDevmapQuery, []string{ErrBadRequest, ErrBadRoot, ErrDependency, ErrBusy}, m.query)
 }
 
 // client validates the request's root and returns the client bound to it.
