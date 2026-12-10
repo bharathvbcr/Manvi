@@ -27,6 +27,16 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- TUI approval card: split `ApprovalCard` into a scrollable body (rule, subject,
+  task, reason, and diff preview) and a pinned action footer (decision options,
+  multi-select instructions, `stageReason` editor, and non-grantable notice) so
+  options and the reason editor stay visible in 80x24 terminals with collapsed
+  or expanded diffs. Replaced subject-only paging with unified body scrolling
+  via `PgUp`, `PgDn`, and mouse wheel over the body area; gated `markPainted()`,
+  `1`–`9`, and `Enter` on full visibility of active controls; added a compact
+  pending-approval strip with resize and `Esc` cues for short panes
+  (`area.H <= 6`); and guarded queued card promotion in `AgentView.PopApproval`
+  against stray `Esc` presses.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

@@ -490,12 +490,22 @@ func (a *App) Dispatch(act Action) []Effect {
 
 	case ActionRune:
 		if a.approvalInert() {
+			if len(t.Runes) == 1 && t.Runes[0] >= '1' && t.Runes[0] <= '9' {
+				if v := a.Current(); v != nil && v.Approval() != nil && v.Approval().ControlsClipped() {
+					a.setNotice(approvalClippedNotice, StatusWarn)
+				}
+			}
 			return nil
 		}
 		return a.rune(t)
 
 	case ActionKey:
 		if !a.keyIsLive(t.Binding) && a.approvalInert() {
+			if t.Binding == "enter" {
+				if v := a.Current(); v != nil && v.Approval() != nil && v.Approval().ControlsClipped() {
+					a.setNotice(approvalClippedNotice, StatusWarn)
+				}
+			}
 			return nil
 		}
 		return a.key(t.Binding)
