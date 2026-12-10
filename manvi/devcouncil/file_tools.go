@@ -1101,23 +1101,26 @@ func (f *listedFilter) keep(matches []dcgrep.Match) []dcgrep.Match {
 // searchAttempt is one pass of searchUnrefused: a search that never reads a file the read gate refuses,
 // and returns those files alongside it, computed from the candidate set.
 //
-// The engine takes no exclude list, so refused files cannot be removed from
-// its walk. The alternative, searching everything and dropping their matches
-// afterwards, makes every other field of the reply depend on them: the cap is
-// spent on matches nobody sees, so `count`, `truncated`, `limit`,
-// `files_searched` and the withheld report all move with the pattern. So the
-// candidate files are listed first — through the same walk, so the same set the
-// search would open — the refused ones are identified by name and inode alone,
-// and the search is then issued only over subtrees and single files that hold
-// none of them. The reply cannot depend on what is inside a file that was
-// never opened.
+// Searching everything and dropping refused matches afterwards makes every
+// other field of the reply depend on them: the cap is spent on matches nobody
+// sees, so `count`, `truncated`, `limit`, `files_searched` and the withheld
+// report all move with the pattern. So the candidate files are listed first —
+// through the same walk, so the same set the search would open — and the
+// refused ones are identified by name and inode alone. When the configured
+// dcgrep binary advertises `exclude_paths`, a single search is issued over the
+// requested scope with the exact refused paths excluded before opening or
+// counting. Against an older binary without `exclude_paths`, the search falls
+// back to partitioning only over subtrees and single files that hold none of
+// the refused paths. Either way, the reply cannot depend on what is inside a
+// file that was never opened.
 //
 // The listing and one unpartitioned search start together, two goroutines under
 // one cancellable context, so the common case, where nothing is refused, costs
 // the slower of the two rather than their sum. If the listing shows anything
 // refused, that speculative search is discarded without being read: it did open
 // the refused files, but nothing of its result, not a count, not an error,
-// reaches the reply, and the partitioned path below runs instead.
+// reaches the reply, and the excluded (or partitioned fallback) path below runs
+// instead.
 func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grepOutcome, map[string]string, *listedTree, error) {
 	if req.MaxResults < 0 {
 		return nil, nil, nil, fmt.Errorf("max_results must not be negative, got %d", req.MaxResults)
@@ -1176,48 +1179,69 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 		out.filesPruned = res.FilesPruned
 		out.filesSearched, out.skipped, out.ignoreRules = res.FilesSearched, res.Skipped, res.IgnoreRulesApplied
 	} else {
-		limit := req.MaxResults
-		switch {
-		case limit == 0:
-			limit = grepDefaultLimit
-		case limit > grepMaxLimit:
-			limit = grepMaxLimit
-		}
-		targets := searchTargets(req.Path, listing.Paths, refused)
-		if len(targets) > grepMaxSubsearches {
-			return nil, nil, nil, fmt.Errorf("working around %d withheld file(s) would take %d separate "+
-				"searches, over the limit of %d; search a narrower path",
-				len(refused), len(targets), grepMaxSubsearches)
-		}
-		// Every sub-search echoes the same rule setting, but the engine's
-		// report is kept rather than recomputed: true only if all agree.
-		out.ignoreRules = listing.IgnoreRulesApplied
-		for _, target := range targets {
+		usedExclude := false
+		if r.deps.Grep.SupportsExcludePaths(ctx) {
+			excludePaths := make([]string, 0, len(refused))
+			for name := range refused {
+				excludePaths = append(excludePaths, name)
+			}
+			sort.Strings(excludePaths)
 			sub := req
-			sub.Path, sub.MaxResults = target, limit
+			sub.ExcludePaths = excludePaths
 			res, searchErr := r.deps.Grep.Search(ctx, sub)
-			if searchErr != nil {
+			if searchErr == nil {
+				usedExclude = true
+				out.matches, out.truncated, out.limit = keep.keep(res.Matches), res.Truncated, res.Limit
+				out.filesPruned = res.FilesPruned
+				out.filesSearched, out.skipped, out.ignoreRules = res.FilesSearched, res.Skipped, res.IgnoreRulesApplied
+			} else if !errors.Is(searchErr, dcgrep.ErrExcludePathsUnsupported) {
 				return nil, nil, nil, searchErr
 			}
-			out.matches = append(out.matches, keep.keep(res.Matches)...)
-			out.truncated = out.truncated || res.Truncated
-			out.filesSearched += res.FilesSearched
-			out.filesPruned += res.FilesPruned
-			out.ignoreRules = out.ignoreRules && res.IgnoreRulesApplied
-			addSkipped(&out.skipped, res.Skipped)
 		}
-		// The engine's answer is the smallest keys, so the merge keeps that
-		// order and that cut.
-		sort.Slice(out.matches, func(i, j int) bool {
-			if out.matches[i].Path != out.matches[j].Path {
-				return out.matches[i].Path < out.matches[j].Path
+		if !usedExclude {
+			limit := req.MaxResults
+			switch {
+			case limit == 0:
+				limit = grepDefaultLimit
+			case limit > grepMaxLimit:
+				limit = grepMaxLimit
 			}
-			return out.matches[i].LineNumber < out.matches[j].LineNumber
-		})
-		if len(out.matches) > limit {
-			out.matches, out.truncated = out.matches[:limit], true
+			targets := searchTargets(req.Path, listing.Paths, refused)
+			if len(targets) > grepMaxSubsearches {
+				return nil, nil, nil, fmt.Errorf("working around %d withheld file(s) would take %d separate "+
+					"searches, over the limit of %d; search a narrower path",
+					len(refused), len(targets), grepMaxSubsearches)
+			}
+			// Every sub-search echoes the same rule setting, but the engine's
+			// report is kept rather than recomputed: true only if all agree.
+			out.ignoreRules = listing.IgnoreRulesApplied
+			for _, target := range targets {
+				sub := req
+				sub.Path, sub.MaxResults = target, limit
+				res, searchErr := r.deps.Grep.Search(ctx, sub)
+				if searchErr != nil {
+					return nil, nil, nil, searchErr
+				}
+				out.matches = append(out.matches, keep.keep(res.Matches)...)
+				out.truncated = out.truncated || res.Truncated
+				out.filesSearched += res.FilesSearched
+				out.filesPruned += res.FilesPruned
+				out.ignoreRules = out.ignoreRules && res.IgnoreRulesApplied
+				addSkipped(&out.skipped, res.Skipped)
+			}
+			// The engine's answer is the smallest keys, so the merge keeps that
+			// order and that cut.
+			sort.Slice(out.matches, func(i, j int) bool {
+				if out.matches[i].Path != out.matches[j].Path {
+					return out.matches[i].Path < out.matches[j].Path
+				}
+				return out.matches[i].LineNumber < out.matches[j].LineNumber
+			})
+			if len(out.matches) > limit {
+				out.matches, out.truncated = out.matches[:limit], true
+			}
+			out.limit = limit
 		}
-		out.limit = limit
 	}
 
 	// The engine accounts for every regular file it walks in exactly one of

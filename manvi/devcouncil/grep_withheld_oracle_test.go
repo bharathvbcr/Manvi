@@ -6,8 +6,12 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 // The read gate removes credential files from a grep result. If anything the
@@ -189,12 +193,49 @@ func TestGrepSearchesAroundAWithheldFileInANestedDirectory(t *testing.T) {
 	}
 }
 
-// A directory holding one refused file makes each sibling its own search, so a
-// large one exceeds the fan-out bound. That is refused outright, with the
-// numbers, rather than run as a sample: the message is pinned because it is the
-// documented behaviour of the bound.
+// legacyDCGrepWrapper builds a wrapper around the real dcgrep binary that
+// omits `exclude_paths` from its `health` capabilities and refuses any search
+// request carrying `exclude_paths`, simulating an older analysis-plane binary.
+func legacyDCGrepWrapper(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell wrapper test requires POSIX sh")
+	}
+	real := testsupport.DCGrep(t)
+	wrapper := filepath.Join(t.TempDir(), "dcgrep-legacy")
+	script := fmt.Sprintf(`#!/bin/sh
+REAL=%q
+if [ "$1" = "health" ]; then
+  printf '{"ok":true,"searcher":"dc-grep","schema_version":1,"capabilities":{"fixed_strings":true}}\n'
+  exit 0
+fi
+if [ "$1" = "search" ]; then
+  BODY=$(cat)
+  case "$BODY" in
+    *'"exclude_paths"'*)
+      printf '{"ok":false,"error":"legacy binary received exclude_paths"}\n'
+      exit 2
+      ;;
+  esac
+  printf '%%s' "$BODY" | "$REAL" "$@"
+  exit $?
+fi
+exec "$REAL" "$@"
+`, real)
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // test wrapper script
+		t.Fatal(err)
+	}
+	return wrapper
+}
+
+// On the partitioned fallback path (an older dcgrep binary without
+// exclude_paths), a directory holding one refused file makes each sibling its
+// own search, so a large one exceeds the fan-out bound. That is refused
+// outright, with the numbers, rather than run as a sample: the message is
+// pinned because it is the documented behaviour of the bound.
 func TestGrepRefusesAFanOutPastTheSubsearchBound(t *testing.T) {
 	f := newFixture(t)
+	f.reg.deps.Grep = dcgrep.New(legacyDCGrepWrapper(t), f.root)
 	for i := range grepMaxSubsearches + 88 {
 		writeRepoFile(t, f.root, fmt.Sprintf("config/f%d.txt", i), "x\n")
 	}
@@ -210,6 +251,125 @@ func TestGrepRefusesAFanOutPastTheSubsearchBound(t *testing.T) {
 		"over the limit of 512; search a narrower path — this is not a negative result, no search ran"
 	if !strings.Contains(res.Text, want) {
 		t.Errorf("refusal = %q, want it to contain %q", res.Text, want)
+	}
+}
+
+// With engine-side exclude_paths support, a wide flat directory holding more
+// than grepMaxSubsearches clean siblings beside a withheld .env completes in a
+// single search instead of failing with the fan-out bound error.
+func TestGrepSucceedsPastTheSubsearchBoundWithPathExclusions(t *testing.T) {
+	f := newFixture(t)
+	const siblings = grepMaxSubsearches + 88
+	for i := range siblings {
+		writeRepoFile(t, f.root, fmt.Sprintf("config/f%d.txt", i), fmt.Sprintf("match_%d\n", i))
+	}
+	writeRepoFile(t, f.root, "config/.env", "match_secret TOKEN=abc\n")
+
+	payload := f.payload("devcouncil_grep", map[string]any{
+		"pattern":         "match_",
+		"path":            "config",
+		"include_ignored": true,
+		"max_results":     1000,
+	})
+	if payload["count"] != float64(siblings) {
+		t.Errorf("count = %v, want %d", payload["count"], siblings)
+	}
+	if payload["files_searched"] != float64(siblings) {
+		t.Errorf("files_searched = %v, want %d", payload["files_searched"], siblings)
+	}
+	for _, p := range grepPaths(t, payload) {
+		if p == "config/.env" {
+			t.Fatal("withheld file config/.env appeared in matches")
+		}
+	}
+	withheld := jsonObj(t, payload["withheld"], "withheld")
+	rules := jsonObj(t, withheld["rules"], "withheld.rules")
+	if rules["config/.env"] != "path.secret_read" {
+		t.Errorf("withheld rules = %v, want config/.env under path.secret_read", rules)
+	}
+}
+
+// Against an older dcgrep binary without exclude_paths capability, Manvi falls
+// back cleanly to partitioned search without sending exclude_paths or reading
+// withheld files.
+func TestGrepFallsBackToPartitionedSearchForOlderBinary(t *testing.T) {
+	f := newFixture(t)
+	f.reg.deps.Grep = dcgrep.New(legacyDCGrepWrapper(t), f.root)
+	writeRepoFile(t, f.root, "cfg/.env", "TOKEN=abc123 needle\n")
+	writeRepoFile(t, f.root, "cfg/app.go", "needle in app\n")
+	writeRepoFile(t, f.root, "cfg/deep/x.go", "needle deep\n")
+	writeRepoFile(t, f.root, "lib/y.go", "needle lib\n")
+	writeRepoFile(t, f.root, "top.go", "needle top\n")
+
+	payload := f.payload("devcouncil_grep", map[string]any{"pattern": "needle", "include_ignored": true})
+	got := map[string]bool{}
+	for _, p := range grepPaths(t, payload) {
+		got[p] = true
+	}
+	for _, want := range []string{"cfg/app.go", "cfg/deep/x.go", "lib/y.go", "top.go"} {
+		if !got[want] {
+			t.Errorf("%s missing under legacy fallback: %v", want, got)
+		}
+	}
+	if got["cfg/.env"] {
+		t.Error("withheld file cfg/.env leaked under legacy fallback")
+	}
+	withheld := jsonObj(t, payload["withheld"], "withheld")
+	rules := jsonObj(t, withheld["rules"], "withheld.rules")
+	if rules["cfg/.env"] != "path.secret_read" {
+		t.Errorf("withheld rules = %v, want cfg/.env under path.secret_read", rules)
+	}
+}
+
+// When exclude_paths is supported, searching a directory with many siblings
+// beside a withheld file issues exactly one excluded search subprocess per
+// attempt instead of one per sibling target.
+func TestGrepUsesSingleExcludedSearchSubprocessWhenWithheld(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell wrapper test requires POSIX sh")
+	}
+	f := newFixture(t)
+	for i := range 25 {
+		writeRepoFile(t, f.root, fmt.Sprintf("flat/f%d.txt", i), "needle visible\n")
+	}
+	writeRepoFile(t, f.root, "flat/.env", "needle secret\n")
+
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "excluded.log")
+	wrapper := filepath.Join(dir, "dcgrep-count")
+	script := fmt.Sprintf(`#!/bin/sh
+REAL=%q
+LOG=%q
+if [ "$1" = "search" ]; then
+  BODY=$(cat)
+  case "$BODY" in
+    *'"exclude_paths"'*) echo x >> "$LOG" ;;
+  esac
+  printf '%%s' "$BODY" | "$REAL" "$@"
+  exit $?
+fi
+exec "$REAL" "$@"
+`, testsupport.DCGrep(t), logFile)
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // test wrapper script
+		t.Fatal(err)
+	}
+	f.reg.deps.Grep = dcgrep.New(wrapper, f.root)
+
+	payload := f.payload("devcouncil_grep", map[string]any{
+		"pattern":         "needle",
+		"path":            "flat",
+		"include_ignored": true,
+	})
+	if payload["count"] != float64(25) {
+		t.Fatalf("count = %v, want 25", payload["count"])
+	}
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("reading excluded search log: %v", err)
+	}
+	calls := len(strings.Split(strings.TrimSpace(string(raw)), "\n"))
+	if calls != 1 {
+		t.Fatalf("excluded search subprocesses = %d, want 1", calls)
 	}
 }
 

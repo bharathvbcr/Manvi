@@ -36,6 +36,7 @@ ROOT=%q
 if [ "$1" = search ]; then
   BODY=$(cat)
   case "$BODY" in
+    *'"exclude_paths"'*) ln "$ROOT/token.txt" "$ROOT/alias.txt" 2>/dev/null ;;
     *'"path":".",'*|*'"path":"."}'*) ;;
     *'"path":"'*) ln "$ROOT/token.txt" "$ROOT/alias.txt" 2>/dev/null ;;
   esac

@@ -163,10 +163,15 @@ func TestGrepHardLinkFromOutsideTheRootTakesTheFullPath(t *testing.T) {
 REAL=%q
 if [ "$1" = search ]; then
   BODY=$(cat)
+  LINK=0
   case "$BODY" in
+    *'"exclude_paths"'*) LINK=1 ;;
     *'"path":".",'*|*'"path":"."}'*) ;;
-    *'"path":"'*) ln "%s/src/token.txt" "%s/elsewhere" 2>/dev/null ;;
+    *'"path":"'*) LINK=1 ;;
   esac
+  if [ "$LINK" = 1 ]; then
+    ln "%s/src/token.txt" "%s/elsewhere" 2>/dev/null
+  fi
   printf '%%s' "$BODY" | "$REAL" "$@"
   exit $?
 fi
