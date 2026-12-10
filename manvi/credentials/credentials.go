@@ -459,6 +459,13 @@ func DefaultRequirements() []Requirement {
 			// going. A variable added here that names someone else's service
 			// must be added to that check too.
 		},
+		{
+			Provider: "labs-vm",
+			EnvVars:  []string{"MANVI_LABS_SESSION_TOKEN"},
+			Doc: "available only inside a Waylode sandboxed Labs VM through the isolated " +
+				"Bedrock proxy Unix domain socket; access is gated by socket group permissions",
+			Optional: true,
+		},
 	}
 }
 

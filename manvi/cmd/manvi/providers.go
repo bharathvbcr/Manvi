@@ -19,6 +19,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -88,6 +89,9 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		var adapterCredential func() (credentials.Secret, error)
 		cfg.BaseURL, adapterCredential = resolveLocalEndpoint(ctx, reg, cfg.BaseURL, resolve, notes, preferredModel)
 		return local.New(cfg, adapterCredential), nil
+	case labs.Name:
+		socketPath := env(labs.SocketEnvVar, labs.DefaultSocketPath)
+		return labs.New(socketPath, resolve)
 	default:
 		return nil, fmt.Errorf("unknown provider %q (%s)", name, strings.Join(providerNames(), ", "))
 	}
@@ -439,7 +443,7 @@ func knownProvider(name string) bool {
 
 // providerNames lists every provider this binary can construct.
 func providerNames() []string {
-	return []string{anthropic.Name, gemini.Name, local.Name, xai.Name}
+	return []string{anthropic.Name, gemini.Name, labs.Name, local.Name, xai.Name}
 }
 
 // probeModel names a model to send `manvi probe` at when the operator did not
@@ -456,6 +460,8 @@ func probeModel(name string) string {
 		return "grok-4.6"
 	case gemini.Name:
 		return "gemini-3.5-flash-lite"
+	case labs.Name:
+		return labs.ProbeModel
 	default:
 		return ""
 	}
@@ -505,6 +511,9 @@ func resolveModelFor(ctx context.Context, name string, provider llm.Provider, re
 		if model != "" {
 			return model, SourceTierMain, nil
 		}
+	}
+	if name == labs.Name {
+		return labs.DefaultModel, SourceSetting, nil
 	}
 	if name == local.Name {
 		if m, _, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
@@ -563,6 +572,8 @@ func modelsFor(ctx context.Context, name string, provider llm.Provider) []string
 		models = xai.Models()
 	case gemini.Name:
 		models = gemini.Models()
+	case labs.Name:
+		models = labs.Models()
 	case local.Name:
 		if adapter, ok := provider.(*local.Adapter); ok {
 			served, err := adapter.Models(ctx)
@@ -837,6 +848,8 @@ func describeActiveModel(reg *flags.Registry, provider string) (model, origin st
 		if def, ok := agents.DefaultTierProfile()[agents.TierMain]; ok && def.Model != "" {
 			return def.Model, string(flags.OriginDefault)
 		}
+	case labs.Name:
+		return labs.DefaultModel, string(flags.OriginDefault)
 	case local.Name:
 		if m, orig, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
 			return strings.TrimSpace(m), string(orig)
@@ -914,6 +927,9 @@ func providerRows(reg *flags.Registry) []providerRow {
 		}
 		row := providerRow{name: status.Provider}
 		switch {
+		case status.Provider == labs.Name:
+			r := labsReadiness()
+			row.state, row.facts = r.State, []string{r.Detail}
 		case status.Provider == local.Name:
 			// The local provider's readiness is not a credential question. Its
 			// servers are on loopback and ignore authorisation, so a credential
@@ -1196,4 +1212,19 @@ func localReadinessOf(servers []local.Server, declared string, origin flags.Orig
 		return readiness{stateUnavailable, fmt.Sprintf("%d servers answered but none listed models (no models loaded, or a credential is needed); run 'manvi local'", len(servers))}
 	}
 	return readiness{stateReady, fmt.Sprintf("%d servers found, %d serving models; run 'manvi local'", len(servers), serving)}
+}
+
+// labsReadiness reports whether the VM-local metered Bedrock proxy Unix socket
+// is present and reachable. On a local laptop the socket is absent and labs-vm
+// reports as not set (sandboxed VM only).
+func labsReadiness() readiness {
+	raw := env(labs.SocketEnvVar, labs.DefaultSocketPath)
+	clean, err := labs.ValidateSocketPath(raw)
+	if err != nil {
+		return readiness{stateMisconfigured, err.Error()}
+	}
+	if err := labs.CheckSocketAvailable(clean); err != nil {
+		return readiness{stateNotSet, "sandboxed Labs VM only (" + clean + " absent)"}
+	}
+	return readiness{stateReady, "metered Bedrock proxy socket " + clean}
 }
