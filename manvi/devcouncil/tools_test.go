@@ -123,6 +123,7 @@ func newFixtureFull(t testing.TB, settings map[string]string, runner SubAgentRun
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = reg.Close() })
 	pipe := tools.NewRegistry(bus.New())
 	if err := reg.Register(pipe); err != nil {
 		t.Fatal(err)

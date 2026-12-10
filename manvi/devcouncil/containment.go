@@ -194,14 +194,102 @@ func sbplString(s string) (string, error) {
 
 var workspaceWrapCommand = sandbox.WrapCommand
 
-func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, argv []string) ([]string, error) {
-	files, dirs, err := sandbox.FindSecretPaths(ctx, root, m)
+// secretPaths returns the repository's secret files and directories from the
+// registry's lazily started WatchedSecretCache. If the registry has already
+// been closed, it falls back directly to sandbox.FindSecretPaths without
+// starting a new watcher.
+func (r *Registry) secretPaths(ctx context.Context) (files, dirs []string, version uint64, err error) {
+	m := r.matcher()
+	root := r.deps.Root
+
+	r.secretCacheMu.Lock()
+	if r.secretCacheClosed {
+		r.secretCacheMu.Unlock()
+		files, dirs, err = sandbox.FindSecretPaths(ctx, root, m)
+		return files, dirs, 0, err
+	}
+	var stale *sandbox.WatchedSecretCache
+	if r.secretCache == nil || r.secretCacheRoot != root || r.secretCacheMatcher != m {
+		stale = r.secretCache
+		r.secretCache = sandbox.NewWatchedSecretCache(root, m)
+		r.secretCacheRoot = root
+		r.secretCacheMatcher = m
+	}
+	cache := r.secretCache
+	r.secretCacheMu.Unlock()
+
+	if stale != nil {
+		_ = stale.Close()
+		r.seatbeltMu.Lock()
+		r.seatbeltVersion = 0
+		r.seatbeltProfile = ""
+		r.seatbeltMu.Unlock()
+	}
+
+	return cache.SecretPaths(ctx)
+}
+
+// syncSecretCache drains pending OS watcher events after a contained shell
+// command finishes so any newly created or renamed secret files are recorded
+// before the next command launches.
+func (r *Registry) syncSecretCache() {
+	r.secretCacheMu.Lock()
+	cache := r.secretCache
+	r.secretCacheMu.Unlock()
+	if cache != nil {
+		cache.Sync()
+	}
+}
+
+func (r *Registry) containArgv(ctx context.Context, argv []string) ([]string, error) {
+	launcher, err := containmentLookup()
+	if err != nil {
+		return nil, err
+	}
+	files, dirs, version, err := r.secretPaths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	profile, err := r.cachedSeatbeltProfile(files, dirs, version)
+	if err != nil {
+		return nil, err
+	}
+	return append([]string{launcher, "-p", profile}, argv...), nil
+}
+
+func (r *Registry) cachedSeatbeltProfile(files, dirs []string, version uint64) (string, error) {
+	if version != 0 {
+		r.seatbeltMu.Lock()
+		if r.seatbeltVersion == version && r.seatbeltProfile != "" {
+			profile := r.seatbeltProfile
+			r.seatbeltMu.Unlock()
+			return profile, nil
+		}
+		r.seatbeltMu.Unlock()
+	}
+
+	profile, err := seatbeltProfile(secretDenials{literals: files, subpaths: dirs})
+	if err != nil {
+		return "", err
+	}
+
+	if version != 0 {
+		r.seatbeltMu.Lock()
+		r.seatbeltVersion = version
+		r.seatbeltProfile = profile
+		r.seatbeltMu.Unlock()
+	}
+	return profile, nil
+}
+
+func (r *Registry) workspaceContainArgv(ctx context.Context, argv []string) ([]string, error) {
+	files, dirs, _, err := r.secretPaths(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return workspaceWrapCommand(ctx, sandbox.WorkspaceSpec{
 		Provider:        "shell",
-		WorktreeRoot:    root,
+		WorktreeRoot:    r.deps.Root,
 		RepoSecretFiles: files,
 		RepoSecretDirs:  dirs,
 		DenyNetwork:     true,
@@ -218,14 +306,14 @@ func (r *Registry) containedShellArgv(ctx context.Context, command string) ([]st
 	case "", ContainmentOff:
 		return argv, nil
 	case ContainmentSecrets:
-		wrapped, err := containArgv(ctx, r.deps.Root, r.matcher(), argv)
+		wrapped, err := r.containArgv(ctx, argv)
 		if err != nil {
 			return nil, fmt.Errorf("secret-file containment is on (harness.exec_containment=secrets) but unavailable: %w; "+
 				"the command was not run", err)
 		}
 		return wrapped, nil
 	case ContainmentWorkspace:
-		wrapped, err := workspaceContainArgv(ctx, r.deps.Root, r.matcher(), argv)
+		wrapped, err := r.workspaceContainArgv(ctx, argv)
 		if err != nil {
 			return nil, fmt.Errorf("workspace containment is on (harness.exec_containment=workspace) but unavailable: %w; "+
 				"the command was not run", err)

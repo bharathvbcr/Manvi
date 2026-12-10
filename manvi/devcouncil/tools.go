@@ -31,12 +31,14 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/fetch"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -164,6 +166,18 @@ type Registry struct {
 	// written is the paths this session wrote and the index generation current
 	// at each write; see writeimpact.go.
 	written writtenSet
+	// secretCache lazily watches the repository root for secret path changes
+	// on the first contained shell command; see containment.go.
+	secretCacheMu      sync.Mutex
+	secretCacheClosed  bool
+	secretCache        *sandbox.WatchedSecretCache
+	secretCacheRoot    string
+	secretCacheMatcher policy.Matcher
+	// seatbeltProfile caches the rendered Seatbelt profile for seatbeltVersion
+	// so steady-state contained commands avoid re-rendering SBPL rules.
+	seatbeltMu      sync.Mutex
+	seatbeltVersion uint64
+	seatbeltProfile string
 }
 
 // New builds the tool surface.
@@ -184,6 +198,29 @@ func New(deps Deps) (*Registry, error) {
 		deps.LeaseTTL = 15 * time.Minute
 	}
 	return &Registry{deps: deps, session: &Session{}}, nil
+}
+
+// Close stops any background resources owned by the registry, such as the
+// containment secret-path filesystem watcher, and releases their OS handles.
+// Close is safe to call multiple times or when no watcher was started.
+func (r *Registry) Close() error {
+	r.secretCacheMu.Lock()
+	r.secretCacheClosed = true
+	cache := r.secretCache
+	r.secretCache = nil
+	r.secretCacheRoot = ""
+	r.secretCacheMatcher = nil
+	r.secretCacheMu.Unlock()
+
+	r.seatbeltMu.Lock()
+	r.seatbeltVersion = 0
+	r.seatbeltProfile = ""
+	r.seatbeltMu.Unlock()
+
+	if cache != nil {
+		return cache.Close()
+	}
+	return nil
 }
 
 // Gate is the gate that decides this surface's writes.

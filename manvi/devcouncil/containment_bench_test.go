@@ -48,7 +48,12 @@ func BenchmarkExecContainmentOverhead(b *testing.B) {
 				}
 				return elapsed
 			}
-			if _, err := containArgv(ctx, root, nil, base); err != nil {
+			reg := &Registry{
+				deps:    Deps{Root: root, ExecContainment: ContainmentSecrets},
+				session: &Session{},
+			}
+			b.Cleanup(func() { _ = reg.Close() })
+			if _, err := reg.containArgv(ctx, base); err != nil {
 				b.Skipf("containment benchmark did not run: %v (launcher %s)", err, launcher)
 			}
 
@@ -59,11 +64,12 @@ func BenchmarkExecContainmentOverhead(b *testing.B) {
 					off = append(off, float64(run(base).Nanoseconds()))
 				}
 				start := time.Now()
-				argv, err := containArgv(ctx, root, nil, base)
+				argv, err := reg.containArgv(ctx, base)
 				if err != nil {
 					b.Fatal(err)
 				}
 				run(argv)
+				reg.syncSecretCache()
 				on = append(on, float64(time.Since(start).Nanoseconds()))
 				if i%2 == 1 {
 					off = append(off, float64(run(base).Nanoseconds()))
@@ -76,6 +82,57 @@ func BenchmarkExecContainmentOverhead(b *testing.B) {
 			b.ReportMetric(on[0], "on-min-ns")
 			b.ReportMetric(off[len(off)/2], "off-median-ns")
 			b.ReportMetric(on[len(on)/2], "on-median-ns")
+		})
+	}
+}
+
+// BenchmarkContainmentSetup compares steady-state containment argv construction
+// (secret discovery + Seatbelt profile rendering) before (uncached full walk)
+// and after (WatchedSecretCache + cached profile) across 100-entry and
+// 5,000-entry trees without requiring macOS sandbox-exec.
+func BenchmarkContainmentSetup(b *testing.B) {
+	oldLookup := containmentLookup
+	b.Cleanup(func() { containmentLookup = oldLookup })
+	containmentLookup = func() (string, error) { return "/fake/sandbox-exec", nil }
+
+	for _, size := range []struct{ dirs, files int }{{10, 10}, {100, 50}} {
+		entries := size.dirs * size.files
+		root := b.TempDir()
+		files := map[string]string{".env": "x", "secrets/a.txt": "x", "deploy/server.key": "x"}
+		for d := 0; d < size.dirs; d++ {
+			for f := 0; f < size.files; f++ {
+				files[fmt.Sprintf("pkg%03d/file%03d.go", d, f)] = "package x\n"
+			}
+		}
+		writeTree(b, root, files)
+		ctx := context.Background()
+		base := []string{"sh", "-c", "true"}
+
+		b.Run(fmt.Sprintf("entries=%d/uncached", entries), func(b *testing.B) {
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := containArgv(ctx, root, nil, base); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("entries=%d/cached", entries), func(b *testing.B) {
+			reg := &Registry{
+				deps:    Deps{Root: root, ExecContainment: ContainmentSecrets},
+				session: &Session{},
+			}
+			b.Cleanup(func() { _ = reg.Close() })
+			// Warm the watcher and profile cache once.
+			if _, err := reg.containArgv(ctx, base); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := reg.containArgv(ctx, base); err != nil {
+					b.Fatal(err)
+				}
+			}
 		})
 	}
 }

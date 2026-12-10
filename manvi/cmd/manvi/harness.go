@@ -130,6 +130,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// result the session log writes to disk, goes through this.
 	pipeline.SetScrubber(armedClean(toolScrubber, toolResolver))
 	if err := native.Register(pipeline); err != nil {
+		_ = native.Close()
 		_ = mc.Close()
 		_ = core.plugins.Close()
 		return nil, nil, err
@@ -147,6 +148,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// instead of outliving it. CloseAll existed and was tested, but nothing
 	// ever called it until this teardown was registered.
 	onProcessExit(func() {
+		_ = native.Close()
 		_ = mc.Close()
 		_ = core.plugins.Close()
 	})

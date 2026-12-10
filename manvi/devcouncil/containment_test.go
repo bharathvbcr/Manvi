@@ -529,3 +529,160 @@ func TestWorkspaceContainmentRunsLive(t *testing.T) {
 		t.Fatalf("worktree write failed under workspace containment: %s", res.Text)
 	}
 }
+
+func TestRegistrySecretCacheProfileReuseAndMutation(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skipf("native OS directory watcher is only supported on linux/darwin, got %s", runtime.GOOS)
+	}
+
+	oldLookup := containmentLookup
+	t.Cleanup(func() { containmentLookup = oldLookup })
+	containmentLookup = func() (string, error) { return "/fake/sandbox-exec", nil }
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree(t, root, map[string]string{
+		".env":        "SECRET=1",
+		"src/main.go": "package main\n",
+	})
+
+	reg := &Registry{
+		deps: Deps{
+			Root:            root,
+			ExecContainment: ContainmentSecrets,
+		},
+		session: &Session{},
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+
+	// Watcher must be started lazily (not before first contained command).
+	if reg.secretCache != nil {
+		t.Fatal("secretCache should not be initialized before first contained command")
+	}
+
+	ctx := context.Background()
+	argv1, err := reg.containedShellArgv(ctx, "echo 1")
+	if err != nil {
+		t.Fatalf("first containedShellArgv: %v", err)
+	}
+	if len(argv1) < 3 || argv1[0] != "/fake/sandbox-exec" || argv1[1] != "-p" {
+		t.Fatalf("unexpected argv1: %v", argv1)
+	}
+	profile1 := argv1[2]
+	if !strings.Contains(profile1, filepath.Join(root, ".env")) {
+		t.Fatalf("expected .env in profile1:\n%s", profile1)
+	}
+	if reg.secretCache == nil {
+		t.Fatal("expected secretCache to be lazily initialized on first contained command")
+	}
+
+	// Consecutive steady-state calls must hit cache and reuse the Seatbelt profile.
+	for i := 0; i < 10; i++ {
+		argvN, err := reg.containedShellArgv(ctx, "echo steady")
+		if err != nil {
+			t.Fatalf("steady containedShellArgv #%d: %v", i, err)
+		}
+		if argvN[2] != profile1 {
+			t.Fatalf("steady call #%d changed profile unexpectedly", i)
+		}
+	}
+	st := reg.secretCache.Stats()
+	if st.FullScans != 1 || st.DirtyDirScans != 0 || st.CacheHits != 10 {
+		t.Fatalf("unexpected steady-state cache stats: %+v", st)
+	}
+
+	// Creating a new secret file must refresh the watched directory and regenerate the profile.
+	newSecret := filepath.Join(root, "src", "api.key")
+	if err := os.WriteFile(newSecret, []byte("TOKEN"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg.syncSecretCache()
+
+	argv2, err := reg.containedShellArgv(ctx, "echo 2")
+	if err != nil {
+		t.Fatalf("post-mutation containedShellArgv: %v", err)
+	}
+	profile2 := argv2[2]
+	if profile2 == profile1 {
+		t.Fatal("expected Seatbelt profile to regenerate after secret file creation")
+	}
+	if !strings.Contains(profile2, newSecret) {
+		t.Fatalf("new secret %s missing from regenerated profile:\n%s", newSecret, profile2)
+	}
+
+	// Workspace containment mode also reads from the same WatchedSecretCache.
+	oldWrap := workspaceWrapCommand
+	t.Cleanup(func() { workspaceWrapCommand = oldWrap })
+	var gotSpec sandbox.WorkspaceSpec
+	workspaceWrapCommand = func(_ context.Context, spec sandbox.WorkspaceSpec, argv []string) ([]string, error) {
+		gotSpec = spec
+		return append([]string{"/fake/bwrap"}, argv...), nil
+	}
+	reg.deps.ExecContainment = ContainmentWorkspace
+	if _, err := reg.containedShellArgv(ctx, "echo ws"); err != nil {
+		t.Fatalf("workspace containedShellArgv: %v", err)
+	}
+	if !strings.Contains(strings.Join(gotSpec.RepoSecretFiles, ","), newSecret) {
+		t.Fatalf("workspace containment missing cached secret %s: %v", newSecret, gotSpec.RepoSecretFiles)
+	}
+}
+
+func TestRegistryCloseStopsWatcherWithoutLeaks(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skipf("native OS directory watcher is only supported on linux/darwin, got %s", runtime.GOOS)
+	}
+
+	oldLookup := containmentLookup
+	t.Cleanup(func() { containmentLookup = oldLookup })
+	containmentLookup = func() (string, error) { return "/fake/sandbox-exec", nil }
+
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{".env": "SECRET=1", "pkg/a.go": "package pkg\n"})
+
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
+	var baseFDs int
+	var hasFDs bool
+	if runtime.GOOS == "linux" {
+		if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+			baseFDs = len(entries)
+			hasFDs = true
+		}
+	}
+
+	for i := 0; i < 6; i++ {
+		reg := &Registry{
+			deps: Deps{
+				Root:            root,
+				ExecContainment: ContainmentSecrets,
+			},
+			session: &Session{},
+		}
+		if _, err := reg.containedShellArgv(context.Background(), "true"); err != nil {
+			t.Fatalf("iteration %d containedShellArgv: %v", i, err)
+		}
+		if err := reg.Close(); err != nil {
+			t.Fatalf("iteration %d Close: %v", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseGoroutines {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > baseGoroutines {
+		t.Fatalf("Registry.Close leaked goroutines: before=%d after=%d", baseGoroutines, after)
+	}
+	if hasFDs {
+		if entries, err := os.ReadDir("/proc/self/fd"); err == nil && len(entries) > baseFDs {
+			t.Fatalf("Registry.Close leaked file descriptors: before=%d after=%d", baseFDs, len(entries))
+		}
+	}
+}

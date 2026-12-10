@@ -93,6 +93,10 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	start := time.Now()
 	outText, exitCode, timedOut, runErr := runArgv(cmdCtx, r.deps.Root, argv)
 	elapsed := time.Since(start)
+	// Synchronize pending OS filesystem events immediately after the child
+	// exits so any secret files created or renamed by the command are visible
+	// before the next contained command launches.
+	r.syncSecretCache()
 
 	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
 	// After the command however it ended, including a timeout or a failure.
