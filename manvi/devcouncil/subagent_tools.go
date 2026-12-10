@@ -79,31 +79,49 @@ func (r *Registry) fallbackPlane() *subagentPlane {
 }
 
 func (r *Registry) subagentTools() []tools.Tool {
-	invokeParams := `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"}},"required":["type_name","role","prompt"]}}},"required":["subagents"]}`
+	invokeParams := `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"}},"required":["type_name","role","prompt"],"additionalProperties":false}}},"required":["subagents"],"additionalProperties":false}`
 	if r.deps.Workspaces != nil {
-		invokeParams = `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["type_name","role","prompt"]}}},"required":["subagents"]}`
+		invokeParams = `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["type_name","role","prompt"],"additionalProperties":false}}},"required":["subagents"],"additionalProperties":false}`
 	}
 	return append(r.debateTools(),
 		tools.Tool{
 			Schema: schema("devcouncil_define_subagent",
 				"Dynamically define or update a specialized subagent type with a custom role, system prompt, and tool configuration.",
-				`{"type":"object","properties":{"name":{"type":"string","description":"unique name for subagent type"},"role":{"type":"string","description":"role description"},"description":{"type":"string","description":"human-readable description"},"system_prompt":{"type":"string","description":"detailed system prompt"},"model":{"type":"string","description":"a tier, not a model id: basic, lite or heavy, at or below the role's ceiling (heavy when enable_write_tools is true, lite otherwise); model ids and providers are refused"},"tier":{"type":"string","description":"the dearest tier this role may run on: basic, lite or heavy, at or below its ceiling (heavy when enable_write_tools is true, lite otherwise); omit to take the ceiling"},"enable_mcp_tools":{"type":"boolean","description":"admit the mcp tool group; false takes it away from the child"},"enable_write_tools":{"type":"boolean","description":"false makes the child read-only"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"allowlist of tool names; it only ever removes, never widens what enable_write_tools and enable_mcp_tools permit"}},"required":["name","description","system_prompt"]}`),
-			Group:    tools.GroupSubagent,
-			Handler:  r.defineSubagent,
-			Extended: true,
+				`{"type":"object","properties":{"name":{"type":"string","description":"unique name for subagent type"},"role":{"type":"string","description":"role description"},"description":{"type":"string","description":"human-readable description"},"system_prompt":{"type":"string","description":"detailed system prompt"},"model":{"type":"string","description":"a tier, not a model id: basic, lite or heavy, at or below the role's ceiling (heavy when enable_write_tools is true, lite otherwise); model ids and providers are refused"},"tier":{"type":"string","description":"the dearest tier this role may run on: basic, lite or heavy, at or below its ceiling (heavy when enable_write_tools is true, lite otherwise); omit to take the ceiling"},"enable_mcp_tools":{"type":"boolean","description":"admit the mcp tool group; false takes it away from the child"},"enable_write_tools":{"type":"boolean","description":"false makes the child read-only"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"allowlist of tool names; it only ever removes, never widens what enable_write_tools and enable_mcp_tools permit"}},"required":["name","description","system_prompt"],"additionalProperties":false}`),
+			Group:             tools.GroupSubagent,
+			Handler:           r.defineSubagent,
+			OnValidationError: defineSubagentValidationError,
+			Extended:          true,
 		},
 		tools.Tool{
 			Schema: schema("devcouncil_invoke_subagent",
 				"Invoke one or more subagents concurrently by name with custom task prompts, returning their unique conversation IDs and execution outcomes.",
 				invokeParams),
-			Group:    tools.GroupSubagent,
-			Handler:  r.invokeSubagents,
+			Group:   tools.GroupSubagent,
+			Handler: r.invokeSubagents,
+			OnValidationError: func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+				if r.deps.Workspaces == nil {
+					var args struct {
+						Subagents []struct {
+							Workspace string `json:"workspace"`
+						} `json:"subagents"`
+					}
+					if err := json.Unmarshal(call.Arguments, &args); err == nil {
+						for _, s := range args.Subagents {
+							if mode := strings.TrimSpace(s.Workspace); mode != "" {
+								return tools.Errorf("workspace %q is not supported: %s", mode, unimplementedWorkspace)
+							}
+						}
+					}
+				}
+				return errRes
+			},
 			Extended: true,
 		},
 		tools.Tool{
 			Schema: schema("devcouncil_send_message",
 				"Send a message or instruction to an active subagent by its conversation ID.",
-				`{"type":"object","properties":{"recipient":{"type":"string","description":"recipient conversation ID"},"message":{"type":"string","description":"message content"}},"required":["recipient","message"]}`),
+				`{"type":"object","properties":{"recipient":{"type":"string","description":"recipient conversation ID"},"message":{"type":"string","description":"message content"}},"required":["recipient","message"],"additionalProperties":false}`),
 			Group:    tools.GroupSubagent,
 			Handler:  r.sendMessage,
 			Extended: true,
@@ -111,7 +129,7 @@ func (r *Registry) subagentTools() []tools.Tool {
 		tools.Tool{
 			Schema: schema("devcouncil_manage_subagents",
 				"Manage subagents: list active direct subagents with live state, or terminate specific/all subagents.",
-				`{"type":"object","properties":{"action":{"type":"string","enum":["list","kill","kill_all"],"description":"management action"},"conversation_ids":{"type":"array","items":{"type":"string"},"description":"IDs to kill when action is 'kill'"}},"required":["action"]}`),
+				`{"type":"object","properties":{"action":{"type":"string","enum":["list","kill","kill_all"],"description":"management action"},"conversation_ids":{"type":"array","items":{"type":"string"},"description":"IDs to kill when action is 'kill'"}},"required":["action"],"additionalProperties":false}`),
 			Group:    tools.GroupSubagent,
 			Handler:  r.manageSubagents,
 			Extended: true,
@@ -256,6 +274,22 @@ func (a *authoredRole) decode(call tools.Call) *tools.Result {
 		return &res
 	}
 	return nil
+}
+
+// defineSubagentValidationError preserves the custom retired-key and
+// write_exceptions refusal messages when schema validation rejects a
+// devcouncil_define_subagent call before the handler runs.
+func defineSubagentValidationError(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+	if refusal := refuseRetiredRoleKeys(call); refusal != nil {
+		return *refusal
+	}
+	var authored authoredRole
+	if refusal := authored.decode(call); refusal != nil {
+		return *refusal
+	}
+	return tools.Errorf("%s A model may declare only name, role, description, "+
+		"system_prompt, model, tier, enable_mcp_tools, enable_write_tools and allowed_tools; "+
+		"anything else, write_exceptions included, is the operator's to grant. Nothing was registered", errRes.Text)
 }
 
 // definition is the agents.Definition a model's declaration amounts to: the

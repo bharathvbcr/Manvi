@@ -20,7 +20,7 @@ func (r *Registry) artifactTools() []tools.Tool {
 			Schema: schema("devcouncil_create_artifact",
 				"Create a persistent structured artifact (e.g. implementation plan, walkthrough, research notes, "+
 					"architecture design document) under .devcouncil/artifacts/.",
-				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"artifact document contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}},"required":["summary"]}},"required":["name","content","metadata"]}`),
+				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"artifact document contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}},"required":["summary"],"additionalProperties":false}},"required":["name","content","metadata"],"additionalProperties":false}`),
 			Group:    tools.GroupArtifact,
 			Handler:  r.createArtifact,
 			Extended: true,
@@ -28,7 +28,7 @@ func (r *Registry) artifactTools() []tools.Tool {
 		{
 			Schema: schema("devcouncil_update_artifact",
 				"Update an existing structured artifact's content and metadata, incrementing its revision.",
-				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"new artifact contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}}}},"required":["name","content"]}`),
+				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"new artifact contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}},"additionalProperties":false}},"required":["name","content"],"additionalProperties":false}`),
 			Group:    tools.GroupArtifact,
 			Handler:  r.updateArtifact,
 			Extended: true,
@@ -36,7 +36,7 @@ func (r *Registry) artifactTools() []tools.Tool {
 		{
 			Schema: schema("devcouncil_list_artifacts",
 				"List all persistent artifacts currently recorded in .devcouncil/artifacts/.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			Group:    tools.GroupArtifact,
 			ReadOnly: true,
 			Handler:  r.listArtifacts,

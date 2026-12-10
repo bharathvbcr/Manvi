@@ -61,7 +61,7 @@ func (r *Registry) gitTools() []tools.Tool {
 			Schema: schema("devcouncil_git_status",
 				"Report the working tree's version-control state: current branch, HEAD commit, "+
 					"and which files are staged, modified, or untracked. Read-only; needs no lease.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly:  true,
 			Group:     tools.GroupCore,
 			Handler:   r.gitStatus,
@@ -71,7 +71,7 @@ func (r *Registry) gitTools() []tools.Tool {
 			Schema: schema("devcouncil_git_log",
 				"List recent commits: hash, author, date, subject. Use this to orient before "+
 					"changing anything, not to reconstruct history.",
-				`{"type":"object","properties":{"max":{"type":"integer","description":"how many commits (default 10, capped at 50)"}}}`),
+				`{"type":"object","properties":{"max":{"type":"integer","description":"how many commits (default 10, capped at 50)"}},"additionalProperties":false}`),
 			ReadOnly:  true,
 			Group:     tools.GroupCore,
 			Handler:   r.gitLog,
@@ -80,7 +80,7 @@ func (r *Registry) gitTools() []tools.Tool {
 		{
 			Schema: schema("devcouncil_git_branches",
 				"List local branches with the current one marked.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly:  true,
 			Group:     tools.GroupCore,
 			Handler:   r.gitBranches,
@@ -90,7 +90,7 @@ func (r *Registry) gitTools() []tools.Tool {
 			Schema: schema("devcouncil_git_show",
 				"Show one commit's metadata and patch. Defaults to HEAD. The patch is size-capped "+
 					"and reports when it was cut short.",
-				`{"type":"object","properties":{"object":{"type":"string","description":"a commit hash, short hash, branch, tag, or HEAD~N (default: HEAD)"}}}`),
+				`{"type":"object","properties":{"object":{"type":"string","description":"a commit hash, short hash, branch, tag, or HEAD~N (default: HEAD)"}},"additionalProperties":false}`),
 			ReadOnly:  true,
 			Group:     tools.GroupCore,
 			Handler:   r.gitShow,
@@ -101,7 +101,7 @@ func (r *Registry) gitTools() []tools.Tool {
 				"Stage named paths for the next commit. Passes the command policy gate — the same "+
 					"ladder as devcouncil_exec_command — and refuses outright to stage credential and "+
 					"secret paths under any posture.",
-				`{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"repository-relative paths to stage (as devcouncil_git_status reports them)"}},"required":["paths"]}`),
+				`{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"repository-relative paths to stage (as devcouncil_git_status reports them)"}},"required":["paths"],"additionalProperties":false}`),
 			Group:   tools.GroupCore,
 			Handler: r.gitStage,
 		},
@@ -111,7 +111,7 @@ func (r *Registry) gitTools() []tools.Tool {
 					"policy gate and refuses if the staged set contains a secret path, whatever "+
 					"staged it. Repository hooks do not run, and the result lists the files that "+
 					"actually landed.",
-				`{"type":"object","properties":{"message":{"type":"string"},"allow_empty":{"type":"boolean","description":"permit a commit with no staged changes (default false)"}},"required":["message"]}`),
+				`{"type":"object","properties":{"message":{"type":"string"},"allow_empty":{"type":"boolean","description":"permit a commit with no staged changes (default false)"}},"required":["message"],"additionalProperties":false}`),
 			Group:   tools.GroupCore,
 			Handler: r.gitCommit,
 		},
