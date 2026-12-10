@@ -17,7 +17,11 @@ import (
 
 func checkedLoop(t *testing.T, turns []replay.Turn, maxSteps int) *harness {
 	t.Helper()
-	h := build(t, turns, func(c *Config) { c.MaxSteps = maxSteps; c.EndOfTurnCheck = true })
+	h := build(t, turns, func(c *Config) {
+		c.MaxSteps = maxSteps
+		c.EndOfTurnCheck = true
+		c.MaxCheckpointBounces = MaxCheckpointBounces
+	})
 	if err := h.tools.Register(tools.Tool{
 		Schema: llm.ToolSchema{Name: "write"},
 		Handler: func(_ context.Context, c tools.Call) tools.Result {

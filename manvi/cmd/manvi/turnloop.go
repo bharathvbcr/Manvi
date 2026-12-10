@@ -49,19 +49,20 @@ const (
 
 // turnDeps is what every face supplies the same way.
 type turnDeps struct {
-	provider        llm.Provider
-	models          *llm.Registry
-	model           string
-	effort          string
-	effortCeiling   string
-	systemPrompt    string
-	toolSurface     ToolSurfaceMode
-	assertInvariant bool
-	serialLookups   agent.SerialLookups
-	log             *session.Log
-	tools           *tools.Registry
-	inbox           <-chan string
-	calibrator      *agent.Calibrator
+	provider          llm.Provider
+	models            *llm.Registry
+	model             string
+	effort            string
+	effortCeiling     string
+	systemPrompt      string
+	toolSurface       ToolSurfaceMode
+	assertInvariant   bool
+	serialLookups     agent.SerialLookups
+	checkpointBounces int
+	log               *session.Log
+	tools             *tools.Registry
+	inbox             <-chan string
+	calibrator        *agent.Calibrator
 }
 
 // newTurnLoop builds the agent loop for one turn of any face.
@@ -79,22 +80,23 @@ type turnDeps struct {
 func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 	loopBus := bus.New()
 	loop, err := agent.NewLoop(agent.Config{
-		Provider:        deps.provider,
-		Registry:        deps.models,
-		Model:           deps.model,
-		Effort:          deps.effort,
-		EffortCeiling:   deps.effortCeiling,
-		SystemPrompt:    deps.systemPrompt,
-		MaxSteps:        face.maxSteps,
-		MaxTokens:       face.maxTokens,
-		ReadOnly:        face.readOnly,
-		ChatOnly:        face.chatOnly,
-		EndOfTurnCheck:  face.check != nil,
-		ToolSurface:     deps.toolSurface,
-		AssertInvariant: deps.assertInvariant,
-		SerialLookups:   deps.serialLookups,
-		Price:           stepPrice(deps.provider, deps.model),
-		Calibrator:      deps.calibrator,
+		Provider:             deps.provider,
+		Registry:             deps.models,
+		Model:                deps.model,
+		Effort:               deps.effort,
+		EffortCeiling:        deps.effortCeiling,
+		SystemPrompt:         deps.systemPrompt,
+		MaxSteps:             face.maxSteps,
+		MaxTokens:            face.maxTokens,
+		ReadOnly:             face.readOnly,
+		ChatOnly:             face.chatOnly,
+		EndOfTurnCheck:       face.check != nil,
+		ToolSurface:          deps.toolSurface,
+		AssertInvariant:      deps.assertInvariant,
+		SerialLookups:        deps.serialLookups,
+		MaxCheckpointBounces: deps.checkpointBounces,
+		Price:                stepPrice(deps.provider, deps.model),
+		Calibrator:           deps.calibrator,
 	}, loopBus, deps.log, deps.tools)
 	if err != nil {
 		return nil, err

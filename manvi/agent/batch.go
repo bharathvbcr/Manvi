@@ -205,17 +205,17 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 type SerialLookups string
 
 const (
-	// SerialLookupsOff says nothing and refuses nothing.
+	// SerialLookupsOff says nothing and refuses nothing. It is the default.
 	SerialLookupsOff SerialLookups = "off"
 	// SerialLookupsNote appends one line to the result every
 	// serialLookupNote steps in the run.
 	SerialLookupsNote SerialLookups = "note"
 	// SerialLookupsRefuse notes at serialLookupNote and refuses the lookup
-	// that would make serialLookupRefuse in a row. It is the default.
+	// that would make serialLookupRefuse in a row.
 	SerialLookupsRefuse SerialLookups = "refuse"
 )
 
-// serialLookupModes is every accepted spelling. Empty is the default, refuse.
+// serialLookupModes is every accepted spelling. Empty is the default, off.
 var serialLookupModes = map[SerialLookups]bool{
 	"": true, SerialLookupsOff: true, SerialLookupsNote: true, SerialLookupsRefuse: true,
 }
@@ -231,7 +231,7 @@ const (
 // serialLookupMode is the configured mode with the default applied.
 func (l *Loop) serialLookupMode() SerialLookups {
 	if l.cfg.SerialLookups == "" {
-		return SerialLookupsRefuse
+		return SerialLookupsOff
 	}
 	return l.cfg.SerialLookups
 }

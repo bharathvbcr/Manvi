@@ -26,7 +26,10 @@ func zadvWriteThenText(t *testing.T, maxSteps int) *harness {
 	h := build(t, []replay.Turn{
 		toolTurn("call-1", "write", `{"path":"a.go"}`),
 		textTurn("done"), textTurn("done again"), textTurn("and again"),
-	}, func(c *Config) { c.MaxSteps = maxSteps })
+	}, func(c *Config) {
+		c.MaxSteps = maxSteps
+		c.MaxCheckpointBounces = MaxCheckpointBounces
+	})
 	registerWriteTool(t, h)
 	return h
 }

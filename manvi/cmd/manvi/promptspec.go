@@ -49,12 +49,13 @@ func harnessFlagDefs() []flags.Def {
 			"the verify command, fetch hosts or MCP servers, and cannot widen a role. Operator scope: " +
 			"never read from the repository's config.yaml.",
 	}, {
-		Key: serialLookupsKey, Kind: flags.KindEnum, Default: string(agent.SerialLookupsRefuse),
+		Key: serialLookupsKey, Kind: flags.KindEnum, Default: string(agent.SerialLookupsOff),
 		Values:  []string{string(agent.SerialLookupsOff), string(agent.SerialLookupsNote), string(agent.SerialLookupsRefuse)},
 		Mutable: flags.HumanOnly,
 		Description: "What the agent loop does when consecutive steps each make a single read-only lookup while " +
-			"devcouncil_batch is offered: refuse notes the third and refuses the fifth once (sent again, it runs), " +
-			"note only notes every third, off does neither.",
+			"devcouncil_batch is offered: off (default) does neither, note notes every third, refuse notes the " +
+			"third and refuses the fifth once (sent again, it runs). Operator scope: never read from the " +
+			"repository's config.yaml.",
 	}, {
 		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
 		Values: []string{execContainmentOff, execContainmentSecrets, execContainmentWorkspace}, Mutable: flags.HumanOnly,
@@ -105,6 +106,21 @@ func harnessFlagDefs() []flags.Def {
 		Description: "Whether devcouncil_script is offered. Off by default; on registers the Starlark chaining " +
 			"tool when devcouncil_batch is not withheld (harness.batch_tool=off still withholds it). " +
 			"Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: debateToolKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
+		Description: "Whether devcouncil_debate is registered in the sub-agent tool surface. false (default) " +
+			"omits its schema from every request; true registers it for structured multi-model debates. " +
+			"Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: checkpointBouncesKey, Kind: flags.KindInt, Default: "0", Mutable: flags.HumanOnly,
+		Description: "Maximum number of times the end-of-turn checkpoint may send a turn back for another step " +
+			"after a failing check. 0 (default) logs the verification verdict without bouncing; positive values " +
+			"(e.g. 2) enable repair bounces. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: checkpointAutoCriticKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
+		Description: "Whether the end-of-turn checkpoint automatically dispatches a read-only critic sub-agent " +
+			"after repeated verification failures or circling. false (default) disables automatic critic dispatch; " +
+			"true enables it. Operator scope: never read from the repository's config.yaml.",
 	}}...)
 }
 
@@ -195,13 +211,17 @@ const serialLookupsKey = "harness.serial_lookups"
 
 // The operator's switches over which tool schemas a turn offers. They apply to
 // every provider; the llm.local.* pair they sit beside names the local provider
-// only. All four change what the agent can reach, so they are operator scope.
+// only. Each changes what the agent can reach or what the harness does on its
+// behalf, so all of them are operator scope.
 const (
-	toolSurfaceKey   = "harness.tool_surface"
-	coreToolsOnlyKey = "harness.core_tools_only"
-	dynamicToolsKey  = "harness.dynamic_tools"
-	batchToolKey     = "harness.batch_tool"
-	scriptToolKey    = "harness.script_tool"
+	toolSurfaceKey          = "harness.tool_surface"
+	coreToolsOnlyKey        = "harness.core_tools_only"
+	dynamicToolsKey         = "harness.dynamic_tools"
+	batchToolKey            = "harness.batch_tool"
+	scriptToolKey           = "harness.script_tool"
+	debateToolKey           = "harness.debate_tool"
+	checkpointBouncesKey    = "harness.checkpoint_bounces"
+	checkpointAutoCriticKey = "harness.checkpoint_auto_critic"
 )
 
 // Values of batchToolKey and scriptToolKey.
@@ -227,19 +247,50 @@ func scriptToolEnabled(reg *flags.Registry) bool {
 	return err == nil && mode == scriptToolOn
 }
 
-// harnessBool reads one of the boolean switches above; an unreadable key is off.
+// harnessBool reads one of the boolean switches above; a nil registry or
+// unreadable key is off.
 func harnessBool(reg *flags.Registry, key string) bool {
+	if reg == nil {
+		return false
+	}
 	on, _, err := reg.Bool(key)
 	return err == nil && on
 }
 
+// debateToolEnabled reports whether the operator enabled devcouncil_debate.
+func debateToolEnabled(reg *flags.Registry) bool {
+	return harnessBool(reg, debateToolKey)
+}
+
+// checkpointBounces returns how many repair bounces the terminal checkpoint may
+// take per turn. Unset, unreadable, or negative values return 0 (no bounces).
+func checkpointBounces(reg *flags.Registry) int {
+	if reg == nil {
+		return 0
+	}
+	n, _, err := reg.Int(checkpointBouncesKey)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// checkpointAutoCritic reports whether the operator enabled automatic critic
+// sub-agent dispatch in the end-of-turn checkpoint.
+func checkpointAutoCritic(reg *flags.Registry) bool {
+	return harnessBool(reg, checkpointAutoCriticKey)
+}
+
 // serialLookupMode is the configured mode. A registry that cannot answer, which
-// only a registry built without harnessFlagDefs can be, gets the default and
-// strictest mode rather than none.
+// only a registry built without harnessFlagDefs can be, gets the default
+// non-intervening mode (off).
 func serialLookupMode(reg *flags.Registry) agent.SerialLookups {
+	if reg == nil {
+		return agent.SerialLookupsOff
+	}
 	mode, _, err := reg.String(serialLookupsKey)
 	if err != nil {
-		return agent.SerialLookupsRefuse
+		return agent.SerialLookupsOff
 	}
 	return agent.SerialLookups(mode)
 }

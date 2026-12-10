@@ -1245,12 +1245,13 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	}, turnDeps{
 		provider: at.provider, models: at.registry, model: at.model,
 		effort: at.effort, effortCeiling: at.effortCeiling,
-		systemPrompt:    systemPrompt,
-		toolSurface:     surfaceMode,
-		assertInvariant: assertInvariant(h.reg),
-		serialLookups:   serialLookupMode(h.reg),
-		log:             s.log, tools: s.pipeline,
-		calibrator:      at.calib,
+		systemPrompt:      systemPrompt,
+		toolSurface:       surfaceMode,
+		assertInvariant:   assertInvariant(h.reg),
+		serialLookups:     serialLookupMode(h.reg),
+		checkpointBounces: checkpointBounces(h.reg),
+		log:               s.log, tools: s.pipeline,
+		calibrator: at.calib,
 	})
 	if err != nil {
 		return err

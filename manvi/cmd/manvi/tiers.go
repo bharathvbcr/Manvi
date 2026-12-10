@@ -291,6 +291,16 @@ var operatorScopeRules = []operatorScopeRule{
 		},
 	},
 	{
+		matches: isCheckpointKey,
+		refusal: func(path string, keys []string) error {
+			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether the end-of-turn checkpoint "+
+				"bounces a turn or dispatches a critic sub-agent, and this file ships with a clone and can be "+
+				"written by an agent under a relaxed posture. Remove those lines; set %s with %s or "+
+				"'manvi flags set %s VALUE'",
+				path, strings.Join(keys, ", "), keys[0], flags.EnvKey(keys[0]), keys[0])
+		},
+	},
+	{
 		matches: isWebSearchKey,
 		refusal: func(path string, keys []string) error {
 			return fmt.Errorf("%s sets %s, which is operator scope: web search sends the query text the model writes "+
@@ -305,7 +315,13 @@ var operatorScopeRules = []operatorScopeRule{
 
 // isToolOfferingKey matches the settings that choose which tools a turn offers.
 func isToolOfferingKey(key string) bool {
-	return key == toolSurfaceKey || key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey || key == scriptToolKey
+	return key == toolSurfaceKey || key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey || key == scriptToolKey || key == debateToolKey
+}
+
+// isCheckpointKey matches the settings that govern end-of-turn checkpoint
+// bouncing and automatic critic dispatch.
+func isCheckpointKey(key string) bool {
+	return key == checkpointBouncesKey || key == checkpointAutoCriticKey
 }
 
 // refuseEndpointKeys is the refusal for endpoint keys set in the repository file.

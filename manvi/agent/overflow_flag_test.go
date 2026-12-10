@@ -221,6 +221,7 @@ func TestFlagSurvivesALaterStepThatFitsButNotALaterTurn(t *testing.T) {
 // cannot disagree about whether this turn overflowed.
 func TestBouncedTurnReportsOverflowOnOutcomeAndLog(t *testing.T) {
 	h := overflowLoop(t, hugeSystem, []replay.Turn{textTurn("first"), textTurn("second")})
+	h.loop.cfg.MaxCheckpointBounces = MaxCheckpointBounces
 	asked := 0
 	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
 		asked++

@@ -1,6 +1,6 @@
 # DevCouncil Native Tool Suite Reference
 
-MANVI implements the DevCouncil development tool suite natively in Go and Rust — **53 core tools**, as reported by `manvi tools` in a repository with no skills: 43 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (54 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
+MANVI implements the DevCouncil development tool suite natively in Go and Rust — **52 core tools**, as reported by `manvi tools` in a repository with no skills: 42 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (53 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
 
 ---
 
@@ -17,17 +17,18 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust �
 | **Git Integration** | 6 | Structured version-control reads (status, log, branches, show) plus gate-arbitrated staging and committing. |
 | **External CLI Bridge** | 1 | Optional pin (`MANVI_DEVCOUNCIL_BINARY`) for a status/gaps/check inspect binary. The Python `dev` CLI is deleted; Go `devcouncil` does not implement those sections. Prefer native tools. |
 | **Tool Discovery & Activation** | 2 | Search the registry by capability and pull tools or whole groups into the model's active context. |
-| **Sub-Agent Management** | 5 | Define, invoke, message, and terminate specialized sub-agents by conversation ID, and run a structured debate between models. |
+| **Sub-Agent Management** | 4 | Define, invoke, message, and terminate specialized sub-agents by conversation ID. |
 | **Artifacts** | 3 | Create, list, and revise persistent structured artifacts under `.devcouncil/artifacts/`. |
 | **Interactive Questions** | 1 | Ask the operator to resolve underspecified requirements or pick between options. |
 | **MCP 2.0 & Open Plugins** | 4 | List and call tools, and list and read resources, on external MCP servers over stateless JSON-RPC. |
 | **Board (`work_*`)** | 6 | Read this repository's task board, propose backlog tasks, and update the one task the session holds. Offered by `manvi run` and the TUI only; see [section 14](#14-board-work_-tools). |
 
-Two further tools are **conditional and not counted above**:
+Three further tools are **conditional and not counted above**:
 - `devcouncil_fetch_url` is registered only when an operator sets `MANVI_FETCH_HOSTS`, so an unconfigured harness offers the counted set and a configured one offers one more. See [Documentation lookup](#documentation-lookup).
 - `devcouncil_script` is registered only when an operator sets `harness.script_tool: on` (and `harness.batch_tool` is not `off`), and is marked extended so core-only profiles exclude it.
+- `devcouncil_debate`: registered only when an operator sets `harness.debate_tool=true` (`MANVI_HARNESS_DEBATE_TOOL=true`).
 
-The fourteen rows above sum to the 54 tools `manvi tools` reports when the repository has skills: the 53 core tools, plus `devcouncil_load_skill`.
+The fourteen rows above sum to the 53 tools `manvi tools` reports when the repository has skills: the 52 core tools, plus `devcouncil_load_skill`.
 
 `devcouncil_load_skill` is the one tool counted above that is **registered only
 when the repository has skills**. It is decided once, when a session opens: the

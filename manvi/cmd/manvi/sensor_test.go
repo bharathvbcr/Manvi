@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -92,6 +93,18 @@ func newSensor(t *testing.T, v pathVerifier) (*sensor, *session.Log) {
 	t.Helper()
 	log := session.NewLog()
 	return &sensor{native: v, log: log, flags: nil}, log
+}
+
+func autoCriticFlags(t *testing.T) *flags.Registry {
+	t.Helper()
+	reg := flags.New()
+	if err := reg.Define(harnessFlagDefs()...); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.LoadConfig(map[string]string{checkpointAutoCriticKey: "true"}); err != nil {
+		t.Fatal(err)
+	}
+	return reg
 }
 
 func reports(t *testing.T, log *session.Log) []session.VerifyReportData {
@@ -225,6 +238,7 @@ func TestSensorEscalatesOnTheSecondFailure(t *testing.T) {
 		},
 	}}
 	s, _ := newSensor(t, v)
+	s.flags = autoCriticFlags(t)
 	s.runner = runner
 
 	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
@@ -242,6 +256,41 @@ func TestSensorEscalatesOnTheSecondFailure(t *testing.T) {
 	}
 }
 
+// With default flags (harness.checkpoint_auto_critic=false), VerifyPaths still
+// runs and logs a VerifyReport, and dispatchCritic never executes.
+func TestSensorDefaultDoesNotDispatchCritic(t *testing.T) {
+	v := &fakeVerifier{report: devcouncil.PathReport{
+		Verdict: devcouncil.VerdictFailed, Findings: []string{"still broken"},
+		Examined: []string{"a.go"},
+	}}
+	runner := &fakeRunner{result: devcouncil.SubAgentResult{Summary: "notes"}}
+	reg := flags.New()
+	if err := reg.Define(harnessFlagDefs()...); err != nil {
+		t.Fatal(err)
+	}
+	s, log := newSensor(t, v)
+	s.flags = reg
+	s.runner = runner
+
+	for _, e := range []*agent.TurnStopping{
+		{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1},
+		{Turn: 2, Mutated: true, Wrote: []string{"a.go"}, Circling: agent.NoProgressLimit},
+	} {
+		if err := s.check(context.Background(), e); err != nil {
+			t.Fatal(err)
+		}
+		if e.Verdict != agent.SensorFailed {
+			t.Fatalf("turn %d verdict = %q, want failed", e.Turn, e.Verdict)
+		}
+	}
+	if runner.calls != 0 {
+		t.Fatalf("critic dispatched %d times with default flags, want 0", runner.calls)
+	}
+	if got := reports(t, log); len(got) != 2 {
+		t.Fatalf("VerifyReport count = %d, want 2", len(got))
+	}
+}
+
 // Circling is the loop's own evidence that a turn is stuck, and it escalates on
 // the first look rather than waiting for a second.
 func TestSensorEscalatesOnCirclingWithoutWaiting(t *testing.T) {
@@ -250,6 +299,7 @@ func TestSensorEscalatesOnCirclingWithoutWaiting(t *testing.T) {
 	}}
 	runner := &fakeRunner{result: devcouncil.SubAgentResult{Summary: "notes"}}
 	s, _ := newSensor(t, v)
+	s.flags = autoCriticFlags(t)
 	s.runner = runner
 
 	e := &agent.TurnStopping{
@@ -272,6 +322,7 @@ func TestSensorDispatchesOneCriticPerTurn(t *testing.T) {
 	}}
 	runner := &fakeRunner{result: devcouncil.SubAgentResult{Summary: "notes"}}
 	s, _ := newSensor(t, v)
+	s.flags = autoCriticFlags(t)
 	s.runner = runner
 
 	for bounce := 1; bounce <= 2; bounce++ {
@@ -306,6 +357,7 @@ func TestSensorNamesACriticThatCouldNotRun(t *testing.T) {
 	}}
 	runner := &fakeRunner{err: errors.New("no model attached")}
 	s, _ := newSensor(t, v)
+	s.flags = autoCriticFlags(t)
 	s.runner = runner
 
 	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
@@ -327,6 +379,7 @@ func TestSensorTreatsAnUnjudgedCriticAsNoApproval(t *testing.T) {
 		Summary: "I looked at it and it seems fine to me.",
 	}}
 	s, _ := newSensor(t, v)
+	s.flags = autoCriticFlags(t)
 	s.runner = runner
 
 	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}

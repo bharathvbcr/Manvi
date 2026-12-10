@@ -56,6 +56,10 @@ type Deps struct {
 	// EnableScript opts into registering devcouncil_script (harness.script_tool=on).
 	// Off by default; WithholdBatch still withholds it even when EnableScript is true.
 	EnableScript bool
+	// EnableDebateTool registers devcouncil_debate in the sub-agent tool group.
+	// Off by default so frontier turns omit its schema; the operator's
+	// harness.debate_tool=true enables it.
+	EnableDebateTool bool
 	// ExecContainment is the operator's harness.exec_containment: "" or "off"
 	// runs shell and verify commands uncontained, "secrets" runs them under a
 	// macOS seatbelt profile denying reads of the repository's secret files,

@@ -95,6 +95,22 @@ under **Unreleased** in the same commit as the code.
   capabilities, and routed CLI subagent, verification critic, and reflector
   system prompts through `prompt.Assembler` with `session.PromptAssembled`
   logging on child turns.
+- Harness choreography flags are now opt-in at operator scope (`flags.HumanOnly`,
+  refused from `.devcouncil/config.yaml`):
+  - `harness.serial_lookups` now defaults to `off` (previously `refuse`), so
+    serial lookup turns run without interruption unless an operator opts into
+    `nudge` or `refuse`.
+  - `harness.debate_tool` (new, default `false`) gates registration of the
+    `devcouncil_debate` tool; together with the `harness.script_tool` gate
+    above, the default native tool count is now 53 (52 in a repository with
+    no skills).
+  - `harness.checkpoint_bounces` (new, default `0`) configures
+    `agent.Config.MaxCheckpointBounces` to bound checkpoint bounce-backs. With
+    the default `0`, `VerifyPaths` end-of-turn verification and
+    `session.VerifyReport` logging remain active while automatic bounce-backs
+    are disabled.
+  - `harness.checkpoint_auto_critic` (new, default `false`) gates automatic
+    critic subagent dispatch on checkpoint verification failure.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

@@ -186,8 +186,9 @@ type TurnStopping struct {
 
 	// Inject, when a listener sets it, is appended to the log as a message from
 	// the harness and the turn takes another step. Bounded by
-	// MaxCheckpointBounces per turn; past that the loop ignores it and closes,
-	// recording BouncesExhausted rather than pretending the turn was clean.
+	// Config.MaxCheckpointBounces per turn (default 0, meaning no bounces); past
+	// that the loop ignores it and closes, recording BouncesExhausted when
+	// bouncing was enabled rather than pretending the turn was clean.
 	Inject string
 	// Verdict is what the listener's check concluded, carried onto the outcome
 	// so no face can render a failed check as a completed turn. A listener that
@@ -236,8 +237,8 @@ const (
 	SensorInterrupted SensorVerdict = "interrupted"
 )
 
-// MaxCheckpointBounces is how many times one turn may be sent back for another
-// step by the terminal checkpoint.
+// MaxCheckpointBounces is the recommended opt-in bounce cap when an operator
+// enables terminal-checkpoint repair bounces via Config.MaxCheckpointBounces.
 //
 // Two. The shape it is sized for is the one the bench produces: a check fails,
 // the model is told what failed and fixes it, the check runs again. A third
@@ -325,8 +326,13 @@ type Config struct {
 	AssertInvariant bool
 	// SerialLookups is what the loop does when consecutive steps each make a
 	// single read-only lookup while devcouncil_batch is offered. Empty means
-	// SerialLookupsRefuse; see agent/batch.go.
+	// SerialLookupsOff; see agent/batch.go.
 	SerialLookups SerialLookups
+	// MaxCheckpointBounces bounds how many times one turn may be sent back for
+	// another step by a terminal checkpoint listener setting TurnStopping.Inject.
+	// Zero (the default) disables auto-bouncing while keeping end-of-turn
+	// verification and verdict logging active.
+	MaxCheckpointBounces int
 	// Price, when set, prices one response's usage in nano-USD. Nil means the
 	// model has no price table here, and every step is counted as unpriced.
 	//
@@ -464,6 +470,9 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	}
 	if !serialLookupModes[cfg.SerialLookups] {
 		return nil, fmt.Errorf("agent: SerialLookups %q is not off, note or refuse", cfg.SerialLookups)
+	}
+	if cfg.MaxCheckpointBounces < 0 {
+		return nil, fmt.Errorf("agent: MaxCheckpointBounces %d must not be negative", cfg.MaxCheckpointBounces)
 	}
 
 	plan, err := planEffort(cfg)
@@ -1980,7 +1989,10 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
-	if out.Bounces >= MaxCheckpointBounces {
+	if l.cfg.MaxCheckpointBounces <= 0 {
+		return true, nil
+	}
+	if out.Bounces >= l.cfg.MaxCheckpointBounces {
 		// Still asking, out of budget. The turn ends, and the outcome
 		// says the check was not satisfied — the alternative is a turn
 		// that looks complete because the thing objecting to it ran out

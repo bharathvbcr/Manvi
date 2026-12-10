@@ -80,6 +80,7 @@ type workspaceHarnessShared struct {
 	coverageFile    string
 	withholdBatch   bool
 	enableScript    bool
+	enableDebate    bool
 	execContainment string
 	// execContainmentAllowPaths is the operator-scope
 	// harness.exec_containment_allow_paths, repo-relative so it applies to
@@ -175,6 +176,7 @@ func bootWorkspaceHarness(opts workspaceHarnessOpts) (*workspaceHarness, error) 
 		ExtraSkillDirs:            opts.shared.extraSkillDirs,
 		WithholdBatch:             opts.shared.withholdBatch,
 		EnableScript:              opts.shared.enableScript,
+		EnableDebateTool:          opts.shared.enableDebate,
 		ExecContainment:           opts.shared.execContainment,
 		ExecContainmentAllowPaths: opts.shared.execContainmentAllowPaths,
 		KnownSecret:               knownSecretIn(opts.shared.toolScrubber, opts.shared.toolResolver),
@@ -251,6 +253,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 		coverageFile:              os.Getenv("MANVI_COVERAGE"),
 		withholdBatch:             batchToolWithheld(reg),
 		enableScript:              scriptToolEnabled(reg),
+		enableDebate:              debateToolEnabled(reg),
 		execContainment:           execContainmentMode(reg),
 		execContainmentAllowPaths: execContainmentAllowPaths(reg),
 	}

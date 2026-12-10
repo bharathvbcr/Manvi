@@ -343,7 +343,7 @@ func TestPreStepCanRejectAStep(t *testing.T) {
 // supply what the next step is supposed to act on — see checkpoint_test.go for
 // the rest of it.
 func TestTurnStoppingCanKeepTheTurnOpen(t *testing.T) {
-	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, nil)
+	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, withBounces)
 
 	calls := 0
 	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
@@ -1741,7 +1741,10 @@ func TestATerminalFlagDoesNotSurviveIntoALaterStep(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		turns = append(turns, toolTurn(fmt.Sprintf("c%d", i), "noop", `{}`))
 	}
-	h := build(t, turns, func(c *Config) { c.MaxSteps = 4 })
+	h := build(t, turns, func(c *Config) {
+		c.MaxSteps = 4
+		c.MaxCheckpointBounces = MaxCheckpointBounces
+	})
 	if err := h.tools.Register(tools.Tool{
 		Schema:  llm.ToolSchema{Name: "noop"},
 		Handler: func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
