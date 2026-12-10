@@ -190,7 +190,8 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 			// when the session it would resume from was never written. It was
 			// added as a status without being wired in here.
 			if err == nil || errors.Is(err, errTruncated) ||
-				errors.Is(err, errOutputCap) || errors.Is(err, errNoAnswer) {
+				errors.Is(err, errOutputCap) || errors.Is(err, errNoAnswer) ||
+				errors.Is(err, errMalformedExhausted) {
 				err = saveErr
 			}
 		}
@@ -502,6 +503,9 @@ func outcomeStatus(outcome agent.Outcome) error {
 	if outcome.TruncatedBySteps {
 		return errTruncated
 	}
+	if outcome.MalformedExhausted {
+		return errMalformedExhausted
+	}
 	// Last of the three, because the other two say something more specific
 	// about the same failure. On its own it means the turn simply stopped
 	// having anything to say, which a caller must not read as success.
@@ -574,6 +578,10 @@ var errNoAnswer = errors.New("the turn ended without an answer")
 // usually right for a dropped connection and usually wrong for a refusal, and
 // the notice on stderr names which of the two it was.
 var errUnfinished = errors.New("the turn ended without finishing")
+
+// errMalformedExhausted is the sentinel returned when the turn stopped after
+// hitting the consecutive malformed tool-call retry limit.
+var errMalformedExhausted = errors.New("the turn stopped after repeated malformed tool calls")
 
 // openSession returns the id and the log this run appends to.
 //

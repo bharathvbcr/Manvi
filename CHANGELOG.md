@@ -21,6 +21,16 @@ under **Unreleased** in the same commit as the code.
 
 ## [Unreleased]
 
+### Fixed
+
+- Compaction planning and server-side overflow checks now project history
+  through the same read-only wire filters as request assembly (stripping
+  non-replayable reasoning blocks, stale reasoning, and uncarried
+  mid-conversation system notices without logging duplicate drops). Local and
+  xAI reasoning sessions and cross-provider handoffs no longer count stripped
+  reasoning tokens toward the context budget, preventing premature tool-result
+  compaction, KV prefix cache invalidation, and false context-overflow events.
+
 ### Added
 
 - `ui.Event.CallID` (`call_id,omitempty`): `ui.Project` now carries tool call IDs from `ToolCall`, `ToolResult`, `PolicyDenied`, and `PolicyQualified` session records so the TUI and NDJSON consumers can correlate interleaved parent and subagent tool calls deterministically by `(Agent, CallID)` while falling back to same-agent positional pairing when `call_id` is absent.
@@ -32,7 +42,17 @@ under **Unreleased** in the same commit as the code.
 - Unified `agents.InstanceManager` tracking, cancellation, and inbox messaging for `devcouncil_spawn_subagents` children alongside `devcouncil_invoke_subagent`.
 - Legacy guidance in `devcouncil_search_tools` descriptions for `devcouncil_spawn_subagents`, `devcouncil_graph_query`, `devcouncil_code_dead`, `devcouncil_graph_context`, `devcouncil_get_gaps`, and `devcouncil_get_next_actions`.
 - Native desktop broker read-only `cancel` operation: `manvi-desktop` now accepts a `cancel` request targeting an in-flight read-only helper (`probe`, `observe`, or visual `resolve_target`), bypassing the `MAX_HELPERS` gate, terminating the orphaned worker, clearing `session.pending`, and succeeding idempotently for already-completed requests without advancing `session.epoch` or altering cached session state (mutative ops remain uncancellable). `computer.Client.awaitReply` now sends a bounded `cancel` handshake using `context.WithoutCancel(ctx)` when a written read-only worker call is cancelled or times out, and fails closed by retiring the broker if `cancel` fails or times out.
+- `docs/04-visual-architecture-guide.html`: added WCAG 2.2 Level AAA (>= 7:1) high-contrast light and dark theme layers driven by `@media (prefers-contrast: more)` and a persistent header contrast toggle (`toggleContrast()` with `aria-pressed` and `localStorage` fallback), explicit accessible inline link styling, `@media (forced-colors: active)` support for Windows High Contrast Mode, and baseline Level AA contrast token fixes across default light and dark themes.
+- TUI interactive queue overlay and draft restore: cancelled and failed turns no longer auto-submit queued prompts, record a `"turn cancelled"` notice or error in the transcript, and show `"cancelled"` on the terminal tab. When a single prompt is queued and the composer is empty, interrupting or failing a turn restores that prompt into the composer; otherwise the queue pauses without overwriting any active draft. `/queue` (plus `/queue send` and `/queue clear`) opens `OverlayQueue` to inspect, edit (`Enter`), delete (`Delete`/`Backspace`), reorder (`Alt+Up`/`Alt+Down`), or resume queued prompts, and the inline queue preview shows `+N more (/queue)` when more than three prompts are stacked.
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
+
+### Fixed
+
+- Workflow recoveries: `workflow.State.ActionID` now appends a deterministic,
+  160-byte-bounded recovery suffix while `ActiveRecovery` is set, preventing
+  `action_id_conflict` errors from the native desktop broker when an acting step
+  dispatches its own action (or repeats a recovery) after a declared recovery
+  succeeds.
 
 ### Changed
 
@@ -143,6 +163,36 @@ under **Unreleased** in the same commit as the code.
     are disabled.
   - `harness.checkpoint_auto_critic` (new, default `false`) gates automatic
     critic subagent dispatch on checkpoint verification failure.
+- TUI approval card: split `ApprovalCard` into a scrollable body (rule, subject,
+  task, reason, and diff preview) and a pinned action footer (decision options,
+  multi-select instructions, `stageReason` editor, and non-grantable notice) so
+  options and the reason editor stay visible in 80x24 terminals with collapsed
+  or expanded diffs. Replaced subject-only paging with unified body scrolling
+  via `PgUp`, `PgDn`, and mouse wheel over the body area; gated `markPainted()`,
+  `1`–`9`, and `Enter` on full visibility of active controls; added a compact
+  pending-approval strip with resize and `Esc` cues for short panes
+  (`area.H <= 6`); and guarded queued card promotion in `AgentView.PopApproval`
+  against stray `Esc` presses.
+- `devcouncil_grep`: when the configured `dcgrep` binary advertises
+  `exclude_paths` support, searches with withheld files now run as a single
+  `dcgrep` invocation with exact refused paths excluded in the engine walker
+  before opening or counting, eliminating up to 512-subprocess partitioning and
+  the 512-target fan-out refusal on wide directories. Older `dcgrep` binaries
+  without `exclude_paths` fall back safely to partitioned search.
+- `docs/04-visual-architecture-guide.html`: fixed narrow-viewport horizontal
+  overflow (WCAG 2.2 SC 1.4.10) with responsive CSS grid/flex/code reflow rules,
+  transformed all four `table.matrix` tables into stacked mobile cards below
+  640px with `data-label` field labels and explicit ARIA table roles (WCAG 2.2
+  SC 1.3.1), and made the SQLite task-lease `pre.code` block keyboard focusable
+  with a visible `:focus-visible` outline (WCAG 2.2 SC 2.1.1 and SC 2.4.7).
+- Gemini continuation (`manvi/llm/gemini`): stripped human-readable `summary`
+  fields from `thought` steps before persisting version 2 `ReplayState`
+  (preserving `signature` and unknown opaque fields, while keeping
+  `llm.ReasoningBlock.Text` in the neutral message for UI and scrubbing).
+  `validateContinuation` now fails closed on legacy v2 journals whose retained
+  `thought` summary disagrees with `llm.ReasoningBlock.Text` and rejects
+  unrecognized non-text blocks inside `model_output` `content` or `thought`
+  `summary`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

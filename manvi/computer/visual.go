@@ -30,11 +30,23 @@ type TargetResolver interface {
 	ResolveTarget(context.Context, Session, string, Selector) (ResolvedTarget, error)
 }
 
+// ProtectedTargetResolver is an additive extension of TargetResolver that forwards
+// host-computed protected pixel rectangles to the native broker for visual
+// resolution enforcement.
+type ProtectedTargetResolver interface {
+	ResolveTargetProtected(context.Context, Session, string, Selector, []PixelRect) (ResolvedTarget, error)
+}
+
 func (c *Client) ResolveTarget(ctx context.Context, s Session, observationID string, selector Selector) (ResolvedTarget, error) {
+	return c.ResolveTargetProtected(ctx, s, observationID, selector, nil)
+}
+
+func (c *Client) ResolveTargetProtected(ctx context.Context, s Session, observationID string, selector Selector, protected []PixelRect) (ResolvedTarget, error) {
 	p, err := json.Marshal(struct {
-		ObservationID string   `json:"observation_id"`
-		Selector      Selector `json:"selector"`
-	}{observationID, selector})
+		ObservationID    string      `json:"observation_id"`
+		Selector         Selector    `json:"selector"`
+		ProtectedRegions []PixelRect `json:"protected_regions,omitempty"`
+	}{observationID, selector, protected})
 	if err != nil {
 		return ResolvedTarget{}, err
 	}
@@ -73,8 +85,15 @@ func validateResolved(r ResolvedTarget, s Selector) error {
 	}
 	return nil
 }
-func resolveTarget(ctx context.Context, d Desktop, s Session, observationID string, selector Selector) (ResolvedTarget, error) {
+func resolveTarget(ctx context.Context, d Desktop, s Session, observationID string, selector Selector, protected []PixelRect) (ResolvedTarget, error) {
 	if selector.Visual != nil {
+		if resolver, ok := d.(ProtectedTargetResolver); ok {
+			r, err := resolver.ResolveTargetProtected(ctx, s, observationID, selector, protected)
+			if err != nil {
+				return ResolvedTarget{}, err
+			}
+			return r, validateResolved(r, selector)
+		}
 		resolver, ok := d.(TargetResolver)
 		if !ok {
 			return ResolvedTarget{}, errors.New("desktop does not support native visual resolution")
@@ -111,22 +130,52 @@ func validateVisualPrivacy(raw Observation, policy PrivacyPolicy, a *VisualAncho
 	}
 	return checkProtectedSearch(raw, policy, a.Search)
 }
+func validateLadderVisualPrivacy(raw Observation, policy PrivacyPolicy, s workflow.Selector) error {
+	for _, rung := range s.Ladder() {
+		if err := validateVisualPrivacy(raw, policy, rung.Visual); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func protectedPixelRects(raw Observation, policy PrivacyPolicy) ([]PixelRect, error) {
+	w, h := int(raw.Screenshot.Width), int(raw.Screenshot.Height)
+	plan := policy.plan(raw.Nodes)
+	var rects []PixelRect
+	for i, n := range raw.Nodes {
+		if plan.sensitive[i] || (n.Value != nil && *n.Value == redactedText) {
+			r, err := sensitivePixelRect(n, raw.Window.Bounds, w, h)
+			if err != nil {
+				return nil, fmt.Errorf("sensitive control %s: %w", policy.describeNode(n), err)
+			}
+			if !r.Empty() {
+				rects = append(rects, PixelRect{
+					X:      uint32(r.Min.X),
+					Y:      uint32(r.Min.Y),
+					Width:  uint32(r.Dx()),
+					Height: uint32(r.Dy()),
+				})
+			}
+		}
+	}
+	return rects, nil
+}
+
 func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRect) error {
 	w, h := raw.Screenshot.Width, raw.Screenshot.Height
 	if !search.Inside(w, h) {
 		return errors.New("visual search is outside scoped frame")
 	}
 	region := image.Rect(int(search.X), int(search.Y), int(search.X+search.Width), int(search.Y+search.Height))
-	plan := policy.plan(raw.Nodes)
-	for i, n := range raw.Nodes {
-		if plan.sensitive[i] || (n.Value != nil && *n.Value == redactedText) {
-			r, err := sensitivePixelRect(n, raw.Window.Bounds, int(w), int(h))
-			if err != nil {
-				return fmt.Errorf("sensitive control %s: %w", policy.describeNode(n), err)
-			}
-			if r.Overlaps(region) {
-				return errors.New("visual search overlaps protected pixels")
-			}
+	rects, err := protectedPixelRects(raw, policy)
+	if err != nil {
+		return err
+	}
+	for _, r := range rects {
+		pr := image.Rect(int(r.X), int(r.Y), int(r.X+r.Width), int(r.Y+r.Height))
+		if pr.Overlaps(region) {
+			return errors.New("visual search overlaps protected pixels")
 		}
 	}
 	return nil
@@ -181,7 +230,7 @@ func sensitivePixelRect(n Node, w Bounds, width, height int) (image.Rectangle, e
 }
 func approvalFingerprint(o Observation, s workflow.Selector) ([32]byte, error) {
 	semantic := semanticFingerprint(o)
-	if s.Visual == nil {
+	if !s.HasVisual() {
 		return semantic, nil
 	}
 	return frameFingerprint(o)

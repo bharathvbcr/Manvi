@@ -287,3 +287,223 @@ func TestPublicVisualMatchBindsDisplayedSanitizedPixels(t *testing.T) {
 		t.Fatal("public match leaks private hash or does not bind displayed pixels")
 	}
 }
+
+type protectedVisualDesktop struct {
+	*visualDesktop
+	protectedCalls int
+	lastProtected  []PixelRect
+	err            error
+}
+
+func (d *protectedVisualDesktop) ResolveTargetProtected(ctx context.Context, s Session, observation string, sel Selector, protected []PixelRect) (ResolvedTarget, error) {
+	d.mu.Lock()
+	d.protectedCalls++
+	d.lastProtected = append([]PixelRect(nil), protected...)
+	err := d.err
+	d.mu.Unlock()
+	if err != nil {
+		return ResolvedTarget{}, err
+	}
+	return d.visualDesktop.ResolveTarget(ctx, s, observation, sel)
+}
+
+func TestFallbackVisualRungCannotProbeProtectedPixels(t *testing.T) {
+	opts, base := runFixture(t, true)
+	base.observation = paintedObservation(t, base.observation)
+	opts.Session.Window = base.observation.Window
+	a, err := CreateVisualAnchor(base.observation, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Search = PixelRect{Width: 100, Height: 80}
+	secret := "private"
+	bounds := Bounds{10, 10, 20, 10}
+	base.observation.Nodes = append(base.observation.Nodes, Node{ID: "private", Role: "text_field", Name: "Member ID", Value: &secret, Bounds: &bounds})
+	opts.Privacy = PrivacyPolicy{PID: 1, WindowID: 2, SensitiveTargets: []Selector{{Name: "Member ID"}}}
+	spec := opts.Program.Capability()
+	spec.Targets["search"] = workflow.Selector{
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "MissingPrimary"},
+			{Visual: &a},
+		},
+		Rationale: "fallback to visual",
+		Stability: "visual",
+	}
+	spec.Steps[0].Kind = "click"
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Program, err = workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &visualDesktop{testDesktop: base}
+	opts.Desktop = d
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.State.Phase != workflow.Failed || !strings.Contains(result.State.Reason, "protected pixels") {
+		t.Fatalf("fallback visual privacy rejection absent: %+v %v", result.State, err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.resolutions != 0 || d.acts != 0 || d.grants != 0 {
+		t.Fatal("fallback visual template was sent to the native matcher")
+	}
+}
+
+func TestFallbackVisualRungBindsFullFrameDigestAndRevalidates(t *testing.T) {
+	opts, base := runFixture(t, true)
+	base.observation = paintedObservation(t, base.observation)
+	opts.Session.Window = base.observation.Window
+	a, err := CreateVisualAnchor(base.observation, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{X: 4, Y: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := opts.Program.Capability()
+	spec.Targets["search"] = workflow.Selector{
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "MissingPrimary"},
+			{Visual: &a},
+		},
+		Rationale: "fallback to visual",
+		Stability: "visual",
+	}
+	spec.Steps[0].Kind = "click"
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Program, err = workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify full-frame approval digest is bound when any rung is visual.
+	before, err := approvalFingerprint(base.observation, spec.Targets["search"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedObs := changePixel(t, base.observation)
+	after, err := approvalFingerprint(changedObs, spec.Targets["search"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("fallback visual rung did not bind full-frame approval digest")
+	}
+
+	// Verify full run with ProtectedTargetResolver passes post-approval revalidation cleanly.
+	secret := "private"
+	secretBounds := Bounds{10, 10, 20, 10}
+	base.observation.Nodes = append(base.observation.Nodes, Node{ID: "private", Role: "text_field", Name: "Member ID", Value: &secret, Bounds: &secretBounds})
+	d := &protectedVisualDesktop{visualDesktop: &visualDesktop{testDesktop: base}}
+	opts.Desktop = d
+	opts.Privacy = PrivacyPolicy{PID: 1, WindowID: 2, SensitiveTargets: []Selector{{Name: "Member ID"}}}
+	var revalidatedStrategy int = -1
+	opts.OnRecord = func(r Record) error {
+		if r.Kind == "observation" && r.Stage == "approval_revalidation" {
+			revalidatedStrategy = r.StrategyIndex
+		}
+		return nil
+	}
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := waitPhase(t, ctx, run, workflow.AwaitingApproval)
+	if s.Observation.StrategyIndex != 1 || s.Observation.Visual == nil {
+		t.Fatalf("expected fallback visual observation on rung 1, got %+v", s.Observation)
+	}
+	if err := run.Send(ctx, Control{Kind: "approve", Epoch: s.Epoch, ActionID: s.ActionID(opts.Program), ObservationID: s.Observation.ID}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.State.Phase != workflow.Completed {
+		t.Fatalf("approved fallback visual run failed: %+v %v", result.State, err)
+	}
+	if revalidatedStrategy != 1 {
+		t.Fatalf("expected approval_revalidation strategy_index=1, got %d", revalidatedStrategy)
+	}
+	d.mu.Lock()
+	protectedCalls := d.protectedCalls
+	lastProtected := d.lastProtected
+	grants := d.grants
+	acts := d.acts
+	d.mu.Unlock()
+	if protectedCalls < 2 || len(lastProtected) == 0 || grants != 1 || acts != 1 {
+		t.Fatalf("unexpected resolution/dispatch counts: protectedCalls=%d protected=%v grants=%d acts=%d", protectedCalls, lastProtected, grants, acts)
+	}
+}
+
+func TestSemanticFallbackChangeStepPassesPostApprovalRevalidation(t *testing.T) {
+	opts, base := runFixture(t, true)
+	spec := opts.Program.Capability()
+	spec.Targets["search"] = workflow.Selector{
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "MissingPrimary"},
+			{Role: "button", Name: "Search"},
+		},
+		Rationale: "semantic fallback",
+		Stability: "semantic",
+	}
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Program, err = workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &visualDesktop{testDesktop: base}
+	opts.Desktop = d
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := waitPhase(t, ctx, run, workflow.AwaitingApproval)
+	if s.Observation.StrategyIndex != 1 {
+		t.Fatalf("expected semantic fallback rung 1, got %d", s.Observation.StrategyIndex)
+	}
+	if err := run.Send(ctx, Control{Kind: "approve", Epoch: s.Epoch, ActionID: s.ActionID(opts.Program), ObservationID: s.Observation.ID}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.State.Phase != workflow.Completed {
+		t.Fatalf("semantic fallback change step failed post-approval revalidation: %+v %v", result.State, err)
+	}
+}
+
+func TestResolveLadderStopsImmediatelyOnProtectedRegionError(t *testing.T) {
+	o := paintedObservation(t, observationFixture(t))
+	a, err := CreateVisualAnchor(o, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{X: 4, Y: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := &testDesktop{observation: o}
+	d := &protectedVisualDesktop{
+		visualDesktop: &visualDesktop{testDesktop: base},
+		err:           &BrokerError{Code: "protected_region", Delivery: "not_sent", Message: "Visual search overlaps protected pixels"},
+	}
+	sel := workflow.Selector{
+		Strategies: []workflow.Selector{
+			{Visual: &a},
+			{Role: "button", Name: "Search"},
+		},
+		Rationale: "visual then semantic",
+		Stability: "visual",
+	}
+	_, _, err = resolveLadder(context.Background(), d, Session{ID: "s", RunID: "r", Epoch: 1, Window: o.Window}, o.ID, sel, []PixelRect{{X: 60, Y: 40, Width: 8, Height: 8}})
+	var be *BrokerError
+	if err == nil || !strings.Contains(err.Error(), "protected_region") {
+		t.Fatalf("expected immediate protected_region error, got %v", err)
+	}
+	_ = be
+}
+

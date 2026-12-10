@@ -2,7 +2,9 @@ package workflow
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func schemaBase(t *testing.T) Capability {
@@ -228,15 +230,23 @@ func TestRecoveryMaxBoundPreventsLoops(t *testing.T) {
 		return next, cmds
 	}
 
+	stepActionID := s.ActionID(p)
 	s, cmds := applyBlocked(s)
 	if s.Phase != Acting || s.ActiveRecovery != "dismiss_overlay" || len(cmds) != 1 || cmds[0].RecoveryID != "dismiss_overlay" {
 		t.Fatalf("recovery not applied: %+v %+v", s, cmds)
 	}
+	if cmds[0].ActionID != s.ActionID(p) || cmds[0].ActionID == stepActionID {
+		t.Fatalf("recovery command did not use recovery-scoped ActionID: cmd=%q state=%q step=%q", cmds[0].ActionID, s.ActionID(p), stepActionID)
+	}
 	e := inputEvent(s, "receipt")
+	e.ActionID = cmds[0].ActionID
 	e.Delivery = "sent"
 	s, cmds, err := Reduce(p, s, e, nil)
 	if err != nil || s.Phase != Observing || s.ActiveRecovery != "" || s.StepIndex != 0 || len(cmds) != 1 || cmds[0].Kind != "observe" {
 		t.Fatalf("recovery receipt did not reobserve: %+v %+v %v", s, cmds, err)
+	}
+	if cmds[0].ActionID != stepActionID || cmds[0].Refocus || s.ActionAttempt != 0 {
+		t.Fatalf("post-recovery observe did not restore step ActionID without refocus/attempt bump: cmd=%+v state=%+v", cmds[0], s)
 	}
 	s, cmds = applyBlocked(s)
 	if s.ActiveRecovery != "" || s.RecoveryCounts["dismiss_overlay"] != 1 {
@@ -353,5 +363,194 @@ func TestMigratedExampleShapeCompilesAtSchemaVersion1(t *testing.T) {
 	}
 	if p.Capability().SchemaVersion != 1 {
 		t.Fatal("schema_version must stay 1")
+	}
+}
+
+func TestRecoveryActionIDScopingSentAndNotSentReceipts(t *testing.T) {
+	c := schemaBase(t)
+	c.Targets["banner"] = Selector{Role: "button", Name: "Close"}
+	c.Recoveries = []Recovery{
+		{
+			ID:     "dismiss_overlay",
+			When:   RecoveryWhen{Target: "search", Predicate: Predicate{Op: "equals", Expected: Ref{Source: "literal", Literal: Value{Type: "string", Text: "overlay"}}}},
+			Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+			Max:    2,
+		},
+		{
+			ID:     "close_banner",
+			When:   RecoveryWhen{Target: "search", Predicate: Predicate{Op: "equals", Expected: Ref{Source: "literal", Literal: Value{Type: "string", Text: "banner"}}}},
+			Action: RecoveryAction{Kind: "press", Target: "banner"},
+			Max:    1,
+		},
+	}
+	c.Steps = []Step{
+		{ID: "search", Kind: "press", Target: "search", Effect: "read"},
+		{ID: "ok", Kind: "conclude", Outcome: "success"},
+	}
+	c.Outputs = nil
+	c.Outcomes = []OutcomeDef{{ID: "success", Kind: "success", Description: "ok", Outputs: []string{}}}
+	p := mustCompile(t, c)
+
+	s := start(t, p)
+	stepID := s.ActionID(p)
+	if stepID != "run:search" {
+		t.Fatalf("unexpected step ActionID: %q", stepID)
+	}
+
+	seen := map[string]bool{stepID: true}
+	trigger := func(state State, text string) (State, Command) {
+		t.Helper()
+		e := observed(state)
+		e.ActionID = state.ActionID(p)
+		e.Observation = Observation{
+			ID: "obs", TargetID: "node", Target: "search", Matches: 0, Complete: true,
+			Value: Value{Type: "string", Text: text},
+		}
+		next, cmds, err := Reduce(p, state, e, nil)
+		if err != nil || len(cmds) != 1 {
+			t.Fatalf("trigger %q failed: state=%+v cmds=%+v err=%v", text, next, cmds, err)
+		}
+		return next, cmds[0]
+	}
+
+	// 1) First recovery: overlay #1.
+	s, cmd1 := trigger(s, "overlay")
+	if cmd1.Kind != "act" || cmd1.RecoveryID != "dismiss_overlay" || cmd1.ActionID != s.ActionID(p) {
+		t.Fatalf("unexpected first recovery command: %+v state=%+v", cmd1, s)
+	}
+	if seen[cmd1.ActionID] {
+		t.Fatalf("first recovery reused ActionID %q", cmd1.ActionID)
+	}
+	seen[cmd1.ActionID] = true
+
+	// Step-scoped receipt must be rejected while recovery is active.
+	wrongReceipt := inputEvent(s, "receipt")
+	wrongReceipt.ActionID = stepID
+	wrongReceipt.Delivery = "sent"
+	if _, _, err := Reduce(p, s, wrongReceipt, nil); err == nil {
+		t.Fatal("accepted step-scoped receipt during active recovery")
+	}
+
+	// Recovery-scoped sent receipt clears ActiveRecovery without advancing ActionAttempt or Refocus.
+	recReceipt := inputEvent(s, "receipt")
+	recReceipt.ActionID = cmd1.ActionID
+	recReceipt.Delivery = "sent"
+	var cmds []Command
+	var err error
+	s, cmds, err = Reduce(p, s, recReceipt, nil)
+	if err != nil || s.Phase != Observing || s.ActiveRecovery != "" || s.ActionAttempt != 0 {
+		t.Fatalf("sent recovery receipt failed: state=%+v cmds=%+v err=%v", s, cmds, err)
+	}
+	if len(cmds) != 1 || cmds[0].Kind != "observe" || cmds[0].ActionID != stepID || cmds[0].Refocus {
+		t.Fatalf("post-recovery observe mismatch: %+v", cmds)
+	}
+
+	// 2) Same recovery fires a second time -> distinct ActionID.
+	s, cmd2 := trigger(s, "overlay")
+	if cmd2.ActionID != s.ActionID(p) || seen[cmd2.ActionID] {
+		t.Fatalf("second recovery did not produce distinct ActionID: %q", cmd2.ActionID)
+	}
+	seen[cmd2.ActionID] = true
+
+	recReceipt = inputEvent(s, "receipt")
+	recReceipt.ActionID = cmd2.ActionID
+	recReceipt.Delivery = "sent"
+	s, cmds, err = Reduce(p, s, recReceipt, nil)
+	if err != nil || len(cmds) != 1 || cmds[0].ActionID != stepID {
+		t.Fatalf("second recovery sent receipt failed: state=%+v cmds=%+v err=%v", s, cmds, err)
+	}
+
+	// 3) Second distinct recovery fires and fails with recoverable not_sent (window_changed).
+	s, cmd3 := trigger(s, "banner")
+	if cmd3.RecoveryID != "close_banner" || cmd3.ActionID != s.ActionID(p) || seen[cmd3.ActionID] {
+		t.Fatalf("distinct recovery did not produce distinct ActionID: %+v", cmd3)
+	}
+	seen[cmd3.ActionID] = true
+
+	notSent := inputEvent(s, "receipt")
+	notSent.ActionID = cmd3.ActionID
+	notSent.Delivery = "not_sent"
+	notSent.FailureCode = string(FailureWindowChanged)
+	notSent.Reason = "window moved"
+	s, cmds, err = Reduce(p, s, notSent, nil)
+	if err != nil || s.Phase != Observing || s.ActiveRecovery != "" || s.ActionAttempt != 1 {
+		t.Fatalf("recoverable not_sent recovery receipt failed: state=%+v cmds=%+v err=%v", s, cmds, err)
+	}
+	wantAttempt2 := "run:search:attempt:2"
+	if len(cmds) != 1 || cmds[0].Kind != "observe" || cmds[0].ActionID != wantAttempt2 || !cmds[0].Refocus {
+		t.Fatalf("post not_sent observe mismatch: %+v", cmds)
+	}
+
+	// 4) Step now observes its target cleanly and dispatches step act with attempt:2 ActionID.
+	obs := observed(s)
+	obs.ActionID = wantAttempt2
+	obs.Observation.Target = "search"
+	s, cmds, err = Reduce(p, s, obs, nil)
+	if err != nil || s.Phase != Acting || len(cmds) != 1 || cmds[0].Kind != "act" || cmds[0].ActionID != wantAttempt2 {
+		t.Fatalf("step act after recovery failed: state=%+v cmds=%+v err=%v", s, cmds, err)
+	}
+}
+
+func TestRecoveryActionIDBoundedAtMaxLengths(t *testing.T) {
+	maxStepID := "s" + strings.Repeat("a", 95)
+	maxRecID1 := "r" + strings.Repeat("b", 95)
+	maxRecID2 := "r" + strings.Repeat("c", 95)
+
+	c := schemaBase(t)
+	c.Recoveries = []Recovery{
+		{
+			ID:     maxRecID1,
+			When:   RecoveryWhen{Target: "search", Predicate: Predicate{Op: "exists"}},
+			Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+			Max:    5,
+		},
+		{
+			ID:     maxRecID2,
+			When:   RecoveryWhen{Target: "search", Predicate: Predicate{Op: "exists"}},
+			Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+			Max:    5,
+		},
+	}
+	c.Steps = []Step{
+		{ID: maxStepID, Kind: "press", Target: "search", Effect: "read"},
+		{ID: "ok", Kind: "conclude", Outcome: "success"},
+	}
+	c.Outputs = nil
+	c.Outcomes = []OutcomeDef{{ID: "success", Kind: "success", Description: "ok", Outputs: []string{}}}
+	p := mustCompile(t, c)
+
+	runIDs := []string{
+		strings.Repeat("x", 160),
+		strings.Repeat("é", 80), // 160 bytes of 2-byte UTF-8 runes
+	}
+	for _, runID := range runIDs {
+		seen := map[string]bool{}
+		for _, attempt := range []int{0, 1, 2} {
+			for _, recID := range []string{maxRecID1, maxRecID2} {
+				for count := 1; count <= 5; count++ {
+					s := State{
+						RunID:          runID,
+						StepIndex:      0,
+						ActionAttempt:  attempt,
+						ActiveRecovery: recID,
+						RecoveryCounts: map[string]int{recID: count},
+					}
+					got := s.ActionID(p)
+					if got == "" || len(got) > maxActionIDBytes {
+						t.Fatalf("recovery ActionID out of bounds: len=%d id=%q", len(got), got)
+					}
+					if !utf8.ValidString(got) {
+						t.Fatalf("recovery ActionID is invalid UTF-8: %q", got)
+					}
+					if got != s.ActionID(p) {
+						t.Fatalf("recovery ActionID is not deterministic: %q", got)
+					}
+					if seen[got] {
+						t.Fatalf("duplicate bounded recovery ActionID: %q", got)
+					}
+					seen[got] = true
+				}
+			}
+		}
 	}
 }

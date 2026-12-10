@@ -319,6 +319,14 @@ type workResult struct {
 // step's decision close to the screen the previous step left behind.
 const reuseMaxAge = 5 * time.Second
 
+// runnerWorkTimeout bounds a single runner-initiated desktop operation. It must
+// exceed the native broker's HELPER_TIMEOUT (12 s in
+// native/crates/manvi-desktop/src/broker.rs) by at least 2 seconds so slow
+// observations are reaped by the broker and return helper_timeout before
+// client-side abandonment. A variable, not a constant, only so tests can
+// shorten it.
+var runnerWorkTimeout = 14 * time.Second
+
 // captureKeeper holds the one capture a later read step may resolve against, and
 // enforces the reuse invariant from the acts this loop actually launched,
 // independently of the reducer: the first frame taken after any dispatch is never
@@ -496,6 +504,19 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		publish()
 		return commands, nil
 	}
+	fencePausedControl := func() {
+		fenceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		updated, fenceErr := opts.Desktop.Control(fenceCtx, session, "pause")
+		cancel()
+		if fenceErr != nil {
+			executionErr = fenceErr
+			return
+		}
+		session = updated
+		if _, err := apply(workflow.Event{Kind: "fence", NextEpoch: updated.Epoch, Reason: "paused control timeout fence"}); err != nil {
+			executionErr = err
+		}
+	}
 	launch := func(command workflow.Command) {
 		if command.Kind == "request_approval" {
 			return
@@ -523,7 +544,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			keeper.screenChanged()
 		}
 		retained := keeper.kept
-		workCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
 		cancelWork = cancel
 		capturedSession := session
 		outputs := ownedState(s).Outputs
@@ -619,8 +640,11 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 			if result.resume {
 				if result.err != nil {
+					if errors.Is(result.err, context.DeadlineExceeded) || errors.Is(result.err, context.Canceled) {
+						fencePausedControl()
+					}
 					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: result.err.Error()}); err != nil {
-						executionErr = err
+						executionErr = errors.Join(executionErr, err)
 					}
 					continue
 				}
@@ -637,6 +661,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					executionErr = err
 					continue
 				}
+				r.finishIntervention(InterventionReturned)
 				for _, cmd := range commands {
 					launch(cmd)
 				}
@@ -644,8 +669,11 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 			if result.human {
 				if result.err != nil {
+					if errors.Is(result.err, context.DeadlineExceeded) || errors.Is(result.err, context.Canceled) {
+						fencePausedControl()
+					}
 					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Actor: result.actor, Reason: result.err.Error()}); err != nil {
-						executionErr = err
+						executionErr = errors.Join(executionErr, err)
 					}
 				}
 				if executionErr == nil && result.receipt != nil && (result.receipt.Delivery == "unknown" || (result.receipt.Delivery == "sent" && result.err != nil)) {
@@ -759,7 +787,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					launch(cmd)
 				}
 			case "pause", "takeover":
-				if s.Phase == workflow.Paused && !inputPending {
+				if s.Phase == workflow.Paused && !pending && !inputPending {
 					if control.Kind == "takeover" {
 						r.setController(ControllerHuman)
 					}
@@ -811,11 +839,10 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					}
 				}
 				pending = true
-				workCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
 				cancelWork = cancel
 				capturedSession := session
 				resume := control.Kind == "resume" || control.Kind == "handback"
-				handback := control.Kind == "handback" || control.Kind == "resume"
 				go func() {
 					if f, ok := opts.Desktop.(Focuser); ok {
 						_, err := f.Focus(workCtx, capturedSession)
@@ -823,6 +850,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 							select {
 							case results <- workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume}:
 							case <-ctx.Done():
+							case <-r.done:
 							}
 							return
 						}
@@ -833,9 +861,6 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						if result.err = result.capture(raw, opts.Privacy); result.err == nil {
 							result.fingerprint, result.fingerprinted = result.semantic, true
 						}
-					}
-					if handback && err == nil {
-						r.finishIntervention(InterventionReturned)
 					}
 					select {
 					case results <- result:
@@ -876,7 +901,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				}
 				pending = true
 				inputPending = true
-				workCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
 				cancelWork = cancel
 				capturedSession := session
 				a := review.action
@@ -988,13 +1013,18 @@ func (r *Run) emitStuckIntervention(p *workflow.Program, s workflow.State) {
 }
 
 // resolveLadder walks Target strategies in order, one Desktop.Resolve per rung,
-// and stops at the first unique match. Ambiguous or missing rungs are skipped.
-func resolveLadder(ctx context.Context, d Desktop, s Session, observationID string, target workflow.Selector) (ResolvedTarget, int, error) {
+// and stops at the first unique match. Ambiguous or missing rungs are skipped,
+// while protected_region privacy refusals fail immediately.
+func resolveLadder(ctx context.Context, d Desktop, s Session, observationID string, target workflow.Selector, protected []PixelRect) (ResolvedTarget, int, error) {
 	ladder := target.Ladder()
 	var lastErr error
 	for i, rung := range ladder {
-		resolved, err := resolveTarget(ctx, d, s, observationID, selectorFrom(rung))
+		resolved, err := resolveTarget(ctx, d, s, observationID, selectorFrom(rung), protected)
 		if err != nil {
+			var brokerErr *BrokerError
+			if errors.As(err, &brokerErr) && brokerErr.Code == "protected_region" {
+				return ResolvedTarget{}, 0, err
+			}
 			lastErr = err
 			continue
 		}
@@ -1040,7 +1070,7 @@ func performResolve(ctx context.Context, opts RunOptions, session Session, outpu
 	r.observation = &safe
 	r.fingerprint, r.takeoverFingerprint, r.semantic, r.fingerprinted = kept.semantic, kept.takeover, kept.semantic, true
 	o := workflow.Observation{ID: safe.ID, Complete: true, Target: command.Step.Target}
-	target, index, err := resolveLadder(ctx, opts.Desktop, session, safe.ID, command.Selector)
+	target, index, err := resolveLadder(ctx, opts.Desktop, session, safe.ID, command.Selector, nil)
 	if err != nil {
 		return decline("unresolved", err.Error())
 	}
@@ -1120,11 +1150,18 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = err
 				return r
 			}
-			if err := validateVisualPrivacy(raw, opts.Privacy, command.Selector.Primary().Visual); err != nil {
+			if err := validateLadderVisualPrivacy(raw, opts.Privacy, command.Selector); err != nil {
 				r.err = err
 				return r
 			}
-			target, index, err := resolveLadder(ctx, opts.Desktop, session, raw.ID, command.Selector)
+			var protected []PixelRect
+			if command.Selector.HasVisual() {
+				if protected, err = protectedPixelRects(raw, opts.Privacy); err != nil {
+					r.err = err
+					return r
+				}
+			}
+			target, index, err := resolveLadder(ctx, opts.Desktop, session, raw.ID, command.Selector, protected)
 			if err != nil {
 				r.err = err
 				return r
@@ -1188,7 +1225,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = err
 				return r
 			}
-			if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector.Primary()); err != nil {
+			if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector); err != nil {
 				r.err = err
 				return r
 			}
@@ -1196,12 +1233,18 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = &approvalChanged{}
 				return r
 			}
-			selector := selectorFrom(command.Selector.Primary())
-			if err := validateVisualPrivacy(raw, opts.Privacy, selector.Visual); err != nil {
+			if err := validateLadderVisualPrivacy(raw, opts.Privacy, command.Selector); err != nil {
 				r.err = err
 				return r
 			}
-			target, err := resolveTarget(ctx, opts.Desktop, session, raw.ID, selector)
+			var protected []PixelRect
+			if command.Selector.HasVisual() {
+				if protected, err = protectedPixelRects(raw, opts.Privacy); err != nil {
+					r.err = err
+					return r
+				}
+			}
+			target, index, err := resolveLadder(ctx, opts.Desktop, session, raw.ID, command.Selector, protected)
 			if err != nil {
 				r.err = err
 				return r
@@ -1212,7 +1255,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			} else {
 				a.TargetID = target.Node.ID
 			}
-			if err := opts.OnRecord(Record{Kind: "observation", Stage: "approval_revalidation", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Observation: r.observation, RecoveryID: command.RecoveryID}); err != nil {
+			if err := opts.OnRecord(Record{Kind: "observation", Stage: "approval_revalidation", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Observation: r.observation, RecoveryID: command.RecoveryID, StrategyIndex: index}); err != nil {
 				r.err = err
 				return r
 			}
@@ -1250,18 +1293,25 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		r.err = err
 		return r
 	}
-	if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector.Primary()); err != nil {
+	if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector); err != nil {
 		r.err = err
 		return r
 	}
 	safe := *r.observation
 	o := workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Target: command.Step.Target}
 	if command.Kind != "observe_after" {
-		if err := validateVisualPrivacy(raw, opts.Privacy, command.Selector.Primary().Visual); err != nil {
+		if err := validateLadderVisualPrivacy(raw, opts.Privacy, command.Selector); err != nil {
 			r.err = err
 			return r
 		}
-		target, index, err := resolveLadder(ctx, opts.Desktop, session, raw.ID, command.Selector)
+		var protected []PixelRect
+		if command.Selector.HasVisual() {
+			if protected, err = protectedPixelRects(raw, opts.Privacy); err != nil {
+				r.err = err
+				return r
+			}
+		}
+		target, index, err := resolveLadder(ctx, opts.Desktop, session, raw.ID, command.Selector, protected)
 		if err != nil {
 			reason, matches, handled := ExplainResolve(err, command.Selector.Primary(), raw)
 			if !handled {

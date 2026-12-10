@@ -426,10 +426,14 @@ func TestARemovedSessionLeavesNoClickableGhost(t *testing.T) {
 	if a.dashboard.Selected() != 0 {
 		t.Fatalf("a click on a removed session's row selected %d", a.dashboard.Selected())
 	}
-	// And the destructive path over that selection is in-bounds.
+	// And the destructive path over that selection is in-bounds (first press
+	// arms confirmation, second press emits EffectCloseSession).
+	if effects := a.closeSelected(); len(effects) != 0 {
+		t.Fatalf("first closeSelected produced %#v, want confirmation arm only", effects)
+	}
 	effects := a.closeSelected()
 	if len(effects) != 1 {
-		t.Fatalf("closeSelected produced %#v", effects)
+		t.Fatalf("second closeSelected produced %#v", effects)
 	}
 	if e := effects[0].(EffectCloseSession); e.SessionID != "S1" {
 		t.Fatalf("closeSelected targeted %q, want the surviving session", e.SessionID)

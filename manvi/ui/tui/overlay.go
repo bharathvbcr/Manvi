@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,6 +40,8 @@ const (
 	OverlayCopy
 	// OverlayHistory is the fuzzy prompt history picker (Ctrl+R).
 	OverlayHistory
+	// OverlayQueue manages queued follow-up prompts for the active session.
+	OverlayQueue
 )
 
 // Item is one row in an overlay.
@@ -436,7 +439,11 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		field := render.Rect{X: inner.X + 1, Y: inner.Y, W: inner.W - 2, H: 1}
 		b.Fill(field, ' ', render.Style{Fg: th.Fg, Bg: th.BgInset})
 		caret = o.query.Draw(b, field, th, true)
-		inner = inner.Pad(2, 0, 0, 0)
+		padTop := 2
+		if inner.H <= 4 {
+			padTop = 1
+		}
+		inner = inner.Pad(padTop, 0, 0, 0)
 	}
 
 	// The note strip takes the bottom of the box when there is room for it
@@ -462,13 +469,27 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	}
 	// Recorded for the pointer: a click is tested against the rows as they
 	// were drawn, window offset included.
+	g := th.Glyphs()
+	asciiItem := func(s string) string {
+		if th.Unicode {
+			return s
+		}
+		repl := strings.NewReplacer(
+			"•", g.Bullet,
+			"·", g.Dot,
+			"─", g.HBar,
+			"…", g.Ellipsis,
+			"—", g.Dash,
+		)
+		return repl.Replace(s)
+	}
 	o.listRect, o.listTop = inner, top
 	for i := 0; i < inner.H && top+i < len(o.filtered); i++ {
 		it := o.filtered[top+i]
 		y := inner.Y + i
 		if it.Header {
 			heading := render.Style{Fg: th.Accent, Bg: th.BgOverlay, Attrs: render.Bold}
-			render.Styled(" "+it.Label, heading).Truncate(inner.W).Draw(b, inner.X, y)
+			render.Styled(" "+asciiItem(it.Label), heading).Truncate(inner.W).Draw(b, inner.X, y)
 			continue
 		}
 		selected := top+i == o.sel
@@ -477,22 +498,36 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		labelStyle := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
 		detailStyle := render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}
 		if it.Status != StatusNeutral {
-			labelStyle.Fg = th.Status(it.Status).Fg
+			st := th.Status(it.Status)
+			labelStyle.Fg = st.Fg
+			labelStyle.Attrs |= st.Attrs
 		}
 		if selected {
 			labelStyle.Bg, detailStyle.Bg = th.Selection, th.Selection
 			labelStyle.Attrs |= render.Bold
+			if th.monochrome() {
+				labelStyle.Attrs |= render.Reverse
+				detailStyle.Attrs |= render.Reverse
+			}
 		} else if hovered {
 			labelStyle.Bg, detailStyle.Bg = th.BgInset, th.BgInset
 		}
 
 		row := render.Rect{X: inner.X, Y: y, W: inner.W, H: 1}
 		if selected {
-			b.Fill(row, ' ', render.Style{Bg: th.Selection})
+			fillStyle := render.Style{Bg: th.Selection}
+			if th.monochrome() {
+				fillStyle.Attrs |= render.Reverse
+			}
+			b.Fill(row, ' ', fillStyle)
 		} else if hovered {
 			b.Fill(row, ' ', render.Style{Bg: th.BgInset})
 		}
-		line := render.Styled("  ", labelStyle).Append(it.Label, labelStyle)
+		prefix := "  "
+		if selected {
+			prefix = g.Prompt + " "
+		}
+		line := render.Styled(prefix, labelStyle).Append(asciiItem(it.Label), labelStyle)
 		if it.Detail != "" {
 			// Padded to the column only while a detail still has room beside
 			// it: on a narrow box the label keeps its width and the detail is
@@ -500,7 +535,7 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 			if pad := min(o.Align, inner.W/2) + 2; line.Width() < pad {
 				line = line.Pad(pad, labelStyle)
 			}
-			line = line.Append("  "+it.Detail, detailStyle)
+			line = line.Append("  "+asciiItem(it.Detail), detailStyle)
 		}
 		line.Truncate(inner.W).Draw(b, inner.X, y)
 	}
@@ -600,7 +635,7 @@ func (o *Overlay) position() string {
 func HelpOverlay() *Overlay {
 	var items []Item
 	seen := map[Context]bool{}
-	for _, ctx := range []Context{CtxGlobal, CtxPrompt, CtxScrollback, CtxDashboard, CtxApproval, CtxOverlay} {
+	for _, ctx := range helpContexts {
 		for _, b := range allBindings() {
 			if b.Ctx != ctx || b.Label == "" {
 				continue
@@ -620,6 +655,13 @@ func HelpOverlay() *Overlay {
 
 // SessionsOverlay renders the active sessions list for quick switching.
 func SessionsOverlay(views []*AgentView, active int) *Overlay {
+	return SessionsOverlayFor(views, active, Theme{Unicode: true})
+}
+
+// SessionsOverlayFor renders the active sessions list using the theme's glyphs.
+func SessionsOverlayFor(views []*AgentView, active int, th Theme) *Overlay {
+	g := th.Glyphs()
+	sep := " " + g.Bullet + " "
 	var items []Item
 	now := time.Now()
 	for i, v := range views {
@@ -638,13 +680,13 @@ func SessionsOverlay(views []*AgentView, active int) *Overlay {
 		}
 		detail := chip
 		if v.Status.Model != "" {
-			detail += " • " + v.Status.Model
+			detail += sep + v.Status.Model
 		}
 		if v.Status.TaskID != "" {
-			detail += " • task: " + v.Status.TaskID
+			detail += sep + "task: " + v.Status.TaskID
 		}
 		if !v.Activity().IsZero() {
-			detail += " • " + shortDuration(now.Sub(v.Activity())) + " ago"
+			detail += sep + shortDuration(now.Sub(v.Activity())) + " ago"
 		}
 		marker := ""
 		if i == active {
@@ -1012,6 +1054,175 @@ func HistoryOverlay(history []string) *Overlay {
 	return NewOverlay(OverlayHistory, "prompt history", items, true)
 }
 
+const (
+	queueActionResume = "resume"
+	queueItemPrefix   = "item:"
+)
+
+func queueItemIndex(val string) (int, bool) {
+	s, ok := strings.CutPrefix(val, queueItemPrefix)
+	if !ok {
+		return -1, false
+	}
+	idx, err := strconv.Atoi(s)
+	if err != nil || idx < 0 {
+		return -1, false
+	}
+	return idx, true
+}
+
+// QueueOverlay builds a non-searchable list of all queued follow-up prompts.
+// Keeping it non-searchable ensures Delete/Backspace remove highlighted items
+// directly without conflicting with a filter editor.
+func QueueOverlay(items []string, paused bool) *Overlay {
+	rows := make([]Item, 0, len(items)+1)
+	if paused && len(items) > 0 {
+		rows = append(rows, Item{
+			Label:  "Resume queue",
+			Detail: fmt.Sprintf("send next of %d paused prompt(s)", len(items)),
+			Value:  queueActionResume,
+			Status: StatusPass,
+			Note:   "Resume the paused queue and submit the next prompt if the session is idle.\nEnter resumes · Esc closes",
+		})
+	}
+	for i, q := range items {
+		preview := render.TruncateWidth(oneLine(q), 64, "…")
+		detail := fmt.Sprintf("%d chars", len(q))
+		if lines := strings.Count(q, "\n") + 1; lines > 1 {
+			detail = fmt.Sprintf("%d lines · %s", lines, detail)
+		}
+		rows = append(rows, Item{
+			Label:  fmt.Sprintf("[%d] %s", i+1, preview),
+			Detail: detail,
+			Value:  queueItemPrefix + itoa(i),
+			Status: StatusInfo,
+			Note:   q + "\nEnter edits in composer · Del/Backspace removes · Alt+↑/↓ reorders · Esc closes",
+		})
+	}
+	title := "queued prompts (" + itoa(len(items)) + ")"
+	if paused && len(items) > 0 {
+		title = "queued prompts (" + itoa(len(items)) + ", paused)"
+	}
+	return NewOverlay(OverlayQueue, title, rows, false)
+}
+
+func (a *App) rebuildQueueOverlay(v *AgentView, selQueueIdx int) {
+	if v == nil || len(v.Queued()) == 0 {
+		a.overlay = nil
+		return
+	}
+	ov := QueueOverlay(v.Queued(), v.QueuePaused())
+	if selQueueIdx >= 0 {
+		if selQueueIdx >= len(v.Queued()) {
+			selQueueIdx = len(v.Queued()) - 1
+		}
+		row := selQueueIdx
+		if v.QueuePaused() {
+			row++
+		}
+		ov.MoveTo(row)
+	}
+	a.overlay = ov
+}
+
+// syncQueueOverlay keeps an open OverlayQueue consistent with v's queue after
+// turn completion or background mutations.
+func (a *App) syncQueueOverlay(v *AgentView, dequeuedHead bool) {
+	if a.overlay == nil || a.overlay.Kind != OverlayQueue || a.Current() != v {
+		return
+	}
+	if len(v.Queued()) == 0 {
+		a.overlay = nil
+		return
+	}
+	selIdx := -1
+	if it, ok := a.overlay.Selected(); ok {
+		if idx, isItem := queueItemIndex(it.Value); isItem {
+			selIdx = idx
+			if dequeuedHead && selIdx > 0 {
+				selIdx--
+			}
+		}
+	}
+	a.rebuildQueueOverlay(v, selIdx)
+}
+
+func (a *App) queueOverlayDelete() {
+	if a.overlay == nil || a.overlay.Kind != OverlayQueue || a.overlay.Query() != nil {
+		return
+	}
+	v := a.Current()
+	if v == nil {
+		a.overlay = nil
+		return
+	}
+	it, ok := a.overlay.Selected()
+	if !ok {
+		return
+	}
+	idx, isItem := queueItemIndex(it.Value)
+	if !isItem {
+		return
+	}
+	if _, removed := v.RemoveQueued(idx); !removed {
+		return
+	}
+	a.setNotice("removed queued prompt #"+itoa(idx+1), StatusInfo)
+	a.rebuildQueueOverlay(v, idx)
+}
+
+func (a *App) queueOverlayMove(delta int) {
+	if a.overlay == nil || a.overlay.Kind != OverlayQueue {
+		return
+	}
+	v := a.Current()
+	if v == nil {
+		return
+	}
+	it, ok := a.overlay.Selected()
+	if !ok {
+		return
+	}
+	idx, isItem := queueItemIndex(it.Value)
+	if !isItem {
+		return
+	}
+	to := idx + delta
+	if !v.MoveQueued(idx, to) {
+		return
+	}
+	a.rebuildQueueOverlay(v, to)
+}
+
+func (a *App) resumeQueue(v *AgentView) []Effect {
+	if v == nil {
+		return nil
+	}
+	if len(v.Queued()) == 0 {
+		v.SetQueuePaused(false)
+		if a.overlay != nil && a.overlay.Kind == OverlayQueue {
+			a.overlay = nil
+		}
+		a.setNotice("no queued prompts to send", StatusInfo)
+		return nil
+	}
+	v.SetQueuePaused(false)
+	if v.Status.Busy {
+		a.setNotice("queue resumed — sends when this turn ends", StatusInfo)
+		a.syncQueueOverlay(v, false)
+		return nil
+	}
+	next, ok := v.Dequeue()
+	if !ok {
+		return nil
+	}
+	if a.overlay != nil && a.overlay.Kind == OverlayQueue {
+		a.overlay = nil
+	}
+	a.setNotice("sending next queued prompt", StatusInfo)
+	return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+}
+
 func (a *App) acceptOverlay() []Effect {
 	o := a.overlay
 	if o == nil {
@@ -1088,7 +1299,9 @@ func (a *App) acceptOverlay() []Effect {
 	case OverlayTheme:
 		a.overlay = nil
 		// Resolved against the terminal's capability, not the outgoing theme's.
-		a.Theme = PickThemeByNameUnchecked(item.Value, a.Profile, a.Unicode)
+		if th, ok := PickThemeByNameFor(item.Value, a.Profile, a.Unicode, a.HostBg, a.HostLightKnown, a.HostLight); ok {
+			a.Theme = th
+		}
 		return nil
 	case OverlayCopy:
 		a.overlay = nil
@@ -1099,6 +1312,33 @@ func (a *App) acceptOverlay() []Effect {
 		if v := a.Current(); v != nil {
 			v.Focus = CtxPrompt
 			v.Prompt.SetValue(item.Value)
+		}
+		return nil
+	case OverlayQueue:
+		v := a.Current()
+		if v == nil {
+			a.overlay = nil
+			return nil
+		}
+		if item.Value == queueActionResume {
+			a.overlay = nil
+			return a.resumeQueue(v)
+		}
+		idx, isItem := queueItemIndex(item.Value)
+		if !isItem {
+			return nil
+		}
+		if !v.Prompt.Empty() {
+			a.overlay = nil
+			a.setNotice("the composer has a draft, so it was not replaced; clear it with esc and try again", StatusWarn)
+			return nil
+		}
+		text, removed := v.RemoveQueued(idx)
+		a.overlay = nil
+		if removed {
+			v.Focus = CtxPrompt
+			v.Prompt.SetValue(text)
+			a.setNotice("moved queued prompt to composer", StatusInfo)
 		}
 		return nil
 	case OverlayHelp:

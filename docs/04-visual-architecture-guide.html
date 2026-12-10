@@ -47,7 +47,7 @@
     --brand-soft: #F7EAE9;
     --accent:     #B32B3D;
     --accent-soft:#FBECEE;
-    --go:         #086B87;
+    --go:         #076985;
     --go-soft:    #E0F2F7;
     --rust:       #A84412;
     --rust-soft:  #FBEFE8;
@@ -56,6 +56,10 @@
     --crit:       #A8291F;
     --ok:         #236B43;
     --ok-soft:    #E4F3EB;
+    --link:       #07647E;
+    --link-hover: #044659;
+    --link-visited:#5B2E91;
+    --focus-ring: #C9384A;
     --shadow:     0 2px 4px rgba(0,0,0,0.04), 0 12px 32px -8px rgba(0,0,0,0.08);
 
     --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -70,13 +74,14 @@
       --sunken:     #282D2B;
       --ink:        #EAECEB;
       --ink-2:      #B2B8B6;
-      --ink-3:      #959E9B;
+      --ink-3:      #97A19E;
       --rule:       #2A302E;
       --rule-soft:  #222725;
-      --brand:      #EB6C6F;
+      --brand:      #F07578;
       --brand-soft: #381B1C;
       --accent:     #F06577;
       --accent-soft:#3D1A1E;
+      --focus-ring: #F06577;
       --go:         #38BCD8;
       --go-soft:    #11313A;
       --rust:       #F07C3D;
@@ -86,6 +91,9 @@
       --crit:       #F2685E;
       --ok:         #57C788;
       --ok-soft:    #123522;
+      --link:       #63C9E3;
+      --link-hover: #97DFF0;
+      --link-visited:#C7A4FF;
       --shadow:     0 2px 4px rgba(0,0,0,0.3), 0 12px 32px -8px rgba(0,0,0,0.6);
     }
   }
@@ -97,13 +105,14 @@
     --sunken:     #282D2B;
     --ink:        #EAECEB;
     --ink-2:      #B2B8B6;
-    --ink-3:      #959E9B;
+    --ink-3:      #97A19E;
     --rule:       #2A302E;
     --rule-soft:  #222725;
-    --brand:      #EB6C6F;
+    --brand:      #F07578;
     --brand-soft: #381B1C;
     --accent:     #F06577;
     --accent-soft:#3D1A1E;
+    --focus-ring: #F06577;
     --go:         #38BCD8;
     --go-soft:    #11313A;
     --rust:       #F07C3D;
@@ -113,33 +122,194 @@
     --crit:       #F2685E;
     --ok:         #57C788;
     --ok-soft:    #123522;
+    --link:       #63C9E3;
+    --link-hover: #97DFF0;
+    --link-visited:#C7A4FF;
     --shadow:     0 2px 4px rgba(0,0,0,0.3), 0 12px 32px -8px rgba(0,0,0,0.6);
   }
 
-  :root[data-theme="light"] {
-    --paper:      #F6F5F2;
-    --surface:    #FCFBF9;
-    --surface-2:  #EFECE6;
-    --sunken:     #E5E2DA;
-    --ink:        #181B1A;
-    --ink-2:      #414644;
-    --ink-3:      #545B58;
-    --rule:       #D4D0C7;
-    --rule-soft:  #E2DFD7;
-    --brand:      #9E2A2B;
-    --brand-soft: #F7EAE9;
-    --accent:     #B32B3D;
-    --accent-soft:#FBECEE;
-    --go:         #086B87;
-    --go-soft:    #E0F2F7;
-    --rust:       #A84412;
-    --rust-soft:  #FBEFE8;
-    --amber:      #995A19;
-    --amber-soft: #FBF0E4;
-    --crit:       #A8291F;
-    --ok:         #236B43;
-    --ok-soft:    #E4F3EB;
-    --shadow:     0 2px 4px rgba(0,0,0,0.04), 0 12px 32px -8px rgba(0,0,0,0.08);
+  /* High-contrast light layer (WCAG 2.2 AAA >= 7:1) */
+  @media (prefers-contrast: more) {
+    :root:not([data-contrast="standard"]) {
+      --paper:      #FFFFFF;
+      --surface:    #FFFFFF;
+      --surface-2:  #F2F2F0;
+      --sunken:     #EAEAE6;
+      --ink:        #0A0C0B;
+      --ink-2:      #1F2422;
+      --ink-3:      #3A403E;
+      --rule:       #59605E;
+      --rule-soft:  #757D7A;
+      --brand:      #7A1A1B;
+      --brand-soft: #FDECEC;
+      --accent:     #8F1D2C;
+      --accent-soft:#FDECEF;
+      --go:         #044E63;
+      --go-soft:    #E3F4F8;
+      --rust:       #7D300A;
+      --rust-soft:  #FDF0E8;
+      --amber:      #6E3E0B;
+      --amber-soft: #FDF2E4;
+      --crit:       #821B13;
+      --ok:         #154D2E;
+      --ok-soft:    #E4F5EC;
+      --link:       #044B61;
+      --link-hover: #023342;
+      --link-visited:#482475;
+      --shadow:     none;
+    }
+  }
+
+  :root[data-contrast="high"] {
+    --paper:      #FFFFFF;
+    --surface:    #FFFFFF;
+    --surface-2:  #F2F2F0;
+    --sunken:     #EAEAE6;
+    --ink:        #0A0C0B;
+    --ink-2:      #1F2422;
+    --ink-3:      #3A403E;
+    --rule:       #59605E;
+    --rule-soft:  #757D7A;
+    --brand:      #7A1A1B;
+    --brand-soft: #FDECEC;
+    --accent:     #8F1D2C;
+    --accent-soft:#FDECEF;
+    --go:         #044E63;
+    --go-soft:    #E3F4F8;
+    --rust:       #7D300A;
+    --rust-soft:  #FDF0E8;
+    --amber:      #6E3E0B;
+    --amber-soft: #FDF2E4;
+    --crit:       #821B13;
+    --ok:         #154D2E;
+    --ok-soft:    #E4F5EC;
+    --link:       #044B61;
+    --link-hover: #023342;
+    --link-visited:#482475;
+    --shadow:     none;
+  }
+
+  /* High-contrast dark layer (WCAG 2.2 AAA >= 7:1) */
+  @media (prefers-color-scheme: dark) and (prefers-contrast: more) {
+    :root:not([data-theme="light"]):not([data-contrast="standard"]) {
+      --paper:      #000000;
+      --surface:    #0B0D0C;
+      --surface-2:  #141816;
+      --sunken:     #1B201E;
+      --ink:        #FFFFFF;
+      --ink-2:      #E2E6E4;
+      --ink-3:      #BCC4C1;
+      --rule:       #8A9490;
+      --rule-soft:  #5C6562;
+      --brand:      #FF9EA0;
+      --brand-soft: #2E1011;
+      --accent:     #FF9AA7;
+      --accent-soft:#301015;
+      --go:         #6CE0F7;
+      --go-soft:    #0A242B;
+      --rust:       #FFAE7E;
+      --rust-soft:  #2E160A;
+      --amber:      #FFC778;
+      --amber-soft: #2B1B09;
+      --crit:       #FFA19A;
+      --ok:         #7FE8AC;
+      --ok-soft:    #0A2617;
+      --link:       #7BE0F7;
+      --link-hover: #B0EEFC;
+      --link-visited:#D9C2FF;
+      --shadow:     none;
+    }
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"])[data-contrast="high"] {
+      --paper:      #000000;
+      --surface:    #0B0D0C;
+      --surface-2:  #141816;
+      --sunken:     #1B201E;
+      --ink:        #FFFFFF;
+      --ink-2:      #E2E6E4;
+      --ink-3:      #BCC4C1;
+      --rule:       #8A9490;
+      --rule-soft:  #5C6562;
+      --brand:      #FF9EA0;
+      --brand-soft: #2E1011;
+      --accent:     #FF9AA7;
+      --accent-soft:#301015;
+      --go:         #6CE0F7;
+      --go-soft:    #0A242B;
+      --rust:       #FFAE7E;
+      --rust-soft:  #2E160A;
+      --amber:      #FFC778;
+      --amber-soft: #2B1B09;
+      --crit:       #FFA19A;
+      --ok:         #7FE8AC;
+      --ok-soft:    #0A2617;
+      --link:       #7BE0F7;
+      --link-hover: #B0EEFC;
+      --link-visited:#D9C2FF;
+      --shadow:     none;
+    }
+  }
+
+  @media (prefers-contrast: more) {
+    :root[data-theme="dark"]:not([data-contrast="standard"]) {
+      --paper:      #000000;
+      --surface:    #0B0D0C;
+      --surface-2:  #141816;
+      --sunken:     #1B201E;
+      --ink:        #FFFFFF;
+      --ink-2:      #E2E6E4;
+      --ink-3:      #BCC4C1;
+      --rule:       #8A9490;
+      --rule-soft:  #5C6562;
+      --brand:      #FF9EA0;
+      --brand-soft: #2E1011;
+      --accent:     #FF9AA7;
+      --accent-soft:#301015;
+      --go:         #6CE0F7;
+      --go-soft:    #0A242B;
+      --rust:       #FFAE7E;
+      --rust-soft:  #2E160A;
+      --amber:      #FFC778;
+      --amber-soft: #2B1B09;
+      --crit:       #FFA19A;
+      --ok:         #7FE8AC;
+      --ok-soft:    #0A2617;
+      --link:       #7BE0F7;
+      --link-hover: #B0EEFC;
+      --link-visited:#D9C2FF;
+      --shadow:     none;
+    }
+  }
+
+  :root[data-theme="dark"][data-contrast="high"] {
+    --paper:      #000000;
+    --surface:    #0B0D0C;
+    --surface-2:  #141816;
+    --sunken:     #1B201E;
+    --ink:        #FFFFFF;
+    --ink-2:      #E2E6E4;
+    --ink-3:      #BCC4C1;
+    --rule:       #8A9490;
+    --rule-soft:  #5C6562;
+    --brand:      #FF9EA0;
+    --brand-soft: #2E1011;
+    --accent:     #FF9AA7;
+    --accent-soft:#301015;
+    --go:         #6CE0F7;
+    --go-soft:    #0A242B;
+    --rust:       #FFAE7E;
+    --rust-soft:  #2E160A;
+    --amber:      #FFC778;
+    --amber-soft: #2B1B09;
+    --crit:       #FFA19A;
+    --ok:         #7FE8AC;
+    --ok-soft:    #0A2617;
+    --link:       #7BE0F7;
+    --link-hover: #B0EEFC;
+    --link-visited:#D9C2FF;
+    --shadow:     none;
   }
 
   * { box-sizing: border-box; }
@@ -154,6 +324,19 @@
     -webkit-font-smoothing: antialiased;
   }
   a { color: var(--go); }
+
+  a {
+    color: var(--link);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  a:visited { color: var(--link-visited); }
+  a:hover { color: var(--link-hover); }
+  a:focus-visible {
+    outline: 2px solid var(--link);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
 
   .wrap { max-width: 1060px; margin: 0 auto; }
 
@@ -231,7 +414,15 @@
     letter-spacing: -.02em;
   }
 
-  .theme-toggle {
+  .header-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .theme-toggle,
+  .contrast-toggle {
     font-family: var(--mono);
     font-size: 12px;
     background: var(--surface-2);
@@ -240,6 +431,21 @@
     border-radius: 4px;
     color: var(--ink-2);
     cursor: pointer;
+  }
+  .theme-toggle:hover,
+  .contrast-toggle:hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
+  .theme-toggle:focus-visible,
+  .contrast-toggle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .contrast-toggle[aria-pressed="true"] {
+    border-color: var(--ink);
+    color: var(--ink);
+    font-weight: 600;
   }
 
   .nav-bar {
@@ -250,7 +456,8 @@
     border-bottom: 1px solid var(--rule);
     margin-bottom: 40px;
   }
-  .nav-link {
+  .nav-link,
+  .nav-link:visited {
     font-family: var(--mono);
     font-size: 12.5px;
     text-decoration: none;
@@ -261,6 +468,7 @@
     border-radius: 4px;
   }
   .nav-link:hover { border-color: var(--accent); color: var(--accent); }
+  .nav-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   h2 {
     font-size: 24px;
@@ -276,7 +484,7 @@
   /* Dual Plane Architecture Grid */
   .plane-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
     gap: 20px;
     margin: 24px 0 40px;
   }
@@ -289,6 +497,7 @@
     box-shadow: var(--shadow);
     position: relative;
     overflow: hidden;
+    min-width: 0;
   }
   .plane-card.go-card { border-top: 4px solid var(--go); }
   .plane-card.rust-card { border-top: 4px solid var(--rust); }
@@ -319,7 +528,9 @@
     border-radius: 4px;
     margin-bottom: 8px;
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
+    gap: 4px 12px;
   }
   .component-list li span.pkg { font-weight: 600; }
   .component-list li span.role { color: var(--ink-3); font-size: 11.5px; }
@@ -366,6 +577,7 @@
     padding: 16px 0;
     border-bottom: 1px solid var(--rule-soft);
   }
+  .ladder-step > * { min-width: 0; }
   .ladder-step:last-child { border-bottom: none; }
 
   .step-num {
@@ -390,6 +602,7 @@
     padding: 3px 8px;
     border-radius: 3px;
     background: var(--sunken);
+    overflow-wrap: anywhere;
   }
   .rule-pill.hard { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
   .rule-pill.soft { background: var(--amber-soft); color: var(--amber); }
@@ -404,7 +617,7 @@
   }
   .sim-controls {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
     gap: 16px;
     margin-bottom: 20px;
   }
@@ -482,12 +695,23 @@
     background: var(--sunken);
     padding: 2px 6px;
     border-radius: 3px;
+    overflow-wrap: anywhere;
   }
 
   /* ---- Added: descriptive panels, explorer, trace, tables ---- */
   html { scroll-behavior: smooth; scroll-padding-top: 16px; }
   @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior: auto; }
+  }
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  summary:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--paper);
   }
   .sub { color: var(--ink-3); font-size: 14px; margin: 6px 0 0; max-width: 62ch; }
   .tldr {
@@ -523,15 +747,9 @@
   .comp-btn[data-kind="rust"] { border-left-color: var(--rust); }
   .comp-btn[data-kind="link"] { border-left-color: var(--accent); }
   .comp-btn:hover { background: var(--surface-2); }
-  .comp-btn[aria-pressed="true"] { background: var(--surface-2); border-color: var(--ink-3); outline: 2px solid var(--ink-3); outline-offset: -2px; }
-  a:focus-visible,
-  button:focus-visible,
-  .comp-btn:focus-visible,
-  input:focus-visible,
-  select:focus-visible,
-  summary:focus-visible,
-  [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .detail-panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 22px 24px; box-shadow: var(--shadow); }
+  .comp-btn[aria-pressed="true"] { background: var(--surface-2); border-color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--ink-3); }
+  .comp-btn[aria-pressed="true"]:focus-visible { box-shadow: inset 0 0 0 1px var(--ink-3), 0 0 0 2px var(--paper); }
+  .detail-panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 22px 24px; box-shadow: var(--shadow); min-width: 0; }
   .detail-panel h3 { margin: 0 0 4px; font-family: var(--mono); font-size: 18px; }
   .detail-panel .lang { font-family: var(--mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 12px; }
   .detail-panel dl { margin: 0; }
@@ -539,7 +757,7 @@
   .detail-panel dd { margin: 4px 0 0; font-size: 14.5px; color: var(--ink-2); }
 
   /* Cards */
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin: 16px 0 32px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; margin: 16px 0 32px; }
   .card { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 20px; }
   .card h3, .card h4 { margin: 0 0 6px; font-size: 15px; }
   .card p { margin: 0; font-size: 14px; color: var(--ink-2); }
@@ -572,13 +790,13 @@
   details.more p, details.more li { font-size: 14px; color: var(--ink-2); }
 
   pre.code { background: var(--sunken); padding: 14px 16px; border-radius: 6px; font-family: var(--mono); font-size: 13px; overflow-x: auto; margin: 0 0 20px; }
+  pre.code:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   .steps { counter-reset: s; list-style: none; padding: 0; margin: 12px 0 24px; }
   .steps li { counter-increment: s; position: relative; padding: 0 0 14px 44px; font-size: 14.5px; color: var(--ink-2); }
   .steps li::before { content: counter(s); position: absolute; left: 0; top: -2px; width: 28px; height: 28px; border-radius: 50%; background: var(--surface-2); border: 1px solid var(--rule); display: grid; place-items: center; font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--ink); }
   .steps li strong { color: var(--ink); }
   footer.foot { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--ink-3); }
-  footer.foot a { color: var(--ink-2); }
   .sr-only {
     position: absolute;
     width: 1px;
@@ -589,6 +807,118 @@
     clip: rect(0, 0, 0, 0);
     white-space: nowrap;
     border: 0;
+  }
+
+  @media (forced-colors: active) {
+    .plane-card,
+    .ipc-banner,
+    .ladder-box,
+    .sim-container,
+    .sim-result,
+    .detail-panel,
+    .card,
+    .tldr,
+    .callout,
+    details.more,
+    table.matrix {
+      border: 1px solid CanvasText;
+      box-shadow: none;
+    }
+    .plane-tag,
+    .badge-no-cgo,
+    .rule-pill,
+    .chip,
+    .step-num,
+    .theme-toggle,
+    .contrast-toggle,
+    .nav-link,
+    .comp-btn,
+    .presets button {
+      border: 1px solid CanvasText;
+    }
+    .comp-btn[aria-pressed="true"],
+    .contrast-toggle[aria-pressed="true"] {
+      border-color: Highlight;
+      outline: 2px solid Highlight;
+    }
+    a {
+      color: LinkText;
+    }
+    a:focus-visible,
+    button:focus-visible,
+    select:focus-visible,
+    input:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+  }
+
+  @media (max-width: 640px) {
+    body { padding: 0 16px 100px; }
+    .scroll-x { overflow-x: visible; }
+    .scroll-x table.matrix { min-width: 0; }
+    table.matrix {
+      display: block;
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      overflow: visible;
+    }
+    table.matrix thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+    table.matrix tbody {
+      display: block;
+    }
+    table.matrix tr {
+      display: block;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    table.matrix tr:last-child {
+      margin-bottom: 0;
+    }
+    table.matrix td {
+      display: block;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--rule-soft);
+      overflow-wrap: anywhere;
+    }
+    table.matrix td:first-child {
+      padding-top: 0;
+    }
+    table.matrix td:last-child {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+    table.matrix td::before {
+      content: attr(data-label);
+      display: block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      margin-bottom: 3px;
+    }
+    table.matrix td code {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
   }
 </style>
 </head>
@@ -619,7 +949,10 @@
         <p class="sub">A visual tour of how MANVI turns a language model into a coding agent you can audit: what runs where, what the policy gate decides, and why a turn can be trusted to have ended.</p>
       </div>
     </div>
-    <button type="button" class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
+    <div class="header-controls">
+      <button type="button" class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
+      <button type="button" class="contrast-toggle" id="contrastToggle" aria-pressed="false" onclick="toggleContrast()">Contrast: Standard</button>
+    </div>
     <span id="themeStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
   </header>
 
@@ -810,31 +1143,30 @@
     <p class="lead">Every operation ends in one of five states. The state, not just allow/deny, is what appears in the transcript and the run report.</p>
 
     <div class="scroll-x">
-    <table class="matrix">
+    <table class="matrix" role="table">
       <caption>Policy decision outcome states and metadata</caption>
-      <thead><tr><th scope="col">Outcome</th><th scope="col">Meaning</th><th scope="col">Metadata carried</th></tr></thead>
-      <tbody>
-        <tr><td><span class="chip passed">Passed</span></td><td>All rules evaluated and satisfied. The only state that counts as clean.</td><td>None</td></tr>
-        <tr><td><span class="chip blocked">Blocked</span></td><td>A hard rule fired, or a soft rule fired with no grant and no relaxing posture.</td><td>Rule, reason, severity</td></tr>
-        <tr><td><span class="chip granted">Granted</span></td><td>Allowed because an explicit override was recorded.</td><td>Rule, grant ID, grantor, reason, expiry</td></tr>
-        <tr><td><span class="chip demoted">Demoted</span></td><td>Allowed because posture (<code>dev</code>/<code>yolo</code>) relaxed a soft rule.</td><td>Demoting posture, shadowed rule</td></tr>
-        <tr><td><span class="chip degraded">Degraded</span></td><td>The check ran without an optional dependency, or a hard rule was switched off. It did <em>not</em> run in full.</td><td>Degraded subsystem name</td></tr>
+      <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Outcome</th><th scope="col" role="columnheader">Meaning</th><th scope="col" role="columnheader">Metadata carried</th></tr></thead>
+      <tbody role="rowgroup">
+        <tr role="row"><td role="cell" data-label="Outcome"><span class="chip passed">Passed</span></td><td role="cell" data-label="Meaning">All rules evaluated and satisfied. The only state that counts as clean.</td><td role="cell" data-label="Metadata carried">None</td></tr>
+        <tr role="row"><td role="cell" data-label="Outcome"><span class="chip blocked">Blocked</span></td><td role="cell" data-label="Meaning">A hard rule fired, or a soft rule fired with no grant and no relaxing posture.</td><td role="cell" data-label="Metadata carried">Rule, reason, severity</td></tr>
+        <tr role="row"><td role="cell" data-label="Outcome"><span class="chip granted">Granted</span></td><td role="cell" data-label="Meaning">Allowed because an explicit override was recorded.</td><td role="cell" data-label="Metadata carried">Rule, grant ID, grantor, reason, expiry</td></tr>
+        <tr role="row"><td role="cell" data-label="Outcome"><span class="chip demoted">Demoted</span></td><td role="cell" data-label="Meaning">Allowed because posture (<code>dev</code>/<code>yolo</code>) relaxed a soft rule.</td><td role="cell" data-label="Metadata carried">Demoting posture, shadowed rule</td></tr>
+        <tr role="row"><td role="cell" data-label="Outcome"><span class="chip degraded">Degraded</span></td><td role="cell" data-label="Meaning">The check ran without an optional dependency, or a hard rule was switched off. It did <em>not</em> run in full.</td><td role="cell" data-label="Metadata carried">Degraded subsystem name</td></tr>
       </tbody>
     </table>
     </div>
 
     <div class="scroll-x">
-    <table class="matrix">
+    <table class="matrix" role="table">
       <caption>Harness posture behaviour matrix</caption>
-      <thead><tr><th scope="col">Behaviour</th><th scope="col"><code>strict</code></th><th scope="col"><code>dev</code> (default)</th><th scope="col"><code>yolo</code></th></tr></thead>
-      <tbody>
-        <tr><td>Root containment</td><td>Enforced</td><td>Enforced</td><td>Off (recorded as degraded)</td></tr>
-        <tr><td>Credential &amp; git hard rules</td><td>Enforced</td><td>Enforced</td><td>Off (recorded as degraded)</td></tr>
-        <tr><td>Task-scope soft rules</td><td>Enforced</td><td>Advisory (demoted)</td><td>Off</td></tr>
-        <tr><td>Operator escalation (TUI)</td><td>Prompts a modal</td><td>No prompts</td><td>No prompts</td></tr>
-        <tr><td>Run classification</td><td>Strict</td><td>Weakened</td><td>Weakened</td></tr>
-        <tr><td>Who may grant</td><td>Human / agent</td><td>Human / agent</td><td>Human only</td></tr>
-        <tr><td><code>manvi serve --posture</code></td><td><code>devcouncil</code> (hard rules on)</td><td><code>host</code> (demotes taskless soft rules)</td><td><code>host</code> / <code>devcouncil</code> with hard rules off</td></tr>
+      <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Behaviour</th><th scope="col" role="columnheader"><code>strict</code></th><th scope="col" role="columnheader"><code>dev</code> (default)</th><th scope="col" role="columnheader"><code>yolo</code></th></tr></thead>
+      <tbody role="rowgroup">
+        <tr role="row"><td role="cell" data-label="Behaviour">Root containment</td><td role="cell" data-label="strict">Enforced</td><td role="cell" data-label="dev (default)">Enforced</td><td role="cell" data-label="yolo">Off (recorded as degraded)</td></tr>
+        <tr role="row"><td role="cell" data-label="Behaviour">Credential &amp; git hard rules</td><td role="cell" data-label="strict">Enforced</td><td role="cell" data-label="dev (default)">Enforced</td><td role="cell" data-label="yolo">Off (recorded as degraded)</td></tr>
+        <tr role="row"><td role="cell" data-label="Behaviour">Task-scope soft rules</td><td role="cell" data-label="strict">Enforced</td><td role="cell" data-label="dev (default)">Advisory (demoted)</td><td role="cell" data-label="yolo">Off</td></tr>
+        <tr role="row"><td role="cell" data-label="Behaviour">Operator escalation (TUI)</td><td role="cell" data-label="strict">Prompts a modal</td><td role="cell" data-label="dev (default)">No prompts</td><td role="cell" data-label="yolo">No prompts</td></tr>
+        <tr role="row"><td role="cell" data-label="Behaviour">Run classification</td><td role="cell" data-label="strict">Strict</td><td role="cell" data-label="dev (default)">Weakened</td><td role="cell" data-label="yolo">Weakened</td></tr>
+        <tr role="row"><td role="cell" data-label="Behaviour">Who may grant</td><td role="cell" data-label="strict">Human / agent</td><td role="cell" data-label="dev (default)">Human / agent</td><td role="cell" data-label="yolo">Human only</td></tr>
       </tbody>
     </table>
     </div>
@@ -906,15 +1238,15 @@
     </p>
 
     <div class="scroll-x">
-    <table class="matrix">
+    <table class="matrix" role="table">
       <caption>Turn lifecycle stages, components, and invariants</caption>
-      <thead><tr><th scope="col">Stage</th><th scope="col">Component</th><th scope="col">Guarantee &amp; invariant</th></tr></thead>
-      <tbody>
-        <tr><td><strong>1. History projection</strong></td><td><code>session.Project()</code></td><td>Messages are projected from the log each step. <code>AssertModelVisible</code> aborts the turn if anything the model sees lacks a log record, so in-memory drift cannot occur.</td></tr>
-        <tr><td><strong>2. Pre-step waterfall</strong></td><td><code>bus.PreStep</code></td><td>Lets listeners compact context (appending <code>ToolResultCompacted</code> events, never rewriting history) or reject the step before any tokens are spent.</td></tr>
-        <tr><td><strong>3. Streaming provider</strong></td><td><code>llm.Stream()</code></td><td>Separates reasoning from text and tool calls; records each delta, token usage and the provider's replay state for deterministic resume.</td></tr>
-        <tr><td><strong>4. Tool execution</strong></td><td><code>tools.Execute()</code></td><td>Pre-execute waterfall, then the policy gate, then the tool body, then post-execute. The result carries its qualification (grant ID, demotion, degraded checks) back to the model and the log.</td></tr>
-        <tr><td><strong>5. Termination evidence</strong></td><td><code>agent.TurnStopping</code></td><td>When the model emits no tool calls, a serial checkpoint judges what the turn actually did before the loop is allowed to end.</td></tr>
+      <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Stage</th><th scope="col" role="columnheader">Component</th><th scope="col" role="columnheader">Guarantee &amp; invariant</th></tr></thead>
+      <tbody role="rowgroup">
+        <tr role="row"><td role="cell" data-label="Stage"><strong>1. History projection</strong></td><td role="cell" data-label="Component"><code>session.Project()</code></td><td role="cell" data-label="Guarantee &amp; invariant">Messages are projected from the log each step. <code>AssertModelVisible</code> aborts the turn if anything the model sees lacks a log record, so in-memory drift cannot occur.</td></tr>
+        <tr role="row"><td role="cell" data-label="Stage"><strong>2. Pre-step waterfall</strong></td><td role="cell" data-label="Component"><code>bus.PreStep</code></td><td role="cell" data-label="Guarantee &amp; invariant">Lets listeners compact context (appending <code>ToolResultCompacted</code> events, never rewriting history) or reject the step before any tokens are spent.</td></tr>
+        <tr role="row"><td role="cell" data-label="Stage"><strong>3. Streaming provider</strong></td><td role="cell" data-label="Component"><code>llm.Stream()</code></td><td role="cell" data-label="Guarantee &amp; invariant">Separates reasoning from text and tool calls; records each delta, token usage and the provider's replay state for deterministic resume.</td></tr>
+        <tr role="row"><td role="cell" data-label="Stage"><strong>4. Tool execution</strong></td><td role="cell" data-label="Component"><code>tools.Execute()</code></td><td role="cell" data-label="Guarantee &amp; invariant">Pre-execute waterfall, then the policy gate, then the tool body, then post-execute. The result carries its qualification (grant ID, demotion, degraded checks) back to the model and the log.</td></tr>
+        <tr role="row"><td role="cell" data-label="Stage"><strong>5. Termination evidence</strong></td><td role="cell" data-label="Component"><code>agent.TurnStopping</code></td><td role="cell" data-label="Guarantee &amp; invariant">When the model emits no tool calls, a serial checkpoint judges what the turn actually did before the loop is allowed to end.</td></tr>
       </tbody>
     </table>
     </div>
@@ -937,7 +1269,7 @@
     <p class="lead">
       Multi-agent safety is enforced by the database, not by Go. Two agents can never both hold an active lease on a task, because SQLite refuses the second row.
     </p>
-    <pre class="code">CREATE UNIQUE INDEX ux_task_leases_active ON task_leases (task_id) WHERE status = 'active';</pre>
+    <pre class="code" tabindex="0" role="region" aria-label="SQLite active task lease unique index">CREATE UNIQUE INDEX ux_task_leases_active ON task_leases (task_id) WHERE status = 'active';</pre>
     <ol class="steps">
       <li><strong>Acquire.</strong> <code>dcstore</code> opens <code>BEGIN IMMEDIATE</code> and inserts a lease row. A unique-index violation comes back as <code>{"ok":false,"error":"task held by ..."}</code>.</li>
       <li><strong>Renew and release.</strong> Leases carry a token and expiry; heartbeats extend them and release frees them.</li>
@@ -959,13 +1291,13 @@
 
     <h3 class="sec">What happens when a component is missing</h3>
     <div class="scroll-x">
-    <table class="matrix">
+    <table class="matrix" role="table">
       <caption>Consequences of missing Rust components</caption>
-      <thead><tr><th scope="col">Missing binary</th><th scope="col">Consequence</th></tr></thead>
-      <tbody>
-        <tr><td><code>dcverify</code></td><td>Secret scanning, stub detection and diff coverage report as <em>did not run</em> in the decision's degraded list; they are never counted as passing.</td></tr>
-        <tr><td><code>dcstore</code></td><td>Store-backed tools fail hard: no leases, no tasks, no mutual exclusion. Under <code>dev</code> a Go-only build still drives turns, with writes landing as <span class="chip demoted">demoted</span>.</td></tr>
-        <tr><td><code>dcgrep</code></td><td><code>devcouncil_grep</code> refuses and names the build command and <code>MANVI_GREP_BINARY</code>. There is no Go fallback, because a second search implementation would answer differently, and a missing searcher reporting zero matches is worse than being unavailable.</td></tr>
+      <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Missing binary</th><th scope="col" role="columnheader">Consequence</th></tr></thead>
+      <tbody role="rowgroup">
+        <tr role="row"><td role="cell" data-label="Missing binary"><code>dcverify</code></td><td role="cell" data-label="Consequence">Secret scanning, stub detection and diff coverage report as <em>did not run</em> in the decision's degraded list; they are never counted as passing.</td></tr>
+        <tr role="row"><td role="cell" data-label="Missing binary"><code>dcstore</code></td><td role="cell" data-label="Consequence">Store-backed tools fail hard: no leases, no tasks, no mutual exclusion. Under <code>dev</code> a Go-only build still drives turns, with writes landing as <span class="chip demoted">demoted</span>.</td></tr>
+        <tr role="row"><td role="cell" data-label="Missing binary"><code>dcgrep</code></td><td role="cell" data-label="Consequence"><code>devcouncil_grep</code> refuses and names the build command and <code>MANVI_GREP_BINARY</code>. There is no Go fallback, because a second search implementation would answer differently, and a missing searcher reporting zero matches is worse than being unavailable.</td></tr>
       </tbody>
     </table>
     </div>
@@ -993,6 +1325,74 @@ function toggleTheme() {
   const status = document.getElementById('themeStatus');
   if (status) status.textContent = 'Theme set to ' + label;
 }
+
+const CONTRAST_KEY = 'manvi-contrast';
+
+function readStoredContrast() {
+  try {
+    const val = window.localStorage.getItem(CONTRAST_KEY);
+    return val === 'high' || val === 'standard' ? val : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeStoredContrast(val) {
+  try {
+    window.localStorage.setItem(CONTRAST_KEY, val);
+  } catch (_) {
+    // Ignore storage errors on sandboxed or file:// origins.
+  }
+}
+
+function prefersMoreContrast() {
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-contrast: more)').matches);
+}
+
+function isHighContrastActive() {
+  const attr = document.documentElement.getAttribute('data-contrast');
+  if (attr === 'high') return true;
+  if (attr === 'standard') return false;
+  return prefersMoreContrast();
+}
+
+function syncContrastButton() {
+  const btn = document.getElementById('contrastToggle');
+  if (!btn) return;
+  const high = isHighContrastActive();
+  btn.setAttribute('aria-pressed', high ? 'true' : 'false');
+  btn.textContent = high ? 'Contrast: High' : 'Contrast: Standard';
+}
+
+function initContrast() {
+  const stored = readStoredContrast();
+  if (stored) {
+    document.documentElement.setAttribute('data-contrast', stored);
+  }
+  syncContrastButton();
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-contrast: more)');
+    const onChange = () => {
+      if (!document.documentElement.hasAttribute('data-contrast')) {
+        syncContrastButton();
+      }
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+    } else if (typeof mq.addListener === 'function') {
+      mq.addListener(onChange);
+    }
+  }
+}
+
+function toggleContrast() {
+  const next = isHighContrastActive() ? 'standard' : 'high';
+  document.documentElement.setAttribute('data-contrast', next);
+  writeStoredContrast(next);
+  syncContrastButton();
+}
+
+initContrast();
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

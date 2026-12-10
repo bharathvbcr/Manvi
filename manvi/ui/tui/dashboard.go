@@ -30,7 +30,22 @@ type Dashboard struct {
 	// layout — two copies of the same arithmetic are how a click lands on
 	// the row beside the one under the pointer, and the recomputed copy is
 	// the one that goes stale.
-	rows []render.Rect
+	rows    []render.Rect
+	preview dashboardPreviewCache
+}
+
+type dashboardPreviewCache struct {
+	sessionID   string
+	entryCount  int
+	dropped     int
+	lastEntry   *Entry
+	lastTextLen int
+	lastResult  *Entry
+	width       int
+	theme       string
+	limit       int
+	lines       []render.Line
+	valid       bool
 }
 
 // Clamp keeps the selection inside the list.
@@ -64,6 +79,7 @@ func (d *Dashboard) Select(i int) { d.sel = i }
 func (d *Dashboard) Invalidate() {
 	d.rows = nil
 	d.hover = 0
+	d.preview = dashboardPreviewCache{}
 }
 
 // Page moves the highlight by a screenful of rows, for pgup/pgdn. The page is
@@ -199,7 +215,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		top = d.sel - visible + 1
 	}
 	if top > 0 {
-		render.Styled("… "+itoa(top)+" above", th.Subtle()).
+		render.Styled(g.Ellipsis+" "+itoa(top)+" above", th.Subtle()).
 			DrawIn(b, render.Rect{X: body.X, Y: body.Y - 1, W: body.W, H: 1})
 	}
 
@@ -207,7 +223,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		v := views[i]
 		y := body.Y + (i-top)*rowHeight
 		if y+1 >= body.Bottom() {
-			render.Styled("… "+itoa(len(views)-i)+" more", th.Subtle()).
+			render.Styled(g.Ellipsis+" "+itoa(len(views)-i)+" more", th.Subtle()).
 				DrawIn(b, render.Rect{X: body.X, Y: y, W: body.W, H: 1})
 			break
 		}
@@ -235,25 +251,36 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		// State chip.
 		chip, chipStyle := "idle", render.Style{Fg: th.FgSubtle, Bg: bg}
 		switch {
+		case v.Status.BusyLabel == "closing":
+			chip = render.Spinner(g.Spinner, tick) + " closing"
+			chipStyle = render.Style{Fg: th.Status(StatusWarn).Fg, Bg: bg, Attrs: render.Bold}
 		case v.Approval() != nil:
 			chip = "blocked"
 			chipStyle = render.Style{Fg: th.Fg, Bg: bg, Attrs: render.Bold}
 		case v.Error() != "":
 			chip = "error"
 			chipStyle = render.Style{Fg: th.Danger, Bg: bg, Attrs: render.Bold}
+		case v.Status.Busy && v.Status.BusyLabel == "cancelling":
+			chip = render.Spinner(g.Spinner, tick) + " cancelling"
+			chipStyle = render.Style{Fg: th.Status(StatusWarn).Fg, Bg: bg, Attrs: render.Bold}
 		case v.Status.Busy:
 			chip = render.Spinner(g.Spinner, tick) + " busy"
 			chipStyle = render.Style{Fg: th.Accent, Bg: bg, Attrs: render.Bold}
 		}
 
 		marker := "  "
-		if v.ID == active {
+		switch {
+		case selected && v.ID == active:
+			marker = g.Prompt + g.Caret
+		case selected:
+			marker = g.Prompt + " "
+		case v.ID == active:
 			marker = g.Caret + " "
 		}
 		line := render.Styled(marker, render.Style{Fg: th.Accent, Bg: bg}).
 			Append(render.PadWidth(" "+chip+" ", 9), chipStyle).
 			Append(" ", metaStyle).
-			Append(render.TruncateWidth(v.Title, 32, "…"), nameStyle)
+			Append(render.TruncateWidth(v.Title, 32, g.Ellipsis), nameStyle)
 		if v.Status.TaskID != "" {
 			line = line.Append("  "+v.Status.TaskID, render.Style{Fg: th.Info, Bg: bg})
 		}
@@ -265,8 +292,8 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 			meta = meta.Append(v.Status.Model+"  ", metaStyle)
 		}
 		if v.Status.InputTokens > 0 || v.Status.OutputTokens > 0 {
-			meta = meta.Append(compactCount(v.Status.InputTokens)+"↓ "+
-				compactCount(v.Status.OutputTokens)+"↑  ", metaStyle)
+			meta = meta.Append(compactCount(v.Status.InputTokens)+g.ArrowDown+" "+
+				compactCount(v.Status.OutputTokens)+g.ArrowUp+"  ", metaStyle)
 		}
 		if v.Status.Grants > 0 {
 			meta = meta.Append(g.Granted+" "+itoa(v.Status.Grants)+" granted  ",
@@ -286,20 +313,20 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 			meta = meta.Append(age, render.Style{Fg: th.FgSubtle, Bg: bg})
 		}
 		if v.Error() != "" {
-			meta = meta.Append("  "+render.TruncateWidth(v.Error(), 40, "…"),
+			meta = meta.Append("  "+render.TruncateWidth(v.Error(), 40, g.Ellipsis),
 				render.Style{Fg: th.Danger, Bg: bg})
 		}
 		meta.Truncate(body.W).Draw(b, body.X, y+1)
+
+		if selected && th.monochrome() {
+			b.Highlight(rowRect, render.Default, 0, render.Reverse)
+		}
 	}
 
 	if !divArea.Empty() && body.H > 0 {
-		divGlyph := "│"
-		if !th.Unicode {
-			divGlyph = "|"
-		}
 		divStyle := render.Style{Fg: th.ruleColor(), Bg: th.Bg}
 		for y := divArea.Y; y < divArea.Bottom(); y++ {
-			b.SetString(divArea.X, y, divGlyph, divStyle)
+			b.SetString(divArea.X, y, g.VBar, divStyle)
 		}
 	}
 	if !previewArea.Empty() && body.H > 0 && d.sel >= 0 && d.sel < len(views) {
@@ -322,10 +349,14 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 
 	stateChip, stateStyle := "idle", th.Subtle()
 	switch {
+	case v.Status.BusyLabel == "closing":
+		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" closing", th.Status(StatusWarn).With(render.Bold)
 	case v.Approval() != nil:
 		stateChip, stateStyle = "blocked", th.Status(StatusWarn).With(render.Bold)
 	case v.Error() != "":
 		stateChip, stateStyle = "error", th.Status(StatusBlock).With(render.Bold)
+	case v.Status.Busy && v.Status.BusyLabel == "cancelling":
+		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" cancelling", th.Status(StatusWarn).With(render.Bold)
 	case v.Status.Busy:
 		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" busy", th.AccentStyle()
 	}
@@ -335,11 +366,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 	lines = append(lines, render.Styled(title+"  ", th.Strong()).Append("["+stateChip+"]", stateStyle))
 
-	hBar := "─"
-	if !th.Unicode {
-		hBar = "-"
-	}
-	lines = append(lines, render.Styled(strings.Repeat(hBar, pane.W), render.Style{Fg: th.ruleColor(), Bg: th.Bg}))
+	lines = append(lines, render.Styled(strings.Repeat(g.HBar, pane.W), render.Style{Fg: th.ruleColor(), Bg: th.Bg}))
 
 	st := v.Status
 	strict, why := st.StrictSummary()
@@ -347,19 +374,19 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	if !strict {
 		postureStyle = th.Status(StatusWarn).With(render.Bold)
 	}
-	postureLine := render.Styled("Posture  ", th.Subtle()).Append(orDash(st.Posture), postureStyle)
+	postureLine := render.Styled("Posture  ", th.Subtle()).Append(orDashGlyph(st.Posture, g), postureStyle)
 	if !strict && why != "" {
 		postureLine = postureLine.Append(" ("+why+")", th.Status(StatusWarn))
 	}
 	lines = append(lines, postureLine)
 
-	modelText := orDash(st.Model)
+	modelText := orDashGlyph(st.Model, g)
 	if st.InputTokens > 0 || st.OutputTokens > 0 {
-		modelText += " · " + compactCount(st.InputTokens) + "↓ " + compactCount(st.OutputTokens) + "↑"
+		modelText += " " + g.Dot + " " + compactCount(st.InputTokens) + g.ArrowDown + " " + compactCount(st.OutputTokens) + g.ArrowUp
 	}
 	lines = append(lines, render.Styled("Model    ", th.Subtle()).Append(modelText, th.Base()))
 
-	leaseText := "—"
+	leaseText := g.Dash
 	leaseStyle := th.Muted()
 	if st.TaskID != "" {
 		leaseText = st.TaskID
@@ -372,7 +399,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 	lines = append(lines, render.Styled("Lease    ", th.Subtle()).
 		Append(leaseText, leaseStyle).
-		Append("  ·  ", th.Subtle()).
+		Append("  "+g.Dot+"  ", th.Subtle()).
 		Append(grantLabel, grantStyle))
 
 	if len(st.Degraded) > 0 {
@@ -404,7 +431,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 		}
 		wait := "waiting " + shortDuration(now.Sub(card.arrived))
 		if q := v.PendingApprovals(); q > 0 {
-			wait += " · +" + itoa(q) + " queued"
+			wait += " " + g.Dot + " +" + itoa(q) + " queued"
 		}
 		lines = append(lines, render.Styled(wait, th.Subtle()))
 		lines = append(lines, render.Styled("Press Enter to open session and answer", th.Subtle()))
@@ -415,7 +442,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 			lines = append(lines, render.Line{})
 		}
 		lines = append(lines, render.Styled("Recent Transcript", th.Strong()))
-		rows := recentTranscriptLines(v, th, pane.W, 8)
+		rows := d.cachedRecentTranscriptLines(v, th, pane.W, 8)
 		if len(rows) == 0 {
 			lines = append(lines, render.Styled("No transcript activity yet.", th.Subtle()))
 		} else {
@@ -428,20 +455,71 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 }
 
-func recentTranscriptLines(v *AgentView, th Theme, width, limit int) []render.Line {
-	if v == nil || v.Scroll == nil || limit <= 0 {
+func (d *Dashboard) cachedRecentTranscriptLines(v *AgentView, th Theme, width, limit int) []render.Line {
+	if v == nil || v.Scroll == nil || width <= 0 || limit <= 0 {
 		return nil
 	}
-	refs := v.Scroll.rows(th, width)
-	var nonGap []render.Line
-	for _, ref := range refs {
-		if ref.gap && len(ref.line) == 0 {
+	entries := v.Scroll.Entries()
+	var last *Entry
+	var lastTextLen int
+	var lastResult *Entry
+	if n := len(entries); n > 0 {
+		last = entries[n-1]
+		lastTextLen = last.Body.Len()
+		lastResult = last.result
+	}
+	dropped := v.Scroll.Dropped()
+	c := &d.preview
+	if c.valid &&
+		c.sessionID == v.ID &&
+		c.entryCount == len(entries) &&
+		c.dropped == dropped &&
+		c.lastEntry == last &&
+		c.lastTextLen == lastTextLen &&
+		c.lastResult == lastResult &&
+		c.width == width &&
+		c.theme == th.Name &&
+		c.limit == limit {
+		return c.lines
+	}
+	lines := recentTranscriptLines(v, th, width, limit)
+	*c = dashboardPreviewCache{
+		sessionID:   v.ID,
+		entryCount:  len(entries),
+		dropped:     dropped,
+		lastEntry:   last,
+		lastTextLen: lastTextLen,
+		lastResult:  lastResult,
+		width:       width,
+		theme:       th.Name,
+		limit:       limit,
+		lines:       lines,
+		valid:       true,
+	}
+	return lines
+}
+
+func recentTranscriptLines(v *AgentView, th Theme, width, limit int) []render.Line {
+	if v == nil || v.Scroll == nil || width <= 0 || limit <= 0 {
+		return nil
+	}
+	entries := v.Scroll.Entries()
+	collected := make([]render.Line, 0, limit)
+	for i := len(entries) - 1; i >= 0 && len(collected) < limit; i-- {
+		e := entries[i]
+		if e.absorbed {
 			continue
 		}
-		nonGap = append(nonGap, ref.line)
+		lines := e.linesAt(th, width)
+		for j := len(lines) - 1; j >= 0 && len(collected) < limit; j-- {
+			if len(lines[j]) == 0 {
+				continue
+			}
+			collected = append(collected, lines[j])
+		}
 	}
-	if len(nonGap) > limit {
-		nonGap = nonGap[len(nonGap)-limit:]
+	for l, r := 0, len(collected)-1; l < r; l, r = l+1, r-1 {
+		collected[l], collected[r] = collected[r], collected[l]
 	}
-	return nonGap
+	return collected
 }

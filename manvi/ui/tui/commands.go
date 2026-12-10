@@ -19,6 +19,7 @@ var uiCommands = []CommandSpec{
 	{Name: "stack", Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first)"},
 	{Name: "edit", Summary: "compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4)"},
 	{Name: "copy", Summary: "open the smart copy menu for replies, code blocks, diffs, and thinking"},
+	{Name: "queue", Summary: "manage queued prompts (/queue, /queue send, /queue clear)"},
 	{Name: "theme", Summary: "choose a colour palette (dark, light, terminal, plain)"},
 	{Name: "help", Summary: "show keyboard shortcuts and help"},
 	{Name: "clear", Summary: "clear this transcript"},
@@ -260,7 +261,7 @@ func (a *App) runCommand(name, args string) []Effect {
 			a.setNotice("no open sessions — ctrl+n to open one", StatusInfo)
 			return nil
 		}
-		a.overlay = SessionsOverlay(a.views, a.active)
+		a.overlay = SessionsOverlayFor(a.views, a.active, a.Theme)
 		return nil
 	case "theme":
 		a.overlay = ThemeOverlay(a.Theme.Name)
@@ -281,17 +282,7 @@ func (a *App) runCommand(name, args string) []Effect {
 		v.Scroll.StackWork = stack
 		return nil
 	case "inspector":
-		if v.Inspector != nil {
-			v.Inspector.Toggle()
-			if v.Inspector.Open {
-				a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
-			} else {
-				if v.Focus == CtxInspector {
-					v.Focus = CtxPrompt
-				}
-				a.setNotice("inspector closed", StatusInfo)
-			}
-		}
+		a.toggleInspector(true)
 		return nil
 	case "stack", "compact":
 		a.toggleStackWork()
@@ -305,6 +296,8 @@ func (a *App) runCommand(name, args string) []Effect {
 			a.setNotice("nothing in this transcript to copy yet", StatusWarn)
 		}
 		return nil
+	case "queue":
+		return a.queueCommand(v, args)
 	}
 
 	// Everything above this line is answered by the UI and stays available
@@ -318,6 +311,34 @@ func (a *App) runCommand(name, args string) []Effect {
 		return nil
 	}
 	return []Effect{EffectCommand{SessionID: v.ID, Name: name, Args: args}}
+}
+
+func (a *App) queueCommand(v *AgentView, args string) []Effect {
+	switch strings.ToLower(strings.TrimSpace(args)) {
+	case "":
+		if len(v.Queued()) == 0 {
+			a.setNotice("no queued prompts", StatusInfo)
+			return nil
+		}
+		a.overlay = QueueOverlay(v.Queued(), v.QueuePaused())
+		return nil
+	case "clear":
+		n := v.ClearQueue()
+		if a.overlay != nil && a.overlay.Kind == OverlayQueue {
+			a.overlay = nil
+		}
+		if n == 0 {
+			a.setNotice("queue is already empty", StatusInfo)
+		} else {
+			a.setNotice("cleared "+itoa(n)+" queued prompt(s)", StatusInfo)
+		}
+		return nil
+	case "send", "resume":
+		return a.resumeQueue(v)
+	default:
+		a.setNotice("usage: /queue [send | clear]", StatusWarn)
+		return nil
+	}
 }
 
 func (a *App) openPalette() {
@@ -349,6 +370,9 @@ func (a *App) refreshCompletion() {
 		return
 	}
 	if v.Approval() != nil || v.Focus != CtxPrompt {
+		if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+			a.overlay = nil
+		}
 		return
 	}
 	trigger := v.Prompt.ActiveTrigger()

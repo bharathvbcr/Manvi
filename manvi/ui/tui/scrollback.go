@@ -30,6 +30,10 @@ type Scrollback struct {
 	follow bool
 	// selected indexes entries, or -1 for no selection.
 	selected int
+	// selectedHeader distinguishes a work capsule header row (whose rowRef has
+	// entry == start and capsuleStart == start) from the underlying entry at
+	// index start when both are rendered.
+	selectedHeader bool
 
 	// MaxEntries bounds retention. Zero means unbounded.
 	MaxEntries int
@@ -291,7 +295,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 				call.absorbed = true
 				call.Invalidate()
 				s.changed(at)
-				if s.selected == at {
+				if s.selected == at && !s.selectedHeader {
 					// The row the operator had selected is now this entry's.
 					s.selected = n
 				}
@@ -299,6 +303,12 @@ func (s *Scrollback) Append(ev ui.Event) {
 				// The call keeps its row, which now says how it came out.
 				e.under = s.onlySameAgentDecisions(at, n, ev.Agent)
 				e.absorbed = s.restates(at, n, ev, e.under)
+				if e.absorbed && !ev.IsError {
+					if _, ok := extractFileEdit(call.Event, 0); ok {
+						call.Foldable = true
+						call.Folded = true
+					}
+				}
 				call.Invalidate()
 				s.changed(at)
 			}
@@ -384,6 +394,7 @@ func (s *Scrollback) enforceBounds() {
 		s.selected -= drop
 		if s.selected < 0 {
 			s.selected = -1
+			s.selectedHeader = false
 		}
 	}
 	// The hovered entry shifts with the rest, and is forgotten once it is gone.
@@ -915,15 +926,16 @@ func maxScroll(viewport, total int) int {
 	return total - viewport
 }
 
-func isEntryPinned(e *Entry) bool {
-	if e.absorbed {
-		return false
-	}
-	switch e.Status() {
-	case StatusBlock, StatusGranted, StatusDegraded, StatusWarn:
-		return true
-	}
-	return false
+// selectStop identifies a single keyboard-navigable stop: either a work capsule
+// header row (header == true, at capsule start) or an entry row (header == false).
+type selectStop struct {
+	entry  int
+	header bool
+}
+
+// rowSelected reports whether r belongs to the currently selected stop.
+func (s *Scrollback) rowSelected(r rowRef) bool {
+	return !r.gap && s.selected >= 0 && r.entry == s.selected && (r.capsuleStart >= 0) == s.selectedHeader
 }
 
 // capsuleRange returns the [start, end) entry range of the work capsule that
@@ -963,35 +975,87 @@ func (s *Scrollback) capsuleOf(idx int) int {
 	return start
 }
 
-// selectable reports whether entry idx currently has a visible row that
-// keyboard navigation can land on. Collapsed capsules expose their header row
-// (at capsule start) and any safety-pinned rows inside them.
-func (s *Scrollback) selectable(idx int) bool {
+// stopSelectable reports whether the (entry, header) stop currently has a
+// visible row that keyboard navigation can land on. Collapsed capsules expose
+// their header row (at capsule start) and any safety-pinned rows inside them.
+func (s *Scrollback) stopSelectable(idx int, header bool) bool {
 	if idx < 0 || idx >= len(s.entries) {
 		return false
 	}
 	if start, _, ok := s.capsuleRange(idx); ok {
-		if idx == start {
-			return true
+		if header {
+			return idx == start
 		}
 		if s.expandedCapsules[start] {
 			return !s.entries[idx].absorbed
 		}
 		return isEntryPinned(s.entries[idx])
 	}
+	if header {
+		return false
+	}
 	return !s.entries[idx].absorbed
 }
 
-func (s *Scrollback) snapSelected(primaryDir int) {
-	for _, dir := range []int{primaryDir, -primaryDir} {
-		for i := s.selected; i >= 0 && i < len(s.entries); i += dir {
-			if s.selectable(i) {
-				s.selected = i
-				return
+// stepStop advances from cur by one selectable stop in dir (+1 down, -1 up).
+// Within the same entry index, the capsule header (header=true) sits above the
+// entry's own row (header=false).
+func (s *Scrollback) stepStop(cur selectStop, dir int) (selectStop, bool) {
+	if dir > 0 {
+		if cur.header && s.stopSelectable(cur.entry, false) {
+			return selectStop{entry: cur.entry, header: false}, true
+		}
+		for i := cur.entry + 1; i < len(s.entries); i++ {
+			if s.stopSelectable(i, true) {
+				return selectStop{entry: i, header: true}, true
 			}
+			if s.stopSelectable(i, false) {
+				return selectStop{entry: i, header: false}, true
+			}
+		}
+		return selectStop{}, false
+	}
+	if !cur.header && s.stopSelectable(cur.entry, true) {
+		return selectStop{entry: cur.entry, header: true}, true
+	}
+	for i := cur.entry - 1; i >= 0; i-- {
+		if s.stopSelectable(i, false) {
+			return selectStop{entry: i, header: false}, true
+		}
+		if s.stopSelectable(i, true) {
+			return selectStop{entry: i, header: true}, true
+		}
+	}
+	return selectStop{}, false
+}
+
+func (s *Scrollback) snapSelected(primaryDir int) {
+	if s.selected >= 0 && s.selected < len(s.entries) {
+		if s.stopSelectable(s.selected, s.selectedHeader) {
+			return
+		}
+		if s.stopSelectable(s.selected, !s.selectedHeader) {
+			s.selectedHeader = !s.selectedHeader
+			return
+		}
+	}
+	cur := selectStop{entry: s.selected, header: s.selectedHeader}
+	if cur.entry < 0 {
+		cur.entry = 0
+		cur.header = true
+	} else if cur.entry >= len(s.entries) {
+		cur.entry = len(s.entries) - 1
+		cur.header = false
+	}
+	for _, dir := range []int{primaryDir, -primaryDir} {
+		if next, ok := s.stepStop(cur, dir); ok {
+			s.selected = next.entry
+			s.selectedHeader = next.header
+			return
 		}
 	}
 	s.selected = -1
+	s.selectedHeader = false
 }
 
 // SelectDelta moves the selection by n visible stops and scrolls it into view.
@@ -1003,10 +1067,17 @@ func (s *Scrollback) SelectDelta(n int, th Theme) {
 	}
 	if s.selected < 0 {
 		// Entering selection from the bottom selects the newest selectable
-		// entry, which is what the operator was already looking at.
+		// stop, which is what the operator was already looking at.
 		for i := len(s.entries) - 1; i >= 0; i-- {
-			if s.selectable(i) {
+			if s.stopSelectable(i, false) {
 				s.selected = i
+				s.selectedHeader = false
+				s.revealSelected(th)
+				return
+			}
+			if s.stopSelectable(i, true) {
+				s.selected = i
+				s.selectedHeader = true
 				s.revealSelected(th)
 				return
 			}
@@ -1015,9 +1086,10 @@ func (s *Scrollback) SelectDelta(n int, th Theme) {
 	}
 	if s.selected >= len(s.entries) {
 		s.selected = len(s.entries) - 1
+		s.selectedHeader = false
 	}
 	if n == 0 {
-		if !s.selectable(s.selected) {
+		if !s.stopSelectable(s.selected, s.selectedHeader) {
 			s.snapSelected(-1)
 		}
 		if s.selected >= 0 {
@@ -1031,19 +1103,20 @@ func (s *Scrollback) SelectDelta(n int, th Theme) {
 		dir = -1
 		steps = -n
 	}
-	cur := s.selected
+	cur := selectStop{entry: s.selected, header: s.selectedHeader}
+	if !s.stopSelectable(cur.entry, cur.header) && s.stopSelectable(cur.entry, !cur.header) {
+		cur.header = !cur.header
+	}
 	for step := 0; step < steps; step++ {
-		next := cur + dir
-		for next >= 0 && next < len(s.entries) && !s.selectable(next) {
-			next += dir
-		}
-		if next < 0 || next >= len(s.entries) {
+		next, ok := s.stepStop(cur, dir)
+		if !ok {
 			break
 		}
 		cur = next
 	}
-	s.selected = cur
-	if !s.selectable(s.selected) {
+	s.selected = cur.entry
+	s.selectedHeader = cur.header
+	if !s.stopSelectable(s.selected, s.selectedHeader) {
 		s.snapSelected(dir)
 	}
 	if s.selected >= 0 {
@@ -1052,7 +1125,10 @@ func (s *Scrollback) SelectDelta(n int, th Theme) {
 }
 
 // SelectNone clears the selection and returns to following.
-func (s *Scrollback) SelectNone() { s.selected = -1 }
+func (s *Scrollback) SelectNone() {
+	s.selected = -1
+	s.selectedHeader = false
+}
 
 // RowAt maps a screen Y coordinate to a layout row index, returning false if
 // outside the rendered transcript rows.
@@ -1093,6 +1169,7 @@ func (s *Scrollback) SelectAt(y int) bool {
 		return false
 	}
 	s.selected = s.layout[idx].entry
+	s.selectedHeader = s.layout[idx].capsuleStart >= 0
 	return true
 }
 
@@ -1117,8 +1194,9 @@ func (s *Scrollback) ToggleCapsule(startIdx int) bool {
 	}
 	open := !s.expandedCapsules[startIdx]
 	s.expandedCapsules[startIdx] = open
-	if !open && s.selected > start && s.selected < end && !s.selectable(s.selected) {
+	if !open && s.selected >= start && s.selected < end && !s.stopSelectable(s.selected, s.selectedHeader) {
 		s.selected = start
+		s.selectedHeader = true
 	}
 	s.sel.Clear()
 	s.changed(startIdx)
@@ -1129,9 +1207,15 @@ func (s *Scrollback) ToggleCapsule(startIdx int) bool {
 // verbose work stream (Ctrl+O), returning the new StackWork value.
 func (s *Scrollback) ToggleStackWork() bool {
 	s.StackWork = !s.StackWork
-	if s.StackWork && s.selected >= 0 && !s.selectable(s.selected) {
+	if !s.StackWork {
+		s.selectedHeader = false
+		if s.selected >= 0 && !s.stopSelectable(s.selected, s.selectedHeader) {
+			s.snapSelected(1)
+		}
+	} else if s.selected >= 0 && !s.stopSelectable(s.selected, s.selectedHeader) {
 		if capStart := s.capsuleOf(s.selected); capStart >= 0 {
 			s.selected = capStart
+			s.selectedHeader = true
 		}
 	}
 	s.sel.Clear()
@@ -1238,7 +1322,7 @@ func (s *Scrollback) revealSelected(th Theme) {
 	for i, r := range rows {
 		// The spacer above an entry is not part of it: revealing an entry means
 		// showing its first row, not the blank one before it.
-		if r.entry != s.selected || r.gap {
+		if !s.rowSelected(r) {
 			continue
 		}
 		if first < 0 {
@@ -1267,7 +1351,10 @@ func (s *Scrollback) revealSelected(th Theme) {
 // ToggleFold folds or unfolds the selected entry (or its work capsule header).
 func (s *Scrollback) ToggleFold() bool {
 	if s.StackWork && s.selected >= 0 && s.capsuleOf(s.selected) == s.selected {
-		return s.ToggleCapsule(s.selected)
+		if s.selectedHeader || (!s.expandedCapsules[s.selected] && !isEntryPinned(s.entries[s.selected])) {
+			s.selectedHeader = true
+			return s.ToggleCapsule(s.selected)
+		}
 	}
 	e := s.Selected()
 	if e == nil || !e.Foldable {
@@ -1303,9 +1390,10 @@ func (s *Scrollback) SetFoldAll(folded bool) {
 			e.foldSet = true
 		}
 	}
-	if folded && s.selected >= 0 && !s.selectable(s.selected) {
+	if folded && s.selected >= 0 && !s.stopSelectable(s.selected, s.selectedHeader) {
 		if capStart := s.capsuleOf(s.selected); capStart >= 0 {
 			s.selected = capStart
+			s.selectedHeader = true
 		}
 	}
 	s.sel.Clear()
@@ -1394,6 +1482,7 @@ func (s *Scrollback) revealMatch(idx int, th Theme) {
 		return
 	}
 	s.selected = idx
+	s.selectedHeader = false
 	if capStart := s.capsuleOf(idx); capStart >= 0 && !s.expandedCapsules[capStart] {
 		if s.expandedCapsules == nil {
 			s.expandedCapsules = map[int]bool{}
@@ -1455,6 +1544,29 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		s.barCol = -1
 		return 0
 	}
+	// Capture the top visible entry and intra-entry row offset before reflowing
+	// so manual scroll stays anchored across width changes.
+	anchorEntry := -1
+	anchorOffset := 0
+	if s.viewW > 0 && !s.follow && len(s.entries) > 0 {
+		prevLayout := s.layout
+		if len(prevLayout) == 0 {
+			prevLayout = s.rows(th, s.viewW)
+		}
+		idx := s.scroll
+		if s.dropped > 0 {
+			idx--
+		}
+		if idx >= 0 && idx < len(prevLayout) {
+			anchorEntry = prevLayout[idx].entry
+			if !prevLayout[idx].gap {
+				for j := idx - 1; j >= 0 && prevLayout[j].entry == anchorEntry && !prevLayout[j].gap; j-- {
+					anchorOffset++
+				}
+			}
+		}
+	}
+
 	body := r
 	s.retain(th.Name, r.W-1, r.W)
 	// A scrollbar column is reserved only when there is something to scroll,
@@ -1475,6 +1587,11 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 
 	if s.viewW > 0 && body.W != s.viewW {
 		s.sel.Clear()
+		if !s.follow && anchorEntry >= 0 {
+			if mapped, ok := anchorScrollRow(rows, anchorEntry, anchorOffset, s.dropped > 0); ok {
+				s.scroll = mapped
+			}
+		}
 	}
 	s.view, s.viewW = body, body.W
 	if s.follow {
@@ -1510,6 +1627,12 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			start = 0
 		}
 	}
+	tint := func(c render.Color) render.Color {
+		if th.monochrome() {
+			return render.Default
+		}
+		return c
+	}
 	for i := start; i < len(rows) && row < r.H; i++ {
 		if rows[i].gap {
 			// Blank, and left out of the selection and search tints: a
@@ -1521,29 +1644,33 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		line := rows[i].line
 		y := body.Y + row
 		line.Truncate(body.W).Draw(b, body.X, y)
-		if s.searchQuery != "" && s.isMatch(rows[i].entry) && rows[i].entry != s.selected {
+		if s.searchQuery != "" && s.isMatch(rows[i].entry) && rows[i].capsuleStart < 0 && !s.rowSelected(rows[i]) {
 			// A lighter wash of the selection's own colour for the other
 			// matches, so the selected one is the stronger of the same thing.
 			band := render.Rect{X: r.X, Y: y, W: r.W, H: 1}
-			b.BlendBackground(band, th.Selection, 0.3)
+			b.Highlight(band, tint(th.Selection), 0.3, render.Underline)
 		}
-		if rows[i].entry == s.selected {
+		if s.rowSelected(rows[i]) {
 			// A tint rather than a fill, so the severity colouring underneath —
 			// which is the thing the operator is selecting in order to read —
 			// survives the highlight.
 			band := render.Rect{X: r.X, Y: y, W: r.W, H: 1}
-			b.BlendBackground(band, th.Selection, 0.65)
+			b.Highlight(band, tint(th.Selection), 0.65, render.Reverse)
 			if focused && rows[i].first {
-				b.SetString(r.X, y, th.Glyphs().Caret, render.Style{Fg: th.Accent, Bg: th.Selection})
+				caretStyle := render.Style{Fg: th.Accent, Bg: th.Selection}
+				if th.monochrome() {
+					caretStyle.Attrs |= render.Reverse
+				}
+				b.SetString(r.X, y, th.Glyphs().Caret, caretStyle)
 			}
 		} else if s.hoverEntry >= 0 && rows[i].entry == s.hoverEntry && rows[i].capsuleStart >= 0 {
 			// Gentle hover wash on interactive capsule headers so they read as clickable.
 			band := render.Rect{X: body.X, Y: y, W: body.W, H: 1}
-			b.BlendBackground(band, th.Selection, 0.25)
+			b.Highlight(band, tint(th.Selection), 0.25, render.Underline)
 		}
 		if c0, c1, ok := s.sel.RowSpan(i, body.W); ok {
 			band := render.Rect{X: body.X + c0, Y: y, W: c1 - c0 + 1, H: 1}
-			b.BlendBackground(band, th.Info, 0.45)
+			b.Highlight(band, tint(th.Info), 0.45, render.Reverse)
 		}
 		row++
 	}
@@ -1552,6 +1679,37 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		drawScrollbar(b, render.Rect{X: r.Right() - 1, Y: r.Y, W: 1, H: r.H}, s.scroll, r.H, total, th)
 	}
 	return total
+}
+
+// anchorScrollRow maps an entry index and intra-entry non-gap row offset into
+// rows after a width change, clamping offset to the entry's last row so a
+// wider reflow does not spill into the following entry.
+func anchorScrollRow(rows []rowRef, entry, offset int, hasDropped bool) (int, bool) {
+	first, last := -1, -1
+	for i := range rows {
+		if rows[i].gap {
+			continue
+		}
+		if rows[i].entry == entry {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		} else if first >= 0 {
+			break
+		}
+	}
+	if first < 0 {
+		return 0, false
+	}
+	target := first + offset
+	if target > last {
+		target = last
+	}
+	if hasDropped {
+		target++
+	}
+	return target, true
 }
 
 // drawScrollbar paints a proportional thumb.

@@ -76,7 +76,9 @@ var (
 	// mixed in for some seeds only: a line that has one stops testing the cache.
 	openOtherBlanks  = []string{rs(0xa0), rs(0x3000), rs(0x2003), rs(0x85), rs(0x2028), "\r", "\v"}
 	openMarkupPieces = []string{
-		"`", "``", "```", "`code`", "`unclosed ", "**", "**bold**", "*", "\n", "\n\n", "\r\n",
+		"`", "``", "```", "`code`", "`unclosed ", "**", "**bold**", "*", "*italic*", "~~", "~~strike~~", "~",
+		"[", "[label](https://example.com/a)", "[label](url", `["a","b"],`, "[a]([b](",
+		"\n", "\n\n", "\r\n",
 		"```go\n", " - ", "- item\n", "* item\n", "# head\n", "+added\n", "-removed\n", "@@ -1 +1 @@\n", "> quote ",
 		// A diff fence, a numbered item and a rule: what a line is then depends
 		// on the fence it is in, which a delta boundary must not change.
@@ -193,10 +195,10 @@ func TestMDLinesFitThePaneAndOnlyAFenceChangesState(t *testing.T) {
 }
 
 // TestSettledMeansForGood: a line settled calls a paragraph stays one, and
-// laid out as a paragraph, whatever is added to it that is not markup — and
-// is no longer settled once markup arrives. The flips are the ones a looser
-// test gets wrong: a "-" that is a list item only when text follows its
-// blank, and a fence that needs a third backtick.
+// laid out as a paragraph, whatever is added to it on the same line — including
+// inline markup, which openRows checkpoints incrementally. The flips are the
+// ones a looser test gets wrong: a "-" that is a list item only when text
+// follows its blank, and a fence that needs a third backtick.
 func TestSettledMeansForGood(t *testing.T) {
 	th := Dark()
 	for _, tc := range []struct{ head, tail string }{
@@ -225,16 +227,14 @@ func TestSettledMeansForGood(t *testing.T) {
 			if k := st.kind(head + tail); k != mdParagraph {
 				t.Fatalf("%q settled, but %q is kind %d", head, head+tail, k)
 			}
-			if got, want := st.settled(head+tail), !hasInlineMarkup(head+tail); got != want {
-				t.Fatalf("%q: settled %v, markup-free %v", head+tail, got, want)
+			if !st.settled(head + tail) {
+				t.Fatalf("%q: settled became false after extending on the same line", head+tail)
 			}
 			width := 8 + rng.Intn(100)
-			if !hasInlineMarkup(head + tail) {
-				got := st.line(nil, head+tail, th, width)
-				want := render.Styled(head+tail, th.Base()).Wrap(width)
-				if !reflect.DeepEqual(got, want) {
-					t.Fatalf("%q at %d: a settled line is not laid out as a plain wrap", head+tail, width)
-				}
+			got := st.line(nil, head+tail, th, width)
+			want := parseInlineSpans(head+tail, th, th.Base()).Wrap(width)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%q at %d: a settled line is not laid out as parseInlineSpans.Wrap", head+tail, width)
 			}
 		}
 	}
@@ -318,20 +318,22 @@ func TestOpenLineLayoutMatchesAWholeOne(t *testing.T) {
 	}
 }
 
-// A late marker ends the cache however it arrives, including split across two
-// deltas, and the rows after it are those of a whole render.
+// A late inline marker preserves previously cached rows while matching a whole
+// render, whereas a line break (or fence after a break) finishes the open line
+// and clears the open-line cache.
 func TestLateMarkerDropsTheOpenLineCache(t *testing.T) {
 	th := Dark()
 	for _, tc := range []struct {
-		name   string
-		deltas []string
+		name     string
+		deltas   []string
+		wantDrop bool
 	}{
-		{"backtick", []string{"`"}},
-		{"bold in one delta", []string{"**"}},
-		{"bold split across deltas", []string{"*", "*"}},
-		{"code span", []string{" see `code` here"}},
-		{"break", []string{"\n"}},
-		{"break then fence", []string{"\n```go\nx := 1"}},
+		{"backtick", []string{"`"}, false},
+		{"bold in one delta", []string{"**"}, false},
+		{"bold split across deltas", []string{"*", "*"}, false},
+		{"code span", []string{" see `code` here"}, false},
+		{"break", []string{"\n"}, true},
+		{"break then fence", []string{"\n```go\nx := 1"}, true},
 	} {
 		e := &Entry{Event: ui.Event{Kind: ui.KindText}}
 		const w = 60
@@ -340,7 +342,8 @@ func TestLateMarkerDropsTheOpenLineCache(t *testing.T) {
 			e.Invalidate()
 			e.Lines(th, w)
 		}
-		if c, _ := openCached(e, th, w); c == 0 {
+		before, _ := openCached(e, th, w)
+		if before == 0 {
 			t.Fatalf("%s: the cache never engaged on a long plain paragraph", tc.name)
 		}
 		for _, d := range tc.deltas {
@@ -351,8 +354,12 @@ func TestLateMarkerDropsTheOpenLineCache(t *testing.T) {
 				t.Fatalf("%s: rows after %q differ from a whole render\n got tail: %q\nwant tail: %q", tc.name, d, lineText(got[max(0, len(got)-3):]), lineText(want[max(0, len(want)-3):]))
 			}
 		}
-		if c, _ := openCached(e, th, w); c != 0 {
-			t.Errorf("%s: %d rows still cached after the marker", tc.name, c)
+		after, _ := openCached(e, th, w)
+		if tc.wantDrop && after != 0 {
+			t.Errorf("%s: %d rows still cached after block break", tc.name, after)
+		}
+		if !tc.wantDrop && after < before {
+			t.Errorf("%s: inline marker dropped cached rows (%d -> %d)", tc.name, before, after)
 		}
 	}
 }
@@ -505,4 +512,170 @@ func FuzzOpenLineLayout(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestOpenLineCachesMinifiedJSONAndClosedInlineSpans verifies that openCached
+// advances incrementally on 160 KB minified JSON (containing literal "[...]")
+// and on long single-line paragraphs containing closed inline markdown spans,
+// while matching wholeLines cell-for-cell and style-for-style.
+func TestOpenLineCachesMinifiedJSONAndClosedInlineSpans(t *testing.T) {
+	th := Dark()
+	const w = 120
+
+	t.Run("minified_json_160kb", func(t *testing.T) {
+		payload := openLinePayload("json", 160_000)
+		e := &Entry{Event: ui.Event{Kind: ui.KindText}}
+		prev := 0
+		advances := 0
+		for pos := 0; pos < len(payload); {
+			n := min(200, len(payload)-pos)
+			e.Body.WriteString(payload[pos : pos+n])
+			pos += n
+			e.Invalidate()
+			got := e.Lines(th, w)
+			if pos%(20_000) == 0 || pos == len(payload) {
+				want := wholeLines(e, th, w)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("json at byte %d: incremental rows differ from wholeLines", pos)
+				}
+			}
+			if c, ok := openCached(e, th, w); ok && c > prev {
+				advances++
+				prev = c
+			}
+		}
+		if prev < 1000 || advances < 100 {
+			t.Fatalf("minified JSON did not cache incrementally: cached=%d advances=%d", prev, advances)
+		}
+	})
+
+	t.Run("closed_inline_spans", func(t *testing.T) {
+		segment := "Here is `code_span`, **bold text**, ~~old text~~, *italic*, [docs](https://example.com/docs), and [literal] array. "
+		payload := strings.Repeat(segment, 60)
+		e := &Entry{Event: ui.Event{Kind: ui.KindText}}
+		prev := 0
+		advances := 0
+		for pos := 0; pos < len(payload); {
+			n := min(17, len(payload)-pos)
+			e.Body.WriteString(payload[pos : pos+n])
+			pos += n
+			e.Invalidate()
+			got := e.Lines(th, w)
+			want := wholeLines(e, th, w)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("closed spans at byte %d: incremental rows differ from wholeLines\n got tail: %q\nwant tail: %q",
+					pos, lineText(got[max(0, len(got)-3):]), lineText(want[max(0, len(want)-3):]))
+			}
+			if c, ok := openCached(e, th, w); ok && c > prev {
+				advances++
+				prev = c
+			}
+		}
+		if prev < 30 || advances < 10 {
+			t.Fatalf("closed inline spans did not cache incrementally: cached=%d advances=%d", prev, advances)
+		}
+	})
+}
+
+// TestOpenLineLateClosingAndUnpairedDelimiters verifies parity when delimiters
+// close across arbitrary delta boundaries (including width-shrinking pull-ups),
+// when unpaired delimiters appear mid-line, and when links/brackets are literal.
+func TestOpenLineLateClosingAndUnpairedDelimiters(t *testing.T) {
+	th := Dark()
+	cases := []struct {
+		name  string
+		text  string
+		width int
+	}{
+		{
+			name:  "late_closing_bold_shrinks_onto_previous_row",
+			text:  strings.Repeat("word ", 20) + "xxxxx **open** tail " + strings.Repeat("more ", 20),
+			width: 14,
+		},
+		{
+			name:  "late_closing_link_shrinks_onto_previous_row",
+			text:  strings.Repeat("word ", 20) + "see [lbl](https://example.com/very/long/url/that/disappears) end " + strings.Repeat("more ", 20),
+			width: 18,
+		},
+		{
+			name:  "late_closing_code_italic_strike",
+			text:  strings.Repeat("alpha beta ", 15) + "`code across words` and *italic across words* and ~~strike across words~~ " + strings.Repeat("gamma ", 20),
+			width: 24,
+		},
+		{
+			name:  "unpaired_delimiters_and_literal_brackets",
+			text:  strings.Repeat(`{"tags":["a","b"],"x":[nested [br]]} `, 10) + "[lbl](bad url) `unclosed " + strings.Repeat("tail ", 20) + "**also open " + strings.Repeat("end ", 20),
+			width: 30,
+		},
+		{
+			name:  "trailing_tilde_and_star_runs",
+			text:  strings.Repeat("plain text here ", 10) + "****bold** ~~~~strike~~ *a *b* a``b " + strings.Repeat("after ", 20),
+			width: 22,
+		},
+		{
+			name:  "empty_code_span_with_spaces",
+			text:  strings.Repeat("xxxx ", 12) + "xxxx `` yyyy " + strings.Repeat("zzzz ", 12),
+			width: 14,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, step := range []int{1, 2, 3, 7, 19} {
+				e := &Entry{Event: ui.Event{Kind: ui.KindText}}
+				for pos := 0; pos < len(tc.text); {
+					n := min(step, len(tc.text)-pos)
+					e.Body.WriteString(tc.text[pos : pos+n])
+					pos += n
+					e.Invalidate()
+					got, want := e.Lines(th, tc.width), wholeLines(e, th, tc.width)
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("step %d at byte %d/%d: rows differ (%d vs %d)\n got:\n%s\nwant:\n%s",
+							step, pos, len(tc.text), len(got), len(want), lineText(got), lineText(want))
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestInlineScannerLinearTime verifies that scanInlineSpans stays linear and
+// marks permanent literals accurately on adversarial repeated delimiters.
+func TestInlineScannerLinearTime(t *testing.T) {
+	th := Dark()
+	base := th.Base()
+
+	// Permanently literal bracket patterns must leave unresolved == len(s).
+	for _, s := range []string{
+		`{"tags":["a","b"],"v":1.5},`,
+		"[outer [inner] tail",
+		"[label](url with space) tail",
+		"[label]() tail",
+		"[] tail",
+		"a * b * c",
+		"a ~ b ~ c",
+	} {
+		_, _, unresolved := scanInlineSpans(s, th, base, true)
+		if unresolved != len(s) {
+			t.Errorf("%q: unresolved = %d, want %d (permanently literal)", s, unresolved, len(s))
+		}
+	}
+
+	// Adversarial repeated unpaired delimiters must complete quickly (O(n), not O(n^2)).
+	for _, tc := range []struct {
+		name string
+		s    string
+	}{
+		{"backticks", strings.Repeat("`a", 20000) + "`"},
+		{"double_stars", strings.Repeat("**", 20000) + "x"},
+		{"single_stars", strings.Repeat("*a ", 20000)},
+		{"double_tildes", strings.Repeat("~~", 20000) + "x"},
+		{"nested_links_unclosed", strings.Repeat("[a](", 20000)},
+		{"nested_links_space", strings.Repeat("[a](", 20000) + " "},
+	} {
+		line, _, _ := scanInlineSpans(tc.s, th, base, true)
+		if len(line) == 0 {
+			t.Fatalf("%s: unexpected empty output", tc.name)
+		}
+	}
 }

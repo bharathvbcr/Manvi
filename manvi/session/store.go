@@ -1,12 +1,15 @@
 package session
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -84,6 +87,9 @@ const (
 	// must never be removed underneath it, and the cost of waiting is a few
 	// stale bytes in a directory that is already ignored by git.
 	tempMaxAge = 6 * time.Hour
+	// periodicSweepInterval bounds how many steady-state saves can run between
+	// full directory sweeps for stale temporary files or leftover generations.
+	periodicSweepInterval = 64
 )
 
 // ErrNoSessions reports that the directory holds nothing to continue.
@@ -237,6 +243,13 @@ type sessionState struct {
 	log              *Log
 }
 
+// sessionLock serialises concurrent saves for one session ID while allowing
+// distinct sessions to perform their disk I/O in parallel.
+type sessionLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Store persists session logs under one directory.
 type Store struct {
 	dir              string
@@ -245,11 +258,16 @@ type Store struct {
 	compactionBytes  int
 	compactionFrames int
 
-	// mu protects only in-memory maps (locks, states) and limit fields. It is
-	// never held during disk I/O so saves to distinct sessions run concurrently.
-	mu     sync.Mutex
-	locks  map[string]*sync.Mutex
-	states map[string]*sessionState
+	// mu protects only in-memory maps (sessionLocks, states), the sweep counter
+	// and limit fields. It is never held during disk I/O so saves to distinct
+	// sessions run concurrently.
+	mu sync.Mutex
+	// sessionLocks maps active session IDs to refcounted per-session mutexes.
+	sessionLocks map[string]*sessionLock
+	states       map[string]*sessionState
+	// savesSinceSweep counts steady-state saves since the last full directory
+	// sweep.
+	savesSinceSweep int
 
 	// Seams for the tests of the windows between a directory listing and the
 	// act it justifies, which are too narrow to hit by chance. Nil in
@@ -270,20 +288,54 @@ func NewStore(dir string) *Store {
 		maxSessions:      DefaultMaxSessions,
 		compactionBytes:  DefaultCompactionBytes,
 		compactionFrames: DefaultCompactionFrames,
-		locks:            map[string]*sync.Mutex{},
+		sessionLocks:     map[string]*sessionLock{},
 		states:           map[string]*sessionState{},
 	}
 }
 
-func (s *Store) sessionLock(id string) *sync.Mutex {
+// lockSession acquires the per-session mutex for id and returns a function that
+// releases it. s.mu is held only for the brief map lookup/update, and the entry
+// is freed once no goroutine is saving that session ID.
+func (s *Store) lockSession(id string) func() {
+	s.mu.Lock()
+	if s.sessionLocks == nil {
+		s.sessionLocks = map[string]*sessionLock{}
+	}
+	entry, ok := s.sessionLocks[id]
+	if !ok {
+		entry = &sessionLock{}
+		s.sessionLocks[id] = entry
+	}
+	entry.refs++
+	s.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.sessionLocks[id] == entry {
+			delete(s.sessionLocks, id)
+		}
+		s.mu.Unlock()
+	}
+}
+
+// sweepDue counts one steady-state save and reports whether a full directory
+// sweep should run now: always when force is set (a new session), otherwise
+// once every periodicSweepInterval saves.
+func (s *Store) sweepDue(force bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m, ok := s.locks[id]
-	if !ok {
-		m = &sync.Mutex{}
-		s.locks[id] = m
+	need := force
+	if !need {
+		s.savesSinceSweep++
+		need = s.savesSinceSweep >= periodicSweepInterval
 	}
-	return m
+	if need {
+		s.savesSinceSweep = 0
+	}
+	return need
 }
 
 func (s *Store) getState(id string) *sessionState {
@@ -302,12 +354,6 @@ func (s *Store) setState(id string, st *sessionState) {
 	defer s.mu.Unlock()
 	cp := *st
 	s.states[id] = &cp
-}
-
-func (s *Store) deleteState(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.states, id)
 }
 
 func (s *Store) limits() (maxBytes, maxSessions, compactionBytes, compactionFrames int) {
@@ -596,9 +642,8 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		return SaveReport{}, errors.New("session: nothing to save")
 	}
 
-	sessMu := s.sessionLock(id)
-	sessMu.Lock()
-	defer sessMu.Unlock()
+	unlockSession := s.lockSession(id)
+	defer unlockSession()
 
 	maxBytes, maxSessions, compactionBytes, compactionFrames := s.limits()
 	st := s.getState(id)
@@ -612,8 +657,18 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 			return SaveReport{}, err
 		}
 		if prefixMatches {
-			if report, handled, err := s.tryAppendWAL(id, st, newEvents, newPerEvent, maxBytes, compactionBytes, compactionFrames); err != nil || handled {
+			report, handled, err := s.tryAppendWAL(id, st, newEvents, newPerEvent, maxBytes, compactionBytes, compactionFrames)
+			if err != nil {
 				return report, err
+			}
+			if handled {
+				// Steady-state journal appends do not scan the directory on
+				// every turn; a periodic sweep still bounds stale temporary
+				// files and leftover generations.
+				if s.sweepDue(false) {
+					s.pruneDirectory(id, st.generation, maxSessions, s.afterList)
+				}
+				return report, nil
 			}
 		}
 	}
@@ -635,9 +690,28 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		return SaveReport{}, fmt.Errorf("session: creating %s: %w", s.dir, err)
 	}
 
-	generation, path, existing, err := s.readCurrent(id)
-	if err != nil {
-		return SaveReport{}, err
+	// Cached file identity fast path: when this run last read or wrote the
+	// session's current checkpoint and it is still the same regular file (inode,
+	// size, mtime), the previous generation is verified with os.Stat instead of
+	// being re-read and hashed. Anything uncached or changed falls back to a
+	// full readCurrent and digest comparison, which reports a *ConflictError.
+	var (
+		generation   int
+		path         string
+		existing     []byte
+		fastVerified bool
+	)
+	if st != nil && st.generation > 0 && st.checkpointInfo != nil && !st.createdAt.IsZero() && s.beforeRead == nil {
+		if statInfo, err := os.Stat(st.checkpointPath); err == nil && sameCachedFile(st.checkpointInfo, statInfo) {
+			generation, path = st.generation, st.checkpointPath
+			fastVerified = true
+		}
+	}
+	if !fastVerified {
+		generation, path, existing, err = s.readCurrent(id)
+		if err != nil {
+			return SaveReport{}, err
+		}
 	}
 
 	var unlock func()
@@ -666,7 +740,13 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 			return SaveReport{}, &ConflictError{ID: id,
 				Detail: fmt.Sprintf("another run already published generation %d", generation+1)}
 		}
-		if st == nil || st.generation != generation || st.checkpointDigest != digest(existing) {
+		if fastVerified {
+			// Verified before the lock was taken; check again now that it is held.
+			if statInfo, err := os.Stat(path); err != nil || !sameCachedFile(st.checkpointInfo, statInfo) {
+				return SaveReport{}, &ConflictError{ID: id,
+					Detail: fmt.Sprintf("%s no longer holds the contents this run loaded", path)}
+			}
+		} else if st == nil || st.generation != generation || st.checkpointDigest != digest(existing) {
 			return SaveReport{}, &ConflictError{ID: id,
 				Detail: fmt.Sprintf("%s no longer holds the contents this run loaded", path)}
 		}
@@ -740,16 +820,19 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 			keptEncoded = append([]json.RawMessage{carried}, perEvent[from:]...)
 		}
 	}
-	// The events were each encoded to be measured; joined, those encodings
-	// are byte-for-byte what marshalling the kept slice produces.
-	encoded := joinArray(keptEncoded)
 	cumulative := saturatingAdd(droppedBefore, droppedTurns)
 	// What this save dropped, for the report: against the previous file when there
 	// is one, and against the log's own events when there is not.
 	reported := reportedDrops(generation > 0, cumulative, trimmedBefore, droppedTurns)
 	now := time.Now().UTC()
 	turns := countTurns(kept)
-	body, err := json.Marshal(header{
+
+	// The events were each encoded to be measured; streamed after the header
+	// prefix, those encodings are byte-for-byte what marshalling the kept slice
+	// produces, and the checksum is computed over them in one streaming pass.
+	eventsChecksum := eventsDigest(keptEncoded)
+	eventsBytes := arrayLen(keptEncoded)
+	prefixDoc, err := json.Marshal(header{
 		Version:      FormatVersion,
 		ID:           id,
 		CreatedAt:    createdAt,
@@ -757,31 +840,59 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		Turns:        turns,
 		TrimmedTurns: cumulative,
 		Oversize:     oversize,
-		Checksum:     digest(encoded),
-		Events:       encoded,
+		Checksum:     eventsChecksum,
+		Events:       json.RawMessage("[]"),
 	})
 	if err != nil {
 		return SaveReport{}, fmt.Errorf("session: encoding session %s: %w", id, err)
 	}
-	body = append(body, '\n')
+	if !bytes.HasSuffix(prefixDoc, []byte("[]}")) {
+		return SaveReport{}, fmt.Errorf("session: encoding session %s: unexpected header layout", id)
+	}
+	prefix := prefixDoc[:len(prefixDoc)-3]
+	totalSize := len(prefix) + eventsBytes + len("}\n")
 	// Save and Load share one bound. An oversize final turn is kept past the
 	// byte budget, but not past what Load will read: a session that could be
 	// written and never resumed is "resume means start over" by another door.
-	if len(body) > maxLoadBytes {
-		return SaveReport{}, &TooLargeError{ID: id, Size: len(body), Limit: maxLoadBytes}
+	if totalSize > maxLoadBytes {
+		return SaveReport{}, &TooLargeError{ID: id, Size: totalSize, Limit: maxLoadBytes}
 	}
 
-	target := filepath.Join(s.dir, name(id, generation+1))
-	if err := writeNew(s.dir, target, body, s.writeStep); err != nil {
+	nextGen := generation + 1
+	target := filepath.Join(s.dir, name(id, nextGen))
+	fileDigest, targetInfo, err := writeNewStream(s.dir, target, id, s.writeStep, func(w io.Writer) error {
+		if _, err := w.Write(prefix); err != nil {
+			return err
+		}
+		if _, err := w.Write([]byte{'['}); err != nil {
+			return err
+		}
+		comma := []byte{','}
+		for i, e := range keptEncoded {
+			if i > 0 {
+				if _, err := w.Write(comma); err != nil {
+					return err
+				}
+			}
+			if _, err := w.Write(e); err != nil {
+				return err
+			}
+		}
+		_, err := w.Write([]byte("]}\n"))
+		return err
+	})
+	if err != nil {
 		return SaveReport{}, err
 	}
-	targetInfo, _ := os.Stat(target)
+	if targetInfo == nil {
+		targetInfo, _ = os.Stat(target)
+	}
 	s.setState(id, &sessionState{
-		generation:       generation + 1,
+		generation:       nextGen,
 		version:          FormatVersion,
 		checkpointPath:   target,
-		checkpointDigest: digest(body),
-		checkpointSize:   int64(len(body)),
+		checkpointDigest: fileDigest,
+		checkpointSize:   int64(totalSize),
 		checkpointInfo:   targetInfo,
 		createdAt:        createdAt,
 		updatedAt:        now,
@@ -790,14 +901,16 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		lastSeq:          kept[len(kept)-1].Seq,
 		eventCount:       len(kept),
 		turnCount:        turns,
-		eventsBytes:      len(encoded),
+		eventsBytes:      eventsBytes,
 		walOffset:        0,
 		walFrames:        0,
 		walTorn:          false,
 		log:              log,
 	})
 
-	// Release the lock on the superseded checkpoint before prune unlinks it
+	needSweep := s.sweepDue(generation == 0)
+
+	// Release the lock on the superseded checkpoint before it is unlinked
 	// (Windows refuses to remove an open file).
 	if unlock != nil {
 		unlock()
@@ -806,14 +919,21 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 
 	// Pruning is best-effort on purpose: the session is already durable, and
 	// failing the run because an old generation could not be unlinked would
-	// turn a housekeeping problem into a lost turn. What it must not do is
-	// skip silently forever — the next save tries again, over the same
-	// directory, and the bound is on what accumulates rather than on any one
-	// removal succeeding.
-	s.prune(id, generation+1, maxSessions)
+	// turn a housekeeping problem into a lost turn. Steady-state saves unlink
+	// the known previous checkpoint and its journal directly; full directory
+	// retention pruning and stale temp-file sweeping run when creating a new
+	// session or when the periodic sweep threshold triggers, so nothing is
+	// skipped silently forever.
+	if generation > 0 {
+		removeBestEffort(path)
+		removeBestEffort(filepath.Join(s.dir, walName(id, generation)))
+	}
+	if needSweep {
+		s.pruneDirectory(id, nextGen, maxSessions, s.afterList)
+	}
 
 	return SaveReport{
-		ID: id, Path: target, Generation: generation + 1,
+		ID: id, Path: target, Generation: nextGen,
 		Events: len(kept), TrimmedTurns: reported, Oversize: oversize,
 	}, nil
 }
@@ -937,6 +1057,36 @@ func saturatingAdd(a, b int) int {
 	return a + b
 }
 
+var saveBufPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(io.Discard, 64<<10)
+	},
+}
+
+type boundedWriter struct {
+	w       io.Writer
+	written int
+	limit   int
+	id      string
+}
+
+func (b *boundedWriter) Write(p []byte) (int, error) {
+	if b.written+len(p) > b.limit {
+		return 0, &TooLargeError{ID: b.id, Size: b.written + len(p), Limit: b.limit}
+	}
+	n, err := b.w.Write(p)
+	b.written += n
+	return n, err
+}
+
+func sameCachedFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil &&
+		b.Mode().IsRegular() &&
+		os.SameFile(a, b) &&
+		a.Size() == b.Size() &&
+		a.ModTime().Equal(b.ModTime())
+}
+
 // writeNew materialises body at target, which must not already exist.
 //
 // The temporary file is synced before it is linked, so the bytes are on the
@@ -944,6 +1094,18 @@ func saturatingAdd(a, b int) int {
 // rename because rename replaces: if another run already published this
 // generation, this one must fail rather than quietly win.
 func writeNew(dir, target string, body []byte, step func(string)) error {
+	id, _, _ := parseName(filepath.Base(target))
+	_, _, err := writeNewStream(dir, target, id, step, func(w io.Writer) error {
+		_, err := w.Write(body)
+		return err
+	})
+	return err
+}
+
+// writeNewStream streams a document into a temporary file while hashing it,
+// syncs the file, atomically links it to target, and syncs the directory.
+// It returns the whole-file sha256 digest and the synced file's os.FileInfo.
+func writeNewStream(dir, target, id string, step func(string), write func(io.Writer) error) (string, os.FileInfo, error) {
 	at := func(name string) {
 		if step != nil {
 			step(name)
@@ -951,7 +1113,7 @@ func writeNew(dir, target string, body []byte, step func(string)) error {
 	}
 	tmp, err := os.CreateTemp(dir, ".session-*.tmp")
 	if err != nil {
-		return fmt.Errorf("session: creating a temporary file in %s: %w", dir, err)
+		return "", nil, fmt.Errorf("session: creating a temporary file in %s: %w", dir, err)
 	}
 	tmpName := tmp.Name()
 	// A panic or an early return must close the file before it is removed:
@@ -966,27 +1128,53 @@ func writeNew(dir, target string, body []byte, step func(string)) error {
 	}()
 	at("created")
 
-	if _, err := tmp.Write(body); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("session: writing %s: %w", tmpName, err)
+	bw, ok := saveBufPool.Get().(*bufio.Writer)
+	if !ok || bw == nil {
+		bw = bufio.NewWriterSize(tmp, 64<<10)
+	} else {
+		bw.Reset(tmp)
+	}
+	defer func() {
+		bw.Reset(io.Discard)
+		saveBufPool.Put(bw)
+	}()
+
+	fileHash := sha256.New()
+	cw := &boundedWriter{
+		w:     io.MultiWriter(bw, fileHash),
+		limit: maxLoadBytes,
+		id:    id,
+	}
+	if err := write(cw); err != nil {
+		var tooLarge *TooLargeError
+		if errors.As(err, &tooLarge) {
+			return "", nil, err
+		}
+		return "", nil, fmt.Errorf("session: writing %s: %w", tmpName, err)
+	}
+	if err := bw.Flush(); err != nil {
+		return "", nil, fmt.Errorf("session: writing %s: %w", tmpName, err)
 	}
 	at("written")
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("session: syncing %s: %w", tmpName, err)
+		return "", nil, fmt.Errorf("session: syncing %s: %w", tmpName, err)
 	}
 	at("synced")
+	info, err := tmp.Stat()
+	if err != nil {
+		return "", nil, fmt.Errorf("session: stating %s: %w", tmpName, err)
+	}
 	closed = true
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("session: closing %s: %w", tmpName, err)
+		return "", nil, fmt.Errorf("session: closing %s: %w", tmpName, err)
 	}
 	if err := os.Link(tmpName, target); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			id, generation, _ := parseName(filepath.Base(target))
-			return &ConflictError{ID: id,
+			parsedID, generation, _ := parseName(filepath.Base(target))
+			return "", nil, &ConflictError{ID: parsedID,
 				Detail: fmt.Sprintf("another run already published generation %d", generation)}
 		}
-		return fmt.Errorf("session: publishing %s: %w", target, err)
+		return "", nil, fmt.Errorf("session: publishing %s: %w", target, err)
 	}
 	at("linked")
 	// Syncing the file put the bytes on the disk; syncing the directory is what
@@ -995,10 +1183,11 @@ func writeNew(dir, target string, body []byte, step func(string)) error {
 	// missing, and a log whose last turns can vanish is not the record the
 	// projection is allowed to assume it is.
 	if err := syncdir.Dir(dir); err != nil {
-		return fmt.Errorf("session: syncing %s after publishing %s: %w", dir, target, err)
+		return "", nil, fmt.Errorf("session: syncing %s after publishing %s: %w", dir, target, err)
 	}
 	at("published")
-	return nil
+	var sum [sha256.Size]byte
+	return "sha256:" + hex.EncodeToString(fileHash.Sum(sum[:0])), info, nil
 }
 
 // readAttempts bounds how often readCurrent re-lists after the generation it
@@ -1079,14 +1268,30 @@ func (s *Store) current(id string) (int, string, error) {
 	return best, path, nil
 }
 
-// prune removes superseded generations (both checkpoint and journal files),
-// sessions past the retention bound, and temporary files a dead run left behind.
-func (s *Store) prune(id string, keepGeneration, maxSessions int) {
+// pruneDirectory removes leftover superseded generations of id (both
+// checkpoint and journal files), stale temporary files, and sessions past the
+// retention bound in a single os.ReadDir pass without calling List().
+func (s *Store) pruneDirectory(id string, keepGeneration, maxSessions int, afterList func()) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return
 	}
+
+	type genEntry struct {
+		generation int
+		name       string
+	}
+	type bestEntry struct {
+		generation int
+		name       string
+		entry      os.DirEntry
+	}
+
 	cutoff := time.Now().Add(-tempMaxAge)
+	newest := map[string]bestEntry{}
+	allGens := map[string][]genEntry{}
+	allWALs := map[string][]genEntry{}
+
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -1094,75 +1299,101 @@ func (s *Store) prune(id string, keepGeneration, maxSessions int) {
 		nm := entry.Name()
 		if strings.HasSuffix(nm, ".tmp") {
 			if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) {
-				_ = os.Remove(filepath.Join(s.dir, nm))
+				removeBestEffort(filepath.Join(s.dir, nm))
 			}
 			continue
 		}
-		if gotID, generation, ok := parseName(nm); ok && gotID == id && generation < keepGeneration {
-			_ = os.Remove(filepath.Join(s.dir, nm))
+		if gotID, generation, ok := parseWALName(nm); ok {
+			if gotID == id && generation < keepGeneration {
+				removeBestEffort(filepath.Join(s.dir, nm))
+				continue
+			}
+			allWALs[gotID] = append(allWALs[gotID], genEntry{generation: generation, name: nm})
 			continue
 		}
-		if gotID, generation, ok := parseWALName(nm); ok && gotID == id && generation < keepGeneration {
-			_ = os.Remove(filepath.Join(s.dir, nm))
+		gotID, generation, ok := parseName(nm)
+		if !ok {
+			continue
+		}
+		if gotID == id && generation < keepGeneration {
+			removeBestEffort(filepath.Join(s.dir, nm))
+			continue
+		}
+		allGens[gotID] = append(allGens[gotID], genEntry{generation: generation, name: nm})
+		if cur, exists := newest[gotID]; !exists || generation > cur.generation {
+			newest[gotID] = bestEntry{generation: generation, name: nm, entry: entry}
 		}
 	}
 
-	sessions, err := s.List()
-	if s.afterList != nil {
-		s.afterList()
+	if afterList != nil {
+		afterList()
 	}
-	if err != nil || len(sessions) <= maxSessions {
+	if len(newest) <= maxSessions {
 		return
 	}
-	for _, stale := range sessions[maxSessions:] {
-		if s.removeSession(stale.ID, stale.Generation, stale.UpdatedAt) {
-			s.deleteState(stale.ID)
+
+	sessions := make([]Summary, 0, len(newest))
+	for sid, b := range newest {
+		path := filepath.Join(s.dir, b.name)
+		updatedAt := writtenAt(path, b.entry)
+		// A session's journal is part of its recency: a WAL-only turn makes the
+		// session newer than its checkpoint's own timestamp says.
+		for _, w := range allWALs[sid] {
+			if w.generation != b.generation {
+				continue
+			}
+			if walTs, ok := walWrittenAt(filepath.Join(s.dir, w.name)); ok && walTs.After(updatedAt) {
+				updatedAt = walTs
+			}
 		}
+		sessions = append(sessions, Summary{
+			ID:         sid,
+			Generation: b.generation,
+			Path:       path,
+			UpdatedAt:  updatedAt,
+		})
+	}
+	sort.Slice(sessions, func(i, j int) bool {
+		if !sessions[i].UpdatedAt.Equal(sessions[j].UpdatedAt) {
+			return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt)
+		}
+		return sessions[i].ID < sessions[j].ID
+	})
+
+	for _, stale := range sessions[maxSessions:] {
+		// Not every generation on disk now: another run may have resumed this
+		// session and published a newer generation, or appended a turn to its
+		// journal, after the listing declared it stale, and that save was
+		// reported to its operator as durable. Left alone, it also makes the
+		// session current again rather than lost.
+		if _, err := os.Stat(filepath.Join(s.dir, name(stale.ID, stale.Generation+1))); err == nil {
+			continue
+		}
+		if walTs, ok := walWrittenAt(filepath.Join(s.dir, walName(stale.ID, stale.Generation))); ok && walTs.After(stale.UpdatedAt) {
+			continue
+		}
+		// Unlink only generations seen in the single listing up to and including
+		// stale.Generation.
+		for _, g := range allGens[stale.ID] {
+			if g.generation <= stale.Generation {
+				removeBestEffort(filepath.Join(s.dir, g.name))
+			}
+		}
+		for _, w := range allWALs[stale.ID] {
+			if w.generation <= stale.Generation {
+				removeBestEffort(filepath.Join(s.dir, w.name))
+			}
+		}
+		s.mu.Lock()
+		if st, ok := s.states[stale.ID]; !ok || st.generation <= stale.Generation {
+			delete(s.states, stale.ID)
+		}
+		s.mu.Unlock()
 	}
 }
 
-// removeSession unlinks the generations (checkpoint and journal) of a session
-// up to and including through, the newest the retention listing saw, unless
-// another run published a newer generation or appended to the journal after
-// the listing declared it stale.
-//
-// Not every generation on disk now: another run may have resumed this session
-// and published a newer one (or appended a turn to its journal) after the
-// listing declared it stale, and that save was reported to its operator as
-// durable. Left alone, it also makes the session current again rather than lost.
-func (s *Store) removeSession(id string, through int, seenUpdatedAt time.Time) bool {
-	entries, err := os.ReadDir(s.dir)
-	if err != nil {
-		return false
-	}
-	// Check whether another run updated this session after List() ran, either
-	// by publishing a newer generation or by appending to generation through's
-	// journal.
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		if gotID, generation, ok := parseName(entry.Name()); ok && gotID == id && generation > through {
-			return false
-		}
-	}
-	if walTs, ok := walWrittenAt(filepath.Join(s.dir, walName(id, through))); ok && walTs.After(seenUpdatedAt) {
-		return false
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		nm := entry.Name()
-		if gotID, generation, ok := parseName(nm); ok && gotID == id && generation <= through {
-			_ = os.Remove(filepath.Join(s.dir, nm))
-			continue
-		}
-		if gotID, generation, ok := parseWALName(nm); ok && gotID == id && generation <= through {
-			_ = os.Remove(filepath.Join(s.dir, nm))
-		}
-	}
-	return true
+func removeBestEffort(path string) {
+	_ = os.Remove(path)
 }
 
 func name(id string, generation int) string {
@@ -1234,6 +1465,26 @@ func writtenAt(path string, entry os.DirEntry) time.Time {
 func digest(b []byte) string {
 	sum := sha256.Sum256(b)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// eventsDigest computes the SHA-256 checksum of joinArray(elements) in a single
+// streaming pass without allocating the joined JSON array.
+func eventsDigest(elements []json.RawMessage) string {
+	h := sha256.New()
+	var b [1]byte
+	b[0] = '['
+	_, _ = h.Write(b[:])
+	comma := [1]byte{','}
+	for i, e := range elements {
+		if i > 0 {
+			_, _ = h.Write(comma[:])
+		}
+		_, _ = h.Write(e)
+	}
+	b[0] = ']'
+	_, _ = h.Write(b[:])
+	var sum [sha256.Size]byte
+	return "sha256:" + hex.EncodeToString(h.Sum(sum[:0]))
 }
 
 func countTurns(events []Event) int {

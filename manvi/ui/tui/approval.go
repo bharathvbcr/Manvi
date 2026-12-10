@@ -20,10 +20,22 @@ func padLabel(label string) string {
 	return label
 }
 
-// subjectRowBudget is how many rows of a decision's subject the card shows at
-// once. A subject longer than that scrolls, and the allow option stays unarmed
-// until the end has been on screen.
+// subjectRowBudget is how many rows of a decision's subject the card shows
+// before requiring the operator to scroll to the end before allowing.
 const subjectRowBudget = 8
+
+// maxCardBodyRows is the default maximum number of scrollable body rows
+// ApprovalCard.Height requests before scrolling, keeping the transcript
+// visible above the card. Expanded diffs may request up to maxExpandedBodyRows
+// when terminal height allows (still clamped by AgentView.Draw).
+const (
+	maxCardBodyRows     = 10
+	maxExpandedBodyRows = 16
+)
+
+// approvalClippedNotice is shown when an operator tries to confirm or pick an
+// option while the card's active controls were not painted on the last frame.
+const approvalClippedNotice = "approval controls are clipped — widen or lengthen the terminal, or press esc to deny"
 
 // decisionLines lays a decision's subject out as styled rows: the label on the
 // first row and the rest indented under it. It is the one painter of a subject
@@ -106,30 +118,31 @@ type ApprovalCard struct {
 	// never lets a key through.
 	wheelLive bool
 
-	// cardRect is the whole card as last drawn, and optionRows and reasonRect
-	// are its controls, recorded against screen coordinates so a click is
-	// tested against what the operator is looking at rather than a layout
-	// recomputed here.
-	cardRect   render.Rect
-	optionRows []render.Rect
-	reasonRect render.Rect
+	// cardRect is the whole card as last drawn, bodyRect is the scrollable body
+	// viewport, and optionRows and reasonRect are its active controls, recorded
+	// against screen coordinates so clicks and wheel events are tested against
+	// what the operator is looking at rather than a recomputed layout.
+	cardRect        render.Rect
+	bodyRect        render.Rect
+	optionRows      []render.Rect
+	reasonRect      render.Rect
+	controlsClipped bool
 
 	// done is closed when the caller blocked on this card stops waiting, so the
 	// card is withdrawn rather than left to take an answer nobody will read.
 	done <-chan struct{}
 
-	// The subject's scroll state. subjectTop is the first row shown when the
-	// subject is longer than the row budget. subjectOverflow, subjectHidden,
-	// subjectAtEnd and subjectLastLine describe the layout last built, and
+	// Unified vertical body scroll state. bodyTop is the first visible row of
+	// the card body; bodyViewH and bodyTotal record the last drawn viewport and
+	// total body length for paging and wheel scrolling. subjectOverflow,
+	// subjectHidden, and subjectEndPainted gate allowing a long subject:
 	// subjectEndPainted is true only if the frame most recently painted showed
-	// the subject's last row. It is rebuilt with every layout, so a resize or a
-	// scroll that moves the end off screen disarms the allow at once; it is not a
-	// latch.
-	subjectTop        int
+	// the subject's last row inside the visible body viewport.
+	bodyTop           int
+	bodyViewH         int
+	bodyTotal         int
 	subjectOverflow   bool
 	subjectHidden     bool
-	subjectAtEnd      bool
-	subjectLastLine   int
 	subjectEndPainted bool
 
 	// guarded marks a card promoted after another was retired. The operator's
@@ -161,12 +174,32 @@ func (c *ApprovalCard) SubjectUnread() bool {
 	return c.subjectOverflow && !c.subjectEndPainted
 }
 
-// ScrollSubject moves the visible window of a long subject by delta rows.
-func (c *ApprovalCard) ScrollSubject(delta int) {
-	c.subjectTop += delta
-	if c.subjectTop < 0 {
-		c.subjectTop = 0
+// ScrollBody moves the card's scrollable body viewport by delta rows.
+func (c *ApprovalCard) ScrollBody(delta int) {
+	c.bodyTop += delta
+	if c.bodyTotal > 0 {
+		if maxTop := max(0, c.bodyTotal-c.bodyViewH); c.bodyTop > maxTop {
+			c.bodyTop = maxTop
+		}
 	}
+	if c.bodyTop < 0 {
+		c.bodyTop = 0
+	}
+}
+
+// BodyPageSize returns the page step for PgUp/PgDn scrolling of the card body.
+func (c *ApprovalCard) BodyPageSize() int {
+	if c.bodyViewH > 0 {
+		return c.bodyViewH
+	}
+	return subjectRowBudget
+}
+
+// ControlsClipped reports whether the card's active controls were unable to
+// paint on the last frame (for example, in a terminal too short to fit the
+// pinned footer).
+func (c *ApprovalCard) ControlsClipped() bool {
+	return c.controlsClipped
 }
 
 // writeInOption is the last row of a question.
@@ -311,11 +344,11 @@ func (c *ApprovalCard) options() []string {
 		return append(out, writeInOption)
 	}
 	if !c.Request.Grantable {
-		return []string{"acknowledge — this rule is never grantable [esc/enter]"}
+		return []string{"acknowledge - this rule is never grantable [esc/enter]"}
 	}
 	return []string{
-		"deny — the operation is refused [esc]",
-		"allow once — record a scoped, reasoned grant [enter]",
+		"deny - the operation is refused [esc]",
+		"allow once - record a scoped, reasoned grant [enter]",
 	}
 }
 
@@ -392,6 +425,11 @@ func (c *ApprovalCard) Next(delta int) {
 func (c *ApprovalCard) Accept() (ui.Decision, bool) {
 	if c.withdrawn() {
 		return ui.Decision{Allow: false, Reason: withdrawnText}, true
+	}
+	if c.controlsClipped {
+		// Active controls were not painted on the last frame; never accept a
+		// blind confirmation or option choice.
+		return ui.Decision{}, false
 	}
 	if !c.Request.Grantable {
 		return ui.Decision{
@@ -508,30 +546,40 @@ func (c *ApprovalCard) accent(th Theme) render.Color {
 	return th.Danger
 }
 
-// content builds the card's body, and reports which row the reason editor
-// occupies.
+// approvalLayout holds the split scrollable body and pinned action footer for
+// an ApprovalCard at a given inner width.
+type approvalLayout struct {
+	body            []render.Line
+	footer          []render.Line
+	reasonRow       int // index within footer of the stageReason editor, or -1
+	subjectLast     int // index within body of the final subject row, or -1
+	subjectRowCount int
+}
+
+// layout builds the card's scrollable body and pinned action footer sections.
 //
-// Height and Draw both read this rather than each walking the layout on their
-// own. They did once, and they disagreed by a single row — which is not a
-// cosmetic bug here: the row that fell off the bottom was the allow option, so
-// the card presented a decision with one of its two answers invisible.
-func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reasonRow, optStart int) {
+// Body contains rule metadata, subject rows, task metadata, reason text, and
+// the diff preview. Footer contains decision options, multi-select
+// instructions, the stageReason editor, and non-grantable notices.
+func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 	g := th.Glyphs()
 	accent := c.accent(th)
 	muted := render.Style{Fg: th.FgMuted, Bg: th.BgOverlay}
 	strong := render.Style{Fg: th.Fg, Bg: th.BgOverlay, Attrs: render.Bold}
-	body := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
+	bodyStyle := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
 
-	reasonRow = -1
-	add := func(l render.Line) { lines = append(lines, l) }
-	blank := func() { lines = append(lines, nil) }
+	res := approvalLayout{reasonRow: -1, subjectLast: -1}
+	addBody := func(l render.Line) { res.body = append(res.body, l) }
+	blankBody := func() { res.body = append(res.body, nil) }
+	addFooter := func(l render.Line) { res.footer = append(res.footer, l) }
+	blankFooter := func() { res.footer = append(res.footer, nil) }
 
 	// A question carries no rule and no blocked subject — it is the model
 	// asking, not the gate refusing — so the header those rows describe is not
 	// drawn over it. Labelling an answer with a rule and a severity would file
 	// it, in the operator's eye, as a grant they issued.
 	if !c.isQuestion() {
-		add(render.Styled(padLabel("rule"), muted).Append(c.Request.Rule, strong).
+		addBody(render.Styled(padLabel("rule"), muted).Append(c.Request.Rule, strong).
 			Append("   severity ", muted).
 			Append(c.Request.Severity, render.Style{Fg: accent, Bg: th.BgOverlay, Attrs: render.Bold}))
 		// The label follows the subject: a blocked shell command shown under the
@@ -542,42 +590,31 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 		hidden := ui.SubjectTruncated(subjectRows)
 		rows := subjectLines(subjectRows, muted, strong)
 		c.subjectHidden = hidden
-		c.subjectEndPainted = false
-		c.subjectOverflow = len(rows) > subjectRowBudget
-		c.subjectAtEnd = true
-		if c.subjectOverflow {
-			top := min(c.subjectTop, len(rows)-subjectRowBudget)
-			c.subjectTop = top
-			c.subjectAtEnd = top+subjectRowBudget >= len(rows)
-			shown := rows[top : top+subjectRowBudget]
-			rows = append(append([]render.Line{}, shown...),
-				render.Styled(padLabel("")+"rows "+itoa(top+1)+"-"+itoa(top+subjectRowBudget)+" of "+itoa(len(rows))+
-					" — pgup/pgdn to scroll; allow needs the last row shown", muted))
-			c.subjectLastLine = len(lines) + subjectRowBudget - 1
-		} else {
-			c.subjectLastLine = len(lines) + len(rows) - 1
-		}
+		res.subjectRowCount = len(rows)
 		for _, l := range rows {
-			add(l)
+			addBody(l)
+		}
+		if len(rows) > 0 {
+			res.subjectLast = len(res.body) - 1
 		}
 		if hidden {
-			add(render.Styled("too long to show or approve here — deny it and ask for a smaller step",
+			addBody(render.Styled("too long to show or approve here — deny it and ask for a smaller step",
 				render.Style{Fg: th.Danger, Bg: th.BgOverlay, Attrs: render.Bold}))
 		}
 	}
 	if c.Request.TaskID != "" {
-		add(render.Styled(padLabel("task"), muted).Append(c.Request.TaskID, strong))
+		addBody(render.Styled(padLabel("task"), muted).Append(c.Request.TaskID, strong))
 	}
-	if len(lines) > 0 {
-		blank()
+	if len(res.body) > 0 {
+		blankBody()
 	}
-	for _, l := range render.WrapText(c.Request.Reason, width, body) {
-		add(l)
+	for _, l := range render.WrapText(c.Request.Reason, width, bodyStyle) {
+		addBody(l)
 	}
-	blank()
 
 	// Syntax-colored diff preview for file writes and edits.
 	if c.Request.Diff != "" {
+		blankBody()
 		diffLines := strings.Split(c.Request.Diff, "\n")
 		maxDiff := 8
 		toggleHint := ""
@@ -589,11 +626,11 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 				toggleHint = "  [v expand]"
 			}
 		}
-		add(render.Styled("┌─ diff preview ", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}).
+		addBody(render.Styled(g.BoxTopLeft+g.HBar+" diff preview ", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}).
 			Append(toggleHint, muted))
 		for idx, dl := range diffLines {
 			if idx >= maxDiff {
-				add(render.Styled(fmt.Sprintf("│ … %d more diff lines (press v to toggle)", len(diffLines)-maxDiff), muted))
+				addBody(render.Styled(fmt.Sprintf("%s %s %d more diff lines (press v to toggle)", g.VBar, g.Ellipsis, len(diffLines)-maxDiff), muted))
 				break
 			}
 			st := muted
@@ -605,15 +642,13 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 			case strings.HasPrefix(dl, "@@"):
 				st = render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}
 			}
-			add(render.Styled("│ ", muted).Append(render.TruncateWidth(dl, width-3, "…"), st))
+			addBody(render.Styled(g.VBar+" ", muted).Append(render.TruncateWidth(dl, width-3, g.Ellipsis), st))
 		}
-		add(render.Styled("└─", muted))
-		blank()
+		addBody(render.Styled(g.BoxBottomLeft+g.HBar, muted))
 	}
 
-	// Where the clickable choices begin. Draw records these rows so a pointer
-	// click is mapped against the layout the operator can see.
-	optStart = len(lines)
+	// Pinned action footer: clickable choices, multi-select hint, reason
+	// editor, and non-grantable notice.
 	for i, opt := range c.options() {
 		st := muted
 		marker := "  "
@@ -634,26 +669,44 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 		if i == c.option && c.stage == stageChoose {
 			row = row.Pad(width, st)
 		}
-		add(row)
+		addFooter(row)
 	}
 
 	if c.Request.MultiSelect && c.stage == stageChoose {
-		add(render.Styled("space ticks an option; enter sends the ticked ones", muted))
+		addFooter(render.Styled("space ticks an option; enter sends the ticked ones", muted))
 	}
 
 	if c.stage == stageReason {
-		blank()
+		blankFooter()
 		if c.isQuestion() {
-			add(render.Styled("your answer (goes back to the model as you type it)", muted))
+			addFooter(render.Styled("your answer (goes back to the model as you type it)", muted))
 		} else {
-			add(render.Styled("reason (required — a grant nobody can review later is not issued)", muted))
+			addFooter(render.Styled("reason (required "+g.Dash+" a grant nobody can review later is not issued)", muted))
 		}
-		reasonRow = len(lines)
-		blank()
+		res.reasonRow = len(res.footer)
+		blankFooter()
 	}
 	if !c.Request.Grantable && !c.isQuestion() {
-		add(render.Styled("no grant clears this rule; the operation will be refused either way",
+		addFooter(render.Styled("no grant clears this rule; the operation will be refused either way",
 			render.Style{Fg: th.Danger, Bg: th.BgOverlay}))
+	}
+	return res
+}
+
+// content builds the card's combined body and footer lines and reports which
+// rows the reason editor and decision options occupy.
+func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reasonRow, optStart int) {
+	lay := c.layout(th, width)
+	lines = make([]render.Line, 0, len(lay.body)+1+len(lay.footer))
+	lines = append(lines, lay.body...)
+	if len(lay.body) > 0 {
+		lines = append(lines, nil)
+	}
+	optStart = len(lines)
+	lines = append(lines, lay.footer...)
+	reasonRow = -1
+	if lay.reasonRow >= 0 {
+		reasonRow = optStart + lay.reasonRow
 	}
 	return lines, reasonRow, optStart
 }
@@ -664,9 +717,22 @@ func (c *ApprovalCard) Height(th Theme, width int) int {
 	if inner < 12 {
 		inner = 12
 	}
-	lines, _, _ := c.content(th, inner)
+	lay := c.layout(th, inner)
+	bodyH := len(lay.body)
+	capRows := maxCardBodyRows
+	if c.diffExpanded {
+		capRows = maxExpandedBodyRows
+	}
+	if bodyH > capRows {
+		bodyH = capRows
+	}
+	sep := 0
+	if bodyH > 0 {
+		// One blank separator row (or scroll indicator row when overflowing).
+		sep = 1
+	}
 	// Two rows of frame and one of padding at each end.
-	return len(lines) + 4
+	return bodyH + sep + len(lay.footer) + 4
 }
 
 // Draw paints the card and returns the caret position, if the reason editor is
@@ -716,36 +782,102 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	}
 	inner := box.Draw(b, r)
 	c.cardRect = r
+	c.bodyRect = render.Rect{}
 	c.optionRows = c.optionRows[:0]
 	c.reasonRect = render.Rect{}
+	c.subjectEndPainted = false
 	if inner.Empty() {
+		c.controlsClipped = true
 		c.leave()
 		return render.Rect{}
 	}
 	inner = inner.Pad(1, 2, 1, 2)
 	if inner.Empty() {
+		c.controlsClipped = true
 		c.leave()
 		return render.Rect{}
 	}
-	c.markPainted()
 
-	lines, reasonRow, optStart := c.content(th, inner.W)
+	lay := c.layout(th, inner.W)
+	footerH := len(lay.footer)
+	if inner.H < footerH {
+		// Cannot fit the pinned footer: disarm, clear hit targets, and show a
+		// clear resize warning instead of clipping decision controls.
+		c.controlsClipped = true
+		c.bodyViewH = 0
+		c.bodyTotal = len(lay.body)
+		c.leave()
+		render.Styled("… card truncated; resize terminal to answer or press esc to deny",
+			render.Style{Fg: th.Danger, Bg: th.BgOverlay, Attrs: render.Bold}).
+			DrawIn(b, render.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: 1})
+		return render.Rect{}
+	}
+
+	// Reserve exact footer rows at the bottom of inner before allocating
+	// remaining rows to the scrollable body.
+	availBody := inner.H - footerH
+	totalBody := len(lay.body)
+	overflow := totalBody > availBody
+	bodyViewH := availBody
+	showIndicator := false
+	if overflow {
+		if availBody >= 2 {
+			bodyViewH = availBody - 1
+			showIndicator = true
+		}
+	} else {
+		bodyViewH = totalBody
+		c.bodyTop = 0
+	}
+	if maxTop := max(0, totalBody-bodyViewH); c.bodyTop > maxTop {
+		c.bodyTop = maxTop
+	}
+	if c.bodyTop < 0 {
+		c.bodyTop = 0
+	}
+	c.bodyViewH = bodyViewH
+	c.bodyTotal = totalBody
+	if availBody > 0 {
+		c.bodyRect = render.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: availBody}
+	}
+
+	for row := 0; row < bodyViewH && c.bodyTop+row < totalBody; row++ {
+		idx := c.bodyTop + row
+		y := inner.Y + row
+		lay.body[idx].Truncate(inner.W).Draw(b, inner.X, y)
+		if !c.isQuestion() && idx == lay.subjectLast {
+			// The last row of the subject actually painted inside the visible
+			// body viewport: nothing an allow would cover is still hidden.
+			c.subjectEndPainted = true
+		}
+	}
+	c.subjectOverflow = !c.isQuestion() && (lay.subjectRowCount > subjectRowBudget || lay.subjectLast >= bodyViewH)
+
+	if showIndicator {
+		end := min(c.bodyTop+bodyViewH, totalBody)
+		sep := " · "
+		if !th.Unicode {
+			sep = " - "
+		}
+		hint := "pgup/pgdn or wheel"
+		if c.SubjectUnread() {
+			hint = "pgdn to end before allowing"
+		}
+		ind := fmt.Sprintf("lines %d-%d of %d%s%s", c.bodyTop+1, end, totalBody, sep, hint)
+		render.Styled(ind, render.Style{Fg: th.FgMuted, Bg: th.BgOverlay}).
+			Truncate(inner.W).Draw(b, inner.X, inner.Y+bodyViewH)
+	}
+
+	// Paint the pinned action footer.
+	footerY := inner.Bottom() - footerH
 	nOpts := len(c.options())
 	var caret render.Rect
-	for i, l := range lines {
-		y := inner.Y + i
-		if y >= inner.Bottom() {
-			// The card was given less room than it asked for. Say so rather
-			// than letting an option fall off the bottom unannounced.
-			render.Styled("… card truncated; widen or lengthen the terminal to answer",
-				render.Style{Fg: th.Danger, Bg: th.BgOverlay, Attrs: render.Bold}).
-				DrawIn(b, render.Rect{X: inner.X, Y: inner.Bottom() - 1, W: inner.W, H: 1})
-			break
-		}
-		if i >= optStart && i < optStart+nOpts {
+	for i, l := range lay.footer {
+		y := footerY + i
+		if i < nOpts {
 			c.optionRows = append(c.optionRows, render.Rect{X: inner.X, Y: y, W: inner.W, H: 1})
 		}
-		if i == reasonRow {
+		if i == lay.reasonRow {
 			field := render.Rect{X: inner.X, Y: y, W: inner.W, H: 1}
 			c.reasonRect = field
 			b.Fill(field, ' ', render.Style{Fg: th.Fg, Bg: th.BgInset})
@@ -753,11 +885,18 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 			continue
 		}
 		l.Truncate(inner.W).Draw(b, inner.X, y)
-		if i == c.subjectLastLine && c.subjectAtEnd && !c.isQuestion() {
-			// The last row of the subject is on screen: nothing an allow would
-			// cover is still hidden.
-			c.subjectEndPainted = true
-		}
+	}
+
+	// Gate markPainted() on full visibility of active controls.
+	if len(c.optionRows) == nOpts && (c.stage != stageReason || !c.reasonRect.Empty()) {
+		c.controlsClipped = false
+		c.markPainted()
+	} else {
+		c.controlsClipped = true
+		c.optionRows = c.optionRows[:0]
+		c.reasonRect = render.Rect{}
+		c.leave()
+		return render.Rect{}
 	}
 	return caret
 }
@@ -892,6 +1031,8 @@ func (a *App) acceptApproval() []Effect {
 	}
 	if !done {
 		switch {
+		case card.ControlsClipped():
+			a.setNotice(approvalClippedNotice, StatusWarn)
 		case was == stageChoose && card.SubjectUnread() && !card.isQuestion() && card.option != 0:
 			a.setNotice("the command is longer than the card — pgdn to the end before allowing it", StatusWarn)
 		case was == stageReason && card.isQuestion() && trimSpace(card.reason.Value()) == "":

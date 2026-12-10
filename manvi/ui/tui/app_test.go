@@ -1,12 +1,14 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/input"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -538,14 +540,36 @@ func TestDashboardOpensAndSelects(t *testing.T) {
 
 func TestClosingASessionAsksTheHostToReleaseIt(t *testing.T) {
 	// A session holds a lease. Dropping it from the UI without releasing leaves
-	// a task no other builder can take until the TTL lapses.
+	// a task no other builder can take until the TTL lapses. Closing from the
+	// dashboard uses x with a double-press confirmation so ctrl+x always opens
+	// help without risking accidental session loss.
 	a, _ := newTestApp()
 	a.AddSession("S2", "session two")
 	key(a, "ctrl+g")
 	a.dashboard.Select(1)
-	effects := key(a, "ctrl+x")
+
+	// ctrl+x on the dashboard opens HelpOverlay and does not close the session.
+	if effects := key(a, "ctrl+x"); len(effects) != 0 {
+		t.Fatalf("ctrl+x on dashboard emitted effects %#v, want none", effects)
+	}
+	if a.overlay == nil || a.overlay.Kind != OverlayHelp {
+		t.Fatalf("ctrl+x on dashboard did not open HelpOverlay: %+v", a.overlay)
+	}
+	key(a, "esc")
+
+	// First x arms confirmation with a notice and emits no effect.
+	if effects := a.Dispatch(ActionRune{Runes: []rune{'x'}}); len(effects) != 0 {
+		t.Fatalf("first x emitted %#v, want confirmation notice only", effects)
+	}
+	notice, kind := a.Notice()
+	if !strings.Contains(notice, "press x again to close") || kind != StatusInfo {
+		t.Fatalf("first x notice = (%q, %v), want info confirmation prompt", notice, kind)
+	}
+
+	// Second x within the window emits EffectCloseSession.
+	effects := a.Dispatch(ActionRune{Runes: []rune{'x'}})
 	if len(effects) != 1 {
-		t.Fatalf("got %#v", effects)
+		t.Fatalf("second x got %#v", effects)
 	}
 	if got := effects[0].(EffectCloseSession); got.SessionID != "S2" {
 		t.Fatalf("closed %q", got.SessionID)
@@ -557,6 +581,108 @@ func TestClosingASessionAsksTheHostToReleaseIt(t *testing.T) {
 	a.Dispatch(actionRemoveSession{ID: "S2"})
 	if len(a.Views()) != 1 {
 		t.Fatal("the session was not removed after release")
+	}
+}
+
+func TestCloseSessionWarnsWhenBusyAndRespectsWindowAndSelection(t *testing.T) {
+	a, _ := newTestApp()
+	a.AddSession("S2", "session two")
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	a.views[1].Status.Busy = true
+
+	key(a, "ctrl+g")
+	a.dashboard.Select(1)
+
+	// First press on a busy session emits a StatusWarn notice.
+	if effects := key(a, "x"); len(effects) != 0 {
+		t.Fatalf("first x on busy session emitted %#v", effects)
+	}
+	notice, kind := a.Notice()
+	if kind != StatusWarn || !strings.Contains(notice, "running") {
+		t.Fatalf("busy close notice = (%q, %v), want StatusWarn mentioning running turn", notice, kind)
+	}
+
+	// Moving selection to S1 does not close S1 on a single press.
+	a.dashboard.Select(0)
+	if effects := key(a, "x"); len(effects) != 0 {
+		t.Fatalf("x after changing selection closed immediately: %#v", effects)
+	}
+
+	// Letting the confirmation window expire requires re-arming.
+	now = now.Add(closeConfirmWindow + time.Second)
+	if effects := key(a, "x"); len(effects) != 0 {
+		t.Fatalf("x after window expiry closed immediately: %#v", effects)
+	}
+	// Second press within the fresh window confirms S1.
+	effects := key(a, "x")
+	if len(effects) != 1 || effects[0].(EffectCloseSession).SessionID != "S1" {
+		t.Fatalf("confirmed close after re-arming got %#v", effects)
+	}
+}
+
+func TestPromptGlobalThemeAndSuspendWithoutLeavingPrompt(t *testing.T) {
+	a, _ := newTestApp()
+	if a.Context() != CtxPrompt {
+		t.Fatalf("initial context = %v, want CtxPrompt", a.Context())
+	}
+
+	// alt+t opens the theme overlay directly from CtxPrompt.
+	key(a, "alt+t")
+	if a.overlay == nil || a.overlay.Kind != OverlayTheme {
+		t.Fatalf("alt+t from CtxPrompt did not open theme overlay: %+v", a.overlay)
+	}
+	key(a, "esc")
+	if a.Context() != CtxPrompt {
+		t.Fatalf("context after closing theme overlay = %v, want CtxPrompt", a.Context())
+	}
+
+	// ctrl+z emits EffectSuspend directly from CtxPrompt.
+	effects := key(a, "ctrl+z")
+	if len(effects) != 1 {
+		t.Fatalf("ctrl+z from CtxPrompt got %#v, want EffectSuspend", effects)
+	}
+	if _, ok := effects[0].(EffectSuspend); !ok {
+		t.Fatalf("ctrl+z from CtxPrompt got %T, want EffectSuspend", effects[0])
+	}
+	if a.Current().Focus != CtxPrompt {
+		t.Fatalf("focus changed to %v after ctrl+z", a.Current().Focus)
+	}
+}
+
+func TestMultilineToggleAndForceSubmitOnRawByteStream(t *testing.T) {
+	a, _ := newTestApp()
+
+	// Feed legacy raw-mode bytes (no Kitty protocol):
+	// ESC 'm' (alt+m) toggles multiline, "line1" + CR (enter) inserts newline,
+	// "line2" + LF (ctrl+j) force-submits while multiline stays enabled.
+	raw := []byte("\x1bmline1\rline2\n")
+	r := input.NewReader(bytes.NewReader(raw))
+	go r.Run()
+	defer r.Close()
+
+	var submitted []Effect
+	for ev := range r.Events() {
+		if _, isErr := ev.(input.Error); isErr {
+			break
+		}
+		for _, act := range actionsFor(ev) {
+			submitted = append(submitted, a.Dispatch(act)...)
+		}
+	}
+
+	if !a.Current().Prompt.Multiline {
+		t.Fatal("alt+m on raw byte stream did not enable Prompt.Multiline")
+	}
+	if len(submitted) != 1 {
+		t.Fatalf("ctrl+j in multiline mode emitted %#v, want single EffectSubmit", submitted)
+	}
+	got, ok := submitted[0].(EffectSubmit)
+	if !ok {
+		t.Fatalf("got %T, want EffectSubmit", submitted[0])
+	}
+	if got.Text != "line1\nline2" {
+		t.Fatalf("submitted text = %q, want %q", got.Text, "line1\nline2")
 	}
 }
 
@@ -910,23 +1036,37 @@ func TestReasonEditorIsDrawnWhenTheAllowStageIsReached(t *testing.T) {
 }
 
 func TestATruncatedCardSaysSoRatherThanHidingAnOption(t *testing.T) {
-	// A terminal too short for the card must not answer by quietly dropping
-	// rows off the bottom.
+	// With a pinned action footer, 90x8 keeps both options visible and scrolls
+	// the body; a height too small for the pinned footer (90x5) reports
+	// truncation and disarms rather than clipping options silently.
 	a, _ := newTestApp()
 	raiseApproval(a, true)
 	card := a.Current().Approval()
 
 	b := render.NewBuffer(90, 8)
 	card.Draw(b, render.Rect{X: 0, Y: 0, W: 90, H: 8}, a.Theme, 0, false)
-	var frame strings.Builder
+	var frame8 strings.Builder
 	for y := 0; y < 8; y++ {
 		for x := 0; x < 90; x++ {
-			frame.WriteRune(b.Cell(x, y).R)
+			frame8.WriteRune(b.Cell(x, y).R)
 		}
-		frame.WriteString("\n")
+		frame8.WriteString("\n")
 	}
-	if !strings.Contains(frame.String(), "truncated") {
-		t.Fatalf("a clipped card did not report itself:\n%s", frame.String())
+	if !strings.Contains(frame8.String(), "1. deny") || !strings.Contains(frame8.String(), "2. allow once") {
+		t.Fatalf("pinned footer options missing at 90x8:\n%s", frame8.String())
+	}
+
+	b5 := render.NewBuffer(90, 5)
+	card.Draw(b5, render.Rect{X: 0, Y: 0, W: 90, H: 5}, a.Theme, 0, false)
+	var frame5 strings.Builder
+	for y := 0; y < 5; y++ {
+		for x := 0; x < 90; x++ {
+			frame5.WriteRune(b5.Cell(x, y).R)
+		}
+		frame5.WriteString("\n")
+	}
+	if !strings.Contains(frame5.String(), "truncated") {
+		t.Fatalf("a card too small for its footer did not report itself:\n%s", frame5.String())
 	}
 }
 
