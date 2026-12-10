@@ -129,6 +129,10 @@ const (
 	// looked exactly like one that carried them, and the evidence trail could
 	// not explain the difference in behaviour.
 	PromptAssembled Type = "system/prompt_assembled"
+	// SerialLookupObserved records passive telemetry when a step makes a single
+	// read-only lookup, tracking consecutive run length without refusing or
+	// altering tool results.
+	SerialLookupObserved Type = "telemetry/serial_lookup"
 )
 
 // Event is one durable record.
@@ -184,6 +188,13 @@ type (
 		// Bounce is which attempt this was within the turn: 0 for the first
 		// check, 1 for the one after an inject, and so on.
 		Bounce int `json:"bounce"`
+	}
+	// SerialLookupData is passive telemetry for a step that made a single
+	// batchable read-only lookup.
+	SerialLookupData struct {
+		Tool         string `json:"tool"`
+		Consecutive  int    `json:"consecutive"`
+		BatchOffered bool   `json:"batch_offered"`
 	}
 	// PromptAssembledData is the account of one system prompt's assembly.
 	PromptAssembledData struct {

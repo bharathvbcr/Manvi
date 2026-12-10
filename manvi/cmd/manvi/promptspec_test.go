@@ -12,8 +12,10 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
@@ -280,5 +282,90 @@ func TestASpecSelectsSkillsAndRegistersRolesNoWiderThanTheSession(t *testing.T) 
 	}
 	if !strings.Contains(text, "- alpha") {
 		t.Fatal("without a spec every skill is listed")
+	}
+}
+
+func TestSpecPostTurnPolicyRespectsBoundsAndCannotWidenWritePermissions(t *testing.T) {
+	skills := fakeSkills{set: harness.SkillSet{Skills: []harness.Skill{
+		{Name: "structured-debate", Description: "Multi-tier read-only review.", Body: "SECRET_SKILL_BODY_DO_NOT_INLINE"},
+	}}}
+	validSpec := harness.Spec{
+		Name:   "reviewed",
+		Skills: []string{"structured-debate"},
+		Roles:  []harness.RoleSpec{{Name: "auditor", Description: "Audits changes."}},
+		PostTurn: &harness.PostTurnPolicy{
+			MaxBounces:  1,
+			ReviewSkill: "structured-debate",
+		},
+	}
+	files := repoFiles{
+		harness.SpecsDir + "/reviewed.json": string(validSpec.Canonical()),
+		harness.SpecsDir + "/wide-post.json": `{"name":"wide-post","roles":[{"name":"auditor","description":"d","write_exceptions":["write_file"]}],"post_turn":{"max_bounces":1,"review_skill":"structured-debate"}}`,
+		harness.SpecsDir + "/high-bounce.json": `{"name":"high-bounce","post_turn":{"max_bounces":5}}`,
+	}
+
+	// Read-only session: spec role and post_turn policy must never widen write permissions.
+	roles := agents.NewRegistry()
+	pipe := tools.NewRegistry(bus.New())
+	if err := pipe.Register(tools.Tool{
+		Schema:   llm.ToolSchema{Name: "read_file"},
+		ReadOnly: true,
+		Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{} },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	in := inputsFor(files, roles, skills)
+	in.pipeline = pipe
+
+	reg := specRegistry(t, map[string]string{
+		harnessSpecKey:           "reviewed",
+		"agents.max_spawn_depth": "0",
+	})
+	st := &turnState{}
+	text, _, faults, id := assembleTurn(t, reg, "anthropic", in, st)
+	if len(faults) != 0 {
+		t.Fatalf("unexpected faults: %v", faults)
+	}
+	// Skill body must stay out of the base system prompt until loaded on demand.
+	if strings.Contains(text, "SECRET_SKILL_BODY_DO_NOT_INLINE") {
+		t.Fatal("skill body was inlined into the base system prompt")
+	}
+	if id.PostTurn == nil || id.PostTurn.MaxBounces != 1 || id.PostTurn.ReviewSkill != "structured-debate" {
+		t.Fatalf("id.PostTurn = %+v, want max_bounces=1 review_skill=structured-debate", id.PostTurn)
+	}
+	def, ok := roles.Get("auditor")
+	if !ok {
+		t.Fatal("spec role was not registered")
+	}
+	if def.EnableWriteTools || def.EnableMCPTools || len(def.WriteExceptions) != 0 {
+		t.Fatalf("spec role widened permissions on a read-only session: %+v", def)
+	}
+
+	// The constructed policy respects agents.ResolveBounds (max_spawn_depth=0).
+	pol := postTurnPolicyFromSpec(id.PostTurn, reg)
+	if pol == nil {
+		t.Fatal("expected non-nil TurnStoppingPolicy from spec")
+	}
+	inject := pol.OnTurnStopping(context.Background(), &agent.TurnStopping{Turn: 1, Mutated: true, Bounce: 0}, devcouncil.PathReport{
+		Verdict:  devcouncil.VerdictFailed,
+		Findings: []string{"a.go: bad"},
+	})
+	if !strings.Contains(inject, "agents.max_spawn_depth=0") || !strings.Contains(inject, `"structured-debate"`) {
+		t.Fatalf("policy inject did not honor bounds and review_skill:\n%s", inject)
+	}
+
+	// Specs that attempt to widen write permissions or exceed max_bounces are rejected.
+	for name, wantFault := range map[string]string{
+		"wide-post":   "write_exceptions",
+		"high-bounce": "max_bounces",
+	} {
+		badReg := specRegistry(t, map[string]string{harnessSpecKey: name})
+		_, _, badFaults, badID := assembleTurn(t, badReg, "anthropic", in, &turnState{})
+		if !strings.Contains(strings.Join(badFaults, "\n"), wantFault) {
+			t.Errorf("%s: expected fault containing %q, got %v", name, wantFault, badFaults)
+		}
+		if badID.PostTurn != nil {
+			t.Errorf("%s: rejected spec leaked PostTurn policy: %+v", name, badID.PostTurn)
+		}
 	}
 }

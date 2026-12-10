@@ -513,21 +513,31 @@ func TestScriptEndsWhenTheTurnIsCancelled(t *testing.T) {
 	}
 }
 
-// A step holding a script call is not a lone lookup: it resets the run, so a
-// script is not counted toward the serial-lookup refusal.
+// A step holding a script call is not a lone lookup: it resets the passive
+// serial-lookup telemetry counter.
 func TestScriptCallResetsTheSerialLookupRun(t *testing.T) {
-	turns := append(probeTurns("s1", "s2", "s3", "s4"),
+	turns := append(probeTurns("s1", "s2"),
 		toolTurn("sc", tools.ScriptToolName, scriptArgs(t, "probe(n='in script')", 0)))
-	turns = append(turns, probeTurns("t1", "t2", "t3", "t4")...)
+	turns = append(turns, probeTurns("t1", "t2")...)
 	h := build(t, append(turns, textTurn("done")), longTurn)
 	withScript(t, h)
 	serialProbe(t, h)
 	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
 		t.Fatal(err)
 	}
-	for id, text := range toolResults(t, h) {
-		if strings.Contains(text, "refused, not run") {
-			t.Errorf("%s was refused although a script call broke the run: %q", id, text)
+	var seq []int
+	for _, ev := range h.log.Events() {
+		if ev.Type != session.SerialLookupObserved {
+			continue
 		}
+		var d session.SerialLookupData
+		if err := json.Unmarshal(ev.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		seq = append(seq, d.Consecutive)
+	}
+	want := []int{1, 2, 1, 2}
+	if fmt.Sprint(seq) != fmt.Sprint(want) {
+		t.Errorf("consecutive telemetry sequence = %v, want %v", seq, want)
 	}
 }

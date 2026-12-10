@@ -219,6 +219,14 @@ func applyReflection(out, notes io.Writer, store *artifacts.Store, library, sess
 	return reportStored(out, name, revision, library, sessionID, result.Experience.Cue, redacted, unsynced)
 }
 
+func indentLines(text string) string {
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	for i, l := range lines {
+		lines[i] = "  " + l
+	}
+	return strings.Join(lines, "\n")
+}
+
 // reportStored says what was stored. A lesson whose directory sync was not
 // confirmed is stored all the same, so it is reported as stored with a warning
 // and not as an error: an error exit invites a re-run, which would file a

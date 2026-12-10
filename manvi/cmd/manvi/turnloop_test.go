@@ -275,39 +275,26 @@ func lookupsThenDone() *replay.Provider {
 	})
 }
 
-// The setting reaches the loop a face builds: on the default the fifth lone
-// lookup in a row comes back refused, and with the operator's "off" it runs.
-// Observed from what the model was sent, not read off the plumbing.
-func TestTheFaceHandsTheSerialLookupModeToTheLoop(t *testing.T) {
-	for _, c := range []struct {
-		name    string
-		set     map[string]string
-		refused bool
-	}{
-		{"default", nil, true},
-		{"off", map[string]string{serialLookupsKey: "off"}, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			reqs := tuiTurn(t, lookupsThenDone(), c.set)
-			if len(reqs) == 0 {
-				t.Fatal("the model was never asked")
-			}
-			var sent strings.Builder
-			for _, m := range reqs[len(reqs)-1].Messages {
-				for _, b := range m.Content {
-					if r, ok := b.(llm.ToolResultBlock); ok {
-						for _, part := range r.Content {
-							if tb, ok := part.(llm.TextBlock); ok {
-								sent.WriteString(tb.Text)
-							}
-						}
+// Consecutive lone lookups run without refusal or scolding on default turns.
+func TestTheFaceRunsSerialLookupsWithoutRefusal(t *testing.T) {
+	reqs := tuiTurn(t, lookupsThenDone(), nil)
+	if len(reqs) == 0 {
+		t.Fatal("the model was never asked")
+	}
+	var sent strings.Builder
+	for _, m := range reqs[len(reqs)-1].Messages {
+		for _, b := range m.Content {
+			if r, ok := b.(llm.ToolResultBlock); ok {
+				for _, part := range r.Content {
+					if tb, ok := part.(llm.TextBlock); ok {
+						sent.WriteString(tb.Text)
 					}
 				}
 			}
-			if got := strings.Contains(sent.String(), "refused, not run"); got != c.refused {
-				t.Fatalf("fifth lookup refused = %v, want %v", got, c.refused)
-			}
-		})
+		}
+	}
+	if strings.Contains(sent.String(), "refused, not run") || strings.Contains(sent.String(), "[harness:") {
+		t.Fatalf("serial lookups were refused or scolded: %q", sent.String())
 	}
 }
 

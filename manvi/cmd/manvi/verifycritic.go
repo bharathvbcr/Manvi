@@ -121,6 +121,8 @@ func (c *serveCritic) Judge(ctx context.Context, worktree, prompt string, criter
 	return result.Summary, nil
 }
 
+const criticRoleName = "critic"
+
 // buildCriticRuntime assembles the provider, model and base tool surface the
 // critic runs on, using the same resolution `manvi run` uses. The base surface
 // is the parent the per-worktree one is built from; see serveCritic for exactly
