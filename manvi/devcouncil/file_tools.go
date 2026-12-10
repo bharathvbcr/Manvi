@@ -53,6 +53,9 @@ func (r *Registry) resolvePath(path string) (string, error) {
 		return "", fmt.Errorf("path %q is outside the repository, and the hard-rules setting could not be read: %w", path, err)
 	}
 	if hardRules {
+		if err := r.reparsePointError(path); err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("path %q is outside the repository", path)
 	}
 	// NormalizeRepoPath reports an escaping path as its resolved absolute form.
@@ -63,6 +66,24 @@ func (r *Registry) resolvePath(path string) (string, error) {
 		return "", fmt.Errorf("path %q does not name a usable location", path)
 	}
 	return target, nil
+}
+
+// reparsePointError checks whether raw under the repository root traverses a
+// non-symlink Windows reparse point (such as a directory junction), returning
+// a containment error explaining that Windows reparse points are refused.
+func (r *Registry) reparsePointError(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || safefile.RootedOffRoot(strings.ReplaceAll(trimmed, `\`, "/")) {
+		return nil
+	}
+	candidate := filepath.Clean(trimmed)
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(r.deps.Root, candidate)
+	}
+	if err := safefile.CheckNoNonSymlinkReparsePoints(r.deps.Root, candidate); errors.Is(err, safefile.ErrReparsePoint) {
+		return fmt.Errorf("path %q: %w", raw, err)
+	}
+	return nil
 }
 
 // containedRel answers the one question every path-taking tool has to ask
@@ -569,6 +590,9 @@ func (r *Registry) listDir(ctx context.Context, call tools.Call) tools.Result {
 	const maxEntries = 500
 
 	if !args.Recursive {
+		if err := safefile.CheckNoReparsePoints(r.deps.Root, full); err != nil {
+			return tools.Errorf("refusing to list %q: %v", targetPath, err)
+		}
 		dirEntries, err := os.ReadDir(full)
 		if err != nil {
 			return tools.Errorf("reading directory %s: %v", targetPath, err)

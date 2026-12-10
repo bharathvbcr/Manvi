@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // IsolationPosture names the three ordered isolation tiers.
@@ -719,25 +720,48 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 				return sErr
 			}
 			deny(target, info.IsDir())
-		case d.IsDir():
-			if rel == ".git/objects" {
-				return fs.SkipDir
-			}
-			hit, mErr := matches(rel + "/" + subtreeProbe)
-			if mErr != nil {
-				return mErr
-			}
-			if hit {
-				deny(path, true)
-				return fs.SkipDir
-			}
 		default:
-			hit, mErr := matches(rel)
-			if mErr != nil {
-				return mErr
+			isReparse, rpErr := safefile.IsReparsePointEntry(path, d)
+			if rpErr != nil {
+				return rpErr
 			}
-			if hit {
-				deny(path, false)
+			if isReparse {
+				// Windows reparse points (such as directory junctions or mount
+				// points) are reported as fs.ModeIrregular in Go 1.23+ rather
+				// than symlinks or directories. Deny the entry directly and
+				// never descend through it.
+				isDir := d.IsDir()
+				if !isDir {
+					if info, sErr := os.Stat(path); sErr != nil || info.IsDir() {
+						isDir = true
+					}
+				}
+				deny(path, isDir)
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if rel == ".git/objects" {
+					return fs.SkipDir
+				}
+				hit, mErr := matches(rel + "/" + subtreeProbe)
+				if mErr != nil {
+					return mErr
+				}
+				if hit {
+					deny(path, true)
+					return fs.SkipDir
+				}
+			} else {
+				hit, mErr := matches(rel)
+				if mErr != nil {
+					return mErr
+				}
+				if hit {
+					deny(path, false)
+				}
 			}
 		}
 		return nil
