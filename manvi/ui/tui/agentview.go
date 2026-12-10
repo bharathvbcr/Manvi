@@ -308,6 +308,17 @@ func (v *AgentView) Queued() []string {
 	return v.queued
 }
 
+// ClearQueue discards all pending follow-up prompts and returns how many were
+// removed.
+func (v *AgentView) ClearQueue() int {
+	if v == nil {
+		return 0
+	}
+	n := len(v.queued)
+	v.queued = nil
+	return n
+}
+
 // EscapePressed implements the double-Escape rule and reports whether this
 // press was the second of a pair.
 func (v *AgentView) EscapePressed(window time.Duration) bool {

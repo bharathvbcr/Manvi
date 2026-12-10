@@ -83,9 +83,11 @@ type (
 	// ActionTurnStarted marks a session busy.
 	ActionTurnStarted struct{ SessionID string }
 	// ActionTurnEnded marks it idle. Err is non-nil if the turn failed.
+	// Canceled is true when the turn ended due to context cancellation.
 	ActionTurnEnded struct {
 		SessionID string
 		Err       error
+		Canceled  bool
 	}
 	// ActionSessionAdded registers a new session.
 	ActionSessionAdded struct {
@@ -134,6 +136,9 @@ type (
 	}
 	// EffectCancel stops a session's running turn.
 	EffectCancel struct{ SessionID string }
+	// EffectForceStop detaches a stalled cancelling turn from a session and
+	// cancels its context so the operator regains control of the UI.
+	EffectForceStop struct{ SessionID string }
 	// EffectCommand runs a harness command, which streams events back.
 	EffectCommand struct {
 		SessionID string
@@ -170,6 +175,7 @@ type (
 
 func (EffectSubmit) effect()         {}
 func (EffectCancel) effect()         {}
+func (EffectForceStop) effect()      {}
 func (EffectCommand) effect()        {}
 func (EffectDecide) effect()         {}
 func (EffectNewSession) effect()     {}
