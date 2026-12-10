@@ -1,9 +1,7 @@
 package devcouncil
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,15 +10,12 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
-// rigorClient runs the Rust verifier over a diff.
-//
-// The same process boundary as the store, for the same reason: the analysis
-// plane is Rust because these gates are CPU-bound, deterministic text work, and
-// joining the two languages with cgo would cost the static binary the execution
-// plane was chosen for.
+// rigorClient adapts DevCouncil's shared dc/dcverify client with Manvi's
+// multi-file Lean deadline model and childenv.Inherit() environment hygiene.
 type rigorClient struct {
 	Binary  string
 	Timeout time.Duration
@@ -30,49 +25,7 @@ type rigorClient struct {
 	Root string
 }
 
-// Finding is one rigor result.
-type Finding struct {
-	Gate     string `json:"gate"`
-	Severity string `json:"severity"`
-	Path     string `json:"path"`
-	Line     int    `json:"line"`
-	// Evidence identifies what triggered the finding. For a secret finding it
-	// is the shape and a length, never the value: a report that quoted the key
-	// would copy it into the evidence trail and the session log, which is what
-	// the gate exists to prevent.
-	Evidence string `json:"evidence"`
-	Message  string `json:"message"`
-}
-
-// CoverageGap is added lines no test executed.
-type CoverageGap struct {
-	Path           string `json:"path"`
-	AddedLines     int    `json:"added_lines"`
-	UncoveredLines []int  `json:"uncovered_lines"`
-}
-
-// rigorResult is what the verifier returns.
-type rigorResult struct {
-	OK                 bool          `json:"ok"`
-	Error              string        `json:"error"`
-	Files              int           `json:"files"`
-	InScope            []string      `json:"in_scope"`
-	Orphans            []string      `json:"orphans"`
-	UntouchedPlanned   []string      `json:"untouched_planned"`
-	Findings           []Finding     `json:"findings"`
-	CoverageUnmeasured []string      `json:"coverage_unmeasured"`
-	CoverageGaps       []CoverageGap `json:"coverage_gaps"`
-}
-
-// maxRigorOutput bounds the reply. Findings are one per added line at worst, so
-// a large but legitimate result is possible; an unbounded read is not.
 const (
-	maxRigorOutput = 16 << 20
-	// maxRigorHealthOutput bounds the identity reply, which is one small
-	// object; anything larger is not an honest answer to "who are you".
-	maxRigorHealthOutput = 64 << 10
-	// maxRigorStderr bounds diagnostics, which travel on an error string.
-	maxRigorStderr = 64 << 10
 	// maxPatchReadBytes bounds how large a file patchFile will pull into
 	// memory for a read-modify-write.
 	maxPatchReadBytes = 64 << 20
@@ -223,95 +176,43 @@ func (c rigorClient) deadline(diff string) (time.Duration, *leanBound) {
 	return min(want, limit), &leanBound{files: files, importsPerFile: leanKernelMaxStaged}
 }
 
-// run feeds a diff to the verifier and returns its findings.
+// run feeds a diff to the verifier through dc/dcverify and returns its typed
+// result.
 //
 // An unparseable diff is an error rather than an empty result, and the caller
 // turns that into a named degradation. The distinction is the whole contract:
 // an empty finding list means these gates ran and found nothing.
-func (c rigorClient) run(ctx context.Context, diff string, planned []string, coverage string) (*rigorResult, error) {
+func (c rigorClient) run(ctx context.Context, diff string, planned []string, coverage string) (*dcverify.Result, error) {
 	if c.Binary == "" {
-		return nil, errors.New("no dcverify binary configured")
+		return nil, dcverify.ErrNoBinary
 	}
 	timeout, lean := c.deadline(diff)
-	// Planned paths are newline-separated so one containing a comma or a space
-	// survives the boundary intact.
-	args := []string{"check", "--planned", strings.Join(planned, "\n")}
-	if coverage != "" {
-		args = append(args, "--coverage", coverage)
-	}
-	if c.Root != "" {
-		args = append(args, "--root", c.Root)
-	}
-	// Capped during the copy, not checked after it: a verifier gone rogue on
-	// a large diff used to be able to allocate the whole result before the
-	// bound was ever consulted.
-	res := runProc(ctx, procSpec{
-		argv: append([]string{c.Binary}, args...), stdin: strings.NewReader(diff), env: childenv.Inherit(),
-		timeout: timeout, stdoutLimit: maxRigorOutput, stderrLimit: maxRigorStderr,
+	client := dcverify.New(c.Binary, c.Root)
+	client.Env = childenv.Inherit
+	res, err := client.Check(ctx, dcverify.Request{
+		Diff:         diff,
+		Planned:      planned,
+		CoveragePath: coverage,
+		Timeout:      timeout,
 	})
-	if res.timedOut {
-		if lean != nil && lean.files > 0 {
+	if err != nil {
+		if errors.Is(err, dcverify.ErrTimedOut) && lean != nil && lean.files > 0 {
 			return nil, &leanBoundError{bound: timeout, exceeds: *lean}
 		}
-		return nil, fmt.Errorf("verifier timed out after %s", timeout)
+		return nil, err
 	}
-	if res.stdoutNote != "" {
-		return nil, fmt.Errorf("verifier produced more than %d bytes", maxRigorOutput)
-	}
-	runErr := res.err
-
-	var out rigorResult
-	if err := json.Unmarshal(bytes.TrimSpace(res.stdout), &out); err != nil {
-		if runErr != nil {
-			return nil, fmt.Errorf("verifier failed: %w (stderr: %s)", runErr, bytes.TrimSpace(res.stderr))
-		}
-		return nil, fmt.Errorf("verifier returned unparseable output: %w (%q)", err, res.stdout)
-	}
-	if !out.OK {
-		reason := out.Error
-		if reason == "" {
-			reason = "no reason given"
-		}
-		return nil, errors.New(reason)
-	}
-	return &out, nil
+	return res, nil
 }
 
 // available reports whether the verifier can be reached, by asking it to
 // identify itself rather than by the absence of an error.
 func (c rigorClient) available(ctx context.Context) error {
 	if c.Binary == "" {
-		return errors.New("no dcverify binary configured")
+		return dcverify.ErrNoBinary
 	}
-	res := runProc(ctx, procSpec{
-		argv: []string{c.Binary, "health"}, env: childenv.Inherit(), timeout: 10 * time.Second,
-		stdoutLimit: maxRigorHealthOutput, stderrLimit: maxRigorStderr,
-	})
-	switch {
-	case res.timedOut:
-		return fmt.Errorf("%s health timed out", c.Binary)
-	case res.err != nil:
-		return res.err
-	case res.stdoutNote != "":
-		return fmt.Errorf("%s health replied with more than %d bytes", c.Binary, maxRigorHealthOutput)
-	}
-	out := res.stdout
-	var health struct {
-		OK            bool   `json:"ok"`
-		Verifier      string `json:"verifier"`
-		SchemaVersion int    `json:"schema_version"`
-	}
-	if err := json.Unmarshal(bytes.TrimSpace(out), &health); err != nil {
-		return fmt.Errorf("unparseable health reply: %w", err)
-	}
-	if !health.OK || health.Verifier != "dc-verify" {
-		return fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Verifier, "dc-verify")
-	}
-	if health.SchemaVersion != rigorSchemaVersion {
-		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
-			c.Binary, health.SchemaVersion, rigorSchemaVersion)
-	}
-	return nil
+	client := dcverify.New(c.Binary, c.Root)
+	client.Env = childenv.Inherit
+	return client.Available(ctx)
 }
 
 // VerifierAvailable reports whether the rigor gates can run, by asking the
@@ -320,10 +221,6 @@ func (c rigorClient) available(ctx context.Context) error {
 func VerifierAvailable(ctx context.Context, binary string) error {
 	return rigorClient{Binary: binary}.available(ctx)
 }
-
-// rigorSchemaVersion must match dcverify's. A mismatch is refused rather than
-// decoded through the wrong shape.
-const rigorSchemaVersion = 1
 
 // gapsFrom turns rigor findings into the typed gaps and next actions the rest
 // of the surface already routes on, so an agent does not learn a second
@@ -336,7 +233,7 @@ const rigorSchemaVersion = 1
 // reachable value and promising the other was the whole defect. What is
 // *reported* never depended on it — what was measured is a fact about the run
 // rather than a policy choice — so only the consequence is fixed here.
-func gapsFrom(taskID string, result *rigorResult) ([]Gap, []NextAction) {
+func gapsFrom(taskID string, result *dcverify.Result) ([]Gap, []NextAction) {
 	var gaps []Gap
 	var actions []NextAction
 
@@ -347,7 +244,7 @@ func gapsFrom(taskID string, result *rigorResult) ([]Gap, []NextAction) {
 	const coverageSeverity = "medium"
 
 	for i, f := range result.Findings {
-		blocking := f.Severity == "blocking"
+		blocking := f.Blocking()
 		severity := "medium"
 		if blocking {
 			severity = "high"
@@ -356,6 +253,7 @@ func gapsFrom(taskID string, result *rigorResult) ([]Gap, []NextAction) {
 			ID:       fmt.Sprintf("GAP-%s-%s-%d", taskID, strings.ToUpper(f.Gate), i+1),
 			Type:     f.Gate,
 			Severity: severity,
+			Strength: f.Strength,
 			Blocking: blocking,
 			File:     f.Path,
 			Detail:   fmt.Sprintf("%s:%d — %s (%s)", f.Path, f.Line, f.Message, f.Evidence),
@@ -371,7 +269,8 @@ func gapsFrom(taskID string, result *rigorResult) ([]Gap, []NextAction) {
 		actions = append(actions, action)
 	}
 
-	for _, path := range result.CoverageUnmeasured {
+	cov := result.Coverage()
+	for _, path := range cov.Unmeasured {
 		gap := Gap{
 			ID:       fmt.Sprintf("GAP-%s-COVERAGE-UNMEASURED-%s", taskID, strings.ReplaceAll(path, "/", "-")),
 			Type:     "diff_coverage",
@@ -398,7 +297,7 @@ func gapsFrom(taskID string, result *rigorResult) ([]Gap, []NextAction) {
 		})
 	}
 
-	for _, g := range result.CoverageGaps {
+	for _, g := range cov.Gaps {
 		gap := Gap{
 			ID:       fmt.Sprintf("GAP-%s-COVERAGE-%s", taskID, strings.ReplaceAll(g.Path, "/", "-")),
 			Type:     "diff_coverage",
@@ -412,6 +311,28 @@ func gapsFrom(taskID string, result *rigorResult) ([]Gap, []NextAction) {
 		actions = append(actions, NextAction{
 			GapID: gap.ID, Category: "diff_coverage", File: g.Path, Blocking: false,
 			Action: fmt.Sprintf("Stress-test and harden: Add adversarial tests exercising uncovered lines %v of %s.", g.UncoveredLines, g.Path),
+		})
+	}
+
+	if s := result.Substance; s.Judged && s.Low {
+		gap := Gap{
+			ID:       fmt.Sprintf("GAP-%s-SUBSTANCE", taskID),
+			Type:     "low_substance",
+			Severity: "low",
+			Blocking: false,
+			Detail: fmt.Sprintf(
+				"%d of %d added lines are new work (substantive %d, trivial %d, moved %d, repeated %d, generated %d); "+
+					"the rest is structure, relocation, repetition or generated output",
+				s.SubstantiveLines, s.AddedLines, s.SubstantiveLines, s.Trivial, s.Moved, s.Repeated, s.Generated,
+			),
+		}
+		gaps = append(gaps, gap)
+		actions = append(actions, NextAction{
+			GapID:    gap.ID,
+			Category: "review",
+			Blocking: false,
+			Action: "Check that the change does what the task asked. This is expected for a refactor, " +
+				"file move, or dependency refresh; otherwise verify real work was implemented.",
 		})
 	}
 

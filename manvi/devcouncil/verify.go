@@ -26,6 +26,7 @@ type Gap struct {
 	ID       string `json:"id"`
 	Type     string `json:"gap_type"`
 	Severity string `json:"severity"`
+	Strength string `json:"strength,omitempty"`
 	Blocking bool   `json:"blocking"`
 	File     string `json:"file,omitempty"`
 	Detail   string `json:"description"`
@@ -58,6 +59,10 @@ type Report struct {
 	// tell — this is the "a check that could not run must never look like one
 	// that ran and passed" rule, in report form.
 	Degraded []string `json:"degraded"`
+	// CoverageSkippedByType names changed files that diff coverage does not
+	// apply to (e.g. documentation or binary assets), reported so they never
+	// silently read as measured and clean.
+	CoverageSkippedByType []string `json:"coverage_skipped_by_type,omitempty"`
 	// Verdict is failed when a gap blocks, degraded when nothing blocks but a
 	// check that was owed did not run (the diff the gates read did not cover the
 	// whole change, or no verifier ran the content gates), and passed otherwise.
@@ -152,10 +157,11 @@ func (r *Registry) report(ctx context.Context) (*Report, error) {
 	}
 
 	// The content gates, from the analysis plane.
-	rigorGaps, rigorActions, degraded := r.runRigor(ctx, diff, planned, task.ID)
+	rigorGaps, rigorActions, degraded, skippedByType := r.runRigorWithMeta(ctx, diff, planned, task.ID)
 	report.Gaps = append(report.Gaps, rigorGaps...)
 	report.NextActions = append(report.NextActions, rigorActions...)
 	report.Degraded = append(report.Degraded, degraded...)
+	report.CoverageSkippedByType = append(report.CoverageSkippedByType, skippedByType...)
 
 	for _, orphan := range report.Orphans {
 		gap := Gap{
@@ -242,12 +248,17 @@ const coverageUnmeasuredNote = "diff_coverage: no coverage file was supplied, so
 // result. A verifier that cannot be reached, a diff that cannot be parsed, and
 // a diff that is genuinely clean would otherwise all produce the same report.
 func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, taskID string) ([]Gap, []NextAction, []string) {
+	gaps, actions, degraded, _ := r.runRigorWithMeta(ctx, diff, planned, taskID)
+	return gaps, actions, degraded
+}
+
+func (r *Registry) runRigorWithMeta(ctx context.Context, diff string, planned []string, taskID string) ([]Gap, []NextAction, []string, []string) {
 	const owned = "secret_scan, stub_detection, diff_coverage, runner_hijack, lean_tcb"
 	var degraded []string
 
 	client := rigorClient{Binary: r.deps.VerifierBinary, Root: r.deps.Root}
 	if r.deps.VerifierBinary == "" {
-		return nil, nil, []string{owned + ": no dcverify binary configured — these checks did not run"}
+		return nil, nil, []string{owned + ": no dcverify binary configured — these checks did not run"}, nil
 	}
 	// The coverage file is optional, and its absence is reported rather than
 	// silently producing "everything unmeasured" — which is what the gate said
@@ -286,10 +297,22 @@ func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, 
 			Blocking: true,
 			Action: "Repair or unset the dcverify binary, then verify again. " +
 				"Leaving it configured and broken stops the credential scan without stopping the run.",
-		}}, []string{fmt.Sprintf("%s: did not run (%v)", owned, err)}
+		}}, []string{fmt.Sprintf("%s: did not run (%v)", owned, err)}, nil
 	}
 	if coverage == "" {
 		degraded = append(degraded, coverageUnmeasuredNote)
+	}
+	if len(result.StubASTDegraded) > 0 {
+		degraded = append(degraded, fmt.Sprintf(
+			"stub detection read %d file(s) with the weaker line checks because the syntax tree could not analyse them: %s",
+			len(result.StubASTDegraded), strings.Join(result.StubASTDegraded, "; "),
+		))
+	}
+	if len(result.BinaryScanDegraded) > 0 {
+		degraded = append(degraded, fmt.Sprintf(
+			"secret scan did not read %d binary file(s), so they have not been scanned for credentials: %s",
+			len(result.BinaryScanDegraded), strings.Join(result.BinaryScanDegraded, "; "),
+		))
 	}
 
 	// Every gate dcverify ran is reported, and no setting here changes that.
@@ -309,7 +332,7 @@ func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, 
 	// blocks. Re-adding either switch would re-advertise control over
 	// something it does not control, which is the defect the retirement closed.
 	gaps, actions := gapsFrom(taskID, result)
-	return gaps, actions, degraded
+	return gaps, actions, degraded, result.Coverage().SkippedByType
 }
 
 // gitTimeout bounds the whole diff, and each git invocation inside it.

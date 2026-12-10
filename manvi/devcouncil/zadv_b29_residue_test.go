@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 )
 
 // pinnedDevCouncil is the archive go.mod's replace directive points at, seen
@@ -215,33 +217,52 @@ func TestAdvB29ResidueDevCouncilTableRowsAreArithmeticallyRight(t *testing.T) {
 	}
 }
 
-// Attack 2: which code reaches DevCouncil's Client (step+60s) instead of
-// rigorClient. Nothing under manvi/ may import dc/dcverify, or a caller could
-// get the shorter deadline and be killed mid-sequence.
+// Attack 2: every production caller of DevCouncil's dc/dcverify client must
+// route through devcouncil/rigor.go so it passes Manvi's multi-file Lean
+// deadline (and childenv.Inherit()) instead of falling back to dcverify's
+// shorter single-step effectiveTimeout.
 func TestAdvB29ResidueNoCallerReachesDevCouncilDcverifyClient(t *testing.T) {
-	var hits []string
+	var unexpected []string
+	var rigorSrc string
 	tree := os.DirFS("..")
 	err := fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || !strings.HasSuffix(p, ".go") {
+		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
 			return nil
 		}
 		raw, rerr := fs.ReadFile(tree, p)
 		if rerr != nil {
 			return rerr
 		}
-		if strings.Contains(string(raw), "go_orchestrator/dc/dcverify\"") {
-			hits = append(hits, p)
+		src := string(raw)
+		if strings.Contains(src, "go_orchestrator/dc/dcverify\"") {
+			if p == "devcouncil/rigor.go" {
+				rigorSrc = src
+			} else {
+				unexpected = append(unexpected, p)
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) != 0 {
-		t.Errorf("these files import DevCouncil's dcverify client and bypass rigorClient.deadline: %v", hits)
+	if len(unexpected) != 0 {
+		t.Errorf("these files import DevCouncil's dcverify client outside devcouncil/rigor.go and could bypass rigorClient.deadline: %v", unexpected)
+	}
+	if rigorSrc == "" {
+		t.Fatal("devcouncil/rigor.go must import DevCouncil's shared dc/dcverify client")
+	}
+	for _, want := range []string{
+		"timeout, lean := c.deadline(diff)",
+		"Timeout:      timeout",
+		"client.Env = childenv.Inherit",
+	} {
+		if !strings.Contains(rigorSrc, want) {
+			t.Errorf("devcouncil/rigor.go must pass Manvi's Lean deadline and childenv.Inherit to dc/dcverify (missing %q)", want)
+		}
 	}
 }
 
@@ -280,7 +301,7 @@ func TestAdvB29ResidueGapsFromWordingMatchesDevCouncilForEveryGate(t *testing.T)
 	}
 	for _, tc := range cases {
 		t.Run(tc.gate, func(t *testing.T) {
-			_, actions := gapsFrom("T", &rigorResult{Findings: []Finding{
+			_, actions := gapsFrom("T", &dcverify.Result{Findings: []dcverify.Finding{
 				{Gate: tc.gate, Severity: "blocking", Path: path, Line: 7, Message: "dc-verify says so", Evidence: "e"},
 			}})
 			if len(actions) != 1 || actions[0].Action != tc.want {
@@ -293,7 +314,7 @@ func TestAdvB29ResidueGapsFromWordingMatchesDevCouncilForEveryGate(t *testing.T)
 // Attack 5b: DevCouncil names "the affected file" when a finding has no path.
 func TestAdvB29ResidueGapsFromEmptyPathUsesAffectedFile(t *testing.T) {
 	for _, gate := range []string{"runner_hijack", "lean_tcb"} {
-		_, actions := gapsFrom("T", &rigorResult{Findings: []Finding{{Gate: gate, Severity: "blocking", Path: "", Line: 0}}})
+		_, actions := gapsFrom("T", &dcverify.Result{Findings: []dcverify.Finding{{Gate: gate, Severity: "blocking", Path: "", Line: 0}}})
 		if len(actions) != 1 || !strings.Contains(actions[0].Action, "the affected file") {
 			t.Errorf("gate %s with empty path: %q does not say \"the affected file\" as next_actions.go does", gate, firstAction(actions))
 		}

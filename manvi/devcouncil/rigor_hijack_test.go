@@ -6,15 +6,18 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 )
 
 func TestGapsFromMapsRunnerHijackAsBlockingSecurityAction(t *testing.T) {
-	gaps, actions := gapsFrom("TASK-HIJACK", &rigorResult{
+	gaps, actions := gapsFrom("TASK-HIJACK", &dcverify.Result{
 		OK:    true,
 		Files: 1,
-		Findings: []Finding{{
+		Findings: []dcverify.Finding{{
 			Gate:     "runner_hijack",
 			Severity: "blocking",
+			Strength: dcverify.StrengthDerived,
 			Path:     "tests/conftest.py",
 			Line:     2,
 			Evidence: "os._exit(0)",
@@ -30,12 +33,13 @@ func TestGapsFromMapsRunnerHijackAsBlockingSecurityAction(t *testing.T) {
 }
 
 func TestGapsFromMapsLeanTCBAsBlockingSecurityAction(t *testing.T) {
-	gaps, actions := gapsFrom("TASK-LEAN", &rigorResult{
+	gaps, actions := gapsFrom("TASK-LEAN", &dcverify.Result{
 		OK:    true,
 		Files: 1,
-		Findings: []Finding{{
+		Findings: []dcverify.Finding{{
 			Gate:     "lean_tcb",
 			Severity: "blocking",
+			Strength: dcverify.StrengthDerived,
 			Path:     "specs/Proof.lean",
 			Line:     4,
 			Evidence: "  sorry",
@@ -241,7 +245,7 @@ func TestGapsFromUsesDevCouncilWording(t *testing.T) {
 		{"lean_tcb", "", 0, "Replace the Lean 4 TCB soundness hole, metaprogramming escape, or non-standard axiom/extern hook in the affected file with a kernel- and lean4checker-verified proof, then re-verify."},
 		{"some_future_gate", "a/x.go", 1, "the verifier's own message"},
 	} {
-		_, actions := gapsFrom("T", &rigorResult{Findings: []Finding{
+		_, actions := gapsFrom("T", &dcverify.Result{Findings: []dcverify.Finding{
 			{Gate: tc.gate, Severity: "blocking", Path: tc.path, Line: tc.line, Message: "the verifier's own message"},
 		}})
 		if len(actions) != 1 || actions[0].Action != tc.want {
