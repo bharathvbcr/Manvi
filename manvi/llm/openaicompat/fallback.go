@@ -2,6 +2,7 @@ package openaicompat
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -63,36 +64,40 @@ const (
 // because a silent compensation hides a misconfigured server, and a silent
 // *failure* to compensate is worse: the call surfaces as prose, the loop sees no
 // tool calls, and a turn that did nothing reports success.
-func extractFallbackToolCalls(rawText string, tools []llm.ToolSchema) (string, []llm.ToolCallBlock, FallbackFormat) {
+func extractFallbackToolCalls(rawText string, tools []llm.ToolSchema) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
 	trimmed := strings.TrimSpace(rawText)
 	if trimmed == "" {
-		return rawText, nil, FallbackNone
+		return rawText, nil, nil, FallbackNone
 	}
 
-	if cleaned, calls := extractTaggedCalls(trimmed, tools); len(calls) > 0 {
-		format := FallbackHermes
-		for _, c := range calls {
-			if c.xml {
-				format = FallbackQwenXML
-				break
+	if cleaned, calls, malformed := extractTaggedCalls(trimmed, tools); len(calls) > 0 || len(malformed) > 0 {
+		format := FallbackNone
+		var blocks []llm.ToolCallBlock
+		if len(calls) > 0 {
+			format = FallbackHermes
+			for _, c := range calls {
+				if c.xml {
+					format = FallbackQwenXML
+					break
+				}
+			}
+			blocks = make([]llm.ToolCallBlock, 0, len(calls))
+			for _, c := range calls {
+				blocks = append(blocks, llm.ToolCallBlock{
+					ID:        llm.CallID(synthesizeCallID("fallback")),
+					Name:      c.name,
+					Arguments: c.args,
+				})
 			}
 		}
-		blocks := make([]llm.ToolCallBlock, 0, len(calls))
-		for _, c := range calls {
-			blocks = append(blocks, llm.ToolCallBlock{
-				ID:        llm.CallID(synthesizeCallID("fallback")),
-				Name:      c.name,
-				Arguments: c.args,
-			})
-		}
-		return cleaned, blocks, format
+		return cleaned, blocks, malformed, format
 	}
 
 	if cleaned, calls := extractFencedCalls(trimmed, tools); len(calls) > 0 {
-		return cleaned, calls, FallbackFencedJSON
+		return cleaned, calls, nil, FallbackFencedJSON
 	}
 
-	return rawText, nil, FallbackNone
+	return rawText, nil, nil, FallbackNone
 }
 
 type parsedCall struct {
@@ -107,13 +112,21 @@ type parsedCall struct {
 // means both, and pairing the first opening tag with the last closing one — as
 // the previous implementation did for fenced blocks — merges two calls into one
 // malformed extraction.
-func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCall) {
+//
+// When tools are offered (len(tools) > 0), unterminated or unparseable
+// <tool_call> blocks are reported as MalformedCall entries and stripped from
+// the returned text so raw markup does not leak into prose and the agent loop
+// can prompt the model to retry. When no tools are offered (chat-only mode),
+// <tool_call> markup is left untouched as prose with zero calls and zero
+// malformed entries.
+func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCall, []MalformedCall) {
 	const open, close = "<tool_call>", "</tool_call>"
 	if !strings.Contains(data, open) {
-		return data, nil
+		return data, nil, nil
 	}
 
 	var calls []parsedCall
+	var malformed []MalformedCall
 	var clean strings.Builder
 	rest := data
 	for {
@@ -126,8 +139,21 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCa
 		body := rest[start+len(open):]
 		end := strings.Index(body, close)
 		if end < 0 {
-			// Unterminated: a truncated response, not a call. Keep the text as
-			// it stands rather than inventing a call from half a payload.
+			if len(tools) > 0 {
+				trimmedBody := strings.TrimSpace(body)
+				reason := "unterminated <tool_call> block with no body"
+				if trimmedBody != "" {
+					reason = fmt.Sprintf("unterminated <tool_call> block (%d bytes): %q",
+						len(body), llm.TruncateForMessage(trimmedBody))
+				}
+				malformed = append(malformed, MalformedCall{
+					ID:     llm.CallID(synthesizeCallID("fallback")),
+					Name:   llm.TruncateForMessage(extractBestEffortName(trimmedBody)),
+					Reason: reason,
+				})
+				break
+			}
+			// Chat-only mode: leave prose quoting <tool_call> intact.
 			clean.WriteString(open)
 			clean.WriteString(body)
 			break
@@ -135,24 +161,39 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCa
 		payload := strings.TrimSpace(body[:end])
 		rest = body[end+len(close):]
 
-		if parsed, ok := parseCallPayload(payload, tools); ok {
+		parsed, failName, failReason, ok := parseCallPayload(payload, tools)
+		if ok {
 			calls = append(calls, parsed...)
 			continue
 		}
-		// A block that could not be read is left in the text exactly as the
-		// model wrote it. parseCallPayload's contract has always said so, but
-		// it only held when *nothing* was recovered, because a rejected
-		// payload was written nowhere: with one good call beside one bad one,
-		// the bad one vanished from the answer as well as from the calls, so a
-		// request the model made neither ran nor was visible to anyone.
+		if len(tools) > 0 {
+			reason := failReason
+			if payload == "" {
+				reason = "empty <tool_call> block"
+			} else if reason != "" {
+				reason = fmt.Sprintf("%s in <tool_call> block: %q", reason, llm.TruncateForMessage(payload))
+			} else {
+				reason = fmt.Sprintf("malformed <tool_call> block: %q", llm.TruncateForMessage(payload))
+			}
+			if failName == "" {
+				failName = extractBestEffortName(payload)
+			}
+			malformed = append(malformed, MalformedCall{
+				ID:     llm.CallID(synthesizeCallID("fallback")),
+				Name:   llm.TruncateForMessage(failName),
+				Reason: reason,
+			})
+			continue
+		}
+		// Chat-only mode: leave unrecognised markup in the text verbatim.
 		clean.WriteString(open)
 		clean.WriteString(body[:end])
 		clean.WriteString(close)
 	}
-	if len(calls) == 0 {
-		return data, nil
+	if len(calls) == 0 && len(malformed) == 0 {
+		return data, nil, nil
 	}
-	return strings.TrimSpace(clean.String()), calls
+	return strings.TrimSpace(clean.String()), calls, malformed
 }
 
 // parseCallPayload reads one tool-call body in either supported spelling.
@@ -160,40 +201,31 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCa
 // It returns a slice because the XML spelling permits more than one
 // <function=…> block inside a single <tool_call>, and a model that writes two
 // means two.
-func parseCallPayload(payload string, tools []llm.ToolSchema) ([]parsedCall, bool) {
-	var found []parsedCall
+//
+// When len(tools) == 0 (chat-only mode), nothing is forwarded so prose quoting
+// <tool_call> markup stays plain text. When len(tools) > 0, syntactically valid
+// calls are returned even if the tool name is not in tools; Loop.runCall
+// enforces the offered set and returns InactiveNote for registered inactive
+// tools.
+func parseCallPayload(payload string, tools []llm.ToolSchema) ([]parsedCall, string, string, bool) {
+	if len(tools) == 0 {
+		return nil, "", "", false
+	}
 	if strings.HasPrefix(payload, "<function=") {
-		xml, ok := parseXMLCalls(payload, tools)
+		xml, failName, failReason, ok := parseXMLCalls(payload, tools)
 		if !ok {
-			return nil, false
+			return nil, failName, failReason, false
 		}
-		found = xml
-	} else {
-		name, args, ok := parseJSONCall(payload)
-		if !ok {
-			return nil, false
-		}
-		found = []parsedCall{{name: name, args: args}}
+		return xml, "", "", true
 	}
-	// Both spellings meet here, so the offered-set check sits here rather than
-	// in each parser. Rejecting leaves the block in the text — the caller
-	// writes an unrecognised block back verbatim — so a model that asked for a
-	// tool it was not given has its request surface as prose instead of
-	// vanishing.
-	//
-	// One unoffered name rejects the whole block rather than the single call.
-	// A block is one thing the model asked for; running half of a two-call
-	// block is a silent partial execution, and the model is never told which
-	// half it got.
-	for _, call := range found {
-		if !schemaOffers(tools, call.name) {
-			return nil, false
-		}
+	name, args, failReason, ok := parseJSONCall(payload)
+	if !ok {
+		return nil, name, failReason, false
 	}
-	return found, true
+	return []parsedCall{{name: name, args: args}}, "", "", true
 }
 
-func parseJSONCall(payload string) (string, json.RawMessage, bool) {
+func parseJSONCall(payload string) (string, json.RawMessage, string, bool) {
 	var body struct {
 		Name       string          `json:"name"`
 		Tool       string          `json:"tool"`
@@ -206,7 +238,7 @@ func parseJSONCall(payload string) (string, json.RawMessage, bool) {
 		// result is valid JSON — a payload that still will not parse is not a
 		// call, and inventing one from it would be worse than reporting none.
 		if err := json.Unmarshal([]byte(repairJSONLiterals(payload)), &body); err != nil {
-			return "", nil, false
+			return extractBestEffortName(payload), nil, "malformed JSON", false
 		}
 	}
 	name := body.Name
@@ -214,20 +246,71 @@ func parseJSONCall(payload string) (string, json.RawMessage, bool) {
 		name = body.Tool
 	}
 	if name == "" {
-		return "", nil, false
+		return "", nil, "missing tool name", false
 	}
 	args := body.Arguments
-	if len(args) == 0 {
-		args = body.Parameters
-	}
-	if len(args) == 0 {
-		return name, json.RawMessage("{}"), true
+	if len(args) == 0 || isJSONNull(args) {
+		if len(body.Parameters) > 0 && !isJSONNull(body.Parameters) {
+			args = body.Parameters
+		} else {
+			return name, json.RawMessage("{}"), "", true
+		}
 	}
 	object, ok := argumentsAsObject(sanitizeJSONArguments(string(args)))
 	if !ok {
-		return "", nil, false
+		return name, nil, "arguments are not a JSON object", false
 	}
-	return name, object, true
+	return name, object, "", true
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return strings.TrimSpace(string(raw)) == "null"
+}
+
+// extractBestEffortName recovers a tool name from a truncated or malformed
+// <tool_call> body so MalformedCall reports can name the tool when possible.
+func extractBestEffortName(payload string) string {
+	trimmed := strings.TrimSpace(payload)
+	if idx := strings.Index(trimmed, "<function="); idx >= 0 {
+		rest := trimmed[idx+len("<function="):]
+		if end := strings.Index(rest, ">"); end >= 0 {
+			return strings.TrimSpace(strings.TrimSuffix(rest[:end], "/"))
+		}
+		return ""
+	}
+	for _, key := range []string{`"name"`, `"tool"`} {
+		idx := strings.Index(trimmed, key)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(trimmed[idx+len(key):])
+		if !strings.HasPrefix(rest, ":") {
+			continue
+		}
+		rest = strings.TrimSpace(rest[1:])
+		if !strings.HasPrefix(rest, `"`) {
+			continue
+		}
+		escaped := false
+		for i := 1; i < len(rest); i++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if rest[i] == '\\' {
+				escaped = true
+				continue
+			}
+			if rest[i] == '"' {
+				var name string
+				if json.Unmarshal([]byte(rest[:i+1]), &name) == nil {
+					return strings.TrimSpace(name)
+				}
+				break
+			}
+		}
+	}
+	return ""
 }
 
 // argumentsAsObject insists that a recovered call's arguments are a JSON
@@ -289,7 +372,7 @@ func argumentsAsObject(args json.RawMessage) (json.RawMessage, bool) {
 // dropping a truncated second — is a silent partial execution the model is
 // never told about. Refused, the markup stays in the text as prose and the
 // loop sees a turn that made no calls, which is recoverable.
-func parseXMLCalls(payload string, tools []llm.ToolSchema) ([]parsedCall, bool) {
+func parseXMLCalls(payload string, tools []llm.ToolSchema) ([]parsedCall, string, string, bool) {
 	const fOpen, fClose = "<function=", "</function>"
 
 	var calls []parsedCall
@@ -302,11 +385,11 @@ func parseXMLCalls(payload string, tools []llm.ToolSchema) ([]parsedCall, bool) 
 		rest = rest[start+len(fOpen):]
 		nameEnd := strings.Index(rest, ">")
 		if nameEnd < 0 {
-			return nil, false
+			return nil, "", "unclosed <function=...> tag", false
 		}
 		name := strings.TrimSpace(strings.TrimSuffix(rest[:nameEnd], "/"))
 		if name == "" {
-			return nil, false
+			return nil, "", "empty function name", false
 		}
 		rest = rest[nameEnd+1:]
 
@@ -326,19 +409,19 @@ func parseXMLCalls(payload string, tools []llm.ToolSchema) ([]parsedCall, bool) 
 			// any template produces, and guessing which of the two the
 			// parameters belong to is exactly the merge this rewrite exists
 			// to stop.
-			return nil, false
+			return nil, name, "nested <function=...> tag", false
 		}
 
 		args, complete := xmlParameters(body, paramTypes(tools, name))
 		if !complete {
-			return nil, false
+			return nil, name, "unclosed <parameter=...> tag", false
 		}
 		calls = append(calls, parsedCall{name: name, args: args, xml: true})
 	}
 	if len(calls) == 0 {
-		return nil, false
+		return nil, "", "no <function=...> block", false
 	}
-	return calls, true
+	return calls, "", "", true
 }
 
 // xmlParameters reads the <parameter=key>value</parameter> pairs of one
@@ -552,7 +635,7 @@ func extractFencedCalls(data string, tools []llm.ToolSchema) (string, []llm.Tool
 		if len(calls) > 0 && strings.TrimSpace(rest[:start]) != "" {
 			proseAfterCall = true
 		}
-		if name, args, ok := parseJSONCall(inner); ok && schemaOffers(tools, name) {
+		if name, args, _, ok := parseJSONCall(inner); ok && schemaOffers(tools, name) {
 			clean.WriteString(rest[:start])
 			calls = append(calls, llm.ToolCallBlock{
 				ID:        llm.CallID(synthesizeCallID("fallback")),
