@@ -106,6 +106,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 		Artifacts:        core.artifacts,
 		ArtifactsErr:     core.artifactsErr,
 		MCP:              core.mcp,
+		MCPBroker:        core.mcpBroker,
 		SubagentRegistry: subRegistry,
 		SubagentMgr:      subMgr,
 		SubAgent:         subRunner,

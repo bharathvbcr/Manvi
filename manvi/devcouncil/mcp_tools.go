@@ -2,12 +2,15 @@ package devcouncil
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/mcp/broker"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -55,24 +58,89 @@ func (r *Registry) mcpTools() []tools.Tool {
 	}
 }
 
+// MCPDynamicToolName returns the canonical tools.Registry name for a
+// dynamically synced MCP tool.
+func MCPDynamicToolName(server, tool string) string {
+	return fmt.Sprintf("mcp__%s__%s", server, tool)
+}
+
+// ApplyBrokerCatalog reconciles this session's tools.Registry against a live
+// CatalogSnapshot pushed by the persistent MCP catalog broker. Authorized MCP
+// tools are registered dynamically as Extended: true, ThirdParty: true tools
+// with their full InputSchema definitions; revoked or removed servers have
+// their tools removed immediately.
+func (r *Registry) ApplyBrokerCatalog(snap broker.CatalogSnapshot) {
+	if r.toolsReg == nil {
+		return
+	}
+
+	r.mcpSyncMu.Lock()
+	if r.syncedMCPServers == nil {
+		r.syncedMCPServers = make(map[string]bool)
+	}
+	seen := make(map[string]bool, len(snap.Servers))
+	for _, srv := range snap.Servers {
+		if checkMCPName("server_name", srv.Server) != nil {
+			continue
+		}
+		seen[srv.Server] = true
+		r.syncedMCPServers[srv.Server] = true
+		regTools := make([]tools.Tool, 0, len(srv.Tools))
+		for _, ct := range srv.Tools {
+			if checkMCPName("tool_name", ct.Name) != nil {
+				continue
+			}
+			serverName := srv.Server
+			toolName := ct.Name
+			params := ct.InputSchema
+			if len(params) == 0 || !json.Valid(params) {
+				params = json.RawMessage(`{"type":"object"}`)
+			}
+			desc := ct.Description
+			if desc == "" {
+				desc = fmt.Sprintf("MCP tool %s on server %s", toolName, serverName)
+			} else {
+				desc = fmt.Sprintf("[MCP %s] %s", serverName, desc)
+			}
+			regTools = append(regTools, tools.Tool{
+				Schema: llm.ToolSchema{
+					Name:        MCPDynamicToolName(serverName, toolName),
+					Description: desc,
+					InputSchema: params,
+				},
+				Group:      tools.GroupMCP,
+				Extended:   true,
+				ThirdParty: true,
+				MCPServer:  serverName,
+				Handler: func(ctx context.Context, call tools.Call) tools.Result {
+					var args map[string]any
+					if len(call.Arguments) > 0 {
+						if err := json.Unmarshal(call.Arguments, &args); err != nil {
+							return tools.Errorf("bad arguments: %v", err)
+						}
+					}
+					return r.invokeMCPTool(ctx, serverName, toolName, args)
+				},
+			})
+		}
+		r.toolsReg.SyncMCPServerTools(srv.Server, regTools)
+	}
+
+	for _, revoked := range snap.Revoked {
+		delete(r.syncedMCPServers, revoked)
+		r.toolsReg.RemoveMCPServerTools(revoked)
+	}
+	for prev := range r.syncedMCPServers {
+		if !seen[prev] {
+			delete(r.syncedMCPServers, prev)
+			r.toolsReg.RemoveMCPServerTools(prev)
+		}
+	}
+	r.mcpSyncMu.Unlock()
+}
+
 // getMCPManager returns the manager this surface was built with, and refuses
 // rather than improvising one when it was built without.
-//
-// It used to construct a manager and auto-discover servers whenever Deps.MCP
-// was nil, which made mcp.enabled unenforceable through this path: the setting
-// is applied where the manager is built, so a surface that builds its own has
-// already decided the question. cmd/manvi now always passes one — a live
-// manager, or a disabled manager carrying the reason — so the nil case is no
-// longer the harness. It is some other embedder: Waylode constructing Deps
-// over the sidecar, or a caller yet to be written.
-//
-// Silently enabling MCP for exactly those callers is the wrong default. An
-// embedder that wants MCP passes a manager; one that did not pass anything did
-// not ask for servers, and discovering some on its behalf is a decision this
-// package is not entitled to make. So the nil case becomes a disabled manager,
-// whose refusals name the cause — distinct from the refusal an operator gets
-// from mcp.enabled=false, because the remedies differ: one is a setting to
-// change, the other a Deps field to populate.
 func (r *Registry) getMCPManager() *mcp.Manager {
 	if r.deps.MCP != nil {
 		return r.deps.MCP
@@ -81,11 +149,53 @@ func (r *Registry) getMCPManager() *mcp.Manager {
 		"this harness was built without an MCP manager (Deps.MCP is nil), so no servers were ever configured")
 }
 
-// mcpListToolsTarget is what the command gate is asked about for listing one
-// server's tools: asking a server for its tools starts it, and it is an
-// operation like the other three MCP tools, so it is judged like them.
-func mcpListToolsTarget(server string) string {
-	return fmt.Sprintf("mcp_list_tools %s", server)
+// Bounds on what one MCP tool call or listing may return into a model's context.
+const (
+	maxMCPResultBytes  = broker.MaxPayloadBytes
+	maxMCPContentParts = broker.MaxToolContentParts
+)
+
+func checkMCPName(kind, name string) error {
+	return policy.ValidateCapabilityName(kind, name)
+}
+
+// maxMCPResourceURI bounds a URI before it is evaluated by the capability gate.
+const maxMCPResourceURI = policy.MaxRFC3986URILen
+
+// checkMCPResourceURI validates a resource URI strictly against RFC 3986.
+// Query strings ('?', '&') and fragments ('#') work natively because MCP
+// operations are evaluated by Gate.EvaluateCapability without shell splitting.
+func checkMCPResourceURI(uri string) error {
+	return policy.ValidateRFC3986URI(uri)
+}
+
+// gateMCPCapability runs one structured MCP capability operation through
+// Gate.EvaluateCapability and returns the settled decision, or the refusal to
+// hand back unchanged.
+func (r *Registry) gateMCPCapability(ctx context.Context, verb, checkLabel string, req policy.CapabilityRequest) (policy.Decision, *tools.Result) {
+	task, refusal := r.authorisingTask(ctx, verb)
+	if refusal != nil {
+		return policy.Decision{}, refusal
+	}
+	if r.deps.Gate == nil {
+		res := unavailable(checkLabel,
+			errors.New("this harness was built without a policy gate, so the operation did not run"))
+		return policy.Decision{}, &res
+	}
+	decision, err := r.deps.Gate.EvaluateCapability(req, task)
+	if err != nil {
+		res := unavailable(checkLabel, err)
+		return policy.Decision{}, &res
+	}
+	if decision.Blocked() {
+		escalated, ok := r.escalate(ctx, decision, req.Target())
+		if !ok {
+			res := r.refusal(decision)
+			return policy.Decision{}, &res
+		}
+		decision = escalated
+	}
+	return decision, nil
 }
 
 func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Result {
@@ -96,33 +206,56 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 		return tools.Errorf("bad arguments: %v", err)
 	}
 
+	// Broker path: route through persistent broker with capability gating and 256 KiB cap.
+	if r.deps.MCPBroker != nil {
+		if args.ServerName != "" {
+			if err := checkMCPName("server_name", args.ServerName); err != nil {
+				return tools.Errorf("%v", err)
+			}
+			decision, refused := r.gateMCPCapability(ctx, "listing MCP tools", "MCP resource policy decision",
+				policy.CapabilityRequest{Kind: policy.CapabilityMCPListTools, Server: args.ServerName})
+			if refused != nil {
+				return *refused
+			}
+			listed, err := r.deps.MCPBroker.ListTools(ctx, args.ServerName)
+			if err != nil {
+				return annotate(tools.Errorf("listing tools from %q: %v", args.ServerName, err), decision)
+			}
+			payload := map[string]any{
+				"server": args.ServerName,
+				"tools":  listed.Tools,
+			}
+			if listed.Truncated {
+				payload["truncated"] = true
+			}
+			return annotate(ok(payload), decision)
+		}
+		listed, err := r.deps.MCPBroker.ListTools(ctx, "")
+		if err != nil {
+			return tools.Errorf("listing MCP tools: %v", err)
+		}
+		payload := map[string]any{"servers": listed.Servers}
+		if listed.Truncated {
+			payload["truncated"] = true
+		}
+		return ok(payload)
+	}
+
 	mgr := r.getMCPManager()
 	if args.ServerName != "" {
 		if err := checkMCPName("server_name", args.ServerName); err != nil {
 			return tools.Errorf("%v", err)
 		}
-		// Asked before the gate, as the other MCP tools do: a missing manager is
-		// a configuration fault, not a policy refusal.
 		if err := mgr.Unavailable(); err != nil {
 			return tools.Errorf("accessing MCP server %q: %v", args.ServerName, err)
 		}
-		// The gate is consulted before Client, which is what starts the process.
-		// A server that cannot start — unregistered, or not authorized — is
-		// refused by Client itself without one, and its refusal is the more
-		// useful answer, so it is not hidden behind a policy decision about a
-		// call that was never going to run.
-		//
-		// The survey carries one read of the authorization list to both
-		// questions, and Client is told whether the gate was consulted: a server
-		// that was not startable when asked and is when Client looks (an operator
-		// authorized it between the two) is not started on a gate nobody
-		// consulted.
 		survey := mgr.BeginSurvey()
 		var decision policy.Decision
 		gated := survey.CanStart(args.ServerName)
 		if gated {
 			var refused *tools.Result
-			decision, refused = r.gateMCPAccess(ctx, "listing MCP tools", mcpListToolsTarget(args.ServerName))
+			decision, refused = r.gateMCPCapability(ctx, "listing MCP tools", "MCP resource policy decision",
+				policy.CapabilityRequest{Kind: policy.CapabilityMCPListTools, Server: args.ServerName})
 			if refused != nil {
 				return *refused
 			}
@@ -135,10 +268,19 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 		if err != nil {
 			return annotate(tools.Errorf("listing tools from %q: %v", args.ServerName, err), decision)
 		}
-		return annotate(ok(map[string]any{
+		bounded, truncated := broker.BoundServerTools([]mcp.ServerTools{{Server: args.ServerName, Tools: tList}}, maxMCPResultBytes)
+		var outTools []mcp.Tool
+		if len(bounded) > 0 {
+			outTools = bounded[0].Tools
+		}
+		payload := map[string]any{
 			"server": args.ServerName,
-			"tools":  tList,
-		}), decision)
+			"tools":  outTools,
+		}
+		if truncated {
+			payload["truncated"] = true
+		}
+		return annotate(ok(payload), decision)
 	}
 
 	if err := mgr.Unavailable(); err != nil {
@@ -147,17 +289,8 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 	return r.listAllMCPTools(ctx, mgr)
 }
 
-// listAllMCPTools surveys every server, consulting the gate first for each one
-// the survey would start. A server the gate refuses appears in the survey with
-// the refusal as its Error, so it is not mistaken for a server with no tools;
-// the servers that need no process (a manifest's static list) and the ones that
-// cannot start (their own refusal says why) are surveyed as before.
 func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.Result {
 	names := mgr.ServerNames()
-	// One read of the authorization list for the whole survey: the gate is asked
-	// about the servers this read says would start, and the same read decides
-	// whether each of them may, so a server cannot become startable between the
-	// two and be started without a gate decision.
 	survey := mgr.BeginSurvey()
 	refusedBy := make(map[string]string)
 	surveyed := make([]string, 0, len(names))
@@ -165,7 +298,8 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 	var decisions []policy.Decision
 	for _, name := range names {
 		if survey.NeedsGate(name) {
-			decision, refused := r.gateMCPAccess(ctx, "listing MCP tools", mcpListToolsTarget(name))
+			decision, refused := r.gateMCPCapability(ctx, "listing MCP tools", "MCP resource policy decision",
+				policy.CapabilityRequest{Kind: policy.CapabilityMCPListTools, Server: name})
 			if refused != nil {
 				refusedBy[name] = refused.Text
 				continue
@@ -193,161 +327,18 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 		servers = append(servers, byName[name])
 	}
 
-	result := ok(map[string]any{"servers": servers})
+	bounded, truncated := broker.BoundServerTools(servers, maxMCPResultBytes)
+	payload := map[string]any{"servers": bounded}
+	if truncated {
+		payload["truncated"] = true
+	}
+	result := ok(payload)
 	for _, decision := range decisions {
 		if !decision.Clean() {
-			// One result, several judgements: it carries the first that was not
-			// a plain allow, so a qualified allow still travels to the run report.
 			return annotate(result, decision)
 		}
 	}
 	return result
-}
-
-// Bounds on what one MCP tool call may return into a model's context. The
-// server is a separate program and its reply is entirely its own choice.
-const (
-	maxMCPResultBytes  = 256 << 10
-	maxMCPContentParts = 512
-)
-
-// mcpToolTarget is what the command gate is asked about for an MCP tool call.
-//
-// The call is gated as a command because that is what it is: an instruction to
-// a separate program to do something outside this harness, with effects the
-// harness cannot see. An MCP server advertising run_shell or write_file was,
-// before this, a complete route around the command gate, the write gate and the
-// approval prompt at once — mgr.CallTool was reached with no Gate call and no
-// Approver call, and Result.Blocked could not be set on this path at all, so
-// the run report had no way to show that anything had happened.
-//
-// The rendered form is stable and allowlistable: an operator who wants a
-// particular server's tools to run without a prompt every time adds
-// "mcp_call_tool weather/*" to the task or global allowed commands, exactly as
-// they would for any other command.
-func mcpToolTarget(server, tool string) string {
-	return fmt.Sprintf("mcp_call_tool %s/%s", server, tool)
-}
-
-// checkMCPName rejects a server or tool name that could not be rendered into
-// the gate's target unambiguously.
-//
-// Both names are attacker-influenced: the server name comes from a declaration
-// file in the checked-out tree, and the tool name from the server's own
-// listing. A name carrying shell metacharacters would be split by the gate's
-// command-chain splitter into parts that were never one command, so the thing
-// judged would not be the thing invoked. Refusing the name is the fix; sanitising
-// it would leave two spellings of the same call.
-func checkMCPName(kind, name string) error {
-	if len(name) > 256 {
-		return fmt.Errorf("%s is %d bytes, past the 256-byte limit", kind, len(name))
-	}
-	for _, r := range name {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '_' || r == '-' || r == '.' || r == ':':
-		default:
-			return fmt.Errorf("%s %q contains %q; MCP names are limited to letters, digits, "+
-				"and the characters _-.:", kind, name, r)
-		}
-	}
-	return nil
-}
-
-// mcpListResourcesTarget and mcpReadResourceTarget are what the command gate is
-// asked about for the two resource tools.
-//
-// Gated for the same reason mcp_call_tool is. The trust fix means these can
-// only reach a server an operator authorized, but an authorized server is
-// still a separate program the harness does not control, and a resource read
-// returns bytes of that program's choosing straight into the model's context.
-// "Which third-party programs may feed this model, and which of their
-// resources" is a policy question, and leaving it unasked made the answer
-// "all of them, always" — with nothing in the run report to show it happened.
-//
-// Both forms are stable and allowlistable: an operator who wants a particular
-// server's resources read without a prompt adds "mcp_list_resources weather"
-// and "mcp_read_resource weather *" to the task or global allowed commands.
-// The URI is a separate token rather than joined to the server with "/",
-// because a URI carries "/" of its own and gluing the two together would make
-// "which part is the server" a question the pattern could not answer.
-func mcpListResourcesTarget(server string) string {
-	return fmt.Sprintf("mcp_list_resources %s", server)
-}
-
-func mcpReadResourceTarget(server, uri string) string {
-	return fmt.Sprintf("mcp_read_resource %s %s", server, uri)
-}
-
-// maxMCPResourceURI bounds a URI before it is rendered into a gate target.
-const maxMCPResourceURI = 2048
-
-// checkMCPResourceURI rejects a resource URI that could not be rendered into
-// the gate's target unambiguously.
-//
-// The URI reaches here either from the model or from a server's own resource
-// listing, so it is attacker-influenced on both routes. The gate splits its
-// subject into a command chain before judging it, so a URI containing ";",
-// "&&", "|", a newline, "$(" or a backtick would be split into parts that were
-// never one operation: the thing judged would not be the thing read. Refusing
-// is the fix; sanitising would leave two spellings of the same read.
-//
-// The accepted set is deliberately narrower than RFC 3986 — no "?", "&", "#",
-// "*", "!", "$", quotes or parentheses — which costs query-string URIs and
-// buys a target that no server-supplied string can restructure. A server that
-// needs one of those characters is a refusal an operator can see and answer,
-// which is the direction this has to fail.
-func checkMCPResourceURI(uri string) error {
-	if len(uri) > maxMCPResourceURI {
-		return fmt.Errorf("uri is %d bytes, past the %d-byte limit", len(uri), maxMCPResourceURI)
-	}
-	for _, r := range uri {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case strings.ContainsRune("_-.:/~%+@,=", r):
-		default:
-			return fmt.Errorf("uri %q contains %q; a resource URI is limited to letters, digits, "+
-				"and the characters _-.:/~%%+@,= so it cannot restructure the policy target", uri, r)
-		}
-	}
-	return nil
-}
-
-// gateMCPAccess runs one MCP operation through the command gate and returns the
-// settled decision, or the refusal to hand back unchanged.
-//
-// Shared by the two resource tools so they cannot drift into two different
-// answers for the same question. mcp_call_tool keeps its own copy of this
-// sequence only because its refusal text names the tool as well as the server.
-func (r *Registry) gateMCPAccess(ctx context.Context, verb, target string) (policy.Decision, *tools.Result) {
-	task, refusal := r.authorisingTask(ctx, verb)
-	if refusal != nil {
-		return policy.Decision{}, refusal
-	}
-	// A gate that is not there does not mean an operation that is permitted.
-	// This is an error result, not a pass — see unavailable.
-	if r.deps.Gate == nil {
-		res := unavailable("MCP resource policy decision",
-			errors.New("this harness was built without a policy gate, so nothing was read"))
-		return policy.Decision{}, &res
-	}
-	decision, err := r.deps.Gate.EvaluateCommand(target, task)
-	if err != nil {
-		res := unavailable("MCP resource policy decision", err)
-		return policy.Decision{}, &res
-	}
-	if decision.Blocked() {
-		// The subject is the operation the human is being asked to clear, not
-		// the decision's own target: an approval card naming something other
-		// than what will run is not consent.
-		escalated, ok := r.escalate(ctx, decision, target)
-		if !ok {
-			res := r.refusal(decision)
-			return policy.Decision{}, &res
-		}
-		decision = escalated
-	}
-	return decision, nil
 }
 
 func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Result {
@@ -359,70 +350,70 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
-	if strings.TrimSpace(args.ServerName) == "" {
+	return r.invokeMCPTool(ctx, args.ServerName, args.ToolName, args.Arguments)
+}
+
+func (r *Registry) invokeMCPTool(ctx context.Context, serverName, toolName string, arguments map[string]any) tools.Result {
+	if strings.TrimSpace(serverName) == "" {
 		return tools.Errorf("server_name is required")
 	}
-	if strings.TrimSpace(args.ToolName) == "" {
+	if strings.TrimSpace(toolName) == "" {
 		return tools.Errorf("tool_name is required")
 	}
-	if err := checkMCPName("server_name", args.ServerName); err != nil {
+	if err := checkMCPName("server_name", serverName); err != nil {
 		return tools.Errorf("%v", err)
 	}
-	if err := checkMCPName("tool_name", args.ToolName); err != nil {
+	if err := checkMCPName("tool_name", toolName); err != nil {
 		return tools.Errorf("%v", err)
 	}
 
-	mgr := r.getMCPManager()
-	// Asked before the gate so that a surface with no manager keeps reporting
-	// the configuration fault it has, rather than a policy refusal for a call
-	// that was never going to reach a server.
-	if err := mgr.Unavailable(); err != nil {
-		return tools.Errorf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
-	}
-
-	task, refusal := r.authorisingTask(ctx, "calling an MCP tool")
-	if refusal != nil {
-		return *refusal
-	}
-
-	// A gate that is not there does not mean a call that is permitted. This is
-	// an error result, not a pass — see unavailable.
-	if r.deps.Gate == nil {
-		return unavailable("MCP tool policy decision",
-			errors.New("this harness was built without a policy gate, so the call was not made"))
-	}
-	decision, err := r.deps.Gate.EvaluateCommand(mcpToolTarget(args.ServerName, args.ToolName), task)
-	if err != nil {
-		return unavailable("MCP tool policy decision", err)
-	}
-	if decision.Blocked() {
-		// The subject is the operation the human is being asked to clear, not
-		// the decision's own target: an approval card that names something
-		// other than what will run is not consent.
-		escalated, ok := r.escalate(ctx, decision,
-			mcpToolTarget(args.ServerName, args.ToolName))
-		if !ok {
-			return r.refusal(decision)
+	// If no broker is attached, check manager availability before the gate so
+	// configuration faults remain distinguishable from policy refusals.
+	if r.deps.MCPBroker == nil {
+		mgr := r.getMCPManager()
+		if err := mgr.Unavailable(); err != nil {
+			return tools.Errorf("calling MCP tool %s/%s: %v", serverName, toolName, err)
 		}
-		decision = escalated
 	}
 
-	res, err := mgr.CallTool(ctx, args.ServerName, args.ToolName, args.Arguments)
-	if err != nil {
-		return annotate(tools.Result{
-			Text:    fmt.Sprintf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err),
-			IsError: true,
-		}, decision)
+	decision, refused := r.gateMCPCapability(ctx, "calling an MCP tool", "MCP tool policy decision",
+		policy.CapabilityRequest{
+			Kind:   policy.CapabilityMCPTool,
+			Server: serverName,
+			Tool:   toolName,
+		})
+	if refused != nil {
+		return *refused
+	}
+
+	var (
+		res *mcp.CallToolResult
+		err error
+	)
+	if r.deps.MCPBroker != nil {
+		bResp, bErr := r.deps.MCPBroker.CallTool(ctx, serverName, toolName, arguments)
+		if bErr != nil {
+			return annotate(tools.Result{
+				Text:    fmt.Sprintf("calling MCP tool %s/%s: %v", serverName, toolName, bErr),
+				IsError: true,
+			}, decision)
+		}
+		res = &bResp.Result
+	} else {
+		res, err = r.getMCPManager().CallTool(ctx, serverName, toolName, arguments)
+		if err != nil {
+			return annotate(tools.Result{
+				Text:    fmt.Sprintf("calling MCP tool %s/%s: %v", serverName, toolName, err),
+				IsError: true,
+			}, decision)
+		}
 	}
 
 	outText, truncated := renderMCPContent(res.Content)
 	if outText == "" && !res.IsError {
-		outText = fmt.Sprintf("tool %s/%s completed successfully", args.ServerName, args.ToolName)
+		outText = fmt.Sprintf("tool %s/%s completed successfully", serverName, toolName)
 	}
 	if truncated != "" {
-		// Said out loud, and inside the text the model reads. A capped sample
-		// presented as the whole reply is how a partial answer comes to be
-		// treated as a complete one.
 		outText += "\n[" + truncated + "]"
 	}
 
@@ -432,8 +423,6 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	}, decision)
 }
 
-// renderMCPContent flattens a tool reply into text, bounded, saying so when it
-// had to cut.
 func renderMCPContent(blocks []mcp.ContentBlock) (text string, truncated string) {
 	notes := make([]string, 0, 2)
 	if len(blocks) > maxMCPContentParts {
@@ -483,41 +472,54 @@ func (r *Registry) mcpListResources(ctx context.Context, call tools.Call) tools.
 	if strings.TrimSpace(args.ServerName) == "" {
 		return tools.Errorf("server_name is required")
 	}
-
 	if err := checkMCPName("server_name", args.ServerName); err != nil {
 		return tools.Errorf("%v", err)
 	}
 
-	mgr := r.getMCPManager()
-	// Asked before the gate so that a surface with no manager keeps reporting
-	// the configuration fault it has, rather than a policy refusal for a
-	// listing that was never going to reach a server.
-	if err := mgr.Unavailable(); err != nil {
-		return tools.Errorf("listing resources on %s: %v", args.ServerName, err)
+	if r.deps.MCPBroker == nil {
+		if err := r.getMCPManager().Unavailable(); err != nil {
+			return tools.Errorf("listing resources on %s: %v", args.ServerName, err)
+		}
 	}
 
-	decision, refused := r.gateMCPAccess(ctx, "listing MCP resources",
-		mcpListResourcesTarget(args.ServerName))
+	decision, refused := r.gateMCPCapability(ctx, "listing MCP resources", "MCP resource policy decision",
+		policy.CapabilityRequest{Kind: policy.CapabilityMCPListResources, Server: args.ServerName})
 	if refused != nil {
 		return *refused
 	}
 
-	// Only now: Client spawns the server process, which is itself the effect
-	// the gate is there to decide about.
-	client, err := mgr.Client(ctx, args.ServerName)
+	if r.deps.MCPBroker != nil {
+		res, err := r.deps.MCPBroker.ListResources(ctx, args.ServerName)
+		if err != nil {
+			return annotate(tools.Errorf("listing resources on %s: %v", args.ServerName, err), decision)
+		}
+		payload := map[string]any{
+			"server":    args.ServerName,
+			"resources": res.Resources,
+		}
+		if res.Truncated {
+			payload["truncated"] = true
+		}
+		return annotate(ok(payload), decision)
+	}
+
+	client, err := r.getMCPManager().Client(ctx, args.ServerName)
 	if err != nil {
 		return annotate(tools.Errorf("accessing server %s: %v", args.ServerName, err), decision)
 	}
-
 	res, err := client.ListResources(ctx)
 	if err != nil {
 		return annotate(tools.Errorf("listing resources on %s: %v", args.ServerName, err), decision)
 	}
-
-	return annotate(ok(map[string]any{
+	bounded, truncated := broker.BoundResources(res, maxMCPResultBytes)
+	payload := map[string]any{
 		"server":    args.ServerName,
-		"resources": res,
-	}), decision)
+		"resources": bounded,
+	}
+	if truncated {
+		payload["truncated"] = true
+	}
+	return annotate(ok(payload), decision)
 }
 
 func (r *Registry) mcpReadResource(ctx context.Context, call tools.Call) tools.Result {
@@ -534,7 +536,6 @@ func (r *Registry) mcpReadResource(ctx context.Context, call tools.Call) tools.R
 	if strings.TrimSpace(args.URI) == "" {
 		return tools.Errorf("uri is required")
 	}
-
 	if err := checkMCPName("server_name", args.ServerName); err != nil {
 		return tools.Errorf("%v", err)
 	}
@@ -542,28 +543,50 @@ func (r *Registry) mcpReadResource(ctx context.Context, call tools.Call) tools.R
 		return tools.Errorf("%v", err)
 	}
 
-	mgr := r.getMCPManager()
-	// Asked before the gate, for the reason mcp_call_tool asks first: a
-	// missing manager is a configuration fault, not a policy refusal.
-	if err := mgr.Unavailable(); err != nil {
-		return tools.Errorf("reading resource %s on %s: %v", args.URI, args.ServerName, err)
+	if r.deps.MCPBroker == nil {
+		if err := r.getMCPManager().Unavailable(); err != nil {
+			return tools.Errorf("reading resource %s on %s: %v", args.URI, args.ServerName, err)
+		}
 	}
 
-	decision, refused := r.gateMCPAccess(ctx, "reading an MCP resource",
-		mcpReadResourceTarget(args.ServerName, args.URI))
+	decision, refused := r.gateMCPCapability(ctx, "reading an MCP resource", "MCP resource policy decision",
+		policy.CapabilityRequest{
+			Kind:   policy.CapabilityMCPReadResource,
+			Server: args.ServerName,
+			URI:    args.URI,
+		})
 	if refused != nil {
 		return *refused
 	}
 
-	contents, err := mgr.ReadResource(ctx, args.ServerName, args.URI)
-	if err != nil {
-		return annotate(tools.Errorf("reading resource %s on %s: %v", args.URI, args.ServerName, err),
-			decision)
+	if r.deps.MCPBroker != nil {
+		res, err := r.deps.MCPBroker.ReadResource(ctx, args.ServerName, args.URI)
+		if err != nil {
+			return annotate(tools.Errorf("reading resource %s on %s: %v", args.URI, args.ServerName, err), decision)
+		}
+		payload := map[string]any{
+			"server":   args.ServerName,
+			"uri":      args.URI,
+			"contents": res.Contents,
+		}
+		if res.Truncated {
+			payload["truncated"] = true
+		}
+		return annotate(ok(payload), decision)
 	}
 
-	return annotate(ok(map[string]any{
+	contents, err := r.getMCPManager().ReadResource(ctx, args.ServerName, args.URI)
+	if err != nil {
+		return annotate(tools.Errorf("reading resource %s on %s: %v", args.URI, args.ServerName, err), decision)
+	}
+	bounded, truncated := broker.BoundResourceContents(contents, maxMCPResultBytes)
+	payload := map[string]any{
 		"server":   args.ServerName,
 		"uri":      args.URI,
-		"contents": contents,
-	}), decision)
+		"contents": bounded,
+	}
+	if truncated {
+		payload["truncated"] = true
+	}
+	return annotate(ok(payload), decision)
 }

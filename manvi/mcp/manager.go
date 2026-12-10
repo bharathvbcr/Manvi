@@ -514,8 +514,11 @@ func (m *Manager) authorize(cfg ServerConfig) error {
 // readTrust reads the authorization list for this manager's repository. The
 // loader is a field only so that a test can count reads: one survey is one read.
 func (m *Manager) readTrust() trustStore {
-	if m.trustLoader != nil {
-		return m.trustLoader(m.root)
+	m.mu.RLock()
+	loader := m.trustLoader
+	m.mu.RUnlock()
+	if loader != nil {
+		return loader(m.root)
 	}
 	return loadTrustStore(m.root)
 }
@@ -667,6 +670,89 @@ type Manager struct {
 	closed bool
 	// flights is the connection in progress for each server name. See Client.
 	flights map[string]*flight
+	// onToolsChanged, when set, is invoked asynchronously whenever a running
+	// server emits notifications/tools/list_changed.
+	onToolsChanged func(serverName string)
+}
+
+// SetOnToolsChanged registers a callback notified whenever any connected server
+// emits notifications/tools/list_changed.
+func (m *Manager) SetOnToolsChanged(fn func(serverName string)) {
+	m.mu.Lock()
+	m.onToolsChanged = fn
+	clients := make(map[string]*Client, len(m.clients))
+	for name, c := range m.clients {
+		clients[name] = c
+	}
+	m.mu.Unlock()
+	for name, c := range clients {
+		srv := name
+		if fn != nil {
+			c.SetOnToolsChanged(func() { fn(srv) })
+		} else {
+			c.SetOnToolsChanged(nil)
+		}
+	}
+}
+
+// AttachTrustWatcher binds a TrustWatcher to this manager so trust checks use
+// the watcher's verified in-memory snapshot instead of re-reading mcp-trust.json
+// from disk on every call.
+func (m *Manager) AttachTrustWatcher(w *TrustWatcher) {
+	if w == nil {
+		return
+	}
+	m.mu.Lock()
+	m.trustLoader = func(string) trustStore {
+		return w.Snapshot()
+	}
+	m.mu.Unlock()
+}
+
+// ReconcileTrust checks every currently running server against the latest trust
+// store snapshot and immediately terminates any server whose authorization was
+// revoked or cannot be verified (fail-closed). Returns the sorted names of
+// servers that were terminated.
+func (m *Manager) ReconcileTrust() []string {
+	store := m.readTrust()
+	m.mu.RLock()
+	type running struct {
+		name   string
+		cfg    ServerConfig
+		client *Client
+	}
+	active := make([]running, 0, len(m.clients))
+	for name, c := range m.clients {
+		if cfg, ok := m.configs[name]; ok {
+			active = append(active, running{name: name, cfg: cfg, client: c})
+		}
+	}
+	m.mu.RUnlock()
+
+	var revoked []string
+	for _, r := range active {
+		if err := m.authorizeWith(r.cfg, store); err != nil {
+			m.dropClient(r.name, r.client)
+			revoked = append(revoked, r.name)
+		}
+	}
+	sort.Strings(revoked)
+	return revoked
+}
+
+// IsAuthorized reports whether the named registered server is currently
+// authorized under this manager's trust store without starting the server.
+func (m *Manager) IsAuthorized(name string) bool {
+	if !m.Enabled() {
+		return false
+	}
+	m.mu.RLock()
+	cfg, ok := m.configs[name]
+	m.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return m.authorizeWith(cfg, m.readTrust()) == nil
 }
 
 // flight is one connection being made. Callers that arrive while it is in
@@ -1432,7 +1518,12 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 		return previous, nil
 	}
 	m.clients[name] = client
+	cb := m.onToolsChanged
 	m.mu.Unlock()
+	if cb != nil {
+		srv := name
+		client.SetOnToolsChanged(func() { cb(srv) })
+	}
 
 	// The client just displaced is dead — its stdout ended — and it has to be
 	// closed here, because this is the last reference to it. Dead stdout is not

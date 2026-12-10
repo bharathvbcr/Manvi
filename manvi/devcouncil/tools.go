@@ -37,6 +37,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/fetch"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/mcp/broker"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -112,6 +113,10 @@ type Deps struct {
 	// default location the configuration did not name.
 	ArtifactsErr     error
 	MCP              *mcp.Manager
+	// MCPBroker, when set, connects this tool surface to the persistent local
+	// MCP catalog broker for warm server reuse, bounded replies, and live
+	// tools.Registry catalog synchronization.
+	MCPBroker        *broker.Client
 	SubagentRegistry *agents.Registry
 	SubagentMgr      *agents.InstanceManager
 	QuestionAsker    QuestionAsker
@@ -164,6 +169,9 @@ type Registry struct {
 	// written is the paths this session wrote and the index generation current
 	// at each write; see writeimpact.go.
 	written writtenSet
+	// mcpSyncMu guards syncedMCPServers when live broker catalog snapshots arrive.
+	mcpSyncMu        sync.Mutex
+	syncedMCPServers map[string]bool
 }
 
 // New builds the tool surface.
@@ -226,6 +234,11 @@ func (r *Registry) Register(reg *tools.Registry) error {
 		}
 		if err := reg.Register(t); err != nil {
 			return err
+		}
+	}
+	if r.deps.MCPBroker != nil {
+		if err := r.deps.MCPBroker.Subscribe(context.Background(), r.ApplyBrokerCatalog); err != nil {
+			return fmt.Errorf("devcouncil: subscribing to MCP catalog broker: %w", err)
 		}
 	}
 	return nil

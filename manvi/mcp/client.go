@@ -127,9 +127,19 @@ type Client struct {
 	// coalesceKey and coalesceCount describe a run of identical-kind records
 	// currently held in the last slot of serverErrors, so a server repeating
 	// one kind of notice produces one entry and a count.
-	coalesceKey   string
-	coalesceCount int
-	errMu         sync.Mutex
+	coalesceKey      string
+	coalesceCount    int
+	errMu            sync.Mutex
+	onToolsChangedMu sync.RWMutex
+	onToolsChanged   func()
+}
+
+// SetOnToolsChanged registers a callback invoked asynchronously whenever the
+// server emits a notifications/tools/list_changed notification.
+func (c *Client) SetOnToolsChanged(fn func()) {
+	c.onToolsChangedMu.Lock()
+	c.onToolsChanged = fn
+	c.onToolsChangedMu.Unlock()
 }
 
 const (
@@ -807,13 +817,21 @@ func (c *Client) answerServerFrame(line []byte, method string) {
 		} `json:"params"`
 	}
 	if json.Unmarshal(line, &probe) != nil || len(probe.ID) == 0 || string(probe.ID) == "null" {
-		if method == "notifications/cancelled" {
+		switch method {
+		case "notifications/cancelled":
 			// The server abandoned a request it issued, in its own id space, so
 			// it says nothing about any Call of ours and is never matched
 			// against pending ids; the spec asks only that the reason be logged.
 			c.recordCoalesced("inbound-cancelled", fmt.Sprintf("server %s cancelled its request %q: %q",
 				c.Name(), truncateTo(strings.TrimSpace(string(probe.Params.RequestID)), unroutablePreview),
 				truncateTo(strings.TrimSpace(probe.Params.Reason), unroutablePreview)))
+		case "notifications/tools/list_changed":
+			c.onToolsChangedMu.RLock()
+			fn := c.onToolsChanged
+			c.onToolsChangedMu.RUnlock()
+			if fn != nil {
+				go fn()
+			}
 		}
 		return
 	}

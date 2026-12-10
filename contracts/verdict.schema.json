@@ -96,7 +96,11 @@
         "command.harness_only",
         "command.operand.unverifiable",
         "path.engine_unavailable",
-        "command.engine_unavailable"
+        "command.engine_unavailable",
+        "capability.malformed",
+        "capability.no_lease",
+        "capability.not_allowed",
+        "capability.engine_unavailable"
       ]
     },
     "severityByRule": {
@@ -131,7 +135,11 @@
         "command.harness_only": { "const": "hard" },
         "command.operand.unverifiable": { "const": "hard" },
         "path.engine_unavailable": { "const": "hard" },
-        "command.engine_unavailable": { "const": "hard" }
+        "command.engine_unavailable": { "const": "hard" },
+        "capability.malformed": { "const": "hard" },
+        "capability.no_lease": { "const": "soft" },
+        "capability.not_allowed": { "const": "soft" },
+        "capability.engine_unavailable": { "const": "hard" }
       }
     },
     "classification": {

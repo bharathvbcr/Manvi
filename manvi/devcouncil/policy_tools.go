@@ -151,7 +151,7 @@ func (r *Registry) decisionPayload(d policy.Decision) map[string]any {
 			payload["note"] = "no task is checked out; checkout first, " +
 				"or request an override if this write belongs to no task"
 
-		case d.Rule == policy.RuleCommandNoLease:
+		case d.Rule == policy.RuleCommandNoLease || d.Rule == policy.RuleCapabilityNoLease:
 			// The command-gate twin of task.absent, and it gets the same
 			// answer. It used to reach the override branch, where the command
 			// line was passed as a path to a tool that first demands the very
@@ -164,7 +164,7 @@ func (r *Registry) decisionPayload(d policy.Decision) map[string]any {
 			payload["note"] = "shell commands need a lease; check out the task first. " +
 				"Reading the repository does not: " + ungatedToolSentence
 
-		case policy.IsCommandRule(d.Rule) && agentMay:
+		case (policy.IsCommandRule(d.Rule) || policy.IsCapabilityRule(d.Rule)) && agentMay:
 			// Reachable only when an operator set grants.agent.allow_commands.
 			// The subject is named `command`, because that is what it is.
 			payload["suggested_tool"] = "devcouncil_request_override"
@@ -173,7 +173,7 @@ func (r *Registry) decisionPayload(d policy.Decision) map[string]any {
 				"reason": "explain why this command is necessary",
 			}
 
-		case policy.IsCommandRule(d.Rule):
+		case policy.IsCommandRule(d.Rule) || policy.IsCapabilityRule(d.Rule):
 			// No agent-issued grant clears this, so no agent tool is named. The
 			// previous code named one anyway: the agent called it, was told
 			// "granted" for a file-scope rule it had not hit, had the command

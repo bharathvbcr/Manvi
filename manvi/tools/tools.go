@@ -269,6 +269,10 @@ type Tool struct {
 	// all three are marked ReadOnly. A tool added later is therefore outside
 	// every batch until someone decides it belongs.
 	Batchable bool
+	// MCPServer, when non-empty, identifies this tool as a dynamically synced
+	// MCP tool owned by the named MCP server. Native tools leave this empty and
+	// cannot be overwritten or removed by MCP catalog sync operations.
+	MCPServer string
 }
 
 // PreExecute is the waterfall event for the pre-execute stage. A listener may
@@ -401,6 +405,77 @@ func (r *Registry) Register(t Tool) error {
 		r.active[t.Schema.Name] = true
 	}
 	return nil
+}
+
+// Upsert registers a tool or updates an existing tool's schema and handler in
+// place. If the tool was already active under dynamic mode, it stays active.
+func (r *Registry) Upsert(t Tool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t.Schema.Name == "" {
+		return fmt.Errorf("tools: tool has no name")
+	}
+	if t.Handler == nil {
+		return fmt.Errorf("tools: %q has no handler", t.Schema.Name)
+	}
+	_, existed := r.tools[t.Schema.Name]
+	r.tools[t.Schema.Name] = t
+	if !existed && r.dynamicMode && (!t.Extended || t.Group == GroupCore) {
+		r.active[t.Schema.Name] = true
+	}
+	return nil
+}
+
+// Unregister removes named tools from both the registry and the active set.
+func (r *Registry) Unregister(names ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, name := range names {
+		delete(r.tools, name)
+		delete(r.active, name)
+	}
+}
+
+// SyncMCPServerTools reconciles the dynamically registered MCP tools for a
+// single server: adds new tools, updates changed schemas in place (preserving
+// active status), and removes tools no longer exposed by that server. Native
+// tools (MCPServer == "") are never overwritten or removed.
+func (r *Registry) SyncMCPServerTools(server string, serverTools []Tool) {
+	if server == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	keep := make(map[string]bool, len(serverTools))
+	for _, t := range serverTools {
+		if t.Schema.Name == "" || t.Handler == nil {
+			continue
+		}
+		if existing, exists := r.tools[t.Schema.Name]; exists && existing.MCPServer == "" {
+			// Never overwrite a native tool.
+			continue
+		}
+		t.MCPServer = server
+		t.Group = GroupMCP
+		t.Extended = true
+		t.ThirdParty = true
+		r.tools[t.Schema.Name] = t
+		keep[t.Schema.Name] = true
+	}
+
+	for name, existing := range r.tools {
+		if existing.MCPServer == server && !keep[name] {
+			delete(r.tools, name)
+			delete(r.active, name)
+		}
+	}
+}
+
+// RemoveMCPServerTools immediately removes all dynamically registered tools
+// belonging to the named MCP server (e.g., on trust revocation).
+func (r *Registry) RemoveMCPServerTools(server string) {
+	r.SyncMCPServerTools(server, nil)
 }
 
 // EnableDynamic turns on dynamic tool activation mode and activates the initial set of tools.

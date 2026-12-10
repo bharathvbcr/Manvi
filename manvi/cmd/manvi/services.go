@@ -11,6 +11,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/fetch"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/mcp/broker"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -21,6 +22,7 @@ const (
 	svcBus       = "cx.bus"
 	svcFetch     = "cx.fetch"
 	svcMCP       = "cx.mcp"
+	svcMCPBroker = "cx.mcp.broker"
 	svcArtifacts = "cx.artifacts"
 	svcTools     = "cx.tools"
 	svcLLM       = "cx.llm"
@@ -50,6 +52,7 @@ type harnessCore struct {
 	bus       *bus.Bus
 	fetch     *fetch.Client
 	mcp       *mcp.Manager
+	mcpBroker *broker.Client
 	artifacts *artifacts.Store
 	// artifactsErr is why artifacts is nil: the configured state directory was
 	// refused. It travels to the tool registry, which fails closed with it
@@ -70,7 +73,7 @@ func (c *harnessCore) Provides() []string {
 	return nil
 }
 func (c *harnessCore) Deps() []string {
-	return []string{svcBus, svcFetch, svcMCP, svcArtifacts, svcTools}
+	return []string{svcBus, svcFetch, svcMCP, svcMCPBroker, svcArtifacts, svcTools}
 }
 
 func (c *harnessCore) Apply(cx *plugin.Ctx) (plugin.Dispose, error) {
@@ -82,6 +85,9 @@ func (c *harnessCore) Apply(cx *plugin.Ctx) (plugin.Dispose, error) {
 		return nil, err
 	}
 	if c.mcp, err = plugin.Resolve[*mcp.Manager](cx, svcMCP); err != nil {
+		return nil, err
+	}
+	if c.mcpBroker, err = plugin.Resolve[*broker.Client](cx, svcMCPBroker); err != nil {
 		return nil, err
 	}
 	provision, err := plugin.Resolve[artifactProvision](cx, svcArtifacts)
@@ -159,6 +165,28 @@ func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
 				}
 				return func() error {
 					mgr.CloseAll()
+					return nil
+				}, nil
+			},
+		},
+		&servicePlugin{
+			name:     "mcp-broker",
+			provides: []string{svcMCPBroker},
+			apply: func(cx *plugin.Ctx) (plugin.Dispose, error) {
+				client, err := connectMCPBroker(reg, root)
+				if err != nil {
+					return nil, err
+				}
+				if err := cx.Provide(svcMCPBroker, client); err != nil {
+					if client != nil {
+						_ = client.Close()
+					}
+					return nil, err
+				}
+				return func() error {
+					if client != nil {
+						return client.Close()
+					}
 					return nil
 				}, nil
 			},

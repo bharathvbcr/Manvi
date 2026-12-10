@@ -560,6 +560,8 @@ func run(out, notes io.Writer, args []string) error {
 		return probe(context.Background(), out, reg, args[1:])
 	case "serve":
 		return serveCommandNotes(out, notes, reg, args[1:])
+	case "mcp-broker":
+		return mcpBrokerCommand(out, args[1:])
 	case "logo":
 		return showLogo(out, args[1:])
 	case "logs":
