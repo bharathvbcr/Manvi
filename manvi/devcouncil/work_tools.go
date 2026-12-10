@@ -1253,6 +1253,41 @@ func (r *Registry) workTools() []tools.Tool {
 			return fn(ctx, r.sessionFor(ctx), call)
 		}
 	}
+	workErr := func(allowed ...string) func(context.Context, tools.Call, tools.Result) tools.Result {
+		return func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+			if _, refused := checkFields(call.Arguments, allowed...); refused != nil {
+				return *refused
+			}
+			return refuse("invalid_arguments", errRes.Text)
+		}
+	}
+	updateErr := func(ctx context.Context, call tools.Call, errRes tools.Result) tools.Result {
+		fields, refused := checkFields(call.Arguments, "id", "expected_revision", "status", "tick", "log", "related_item_id")
+		if refused != nil {
+			return *refused
+		}
+		var args updateArgs
+		for key, into := range map[string]any{
+			"id": &args.ID, "expected_revision": &args.ExpectedRevision, "status": &args.Status,
+			"tick": &args.Tick, "log": &args.Log, "related_item_id": &args.RelatedItemID,
+		} {
+			if refused := decodeField(fields, key, into); refused != nil {
+				return *refused
+			}
+		}
+		if args.Status != "" && args.Status != "in_progress" && args.Status != "review" {
+			return refuse("status_refused",
+				"an agent may move its own task to in_progress or review only; done is a person's acceptance and is never an agent's move",
+				"status", args.Status)
+		}
+		if args.ID != "" {
+			if _, refused := api.live(ctx, r.sessionFor(ctx)); refused != nil {
+				return *refused
+			}
+			return refuse("not_own_task", "an agent writes only the task it holds; to propose work on another task, create a proposed task in the backlog")
+		}
+		return refuse("invalid_arguments", errRes.Text)
+	}
 	idSchema := `{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`
 	return []tools.Tool{
 		{
@@ -1263,6 +1298,7 @@ func (r *Registry) workTools() []tools.Tool {
 				InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 			},
 			ReadOnly: true, Group: tools.GroupTask, Extended: true, Handler: handle(api.list),
+			OnValidationError: workErr(),
 		},
 		{
 			Schema: llm.ToolSchema{
@@ -1271,6 +1307,7 @@ func (r *Registry) workTools() []tools.Tool {
 				InputSchema: json.RawMessage(idSchema),
 			},
 			ReadOnly: true, Group: tools.GroupTask, Extended: true, Handler: handle(api.get),
+			OnValidationError: workErr("id"),
 		},
 		{
 			Schema: llm.ToolSchema{
@@ -1279,6 +1316,7 @@ func (r *Registry) workTools() []tools.Tool {
 				InputSchema: json.RawMessage(idSchema),
 			},
 			ReadOnly: true, Group: tools.GroupTask, Extended: true, Handler: handle(api.brief),
+			OnValidationError: workErr("id"),
 		},
 		{
 			Schema: llm.ToolSchema{
@@ -1287,6 +1325,7 @@ func (r *Registry) workTools() []tools.Tool {
 				InputSchema: json.RawMessage(idSchema),
 			},
 			ReadOnly: true, Group: tools.GroupTask, Extended: true, Handler: handle(api.history),
+			OnValidationError: workErr("id"),
 		},
 		{
 			Schema: llm.ToolSchema{
@@ -1298,7 +1337,8 @@ func (r *Registry) workTools() []tools.Tool {
 				InputSchema: json.RawMessage(`{"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"},"checklist":{"type":"array","items":{"type":"string"}}},"required":["title"],"additionalProperties":false}`),
 			},
 			Group: tools.GroupTask, Extended: true, Handler: handle(api.create),
-			Requires: []string{"devcouncil_checkout_task"},
+			OnValidationError: workErr("title", "description", "checklist"),
+			Requires:          []string{"devcouncil_checkout_task"},
 		},
 		{
 			Schema: llm.ToolSchema{
@@ -1309,7 +1349,8 @@ func (r *Registry) workTools() []tools.Tool {
 				InputSchema: json.RawMessage(`{"type":"object","properties":{"expected_revision":{"type":"integer"},"status":{"type":"string","enum":["in_progress","review"]},"tick":{"type":"array","items":{"type":"integer"}},"log":{"type":"string"},"related_item_id":{"type":"string"}},"required":["expected_revision"],"additionalProperties":false}`),
 			},
 			Group: tools.GroupTask, Extended: true, Handler: handle(api.update),
-			Requires: []string{"devcouncil_checkout_task"},
+			OnValidationError: updateErr,
+			Requires:          []string{"devcouncil_checkout_task"},
 		},
 	}
 }

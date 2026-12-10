@@ -27,6 +27,15 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `tools.Registry`: compiles every tool's `InputSchema` at registration time
+  with `github.com/santhosh-tekuri/jsonschema/v6` and validates call arguments
+  before handler execution (including `devcouncil_batch` and `devcouncil_script`
+  via `Registry.ValidateCall`), rejecting missing required fields, unknown keys,
+  wrong types, enum/range violations, duplicate JSON keys, trailing tokens, and
+  `null` payloads with concise single-paragraph errors. Every native tool object
+  schema declaring `properties` now sets `"additionalProperties": false` (while
+  keeping free-form `mcp_call_tool.arguments` and `devcouncil_batch.calls[].args`
+  open), enforced by `TestNativeToolSchemasRequireAdditionalPropertiesFalse`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
