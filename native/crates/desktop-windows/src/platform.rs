@@ -2,13 +2,13 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, Node, Observation, Receipt, ResolvedTarget, Result, Screenshot, VisualAnchor,
-    VisualMatch, Window, WorkerRequest, bounded_text, err, now_ms, revalidate_visual, same_target,
-    validate_state,
+    MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
+    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err, now_ms, revalidate_visual,
+    same_target, state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
-use std::{ffi::c_void, io::Cursor, mem::size_of};
+use std::{ffi::c_void, io::Cursor, mem::size_of, thread, time::Duration};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, E_POINTER, FILETIME, HWND, LPARAM, POINT, RECT},
@@ -824,7 +824,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             let expected = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            let window = window_info(hwnd(expected.window_id)?)?;
+            let mut window = window_info(hwnd(expected.window_id)?)?;
             if window.process_identity != expected.process_identity {
                 return Err(err(
                     "process_changed",
@@ -833,14 +833,31 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             }
             let tree_at_ms = now_ms();
             let (nodes, complete) = automation.tree(&window)?;
+            thread::sleep(Duration::from_millis(OBSERVE_SETTLE_MS));
             let screenshot = capture(&window)?;
             let after = window_info(hwnd(window.window_id)?)?;
-            if !after.bounds.near(window.bounds, 1.0) {
+            if after.process_identity != window.process_identity
+                || !after.bounds.near(window.bounds, 0.0)
+                || after.scale != window.scale
+            {
                 return Err(err(
                     "observation_inconsistent",
-                    "Window moved during capture",
+                    "Window geometry changed between accessibility and image capture",
                 ));
             }
+            let (stable_nodes, stable_complete) = automation.tree(&window)?;
+            if complete != stable_complete
+                || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
+            {
+                return Err(err(
+                    "observation_inconsistent",
+                    format!(
+                        "Accessibility state changed between two scoped captures: {}",
+                        state_difference(&nodes, &stable_nodes)
+                    ),
+                ));
+            }
+            window.foreground = after.foreground;
             serde_json::to_value(Observation {
                 observation_id: String::new(),
                 epoch: 0,
