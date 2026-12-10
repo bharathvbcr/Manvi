@@ -845,13 +845,10 @@ func (r *Registry) authorisingTask(ctx context.Context, verb string) (*dc.Task, 
 		return nil, &res
 	}
 	if !valid {
-		return nil, &tools.Result{
-			Text: fmt.Sprintf("lease on %s is no longer valid; check the task out again before %s",
-				state.TaskID, verb),
-			IsError:  true,
-			Rule:     "lease.invalid",
-			Severity: "hard",
-		}
+		res := tools.Refuse("lease.invalid", "hard",
+			"lease on %s is no longer valid; check the task out again before %s",
+			state.TaskID, verb)
+		return nil, &res
 	}
 	task, err := r.currentTask(ctx)
 	if err != nil {

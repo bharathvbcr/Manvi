@@ -1822,8 +1822,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 	// qualifications it also carries; under a disabled hard-rule set an
 	// enforcing soft rule can refuse a call whose Degraded list is not
 	// empty, and that is still a denial.
-	switch {
-	case result.PipelinePanic != "":
+	if result.PipelinePanic != "" {
 		// Ahead of Qualified: a stage that could not finish did not
 		// allow anything, and "allowed but not on the rules alone" is
 		// the opposite of what happened.
@@ -1842,22 +1841,42 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		}); err != nil {
 			return err
 		}
-	case result.Blocked:
-		out.Denied++
-		if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
-			ToolCallID: id, Tool: name,
-			Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
-		}); err != nil {
-			return err
+	} else {
+		// Multi-target tools (such as an all-servers MCP survey) attach one
+		// Denial per refused target. Recording result.Denials when non-empty
+		// and falling back to the scalar result.Blocked otherwise avoids
+		// double-counting when both are set.
+		if len(result.Denials) > 0 {
+			for _, d := range result.Denials {
+				out.Denied++
+				if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
+					ToolCallID: id, Tool: name,
+					Rule: d.Rule, Severity: d.Severity, Reason: d.Reason,
+				}); err != nil {
+					return err
+				}
+			}
+		} else if result.Blocked {
+			out.Denied++
+			if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
+				ToolCallID: id, Tool: name,
+				Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
+			}); err != nil {
+				return err
+			}
 		}
-	case result.Qualified():
-		out.Qualified++
-		if _, err := l.log.Append(session.PolicyQualified, session.QualificationData{
-			ToolCallID: id, Tool: name,
-			Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
-			Demoted: result.Demoted, Widened: result.Widened, Degraded: result.Degraded,
-		}); err != nil {
-			return err
+		// Keep PolicyQualified recording intact when a partial multi-target
+		// call has both qualified allows and target refusals, while still
+		// excluding fully blocked calls that also carry Degraded notes.
+		if !result.Blocked && result.Qualified() {
+			out.Qualified++
+			if _, err := l.log.Append(session.PolicyQualified, session.QualificationData{
+				ToolCallID: id, Tool: name,
+				Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
+				Demoted: result.Demoted, Widened: result.Widened, Degraded: result.Degraded,
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	if result.GrantID != "" {

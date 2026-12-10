@@ -160,14 +160,26 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 	// two and be started without a gate decision.
 	survey := mgr.BeginSurvey()
 	refusedBy := make(map[string]string)
+	var denials []tools.Denial
+	gatedCount := 0
 	surveyed := make([]string, 0, len(names))
 	decided := make(map[string]bool, len(names))
 	var decisions []policy.Decision
 	for _, name := range names {
 		if survey.NeedsGate(name) {
-			decision, refused := r.gateMCPAccess(ctx, "listing MCP tools", mcpListToolsTarget(name))
+			gatedCount++
+			target := mcpListToolsTarget(name)
+			decision, refused := r.gateMCPAccess(ctx, "listing MCP tools", target)
 			if refused != nil {
 				refusedBy[name] = refused.Text
+				if refused.Blocked {
+					denials = append(denials, tools.Denial{
+						Rule:     refused.Rule,
+						Severity: refused.Severity,
+						Reason:   refused.Text,
+						Target:   target,
+					})
+				}
 				continue
 			}
 			decided[name] = true
@@ -181,8 +193,12 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 		return tools.Errorf("listing MCP tools: %v", err)
 	}
 	byName := make(map[string]mcp.ServerTools, len(listed))
+	succeeded := false
 	for _, entry := range listed {
 		byName[entry.Server] = entry
+		if entry.Error == "" {
+			succeeded = true
+		}
 	}
 	servers := make([]mcp.ServerTools, 0, len(names))
 	for _, name := range names {
@@ -194,6 +210,15 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 	}
 
 	result := ok(map[string]any{"servers": servers})
+	if len(denials) > 0 {
+		result.Denials = denials
+		if gatedCount > 0 && len(denials) == gatedCount && !succeeded {
+			result.IsError = true
+			result.Blocked = true
+			result.Rule = denials[0].Rule
+			result.Severity = denials[0].Severity
+		}
+	}
 	for _, decision := range decisions {
 		if !decision.Clean() {
 			// One result, several judgements: it carries the first that was not

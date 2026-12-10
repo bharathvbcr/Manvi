@@ -146,6 +146,11 @@ type Result struct {
 	// tells an operator a gate contained something when nothing was contained.
 	// Only the gate knows, so only the gate sets this.
 	Blocked bool
+	// Denials carries structured refusal records for tools that evaluate
+	// multiple gated targets in one call (such as an all-servers MCP survey).
+	// When non-empty, Loop.recordPolicy records one session.PolicyDenied event
+	// per entry instead of falling back to the single Blocked scalar.
+	Denials []Denial
 	// OnShown is a side effect the handler defers until the answer has reached
 	// the model whole. A handler running under a View (a batch that keeps only
 	// part of every answer) cannot know whether its answer survives the cut, so
@@ -212,9 +217,46 @@ func MergeWrites(have []string, truncated bool, add []string) ([]string, bool) {
 	return have, truncated
 }
 
+// Denial records one policy refusal produced during a tool call that evaluates
+// multiple gated targets in one invocation.
+type Denial struct {
+	Rule     string
+	Severity string
+	Reason   string
+	Target   string
+}
+
 // Errorf builds an error result.
 func Errorf(format string, args ...any) Result {
 	return Result{Text: fmt.Sprintf(format, args...), IsError: true}
+}
+
+// Refuse builds a canonical policy refusal result with IsError and Blocked
+// atomically set alongside Rule and Severity.
+func Refuse(rule, severity, format string, args ...any) Result {
+	return Result{
+		Text:     fmt.Sprintf(format, args...),
+		IsError:  true,
+		Blocked:  true,
+		Rule:     rule,
+		Severity: severity,
+	}
+}
+
+// RefuseJSON builds a canonical JSON-encoded policy refusal result with
+// IsError and Blocked atomically set alongside Rule and Severity.
+func RefuseJSON(rule, severity string, payload any) Result {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return Refuse(rule, severity, "encoding refusal: %v", err)
+	}
+	return Result{
+		Text:     string(data),
+		IsError:  true,
+		Blocked:  true,
+		Rule:     rule,
+		Severity: severity,
+	}
 }
 
 // Handler runs a tool.
@@ -942,12 +984,18 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 			for i, note := range result.Degraded {
 				result.Degraded[i] = hygiene.Escape(note)
 			}
+			for i, d := range result.Denials {
+				result.Denials[i].Reason = hygiene.EscapeResult(d.Reason)
+			}
 		}
 		// Scrubbed last, on the named return, so every way out of this function
 		// is covered: the ordinary path, a listener short-circuit, a refusal, a
 		// post-execute rewrite, and the panic recovery immediately above. A
 		// credential in a panic message is still a credential.
 		result.Text = r.scrubText(result.Text)
+		for i, d := range result.Denials {
+			result.Denials[i].Reason = r.scrubText(d.Reason)
+		}
 		if len(result.Content) > 0 {
 			if result.Text != "" {
 				result = Errorf("tool result cannot contain both Text and Content")
