@@ -54,6 +54,12 @@ under **Unreleased** in the same commit as the code.
   before opening or counting, eliminating up to 512-subprocess partitioning and
   the 512-target fan-out refusal on wide directories. Older `dcgrep` binaries
   without `exclude_paths` fall back safely to partitioned search.
+- `docs/04-visual-architecture-guide.html`: fixed narrow-viewport horizontal
+  overflow (WCAG 2.2 SC 1.4.10) with responsive CSS grid/flex/code reflow rules,
+  transformed all four `table.matrix` tables into stacked mobile cards below
+  640px with `data-label` field labels and explicit ARIA table roles (WCAG 2.2
+  SC 1.3.1), and made the SQLite task-lease `pre.code` block keyboard focusable
+  with a visible `:focus-visible` outline (WCAG 2.2 SC 2.1.1 and SC 2.4.7).
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
