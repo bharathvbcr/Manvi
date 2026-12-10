@@ -1,9 +1,12 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -742,5 +745,68 @@ func TestProbeRefusesATimeoutThatWouldWedgeTheDispatcher(t *testing.T) {
 					responses[0].Error.Code, ErrBadRequest, responses[0].Error.Code)
 			}
 		})
+	}
+}
+
+type failWriter struct{ err error }
+
+func (f failWriter) Write([]byte) (int, error) { return 0, f.err }
+
+func TestServerAttachReusesStateAndResetsWriteError(t *testing.T) {
+	mod := newHoldModule()
+	srv := New(io.Discard, Options{HardRules: true, Modules: []Module{mod}})
+
+	// First attachment hits a write error on a lane op so laneErr is recorded.
+	writeErr := errors.New("broken pipe")
+	close(mod.release)
+	err := srv.Attach(context.Background(), strings.NewReader(`{"id":"1","op":"test.hold"}`+"\n"), failWriter{err: writeErr})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("first Attach err = %v, want %v", err, writeErr)
+	}
+
+	// Second attachment with a healthy writer must not inherit the stale laneErr.
+	var out bytes.Buffer
+	if err := srv.Attach(context.Background(), strings.NewReader(`{"id":"2","op":"hello"}`+"\n"), &out); err != nil {
+		t.Fatalf("second Attach inherited stale error: %v", err)
+	}
+	var resp Response
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("decode second Attach response %q: %v", out.String(), err)
+	}
+	if !resp.OK || resp.ID != "2" {
+		t.Fatalf("second Attach response: %+v", resp)
+	}
+}
+
+func TestServerAttachRejectsConcurrentAttachment(t *testing.T) {
+	srv := New(io.Discard, hostOpts())
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close(); _ = pr.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Attach(ctx, pr, io.Discard)
+	}()
+
+	// Wait until the first Attach holds attachMu.
+	waitFor(t, "first Attach to acquire attachMu", func() bool {
+		if srv.attachMu.TryLock() {
+			srv.attachMu.Unlock()
+			return false
+		}
+		return true
+	})
+
+	if err := srv.Attach(context.Background(), strings.NewReader(`{"id":"x","op":"hello"}`+"\n"), io.Discard); err == nil {
+		t.Fatal("concurrent Attach succeeded; expected single-writer rejection")
+	}
+
+	cancel()
+	_ = pw.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("first Attach returned %v", err)
 	}
 }

@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -153,9 +154,11 @@ type SocketServer struct {
 	pid      int
 	uid      uint32
 	opts     Options
+	server   *Server
 
 	mu      sync.Mutex
 	ctrl    *controller
+	queue   []*waiter
 	conns   map[net.Conn]struct{}
 	closing bool
 	wg      sync.WaitGroup
@@ -163,10 +166,20 @@ type SocketServer struct {
 
 // controller is the one connection that controls the server.
 type controller struct {
-	conn   net.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	conn               net.Conn
+	ctx                context.Context
+	cancel             context.CancelFunc
+	done               chan struct{}
+	draining           bool
+	disconnectDraining bool
+	takeoverDraining   bool
+}
+
+// waiter is a non-controlling connection queued for FIFO handover promotion.
+type waiter struct {
+	conn     *net.UnixConn
+	promoted chan struct{}
+	ctrl     *controller // guarded by SocketServer.mu
 }
 
 // ListenSocket checks the path and its directory, binds the socket and returns
@@ -194,11 +207,14 @@ func ListenSocket(ctx context.Context, cfg SocketConfig) (*SocketServer, error) 
 	s := &SocketServer{cfg: cfg, path: path, pid: os.Getpid(), uid: uid, conns: map[net.Conn]struct{}{}}
 	s.opts = cfg.Options
 	s.opts.Modules = append(append([]Module(nil), cfg.Options.Modules...), ControlModule{Control: s})
-	// The options are validated once, here: a configuration that cannot serve a
-	// request would otherwise be discovered by each client, one connection at a time.
-	if trial := New(io.Discard, s.opts); trial.configErr != nil {
-		return nil, fmt.Errorf("configure host plane: %w", trial.configErr)
+	// Build the persistent host-plane Server once for the lifetime of this
+	// SocketServer so chat ledgers, calibrators, capability probes, and graph
+	// caches survive across controller reconnects and takeovers.
+	srv := New(io.Discard, s.opts)
+	if srv.configErr != nil {
+		return nil, fmt.Errorf("configure host plane: %w", srv.configErr)
 	}
+	s.server = srv
 	if s.owner, err = managedOwnerID(); err != nil {
 		return nil, err
 	}
@@ -341,13 +357,28 @@ func (s *SocketServer) OwnerID() string { return s.owner }
 func (s *SocketServer) Status() ServeStatusResult { return s.status(true) }
 
 func (s *SocketServer) status(controller bool) ServeStatusResult {
+	s.mu.Lock()
+	hasCtrl := s.ctrl != nil
+	state := ControllerStateNone
+	if s.ctrl != nil {
+		if s.ctrl.draining {
+			state = ControllerStateDraining
+		} else {
+			state = ControllerStateActive
+		}
+	}
+	waiting := len(s.queue)
+	s.mu.Unlock()
 	return ServeStatusResult{
-		Protocol:   ProtocolVersion,
-		OwnerID:    s.owner,
-		ProcessID:  s.pid,
-		Controller: controller,
-		Jobs:       s.cfg.Managed.Jobs(),
-		IdleExitMS: s.cfg.IdleExit.Milliseconds(),
+		Protocol:        ProtocolVersion,
+		OwnerID:         s.owner,
+		ProcessID:       s.pid,
+		Controller:      controller,
+		HasController:   hasCtrl,
+		ControllerState: state,
+		WaitingClients:  waiting,
+		Jobs:            s.cfg.Managed.Jobs(),
+		IdleExitMS:      s.cfg.IdleExit.Milliseconds(),
 	}
 }
 
@@ -506,23 +537,37 @@ func (s *SocketServer) handle(ctx context.Context, conn *net.UnixConn) {
 		return
 	}
 	reader := bufio.NewReaderSize(conn, 64<<10)
-	ctrl := s.claim(ctx, conn)
+	ctrl, w := s.claimOrEnqueue(ctx, conn)
+	var stream io.Reader = reader
 	if ctrl == nil {
-		if ctrl = s.serveWaiting(ctx, conn, reader); ctrl == nil {
+		if w == nil {
+			return
+		}
+		ctrl, stream = s.serveWaiting(ctx, w, reader)
+		if ctrl == nil {
 			return
 		}
 	}
-	s.control(ctrl, reader)
+	s.control(ctx, ctrl, stream)
 }
 
-// claim makes conn the controller if the slot is free.
-func (s *SocketServer) claim(ctx context.Context, conn net.Conn) *controller {
+// claimOrEnqueue atomically makes conn the controller when the slot is free
+// and no waiters are ahead of it, or appends conn to the FIFO handover queue.
+func (s *SocketServer) claimOrEnqueue(ctx context.Context, conn *net.UnixConn) (*controller, *waiter) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctrl != nil || s.closing {
-		return nil
+	if s.closing {
+		return nil, nil
 	}
-	return s.claimLocked(ctx, conn)
+	if s.ctrl == nil && len(s.queue) == 0 {
+		return s.claimLocked(ctx, conn), nil
+	}
+	w := &waiter{
+		conn:     conn,
+		promoted: make(chan struct{}),
+	}
+	s.queue = append(s.queue, w)
+	return nil, w
 }
 
 func (s *SocketServer) claimLocked(ctx context.Context, conn net.Conn) *controller {
@@ -532,24 +577,99 @@ func (s *SocketServer) claimLocked(ctx context.Context, conn net.Conn) *controll
 	return c
 }
 
-// control serves the controlling client until it is gone, then frees the slot.
-// The slot is freed only after Serve has returned, which is after every request
-// the client left in flight has been answered or cancelled.
-func (s *SocketServer) control(c *controller, reader *bufio.Reader) {
+func (s *SocketServer) removeWaiterLocked(w *waiter) {
+	for i, queued := range s.queue {
+		if queued == w {
+			s.queue = append(s.queue[:i], s.queue[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *SocketServer) moveWaiterToFrontLocked(w *waiter) {
+	for i, queued := range s.queue {
+		if queued == w {
+			if i == 0 {
+				return
+			}
+			copy(s.queue[1:i+1], s.queue[0:i])
+			s.queue[0] = w
+			return
+		}
+	}
+	s.queue = append([]*waiter{w}, s.queue...)
+}
+
+// promoteNextLocked hands the free controller slot to the head of the FIFO
+// queue and wakes its waiting read loop. Caller holds s.mu.
+func (s *SocketServer) promoteNextLocked(ctx context.Context) {
+	if s.closing || s.ctrl != nil || len(s.queue) == 0 {
+		return
+	}
+	w := s.queue[0]
+	s.queue = s.queue[1:]
+	c := s.claimLocked(ctx, w.conn)
+	w.ctrl = c
+	_ = w.conn.SetReadDeadline(time.Unix(1, 0))
+	close(w.promoted)
+}
+
+func (s *SocketServer) releaseController(ctx context.Context, c *controller) {
+	c.cancel()
+	s.mu.Lock()
+	if s.ctrl == c {
+		s.ctrl = nil
+		s.promoteNextLocked(ctx)
+	}
+	s.mu.Unlock()
+	close(c.done)
+}
+
+func (s *SocketServer) dequeueOrClaim(w *waiter) *controller {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if w.ctrl != nil {
+		return w.ctrl
+	}
+	s.removeWaiterLocked(w)
+	return nil
+}
+
+func (s *SocketServer) promotedCtrl(w *waiter) *controller {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return w.ctrl
+}
+
+// control serves the controlling client until it is gone, then frees the slot
+// and promotes the next queued waiter. The slot is freed only after Attach has
+// returned, which is after every request the client left in flight has been
+// answered or cancelled.
+func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Reader) {
+	// Clear any waiting or promotion-wakeup deadline before attaching.
+	_ = c.conn.SetReadDeadline(time.Time{})
 	var grace *time.Timer
 	var mu sync.Mutex
-	// Read here, not where the stream ends: that is a goroutine Serve does not wait
-	// for, and the knob is a variable only so that a test can shorten it.
+	// Read here, not where the stream ends: that is a goroutine Attach does not
+	// wait for, and the knob is a variable only so that a test can shorten it.
 	wait := disconnectGrace
 	watched := &endWatch{r: reader, onEnd: func() {
 		// The stream is over, so the requests still running have nobody to
-		// answer unless the peer only half-closed. Give it the grace, then cancel.
+		// answer unless the peer only half-closed. Mark the controller draining
+		// and give it the grace before cancelling.
+		s.mu.Lock()
+		if s.ctrl == c {
+			c.draining = true
+			if !c.takeoverDraining {
+				c.disconnectDraining = true
+			}
+		}
+		s.mu.Unlock()
 		mu.Lock()
 		defer mu.Unlock()
 		grace = time.AfterFunc(wait, c.cancel)
 	}}
-	srv := New(stallWriter{c.conn}, s.opts)
-	if err := srv.Serve(c.ctx, watched); err != nil && c.ctx.Err() == nil {
+	if err := s.server.Attach(c.ctx, watched, stallWriter{c.conn}); err != nil && c.ctx.Err() == nil {
 		s.logf("the controlling client's stream failed: %v", err)
 	}
 	mu.Lock()
@@ -557,31 +677,71 @@ func (s *SocketServer) control(c *controller, reader *bufio.Reader) {
 		grace.Stop()
 	}
 	mu.Unlock()
-	c.cancel()
-	s.mu.Lock()
-	if s.ctrl == c {
-		s.ctrl = nil
-	}
-	s.mu.Unlock()
-	close(c.done)
+	s.releaseController(ctx, c)
 }
 
-// serveWaiting answers a connection that is not the controller. It returns the
-// controller this connection has become by serve.takeover, or nil once the
-// connection is to be closed.
-func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, reader *bufio.Reader) *controller {
+// serveWaiting answers a connection that is queued for handover. It returns
+// the promoted controller and the reader (with any buffered line replayed)
+// once the connection becomes the controller via FIFO promotion or
+// serve.takeover, or (nil, nil) when the connection is to be closed.
+func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufio.Reader) (*controller, io.Reader) {
+	conn := w.conn
 	for {
-		if err := conn.SetReadDeadline(time.Now().Add(waitingIdle)); err != nil {
-			return nil
+		s.mu.Lock()
+		if w.ctrl != nil {
+			c := w.ctrl
+			s.mu.Unlock()
+			_ = conn.SetReadDeadline(time.Time{})
+			return c, reader
 		}
-		line, _, err := readLine(reader, maxWaitingLine)
-		if err != nil || ctx.Err() != nil {
-			return nil
+		if err := conn.SetReadDeadline(time.Now().Add(waitingIdle)); err != nil {
+			s.removeWaiterLocked(w)
+			s.mu.Unlock()
+			return nil, nil
+		}
+		s.mu.Unlock()
+
+		line, partial, err := readWaitingLine(reader, maxWaitingLine)
+		if err != nil {
+			if c := s.promotedCtrl(w); c != nil {
+				// Promotion interrupted our read via a past deadline. Clear the
+				// deadline and replay any partial bytes into Server.Attach.
+				if ctx.Err() != nil {
+					s.releaseController(ctx, c)
+					return nil, nil
+				}
+				if conn.SetReadDeadline(time.Time{}) != nil {
+					s.releaseController(ctx, c)
+					return nil, nil
+				}
+				if len(partial) > 0 {
+					return c, io.MultiReader(bytes.NewReader(partial), reader)
+				}
+				return c, reader
+			}
+			if c := s.dequeueOrClaim(w); c != nil {
+				s.releaseController(ctx, c)
+			}
+			return nil, nil
+		}
+		if ctx.Err() != nil {
+			if c := s.dequeueOrClaim(w); c != nil {
+				s.releaseController(ctx, c)
+			}
+			return nil, nil
 		}
 		// Cleared before anything is answered, so a connection that becomes the
 		// controller is not left with the waiting connection's idle deadline.
 		if conn.SetReadDeadline(time.Time{}) != nil {
-			return nil
+			if c := s.dequeueOrClaim(w); c != nil {
+				s.releaseController(ctx, c)
+			}
+			return nil, nil
+		}
+		// If we were promoted while reading this line, hand the line directly
+		// to Server.Attach so the first request succeeds without E_CONTROLLER_BUSY.
+		if c := s.promotedCtrl(w); c != nil {
+			return c, replayLine(line, reader)
 		}
 		var req Request
 		if json.Unmarshal(line, &req) != nil || req.ID == "" {
@@ -592,14 +752,20 @@ func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, rea
 		case OpServeStatus:
 			s.replyResult(conn, req.ID, s.status(false))
 		case OpServeTakeover:
-			c, tookOver, e := s.takeover(ctx, conn)
+			c, tookOver, e := s.takeover(ctx, w)
 			if e != nil {
 				s.reply(conn, Response{ID: req.ID, Error: e})
 				continue
 			}
 			s.replyResult(conn, req.ID, ServeTakeoverResult{Controller: true, TookOver: tookOver})
-			return c
+			return c, reader
 		default:
+			// If the previous controller is draining from a disconnect and this
+			// connection is next in line, hold the first request briefly until
+			// draining completes so a reconnecting host does not need to poll.
+			if c, ok := s.waitForDisconnectDrain(ctx, w); ok {
+				return c, replayLine(line, reader)
+			}
 			s.reply(conn, Response{ID: req.ID, Error: &Error{
 				Code:      ErrControllerBusy,
 				Retryable: true,
@@ -610,40 +776,128 @@ func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, rea
 	}
 }
 
-// takeover makes conn the controller, replacing the current one. The previous
-// controller is cancelled and its connection closed first, and the slot is
-// claimed only after that connection has been served out, so the two are never
-// both live. Refused, retryably, if that does not finish within takeoverWait or
-// if another takeover claimed the slot first.
-func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller, bool, *Error) {
+func replayLine(line []byte, r io.Reader) io.Reader {
+	buf := make([]byte, len(line)+1)
+	copy(buf, line)
+	buf[len(line)] = '\n'
+	return io.MultiReader(bytes.NewReader(buf), r)
+}
+
+func (s *SocketServer) waitForDisconnectDrain(ctx context.Context, w *waiter) (*controller, bool) {
 	s.mu.Lock()
-	old := s.ctrl
+	if w.ctrl != nil {
+		c := w.ctrl
+		s.mu.Unlock()
+		return c, true
+	}
+	shouldWait := s.ctrl != nil && s.ctrl.disconnectDraining && len(s.queue) > 0 && s.queue[0] == w
+	s.mu.Unlock()
+	if !shouldWait {
+		return nil, false
+	}
+	timer := time.NewTimer(disconnectGrace + 500*time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-w.promoted:
+		if c := s.promotedCtrl(w); c != nil {
+			return c, true
+		}
+		return nil, false
+	case <-timer.C:
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+// takeover makes w the controller, replacing the current one. The previous
+// controller is marked draining, cancelled, and closed first, and w is placed
+// at the front of the handover queue. If draining does not finish within
+// takeoverWait, takeover returns an explicit draining error while preserving
+// w's priority at the front of the queue.
+func (s *SocketServer) takeover(ctx context.Context, w *waiter) (*controller, bool, *Error) {
+	s.mu.Lock()
+	if w.ctrl != nil {
+		c := w.ctrl
+		s.mu.Unlock()
+		return c, false, nil
+	}
 	if s.closing {
 		s.mu.Unlock()
 		return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
 	}
-	if old != nil {
-		old.cancel()
-		_ = old.conn.Close()
+	old := s.ctrl
+	if old == nil {
+		s.removeWaiterLocked(w)
+		c := s.claimLocked(ctx, w.conn)
+		w.ctrl = c
+		close(w.promoted)
+		s.mu.Unlock()
+		return c, false, nil
 	}
+	old.draining = true
+	old.takeoverDraining = true
+	old.disconnectDraining = false
+	s.moveWaiterToFrontLocked(w)
 	s.mu.Unlock()
-	if old != nil {
-		select {
-		case <-old.done:
-		case <-time.After(takeoverWait):
-			return nil, false, &Error{Code: ErrControllerBusy, Retryable: true,
-				Message: fmt.Sprintf("the controlling client was cancelled but its requests had not ended after %s; nothing changed hands", takeoverWait)}
-		case <-ctx.Done():
-			return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down"}
+
+	old.cancel()
+	_ = old.conn.Close()
+
+	timer := time.NewTimer(takeoverWait)
+	defer timer.Stop()
+	select {
+	case <-w.promoted:
+		if c := s.promotedCtrl(w); c != nil {
+			s.logf("a new client took over from the controlling client")
+			return c, true, nil
 		}
-		s.logf("a new client took over from the controlling client")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.ctrl != nil || s.closing {
 		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
+	case <-old.done:
+		// promoteNextLocked runs before close(old.done), so w.ctrl is already
+		// populated if this caller won the handover.
+		if c := s.promotedCtrl(w); c != nil {
+			s.logf("a new client took over from the controlling client")
+			return c, true, nil
+		}
+		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
+	case <-timer.C:
+		return nil, false, &Error{
+			Code:      ErrControllerBusy,
+			Retryable: true,
+			Message:   fmt.Sprintf("the previous controlling client was closed and is still draining after %s; you remain queued with priority for handover", takeoverWait),
+		}
+	case <-ctx.Done():
+		return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down"}
 	}
-	return s.claimLocked(ctx, conn), old != nil, nil
+}
+
+// readWaitingLine reads one newline-terminated line up to max bytes. If reading
+// fails after partial bytes were already consumed from r (for example because
+// promotion set a past read deadline), those bytes are returned in partial so
+// the promoted connection can replay them into Server.Attach.
+func readWaitingLine(r *bufio.Reader, max int) (line, partial []byte, err error) {
+	var buf []byte
+	for {
+		chunk, readErr := r.ReadSlice('\n')
+		if len(buf)+len(chunk) > max {
+			if errors.Is(readErr, bufio.ErrBufferFull) {
+				_ = discardTo(r, '\n')
+			}
+			return nil, nil, errLineTooLarge{max: max}
+		}
+		buf = append(buf, chunk...)
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if readErr != nil {
+			if readErr == io.EOF && len(buf) > 0 {
+				return trimNewline(buf), nil, nil
+			}
+			return nil, buf, readErr
+		}
+		return trimNewline(buf), nil, nil
+	}
 }
 
 func (s *SocketServer) reply(conn net.Conn, resp Response) {
