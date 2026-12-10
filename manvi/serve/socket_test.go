@@ -631,7 +631,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 func TestSocketWaitingClientHandlesOversizedAndEmptyLines(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the first client does not control")
 	}
 

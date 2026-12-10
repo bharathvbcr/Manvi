@@ -326,7 +326,7 @@ func TestBadRequestLinesFlushBeforeEOF(t *testing.T) {
 		t.Fatalf("empty id response = %+v, want %s", missingID, ErrBadRequest)
 	}
 
-	if _, err := io.WriteString(inW, `{"id":"live","op":"hello"}`+"\n"); err != nil {
+	if _, err := io.WriteString(inW, `{"id":"live","op":"hello","params":{"protocol":1}}`+"\n"); err != nil {
 		t.Fatal(err)
 	}
 	okResp := readLineWithTimeout("valid hello after bad lines")
