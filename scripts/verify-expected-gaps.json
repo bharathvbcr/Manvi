@@ -32,6 +32,17 @@
         "bench"
       ],
       "why": "Denying fork under bwrap needs a seccomp filter the bench does not build. The Linux worker's helpers stay inside its pid and network namespaces and die with it, and C6 shows they cannot read the hidden tests or signal the harness."
+    },
+    {
+      "text": "dc-parity not available — cross-repo schema parity was not checked",
+      "os": [
+        "ubuntu-latest",
+        "macos-latest"
+      ],
+      "legs": [
+        "rust"
+      ],
+      "why": "dc-parity lives in DevCouncil rust/dc-parity; until scripts/module-pins.txt advances to a DevCouncil commit containing dc-parity, CI degrades this gate to NOT COVERED."
     }
   ],
   "skips": [

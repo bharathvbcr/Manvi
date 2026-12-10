@@ -442,7 +442,10 @@ that list: it is a separate tool this repository does not build, resolved at run
 time from `PATH` or `MANVI_MAP_BINARY`, and DevCouncil's `dc/devmap` is only the client
 that execs it. That is why the client probes capability rather than relying
 solely on package versions — `devmap --version` reports
-`devmap <version> (store schema <N>, code graph schema <N>, extract schema <N>, stack lease format <N>, resolution reuse epoch <N>, build <id>)` — and why its
+`devmap <version> (store schema <N>, code graph schema <N>, extract schema <N>, stack lease format <N>, resolution reuse epoch <N>, build <id>)`,
+and `devmap version --json` emits machine-readable JSON (`version`,
+`store_schema`, `code_graph_schema`, `build`), which `dc-parity` verifies
+against DevCouncil's compiled constants — and why its
 absence is not fatal. Without it the neighbour rule answers
 `repo_map.unavailable`, and `verify.sh` records repo navigation as a gate that
 did not run rather than one that passed.
