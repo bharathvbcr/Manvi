@@ -77,6 +77,20 @@ func TestTranscriptSearch(t *testing.T) {
 
 func TestStallDetection(t *testing.T) {
 	th := Dark()
+	// At 15-29s the working row softens the message to waiting on provider.
+	stWait := Status{
+		Posture:   "strict",
+		Busy:      true,
+		BusyLabel: "run_command",
+		StallSecs: 20,
+	}
+	bWait := render.NewBuffer(120, 1)
+	DrawActivity(bWait, render.Rect{X: 0, Y: 0, W: 120, H: 1}, th, stWait, 0, false)
+	outWait := bufferString(bWait)
+	if !strings.Contains(outWait, "run_command (waiting on provider 20s)") {
+		t.Fatalf("expected waiting-on-provider indicator at 20s, got: %q", outWait)
+	}
+
 	st := Status{
 		Posture:   "strict",
 		Busy:      true,
@@ -89,7 +103,7 @@ func TestStallDetection(t *testing.T) {
 	b := render.NewBuffer(120, 1)
 	DrawActivity(b, render.Rect{X: 0, Y: 0, W: 120, H: 1}, th, st, 0, false)
 	out := bufferString(b)
-	if !strings.Contains(out, "run_command (no progress 45s)") {
+	if !strings.Contains(out, "run_command (no response 45s)") {
 		t.Fatalf("expected stall indicator on the working row, got: %q", out)
 	}
 }

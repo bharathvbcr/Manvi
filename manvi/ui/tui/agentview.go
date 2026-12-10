@@ -84,6 +84,13 @@ func (v *AgentView) Apply(ev ui.Event) {
 	// terminal never draws. Nor lastActivity: they trail visible activity, so
 	// they add nothing the dashboard's timing column does not already have.
 	if ev.Kind.WireOnly() {
+		if ev.Kind == ui.KindDiagnostic && (ev.Type == "context/tool_result_compacted" || ev.Type == "context/overflow") {
+			v.phase = phaseCompacting
+			v.lastActivity = time.Now()
+			if v.firstActivity.IsZero() {
+				v.firstActivity = v.lastActivity
+			}
+		}
 		return
 	}
 	v.Scroll.Append(ev)
@@ -187,6 +194,9 @@ func (v *AgentView) SetBusy(busy bool, label string) {
 func (v *AgentView) activity() string {
 	if l := v.Status.BusyLabel; l != "" && l != "working" {
 		return l
+	}
+	if v.phase == phaseCompacting {
+		return phaseCompacting
 	}
 	entries := v.Scroll.Entries()
 	if len(entries) == 0 {
