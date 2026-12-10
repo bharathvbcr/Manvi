@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,7 +33,25 @@ type serverError struct {
 }
 
 func (e *serverError) Error() string {
+	if e.rpc == nil {
+		return fmt.Sprintf("mcp: %s returned an unknown error", e.server)
+	}
+	if data := formatRPCErrorData(e.rpc.Data); data != "" {
+		return fmt.Sprintf("mcp: %s returned error: %s (code %d; data: %s)", e.server, e.rpc.Message, e.rpc.Code, data)
+	}
 	return fmt.Sprintf("mcp: %s returned error: %s (code %d)", e.server, e.rpc.Message, e.rpc.Code)
+}
+
+func formatRPCErrorData(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var compact bytes.Buffer
+	if json.Compact(&compact, trimmed) == nil {
+		return truncateForMessage(compact.String())
+	}
+	return truncateForMessage(string(trimmed))
 }
 
 func (e *serverError) Unwrap() error { return e.rpc }
@@ -130,6 +149,9 @@ type Client struct {
 	coalesceKey   string
 	coalesceCount int
 	errMu         sync.Mutex
+
+	toolsMu     sync.RWMutex
+	cachedTools map[string]Tool
 }
 
 const (
@@ -807,13 +829,16 @@ func (c *Client) answerServerFrame(line []byte, method string) {
 		} `json:"params"`
 	}
 	if json.Unmarshal(line, &probe) != nil || len(probe.ID) == 0 || string(probe.ID) == "null" {
-		if method == "notifications/cancelled" {
+		switch method {
+		case "notifications/cancelled":
 			// The server abandoned a request it issued, in its own id space, so
 			// it says nothing about any Call of ours and is never matched
 			// against pending ids; the spec asks only that the reason be logged.
 			c.recordCoalesced("inbound-cancelled", fmt.Sprintf("server %s cancelled its request %q: %q",
 				c.Name(), truncateTo(strings.TrimSpace(string(probe.Params.RequestID)), unroutablePreview),
 				truncateTo(strings.TrimSpace(probe.Params.Reason), unroutablePreview)))
+		case "notifications/tools/list_changed":
+			c.clearToolCache()
 		}
 		return
 	}
@@ -1529,7 +1554,43 @@ func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 		// Third-party text that is shown to a model and a terminal; see hygiene.
 		all[i].Description = hygiene.Escape(all[i].Description)
 	}
+	c.setToolCache(all)
 	return all, nil
+}
+
+// CachedTool returns the cached Tool metadata from the most recent ListTools
+// call on this connection, if available.
+func (c *Client) CachedTool(name string) (Tool, bool) {
+	c.toolsMu.RLock()
+	tool, ok := c.cachedTools[name]
+	c.toolsMu.RUnlock()
+	if !ok {
+		return Tool{}, false
+	}
+	if len(tool.InputSchema) > 0 {
+		tool.InputSchema = append(json.RawMessage(nil), tool.InputSchema...)
+	}
+	return tool, true
+}
+
+func (c *Client) setToolCache(list []Tool) {
+	next := make(map[string]Tool, len(list))
+	for _, t := range list {
+		copied := t
+		if len(t.InputSchema) > 0 {
+			copied.InputSchema = append(json.RawMessage(nil), t.InputSchema...)
+		}
+		next[t.Name] = copied
+	}
+	c.toolsMu.Lock()
+	c.cachedTools = next
+	c.toolsMu.Unlock()
+}
+
+func (c *Client) clearToolCache() {
+	c.toolsMu.Lock()
+	c.cachedTools = nil
+	c.toolsMu.Unlock()
 }
 
 const (
@@ -1636,6 +1697,9 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments map[string
 	if _, err := c.Initialize(ctx); err != nil {
 		return nil, err
 	}
+	if arguments == nil {
+		arguments = map[string]any{}
+	}
 
 	params := CallToolParams{
 		Name:      name,
@@ -1718,6 +1782,7 @@ func (c *Client) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
+	c.clearToolCache()
 
 	// Release a handshake in flight and everybody waiting on it. closed is set
 	// first, so a flight that starts after this read fails in send.
