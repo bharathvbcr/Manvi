@@ -212,7 +212,12 @@ type Store struct {
 	maxBytes    int
 	maxSessions int
 
-	mu sync.Mutex
+	// mu guards the in-memory maps below (seen, meta, locks) and is never
+	// held across disk I/O or directory scans. Concurrent saves for different
+	// sessions acquire distinct per-session mutexes from locks so their disk
+	// writes and fsyncs run in parallel.
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
 	// seen records the whole-file digest this process last read or wrote for a
 	// session. A save compares the file on disk against it, which is what
 	// catches a second run that saved and pruned in between — the generation
@@ -240,9 +245,25 @@ func NewStore(dir string) *Store {
 		dir:         dir,
 		maxBytes:    DefaultMaxBytes,
 		maxSessions: DefaultMaxSessions,
+		locks:       map[string]*sync.Mutex{},
 		seen:        map[string]string{},
 		meta:        map[string]headerMeta{},
 	}
+}
+
+// sessionLock returns the mutex serialising saves for one session id.
+func (s *Store) sessionLock(id string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locks == nil {
+		s.locks = map[string]*sync.Mutex{}
+	}
+	mu := s.locks[id]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.locks[id] = mu
+	}
+	return mu
 }
 
 // Dir is where sessions are kept.
@@ -426,7 +447,7 @@ func (s *Store) Load(id string) (*Log, LoadReport, error) {
 
 	s.mu.Lock()
 	s.seen[id] = digest(raw)
-	s.rememberMeta(id, headerMeta{CreatedAt: doc.CreatedAt, TrimmedTurns: doc.TrimmedTurns})
+	s.rememberMetaLocked(id, headerMeta{CreatedAt: doc.CreatedAt, TrimmedTurns: doc.TrimmedTurns})
 	s.mu.Unlock()
 
 	return log, LoadReport{
@@ -464,8 +485,9 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		return SaveReport{}, errors.New("session: refusing to save a log with no events")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	sessionMu := s.sessionLock(id)
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
 
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return SaveReport{}, fmt.Errorf("session: creating %s: %w", s.dir, err)
@@ -478,17 +500,20 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	createdAt := time.Now().UTC()
 	trimmedBefore := 0
 	if generation > 0 {
-		if want, ok := s.seen[id]; !ok || want != digest(existing) {
+		s.mu.Lock()
+		want, seenOK := s.seen[id]
+		doc, metaOK := s.meta[id]
+		s.mu.Unlock()
+		if !seenOK || want != digest(existing) {
 			return SaveReport{}, &ConflictError{ID: id,
 				Detail: fmt.Sprintf("%s no longer holds the contents this run loaded", path)}
 		}
 		// Only the fields before the events: decoding into the whole header
 		// copied every event of the previous generation to read two numbers.
-		doc, ok := s.meta[id]
-		if !ok {
-			ok = json.Unmarshal(existing, &doc) == nil
+		if !metaOK {
+			metaOK = json.Unmarshal(existing, &doc) == nil
 		}
-		if ok {
+		if metaOK {
 			// The earlier count is what the report is measured against; a header
 			// without a creation date still states it, so it is read either way.
 			trimmedBefore = doc.TrimmedTurns
@@ -569,8 +594,10 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	if err := writeNew(s.dir, target, body, s.writeStep); err != nil {
 		return SaveReport{}, err
 	}
+	s.mu.Lock()
 	s.seen[id] = digest(body)
-	s.rememberMeta(id, headerMeta{CreatedAt: createdAt, TrimmedTurns: cumulative})
+	s.rememberMetaLocked(id, headerMeta{CreatedAt: createdAt, TrimmedTurns: cumulative})
+	s.mu.Unlock()
 
 	// Pruning is best-effort on purpose: the session is already durable, and
 	// failing the run because an old generation could not be unlinked would
@@ -595,10 +622,10 @@ func saturatingAdd(a, b int) int {
 	return a + b
 }
 
-// rememberMeta records what the file just read or written says about itself.
-// A file without a creation date is not remembered, so the next save parses it
-// as it always did.
-func (s *Store) rememberMeta(id string, m headerMeta) {
+// rememberMetaLocked records what the file just read or written says about
+// itself. Caller must hold s.mu. A file without a creation date is not
+// remembered, so the next save parses it as it always did.
+func (s *Store) rememberMetaLocked(id string, m headerMeta) {
 	if m.CreatedAt.IsZero() {
 		delete(s.meta, id)
 		return
@@ -811,9 +838,22 @@ func (s *Store) prune(id string, keepGeneration int) {
 		return
 	}
 	for _, stale := range sessions[s.maxSessions:] {
+		if stale.ID == id {
+			continue
+		}
+		staleMu := s.sessionLock(stale.ID)
+		if !staleMu.TryLock() {
+			// Another goroutine on this Store is actively saving stale.ID, so
+			// it is not stale; skipping avoids both deadlock and evicting an
+			// active session's seen/meta state.
+			continue
+		}
 		s.removeSession(stale.ID, stale.Generation)
+		s.mu.Lock()
 		delete(s.seen, stale.ID)
 		delete(s.meta, stale.ID)
+		s.mu.Unlock()
+		staleMu.Unlock()
 	}
 }
 

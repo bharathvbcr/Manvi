@@ -91,7 +91,9 @@ func tuiTurnHost(t *testing.T, p *replay.Provider, set map[string]string) *harne
 		subMeter: &subAgentMeter{},
 		provider: p, registry: models, model: "m",
 	}
-	return &harnessHost{reg: reg, sessions: map[string]*tuiSession{"S1": s}}
+	h := &harnessHost{reg: reg, sessions: map[string]*tuiSession{"S1": s}}
+	t.Cleanup(h.Flush)
+	return h
 }
 
 // TestTheTUIBoundsOutputAtItsDefault: the TUI names an output bound of its own
