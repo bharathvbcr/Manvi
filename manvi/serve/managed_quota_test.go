@@ -156,3 +156,36 @@ func TestManagedRunnerDailyQuotaEnforcedBeforeFactory(t *testing.T) {
 		t.Fatalf("unexpected prepared result %+v or factoryCalls %d", prepared, factoryCalls.Load())
 	}
 }
+
+func TestManagedRunnerUnclaimedCancelledRunDoesNotConsumeQuota(t *testing.T) {
+	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
+	root := t.TempDir()
+	common := fixtureGitDir(t, root)
+	enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
+	enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Task","repository_ids":["r"],"primary_repository_id":"r"}`)
+
+	var factoryCalls atomic.Int32
+	runner, err := NewManagedRunner(client, func(ctx context.Context, _ codingagent.Options) (ManagedSession, error) {
+		factoryCalls.Add(1)
+		return &managedTestSession{ctx: ctx, events: make(chan codingagent.Event, 8)}, nil
+	}, func(err error) string { return err.Error() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.Close() })
+	runner.SetQuotas(1, 10)
+
+	// Prepare and cancel a run before it is ever claimed: must not consume quota.
+	prepCancelled := fmt.Sprintf(
+		`{"id":"cancelled-unclaimed","request_id":"prep-cancelled-unclaimed","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":"codex","permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`,
+		root, common, common,
+	)
+	enhancementCall(t, client, "runs.prepare", prepCancelled)
+	enhancementCall(t, client, "runs.cancel", `{"id":"cancelled-unclaimed","request_id":"cancel-unclaimed","expected_revision":1}`)
+
+	// Next managed run on the same task must still be admitted under maxPerTask=1.
+	prepareAndFinishManagedRun(t, client, runner, root, common, "t", "admitted-run")
+	if factoryCalls.Load() != 1 {
+		t.Fatalf("expected 1 factory call after unclaimed cancellation, got %d", factoryCalls.Load())
+	}
+}

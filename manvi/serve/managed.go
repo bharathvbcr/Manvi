@@ -933,6 +933,29 @@ type managedRunSummary struct {
 	Kind      string `json:"kind"`
 	State     string `json:"state"`
 	CreatedAt int64  `json:"created_at"`
+	ClaimedAt *int64 `json:"claimed_at"`
+	StartedAt *int64 `json:"started_at"`
+}
+
+func managedRunCountsTowardQuota(item managedRunSummary, currentID string) bool {
+	if item.ID == currentID || item.Kind != "managed" || item.State == "prepared" {
+		return false
+	}
+	// A run cancelled before it was ever claimed never launched a provider session.
+	if item.State == "cancelled" && item.ClaimedAt == nil && item.StartedAt == nil {
+		return false
+	}
+	return true
+}
+
+func managedRunEffectiveUnix(item managedRunSummary) int64 {
+	if item.ClaimedAt != nil && *item.ClaimedAt > 0 {
+		return *item.ClaimedAt
+	}
+	if item.StartedAt != nil && *item.StartedAt > 0 {
+		return *item.StartedAt
+	}
+	return item.CreatedAt
 }
 
 // checkManagedQuotaLocked enforces durable per-task and daily UTC managed run
@@ -941,6 +964,7 @@ func (r *ManagedRunner) checkManagedQuotaLocked(ctx context.Context, run managed
 	if run.TaskID != "" && r.maxPerTask > 0 {
 		count := 0
 		cursor := ""
+		exhausted := false
 		for range managedQuotaMaxPages {
 			req := map[string]any{
 				"task_id": run.TaskID,
@@ -963,7 +987,7 @@ func (r *ManagedRunner) checkManagedQuotaLocked(ctx context.Context, run managed
 				return err
 			}
 			for _, item := range page.Items {
-				if item.ID == run.ID || item.Kind != "managed" || item.State == "prepared" {
+				if !managedRunCountsTowardQuota(item, run.ID) {
 					continue
 				}
 				count++
@@ -975,9 +999,17 @@ func (r *ManagedRunner) checkManagedQuotaLocked(ctx context.Context, run managed
 				}
 			}
 			if !page.HasMore || page.NextCursor == "" {
+				exhausted = false
 				break
 			}
+			exhausted = true
 			cursor = page.NextCursor
+		}
+		if exhausted {
+			return &store.WorkbenchError{
+				Code:    "unavailable",
+				Message: fmt.Sprintf("task %s has too many run records to establish the managed run quota", run.TaskID),
+			}
 		}
 	}
 	if r.maxPerDay > 0 {
@@ -987,8 +1019,12 @@ func (r *ManagedRunner) checkManagedQuotaLocked(ctx context.Context, run managed
 		}
 		dayStart := nowFn().UTC().Truncate(24 * time.Hour)
 		dayStartUnix := dayStart.Unix()
+		// Prepared runs expire after 5 minutes; scanning 1 hour before UTC midnight
+		// safely covers runs prepared just before midnight and claimed after.
+		stopBeforeUnix := dayStartUnix - 3600
 		count := 0
 		cursor := ""
+		exhausted := false
 		for range managedQuotaMaxPages {
 			req := map[string]any{
 				"newest": true,
@@ -1011,11 +1047,14 @@ func (r *ManagedRunner) checkManagedQuotaLocked(ctx context.Context, run managed
 			}
 			reachedOlderDay := false
 			for _, item := range page.Items {
-				if item.CreatedAt < dayStartUnix {
+				if item.CreatedAt < stopBeforeUnix {
 					reachedOlderDay = true
 					break
 				}
-				if item.ID == run.ID || item.Kind != "managed" || item.State == "prepared" {
+				if !managedRunCountsTowardQuota(item, run.ID) {
+					continue
+				}
+				if managedRunEffectiveUnix(item) < dayStartUnix {
 					continue
 				}
 				count++
@@ -1027,9 +1066,17 @@ func (r *ManagedRunner) checkManagedQuotaLocked(ctx context.Context, run managed
 				}
 			}
 			if reachedOlderDay || !page.HasMore || page.NextCursor == "" {
+				exhausted = false
 				break
 			}
+			exhausted = true
 			cursor = page.NextCursor
+		}
+		if exhausted {
+			return &store.WorkbenchError{
+				Code:    "unavailable",
+				Message: "workspace run history is too long to establish the daily managed run quota",
+			}
 		}
 	}
 	return nil

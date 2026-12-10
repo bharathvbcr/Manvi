@@ -664,29 +664,47 @@ func (r *VerifyRunner) checkDailyQuotaLocked(ctx context.Context, params VerifyT
 		return nil
 	}
 	dayStart := r.deps.Now().UTC().Truncate(24 * time.Hour)
-	allRows, _, err := r.deps.Client.EvidenceList(ctx, "")
+	allRows, truncated, err := r.deps.Client.EvidenceList(ctx, "")
 	if err != nil {
 		return err
 	}
 	seenToday := make(map[string]struct{}, r.deps.MaxPerDay)
+	sawOlderDay := false
 	for _, row := range allRows {
 		if row.Type != verifyEvidenceType {
 			continue
 		}
 		record, _, err := decodeStoredVerify(row.DataJSON)
-		if err != nil || record.RequestID == "" || record.RequestID == params.RequestID || record.State == verifyStateCouldNotRun {
+		if err != nil || record.RequestID == "" || record.State == verifyStateCouldNotRun {
+			continue
+		}
+		itemID := row.TaskID
+		if itemID == "" {
+			itemID = record.ItemID
+		}
+		if itemID == params.ItemID && record.RequestID == params.RequestID {
 			continue
 		}
 		started, err := time.Parse(time.RFC3339, record.StartedAt)
-		if err != nil || started.UTC().Before(dayStart) {
+		if err != nil {
 			continue
 		}
-		seenToday[record.RequestID] = struct{}{}
+		if started.UTC().Before(dayStart) {
+			sawOlderDay = true
+			continue
+		}
+		seenToday[itemID+"\x00"+record.RequestID] = struct{}{}
 		if len(seenToday) >= r.deps.MaxPerDay {
 			return &store.WorkbenchError{
 				Code:    "quota_exceeded",
 				Message: fmt.Sprintf("workspace reached the daily verification quota (%d/%d for %s UTC)", len(seenToday), r.deps.MaxPerDay, dayStart.Format("2006-01-02")),
 			}
+		}
+	}
+	if truncated && !sawOlderDay {
+		return &store.WorkbenchError{
+			Code:    "unavailable",
+			Message: "workspace evidence history is too long to establish the daily verification quota",
 		}
 	}
 	return nil
