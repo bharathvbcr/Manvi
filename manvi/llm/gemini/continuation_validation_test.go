@@ -169,8 +169,19 @@ data: [DONE]
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Message.Provenance.ReplayState) == 0 || !strings.Contains(string(resp.Message.Provenance.ReplayState), secret) {
-		t.Fatalf("expected raw Gemini replay_state to carry thought summary with secret: %s", resp.Message.Provenance.ReplayState)
+	// #221 keeps human-readable thought summaries only in the neutral
+	// llm.ReasoningBlock (where the scrubber can see them) and strips them from
+	// opaque replay_state, which keeps the thought signature. The scrubber
+	// therefore rewrites this message through its reasoning text, and #237's
+	// eviction must drop replay_state (signature included) on that rewrite.
+	if !strings.Contains(reasoningText(resp.Message), secret) {
+		t.Fatalf("expected neutral reasoning to carry thought summary with secret: %+v", resp.Message.Content)
+	}
+	if len(resp.Message.Provenance.ReplayState) == 0 || !strings.Contains(string(resp.Message.Provenance.ReplayState), "SIG-SECRET-TURN") {
+		t.Fatalf("expected raw Gemini replay_state to carry the thought signature: %s", resp.Message.Provenance.ReplayState)
+	}
+	if strings.Contains(string(resp.Message.Provenance.ReplayState), secret) {
+		t.Fatalf("raw Gemini replay_state duplicated the readable thought summary: %s", resp.Message.Provenance.ReplayState)
 	}
 
 	verifyResumes := func(t *testing.T, log *session.Log) {
