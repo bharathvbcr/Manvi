@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -56,16 +57,20 @@ func harnessFlagDefs() []flags.Def {
 			"note only notes every third, off does neither.",
 	}, {
 		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
-		Values: []string{execContainmentOff, execContainmentSecrets}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_exec_command runs under a macOS seatbelt profile (sandbox-exec) that denies " +
-			"reading the repository's secret files (DevCouncil's policy.SecretPathPatterns), so grep -r, rg or a " +
-			"program the agent builds cannot read what a command naming the path would be refused. The same " +
-			"profile denies writing, hard-linking and deleting those files, and renaming any directory above them " +
-			"(up to the repository root and its parents), so a secret cannot be moved out from under its deny; " +
-			"ordinary files are unaffected. Not contained: a secret-named file created outside a secret directory " +
-			"while the command runs, the verify command, and a host where Apple removes the deprecated " +
-			"sandbox-exec. secrets turns it on; where sandbox-exec is unavailable the command is refused, never " +
-			"run uncontained. Operator scope: never read from the repository's config.yaml.",
+		Values: []string{execContainmentOff, execContainmentSecrets, execContainmentWorkspace}, Mutable: flags.HumanOnly,
+		Description: "OS-level containment for devcouncil_exec_command and verification commands: workspace enforces " +
+			"workspace-level isolation via macOS sandbox-exec or Linux bubblewrap (denying repository secret paths, " +
+			"sensitive $HOME paths, .git admin paths, writes outside the worktree and tmpdir, and outbound network); " +
+			"secrets enforces secret-path-only macOS sandbox-exec containment; off disables containment. Defaults to " +
+			"workspace under strict posture on darwin and linux, and off under dev and yolo postures. Fails closed " +
+			"when enabled and the host launcher is unavailable. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: verifyContainmentKey, Kind: flags.KindEnum, Default: verifyContainmentOn,
+		Values: []string{verifyContainmentOn, verifyContainmentOff}, Mutable: flags.HumanOnly,
+		Description: "Whether verification commands (runVerifyCommand) run under the active harness.exec_containment " +
+			"mode. on (default) contains verification commands alongside devcouncil_exec_command; off lets verification " +
+			"commands run uncontained when a repository's test suite requires .env or network access, while keeping " +
+			"agent shell commands contained. Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
 		Description: "Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, " +
@@ -87,25 +92,75 @@ func harnessFlagDefs() []flags.Def {
 	}}...)
 }
 
-// execContainmentKey names the switch for secret-file containment of shell
-// commands; see devcouncil.Deps.ExecContainment. Off unless the operator turns
-// it on, which is the behaviour of every release before it.
+// execContainmentKey names the switch for OS containment of shell and
+// verification commands; see devcouncil.Deps.ExecContainment. Defaults to
+// workspace under strict posture on darwin and linux, and off in dev/yolo.
 const execContainmentKey = "harness.exec_containment"
 
 // Values of execContainmentKey.
 const (
-	execContainmentOff     = "off"
-	execContainmentSecrets = "secrets"
+	execContainmentOff       = "off"
+	execContainmentSecrets   = "secrets"
+	execContainmentWorkspace = "workspace"
 )
 
-// execContainmentMode is the configured mode. A registry that cannot answer,
-// which only one built without harnessFlagDefs can be, is off: that is the
-// behaviour before the switch existed.
-func execContainmentMode(reg *flags.Registry) string {
-	mode, _, err := reg.String(execContainmentKey)
+// verifyContainmentKey names the operator opt-out for containing verification
+// commands when harness.exec_containment is active.
+const verifyContainmentKey = "harness.verify_containment"
+
+// Values of verifyContainmentKey.
+const (
+	verifyContainmentOn  = "on"
+	verifyContainmentOff = "off"
+)
+
+// execContainmentGOOS is the OS consulted when resolving the strict-posture
+// default for harness.exec_containment. Overridden only in tests.
+var execContainmentGOOS = runtime.GOOS
+
+// effectiveExecContainment resolves the effective containment mode and its
+// origin. An explicitly set value always wins. When harness.exec_containment
+// sits at its default and harness.posture is strict, darwin and linux resolve
+// to workspace; dev and yolo remain off.
+func effectiveExecContainment(reg *flags.Registry) (string, flags.Origin) {
+	return effectiveExecContainmentForOS(reg, execContainmentGOOS)
+}
+
+func effectiveExecContainmentForOS(reg *flags.Registry, goos string) (string, flags.Origin) {
+	mode, origin, err := reg.String(execContainmentKey)
 	if err != nil || mode == "" {
-		return execContainmentOff
+		return execContainmentOff, flags.OriginDefault
 	}
+	if origin != flags.OriginDefault {
+		return mode, origin
+	}
+	posture, postureOrigin, err := reg.String(flags.HarnessPosture)
+	if err == nil && posture == flags.PostureStrict && (goos == "darwin" || goos == "linux") {
+		return execContainmentWorkspace, flags.Origin(fmt.Sprintf("%s=%s/%s", flags.HarnessPosture, flags.PostureStrict, postureOrigin))
+	}
+	return mode, origin
+}
+
+// execContainmentMode is the effective containment mode. A registry that cannot
+// answer, which only one built without harnessFlagDefs can be, is off.
+func execContainmentMode(reg *flags.Registry) string {
+	mode, _ := effectiveExecContainment(reg)
+	return mode
+}
+
+// effectiveVerifyContainment resolves the configured verify containment setting
+// and its origin. A registry without harnessFlagDefs defaults to on.
+func effectiveVerifyContainment(reg *flags.Registry) (string, flags.Origin) {
+	mode, origin, err := reg.String(verifyContainmentKey)
+	if err != nil || mode == "" {
+		return verifyContainmentOn, flags.OriginDefault
+	}
+	return mode, origin
+}
+
+// verifyContainmentMode is the configured verify containment mode ("on" or "off").
+func verifyContainmentMode(reg *flags.Registry) string {
+	mode, _ := effectiveVerifyContainment(reg)
 	return mode
 }
 

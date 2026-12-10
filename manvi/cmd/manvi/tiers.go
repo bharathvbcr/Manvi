@@ -282,6 +282,15 @@ var operatorScopeRules = []operatorScopeRule{
 		},
 	},
 	{
+		matches: func(key string) bool { return key == verifyContainmentKey },
+		refusal: func(path string, keys []string) error {
+			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether verification commands run "+
+				"under OS containment, and this file ships with a clone and can be written by an "+
+				"agent under a relaxed posture. Remove that line; set it with %s or 'manvi flags set %s MODE'",
+				path, verifyContainmentKey, flags.EnvKey(verifyContainmentKey), verifyContainmentKey)
+		},
+	},
+	{
 		matches: isToolOfferingKey,
 		refusal: func(path string, keys []string) error {
 			return fmt.Errorf("%s sets %s, which is operator scope: it decides which tools the agent is offered, "+

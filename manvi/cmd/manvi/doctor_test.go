@@ -134,3 +134,83 @@ func TestDoctorAnthropicAccountsHint(t *testing.T) {
 		t.Errorf("doctor missing anthropic-account hint when ~/.anthropic-accounts exists:\n%s", out.String())
 	}
 }
+
+func TestDoctorReportsContainmentAndLauncherStatus(t *testing.T) {
+	isolatedUserConfig(t)
+	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+
+	oldProbe := containmentLauncherProbe
+	oldGOOS := execContainmentGOOS
+	t.Cleanup(func() {
+		containmentLauncherProbe = oldProbe
+		execContainmentGOOS = oldGOOS
+	})
+
+	execContainmentGOOS = "linux"
+	containmentLauncherProbe = func(mode string) (string, error) {
+		return "/usr/bin/bwrap", nil
+	}
+
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default dev posture reports containment off and launcher ready.
+	var out bytes.Buffer
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"containment     off (default)",
+		"verify contain  on (default) — inactive while containment is off",
+		"launcher /usr/bin/bwrap — ready",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("dev doctor output missing %q:\n%s", want, text)
+		}
+	}
+
+	// Strict posture reports workspace containment, active verify containment, and launcher readiness.
+	if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureStrict); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text = out.String()
+	for _, want := range []string{
+		"containment     workspace (harness.posture=strict/override)",
+		"verify contain  on (default)\n",
+		"launcher /usr/bin/bwrap — ready",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("strict doctor output missing %q:\n%s", want, text)
+		}
+	}
+
+	// Verify opt-out and unavailable launcher are both reported explicitly.
+	if err := reg.Set(flags.Human, verifyContainmentKey, verifyContainmentOff); err != nil {
+		t.Fatal(err)
+	}
+	containmentLauncherProbe = func(mode string) (string, error) {
+		return "", os.ErrNotExist
+	}
+	out.Reset()
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text = out.String()
+	for _, want := range []string{
+		"containment     workspace (harness.posture=strict/override)",
+		"verify contain  off (override)",
+		"launcher UNAVAILABLE:",
+		"shell commands will fail closed",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("strict unavailable-launcher doctor output missing %q:\n%s", want, text)
+		}
+	}
+}

@@ -18,6 +18,12 @@ var seatbeltLookup = func() (string, error) {
 	return SandboxExecPath, nil
 }
 
+// HostLauncher returns the fixed path to the host OS workspace sandbox launcher
+// (/usr/bin/sandbox-exec on macOS), or an error if it is missing or not executable.
+func HostLauncher() (string, error) {
+	return seatbeltLookup()
+}
+
 func wrapWorkspace(spec WorkspaceSpec, argv []string) ([]string, error) {
 	return WrapWithSeatbelt(spec, argv, seatbeltLookup)
 }

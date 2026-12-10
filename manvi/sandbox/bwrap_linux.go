@@ -17,6 +17,12 @@ var bwrapLookup = func() (string, error) {
 	return BwrapPath, nil
 }
 
+// HostLauncher returns the fixed path to the host OS workspace sandbox launcher
+// (/usr/bin/bwrap on Linux), or an error if it is missing or not executable.
+func HostLauncher() (string, error) {
+	return bwrapLookup()
+}
+
 func wrapWorkspace(spec WorkspaceSpec, argv []string) ([]string, error) {
 	return WrapWithBwrap(spec, argv, bwrapLookup)
 }

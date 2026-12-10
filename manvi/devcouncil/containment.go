@@ -23,6 +23,28 @@ const (
 	ContainmentWorkspace = "workspace"
 )
 
+// Values of Deps.VerifyContainment, which is the operator's
+// harness.verify_containment. The empty string defaults to on.
+const (
+	VerifyContainmentOn  = "on"
+	VerifyContainmentOff = "off"
+)
+
+// ContainmentLauncher returns the fixed host sandbox launcher path for mode,
+// or an error explaining why containment is unavailable on this host. For off
+// or empty mode it checks the host's workspace sandbox launcher so callers
+// such as `manvi doctor` can report host readiness.
+func ContainmentLauncher(mode string) (string, error) {
+	switch mode {
+	case ContainmentSecrets:
+		return containmentLookup()
+	case "", ContainmentOff, ContainmentWorkspace:
+		return sandbox.HostLauncher()
+	default:
+		return "", fmt.Errorf("harness.exec_containment has an unknown value %q", mode)
+	}
+}
+
 // sandboxExecPath is where macOS ships sandbox-exec. It is a fixed absolute
 // path, never looked up on PATH: the child environment's PATH is the
 // repository's to influence, and a PATH hit would be a binary the agent can
@@ -233,4 +255,19 @@ func (r *Registry) containedShellArgv(ctx context.Context, command string) ([]st
 		return wrapped, nil
 	}
 	return nil, errors.New("harness.exec_containment has an unknown value " + r.deps.ExecContainment + "; the command was not run")
+}
+
+// verifyShellArgv is the argv runVerifyCommand runs for command. By default
+// (VerifyContainment "" or "on") it delegates to containedShellArgv so
+// verification runs under the same containment boundary as exec_command. When
+// VerifyContainment is "off", verification runs uncontained while exec_command
+// remains contained. Unknown values fail closed.
+func (r *Registry) verifyShellArgv(ctx context.Context, command string) ([]string, error) {
+	switch r.deps.VerifyContainment {
+	case "", VerifyContainmentOn:
+		return r.containedShellArgv(ctx, command)
+	case VerifyContainmentOff:
+		return []string{"sh", "-c", command}, nil
+	}
+	return nil, errors.New("harness.verify_containment has an unknown value " + r.deps.VerifyContainment + "; the command was not run")
 }

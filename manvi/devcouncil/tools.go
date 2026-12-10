@@ -50,13 +50,19 @@ type Deps struct {
 	// chains lookups the way the batch runs them side by side, goes with it.
 	WithholdBatch bool
 	// ExecContainment is the operator's harness.exec_containment: "" or "off"
-	// runs devcouncil_exec_command as before, "secrets" runs it under a
-	// seatbelt profile denying reads of the repository's secret files (see
-	// containment.go) and refuses the command where that cannot be arranged.
-	// Only exec_command is contained; the verify command is the operator's own.
+	// runs commands uncontained, "secrets" runs them under a macOS seatbelt
+	// profile denying reads of the repository's secret files (see
+	// containment.go), and "workspace" runs them under workspace-level OS
+	// containment (macOS sandbox-exec or Linux bwrap). Commands fail closed
+	// when containment is active and cannot be arranged.
 	ExecContainment string
-	Store           *store.Client
-	Gate            *gate.Gate
+	// VerifyContainment is the operator's harness.verify_containment: "" or
+	// "on" runs runVerifyCommand under ExecContainment when active; "off"
+	// lets verification commands run uncontained while keeping
+	// devcouncil_exec_command contained.
+	VerifyContainment string
+	Store             *store.Client
+	Gate              *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.

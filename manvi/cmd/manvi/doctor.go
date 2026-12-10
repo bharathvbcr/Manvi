@@ -97,6 +97,8 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		_, _ = fmt.Fprintln(out, "                  anywhere, and every decision is recorded as unchecked")
 	}
 
+	reportContainmentDoctor(out, reg)
+
 	agentGrants, _, err := reg.Bool(flags.GrantsAgentEnabled)
 	if err != nil {
 		return err
@@ -479,6 +481,31 @@ func staleSuffix(status *devmap.Status) string {
 		return ""
 	}
 	return " — STALE, built before the current working tree"
+}
+
+// containmentLauncherProbe checks the host sandbox launcher for the given
+// containment mode; a variable so tests can stand in for ready or missing hosts.
+var containmentLauncherProbe = devcouncil.ContainmentLauncher
+
+// reportContainmentDoctor prints the effective shell containment mode, verify
+// containment setting, and host sandbox launcher readiness.
+func reportContainmentDoctor(out io.Writer, reg *flags.Registry) {
+	containMode, containOrigin := effectiveExecContainment(reg)
+	_, _ = fmt.Fprintf(out, "  containment     %s (%s)\n", containMode, containOrigin)
+	verifyContain, verifyOrigin := effectiveVerifyContainment(reg)
+	if containMode == execContainmentOff {
+		_, _ = fmt.Fprintf(out, "  verify contain  %s (%s) — inactive while containment is off\n", verifyContain, verifyOrigin)
+	} else {
+		_, _ = fmt.Fprintf(out, "  verify contain  %s (%s)\n", verifyContain, verifyOrigin)
+	}
+	if launcher, err := containmentLauncherProbe(containMode); err != nil {
+		_, _ = fmt.Fprintf(out, "                  launcher UNAVAILABLE: %v\n", err)
+		if containMode != execContainmentOff {
+			_, _ = fmt.Fprintln(out, "                  shell commands will fail closed until the launcher is available")
+		}
+	} else {
+		_, _ = fmt.Fprintf(out, "                  launcher %s — ready\n", launcher)
+	}
 }
 
 // probeArtifactFileSystem is the artifact store's probe of its own file

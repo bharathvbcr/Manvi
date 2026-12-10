@@ -27,6 +27,15 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `harness.exec_containment` now accepts `workspace` (macOS `/usr/bin/sandbox-exec`
+  or Linux `/usr/bin/bwrap`) in addition to `off` and `secrets`, and defaults to
+  `workspace` under `strict` posture on both `darwin` and `linux` while remaining
+  `off` under `dev` and `yolo` postures. Verification commands (`runVerifyCommand`)
+  now run contained by default whenever containment is active (failing closed to
+  `VerdictDegraded` if containment cannot be started), with an operator-scope
+  opt-out flag `harness.verify_containment` (`on`/`off`, default `on`, refused in
+  repository `config.yaml`). `manvi doctor` now reports effective containment
+  mode, verify containment state, and host launcher readiness.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

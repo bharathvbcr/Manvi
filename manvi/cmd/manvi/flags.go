@@ -144,7 +144,7 @@ func durableAdvice(key, raw string) string {
 	case isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key):
 		return fmt.Sprintf("%s, or write %s: %s into %s (the user config; %s refuses it in the repository config)",
 			env, key, raw, userConfigHint(), key)
-	case key == harnessSpecKey || key == serialLookupsKey || key == execContainmentKey || isToolOfferingKey(key):
+	case key == harnessSpecKey || key == serialLookupsKey || key == execContainmentKey || key == verifyContainmentKey || isToolOfferingKey(key):
 		return fmt.Sprintf("%s (%s is refused in config files, so the environment is the only durable place)", env, key)
 	}
 	return fmt.Sprintf("%s, or write %s: %s into %s", env, key, raw, configPath())
@@ -207,6 +207,9 @@ func effectiveFlagValue(reg *flags.Registry, key string) (flags.Value, error) {
 			return flags.Value{}, err
 		}
 		return flags.Value{Key: key, Raw: strconv.FormatBool(on), Origin: origin}, nil
+	case execContainmentKey:
+		mode, origin := effectiveExecContainment(reg)
+		return flags.Value{Key: key, Raw: mode, Origin: origin}, nil
 	default:
 		return reg.Lookup(key)
 	}

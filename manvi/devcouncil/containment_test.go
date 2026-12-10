@@ -529,3 +529,65 @@ func TestWorkspaceContainmentRunsLive(t *testing.T) {
 		t.Fatalf("worktree write failed under workspace containment: %s", res.Text)
 	}
 }
+
+func TestRunVerifyCommandContainmentAndOptOut(t *testing.T) {
+	oldWrap := workspaceWrapCommand
+	t.Cleanup(func() { workspaceWrapCommand = oldWrap })
+
+	var wrappedCalls int
+	workspaceWrapCommand = func(_ context.Context, _ sandbox.WorkspaceSpec, argv []string) ([]string, error) {
+		wrappedCalls++
+		return argv, nil
+	}
+
+	f := newFixture(t)
+	f.reg.deps.ExecContainment = ContainmentWorkspace
+
+	// Default VerifyContainment ("") wraps runVerifyCommand through containedShellArgv.
+	report := PathReport{Verdict: VerdictPassed}
+	f.reg.runVerifyCommand(context.Background(), "true", &report)
+	if report.Verdict != VerdictPassed {
+		t.Fatalf("contained verify command verdict = %q, want passed (degraded=%v findings=%v)",
+			report.Verdict, report.Degraded, report.Findings)
+	}
+	if wrappedCalls != 1 {
+		t.Fatalf("workspaceWrapCommand calls = %d, want 1", wrappedCalls)
+	}
+
+	// Containment startup failure degrades the verify report instead of running uncontained.
+	workspaceWrapCommand = func(context.Context, sandbox.WorkspaceSpec, []string) ([]string, error) {
+		return nil, errors.New("sandbox: /usr/bin/bwrap is missing")
+	}
+	degradedReport := PathReport{Verdict: VerdictPassed}
+	f.reg.runVerifyCommand(context.Background(), "echo SHOULD_NOT_RUN > escaped_verify.txt", &degradedReport)
+	if degradedReport.Verdict != VerdictDegraded {
+		t.Fatalf("verdict on containment startup failure = %q, want degraded", degradedReport.Verdict)
+	}
+	if !strings.Contains(strings.Join(degradedReport.Degraded, "\n"), "workspace containment") {
+		t.Fatalf("degraded report did not explain containment failure: %v", degradedReport.Degraded)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "escaped_verify.txt")); !os.IsNotExist(err) {
+		t.Fatalf("verify command ran uncontained after containment startup failure")
+	}
+
+	// VerifyContainmentOff lets runVerifyCommand run uncontained while devcouncil_exec_command stays contained.
+	f.reg.deps.VerifyContainment = VerifyContainmentOff
+	optOutReport := PathReport{Verdict: VerdictPassed}
+	f.reg.runVerifyCommand(context.Background(), "true", &optOutReport)
+	if optOutReport.Verdict != VerdictPassed {
+		t.Fatalf("verify opt-out verdict = %q, want passed (degraded=%v findings=%v)",
+			optOutReport.Verdict, optOutReport.Degraded, optOutReport.Findings)
+	}
+	execRes := f.call("devcouncil_exec_command", map[string]string{"command": "git status"})
+	if !execRes.IsError || !strings.Contains(execRes.Text, "workspace containment") {
+		t.Fatalf("devcouncil_exec_command must remain contained when verify_containment=off, got: %s", execRes.Text)
+	}
+
+	// Unknown VerifyContainment fails closed to VerdictDegraded.
+	f.reg.deps.VerifyContainment = "bogus"
+	badReport := PathReport{Verdict: VerdictPassed}
+	f.reg.runVerifyCommand(context.Background(), "true", &badReport)
+	if badReport.Verdict != VerdictDegraded {
+		t.Fatalf("unknown verify_containment verdict = %q, want degraded", badReport.Verdict)
+	}
+}
