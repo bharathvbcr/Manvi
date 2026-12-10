@@ -270,6 +270,7 @@ func refuseInherited(state SessionState, verb string) *tools.Result {
 			"and cannot %s a lease it does not own. Report what you found and let the dispatching agent "+
 			"decide; or check out a task of your own if this work belongs to a different one",
 		state.TaskID, verb)
+	res.Blocked = true
 	res.Rule = "lease.not_owned"
 	res.Severity = "hard"
 	return &res

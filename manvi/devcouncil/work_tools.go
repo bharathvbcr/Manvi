@@ -277,6 +277,7 @@ func refuse(code, message string, extra ...any) tools.Result {
 	}
 	res := ok(payload)
 	res.IsError = true
+	res.Blocked = true
 	res.Rule = "work." + code
 	res.Severity = "hard"
 	return res

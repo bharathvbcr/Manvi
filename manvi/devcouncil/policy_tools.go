@@ -399,13 +399,18 @@ func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.R
 	if err != nil {
 		// A refusal is the seam working. Say which authority could clear it,
 		// so the agent asks a human instead of retrying.
-		return ok(map[string]any{
+		res := ok(map[string]any{
 			"granted":          false,
 			"rule":             string(decision.Rule),
 			"severity":         string(decision.Severity),
 			"error":            err.Error(),
 			"suggested_action": humanPath(decision),
 		})
+		res.IsError = true
+		res.Blocked = true
+		res.Rule = string(decision.Rule)
+		res.Severity = string(decision.Severity)
+		return res
 	}
 	payload := map[string]any{
 		"granted":    true,

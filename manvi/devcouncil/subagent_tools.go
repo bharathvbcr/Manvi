@@ -815,7 +815,9 @@ func (r *Registry) refuseDynamicRoles() *tools.Result {
 	// The session log records why a call was refused, and "a setting said no"
 	// is a why. Without this the log holds an error string and nothing an
 	// operator could group or count.
+	res.Blocked = true
 	res.Rule = flags.SubagentsDynamicEnabled
+	res.Severity = "hard"
 	return &res
 }
 
@@ -1427,7 +1429,9 @@ func (r *Registry) delegationBounds() (agents.Bounds, *tools.Result) {
 				"Nothing was dispatched and no child ran — this is not a report of zero results. "+
 				"Carry out the work in this turn.",
 			cause)
+		res.Blocked = true
 		res.Rule = flags.AgentsMaxSpawnDepth
+		res.Severity = "hard"
 		return bounds, &res
 	}
 	return bounds, nil

@@ -160,6 +160,7 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 	// two and be started without a gate decision.
 	survey := mgr.BeginSurvey()
 	refusedBy := make(map[string]string)
+	var firstRefused *tools.Result
 	surveyed := make([]string, 0, len(names))
 	decided := make(map[string]bool, len(names))
 	var decisions []policy.Decision
@@ -168,6 +169,9 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 			decision, refused := r.gateMCPAccess(ctx, "listing MCP tools", mcpListToolsTarget(name))
 			if refused != nil {
 				refusedBy[name] = refused.Text
+				if firstRefused == nil {
+					firstRefused = refused
+				}
 				continue
 			}
 			decided[name] = true
@@ -185,12 +189,17 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 		byName[entry.Server] = entry
 	}
 	servers := make([]mcp.ServerTools, 0, len(names))
+	succeeded := 0
 	for _, name := range names {
 		if reason, refused := refusedBy[name]; refused {
 			servers = append(servers, mcp.ServerTools{Server: name, Error: reason})
 			continue
 		}
-		servers = append(servers, byName[name])
+		entry := byName[name]
+		if entry.Error == "" {
+			succeeded++
+		}
+		servers = append(servers, entry)
 	}
 
 	result := ok(map[string]any{"servers": servers})
@@ -198,7 +207,16 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 		if !decision.Clean() {
 			// One result, several judgements: it carries the first that was not
 			// a plain allow, so a qualified allow still travels to the run report.
-			return annotate(result, decision)
+			result = annotate(result, decision)
+			break
+		}
+	}
+	if firstRefused != nil {
+		result.Blocked = true
+		result.Rule = firstRefused.Rule
+		result.Severity = firstRefused.Severity
+		if succeeded == 0 {
+			result.IsError = true
 		}
 	}
 	return result

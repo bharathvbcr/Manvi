@@ -717,6 +717,7 @@ func (r *Registry) authorisingTask(ctx context.Context, verb string) (*dc.Task, 
 			Text: fmt.Sprintf("lease on %s is no longer valid; check the task out again before %s",
 				state.TaskID, verb),
 			IsError:  true,
+			Blocked:  true,
 			Rule:     "lease.invalid",
 			Severity: "hard",
 		}
