@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -328,6 +329,15 @@ type Config struct {
 	// switch rates on the size of a single request's prompt: two short requests
 	// priced as their sum would be charged at the long-prompt rate.
 	Price func(llm.Usage) (int64, error)
+	// SessionID identifies this session for per-session spend circuit breakers
+	// and live spend attribution. When empty, NewLoop assigns a unique ID.
+	SessionID string
+	// RepoPath is the repository path attributed to live spend records. When
+	// empty, NewLoop falls back to the process working directory.
+	RepoPath string
+	// SpendConfigDir overrides the Waylode config directory holding
+	// spend-breakers.json, spend-snapshot.json, and spend-live.jsonl.
+	SpendConfigDir string
 }
 
 // RepeatLimit is the maximum number of times an identical tool call may run
@@ -424,6 +434,11 @@ type Loop struct {
 	// wire is the conversation's wire frame as the turn settled it, empty on a
 	// provider whose thinking is not bound to the history. See wireframe.go.
 	wire session.WireState
+	// sessionID and repoPath attribute live spend records and scope per-session
+	// circuit breakers.
+	sessionID   string
+	repoPath    string
+	currentTurn int
 }
 
 // NewLoop builds a driver.
@@ -449,11 +464,24 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 		return nil, err
 	}
 
+	sid := strings.TrimSpace(cfg.SessionID)
+	if sid == "" {
+		sid = nextManviSessionID()
+	}
+	repoPath := strings.TrimSpace(cfg.RepoPath)
+	if repoPath == "" {
+		if cwd, cerr := os.Getwd(); cerr == nil {
+			repoPath = cwd
+		}
+	}
+
 	l := &Loop{
 		cfg: cfg, bus: b, log: log, tools: registry,
 		repeats:    newRepeatTracker(),
 		effortPlan: plan,
 		effort:     cfg.Effort, // openingEffort, before the Loop exists
+		sessionID:  sid,
+		repoPath:   repoPath,
 	}
 
 	// Compaction runs in the pre-step waterfall, but it does not rewrite the
@@ -1174,6 +1202,9 @@ func (l *Loop) announceTurnEnd(ctx context.Context) {
 // openTurn resets the per-turn state, opens the turn in the log and records
 // the prompt that starts it. It returns the turn's number.
 func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
+	if err := CheckSpendBreaker(l.cfg.SpendConfigDir, l.sessionID); err != nil {
+		return 0, err
+	}
 	l.repeats = newRepeatTracker()
 	l.progress = newProgressTracker(l.tools)
 	l.serialLookups = 0
@@ -1185,6 +1216,7 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	}
 	l.turnOpen = true
 	currentTurn := turnEvent.Turn
+	l.currentTurn = currentTurn
 	// Before the first step, so a listener recording the pre-turn tree records
 	// it before anything can have changed. Its failure ends the turn: a
 	// listener that could not establish a baseline would otherwise have its
@@ -1221,6 +1253,9 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 // waterfall over it — which is where compaction, and the overflow record when
 // compaction cannot make history fit, happen. It opens the step in the log.
 func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, error) {
+	if err := CheckSpendBreaker(l.cfg.SpendConfigDir, l.sessionID); err != nil {
+		return nil, err
+	}
 	// History is always projected from the log. There is no other source.
 	messages, err := l.log.DeriveMessages()
 	if err != nil {
@@ -1304,6 +1339,18 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 	out.Usage.CacheWriteTokens += response.Usage.CacheWriteTokens
 	out.Usage.WebSearchRequests += response.Usage.WebSearchRequests
 	charge, priced := l.price(out, response.Usage)
+	if priced && charge > 0 {
+		_ = RecordSpendStep(
+			l.cfg.SpendConfigDir,
+			l.sessionID,
+			l.repoPath,
+			l.cfg.Model,
+			response.Usage,
+			charge,
+			l.currentTurn,
+			step,
+		)
+	}
 	// Throughput is a server-reported float, and the log encodes JSON, which
 	// has no NaN or Inf: one such value from a server would fail the append and
 	// with it an answered, paid step. The record carries a rate only when it is
