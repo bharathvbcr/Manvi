@@ -349,6 +349,9 @@ func (a *App) refreshCompletion() {
 		return
 	}
 	if v.Approval() != nil || v.Focus != CtxPrompt {
+		if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+			a.overlay = nil
+		}
 		return
 	}
 	trigger := v.Prompt.ActiveTrigger()
