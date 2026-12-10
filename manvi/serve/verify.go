@@ -69,6 +69,15 @@ const (
 	// verifyMaxActive bounds concurrent verification jobs. Each holds a critic
 	// turn and a verification command, so the bound is on cost, not on memory.
 	verifyMaxActive = 4
+	// DefaultVerifyMaxPerTask bounds automatic verifications for a single board
+	// item across process restarts. Manual overrides bypass this per-task cap.
+	DefaultVerifyMaxPerTask = 5
+	// DefaultVerifyMaxPerDay bounds total verifications across the workspace per
+	// UTC day using persisted dc-store evidence rows.
+	DefaultVerifyMaxPerDay = 40
+	// verifyStateCouldNotRun marks driver-recorded failures to start that must
+	// not consume verification quota.
+	verifyStateCouldNotRun = "could_not_run"
 
 	// maxVerifyChanged bounds how many changed paths one verification collects.
 	// Past it the change set is reported as capped and the verdict degrades;
@@ -141,6 +150,12 @@ type VerifyDeps struct {
 	NewVerifier func(root, verifierBinary, coverageFile string) (devcouncil.PathChecker, error)
 	// Timeout bounds one job. Zero means DefaultVerifyTimeout.
 	Timeout time.Duration
+	// MaxPerTask bounds automatic verifications per item_id. Zero means
+	// DefaultVerifyMaxPerTask.
+	MaxPerTask int
+	// MaxPerDay bounds total verifications per UTC day. Zero means
+	// DefaultVerifyMaxPerDay.
+	MaxPerDay int
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -177,6 +192,12 @@ func NewVerifyRunner(deps VerifyDeps) (*VerifyRunner, error) {
 	if deps.Timeout <= 0 {
 		deps.Timeout = DefaultVerifyTimeout
 	}
+	if deps.MaxPerTask <= 0 {
+		deps.MaxPerTask = DefaultVerifyMaxPerTask
+	}
+	if deps.MaxPerDay <= 0 {
+		deps.MaxPerDay = DefaultVerifyMaxPerDay
+	}
 	if deps.Now == nil {
 		deps.Now = time.Now
 	}
@@ -187,11 +208,12 @@ func NewVerifyRunner(deps VerifyDeps) (*VerifyRunner, error) {
 // path list and no criteria: the changed paths come from git and the criteria
 // from the stored board item.
 type VerifyTaskParams struct {
-	RequestID string `json:"request_id"`
-	ItemID    string `json:"item_id"`
-	Worktree  string `json:"worktree"`
-	Base      string `json:"base"`
-	Head      string `json:"head"`
+	RequestID      string `json:"request_id"`
+	ItemID         string `json:"item_id"`
+	Worktree       string `json:"worktree"`
+	Base           string `json:"base"`
+	Head           string `json:"head"`
+	ManualOverride bool   `json:"manual_override,omitempty"`
 }
 
 // VerifyGetParams is the work.verify.get request.
@@ -361,7 +383,8 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	if r.closed {
 		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "the verification worker is closed"}
 	}
-	if known, err := r.lookupLocked(ctx, params.ItemID, params.RequestID); err != nil {
+	known, itemRows, err := r.lookupWithRowsLocked(ctx, params.ItemID, params.RequestID)
+	if err != nil {
 		return VerifyResult{}, err
 	} else if known != nil {
 		if known.Worktree != params.Worktree || known.Base != params.Base || known.Head != params.Head {
@@ -372,6 +395,9 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 	if len(r.jobs) >= verifyMaxActive {
 		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "too many verifications are running"}
+	}
+	if err := r.checkQuotaLocked(ctx, params, itemRows); err != nil {
+		return VerifyResult{}, err
 	}
 
 	item, err := r.item(ctx, params.ItemID)
@@ -514,9 +540,14 @@ func (r *VerifyRunner) Get(ctx context.Context, raw json.RawMessage) (VerifyResu
 // younger record whose owner is still running in another process is reported as
 // running and left alone.
 func (r *VerifyRunner) lookupLocked(ctx context.Context, itemID, requestID string) (*VerifyRecord, error) {
+	record, _, err := r.lookupWithRowsLocked(ctx, itemID, requestID)
+	return record, err
+}
+
+func (r *VerifyRunner) lookupWithRowsLocked(ctx context.Context, itemID, requestID string) (*VerifyRecord, []store.EvidenceRow, error) {
 	rows, truncated, err := r.deps.Client.EvidenceList(ctx, itemID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, row := range rows {
 		if row.Type != verifyEvidenceType {
@@ -532,25 +563,80 @@ func (r *VerifyRunner) lookupLocked(ctx context.Context, itemID, requestID strin
 		if record.State == verifyRunning && r.jobs[record.RequestID] == nil {
 			basis, ended := r.ownerEnded(owner, record.StartedAt)
 			if !ended {
-				return &record, nil
+				return &record, rows, nil
 			}
 			record.State, record.Outcome = verifySettled, VerifyDegraded
 			record.FinishedAt = r.deps.Now().UTC().Format(time.RFC3339)
 			record.Degraded = append(record.Degraded,
 				fmt.Sprintf("the process that was verifying this task ended before it recorded a verdict (%s); nothing was concluded, start a new verification with a new request_id", basis))
 			if err := r.persist(ctx, record); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
-		return &record, nil
+		return &record, rows, nil
 	}
 	if truncated {
 		// Absence cannot be established from a capped listing, and acting on it
 		// could re-run a verification that already has a record.
-		return nil, &store.WorkbenchError{Code: "unavailable",
+		return nil, nil, &store.WorkbenchError{Code: "unavailable",
 			Message: "the item's evidence history is too long to establish whether this request was already verified"}
 	}
-	return nil, nil
+	return nil, rows, nil
+}
+
+// checkQuotaLocked enforces durable per-item and daily UTC verification quotas
+// using persisted dc-store evidence rows. Per-item rows are reused from
+// lookupWithRowsLocked (zero extra queries); daily counting uses one bounded
+// newest-first EvidenceList call (capped at dc-store's MAX_LIST_ROWS).
+func (r *VerifyRunner) checkQuotaLocked(ctx context.Context, params VerifyTaskParams, itemRows []store.EvidenceRow) error {
+	if !params.ManualOverride && r.deps.MaxPerTask > 0 {
+		seen := make(map[string]struct{}, r.deps.MaxPerTask)
+		for _, row := range itemRows {
+			if row.Type != verifyEvidenceType {
+				continue
+			}
+			record, _, err := decodeStoredVerify(row.DataJSON)
+			if err != nil || record.RequestID == "" || record.RequestID == params.RequestID || record.State == verifyStateCouldNotRun {
+				continue
+			}
+			seen[record.RequestID] = struct{}{}
+			if len(seen) >= r.deps.MaxPerTask {
+				return &store.WorkbenchError{
+					Code:    "quota_exceeded",
+					Message: fmt.Sprintf("task %s reached the automatic verification quota (%d/%d); use manual Verify to override", params.ItemID, len(seen), r.deps.MaxPerTask),
+				}
+			}
+		}
+	}
+	if r.deps.MaxPerDay > 0 {
+		dayStart := r.deps.Now().UTC().Truncate(24 * time.Hour)
+		allRows, _, err := r.deps.Client.EvidenceList(ctx, "")
+		if err != nil {
+			return err
+		}
+		seenToday := make(map[string]struct{}, r.deps.MaxPerDay)
+		for _, row := range allRows {
+			if row.Type != verifyEvidenceType {
+				continue
+			}
+			record, _, err := decodeStoredVerify(row.DataJSON)
+			if err != nil || record.RequestID == "" || record.RequestID == params.RequestID || record.State == verifyStateCouldNotRun {
+				continue
+			}
+			started, err := time.Parse(time.RFC3339, record.StartedAt)
+			if err != nil || started.UTC().Before(dayStart) {
+				continue
+			}
+			seenToday[record.RequestID] = struct{}{}
+			if len(seenToday) >= r.deps.MaxPerDay {
+				return &store.WorkbenchError{
+					Code:    "quota_exceeded",
+					Message: fmt.Sprintf("workspace reached the daily verification quota (%d/%d for %s UTC)", len(seenToday), r.deps.MaxPerDay, dayStart.Format("2006-01-02")),
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // persist records one state of a verification: the run row (an upsert) and then
