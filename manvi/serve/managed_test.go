@@ -877,3 +877,10 @@ func TestProtocolWriteFitsTheStoreCapForEveryJSONExpandingByte(t *testing.T) {
 		})
 	}
 }
+
+func TestHarnessBusySetsRetryableTrue(t *testing.T) {
+	e := harnessBusy("checkout %s is held", "wt")
+	if e.Code != ErrHarnessBusy || !e.Retryable || e.Message != "checkout wt is held" {
+		t.Fatalf("harnessBusy = %+v, want retryable %s", e, ErrHarnessBusy)
+	}
+}

@@ -1034,3 +1034,50 @@ func TestStdioServerDoesNotServeTheSocketOps(t *testing.T) {
 		t.Fatalf("serve.stop_all's deadline %s does not outlast its longest wait %s", deadlineFor(OpServeStopAll), maxStopAllWait)
 	}
 }
+
+func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
+	// Case 1: server is already closing before takeover acquires the slot.
+	s := &SocketServer{closing: true}
+	_, _, e := s.takeover(context.Background(), nil)
+	if e == nil || e.Code != ErrControllerBusy || e.Retryable {
+		t.Fatalf("takeover while closing = %+v, want non-retryable %s", e, ErrControllerBusy)
+	}
+
+	// Case 2: context is cancelled while waiting for the previous controller to drain.
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s2 := &SocketServer{
+		ctrl: &controller{
+			conn:   a,
+			cancel: func() {},
+			done:   make(chan struct{}),
+		},
+	}
+	_, _, e = s2.takeover(ctx, nil)
+	if e == nil || e.Code != ErrControllerBusy || e.Retryable {
+		t.Fatalf("takeover on cancelled ctx = %+v, want non-retryable %s", e, ErrControllerBusy)
+	}
+
+	// Case 3: server enters closing while waiting for the previous controller to drain.
+	done := make(chan struct{})
+	close(done)
+	c, d := net.Pipe()
+	defer c.Close()
+	defer d.Close()
+	var s3 *SocketServer
+	s3 = &SocketServer{
+		cfg: SocketConfig{Log: io.Discard},
+		ctrl: &controller{
+			conn:   c,
+			cancel: func() { s3.closing = true },
+			done:   done,
+		},
+	}
+	_, _, e = s3.takeover(context.Background(), nil)
+	if e == nil || e.Code != ErrControllerBusy || e.Retryable {
+		t.Fatalf("takeover when closing mid-wait = %+v, want non-retryable %s", e, ErrControllerBusy)
+	}
+}

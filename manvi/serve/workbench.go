@@ -279,10 +279,25 @@ func (m WorkbenchModule) Configure(r *Router) error {
 	return nil
 }
 
+func retryableForWorkbenchCode(code string) bool {
+	switch code {
+	case "busy", "unavailable":
+		return true
+	case "invalid_input", "not_found", "revision_conflict", "request_conflict", "closed", "unreadable_remainder":
+		return false
+	default:
+		return false
+	}
+}
+
 func workbenchHostError(dependency string, err error) *Error {
 	var refusal *store.WorkbenchError
 	if errors.As(err, &refusal) {
-		return &Error{Code: refusal.Code, Message: refusal.Message}
+		return &Error{
+			Code:      refusal.Code,
+			Message:   refusal.Message,
+			Retryable: retryableForWorkbenchCode(refusal.Code),
+		}
 	}
 	// A typed refusal from this package, a harness one for instance, keeps its
 	// code: a host branches on it, and E_DEPENDENCY would say the wrong thing.

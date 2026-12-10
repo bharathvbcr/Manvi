@@ -163,3 +163,35 @@ func TestEnhancementLifecycleUsesTheHostBoundaryAndPreservesTaskEvidence(t *test
 		t.Fatalf("invalid enhancement listing: %+v", listing)
 	}
 }
+
+func TestWorkbenchHostErrorSetsRetryableByStoreCode(t *testing.T) {
+	cases := []struct {
+		code      string
+		retryable bool
+	}{
+		{"busy", true},
+		{"unavailable", true},
+		{"invalid_input", false},
+		{"not_found", false},
+		{"revision_conflict", false},
+		{"request_conflict", false},
+		{"closed", false},
+		{"unreadable_remainder", false},
+		{"unknown_code", false},
+	}
+	for _, tc := range cases {
+		got := workbenchHostError("workbench", &store.WorkbenchError{Code: tc.code, Message: "detail"})
+		if got.Code != tc.code || got.Message != "detail" || got.Retryable != tc.retryable {
+			t.Errorf("code %q: got %+v, want retryable=%v", tc.code, got, tc.retryable)
+		}
+	}
+
+	typedRetryable := &Error{Code: ErrHarnessBusy, Message: "held", Retryable: true}
+	if got := workbenchHostError("workbench", typedRetryable); got != typedRetryable || !got.Retryable {
+		t.Errorf("typed retryable *Error was not preserved: got %+v", got)
+	}
+	typedTerminal := &Error{Code: ErrBadRoot, Message: "not a repo", Retryable: false}
+	if got := workbenchHostError("workbench", typedTerminal); got != typedTerminal || got.Retryable {
+		t.Errorf("typed terminal *Error was not preserved: got %+v", got)
+	}
+}

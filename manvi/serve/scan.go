@@ -347,7 +347,7 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return nil, &Error{Code: ErrBusy, Message: "the scan runner is shutting down", Retryable: true}
+		return nil, &Error{Code: ErrBusy, Message: "the scan runner is shutting down", Retryable: false}
 	}
 	if job := r.active[root]; job != nil {
 		defer r.mu.Unlock()
