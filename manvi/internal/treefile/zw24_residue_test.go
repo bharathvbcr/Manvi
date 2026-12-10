@@ -878,4 +878,3 @@ func TestOpenRegularLstatFallbackErrorsNeverMatchErrNotExist(t *testing.T) {
 		}
 	})
 }
-

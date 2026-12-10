@@ -13,22 +13,22 @@ import (
 )
 
 type approvalSafetyContract struct {
-	SchemaVersion                  int    `json:"schema_version"`
-	Owner                          string `json:"owner"`
-	QuietGateMs                    int    `json:"quiet_gate_ms"`
-	DefaultOption                  string `json:"default_option"`
-	RequireNonEmptyAllowReason     bool   `json:"require_non_empty_allow_reason"`
-	RequireNonEmptyWriteIn         bool   `json:"require_non_empty_write_in"`
-	RejectBlankGrantReason         bool   `json:"reject_blank_grant_reason"`
-	DisarmAllowOnHiddenBytes       bool   `json:"disarm_allow_on_hidden_bytes"`
-	DisarmAllowOnUnreadSubject     bool   `json:"disarm_allow_on_unread_subject"`
-	SubjectRowBudget               int    `json:"subject_row_budget"`
-	DiffPreviewCollapsedLines      int    `json:"diff_preview_collapsed_lines"`
-	DiffPreviewExpandedLines       int    `json:"diff_preview_expanded_lines"`
-	LeaveResetsQuietGate           bool   `json:"leave_resets_quiet_gate"`
-	ReturnDropsFirstInput          bool   `json:"return_drops_first_input"`
-	MultiSelectRequiresExplicitTick bool  `json:"multi_select_requires_explicit_tick"`
-	ModalKeys                      struct {
+	SchemaVersion                   int    `json:"schema_version"`
+	Owner                           string `json:"owner"`
+	QuietGateMs                     int    `json:"quiet_gate_ms"`
+	DefaultOption                   string `json:"default_option"`
+	RequireNonEmptyAllowReason      bool   `json:"require_non_empty_allow_reason"`
+	RequireNonEmptyWriteIn          bool   `json:"require_non_empty_write_in"`
+	RejectBlankGrantReason          bool   `json:"reject_blank_grant_reason"`
+	DisarmAllowOnHiddenBytes        bool   `json:"disarm_allow_on_hidden_bytes"`
+	DisarmAllowOnUnreadSubject      bool   `json:"disarm_allow_on_unread_subject"`
+	SubjectRowBudget                int    `json:"subject_row_budget"`
+	DiffPreviewCollapsedLines       int    `json:"diff_preview_collapsed_lines"`
+	DiffPreviewExpandedLines        int    `json:"diff_preview_expanded_lines"`
+	LeaveResetsQuietGate            bool   `json:"leave_resets_quiet_gate"`
+	ReturnDropsFirstInput           bool   `json:"return_drops_first_input"`
+	MultiSelectRequiresExplicitTick bool   `json:"multi_select_requires_explicit_tick"`
+	ModalKeys                       struct {
 		Confirm           []string `json:"confirm"`
 		Deny              []string `json:"deny"`
 		NextOption        []string `json:"next_option"`

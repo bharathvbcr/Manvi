@@ -238,4 +238,3 @@ func TestJoinedRefusedAndErrNotExistFailsClosed(t *testing.T) {
 		t.Fatalf("readPointer(absent) = has:%v, err:%v; want has=false, err=nil", has, err)
 	}
 }
-

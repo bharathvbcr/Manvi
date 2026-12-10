@@ -506,4 +506,3 @@ func TestResolveLadderStopsImmediatelyOnProtectedRegionError(t *testing.T) {
 	}
 	_ = be
 }
-
