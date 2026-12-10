@@ -347,8 +347,8 @@ func TestParallelToolCallStartsAreAllSurfaced(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	// One delta opening two calls, which vLLM and llama.cpp both emit.
 	s.applyToolCalls([]wireToolCall{
-		{Index: 0, ID: "a", Function: wireCallFunc{Name: "devcouncil_read_file", Arguments: `{"path":`}},
-		{Index: 1, ID: "b", Function: wireCallFunc{Name: "devcouncil_grep", Arguments: `{"pattern":`}},
+		{Index: wireIndex(0), ID: "a", Function: wireCallFunc{Name: "devcouncil_read_file", Arguments: `{"path":`}},
+		{Index: wireIndex(1), ID: "b", Function: wireCallFunc{Name: "devcouncil_grep", Arguments: `{"pattern":`}},
 	})
 
 	seen := map[string]bool{}
@@ -368,12 +368,12 @@ func TestParallelToolCallStartsAreAllSurfaced(t *testing.T) {
 func TestInterleavedArgumentFragmentsStayWithTheirOwnCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{
-		{Index: 0, ID: "a", Function: wireCallFunc{Name: "tool_a", Arguments: `{"x":`}},
-		{Index: 1, ID: "b", Function: wireCallFunc{Name: "tool_b", Arguments: `{"y":`}},
+		{Index: wireIndex(0), ID: "a", Function: wireCallFunc{Name: "tool_a", Arguments: `{"x":`}},
+		{Index: wireIndex(1), ID: "b", Function: wireCallFunc{Name: "tool_b", Arguments: `{"y":`}},
 	})
 	// Fragments arrive out of order, keyed only by index.
-	s.applyToolCalls([]wireToolCall{{Index: 1, Function: wireCallFunc{Arguments: `2}`}}})
-	s.applyToolCalls([]wireToolCall{{Index: 0, Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), Function: wireCallFunc{Arguments: `2}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Arguments: `1}`}}})
 
 	if got := s.calls[0].args.String(); got != `{"x":1}` {
 		t.Errorf("call 0 args = %q", got)
@@ -586,7 +586,7 @@ func TestSynthesizedCallIDsAreUniqueAcrossResponses(t *testing.T) {
 	for step := 0; step < 10; step++ {
 		s := &stream{calls: map[int]*callAccumulator{}}
 		s.applyToolCalls([]wireToolCall{{
-			Index:    0,
+			Index:    wireIndex(0),
 			Function: wireCallFunc{Name: "read_file", Arguments: `{"path":"a.go"}`},
 		}})
 		for _, acc := range s.calls {

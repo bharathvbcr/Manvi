@@ -188,16 +188,16 @@ func TruncateForMessage(s string) string {
 }
 
 // RefuseDuplicateIDs is the response-level half of the rule. Two calls in one
-// response that would both dispatch under the same non-empty id leave the
-// results answering them ambiguous, and the next request is rejected; neither
-// dispatches, and both become CallUnusable so both are reported. ids and
-// settled are parallel, one entry per call in stream order. Calls that were
-// not going to dispatch anyway (cut, unusable) do not count: a whole call and
-// a cut call may legitimately share an id.
+// response that share the same non-empty id leave the results answering them
+// ambiguous, and the next request is rejected; every CallComplete call sharing
+// a non-empty id with any other call in the same response becomes CallUnusable
+// so it is reported rather than dispatched. ids and settled are parallel, one
+// entry per call in stream order. Existing CallUnusable or CallCutByLimit
+// verdicts and reasons on sibling calls are preserved.
 func RefuseDuplicateIDs(ids []CallID, settled []CallSettlement) {
 	count := make(map[CallID]int, len(ids))
-	for i, id := range ids {
-		if id != "" && settled[i].Verdict == CallComplete {
+	for _, id := range ids {
+		if id != "" {
 			count[id]++
 		}
 	}

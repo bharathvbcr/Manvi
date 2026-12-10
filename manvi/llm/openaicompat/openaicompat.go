@@ -269,7 +269,7 @@ func (m wireMessage) MarshalJSON() ([]byte, error) {
 }
 
 type wireToolCall struct {
-	Index    int          `json:"index,omitempty"`
+	Index    *int         `json:"index,omitempty"`
 	ID       string       `json:"id,omitempty"`
 	Type     string       `json:"type,omitempty"`
 	Function wireCallFunc `json:"function"`

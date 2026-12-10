@@ -243,12 +243,14 @@ func TestDeltasWithoutAnIndexAreKeptApartByTheirIDs(t *testing.T) {
 	}
 }
 
+func wireIndex(i int) *int { return &i }
+
 // The wire's index stays the primary key: a server that does send indices and
 // repeats the id on every fragment must not have its calls split apart.
 func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
-	s.applyToolCalls([]wireToolCall{{Index: 0, ID: "x", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
-	s.applyToolCalls([]wireToolCall{{Index: 0, ID: "x", Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Arguments: `1}`}}})
 	if len(s.calls) != 1 {
 		t.Fatalf("one call was split into %d", len(s.calls))
 	}
@@ -263,8 +265,8 @@ func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
 // whether it already has one.
 func TestALateArrivingIDAdoptsTheOpenCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
-	s.applyToolCalls([]wireToolCall{{Index: 0, Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
-	s.applyToolCalls([]wireToolCall{{Index: 0, ID: "real", Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "real", Function: wireCallFunc{Arguments: `1}`}}})
 	if len(s.calls) != 1 {
 		t.Fatalf("one call was split into %d", len(s.calls))
 	}
@@ -273,6 +275,227 @@ func TestALateArrivingIDAdoptsTheOpenCall(t *testing.T) {
 	}
 	if s.calls[0].id != "real" {
 		t.Errorf("id = %q, want the server's own id", s.calls[0].id)
+	}
+}
+
+// Two calls at different explicit indices that reuse the same wire id must stay
+// isolated in separate accumulators even when later fragments repeat the id and
+// interleave, and settlement must refuse both.
+func TestDuplicateIDsAcrossIndicesStayIsolatedAndAreRefused(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{
+		{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
+		{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}},
+	})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	if len(s.calls) != 2 {
+		t.Fatalf("expected 2 isolated accumulators, got %d", len(s.calls))
+	}
+	if got := s.calls[0].args.String(); got != `{"a":1}` {
+		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
+	}
+	if got := s.calls[1].args.String(); got != `{"b":2}` {
+		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
+	}
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			t.Fatalf("duplicate-id call dispatched: %+v", call)
+		}
+	}
+	if len(resp.Malformed) != 2 {
+		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+}
+
+// When two calls share a wire id and the first is malformed/incomplete while
+// the second has valid arguments, neither may dispatch.
+func TestDuplicateIDWithMalformedSiblingStillRefusesCompleteCall(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{
+		{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
+		{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Name: "beta", Arguments: `{"b":2}`}},
+	})
+	s.done = true
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			t.Fatalf("call sharing id with malformed sibling dispatched: %+v", call)
+		}
+	}
+	if len(resp.Malformed) != 2 {
+		t.Fatalf("expected 2 malformed calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+	if !strings.Contains(resp.Malformed[0].Reason, "incomplete arguments") {
+		t.Errorf("first call lost its original reason: %+v", resp.Malformed[0])
+	}
+	if !strings.Contains(resp.Malformed[1].Reason, "shares id") {
+		t.Errorf("second call was not refused as duplicate id: %+v", resp.Malformed[1])
+	}
+}
+
+// Two omitted-index calls reusing the same wire id must stay isolated and both
+// be refused at settlement rather than merging into slot 0.
+func TestOmittedIndexCallsWithDuplicateIDStayIsolatedAndAreRefused(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{ID: "dup", Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	if len(s.calls) != 2 {
+		t.Fatalf("expected 2 isolated accumulators, got %d", len(s.calls))
+	}
+	if got := s.calls[0].args.String(); got != `{"a":1}` {
+		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
+	}
+	if got := s.calls[1].args.String(); got != `{"b":2}` {
+		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
+	}
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			t.Fatalf("duplicate-id omitted-index call dispatched: %+v", call)
+		}
+	}
+	if len(resp.Malformed) != 2 {
+		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+}
+
+// Two omitted-index calls with empty ids must open separate accumulators when
+// a new function name arrives, and each continuation fragment must stay with
+// the active omitted-index call.
+func TestOmittedIndexCallsWithEmptyIDsStayIsolated(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	if len(resp.Malformed) != 0 {
+		t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+	}
+	var got []llm.ToolCallBlock
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			got = append(got, call)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 calls, got %d: %+v", len(got), got)
+	}
+	if got[0].Name != "alpha" || string(got[0].Arguments) != `{"a":1}` {
+		t.Errorf("call 0 = %s %s", got[0].Name, got[0].Arguments)
+	}
+	if got[1].Name != "beta" || string(got[1].Arguments) != `{"b":2}` {
+		t.Errorf("call 1 = %s %s", got[1].Name, got[1].Arguments)
+	}
+	if got[0].ID == "" || got[1].ID == "" || got[0].ID == got[1].ID {
+		t.Errorf("expected distinct synthesized ids, got %q and %q", got[0].ID, got[1].ID)
+	}
+}
+
+// Omitted-index tracking is separate from explicit index 0: a fragment without
+// index or id must not append to the call open at explicit index 0.
+func TestOmittedIndexContinuationDoesNotJoinExplicitIndexZero(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	if len(s.calls) != 2 {
+		t.Fatalf("expected 2 calls, got %d", len(s.calls))
+	}
+	if got := s.calls[0].args.String(); got != `{"a":1}` {
+		t.Errorf("explicit index 0 call was mutated: %q", got)
+	}
+	if got := s.calls[1].args.String(); got != `{"b":2}` {
+		t.Errorf("omitted-index call args = %q, want %q", got, `{"b":2}`)
+	}
+}
+
+// A late-arriving id that collides with another accumulator's id still adopts
+// its own open accumulator, marks the id duplicated, and causes both calls to
+// be refused at settlement.
+func TestLateArrivingDuplicateIDMarksDuplicateAndRefusesBoth(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	if len(s.calls) != 2 {
+		t.Fatalf("expected 2 calls, got %d", len(s.calls))
+	}
+	if got := s.calls[1].args.String(); got != `{"b":2}` {
+		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
+	}
+	if !s.duplicateIDs["dup"] {
+		t.Error("expected duplicateIDs[dup] to be true")
+	}
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			t.Fatalf("duplicate-id call dispatched: %+v", call)
+		}
+	}
+	if len(resp.Malformed) != 2 {
+		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+}
+
+// A fragment carrying a non-empty name for an accumulator whose name is still
+// empty must populate that accumulator rather than splitting one call in two.
+func TestLateArrivingFunctionNamePopulatesEmptyAccumulator(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "c1"}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
+	s.done = true
+
+	if len(s.calls) != 1 {
+		t.Fatalf("one call was split into %d", len(s.calls))
+	}
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	if len(resp.Malformed) != 0 {
+		t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+	}
+	var got []llm.ToolCallBlock
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			got = append(got, call)
+		}
+	}
+	if len(got) != 1 || got[0].ID != "c1" || got[0].Name != "alpha" || string(got[0].Arguments) != `{"a":1}` {
+		t.Fatalf("got = %+v", got)
 	}
 }
 
@@ -399,7 +622,7 @@ func TestARejectedBlockSurvivesAlongsideARecoveredOne(t *testing.T) {
 func TestResponseIsIdempotent(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{
-		{Index: 0, ID: "broken", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
+		{Index: wireIndex(0), ID: "broken", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
 	})
 	s.done = true
 
