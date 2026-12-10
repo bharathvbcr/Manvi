@@ -19,17 +19,21 @@ import (
 // devcouncil_read_file result on step 2 before the model ever sees the full
 // file, devcouncil_write_file refuses to overwrite it. Conversely, when the
 // read fits without compaction, devcouncil_write_file succeeds.
+//
+// The PostExecute output cap (agent.Loop's toolResultCapBytes) bounds a result
+// in bytes at an assumed few bytes per token, and a read it cuts is refused by
+// the overwrite guard on its own (TestTruncatedReadRefusesOverwriteWhileUntruncatedReadAllowsIt).
+// So the file Pass 2 has to compact is one the cap lets through whole: about
+// as many bytes as the budget left after the prompt and tool schemas, in text
+// dense enough in tokens (one per byte) that the read alone breaches it.
 func TestCompactedReadFilePreventsOverwrite(t *testing.T) {
-	runReadThenWrite := func(t *testing.T, content string, contextWindow int) (*session.Log, agent.Outcome, string) {
+	runReadThenWrite := func(t *testing.T, content func(*agent.Loop) string, contextWindow int) (*session.Log, agent.Outcome, string, string) {
 		t.Helper()
 		f := newFixture(t)
 		checkout(t, f)
 
 		target := filepath.Join(f.root, "src", "big.go")
 		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -81,6 +85,10 @@ func TestCompactedReadFilePreventsOverwrite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		written := content(loop)
+		if err := os.WriteFile(target, []byte(written), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		out, err := loop.Run(context.Background(), llm.Message{
 			Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read then write src/big.go"}},
 		})
@@ -91,12 +99,21 @@ func TestCompactedReadFilePreventsOverwrite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return log, out, string(onDisk)
+		return log, out, string(onDisk), written
 	}
 
 	t.Run("compacted step-1 read refuses overwrite", func(t *testing.T) {
-		raw256K := "package big\n" + strings.Repeat("// line of source code padding to exceed 32K context window\n", 4500)
-		log, out, onDisk := runReadThenWrite(t, raw256K, 32768)
+		dense := func(loop *agent.Loop) string {
+			// What the budget leaves for history once the prompt and tool
+			// schemas are counted, and a file 2.5% over it: over the
+			// threshold on its own, and under the output cap, which gives a
+			// result about 5% more bytes than that at one token per byte.
+			draft := loop.Draft(llm.Message{Role: llm.RoleUser})
+			room := loop.Budget().Threshold() - agent.CountRequestTokens(draft.System, draft.Tools, nil)
+			line := "//" + strings.Repeat("0,", 30) + "0\n" // 64 bytes, 64 tokens
+			return "package big\n" + strings.Repeat(line, room*41/40/len(line))
+		}
+		log, out, onDisk, raw := runReadThenWrite(t, dense, 32768)
 
 		compacted := 0
 		var writeResult session.ToolResultData
@@ -111,10 +128,13 @@ func TestCompactedReadFilePreventsOverwrite(t *testing.T) {
 					writeResult = tr
 					foundWrite = true
 				}
+				if tr.ToolCallID == "call-read" && strings.Contains(tr.Text, "output truncated") {
+					t.Fatal("setup: the output cap cut the read, so the overwrite guard was never left to Pass 2")
+				}
 			}
 		}
 		if compacted == 0 {
-			t.Fatal("expected Pass 2 to compact the 256 KiB devcouncil_read_file result")
+			t.Fatal("expected Pass 2 to compact the token-dense devcouncil_read_file result")
 		}
 		if out.ContextOverflowed {
 			t.Fatal("Outcome.ContextOverflowed = true, want false")
@@ -126,14 +146,14 @@ func TestCompactedReadFilePreventsOverwrite(t *testing.T) {
 			t.Fatalf("expected overwriteRefusal for compacted read, got IsError=%v text=%q",
 				writeResult.IsError, writeResult.Text)
 		}
-		if onDisk != raw256K {
+		if onDisk != raw {
 			t.Fatal("file on disk was overwritten despite its read being compacted before the model saw it")
 		}
 	})
 
 	t.Run("uncompacted step-1 read permits overwrite", func(t *testing.T) {
-		small := "package big\nfunc Small() {}\n"
-		log, _, onDisk := runReadThenWrite(t, small, 32768)
+		small := func(*agent.Loop) string { return "package big\nfunc Small() {}\n" }
+		log, _, onDisk, _ := runReadThenWrite(t, small, 32768)
 
 		for _, ev := range log.Events() {
 			if ev.Type == session.ToolResultCompacted {
