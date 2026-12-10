@@ -467,12 +467,7 @@ func (a *App) key(binding string) []Effect {
 		}
 		return nil
 	case CmdToggleInspector:
-		if v := a.Current(); v != nil && v.Inspector != nil {
-			v.Inspector.Toggle()
-			if !v.Inspector.Open && v.Focus == CtxInspector {
-				v.Focus = CtxPrompt
-			}
-		}
+		a.toggleInspector(false)
 		return nil
 	case CmdToggleVerbose:
 		a.toggleStackWork()
@@ -893,6 +888,31 @@ func (a *App) complete() []Effect {
 		return nil
 	}
 	return a.acceptOverlay()
+}
+
+func (a *App) toggleInspector(announce bool) {
+	v := a.Current()
+	if v == nil || v.Inspector == nil {
+		return
+	}
+	if !v.Inspector.Open {
+		if a.width > 0 && a.width < inspectorMinWidth {
+			a.setNotice("inspector requires at least "+itoa(inspectorMinWidth)+" columns (current: "+itoa(a.width)+")", StatusWarn)
+			return
+		}
+		v.Inspector.Open = true
+		if announce {
+			a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
+		}
+		return
+	}
+	v.Inspector.Open = false
+	if v.Focus == CtxInspector {
+		v.Focus = CtxPrompt
+	}
+	if announce {
+		a.setNotice("inspector closed", StatusInfo)
+	}
 }
 
 func (a *App) toggleStackWork() {
