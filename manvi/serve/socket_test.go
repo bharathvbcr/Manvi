@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1017,10 +1018,14 @@ func TestSocketRefusesAConfigurationThatCannotServeBeforeBinding(t *testing.T) {
 // stdio is unchanged: a server built without the socket layer advertises none
 // of its ops, and the lane of every op it always served is as it was.
 func TestStdioServerDoesNotServeTheSocketOps(t *testing.T) {
-	for _, op := range opsOf(t, hostOpts()) {
-		if strings.HasPrefix(op, "serve.") {
-			t.Fatalf("a stdio server advertises %s", op)
+	served := opsOf(t, hostOpts())
+	for _, op := range []string{OpServeStatus, OpServeStopAll, OpServeTakeover} {
+		if slices.Contains(served, op) {
+			t.Fatalf("a stdio server advertises socket-only op %s", op)
 		}
+	}
+	if !slices.Contains(served, OpServeCancel) {
+		t.Fatalf("a stdio server must advertise %s", OpServeCancel)
 	}
 	resp := roundTrip(t, hostOpts(), Request{ID: "s", Op: OpServeStatus})[0]
 	wantResponseCode(t, resp, ErrBadRequest)

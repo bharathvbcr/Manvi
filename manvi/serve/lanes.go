@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,14 +45,27 @@ import (
 // laneQueue is how many requests one lane holds beyond the one it is running.
 const laneQueue = 32
 
+// policyLaneWidth is how many policy.check.file requests the policy lane runs
+// concurrently so a slow code_graph.json load on one root does not stall
+// file checks for other roots.
+const policyLaneWidth = 4
+
+// policyFileDeadline bounds one policy.check.file request on the policy lane.
+const policyFileDeadline = 10 * time.Second
+
 // laneFor names the lane op runs on, or "" for inline.
 func laneFor(op string) string {
 	switch op {
-	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpChatPrepare, OpChatSettle, OpChatForget,
-		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover:
-		// serve.status only reads, and serve.takeover on a controlling connection
-		// only says it already controls: neither may queue behind a slow lane.
+	case OpHello, OpPolicyCheckCommand, OpChatPrepare, OpChatSettle, OpChatForget,
+		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover,
+		OpServeCancel, OpVerifyCancel, OpScanGet, OpScanCancel:
+		// Inline ops perform only in-memory reads/writes or instant cancels:
+		// none may queue behind a slow lane.
 		return ""
+	case OpPolicyCheckFile:
+		// File policy checks touch the filesystem (stat/load code_graph.json);
+		// running them on a bounded multi-worker lane keeps the read loop free.
+		return "policy"
 	case OpServeStopAll:
 		// It waits, up to a bound, for the jobs it cancelled to end. A lane of its
 		// own, so it neither holds the read loop nor queues behind a prepare.
@@ -74,6 +88,10 @@ func laneFor(op string) string {
 		// continueSendBudget. Behind a prepare's handshake (up to three minutes) it
 		// would not be answered inside its own deadline, so it has its own lane.
 		return "managed-continue"
+	case op == OpTasksOrganize || op == OpTasksSuggest:
+		// Read-only board analytics hydrate cards and evidence; on their own lane
+		// they do not block board CRUD writes on the work lane.
+		return "work-analysis"
 	case strings.HasPrefix(op, "devmap."):
 		return "devmap"
 	case strings.HasPrefix(op, "work.scan."):
@@ -111,16 +129,19 @@ const opManagedWake = "work.runs.managed.wake"
 // miss the moment the turn ends.
 const opManagedFollow = "work.runs.managed.follow"
 
-// laneWidth is how many requests a lane runs at once. Every lane but assist is
-// one: that is what keeps order within a family. Assist calls are independent
-// model calls with no order to keep, and the runner bounds them to
-// maxAssistInFlight; the lane is one wider so the call over the bound reaches
-// the handler and is refused at once rather than queued behind the others.
+// laneWidth is how many requests a lane runs at once. Most lanes are one: that
+// is what keeps order within a family. Assist calls are independent model calls
+// with no order to keep (bounded by maxAssistInFlight), and policy file checks
+// are independent read-only evaluations bounded by policyLaneWidth.
 func laneWidth(name string) int {
-	if name == "assist" {
+	switch name {
+	case "assist":
 		return assistLaneWidth
+	case "policy":
+		return policyLaneWidth
+	default:
+		return 1
 	}
-	return 1
 }
 
 // deadlineFor bounds one lane request. A variable so a test can shorten it.
@@ -130,6 +151,8 @@ var deadlineFor = opDeadline
 // only ever ends a request that is stuck.
 func opDeadline(op string) time.Duration {
 	switch {
+	case op == OpPolicyCheckFile:
+		return policyFileDeadline
 	case op == OpCapabilityProbe:
 		return time.Duration(maxProbeTimeoutMS)*time.Millisecond + 30*time.Second
 	case op == OpLocalScan:
@@ -154,9 +177,16 @@ func opDeadline(op string) time.Duration {
 	}
 }
 
+type laneEntry struct {
+	id        string
+	cancel    context.CancelFunc
+	cancelled atomic.Bool
+}
+
 type laneJob struct {
-	ctx context.Context
-	req Request
+	ctx   context.Context
+	req   Request
+	entry *laneEntry
 }
 
 // lanes runs lane requests. The zero value is unusable; build with newLanes.
@@ -164,12 +194,17 @@ type lanes struct {
 	s      *Server
 	mu     sync.Mutex
 	queues map[string]chan laneJob
+	active map[string][]*laneEntry
 	closed bool
 	wg     sync.WaitGroup
 }
 
 func newLanes(s *Server) *lanes {
-	return &lanes{s: s, queues: map[string]chan laneJob{}}
+	return &lanes{
+		s:      s,
+		queues: map[string]chan laneJob{},
+		active: map[string][]*laneEntry{},
+	}
 }
 
 // submit queues req on its lane, starting the lane on first use. It reports
@@ -192,22 +227,81 @@ func (l *lanes) submit(ctx context.Context, name string, req Request) bool {
 			go l.run(q) //nolint:contextcheck // server-lifetime worker; see above
 		}
 	}
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	entry := &laneEntry{id: req.ID, cancel: jobCancel}
 	select {
-	case q <- laneJob{ctx: ctx, req: req}:
+	case q <- laneJob{ctx: jobCtx, req: req, entry: entry}:
+		l.active[req.ID] = append(l.active[req.ID], entry)
 		return true
 	default:
+		jobCancel()
 		return false
+	}
+}
+
+// cancel cancels every queued or running lane request with requestID. It is
+// idempotent and returns whether at least one matching entry was cancelled.
+func (l *lanes) cancel(requestID string) bool {
+	l.mu.Lock()
+	entries := append([]*laneEntry(nil), l.active[requestID]...)
+	l.mu.Unlock()
+	if len(entries) == 0 {
+		return false
+	}
+	cancelled := false
+	for _, entry := range entries {
+		if !entry.cancelled.Swap(true) {
+			cancelled = true
+		}
+		entry.cancel()
+	}
+	return cancelled
+}
+
+func (l *lanes) removeEntry(entry *laneEntry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entries := l.active[entry.id]
+	for i, e := range entries {
+		if e == entry {
+			if len(entries) == 1 {
+				delete(l.active, entry.id)
+			} else {
+				entries[i] = entries[len(entries)-1]
+				entries[len(entries)-1] = nil
+				l.active[entry.id] = entries[:len(entries)-1]
+			}
+			return
+		}
 	}
 }
 
 func (l *lanes) run(q chan laneJob) {
 	defer l.wg.Done()
 	for job := range q {
-		ctx, cancel := context.WithTimeout(job.ctx, deadlineFor(job.req.Op))
-		l.s.dispatch(ctx, job.req)
-		cancel()
-		l.s.flushLane()
+		l.runJob(job)
 	}
+}
+
+func (l *lanes) runJob(job laneJob) {
+	defer func() {
+		l.removeEntry(job.entry)
+		job.entry.cancel()
+	}()
+	if job.entry.cancelled.Load() {
+		l.s.writeResponse(Response{
+			ID: job.req.ID,
+			OK: false,
+			Error: &Error{
+				Code:    ErrCancelled,
+				Message: "request was cancelled before execution",
+			},
+		})
+		return
+	}
+	ctx, cancel := context.WithTimeout(job.ctx, deadlineFor(job.req.Op))
+	defer cancel()
+	l.s.dispatchLane(ctx, job.req, job.entry)
 }
 
 // drain stops accepting work and waits for every queued request to be

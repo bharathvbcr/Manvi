@@ -548,7 +548,11 @@ func (s *SocketServer) control(c *controller, reader *bufio.Reader) {
 		defer mu.Unlock()
 		grace = time.AfterFunc(wait, c.cancel)
 	}}
-	srv := New(stallWriter{c.conn}, s.opts)
+	opts := s.opts
+	if opts.WriteStallTimeout <= 0 {
+		opts.WriteStallTimeout = socketWriteStall
+	}
+	srv := New(stallWriter{c.conn}, opts)
 	if err := srv.Serve(c.ctx, watched); err != nil && c.ctx.Err() == nil {
 		s.logf("the controlling client's stream failed: %v", err)
 	}
