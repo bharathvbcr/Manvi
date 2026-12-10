@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 )
 
 const model = "claude-opus-5-5"
@@ -200,14 +201,28 @@ func TestUngatedProviderIsRefusedBeforeItConsumesATurn(t *testing.T) {
 	defer func() { _ = stream.Close() }()
 }
 
+type unpricedGatedProvider struct {
+	calls *atomic.Int32
+}
+
+func (*unpricedGatedProvider) Name() string { return "unpriced-stub" }
+func (*unpricedGatedProvider) Capability(model string) (llm.Capability, bool) {
+	return llm.Capability{Provider: "unpriced-stub", Model: model, ContextWindow: 100_000, MaxOutputTokens: 4_096}, true
+}
+func (*unpricedGatedProvider) AttemptGateSupported() bool { return true }
+func (u *unpricedGatedProvider) Stream(context.Context, llm.Request) (llm.Stream, error) {
+	u.calls.Add(1)
+	return nil, errors.New("should not be called")
+}
+
 func TestUnpricedProviderOrModelIsRefusedBeforeSending(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
 	defer server.Close()
-	// Gemini routes through the gate but publishes no prices.
-	unpriced := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: ledger(t, 1_000_000_000)}
+	// Explicit stub provider that supports attempt gating but publishes no prices.
+	unpriced := &budget.Provider{Inner: &unpricedGatedProvider{calls: &calls}, Ledger: ledger(t, 1_000_000_000)}
 	req := request()
-	req.Model = "gemini-3.7-flash"
+	req.Model = "stub-model"
 	if _, err := unpriced.Stream(context.Background(), req); err == nil {
 		t.Fatal("unpriced provider accepted")
 	}
@@ -216,6 +231,19 @@ func TestUnpricedProviderOrModelIsRefusedBeforeSending(t *testing.T) {
 	req.Model = "claude-not-a-model"
 	if _, err := unknown.Stream(context.Background(), req); err == nil {
 		t.Fatal("unpriced model accepted")
+	}
+	// Gemini and xAI models absent from the verified price tables are also refused fail-closed.
+	unpricedGemini := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: ledger(t, 1_000_000_000)}
+	req = request()
+	req.Model = "gemini-3.7-flash"
+	if _, err := unpricedGemini.Stream(context.Background(), req); err == nil {
+		t.Fatal("unpriced gemini model accepted")
+	}
+	unpricedXAI := &budget.Provider{Inner: xai.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: ledger(t, 1_000_000_000)}
+	req = request()
+	req.Model = "grok-build-0.1"
+	if _, err := unpricedXAI.Stream(context.Background(), req); err == nil {
+		t.Fatal("unpriced xai model accepted")
 	}
 	if calls.Load() != 0 {
 		t.Fatal("an unmeterable request reached the server")
@@ -477,5 +505,175 @@ func TestSettlementKeepsEveryAdmittedAttemptOfAStreamCall(t *testing.T) {
 	}
 	if len(s.InFlight) != 0 || s.Settled != 1 || s.RetainedAttempts != 1 || s.RetainedNanoUSD <= 0 {
 		t.Fatalf("an earlier admitted attempt was left in flight: %+v", s)
+	}
+}
+
+const geminiTurnSSE = `event: interaction.created
+data: {"event_type":"interaction.created"}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}
+
+event: step.delta
+data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"ok"}}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":1000,"total_cached_tokens":400,"total_output_tokens":50,"total_thought_tokens":20}}}
+
+event: done
+data: [DONE]
+
+`
+
+func TestBudgetedGeminiSettlesSpendAndRefundsUnbilledRejections(t *testing.T) {
+	for _, tc := range []struct {
+		model    string
+		wantCost int64
+	}{
+		// gemini-3.8-flash: 600 uncached * 750 + 400 cached * 75 + (50 + 20) * 3750
+		{"gemini-3.8-flash", 600*750 + 400*75 + 70*3_750},
+		// gemini-4-hydrogen: 600 uncached * 1500 + 400 cached * 75 + (50 + 20) * 7500
+		{"gemini-4-hydrogen", 600*1_500 + 400*75 + 70*7_500},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			l := ledger(t, 1_000_000_000)
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, geminiTurnSSE)
+			}))
+			defer server.Close()
+
+			p := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
+			req := request()
+			req.Model = tc.model
+			stream, err := p.Stream(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			drain(t, stream)
+			if err := stream.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s := snapshot(t, l)
+			if calls.Load() != 2 || s.Settled != 1 || s.SpentNanoUSD != tc.wantCost || s.RefusedAttempts != 1 || s.RetainedAttempts != 0 || s.RetainedNanoUSD != 0 || len(s.InFlight) != 0 {
+				t.Fatalf("calls=%d snapshot=%+v, want 1 refunded 429 and 1 settled turn of %d", calls.Load(), s, tc.wantCost)
+			}
+		})
+	}
+}
+
+func TestBudgetedGeminiUnsettledStreamBoundsRetentionFromUsageSoFar(t *testing.T) {
+	l := ledger(t, 1_000_000_000)
+	const failedWithUsageSSE = `event: interaction.created
+data: {"event_type":"interaction.created"}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"status":"failed","usage":{"total_input_tokens":500,"total_cached_tokens":100,"total_output_tokens":10,"total_thought_tokens":5}}}
+
+`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, failedWithUsageSSE)
+	}))
+	defer server.Close()
+
+	p := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
+	req := request()
+	req.Model = "gemini-3.8-flash"
+	req.MaxTokens = 100
+	stream, err := p.Stream(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	if _, err := stream.Response(); err == nil {
+		t.Fatal("expected failed interaction to return an error")
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	prices, _ := gemini.PriceOf("gemini-3.8-flash")
+	wantBound, err := prices.Bound(llm.Usage{InputTokens: 500, CacheReadTokens: 100}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := snapshot(t, l)
+	if s.Settled != 0 || s.RetainedAttempts != 1 || s.RetainedNanoUSD != wantBound {
+		t.Fatalf("snapshot=%+v, want prompt-bounded retention %d", s, wantBound)
+	}
+}
+
+const xaiTurnSSE = `data: {"choices":[{"delta":{"content":"ok"}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":400},"completion_tokens_details":{"reasoning_tokens":20}}}
+
+data: [DONE]
+
+`
+
+func TestBudgetedXAISettlesSpendAndRefundsUnbilledRejections(t *testing.T) {
+	l := ledger(t, 1_000_000_000)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, xaiTurnSSE)
+	}))
+	defer server.Close()
+
+	p := &budget.Provider{Inner: xai.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
+	req := request()
+	req.Model = "grok-4.6"
+	req.MaxTokens = 0 // relies on xai/openaicompat AppliedMaxTokens default when MaxOutputTokens is 0
+	stream, err := p.Stream(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(t, stream)
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// grok-4.6 (<200k): 600 uncached * 2000 + 400 cached * 500 + (50 + 20) * 6000
+	const wantCost int64 = 600*2_000 + 400*500 + 70*6_000
+	s := snapshot(t, l)
+	if calls.Load() != 2 || s.Settled != 1 || s.SpentNanoUSD != wantCost || s.RefusedAttempts != 1 || s.RetainedAttempts != 0 || s.RetainedNanoUSD != 0 || len(s.InFlight) != 0 {
+		t.Fatalf("calls=%d snapshot=%+v, want 1 refunded 429 and 1 settled turn of %d", calls.Load(), s, wantCost)
+	}
+}
+
+type zeroOutputProvider struct{}
+
+func (*zeroOutputProvider) Name() string { return "zero-output" }
+func (*zeroOutputProvider) Capability(model string) (llm.Capability, bool) {
+	return llm.Capability{Provider: "zero-output", Model: model, ContextWindow: 100_000, MaxOutputTokens: 0}, true
+}
+func (*zeroOutputProvider) AttemptGateSupported() bool { return true }
+func (*zeroOutputProvider) PriceOf(string) (budget.Prices, bool) {
+	return budget.Prices{Rates: budget.Rates{Input: 1, Output: 1, CacheWrite: 1, CacheRead: 1}}, true
+}
+func (*zeroOutputProvider) Stream(context.Context, llm.Request) (llm.Stream, error) {
+	return nil, errors.New("should not be called")
+}
+
+func TestZeroMaxOutputTokensWithoutMaxTokensReporterIsRefused(t *testing.T) {
+	p := &budget.Provider{Inner: &zeroOutputProvider{}, Ledger: ledger(t, 1_000_000_000)}
+	if _, err := p.Stream(context.Background(), request()); err == nil {
+		t.Fatal("provider with zero MaxOutputTokens and no MaxTokensReporter was admitted")
 	}
 }

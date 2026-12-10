@@ -11,6 +11,7 @@ package xai
 
 import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 )
 
 // Name is the adapter's stable identifier, and therefore the provenance value
@@ -85,6 +86,50 @@ var catalogue = llm.Catalogue{
 		ContextWindow: 256_000,
 		SupportsTools: true, SupportsStreaming: true,
 	},
+}
+
+// prices are first-party xAI API rates in nano-USD per token ($1/MTok = 1000),
+// transcribed from https://docs.grok.com/developers/pricing (read 2026-12-10).
+//
+// xAI's Chat Completions API reports completion_tokens_details.reasoning_tokens
+// separately from completion_tokens and bills both at the output token rate, so
+// ReasoningInOutput is false. Prompt caching is automatic with no separate
+// cache-write surcharge, so CacheWrite equals Input. Long-context pricing
+// applies at >= 200,000 prompt tokens; because budget.Prices.LongPromptAbove is
+// a strict '>' comparison, 199_999 switches at 200,000 tokens. Models absent
+// from the current pricing page (grok-build-0.1) are intentionally omitted so
+// budget.Provider refuses them fail-closed.
+var prices = map[string]budget.Prices{
+	"grok-4.6":                     tiered(2_000, 6_000, 500, 199_999, 4_000, 12_000, 1_000),
+	"grok-4.5":                     tiered(2_000, 6_000, 300, 199_999, 4_000, 12_000, 600),
+	"grok-4.3":                     tiered(1_250, 2_500, 200, 199_999, 2_500, 5_000, 400),
+	"grok-4.20-0309-reasoning":     tiered(1_250, 2_500, 200, 199_999, 2_500, 5_000, 400),
+	"grok-4.20-0309-non-reasoning": tiered(1_250, 2_500, 200, 199_999, 2_500, 5_000, 400),
+}
+
+func tiered(input, output, cacheRead int64, longAbove int, longInput, longOutput, longCacheRead int64) budget.Prices {
+	return budget.Prices{
+		Rates: budget.Rates{
+			Input:      input,
+			Output:     output,
+			CacheWrite: input,
+			CacheRead:  cacheRead,
+		},
+		LongPromptAbove: longAbove,
+		LongRates: budget.Rates{
+			Input:      longInput,
+			Output:     longOutput,
+			CacheWrite: longInput,
+			CacheRead:  longCacheRead,
+		},
+		ReasoningInOutput: false,
+	}
+}
+
+// PriceOf returns what a model costs, for budget metering.
+func PriceOf(model string) (budget.Prices, bool) {
+	p, ok := prices[model]
+	return p, ok
 }
 
 // Capability returns the descriptor for a model, or false when this adapter

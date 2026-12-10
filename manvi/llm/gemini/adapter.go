@@ -15,6 +15,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
@@ -61,6 +62,25 @@ func (a *Adapter) Name() string { return Name }
 
 // Capability describes a model this adapter serves.
 func (a *Adapter) Capability(model string) (llm.Capability, bool) { return Capability(model) }
+
+// PriceOf answers budget.Pricer.
+func (a *Adapter) PriceOf(model string) (budget.Prices, bool) { return PriceOf(model) }
+
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. Each status
+// here is one Google documents as a pre-execution refusal of the request
+// itself (https://aistudio.google.com/docs/api-errors) — malformed or failed
+// precondition (400), unauthenticated (401), depleted prepay balance (402),
+// forbidden (403), model or resource not found (404), payload too large (413),
+// parameter out of range (416), rate or quota limited (429). 499, 500, 503,
+// and 504 are not here: they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 416, 429:
+		return true
+	}
+	return false
+}
 
 type wireRequest struct {
 	Model             string       `json:"model"`
@@ -863,18 +883,16 @@ func (s *stream) apply(kind string, ev wireEvent) (llm.Chunk, bool, error) {
 			ev.Error.Message, reason)
 	}
 
+	if ev.Interaction != nil && ev.Interaction.Usage != nil {
+		s.recordUsage(ev.Interaction.Usage)
+	}
+
 	switch kind {
 	case EventInteractionCompleted:
 		s.completed = true
 		if ev.Interaction != nil {
 			if err := failedStatus(ev.Interaction.Status); err != nil {
 				return llm.Chunk{}, false, err
-			}
-			if u := ev.Interaction.Usage; u != nil {
-				s.usage.InputTokens = u.TotalInputTokens
-				s.usage.OutputTokens = u.TotalOutputTokens
-				s.usage.ReasoningTokens = u.ThoughtTokens
-				s.usage.CacheReadTokens = u.TotalCachedTokens
 			}
 			s.stopReason = mapStatus(ev.Interaction.Status)
 		}
@@ -1425,6 +1443,29 @@ func (s *stream) Close() error {
 	s.closed = true
 	s.pending = nil
 	return s.sse.Close()
+}
+
+// UsageSoFar reports the usage the stream has seen, answering
+// budget.UsageReporter. A prompt count is only trustworthy once the server has
+// sent one, so a stream that reported none answers false and the caller keeps
+// the worst-case reservation.
+func (s *stream) UsageSoFar() (llm.Usage, bool) {
+	return s.usage, s.usage.InputTokens > 0
+}
+
+func (s *stream) recordUsage(u *wireEventUsage) {
+	if u.TotalInputTokens > 0 {
+		s.usage.InputTokens = u.TotalInputTokens
+	}
+	if u.TotalOutputTokens > 0 {
+		s.usage.OutputTokens = u.TotalOutputTokens
+	}
+	if u.ThoughtTokens > 0 {
+		s.usage.ReasoningTokens = u.ThoughtTokens
+	}
+	if u.TotalCachedTokens > 0 {
+		s.usage.CacheReadTokens = u.TotalCachedTokens
+	}
 }
 
 var errStreamClosed = errors.New("gemini: stream is closed")
