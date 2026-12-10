@@ -10,10 +10,11 @@ import (
 // Rates are one price tier, in nano-USD per token. $1 per million tokens is
 // 1000 nano-USD per token, so every published rate is a whole number here.
 type Rates struct {
-	Input      int64 `json:"input"`
-	Output     int64 `json:"output"`
-	CacheWrite int64 `json:"cache_write"`
-	CacheRead  int64 `json:"cache_read"`
+	Input        int64 `json:"input"`
+	Output       int64 `json:"output"`
+	CacheWrite   int64 `json:"cache_write"`
+	CacheWrite1h int64 `json:"cache_write_1h,omitempty"`
+	CacheRead    int64 `json:"cache_read"`
 }
 
 // Prices is what one model costs. The provider owns the figures; this package
@@ -54,6 +55,9 @@ func (r Rates) validate() error {
 		if v <= 0 || v > maxRate {
 			return fmt.Errorf("budget: rate %d nano-USD/token outside (0, %d]", v, maxRate)
 		}
+	}
+	if r.CacheWrite1h < 0 || r.CacheWrite1h > maxRate {
+		return fmt.Errorf("budget: 1h cache write rate %d nano-USD/token outside [0, %d]", r.CacheWrite1h, maxRate)
 	}
 	return nil
 }
@@ -132,6 +136,7 @@ func (p Prices) Charge(u llm.Usage) (int64, error) {
 	}
 	if u.InputTokens <= 0 || u.InputTokens > maxTokens || u.OutputTokens < 0 || u.OutputTokens > maxTokens ||
 		u.ReasoningTokens < 0 || u.ReasoningTokens > maxTokens || u.CacheReadTokens < 0 || u.CacheWriteTokens < 0 ||
+		u.CacheWrite1hTokens < 0 || u.CacheWrite1hTokens > u.CacheWriteTokens ||
 		u.WebSearchRequests < 0 || u.WebSearchRequests > maxSearches {
 		return 0, fmt.Errorf("budget: provider usage missing or out of range: %+v", u)
 	}
@@ -141,11 +146,17 @@ func (p Prices) Charge(u llm.Usage) (int64, error) {
 			u.CacheReadTokens, u.CacheWriteTokens, u.InputTokens)
 	}
 	r := p.tier(u.InputTokens)
+	write5m := u.CacheWriteTokens - u.CacheWrite1hTokens
+	write1hRate := r.CacheWrite1h
+	if write1hRate <= 0 {
+		write1hRate = r.CacheWrite
+	}
 	output := int64(u.OutputTokens)
 	if !p.ReasoningInOutput {
 		output += int64(u.ReasoningTokens)
 	}
-	return int64(uncached)*r.Input + int64(u.CacheWriteTokens)*r.CacheWrite +
+	return int64(uncached)*r.Input + int64(write5m)*r.CacheWrite +
+		int64(u.CacheWrite1hTokens)*write1hRate +
 		int64(u.CacheReadTokens)*r.CacheRead + output*r.Output +
 		int64(u.WebSearchRequests)*p.SearchRequest, nil
 }
