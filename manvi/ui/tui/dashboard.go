@@ -235,12 +235,18 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		// State chip.
 		chip, chipStyle := "idle", render.Style{Fg: th.FgSubtle, Bg: bg}
 		switch {
+		case v.Status.BusyLabel == "closing":
+			chip = render.Spinner(g.Spinner, tick) + " closing"
+			chipStyle = render.Style{Fg: th.Status(StatusWarn).Fg, Bg: bg, Attrs: render.Bold}
 		case v.Approval() != nil:
 			chip = "blocked"
 			chipStyle = render.Style{Fg: th.Fg, Bg: bg, Attrs: render.Bold}
 		case v.Error() != "":
 			chip = "error"
 			chipStyle = render.Style{Fg: th.Danger, Bg: bg, Attrs: render.Bold}
+		case v.Status.Busy && v.Status.BusyLabel == "cancelling":
+			chip = render.Spinner(g.Spinner, tick) + " cancelling"
+			chipStyle = render.Style{Fg: th.Status(StatusWarn).Fg, Bg: bg, Attrs: render.Bold}
 		case v.Status.Busy:
 			chip = render.Spinner(g.Spinner, tick) + " busy"
 			chipStyle = render.Style{Fg: th.Accent, Bg: bg, Attrs: render.Bold}
@@ -322,10 +328,14 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 
 	stateChip, stateStyle := "idle", th.Subtle()
 	switch {
+	case v.Status.BusyLabel == "closing":
+		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" closing", th.Status(StatusWarn).With(render.Bold)
 	case v.Approval() != nil:
 		stateChip, stateStyle = "blocked", th.Status(StatusWarn).With(render.Bold)
 	case v.Error() != "":
 		stateChip, stateStyle = "error", th.Status(StatusBlock).With(render.Bold)
+	case v.Status.Busy && v.Status.BusyLabel == "cancelling":
+		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" cancelling", th.Status(StatusWarn).With(render.Bold)
 	case v.Status.Busy:
 		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" busy", th.AccentStyle()
 	}

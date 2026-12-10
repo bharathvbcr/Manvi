@@ -623,11 +623,21 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	if v == nil {
 		return nil
 	}
-	v.SetBusy(false, "")
-	v.outcome = outcomeDone
-	if t.Err != nil {
+	closing := v.Status.BusyLabel == "closing"
+	if !closing {
+		v.SetBusy(false, "")
+	}
+	switch {
+	case t.Err != nil:
 		v.outcome = outcomeFailed
 		v.Apply(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: t.Err.Error()})
+	case t.Canceled:
+		v.outcome = outcomeNone
+	default:
+		v.outcome = outcomeDone
+	}
+	if closing || t.Err != nil || t.Canceled {
+		return nil
 	}
 	// A follow-up typed during the turn goes now. It is sent rather than
 	// silently dropped, and it is sent one at a time so a queue of three does
@@ -777,17 +787,68 @@ func (a *App) dismiss() []Effect {
 	return a.cancel()
 }
 
-// cancel stops a running turn, or clears the draft when nothing runs.
+// targetView returns the dashboard-highlighted session when in dashboard mode,
+// or the currently active session otherwise.
+func (a *App) targetView() *AgentView {
+	if a.mode == ModeDashboard && len(a.views) > 0 {
+		idx := a.dashboard.Selected()
+		if idx >= 0 && idx < len(a.views) {
+			return a.views[idx]
+		}
+		return nil
+	}
+	return a.Current()
+}
+
+// cancel stops a running turn, escalates a stalled cancellation to force-stop,
+// or clears the draft when nothing runs in session mode.
 func (a *App) cancel() []Effect {
-	v := a.Current()
+	v := a.targetView()
 	if v == nil {
 		return nil
 	}
 	if v.Status.Busy {
-		a.setNotice("cancelling — the draft is kept", StatusWarn)
+		if v.Status.BusyLabel == "closing" {
+			a.setNotice("session is already closing", StatusInfo)
+			return nil
+		}
+		if v.Status.BusyLabel == "cancelling" {
+			v.SetBusy(false, "")
+			v.outcome = outcomeNone
+			v.Apply(ui.Event{
+				Kind: ui.KindNotice,
+				At:   time.Now().UTC(),
+				Text: "turn force-stopped after cancellation stalled",
+			})
+			a.setNotice("turn force-stopped — session is now idle", StatusWarn)
+			return []Effect{EffectForceStop{SessionID: v.ID}}
+		}
+		v.Status.BusyLabel = "cancelling"
+		a.setNotice("cancelling — press ctrl+c again to force-stop (draft kept)", StatusWarn)
 		return []Effect{EffectCancel{SessionID: v.ID}}
 	}
+	if a.mode == ModeDashboard {
+		return nil
+	}
 	return a.clearDraft()
+}
+
+func (a *App) clearQueue() []Effect {
+	v := a.targetView()
+	if v == nil {
+		return nil
+	}
+	n := v.ClearQueue()
+	if n == 0 {
+		a.setNotice("no queued prompts to clear", StatusInfo)
+		return nil
+	}
+	unit := "prompt"
+	if n != 1 {
+		unit = "prompts"
+	}
+	a.setNotice("cleared "+itoa(n)+" queued "+unit, StatusInfo)
+	return nil
 }
 
 func (a *App) clearDraft() []Effect {
@@ -844,6 +905,12 @@ func (a *App) closeSelected() []Effect {
 		return nil
 	}
 	v := a.views[a.dashboard.Selected()]
+	if v.Status.BusyLabel == "closing" {
+		a.setNotice("session is already closing", StatusInfo)
+		return nil
+	}
+	v.SetBusy(true, "closing")
+	a.setNotice("closing session "+v.Title+"…", StatusWarn)
 	return []Effect{EffectCloseSession{SessionID: v.ID}}
 }
 
@@ -900,6 +967,10 @@ func (a *App) submit() []Effect {
 	if strings.HasPrefix(text, "/") {
 		name, args, _ := strings.Cut(strings.TrimPrefix(text, "/"), " ")
 		return a.runCommand(name, args)
+	}
+	if v.Status.BusyLabel == "closing" {
+		a.setNotice("session is closing", StatusWarn)
+		return nil
 	}
 	if v.Status.Busy {
 		// Queued rather than started. Two concurrent turns on one session would
