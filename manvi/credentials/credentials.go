@@ -171,7 +171,7 @@ func (s Secret) open() (*memguard.LockedBuffer, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
-	res, err := guarded(pagesFor(s.length)+enclavePages, func() opened {
+	res, err := guardedWithKept(enclavePages, pagesFor(s.length), func() opened {
 		buf, err := s.sealed.Open()
 		return opened{buf: buf, err: err}
 	}, func(late opened) {
@@ -210,17 +210,35 @@ func (s Secret) Reveal() (string, error) {
 	if !s.Present() {
 		return "", nil
 	}
-	buf, err := s.open()
-	if err != nil {
-		return "", err
+	if s.err != nil {
+		return "", s.err
 	}
-	defer buf.Destroy()
+	type revealed struct {
+		val string
+		err error
+	}
+	// Open, copy to a Go string, and destroy the locked buffer within the same
+	// guarded call so no locked pages outlive the budget reservation.
 	// string(buf.Bytes()) copies. LockedBuffer.String is a zero-copy view into
 	// the guarded page, and Destroy unmaps that page — returning the view
 	// hands the caller a string over freed memory, which faults on the next
 	// read rather than at the mistake. The copy is the unavoidable cost of a
 	// signature that returns a string, and it is why RevealBytes exists.
-	return string(buf.Bytes()), nil
+	res, err := guarded(pagesFor(s.length)+enclavePages, func() revealed {
+		buf, err := s.sealed.Open()
+		if err != nil {
+			return revealed{err: err}
+		}
+		defer buf.Destroy()
+		return revealed{val: string(buf.Bytes())}
+	}, nil)
+	if err == nil {
+		err = res.err
+	}
+	if err != nil {
+		return "", fmt.Errorf("credentials: opening the sealed credential from %s: %w", s.source, err)
+	}
+	return res.val, nil
 }
 
 // RevealBytes runs fn with the credential in guarded memory, and wipes it
@@ -781,7 +799,7 @@ func (s *Scrubber) Watch(secret Secret) {
 		// it wipes its source, and the source here is the buffer Enclave.Open
 		// returned, which memguard hands back read-only. Writing to it is a
 		// SIGBUS on a guarded page — a fault at the wipe, not at the mistake.
-		buf, err := guarded(pagesFor(len(raw)), func() *memguard.LockedBuffer {
+		buf, err := guardedWithKept(0, pagesFor(len(raw)), func() *memguard.LockedBuffer {
 			return memguard.NewBuffer(len(raw))
 		}, func(late *memguard.LockedBuffer) { late.Destroy() })
 		if err != nil {

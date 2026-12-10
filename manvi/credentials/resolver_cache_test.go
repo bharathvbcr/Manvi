@@ -149,9 +149,9 @@ func TestRegressionResolverCacheHitAndParallelMemguardSlot(t *testing.T) {
 func TestGuardedConcurrentCallsShareMultiSlotProbe(t *testing.T) {
 	savedProbe := lockedMemoryProbe
 	var probeCalls atomic.Int64
-	lockedMemoryProbe = func(pages int) error {
+	lockedMemoryProbe = func(int) error {
 		probeCalls.Add(1)
-		return savedProbe(pages)
+		return nil
 	}
 	t.Cleanup(func() { lockedMemoryProbe = savedProbe })
 
@@ -206,6 +206,173 @@ func TestGuardedConcurrentCallsShareMultiSlotProbe(t *testing.T) {
 	}
 	if called {
 		t.Fatal("op ran despite probe failure")
+	}
+}
+
+// TestGuardedKeptPagesReprobeBeforeOvercommit verifies that pages kept locked
+// after op returns (such as returned LockedBuffers from Secret.open or
+// Scrubber buffers) are monotonically deducted from the verified budget so
+// concurrent callers re-probe before exceeding OS limits.
+func TestGuardedKeptPagesReprobeBeforeOvercommit(t *testing.T) {
+	savedProbe := lockedMemoryProbe
+	var probeCalls atomic.Int64
+	lockedMemoryProbe = func(int) error {
+		probeCalls.Add(1)
+		return nil
+	}
+	t.Cleanup(func() { lockedMemoryProbe = savedProbe })
+
+	// Hold one active guarded call open so the budget stays active across
+	// repeated guardedWithKept completions.
+	holderEntered := make(chan struct{})
+	holderRelease := make(chan struct{})
+	var holderWg sync.WaitGroup
+	holderWg.Add(1)
+	go func() {
+		defer holderWg.Done()
+		_, err := guarded(enclavePages, func() int {
+			close(holderEntered)
+			<-holderRelease
+			return 1
+		}, nil)
+		if err != nil {
+			t.Errorf("holder guarded call failed: %v", err)
+		}
+	}()
+	<-holderEntered
+
+	// Each call keeps 4 pages locked after returning; after enough completions
+	// to exhaust memguardBudgetPages (40), a fresh probe must occur even though
+	// memguardActive never dropped to zero.
+	for i := 0; i < memguardBudgetPages/4+2; i++ {
+		if _, err := guardedWithKept(enclavePages, 4, func() int { return i }, nil); err != nil {
+			close(holderRelease)
+			holderWg.Wait()
+			t.Fatalf("guardedWithKept #%d failed: %v", i, err)
+		}
+	}
+
+	close(holderRelease)
+	holderWg.Wait()
+
+	if got := probeCalls.Load(); got < 2 {
+		t.Fatalf("lockedMemoryProbe called %d time(s), want >= 2 after kept pages exhausted initial budget", got)
+	}
+}
+
+// TestGuardedLowQuotaSerializesWithoutOvercommit verifies that when the
+// multi-slot probe fails with a quota error and only a single-call page count
+// fits, concurrent callers serialize instead of overcommitting pending
+// reservations.
+func TestGuardedLowQuotaSerializesWithoutOvercommit(t *testing.T) {
+	savedProbe := lockedMemoryProbe
+	savedQuota := isLockedMemoryQuotaErrFn
+	quotaErr := errors.New("synthetic quota error")
+
+	const maxPages = enclavePages + 1
+	lockedMemoryProbe = func(pages int) error {
+		if pages > maxPages {
+			return quotaErr
+		}
+		return nil
+	}
+	isLockedMemoryQuotaErrFn = func(err error) bool {
+		return errors.Is(err, quotaErr)
+	}
+	t.Cleanup(func() {
+		lockedMemoryProbe = savedProbe
+		isLockedMemoryQuotaErrFn = savedQuota
+	})
+
+	var inFlight atomic.Int64
+	var maxInFlight atomic.Int64
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := guarded(maxPages, func() int {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+				inFlight.Add(-1)
+				return 1
+			}, nil)
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("low-quota guarded call failed: %v", err)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("max concurrent calls under tight quota = %d, want 1", got)
+	}
+}
+
+// TestGuardedBudgetInvalidatedWhenLimitExhausted verifies that an active
+// multi-slot budget is not reused if the process locked-memory limit drops
+// below the requested pages while another call is in flight.
+func TestGuardedBudgetInvalidatedWhenLimitExhausted(t *testing.T) {
+	savedProbe := lockedMemoryProbe
+	savedExhausted := lockedMemoryLimitExhaustedFn
+	var exhausted atomic.Bool
+	lockedMemoryProbe = func(int) error {
+		if exhausted.Load() {
+			return errors.New("limit dropped to zero")
+		}
+		return nil
+	}
+	lockedMemoryLimitExhaustedFn = func(int) bool {
+		return exhausted.Load()
+	}
+	t.Cleanup(func() {
+		lockedMemoryProbe = savedProbe
+		lockedMemoryLimitExhaustedFn = savedExhausted
+	})
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := guarded(enclavePages, func() int {
+			close(entered)
+			<-release
+			return 1
+		}, nil)
+		if err != nil {
+			t.Errorf("holder guarded call failed: %v", err)
+		}
+	}()
+	<-entered
+
+	// Drop the limit while the holder keeps memguardActive > 0.
+	exhausted.Store(true)
+	called := false
+	_, err := guarded(enclavePages, func() int {
+		called = true
+		return 1
+	}, nil)
+	close(release)
+	wg.Wait()
+
+	if !errors.Is(err, ErrLockedMemory) {
+		t.Fatalf("err = %v, want ErrLockedMemory when limit drops mid-flight", err)
+	}
+	if called {
+		t.Fatal("op ran despite exhausted locked-memory limit")
 	}
 }
 
