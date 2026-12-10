@@ -153,9 +153,11 @@ func EstimateAfterServerClearing(systemPrompt string, tools []llm.ToolSchema, me
 }
 
 const (
-	// ProtectedTail is how many trailing messages are never compacted. A tool
+	// ProtectedTail is how many trailing messages Pass 1 never compacts. A tool
 	// loop alternates assistant and results, so this is roughly three
 	// exchanges — the working set the model is actively reasoning over.
+	// Only when Pass 1 still leaves history over Budget.Threshold() does Pass 2
+	// shorten oversized tool results inside the tail using tailCompactFloors.
 	ProtectedTail = 6
 
 	// CompactionHeadroom is the fraction of the threshold compaction aims to
@@ -172,6 +174,19 @@ const (
 )
 
 var compactFloors = []int{compactFloorWide, compactFloorMedium, compactFloorTight}
+
+// tailCompactFloors is the wider floor ladder used by Pass 2 when history still
+// exceeds Budget.Threshold() after Pass 1. Keeping wider head-and-tail floors
+// preserves as much recent working-set context as the window allows while still
+// preventing single-result context overflows.
+var tailCompactFloors = []int{
+	16000,
+	8000,
+	4000,
+	compactFloorWide,
+	compactFloorMedium,
+	compactFloorTight,
+}
 
 // Budget is what a turn has to fit inside.
 type Budget struct {
@@ -313,6 +328,7 @@ func PlanCompactionCalibrated(
 		return short
 	}
 	var eligible []candidate
+	var tailEligible []candidate
 
 	var compacted map[llm.ResultKey]struct{}
 	if len(done) > 0 {
@@ -325,9 +341,6 @@ func PlanCompactionCalibrated(
 
 	cutoff := len(messages) - ProtectedTail
 	for i, msg := range messages {
-		if i >= cutoff {
-			break
-		}
 		for _, block := range msg.Content {
 			tr, ok := block.(llm.ToolResultBlock)
 			if !ok {
@@ -364,68 +377,117 @@ func PlanCompactionCalibrated(
 			if text == "" && images == 0 {
 				continue
 			}
-			eligible = append(eligible, candidate{
+			cand := candidate{
 				id: tr.ToolCallID, occurrence: occurrence, text: text, images: images,
 				size:   len(text) + imageBytes,
 				tokens: estimate(text) + int(float64(imageTokens)*scale),
-			})
+			}
+			if i < cutoff {
+				eligible = append(eligible, cand)
+			} else {
+				tailEligible = append(tailEligible, cand)
+			}
 		}
 	}
-	if len(eligible) == 0 {
-		// Over the threshold with nothing that may be shortened. That is the
-		// most insufficient case there is, not an exception to it: the request
-		// is going out oversized and the server will truncate it.
-		//
-		// It is easy to reach and was previously silent. ProtectedTail shields
-		// the last six messages, so a turn shorter than that has no eligible
-		// result at all — and one large Read early in a turn is enough to
-		// exceed a small window before a sixth message exists.
-		plan.Insufficient = true
-		return plan
-	}
 
-	need := before - budget.Target()
+	// Pass 1: compact older tool results outside ProtectedTail toward
+	// budget.Target() using compactFloors, preserving the recent working set.
+	if len(eligible) > 0 {
+		need := before - budget.Target()
 
-	// Widest floor that could cover the need, so the least is destroyed. The
-	// floors are tried in order rather than searched, because each candidate
-	// must end this pass with exactly one final text — compacting a result
-	// twice in one plan would defeat the point of the plan.
-	chosen := compactFloors[len(compactFloors)-1]
-	for _, floor := range compactFloors {
-		total := 0
+		// Widest floor that could cover the need, so the least is destroyed. The
+		// floors are tried in order rather than searched, because each candidate
+		// must end this pass with exactly one final text — compacting a result
+		// twice in one plan would defeat the point of the plan.
+		chosen := compactFloors[len(compactFloors)-1]
+		for _, floor := range compactFloors {
+			total := 0
+			for _, c := range eligible {
+				total += c.tokens - estimate(shortened(c, floor))
+			}
+			if total >= need {
+				chosen = floor
+				break
+			}
+		}
+
+		saved := 0
 		for _, c := range eligible {
-			total += c.tokens - estimate(shortened(c, floor))
-		}
-		if total >= need {
-			chosen = floor
-			break
-		}
-	}
-
-	saved := 0
-	for _, c := range eligible {
-		if saved >= need {
-			break
-		}
-		short := shortened(c, chosen)
-		gain := c.tokens - estimate(short)
-		if c.images == 0 {
-			// Text alone: never longer than the input, as it always was.
-			if len(short) >= len(c.text) {
+			if saved >= need {
+				break
+			}
+			short := shortened(c, chosen)
+			gain := c.tokens - estimate(short)
+			if c.images == 0 {
+				// Text alone: never longer than the input, as it always was.
+				if len(short) >= len(c.text) {
+					continue
+				}
+			} else if gain <= 0 {
+				// An image smaller than its own notice is not worth removing.
 				continue
 			}
-		} else if gain <= 0 {
-			// An image smaller than its own notice is not worth removing.
-			continue
+			saved += gain
+			plan.Steps = append(plan.Steps, CompactionStep{
+				ToolCallID: c.id, Occurrence: c.occurrence, Text: short,
+				FromBytes: c.size, ToBytes: len(short),
+			})
 		}
-		saved += gain
-		plan.Steps = append(plan.Steps, CompactionStep{
-			ToolCallID: c.id, Occurrence: c.occurrence, Text: short,
-			FromBytes: c.size, ToBytes: len(short),
-		})
+		plan.After = before - saved
 	}
 
-	plan.After = before - saved
+	// Pass 2 (tail-breach fallback): if history still exceeds budget.Threshold()
+	// after Pass 1 (including when Pass 1 had zero eligible candidates), shorten
+	// oversized tool results inside ProtectedTail using the wider tail floor
+	// ladder so the request fits under budget.Threshold().
+	if plan.After > budget.Threshold() && len(tailEligible) > 0 {
+		tailNeed := plan.After - budget.Threshold()
+		tailChosen := tailCompactFloors[len(tailCompactFloors)-1]
+		for _, floor := range tailCompactFloors {
+			total := 0
+			for _, c := range tailEligible {
+				short := shortened(c, floor)
+				gain := c.tokens - estimate(short)
+				if c.images == 0 {
+					if len(short) >= len(c.text) {
+						continue
+					}
+				} else if gain <= 0 {
+					continue
+				}
+				if gain > 0 {
+					total += gain
+				}
+			}
+			if total >= tailNeed {
+				tailChosen = floor
+				break
+			}
+		}
+
+		tailSaved := 0
+		for _, c := range tailEligible {
+			if tailSaved >= tailNeed {
+				break
+			}
+			short := shortened(c, tailChosen)
+			gain := c.tokens - estimate(short)
+			if c.images == 0 {
+				if len(short) >= len(c.text) {
+					continue
+				}
+			} else if gain <= 0 {
+				continue
+			}
+			tailSaved += gain
+			plan.Steps = append(plan.Steps, CompactionStep{
+				ToolCallID: c.id, Occurrence: c.occurrence, Text: short,
+				FromBytes: c.size, ToBytes: len(short),
+			})
+		}
+		plan.After -= tailSaved
+	}
+
 	plan.Insufficient = plan.After > budget.Threshold()
 	return plan
 }

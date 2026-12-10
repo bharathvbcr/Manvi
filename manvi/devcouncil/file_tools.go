@@ -252,7 +252,7 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 			return result
 		}
 		sum := sha256.Sum256(data)
-		if _, inView := tools.ViewFrom(ctx); inView {
+		if _, inView := tools.ViewFrom(ctx); inView || tools.DeferredShown(ctx) {
 			result.OnShown = func() { r.inspected.mark(rel, sum) }
 		} else {
 			r.inspected.mark(rel, sum)

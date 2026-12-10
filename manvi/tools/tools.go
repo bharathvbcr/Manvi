@@ -157,8 +157,8 @@ type Result struct {
 	//
 	// The closure belongs to the registry that built the result: it commits to
 	// that registry's own state and never to a second copy of it. Outside a
-	// View the answer is shown as returned and handlers act at once, so a
-	// top-level result never carries one.
+	// View and without DeferredShown the answer is shown as returned and
+	// handlers act at once.
 	OnShown func()
 }
 
@@ -1158,6 +1158,23 @@ func WithView(ctx context.Context, v View) context.Context {
 func ViewFrom(ctx context.Context) (View, bool) {
 	v, ok := ctx.Value(viewKey{}).(View)
 	return v, ok
+}
+
+type deferredShownKey struct{}
+
+// WithDeferredShown tells a tool handler that the caller (the agent loop) may
+// compact the result before the model sees it, so side effects that depend on
+// the model having seen the whole answer must be deferred on Result.OnShown
+// rather than committed immediately.
+func WithDeferredShown(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deferredShownKey{}, true)
+}
+
+// DeferredShown reports whether the caller will invoke Result.OnShown once the
+// answer reaches the model uncompacted.
+func DeferredShown(ctx context.Context) bool {
+	v, _ := ctx.Value(deferredShownKey{}).(bool)
+	return v
 }
 
 // Batchable reports whether name is registered and admitted inside a batch.

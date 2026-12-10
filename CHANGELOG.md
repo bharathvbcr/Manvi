@@ -27,6 +27,16 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- Compaction (`PlanCompactionCalibrated`): added a two-pass tail-breach fallback
+  so oversized tool results inside `ProtectedTail` (such as a 256 KiB read on
+  step 1 against a 32K local context window) are shortened using a wider tail
+  floor ladder (`tailCompactFloors`: 16000, 8000, 4000, 1200, 400, 120) only
+  when Pass 1 still exceeds `Budget.Threshold()`. Normal turns and turns where
+  Pass 1 suffices leave `ProtectedTail` untouched, and full raw tool outputs
+  remain durable in `session.ToolResult`. Deferred `Result.OnShown` commits in
+  `agent.Loop` so a `devcouncil_read_file` result compacted before the model
+  sees it is not marked as read in full for `devcouncil_write_file`'s overwrite
+  guard.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

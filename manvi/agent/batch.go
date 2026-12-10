@@ -131,6 +131,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	var text strings.Builder
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
 	remaining := maxBatchBytes
+	var shown []func()
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
@@ -149,13 +150,22 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		kept, whole := batchKeep(slot, batchCallBudget(remaining))
 		text.WriteString(kept)
 		remaining -= len(kept)
-		// Committed only for an answer the model was shown in full: a file
-		// the fold cut is not a file read, whatever the handler hoped.
+		// Collected only for an answer the fold kept whole, and deferred onto
+		// the batch result's OnShown so the loop commits it only once the
+		// model actually receives the batch result uncompacted.
 		if whole && !slot.result.IsError && slot.result.OnShown != nil {
-			slot.result.OnShown()
+			shown = append(shown, slot.result.OnShown)
 		}
 	}
-	return tools.Result{Text: text.String()}
+	res := tools.Result{Text: text.String()}
+	if len(shown) > 0 {
+		res.OnShown = func() {
+			for _, fn := range shown {
+				fn()
+			}
+		}
+	}
+	return res
 }
 
 // SerialLookups is what the loop does about consecutive steps that each made a
