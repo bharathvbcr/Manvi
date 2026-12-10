@@ -4,7 +4,10 @@ import (
 	"errors"
 	"os"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/core/plugin"
@@ -18,12 +21,15 @@ import (
 // used as examples and llm.Registry documented itself as, while nothing ever
 // called Boot — so the kernel was a tested container with no occupants.
 const (
-	svcBus       = "cx.bus"
-	svcFetch     = "cx.fetch"
-	svcMCP       = "cx.mcp"
-	svcArtifacts = "cx.artifacts"
-	svcTools     = "cx.tools"
-	svcLLM       = "cx.llm"
+	svcBus        = "cx.bus"
+	svcFetch      = "cx.fetch"
+	svcMCP        = "cx.mcp"
+	svcArtifacts  = "cx.artifacts"
+	svcMap        = "cx.map"
+	svcGrep       = "cx.grep"
+	svcSubsystems = "cx.subsystems"
+	svcTools      = "cx.tools"
+	svcLLM        = "cx.llm"
 )
 
 // servicePlugin is a Plugin whose behaviour is a function. The production
@@ -55,7 +61,11 @@ type harnessCore struct {
 	// refused. It travels to the tool registry, which fails closed with it
 	// instead of building a store somewhere the configuration did not name.
 	artifactsErr error
+	codeMap      *devmap.Client
+	grep         *dcgrep.Client
+	subsystems   *repomap.Map
 	tools        *tools.Registry
+	shared       *workspaceHarnessShared
 }
 
 // artifactProvision is what the artifacts service provides: the store, or the
@@ -65,12 +75,18 @@ type artifactProvision struct {
 	err   error
 }
 
+// subsystemsProvision wraps the optional *repomap.Map so a missing graph file
+// is provided as a typed nil rather than a bare nil interface.
+type subsystemsProvision struct {
+	m *repomap.Map
+}
+
 func (c *harnessCore) Name() string { return "harness" }
 func (c *harnessCore) Provides() []string {
 	return nil
 }
 func (c *harnessCore) Deps() []string {
-	return []string{svcBus, svcFetch, svcMCP, svcArtifacts, svcTools}
+	return []string{svcBus, svcFetch, svcMCP, svcArtifacts, svcMap, svcGrep, svcSubsystems, svcTools}
 }
 
 func (c *harnessCore) Apply(cx *plugin.Ctx) (plugin.Dispose, error) {
@@ -89,6 +105,17 @@ func (c *harnessCore) Apply(cx *plugin.Ctx) (plugin.Dispose, error) {
 		return nil, err
 	}
 	c.artifacts, c.artifactsErr = provision.store, provision.err
+	if c.codeMap, err = plugin.Resolve[*devmap.Client](cx, svcMap); err != nil {
+		return nil, err
+	}
+	if c.grep, err = plugin.Resolve[*dcgrep.Client](cx, svcGrep); err != nil {
+		return nil, err
+	}
+	subProv, err := plugin.Resolve[subsystemsProvision](cx, svcSubsystems)
+	if err != nil {
+		return nil, err
+	}
+	c.subsystems = subProv.m
 	if c.tools, err = plugin.Resolve[*tools.Registry](cx, svcTools); err != nil {
 		return nil, err
 	}
@@ -126,6 +153,10 @@ func registerSessionLLM(pipeline *tools.Registry, registry *llm.Registry) (*llm.
 }
 
 func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
+	return bootHarnessCoreWith(reg, root, nil)
+}
+
+func bootHarnessCoreWith(reg *flags.Registry, root string, sharedFetch *fetch.Client) (*harnessCore, error) {
 	core := &harnessCore{}
 	plugins := plugin.New()
 	if err := plugins.Boot(
@@ -140,7 +171,11 @@ func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
 			name:     "fetch",
 			provides: []string{svcFetch},
 			apply: func(cx *plugin.Ctx) (plugin.Dispose, error) {
-				return nil, cx.Provide(svcFetch, fetch.New(operatorFetchHosts(), fetch.Limits{}))
+				fc := sharedFetch
+				if fc == nil {
+					fc = fetch.New(operatorFetchHosts(), fetch.Limits{})
+				}
+				return nil, cx.Provide(svcFetch, fc)
 			},
 		},
 		&servicePlugin{
@@ -167,11 +202,41 @@ func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
 			name:     "artifacts",
 			provides: []string{svcArtifacts},
 			apply: func(cx *plugin.Ctx) (plugin.Dispose, error) {
-				store, err := newArtifactStore()
+				store, err := newArtifactStoreFor(root)
 				if err != nil {
 					store = nil
 				}
 				return nil, cx.Provide(svcArtifacts, artifactProvision{store: store, err: err})
+			},
+		},
+		&servicePlugin{
+			name:     "map",
+			provides: []string{svcMap},
+			apply: func(cx *plugin.Ctx) (plugin.Dispose, error) {
+				mc := warmMapClient(root)
+				if err := cx.Provide(svcMap, mc); err != nil {
+					_ = mc.Close()
+					return nil, err
+				}
+				return mc.Close, nil
+			},
+		},
+		&servicePlugin{
+			name:     "grep",
+			provides: []string{svcGrep},
+			apply: func(cx *plugin.Ctx) (plugin.Dispose, error) {
+				return nil, cx.Provide(svcGrep, grepClient(root))
+			},
+		},
+		&servicePlugin{
+			name:     "subsystems",
+			provides: []string{svcSubsystems},
+			apply: func(cx *plugin.Ctx) (plugin.Dispose, error) {
+				m, err := loadGraph(graphArtifactPathFor(root))
+				if err != nil {
+					return nil, err
+				}
+				return nil, cx.Provide(svcSubsystems, subsystemsProvision{m: m})
 			},
 		},
 		&servicePlugin{

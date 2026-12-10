@@ -29,7 +29,9 @@ func loadGraph(path string) (*repomap.Map, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		graphCache.mu.Lock()
-		graphCache.path, graphCache.info, graphCache.m = "", nil, nil
+		if graphCache.path == path {
+			graphCache.path, graphCache.info, graphCache.m = "", nil, nil
+		}
 		graphCache.mu.Unlock()
 		if os.IsNotExist(err) {
 			return nil, nil
