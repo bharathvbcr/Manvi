@@ -212,13 +212,23 @@ func TestProjectCoversTheRecordsHeadlessCallersNeverSaw(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := Project(record(t, tc.typ, tc.payload))
-			if len(got) != 1 {
-				t.Fatalf("projected %d events, want 1: %#v", len(got), got)
+			wantCount := 1
+			if tc.typ == session.ToolResultCompacted || tc.typ == session.ContextOverflow {
+				wantCount = 2
+			}
+			if len(got) != wantCount {
+				t.Fatalf("projected %d events, want %d: %#v", len(got), wantCount, got)
 			}
 			if got[0].Kind != tc.kind {
 				t.Fatalf("kind = %q, want %q", got[0].Kind, tc.kind)
 			}
 			tc.check(t, got[0])
+			if wantCount == 2 {
+				st := got[1]
+				if st.Kind != KindStatus || st.Phase != "compacting" || !st.WaitExpected || st.Text == "" {
+					t.Errorf("status event = %+v, want KindStatus with phase=compacting and WaitExpected=true", st)
+				}
+			}
 		})
 	}
 }

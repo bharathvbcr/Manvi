@@ -68,6 +68,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.SelectedTests = cleanStrings(e.SelectedTests, clean)
 	e.Type = clean(e.Type)
 	e.Data = CleanJSON(e.Data, clean)
+	e.Phase = clean(e.Phase)
 	return e
 }
 
@@ -486,6 +487,14 @@ func (r *Renderer) Emit(e Event) {
 	case KindNotice:
 		r.endStream()
 		r.write("%s  %s%s\n", p.Dim, r.safe(e.Text), p.Reset)
+
+	case KindStatus:
+		r.endStream()
+		if e.Detail != "" {
+			r.write("%s  %s — %s%s\n", p.Dim, r.safe(e.Text), r.safe(e.Detail), p.Reset)
+		} else if e.Text != "" {
+			r.write("%s  %s%s\n", p.Dim, r.safe(e.Text), p.Reset)
+		}
 	}
 }
 

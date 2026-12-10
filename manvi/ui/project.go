@@ -274,14 +274,34 @@ func Project(e session.Event) []Event {
 		// The shortened text is the model's copy of a result tool.result
 		// already carried whole; the sizes are what the diagnostic is for.
 		data.Text = ""
-		return diagnostic(e, base, data)
+		out := diagnostic(e, base, data)
+		status := base
+		status.Kind = KindStatus
+		status.Phase = "compacting"
+		status.Text = "Compacting context"
+		if data.FromBytes > 0 {
+			status.Detail = fmt.Sprintf("shortened tool result (%d → %d bytes)", data.FromBytes, data.ToBytes)
+		} else {
+			status.Detail = "rebuilding prompt cache"
+		}
+		status.WaitExpected = true
+		return append(out, status)
 
 	case session.ContextOverflow:
 		var data session.OverflowData
 		if err := json.Unmarshal(e.Data, &data); err != nil {
 			return []Event{decodeFailure(e, err)}
 		}
-		return diagnostic(e, base, data)
+		out := diagnostic(e, base, data)
+		status := base
+		status.Kind = KindStatus
+		status.Phase = "compacting"
+		status.Text = "Context near limit"
+		if data.EstimatedTokens > 0 && data.ContextWindow > 0 {
+			status.Detail = fmt.Sprintf("%d / %d tokens", data.EstimatedTokens, data.ContextWindow)
+		}
+		status.WaitExpected = true
+		return append(out, status)
 
 	case session.MalformedToolCall:
 		var data session.MalformedCallData

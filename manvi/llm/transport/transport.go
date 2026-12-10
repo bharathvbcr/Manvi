@@ -634,6 +634,60 @@ func (c *Client) Get(ctx context.Context, path string) (*http.Response, error) {
 	return c.do(ctx, http.MethodGet, path, nil)
 }
 
+// RetryEvent describes a retry backoff sleep the transport is about to enter.
+type RetryEvent struct {
+	Provider    string
+	Attempt     int
+	MaxAttempts int
+	Delay       time.Duration
+	Status      int
+	Reason      string
+}
+
+// RetryObserver is notified whenever the transport backs off before retrying a
+// retryable failure.
+type RetryObserver func(RetryEvent)
+
+type retryObserverKey struct{}
+
+// WithRetryObserver attaches a retry observer to ctx without mutating a shared
+// transport client. Passing nil clears an inherited observer.
+func WithRetryObserver(ctx context.Context, obs RetryObserver) context.Context {
+	return context.WithValue(ctx, retryObserverKey{}, obs)
+}
+
+func (c *Client) notifyRetry(ctx context.Context, attempt, maxAttempts int, delay time.Duration, failure *Error) {
+	obs, _ := ctx.Value(retryObserverKey{}).(RetryObserver)
+	if obs == nil {
+		return
+	}
+	reason := ""
+	status := 0
+	if failure != nil {
+		status = failure.Status
+		switch {
+		case failure.Status > 0:
+			if text := http.StatusText(failure.Status); text != "" {
+				reason = fmt.Sprintf("HTTP %d %s", failure.Status, text)
+			} else {
+				reason = fmt.Sprintf("HTTP %d", failure.Status)
+			}
+		case failure.Err != nil:
+			reason = failure.Err.Error()
+		default:
+			reason = "transient error"
+		}
+	}
+	obs(RetryEvent{
+		Provider:    c.Provider,
+		Attempt:     attempt,
+		MaxAttempts: maxAttempts,
+		Delay:       delay,
+		Status:      status,
+		Reason:      reason,
+	})
+}
+
 // do runs one request under the retry policy. A nil payload sends no body,
 // which is what distinguishes a GET from a POST here; everything else about
 // the two is deliberately identical.
@@ -676,6 +730,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (*
 		// bought nothing — nothing needs a reproducible jitter sequence — so
 		// the state it raced on is simply gone rather than wrapped in a mutex.
 		delay := c.Retry.delayFor(attempt, retryAfter(failure), rand.Float64)
+		c.notifyRetry(ctx, attempt, attempts, delay, failure)
 		select {
 		case <-ctx.Done():
 			return nil, &Error{Provider: c.Provider, Attempts: attempt, Err: ctx.Err(), cancelled: true}
@@ -1753,6 +1808,7 @@ func (c *Client) PostStream(
 			break
 		}
 		delay := c.Retry.delayFor(attempt, retryAfter(failure), rand.Float64)
+		c.notifyRetry(ctx, attempt, attempts, delay, failure)
 		select {
 		case <-ctx.Done():
 			return nil, &Error{Provider: c.Provider, Attempts: attempt, Err: ctx.Err(), cancelled: true}

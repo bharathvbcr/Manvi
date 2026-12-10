@@ -40,7 +40,13 @@ type Status struct {
 	// since it last produced anything. Both are for the working row.
 	BusySecs  int
 	StallSecs int
-	Sessions  int
+	// WaitPhase, WaitDetail, and WaitExpected describe an active planned wait
+	// (retry backoff, context compaction, rate-limit reset) rendered on the
+	// docked activity strip without stall alarms or marquee scrolling.
+	WaitPhase    string
+	WaitDetail   string
+	WaitExpected bool
+	Sessions     int
 }
 
 // StrictSummary reports whether this session's results can be described as
@@ -231,7 +237,9 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 	if label == "" {
 		label = "working"
 	}
-	if st.StallSecs >= 15 {
+	stalled := !st.WaitExpected && st.StallSecs >= 15
+	stallWarn := !st.WaitExpected && st.StallSecs >= stallWarnSecs
+	if stalled {
 		label = label + " (no progress " + itoa(st.StallSecs) + "s)"
 	}
 	// A turn that has gone quiet for half a minute is said in bold, not in a
@@ -239,7 +247,7 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 	fg := th.Accent
 	labelFg := th.Fg
 	var labelAttrs render.Attr
-	if st.StallSecs >= stallWarnSecs {
+	if stallWarn {
 		labelAttrs = render.Bold
 	}
 	meta := "ctrl+c to interrupt"
@@ -247,6 +255,14 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 		meta = elapsed(st.BusySecs) + " " + g.Dot + " " + meta
 	}
 	meta = "  (" + meta + ")"
+	// On a single-row short terminal during an expected wait, append the
+	// compact wait detail inline if it fits, without marquee scrolling.
+	if st.WaitExpected && st.WaitDetail != "" && r.H == 1 {
+		candidate := label + " " + g.Dot + " " + st.WaitDetail
+		if gutter+render.StringWidth(candidate)+render.StringWidth(meta) <= r.W {
+			label = candidate
+		}
+	}
 	// The lead is the spinner, or the Fold M ribbon where the ribbon can do the
 	// spinner's job. The ribbon is wider than the gutter, so it takes the
 	// spinner's place only where the row still fits whole with it, label and note
@@ -256,21 +272,31 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 	if pad := gutter - lead.Width(); pad > 0 {
 		lead = lead.Append(strings.Repeat(" ", pad), th.Base())
 	}
-	if ribbon := busyRibbon(th, st, th.Bg, tick, fxOn); ribbon != nil &&
+	ribbonSt := st
+	if st.WaitExpected {
+		ribbonSt.StallSecs = 0
+	}
+	if ribbon := busyRibbon(th, ribbonSt, th.Bg, tick, fxOn); ribbon != nil &&
 		ribbon.Width()+render.StringWidth(label)+render.StringWidth(meta) <= r.W {
 		lead = ribbon
 	}
 	if fxOn {
-		// The label breathes, and one that outgrows the row scrolls rather
-		// than truncating — a phase like "waiting on the gate, retrying" is
-		// the difference between a stall and a slow step. It has the row less
-		// the lead and the note after it, and is not scrolled while it fits in that.
+		// The label breathes; outside expected waits, an overlong label scrolls.
+		// During expected waits, key wait context is never marquee-scrolled.
 		labelFg = th.FgMuted.Blend(labelFg, 0.55+fx.Pulse(tick, 16)*0.45)
-		label = fx.Marquee(label, max(r.W-lead.Width()-render.StringWidth(meta), 8), tick)
+		if !st.WaitExpected {
+			label = fx.Marquee(label, max(r.W-lead.Width()-render.StringWidth(meta), 8), tick)
+		}
 	}
 	line := lead.Append(label, render.Style{Fg: labelFg, Bg: th.Bg, Attrs: labelAttrs})
 	line = line.Append(meta, th.Subtle())
 	line.Truncate(r.W).Draw(b, r.X, r.Y)
+
+	if r.H >= 2 && st.WaitDetail != "" {
+		detail := render.Styled(strings.Repeat(" ", gutter), th.Base()).
+			Append(st.WaitDetail, th.Subtle())
+		detail.Truncate(r.W).Draw(b, r.X, r.Y+1)
+	}
 }
 
 // elapsed writes a running time the way a person reads one off a clock: seconds

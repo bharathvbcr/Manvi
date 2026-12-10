@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
@@ -12,8 +14,10 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 // turnFace is what the faces that run an agent loop deliberately do
@@ -133,6 +137,35 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 		}
 	}
 	return loop, nil
+}
+
+// withRetryStatusSink attaches a transport retry observer to ctx that emits
+// structured ui.KindStatus events to sink whenever the transport enters a
+// retry backoff sleep.
+func withRetryStatusSink(ctx context.Context, sink ui.Sink) context.Context {
+	if sink == nil {
+		return ctx
+	}
+	return transport.WithRetryObserver(ctx, func(ev transport.RetryEvent) {
+		now := time.Now().UTC()
+		phase := "retrying"
+		text := "Retrying"
+		if ev.Status == 429 {
+			phase = "rate_limited"
+			text = "Rate limited"
+		}
+		sink.Emit(ui.Event{
+			Kind:         ui.KindStatus,
+			At:           now,
+			Phase:        phase,
+			Text:         text,
+			Detail:       ev.Reason,
+			Attempt:      ev.Attempt,
+			MaxAttempts:  ev.MaxAttempts,
+			WaitUntil:    now.Add(ev.Delay),
+			WaitExpected: true,
+		})
+	})
 }
 
 // stepPrice prices one response's usage from the table the provider publishes

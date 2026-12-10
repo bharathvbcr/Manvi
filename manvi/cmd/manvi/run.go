@@ -356,7 +356,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		return err
 	}
 
-	outcome, err := loop.Run(ctx, llm.Message{
+	outcome, err := loop.Run(withRetryStatusSink(ctx, sink), llm.Message{
 		Role:    llm.RoleUser,
 		Content: userContent(opts.prompt, opts.images),
 	})

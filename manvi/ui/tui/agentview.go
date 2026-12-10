@@ -45,6 +45,16 @@ type AgentView struct {
 	phase   string
 	outcome turnOutcome
 
+	// Active wait phase reported by ui.KindStatus (retry backoff, compaction,
+	// rate-limit reset). Cleared automatically when normal turn activity resumes.
+	waitPhase    string
+	waitLabel    string
+	waitDetail   string
+	waitUntil    time.Time
+	waitAttempt  int
+	waitMax      int
+	waitExpected bool
+
 	// promptRect is the composer's editable area as last drawn, so a click
 	// lands on the caret position the operator aimed at rather than on a
 	// recomputed guess at the layout.
@@ -85,6 +95,36 @@ func (v *AgentView) Apply(ev ui.Event) {
 	if ev.Kind.WireOnly() {
 		return
 	}
+	if ev.Kind == ui.KindStatus {
+		v.lastActivity = time.Now()
+		if v.firstActivity.IsZero() {
+			v.firstActivity = v.lastActivity
+		}
+		if ev.Phase == "" && ev.Text == "" && !ev.WaitExpected {
+			v.clearWait()
+			return
+		}
+		v.waitPhase = ev.Phase
+		v.waitLabel = ev.Text
+		v.waitDetail = ev.Detail
+		v.waitUntil = ev.WaitUntil
+		v.waitAttempt = ev.Attempt
+		v.waitMax = ev.MaxAttempts
+		v.waitExpected = ev.WaitExpected
+		switch ev.Phase {
+		case "retrying":
+			v.phase = "retrying"
+		case "compacting":
+			v.phase = "compacting"
+		case "rate_limited":
+			v.phase = "rate limited"
+		default:
+			if ev.Phase != "" {
+				v.phase = ev.Phase
+			}
+		}
+		return
+	}
 	v.Scroll.Append(ev)
 	v.lastActivity = time.Now()
 	if v.firstActivity.IsZero() {
@@ -120,10 +160,13 @@ func (v *AgentView) Apply(ev ui.Event) {
 		}
 	case ui.KindError:
 		v.err = ev.Text
+		v.clearWait()
 	case ui.KindReasoning:
 		v.phase = phaseThinking
+		v.clearWait()
 	case ui.KindText:
 		v.phase = phaseWriting
+		v.clearWait()
 	case ui.KindToolStart:
 		// The tool's name and nothing else. Its arguments are where a path or
 		// a command line would be, and this ends up on a tab.
@@ -131,8 +174,12 @@ func (v *AgentView) Apply(ev ui.Event) {
 		if ev.Tool != "" {
 			v.phase = "running " + ev.Tool
 		}
+		v.clearWait()
 	case ui.KindToolResult:
 		v.phase = phaseWorking
+		v.clearWait()
+	case ui.KindTurnEnd:
+		v.clearWait()
 	}
 
 	// Qualifications accumulate on the status regardless of which event carried
@@ -169,6 +216,7 @@ func (v *AgentView) SetBusy(busy bool, label string) {
 	v.Status.Busy = busy
 	v.Status.BusyLabel = label
 	v.phase = phaseWorking
+	v.clearWait()
 	if busy {
 		// A turn starting is activity. Without this a stall is measured from
 		// the last event of the turn before, and a turn begun on a session that
@@ -179,11 +227,63 @@ func (v *AgentView) SetBusy(busy bool, label string) {
 	}
 }
 
+func (v *AgentView) clearWait() {
+	v.waitPhase = ""
+	v.waitLabel = ""
+	v.waitDetail = ""
+	v.waitUntil = time.Time{}
+	v.waitAttempt = 0
+	v.waitMax = 0
+	v.waitExpected = false
+}
+
+// isExpectedWait reports whether the session is currently inside a planned
+// wait window (compaction re-prefill, retry backoff, or rate-limit reset).
+// If a timed wait's deadline passed by at least stallWarnSecs with no new
+// activity, it is no longer an expected wait and surfaces as stalled.
+func (v *AgentView) isExpectedWait(now time.Time) bool {
+	if !v.waitExpected {
+		return false
+	}
+	if !v.waitUntil.IsZero() && now.After(v.waitUntil.Add(stallWarnSecs*time.Second)) {
+		return false
+	}
+	return true
+}
+
+// formatWaitDetail builds the second-line detail for an active wait phase.
+func (v *AgentView) formatWaitDetail(now time.Time) string {
+	var parts []string
+	if v.waitAttempt > 0 && v.waitMax > 0 {
+		parts = append(parts, fmt.Sprintf("attempt %d/%d", v.waitAttempt, v.waitMax))
+	} else if v.waitAttempt > 0 {
+		parts = append(parts, fmt.Sprintf("attempt %d", v.waitAttempt))
+	}
+	if !v.waitUntil.IsZero() {
+		rem := int(v.waitUntil.Sub(now).Round(time.Second).Seconds())
+		if rem > 0 {
+			switch v.waitPhase {
+			case "rate_limited":
+				parts = append(parts, "resets in "+elapsed(rem))
+			default:
+				parts = append(parts, "retrying in "+elapsed(rem))
+			}
+		}
+	}
+	if v.waitDetail != "" {
+		parts = append(parts, v.waitDetail)
+	}
+	return strings.Join(parts, " · ")
+}
+
 // activity is what the running turn is doing, read off the transcript's newest
 // entry: the model is thinking, or writing, or a tool is out. The host says
 // only that a turn is running; a label it set to something else is its own and
 // is shown as it is.
 func (v *AgentView) activity() string {
+	if v.waitLabel != "" {
+		return v.waitLabel
+	}
 	if l := v.Status.BusyLabel; l != "" && l != "working" {
 		return l
 	}
@@ -364,15 +464,29 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		v.Prompt.Placeholder = Tip(tick / 50)
 	}
 
-	// Calculate stall duration during busy turns
-	if v.Status.Busy && !v.lastActivity.IsZero() {
-		v.Status.StallSecs = int(time.Since(v.lastActivity).Seconds())
+	now := time.Now()
+	expectedWait := v.isExpectedWait(now)
+	// Calculate stall duration during busy turns, suppressing false alarms
+	// during expected retry backoff or compaction windows.
+	if v.Status.Busy && !expectedWait && !v.lastActivity.IsZero() {
+		since := v.lastActivity
+		if v.waitExpected && !v.waitUntil.IsZero() && v.waitUntil.After(since) {
+			since = v.waitUntil
+		}
+		v.Status.StallSecs = max(int(now.Sub(since).Seconds()), 0)
 	} else {
 		v.Status.StallSecs = 0
 	}
+	v.Status.WaitPhase = v.waitPhase
+	v.Status.WaitExpected = expectedWait
+	if expectedWait {
+		v.Status.WaitDetail = v.formatWaitDetail(now)
+	} else {
+		v.Status.WaitDetail = ""
+	}
 	v.Status.BusySecs = 0
 	if v.Status.Busy && !v.busySince.IsZero() {
-		v.Status.BusySecs = int(time.Since(v.busySince).Seconds())
+		v.Status.BusySecs = int(now.Sub(v.busySince).Seconds())
 	}
 
 	// Nothing is pinned to the top: the transcript has the screen down to the
@@ -462,10 +576,21 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	// An approval card takes its place: the turn is then waiting on the
 	// operator, and the card says so itself.
 	if v.Status.Busy && v.approval == nil && area.H > 4 {
-		var working render.Rect
-		area, working = area.SplitBottom(1)
 		st := v.Status
 		st.BusyLabel = v.activity()
+		st.WaitPhase = v.waitPhase
+		st.WaitExpected = expectedWait
+		if expectedWait {
+			st.WaitDetail = v.formatWaitDetail(now)
+		} else {
+			st.WaitDetail = ""
+		}
+		activityH := 1
+		if st.WaitExpected && st.WaitDetail != "" && area.H > 10 {
+			activityH = 2
+		}
+		var working render.Rect
+		area, working = area.SplitBottom(activityH)
 		DrawActivity(b, working, th, st, tick, fxOn)
 		// When the Inspector Drawer is closed and stacked mode is active,
 		// regenerate the active thinking trace in one compact line directly

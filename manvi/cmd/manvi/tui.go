@@ -1244,7 +1244,9 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		return err
 	}
 
-	outcome, err := loop.Run(ctx, llm.Message{
+	sink := h.sinkFor(sessionID)
+	runCtx := withRetryStatusSink(ctx, sink)
+	outcome, err := loop.Run(runCtx, llm.Message{
 		Role:    llm.RoleUser,
 		Content: []llm.ContentBlock{llm.TextBlock{Text: text}},
 	})
@@ -1258,8 +1260,6 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	// called Save: closing the window discarded the whole conversation, and the
 	// resume that the CLI advertises had no counterpart here.
 	persistErr := h.persist(s)
-
-	sink := h.sinkFor(sessionID)
 	if persistErr != nil {
 		// Reported, never silent. A session that is not being written to disk
 		// looks exactly like one that is, right up to the moment someone needs

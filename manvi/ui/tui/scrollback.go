@@ -196,7 +196,7 @@ func (s *Scrollback) Selected() *Entry {
 func (s *Scrollback) Append(ev ui.Event) {
 	// Not drawn. These kinds exist for the NDJSON face, and without this each
 	// would become an entry with nothing to render; see ui.Kind.WireOnly.
-	if ev.Kind.WireOnly() {
+	if ev.Kind.WireOnly() || ev.Kind == ui.KindStatus {
 		return
 	}
 	if ev.Kind == ui.KindTurnEnd {

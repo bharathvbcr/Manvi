@@ -62,6 +62,10 @@ const (
 	// assembled, what was compacted, which compensations an adapter made. Type
 	// names the session record it came from and Data carries its fields.
 	KindDiagnostic Kind = "diagnostic"
+	// KindStatus carries a live turn phase or expected wait update (retry
+	// backoff, context compaction, rate-limit reset) for the docked status
+	// surface rather than the scrollable transcript.
+	KindStatus Kind = "status"
 )
 
 // WireOnly reports whether a kind exists for the NDJSON face and not the
@@ -195,6 +199,16 @@ type Event struct {
 	// wire carries exactly what the log holds and cannot drift from it.
 	Type string          `json:"type,omitempty"`
 	Data json.RawMessage `json:"data,omitempty"`
+
+	// Status fields (KindStatus). Phase names the live wait or turn phase
+	// ("retrying", "compacting", "rate_limited"); WaitUntil is the expected
+	// end of a timed wait; WaitExpected distinguishes planned waits from
+	// unexplained stalls.
+	Phase        string    `json:"phase,omitempty"`
+	Attempt      int       `json:"attempt,omitempty"`
+	MaxAttempts  int       `json:"max_attempts,omitempty"`
+	WaitUntil    time.Time `json:"wait_until,omitempty"`
+	WaitExpected bool      `json:"wait_expected,omitempty"`
 }
 
 // ModelUsage is one model's share of a usage event.
