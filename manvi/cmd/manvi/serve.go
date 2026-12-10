@@ -289,13 +289,14 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Devmap: forRoot, Scan: scan, Verify: verify})
 	}
 	options := serve.Options{
-		HardRules:      hardRules,
-		AllowNeighbors: neighbors,
-		AllowSameDir:   sameDir,
-		Posture:        posture,
-		Subsystems:     devmapPool.SubsystemsForRoot,
-		Modules:        modules,
-		Diagnostics:    notes,
+		HardRules:       hardRules,
+		HardRulesOrigin: string(hardOrigin),
+		AllowNeighbors:  neighbors,
+		AllowSameDir:    sameDir,
+		Posture:         posture,
+		Subsystems:      devmapPool.SubsystemsForRoot,
+		Modules:         modules,
+		Diagnostics:     notes,
 	}
 	if listenPath != "" {
 		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed)

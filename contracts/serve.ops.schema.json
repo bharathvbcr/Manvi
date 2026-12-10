@@ -581,6 +581,26 @@
       "type": "object",
       "required": false,
       "fields": {
+        "allow_neighbors": {
+          "type": "boolean",
+          "required": true
+        },
+        "allow_same_dir": {
+          "type": "boolean",
+          "required": true
+        },
+        "command_allowlist_default": {
+          "type": "string",
+          "required": true
+        },
+        "hard_rules": {
+          "type": "boolean",
+          "required": true
+        },
+        "hard_rules_origin": {
+          "type": "string",
+          "required": true
+        },
         "managed_providers": {
           "type": "array",
           "required": false,

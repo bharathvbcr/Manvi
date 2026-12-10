@@ -76,6 +76,16 @@ func (p Posture) demote(d policy.Decision, reason string) policy.Decision {
 	return demoted
 }
 
+// commandAllowlistDefault reports how policy.check.command resolves unlisted
+// commands when enforce_allowlist is false: PostureHost demotes them while
+// PostureDevCouncil enforces them.
+func (p Posture) commandAllowlistDefault() string {
+	if p == PostureDevCouncil {
+		return "enforce"
+	}
+	return "demote"
+}
+
 // FileCheckParams is one file-write evaluation.
 type FileCheckParams struct {
 	// Root is the project root every path is resolved against. Required: the
@@ -429,28 +439,32 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	// which no absolute path is treated as this tree's own dev CLI.
 	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
 
-	// The host's declared scope, carried as the task the ladder expects. With
-	// no task at all the ladder stops at RuleCommandNoLease and never reaches
-	// an allowlist rung, so a host could neither widen nor narrow what it
-	// runs. An empty AllowedCommands is a real value here: it means the host
-	// declared nothing, and the ladder ends at RuleCommandNotAllowed — Soft,
-	// and therefore demoted below unless the host asked for enforcement.
-	//
-	// A declared task contributes its own allowlist and its id, so a command
-	// the task authorises is judged as authorised and the decision names the
-	// task it was measured against.
-	allowed := p.AllowedCommands
-	id := hostScopeID
+	// Under PostureDevCouncil a missing scope means no task lease, so pass nil
+	// to EvaluateCommand and let the ladder deny non-bootstrap commands with
+	// RuleCommandNoLease — matching policy.check.file's RuleNoTask behavior.
+	// Under PostureHost, carry the host's declared scope as a synthesised task
+	// so hosts without a DevCouncil task model can still supply allowlists or
+	// opt into enforce_allowlist without hitting RuleCommandNoLease.
+	var scope *dc.Task
+	var id string
 	if p.Scope != nil {
-		allowed = append(append([]string(nil), p.AllowedCommands...), p.Scope.AllowedCommands...)
-		if p.Scope.TaskID != "" {
-			id = p.Scope.TaskID
+		allowed := append(append([]string(nil), p.AllowedCommands...), p.Scope.AllowedCommands...)
+		id = p.Scope.TaskID
+		if id == "" {
+			id = hostScopeID
 		}
-	}
-	scope := &dc.Task{
-		ID:              id,
-		Title:           "embedding host scope",
-		AllowedCommands: allowed,
+		scope = &dc.Task{
+			ID:              id,
+			Title:           "embedding host scope",
+			AllowedCommands: allowed,
+		}
+	} else if s.posture != PostureDevCouncil {
+		id = hostScopeID
+		scope = &dc.Task{
+			ID:              id,
+			Title:           "embedding host scope",
+			AllowedCommands: p.AllowedCommands,
+		}
 	}
 	d := cmdGate.EvaluateCommand(p.Command, scope)
 
