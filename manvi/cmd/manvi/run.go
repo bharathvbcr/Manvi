@@ -285,6 +285,11 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	dynamic := dynamicToolsEnabled(reg, provider.Name())
 	if dynamic {
 		pipeline.EnableDynamic()
+	} else {
+		pipeline.SetDynamicMode(false)
+	}
+	if notice := coreOnlyOverridesDynamicNotice(reg, provider.Name()); notice != "" {
+		_, _ = fmt.Fprintf(notes, "manvi: %s\n", notice)
 	}
 	// Read once, under the lock, before either the prompt or the runner needs
 	// it. Two lookups would be two chances to see different state.

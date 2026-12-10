@@ -285,8 +285,13 @@ func assertInvariant(reg *flags.Registry) bool {
 
 // dynamicToolsEnabled reports whether tools load on demand. The operator's
 // harness.dynamic_tools asks for it on any provider; llm.local.dynamic_tools
-// (default on) asks for it on the local provider alone.
+// (default on) asks for it on the local provider alone. core_tools_only takes
+// strict precedence: when core-only mode is enabled, dynamic loading is
+// disabled so discovery and activation tools are never offered.
 func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
+	if coreToolsOnly(reg, provider) {
+		return false
+	}
 	if harnessBool(reg, dynamicToolsKey) {
 		return true
 	}
@@ -294,6 +299,33 @@ func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
 		return false
 	}
 	return harnessBool(reg, flags.LLMLocalDynamicTools)
+}
+
+// explicitBool reports whether key is set to true from a non-default origin.
+func explicitBool(reg *flags.Registry, key string) bool {
+	if reg == nil {
+		return false
+	}
+	on, origin, err := reg.Bool(key)
+	return err == nil && on && origin != flags.OriginDefault
+}
+
+// coreOnlyOverridesDynamicNotice returns an operator-facing notice when both
+// core_tools_only and dynamic_tools were explicitly set to true for provider,
+// or "" when there is no explicit conflict (for example when
+// llm.local.dynamic_tools is merely at its shipped default).
+func coreOnlyOverridesDynamicNotice(reg *flags.Registry, provider string) string {
+	coreExplicit := explicitBool(reg, coreToolsOnlyKey) ||
+		(provider == local.Name && explicitBool(reg, flags.LLMLocalCoreToolsOnly))
+	if !coreExplicit {
+		return ""
+	}
+	dynamicExplicit := explicitBool(reg, dynamicToolsKey) ||
+		(provider == local.Name && explicitBool(reg, flags.LLMLocalDynamicTools))
+	if !dynamicExplicit {
+		return ""
+	}
+	return "core_tools_only and dynamic_tools are both explicitly enabled; core_tools_only takes precedence and dynamic tool loading is disabled"
 }
 
 func guidanceRouterEnabled(reg *flags.Registry, provider string) bool {

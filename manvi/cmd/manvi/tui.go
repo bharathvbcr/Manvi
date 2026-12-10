@@ -1286,6 +1286,8 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	dynamic := dynamicToolsEnabled(h.reg, at.provider.Name())
 	if dynamic {
 		s.pipeline.EnableDynamic()
+	} else {
+		s.pipeline.SetDynamicMode(false)
 	}
 	subRunner, caps := harnessFor(s.pipeline)
 	promptOpts := PromptOptions{
@@ -1306,6 +1308,12 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	// screen stderr goes nowhere a person can read, which is how a prompt
 	// missing four of its sections came to look identical to a whole one.
 	promptSink := h.sinkFor(sessionID)
+	if notice := coreOnlyOverridesDynamicNotice(h.reg, at.provider.Name()); notice != "" {
+		promptSink.Emit(ui.Event{
+			Kind: ui.KindNotice, At: time.Now().UTC(),
+			Text: notice,
+		})
+	}
 	for _, fault := range promptFaults {
 		promptSink.Emit(ui.Event{
 			Kind: ui.KindNotice, At: time.Now().UTC(),

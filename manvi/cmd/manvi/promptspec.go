@@ -69,13 +69,17 @@ func harnessFlagDefs() []flags.Def {
 	}, {
 		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
 		Description: "Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, " +
-			"artifact and other extended tools are left out of every request. llm.local.core_tools_only does the " +
+			"artifact and other extended tools are left out of every request. Takes precedence over " +
+			"harness.dynamic_tools and llm.local.dynamic_tools: when enabled, dynamic on-demand tool loading " +
+			"and its discovery/activation tools are disabled. llm.local.core_tools_only does the " +
 			"same for the local provider alone; either one turns it on. Operator scope: never read from the " +
 			"repository's config.yaml.",
 	}, {
 		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
 		Description: "Start every provider from the core tool set and let the model load the rest on demand with " +
 			"devcouncil_search_tools and devcouncil_activate_tools, instead of sending every schema each request. " +
+			"harness.core_tools_only (and llm.local.core_tools_only on the local provider) takes precedence " +
+			"over this setting and disables dynamic loading when enabled. " +
 			"llm.local.dynamic_tools does the same for the local provider alone (and defaults on there); either " +
 			"one turns it on. Operator scope: never read from the repository's config.yaml.",
 	}, {

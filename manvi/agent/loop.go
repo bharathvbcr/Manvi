@@ -767,11 +767,11 @@ func (l *Loop) schemas() []llm.ToolSchema {
 	case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
 		return l.tools.CoreReadOnlySchemas()
 	case l.cfg.ReadOnly:
-		return l.tools.ReadOnlySchemas()
+		return l.tools.ActiveReadOnlySchemas()
 	case l.cfg.CoreToolsOnly:
 		return l.tools.CoreSchemas()
 	default:
-		return l.tools.Schemas()
+		return l.tools.ActiveSchemas()
 	}
 }
 
