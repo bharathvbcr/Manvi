@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/lessons"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -310,6 +311,7 @@ func runReflector(ctx context.Context, notes io.Writer, reg *flags.Registry,
 	req := devcouncil.SubAgentRequest{Label: reflectorRoleName, Prompt: prompt, MaxTokens: reflectMaxTokens}
 	// Read-only whatever the role says, as the checkpoint critic's is.
 	devcouncil.ApplyRole(&req, def, true)
+	req.SystemPrompt, _ = assembleReflectorPrompt(def.SystemPrompt)
 	req.Tier = agents.Route(def, true, false, 1)
 
 	result, err := runner.RunSubAgent(ctx, req)
@@ -324,3 +326,14 @@ func runReflector(ctx context.Context, notes io.Writer, reg *flags.Registry,
 
 // reflectorRoleName is the shipped role `manvi reflect` runs.
 const reflectorRoleName = "reflector"
+
+// assembleReflectorPrompt builds the reflector's system prompt through
+// prompt.Assembler so its section structure and token report are explicit.
+func assembleReflectorPrompt(rolePrompt string) (string, prompt.Report) {
+	var sources []prompt.Source
+	if strings.TrimSpace(rolePrompt) != "" {
+		sources = append(sources, prompt.Static("role-prompt", 10, true, rolePrompt))
+	}
+	text, report, _ := assembleSections(sources, 0)
+	return text, report
+}

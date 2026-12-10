@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -699,13 +700,6 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		return childTurn{}, err
 	}
 
-	// A role's own prompt replaces the parent's. Empty means the role had none
-	// — the "self" role, or an untyped fan-out — and the child inherits, which
-	// is what those cases want.
-	systemPrompt := cfg.systemPrompt
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		systemPrompt = req.SystemPrompt
-	}
 	// A child asked for a judgement is told, in its own prompt, the exact shape
 	// the judgement has to arrive in. The instruction and the reader are
 	// written together in verdict.go for the reason every parse-the-prose
@@ -715,13 +709,22 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 	// this file and in every document the child may quote back, and a line of
 	// quoted file text that starts with it was a verdict.
 	verdictMarker := ""
+	verdictInstruction := ""
 	if strings.TrimSpace(req.Verdict) != "" {
 		nonce := cfg.verdictNonce
 		if nonce == nil {
 			nonce = newVerdictNonce
 		}
 		verdictMarker = devcouncil.DispatchVerdictMarker(req.Verdict, nonce())
-		systemPrompt = strings.TrimRight(systemPrompt, "\n") + "\n\n" + devcouncil.VerdictInstruction(verdictMarker)
+		verdictInstruction = devcouncil.VerdictInstruction(verdictMarker)
+	}
+
+	systemPrompt, promptReport := assembleSubAgentPrompt(cfg.systemPrompt, req.SystemPrompt, verdictInstruction)
+	if err := recordPromptAssembly(log, promptReport, systemPrompt, 0, specIdentity{}); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return childTurn{}, fmt.Errorf("sub-agent %q could not record prompt assembly: %w", req.Label, err)
 	}
 
 	var inbox <-chan string
@@ -980,4 +983,21 @@ func (m *subAgentMeter) Since(before []devcouncil.SubAgentUsage) []devcouncil.Su
 		}
 	}
 	return out
+}
+
+// assembleSubAgentPrompt builds a child agent's system prompt through
+// prompt.Assembler so the base role/parent prompt and optional verdict
+// contract are tracked as named, ordered sections rather than concatenated.
+func assembleSubAgentPrompt(parentPrompt, rolePrompt, verdictInstruction string) (string, prompt.Report) {
+	var sources []prompt.Source
+	if strings.TrimSpace(rolePrompt) != "" {
+		sources = append(sources, prompt.Static("role-prompt", 10, true, rolePrompt))
+	} else if strings.TrimSpace(parentPrompt) != "" {
+		sources = append(sources, prompt.Static("parent-prompt", 10, true, parentPrompt))
+	}
+	if strings.TrimSpace(verdictInstruction) != "" {
+		sources = append(sources, prompt.Static("verdict-contract", 20, true, verdictInstruction))
+	}
+	text, report, _ := assembleSections(sources, 0)
+	return text, report
 }

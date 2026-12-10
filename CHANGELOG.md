@@ -27,6 +27,17 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- System prompt router and built-in role prompts: condensed the five behavioral
+  sections (`codebase-review`, `mode-guidance`, `problem-deconstruction`,
+  `hardening-stress-testing`, `inquiry-impact`) to concise single-line guidance
+  by default (reducing the frontier base prompt from 678 to 454 estimated
+  tokens), removed duplicate bullets from `workingMethodSection`, gated
+  `subagent-guidance` and artifact mentions on `PromptOptions.SubagentToolsOffered`
+  and `PromptOptions.ArtifactToolsOffered`, updated built-in `critic` and
+  `research` role prompts to match their read-only and offered-tool
+  capabilities, and routed CLI subagent, verification critic, and reflector
+  system prompts through `prompt.Assembler` with `session.PromptAssembled`
+  logging on child turns.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

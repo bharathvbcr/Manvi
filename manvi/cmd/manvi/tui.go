@@ -1289,12 +1289,14 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	}
 	subRunner, caps := harnessFor(s.pipeline)
 	promptOpts := PromptOptions{
-		Provider:           at.provider.Name(),
-		TaskToolsOffered:   taskToolsOffered(s.pipeline, coreOnly),
-		BatchOffered:       batchToolOffered(s.pipeline, coreOnly),
-		DynamicTools:       dynamic,
-		ActiveGroups:       s.pipeline.ActiveGroups(),
-		CodeMapAvailable:   codeMapAvailable(caps, s.pipeline, dynamic, coreOnly),
+		Provider:             at.provider.Name(),
+		TaskToolsOffered:     taskToolsOffered(s.pipeline, coreOnly),
+		BatchOffered:         batchToolOffered(s.pipeline, coreOnly),
+		ArtifactToolsOffered: artifactToolsOffered(s.pipeline, coreOnly),
+		SubagentToolsOffered: subagentToolsOffered(s.pipeline, coreOnly),
+		DynamicTools:         dynamic,
+		ActiveGroups:         s.pipeline.ActiveGroups(),
+		CodeMapAvailable:     codeMapAvailable(caps, s.pipeline, dynamic, coreOnly),
 		DocLookupAvailable: caps.DocLookup,
 		Areas:              caps.Areas,
 	}
