@@ -304,7 +304,10 @@ func (s *Scrollback) Append(ev ui.Event) {
 				e.under = s.onlySameAgentDecisions(at, n, ev.Agent)
 				e.absorbed = s.restates(at, n, ev, e.under)
 				if e.absorbed && !ev.IsError {
-					if _, ok := extractFileEdit(call.Event, 0); ok {
+					// Only a patch or write has a synthesized diff to unfold;
+					// extractFileEdit also recognises delete_file (for the
+					// Inspector's Diffs tab), but a deletion has no body here.
+					if fe, ok := extractFileEdit(call.Event, 0); ok && fe.Tool != "delete_file" {
 						call.Foldable = true
 						call.Folded = true
 					}
