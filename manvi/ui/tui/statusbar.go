@@ -379,12 +379,20 @@ func DrawFooter(b *render.Buffer, r render.Rect, th Theme, st Status, ctx Contex
 		return
 	}
 	posture := 1 + render.StringWidth(orDash(st.Posture)) + 2
-	// The keys leave room for the posture and the model. With the transcript
-	// focused there are eight of them, and given the whole row they left the
-	// status its posture alone, so the model came and went with the focus.
-	// What does not fit is behind F1, as it always was. A notice outranks the
-	// model: it says what just changed, and the model has not.
-	keep := posture
+	// Rank-0 posture and rank-1 grant counts are the two facts that change what
+	// every result above the footer means, so transient notices cannot crowd
+	// either of them off a narrow footer.
+	floor := posture
+	if st.Grants > 0 {
+		g := th.Glyphs()
+		floor += render.StringWidth(g.Granted+" "+itoa(st.Grants)+" granted") + 1
+	}
+	// The keys leave room for the posture, grants, and the model. With the
+	// transcript focused there are eight of them, and given the whole row they
+	// left the status its posture alone, so the model came and went with the
+	// focus. What does not fit is behind F1, as it always was. A notice outranks
+	// the model: it says what just changed, and the model has not.
+	keep := floor
 	if st.Model != "" {
 		keep += render.StringWidth(st.Model) + 2
 	}
@@ -393,7 +401,7 @@ func DrawFooter(b *render.Buffer, r render.Rect, th Theme, st Status, ctx Contex
 	for _, s := range extra {
 		notices += 1 + render.StringWidth(s)
 	}
-	budget = min(max(budget, notices), r.W-posture)
+	budget = min(max(budget, notices), max(r.W-floor, 0))
 	hints, fill := shortcutLine(th, ctx, budget, extra...)
 	b.Fill(r, ' ', fill)
 	if hints.Width() > budget {
@@ -501,10 +509,14 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 
 	var tabs []TabRef
 	curX := r.X + 1
-	drawnCount := 0
-	hiddenApprovals := 0
 
-	for i, v := range views {
+	anchor := active
+	if anchor < 0 || anchor >= len(views) {
+		anchor = 0
+	}
+
+	buildTab := func(i int, maxWidth int) render.Line {
+		v := views[i]
 		selected := i == active
 		tabBg := bg
 		fg := th.FgMuted
@@ -539,30 +551,104 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 		if v.Title != "" {
 			title = itoa(i+1) + ":" + v.Title
 		}
+		if maxWidth > 0 {
+			chromeW := 2 + render.StringWidth(badge) // leading space + badge + trailing space
+			if chromeW+render.StringWidth(title) > maxWidth {
+				titleBudget := maxWidth - chromeW
+				if titleBudget >= 2 {
+					title = render.TruncateWidth(title, titleBudget, "…")
+				}
+			}
+		}
 		tabLine := render.Styled(" ", tabStyle).
 			Append(badge, badgeStyle).
 			Append(title+" ", tabStyle)
-
-		w := tabLine.Width()
-		if curX+w >= r.Right()-18 {
-			for j := i; j < len(views); j++ {
-				if views[j].Approval() != nil {
-					hiddenApprovals++
-				}
-			}
-			break
+		if maxWidth > 0 && tabLine.Width() > maxWidth {
+			tabLine = tabLine.Truncate(maxWidth)
 		}
+		return tabLine
+	}
 
+	totalApprovals := 0
+	for _, v := range views {
+		if v.Approval() != nil {
+			totalApprovals++
+		}
+	}
+	maxOverflowW := 0
+	if len(views) > 1 {
+		sample := "+" + itoa(len(views)-1)
+		if totalApprovals > 0 {
+			sample += " " + g.Warn + itoa(totalApprovals)
+		}
+		maxOverflowW = render.StringWidth(sample) + 1
+	}
+
+	reserve := 18
+	if r.W-1-reserve < 12 {
+		reserve = maxOverflowW + 1
+	}
+	tabLimit := r.Right() - reserve
+	if tabLimit > r.Right()-1 {
+		tabLimit = r.Right() - 1
+	}
+	availW := tabLimit - curX
+	if availW < 1 {
+		availW = max(r.Right()-curX-1, 1)
+	}
+
+	// Anchor the visible window on the active tab so it is never dropped on
+	// narrow terminals, truncating its title if it exceeds the strip budget.
+	lines := make([]render.Line, len(views))
+	lines[anchor] = buildTab(anchor, availW)
+	lo, hi := anchor, anchor
+	usedW := lines[anchor].Width()
+	canLeft, canRight := lo > 0, hi < len(views)-1
+	tryRight := true
+	for canLeft || canRight {
+		if tryRight && canRight {
+			cand := buildTab(hi+1, 0)
+			if usedW+1+cand.Width() <= availW {
+				hi++
+				lines[hi] = cand
+				usedW += 1 + cand.Width()
+				canRight = hi < len(views)-1
+			} else {
+				canRight = false
+			}
+		} else if canLeft {
+			cand := buildTab(lo-1, 0)
+			if usedW+1+cand.Width() <= availW {
+				lo--
+				lines[lo] = cand
+				usedW += 1 + cand.Width()
+				canLeft = lo > 0
+			} else {
+				canLeft = false
+			}
+		}
+		tryRight = !tryRight
+	}
+
+	for i := lo; i <= hi; i++ {
+		w := lines[i].Width()
 		tabRect := render.Rect{X: curX, Y: r.Y, W: w, H: 1}
-		tabLine.Draw(b, curX, r.Y)
+		lines[i].Draw(b, curX, r.Y)
 		tabs = append(tabs, TabRef{SessionIndex: i, Rect: tabRect})
 		curX += w + 1
-		drawnCount++
+	}
+
+	drawnCount := hi - lo + 1
+	hiddenApprovals := 0
+	for j, v := range views {
+		if (j < lo || j > hi) && v.Approval() != nil {
+			hiddenApprovals++
+		}
 	}
 
 	// Never drop overflow tabs silently: show +N overflow and surface any
 	// off-screen session waiting on human approval.
-	if hidden := len(views) - drawnCount; hidden > 0 && curX < r.Right()-6 {
+	if hidden := len(views) - drawnCount; hidden > 0 && curX < r.Right()-2 {
 		ov := render.Styled("+"+itoa(hidden), render.Style{Fg: th.FgMuted, Bg: bg})
 		if hiddenApprovals > 0 {
 			ov = ov.Append(" "+g.Warn+itoa(hiddenApprovals), render.Style{Fg: th.Danger, Bg: bg, Attrs: render.Bold})

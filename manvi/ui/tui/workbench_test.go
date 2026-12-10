@@ -151,6 +151,7 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "Done."}})
 
 	// Toggle inspector open with Ctrl+B and draw wide enough for split pane.
+	a.Dispatch(ActionResize{W: 160, H: 30})
 	key(a, "ctrl+b")
 	if !a.Current().Inspector.Open {
 		t.Fatal("ctrl+b did not open inspector")

@@ -503,6 +503,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	// A blocking approval takes the space above the composer. It is drawn last
 	// in the stack so nothing can overlap it.
 	var caret render.Rect
+	approvalFallbackFooter := false
 	if v.approval != nil && area.H > 6 {
 		v.approval.Index = 1
 		v.approval.Total = 1 + v.PendingApprovals()
@@ -518,6 +519,13 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		// operator cannot see would still be answering clicks.
 		v.approval.cardRect = render.Rect{}
 		v.approval.leave()
+		if area.H > 0 {
+			var banner render.Rect
+			area, banner = area.SplitBottom(1)
+			drawApprovalFallbackBanner(b, banner, th, 1+v.PendingApprovals())
+		} else {
+			approvalFallbackFooter = true
+		}
 	}
 
 	v.Scroll.Draw(b, area, th, v.Focus == CtxScrollback)
@@ -556,10 +564,13 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		ctx = CtxApproval
 	}
 	var extra []string
+	if approvalFallbackFooter {
+		extra = append(extra, "approval waiting — increase height")
+	}
 	if n := v.PendingApprovals(); n > 0 {
 		extra = append(extra, itoa(n)+" more approval(s) waiting")
 	}
-	if !v.Scroll.Following() {
+	if !v.Scroll.Following() && v.latestPill.Empty() {
 		extra = append(extra, "scrolled back — G for latest")
 	}
 	if v.Scroll.SearchQuery() != "" {
@@ -567,6 +578,26 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	}
 	DrawFooter(b, footer, th, v.Status, ctx, tick, spark, fxOn, extra...)
 	return caret
+}
+
+// drawApprovalFallbackBanner paints a 1-row high-contrast blocking warning when
+// a pending approval cannot fit in a short pane. The card's activation gate
+// stays closed so the operator must enlarge the terminal before answering.
+func drawApprovalFallbackBanner(b *render.Buffer, r render.Rect, th Theme, total int) {
+	if r.Empty() {
+		return
+	}
+	g := th.Glyphs()
+	style := render.Style{Fg: th.FgOn, Bg: th.Danger, Attrs: render.Bold}
+	if th.monochrome() {
+		style = render.Style{Attrs: render.Bold | render.Reverse}
+	}
+	b.Fill(r, ' ', style)
+	msg := " " + g.Warn + " approval waiting — increase terminal height to review "
+	if total > 1 {
+		msg = " " + g.Warn + " " + itoa(total) + " approvals waiting — increase terminal height to review "
+	}
+	render.Styled(msg, style).Truncate(r.W).Draw(b, r.X, r.Y)
 }
 
 // sessionMargin is the blank columns kept either side of the session's
