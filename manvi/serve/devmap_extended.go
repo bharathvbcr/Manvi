@@ -306,6 +306,15 @@ func (w *PooledDevmap) ExtendedQuery(ctx context.Context, q ExtendedDevmapQuery)
 		return mapclient.AdvancedResult{}, err
 	}
 	if status == nil || status.HostContractVersion <= 0 {
+		// Warm MCP devmap_status omits host_contract_version; qualify against
+		// the CLI status endpoint the same way dc/devmap.Client.Advanced does.
+		cliStatus, cliErr := mapclient.New(c.Binary, c.Root).Status(ctx)
+		if cliErr != nil {
+			return mapclient.AdvancedResult{}, cliErr
+		}
+		status = cliStatus
+	}
+	if status == nil || status.HostContractVersion <= 0 {
 		return mapclient.AdvancedResult{}, errors.New("devmap returned no usable index status")
 	}
 	runCtx := ctx

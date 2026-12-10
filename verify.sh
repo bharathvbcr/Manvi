@@ -1036,78 +1036,105 @@ if leg_runs checks; then
 step "Repo navigation"
 mapbin="${MANVI_MAP_BINARY:-devmap}"
 graph="${MANVI_GRAPH:-.devcouncil/code_graph.json}"
+tmp_nav_dir=""
+map_status_args=(status --json)
 if ! command -v "$mapbin" >/dev/null && [[ ! -x "$mapbin" ]]; then
   notcovered 'devmap not found — repo navigation is unverified here'
-elif ! mapout="$("$mapbin" status 2>&1)"; then
-  notcovered "$(printf '`%s status` failed — the navigation tools cannot read the index: %s' "$mapbin" "$(printf '%s' "$mapout" | tr '\n' ' ')")"
-elif [[ ! -f "$graph" ]]; then
-  notcovered "$(printf 'no %s — run `manvi map build`; the neighbour rule will report repo_map.unavailable' "$graph")"
 else
-  # A readable index is not the same question as a graph that describes this
-  # tree, and only the second one is what the neighbour rule reads. A directory
-  # rename leaves a perfectly parseable artifact whose every path is gone; the
-  # rule then answers "unknown area" for every file, a degradation that reads
-  # from the outside exactly like a clean deny. Both numbers are carried so a
-  # single deleted file cannot be mistaken for a wholesale mismatch.
-  indexed=0
-  stale=0
-  while IFS= read -r indexed_path; do
-    [[ -n "$indexed_path" ]] || continue
-    indexed=$(( indexed + 1 ))
-    [[ -e "$indexed_path" ]] || stale=$(( stale + 1 ))
-  done < <(python3 scripts/graph-file-paths.py "$graph")
-  if (( indexed == 0 )); then
-    notcovered "$(printf '%s names no files — rebuild it with `manvi map build`' "$graph")"
-  elif (( stale > 0 )); then
-    notcovered "$(printf '%d of %d paths in %s no longer exist — the graph describes an older tree and the neighbour rule cannot place current files; run `manvi map build`' "$stale" "$indexed" "$graph")"
-  else
-    # Every path resolving is still not the question. The graph is a separate
-    # file from the index, written by a separate command, and a graph built from
-    # an older generation of a tree that has only grown has every path resolve
-    # perfectly — which is exactly the state this check passed through: the
-    # index stood at generation 4 with 4,249 symbols while the artifact carried
-    # generation 2 and 2,713, every one of its paths existed, and the scope rung
-    # spent every session deciding from a graph missing 112 files.
-    #
-    # Both sides stamp the generation they came from, so the comparison is exact
-    # rather than a heuristic over counts.
-    index_gen="$(printf '%s' "$mapout" | grep -o '"generation_id":[[:space:]]*[0-9]*' | head -1 | grep -o '[0-9]*$')"
-    graph_gen="$(grep -o '"generation_id":[[:space:]]*[0-9]*' "$graph" | head -1 | grep -o '[0-9]*$')"
-    # And the commit the graph was built from, which is the question neither
-    # check above asks. Matching generations prove the two artifacts agree with
-    # each other; they say nothing about whether either describes the tree in
-    # front of them, and a graph built from an older generation of a tree that
-    # has only grown has every one of its paths resolve. That is not
-    # hypothetical: this repository stood at generation 9 with a graph naming
-    # 449 files while the tree held 517, and every signal above read healthy —
-    # matching stamps, zero stale paths, `is_fresh: true`, no degraded_reason —
-    # while `devmap search decodeReply` returned no results for a function that
-    # had been on main since its merge. A repo map answering "no results" for
-    # code that exists is the answer that authorises a deletion.
-    #
-    # The producer already stamps the commit it read, so this asks it rather
-    # than re-deriving which files should have been indexed — that would be a
-    # second opinion about devmap's own file selection, and two answers to one
-    # question is the shape of every other defect in this file. What the stamp
-    # cannot cover is edits made since that commit; an uncommitted change is
-    # invisible to it, and the covered line below claims only the commit.
-    graph_head="$(grep -o '"generated_head":[[:space:]]*"[0-9a-f]*"' "$graph" | head -1 | grep -oE '[0-9a-f]{7,}')"
-    head_sha="$(git rev-parse HEAD 2>/dev/null || true)"
-    if [[ -z "$graph_gen" ]]; then
-      notcovered "$(printf '%s carries no generation stamp, so whether it was written from the index the navigation tools read is unverified' "$graph")"
-    elif [[ -z "$index_gen" ]]; then
-      notcovered "$(printf '`%s status` reported no generation, so the graph cannot be checked against it' "$mapbin")"
-    elif [[ "$index_gen" != "$graph_gen" ]]; then
-      notcovered "$(printf '%s was written from generation %s and the index holds %s — the scope rung and the navigation tools would answer about different trees; run `manvi map build`' "$graph" "$graph_gen" "$index_gen")"
-    elif [[ -z "$graph_head" ]]; then
-      notcovered "$(printf '%s carries no generated_head, so which commit it describes is unknown and it cannot be checked against this one' "$graph")"
-    elif [[ -n "$head_sha" && "$graph_head" != "$head_sha" ]]; then
-      notcovered "$(printf '%s was built from commit %s and the tree is at %s — every query answers about the older one; run `manvi map build`' \
-        "$graph" "${graph_head:0:12}" "${head_sha:0:12}")"
-    else
-      printf '    covered: `%s status` opened the index; all %d paths in %s resolve, both stand at generation %s, and it was built from this commit (%s)\n' \
-        "$mapbin" "$indexed" "$graph" "$index_gen" "${graph_head:0:12}"
+  if [[ ! -f "$graph" ]]; then
+    # No prebuilt graph exists in this checkout (e.g. fresh CI runner): build a
+    # temporary index and manifest outside the working tree with the pinned
+    # devmap binary so status and graph freshness are verified live without
+    # dirtying the repository.
+    tmp_nav_dir="$(mktemp -d)"
+    tmp_nav_db="$tmp_nav_dir/devmap.sqlite"
+    tmp_nav_map="$tmp_nav_dir/repo_map.json"
+    tmp_nav_graph="$tmp_nav_dir/code_graph.json"
+    if ! buildout="$("$mapbin" --db "$tmp_nav_db" --root "$PWD" build --json 2>&1)"; then
+      rm -rf "$tmp_nav_dir"
+      fail "$(printf '`%s build` failed while indexing temporary repo navigation store: %s' "$mapbin" "$(printf '%s' "$buildout" | tr '\n' ' ')")"
     fi
+    if ! manifestout="$("$mapbin" --db "$tmp_nav_db" --root "$PWD" manifest --output "$tmp_nav_map" --graph-output "$tmp_nav_graph" --json 2>&1)"; then
+      rm -rf "$tmp_nav_dir"
+      fail "$(printf '`%s manifest` failed while writing temporary code graph: %s' "$mapbin" "$(printf '%s' "$manifestout" | tr '\n' ' ')")"
+    fi
+    graph="$tmp_nav_graph"
+    map_status_args=(--db "$tmp_nav_db" --root "$PWD" status --json)
+  fi
+  if ! mapout="$("$mapbin" "${map_status_args[@]}" 2>&1)"; then
+    notcovered "$(printf '`%s status` failed — the navigation tools cannot read the index: %s' "$mapbin" "$(printf '%s' "$mapout" | tr '\n' ' ')")"
+  elif [[ ! -f "$graph" ]]; then
+    notcovered "$(printf 'no %s — run `manvi map build`; the neighbour rule will report repo_map.unavailable' "$graph")"
+  else
+    # A readable index is not the same question as a graph that describes this
+    # tree, and only the second one is what the neighbour rule reads. A directory
+    # rename leaves a perfectly parseable artifact whose every path is gone; the
+    # rule then answers "unknown area" for every file, a degradation that reads
+    # from the outside exactly like a clean deny. Both numbers are carried so a
+    # single deleted file cannot be mistaken for a wholesale mismatch.
+    indexed=0
+    stale=0
+    while IFS= read -r indexed_path; do
+      [[ -n "$indexed_path" ]] || continue
+      indexed=$(( indexed + 1 ))
+      [[ -e "$indexed_path" ]] || stale=$(( stale + 1 ))
+    done < <(python3 scripts/graph-file-paths.py "$graph")
+    if (( indexed == 0 )); then
+      notcovered "$(printf '%s names no files — rebuild it with `manvi map build`' "$graph")"
+    elif (( stale > 0 )); then
+      notcovered "$(printf '%d of %d paths in %s no longer exist — the graph describes an older tree and the neighbour rule cannot place current files; run `manvi map build`' "$stale" "$indexed" "$graph")"
+    else
+      # Every path resolving is still not the question. The graph is a separate
+      # file from the index, written by a separate command, and a graph built from
+      # an older generation of a tree that has only grown has every path resolve
+      # perfectly — which is exactly the state this check passed through: the
+      # index stood at generation 4 with 4,249 symbols while the artifact carried
+      # generation 2 and 2,713, every one of its paths existed, and the scope rung
+      # spent every session deciding from a graph missing 112 files.
+      #
+      # Both sides stamp the generation they came from, so the comparison is exact
+      # rather than a heuristic over counts.
+      index_gen="$(printf '%s' "$mapout" | grep -o '"generation_id":[[:space:]]*[0-9]*' | head -1 | grep -o '[0-9]*$')"
+      graph_gen="$(grep -o '"generation_id":[[:space:]]*[0-9]*' "$graph" | head -1 | grep -o '[0-9]*$')"
+      # And the commit the graph was built from, which is the question neither
+      # check above asks. Matching generations prove the two artifacts agree with
+      # each other; they say nothing about whether either describes the tree in
+      # front of them, and a graph built from an older generation of a tree that
+      # has only grown has every one of its paths resolve. That is not
+      # hypothetical: this repository stood at generation 9 with a graph naming
+      # 449 files while the tree held 517, and every signal above read healthy —
+      # matching stamps, zero stale paths, `is_fresh: true`, no degraded_reason —
+      # while `devmap search decodeReply` returned no results for a function that
+      # had been on main since its merge. A repo map answering "no results" for
+      # code that exists is the answer that authorises a deletion.
+      #
+      # The producer already stamps the commit it read, so this asks it rather
+      # than re-deriving which files should have been indexed — that would be a
+      # second opinion about devmap's own file selection, and two answers to one
+      # question is the shape of every other defect in this file. What the stamp
+      # cannot cover is edits made since that commit; an uncommitted change is
+      # invisible to it, and the covered line below claims only the commit.
+      graph_head="$(grep -o '"generated_head":[[:space:]]*"[0-9a-f]*"' "$graph" | head -1 | grep -oE '[0-9a-f]{7,}')"
+      head_sha="$(git rev-parse HEAD 2>/dev/null || true)"
+      if [[ -z "$graph_gen" ]]; then
+        notcovered "$(printf '%s carries no generation stamp, so whether it was written from the index the navigation tools read is unverified' "$graph")"
+      elif [[ -z "$index_gen" ]]; then
+        notcovered "$(printf '`%s status` reported no generation, so the graph cannot be checked against it' "$mapbin")"
+      elif [[ "$index_gen" != "$graph_gen" ]]; then
+        notcovered "$(printf '%s was written from generation %s and the index holds %s — the scope rung and the navigation tools would answer about different trees; run `manvi map build`' "$graph" "$graph_gen" "$index_gen")"
+      elif [[ -z "$graph_head" ]]; then
+        notcovered "$(printf '%s carries no generated_head, so which commit it describes is unknown and it cannot be checked against this one' "$graph")"
+      elif [[ -n "$head_sha" && "$graph_head" != "$head_sha" ]]; then
+        notcovered "$(printf '%s was built from commit %s and the tree is at %s — every query answers about the older one; run `manvi map build`' \
+          "$graph" "${graph_head:0:12}" "${head_sha:0:12}")"
+      else
+        printf '    covered: `%s status` opened the index; all %d paths in %s resolve, both stand at generation %s, and it was built from this commit (%s)\n' \
+          "$mapbin" "$indexed" "$graph" "$index_gen" "${graph_head:0:12}"
+      fi
+    fi
+  fi
+  if [[ -n "$tmp_nav_dir" ]]; then
+    rm -rf "$tmp_nav_dir"
   fi
 fi
 
