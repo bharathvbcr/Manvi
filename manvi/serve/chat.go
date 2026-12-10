@@ -456,8 +456,8 @@ type PrepareResult struct {
 // Waylode) that the owner has to take on its own terms.
 func (s *Server) prepare(raw json.RawMessage) (any, *Error) {
 	var p PrepareParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("chat.prepare params: %v", err)
+	if e := decodeStrictParams(raw, OpChatPrepare, &p); e != nil {
+		return nil, e
 	}
 	if strings.TrimSpace(p.SessionID) == "" {
 		return nil, badRequest(
@@ -655,8 +655,8 @@ type SettleResult struct {
 // settle answers OpChatSettle.
 func (s *Server) settle(raw json.RawMessage) (any, *Error) {
 	var p SettleParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("chat.settle params: %v", err)
+	if e := decodeStrictParams(raw, OpChatSettle, &p); e != nil {
+		return nil, e
 	}
 
 	// The server's word, cross-checked against its own numbers where the host
@@ -734,8 +734,8 @@ type ForgetParams struct {
 // per closed tab is a leak with a slow fuse.
 func (s *Server) forget(raw json.RawMessage) (any, *Error) {
 	var p ForgetParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("chat.forget params: %v", err)
+	if e := decodeStrictParams(raw, OpChatForget, &p); e != nil {
+		return nil, e
 	}
 	if p.SessionID == "" {
 		return nil, badRequest("chat.forget requires a session_id")

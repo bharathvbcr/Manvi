@@ -380,26 +380,18 @@ func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {
 
 func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	var p HelloParams
-	// Params are optional on hello: a host that only wants to learn the
-	// version has nothing to declare.
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, badRequest("hello params: %v", err)
-		}
+	if e := decodeStrictParams(raw, OpHello, &p); e != nil {
+		return nil, e
 	}
-	if p.Protocol != 0 && p.Protocol != ProtocolVersion {
-		return nil, &Error{
-			Code: ErrBadRequest,
-			Message: fmt.Sprintf(
-				"protocol mismatch: host speaks %d, this harness speaks %d — "+
-					"a field that changed meaning would be mis-decoded rather than rejected, "+
-					"so the mismatch is refused here instead of surfacing as a wrong policy decision",
-				p.Protocol, ProtocolVersion),
-		}
+	negotiated, e := negotiateProtocol(p, MinProtocolVersion, MaxProtocolVersion)
+	if e != nil {
+		return nil, e
 	}
 	capability := childenv.Advertised()
 	return HelloResult{
-		Protocol:                     ProtocolVersion,
+		Protocol:                     negotiated,
+		MinProtocol:                  MinProtocolVersion,
+		MaxProtocol:                  MaxProtocolVersion,
 		Ops:                          s.router.operations(),
 		Posture:                      string(s.posture),
 		ManagedProviders:             s.router.managed(),

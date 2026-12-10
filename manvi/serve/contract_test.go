@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
@@ -442,5 +443,227 @@ func TestServeContractDeclaresScopeAllowedCommands(t *testing.T) {
 	}
 	if _, ok := scope.Fields["allowed_commands"]; !ok {
 		t.Fatal("HostScope does not declare allowed_commands")
+	}
+}
+
+// hello requires non-empty params and a positive protocol version, negotiates
+// the highest shared version when min_protocol/max_protocol are supplied, and
+// preserves Protocol 1 wire compatibility without bumping ProtocolVersion.
+func TestServeContractHelloVersionNegotiation(t *testing.T) {
+	raw, err := os.ReadFile(contractPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed serveContract
+	if err := json.Unmarshal(raw, &committed); err != nil {
+		t.Fatal(err)
+	}
+	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
+		t.Fatalf("protocol = %d: additive hello negotiation must stay on protocol 1", committed.Protocol)
+	}
+	for _, c := range []struct {
+		typ, field string
+		required   bool
+	}{
+		{"HelloParams", "protocol", true},
+		{"HelloParams", "min_protocol", false},
+		{"HelloParams", "max_protocol", false},
+		{"HelloResult", "protocol", true},
+		{"HelloResult", "min_protocol", false},
+		{"HelloResult", "max_protocol", false},
+	} {
+		typ := committed.Types[c.typ]
+		if typ == nil || typ.Fields[c.field] == nil {
+			t.Errorf("%s.%s is not in the committed contract", c.typ, c.field)
+		} else if typ.Fields[c.field].Required != c.required {
+			t.Errorf("%s.%s required = %t, want %t", c.typ, c.field, typ.Fields[c.field].Required, c.required)
+		}
+	}
+
+	// Wire rejection cases: omitted params, zero/negative protocol, bad ranges, unknown keys.
+	badCases := []struct {
+		name   string
+		params json.RawMessage
+	}{
+		{"omitted params", nil},
+		{"empty object", json.RawMessage(`{}`)},
+		{"zero protocol", json.RawMessage(`{"protocol":0}`)},
+		{"negative protocol", json.RawMessage(`{"protocol":-1}`)},
+		{"unknown key", json.RawMessage(`{"protocol":1,"future":true}`)},
+		{"disjoint range", json.RawMessage(`{"protocol":2,"min_protocol":2,"max_protocol":3}`)},
+		{"inverted range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":1}`)},
+		{"protocol outside range", json.RawMessage(`{"protocol":3,"min_protocol":1,"max_protocol":2}`)},
+	}
+	for _, tc := range badCases {
+		resp := roundTrip(t, Options{}, Request{ID: tc.name, Op: OpHello, Params: tc.params})[0]
+		if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+			t.Errorf("%s: got %+v, want %s", tc.name, resp, ErrBadRequest)
+		}
+	}
+
+	// Protocol 1 compatibility for existing Waylode clients.
+	for _, tc := range []struct {
+		name   string
+		params string
+	}{
+		{"legacy protocol 1", `{"protocol":1,"host":"gitpulse"}`},
+		{"range overlapping 1", `{"protocol":1,"min_protocol":1,"max_protocol":2,"host":"gitpulse"}`},
+		{"client v2 with min 1", `{"protocol":2,"min_protocol":1,"max_protocol":2,"host":"gitpulse"}`},
+	} {
+		resp := roundTrip(t, Options{}, Request{ID: tc.name, Op: OpHello, Params: json.RawMessage(tc.params)})[0]
+		if !resp.OK {
+			t.Fatalf("%s: failed: %+v", tc.name, resp.Error)
+		}
+		var res HelloResult
+		if err := json.Unmarshal(resp.Result, &res); err != nil {
+			t.Fatalf("%s: decode: %v", tc.name, err)
+		}
+		if res.Protocol != 1 || res.MinProtocol != 1 || res.MaxProtocol != 1 {
+			t.Errorf("%s: got protocol=%d range=[%d,%d], want 1 [1,1]", tc.name, res.Protocol, res.MinProtocol, res.MaxProtocol)
+		}
+	}
+
+	// Multi-version range negotiation selects the highest shared version.
+	for _, tc := range []struct {
+		name                 string
+		p                    HelloParams
+		serverMin, serverMax int
+		want                 int
+		wantErr              bool
+	}{
+		{"highest shared in overlap", HelloParams{Protocol: 2, MinProtocol: 1, MaxProtocol: 2}, 1, 3, 2, false},
+		{"server higher floor", HelloParams{Protocol: 3, MinProtocol: 1, MaxProtocol: 3}, 2, 4, 3, false},
+		{"exact within server range", HelloParams{Protocol: 2}, 1, 3, 2, false},
+		{"disjoint ranges", HelloParams{Protocol: 1, MinProtocol: 1, MaxProtocol: 2}, 3, 4, 0, true},
+	} {
+		got, e := negotiateProtocol(tc.p, tc.serverMin, tc.serverMax)
+		if tc.wantErr {
+			if e == nil || e.Code != ErrBadRequest {
+				t.Errorf("%s: got (%d, %+v), want %s", tc.name, got, e, ErrBadRequest)
+			}
+			continue
+		}
+		if e != nil || got != tc.want {
+			t.Errorf("%s: got (%d, %+v), want (%d, nil)", tc.name, got, e, tc.want)
+		}
+	}
+}
+
+// Asymmetric contract (request direction): every Manvi serve operation rejects
+// unknown JSON request keys with E_BAD_REQUEST so unrecognized parameters are
+// never silently dropped.
+func TestServeContractEveryRegisteredOpRejectsUnknownRequestKeys(t *testing.T) {
+	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
+	t.Cleanup(client.Close)
+	failure := func(err error) string { return err.Error() }
+	managed, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+		return nil, errors.New("contract test starts no session")
+	}, failure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = managed.Close() })
+	runner, err := NewEnhancementRunner(client, func(context.Context, string, string) (llm.Provider, error) {
+		return nil, errors.New("contract test resolves no provider")
+	}, failure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.Close() })
+	verify, err := NewVerifyRunner(VerifyDeps{
+		Client: client, Critic: &scriptedCritic{}, Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = verify.Close() })
+	scan, err := NewScanRunner(ScanDeps{
+		Devmap: func(string) ScanDevmap { return &scanFakeDevmap{} },
+		Text:   func(string) ScanText { return &scanFakeText{} },
+		Board:  &scanFakeBoard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = scan.Close() })
+
+	opts := Options{Modules: []Module{
+		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}},
+		DevmapModule{ForRoot: func(string) DevmapClient { return &fakeDevmap{} }},
+		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
+		ControlModule{Control: noServerControl{}},
+	}}
+
+	allOps := opsOf(t, opts)
+	storePassThrough := map[string]bool{}
+	for _, m := range store.WorkbenchMethods() {
+		storePassThrough["work."+m] = true
+	}
+
+	var reqs []Request
+	for _, op := range allOps {
+		if storePassThrough[op] {
+			continue
+		}
+		reqs = append(reqs, Request{
+			ID:     "unknown:" + op,
+			Op:     op,
+			Params: json.RawMessage(`{"__unknown_contract_key":true}`),
+		})
+	}
+	if len(reqs) == 0 {
+		t.Fatal("no serve ops discovered")
+	}
+	responses := roundTrip(t, opts, reqs...)
+	for _, resp := range responses {
+		if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+			t.Errorf("%s: unknown key was not rejected with %s: %+v", resp.ID, ErrBadRequest, resp)
+		}
+	}
+}
+
+// Asymmetric contract (response direction): all Go response shapes ignore
+// unknown fields so newer builds can add optional result fields safely.
+func TestServeContractResponseDecodersIgnoreUnknownFields(t *testing.T) {
+	responseTypes := []string{
+		"HelloResult",
+		"OpLimit",
+		"ManagedPrepared",
+		"ScanView",
+		"VerifyResult",
+		"SuggestResult",
+		"OrganizeResult",
+		"HarnessResolveResult",
+		"ManagedContinueResult",
+		"PrepareResult",
+		"ServeStatusResult",
+		"ServeJob",
+		"ServeStopAllResult",
+		"ServeTakeoverResult",
+		"AssistCompleteResult",
+	}
+	for _, name := range responseTypes {
+		typ, ok := contractTypes[name]
+		if !ok {
+			t.Fatalf("missing contract type %q", name)
+		}
+		zero := reflect.New(typ).Interface()
+		base, err := json.Marshal(zero)
+		if err != nil {
+			t.Fatalf("%s marshal: %v", name, err)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(base, &obj); err != nil {
+			t.Fatalf("%s map unmarshal: %v", name, err)
+		}
+		obj["__future_unknown_field"] = json.RawMessage(`{"nested":[1,2,3]}`)
+		withExtra, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatalf("%s re-marshal: %v", name, err)
+		}
+		target := reflect.New(typ).Interface()
+		if err := json.Unmarshal(withExtra, target); err != nil {
+			t.Errorf("%s failed to ignore unknown response field: %v", name, err)
+		}
 	}
 }

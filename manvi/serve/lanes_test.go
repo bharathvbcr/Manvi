@@ -166,12 +166,12 @@ func TestStopIsAnsweredWhilePrepareHoldsItsLane(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 		t.Fatalf("stop answered after %v while prepare held the managed lane", elapsed)
 	}
-	for _, op := range []string{OpHello, OpPolicyCheckCommand} {
-		s.send(op, op, `{"command":"true","root":"/tmp"}`)
-		if r := s.await(op, time.Second); !r.OK && op == OpHello {
-			t.Fatalf("%s failed: %+v", op, r.Error)
-		}
+	s.send(OpHello, OpHello, `{"protocol":1}`)
+	if r := s.await(OpHello, time.Second); !r.OK {
+		t.Fatalf("%s failed: %+v", OpHello, r.Error)
 	}
+	s.send(OpPolicyCheckCommand, OpPolicyCheckCommand, `{"command":"true","root":"/tmp"}`)
+	_ = s.await(OpPolicyCheckCommand, time.Second)
 }
 
 // Different families do not wait on each other.
@@ -313,7 +313,11 @@ func TestEndOfInputDrainsEveryLane(t *testing.T) {
 	for i, op := range []string{"test.block", "work.items.update", "work.runs.managed.prepare", OpHello, "test.block"} {
 		id := "r" + strconv.Itoa(i)
 		ids = append(ids, id)
-		line, _ := json.Marshal(Request{ID: id, Op: op, Params: json.RawMessage(`{"tag":"` + id + `"}`)})
+		params := json.RawMessage(`{"tag":"` + id + `"}`)
+		if op == OpHello {
+			params = json.RawMessage(`{"protocol":1}`)
+		}
+		line, _ := json.Marshal(Request{ID: id, Op: op, Params: params})
 		in.Write(append(line, '\n'))
 	}
 	responses := runLines(t, Options{Modules: []Module{m}}, in.String())
@@ -385,8 +389,8 @@ func TestHelloAdvertisesEachOpsLaneAndDeadline(t *testing.T) {
 // finish first.
 func TestSessionAwaitKeepsResponsesForLaterAwaits(t *testing.T) {
 	s := startSession(t, t.Context(), Options{})
-	s.send("a", OpHello, "")
-	s.send("b", OpHello, "")
+	s.send("a", OpHello, `{"protocol":1}`)
+	s.send("b", OpHello, `{"protocol":1}`)
 	// Hello is answered inline, in arrival order, so "a" is read first here.
 	if r := s.await("b", 5*time.Second); r.ID != "b" || !r.OK {
 		t.Fatalf("b = %+v", r)
@@ -395,9 +399,9 @@ func TestSessionAwaitKeepsResponsesForLaterAwaits(t *testing.T) {
 		t.Fatalf("a = %+v", r)
 	}
 	// A reused id keeps both answers: neither overwrites the other while held.
-	s.send("c", OpHello, "")
-	s.send("c", OpHello, "")
-	s.send("d", OpHello, "")
+	s.send("c", OpHello, `{"protocol":1}`)
+	s.send("c", OpHello, `{"protocol":1}`)
+	s.send("d", OpHello, `{"protocol":1}`)
 	if r := s.await("d", 5*time.Second); r.ID != "d" || !r.OK {
 		t.Fatalf("d = %+v", r)
 	}

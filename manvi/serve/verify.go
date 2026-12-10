@@ -301,28 +301,13 @@ func (p VerifyTaskParams) validate() error {
 	return nil
 }
 
-func decodeStrict(raw json.RawMessage, into any) error {
-	if len(raw) == 0 {
-		raw = json.RawMessage(`{}`)
-	}
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(into); err != nil {
-		return err
-	}
-	if decoder.More() {
-		return errors.New("trailing data after the request object")
-	}
-	return nil
-}
-
 // Start validates and durably claims one verification, then runs it on a job
 // context that outlives the request. A request_id already known replays its
 // record; nothing is run twice.
 func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyResult, error) {
 	var params VerifyTaskParams
-	if err := decodeStrict(raw, &params); err != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+	if e := decodeStrictParams(raw, OpVerifyTask, &params); e != nil {
+		return VerifyResult{}, e
 	}
 	if err := params.validate(); err != nil {
 		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
@@ -489,8 +474,8 @@ func (r *VerifyRunner) executeSafely(ctx context.Context, record VerifyRecord, i
 // request_id is given.
 func (r *VerifyRunner) Get(ctx context.Context, raw json.RawMessage) (VerifyResult, error) {
 	var params VerifyGetParams
-	if err := decodeStrict(raw, &params); err != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+	if e := decodeStrictParams(raw, OpVerifyGet, &params); e != nil {
+		return VerifyResult{}, e
 	}
 	if strings.TrimSpace(params.ItemID) == "" || len(params.ItemID) > 128 || len(params.RequestID) > 128 {
 		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: "item_id is required"}

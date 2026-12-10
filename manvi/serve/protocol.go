@@ -27,21 +27,106 @@
 //   - Errors are values, not stream terminations. A failed request is a line
 //     with ok:false, and the connection stays up. A sidecar that exited on a
 //     bad request would take every other in-flight call down with it.
-//   - Unknown fields are ignored rather than refused, in both directions. The
-//     host and the harness are versioned and shipped separately, so a newer
-//     harness must not break an older host by adding a result field.
+//   - Unknown fields follow an asymmetric directional contract. Responses
+//     always ignore unknown fields so a newer harness never breaks an older
+//     host by adding optional result fields. Requests always reject unknown
+//     fields with E_BAD_REQUEST so the harness never silently drops an
+//     unrecognized parameter (such as a safety constraint) that the host
+//     believed was enforced.
 package serve
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
+)
 
 // ProtocolVersion is the wire contract's version.
 //
 // It is major-only on purpose: additive changes (a new op, a new result field)
-// do not move it, because the ignore-unknown-fields rule above already makes
-// those compatible. It moves when an existing field changes meaning, which is
-// the only case a host cannot absorb silently — and the case where continuing
-// to talk is worse than refusing to.
+// do not move it, because hosts ignore unknown response fields and gate new
+// optional request fields behind hello capability or version negotiation. It
+// moves when an existing field changes meaning, which is the only case a host
+// cannot absorb silently — and the case where continuing to talk is worse than
+// refusing to.
 const ProtocolVersion = 1
+
+// MinProtocolVersion and MaxProtocolVersion bound the inclusive protocol range
+// this harness can negotiate during hello.
+const (
+	MinProtocolVersion = 1
+	MaxProtocolVersion = ProtocolVersion
+)
+
+// decodeStrictParams decodes a required JSON object request payload using the
+// single shared strict decoder for all serve operations. Unknown members,
+// case-variant keys, duplicate keys, invalid UTF-8, non-object values, and
+// trailing data are all rejected with E_BAD_REQUEST.
+func decodeStrictParams(raw json.RawMessage, op string, into any) *Error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return badRequest("%s params are required", op)
+	}
+	if trimmed[0] != '{' {
+		return badRequest("%s params must be a JSON object", op)
+	}
+	if err := jsonv2.Unmarshal(trimmed, into, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return badRequest("%s params: %v", op, err)
+	}
+	return nil
+}
+
+// decodeOptionalStrictParams decodes an optional JSON object request payload.
+// Omitted or blank params leave into at its zero value; any supplied payload
+// must satisfy decodeStrictParams.
+func decodeOptionalStrictParams(raw json.RawMessage, op string, into any) *Error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	return decodeStrictParams(raw, op, into)
+}
+
+// negotiateProtocol validates hello version inputs and selects the highest
+// protocol version supported by both host and harness.
+func negotiateProtocol(p HelloParams, serverMin, serverMax int) (int, *Error) {
+	if p.Protocol <= 0 {
+		return 0, badRequest("hello requires a positive protocol version")
+	}
+	if p.MinProtocol < 0 || p.MaxProtocol < 0 {
+		return 0, badRequest("hello min_protocol and max_protocol must be non-negative")
+	}
+	clientMin := p.Protocol
+	clientMax := p.Protocol
+	if p.MinProtocol != 0 || p.MaxProtocol != 0 {
+		if p.MinProtocol != 0 {
+			clientMin = p.MinProtocol
+		}
+		if p.MaxProtocol != 0 {
+			clientMax = p.MaxProtocol
+		}
+		if clientMin > clientMax {
+			return 0, badRequest("hello min_protocol (%d) exceeds max_protocol (%d)", clientMin, clientMax)
+		}
+		if p.Protocol < clientMin || p.Protocol > clientMax {
+			return 0, badRequest("hello protocol (%d) is outside [%d, %d]", p.Protocol, clientMin, clientMax)
+		}
+	}
+	lo := max(clientMin, serverMin)
+	hi := min(clientMax, serverMax)
+	if lo > hi {
+		if clientMin == clientMax && serverMin == serverMax {
+			return 0, badRequest(
+				"protocol mismatch: host speaks %d, this harness speaks %d — "+
+					"a field that changed meaning would be mis-decoded rather than rejected, "+
+					"so the mismatch is refused here instead of surfacing as a wrong policy decision",
+				p.Protocol, serverMax)
+		}
+		return 0, badRequest(
+			"protocol mismatch: host supports [%d, %d], this harness supports [%d, %d]",
+			clientMin, clientMax, serverMin, serverMax)
+	}
+	return hi, nil
+}
 
 // maxTokenCount bounds every token count a host may state.
 //
@@ -189,6 +274,10 @@ const (
 type HelloParams struct {
 	// Protocol is the version the host was built against.
 	Protocol int `json:"protocol"`
+	// MinProtocol and MaxProtocol optionally declare the inclusive protocol
+	// version range the host supports for version negotiation.
+	MinProtocol int `json:"min_protocol,omitempty"`
+	MaxProtocol int `json:"max_protocol,omitempty"`
 	// Host names the calling program, for diagnostics only.
 	Host string `json:"host,omitempty"`
 }
@@ -196,6 +285,10 @@ type HelloParams struct {
 // HelloResult is what the harness declares back.
 type HelloResult struct {
 	Protocol int `json:"protocol"`
+	// MinProtocol and MaxProtocol advertise the inclusive protocol version
+	// range this harness supports. Additive within protocol 1.
+	MinProtocol int `json:"min_protocol,omitempty"`
+	MaxProtocol int `json:"max_protocol,omitempty"`
 	// Ops lists the operations this build serves, so a host can degrade
 	// gracefully rather than discovering an unimplemented op mid-turn.
 	Ops []string `json:"ops"`

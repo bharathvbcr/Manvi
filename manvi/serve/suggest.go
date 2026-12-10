@@ -195,8 +195,8 @@ var suggestNow = time.Now
 // Suggest ranks the open board and returns the best few with their reasons.
 func Suggest(ctx context.Context, board SuggestStore, raw json.RawMessage) (SuggestResult, error) {
 	var params SuggestParams
-	if err := decodeStrict(raw, &params); err != nil {
-		return SuggestResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+	if e := decodeOptionalStrictParams(raw, OpTasksSuggest, &params); e != nil {
+		return SuggestResult{}, e
 	}
 	if len(params.RequestID) > 128 || len(params.RepositoryID) > 128 {
 		return SuggestResult{}, &store.WorkbenchError{Code: "invalid_input", Message: "request_id and repository_id are at most 128 bytes"}

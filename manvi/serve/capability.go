@@ -100,8 +100,8 @@ type ProbeResult struct {
 // probe answers OpCapabilityProbe.
 func (s *Server) probe(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p ProbeParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("capability.probe params: %v", err)
+	if e := decodeStrictParams(raw, OpCapabilityProbe, &p); e != nil {
+		return nil, e
 	}
 	if strings.TrimSpace(p.Model) == "" {
 		return nil, badRequest("capability.probe requires a model")

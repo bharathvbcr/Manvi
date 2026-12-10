@@ -773,7 +773,7 @@ func (r *ManagedRunner) harnessRef(raw json.RawMessage) (ManagedHarness, *Error)
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return ref, nil
 	}
-	if e := strictParams(raw, "work.runs.managed.prepare harness", &ref); e != nil {
+	if e := decodeStrictParams(raw, "work.runs.managed.prepare harness", &ref); e != nil {
 		return ref, e
 	}
 	switch ref.Kind {
@@ -874,19 +874,33 @@ func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.Ra
 // native host must inspect the returned PID's OS creation identity, then call
 // Activate. Merely reading a run or its status never starts a model turn.
 func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (ManagedPrepared, error) {
-	fields, err := enhancementObject(raw, 4096, "id", "request_id", "expected_revision", "harness", "parent_run_id", "max_continuations")
-	if err != nil {
-		return ManagedPrepared{}, err
+	if len(raw) > 4096 || !utf8.Valid(raw) {
+		return ManagedPrepared{}, badRequest("work.runs.managed.prepare params exceed their byte limit or contain invalid Unicode")
 	}
-	maxContinue, e := continuationBudget(fields["max_continuations"])
+	var in struct {
+		ID               string          `json:"id"`
+		RequestID        string          `json:"request_id"`
+		ExpectedRevision int64           `json:"expected_revision"`
+		Harness          json.RawMessage `json:"harness"`
+		ParentRunID      json.RawMessage `json:"parent_run_id"`
+		MaxContinuations json.RawMessage `json:"max_continuations"`
+	}
+	if e := decodeStrictParams(raw, "work.runs.managed.prepare", &in); e != nil {
+		return ManagedPrepared{}, e
+	}
+	maxContinue, e := continuationBudget(in.MaxContinuations)
 	if e != nil {
 		return ManagedPrepared{}, e
 	}
-	var request generationRequest
-	if json.Unmarshal(raw, &request) != nil || request.ID == "" || request.RequestID == "" || request.ExpectedRevision < 1 {
+	request := generationRequest{
+		ID:               in.ID,
+		RequestID:        in.RequestID,
+		ExpectedRevision: in.ExpectedRevision,
+	}
+	if request.ID == "" || request.RequestID == "" || request.ExpectedRevision < 1 {
 		return ManagedPrepared{}, errors.New("managed preparation requires a saved attempt and request identity")
 	}
-	parentID, err := followParent(fields["parent_run_id"])
+	parentID, err := followParent(in.ParentRunID)
 	if err != nil {
 		return ManagedPrepared{}, err
 	}
@@ -898,7 +912,7 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 			return ManagedPrepared{}, err
 		}
 	}
-	harnessRef, e := r.harnessRef(fields["harness"])
+	harnessRef, e := r.harnessRef(in.Harness)
 	if e != nil {
 		return ManagedPrepared{}, e
 	}
@@ -1134,8 +1148,8 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 // Activate is host-only. process_start must be a fresh native OS observation of
 // this exact prepared PID; the renderer is never allowed to supply that evidence.
 func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
-	if _, err := enhancementObject(raw, 4096, "id", "owner_id", "session_id", "process_id", "process_start"); err != nil {
-		return nil, err
+	if len(raw) > 4096 || !utf8.Valid(raw) {
+		return nil, badRequest("work.runs.managed.activate params exceed their byte limit or contain invalid Unicode")
 	}
 	var in struct {
 		ID      string `json:"id"`
@@ -1144,7 +1158,10 @@ func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json
 		PID     int    `json:"process_id"`
 		Birth   string `json:"process_start"`
 	}
-	if json.Unmarshal(raw, &in) != nil || in.ID == "" || strings.TrimSpace(in.Birth) == "" || len(in.Birth) > 256 {
+	if e := decodeStrictParams(raw, "work.runs.managed.activate", &in); e != nil {
+		return nil, e
+	}
+	if in.ID == "" || strings.TrimSpace(in.Birth) == "" || len(in.Birth) > 256 {
 		return nil, errors.New("activation requires native process identity evidence")
 	}
 	r.mu.Lock()
@@ -1826,8 +1843,8 @@ func (r *ManagedRunner) Wake(raw json.RawMessage) error {
 	var in struct {
 		ID string `json:"id"`
 	}
-	if len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &in) != nil {
-		return errors.New("wake requires a managed run identity")
+	if e := decodeOptionalStrictParams(raw, opManagedWake, &in); e != nil {
+		return e
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1971,19 +1988,16 @@ func (r *ManagedRunner) armFollow(job *managedJob, thread string) {
 // StartTurn receives it after this run has released the checkout.
 func (r *ManagedRunner) Follow(raw json.RawMessage) (followResult, error) {
 	if len(raw) > maxFollowMessage+1024 || !utf8.Valid(raw) {
-		return followResult{}, errors.New("a follow-up accepts one bounded, nonblank message")
+		return followResult{}, badRequest("a follow-up accepts one bounded, nonblank message")
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	var in struct {
 		ID      string  `json:"id"`
 		Message *string `json:"message"`
 	}
-	if err := dec.Decode(&in); err != nil || !managedID(in.ID) {
-		return followResult{}, errors.New("follow-up requires a managed run identity")
+	if e := decodeStrictParams(raw, opManagedFollow, &in); e != nil {
+		return followResult{}, e
 	}
-	var trail json.RawMessage
-	if err := dec.Decode(&trail); !errors.Is(err, io.EOF) {
+	if !managedID(in.ID) {
 		return followResult{}, errors.New("follow-up requires a managed run identity")
 	}
 	if in.Message == nil {
@@ -2317,13 +2331,16 @@ func (r *ManagedRunner) recordRun(job *managedJob, outcome string, code *int, ca
 	return true, nil
 }
 func (r *ManagedRunner) Stop(raw json.RawMessage) error {
-	if _, err := enhancementObject(raw, 1024, "id"); err != nil {
-		return err
+	if len(raw) > 1024 || !utf8.Valid(raw) {
+		return badRequest("work.runs.managed.stop params exceed their byte limit or contain invalid Unicode")
 	}
 	var in struct {
 		ID string `json:"id"`
 	}
-	if json.Unmarshal(raw, &in) != nil || in.ID == "" {
+	if e := decodeStrictParams(raw, "work.runs.managed.stop", &in); e != nil {
+		return e
+	}
+	if in.ID == "" {
 		return errors.New("stop requires a managed run identity")
 	}
 	r.mu.Lock()

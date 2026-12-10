@@ -522,7 +522,7 @@ func TestAssistIsAHostOperationOnItsOwnLane(t *testing.T) {
 		t.Fatalf("deadline = %v", got)
 	}
 	env := newAssistEnv(t, nil)
-	resp := roundTrip(t, Options{Modules: []Module{assistModule(env)}}, Request{ID: "h", Op: OpHello})[0]
+	resp := roundTrip(t, Options{Modules: []Module{assistModule(env)}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	var hello HelloResult
 	if err := json.Unmarshal(resp.Result, &hello); err != nil {
 		t.Fatal(err)
@@ -534,7 +534,7 @@ func TestAssistIsAHostOperationOnItsOwnLane(t *testing.T) {
 		t.Fatalf("limits = %+v", got)
 	}
 	// Like refine, it is served only where an enhancement selection is configured.
-	bare := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: env.runner.client, Runner: env.runner}}}, Request{ID: "h", Op: OpHello})[0]
+	bare := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: env.runner.client, Runner: env.runner}}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	if bytes.Contains(bare.Result, []byte(OpWorkAssistComplete)) {
 		t.Fatalf("assist advertised without a configuration: %s", bare.Result)
 	}
@@ -594,7 +594,7 @@ func TestAssistAnswersBusyOnTheWireWhileTwoAreInFlightAndNeverQueuesBehindThem(t
 		t.Fatalf("third = %+v", third)
 	}
 	// Other lanes are untouched while two assist calls are held.
-	s.send("hello", OpHello, "")
+	s.send("hello", OpHello, `{"protocol":1}`)
 	if r := s.await("hello", time.Second); !r.OK {
 		t.Fatalf("hello: %+v", r)
 	}

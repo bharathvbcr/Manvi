@@ -1,7 +1,6 @@
 package serve
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -232,18 +231,6 @@ func (v ScanView) clone() ScanView {
 	return v
 }
 
-func scanStrict(raw json.RawMessage, into any) *Error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(into); err != nil {
-		return badRequest("scan params: %v", err)
-	}
-	if dec.More() {
-		return badRequest("scan params: trailing data")
-	}
-	return nil
-}
-
 var scanRevision = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@^~{}-]{0,199}$`)
 
 // scanGit is runGit for the scan, where a listing cut at the bound is an
@@ -282,7 +269,7 @@ func scanReady(st *mapclient.Status, root string) error {
 // Start validates and claims a scan, then answers without waiting for it.
 func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p GapScanParams
-	if e := scanStrict(raw, &p); e != nil {
+	if e := decodeStrictParams(raw, OpScanGaps, &p); e != nil {
 		return nil, e
 	}
 	if p.MaxProposals < 0 || p.MaxProposals > scanMaxCap {
@@ -380,7 +367,7 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 // Get reads a scan.
 func (r *ScanRunner) Get(raw json.RawMessage) (any, *Error) {
 	var p GapScanReadParams
-	if e := scanStrict(raw, &p); e != nil {
+	if e := decodeStrictParams(raw, OpScanGet, &p); e != nil {
 		return nil, e
 	}
 	r.mu.Lock()
@@ -395,7 +382,7 @@ func (r *ScanRunner) Get(raw json.RawMessage) (any, *Error) {
 // Cancel stops a running scan; cancelling a finished one is a no-op read.
 func (r *ScanRunner) Cancel(raw json.RawMessage) (any, *Error) {
 	var p GapScanReadParams
-	if e := scanStrict(raw, &p); e != nil {
+	if e := decodeStrictParams(raw, OpScanCancel, &p); e != nil {
 		return nil, e
 	}
 	r.mu.Lock()

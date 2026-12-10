@@ -457,8 +457,8 @@ type devmapStatusParams struct {
 
 func (m DevmapModule) status(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p devmapStatusParams
-	if e := scanStrict(raw, &p); e != nil {
-		return nil, badRequest("devmap.status params: %v", e.Message)
+	if e := decodeStrictParams(raw, OpDevmapStatus, &p); e != nil {
+		return nil, e
 	}
 	client, _, e := m.client(ctx, "devmap status", p.Root)
 	if e != nil {
@@ -496,8 +496,8 @@ type devmapQueryParams struct {
 
 func (m DevmapModule) query(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p devmapQueryParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("devmap.query params: %v", err)
+	if e := decodeStrictParams(raw, OpDevmapQuery, &p); e != nil {
+		return nil, e
 	}
 	client, root, e := m.client(ctx, "devmap query", p.Root)
 	if e != nil {

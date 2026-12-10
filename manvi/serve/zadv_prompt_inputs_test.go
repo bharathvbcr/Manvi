@@ -40,8 +40,8 @@ func TestAdvInternalIsWireControlledAndLiftsThePromptInputRung(t *testing.T) {
 	}
 }
 
-// policy.check.command has no internal field and passes false for every
-// redirection target, so a command can never ride the exemption, even with an
+// policy.check.command has no internal field and rejects unknown request keys
+// with E_BAD_REQUEST, so a command can never ride the exemption even with an
 // `internal` key smuggled into its params.
 func TestAdvCommandPlaneNeverHonoursInternal(t *testing.T) {
 	root := t.TempDir()
@@ -50,9 +50,9 @@ func TestAdvCommandPlaneNeverHonoursInternal(t *testing.T) {
 		opts.HardRules = hard
 		for _, cmd := range []string{"echo x > AGENTS.md", "echo x | tee pkg/CLAUDE.md", "cp a .mcp.json", "rm AGENTS.md"} {
 			raw := `{"id":"1","op":"policy.check.command","params":{"command":` + jsonString(cmd) + `,"root":` + jsonString(root) + `,"internal":true}}` + "\n"
-			d := decodeDecision(t, runLines(t, opts, raw)[0])
-			if !d.Blocked() || d.Rule != policy.RuleRestrictedPath {
-				t.Errorf("hard=%v %q = %s/%s, want blocked by %s", hard, cmd, d.Action, d.Rule, policy.RuleRestrictedPath)
+			resp := runLines(t, opts, raw)[0]
+			if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+				t.Errorf("hard=%v %q: smuggled internal key = %+v, want %s", hard, cmd, resp, ErrBadRequest)
 			}
 		}
 	}

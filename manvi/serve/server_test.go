@@ -364,7 +364,7 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 	}
 
 	// And the matching version is accepted, reporting what it serves.
-	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello})[0]
+	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}
@@ -579,7 +579,7 @@ func TestCancellationEndsServeWhileStdinStaysOpen(t *testing.T) {
 	go func() { done <- srv.Serve(ctx, pr) }()
 
 	// One full round trip proves the server was live on the blocking read.
-	req, err := json.Marshal(Request{ID: "live", Op: OpHello})
+	req, err := json.Marshal(Request{ID: "live", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if err != nil {
 		t.Fatal(err)
 	}

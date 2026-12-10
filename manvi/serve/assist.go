@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -90,11 +89,8 @@ type AssistResult struct {
 // the prompt the host sent.
 func decodeAssistParams(raw []byte) (AssistParams, *Error) {
 	var params AssistParams
-	if len(raw) == 0 {
-		return params, badRequest("assist params are required")
-	}
-	if err := json.Unmarshal(raw, &params, json.RejectUnknownMembers(true)); err != nil {
-		return params, badRequest("assist params: %v", err)
+	if e := decodeStrictParams(raw, OpWorkAssistComplete, &params); e != nil {
+		return params, e
 	}
 	switch {
 	case len(params.System) > maxAssistSystemBytes:

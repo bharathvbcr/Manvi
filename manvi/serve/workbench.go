@@ -201,9 +201,14 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			configuration := *m.Configuration
 			configuration.Providers = append([]string(nil), m.Configuration.Providers...)
 			for _, op := range []string{"wake", "worker"} {
-				if err := r.Register("work.enhancements."+op, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-					if err := automaticInput(raw); err != nil {
-						return nil, &Error{Code: "invalid_input", Message: err.Error()}
+				opName := "work.enhancements." + op
+				if err := r.Register(opName, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+					if len(raw) > 1024 {
+						return nil, badRequest("%s params exceed their byte limit", opName)
+					}
+					var p struct{}
+					if e := decodeOptionalStrictParams(raw, opName, &p); e != nil {
+						return nil, e
 					}
 					if op == "worker" {
 						return m.Runner.AutomaticStatus(), nil
@@ -221,11 +226,12 @@ func (m WorkbenchModule) Configure(r *Router) error {
 				// The grounding lookups run in the repository the request names,
 				// never this process's working directory. A task record carries
 				// repository ids, not paths, so the host supplies the root.
-				var p struct {
-					RepoRoot string `json:"repo_root"`
+				if len(raw) > 4096 {
+					return nil, badRequest("%s params exceed their byte limit", OpWorkRefine)
 				}
-				if err := json.Unmarshal(raw, &p); err != nil {
-					return nil, badRequest("refinement params: %v", err)
+				var p refineRequest
+				if e := decodeStrictParams(raw, OpWorkRefine, &p); e != nil {
+					return nil, e
 				}
 				root, e := canonicalRepoRoot(ctx, "repo_root", p.RepoRoot)
 				if e != nil {
@@ -257,11 +263,12 @@ func (m WorkbenchModule) Configure(r *Router) error {
 				return err
 			}
 			if err := r.Register("work.enhancements.configuration", func(_ context.Context, raw json.RawMessage) (any, *Error) {
-				if len(raw) == 0 {
-					raw = json.RawMessage(`{}`)
+				if len(raw) > 1024 {
+					return nil, badRequest("work.enhancements.configuration params exceed their byte limit")
 				}
-				if _, err := enhancementObject(raw, 1024); err != nil {
-					return nil, &Error{Code: "invalid_input", Message: err.Error()}
+				var p struct{}
+				if e := decodeOptionalStrictParams(raw, "work.enhancements.configuration", &p); e != nil {
+					return nil, e
 				}
 				return configuration, nil
 			}); err != nil {

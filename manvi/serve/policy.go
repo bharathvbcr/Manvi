@@ -255,8 +255,8 @@ var errCommandRootMissing = errors.New(
 // checkFile evaluates one write.
 func (s *Server) checkFile(raw json.RawMessage) (any, *Error) {
 	var p FileCheckParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.check.file params: %v", err)
+	if e := decodeStrictParams(raw, OpPolicyCheckFile, &p); e != nil {
+		return nil, e
 	}
 	if p.Root == "" {
 		return nil, badRequest("policy.check.file requires a root; without one the outside-root rung cannot run")
@@ -421,8 +421,8 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 // checkCommand evaluates one command.
 func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	var p CommandCheckParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.check.command params: %v", err)
+	if e := decodeStrictParams(raw, OpPolicyCheckCommand, &p); e != nil {
+		return nil, e
 	}
 
 	// Root is optional on the wire; empty keeps the fail-closed behaviour in

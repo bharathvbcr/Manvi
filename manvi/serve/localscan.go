@@ -114,10 +114,8 @@ const maxScanTimeoutMS = 30_000
 
 func (s *Server) localScan(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p ScanParams
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, badRequest("local.scan params: %v", err)
-		}
+	if e := decodeOptionalStrictParams(raw, OpLocalScan, &p); e != nil {
+		return nil, e
 	}
 	if p.TimeoutMS < 0 {
 		return nil, badRequest(

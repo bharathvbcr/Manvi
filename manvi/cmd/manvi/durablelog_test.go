@@ -271,7 +271,7 @@ func TestServeStdoutIsIdenticalWithAndWithoutTheLog(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), bin, "serve") // #nosec G204 -- the package's own test binary, literal arguments
 		cmd.Dir = e2eRepo(t)
 		cmd.Env = append(os.Environ(), append([]string{"MANVI_HARNESS_INIT_ENABLED=false", "MANVI_USER_CONFIG=" + filepath.Join(t.TempDir(), "config.yaml")}, env...)...)
-		cmd.Stdin = strings.NewReader(`{"id":"1","op":"hello","params":{}}` + "\n")
+		cmd.Stdin = strings.NewReader(`{"id":"1","op":"hello","params":{"protocol":1}}` + "\n")
 		var stdout bytes.Buffer
 		cmd.Stdout = &stdout
 		if err := cmd.Run(); err != nil {

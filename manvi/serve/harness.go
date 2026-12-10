@@ -233,7 +233,11 @@ func (h *HarnessResolver) resolveSpec(ctx context.Context, provider, root string
 // resolve answers one harness.resolve.
 func (h *HarnessResolver) resolve(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p HarnessResolveParams
-	if e := strictParams(raw, OpHarnessResolve, &p); e != nil {
+	if e := decodeStrictParams(raw, OpHarnessResolve, &p); e != nil {
+		if strings.Contains(e.Message, "duplicate object member name") &&
+			strings.Contains(e.Message, `within "/spec/inline"`) {
+			return nil, &Error{Code: ErrHarnessRefused, Message: e.Message}
+		}
 		return nil, e
 	}
 	if strings.TrimSpace(p.SessionID) == "" {
@@ -312,22 +316,6 @@ func (h *HarnessResolver) listSkills(ctx context.Context, root, provider string,
 		}
 		used += cost
 		out.Skills = append(out.Skills, HarnessSkill{Name: s.Name, Description: s.Description})
-	}
-	return nil
-}
-
-// strictParams decodes an op's params refusing an unknown field. Strictness is
-// the safe reading here and not the protocol's default one: a field this build
-// does not know could be a widening (a tier, a posture) a host believes was
-// applied, and dropping it silently would make the host's belief false.
-func strictParams(raw json.RawMessage, op string, into any) *Error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(into); err != nil {
-		return badRequest("%s params: %v", op, err)
-	}
-	if dec.More() {
-		return badRequest("%s params: trailing data", op)
 	}
 	return nil
 }

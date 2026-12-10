@@ -190,12 +190,12 @@ func (t refineTask) open() bool { return !t.Archived && t.CompletedAt == nil }
 // repeated request with the same request_id replays the finished result,
 // stored proposal id included, instead of calling the model again.
 func (r *EnhancementRunner) Refine(ctx context.Context, raw json.RawMessage, selection EnhancementConfiguration, devmap DevmapClient) (*RefineResult, error) {
-	if _, err := enhancementObject(raw, 4096, "id", "request_id", "expected_revision", "repo_root"); err != nil {
-		return nil, err
+	if len(raw) > 4096 {
+		return nil, badRequest("%s params exceed their byte limit", OpWorkRefine)
 	}
 	var request refineRequest
-	if err := json.Unmarshal(raw, &request); err != nil {
-		return nil, err
+	if e := decodeStrictParams(raw, OpWorkRefine, &request); e != nil {
+		return nil, e
 	}
 	if request.ID == "" || request.RequestID == "" || request.ExpectedRevision < 1 {
 		return nil, errors.New("refinement requires id, request_id and expected_revision")
