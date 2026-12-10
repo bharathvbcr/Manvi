@@ -357,7 +357,7 @@ func TestAScriptReadDoesNotSatisfyTheOverwriteGuard(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := scriptedTurns([][2]string{c.read, {"devcouncil_write_file", write}})
-			h := tuiTurnHost(t, p, nil)
+			h := tuiTurnHost(t, p, map[string]string{scriptKey: "on"})
 			if err := os.WriteFile("x.go", []byte("package x\n\nfunc Keep() {}\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}

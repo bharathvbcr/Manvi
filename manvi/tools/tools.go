@@ -1125,6 +1125,7 @@ func ScriptTool(callable ...string) Tool {
 		},
 		Group:    GroupCore,
 		ReadOnly: true,
+		Extended: true,
 		Handler: func(context.Context, Call) Result {
 			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran; call the tools one at a time", ScriptToolName)
 		},
