@@ -132,3 +132,34 @@ func BenchmarkStoreSave(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkStoreSaveMultiSession compares steady-state save cost in a directory
+// with 1 session versus 50 sessions to confirm O(1) directory overhead.
+func BenchmarkStoreSaveMultiSession(b *testing.B) {
+	for _, totalSessions := range []int{1, DefaultMaxSessions} {
+		b.Run("sessions="+strconv.Itoa(totalSessions), func(b *testing.B) {
+			store := NewStore(b.TempDir())
+			for i := 0; i < totalSessions-1; i++ {
+				id := fmt.Sprintf("%016x", i+1)
+				other := NewLog()
+				benchHistory(b, other, 10, 128, 0)
+				if _, err := store.Save(id, other); err != nil {
+					b.Fatal(err)
+				}
+			}
+			log := NewLog()
+			benchHistory(b, log, 50, 128, 0)
+			if _, err := store.Save("bec4c4", log); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				benchAppend(b, log, UserMessage, MessageData{Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "one more turn"}}}})
+				if _, err := store.Save("bec4c4", log); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
