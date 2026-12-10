@@ -82,6 +82,17 @@ under **Unreleased** in the same commit as the code.
   - `awaitContinuation` now captures `idleDeadline` once alongside the `idle` timer so refused follow-ups no longer advance `idle_deadline` past actual timer expiry.
   - Consumed `r.follows` entries are now deleted via `consumeFollow` after follow-up activation succeeds and on non-retryable failure or abandon paths, eliminating the per-run follow-up map leak and perpetual `"launching"` status while preserving `releaseFollow` retry on `NoProcessStarted`.
 
+- `llm/transport`, `llm/anthropic`, `llm/openaicompat`, `llm/gemini`: centralized
+  stream context cancellation in `transport.PreflightStream` /
+  `PreflightStreamContext`, `Client.PostStream`, and `transport.SSE`, and added
+  `ctx.Err()` checks to `anthropic` and `openaicompat` `Next()` and
+  `Response()`. Cancelled preflight calls now close the response body, report
+  `AttemptUnknown` to `AttemptGate` (retaining reservations in
+  `budget.Provider`), and never construct a live stream; `PreflightStream` now
+  synchronizes its timeout callback with `settled`/`expired` flags under `mu` so
+  a late timer can never close an accepted stream body.
+
+
 **The 2026-11-23 land** (one entry per landed lane)
 
 - **b25-scriptmem:** `devcouncil_script` is bounded in memory. It ends once

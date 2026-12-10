@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -537,7 +538,7 @@ func TestPreflightLateTimerDoesNotCloseAcceptedBody(t *testing.T) {
 			body := &closeTrackingBody{r: strings.NewReader(payload)}
 			resp := &http.Response{Body: body}
 
-			accepted, failure := preflightStreamWithClock(resp, "p", time.Minute, clock, testPreambleJudge)
+			accepted, failure := preflightStreamWithClock(context.Background(), resp, "p", time.Minute, clock, testPreambleJudge)
 			if failure != nil {
 				t.Fatalf("unexpected failure: %v", failure)
 			}
@@ -568,7 +569,7 @@ func TestPreflightWinningTimerReturnsStalledInsteadOfDeadBody(t *testing.T) {
 	body := &closeTrackingBody{r: strings.NewReader("event: text\ndata: hello\n\n")}
 	resp := &http.Response{Body: body}
 
-	accepted, failure := preflightStreamWithClock(resp, "p", time.Minute, clock, func(frame string) (bool, *Error) {
+	accepted, failure := preflightStreamWithClock(context.Background(), resp, "p", time.Minute, clock, func(frame string) (bool, *Error) {
 		// Timer wins right before preflight accepts the content frame.
 		clock.fire()
 		return false, nil
@@ -583,5 +584,281 @@ func TestPreflightWinningTimerReturnsStalledInsteadOfDeadBody(t *testing.T) {
 	}
 	if !body.closed.Load() {
 		t.Fatal("winning timer callback did not close resp.Body")
+	}
+}
+
+type trackingBody struct {
+	mu     sync.Mutex
+	r      io.Reader
+	closed bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	closed := b.closed
+	b.mu.Unlock()
+	if closed {
+		return 0, io.ErrClosedPipe
+	}
+	return b.r.Read(p)
+}
+
+func (b *trackingBody) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *trackingBody) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+// TestPreflightStreamLateTimerDoesNotCloseAcceptedBody verifies that a timer
+// callback committed just before PreflightStream accepts a stream exits as a
+// no-op and never closes accepted.Body.
+func TestPreflightStreamLateTimerDoesNotCloseAcceptedBody(t *testing.T) {
+	for _, stopWins := range []bool{false, true} {
+		name := "callback already started"
+		if stopWins {
+			name = "callback still queued"
+		}
+		t.Run(name, func(t *testing.T) {
+			clock := &heldClock{stopWins: stopWins}
+			tb := &trackingBody{r: strings.NewReader("event: text\ndata: hello\n\n")}
+			resp := &http.Response{Body: tb}
+			accepted, failure := preflightStreamWithClock(context.Background(), resp, "p", time.Minute, clock,
+				func(string) (bool, *Error) { return false, nil })
+			if failure != nil {
+				t.Fatalf("unexpected failure: %v", failure)
+			}
+			// Fire the late timer callback after acceptance.
+			clock.fire()
+			if tb.isClosed() {
+				t.Fatal("late preflight timer closed accepted response body")
+			}
+			got, err := io.ReadAll(io.LimitReader(accepted.Body, 1<<20))
+			if err != nil || string(got) != "event: text\ndata: hello\n\n" {
+				t.Fatalf("body=%q err=%v", got, err)
+			}
+			if err := accepted.Body.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if !tb.isClosed() {
+				t.Fatal("closing accepted.Body did not close underlying body")
+			}
+		})
+	}
+}
+
+// TestPreflightStreamTimerRaceNeverClosesAcceptedBody runs the preflight timer
+// callback concurrently with stream acceptance under -race and asserts that
+// every iteration returns either a clean unclosed accepted body or ErrStalled.
+func TestPreflightStreamTimerRaceNeverClosesAcceptedBody(t *testing.T) {
+	const iterations = 200
+	for i := 0; i < iterations; i++ {
+		clock := &heldClock{stopWins: false}
+		tb := &trackingBody{r: strings.NewReader("event: text\ndata: ok\n\n")}
+		resp := &http.Response{Body: tb}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			clock.fire()
+		}()
+
+		accepted, failure := preflightStreamWithClock(context.Background(), resp, "p", time.Millisecond, clock,
+			func(string) (bool, *Error) {
+				close(start)
+				return false, nil
+			})
+		wg.Wait()
+
+		if failure == nil {
+			if tb.isClosed() {
+				t.Fatalf("iteration %d: timer closed an accepted body", i)
+			}
+			got, err := io.ReadAll(io.LimitReader(accepted.Body, 1<<20))
+			if err != nil || string(got) != "event: text\ndata: ok\n\n" {
+				t.Fatalf("iteration %d: body=%q err=%v", i, got, err)
+			}
+			_ = accepted.Body.Close()
+		} else {
+			var stalled *ErrStalled
+			if !errors.As(failure, &stalled) {
+				t.Fatalf("iteration %d: failure = %v, want ErrStalled", i, failure)
+			}
+			if accepted.Body != nil {
+				t.Fatalf("iteration %d: returned non-nil body alongside ErrStalled", i)
+			}
+		}
+	}
+}
+
+type blockingCtxBody struct {
+	ctx     context.Context
+	entered chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	closed  bool
+}
+
+func (b *blockingCtxBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *blockingCtxBody) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *blockingCtxBody) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+// TestPostStreamCancelledDuringPreflightReportsAttemptUnknown verifies that
+// cancelling ctx while PreflightStream blocks on reader.Read causes PostStream
+// to return context.Canceled, close resp.Body, and report AttemptUnknown.
+func TestPostStreamCancelledDuringPreflightReportsAttemptUnknown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	entered := make(chan struct{})
+	var body *blockingCtxBody
+	client := &Client{
+		Provider: "p",
+		BaseURL:  "http://example.invalid",
+		HTTP: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				body = &blockingCtxBody{ctx: r.Context(), entered: entered}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       body,
+					Request:    r,
+				}, nil
+			}),
+		},
+		Retry: RetryPolicy{MaxAttempts: 3},
+	}
+
+	var outcomes []AttemptResult
+	ctx = WithAttemptGate(ctx, func(context.Context, AttemptInfo) (func(AttemptResult) error, error) {
+		return func(r AttemptResult) error {
+			outcomes = append(outcomes, r)
+			return nil
+		}, nil
+	})
+
+	go func() {
+		<-entered
+		cancel()
+	}()
+
+	gotBody, err := client.PostStream(ctx, "/stream", map[string]string{"k": "v"}, func(resp *http.Response) (StreamAccepted, *Error) {
+		return PreflightStream(resp, "p", time.Minute, func(string) (bool, *Error) { return true, nil })
+	})
+	if gotBody != nil {
+		_ = gotBody.Close()
+		t.Fatal("PostStream returned a live body after cancellation during preflight")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	var te *Error
+	if !errors.As(err, &te) || te.Retryable() || te.Status != 0 {
+		t.Fatalf("transport error = %+v, want non-retryable Status 0 cancelled error", te)
+	}
+	if body == nil || !body.isClosed() {
+		t.Fatal("resp.Body was not closed after cancellation during preflight")
+	}
+	if len(outcomes) != 1 || outcomes[0].State != AttemptUnknown {
+		t.Fatalf("outcomes = %+v, want single AttemptUnknown", outcomes)
+	}
+}
+
+// TestPostStreamRechecksContextAfterAccept verifies that if ctx is cancelled
+// by the time accept(resp) returns rejected == nil, PostStream closes
+// accepted.Body, records AttemptUnknown, and returns context.Canceled.
+func TestPostStreamRechecksContextAfterAccept(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tb := &trackingBody{r: strings.NewReader("data: hi\n\n")}
+	client := &Client{
+		Provider: "p",
+		BaseURL:  "http://example.invalid",
+		HTTP: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       tb,
+					Request:    r,
+				}, nil
+			}),
+		},
+		Retry: RetryPolicy{MaxAttempts: 2},
+	}
+
+	var outcomes []AttemptResult
+	ctx = WithAttemptGate(ctx, func(context.Context, AttemptInfo) (func(AttemptResult) error, error) {
+		return func(r AttemptResult) error {
+			outcomes = append(outcomes, r)
+			return nil
+		}, nil
+	})
+
+	gotBody, err := client.PostStream(ctx, "/stream", nil, func(resp *http.Response) (StreamAccepted, *Error) {
+		cancel()
+		return StreamAccepted{Body: resp.Body}, nil
+	})
+	if gotBody != nil {
+		_ = gotBody.Close()
+		t.Fatal("PostStream returned a live body when ctx was cancelled after accept")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if !tb.isClosed() {
+		t.Fatal("accepted.Body was not closed")
+	}
+	if len(outcomes) != 1 || outcomes[0].State != AttemptUnknown {
+		t.Fatalf("outcomes = %+v, want single AttemptUnknown", outcomes)
+	}
+}
+
+// TestSSENextHonorsCancellationBeforeDrainingBuffer verifies that SSE.Next
+// checks ctx.Err() before draining buffered lines and releases its pooled buffer.
+func TestSSENextHonorsCancellationBeforeDrainingBuffer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	payload := "data: first\n\ndata: second\n\ndata: [DONE]\n\n"
+	s := NewSSE(io.NopCloser(strings.NewReader(payload)), "[DONE]").WithContext(ctx)
+	defer func() { _ = s.Close() }()
+
+	ev, err := s.Next()
+	if err != nil || string(ev.Data) != "first" {
+		t.Fatalf("first event = %q, err = %v", ev.Data, err)
+	}
+	cancel()
+
+	if _, err := s.Next(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("second Next() err = %v, want context.Canceled", err)
+	}
+	if s.reader != nil {
+		t.Fatal("SSE reader buffer was not released after cancellation")
 	}
 }

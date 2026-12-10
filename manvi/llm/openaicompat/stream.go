@@ -1,6 +1,7 @@
 package openaicompat
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 )
 
 type stream struct {
+	ctx   context.Context
 	sse   *transport.SSE
 	model string
 	name  string
@@ -123,9 +125,13 @@ type callAccumulator struct {
 // producing a stream that would wait on a wedged server forever. A caller that
 // used it directly — every test that did — was exercising a stream production
 // never builds.
-func newStream(body io.ReadCloser, model string, tools []llm.ToolSchema, opts Options, maxTokensApplied int) *stream {
+func newStream(ctx context.Context, body io.ReadCloser, model string, tools []llm.ToolSchema, opts Options, maxTokensApplied int) *stream {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	st := &stream{
-		sse:          transport.NewSSEWithStall(body, DoneSentinel, opts.StallTimeout, opts.stallClock),
+		ctx:          ctx,
+		sse:          transport.NewSSEWithStall(body, DoneSentinel, opts.StallTimeout, opts.stallClock).WithContext(ctx),
 		model:        model,
 		name:         opts.Name,
 		tools:        tools,
@@ -231,6 +237,12 @@ func (e *wireError) UnmarshalJSON(data []byte) error {
 
 func (s *stream) Next() (llm.Chunk, error) {
 	for {
+		if s.ctx != nil {
+			if err := s.ctx.Err(); err != nil {
+				s.failure = err
+				return llm.Chunk{}, err
+			}
+		}
 		if len(s.pending) > 0 {
 			chunk := s.pending[0]
 			if len(s.pending) == 1 {
@@ -612,6 +624,11 @@ func (s *stream) hasExplicitIndex(acc *callAccumulator) bool {
 }
 
 func (s *stream) Response() (llm.Response, error) {
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			return llm.Response{}, err
+		}
+	}
 	if s.failure != nil {
 		return llm.Response{}, s.failure
 	}

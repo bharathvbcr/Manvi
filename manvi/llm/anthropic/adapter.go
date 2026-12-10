@@ -548,7 +548,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(body2, req.Model, a.AppliedMaxTokens(req)), nil
+	return newStream(ctx, body2, req.Model, a.AppliedMaxTokens(req)), nil
 }
 
 // SetResponseHeaderTimeout sets how long a request may wait for response
@@ -782,6 +782,7 @@ const maxDecodedResponseBytes = transport.MaxDecodedResponseBytes
 
 // stream decodes the SSE event sequence into neutral chunks.
 type stream struct {
+	ctx   context.Context
 	sse   *transport.SSE
 	model string
 	// maxTokensApplied is the output bound this request carried, carried back
@@ -832,11 +833,15 @@ type accumulator struct {
 	sealed bool
 }
 
-func newStream(body io.ReadCloser, model string, maxTokensApplied int) *stream {
+func newStream(ctx context.Context, body io.ReadCloser, model string, maxTokensApplied int) *stream {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &stream{
+		ctx: ctx,
 		// No [DONE] sentinel: this API ends the stream with message_stop and
 		// then closes.
-		sse:    transport.NewSSEWithStall(body, "", transport.DefaultHostedStallTimeout, nil),
+		sse:    transport.NewSSEWithStall(body, "", transport.DefaultHostedStallTimeout, nil).WithContext(ctx),
 		model:  model,
 		blocks: map[int]*accumulator{},
 
@@ -890,6 +895,12 @@ type wireUsage struct {
 
 func (s *stream) Next() (llm.Chunk, error) {
 	for {
+		if s.ctx != nil {
+			if err := s.ctx.Err(); err != nil {
+				s.failure = err
+				return llm.Chunk{}, err
+			}
+		}
 		if s.failure != nil {
 			return llm.Chunk{}, s.failure
 		}
@@ -1105,6 +1116,11 @@ func (s *stream) apply(ev wireEvent) (llm.Chunk, bool, error) {
 
 // Response assembles the settled message.
 func (s *stream) Response() (llm.Response, error) {
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			return llm.Response{}, err
+		}
+	}
 	if s.failure != nil {
 		return llm.Response{}, s.failure
 	}

@@ -109,46 +109,87 @@ type FrameJudge func(frame string) (preamble bool, failure *Error)
 // then went mute would hold the call until the caller's context ended. When it
 // trips the body is closed and the failure is an ErrStalled, retryable.
 func PreflightStream(resp *http.Response, provider string, wait time.Duration, judge FrameJudge) (StreamAccepted, *Error) {
-	return preflightStreamWithClock(resp, provider, wait, realTime{}, judge)
+	return PreflightStreamContext(responseContext(resp), resp, provider, wait, judge)
 }
 
-func preflightStreamWithClock(resp *http.Response, provider string, wait time.Duration, clock StallClock, judge FrameJudge) (StreamAccepted, *Error) {
+// PreflightStreamContext is PreflightStream with an explicit cancellation
+// context. When ctx is nil, it falls back to resp.Request.Context() (or
+// context.Background()). When ctx is done before the stream is accepted, it
+// returns a non-retryable cancelled *Error with Status 0 so AttemptGate
+// records AttemptUnknown rather than AttemptAccepted.
+func PreflightStreamContext(ctx context.Context, resp *http.Response, provider string, wait time.Duration, judge FrameJudge) (StreamAccepted, *Error) {
+	return preflightStreamWithClock(ctx, resp, provider, wait, nil, judge)
+}
+
+func responseContext(resp *http.Response) context.Context {
+	if resp != nil && resp.Request != nil {
+		return resp.Request.Context()
+	}
+	return context.Background()
+}
+
+func preflightStreamWithClock(ctx context.Context, resp *http.Response, provider string, wait time.Duration, clock StallClock, judge FrameJudge) (StreamAccepted, *Error) {
+	if ctx == nil {
+		ctx = responseContext(resp)
+	}
+	if err := ctx.Err(); err != nil {
+		return StreamAccepted{}, &Error{Provider: provider, Err: err, cancelled: true}
+	}
+
 	var (
 		mu      sync.Mutex
-		settled bool
-		tripped bool
-		timer   StallTimer
+		settled bool // PreflightStream has decided the outcome: the callback may no longer close resp.Body
+		expired bool // the callback ran first and closed resp.Body
 	)
 	if wait > 0 {
 		if clock == nil {
 			clock = realTime{}
 		}
-		timer = clock.AfterFunc(wait, func() {
+		timer := clock.AfterFunc(wait, func() {
 			mu.Lock()
 			defer mu.Unlock()
 			if settled {
 				return
 			}
-			tripped = true
+			expired = true
 			_ = resp.Body.Close()
 		})
-	}
-	settle := func() *Error {
-		mu.Lock()
-		settled = true
-		didTrip := tripped
-		mu.Unlock()
-		if timer != nil {
+		defer func() {
+			mu.Lock()
+			settled = true
+			mu.Unlock()
 			timer.Stop()
-		}
-		if !didTrip {
+		}()
+	}
+	stalled := func() *Error {
+		mu.Lock()
+		defer mu.Unlock()
+		if !expired {
 			return nil
 		}
 		return &Error{Provider: provider, Err: &ErrStalled{Idle: wait, BeforeFirstToken: true}}
 	}
-	defer settle()
+	claim := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if expired {
+			return false
+		}
+		settled = true
+		return true
+	}
 
 	var seen bytes.Buffer
+	acceptStream := func() (StreamAccepted, *Error) {
+		if err := ctx.Err(); err != nil {
+			return StreamAccepted{}, &Error{Provider: provider, Err: err, cancelled: true}
+		}
+		if !claim() {
+			return StreamAccepted{}, &Error{Provider: provider, Err: &ErrStalled{Idle: wait, BeforeFirstToken: true}}
+		}
+		return replay(&seen, resp.Body), nil
+	}
+
 	reader := &io.LimitedReader{R: resp.Body, N: preflightLimit}
 	buf := make([]byte, 4096)
 
@@ -199,15 +240,15 @@ func preflightStreamWithClock(resp *http.Response, provider string, wait time.Du
 				return StreamAccepted{}, failure
 			}
 			if !preamble {
-				if stall := settle(); stall != nil {
-					return StreamAccepted{}, stall
-				}
-				return replay(&seen, resp.Body), nil
+				return acceptStream()
 			}
 		}
 
 		if err != nil {
-			if stall := settle(); stall != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return StreamAccepted{}, &Error{Provider: provider, Err: ctxErr, cancelled: true}
+			}
+			if stall := stalled(); stall != nil {
 				return StreamAccepted{}, stall
 			}
 			if cause := preflightCancelCause(resp, err); cause != nil {
@@ -215,17 +256,15 @@ func preflightStreamWithClock(resp *http.Response, provider string, wait time.Du
 			}
 			if errors.Is(err, io.EOF) {
 				if reader.N == 0 {
-					return replay(&seen, resp.Body), nil
+					// The byte cap was reached, not the end of the stream.
+					return acceptStream()
 				}
 				return StreamAccepted{}, TruncatedStream(provider, "first content frame")
 			}
 			return StreamAccepted{}, &Error{Provider: provider, Err: err, inStream: true}
 		}
 	}
-	if stall := settle(); stall != nil {
-		return StreamAccepted{}, stall
-	}
-	return replay(&seen, resp.Body), nil
+	return acceptStream()
 }
 
 func preflightCancelCause(resp *http.Response, err error) error {

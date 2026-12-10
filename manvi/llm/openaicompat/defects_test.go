@@ -213,7 +213,7 @@ func TestAParameterValueMayContainItsOwnClosingTag(t *testing.T) {
 // optional in the shape this wire is copied from, and a harness must not
 // corrupt when it is absent. The id is the discriminator when present.
 func TestDeltasWithoutAnIndexAreKeptApartByTheirIDs(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	// Neither fragment carries an index; the continuation fragments carry
 	// neither an index nor an id, which is what a fragment-per-token server
 	// looks like.
@@ -255,7 +255,7 @@ func wireIndex(i int) *int { return &i }
 // The wire's index stays the primary key: a server that does send indices and
 // repeats the id on every fragment must not have its calls split apart.
 func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Arguments: `1}`}}})
 	if len(s.calls) != 1 {
@@ -271,7 +271,7 @@ func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
 // synthetic id as soon as it is created, so this cannot be decided by asking
 // whether it already has one.
 func TestALateArrivingIDAdoptsTheOpenCall(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "real", Function: wireCallFunc{Arguments: `1}`}}})
 	if len(s.calls) != 1 {
@@ -289,7 +289,7 @@ func TestALateArrivingIDAdoptsTheOpenCall(t *testing.T) {
 // isolated in separate accumulators even when later fragments repeat the id and
 // interleave, and settlement must refuse both.
 func TestDuplicateIDsAcrossIndicesStayIsolatedAndAreRefused(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{
 		{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
 		{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}},
@@ -325,7 +325,7 @@ func TestDuplicateIDsAcrossIndicesStayIsolatedAndAreRefused(t *testing.T) {
 // When two calls share a wire id and the first is malformed/incomplete while
 // the second has valid arguments, neither may dispatch.
 func TestDuplicateIDWithMalformedSiblingStillRefusesCompleteCall(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{
 		{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
 		{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Name: "beta", Arguments: `{"b":2}`}},
@@ -355,7 +355,7 @@ func TestDuplicateIDWithMalformedSiblingStillRefusesCompleteCall(t *testing.T) {
 // Two omitted-index calls reusing the same wire id must stay isolated and both
 // be refused at settlement rather than merging into slot 0.
 func TestOmittedIndexCallsWithDuplicateIDStayIsolatedAndAreRefused(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `1}`}}})
 	s.applyToolCalls([]wireToolCall{{ID: "dup", Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
@@ -390,7 +390,7 @@ func TestOmittedIndexCallsWithDuplicateIDStayIsolatedAndAreRefused(t *testing.T)
 // a new function name arrives, and each continuation fragment must stay with
 // the active omitted-index call.
 func TestOmittedIndexCallsWithEmptyIDsStayIsolated(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `1}`}}})
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
@@ -427,7 +427,7 @@ func TestOmittedIndexCallsWithEmptyIDsStayIsolated(t *testing.T) {
 // Omitted-index tracking is separate from explicit index 0: a fragment without
 // index or id must not append to the call open at explicit index 0.
 func TestOmittedIndexContinuationDoesNotJoinExplicitIndexZero(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
@@ -448,7 +448,7 @@ func TestOmittedIndexContinuationDoesNotJoinExplicitIndexZero(t *testing.T) {
 // its own open accumulator, marks the id duplicated, and causes both calls to
 // be refused at settlement.
 func TestLateArrivingDuplicateIDMarksDuplicateAndRefusesBoth(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Arguments: `2}`}}})
@@ -480,7 +480,7 @@ func TestLateArrivingDuplicateIDMarksDuplicateAndRefusesBoth(t *testing.T) {
 // A fragment carrying a non-empty name for an accumulator whose name is still
 // empty must populate that accumulator rather than splitting one call in two.
 func TestLateArrivingFunctionNamePopulatesEmptyAccumulator(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "c1"}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
 	s.done = true
@@ -650,7 +650,7 @@ func TestAnUnofferedTaggedBlockIsForwardedAlongsideAnOfferedOne(t *testing.T) {
 // logged, rendered and then persisted the same response. The settled response
 // is a value, and reading it must not change it.
 func TestResponseIsIdempotent(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{
 		{Index: wireIndex(0), ID: "broken", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
 	})

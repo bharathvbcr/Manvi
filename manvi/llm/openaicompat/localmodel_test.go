@@ -358,7 +358,7 @@ func TestDeclaredPrefillClassifiesFromTheFirstByte(t *testing.T) {
 // --- parallel tool calls ---------------------------------------------------
 
 func TestParallelToolCallStartsAreAllSurfaced(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	// One delta opening two calls, which vLLM and llama.cpp both emit.
 	s.applyToolCalls([]wireToolCall{
 		{Index: wireIndex(0), ID: "a", Function: wireCallFunc{Name: "devcouncil_read_file", Arguments: `{"path":`}},
@@ -380,7 +380,7 @@ func TestParallelToolCallStartsAreAllSurfaced(t *testing.T) {
 }
 
 func TestInterleavedArgumentFragmentsStayWithTheirOwnCall(t *testing.T) {
-	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{
 		{Index: wireIndex(0), ID: "a", Function: wireCallFunc{Name: "tool_a", Arguments: `{"x":`}},
 		{Index: wireIndex(1), ID: "b", Function: wireCallFunc{Name: "tool_b", Arguments: `{"y":`}},

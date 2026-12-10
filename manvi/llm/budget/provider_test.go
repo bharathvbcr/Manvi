@@ -145,6 +145,48 @@ func TestCancellationAfterAdmissionRetainsTheReservation(t *testing.T) {
 	}
 }
 
+func TestCancellationDuringPreflightRetainsReservationWithoutStream(t *testing.T) {
+	l := ledger(t, 1_000_000_000)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	inPreflight := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(inPreflight)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	go func() {
+		<-inPreflight
+		cancel()
+	}()
+
+	p := &budget.Provider{Inner: anthropic.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
+	stream, err := p.Stream(ctx, request())
+	if stream != nil {
+		_ = stream.Close()
+		t.Fatal("budget.Provider returned a live budgetStream for a call cancelled during preflight")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if s := snapshot(t, l); s.RetainedAttempts != 1 || s.RetainedNanoUSD <= 0 || s.Settled != 0 || len(s.InFlight) != 0 {
+		t.Fatalf("unexpected ledger state after preflight cancellation: %+v", s)
+	}
+}
+
 func TestStreamClosedBeforeItsResponseRetainsTheReservation(t *testing.T) {
 	l := ledger(t, 1_000_000_000)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
