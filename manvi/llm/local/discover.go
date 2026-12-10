@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,10 @@ const (
 	SourceDeclared Source = "declared"
 	// SourceOllama is Ollama's /api/show.
 	SourceOllama Source = "ollama:/api/show"
+	// SourceOllamaPS is Ollama's /api/ps runtime context_length for a loaded model.
+	SourceOllamaPS Source = "ollama:/api/ps"
+	// SourceOllamaParameters is Ollama's /api/show Modelfile parameters num_ctx.
+	SourceOllamaParameters Source = "ollama:/api/show (parameters)"
 	// SourceVLLM is the max_model_len field on /v1/models.
 	SourceVLLM Source = "vllm:/v1/models"
 	// SourceLlamaCPP is llama.cpp's /props.
@@ -89,6 +94,13 @@ type Dimensions struct {
 	// so the declaration stands for want of an answer, not because the server
 	// was shown to publish none. Only meaningful for a declared window.
 	ProbeFailed bool
+	// IsOllama records that the endpoint answered Ollama's native /api/show
+	// surface, so outgoing chat requests may enforce options.num_ctx.
+	IsOllama bool
+	// TrainingContextWindow is the GGUF training maximum reported by Ollama's
+	// /api/show model_info.<arch>.context_length. It is an upper bound on what
+	// the weights support, not the runtime KV-cache window Ollama allocates.
+	TrainingContextWindow int
 }
 
 // Embedding reports a model the server described as embedding-only. False when
@@ -113,6 +125,12 @@ func (d Dimensions) Describe() string {
 	if !d.Discovered() && d.ProbeFailed {
 		return fmt.Sprintf("%d tokens (declared; the server did not answer the window probes, so what it publishes is unknown)", d.ContextWindow)
 	}
+	if !d.Discovered() && d.IsOllama {
+		if d.TrainingContextWindow > 0 {
+			return fmt.Sprintf("%d tokens (declared for ollama; weights support up to %d tokens)", d.ContextWindow, d.TrainingContextWindow)
+		}
+		return fmt.Sprintf("%d tokens (declared for ollama)", d.ContextWindow)
+	}
 	if !d.Discovered() {
 		return fmt.Sprintf("%d tokens (declared; this server publishes no window)", d.ContextWindow)
 	}
@@ -122,7 +140,17 @@ func (d Dimensions) Describe() string {
 // ollamaShow is the useful part of Ollama's /api/show.
 type ollamaShow struct {
 	ModelInfo    map[string]json.RawMessage `json:"model_info"`
+	Parameters   string                     `json:"parameters"`
 	Capabilities []string                   `json:"capabilities"`
+}
+
+// ollamaPS is the useful part of Ollama's /api/ps.
+type ollamaPS struct {
+	Models []struct {
+		Name          string `json:"name"`
+		Model         string `json:"model"`
+		ContextLength int    `json:"context_length"`
+	} `json:"models"`
 }
 
 // llamaProps is the useful part of llama.cpp's /props.
@@ -193,13 +221,13 @@ func (a *Adapter) probeDimensions(ctx context.Context, model string) Dimensions 
 	// and says nothing about the native endpoints, so it does not end the run.
 	probes := []func() (Dimensions, bool){
 		func() (Dimensions, bool) { return a.probeVLLM(ctx, model) },
-		func() (Dimensions, bool) { return a.probeOllama(ctx, model) },
+		func() (Dimensions, bool) { return a.probeOllama(ctx, model, declared) },
 		func() (Dimensions, bool) { return a.probeLlamaCPP(ctx) },
 		func() (Dimensions, bool) { return a.probeMLX(ctx, model) },
 	}
 	for i, probe := range probes {
 		if d, ok := probe(); ok {
-			return believable(d, declared)
+			return clampToTrainingWindow(believable(d, declared))
 		}
 		if i > 0 && log.failed.Load() {
 			declared.ProbeFailed = true
@@ -295,7 +323,16 @@ func (a *Adapter) probeVLLM(ctx context.Context, model string) (Dimensions, bool
 	return Dimensions{ContextWindow: window, Source: SourceVLLM}, true
 }
 
-func (a *Adapter) probeOllama(ctx context.Context, model string) (Dimensions, bool) {
+// clampToTrainingWindow ensures the resolved runtime window never exceeds the
+// model's reported GGUF training maximum when one is known.
+func clampToTrainingWindow(d Dimensions) Dimensions {
+	if d.TrainingContextWindow > 0 && d.ContextWindow > d.TrainingContextWindow {
+		d.ContextWindow = d.TrainingContextWindow
+	}
+	return d
+}
+
+func (a *Adapter) probeOllama(ctx context.Context, model string, declared Dimensions) (Dimensions, bool) {
 	// /api/show sits beside the OpenAI-compatible surface, not under it: the
 	// base URL ends in /v1 and this endpoint does not.
 	base, ok := a.nativeRoot()
@@ -315,12 +352,21 @@ func (a *Adapter) probeOllama(ctx context.Context, model string) (Dimensions, bo
 		return Dimensions{}, false
 	}
 
-	window := contextLengthFrom(show.ModelInfo)
-	if window == 0 {
+	trainingWindow := contextLengthFrom(show.ModelInfo)
+	paramCtx := ollamaParametersNumCtx(show.Parameters)
+	if trainingWindow == 0 && paramCtx == 0 && len(show.Capabilities) == 0 {
 		return Dimensions{}, false
 	}
 
-	d := Dimensions{ContextWindow: window, Source: SourceOllama, CapabilitiesKnown: true}
+	psCtx := a.probeOllamaPS(ctx, base, model)
+
+	d := Dimensions{
+		IsOllama:          true,
+		CapabilitiesKnown: true,
+	}
+	if trainingWindow > 0 && trainingWindow <= maxPlausibleContextWindow {
+		d.TrainingContextWindow = trainingWindow
+	}
 	for _, c := range show.Capabilities {
 		switch c {
 		case "tools":
@@ -333,7 +379,77 @@ func (a *Adapter) probeOllama(ctx context.Context, model string) (Dimensions, bo
 			d.SupportsCompletion = true
 		}
 	}
+
+	switch {
+	case psCtx > 0:
+		d.ContextWindow = psCtx
+		d.Source = SourceOllamaPS
+	case paramCtx > 0:
+		d.ContextWindow = paramCtx
+		d.Source = SourceOllamaParameters
+	default:
+		d.ContextWindow = declared.ContextWindow
+		d.Source = SourceDeclared
+	}
 	return d, true
+}
+
+// probeOllamaPS asks Ollama's /api/ps for the runtime context_length of a
+// currently loaded model. A missing endpoint, a cold model, or an unreadable
+// response yields 0 so discovery falls back to /api/show parameters or the
+// operator's declaration.
+func (a *Adapter) probeOllamaPS(ctx context.Context, base, model string) int {
+	body, err := a.getBoundedAbsolute(ctx, base+"/api/ps")
+	if err != nil {
+		return 0
+	}
+	var ps ollamaPS
+	if json.Unmarshal(body, &ps) != nil {
+		return 0
+	}
+	want := normalizeOllamaModelName(model)
+	for _, m := range ps.Models {
+		if m.ContextLength <= 0 {
+			continue
+		}
+		if normalizeOllamaModelName(m.Model) == want || normalizeOllamaModelName(m.Name) == want {
+			return m.ContextLength
+		}
+	}
+	return 0
+}
+
+func normalizeOllamaModelName(model string) string {
+	s := strings.TrimSpace(model)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, ":") {
+		return s + ":latest"
+	}
+	return s
+}
+
+// ollamaParametersNumCtx extracts a positive num_ctx directive from Ollama's
+// /api/show parameters string (Modelfile format, e.g. "num_ctx 8192"). When
+// multiple num_ctx lines appear, the last valid one wins.
+func ollamaParametersNumCtx(parameters string) int {
+	best := 0
+	for _, line := range strings.Split(parameters, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.EqualFold(fields[0], "num_ctx") {
+			continue
+		}
+		raw := strings.Trim(fields[1], `"'`)
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			best = n
+		}
+	}
+	return best
 }
 
 // contextLengthFrom picks the text context window out of Ollama's model_info.

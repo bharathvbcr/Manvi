@@ -72,6 +72,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		// server declared not to support reasoning, so by the time a request is
 		// built this flag and the catalogue agree.
 		SendReasoningEffort:    cfg.SupportsReasoning,
+		SendOllamaNumCtx:       true,
 		StallTimeout:           cfg.StallTimeout,
 		AssumeReasoningPrefill: cfg.AssumeReasoningPrefill,
 		// A local server is the one place a tool call can be left in the text:
@@ -271,6 +272,8 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err := a.validate(req); err != nil {
 		return nil, err
 	}
+	dims := a.dimensionsFor(ctx, req.Model)
+	cap := a.capabilityFor(ctx, req.Model)
 	if req.MaxTokens <= 0 {
 		// openaicompat.Options.DefaultMaxTokens is fixed when the adapter is
 		// constructed, from the declared cap, and discovery happens later — so
@@ -278,9 +281,24 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		// server started with an 8192-token window for the whole life of the
 		// process. The bound has to be applied here, where the discovered
 		// window is known, rather than left to a value frozen before it was.
-		if cap := a.capabilityFor(ctx, req.Model); cap.MaxOutputTokens > 0 {
+		if cap.MaxOutputTokens > 0 {
 			req.MaxTokens = cap.MaxOutputTokens
 		}
+	}
+	if dims.IsOllama {
+		if req.NumCtx <= 0 {
+			req.NumCtx = cap.ContextWindow
+		}
+		if dims.TrainingContextWindow > 0 && req.NumCtx > dims.TrainingContextWindow {
+			req.NumCtx = dims.TrainingContextWindow
+		}
+		if req.NumCtx > maxPlausibleContextWindow {
+			req.NumCtx = maxPlausibleContextWindow
+		}
+	} else {
+		// Never emit Ollama-specific options.num_ctx to non-Ollama servers
+		// (vLLM, llama.cpp, MLX, or unprobed endpoints).
+		req.NumCtx = 0
 	}
 	applyLocalKeepAlive(&req)
 	return a.Adapter.Stream(ctx, req)

@@ -45,6 +45,7 @@ func fakeOllama(t *testing.T, caps map[string][]string) *httptest.Server {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"model_info":   map[string]any{"qwen3_5.context_length": 262144},
+				"parameters":   "num_ctx 262144",
 				"capabilities": list,
 			})
 		default:
