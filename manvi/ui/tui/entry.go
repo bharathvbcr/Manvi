@@ -130,7 +130,11 @@ type openLine struct {
 	// line must begin with it. An unchanged prefix of a builder's buffer is the
 	// same memory, which the comparison notices before reading a byte.
 	prefix string
-	rows   []render.Line
+	// scanned is the prefix of the open line already proved free of active or
+	// potentially completable inline markup. streamRows resumes scanning from
+	// len(scanned) so each frame inspects only newly appended bytes.
+	scanned string
+	rows    []render.Line
 }
 
 const (
@@ -1136,9 +1140,16 @@ func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, rea
 		sl.open = openLine{}
 	}
 	open := text[len(sl.src):]
-	if body >= openMinWidth && sl.md.settled(open) {
-		if out, ready, ok := e.openRows(sl, th, body, g, open); ok {
-			return out, ready
+	if body >= openMinWidth && sl.md.settledBlock(open) {
+		oc := &sl.open
+		if oc.base != len(sl.rows) || !strings.HasPrefix(open, oc.scanned) {
+			*oc = openLine{base: len(sl.rows)}
+		}
+		if safe, ok := scanLiteralMarkup(open, len(oc.scanned)); ok {
+			oc.scanned = open[:safe]
+			if out, ready, ok := e.openRows(sl, th, body, g, open, safe); ok {
+				return out, ready
+			}
 		}
 	}
 	sl.open = openLine{}
@@ -1152,13 +1163,13 @@ func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, rea
 
 // openRows is streamRows' last step for an open line that is a settled
 // paragraph: the rows kept so far, then the wrap of the text after them, with
-// every row but the last openKeep moved into the kept ones. ok is false when
-// the cache cannot vouch for the rows it would return, and the caller lays the
-// line out whole.
-func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open string) (out []render.Line, ready int, ok bool) {
+// every row but the last openKeep moved into the kept ones (never past safe,
+// the provably-literal prefix boundary). ok is false when the cache cannot
+// vouch for the rows it would return, and the caller lays the line out whole.
+func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open string, safe int) (out []render.Line, ready int, ok bool) {
 	oc := &sl.open
-	if oc.base != len(sl.rows) || !strings.HasPrefix(open, oc.prefix) {
-		*oc = openLine{base: len(sl.rows)}
+	if oc.base != len(sl.rows) || !strings.HasPrefix(open, oc.prefix) || len(oc.prefix) > safe {
+		*oc = openLine{base: len(sl.rows), scanned: open[:safe]}
 	}
 	tail := open[len(oc.prefix):]
 	// The cache models a break as the blanks ' ' and '\t' and nothing else.
@@ -1170,7 +1181,7 @@ func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open stri
 	if strings.IndexFunc(tail, otherSpace) >= 0 {
 		return nil, 0, false
 	}
-	rows := parseInlineSpans(tail, th, th.Base()).Wrap(body)
+	rows := render.Styled(tail, th.Base()).Wrap(body)
 	// A wrap that returns no rows has nothing to vouch for. A tail narrower
 	// than the pane is not trimmed, so its trailing blanks stay; after kept
 	// rows it can only be that if they end where they should not.
@@ -1187,24 +1198,32 @@ func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open stri
 		// wrap dropped at the break. A row that is not where the text says it
 		// is, or is empty, means the wrap did something this does not model.
 		pos := 0
+		keep := 0
 		for _, r := range rows[:n] {
 			t := r.Text()
 			if t == "" || !strings.HasPrefix(tail[pos:], t) {
 				return nil, 0, false
 			}
-			pos += len(t)
-			for pos < len(tail) && (tail[pos] == ' ' || tail[pos] == '\t') {
-				pos++
+			nextPos := pos + len(t)
+			for nextPos < len(tail) && (tail[nextPos] == ' ' || tail[nextPos] == '\t') {
+				nextPos++
 			}
+			if len(oc.prefix)+nextPos > safe {
+				break
+			}
+			pos = nextPos
+			keep++
 		}
-		if next := rows[n].Text(); next == "" || !strings.HasPrefix(tail[pos:], next) {
-			return nil, 0, false
+		if keep > 0 {
+			if next := rows[keep].Text(); next == "" || !strings.HasPrefix(tail[pos:], next) {
+				return nil, 0, false
+			}
+			for _, r := range rows[:keep] {
+				oc.rows = append(oc.rows, e.finishRow(th, g, body, oc.base+len(oc.rows), r))
+			}
+			oc.prefix = open[:len(oc.prefix)+pos]
+			rows = rows[keep:]
 		}
-		for _, r := range rows[:n] {
-			oc.rows = append(oc.rows, e.finishRow(th, g, body, oc.base+len(oc.rows), r))
-		}
-		oc.prefix = open[:len(oc.prefix)+pos]
-		rows = rows[n:]
 	}
 	out = make([]render.Line, 0, len(sl.rows)+len(oc.rows)+len(rows)+4)
 	out = append(out, sl.rows...)
@@ -1486,107 +1505,226 @@ var codeKeywords = map[string]bool{
 	"DELETE": true, "JOIN": true, "CREATE": true, "TABLE": true, "GROUP": true, "ORDER": true,
 }
 
-// hasInlineMarkup reports whether a line holds anything parseInlineSpans would
-// style: a code span, bold, italic, strikethrough, or markdown link. A line
-// without any is one span in the base style, and is the only kind whose rows an
+// scanLiteralMarkup scans s from byte offset from (assuming s[:from] is already
+// provably literal) and reports whether s can stay on the plain-text path:
+//   - ok == false: s[from:] contains active or immediately-openable inline
+//     markup (a backtick, "**", "~~", "*" not followed by a space rune, or a
+//     non-empty "[label](").
+//   - ok == true, safe == len(s): all of s[from:] is provably literal; no
+//     suffix appended to s can retroactively form an inline markdown span.
+//   - ok == true, safe < len(s): s[:safe] is provably literal and s[safe:]
+//     currently renders as plain text, but starts with a tentative token at the
+//     tail (unclosed '[', trailing "[label]", trailing '~', or trailing '*')
+//     that could complete when more bytes arrive.
+func scanLiteralMarkup(s string, from int) (safe int, ok bool) {
+	i := from
+	for i < len(s) {
+		switch s[i] {
+		case '`':
+			return 0, false
+		case '~':
+			if i+1 == len(s) {
+				return i, true
+			}
+			if s[i+1] == '~' {
+				return 0, false
+			}
+			i++
+		case '*':
+			if i+1 == len(s) {
+				return i, true
+			}
+			if s[i+1] == '*' {
+				return 0, false
+			}
+			r, _ := utf8.DecodeRuneInString(s[i+1:])
+			if unicode.IsSpace(r) {
+				i++
+				continue
+			}
+			return 0, false
+		case '[':
+			closeBr := i + 1
+			for closeBr < len(s) && s[closeBr] != ']' && s[closeBr] != '[' {
+				closeBr++
+			}
+			if closeBr == len(s) {
+				if _, innerOK := scanLiteralMarkup(s, i+1); !innerOK {
+					return 0, false
+				}
+				return i, true
+			}
+			if s[closeBr] == '[' {
+				// Nested '[' before ']': the outer '[' can never form a link.
+				i++
+				continue
+			}
+			if closeBr == i+1 {
+				// Empty "[]" can never satisfy closeBr > i+1.
+				i = closeBr + 1
+				continue
+			}
+			if closeBr+1 == len(s) {
+				// Trailing "[label]" could still become "[label](url)".
+				if _, innerOK := scanLiteralMarkup(s, i+1); !innerOK {
+					return 0, false
+				}
+				return i, true
+			}
+			if s[closeBr+1] == '(' {
+				return 0, false
+			}
+			// Closed "[label]" not followed by '(' is provably literal; step by
+			// one byte so the interior is scanned for other markup.
+			i++
+		default:
+			i++
+		}
+	}
+	return len(s), true
+}
+
+// hasInlineMarkup reports whether a line holds active or potentially
+// completable inline markdown: a code span, bold, italic, strikethrough, or
+// markdown link. A line without any is one span in the base style now and
+// regardless of what bytes arrive after it, and is the only kind whose rows an
 // open-line cache may keep (see settled).
 func hasInlineMarkup(line string) bool {
-	return strings.ContainsAny(line, "`*~[")
+	safe, ok := scanLiteralMarkup(line, 0)
+	return !ok || safe < len(line)
 }
 
 func parseInlineSpans(line string, th Theme, baseStyle render.Style) render.Line {
-	if !hasInlineMarkup(line) {
+	if !strings.ContainsAny(line, "`*~[") {
 		return render.Styled(line, baseStyle)
 	}
 
 	var res render.Line
-	runes := []rune(line)
-	i := 0
-	cur := strings.Builder{}
-
-	flush := func(s render.Style) {
-		if cur.Len() > 0 {
-			res = res.Append(cur.String(), s)
-			cur.Reset()
+	plainStart := 0
+	flushPlain := func(end int) {
+		if end > plainStart {
+			res = res.Append(line[plainStart:end], baseStyle)
 		}
 	}
 
-	for i < len(runes) {
-		switch {
-		case runes[i] == '`':
-			j := i + 1
-			for j < len(runes) && runes[j] != '`' {
-				j++
-			}
-			if j < len(runes) {
-				flush(baseStyle)
-				code := string(runes[i+1 : j])
-				// The informational colour, not the brand's red: red text in the
-				// middle of a sentence reads as the part that went wrong.
-				res = res.Append(code, th.Status(StatusInfo))
-				i = j + 1
-				continue
-			}
-		case i+1 < len(runes) && runes[i] == '*' && runes[i+1] == '*':
-			j := i + 2
-			for j+1 < len(runes) && !(runes[j] == '*' && runes[j+1] == '*') {
-				j++
-			}
-			if j+1 < len(runes) && j > i+2 {
-				flush(baseStyle)
-				boldText := string(runes[i+2 : j])
-				res = res.Append(boldText, baseStyle.With(render.Bold))
-				i = j + 2
-				continue
-			}
-		case i+1 < len(runes) && runes[i] == '~' && runes[i+1] == '~':
-			j := i + 2
-			for j+1 < len(runes) && (runes[j] != '~' || runes[j+1] != '~') {
-				j++
-			}
-			if j+1 < len(runes) && j > i+2 {
-				flush(baseStyle)
-				strikeText := string(runes[i+2 : j])
-				res = res.Append(strikeText, baseStyle.With(render.Strike))
-				i = j + 2
-				continue
-			}
-		case runes[i] == '*' && (i+1 >= len(runes) || runes[i+1] != '*'):
-			j := i + 1
-			for j < len(runes) && runes[j] != '*' {
-				j++
-			}
-			if j < len(runes) && j > i+1 && !unicode.IsSpace(runes[i+1]) && !unicode.IsSpace(runes[j-1]) {
-				flush(baseStyle)
-				italicText := string(runes[i+1 : j])
-				res = res.Append(italicText, baseStyle.With(render.Italic))
-				i = j + 1
-				continue
-			}
-		case runes[i] == '[':
-			// Markdown link: [label](url)
-			closeBr := i + 1
-			for closeBr < len(runes) && runes[closeBr] != ']' && runes[closeBr] != '[' {
-				closeBr++
-			}
-			if closeBr+2 < len(runes) && runes[closeBr] == ']' && runes[closeBr+1] == '(' {
-				closePar := closeBr + 2
-				for closePar < len(runes) && runes[closePar] != ')' && !unicode.IsSpace(runes[closePar]) {
-					closePar++
-				}
-				if closePar < len(runes) && runes[closePar] == ')' && closeBr > i+1 && closePar > closeBr+2 {
-					flush(baseStyle)
-					label := string(runes[i+1 : closeBr])
-					res = res.Append(label, th.Status(StatusInfo).With(render.Underline))
-					i = closePar + 1
+	var noBacktick, noBold, noStrike, noItalic bool
+	noParenBefore := -1
+
+	for i := 0; i < len(line); {
+		switch line[i] {
+		case '`':
+			if !noBacktick {
+				if rel := strings.IndexByte(line[i+1:], '`'); rel >= 0 {
+					j := i + 1 + rel
+					flushPlain(i)
+					// The informational colour, not the brand's red: red text in the
+					// middle of a sentence reads as the part that went wrong.
+					res = res.Append(line[i+1:j], th.Status(StatusInfo))
+					i = j + 1
+					plainStart = i
 					continue
 				}
+				noBacktick = true
+			}
+		case '*':
+			if i+1 < len(line) && line[i+1] == '*' {
+				if !noBold {
+					if rel := strings.Index(line[i+2:], "**"); rel >= 0 {
+						if rel > 0 {
+							j := i + 2 + rel
+							flushPlain(i)
+							res = res.Append(line[i+2:j], baseStyle.With(render.Bold))
+							i = j + 2
+							plainStart = i
+							continue
+						}
+					} else {
+						noBold = true
+					}
+				}
+				break
+			}
+			if !noItalic && i+1 < len(line) {
+				nextRune, _ := utf8.DecodeRuneInString(line[i+1:])
+				if !unicode.IsSpace(nextRune) {
+					if rel := strings.IndexByte(line[i+1:], '*'); rel >= 0 {
+						if rel > 0 {
+							j := i + 1 + rel
+							prevRune, _ := utf8.DecodeLastRuneInString(line[:j])
+							if !unicode.IsSpace(prevRune) {
+								flushPlain(i)
+								res = res.Append(line[i+1:j], baseStyle.With(render.Italic))
+								i = j + 1
+								plainStart = i
+								continue
+							}
+						}
+					} else {
+						noItalic = true
+					}
+				}
+			}
+		case '~':
+			if !noStrike && i+1 < len(line) && line[i+1] == '~' {
+				if rel := strings.Index(line[i+2:], "~~"); rel >= 0 {
+					if rel > 0 {
+						j := i + 2 + rel
+						flushPlain(i)
+						res = res.Append(line[i+2:j], baseStyle.With(render.Strike))
+						i = j + 2
+						plainStart = i
+						continue
+					}
+				} else {
+					noStrike = true
+				}
+			}
+		case '[':
+			// Markdown link: [label](url)
+			closeBr := i + 1
+			for closeBr < len(line) && line[closeBr] != ']' && line[closeBr] != '[' {
+				closeBr++
+			}
+			if closeBr > i+1 && closeBr+2 < len(line) && line[closeBr] == ']' && line[closeBr+1] == '(' {
+				if closeBr+2 > noParenBefore {
+					closePar := closeBr + 2
+					for closePar < len(line) {
+						c := line[closePar]
+						if c == ')' {
+							break
+						}
+						if c < utf8.RuneSelf {
+							if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+								break
+							}
+							closePar++
+							continue
+						}
+						r, size := utf8.DecodeRuneInString(line[closePar:])
+						if unicode.IsSpace(r) {
+							break
+						}
+						closePar += size
+					}
+					if closePar < len(line) && line[closePar] == ')' && closePar > closeBr+2 {
+						flushPlain(i)
+						res = res.Append(line[i+1:closeBr], th.Status(StatusInfo).With(render.Underline))
+						i = closePar + 1
+						plainStart = i
+						continue
+					}
+					if closePar >= len(line) || line[closePar] != ')' {
+						noParenBefore = closePar
+					}
+				}
 			}
 		}
-		cur.WriteRune(runes[i])
 		i++
 	}
-	flush(baseStyle)
+	if plainStart == 0 {
+		return render.Styled(line, baseStyle)
+	}
+	flushPlain(len(line))
 	return res
 }
 
@@ -1864,6 +2002,17 @@ func orderedMarker(s string) int {
 	return n + 2
 }
 
+// settledBlock reports whether raw's block-level kind is settled as a plain
+// paragraph (not inside a code fence, long enough to decide every prefix test
+// in kind, not a table row, and classified as mdParagraph).
+func (st *mdState) settledBlock(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return !st.inCode &&
+		len(trimmed) >= mdPrefixSpan &&
+		!strings.HasPrefix(trimmed, "|") &&
+		st.kind(raw) == mdParagraph
+}
+
 // settled reports whether raw, a line still arriving, is a plain paragraph
 // that no text added to it can turn into anything else: its rows are then the
 // wrap of its text, and a longer text is the same wrap with more on the end.
@@ -1877,12 +2026,7 @@ func orderedMarker(s string) int {
 // by its absence anywhere in it; a marker that arrives later takes the line
 // out of this class, and it goes back to the full layout.
 func (st *mdState) settled(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	return !st.inCode &&
-		len(trimmed) >= mdPrefixSpan &&
-		!strings.HasPrefix(trimmed, "|") &&
-		st.kind(raw) == mdParagraph &&
-		!hasInlineMarkup(raw)
+	return st.settledBlock(raw) && !hasInlineMarkup(raw)
 }
 
 // line renders one raw line, without its break, appending its rows to out.

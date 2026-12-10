@@ -244,7 +244,246 @@ func TestSettledMeansForGood(t *testing.T) {
 	if (&mdState{inCode: true}).settled(strings.Repeat("x", 40)) {
 		t.Fatal("a line inside a fence settled")
 	}
+	// Refined literal-markup predicate: provably literal tokens settle, while
+	// active or potentially completable tokens do not.
+	prefix := "A plain paragraph long enough to settle: "
+	for _, literal := range []string{
+		prefix + `["a","b"],`,
+		prefix + `[["a","b"],`,
+		prefix + `[]`,
+		prefix + `a * b * c`,
+		prefix + `~10ms ~20ms`,
+	} {
+		if !st.settled(literal) {
+			t.Errorf("provably literal line %q did not settle", literal)
+		}
+		if got, want := parseInlineSpans(literal, th, th.Base()), render.Styled(literal, th.Base()); !reflect.DeepEqual(got, want) {
+			t.Errorf("settled literal line %q rendered differently under parseInlineSpans vs render.Styled", literal)
+		}
+	}
+	for _, nonLiteral := range []string{
+		prefix + `["a","b"]`,
+		prefix + `["unclosed`,
+		prefix + `[label](`,
+		prefix + "`code",
+		prefix + `**bold`,
+		prefix + `~~strike`,
+		prefix + `*em`,
+		prefix + `trailing~`,
+		prefix + `trailing*`,
+	} {
+		if st.settled(nonLiteral) {
+			t.Errorf("active or completable line %q unexpectedly settled", nonLiteral)
+		}
+	}
 	t.Logf("%d settled lines extended and re-laid out as paragraphs", settled)
+}
+
+// TestLiteralMarkupRemainsCachedAndActiveMarkupDrops verifies that provably
+// literal punctuation keeps the open-line cache engaged while active or
+// immediately-openable inline markdown drops it and matches wholeLines.
+func TestLiteralMarkupRemainsCachedAndActiveMarkupDrops(t *testing.T) {
+	th := Dark()
+	const w = 60
+
+	newLongEntry := func() *Entry {
+		e := &Entry{Event: ui.Event{Kind: ui.KindText}}
+		for i := 0; i < 120; i++ {
+			e.Body.WriteString("plain-words-and-more-plain-words-without-end,")
+			e.Invalidate()
+			e.Lines(th, w)
+		}
+		if c, _ := openCached(e, th, w); c == 0 {
+			t.Fatal("cache never engaged on long plain paragraph")
+		}
+		return e
+	}
+
+	// Literal punctuation must remain cached (including when split across deltas).
+	for _, tc := range []struct {
+		name   string
+		deltas []string
+	}{
+		{"json array", []string{`["a","b"]`}},
+		{"json array split", []string{`["a`, `","b"]`, `,"v":1.5}`}},
+		{"nested brackets", []string{`[[nested]`, `,ok`}},
+		{"empty brackets", []string{`[]`}},
+		{"spaced asterisk", []string{`a * b`}},
+		{"spaced asterisk split", []string{`a *`, ` b`}},
+		{"single tilde", []string{`~10ms`}},
+		{"single tilde split", []string{`~`, `10ms`}},
+	} {
+		t.Run("keep/"+tc.name, func(t *testing.T) {
+			e := newLongEntry()
+			for _, d := range tc.deltas {
+				e.Body.WriteString(d)
+				e.Invalidate()
+				got, want := e.Lines(th, w), wholeLines(e, th, w)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("after %q: rows differ from whole render", d)
+				}
+				if c, _ := openCached(e, th, w); c == 0 {
+					t.Fatalf("after %q: cache was unexpectedly dropped", d)
+				}
+			}
+		})
+	}
+
+	// Active or immediately-openable markdown must drop the cache and match wholeLines.
+	for _, tc := range []struct {
+		name   string
+		deltas []string
+	}{
+		{"link open", []string{`[label](`}},
+		{"link split", []string{`[label]`, `(https://example.com)`}},
+		{"backtick code", []string{"`code"}},
+		{"bold", []string{"**bold"}},
+		{"strike", []string{"~~strike"}},
+		{"strike split", []string{"~", "~strike"}},
+		{"italic", []string{"*em"}},
+		{"italic split", []string{"*", "em"}},
+	} {
+		t.Run("drop/"+tc.name, func(t *testing.T) {
+			e := newLongEntry()
+			for _, d := range tc.deltas {
+				e.Body.WriteString(d)
+				e.Invalidate()
+				got, want := e.Lines(th, w), wholeLines(e, th, w)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("after %q: rows differ from whole render", d)
+				}
+			}
+			if c, _ := openCached(e, th, w); c != 0 {
+				t.Fatalf("%d rows still cached after %q", c, tc.name)
+			}
+		})
+	}
+}
+
+// TestOpenLineIncrementalScanCursorOn160KBJSON verifies that streaming a 160KB
+// minified JSON open line keeps the cache engaged across every delta boundary
+// (including frames ending inside an unclosed `["a` array) and advances the
+// incremental scan cursor monotonically in O(delta) steps without rescanning
+// the full line.
+func TestOpenLineIncrementalScanCursorOn160KBJSON(t *testing.T) {
+	th := Dark()
+	const w = 120
+	const base = 160_000
+	const extraFrames = 24
+	const deltaBytes = 200
+	payload := openLinePayload("json", base+extraFrames*deltaBytes)
+
+	e := &Entry{Event: ui.Event{Kind: ui.KindText}}
+	e.Body.WriteString(payload[:base])
+	e.Invalidate()
+	e.Lines(th, w)
+
+	sl := &e.stream[e.streamLast]
+	if len(sl.open.rows) < 1000 {
+		t.Fatalf("expected >=1000 cached rows on 160KB JSON, got %d", len(sl.open.rows))
+	}
+	firstRowPtr := &sl.open.rows[0][0]
+	prevScanned := len(sl.open.scanned)
+	if prevScanned < base-64 {
+		t.Fatalf("expected scanned cursor near %d, got %d", base, prevScanned)
+	}
+
+	pos := base
+	for f := 0; f < extraFrames; f++ {
+		e.Body.WriteString(payload[pos : pos+deltaBytes])
+		pos += deltaBytes
+		e.Invalidate()
+		got := e.Lines(th, w)
+
+		if len(sl.open.rows) == 0 {
+			t.Fatalf("frame %d (pos %d): cache dropped on JSON payload", f, pos)
+		}
+		if &sl.open.rows[0][0] != firstRowPtr {
+			t.Fatalf("frame %d (pos %d): cached rows were rebuilt instead of reused", f, pos)
+		}
+		curScanned := len(sl.open.scanned)
+		if curScanned < prevScanned {
+			t.Fatalf("frame %d (pos %d): scan cursor regressed from %d to %d", f, pos, prevScanned, curScanned)
+		}
+		// Unscanned tail should stay bounded by a single JSON array element
+		// (never rescanning from 0).
+		if unscanned := pos - curScanned; unscanned > 64 {
+			t.Fatalf("frame %d (pos %d): unscanned tail too large (%d bytes)", f, pos, unscanned)
+		}
+		prevScanned = curScanned
+
+		// Spot-check parity with whole render (including frames ending inside `["a`).
+		if f%3 == 0 || pos%48 == 32 {
+			want := wholeLines(e, th, w)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("frame %d (pos %d): incremental JSON rows differ from whole render", f, pos)
+			}
+		}
+	}
+}
+
+// TestParseInlineSpansByteParityAndLinearTime verifies UTF-8 byte-level
+// parseInlineSpans behavior across all inline constructs and confirms unpaired
+// delimiter sequences do not degrade quadratically.
+func TestParseInlineSpansByteParityAndLinearTime(t *testing.T) {
+	th := Dark()
+	base := th.Base()
+
+	// Verify exact spans for mixed ASCII/UTF-8 inline constructs.
+	line := "α `code` **bold** ~~strike~~ *em* [lbl](https://x.y) a * b ~10ms [] [[x] ****a**"
+	got := parseInlineSpans(line, th, base)
+	want := render.Line{
+		{Text: "α ", Style: base},
+		{Text: "code", Style: th.Status(StatusInfo)},
+		{Text: " ", Style: base},
+		{Text: "bold", Style: base.With(render.Bold)},
+		{Text: " ", Style: base},
+		{Text: "strike", Style: base.With(render.Strike)},
+		{Text: " ", Style: base},
+		{Text: "em", Style: base.With(render.Italic)},
+		{Text: " ", Style: base},
+		{Text: "lbl", Style: th.Status(StatusInfo).With(render.Underline)},
+		{Text: " a * b ~10ms [] [[x] *", Style: base},
+		{Text: "*a", Style: base.With(render.Bold)},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseInlineSpans mismatch:\n got: %#v\nwant: %#v", got, want)
+	}
+
+	// Unstyled lines containing literal punctuation must return a single base-styled span.
+	for _, plain := range []string{
+		`{"tags":["a","b"],"v":1.5}`,
+		`a * b * c`,
+		`~10ms`,
+		`[label](no-close-paren`,
+		`[label](has space)`,
+		`[](https://empty-label)`,
+		`[label]()`,
+		`*unclosed`,
+		`**unclosed`,
+		`~~unclosed`,
+		"`unclosed",
+	} {
+		g := parseInlineSpans(plain, th, base)
+		w := render.Styled(plain, base)
+		if !reflect.DeepEqual(g, w) {
+			t.Errorf("parseInlineSpans(%q) = %#v, want single base span %#v", plain, g, w)
+		}
+	}
+
+	// Adversarial unpaired delimiters must stay linear time.
+	for _, adv := range []string{
+		strings.Repeat("[a](", 10_000) + " ",
+		strings.Repeat("[a](", 10_000),
+		strings.Repeat("*a ", 10_000),
+		strings.Repeat("**", 10_000),
+		strings.Repeat("~~", 10_000),
+	} {
+		g := parseInlineSpans(adv, th, base)
+		if g.Text() != adv {
+			t.Fatalf("adversarial input altered text length (%d vs %d)", len(g.Text()), len(adv))
+		}
+	}
 }
 
 // TestOpenLineLayoutMatchesAWholeOne is the guard on the open-line cache:
