@@ -565,6 +565,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	if v.Scroll.SearchQuery() != "" {
 		extra = append(extra, v.Scroll.SearchStatus()+" (n/N)")
 	}
+	v.Status.Multiline = v.Prompt.Multiline
 	DrawFooter(b, footer, th, v.Status, ctx, tick, spark, fxOn, extra...)
 	return caret
 }

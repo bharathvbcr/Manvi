@@ -41,6 +41,8 @@ type Status struct {
 	BusySecs  int
 	StallSecs int
 	Sessions  int
+	// Multiline reports whether the composer is in multiline mode (Enter inserts a newline).
+	Multiline bool
 }
 
 // StrictSummary reports whether this session's results can be described as
@@ -360,7 +362,7 @@ func DrawShortcutBar(b *render.Buffer, r render.Rect, th Theme, ctx Context, ext
 	if r.Empty() {
 		return
 	}
-	line, fill := shortcutLine(th, ctx, r.W, extra...)
+	line, fill := shortcutLine(th, ctx, false, r.W, extra...)
 	b.Fill(r, ' ', fill)
 	line.Truncate(r.W).Draw(b, r.X, r.Y)
 }
@@ -394,7 +396,7 @@ func DrawFooter(b *render.Buffer, r render.Rect, th Theme, st Status, ctx Contex
 		notices += 1 + render.StringWidth(s)
 	}
 	budget = min(max(budget, notices), r.W-posture)
-	hints, fill := shortcutLine(th, ctx, budget, extra...)
+	hints, fill := shortcutLine(th, ctx, st.Multiline, budget, extra...)
 	b.Fill(r, ' ', fill)
 	if hints.Width() > budget {
 		hints = hints.Truncate(max(budget, 0))
@@ -414,7 +416,7 @@ const sparkFrom = 110
 
 // shortcutLine is the key hints for a context, cut to width, and the style the
 // rest of their row is filled with.
-func shortcutLine(th Theme, ctx Context, width int, extra ...string) (render.Line, render.Style) {
+func shortcutLine(th Theme, ctx Context, multiline bool, width int, extra ...string) (render.Line, render.Style) {
 	r := render.Rect{W: width, H: 1}
 	// The one row of key hints, and the quietest row on the screen: the key in
 	// the secondary text colour, its label a step below, and space between
@@ -433,7 +435,7 @@ func shortcutLine(th Theme, ctx Context, width int, extra ...string) (render.Lin
 	for _, s := range extra {
 		line = line.Append(" "+s, render.Style{Fg: th.FgMuted, Bg: bg, Attrs: render.Italic})
 	}
-	hints := hintsFor(ctx)
+	hints := hintsFor(ctx, multiline)
 	for i, bd := range hints {
 		if bd.Label == "" || len(bd.Keys) == 0 {
 			continue

@@ -315,8 +315,8 @@ func TestExternalEditorKeybinding(t *testing.T) {
 			t.Fatalf("resolve(%q, CtxScrollback) = %v, want CmdNone", key, got)
 		}
 	}
-	if got := resolve("ctrl+e", CtxPrompt); got != CmdLineEnd {
-		t.Fatalf("resolve(ctrl+e, CtxPrompt) = %v, want CmdLineEnd", got)
+	if got := resolve("ctrl+e", CtxPrompt, CtxTextEdit); got != CmdLineEnd {
+		t.Fatalf("resolve(ctrl+e, CtxPrompt, CtxTextEdit) = %v, want CmdLineEnd", got)
 	}
 
 	app, _ := newTestApp()

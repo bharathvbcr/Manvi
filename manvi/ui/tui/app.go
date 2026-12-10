@@ -700,7 +700,7 @@ func (a *App) accept() []Effect {
 						return nil
 					}
 					a.overlay = nil
-					return a.submit()
+					return a.forceSubmit()
 				}
 			}
 			if ok {
@@ -723,7 +723,7 @@ func (a *App) accept() []Effect {
 				a.setNotice("/"+item.Value+" "+spec.Args+" — enter sends it", StatusInfo)
 				return nil
 			}
-			return a.submit()
+			return a.forceSubmit()
 		}
 		return a.acceptOverlay()
 	}
@@ -882,6 +882,14 @@ func (a *App) submit() []Effect {
 	}
 	if v.Prompt.Multiline {
 		v.Prompt.Insert('\n')
+		return nil
+	}
+	return a.forceSubmit()
+}
+
+func (a *App) forceSubmit() []Effect {
+	v := a.Current()
+	if v == nil {
 		return nil
 	}
 	if draft := strings.TrimSpace(v.Prompt.Value()); a.Host != nil && strings.HasPrefix(draft, "/") {
