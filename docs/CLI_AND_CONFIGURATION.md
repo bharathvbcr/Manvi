@@ -283,6 +283,7 @@ is still honoured, because naming a root is a deliberate act.
 | `NO_COLOR` | Any value, set at all, turns colour off. It outranks every capability check. |
 | `TERM` | `dumb` or empty turns colour off; a name containing `256`, `truecolor` or `direct` selects the colour depth. |
 | `COLORTERM` | `truecolor` or `24bit` selects 24-bit colour. |
+| `COLORFGBG` | The `fg;bg` pair some terminal emulators export. When `manvi tui` could not ask the terminal for its background colour (OSC 11 got no answer in time, colour is off, or `MANVI_TUI_THEME` is set), its last field decides light or dark: ANSI index 7 or 9 to 15 is a light background, 0 to 6 and 8 a dark one. It picks the `light` or `dark` theme when `MANVI_TUI_THEME` is unset, and the polarity of the `terminal` theme. Anything else is ignored and the background is taken as dark. |
 | `COLUMNS`, `LINES` | Fallback terminal size when the terminal cannot report one, and the width `manvi logo` draws at (default 80 by 24). |
 | `LC_ALL`, `LC_CTYPE`, `LANG` | The first of these that is non-empty decides whether box-drawing and block characters are used: a value naming UTF-8 turns them on. |
 

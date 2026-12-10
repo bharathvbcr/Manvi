@@ -53,7 +53,10 @@ type Event struct {
     Text   string `json:"text,omitempty"`
     Detail string `json:"detail,omitempty"`
 
-    // Tool fields.
+    // Tool fields. CallID is the session record's tool-call id, set on a call,
+    // its result and any policy decision about it, so a consumer can pair a
+    // result with its call when sub-agent events interleave.
+    CallID    string          `json:"call_id,omitempty"`
     Tool      string          `json:"tool,omitempty"`
     Arguments json.RawMessage `json:"arguments,omitempty"`
     IsError   bool            `json:"is_error,omitempty"`
