@@ -1072,33 +1072,39 @@ func (r *Registry) getDiff(ctx context.Context, call tools.Call) tools.Result {
 }
 
 func (r *Registry) verify(ctx context.Context, call tools.Call) tools.Result {
+	var args struct {
+		View string `json:"view"`
+	}
+	if err := decode(call, &args); err != nil {
+		return tools.Errorf("bad arguments: %v", err)
+	}
+	view := strings.TrimSpace(args.View)
+	if view == "" {
+		view = "full"
+	}
+	switch view {
+	case "full", "gaps", "next_actions":
+	default:
+		return tools.Errorf("unknown view %q; use full, gaps, or next_actions", args.View)
+	}
 	report, err := r.report(ctx)
 	if err != nil {
 		return unavailable("verification", err)
 	}
-	return reported(report, report)
-}
-
-func (r *Registry) getGaps(ctx context.Context, call tools.Call) tools.Result {
-	report, err := r.report(ctx)
-	if err != nil {
-		return unavailable("gaps", err)
+	switch view {
+	case "gaps":
+		return reported(map[string]any{
+			"gaps": report.Gaps, "blocking": report.BlockingCount(),
+			"verdict": report.Verdict, "degraded": report.Degraded,
+		}, report)
+	case "next_actions":
+		return reported(map[string]any{
+			"next_actions": report.NextActions,
+			"verdict":      report.Verdict, "degraded": report.Degraded,
+		}, report)
+	default:
+		return reported(report, report)
 	}
-	return reported(map[string]any{
-		"gaps": report.Gaps, "blocking": report.BlockingCount(),
-		"verdict": report.Verdict, "degraded": report.Degraded,
-	}, report)
-}
-
-func (r *Registry) getNextActions(ctx context.Context, call tools.Call) tools.Result {
-	report, err := r.report(ctx)
-	if err != nil {
-		return unavailable("next actions", err)
-	}
-	return reported(map[string]any{
-		"next_actions": report.NextActions,
-		"verdict":      report.Verdict, "degraded": report.Degraded,
-	}, report)
 }
 
 // reported carries a verification's degradations onto the tool result.

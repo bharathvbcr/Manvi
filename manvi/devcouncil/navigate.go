@@ -29,30 +29,7 @@ import (
 func (r *Registry) navigationTools() []tools.Tool {
 	return []tools.Tool{
 		r.codeTool(),
-		{
-			ReadOnly:  true,
-			Extended:  true,
-			Group:     tools.GroupNav,
-			Schema:    schema("devcouncil_graph_query", "Find symbols by name or path in the code graph, with the file and the source span of each hit.", `{"type":"object","properties":{"query":{"type":"string","description":"symbol name, partial name, or path"}},"required":["query"]}`),
-			Handler:   r.graphQuery,
-			Batchable: true,
-		},
-		{
-			ReadOnly:  true,
-			Extended:  true,
-			Group:     tools.GroupNav,
-			Schema:    schema("devcouncil_code_dead", "List symbols with no discovered callers. Each carries a confidence and, where one applies, the reason it is exempt — a symbol reached only through a build tag, a registry, or reflection looks callerless to any static analyser.", `{"type":"object","properties":{"include_exempt":{"type":"boolean","description":"include symbols already judged exempt (default false)"}}}`),
-			Handler:   r.codeDead,
-			Batchable: true,
-		},
-		{
-			ReadOnly:  true,
-			Extended:  true,
-			Group:     tools.GroupNav,
-			Schema:    schema("devcouncil_graph_context", "For a set of files, what they depend on and what depends on them. Use before editing to see the blast radius.", `{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"},"description":"repo-relative paths"}},"required":["files"]}`),
-			Handler:   r.graphContext,
-			Batchable: true,
-		},
+		r.codeAdvancedTool(),
 	}
 }
 
@@ -146,6 +123,10 @@ func (r *Registry) codeDead(ctx context.Context, call tools.Call) tools.Result {
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	return r.codeDeadQuery(ctx, args.IncludeExempt)
+}
+
+func (r *Registry) codeDeadQuery(ctx context.Context, includeExempt bool) tools.Result {
 	client, err := r.navigator()
 	if err != nil {
 		return unavailable("dead-code analysis", err)
@@ -179,7 +160,7 @@ func (r *Registry) codeDead(ctx context.Context, call tools.Call) tools.Result {
 		}
 		if item.IsExempt || reason != "" {
 			exempt++
-			if !args.IncludeExempt {
+			if !includeExempt {
 				continue
 			}
 		}
@@ -191,7 +172,7 @@ func (r *Registry) codeDead(ctx context.Context, call tools.Call) tools.Result {
 	sort.Slice(out, func(i, j int) bool { return out[i].Confidence > out[j].Confidence })
 
 	degraded := append([]string(nil), result.Degraded...)
-	if !args.IncludeExempt && exempt > 0 {
+	if !includeExempt && exempt > 0 {
 		degraded = append(degraded, fmt.Sprintf(
 			"%d candidate(s) with an exemption reason were omitted; pass include_exempt to see them", exempt))
 	}

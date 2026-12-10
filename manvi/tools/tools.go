@@ -55,6 +55,12 @@ const (
 	// and an operator deciding what a child may reach needs to be able to name
 	// that separately from everything else.
 	GroupWeb = "web"
+	// GroupWork is the repository task board (work_* tools). Kept separate from
+	// GroupTask so activating task-lease tools does not load the board schemas
+	// until board operations are explicitly needed.
+	GroupWork = "work"
+	// GroupBridge is the external DevCouncil CLI bridge (devcouncil_dev_inspect).
+	GroupBridge = "bridge"
 )
 
 // ToolSummary is a compact descriptive summary of a registered tool for discovery.

@@ -62,10 +62,10 @@ func TestUndeclaredSurfaceForUntypedAndUnknownDispatch(t *testing.T) {
 	}); res.IsError {
 		t.Fatalf("invoke_subagent failed: %s", res.Text)
 	}
-	if res := f.call("devcouncil_spawn_subagents", map[string]any{
-		"tasks": []map[string]any{{"label": "untyped", "prompt": "work"}},
+	if res := f.call("devcouncil_invoke_subagent", map[string]any{
+		"subagents": []map[string]any{{"role": "untyped", "prompt": "work"}},
 	}); res.IsError {
-		t.Fatalf("spawn_subagents failed: %s", res.Text)
+		t.Fatalf("invoke_subagent (untyped) failed: %s", res.Text)
 	}
 
 	if len(runner.seen) != 2 {
@@ -78,8 +78,7 @@ func TestUndeclaredSurfaceForUntypedAndUnknownDispatch(t *testing.T) {
 	}
 }
 
-// The role surface reaches the runner through spawn_subagents too, which is the
-// tool the harness actually offers for a fan-out.
+// The role surface reaches the runner through devcouncil_invoke_subagent for a fan-out.
 func TestSpawnSubagentsCarriesTheRoleToolSurface(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner, agents.Definition{
@@ -90,10 +89,10 @@ func TestSpawnSubagentsCarriesTheRoleToolSurface(t *testing.T) {
 		AllowedTools:     []string{"devcouncil_read_file"},
 	})
 
-	if res := f.call("devcouncil_spawn_subagents", map[string]any{
-		"tasks": []map[string]any{{"label": "typed", "prompt": "do it", "type": "worker"}},
+	if res := f.call("devcouncil_invoke_subagent", map[string]any{
+		"subagents": []map[string]any{{"role": "typed", "prompt": "do it", "type_name": "worker"}},
 	}); res.IsError {
-		t.Fatalf("spawn_subagents failed: %s", res.Text)
+		t.Fatalf("invoke_subagent failed: %s", res.Text)
 	}
 	if len(runner.seen) != 1 {
 		t.Fatalf("the runner was asked for %d children, want 1", len(runner.seen))

@@ -13,9 +13,9 @@ func TestSpawnWithAnUnknownRoleDoesNotProduceAWritingChild(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 
-	payload := f.payload("devcouncil_spawn_subagents", map[string]any{
-		"tasks": []map[string]any{
-			{"label": "reviewer", "prompt": "review it", "type": "critc"},
+	payload := f.payload("devcouncil_invoke_subagent", map[string]any{
+		"subagents": []map[string]any{
+			{"role": "reviewer", "prompt": "review it", "type_name": "critc"},
 		},
 	})
 
@@ -39,35 +39,35 @@ func TestSpawnWithAnUnknownRoleDoesNotProduceAWritingChild(t *testing.T) {
 	}
 }
 
-// A task that names no role keeps the placement spawn has always given it, and
-// is not reported as a typo.
+// A child that omits type_name inherits the parent's placement and is not
+// reported as a typo.
 func TestSpawnWithNoRoleIsNotReportedUnknown(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
-	payload := f.payload("devcouncil_spawn_subagents", map[string]any{
-		"tasks": []map[string]any{{"label": "plain", "prompt": "do it"}},
+	payload := f.payload("devcouncil_invoke_subagent", map[string]any{
+		"subagents": []map[string]any{{"role": "plain", "prompt": "do it"}},
 	})
 	if _, present := payload["unknown_types"]; present {
-		t.Fatalf("a task naming no role was reported as an unknown type: %v", payload)
+		t.Fatalf("a child naming no role was reported as an unknown type: %v", payload)
 	}
 }
 
-// invoke has no "no role" reading: an empty type_name is a miss like any other
-// and must not become a writing child.
-func TestInvokeWithAnEmptyRoleNameIsReadOnly(t *testing.T) {
+// An untyped child with read_only=true runs read-only without being flagged as
+// an unknown role.
+func TestInvokeWithAnEmptyRoleNameRespectsReadOnly(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 	payload := f.payload("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{{"role": "reviewer", "prompt": "review it"}},
+		"subagents": []map[string]any{{"role": "reviewer", "prompt": "review it", "read_only": true}},
 	})
 	runner.mu.Lock()
 	seen := append([]SubAgentRequest(nil), runner.seen...)
 	runner.mu.Unlock()
 	if len(seen) != 1 || !seen[0].ReadOnly {
-		t.Fatalf("an unnamed role produced a writable child: %v", seen)
+		t.Fatalf("read_only=true produced a writable child: %v", seen)
 	}
-	if unknown, _ := payload["unknown_types"].([]any); len(unknown) != 1 {
-		t.Fatalf("empty type_name not reported: %v", payload)
+	if _, present := payload["unknown_types"]; present {
+		t.Fatalf("omitted type_name unexpectedly reported in unknown_types: %v", payload)
 	}
 }
 

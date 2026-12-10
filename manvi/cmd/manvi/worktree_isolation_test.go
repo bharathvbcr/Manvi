@@ -182,10 +182,10 @@ func TestParallelWorktreeSubagentsMutateSameFileWithoutTouchingParentCheckout(t 
 	})
 
 	args, err := json.Marshal(map[string]any{
-		"tasks": []map[string]any{
-			{"label": "alpha", "prompt": "ALPHA: update shared.txt", "workspace": "worktree"},
-			{"label": "beta", "prompt": "BETA: update shared.txt", "workspace": "worktree"},
-			{"label": "reader", "prompt": "READER: inspect shared.txt", "workspace": "worktree", "read_only": true},
+		"subagents": []map[string]any{
+			{"role": "alpha", "prompt": "ALPHA: update shared.txt", "workspace": "worktree"},
+			{"role": "beta", "prompt": "BETA: update shared.txt", "workspace": "worktree"},
+			{"role": "reader", "prompt": "READER: inspect shared.txt", "workspace": "worktree", "read_only": true},
 		},
 	})
 	if err != nil {
@@ -194,11 +194,11 @@ func TestParallelWorktreeSubagentsMutateSameFileWithoutTouchingParentCheckout(t 
 
 	res := pipeline.Run(context.Background(), tools.Call{
 		ID:        "fanout-1",
-		Name:      "devcouncil_spawn_subagents",
+		Name:      "devcouncil_invoke_subagent",
 		Arguments: args,
 	})
 	if res.IsError {
-		t.Fatalf("devcouncil_spawn_subagents failed: %s", res.Text)
+		t.Fatalf("devcouncil_invoke_subagent failed: %s", res.Text)
 	}
 	if len(res.Wrote) != 0 {
 		t.Fatalf("parent res.Wrote = %v, want empty because all mutations stayed in isolated child worktrees", res.Wrote)

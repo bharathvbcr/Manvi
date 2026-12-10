@@ -39,11 +39,30 @@ func TestEverySharedDevCouncilToolIsRegistered(t *testing.T) {
 		"devcouncil_release_task":       append([]string{"task_id", "lease_token"}, repoRoot...),
 		"devcouncil_next_task":          append([]string{"client_id"}, repoRoot...),
 		"devcouncil_verify_task":        append([]string{"task_id", "lease_token"}, repoRoot...),
-		"devcouncil_get_gaps":           append([]string{"task_id"}, repoRoot...),
 		"devcouncil_policy_check_write": append([]string{"task_id"}, repoRoot...),
+	}
+	// devcouncil_get_gaps is consolidated into devcouncil_verify_task (view="gaps")
+	// so Manvi exposes one canonical verification tool without redundant report runs.
+	consolidatedInto := map[string]string{
+		"devcouncil_get_gaps": "devcouncil_verify_task",
 	}
 
 	for _, name := range dc.SharedToolNames() {
+		if target, ok := consolidatedInto[name]; ok {
+			if f.pipe.Has(name) {
+				t.Errorf("retired shared tool %q should be consolidated into %q, not registered separately", name, target)
+			}
+			if !f.pipe.Has(target) {
+				t.Errorf("consolidated verification tool %q missing from Manvi tool surface", target)
+			}
+			if tl, ok := byName[target]; ok {
+				props := schemaProps(t, tl.Schema.InputSchema)
+				if _, hasView := props["view"]; !hasView {
+					t.Errorf("%s: missing view projection property replacing %s", target, name)
+				}
+			}
+			continue
+		}
 		if !f.pipe.Has(name) {
 			t.Errorf("canonical shared tool %q missing from Manvi tool surface", name)
 		}

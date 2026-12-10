@@ -122,16 +122,9 @@ func TestAnUnknownRoleIsReadOnlyAtLiteOnBothDispatchersAndNeverTakesARawModel(t 
 	for _, tool := range dispatchTools {
 		runner := &captureRunner{}
 		f, _ := fixtureWithRoles(t, runner)
-		var out string
-		if tool == "invoke_subagent" {
-			r := f.call("devcouncil_invoke_subagent", map[string]any{"subagents": []map[string]any{
-				{"type_name": "no-such-role", "role": "x", "prompt": "p"}}})
-			out = r.Text
-		} else {
-			r := f.call("devcouncil_spawn_subagents", map[string]any{"tasks": []map[string]any{
-				{"label": "x", "prompt": "p", "type": "no-such-role"}}})
-			out = r.Text
-		}
+		r := f.call("devcouncil_invoke_subagent", map[string]any{"subagents": []map[string]any{
+			{"type_name": "no-such-role", "role": "x", "prompt": "p"}}})
+		out := r.Text
 		if len(runner.reqs) != 1 {
 			t.Fatalf("%s: %d children ran: %s", tool, len(runner.reqs), out)
 		}

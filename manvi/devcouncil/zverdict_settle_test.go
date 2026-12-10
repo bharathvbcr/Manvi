@@ -23,19 +23,19 @@ func TestGapAndNextActionToolsCarryTheVerdictAndTheDiffNote(t *testing.T) {
   if [ "$a" = "ls-files" ]; then echo 'fatal: cannot list' >&2; exit 128; fi
 done`)
 
-	for _, name := range []string{"devcouncil_get_gaps", "devcouncil_get_next_actions"} {
-		body := f.payload(name, map[string]string{})
+	for _, view := range []string{"gaps", "next_actions"} {
+		body := f.payload("devcouncil_verify_task", map[string]string{"view": view})
 		verdict, _ := body["verdict"].(string)
 		if verdict == "" || verdict == VerdictPassed {
-			t.Errorf("%s: verdict = %q, want a non-passed one: %v", name, body["verdict"], body)
+			t.Errorf("view=%q: verdict = %q, want a non-passed one: %v", view, body["verdict"], body)
 		}
 		degraded, ok := body["degraded"].([]any)
 		if !ok || len(degraded) == 0 {
-			t.Errorf("%s: degraded does not carry the diff note: %v", name, body["degraded"])
+			t.Errorf("view=%q: degraded does not carry the diff note: %v", view, body["degraded"])
 			continue
 		}
 		if first, _ := degraded[0].(string); !strings.Contains(first, "untracked_diff") {
-			t.Errorf("%s: degraded does not name the diff note: %v", name, degraded)
+			t.Errorf("view=%q: degraded does not name the diff note: %v", view, degraded)
 		}
 	}
 }

@@ -569,7 +569,7 @@ func TestSubagentWorkspaceSchemaAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, toolName := range []string{"devcouncil_invoke_subagent", "devcouncil_spawn_subagents"} {
+	for _, toolName := range []string{"devcouncil_invoke_subagent"} {
 		raw := schemaFor(t, f, toolName)
 		if !strings.Contains(raw, `"workspace"`) || !strings.Contains(raw, `"worktree"`) {
 			t.Fatalf("%s did not advertise workspace enum when coordinator is attached: %s", toolName, raw)
@@ -586,15 +586,6 @@ func TestSubagentWorkspaceSchemaAndValidation(t *testing.T) {
 		})
 		if !res.IsError || !strings.Contains(res.Text, badMode) {
 			t.Fatalf("invoke_subagent accepted unsupported mode %q: %s", badMode, res.Text)
-		}
-		sRes := f.call("devcouncil_spawn_subagents", map[string]any{
-			"tasks": []map[string]any{
-				{"label": "ok", "prompt": "work", "workspace": "inherit"},
-				{"label": "bad", "prompt": "work", "workspace": badMode},
-			},
-		})
-		if !sRes.IsError || !strings.Contains(sRes.Text, badMode) {
-			t.Fatalf("spawn_subagents accepted unsupported mode %q: %s", badMode, sRes.Text)
 		}
 	}
 	if len(runner.seen) != 0 {

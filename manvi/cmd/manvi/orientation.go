@@ -119,7 +119,7 @@ func codeMapAvailable(caps harnessCapability, pipeline *tools.Registry, dynamic,
 
 // graphQueryTool is the code graph's entry point, and the tool whose presence
 // decides whether the prompt may talk about navigating by the graph.
-const graphQueryTool = "devcouncil_graph_query"
+const graphQueryTool = "devcouncil_code"
 
 // docLookupAvailable reports whether anything attached to this harness can
 // fetch documentation.

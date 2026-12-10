@@ -259,10 +259,6 @@ func (r *Registry) Register(reg *tools.Registry) error {
 // half of this rule that can be stated mechanically; devcouncil's profile tests
 // enforce the other half against this file's own source.
 func (r *Registry) Tools() []tools.Tool {
-	spawnParams := `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"prompt":{"type":"string"},"task_id":{"type":"string"},"read_only":{"type":"boolean"},"type":{"type":"string","description":"subagent role name; the role's model and system prompt are used (default: inherit this agent's)"}},"required":["label","prompt"]}}},"required":["tasks"]}`
-	if r.deps.Workspaces != nil {
-		spawnParams = `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"prompt":{"type":"string"},"task_id":{"type":"string"},"read_only":{"type":"boolean"},"type":{"type":"string","description":"subagent role name; the role's model and system prompt are used (default: inherit this agent's)"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["label","prompt"]}}},"required":["tasks"]}`
-	}
 	set := []tools.Tool{
 		// --- task lifecycle ---
 		sharedTool(tools.Tool{
@@ -429,19 +425,10 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema(tools.ActivateToolName,
 				"Dynamically activate tools or entire tool groups into the model's active context. "+
 					"Prerequisites declared in requires are resolved and activated automatically.",
-				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['subagent', 'nav', 'mcp', 'artifact', 'task'])"}},"required":["tools"]}`),
+				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['subagent', 'nav', 'mcp', 'artifact', 'task', 'work', 'bridge'])"}},"required":["tools"]}`),
 			ReadOnly: true,
 			Group:    tools.GroupCore,
 			Handler:  r.activateTools,
-		},
-		{
-			Schema: schema("devcouncil_spawn_subagents",
-				"Concurrently dispatch sub-agent tasks in bounded worker pool with lease tracking and cancellation cleanup. "+
-					"Give a task a type to run it as a defined role, on that role's model.",
-				spawnParams),
-			Group:    tools.GroupSubagent,
-			Handler:  r.spawnSubagents,
-			Extended: true,
 		},
 
 		// --- the override seam ---
@@ -479,9 +466,10 @@ func (r *Registry) Tools() []tools.Tool {
 		sharedTool(tools.Tool{
 			Schema: schema("devcouncil_verify_task",
 				"Run the deterministic verifier over the working tree: are the changed files inside "+
-					"the task's declared scope? Returns passed, blocking gaps, and typed next actions. "+
+					"the task's declared scope? Returns passed, blocking gaps, and typed next actions, "+
+					"or a compact projection when view is gaps or next_actions. "+
 					"Call this before claiming the work is done — evidence decides that, not confidence.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{"view":{"type":"string","enum":["full","gaps","next_actions"],"description":"projection to return: full (default), gaps, or next_actions"}}}`),
 			ReadOnly: true,
 			Group:    tools.GroupTask,
 			Handler:  r.verify,
@@ -492,27 +480,6 @@ func (r *Registry) Tools() []tools.Tool {
 			// scope is not a weaker answer, it is no answer.
 			Requires: []string{"devcouncil_checkout_task"},
 		}),
-		sharedTool(tools.Tool{
-			Schema: schema("devcouncil_get_gaps",
-				"List the verification gaps blocking the current task.",
-				`{"type":"object","properties":{}}`),
-			ReadOnly: true,
-			Group:    tools.GroupTask,
-			Handler:  r.getGaps,
-			Extended: true,
-			Requires: []string{"devcouncil_checkout_task"},
-		}),
-		{
-			Schema: schema("devcouncil_get_next_actions",
-				"Get the typed, machine-routable repair steps for the current task's gaps. "+
-					"Each carries a category you can branch on rather than prose to parse.",
-				`{"type":"object","properties":{}}`),
-			ReadOnly: true,
-			Group:    tools.GroupTask,
-			Handler:  r.getNextActions,
-			Extended: true,
-			Requires: []string{"devcouncil_checkout_task"},
-		},
 	}
 	// The repo-navigation tools, from the same index the write gate's
 	// neighbour rule reads.

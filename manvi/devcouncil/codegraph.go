@@ -44,35 +44,16 @@ const (
 func (r *Registry) codeTool() tools.Tool {
 	return tools.Tool{
 		Schema: schema("devcouncil_code",
-			"Ask the code graph. Supports all 14 devmap operations: "+
-				"explore (definitions+source+callers+callees+blast), impact (inbound callers), "+
-				"trace (how query reaches to), affected (tests reachable from targets), "+
-				"ask_evidence (ranked files+edges+tests for a behavior question), "+
-				"blast (downstream symbols/tests from --since or --at), "+
-				"suspects (commits since --since that could cause symptom query), "+
-				"skeleton (signatures+spans for file), literals (string constant sites), "+
-				"doc_drift (stale markdown refs), routes (HTTP routes+callers), "+
-				"api_impact (callers+risk for route), cypher (bounded openCypher query), "+
-				"and preview (unsaved edit impact for file+content). "+
-				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes): "+
-				"an empty list on a truncated answer is not 'nothing exists'. The source in an answer can "+
-				"be older than the file; when they disagree, the file wins.",
+			"Ask the code graph: explore (definitions+source+callers+callees+blast), impact (callers), "+
+				"trace (query to destination), affected (tests for targets), or ask_evidence (ranked files+edges+tests "+
+				"for a question). Check truncated/walk_incomplete; on disagreement, the file wins.",
 			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["explore","impact","trace","affected","ask_evidence","blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview"]},`+
-				`"query":{"type":"string","description":"symbol, file, question, symptom, literal, or Cypher query"},`+
+				`"kind":{"type":"string","enum":["explore","impact","trace","affected","ask_evidence"]},`+
+				`"query":{"type":"string","description":"symbol, file, or question"},`+
 				`"to":{"type":"string","description":"trace destination"},`+
-				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (affected, doc_drift)"},`+
-				`"since":{"type":"string","description":"base revision for blast or suspects"},`+
-				`"at":{"type":"string","description":"path:line or path:start-end for blast"},`+
-				`"file":{"type":"string","description":"repo-relative file path (skeleton, preview)"},`+
-				`"content":{"type":"string","description":"candidate unsaved file content (preview)"},`+
-				`"route":{"type":"string","description":"HTTP route path or VERB /path (api_impact)"},`+
-				`"filter":{"type":"string","description":"optional route filter (routes)"},`+
-				`"exact":{"type":"boolean","description":"exact match flag (literals)"},`+
-				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher)"},`+
-				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
-				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
-				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`+
+				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (affected)"},`+
+				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth (default 2)"},`+
+				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget (default 3000)"}`+
 				`},"required":["kind"]}`),
 		ReadOnly: true,
 		// Core whenever a navigator is attached: the graph is the first thing
@@ -86,6 +67,44 @@ func (r *Registry) codeTool() tools.Tool {
 		// Batchable is set where each tool is defined, never from a list of
 		// names beside the registry, so a tool is in a batch because its own
 		// definition says so.
+		Batchable: true,
+	}
+}
+
+func (r *Registry) codeAdvancedTool() tools.Tool {
+	return tools.Tool{
+		Schema: schema("devcouncil_code_advanced",
+			"Advanced code-graph and static-analysis queries: "+
+				"blast (downstream symbols/tests from since or at), "+
+				"suspects (commits since revision that could cause symptom query), "+
+				"skeleton (signatures+spans for file), literals (string constant sites), "+
+				"doc_drift (stale markdown refs), routes (HTTP routes+callers), "+
+				"api_impact (callers+risk for route), cypher (bounded openCypher query), "+
+				"preview (unsaved edit impact for file+content), "+
+				"and dead (callerless symbols with confidence and exemption reasons). "+
+				"Every answer reports completeness (truncated, walk_incomplete, degraded); "+
+				"when cached source disagrees with disk, the file wins.",
+			`{"type":"object","properties":{`+
+				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview","dead"]},`+
+				`"query":{"type":"string","description":"symbol, file, symptom, literal, or Cypher query"},`+
+				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (doc_drift)"},`+
+				`"since":{"type":"string","description":"base revision (blast, suspects)"},`+
+				`"at":{"type":"string","description":"path:line or path:start-end (blast)"},`+
+				`"file":{"type":"string","description":"repo-relative file path (skeleton, preview)"},`+
+				`"content":{"type":"string","description":"candidate unsaved file content (preview)"},`+
+				`"route":{"type":"string","description":"HTTP route path or VERB /path (api_impact)"},`+
+				`"filter":{"type":"string","description":"optional route filter (routes)"},`+
+				`"exact":{"type":"boolean","description":"exact match flag (literals)"},`+
+				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher)"},`+
+				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
+				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
+				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"},`+
+				`"include_exempt":{"type":"boolean","description":"include symbols judged exempt (dead, default false)"}`+
+				`},"required":["kind"]}`),
+		ReadOnly:  true,
+		Extended:  true,
+		Group:     tools.GroupNav,
+		Handler:   r.codeAdvancedQuery,
 		Batchable: true,
 	}
 }
@@ -106,10 +125,18 @@ type codeQueryArgs struct {
 	MinConfidence float64  `json:"min_confidence"`
 	Depth         int      `json:"depth"`
 	Budget        int      `json:"budget"`
+	IncludeExempt bool     `json:"include_exempt"`
 }
 
 func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result {
-	var args codeQueryArgs
+	var args struct {
+		Kind    string   `json:"kind"`
+		Query   string   `json:"query"`
+		To      string   `json:"to"`
+		Targets []string `json:"targets"`
+		Depth   int      `json:"depth"`
+		Budget  int      `json:"budget"`
+	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
@@ -117,39 +144,59 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 	if err != nil {
 		return unavailable("code graph", err)
 	}
-	var res devmap.AdvancedResult
-	if isExtendedCodeKind(args.Kind) {
-		cliArgs, stdinContent, valErr := extendedCodeArgs(client.Root, args)
-		if valErr != nil {
-			return tools.Errorf("%v", valErr)
-		}
-		res, err = runExtendedCodeCLI(ctx, client, args.Kind, cliArgs, stdinContent)
-		if err != nil {
-			return unavailable("code graph "+args.Kind, err)
-		}
-	} else {
-		q, valErr := codeQueryFor(args.Kind, args.Query, args.To, args.Targets, args.Depth, args.Budget)
-		if valErr != nil {
-			return tools.Errorf("%v", valErr)
-		}
-		res, err = client.Advanced(devmap.WithCall(ctx), q)
-		if err != nil {
-			return unavailable("code graph "+args.Kind, err)
-		}
+	q, valErr := codeQueryFor(args.Kind, args.Query, args.To, args.Targets, args.Depth, args.Budget)
+	if valErr != nil {
+		return tools.Errorf("%v", valErr)
 	}
-	data, withheld, err := withholdGraphSources(res.Data, func(path string) string { return r.readRefusal(path) })
+	res, err := client.Advanced(devmap.WithCall(ctx), q)
 	if err != nil {
 		return unavailable("code graph "+args.Kind, err)
+	}
+	return r.finishCodeAnswer(args.Kind, res)
+}
+
+func (r *Registry) codeAdvancedQuery(ctx context.Context, call tools.Call) tools.Result {
+	var args codeQueryArgs
+	if err := decode(call, &args); err != nil {
+		return tools.Errorf("bad arguments: %v", err)
+	}
+	if args.Kind == "dead" {
+		return r.codeDeadQuery(ctx, args.IncludeExempt)
+	}
+	client, err := r.navigator()
+	if err != nil {
+		return unavailable("code graph", err)
+	}
+	if !isExtendedCodeKind(args.Kind) {
+		return tools.Errorf(
+			"kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, or dead; got %q",
+			args.Kind)
+	}
+	cliArgs, stdinContent, valErr := extendedCodeArgs(client.Root, args)
+	if valErr != nil {
+		return tools.Errorf("%v", valErr)
+	}
+	res, err := runExtendedCodeCLI(ctx, client, args.Kind, cliArgs, stdinContent)
+	if err != nil {
+		return unavailable("code graph "+args.Kind, err)
+	}
+	return r.finishCodeAnswer(args.Kind, res)
+}
+
+func (r *Registry) finishCodeAnswer(kind string, res devmap.AdvancedResult) tools.Result {
+	data, withheld, err := withholdGraphSources(res.Data, func(path string) string { return r.readRefusal(path) })
+	if err != nil {
+		return unavailable("code graph "+kind, err)
 	}
 	data, shared, err := hoistSharedEnvelopeFields(data)
 	if err != nil {
-		return unavailable("code graph "+args.Kind, err)
+		return unavailable("code graph "+kind, err)
 	}
 	if len(data) > maxCodeAnswerBytes {
 		return tools.Errorf("the %s answer is %d bytes after redaction, past the %d-byte bound; "+
-			"ask again with a smaller budget or depth", args.Kind, len(data), maxCodeAnswerBytes)
+			"ask again with a smaller budget or depth", kind, len(data), maxCodeAnswerBytes)
 	}
-	body := map[string]any{"kind": args.Kind, "answer": jsontext.Value(data)}
+	body := map[string]any{"kind": kind, "answer": jsontext.Value(data)}
 	var notes []string
 	stale := false
 	if res.Index != nil {
@@ -301,7 +348,7 @@ func codeQueryFor(kind, query, to string, targets []string, depth, budget int) (
 	case devmap.QueryExplore, devmap.QueryImpact, devmap.QueryTrace, devmap.QueryAffected, devmap.QueryAskEvidence:
 	default:
 		return devmap.AdvancedQuery{}, fmt.Errorf(
-			"kind must be one of explore, impact, trace, affected, ask_evidence, blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, or preview; got %q", kind)
+			"kind must be one of explore, impact, trace, affected, or ask_evidence; got %q", kind)
 	}
 	if err := devmap.ValidateAdvancedQuery(q); err != nil {
 		return devmap.AdvancedQuery{}, err

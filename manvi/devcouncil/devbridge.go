@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -65,7 +67,7 @@ func (r *Registry) devTools() []tools.Tool {
 					". Read-only; needs no lease.",
 				`{"type":"object","properties":{"section":{"type":"string","enum":["status","gaps","check"],"description":"which project view to query (default: status)"},"task_id":{"type":"string","description":"with section=gaps, scope the gaps to one task"}}}`),
 			ReadOnly: true,
-			Group:    tools.GroupCore,
+			Group:    tools.GroupBridge,
 			Extended: true,
 			Handler:  r.devInspect,
 		},
@@ -102,9 +104,39 @@ func resolveDevCLI(ctx context.Context) (bin string, goBinary bool, err error) {
 	return resolved, true, nil
 }
 
+type devCLIProbeKey struct {
+	path    string
+	modTime int64
+	size    int64
+}
+
+var devCLIProbeCache sync.Map // map[devCLIProbeKey]bool
+
 // isGoDevCouncilBinary runs `<bin> --json --version` and requires the canonical
 // Go DevCouncil identity payload `{"ok":true,"component":"devcouncil",...}`.
+// Results are cached by resolved binary path and file modification metadata so
+// repeated calls against an unchanged binary run the probe at most once.
 func isGoDevCouncilBinary(ctx context.Context, bin string) bool {
+	cleanPath := filepath.Clean(bin)
+	if abs, err := filepath.Abs(cleanPath); err == nil {
+		cleanPath = abs
+	}
+	var (
+		cacheKey devCLIProbeKey
+		canCache bool
+	)
+	if info, err := os.Stat(cleanPath); err == nil {
+		cacheKey = devCLIProbeKey{
+			path:    cleanPath,
+			modTime: info.ModTime().UnixNano(),
+			size:    info.Size(),
+		}
+		canCache = true
+		if cached, ok := devCLIProbeCache.Load(cacheKey); ok {
+			return cached.(bool)
+		}
+	}
+
 	child := runProc(ctx, procSpec{
 		argv:        []string{bin, "--json", "--version"},
 		env:         childenv.Inherit(),
@@ -112,14 +144,21 @@ func isGoDevCouncilBinary(ctx context.Context, bin string) bool {
 		stdoutLimit: 4 << 10,
 		stderrLimit: 4 << 10,
 	})
-	if child.timedOut || child.failedToRun() || child.exitCode != 0 {
+	if child.timedOut || ctx.Err() != nil {
 		return false
 	}
-	var id struct {
-		OK        bool   `json:"ok"`
-		Component string `json:"component"`
+	var isGo bool
+	if !child.failedToRun() && child.exitCode == 0 {
+		var id struct {
+			OK        bool   `json:"ok"`
+			Component string `json:"component"`
+		}
+		isGo = json.Unmarshal(bytes.TrimSpace(child.stdout), &id) == nil && id.OK && id.Component == "devcouncil"
 	}
-	return json.Unmarshal(bytes.TrimSpace(child.stdout), &id) == nil && id.OK && id.Component == "devcouncil"
+	if canCache {
+		devCLIProbeCache.Store(cacheKey, isGo)
+	}
+	return isGo
 }
 
 func (r *Registry) devInspect(ctx context.Context, call tools.Call) tools.Result {

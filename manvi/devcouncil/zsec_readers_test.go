@@ -178,23 +178,19 @@ func TestEveryContentReaderAppliesTheReadGate(t *testing.T) {
 		"devcouncil_get_diff":   {},
 		"devcouncil_git_show":   {"object": "HEAD"},
 	}
-	// graph_query returns source spans from the index, which needs the DevMap
-	// binary; its gate is asserted at the source below.
-	sourceGated := map[string]string{"devcouncil_graph_query": "navigate.go", "devcouncil_code": "codegraph.go"}
+	// codegraph tools return source spans from the index, which needs the DevMap
+	// binary; their gate is asserted at the source below.
+	sourceGated := map[string]string{"devcouncil_code": "codegraph.go", "devcouncil_code_advanced": "codegraph.go"}
 	noContent := map[string]string{
 		"devcouncil_activate_tools":     "tool catalogue",
 		"devcouncil_batch":              "runs only Batchable tools, each classified here; adds no bytes of its own",
 		"devcouncil_script":             "runs only Batchable tools, each classified here; adds no bytes of its own",
-		"devcouncil_code_dead":          "symbol names and paths, no source",
 		"devcouncil_dev_inspect":        "devbridge runs a fixed read of the DevCouncil store, not the tree",
 		"devcouncil_find_files":         "names only",
-		"devcouncil_get_gaps":           "verifier findings; the scan runs over the unfiltered diff on purpose",
-		"devcouncil_get_next_actions":   "verifier findings",
 		"devcouncil_get_task":           "task store",
 		"devcouncil_git_branches":       "ref names",
 		"devcouncil_git_log":            "subjects only; no patch",
 		"devcouncil_git_status":         "paths only",
-		"devcouncil_graph_context":      "paths and areas only",
 		"devcouncil_list_artifacts":     "artifact store, not the tree",
 		"devcouncil_list_dir":           "names only",
 		"devcouncil_next_task":          "task store",

@@ -171,17 +171,17 @@ func TestDispatchRoutesEachChildToItsTier(t *testing.T) {
 		runner.mu.Unlock()
 	}
 
-	// The other dispatcher routes the same way, including a task with no role.
+	// Untyped, read-only, and role-typed children route through the unified dispatcher.
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
-	if res := f.call("devcouncil_spawn_subagents", map[string]any{
-		"tasks": []map[string]any{
-			{"label": "writer", "prompt": "do it"},
-			{"label": "reader", "prompt": "look", "read_only": true},
-			{"label": "planner", "prompt": "plan", "type": "planner"},
+	if res := f.call("devcouncil_invoke_subagent", map[string]any{
+		"subagents": []map[string]any{
+			{"role": "writer", "prompt": "do it"},
+			{"role": "reader", "prompt": "look", "read_only": true},
+			{"role": "planner", "prompt": "plan", "type_name": "planner"},
 		},
 	}); res.IsError {
-		t.Fatalf("spawn_subagents: %s", res.Text)
+		t.Fatalf("invoke_subagent: %s", res.Text)
 	}
 	want := map[string]agents.Tier{"writer": agents.TierHeavy, "reader": agents.TierLite, "planner": agents.TierLite}
 	runner.mu.Lock()

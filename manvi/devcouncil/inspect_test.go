@@ -21,7 +21,7 @@ const codeToolName = "devcouncil_code"
 // against themselves.
 var batchableTools = map[string]struct{}{
 	"devcouncil_read_file": {}, "devcouncil_grep": {}, "devcouncil_find_files": {}, "devcouncil_list_dir": {},
-	codeToolName: {}, "devcouncil_graph_query": {}, "devcouncil_graph_context": {}, "devcouncil_code_dead": {},
+	codeToolName: {}, "devcouncil_code_advanced": {},
 	"devcouncil_git_status": {}, "devcouncil_git_log": {}, "devcouncil_git_show": {},
 	"devcouncil_git_branches": {}, "devcouncil_get_diff": {},
 }
@@ -235,7 +235,7 @@ func TestBatchableToolsAreRegisteredLookups(t *testing.T) {
 			t.Errorf("%s is marked Batchable but is not on the decided list", name)
 		}
 	}
-	for _, never := range []string{tools.BatchToolName, tools.ActivateToolName, "devcouncil_spawn_subagents",
+	for _, never := range []string{tools.BatchToolName, tools.ActivateToolName, "devcouncil_invoke_subagent",
 		"devcouncil_write_file", "devcouncil_exec_command", "devcouncil_fetch_url"} {
 		if byName[never].Batchable {
 			t.Errorf("%s must not run inside a batch", never)
@@ -357,9 +357,7 @@ func TestEveryBatchableToolToleratesConcurrentCalls(t *testing.T) {
 		"devcouncil_find_files":    {"pattern": "*.go"},
 		"devcouncil_list_dir":      {"path": "."},
 		codeToolName:               {"kind": "explore", "query": "Needle"},
-		"devcouncil_graph_query":   {"query": "Needle"},
-		"devcouncil_graph_context": {"files": []string{"a.go"}},
-		"devcouncil_code_dead":     {},
+		"devcouncil_code_advanced": {"kind": "dead"},
 		"devcouncil_git_status":    {},
 		"devcouncil_git_log":       {},
 		"devcouncil_git_show":      {},

@@ -9,31 +9,70 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 )
 
-func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
+func TestCodeToolSplitIntoCoreAndAdvanced(t *testing.T) {
 	r := &Registry{session: &Session{}}
-	tl := r.codeTool()
-	var schema struct {
-		Properties struct {
-			Kind struct {
-				Enum []string `json:"enum"`
-			} `json:"kind"`
-		} `json:"properties"`
+	coreTool := r.codeTool()
+	if !coreTool.ReadOnly || !coreTool.Batchable {
+		t.Fatalf("devcouncil_code must be ReadOnly and Batchable: %+v", coreTool)
 	}
-	if err := json.Unmarshal(tl.Schema.InputSchema, &schema); err != nil {
-		t.Fatalf("unmarshal code tool schema: %v", err)
+	var coreSchema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
 	}
-	want := []string{
-		"explore", "impact", "trace", "affected", "ask_evidence",
+	if err := json.Unmarshal(coreTool.Schema.InputSchema, &coreSchema); err != nil {
+		t.Fatalf("unmarshal core code tool schema: %v", err)
+	}
+	if len(coreSchema.Properties) != 6 {
+		t.Errorf("devcouncil_code has %d properties, want 6: %v", len(coreSchema.Properties), coreSchema.Properties)
+	}
+	var coreKind struct {
+		Enum []string `json:"enum"`
+	}
+	if err := json.Unmarshal(coreSchema.Properties["kind"], &coreKind); err != nil {
+		t.Fatalf("unmarshal core kind enum: %v", err)
+	}
+	wantCore := []string{"explore", "impact", "trace", "affected", "ask_evidence"}
+	if !slices.Equal(coreKind.Enum, wantCore) {
+		t.Errorf("devcouncil_code enum = %v, want %v", coreKind.Enum, wantCore)
+	}
+	marshalledCore, err := json.Marshal(coreTool.Schema)
+	if err != nil {
+		t.Fatalf("marshal core schema: %v", err)
+	}
+	if len(marshalledCore) >= 2379/2 {
+		t.Errorf("devcouncil_code schema size = %d bytes, want < %d bytes (half of 2,379)", len(marshalledCore), 2379/2)
+	}
+
+	advTool := r.codeAdvancedTool()
+	if !advTool.ReadOnly || !advTool.Batchable || !advTool.Extended {
+		t.Fatalf("devcouncil_code_advanced must be ReadOnly, Batchable, and Extended: %+v", advTool)
+	}
+	var advSchema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(advTool.Schema.InputSchema, &advSchema); err != nil {
+		t.Fatalf("unmarshal advanced code tool schema: %v", err)
+	}
+	if _, hasIncludeExempt := advSchema.Properties["include_exempt"]; !hasIncludeExempt {
+		t.Error("devcouncil_code_advanced schema missing include_exempt property for kind=dead")
+	}
+	var advKind struct {
+		Enum []string `json:"enum"`
+	}
+	if err := json.Unmarshal(advSchema.Properties["kind"], &advKind); err != nil {
+		t.Fatalf("unmarshal advanced kind enum: %v", err)
+	}
+	wantAdv := []string{
 		"blast", "suspects", "skeleton", "literals", "doc_drift",
-		"routes", "api_impact", "cypher", "preview",
+		"routes", "api_impact", "cypher", "preview", "dead",
 	}
-	for _, k := range want {
-		if !slices.Contains(schema.Properties.Kind.Enum, k) {
-			t.Errorf("devcouncil_code schema missing kind %q (got %v)", k, schema.Properties.Kind.Enum)
-		}
+	if !slices.Equal(advKind.Enum, wantAdv) {
+		t.Errorf("devcouncil_code_advanced enum = %v, want %v", advKind.Enum, wantAdv)
 	}
-	if len(schema.Properties.Kind.Enum) != len(want) {
-		t.Errorf("devcouncil_code enum has %d kinds, want %d: %v", len(schema.Properties.Kind.Enum), len(want), schema.Properties.Kind.Enum)
+
+	// navigationTools registers only devcouncil_code and devcouncil_code_advanced (zero legacy tools).
+	nav := r.navigationTools()
+	if len(nav) != 2 || nav[0].Schema.Name != "devcouncil_code" || nav[1].Schema.Name != "devcouncil_code_advanced" {
+		t.Errorf("navigationTools() = %d tools, want only [devcouncil_code, devcouncil_code_advanced]", len(nav))
 	}
 
 	// ask_evidence validates cleanly through codeQueryFor.

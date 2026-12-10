@@ -146,14 +146,14 @@ func TestSpawnSubagentsHonoursAPerTaskType(t *testing.T) {
 		EnableWriteTools: true,
 	})
 
-	res := f.call("devcouncil_spawn_subagents", map[string]any{
-		"tasks": []map[string]any{
-			{"label": "typed", "prompt": "do it", "type": "worker"},
-			{"label": "untyped", "prompt": "do it too"},
+	res := f.call("devcouncil_invoke_subagent", map[string]any{
+		"subagents": []map[string]any{
+			{"role": "typed", "prompt": "do it", "type_name": "worker"},
+			{"role": "untyped", "prompt": "do it too"},
 		},
 	})
 	if res.IsError {
-		t.Fatalf("spawn_subagents failed: %s", res.Text)
+		t.Fatalf("invoke_subagent failed: %s", res.Text)
 	}
 
 	seen := map[string]SubAgentRequest{}
