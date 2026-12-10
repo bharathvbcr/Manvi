@@ -11,6 +11,15 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
+// uncompactableMessages is a history with no tool results whose user text is
+// textChars long, so neither Pass 1 nor Pass 2 has anything eligible to shorten.
+func uncompactableMessages(textChars int) []llm.Message {
+	body := strings.Repeat("a long user specification.\n", textChars/27+1)[:textChars]
+	return []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: body}}},
+	}
+}
+
 // overflowMessages is a history with one tool result whose body is resultChars
 // long. With protected false the result sits outside ProtectedTail, so
 // compaction may shorten it; with protected true it sits inside, so compaction
@@ -111,7 +120,7 @@ const hugeSystem = 60000
 func TestInsufficientCompactionSetsTheFlag(t *testing.T) {
 	t.Run("empty plan", func(t *testing.T) {
 		h := overflowLoop(t, hugeSystem, nil)
-		if _, err := h.loop.compact(overflowMessages(40000, true)); err != nil {
+		if _, err := h.loop.compact(uncompactableMessages(40000)); err != nil {
 			t.Fatal(err)
 		}
 		if countEvents(h, session.ToolResultCompacted) != 0 {
@@ -182,17 +191,16 @@ func TestInsufficientCompactionSetsTheFlag(t *testing.T) {
 func TestFlagSurvivesALaterStepThatFitsButNotALaterTurn(t *testing.T) {
 	h := overflowLoop(t, 100, []replay.Turn{textTurn("done")})
 
-	// Compaction plans over the history the log holds, by call id and order. The
-	// log holds a small c1 so the later turn really fits; the message handed in
-	// carries the same result, too big, as the stage under test would see it.
-	logHistory(t, h, overflowMessages(100, true))
-	if _, err := h.loop.compact(overflowMessages(200000, true)); err != nil { // does not fit
+	// Non-tool text cannot be shortened by either pass, so the oversized
+	// history overflows and sets the flag; the later small history fits without
+	// clearing it.
+	if _, err := h.loop.compact(uncompactableMessages(200000)); err != nil { // does not fit
 		t.Fatal(err)
 	}
 	if !h.loop.overflowed {
 		t.Fatal("fixture error: step 1 should have overflowed")
 	}
-	if _, err := h.loop.compact(overflowMessages(100, true)); err != nil { // fits
+	if _, err := h.loop.compact(uncompactableMessages(100)); err != nil { // fits
 		t.Fatal(err)
 	}
 	if !h.loop.overflowed {
@@ -213,6 +221,7 @@ func TestFlagSurvivesALaterStepThatFitsButNotALaterTurn(t *testing.T) {
 // cannot disagree about whether this turn overflowed.
 func TestBouncedTurnReportsOverflowOnOutcomeAndLog(t *testing.T) {
 	h := overflowLoop(t, hugeSystem, []replay.Turn{textTurn("first"), textTurn("second")})
+	h.loop.cfg.MaxCheckpointBounces = MaxCheckpointBounces
 	asked := 0
 	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
 		asked++
@@ -239,7 +248,7 @@ func TestBouncedTurnReportsOverflowOnOutcomeAndLog(t *testing.T) {
 // A cancelled turn must not leave the flag behind for the next one.
 func TestCancelledOverflowingTurnDoesNotPoisonTheNext(t *testing.T) {
 	h := overflowLoop(t, 100, []replay.Turn{textTurn("done")})
-	if _, err := h.loop.compact(overflowMessages(200000, true)); err != nil {
+	if _, err := h.loop.compact(uncompactableMessages(200000)); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

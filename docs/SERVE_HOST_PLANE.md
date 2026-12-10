@@ -41,7 +41,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `serve.status` / `serve.stop_all` / `serve.takeover` (optional, socket mode only) | Registered only by `manvi serve --listen`, so a stdio server's `hello.ops` is unchanged. `serve.status` reports the server's `owner_id` (`manvi-{pid}-{nanos}-{token}`), its pid, whether the asking connection is the controller, the live managed jobs and the idle period; `serve.stop_all {wait_ms?}` cancels every live managed job and says which ended and which are still ending; `serve.takeover` replaces the controlling client. See [Socket-served mode](#socket-served-mode-manvi-serve---listen). |
 | `devmap.status` | Reports devmap host-contract, schema, readiness, freshness, coverage gaps, and command capabilities. |
 | `devmap.query` | Runs a bounded `explore`, `impact`, `trace`, or `affected` query and preserves the producer's completeness envelope. |
-| `work.scan.gaps` / `work.scan.get` / `work.scan.cancel` (with `work.*`) | `work.scan.gaps {repo_root, since?, max_proposals?}` claims a no-model repository gap scan and answers at once with a `scan_id`; `work.scan.get {scan_id}` reads its `coverage`, `complete` flag and `proposals` (each with a `fingerprint`, a `new`/`known`/`attached` status and, for dead code, both signals); `work.scan.cancel` stops it. `repo_root` must be absolute, free of symlinks and the top of a git work tree, else `E_BAD_REQUEST`; an unbuilt or degraded DevMap index is refused with `E_DEPENDENCY` naming `devmap status`. The scan never writes the board: the host files a proposal with its `scan:<fp>` label and the `manvi-scan:` description line. Later scans dedupe on the label alone, because item cards omit descriptions; the description line is a trace for people and is not read back. Only open cards hold a finding (`archived:false` and not Done), so a finished or archived card does not silence a gap that has come back. `work.scan.cancel` frees the root at once: a `work.scan.gaps` for it afterwards starts a new scan, while the cancelled one, if still unwinding, keeps counting against the limit of two concurrent scans (`E_BUSY`, retryable). The claim is in-process (it does not survive a sidecar restart). |
+| `work.scan.gaps` / `work.scan.get` / `work.scan.cancel` (with `work.*`) | `work.scan.gaps {repo_root, since?, max_proposals?}` claims a no-model repository gap scan and answers at once with a `scan_id`; `work.scan.get {scan_id}` reads its `coverage`, `complete` flag and `proposals` (each with a `fingerprint`, a `new`/`known`/`attached` status and, for dead code, both signals); `work.scan.cancel` stops it. `repo_root` must be absolute, free of symlinks and the top of a git work tree, else `E_BAD_ROOT`; an unbuilt or degraded DevMap index is refused with `E_DEPENDENCY` naming `devmap status`. The scan never writes the board: the host files a proposal with its `scan:<fp>` label and the `manvi-scan:` description line. Later scans dedupe on the label alone, because item cards omit descriptions; the description line is a trace for people and is not read back. Only open cards hold a finding (`archived:false` and not Done), so a finished or archived card does not silence a gap that has come back. `work.scan.cancel` frees the root at once: a `work.scan.gaps` for it afterwards starts a new scan, while the cancelled one, if still unwinding, keeps counting against the limit of two concurrent scans (`E_BUSY`, retryable). The claim is in-process (it does not survive a sidecar restart). |
 | `work.*` (opt-in, 77 ops) | Persistent profile workspaces, repositories, task CRUD, scoped boards, decisions, attention tracking, task organization/suggestions, editable enhancement proposals and acceptance/refine/undo, notifications, durable automatic settings/queue/preparation, store compact/upgrade, revisions and events; enabled by `--workbench-db`. The configured CLI host provides asynchronous `work.enhancements.generate`, coalesced `work.enhancements.wake`, cached coordinator status through `work.enhancements.worker`, and selection metadata through `work.enhancements.configuration`. The host-only one-shot completion `work.assist.complete` (own `assist` lane, at most two in flight, no shared enhancement slot) serves the host's AI features on the same selection; see [Workbench](WORKBENCH.md#assist-completion). Model resolution uses `resolveModelFor` matching `run`; enhancement ops check only the main tier, omit sampling parameters when rejected by the model (`RejectsSampling`), and automatic enhancements never spend on default-origin models without an explicit operator choice (pausing with `model_source: "default"`). `work.verify.task` claims and answers at once, then verifies a board item on a job context of its own (changed paths from git with `--no-textconv --no-ext-diff`, the operator's verification command and rigor gates, DevMap-affected tests, and a read-only critic on the `advisor` tier through `agents.Route` scoring each stored acceptance criterion; degrading gracefully if the advisor tier profile is unrunnable) and records a `passed`/`failed`/`degraded` verdict as dc-store evidence; `work.verify.get` reads it. A retry with the same `request_id` replays the record and never re-runs the critic; the request carries no command and no path list. Committed text saves wake automatic work; data/configuration reads do not start inference. Managed agents (Codex, Claude, Antigravity ACP) use host-only `work.runs.managed.prepare`, `activate`, `continue`, `follow`, `stop`, and `wake` operations; preparation returns protocol version 2 without initializing a thread, and activation records native process identity before the handshake and task turn. See [Workbench](WORKBENCH.md) and `contracts/serve.ops.schema.json`. |
 
 ---
@@ -81,15 +81,18 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 ### Deep devmap queries
 
-The stock `manvi serve` command installs the devmap module with the repository
-root discovered by Manvi and the binary selected by `MANVI_MAP_BINARY` (or
-`devmap` on `PATH`). The process boundary enforces its own timeout and output
-cap because devmap has no timeout flag. Kernel `budget`, `depth`, target-count,
-confidence, and rung bounds are validated before the process starts.
+The stock `manvi serve` command installs `serve.DevmapModule` backed by a bounded
+`serve.NewWarmDevmapPool` using the binary selected by `MANVI_MAP_BINARY` (or
+`devmap` on `PATH`). Every `devmap.status` and `devmap.query` request must pass
+an explicit `root` (absolute, free of symlinks, and the top of a git work tree);
+missing or invalid roots return `E_BAD_ROOT`. The process boundary enforces its
+own timeout and output cap because devmap has no timeout flag. Kernel `budget`,
+`depth`, target-count, confidence, and rung bounds are validated before the
+process starts.
 
 ```json
-{"id":"map-1","op":"devmap.status","params":{}}
-{"id":"map-2","op":"devmap.query","params":{"kind":"impact","query":"Router","depth":3,"budget":2000,"min_rung":"high"}}
+{"id":"map-1","op":"devmap.status","params":{"root":"/abs/repo"}}
+{"id":"map-2","op":"devmap.query","params":{"root":"/abs/repo","kind":"impact","query":"Router","depth":3,"budget":2000,"min_rung":"high"}}
 ```
 
 `devmap.query` returns `data`, the producer's JSON object unchanged, and
@@ -125,10 +128,13 @@ one, which prevents a misspelling from creating a parallel path. The `hello`
 operation is reserved and cannot be replaced.
 
 ```go
+devmapPool := serve.NewWarmDevmapPool(binary)
+defer func() { _ = devmapPool.Close() }()
+
 srv := serve.New(stdout, serve.Options{
     HardRules: true,
     Modules: []serve.Module{
-        serve.DevmapModule{Client: devmap.New(binary, repositoryRoot)},
+        serve.DevmapModule{ForRoot: func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }},
         hostModule,
     },
 })
@@ -152,8 +158,12 @@ weakened setting on stderr.
   "id": "req-2",
   "op": "policy.check.file",
   "params": {
+    "root": "/abs/repo",
     "path": "src/helper.go",
-    "task_id": "TASK-001"
+    "scope": {
+      "task_id": "TASK-001",
+      "planned_files": ["src/helper.go"]
+    }
   }
 }
 ```
@@ -164,13 +174,22 @@ weakened setting on stderr.
   "id": "req-2",
   "ok": true,
   "result": {
-    "decision": "allow",
-    "outcome": "Passed",
+    "action": "allow",
     "rule": "",
-    "reason": ""
+    "severity": "none",
+    "reason": "File change is allowed.",
+    "target": "src/helper.go",
+    "task_id": "TASK-001"
   }
 }
 ```
+
+`root` and `path` are required (`E_BAD_REQUEST` if either is missing). `scope`
+is optional: under the default `host` posture (`PostureHost`), omitting `scope`
+demotes taskless soft denials (`task.absent`) to `action: "allow"` with
+`demoted` set while still enforcing hard rules; supplying `scope` evaluates
+scope rules (`scope.unplanned`, `task.forbidden_change`, etc.) without
+demotion.
 
 ---
 
@@ -182,8 +201,11 @@ weakened setting on stderr.
   "id": "req-3",
   "op": "policy.check.command",
   "params": {
-    "command": "rm -rf /",
-    "task_id": "TASK-001"
+    "root": "/abs/repo",
+    "command": "git push --force origin main",
+    "scope": {
+      "task_id": "TASK-001"
+    }
   }
 }
 ```
@@ -194,13 +216,22 @@ weakened setting on stderr.
   "id": "req-3",
   "ok": true,
   "result": {
-    "decision": "block",
-    "outcome": "Blocked",
-    "rule": "command.destructive",
-    "reason": "command violates destructive command safety filter"
+    "action": "deny",
+    "rule": "command.force_push",
+    "severity": "hard",
+    "reason": "Force pushes are not allowed.",
+    "target": "git push --force origin main",
+    "task_id": "TASK-001"
   }
 }
 ```
+
+`root` is optional for plain commands and required only when the command
+contains a file redirection (omitting `root` on a redirecting command returns
+`E_BAD_REQUEST`). Under the default `host` posture (`PostureHost`), soft
+allowlist denials (`command.not_allowed`) are demoted to `action: "allow"` with
+`demoted` set unless `enforce_allowlist: true`, while hard command rules and
+redirection checks against a declared `scope` are enforced without demotion.
 
 ---
 

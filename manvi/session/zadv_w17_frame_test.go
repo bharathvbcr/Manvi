@@ -82,8 +82,8 @@ func TestAdvW17GrowthFromNothingStripsPreFrameReasoningAtEveryTrimPlacement(t *t
 			var head struct {
 				Version int `json:"manvi_session"`
 			}
-			if err := json.Unmarshal(raw, &head); err != nil || head.Version != FormatVersion || FormatVersion != 1 {
-				t.Fatalf("pre=%d post=%d: file version %d (FormatVersion %d), want 1", pre, post, head.Version, FormatVersion)
+			if err := json.Unmarshal(raw, &head); err != nil || head.Version != FormatVersion || FormatVersion != 2 {
+				t.Fatalf("pre=%d post=%d: file version %d (FormatVersion %d), want 2", pre, post, head.Version, FormatVersion)
 			}
 			restored, _, err := NewStore(store.Dir()).Load(id)
 			if err != nil {

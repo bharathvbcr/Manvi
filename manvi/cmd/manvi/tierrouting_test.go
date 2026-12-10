@@ -120,6 +120,7 @@ func TestTheCheckpointCriticIsAReadOnlyAdvisor(t *testing.T) {
 	s, _ := newSensor(t, &fakeVerifier{report: devcouncil.PathReport{
 		Verdict: devcouncil.VerdictFailed, Findings: []string{"still broken"},
 	}})
+	s.flags = autoCriticFlags(t)
 	s.runner = r
 	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
 	if err := s.check(context.Background(), e); err != nil {
@@ -396,6 +397,7 @@ func TestTheCheckpointCriticRunsOverTheNativeSurface(t *testing.T) {
 	s, _ := newSensor(t, &fakeVerifier{report: devcouncil.PathReport{
 		Verdict: devcouncil.VerdictFailed, Findings: []string{"still broken"},
 	}})
+	s.flags = autoCriticFlags(t)
 	s.runner, s.roles = runner, native.Roles()
 	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
 	if err := s.check(context.Background(), e); err != nil {

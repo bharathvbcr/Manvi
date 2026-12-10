@@ -273,12 +273,12 @@ var operatorScopeRules = []operatorScopeRule{
 		},
 	},
 	{
-		matches: func(key string) bool { return key == execContainmentKey },
+		matches: isExecContainmentKey,
 		refusal: func(path string, keys []string) error {
-			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether agent-authored shell commands "+
-				"are denied the repository's secret files, and this file ships with a clone and can be written by an "+
-				"agent under a relaxed posture. Remove that line; set it with %s or 'manvi flags set %s MODE'",
-				path, execContainmentKey, flags.EnvKey(execContainmentKey), execContainmentKey)
+			return fmt.Errorf("%s sets %s, which is operator scope: it controls OS containment of shell and verify "+
+				"commands over the repository's secret files, and this file ships with a clone and can be written by an "+
+				"agent under a relaxed posture. Remove those lines; set %s with %s or 'manvi flags set %s VALUE'",
+				path, strings.Join(keys, ", "), keys[0], flags.EnvKey(keys[0]), keys[0])
 		},
 	},
 	{
@@ -287,6 +287,16 @@ var operatorScopeRules = []operatorScopeRule{
 			return fmt.Errorf("%s sets %s, which is operator scope: it decides which tools the agent is offered, "+
 				"and this file ships with a clone and can be written by an agent under a relaxed posture. "+
 				"Remove those lines; set %s with %s or 'manvi flags set %s VALUE'",
+				path, strings.Join(keys, ", "), keys[0], flags.EnvKey(keys[0]), keys[0])
+		},
+	},
+	{
+		matches: isCheckpointKey,
+		refusal: func(path string, keys []string) error {
+			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether the end-of-turn checkpoint "+
+				"bounces a turn or dispatches a critic sub-agent, and this file ships with a clone and can be "+
+				"written by an agent under a relaxed posture. Remove those lines; set %s with %s or "+
+				"'manvi flags set %s VALUE'",
 				path, strings.Join(keys, ", "), keys[0], flags.EnvKey(keys[0]), keys[0])
 		},
 	},
@@ -305,7 +315,14 @@ var operatorScopeRules = []operatorScopeRule{
 
 // isToolOfferingKey matches the settings that choose which tools a turn offers.
 func isToolOfferingKey(key string) bool {
-	return key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey
+	return key == toolSurfaceKey || key == toolProfileKey || key == toolIdleTurnsKey ||
+		key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey || key == scriptToolKey || key == debateToolKey
+}
+
+// isCheckpointKey matches the settings that govern end-of-turn checkpoint
+// bouncing and automatic critic dispatch.
+func isCheckpointKey(key string) bool {
+	return key == checkpointBouncesKey || key == checkpointAutoCriticKey
 }
 
 // refuseEndpointKeys is the refusal for endpoint keys set in the repository file.

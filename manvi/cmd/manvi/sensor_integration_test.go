@@ -23,6 +23,11 @@ import (
 
 func replayLoop(t *testing.T, turns []replay.Turn) (*agent.Loop, *bus.Bus, *session.Log, *tools.Registry) {
 	t.Helper()
+	return replayLoopWithBounces(t, turns, 0)
+}
+
+func replayLoopWithBounces(t *testing.T, turns []replay.Turn, maxBounces int) (*agent.Loop, *bus.Bus, *session.Log, *tools.Registry) {
+	t.Helper()
 	b := bus.New()
 	log := session.NewLog()
 	registry := tools.NewRegistry(b)
@@ -38,7 +43,8 @@ func replayLoop(t *testing.T, turns []replay.Turn) (*agent.Loop, *bus.Bus, *sess
 	loop, err := agent.NewLoop(agent.Config{
 		Provider: provider, Model: "m",
 		SystemPrompt: "you are a builder", MaxSteps: 12, MaxTokens: 1024,
-		AssertInvariant: true,
+		AssertInvariant:      true,
+		MaxCheckpointBounces: maxBounces,
 	}, b, log, registry)
 	if err != nil {
 		t.Fatal(err)
@@ -88,11 +94,11 @@ func registerFakeWrite(t *testing.T, registry *tools.Registry) {
 // A failing check bounces the turn, the model gets the findings as a harness
 // message, and the verdict reaches the outcome — where the run summary reads it.
 func TestSensorEndToEndBouncesAndReportsThroughTheLoop(t *testing.T) {
-	loop, b, log, registry := replayLoop(t, []replay.Turn{
+	loop, b, log, registry := replayLoopWithBounces(t, []replay.Turn{
 		replayToolCall("c1", "write", `{"path":"a.go"}`),
 		replayText("done"),
 		replayText("fixed it"),
-	})
+	}, agent.MaxCheckpointBounces)
 	registerFakeWrite(t, registry)
 
 	// Fails the first look and passes the second: the shape the bounce exists
@@ -236,7 +242,7 @@ func TestSensorEndToEndStopsAtTheBounceCap(t *testing.T) {
 	for range 6 {
 		turns = append(turns, replayText("done"))
 	}
-	loop, b, log, registry := replayLoop(t, turns)
+	loop, b, log, registry := replayLoopWithBounces(t, turns, agent.MaxCheckpointBounces)
 	registerFakeWrite(t, registry)
 
 	if err := attachSensor(b, &sensor{
@@ -269,5 +275,52 @@ func TestSensorEndToEndStopsAtTheBounceCap(t *testing.T) {
 	}
 	if !said {
 		t.Fatal("the run summary did not report that the check was never satisfied")
+	}
+}
+
+// With default MaxCheckpointBounces (0), VerifyPaths still runs and logs a
+// VerifyReport on failure, while out.Bounces stays 0 and the turn does not
+// bounce or dispatch a critic.
+func TestSensorEndToEndDefaultZeroBouncesStillVerifiesAndLogs(t *testing.T) {
+	loop, b, log, registry := replayLoop(t, []replay.Turn{
+		replayToolCall("c1", "write", `{"path":"a.go"}`),
+		replayText("done"),
+	})
+	registerFakeWrite(t, registry)
+
+	verifier := &fakeVerifier{report: devcouncil.PathReport{
+		Verdict:  devcouncil.VerdictFailed,
+		Findings: []string{"a.go: lint failed"},
+		Examined: []string{"a.go"},
+	}}
+	runner := &fakeRunner{result: devcouncil.SubAgentResult{Summary: "should not run"}}
+	if err := attachSensor(b, &sensor{native: verifier, log: log, runner: runner}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "fix a.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Sensor != agent.SensorFailed {
+		t.Fatalf("Outcome.Sensor = %q, want failed", out.Sensor)
+	}
+	if out.Bounces != 0 {
+		t.Fatalf("Outcome.Bounces = %d, want 0", out.Bounces)
+	}
+	if out.BouncesExhausted {
+		t.Fatal("Outcome.BouncesExhausted = true when bouncing is disabled")
+	}
+	if verifier.calls != 1 {
+		t.Fatalf("VerifyPaths calls = %d, want 1", verifier.calls)
+	}
+	if runner.calls != 0 {
+		t.Fatalf("critic calls = %d, want 0", runner.calls)
+	}
+	if got := reports(t, log); len(got) != 1 || got[0].Verdict != "failed" {
+		t.Fatalf("VerifyReports = %+v, want 1 failed report", got)
 	}
 }

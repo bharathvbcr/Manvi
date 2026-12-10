@@ -35,6 +35,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -43,9 +44,12 @@ import (
 // rewrite the messages or reject the step entirely — compaction and steering
 // both live here.
 type PreStep struct {
-	Ctx      context.Context
-	Turn     int
-	Step     int
+	Ctx  context.Context
+	Turn int
+	Step int
+	// Messages is a read-only projection view of the log's history. Listeners
+	// may replace or reslice Messages, but must treat message blocks and byte
+	// slices as read-only and copy-on-write before editing.
 	Messages []llm.Message
 	// Reject, when set, abandons the step without spending it.
 	Reject error
@@ -182,8 +186,9 @@ type TurnStopping struct {
 
 	// Inject, when a listener sets it, is appended to the log as a message from
 	// the harness and the turn takes another step. Bounded by
-	// MaxCheckpointBounces per turn; past that the loop ignores it and closes,
-	// recording BouncesExhausted rather than pretending the turn was clean.
+	// Config.MaxCheckpointBounces per turn (default 0, meaning no bounces); past
+	// that the loop ignores it and closes, recording BouncesExhausted when
+	// bouncing was enabled rather than pretending the turn was clean.
 	Inject string
 	// Verdict is what the listener's check concluded, carried onto the outcome
 	// so no face can render a failed check as a completed turn. A listener that
@@ -232,8 +237,8 @@ const (
 	SensorInterrupted SensorVerdict = "interrupted"
 )
 
-// MaxCheckpointBounces is how many times one turn may be sent back for another
-// step by the terminal checkpoint.
+// MaxCheckpointBounces is the recommended opt-in bounce cap when an operator
+// enables terminal-checkpoint repair bounces via Config.MaxCheckpointBounces.
 //
 // Two. The shape it is sized for is the one the bench produces: a check fails,
 // the model is told what failed and fixes it, the check runs again. A third
@@ -304,10 +309,12 @@ type Config struct {
 	MaxTokens int
 	// ReadOnly offers only non-mutating tools, for search agents.
 	ReadOnly bool
+	// ToolSurface selects the mutually exclusive tool surface mode for this turn:
+	// Full, Dynamic, or CoreOnly. Empty falls back to CoreToolsOnly (if set),
+	// dynamic registry state (if enabled), or Full.
+	ToolSurface tools.ToolSurfaceMode
 	// CoreToolsOnly omits tools marked Extended — task lifecycle, code graph,
-	// sub-agent dispatch. It removes capability as well as tokens, so it is a
-	// deliberate choice for a model that picks badly from a long list rather
-	// than something to turn on for the saving alone.
+	// sub-agent dispatch. Deprecated in favor of ToolSurface = ToolSurfaceModeCoreOnly.
 	CoreToolsOnly bool
 	// ChatOnly offers the model no tools. The native tool set is still
 	// constructed, so Session, RepoReader, and Roles stay available; an empty
@@ -319,8 +326,13 @@ type Config struct {
 	AssertInvariant bool
 	// SerialLookups is what the loop does when consecutive steps each make a
 	// single read-only lookup while devcouncil_batch is offered. Empty means
-	// SerialLookupsRefuse; see agent/batch.go.
+	// SerialLookupsOff; see agent/batch.go.
 	SerialLookups SerialLookups
+	// MaxCheckpointBounces bounds how many times one turn may be sent back for
+	// another step by a terminal checkpoint listener setting TurnStopping.Inject.
+	// Zero (the default) disables auto-bouncing while keeping end-of-turn
+	// verification and verdict logging active.
+	MaxCheckpointBounces int
 	// Price, when set, prices one response's usage in nano-USD. Nil means the
 	// model has no price table here, and every step is counted as unpriced.
 	//
@@ -328,6 +340,11 @@ type Config struct {
 	// switch rates on the size of a single request's prompt: two short requests
 	// priced as their sum would be charged at the long-prompt rate.
 	Price func(llm.Usage) (int64, error)
+	// Calibrator, when non-nil, carries token-estimate calibration across
+	// turns of the same session so turn 2+ step 1 compaction sees the
+	// tokenizer ratio learned in earlier turns instead of resetting to 1.0.
+	// Nil allocates a fresh per-loop calibrator.
+	Calibrator *Calibrator
 }
 
 // RepeatLimit is the maximum number of times an identical tool call may run
@@ -387,8 +404,8 @@ type Loop struct {
 	effort string
 	// calib corrects the token estimator against the counts the server
 	// reports, so the budget converges on the tokenizer's answer instead of a
-	// heuristic's.
-	calib Calibrator
+	// heuristic's. Never nil after NewLoop returns.
+	calib *Calibrator
 	// lastEstimate is what the harness thought the request it just sent would
 	// cost, held so the server's reply can be compared against it.
 	lastEstimate int
@@ -424,6 +441,17 @@ type Loop struct {
 	// wire is the conversation's wire frame as the turn settled it, empty on a
 	// provider whose thinking is not bound to the history. See wireframe.go.
 	wire session.WireState
+	// pendingShown holds Result.OnShown callbacks from tool results recorded in
+	// the preceding step that have not yet been shown to the model. Compaction
+	// drops any entry whose result it shortens before the model sees it; step
+	// commits the rest once the request containing them has been sent.
+	pendingShown []pendingShown
+}
+
+type pendingShown struct {
+	callID llm.CallID
+	seq    int
+	fn     func()
 }
 
 // NewLoop builds a driver.
@@ -443,10 +471,18 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	if !serialLookupModes[cfg.SerialLookups] {
 		return nil, fmt.Errorf("agent: SerialLookups %q is not off, note or refuse", cfg.SerialLookups)
 	}
+	if cfg.MaxCheckpointBounces < 0 {
+		return nil, fmt.Errorf("agent: MaxCheckpointBounces %d must not be negative", cfg.MaxCheckpointBounces)
+	}
 
 	plan, err := planEffort(cfg)
 	if err != nil {
 		return nil, err
+	}
+
+	calib := cfg.Calibrator
+	if calib == nil {
+		calib = &Calibrator{}
 	}
 
 	l := &Loop{
@@ -454,6 +490,7 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 		repeats:    newRepeatTracker(),
 		effortPlan: plan,
 		effort:     cfg.Effort, // openingEffort, before the Loop exists
+		calib:      calib,
 	}
 
 	// Compaction runs in the pre-step waterfall, but it does not rewrite the
@@ -462,6 +499,10 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	// for why that is load-bearing rather than tidy.
 	if b != nil {
 		if _, err := bus.OnWaterfall(b, func(e PreStep, next bus.Next[PreStep]) PreStep {
+			if e.Ctx != nil && e.Ctx.Err() != nil {
+				e.Reject = e.Ctx.Err()
+				return next(e)
+			}
 			messages, err := l.compact(e.Messages)
 			if err != nil {
 				e.Reject = err
@@ -512,6 +553,56 @@ func (l *Loop) Budget() Budget {
 	return Budget{ContextWindow: window, ReservedOutput: reserved, Overhead: templateOverhead}
 }
 
+const (
+	// minToolResultCapBytes is the floor below which a single tool result is
+	// never capped, even on a tiny or heavily-loaded context window.
+	minToolResultCapBytes = 4 << 10
+	// baseToolResultCapCeiling is the ceiling for a 32K context window; larger
+	// windows scale up to maxToolResultCapBytes.
+	baseToolResultCapCeiling = 64 << 10
+	// maxToolResultCapBytes is the global upper bound on a single tool result.
+	maxToolResultCapBytes = 256 << 10
+	// toolResultCapFraction is the share of remaining threshold tokens that a
+	// single tool result may consume.
+	toolResultCapFraction = 0.35
+	// toolResultBytesPerToken is a conservative bytes-per-estimated-token
+	// factor for code and JSON tool outputs.
+	toolResultBytesPerToken = 3.0
+)
+
+// toolResultCapBytes computes the per-result byte cap from the loop's context
+// budget, static prompt and tool schemas, and tokenizer calibration ratio.
+func (l *Loop) toolResultCapBytes() int {
+	budget := l.Budget()
+	threshold := budget.Threshold()
+	staticTokens := prompt.EstimateTokens(l.cfg.SystemPrompt) + CountToolTokens(l.wireSchemas())
+	remainingTokens := threshold - l.calib.Calibrated(staticTokens)
+	if remainingTokens < 0 {
+		remainingTokens = 0
+	}
+
+	ratio := l.calib.Ratio()
+	capTokens := float64(remainingTokens) * toolResultCapFraction
+	capBytes := int((capTokens / ratio) * toolResultBytesPerToken)
+
+	window := budget.ContextWindow
+	if window > maxThreshold {
+		window = maxThreshold
+	}
+	ceiling := max(baseToolResultCapCeiling, window*2)
+	if ceiling > maxToolResultCapBytes {
+		ceiling = maxToolResultCapBytes
+	}
+
+	if capBytes < minToolResultCapBytes {
+		return minToolResultCapBytes
+	}
+	if capBytes > ceiling {
+		return ceiling
+	}
+	return capBytes
+}
+
 // compact plans, records and re-derives. It returns the history to send.
 //
 // On a provider that binds thinking to the history before it, a request that
@@ -550,7 +641,7 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	}
 	planned := messages
 	if !holds {
-		if planned, err = l.log.DeriveMessages(); err != nil {
+		if planned, err = l.log.DeriveMessagesView(); err != nil {
 			return nil, err
 		}
 	}
@@ -563,7 +654,7 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 		return nil, err
 	}
 
-	plan := PlanCompactionCalibrated(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, &l.calib, done...)
+	plan := PlanCompactionCalibrated(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, l.calib, done...)
 	if plan.Empty() {
 		if plan.Insufficient {
 			if err := l.reportOverflow(plan); err != nil {
@@ -580,6 +671,9 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	if err := plan.Apply(l.log); err != nil {
 		return nil, err
 	}
+	if len(l.pendingShown) > 0 {
+		l.dropCompactedShown(plan)
+	}
 	if plan.Insufficient {
 		if err := l.reportOverflow(plan); err != nil {
 			return nil, err
@@ -589,7 +683,58 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	// Re-derive rather than patching in place. The projection is the only
 	// thing that decides what a compaction means, and reading it back here is
 	// what guarantees the request and the log cannot disagree.
-	return l.log.DeriveMessages()
+	return l.log.DeriveMessagesView()
+}
+
+// dropCompactedShown removes pending OnShown callbacks for any tool result
+// shortened by plan before the model ever saw it.
+func (l *Loop) dropCompactedShown(plan CompactionPlan) {
+	var keys []llm.ResultKey
+	byCallID := make(map[llm.CallID]struct{})
+	for _, step := range plan.Steps {
+		if step.Occurrence > 0 {
+			keys = append(keys, llm.ResultKey{ID: step.ToolCallID, Occurrence: step.Occurrence})
+		} else {
+			byCallID[step.ToolCallID] = struct{}{}
+		}
+	}
+	bySeq := make(map[int]struct{}, len(keys))
+	if len(keys) > 0 {
+		seqs, err := l.log.ResultSeqs(keys)
+		if err != nil {
+			// Fail closed: if we cannot confirm which results were compacted,
+			// do not commit any pending read marks.
+			l.pendingShown = nil
+			return
+		}
+		for _, seq := range seqs {
+			bySeq[seq] = struct{}{}
+		}
+	}
+	kept := l.pendingShown[:0]
+	for _, p := range l.pendingShown {
+		if _, dropped := bySeq[p.seq]; dropped {
+			continue
+		}
+		if _, dropped := byCallID[p.callID]; dropped {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	l.pendingShown = kept
+}
+
+// commitPendingShown invokes deferred OnShown callbacks for tool results that
+// reached the model uncompacted and clears the pending list.
+func (l *Loop) commitPendingShown() {
+	if len(l.pendingShown) == 0 {
+		return
+	}
+	pending := l.pendingShown
+	l.pendingShown = nil
+	for _, p := range pending {
+		p.fn()
+	}
 }
 
 // reportServerSideOverflow records the overflow the server cannot fix. The
@@ -744,6 +889,19 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 	return err
 }
 
+func (l *Loop) toolSurfaceMode() tools.ToolSurfaceMode {
+	if l.cfg.ToolSurface != "" {
+		return l.cfg.ToolSurface
+	}
+	if l.cfg.CoreToolsOnly {
+		return tools.ToolSurfaceModeCoreOnly
+	}
+	if l.tools != nil && l.tools.IsDynamic() {
+		return tools.ToolSurfaceModeDynamic
+	}
+	return tools.ToolSurfaceModeFull
+}
+
 func (l *Loop) schemas() []llm.ToolSchema {
 	if l.cfg.ChatOnly {
 		return nil
@@ -751,28 +909,7 @@ func (l *Loop) schemas() []llm.ToolSchema {
 	if l.tools == nil {
 		return nil
 	}
-	if l.tools.IsDynamic() {
-		switch {
-		case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
-			return l.tools.ActiveCoreReadOnlySchemas()
-		case l.cfg.ReadOnly:
-			return l.tools.ActiveReadOnlySchemas()
-		case l.cfg.CoreToolsOnly:
-			return l.tools.ActiveCoreSchemas()
-		default:
-			return l.tools.ActiveSchemas()
-		}
-	}
-	switch {
-	case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
-		return l.tools.CoreReadOnlySchemas()
-	case l.cfg.ReadOnly:
-		return l.tools.ReadOnlySchemas()
-	case l.cfg.CoreToolsOnly:
-		return l.tools.CoreSchemas()
-	default:
-		return l.tools.Schemas()
-	}
+	return l.tools.SurfaceSchemas(l.toolSurfaceMode(), l.cfg.ReadOnly)
 }
 
 // Outcome summarises a completed turn.
@@ -955,6 +1092,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// a condition more requests will fix.
 	pauses := 0
 	for step := 1; ; step++ {
+		if err := ctx.Err(); err != nil {
+			return l.endedByError(ctx, &out, err)
+		}
 		// The budget, not the step number. They are the same for a turn that
 		// keeps getting somewhere, and the ceiling still cannot be exceeded
 		// either way, because the cheapest step costs 1.
@@ -1033,6 +1173,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		}
 		tally, err := l.dispatchCalls(ctx, &out, calls)
 		if err != nil {
+			if tally.ran > 0 {
+				l.chargeStep(&out, len(calls), tally)
+			}
 			return l.endedByError(ctx, &out, err)
 		}
 		l.chargeStep(&out, len(calls), tally)
@@ -1182,12 +1325,16 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	l.serialLookups = 0
 	l.overflowed = false
 	l.openCalls = nil
+	l.pendingShown = nil
 	turnEvent, err := l.log.Append(session.TurnStart, nil)
 	if err != nil {
 		return 0, err
 	}
 	l.turnOpen = true
 	currentTurn := turnEvent.Turn
+	if l.tools != nil {
+		l.tools.SetTurn(currentTurn)
+	}
 	// Before the first step, so a listener recording the pre-turn tree records
 	// it before anything can have changed. Its failure ends the turn: a
 	// listener that could not establish a baseline would otherwise have its
@@ -1224,8 +1371,11 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 // waterfall over it — which is where compaction, and the overflow record when
 // compaction cannot make history fit, happen. It opens the step in the log.
 func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// History is always projected from the log. There is no other source.
-	messages, err := l.log.DeriveMessages()
+	messages, err := l.log.DeriveMessagesView()
 	if err != nil {
 		return nil, err
 	}
@@ -1238,6 +1388,9 @@ func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, er
 	}
 	if pre.Reject != nil {
 		return nil, fmt.Errorf("agent: step %d rejected: %w", step, pre.Reject)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	messages = pre.Messages
 
@@ -1411,6 +1564,9 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		l.serialLookups = 0
 	}
 	for _, call := range calls {
+		if err := ctx.Err(); err != nil {
+			return tally, err
+		}
 		if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		}); err != nil {
@@ -1421,7 +1577,17 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		if refused {
 			tally.serialRefused = true
 		} else {
-			result = l.runCall(ctx, out, &tally, call)
+			var err error
+			result, err = l.runCall(ctx, out, &tally, call)
+			if err != nil {
+				if hasToolResult(result) {
+					out.ToolCalls++
+					if recErr := l.recordCall(out, call, result); recErr != nil {
+						return tally, recErr
+					}
+				}
+				return tally, err
+			}
 			if single {
 				result = l.noteSerialLookup(result)
 			}
@@ -1431,13 +1597,25 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		if err := l.recordCall(out, call, result); err != nil {
 			return tally, err
 		}
+		if err := ctx.Err(); err != nil {
+			return tally, err
+		}
 	}
 	return tally, nil
 }
 
+// hasToolResult reports whether a tools.Result carries output, policy state, or
+// recorded writes from a handler that ran, as opposed to the zero Result
+// returned when a call was cancelled before execution.
+func hasToolResult(r tools.Result) bool {
+	return r.Text != "" || len(r.Content) > 0 || r.IsError || len(r.Wrote) > 0 ||
+		r.Rule != "" || r.GrantID != "" || r.Demoted != "" || r.Widened != "" ||
+		len(r.Degraded) > 0 || r.Blocked || r.PipelinePanic != ""
+}
+
 // runCall runs one tool call, or refuses it because the turn is going in
 // circles, and returns the result the model will be shown.
-func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
 	var result tools.Result
 	repeat := l.repeats.seen(call.Name, call.Arguments)
 	switch {
@@ -1535,20 +1713,31 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		// Expanded here, not in a handler: every inner call has to pass the
 		// same offered-set, repeat and accounting path as a top-level one,
 		// and those live on the loop. See batch.go.
-		result = l.runBatch(ctx, out, tally, call)
+		return l.runBatch(ctx, out, tally, call)
 
 	case call.Name == tools.ScriptToolName:
 		// Expanded here for the same reason as the batch: every call the
 		// script makes passes the loop's own admission and accounting.
-		result = l.runScript(ctx, out, tally, call)
+		return l.runScript(ctx, out, tally, call)
 
 	default:
-		result = l.tools.Run(ctx, tools.Call{
+		// The view carries the budget-aware output cap; deferred-shown tells
+		// handlers the loop commits Result.OnShown itself (recordCall queues
+		// it on pendingShown) once the model receives the answer uncompacted.
+		callCtx := tools.WithView(tools.WithDeferredShown(ctx), tools.View{MaxBytes: l.toolResultCapBytes()})
+		var err error
+		result, err = l.tools.Run(callCtx, tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
+		if err != nil {
+			if hasToolResult(result) {
+				l.account(out, tally, call.Name, result)
+			}
+			return result, err
+		}
 		l.account(out, tally, call.Name, result)
 	}
-	return result
+	return result, nil
 }
 
 // account folds one call that actually ran into the step's tally and the
@@ -1627,7 +1816,7 @@ func (l *Loop) allows(name string) bool {
 // cannot deliver); otherwise the hint would point at something the model cannot
 // call.
 func (l *Loop) notOfferedText(name string) string {
-	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.cfg.ReadOnly && !l.cfg.CoreToolsOnly && l.tools != nil {
+	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.cfg.ReadOnly && l.toolSurfaceMode() == tools.ToolSurfaceModeDynamic && l.tools != nil {
 		if note, ok := l.tools.InactiveNote(name); ok {
 			return note
 		}
@@ -1647,10 +1836,18 @@ func (l *Loop) recordCall(out *Outcome, call llm.ToolCallBlock, result tools.Res
 		return err
 	}
 
-	if _, err := l.log.Append(session.ToolResult, session.ToolResultData{
+	ev, err := l.log.Append(session.ToolResult, session.ToolResultData{
 		ToolCallID: call.ID, Text: result.Text, Content: result.Content, IsError: result.IsError,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
+	}
+	if !result.IsError && result.OnShown != nil {
+		l.pendingShown = append(l.pendingShown, pendingShown{
+			callID: call.ID,
+			seq:    ev.Seq,
+			fn:     result.OnShown,
+		})
 	}
 	l.answered(call.ID)
 	return nil
@@ -1682,8 +1879,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 	// qualifications it also carries; under a disabled hard-rule set an
 	// enforcing soft rule can refuse a call whose Degraded list is not
 	// empty, and that is still a denial.
-	switch {
-	case result.PipelinePanic != "":
+	if result.PipelinePanic != "" {
 		// Ahead of Qualified: a stage that could not finish did not
 		// allow anything, and "allowed but not on the rules alone" is
 		// the opposite of what happened.
@@ -1702,22 +1898,42 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		}); err != nil {
 			return err
 		}
-	case result.Blocked:
-		out.Denied++
-		if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
-			ToolCallID: id, Tool: name,
-			Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
-		}); err != nil {
-			return err
+	} else {
+		// Multi-target tools (such as an all-servers MCP survey) attach one
+		// Denial per refused target. Recording result.Denials when non-empty
+		// and falling back to the scalar result.Blocked otherwise avoids
+		// double-counting when both are set.
+		if len(result.Denials) > 0 {
+			for _, d := range result.Denials {
+				out.Denied++
+				if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
+					ToolCallID: id, Tool: name,
+					Rule: d.Rule, Severity: d.Severity, Reason: d.Reason,
+				}); err != nil {
+					return err
+				}
+			}
+		} else if result.Blocked {
+			out.Denied++
+			if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
+				ToolCallID: id, Tool: name,
+				Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
+			}); err != nil {
+				return err
+			}
 		}
-	case result.Qualified():
-		out.Qualified++
-		if _, err := l.log.Append(session.PolicyQualified, session.QualificationData{
-			ToolCallID: id, Tool: name,
-			Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
-			Demoted: result.Demoted, Widened: result.Widened, Degraded: result.Degraded,
-		}); err != nil {
-			return err
+		// Keep PolicyQualified recording intact when a partial multi-target
+		// call has both qualified allows and target refusals, while still
+		// excluding fully blocked calls that also carry Degraded notes.
+		if !result.Blocked && result.Qualified() {
+			out.Qualified++
+			if _, err := l.log.Append(session.PolicyQualified, session.QualificationData{
+				ToolCallID: id, Tool: name,
+				Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
+				Demoted: result.Demoted, Widened: result.Widened, Degraded: result.Degraded,
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	if result.GrantID != "" {
@@ -1791,9 +2007,9 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// another model call on work nobody is waiting for. Checked before
 	// the listeners run rather than after, so a sensor that shells out
 	// is not started either.
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
 		l.markCheckpointMissed(out)
-		return true, nil
+		return true, err
 	}
 	checkpoint := &TurnStopping{
 		Turn: turn, Steps: out.Steps, Response: response,
@@ -1818,10 +2034,13 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// sensor that shells out is exactly the place a turn gets
 	// cancelled, and honouring an inject decided before the cancel
 	// would spend the model call the cancel was meant to stop.
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if l.cfg.MaxCheckpointBounces <= 0 {
 		return true, nil
 	}
-	if out.Bounces >= MaxCheckpointBounces {
+	if out.Bounces >= l.cfg.MaxCheckpointBounces {
 		// Still asking, out of budget. The turn ends, and the outcome
 		// says the check was not satisfied — the alternative is a turn
 		// that looks complete because the thing objecting to it ran out
@@ -2042,7 +2261,12 @@ func (l *Loop) step(ctx context.Context, messages []llm.Message) (llm.Response, 
 	if err != nil {
 		return llm.Response{}, err
 	}
-	return l.streamResponse(ctx, request)
+	resp, err := l.streamResponse(ctx, request)
+	if err != nil {
+		return llm.Response{}, err
+	}
+	l.commitPendingShown()
+	return resp, nil
 }
 
 // assembleRequest builds the request one step sends, shaped by the llm/request

@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -138,7 +141,7 @@ func TestASlashCommandForAnUnknownSessionIsAnError(t *testing.T) {
 // one line per outcome notice — here, the bounce the end-of-turn check made
 // and the output cap the first answer hit.
 func TestATurnReportsItsSpendAndOutcomeIntoTheTranscript(t *testing.T) {
-	h := tuiTurnHost(t, truncatedThenDone(), nil)
+	h := tuiTurnHost(t, truncatedThenDone(), map[string]string{checkpointBouncesKey: "2"})
 	sink := &capturingSink{}
 	h.sinks = func(string) ui.Sink { return sink }
 	if err := h.Submit(context.Background(), "S1", "answer me"); err != nil {
@@ -156,4 +159,113 @@ func TestATurnReportsItsSpendAndOutcomeIntoTheTranscript(t *testing.T) {
 			t.Errorf("report %d = %q, want it to mention %q", i, text, fragment)
 		}
 	}
+}
+
+// TestTUISessionCalibratorPersistsAcrossTurnsAndResetsOnDetach verifies that a
+// tuiSession hands the same *agent.Calibrator across consecutive Submit turns
+// and replaces it with a fresh uncalibrated instance when detach() runs.
+func TestTUISessionCalibratorPersistsAcrossTurnsAndResetsOnDetach(t *testing.T) {
+	p := replay.New(replay.Fixture{
+		Provider: "replay",
+		Capabilities: []llm.Capability{{
+			Provider: "replay", Model: "m", ContextWindow: 32768,
+			MaxOutputTokens: 16384, SupportsTools: true, SupportsStreaming: true,
+		}},
+		Turns: []replay.Turn{
+			{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "first reply"}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "first reply"}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: 6000, OutputTokens: 10},
+			},
+			{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "second reply"}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "second reply"}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: 6050, OutputTokens: 10},
+			},
+		},
+	})
+
+	h := tuiTurnHost(t, p, nil)
+	s := h.sessions["S1"]
+
+	at0 := s.attachment()
+	if at0.calib == nil {
+		t.Fatal("attachment().calib is nil")
+	}
+	if at0.calib.Samples() != 0 || at0.calib.Ratio() != 1 {
+		t.Fatalf("initial calibrator = (%d samples, ratio %.4f), want (0, 1)", at0.calib.Samples(), at0.calib.Ratio())
+	}
+
+	if err := h.Submit(context.Background(), "S1", "turn one"); err != nil {
+		t.Fatalf("turn 1 Submit: %v", err)
+	}
+	at1 := s.attachment()
+	if at1.calib != at0.calib {
+		t.Fatal("attachment().calib pointer changed after turn 1")
+	}
+	samplesAfterTurn1 := at1.calib.Samples()
+	if samplesAfterTurn1 == 0 {
+		t.Fatal("calibrator recorded 0 samples after turn 1")
+	}
+
+	if err := h.Submit(context.Background(), "S1", "turn two"); err != nil {
+		t.Fatalf("turn 2 Submit: %v", err)
+	}
+	at2 := s.attachment()
+	if at2.calib != at0.calib {
+		t.Fatal("attachment().calib pointer changed after turn 2")
+	}
+	if at2.calib.Samples() <= samplesAfterTurn1 {
+		t.Fatalf("calibrator samples did not advance across turn 2: got %d, had %d", at2.calib.Samples(), samplesAfterTurn1)
+	}
+
+	// detach() must replace the session's calibrator with a fresh uncalibrated
+	// instance without mutating the old pointer in place.
+	s.detach()
+	at3 := s.attachment()
+	if at3.calib == nil {
+		t.Fatal("attachment().calib is nil after detach")
+	}
+	if at3.calib == at0.calib {
+		t.Fatal("detach() reused the old calibrator pointer instead of replacing it")
+	}
+	if at3.calib.Samples() != 0 || at3.calib.Ratio() != 1 {
+		t.Fatalf("post-detach calibrator = (%d samples, ratio %.4f), want (0, 1)", at3.calib.Samples(), at3.calib.Ratio())
+	}
+	if at0.calib.Samples() <= samplesAfterTurn1 {
+		t.Fatal("detach() mutated the previous calibrator in place")
+	}
+}
+
+// TestTUISessionDetachDuringTurnHasNoCalibratorRace verifies that replacing
+// s.calib in detach() does not race with an in-flight turn reading and updating
+// its own attached snapshot's *agent.Calibrator.
+func TestTUISessionDetachDuringTurnHasNoCalibratorRace(t *testing.T) {
+	s := &tuiSession{id: "S1"}
+	inFlight := s.attachment().calib
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			inFlight.Observe(1000, 650)
+			_ = inFlight.Ratio()
+			_ = inFlight.Calibrated(5000)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			s.detach()
+			at := s.attachment()
+			if at.calib == nil {
+				t.Errorf("nil calibrator after detach")
+				return
+			}
+		}
+	}()
+	wg.Wait()
 }

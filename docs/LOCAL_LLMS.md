@@ -77,9 +77,10 @@ Resolution precedence is lowest-first:
 manvi probe local
 ```
 
-`manvi probe local` offers the local model a tool and requires a tool call response, because tool calling is the path that actually breaks agent harnesses. It reports:
+`manvi probe local` offers the local model a tool (`manvi_probe_echo`) and requires a schema-compliant tool call response (exact tool name and non-empty `word` string argument), then completes a turn-2 tool-result round-trip before reporting `OK` — because tool calling and tool-result replay are the paths that actually break agent harnesses. It reports:
 - Whether the **server** parsed the call natively into OpenAI tool call format, OR
-- Whether the **harness** had to recover it from raw message text (e.g. Qwen XML, Hermes JSON).
+- Whether the **harness** had to recover it from raw message text (e.g. Qwen XML, Hermes JSON),
+- The decoded tool call arguments and the assistant's turn-2 reply after receiving the tool result.
 
 > [!NOTE]
 > Recovery works reliably, but indicates that the server lacks a native tool parser for the model it serves, which may incur slight latency or token overhead.

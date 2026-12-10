@@ -12,6 +12,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 )
 
 // Ref sources that are plain files in a git directory.
@@ -206,17 +209,28 @@ func (w *rootWalk) skipped(real string) bool {
 	return false
 }
 
-func (w *rootWalk) dir(dir string, depth int, viaLink bool) error {
+func (w *rootWalk) dir(dirRoot *os.Root, dir string, depth int, viaLink bool) error {
 	if depth > maxRootWalkDepth {
 		return fmt.Errorf("%s is nested deeper than %d directories", dir, maxRootWalkDepth)
 	}
-	ents, err := os.ReadDir(dir)
+	f, err := dirRoot.Open(".")
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) && dir != w.top {
 			return nil
 		}
 		return err
 	}
+	ents, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) && dir != w.top {
+			return nil
+		}
+		return err
+	}
+	sort.Slice(ents, func(i, j int) bool {
+		return ents[i].Name() < ents[j].Name()
+	})
 	for _, e := range ents {
 		p := filepath.Join(dir, e.Name())
 		atTop := dir == w.top
@@ -224,14 +238,7 @@ func (w *rootWalk) dir(dir string, depth int, viaLink bool) error {
 			return fmt.Errorf("more than %d entries below the git directory", maxRootWalkFiles)
 		}
 		switch {
-		case e.IsDir():
-			if atTop && rootFileSkipDirs[e.Name()] {
-				continue
-			}
-			if err := w.dir(p, depth+1, viaLink); err != nil {
-				return err
-			}
-		case e.Type()&fs.ModeSymlink != 0:
+		case safefile.IsReparseDirEntry(e):
 			fi, err := os.Stat(p)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue // a dangling link resolves to nothing.
@@ -241,7 +248,7 @@ func (w *rootWalk) dir(dir string, depth int, viaLink bool) error {
 			}
 			switch {
 			case fi.IsDir():
-				real, err := filepath.EvalSymlinks(p)
+				real, err := safefile.ResolvePath(p)
 				if err != nil {
 					return err
 				}
@@ -249,13 +256,38 @@ func (w *rootWalk) dir(dir string, depth int, viaLink bool) error {
 					continue
 				}
 				w.seen[real] = true
-				if err := w.dir(p, depth+1, true); err != nil {
-					return err
+				linkRoot, oErr := os.OpenRoot(real)
+				if oErr != nil {
+					if errors.Is(oErr, fs.ErrNotExist) {
+						continue
+					}
+					return oErr
+				}
+				wErr := w.dir(linkRoot, p, depth+1, true)
+				_ = linkRoot.Close()
+				if wErr != nil {
+					return wErr
 				}
 			case fi.Mode().IsRegular():
 				if err := w.file(p, true); err != nil {
 					return err
 				}
+			}
+		case e.IsDir():
+			if atTop && rootFileSkipDirs[e.Name()] {
+				continue
+			}
+			childRoot, oErr := dirRoot.OpenRoot(e.Name())
+			if oErr != nil {
+				if errors.Is(oErr, fs.ErrNotExist) {
+					continue
+				}
+				return oErr
+			}
+			wErr := w.dir(childRoot, p, depth+1, viaLink)
+			_ = childRoot.Close()
+			if wErr != nil {
+				return wErr
 			}
 		case e.Type().IsRegular():
 			if atTop && e.Name() == "HEAD" {
@@ -283,11 +315,17 @@ func (w *rootWalk) file(p string, viaLink bool) error {
 // walkRootFiles reads every ref-source file below a git directory (see the
 // comment at the top of this file for what is skipped and bounded).
 func walkRootFiles(dir string, hashLen int) ([]rootFile, error) {
-	w := &rootWalk{top: dir, hashLen: hashLen, seen: map[string]bool{realPath(dir): true}}
+	topReal := realPath(dir)
+	topRoot, err := os.OpenRoot(topReal)
+	if err != nil {
+		return nil, err
+	}
+	defer topRoot.Close()
+	w := &rootWalk{top: dir, hashLen: hashLen, seen: map[string]bool{topReal: true}}
 	for name := range rootFileSkipDirs {
 		w.skip = append(w.skip, realPath(filepath.Join(dir, name)))
 	}
-	if err := w.dir(dir, 0, false); err != nil {
+	if err := w.dir(topRoot, dir, 0, false); err != nil {
 		return nil, fmt.Errorf("reading the ref-source files in %s: %w", dir, err)
 	}
 	return w.out, nil
@@ -388,7 +426,7 @@ func restoreRootFile(before, after *refSnapshot, key string, g *guardedRef, v *r
 		g.Problem = why
 		v.manual = true
 	}
-	if fi, err := os.Lstat(path); err == nil && fi.Mode()&fs.ModeSymlink != 0 || after.viaLink[path] {
+	if fi, err := os.Lstat(path); err == nil && safefile.IsReparsePoint(fi) || after.viaLink[path] {
 		refuse("the file is, or is reached through, a symbolic link: it is not replaced or written through, and the leak is still reachable from it")
 		return
 	}
@@ -449,19 +487,29 @@ func restoreRootFile(before, after *refSnapshot, key string, g *guardedRef, v *r
 	}
 }
 
-// writeRootFile replaces a file's content with the same mode, through a rename.
+// writeRootFile replaces a file's content with the same mode, through an
+// exclusive no-follow temporary sibling inside a pinned parent directory.
 func writeRootFile(path string, content []byte) error {
+	parent, base := filepath.Dir(path), filepath.Base(path)
+	dir, err := os.OpenRoot(parent)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+
 	mode := fs.FileMode(0o644)
-	if fi, err := os.Stat(path); err == nil {
+	if fi, err := dir.Lstat(base); err == nil {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", base)
+		}
 		mode = fi.Mode().Perm()
-	}
-	tmp := path + ".guard-tmp"
-	if err := os.WriteFile(tmp, content, mode); err != nil { // #nosec G703 -- a file below a git directory.
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+
+	return treefile.Publish(dir, base, content, treefile.PublishOptions{
+		Perm:      mode,
+		ExactPerm: true,
+		Replace:   true,
+	})
 }

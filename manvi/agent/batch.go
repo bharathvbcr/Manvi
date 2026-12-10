@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -77,18 +79,34 @@ type batchSlot struct {
 	refusal string
 	filter  *regexp.Regexp
 	limit   int
+	ran     bool
 	result  tools.Result
+	err     error
 }
 
-func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+// decodeStrictArgs decodes a tool call's JSON arguments into dst, requiring a
+// single JSON object with no unknown fields, no duplicate keys, and no trailing
+// tokens. Rejects empty, null, and non-object payloads.
+func decodeStrictArgs(raw []byte, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("arguments must be a JSON object")
+	}
+	return json.Unmarshal(trimmed, dst, json.RejectUnknownMembers(true))
+}
+
+func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
+	if invalid := l.tools.ValidateCall(tools.BatchToolName, []byte(call.Arguments)); invalid != nil {
+		return *invalid, nil
+	}
 	var args struct {
 		Calls []batchItem `json:"calls"`
 	}
-	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
+	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
+		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err), nil
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {
-		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls))
+		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls)), nil
 	}
 
 	// Admission is serial and in order, because the repeat ledger and the
@@ -109,18 +127,28 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		if slot.refusal != "" {
 			continue
 		}
+		if ctx.Err() != nil {
+			slot.result = tools.Errorf("not run: %v", ctx.Err())
+			continue
+		}
 		wg.Add(1)
 		go func(slot *batchSlot) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
-				slot.result = tools.Errorf("not run: %v", ctx.Err())
+				slot.err = ctx.Err()
 				return
 			}
 			defer func() { <-sem }()
-			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil}
-			slot.result = l.tools.Run(tools.WithView(ctx, view),
+			if ctx.Err() != nil {
+				slot.result = tools.Errorf("not run: %v", ctx.Err())
+				slot.err = ctx.Err()
+				return
+			}
+			slot.ran = true
+			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil, DeferCap: true}
+			slot.result, slot.err = l.tools.Run(tools.WithView(ctx, view),
 				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
 		}(slot)
 	}
@@ -130,17 +158,30 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	// exactly as if the calls had been made one after another.
 	var text strings.Builder
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
-	remaining := maxBatchBytes
+	remaining := min(maxBatchBytes, l.toolResultCapBytes())
+	var shown []func()
+	var firstErr error
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
 			fmt.Fprintf(&text, " — refused, not run\n%s\n", slot.refusal)
 			continue
 		}
-		out.ToolCalls++
-		l.account(out, tally, slot.item.Tool, slot.result)
-		if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
-			return tools.Errorf("recording batch call %d: %v", i+1, err)
+		if slot.err != nil {
+			if firstErr == nil {
+				firstErr = slot.err
+			}
+			if !hasToolResult(slot.result) {
+				fmt.Fprintf(&text, " — error\nnot run: %v\n", slot.err)
+				continue
+			}
+		}
+		if slot.ran {
+			out.ToolCalls++
+			l.account(out, tally, slot.item.Tool, slot.result)
+			if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
+				return tools.Errorf("recording batch call %d: %v", i+1, err), nil
+			}
 		}
 		if slot.result.IsError {
 			text.WriteString(" — error")
@@ -149,13 +190,27 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		kept, whole := batchKeep(slot, batchCallBudget(remaining))
 		text.WriteString(kept)
 		remaining -= len(kept)
-		// Committed only for an answer the model was shown in full: a file
-		// the fold cut is not a file read, whatever the handler hoped.
-		if whole && !slot.result.IsError && slot.result.OnShown != nil {
-			slot.result.OnShown()
+		// Collected only for an answer the fold kept whole (a file the fold
+		// cut is not a file read, whatever the handler hoped) and only while
+		// the batch was not cancelled, and deferred onto the batch result's
+		// OnShown so the loop commits it only once the model actually
+		// receives the batch result uncompacted.
+		if ctx.Err() == nil && slot.err == nil && whole && !slot.result.IsError && slot.result.OnShown != nil {
+			shown = append(shown, slot.result.OnShown)
 		}
 	}
-	return tools.Result{Text: text.String()}
+	if firstErr != nil {
+		return tools.Result{Text: text.String(), IsError: true}, firstErr
+	}
+	res := tools.Result{Text: text.String()}
+	if len(shown) > 0 {
+		res.OnShown = func() {
+			for _, fn := range shown {
+				fn()
+			}
+		}
+	}
+	return res, nil
 }
 
 // SerialLookups is what the loop does about consecutive steps that each made a
@@ -165,17 +220,17 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 type SerialLookups string
 
 const (
-	// SerialLookupsOff says nothing and refuses nothing.
+	// SerialLookupsOff says nothing and refuses nothing. It is the default.
 	SerialLookupsOff SerialLookups = "off"
 	// SerialLookupsNote appends one line to the result every
 	// serialLookupNote steps in the run.
 	SerialLookupsNote SerialLookups = "note"
 	// SerialLookupsRefuse notes at serialLookupNote and refuses the lookup
-	// that would make serialLookupRefuse in a row. It is the default.
+	// that would make serialLookupRefuse in a row.
 	SerialLookupsRefuse SerialLookups = "refuse"
 )
 
-// serialLookupModes is every accepted spelling. Empty is the default, refuse.
+// serialLookupModes is every accepted spelling. Empty is the default, off.
 var serialLookupModes = map[SerialLookups]bool{
 	"": true, SerialLookupsOff: true, SerialLookupsNote: true, SerialLookupsRefuse: true,
 }
@@ -191,7 +246,7 @@ const (
 // serialLookupMode is the configured mode with the default applied.
 func (l *Loop) serialLookupMode() SerialLookups {
 	if l.cfg.SerialLookups == "" {
-		return SerialLookupsRefuse
+		return SerialLookupsOff
 	}
 	return l.cfg.SerialLookups
 }

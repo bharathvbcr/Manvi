@@ -152,12 +152,20 @@ func (e *workEnv) callCtx(ctx context.Context, name string, args any) tools.Resu
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	return e.pipe.Run(ctx, tools.Call{ID: "w1", Name: name, Arguments: raw})
+	res, err := e.pipe.Run(ctx, tools.Call{ID: "w1", Name: name, Arguments: raw})
+	if err != nil {
+		e.t.Fatalf("%s: %v", name, err)
+	}
+	return res
 }
 
 func (e *workEnv) callRaw(name, raw string) tools.Result {
 	e.t.Helper()
-	return e.pipe.Run(context.Background(), tools.Call{ID: "w1", Name: name, Arguments: json.RawMessage(raw)})
+	res, err := e.pipe.Run(context.Background(), tools.Call{ID: "w1", Name: name, Arguments: json.RawMessage(raw)})
+	if err != nil {
+		e.t.Fatalf("%s: %v", name, err)
+	}
+	return res
 }
 
 // checkout takes the lease on a task through the real tool, as the agent does.

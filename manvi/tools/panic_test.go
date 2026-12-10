@@ -42,7 +42,10 @@ func TestAPanickingPreExecuteListenerDeniesRatherThanFallingThrough(t *testing.T
 		t.Fatal(err)
 	}
 
-	result := r.Run(context.Background(), Call{ID: "1", Name: "write_file"})
+	result, err := r.Run(context.Background(), Call{ID: "1", Name: "write_file"})
+	if err != nil {
+		t.Fatalf("pipeline panic returned error: %v", err)
+	}
 
 	if ran.Load() != 0 {
 		t.Fatalf("the tool body ran %d time(s) after the gate panicked; the write went through ungated", ran.Load())
@@ -72,7 +75,10 @@ func TestAPanickingToolBodyIsAnErrorNotACrash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result := r.Run(context.Background(), Call{ID: "1", Name: "boom"})
+	result, err := r.Run(context.Background(), Call{ID: "1", Name: "boom"})
+	if err != nil {
+		t.Fatalf("handler panic returned error: %v", err)
+	}
 	if !result.IsError {
 		t.Fatalf("a panicking tool body reported success: %+v", result)
 	}
@@ -87,7 +93,7 @@ func TestAPanickingToolBodyIsAnErrorNotACrash(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if out := r.Run(context.Background(), Call{ID: "2", Name: "fine"}); out.IsError {
+	if out, err := r.Run(context.Background(), Call{ID: "2", Name: "fine"}); err != nil || out.IsError {
 		t.Fatalf("the registry stopped working after a panic: %+v", out)
 	}
 }
@@ -115,7 +121,10 @@ func TestAPanickingPostExecuteListenerDoesNotLeakTheRawResult(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result := r.Run(context.Background(), Call{ID: "1", Name: "read_secret"})
+	result, err := r.Run(context.Background(), Call{ID: "1", Name: "read_secret"})
+	if err != nil {
+		t.Fatalf("post-execute panic returned error: %v", err)
+	}
 	if strings.Contains(result.Text, "AKIA_SUPER_SECRET_TOKEN") {
 		t.Fatal("unredacted output was returned after the redaction stage panicked")
 	}
@@ -146,11 +155,17 @@ func TestThePipelineKeepsGatingAfterAPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first := r.Run(context.Background(), Call{ID: "1", Name: "write_file"})
+	first, err := r.Run(context.Background(), Call{ID: "1", Name: "write_file"})
+	if err != nil {
+		t.Fatalf("first call returned error: %v", err)
+	}
 	if !first.IsError {
 		t.Fatalf("the panicking call was not refused: %+v", first)
 	}
-	second := r.Run(context.Background(), Call{ID: "2", Name: "write_file"})
+	second, err := r.Run(context.Background(), Call{ID: "2", Name: "write_file"})
+	if err != nil {
+		t.Fatalf("second call returned error: %v", err)
+	}
 	if !second.IsError || !strings.Contains(second.Text, "denied by policy") {
 		t.Fatalf("the gate did not run on the call after a panic: %+v", second)
 	}

@@ -58,6 +58,27 @@ func BenchmarkDeriveMessages(b *testing.B) {
 	}
 }
 
+// BenchmarkDeriveMessagesView is the cost of one step's read-only history
+// projection with a warm projection.
+func BenchmarkDeriveMessagesView(b *testing.B) {
+	for _, tc := range []struct{ msgs, images int }{{50, 0}, {200, 0}, {1000, 0}, {50, 10}, {200, 10}, {1000, 10}} {
+		b.Run(fmt.Sprintf("msgs=%d/images=%d", tc.msgs, tc.images), func(b *testing.B) {
+			log := NewLog()
+			benchHistory(b, log, tc.msgs/3, 2048, tc.images)
+			if _, err := log.DeriveMessagesView(); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := log.DeriveMessagesView(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkLogAppendChunk is the per-token cost of recording one streamed
 // chunk, with and without the scrubber production always installs.
 func BenchmarkLogAppendChunk(b *testing.B) {

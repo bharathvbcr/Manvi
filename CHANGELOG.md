@@ -23,6 +23,15 @@ under **Unreleased** in the same commit as the code.
 
 ### Added
 
+- `ui.Event.CallID` (`call_id,omitempty`): `ui.Project` now carries tool call IDs from `ToolCall`, `ToolResult`, `PolicyDenied`, and `PolicyQualified` session records so the TUI and NDJSON consumers can correlate interleaved parent and subagent tool calls deterministically by `(Agent, CallID)` while falling back to same-agent positional pairing when `call_id` is absent.
+- Provider-adaptive tool profiles with prompt-cache stability: added operator-scoped `harness.tool_profile` (`minimal`, `standard`, `full`, defaulting to `minimal` for all providers; `harness.dynamic_tools` and `llm.local.dynamic_tools` remain backward-compatible aliases, and an explicit `harness.tool_surface` or `core_tools_only` setting takes precedence) and `harness.tool_idle_turns` (default `6`, `0` disables eviction). `tools.Registry.SyncToolProfile` preserves active tools across turns and mid-session switches, omits `devcouncil_search_tools` and `devcouncil_activate_tools` under `full`, emits `ActiveSchemas()` with sorted bootstrap tools followed by dynamically activated tools in activation order for KV-cache prefix stability, persists and replays `tool/activated` and `tool/deactivated` events in session logs, and evicts idle extended tool groups at turn boundaries. Classified `devcouncil_git_*` (`git` group) and `devcouncil_dev_inspect` as extended tools and fixed the initial active predicate to `!t.Extended`.
+- `devcouncil_code_extended` Extended tool in `tools.GroupNav` carrying the 9 specialized CLI-backed devmap operations (`blast`, `suspects`, `skeleton`, `literals`, `doc_drift`, `routes`, `api_impact`, `cypher`, `preview`), shrinking core `devcouncil_code` to the 5 `devmap.Client.Advanced` kinds and 6 parameters.
+- `tools.GroupWork` (`"work"`) tool group decoupling the 6 `work_*` board tools from `tools.GroupTask`.
+- Short-lived verification report cache in `manvi/devcouncil` (keyed by active lease token, git revision, and working-tree diff digest, invalidated immediately on mutating calls and lease changes) so `devcouncil_get_gaps` and `devcouncil_get_next_actions` reuse `devcouncil_verify_task` reports.
+- Probe caching for `devcouncil_dev_inspect` (`resolveDevCLI` / `isGoDevCouncilBinary`) keyed by `MANVI_DEVCOUNCIL_BINARY`, resolved path, file size, and modification time, and moved `devcouncil_dev_inspect` from `tools.GroupCore` to `tools.GroupTask`.
+- Unified `agents.InstanceManager` tracking, cancellation, and inbox messaging for `devcouncil_spawn_subagents` children alongside `devcouncil_invoke_subagent`.
+- Legacy guidance in `devcouncil_search_tools` descriptions for `devcouncil_spawn_subagents`, `devcouncil_graph_query`, `devcouncil_code_dead`, `devcouncil_graph_context`, `devcouncil_get_gaps`, and `devcouncil_get_next_actions`.
+- Native desktop broker read-only `cancel` operation: `manvi-desktop` now accepts a `cancel` request targeting an in-flight read-only helper (`probe`, `observe`, or visual `resolve_target`), bypassing the `MAX_HELPERS` gate, terminating the orphaned worker, clearing `session.pending`, and succeeding idempotently for already-completed requests without advancing `session.epoch` or altering cached session state (mutative ops remain uncancellable). `computer.Client.awaitReply` now sends a bounded `cancel` handshake using `context.WithoutCancel(ctx)` when a written read-only worker call is cancelled or times out, and fails closed by retiring the broker if `cancel` fails or times out.
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
 
 ### Changed
@@ -51,6 +60,89 @@ under **Unreleased** in the same commit as the code.
   non-blocking `flock` on a sibling `<socket>.lock` before clearing a stale
   socket, and shutdown runs `OnShutdown` (closing the runners and the store)
   before unlinking the socket and releasing the lock.
+- `devcouncil` ref-guard root-file rollback (`writeRootFile`): replaced the
+  predictable `.guard-tmp` `os.WriteFile`/`os.Rename` sequence with
+  `os.OpenRoot` + `treefile.Publish` (random `O_CREAT|O_EXCL|O_NOFOLLOW`
+  temporary sibling with `ExactPerm: true, Replace: true`) and switched mode
+  inspection to `Lstat`, refusing non-regular targets so a planted `.guard-tmp`
+  symlink cannot redirect rollback writes outside `.git/`.
+- Session store (`FormatVersion = 2`): `Store.Save` now appends newly added
+  events as length-prefixed, SHA-256-checksummed frames to a per-generation
+  journal (`<id>.<gen>.wal`) under per-session and cross-process advisory
+  locks, compacting into a new checkpoint generation (`<id>.<gen>.json`) only
+  when the journal exceeds its compaction threshold or the session exceeds
+  `maxBytes`. `Store.Load` remains backward-compatible with `FormatVersion = 1`
+  files and migrates them on the next save.
+- `tools.Registry`: compiles every tool's `InputSchema` at registration time
+  with `github.com/santhosh-tekuri/jsonschema/v6` and validates call arguments
+  before handler execution (including `devcouncil_batch` and `devcouncil_script`
+  via `Registry.ValidateCall`), rejecting missing required fields, unknown keys,
+  wrong types, enum/range violations, duplicate JSON keys, trailing tokens, and
+  `null` payloads with concise single-paragraph errors. Every native tool object
+  schema declaring `properties` now sets `"additionalProperties": false` (while
+  keeping free-form `mcp_call_tool.arguments` and `devcouncil_batch.calls[].args`
+  open), enforced by `TestNativeToolSchemasRequireAdditionalPropertiesFalse`.
+- Compaction (`PlanCompactionCalibrated`): added a two-pass tail-breach fallback
+  so oversized tool results inside `ProtectedTail` (such as a 256 KiB read on
+  step 1 against a 32K local context window) are shortened using a wider tail
+  floor ladder (`tailCompactFloors`: 16000, 8000, 4000, 1200, 400, 120) only
+  when Pass 1 still exceeds `Budget.Threshold()`. Normal turns and turns where
+  Pass 1 suffices leave `ProtectedTail` untouched, and full raw tool outputs
+  remain durable in `session.ToolResult`. Deferred `Result.OnShown` commits in
+  `agent.Loop` so a `devcouncil_read_file` result compacted before the model
+  sees it is not marked as read in full for `devcouncil_write_file`'s overwrite
+  guard.
+- Budget-aware `PostExecute` tool output capping: `Loop.runCall` now computes a
+  per-result byte cap from `Loop.Budget()`, static prompt/schema tokens, and the
+  tokenizer `Calibrator`, passing it via `tools.View` (and bounding
+  `devcouncil_batch` by the same cap). A stateless `PostExecute` listener on
+  `tools.Registry` truncates oversized `Result.Text` and `Result.Content` text
+  blocks on UTF-8 rune boundaries using shared head-and-tail truncation while
+  preserving `ImageBlock` entries, credential scrubbing, and `hygiene` escaping.
+  Truncated results clear `Result.OnShown`, so `devcouncil_write_file` continues
+  to refuse overwriting files whose read was truncated.
+- `manvi/sandbox`: fail closed on unset egress configuration across both macOS
+  Seatbelt and Linux bubblewrap. Zero-value `WorkspaceSpec` values now default
+  to `EgressDenyAll` (`(deny network*)` on macOS, `--unshare-net` on Linux)
+  unless `EgressOpen` is explicitly set (and `DenyNetwork: true` alongside
+  `EgressOpen` is rejected). Unknown `EgressMode` values, out-of-range
+  `ProxyPort` values, and `EgressAllowlist` with `ProxyPort <= 0` are rejected.
+  `BuildBwrapArgs` now returns `ErrUnsupportedLinuxAllowlist` whenever
+  `EgressAllowlist` is requested on Linux instead of sharing the host network
+  namespace. Added `EgressPolicy.Validate()` to reject unenforceable
+  `DenyRawIPs` / `EgressAllowlist` configurations while preserving wire
+  compatibility with Waylode's `protocols/isolation/v1.schema.json`.
+- `devcouncil_script` is now gated behind the opt-in operator switch
+  `harness.script_tool` (default `off`, operator scope) and marked `Extended: true`
+  so default turns and core-only profiles omit its schema; `harness.batch_tool=off`
+  continues to withhold it even when `harness.script_tool=on`.
+- System prompt router and built-in role prompts: condensed the five behavioral
+  sections (`codebase-review`, `mode-guidance`, `problem-deconstruction`,
+  `hardening-stress-testing`, `inquiry-impact`) to concise single-line guidance
+  by default (reducing the frontier base prompt from 678 to 454 estimated
+  tokens), removed duplicate bullets from `workingMethodSection`, gated
+  `subagent-guidance` and artifact mentions on `PromptOptions.SubagentToolsOffered`
+  and `PromptOptions.ArtifactToolsOffered`, updated built-in `critic` and
+  `research` role prompts to match their read-only and offered-tool
+  capabilities, and routed CLI subagent, verification critic, and reflector
+  system prompts through `prompt.Assembler` with `session.PromptAssembled`
+  logging on child turns.
+- Harness choreography flags are now opt-in at operator scope (`flags.HumanOnly`,
+  refused from `.devcouncil/config.yaml`):
+  - `harness.serial_lookups` now defaults to `off` (previously `refuse`), so
+    serial lookup turns run without interruption unless an operator opts into
+    `nudge` or `refuse`.
+  - `harness.debate_tool` (new, default `false`) gates registration of the
+    `devcouncil_debate` tool; together with the `harness.script_tool` gate
+    above, the default native tool count is now 53 (52 in a repository with
+    no skills).
+  - `harness.checkpoint_bounces` (new, default `0`) configures
+    `agent.Config.MaxCheckpointBounces` to bound checkpoint bounce-backs. With
+    the default `0`, `VerifyPaths` end-of-turn verification and
+    `session.VerifyReport` logging remain active while automatic bounce-backs
+    are disabled.
+  - `harness.checkpoint_auto_critic` (new, default `false`) gates automatic
+    critic subagent dispatch on checkpoint verification failure.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
@@ -91,6 +183,13 @@ under **Unreleased** in the same commit as the code.
   `budget.Provider`), and never construct a live stream; `PreflightStream` now
   synchronizes its timeout callback with `settled`/`expired` flags under `mu` so
   a late timer can never close an accepted stream body.
+
+- TUI multi-turn dynamic tool mode: `harnessHost.prepareTurn` now calls
+  `s.pipeline.SetDynamicMode(dynamic)` unconditionally instead of
+  `s.pipeline.EnableDynamic()` when dynamic mode is on. Activated extended tool
+  groups are preserved across turns while dynamic mode remains enabled, and
+  disabling `llm.local.dynamic_tools` or switching to a non-local provider turns
+  dynamic mode off and restores all tool schemas.
 
 
 **The 2026-11-23 land** (one entry per landed lane)

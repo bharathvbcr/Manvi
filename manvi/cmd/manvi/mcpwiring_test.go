@@ -22,9 +22,12 @@ func TestMCPDisabledRefusesRatherThanAnsweringAsThoughItWereOn(t *testing.T) {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
 
-	res := pipeline.Run(context.Background(), tools.Call{
+	res, err := pipeline.Run(context.Background(), tools.Call{
 		ID: "c1", Name: "mcp_list_tools", Arguments: json.RawMessage(`{}`),
 	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if !res.IsError {
 		t.Fatalf("mcp.enabled=false and mcp_list_tools answered %q — "+
 			"a subsystem that was switched off must not report the same result as one that ran", res.Text)
@@ -56,10 +59,13 @@ func TestTheConfiguredMCPPathIsRead(t *testing.T) {
 
 	// Asked about the server the configured file declares. Whether it can be
 	// spawned is not the question — whether it was registered at all is.
-	res := pipeline.Run(context.Background(), tools.Call{
+	res, err := pipeline.Run(context.Background(), tools.Call{
 		ID: "c1", Name: "mcp_list_resources",
 		Arguments: json.RawMessage(`{"server_name":"declared-server"}`),
 	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if strings.Contains(res.Text, "is not registered") {
 		t.Fatalf("%s named a file declaring declared-server and the harness never read it: %q",
 			flags.MCPConfig, res.Text)

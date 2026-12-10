@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -53,7 +54,7 @@ func TestAToolBodyRunsExactlyOncePerCall(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			r.Run(context.Background(), Call{ID: "1", Name: "probe"})
+			_, _ = r.Run(context.Background(), Call{ID: "1", Name: "probe"})
 			if got := calls.Load(); got != 1 {
 				t.Fatalf("the tool body ran %d times, want exactly 1", got)
 			}
@@ -75,7 +76,10 @@ func TestPreExecuteShortCircuitSkipsTheBody(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	res := r.Run(context.Background(), Call{ID: "1", Name: "probe"})
+	res, err := r.Run(context.Background(), Call{ID: "1", Name: "probe"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if calls.Load() != 0 {
 		t.Fatal("a short-circuited call must not reach the tool body")
 	}
@@ -88,7 +92,10 @@ func TestPreExecuteShortCircuitSkipsTheBody(t *testing.T) {
 // exist, and the turn continues rather than the process failing.
 func TestUnknownToolIsAnErrorResult(t *testing.T) {
 	r, _ := registryWith(t, func(ctx context.Context, c Call) Result { return Result{} })
-	res := r.Run(context.Background(), Call{ID: "1", Name: "nope"})
+	res, err := r.Run(context.Background(), Call{ID: "1", Name: "nope"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if !res.IsError || !strings.Contains(res.Text, "nope") {
 		t.Fatalf("result = %+v, want an error naming the unknown tool", res)
 	}
@@ -215,5 +222,167 @@ func TestDynamicToolActivationAndSearch(t *testing.T) {
 	}
 	if len(r.ActiveSchemas()) != 4 {
 		t.Fatalf("expected 4 active schemas after deactivating nav, got %d", len(r.ActiveSchemas()))
+	}
+}
+
+func TestSetDynamicModeLifecycle(t *testing.T) {
+	r := NewRegistry(bus.New())
+	mustReg := func(name, group string, extended bool) {
+		t.Helper()
+		if err := r.Register(Tool{
+			Schema: llm.ToolSchema{
+				Name:        name,
+				Description: "Tool " + name,
+				InputSchema: []byte(`{"type":"object"}`),
+			},
+			Group:    group,
+			Extended: extended,
+			Handler: func(context.Context, Call) Result {
+				return Result{Text: name + " ok"}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustReg("read_file", GroupCore, false)
+	mustReg("write_file", GroupCore, false)
+	mustReg("devmap_find", GroupNav, true)
+	mustReg("verify_task", GroupTask, true)
+
+	// First enable seeds core / non-extended tools.
+	r.SetDynamicMode(true)
+	if !r.IsDynamic() {
+		t.Fatal("expected dynamic mode enabled after SetDynamicMode(true)")
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups after first enable = %v, want %v", got, want)
+	}
+	if got := len(r.ActiveSchemas()); got != 2 {
+		t.Fatalf("ActiveSchemas count after first enable = %d, want 2", got)
+	}
+
+	// Activate an extended group.
+	activated, err := r.Activate(GroupNav)
+	if err != nil {
+		t.Fatalf("Activate(%q): %v", GroupNav, err)
+	}
+	if !slices.Equal(activated, []string{"devmap_find"}) {
+		t.Fatalf("Activate(%q) = %v, want [devmap_find]", GroupNav, activated)
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore, GroupNav}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups after activating nav = %v, want %v", got, want)
+	}
+
+	// Calling SetDynamicMode(true) again preserves active extended tools.
+	r.SetDynamicMode(true)
+	if !r.IsDynamic() {
+		t.Fatal("expected dynamic mode to stay enabled")
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore, GroupNav}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups after repeated SetDynamicMode(true) = %v, want %v", got, want)
+	}
+	if got := len(r.ActiveSchemas()); got != 3 {
+		t.Fatalf("ActiveSchemas count after repeated SetDynamicMode(true) = %d, want 3", got)
+	}
+
+	// Disabling dynamic mode reports all registered groups.
+	r.SetDynamicMode(false)
+	if r.IsDynamic() {
+		t.Fatal("expected dynamic mode disabled after SetDynamicMode(false)")
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore, GroupNav, GroupTask}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups while dynamic mode disabled = %v, want %v", got, want)
+	}
+
+	// Re-enabling dynamic mode preserves prior extended activations without activating others.
+	r.SetDynamicMode(true)
+	if !r.IsDynamic() {
+		t.Fatal("expected dynamic mode re-enabled after SetDynamicMode(true)")
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore, GroupNav}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups after re-enabling dynamic mode = %v, want %v", got, want)
+	}
+	if got := len(r.ActiveSchemas()); got != 3 {
+		t.Fatalf("ActiveSchemas count after re-enabling dynamic mode = %d, want 3", got)
+	}
+}
+
+func TestDynamicOnlyAndCoreBatchFiltering(t *testing.T) {
+	b := bus.New()
+	r := NewRegistry(b)
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+
+	for _, tool := range []Tool{
+		{Schema: llm.ToolSchema{Name: "core_read"}, Group: GroupCore, ReadOnly: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "ext_read"}, Group: GroupNav, ReadOnly: true, Extended: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "devcouncil_search_tools"}, Group: GroupCore, ReadOnly: true, DynamicOnly: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: ActivateToolName}, Group: GroupCore, ReadOnly: true, DynamicOnly: true, Handler: noop},
+		BatchTool("core_read", "ext_read"),
+		ScriptTool("core_read", "ext_read"),
+	} {
+		if err := r.Register(tool); err != nil {
+			t.Fatalf("register %s: %v", tool.Schema.Name, err)
+		}
+	}
+
+	byName := func(schemas []llm.ToolSchema) map[string]llm.ToolSchema {
+		m := make(map[string]llm.ToolSchema, len(schemas))
+		for _, s := range schemas {
+			m[s.Name] = s
+		}
+		return m
+	}
+
+	// Full mode (SurfaceSchemas): omits DynamicOnly, keeps ext_read in batch/script descriptions.
+	full := byName(r.SurfaceSchemas(ToolSurfaceModeFull, false))
+	if _, ok := full["devcouncil_search_tools"]; ok {
+		t.Error("SurfaceSchemas(Full) should omit DynamicOnly tool devcouncil_search_tools")
+	}
+	if _, ok := full[ActivateToolName]; ok {
+		t.Error("SurfaceSchemas(Full) should omit DynamicOnly tool devcouncil_activate_tools")
+	}
+	if !strings.Contains(full[BatchToolName].Description, "ext_read") {
+		t.Errorf("SurfaceSchemas(Full) batch description should include ext_read: %s", full[BatchToolName].Description)
+	}
+	if !strings.Contains(full[ScriptToolName].Description, "ext_read") {
+		t.Errorf("SurfaceSchemas(Full) script description should include ext_read: %s", full[ScriptToolName].Description)
+	}
+	// Schemas() still returns the complete registered catalog (including DynamicOnly).
+	if len(r.Schemas()) != 6 {
+		t.Errorf("Schemas() catalog returned %d tools, want 6", len(r.Schemas()))
+	}
+
+	// CoreOnly mode (CoreSchemas / CoreReadOnlySchemas): omits DynamicOnly & Extended, filters batch/script descriptions.
+	for _, schemas := range [][]llm.ToolSchema{r.CoreSchemas(), r.CoreReadOnlySchemas()} {
+		core := byName(schemas)
+		for _, absent := range []string{"ext_read", "devcouncil_search_tools", ActivateToolName} {
+			if _, ok := core[absent]; ok {
+				t.Errorf("core schemas should omit %s", absent)
+			}
+		}
+		if !strings.Contains(core[BatchToolName].Description, "core_read") || strings.Contains(core[BatchToolName].Description, "ext_read") {
+			t.Errorf("core batch description = %q, want core_read only", core[BatchToolName].Description)
+		}
+		if !strings.Contains(core[ScriptToolName].Description, "core_read") || strings.Contains(core[ScriptToolName].Description, "ext_read") {
+			t.Errorf("core script description = %q, want core_read only", core[ScriptToolName].Description)
+		}
+	}
+
+	// Dynamic mode: includes DynamicOnly tools when active, and activating ext_read works.
+	r.EnableDynamic()
+	dyn := byName(r.ActiveSchemas())
+	if _, ok := dyn["devcouncil_search_tools"]; !ok {
+		t.Error("ActiveSchemas() in dynamic mode should include devcouncil_search_tools")
+	}
+	if _, ok := dyn[ActivateToolName]; !ok {
+		t.Error("ActiveSchemas() in dynamic mode should include devcouncil_activate_tools")
+	}
+
+	// Resetting dynamic mode off omits DynamicOnly again.
+	r.SetDynamicMode(false)
+	reset := byName(r.ActiveSchemas())
+	if _, ok := reset[ActivateToolName]; ok {
+		t.Error("ActiveSchemas() after SetDynamicMode(false) should omit devcouncil_activate_tools")
 	}
 }

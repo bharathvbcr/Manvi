@@ -129,6 +129,13 @@ const (
 	// looked exactly like one that carried them, and the evidence trail could
 	// not explain the difference in behaviour.
 	PromptAssembled Type = "system/prompt_assembled"
+	// ToolActivated records that dynamic tools were activated into the offered
+	// set, so a resumed session can restore the active working set without
+	// forcing re-discovery.
+	ToolActivated Type = "tool/activated"
+	// ToolDeactivated records that dynamic tools were removed from the offered
+	// set (explicitly or by turn-boundary idle eviction).
+	ToolDeactivated Type = "tool/deactivated"
 )
 
 // Event is one durable record.
@@ -209,6 +216,18 @@ type (
 		// existed. The digest is what shows a spec edited between two turns.
 		SpecName   string `json:"spec_name,omitempty"`
 		SpecDigest string `json:"spec_digest,omitempty"`
+	}
+	// ToolActivationData records tools activated into the dynamic working set.
+	ToolActivationData struct {
+		Tools  []string `json:"tools,omitempty"`
+		Groups []string `json:"groups,omitempty"`
+		Reason string   `json:"reason,omitempty"`
+	}
+	// ToolDeactivationData records tools deactivated from the dynamic working set.
+	ToolDeactivationData struct {
+		Tools  []string `json:"tools,omitempty"`
+		Groups []string `json:"groups,omitempty"`
+		Reason string   `json:"reason,omitempty"`
 	}
 	// StepEndData is what one step spent. It is the step's own figure, not a
 	// running total: the turn's sum is the sum of these.
@@ -503,7 +522,7 @@ func RestoreLog(events []Event) (*Log, error) {
 	// that cannot be projected is not a session that resumes with a shorter
 	// history; it is a session that cannot be resumed, and the difference has
 	// to be visible at the point the operator can still choose another one.
-	if _, err := l.DeriveMessages(); err != nil {
+	if _, err := l.projected(); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -596,10 +615,11 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 
 // flushPending groups accumulated tool results into one user message.
 func (p *projection) flushPending(out *[]llm.Message) {
-	if len(p.pending) == 0 {
+	n := len(p.pending)
+	if n == 0 {
 		return
 	}
-	appendMessage(out, llm.Message{Role: llm.RoleUser, Content: p.pending})
+	appendMessage(out, llm.Message{Role: llm.RoleUser, Content: p.pending[:n:n]})
 	p.pending = nil
 }
 
@@ -994,6 +1014,13 @@ func (l *Log) Events() []Event {
 	return cloneEvents(l.events)
 }
 
+// Turn returns the current turn number of the log (0 before the first turn).
+func (l *Log) Turn() int {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.turn
+}
+
 // snapshot is Events without the copy, for a caller in this package that only
 // reads the payloads. The slice is a copy, so later appends do not reach it;
 // the payloads are shared, which is sound because none is mutated once
@@ -1056,6 +1083,82 @@ func (l *Log) persistableEncoded() ([]Event, []json.RawMessage, error) {
 		}
 	}
 	return kept, perEvent, nil
+}
+
+// persistableEncodedSince returns only the persistable events (excluding
+// AssistantChunk) with Seq > afterSeq, along with their JSON encodings.
+//
+// prefixMatches is true when the log is a strict append-only extension past
+// afterSeq (i.e. there is an event with Seq == afterSeq immediately preceding
+// the returned tail, or the log ends at afterSeq). When prefixMatches is false,
+// callers fall back to a full checkpoint rewrite via persistableEncoded.
+func (l *Log) persistableEncodedSince(afterSeq int) ([]Event, []json.RawMessage, bool, error) {
+	l.mu.RLock()
+	n := len(l.events)
+	if n == 0 {
+		l.mu.RUnlock()
+		return nil, nil, false, nil
+	}
+	// Scan from the tail: steady-state saves append a small number of events
+	// per turn, so finding afterSeq is O(new events) rather than O(history).
+	start := n
+	for start > 0 && l.events[start-1].Seq > afterSeq {
+		start--
+	}
+	if start == 0 || l.events[start-1].Seq != afterSeq {
+		l.mu.RUnlock()
+		return nil, nil, false, nil
+	}
+	if start == n {
+		l.mu.RUnlock()
+		return nil, nil, true, nil
+	}
+	tail := append([]Event(nil), l.events[start:]...)
+	knownLen := len(l.enc)
+	var cachedTail []json.RawMessage
+	if knownLen > start {
+		cachedTail = l.enc[start:min(knownLen, n)]
+	}
+	l.mu.RUnlock()
+
+	encodeFrom := len(cachedTail)
+	fresh := make([]json.RawMessage, 0, len(tail)-encodeFrom)
+	for _, event := range tail[encodeFrom:] {
+		if event.Type == AssistantChunk {
+			fresh = append(fresh, nil)
+			continue
+		}
+		encoded, err := json.Marshal(event)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("session: encoding event %d: %w", event.Seq, err)
+		}
+		fresh = append(fresh, encoded)
+	}
+
+	// Only extend l.enc when it is already contiguous up to start+encodeFrom,
+	// preserving the invariant that l.enc[i] corresponds to l.events[i].
+	if len(fresh) > 0 && knownLen == start+encodeFrom {
+		l.mu.Lock()
+		if len(l.enc) == knownLen {
+			l.enc = append(l.enc, fresh...)
+		}
+		l.mu.Unlock()
+	}
+
+	kept := make([]Event, 0, len(tail))
+	perEvent := make([]json.RawMessage, 0, len(tail))
+	for i, event := range tail {
+		if event.Type == AssistantChunk {
+			continue
+		}
+		kept = append(kept, event)
+		if i < encodeFrom {
+			perEvent = append(perEvent, cachedTail[i])
+		} else {
+			perEvent = append(perEvent, fresh[i-encodeFrom])
+		}
+	}
+	return kept, perEvent, true, nil
 }
 
 func cloneEvent(event Event) Event {
@@ -1263,12 +1366,24 @@ func (l *Log) DeriveMessages() ([]llm.Message, error) {
 	return llm.CloneMessages(shared)
 }
 
+// DeriveMessagesView projects the log into the message history without
+// deep-cloning its content blocks.
+//
+// The returned top-level slice is fresh, but its ContentBlock slices,
+// ImageBlock.Data, and json.RawMessage buffers are shared read-only snapshots
+// of the log's projection. Callers must treat them as read-only and
+// copy-on-write before editing, or call DeriveMessages for an owned deep copy.
+func (l *Log) DeriveMessagesView() ([]llm.Message, error) {
+	return l.projected()
+}
+
 // projected is DeriveMessages without the copy: the returned messages share
-// their blocks with the projection, so it is only for a caller in this package
-// that reads them and lets go. That is sound because the projection never
+// their blocks with the projection, so it is only for callers that treat the
+// returned blocks as read-only. That is sound because the projection never
 // mutates a message once it is visible — appends add messages, a flush hands
-// pending over and starts a fresh slice, and a compaction replaces the whole
-// projection rather than editing it.
+// pending over and starts a fresh slice, pending is clipped to its length so
+// future ToolResult appends cannot alias caller-visible capacity, and a
+// compaction replaces the whole projection rather than editing it.
 func (l *Log) projected() ([]llm.Message, error) {
 	// Fast path: the warm projection is extended by every Append, so a
 	// steady-state step copies the slice of message headers — the blocks are
@@ -1279,8 +1394,8 @@ func (l *Log) projected() ([]llm.Message, error) {
 	if l.proj.valid {
 		out = make([]llm.Message, 0, len(l.proj.messages)+1)
 		out = append(out, l.proj.messages...)
-		if len(l.proj.pending) > 0 {
-			out = append(out, llm.Message{Role: llm.RoleUser, Content: l.proj.pending})
+		if n := len(l.proj.pending); n > 0 {
+			out = append(out, llm.Message{Role: llm.RoleUser, Content: l.proj.pending[:n:n]})
 		}
 	}
 	l.mu.RUnlock()
@@ -1309,8 +1424,8 @@ func (l *Log) projected() ([]llm.Message, error) {
 	defer l.mu.RUnlock()
 	result := make([]llm.Message, 0, len(l.proj.messages)+1)
 	result = append(result, l.proj.messages...)
-	if len(l.proj.pending) > 0 {
-		result = append(result, llm.Message{Role: llm.RoleUser, Content: l.proj.pending})
+	if n := len(l.proj.pending); n > 0 {
+		result = append(result, llm.Message{Role: llm.RoleUser, Content: l.proj.pending[:n:n]})
 	}
 	return result, nil
 }

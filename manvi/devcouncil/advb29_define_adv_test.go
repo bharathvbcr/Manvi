@@ -12,7 +12,11 @@ import (
 
 func advRawDefine(f *fixture, raw string) tools.Result {
 	f.t.Helper()
-	return f.pipe.Run(context.Background(), tools.Call{ID: "c1", Name: "devcouncil_define_subagent", Arguments: json.RawMessage(raw)})
+	res, err := f.pipe.Run(context.Background(), tools.Call{ID: "c1", Name: "devcouncil_define_subagent", Arguments: json.RawMessage(raw)})
+	if err != nil {
+		f.t.Fatalf("devcouncil_define_subagent: %v", err)
+	}
+	return res
 }
 
 // advNoWidening fails when any role other than the shipped planner carries a

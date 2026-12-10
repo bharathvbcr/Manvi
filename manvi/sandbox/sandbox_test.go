@@ -576,6 +576,95 @@ func TestSeatbeltFailClosedWhenMissing(t *testing.T) {
 	}
 }
 
+func TestBuildSeatbeltProfileDeniesAllProtectedGitAncestors(t *testing.T) {
+	base := t.TempDir()
+	mainRepo := filepath.Join(base, "main-repo")
+	commonGit := filepath.Join(mainRepo, ".git")
+	worktreeAdmin := filepath.Join(commonGit, "worktrees", "lane-1")
+	worktree := filepath.Join(base, "wt-lane-1")
+	hooksPath := filepath.Join(worktree, "tooling", "git", "custom", "hooks")
+
+	for _, d := range []string{worktreeAdmin, hooksPath} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configWorktree := filepath.Join(worktreeAdmin, "config.worktree")
+	if err := os.WriteFile(configWorktree, []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	profile, err := BuildSeatbeltProfile(WorkspaceSpec{
+		WorktreeRoot:   worktree,
+		GitRepoRoot:    worktree,
+		GitDir:         worktreeAdmin,
+		GitCommonDir:   commonGit,
+		HooksPath:      hooksPath,
+		GitPointerFile: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile: %v", err)
+	}
+
+	const ruleHeader = "(deny file-write-unlink file-clone\n"
+	start := strings.Index(profile, ruleHeader)
+	if start < 0 {
+		t.Fatalf("profile missing %q:\n%s", ruleHeader, profile)
+	}
+	end := strings.Index(profile[start:], "))\n")
+	if end < 0 {
+		t.Fatalf("unterminated %q rule in profile:\n%s", ruleHeader, profile)
+	}
+	ancestorBlock := profile[start : start+end+3]
+
+	// Every ancestor of the multi-level HooksPath and .git/worktrees/<name>/config.worktree
+	// must be denied for file-write-unlink and file-clone via (literal ...).
+	wantAncestors := []string{
+		filepath.Join(worktree, "tooling", "git", "custom"),
+		filepath.Join(worktree, "tooling", "git"),
+		filepath.Join(worktree, "tooling"),
+		worktree,
+		filepath.Join(commonGit, "worktrees", "lane-1"),
+		filepath.Join(commonGit, "worktrees"),
+		commonGit,
+		mainRepo,
+		base,
+	}
+	for _, target := range []string{hooksPath, configWorktree} {
+		for dir := filepath.Dir(target); dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+			if !slices.Contains(wantAncestors, dir) {
+				wantAncestors = append(wantAncestors, dir)
+			}
+		}
+	}
+	for _, dir := range wantAncestors {
+		q, qErr := sbplString(dir)
+		if qErr != nil {
+			t.Fatalf("sbplString(%q): %v", dir, qErr)
+		}
+		wantLiteral := "(literal " + q + ")"
+		if !strings.Contains(ancestorBlock, wantLiteral) {
+			t.Errorf("git ancestor deny rule missing %s:\n%s", wantLiteral, ancestorBlock)
+		}
+	}
+
+	// Ancestor directories inside the writable worktree must NOT be denied by subpath
+	// so sibling files inside them remain editable.
+	for _, dir := range []string{
+		filepath.Join(worktree, "tooling"),
+		filepath.Join(worktree, "tooling", "git"),
+		filepath.Join(worktree, "tooling", "git", "custom"),
+	} {
+		q, qErr := sbplString(dir)
+		if qErr != nil {
+			t.Fatalf("sbplString(%q): %v", dir, qErr)
+		}
+		if strings.Contains(profile, "(subpath "+q+")") {
+			t.Errorf("ancestor directory %s must not have a (subpath ...) rule:\n%s", dir, profile)
+		}
+	}
+}
+
 func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skipf("live seatbelt test skipped on non-darwin OS %s", runtime.GOOS)
@@ -754,6 +843,32 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	if out, okErr := run(spec, "cat README.md && echo work_ok > "+wtWrite+" && echo tmp_ok > "+tmpWrite); okErr != nil || !strings.Contains(out, "ORDINARY_OK") {
 		t.Errorf("ordinary work inside worktree/tmpdir failed: err=%v out=%q", okErr, out)
 	}
+
+	// 9. Multi-level core.hooksPath inside the writable worktree protects every
+	// upper ancestor directory from rename/unlink while allowing sibling edits.
+	worktreeHooksUpper := filepath.Join(worktree, "tooling")
+	worktreeHooksMid := filepath.Join(worktreeHooksUpper, "git")
+	worktreeHooks := filepath.Join(worktreeHooksMid, "hooks")
+	if err := os.MkdirAll(worktreeHooks, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hooksAncestorSpec := spec
+	hooksAncestorSpec.GitRepoRoot = worktree
+	hooksAncestorSpec.GitDir = worktreeAdmin
+	hooksAncestorSpec.GitCommonDir = commonGit
+	hooksAncestorSpec.GitPointerFile = true
+	hooksAncestorSpec.HooksPath = worktreeHooks
+	if _, rErr := run(hooksAncestorSpec, "mv "+worktreeHooksUpper+" "+worktreeHooksUpper+".bak"); rErr == nil {
+		t.Errorf("renaming upper core.hooksPath ancestor %s succeeded under seatbelt", worktreeHooksUpper)
+	}
+	if _, rErr := run(hooksAncestorSpec, "mv "+worktreeHooksMid+" "+worktreeHooksMid+".bak"); rErr == nil {
+		t.Errorf("renaming intermediate core.hooksPath ancestor %s succeeded under seatbelt", worktreeHooksMid)
+	}
+	upperSibling := filepath.Join(worktreeHooksUpper, "sibling.txt")
+	midSibling := filepath.Join(worktreeHooksMid, "sibling.txt")
+	if out, sErr := run(hooksAncestorSpec, "echo upper_ok > "+upperSibling+" && echo mid_ok > "+midSibling+" && cat "+upperSibling+" "+midSibling); sErr != nil || !strings.Contains(out, "upper_ok") || !strings.Contains(out, "mid_ok") {
+		t.Errorf("sibling file edit inside protected core.hooksPath ancestor failed: err=%v out=%q", sErr, out)
+	}
 }
 
 func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
@@ -906,5 +1021,514 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 	// 3. Other localhost ports must remain blocked under EgressAllowlist.
 	if out, oErr := run("python3 -c \"import socket; s=socket.create_connection(('127.0.0.1', " + otherPortStr + "), 2); print(s.recv(32).decode())\""); oErr == nil || strings.Contains(out, "OTHER_PORT_LEAKED") {
 		t.Errorf("non-proxy localhost port connect succeeded under EgressAllowlist: err=%v out=%q", oErr, out)
+	}
+}
+
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+}
+
+func TestFindSecretPathsSymlinkedSecretDirs(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outsideSecrets := filepath.Join(base, "outside-secrets")
+	outsideCreds := filepath.Join(base, "outside-creds")
+	for _, d := range []string{outsideSecrets, outsideCreds} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsidePlain := filepath.Join(base, "plain.txt")
+	outsideEnv := filepath.Join(base, "real-env")
+	for f, body := range map[string]string{
+		filepath.Join(outsideSecrets, "vault.txt"): "SECRET",
+		filepath.Join(outsideCreds, "token.json"):  "SECRET",
+		outsidePlain: "NOT_A_SECRET",
+		outsideEnv:   "TOKEN=1",
+	} {
+		if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("root and nested symlinked secret dirs", func(t *testing.T) {
+		repo := filepath.Join(base, "repo-dirs")
+		if err := os.MkdirAll(repo, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, outsideSecrets, filepath.Join(repo, "secrets"))
+		mustSymlink(t, outsideCreds, filepath.Join(repo, "pkg", "credentials"))
+		mustSymlink(t, outsideEnv, filepath.Join(repo, ".env"))
+
+		files, dirs, err := FindSecretPaths(context.Background(), repo, nil)
+		if err != nil {
+			t.Fatalf("FindSecretPaths: %v", err)
+		}
+		if !slices.Equal(files, []string{outsideEnv}) {
+			t.Errorf("files = %v, want [%s]", files, outsideEnv)
+		}
+		wantDirs := []string{outsideCreds, outsideSecrets}
+		if !slices.Equal(dirs, wantDirs) {
+			t.Errorf("dirs = %v, want %v", dirs, wantDirs)
+		}
+
+		homeDir := filepath.Join(base, "claude-home")
+		if err := os.MkdirAll(homeDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := BuildClaudeSandboxSettings(context.Background(), ClaudeSandboxConfig{
+			WorktreeRoot:        repo,
+			HomeDir:             homeDir,
+			AutoDiscoverSecrets: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("BuildClaudeSandboxSettings: %v", err)
+		}
+		var parsed ClaudeSettings
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		for _, wantDir := range wantDirs {
+			if !slices.Contains(parsed.Sandbox.Filesystem.DenyRead, wantDir) {
+				t.Errorf("Claude denyRead missing %q: %v", wantDir, parsed.Sandbox.Filesystem.DenyRead)
+			}
+			wantRule := "Read(" + claudeAbsRule(wantDir) + "/**)"
+			if !slices.Contains(parsed.Permissions.Deny, wantRule) {
+				t.Errorf("Claude permissions.deny missing %q: %v", wantRule, parsed.Permissions.Deny)
+			}
+		}
+	})
+
+	t.Run("dangling symlinked secret dir", func(t *testing.T) {
+		repo := filepath.Join(base, "repo-dangling")
+		if err := os.MkdirAll(repo, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(repo, "secrets")
+		mustSymlink(t, filepath.Join(base, "does-not-exist"), link)
+
+		files, dirs, err := FindSecretPaths(context.Background(), repo, nil)
+		if err != nil {
+			t.Fatalf("FindSecretPaths failed on dangling symlink: %v", err)
+		}
+		if !slices.Equal(files, []string{link}) {
+			t.Errorf("files = %v, want [%s]", files, link)
+		}
+		if len(dirs) != 0 {
+			t.Errorf("dirs = %v, want empty", dirs)
+		}
+	})
+
+	t.Run("symlink loop on secret dir", func(t *testing.T) {
+		repo := filepath.Join(base, "repo-loop")
+		if err := os.MkdirAll(repo, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		loopA := filepath.Join(base, "loop-a")
+		loopB := filepath.Join(base, "loop-b")
+		mustSymlink(t, loopB, loopA)
+		mustSymlink(t, loopA, loopB)
+		rootLink := filepath.Join(repo, "secrets")
+		nestedLink := filepath.Join(repo, "pkg", "credentials")
+		mustSymlink(t, loopA, rootLink)
+		mustSymlink(t, "credentials", nestedLink)
+
+		files, dirs, err := FindSecretPaths(context.Background(), repo, nil)
+		if err != nil {
+			t.Fatalf("FindSecretPaths failed on symlink loop: %v", err)
+		}
+		wantFiles := []string{nestedLink, rootLink}
+		if !slices.Equal(files, wantFiles) {
+			t.Errorf("files = %v, want %v", files, wantFiles)
+		}
+		if len(dirs) != 0 {
+			t.Errorf("dirs = %v, want empty", dirs)
+		}
+	})
+
+	t.Run("symlink named secrets pointing to regular file", func(t *testing.T) {
+		repo := filepath.Join(base, "repo-file-target")
+		if err := os.MkdirAll(repo, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, outsidePlain, filepath.Join(repo, "secrets"))
+		mustSymlink(t, outsidePlain, filepath.Join(repo, "pkg", "credentials"))
+
+		files, dirs, err := FindSecretPaths(context.Background(), repo, nil)
+		if err != nil {
+			t.Fatalf("FindSecretPaths: %v", err)
+		}
+		if len(files) != 0 || len(dirs) != 0 {
+			t.Errorf("expected no denials for regular-file symlink target, got files=%v dirs=%v", files, dirs)
+		}
+	})
+}
+
+func TestBuildBwrapArgsSymlinkedSecretDirs(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeDir := filepath.Join(base, "home")
+	worktree := filepath.Join(base, "wt")
+	outsideSecrets := filepath.Join(base, "outside-secrets")
+	outsideCreds := filepath.Join(base, "outside-creds")
+	for _, d := range []string{homeDir, worktree, outsideSecrets, outsideCreds} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsidePlain := filepath.Join(base, "plain.txt")
+	if err := os.WriteFile(outsidePlain, []byte("plain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mustSymlink(t, outsideSecrets, filepath.Join(worktree, "secrets"))
+	mustSymlink(t, outsideCreds, filepath.Join(worktree, "pkg", "credentials"))
+	mustSymlink(t, outsidePlain, filepath.Join(worktree, "sub", "secrets"))
+
+	spec, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
+		WorktreeRoot:        worktree,
+		HomeDir:             homeDir,
+		AutoDiscoverSecrets: true,
+		DenyNetwork:         true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec: %v", err)
+	}
+	args, err := BuildBwrapArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	for _, wantDir := range []string{outsideSecrets, outsideCreds} {
+		wantMount := "--tmpfs " + wantDir + " --remount-ro " + wantDir
+		if !strings.Contains(joined, wantMount) {
+			t.Errorf("bwrap args missing %q in:\n%s", wantMount, joined)
+		}
+	}
+	if strings.Contains(joined, outsidePlain) {
+		t.Errorf("bwrap args must not deny regular file target %q of secrets symlink:\n%s", outsidePlain, joined)
+	}
+}
+
+func TestFailClosedZeroValueDefaults(t *testing.T) {
+	worktree := t.TempDir()
+	zeroSpec := WorkspaceSpec{WorktreeRoot: worktree}
+
+	prepared, err := PrepareWorkspaceSpec(context.Background(), zeroSpec, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec(zeroSpec): %v", err)
+	}
+	if prepared.EgressMode != EgressDenyAll {
+		t.Fatalf("PrepareWorkspaceSpec resolved EgressMode = %q, want %q", prepared.EgressMode, EgressDenyAll)
+	}
+
+	profile, err := BuildSeatbeltProfile(WorkspaceSpec{WorktreeRoot: "/tmp/work"})
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile(zeroSpec): %v", err)
+	}
+	if !strings.Contains(profile, "(deny network*)") {
+		t.Fatalf("zero-value Seatbelt profile missing (deny network*):\n%s", profile)
+	}
+	if strings.Contains(profile, "(allow network-outbound") {
+		t.Fatalf("zero-value Seatbelt profile must not emit (allow network-outbound ...):\n%s", profile)
+	}
+
+	bwrapArgs, err := BuildBwrapArgs(WorkspaceSpec{WorktreeRoot: "/tmp/work"})
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(zeroSpec): %v", err)
+	}
+	if !slices.Contains(bwrapArgs, "--unshare-net") {
+		t.Fatalf("zero-value bwrap args missing --unshare-net: %v", bwrapArgs)
+	}
+}
+
+func TestExplicitOpenEgressAndDenyNetworkConflict(t *testing.T) {
+	worktree := t.TempDir()
+	openSpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressOpen,
+	}
+
+	prepared, err := PrepareWorkspaceSpec(context.Background(), openSpec, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec(EgressOpen): %v", err)
+	}
+	if prepared.EgressMode != EgressOpen {
+		t.Fatalf("PrepareWorkspaceSpec resolved EgressMode = %q, want %q", prepared.EgressMode, EgressOpen)
+	}
+
+	profile, err := BuildSeatbeltProfile(openSpec)
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile(EgressOpen): %v", err)
+	}
+	if strings.Contains(profile, "(deny network*)") {
+		t.Fatalf("EgressOpen Seatbelt profile should not emit (deny network*):\n%s", profile)
+	}
+
+	bwrapArgs, err := BuildBwrapArgs(openSpec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(EgressOpen): %v", err)
+	}
+	if slices.Contains(bwrapArgs, "--unshare-net") {
+		t.Fatalf("EgressOpen bwrap args should not include --unshare-net: %v", bwrapArgs)
+	}
+
+	conflictSpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressOpen,
+		DenyNetwork:  true,
+	}
+	if _, err := PrepareWorkspaceSpec(context.Background(), conflictSpec, nil); err == nil {
+		t.Fatal("expected PrepareWorkspaceSpec to reject EgressOpen with DenyNetwork=true")
+	}
+	if _, err := BuildSeatbeltProfile(conflictSpec); err == nil {
+		t.Fatal("expected BuildSeatbeltProfile to reject EgressOpen with DenyNetwork=true")
+	}
+	if _, err := BuildBwrapArgs(conflictSpec); err == nil {
+		t.Fatal("expected BuildBwrapArgs to reject EgressOpen with DenyNetwork=true")
+	}
+}
+
+func TestInvalidEgressModeAndProxyPortRejected(t *testing.T) {
+	worktree := t.TempDir()
+	cases := []struct {
+		name string
+		spec WorkspaceSpec
+	}{
+		{
+			name: "unknown egress mode",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, EgressMode: EgressMode("bogus")},
+		},
+		{
+			name: "negative proxy port",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, ProxyPort: -1},
+		},
+		{
+			name: "proxy port above 65535",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, ProxyPort: 65536},
+		},
+		{
+			name: "allowlist with zero proxy port",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, EgressMode: EgressAllowlist, ProxyPort: 0},
+		},
+		{
+			name: "allowlist with negative proxy port",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, EgressMode: EgressAllowlist, ProxyPort: -10},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := PrepareWorkspaceSpec(context.Background(), tc.spec, nil); err == nil {
+				t.Errorf("PrepareWorkspaceSpec(%s) succeeded, want error", tc.name)
+			}
+			if _, err := BuildSeatbeltProfile(tc.spec); err == nil {
+				t.Errorf("BuildSeatbeltProfile(%s) succeeded, want error", tc.name)
+			}
+			if _, err := BuildBwrapArgs(tc.spec); err == nil {
+				t.Errorf("BuildBwrapArgs(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestBwrapRejectsUnsupportedLinuxAllowlist(t *testing.T) {
+	cases := []struct {
+		name string
+		spec WorkspaceSpec
+	}{
+		{
+			name: "explicit allowlist with proxy port",
+			spec: WorkspaceSpec{
+				WorktreeRoot: "/tmp/work",
+				EgressMode:   EgressAllowlist,
+				ProxyPort:    18080,
+			},
+		},
+		{
+			name: "empty mode with proxy port implies allowlist",
+			spec: WorkspaceSpec{
+				WorktreeRoot: "/tmp/work",
+				ProxyPort:    18080,
+			},
+		},
+		{
+			name: "explicit allowlist with zero proxy port",
+			spec: WorkspaceSpec{
+				WorktreeRoot: "/tmp/work",
+				EgressMode:   EgressAllowlist,
+				ProxyPort:    0,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := BuildBwrapArgs(tc.spec)
+			if !errors.Is(err, ErrUnsupportedLinuxAllowlist) {
+				t.Fatalf("BuildBwrapArgs(%s) = (%v, %v), want ErrUnsupportedLinuxAllowlist", tc.name, args, err)
+			}
+		})
+	}
+}
+
+func TestEgressPolicyValidateAndWorkspaceSpecEnforcement(t *testing.T) {
+	validCases := []struct {
+		name   string
+		policy EgressPolicy
+	}{
+		{
+			name:   "deny_all with deny_raw_ips true",
+			policy: EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		},
+		{
+			name:   "deny_all with deny_raw_ips false",
+			policy: EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: false},
+		},
+		{
+			name:   "open with deny_raw_ips false",
+			policy: EgressPolicy{Mode: EgressOpen, DenyRawIPs: false},
+		},
+		{
+			name: "allowlist with domains deny_raw_ips and enforcing proxy",
+			policy: EgressPolicy{
+				Mode:            EgressAllowlist,
+				AllowedDomains:  []string{"api.anthropic.com"},
+				DenyRawIPs:      true,
+				EnforcedByProxy: true,
+			},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			if err := tc.policy.Validate(); err != nil {
+				t.Fatalf("EgressPolicy.Validate() unexpected error: %v", err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name   string
+		policy EgressPolicy
+	}{
+		{
+			name:   "empty mode",
+			policy: EgressPolicy{},
+		},
+		{
+			name:   "unknown mode",
+			policy: EgressPolicy{Mode: EgressMode("custom")},
+		},
+		{
+			name:   "open with deny_raw_ips true",
+			policy: EgressPolicy{Mode: EgressOpen, DenyRawIPs: true},
+		},
+		{
+			name:   "open with deny_raw_ips true even with EnforcedByProxy",
+			policy: EgressPolicy{Mode: EgressOpen, DenyRawIPs: true, EnforcedByProxy: true},
+		},
+		{
+			name:   "allowlist without domains",
+			policy: EgressPolicy{Mode: EgressAllowlist, EnforcedByProxy: true},
+		},
+		{
+			name:   "allowlist with only blank domains",
+			policy: EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"", "   "}, EnforcedByProxy: true},
+		},
+		{
+			name:   "allowlist without EnforcedByProxy",
+			policy: EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"api.openai.com"}},
+		},
+		{
+			name:   "allowlist with deny_raw_ips true without EnforcedByProxy",
+			policy: EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"api.openai.com"}, DenyRawIPs: true},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if err := tc.policy.Validate(); err == nil {
+				t.Fatalf("EgressPolicy.Validate() succeeded for %+v, want error", tc.policy)
+			}
+		})
+	}
+
+	// Verify JSON wire compatibility: EnforcedByProxy must not be serialized.
+	raw, err := json.Marshal(EgressPolicy{
+		Mode:            EgressAllowlist,
+		AllowedDomains:  []string{"api.openai.com"},
+		DenyRawIPs:      true,
+		EnforcedByProxy: true,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(EgressPolicy): %v", err)
+	}
+	if strings.Contains(string(raw), "EnforcedByProxy") || strings.Contains(string(raw), "enforced_by_proxy") {
+		t.Fatalf("EgressPolicy JSON leaked non-wire field: %s", raw)
+	}
+
+	// Verify WorkspaceSpec enforces EgressPolicy fail-closed.
+	worktree := t.TempDir()
+	openWithDenyRawIPs := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressOpen,
+		EgressPolicy: &EgressPolicy{Mode: EgressOpen, DenyRawIPs: true},
+	}
+	if _, err := PrepareWorkspaceSpec(context.Background(), openWithDenyRawIPs, nil); err == nil {
+		t.Fatal("expected PrepareWorkspaceSpec to reject EgressOpen with DenyRawIPs=true")
+	}
+	if _, err := BuildSeatbeltProfile(openWithDenyRawIPs); err == nil {
+		t.Fatal("expected BuildSeatbeltProfile to reject EgressOpen with DenyRawIPs=true")
+	}
+	if _, err := BuildBwrapArgs(openWithDenyRawIPs); err == nil {
+		t.Fatal("expected BuildBwrapArgs to reject EgressOpen with DenyRawIPs=true")
+	}
+
+	unverifiedProxySpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressAllowlist,
+		ProxyPort:    18080,
+		EgressPolicy: &EgressPolicy{
+			Mode:           EgressAllowlist,
+			AllowedDomains: []string{"api.openai.com"},
+			DenyRawIPs:     true,
+		},
+	}
+	if _, err := BuildSeatbeltProfile(unverifiedProxySpec); err == nil {
+		t.Fatal("expected BuildSeatbeltProfile to reject allowlist EgressPolicy without EnforcedByProxy")
+	}
+
+	verifiedProxySpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressAllowlist,
+		ProxyPort:    18080,
+		EgressPolicy: &EgressPolicy{
+			Mode:            EgressAllowlist,
+			AllowedDomains:  []string{"api.openai.com"},
+			DenyRawIPs:      true,
+			EnforcedByProxy: true,
+		},
+	}
+	if _, err := BuildSeatbeltProfile(verifiedProxySpec); err != nil {
+		t.Fatalf("BuildSeatbeltProfile(verifiedProxySpec) unexpected error: %v", err)
+	}
+
+	conflictModeSpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressDenyAll,
+		EgressPolicy: &EgressPolicy{Mode: EgressOpen, DenyRawIPs: false},
+	}
+	if _, err := PrepareWorkspaceSpec(context.Background(), conflictModeSpec, nil); err == nil {
+		t.Fatal("expected PrepareWorkspaceSpec to reject conflicting EgressMode and EgressPolicy.Mode")
 	}
 }

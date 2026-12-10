@@ -273,29 +273,39 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		}
 		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer releaseCancel()
-		result := pipeline.Run(releaseCtx, tools.Call{
+		result, err := pipeline.Run(releaseCtx, tools.Call{
 			ID: "shutdown", Name: "devcouncil_release_task", Arguments: []byte(`{}`),
 		})
-		if result.IsError {
+		if err != nil {
+			_, _ = fmt.Fprintf(notes, "manvi: the lease did not release cleanly: %v\n", err)
+		} else if result.IsError {
 			_, _ = fmt.Fprintf(notes, "manvi: the lease did not release cleanly: %s\n", result.Text)
 		}
 	}()
 
-	coreOnly := coreToolsOnly(reg, provider.Name())
-	dynamic := dynamicToolsEnabled(reg, provider.Name())
-	if dynamic {
-		pipeline.EnableDynamic()
+	surfaceMode, surfaceWarn := resolveToolSurfaceMode(reg, provider.Name())
+	if surfaceWarn != "" {
+		_, _ = fmt.Fprintf(notes, "manvi: %s\n", surfaceWarn)
 	}
+	// SyncToolProfile turns dynamic mode on for a Dynamic surface (minimal or
+	// standard profile) and off for Full and CoreOnly, without wiping tools a
+	// resumed session had activated; the replay restores those.
+	pipeline.SyncToolProfile(resolveToolProfile(reg, provider.Name()))
+	replayToolActivations(log, pipeline)
+	attachToolActivationLogger(log, pipeline)
+	prepareSessionTools(reg, log, pipeline, provider.Name())
 	// Read once, under the lock, before either the prompt or the runner needs
 	// it. Two lookups would be two chances to see different state.
 	subRunner, caps := harnessFor(pipeline)
 	promptOpts := PromptOptions{
-		Provider:         provider.Name(),
-		TaskToolsOffered: taskToolsOffered(pipeline, coreOnly),
-		BatchOffered:     batchToolOffered(pipeline, coreOnly),
-		DynamicTools:     dynamic,
-		ActiveGroups:     pipeline.ActiveGroups(),
-		CodeMapAvailable: codeMapAvailable(caps, pipeline, dynamic, coreOnly),
+		Provider:             provider.Name(),
+		TaskToolsOffered:     taskToolsOffered(pipeline, surfaceMode),
+		BatchOffered:         batchToolOffered(pipeline, surfaceMode),
+		ArtifactToolsOffered: artifactToolsOffered(pipeline, surfaceMode),
+		SubagentToolsOffered: subagentToolsOffered(pipeline, surfaceMode),
+		ToolSurface:          surfaceMode,
+		ActiveGroups:         pipeline.ActiveGroups(),
+		CodeMapAvailable:     codeMapAvailable(caps, pipeline, surfaceMode),
 		// No first-party fetch exists here, so this is false on any harness
 		// without an MCP server attached — and the prompt then says nothing
 		// about checking documentation rather than instructing work whose only
@@ -328,7 +338,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// wide; see the floor predicate in subagent.go.
 	meter := &subAgentMeter{}
 	if runner := subRunner; runner != nil {
-		cfg := env.subAgentConfig(reg, pipeline, native, meter, coreOnly)
+		cfg := env.subAgentConfig(reg, pipeline, native, meter, surfaceMode)
 		cfg.systemPrompt = systemPrompt
 		cfg.sink = sink
 		runner.attach(cfg)
@@ -346,11 +356,12 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	}, turnDeps{
 		provider: provider, models: registry, model: model,
 		effort: effort, effortCeiling: effortCeiling,
-		systemPrompt:    systemPrompt,
-		coreToolsOnly:   coreOnly,
-		assertInvariant: assertInvariant(reg),
-		serialLookups:   serialLookupMode(reg),
-		log:             log, tools: pipeline,
+		systemPrompt:      systemPrompt,
+		toolSurface:       surfaceMode,
+		assertInvariant:   assertInvariant(reg),
+		serialLookups:     serialLookupMode(reg),
+		checkpointBounces: checkpointBounces(reg),
+		log:               log, tools: pipeline,
 	})
 	if err != nil {
 		return err
@@ -663,10 +674,13 @@ func saveSession(notes io.Writer, store *session.Store, id string, log *session.
 }
 
 func checkoutFor(ctx context.Context, pipeline *tools.Registry, task string) error {
-	result := pipeline.Run(ctx, tools.Call{
+	result, err := pipeline.Run(ctx, tools.Call{
 		ID: "checkout", Name: "devcouncil_checkout_task",
 		Arguments: []byte(fmt.Sprintf(`{"task_id":%q}`, task)),
 	})
+	if err != nil {
+		return fmt.Errorf("could not check out %s: %w", task, err)
+	}
 	if result.IsError {
 		return fmt.Errorf("could not check out %s: %s", task, result.Text)
 	}

@@ -260,6 +260,11 @@ type tuiSession struct {
 	roster agents.Roster
 	// fallbacks are the tiers' fallbacks, resolved at attach with the tiers.
 	fallbacks map[agents.Tier]agents.TierSpec
+	// calib carries token-estimate calibration across turns of this session so
+	// turn 2+ step 1 compaction keeps the tokenizer ratio learned on earlier
+	// turns. Replaced (never mutated in place) by detach so a provider or model
+	// switch starts uncalibrated without racing any in-flight turn.
+	calib *agent.Calibrator
 }
 
 // persist writes a session's log to the same store the headless face resumes
@@ -297,15 +302,19 @@ type attached struct {
 	tiers         agents.TierProfile
 	roster        agents.Roster
 	fallbacks     map[agents.Tier]agents.TierSpec
+	calib         *agent.Calibrator
 }
 
-// attachment reads the block under the lock. A caller that read the five fields
+// attachment reads the block under the lock. A caller that read the fields
 // separately could pick up a provider from before a settings change and a model
 // from after it.
 func (s *tuiSession) attachment() attached {
 	s.attachMu.Lock()
 	defer s.attachMu.Unlock()
-	return attached{s.provider, s.registry, s.model, s.effort, s.effortCeiling, s.tiers, s.roster, s.fallbacks}
+	if s.calib == nil {
+		s.calib = &agent.Calibrator{}
+	}
+	return attached{s.provider, s.registry, s.model, s.effort, s.effortCeiling, s.tiers, s.roster, s.fallbacks, s.calib}
 }
 
 // detach drops the resolved provider so the next turn resolves it again.
@@ -316,6 +325,7 @@ func (s *tuiSession) detach() {
 	s.tiers = nil
 	s.roster = agents.Roster{}
 	s.fallbacks = nil
+	s.calib = &agent.Calibrator{}
 }
 
 type harnessHost struct {
@@ -427,6 +437,12 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 // Two gates are two ledgers and two navigation indexes, and nothing in the
 // running system ever prints which of them answered.
 func newSessionState(reg *flags.Registry, id, storeID string, approver ui.Approver) (*tuiSession, error) {
+	return newSessionStateWithLog(reg, id, storeID, newSessionLog(), approver)
+}
+
+// newSessionStateWithLog builds one session's harness state backed by log,
+// replaying any recorded tool activations when resuming an existing session.
+func newSessionStateWithLog(reg *flags.Registry, id, storeID string, log *session.Log, approver ui.Approver) (*tuiSession, error) {
 	// The session's own approval seam is attached to its tools, so a blocked
 	// write escalates to this session's card rather than to whichever one
 	// happens to be on screen. The surface is the agent's: it carries the
@@ -435,12 +451,20 @@ func newSessionState(reg *flags.Registry, id, storeID string, approver ui.Approv
 	if err != nil {
 		return nil, err
 	}
+	if log == nil {
+		log = newSessionLog()
+	}
+	if log.Len() > 0 {
+		replayToolActivations(log, pipeline)
+	}
+	attachToolActivationLogger(log, pipeline)
 	return &tuiSession{
 		id: id, title: "session " + id, storeID: storeID,
-		log:    newSessionLog(),
+		log:    log,
 		gate:   native.Gate(),
 		native: native, pipeline: pipeline,
 		subMeter: &subAgentMeter{},
+		calib:    &agent.Calibrator{},
 	}, nil
 }
 
@@ -591,9 +615,12 @@ func (s *tuiSession) release(ctx context.Context) error {
 	if s.native.Session().TaskID == "" {
 		return nil
 	}
-	result := s.pipeline.Run(ctx, tools.Call{
+	result, err := s.pipeline.Run(ctx, tools.Call{
 		ID: "shutdown", Name: "devcouncil_release_task", Arguments: []byte(`{}`),
 	})
+	if err != nil {
+		return err
+	}
 	if result.IsError {
 		return errors.New(result.Text)
 	}
@@ -1213,7 +1240,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		return errors.New("no model provider is attached to this session")
 	}
 
-	systemPrompt, subRunner, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
+	systemPrompt, subRunner, surfaceMode, err := h.prepareTurn(ctx, s, sessionID, at)
 	if err != nil {
 		return err
 	}
@@ -1234,11 +1261,13 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	}, turnDeps{
 		provider: at.provider, models: at.registry, model: at.model,
 		effort: at.effort, effortCeiling: at.effortCeiling,
-		systemPrompt:    systemPrompt,
-		coreToolsOnly:   coreOnly,
-		assertInvariant: assertInvariant(h.reg),
-		serialLookups:   serialLookupMode(h.reg),
-		log:             s.log, tools: s.pipeline,
+		systemPrompt:      systemPrompt,
+		toolSurface:       surfaceMode,
+		assertInvariant:   assertInvariant(h.reg),
+		serialLookups:     serialLookupMode(h.reg),
+		checkpointBounces: checkpointBounces(h.reg),
+		log:               s.log, tools: s.pipeline,
+		calibrator: at.calib,
 	})
 	if err != nil {
 		return err
@@ -1281,22 +1310,25 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 // re-attached to the session's current provider, model and effort — and
 // returns the prompt, the runner and whether the turn is narrowed to the core
 // tools.
-func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, bool, error) {
-	coreOnly := coreToolsOnly(h.reg, at.provider.Name())
-	dynamic := dynamicToolsEnabled(h.reg, at.provider.Name())
-	if dynamic {
-		s.pipeline.EnableDynamic()
-	}
+func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, ToolSurfaceMode, error) {
+	surfaceMode, surfaceWarn := resolveToolSurfaceMode(h.reg, at.provider.Name())
+	// prepareSessionTools syncs the profile rather than calling EnableDynamic:
+	// it keeps the groups the model activated on earlier dynamic turns, turns
+	// dynamic mode off when the surface is full or core-only, and evicts
+	// extended groups left idle past harness.tool_idle_turns.
+	prepareSessionTools(h.reg, s.log, s.pipeline, at.provider.Name())
 	subRunner, caps := harnessFor(s.pipeline)
 	promptOpts := PromptOptions{
-		Provider:           at.provider.Name(),
-		TaskToolsOffered:   taskToolsOffered(s.pipeline, coreOnly),
-		BatchOffered:       batchToolOffered(s.pipeline, coreOnly),
-		DynamicTools:       dynamic,
-		ActiveGroups:       s.pipeline.ActiveGroups(),
-		CodeMapAvailable:   codeMapAvailable(caps, s.pipeline, dynamic, coreOnly),
-		DocLookupAvailable: caps.DocLookup,
-		Areas:              caps.Areas,
+		Provider:             at.provider.Name(),
+		TaskToolsOffered:     taskToolsOffered(s.pipeline, surfaceMode),
+		BatchOffered:         batchToolOffered(s.pipeline, surfaceMode),
+		ArtifactToolsOffered: artifactToolsOffered(s.pipeline, surfaceMode),
+		SubagentToolsOffered: subagentToolsOffered(s.pipeline, surfaceMode),
+		ToolSurface:          surfaceMode,
+		ActiveGroups:         s.pipeline.ActiveGroups(),
+		CodeMapAvailable:     codeMapAvailable(caps, s.pipeline, surfaceMode),
+		DocLookupAvailable:   caps.DocLookup,
+		Areas:                caps.Areas,
 	}
 	spec := resolveTurnInputs(ctx, h.reg, turnInputs{
 		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: s.pipeline,
@@ -1306,6 +1338,12 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	// screen stderr goes nowhere a person can read, which is how a prompt
 	// missing four of its sections came to look identical to a whole one.
 	promptSink := h.sinkFor(sessionID)
+	if surfaceWarn != "" {
+		promptSink.Emit(ui.Event{
+			Kind: ui.KindNotice, At: time.Now().UTC(),
+			Text: surfaceWarn,
+		})
+	}
 	for _, fault := range promptFaults {
 		promptSink.Emit(ui.Event{
 			Kind: ui.KindNotice, At: time.Now().UTC(),
@@ -1314,7 +1352,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	}
 	if err := recordPromptAssembly(s.log, promptReport, systemPrompt,
 		promptTokenBudget(h.reg, at.provider.Name()), spec); err != nil {
-		return "", nil, false, err
+		return "", nil, "", err
 	}
 
 	// Re-attached on every submission rather than once at session start: the
@@ -1334,7 +1372,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			registry:        s.pipeline,
 			native:          s.native,
 			meter:           s.subMeter,
-			coreToolsOnly:   coreOnly,
+			toolSurface:     surfaceMode,
 			assertInvariant: assertInvariant(h.reg),
 			serialLookups:   serialLookupMode(h.reg),
 			systemPrompt:    systemPrompt,
@@ -1344,7 +1382,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			sink: h.sinkFor(sessionID),
 		})
 	}
-	return systemPrompt, subRunner, coreOnly, nil
+	return systemPrompt, subRunner, surfaceMode, nil
 }
 
 // reportTurn puts a finished turn's spend and outcome in front of the
@@ -1460,6 +1498,9 @@ func (h *harnessHost) attachProvider(ctx context.Context, s *tuiSession) error {
 	s.tiers = tiers.Profile()
 	s.roster = tiers.Roster
 	s.fallbacks = tiers.Fallbacks()
+	if s.calib == nil {
+		s.calib = &agent.Calibrator{}
+	}
 	s.attachMu.Unlock()
 	return nil
 }

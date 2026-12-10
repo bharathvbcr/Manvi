@@ -36,16 +36,23 @@ type PromptOptions struct {
 	// the same rule as TaskToolsOffered: the operating contract tells the
 	// model to batch only when there is a batch tool to call.
 	BatchOffered bool
-	// DynamicTools reports whether the offered set can grow during the turn.
+	// ArtifactToolsOffered reports whether the artifact tools are in the
+	// offered set. Any prompt guidance mentioning persistent artifacts is
+	// gated on this so a model without artifact tools is not told to write
+	// them.
+	ArtifactToolsOffered bool
+	// SubagentToolsOffered reports whether the subagent dispatch tools are in
+	// the offered set. Gated alongside GroupSubagent because core-only mode
+	// narrows the offered schemas without removing the group from ActiveGroups.
+	SubagentToolsOffered bool
+	// ToolSurface selects the turn's mutually exclusive tool surface mode
+	// (Full, Dynamic, or CoreOnly).
 	//
-	// It changes what is true about an unlisted tool, which the tool contract
-	// otherwise states flatly: without dynamic loading a tool that is not
-	// listed does not exist and naming it wastes a step, and with it the tool
-	// exists and there is a call that fetches it. A model told the first while
-	// the second is true does not decline — it substitutes the nearest listed
-	// tool, which is the failure llm.local.core_tools_only was measured
-	// producing (0/32 on tasks needing an omitted tool, never once declining).
-	DynamicTools bool
+	// In ToolSurfaceModeDynamic, the offered set can grow during the turn, so
+	// the tool contract and tool-discovery section explain how to search and
+	// activate unloaded groups. In Full and CoreOnly modes, unlisted tools do
+	// not exist and toolDiscoverySection() is omitted.
+	ToolSurface ToolSurfaceMode
 	// ActiveGroups names the tool groups the model can actually reach this
 	// turn, from tools.Registry.ActiveGroups. Guidance for a group the model
 	// does not hold is context spent on a capability that is not there.
@@ -254,17 +261,8 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 		return operatingContractSection(opts.BatchOffered)
 	})
 
-	r.Vary("codebase-review", 22, false, func(cfg prompt.RouterConfig) string {
-		if cfg.Density == prompt.DensityCompact {
-			return "Systematic Review & Core Reuse:\n" +
-				"Review the codebase to understand existing functions. Strictly avoid duplication:\n" +
-				"extend existing seams."
-		}
-		return "Systematic Review & Core Reuse:\n" +
-			"Upon initiating any project, systematically review the codebase to comprehend existing\n" +
-			"functions, registries, and features. Construct upon them as a deliberate core.\n" +
-			"Strictly avoid duplication, parallel abstractions, and bloat: extend existing seams\n" +
-			"rather than standing up duplicate implementations."
+	r.Vary("codebase-review", 22, false, func(prompt.RouterConfig) string {
+		return "Systematic Review & Core Reuse: Review existing code; Strictly avoid duplication and extend seams."
 	})
 
 	// This was one section telling the model to do two things it could not
@@ -323,25 +321,14 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 	// Kept in both densities. Which of these two the model is reading is the
 	// difference between it asking before acting and it acting alone, and a
 	// shorter prompt is not worth getting that backwards.
-	r.Vary("mode-guidance", 25, false, func(cfg prompt.RouterConfig) string {
+	r.Vary("mode-guidance", 25, false, func(prompt.RouterConfig) string {
 		if posture == flags.PostureYolo {
-			if cfg.Density == prompt.DensityCompact {
-				return "YOLO Autonomous Mode:\n" +
-					"Execute decisively and autonomously. Explore, test hypotheses, and create structured\n" +
-					"artifacts. When options are ambiguous, proceed with the recommended default."
+			if opts.ArtifactToolsOffered {
+				return "YOLO Autonomous Mode: Execute decisively, record artifacts if needed, and pick defaults when ambiguous."
 			}
-			return "YOLO Autonomous Mode:\n" +
-				"Move fast with decisive, autonomous execution. Take initiative to explore, discover files, " +
-				"test hypotheses, and create structured artifacts. When options are ambiguous, proceed with the recommended default."
+			return "YOLO Autonomous Mode: Execute decisively and pick defaults when ambiguous."
 		}
-		if cfg.Density == prompt.DensityCompact {
-			return "Pair Programming & Guidance:\n" +
-				"Collaborate transparently. State the rationale for non-obvious changes, the tradeoffs,\n" +
-				"and the verification evidence. Plan before acting on underspecified requirements."
-		}
-		return "Pair Programming & Guidance:\n" +
-			"Collaborate transparently with the user. Clearly communicate rationale for non-obvious changes, " +
-			"design tradeoffs, and verification evidence. For underspecified requirements, formulate structured plans."
+		return "Pair Programming & Guidance: State rationale, tradeoffs, and verification evidence; plan underspecified work."
 	})
 
 	r.Vary("tasks", 30, true, func(cfg prompt.RouterConfig) string {
@@ -369,42 +356,16 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 			"was blocked and why, and let the operator decide."
 	})
 
-	r.Vary("problem-deconstruction", 42, false, func(cfg prompt.RouterConfig) string {
-		if cfg.Density == prompt.DensityCompact {
-			return "Problem Deconstruction & Hypotheses:\n" +
-				"Deconstruct the problem and state hypotheses before implementing.\n" +
-				"Break it before you fix it: characterize baseline behavior with tests first."
-		}
-		return "Problem Deconstruction & Hypotheses:\n" +
-			"Before implementation, deconstruct problems and formulate explicit hypotheses.\n" +
-			"Verify completeness by identifying and resolving all gaps.\n" +
-			"Break it before you fix it: characterize baseline behavior with tests before modifying code,\n" +
-			"and maintain clean persistent artifacts under .devcouncil/artifacts/."
+	r.Vary("problem-deconstruction", 42, false, func(prompt.RouterConfig) string {
+		return "Problem Deconstruction & Hypotheses: State hypotheses and characterize baseline behavior with tests first."
 	})
 
-	r.Vary("hardening-stress-testing", 43, false, func(cfg prompt.RouterConfig) string {
-		if cfg.Density == prompt.DensityCompact {
-			return "Hardening & Adversarial Stress-Testing:\n" +
-				"Validate boundaries, fail closed, bound timeouts and retries, propagate cancellation,\n" +
-				"and adversarially probe edge cases (empty, nil, boundary, concurrent, timeout)."
-		}
-		return "Hardening & Adversarial Stress-Testing:\n" +
-			"Guarantee universality and resilience by applying maximal hardening measures: validate boundaries,\n" +
-			"fail closed, bound timeouts and retries, and propagate cancellation. Rigorously stress-test and\n" +
-			"adversarially probe the solution (empty, nil, boundary, concurrent, and error inputs) to disrupt\n" +
-			"existing logic and confirm robustness prior to deployment."
+	r.Vary("hardening-stress-testing", 43, false, func(prompt.RouterConfig) string {
+		return "Hardening & Adversarial Stress-Testing: Validate boundaries, fail closed, bound timeouts, propagate cancellation, and probe edge cases."
 	})
 
-	r.Vary("inquiry-impact", 44, false, func(cfg prompt.RouterConfig) string {
-		if cfg.Density == prompt.DensityCompact {
-			return "Inquiry & Decision Impact:\n" +
-				"Clarify intent and surface architectural trade-offs before undertaking complex tasks\n" +
-				"or designing collaborative UI."
-		}
-		return "Inquiry & Decision Impact:\n" +
-			"Prioritize inquiry and clarify the impact of decisions before undertaking complex tasks\n" +
-			"or designing the UI for collaborative applications. Clarify user intent and surface\n" +
-			"architectural trade-offs early."
+	r.Vary("inquiry-impact", 44, false, func(prompt.RouterConfig) string {
+		return "Inquiry & Decision Impact: Clarify intent and trade-offs before complex changes."
 	})
 
 	// Local-only, in both densities. These three answer questions a local model
@@ -412,12 +373,13 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 	// contract requires literally, how to proceed when unsure — and they are
 	// the sections whose absence shows up as malformed calls rather than as
 	// worse judgement.
+	dynamic := opts.ToolSurface == ToolSurfaceModeDynamic
 	onLocal := prompt.WhenProvider(local.Name)
 	r.Vary("environment", 15, true, func(prompt.RouterConfig) string { return environmentSection() }, onLocal)
 	r.Vary("tool-contract", 45, true, func(prompt.RouterConfig) string {
-		return toolContractSection(opts.DynamicTools, opts.CodeMapAvailable)
+		return toolContractSection(dynamic, opts.CodeMapAvailable)
 	}, onLocal)
-	if opts.DynamicTools {
+	if dynamic {
 		// Essential, and not only for local. The offered set is smaller than
 		// the registry whenever this is on, and a model that does not know the
 		// rest can be fetched reaches for the nearest listed tool instead of
@@ -427,7 +389,7 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 		})
 	}
 	r.Vary("working-method", 50, false,
-		func(prompt.RouterConfig) string { return workingMethodSection(opts.CodeMapAvailable) }, onLocal)
+		func(prompt.RouterConfig) string { return workingMethodSection() }, onLocal)
 
 	// Guidance that follows capability. These sections cost nothing on a turn
 	// where their tools are not loaded, and appear on the turn the model
@@ -456,14 +418,16 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 		r.Vary("nav-guidance", 26, false, navGuidance, prompt.WhenGroupActive(tools.GroupNav))
 	}
 
-	r.Vary("subagent-guidance", 27, false, func(prompt.RouterConfig) string {
-		return "Delegating to sub-agents:\n" +
-			"  - Give each child one scoped instruction and the context to act on it; a child\n" +
-			"    does not see this conversation.\n" +
-			"  - A child cannot dispatch children, so do not plan a tree.\n" +
-			"  - Read what each child returned before acting on it. An empty summary is a\n" +
-			"    failure, not a silent success."
-	}, prompt.WhenGroupActive(tools.GroupSubagent))
+	if opts.SubagentToolsOffered {
+		r.Vary("subagent-guidance", 27, false, func(prompt.RouterConfig) string {
+			return "Delegating to sub-agents:\n" +
+				"  - Give each child one scoped instruction and the context to act on it; a child\n" +
+				"    does not see this conversation.\n" +
+				"  - A child cannot dispatch children, so do not plan a tree.\n" +
+				"  - Read what each child returned before acting on it. An empty summary is a\n" +
+				"    failure, not a silent success."
+		}, prompt.WhenGroupActive(tools.GroupSubagent))
+	}
 
 	// The project's own instructions are the one section with no bound on their
 	// size: AGENTS.md is whatever the repo wrote. It is not Essential for that
@@ -714,7 +678,7 @@ func toolDiscoverySection() string {
 		"  - The listed tools are a working set. Task lifecycle, code-graph navigation,\n" +
 		"    sub-agents, artifacts and MCP tools exist but are not loaded yet.\n" +
 		"  - devcouncil_search_tools finds them by keyword or group and costs no context.\n" +
-		"  - devcouncil_activate_tools loads them by name or by group — task, nav, subagent,\n" +
+		"  - devcouncil_activate_tools loads them by name or by group — git, task, nav, subagent,\n" +
 		"    artifact, mcp — and they are callable from the next step onward.\n" +
 		"  - When no listed tool does what the step needs, search and activate. Do not\n" +
 		"    substitute the closest listed tool, and do not report the work impossible."
@@ -723,21 +687,9 @@ func toolDiscoverySection() string {
 // workingMethodSection gives the shape of a turn and, importantly, its end.
 // Not essential: it is guidance rather than contract, so it yields to budget
 // before the policy and tool sections do.
-func workingMethodSection(codeMap bool) string {
-	// The same conditional as the sections above. "Review existing code" is
-	// true everywhere; "and dev map navigation" is only true where there is a
-	// dev map, and it shipped on every local run regardless.
-	review := "  - Systematically review existing code before changing anything.\n"
-	if codeMap {
-		review = "  - Systematically review existing code and dev map navigation before changing\n" +
-			"    anything.\n"
-	}
-	return "Working method:\n" + review +
-		"  - Deconstruct problems, formulate hypotheses, and identify gaps upfront.\n" +
-		"  - Characterize baseline behavior with tests first; reuse and extend the core without bloat.\n" +
+func workingMethodSection() string {
+	return "Working method:\n" +
 		"  - Make the smallest change that does the job, then check it.\n" +
-		"  - Apply maximal hardening and stress-test edge cases before completing.\n" +
-		"  - Clarify decisions and surface impact early on complex or UI workflows.\n" +
 		"  - When the task is done, stop and say what you changed. Do not keep calling tools\n" +
 		"    to confirm work you have already confirmed.\n" +
 		"  - If you cannot finish, say what is blocking you rather than doing something else\n" +

@@ -123,6 +123,7 @@ func newFixtureFull(t testing.TB, settings map[string]string, runner SubAgentRun
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(reg.Close)
 	pipe := tools.NewRegistry(bus.New())
 	if err := reg.Register(pipe); err != nil {
 		t.Fatal(err)
@@ -150,9 +151,13 @@ func (f *fixture) call(name string, args any) tools.Result {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return f.pipe.Run(context.Background(), tools.Call{
+	res, err := f.pipe.Run(context.Background(), tools.Call{
 		ID: "c1", Name: name, Arguments: raw,
 	})
+	if err != nil {
+		f.t.Fatalf("%s: %v", name, err)
+	}
+	return res
 }
 
 func (f *fixture) payload(name string, args any) map[string]any {

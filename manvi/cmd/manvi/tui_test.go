@@ -588,11 +588,11 @@ func TestTaskToolsOfferedFollowsTheProfileNotTheFlag(t *testing.T) {
 		}
 	}
 
-	if !taskToolsOffered(pipeline, true) {
+	if !taskToolsOffered(pipeline, ToolSurfaceModeCoreOnly) {
 		t.Error("core_tools_only reported the task tools absent, but devcouncil_checkout_task " +
 			"is core: the prompt would deny a tool the model can see")
 	}
-	if !taskToolsOffered(pipeline, false) {
+	if !taskToolsOffered(pipeline, ToolSurfaceModeFull) {
 		t.Error("the full profile reported the task tools absent")
 	}
 
@@ -602,11 +602,11 @@ func TestTaskToolsOfferedFollowsTheProfileNotTheFlag(t *testing.T) {
 	if err := dropped.Register(fakeTool("devcouncil_checkout_task", true)); err != nil {
 		t.Fatal(err)
 	}
-	if taskToolsOffered(dropped, true) {
+	if taskToolsOffered(dropped, ToolSurfaceModeCoreOnly) {
 		t.Error("the checkout tool is Extended and core_tools_only is on, yet the prompt " +
 			"would still tell the model to check a task out")
 	}
-	if !taskToolsOffered(dropped, false) {
+	if !taskToolsOffered(dropped, ToolSurfaceModeFull) {
 		t.Error("the full profile offers every tool; the prompt must say so")
 	}
 }
@@ -621,7 +621,7 @@ func TestTheRealCoreProfileStillOffersTheTaskTools(t *testing.T) {
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
-	if !taskToolsOffered(pipeline, true) {
+	if !taskToolsOffered(pipeline, ToolSurfaceModeCoreOnly) {
 		t.Fatal("devcouncil_checkout_task is no longer in the core profile; the prompt's " +
 			"task section and the offered tool set have to move together")
 	}

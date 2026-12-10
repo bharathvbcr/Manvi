@@ -188,6 +188,9 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.Path) == "" {
+		return tools.Errorf("path is required")
+	}
 	if args.Offset < 0 || args.Limit < 0 {
 		return tools.Errorf("offset and limit must not be negative")
 	}
@@ -252,7 +255,7 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 			return result
 		}
 		sum := sha256.Sum256(data)
-		if _, inView := tools.ViewFrom(ctx); inView {
+		if _, inView := tools.ViewFrom(ctx); inView || tools.DeferredShown(ctx) {
 			result.OnShown = func() { r.inspected.mark(rel, sum) }
 		} else {
 			r.inspected.mark(rel, sum)
@@ -335,12 +338,19 @@ var afterCreatedCheck = func() {}
 
 func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
+		Path    string  `json:"path"`
+		Content *string `json:"content"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.Path) == "" {
+		return tools.Errorf("path is required")
+	}
+	if args.Content == nil {
+		return tools.Errorf("content is required")
+	}
+	content := *args.Content
 
 	// The lease is checked against the store on every write, not once at
 	// checkout. A lease can expire mid-turn, and a write authorised by a lease
@@ -408,7 +418,7 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 		return tools.Errorf("%v", err)
 	}
 	if pinned != nil {
-		if err := pinned.Write([]byte(args.Content), 0o644); err != nil {
+		if err := pinned.Write([]byte(content), 0o644); err != nil {
 			return writeFailure(decision.Target, "writing "+args.Path, err)
 		}
 	} else {
@@ -418,7 +428,7 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			return tools.Errorf("creating directory for %s: %v", args.Path, err)
 		}
-		if err := writeUnpinned(full, []byte(args.Content)); err != nil {
+		if err := writeUnpinned(full, []byte(content)); err != nil {
 			return writeFailure(decision.Target, "writing "+args.Path, err)
 		}
 	}
@@ -428,10 +438,10 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 	// because none of them changed a file and a checker handed a path that was
 	// never written would report on the wrong thing — or, worse, report a pass
 	// for a write the gate refused.
-	r.inspected.mark(normalized, sha256.Sum256([]byte(args.Content)))
+	r.inspected.mark(normalized, sha256.Sum256([]byte(content)))
 	result := annotate(
 		tools.Result{
-			Text:  fmt.Sprintf("wrote %s (%d bytes)", decision.Target, len(args.Content)),
+			Text:  fmt.Sprintf("wrote %s (%d bytes)", decision.Target, len(content)),
 			Wrote: []string{decision.Target},
 		},
 		decision)
@@ -458,7 +468,7 @@ func writeFailure(target, what string, err error) tools.Result {
 // as os.WriteFile did, and the permission bits of an existing file are kept.
 func writeUnpinned(full string, data []byte) error {
 	mode := fs.FileMode(0o644)
-	if resolved, err := filepath.EvalSymlinks(full); err == nil {
+	if resolved, err := safefile.ResolvePath(full); err == nil {
 		full = resolved
 		if info, err := os.Stat(full); err == nil {
 			mode = info.Mode().Perm()
@@ -482,6 +492,19 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 	if refusal != nil {
 		return *refusal
 	}
+	// Delete is pinned BEFORE policy evaluation and before any approval prompt,
+	// matching writeFile and patchFile: a directory or leaf swapped while the
+	// prompt sits open must void the removal rather than unlinking whatever the
+	// swapped path now resolves to.
+	normalizedDelete, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
+	var pinned *pinnedTarget
+	if !outside {
+		var err error
+		pinned, err = pinForOp(r.deps.Root, normalizedDelete, "remove")
+		if err != nil {
+			return tools.Errorf("%v", err)
+		}
+	}
 	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpDelete)
 	if err != nil {
 		return unavailable("policy decision", err)
@@ -494,14 +517,8 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		decision = escalated
 	}
 
-	// Delete is pinned like write: a directory swapped to an escaping symlink
-	// between evaluation and unlink would otherwise delete wherever the link
-	// points. The pin happens after escalation here — unlink has no
-	// deliberation payload — so the residual race is only the microsecond
-	// between pin and syscall, not the whole approval window.
-	normalizedDelete, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
-	if !outside {
-		if err := RemovePinned(r.deps.Root, normalizedDelete); err != nil {
+	if pinned != nil {
+		if err := pinned.Remove(); err != nil {
 			return tools.Errorf("%v", err)
 		}
 		// A path that comes back is a new file the agent has not read, and the
@@ -534,6 +551,87 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 			Wrote: []string{decision.Target},
 		},
 		decision)
+}
+
+// beforeFlatListDir is a test seam that runs between policy path evaluation and
+// the os.Root directory open in flat listDir, so race tests can deterministically
+// swap a directory for a symlink or junction in that window.
+var beforeFlatListDir = func() {}
+
+// readDirContained opens rel beneath repoRoot through os.Root one component at
+// a time, rejecting any symbolic link or Windows reparse point along the path
+// and verifying directory identity across each OpenRoot step. Entries are
+// returned sorted by name to match os.ReadDir.
+func readDirContained(repoRoot, rel string) ([]fs.DirEntry, error) {
+	realRoot, err := safefile.ResolvePath(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	rootHandle, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer rootHandle.Close()
+
+	cur := rootHandle
+	closeCur := func() {
+		if cur != nil && cur != rootHandle {
+			_ = cur.Close()
+		}
+	}
+	defer func() { closeCur() }()
+
+	clean := path.Clean(filepath.ToSlash(rel))
+	if clean != "." && clean != "" {
+		if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
+			return nil, fmt.Errorf("path %q is outside the repository", rel)
+		}
+		for _, part := range strings.Split(clean, "/") {
+			named, lErr := cur.Lstat(part)
+			if lErr != nil {
+				return nil, lErr
+			}
+			if !named.IsDir() || safefile.IsReparsePoint(named) {
+				return nil, fmt.Errorf("directory component %q is not an ordinary directory", part)
+			}
+			next, oErr := cur.OpenRoot(part)
+			if oErr != nil {
+				return nil, oErr
+			}
+			opened, sErr := next.Stat(".")
+			if sErr != nil {
+				_ = next.Close()
+				return nil, sErr
+			}
+			after, aErr := cur.Lstat(part)
+			if aErr != nil {
+				_ = next.Close()
+				return nil, aErr
+			}
+			if safefile.IsReparsePoint(after) || !os.SameFile(named, opened) || !os.SameFile(after, opened) {
+				_ = next.Close()
+				return nil, fmt.Errorf("directory component %q changed identity or became a link", part)
+			}
+			if cur != rootHandle {
+				_ = cur.Close()
+			}
+			cur = next
+		}
+	}
+
+	dirFile, err := cur.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+	return entries, nil
 }
 
 func (r *Registry) listDir(ctx context.Context, call tools.Call) tools.Result {
@@ -569,7 +667,13 @@ func (r *Registry) listDir(ctx context.Context, call tools.Call) tools.Result {
 	const maxEntries = 500
 
 	if !args.Recursive {
-		dirEntries, err := os.ReadDir(full)
+		beforeFlatListDir()
+		var dirEntries []fs.DirEntry
+		if rel, contained := containedRelOf(r.deps.Root, full); contained {
+			dirEntries, err = readDirContained(r.deps.Root, rel)
+		} else {
+			dirEntries, err = os.ReadDir(full)
+		}
 		if err != nil {
 			return tools.Errorf("reading directory %s: %v", targetPath, err)
 		}
@@ -1406,7 +1510,7 @@ func (p *plainDirs) plain(dir string) bool {
 		return verdict
 	}
 	fi, err := safefile.Lstat(filepath.Join(p.root, filepath.FromSlash(dir)))
-	verdict = err == nil && fi != nil && fi.IsDir() && fi.Mode()&fs.ModeSymlink == 0 && p.plain(path.Dir(dir))
+	verdict = err == nil && fi != nil && fi.IsDir() && !safefile.IsReparsePoint(fi) && p.plain(path.Dir(dir))
 	p.mu.Lock()
 	p.known[dir] = verdict
 	p.mu.Unlock()
@@ -1470,12 +1574,12 @@ func searchTargets(scope string, files []string, refused map[string]string) []st
 
 func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Path               string `json:"path"`
-		TargetContent      string `json:"target_content"`
-		ReplacementContent string `json:"replacement_content"`
-		StartLine          int    `json:"start_line,omitempty"`
-		EndLine            int    `json:"end_line,omitempty"`
-		AllowMultiple      bool   `json:"allow_multiple,omitempty"`
+		Path               string  `json:"path"`
+		TargetContent      string  `json:"target_content"`
+		ReplacementContent *string `json:"replacement_content"`
+		StartLine          int     `json:"start_line,omitempty"`
+		EndLine            int     `json:"end_line,omitempty"`
+		AllowMultiple      bool    `json:"allow_multiple,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -1486,6 +1590,10 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 	if args.TargetContent == "" {
 		return tools.Errorf("target_content is required")
 	}
+	if args.ReplacementContent == nil {
+		return tools.Errorf("replacement_content is required")
+	}
+	replacementContent := *args.ReplacementContent
 
 	task, refusal := r.authorisingTask(ctx, "patching")
 	if refusal != nil {
@@ -1575,9 +1683,9 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 
 		var replacedChunk string
 		if args.AllowMultiple {
-			replacedChunk = strings.ReplaceAll(chunk, args.TargetContent, args.ReplacementContent)
+			replacedChunk = strings.ReplaceAll(chunk, args.TargetContent, replacementContent)
 		} else {
-			replacedChunk = strings.Replace(chunk, args.TargetContent, args.ReplacementContent, 1)
+			replacedChunk = strings.Replace(chunk, args.TargetContent, replacementContent, 1)
 		}
 
 		var newLines []string
@@ -1600,9 +1708,9 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 		}
 
 		if args.AllowMultiple {
-			content = strings.ReplaceAll(content, args.TargetContent, args.ReplacementContent)
+			content = strings.ReplaceAll(content, args.TargetContent, replacementContent)
 		} else {
-			content = strings.Replace(content, args.TargetContent, args.ReplacementContent, 1)
+			content = strings.Replace(content, args.TargetContent, replacementContent, 1)
 		}
 	}
 

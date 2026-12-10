@@ -25,7 +25,11 @@ func childRegistryOf(parent *tools.Registry) *tools.Registry {
 
 func runOn(t *testing.T, reg *tools.Registry, name, args string) tools.Result {
 	t.Helper()
-	return reg.Run(context.Background(), tools.Call{ID: "c1", Name: name, Arguments: json.RawMessage(args)})
+	res, err := reg.Run(context.Background(), tools.Call{ID: "c1", Name: name, Arguments: json.RawMessage(args)})
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	return res
 }
 
 func TestAChildsActivationActsOnTheChildsRegistryOnly(t *testing.T) {

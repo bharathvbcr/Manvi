@@ -21,7 +21,7 @@ const codeToolName = "devcouncil_code"
 // against themselves.
 var batchableTools = map[string]struct{}{
 	"devcouncil_read_file": {}, "devcouncil_grep": {}, "devcouncil_find_files": {}, "devcouncil_list_dir": {},
-	codeToolName: {}, "devcouncil_graph_query": {}, "devcouncil_graph_context": {}, "devcouncil_code_dead": {},
+	codeToolName: {}, "devcouncil_code_extended": {}, "devcouncil_graph_query": {}, "devcouncil_graph_context": {}, "devcouncil_code_dead": {},
 	"devcouncil_git_status": {}, "devcouncil_git_log": {}, "devcouncil_git_show": {},
 	"devcouncil_git_branches": {}, "devcouncil_get_diff": {},
 }
@@ -315,8 +315,8 @@ func TestAPartialReadDoesNotSatisfyTheOverwriteGuard(t *testing.T) {
 	}
 
 	cut := tools.WithView(context.Background(), tools.View{MaxLines: 200, MaxBytes: 1 << 15, Filtered: true})
-	if res := f.pipe.Run(cut, tools.Call{ID: "c2", Name: "devcouncil_read_file", Arguments: []byte(`{"path":"src/calc.go"}`)}); res.IsError {
-		t.Fatalf("filtered read: %s", res.Text)
+	if res, err := f.pipe.Run(cut, tools.Call{ID: "c2", Name: "devcouncil_read_file", Arguments: []byte(`{"path":"src/calc.go"}`)}); err != nil || res.IsError {
+		t.Fatalf("filtered read: err=%v text=%s", err, res.Text)
 	}
 	if res := write(); !res.IsError {
 		t.Fatal("a read whose answer a batch filtered satisfied the overwrite guard")
@@ -326,9 +326,9 @@ func TestAPartialReadDoesNotSatisfyTheOverwriteGuard(t *testing.T) {
 	// returns its mark on the result and the loop commits it once the answer was
 	// shown whole.
 	whole := tools.WithView(context.Background(), tools.View{MaxLines: 200, MaxBytes: 1 << 15})
-	res := f.pipe.Run(whole, tools.Call{ID: "c3", Name: "devcouncil_read_file", Arguments: []byte(`{"path":"src/calc.go"}`)})
-	if res.IsError {
-		t.Fatalf("batched whole read: %s", res.Text)
+	res, err := f.pipe.Run(whole, tools.Call{ID: "c3", Name: "devcouncil_read_file", Arguments: []byte(`{"path":"src/calc.go"}`)})
+	if err != nil || res.IsError {
+		t.Fatalf("batched whole read: err=%v text=%s", err, res.Text)
 	}
 	if res.OnShown == nil {
 		t.Fatal("a read under a batch view carried no pending mark")
@@ -357,6 +357,7 @@ func TestEveryBatchableToolToleratesConcurrentCalls(t *testing.T) {
 		"devcouncil_find_files":    {"pattern": "*.go"},
 		"devcouncil_list_dir":      {"path": "."},
 		codeToolName:               {"kind": "explore", "query": "Needle"},
+		"devcouncil_code_extended": {"kind": "skeleton", "file": "a.go"},
 		"devcouncil_graph_query":   {"query": "Needle"},
 		"devcouncil_graph_context": {"files": []string{"a.go"}},
 		"devcouncil_code_dead":     {},
@@ -385,8 +386,10 @@ func TestEveryBatchableToolToleratesConcurrentCalls(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				res := f.pipe.Run(context.Background(), tools.Call{ID: "c", Name: name, Arguments: raw})
-				if mustAnswer[name] && res.IsError {
+				res, err := f.pipe.Run(context.Background(), tools.Call{ID: "c", Name: name, Arguments: raw})
+				if err != nil {
+					errs <- name + ": " + err.Error()
+				} else if mustAnswer[name] && res.IsError {
 					errs <- name + ": " + res.Text
 				}
 			}()
@@ -486,9 +489,9 @@ func TestAFileThatFillsTheViewCountsAsRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := tools.WithView(context.Background(), tools.View{MaxLines: 200, MaxBytes: 1 << 15})
-	read := f.pipe.Run(view, tools.Call{ID: "c1", Name: "devcouncil_read_file", Arguments: []byte(`{"path":"src/calc.go"}`)})
-	if read.IsError || read.OnShown == nil {
-		t.Fatalf("read: %+v", read)
+	read, err := f.pipe.Run(view, tools.Call{ID: "c1", Name: "devcouncil_read_file", Arguments: []byte(`{"path":"src/calc.go"}`)})
+	if err != nil || read.IsError || read.OnShown == nil {
+		t.Fatalf("read: err=%v %+v", err, read)
 	}
 	read.OnShown() // what runBatch does for an answer batchKeep showed whole
 	if res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"}); res.IsError {

@@ -20,7 +20,7 @@ func (r *Registry) artifactTools() []tools.Tool {
 			Schema: schema("devcouncil_create_artifact",
 				"Create a persistent structured artifact (e.g. implementation plan, walkthrough, research notes, "+
 					"architecture design document) under .devcouncil/artifacts/.",
-				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"artifact document contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}},"required":["summary"]}},"required":["name","content","metadata"]}`),
+				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"artifact document contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}},"required":["summary"],"additionalProperties":false}},"required":["name","content","metadata"],"additionalProperties":false}`),
 			Group:    tools.GroupArtifact,
 			Handler:  r.createArtifact,
 			Extended: true,
@@ -28,7 +28,7 @@ func (r *Registry) artifactTools() []tools.Tool {
 		{
 			Schema: schema("devcouncil_update_artifact",
 				"Update an existing structured artifact's content and metadata, incrementing its revision.",
-				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"new artifact contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}}}},"required":["name","content"]}`),
+				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"new artifact contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}},"additionalProperties":false}},"required":["name","content"],"additionalProperties":false}`),
 			Group:    tools.GroupArtifact,
 			Handler:  r.updateArtifact,
 			Extended: true,
@@ -36,7 +36,7 @@ func (r *Registry) artifactTools() []tools.Tool {
 		{
 			Schema: schema("devcouncil_list_artifacts",
 				"List all persistent artifacts currently recorded in .devcouncil/artifacts/.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			Group:    tools.GroupArtifact,
 			ReadOnly: true,
 			Handler:  r.listArtifacts,
@@ -144,17 +144,37 @@ func (r *Registry) getArtifactStore() (*artifacts.Store, error) {
 	return artifacts.NewStoreUnder(r.deps.Root, filepath.Join(".devcouncil", "artifacts"))
 }
 
+type artifactMetadataInput struct {
+	Summary         *string `json:"summary"`
+	UserFacing      bool    `json:"user_facing"`
+	RequestFeedback bool    `json:"request_feedback"`
+}
+
 func (r *Registry) createArtifact(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Name     string             `json:"name"`
-		Content  string             `json:"content"`
-		Metadata artifacts.Metadata `json:"metadata"`
+		Name     string                 `json:"name"`
+		Content  *string                `json:"content"`
+		Metadata *artifactMetadataInput `json:"metadata"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
 	if strings.TrimSpace(args.Name) == "" {
 		return tools.Errorf("artifact name is required")
+	}
+	if args.Content == nil {
+		return tools.Errorf("content is required")
+	}
+	if args.Metadata == nil {
+		return tools.Errorf("metadata is required")
+	}
+	if args.Metadata.Summary == nil || strings.TrimSpace(*args.Metadata.Summary) == "" {
+		return tools.Errorf("metadata.summary is required")
+	}
+	meta := artifacts.Metadata{
+		Summary:         *args.Metadata.Summary,
+		UserFacing:      args.Metadata.UserFacing,
+		RequestFeedback: args.Metadata.RequestFeedback,
 	}
 
 	decision, refusal := r.authoriseArtifactWrite(ctx, "creating an artifact")
@@ -167,7 +187,7 @@ func (r *Registry) createArtifact(ctx context.Context, call tools.Call) tools.Re
 		return tools.Errorf("accessing artifact store: %v", err)
 	}
 
-	art, err := store.Create(args.Name, args.Content, args.Metadata) //nolint:contextcheck // Store.Create takes no context; the directory-creation lock wait inside it is bounded by treefile.aliasLockWait, so an abandoned call cannot queue forever
+	art, err := store.Create(args.Name, *args.Content, meta) //nolint:contextcheck // Store.Create takes no context; the directory-creation lock wait inside it is bounded by treefile.aliasLockWait, so an abandoned call cannot queue forever
 	if err != nil && !errors.Is(err, artifacts.ErrPublishedUnsynced) {
 		return tools.Errorf("creating artifact: %v", err)
 	}
@@ -190,7 +210,7 @@ func (r *Registry) createArtifact(ctx context.Context, call tools.Call) tools.Re
 func (r *Registry) updateArtifact(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
 		Name     string              `json:"name"`
-		Content  string              `json:"content"`
+		Content  *string             `json:"content"`
 		Metadata *artifacts.Metadata `json:"metadata,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
@@ -198,6 +218,9 @@ func (r *Registry) updateArtifact(ctx context.Context, call tools.Call) tools.Re
 	}
 	if strings.TrimSpace(args.Name) == "" {
 		return tools.Errorf("artifact name is required")
+	}
+	if args.Content == nil {
+		return tools.Errorf("content is required")
 	}
 
 	decision, refusal := r.authoriseArtifactWrite(ctx, "updating an artifact")
@@ -210,7 +233,7 @@ func (r *Registry) updateArtifact(ctx context.Context, call tools.Call) tools.Re
 		return tools.Errorf("accessing artifact store: %v", err)
 	}
 
-	art, err := store.Update(args.Name, args.Content, args.Metadata) //nolint:contextcheck // Store.Update takes no context; the lock wait inside it is bounded by artifacts.lockWait, so an abandoned call cannot queue forever
+	art, err := store.Update(args.Name, *args.Content, args.Metadata) //nolint:contextcheck // Store.Update takes no context; the lock wait inside it is bounded by artifacts.lockWait, so an abandoned call cannot queue forever
 	if err != nil && !errors.Is(err, artifacts.ErrPublishedUnsynced) {
 		return tools.Errorf("updating artifact: %v", err)
 	}

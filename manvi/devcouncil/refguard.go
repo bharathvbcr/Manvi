@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -502,7 +503,7 @@ func hasRefSource(admin string, hashLen int) bool {
 }
 
 func realPath(p string) string {
-	if r, err := filepath.EvalSymlinks(p); err == nil {
+	if r, err := safefile.ResolvePath(p); err == nil {
 		return r
 	}
 	return filepath.Clean(p)
@@ -872,7 +873,7 @@ func (r *Registry) judgeMoves(ctx context.Context, before, after *refSnapshot, r
 			admin, dangling := newDanglingAdminHEAD(before, name)
 			switch {
 			case filePathOfKey(name) != "":
-				restoreRootFile(before, after, name, &g, v, restoredFiles)
+				restoreRootFile(before, after, name, &g, v, restoredFiles) //nolint:contextcheck // writeRootFile calls treefile.Publish with Replace: true and no AliasLock, so its context path is never entered
 			case dangling && g.Was == "":
 				removeAdminHEAD(admin, &g, v)
 				if g.Restored {

@@ -98,7 +98,7 @@ func TestAPanickingCheckpointListenerDoesNotCertifyTheTurn(t *testing.T) {
 // checkpoint that stopped at the first opinion would silently drop a sensor
 // registered after a pattern listener.
 func TestEveryCheckpointListenerIsConsulted(t *testing.T) {
-	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, nil)
+	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, withBounces)
 
 	var order []string
 	for _, name := range []string{"a", "b"} {
@@ -125,7 +125,7 @@ func TestEveryCheckpointListenerIsConsulted(t *testing.T) {
 // and the loop must inject exactly one message per bounce rather than
 // concatenating whatever each listener said.
 func TestOneInjectPerBounce(t *testing.T) {
-	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, nil)
+	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, withBounces)
 
 	for _, text := range []string{"first opinion", "second opinion"} {
 		if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
@@ -231,7 +231,8 @@ func buildConcurrent(t *testing.T, turns []replay.Turn) *harness {
 	loop, err := NewLoop(Config{
 		Provider: provider, Model: "test-model",
 		SystemPrompt: "you are a builder", MaxSteps: 8, MaxTokens: 1024,
-		AssertInvariant: true,
+		AssertInvariant:      true,
+		MaxCheckpointBounces: MaxCheckpointBounces,
 	}, b, log, registry)
 	if err != nil {
 		t.Error(err)

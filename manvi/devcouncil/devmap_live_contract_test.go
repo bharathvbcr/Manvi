@@ -360,16 +360,16 @@ func TestLiveDevmapWithholdGraphSourcesRedactsRestrictedResponses(t *testing.T) 
 	// 2. Extended literals on restricted token (queried by prefix so the full
 	// secret only appears in the matched item's value field): withholdGraphSources
 	// must strip the literal value from the restricted file.
-	litArgs, _, err := extendedCodeArgs(root, codeQueryArgs{
+	litQuery, err := extendedCodeQuery(codeQueryArgs{
 		Kind:   "literals",
 		Query:  "LIVE_CONTRACT_TOP_SECRET",
 		Exact:  false,
 		Budget: 2000,
 	})
 	if err != nil {
-		t.Fatalf("extendedCodeArgs(literals): %v", err)
+		t.Fatalf("extendedCodeQuery(literals): %v", err)
 	}
-	litRes, err := runExtendedCodeCLI(ctx, client, "literals", litArgs, "")
+	litRes, err := runExtendedCodeCLI(ctx, client, litQuery)
 	if err != nil {
 		t.Fatalf("runExtendedCodeCLI(literals): %v", err)
 	}

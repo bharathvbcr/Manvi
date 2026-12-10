@@ -48,9 +48,10 @@ func hasSchema(schemas []llm.ToolSchema, name string) bool {
 }
 
 func runSkill(pipe *tools.Registry, name string) tools.Result {
-	return pipe.Run(context.Background(), tools.Call{
+	res, _ := pipe.Run(context.Background(), tools.Call{
 		ID: "c1", Name: loadSkillToolName, Arguments: json.RawMessage(`{"name":"` + name + `"}`),
 	})
+	return res
 }
 
 func requireAbsent(t *testing.T, pipe *tools.Registry) {

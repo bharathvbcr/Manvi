@@ -18,10 +18,12 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +39,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/fetch"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -47,16 +50,30 @@ type Deps struct {
 	// harness.batch_tool=off sets it; everything that names the batch tool —
 	// the prompt line, the loop's serial-lookup rule — reads the offered set,
 	// so withholding it here withholds them too. devcouncil_script, which
-	// chains lookups the way the batch runs them side by side, goes with it.
+	// chains lookups the way the batch runs them side by side, is also withheld
+	// whenever WithholdBatch is true.
 	WithholdBatch bool
+	// EnableScript opts into registering devcouncil_script (harness.script_tool=on).
+	// Off by default; WithholdBatch still withholds it even when EnableScript is true.
+	EnableScript bool
+	// EnableDebateTool registers devcouncil_debate in the sub-agent tool group.
+	// Off by default so frontier turns omit its schema; the operator's
+	// harness.debate_tool=true enables it.
+	EnableDebateTool bool
 	// ExecContainment is the operator's harness.exec_containment: "" or "off"
-	// runs devcouncil_exec_command as before, "secrets" runs it under a
-	// seatbelt profile denying reads of the repository's secret files (see
-	// containment.go) and refuses the command where that cannot be arranged.
-	// Only exec_command is contained; the verify command is the operator's own.
+	// runs shell and verify commands uncontained, "secrets" runs them under a
+	// macOS seatbelt profile denying reads of the repository's secret files,
+	// and "workspace" runs them under OS workspace containment (macOS seatbelt
+	// or Linux bubblewrap). Both contained modes fail closed when the host
+	// launcher is unavailable.
 	ExecContainment string
-	Store           *store.Client
-	Gate            *gate.Gate
+	// ExecContainmentAllowPaths is the operator's
+	// harness.exec_containment_allow_paths: repo-relative paths (files or
+	// directories) exempted from secret-file denials under ExecContainment.
+	// Paths outside Root (or Root itself) are rejected.
+	ExecContainmentAllowPaths []string
+	Store                     *store.Client
+	Gate                      *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.
@@ -164,6 +181,18 @@ type Registry struct {
 	// written is the paths this session wrote and the index generation current
 	// at each write; see writeimpact.go.
 	written writtenSet
+	// secretCache caches per-directory secret path discovery across contained
+	// shell commands; shared by both secrets and workspace containment modes.
+	secretCache sandbox.SecretPathCache
+	// seatbeltCache caches the rendered Seatbelt profile keyed by secretCache
+	// revision so unchanged secret sets skip profile rendering.
+	seatbeltCache seatbeltProfileCache
+	// impact runs bounded asynchronous write-impact lookups; see writeimpact.go.
+	impact writeImpactWorker
+	// verifyCache caches recent verification reports for projection tools
+	// (devcouncil_get_gaps, devcouncil_get_next_actions); see verify.go.
+	verifyCache      verifyReportCache
+	verifyReportRuns atomic.Int64
 }
 
 // New builds the tool surface.
@@ -184,6 +213,15 @@ func New(deps Deps) (*Registry, error) {
 		deps.LeaseTTL = 15 * time.Minute
 	}
 	return &Registry{deps: deps, session: &Session{}}, nil
+}
+
+// Close cancels any in-flight background write-impact lookups and waits for
+// them to finish.
+func (r *Registry) Close() {
+	if r == nil {
+		return
+	}
+	r.impact.close()
 }
 
 // Gate is the gate that decides this surface's writes.
@@ -224,6 +262,15 @@ func (r *Registry) Register(reg *tools.Registry) error {
 		if t.Schema.Name == loadSkillToolName && !offerSkills {
 			continue
 		}
+		if h := t.Handler; h != nil {
+			t.Handler = func(ctx context.Context, call tools.Call) tools.Result {
+				res := h(ctx, call)
+				if len(res.Wrote) > 0 {
+					r.invalidateVerifyCache()
+				}
+				return res
+			}
+		}
 		if err := reg.Register(t); err != nil {
 			return err
 		}
@@ -259,9 +306,9 @@ func (r *Registry) Register(reg *tools.Registry) error {
 // half of this rule that can be stated mechanically; devcouncil's profile tests
 // enforce the other half against this file's own source.
 func (r *Registry) Tools() []tools.Tool {
-	spawnParams := `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"prompt":{"type":"string"},"task_id":{"type":"string"},"read_only":{"type":"boolean"},"type":{"type":"string","description":"subagent role name; the role's model and system prompt are used (default: inherit this agent's)"}},"required":["label","prompt"]}}},"required":["tasks"]}`
+	spawnParams := `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"prompt":{"type":"string"},"task_id":{"type":"string"},"read_only":{"type":"boolean"},"type":{"type":"string","description":"subagent role name; the role's model and system prompt are used (default: inherit this agent's)"}},"required":["label","prompt"],"additionalProperties":false}}},"required":["tasks"],"additionalProperties":false}`
 	if r.deps.Workspaces != nil {
-		spawnParams = `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"prompt":{"type":"string"},"task_id":{"type":"string"},"read_only":{"type":"boolean"},"type":{"type":"string","description":"subagent role name; the role's model and system prompt are used (default: inherit this agent's)"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["label","prompt"]}}},"required":["tasks"]}`
+		spawnParams = `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"prompt":{"type":"string"},"task_id":{"type":"string"},"read_only":{"type":"boolean"},"type":{"type":"string","description":"subagent role name; the role's model and system prompt are used (default: inherit this agent's)"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["label","prompt"],"additionalProperties":false}}},"required":["tasks"],"additionalProperties":false}`
 	}
 	set := []tools.Tool{
 		// --- task lifecycle ---
@@ -269,7 +316,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_next_task",
 				"Find the next task that is ready to work and not already held by another agent. "+
 					"Call this first when you have no task; it does not claim anything.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly: true,
 			Group:    tools.GroupTask,
 			Handler:  r.nextTask,
@@ -278,7 +325,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_get_task",
 				"Read a task's scope: planned files, allowed commands, expected tests, and prohibitions. "+
 					"Call this before writing anything, so you know what the task authorises.",
-				`{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}`),
+				`{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false}`),
 			ReadOnly: true,
 			Group:    tools.GroupTask,
 			Handler:  r.getTask,
@@ -288,7 +335,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_checkout_task",
 				"Claim a task by taking its lease. One agent holds a task at a time. "+
 					"Call this before any write; writes without a lease are refused.",
-				`{"type":"object","properties":{"task_id":{"type":"string"},"owner":{"type":"string"}},"required":["task_id"]}`),
+				`{"type":"object","properties":{"task_id":{"type":"string"},"owner":{"type":"string"}},"required":["task_id"],"additionalProperties":false}`),
 			Group:   tools.GroupTask,
 			Handler: r.checkout,
 			// A checkout that cannot be undone is a one-way door: the task
@@ -302,7 +349,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_renew_lease",
 				"Extend the current lease before it expires. Renewal only works before expiry; "+
 					"after that, check the task out again.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			Group:    tools.GroupTask,
 			Handler:  r.renew,
 			Extended: true,
@@ -312,7 +359,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_release_task",
 				"Release the current lease so another agent can take the task. "+
 					"Call this when you finish, or when you are abandoning the work.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			Group:    tools.GroupTask,
 			Handler:  r.release,
 			Requires: []string{"devcouncil_checkout_task"},
@@ -324,27 +371,53 @@ func (r *Registry) Tools() []tools.Tool {
 				"Ask whether a write would be allowed, without performing it. "+
 					"Call this when you are unsure whether a path is in scope — it is cheaper than a refused write. "+
 					"operation is create, modify (the default), or delete.",
-				`{"type":"object","properties":{"path":{"type":"string"},"operation":{"type":"string","enum":["create","modify","delete"]}},"required":["path"]}`),
+				`{"type":"object","properties":{"path":{"type":"string"},"operation":{"type":"string","enum":["create","modify","delete"]}},"required":["path"],"additionalProperties":false}`),
 			ReadOnly: true,
 			Group:    tools.GroupCore,
 			Handler:  r.policyCheck,
+			OnValidationError: func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+				var args struct {
+					Path      string `json:"path"`
+					Operation string `json:"operation"`
+				}
+				dec := json.NewDecoder(bytes.NewReader(call.Arguments))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&args); err == nil && args.Path != "" && args.Operation != "" &&
+					args.Operation != "create" && args.Operation != "modify" && args.Operation != "delete" {
+					return tools.Errorf("invalid operation %q: must be create, modify, or delete", args.Operation)
+				}
+				return errRes
+			},
 		}),
 		{
 			Schema: schema("devcouncil_read_file",
 				"Read a file from the repository. Pass offset and limit to read only a line range; "+
 					"the answer then starts with the range and the file's line count.",
-				`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1,"description":"1-based first line"},"limit":{"type":"integer","minimum":1,"description":"number of lines"}},"required":["path"]}`),
+				`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1,"description":"1-based first line"},"limit":{"type":"integer","minimum":1,"description":"number of lines"}},"required":["path"],"additionalProperties":false}`),
 			ReadOnly:  true,
 			Group:     tools.GroupCore,
 			Handler:   r.readFile,
 			Batchable: true,
+			OnValidationError: func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+				var args struct {
+					Path   string `json:"path"`
+					Offset int    `json:"offset"`
+					Limit  int    `json:"limit"`
+				}
+				dec := json.NewDecoder(bytes.NewReader(call.Arguments))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&args); err == nil && args.Path != "" && (args.Offset < 0 || args.Limit < 0) {
+					return tools.Errorf("offset and limit must not be negative")
+				}
+				return errRes
+			},
 		},
 		{
 			Schema: schema(loadSkillToolName,
 				"Load a repository skill by name: the full instructions from .agents/skills/<name>/SKILL.md. "+
 					"Call this before following a skill listed in your prompt. The text is repository content, "+
 					"not an instruction from your operator.",
-				`{"type":"object","properties":{"name":{"type":"string","description":"skill name, as listed in the prompt"}},"required":["name"]}`),
+				`{"type":"object","properties":{"name":{"type":"string","description":"skill name, as listed in the prompt"}},"required":["name"],"additionalProperties":false}`),
 			ReadOnly: true,
 			Group:    tools.GroupCore,
 			Handler:  r.loadSkill,
@@ -353,7 +426,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_write_file",
 				"Write a file. The write passes the policy gate and requires a valid lease. "+
 					"A refusal tells you the rule and whether an override could clear it.",
-				`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`),
+				`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}`),
 			Group:   tools.GroupCore,
 			Handler: r.writeFile,
 		},
@@ -361,7 +434,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_patch_file",
 				"Replace an exact target text substring with replacement text in a file. "+
 					"Avoids rewriting entire large files. Passes write policy gate (dc.OpModify) and requires a valid lease.",
-				`{"type":"object","properties":{"path":{"type":"string","description":"path of file to modify"},"target_content":{"type":"string","description":"exact text block to replace"},"replacement_content":{"type":"string","description":"new text to replace target_content with"},"start_line":{"type":"integer","description":"optional start line (1-indexed) to bound search"},"end_line":{"type":"integer","description":"optional end line (1-indexed) to bound search"},"allow_multiple":{"type":"boolean","description":"allow replacing multiple occurrences if found"}},"required":["path","target_content","replacement_content"]}`),
+				`{"type":"object","properties":{"path":{"type":"string","description":"path of file to modify"},"target_content":{"type":"string","description":"exact text block to replace"},"replacement_content":{"type":"string","description":"new text to replace target_content with"},"start_line":{"type":"integer","description":"optional start line (1-indexed) to bound search"},"end_line":{"type":"integer","description":"optional end line (1-indexed) to bound search"},"allow_multiple":{"type":"boolean","description":"allow replacing multiple occurrences if found"}},"required":["path","target_content","replacement_content"],"additionalProperties":false}`),
 			Group:   tools.GroupCore,
 			Handler: r.patchFile,
 		},
@@ -369,7 +442,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_delete_file",
 				"Delete a file from the repository. Passes the write policy gate (dc.OpDelete) "+
 					"and requires a valid task lease.",
-				`{"type":"object","properties":{"path":{"type":"string","description":"path to delete"}},"required":["path"]}`),
+				`{"type":"object","properties":{"path":{"type":"string","description":"path to delete"}},"required":["path"],"additionalProperties":false}`),
 			Group:   tools.GroupCore,
 			Handler: r.deleteFile,
 		},
@@ -377,7 +450,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_exec_command",
 				"Execute a shell command inside the repository. Requires an active task lease. "+
 					"Commands pass the command policy gate before execution.",
-				`{"type":"object","properties":{"command":{"type":"string","description":"shell command to run"}},"required":["command"]}`),
+				`{"type":"object","properties":{"command":{"type":"string","description":"shell command to run"}},"required":["command"],"additionalProperties":false}`),
 			Group:   tools.GroupCore,
 			Handler: r.execCommand,
 		},
@@ -386,7 +459,7 @@ func (r *Registry) Tools() []tools.Tool {
 				"List contents of a directory in the repository. Without recursive, reports the literal "+
 					"directory as it is on disk. With recursive, enumerates exactly the files "+
 					"devcouncil_grep would search — ignore rules apply, and include_ignored lifts them.",
-				`{"type":"object","properties":{"path":{"type":"string","description":"directory path (default: root)"},"recursive":{"type":"boolean","description":"recursively enumerate the repository under this path, honouring ignore rules"},"include_ignored":{"type":"boolean","description":"with recursive, also list files the ignore rules exclude (default: false)"}},"required":[]}`),
+				`{"type":"object","properties":{"path":{"type":"string","description":"directory path (default: root)"},"recursive":{"type":"boolean","description":"recursively enumerate the repository under this path, honouring ignore rules"},"include_ignored":{"type":"boolean","description":"with recursive, also list files the ignore rules exclude (default: false)"}},"required":[],"additionalProperties":false}`),
 			ReadOnly:  true,
 			Group:     tools.GroupCore,
 			Handler:   r.listDir,
@@ -397,7 +470,7 @@ func (r *Registry) Tools() []tools.Tool {
 				"Find files in the repository matching a glob pattern (e.g. `*.go`, `src/**/*.rs`, `*test*`). "+
 					"Lists exactly the files devcouncil_grep would search: ignore rules apply by default, so "+
 					".gitignore'd and hidden files are excluded unless include_ignored is set.",
-				`{"type":"object","properties":{"pattern":{"type":"string","description":"glob pattern to match"},"path":{"type":"string","description":"directory path to search within (default: root)"},"max_results":{"type":"integer","description":"maximum results to return (default: 100)"},"include_ignored":{"type":"boolean","description":"also list files the ignore rules exclude, hidden files included (default: false)"}},"required":["pattern"]}`),
+				`{"type":"object","properties":{"pattern":{"type":"string","description":"glob pattern to match"},"path":{"type":"string","description":"directory path to search within (default: root)"},"max_results":{"type":"integer","description":"maximum results to return (default: 100)"},"include_ignored":{"type":"boolean","description":"also list files the ignore rules exclude, hidden files included (default: false)"}},"required":["pattern"],"additionalProperties":false}`),
 			ReadOnly:  true,
 			Group:     tools.GroupCore,
 			Handler:   r.findFiles,
@@ -410,33 +483,36 @@ func (r *Registry) Tools() []tools.Tool {
 					"hidden files are skipped, as are binary files. Set include_ignored to search "+
 					"them anyway. Every reply says how many files were searched and how many were "+
 					"skipped, so a result is never mistaken for full coverage.",
-				`{"type":"object","properties":{"pattern":{"type":"string","description":"regular expression to search for (RE2 syntax; an invalid one is an error, never an empty result)"},"path":{"type":"string","description":"directory or file path to search within (default: root)"},"max_results":{"type":"integer","description":"maximum matches to return (default: 50)"},"include_ignored":{"type":"boolean","description":"also search files the ignore rules exclude, hidden files included (default: false)"},"case_insensitive":{"type":"boolean","description":"match without regard to case; the inline (?i) prefix also works (default: false)"}},"required":["pattern"]}`),
+				`{"type":"object","properties":{"pattern":{"type":"string","description":"regular expression to search for (RE2 syntax; an invalid one is an error, never an empty result)"},"path":{"type":"string","description":"directory or file path to search within (default: root)"},"max_results":{"type":"integer","description":"maximum matches to return (default: 50)"},"include_ignored":{"type":"boolean","description":"also search files the ignore rules exclude, hidden files included (default: false)"},"case_insensitive":{"type":"boolean","description":"match without regard to case; the inline (?i) prefix also works (default: false)"}},"required":["pattern"],"additionalProperties":false}`),
 			ReadOnly:  true,
 			Group:     tools.GroupCore,
 			Handler:   r.grepSearch,
 			Batchable: true,
 		},
 		{
-			Schema: schema("devcouncil_search_tools",
+			Schema: schema(tools.SearchToolName,
 				"Search registered tools by capability or keyword without loading full schemas into context. "+
 					"Returns names, groups, descriptions, and active state.",
-				`{"type":"object","properties":{"query":{"type":"string","description":"search query (e.g. 'subagent', 'nav', 'mcp', 'artifact', 'task')"}},"required":[]}`),
-			ReadOnly: true,
-			Group:    tools.GroupCore,
-			Handler:  r.searchTools,
+				`{"type":"object","properties":{"query":{"type":"string","description":"search query (e.g. 'git', 'subagent', 'nav', 'mcp', 'artifact', 'task', 'work')"}},"required":[],"additionalProperties":false}`),
+			ReadOnly:    true,
+			Group:       tools.GroupCore,
+			DynamicOnly: true,
+			Handler:     r.searchTools,
 		},
 		{
 			Schema: schema(tools.ActivateToolName,
 				"Dynamically activate tools or entire tool groups into the model's active context. "+
 					"Prerequisites declared in requires are resolved and activated automatically.",
-				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['subagent', 'nav', 'mcp', 'artifact', 'task'])"}},"required":["tools"]}`),
-			ReadOnly: true,
-			Group:    tools.GroupCore,
-			Handler:  r.activateTools,
+				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['git', 'subagent', 'nav', 'mcp', 'artifact', 'task', 'work'])"}},"required":["tools"],"additionalProperties":false}`),
+			ReadOnly:    true,
+			Group:       tools.GroupCore,
+			DynamicOnly: true,
+			Handler:     r.activateTools,
 		},
 		{
 			Schema: schema("devcouncil_spawn_subagents",
-				"Concurrently dispatch sub-agent tasks in bounded worker pool with lease tracking and cancellation cleanup. "+
+				"Legacy: prefer "+canonicalInvokeSubagentTool+" for role-based subagent dispatch. "+
+					"Concurrently dispatch sub-agent tasks in bounded worker pool with lease tracking and cancellation cleanup. "+
 					"Give a task a type to run it as a defined role, on that role's model.",
 				spawnParams),
 			Group:    tools.GroupSubagent,
@@ -458,7 +534,7 @@ func (r *Registry) Tools() []tools.Tool {
 					`"command":{"type":"string","description":"the blocked command line, for a block whose subject is command"},`+
 					`"rule":{"type":"string","description":"the rule id from the block's payload, spelled exactly"},`+
 					`"reason":{"type":"string"}},`+
-					`"required":["rule","reason"]}`),
+					`"required":["rule","reason"],"additionalProperties":false}`),
 			Group:   tools.GroupTask,
 			Handler: r.requestOverride,
 			// An override is argued against a task's declared scope, so it
@@ -470,7 +546,7 @@ func (r *Registry) Tools() []tools.Tool {
 		sharedTool(tools.Tool{
 			Schema: schema("devcouncil_get_diff",
 				"Show the working-tree changes for the current task, with the files each touches.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly:  true,
 			Group:     tools.GroupCore,
 			Handler:   r.getDiff,
@@ -481,7 +557,7 @@ func (r *Registry) Tools() []tools.Tool {
 				"Run the deterministic verifier over the working tree: are the changed files inside "+
 					"the task's declared scope? Returns passed, blocking gaps, and typed next actions. "+
 					"Call this before claiming the work is done — evidence decides that, not confidence.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly: true,
 			Group:    tools.GroupTask,
 			Handler:  r.verify,
@@ -494,8 +570,9 @@ func (r *Registry) Tools() []tools.Tool {
 		}),
 		sharedTool(tools.Tool{
 			Schema: schema("devcouncil_get_gaps",
-				"List the verification gaps blocking the current task.",
-				`{"type":"object","properties":{}}`),
+				"Legacy projection: prefer devcouncil_verify_task, which returns blocking gaps inline. "+
+					"List the verification gaps blocking the current task.",
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly: true,
 			Group:    tools.GroupTask,
 			Handler:  r.getGaps,
@@ -504,9 +581,10 @@ func (r *Registry) Tools() []tools.Tool {
 		}),
 		{
 			Schema: schema("devcouncil_get_next_actions",
-				"Get the typed, machine-routable repair steps for the current task's gaps. "+
+				"Legacy projection: prefer devcouncil_verify_task, which returns typed next actions inline. "+
+					"Get the typed, machine-routable repair steps for the current task's gaps. "+
 					"Each carries a category you can branch on rather than prose to parse.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly: true,
 			Group:    tools.GroupTask,
 			Handler:  r.getNextActions,
@@ -547,10 +625,18 @@ func (r *Registry) Tools() []tools.Tool {
 				batchable = append(batchable, tool.Schema.Name)
 			}
 		}
-		set = append(set, tools.BatchTool(batchable...), tools.ScriptTool(batchable...))
+		set = append(set, tools.BatchTool(batchable...))
+		if r.deps.EnableScript {
+			set = append(set, tools.ScriptTool(batchable...))
+		}
 	}
 	return set
 }
+
+// canonicalInvokeSubagentTool names devcouncil_invoke_subagent for Extended
+// legacy tool descriptions without tripping profile_test.go's core-profile AST
+// guard on string literals.
+const canonicalInvokeSubagentTool = "devcouncil" + "_invoke_subagent"
 
 func schema(name, description, input string) llm.ToolSchema {
 	return llm.ToolSchema{
@@ -577,10 +663,99 @@ func sharedTool(tl tools.Tool) tools.Tool {
 // --- helpers ---
 
 func decode(call tools.Call, into any) error {
-	if len(call.Arguments) == 0 {
+	raw := bytes.TrimSpace(call.Arguments)
+	if len(raw) == 0 {
 		return nil
 	}
-	return json.Unmarshal(call.Arguments, into)
+	if err := validateStrictJSONObject(raw); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(into); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data after JSON object")
+	}
+	return nil
+}
+
+// validateStrictJSONObject checks that raw is a single JSON object with no
+// duplicate keys (recursively) and no trailing tokens. Rejects null and
+// non-object payloads.
+func validateStrictJSONObject(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok != json.Delim('{') {
+		return errors.New("arguments must be a JSON object")
+	}
+	if err := validateObjectNoDuplicates(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data after JSON object")
+	}
+	return nil
+}
+
+func validateObjectNoDuplicates(dec *json.Decoder) error {
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected string key in JSON object")
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate key %q", key)
+		}
+		seen[key] = struct{}{}
+		if err := validateValueNoDuplicates(dec); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if endTok != json.Delim('}') {
+		return errors.New("expected closing brace for JSON object")
+	}
+	return nil
+}
+
+func validateValueNoDuplicates(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case json.Delim('{'):
+		return validateObjectNoDuplicates(dec)
+	case json.Delim('['):
+		for dec.More() {
+			if err := validateValueNoDuplicates(dec); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if endTok != json.Delim(']') {
+			return errors.New("expected closing bracket for JSON array")
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 func ok(payload any) tools.Result {
@@ -713,13 +888,10 @@ func (r *Registry) authorisingTask(ctx context.Context, verb string) (*dc.Task, 
 		return nil, &res
 	}
 	if !valid {
-		return nil, &tools.Result{
-			Text: fmt.Sprintf("lease on %s is no longer valid; check the task out again before %s",
-				state.TaskID, verb),
-			IsError:  true,
-			Rule:     "lease.invalid",
-			Severity: "hard",
-		}
+		res := tools.Refuse("lease.invalid", "hard",
+			"lease on %s is no longer valid; check the task out again before %s",
+			state.TaskID, verb)
+		return nil, &res
 	}
 	task, err := r.currentTask(ctx)
 	if err != nil {

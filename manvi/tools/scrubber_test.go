@@ -72,7 +72,10 @@ func TestEveryResultPathIsScrubbed(t *testing.T) {
 			if err := r.Register(tc.tool); err != nil {
 				t.Fatal(err)
 			}
-			res := r.Run(context.Background(), Call{ID: "1", Name: "leaky", Arguments: []byte(`{}`)})
+			res, err := r.Run(context.Background(), Call{ID: "1", Name: "leaky", Arguments: []byte(`{}`)})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			if strings.Contains(res.Text, fakeKey) {
 				t.Fatalf("the credential survived into the tool result: %q", res.Text)
 			}
@@ -93,7 +96,7 @@ func TestAnUnarmedRegistryIsUnchanged(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if res := r.Run(context.Background(), Call{ID: "1", Name: "plain", Arguments: []byte(`{}`)}); res.Text != "hello" {
+	if res, err := r.Run(context.Background(), Call{ID: "1", Name: "plain", Arguments: []byte(`{}`)}); err != nil || res.Text != "hello" {
 		t.Fatalf("got %q, want %q", res.Text, "hello")
 	}
 }
@@ -111,7 +114,10 @@ func TestScrubbingOnlyRemovesWhatIsWatched(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	res := r.Run(context.Background(), Call{ID: "1", Name: "plain", Arguments: []byte(`{}`)})
+	res, err := r.Run(context.Background(), Call{ID: "1", Name: "plain", Arguments: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if strings.Contains(res.Text, "[redacted]") {
 		t.Fatalf("an unwatched value was redacted: %q", res.Text)
 	}
@@ -130,7 +136,7 @@ func TestSubsetAndCloneEmptyPreserveScrubber(t *testing.T) {
 	}
 
 	sub := parent.Subset(func(Tool) bool { return true })
-	if res := sub.Run(context.Background(), Call{ID: "1", Name: "leaky", Arguments: []byte(`{}`)}); strings.Contains(res.Text, fakeKey) {
+	if res, err := sub.Run(context.Background(), Call{ID: "1", Name: "leaky", Arguments: []byte(`{}`)}); err != nil || strings.Contains(res.Text, fakeKey) {
 		t.Fatalf("Subset dropped the credential scrubber: %q", res.Text)
 	}
 
@@ -138,7 +144,7 @@ func TestSubsetAndCloneEmptyPreserveScrubber(t *testing.T) {
 	if err := cloned.Register(leaky); err != nil {
 		t.Fatal(err)
 	}
-	if res := cloned.Run(context.Background(), Call{ID: "2", Name: "leaky", Arguments: []byte(`{}`)}); strings.Contains(res.Text, fakeKey) {
+	if res, err := cloned.Run(context.Background(), Call{ID: "2", Name: "leaky", Arguments: []byte(`{}`)}); err != nil || strings.Contains(res.Text, fakeKey) {
 		t.Fatalf("CloneEmpty dropped the credential scrubber: %q", res.Text)
 	}
 }

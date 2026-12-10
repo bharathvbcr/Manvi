@@ -24,8 +24,10 @@ import (
 // it did not have, and the loop is what puts it in the log: a listener holding
 // the log would be able to append something the model never saw, which is the
 // one invariant this harness will not trade.
+func withBounces(c *Config) { c.MaxCheckpointBounces = MaxCheckpointBounces }
+
 func TestCheckpointInjectIsVisibleToTheModel(t *testing.T) {
-	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, nil)
+	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, withBounces)
 
 	asked := 0
 	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
@@ -83,7 +85,7 @@ func TestCheckpointBouncesAreBounded(t *testing.T) {
 	for range 6 {
 		turns = append(turns, textTurn("done"))
 	}
-	h := build(t, turns, nil)
+	h := build(t, turns, withBounces)
 
 	asked := 0
 	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
@@ -118,7 +120,7 @@ func TestCheckpointCounterIsPerTurn(t *testing.T) {
 	for range 8 {
 		turns = append(turns, textTurn("done"))
 	}
-	h := build(t, turns, nil)
+	h := build(t, turns, withBounces)
 
 	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
 		e.Inject = "again"
@@ -259,14 +261,63 @@ func TestCheckpointDoesNotBounceACancelledTurn(t *testing.T) {
 	}
 
 	out, err := h.loop.Run(ctx, userMsg("go"))
-	if err != nil {
-		t.Fatalf("run: %v", err)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("run err = %v, want context.Canceled", err)
 	}
 	if out.Bounces != 0 {
 		t.Fatalf("bounces = %d on a cancelled turn, want 0", out.Bounces)
 	}
 	if out.Steps != 1 {
 		t.Fatalf("steps = %d, want 1", out.Steps)
+	}
+}
+
+// With default Config.MaxCheckpointBounces (0), a terminal checkpoint still
+// runs and records its verdict, but the loop does not bounce or mark
+// BouncesExhausted.
+func TestCheckpointDefaultZeroDoesNotBounce(t *testing.T) {
+	h := build(t, []replay.Turn{textTurn("done"), textTurn("unreachable")}, nil)
+
+	asked := 0
+	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
+		asked++
+		e.Verdict = SensorFailed
+		e.Inject = "would bounce if enabled"
+		return nil
+	}); err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if asked != 1 {
+		t.Fatalf("checkpoint consulted %d times, want 1", asked)
+	}
+	if out.Bounces != 0 {
+		t.Fatalf("bounces = %d, want 0", out.Bounces)
+	}
+	if out.BouncesExhausted {
+		t.Fatal("BouncesExhausted = true when bouncing is disabled (MaxCheckpointBounces=0)")
+	}
+	if out.Sensor != SensorFailed {
+		t.Fatalf("sensor = %q, want failed", out.Sensor)
+	}
+	if out.Steps != 1 {
+		t.Fatalf("steps = %d, want 1", out.Steps)
+	}
+}
+
+func TestNewLoopRefusesNegativeMaxCheckpointBounces(t *testing.T) {
+	_, err := NewLoop(Config{
+		Provider:             replay.New(replay.Fixture{Provider: "replay"}),
+		Model:                "m",
+		MaxSteps:             1,
+		MaxCheckpointBounces: -1,
+	}, bus.New(), session.NewLog(), nil)
+	if err == nil || !strings.Contains(err.Error(), "MaxCheckpointBounces") {
+		t.Fatalf("negative MaxCheckpointBounces accepted: %v", err)
 	}
 }
 

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
@@ -25,7 +26,10 @@ func zadvWriteThenText(t *testing.T, maxSteps int) *harness {
 	h := build(t, []replay.Turn{
 		toolTurn("call-1", "write", `{"path":"a.go"}`),
 		textTurn("done"), textTurn("done again"), textTurn("and again"),
-	}, func(c *Config) { c.MaxSteps = maxSteps })
+	}, func(c *Config) {
+		c.MaxSteps = maxSteps
+		c.MaxCheckpointBounces = MaxCheckpointBounces
+	})
 	registerWriteTool(t, h)
 	return h
 }
@@ -67,24 +71,25 @@ func TestZadv_w24va_ACeilingAfterABounceKeepsTheFailedVerdict(t *testing.T) {
 // the cancellation, and a check that gave up is degraded, not interrupted.
 func TestZadv_w24va_CancelDuringTheCheckKeepsWhatTheCheckConcluded(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		fn   func(cancel context.CancelFunc, e *TurnStopping) error
-		want SensorVerdict
+		name       string
+		fn         func(cancel context.CancelFunc, e *TurnStopping) error
+		want       SensorVerdict
+		wantCancel bool
 	}{
 		{"concluded passed then cancelled", func(cancel context.CancelFunc, e *TurnStopping) error {
 			e.Verdict = SensorPassed
 			cancel()
 			return nil
-		}, SensorPassed},
+		}, SensorPassed, false},
 		{"passed with an inject, then cancelled", func(cancel context.CancelFunc, e *TurnStopping) error {
 			e.Verdict, e.Inject = SensorPassed, "one more"
 			cancel()
 			return nil
-		}, SensorPassed},
+		}, SensorPassed, true},
 		{"gave up with the context error", func(cancel context.CancelFunc, e *TurnStopping) error {
 			cancel()
 			return context.Canceled
-		}, SensorDegraded},
+		}, SensorDegraded, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := zadvWriteThenText(t, 8)
@@ -92,7 +97,11 @@ func TestZadv_w24va_CancelDuringTheCheckKeepsWhatTheCheckConcluded(t *testing.T)
 			defer cancel()
 			zadvListen(t, h, func(_ context.Context, e *TurnStopping) error { return tc.fn(cancel, e) })
 			out, err := h.loop.Run(ctx, userMsg("go"))
-			if err != nil {
+			if tc.wantCancel {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("run err = %v, want context.Canceled", err)
+				}
+			} else if err != nil {
 				t.Fatalf("run: %v", err)
 			}
 			if out.Sensor != tc.want {

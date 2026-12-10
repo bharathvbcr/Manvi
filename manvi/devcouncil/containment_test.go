@@ -55,7 +55,7 @@ func writeTree(t testing.TB, root string, files map[string]string) {
 
 func runContained(t *testing.T, root, command string) (string, int) {
 	t.Helper()
-	argv, err := containArgv(context.Background(), root, nil, []string{"sh", "-c", command})
+	argv, err := containArgv(context.Background(), root, nil, nil, []string{"sh", "-c", command})
 	if err != nil {
 		t.Fatalf("containArgv: %v", err)
 	}
@@ -208,7 +208,7 @@ func TestProfileDeniesExactlyWhatTheMatcherMatches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	denials, err := findSecretDenials(context.Background(), root, nil)
+	denials, err := findSecretDenials(context.Background(), root, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +385,7 @@ func TestContainmentFailsClosedWhenUnavailable(t *testing.T) {
 		return "", errors.New("sandbox-exec exists only on macOS and this host is plan9")
 	}
 
-	if argv, err := containArgv(context.Background(), t.TempDir(), nil, []string{"sh", "-c", "true"}); err == nil || argv != nil {
+	if argv, err := containArgv(context.Background(), t.TempDir(), nil, nil, []string{"sh", "-c", "true"}); err == nil || argv != nil {
 		t.Fatalf("containArgv = %v, %v; want no argv and an error", argv, err)
 	}
 
@@ -510,7 +510,7 @@ func TestWorkspaceContainArgvIsolatesTmpAndDeniesNetwork(t *testing.T) {
 	}
 
 	root := t.TempDir()
-	wrapped, err := workspaceContainArgv(context.Background(), root, nil, []string{"sh", "-c", "true"})
+	wrapped, err := workspaceContainArgv(context.Background(), root, nil, nil, []string{"sh", "-c", "true"})
 	if err != nil {
 		t.Fatalf("workspaceContainArgv: %v", err)
 	}
@@ -552,5 +552,217 @@ func TestWorkspaceContainmentRunsLive(t *testing.T) {
 	res = f.call("devcouncil_exec_command", map[string]string{"command": "echo ok > ok.txt && cat ok.txt"})
 	if res.IsError || !strings.Contains(res.Text, "ok") {
 		t.Fatalf("worktree write failed under workspace containment: %s", res.Text)
+	}
+}
+
+func TestFindSecretDenialsSymlinkedSecretDirs(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(base, "repo")
+	outsideSecrets := filepath.Join(base, "outside-secrets")
+	outsideCreds := filepath.Join(base, "outside-creds")
+	for _, d := range []string{repo, outsideSecrets, outsideCreds} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsidePlain := filepath.Join(base, "plain.txt")
+	if err := os.WriteFile(outsidePlain, []byte("plain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	link := func(target, dst string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, dst); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+
+	// Root and nested symlinked secret directories pointing outside repo.
+	link(outsideSecrets, filepath.Join(repo, "secrets"))
+	link(outsideCreds, filepath.Join(repo, "pkg", "credentials"))
+
+	// Dangling symlink and symlink loop matching secret directory patterns.
+	danglingLink := filepath.Join(repo, "dangling", "secrets")
+	link(filepath.Join(base, "missing-target"), danglingLink)
+	loopLink := filepath.Join(repo, "loop", "credentials")
+	link("credentials", loopLink)
+
+	// Symlink named secrets pointing to a regular file must not deny the target file.
+	link(outsidePlain, filepath.Join(repo, "filelink", "secrets"))
+
+	denials, err := findSecretDenials(context.Background(), repo, nil, nil)
+	if err != nil {
+		t.Fatalf("findSecretDenials: %v", err)
+	}
+
+	wantSubpaths := []string{outsideCreds, outsideSecrets}
+	if !reflect.DeepEqual(denials.subpaths, wantSubpaths) {
+		t.Errorf("denials.subpaths = %v, want %v", denials.subpaths, wantSubpaths)
+	}
+	wantLiterals := []string{danglingLink, loopLink}
+	if !reflect.DeepEqual(denials.literals, wantLiterals) {
+		t.Errorf("denials.literals = %v, want %v", denials.literals, wantLiterals)
+	}
+
+	profile, err := seatbeltProfile(denials)
+	if err != nil {
+		t.Fatalf("seatbeltProfile: %v", err)
+	}
+	readBlock := readDenyBlock(t, profile)
+	for _, wantDir := range wantSubpaths {
+		quoted, qErr := sbplString(wantDir)
+		if qErr != nil {
+			t.Fatal(qErr)
+		}
+		if !strings.Contains(readBlock, "(subpath "+quoted+")") {
+			t.Errorf("seatbelt read deny missing (subpath %s):\n%s", quoted, readBlock)
+		}
+	}
+	if strings.Contains(profile, outsidePlain) {
+		t.Errorf("seatbelt profile must not deny regular file target %q:\n%s", outsidePlain, profile)
+	}
+}
+
+func TestContainmentAllowPathsExcludesFixturesAndRejectsEscapes(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree(t, root, map[string]string{
+		".env":                     "ROOT_SECRET=" + fakeToken,
+		"testdata/.env":            "FIXTURE=ok",
+		"secrets/fixture.env":      "ALLOWED_SECRET_DIR_FILE=ok",
+		"secrets/prod.key":         "PROD_KEY=" + fakeToken,
+		"secrets/nested/other.pem": "NESTED=" + fakeToken,
+		"src/main.go":              "package main\n",
+	})
+
+	denials, err := findSecretDenials(context.Background(), root, nil, []string{"testdata/.env", "secrets/fixture.env"})
+	if err != nil {
+		t.Fatalf("findSecretDenials: %v", err)
+	}
+
+	rootEnv := filepath.Join(root, ".env")
+	fixtureEnv := filepath.Join(root, "testdata", ".env")
+	allowedInSecretDir := filepath.Join(root, "secrets", "fixture.env")
+	prodKey := filepath.Join(root, "secrets", "prod.key")
+	nestedDir := filepath.Join(root, "secrets", "nested")
+	secretsDir := filepath.Join(root, "secrets")
+
+	hasLiteral := func(p string) bool {
+		for _, l := range denials.literals {
+			if l == p {
+				return true
+			}
+		}
+		return false
+	}
+	hasSubpath := func(p string) bool {
+		for _, s := range denials.subpaths {
+			if s == p {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasLiteral(rootEnv) {
+		t.Errorf("expected %s to remain denied, literals=%v", rootEnv, denials.literals)
+	}
+	if hasLiteral(fixtureEnv) {
+		t.Errorf("allowlisted %s should not be in literals: %v", fixtureEnv, denials.literals)
+	}
+	if hasLiteral(allowedInSecretDir) {
+		t.Errorf("allowlisted %s should not be in literals: %v", allowedInSecretDir, denials.literals)
+	}
+	if hasSubpath(secretsDir) {
+		t.Errorf("secret dir %s should be expanded rather than denied whole when a child is allowlisted: %v", secretsDir, denials.subpaths)
+	}
+	if !hasLiteral(prodKey) {
+		t.Errorf("non-allowlisted sibling %s must remain denied, literals=%v", prodKey, denials.literals)
+	}
+	if !hasSubpath(nestedDir) {
+		t.Errorf("non-allowlisted sibling dir %s must remain denied, subpaths=%v", nestedDir, denials.subpaths)
+	}
+
+	// Reject paths outside root or root itself.
+	outsideFile := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(outsideFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(root, "escape.env")); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"../.env", outsideFile, ".", "./", "escape.env"} {
+		if _, err := findSecretDenials(context.Background(), root, nil, []string{bad}); err == nil {
+			t.Errorf("findSecretDenials accepted out-of-root/root allowlist path %q", bad)
+		}
+	}
+}
+
+func TestWorkspaceContainArgvUsesBwrapAndRespectsAllowPaths(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree(t, root, map[string]string{
+		".env":          "ROOT_SECRET=" + fakeToken,
+		"testdata/.env": "FIXTURE=ok",
+	})
+
+	old := workspaceWrapCommand
+	t.Cleanup(func() { workspaceWrapCommand = old })
+	var captured sandbox.WorkspaceSpec
+	workspaceWrapCommand = func(_ context.Context, spec sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
+		captured = spec
+		wrappedArgv, err := sandbox.WrapWithBwrap(spec, argv, func() (string, error) {
+			return sandbox.BwrapPath, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &sandbox.WrappedCommand{Argv: wrappedArgv}, nil
+	}
+
+	r := &Registry{
+		deps: Deps{
+			Root:                      root,
+			ExecContainment:           ContainmentWorkspace,
+			ExecContainmentAllowPaths: []string{"testdata/.env"},
+		},
+	}
+	wrapped, err := r.containedShellArgv(context.Background(), "echo ok")
+	if err != nil {
+		t.Fatalf("containedShellArgv(workspace): %v", err)
+	}
+	defer func() { _ = wrapped.Close() }()
+	argv := wrapped.Argv
+	if len(argv) == 0 || argv[0] != sandbox.BwrapPath {
+		t.Fatalf("argv[0] = %q, want %q (full argv: %v)", argv[0], sandbox.BwrapPath, argv)
+	}
+
+	rootEnv := filepath.Join(root, ".env")
+	fixtureEnv := filepath.Join(root, "testdata", ".env")
+	joined := strings.Join(argv, "\n")
+	if !strings.Contains(joined, rootEnv) {
+		t.Errorf("expected bwrap argv to mask %s, got: %v", rootEnv, argv)
+	}
+	if strings.Contains(joined, fixtureEnv) {
+		t.Errorf("expected allowlisted %s to be excluded from bwrap masking, got: %v", fixtureEnv, argv)
+	}
+	if len(captured.RepoSecretFiles) != 1 || captured.RepoSecretFiles[0] != rootEnv {
+		t.Errorf("captured.RepoSecretFiles = %v, want [%s]", captured.RepoSecretFiles, rootEnv)
+	}
+
+	// Out-of-root allowlist fails closed.
+	r.deps.ExecContainmentAllowPaths = []string{"../outside/.env"}
+	if _, err := r.containedShellArgv(context.Background(), "echo ok"); err == nil {
+		t.Fatal("containedShellArgv accepted out-of-root allowlist path in workspace mode")
 	}
 }

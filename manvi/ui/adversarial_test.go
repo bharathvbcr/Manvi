@@ -16,6 +16,7 @@ var allSessionTypes = []session.Type{
 	session.GrantApplied, session.ProvenanceDropped, session.ToolResultCompacted,
 	session.ContextOverflow, session.MalformedToolCall, session.DecodingCompensated,
 	session.NullResponseRetried, session.VerifyReport, session.PromptAssembled,
+	session.ToolActivated, session.ToolDeactivated,
 	"unknown/type", "",
 }
 

@@ -18,9 +18,13 @@ func (f *fixture) callAs(sess *Session, name string, args any) tools.Result {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return f.pipe.Run(WithSession(context.Background(), sess), tools.Call{
+	res, err := f.pipe.Run(WithSession(context.Background(), sess), tools.Call{
 		ID: "c1", Name: name, Arguments: raw,
 	})
+	if err != nil {
+		f.t.Fatalf("%s: %v", name, err)
+	}
+	return res
 }
 
 func (f *fixture) payloadAs(sess *Session, name string, args any) map[string]any {

@@ -122,6 +122,7 @@ func TestAdvW15IsolatedWorktreeChildHoldsNoBoardTool(t *testing.T) {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
 	requireWorkSurface(t, "the parent", pipeline)
+	pipeline.SetDynamicMode(true)
 	wt := filepath.Join(t.TempDir(), "wt")
 	git := func(args ...string) {
 		t.Helper()
@@ -378,10 +379,12 @@ func TestAdvW15ManviToolsCountMatchesTheDocs(t *testing.T) {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
 	text := out.String()
-	// 54 since devcouncil_debate joined the sub-agent group; docs/TOOLS_REFERENCE.md
-	// says the same, and TestToolsReferenceCategoryTableSumsToRegistry holds the two together.
-	if !strings.Contains(text, "\n54 tools, all native") {
-		t.Errorf("manvi tools in a skill-less repository does not end with 54 tools:\n%s", text[max(0, len(text)-200):])
+	// 53 since devcouncil_script moved behind the opt-in harness.script_tool switch
+	// and devcouncil_debate behind harness.debate_tool (both default off), and
+	// devcouncil_code_extended joined the nav group; docs/TOOLS_REFERENCE.md says
+	// the same, and TestToolsReferenceCategoryTableSumsToRegistry holds the two together.
+	if !strings.Contains(text, "\n53 tools, all native") {
+		t.Errorf("manvi tools in a skill-less repository does not end with 53 tools:\n%s", text[max(0, len(text)-200):])
 	}
 	board := 0
 	for _, line := range strings.Split(text, "\n") {

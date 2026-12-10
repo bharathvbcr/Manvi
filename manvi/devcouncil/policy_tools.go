@@ -2,7 +2,6 @@ package devcouncil
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -42,6 +41,9 @@ func (r *Registry) policyCheck(ctx context.Context, call tools.Call) tools.Resul
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		return tools.Errorf("path is required")
 	}
 	op := dc.OpWrite
 	switch args.Operation {
@@ -294,11 +296,7 @@ func grantorID(by string) string {
 // from Rule and IsError, two fields that allowed results also set. See
 // tools.Result.Blocked.
 func (r *Registry) refusal(d policy.Decision) tools.Result {
-	payload, _ := json.Marshal(r.decisionPayload(d))
-	return tools.Result{
-		Text: string(payload), IsError: true, Blocked: true,
-		Rule: string(d.Rule), Severity: string(d.Severity),
-	}
+	return tools.RefuseJSON(string(d.Rule), string(d.Severity), r.decisionPayload(d))
 }
 
 func annotate(result tools.Result, d policy.Decision) tools.Result {
@@ -399,7 +397,7 @@ func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.R
 	if err != nil {
 		// A refusal is the seam working. Say which authority could clear it,
 		// so the agent asks a human instead of retrying.
-		return ok(map[string]any{
+		return tools.RefuseJSON(string(decision.Rule), string(decision.Severity), map[string]any{
 			"granted":          false,
 			"rule":             string(decision.Rule),
 			"severity":         string(decision.Severity),
@@ -407,6 +405,7 @@ func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.R
 			"suggested_action": humanPath(decision),
 		})
 	}
+	r.invalidateVerifyCache()
 	payload := map[string]any{
 		"granted":    true,
 		"grant_id":   grant.ID,

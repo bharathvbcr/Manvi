@@ -119,7 +119,10 @@ func TestOmittingAToolFromTheOfferDoesNotUnregisterIt(t *testing.T) {
 	if !r.Has("ext_write") {
 		t.Fatal("an extended tool was unregistered rather than merely unoffered")
 	}
-	result := r.Run(context.Background(), Call{Name: "ext_write"})
+	result, err := r.Run(context.Background(), Call{Name: "ext_write"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if result.IsError {
 		t.Fatalf("an extended tool failed to dispatch: %s", result.Text)
 	}
@@ -171,7 +174,10 @@ func TestSubsetRemovesTheToolBodyNotJustItsSchema(t *testing.T) {
 	}
 
 	// The property that matters: naming the excluded tool does not run it.
-	res := child.Run(context.Background(), Call{ID: "1", Name: "write_thing"})
+	res, err := child.Run(context.Background(), Call{ID: "1", Name: "write_thing"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if !res.IsError {
 		t.Fatalf("a tool excluded from the subset still executed: %q", res.Text)
 	}
@@ -183,7 +189,7 @@ func TestSubsetRemovesTheToolBodyNotJustItsSchema(t *testing.T) {
 	if !reg.Has("write_thing") {
 		t.Error("building a subset removed a tool from the parent registry")
 	}
-	if res := reg.Run(context.Background(), Call{ID: "2", Name: "write_thing"}); res.IsError {
+	if res, err := reg.Run(context.Background(), Call{ID: "2", Name: "write_thing"}); err != nil || res.IsError {
 		t.Errorf("the parent registry lost a tool to its own subset: %q", res.Text)
 	}
 }

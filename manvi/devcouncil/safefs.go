@@ -229,10 +229,16 @@ func pinForOp(root, rel, op string) (*pinnedTarget, error) {
 		return nil, fmt.Errorf("path %q is not a contained repository-relative path", rel)
 	}
 
-	rootResolved, err := filepath.EvalSymlinks(root)
+	rootResolved, err := safefile.ResolvePath(root)
 	if err != nil {
 		return nil, fmt.Errorf("resolving repository root: %w", err)
 	}
+
+	rootHandle, err := os.OpenRoot(rootResolved)
+	if err != nil {
+		return nil, fmt.Errorf("opening repository root: %w", err)
+	}
+	defer rootHandle.Close()
 
 	parts := strings.Split(clean, "/")
 	pinned := &pinnedTarget{
@@ -240,7 +246,7 @@ func pinForOp(root, rel, op string) (*pinnedTarget, error) {
 		rel:   clean,
 		parts: parts,
 	}
-	rootFi, err := safefile.Stat(rootResolved)
+	rootFi, err := rootHandle.Stat(".")
 	if err != nil {
 		return nil, fmt.Errorf("inspecting repository root: %w", err)
 	}
@@ -250,53 +256,64 @@ func pinForOp(root, rel, op string) (*pinnedTarget, error) {
 	}
 	pinned.dirIDs = append(pinned.dirIDs, rootID)
 
-	// Walk the directory components that exist, resolving symlinks
-	// deliberately and checking containment of every intermediate result, so
-	// a link planted mid-chain cannot carry us out even before the leaf.
-	current := rootResolved
+	// Walk the directory components that exist through os.Root descriptors,
+	// so escaping symlinks, absolute links, and Windows junctions are refused
+	// by the kernel boundary instead of being resolved as strings.
+	cur := rootHandle
+	defer func() {
+		if cur != nil && cur != rootHandle {
+			_ = cur.Close()
+		}
+	}()
 	firstMissing := len(parts) - 1
 	for i, part := range parts[:len(parts)-1] {
-		next := filepath.Join(current, part)
-		resolved, err := filepath.EvalSymlinks(next)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
+		li, lErr := cur.Lstat(part)
+		if lErr != nil {
+			if errors.Is(lErr, fs.ErrNotExist) {
 				firstMissing = i
 				break
 			}
-			return nil, fmt.Errorf("resolving %q: %w", next, err)
+			return nil, fmt.Errorf("inspecting %q: %w", part, lErr)
 		}
-		if !containedUnder(rootResolved, resolved) {
-			return nil, fmt.Errorf("directory component %q resolves outside the repository", part)
+		// On Windows, a directory junction is a reparse point without
+		// ModeSymlink; os.Root also refuses it, and checking explicitly ensures
+		// a clear containment refusal.
+		if safefile.IsReparsePoint(li) && li.Mode()&fs.ModeSymlink == 0 {
+			return nil, fmt.Errorf("directory component %q is a reparse point and resolves outside the repository", part)
 		}
-		fi, err := safefile.Stat(resolved)
-		if err != nil {
-			return nil, fmt.Errorf("inspecting %q: %w", resolved, err)
+		next, oErr := cur.OpenRoot(part)
+		if oErr != nil {
+			return nil, fmt.Errorf("directory component %q resolves outside the repository: %w", part, oErr)
+		}
+		fi, sErr := next.Stat(".")
+		if sErr != nil {
+			_ = next.Close()
+			return nil, fmt.Errorf("inspecting %q: %w", part, sErr)
 		}
 		id, ok := identityOf(fi)
 		if !ok || !fi.IsDir() {
+			_ = next.Close()
 			return nil, fmt.Errorf("path component %q of %q is not a directory", part, rel)
 		}
 		pinned.dirIDs = append(pinned.dirIDs, id)
-		current = resolved
+		if cur != rootHandle {
+			_ = cur.Close()
+		}
+		cur = next
 	}
 
-	// The resolved leaf location: the verified chain plus whatever was
-	// missing. It is inspected here and then deliberately forgotten — every
-	// later syscall goes through descriptors, never through a whole path,
-	// because a whole path is exactly what an attacker can re-point.
 	pinned.firstMissing = firstMissing
-	physical := filepath.Join(append([]string{current}, parts[firstMissing:]...)...)
 
 	if firstMissing == len(parts)-1 {
 		// The leaf's own directory exists; the leaf itself must never be a
-		// symlink. (Distinct names, not re-used err: a shadowed error once
-		// made every missing file look like an existing one.)
-		leafFi, leafErr := safefile.Lstat(physical)
+		// symlink or reparse point.
+		leafName := parts[len(parts)-1]
+		leafFi, leafErr := cur.Lstat(leafName)
 		if leafErr != nil && !errors.Is(leafErr, fs.ErrNotExist) {
-			return nil, fmt.Errorf("inspecting %q: %w", physical, leafErr)
+			return nil, fmt.Errorf("inspecting %q: %w", leafName, leafErr)
 		}
-		if leafErr == nil && leafFi.Mode()&fs.ModeSymlink != 0 {
-			return nil, &symlinkRefusal{component: parts[len(parts)-1], during: op}
+		if leafErr == nil && safefile.IsReparsePoint(leafFi) {
+			return nil, &symlinkRefusal{component: leafName, during: op}
 		}
 		if leafErr == nil {
 			pinned.targetExisted = true
@@ -362,6 +379,11 @@ func (c *verifiedChain) stillLinked(parts []string) error {
 			return fmt.Errorf(
 				"refusing to %s %q: directory component %q was unlinked or renamed mid-operation: %w",
 				c.op, c.rel, name, err)
+		}
+		if safefile.IsReparsePoint(fi) {
+			return fmt.Errorf(
+				"refusing to %s %q: directory component %q became a symbolic link or reparse point mid-operation",
+				c.op, c.rel, name)
 		}
 		id, ok := identityOf(fi)
 		if !ok {
@@ -454,7 +476,7 @@ func (p *pinnedTarget) enterDir(parent *os.Root, i int, name, op string, create 
 			return nil, zero, fmt.Errorf(
 				"refusing to %s %q: inspecting the directory %q we just created: %w", op, p.rel, name, err)
 		}
-		if li.Mode()&fs.ModeSymlink != 0 {
+		if safefile.IsReparsePoint(li) {
 			return nil, zero, &symlinkRefusal{component: name, during: op}
 		}
 		if !li.IsDir() {
@@ -771,7 +793,7 @@ func (p *pinnedTarget) checkOpened(f *os.File, chain *verifiedChain, leaf, op st
 	if err != nil {
 		return zero, fmt.Errorf("refusing to %s %q: inspecting the opened entry: %w", op, p.rel, err)
 	}
-	if li.Mode()&fs.ModeSymlink != 0 {
+	if safefile.IsReparsePoint(li) {
 		return zero, &symlinkRefusal{component: leaf, during: op}
 	}
 	linkID, ok := identityOf(li)
@@ -797,7 +819,7 @@ func (p *pinnedTarget) verifyLeafIdentity(chain *verifiedChain, leaf string) err
 		return fmt.Errorf(
 			"refusing to write %q: the file policy evaluated is no longer there: %w", p.rel, err)
 	}
-	if li.Mode()&fs.ModeSymlink != 0 {
+	if safefile.IsReparsePoint(li) {
 		return &symlinkRefusal{component: leaf, during: "write"}
 	}
 	id, ok := identityOf(li)
@@ -900,50 +922,61 @@ func WritePinned(root, rel string, data []byte, perm fs.FileMode) error {
 	return pinned.Write(data, perm)
 }
 
-// RemovePinned deletes the leaf at a pinned location. The removal is issued
-// against the verified parent's descriptor and never follows a final-component
-// symlink, so neither the leaf nor any directory above it can redirect it.
-func RemovePinned(root, rel string) error {
-	pinned, err := pinForOp(root, rel, "remove")
-	if err != nil {
-		return err
+// Remove deletes the leaf at the pinned location through the verified parent's
+// descriptor, refusing if the target did not exist at pin time, if any
+// directory in the chain changed identity or became a symlink, or if the leaf
+// changed identity, became a directory, or became a symlink.
+func (p *pinnedTarget) Remove() error {
+	if !p.targetExisted {
+		return fmt.Errorf("file %s does not exist: %w", p.rel, fs.ErrNotExist)
 	}
-	chain, err := pinned.openVerifiedParent("remove", false)
+	chain, err := p.openVerifiedParent("remove", false)
 	if err != nil {
 		return err
 	}
 	defer chain.Close()
 
-	leaf := pinned.leafName()
+	leaf := p.leafName()
 	li, err := chain.parent().Lstat(leaf)
 	if err != nil {
-		return fmt.Errorf("removing %q: %w", rel, err)
+		return fmt.Errorf("removing %q: %w", p.rel, err)
+	}
+	if li.Mode()&fs.ModeSymlink != 0 {
+		return &symlinkRefusal{component: leaf, during: "remove"}
 	}
 	if li.IsDir() {
-		return fmt.Errorf("refusing to remove %q: it is a directory", rel)
+		return fmt.Errorf("refusing to remove %q: it is a directory", p.rel)
 	}
-	if pinned.targetExisted {
-		id, ok := identityOf(li)
-		if !ok {
-			return fmt.Errorf("platform cannot identify files; refusing to remove %q", rel)
-		}
-		if !id.Equal(pinned.targetIdent) {
-			return fmt.Errorf(
-				"refusing to remove %q: the file at that path changed identity between policy "+
-					"evaluation and removal (filesystem identity differs)",
-				rel)
-		}
+	id, ok := identityOf(li)
+	if !ok {
+		return fmt.Errorf("platform cannot identify files; refusing to remove %q", p.rel)
 	}
-	if err := chain.stillLinked(pinned.parts); err != nil {
+	if !id.Equal(p.targetIdent) {
+		return fmt.Errorf(
+			"refusing to remove %q: the file at that path changed identity between policy "+
+				"evaluation and removal (filesystem identity differs)",
+			p.rel)
+	}
+	if err := chain.stillLinked(p.parts); err != nil {
 		return err
 	}
 	if err := chain.parent().Remove(leaf); err != nil {
 		if errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.EPERM) {
-			return fmt.Errorf("refusing to remove %q: it is a directory", rel)
+			return fmt.Errorf("refusing to remove %q: it is a directory", p.rel)
 		}
-		return fmt.Errorf("removing %q: %w", rel, err)
+		return fmt.Errorf("removing %q: %w", p.rel, err)
 	}
 	return nil
+}
+
+// RemovePinned pins and then deletes the leaf in one step, for callers that
+// have no deliberation window between evaluation and removal.
+func RemovePinned(root, rel string) error {
+	pinned, err := pinForOp(root, rel, "remove")
+	if err != nil {
+		return err
+	}
+	return pinned.Remove()
 }
 
 // containedUnder reports whether child is root itself or lies beneath it.

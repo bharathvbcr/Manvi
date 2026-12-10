@@ -1,0 +1,316 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+)
+
+func TestRegisterRejectsMalformedSchemas(t *testing.T) {
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+	cases := []struct {
+		name   string
+		schema string
+	}{
+		{"invalid json", `{"type":"object"`},
+		{"trailing json", `{"type":"object"} {}`},
+		{"duplicate schema key", `{"type":"object","type":"string"}`},
+		{"non-object root", `["object"]`},
+		{"invalid type keyword", `{"type":"not_a_real_type"}`},
+		{"invalid properties value", `{"type":"object","properties":"nope"}`},
+		{"invalid pattern regex", `{"type":"object","properties":{"x":{"type":"string","pattern":"["}}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := NewRegistry(bus.New())
+			err := reg.Register(Tool{
+				Schema: llm.ToolSchema{
+					Name:        "bad_tool",
+					Description: "bad",
+					InputSchema: json.RawMessage(tc.schema),
+				},
+				Handler: noop,
+			})
+			if err == nil {
+				t.Fatalf("Register(%s) succeeded, want error", tc.schema)
+			}
+		})
+	}
+}
+
+func TestDispatchValidatesSchemaAndFormatsErrors(t *testing.T) {
+	reg := NewRegistry(bus.New())
+	var called int
+	if err := reg.Register(Tool{
+		Schema: llm.ToolSchema{
+			Name:        "write_doc",
+			Description: "write a doc",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"path": {"type": "string"},
+					"content": {"type": "string"},
+					"mode": {"type": "string", "enum": ["create", "overwrite"]},
+					"depth": {"type": "integer", "minimum": 1, "maximum": 8},
+					"meta": {
+						"type": "object",
+						"properties": {"summary": {"type": "string"}},
+						"required": ["summary"],
+						"additionalProperties": false
+					}
+				},
+				"required": ["path", "content"],
+				"additionalProperties": false
+			}`),
+		},
+		Handler: func(context.Context, Call) Result {
+			called++
+			return Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name         string
+		args         string
+		wantContains []string
+	}{
+		{
+			name:         "aliased and missing required",
+			args:         `{"path":"a.go","text":"hello"}`,
+			wantContains: []string{"write_doc", `"content"`, `"text"`, "allowed: content, depth, meta, mode, path"},
+		},
+		{
+			name:         "wrong type",
+			args:         `{"path":"a.go","content":123}`,
+			wantContains: []string{"content", "string", "number"},
+		},
+		{
+			name:         "null required field",
+			args:         `{"path":"a.go","content":null}`,
+			wantContains: []string{"content", "string", "null"},
+		},
+		{
+			name:         "enum mismatch",
+			args:         `{"path":"a.go","content":"x","mode":"append"}`,
+			wantContains: []string{"mode", `"create"`, `"overwrite"`},
+		},
+		{
+			name:         "numeric bound exceeded",
+			args:         `{"path":"a.go","content":"x","depth":99}`,
+			wantContains: []string{"depth", "8", "99"},
+		},
+		{
+			name:         "nested missing required and unknown key",
+			args:         `{"path":"a.go","content":"x","meta":{"note":"hi"}}`,
+			wantContains: []string{"meta", `"summary"`, `"note"`, "allowed: summary"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := called
+			res, err := reg.Run(context.Background(), Call{ID: "c1", Name: "write_doc", Arguments: json.RawMessage(tc.args)})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if !res.IsError {
+				t.Fatalf("got IsError=false, want true; text=%q", res.Text)
+			}
+			if res.Blocked {
+				t.Errorf("schema validation error set Blocked=true")
+			}
+			if res.Rule != "" {
+				t.Errorf("schema validation error set Rule=%q, want empty", res.Rule)
+			}
+			if called != before {
+				t.Errorf("handler ran despite validation failure")
+			}
+			if strings.Contains(res.Text, "\n") {
+				t.Errorf("error text should be single-paragraph, got: %q", res.Text)
+			}
+			for _, sub := range tc.wantContains {
+				if !strings.Contains(res.Text, sub) {
+					t.Errorf("error text %q missing %q", res.Text, sub)
+				}
+			}
+		})
+	}
+
+	// Valid empty string content must pass.
+	res, err := reg.Run(context.Background(), Call{ID: "c2", Name: "write_doc", Arguments: json.RawMessage(`{"path":"a.go","content":""}`)})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("empty string content was rejected: %s", res.Text)
+	}
+	if called != 1 {
+		t.Fatalf("called = %d, want 1", called)
+	}
+}
+
+func TestDispatchStrictJSONDecodingAndParameterlessTools(t *testing.T) {
+	reg := NewRegistry(bus.New())
+	var called int
+	if err := reg.Register(Tool{
+		Schema: llm.ToolSchema{
+			Name:        "ping",
+			Description: "parameterless tool",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+		},
+		Handler: func(context.Context, Call) Result {
+			called++
+			return Result{Text: "pong"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(Tool{
+		Schema: llm.ToolSchema{
+			Name:        "nested",
+			Description: "nested tool",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"string"}},"additionalProperties":false}},"additionalProperties":false}`),
+		},
+		Handler: func(context.Context, Call) Result {
+			called++
+			return Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty and whitespace arguments are treated as {} for parameterless tools.
+	for _, raw := range []json.RawMessage{nil, json.RawMessage(""), json.RawMessage("   "), json.RawMessage("{}")} {
+		res, err := reg.Run(context.Background(), Call{ID: "c1", Name: "ping", Arguments: raw})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("ping(%q) failed: %s", string(raw), res.Text)
+		}
+	}
+	if called != 4 {
+		t.Fatalf("called = %d, want 4", called)
+	}
+
+	// Reject null, duplicate keys (top-level and nested), and trailing tokens.
+	bad := []struct {
+		tool string
+		raw  string
+		want string
+	}{
+		{"ping", `null`, "null"},
+		{"ping", `{} {}`, "trailing"},
+		{"ping", `{"a":1,"a":2}`, "duplicate"},
+		{"nested", `{"a":{"b":"1","b":"2"}}`, "duplicate"},
+		{"nested", `{"a":{"b":"1"}} extra`, "trailing"},
+	}
+	for _, tc := range bad {
+		before := called
+		res, err := reg.Run(context.Background(), Call{ID: "c2", Name: tc.tool, Arguments: json.RawMessage(tc.raw)})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !res.IsError || res.Blocked || res.Rule != "" {
+			t.Errorf("%s(%s): got IsError=%v Blocked=%v Rule=%q text=%q", tc.tool, tc.raw, res.IsError, res.Blocked, res.Rule, res.Text)
+		}
+		if called != before {
+			t.Errorf("%s(%s): handler ran despite strict JSON failure", tc.tool, tc.raw)
+		}
+		if !strings.Contains(strings.ToLower(res.Text), tc.want) {
+			t.Errorf("%s(%s): text %q missing %q", tc.tool, tc.raw, res.Text, tc.want)
+		}
+	}
+}
+
+func TestRegisterAndEnforceComplexJSONSchemaKeywords(t *testing.T) {
+	reg := NewRegistry(bus.New())
+	var called int
+	if err := reg.Register(Tool{
+		Schema: llm.ToolSchema{
+			Name:        "advanced",
+			Description: "uses oneOf, anyOf, pattern, and $defs",
+			InputSchema: json.RawMessage(`{
+				"$defs": {
+					"tag": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}
+				},
+				"type": "object",
+				"properties": {
+					"tag": {"$ref": "#/$defs/tag"},
+					"id": {"type": "string"},
+					"slug": {"type": "string"}
+				},
+				"oneOf": [
+					{"required": ["id"]},
+					{"required": ["slug"]}
+				],
+				"additionalProperties": false
+			}`),
+		},
+		Handler: func(context.Context, Call) Result {
+			called++
+			return Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatalf("Register advanced schema: %v", err)
+	}
+
+	// Fails pattern in $defs.
+	if res, err := reg.Run(context.Background(), Call{ID: "1", Name: "advanced", Arguments: json.RawMessage(`{"id":"1","tag":"BAD_TAG"}`)}); err != nil || !res.IsError {
+		t.Fatalf("pattern mismatch was accepted")
+	}
+	// Fails oneOf (both id and slug given).
+	if res, err := reg.Run(context.Background(), Call{ID: "2", Name: "advanced", Arguments: json.RawMessage(`{"id":"1","slug":"a"}`)}); err != nil || !res.IsError {
+		t.Fatalf("oneOf violation (both) was accepted")
+	}
+	// Fails oneOf (neither given).
+	if res, err := reg.Run(context.Background(), Call{ID: "3", Name: "advanced", Arguments: json.RawMessage(`{"tag":"ok-1"}`)}); err != nil || !res.IsError {
+		t.Fatalf("oneOf violation (neither) was accepted")
+	}
+	if called != 0 {
+		t.Fatalf("handler ran %d times on invalid calls", called)
+	}
+	// Valid call passes.
+	if res, err := reg.Run(context.Background(), Call{ID: "4", Name: "advanced", Arguments: json.RawMessage(`{"slug":"my-item","tag":"v1-beta"}`)}); err != nil || res.IsError {
+		t.Fatalf("valid advanced call failed: %s", res.Text)
+	}
+	if called != 1 {
+		t.Fatalf("called = %d, want 1", called)
+	}
+}
+
+func TestValidateCallBatchAndScript(t *testing.T) {
+	reg := NewRegistry(bus.New())
+	if err := reg.Register(BatchTool("devcouncil_read_file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(ScriptTool("devcouncil_read_file")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid batch with open args object.
+	if res := reg.ValidateCall(BatchToolName, json.RawMessage(`{"calls":[{"tool":"devcouncil_read_file","args":{"path":"a.go","anything":123}}]}`)); res != nil {
+		t.Fatalf("valid batch failed ValidateCall: %s", res.Text)
+	}
+	// Invalid batch: unknown top-level key and unknown item key.
+	if res := reg.ValidateCall(BatchToolName, json.RawMessage(`{"items":[]}`)); res == nil || !res.IsError || res.Blocked || res.Rule != "" {
+		t.Fatalf("invalid batch top-level key: got %+v", res)
+	}
+	if res := reg.ValidateCall(BatchToolName, json.RawMessage(`{"calls":[{"tool":"devcouncil_read_file","pattern":"x"}]}`)); res == nil || !res.IsError {
+		t.Fatalf("invalid batch item key: got %+v", res)
+	}
+	// Invalid script: aliased key "code".
+	if res := reg.ValidateCall(ScriptToolName, json.RawMessage(`{"code":"print(1)"}`)); res == nil || !res.IsError || res.Blocked || res.Rule != "" {
+		t.Fatalf("invalid script key: got %+v", res)
+	}
+	// Valid script.
+	if res := reg.ValidateCall(ScriptToolName, json.RawMessage(`{"script":"print(1)","max_calls":4}`)); res != nil {
+		t.Fatalf("valid script failed ValidateCall: %s", res.Text)
+	}
+}

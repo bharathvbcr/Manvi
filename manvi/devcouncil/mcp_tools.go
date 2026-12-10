@@ -16,7 +16,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_list_tools",
 				"List available tools from configured Model Context Protocol (MCP 2.0) servers and Open Plugins.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"}},"required":[]}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"}},"required":[],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,
@@ -26,7 +26,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_call_tool",
 				"Call a tool on an external MCP 2.0 server or Open Plugin over stateless JSON-RPC.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":"object","description":"tool arguments object"}},"required":["server_name","tool_name","arguments"]}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":"object","description":"tool arguments object"}},"required":["server_name","tool_name","arguments"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			Handler:    r.mcpCallTool,
@@ -35,7 +35,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_list_resources",
 				"List resources exposed by a target MCP server.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"}},"required":["server_name"]}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"}},"required":["server_name"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,
@@ -45,7 +45,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_read_resource",
 				"Read the contents of a resource from a target MCP server by URI.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"uri":{"type":"string","description":"resource URI"}},"required":["server_name","uri"]}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"uri":{"type":"string","description":"resource URI"}},"required":["server_name","uri"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,
@@ -160,14 +160,26 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 	// two and be started without a gate decision.
 	survey := mgr.BeginSurvey()
 	refusedBy := make(map[string]string)
+	var denials []tools.Denial
+	gatedCount := 0
 	surveyed := make([]string, 0, len(names))
 	decided := make(map[string]bool, len(names))
 	var decisions []policy.Decision
 	for _, name := range names {
 		if survey.NeedsGate(name) {
-			decision, refused := r.gateMCPAccess(ctx, "listing MCP tools", mcpListToolsTarget(name))
+			gatedCount++
+			target := mcpListToolsTarget(name)
+			decision, refused := r.gateMCPAccess(ctx, "listing MCP tools", target)
 			if refused != nil {
 				refusedBy[name] = refused.Text
+				if refused.Blocked {
+					denials = append(denials, tools.Denial{
+						Rule:     refused.Rule,
+						Severity: refused.Severity,
+						Reason:   refused.Text,
+						Target:   target,
+					})
+				}
 				continue
 			}
 			decided[name] = true
@@ -181,8 +193,12 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 		return tools.Errorf("listing MCP tools: %v", err)
 	}
 	byName := make(map[string]mcp.ServerTools, len(listed))
+	succeeded := false
 	for _, entry := range listed {
 		byName[entry.Server] = entry
+		if entry.Error == "" {
+			succeeded = true
+		}
 	}
 	servers := make([]mcp.ServerTools, 0, len(names))
 	for _, name := range names {
@@ -194,6 +210,15 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 	}
 
 	result := ok(map[string]any{"servers": servers})
+	if len(denials) > 0 {
+		result.Denials = denials
+		if gatedCount > 0 && len(denials) == gatedCount && !succeeded {
+			result.IsError = true
+			result.Blocked = true
+			result.Rule = denials[0].Rule
+			result.Severity = denials[0].Severity
+		}
+	}
 	for _, decision := range decisions {
 		if !decision.Clean() {
 			// One result, several judgements: it carries the first that was not
@@ -364,6 +389,9 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	}
 	if strings.TrimSpace(args.ToolName) == "" {
 		return tools.Errorf("tool_name is required")
+	}
+	if args.Arguments == nil {
+		return tools.Errorf("arguments is required")
 	}
 	if err := checkMCPName("server_name", args.ServerName); err != nil {
 		return tools.Errorf("%v", err)

@@ -10,8 +10,8 @@ import (
 // repeats, and its registered handler only refuses: the agent loop runs it.
 func TestScriptToolDescriptionNamesTheCallableToolsAndHandlerRefuses(t *testing.T) {
 	tool := ScriptTool("devcouncil_grep", "devcouncil_find_files", "devcouncil_grep")
-	if tool.Schema.Name != ScriptToolName || !tool.ReadOnly {
-		t.Fatalf("registration = %q read-only=%v", tool.Schema.Name, tool.ReadOnly)
+	if tool.Schema.Name != ScriptToolName || !tool.ReadOnly || !tool.Extended {
+		t.Fatalf("registration = %q read-only=%v extended=%v", tool.Schema.Name, tool.ReadOnly, tool.Extended)
 	}
 	if !strings.Contains(tool.Schema.Description, "devcouncil_find_files, devcouncil_grep. ") {
 		t.Errorf("description does not list the callable tools once each, sorted: %s", tool.Schema.Description)

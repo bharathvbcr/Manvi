@@ -75,7 +75,7 @@ func criticFixtureOn(t *testing.T, wrote *atomic.Bool, tiers agents.TierProfile)
 		t.Fatal(err)
 	}
 	registry := tools.NewRegistry(bus.New())
-	for _, tool := range []tools.Tool{
+	hostExts := []tools.Tool{
 		{
 			Schema:   llm.ToolSchema{Name: "read_thing", InputSchema: json.RawMessage(`{"type":"object"}`)},
 			Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "{}"} },
@@ -88,14 +88,15 @@ func criticFixtureOn(t *testing.T, wrote *atomic.Bool, tiers agents.TierProfile)
 				return tools.Result{Text: "written"}
 			},
 		},
-	} {
+	}
+	for _, tool := range hostExts {
 		if err := registry.Register(tool); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// A real native surface to re-root: the critic judges a worktree, and the
-	// runner rebuilds its tools for that worktree from this one. The fake tools
-	// above are merged into the re-rooted registry as the parent's own.
+	// runner boots its tools for that worktree through bootWorkspaceHarness.
+	// The fake tools above are passed as explicitly declared host extensions.
 	repo := initTestRepoForSubagents(t)
 	t.Setenv("MANVI_PROJECT_ROOT", repo)
 	t.Setenv("MANVI_POLICY_FILE_MODE", "advisory")
@@ -108,6 +109,7 @@ func criticFixtureOn(t *testing.T, wrote *atomic.Bool, tiers agents.TierProfile)
 	runner.attach(subAgentConfig{
 		provider: provider, models: models, model: "m", tiers: tiers,
 		registry: registry, native: native, systemPrompt: "parent", meter: &subAgentMeter{},
+		hostExtensions: hostExts,
 	})
 	def, ok := agents.NewRegistry().Get(criticRoleName)
 	if !ok {

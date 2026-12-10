@@ -457,7 +457,7 @@ func (s *sensor) injection(ctx context.Context, e *agent.TurnStopping, report de
 	// usually fixes it and a critic would be paying for a second opinion nobody
 	// needed. A second failure — or a turn the loop already judges to be going
 	// in circles — has demonstrated that telling it is not working.
-	if e.Bounce >= 1 || e.Circling >= agent.NoProgressLimit {
+	if checkpointAutoCritic(s.flags) && (e.Bounce >= 1 || e.Circling >= agent.NoProgressLimit) {
 		if verdict, note := s.dispatchCritic(ctx, e, report); note != "" {
 			b.WriteString("\n")
 			b.WriteString(note)
