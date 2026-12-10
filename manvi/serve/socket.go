@@ -946,7 +946,6 @@ func (s *SocketServer) takeover(ctx context.Context, w *waiter) (*controller, bo
 	old.disconnectDraining = false
 	s.moveWaiterToFrontLocked(w)
 	s.mu.Unlock()
-
 	old.cancel()
 	_ = old.conn.Close()
 
@@ -958,7 +957,7 @@ func (s *SocketServer) takeover(ctx context.Context, w *waiter) (*controller, bo
 			s.logf("a new client took over from the controlling client")
 			return c, true, nil
 		}
-		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
+		return nil, false, s.lostHandoverError()
 	case <-old.done:
 		// promoteNextLocked runs before close(old.done), so w.ctrl is already
 		// populated if this caller won the handover.
@@ -966,7 +965,7 @@ func (s *SocketServer) takeover(ctx context.Context, w *waiter) (*controller, bo
 			s.logf("a new client took over from the controlling client")
 			return c, true, nil
 		}
-		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
+		return nil, false, s.lostHandoverError()
 	case <-timer.C:
 		return nil, false, &Error{
 			Code:      ErrControllerBusy,
@@ -974,8 +973,21 @@ func (s *SocketServer) takeover(ctx context.Context, w *waiter) (*controller, bo
 			Message:   fmt.Sprintf("the previous controlling client was closed and is still draining after %s; you remain queued with priority for handover", takeoverWait),
 		}
 	case <-ctx.Done():
-		return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down"}
+		return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
 	}
+}
+
+// lostHandoverError is the refusal for a takeover caller that was not handed
+// the slot once the previous controller ended: a non-retryable shutdown refusal
+// when the server began closing mid-takeover, otherwise a retryable "another
+// client took the slot first".
+func (s *SocketServer) lostHandoverError() *Error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
+	}
+	return &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
 }
 
 // readWaitingLine reads one newline-terminated line up to max bytes. If reading

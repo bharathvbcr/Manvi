@@ -347,7 +347,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	// top of a git work tree; nothing falls back to the process's directory.
 	root, e := canonicalRepoRoot(ctx, "worktree", params.Worktree)
 	if e != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
+		return VerifyResult{}, e
 	}
 	// What is verified is the agent's diff. While a managed harness block is in
 	// the worktree the diff is not, so the check refuses and does not judge it;
@@ -359,7 +359,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	if lease := r.deps.Lease; lease != nil {
 		held, e := lease(root)
 		if e != nil {
-			return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
+			return VerifyResult{}, e
 		}
 		release = held
 	}
@@ -375,7 +375,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "the verification worker is closed"}
+		return VerifyResult{}, &store.WorkbenchError{Code: "closed", Message: "the verification worker is closed"}
 	}
 	if known, err := r.lookupLocked(ctx, params.ItemID, params.RequestID); err != nil {
 		return VerifyResult{}, err
