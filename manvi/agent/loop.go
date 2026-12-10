@@ -27,10 +27,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -745,10 +747,7 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 }
 
 func (l *Loop) schemas() []llm.ToolSchema {
-	if l.cfg.ChatOnly {
-		return nil
-	}
-	if l.tools == nil {
+	if l.cfg.ChatOnly || l.tools == nil {
 		return nil
 	}
 	if l.tools.IsDynamic() {
@@ -762,6 +761,16 @@ func (l *Loop) schemas() []llm.ToolSchema {
 		default:
 			return l.tools.ActiveSchemas()
 		}
+	}
+	return l.eligibleSchemas()
+}
+
+// eligibleSchemas returns all tool schemas allowed by the loop's static
+// filters (ChatOnly, ReadOnly, CoreToolsOnly), regardless of dynamic active
+// state.
+func (l *Loop) eligibleSchemas() []llm.ToolSchema {
+	if l.cfg.ChatOnly || l.tools == nil {
+		return nil
 	}
 	switch {
 	case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
@@ -1523,12 +1532,90 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		// script makes passes the loop's own admission and accounting.
 		result = l.runScript(ctx, out, tally, call)
 
+	case call.Name == tools.ActivateToolName && l.freezes() && l.supportsDeferredTools():
+		before := schemaNames(l.schemas())
+		result = l.tools.Run(ctx, tools.Call{
+			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
+		})
+		if !result.IsError {
+			result = l.attachToolReferences(call, result, before)
+		}
+		l.account(out, tally, call.Name, result)
+
 	default:
 		result = l.tools.Run(ctx, tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
 		l.account(out, tally, call.Name, result)
 	}
+	return result
+}
+
+// attachToolReferences appends ToolReferenceBlock items to a successful
+// devcouncil_activate_tools result so a provider supporting deferred tool
+// loading expands the newly activated schemas on the next step without
+// mutating frame.Tools.
+func (l *Loop) attachToolReferences(call llm.ToolCallBlock, result tools.Result, before map[string]struct{}) tools.Result {
+	frame := l.frozenFrame()
+	if frame == nil {
+		return result
+	}
+	deferred := make(map[string]struct{})
+	for _, s := range frame.Tools {
+		if s.Deferred {
+			deferred[s.Name] = struct{}{}
+		}
+	}
+	if len(deferred) == 0 {
+		return result
+	}
+	after := l.schemas()
+	seen := make(map[string]struct{})
+	var refs []string
+	for _, s := range after {
+		if _, wasActive := before[s.Name]; wasActive {
+			continue
+		}
+		if _, isDeferred := deferred[s.Name]; !isDeferred {
+			continue
+		}
+		seen[s.Name] = struct{}{}
+		refs = append(refs, s.Name)
+	}
+	var args struct {
+		Tools []string `json:"tools"`
+	}
+	if len(call.Arguments) > 0 && json.Unmarshal(call.Arguments, &args) == nil {
+		afterSet := schemaNames(after)
+		for _, name := range args.Tools {
+			if _, already := seen[name]; already {
+				continue
+			}
+			if _, isDeferred := deferred[name]; !isDeferred {
+				continue
+			}
+			if _, isActive := afterSet[name]; !isActive {
+				continue
+			}
+			seen[name] = struct{}{}
+			refs = append(refs, name)
+		}
+	}
+	if len(refs) == 0 {
+		return result
+	}
+	slices.Sort(refs)
+	blocks := make(llm.Content, 0, 1+len(result.Content)+len(refs))
+	if len(result.Content) > 0 {
+		blocks = append(blocks, result.Content...)
+	} else if result.Text != "" {
+		blocks = append(blocks, llm.TextBlock{Text: result.Text})
+		result.Text = ""
+	}
+	for _, name := range refs {
+		blocks = append(blocks, llm.ToolReferenceBlock{ToolName: name})
+	}
+	result.Content = blocks
 	return result
 }
 
@@ -1587,6 +1674,13 @@ func (l *Loop) allows(name string) bool {
 	if _, withheld := l.candidates[name]; withheld {
 		return false
 	}
+	// On a frozen session using deferred tool loading, a tool activated
+	// earlier in the same response cannot run yet: its tool_reference block
+	// has not been returned in the tool result, so the model has not seen its
+	// schema.
+	if l.freezes() && l.supportsDeferredTools() {
+		return false
+	}
 	// A tool the conversation never declared cannot be called: the model was
 	// not shown it, so a call to it is not an activate-then-use response.
 	if !l.declares(name) {
@@ -1608,6 +1702,11 @@ func (l *Loop) allows(name string) bool {
 // cannot deliver); otherwise the hint would point at something the model cannot
 // call.
 func (l *Loop) notOfferedText(name string) string {
+	if l.freezes() && l.supportsDeferredTools() && l.declares(name) &&
+		slices.ContainsFunc(l.schemas(), func(s llm.ToolSchema) bool { return s.Name == name }) {
+		return fmt.Sprintf("tool %q was activated in this response and its schema is being loaded now; retry calling %q on the next step.",
+			boundField(name), boundField(name))
+	}
 	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.cfg.ReadOnly && !l.cfg.CoreToolsOnly && l.tools != nil {
 		if note, ok := l.tools.InactiveNote(name); ok {
 			return note

@@ -122,6 +122,8 @@ func cloneBlock(block ContentBlock) (ContentBlock, error) {
 		}
 		b.Content = nested
 		return b, nil
+	case ToolReferenceBlock:
+		return b, validStrings(b.ToolName)
 	default:
 		return nil, fmt.Errorf("llm: cannot encode content block of type %T", block)
 	}

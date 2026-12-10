@@ -70,6 +70,36 @@ func (l *Loop) freezes() bool {
 	return ok && c.MidConversationSystem
 }
 
+// supportsDeferredTools reports whether this Loop's target model supports
+// deferred tool loading (defer_loading on tool definitions plus tool_reference
+// blocks inside tool_result content).
+func (l *Loop) supportsDeferredTools() bool {
+	if l.cfg.Provider == nil {
+		return false
+	}
+	c, ok := l.cfg.Provider.Capability(l.cfg.Model)
+	return ok && c.SupportsDeferredTools
+}
+
+// frameSchemas returns the tool schemas to declare in a wire frame. In dynamic
+// mode on a model that supports deferred loading, all eligible tools are
+// declared up front with inactive ones marked Deferred so mid-turn activation
+// expands them via tool_reference without mutating frame.Tools.
+func (l *Loop) frameSchemas() []llm.ToolSchema {
+	active := l.schemas()
+	if !l.supportsDeferredTools() || l.cfg.ChatOnly || l.tools == nil || !l.tools.IsDynamic() {
+		return active
+	}
+	activeSet := schemaNames(active)
+	eligible := l.eligibleSchemas()
+	for i := range eligible {
+		if _, ok := activeSet[eligible[i].Name]; !ok {
+			eligible[i].Deferred = true
+		}
+	}
+	return eligible
+}
+
 // settleFrame records the conversation's frame when it has none, grows it at a
 // turn boundary when the Loop wants a tool it does not declare, and holds the
 // result on the Loop for the turn. It runs before the turn's system/prompt
@@ -111,7 +141,7 @@ func (l *Loop) settleFrame() error {
 //   - A frame, and wanted tools it lacks: a growth, at a turn boundary.
 func (l *Loop) planFrame() (*session.FrameData, error) {
 	state := l.log.Wire()
-	wanted := l.schemas()
+	wanted := l.frameSchemas()
 	if state.Frame != nil {
 		return l.growFrame(state.Frame, wanted)
 	}
@@ -194,7 +224,7 @@ func (l *Loop) draftFrame() (system string, tools []llm.ToolSchema, ok bool) {
 		if own := l.log.Scrubbed(l.cfg.SystemPrompt); len(own) > len(system) {
 			system = own
 		}
-		return system, append(slices.Clone(known.Tools), undeclared(known.Tools, l.schemas())...), true
+		return system, append(slices.Clone(known.Tools), undeclared(known.Tools, l.frameSchemas())...), true
 	}
 	if next == nil {
 		next = l.log.Wire().Frame
@@ -277,7 +307,7 @@ func (l *Loop) freezeRequest(request llm.Request) (llm.Request, map[string]struc
 	l.wire = l.log.Wire()
 	told := l.wire.Told
 	if told == nil {
-		told = declared
+		told = initialAvailable(frame.Tools, request.Messages)
 	}
 	var data session.NoticeData
 	var parts []string
@@ -359,4 +389,55 @@ func withoutSystemMessages(messages []llm.Message) []llm.Message {
 		return messages
 	}
 	return slices.DeleteFunc(slices.Clone(messages), func(m llm.Message) bool { return m.Role == llm.RoleSystem })
+}
+
+// initialAvailable returns the tool names the model knows are active before
+// any WireNotice has narrowed them: every non-deferred tool in frameTools plus
+// any deferred tool already expanded by a ToolReferenceBlock in messages.
+func initialAvailable(frameTools []llm.ToolSchema, messages []llm.Message) []string {
+	hasDeferred := false
+	for _, s := range frameTools {
+		if s.Deferred {
+			hasDeferred = true
+			break
+		}
+	}
+	if !hasDeferred {
+		out := make([]string, len(frameTools))
+		for i, s := range frameTools {
+			out[i] = s.Name
+		}
+		return out
+	}
+	referenced := referencedTools(messages)
+	var out []string
+	for _, s := range frameTools {
+		if !s.Deferred {
+			out = append(out, s.Name)
+		} else if _, ok := referenced[s.Name]; ok {
+			out = append(out, s.Name)
+		}
+	}
+	return out
+}
+
+func referencedTools(messages []llm.Message) map[string]struct{} {
+	var out map[string]struct{}
+	for _, m := range messages {
+		for _, b := range m.Content {
+			tr, ok := b.(llm.ToolResultBlock)
+			if !ok {
+				continue
+			}
+			for _, inner := range tr.Content {
+				if ref, ok := inner.(llm.ToolReferenceBlock); ok && ref.ToolName != "" {
+					if out == nil {
+						out = make(map[string]struct{})
+					}
+					out[ref.ToolName] = struct{}{}
+				}
+			}
+		}
+	}
+	return out
 }

@@ -878,10 +878,14 @@ func validateToolContent(data ToolResultData) error {
 		return errors.New("session: tool result cannot contain both text and content")
 	}
 	for _, block := range data.Content {
-		switch block.(type) {
+		switch b := block.(type) {
 		case llm.TextBlock, llm.ImageBlock:
+		case llm.ToolReferenceBlock:
+			if b.ToolName == "" {
+				return errors.New("session: tool reference block has no tool name")
+			}
 		default:
-			return errors.New("session: tool result content must be text or image")
+			return errors.New("session: tool result content must be text, image, or tool reference")
 		}
 	}
 	return nil

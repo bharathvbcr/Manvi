@@ -145,6 +145,8 @@ func visibleBlocks(msg llm.Message) []string {
 			content := visibleBlocks(llm.Message{Content: b.Content})
 			encoded, _ := json.Marshal(content) // a slice of strings is always encodable
 			out = append(out, fmt.Sprintf("tool_result:%s:%v:%s", b.ToolCallID, b.IsError, encoded))
+		case llm.ToolReferenceBlock:
+			out = append(out, "tool_reference:"+b.ToolName)
 		default:
 			out = append(out, fmt.Sprintf("unknown:%s", block.Kind()))
 		}
@@ -192,6 +194,9 @@ func equalVisibleBlock(logged, sent llm.ContentBlock) bool {
 	case llm.ToolResultBlock:
 		b, ok := sent.(llm.ToolResultBlock)
 		return ok && a.ToolCallID == b.ToolCallID && a.IsError == b.IsError && equalVisible(a.Content, b.Content)
+	case llm.ToolReferenceBlock:
+		b, ok := sent.(llm.ToolReferenceBlock)
+		return ok && a.ToolName == b.ToolName
 	default:
 		return false
 	}

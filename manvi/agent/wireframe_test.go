@@ -570,3 +570,268 @@ func TestNoticeOfAFailedRequestIsSaidAgain(t *testing.T) {
 		t.Errorf("system messages = %q, want the one notice that says prompt two again", got)
 	}
 }
+
+// registerDynamicDeferredTools registers devcouncil_activate_tools (active) and
+// specialized_tool (inactive/extended) on reg and enables dynamic mode.
+func registerDynamicDeferredTools(t *testing.T, reg *tools.Registry, specialRan *int) {
+	t.Helper()
+	if err := reg.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        tools.ActivateToolName,
+			Description: "activate tools",
+			InputSchema: []byte(`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"}}}}`),
+		},
+		Group:    tools.GroupCore,
+		ReadOnly: true,
+		Handler: func(_ context.Context, call tools.Call) tools.Result {
+			var args struct {
+				Tools []string `json:"tools"`
+			}
+			if err := json.Unmarshal(call.Arguments, &args); err != nil {
+				return tools.Errorf("bad args: %v", err)
+			}
+			activated, err := reg.Activate(args.Tools...)
+			if err != nil {
+				return tools.Errorf("activation failed: %v", err)
+			}
+			return tools.Result{Text: "activated: " + strings.Join(activated, ",")}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	special := echoTool("specialized_tool", "specialized extended tool", specialRan)
+	special.Group = "specialized"
+	special.Extended = true
+	special.ReadOnly = true
+	if err := reg.Register(special); err != nil {
+		t.Fatal(err)
+	}
+	reg.EnableDynamic(tools.ActivateToolName)
+}
+
+func decodeWireTools(t *testing.T, raw json.RawMessage) map[string]bool {
+	t.Helper()
+	var list []struct {
+		Name         string `json:"name"`
+		DeferLoading bool   `json:"defer_loading"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("decode tools: %v\n%s", err, raw)
+	}
+	out := make(map[string]bool, len(list))
+	for _, item := range list {
+		out[item.Name] = item.DeferLoading
+	}
+	return out
+}
+
+// Mid-turn devcouncil_activate_tools on a frozen Anthropic session declares
+// inactive eligible tools with defer_loading:true up front, emits a
+// tool_reference block in the activation tool_result, keeps top-level tools
+// byte-identical across steps, and lets the model invoke the activated tool on
+// the next step.
+func TestWireFrameDeferredToolsMidTurnActivation(t *testing.T) {
+	script := []string{
+		wireStart + wireThinkingBlock(0, "activate", "sig-1") +
+			wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{\"tools\":[\"specialized_tool\"]}"`, true) +
+			wireFinish("tool_use"),
+		wireStart + wireThinkingBlock(0, "use it", "sig-2") +
+			wireToolCall(1, "toolu_use", "specialized_tool", `"{}"`, true) +
+			wireFinish("tool_use"),
+		thinkingAnswer("sig-3"),
+	}
+	c := newConvo(t, script, nil)
+	var specialRan int
+	registerDynamicDeferredTools(t, c.reg, &specialRan)
+
+	if err := c.turn("system prompt", "use the specialized tool", nil); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	if specialRan != 1 {
+		t.Fatalf("specialized_tool ran %d times, want 1", specialRan)
+	}
+
+	reqs := c.requests()
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+	// Top-level system and tools (including defer_loading flags) stay byte-identical.
+	assertFrameStable(t, reqs)
+	if n := assertPrefixesPreserved(t, reqs); n < 1 {
+		t.Fatalf("only %d replays were checked", n)
+	}
+
+	// Deferred tools stay out of upfront prompt token overhead.
+	frame := c.log.Wire().Frame
+	if frame == nil {
+		t.Fatal("missing wire frame in log")
+	}
+	allActive := make([]llm.ToolSchema, len(frame.Tools))
+	for i, s := range frame.Tools {
+		s.Deferred = false
+		allActive[i] = s
+	}
+	if CountToolTokens(frame.Tools) >= CountToolTokens(allActive) {
+		t.Errorf("deferred CountToolTokens = %d, want strictly less than all-active %d",
+			CountToolTokens(frame.Tools), CountToolTokens(allActive))
+	}
+
+	// Step 1 declared active tool without defer_loading and inactive tool with defer_loading:true.
+	declared := decodeWireTools(t, reqs[0].Tools)
+	if deferred, ok := declared[tools.ActivateToolName]; !ok || deferred {
+		t.Errorf("%s defer_loading = (%v, %v), want (false, true)", tools.ActivateToolName, deferred, ok)
+	}
+	if deferred, ok := declared["specialized_tool"]; !ok || !deferred {
+		t.Errorf("specialized_tool defer_loading = (%v, %v), want (true, true)", deferred, ok)
+	}
+
+	// No spurious WireNotice messages on step 1 or after tool_reference activation.
+	for i, req := range reqs {
+		if notices := systemMessages(t, req); len(notices) != 0 {
+			t.Errorf("request %d sent unexpected system messages: %q", i, notices)
+		}
+	}
+
+	// Step 2 request carries tool_reference inside the activation tool_result.
+	c.mu.Lock()
+	step2Raw := string(c.raw[1])
+	c.mu.Unlock()
+	if !strings.Contains(step2Raw, `{"type":"tool_reference","tool_name":"specialized_tool"}`) {
+		t.Errorf("step 2 request missing tool_reference block:\n%s", step2Raw)
+	}
+}
+
+// Same-response activate-then-use cannot run before the tool_reference block is
+// returned to the API, so the loop refuses the same-response call with a clear
+// retry message and succeeds when retried on the next step.
+func TestWireFrameDeferredToolsSameResponseRefusesThenRetries(t *testing.T) {
+	script := []string{
+		wireStart + wireThinkingBlock(0, "both at once", "sig-1") +
+			wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{\"tools\":[\"specialized_tool\"]}"`, true) +
+			wireToolCall(2, "toolu_early", "specialized_tool", `"{}"`, true) +
+			wireFinish("tool_use"),
+		wireStart + wireThinkingBlock(0, "retry now", "sig-2") +
+			wireToolCall(1, "toolu_retry", "specialized_tool", `"{}"`, true) +
+			wireFinish("tool_use"),
+		thinkingAnswer("sig-3"),
+	}
+	c := newConvo(t, script, nil)
+	var specialRan int
+	registerDynamicDeferredTools(t, c.reg, &specialRan)
+
+	if err := c.turn("system prompt", "activate and run", nil); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	if specialRan != 1 {
+		t.Fatalf("specialized_tool ran %d times, want 1 (refused same-response, succeeded on retry)", specialRan)
+	}
+
+	// Verify the early call was recorded as an error with a clear retry message.
+	var earlyResult session.ToolResultData
+	var foundEarly bool
+	for _, e := range c.log.Events() {
+		if e.Type != session.ToolResult {
+			continue
+		}
+		var d session.ToolResultData
+		if err := json.Unmarshal(e.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.ToolCallID == "toolu_early" {
+			earlyResult, foundEarly = d, true
+		}
+	}
+	if !foundEarly || !earlyResult.IsError || !strings.Contains(earlyResult.Text, "retry") {
+		t.Fatalf("same-response call result = %+v (found=%v), want error with retry message", earlyResult, foundEarly)
+	}
+	assertFrameStable(t, c.requests())
+}
+
+// Resuming a logged Anthropic conversation where earlier steps activated
+// deferred tools replays identical WireFrame tool definitions (including
+// defer_loading flags) and tool_reference blocks without triggering StripStale.
+func TestWireFrameDeferredToolsSurvivesResume(t *testing.T) {
+	script := []string{
+		wireStart + wireThinkingBlock(0, "activate", "sig-1") +
+			wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{\"tools\":[\"specialized_tool\"]}"`, true) +
+			wireFinish("tool_use"),
+		wireStart + wireThinkingBlock(0, "use it", "sig-2") +
+			wireToolCall(1, "toolu_use", "specialized_tool", `"{}"`, true) +
+			wireFinish("tool_use"),
+		thinkingAnswer("sig-3"),
+		// Turn 2 after resume: invoke specialized_tool again directly.
+		wireStart + wireThinkingBlock(0, "use again", "sig-4") +
+			wireToolCall(1, "toolu_use2", "specialized_tool", `"{}"`, true) +
+			wireFinish("tool_use"),
+		thinkingAnswer("sig-5"),
+	}
+	c := newConvo(t, script, nil)
+	var specialRan int
+	registerDynamicDeferredTools(t, c.reg, &specialRan)
+
+	if err := c.turn("system prompt", "first turn", nil); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+
+	restored, err := session.RestoreLog(c.log.Events())
+	if err != nil {
+		t.Fatalf("RestoreLog: %v", err)
+	}
+	c.log = restored
+
+	if err := c.turn("system prompt", "second turn after resume", nil); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if specialRan != 2 {
+		t.Fatalf("specialized_tool ran %d times, want 2", specialRan)
+	}
+
+	reqs := c.requests()
+	if len(reqs) != 5 {
+		t.Fatalf("requests = %d, want 5", len(reqs))
+	}
+	assertFrameStable(t, reqs)
+	if n := assertPrefixesPreserved(t, reqs); n < 4 {
+		t.Fatalf("only %d replays were checked", n)
+	}
+
+	// Verify no ProvenanceDropped (StripStale) occurred on resume.
+	for _, e := range c.log.Events() {
+		if e.Type == session.ProvenanceDropped {
+			t.Errorf("unexpected ProvenanceDropped event on resumed deferred-tools session: %s", e.Data)
+		}
+	}
+
+	// Verify the resumed request still carries the tool_reference block from turn 1.
+	c.mu.Lock()
+	resumedRaw := string(c.raw[3])
+	c.mu.Unlock()
+	if !strings.Contains(resumedRaw, `{"type":"tool_reference","tool_name":"specialized_tool"}`) {
+		t.Errorf("resumed request lost tool_reference block:\n%s", resumedRaw)
+	}
+}
+
+// Deferred tool declaration respects the loop's static eligibility filters: a
+// ReadOnly loop declares inactive read-only tools as deferred and excludes
+// mutating tools completely.
+func TestWireFrameDeferredToolsRespectsReadOnlyFilter(t *testing.T) {
+	c := newConvo(t, []string{thinkingAnswer("sig-1")}, nil)
+	registerDynamicDeferredTools(t, c.reg, nil)
+	mutating := echoTool("mutating_tool", "mutating extended tool", nil)
+	mutating.Group = "specialized"
+	mutating.Extended = true
+	mutating.ReadOnly = false
+	if err := c.reg.Register(mutating); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.turn("system prompt", "hello", func(cfg *Config, _ *bus.Bus) { cfg.ReadOnly = true }); err != nil {
+		t.Fatal(err)
+	}
+	declared := decodeWireTools(t, c.requests()[0].Tools)
+	if _, ok := declared["mutating_tool"]; ok {
+		t.Errorf("ReadOnly loop declared mutating_tool in frame.Tools: %v", declared)
+	}
+	if deferred, ok := declared["specialized_tool"]; !ok || !deferred {
+		t.Errorf("ReadOnly loop specialized_tool = (%v, %v), want (true, true)", deferred, ok)
+	}
+}

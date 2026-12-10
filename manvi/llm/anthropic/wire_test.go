@@ -146,6 +146,10 @@ func TestWireJSONOfEachBlockType(t *testing.T) {
 			`{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"out"}]}`},
 		{"tool_result error", llm.ToolResultBlock{ToolCallID: "toolu_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "boom"}}},
 			`{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"boom"}],"is_error":true}`},
+		{"tool_result with tool_reference", llm.ToolResultBlock{ToolCallID: "toolu_1", Content: []llm.ContentBlock{
+			llm.TextBlock{Text: "activated"},
+			llm.ToolReferenceBlock{ToolName: "specialized_tool"},
+		}}, `{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"activated"},{"type":"tool_reference","tool_name":"specialized_tool"}]}`},
 		{"image", llm.ImageBlock{MediaType: "image/png", Data: []byte("x")}, `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"eA=="}}`},
 	}
 	for _, c := range cases {
@@ -309,4 +313,72 @@ func TestSystemMessagePlacementIsValidatedBeforeSending(t *testing.T) {
 	if err := ValidateRequest(ok, ThinkingAdaptive); err != nil {
 		t.Errorf("a valid placement was refused: %v", err)
 	}
+}
+
+func TestDeferredToolLoadingAndReferencesReachTheWire(t *testing.T) {
+	tools := []llm.ToolSchema{
+		{Name: "active_tool", Description: "active", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "deferred_tool", Description: "deferred", InputSchema: json.RawMessage(`{"type":"object"}`), Deferred: true},
+	}
+	msgs := []llm.Message{
+		userMsg("hi"),
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			llm.ToolCallBlock{ID: "toolu_1", Name: "active_tool", Arguments: json.RawMessage(`{}`)},
+		}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "toolu_1", Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "activated"},
+				llm.ToolReferenceBlock{ToolName: "deferred_tool"},
+			}},
+		}},
+	}
+
+	t.Run("supported model emits defer_loading and tool_reference", func(t *testing.T) {
+		adapter, server := adapterFor(t, minimalStream)
+		stream, err := adapter.Stream(adaptertest.Ctx(), llm.Request{
+			Model: "claude-opus-5-5", MaxTokens: 100, Tools: tools, Messages: msgs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := adaptertest.Drain(stream); err != nil {
+			t.Fatal(err)
+		}
+		body := server.Requests()[0]
+		if !strings.Contains(body, `"name":"deferred_tool","description":"deferred","input_schema":{"type":"object"},"defer_loading":true`) {
+			t.Errorf("deferred tool missing defer_loading:true:\n%s", body)
+		}
+		if strings.Contains(body, `"name":"active_tool","description":"active","input_schema":{"type":"object"},"defer_loading"`) {
+			t.Errorf("active tool unexpectedly emitted defer_loading:\n%s", body)
+		}
+		if !strings.Contains(body, `{"type":"tool_reference","tool_name":"deferred_tool"}`) {
+			t.Errorf("tool_result missing tool_reference block:\n%s", body)
+		}
+		assertWireIsValid(t, body)
+	})
+
+	t.Run("unsupported model strips defer_loading and tool_reference", func(t *testing.T) {
+		for _, model := range []string{"claude-sonnet-5", "claude-haiku-4-5"} {
+			t.Run(model, func(t *testing.T) {
+				adapter, server := adapterFor(t, minimalStream)
+				stream, err := adapter.Stream(adaptertest.Ctx(), llm.Request{
+					Model: model, MaxTokens: 100, Tools: tools, Messages: msgs,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := adaptertest.Drain(stream); err != nil {
+					t.Fatal(err)
+				}
+				body := server.Requests()[0]
+				if strings.Contains(body, `"defer_loading"`) {
+					t.Errorf("%s leaked defer_loading onto the wire:\n%s", model, body)
+				}
+				if strings.Contains(body, `"tool_reference"`) {
+					t.Errorf("%s leaked tool_reference onto the wire:\n%s", model, body)
+				}
+				assertWireIsValid(t, body)
+			})
+		}
+	})
 }

@@ -50,21 +50,21 @@ var catalogue = llm.Catalogue{
 		Provider: Name, Model: "claude-fable-5-1",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-opus-5-5": {
 		Provider: Name, Model: "claude-opus-5-5",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-sonnet-5-5": {
 		Provider: Name, Model: "claude-sonnet-5-5",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-haiku-5-5": {
@@ -73,21 +73,21 @@ var catalogue = llm.Catalogue{
 		// and reasons; its price steps up above a 100K-token prompt (see prices).
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-opus-5": {
 		Provider: Name, Model: "claude-opus-5",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-opus-4-8": {
 		Provider: Name, Model: "claude-opus-4-8",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-sonnet-5": {
@@ -101,7 +101,7 @@ var catalogue = llm.Catalogue{
 		Provider: Name, Model: "claude-fable-5",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-haiku-4-5": {

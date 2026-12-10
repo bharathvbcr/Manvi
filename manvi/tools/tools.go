@@ -880,8 +880,14 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 					}
 					b.Data = append([]byte(nil), b.Data...)
 					owned = append(owned, b)
+				case llm.ToolReferenceBlock:
+					if b.ToolName == "" {
+						result = Errorf("tool result has an empty tool reference")
+						return
+					}
+					owned = append(owned, b)
 				default:
-					result = Errorf("tool result content must be text or image")
+					result = Errorf("tool result content must be text, image, or tool reference")
 					return
 				}
 			}

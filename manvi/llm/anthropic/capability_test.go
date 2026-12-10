@@ -363,3 +363,31 @@ func TestCapabilityAgreesWithValidateRequestAboutSampling(t *testing.T) {
 		}
 	}
 }
+
+func TestDeferredToolsCapability(t *testing.T) {
+	want := map[string]bool{
+		"claude-fable-5-1":  true,
+		"claude-opus-5-5":   true,
+		"claude-sonnet-5-5": true,
+		"claude-haiku-5-5":  true,
+		"claude-opus-5":     true,
+		"claude-opus-4-8":   true,
+		"claude-fable-5":    true,
+		"claude-sonnet-5":   false,
+		"claude-haiku-4-5":  false,
+	}
+	for _, model := range Models() {
+		c, ok := Capability(model)
+		if !ok {
+			t.Fatalf("%s is listed but not served", model)
+		}
+		exp, listed := want[model]
+		if !listed {
+			t.Errorf("%s has no expected SupportsDeferredTools entry in this test", model)
+			continue
+		}
+		if c.SupportsDeferredTools != exp {
+			t.Errorf("%s: SupportsDeferredTools = %v, want %v", model, c.SupportsDeferredTools, exp)
+		}
+	}
+}
