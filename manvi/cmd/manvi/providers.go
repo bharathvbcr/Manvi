@@ -67,19 +67,19 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		if err := applyWebSearch(adapter, reg); err != nil {
 			return nil, err
 		}
-		return meterAnthropic(ctx, adapter)
+		return meterProvider(ctx, adapter)
 	case xai.Name:
 		base, _, err := reg.String(flags.LLMXAIBaseURL)
 		if err != nil {
 			return nil, err
 		}
-		return xai.New(base, resolve), nil
+		return meterProvider(ctx, xai.New(base, resolve))
 	case gemini.Name:
 		base, _, err := reg.String(flags.LLMGeminiBaseURL)
 		if err != nil {
 			return nil, err
 		}
-		return gemini.New(base, resolve), nil
+		return meterProvider(ctx, gemini.New(base, resolve))
 	case local.Name:
 		cfg, err := localConfig(reg)
 		if err != nil {
@@ -87,6 +87,7 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		}
 		var adapterCredential func() (credentials.Secret, error)
 		cfg.BaseURL, adapterCredential = resolveLocalEndpoint(ctx, reg, cfg.BaseURL, resolve, notes, preferredModel)
+		// Local models are explicitly zero-cost so USD caps never block them.
 		return local.New(cfg, adapterCredential), nil
 	default:
 		return nil, fmt.Errorf("unknown provider %q (%s)", name, strings.Join(providerNames(), ", "))
@@ -122,20 +123,6 @@ func buildTeamRegistry(ctx context.Context, reg *flags.Registry, resolver *crede
 		}
 		if err := registry.Register(p); err != nil {
 			return nil, err
-		}
-	}
-	if strings.TrimSpace(os.Getenv(envAnthropicBudget)) != "" {
-		var unmetered []string
-		for _, name := range registry.Names() {
-			if name != anthropic.Name {
-				unmetered = append(unmetered, name)
-			}
-		}
-		if len(unmetered) > 0 && notes != nil {
-			if _, err := fmt.Fprintf(notes, "manvi: %s caps anthropic spend only; children on %s are not metered by it\n",
-				envAnthropicBudget, strings.Join(unmetered, ", ")); err != nil {
-				return nil, err
-			}
 		}
 	}
 	var errs []error
