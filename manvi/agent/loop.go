@@ -1239,7 +1239,8 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		tally, err := l.dispatchCalls(ctx, &out, calls)
 		if err != nil {
 			if tally.ran > 0 {
-				l.chargeStep(&out, len(calls), tally)
+				// Calls ran, so the step was not malformed-only.
+				l.chargeStep(&out, len(calls), tally, false, false)
 			}
 			return l.endedByError(ctx, &out, err)
 		}

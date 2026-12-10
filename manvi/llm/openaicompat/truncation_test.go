@@ -477,7 +477,7 @@ func TestRepairUnwrapsStringifiedObjectArgumentsOnce(t *testing.T) {
 
 	t.Run("fallback refuses triple-encoded arguments", func(t *testing.T) {
 		payload := `<tool_call>{"name":"grep","arguments":"\"{\\\"pattern\\\":\\\"foo\\\"}\""}</tool_call>`
-		_, calls, _ := extractFallbackToolCalls(payload, offered("grep"))
+		_, calls, _, _ := extractFallbackToolCalls(payload, offered("grep"))
 		if len(calls) != 0 {
 			t.Fatalf("fallback unwrapped twice and recovered %d call(s): %s", len(calls), calls[0].Arguments)
 		}

@@ -151,7 +151,7 @@ func TestMCPToolsEnforceServerTimeoutUnderLongTurnDeadline(t *testing.T) {
 			defer cancel()
 
 			start := time.Now()
-			res := f.pipe.Run(turnCtx, tools.Call{
+			res, err := f.pipe.Run(turnCtx, tools.Call{
 				ID:        "c1",
 				Name:      tc.tool,
 				Arguments: raw,
@@ -160,6 +160,9 @@ func TestMCPToolsEnforceServerTimeoutUnderLongTurnDeadline(t *testing.T) {
 
 			if turnCtx.Err() != nil {
 				t.Fatalf("parent 30m turn context expired unexpectedly: %v", turnCtx.Err())
+			}
+			if err != nil {
+				t.Fatalf("%s: pipeline Run returned error: %v", tc.name, err)
 			}
 			if elapsed > 3*time.Second {
 				t.Errorf("%s took %s, expected server timeout near 150ms", tc.name, elapsed)
