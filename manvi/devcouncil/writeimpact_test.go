@@ -23,7 +23,7 @@ type stubIndex struct {
 }
 
 func statusDoc(generation int, fresh bool) string {
-	return fmt.Sprintf(`{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+	return fmt.Sprintf(`{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,`+
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
 		`"generation_id":%d,"node_count":10,"edge_count":20,"is_fresh":%t,`+
 		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`, generation, fresh)
@@ -388,7 +388,7 @@ func TestWriteImpactSurfacesWalkIncompleteUnresolvedNamesakesAndCoverageGaps(t *
 	f := newFixture(t)
 	checkedOut(t, f)
 	s := newStubIndex(t, f, 6, true)
-	s.set(t, "status", `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+	s.set(t, "status", `{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,`+
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
 		`"generation_id":6,"node_count":10,"edge_count":20,"is_fresh":true,`+
 		`"coverage_gaps":{"call_blind":{"total":2,"shown":2,"truncated":false,"paths":[]},"parse_failed":{"total":0,"shown":0,"truncated":false,"paths":[]}},`+

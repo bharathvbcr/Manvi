@@ -86,7 +86,7 @@ type scriptedDevmap struct {
 const devmapOneTest = `{"items":[{"path":"pkg/a_test.go","depth":1}],"resolution":"Available","shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":3}`
 
 func freshDevmapStatus() *mapclient.Status {
-	return &mapclient.Status{DBPath: "db", HostContractVersion: 1, SchemaVersion: 26, ExpectedSchemaVersion: 26,
+	return &mapclient.Status{DBPath: "db", HostContractVersion: 2, SchemaVersion: 26, ExpectedSchemaVersion: 26,
 		SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 7, IsFresh: true,
 		Capabilities: map[string]any{"affected": true}}
 }

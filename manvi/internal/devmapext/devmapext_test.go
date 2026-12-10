@@ -94,7 +94,7 @@ func TestRunEnforcesBoundsAndProcessGroupTimeout(t *testing.T) {
 		t.Skip("uses #!/bin/sh stub")
 	}
 	dir := t.TempDir()
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+	statusJSON := `{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,` +
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
 		`"generation_id":3,"node_count":1,"edge_count":1,"is_fresh":true}`
 

@@ -64,8 +64,11 @@ under **Unreleased** in the same commit as the code.
   `safefile.IsReparseDirEntry`, which the sandbox and devcouncil file tools
   (#166) need, and `flags.DeclareRuntimeEnv` / `flags.IsRuntimeEnv`
   (`83e0c88f`), with which `flags.NewHarnessRegistry` accepts a consumer's
-  `MANVI_*` runtime variables instead of refusing them as unknown. Workbench
-  schema moves 17 to 18 (optional structured
+  `MANVI_*` runtime variables instead of refusing them as unknown. Its devmap
+  client requires devmap host contract 2 (was 1), so `devmap.query` refuses a
+  devmap binary whose status reports contract 1, and it reads `devmap status`
+  from the CLI, once per call, rather than from the warm `devmap mcp` session.
+  Workbench schema moves 17 to 18 (optional structured
   `owner_account_id` assignee; a schema 17 host refuses an upgraded profile)
   and the devmap store 30 to 34 (minimum reader stays 30); dc-store stays 11,
   and the docs schema re-read gate is re-read at the new pin. The pin must
