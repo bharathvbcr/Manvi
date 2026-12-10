@@ -10,8 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
@@ -73,6 +75,8 @@ const (
 	maxRigorHealthOutput = 64 << 10
 	// maxRigorStderr bounds diagnostics, which travel on an error string.
 	maxRigorStderr = 64 << 10
+	// rigorStderrEchoLimit bounds how much of the verifier's stderr an error carries.
+	rigorStderrEchoLimit = 512
 	// maxPatchReadBytes bounds how large a file patchFile will pull into
 	// memory for a read-modify-write.
 	maxPatchReadBytes = 64 << 20
@@ -232,10 +236,14 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 	if c.Binary == "" {
 		return nil, errors.New("no dcverify binary configured")
 	}
+	encodedPlanned, err := encodePlanned(planned)
+	if err != nil {
+		return nil, err
+	}
 	timeout, lean := c.deadline(diff)
 	// Planned paths are newline-separated so one containing a comma or a space
 	// survives the boundary intact.
-	args := []string{"check", "--planned", strings.Join(planned, "\n")}
+	args := []string{"check", "--planned", encodedPlanned}
 	if coverage != "" {
 		args = append(args, "--coverage", coverage)
 	}
@@ -262,10 +270,15 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 
 	var out rigorResult
 	if err := json.Unmarshal(bytes.TrimSpace(res.stdout), &out); err != nil {
+		// Neither stream is echoed whole. The verifier reads a diff that may
+		// hold a credential, and what it printed instead of JSON is not known
+		// to be free of it; the error reaches the agent and the JSON report.
+		// A bounded head of stderr stays, because that is where the verifier's
+		// own diagnostics (a panic message) go, and the sizes say the rest.
 		if runErr != nil {
-			return nil, fmt.Errorf("verifier failed: %w (stderr: %s)", runErr, bytes.TrimSpace(res.stderr))
+			return nil, fmt.Errorf("verifier failed: %w (stderr, %d bytes: %s)", runErr, len(res.stderr), boundedHead(res.stderr, rigorStderrEchoLimit))
 		}
-		return nil, fmt.Errorf("verifier returned unparseable output: %w (%q)", err, res.stdout)
+		return nil, fmt.Errorf("verifier returned unparseable output: %w (%d bytes on stdout)", err, len(res.stdout))
 	}
 	if !out.OK {
 		reason := out.Error
@@ -274,7 +287,127 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 		}
 		return nil, errors.New(reason)
 	}
+	if err := validateRigorResult(&out, coverage != ""); err != nil {
+		return nil, err
+	}
 	return &out, nil
+}
+
+// encodePlanned renders the planned paths for the `--planned` flag, which
+// separates them by newline.
+//
+// A path containing a line break cannot be represented: dcverify splits
+// `--planned` with `value.lines()`, which would silently split one path into
+// two patterns and misclassify planned files as orphans.
+func encodePlanned(planned []string) (string, error) {
+	for _, path := range planned {
+		if strings.ContainsAny(path, "\n\r") {
+			return "", fmt.Errorf(
+				"planned path %q contains a line break, which the verifier's path list cannot carry",
+				path)
+		}
+	}
+	return strings.Join(planned, "\n"), nil
+}
+
+// boundedHead is the first limit bytes of b, trimmed and cut on a rune
+// boundary, marked when it was cut.
+func boundedHead(b []byte, limit int) string {
+	b = bytes.TrimSpace(b)
+	if len(b) <= limit {
+		return string(b)
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return string(b[:cut]) + "…"
+}
+
+// validateRigorResult refuses a reply that said ok but violates the verifier
+// wire contract (unknown gates or severities, non-positive line numbers,
+// non-repository-relative paths, inconsistent scope counts, or impossible
+// coverage measurements).
+func validateRigorResult(out *rigorResult, coverageMeasured bool) error {
+	for _, finding := range out.Findings {
+		switch finding.Gate {
+		case "stub_detection", "secret_scan", "assert_free_test", "skipped_test",
+			"runner_hijack", "lean_tcb", "stub_allowed":
+		default:
+			return fmt.Errorf(
+				"verifier reported a finding from gate %q, which this client cannot map to a gap; "+
+					"a gate added there must be added here in the same change or its findings vanish",
+				finding.Gate)
+		}
+		switch finding.Severity {
+		case "blocking", "advisory":
+		default:
+			return fmt.Errorf("finding from %s carries severity %q, which is neither %q nor %q",
+				finding.Gate, finding.Severity, "blocking", "advisory")
+		}
+		if err := safefile.ValidRepoPath(finding.Path); err != nil {
+			return fmt.Errorf("finding path: %w", err)
+		}
+		if finding.Line < 1 {
+			return fmt.Errorf("finding in %s carries line number %d, which names no line",
+				finding.Path, finding.Line)
+		}
+	}
+
+	if out.Files < 0 {
+		return fmt.Errorf("verifier reported %d files, which is not a count", out.Files)
+	}
+	if total := len(out.InScope) + len(out.Orphans); total != out.Files {
+		return fmt.Errorf(
+			"verifier counted %d files but classified %d (%d in scope, %d orphaned); "+
+				"every changed file belongs to exactly one of the two",
+			out.Files, total, len(out.InScope), len(out.Orphans))
+	}
+	for _, group := range []struct {
+		label string
+		paths []string
+	}{
+		{"in-scope", out.InScope},
+		{"orphan", out.Orphans},
+		{"unmeasured", out.CoverageUnmeasured},
+		{"untouched planned", out.UntouchedPlanned},
+	} {
+		for _, path := range group.paths {
+			if err := safefile.ValidRepoPath(path); err != nil {
+				return fmt.Errorf("%s path: %w", group.label, err)
+			}
+		}
+	}
+
+	if !coverageMeasured && len(out.CoverageGaps) > 0 {
+		return fmt.Errorf(
+			"verifier reported %d coverage gaps without a coverage profile; nothing was "+
+				"measured, so nothing could be found uncovered", len(out.CoverageGaps))
+	}
+	for _, gap := range out.CoverageGaps {
+		if err := safefile.ValidRepoPath(gap.Path); err != nil {
+			return fmt.Errorf("coverage gap path: %w", err)
+		}
+		if gap.AddedLines < 1 {
+			return fmt.Errorf("coverage gap in %s reports %d added lines, so there was nothing to cover",
+				gap.Path, gap.AddedLines)
+		}
+		if len(gap.UncoveredLines) == 0 {
+			return fmt.Errorf("coverage gap in %s lists no uncovered line, so it is not a gap", gap.Path)
+		}
+		if len(gap.UncoveredLines) > gap.AddedLines {
+			return fmt.Errorf(
+				"coverage gap in %s reports %d uncovered lines out of %d added; a covered "+
+					"proportion above one is not a measurement",
+				gap.Path, len(gap.UncoveredLines), gap.AddedLines)
+		}
+		for _, line := range gap.UncoveredLines {
+			if line < 1 {
+				return fmt.Errorf("coverage gap in %s names line %d, which names no line", gap.Path, line)
+			}
+		}
+	}
+	return nil
 }
 
 // available reports whether the verifier can be reached, by asking it to
@@ -299,7 +432,7 @@ func (c rigorClient) available(ctx context.Context) error {
 	var health struct {
 		OK            bool   `json:"ok"`
 		Verifier      string `json:"verifier"`
-		SchemaVersion int    `json:"schema_version"`
+		SchemaVersion *int   `json:"schema_version"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(out), &health); err != nil {
 		return fmt.Errorf("unparseable health reply: %w", err)
@@ -307,9 +440,13 @@ func (c rigorClient) available(ctx context.Context) error {
 	if !health.OK || health.Verifier != "dc-verify" {
 		return fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Verifier, "dc-verify")
 	}
-	if health.SchemaVersion != rigorSchemaVersion {
+	if health.SchemaVersion == nil {
+		return fmt.Errorf("%s reported no schema_version, so this harness cannot tell whether it "+
+			"speaks schema %d", c.Binary, rigorSchemaVersion)
+	}
+	if *health.SchemaVersion != rigorSchemaVersion {
 		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
-			c.Binary, health.SchemaVersion, rigorSchemaVersion)
+			c.Binary, *health.SchemaVersion, rigorSchemaVersion)
 	}
 	return nil
 }
