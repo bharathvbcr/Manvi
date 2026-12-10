@@ -5,14 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
@@ -27,38 +34,64 @@ const contractPath = "../../contracts/serve.ops.schema.json"
 // contract gives them. The map is the only hand-kept part of the contract; the
 // field sets are read from the Go types themselves.
 var contractTypes = map[string]reflect.Type{
+	// Wire envelopes.
+	"Request":  reflect.TypeFor[Request](),
+	"Response": reflect.TypeFor[Response](),
+	"Error":    reflect.TypeFor[Error](),
+	"RawJSON":  reflect.TypeFor[json.RawMessage](),
+	"OKResult": reflect.TypeFor[okResult](),
+	// Always-served core plane.
 	"HelloParams":        reflect.TypeFor[HelloParams](),
 	"HelloResult":        reflect.TypeFor[HelloResult](),
 	"OpLimit":            reflect.TypeFor[OpLimit](),
-	"DevmapStatusParams": reflect.TypeFor[devmapStatusParams](),
-	"DevmapQueryParams":  reflect.TypeFor[devmapQueryParams](),
-	"RefineParams":       reflect.TypeFor[refineRequest](),
 	"FileCheckParams":    reflect.TypeFor[FileCheckParams](),
 	"CommandCheckParams": reflect.TypeFor[CommandCheckParams](),
 	"HostScope":          reflect.TypeFor[HostScope](),
-	"ManagedPrepared":    reflect.TypeFor[ManagedPrepared](),
-	"ManagedRun":         reflect.TypeFor[managedRun](),
-	"GapScanParams":      reflect.TypeFor[GapScanParams](),
-	"GapScanReadParams":  reflect.TypeFor[GapScanReadParams](),
-	"ScanView":           reflect.TypeFor[ScanView](),
-	"VerifyTaskParams":   reflect.TypeFor[VerifyTaskParams](),
-	"VerifyGetParams":    reflect.TypeFor[VerifyGetParams](),
-	"VerifyResult":       reflect.TypeFor[VerifyResult](),
-	"SuggestParams":      reflect.TypeFor[SuggestParams](),
-	"SuggestResult":      reflect.TypeFor[SuggestResult](),
-	"OrganizeParams":     reflect.TypeFor[OrganizeParams](),
-	"OrganizeResult":     reflect.TypeFor[OrganizeResult](),
-	// The harness plane. PrepareParams and PrepareResult are the chat plane's
-	// existing shapes, declared here for the first time so that the optional
-	// harness_digest and prefix_moved fields are part of what a host mirrors.
+	"PolicyDecision":     reflect.TypeFor[policy.Decision](),
+	"ProbeParams":        reflect.TypeFor[ProbeParams](),
+	"ProbeResult":        reflect.TypeFor[ProbeResult](),
+	"ScanParams":         reflect.TypeFor[ScanParams](),
+	"ScanResult":         reflect.TypeFor[ScanResult](),
+	"PrepareParams":      reflect.TypeFor[PrepareParams](),
+	"PrepareResult":      reflect.TypeFor[PrepareResult](),
+	"SettleParams":       reflect.TypeFor[SettleParams](),
+	"SettleResult":       reflect.TypeFor[SettleResult](),
+	"ForgetParams":       reflect.TypeFor[ForgetParams](),
+	"ForgetResult":       reflect.TypeFor[ForgetResult](),
+	// Devmap plane.
+	"DevmapStatusParams": reflect.TypeFor[devmapStatusParams](),
+	"DevmapStatusResult": reflect.TypeFor[mapclient.Status](),
+	"DevmapQueryParams":  reflect.TypeFor[devmapQueryParams](),
+	"DevmapQueryResult":  reflect.TypeFor[mapclient.AdvancedResult](),
+	// Workbench Go-owned ops.
+	"EnhancementConfiguration":  reflect.TypeFor[EnhancementConfiguration](),
+	"EnhancementGenerateParams": reflect.TypeFor[generationRequest](),
+	"AutomaticStatus":           reflect.TypeFor[AutomaticStatus](),
+	"RefineParams":              reflect.TypeFor[refineRequest](),
+	"RefineResult":              reflect.TypeFor[RefineResult](),
+	"ManagedPrepareParams":      reflect.TypeFor[ManagedPrepareParams](),
+	"ManagedPrepared":           reflect.TypeFor[ManagedPrepared](),
+	"ManagedRun":                reflect.TypeFor[managedRun](),
+	"ManagedActivateParams":     reflect.TypeFor[managedActivateParams](),
+	"ManagedStopParams":         reflect.TypeFor[managedStopParams](),
+	"ManagedWakeParams":         reflect.TypeFor[managedWakeParams](),
+	"ManagedFollowParams":       reflect.TypeFor[managedFollowParams](),
+	"ManagedFollowResult":       reflect.TypeFor[followResult](),
+	"ManagedContinueParams":     reflect.TypeFor[ManagedContinueParams](),
+	"ManagedContinueResult":     reflect.TypeFor[ManagedContinueResult](),
+	"GapScanParams":             reflect.TypeFor[GapScanParams](),
+	"GapScanReadParams":         reflect.TypeFor[GapScanReadParams](),
+	"ScanView":                  reflect.TypeFor[ScanView](),
+	"VerifyTaskParams":          reflect.TypeFor[VerifyTaskParams](),
+	"VerifyGetParams":           reflect.TypeFor[VerifyGetParams](),
+	"VerifyResult":              reflect.TypeFor[VerifyResult](),
+	"SuggestParams":             reflect.TypeFor[SuggestParams](),
+	"SuggestResult":             reflect.TypeFor[SuggestResult](),
+	"OrganizeParams":            reflect.TypeFor[OrganizeParams](),
+	"OrganizeResult":            reflect.TypeFor[OrganizeResult](),
+	// The harness plane.
 	"HarnessResolveParams": reflect.TypeFor[HarnessResolveParams](),
 	"HarnessResolveResult": reflect.TypeFor[HarnessResolveResult](),
-	"ManagedPrepareParams": reflect.TypeFor[ManagedPrepareParams](),
-	// The managed follow-up op: work.runs.managed.continue.
-	"ManagedContinueParams": reflect.TypeFor[ManagedContinueParams](),
-	"ManagedContinueResult": reflect.TypeFor[ManagedContinueResult](),
-	"PrepareParams":         reflect.TypeFor[PrepareParams](),
-	"PrepareResult":         reflect.TypeFor[PrepareResult](),
 	// The ops of a socket-served server (`manvi serve --listen`): serve.status,
 	// serve.stop_all and serve.takeover.
 	"ServeStatusResult":   reflect.TypeFor[ServeStatusResult](),
@@ -71,6 +104,122 @@ var contractTypes = map[string]reflect.Type{
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
 }
 
+// contractOpSpec binds a served operation to its parameter and result type
+// names in contractTypes, or marks it as an opaque passthrough to a downstream
+// service (such as dc-store).
+type contractOpSpec struct {
+	Params      string `json:"params,omitempty"`
+	Result      string `json:"result,omitempty"`
+	Passthrough string `json:"passthrough,omitempty"`
+}
+
+// contractOperations maps every Go-owned operation (all 8 always ops and all 25
+// Go-owned optional ops) to its parameter and result types. The remaining 58
+// passthrough work.* ops are added dynamically from store.WorkbenchMethods().
+var contractOperations = map[string]contractOpSpec{
+	// Always ops (8).
+	OpHello:              {Params: "HelloParams", Result: "HelloResult"},
+	OpPolicyCheckFile:    {Params: "FileCheckParams", Result: "PolicyDecision"},
+	OpPolicyCheckCommand: {Params: "CommandCheckParams", Result: "PolicyDecision"},
+	OpCapabilityProbe:    {Params: "ProbeParams", Result: "ProbeResult"},
+	OpLocalScan:          {Params: "ScanParams", Result: "ScanResult"},
+	OpChatPrepare:        {Params: "PrepareParams", Result: "PrepareResult"},
+	OpChatSettle:         {Params: "SettleParams", Result: "SettleResult"},
+	OpChatForget:         {Params: "ForgetParams", Result: "ForgetResult"},
+	// Go-owned optional ops (25).
+	OpDevmapStatus:                    {Params: "DevmapStatusParams", Result: "DevmapStatusResult"},
+	OpDevmapQuery:                     {Params: "DevmapQueryParams", Result: "DevmapQueryResult"},
+	OpHarnessResolve:                  {Params: "HarnessResolveParams", Result: "HarnessResolveResult"},
+	OpServeStatus:                     {Result: "ServeStatusResult"},
+	OpServeStopAll:                    {Params: "ServeStopAllParams", Result: "ServeStopAllResult"},
+	OpServeTakeover:                   {Result: "ServeTakeoverResult"},
+	OpWorkAssistComplete:              {Params: "AssistCompleteParams", Result: "AssistCompleteResult"},
+	"work.enhancements.configuration": {Result: "EnhancementConfiguration"},
+	"work.enhancements.generate":      {Params: "EnhancementGenerateParams", Result: "RawJSON"},
+	OpWorkRefine:                      {Params: "RefineParams", Result: "RefineResult"},
+	"work.enhancements.wake":          {Result: "AutomaticStatus"},
+	"work.enhancements.worker":        {Result: "AutomaticStatus"},
+	"work.runs.managed.activate":      {Params: "ManagedActivateParams", Result: "RawJSON"},
+	opManagedContinue:                 {Params: "ManagedContinueParams", Result: "ManagedContinueResult"},
+	opManagedFollow:                   {Params: "ManagedFollowParams", Result: "ManagedFollowResult"},
+	"work.runs.managed.prepare":       {Params: "ManagedPrepareParams", Result: "ManagedPrepared"},
+	"work.runs.managed.stop":          {Params: "ManagedStopParams", Result: "OKResult"},
+	opManagedWake:                     {Params: "ManagedWakeParams", Result: "OKResult"},
+	OpScanCancel:                      {Params: "GapScanReadParams", Result: "ScanView"},
+	OpScanGaps:                        {Params: "GapScanParams", Result: "ScanView"},
+	OpScanGet:                         {Params: "GapScanReadParams", Result: "ScanView"},
+	OpTasksOrganize:                   {Params: "OrganizeParams", Result: "OrganizeResult"},
+	OpTasksSuggest:                    {Params: "SuggestParams", Result: "SuggestResult"},
+	OpVerifyGet:                       {Params: "VerifyGetParams", Result: "VerifyResult"},
+	OpVerifyTask:                      {Params: "VerifyTaskParams", Result: "VerifyResult"},
+}
+
+// contractErrorCodes is the canonical sorted list of all E_* wire error codes
+// defined in manvi/serve. Verified against the AST of manvi/serve/*.go.
+var contractErrorCodes = []string{
+	ErrBadRequest,
+	ErrBadRoot,
+	ErrBusy,
+	ErrContinueLimit,
+	ErrContinuePending,
+	ErrContinueRate,
+	ErrContinueUnresolved,
+	ErrContinueUnsupported,
+	ErrControllerBusy,
+	ErrDependency,
+	ErrHarnessBusy,
+	ErrHarnessMaterialise,
+	ErrHarnessNotFound,
+	ErrHarnessRefused,
+	ErrInternal,
+	ErrNotServed,
+	ErrProviderAuth,
+	ErrRunEnded,
+	ErrTooLarge,
+	ErrTurnInFlight,
+	ErrUnreachable,
+}
+
+// contractTypeEnums records closed string enum domains by Go reflect.Type.
+var contractTypeEnums = map[reflect.Type][]string{
+	reflect.TypeFor[policy.Action]():   {string(policy.Allow), string(policy.Warn), string(policy.Deny)},
+	reflect.TypeFor[policy.Severity](): {string(policy.Hard), string(policy.Soft), string(policy.WarnSeverity), string(policy.None)},
+	reflect.TypeFor[Posture]():         {string(PostureDevCouncil), string(PostureHost)},
+	reflect.TypeFor[mapclient.QueryKind](): {
+		string(mapclient.QueryExplore),
+		string(mapclient.QueryImpact),
+		string(mapclient.QueryTrace),
+		string(mapclient.QueryAffected),
+		string(mapclient.QueryAskEvidence),
+		string(QueryBlast),
+		string(QuerySuspects),
+		string(QuerySkeleton),
+		string(QueryLiterals),
+		string(QueryDocDrift),
+		string(QueryRoutes),
+		string(QueryAPIImpact),
+		string(QueryCypher),
+		string(QueryPreview),
+	},
+}
+
+type fieldKey struct {
+	owner reflect.Type
+	name  string
+}
+
+// contractFieldEnums records closed string enum domains for plain string fields
+// whose Go type is not a distinct named enum type.
+var contractFieldEnums = map[fieldKey][]string{
+	{reflect.TypeFor[HelloResult](), "posture"}:         {string(PostureDevCouncil), string(PostureHost)},
+	{reflect.TypeFor[FileCheckParams](), "op"}:          {"create", "modify", "delete", "write"},
+	{reflect.TypeFor[WireMessage](), "role"}:            {"user", "assistant", "tool"},
+	{reflect.TypeFor[HarnessSpecRef](), "kind"}:         {"repo", "named", "inline"},
+	{reflect.TypeFor[ManagedContinueResult](), "state"}: {"delivered", "queued", "parked", "running", "unresolved", "ended"},
+	{reflect.TypeFor[ScanView](), "state"}:              {scanRunning, scanDone, scanDeadline, scanCancelled, scanFailed},
+	{reflect.TypeFor[RefineGround](), "status"}:         {"grounded", "unavailable", "no_symbols"},
+}
+
 // noServerControl stands in for a socket server where the contract only needs
 // the ops it registers.
 type noServerControl struct{}
@@ -81,18 +230,22 @@ func (noServerControl) StopAll(context.Context, time.Duration) ServeStopAllResul
 }
 
 type contractField struct {
-	Type     string                    `json:"type"`
-	Required bool                      `json:"required"`
-	Nullable bool                      `json:"nullable,omitempty"`
-	Items    *contractField            `json:"items,omitempty"`
-	Fields   map[string]*contractField `json:"fields,omitempty"`
+	Type      string                    `json:"type"`
+	Required  bool                      `json:"required"`
+	OmitEmpty bool                      `json:"omitempty,omitempty"`
+	Nullable  bool                      `json:"nullable,omitempty"`
+	Enum      []string                  `json:"enum,omitempty"`
+	Items     *contractField            `json:"items,omitempty"`
+	Fields    map[string]*contractField `json:"fields,omitempty"`
 }
 
 type serveContract struct {
-	Comment  string                    `json:"$comment"`
-	Protocol int                       `json:"protocol"`
-	Ops      contractOps               `json:"ops"`
-	Types    map[string]*contractField `json:"types"`
+	Comment    string                    `json:"$comment"`
+	Protocol   int                       `json:"protocol"`
+	Ops        contractOps               `json:"ops"`
+	Operations map[string]contractOpSpec `json:"operations"`
+	Errors     []string                  `json:"errors"`
+	Types      map[string]*contractField `json:"types"`
 }
 
 type contractOps struct {
@@ -112,8 +265,13 @@ func describeType(t reflect.Type) *contractField {
 	switch {
 	case t == reflect.TypeFor[json.RawMessage]():
 		out.Type = "any"
+	case t.Kind() == reflect.Interface && t.NumMethod() == 0:
+		out.Type = "any"
 	case t.Kind() == reflect.String:
 		out.Type = "string"
+		if vals, ok := contractTypeEnums[t]; ok {
+			out.Enum = slices.Clone(vals)
+		}
 	case t.Kind() == reflect.Bool:
 		out.Type = "boolean"
 	case t.Kind() >= reflect.Float32 && t.Kind() <= reflect.Float64:
@@ -122,28 +280,100 @@ func describeType(t reflect.Type) *contractField {
 		out.Type = "integer"
 	case t.Kind() == reflect.Map:
 		out.Type = "map"
+		out.Nullable = true
 		out.Items = describeType(t.Elem())
 	case t.Kind() == reflect.Slice:
 		out.Type = "array"
+		out.Nullable = true
 		out.Items = describeType(t.Elem())
 	case t.Kind() == reflect.Struct:
 		out.Type = "object"
 		out.Fields = map[string]*contractField{}
-		for i := range t.NumField() {
-			f := t.Field(i)
-			tag, ok := f.Tag.Lookup("json")
-			if !f.IsExported() || tag == "-" || !ok {
-				continue
-			}
-			name, opts, _ := strings.Cut(tag, ",")
-			child := describeType(f.Type)
-			child.Required = !strings.Contains(opts, "omitempty")
-			out.Fields[name] = child
-		}
+		describeStructFields(t, out.Fields, false)
 	default:
 		panic("contract: unsupported wire type " + t.String())
 	}
 	return out
+}
+
+// describeStructFields populates dst with the JSON-visible fields of struct t.
+// Direct fields are recorded before anonymous embedded structs so outer fields
+// take precedence, matching encoding/json's promotion rules.
+func describeStructFields(t reflect.Type, dst map[string]*contractField, fromPointerEmbed bool) {
+	var embedded []reflect.StructField
+	for i := range t.NumField() {
+		f := t.Field(i)
+		tag, hasTag := f.Tag.Lookup("json")
+		if tag == "-" {
+			continue
+		}
+		name, opts, _ := strings.Cut(tag, ",")
+		if f.Anonymous && name == "" {
+			ft := f.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				embedded = append(embedded, f)
+				continue
+			}
+		}
+		if !f.IsExported() || !hasTag {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		if _, exists := dst[name]; exists {
+			continue
+		}
+		child := describeType(f.Type)
+		omitEmpty := opts != "" && slices.Contains(strings.Split(opts, ","), "omitempty")
+		child.OmitEmpty = omitEmpty
+		child.Required = !omitEmpty
+		if fromPointerEmbed {
+			child.Required = false
+		}
+		applyContractTag(f, child)
+		if len(child.Enum) == 0 {
+			if vals, ok := contractFieldEnums[fieldKey{t, name}]; ok {
+				child.Enum = slices.Clone(vals)
+			}
+		}
+		dst[name] = child
+	}
+	for _, f := range embedded {
+		ft := f.Type
+		isPtr := fromPointerEmbed
+		if ft.Kind() == reflect.Pointer {
+			isPtr = true
+			ft = ft.Elem()
+		}
+		describeStructFields(ft, dst, isPtr)
+	}
+}
+
+// applyContractTag parses optional `contract:"..."` metadata on a struct field.
+// Supported tokens (comma-separated):
+//   - optional: marks the field semantically optional regardless of omitempty
+//   - required: marks the field semantically required regardless of omitempty
+//   - enum=a|b|c: declares the closed string enum domain for the field
+func applyContractTag(f reflect.StructField, child *contractField) {
+	raw, ok := f.Tag.Lookup("contract")
+	if !ok || raw == "" {
+		return
+	}
+	for tok := range strings.SplitSeq(raw, ",") {
+		switch {
+		case tok == "optional":
+			child.Required = false
+		case tok == "required":
+			child.Required = true
+		case strings.HasPrefix(tok, "enum="):
+			vals := strings.Split(strings.TrimPrefix(tok, "enum="), "|")
+			child.Enum = vals
+		}
+	}
 }
 
 // opsOf reports the ops a server advertises in hello.
@@ -211,16 +441,55 @@ func currentContract(t *testing.T) serveContract {
 			optional = append(optional, op)
 		}
 	}
+	opsMap := make(map[string]contractOpSpec, len(full))
+	for op, spec := range contractOperations {
+		opsMap[op] = spec
+	}
+	for _, method := range store.WorkbenchMethods() {
+		op := "work." + method
+		if _, exists := opsMap[op]; exists {
+			t.Fatalf("passthrough op %q collides with Go-owned contractOperations entry", op)
+		}
+		opsMap[op] = contractOpSpec{Passthrough: "dc-store"}
+	}
+	errs := slices.Clone(contractErrorCodes)
+	slices.Sort(errs)
+
 	c := serveContract{
 		Comment: "Generated from the Go types in manvi/serve by TestServeContractMatchesGoTypes; " +
 			"regenerate with MANVI_UPDATE_CONTRACT=1. Hosts mirror it and fail when they send a " +
 			"field or name an op this file does not declare. Additive-only within a protocol version.",
-		Protocol: ProtocolVersion,
-		Ops:      contractOps{Always: always, Optional: optional},
-		Types:    map[string]*contractField{},
+		Protocol:   ProtocolVersion,
+		Ops:        contractOps{Always: always, Optional: optional},
+		Operations: opsMap,
+		Errors:     errs,
+		Types:      map[string]*contractField{},
 	}
 	for name, typ := range contractTypes {
 		c.Types[name] = describeType(typ)
+	}
+	// Verify 100% coverage: every served op has an operations entry, no stale
+	// op exists, and every referenced params/result type is declared in Types.
+	for _, op := range full {
+		spec, ok := c.Operations[op]
+		if !ok {
+			t.Errorf("served op %q has no entry in contractOperations or store.WorkbenchMethods()", op)
+			continue
+		}
+		if spec.Passthrough == "" && spec.Result == "" {
+			t.Errorf("op %q declares neither result type nor passthrough", op)
+		}
+		if spec.Params != "" && c.Types[spec.Params] == nil {
+			t.Errorf("op %q references undeclared params type %q", op, spec.Params)
+		}
+		if spec.Result != "" && c.Types[spec.Result] == nil {
+			t.Errorf("op %q references undeclared result type %q", op, spec.Result)
+		}
+	}
+	for op := range c.Operations {
+		if !slices.Contains(full, op) {
+			t.Errorf("operations entry %q is not advertised by any serve module", op)
+		}
 	}
 	return c
 }
@@ -443,4 +712,245 @@ func TestServeContractDeclaresScopeAllowedCommands(t *testing.T) {
 	if _, ok := scope.Fields["allowed_commands"]; !ok {
 		t.Fatal("HostScope does not declare allowed_commands")
 	}
+}
+
+func TestDescribeTypeEmbeddedStructs(t *testing.T) {
+	type innerBase struct {
+		BaseID string `json:"base_id"`
+		Shared string `json:"shared"`
+	}
+	type middle struct {
+		innerBase
+		Mid int `json:"mid,omitempty"`
+	}
+	type ptrEmbed struct {
+		PtrField string `json:"ptr_field"`
+	}
+	type outer struct {
+		middle
+		*ptrEmbed
+		Shared string `json:"shared,omitempty"`
+		Direct bool   `json:"direct"`
+	}
+
+	got := describeType(reflect.TypeFor[outer]())
+	if got.Type != "object" {
+		t.Fatalf("outer type = %q, want object", got.Type)
+	}
+	for _, want := range []struct {
+		name      string
+		typ       string
+		required  bool
+		omitEmpty bool
+	}{
+		{"base_id", "string", true, false},
+		{"mid", "integer", false, true},
+		{"ptr_field", "string", false, false},
+		{"shared", "string", false, true}, // outer overrides embedded innerBase.Shared
+		{"direct", "boolean", true, false},
+	} {
+		f, ok := got.Fields[want.name]
+		if !ok {
+			t.Errorf("missing flattened field %q", want.name)
+			continue
+		}
+		if f.Type != want.typ || f.Required != want.required || f.OmitEmpty != want.omitEmpty {
+			t.Errorf("field %q = {type:%q required:%t omitempty:%t}, want {type:%q required:%t omitempty:%t}",
+				want.name, f.Type, f.Required, f.OmitEmpty, want.typ, want.required, want.omitEmpty)
+		}
+	}
+
+	// Real wire type: RefineImpact embeds RefineCount anonymously.
+	impact := describeType(reflect.TypeFor[RefineImpact]())
+	for _, name := range []string{"total", "shown", "truncated", "walk_incomplete"} {
+		if impact.Fields[name] == nil {
+			t.Errorf("RefineImpact missing field %q (embedded RefineCount not flattened)", name)
+		}
+	}
+}
+
+func TestDescribeTypeNullableSlicesAndMaps(t *testing.T) {
+	type sample struct {
+		Items []string          `json:"items"`
+		Meta  map[string]string `json:"meta,omitempty"`
+		Raw   json.RawMessage   `json:"raw,omitempty"`
+	}
+	got := describeType(reflect.TypeFor[sample]())
+	if !got.Fields["items"].Nullable || got.Fields["items"].Type != "array" {
+		t.Errorf("slice field = %+v, want type=array nullable=true", got.Fields["items"])
+	}
+	if !got.Fields["meta"].Nullable || got.Fields["meta"].Type != "map" {
+		t.Errorf("map field = %+v, want type=map nullable=true", got.Fields["meta"])
+	}
+	if got.Fields["raw"].Type != "any" || got.Fields["raw"].Nullable {
+		t.Errorf("json.RawMessage field = %+v, want type=any nullable=false", got.Fields["raw"])
+	}
+}
+
+func TestDescribeTypeOptionalVsOmitEmpty(t *testing.T) {
+	type sample struct {
+		DefaultReq  string `json:"default_req"`
+		DefaultOpt  string `json:"default_opt,omitempty"`
+		ExplicitOpt int    `json:"explicit_opt" contract:"optional"`
+		ExplicitReq string `json:"explicit_req,omitempty" contract:"required"`
+	}
+	got := describeType(reflect.TypeFor[sample]())
+	for _, tc := range []struct {
+		name      string
+		required  bool
+		omitEmpty bool
+	}{
+		{"default_req", true, false},
+		{"default_opt", false, true},
+		{"explicit_opt", false, false},
+		{"explicit_req", true, true},
+	} {
+		f := got.Fields[tc.name]
+		if f.Required != tc.required || f.OmitEmpty != tc.omitEmpty {
+			t.Errorf("%s = {required:%t omitempty:%t}, want {required:%t omitempty:%t}",
+				tc.name, f.Required, f.OmitEmpty, tc.required, tc.omitEmpty)
+		}
+	}
+}
+
+func TestDescribeTypeEnums(t *testing.T) {
+	type tagged struct {
+		Mode string `json:"mode" contract:"enum=fast|thorough"`
+	}
+	gotTagged := describeType(reflect.TypeFor[tagged]())
+	if !slices.Equal(gotTagged.Fields["mode"].Enum, []string{"fast", "thorough"}) {
+		t.Errorf("tagged enum = %v, want [fast thorough]", gotTagged.Fields["mode"].Enum)
+	}
+
+	decision := describeType(reflect.TypeFor[policy.Decision]())
+	if !slices.Equal(decision.Fields["action"].Enum, []string{"allow", "warn", "deny"}) {
+		t.Errorf("policy.Decision.action enum = %v, want [allow warn deny]", decision.Fields["action"].Enum)
+	}
+	if !slices.Equal(decision.Fields["severity"].Enum, []string{"hard", "soft", "warn", "none"}) {
+		t.Errorf("policy.Decision.severity enum = %v, want [hard soft warn none]", decision.Fields["severity"].Enum)
+	}
+
+	hello := describeType(reflect.TypeFor[HelloResult]())
+	if !slices.Equal(hello.Fields["posture"].Enum, []string{"devcouncil", "host"}) {
+		t.Errorf("HelloResult.posture enum = %v, want [devcouncil host]", hello.Fields["posture"].Enum)
+	}
+}
+
+// TestServeContractCoversAllOpsEnvelopesAndErrorCodes verifies that the
+// committed contract covers all 8 always ops, all Go-owned optional ops, all
+// dc-store passthrough ops, Request/Response/Error envelopes, and every E_*
+// error code constant declared in manvi/serve/*.go.
+func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
+	raw, err := os.ReadFile(contractPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed serveContract
+	if err := json.Unmarshal(raw, &committed); err != nil {
+		t.Fatal(err)
+	}
+
+	// Envelopes.
+	for _, env := range []string{"Request", "Response", "Error"} {
+		if committed.Types[env] == nil {
+			t.Errorf("committed contract missing wire envelope type %q", env)
+		}
+	}
+
+	// All 8 always ops must have non-passthrough schemas.
+	if len(committed.Ops.Always) != 8 {
+		t.Errorf("ops.always count = %d, want 8: %v", len(committed.Ops.Always), committed.Ops.Always)
+	}
+	for _, op := range committed.Ops.Always {
+		spec, ok := committed.Operations[op]
+		if !ok {
+			t.Errorf("always op %q missing from operations map", op)
+			continue
+		}
+		if spec.Params == "" || committed.Types[spec.Params] == nil {
+			t.Errorf("always op %q missing params type %q", op, spec.Params)
+		}
+		if spec.Result == "" || committed.Types[spec.Result] == nil {
+			t.Errorf("always op %q missing result type %q", op, spec.Result)
+		}
+	}
+
+	// Every optional op is either Go-owned (with declared result type) or
+	// explicitly marked as an opaque dc-store passthrough.
+	var passthroughCount int
+	for _, op := range committed.Ops.Optional {
+		spec, ok := committed.Operations[op]
+		if !ok {
+			t.Errorf("optional op %q missing from operations map", op)
+			continue
+		}
+		if spec.Passthrough == "dc-store" {
+			passthroughCount++
+			continue
+		}
+		if spec.Result == "" || committed.Types[spec.Result] == nil {
+			t.Errorf("optional op %q missing result type %q", op, spec.Result)
+		}
+		if spec.Params != "" && committed.Types[spec.Params] == nil {
+			t.Errorf("optional op %q references undeclared params type %q", op, spec.Params)
+		}
+	}
+	if want := len(store.WorkbenchMethods()); passthroughCount != want {
+		t.Errorf("dc-store passthrough count = %d, want %d", passthroughCount, want)
+	}
+
+	// Every E_* constant declared in non-test manvi/serve/*.go files must be
+	// listed in committed.Errors.
+	declaredCodes := scanServeErrorCodes(t)
+	if !slices.Equal(committed.Errors, declaredCodes) {
+		t.Errorf("committed errors mismatch:\n got  %v\n want %v", committed.Errors, declaredCodes)
+	}
+}
+
+func scanServeErrorCodes(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	seen := map[string]struct{}{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for _, val := range vs.Values {
+					lit, ok := val.(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						continue
+					}
+					s, err := strconv.Unquote(lit.Value)
+					if err == nil && strings.HasPrefix(s, "E_") {
+						seen[s] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for code := range seen {
+		out = append(out, code)
+	}
+	slices.Sort(out)
+	return out
 }
