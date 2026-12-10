@@ -223,6 +223,10 @@ type tuiSession struct {
 	gate     *gate.Gate
 	native   *devcouncil.Registry
 	pipeline *tools.Registry
+	// dynamicTools holds the last dynamic turn's projected registry so
+	// consecutive dynamic turns preserve activated tools/groups without ever
+	// mutating the base s.pipeline. Cleared whenever a turn leaves dynamic mode.
+	dynamicTools *tools.Registry
 	// turn keeps what the per-turn skills and harness-spec resolution carries
 	// between turns: the faults of the last turn, so a standing condition is
 	// reported once and not on every turn of the session, and the roles a spec
@@ -1213,7 +1217,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		return errors.New("no model provider is attached to this session")
 	}
 
-	systemPrompt, subRunner, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
+	systemPrompt, subRunner, turnTools, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
 	if err != nil {
 		return err
 	}
@@ -1238,7 +1242,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(h.reg),
 		serialLookups:   serialLookupMode(h.reg),
-		log:             s.log, tools: s.pipeline,
+		log:             s.log, tools: turnTools,
 	})
 	if err != nil {
 		return err
@@ -1277,29 +1281,28 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 }
 
 // prepareTurn assembles what one submission's turn runs with — the system
-// prompt, recorded with any fault in its assembly, and the sub-agent runner
-// re-attached to the session's current provider, model and effort — and
-// returns the prompt, the runner and whether the turn is narrowed to the core
-// tools.
-func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, bool, error) {
+// prompt, recorded with any fault in its assembly, the projected turn-scoped
+// tool registry, and the sub-agent runner re-attached to the session's current
+// provider, model and effort — and returns the prompt, the runner, the turn
+// registry and whether the turn is narrowed to the core tools.
+func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, *tools.Registry, bool, error) {
 	coreOnly := coreToolsOnly(h.reg, at.provider.Name())
-	dynamic := dynamicToolsEnabled(h.reg, at.provider.Name())
-	if dynamic {
-		s.pipeline.EnableDynamic()
-	}
 	subRunner, caps := harnessFor(s.pipeline)
+	surface := buildTurnSurface(s.pipeline, coreOnly, dynamicToolsEnabled(h.reg, at.provider.Name()), s.dynamicTools)
+	turnTools := surface.tools
+	dynamic := surface.dynamic
 	promptOpts := PromptOptions{
 		Provider:           at.provider.Name(),
-		TaskToolsOffered:   taskToolsOffered(s.pipeline, coreOnly),
-		BatchOffered:       batchToolOffered(s.pipeline, coreOnly),
+		TaskToolsOffered:   taskToolsOffered(turnTools, coreOnly),
+		BatchOffered:       batchToolOffered(turnTools, coreOnly),
 		DynamicTools:       dynamic,
-		ActiveGroups:       s.pipeline.ActiveGroups(),
-		CodeMapAvailable:   codeMapAvailable(caps, s.pipeline, dynamic, coreOnly),
+		ActiveGroups:       turnTools.ActiveGroups(),
+		CodeMapAvailable:   codeMapAvailable(caps, turnTools, dynamic, coreOnly),
 		DocLookupAvailable: caps.DocLookup,
 		Areas:              caps.Areas,
 	}
 	spec := resolveTurnInputs(ctx, h.reg, turnInputs{
-		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: s.pipeline,
+		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: turnTools,
 	}, &s.turn, &promptOpts)
 	systemPrompt, promptReport, promptFaults := assemblePromptReported(h.reg, promptOpts)
 	// Surfaced in the transcript rather than on stderr. Under the alternate
@@ -1314,7 +1317,12 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	}
 	if err := recordPromptAssembly(s.log, promptReport, systemPrompt,
 		promptTokenBudget(h.reg, at.provider.Name()), spec); err != nil {
-		return "", nil, false, err
+		return "", nil, nil, false, err
+	}
+	if surface.dynamic {
+		s.dynamicTools = turnTools
+	} else {
+		s.dynamicTools = nil
 	}
 
 	// Re-attached on every submission rather than once at session start: the
@@ -1331,7 +1339,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			tiers:           at.tiers,
 			roster:          at.roster,
 			fallbacks:       at.fallbacks,
-			registry:        s.pipeline,
+			registry:        turnTools,
 			native:          s.native,
 			meter:           s.subMeter,
 			coreToolsOnly:   coreOnly,
@@ -1344,7 +1352,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			sink: h.sinkFor(sessionID),
 		})
 	}
-	return systemPrompt, subRunner, coreOnly, nil
+	return systemPrompt, subRunner, turnTools, coreOnly, nil
 }
 
 // reportTurn puts a finished turn's spend and outcome in front of the

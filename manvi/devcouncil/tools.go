@@ -417,7 +417,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Batchable: true,
 		},
 		{
-			Schema: schema("devcouncil_search_tools",
+			Schema: schema(tools.SearchToolName,
 				"Search registered tools by capability or keyword without loading full schemas into context. "+
 					"Returns names, groups, descriptions, and active state.",
 				`{"type":"object","properties":{"query":{"type":"string","description":"search query (e.g. 'subagent', 'nav', 'mcp', 'artifact', 'task')"}},"required":[]}`),

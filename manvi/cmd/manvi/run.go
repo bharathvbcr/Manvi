@@ -282,20 +282,20 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	}()
 
 	coreOnly := coreToolsOnly(reg, provider.Name())
-	dynamic := dynamicToolsEnabled(reg, provider.Name())
-	if dynamic {
-		pipeline.EnableDynamic()
-	}
 	// Read once, under the lock, before either the prompt or the runner needs
-	// it. Two lookups would be two chances to see different state.
+	// it. Two lookups would be two chances to see different state. Looked up on
+	// the base pipeline, which is the key rememberHarness recorded.
 	subRunner, caps := harnessFor(pipeline)
+	surface := buildTurnSurface(pipeline, coreOnly, dynamicToolsEnabled(reg, provider.Name()), nil)
+	turnTools := surface.tools
+	dynamic := surface.dynamic
 	promptOpts := PromptOptions{
 		Provider:         provider.Name(),
-		TaskToolsOffered: taskToolsOffered(pipeline, coreOnly),
-		BatchOffered:     batchToolOffered(pipeline, coreOnly),
+		TaskToolsOffered: taskToolsOffered(turnTools, coreOnly),
+		BatchOffered:     batchToolOffered(turnTools, coreOnly),
 		DynamicTools:     dynamic,
-		ActiveGroups:     pipeline.ActiveGroups(),
-		CodeMapAvailable: codeMapAvailable(caps, pipeline, dynamic, coreOnly),
+		ActiveGroups:     turnTools.ActiveGroups(),
+		CodeMapAvailable: codeMapAvailable(caps, turnTools, dynamic, coreOnly),
 		// No first-party fetch exists here, so this is false on any harness
 		// without an MCP server attached — and the prompt then says nothing
 		// about checking documentation rather than instructing work whose only
@@ -306,7 +306,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	}
 	var turn turnState
 	spec := resolveTurnInputs(ctx, reg, turnInputs{
-		skills: native, repoRead: native.RepoReader, root: native.Root(), roles: native.Roles(), pipeline: pipeline,
+		skills: native, repoRead: native.RepoReader, root: native.Root(), roles: native.Roles(), pipeline: turnTools,
 	}, &turn, &promptOpts)
 	systemPrompt, promptReport, promptFaults := assemblePromptReported(reg, promptOpts)
 	for _, fault := range promptFaults {
@@ -328,7 +328,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// wide; see the floor predicate in subagent.go.
 	meter := &subAgentMeter{}
 	if runner := subRunner; runner != nil {
-		cfg := env.subAgentConfig(reg, pipeline, native, meter, coreOnly)
+		cfg := env.subAgentConfig(reg, turnTools, native, meter, coreOnly)
 		cfg.systemPrompt = systemPrompt
 		cfg.sink = sink
 		runner.attach(cfg)
@@ -350,7 +350,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(reg),
 		serialLookups:   serialLookupMode(reg),
-		log:             log, tools: pipeline,
+		log:             log, tools: turnTools,
 	})
 	if err != nil {
 		return err
