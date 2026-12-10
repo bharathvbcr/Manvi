@@ -170,21 +170,28 @@ type ListToolsResult struct {
 // CallToolParams is sent in "tools/call".
 type CallToolParams struct {
 	Name      string         `json:"name"`
-	Arguments map[string]any `json:"arguments,omitempty"`
+	Arguments map[string]any `json:"arguments"`
 }
 
 // ContentBlock is a typed content element returned by tools or prompts.
 type ContentBlock struct {
-	Type     string `json:"type"` // "text", "image", "resource"
-	Text     string `json:"text,omitempty"`
-	Data     string `json:"data,omitempty"`
-	MIMEType string `json:"mimeType,omitempty"`
+	Type        string           `json:"type"` // "text", "image", "audio", "resource", "resource_link"
+	Text        string           `json:"text,omitempty"`
+	Data        string           `json:"data,omitempty"`
+	MIMEType    string           `json:"mimeType,omitempty"`
+	Resource    *ResourceContent `json:"resource,omitempty"`
+	URI         string           `json:"uri,omitempty"`
+	Name        string           `json:"name,omitempty"`
+	Title       string           `json:"title,omitempty"`
+	Description string           `json:"description,omitempty"`
+	Size        *int64           `json:"size,omitempty"`
 }
 
 // CallToolResult is returned from "tools/call".
 type CallToolResult struct {
-	Content []ContentBlock `json:"content"`
-	IsError bool           `json:"isError,omitempty"`
+	Content           []ContentBlock  `json:"content"`
+	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
+	IsError           bool            `json:"isError,omitempty"`
 }
 
 // Resource describes an MCP data resource.
