@@ -1,8 +1,11 @@
 package workflow
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 )
 
 type Phase string
@@ -247,15 +250,51 @@ func (s State) ValidateResume(p *Program) error {
 	}
 	return nil
 }
+
+const maxActionIDBytes = 160
+
 func (s State) ActionID(p *Program) string {
-	if s.StepIndex < 0 || s.StepIndex >= len(p.spec.Steps) {
+	if p == nil || s.StepIndex < 0 || s.StepIndex >= len(p.spec.Steps) {
 		return ""
 	}
 	id := s.RunID + ":" + p.spec.Steps[s.StepIndex].ID
 	if s.ActionAttempt > 0 {
 		id += fmt.Sprintf(":attempt:%d", s.ActionAttempt+1)
 	}
-	return id
+	if s.ActiveRecovery == "" {
+		return id
+	}
+	count := s.RecoveryCounts[s.ActiveRecovery]
+	suffix := s.recoveryActionSuffix(p, count)
+	full := id + suffix
+	if len(full) <= maxActionIDBytes {
+		return full
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", id, s.ActiveRecovery, count)))
+	hash := hex.EncodeToString(sum[:16])
+	keep := maxActionIDBytes - 1 - len(hash) - len(suffix)
+	if keep > 0 {
+		for keep > 0 && !utf8.RuneStart(id[keep]) {
+			keep--
+		}
+	}
+	if keep > 0 {
+		return id[:keep] + ":" + hash + suffix
+	}
+	if len(hash)+len(suffix) <= maxActionIDBytes {
+		return hash + suffix
+	}
+	return hex.EncodeToString(sum[:])
+}
+
+func (s State) recoveryActionSuffix(p *Program, count int) string {
+	for i, r := range p.spec.Recoveries {
+		if r.ID == s.ActiveRecovery {
+			return fmt.Sprintf(":rec:%d:%d", i, count)
+		}
+	}
+	sum := sha256.Sum256([]byte(s.ActiveRecovery))
+	return fmt.Sprintf(":rec:%s:%d", hex.EncodeToString(sum[:8]), count)
 }
 
 // Clone returns a State that shares no map or pointer with s. It is the one
