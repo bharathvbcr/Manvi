@@ -157,6 +157,115 @@ func TestDeclaredRecoveryExecutesAndRecordsRecoveryID(t *testing.T) {
 	}
 }
 
+func TestRepeatedRecoveryPopulatesDistinctRecoveryScopes(t *testing.T) {
+	balance := "$1,250.00"
+	o := observationFixture(t)
+	o.Nodes = []Node{
+		{ID: "dismiss", Role: "button", Name: "Dismiss", Enabled: true, Actions: []string{"press"}},
+		{ID: "balance", Role: "text_field", Name: "Balance", Value: &balance, Enabled: true},
+	}
+	spec := workflow.Capability{
+		SchemaVersion: 1, ID: "bank", Revision: "1", Application: "bank",
+		Targets: map[string]workflow.Selector{
+			"search":  {Role: "button", Name: "Search"},
+			"dismiss": {Role: "button", Name: "Dismiss"},
+			"balance": {Name: "Balance"},
+		},
+		Recoveries: []workflow.Recovery{{
+			ID:     "dismiss_overlay",
+			When:   workflow.RecoveryWhen{Target: "search", Predicate: workflow.Predicate{Op: "exists"}},
+			Action: workflow.RecoveryAction{Kind: "press", Target: "dismiss"},
+			Max:    2,
+		}},
+		Limits: workflow.Limits{MaxActions: 40, ActiveSeconds: 300, ObservationAttempts: 1, InterventionSeconds: 600},
+		Steps: []workflow.Step{
+			{ID: "search", Kind: "press", Target: "search", Effect: "read"},
+			{ID: "read", Kind: "extract", Target: "balance", Effect: "read", Output: "balance", OutputType: "money", Currency: "USD"},
+		},
+	}
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type actionKey struct {
+		actionID      string
+		recoveryScope string
+	}
+	seenKeys := map[actionKey]bool{}
+	var dispatched []Action
+	d := &scopedRecoveryDesktop{
+		testDesktop: testDesktop{observation: o},
+		onAct: func(d *scopedRecoveryDesktop, a Action) error {
+			key := actionKey{actionID: a.ActionID, recoveryScope: a.RecoveryScope}
+			if seenKeys[key] {
+				return &BrokerError{Code: "action_id_conflict", Message: "duplicate action namespace", Delivery: "not_sent"}
+			}
+			seenKeys[key] = true
+			dispatched = append(dispatched, a)
+			// Overlay persists through the first recovery and clears after the second recovery.
+			if len(dispatched) == 2 {
+				d.mu.Lock()
+				d.observation.Nodes = []Node{
+					{ID: "search", Role: "button", Name: "Search", Enabled: true, Actions: []string{"press"}},
+					{ID: "balance", Role: "text_field", Name: "Balance", Value: &balance, Enabled: true},
+				}
+				d.mu.Unlock()
+			}
+			return nil
+		},
+	}
+	opts := RunOptions{
+		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		OnRecord: func(Record) error { return nil },
+	}
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.State.Phase != workflow.Completed {
+		t.Fatalf("%+v %v", result, err)
+	}
+	if result.State.RecoveryCounts["dismiss_overlay"] != 2 {
+		t.Fatalf("recovery counts=%v, want 2", result.State.RecoveryCounts)
+	}
+	if len(dispatched) != 3 {
+		t.Fatalf("dispatched %d actions, want 3: %+v", len(dispatched), dispatched)
+	}
+	wantScopes := []string{"dismiss_overlay:1", "dismiss_overlay:2", ""}
+	wantTargets := []string{"dismiss", "dismiss", "search"}
+	for i, a := range dispatched {
+		if a.ActionID != "run:search" {
+			t.Fatalf("action[%d].ActionID=%q, want %q", i, a.ActionID, "run:search")
+		}
+		if a.RecoveryScope != wantScopes[i] {
+			t.Fatalf("action[%d].RecoveryScope=%q, want %q", i, a.RecoveryScope, wantScopes[i])
+		}
+		if a.TargetID != wantTargets[i] {
+			t.Fatalf("action[%d].TargetID=%q, want %q", i, a.TargetID, wantTargets[i])
+		}
+	}
+}
+
+type scopedRecoveryDesktop struct {
+	testDesktop
+	onAct func(*scopedRecoveryDesktop, Action) error
+}
+
+func (d *scopedRecoveryDesktop) Act(ctx context.Context, s Session, a Action) (Receipt, error) {
+	if d.onAct != nil {
+		if err := d.onAct(d, a); err != nil {
+			return Receipt{}, err
+		}
+	}
+	return d.testDesktop.Act(ctx, s, a)
+}
+
 type countingDesktop struct {
 	testDesktop
 	afterAct func(*countingDesktop)

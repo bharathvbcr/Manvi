@@ -218,6 +218,7 @@ type Command struct {
 	TargetID      string   `json:"target_id,omitempty"`
 	Epoch         uint64   `json:"epoch"`
 	RecoveryID    string   `json:"recovery_id,omitempty"`
+	RecoveryCount int      `json:"recovery_count,omitempty"`
 }
 
 func NewState(p *Program, runID, sessionID string, epoch uint64) (State, error) {
@@ -693,12 +694,13 @@ func consultRecovery(p *Program, s State, step Step, obs Observation, inputs map
 		}
 		s.Phase = Acting
 		cmd := Command{
-			Kind:       "act",
-			ActionID:   s.ActionID(p),
-			Step:       Step{ID: step.ID, Kind: r.Action.Kind, Target: r.Action.Target, Effect: "read"},
-			Selector:   p.spec.Targets[r.Action.Target].Clone(),
-			Epoch:      s.Epoch,
-			RecoveryID: r.ID,
+			Kind:          "act",
+			ActionID:      s.ActionID(p),
+			Step:          Step{ID: step.ID, Kind: r.Action.Kind, Target: r.Action.Target, Effect: "read"},
+			Selector:      p.spec.Targets[r.Action.Target].Clone(),
+			Epoch:         s.Epoch,
+			RecoveryID:    r.ID,
+			RecoveryCount: s.RecoveryCounts[r.ID],
 		}
 		return s, []Command{cmd}, true, nil
 	}

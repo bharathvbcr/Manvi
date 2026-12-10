@@ -1110,6 +1110,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	}
 	if command.Kind == "act" {
 		a := Action{ActionID: command.ActionID, ObservationID: command.ObservationID, TargetID: command.TargetID, Kind: command.Step.Kind, Effect: command.Step.Effect}
+		if command.RecoveryID != "" {
+			a.RecoveryScope = fmt.Sprintf("%s:%d", command.RecoveryID, command.RecoveryCount)
+		}
 		if command.RecoveryID != "" || a.TargetID == "" || a.ObservationID == "" {
 			raw, err := opts.Desktop.Observe(ctx, session)
 			if err != nil {

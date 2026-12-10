@@ -27,6 +27,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- Native desktop broker & computer runner: extended the `Action` wire contract with an optional `recovery_scope` field (formatted as `<recovery_id>:<count>` by the Go runner from `workflow.Command.RecoveryID` and `RecoveryCount`) and keyed broker action deduplication by `(action_id, recovery_scope)` instead of `action_id` alone. Declared recoveries (single or repeated) and their parent step action now coexist cleanly without triggering `action_id_conflict` while keeping `workflow.State.ActionID` unchanged and preserving same-namespace conflict rejection.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

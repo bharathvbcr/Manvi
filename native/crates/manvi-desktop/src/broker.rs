@@ -34,7 +34,7 @@ struct Session {
     visual_targets: HashMap<String, (VisualMatch, VisualAnchor)>,
     read_only_targets: Vec<Selector>,
     approvals: HashMap<String, String>,
-    actions: HashMap<String, (String, Response)>,
+    actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
 }
 struct Pending {
@@ -427,9 +427,10 @@ fn dispatch(
                 operation.action_binding,
                 decode::<Action>(operation.request.payload),
             ) {
-                session
-                    .actions
-                    .insert(action.action_id, (binding, response.clone()));
+                session.actions.insert(
+                    (action.action_id, action.recovery_scope),
+                    (binding, response.clone()),
+                );
             }
             output(response)?;
         }
@@ -572,8 +573,9 @@ fn dispatch(
                 .as_deref()
                 .ok_or_else(|| error("session_required", "Session required"))?;
             let binding = action.binding(session_id, &session.run_id, session.epoch)?;
+            let action_key = (action.action_id.clone(), action.recovery_scope.clone());
             if matches!(request.op.as_str(), "act" | "human_act")
-                && let Some((previous, response)) = session.actions.get(&action.action_id)
+                && let Some((previous, response)) = session.actions.get(&action_key)
             {
                 if previous != &binding {
                     return Err(error(
@@ -878,9 +880,10 @@ fn completed(
             if let (Some(binding), Ok(action)) =
                 (operation.action_binding, decode::<Action>(request.payload))
             {
-                session
-                    .actions
-                    .insert(action.action_id, (binding, response.clone()));
+                session.actions.insert(
+                    (action.action_id, action.recovery_scope),
+                    (binding, response.clone()),
+                );
             }
         }
     }
@@ -1499,7 +1502,7 @@ mod tests {
     fn action_id_reuse_after_control_transfer_is_rejected() {
         let (mut sessions, request) = fixture();
         sessions.get_mut("session").unwrap().actions.insert(
-            "action".into(),
+            ("action".into(), None),
             (
                 "different-binding".into(),
                 Response::failure("old", error("cancelled", "cancelled").uncertain()),
@@ -1510,6 +1513,57 @@ mod tests {
                 .unwrap_err()
                 .code,
             "action_id_conflict"
+        );
+    }
+    #[test]
+    fn recovery_scope_partitions_recovery_and_step_action_namespaces() {
+        let (mut sessions, mut request) = fixture();
+        // Record a completed recovery action with recovery_scope = Some("dismiss_overlay:1").
+        sessions.get_mut("session").unwrap().actions.insert(
+            ("action".into(), Some("dismiss_overlay:1".into())),
+            (
+                "recovery-1-binding".into(),
+                Response::success("old-rec-1", json!({"action_id":"action","delivery":"sent"})),
+            ),
+        );
+        // Step action with the same action_id and empty recovery_scope must not hit action_id_conflict.
+        // In fixture(), the target requires approval, so passing dedup reaches approval_required.
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "approval_required"
+        );
+        // A second recovery on the same step with a distinct recovery count must also not conflict.
+        request.payload["recovery_scope"] = json!("dismiss_overlay:2");
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "approval_required"
+        );
+        // Reusing the same (action_id, recovery_scope) with a different binding is still rejected.
+        request.payload["recovery_scope"] = json!("dismiss_overlay:1");
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "action_id_conflict"
+        );
+        // Replaying the exact same (action_id, recovery_scope) with matching binding deduplicates.
+        let action: Action = decode(request.payload.clone()).unwrap();
+        let exact_binding = action.binding("session", "run", 1).unwrap();
+        sessions.get_mut("session").unwrap().actions.insert(
+            ("action".into(), Some("dismiss_overlay:1".into())),
+            (
+                exact_binding,
+                Response::success("old-rec-1", json!({"action_id":"action","delivery":"sent"})),
+            ),
+        );
+        assert!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap()
+                .is_none()
         );
     }
     #[test]
@@ -1555,7 +1609,7 @@ mod tests {
         assert_eq!(response["uncertain_delivery"], true);
         assert!(pending.is_empty());
         assert_eq!(
-            sessions["session"].actions["action"]
+            sessions["session"].actions[&("action".into(), None)]
                 .1
                 .error
                 .as_ref()
