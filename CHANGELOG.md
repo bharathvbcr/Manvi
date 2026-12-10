@@ -34,6 +34,13 @@ under **Unreleased** in the same commit as the code.
   temporary sibling with `ExactPerm: true, Replace: true`) and switched mode
   inspection to `Lstat`, refusing non-regular targets so a planted `.guard-tmp`
   symlink cannot redirect rollback writes outside `.git/`.
+- Session store (`FormatVersion = 2`): `Store.Save` now appends newly added
+  events as length-prefixed, SHA-256-checksummed frames to a per-generation
+  journal (`<id>.<gen>.wal`) under per-session and cross-process advisory
+  locks, compacting into a new checkpoint generation (`<id>.<gen>.json`) only
+  when the journal exceeds its compaction threshold or the session exceeds
+  `maxBytes`. `Store.Load` remains backward-compatible with `FormatVersion = 1`
+  files and migrates them on the next save.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

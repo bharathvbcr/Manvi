@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -34,36 +33,44 @@ import (
 // worth what its narrowest exception allows, and "except when resuming" would
 // be a wide one.
 //
-// The file format is one JSON document per generation:
+// The file format is one JSON checkpoint document per generation:
 //
-//	{"manvi_session":1,"id":…,"created_at":…,"checksum":"sha256:…","events":[…]}
+//	{"manvi_session":2,"id":…,"created_at":…,"checksum":"sha256:…","events":[…]}
 //
-// written as <dir>/<id>.<generation>.json. Three properties follow from that
-// layout, and each one exists to close a failure this package must not have.
+// written as <dir>/<id>.<generation>.json, paired with an optional append-only
+// journal <dir>/<id>.<generation>.wal holding checksummed frames of newly added
+// events. Load also accepts FormatVersion = 1 checkpoint files for backward
+// compatibility. Three properties follow from that layout, and each one exists
+// to close a failure this package must not have.
 //
-// Atomicity: a generation is written to a temporary file, synced, and then
-// linked into place. os.Link fails rather than overwrites, so two runs racing
-// to save the same session cannot interleave and cannot silently clobber one
-// another — the loser is told. A run that dies mid-write leaves a temporary
-// file that nothing reads and the next save removes; the last complete
-// generation is untouched, so a crash cannot poison the next resume.
+// Atomicity: a checkpoint generation is written to a temporary file, synced,
+// and then linked into place. os.Link fails rather than overwrites, so two runs
+// racing to publish the same generation cannot interleave and cannot silently
+// clobber one another — the loser is told. Steady-state turns append a
+// length-prefixed, SHA-256-checksummed frame to the paired journal under an
+// exclusive advisory lock and sync it before returning. A run that dies
+// mid-write leaves either a temporary file that nothing reads or a partial
+// trailing journal frame that Load stops cleanly before, so a crash cannot
+// poison the next resume.
 //
-// Integrity: the checksum covers the exact encoded event bytes. A file that
-// has been truncated fails to parse; one that has been altered in place fails
-// the checksum. Either way Load returns an error naming the file. It never
-// returns an empty log — a session that could not be read must not be
-// indistinguishable from a session with nothing in it, because resuming into
-// an empty history looks exactly like a fresh start and produces a turn that
-// silently forgot everything it was supposed to continue.
+// Integrity: the checkpoint checksum and every journal frame checksum cover the
+// exact encoded event bytes. A checkpoint that has been truncated fails to
+// parse; a checkpoint or complete journal frame altered in place fails the
+// checksum. Either way Load returns an error naming the file. It never returns
+// an empty log — a session that could not be read must not be indistinguishable
+// from a session with nothing in it, because resuming into an empty history
+// looks exactly like a fresh start and produces a turn that silently forgot
+// everything it was supposed to continue.
 //
-// Boundedness: a session's oldest whole turns are dropped once the file
-// exceeds a size bound, and the sessions directory keeps only its most recent
-// entries. Both are recorded in the header and reported by Load, because a
-// history that quietly lost its beginning is a history that lies about what
-// the model saw.
+// Boundedness: a session's oldest whole turns are dropped once the session
+// exceeds a size bound, journals compact into fresh checkpoints at bounded
+// thresholds, and the sessions directory keeps only its most recent entries.
+// Both are recorded in the header and reported by Load, because a history that
+// quietly lost its beginning is a history that lies about what the model saw.
 
-// FormatVersion is the on-disk layout this package writes and accepts.
-const FormatVersion = 1
+// FormatVersion is the on-disk layout this package writes. Load accepts both
+// FormatVersion and version 1.
+const FormatVersion = 2
 
 const (
 	// DefaultMaxBytes bounds one session file. Beyond it the oldest whole
@@ -206,42 +213,117 @@ type SaveReport struct {
 	Oversize     bool
 }
 
+// sessionState holds the last persisted or loaded state of a single session so
+// steady-state saves can verify conflicts and append only newly added events
+// without re-reading or rewriting the full checkpoint.
+type sessionState struct {
+	generation       int
+	version          int
+	checkpointPath   string
+	checkpointDigest string
+	checkpointSize   int64
+	checkpointInfo   os.FileInfo
+	createdAt        time.Time
+	updatedAt        time.Time
+	trimmedTurns     int
+	oversize         bool
+	lastSeq          int
+	eventCount       int
+	turnCount        int
+	eventsBytes      int
+	walOffset        int64
+	walFrames        int
+	walTorn          bool
+	log              *Log
+}
+
 // Store persists session logs under one directory.
 type Store struct {
-	dir         string
-	maxBytes    int
-	maxSessions int
+	dir              string
+	maxBytes         int
+	maxSessions      int
+	compactionBytes  int
+	compactionFrames int
 
-	mu sync.Mutex
-	// seen records the whole-file digest this process last read or wrote for a
-	// session. A save compares the file on disk against it, which is what
-	// catches a second run that saved and pruned in between — the generation
-	// number alone would not, because that run's prune makes its newer file
-	// look like the one this run loaded.
-	seen map[string]string
-	// meta is the dates and counts of the file seen holds the digest of, so a
-	// save need not parse the previous generation to read them. Present only
-	// when that file carried a creation date.
-	meta map[string]headerMeta
+	// mu protects only in-memory maps (locks, states) and limit fields. It is
+	// never held during disk I/O so saves to distinct sessions run concurrently.
+	mu     sync.Mutex
+	locks  map[string]*sync.Mutex
+	states map[string]*sessionState
 
 	// Seams for the tests of the windows between a directory listing and the
 	// act it justifies, which are too narrow to hit by chance. Nil in
 	// production.
 	afterList  func()
 	beforeRead func()
-	// writeStep is called as a save passes each named step of writeNew, so a
-	// test can stop the process at exactly that point. Nil in production.
+	// writeStep is called as a save passes each named step of writeNew or
+	// appendWALFrame, so a test can stop the process at exactly that point.
+	// Nil in production.
 	writeStep func(step string)
 }
 
 // NewStore returns a store over dir. The directory is created on first save.
 func NewStore(dir string) *Store {
 	return &Store{
-		dir:         dir,
-		maxBytes:    DefaultMaxBytes,
-		maxSessions: DefaultMaxSessions,
-		seen:        map[string]string{},
-		meta:        map[string]headerMeta{},
+		dir:              dir,
+		maxBytes:         DefaultMaxBytes,
+		maxSessions:      DefaultMaxSessions,
+		compactionBytes:  DefaultCompactionBytes,
+		compactionFrames: DefaultCompactionFrames,
+		locks:            map[string]*sync.Mutex{},
+		states:           map[string]*sessionState{},
+	}
+}
+
+func (s *Store) sessionLock(id string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.locks[id]
+	if !ok {
+		m = &sync.Mutex{}
+		s.locks[id] = m
+	}
+	return m
+}
+
+func (s *Store) getState(id string) *sessionState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.states[id]
+	if !ok {
+		return nil
+	}
+	cp := *st
+	return &cp
+}
+
+func (s *Store) setState(id string, st *sessionState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := *st
+	s.states[id] = &cp
+}
+
+func (s *Store) deleteState(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.states, id)
+}
+
+func (s *Store) limits() (maxBytes, maxSessions, compactionBytes, compactionFrames int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxBytes, s.maxSessions, s.compactionBytes, s.compactionFrames
+}
+
+func (s *Store) setCompactionLimits(maxBytes, maxFrames int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxBytes > 0 {
+		s.compactionBytes = maxBytes
+	}
+	if maxFrames > 0 {
+		s.compactionFrames = maxFrames
 	}
 }
 
@@ -302,10 +384,14 @@ func (s *Store) List() ([]Summary, error) {
 			continue
 		}
 		path := filepath.Join(s.dir, entry.Name())
+		updatedAt := writtenAt(path, entry)
+		if walTs, ok := walWrittenAt(filepath.Join(s.dir, walName(id, generation))); ok && walTs.After(updatedAt) {
+			updatedAt = walTs
+		}
 		newest[id] = Summary{
 			ID: id, Generation: generation,
 			Path:      path,
-			UpdatedAt: writtenAt(path, entry),
+			UpdatedAt: updatedAt,
 		}
 	}
 
@@ -373,7 +459,7 @@ func (s *Store) Load(id string) (*Log, LoadReport, error) {
 	if !validID(id) {
 		return nil, LoadReport{}, &NotFoundError{Ref: id}
 	}
-	generation, path, raw, err := s.readCurrent(id)
+	generation, path, raw, info, err := s.readCurrentWithInfo(id)
 	if err != nil {
 		return nil, LoadReport{}, err
 	}
@@ -391,7 +477,7 @@ func (s *Store) Load(id string) (*Log, LoadReport, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, LoadReport{}, &CorruptError{Path: path, Detail: err.Error()}
 	}
-	if doc.Version != FormatVersion {
+	if doc.Version != 1 && doc.Version != FormatVersion {
 		return nil, LoadReport{}, &CorruptError{Path: path,
 			Detail: fmt.Sprintf("it is format version %d and this build writes version %d",
 				doc.Version, FormatVersion)}
@@ -412,6 +498,40 @@ func (s *Store) Load(id string) (*Log, LoadReport, error) {
 	if err := json.Unmarshal(doc.Events, &events); err != nil {
 		return nil, LoadReport{}, &CorruptError{Path: path, Detail: err.Error()}
 	}
+	if len(events) == 0 {
+		return nil, LoadReport{}, &CorruptError{Path: path, Detail: "it carries no events"}
+	}
+
+	eventsBytes := len(doc.Events)
+	updatedAt := doc.UpdatedAt
+	turns := doc.Turns
+	var (
+		walOffset int64
+		walFrames int
+		walTorn   bool
+	)
+	if doc.Version == FormatVersion {
+		walPath := filepath.Join(s.dir, walName(id, generation))
+		walRaw, _, walErr := readBoundedWithLimit(walPath, maxLoadBytes-len(raw))
+		if walErr == nil {
+			replay, err := replayWAL(walPath, walRaw, events[len(events)-1].Seq)
+			if err != nil {
+				return nil, LoadReport{}, err
+			}
+			events = append(events, replay.events...)
+			turns += countTurns(replay.events)
+			eventsBytes += replay.eventsBytesDelta
+			walOffset = replay.validOffset
+			walFrames = replay.frames
+			walTorn = replay.torn
+			if replay.lastUpdatedAt.After(updatedAt) {
+				updatedAt = replay.lastUpdatedAt
+			}
+		} else if !errors.Is(walErr, os.ErrNotExist) {
+			return nil, LoadReport{}, fmt.Errorf("session: reading %s: %w", walPath, walErr)
+		}
+	}
+
 	log, err := RestoreLog(events)
 	if err != nil {
 		return nil, LoadReport{}, &CorruptError{Path: path, Detail: err.Error()}
@@ -424,21 +544,44 @@ func (s *Store) Load(id string) (*Log, LoadReport, error) {
 	// carried frame said so, or one with no frame) still stales what it kept.
 	log.assumeTrimmedThrough(doc.TrimmedTurns)
 
-	s.mu.Lock()
-	s.seen[id] = digest(raw)
-	s.rememberMeta(id, headerMeta{CreatedAt: doc.CreatedAt, TrimmedTurns: doc.TrimmedTurns})
-	s.mu.Unlock()
+	s.setState(id, &sessionState{
+		generation:       generation,
+		version:          doc.Version,
+		checkpointPath:   path,
+		checkpointDigest: digest(raw),
+		checkpointSize:   int64(len(raw)),
+		checkpointInfo:   info,
+		createdAt:        doc.CreatedAt,
+		updatedAt:        updatedAt,
+		trimmedTurns:     doc.TrimmedTurns,
+		oversize:         doc.Oversize,
+		lastSeq:          events[len(events)-1].Seq,
+		eventCount:       len(events),
+		turnCount:        turns,
+		eventsBytes:      eventsBytes,
+		walOffset:        walOffset,
+		walFrames:        walFrames,
+		walTorn:          walTorn,
+		log:              log,
+	})
 
 	return log, LoadReport{
 		ID: id, Path: path, Generation: generation,
-		Events: len(events), Turns: doc.Turns,
+		Events: len(events), Turns: turns,
 		TrimmedTurns: doc.TrimmedTurns, Oversize: doc.Oversize,
-		CreatedAt: doc.CreatedAt, UpdatedAt: doc.UpdatedAt,
+		CreatedAt: doc.CreatedAt, UpdatedAt: updatedAt,
 		IgnoredCompactions: ignored,
 	}, nil
 }
 
-// Save writes the log as this session's next generation.
+// Save writes the log as this session's next durable state.
+//
+// In steady state, when total session bytes stay within maxBytes and the paired
+// journal stays below the compaction threshold, Save appends only newly added
+// events as a checksummed frame to <id>.<gen>.wal and syncs it. When the
+// session is new, migrated from FormatVersion 1, exceeds maxBytes, or exceeds
+// the journal compaction threshold, Save atomically publishes a new checkpoint
+// generation via writeNew and removes the superseded checkpoint and journal.
 //
 // The byte budget (maxBytes) bounds the events array only, not the file: the
 // header (id, timestamps, counts, checksum; about 235 bytes) comes on top, so a
@@ -452,6 +595,30 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	if log == nil {
 		return SaveReport{}, errors.New("session: nothing to save")
 	}
+
+	sessMu := s.sessionLock(id)
+	sessMu.Lock()
+	defer sessMu.Unlock()
+
+	maxBytes, maxSessions, compactionBytes, compactionFrames := s.limits()
+	st := s.getState(id)
+
+	// Steady-state WAL append fast path: avoids copying or re-reading the full
+	// session history when appending newly added events to an active v2
+	// checkpoint within bounds.
+	if st != nil && st.generation > 0 && st.version == FormatVersion && !st.walTorn && !st.oversize && st.log == log {
+		newEvents, newPerEvent, prefixMatches, err := log.persistableEncodedSince(st.lastSeq)
+		if err != nil {
+			return SaveReport{}, err
+		}
+		if prefixMatches {
+			if report, handled, err := s.tryAppendWAL(id, st, newEvents, newPerEvent, maxBytes, compactionBytes, compactionFrames); err != nil || handled {
+				return report, err
+			}
+		}
+	}
+
+	// Full checkpoint / compaction path.
 	// Not Events(): that deep-copies every payload for a caller that may keep
 	// it, and this one only encodes them. An appended event is never mutated.
 	events, perEvent, err := log.persistableEncoded()
@@ -464,9 +631,6 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		return SaveReport{}, errors.New("session: refusing to save a log with no events")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return SaveReport{}, fmt.Errorf("session: creating %s: %w", s.dir, err)
 	}
@@ -475,25 +639,65 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	if err != nil {
 		return SaveReport{}, err
 	}
+
+	var unlock func()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+
 	createdAt := time.Now().UTC()
 	trimmedBefore := 0
 	if generation > 0 {
-		if want, ok := s.seen[id]; !ok || want != digest(existing) {
+		lockRelease, lockErr := lockFile(path)
+		if lockErr != nil {
+			if errors.Is(lockErr, os.ErrNotExist) {
+				return SaveReport{}, &ConflictError{ID: id,
+					Detail: fmt.Sprintf("%s was superseded by another run", path)}
+			}
+			return SaveReport{}, fmt.Errorf("session: locking %s: %w", path, lockErr)
+		}
+		unlock = lockRelease
+
+		// Re-check that no newer generation was published while we waited for
+		// the lock.
+		if _, err := os.Stat(filepath.Join(s.dir, name(id, generation+1))); err == nil {
+			return SaveReport{}, &ConflictError{ID: id,
+				Detail: fmt.Sprintf("another run already published generation %d", generation+1)}
+		}
+		if st == nil || st.generation != generation || st.checkpointDigest != digest(existing) {
 			return SaveReport{}, &ConflictError{ID: id,
 				Detail: fmt.Sprintf("%s no longer holds the contents this run loaded", path)}
 		}
-		// Only the fields before the events: decoding into the whole header
-		// copied every event of the previous generation to read two numbers.
-		doc, ok := s.meta[id]
-		if !ok {
-			ok = json.Unmarshal(existing, &doc) == nil
+		if st.version == FormatVersion && !st.walTorn {
+			walPath := filepath.Join(s.dir, walName(id, generation))
+			walInfo, walErr := os.Stat(walPath)
+			if st.walOffset == 0 {
+				if walErr == nil && walInfo.Size() != 0 {
+					return SaveReport{}, &ConflictError{ID: id,
+						Detail: fmt.Sprintf("%s was written by another run", walPath)}
+				}
+				if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
+					return SaveReport{}, fmt.Errorf("session: inspecting %s: %w", walPath, walErr)
+				}
+			} else if walErr != nil || walInfo.Size() != st.walOffset {
+				return SaveReport{}, &ConflictError{ID: id,
+					Detail: fmt.Sprintf("%s changed underneath this run", walPath)}
+			}
 		}
-		if ok {
-			// The earlier count is what the report is measured against; a header
-			// without a creation date still states it, so it is read either way.
-			trimmedBefore = doc.TrimmedTurns
-			if !doc.CreatedAt.IsZero() {
-				createdAt = doc.CreatedAt
+
+		// Read metadata from cached state if available, otherwise from header.
+		if !st.createdAt.IsZero() {
+			trimmedBefore = st.trimmedTurns
+			createdAt = st.createdAt
+		} else {
+			var doc headerMeta
+			if json.Unmarshal(existing, &doc) == nil {
+				trimmedBefore = doc.TrimmedTurns
+				if !doc.CreatedAt.IsZero() {
+					createdAt = doc.CreatedAt
+				}
 			}
 		}
 	}
@@ -503,7 +707,7 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	// same turns again; counting them on top of the file's count made a cached
 	// store disagree with a fresh one that loaded the trimmed file.
 	droppedBefore := log.droppedBefore()
-	from, droppedTurns, oversize := trimEncoded(events, perEvent, s.maxBytes)
+	from, droppedTurns, oversize := trimEncoded(events, perEvent, maxBytes)
 	// The wire frame lives in the first turn, which is the first one a trim
 	// drops, so the file states it again at the front of what is kept; the
 	// signed reasoning that survives was produced under it. The restatement
@@ -523,7 +727,7 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 			if err != nil {
 				return SaveReport{}, fmt.Errorf("session: encoding event %d: %w", carry.Seq, err)
 			}
-			from, droppedTurns, oversize = trimEncoded(events, perEvent, max(s.maxBytes-len(carried)-1, 0))
+			from, droppedTurns, oversize = trimEncoded(events, perEvent, max(maxBytes-len(carried)-1, 0))
 			// The frame is in the first dropped events, and a trim that makes
 			// room drops more of them, never fewer: it is found again.
 			if carry, _, err = wireCarry(events[:from], through); err != nil {
@@ -543,12 +747,14 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	// What this save dropped, for the report: against the previous file when there
 	// is one, and against the log's own events when there is not.
 	reported := reportedDrops(generation > 0, cumulative, trimmedBefore, droppedTurns)
+	now := time.Now().UTC()
+	turns := countTurns(kept)
 	body, err := json.Marshal(header{
 		Version:      FormatVersion,
 		ID:           id,
 		CreatedAt:    createdAt,
-		UpdatedAt:    time.Now().UTC(),
-		Turns:        countTurns(kept),
+		UpdatedAt:    now,
+		Turns:        turns,
 		TrimmedTurns: cumulative,
 		Oversize:     oversize,
 		Checksum:     digest(encoded),
@@ -569,8 +775,34 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	if err := writeNew(s.dir, target, body, s.writeStep); err != nil {
 		return SaveReport{}, err
 	}
-	s.seen[id] = digest(body)
-	s.rememberMeta(id, headerMeta{CreatedAt: createdAt, TrimmedTurns: cumulative})
+	targetInfo, _ := os.Stat(target)
+	s.setState(id, &sessionState{
+		generation:       generation + 1,
+		version:          FormatVersion,
+		checkpointPath:   target,
+		checkpointDigest: digest(body),
+		checkpointSize:   int64(len(body)),
+		checkpointInfo:   targetInfo,
+		createdAt:        createdAt,
+		updatedAt:        now,
+		trimmedTurns:     cumulative,
+		oversize:         oversize,
+		lastSeq:          kept[len(kept)-1].Seq,
+		eventCount:       len(kept),
+		turnCount:        turns,
+		eventsBytes:      len(encoded),
+		walOffset:        0,
+		walFrames:        0,
+		walTorn:          false,
+		log:              log,
+	})
+
+	// Release the lock on the superseded checkpoint before prune unlinks it
+	// (Windows refuses to remove an open file).
+	if unlock != nil {
+		unlock()
+		unlock = nil
+	}
 
 	// Pruning is best-effort on purpose: the session is already durable, and
 	// failing the run because an old generation could not be unlinked would
@@ -578,12 +810,122 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	// skip silently forever — the next save tries again, over the same
 	// directory, and the bound is on what accumulates rather than on any one
 	// removal succeeding.
-	s.prune(id, generation+1)
+	s.prune(id, generation+1, maxSessions)
 
 	return SaveReport{
 		ID: id, Path: target, Generation: generation + 1,
 		Events: len(kept), TrimmedTurns: reported, Oversize: oversize,
 	}, nil
+}
+
+// tryAppendWAL attempts a steady-state append to the session's active journal.
+// It returns handled=true when the save was completed (either as a no-op or a
+// WAL frame append), or handled=false when the caller should fall back to
+// full checkpoint compaction.
+func (s *Store) tryAppendWAL(
+	id string,
+	st *sessionState,
+	newEvents []Event,
+	newPerEvent []json.RawMessage,
+	maxBytes, compactionBytes, compactionFrames int,
+) (SaveReport, bool, error) {
+	if s.beforeRead != nil {
+		s.beforeRead()
+	}
+
+	unlock, lockErr := lockFile(st.checkpointPath)
+	if lockErr != nil {
+		if errors.Is(lockErr, os.ErrNotExist) {
+			return SaveReport{}, false, &ConflictError{ID: id,
+				Detail: fmt.Sprintf("%s was superseded by another run", st.checkpointPath)}
+		}
+		return SaveReport{}, false, fmt.Errorf("session: locking %s: %w", st.checkpointPath, lockErr)
+	}
+	defer unlock()
+
+	// Verify the checkpoint file is still the exact file we expect and no
+	// newer generation was published underneath us.
+	curInfo, err := os.Stat(st.checkpointPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return SaveReport{}, false, &ConflictError{ID: id,
+				Detail: fmt.Sprintf("%s was superseded by another run", st.checkpointPath)}
+		}
+		return SaveReport{}, false, fmt.Errorf("session: inspecting %s: %w", st.checkpointPath, err)
+	}
+	if st.checkpointInfo != nil && (!os.SameFile(st.checkpointInfo, curInfo) || curInfo.Size() != st.checkpointSize || !curInfo.ModTime().Equal(st.checkpointInfo.ModTime())) {
+		return SaveReport{}, false, &ConflictError{ID: id,
+			Detail: fmt.Sprintf("%s no longer holds the contents this run loaded", st.checkpointPath)}
+	}
+	if _, err := os.Stat(filepath.Join(s.dir, name(id, st.generation+1))); err == nil {
+		return SaveReport{}, false, &ConflictError{ID: id,
+			Detail: fmt.Sprintf("another run already published generation %d", st.generation+1)}
+	}
+
+	walPath := filepath.Join(s.dir, walName(id, st.generation))
+	walInfo, walErr := os.Stat(walPath)
+	if st.walOffset == 0 {
+		if walErr == nil && walInfo.Size() != 0 {
+			return SaveReport{}, false, &ConflictError{ID: id,
+				Detail: fmt.Sprintf("%s was written by another run", walPath)}
+		}
+		if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
+			return SaveReport{}, false, fmt.Errorf("session: inspecting %s: %w", walPath, walErr)
+		}
+	} else if walErr != nil || walInfo.Size() != st.walOffset {
+		return SaveReport{}, false, &ConflictError{ID: id,
+			Detail: fmt.Sprintf("%s changed underneath this run", walPath)}
+	}
+
+	// No new persistable events since the last save.
+	if len(newEvents) == 0 {
+		if st.eventsBytes > maxBytes {
+			return SaveReport{}, false, nil
+		}
+		return SaveReport{
+			ID: id, Path: st.checkpointPath, Generation: st.generation,
+			Events: st.eventCount, TrimmedTurns: 0, Oversize: st.oversize,
+		}, true, nil
+	}
+
+	now := time.Now().UTC()
+	frame, deltaBytes, err := encodeWALFrame(newEvents, newPerEvent, now)
+	if err != nil {
+		return SaveReport{}, false, nil
+	}
+
+	effCompactBytes := compactionBytes
+	if maxBytes < effCompactBytes {
+		effCompactBytes = maxBytes
+	}
+	projectedEventsBytes := st.eventsBytes + deltaBytes
+	projectedWalBytes := st.walOffset + int64(len(frame))
+	if projectedEventsBytes > maxBytes ||
+		projectedWalBytes > int64(effCompactBytes) ||
+		st.walFrames+1 > compactionFrames ||
+		st.checkpointSize+projectedWalBytes > maxLoadBytes {
+		return SaveReport{}, false, nil
+	}
+
+	newOffset, err := appendWALFrame(s.dir, walPath, st.walOffset, frame, s.writeStep)
+	if err != nil {
+		return SaveReport{}, false, err
+	}
+
+	next := *st
+	next.lastSeq = newEvents[len(newEvents)-1].Seq
+	next.eventCount += len(newEvents)
+	next.turnCount += countTurns(newEvents)
+	next.eventsBytes = projectedEventsBytes
+	next.walOffset = newOffset
+	next.walFrames++
+	next.updatedAt = now
+	s.setState(id, &next)
+
+	return SaveReport{
+		ID: id, Path: st.checkpointPath, Generation: st.generation,
+		Events: next.eventCount, TrimmedTurns: 0, Oversize: next.oversize,
+	}, true, nil
 }
 
 // saturatingAdd is a+b for non-negative counts, held at the largest int rather
@@ -593,17 +935,6 @@ func saturatingAdd(a, b int) int {
 		return math.MaxInt
 	}
 	return a + b
-}
-
-// rememberMeta records what the file just read or written says about itself.
-// A file without a creation date is not remembered, so the next save parses it
-// as it always did.
-func (s *Store) rememberMeta(id string, m headerMeta) {
-	if m.CreatedAt.IsZero() {
-		delete(s.meta, id)
-		return
-	}
-	s.meta[id] = m
 }
 
 // writeNew materialises body at target, which must not already exist.
@@ -682,23 +1013,28 @@ const readAttempts = 5
 // one this picked. That is a retry over the new listing, not a failure, and
 // not a raw "no such file" for an operator whose session exists.
 func (s *Store) readCurrent(id string) (int, string, []byte, error) {
+	gen, path, raw, _, err := s.readCurrentWithInfo(id)
+	return gen, path, raw, err
+}
+
+func (s *Store) readCurrentWithInfo(id string) (int, string, []byte, os.FileInfo, error) {
 	for attempt := 0; ; attempt++ {
 		generation, path, err := s.current(id)
 		if err != nil || generation == 0 {
-			return 0, "", nil, err
+			return 0, "", nil, nil, err
 		}
 		if s.beforeRead != nil {
 			s.beforeRead()
 		}
-		raw, err := readBounded(path)
+		raw, info, err := readBoundedWithLimit(path, maxLoadBytes)
 		if err == nil {
-			return generation, path, raw, nil
+			return generation, path, raw, info, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return 0, "", nil, fmt.Errorf("session: reading %s: %w", path, err)
+			return 0, "", nil, nil, fmt.Errorf("session: reading %s: %w", path, err)
 		}
 		if attempt+1 >= readAttempts {
-			return 0, "", nil, &ConflictError{ID: id,
+			return 0, "", nil, nil, &ConflictError{ID: id,
 				Detail: fmt.Sprintf("%s keeps being replaced by another run", path)}
 		}
 	}
@@ -716,43 +1052,8 @@ const maxLoadBytes = 8 * DefaultMaxBytes
 // between the two is refused too. A missing file returns the plain not-exist
 // error, which readCurrent retries on.
 func readBounded(path string) ([]byte, error) {
-	// Inspected and opened through a root on the session directory, so neither
-	// can leave it whatever the name resolves to.
-	root, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = root.Close() }()
-	linkInfo, err := root.Lstat(filepath.Base(path))
-	if err != nil {
-		return nil, err
-	}
-	if !linkInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("session: refusing %s: it is not a regular file (a symbolic link or special file is not a session)", path)
-	}
-	f, err := root.Open(filepath.Base(path))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !os.SameFile(linkInfo, info) {
-		return nil, fmt.Errorf("session: refusing %s: it changed while it was being opened", path)
-	}
-	if info.Size() > maxLoadBytes {
-		return nil, fmt.Errorf("session: refusing %s: it is %d bytes, over the %d-byte load bound", path, info.Size(), maxLoadBytes)
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxLoadBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) > maxLoadBytes {
-		return nil, fmt.Errorf("session: refusing %s: it grew past the %d-byte load bound while being read", path, maxLoadBytes)
-	}
-	return raw, nil
+	raw, _, err := readBoundedWithLimit(path, maxLoadBytes)
+	return raw, err
 }
 
 // current reports the newest generation stored for a session, or zero.
@@ -778,9 +1079,9 @@ func (s *Store) current(id string) (int, string, error) {
 	return best, path, nil
 }
 
-// prune removes superseded generations, sessions past the retention bound, and
-// temporary files a dead run left behind.
-func (s *Store) prune(id string, keepGeneration int) {
+// prune removes superseded generations (both checkpoint and journal files),
+// sessions past the retention bound, and temporary files a dead run left behind.
+func (s *Store) prune(id string, keepGeneration, maxSessions int) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return
@@ -797,8 +1098,11 @@ func (s *Store) prune(id string, keepGeneration int) {
 			}
 			continue
 		}
-		gotID, generation, ok := parseName(nm)
-		if ok && gotID == id && generation < keepGeneration {
+		if gotID, generation, ok := parseName(nm); ok && gotID == id && generation < keepGeneration {
+			_ = os.Remove(filepath.Join(s.dir, nm))
+			continue
+		}
+		if gotID, generation, ok := parseWALName(nm); ok && gotID == id && generation < keepGeneration {
 			_ = os.Remove(filepath.Join(s.dir, nm))
 		}
 	}
@@ -807,34 +1111,58 @@ func (s *Store) prune(id string, keepGeneration int) {
 	if s.afterList != nil {
 		s.afterList()
 	}
-	if err != nil || len(sessions) <= s.maxSessions {
+	if err != nil || len(sessions) <= maxSessions {
 		return
 	}
-	for _, stale := range sessions[s.maxSessions:] {
-		s.removeSession(stale.ID, stale.Generation)
-		delete(s.seen, stale.ID)
-		delete(s.meta, stale.ID)
+	for _, stale := range sessions[maxSessions:] {
+		if s.removeSession(stale.ID, stale.Generation, stale.UpdatedAt) {
+			s.deleteState(stale.ID)
+		}
 	}
 }
 
-// removeSession unlinks the generations of a session up to and including
-// through, the newest the retention listing saw.
+// removeSession unlinks the generations (checkpoint and journal) of a session
+// up to and including through, the newest the retention listing saw, unless
+// another run published a newer generation or appended to the journal after
+// the listing declared it stale.
 //
 // Not every generation on disk now: another run may have resumed this session
-// and published a newer one after the listing declared it stale, and that
-// generation is a save that was reported to its operator as durable. Left
-// alone, it also makes the session current again rather than lost.
-func (s *Store) removeSession(id string, through int) {
+// and published a newer one (or appended a turn to its journal) after the
+// listing declared it stale, and that save was reported to its operator as
+// durable. Left alone, it also makes the session current again rather than lost.
+func (s *Store) removeSession(id string, through int, seenUpdatedAt time.Time) bool {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
-		return
+		return false
 	}
+	// Check whether another run updated this session after List() ran, either
+	// by publishing a newer generation or by appending to generation through's
+	// journal.
 	for _, entry := range entries {
-		gotID, generation, ok := parseName(entry.Name())
-		if ok && gotID == id && generation <= through {
-			_ = os.Remove(filepath.Join(s.dir, entry.Name()))
+		if entry.IsDir() {
+			continue
+		}
+		if gotID, generation, ok := parseName(entry.Name()); ok && gotID == id && generation > through {
+			return false
 		}
 	}
+	if walTs, ok := walWrittenAt(filepath.Join(s.dir, walName(id, through))); ok && walTs.After(seenUpdatedAt) {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		nm := entry.Name()
+		if gotID, generation, ok := parseName(nm); ok && gotID == id && generation <= through {
+			_ = os.Remove(filepath.Join(s.dir, nm))
+			continue
+		}
+		if gotID, generation, ok := parseWALName(nm); ok && gotID == id && generation <= through {
+			_ = os.Remove(filepath.Join(s.dir, nm))
+		}
+	}
+	return true
 }
 
 func name(id string, generation int) string {
