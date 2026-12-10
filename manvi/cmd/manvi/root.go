@@ -224,7 +224,9 @@ func stateDirParts() (anchor, rel string) {
 }
 
 // stateDirPartsFor splits the state directory anchored at root into trusted
-// anchor and untrusted relative path components.
+// anchor and untrusted relative path components: root (or projectRoot() when
+// root is empty) anchors an unset or relative MANVI_STATE_DIR, and an absolute
+// MANVI_STATE_DIR is used directly.
 func stateDirPartsFor(root string) (anchor, rel string) {
 	raw := env("MANVI_STATE_DIR", ".devcouncil")
 	if filepath.IsAbs(raw) {
@@ -290,7 +292,8 @@ func newArtifactStore() (*artifacts.Store, error) {
 	return newArtifactStoreFor(projectRoot())
 }
 
-// newArtifactStoreFor builds the artifact store rooted at root's state directory.
+// newArtifactStoreFor builds the artifact store rooted at root's state
+// directory (or at an absolute MANVI_STATE_DIR when configured).
 func newArtifactStoreFor(root string) (*artifacts.Store, error) {
 	anchor, rel := stateDirPartsFor(root)
 	return artifacts.NewStoreUnder(anchor, filepath.Join(rel, "artifacts"))
