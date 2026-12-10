@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -391,4 +392,222 @@ func TestAScriptReadDoesNotSatisfyTheOverwriteGuard(t *testing.T) {
 			}
 		})
 	}
+}
+
+// simpleProvider returns a replay provider that responds with "ok" for the
+// given number of turns under the specified provider name.
+func simpleProvider(providerName string, turns int) *replay.Provider {
+	script := make([]replay.Turn, turns)
+	for i := range script {
+		script[i] = replay.Turn{
+			Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "ok"}},
+			Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "ok"}}},
+			StopReason: llm.StopEndTurn,
+			Usage:      llm.Usage{InputTokens: 10, OutputTokens: 5},
+		}
+	}
+	return replay.New(replay.Fixture{
+		Provider: providerName,
+		Capabilities: []llm.Capability{{
+			Provider: providerName, Model: "m", ContextWindow: 32768,
+			MaxOutputTokens: 16384, SupportsTools: true, SupportsStreaming: true,
+		}},
+		Turns: script,
+	})
+}
+
+func hasToolSchema(schemas []llm.ToolSchema, name string) bool {
+	return slices.ContainsFunc(schemas, func(s llm.ToolSchema) bool {
+		return s.Name == name
+	})
+}
+
+// TestTUIDynamicToolModeAcrossMultiTurnSessions verifies that prepareTurn syncs
+// dynamic mode with SetDynamicMode: first turn activates core tools on local,
+// subsequent turns preserve extended groups activated earlier, disabling
+// llm.local.dynamic_tools or switching to a non-local provider turns dynamic
+// mode off and restores all schemas, and switching back to local re-enables
+// dynamic mode with prior activations intact.
+func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
+	t.Run("flag toggle preserves activations and restores all schemas", func(t *testing.T) {
+		ctx := context.Background()
+		p := simpleProvider("local", 4)
+		h := tuiTurnHost(t, p, nil)
+		s := h.sessions["S1"]
+		allCount := len(s.pipeline.Schemas())
+
+		// Turn 1: local with dynamic tools enabled activates core tools only.
+		if err := h.Submit(ctx, "S1", "turn 1"); err != nil {
+			t.Fatalf("turn 1 Submit: %v", err)
+		}
+		if !s.pipeline.IsDynamic() {
+			t.Fatal("turn 1: expected dynamic mode to be enabled on local")
+		}
+		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupCore) {
+			t.Fatalf("turn 1: expected %q in ActiveGroups, got %v", tools.GroupCore, s.pipeline.ActiveGroups())
+		}
+		if slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 1: expected %q not yet active, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		}
+		reqs := p.Requests()
+		if len(reqs) != 1 {
+			t.Fatalf("turn 1: got %d requests, want 1", len(reqs))
+		}
+		if len(reqs[0].Tools) >= allCount {
+			t.Fatalf("turn 1: expected narrowed tool schemas (< %d), got %d", allCount, len(reqs[0].Tools))
+		}
+
+		// Activate an extended group during Turn 1.
+		activated, err := s.pipeline.Activate(tools.GroupArtifact)
+		if err != nil {
+			t.Fatalf("Activate(%q): %v", tools.GroupArtifact, err)
+		}
+		if len(activated) == 0 {
+			t.Fatalf("Activate(%q) returned no tools", tools.GroupArtifact)
+		}
+		extTool := activated[0]
+
+		// Turn 2: dynamic mode stays enabled and preserves the activated artifact group.
+		if err := h.Submit(ctx, "S1", "turn 2"); err != nil {
+			t.Fatalf("turn 2 Submit: %v", err)
+		}
+		if !s.pipeline.IsDynamic() {
+			t.Fatal("turn 2: expected dynamic mode to remain enabled")
+		}
+		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 2: expected %q to stay active, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		}
+		reqs = p.Requests()
+		if !hasToolSchema(reqs[1].Tools, extTool) {
+			t.Fatalf("turn 2: expected activated tool %q in offered schemas", extTool)
+		}
+
+		// Turn 3: disabling llm.local.dynamic_tools turns dynamic mode off and restores all schemas.
+		if err := h.reg.Set(flags.Human, flags.LLMLocalDynamicTools, "false"); err != nil {
+			t.Fatalf("Set(%q=false): %v", flags.LLMLocalDynamicTools, err)
+		}
+		if err := h.Submit(ctx, "S1", "turn 3"); err != nil {
+			t.Fatalf("turn 3 Submit: %v", err)
+		}
+		if s.pipeline.IsDynamic() {
+			t.Fatal("turn 3: expected dynamic mode to be disabled when llm.local.dynamic_tools=false")
+		}
+		reqs = p.Requests()
+		if got := len(reqs[2].Tools); got != allCount {
+			t.Fatalf("turn 3: offered %d tools, want all %d schemas", got, allCount)
+		}
+
+		// Turn 4: re-enabling llm.local.dynamic_tools restores dynamic mode with prior activations intact.
+		if err := h.reg.Set(flags.Human, flags.LLMLocalDynamicTools, "true"); err != nil {
+			t.Fatalf("Set(%q=true): %v", flags.LLMLocalDynamicTools, err)
+		}
+		if err := h.Submit(ctx, "S1", "turn 4"); err != nil {
+			t.Fatalf("turn 4 Submit: %v", err)
+		}
+		if !s.pipeline.IsDynamic() {
+			t.Fatal("turn 4: expected dynamic mode to be re-enabled")
+		}
+		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 4: expected %q to remain active after re-enable, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		}
+		reqs = p.Requests()
+		if !hasToolSchema(reqs[3].Tools, extTool) {
+			t.Fatalf("turn 4: expected previously activated tool %q in offered schemas", extTool)
+		}
+		if len(reqs[3].Tools) >= allCount {
+			t.Fatalf("turn 4: expected narrowed dynamic schemas (< %d), got %d", allCount, len(reqs[3].Tools))
+		}
+	})
+
+	t.Run("provider switch to anthropic and back to local", func(t *testing.T) {
+		ctx := context.Background()
+		localProv := simpleProvider("local", 3)
+		h := tuiTurnHost(t, localProv, nil)
+		s := h.sessions["S1"]
+		allCount := len(s.pipeline.Schemas())
+
+		// Turn 1 on local activates core tools.
+		if err := h.Submit(ctx, "S1", "turn 1"); err != nil {
+			t.Fatalf("turn 1 Submit: %v", err)
+		}
+		if !s.pipeline.IsDynamic() {
+			t.Fatal("turn 1: expected dynamic mode enabled on local")
+		}
+		if slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 1: expected %q not yet active, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		}
+
+		// Activate extended artifact group.
+		activated, err := s.pipeline.Activate(tools.GroupArtifact)
+		if err != nil {
+			t.Fatalf("Activate(%q): %v", tools.GroupArtifact, err)
+		}
+		if len(activated) == 0 {
+			t.Fatalf("Activate(%q) returned no tools", tools.GroupArtifact)
+		}
+		extTool := activated[0]
+
+		// Turn 2 on local keeps extended artifact group active.
+		if err := h.Submit(ctx, "S1", "turn 2"); err != nil {
+			t.Fatalf("turn 2 Submit: %v", err)
+		}
+		if !s.pipeline.IsDynamic() {
+			t.Fatal("turn 2: expected dynamic mode enabled on local")
+		}
+		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 2: expected %q to stay active, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		}
+		if !hasToolSchema(localProv.Requests()[1].Tools, extTool) {
+			t.Fatalf("turn 2: expected %q in offered schemas", extTool)
+		}
+
+		// Turn 3: switch provider to anthropic -> dynamic mode turns off and all schemas are offered.
+		anthProv := simpleProvider("anthropic", 1)
+		anthModels := llm.NewRegistry()
+		if err := anthModels.Register(anthProv); err != nil {
+			t.Fatal(err)
+		}
+		s.provider = anthProv
+		s.registry = anthModels
+		if err := h.Submit(ctx, "S1", "turn 3"); err != nil {
+			t.Fatalf("turn 3 Submit: %v", err)
+		}
+		if s.pipeline.IsDynamic() {
+			t.Fatal("turn 3: expected dynamic mode disabled on anthropic")
+		}
+		anthReqs := anthProv.Requests()
+		if len(anthReqs) != 1 {
+			t.Fatalf("turn 3: got %d anthropic requests, want 1", len(anthReqs))
+		}
+		if got := len(anthReqs[0].Tools); got != allCount {
+			t.Fatalf("turn 3: anthropic offered %d tools, want all %d schemas", got, allCount)
+		}
+
+		// Turn 4: switch back to local -> dynamic mode re-enables with prior artifact activation intact.
+		localModels := llm.NewRegistry()
+		if err := localModels.Register(localProv); err != nil {
+			t.Fatal(err)
+		}
+		s.provider = localProv
+		s.registry = localModels
+		if err := h.Submit(ctx, "S1", "turn 4"); err != nil {
+			t.Fatalf("turn 4 Submit: %v", err)
+		}
+		if !s.pipeline.IsDynamic() {
+			t.Fatal("turn 4: expected dynamic mode re-enabled on local")
+		}
+		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 4: expected %q active after switching back to local, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		}
+		localReqs := localProv.Requests()
+		if len(localReqs) != 3 {
+			t.Fatalf("turn 4: got %d local requests, want 3", len(localReqs))
+		}
+		if !hasToolSchema(localReqs[2].Tools, extTool) {
+			t.Fatalf("turn 4: expected previously activated tool %q in offered schemas", extTool)
+		}
+		if len(localReqs[2].Tools) >= allCount {
+			t.Fatalf("turn 4: expected narrowed dynamic schemas (< %d), got %d", allCount, len(localReqs[2].Tools))
+		}
+	})
 }
