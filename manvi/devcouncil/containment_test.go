@@ -486,7 +486,7 @@ func TestContainmentStopsRenameAndLinkLive(t *testing.T) {
 func TestWorkspaceContainmentFailsClosedWhenUnavailable(t *testing.T) {
 	old := workspaceWrapCommand
 	t.Cleanup(func() { workspaceWrapCommand = old })
-	workspaceWrapCommand = func(context.Context, sandbox.WorkspaceSpec, []string) ([]string, error) {
+	workspaceWrapCommand = func(context.Context, sandbox.WorkspaceSpec, []string) (*sandbox.WrappedCommand, error) {
 		return nil, errors.New("sandbox: local OS containment is unsupported on plan9")
 	}
 
@@ -496,6 +496,31 @@ func TestWorkspaceContainmentFailsClosedWhenUnavailable(t *testing.T) {
 	if !res.IsError || !strings.Contains(res.Text, "workspace containment") ||
 		!strings.Contains(res.Text, "unavailable") || !strings.Contains(res.Text, "not run") {
 		t.Fatalf("workspace containment without a backend must refuse and say so, got: %s", res.Text)
+	}
+}
+
+func TestWorkspaceContainArgvIsolatesTmpAndDeniesNetwork(t *testing.T) {
+	old := workspaceWrapCommand
+	t.Cleanup(func() { workspaceWrapCommand = old })
+
+	var gotSpec sandbox.WorkspaceSpec
+	workspaceWrapCommand = func(_ context.Context, spec sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
+		gotSpec = spec
+		return &sandbox.WrappedCommand{Argv: argv}, nil
+	}
+
+	root := t.TempDir()
+	wrapped, err := workspaceContainArgv(context.Background(), root, nil, []string{"sh", "-c", "true"})
+	if err != nil {
+		t.Fatalf("workspaceContainArgv: %v", err)
+	}
+	defer func() { _ = wrapped.Close() }()
+
+	if gotSpec.TmpDir != "" {
+		t.Errorf("workspaceContainArgv TmpDir = %q, want empty so Linux bwrap isolates /tmp", gotSpec.TmpDir)
+	}
+	if !gotSpec.DenyNetwork {
+		t.Errorf("workspaceContainArgv DenyNetwork = false, want true")
 	}
 }
 
