@@ -143,8 +143,9 @@ func TestARefusedFileSystemIsUnsupportedAndNamed(t *testing.T) {
 }
 
 // QuotePath leaves a Windows path's separators as they are, and falls back to
-// strconv.Quote, which never reads two ways, whenever anything else in the path
-// would need escaping; on a slash platform it is strconv.Quote.
+// "escaped:" + strconv.Quote, which never collides with raw-backslash outputs,
+// whenever anything else in the path would need escaping; on a slash platform
+// it is strconv.Quote.
 func TestQuotePathReadsAsThePlatformsOwnPath(t *testing.T) {
 	for _, c := range []struct {
 		path string
@@ -153,9 +154,9 @@ func TestQuotePathReadsAsThePlatformsOwnPath(t *testing.T) {
 	}{
 		{`C:\Users\x\artifacts`, '\\', `"C:\Users\x\artifacts"`},
 		{`\\server\share\a b`, '\\', `"\\server\share\a b"`},
-		{"C:\\a\nb", '\\', strconv.Quote("C:\\a\nb")},
-		{"C:\\a\"b", '\\', strconv.Quote("C:\\a\"b")},
-		{"C:\\a\u202eb", '\\', strconv.Quote("C:\\a\u202eb")},
+		{"C:\\a\nb", '\\', "escaped:" + strconv.Quote("C:\\a\nb")},
+		{"C:\\a\"b", '\\', "escaped:" + strconv.Quote("C:\\a\"b")},
+		{"C:\\a\u202eb", '\\', "escaped:" + strconv.Quote("C:\\a\u202eb")},
 		{"/home/u/a\\b", '/', strconv.Quote("/home/u/a\\b")},
 		{"/home/u/a\nb", '/', strconv.Quote("/home/u/a\nb")},
 	} {
@@ -165,5 +166,36 @@ func TestQuotePathReadsAsThePlatformsOwnPath(t *testing.T) {
 	}
 	if got, want := QuotePath("x"), `"x"`; got != want {
 		t.Errorf("QuotePath(x) = %s; want %s", got, want)
+	}
+}
+
+func TestQuotePathWindowsDoesNotCollideAcrossBranches(t *testing.T) {
+	for _, pair := range []struct {
+		name    string
+		raw     string
+		escaped string
+	}{
+		{"newline", `a\nb`, "a\nb"},
+		{"drive_newline", `C:\\a\nb`, "C:\\a\nb"},
+		{"drive_bidi", `C:\\a\u202eb`, "C:\\a\u202eb"},
+		{"invalid_utf8", `a\xffb`, "a\xffb"},
+		{"drive_invalid_utf8", `C:\\a\xffb`, "C:\\a\xffb"},
+	} {
+		t.Run(pair.name, func(t *testing.T) {
+			if pair.raw == pair.escaped {
+				t.Fatalf("test inputs must be distinct: %q", pair.raw)
+			}
+			gotRaw := quotePath(pair.raw, '\\')
+			gotEscaped := quotePath(pair.escaped, '\\')
+			if wantRaw := `"` + pair.raw + `"`; gotRaw != wantRaw {
+				t.Errorf("quotePath(%q, '\\\\') = %s; want %s", pair.raw, gotRaw, wantRaw)
+			}
+			if wantEscaped := "escaped:" + strconv.Quote(pair.escaped); gotEscaped != wantEscaped {
+				t.Errorf("quotePath(%q, '\\\\') = %s; want %s", pair.escaped, gotEscaped, wantEscaped)
+			}
+			if gotRaw == gotEscaped {
+				t.Errorf("quotePath(%q, '\\\\') and quotePath(%q, '\\\\') collided at %s", pair.raw, pair.escaped, gotRaw)
+			}
+		})
 	}
 }

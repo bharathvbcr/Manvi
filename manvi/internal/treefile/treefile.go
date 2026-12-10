@@ -58,10 +58,12 @@ var (
 // (C:\Users\x reads as "C:\Users\x", not "C:\\Users\\x", which names no path
 // a Windows user would recognise). That form is used only when nothing but the
 // separators would need escaping, which Windows' own rules for names make the
-// ordinary case; any other path falls back to strconv.Quote, so the quoted form
-// never reads two ways. A name inside the tree is quoted with %q instead, as
-// every message here does: it is slash-separated and chosen by whoever named
-// the entry.
+// ordinary case; any other path falls back to "escaped:" + strconv.Quote(p),
+// where the escaped: prefix separates fallback outputs from raw-backslash
+// outputs (which always start with ") and prevents collisions between literal
+// backslashes and strconv.Quote escape sequences. A name inside the tree is
+// quoted with %q instead, as every message here does: it is slash-separated
+// and chosen by whoever named the entry.
 func QuotePath(p string) string { return quotePath(p, filepath.Separator) }
 
 // quotePath is QuotePath for a platform whose separator is sep.
@@ -73,7 +75,7 @@ func quotePath(p string, sep rune) string {
 	if quoted := strconv.Quote(slashed); quoted[1:len(quoted)-1] == slashed {
 		return `"` + p + `"`
 	}
-	return strconv.Quote(p)
+	return "escaped:" + strconv.Quote(p)
 }
 
 func refusal(name, why string) error {
