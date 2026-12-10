@@ -40,7 +40,14 @@ type Status struct {
 	// since it last produced anything. Both are for the working row.
 	BusySecs  int
 	StallSecs int
-	Sessions  int
+	// WaitPhase, WaitSecs, WaitAttempt, and WaitMaxAttempts describe an
+	// expected wait window (retry backoff or context compaction) so the
+	// working row shows the wait phase/countdown and suppresses stall warnings.
+	WaitPhase       string
+	WaitSecs        int
+	WaitAttempt     int
+	WaitMaxAttempts int
+	Sessions        int
 }
 
 // StrictSummary reports whether this session's results can be described as
@@ -227,11 +234,20 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 	g := th.Glyphs()
 	b.Fill(r, ' ', th.Base())
 
+	expectedWait := st.WaitPhase != "" && st.WaitSecs > 0
 	label := st.BusyLabel
-	if label == "" {
+	switch {
+	case st.WaitPhase == "retrying" && st.WaitSecs > 0:
+		label = "retrying in " + itoa(st.WaitSecs) + "s"
+		if st.WaitAttempt > 0 && st.WaitMaxAttempts > 0 {
+			label += " (attempt " + itoa(st.WaitAttempt) + "/" + itoa(st.WaitMaxAttempts) + ")"
+		}
+	case st.WaitPhase == "compacting" && st.WaitSecs > 0:
+		label = "compacting context"
+	case label == "":
 		label = "working"
 	}
-	if st.StallSecs >= 15 {
+	if !expectedWait && st.StallSecs >= 15 {
 		label = label + " (no progress " + itoa(st.StallSecs) + "s)"
 	}
 	// A turn that has gone quiet for half a minute is said in bold, not in a
@@ -239,7 +255,7 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 	fg := th.Accent
 	labelFg := th.Fg
 	var labelAttrs render.Attr
-	if st.StallSecs >= stallWarnSecs {
+	if !expectedWait && st.StallSecs >= stallWarnSecs {
 		labelAttrs = render.Bold
 	}
 	meta := "ctrl+c to interrupt"

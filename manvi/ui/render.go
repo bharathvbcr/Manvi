@@ -68,6 +68,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.SelectedTests = cleanStrings(e.SelectedTests, clean)
 	e.Type = clean(e.Type)
 	e.Data = CleanJSON(e.Data, clean)
+	e.Phase = clean(e.Phase)
 	return e
 }
 
