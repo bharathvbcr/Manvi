@@ -499,7 +499,7 @@ func TestSocketReplacesAStaleSocketButNeverALiveOne(t *testing.T) {
 	}
 	live := startSocketServer(t, SocketConfig{Path: path, Options: hostOpts()})
 	c := live.dial()
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the server on the replaced socket does not answer")
 	}
 
@@ -508,7 +508,7 @@ func TestSocketReplacesAStaleSocketButNeverALiveOne(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already being served") {
 		t.Fatalf("a live socket was taken over: %v", err)
 	}
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the first server stopped answering after the refused second")
 	}
 }
@@ -570,7 +570,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	mod := newHoldModule()
 	h := startSocketServer(t, SocketConfig{Options: Options{HardRules: true, Modules: []Module{mod}}})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the first client does not control")
 	}
 
@@ -619,7 +619,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	if !socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)).Controller {
 		t.Fatal("the new controller does not control")
 	}
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the new controller cannot send ops")
 	}
 	if !strings.Contains(h.log.String(), "took over") {
@@ -630,13 +630,13 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 func TestSocketNewClientAfterTheControllerDisconnectedIsServedWithoutATakeover(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("no first controller")
 	}
 	a.close()
 	h.awaitNoController()
 	b := h.dial()
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the next client after a disconnect was not served")
 	}
 	// A takeover that finds the slot free claims it and says nobody was replaced.
@@ -669,7 +669,7 @@ func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) 
 	waitFor(t, "the abandoned request to be cancelled", mod.cancelled.Load)
 	h.awaitNoController()
 	c := h.dial()
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("no client was served after the old controller's requests ended")
 	}
 }
@@ -719,7 +719,7 @@ func TestSocketTakeoverIsRefusedRetryablyWhenTheOldControllerWillNotEnd(t *testi
 	if !took.Controller || took.TookOver {
 		t.Fatalf("the retry after the old request ended: %+v", took)
 	}
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the controller after the retry cannot send ops")
 	}
 }
@@ -727,7 +727,7 @@ func TestSocketTakeoverIsRefusedRetryablyWhenTheOldControllerWillNotEnd(t *testi
 func TestSocketTwoTakeoversAtOnceLeaveExactlyOneController(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("no first controller")
 	}
 	b, c := h.dial(), h.dial()
@@ -759,7 +759,7 @@ func TestSocketTwoTakeoversAtOnceLeaveExactlyOneController(t *testing.T) {
 	}
 	working := 0
 	for _, client := range []*socketClient{b, c} {
-		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"hello"}` + "\n"))
+		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"hello","params":{"protocol":1}}` + "\n"))
 		if resp, err := client.read(3 * time.Second); err == nil && resp.ID == "probe" && resp.OK {
 			working++
 		}

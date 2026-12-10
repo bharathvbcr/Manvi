@@ -27,9 +27,11 @@
 //   - Errors are values, not stream terminations. A failed request is a line
 //     with ok:false, and the connection stays up. A sidecar that exited on a
 //     bad request would take every other in-flight call down with it.
-//   - Unknown fields are ignored rather than refused, in both directions. The
-//     host and the harness are versioned and shipped separately, so a newer
-//     harness must not break an older host by adding a result field.
+//   - Responses always ignore unknown fields. The host and the harness are
+//     versioned and shipped separately, so a newer harness must not break an
+//     older host by adding a result field. Request strictness is per operation
+//     (either ignore or reject unknown request fields) and is published in
+//     contracts/serve.ops.schema.json.
 package serve
 
 import "encoding/json"
@@ -37,11 +39,18 @@ import "encoding/json"
 // ProtocolVersion is the wire contract's version.
 //
 // It is major-only on purpose: additive changes (a new op, a new result field)
-// do not move it, because the ignore-unknown-fields rule above already makes
-// those compatible. It moves when an existing field changes meaning, which is
-// the only case a host cannot absorb silently — and the case where continuing
-// to talk is worse than refusing to.
-const ProtocolVersion = 1
+// do not move it, because hosts ignore unknown response fields. It moves when
+// an existing field changes meaning, which is the only case a host cannot
+// absorb silently — and the case where continuing to talk is worse than
+// refusing to.
+//
+// MinProtocolVersion and MaxProtocolVersion bound the inclusive range of
+// protocol versions this harness can negotiate during hello.
+const (
+	MinProtocolVersion = 1
+	MaxProtocolVersion = 1
+	ProtocolVersion    = MaxProtocolVersion
+)
 
 // maxTokenCount bounds every token count a host may state.
 //
@@ -189,6 +198,11 @@ const (
 type HelloParams struct {
 	// Protocol is the version the host was built against.
 	Protocol int `json:"protocol"`
+	// MinProtocol and MaxProtocol optionally declare the inclusive protocol
+	// version range the host supports for version negotiation. When omitted,
+	// only Protocol is negotiated.
+	MinProtocol int `json:"min_protocol,omitempty"`
+	MaxProtocol int `json:"max_protocol,omitempty"`
 	// Host names the calling program, for diagnostics only.
 	Host string `json:"host,omitempty"`
 }
@@ -196,6 +210,11 @@ type HelloParams struct {
 // HelloResult is what the harness declares back.
 type HelloResult struct {
 	Protocol int `json:"protocol"`
+	// MinProtocol and MaxProtocol advertise the inclusive protocol version
+	// range this harness supports. Optional so hosts built before negotiation
+	// ignore them and newer hosts can detect older builds that omit them.
+	MinProtocol int `json:"min_protocol,omitempty"`
+	MaxProtocol int `json:"max_protocol,omitempty"`
 	// Ops lists the operations this build serves, so a host can degrade
 	// gracefully rather than discovering an unimplemented op mid-turn.
 	Ops []string `json:"ops"`

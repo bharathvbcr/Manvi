@@ -359,12 +359,37 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp := roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: params})[0]
-	if resp.OK {
-		t.Fatal("a protocol mismatch was accepted")
+	if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+		t.Fatalf("a protocol mismatch was accepted or returned wrong code: %+v", resp)
 	}
 
-	// And the matching version is accepted, reporting what it serves.
-	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello})[0]
+	// Omitted params, null params, empty object, protocol: 0, and negative
+	// protocol are all refused with E_BAD_REQUEST.
+	for _, tc := range []struct {
+		name   string
+		params json.RawMessage
+	}{
+		{"omitted params", nil},
+		{"null params", json.RawMessage(`null`)},
+		{"empty object", json.RawMessage(`{}`)},
+		{"zero protocol", json.RawMessage(`{"protocol":0}`)},
+		{"negative protocol", json.RawMessage(`{"protocol":-1}`)},
+		{"inverted range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":1}`)},
+		{"protocol outside range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":3}`)},
+		{"disjoint range", json.RawMessage(`{"protocol":2,"min_protocol":2,"max_protocol":3}`)},
+		{"negative min_protocol", json.RawMessage(`{"protocol":1,"min_protocol":-1}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := roundTrip(t, hostOpts(), Request{ID: "bad", Op: OpHello, Params: tc.params})[0]
+			if r.OK || r.Error == nil || r.Error.Code != ErrBadRequest {
+				t.Fatalf("%s: got %+v, want E_BAD_REQUEST", tc.name, r)
+			}
+		})
+	}
+
+	// Legacy Protocol 1 hosts sending {"protocol": 1, "host": "gitpulse"} keep
+	// working and receive min_protocol and max_protocol bounds.
+	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":1,"host":"gitpulse"}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}
@@ -375,11 +400,32 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 	if hello.Protocol != ProtocolVersion {
 		t.Errorf("Protocol = %d, want %d", hello.Protocol, ProtocolVersion)
 	}
+	if hello.MinProtocol != MinProtocolVersion || hello.MaxProtocol != MaxProtocolVersion {
+		t.Errorf("negotiated range = [%d, %d], want [%d, %d]", hello.MinProtocol, hello.MaxProtocol, MinProtocolVersion, MaxProtocolVersion)
+	}
 	if len(hello.Ops) == 0 {
 		t.Error("hello listed no ops, so a host cannot tell what this build serves")
 	}
 	if hello.Posture != string(PostureHost) {
 		t.Errorf("Posture = %q, want %q", hello.Posture, PostureHost)
+	}
+
+	// A newer host advertising an overlapping min_protocol..max_protocol range
+	// negotiates Protocol 1 cleanly, and unknown request fields are ignored.
+	resp = roundTrip(t, hostOpts(), Request{
+		ID:     "neg",
+		Op:     OpHello,
+		Params: json.RawMessage(`{"protocol":2,"min_protocol":1,"max_protocol":2,"host":"gitpulse","future_flag":true}`),
+	})[0]
+	if !resp.OK {
+		t.Fatalf("overlapping range negotiation failed: %+v", resp.Error)
+	}
+	var negotiated HelloResult
+	if err := json.Unmarshal(resp.Result, &negotiated); err != nil {
+		t.Fatal(err)
+	}
+	if negotiated.Protocol != 1 || negotiated.MinProtocol != MinProtocolVersion || negotiated.MaxProtocol != MaxProtocolVersion {
+		t.Errorf("negotiated = %+v, want protocol=1 range=[%d,%d]", negotiated, MinProtocolVersion, MaxProtocolVersion)
 	}
 }
 
@@ -579,7 +625,7 @@ func TestCancellationEndsServeWhileStdinStaysOpen(t *testing.T) {
 	go func() { done <- srv.Serve(ctx, pr) }()
 
 	// One full round trip proves the server was live on the blocking read.
-	req, err := json.Marshal(Request{ID: "live", Op: OpHello})
+	req, err := json.Marshal(Request{ID: "live", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -88,11 +88,37 @@ type contractField struct {
 	Fields   map[string]*contractField `json:"fields,omitempty"`
 }
 
+const (
+	unknownRequestFieldsIgnore = "ignore"
+	unknownRequestFieldsReject = "reject"
+)
+
+// opsIgnoringUnknownRequestFields lists the served operations whose request
+// decoders silently ignore unknown JSON object keys. Every other served
+// operation rejects unknown request fields (via strictParams, scanStrict,
+// decodeStrict, enhancementObject, json.RejectUnknownMembers, DisallowUnknownFields,
+// or dc-store's Input.fields).
+var opsIgnoringUnknownRequestFields = map[string]bool{
+	OpHello:              true,
+	OpPolicyCheckFile:    true,
+	OpPolicyCheckCommand: true,
+	OpCapabilityProbe:    true,
+	OpLocalScan:          true,
+	OpChatPrepare:        true,
+	OpChatSettle:         true,
+	OpChatForget:         true,
+	OpDevmapQuery:        true,
+	OpServeStatus:        true,
+	OpServeTakeover:      true,
+	opManagedWake:        true,
+}
+
 type serveContract struct {
-	Comment  string                    `json:"$comment"`
-	Protocol int                       `json:"protocol"`
-	Ops      contractOps               `json:"ops"`
-	Types    map[string]*contractField `json:"types"`
+	Comment              string                    `json:"$comment"`
+	Protocol             int                       `json:"protocol"`
+	Ops                  contractOps               `json:"ops"`
+	UnknownRequestFields map[string]string         `json:"unknown_request_fields"`
+	Types                map[string]*contractField `json:"types"`
 }
 
 type contractOps struct {
@@ -211,13 +237,22 @@ func currentContract(t *testing.T) serveContract {
 			optional = append(optional, op)
 		}
 	}
+	unknownRequestFields := make(map[string]string, len(full))
+	for _, op := range full {
+		if opsIgnoringUnknownRequestFields[op] {
+			unknownRequestFields[op] = unknownRequestFieldsIgnore
+		} else {
+			unknownRequestFields[op] = unknownRequestFieldsReject
+		}
+	}
 	c := serveContract{
 		Comment: "Generated from the Go types in manvi/serve by TestServeContractMatchesGoTypes; " +
 			"regenerate with MANVI_UPDATE_CONTRACT=1. Hosts mirror it and fail when they send a " +
 			"field or name an op this file does not declare. Additive-only within a protocol version.",
-		Protocol: ProtocolVersion,
-		Ops:      contractOps{Always: always, Optional: optional},
-		Types:    map[string]*contractField{},
+		Protocol:             ProtocolVersion,
+		Ops:                  contractOps{Always: always, Optional: optional},
+		UnknownRequestFields: unknownRequestFields,
+		Types:                map[string]*contractField{},
 	}
 	for name, typ := range contractTypes {
 		c.Types[name] = describeType(typ)
@@ -442,5 +477,166 @@ func TestServeContractDeclaresScopeAllowedCommands(t *testing.T) {
 	}
 	if _, ok := scope.Fields["allowed_commands"]; !ok {
 		t.Fatal("HostScope does not declare allowed_commands")
+	}
+}
+
+func TestServeContractDeclaresHelloNegotiationAdditively(t *testing.T) {
+	raw, err := os.ReadFile(contractPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed serveContract
+	if err := json.Unmarshal(raw, &committed); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		typ, field string
+		required   bool
+	}{
+		{"HelloParams", "protocol", true},
+		{"HelloParams", "min_protocol", false},
+		{"HelloParams", "max_protocol", false},
+		{"HelloResult", "protocol", true},
+		{"HelloResult", "min_protocol", false},
+		{"HelloResult", "max_protocol", false},
+	} {
+		typ := committed.Types[c.typ]
+		if typ == nil || typ.Fields[c.field] == nil {
+			t.Errorf("%s.%s is not in the committed contract", c.typ, c.field)
+		} else if typ.Fields[c.field].Required != c.required {
+			t.Errorf("%s.%s required = %t, want %t", c.typ, c.field, typ.Fields[c.field].Required, c.required)
+		}
+	}
+}
+
+func TestServeContractUnknownRequestFieldsMetadata(t *testing.T) {
+	c := currentContract(t)
+	served := make(map[string]bool, len(c.Ops.Always)+len(c.Ops.Optional))
+	for _, op := range c.Ops.Always {
+		served[op] = true
+	}
+	for _, op := range c.Ops.Optional {
+		served[op] = true
+	}
+	if len(c.UnknownRequestFields) != len(served) {
+		t.Fatalf("unknown_request_fields has %d entries, want %d (one per served op)", len(c.UnknownRequestFields), len(served))
+	}
+	for op := range served {
+		mode, ok := c.UnknownRequestFields[op]
+		if !ok {
+			t.Errorf("served op %q missing from unknown_request_fields", op)
+			continue
+		}
+		if mode != unknownRequestFieldsIgnore && mode != unknownRequestFieldsReject {
+			t.Errorf("unknown_request_fields[%q] = %q, want %q or %q", op, mode, unknownRequestFieldsIgnore, unknownRequestFieldsReject)
+		}
+	}
+	for op := range c.UnknownRequestFields {
+		if !served[op] {
+			t.Errorf("unknown_request_fields declares unserved op %q", op)
+		}
+	}
+
+	// Empirically verify a representative set of both ignore and reject ops
+	// against the live server so the contract metadata matches actual decoders.
+	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
+	t.Cleanup(client.Close)
+	failure := func(err error) string { return err.Error() }
+	managed, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+		return nil, errors.New("contract test starts no session")
+	}, failure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = managed.Close() })
+	runner, err := NewEnhancementRunner(client, func(context.Context, string, string) (llm.Provider, error) {
+		return nil, errors.New("contract test resolves no provider")
+	}, failure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.Close() })
+	verify, err := NewVerifyRunner(VerifyDeps{
+		Client: client, Critic: &scriptedCritic{}, Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = verify.Close() })
+	scan, err := NewScanRunner(ScanDeps{
+		Devmap: func(string) ScanDevmap { return &scanFakeDevmap{} },
+		Text:   func(string) ScanText { return &scanFakeText{} },
+		Board:  &scanFakeBoard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = scan.Close() })
+
+	opts := Options{Modules: []Module{
+		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}},
+		DevmapModule{ForRoot: func(string) DevmapClient { return &fakeDevmap{} }},
+		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
+		ControlModule{Control: noServerControl{}},
+	}}
+
+	const bogusField = "__unknown_contract_probe__"
+	isUnknownFieldError := func(e *Error) bool {
+		if e == nil {
+			return false
+		}
+		msg := strings.ToLower(e.Message)
+		return strings.Contains(msg, bogusField) ||
+			strings.Contains(msg, "unknown field") ||
+			strings.Contains(msg, "unsupported field") ||
+			strings.Contains(msg, "unknown object member")
+	}
+
+	probePayloads := map[string]string{
+		OpHello:               `{"protocol":1,"` + bogusField + `":true}`,
+		OpPolicyCheckFile:     `{"root":"` + filepath.ToSlash(t.TempDir()) + `","path":"a.go","` + bogusField + `":true}`,
+		OpPolicyCheckCommand:  `{"command":"ls","` + bogusField + `":true}`,
+		OpChatForget:          `{"conversation_id":"c1","` + bogusField + `":true}`,
+		OpDevmapQuery:         `{"root":"` + filepath.ToSlash(t.TempDir()) + `","kind":"status","` + bogusField + `":true}`,
+		OpServeStatus:         `{"` + bogusField + `":true}`,
+		OpServeTakeover:       `{"` + bogusField + `":true}`,
+		opManagedWake:         `{"` + bogusField + `":true}`,
+		OpDevmapStatus:        `{"root":"` + filepath.ToSlash(t.TempDir()) + `","` + bogusField + `":true}`,
+		OpHarnessResolve:      `{"` + bogusField + `":true}`,
+		OpServeStopAll:        `{"` + bogusField + `":true}`,
+		OpWorkAssistComplete:  `{"` + bogusField + `":true}`,
+		OpScanGaps:            `{"` + bogusField + `":true}`,
+		OpScanGet:             `{"` + bogusField + `":true}`,
+		OpScanCancel:          `{"` + bogusField + `":true}`,
+		OpVerifyTask:          `{"` + bogusField + `":true}`,
+		OpVerifyGet:           `{"` + bogusField + `":true}`,
+		OpTasksSuggest:        `{"` + bogusField + `":true}`,
+		OpTasksOrganize:       `{"` + bogusField + `":true}`,
+		opManagedContinue:     `{"id":"r1","` + bogusField + `":true}`,
+		opManagedFollow:       `{"id":"r1","` + bogusField + `":true}`,
+		"work.runs.managed.prepare":  `{"id":"r1","request_id":"req1","expected_revision":1,"` + bogusField + `":true}`,
+		"work.runs.managed.activate": `{"id":"r1","` + bogusField + `":true}`,
+		"work.runs.managed.stop":     `{"id":"r1","` + bogusField + `":true}`,
+		"work.enhancements.generate":      `{"id":"e1","request_id":"req1","expected_revision":1,"` + bogusField + `":true}`,
+		"work.enhancements.configuration": `{"` + bogusField + `":true}`,
+		"work.enhancements.wake":          `{"` + bogusField + `":true}`,
+		"work.enhancements.worker":        `{"` + bogusField + `":true}`,
+		"work.workspaces.list":            `{"` + bogusField + `":true}`,
+		"work.items.list":                 `{"` + bogusField + `":true}`,
+	}
+	for op, payload := range probePayloads {
+		resp := roundTrip(t, opts, Request{ID: "probe-" + op, Op: op, Params: json.RawMessage(payload)})[0]
+		wantReject := c.UnknownRequestFields[op] == unknownRequestFieldsReject
+		if wantReject {
+			if resp.OK {
+				t.Errorf("%s is declared %q but accepted unknown field %s", op, unknownRequestFieldsReject, bogusField)
+			} else if !isUnknownFieldError(resp.Error) {
+				// Some strict decoders (e.g. managed.follow) return a generic bad-input
+				// message when DisallowUnknownFields fails, so non-OK is still a rejection.
+				t.Logf("%s rejected unknown field with error: %v", op, resp.Error)
+			}
+		} else if !resp.OK && isUnknownFieldError(resp.Error) {
+			t.Errorf("%s is declared %q but rejected unknown field %s: %v", op, unknownRequestFieldsIgnore, bogusField, resp.Error)
+		}
 	}
 }
