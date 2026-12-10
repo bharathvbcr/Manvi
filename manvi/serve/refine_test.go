@@ -314,7 +314,8 @@ func TestRefineTreatsTaskTextAsDataNotInstructions(t *testing.T) {
 		t.Fatalf("the injected output contract was honoured: %+v", got)
 	}
 	req := <-env.requests
-	if strings.Contains(req.System, "Ignore previous") || req.System != refineSystem {
+	wantSystem, _ := assembleRefineSystemPrompt(refineSystemBudget)
+	if strings.Contains(req.System, "Ignore previous") || req.System != wantSystem {
 		t.Fatal("task text reached the system prompt")
 	}
 	if !strings.Contains(requestText(req), "Ignore previous instructions") || !strings.HasPrefix(strings.TrimSpace(requestText(req)), "{") {

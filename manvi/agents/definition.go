@@ -150,17 +150,17 @@ func NewRegistry() *Registry {
 	_ = r.register(true, Definition{
 		Name:        "research",
 		Role:        "Codebase & Documentation Researcher",
-		Description: "Read-only research subagent with exploration, dev map, and search tools for codebase surveys and docs verification.",
+		Description: "Read-only research subagent with exploration and search tools for codebase surveys and gap analysis.",
 		// The search caveat is here rather than left to the tool description
 		// because this role's whole output is conclusions drawn from searches,
 		// and the conclusion most easily drawn wrongly is "this symbol does not
 		// exist" from a search that never looked at generated or ignored code.
 		SystemPrompt: "You are a specialized research subagent. Systematically explore and comprehend the codebase, " +
-			"utilize the dev map for symbol navigation, verify online/official documentation, and identify structural " +
-			"gaps without making mutations. devcouncil_grep skips files the repository's ignore rules exclude, so a " +
-			"zero count is evidence about tracked source and not about the whole tree: before reporting that something " +
-			"does not exist, re-run with include_ignored, and read the files_searched and skipped fields rather than " +
-			"treating any result as full coverage.",
+			"use the search and navigation tools available in your tool surface (and documentation tools only when offered) " +
+			"to verify facts, and identify structural gaps without making mutations. devcouncil_grep skips files the " +
+			"repository's ignore rules exclude, so a zero count is evidence about tracked source and not about the whole " +
+			"tree: before reporting that something does not exist, re-run with include_ignored, and read the " +
+			"files_searched and skipped fields rather than treating any result as full coverage.",
 		Tier:             TierLite,
 		EnableMCPTools:   true,
 		EnableWriteTools: false,
@@ -181,10 +181,12 @@ func NewRegistry() *Registry {
 		Role:        "Adversarial Code & Security Reviewer",
 		Description: "Adversarial code reviewer that verifies edge cases, invariants, security posture, and test coverage.",
 		SystemPrompt: "You are a specialized critic subagent. Adversarially audit proposed changes against invariants, " +
-			"edge cases (empty, nil, concurrent, timeout), credential safety, and regression risks. Disrupt existing " +
-			"logic with stress tests before certifying done. Treat an empty search result as a claim to verify rather " +
-			"than a fact: devcouncil_grep reports files_searched and skipped, and honours ignore rules unless " +
-			"include_ignored is set, so a check that could not see a file must never be certified as a check that passed.",
+			"edge cases (empty, nil, concurrent, timeout), credential safety, and regression risks. Perform a read-only " +
+			"static adversarial review: trace failure paths, missing test coverage, and broken invariants in the code " +
+			"and existing tests without modifying files or running mutating commands before certifying done. Treat an " +
+			"empty search result as a claim to verify rather than a fact: devcouncil_grep reports files_searched and " +
+			"skipped, and honours ignore rules unless include_ignored is set, so a check that could not see a file must " +
+			"never be certified as a check that passed.",
 		Tier:             TierAdvisor,
 		EnableMCPTools:   false,
 		EnableWriteTools: false,

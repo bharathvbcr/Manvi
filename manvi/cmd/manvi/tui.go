@@ -1289,14 +1289,15 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	}
 	subRunner, caps := harnessFor(s.pipeline)
 	promptOpts := PromptOptions{
-		Provider:           at.provider.Name(),
-		TaskToolsOffered:   taskToolsOffered(s.pipeline, coreOnly),
-		BatchOffered:       batchToolOffered(s.pipeline, coreOnly),
-		DynamicTools:       dynamic,
-		ActiveGroups:       s.pipeline.ActiveGroups(),
-		CodeMapAvailable:   codeMapAvailable(caps, s.pipeline, dynamic, coreOnly),
-		DocLookupAvailable: caps.DocLookup,
-		Areas:              caps.Areas,
+		Provider:             at.provider.Name(),
+		TaskToolsOffered:     taskToolsOffered(s.pipeline, coreOnly),
+		BatchOffered:         batchToolOffered(s.pipeline, coreOnly),
+		SubagentToolsOffered: subagentToolsOffered(s.pipeline, coreOnly),
+		DynamicTools:         dynamic,
+		ActiveGroups:         s.pipeline.ActiveGroups(),
+		CodeMapAvailable:     codeMapAvailable(caps, s.pipeline, dynamic, coreOnly),
+		DocLookupAvailable:   caps.DocLookup,
+		Areas:                caps.Areas,
 	}
 	spec := resolveTurnInputs(ctx, h.reg, turnInputs{
 		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: s.pipeline,

@@ -260,6 +260,13 @@ func batchToolOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return toolOffered(pipeline, coreOnly, tools.BatchToolName)
 }
 
+// subagentToolsOffered reports whether sub-agent dispatch tools are in the
+// profile the model is handed, so subagent-guidance is omitted under
+// core_tools_only even when GroupSubagent remains in ActiveGroups.
+func subagentToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
+	return toolOffered(pipeline, coreOnly, spawnSubagentsTool)
+}
+
 // toolOffered reports whether name is in the schemas the profile offers: the
 // whole registry, or its core when core_tools_only narrows it.
 func toolOffered(pipeline *tools.Registry, coreOnly bool, name string) bool {

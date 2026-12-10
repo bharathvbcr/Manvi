@@ -165,10 +165,11 @@ func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 				}
 
 				text := promptText(reg, PromptOptions{
-					Provider:         provider,
-					TaskToolsOffered: taskToolsOffered(pipeline, coreOnly),
-					DynamicTools:     dynamic,
-					ActiveGroups:     pipeline.ActiveGroups(),
+					Provider:             provider,
+					TaskToolsOffered:     taskToolsOffered(pipeline, coreOnly),
+					SubagentToolsOffered: subagentToolsOffered(pipeline, coreOnly),
+					DynamicTools:         dynamic,
+					ActiveGroups:         pipeline.ActiveGroups(),
 					// Resolved the same way the faces resolve it, so this test
 					// exercises the decision that ships rather than a second
 					// one written for the test.
@@ -215,34 +216,125 @@ func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 	}
 }
 
-// TestPromptContainsCoreEngineeringPrinciples asserts that the unconditional
-// engineering principles are embedded and attributable across providers.
-//
-// The two that used to be listed here and no longer are — check the
-// documentation, navigate by the dev map — moved to
-// TestCapabilityGuidanceFollowsTheCapability, because they are no longer
-// unconditional. Both name something this harness may not have: there is no
-// first-party fetch at all, and the code graph needs a binary, an index and an
-// activated tool group. They are asserted there in both directions.
-func TestPromptContainsCoreEngineeringPrinciples(t *testing.T) {
+// TestDefaultFrontierPromptIsMinimalContractCore verifies that the default
+// frontier base prompt carries only the essential contract sections, excludes
+// the five opt-in behavioral scaffolds, and stays under 360 tokens.
+func TestDefaultFrontierPromptIsMinimalContractCore(t *testing.T) {
 	reg := registryWith(t, nil)
-	for _, provider := range []string{"anthropic", "gemini", "xai", local.Name} {
-		got := promptText(reg, PromptOptions{Provider: provider, TaskToolsOffered: true})
-		principles := []struct {
-			name string
-			key  string
-		}{
-			{"Systematic Review & Core Reuse", "Systematic Review & Core Reuse"},
-			{"No duplication/bloat", "Strictly avoid duplication"},
-			{"Problem Deconstruction & Hypotheses", "Problem Deconstruction & Hypotheses"},
-			{"Characterize baseline tests", "characterize baseline behavior with tests"},
-			{"Hardening & Adversarial Testing", "Hardening & Adversarial Stress-Testing"},
-			{"Inquiry & Decision Impact", "Inquiry & Decision Impact"},
+	for _, provider := range []string{"anthropic", "gemini", "xai"} {
+		text, report, faults := assemblePromptReported(reg, PromptOptions{Provider: provider, TaskToolsOffered: true})
+		if len(faults) != 0 {
+			t.Fatalf("provider %q: unexpected faults: %v", provider, faults)
 		}
-		for _, p := range principles {
-			if !strings.Contains(got, p.key) {
-				t.Errorf("provider %q: prompt missing principle %s (%q)", provider, p.name, p.key)
+		included := map[string]bool{}
+		for _, in := range report.Included {
+			included[in.Name] = true
+		}
+		wantEssential := []string{"identity", "operating-contract", "posture", "tasks", "policy"}
+		for _, name := range wantEssential {
+			if !included[name] {
+				t.Errorf("provider %q: missing essential section %q", provider, name)
 			}
+		}
+		if len(included) != len(wantEssential) {
+			t.Errorf("provider %q: got sections %v, want only %v", provider, report.Included, wantEssential)
+		}
+		removed := []string{
+			"codebase-review", "mode-guidance", "problem-deconstruction",
+			"hardening-stress-testing", "inquiry-impact",
+		}
+		for _, name := range removed {
+			if included[name] {
+				t.Errorf("provider %q: removed behavioral scaffold %q still in default prompt", provider, name)
+			}
+		}
+		for _, phrase := range []string{
+			"Systematic Review & Core Reuse",
+			"Pair Programming & Guidance",
+			"Problem Deconstruction & Hypotheses",
+			"Hardening & Adversarial Stress-Testing",
+			"Inquiry & Decision Impact",
+		} {
+			if strings.Contains(text, phrase) {
+				t.Errorf("provider %q: removed scaffold text %q still in default prompt", provider, phrase)
+			}
+		}
+		if report.Tokens >= 360 {
+			t.Errorf("provider %q: default frontier base prompt is %d tokens, want < 360", provider, report.Tokens)
+		}
+	}
+}
+
+// TestSubagentGuidanceOmittedUnderCoreToolsOnly verifies that subagent-guidance
+// requires both SubagentToolsOffered and GroupSubagent in ActiveGroups, so
+// harness.core_tools_only=true never ships it even when GroupSubagent is active.
+func TestSubagentGuidanceOmittedUnderCoreToolsOnly(t *testing.T) {
+	reg := registryWith(t, map[string]string{coreToolsOnlyKey: "true"})
+	_, pipeline, err := nativeToolsWith(reg, nil)
+	if err != nil {
+		t.Skipf("native tool surface unavailable: %v", err)
+	}
+	coreOnly := coreToolsOnly(reg, "anthropic")
+	if !coreOnly {
+		t.Fatal("expected core_tools_only=true")
+	}
+	offered := subagentToolsOffered(pipeline, coreOnly)
+	if offered {
+		t.Fatal("subagentToolsOffered must be false when core_tools_only=true")
+	}
+	text, report, faults := assemblePromptReported(reg, PromptOptions{
+		Provider:             "anthropic",
+		TaskToolsOffered:     taskToolsOffered(pipeline, coreOnly),
+		SubagentToolsOffered: offered,
+		ActiveGroups:         []string{"core", "subagent"},
+	})
+	if len(faults) != 0 {
+		t.Fatalf("unexpected faults: %v", faults)
+	}
+	if strings.Contains(text, "Delegating to sub-agents") {
+		t.Error("subagent-guidance shipped under core_tools_only=true")
+	}
+	for _, in := range report.Included {
+		if in.Name == "subagent-guidance" {
+			t.Error("report included subagent-guidance under core_tools_only=true")
+		}
+	}
+
+	// When both SubagentToolsOffered and GroupSubagent are true, it is included.
+	withText, _, _ := assemblePromptReported(registryWith(t, nil), PromptOptions{
+		Provider:             "anthropic",
+		TaskToolsOffered:     true,
+		SubagentToolsOffered: true,
+		ActiveGroups:         []string{"core", "subagent"},
+	})
+	if !strings.Contains(withText, "Delegating to sub-agents") {
+		t.Error("subagent-guidance omitted even when SubagentToolsOffered=true and GroupSubagent is active")
+	}
+}
+
+// TestWorkingMethodSectionHasNoDuplicateBehavioralRules verifies that
+// workingMethodSection keeps only turn-termination and blocker-reporting rules.
+func TestWorkingMethodSectionHasNoDuplicateBehavioralRules(t *testing.T) {
+	text := workingMethodSection()
+	for _, want := range []string{
+		"When the task is done, stop and say what you changed",
+		"If you cannot finish, say what is blocking you",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("workingMethodSection missing required rule %q", want)
+		}
+	}
+	for _, duplicated := range []string{
+		"Systematically review",
+		"dev map",
+		"Deconstruct problems",
+		"Characterize baseline behavior",
+		"maximal hardening",
+		"Clarify decisions",
+		"UI workflows",
+	} {
+		if strings.Contains(strings.ToLower(text), strings.ToLower(duplicated)) {
+			t.Errorf("workingMethodSection still contains duplicated rule %q", duplicated)
 		}
 	}
 }

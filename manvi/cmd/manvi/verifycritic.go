@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -81,7 +82,7 @@ func (c *serveCritic) get(ctx context.Context) (*criticRuntime, error) {
 // worktree, or one that fails that check, is refused: running it would read
 // whatever directory the process is in, which is a different repository from the
 // one being verified.
-func (c *serveCritic) Judge(ctx context.Context, worktree, prompt string, criteria int) (string, error) {
+func (c *serveCritic) Judge(ctx context.Context, worktree, userPrompt string, criteria int) (string, error) {
 	if !filepath.IsAbs(worktree) || filepath.Clean(worktree) != worktree {
 		return "", fmt.Errorf("the critic needs the clean absolute worktree it is judging, got %q", worktree)
 	}
@@ -106,11 +107,11 @@ func (c *serveCritic) Judge(ctx context.Context, worktree, prompt string, criter
 	if err != nil {
 		return "", fmt.Errorf("the critic will not judge %q: %w", worktree, err)
 	}
-	req := devcouncil.SubAgentRequest{Label: "verify-critic", Prompt: strings.TrimSpace(prompt), WorktreePath: root}
+	req := devcouncil.SubAgentRequest{Label: "verify-critic", Prompt: strings.TrimSpace(userPrompt), WorktreePath: root}
 	// The role's own placement, prompt and surface, read-only whatever the role
 	// says: the same policy the checkpoint critic runs under.
 	devcouncil.ApplyRole(&req, runtime.def, true)
-	req.SystemPrompt = strings.TrimRight(runtime.def.SystemPrompt, "\n") + "\n\n" + devcouncil.CriterionVerdictInstruction(criteria)
+	req.SystemPrompt, _ = assembleVerifyCriticPrompt(runtime.def.SystemPrompt, criteria)
 	// A verdict goes to the advisor tier. Without a tier the child inherits the
 	// session's model, which is the tier profile bypassed.
 	req.Tier = agents.Route(runtime.def, true, true, 1)
@@ -119,6 +120,17 @@ func (c *serveCritic) Judge(ctx context.Context, worktree, prompt string, criter
 		return "", err
 	}
 	return result.Summary, nil
+}
+
+// assembleVerifyCriticPrompt builds the verification critic system prompt
+// through prompt.Assembler with named role and criterion-verdict sections.
+func assembleVerifyCriticPrompt(rolePrompt string, criteria int) (string, prompt.Report) {
+	a := prompt.New()
+	_ = a.Add(
+		prompt.Static("role-prompt", 10, true, rolePrompt),
+		prompt.Static("criterion-verdict", 20, true, devcouncil.CriterionVerdictInstruction(criteria)),
+	)
+	return a.Assemble()
 }
 
 // buildCriticRuntime assembles the provider, model and base tool surface the

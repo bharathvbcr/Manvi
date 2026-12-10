@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 )
 
 // ManagedSession is one provider connection, never an external terminal.
@@ -1281,7 +1282,21 @@ func (j *managedJob) claimActivation(owner, session string, pid int) (receipt js
 // receipt before returning the confirmed runs.started receipt.
 var managedActivateInitWait = 2 * time.Second
 
+// managedPrefaceBudget bounds the assembled managed turn preface in tokens.
+const managedPrefaceBudget = 1024
+
 func managedTurn(provider, mode, brief string, maxContinue int) string {
+	text, _ := assembleManagedTurn(provider, mode, brief, maxContinue, managedPrefaceBudget)
+	return text
+}
+
+// assembleManagedTurn builds the managed agent turn preface through
+// prompt.Assembler with named sections and token budget enforcement, then
+// appends the recorded brief byte-for-byte verbatim at the end.
+func assembleManagedTurn(provider, mode, brief string, maxContinue, maxTokens int) (string, prompt.Report) {
+	a := prompt.New()
+	a.MaxTokens = maxTokens
+
 	var opening string
 	if maxContinue > 0 {
 		opening = fmt.Sprintf(
@@ -1291,28 +1306,41 @@ func managedTurn(provider, mode, brief string, maxContinue int) string {
 	} else {
 		opening = "You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is one unattended turn: permission requests go to the host's approval queue, but nobody can answer a question you ask in text before the turn ends, so when you need a person's decision, stop and say what is needed."
 	}
-	parts := []string{opening}
+	_ = a.Add(prompt.Static("managed-opening", 10, true, opening))
+
 	switch provider {
 	case "claude":
-		parts = append(parts, "This session loads user settings only, so the repository's project instructions, rules, skills and MCP servers were not loaded for you. Before anything else, read the repository's AGENTS.md and CLAUDE.md, and any rules or skills directories it has, and follow them.")
+		_ = a.Add(prompt.Static("managed-provider-context", 20, true,
+			"This session loads user settings only, so the repository's project instructions, rules, skills and MCP servers were not loaded for you. Before anything else, read the repository's AGENTS.md and CLAUDE.md, and any rules or skills directories it has, and follow them."))
 	case "agy":
-		parts = append(parts, "This session disables default customizations, so repository-local hooks and custom plugins were not loaded automatically. Before anything else, read the repository's AGENTS.md and GEMINI.md, and any rules or skills directories it has, and follow them.")
+		_ = a.Add(prompt.Static("managed-provider-context", 20, true,
+			"This session disables default customizations, so repository-local hooks and custom plugins were not loaded automatically. Before anything else, read the repository's AGENTS.md and GEMINI.md, and any rules or skills directories it has, and follow them."))
 	}
+
 	if mode == "inspect" {
-		parts = append(parts, "Inspect and propose a plan; do not modify files or change the task's status.")
+		_ = a.Add(prompt.Static("managed-mode-scope", 30, true,
+			"Inspect and propose a plan; do not modify files or change the task's status."))
 	} else {
-		parts = append(parts, "Carry out the saved task within the selected permission mode. When coordinating with peer agents in this repository, use the attached waylode_agent_inbox, waylode_agent_send, and waylode_inbox_read tools to check and exchange handoffs. When every acceptance criterion is met and your verification passed, mark the task done with the waylode_complete_task tool (a legacy gitpulse-mcp build names it gitpulse_complete_task), using the id on the brief's Task: line and a short summary of what changed and how you verified it; if anything is unfinished or needs a person's judgement, use status review instead and say what remains. If this session has neither tool (Manvi attaches it only when waylode-mcp or gitpulse-mcp resolves, and your own MCP servers are not loaded here), end your turn by stating the task id, the status you would have set and that summary.")
+		_ = a.Add(prompt.Static("managed-mode-scope", 30, true,
+			"Carry out the saved task within the selected permission mode. When coordinating with peer agents in this repository, use the attached waylode_agent_inbox, waylode_agent_send, and waylode_inbox_read tools to check and exchange handoffs. When every acceptance criterion is met and your verification passed, mark the task done with the waylode_complete_task tool (a legacy gitpulse-mcp build names it gitpulse_complete_task), using the id on the brief's Task: line and a short summary of what changed and how you verified it; if anything is unfinished or needs a person's judgement, use status review instead and say what remains. If this session has neither tool (Manvi attaches it only when waylode-mcp or gitpulse-mcp resolves, and your own MCP servers are not loaded here), end your turn by stating the task id, the status you would have set and that summary."))
 	}
-	parts = append(parts, "Do not publish changes (push, merge, release) on the user's behalf.")
+
+	_ = a.Add(prompt.Static("managed-publish-policy", 40, true,
+		"Do not publish changes (push, merge, release) on the user's behalf."))
+
 	// Say the brief carries guidance only when this brief does. Manvi and the
 	// store that renders briefs ship separately, so a store that predates the
 	// section must not be described as having it.
 	if strings.Contains(brief, managedGuidanceHeading) {
-		parts = append(parts, "The task brief follows. It opens with the agent guidance every Waylode handoff carries, then the saved task.")
+		_ = a.Add(prompt.Static("managed-brief-intro", 50, true,
+			"The task brief follows. It opens with the agent guidance every Waylode handoff carries, then the saved task."))
 	} else {
-		parts = append(parts, "The task brief follows. Before you change anything, read the repository's own instructions and the code the task touches, and verify your work with the project's own checks.")
+		_ = a.Add(prompt.Static("managed-brief-intro", 50, true,
+			"The task brief follows. Before you change anything, read the repository's own instructions and the code the task touches, and verify your work with the project's own checks."))
 	}
-	return strings.Join(append(parts, brief), "\n\n")
+
+	preface, report := a.Assemble()
+	return preface + "\n\n" + brief, report
 }
 
 // managedGuidanceHeading is the section dc-store's brief renders its agent

@@ -101,7 +101,7 @@ func TestProjectInstructionsAreNotCutWithoutABudget(t *testing.T) {
 	}
 }
 
-// The four guidance sections survive an oversized instructions file. This is
+// Post-instructions guidance survives an oversized instructions file. This is
 // the property the bound exists for, asserted end to end rather than through
 // the token arithmetic above.
 func TestGuidanceSurvivesAnOversizedInstructionsFile(t *testing.T) {
@@ -109,14 +109,8 @@ func TestGuidanceSurvivesAnOversizedInstructionsFile(t *testing.T) {
 	writeFile(t, dir, "AGENTS.md", strings.Repeat("- always run the full suite\n", 4000))
 
 	text, _ := instructionsTurn(t, "local", repoReader(dir))
-	for _, want := range []string{
-		"Problem Deconstruction & Hypotheses",
-		"Hardening & Adversarial Stress-Testing",
-		"Inquiry & Decision Impact",
-	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("an oversized AGENTS.md displaced %q", want)
-		}
+	if !strings.Contains(text, "When the task is done, stop and say what you changed") {
+		t.Errorf("an oversized AGENTS.md displaced working-method")
 	}
 }
 

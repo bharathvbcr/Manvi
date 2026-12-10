@@ -40,9 +40,7 @@ func sectionNames(t *testing.T, sources []prompt.Source) map[string]string {
 }
 
 // The compact prompt must carry the same sections as the full one, only
-// shorter. The two hand-written branches this replaced had already drifted:
-// the compact one omitted mode-guidance, so turning the router on removed the
-// pair-programming and YOLO guidance rather than condensing it.
+// shorter.
 func TestCompactPromptKeepsEverySectionTheFullOneHas(t *testing.T) {
 	full := sectionNames(t, promptSources(
 		routerRegistry(t, map[string]string{flags.LLMLocalGuidanceRouter: "false"}),
@@ -55,10 +53,6 @@ func TestCompactPromptKeepsEverySectionTheFullOneHas(t *testing.T) {
 		if _, ok := compact[name]; !ok {
 			t.Errorf("section %q is in the full prompt but missing from the compact one", name)
 		}
-	}
-	if _, ok := compact["mode-guidance"]; !ok {
-		t.Error("mode-guidance is absent from the compact prompt; " +
-			"which mode the model is in is not a section worth saving tokens on")
 	}
 }
 
@@ -80,9 +74,8 @@ func TestCompactPromptIsSmallerThanFull(t *testing.T) {
 		fullTokens, compactTokens, 100*float64(fullTokens-compactTokens)/float64(fullTokens))
 }
 
-// Both densities must state which mode the model is in, and they must not
-// disagree about it.
-func TestModeGuidanceFollowsThePosture(t *testing.T) {
+// Both densities must state the posture consistently.
+func TestPostureSectionFollowsThePosture(t *testing.T) {
 	for _, density := range []string{"false", "true"} {
 		yolo := sectionNames(t, promptSources(
 			routerRegistry(t, map[string]string{
@@ -90,19 +83,18 @@ func TestModeGuidanceFollowsThePosture(t *testing.T) {
 				flags.LLMLocalGuidanceRouter: density,
 			}),
 			PromptOptions{Provider: local.Name, TaskToolsOffered: true}))
-		if !strings.Contains(yolo["mode-guidance"], "YOLO") {
-			t.Errorf("router=%s: yolo posture did not produce YOLO guidance: %q", density, yolo["mode-guidance"])
+		if !strings.Contains(yolo["posture"], "Posture: yolo.") {
+			t.Errorf("router=%s: yolo posture missing from posture section: %q", density, yolo["posture"])
 		}
 
-		pair := sectionNames(t, promptSources(
+		strict := sectionNames(t, promptSources(
 			routerRegistry(t, map[string]string{
 				flags.HarnessPosture:         flags.PostureStrict,
 				flags.LLMLocalGuidanceRouter: density,
 			}),
 			PromptOptions{Provider: local.Name, TaskToolsOffered: true}))
-		if !strings.Contains(pair["mode-guidance"], "Pair Programming") {
-			t.Errorf("router=%s: strict posture did not produce pair-programming guidance: %q",
-				density, pair["mode-guidance"])
+		if !strings.Contains(strict["posture"], "Posture: strict.") {
+			t.Errorf("router=%s: strict posture missing from posture section: %q", density, strict["posture"])
 		}
 	}
 }
@@ -148,7 +140,7 @@ func TestABudgetDropsGuidanceBeforeRules(t *testing.T) {
 		}
 	}
 	// And the droppable guidance must be gone, or Essential is meaningless.
-	if strings.Contains(text, "Hardening & Adversarial Stress-Testing") {
+	if strings.Contains(text, "stop and say what you changed") {
 		t.Error("a starved budget kept non-essential guidance; Essential is not being honoured")
 	}
 }
@@ -180,24 +172,12 @@ func TestTheShippedLocalPromptFitsItsBudget(t *testing.T) {
 	}
 }
 
-// Compressing a section must not lose what it was there to say. This is the
-// failure mode of a compact wording written by hand: the section name survives
-// and the substance is edited away, which no section-name comparison catches.
-//
-// It is asserted at both densities because only one of them is the default at
-// any time, and the other is one flag away from being what a run uses.
-func TestBothDensitiesCarryTheEngineeringPrinciples(t *testing.T) {
-	principles := []string{
-		"Systematic Review & Core Reuse",
-		"Strictly avoid duplication",
-		"Problem Deconstruction & Hypotheses",
-		"characterize baseline behavior with tests",
-		"Hardening & Adversarial Stress-Testing",
-		"Inquiry & Decision Impact",
-		// Capability-gated, and asserted here with the capability present so
-		// that compacting is still what this test measures. Their absence when
-		// the capability is absent is TestCapabilityGuidanceFollowsTheCapability's
-		// job.
+// Compressing a section must not lose what it was there to say across the
+// capability-gated grounding sections and essential contract sections.
+func TestBothDensitiesCarryCapabilityGrounding(t *testing.T) {
+	wantPhrases := []string{
+		"Audit first",
+		"Verify before you claim",
 		"dev map",
 		"current documentation",
 	}
@@ -211,7 +191,7 @@ func TestBothDensitiesCarryTheEngineeringPrinciples(t *testing.T) {
 		if len(faults) != 0 {
 			t.Fatalf("router=%s: %v", router, faults)
 		}
-		for _, want := range principles {
+		for _, want := range wantPhrases {
 			if !strings.Contains(text, want) {
 				t.Errorf("router=%s: compacting dropped %q", router, want)
 			}

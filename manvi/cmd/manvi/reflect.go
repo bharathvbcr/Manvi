@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/lessons"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -284,7 +285,7 @@ func reflectionPacket(notes io.Writer, sessions *session.Store, id string) (stri
 // native and pipeline are built by the caller before its context exists, as
 // runHeadless does: building them is not cancellable work.
 func runReflector(ctx context.Context, notes io.Writer, reg *flags.Registry,
-	native *devcouncil.Registry, pipeline *tools.Registry, prompt string) (string, func(string) string, error) {
+	native *devcouncil.Registry, pipeline *tools.Registry, reflectionPrompt string) (string, func(string) string, error) {
 	env, err := buildRunEnv(ctx, notes, reg, pipeline)
 	if err != nil {
 		return "", nil, err
@@ -307,9 +308,14 @@ func runReflector(ctx context.Context, notes io.Writer, reg *flags.Registry,
 	if !ok {
 		return "", nil, fmt.Errorf("reflect: the %q role is not in the role catalogue", reflectorRoleName)
 	}
-	req := devcouncil.SubAgentRequest{Label: reflectorRoleName, Prompt: prompt, MaxTokens: reflectMaxTokens}
+	req := devcouncil.SubAgentRequest{
+		Label:     reflectorRoleName,
+		Prompt:    "Reflect on the evidence packet in your instructions and produce your attribution and lesson response.",
+		MaxTokens: reflectMaxTokens,
+	}
 	// Read-only whatever the role says, as the checkpoint critic's is.
 	devcouncil.ApplyRole(&req, def, true)
+	req.SystemPrompt, _ = assembleReflectPrompt(def.SystemPrompt, reflectionPrompt)
 	req.Tier = agents.Route(def, true, false, 1)
 
 	result, err := runner.RunSubAgent(ctx, req)
@@ -320,6 +326,17 @@ func runReflector(ctx context.Context, notes io.Writer, reg *flags.Registry,
 		_, _ = fmt.Fprintf(notes, "manvi: reflection spent %d in / %d out\n", total.InputTokens, total.OutputTokens)
 	}
 	return result.Summary, scrubber.Clean, nil
+}
+
+// assembleReflectPrompt builds the reflection system prompt through
+// prompt.Assembler with named reflector-role and lessons-prompt sections.
+func assembleReflectPrompt(rolePrompt, reflectionPrompt string) (string, prompt.Report) {
+	a := prompt.New()
+	_ = a.Add(
+		prompt.Static("reflector-role", 10, true, rolePrompt),
+		prompt.Static("reflection-instructions", 20, true, reflectionPrompt),
+	)
+	return a.Assemble()
 }
 
 // reflectorRoleName is the shipped role `manvi reflect` runs.

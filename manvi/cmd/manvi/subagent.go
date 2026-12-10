@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -84,6 +85,22 @@ type subAgentConfig struct {
 	// verdictNonce mints the per-dispatch part of a verdict marker. Nil is a
 	// fresh random value; a test sets it to a known one.
 	verdictNonce func() string
+}
+
+// assembleSubAgentPrompt builds a child turn's system prompt through
+// prompt.Assembler so every delegated turn has named-section attribution and
+// token accounting. A role's own prompt replaces the parent's; empty inherits.
+func assembleSubAgentPrompt(parentPrompt, rolePrompt, verdictInstruction string) (string, prompt.Report) {
+	a := prompt.New()
+	if strings.TrimSpace(rolePrompt) != "" {
+		_ = a.Add(prompt.Static("role-prompt", 10, true, rolePrompt))
+	} else if strings.TrimSpace(parentPrompt) != "" {
+		_ = a.Add(prompt.Static("inherited-prompt", 10, true, parentPrompt))
+	}
+	if strings.TrimSpace(verdictInstruction) != "" {
+		_ = a.Add(prompt.Static("verdict-contract", 90, true, verdictInstruction))
+	}
+	return a.Assemble()
 }
 
 // newVerdictNonce is the default verdictNonce: unguessable, and unknown to
@@ -372,6 +389,7 @@ func (p *childPlacement) carryEffort(capability llm.Capability) {
 // childTurn is one child placed and built, not yet run.
 type childTurn struct {
 	loop     *agent.Loop
+	log      *session.Log
 	provider llm.Provider
 	model    string
 	// notes are what placement changed about the parent's configuration that
@@ -699,13 +717,6 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		return childTurn{}, err
 	}
 
-	// A role's own prompt replaces the parent's. Empty means the role had none
-	// — the "self" role, or an untyped fan-out — and the child inherits, which
-	// is what those cases want.
-	systemPrompt := cfg.systemPrompt
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		systemPrompt = req.SystemPrompt
-	}
 	// A child asked for a judgement is told, in its own prompt, the exact shape
 	// the judgement has to arrive in. The instruction and the reader are
 	// written together in verdict.go for the reason every parse-the-prose
@@ -715,13 +726,21 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 	// this file and in every document the child may quote back, and a line of
 	// quoted file text that starts with it was a verdict.
 	verdictMarker := ""
+	verdictInstruction := ""
 	if strings.TrimSpace(req.Verdict) != "" {
 		nonce := cfg.verdictNonce
 		if nonce == nil {
 			nonce = newVerdictNonce
 		}
 		verdictMarker = devcouncil.DispatchVerdictMarker(req.Verdict, nonce())
-		systemPrompt = strings.TrimRight(systemPrompt, "\n") + "\n\n" + devcouncil.VerdictInstruction(verdictMarker)
+		verdictInstruction = devcouncil.VerdictInstruction(verdictMarker)
+	}
+	systemPrompt, promptReport := assembleSubAgentPrompt(cfg.systemPrompt, req.SystemPrompt, verdictInstruction)
+	if err := recordPromptAssembly(log, promptReport, systemPrompt, 0, specIdentity{}); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return childTurn{}, fmt.Errorf("sub-agent %q could not record prompt assembly: %w", req.Label, err)
 	}
 
 	var inbox <-chan string
@@ -774,7 +793,7 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		return childTurn{}, fmt.Errorf("sub-agent %q could not be started: %w", req.Label, err)
 	}
 	return childTurn{
-		loop: loop, provider: placed.provider, model: placed.model,
+		loop: loop, log: log, provider: placed.provider, model: placed.model,
 		notes: placed.notes, cleanup: cleanup, verdictMarker: verdictMarker,
 	}, nil
 }
