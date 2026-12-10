@@ -27,6 +27,12 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `devcouncil` ref-guard root-file rollback (`writeRootFile`): replaced the
+  predictable `.guard-tmp` `os.WriteFile`/`os.Rename` sequence with
+  `os.OpenRoot` + `treefile.Publish` (random `O_CREAT|O_EXCL|O_NOFOLLOW`
+  temporary sibling with `ExactPerm: true, Replace: true`) and switched mode
+  inspection to `Lstat`, refusing non-regular targets so a planted `.guard-tmp`
+  symlink cannot redirect rollback writes outside `.git/`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

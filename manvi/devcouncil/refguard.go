@@ -872,7 +872,7 @@ func (r *Registry) judgeMoves(ctx context.Context, before, after *refSnapshot, r
 			admin, dangling := newDanglingAdminHEAD(before, name)
 			switch {
 			case filePathOfKey(name) != "":
-				restoreRootFile(before, after, name, &g, v, restoredFiles)
+				restoreRootFile(before, after, name, &g, v, restoredFiles) //nolint:contextcheck // writeRootFile calls treefile.Publish with Replace: true and no AliasLock, so its context path is never entered
 			case dangling && g.Was == "":
 				removeAdminHEAD(admin, &g, v)
 				if g.Restored {
