@@ -99,8 +99,10 @@ func (l *Loop) settleFrame() error {
 // wait). It records nothing, so Draft asks it too and sizes the request from the
 // frame the turn will send.
 //
-//   - No frame, no assistant message yet: the frame opens with the prompt and the
-//     tools the Loop wants.
+//   - No frame, no assistant message yet: the frame opens with the prompt and
+//     the tools the Loop can declare (all loop-eligible tools in dynamic mode,
+//     so mid-turn activation widens offered tools via WireNotice without
+//     mutating top-level tools).
 //   - No frame, but an assistant message already in the log: the conversation
 //     predates the frame, and which system prompt and tools its signed blocks were
 //     produced under was never recorded. The frame is recorded as a growth of the
@@ -111,7 +113,7 @@ func (l *Loop) settleFrame() error {
 //   - A frame, and wanted tools it lacks: a growth, at a turn boundary.
 func (l *Loop) planFrame() (*session.FrameData, error) {
 	state := l.log.Wire()
-	wanted := l.schemas()
+	wanted := l.declarableSchemas()
 	if state.Frame != nil {
 		return l.growFrame(state.Frame, wanted)
 	}
@@ -194,7 +196,7 @@ func (l *Loop) draftFrame() (system string, tools []llm.ToolSchema, ok bool) {
 		if own := l.log.Scrubbed(l.cfg.SystemPrompt); len(own) > len(system) {
 			system = own
 		}
-		return system, append(slices.Clone(known.Tools), undeclared(known.Tools, l.schemas())...), true
+		return system, append(slices.Clone(known.Tools), undeclared(known.Tools, l.declarableSchemas())...), true
 	}
 	if next == nil {
 		next = l.log.Wire().Frame

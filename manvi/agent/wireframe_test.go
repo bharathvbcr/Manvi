@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -568,5 +569,313 @@ func TestNoticeOfAFailedRequestIsSaidAgain(t *testing.T) {
 	got := systemMessages(t, last)
 	if len(got) != 1 || !strings.Contains(got[0], "prompt two") {
 		t.Errorf("system messages = %q, want the one notice that says prompt two again", got)
+	}
+}
+
+func registerDynamicTools(t *testing.T, reg *tools.Registry, activateReadOnly bool) (activations, readOnlySpecial, mutatingSpecial *int) {
+	t.Helper()
+	activations, readOnlySpecial, mutatingSpecial = new(int), new(int), new(int)
+	if err := reg.Register(tools.Tool{
+		Schema:   llm.ToolSchema{Name: tools.ActivateToolName, Description: "activate", InputSchema: []byte(`{"type":"object"}`)},
+		ReadOnly: activateReadOnly,
+		Group:    tools.GroupCore,
+		Handler: func(context.Context, tools.Call) tools.Result {
+			*activations++
+			if _, err := reg.Activate("specialized"); err != nil {
+				return tools.Errorf("activation failed: %v", err)
+			}
+			return tools.Result{Text: "activated"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []struct {
+		name     string
+		readOnly bool
+		counter  *int
+	}{
+		{"specialized_read", true, readOnlySpecial},
+		{"specialized_write", false, mutatingSpecial},
+	} {
+		tool := echoTool(spec.name, spec.name, spec.counter)
+		tool.Group = "specialized"
+		tool.Extended = true
+		tool.ReadOnly = spec.readOnly
+		if err := reg.Register(tool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg.EnableDynamic(tools.ActivateToolName)
+	return activations, readOnlySpecial, mutatingSpecial
+}
+
+func loggedToolResult(t *testing.T, log *session.Log, callID string) session.ToolResultData {
+	t.Helper()
+	for _, e := range log.Events() {
+		if e.Type != session.ToolResult {
+			continue
+		}
+		var d session.ToolResultData
+		if err := json.Unmarshal(e.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		if string(d.ToolCallID) == callID {
+			return d
+		}
+	}
+	t.Fatalf("no tool result logged for %q", callID)
+	return session.ToolResultData{}
+}
+
+func assertZeroStaleDrops(t *testing.T, log *session.Log) {
+	t.Helper()
+	msgs, err := log.DeriveMessages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, drops, err := log.StripStale(msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drops) != 0 {
+		t.Errorf("StripStale dropped %d thinking block(s), want 0: %+v", len(drops), drops)
+	}
+}
+
+func TestWireFrameDynamicActivationNextStep(t *testing.T) {
+	script := []string{
+		wireStart + wireThinkingBlock(0, "activate first", "sig-1") +
+			wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{}"`, true) + wireFinish("tool_use"),
+		wireStart + wireThinkingBlock(0, "use specialized", "sig-2") +
+			wireToolCall(1, "toolu_spec", "specialized_read", `"{}"`, true) + wireFinish("tool_use"),
+		thinkingAnswer("sig-3"),
+	}
+	c := newConvo(t, script, nil)
+	activations, readSpec, _ := registerDynamicTools(t, c.reg, true)
+
+	if err := c.turn("dynamic prompt", "run specialized", nil); err != nil {
+		t.Fatal(err)
+	}
+	if *activations != 1 || *readSpec != 1 {
+		t.Fatalf("activations=%d specialized_read=%d, want 1 and 1", *activations, *readSpec)
+	}
+	if res := loggedToolResult(t, c.log, "toolu_spec"); res.IsError {
+		t.Fatalf("activated tool returned error: %+v", res)
+	}
+
+	reqs := c.requests()
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+	assertFrameStable(t, reqs)
+	if got := wireToolNames(t, reqs[0].Tools); !slices.Equal(got, []string{tools.ActivateToolName, "specialized_read", "specialized_write"}) {
+		t.Fatalf("declared tools = %v, want all eligible tools sorted", got)
+	}
+	if n := assertPrefixesPreserved(t, reqs); n < 1 {
+		t.Fatalf("only %d replays were checked", n)
+	}
+	if got := signedBlocks(t, reqs[2]); len(got) != 2 || got[0].signature != "sig-1" || got[1].signature != "sig-2" {
+		t.Errorf("request 2 signed blocks = %+v, want sig-1 and sig-2 preserved", got)
+	}
+	assertZeroStaleDrops(t, c.log)
+
+	notices := advNotices(c.log)
+	if len(notices) != 2 {
+		t.Fatalf("notices = %d, want 2 (initial narrow + post-activation widen): %+v", len(notices), notices)
+	}
+	if !slices.Equal(notices[0].Offered, []string{tools.ActivateToolName}) {
+		t.Errorf("first notice offered = %v, want [%s]", notices[0].Offered, tools.ActivateToolName)
+	}
+	if !slices.Equal(notices[1].Offered, []string{tools.ActivateToolName, "specialized_read", "specialized_write"}) {
+		t.Errorf("second notice offered = %v, want widened active set", notices[1].Offered)
+	}
+	var frames int
+	for _, e := range c.log.Events() {
+		if e.Type == session.WireFrame {
+			frames++
+		}
+	}
+	if frames != 1 {
+		t.Errorf("wire/frame count = %d, want 1 (no frame growth)", frames)
+	}
+}
+
+func TestWireFrameDynamicActivationSameResponse(t *testing.T) {
+	script := []string{
+		wireStart + wireThinkingBlock(0, "activate and use", "sig-1") +
+			wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{}"`, true) +
+			wireToolCall(2, "toolu_spec", "specialized_read", `"{}"`, true) + wireFinish("tool_use"),
+		thinkingAnswer("sig-2"),
+	}
+	c := newConvo(t, script, nil)
+	activations, readSpec, _ := registerDynamicTools(t, c.reg, true)
+
+	if err := c.turn("dynamic prompt", "activate and run", nil); err != nil {
+		t.Fatal(err)
+	}
+	if *activations != 1 || *readSpec != 1 {
+		t.Fatalf("activations=%d specialized_read=%d, want 1 and 1", *activations, *readSpec)
+	}
+	if res := loggedToolResult(t, c.log, "toolu_spec"); res.IsError {
+		t.Fatalf("same-response activated tool returned error: %+v", res)
+	}
+
+	reqs := c.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("requests = %d, want 2", len(reqs))
+	}
+	assertFrameStable(t, reqs)
+	assertPrefixesPreserved(t, reqs)
+	if got := signedBlocks(t, reqs[1]); len(got) != 1 || got[0].signature != "sig-1" {
+		t.Errorf("request 1 signed blocks = %+v, want sig-1 preserved", got)
+	}
+	assertZeroStaleDrops(t, c.log)
+	notices := advNotices(c.log)
+	if len(notices) != 2 {
+		t.Fatalf("notices = %d, want 2: %+v", len(notices), notices)
+	}
+	if !slices.Contains(notices[1].Offered, "specialized_read") {
+		t.Errorf("second notice offered = %v, want specialized_read included", notices[1].Offered)
+	}
+}
+
+func TestWireFrameDynamicFiltersRespectLoopFlags(t *testing.T) {
+	t.Run("ReadOnly", func(t *testing.T) {
+		script := []string{
+			wireStart + wireThinkingBlock(0, "try both", "sig-1") +
+				wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{}"`, true) +
+				wireToolCall(2, "toolu_read", "specialized_read", `"{}"`, true) +
+				wireToolCall(3, "toolu_write", "specialized_write", `"{}"`, true) + wireFinish("tool_use"),
+			thinkingAnswer("sig-2"),
+		}
+		c := newConvo(t, script, nil)
+		activations, readSpec, writeSpec := registerDynamicTools(t, c.reg, true)
+		if err := c.turn("p", "go", func(cfg *Config, _ *bus.Bus) { cfg.ReadOnly = true }); err != nil {
+			t.Fatal(err)
+		}
+		if *activations != 1 || *readSpec != 1 || *writeSpec != 0 {
+			t.Fatalf("activations=%d read=%d write=%d, want 1, 1, 0", *activations, *readSpec, *writeSpec)
+		}
+		if got := wireToolNames(t, c.requests()[0].Tools); !slices.Equal(got, []string{tools.ActivateToolName, "specialized_read"}) {
+			t.Fatalf("ReadOnly declared tools = %v, want only read-only tools", got)
+		}
+		if res := loggedToolResult(t, c.log, "toolu_read"); res.IsError {
+			t.Fatalf("specialized_read returned error: %+v", res)
+		}
+		if res := loggedToolResult(t, c.log, "toolu_write"); !res.IsError {
+			t.Fatalf("specialized_write was not refused: %+v", res)
+		}
+		assertFrameStable(t, c.requests())
+		assertZeroStaleDrops(t, c.log)
+	})
+
+	t.Run("CoreToolsOnly", func(t *testing.T) {
+		script := []string{
+			wireStart + wireThinkingBlock(0, "try extended", "sig-1") +
+				wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{}"`, true) +
+				wireToolCall(2, "toolu_read", "specialized_read", `"{}"`, true) + wireFinish("tool_use"),
+			thinkingAnswer("sig-2"),
+		}
+		c := newConvo(t, script, nil)
+		activations, readSpec, writeSpec := registerDynamicTools(t, c.reg, true)
+		if err := c.turn("p", "go", func(cfg *Config, _ *bus.Bus) { cfg.CoreToolsOnly = true }); err != nil {
+			t.Fatal(err)
+		}
+		if *activations != 1 || *readSpec != 0 || *writeSpec != 0 {
+			t.Fatalf("activations=%d read=%d write=%d, want 1, 0, 0", *activations, *readSpec, *writeSpec)
+		}
+		if got := wireToolNames(t, c.requests()[0].Tools); !slices.Equal(got, []string{tools.ActivateToolName}) {
+			t.Fatalf("CoreToolsOnly declared tools = %v, want only core tool", got)
+		}
+		if res := loggedToolResult(t, c.log, "toolu_read"); !res.IsError {
+			t.Fatalf("extended tool was not refused: %+v", res)
+		}
+		assertFrameStable(t, c.requests())
+	})
+
+	t.Run("ChatOnly", func(t *testing.T) {
+		script := []string{
+			wireStart + wireThinkingBlock(0, "try tool", "sig-1") +
+				wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{}"`, true) +
+				wireToolCall(2, "toolu_read", "specialized_read", `"{}"`, true) + wireFinish("tool_use"),
+			thinkingAnswer("sig-2"),
+		}
+		c := newConvo(t, script, nil)
+		activations, readSpec, _ := registerDynamicTools(t, c.reg, true)
+		if err := c.turn("p", "go", func(cfg *Config, _ *bus.Bus) { cfg.ChatOnly = true }); err != nil {
+			t.Fatal(err)
+		}
+		if *activations != 0 || *readSpec != 0 {
+			t.Fatalf("activations=%d read=%d, want 0, 0", *activations, *readSpec)
+		}
+		if raw := c.requests()[0].Tools; len(raw) != 0 && string(raw) != "null" && string(raw) != "[]" {
+			t.Fatalf("ChatOnly declared tools = %s, want none", raw)
+		}
+	})
+}
+
+func TestWireFrameDynamicSurvivesResume(t *testing.T) {
+	script := []string{
+		wireStart + wireThinkingBlock(0, "activate", "sig-1") +
+			wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{}"`, true) + wireFinish("tool_use"),
+		wireStart + wireThinkingBlock(0, "use", "sig-2") +
+			wireToolCall(1, "toolu_spec1", "specialized_read", `"{}"`, true) + wireFinish("tool_use"),
+		thinkingAnswer("sig-3"),
+		wireStart + wireThinkingBlock(0, "use again", "sig-4") +
+			wireToolCall(1, "toolu_spec2", "specialized_read", `"{}"`, true) + wireFinish("tool_use"),
+		thinkingAnswer("sig-5"),
+	}
+	c := newConvo(t, script, nil)
+	_, readSpec, _ := registerDynamicTools(t, c.reg, true)
+
+	if err := c.turn("p", "first", nil); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := session.RestoreLog(c.log.Events())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.log = restored
+	if err := c.turn("p", "second", nil); err != nil {
+		t.Fatal(err)
+	}
+	if *readSpec != 2 {
+		t.Fatalf("specialized_read ran %d times, want 2", *readSpec)
+	}
+	reqs := c.requests()
+	assertFrameStable(t, reqs)
+	if n := assertPrefixesPreserved(t, reqs); n < 4 {
+		t.Fatalf("only %d replays were checked", n)
+	}
+	assertZeroStaleDrops(t, c.log)
+	var frames int
+	for _, e := range c.log.Events() {
+		if e.Type == session.WireFrame {
+			frames++
+		}
+	}
+	if frames != 1 {
+		t.Errorf("wire/frame count = %d, want 1 across resume", frames)
+	}
+}
+
+func TestWireFrameDynamicRefusesInactiveBeforeActivation(t *testing.T) {
+	script := []string{
+		wireStart + wireThinkingBlock(0, "skip activation", "sig-1") +
+			wireToolCall(1, "toolu_spec", "specialized_read", `"{}"`, true) + wireFinish("tool_use"),
+		thinkingAnswer("sig-2"),
+	}
+	c := newConvo(t, script, nil)
+	_, readSpec, _ := registerDynamicTools(t, c.reg, true)
+
+	if err := c.turn("p", "call inactive", nil); err != nil {
+		t.Fatal(err)
+	}
+	if *readSpec != 0 {
+		t.Fatalf("inactive tool ran %d times, want 0", *readSpec)
+	}
+	res := loggedToolResult(t, c.log, "toolu_spec")
+	if !res.IsError || !strings.Contains(res.Text, tools.ActivateToolName) {
+		t.Fatalf("result = %+v, want error hinting %s", res, tools.ActivateToolName)
 	}
 }
