@@ -27,6 +27,14 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- Gemini continuation (`manvi/llm/gemini`): stripped human-readable `summary`
+  fields from `thought` steps before persisting version 2 `ReplayState`
+  (preserving `signature` and unknown opaque fields, while keeping
+  `llm.ReasoningBlock.Text` in the neutral message for UI and scrubbing).
+  `validateContinuation` now fails closed on legacy v2 journals whose retained
+  `thought` summary disagrees with `llm.ReasoningBlock.Text` and rejects
+  unrecognized non-text blocks inside `model_output` `content` or `thought`
+  `summary`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
