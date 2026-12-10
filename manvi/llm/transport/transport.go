@@ -1723,6 +1723,16 @@ func (c *Client) PostStream(
 		resp, failure := c.attempt(ctx, http.MethodPost, path, payload)
 		if failure == nil {
 			if accept == nil {
+				if err := ctx.Err(); err != nil {
+					if resp != nil && resp.Body != nil {
+						_ = resp.Body.Close()
+					}
+					cancelledErr := &Error{Provider: c.Provider, Attempts: attempt, Err: err, cancelled: true}
+					if accErr := c.finishAttempt(finish, resp, cancelledErr, attempt); accErr != nil {
+						return nil, accErr
+					}
+					return nil, cancelledErr
+				}
 				if err := c.finishAttempt(finish, resp, nil, attempt); err != nil {
 					return nil, err
 				}
@@ -1730,6 +1740,18 @@ func (c *Client) PostStream(
 			}
 			accepted, rejected := accept(resp)
 			if rejected == nil {
+				if err := ctx.Err(); err != nil {
+					if accepted.Body != nil {
+						_ = accepted.Body.Close()
+					} else if resp != nil && resp.Body != nil {
+						_ = resp.Body.Close()
+					}
+					cancelledErr := &Error{Provider: c.Provider, Attempts: attempt, Err: err, cancelled: true}
+					if accErr := c.finishAttempt(finish, resp, cancelledErr, attempt); accErr != nil {
+						return nil, accErr
+					}
+					return nil, cancelledErr
+				}
 				if err := c.finishAttempt(finish, resp, nil, attempt); err != nil {
 					if accepted.Body != nil {
 						_ = accepted.Body.Close()

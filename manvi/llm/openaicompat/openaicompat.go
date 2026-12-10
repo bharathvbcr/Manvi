@@ -299,7 +299,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)), nil
+	return newStream(ctx, respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)), nil
 }
 
 // appliedMaxTokens is the bound this adapter will actually send. One owner, so

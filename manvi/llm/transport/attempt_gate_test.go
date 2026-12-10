@@ -135,3 +135,112 @@ func TestCancellationAfterServerReceivesRequestRetainsUnknownCharge(t *testing.T
 		t.Fatalf("outcome=%+v err=%v", outcome, err)
 	}
 }
+
+func TestPostStreamCancelDuringPreflightRecordsAttemptUnknown(t *testing.T) {
+	t.Run("cancelled while PreflightStream waits for first content frame", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "event: ping\ndata: {}\n\n")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() {
+			close(release)
+			srv.Close()
+		}()
+
+		var outcome AttemptResult
+		var bodyClosed atomic.Bool
+		var preflightEntered atomic.Bool
+		ctx = WithAttemptGate(ctx, func(context.Context, AttemptInfo) (func(AttemptResult) error, error) {
+			return func(r AttemptResult) error { outcome = r; return nil }, nil
+		})
+
+		body, err := fastClient(t, srv.URL).PostStream(ctx, "/model", nil, func(resp *http.Response) (StreamAccepted, *Error) {
+			preflightEntered.Store(true)
+			orig := resp.Body
+			resp.Body = closeHookReadCloser{ReadCloser: orig, onClose: func() { bodyClosed.Store(true) }}
+			return PreflightStream(resp, "test", 0, func(frame string) (bool, *Error) {
+				name, _ := FrameFields(frame)
+				if name == "ping" {
+					cancel()
+					return true, nil
+				}
+				return false, nil
+			})
+		})
+		if !preflightEntered.Load() {
+			t.Fatal("accept callback was never entered")
+		}
+		if body != nil {
+			_ = body.Close()
+			t.Fatal("PostStream returned a live body after preflight cancellation")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if !bodyClosed.Load() {
+			t.Fatal("resp.Body was not closed on preflight cancellation")
+		}
+		if outcome.State != AttemptUnknown {
+			t.Fatalf("outcome = %+v, want AttemptUnknown", outcome)
+		}
+	})
+
+	t.Run("cancelled right as accept returns nil rejection", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: ok\n\n")
+		}))
+		defer srv.Close()
+
+		var outcome AttemptResult
+		var bodyClosed atomic.Bool
+		ctx = WithAttemptGate(ctx, func(context.Context, AttemptInfo) (func(AttemptResult) error, error) {
+			return func(r AttemptResult) error { outcome = r; return nil }, nil
+		})
+
+		body, err := fastClient(t, srv.URL).PostStream(ctx, "/model", nil, func(resp *http.Response) (StreamAccepted, *Error) {
+			cancel()
+			wrapped := closeHookReadCloser{ReadCloser: resp.Body, onClose: func() { bodyClosed.Store(true) }}
+			return StreamAccepted{Body: wrapped}, nil
+		})
+		if body != nil {
+			_ = body.Close()
+			t.Fatal("PostStream returned a live body when ctx was cancelled at accept")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if !bodyClosed.Load() {
+			t.Fatal("accepted.Body was not closed when ctx was cancelled after accept")
+		}
+		if outcome.State != AttemptUnknown {
+			t.Fatalf("outcome = %+v, want AttemptUnknown", outcome)
+		}
+	})
+}
+
+type closeHookReadCloser struct {
+	io.ReadCloser
+	onClose func()
+}
+
+func (c closeHookReadCloser) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return c.ReadCloser.Close()
+}
+

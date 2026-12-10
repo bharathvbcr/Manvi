@@ -29,7 +29,7 @@ func TestOpenBlocksCountAgainstTheDecodeCap(t *testing.T) {
 			i)
 	}
 
-	s := newStream(io.NopCloser(strings.NewReader(body.String())), "m", 0)
+	s := newStream(nil, io.NopCloser(strings.NewReader(body.String())), "m", 0)
 	defer s.Close()
 
 	var err error
@@ -66,7 +66,7 @@ func TestAnOrdinaryResponseIsNotChargedIntoRefusal(t *testing.T) {
 	// truncated one and is refused at EOF, which is not what this test is about.
 	body.WriteString("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 
-	s := newStream(io.NopCloser(strings.NewReader(body.String())), "m", 0)
+	s := newStream(nil, io.NopCloser(strings.NewReader(body.String())), "m", 0)
 	defer s.Close()
 
 	var err error

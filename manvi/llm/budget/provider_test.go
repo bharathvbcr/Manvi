@@ -479,3 +479,76 @@ func TestSettlementKeepsEveryAdmittedAttemptOfAStreamCall(t *testing.T) {
 		t.Fatalf("an earlier admitted attempt was left in flight: %+v", s)
 	}
 }
+
+type pricedGemini struct {
+	*gemini.Adapter
+}
+
+func (p *pricedGemini) Capability(model string) (llm.Capability, bool) {
+	c, ok := p.Adapter.Capability(model)
+	if !ok {
+		return llm.Capability{}, false
+	}
+	if c.ContextWindow == 0 {
+		c.ContextWindow = 100_000
+	}
+	if c.MaxOutputTokens == 0 {
+		c.MaxOutputTokens = 8_192
+	}
+	return c, true
+}
+
+func (*pricedGemini) PriceOf(string) (budget.Prices, bool) {
+	return budget.Prices{Rates: budget.Rates{Input: 100, Output: 200, CacheWrite: 100, CacheRead: 25}}, true
+}
+
+func TestGeminiPreflightCancellationReturnsErrorWithoutLiveStream(t *testing.T) {
+	l := ledger(t, 1_000_000_000)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	preambleSent := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: interaction.created\ndata: {\"event_type\":\"interaction.created\"}\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(preambleSent)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	go func() {
+		<-preambleSent
+		cancel()
+	}()
+
+	p := &budget.Provider{
+		Inner:  &pricedGemini{Adapter: gemini.New(server.URL, adaptertest.Secret("fixture-key"))},
+		Ledger: l,
+	}
+	req := request()
+	req.Model = "gemini-2.5-flash"
+	stream, err := p.Stream(ctx, req)
+	if stream != nil {
+		_ = stream.Close()
+		t.Fatal("preflight cancellation returned a live stream")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	s := snapshot(t, l)
+	if s.RetainedAttempts != 1 || s.Settled != 0 || len(s.InFlight) != 0 {
+		t.Fatalf("snapshot = %+v, want 1 retained attempt, 0 settled, 0 in-flight", s)
+	}
+}
+

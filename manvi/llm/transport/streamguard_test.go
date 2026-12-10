@@ -265,3 +265,152 @@ func TestPreflightStreamIsBoundedWhenTheServerGoesMute(t *testing.T) {
 		t.Fatalf("failure = %v after %s", failure, time.Since(start))
 	}
 }
+
+type closeTrackingBody struct {
+	r      io.Reader
+	closed atomic.Int32
+}
+
+func (b *closeTrackingBody) Read(p []byte) (int, error) {
+	if b.closed.Load() > 0 {
+		return 0, io.ErrClosedPipe
+	}
+	return b.r.Read(p)
+}
+
+func (b *closeTrackingBody) Close() error {
+	b.closed.Add(1)
+	return nil
+}
+
+// TestPreflightStreamLateTimerDoesNotCloseAcceptedBody verifies that once
+// PreflightStream settles on acceptance, a timer callback that was already
+// committed to running cannot close the accepted body.
+func TestPreflightStreamLateTimerDoesNotCloseAcceptedBody(t *testing.T) {
+	for _, stopWins := range []bool{false, true} {
+		name := "callback already started"
+		if stopWins {
+			name = "callback still queued"
+		}
+		t.Run(name, func(t *testing.T) {
+			clock := &heldClock{stopWins: stopWins}
+			body := &closeTrackingBody{r: strings.NewReader("event: text\ndata: hello\n\nevent: text\ndata: world\n\n")}
+			resp := &http.Response{Body: body}
+			accepted, failure := preflightStreamWithClock(resp, "p", time.Minute, func(string) (bool, *Error) {
+				return false, nil
+			}, clock)
+			if failure != nil {
+				t.Fatalf("unexpected preflight failure: %v", failure)
+			}
+			if clock.armed() != 1 {
+				t.Fatalf("armed %d timers, want 1", clock.armed())
+			}
+
+			// Late timer callback runs after acceptance.
+			clock.fire()
+
+			if body.closed.Load() != 0 {
+				t.Fatalf("late preflight timer closed accepted body %d time(s)", body.closed.Load())
+			}
+			got, err := io.ReadAll(accepted.Body)
+			if err != nil {
+				t.Fatalf("reading accepted body after late timer: %v", err)
+			}
+			if !strings.Contains(string(got), "data: hello") || !strings.Contains(string(got), "data: world") {
+				t.Fatalf("accepted body lost data: %q", got)
+			}
+			_ = accepted.Body.Close()
+		})
+	}
+}
+
+// TestPreflightStreamTimerRaceDoesNotCloseAcceptedBody stresses real
+// time.AfterFunc firing concurrently with preflight acceptance under -race.
+func TestPreflightStreamTimerRaceDoesNotCloseAcceptedBody(t *testing.T) {
+	for range 64 {
+		pr, pw := io.Pipe()
+		var closes atomic.Int32
+		body := &closeCountingReadCloser{ReadCloser: pr, closes: &closes}
+		go func() {
+			time.Sleep(time.Millisecond)
+			_, _ = io.WriteString(pw, "event: text\ndata: ok\n\n")
+			_ = pw.Close()
+		}()
+		accepted, failure := PreflightStream(&http.Response{Body: body}, "p", time.Millisecond, func(string) (bool, *Error) {
+			return false, nil
+		})
+		if failure != nil {
+			var stalled *ErrStalled
+			if !errors.As(failure, &stalled) {
+				t.Fatalf("unexpected failure: %v", failure)
+			}
+			continue
+		}
+		// Give any racing timer callback a chance to run.
+		time.Sleep(2 * time.Millisecond)
+		if n := closes.Load(); n != 0 {
+			t.Fatalf("racing timer closed accepted body %d time(s)", n)
+		}
+		got, err := io.ReadAll(accepted.Body)
+		if err != nil {
+			t.Fatalf("reading accepted body failed: %v", err)
+		}
+		if !strings.Contains(string(got), "data: ok") {
+			t.Fatalf("unexpected body: %q", got)
+		}
+		_ = accepted.Body.Close()
+	}
+}
+
+type closeCountingReadCloser struct {
+	io.ReadCloser
+	closes *atomic.Int32
+}
+
+func (c *closeCountingReadCloser) Close() error {
+	c.closes.Add(1)
+	return c.ReadCloser.Close()
+}
+
+type errReadCloser struct {
+	err error
+}
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
+
+func TestPreflightStreamReturnsCancelledError(t *testing.T) {
+	t.Run("request context cancelled on read error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://example.invalid", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		resp := &http.Response{
+			Request: req,
+			Body:    errReadCloser{err: io.ErrUnexpectedEOF},
+		}
+		accepted, failure := PreflightStream(resp, "p", time.Second, func(string) (bool, *Error) { return true, nil })
+		if accepted.Body != nil {
+			t.Fatal("expected nil accepted body on cancelled preflight")
+		}
+		if failure == nil || !errors.Is(failure, context.Canceled) || failure.Status != 0 || failure.Retryable() {
+			t.Fatalf("failure = %#v, want non-retryable cancelled Error with Status 0", failure)
+		}
+	})
+
+	t.Run("read error is context.DeadlineExceeded without request", func(t *testing.T) {
+		resp := &http.Response{
+			Body: errReadCloser{err: context.DeadlineExceeded},
+		}
+		accepted, failure := PreflightStream(resp, "p", time.Second, func(string) (bool, *Error) { return true, nil })
+		if accepted.Body != nil {
+			t.Fatal("expected nil accepted body on deadline exceeded preflight")
+		}
+		if failure == nil || !errors.Is(failure, context.DeadlineExceeded) || failure.Status != 0 || failure.Retryable() {
+			t.Fatalf("failure = %#v, want non-retryable deadline Error with Status 0", failure)
+		}
+	})
+}
+
