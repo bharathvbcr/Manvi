@@ -455,7 +455,10 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if !event.Observation.Complete {
 			if s.Phase != PostAction {
 				if next, cmds, applied, err := consultRecovery(p, s, step, event.Observation, inputs); applied {
-					return next, cmds, err
+					if err != nil {
+						return previous, nil, err
+					}
+					return next, cmds, nil
 				}
 			}
 			return retryObservation(p, s, command("observe"), FailureIncompleteObserve, "incomplete observation: "+event.Observation.Reason)
@@ -465,7 +468,10 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		}
 		if event.Observation.Matches != 1 || event.Observation.TargetID == "" {
 			if next, cmds, applied, err := consultRecovery(p, s, step, event.Observation, inputs); applied {
-				return next, cmds, err
+				if err != nil {
+					return previous, nil, err
+				}
+				return next, cmds, nil
 			}
 			return retryObservation(p, s, command("observe"), FailureAmbiguousTarget, fmt.Sprintf("target resolves to %d elements", event.Observation.Matches))
 		}
@@ -476,6 +482,9 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.Observation = event.Observation
 		rung := ladder[event.Observation.StrategyIndex]
 		if anchor := rung.Visual; anchor != nil {
+			if step.Kind != "click" || step.Effect != "change" {
+				return previous, nil, errors.New("visual observation is only permitted for change-effect click steps")
+			}
 			v := event.Observation.Visual
 			if v == nil || v.TargetID != event.Observation.TargetID || v.AnchorSHA256 != anchor.SHA256 || len(v.FrameSHA256) != 64 || !v.Matched.Inside(anchor.FrameWidth, anchor.FrameHeight) || v.Matched.Width != anchor.Width || v.Matched.Height != anchor.Height {
 				return previous, nil, errors.New("visual observation lacks its native match binding")
@@ -522,7 +531,10 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		default:
 			if !event.Observation.Actionable {
 				if next, cmds, applied, err := consultRecovery(p, s, step, event.Observation, inputs); applied {
-					return next, cmds, err
+					if err != nil {
+						return previous, nil, err
+					}
+					return next, cmds, nil
 				}
 				s.Phase = Paused
 				s.settle(FailureNotActionable, "target is not actionable: "+event.Observation.Reason)
@@ -531,6 +543,9 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			if step.Effect == "change" {
 				s.Phase = AwaitingApproval
 				return s, []Command{command("request_approval")}, nil
+			}
+			if s.Observation.Visual != nil {
+				return previous, nil, errors.New("visual observation is only permitted for change-effect click steps")
 			}
 			s.Phase = Acting
 			return s, []Command{command("act")}, nil
@@ -666,6 +681,9 @@ func consultRecovery(p *Program, s State, step Step, obs Observation, inputs map
 	for _, r := range p.spec.Recoveries {
 		if r.When.Target != obs.Target {
 			continue
+		}
+		if obs.Visual != nil || p.spec.Targets[r.When.Target].HasVisual() || p.spec.Targets[r.Action.Target].HasVisual() {
+			return s, nil, true, errors.New("visual targets are not permitted in recoveries")
 		}
 		if s.RecoveryCounts[r.ID] >= r.Max {
 			continue

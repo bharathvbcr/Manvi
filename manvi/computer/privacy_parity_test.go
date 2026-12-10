@@ -370,7 +370,18 @@ func TestApprovalReusesTheCaptureDigestWithoutChangingIt(t *testing.T) {
 	if err := r.capture(raw, policy); err != nil {
 		t.Fatal(err)
 	}
-	for name, sel := range map[string]workflow.Selector{"semantic": {Role: "button", Name: "Go"}, "visual": {Visual: &workflow.VisualAnchor{}}} {
+	for name, sel := range map[string]workflow.Selector{
+		"semantic": {Role: "button", Name: "Go"},
+		"visual":   {Visual: &workflow.VisualAnchor{}},
+		"visual_fallback": {
+			Strategies: []workflow.Selector{
+				{Role: "button", Name: "Go"},
+				{Visual: &workflow.VisualAnchor{}},
+			},
+			Rationale: "semantic with visual fallback",
+			Stability: "visual",
+		},
+	} {
 		want, err := approvalFingerprint(raw, sel)
 		if err != nil {
 			t.Fatal(err)

@@ -3,6 +3,7 @@ package computer
 import (
 	"errors"
 	"sort"
+	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -162,6 +163,32 @@ func ExplainResolve(err error, selector workflow.Selector, o Observation) (reaso
 	if brokerErr.Code == "target_ambiguous" {
 		matches = 2
 	}
-	d := Diagnose(selector, o)
-	return brokerErr.Error() + "; match=" + d.Confidence, matches, true
+	ladder := selector.Ladder()
+	if len(ladder) <= 1 {
+		d := Diagnose(selector.Primary(), o)
+		return brokerErr.Error() + "; match=" + d.Confidence, matches, true
+	}
+	confidences := make([]string, len(ladder))
+	summary := "missing"
+	for i, rung := range ladder {
+		c := Diagnose(rung, o).Confidence
+		confidences[i] = c
+		switch c {
+		case "incomplete_observation":
+			if summary == "missing" || summary == "visual_requires_native_resolution" {
+				summary = c
+			}
+		case "ambiguous":
+			summary = c
+		case "unique_semantic_match":
+			if summary != "ambiguous" {
+				summary = c
+			}
+		case "visual_requires_native_resolution":
+			if summary == "missing" {
+				summary = c
+			}
+		}
+	}
+	return brokerErr.Error() + "; match=" + summary + " (" + strings.Join(confidences, ",") + ")", matches, true
 }

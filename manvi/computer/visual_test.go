@@ -287,3 +287,122 @@ func TestPublicVisualMatchBindsDisplayedSanitizedPixels(t *testing.T) {
 		t.Fatal("public match leaks private hash or does not bind displayed pixels")
 	}
 }
+
+func TestVisualFallbackRungCannotProbeProtectedPixels(t *testing.T) {
+	opts, base := runFixture(t, true)
+	base.observation = paintedObservation(t, base.observation)
+	opts.Session.Window = base.observation.Window
+	a, err := CreateVisualAnchor(base.observation, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Search = PixelRect{Width: 100, Height: 80}
+	secret := "private"
+	bounds := Bounds{10, 10, 20, 10}
+	base.observation.Nodes = append(base.observation.Nodes, Node{ID: "private", Role: "text_field", Name: "Member ID", Value: &secret, Bounds: &bounds})
+	opts.Privacy = PrivacyPolicy{PID: 1, WindowID: 2, SensitiveTargets: []Selector{{Name: "Member ID"}}}
+	spec := opts.Program.Capability()
+	spec.Targets["search"] = workflow.Selector{
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "Missing semantic primary"},
+			{Visual: &a},
+		},
+		Rationale: "semantic primary with visual fallback",
+		Stability: "visual",
+	}
+	spec.Steps[0].Kind = "click"
+	spec.Steps[0].Effect = "change"
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Program, err = workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &visualDesktop{testDesktop: base}
+	opts.Desktop = d
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.State.Phase != workflow.Failed || !strings.Contains(result.State.Reason, "protected pixels") {
+		t.Fatalf("fallback visual privacy rejection absent: %+v %v", result.State, err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.resolutions != 0 || d.acts != 0 || d.grants != 0 {
+		t.Fatalf("fallback visual rung reached ResolveTarget/Act: resolutions=%d acts=%d grants=%d", d.resolutions, d.acts, d.grants)
+	}
+}
+
+func TestVisualFallbackLadderBindsFullFrameDigestOnObserveAndRevalidation(t *testing.T) {
+	opts, base := runFixture(t, true)
+	base.observation = paintedObservation(t, base.observation)
+	opts.Session.Window = base.observation.Window
+	a, err := CreateVisualAnchor(base.observation, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{X: 4, Y: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := opts.Program.Capability()
+	spec.Targets["search"] = workflow.Selector{
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "Missing semantic primary"},
+			{Visual: &a},
+		},
+		Rationale: "semantic primary with visual fallback",
+		Stability: "visual",
+	}
+	spec.Steps[0].Kind = "click"
+	spec.Steps[0].Effect = "change"
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Program, err = workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutation := changePixel(t, base.observation)
+	d := &visualDesktop{testDesktop: base, mutate: &mutation}
+	opts.Desktop = d
+	changed := make(chan struct{}, 1)
+	opts.OnRecord = func(r Record) error {
+		if r.Event != nil && r.Event.Kind == "approval_changed" {
+			changed <- struct{}{}
+		}
+		return nil
+	}
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := waitPhase(t, ctx, run, workflow.AwaitingApproval)
+	if s.Observation.Visual == nil || s.Observation.StrategyIndex != 1 {
+		t.Fatalf("expected visual fallback match at strategy_index=1: %+v", s.Observation)
+	}
+	if err = run.Send(ctx, Control{Kind: "approve", Epoch: s.Epoch, ActionID: s.ActionID(opts.Program), ObservationID: s.Observation.ID}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-changed:
+	case <-ctx.Done():
+		t.Fatal("pixel change did not revoke approval for visual fallback ladder")
+	}
+	d.mu.Lock()
+	grants, acts := d.grants, d.acts
+	d.mu.Unlock()
+	if grants != 0 || acts != 0 {
+		t.Fatalf("changed frame on visual fallback ladder was granted or dispatched: grants=%d acts=%d", grants, acts)
+	}
+	s = waitPhase(t, ctx, run, workflow.AwaitingApproval)
+	if err = run.Send(ctx, Control{Kind: "cancel", Epoch: s.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = run.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

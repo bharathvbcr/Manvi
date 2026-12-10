@@ -169,3 +169,81 @@ func (d *countingDesktop) Act(ctx context.Context, s Session, a Action) (Receipt
 	}
 	return receipt, err
 }
+
+func TestApprovedChangeStepRevalidatesFallbackRungAndRecordsStrategyIndex(t *testing.T) {
+	balance := "$1,250.00"
+	o := observationFixture(t)
+	o.Nodes = []Node{
+		{ID: "find", Role: "button", Name: "Find member", Enabled: true, Actions: []string{"press"}},
+		{ID: "balance", Role: "text_field", Name: "Balance", Value: &balance, Enabled: true},
+	}
+	spec := workflow.Capability{
+		SchemaVersion: 1, ID: "bank", Revision: "1", Application: "bank",
+		Targets: map[string]workflow.Selector{
+			"search": {
+				Strategies: []workflow.Selector{
+					{Role: "button", Name: "Search"},
+					{Role: "button", Name: "Find member"},
+				},
+				Rationale: "tenant label drift",
+				Stability: "semantic",
+			},
+			"balance": {Name: "Balance"},
+		},
+		Limits: workflow.DefaultLimits(),
+		Steps: []workflow.Step{
+			{ID: "search", Kind: "press", Target: "search", Effect: "change"},
+			{ID: "read", Kind: "extract", Target: "balance", Effect: "read", Output: "balance", OutputType: "money", Currency: "USD"},
+		},
+	}
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &visualDesktop{testDesktop: &testDesktop{observation: o}}
+	var records []Record
+	var mu sync.Mutex
+	opts := RunOptions{
+		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		OnRecord: func(r Record) error {
+			mu.Lock()
+			records = append(records, r)
+			mu.Unlock()
+			return nil
+		},
+	}
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := waitPhase(t, ctx, run, workflow.AwaitingApproval)
+	if s.Observation.StrategyIndex != 1 {
+		t.Fatalf("expected initial observe strategy_index=1, got %d", s.Observation.StrategyIndex)
+	}
+	if err := run.Send(ctx, Control{Kind: "approve", Epoch: s.Epoch, ActionID: s.ActionID(p), ObservationID: s.Observation.ID}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.State.Phase != workflow.Completed {
+		t.Fatalf("approved fallback change step failed: %+v %v", result.State, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	revalidated := false
+	for _, r := range records {
+		if r.Kind == "observation" && r.Stage == "approval_revalidation" {
+			if r.StrategyIndex != 1 {
+				t.Fatalf("expected approval_revalidation strategy_index=1, got %d", r.StrategyIndex)
+			}
+			revalidated = true
+		}
+	}
+	if !revalidated {
+		t.Fatal("approval_revalidation audit record missing")
+	}
+}

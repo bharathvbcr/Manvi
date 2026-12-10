@@ -111,6 +111,17 @@ func validateVisualPrivacy(raw Observation, policy PrivacyPolicy, a *VisualAncho
 	}
 	return checkProtectedSearch(raw, policy, a.Search)
 }
+
+// validateLadderVisualPrivacy validates every visual rung in s.Ladder() against
+// the current frame and privacy policy before any rung is sent to ResolveTarget.
+func validateLadderVisualPrivacy(raw Observation, policy PrivacyPolicy, s workflow.Selector) error {
+	for _, rung := range s.Ladder() {
+		if err := validateVisualPrivacy(raw, policy, rung.Visual); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRect) error {
 	w, h := raw.Screenshot.Width, raw.Screenshot.Height
 	if !search.Inside(w, h) {
@@ -181,7 +192,7 @@ func sensitivePixelRect(n Node, w Bounds, width, height int) (image.Rectangle, e
 }
 func approvalFingerprint(o Observation, s workflow.Selector) ([32]byte, error) {
 	semantic := semanticFingerprint(o)
-	if s.Visual == nil {
+	if !s.HasVisual() {
 		return semantic, nil
 	}
 	return frameFingerprint(o)

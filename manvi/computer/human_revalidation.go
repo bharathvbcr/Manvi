@@ -31,7 +31,7 @@ func (r *workResult) approval(raw Observation, privacy PrivacyPolicy, s workflow
 		return [32]byte{}, err
 	}
 	r.fingerprinted = true
-	if s.Visual != nil {
+	if s.HasVisual() {
 		return r.takeoverFingerprint, nil
 	}
 	return r.semantic, nil

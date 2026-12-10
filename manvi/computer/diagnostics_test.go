@@ -95,3 +95,38 @@ func TestDryResolveLadderReportsRungIndexAndAmbiguity(t *testing.T) {
 		t.Fatalf("expected missing: %+v", missing)
 	}
 }
+
+func TestExplainResolveInspectsAllLadderRungs(t *testing.T) {
+	o := Observation{
+		Complete: true,
+		Nodes: []Node{
+			{ID: "1", Role: "button", Name: "Confirm creation", Enabled: true},
+			{ID: "2", Role: "button", Name: "Confirm creation", Enabled: true},
+		},
+	}
+	ambiguousLadder := workflow.Selector{
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "Ghost"},
+			{Role: "button", Name: "Confirm creation"},
+		},
+		Rationale: "fallback is ambiguous",
+		Stability: "semantic",
+	}
+	reason, matches, handled := ExplainResolve(&BrokerError{Code: "target_ambiguous", Delivery: "not_sent", Message: "many"}, ambiguousLadder, o)
+	if !handled || matches != 2 || !strings.Contains(reason, "match=ambiguous") || !strings.Contains(reason, "(missing,ambiguous)") {
+		t.Fatalf("ExplainResolve missed fallback ambiguity: %q matches=%d handled=%v", reason, matches, handled)
+	}
+
+	visualLadder := workflow.Selector{
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "Ghost"},
+			{Visual: &workflow.VisualAnchor{}},
+		},
+		Rationale: "fallback is visual",
+		Stability: "visual",
+	}
+	reason, matches, handled = ExplainResolve(&BrokerError{Code: "target_missing", Delivery: "not_sent", Message: "gone"}, visualLadder, o)
+	if !handled || matches != 0 || !strings.Contains(reason, "match=visual_requires_native_resolution") || !strings.Contains(reason, "(missing,visual_requires_native_resolution)") {
+		t.Fatalf("ExplainResolve missed visual fallback rung: %q matches=%d handled=%v", reason, matches, handled)
+	}
+}

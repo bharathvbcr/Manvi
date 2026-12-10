@@ -1120,7 +1120,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = err
 				return r
 			}
-			if err := validateVisualPrivacy(raw, opts.Privacy, command.Selector.Primary().Visual); err != nil {
+			if err := validateLadderVisualPrivacy(raw, opts.Privacy, command.Selector); err != nil {
 				r.err = err
 				return r
 			}
@@ -1188,7 +1188,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = err
 				return r
 			}
-			if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector.Primary()); err != nil {
+			if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector); err != nil {
 				r.err = err
 				return r
 			}
@@ -1196,12 +1196,11 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = &approvalChanged{}
 				return r
 			}
-			selector := selectorFrom(command.Selector.Primary())
-			if err := validateVisualPrivacy(raw, opts.Privacy, selector.Visual); err != nil {
+			if err := validateLadderVisualPrivacy(raw, opts.Privacy, command.Selector); err != nil {
 				r.err = err
 				return r
 			}
-			target, err := resolveTarget(ctx, opts.Desktop, session, raw.ID, selector)
+			target, index, err := resolveLadder(ctx, opts.Desktop, session, raw.ID, command.Selector)
 			if err != nil {
 				r.err = err
 				return r
@@ -1212,7 +1211,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			} else {
 				a.TargetID = target.Node.ID
 			}
-			if err := opts.OnRecord(Record{Kind: "observation", Stage: "approval_revalidation", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Observation: r.observation, RecoveryID: command.RecoveryID}); err != nil {
+			if err := opts.OnRecord(Record{Kind: "observation", Stage: "approval_revalidation", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Observation: r.observation, RecoveryID: command.RecoveryID, StrategyIndex: index}); err != nil {
 				r.err = err
 				return r
 			}
@@ -1250,20 +1249,20 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		r.err = err
 		return r
 	}
-	if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector.Primary()); err != nil {
+	if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector); err != nil {
 		r.err = err
 		return r
 	}
 	safe := *r.observation
 	o := workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Target: command.Step.Target}
 	if command.Kind != "observe_after" {
-		if err := validateVisualPrivacy(raw, opts.Privacy, command.Selector.Primary().Visual); err != nil {
+		if err := validateLadderVisualPrivacy(raw, opts.Privacy, command.Selector); err != nil {
 			r.err = err
 			return r
 		}
 		target, index, err := resolveLadder(ctx, opts.Desktop, session, raw.ID, command.Selector)
 		if err != nil {
-			reason, matches, handled := ExplainResolve(err, command.Selector.Primary(), raw)
+			reason, matches, handled := ExplainResolve(err, command.Selector, raw)
 			if !handled {
 				r.err = err
 				return r

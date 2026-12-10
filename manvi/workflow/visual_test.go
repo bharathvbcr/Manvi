@@ -95,3 +95,191 @@ func TestVisualProgramAndEventsOwnTheirAnchorsAndMatches(t *testing.T) {
 		t.Fatal("visual event aliases state or bypasses approval")
 	}
 }
+
+func TestSelectorHasVisual(t *testing.T) {
+	a := &VisualAnchor{SHA256: strings.Repeat("a", 64)}
+	if (Selector{}).HasVisual() {
+		t.Fatal("empty selector reported visual")
+	}
+	if (Selector{Role: "button", Name: "Go"}).HasVisual() {
+		t.Fatal("flat semantic selector reported visual")
+	}
+	if !(Selector{Visual: a}).HasVisual() {
+		t.Fatal("flat visual selector did not report visual")
+	}
+	if (Selector{Strategies: []Selector{{Name: "A"}, {Name: "B"}}, Rationale: "r", Stability: "semantic"}).HasVisual() {
+		t.Fatal("semantic-only ladder reported visual")
+	}
+	if !(Selector{Strategies: []Selector{{Name: "A"}, {Visual: a}}, Rationale: "r", Stability: "visual"}).HasVisual() {
+		t.Fatal("semantic-to-visual ladder did not report visual")
+	}
+}
+
+func TestVisualCompilerRejectsVisualAnchorsAcrossLadderAndRecoveries(t *testing.T) {
+	var base Capability
+	if err := json.Unmarshal(visualDocument(t), &base); err != nil {
+		t.Fatal(err)
+	}
+	anchorVal := *base.Targets["search"].Visual
+	anchor := &anchorVal
+	fallbackLadder := Selector{
+		Strategies: []Selector{
+			{Role: "button", Name: "Search"},
+			{Visual: anchor},
+		},
+		Rationale: "semantic with visual fallback",
+		Stability: "visual",
+	}
+
+	// Valid change-effect click with semantic primary and visual fallback compiles.
+	valid := base
+	valid.Targets = map[string]Selector{
+		"search":  fallbackLadder,
+		"balance": base.Targets["balance"],
+	}
+	raw, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Compile(raw); err != nil {
+		t.Fatalf("change-effect click with visual fallback rung rejected: %v", err)
+	}
+
+	cases := map[string]func(*Capability){
+		"read click with visual fallback rung": func(c *Capability) {
+			c.Targets["search"] = fallbackLadder
+			c.Steps[0].Kind = "click"
+			c.Steps[0].Effect = "read"
+		},
+		"non-click change step with visual fallback rung": func(c *Capability) {
+			c.Targets["search"] = fallbackLadder
+			c.Steps[0].Kind = "press"
+			c.Steps[0].Effect = "change"
+		},
+		"recovery when.target with visual rung 0": func(c *Capability) {
+			c.Targets["dismiss"] = Selector{Role: "button", Name: "Dismiss"}
+			c.Recoveries = []Recovery{{
+				ID:     "rec",
+				When:   RecoveryWhen{Target: "search", Predicate: Predicate{Op: "exists"}},
+				Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+				Max:    1,
+			}}
+		},
+		"recovery when.target with visual rung 1": func(c *Capability) {
+			c.Targets["search"] = fallbackLadder
+			c.Targets["dismiss"] = Selector{Role: "button", Name: "Dismiss"}
+			c.Recoveries = []Recovery{{
+				ID:     "rec",
+				When:   RecoveryWhen{Target: "search", Predicate: Predicate{Op: "exists"}},
+				Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+				Max:    1,
+			}}
+		},
+		"recovery action.target with visual rung 0": func(c *Capability) {
+			c.Targets["trigger"] = Selector{Role: "button", Name: "Trigger"}
+			c.Targets["dismiss"] = Selector{Visual: anchor}
+			c.Steps[0] = Step{ID: "search", Kind: "press", Target: "trigger", Effect: "read"}
+			c.Recoveries = []Recovery{{
+				ID:     "rec",
+				When:   RecoveryWhen{Target: "trigger", Predicate: Predicate{Op: "exists"}},
+				Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+				Max:    1,
+			}}
+		},
+		"recovery action.target with visual rung 1": func(c *Capability) {
+			c.Targets["trigger"] = Selector{Role: "button", Name: "Trigger"}
+			c.Targets["dismiss"] = fallbackLadder
+			c.Steps[0] = Step{ID: "search", Kind: "press", Target: "trigger", Effect: "read"}
+			c.Recoveries = []Recovery{{
+				ID:     "rec",
+				When:   RecoveryWhen{Target: "trigger", Predicate: Predicate{Op: "exists"}},
+				Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+				Max:    1,
+			}}
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			var c Capability
+			if err := json.Unmarshal(visualDocument(t), &c); err != nil {
+				t.Fatal(err)
+			}
+			mutate(&c)
+			b, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Compile(b); err == nil {
+				t.Fatalf("%s unexpectedly compiled", name)
+			}
+		})
+	}
+}
+
+func TestReducerRejectsVisualReadStepAndVisualRecovery(t *testing.T) {
+	compiled, err := Compile(visualDocument(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchorVal := *compiled.Capability().Targets["search"].Visual
+	anchor := &anchorVal
+	fallback := Selector{
+		Strategies: []Selector{
+			{Role: "button", Name: "Search"},
+			{Visual: anchor},
+		},
+		Rationale: "semantic with visual fallback",
+		Stability: "visual",
+	}
+
+	// Bypass Compile to verify Reduce defense-in-depth on a read-effect step.
+	readSpec := compiled.Capability()
+	readSpec.Targets["search"] = fallback
+	readSpec.Steps[0].Kind = "click"
+	readSpec.Steps[0].Effect = "read"
+	readProg := &Program{spec: readSpec, positions: map[string]int{"search": 0, "read": 1}}
+	s := start(t, readProg)
+	e := inputEvent(s, "observed")
+	e.Observation = Observation{
+		ID:            "frame",
+		TargetID:      "visual-1",
+		Matches:       1,
+		StrategyIndex: 1,
+		Complete:      true,
+		Actionable:    true,
+		Visual: &VisualMatch{
+			TargetID:     "visual-1",
+			AnchorSHA256: anchor.SHA256,
+			FrameSHA256:  strings.Repeat("a", 64),
+			Matched:      PixelRect{Width: 8, Height: 8},
+		},
+	}
+	if _, cmds, err := Reduce(readProg, s, e, nil); err == nil || len(cmds) != 0 {
+		t.Fatalf("Reduce accepted visual match on read step: cmds=%+v err=%v", cmds, err)
+	}
+
+	// Bypass Compile to verify consultRecovery never emits an unapproved visual act.
+	recSpec := compiled.Capability()
+	recSpec.Targets["trigger"] = Selector{Role: "button", Name: "Trigger"}
+	recSpec.Targets["dismiss"] = fallback
+	recSpec.Steps[0] = Step{ID: "search", Kind: "press", Target: "trigger", Effect: "read"}
+	recSpec.Recoveries = []Recovery{{
+		ID:     "dismiss_visual",
+		When:   RecoveryWhen{Target: "trigger", Predicate: Predicate{Op: "exists"}},
+		Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+		Max:    1,
+	}}
+	recProg := &Program{spec: recSpec, positions: map[string]int{"search": 0, "read": 1}}
+	rs := start(t, recProg)
+	re := inputEvent(rs, "observed")
+	re.Observation = Observation{
+		ID:       "frame",
+		Target:   "trigger",
+		Complete: true,
+		Matches:  0,
+		Value:    Value{Type: "string"},
+	}
+	if _, cmds, err := Reduce(recProg, rs, re, nil); err == nil || len(cmds) != 0 {
+		t.Fatalf("consultRecovery emitted unapproved visual act: cmds=%+v err=%v", cmds, err)
+	}
+}
