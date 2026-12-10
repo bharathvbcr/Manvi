@@ -163,8 +163,14 @@ func TestReasoningOnlyMessageIsOmittedRatherThanSentHollow(t *testing.T) {
 			t.Fatalf("message %d (%s) survived with no content; no wire can carry it", i, msg.Role)
 		}
 	}
-	if len(out) != 2 {
-		t.Fatalf("expected the reasoning-only message to be omitted, got %d messages", len(out))
+	if len(out) != 1 || out[0].Role != RoleUser || len(out[0].Content) != 2 {
+		t.Fatalf("expected the reasoning-only message to be omitted and adjacent user turns coalesced into 1 message with 2 blocks, got %+v", out)
+	}
+	if b0, ok := out[0].Content[0].(TextBlock); !ok || b0.Text != "go" {
+		t.Fatalf("first coalesced block = %#v, want TextBlock{Text: \"go\"}", out[0].Content[0])
+	}
+	if b1, ok := out[0].Content[1].(TextBlock); !ok || b1.Text != "continue" {
+		t.Fatalf("second coalesced block = %#v, want TextBlock{Text: \"continue\"}", out[0].Content[1])
 	}
 	// The omission has to be reported, or history shrinks with no record.
 	var emptied int

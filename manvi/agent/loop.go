@@ -245,11 +245,18 @@ const (
 // produce: the same dead end, discovered an hour later.
 const MaxCheckpointBounces = 2
 
+// DefaultMaxMalformedRetries is how many consecutive malformed-only steps a
+// turn tolerates before terminating with Outcome.MalformedExhausted.
+const DefaultMaxMalformedRetries = 3
+
 // Config drives one loop.
 type Config struct {
 	Provider llm.Provider
 	Registry *llm.Registry
 	Model    string
+	// MaxMalformedRetries bounds consecutive steps that emit only malformed
+	// tool calls (no valid tool calls). Zero uses DefaultMaxMalformedRetries.
+	MaxMalformedRetries int
 	// Effort is the reasoning tier a turn *starts* at. It is not necessarily
 	// the tier every request carries: see EffortCeiling.
 	Effort string
@@ -439,6 +446,12 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	}
 	if cfg.MaxSteps <= 0 {
 		return nil, errors.New("agent: MaxSteps must be positive; an unbounded turn is not a turn")
+	}
+	if cfg.MaxMalformedRetries < 0 {
+		return nil, errors.New("agent: MaxMalformedRetries must not be negative")
+	}
+	if cfg.MaxMalformedRetries == 0 {
+		cfg.MaxMalformedRetries = DefaultMaxMalformedRetries
 	}
 	if !serialLookupModes[cfg.SerialLookups] {
 		return nil, fmt.Errorf("agent: SerialLookups %q is not off, note or refuse", cfg.SerialLookups)
@@ -741,10 +754,11 @@ func (l *Loop) effectiveMaxTokens() int {
 	return 0
 }
 
-// recordMalformedEvents appends MalformedToolCall evidence entries without
-// injecting a retry prompt. Used both by reportMalformed and by the exhausted
-// exit path so the final unrecoverable step still leaves evidence in the log.
-func (l *Loop) recordMalformedEvents(response llm.Response) error {
+// recordMalformed appends MalformedToolCall evidence events for each
+// unreconstructable tool call in response, without injecting a retry prompt.
+// Used both by reportMalformed and by the exhausted exit path so the final
+// unrecoverable step still leaves evidence in the log.
+func (l *Loop) recordMalformed(response llm.Response) error {
 	for _, m := range response.Malformed {
 		if _, err := l.log.Append(session.MalformedToolCall, session.MalformedCallData{
 			ToolCallID: llm.CallID(boundField(string(m.ID))), Tool: boundField(m.Name), Reason: boundField(m.Reason),
@@ -776,7 +790,7 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 		b.WriteString("\nSend the call again in full.")
 	}
 
-	if err := l.recordMalformedEvents(response); err != nil {
+	if err := l.recordMalformed(response); err != nil {
 		return err
 	}
 	_, err := l.log.Append(session.UserMessage, session.MessageData{
@@ -915,7 +929,7 @@ type Outcome struct {
 	// Malformed counts tool calls the adapter could not reconstruct.
 	Malformed int
 	// MalformedExhausted is true when consecutive malformed-only steps reached
-	// maxMalformedRetries and ended the turn early.
+	// Config.MaxMalformedRetries and terminated the turn.
 	MalformedExhausted bool
 	// Decoding reports compensations the adapter made across the turn, so a
 	// misconfigured server is visible in the outcome rather than only in a log.
@@ -1002,10 +1016,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// across the turn, for the same reason: a provider that keeps pausing is not
 	// a condition more requests will fix.
 	pauses := 0
-	// malformedStreak counts consecutive steps whose only tool calls were
-	// malformed. Reset as soon as a step dispatches a valid tool call or
-	// completes without malformed calls.
-	malformedStreak := 0
+	// consecutiveMalformed counts consecutive steps whose response carried
+	// malformed tool calls and no valid tool calls.
+	consecutiveMalformed := 0
 	for step := 1; ; step++ {
 		// The budget, not the step number. They are the same for a turn that
 		// keeps getting somewhere, and the ceiling still cannot be exceeded
@@ -1084,15 +1097,14 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		if err != nil {
 			return l.endedByError(ctx, &out, err)
 		}
-		if len(calls) == 0 && len(response.Malformed) > 0 {
-			malformedStreak++
-			if malformedStreak >= 2 {
-				tally.circling = true
-			}
+		malformedOnly := len(calls) == 0 && len(response.Malformed) > 0
+		if malformedOnly {
+			consecutiveMalformed++
 		} else {
-			malformedStreak = 0
+			consecutiveMalformed = 0
 		}
-		l.chargeStep(&out, len(calls), len(response.Malformed), tally)
+		malformedExhausted := malformedOnly && consecutiveMalformed >= l.cfg.MaxMalformedRetries
+		l.chargeStep(&out, len(calls), tally, malformedOnly, malformedExhausted)
 
 		// A call the adapter could not reconstruct is told to the model rather
 		// than ending the turn. The step is not wasted: the model learns that
@@ -1101,11 +1113,11 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		// discarded every completed step of the turn with it.
 		if len(response.Malformed) > 0 {
 			out.Malformed += len(response.Malformed)
-			if len(calls) == 0 && malformedStreak >= maxMalformedRetries {
-				out.MalformedExhausted = true
-				if err := l.recordMalformedEvents(response); err != nil {
+			if malformedExhausted {
+				if err := l.recordMalformed(response); err != nil {
 					return out, err
 				}
+				out.MalformedExhausted = true
 				if err := l.endStep(); err != nil {
 					return out, err
 				}
@@ -1791,7 +1803,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 
 // chargeStep spends the step's cost from the turn's budget, and raises the
 // reasoning tier when the step showed the turn going in circles.
-func (l *Loop) chargeStep(out *Outcome, calls, malformed int, tally stepTally) {
+func (l *Loop) chargeStep(out *Outcome, calls int, tally stepTally, malformedOnly, malformedExhausted bool) {
 	// The step is charged here, before any path that leaves the iteration,
 	// so no route through the loop can take a step without paying for it.
 	if tally.serialRefused && tally.ran == 0 {
@@ -1799,7 +1811,7 @@ func (l *Loop) chargeStep(out *Outcome, calls, malformed int, tally stepTally) {
 		// the step is charged like a text-only one, not as waste.
 		calls = 0
 	}
-	cost, noProgress := l.progress.endStep(calls, tally.ran, malformed, tally.progressed)
+	cost, noProgress := l.progress.endStep(calls, tally.ran, tally.progressed, malformedOnly)
 	out.BudgetSpent += cost
 	if noProgress {
 		out.NoProgressSteps++
@@ -1815,7 +1827,13 @@ func (l *Loop) chargeStep(out *Outcome, calls, malformed int, tally stepTally) {
 	// nothing else in the step made up for it. A step that refused a repeat
 	// and still moved the work forward is a model correcting itself, which
 	// is the behaviour this must not tax.
-	if tally.circling && !tally.progressed {
+	//
+	// A malformed-only step that will be retried also qualifies: the model
+	// failed to emit a valid tool call at the current tier, so buying a higher
+	// reasoning rung on the retry helps it recover. When the malformed retry
+	// cap has just been exhausted, no retry request will be sent, so the tier
+	// is left at what the last request actually carried.
+	if (tally.circling || (malformedOnly && !malformedExhausted)) && !tally.progressed {
 		if next, ok := l.effortPlan.Next(l.effort); ok {
 			l.effort = next
 			out.EffortTo = next
@@ -2068,10 +2086,6 @@ const maxNullRetries = 3
 // maxPauses bounds how many times a turn continues a provider-hosted tool loop
 // that paused. Past it the turn ends on llm.StopPause and says so, unfinished.
 const maxPauses = 4
-
-// maxMalformedRetries bounds how many consecutive malformed-only steps a turn
-// will retry before stopping early.
-const maxMalformedRetries = 3
 
 // isNullResponse reports a response the server completed having generated
 // nothing: no text, no tool call, and no output tokens.

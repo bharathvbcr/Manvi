@@ -188,15 +188,16 @@ func (p *progressTracker) mutated(name string, result tools.Result) bool {
 
 // endStep folds a finished step into the streak. It returns what the step costs
 // against the budget, and whether it was a step that ran work and got nowhere.
-func (p *progressTracker) endStep(calls, ran, malformed int, progressed bool) (cost int, noProgress bool) {
+func (p *progressTracker) endStep(calls, ran int, progressed, malformedOnly bool) (cost int, noProgress bool) {
 	if p == nil {
 		return 1, false
 	}
 	switch {
-	case calls == 0 && malformed > 0:
-		// Malformed-only step: the model tried to invoke a tool and nothing
-		// could be parsed or dispatched. Charge it as a stall and advance the
-		// no-progress streak rather than treating it as benign prose.
+	case calls == 0 && malformedOnly:
+		// The model emitted only malformed tool call(s) that could not be
+		// reconstructed, so nothing valid ran. Unlike plain prose, this is a
+		// failed step that made no progress: charge StallCost and advance the
+		// stall streak.
 		p.streak++
 		return StallCost, true
 	case calls == 0:
