@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -27,6 +28,7 @@ type Gap struct {
 	Type     string `json:"gap_type"`
 	Severity string `json:"severity"`
 	Blocking bool   `json:"blocking"`
+	Strength string `json:"strength,omitempty"`
 	File     string `json:"file,omitempty"`
 	Detail   string `json:"description"`
 }
@@ -58,6 +60,14 @@ type Report struct {
 	// tell — this is the "a check that could not run must never look like one
 	// that ran and passed" rule, in report form.
 	Degraded []string `json:"degraded"`
+	// Substance carries the diff informativeness measurement from dcverify v2.
+	Substance *dcverify.Substance `json:"substance,omitempty"`
+	// StubASTDegraded lists files where AST-backed stub/test-rigor parsing
+	// degraded to a fallback.
+	StubASTDegraded []string `json:"stub_ast_degraded,omitempty"`
+	// BinaryScanDegraded lists binary files whose post-image secret scan was
+	// skipped with a structured path and reason.
+	BinaryScanDegraded []dcverify.BinaryScanDegradedEntry `json:"binary_scan_degraded,omitempty"`
 	// Verdict is failed when a gap blocks, degraded when nothing blocks but a
 	// check that was owed did not run (the diff the gates read did not cover the
 	// whole change, or no verifier ran the content gates), and passed otherwise.
@@ -152,10 +162,20 @@ func (r *Registry) report(ctx context.Context) (*Report, error) {
 	}
 
 	// The content gates, from the analysis plane.
-	rigorGaps, rigorActions, degraded := r.runRigor(ctx, diff, planned, task.ID)
+	rigorGaps, rigorActions, degraded, rigorRes := r.runRigorFull(ctx, diff, planned, task.ID)
 	report.Gaps = append(report.Gaps, rigorGaps...)
 	report.NextActions = append(report.NextActions, rigorActions...)
 	report.Degraded = append(report.Degraded, degraded...)
+	if rigorRes != nil {
+		s := rigorRes.Substance
+		report.Substance = &s
+		if len(rigorRes.StubASTDegraded) > 0 {
+			report.StubASTDegraded = rigorRes.StubASTDegraded
+		}
+		if len(rigorRes.BinaryScanDegraded) > 0 {
+			report.BinaryScanDegraded = rigorRes.BinaryScanDegraded
+		}
+	}
 
 	for _, orphan := range report.Orphans {
 		gap := Gap{
@@ -242,12 +262,17 @@ const coverageUnmeasuredNote = "diff_coverage: no coverage file was supplied, so
 // result. A verifier that cannot be reached, a diff that cannot be parsed, and
 // a diff that is genuinely clean would otherwise all produce the same report.
 func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, taskID string) ([]Gap, []NextAction, []string) {
+	gaps, actions, degraded, _ := r.runRigorFull(ctx, diff, planned, taskID)
+	return gaps, actions, degraded
+}
+
+func (r *Registry) runRigorFull(ctx context.Context, diff string, planned []string, taskID string) ([]Gap, []NextAction, []string, *rigorResult) {
 	const owned = "secret_scan, stub_detection, diff_coverage, runner_hijack, lean_tcb"
 	var degraded []string
 
 	client := rigorClient{Binary: r.deps.VerifierBinary, Root: r.deps.Root}
 	if r.deps.VerifierBinary == "" {
-		return nil, nil, []string{owned + ": no dcverify binary configured — these checks did not run"}
+		return nil, nil, []string{owned + ": no dcverify binary configured — these checks did not run"}, nil
 	}
 	// The coverage file is optional, and its absence is reported rather than
 	// silently producing "everything unmeasured" — which is what the gate said
@@ -286,10 +311,16 @@ func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, 
 			Blocking: true,
 			Action: "Repair or unset the dcverify binary, then verify again. " +
 				"Leaving it configured and broken stops the credential scan without stopping the run.",
-		}}, []string{fmt.Sprintf("%s: did not run (%v)", owned, err)}
+		}}, []string{fmt.Sprintf("%s: did not run (%v)", owned, err)}, nil
 	}
 	if coverage == "" {
 		degraded = append(degraded, coverageUnmeasuredNote)
+	}
+	for _, entry := range result.StubASTDegraded {
+		degraded = append(degraded, "stub_ast: "+entry)
+	}
+	for _, entry := range result.BinaryScanDegraded {
+		degraded = append(degraded, fmt.Sprintf("binary_scan: %s (%s)", entry.Path, entry.Reason))
 	}
 
 	// Every gate dcverify ran is reported, and no setting here changes that.
@@ -309,7 +340,7 @@ func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, 
 	// blocks. Re-adding either switch would re-advertise control over
 	// something it does not control, which is the defect the retirement closed.
 	gaps, actions := gapsFrom(taskID, result)
-	return gaps, actions, degraded
+	return gaps, actions, degraded, result
 }
 
 // gitTimeout bounds the whole diff, and each git invocation inside it.

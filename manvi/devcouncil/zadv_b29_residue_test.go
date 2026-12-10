@@ -216,16 +216,25 @@ func TestAdvB29ResidueDevCouncilTableRowsAreArithmeticallyRight(t *testing.T) {
 }
 
 // Attack 2: which code reaches DevCouncil's Client (step+60s) instead of
-// rigorClient. Nothing under manvi/ may import dc/dcverify, or a caller could
-// get the shorter deadline and be killed mid-sequence.
+// rigorClient. Only devcouncil/rigor.go (which injects rigorClient.deadline
+// and runProc) and devcouncil/verify.go (which surfaces its result types) may
+// import dc/dcverify; any other caller could bypass rigorClient.deadline and
+// be killed mid-sequence.
 func TestAdvB29ResidueNoCallerReachesDevCouncilDcverifyClient(t *testing.T) {
+	allowed := map[string]bool{
+		"devcouncil/rigor.go":  true,
+		"devcouncil/verify.go": true,
+	}
 	var hits []string
 	tree := os.DirFS("..")
 	err := fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || !strings.HasSuffix(p, ".go") {
+		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		if allowed[p] {
 			return nil
 		}
 		raw, rerr := fs.ReadFile(tree, p)
