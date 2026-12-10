@@ -127,11 +127,61 @@ func (m EgressMode) Valid() bool {
 }
 
 // EgressPolicy configures outbound network filtering and credential injection.
+//
+// DenyRawIPs requires an enforcing egress proxy boundary (such as Waylode's
+// egress_proxy.rs, which blocks raw IP targets, private/link-local/RFC1918/ULA
+// ranges, and cloud metadata SSRF endpoints) or EgressDenyAll, which blocks all
+// network traffic at the OS sandbox boundary. OS sandboxes alone cannot inspect
+// hostnames or block raw IP dials without a proxy.
 type EgressPolicy struct {
 	Mode                    EgressMode `json:"mode"`
 	AllowedDomains          []string   `json:"allowed_domains,omitempty"`
 	DenyRawIPs              bool       `json:"deny_raw_ips"`
 	InjectCredentialOrigins []string   `json:"inject_credential_origins,omitempty"`
+	// EnforcedByProxy records that a verified enforcing egress proxy (such as
+	// Waylode's egress_proxy.rs) mediates traffic for this policy. Excluded from
+	// JSON serialization so the wire schema stays compatible with Waylode's
+	// protocols/isolation/v1.schema.json (additionalProperties: false).
+	EnforcedByProxy bool `json:"-"`
+}
+
+// Validate checks that the egress policy is internally consistent and fails
+// closed when DenyRawIPs or EgressAllowlist cannot be enforced.
+func (p EgressPolicy) Validate() error {
+	if !p.Mode.Valid() {
+		return fmt.Errorf("sandbox: invalid egress policy mode %q", p.Mode)
+	}
+	switch p.Mode {
+	case EgressDenyAll:
+		// All network egress is blocked at the OS sandbox boundary, which
+		// satisfies DenyRawIPs without requiring an egress proxy.
+		return nil
+	case EgressOpen:
+		if p.DenyRawIPs {
+			return errors.New("sandbox: DenyRawIPs cannot be enforced in open egress mode; use EgressDenyAll or EgressAllowlist with an enforcing egress proxy")
+		}
+		return nil
+	case EgressAllowlist:
+		hasDomain := false
+		for _, d := range p.AllowedDomains {
+			if strings.TrimSpace(d) != "" {
+				hasDomain = true
+				break
+			}
+		}
+		if !hasDomain {
+			return errors.New("sandbox: allowlist egress policy requires at least one allowed domain")
+		}
+		if !p.EnforcedByProxy {
+			if p.DenyRawIPs {
+				return errors.New("sandbox: allowlist egress policy with DenyRawIPs requires an enforcing egress proxy boundary (EnforcedByProxy)")
+			}
+			return errors.New("sandbox: allowlist egress policy requires an enforcing egress proxy boundary (EnforcedByProxy)")
+		}
+		return nil
+	default:
+		return fmt.Errorf("sandbox: invalid egress policy mode %q", p.Mode)
+	}
 }
 
 // ResourceLimits bounds CPU, memory, and PID usage for container lanes.
@@ -188,6 +238,10 @@ var (
 	ErrNestedSandbox = errors.New("sandbox: refusing to nest OS sandbox over provider-owned sandbox")
 	// ErrUnsupportedOS is returned on platforms without local OS workspace sandboxing.
 	ErrUnsupportedOS = errors.New("sandbox: local OS containment is unsupported on this OS")
+	// ErrUnsupportedLinuxAllowlist is returned by BuildBwrapArgs when allowlist
+	// egress is requested on Linux bubblewrap, which cannot enforce single-port
+	// allowlists without a network-namespace bridge.
+	ErrUnsupportedLinuxAllowlist = errors.New("sandbox: linux bubblewrap cannot enforce single-port allowlists without a network-namespace bridge; use EgressDenyAll or Tier 2 container isolation")
 )
 
 // CanSpawnChild enforces monotonic containment: a contained parent cannot spawn
@@ -351,15 +405,78 @@ type WorkspaceSpec struct {
 	GitCommonDir   string
 	HooksPath      string
 	GitPointerFile bool
-	// EgressMode optionally configures egress handling explicitly
-	// (EgressDenyAll, EgressAllowlist, or EgressOpen). When empty, ProxyPort > 0
-	// implies allowlist mode and DenyNetwork implies deny-all mode.
+	// EgressMode configures egress handling explicitly (EgressDenyAll,
+	// EgressAllowlist, or EgressOpen). When empty, ProxyPort > 0 implies
+	// EgressAllowlist and ProxyPort == 0 fails closed to EgressDenyAll
+	// regardless of DenyNetwork. Callers must set EgressOpen explicitly to
+	// permit unrestricted networking.
 	EgressMode EgressMode
 	// DenyNetwork disables outbound networking (on Seatbelt via (deny network*),
-	// blocking Unix sockets as well; on Linux bwrap via --unshare-net).
+	// blocking Unix sockets as well; on Linux bwrap via --unshare-net). Setting
+	// DenyNetwork alongside EgressOpen is rejected as a conflicting configuration.
 	DenyNetwork bool
 	// ProxyPort, when > 0 on Seatbelt, limits outbound TCP to localhost:<ProxyPort>.
+	// Valid values are 0..65535; EgressAllowlist requires a port in 1..65535.
 	ProxyPort int
+	// EgressPolicy, when non-nil, is validated against the resolved egress mode
+	// and proxy boundary so DenyRawIPs and allowlist rules fail closed when they
+	// cannot be enforced.
+	EgressPolicy *EgressPolicy
+}
+
+// resolveWorkspaceEgress validates and resolves the effective EgressMode for
+// spec. It fails closed: an empty EgressMode with ProxyPort == 0 resolves to
+// EgressDenyAll regardless of DenyNetwork.
+func resolveWorkspaceEgress(spec WorkspaceSpec) (EgressMode, error) {
+	if spec.ProxyPort < 0 || spec.ProxyPort > 65535 {
+		return "", fmt.Errorf("sandbox: invalid proxy port %d (must be 0..65535)", spec.ProxyPort)
+	}
+
+	requested := spec.EgressMode
+	if spec.EgressPolicy != nil && spec.EgressPolicy.Mode != "" {
+		if requested != "" && requested != spec.EgressPolicy.Mode {
+			return "", fmt.Errorf("sandbox: conflicting egress mode %q and egress policy mode %q", requested, spec.EgressPolicy.Mode)
+		}
+		if requested == "" {
+			requested = spec.EgressPolicy.Mode
+		}
+	}
+
+	var resolved EgressMode
+	switch requested {
+	case "":
+		if spec.ProxyPort > 0 {
+			resolved = EgressAllowlist
+		} else {
+			resolved = EgressDenyAll
+		}
+	case EgressDenyAll:
+		resolved = EgressDenyAll
+	case EgressAllowlist:
+		if spec.ProxyPort <= 0 {
+			return "", errors.New("sandbox: allowlist egress requires a positive proxy port (1..65535)")
+		}
+		resolved = EgressAllowlist
+	case EgressOpen:
+		if spec.DenyNetwork {
+			return "", errors.New("sandbox: conflicting egress configuration: DenyNetwork cannot be true with EgressOpen")
+		}
+		resolved = EgressOpen
+	default:
+		return "", fmt.Errorf("sandbox: unknown egress mode %q", requested)
+	}
+
+	if spec.EgressPolicy != nil {
+		ep := *spec.EgressPolicy
+		if ep.Mode == "" {
+			ep.Mode = resolved
+		}
+		if err := ep.Validate(); err != nil {
+			return "", err
+		}
+	}
+
+	return resolved, nil
 }
 
 // PrepareWorkspaceSpec resolves symlinks, git boundary paths (including
@@ -371,6 +488,11 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	if strings.TrimSpace(spec.WorktreeRoot) == "" {
 		return WorkspaceSpec{}, errors.New("sandbox: worktree root is required")
 	}
+	egressMode, err := resolveWorkspaceEgress(spec)
+	if err != nil {
+		return WorkspaceSpec{}, err
+	}
+	spec.EgressMode = egressMode
 	realRoot, err := filepath.EvalSymlinks(spec.WorktreeRoot)
 	if err != nil {
 		return WorkspaceSpec{}, fmt.Errorf("sandbox: resolving worktree %s: %w", spec.WorktreeRoot, err)
@@ -499,6 +621,10 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 	if spec.WorktreeRoot == "" {
 		return "", errors.New("sandbox: worktree root is required for seatbelt profile")
 	}
+	egressMode, err := resolveWorkspaceEgress(spec)
+	if err != nil {
+		return "", err
+	}
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n")
 
@@ -558,30 +684,18 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 		}
 	}
 
-	if spec.ProxyPort < 0 || spec.ProxyPort > 65535 {
-		return "", fmt.Errorf("sandbox: invalid proxy port %d", spec.ProxyPort)
-	}
 	// Network restriction: (deny network*) blocks TCP/UDP and Unix domain sockets
 	// (e.g. docker.sock, SSH_AUTH_SOCK) under both EgressDenyAll and EgressAllowlist.
-	switch spec.EgressMode {
+	switch egressMode {
 	case EgressDenyAll:
 		b.WriteString("(deny network*)\n")
 	case EgressAllowlist:
 		b.WriteString("(deny network*)\n")
-		if spec.ProxyPort > 0 {
-			b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
-		}
+		b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
 	case EgressOpen:
 		// Open egress requested explicitly; leave networking unrestricted.
-	case "":
-		if spec.ProxyPort > 0 {
-			b.WriteString("(deny network*)\n")
-			b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
-		} else if spec.DenyNetwork {
-			b.WriteString("(deny network*)\n")
-		}
 	default:
-		return "", fmt.Errorf("sandbox: unknown egress mode %q", spec.EgressMode)
+		return "", fmt.Errorf("sandbox: unknown egress mode %q", egressMode)
 	}
 
 	if b.Len() > maxProfileBytes {
@@ -596,6 +710,18 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	if spec.WorktreeRoot == "" {
 		return nil, errors.New("sandbox: worktree root is required for bwrap")
+	}
+	egressMode, err := resolveWorkspaceEgress(spec)
+	if err != nil {
+		isAllowlistRequested := spec.EgressMode == EgressAllowlist ||
+			(spec.EgressMode == "" && spec.EgressPolicy != nil && spec.EgressPolicy.Mode == EgressAllowlist)
+		if isAllowlistRequested && spec.ProxyPort == 0 {
+			return nil, fmt.Errorf("%w: %w", ErrUnsupportedLinuxAllowlist, err)
+		}
+		return nil, err
+	}
+	if egressMode == EgressAllowlist {
+		return nil, ErrUnsupportedLinuxAllowlist
 	}
 	args := []string{
 		"--ro-bind", "/", "/",
@@ -656,8 +782,13 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		}
 	}
 
-	if spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0)) {
+	switch egressMode {
+	case EgressDenyAll:
 		args = append(args, "--unshare-net")
+	case EgressOpen:
+		// Open egress requested explicitly; share host network namespace.
+	default:
+		return nil, fmt.Errorf("sandbox: unknown egress mode %q", egressMode)
 	}
 	args = append(args, "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent")
 	return args, nil
