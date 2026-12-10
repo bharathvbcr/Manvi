@@ -126,6 +126,7 @@ type ApprovalCard struct {
 	// scroll that moves the end off screen disarms the allow at once; it is not a
 	// latch.
 	subjectTop        int
+	subjectBudget     int
 	subjectOverflow   bool
 	subjectHidden     bool
 	subjectAtEnd      bool
@@ -167,6 +168,14 @@ func (c *ApprovalCard) ScrollSubject(delta int) {
 	if c.subjectTop < 0 {
 		c.subjectTop = 0
 	}
+}
+
+// subjectPageStep returns the active subject page size for pgup/pgdn scrolling.
+func (c *ApprovalCard) subjectPageStep() int {
+	if c.subjectBudget > 0 {
+		return c.subjectBudget
+	}
+	return subjectRowBudget
 }
 
 // writeInOption is the last row of a question.
@@ -508,6 +517,14 @@ func (c *ApprovalCard) accent(th Theme) render.Color {
 	return th.Danger
 }
 
+// approvalMinHeight is the minimum card height (2 border rows + 3 inner rows)
+// that can render a compact approval card. Below this, AgentView falls back to
+// a 1-row resize warning banner.
+const (
+	approvalMinHeight        = 5
+	approvalCompactMaxHeight = 8
+)
+
 // content builds the card's body, and reports which row the reason editor
 // occupies.
 //
@@ -516,6 +533,10 @@ func (c *ApprovalCard) accent(th Theme) render.Color {
 // cosmetic bug here: the row that fell off the bottom was the allow option, so
 // the card presented a decision with one of its two answers invisible.
 func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reasonRow, optStart int) {
+	return c.contentFor(th, width, false, 0, false)
+}
+
+func (c *ApprovalCard) contentFor(th Theme, width int, compact bool, maxRows int, measureOnly bool) (lines []render.Line, reasonRow, optStart int) {
 	g := th.Glyphs()
 	accent := c.accent(th)
 	muted := render.Style{Fg: th.FgMuted, Bg: th.BgOverlay}
@@ -523,17 +544,50 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 	body := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
 
 	reasonRow = -1
+	optStart = -1
 	add := func(l render.Line) { lines = append(lines, l) }
 	blank := func() { lines = append(lines, nil) }
+
+	opts := c.options()
+	nOpts := len(opts)
+
+	// In compact mode (height 5..8 rows), remove decorative blank lines and
+	// budget subject rows so the subject and selectable controls (or reason
+	// editor) fit together while preserving subjectOverflow / subjectEndPainted.
+	budget := subjectRowBudget
+	showRule := !c.isQuestion()
+	if compact && maxRows > 0 {
+		reserved := nOpts
+		if c.stage == stageReason {
+			reserved = 2 // reason label + reason input
+		}
+		if showRule && maxRows-reserved >= 2 {
+			reserved++ // rule row fits alongside subject + controls
+		} else {
+			showRule = false
+		}
+		budget = maxRows - reserved
+		if budget < 1 {
+			budget = 1
+		}
+		if budget > subjectRowBudget {
+			budget = subjectRowBudget
+		}
+	}
+	if !measureOnly {
+		c.subjectBudget = budget
+	}
 
 	// A question carries no rule and no blocked subject — it is the model
 	// asking, not the gate refusing — so the header those rows describe is not
 	// drawn over it. Labelling an answer with a rule and a severity would file
 	// it, in the operator's eye, as a grant they issued.
 	if !c.isQuestion() {
-		add(render.Styled(padLabel("rule"), muted).Append(c.Request.Rule, strong).
-			Append("   severity ", muted).
-			Append(c.Request.Severity, render.Style{Fg: accent, Bg: th.BgOverlay, Attrs: render.Bold}))
+		if showRule {
+			add(render.Styled(padLabel("rule"), muted).Append(c.Request.Rule, strong).
+				Append("   severity ", muted).
+				Append(c.Request.Severity, render.Style{Fg: accent, Bg: th.BgOverlay, Attrs: render.Bold}))
+		}
 		// The label follows the subject: a blocked shell command shown under the
 		// word "path" is a question about a different act than the one being
 		// asked. The subject is shown whole, wrapped, so a command's tail cannot
@@ -541,21 +595,34 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 		subjectRows := ui.DecisionRows(c.Request.Subject, c.Request.Path, width)
 		hidden := ui.SubjectTruncated(subjectRows)
 		rows := subjectLines(subjectRows, muted, strong)
-		c.subjectHidden = hidden
-		c.subjectEndPainted = false
-		c.subjectOverflow = len(rows) > subjectRowBudget
-		c.subjectAtEnd = true
-		if c.subjectOverflow {
-			top := min(c.subjectTop, len(rows)-subjectRowBudget)
-			c.subjectTop = top
-			c.subjectAtEnd = top+subjectRowBudget >= len(rows)
-			shown := rows[top : top+subjectRowBudget]
+		overflow := len(rows) > budget
+		atEnd := true
+		lastLine := len(lines) + len(rows) - 1
+		if overflow {
+			// When overflowing in compact mode, reserve 1 row for the scroll hint
+			// if budget allows so options still fit.
+			vis := budget
+			if compact && vis > 1 {
+				vis--
+			}
+			top := min(c.subjectTop, len(rows)-vis)
+			if !measureOnly {
+				c.subjectBudget = vis
+				c.subjectTop = top
+			}
+			atEnd = top+vis >= len(rows)
+			shown := rows[top : top+vis]
 			rows = append(append([]render.Line{}, shown...),
-				render.Styled(padLabel("")+"rows "+itoa(top+1)+"-"+itoa(top+subjectRowBudget)+" of "+itoa(len(rows))+
+				render.Styled(padLabel("")+"rows "+itoa(top+1)+"-"+itoa(top+vis)+" of "+itoa(len(rows))+
 					" — pgup/pgdn to scroll; allow needs the last row shown", muted))
-			c.subjectLastLine = len(lines) + subjectRowBudget - 1
-		} else {
-			c.subjectLastLine = len(lines) + len(rows) - 1
+			lastLine = len(lines) + vis - 1
+		}
+		if !measureOnly {
+			c.subjectHidden = hidden
+			c.subjectEndPainted = false
+			c.subjectOverflow = overflow
+			c.subjectAtEnd = atEnd
+			c.subjectLastLine = lastLine
 		}
 		for _, l := range rows {
 			add(l)
@@ -565,19 +632,32 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 				render.Style{Fg: th.Danger, Bg: th.BgOverlay, Attrs: render.Bold}))
 		}
 	}
-	if c.Request.TaskID != "" {
+	if !compact && c.Request.TaskID != "" {
 		add(render.Styled(padLabel("task"), muted).Append(c.Request.TaskID, strong))
 	}
-	if len(lines) > 0 {
+	if !compact && len(lines) > 0 {
 		blank()
 	}
-	for _, l := range render.WrapText(c.Request.Reason, width, body) {
-		add(l)
+	if !compact {
+		for _, l := range render.WrapText(c.Request.Reason, width, body) {
+			add(l)
+		}
+		blank()
+	} else if c.stage == stageChoose && maxRows > 0 {
+		// In compact mode, include the first line(s) of Reason only if they fit
+		// without pushing any option off the bottom.
+		availReason := maxRows - len(lines) - nOpts
+		if availReason > 0 && c.Request.Reason != "" {
+			wrapped := render.WrapText(c.Request.Reason, width, body)
+			for i := 0; i < len(wrapped) && i < availReason; i++ {
+				add(wrapped[i])
+			}
+		}
 	}
-	blank()
 
-	// Syntax-colored diff preview for file writes and edits.
-	if c.Request.Diff != "" {
+	// Syntax-colored diff preview for file writes and edits (omitted in compact
+	// mode so the subject and selectable options remain visible).
+	if !compact && c.Request.Diff != "" {
 		diffLines := strings.Split(c.Request.Diff, "\n")
 		maxDiff := 8
 		toggleHint := ""
@@ -613,36 +693,42 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 
 	// Where the clickable choices begin. Draw records these rows so a pointer
 	// click is mapped against the layout the operator can see.
-	optStart = len(lines)
-	for i, opt := range c.options() {
-		st := muted
-		marker := "  "
-		if i == c.option && c.stage == stageChoose {
-			st = render.Style{Fg: th.Fg, Bg: th.Selection, Attrs: render.Bold}
-			marker = g.Arrow + " "
-		}
-		// A ticked box is the only thing that distinguishes a multi-select row
-		// the operator chose from the one the cursor is merely resting on.
-		box := ""
-		if c.Request.MultiSelect && i < len(c.Request.Choices) {
-			box = "[ ] "
-			if c.picked[i] {
-				box = "[" + g.Pass + "] "
+	// In compact stageReason, omit the unselected options so the subject and
+	// reason input both stay visible.
+	if !compact || c.stage != stageReason {
+		optStart = len(lines)
+		for i, opt := range opts {
+			st := muted
+			marker := "  "
+			if i == c.option && c.stage == stageChoose {
+				st = render.Style{Fg: th.Fg, Bg: th.Selection, Attrs: render.Bold}
+				marker = g.Arrow + " "
 			}
+			// A ticked box is the only thing that distinguishes a multi-select row
+			// the operator chose from the one the cursor is merely resting on.
+			box := ""
+			if c.Request.MultiSelect && i < len(c.Request.Choices) {
+				box = "[ ] "
+				if c.picked[i] {
+					box = "[" + g.Pass + "] "
+				}
+			}
+			row := render.Styled(marker, st).Append(itoa(i+1)+". "+box+opt, st)
+			if i == c.option && c.stage == stageChoose {
+				row = row.Pad(width, st)
+			}
+			add(row)
 		}
-		row := render.Styled(marker, st).Append(itoa(i+1)+". "+box+opt, st)
-		if i == c.option && c.stage == stageChoose {
-			row = row.Pad(width, st)
-		}
-		add(row)
-	}
 
-	if c.Request.MultiSelect && c.stage == stageChoose {
-		add(render.Styled("space ticks an option; enter sends the ticked ones", muted))
+		if !compact && c.Request.MultiSelect && c.stage == stageChoose {
+			add(render.Styled("space ticks an option; enter sends the ticked ones", muted))
+		}
 	}
 
 	if c.stage == stageReason {
-		blank()
+		if !compact {
+			blank()
+		}
 		if c.isQuestion() {
 			add(render.Styled("your answer (goes back to the model as you type it)", muted))
 		} else {
@@ -651,7 +737,7 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 		reasonRow = len(lines)
 		blank()
 	}
-	if !c.Request.Grantable && !c.isQuestion() {
+	if !compact && !c.Request.Grantable && !c.isQuestion() {
 		add(render.Styled("no grant clears this rule; the operation will be refused either way",
 			render.Style{Fg: th.Danger, Bg: th.BgOverlay}))
 	}
@@ -664,7 +750,7 @@ func (c *ApprovalCard) Height(th Theme, width int) int {
 	if inner < 12 {
 		inner = 12
 	}
-	lines, _, _ := c.content(th, inner)
+	lines, _, _ := c.contentFor(th, inner, false, 0, true)
 	// Two rows of frame and one of padding at each end.
 	return len(lines) + 4
 }
@@ -718,23 +804,36 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	c.cardRect = r
 	c.optionRows = c.optionRows[:0]
 	c.reasonRect = render.Rect{}
-	if inner.Empty() {
+	if inner.Empty() || r.H < approvalMinHeight {
+		c.cardRect = render.Rect{}
 		c.leave()
 		return render.Rect{}
 	}
-	inner = inner.Pad(1, 2, 1, 2)
+	compact := r.H <= approvalCompactMaxHeight
+	if compact {
+		inner = inner.Pad(0, 2, 0, 2)
+	} else {
+		inner = inner.Pad(1, 2, 1, 2)
+	}
 	if inner.Empty() {
+		c.cardRect = render.Rect{}
 		c.leave()
 		return render.Rect{}
 	}
 	c.markPainted()
 
-	lines, reasonRow, optStart := c.content(th, inner.W)
+	lines, reasonRow, optStart := c.contentFor(th, inner.W, compact, inner.H, false)
 	nOpts := len(c.options())
 	var caret render.Rect
 	for i, l := range lines {
 		y := inner.Y + i
 		if y >= inner.Bottom() {
+			// If truncation cut off the subject's last row, mark overflow so
+			// the card cannot be approved unread.
+			if !c.isQuestion() && i <= c.subjectLastLine {
+				c.subjectOverflow = true
+				c.subjectEndPainted = false
+			}
 			// The card was given less room than it asked for. Say so rather
 			// than letting an option fall off the bottom unannounced.
 			render.Styled("… card truncated; widen or lengthen the terminal to answer",
@@ -742,7 +841,7 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 				DrawIn(b, render.Rect{X: inner.X, Y: inner.Bottom() - 1, W: inner.W, H: 1})
 			break
 		}
-		if i >= optStart && i < optStart+nOpts {
+		if optStart >= 0 && i >= optStart && i < optStart+nOpts {
 			c.optionRows = append(c.optionRows, render.Rect{X: inner.X, Y: y, W: inner.W, H: 1})
 		}
 		if i == reasonRow {

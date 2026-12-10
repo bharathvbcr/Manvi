@@ -15,6 +15,12 @@ func (a *App) scroll(t ActionScroll) []Effect {
 		a.overlay.Move(sign(t.Delta))
 		return nil
 	}
+	if a.inspectorModalOpen() {
+		if v := a.Current(); v != nil && v.Inspector != nil {
+			v.Inspector.ScrollBy(t.Delta)
+		}
+		return nil
+	}
 	if a.mode == ModeDashboard {
 		a.dashboard.Move(sign(t.Delta), len(a.views))
 		return nil
@@ -101,6 +107,32 @@ func (a *App) click(t ActionClick) []Effect {
 			return a.accept()
 		}
 		o.MoveTo(idx)
+		return nil
+	}
+
+	if a.inspectorModalOpen() {
+		v := a.Current()
+		if !a.overlayRect.Contains(t.X, t.Y) {
+			if t.Button == 1 && v != nil && v.Inspector != nil {
+				v.Inspector.Open = false
+				if v.Focus == CtxInspector {
+					v.Focus = CtxPrompt
+				}
+			}
+			return nil
+		}
+		if t.Button != 1 || v == nil || v.Inspector == nil {
+			return nil
+		}
+		if v.Inspector.Contains(t.X, t.Y) {
+			if label, text := v.Inspector.Click(t.X, t.Y, v); text != "" {
+				a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
+				return []Effect{EffectCopy{Text: text}}
+			}
+			if !v.Inspector.Open && v.Focus == CtxInspector {
+				v.Focus = CtxPrompt
+			}
+		}
 		return nil
 	}
 

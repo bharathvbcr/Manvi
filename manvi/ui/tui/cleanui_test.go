@@ -1526,8 +1526,8 @@ func TestTheFooterKeepsWhatMatters(t *testing.T) {
 		t.Fatalf("a narrow footer reads %q", narrow)
 	}
 	tiny, _ := draw(40, st, "scrolled back — G for latest")
-	if !strings.Contains(tiny, "scrolled back") {
-		t.Fatalf("a footer too narrow for both dropped the notice: %q", tiny)
+	if !strings.Contains(tiny, "strict") || !strings.Contains(tiny, "2 granted") {
+		t.Fatalf("a narrow 40-col footer must preserve posture and rank-1 grants: %q", tiny)
 	}
 }
 

@@ -27,6 +27,19 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- TUI adaptive compact layout modes and modal fallbacks: on short panes where
+  the composer and blocking approval card cannot both fit, `AgentView` defers
+  the inactive composer (clearing `promptRect`) and renders a compact vertical
+  `ApprovalCard` (5–8 rows) with all safety checks preserved, falling back to a
+  1-row resize warning banner below 5 rows. Below 116 columns (down to 28
+  columns), `Ctrl+B` and `/inspector` open the Inspector in a centered modal
+  overlay with full keyboard/mouse routing and seamless transition across the
+  116-column boundary. `DrawSessionTabBar` now uses a two-pass allocator that
+  keeps the active tab and approval-waiting tabs visible with proportional
+  title truncation and exact `+N` overflow reservation. `DrawFooter` and
+  `DrawStatusBar` now share one priority-ranked segment allocator that omits
+  the duplicate scrollback notice when `latestPill` is visible and preserves
+  rank-1 grant counts ahead of hints and notices.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

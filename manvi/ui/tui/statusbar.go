@@ -88,16 +88,19 @@ func (s Status) StrictSummary() (bool, string) {
 //
 // spark is the recent tokens-per-tick series, drawn as a sparkline while a
 // turn runs on a bar wide enough to spare the room.
-func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick int, spark []float64, fxOn bool) {
-	if r.Empty() {
-		return
-	}
+type barSegment struct {
+	line render.Line
+	// rank orders what goes first when the bar is too narrow: the highest
+	// rank is dropped first, and rank 0 is never dropped.
+	rank  int
+	right bool
+	// compactSep uses a two-space gap instead of the middle dot when placed
+	// in the left cluster (used for status counters and grants in DrawFooter).
+	compactSep bool
+}
+
+func buildStatusSegments(th Theme, st Status, spark []float64, countersRight bool) []barSegment {
 	g := th.Glyphs()
-	// On the screen's own ground, in the two quietest text colours. It was a
-	// raised bar across the top row with the model in bold: the first thing in
-	// the frame, saying what does not change from one turn to the next. What
-	// does need seeing — a grant, a posture that is not strict —
-	// is still drawn strong, and is the only thing on the row that is.
 	bg := th.Bg
 	base := render.Style{Fg: th.FgSubtle, Bg: bg}
 	name := render.Style{Fg: th.FgMuted, Bg: bg}
@@ -106,29 +109,14 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 		// One dark grey is all a sixteen-colour terminal has for both.
 		base = name
 	}
-	b.Fill(r, ' ', base)
 
-	type segment struct {
-		line render.Line
-		// rank orders what goes first when the bar is too narrow: the highest
-		// rank is dropped first, and rank 0 is never dropped.
-		rank  int
-		right bool
-	}
-	var segs []segment
-	put := func(rank int, right bool, l render.Line) {
-		segs = append(segs, segment{line: l, rank: rank, right: right})
+	var segs []barSegment
+	put := func(rank int, right bool, compactSep bool, l render.Line) {
+		segs = append(segs, barSegment{line: l, rank: rank, right: right, compactSep: compactSep})
 	}
 
 	// Posture is first, because it is the single fact that changes what
 	// everything else on this bar means.
-	// Three weights for three answers to "is this run enforcing?": quiet for
-	// strict, which is the usual case; the text colour in bold for a posture
-	// that still records what it demoted; the failure colour for one that has
-	// stopped asking. yolo is not a louder dev — an operator glancing at the
-	// bar has to be able to tell the two apart without reading.
-	// It is a word, not a block of colour behind one: a filled chip was the
-	// brightest thing on the screen and said one word.
 	postureStyle := name
 	switch {
 	case st.Posture == "":
@@ -138,34 +126,50 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 	case flags.DescribePosture(st.Posture).Relaxed:
 		postureStyle = strong
 	}
-	put(0, false, render.Styled(orDash(st.Posture), postureStyle))
+	put(0, false, false, render.Styled(orDash(st.Posture), postureStyle))
 
 	if st.TaskID != "" {
-		put(2, false, render.Styled(st.TaskID, render.Style{Fg: th.Info, Bg: bg, Attrs: render.Bold}))
+		put(3, false, false, render.Styled(st.TaskID, render.Style{Fg: th.Info, Bg: bg, Attrs: render.Bold}))
 	}
 	if st.Model != "" {
-		put(3, false, render.Styled(st.Model, name))
+		put(4, false, false, render.Styled(st.Model, name))
 	}
 
-	// Right-hand cluster: what the session has spent and leaned on.
+	// Counters and safety grants: on the right in standalone DrawStatusBar,
+	// and on the left (after identity) in DrawFooter so notices/hints own the
+	// right edge while sharing one priority rank space.
 	if st.Busy && len(spark) > 2 {
-		put(10, true, render.Sparkline(spark, render.Style{Fg: th.AccentDim, Bg: bg}))
+		put(70, countersRight, true, render.Sparkline(spark, render.Style{Fg: th.AccentDim, Bg: bg}))
 	}
 	if st.InputTokens > 0 || st.OutputTokens > 0 {
-		put(5, true, render.Styled(compactCount(st.InputTokens)+"↓ "+compactCount(st.OutputTokens)+"↑", base))
+		put(50, countersRight, true, render.Styled(compactCount(st.InputTokens)+"↓ "+compactCount(st.OutputTokens)+"↑", base))
 	}
 	if st.Grants > 0 {
-		put(1, true, render.Styled(g.Granted+" "+itoa(st.Grants)+" granted",
-			strong))
+		put(1, countersRight, true, render.Styled(g.Granted+" "+itoa(st.Grants)+" granted", strong))
 	}
 	if st.Sessions > 1 {
-		put(9, true, render.Styled(itoa(st.Sessions)+" sessions", base))
+		put(60, countersRight, true, render.Styled(itoa(st.Sessions)+" sessions", base))
 	}
+	return segs
+}
+
+func drawRankedBar(b *render.Buffer, r render.Rect, th Theme, segs []barSegment, rightSep string) {
+	if r.Empty() {
+		return
+	}
+	g := th.Glyphs()
+	bg := th.Bg
+	base := render.Style{Fg: th.FgSubtle, Bg: bg}
+	if th.reducedPalette() {
+		base = render.Style{Fg: th.FgMuted, Bg: bg}
+	}
+	b.Fill(r, ' ', base)
 
 	sep := render.Styled("  "+g.Dot+"  ", render.Style{Fg: th.FgSubtle, Bg: bg})
 	join := func(right bool) render.Line {
 		var out render.Line
-		for i, s := range segs {
+		prevRank := -1
+		for _, s := range segs {
 			if s.right != right {
 				continue
 			}
@@ -175,24 +179,32 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 					out = out.Append(" ", base)
 				}
 			case right:
-				out = out.Append("  ", base)
-			case i > 0 && segs[i-1].rank == 0:
+				out = out.Append(rightSep, base)
+			case prevRank == 0 || s.compactSep:
 				out = out.Append("  ", base)
 			default:
 				out = out.Concat(sep)
 			}
 			out = out.Concat(s.line)
+			prevRank = s.rank
 		}
 		if right && len(out) > 0 {
 			out = out.Append(" ", base)
 		}
 		return out
 	}
+
 	for {
 		left, right := join(false), join(true)
-		if left.Width()+right.Width()+1 <= r.W {
+		need := left.Width() + right.Width()
+		if len(left) > 0 && len(right) > 0 {
+			need++
+		}
+		if need <= r.W {
 			left.Draw(b, r.X, r.Y)
-			right.Draw(b, r.Right()-right.Width(), r.Y)
+			if len(right) > 0 {
+				right.Draw(b, r.Right()-right.Width(), r.Y)
+			}
 			return
 		}
 		drop := -1
@@ -202,12 +214,20 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 			}
 		}
 		if drop < 0 {
-			// Only the chip is left and the bar is narrower than it.
+			// Only rank-0 posture is left and the bar is narrower than it.
 			left.Truncate(r.W).Draw(b, r.X, r.Y)
 			return
 		}
 		segs = slices.Delete(segs, drop, drop+1)
 	}
+}
+
+func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick int, spark []float64, fxOn bool) {
+	if r.Empty() {
+		return
+	}
+	segs := buildStatusSegments(th, st, spark, true)
+	drawRankedBar(b, r, th, segs, "  ")
 }
 
 // DrawActivity paints the working row: what the turn is doing, for how long,
@@ -366,47 +386,67 @@ func DrawShortcutBar(b *render.Buffer, r render.Rect, th Theme, ctx Context, ext
 }
 
 // DrawFooter paints the one row under the composer: what the session is on the
-// left, and the keys of the moment on the right.
+// left, and the notices and keys of the moment on the right.
 //
-// The posture is never given up: it is the one fact that changes what the rest
-// of the screen means, so the keys are cut to leave it room. After it the keys
-// and the notices beside them come first. They say what the operator can do
-// next and what just changed — more approvals waiting, a transcript scrolled
-// back — and the rest of the status gives up segments to make room for them,
-// as it does on any narrow row.
+// Everything on the row shares one priority-ranked segment allocator: rank-0
+// posture is never dropped, rank-1 grant counts outrank notices and hints, and
+// lower-priority segments drop whole as the terminal narrows.
 func DrawFooter(b *render.Buffer, r render.Rect, th Theme, st Status, ctx Context, tick int, spark []float64, fxOn bool, extra ...string) {
 	if r.Empty() {
 		return
-	}
-	posture := 1 + render.StringWidth(orDash(st.Posture)) + 2
-	// The keys leave room for the posture and the model. With the transcript
-	// focused there are eight of them, and given the whole row they left the
-	// status its posture alone, so the model came and went with the focus.
-	// What does not fit is behind F1, as it always was. A notice outranks the
-	// model: it says what just changed, and the model has not.
-	keep := posture
-	if st.Model != "" {
-		keep += render.StringWidth(st.Model) + 2
-	}
-	budget := r.W - keep
-	notices := 0
-	for _, s := range extra {
-		notices += 1 + render.StringWidth(s)
-	}
-	budget = min(max(budget, notices), r.W-posture)
-	hints, fill := shortcutLine(th, ctx, budget, extra...)
-	b.Fill(r, ' ', fill)
-	if hints.Width() > budget {
-		hints = hints.Truncate(max(budget, 0))
 	}
 	if r.W < sparkFrom {
 		// The throughput sparkline is for a row with room to spare, measured
 		// on the whole row and not on the status's share of it.
 		spark = nil
 	}
-	room := r.W - hints.Width() - 1
-	DrawStatusBar(b, render.Rect{X: r.X, Y: r.Y, W: room, H: 1}, th, st, tick, spark, fxOn)
-	hints.Draw(b, r.Right()-hints.Width()-1, r.Y)
+	segs := buildStatusSegments(th, st, spark, false)
+
+	bg := th.Bg
+	keyStyle := render.Style{Fg: th.FgMuted, Bg: bg}
+	labelStyle := render.Style{Fg: th.FgSubtle, Bg: bg}
+	if th.monochrome() {
+		keyStyle.Attrs |= render.Bold
+		labelStyle.Attrs |= render.Dim
+	}
+
+	// Notices sit at rank 2: higher priority than model/hints, lower than
+	// rank-0 posture and rank-1 grants.
+	for _, s := range extra {
+		if s == "" {
+			continue
+		}
+		segs = append(segs, barSegment{
+			line:  render.Styled(s, render.Style{Fg: th.FgMuted, Bg: bg, Attrs: render.Italic}),
+			rank:  2,
+			right: true,
+		})
+	}
+
+	// Contextual key hints drop from last to first (rank 6+i), after model
+	// (rank 4) and F1 more (rank 5) so the most relevant hints survive longest.
+	hints := hintsFor(ctx)
+	hintIdx := 0
+	for _, bd := range hints {
+		if bd.Label == "" || len(bd.Keys) == 0 {
+			continue
+		}
+		segs = append(segs, barSegment{
+			line:  render.Styled(bd.Keys[0], keyStyle).Append(" "+bd.Label, labelStyle),
+			rank:  6 + hintIdx,
+			right: true,
+		})
+		hintIdx++
+	}
+	if r.W > 25 {
+		segs = append(segs, barSegment{
+			line:  render.Styled("F1", keyStyle).Append(" more", labelStyle),
+			rank:  5,
+			right: true,
+		})
+	}
+
+	drawRankedBar(b, r, th, segs, "   ")
 }
 
 // sparkFrom is the narrowest footer that draws the throughput sparkline.
@@ -490,7 +530,10 @@ type TabRef struct {
 	Rect         render.Rect
 }
 
-// DrawSessionTabBar paints the top session tab strip.
+// DrawSessionTabBar paints the top session tab strip using a two-pass width
+// allocator that guarantees the active tab fits, prioritizes approval-waiting
+// tabs, truncates long titles proportionally, and reserves exact space for the
+// +N overflow badge.
 func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*AgentView, active int, tick int) []TabRef {
 	if r.Empty() || len(views) == 0 {
 		return nil
@@ -499,11 +542,27 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 	bg := th.BgRaised
 	b.Fill(r, ' ', render.Style{Fg: th.FgMuted, Bg: bg})
 
-	var tabs []TabRef
-	curX := r.X + 1
-	drawnCount := 0
-	hiddenApprovals := 0
+	avail := r.W - 2 // 1-col left margin + 1-col right margin
+	if avail <= 0 {
+		return nil
+	}
 
+	type tabSpec struct {
+		index       int
+		selected    bool
+		hasApproval bool
+		badge       string
+		badgeStyle  render.Style
+		tabStyle    render.Style
+		numPrefix   string // e.g. "1:"
+		rawTitle    string
+		fixedW      int // " " + badge + numPrefix + " "
+		titleW      int
+		minTitleW   int
+		titleBudget int
+	}
+
+	specs := make([]tabSpec, len(views))
 	for i, v := range views {
 		selected := i == active
 		tabBg := bg
@@ -512,16 +571,15 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 			tabBg = th.Selection
 			fg = th.Fg
 		}
-
 		tabStyle := render.Style{Fg: fg, Bg: tabBg}
 		if selected {
 			tabStyle.Attrs |= render.Bold
 		}
 
-		// Status glyph for session state
 		badge := g.Bullet + " "
 		badgeStyle := render.Style{Fg: th.FgSubtle, Bg: tabBg}
-		if v.Approval() != nil {
+		hasApproval := v.Approval() != nil
+		if hasApproval {
 			badge = g.Warn + " "
 			badgeStyle = render.Style{Fg: th.Fg, Bg: tabBg, Attrs: render.Bold}
 		} else if v.Error() != "" {
@@ -535,56 +593,233 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 			badgeStyle = render.Style{Fg: th.Accent, Bg: tabBg, Attrs: render.Bold}
 		}
 
-		title := itoa(i+1) + ":" + v.ID
+		numPrefix := itoa(i+1) + ":"
+		rawTitle := v.ID
 		if v.Title != "" {
-			title = itoa(i+1) + ":" + v.Title
+			rawTitle = v.Title
 		}
-		tabLine := render.Styled(" ", tabStyle).
-			Append(badge, badgeStyle).
-			Append(title+" ", tabStyle)
+		fixedW := 1 + render.StringWidth(badge) + render.StringWidth(numPrefix) + 1
+		titleW := render.StringWidth(rawTitle)
+		minTitleW := min(titleW, 4)
 
-		w := tabLine.Width()
-		if curX+w >= r.Right()-18 {
-			for j := i; j < len(views); j++ {
-				if views[j].Approval() != nil {
-					hiddenApprovals++
-				}
-			}
-			break
+		specs[i] = tabSpec{
+			index:       i,
+			selected:    selected,
+			hasApproval: hasApproval,
+			badge:       badge,
+			badgeStyle:  badgeStyle,
+			tabStyle:    tabStyle,
+			numPrefix:   numPrefix,
+			rawTitle:    rawTitle,
+			fixedW:      fixedW,
+			titleW:      titleW,
+			minTitleW:   minTitleW,
+			titleBudget: titleW,
 		}
-
-		tabRect := render.Rect{X: curX, Y: r.Y, W: w, H: 1}
-		tabLine.Draw(b, curX, r.Y)
-		tabs = append(tabs, TabRef{SessionIndex: i, Rect: tabRect})
-		curX += w + 1
-		drawnCount++
 	}
 
-	// Never drop overflow tabs silently: show +N overflow and surface any
-	// off-screen session waiting on human approval.
-	if hidden := len(views) - drawnCount; hidden > 0 && curX < r.Right()-6 {
+	buildOverflow := func(hidden, hiddenApprovals int) render.Line {
+		if hidden <= 0 {
+			return nil
+		}
 		ov := render.Styled("+"+itoa(hidden), render.Style{Fg: th.FgMuted, Bg: bg})
 		if hiddenApprovals > 0 {
 			ov = ov.Append(" "+g.Warn+itoa(hiddenApprovals), render.Style{Fg: th.Danger, Bg: bg, Attrs: render.Bold})
 		}
-		ov.Truncate(r.Right()-curX-1).Draw(b, curX, r.Y)
-		curX += ov.Width() + 1
+		return ov
+	}
+
+	// Pass 1: Choose which tabs are visible and compute proportional title budgets.
+	chosen := make([]bool, len(specs))
+	chosenCount := 0
+	totalMinW := 0
+	for _, s := range specs {
+		totalMinW += s.fixedW + s.minTitleW
+	}
+	if totalMinW+len(specs)-1 <= avail {
+		// All tabs fit (either full width or with proportional truncation).
+		for i := range specs {
+			chosen[i] = true
+		}
+		chosenCount = len(specs)
+	} else {
+		// Priority order: active tab first (guaranteed), then approval-waiting
+		// tabs, then remaining tabs in index order.
+		var order []int
+		if active >= 0 && active < len(specs) {
+			order = append(order, active)
+		}
+		for i, s := range specs {
+			if i != active && s.hasApproval {
+				order = append(order, i)
+			}
+		}
+		for i, s := range specs {
+			if i != active && !s.hasApproval {
+				order = append(order, i)
+			}
+		}
+
+		usedMin := 0
+		for _, idx := range order {
+			candMin := usedMin + specs[idx].fixedW + specs[idx].minTitleW
+			candCount := chosenCount + 1
+			if candCount > 1 {
+				candMin += candCount - 1
+			}
+			hidden := len(specs) - candCount
+			hiddenApprovals := 0
+			if hidden > 0 {
+				for j, s := range specs {
+					if !chosen[j] && j != idx && s.hasApproval {
+						hiddenApprovals++
+					}
+				}
+			}
+			ovNeed := 0
+			if hidden > 0 {
+				ovNeed = 1 + buildOverflow(hidden, hiddenApprovals).Width()
+			}
+			if chosenCount == 0 || candMin+ovNeed <= avail {
+				chosen[idx] = true
+				chosenCount = candCount
+				usedMin += specs[idx].fixedW + specs[idx].minTitleW
+			}
+		}
+	}
+
+	// Collect chosen specs in original session index order.
+	visible := make([]*tabSpec, 0, chosenCount)
+	hidden := 0
+	hiddenApprovals := 0
+	for i := range specs {
+		if chosen[i] {
+			visible = append(visible, &specs[i])
+		} else {
+			hidden++
+			if specs[i].hasApproval {
+				hiddenApprovals++
+			}
+		}
+	}
+	ovLine := buildOverflow(hidden, hiddenApprovals)
+	ovReserve := 0
+	if hidden > 0 {
+		ovReserve = 1 + ovLine.Width()
+	}
+
+	tabBudget := avail - ovReserve
+	if tabBudget < 1 {
+		tabBudget = avail
+	}
+
+	// Distribute tabBudget proportionally across visible tabs' titles.
+	minSum := 0
+	totalWant := 0
+	for _, s := range visible {
+		minSum += s.fixedW + s.minTitleW
+		totalWant += s.titleW - s.minTitleW
+	}
+	gaps := max(len(visible)-1, 0)
+	extra := tabBudget - (minSum + gaps)
+	if extra < 0 {
+		// Ultra-narrow pane: shrink single active tab's title to fit tabBudget.
+		for _, s := range visible {
+			s.titleBudget = max(0, tabBudget-s.fixedW)
+		}
+	} else {
+		for _, s := range visible {
+			s.titleBudget = s.minTitleW
+		}
+		if extra > 0 && totalWant > 0 {
+			rem := extra
+			for _, s := range visible {
+				want := s.titleW - s.minTitleW
+				if want <= 0 {
+					continue
+				}
+				add := min(want, extra*want/totalWant)
+				s.titleBudget += add
+				rem -= add
+			}
+			// Distribute rounding remainder, favoring the active tab first.
+			for rem > 0 {
+				progressed := false
+				for _, s := range visible {
+					if s.selected && s.titleBudget < s.titleW && rem > 0 {
+						s.titleBudget++
+						rem--
+						progressed = true
+					}
+				}
+				for _, s := range visible {
+					if !s.selected && s.titleBudget < s.titleW && rem > 0 {
+						s.titleBudget++
+						rem--
+						progressed = true
+					}
+				}
+				if !progressed {
+					break
+				}
+			}
+		}
+	}
+
+	// Pass 2: Paint visible tabs in original order with accurate TabRef bounds.
+	var tabs []TabRef
+	curX := r.X + 1
+	maxRight := r.Right() - 1
+	for _, s := range visible {
+		title := ""
+		if s.titleBudget > 0 {
+			if s.titleBudget >= s.titleW {
+				title = s.rawTitle
+			} else {
+				title = render.TruncateWidth(s.rawTitle, s.titleBudget, "…")
+			}
+		}
+		tabLine := render.Styled(" ", s.tabStyle).
+			Append(s.badge, s.badgeStyle).
+			Append(s.numPrefix+title+" ", s.tabStyle)
+		if curX+tabLine.Width() > maxRight {
+			tabLine = tabLine.Truncate(max(maxRight-curX, 0))
+		}
+		w := tabLine.Width()
+		if w <= 0 {
+			break
+		}
+		tabRect := render.Rect{X: curX, Y: r.Y, W: w, H: 1}
+		tabLine.Draw(b, curX, r.Y)
+		tabs = append(tabs, TabRef{SessionIndex: s.index, Rect: tabRect})
+		curX += w + 1
+	}
+
+	// Draw exact overflow badge when tabs are hidden.
+	if hidden > 0 && curX < maxRight {
+		ovDraw := ovLine
+		if curX+ovDraw.Width() > maxRight {
+			ovDraw = ovDraw.Truncate(maxRight - curX)
+		}
+		ovDraw.Draw(b, curX, r.Y)
+		curX += ovDraw.Width() + 1
 	}
 
 	// "+ New" tab button
 	newW := 7
-	if curX+newW < r.Right()-24 {
+	if curX+newW <= maxRight {
 		newRect := render.Rect{X: curX, Y: r.Y, W: newW, H: 1}
 		render.Styled(" + ", render.Style{Fg: th.Accent, Bg: bg, Attrs: render.Bold}).
 			Append("New ", render.Style{Fg: th.FgSubtle, Bg: bg}).Draw(b, curX, r.Y)
 		tabs = append(tabs, TabRef{IsNewButton: true, Rect: newRect})
+		curX += newW + 1
 	}
 
 	// Right side hints, written as the shortcut bar writes its own.
 	dot := "  " + g.Dot + "  "
 	right := render.Styled("ctrl+t next"+dot+"ctrl+s switch"+dot+"ctrl+g all", render.Style{Fg: th.FgSubtle, Bg: bg})
-	if r.W > 70 && r.Right()-right.Width()-1 > curX+newW {
-		right.Draw(b, r.Right()-right.Width()-1, r.Y)
+	if r.W > 70 && maxRight-right.Width() >= curX {
+		right.Draw(b, maxRight-right.Width(), r.Y)
 	}
 
 	return tabs

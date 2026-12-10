@@ -53,6 +53,9 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		} else {
 			caret = render.Rect{}
 		}
+	} else if a.inspectorModalOpen() {
+		a.drawInspectorModal(b, full)
+		caret = render.Rect{}
 	}
 	return caret
 }
@@ -104,11 +107,22 @@ func (a *App) drawNotice(b *render.Buffer, r render.Rect) {
 	style := th.Status(a.noticeKind)
 	style.Bg = th.BgRaised
 	text := " " + a.notice + " "
-	w := render.StringWidth(text)
-	if w > r.W-4 {
-		w = r.W - 4
+	rightEdge := r.Right()
+	if a.mode == ModeSession && !a.inspectorModalOpen() {
+		if v := a.Current(); v != nil && v.Inspector != nil && v.Inspector.Open && !v.Inspector.rect.Empty() {
+			rightEdge = v.Inspector.rect.X
+		}
 	}
-	x := r.Right() - w - 2
+	availW := rightEdge - r.X
+	if availW < 8 {
+		rightEdge = r.Right()
+		availW = r.W
+	}
+	w := render.StringWidth(text)
+	if w > availW-4 {
+		w = max(availW-4, 1)
+	}
+	x := rightEdge - w - 2
 
 	// On the first row of the transcript, under the session strip when there
 	// is one. A transient message may cover transcript, which scrolls back. It
@@ -174,4 +188,53 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 		a.overlayRect = render.Rect{X: x, Y: y, W: w, H: h}
 	}
 	return o.Draw(b, a.overlayRect, a.Theme)
+}
+
+func (a *App) drawInspectorModal(b *render.Buffer, r render.Rect) {
+	v := a.Current()
+	if v == nil || v.Inspector == nil || r.W < inspectorModalMinWidth || r.H < 5 {
+		return
+	}
+	w := r.W * 4 / 5
+	if w < 50 {
+		w = r.W - 2
+	}
+	if w > r.W-2 {
+		w = r.W - 2
+	}
+	if w < 26 {
+		w = 26
+	}
+	h := r.H * 4 / 5
+	if h < 12 {
+		h = r.H - 2
+	}
+	if h > r.H-2 {
+		h = r.H - 2
+	}
+	if h < 5 {
+		h = r.H
+	}
+	x := r.X + (r.W-w)/2
+	y := r.Y + (r.H-h)/2
+	if y < r.Y+1 && r.H >= h+2 {
+		y = r.Y + 1
+	}
+	modalRect := render.Rect{X: x, Y: y, W: w, H: h}
+	a.overlayRect = modalRect
+
+	th := a.Theme
+	fill := th.Base()
+	box := render.Box{
+		Border:   borderFor(th),
+		Style:    render.Style{Fg: th.Accent, Bg: th.Bg},
+		Title:    render.Styled(" Inspector ", render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold}),
+		Subtitle: render.Styled(" Esc close ", th.Subtle()),
+		Fill:     &fill,
+	}
+	inner := box.Draw(b, modalRect)
+	if inner.Empty() {
+		return
+	}
+	v.Inspector.Draw(b, inner, th, v, true)
 }

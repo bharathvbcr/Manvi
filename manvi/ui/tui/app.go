@@ -288,6 +288,48 @@ func (a *App) syncCounts() {
 	}
 }
 
+// inspectorModalOpen reports whether the Inspector should render and handle
+// input as a centered modal overlay (below inspectorMinWidth, down to
+// inspectorModalMinWidth).
+func (a *App) inspectorModalOpen() bool {
+	if a.mode != ModeSession || a.overlay != nil {
+		return false
+	}
+	v := a.Current()
+	if v == nil || v.Inspector == nil || !v.Inspector.Open || v.activeCard() != nil {
+		return false
+	}
+	return a.width >= inspectorModalMinWidth && a.width < inspectorMinWidth
+}
+
+// toggleInspector opens or closes the active session's Inspector, falling back
+// to a modal overlay below inspectorMinWidth and rejecting terminals narrower
+// than inspectorModalMinWidth with a StatusWarn notice.
+func (a *App) toggleInspector() {
+	v := a.Current()
+	if v == nil || v.Inspector == nil {
+		return
+	}
+	if v.Inspector.Open {
+		v.Inspector.Toggle()
+		if v.Focus == CtxInspector {
+			v.Focus = CtxPrompt
+		}
+		a.setNotice("inspector closed", StatusInfo)
+		return
+	}
+	if a.width > 0 && a.width < inspectorModalMinWidth {
+		a.setNotice("terminal too narrow for inspector (need >= 28 cols)", StatusWarn)
+		return
+	}
+	v.Inspector.Toggle()
+	if a.width >= inspectorModalMinWidth && a.width < inspectorMinWidth {
+		a.setNotice("inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
+	} else {
+		a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
+	}
+}
+
 // Context is where keys are currently being resolved.
 func (a *App) Context() Context {
 	if a.overlay != nil {
@@ -298,6 +340,9 @@ func (a *App) Context() Context {
 	}
 	if a.mode == ModeDashboard {
 		return CtxDashboard
+	}
+	if a.inspectorModalOpen() {
+		return CtxInspector
 	}
 	if v := a.Current(); v != nil {
 		return v.Focus
@@ -318,6 +363,9 @@ func (a *App) textTarget() *Prompt {
 		if a.overlay.Kind != OverlayComplete {
 			return nil
 		}
+	}
+	if a.inspectorModalOpen() {
+		return nil
 	}
 	v := a.Current()
 	if v == nil {
@@ -395,9 +443,14 @@ func (a *App) Dispatch(act Action) []Effect {
 		}
 		// A card's subject is laid out at a width. At the new one the end of a
 		// long command may be off screen, so nothing painted before counts.
+		// Also clear CtxInspector focus when narrowing below the side-by-side
+		// threshold so focus is never stranded if the terminal shrinks further.
 		for _, v := range a.views {
 			if card := v.activeCard(); card != nil {
 				card.subjectEndPainted = false
+			}
+			if t.W < inspectorMinWidth && v.Focus == CtxInspector {
+				v.Focus = CtxPrompt
 			}
 		}
 		return nil
@@ -766,6 +819,15 @@ func (a *App) dismiss() []Effect {
 	}
 	if a.mode == ModeDashboard {
 		a.mode = ModeSession
+		return nil
+	}
+	if a.inspectorModalOpen() {
+		if v != nil && v.Inspector != nil {
+			v.Inspector.Open = false
+			if v.Focus == CtxInspector {
+				v.Focus = CtxPrompt
+			}
+		}
 		return nil
 	}
 	if v != nil && (v.Focus == CtxScrollback || v.Focus == CtxInspector) {

@@ -435,12 +435,7 @@ func (a *App) key(binding string) []Effect {
 		}
 		return nil
 	case CmdToggleInspector:
-		if v := a.Current(); v != nil && v.Inspector != nil {
-			v.Inspector.Toggle()
-			if !v.Inspector.Open && v.Focus == CtxInspector {
-				v.Focus = CtxPrompt
-			}
-		}
+		a.toggleInspector()
 		return nil
 	case CmdToggleVerbose:
 		a.toggleStackWork()
@@ -580,7 +575,7 @@ func (a *App) key(binding string) []Effect {
 		}
 		if ctx == CtxApproval {
 			if v := a.Current(); v != nil && v.Approval() != nil {
-				v.Approval().ScrollSubject(-subjectRowBudget)
+				v.Approval().ScrollSubject(-v.Approval().subjectPageStep())
 			}
 			return nil
 		}
@@ -595,7 +590,7 @@ func (a *App) key(binding string) []Effect {
 		}
 		if ctx == CtxApproval {
 			if v := a.Current(); v != nil && v.Approval() != nil {
-				v.Approval().ScrollSubject(subjectRowBudget)
+				v.Approval().ScrollSubject(v.Approval().subjectPageStep())
 			}
 			return nil
 		}
@@ -781,7 +776,7 @@ func (a *App) history(delta int) []Effect {
 
 func (a *App) toggleFocus() []Effect {
 	v := a.Current()
-	if v == nil || a.mode != ModeSession {
+	if v == nil || a.mode != ModeSession || a.inspectorModalOpen() {
 		return nil
 	}
 	drawerVisible := v.Inspector != nil && v.Inspector.Open && !v.Inspector.rect.Empty()

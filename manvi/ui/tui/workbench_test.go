@@ -168,10 +168,15 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 		t.Fatalf("Diffs tab did not render synthesized edit diff:\n%s", diffFrame)
 	}
 
-	// On narrow terminals (< inspectorMinWidth), drawer stays hidden so transcript is not cramped.
+	// On narrow terminals (28..115 cols), Inspector renders as a centered modal overlay.
 	narrow := drawAt(a, 80, 24)
+	if a.overlayRect.Empty() || a.Current().Inspector.rect.Empty() {
+		t.Fatalf("inspector should render as modal overlay on 80-col terminal, overlay=%+v rect=%+v", a.overlayRect, a.Current().Inspector.rect)
+	}
+	// Below 28 columns, Inspector cannot fit even as a modal overlay.
+	_ = drawAt(a, 24, 24)
 	if !a.Current().Inspector.rect.Empty() {
-		t.Fatalf("inspector should not split on narrow 80-col terminal, rect=%+v", a.Current().Inspector.rect)
+		t.Fatalf("inspector should stay hidden below 28 cols, rect=%+v", a.Current().Inspector.rect)
 	}
 	_ = narrow
 }

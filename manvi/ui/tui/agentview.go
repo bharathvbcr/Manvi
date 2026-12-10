@@ -406,6 +406,11 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		v.Focus = CtxPrompt
 	}
 
+	// A card whose caller has gone is retired before layout sizing, so a
+	// withdrawn card never hides the composer or takes approval space.
+	v.retireWithdrawn()
+	v.retiredSincePaint = false
+
 	// A run that is not strict says so on a row of its own, directly above
 	// where the operator types: it is the one statement on screen that changes
 	// what every result above it means, and it is never folded into the row of
@@ -418,7 +423,10 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		room--
 	}
 
-	// The composer, sized to its content, from the bottom up.
+	// The composer, sized to its content, from the bottom up. When a blocking
+	// approval is active and available height cannot fit both composer and
+	// approval card, defer drawing the inactive composer so the approval card
+	// can reclaim its rows.
 	promptH := v.promptHeight(area.W) + 2 // frame
 	if promptH > room/2 {
 		promptH = room / 2
@@ -429,7 +437,17 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	if promptH > room {
 		promptH = max(room, 0)
 	}
-	area, promptRect := area.SplitBottom(promptH)
+	hidePrompt := false
+	if v.approval != nil {
+		approvalH := v.approval.Height(th, area.W)
+		if room < promptH+approvalH+2 {
+			hidePrompt = true
+		}
+	}
+	var promptRect render.Rect
+	if !hidePrompt {
+		area, promptRect = area.SplitBottom(promptH)
+	}
 
 	if !strict {
 		var banner render.Rect
@@ -448,11 +466,6 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		area, queue = area.SplitBottom(h + 1)
 		v.drawQueue(b, queue, th)
 	}
-
-	// A card whose caller has gone is retired before it can be drawn, and what
-	// the operator sees from here on is the layout that follows.
-	v.retireWithdrawn()
-	v.retiredSincePaint = false
 
 	// spaced records that a blank row already separates the composer's stack
 	// from the transcript above it.
@@ -503,12 +516,19 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	// A blocking approval takes the space above the composer. It is drawn last
 	// in the stack so nothing can overlap it.
 	var caret render.Rect
-	if v.approval != nil && area.H > 6 {
+	if v.approval != nil && area.H >= approvalMinHeight {
 		v.approval.Index = 1
 		v.approval.Total = 1 + v.PendingApprovals()
 		h := v.approval.Height(th, area.W)
-		if h > area.H-2 {
-			h = area.H - 2
+		maxH := area.H - 2
+		if maxH < approvalCompactMaxHeight {
+			// On short panes, prefer giving the compact approval card up to
+			// approvalCompactMaxHeight (or area.H) rows so subject and options
+			// remain legible instead of collapsing below approvalMinHeight.
+			maxH = min(area.H, approvalCompactMaxHeight)
+		}
+		if h > maxH {
+			h = maxH
 		}
 		var card render.Rect
 		area, card = area.SplitBottom(h)
@@ -518,6 +538,14 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		// operator cannot see would still be answering clicks.
 		v.approval.cardRect = render.Rect{}
 		v.approval.leave()
+		if area.H >= 1 {
+			var warnRow render.Rect
+			area, warnRow = area.SplitBottom(1)
+			warn := th.Status(StatusWarn)
+			b.Fill(warnRow, ' ', th.Base())
+			render.Styled(" "+th.Glyphs().Warn+" approval waiting — resize terminal taller to review ", warn.With(render.Bold)).
+				Truncate(warnRow.W).Draw(b, warnRow.X, warnRow.Y)
+		}
 	}
 
 	v.Scroll.Draw(b, area, th, v.Focus == CtxScrollback)
@@ -546,9 +574,13 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		v.Inspector.Draw(b, drawerRect, th, v, v.Focus == CtxInspector)
 	}
 
-	promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn)
-	if v.approval == nil {
-		caret = promptCaret
+	if !promptRect.Empty() {
+		promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn)
+		if v.approval == nil {
+			caret = promptCaret
+		}
+	} else {
+		v.promptRect = render.Rect{}
 	}
 
 	ctx := v.Focus
@@ -559,7 +591,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	if n := v.PendingApprovals(); n > 0 {
 		extra = append(extra, itoa(n)+" more approval(s) waiting")
 	}
-	if !v.Scroll.Following() {
+	if !v.Scroll.Following() && v.latestPill.Empty() {
 		extra = append(extra, "scrolled back — G for latest")
 	}
 	if v.Scroll.SearchQuery() != "" {

@@ -910,16 +910,31 @@ func TestReasonEditorIsDrawnWhenTheAllowStageIsReached(t *testing.T) {
 }
 
 func TestATruncatedCardSaysSoRatherThanHidingAnOption(t *testing.T) {
-	// A terminal too short for the card must not answer by quietly dropping
-	// rows off the bottom.
+	// A card whose content still exceeds its allocated height must report
+	// truncation rather than quietly dropping options off the bottom.
 	a, _ := newTestApp()
 	raiseApproval(a, true)
 	card := a.Current().Approval()
+	card.Request.Choices = nil
+	// With 5 rows (inner.H == 3) and a multi-line subject+options, or a card
+	// taller than its compact box, any overflow must still print the truncation
+	// notice rather than silently dropping rows.
+	card.Request.Path = "src/helper.go"
+	card.Request.Reason = "line one\nline two\nline three\nline four\nline five"
 
-	b := render.NewBuffer(90, 8)
-	card.Draw(b, render.Rect{X: 0, Y: 0, W: 90, H: 8}, a.Theme, 0, false)
+	// At height 5 with 3+ options/lines (e.g. stageReason with a multi-line
+	// subject), or when a question has more options than inner.H, Draw must
+	// report truncation.
+	q := NewApprovalCard(ui.Request{
+		ID:        "Q-trunc",
+		Reason:    "Pick one",
+		Choices:   []string{"opt1", "opt2", "opt3", "opt4", "opt5"},
+		Grantable: true,
+	}, make(chan ui.Decision, 1))
+	b := render.NewBuffer(90, 6)
+	q.Draw(b, render.Rect{X: 0, Y: 0, W: 90, H: 6}, a.Theme, 0, false)
 	var frame strings.Builder
-	for y := 0; y < 8; y++ {
+	for y := 0; y < 6; y++ {
 		for x := 0; x < 90; x++ {
 			frame.WriteRune(b.Cell(x, y).R)
 		}
@@ -928,6 +943,7 @@ func TestATruncatedCardSaysSoRatherThanHidingAnOption(t *testing.T) {
 	if !strings.Contains(frame.String(), "truncated") {
 		t.Fatalf("a clipped card did not report itself:\n%s", frame.String())
 	}
+	_ = card
 }
 
 func TestAStrayNoticeLandsInTheTranscriptNotJustOnTheBar(t *testing.T) {
