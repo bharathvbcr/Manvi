@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -114,15 +114,15 @@ func (r *Registry) authoriseArtifactWrite(ctx context.Context, verb string) (pol
 		res := r.refusal(d)
 		return d, &res
 	}
-	mode, origin, err := flags.EffectiveGateMode(r.deps.Gate.Flags, flags.PolicyFileMode)
+	mode, origin, err := dcflags.EffectiveGateMode(r.deps.Gate.Flags, dcflags.PolicyFileMode)
 	if err != nil {
 		res := unavailable("the file gate mode", err)
 		return d, &res
 	}
 	switch mode {
-	case flags.ModeAdvisory, flags.ModeOff:
+	case dcflags.ModeAdvisory, dcflags.ModeOff:
 		d.Action = policy.Allow
-		d.Demoted = fmt.Sprintf("%s=%s (%s)", flags.PolicyFileMode, mode, origin)
+		d.Demoted = fmt.Sprintf("%s=%s (%s)", dcflags.PolicyFileMode, mode, origin)
 		return d, nil
 	}
 	res := r.refusal(d)

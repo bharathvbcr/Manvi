@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 )
 
 // Adversarial tests for fix-a: agentWritable delegating to mcp.PathIsInside,

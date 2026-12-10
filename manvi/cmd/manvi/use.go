@@ -13,11 +13,12 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // manvi use chooses, once for the whole machine, whether Manvi runs on the
@@ -102,7 +103,7 @@ const maxLocalModelLen = 256
 
 // runUse is `manvi use`. reg is the registry main already loaded, rebuild loads
 // it again after a write so the status printed is what the next run will see.
-func runUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*flags.Registry, error)) error {
+func runUse(out io.Writer, reg *flagreg.Registry, args []string, rebuild func() (*flagreg.Registry, error)) error {
 	_, err := applyUse(out, reg, args, rebuild)
 	return err
 }
@@ -110,7 +111,7 @@ func runUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*
 // applyUse is runUse that also returns the keys it wrote, none for a status or
 // a help request. A host that keeps a registry alive (the face) needs them to
 // carry the choice into that registry; the CLI exits and has no use for them.
-func applyUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*flags.Registry, error)) ([]configPair, error) {
+func applyUse(out io.Writer, reg *flagreg.Registry, args []string, rebuild func() (*flagreg.Registry, error)) ([]configPair, error) {
 	if helpRequested(args) {
 		// Anywhere: the flag set stops at the mode, so 'use --model X cloud
 		// --help' was refused as an unexpected argument rather than answered.
@@ -257,7 +258,7 @@ func checkLocalBaseURL(raw string) error {
 
 // useStatusFor reads the mode in force and what each mode would use, through
 // the registry the next run builds.
-func useStatusFor(reg *flags.Registry) useStatus {
+func useStatusFor(reg *flagreg.Registry) useStatus {
 	provider, origin, _ := reg.String(flags.LLMDefaultProvider)
 	s := useStatus{Provider: provider, ProviderFrom: originName(origin), Mode: modeOf(provider),
 		ShadowedBy: []string{}, Warnings: []string{}}
@@ -270,7 +271,7 @@ func useStatusFor(reg *flags.Registry) useStatus {
 	_, tierOrigin, _ := reg.String(tierModelKey(agents.TierMain))
 	s.Cloud = useCloud{Model: cloudModel, ModelFrom: originName(tierOrigin)}
 	if envModel != "" {
-		s.Cloud.ModelFrom = originName(flags.OriginEnv)
+		s.Cloud.ModelFrom = originName(flagreg.OriginEnv)
 	}
 
 	base, baseOrigin, _ := reg.String(flags.LLMLocalBaseURL)
@@ -283,20 +284,20 @@ func useStatusFor(reg *flags.Registry) useStatus {
 	case modeLocal:
 		s.Model, s.ModelFrom = s.Local.Model, s.Local.ModelFrom
 		if envModel != "" {
-			s.Model, s.ModelFrom = envModel, originName(flags.OriginEnv)
+			s.Model, s.ModelFrom = envModel, originName(flagreg.OriginEnv)
 		}
 		if !transport.IsLoopbackURL(base) {
 			s.Warnings = append(s.Warnings, "the local base URL is not on this machine, so the local adapter will not send a request without a key for it (LOCAL_API_KEY)")
 		}
 	default:
-		s.ModelFrom = originName(flags.OriginDefault)
+		s.ModelFrom = originName(flagreg.OriginDefault)
 		if envModel != "" {
-			s.Model, s.ModelFrom = envModel, originName(flags.OriginEnv)
+			s.Model, s.ModelFrom = envModel, originName(flagreg.OriginEnv)
 		}
 	}
 
-	shadow := func(key string, origin flags.Origin) {
-		if origin == flags.OriginEnv {
+	shadow := func(key string, origin flagreg.Origin) {
+		if origin == flagreg.OriginEnv {
 			s.ShadowedBy = append(s.ShadowedBy, flags.EnvKey(key))
 		}
 	}
@@ -316,8 +317,8 @@ func useStatusFor(reg *flags.Registry) useStatus {
 
 // originName is the origin as the host reads it: default, config, env or flag
 // (the registry calls a value set on human authority an override).
-func originName(o flags.Origin) string {
-	if o == flags.OriginOverride {
+func originName(o flagreg.Origin) string {
+	if o == flagreg.OriginOverride {
 		return "flag"
 	}
 	return string(o)
@@ -327,7 +328,7 @@ func originName(o flags.Origin) string {
 // operator can tell whether a setting came from the global user config or the
 // repository's .devcouncil/config.yaml. The JSON contract keeps "config".
 func humanConfigOrigin(origin, key string, fromUser map[string]bool) string {
-	if origin != string(flags.OriginConfig) {
+	if origin != string(flagreg.OriginConfig) {
 		return origin
 	}
 	if fromUser[key] || (isUserConfigKey(key) && key != flags.LLMLocalModel) {
@@ -412,7 +413,7 @@ func editUserConfig(path string, pairs []configPair) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
-	before, err := flags.ParseConfigLayer(bytes.NewReader(old))
+	before, err := flagreg.ParseConfigLayer(bytes.NewReader(old))
 	if err != nil {
 		return fmt.Errorf("%s does not parse, so it is not rewritten: %w", path, err)
 	}
@@ -436,7 +437,7 @@ func editUserConfig(path string, pairs []configPair) error {
 	}
 	updated := []byte(strings.Join(lines, "\n") + "\n")
 
-	after, err := flags.ParseConfigLayer(bytes.NewReader(updated))
+	after, err := flagreg.ParseConfigLayer(bytes.NewReader(updated))
 	if err != nil {
 		return fmt.Errorf("the edited %s would not parse, so it was not written: %w", path, err)
 	}

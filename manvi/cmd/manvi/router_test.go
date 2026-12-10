@@ -4,20 +4,22 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
-func routerRegistry(t *testing.T, settings map[string]string) *flags.Registry {
+func routerRegistry(t *testing.T, settings map[string]string) *flagreg.Registry {
 	t.Helper()
 	reg, err := flags.NewHarnessRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for k, v := range settings {
-		if err := reg.Set(flags.Human, k, v); err != nil {
+		if err := reg.Set(flagreg.Human, k, v); err != nil {
 			t.Fatalf("set %s=%s: %v", k, v, err)
 		}
 	}
@@ -86,7 +88,7 @@ func TestModeGuidanceFollowsThePosture(t *testing.T) {
 	for _, density := range []string{"false", "true"} {
 		yolo := sectionNames(t, promptSources(
 			routerRegistry(t, map[string]string{
-				flags.HarnessPosture:         flags.PostureYolo,
+				dcflags.HarnessPosture:       dcflags.PostureYolo,
 				flags.LLMLocalGuidanceRouter: density,
 			}),
 			PromptOptions{Provider: local.Name, TaskToolsOffered: true}))
@@ -96,7 +98,7 @@ func TestModeGuidanceFollowsThePosture(t *testing.T) {
 
 		pair := sectionNames(t, promptSources(
 			routerRegistry(t, map[string]string{
-				flags.HarnessPosture:         flags.PostureStrict,
+				dcflags.HarnessPosture:       dcflags.PostureStrict,
 				flags.LLMLocalGuidanceRouter: density,
 			}),
 			PromptOptions{Provider: local.Name, TaskToolsOffered: true}))

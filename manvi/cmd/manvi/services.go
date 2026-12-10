@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/core/plugin"
@@ -12,6 +11,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // Service keys the composition root Provides. They are the names plugin.go
@@ -125,7 +125,7 @@ func registerSessionLLM(pipeline *tools.Registry, registry *llm.Registry) (*llm.
 	return harnessCoreFor(pipeline).provideLLM(registry)
 }
 
-func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
+func bootHarnessCore(reg *flagreg.Registry, root string) (*harnessCore, error) {
 	core := &harnessCore{}
 	plugins := plugin.New()
 	if err := plugins.Boot(

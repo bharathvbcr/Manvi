@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // --- watch ---
@@ -21,7 +23,7 @@ import (
 // documented: the terminal is not a privileged consumer. The same events drive
 // the JSON face, so anything visible here is visible to a CI job or an editor
 // without a second code path to keep in step.
-func watch(out io.Writer, reg *flags.Registry, args []string) (err error) {
+func watch(out io.Writer, reg *flagreg.Registry, args []string) (err error) {
 	asJSON := slices.Contains(args, "--json")
 
 	scrubber := newArmedScrubber(nil)
@@ -40,7 +42,7 @@ func watch(out io.Writer, reg *flags.Registry, args []string) (err error) {
 	// answer — which is the failure being closed here, rebuilt one level up.
 	defer func() { err = outputStatus(err, os.Stderr, scrubber.Clean, faceFailure(sink)) }()
 
-	posture, _, err := reg.String(flags.HarnessPosture)
+	posture, _, err := reg.String(dcflags.HarnessPosture)
 	if err != nil {
 		return err
 	}

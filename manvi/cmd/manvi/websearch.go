@@ -3,8 +3,8 @@ package main
 import (
 	"fmt"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // The hosted web search tool is the one place query text the model chose leaves
@@ -24,17 +24,17 @@ const (
 	defaultWebSearchMaxUses = 3
 )
 
-func webSearchFlagDefs() []flags.Def {
-	return []flags.Def{{
-		Key: webSearchKey, Kind: flags.KindEnum, Default: webSearchOff,
-		Values: []string{webSearchOff, webSearchOn}, Mutable: flags.HumanOnly,
+func webSearchFlagDefs() []flagreg.Def {
+	return []flagreg.Def{{
+		Key: webSearchKey, Kind: flagreg.KindEnum, Default: webSearchOff,
+		Values: []string{webSearchOff, webSearchOn}, Mutable: flagreg.HumanOnly,
 		Description: "Lets Anthropic-served agents use Anthropic's hosted web search tool (web_search_20250305). " +
 			"Off by default. On means the query text the model writes is sent to Anthropic and its search " +
 			"backend, outside this machine, and results come back as untrusted text this harness cannot frame. " +
 			"Billed at $10 per 1,000 searches on top of tokens. Only requests that offer tools carry it. " +
 			"Operator scope: never read from the repository's config.yaml.",
 	}, {
-		Key: webSearchMaxUsesKey, Kind: flags.KindInt, Default: fmt.Sprint(defaultWebSearchMaxUses), Mutable: flags.HumanOnly,
+		Key: webSearchMaxUsesKey, Kind: flagreg.KindInt, Default: fmt.Sprint(defaultWebSearchMaxUses), Mutable: flagreg.HumanOnly,
 		Description: fmt.Sprintf("Most searches one request may make when %s is on (1 to %d). The provider "+
 			"enforces it, and a request reserves that many searches against the budget ledger. Operator scope.",
 			webSearchKey, anthropic.MaxWebSearchUses),
@@ -50,7 +50,7 @@ func isWebSearchKey(key string) bool { return key == webSearchKey || key == webS
 // defines it and cannot read it is an error, so a broken setting is seen. A value
 // that is on and out of range is refused rather than clamped, because the bound
 // is what the operator is paying for.
-func applyWebSearch(adapter *anthropic.Adapter, reg *flags.Registry) error {
+func applyWebSearch(adapter *anthropic.Adapter, reg *flagreg.Registry) error {
 	if _, defined := reg.Def(webSearchKey); !defined {
 		return nil
 	}

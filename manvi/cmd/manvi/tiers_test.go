@@ -10,17 +10,19 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // tierRegistry is the registry a session builds, with no repository config and
 // whatever the test exported.
-func tierRegistry(t *testing.T) *flags.Registry {
+func tierRegistry(t *testing.T) *flagreg.Registry {
 	t.Helper()
 	reg, err := newRegistry("")
 	if err != nil {
@@ -112,7 +114,7 @@ func TestTheMainEffortFollowsLLMEffortThenTheTier(t *testing.T) {
 		key != tierEffortKey(agents.TierMain) || from != "env" {
 		t.Fatalf("mainEffort = %q from %s (%s), %v; want medium from the main tier", effort, key, from, err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMEffort, "high"); err != nil {
+	if err := reg.Set(flagreg.Human, flags.LLMEffort, "high"); err != nil {
 		t.Fatal(err)
 	}
 	if effort, key, _, err := mainEffort(reg, anthropic.Name); err != nil || effort != "high" || key != flags.LLMEffort {
@@ -259,7 +261,7 @@ func TestARepositoryCannotSetATier(t *testing.T) {
 			dir := t.TempDir()
 			t.Chdir(dir)
 			if tc.posture != "" {
-				t.Setenv(flags.EnvKey(flags.HarnessPosture), tc.posture)
+				t.Setenv(flags.EnvKey(dcflags.HarnessPosture), tc.posture)
 			}
 			if err := os.MkdirAll(filepath.Join(dir, ".devcouncil"), 0o750); err != nil {
 				t.Fatal(err)
@@ -292,10 +294,10 @@ func TestAModelCannotRaiseATier(t *testing.T) {
 			if !ok {
 				t.Fatalf("%s is not defined", key)
 			}
-			if def.Mutable != flags.HumanOnly {
+			if def.Mutable != flagreg.HumanOnly {
 				t.Errorf("%s mutability = %q, want human", key, def.Mutable)
 			}
-			if err := reg.Set(flags.Agent, key, "max"); err == nil {
+			if err := reg.Set(flagreg.Agent, key, "max"); err == nil {
 				t.Errorf("an agent moved %s", key)
 			}
 		}
@@ -384,7 +386,7 @@ func TestNoUserConfigDirectoryMeansNoUserConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a process with no user config directory was refused: %v", err)
 	}
-	if v, origin, err := reg.String(tierModelKey(agents.TierMain)); err != nil || origin != flags.OriginDefault ||
+	if v, origin, err := reg.String(tierModelKey(agents.TierMain)); err != nil || origin != flagreg.OriginDefault ||
 		v != agents.DefaultTierProfile()[agents.TierMain].Model {
 		t.Fatalf("main tier = %q (%s), %v; want the default", v, origin, err)
 	}

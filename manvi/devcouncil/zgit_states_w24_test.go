@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
 
 // A git that exits non-zero has not answered, whatever it wrote first: the git
@@ -74,7 +74,7 @@ func repoStateCases() []repoStateCase {
 func TestRefGuardAndExecCommandAnswerInOrdinaryRepositoryStates(t *testing.T) {
 	for _, tc := range repoStateCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+			f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 			tc.setup(t, f)
 			checkout(t, f)
 
@@ -108,7 +108,7 @@ func TestRefGuardAndExecCommandAnswerInOrdinaryRepositoryStates(t *testing.T) {
 func TestCommitSecretScanAnswersInOrdinaryRepositoryStates(t *testing.T) {
 	for _, tc := range repoStateCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+			f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 			tc.setup(t, f)
 			write(t, f.root, "clean.txt", "nothing secret\n")
 			if !tc.conflicted {
@@ -137,8 +137,8 @@ func TestGitToolsAnswerInOrdinaryRepositoryStates(t *testing.T) {
 	for _, tc := range repoStateCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixtureWith(t, map[string]string{
-				flags.HarnessPosture:      flags.PostureYolo,
-				flags.GrantsAgentCommands: "true",
+				dcflags.HarnessPosture:      dcflags.PostureYolo,
+				dcflags.GrantsAgentCommands: "true",
 			})
 			tc.setup(t, f)
 			checkout(t, f)

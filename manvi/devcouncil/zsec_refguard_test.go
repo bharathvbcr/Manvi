@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -34,7 +34,7 @@ func gitOut(t *testing.T, root string, args ...string) string {
 // name, either staged (a leak ready to commit) or left in the working tree.
 func shellCommitFixture(t *testing.T, stageLeak bool) *fixture {
 	t.Helper()
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	// These tests name the branch "main". `git init` names the first branch from
 	// init.defaultBranch, which verify.sh's isolated environment does not set
 	// (it gets "master"), so the fixture names it rather than inherit it.

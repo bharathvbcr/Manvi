@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // --- flags ---
@@ -22,7 +24,7 @@ import (
 // exit and has nothing to reload, an attended session has a gate and a provider
 // that do — so the reload is the caller's to run and this reports rather than
 // performs it.
-func flagsCommand(out io.Writer, reg *flags.Registry, args []string, from surface) (string, error) {
+func flagsCommand(out io.Writer, reg *flagreg.Registry, args []string, from surface) (string, error) {
 	if helpRequested(args) {
 		// Before 'set', so 'flags set --help' is answered rather than refused
 		// for want of a KEY.
@@ -62,7 +64,7 @@ const (
 // surface has no path to it — which is what keeps the "an agent that can switch
 // off its own write gate has no write gate" rule intact now that the seam is
 // reachable at all.
-func setFlag(out io.Writer, reg *flags.Registry, args []string, from surface) (string, error) {
+func setFlag(out io.Writer, reg *flagreg.Registry, args []string, from surface) (string, error) {
 	if len(args) < 2 {
 		return "", errors.New("usage: manvi flags set KEY VALUE   (manvi flags --all lists every key)")
 	}
@@ -82,7 +84,7 @@ func setFlag(out io.Writer, reg *flags.Registry, args []string, from surface) (s
 	if err != nil {
 		return "", err
 	}
-	if err := reg.Set(flags.Human, key, raw); err != nil {
+	if err := reg.Set(flagreg.Human, key, raw); err != nil {
 		return "", err
 	}
 	after, err := reg.Lookup(key)
@@ -153,7 +155,7 @@ func durableAdvice(key, raw string) string {
 // safestValue is the value of a safety flag that represents the strictest
 // posture. Def.Safest is empty for every flag whose Default is already that
 // value, which is all of them but harness.posture.
-func safestValue(def flags.Def) string {
+func safestValue(def flagreg.Def) string {
 	if def.Safest != "" {
 		return def.Safest
 	}
@@ -165,7 +167,7 @@ func safestValue(def flags.Def) string {
 // A mistyped key is refused rather than guessed at — this only decorates the
 // refusal. The prefix match is deliberately dumb: a namespace typed correctly
 // with the leaf wrong is the mistake that actually happens with dotted keys.
-func nearestFlag(reg *flags.Registry, key string) string {
+func nearestFlag(reg *flagreg.Registry, key string) string {
 	stem := key
 	if i := strings.LastIndexByte(key, '.'); i > 0 {
 		stem = key[:i+1]
@@ -193,20 +195,20 @@ func nearestFlag(reg *flags.Registry, key string) string {
 // worse than no report — and doctor honours it while this table did not. Two
 // commands reading the same registry must not disagree about what the gate will
 // do, so both now ask the same resolver.
-func effectiveFlagValue(reg *flags.Registry, key string) (flags.Value, error) {
+func effectiveFlagValue(reg *flagreg.Registry, key string) (flagreg.Value, error) {
 	switch key {
-	case flags.PolicyFileMode, flags.PolicyCommandMode:
-		mode, origin, err := flags.EffectiveGateMode(reg, key)
+	case dcflags.PolicyFileMode, dcflags.PolicyCommandMode:
+		mode, origin, err := dcflags.EffectiveGateMode(reg, key)
 		if err != nil {
-			return flags.Value{}, err
+			return flagreg.Value{}, err
 		}
-		return flags.Value{Key: key, Raw: mode, Origin: origin}, nil
-	case flags.PolicyHardRules:
-		on, origin, err := flags.EffectiveHardRules(reg)
+		return flagreg.Value{Key: key, Raw: mode, Origin: origin}, nil
+	case dcflags.PolicyHardRules:
+		on, origin, err := dcflags.EffectiveHardRules(reg)
 		if err != nil {
-			return flags.Value{}, err
+			return flagreg.Value{}, err
 		}
-		return flags.Value{Key: key, Raw: strconv.FormatBool(on), Origin: origin}, nil
+		return flagreg.Value{Key: key, Raw: strconv.FormatBool(on), Origin: origin}, nil
 	default:
 		return reg.Lookup(key)
 	}
@@ -238,7 +240,7 @@ func userConfigKeys() map[string]bool {
 	return keys
 }
 
-func showFlags(out io.Writer, reg *flags.Registry, args []string) error {
+func showFlags(out io.Writer, reg *flagreg.Registry, args []string) error {
 	all := slices.Contains(args, "--all")
 	user := userConfigKeys()
 	for _, key := range reg.Keys() {
@@ -247,7 +249,7 @@ func showFlags(out io.Writer, reg *flags.Registry, args []string) error {
 		if err != nil {
 			return err
 		}
-		if !all && value.Origin == flags.OriginDefault && !def.Safety {
+		if !all && value.Origin == flagreg.OriginDefault && !def.Safety {
 			continue
 		}
 		marker := " "
@@ -263,7 +265,7 @@ func showFlags(out io.Writer, reg *flags.Registry, args []string) error {
 			note = fmt.Sprintf("  (set to %s/%s)", set.Raw, set.Origin)
 		}
 		origin := string(value.Origin)
-		if value.Origin == flags.OriginConfig && user[key] {
+		if value.Origin == flagreg.OriginConfig && user[key] {
 			origin = "user config"
 		}
 		_, _ = fmt.Fprintf(out, "%s %-34s %-14s %-11s %s%s\n", marker, key, value.Raw, origin, def.Mutable, note)

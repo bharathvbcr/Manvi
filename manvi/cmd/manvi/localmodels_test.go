@@ -9,9 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // Every test here pins llm.local.base_url through the config layer, which makes
@@ -55,7 +56,7 @@ func fakeOllama(t *testing.T, caps map[string][]string) *httptest.Server {
 	return srv
 }
 
-func pinnedTo(t *testing.T, baseURL string) *flags.Registry {
+func pinnedTo(t *testing.T, baseURL string) *flagreg.Registry {
 	t.Helper()
 	return registryWith(t, map[string]string{flags.LLMLocalBaseURL: baseURL})
 }
@@ -406,7 +407,7 @@ func TestResolvePrintsAShellReadableDocument(t *testing.T) {
 	}
 	want := map[string]string{
 		"base_url":        srv.URL + "/v1",
-		"base_url_source": string(flags.OriginConfig),
+		"base_url_source": string(flagreg.OriginConfig),
 		"model":           "qwen3.8:27b-mlx",
 		"model_source":    string(SourceDiscovered),
 	}

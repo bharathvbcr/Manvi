@@ -8,12 +8,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // The end-of-turn check, and the escalation ladder above it.
@@ -63,7 +63,7 @@ type pathVerifier interface {
 type sensor struct {
 	native pathVerifier
 	log    *session.Log
-	flags  *flags.Registry
+	flags  *flagreg.Registry
 	// runner dispatches the critic. Nil when this harness has no sub-agent
 	// runner attached, which is a reason to skip the escalation and say so —
 	// never a reason to report a turn as checked.

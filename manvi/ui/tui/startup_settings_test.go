@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -55,7 +55,7 @@ func TestSeveralQualificationsGetARowEach(t *testing.T) {
 // again beneath a headline of its own. Other relaxed settings are still named.
 func TestTheSessionBannerSaysThePostureOnce(t *testing.T) {
 	th := Dark()
-	posture := flags.HarnessPosture + "=dev (default)"
+	posture := dcflags.HarnessPosture + "=dev (default)"
 	other := "policy.file.mode=advisory (override)"
 	e := &Entry{Event: ui.Event{
 		Kind: ui.KindSessionStart, Posture: "dev", Model: "m",
@@ -85,7 +85,7 @@ func TestTheSessionBannerSaysThePostureOnce(t *testing.T) {
 func TestTheBannerStillFeedsTheStatusBar(t *testing.T) {
 	a, _ := newTestApp()
 	v := mustCurrent(a)
-	v.Apply(ui.Event{Kind: ui.KindSessionStart, Posture: "dev", Weakened: []string{flags.HarnessPosture + "=dev (default)"}})
+	v.Apply(ui.Event{Kind: ui.KindSessionStart, Posture: "dev", Weakened: []string{dcflags.HarnessPosture + "=dev (default)"}})
 	if len(v.Status.Weakened) != 1 {
 		t.Fatalf("status weakened = %v, want the posture recorded", v.Status.Weakened)
 	}
@@ -98,7 +98,7 @@ func TestTheBannerStillFeedsTheStatusBar(t *testing.T) {
 // safety flag(s) off default" described one setting as two problems. Once the
 // posture is put back, its record is all that is left, and it counts.
 func TestStrictSummaryCountsThePostureOnce(t *testing.T) {
-	weak := []string{flags.HarnessPosture + "=dev (default)"}
+	weak := []string{dcflags.HarnessPosture + "=dev (default)"}
 	_, why := Status{Posture: "dev", Weakened: weak}.StrictSummary()
 	if strings.Contains(why, "safety flag") {
 		t.Errorf("reason = %q, counted the posture twice", why)
@@ -324,8 +324,8 @@ func TestTheNoteStripLeavesTheListRoom(t *testing.T) {
 // the bar state dev, and nothing but the weakened list says a turn ran under
 // yolo. Dropping every posture entry by key lost that.
 func TestARecordOfAnotherPostureSurvivesTheDedupe(t *testing.T) {
-	yolo := flags.HarnessPosture + "=yolo (override)"
-	dev := flags.HarnessPosture + "=dev (default)"
+	yolo := dcflags.HarnessPosture + "=yolo (override)"
+	dev := dcflags.HarnessPosture + "=dev (default)"
 	got := beyondPosture("dev", []string{yolo, dev})
 	if len(got) != 1 || got[0] != yolo {
 		t.Fatalf("beyondPosture(dev) = %v, want only the yolo record kept", got)
@@ -520,7 +520,7 @@ func TestAViewWordKeepsOnlyTheRowsItNames(t *testing.T) {
 // policy.file.mode, though its origin is not "default".
 func TestAPostureDerivedValueIsNotAChange(t *testing.T) {
 	specs := []SettingSpec{
-		{Key: flags.HarnessPosture, Value: "dev", Origin: "default", Mutable: "human", Safety: true},
+		{Key: dcflags.HarnessPosture, Value: "dev", Origin: "default", Mutable: "human", Safety: true},
 		{Key: "policy.file.mode", Value: "advisory", Origin: "harness.posture=dev/default",
 			Mutable: "human", Safety: true},
 	}

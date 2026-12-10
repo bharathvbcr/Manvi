@@ -6,8 +6,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // showAgents prints the role catalogue a session dispatches from: each role,
@@ -16,7 +17,7 @@ import (
 //
 // It reads the same catalogue and the same profile a run attaches, so what it
 // prints is where a child of that role would actually be sent.
-func showAgents(out io.Writer, reg *flags.Registry) error {
+func showAgents(out io.Writer, reg *flagreg.Registry) error {
 	provider, _, err := reg.String(flags.LLMDefaultProvider)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", flags.LLMDefaultProvider, err)

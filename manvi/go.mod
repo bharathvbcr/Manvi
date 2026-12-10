@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/awnumar/memguard v0.23.0
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0
+	github.com/bharathvbcr/flagreg v0.0.0
 	github.com/bharathvbcr/gusset v0.0.0
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
 	go.starlark.net v0.0.0-20261021141710-4f4267fb140d
@@ -17,5 +18,7 @@ require (
 )
 
 replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator
+
+replace github.com/bharathvbcr/flagreg => ../../DevCouncil/pkg/flagreg
 
 replace github.com/bharathvbcr/gusset => ../../gusset

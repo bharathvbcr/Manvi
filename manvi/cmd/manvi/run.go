@@ -12,12 +12,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // runHeadless drives one turn with no terminal attached.
@@ -151,7 +152,7 @@ func runContext(timeout time.Duration) (context.Context, context.CancelFunc) {
 	}
 }
 
-func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err error) {
+func runHeadless(out, notes io.Writer, reg *flagreg.Registry, args []string) (err error) {
 	opts, err := parseRunArgs(reg, args, os.Stdin)
 	if err != nil {
 		return err
@@ -249,7 +250,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// event a --json consumer reads.
 	log.Observe(ui.ProjectSink(sink))
 
-	posture, _, _ := reg.String(flags.HarnessPosture)
+	posture, _, _ := reg.String(dcflags.HarnessPosture)
 	emitSessionStart(sink, time.Now().UTC(), posture, providerName+"/"+model, sessionID)
 	if names := weakenedNames(reg); len(names) > 0 {
 		sink.Emit(ui.Event{
@@ -713,7 +714,7 @@ func textOf(msg llm.Message) string {
 // The registry is a parameter because the step ceiling is a registry setting:
 // --max-steps overrides it for one invocation, so the resolved value has to be
 // in hand before the arguments are read.
-func parseRunArgs(reg *flags.Registry, args []string, stdin *os.File) (runOptions, error) {
+func parseRunArgs(reg *flagreg.Registry, args []string, stdin *os.File) (runOptions, error) {
 	opts := runOptions{maxSteps: maxSteps(reg), timeout: 30 * time.Minute}
 
 	var positional []string

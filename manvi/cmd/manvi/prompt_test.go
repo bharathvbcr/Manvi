@@ -4,15 +4,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // promptText is the text the live assembly path produces, for tests that assert
 // only on what the model is told.
-func promptText(reg *flags.Registry, opts PromptOptions) string {
+func promptText(reg *flagreg.Registry, opts PromptOptions) string {
 	text, _, _ := assemblePromptReported(reg, opts)
 	return text
 }

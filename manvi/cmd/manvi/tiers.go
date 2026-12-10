@@ -9,9 +9,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // This file owns the tier profile: which model serves each agents.Tier, at what
@@ -71,32 +72,32 @@ func isTierKey(key string) bool {
 
 // tierFlagDefs declares two settings per tier. Both are human-only: a model
 // tool call carries agent authority, and the registry refuses it.
-func tierFlagDefs() []flags.Def {
+func tierFlagDefs() []flagreg.Def {
 	defaults := agents.DefaultTierProfile()
-	var defs []flags.Def
+	var defs []flagreg.Def
 	for _, t := range agents.Tiers() {
 		defs = append(defs,
-			flags.Def{
-				Key: tierModelKey(t), Kind: flags.KindString, Default: defaults[t].Model, Mutable: flags.HumanOnly,
+			flagreg.Def{
+				Key: tierModelKey(t), Kind: flagreg.KindString, Default: defaults[t].Model, Mutable: flagreg.HumanOnly,
 				Description: fmt.Sprintf("Model serving the %s tier: a bare id, which runs on the session's provider, "+
 					"or provider/model, which runs on that provider. "+
 					"Operator scope: read from the user config, the environment, or flags set — "+
 					"never from the repository's config.yaml.", t),
 			},
-			flags.Def{
-				Key: tierFallbackKey(t), Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
+			flagreg.Def{
+				Key: tierFallbackKey(t), Kind: flagreg.KindString, Default: "", Mutable: flagreg.HumanOnly,
 				Description: fmt.Sprintf("Where a child on the %s tier re-runs, once, when its provider is rate limited, "+
 					"overloaded or unavailable after retries: provider/model. Empty means no fallback. Operator scope.", t),
 			},
-			flags.Def{
-				Key: tierEffortKey(t), Kind: flags.KindString, Default: defaults[t].Effort, Mutable: flags.HumanOnly,
+			flagreg.Def{
+				Key: tierEffortKey(t), Kind: flagreg.KindString, Default: defaults[t].Effort, Mutable: flagreg.HumanOnly,
 				Description: fmt.Sprintf("Reasoning effort for the %s tier. Empty omits the field. "+
 					"Checked against the tier's model at startup. Operator scope, as the model is.", t),
 			},
 		)
 	}
-	defs = append(defs, flags.Def{
-		Key: rosterKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
+	defs = append(defs, flagreg.Def{
+		Key: rosterKey, Kind: flagreg.KindString, Default: "", Mutable: flagreg.HumanOnly,
 		Description: "The team a dispatching model may choose from by name: comma-separated " +
 			"name=tier:provider/model[@effort] entries, for example " +
 			"fable=advisor:anthropic/claude-fable-5-2,scout=basic:gemini/gemini-4-hydrogen. " +
@@ -122,7 +123,7 @@ func tierFlagDefs() []flags.Def {
 // a path that skipped that check would find them unknown there. The environment
 // is read a second time once the tier keys exist, because LoadEnv reads only the
 // keys defined when it runs.
-func newRegistry(repoConfig string) (*flags.Registry, error) {
+func newRegistry(repoConfig string) (*flagreg.Registry, error) {
 	if err := refuseRepositoryOperatorKeys(repoConfig); err != nil {
 		return nil, err
 	}
@@ -163,21 +164,21 @@ func newRegistry(repoConfig string) (*flags.Registry, error) {
 // layer. The layer, not the flat map: its line numbers and block lists are what
 // let Registry.LoadLayer refuse a list written under a scalar setting, which
 // LoadConfig closes as an empty section.
-func readConfigFile(path string, open func(string) (*os.File, error)) (flags.ConfigLayer, error) {
+func readConfigFile(path string, open func(string) (*os.File, error)) (flagreg.ConfigLayer, error) {
 	if strings.TrimSpace(path) == "" {
-		return flags.ConfigLayer{}, nil
+		return flagreg.ConfigLayer{}, nil
 	}
 	f, err := open(filepath.Clean(path))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return flags.ConfigLayer{}, nil
+			return flagreg.ConfigLayer{}, nil
 		}
-		return flags.ConfigLayer{}, fmt.Errorf("reading %s: %w", path, err)
+		return flagreg.ConfigLayer{}, fmt.Errorf("reading %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
-	layer, err := flags.ParseConfigLayer(f)
+	layer, err := flagreg.ParseConfigLayer(f)
 	if err != nil {
-		return flags.ConfigLayer{}, fmt.Errorf("%s: %w", path, err)
+		return flagreg.ConfigLayer{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return layer, nil
 }
@@ -226,7 +227,7 @@ func isUserConfigKey(key string) bool {
 // user config; shared keys such as llm.local.model belong to the user config
 // when the user config defines them (since user config loads last and wins) and
 // otherwise to the repository config.
-func splitConfiguredKeys(reg *flags.Registry) (repoKeys, userKeys []string) {
+func splitConfiguredKeys(reg *flagreg.Registry) (repoKeys, userKeys []string) {
 	all := reg.ConfiguredKeys()
 	if len(all) == 0 {
 		return nil, nil
@@ -324,12 +325,12 @@ func refuseEndpointKeys(path string, keys []string) error {
 // the origin env, not config, so the config origin can only mean the repository
 // file. It asks the registry rather than the file, so it judges the bytes that
 // were actually loaded.
-func refuseLoadedRepositoryEndpoints(reg *flags.Registry, repoConfig string) error {
+func refuseLoadedRepositoryEndpoints(reg *flagreg.Registry, repoConfig string) error {
 	var set []string
 	for _, key := range endpointKeys {
 		if _, origin, err := reg.String(key); err != nil {
 			return err
-		} else if origin == flags.OriginConfig {
+		} else if origin == flagreg.OriginConfig {
 			set = append(set, key)
 		}
 	}
@@ -349,7 +350,7 @@ func refuseLoadedRepositoryEndpoints(reg *flags.Registry, repoConfig string) err
 // the parser's own account of the line, which is what NewHarnessRegistry would
 // have said about it a moment later.
 func refuseRepositoryOperatorKeys(path string) error {
-	layer, err := readConfigFile(path, flags.OpenRegular)
+	layer, err := readConfigFile(path, flagreg.OpenRegular)
 	if err != nil {
 		return err
 	}
@@ -390,7 +391,7 @@ func userConfigPath() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: %w (set %s to an absolute path)", errNoUserConfigDir, err, envUserConfig)
 	}
-	return filepath.Join(dir, "manvi", flags.DefaultConfigFile), nil
+	return filepath.Join(dir, "manvi", flagreg.DefaultConfigFile), nil
 }
 
 // userConfigHint names the user config for a refusal, without failing it. It
@@ -454,7 +455,7 @@ func refuseUserConfigInside(path, root string) error {
 // A file inside the repository is refused before it is read: it is trusted
 // only because a clone cannot write it, and a path or symlink that leads back
 // into the tree would let the repository choose its own tier.
-func loadUserConfig(reg *flags.Registry, path, root string) error {
+func loadUserConfig(reg *flagreg.Registry, path, root string) error {
 	if path == "" {
 		return nil
 	}
@@ -599,15 +600,15 @@ func (t tierTable) Profile() agents.TierProfile {
 
 // describeOrigin says where a tier value came from, naming the file when the
 // config layer supplied it: for a tier key that can only be the user config.
-func describeOrigin(origin flags.Origin) string {
-	if origin == flags.OriginConfig {
+func describeOrigin(origin flagreg.Origin) string {
+	if origin == flagreg.OriginConfig {
 		return "user config " + userConfigHint()
 	}
 	return string(origin)
 }
 
 // tierSetting reads one tier key with its described origin.
-func tierSetting(reg *flags.Registry, key string) (string, string, error) {
+func tierSetting(reg *flagreg.Registry, key string) (string, string, error) {
 	v, origin, err := reg.String(key)
 	if err != nil {
 		return "", "", err
@@ -618,9 +619,9 @@ func tierSetting(reg *flags.Registry, key string) (string, string, error) {
 // mainModel is the model the main agent runs on an anthropic session:
 // MANVI_MODEL, which is what an operator typed for this run, and otherwise the
 // main tier. key is the setting that supplied it, for a refusal to name.
-func mainModel(reg *flags.Registry) (model, key, from string, err error) {
+func mainModel(reg *flagreg.Registry) (model, key, from string, err error) {
 	if m := strings.TrimSpace(os.Getenv("MANVI_MODEL")); m != "" {
-		return m, "MANVI_MODEL", string(flags.OriginEnv), nil
+		return m, "MANVI_MODEL", string(flagreg.OriginEnv), nil
 	}
 	key = tierModelKey(agents.TierMain)
 	model, from, err = tierSetting(reg, key)
@@ -635,7 +636,7 @@ func mainModel(reg *flags.Registry) (model, key, from string, err error) {
 // llm.effort's origin is reported as the layer and nothing more: unlike a tier
 // key, it may come from the repository's config.yaml, so "config" there does
 // not mean the user config.
-func mainEffort(reg *flags.Registry, provider string) (effort, key, from string, err error) {
+func mainEffort(reg *flagreg.Registry, provider string) (effort, key, from string, err error) {
 	v, origin, err := reg.String(flags.LLMEffort)
 	if err != nil {
 		return "", "", "", err
@@ -650,7 +651,7 @@ func mainEffort(reg *flags.Registry, provider string) (effort, key, from string,
 
 // resolveTiers reads the profile for a session on provider, without checking
 // it against anything.
-func resolveTiers(reg *flags.Registry, provider string) (tierTable, error) {
+func resolveTiers(reg *flagreg.Registry, provider string) (tierTable, error) {
 	table := tierTable{Provider: provider, Active: provider == anthropic.Name}
 	for _, t := range agents.Tiers() {
 		row := tierRow{Tier: t, ModelKey: tierModelKey(t), EffortKey: tierEffortKey(t)}
@@ -692,7 +693,7 @@ func resolveTiers(reg *flags.Registry, provider string) (tierTable, error) {
 // provider is refused: the fallback is for leaving a provider that failed, and
 // a bare id would run on the session's provider, which is the one that failed
 // whenever the tier was on it.
-func readFallback(reg *flags.Registry, row tierRow) (tierRow, error) {
+func readFallback(reg *flagreg.Registry, row tierRow) (tierRow, error) {
 	key := tierFallbackKey(row.Tier)
 	raw, from, err := tierSetting(reg, key)
 	if err != nil || raw == "" {
@@ -922,7 +923,7 @@ func (staticCatalogue) PriceOf(string) (budget.Prices, bool)             { retur
 // checkTiers resolves and checks the profile a session on provider will run,
 // against the shipped catalogue, the spend cap meterAnthropic reads, and the
 // session's effort ceiling. A session refuses to start on its error.
-func checkTiers(reg *flags.Registry, provider string) (tierTable, error) {
+func checkTiers(reg *flagreg.Registry, provider string) (tierTable, error) {
 	table, err := resolveTiers(reg, provider)
 	if err != nil {
 		return tierTable{}, err
@@ -947,7 +948,7 @@ func planAnthropicTiers(table tierTable, ceiling string) (tierTable, error) {
 // planner checkTiers runs over all of them: an op that sends no effort and uses
 // no other tier has no business with a bad heavy tier, and a model the host
 // chose for itself is not the main tier's to refuse.
-func checkMainTierFor(reg *flags.Registry, provider, model string) error {
+func checkMainTierFor(reg *flagreg.Registry, provider, model string) error {
 	table, err := resolveTiers(reg, provider)
 	if err != nil {
 		return err
@@ -972,10 +973,10 @@ func (t tierTable) inactiveOverrides() []string {
 		if r.active(t) {
 			continue
 		}
-		if r.ModelFrom != string(flags.OriginDefault) {
+		if r.ModelFrom != string(flagreg.OriginDefault) {
 			set = append(set, r.ModelKey)
 		}
-		if r.EffortFrom != string(flags.OriginDefault) {
+		if r.EffortFrom != string(flagreg.OriginDefault) {
 			set = append(set, r.EffortKey)
 		}
 	}
@@ -988,7 +989,7 @@ func (t tierTable) inactiveOverrides() []string {
 // session would refuse to start with, printing the table either way: the table
 // is what an operator reads to find the line to change, and the refusal says
 // which line that is.
-func showTiers(out io.Writer, reg *flags.Registry) error {
+func showTiers(out io.Writer, reg *flagreg.Registry) error {
 	provider, _, err := reg.String(flags.LLMDefaultProvider)
 	if err != nil {
 		return err

@@ -5,8 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 )
 
 // devcouncil_define_subagent lets a model invent role types at runtime: a name,
@@ -35,7 +36,7 @@ func roleFixture(t *testing.T, settings map[string]string, runner SubAgentRunner
 
 func dynamicOff() map[string]string {
 	return map[string]string{
-		flags.HarnessPosture:          flags.PostureStrict,
+		dcflags.HarnessPosture:        dcflags.PostureStrict,
 		flags.SubagentsDynamicEnabled: "false",
 	}
 }
@@ -149,7 +150,7 @@ func TestBuiltInRolesSurviveDynamicSubagentsBeingOff(t *testing.T) {
 // TestDefiningARoleWorksWhenDynamicSubagentsAreOn is the control. Without it
 // the tests above would pass against a handler that refuses unconditionally.
 func TestDefiningARoleWorksWhenDynamicSubagentsAreOn(t *testing.T) {
-	f, roles := roleFixture(t, map[string]string{flags.HarnessPosture: flags.PostureStrict}, nil)
+	f, roles := roleFixture(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureStrict}, nil)
 
 	res := f.call("devcouncil_define_subagent", map[string]any{
 		"name":          "auditor",

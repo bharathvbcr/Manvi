@@ -4,8 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // TestTheEffortCeilingIsCheckedAtAttach covers the other half of the reasoning
@@ -64,7 +65,7 @@ func TestTheEffortCeilingIsCheckedAtAttach(t *testing.T) {
 				t.Fatalf("registry: %v", err)
 			}
 			if c.ceiling != "" {
-				if err := reg.Set(flags.Human, flags.LLMEffortCeiling, c.ceiling); err != nil {
+				if err := reg.Set(flagreg.Human, flags.LLMEffortCeiling, c.ceiling); err != nil {
 					t.Fatalf("set ceiling: %v", err)
 				}
 			}
@@ -105,7 +106,7 @@ func TestTheCeilingSettingIsResolvedLowestFirst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
-	if value != "" || origin != flags.OriginDefault {
+	if value != "" || origin != flagreg.OriginDefault {
 		t.Fatalf("%s defaults to %q from %q; an unconfigured ceiling must never raise the tier",
 			flags.LLMEffortCeiling, value, origin)
 	}
@@ -113,7 +114,7 @@ func TestTheCeilingSettingIsResolvedLowestFirst(t *testing.T) {
 	if err := reg.LoadConfig(map[string]string{flags.LLMEffortCeiling: "medium"}); err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if value, origin, _ := reg.String(flags.LLMEffortCeiling); value != "medium" || origin != flags.OriginConfig {
+	if value, origin, _ := reg.String(flags.LLMEffortCeiling); value != "medium" || origin != flagreg.OriginConfig {
 		t.Fatalf("after the config file: %q from %q, want medium from config", value, origin)
 	}
 
@@ -121,7 +122,7 @@ func TestTheCeilingSettingIsResolvedLowestFirst(t *testing.T) {
 	if err := reg.LoadEnv(); err != nil {
 		t.Fatalf("load env: %v", err)
 	}
-	if value, origin, _ := reg.String(flags.LLMEffortCeiling); value != "high" || origin != flags.OriginEnv {
+	if value, origin, _ := reg.String(flags.LLMEffortCeiling); value != "high" || origin != flagreg.OriginEnv {
 		t.Fatalf("after the environment: %q from %q, want high from env", value, origin)
 	}
 }

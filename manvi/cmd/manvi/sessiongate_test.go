@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
 
 // TestSessionAnswersFromTheGateItWritesThrough.
@@ -61,7 +61,7 @@ func TestAllowInASessionReachesTheLedgerTheAgentIsJudgedBy(t *testing.T) {
 	defer setProjectRootForTest(root)()
 
 	s, err := newSessionState(registryWith(t, map[string]string{
-		flags.HarnessPosture: flags.PostureStrict,
+		dcflags.HarnessPosture: dcflags.PostureStrict,
 	}), "S1", "", nil)
 	if err != nil {
 		t.Fatalf("session state: %v", err)

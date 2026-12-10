@@ -5,7 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 func doctorText(t *testing.T, set map[string]string) string {
@@ -15,7 +16,7 @@ func doctorText(t *testing.T, set map[string]string) string {
 		t.Fatal(err)
 	}
 	for k, v := range set {
-		if err := reg.Set(flags.Human, k, v); err != nil {
+		if err := reg.Set(flagreg.Human, k, v); err != nil {
 			t.Fatal(err)
 		}
 	}

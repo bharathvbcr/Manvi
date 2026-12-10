@@ -8,11 +8,12 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // tierProvider serves a fixed set of models, some of which reason, and records
@@ -308,7 +309,7 @@ func TestShowAgentsPrintsRoleTierAndModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
+	if err := reg.Set(flagreg.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -338,7 +339,7 @@ func TestShowAgentsReadsTheConfiguredTierProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
+	if err := reg.Set(flagreg.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer

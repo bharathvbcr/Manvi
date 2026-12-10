@@ -74,6 +74,7 @@ func findings(t *testing.T) []Finding {
 	}
 	var all []Finding
 	all = append(all, m.FlagsWithoutReaders(catalog, allowedFlags)...)
+	all = append(all, m.FlagsWithoutReaders("flags/catalog.go", allowedFlags)...)
 	all = append(all, m.FieldsWithoutReaders("Definition", "agents/definition.go", allowedRoleFields)...)
 	all = append(all, m.ArgFieldsWithoutReaders(allowedToolArgs)...)
 	return all
@@ -146,6 +147,9 @@ func TestTheAllowlistsHoldNothingStale(t *testing.T) {
 	for _, f := range m.FlagsWithoutReaders(catalog, nil) {
 		live[f.Name] = true
 	}
+	for _, f := range m.FlagsWithoutReaders("flags/catalog.go", nil) {
+		live[f.Name] = true
+	}
 	for _, f := range m.FieldsWithoutReaders("Definition", "agents/definition.go", nil) {
 		live[f.Name] = true
 	}
@@ -182,9 +186,11 @@ func TestTheGuardIsActuallyExaminingSomething(t *testing.T) {
 
 	// The catalogue must be present and must define flags, or the flag check
 	// silently examines nothing.
-	defined := m.FlagsWithoutReaders(catalog, nil)
-	if len(defined) == 1 && strings.Contains(defined[0].Why, "was not found") {
-		t.Fatal("the flag catalogue was not found; the flag check examined nothing")
+	for _, c := range []string{catalog, "flags/catalog.go"} {
+		defined := m.FlagsWithoutReaders(c, nil)
+		if len(defined) == 1 && strings.Contains(defined[0].Why, "was not found") {
+			t.Fatalf("the flag catalogue %q was not found; the flag check examined nothing", c)
+		}
 	}
 
 	// And agents.Definition must still be a JSON-tagged struct, or the field

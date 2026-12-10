@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -136,7 +136,7 @@ func (q *testQuestionAsker) AskQuestions(ctx context.Context, questions []Questi
 
 func TestAskQuestionTool(t *testing.T) {
 	// 1. Unattended / YOLO mode auto-resolution
-	fYolo := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	fYolo := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 
 	res := fYolo.call("devcouncil_ask_question", map[string]any{
 		"questions": []map[string]any{
@@ -300,14 +300,14 @@ func TestAnArtifactWriteIsJudgedAndSaysHowItWasJudged(t *testing.T) {
 	})
 
 	t.Run("yolo demotes the refusal rather than dropping the rule", func(t *testing.T) {
-		f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+		f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 		res := create(f, "unattributed.md")
 		if res.IsError {
 			t.Fatalf("yolo refused an artifact write: %s", res.Text)
 		}
 		// The posture allowed it; the record must still name what would have
 		// blocked it, exactly as a demoted repository write does.
-		if res.Demoted == "" || !strings.Contains(res.Demoted, flags.PolicyFileMode) {
+		if res.Demoted == "" || !strings.Contains(res.Demoted, dcflags.PolicyFileMode) {
 			t.Errorf("demoted = %q, want the setting that allowed this named", res.Demoted)
 		}
 		if res.Rule != string(policy.RuleNoTask) {

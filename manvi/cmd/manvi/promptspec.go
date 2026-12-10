@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
@@ -18,6 +17,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // This file owns how a harness spec reaches a turn: the setting that selects
@@ -39,24 +39,24 @@ const harnessSpecKey = "harness.spec"
 // harnessFlagDefs declares the spec selector: a string, human-only like the
 // tier keys, and not a safety flag. Empty selects no spec, which is the
 // behaviour of every release before this one.
-func harnessFlagDefs() []flags.Def {
-	return append(webSearchFlagDefs(), []flags.Def{{
-		Key: harnessSpecKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
+func harnessFlagDefs() []flagreg.Def {
+	return append(webSearchFlagDefs(), []flagreg.Def{{
+		Key: harnessSpecKey, Kind: flagreg.KindString, Default: "", Mutable: flagreg.HumanOnly,
 		Description: "Name of the harness spec this session runs with: extra prompt sections, a skills " +
 			"selection, a lessons library and sub-agent roles, from a spec the process registered or " +
 			".devcouncil/harness/<name>.json. Empty runs none. A spec cannot set flags, tiers, posture, " +
 			"the verify command, fetch hosts or MCP servers, and cannot widen a role. Operator scope: " +
 			"never read from the repository's config.yaml.",
 	}, {
-		Key: serialLookupsKey, Kind: flags.KindEnum, Default: string(agent.SerialLookupsRefuse),
+		Key: serialLookupsKey, Kind: flagreg.KindEnum, Default: string(agent.SerialLookupsRefuse),
 		Values:  []string{string(agent.SerialLookupsOff), string(agent.SerialLookupsNote), string(agent.SerialLookupsRefuse)},
-		Mutable: flags.HumanOnly,
+		Mutable: flagreg.HumanOnly,
 		Description: "What the agent loop does when consecutive steps each make a single read-only lookup while " +
 			"devcouncil_batch is offered: refuse notes the third and refuses the fifth once (sent again, it runs), " +
 			"note only notes every third, off does neither.",
 	}, {
-		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
-		Values: []string{execContainmentOff, execContainmentSecrets}, Mutable: flags.HumanOnly,
+		Key: execContainmentKey, Kind: flagreg.KindEnum, Default: execContainmentOff,
+		Values: []string{execContainmentOff, execContainmentSecrets}, Mutable: flagreg.HumanOnly,
 		Description: "Whether devcouncil_exec_command runs under a macOS seatbelt profile (sandbox-exec) that denies " +
 			"reading the repository's secret files (DevCouncil's policy.SecretPathPatterns), so grep -r, rg or a " +
 			"program the agent builds cannot read what a command naming the path would be refused. The same " +
@@ -67,20 +67,20 @@ func harnessFlagDefs() []flags.Def {
 			"sandbox-exec. secrets turns it on; where sandbox-exec is unavailable the command is refused, never " +
 			"run uncontained. Operator scope: never read from the repository's config.yaml.",
 	}, {
-		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
+		Key: coreToolsOnlyKey, Kind: flagreg.KindBool, Default: "false", Mutable: flagreg.HumanOnly,
 		Description: "Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, " +
 			"artifact and other extended tools are left out of every request. llm.local.core_tools_only does the " +
 			"same for the local provider alone; either one turns it on. Operator scope: never read from the " +
 			"repository's config.yaml.",
 	}, {
-		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
+		Key: dynamicToolsKey, Kind: flagreg.KindBool, Default: "false", Mutable: flagreg.HumanOnly,
 		Description: "Start every provider from the core tool set and let the model load the rest on demand with " +
 			"devcouncil_search_tools and devcouncil_activate_tools, instead of sending every schema each request. " +
 			"llm.local.dynamic_tools does the same for the local provider alone (and defaults on there); either " +
 			"one turns it on. Operator scope: never read from the repository's config.yaml.",
 	}, {
-		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
-		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
+		Key: batchToolKey, Kind: flagreg.KindEnum, Default: batchToolOn,
+		Values: []string{batchToolOn, batchToolOff}, Mutable: flagreg.HumanOnly,
 		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set, drops the " +
 			"prompt's line about it, and with it the batching rule that harness.serial_lookups enforces. " +
 			"Operator scope: never read from the repository's config.yaml.",
@@ -101,7 +101,7 @@ const (
 // execContainmentMode is the configured mode. A registry that cannot answer,
 // which only one built without harnessFlagDefs can be, is off: that is the
 // behaviour before the switch existed.
-func execContainmentMode(reg *flags.Registry) string {
+func execContainmentMode(reg *flagreg.Registry) string {
 	mode, _, err := reg.String(execContainmentKey)
 	if err != nil || mode == "" {
 		return execContainmentOff
@@ -130,13 +130,13 @@ const (
 // batchToolWithheld reports whether the operator withheld devcouncil_batch. A
 // registry that cannot answer, which only one built without harnessFlagDefs can
 // be, offers it: that is the behaviour of every release before the switch.
-func batchToolWithheld(reg *flags.Registry) bool {
+func batchToolWithheld(reg *flagreg.Registry) bool {
 	mode, _, err := reg.String(batchToolKey)
 	return err == nil && mode == batchToolOff
 }
 
 // harnessBool reads one of the boolean switches above; an unreadable key is off.
-func harnessBool(reg *flags.Registry, key string) bool {
+func harnessBool(reg *flagreg.Registry, key string) bool {
 	on, _, err := reg.Bool(key)
 	return err == nil && on
 }
@@ -144,7 +144,7 @@ func harnessBool(reg *flags.Registry, key string) bool {
 // serialLookupMode is the configured mode. A registry that cannot answer, which
 // only a registry built without harnessFlagDefs can be, gets the default and
 // strictest mode rather than none.
-func serialLookupMode(reg *flags.Registry) agent.SerialLookups {
+func serialLookupMode(reg *flagreg.Registry) agent.SerialLookups {
 	mode, _, err := reg.String(serialLookupsKey)
 	if err != nil {
 		return agent.SerialLookupsRefuse
@@ -210,7 +210,7 @@ func (s skillsFiltered) LoadSkills(ctx context.Context) (harness.SkillSet, error
 // spec that is unknown, unreadable or invalid is a notice and not a failure:
 // the turn runs without it, and without its roles, and says so. Nothing here
 // runs after assembly, so nothing changes the system prompt mid-turn.
-func resolveTurnInputs(ctx context.Context, reg *flags.Registry, in turnInputs, st *turnState, opts *PromptOptions) specIdentity {
+func resolveTurnInputs(ctx context.Context, reg *flagreg.Registry, in turnInputs, st *turnState, opts *PromptOptions) specIdentity {
 	provider := opts.Provider
 	budget := promptTokenBudget(reg, provider)
 
@@ -318,7 +318,7 @@ func relativeWithin(root, dir string) (string, bool) {
 
 // collidingSection names a section of the spec that shares a name with a source
 // the turn's prompt, without the spec, already registers; "" when none does.
-func collidingSection(reg *flags.Registry, opts PromptOptions, spec *harness.Spec) string {
+func collidingSection(reg *flagreg.Registry, opts PromptOptions, spec *harness.Spec) string {
 	opts.SpecSources = nil
 	taken := map[string]bool{}
 	for _, src := range promptSources(reg, opts) {
@@ -334,7 +334,7 @@ func collidingSection(reg *flags.Registry, opts PromptOptions, spec *harness.Spe
 
 // resolveSpec selects, resolves and validates the session's spec, applying its
 // roles. It returns nil with the reason when the turn should run without one.
-func resolveSpec(ctx context.Context, reg *flags.Registry, in turnInputs, st *turnState, opts PromptOptions, budget int) (*harness.Spec, []string) {
+func resolveSpec(ctx context.Context, reg *flagreg.Registry, in turnInputs, st *turnState, opts PromptOptions, budget int) (*harness.Spec, []string) {
 	name, _, err := reg.String(harnessSpecKey)
 	if err != nil {
 		return dropSpec(in, st, fmt.Sprintf("the %s setting could not be read: %v", harnessSpecKey, err))
@@ -380,7 +380,7 @@ func dropSpec(in turnInputs, st *turnState, reasons ...string) (*harness.Spec, [
 // that is conditional today (code-map guidance, documentation lookup, the skills
 // listing, the project instructions, a provider's own sections) would otherwise
 // be a name a spec could take, to be refused at assembly after it validated.
-func reservedPromptNames(reg *flags.Registry, opts PromptOptions) []string {
+func reservedPromptNames(reg *flagreg.Registry, opts PromptOptions) []string {
 	full := opts
 	full.SpecSources = nil
 	full.TaskToolsOffered, full.DynamicTools = true, true

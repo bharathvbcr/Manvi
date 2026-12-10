@@ -6,13 +6,14 @@ import (
 	"io"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // runEnv is what a command that drives a model needs and that does not depend on
@@ -38,7 +39,7 @@ type runEnv struct {
 // provider, models and tool surface every child shares. The caller adds what
 // only it knows — the system prompt a child inherits and the sink its evidence
 // is forwarded to.
-func (e runEnv) subAgentConfig(reg *flags.Registry, pipeline *tools.Registry, native *devcouncil.Registry,
+func (e runEnv) subAgentConfig(reg *flagreg.Registry, pipeline *tools.Registry, native *devcouncil.Registry,
 	meter *subAgentMeter, coreOnly bool) subAgentConfig {
 	return subAgentConfig{
 		provider:        e.provider,
@@ -67,7 +68,7 @@ func (e runEnv) subAgentConfig(reg *flags.Registry, pipeline *tools.Registry, na
 //
 // ctx bounds the provider build, which can probe a local server for its address
 // and wait on the spend ledger's lock.
-func buildRunEnv(ctx context.Context, notes io.Writer, reg *flags.Registry, pipeline *tools.Registry) (runEnv, error) {
+func buildRunEnv(ctx context.Context, notes io.Writer, reg *flagreg.Registry, pipeline *tools.Registry) (runEnv, error) {
 	providerName, _, err := reg.String(flags.LLMDefaultProvider)
 	if err != nil {
 		return runEnv{}, err

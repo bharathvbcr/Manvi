@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -204,9 +204,9 @@ func TestTheCoreProfileHasARouteOutOfEveryRefusal(t *testing.T) {
 // hard stop for the same path. An agent that trusts the cheaper call is told
 // the work is impossible when it is not.
 func TestPolicyCheckAnswersWhatTheWriteWouldAnswer(t *testing.T) {
-	for _, posture := range []string{flags.PostureDev, flags.PostureStrict, flags.PostureYolo} {
+	for _, posture := range []string{dcflags.PostureDev, dcflags.PostureStrict, dcflags.PostureYolo} {
 		t.Run(posture, func(t *testing.T) {
-			f := newFixtureWith(t, map[string]string{flags.HarnessPosture: posture})
+			f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: posture})
 
 			// A preview that answers "no" is still an answer, so the two are
 			// compared on their verdict rather than on IsError: what the

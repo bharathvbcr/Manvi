@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -132,14 +132,14 @@ func TestFollowingCommandRecoveryDoesNotForgeAGrantForAnotherRule(t *testing.T) 
 // permits these grants was unreachable, so turning it on changed nothing.
 func TestAgentCommandGrantFlagIsLive(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureStrict,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureStrict,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	checkout(t, f)
 
 	blocked := blockCommand(t, f, seedGrep)
 	if blocked["agent_grantable"] != true {
-		t.Fatalf("agent_grantable = %v with %s=true", blocked["agent_grantable"], flags.GrantsAgentCommands)
+		t.Fatalf("agent_grantable = %v with %s=true", blocked["agent_grantable"], dcflags.GrantsAgentCommands)
 	}
 	tool, _ := blocked["suggested_tool"].(string)
 	if tool != "devcouncil_request_override" {
@@ -246,8 +246,8 @@ func TestEverySuggestedOverrideIsActionable(t *testing.T) {
 	for _, allowCommands := range []string{"false", "true"} {
 		t.Run("allow_commands="+allowCommands, func(t *testing.T) {
 			f := newFixtureWith(t, map[string]string{
-				flags.HarnessPosture:      flags.PostureStrict,
-				flags.GrantsAgentCommands: allowCommands,
+				dcflags.HarnessPosture:      dcflags.PostureStrict,
+				dcflags.GrantsAgentCommands: allowCommands,
 			})
 			checkout(t, f)
 

@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -219,7 +220,7 @@ func (r *Registry) askQuestion(ctx context.Context, call tools.Call) tools.Resul
 
 	note := pairedWhy
 	if r.postureIsYolo() {
-		note += "; posture is " + flags.PostureYolo + ", which runs unattended by design"
+		note += "; posture is " + dcflags.PostureYolo + ", which runs unattended by design"
 	}
 
 	return ok(map[string]any{
@@ -251,8 +252,8 @@ func (r *Registry) postureIsYolo() bool {
 	if r.deps.Gate == nil || r.deps.Gate.Flags == nil {
 		return false
 	}
-	p, _, err := r.deps.Gate.Flags.String(flags.HarnessPosture)
-	return err == nil && p == flags.PostureYolo
+	p, _, err := r.deps.Gate.Flags.String(dcflags.HarnessPosture)
+	return err == nil && p == dcflags.PostureYolo
 }
 
 // validateAnswers checks that what came back is an answer to what was asked,

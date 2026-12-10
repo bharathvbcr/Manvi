@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/fetch"
 )
 
@@ -49,7 +49,7 @@ func TestMCPListToolsIsGatedBeforeItStartsAServer(t *testing.T) {
 
 // And a permitted listing still runs, with the decision on the result.
 func TestAPermittedMCPListToolsStillRunsAndCarriesItsQualification(t *testing.T) {
-	f := newFixtureFull(t, map[string]string{flags.HarnessPosture: flags.PostureYolo}, &recordingRunner{})
+	f := newFixtureFull(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo}, &recordingRunner{})
 	marker := wireMCPStub(t, f)
 
 	res := f.call("mcp_list_tools", map[string]any{"server_name": "demo"})

@@ -6,9 +6,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // The verification command is the one string in this harness that is taken from
@@ -29,7 +30,7 @@ import (
 // settings catalogue would be the vulnerability, so its absence is asserted
 // directly rather than left to a convention nobody re-reads.
 func TestVerifyCommandIsNotASetting(t *testing.T) {
-	reg := flags.New()
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := flags.DefineHarnessFlags(reg); err != nil {
 		t.Fatal(err)
 	}

@@ -9,7 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -506,7 +506,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			add(title.Truncate(body))
 		}
 
-		if effect := flags.DescribePosture(ev.Posture); effect.Relaxed {
+		if effect := dcflags.DescribePosture(ev.Posture); effect.Relaxed {
 			// Restated every session rather than once. The posture changes what
 			// a clean run means, and an operator who has not seen it will read
 			// a green result as an enforced one.
@@ -801,7 +801,7 @@ func qualList(label string, items []string, th Theme, body int, s render.Style) 
 }
 
 // postureKey is the prefix a weakened entry for the posture flag carries.
-var postureKey = flags.HarnessPosture + "="
+var postureKey = dcflags.HarnessPosture + "="
 
 // beyondPosture drops the weakened entry for the posture in force when that
 // posture is relaxed, because then whatever draws the posture has already said
@@ -809,7 +809,7 @@ var postureKey = flags.HarnessPosture + "="
 // posture is a record that a turn ran under that one — yolo before the
 // operator moved to dev, or dev before strict — and nothing else says so.
 func beyondPosture(posture string, weak []string) []string {
-	if !flags.DescribePosture(posture).Relaxed {
+	if !dcflags.DescribePosture(posture).Relaxed {
 		return weak
 	}
 	current := postureKey + posture

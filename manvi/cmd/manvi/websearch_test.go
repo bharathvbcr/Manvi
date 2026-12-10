@@ -5,15 +5,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/flagreg"
 )
 
 func searchAdapterFor(t *testing.T, cfg map[string]string) (*anthropic.Adapter, error) {
 	t.Helper()
-	reg := flags.New()
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := reg.Define(harnessFlagDefs()...); err != nil {
 		t.Fatal(err)
 	}

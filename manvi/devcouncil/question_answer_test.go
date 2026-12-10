@@ -7,7 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -171,7 +172,7 @@ func TestAnAskerErrorIsAnErrorNotAnAutoResolve(t *testing.T) {
 func TestPairQuestionsDisabledDoesNotPutQuestionsToAHuman(t *testing.T) {
 	asker := &testQuestionAsker{}
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:       flags.PostureStrict,
+		dcflags.HarnessPosture:     dcflags.PostureStrict,
 		flags.PairQuestionsEnabled: "false",
 	})
 	f.reg.deps.QuestionAsker = asker

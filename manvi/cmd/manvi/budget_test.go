@@ -10,11 +10,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/flagreg"
 )
 
 func TestParseUSDIsExactAndStrict(t *testing.T) {
@@ -39,7 +40,7 @@ func anthropicFixture(t *testing.T, baseURL string) {
 	t.Setenv("ANTHROPIC_BASE_URL", baseURL)
 }
 
-func registry(t *testing.T) *flags.Registry {
+func registry(t *testing.T) *flagreg.Registry {
 	t.Helper()
 	reg, err := flags.NewHarnessRegistry("")
 	if err != nil {

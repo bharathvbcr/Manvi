@@ -16,13 +16,15 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // fixture builds a real repository, a real store with a real task, and the
@@ -41,7 +43,7 @@ type fixture struct {
 // enforcing. The shipped default is dev posture, and it has its own test.
 func newFixture(t testing.TB) *fixture {
 	t.Helper()
-	return newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureStrict})
+	return newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureStrict})
 }
 
 func newFixtureWith(t testing.TB, settings map[string]string) *fixture {
@@ -54,7 +56,7 @@ func newFixtureWith(t testing.TB, settings map[string]string) *fixture {
 // that refusal has its own test.
 func newFixtureRunner(t *testing.T, runner SubAgentRunner) *fixture {
 	t.Helper()
-	return newFixtureFull(t, map[string]string{flags.HarnessPosture: flags.PostureStrict}, runner)
+	return newFixtureFull(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureStrict}, runner)
 }
 
 func newFixtureFull(t testing.TB, settings map[string]string, runner SubAgentRunner) *fixture {
@@ -92,7 +94,7 @@ func newFixtureFull(t testing.TB, settings map[string]string, runner SubAgentRun
 	}
 	insertTask(t, db, "TASK-001", `[{"path":"src/calc.go","allowed_change":"modify"}]`)
 
-	regFlags := flags.New()
+	regFlags := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := flags.DefineHarnessFlags(regFlags); err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +419,7 @@ func TestUnreachableStoreNeverReportsSuccess(t *testing.T) {
 // stop on every scope disagreement — and the result must state that a rule
 // fired, so nobody reads the success as scope approval.
 func TestDevPostureLetsAnUnplannedWriteThroughAndSaysSo(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
 
 	res := f.call("devcouncil_write_file", map[string]string{
@@ -523,7 +525,7 @@ func TestTheRigorGatesActuallyRun(t *testing.T) {
 // TestAnUnreachableVerifierIsDegradedNotAPass: the failure that matters is the
 // one where the gates silently stop running.
 func TestAnUnreachableVerifierIsDegradedNotAPass(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureStrict})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureStrict})
 	f.reg.deps.VerifierBinary = filepath.Join(t.TempDir(), "no-such-verifier")
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
 	if res := f.call("devcouncil_write_file", map[string]string{
@@ -774,7 +776,7 @@ func TestListDirAndGrep(t *testing.T) {
 // The assertion is therefore about symmetry, not about either tool alone: the
 // two must agree, in both postures.
 func TestYoloDoesNotShutTheGatedWritePathWhileLeavingTheShellOpen(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 
 	write := f.call("devcouncil_write_file", map[string]string{
 		"path": "unplanned.txt", "content": "written under yolo\n",
@@ -849,7 +851,7 @@ func TestLeaselessRefusalRoutesToCheckoutNotOverride(t *testing.T) {
 // it is how two builders come to believe they own the same file. No posture,
 // including yolo, softens that.
 func TestAnExpiredLeaseStaysHardInEveryPosture(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
 
 	// Steal the lease out from under the session, which is what an expiry or a

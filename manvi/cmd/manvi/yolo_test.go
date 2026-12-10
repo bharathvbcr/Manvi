@@ -10,7 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 func TestTakeYoloStripsTheOptionFromEitherSide(t *testing.T) {
@@ -54,11 +56,11 @@ func TestYoloOptionMovesThePostureAndSaysSo(t *testing.T) {
 	if err := run(&out, &notes, []string{"--yolo", "flags"}); err != nil {
 		t.Fatal(err)
 	}
-	line := findFlagLine(t, out.String(), flags.HarnessPosture)
-	if !strings.Contains(line, flags.PostureYolo) {
+	line := findFlagLine(t, out.String(), dcflags.HarnessPosture)
+	if !strings.Contains(line, dcflags.PostureYolo) {
 		t.Fatalf("flags line = %q, want the yolo posture", line)
 	}
-	if !strings.Contains(line, string(flags.OriginOverride)) {
+	if !strings.Contains(line, string(flagreg.OriginOverride)) {
 		t.Fatalf("flags line = %q, want the origin to name the command line", line)
 	}
 	if !strings.HasPrefix(strings.TrimSpace(line), "!") {
@@ -69,7 +71,7 @@ func TestYoloOptionMovesThePostureAndSaysSo(t *testing.T) {
 	if err := run(&without, &notes, []string{"flags"}); err != nil {
 		t.Fatal(err)
 	}
-	if line := findFlagLine(t, without.String(), flags.HarnessPosture); !strings.Contains(line, flags.PostureDev) {
+	if line := findFlagLine(t, without.String(), dcflags.HarnessPosture); !strings.Contains(line, dcflags.PostureDev) {
 		t.Fatalf("flags line = %q, want the shipped dev posture without --yolo", line)
 	}
 }
@@ -93,7 +95,7 @@ func TestDoctorPrintsThePostureNotice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureYolo); err != nil {
+	if err := reg.Set(flagreg.Human, dcflags.HarnessPosture, dcflags.PostureYolo); err != nil {
 		t.Fatal(err)
 	}
 
@@ -107,7 +109,7 @@ func TestDoctorPrintsThePostureNotice(t *testing.T) {
 	if !strings.Contains(text, "posture yolo (override)") {
 		t.Fatalf("doctor output does not report the posture and its origin:\n%s", out.String())
 	}
-	if !strings.Contains(text, flags.DescribePosture(flags.PostureYolo).Notice) {
+	if !strings.Contains(text, dcflags.DescribePosture(dcflags.PostureYolo).Notice) {
 		t.Fatalf("doctor output does not carry the yolo notice:\n%s", out.String())
 	}
 	if !strings.Contains(text, "WEAKENED") {
@@ -120,7 +122,7 @@ func TestDoctorPrintsThePostureNotice(t *testing.T) {
 	// And the hard rules are reported resolved, not raw: the flag still says
 	// true, so a doctor reading the flag would print "on" for rules that are
 	// not running.
-	if !strings.Contains(text, "hard rules off ("+flags.HarnessPosture+"="+flags.PostureYolo) {
+	if !strings.Contains(text, "hard rules off ("+dcflags.HarnessPosture+"="+dcflags.PostureYolo) {
 		t.Fatalf("doctor output does not report the hard rules off, or does not name the posture:\n%s", out.String())
 	}
 	if !strings.Contains(text, "not enforced") {
@@ -132,7 +134,7 @@ func TestWrapNoticeKeepsWholeWordsAndDropsEmpty(t *testing.T) {
 	if got := wrapNotice("", 20); len(got) != 0 {
 		t.Fatalf("wrapNotice(\"\") = %q, want no lines", got)
 	}
-	lines := wrapNotice(flags.DescribePosture(flags.PostureYolo).Notice, 40)
+	lines := wrapNotice(dcflags.DescribePosture(dcflags.PostureYolo).Notice, 40)
 	if len(lines) < 2 {
 		t.Fatalf("lines = %q, want the notice wrapped", lines)
 	}
@@ -141,7 +143,7 @@ func TestWrapNoticeKeepsWholeWordsAndDropsEmpty(t *testing.T) {
 			t.Fatalf("line %q exceeds the width", l)
 		}
 	}
-	if strings.Join(lines, " ") != flags.DescribePosture(flags.PostureYolo).Notice {
+	if strings.Join(lines, " ") != dcflags.DescribePosture(dcflags.PostureYolo).Notice {
 		t.Fatalf("wrapping changed the text: %q", strings.Join(lines, " "))
 	}
 }

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
@@ -397,7 +397,7 @@ func (r *Renderer) Emit(e Event) {
 		r.endStream()
 		r.write("%s%s manvi%s  posture %s%s%s  model %s\n",
 			p.Bold, p.Cyan, p.Reset, p.Bold, r.safe(e.Posture), p.Reset, r.safe(e.Model))
-		if effect := flags.DescribePosture(e.Posture); effect.Relaxed {
+		if effect := dcflags.DescribePosture(e.Posture); effect.Relaxed {
 			// Stated every session, not once. The posture changes what a clean
 			// run means, and an operator who does not see it will read a green
 			// result as an enforced one.

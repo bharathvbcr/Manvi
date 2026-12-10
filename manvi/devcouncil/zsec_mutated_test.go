@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -82,7 +82,7 @@ func TestWriteCarryingAPolicyRuleStillCountsAsMutation(t *testing.T) {
 		path     string
 	}{
 		{"leased protected file, default enforce", map[string]string{}, true, "package.json"},
-		{"yolo, no task", map[string]string{flags.HarnessPosture: flags.PostureYolo}, false, "a.go"},
+		{"yolo, no task", map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo}, false, "a.go"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

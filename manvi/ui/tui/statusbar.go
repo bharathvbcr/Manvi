@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -50,7 +50,7 @@ type Status struct {
 // invent an explanation for a warning it is showing.
 func (s Status) StrictSummary() (bool, string) {
 	var reasons []string
-	if effect := flags.DescribePosture(s.Posture); effect.Relaxed {
+	if effect := dcflags.DescribePosture(s.Posture); effect.Relaxed {
 		reasons = append(reasons, effect.Short)
 	}
 	// The posture's own entry is not counted a second time while the posture
@@ -133,9 +133,9 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 	switch {
 	case st.Posture == "":
 		postureStyle = render.Style{Fg: th.FgSubtle, Bg: bg}
-	case st.Posture == flags.PostureYolo:
+	case st.Posture == dcflags.PostureYolo:
 		postureStyle = render.Style{Fg: th.Danger, Bg: bg, Attrs: render.Bold}
-	case flags.DescribePosture(st.Posture).Relaxed:
+	case dcflags.DescribePosture(st.Posture).Relaxed:
 		postureStyle = strong
 	}
 	put(0, false, render.Styled(orDash(st.Posture), postureStyle))

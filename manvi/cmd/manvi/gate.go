@@ -11,12 +11,12 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // --- check / allow ---
@@ -29,7 +29,7 @@ import (
 // neighbour rule differently by construction, and `manvi check PATH` was built
 // here while the write it was predicting was judged there — a prediction from a
 // gate that is not the one deciding is not a prediction.
-func buildGate(reg *flags.Registry) (*gate.Gate, *repomap.Map, error) {
+func buildGate(reg *flagreg.Registry) (*gate.Gate, *repomap.Map, error) {
 	root := projectRoot()
 	// One repo-navigation service, three consumers: the gate's neighbour rule,
 	// the navigation tools, and graph_context's report of a file's
@@ -253,7 +253,7 @@ func shellQuote(s string) string {
 // which is the honest default: an unplanned write is exactly what the gate is
 // there to catch.
 // withGate builds the CLI's gate and hands it to a command that needs one.
-func withGate(out io.Writer, reg *flags.Registry, args []string,
+func withGate(out io.Writer, reg *flagreg.Registry, args []string,
 	fn func(io.Writer, *gate.Gate, []string) error) error {
 	g, _, err := buildGate(reg)
 	if err != nil {

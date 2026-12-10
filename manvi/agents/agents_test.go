@@ -9,7 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // recorder is a releaser that records what it was asked to give back, and can
@@ -338,7 +339,7 @@ func TestResolveBoundsIsTheOneReaderOfTheDelegationLimits(t *testing.T) {
 			got, flags.DefaultAgentsMaxSpawnDepth, flags.DefaultAgentsMaxFanout)
 	}
 
-	reg := flags.New()
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := flags.DefineHarnessFlags(reg); err != nil {
 		t.Fatal(err)
 	}

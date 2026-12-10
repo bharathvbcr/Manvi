@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -86,8 +86,8 @@ func TestAGrantThatReportsSuccessChangesTheOutcome(t *testing.T) {
 		for _, sub := range subjects {
 			t.Run(fmt.Sprintf("allow_commands=%s/%s", allowCommands, sub.name), func(t *testing.T) {
 				f := newFixtureWith(t, map[string]string{
-					flags.HarnessPosture:      flags.PostureStrict,
-					flags.GrantsAgentCommands: allowCommands,
+					dcflags.HarnessPosture:      dcflags.PostureStrict,
+					dcflags.GrantsAgentCommands: allowCommands,
 				})
 				checkout(t, f)
 
@@ -161,8 +161,8 @@ func probeSubject(t *testing.T, f *fixture, command, path string) map[string]any
 // other calls are reading the same policy.
 func TestConcurrentOverrideRequestsStayConsistent(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureStrict,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureStrict,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	checkout(t, f)
 

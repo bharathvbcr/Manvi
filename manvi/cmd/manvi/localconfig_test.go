@@ -6,8 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // newTestRegistry builds a harness registry at its shipped defaults.
@@ -16,14 +17,14 @@ import (
 // anywhere, which left every test in this package failing to compile — and a
 // package that does not build reports as a test failure rather than as the
 // missing helper it is.
-func newTestRegistry(t *testing.T) *flags.Registry {
+func newTestRegistry(t *testing.T) *flagreg.Registry {
 	t.Helper()
 	return registryWith(t, nil)
 }
 
-func registryWith(t *testing.T, settings map[string]string) *flags.Registry {
+func registryWith(t *testing.T, settings map[string]string) *flagreg.Registry {
 	t.Helper()
-	reg := flags.New()
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := flags.DefineHarnessFlags(reg); err != nil {
 		t.Fatal(err)
 	}

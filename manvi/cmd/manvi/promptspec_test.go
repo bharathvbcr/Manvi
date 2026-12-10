@@ -11,20 +11,21 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // specRegistry is a harness registry with the spec selector defined, as
 // newRegistry defines it, and the given settings loaded.
-func specRegistry(t *testing.T, settings map[string]string) *flags.Registry {
+func specRegistry(t *testing.T, settings map[string]string) *flagreg.Registry {
 	t.Helper()
 	return registryWith(t, settings)
 }
@@ -53,7 +54,7 @@ func inputsFor(files repoFiles, roles *agents.Registry, skills skillLoader) turn
 	return turnInputs{skills: skills, repoRead: files.read, roles: roles, pipeline: nil}
 }
 
-func assembleTurn(t *testing.T, reg *flags.Registry, provider string, in turnInputs, st *turnState) (string, prompt.Report, []string, specIdentity) {
+func assembleTurn(t *testing.T, reg *flagreg.Registry, provider string, in turnInputs, st *turnState) (string, prompt.Report, []string, specIdentity) {
 	t.Helper()
 	opts := PromptOptions{Provider: provider, TaskToolsOffered: true}
 	id := resolveTurnInputs(context.Background(), reg, in, st, &opts)
@@ -63,10 +64,10 @@ func assembleTurn(t *testing.T, reg *flags.Registry, provider string, in turnInp
 
 func TestHarnessSpecIsAnOperatorScopeSetting(t *testing.T) {
 	reg := specRegistry(t, nil)
-	if err := reg.Set(flags.Agent, harnessSpecKey, "x"); err == nil {
+	if err := reg.Set(flagreg.Agent, harnessSpecKey, "x"); err == nil {
 		t.Fatal("an agent set the spec selector")
 	}
-	if err := reg.Set(flags.Human, harnessSpecKey, "x"); err != nil {
+	if err := reg.Set(flagreg.Human, harnessSpecKey, "x"); err != nil {
 		t.Fatal(err)
 	}
 

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/flagreg"
 
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/internal/rootedpath"
@@ -279,7 +279,7 @@ func newArtifactStore() (*artifacts.Store, error) {
 
 // configPath is the committable settings file, inside the state directory.
 func configPath() string {
-	return filepath.Join(stateDir(), flags.DefaultConfigFile)
+	return filepath.Join(stateDir(), flagreg.DefaultConfigFile)
 }
 
 // storeDBPath is the lease and task store database.

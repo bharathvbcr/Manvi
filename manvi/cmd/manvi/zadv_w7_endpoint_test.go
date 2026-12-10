@@ -10,7 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // Adversarial tests for the repository refusal of endpoint and provider keys.
@@ -37,7 +38,7 @@ func zadvAssertInert(t *testing.T, content string) {
 		if lerr != nil {
 			t.Fatalf("lookup %s: %v", key, lerr)
 		}
-		if origin != flags.OriginDefault {
+		if origin != flagreg.OriginDefault {
 			t.Errorf("%s resolved to %q from %s although the repository file set it:\n%s", key, got, origin, content)
 		}
 	}
@@ -288,7 +289,7 @@ func TestZAdvRepositoryConfigSwapBetweenReads(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if got, origin, _ := reg.String(flags.LLMXAIBaseURL); origin != flags.OriginDefault {
+		if got, origin, _ := reg.String(flags.LLMXAIBaseURL); origin != flagreg.OriginDefault {
 			t.Fatalf("after %d attempts the registry took %q from %s", n, got, origin)
 		}
 	}

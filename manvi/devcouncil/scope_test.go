@@ -10,12 +10,14 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // secondSession builds a fresh tool surface over the same repository and the
@@ -28,11 +30,11 @@ func (f *fixture) secondSession(t *testing.T) *fixture {
 	t.Helper()
 	client := storeguard.NewClient(t, testsupport.DCStore(t), f.db)
 
-	regFlags := flags.New()
+	regFlags := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := flags.DefineHarnessFlags(regFlags); err != nil {
 		t.Fatal(err)
 	}
-	if err := regFlags.LoadConfig(map[string]string{flags.HarnessPosture: flags.PostureStrict}); err != nil {
+	if err := regFlags.LoadConfig(map[string]string{dcflags.HarnessPosture: dcflags.PostureStrict}); err != nil {
 		t.Fatal(err)
 	}
 	g, err := gate.New(regFlags, f.root, nil)

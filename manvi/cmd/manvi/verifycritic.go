@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // criticBuildTimeout bounds resolving the provider and model for the critic.
@@ -55,7 +55,7 @@ type serveCritic struct {
 // binary cannot run must not stop it starting: it degrades the one op that
 // needs the critic instead. The runtime is built on the first verification,
 // where buildRunEnv refuses the profile with the error `manvi run` gives.
-func newServeCritic(reg *flags.Registry) *serveCritic {
+func newServeCritic(reg *flagreg.Registry) *serveCritic {
 	return &serveCritic{build: func(ctx context.Context) (*criticRuntime, error) { return buildCriticRuntime(ctx, reg) }}
 }
 
@@ -125,7 +125,7 @@ func (c *serveCritic) Judge(ctx context.Context, worktree, prompt string, criter
 // critic runs on, using the same resolution `manvi run` uses. The base surface
 // is the parent the per-worktree one is built from; see serveCritic for exactly
 // what each Judge rebuilds for its worktree and what stays shared with it.
-func buildCriticRuntime(ctx context.Context, reg *flags.Registry) (*criticRuntime, error) {
+func buildCriticRuntime(ctx context.Context, reg *flagreg.Registry) (*criticRuntime, error) {
 	ctx, cancel := context.WithTimeout(ctx, criticBuildTimeout)
 	defer cancel()
 	def, ok := agents.NewRegistry().Get(criticRoleName)

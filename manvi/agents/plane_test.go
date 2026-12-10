@@ -4,13 +4,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // registryWith builds a flag registry carrying the given settings.
-func registryWith(t *testing.T, values map[string]string) *flags.Registry {
+func registryWith(t *testing.T, values map[string]string) *flagreg.Registry {
 	t.Helper()
-	reg := flags.New()
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := flags.DefineHarnessFlags(reg); err != nil {
 		t.Fatal(err)
 	}

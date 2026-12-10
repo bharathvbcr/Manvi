@@ -9,14 +9,15 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 func TestSplitArgsCarriesQuotedValues(t *testing.T) {
@@ -130,7 +131,7 @@ func TestEffortReachesTheSessionOnlyWhenTheModelAcceptsIt(t *testing.T) {
 				t.Fatalf("registry: %v", err)
 			}
 			if c.effort != "" {
-				if err := reg.Set(flags.Human, flags.LLMEffort, c.effort); err != nil {
+				if err := reg.Set(flagreg.Human, flags.LLMEffort, c.effort); err != nil {
 					t.Fatalf("set effort: %v", err)
 				}
 			}
@@ -411,7 +412,7 @@ func TestMaxStepsMalformedValuesAreRefusedAtBootNotReinterpreted(t *testing.T) {
 	for _, raw := range []string{"12x", "1e3", "1 000", "0x10", "1_0", " 12 x", "abc", "12.5"} {
 		t.Run(raw, func(t *testing.T) {
 			t.Setenv(flags.EnvKey(flags.MaxSteps), raw)
-			reg := flags.New()
+			reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 			if err := flags.DefineHarnessFlags(reg); err != nil {
 				t.Fatal(err)
 			}
@@ -445,7 +446,7 @@ func TestMaxStepsHonoursAWellFormedValue(t *testing.T) {
 // came from.
 func TestMaxStepsIsReadableFromEveryLayer(t *testing.T) {
 	t.Setenv(flags.EnvKey(flags.MaxSteps), "321")
-	reg := flags.New()
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := flags.DefineHarnessFlags(reg); err != nil {
 		t.Fatal(err)
 	}
@@ -462,9 +463,9 @@ func TestMaxStepsIsReadableFromEveryLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Origin != flags.OriginEnv {
+	if v.Origin != flagreg.OriginEnv {
 		t.Fatalf("origin = %q, want %q — the whole point is that this is now answerable",
-			v.Origin, flags.OriginEnv)
+			v.Origin, flagreg.OriginEnv)
 	}
 }
 

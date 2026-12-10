@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -205,8 +205,8 @@ func grantCommand(t *testing.T, f *fixture, target string) {
 // the new HEAD.
 func TestGitStageAndCommitLifecycle(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureStrict,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureStrict,
+		dcflags.GrantsAgentCommands: "true",
 	})
 
 	stageLine := renderCommandLine([]string{"git", "add", "--", "seed.txt"})
@@ -261,9 +261,9 @@ func TestGitStageAndCommitLifecycle(t *testing.T) {
 // under yolo, because a demoted soft denial is a decision about scope while
 // this is a statement about what belongs in history at all.
 func TestGitStageRejectsSecretPathsUnderEveryPosture(t *testing.T) {
-	for _, posture := range []string{flags.PostureDev, flags.PostureStrict, flags.PostureYolo} {
+	for _, posture := range []string{dcflags.PostureDev, dcflags.PostureStrict, dcflags.PostureYolo} {
 		t.Run(posture, func(t *testing.T) {
-			f := newFixtureWith(t, map[string]string{flags.HarnessPosture: posture})
+			f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: posture})
 			write(t, f.root, ".env.local", "TOKEN=secret\n")
 
 			// Even a valid lease does not authorise this.
@@ -289,8 +289,8 @@ func TestGitStageRejectsSecretPathsUnderEveryPosture(t *testing.T) {
 // commit re-checks the staged set from the index itself.
 func TestGitCommitRefusesSecretAlreadyStaged(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureYolo,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureYolo,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	write(t, f.root, "id_rsa", "private key material\n")
 	run(t, f.root, "add", "id_rsa")
@@ -324,8 +324,8 @@ func headCount(t *testing.T, root string) int {
 // error carrying git's own output, not as a policy refusal.
 func TestGitCommitFailsLoudlyWhenNothingStaged(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureStrict,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureStrict,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	checkout(t, f)
 	grantCommand(t, f, renderCommandLine([]string{"git", "commit", "-m", "nothing"}))
@@ -533,8 +533,8 @@ func TestGitCommitRunsNoRepositoryHook(t *testing.T) {
 	} {
 		t.Run(h.name, func(t *testing.T) {
 			f := newFixtureWith(t, map[string]string{
-				flags.HarnessPosture:      flags.PostureYolo,
-				flags.GrantsAgentCommands: "true",
+				dcflags.HarnessPosture:      dcflags.PostureYolo,
+				dcflags.GrantsAgentCommands: "true",
 			})
 			dir := filepath.Join(f.root, ".git", "hooks")
 			if h.dir != "" {
@@ -589,8 +589,8 @@ func firstJSON(text string, into any) error {
 // to return to, an empty checked tree and nothing for diff-tree to list.
 func TestGitCommitAllowEmptyInAnUnbornRepository(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureYolo,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureYolo,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	if err := os.RemoveAll(filepath.Join(f.root, ".git")); err != nil {
 		t.Fatal(err)
@@ -621,8 +621,8 @@ func TestGitCommitAllowEmptyInAnUnbornRepository(t *testing.T) {
 // files and not the pre-check list.
 func TestGitCommitReportsWhatLanded(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureYolo,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureYolo,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	if err := os.RemoveAll(filepath.Join(f.root, ".git")); err != nil {
 		t.Fatal(err)
@@ -679,7 +679,7 @@ func TestGitShowSeparatesNotACommitFromAnUnreadableStore(t *testing.T) {
 // back. It is not this call's commit and its tree is not the checked one, and
 // undoing it would drop the other process's work with ours. Nothing moves.
 func TestConfirmLandedLeavesAForeignCommitAlone(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 	ctx := context.Background()
 	prev := gitHead(t, f.root)
 
@@ -714,7 +714,7 @@ func TestConfirmLandedLeavesAForeignCommitAlone(t *testing.T) {
 // taken back, to the parent or, for a root commit, to no commit, and the caller
 // gets an error, not a degraded pass.
 func TestUndoLandedCommitRestoresTheBranch(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 	ctx := context.Background()
 	before := gitHead(t, f.root)
 	checked := gitIn(t, f.root, "rev-parse", "HEAD^{tree}")
@@ -787,8 +787,8 @@ func TestGitStagePathsAreLiteral(t *testing.T) {
 		t.Skip("the fixture file is named we*rd.txt, and a * is not a legal file name character on Windows")
 	}
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureYolo,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureYolo,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	write(t, f.root, ".env", "TOKEN=hunter2\n")
 	write(t, f.root, "app/.env", "TOKEN=nested\n")

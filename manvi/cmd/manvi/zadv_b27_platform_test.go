@@ -6,7 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // Adversarial tests for b27-platform (41e38d29): what
@@ -48,7 +49,7 @@ func TestAdvB27TheGuardsRegistryReadsNeitherTheEnvironmentNorAnyFile(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v.Origin != flags.OriginDefault {
+		if v.Origin != flagreg.OriginDefault {
 			t.Fatalf("%s resolved from %v (%q) in the guard's registry; the guard would be exercising a real override", key, v.Origin, v.Raw)
 		}
 	}
@@ -109,7 +110,7 @@ func TestAdvB27ProductionRegistryHonoursAUserConfigFileAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Raw != "local" || v.Origin != flags.OriginConfig {
+	if v.Raw != "local" || v.Origin != flagreg.OriginConfig {
 		t.Fatalf("provider = %q from %v, want local from the config file", v.Raw, v.Origin)
 	}
 	want, _, err := reg.Int(flags.LLMLocalMaxOutputTokens)
@@ -139,7 +140,7 @@ func TestAdvB27ProductionRegistryHonoursACapInTheRepositoryConfig(t *testing.T) 
 	if err != nil {
 		t.Fatalf("newRegistry: %v", err)
 	}
-	if v, _ := reg.Lookup(flags.LLMLocalMaxOutputTokens); v.Origin != flags.OriginConfig || v.Raw != "1234" {
+	if v, _ := reg.Lookup(flags.LLMLocalMaxOutputTokens); v.Origin != flagreg.OriginConfig || v.Raw != "1234" {
 		t.Fatalf("cap = %q from %v, want 1234 from the config layer", v.Raw, v.Origin)
 	}
 	if got := tuiMaxTokens(reg); got != 1234 {
@@ -160,7 +161,7 @@ func TestAdvB27ProductionRegistryHonoursTheEnvironmentAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newRegistry: %v", err)
 	}
-	if v, _ := reg.Lookup(flags.LLMDefaultProvider); v.Origin != flags.OriginEnv {
+	if v, _ := reg.Lookup(flags.LLMDefaultProvider); v.Origin != flagreg.OriginEnv {
 		t.Fatalf("provider origin = %v, want env", v.Origin)
 	}
 	if got := tuiMaxTokens(reg); got != 1234 {
@@ -187,7 +188,7 @@ func TestAdvB27AConfigJSONHoldingYAMLParsesWhenItIsTheUserConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newRegistry: %v", err)
 	}
-	if v, _ := reg.Lookup(flags.LLMDefaultProvider); v.Raw != "local" || v.Origin != flags.OriginConfig {
+	if v, _ := reg.Lookup(flags.LLMDefaultProvider); v.Raw != "local" || v.Origin != flagreg.OriginConfig {
 		t.Fatalf("provider = %q from %v, want local from config", v.Raw, v.Origin)
 	}
 }

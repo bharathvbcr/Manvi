@@ -6,9 +6,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // OverlayKind is which floating surface is open.
@@ -776,7 +777,7 @@ const (
 // its row says it could not be read.
 func settingChanged(s SettingSpec, postureMoved bool) bool {
 	switch {
-	case s.Origin == string(flags.OriginDefault), s.Origin == settingOriginError:
+	case s.Origin == string(flagreg.OriginDefault), s.Origin == settingOriginError:
 		return false
 	case strings.HasPrefix(s.Origin, postureKey):
 		return postureMoved
@@ -794,7 +795,7 @@ const settingOriginError = "error"
 // an operator can check.
 func postureChanged(specs []SettingSpec) bool {
 	for _, s := range specs {
-		if s.Key == flags.HarnessPosture {
+		if s.Key == dcflags.HarnessPosture {
 			return settingChanged(s, true)
 		}
 	}
@@ -875,7 +876,7 @@ func settingItem(s SettingSpec, valueW int, changed bool) Item {
 		now = ui.OneLine(s.Value)
 	case changed:
 		now += ", changed from default by " + s.Origin
-	case s.Origin == string(flags.OriginDefault):
+	case s.Origin == string(flagreg.OriginDefault):
 		now += " (default)"
 	default:
 		// Derived from a posture nobody moved: the default, and which

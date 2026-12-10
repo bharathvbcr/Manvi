@@ -16,11 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/flagreg"
 )
 
 func TestServeRejectsAmbiguousWorkbenchDatabaseFlagsBeforeStarting(t *testing.T) {
@@ -62,7 +63,7 @@ func TestWorkbenchConfigurationUsesExplicitSelectionWithoutDiscovery(t *testing.
 // the provider on anthropic and the operator's tier settings as given. The user
 // config is pointed at a file that does not exist, so what the test reads is
 // what it set and not what the machine running it has configured.
-func serveTierRegistry(t *testing.T, tiers map[string]string) *flags.Registry {
+func serveTierRegistry(t *testing.T, tiers map[string]string) *flagreg.Registry {
 	t.Helper()
 	t.Setenv(envUserConfig, filepath.Join(t.TempDir(), "absent.yaml"))
 	t.Setenv("MANVI_MODEL", "")

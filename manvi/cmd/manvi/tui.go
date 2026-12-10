@@ -16,22 +16,24 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/term"
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // runTUI starts the full-screen face.
-func runTUI(reg *flags.Registry, args []string) error {
+func runTUI(reg *flagreg.Registry, args []string) error {
 	host := &harnessHost{
 		reg:          reg,
 		sessions:     map[string]*tuiSession{},
@@ -319,7 +321,7 @@ func (s *tuiSession) detach() {
 }
 
 type harnessHost struct {
-	reg    *flags.Registry
+	reg    *flagreg.Registry
 	runner *tui.Runner
 
 	// busyTurns is injected in tests. tui.New refuses to build a runner
@@ -329,7 +331,7 @@ type harnessHost struct {
 	busyTurns func(exclude string) []string
 	// rebuildRegistry is injected in tests; nil builds the registry from the
 	// configuration as a new process would.
-	rebuildRegistry func() (*flags.Registry, error)
+	rebuildRegistry func() (*flagreg.Registry, error)
 	// sinks is injected in tests, for the same reason: without a runner every
 	// event a command or a turn reports goes nowhere, so what the transcript
 	// would have said could not be asserted at all. Nil means ask the runner.
@@ -426,7 +428,7 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 // the gate its tool surface writes through, not a second one built beside it.
 // Two gates are two ledgers and two navigation indexes, and nothing in the
 // running system ever prints which of them answered.
-func newSessionState(reg *flags.Registry, id, storeID string, approver ui.Approver) (*tuiSession, error) {
+func newSessionState(reg *flagreg.Registry, id, storeID string, approver ui.Approver) (*tuiSession, error) {
 	// The session's own approval seam is attached to its tools, so a blocked
 	// write escalates to this session's card rather than to whichever one
 	// happens to be on screen. The surface is the agent's: it carries the
@@ -519,7 +521,7 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	h.mu.Unlock()
 	h.announceOnce.Do(func() { h.firstSession <- s.id })
 
-	posture, _, _ := h.reg.String(flags.HarnessPosture)
+	posture, _, _ := h.reg.String(dcflags.HarnessPosture)
 	provider, _, _ := h.reg.String(flags.LLMDefaultProvider)
 	model, unresolved := h.describeModel(provider)
 	// Weakened settings ride on the session's opening event rather than a
@@ -874,7 +876,7 @@ func (h *harnessHost) useCommand(sessionID string, out *bytes.Buffer, fields []s
 	}
 	rebuild := h.rebuildRegistry
 	if rebuild == nil {
-		rebuild = func() (*flags.Registry, error) { return newRegistry(configPath()) }
+		rebuild = func() (*flagreg.Registry, error) { return newRegistry(configPath()) }
 	}
 	written, err := applyUse(out, h.reg, fields, rebuild)
 	if errors.Is(err, errSavedButUnloadable) {
@@ -894,7 +896,7 @@ func (h *harnessHost) useCommand(sessionID string, out *bytes.Buffer, fields []s
 		if err != nil {
 			return "", fmt.Errorf("saved, but this face did not switch: it could not read %s: %w", p.key, err)
 		}
-		if current.Origin == flags.OriginEnv {
+		if current.Origin == flagreg.OriginEnv {
 			// A human-authority Set outranks the environment, which no other
 			// process lets the saved choice do. Applying it here would make the
 			// face run on something every new manvi will not.
@@ -902,14 +904,14 @@ func (h *harnessHost) useCommand(sessionID string, out *bytes.Buffer, fields []s
 				flags.EnvKey(p.key), current.Raw, p.key, p.value)
 			continue
 		}
-		if d, ok := h.reg.Def(p.key); !ok || (d.Mutable != flags.HumanOnly && d.Mutable != flags.AgentSettable) {
+		if d, ok := h.reg.Def(p.key); !ok || (d.Mutable != flagreg.HumanOnly && d.Mutable != flagreg.AgentSettable) {
 			return "", fmt.Errorf("saved, but this face did not switch: %s is read once when manvi starts, so the saved choice takes effect in the next manvi", p.key)
 		}
 		adopt = append(adopt, p)
 	}
 	moved := false
 	for _, p := range adopt {
-		if err := h.reg.Set(flags.Human, p.key, p.value); err != nil {
+		if err := h.reg.Set(flagreg.Human, p.key, p.value); err != nil {
 			return h.reloadedKey(moved), fmt.Errorf("saved, but this face could not adopt %s: %w", p.key, err)
 		}
 		moved = true
@@ -1061,7 +1063,7 @@ func (h *harnessHost) applyFlagChange(key string) {
 // as KEY=VALUE (ORIGIN). The key leads so a reader of the list — the session
 // banner among them, which drops the posture's own entry while it states the
 // posture in words — can tell which setting an entry is about.
-func weakenedNames(reg *flags.Registry) []string {
+func weakenedNames(reg *flagreg.Registry) []string {
 	weak := reg.Weakened()
 	if len(weak) == 0 {
 		return nil
@@ -1081,7 +1083,7 @@ func weakenedNames(reg *flags.Registry) []string {
 // now", and the weakened list accumulates, so a session that ran a turn under a
 // relaxed setting goes on saying so after the setting is put back.
 func (h *harnessHost) settingsNotice(key string, plan reloadPlan) ui.Event {
-	posture, _, _ := h.reg.String(flags.HarnessPosture)
+	posture, _, _ := h.reg.String(dcflags.HarnessPosture)
 	names := weakenedNames(h.reg)
 	value, _ := h.reg.Lookup(key)
 	text := fmt.Sprintf("%s is now %s", key, value.Raw)
@@ -1379,7 +1381,7 @@ func (h *harnessHost) reportTurn(sink ui.Sink, own devcouncil.SubAgentUsage, del
 // Unlike `manvi run`, which leaves the bound to the adapter, this face names
 // one. The difference predates the shared constructor and is kept as it was;
 // it is stated here so that it is a decision rather than a drift.
-func tuiMaxTokens(reg *flags.Registry) int {
+func tuiMaxTokens(reg *flagreg.Registry) int {
 	if name, _, err := reg.String(flags.LLMDefaultProvider); err == nil && name == "local" {
 		if capTokens, _, err := reg.Int(flags.LLMLocalMaxOutputTokens); err == nil && capTokens > 0 {
 			return capTokens

@@ -6,7 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -200,7 +201,7 @@ func TestAChildsOwnCheckoutIsReportedToTheFanOut(t *testing.T) {
 // reads as a control that is in force.
 func TestDelegationIsOffAtDepthZero(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:          flags.PostureStrict,
+		dcflags.HarnessPosture:        dcflags.PostureStrict,
 		flags.AgentsMaxSpawnDepth:     "0",
 		flags.SubagentsDynamicEnabled: "true",
 	})

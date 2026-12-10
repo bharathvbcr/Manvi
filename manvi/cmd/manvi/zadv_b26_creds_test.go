@@ -12,8 +12,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // Adversarial pass on b26-creds: who can make an endpoint Named, and does the
@@ -136,7 +137,7 @@ func TestAdvB26CredsRepositoryCannotNameALocalEndpoint(t *testing.T) {
 				if err != nil {
 					continue
 				}
-				if origin != flags.OriginDefault {
+				if origin != flagreg.OriginDefault {
 					t.Errorf("repository layer set %s = %q with origin %q: that endpoint is Named", key, v, origin)
 				}
 			}
@@ -187,7 +188,7 @@ func TestAdvB26CredsUserConfigThatLeadsIntoTheRepositoryIsNotOperatorScope(t *te
 			if err != nil {
 				return // refused: holds
 			}
-			if v, origin, _ := reg.String(flags.LLMLocalBaseURL); origin != flags.OriginDefault {
+			if v, origin, _ := reg.String(flags.LLMLocalBaseURL); origin != flagreg.OriginDefault {
 				t.Errorf("a user config that is the repository's own file (%s) Named %q (origin %s)", kind, v, origin)
 			}
 		})
@@ -209,7 +210,7 @@ func TestAdvB26CredsEmptyEnvBaseURLIsNotNamed(t *testing.T) {
 				t.Skipf("refused at load: %v", err)
 			}
 			base, origin, _ := reg.String(flags.LLMLocalBaseURL)
-			if origin != flags.OriginDefault && strings.TrimSpace(base) == "" {
+			if origin != flagreg.OriginDefault && strings.TrimSpace(base) == "" {
 				_, cred := resolveLocalEndpoint(context.Background(), reg, base, advB26Local(advB26SentinelResolver()), nil, "")
 				if cred != nil {
 					t.Errorf("an empty env value (origin %q) made the shipped default address Named: the credential resolver was handed through", origin)
@@ -226,7 +227,7 @@ func advB26Local(r *credentials.Resolver) func() (credentials.Secret, error) {
 // advB26DefaultPort serves the shipped default address, which names nothing,
 // and runs resolveLocalEndpoint and buildProvider against it. Skips when the
 // port is busy.
-func advB26DefaultPort(t *testing.T, status int) (rec *advB26Recorder, reg *flags.Registry) {
+func advB26DefaultPort(t *testing.T, status int) (rec *advB26Recorder, reg *flagreg.Registry) {
 	t.Helper()
 	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:8000")
 	if err != nil {

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -152,7 +152,7 @@ func TestMCPCallToolIsGatedAndRefusesWithoutApproval(t *testing.T) {
 // a gate. Under yolo the command mode is off, which demotes the soft denial —
 // and the demotion has to travel onto the result.
 func TestAPermittedMCPCallStillRunsAndCarriesItsQualification(t *testing.T) {
-	f := newFixtureFull(t, map[string]string{flags.HarnessPosture: flags.PostureYolo},
+	f := newFixtureFull(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo},
 		&recordingRunner{})
 	marker := wireMCPStub(t, f)
 

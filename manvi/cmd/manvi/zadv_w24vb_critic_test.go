@@ -11,11 +11,13 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // Adversarial tests for criterion 6 of lane w24-verdicts-b: what the serve
@@ -28,7 +30,7 @@ func zadvCritic(t *testing.T, posture string, provider llm.Provider, model strin
 	t.Helper()
 	reg := newTestRegistry(t)
 	if posture != "" {
-		if err := reg.Set(flags.Human, flags.HarnessPosture, posture); err != nil {
+		if err := reg.Set(flagreg.Human, dcflags.HarnessPosture, posture); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -121,7 +123,7 @@ func zadvTool(name string, readOnly bool, ran *atomic.Bool) tools.Tool {
 // parent registered (an MCP or plugin tool) is not carried into its surface by
 // MergeMissingFrom. Every tool it is offered is one the parent calls read-only.
 func TestZadv_w24vb_CriticSurfaceIsReadOnlyInEveryPosture(t *testing.T) {
-	for _, posture := range []string{flags.PostureDev, flags.PostureStrict, flags.PostureYolo} {
+	for _, posture := range []string{dcflags.PostureDev, dcflags.PostureStrict, dcflags.PostureYolo} {
 		t.Run(posture, func(t *testing.T) {
 			var wrote, read atomic.Bool
 			provider := &scriptProvider{calls: [][2]string{
@@ -220,7 +222,7 @@ func TestZadv_w24vb_MergedParentToolsAreNotWorktreeRootedReaders(t *testing.T) {
 // pointed at a symlink to the worktree. Yolo posture turns the containment off
 // by design and is only logged.
 func TestZadv_w24vb_CriticCannotReadOutsideItsWorktree(t *testing.T) {
-	for _, posture := range []string{flags.PostureDev, flags.PostureStrict, flags.PostureYolo} {
+	for _, posture := range []string{dcflags.PostureDev, dcflags.PostureStrict, dcflags.PostureYolo} {
 		t.Run(posture, func(t *testing.T) {
 			outside := t.TempDir()
 			secret := filepath.Join(outside, "secret.txt")
@@ -277,7 +279,7 @@ func TestZadv_w24vb_CriticCannotReadOutsideItsWorktree(t *testing.T) {
 					leaked++
 				}
 			}
-			if leaked > 0 && posture == flags.PostureYolo {
+			if leaked > 0 && posture == dcflags.PostureYolo {
 				t.Logf("yolo: %d of %d reads outside the worktree succeeded (containment is off by design in this posture)", leaked, len(provider.results))
 				return
 			}

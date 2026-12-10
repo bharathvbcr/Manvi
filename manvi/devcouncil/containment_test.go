@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
@@ -414,7 +414,7 @@ func TestExecCommandRunsContainedLive(t *testing.T) {
 	requireSeatbelt(t)
 	// Dev posture, where the command allowlist does not refuse grep: the leak
 	// the design document reproduced is only reachable there.
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	f.reg.deps.ExecContainment = ContainmentOff
 	if err := os.WriteFile(filepath.Join(f.root, "vault.txt"), []byte("T="+fakeToken+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -501,7 +501,7 @@ func TestWorkspaceContainmentFailsClosedWhenUnavailable(t *testing.T) {
 
 func TestWorkspaceContainmentRunsLive(t *testing.T) {
 	requireSeatbelt(t)
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	f.reg.deps.ExecContainment = ContainmentWorkspace
 	if err := os.WriteFile(filepath.Join(f.root, ".env"), []byte("T="+fakeToken+"\n"), 0o600); err != nil {
 		t.Fatal(err)

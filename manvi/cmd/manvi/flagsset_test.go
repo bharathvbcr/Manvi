@@ -5,7 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // runFlags drives the real command dispatch, so what these tests assert is what
@@ -26,11 +28,11 @@ func runFlags(t *testing.T, args ...string) (string, error) {
 func TestFlagsSetMovesASetting(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	out, err := runFlags(t, "flags", "set", flags.PolicyFileMode, flags.ModeAdvisory)
+	out, err := runFlags(t, "flags", "set", dcflags.PolicyFileMode, dcflags.ModeAdvisory)
 	if err != nil {
 		t.Fatalf("set: %v", err)
 	}
-	for _, want := range []string{flags.PolicyFileMode, "enforce", "advisory", "override"} {
+	for _, want := range []string{dcflags.PolicyFileMode, "enforce", "advisory", "override"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the report does not mention %q:\n%s", want, out)
 		}
@@ -43,7 +45,7 @@ func TestFlagsSetMovesASetting(t *testing.T) {
 func TestFlagsSetReportsTheDirectionOfASafetyMove(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	relaxed, err := runFlags(t, "flags", "set", flags.HarnessPosture, flags.PostureYolo)
+	relaxed, err := runFlags(t, "flags", "set", dcflags.HarnessPosture, dcflags.PostureYolo)
 	if err != nil {
 		t.Fatalf("relax: %v", err)
 	}
@@ -51,7 +53,7 @@ func TestFlagsSetReportsTheDirectionOfASafetyMove(t *testing.T) {
 		t.Errorf("relaxing a safety flag did not warn:\n%s", relaxed)
 	}
 
-	tightened, err := runFlags(t, "flags", "set", flags.HarnessPosture, flags.PostureStrict)
+	tightened, err := runFlags(t, "flags", "set", dcflags.HarnessPosture, dcflags.PostureStrict)
 	if err != nil {
 		t.Fatalf("tighten: %v", err)
 	}
@@ -74,7 +76,7 @@ func TestFlagsSetReportsTheDirectionOfASafetyMove(t *testing.T) {
 func TestFlagsSetRefusesStartupFlagsAfterBoot(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	for _, key := range []string{flags.PolicyHardRules, flags.LogModelVisibleAssert} {
+	for _, key := range []string{dcflags.PolicyHardRules, flags.LogModelVisibleAssert} {
 		out, err := runFlags(t, "flags", "set", key, "false")
 		if err == nil {
 			t.Fatalf("%s was moved after boot; output:\n%s", key, out)
@@ -95,13 +97,13 @@ func TestFlagsSetRefusesBadInput(t *testing.T) {
 		want string
 	}{
 		{"no arguments", []string{"flags", "set"}, "usage"},
-		{"key with no value", []string{"flags", "set", flags.PolicyFileMode}, "usage"},
+		{"key with no value", []string{"flags", "set", dcflags.PolicyFileMode}, "usage"},
 		{"unknown key", []string{"flags", "set", "policy.file.mod", "off"}, "unknown setting"},
-		{"illegal enum", []string{"flags", "set", flags.PolicyFileMode, "advisery"}, "expected one of"},
-		{"illegal bool", []string{"flags", "set", flags.GrantsEnabled, "yesnt"}, "bool"},
-		{"illegal duration", []string{"flags", "set", flags.GrantsAgentMaxTTL, "soon"}, "duration"},
+		{"illegal enum", []string{"flags", "set", dcflags.PolicyFileMode, "advisery"}, "expected one of"},
+		{"illegal bool", []string{"flags", "set", dcflags.GrantsEnabled, "yesnt"}, "bool"},
+		{"illegal duration", []string{"flags", "set", dcflags.GrantsAgentMaxTTL, "soon"}, "duration"},
 		{"illegal int", []string{"flags", "set", flags.MaxSteps, "many"}, "int"},
-		{"extra values", []string{"flags", "set", flags.PolicyFileMode, "off", "please"}, "exactly one value"},
+		{"extra values", []string{"flags", "set", dcflags.PolicyFileMode, "off", "please"}, "exactly one value"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -125,8 +127,8 @@ func TestFlagsSetSuggestsANeighbourWhenTheKeyIsMistyped(t *testing.T) {
 	if err == nil {
 		t.Fatal("a mistyped key was accepted")
 	}
-	if !strings.Contains(err.Error(), flags.PolicyFileMode) {
-		t.Errorf("refusal = %v, want it to suggest %s", err, flags.PolicyFileMode)
+	if !strings.Contains(err.Error(), dcflags.PolicyFileMode) {
+		t.Errorf("refusal = %v, want it to suggest %s", err, dcflags.PolicyFileMode)
 	}
 
 	out, err := runFlags(t, "flags", "--all")
@@ -134,7 +136,7 @@ func TestFlagsSetSuggestsANeighbourWhenTheKeyIsMistyped(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The refused set must not have landed anywhere.
-	if !strings.Contains(out, flags.PolicyFileMode+" ") || strings.Contains(out, "override") {
+	if !strings.Contains(out, dcflags.PolicyFileMode+" ") || strings.Contains(out, "override") {
 		t.Errorf("a refused set left state behind:\n%s", out)
 	}
 }
@@ -144,14 +146,14 @@ func TestFlagsSetSuggestsANeighbourWhenTheKeyIsMistyped(t *testing.T) {
 // operator who does not know that believes the setting is applied.
 func TestFlagsSetSaysHowToMakeItDurable(t *testing.T) {
 	t.Chdir(t.TempDir())
-	out, err := runFlags(t, "flags", "set", flags.PolicyFileMode, flags.ModeAdvisory)
+	out, err := runFlags(t, "flags", "set", dcflags.PolicyFileMode, dcflags.ModeAdvisory)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out, "as long as this process") {
 		t.Errorf("the report does not say the override is process-scoped:\n%s", out)
 	}
-	if !strings.Contains(out, flags.EnvKey(flags.PolicyFileMode)) {
+	if !strings.Contains(out, flags.EnvKey(dcflags.PolicyFileMode)) {
 		t.Errorf("the report does not name the environment variable that would be durable:\n%s", out)
 	}
 }
@@ -171,7 +173,7 @@ func TestFlagsSetReportsHowFarTheChangeReaches(t *testing.T) {
 		want  string
 	}{
 		{flags.MCPEnabled, "false", "sessions opened from now on"},
-		{flags.GrantsAgentEnabled, "false", "reloaded before the next turn"},
+		{dcflags.GrantsAgentEnabled, "false", "reloaded before the next turn"},
 		{flags.LLMDefaultProvider, "local", "reloaded before the next turn"},
 	}
 	for _, c := range cases {
@@ -197,7 +199,7 @@ func TestFlagsSetReportsHowFarTheChangeReaches(t *testing.T) {
 	// did not happen is the failure this whole classification exists to prevent.
 	t.Run("live flag claims nothing", func(t *testing.T) {
 		var out bytes.Buffer
-		if _, err := setFlag(&out, newTestRegistry(t), []string{flags.PolicyFileMode, flags.ModeAdvisory}, surfaceSession); err != nil {
+		if _, err := setFlag(&out, newTestRegistry(t), []string{dcflags.PolicyFileMode, dcflags.ModeAdvisory}, surfaceSession); err != nil {
 			t.Fatal(err)
 		}
 		if strings.Contains(out.String(), "reloaded") || strings.Contains(out.String(), "sessions opened") {
@@ -266,7 +268,7 @@ func TestReloadPlanMatchesTheFlagCatalogue(t *testing.T) {
 func TestFlagsSetIsRefusedWhileAnotherSessionIsMidTurn(t *testing.T) {
 	h := &harnessHost{reg: newTestRegistry(t), busyTurns: func(string) []string { return []string{"S2"} }}
 
-	err := h.refuseFlagMoveDuringATurn("S1", []string{"set", flags.PolicyFileMode, flags.ModeOff})
+	err := h.refuseFlagMoveDuringATurn("S1", []string{"set", dcflags.PolicyFileMode, dcflags.ModeOff})
 	if err == nil {
 		t.Fatal("a setting was moved while another session was mid-turn")
 	}
@@ -289,7 +291,7 @@ func TestFlagsSetIsRefusedWhileAnotherSessionIsMidTurn(t *testing.T) {
 	// Busy answers the caller's own exclusion, so a runner with only this
 	// session mid-turn reports nothing to this caller.
 	alone := &harnessHost{reg: newTestRegistry(t), busyTurns: func(string) []string { return nil }}
-	if err := alone.refuseFlagMoveDuringATurn("S1", []string{"set", flags.PolicyFileMode, flags.ModeOff}); err != nil {
+	if err := alone.refuseFlagMoveDuringATurn("S1", []string{"set", dcflags.PolicyFileMode, dcflags.ModeOff}); err != nil {
 		t.Errorf("a set was refused because of the command's own turn: %v", err)
 	}
 }
@@ -302,7 +304,7 @@ func TestFlagsSetIsRefusedWhileAnotherSessionIsMidTurn(t *testing.T) {
 func TestFlagsSetDistinguishesANoOpFromAMove(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	moved, err := runFlags(t, "flags", "set", flags.PolicyFileMode, flags.ModeAdvisory)
+	moved, err := runFlags(t, "flags", "set", dcflags.PolicyFileMode, dcflags.ModeAdvisory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +313,7 @@ func TestFlagsSetDistinguishesANoOpFromAMove(t *testing.T) {
 	}
 
 	// Same value, different layer: default → override.
-	sameValue, err := runFlags(t, "flags", "set", flags.PolicyFileMode, flags.ModeEnforce)
+	sameValue, err := runFlags(t, "flags", "set", dcflags.PolicyFileMode, dcflags.ModeEnforce)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,11 +337,11 @@ func flagLine(t *testing.T, table, key string) string {
 // flagTable renders `manvi flags` for a registry configured with one posture.
 func flagTable(t *testing.T, posture string) string {
 	t.Helper()
-	reg := flags.New()
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := flags.DefineHarnessFlags(reg); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.LoadConfig(map[string]string{flags.HarnessPosture: posture}); err != nil {
+	if err := reg.LoadConfig(map[string]string{dcflags.HarnessPosture: posture}); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -358,36 +360,36 @@ func flagTable(t *testing.T, posture string) string {
 // EffectiveGateMode and gets it right; two commands over one registry must not
 // disagree about what the gate will do.
 func TestTheFlagTablePrintsTheModeTheGateWillRunIn(t *testing.T) {
-	strict, yolo := flagTable(t, flags.PostureStrict), flagTable(t, flags.PostureYolo)
+	strict, yolo := flagTable(t, dcflags.PostureStrict), flagTable(t, dcflags.PostureYolo)
 
-	for _, key := range []string{flags.PolicyFileMode, flags.PolicyCommandMode} {
+	for _, key := range []string{dcflags.PolicyFileMode, dcflags.PolicyCommandMode} {
 		strictLine, yoloLine := flagLine(t, strict, key), flagLine(t, yolo, key)
 		if strictLine == yoloLine {
 			t.Errorf("%s reads identically under strict and yolo:\n%s", key, strictLine)
 		}
-		if !strings.Contains(strictLine, flags.ModeEnforce) {
+		if !strings.Contains(strictLine, dcflags.ModeEnforce) {
 			t.Errorf("%s under strict = %q, want the mode the gate runs in", key, strictLine)
 		}
-		if !strings.Contains(yoloLine, flags.ModeOff) {
+		if !strings.Contains(yoloLine, dcflags.ModeOff) {
 			t.Errorf("%s under yolo = %q; the gate does not run, and the table must say so", key, yoloLine)
 		}
 		// The posture that decided it is named, so the reader knows which
 		// setting to change, and the flag's own value is not hidden.
-		if !strings.Contains(yoloLine, flags.HarnessPosture) {
+		if !strings.Contains(yoloLine, dcflags.HarnessPosture) {
 			t.Errorf("%s under yolo = %q, want the setting that decided it named", key, yoloLine)
 		}
-		if !strings.Contains(yoloLine, "set to "+flags.ModeEnforce) {
+		if !strings.Contains(yoloLine, "set to "+dcflags.ModeEnforce) {
 			t.Errorf("%s under yolo = %q, want the value the flag itself carries kept", key, yoloLine)
 		}
 	}
 
 	// The hard rules are the same class: yolo clears them without moving the
 	// flag, so the flag's own value is not the answer to "do they run".
-	hard := flagLine(t, yolo, flags.PolicyHardRules)
+	hard := flagLine(t, yolo, dcflags.PolicyHardRules)
 	if !strings.Contains(hard, "false") {
-		t.Errorf("%s under yolo = %q; yolo turns the hard rules off", flags.PolicyHardRules, hard)
+		t.Errorf("%s under yolo = %q; yolo turns the hard rules off", dcflags.PolicyHardRules, hard)
 	}
-	if strings.Contains(flagLine(t, strict, flags.PolicyHardRules), "false") {
-		t.Errorf("%s under strict must stay on", flags.PolicyHardRules)
+	if strings.Contains(flagLine(t, strict, dcflags.PolicyHardRules), "false") {
+		t.Errorf("%s under strict must stay on", dcflags.PolicyHardRules)
 	}
 }

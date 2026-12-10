@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/flagreg"
 )
 
 type fakeSkills struct {
@@ -32,7 +32,7 @@ func someSkills(n int) []harness.Skill {
 	return out
 }
 
-func assembleWithSkills(t *testing.T, reg *flags.Registry, provider string, loader skillLoader) (string, prompt.Report, []string) {
+func assembleWithSkills(t *testing.T, reg *flagreg.Registry, provider string, loader skillLoader) (string, prompt.Report, []string) {
 	t.Helper()
 	opts := PromptOptions{Provider: provider, TaskToolsOffered: true}
 	opts.Skills, opts.SkillNotices = skillsForPrompt(context.Background(), loader, promptTokenBudget(reg, provider))

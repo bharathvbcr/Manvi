@@ -7,7 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // TestDoctorSplitsRepoAndUserConfig verifies that user-config keys
@@ -60,10 +61,10 @@ func TestDoctorReportsActiveProviderModelAndCloudReasoning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
+	if err := reg.Set(flagreg.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMLocalSupportsReasoning, "false"); err != nil {
+	if err := reg.Set(flagreg.Human, flags.LLMLocalSupportsReasoning, "false"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -86,7 +87,7 @@ func TestDoctorReportsActiveProviderModelAndCloudReasoning(t *testing.T) {
 	}
 
 	// Setting llm.effort on Anthropic should report the requested effort.
-	if err := reg.Set(flags.Human, flags.LLMEffort, "high"); err != nil {
+	if err := reg.Set(flagreg.Human, flags.LLMEffort, "high"); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()

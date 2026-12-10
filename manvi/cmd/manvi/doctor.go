@@ -11,16 +11,18 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // --- doctor ---
@@ -28,7 +30,7 @@ import (
 // doctor reports what the harness would do, and refuses to imply health it has
 // not established. A check that could not run is printed as such rather than
 // omitted, because an omitted check reads as a passing one.
-func doctor(out io.Writer, reg *flags.Registry) error {
+func doctor(out io.Writer, reg *flagreg.Registry) error {
 	return doctorWithState(out, reg, nil)
 }
 
@@ -39,7 +41,7 @@ func doctor(out io.Writer, reg *flags.Registry) error {
 // diagnosed, and every probe that would open, create or write through that
 // directory is skipped and said to be skipped. Like every other UNAVAILABLE row
 // it does not change doctor's exit status: the report is the answer.
-func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) error {
+func doctorWithState(out io.Writer, reg *flagreg.Registry, stateRefusal error) error {
 	_, _ = fmt.Fprintln(out, "manvi doctor")
 	_, _ = fmt.Fprintln(out)
 
@@ -59,25 +61,25 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		_, _ = fmt.Fprintf(out, "  log             %s (manvi serve, 7 days; see manvi logs)\n", dir)
 	}
 
-	posture, postureOrigin, err := reg.String(flags.HarnessPosture)
+	posture, postureOrigin, err := reg.String(dcflags.HarnessPosture)
 	if err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "  posture         %s (%s)\n", posture, postureOrigin)
-	for _, line := range wrapNotice(flags.DescribePosture(posture).Notice, 60) {
+	for _, line := range wrapNotice(dcflags.DescribePosture(posture).Notice, 60) {
 		_, _ = fmt.Fprintf(out, "                  %s\n", line)
 	}
 
 	// The *effective* mode, resolved exactly as the gate resolves it. Printing
 	// the raw flag while the posture overrides it would be a report that
 	// misleads, which is worse than no report.
-	mode, origin, err := flags.EffectiveGateMode(reg, flags.PolicyFileMode)
+	mode, origin, err := dcflags.EffectiveGateMode(reg, dcflags.PolicyFileMode)
 	if err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "  file gate       %s (%s)\n", mode, origin)
 
-	cmdMode, cmdOrigin, err := flags.EffectiveGateMode(reg, flags.PolicyCommandMode)
+	cmdMode, cmdOrigin, err := dcflags.EffectiveGateMode(reg, dcflags.PolicyCommandMode)
 	if err != nil {
 		return err
 	}
@@ -86,7 +88,7 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 	// Resolved, not raw, for the same reason the gate modes are: the yolo
 	// posture turns these off without moving the flag, and a doctor that read
 	// the flag would print "on" for rules that are not running.
-	hard, hardOrigin, err := flags.EffectiveHardRules(reg)
+	hard, hardOrigin, err := dcflags.EffectiveHardRules(reg)
 	if err != nil {
 		return err
 	}
@@ -97,11 +99,11 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		_, _ = fmt.Fprintln(out, "                  anywhere, and every decision is recorded as unchecked")
 	}
 
-	agentGrants, _, err := reg.Bool(flags.GrantsAgentEnabled)
+	agentGrants, _, err := reg.Bool(dcflags.GrantsAgentEnabled)
 	if err != nil {
 		return err
 	}
-	ttl, _, err := reg.Duration(flags.GrantsAgentMaxTTL)
+	ttl, _, err := reg.Duration(dcflags.GrantsAgentMaxTTL)
 	if err != nil {
 		return err
 	}
@@ -273,7 +275,7 @@ func reportConfigFiles(out io.Writer) {
 	repoPath := configPath()
 	_, _ = fmt.Fprintf(out, "  config          %s\n", repoPath)
 	var both []string
-	for _, k := range reportConfigFile(out, repoPath, flags.OpenRegular) {
+	for _, k := range reportConfigFile(out, repoPath, flagreg.OpenRegular) {
 		if userKeys[k] {
 			both = append(both, k)
 		}
@@ -313,7 +315,7 @@ func reportConfigFile(out io.Writer, path string, open func(string) (*os.File, e
 // provider. Local models gate reasoning_effort on llm.local.supports_reasoning;
 // hosted providers read model capability and effective effort directly so
 // cloud runs never misreport reasoning as off due to a local-only flag.
-func reportDoctorReasoning(out io.Writer, reg *flags.Registry, provider, model string) error {
+func reportDoctorReasoning(out io.Writer, reg *flagreg.Registry, provider, model string) error {
 	if provider == local.Name {
 		reasoning, _, err := reg.Bool(flags.LLMLocalSupportsReasoning)
 		if err != nil {
@@ -370,7 +372,7 @@ func reportDoctorReasoning(out io.Writer, reg *flags.Registry, provider, model s
 	return nil
 }
 
-func reportEffortAndCeiling(out io.Writer, reg *flags.Registry, effort string) error {
+func reportEffortAndCeiling(out io.Writer, reg *flagreg.Registry, effort string) error {
 	_, _ = fmt.Fprintf(out, "  reasoning       requested at effort %q\n", effort)
 	// The ceiling belongs beside the base, not in a separate line item: a
 	// turn that goes in circles may climb from one to the other, and an

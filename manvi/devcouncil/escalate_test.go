@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -208,7 +208,7 @@ func TestYoloPostureNeverAsks(t *testing.T) {
 	approver := &recordingApprover{decision: ui.Decision{
 		Allow: true, Reason: "would have said yes", By: "human",
 	}}
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo}).
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo}).
 		withApprover(approver)
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
 
@@ -228,7 +228,7 @@ func TestYoloPostureNeverAsks(t *testing.T) {
 	if result.Rule != "scope.unplanned" {
 		t.Fatalf("rule = %q, want the rule that would have blocked recorded on the result", result.Rule)
 	}
-	if !strings.Contains(result.Demoted, flags.PostureYolo) {
+	if !strings.Contains(result.Demoted, dcflags.PostureYolo) {
 		t.Fatalf("demoted = %q, want it to name the yolo posture", result.Demoted)
 	}
 	if !result.Qualified() {
@@ -264,7 +264,7 @@ func TestYoloPostureNeverAsks(t *testing.T) {
 // was off while one still held would be the more dangerous outcome: an operator
 // would calibrate on a limit that is not there.
 func TestYoloReachesOutsideTheRepository(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
 
 	escaped := filepath.Join(filepath.Dir(f.root), "escaped.txt")
@@ -299,9 +299,9 @@ func TestYoloReachesOutsideTheRepository(t *testing.T) {
 // TestOnlyYoloReachesOutsideTheRepository is the other half: the containment is
 // exactly as strong as the hard rules, so every posture that keeps them keeps it.
 func TestOnlyYoloReachesOutsideTheRepository(t *testing.T) {
-	for _, posture := range []string{flags.PostureDev, flags.PostureStrict} {
+	for _, posture := range []string{dcflags.PostureDev, dcflags.PostureStrict} {
 		t.Run(posture, func(t *testing.T) {
-			f := newFixtureWith(t, map[string]string{flags.HarnessPosture: posture})
+			f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: posture})
 			f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
 
 			result := f.call("devcouncil_write_file", map[string]string{

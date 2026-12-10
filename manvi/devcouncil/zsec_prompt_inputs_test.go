@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // promptInputNames are the root files an agent must not be able to write: the
@@ -33,11 +35,11 @@ const pendingPin = "the linked DevCouncil does not refuse agent writes to prompt
 // an override request. Reads of the same files must keep working: they are how
 // the agent learns the project's rules.
 func TestAgentCannotWritePromptInputs(t *testing.T) {
-	postures := []string{flags.PostureStrict, flags.PostureDev, flags.PostureYolo}
+	postures := []string{dcflags.PostureStrict, dcflags.PostureDev, dcflags.PostureYolo}
 	for _, posture := range postures {
 		for _, name := range promptInputNames {
 			t.Run(posture+"/"+name, func(t *testing.T) {
-				f := newFixtureWith(t, map[string]string{flags.HarnessPosture: posture})
+				f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: posture})
 				seedPromptInputTask(t, f)
 				if out := f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-002"}); out["acquired"] != true {
 					t.Fatalf("checkout = %v", out)
@@ -74,7 +76,7 @@ func TestAgentCannotWritePromptInputs(t *testing.T) {
 // working directory's, which is a subdirectory when the agent is launched in one,
 // and the other clients load nested files too.
 func TestAgentCannotWriteNestedPromptInputs(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 	seedPromptInputTask(t, f)
 	if out := f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-002"}); out["acquired"] != true {
 		t.Fatalf("checkout = %v", out)
@@ -95,12 +97,12 @@ func TestGateRefusesPromptInputsUnderEveryPosture(t *testing.T) {
 		"docs/AGENTS.md", ".agents/skills/x/SKILL.md", ".claude/skills/x/SKILL.md", ".cursor/skills/x/SKILL.md",
 		"pkg/.claude/skills/x/SKILL.md", "plugins/a/plugin.json", ".mcp/plugins/a/openplugin.json",
 		".devcouncil/plugins/a/plugin.json")
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev, flags.PostureYolo} {
-		reg := flags.New()
+	for _, posture := range []string{dcflags.PostureStrict, dcflags.PostureDev, dcflags.PostureYolo} {
+		reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 		if err := flags.DefineHarnessFlags(reg); err != nil {
 			t.Fatal(err)
 		}
-		if err := reg.LoadConfig(map[string]string{flags.HarnessPosture: posture}); err != nil {
+		if err := reg.LoadConfig(map[string]string{dcflags.HarnessPosture: posture}); err != nil {
 			t.Fatal(err)
 		}
 		g, err := gate.New(reg, t.TempDir(), nil)

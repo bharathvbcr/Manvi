@@ -7,13 +7,13 @@ import (
 	"os"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // --- map ---
 
 // mapCommand builds or reports the repo-navigation index.
-func mapCommand(out io.Writer, reg *flags.Registry, args []string) error {
+func mapCommand(out io.Writer, reg *flagreg.Registry, args []string) error {
 	client := mapClient(projectRoot())
 	ctx := context.Background()
 

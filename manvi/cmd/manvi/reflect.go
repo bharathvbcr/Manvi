@@ -12,7 +12,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
@@ -20,6 +19,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 const reflectUsage = `manvi reflect — turn one finished session into at most one lesson
@@ -117,7 +117,7 @@ func parseReflectArgs(args []string) (opts reflectOptions, help bool, err error)
 }
 
 // reflectCommand runs `manvi reflect`.
-func reflectCommand(ctx context.Context, out, notes io.Writer, reg *flags.Registry, args []string) error {
+func reflectCommand(ctx context.Context, out, notes io.Writer, reg *flagreg.Registry, args []string) error {
 	opts, help, err := parseReflectArgs(args)
 	if err != nil {
 		return err
@@ -283,7 +283,7 @@ func reflectionPacket(notes io.Writer, sessions *session.Store, id string) (stri
 //
 // native and pipeline are built by the caller before its context exists, as
 // runHeadless does: building them is not cancellable work.
-func runReflector(ctx context.Context, notes io.Writer, reg *flags.Registry,
+func runReflector(ctx context.Context, notes io.Writer, reg *flagreg.Registry,
 	native *devcouncil.Registry, pipeline *tools.Registry, prompt string) (string, func(string) string, error) {
 	env, err := buildRunEnv(ctx, notes, reg, pipeline)
 	if err != nil {

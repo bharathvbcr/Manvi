@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -132,7 +132,7 @@ func TestCommitNotesAnUntrackedDirectoryGitCouldNotOpen(t *testing.T) {
 		}
 	})
 	t.Run("no secret-path file visible at all", func(t *testing.T) {
-		f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+		f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 		checkout(t, f)
 		write(t, f.root, "hidden/data.txt", "x\n")
 		write(t, f.root, "app.js", "const mode = 'development';\n")

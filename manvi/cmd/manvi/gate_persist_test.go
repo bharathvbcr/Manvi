@@ -11,10 +11,12 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // persistedGrants reads the ledger file the way the next process will.
@@ -42,7 +44,7 @@ func TestARevokedGrantIsRevokedOnDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureStrict); err != nil {
+	if err := reg.Set(flagreg.Human, dcflags.HarnessPosture, dcflags.PostureStrict); err != nil {
 		t.Fatal(err)
 	}
 	g, _, err := buildGate(reg)

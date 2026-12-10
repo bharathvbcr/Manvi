@@ -10,10 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -184,7 +185,7 @@ func TestCheckReportsABlockInItsExitStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.enforce {
-				t.Setenv(flags.EnvKey(flags.PolicyCommandMode), flags.ModeEnforce)
+				t.Setenv(flags.EnvKey(dcflags.PolicyCommandMode), dcflags.ModeEnforce)
 			}
 			var out, notes bytes.Buffer
 			err := run(&out, &notes, tc.args)

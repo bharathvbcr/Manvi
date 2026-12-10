@@ -5,15 +5,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // The batching rule ships enforcing, an operator can relax it, and a spelling
 // the loop does not know is refused where it enters rather than reaching
 // agent.NewLoop as an unknown mode.
 func TestSerialLookupsFlag(t *testing.T) {
-	reg := flags.New()
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := reg.Define(harnessFlagDefs()...); err != nil {
 		t.Fatal(err)
 	}
@@ -26,14 +27,14 @@ func TestSerialLookupsFlag(t *testing.T) {
 	if got := serialLookupMode(reg); got != agent.SerialLookupsNote {
 		t.Errorf("configured mode = %q, want note", got)
 	}
-	bad := flags.New()
+	bad := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := bad.Define(harnessFlagDefs()...); err != nil {
 		t.Fatal(err)
 	}
 	if err := bad.LoadConfig(map[string]string{serialLookupsKey: "always"}); err == nil {
 		t.Error("an unknown mode was accepted")
 	}
-	if got := serialLookupMode(flags.New()); got != agent.SerialLookupsRefuse {
+	if got := serialLookupMode(flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))); got != agent.SerialLookupsRefuse {
 		t.Errorf("a registry without the key gave %q, want the strict default", got)
 	}
 }

@@ -13,9 +13,10 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // The governing invariant of this file:
@@ -1396,7 +1397,7 @@ func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedR
 // readers of one setting is one reader too many when the setting is a bound on
 // how much work a turn may spawn.
 func (r *Registry) delegationBounds() (agents.Bounds, *tools.Result) {
-	var reg *flags.Registry
+	var reg *flagreg.Registry
 	if r.deps.Gate != nil {
 		reg = r.deps.Gate.Flags
 	}

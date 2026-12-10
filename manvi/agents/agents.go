@@ -27,7 +27,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // Errors callers branch on.
@@ -97,8 +98,8 @@ type Bounds struct {
 // fallback is the catalogue default rather than something wider: a dispatch
 // whose limits could not be resolved must not run looser than one whose limits
 // were. The ceiling itself is enforced where the value enters the registry —
-// see flags.Def.Max — so a value that reaches here has already been judged.
-func ResolveBounds(reg *flags.Registry) Bounds {
+// see flagreg.Def.Max — so a value that reaches here has already been judged.
+func ResolveBounds(reg *flagreg.Registry) Bounds {
 	b := Bounds{
 		MaxDepth:  flags.DefaultAgentsMaxSpawnDepth,
 		MaxFanout: flags.DefaultAgentsMaxFanout,

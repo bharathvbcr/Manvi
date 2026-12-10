@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
@@ -121,8 +121,8 @@ func TestAVerifierHealthReplyIsBounded(t *testing.T) {
 // named "é.txt" as "\303\251.txt".
 func TestGatedGitEmitsRawUTF8Paths(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureStrict,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureStrict,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	if err := os.WriteFile(filepath.Join(f.root, "é.txt"), []byte("x\n"), 0o600); err != nil {
 		t.Fatal(err)

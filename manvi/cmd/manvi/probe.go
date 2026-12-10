@@ -9,10 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // probe makes one real request against a provider.
@@ -28,7 +29,7 @@ import (
 // and reaches the public internet, none of which belong in `go test`. It is a
 // command an operator runs, and it is the only thing in this repository that
 // can honestly report that an adapter works.
-func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
+func probe(ctx context.Context, out io.Writer, reg *flagreg.Registry, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n" +
 			"  providers: " + strings.Join(providerNames(), ", "))
@@ -263,7 +264,7 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 // newly wired adapter is probeable without anyone remembering to edit this
 // switch as well — which is exactly how the local adapter came to be listed
 // everywhere and constructible nowhere.
-func adapterFor(ctx context.Context, name string, reg *flags.Registry, resolver *credentials.Resolver, notes io.Writer) (llm.Provider, string, error) {
+func adapterFor(ctx context.Context, name string, reg *flagreg.Registry, resolver *credentials.Resolver, notes io.Writer) (llm.Provider, string, error) {
 	provider, err := buildProvider(ctx, name, reg, resolver, notes, "")
 	if err != nil {
 		return nil, "", err

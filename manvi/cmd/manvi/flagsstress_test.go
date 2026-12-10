@@ -6,7 +6,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // TestFlagsSetSweepsTheWholeCatalogue.
@@ -30,7 +32,7 @@ func TestFlagsSetSweepsTheWholeCatalogue(t *testing.T) {
 		for _, value := range values {
 			t.Chdir(t.TempDir())
 			out, err := runFlags(t, "flags", "set", key, value)
-			if def.Mutable == flags.Startup {
+			if def.Mutable == flagreg.Startup {
 				startup++
 				if err == nil {
 					t.Errorf("%s is startup-only but was moved after boot:\n%s", key, out)
@@ -174,8 +176,8 @@ func TestApplyFlagChangeUnderConcurrentAttachment(t *testing.T) {
 		defer writer.Done()
 		for i := 0; i < 400; i++ {
 			h.applyFlagChange(flags.LLMDefaultProvider)
-			h.applyFlagChange(flags.GrantsAgentEnabled)
-			h.applyFlagChange(flags.PolicyFileMode)
+			h.applyFlagChange(dcflags.GrantsAgentEnabled)
+			h.applyFlagChange(dcflags.PolicyFileMode)
 		}
 	}()
 	writer.Wait()
@@ -202,10 +204,10 @@ func TestApplyFlagChangeReloadsTheGrantPolicy(t *testing.T) {
 	if !s.gate.Ledger.AgentMayGrant("scope.unplanned") {
 		t.Fatal("agent grants should start enabled; the fixture asserts nothing otherwise")
 	}
-	if err := h.reg.Set(flags.Human, flags.GrantsAgentEnabled, "false"); err != nil {
+	if err := h.reg.Set(flagreg.Human, dcflags.GrantsAgentEnabled, "false"); err != nil {
 		t.Fatal(err)
 	}
-	h.applyFlagChange(flags.GrantsAgentEnabled)
+	h.applyFlagChange(dcflags.GrantsAgentEnabled)
 	if s.gate.Ledger.AgentMayGrant("scope.unplanned") {
 		t.Fatal("the session's ledger still permits agent grants after the flag was switched off")
 	}
@@ -216,20 +218,20 @@ func TestApplyFlagChangeReloadsTheGrantPolicy(t *testing.T) {
 // session's bar describing a strictness that had stopped being true.
 func TestSettingsNoticeCarriesPostureAndTheWeakenedList(t *testing.T) {
 	h := &harnessHost{reg: newTestRegistry(t)}
-	if err := h.reg.Set(flags.Human, flags.HarnessPosture, flags.PostureYolo); err != nil {
+	if err := h.reg.Set(flagreg.Human, dcflags.HarnessPosture, dcflags.PostureYolo); err != nil {
 		t.Fatal(err)
 	}
-	ev := h.settingsNotice(flags.HarnessPosture, reloadPlanFor(flags.HarnessPosture))
+	ev := h.settingsNotice(dcflags.HarnessPosture, reloadPlanFor(dcflags.HarnessPosture))
 
-	if ev.Posture != flags.PostureYolo {
+	if ev.Posture != dcflags.PostureYolo {
 		t.Errorf("notice posture = %q, want yolo", ev.Posture)
 	}
-	if !strings.Contains(ev.Text, flags.HarnessPosture) || !strings.Contains(ev.Text, flags.PostureYolo) {
+	if !strings.Contains(ev.Text, dcflags.HarnessPosture) || !strings.Contains(ev.Text, dcflags.PostureYolo) {
 		t.Errorf("notice text = %q, want the key and its new value", ev.Text)
 	}
 	var found bool
 	for _, w := range ev.Weakened {
-		if strings.HasPrefix(w, flags.HarnessPosture+"=") {
+		if strings.HasPrefix(w, dcflags.HarnessPosture+"=") {
 			found = true
 		}
 	}

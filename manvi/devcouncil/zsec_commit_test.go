@@ -10,16 +10,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // cp .env notes.txt, stage, commit: the staged name matches no secret pattern.
 func TestCommitRefusesACopiedSecretUnderAnotherName(t *testing.T) {
-	for _, posture := range []string{flags.PostureDev} {
+	for _, posture := range []string{dcflags.PostureDev} {
 		t.Run(posture, func(t *testing.T) {
-			f := newFixtureWith(t, map[string]string{flags.HarnessPosture: posture})
+			f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: posture})
 			write(t, f.root, ".env", secretBody)
 			checkout(t, f)
 			// What `cp .env notes.txt` leaves behind.
@@ -49,7 +49,7 @@ func TestCommitRefusesACopiedSecretUnderAnotherName(t *testing.T) {
 
 // An edited copy has a different blob id, but still holds the value.
 func TestCommitRefusesAnEditedCopyOfASecret(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	write(t, f.root, ".env", secretBody)
 	checkout(t, f)
 	write(t, f.root, "config.txt", "# notes\n"+secretBody+"EXTRA=1\n")
@@ -62,7 +62,7 @@ func TestCommitRefusesAnEditedCopyOfASecret(t *testing.T) {
 
 // A known credential is refused in any file, even with no .env on disk.
 func TestCommitRefusesAKnownCredentialValue(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	f.reg.deps.KnownSecret = func(text string) bool { return strings.Contains(text, "ghp_KNOWNtoken0123456789") }
 	checkout(t, f)
 	write(t, f.root, "script.sh", "curl -H 'Authorization: ghp_KNOWNtoken0123456789'\n")
@@ -76,7 +76,7 @@ func TestCommitRefusesAKnownCredentialValue(t *testing.T) {
 // The check must not turn every commit into a refusal: an ordinary file, and
 // a file that merely repeats configuration a .env also holds, still commit.
 func TestCommitStillAcceptsOrdinaryContent(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	write(t, f.root, ".env", "NODE_ENV=development\n"+secretBody)
 	checkout(t, f)
 	write(t, f.root, "app.js", "const mode = 'development';\n")
@@ -123,7 +123,7 @@ func TestCommitNotesASecretPathFileThatCannotBeStatted(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("a mode-0 directory blocks a stat only off Windows (permission bits do not stop a read there) and not for root")
 	}
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	write(t, f.root, "secrets/token.txt", secretBody)
 	run(t, f.root, "add", "secrets/token.txt")
 	run(t, f.root, "commit", "-qm", "track the secret")
@@ -146,7 +146,7 @@ func TestCommitNotesASecretPathFileThatCannotBeStatted(t *testing.T) {
 // batch and noted: the commit goes on, and the note says nothing else holds an
 // untracked file.
 func TestCommitNotesAnUntrackedSecretPathFileThatCannotBeOpened(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	write(t, f.root, ".env", secretBody)
 	checkout(t, f)
 	f.reg.scan.openFile = func(string) (io.ReadCloser, error) { return nil, errors.New("input/output error") }
@@ -174,7 +174,7 @@ func TestCommitRefusesABinaryCarryingASecretValue(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+			f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 			write(t, f.root, ".env", secretBody)
 			if c.attributes != "" {
 				write(t, f.root, ".gitattributes", c.attributes)
@@ -196,7 +196,7 @@ func TestCommitRefusesABinaryCarryingASecretValue(t *testing.T) {
 // A symlink at a secret path stores its target's name in git, not the secret,
 // and has no bytes of its own to read; it is skipped, not refused.
 func TestCommitIgnoresASymlinkAtASecretPath(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	write(t, f.root, "real.txt", secretBody)
 	if err := os.Symlink("real.txt", filepath.Join(f.root, ".env")); err != nil {
 		t.Skipf("no symlinks here: %v", err)
@@ -210,7 +210,7 @@ func TestCommitIgnoresASymlinkAtASecretPath(t *testing.T) {
 
 // Showing binaries as text must not turn an ordinary binary into a refusal.
 func TestCommitStillAcceptsACleanBinary(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	write(t, f.root, ".env", secretBody)
 	checkout(t, f)
 	write(t, f.root, "logo.bin", "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01\x02\n\xff\xfe")
@@ -222,7 +222,7 @@ func TestCommitStillAcceptsACleanBinary(t *testing.T) {
 // The default posture is dev, which demotes soft rules. `cat .env` was only a
 // soft command.no_lease, so it ran and printed the credential.
 func TestShellReadsOfSecretPathsAreRefusedUnderEveryPostureButYolo(t *testing.T) {
-	for _, posture := range []string{flags.PostureStrict, flags.PostureDev} {
+	for _, posture := range []string{dcflags.PostureStrict, dcflags.PostureDev} {
 		for _, tool := range []string{"cat", "head", "tail", "cp", "less", "base64"} {
 			for _, target := range []string{".env", "secrets/token.txt"} {
 				command := tool + " " + target
@@ -230,7 +230,7 @@ func TestShellReadsOfSecretPathsAreRefusedUnderEveryPostureButYolo(t *testing.T)
 					command += " copy.txt"
 				}
 				t.Run(posture+"/"+command, func(t *testing.T) {
-					f := newFixtureWith(t, map[string]string{flags.HarnessPosture: posture})
+					f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: posture})
 					write(t, f.root, ".env", secretBody)
 					write(t, f.root, "secrets/token.txt", secretBody)
 					res := f.call("devcouncil_exec_command", map[string]string{"command": command})
@@ -245,7 +245,7 @@ func TestShellReadsOfSecretPathsAreRefusedUnderEveryPostureButYolo(t *testing.T)
 	}
 
 	t.Run("yolo keeps its documented carve-out", func(t *testing.T) {
-		f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+		f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 		write(t, f.root, ".env", secretBody)
 		res := f.call("devcouncil_exec_command", map[string]string{"command": "cat .env"})
 		if res.Rule == string(policy.RuleCommandSecretRead) {
@@ -273,7 +273,7 @@ func TestCommitRefusesACopiedSecretWhateverTheDiffSpelling(t *testing.T) {
 			if runtime.GOOS == "windows" && strings.ContainsAny(c.name, "\"") {
 				t.Skip("a double quote is not legal in a Windows file name")
 			}
-			f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+			f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 			write(t, f.root, ".env", secretBody)
 			checkout(t, f)
 			if c.config != nil {

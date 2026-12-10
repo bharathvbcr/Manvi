@@ -9,9 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // TestHelpAfterOtherArgumentsIsStillHelp. The usage text promises that
@@ -67,11 +68,11 @@ func TestUseAnswersHelpAfterTheMode(t *testing.T) {
 func TestUseInTheFaceAdoptsAllOrNothing(t *testing.T) {
 	h, _, _ := slashHost(t)
 	real := h.reg
-	partial := flags.New()
+	partial := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	for _, k := range real.Keys() {
 		d, _ := real.Def(k)
 		if k == flags.LLMLocalModel {
-			d.Mutable = flags.Startup // as though the face read it once at boot
+			d.Mutable = flagreg.Startup // as though the face read it once at boot
 		}
 		if err := partial.Define(d); err != nil {
 			t.Fatal(err)
@@ -93,7 +94,7 @@ func TestUseInTheFaceAdoptsAllOrNothing(t *testing.T) {
 // and the message says so.
 func TestUseInTheFaceSaysItDidNotSwitchWhenTheSettingsNoLongerLoad(t *testing.T) {
 	h, _, _ := slashHost(t)
-	h.rebuildRegistry = func() (*flags.Registry, error) { return nil, errors.New("line 3: bad value") }
+	h.rebuildRegistry = func() (*flagreg.Registry, error) { return nil, errors.New("line 3: bad value") }
 	var out bytes.Buffer
 	_, err := h.useCommand("S1", &out, []string{"local", "--base-url", "http://127.0.0.1:9/v1"})
 	if err == nil || !strings.Contains(err.Error(), "did not switch") {
@@ -255,7 +256,7 @@ func TestLocalGivesNoRunAdviceForAnIdleServer(t *testing.T) {
 	reg := newTestRegistry(t)
 	// As on the machine it was seen on: a local model configured and the
 	// provider still cloud, which is the branch that printed the advice.
-	if err := reg.Set(flags.Human, flags.LLMLocalModel, "qwen3:0.6b"); err != nil {
+	if err := reg.Set(flagreg.Human, flags.LLMLocalModel, "qwen3:0.6b"); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer

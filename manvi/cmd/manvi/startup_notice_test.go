@@ -5,8 +5,9 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // TestTheRefreshReportSaysTheGraphWasRewritten. A session that was told
@@ -38,18 +39,18 @@ func TestTheRefreshReportSaysTheGraphWasRewritten(t *testing.T) {
 // recognition depends on.
 func TestTheSessionBannerCanTellThePostureEntryApart(t *testing.T) {
 	reg := newTestRegistry(t)
-	if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureYolo); err != nil {
+	if err := reg.Set(flagreg.Human, dcflags.HarnessPosture, dcflags.PostureYolo); err != nil {
 		t.Fatal(err)
 	}
 	names := weakenedNames(reg)
 	found := false
 	for _, n := range names {
-		if strings.HasPrefix(n, flags.HarnessPosture+"="+flags.PostureYolo) {
+		if strings.HasPrefix(n, dcflags.HarnessPosture+"="+dcflags.PostureYolo) {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("weakened = %v, want an entry starting %s=%s", names, flags.HarnessPosture, flags.PostureYolo)
+		t.Fatalf("weakened = %v, want an entry starting %s=%s", names, dcflags.HarnessPosture, dcflags.PostureYolo)
 	}
 }
 
@@ -58,16 +59,16 @@ func TestTheSessionBannerCanTellThePostureEntryApart(t *testing.T) {
 // read the stored value, so it marked the gate at its safest while it only
 // reported.
 func TestThePickerShowsWhatTheGateObeys(t *testing.T) {
-	for _, posture := range []string{"", flags.PostureYolo, flags.PostureStrict} {
+	for _, posture := range []string{"", dcflags.PostureYolo, dcflags.PostureStrict} {
 		var settings map[string]string
 		if posture != "" {
-			settings = map[string]string{flags.HarnessPosture: posture}
+			settings = map[string]string{dcflags.HarnessPosture: posture}
 		}
 		reg := registryWith(t, settings)
 		h := &harnessHost{reg: reg}
 		for _, s := range h.Settings() {
 			switch s.Key {
-			case flags.PolicyFileMode, flags.PolicyCommandMode, flags.PolicyHardRules:
+			case dcflags.PolicyFileMode, dcflags.PolicyCommandMode, dcflags.PolicyHardRules:
 			default:
 				continue
 			}
@@ -82,7 +83,7 @@ func TestThePickerShowsWhatTheGateObeys(t *testing.T) {
 		}
 	}
 	for _, s := range (&harnessHost{reg: newTestRegistry(t)}).Settings() {
-		if s.Key == flags.PolicyFileMode && (s.Value != flags.ModeAdvisory || s.AtSafest) {
+		if s.Key == dcflags.PolicyFileMode && (s.Value != dcflags.ModeAdvisory || s.AtSafest) {
 			t.Errorf("default posture: %s = %s, at safest %v; want advisory and relaxed", s.Key, s.Value, s.AtSafest)
 		}
 	}

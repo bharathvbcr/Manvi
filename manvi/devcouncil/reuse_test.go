@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
 
 // The reuse check is advisory, so the way it fails is by being noisy or by
@@ -111,7 +111,7 @@ func TestReuseCheckOnACreateIsAdvisoryAndVisible(t *testing.T) {
 	// A posture that lets a write land without a task lease, because what is
 	// under test is the note attached to the write and not the gate that
 	// authorises it.
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 	f.reg.deps.Map = nil
 
 	res := f.call("devcouncil_write_file", map[string]any{
@@ -137,7 +137,7 @@ func TestReuseCheckDoesNotRunOnAnEdit(t *testing.T) {
 	// A posture that lets a write land without a task lease, because what is
 	// under test is the note attached to the write and not the gate that
 	// authorises it.
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 	f.reg.deps.Map = nil
 
 	args := map[string]any{"path": "src/scheduler.go", "content": "package src\n"}
@@ -160,7 +160,7 @@ func TestReuseCheckSaysNothingForAGenericName(t *testing.T) {
 	// A posture that lets a write land without a task lease, because what is
 	// under test is the note attached to the write and not the gate that
 	// authorises it.
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 	f.reg.deps.Map = nil
 
 	res := f.call("devcouncil_write_file", map[string]any{

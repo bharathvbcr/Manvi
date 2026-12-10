@@ -6,14 +6,15 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // turnFace is what the faces that run an agent loop deliberately do
@@ -201,7 +202,7 @@ func stepPrice(provider llm.Provider, model string) func(llm.Usage) (int64, erro
 // the harness runs, so there is exactly one thing to say.
 var warnMaxSteps sync.Once
 
-func maxSteps(reg *flags.Registry) int {
+func maxSteps(reg *flagreg.Registry) int {
 	n, origin, err := reg.Int(flags.MaxSteps)
 	if err != nil || n <= 0 {
 		warnMaxSteps.Do(func() {
@@ -219,7 +220,7 @@ func maxSteps(reg *flags.Registry) int {
 // llm.local.core_tools_only asks for it on the local provider alone, because
 // that setting is about a smaller model choosing from a long list and names
 // that provider for the same reason every other llm.local.* setting does.
-func coreToolsOnly(reg *flags.Registry, provider string) bool {
+func coreToolsOnly(reg *flagreg.Registry, provider string) bool {
 	if harnessBool(reg, coreToolsOnlyKey) {
 		return true
 	}
@@ -278,7 +279,7 @@ func toolOffered(pipeline *tools.Registry, coreOnly bool, name string) bool {
 	return false
 }
 
-func assertInvariant(reg *flags.Registry) bool {
+func assertInvariant(reg *flagreg.Registry) bool {
 	on, _, err := reg.Bool(flags.LogModelVisibleAssert)
 	return err == nil && on
 }
@@ -286,7 +287,7 @@ func assertInvariant(reg *flags.Registry) bool {
 // dynamicToolsEnabled reports whether tools load on demand. The operator's
 // harness.dynamic_tools asks for it on any provider; llm.local.dynamic_tools
 // (default on) asks for it on the local provider alone.
-func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
+func dynamicToolsEnabled(reg *flagreg.Registry, provider string) bool {
 	if harnessBool(reg, dynamicToolsKey) {
 		return true
 	}
@@ -296,7 +297,7 @@ func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
 	return harnessBool(reg, flags.LLMLocalDynamicTools)
 }
 
-func guidanceRouterEnabled(reg *flags.Registry, provider string) bool {
+func guidanceRouterEnabled(reg *flagreg.Registry, provider string) bool {
 	if provider != local.Name {
 		return false
 	}

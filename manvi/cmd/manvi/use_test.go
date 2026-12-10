@@ -10,8 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // useHarness isolates one `manvi use` run: a repository root, a user config
@@ -52,7 +53,7 @@ func (h *useHarness) run(t *testing.T, args ...string) (string, error) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	err = runUse(&out, reg, args, func() (*flags.Registry, error) { return newRegistry("") })
+	err = runUse(&out, reg, args, func() (*flagreg.Registry, error) { return newRegistry("") })
 	return out.String(), err
 }
 
@@ -94,7 +95,7 @@ func TestUseCloudWritesTheProviderAndTheMainTierAndTheLoaderReadsThemBack(t *tes
 	if err != nil {
 		t.Fatalf("the next run cannot load what was written: %v", err)
 	}
-	if got, origin, _ := reg.String(flags.LLMDefaultProvider); got != "anthropic" || origin != flags.OriginConfig {
+	if got, origin, _ := reg.String(flags.LLMDefaultProvider); got != "anthropic" || origin != flagreg.OriginConfig {
 		t.Fatalf("provider = %q from %s", got, origin)
 	}
 	if got, _, _ := reg.String(tierModelKey(agents.TierMain)); got != "claude-sonnet-5-5" {
@@ -190,7 +191,7 @@ func TestUseRefusesAUserConfigInsideTheRepository(t *testing.T) {
 	t.Setenv(envUserConfig, inside)
 	reg := mustRegistryWithoutUserConfig(t)
 	var out bytes.Buffer
-	err := runUse(&out, reg, []string{"local"}, func() (*flags.Registry, error) { return newRegistry("") })
+	err := runUse(&out, reg, []string{"local"}, func() (*flagreg.Registry, error) { return newRegistry("") })
 	if err == nil || !strings.Contains(err.Error(), "inside the repository") {
 		t.Fatalf("err = %v", err)
 	}
@@ -201,7 +202,7 @@ func TestUseRefusesAUserConfigInsideTheRepository(t *testing.T) {
 
 // mustRegistryWithoutUserConfig builds a registry as main does when the user
 // config is absent, so the command itself meets the path.
-func mustRegistryWithoutUserConfig(t *testing.T) *flags.Registry {
+func mustRegistryWithoutUserConfig(t *testing.T) *flagreg.Registry {
 	t.Helper()
 	reg, err := flags.NewHarnessRegistry("")
 	if err != nil {
@@ -335,7 +336,7 @@ func TestTheUserConfigAcceptsTheLocalModelAndEverythingElseStillRefused(t *testi
 	if err != nil {
 		t.Fatalf("llm.local.model refused in the user config: %v", err)
 	}
-	if got, origin, _ := reg.String(flags.LLMLocalModel); got != "qwen3:8b" || origin != flags.OriginConfig {
+	if got, origin, _ := reg.String(flags.LLMLocalModel); got != "qwen3:8b" || origin != flagreg.OriginConfig {
 		t.Fatalf("llm.local.model = %q from %s", got, origin)
 	}
 	// It chooses no credential and no endpoint; a key that does stays where it was.
@@ -380,7 +381,7 @@ func TestLocalModelPrecedenceAcrossRepositoryUserEnvironmentAndMANVIMODEL(t *tes
 	if reg, err = newRegistry(repoConfig); err != nil {
 		t.Fatal(err)
 	}
-	if got, origin, _ := reg.String(flags.LLMLocalModel); got != "from-env" || origin != flags.OriginEnv {
+	if got, origin, _ := reg.String(flags.LLMLocalModel); got != "from-env" || origin != flagreg.OriginEnv {
 		t.Fatalf("environment = %q from %s", got, origin)
 	}
 }
@@ -421,7 +422,7 @@ func TestUseHumanOutputDistinguishesUserAndRepoConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := runUse(&out, reg, nil, func() (*flags.Registry, error) { return newRegistry(repoCfg) }); err != nil {
+	if err := runUse(&out, reg, nil, func() (*flagreg.Registry, error) { return newRegistry(repoCfg) }); err != nil {
 		t.Fatal(err)
 	}
 	got := out.String()
@@ -433,7 +434,7 @@ func TestUseHumanOutputDistinguishesUserAndRepoConfig(t *testing.T) {
 	}
 	// JSON contract must remain "config" for host consumers.
 	var jsonOut bytes.Buffer
-	if err := runUse(&jsonOut, reg, []string{"--json"}, func() (*flags.Registry, error) { return newRegistry(repoCfg) }); err != nil {
+	if err := runUse(&jsonOut, reg, []string{"--json"}, func() (*flagreg.Registry, error) { return newRegistry(repoCfg) }); err != nil {
 		t.Fatal(err)
 	}
 	var status useStatus

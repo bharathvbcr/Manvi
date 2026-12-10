@@ -13,14 +13,16 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/flagreg"
 )
 
 const serveUsage = `manvi serve — expose the harness's planes to a host process over stdio
@@ -78,7 +80,7 @@ leaves it running.
 
 // serveCommand runs the stdio server until stdin closes or the process is
 // signalled.
-func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
+func serveCommand(out io.Writer, reg *flagreg.Registry, args []string) error {
 	return serveCommandNotes(out, os.Stderr, reg, args)
 }
 
@@ -86,7 +88,7 @@ func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
 // where every line this server says about itself goes: it is stderr, wrapped by
 // exitStatus so the same lines also reach the durable log. It is never stdout,
 // which carries nothing but protocol.
-func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string) error {
+func serveCommandNotes(out, notes io.Writer, reg *flagreg.Registry, args []string) error {
 	posture := serve.PostureHost
 	workbenchDB := ""
 	// The socket flags are taken out first, so the loop below reads exactly the
@@ -133,16 +135,16 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	// Read through the same accessor the gate uses, so `manvi serve` and
 	// `manvi check` cannot disagree about what is enforced — including under
 	// the yolo posture, which EffectiveHardRules folds in.
-	hardRules, hardOrigin, err := flags.EffectiveHardRules(reg)
+	hardRules, hardOrigin, err := dcflags.EffectiveHardRules(reg)
 	if err != nil {
 		return err
 	}
-	neighbors, _, err := reg.Bool(flags.PolicyNeighborScope)
+	neighbors, _, err := reg.Bool(dcflags.PolicyNeighborScope)
 	if err != nil {
 		return err
 	}
 
-	sameDir, _, err := reg.Bool(flags.PolicyScopeSameDir)
+	sameDir, _, err := reg.Bool(dcflags.PolicyScopeSameDir)
 	if err != nil {
 		return err
 	}
@@ -408,7 +410,7 @@ func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit t
 // resolve against: the section names and token limits of this process's own
 // prompt assembler, so a host-supplied spec is judged by the rules the prompt
 // itself keeps. Nothing here is a list of its own.
-func serveHarnessResolver(reg *flags.Registry) *serve.HarnessResolver {
+func serveHarnessResolver(reg *flagreg.Registry) *serve.HarnessResolver {
 	return &serve.HarnessResolver{
 		Reserved: func(provider string) []string {
 			return reservedPromptNames(reg, PromptOptions{Provider: provider})
@@ -430,7 +432,7 @@ func serveHarnessResolver(reg *flags.Registry) *serve.HarnessResolver {
 // newServeCritic gives — so it leaves the selection without a model, which
 // refuses the ops that need one, and says why on notes. Every other provider
 // resolves as it did before this followed the run path.
-func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg *flags.Registry) (serve.EnhancementConfiguration, error) {
+func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg *flagreg.Registry) (serve.EnhancementConfiguration, error) {
 	provider, _, err := reg.String(flags.LLMDefaultProvider)
 	if err != nil {
 		return serve.EnhancementConfiguration{}, err
@@ -448,7 +450,7 @@ func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg
 		// nobody present, can tell it from a tier the operator set. An origin
 		// that cannot be read counts as the default.
 		if source == SourceTierMain {
-			if _, from, err := tierSetting(reg, tierModelKey(agents.TierMain)); err != nil || from == string(flags.OriginDefault) {
+			if _, from, err := tierSetting(reg, tierModelKey(agents.TierMain)); err != nil || from == string(flagreg.OriginDefault) {
 				configuration.ModelSource = serve.ModelSourceDefault
 			}
 		}

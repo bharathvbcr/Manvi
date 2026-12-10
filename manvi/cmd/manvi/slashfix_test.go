@@ -10,9 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // slashHost is a host whose registry is built as main builds it (user config
@@ -138,7 +139,7 @@ func TestUseInTheFaceDoesNotOverrideTheEnvironment(t *testing.T) {
 	if got := uh.read(t); !strings.Contains(got, "llm.provider.default: local") {
 		t.Errorf("the saved choice was not written: %q", got)
 	}
-	if provider, origin, _ := h.reg.String(flags.LLMDefaultProvider); provider != "anthropic" || origin != flags.OriginEnv {
+	if provider, origin, _ := h.reg.String(flags.LLMDefaultProvider); provider != "anthropic" || origin != flagreg.OriginEnv {
 		t.Errorf("host registry = %q (%s), want anthropic from the environment", provider, origin)
 	}
 	text := transcript(sink)
@@ -277,7 +278,7 @@ func emptyModelServer(t *testing.T) *httptest.Server {
 	return srv
 }
 
-func pinnedLocal(t *testing.T, base string) *flags.Registry {
+func pinnedLocal(t *testing.T, base string) *flagreg.Registry {
 	t.Helper()
 	newUseHarness(t)
 	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), base)

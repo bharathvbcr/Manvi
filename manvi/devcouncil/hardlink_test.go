@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -100,7 +100,7 @@ func TestPinnedWriteAndReadStillAllowASingleNamedFile(t *testing.T) {
 // secret patterns and .gitignore. Yolo posture, so nothing but this check can
 // account for the refusal.
 func TestGitStageRefusesAHardLinkedPath(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureYolo})
 	linkSecret(t, f.root, ".env", "notes.txt", "API_KEY=supersecret\n")
 	checkout(t, f)
 
@@ -125,8 +125,8 @@ func TestGitStageRefusesAHardLinkedPath(t *testing.T) {
 // index rather than trusting whatever filled it.
 func TestGitCommitRefusesAHardLinkStagedElsewhere(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureStrict,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureStrict,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	linkSecret(t, f.root, ".env", "notes.txt", "API_KEY=supersecret\n")
 	run(t, f.root, "add", "notes.txt")

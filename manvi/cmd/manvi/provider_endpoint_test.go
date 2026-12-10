@@ -6,9 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // endpointValue is a plausible attacker-chosen value for each key.
@@ -133,7 +134,7 @@ func TestTheEnvironmentStillSelectsEndpointsAndProvider(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, origin, err := reg.String(key)
-			if err != nil || got != want || origin != flags.OriginEnv {
+			if err != nil || got != want || origin != flagreg.OriginEnv {
 				t.Fatalf("%s = %q from %v (err %v), want %q from the environment", key, got, origin, err, want)
 			}
 		})

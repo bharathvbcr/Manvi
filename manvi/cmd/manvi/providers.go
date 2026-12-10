@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
@@ -23,6 +23,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // This file is the one place an adapter is constructed.
@@ -40,7 +41,7 @@ import (
 // missing one is reported before a request is assembled, and so that the one
 // provider whose credential is optional does not need every caller to know
 // that it is.
-func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolver *credentials.Resolver, notes io.Writer, preferredModel string) (llm.Provider, error) {
+func buildProvider(ctx context.Context, name string, reg *flagreg.Registry, resolver *credentials.Resolver, notes io.Writer, preferredModel string) (llm.Provider, error) {
 	// The name is checked before the credential, because resolving first makes a
 	// typo report itself as a credentials fault. `manvi probe not-a-provider`
 	// answered `credentials: no requirement registered for provider
@@ -109,7 +110,7 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 // repeats what planTiers checked against the shipped catalogue; for local it is
 // the only check there is, because what a local server serves is known only by
 // asking it.
-func buildTeamRegistry(ctx context.Context, reg *flags.Registry, resolver *credentials.Resolver, notes io.Writer,
+func buildTeamRegistry(ctx context.Context, reg *flagreg.Registry, resolver *credentials.Resolver, notes io.Writer,
 	session llm.Provider, table tierTable) (*llm.Registry, error) {
 	registry := llm.NewRegistry()
 	if err := registry.Register(session); err != nil {
@@ -201,7 +202,7 @@ func armAnthropicFallback(adapter *anthropic.Adapter, resolver *credentials.Reso
 
 // localConfig reads the operator's declarations about their own server.
 // localConfig assembles the local adapter's declarations from settings.
-func localConfig(reg *flags.Registry) (local.Config, error) {
+func localConfig(reg *flagreg.Registry) (local.Config, error) {
 	base, _, err := reg.String(flags.LLMLocalBaseURL)
 	if err != nil {
 		return local.Config{}, err
@@ -341,7 +342,7 @@ func localConfig(reg *flags.Registry) (local.Config, error) {
 // or 'manvi use local', which saves it in the user config) gets the resolver
 // unchanged. An address the harness guessed or found never does, so adopting a
 // listener cannot also hand it a key; see unnamedEndpointCredential.
-func resolveLocalEndpoint(ctx context.Context, reg *flags.Registry, declared string, resolve func() (credentials.Secret, error), notes io.Writer, preferredModel string) (string, func() (credentials.Secret, error)) {
+func resolveLocalEndpoint(ctx context.Context, reg *flagreg.Registry, declared string, resolve func() (credentials.Secret, error), notes io.Writer, preferredModel string) (string, func() (credentials.Secret, error)) {
 	_, origin, err := reg.String(flags.LLMLocalBaseURL)
 	if err != nil {
 		// Unreadable settings are not this function's failure to report; the
@@ -399,13 +400,13 @@ func unnamedEndpointCredential(res local.Resolution, resolve func() (credentials
 // exported-but-empty MANVI_LLM_LOCAL_BASE_URL) names nothing: the address in
 // force is then the shipped guess, and treating it as named would send a key to
 // it and switch off the scan.
-func localBaseURLNamed(base string, origin flags.Origin) bool {
-	return origin != flags.OriginDefault && strings.TrimSpace(base) != ""
+func localBaseURLNamed(base string, origin flagreg.Origin) bool {
+	return origin != flagreg.OriginDefault && strings.TrimSpace(base) != ""
 }
 
 // preferredLocalModel prefers an explicit request model (enhancement record)
 // over the operator's named setting. Empty preferred falls back to namedLocalModel.
-func preferredLocalModel(reg *flags.Registry, preferred string) string {
+func preferredLocalModel(reg *flagreg.Registry, preferred string) string {
 	if m := strings.TrimSpace(preferred); m != "" {
 		return m
 	}
@@ -417,7 +418,7 @@ func preferredLocalModel(reg *flags.Registry, preferred string) string {
 // Only the explicit sources, in the same order resolveModelFor reads them.
 // Discovery is deliberately not consulted: a discovered model is one a server
 // offered, and this is called to decide which server to ask.
-func namedLocalModel(reg *flags.Registry) string {
+func namedLocalModel(reg *flagreg.Registry) string {
 	if m := strings.TrimSpace(os.Getenv("MANVI_MODEL")); m != "" {
 		return m
 	}
@@ -463,7 +464,7 @@ func probeModel(name string) string {
 
 // ModelSource names where a run's model id came from.
 //
-// It exists for the same reason flags.Origin does: a model someone typed and a
+// It exists for the same reason flagreg.Origin does: a model someone typed and a
 // model the harness worked out lead to the same request and warrant different
 // confidence. Once discovery can supply one, a report that cannot say which
 // happened is a report that hides its own reasoning.
@@ -493,7 +494,7 @@ const (
 // invented. The one model id this binary defaults is the tier profile's, and
 // every id in it is checked against the transcribed catalogue before a session
 // starts (checkTiers), so it is read from what exists rather than from memory.
-func resolveModelFor(ctx context.Context, name string, provider llm.Provider, reg *flags.Registry) (string, ModelSource, error) {
+func resolveModelFor(ctx context.Context, name string, provider llm.Provider, reg *flagreg.Registry) (string, ModelSource, error) {
 	if m := strings.TrimSpace(os.Getenv("MANVI_MODEL")); m != "" {
 		return m, SourceEnv, nil
 	}
@@ -698,7 +699,7 @@ func plainDecimal(raw string) bool {
 // the run — reaching the operator as "local: transport failure: encoding
 // request: json: unsupported value: NaN", which sends them to debug their
 // server or their network. The setting they mistyped is never mentioned.
-func optionalFloat(reg *flags.Registry, key string, r samplingRange) (*float64, error) {
+func optionalFloat(reg *flagreg.Registry, key string, r samplingRange) (*float64, error) {
 	raw, _, err := reg.String(key)
 	if err != nil {
 		return nil, err
@@ -733,7 +734,7 @@ func optionalFloat(reg *flags.Registry, key string, r samplingRange) (*float64, 
 // strconv.Atoi is already strict in the way ParseFloat is not: it refuses
 // "1_0", "0x10", "1e3" and "12x" outright, so there is no alphabet to police
 // here. Only the range needed adding.
-func optionalInt(reg *flags.Registry, key string, r samplingRange) (*int, error) {
+func optionalInt(reg *flagreg.Registry, key string, r samplingRange) (*int, error) {
 	raw, _, err := reg.String(key)
 	if err != nil {
 		return nil, err
@@ -768,7 +769,7 @@ func optionalInt(reg *flags.Registry, key string, r samplingRange) (*int, error)
 // Translating here rather than changing the adapter keeps that internal contract
 // and its tests intact, and puts the vocabulary an operator types where the
 // operator's other settings are read.
-func stallTimeoutSetting(reg *flags.Registry) (time.Duration, error) {
+func stallTimeoutSetting(reg *flagreg.Registry) (time.Duration, error) {
 	raw, _, err := reg.String(flags.LLMLocalStallTimeout)
 	if err != nil {
 		return 0, err
@@ -807,7 +808,7 @@ func stallTimeoutSetting(reg *flags.Registry) (time.Duration, error) {
 // the source variable and the key's length, never the key: a diagnostic that
 // discloses the thing it is diagnosing is a diagnostic nobody can paste into a
 // bug report.
-func showProviders(out io.Writer, reg *flags.Registry) error {
+func showProviders(out io.Writer, reg *flagreg.Registry) error {
 	profile := outputProfile(out)
 	th := outputTheme(profile)
 	lines := providerLines(providerRows(reg), th)
@@ -820,7 +821,7 @@ func showProviders(out io.Writer, reg *flags.Registry) error {
 // describeActiveModel reports the configured model and its origin for provider
 // without issuing network probes. An empty model means none is explicitly set
 // (e.g. local auto-discovery or unset MANVI_MODEL on gemini/xai).
-func describeActiveModel(reg *flags.Registry, provider string) (model, origin string) {
+func describeActiveModel(reg *flagreg.Registry, provider string) (model, origin string) {
 	if m := strings.TrimSpace(os.Getenv("MANVI_MODEL")); m != "" {
 		return m, "env MANVI_MODEL"
 	}
@@ -835,7 +836,7 @@ func describeActiveModel(reg *flags.Registry, provider string) (model, origin st
 			}
 		}
 		if def, ok := agents.DefaultTierProfile()[agents.TierMain]; ok && def.Model != "" {
-			return def.Model, string(flags.OriginDefault)
+			return def.Model, string(flagreg.OriginDefault)
 		}
 	case local.Name:
 		if m, orig, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
@@ -845,7 +846,7 @@ func describeActiveModel(reg *flags.Registry, provider string) (model, origin st
 	return "", ""
 }
 
-func activeProviderLine(reg *flags.Registry, th tui.Theme) render.Line {
+func activeProviderLine(reg *flagreg.Registry, th tui.Theme) render.Line {
 	if reg == nil {
 		return nil
 	}
@@ -902,7 +903,7 @@ type providerRow struct {
 }
 
 // providerRows answers for every registered provider, ready ones first.
-func providerRows(reg *flags.Registry) []providerRow {
+func providerRows(reg *flagreg.Registry) []providerRow {
 	statuses := credentials.NewResolver().Statuses()
 	rows := make([]providerRow, 0, len(statuses))
 	for _, status := range statuses {
@@ -1115,7 +1116,7 @@ const (
 func (r readiness) String() string { return r.State + " — " + r.Detail }
 
 // describeLocalReadiness is localReadiness as one line.
-func describeLocalReadiness(reg *flags.Registry) string { return localReadiness(reg).String() }
+func describeLocalReadiness(reg *flagreg.Registry) string { return localReadiness(reg).String() }
 
 // localReadiness reports whether a local model server can be reached, which is
 // what "ready" means for this provider.
@@ -1123,7 +1124,7 @@ func describeLocalReadiness(reg *flags.Registry) string { return localReadiness(
 // It is bounded tightly and never fails the command: `manvi providers` is a
 // configuration report, and a scan that could not finish must degrade to
 // saying so rather than turn the whole listing into an error.
-func localReadiness(reg *flags.Registry) readiness {
+func localReadiness(reg *flagreg.Registry) readiness {
 	// Settings first, before any server is contacted.
 	//
 	// doctor is the one command whose whole job is "is my configuration
@@ -1165,7 +1166,7 @@ func localReadiness(reg *flags.Registry) readiness {
 
 // localReadinessOf judges what a scan found, apart from the scan so the
 // judgement can be tested on servers that are not running.
-func localReadinessOf(servers []local.Server, declared string, origin flags.Origin, pinned bool) readiness {
+func localReadinessOf(servers []local.Server, declared string, origin flagreg.Origin, pinned bool) readiness {
 	switch {
 	case len(servers) == 0 && pinned:
 		return readiness{stateUnavailable, fmt.Sprintf("nothing answered %s (%s)", declared, origin)}

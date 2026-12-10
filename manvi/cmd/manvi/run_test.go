@@ -9,9 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/flagreg"
 )
 
 func TestParseRunArgsPositional(t *testing.T) {
@@ -125,9 +126,9 @@ func TestLocalConfigSamplingParsing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = reg.Set(flags.Human, flags.LLMLocalTemperature, "0.2")
-	_ = reg.Set(flags.Human, flags.LLMLocalTopP, "0.9")
-	_ = reg.Set(flags.Human, flags.LLMLocalRepetitionPenalty, "1.1")
+	_ = reg.Set(flagreg.Human, flags.LLMLocalTemperature, "0.2")
+	_ = reg.Set(flagreg.Human, flags.LLMLocalTopP, "0.9")
+	_ = reg.Set(flagreg.Human, flags.LLMLocalRepetitionPenalty, "1.1")
 
 	cfg, err := localConfig(reg)
 	if err != nil {

@@ -8,14 +8,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/flagreg"
 )
 
 const passthroughToken = "ghp_AUDIT2passthroughTOKEN0123456789"
@@ -34,7 +36,7 @@ func TestMCPPassthroughSecretIsScrubbedFromToolResultAndSessionLog(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureYolo); err != nil {
+			if err := reg.Set(flagreg.Human, dcflags.HarnessPosture, dcflags.PostureYolo); err != nil {
 				t.Fatal(err)
 			}
 			_, pipeline, err := nativeTools(reg)

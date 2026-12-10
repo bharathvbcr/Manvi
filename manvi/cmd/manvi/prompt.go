@@ -14,12 +14,14 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // PromptOptions is what the assembled prompt has to match.
@@ -106,7 +108,7 @@ type PromptOptions struct {
 // had been displaced by an oversized instructions file looked, in the log and
 // in every resumed session, exactly like one that carried them — and the
 // evidence trail could not explain the difference in behaviour.
-func assemblePromptReported(reg *flags.Registry, opts PromptOptions) (string, prompt.Report, []string) {
+func assemblePromptReported(reg *flagreg.Registry, opts PromptOptions) (string, prompt.Report, []string) {
 	text, report, faults := assembleSections(promptSources(reg, opts), promptTokenBudget(reg, opts.Provider))
 	faults = append(faults, opts.InstructionNotices...)
 	faults = append(faults, opts.SkillNotices...)
@@ -167,7 +169,7 @@ func recordPromptAssembly(log *session.Log, report prompt.Report, text string, b
 // is what the compact density is for. A budget tight enough to bite on a
 // healthy prompt would drop guidance on every turn and report a fault every
 // time, which trains an operator to ignore the report.
-func promptTokenBudget(reg *flags.Registry, provider string) int {
+func promptTokenBudget(reg *flagreg.Registry, provider string) int {
 	if provider != local.Name {
 		return 0
 	}
@@ -186,7 +188,7 @@ const promptBudgetShare = 8
 // promptSources lists the sections a turn's prompt is built from, in the order
 // they are contributed. Order within the prompt is the Section.Order field, not
 // this slice — see prompt.Assemble.
-func promptSources(reg *flags.Registry, opts PromptOptions) []prompt.Source {
+func promptSources(reg *flagreg.Registry, opts PromptOptions) []prompt.Source {
 	return promptRouter(reg, opts).Sources()
 }
 
@@ -199,9 +201,9 @@ func promptSources(reg *flags.Registry, opts PromptOptions) []prompt.Source {
 // drifted: the compact branch dropped mode-guidance entirely, so turning the
 // router on silently took away the pair-programming and YOLO guidance rather
 // than shortening it. A single list cannot lose a section that way.
-func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
+func promptRouter(reg *flagreg.Registry, opts PromptOptions) *prompt.Router {
 	provider := opts.Provider
-	posture, _, _ := reg.String(flags.HarnessPosture)
+	posture, _, _ := reg.String(dcflags.HarnessPosture)
 
 	density := prompt.DensityFull
 	if guidanceRouterEnabled(reg, provider) {
@@ -231,7 +233,7 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 
 	r.Vary("posture", 20, true, func(cfg prompt.RouterConfig) string {
 		text := fmt.Sprintf("Posture: %s.", posture)
-		effect := flags.DescribePosture(posture)
+		effect := dcflags.DescribePosture(posture)
 		if !effect.Relaxed {
 			return text
 		}
@@ -324,7 +326,7 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 	// difference between it asking before acting and it acting alone, and a
 	// shorter prompt is not worth getting that backwards.
 	r.Vary("mode-guidance", 25, false, func(cfg prompt.RouterConfig) string {
-		if posture == flags.PostureYolo {
+		if posture == dcflags.PostureYolo {
 			if cfg.Density == prompt.DensityCompact {
 				return "YOLO Autonomous Mode:\n" +
 					"Execute decisively and autonomously. Explore, test hypotheses, and create structured\n" +

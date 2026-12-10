@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
 
 // failingFsync swaps one durability seam for the length of a test.
@@ -124,7 +124,7 @@ func TestPinnedWriteKeepsTheModeOfTheFileItReplaces(t *testing.T) {
 }
 
 func TestAFailedWriteThatMayHaveChangedTheFileStillClaimsIt(t *testing.T) {
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
 	const rel = "internal/helper.go"
 	if first := f.call("devcouncil_write_file", map[string]string{"path": rel, "content": "package internal\n"}); first.IsError {

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
 
 // These tests pin two owner/Fable decisions recorded in gitSpec's comment
@@ -30,8 +30,8 @@ func executableScript(t *testing.T, dir, name, body string) string {
 
 func TestGatedCommitKeepsTheOperatorsCommitSigning(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureYolo,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureYolo,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	outside := t.TempDir() // the fake signer and its marker stay out of the work tree
 	marker := filepath.Join(outside, "signed.marker")
@@ -64,8 +64,8 @@ func TestGatedCommitKeepsTheOperatorsCommitSigning(t *testing.T) {
 
 func TestGatedStageRunsTheOperatorsCleanFilter(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:      flags.PostureYolo,
-		flags.GrantsAgentCommands: "true",
+		dcflags.HarnessPosture:      dcflags.PostureYolo,
+		dcflags.GrantsAgentCommands: "true",
 	})
 	outside := t.TempDir()
 	marker := filepath.Join(outside, "filter.marker")

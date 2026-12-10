@@ -5,13 +5,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // Containment ships off, the operator can turn it on, and a spelling the
 // harness does not know is refused where it enters.
 func TestExecContainmentFlag(t *testing.T) {
-	reg := flags.New()
+	reg := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := reg.Define(harnessFlagDefs()...); err != nil {
 		t.Fatal(err)
 	}
@@ -24,14 +25,14 @@ func TestExecContainmentFlag(t *testing.T) {
 	if got := execContainmentMode(reg); got != execContainmentSecrets {
 		t.Errorf("configured mode = %q, want secrets", got)
 	}
-	bad := flags.New()
+	bad := flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))
 	if err := bad.Define(harnessFlagDefs()...); err != nil {
 		t.Fatal(err)
 	}
 	if err := bad.LoadConfig(map[string]string{execContainmentKey: "on"}); err == nil {
 		t.Error("an unknown mode was accepted")
 	}
-	if got := execContainmentMode(flags.New()); got != execContainmentOff {
+	if got := execContainmentMode(flagreg.New(flagreg.WithEnvPrefix(flags.EnvPrefix))); got != execContainmentOff {
 		t.Errorf("a registry without the key gave %q, want off", got)
 	}
 }

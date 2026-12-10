@@ -20,9 +20,11 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/bootstrap"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
+	"github.com/bharathvbcr/flagreg"
 )
 
 const usage = `manvi — the DevCouncil execution harness
@@ -454,7 +456,7 @@ func run(out, notes io.Writer, args []string) error {
 	// override, which is what doctor, `manvi flags`, and the WEAKENED list
 	// then report.
 	if yolo {
-		if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureYolo); err != nil {
+		if err := reg.Set(flagreg.Human, dcflags.HarnessPosture, dcflags.PostureYolo); err != nil {
 			return err
 		}
 	}
@@ -541,7 +543,7 @@ func run(out, notes io.Writer, args []string) error {
 	case "budget":
 		return budgetCommand(context.Background(), out, args[1:])
 	case "use", "global":
-		return runUse(out, reg, args[1:], func() (*flags.Registry, error) { return newRegistry(configPath()) })
+		return runUse(out, reg, args[1:], func() (*flagreg.Registry, error) { return newRegistry(configPath()) })
 	case "local":
 		return showLocal(context.Background(), out, reg, args[1:])
 	case "pull", "push", "issues":
@@ -641,7 +643,7 @@ func preparesRepository(args []string) bool {
 // operator who pointed MANVI_STORE_DB or MANVI_GRAPH outside the state
 // directory should not meet that decision as a failure from sqlite about a
 // directory the harness could have made.
-func scaffold(reg *flags.Registry) (bootstrap.Report, error) {
+func scaffold(reg *flagreg.Registry) (bootstrap.Report, error) {
 	on, _, err := reg.Bool(flags.HarnessInitEnabled)
 	if err != nil {
 		return bootstrap.Report{}, err

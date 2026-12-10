@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	dcflags "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -31,7 +31,7 @@ func zeros(n int) string { return strings.Repeat("\x00", n) }
 // still sends every binary through the window scan.
 func scanFixture(t *testing.T) *fixture {
 	t.Helper()
-	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f := newFixtureWith(t, map[string]string{dcflags.HarnessPosture: dcflags.PostureDev})
 	write(t, f.root, ".env", secretBody)
 	f.reg.deps.KnownSecret = func(string) bool { return false }
 	checkout(t, f)

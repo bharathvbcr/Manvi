@@ -10,9 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // showLocal answers "what can I run on this machine, and how do I run it".
@@ -29,7 +30,7 @@ import (
 // could actually drive a coding turn, and prints the lines that make one of
 // them the default. Nothing here is a catalogue — every field is either
 // something a server said or is marked as not having been said.
-func showLocal(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
+func showLocal(ctx context.Context, out io.Writer, reg *flagreg.Registry, args []string) error {
 	// Parsed by walking rather than by scanning for a prefix, so that the value
 	// of --timeout is consumed as a value. A prefix check rejected "5s" as an
 	// unknown option, and the test that was supposed to cover a malformed
@@ -254,7 +255,7 @@ func humanTokens(n int) string {
 // already local and whose server was found does not need to be told to export
 // what they exported, and a command that repeats settings back regardless is
 // one whose output stops being read.
-func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, servers []local.Server, pinned bool) {
+func reportHowToUse(ctx context.Context, out io.Writer, reg *flagreg.Registry, servers []local.Server, pinned bool) {
 	if !slices.ContainsFunc(servers, func(s local.Server) bool { return len(s.Models) > 0 || s.AuthRequired }) {
 		// Every server found is idle: each one's line says to pull or load a
 		// model, and there is nothing to run against yet.
@@ -390,7 +391,7 @@ func firstUsable(srv local.Server) string {
 // ':' and '.' but no whitespace, and a shell reading this with `read` or awk
 // should not have to strip anything. A failure to resolve is a non-zero exit
 // with the reason on the error, never a partial document.
-func resolveLocalSelection(ctx context.Context, out io.Writer, reg *flags.Registry, timeout time.Duration) error {
+func resolveLocalSelection(ctx context.Context, out io.Writer, reg *flagreg.Registry, timeout time.Duration) error {
 	resolver := credentials.NewResolver()
 
 	// io.Discard for the notes: the endpoint note is prose, and this document
@@ -439,7 +440,7 @@ func resolveLocalSelection(ctx context.Context, out io.Writer, reg *flags.Regist
 		return err
 	}
 	baseSource := "discovered"
-	if origin != flags.OriginDefault {
+	if origin != flagreg.OriginDefault {
 		baseSource = string(origin)
 	}
 

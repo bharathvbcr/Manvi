@@ -12,15 +12,16 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/flagreg"
 )
 
 // --- native tool surface ---
@@ -28,7 +29,7 @@ import (
 // nativeTools builds the DevCouncil tool surface over the same gate, store, and
 // grant ledger every other command uses. There is no separate wiring for the
 // CLI: `manvi tool` reaches exactly the code an agent reaches.
-func nativeTools(reg *flags.Registry) (*devcouncil.Registry, *tools.Registry, error) {
+func nativeTools(reg *flagreg.Registry) (*devcouncil.Registry, *tools.Registry, error) {
 	return nativeToolsWith(reg, nil)
 }
 
@@ -37,7 +38,7 @@ func nativeTools(reg *flags.Registry) (*devcouncil.Registry, *tools.Registry, er
 // A nil approver is the CLI's case and the headless case, and it is not a
 // degraded mode: with nothing attached, a soft block is refused exactly as it
 // was before this parameter existed.
-func nativeToolsWith(reg *flags.Registry, approver ui.Approver) (*devcouncil.Registry, *tools.Registry, error) {
+func nativeToolsWith(reg *flagreg.Registry, approver ui.Approver) (*devcouncil.Registry, *tools.Registry, error) {
 	return buildNativeTools(reg, approver, nil)
 }
 
@@ -56,13 +57,13 @@ func nativeToolsWith(reg *flags.Registry, approver ui.Approver) (*devcouncil.Reg
 // fits the work binding's alphabet and length; otherwise the Registry mints one.
 //
 // SECURITY IMPACT: see docs/WORKBENCH.md, "Owner decisions of 2026-11-07".
-func agentTools(reg *flags.Registry, approver ui.Approver, sessionID string) (*devcouncil.Registry, *tools.Registry, error) {
+func agentTools(reg *flagreg.Registry, approver ui.Approver, sessionID string) (*devcouncil.Registry, *tools.Registry, error) {
 	return buildNativeTools(reg, approver, devcouncil.WorkBindingFor(sessionID))
 }
 
 // buildNativeTools is the one constructor behind both. work is nil for every
 // surface that is not a model-driven session.
-func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcouncil.WorkBinding) (*devcouncil.Registry, *tools.Registry, error) {
+func buildNativeTools(reg *flagreg.Registry, approver ui.Approver, work *devcouncil.WorkBinding) (*devcouncil.Registry, *tools.Registry, error) {
 	g, subsystems, err := buildGate(reg)
 	if err != nil {
 		return nil, nil, err
@@ -172,7 +173,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 // default names a file most repositories do not have, and refusing to start
 // over the absence of a file this harness guessed at would break every run that
 // has never configured MCP at all.
-func buildMCP(reg *flags.Registry, root string) (*mcp.Manager, error) {
+func buildMCP(reg *flagreg.Registry, root string) (*mcp.Manager, error) {
 	on, origin, err := reg.Bool(flags.MCPEnabled)
 	if err != nil {
 		return nil, err
@@ -194,7 +195,7 @@ func buildMCP(reg *flags.Registry, root string) (*mcp.Manager, error) {
 	// that is only true while that stays the case.
 	if err := mgr.Discover(context.Background(), mcp.ConfigSource{
 		Path:     path,
-		Declared: pathOrigin != flags.OriginDefault,
+		Declared: pathOrigin != flagreg.OriginDefault,
 	}); err != nil {
 		return nil, fmt.Errorf("%s=%q (%s): %w", flags.MCPConfig, path, pathOrigin, err)
 	}
@@ -290,7 +291,7 @@ func harnessFor(pipeline *tools.Registry) (*subAgentRunner, harnessCapability) {
 // listTools prints the surface `manvi run` and the TUI offer a model, board
 // tools included: the documented tool counts are this list's length. Listing is
 // all it does; `manvi tool` builds without the board (see agentTools).
-func listTools(out io.Writer, reg *flags.Registry) error {
+func listTools(out io.Writer, reg *flagreg.Registry) error {
 	catalog, err := toolCatalog(reg)
 	if err != nil {
 		return err
@@ -317,7 +318,7 @@ type toolCatalogEntry struct {
 
 // toolCatalog is the surface listTools describes, one entry per tool, in the
 // pipeline's own order.
-func toolCatalog(reg *flags.Registry) ([]toolCatalogEntry, error) {
+func toolCatalog(reg *flagreg.Registry) ([]toolCatalogEntry, error) {
 	_, pipeline, err := agentTools(reg, nil, "")
 	if err != nil {
 		return nil, err
@@ -341,7 +342,7 @@ func toolCatalog(reg *flags.Registry) ([]toolCatalogEntry, error) {
 // toolsCommand is `manvi tools [--json]`. No argument prints the table; --json
 // prints the same catalog as one JSON array. Anything else is refused before
 // the tool surface is built, as `version` refuses an argument it does not know.
-func toolsCommand(out io.Writer, reg *flags.Registry, args []string) error {
+func toolsCommand(out io.Writer, reg *flagreg.Registry, args []string) error {
 	switch {
 	case len(args) == 0:
 		return listTools(out, reg)
