@@ -809,12 +809,160 @@ func TestReasoningOutsideToolCallMarkupIsStillStripped(t *testing.T) {
 	})
 
 	t.Run("a considered call inside a think block is not dispatched", func(t *testing.T) {
-		rec := RecoverFromText("<think>maybe "+call+"</think>no thanks", offered, false)
+		plainCall := `<tool_call><function=write><parameter=s>draft</parameter></function></tool_call>`
+		rec := RecoverFromText("<think>maybe "+plainCall+"</think>no thanks", offered, false)
 		if len(rec.Calls) != 0 {
 			t.Fatalf("dispatched %d call(s) the model only thought about", len(rec.Calls))
 		}
 		if rec.Text != "no thanks" {
 			t.Errorf("text = %q, want %q", rec.Text, "no thanks")
+		}
+		if rec.Reasoning != "maybe "+plainCall {
+			t.Errorf("reasoning = %q, want %q", rec.Reasoning, "maybe "+plainCall)
+		}
+
+		// A considered call inside <think> whose payload contains a literal
+		// "</think>" closes the think block early (cosmetic reasoning leak is
+		// preferred over letting an unclosed <tool_call> swallow the answer),
+		// and still dispatches no call because <tool_call> stayed in reasoning.
+		rec = RecoverFromText("<think>maybe "+call+"</think>no thanks", offered, false)
+		if len(rec.Calls) != 0 {
+			t.Fatalf("dispatched %d call(s) from a considered call containing </think>", len(rec.Calls))
+		}
+		if !strings.HasSuffix(rec.Text, "no thanks") {
+			t.Errorf("text = %q; visible answer was lost", rec.Text)
+		}
+	})
+}
+
+// An unclosed <tool_call> mention inside a think block must not suspend closing
+// think-tag matching. Otherwise the closing </think> (or </thought>), the
+// visible answer, and any real fallback tool call after it are all swallowed
+// into reasoning. Outside think blocks, <tool_call> payload protection still
+// applies so a literal </think> in a tool argument survives intact.
+func TestUnclosedToolCallInsideThinkDoesNotSwallowAnswer(t *testing.T) {
+	offered := []llm.ToolSchema{{
+		Name:        "write",
+		InputSchema: []byte(`{"type":"object","properties":{"s":{"type":"string"}}}`),
+	}}
+	realCall := `<tool_call><function=write><parameter=s>keep </think> this</parameter></function></tool_call>`
+	raw := "<think>I could emit <tool_call> here, actually never mind.</think>Here is the result." + realCall
+
+	t.Run("RecoverFromText preserves answer and fallback call", func(t *testing.T) {
+		rec := RecoverFromText(raw, offered, false)
+		if rec.Reasoning != "I could emit <tool_call> here, actually never mind." {
+			t.Errorf("reasoning = %q", rec.Reasoning)
+		}
+		if rec.Text != "Here is the result." {
+			t.Errorf("text = %q, want %q", rec.Text, "Here is the result.")
+		}
+		if rec.Reclassified {
+			t.Error("Reclassified = true; </think> inside real tool-call payload should remain protected")
+		}
+		if len(rec.Calls) != 1 {
+			t.Fatalf("expected 1 fallback call, got %d", len(rec.Calls))
+		}
+		if rec.Calls[0].Name != "write" {
+			t.Errorf("call name = %q, want %q", rec.Calls[0].Name, "write")
+		}
+		var args map[string]any
+		if err := json.Unmarshal([]byte(rec.Calls[0].Arguments), &args); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := args["s"].(string); got != "keep </think> this" {
+			t.Errorf("s = %q, want %q", got, "keep </think> this")
+		}
+	})
+
+	t.Run("thought tag closes after unclosed tool_call", func(t *testing.T) {
+		rec := RecoverFromText("<thought>mentioning <tool_call> in reasoning</thought>visible answer", offered, false)
+		if rec.Reasoning != "mentioning <tool_call> in reasoning" {
+			t.Errorf("reasoning = %q", rec.Reasoning)
+		}
+		if rec.Text != "visible answer" {
+			t.Errorf("text = %q, want %q", rec.Text, "visible answer")
+		}
+	})
+
+	t.Run("prefilled think closes after unclosed tool_call", func(t *testing.T) {
+		rec := RecoverFromText("mentioning <tool_call> in prefilled reasoning</think>visible answer", offered, true)
+		if rec.Reasoning != "mentioning <tool_call> in prefilled reasoning" {
+			t.Errorf("reasoning = %q", rec.Reasoning)
+		}
+		if rec.Text != "visible answer" {
+			t.Errorf("text = %q, want %q", rec.Text, "visible answer")
+		}
+	})
+
+	t.Run("SSE stream byte-by-byte matches whole-string recovery", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for i := 0; i < len(raw); i++ {
+				frame, _ := json.Marshal(map[string]any{
+					"choices": []any{map[string]any{
+						"index": 0,
+						"delta": map[string]any{"content": raw[i : i+1]},
+					}},
+				})
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", frame)
+			}
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		t.Cleanup(srv.Close)
+
+		a := New(Options{
+			Name:             "local",
+			BaseURL:          srv.URL,
+			TextToolFallback: true,
+			Validate:         func(llm.Request) error { return nil },
+			Header:           func() (http.Header, error) { return http.Header{}, nil },
+		})
+		s, err := a.Stream(context.Background(), llm.Request{Model: "qwen", Tools: offered})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		for {
+			if _, err := s.Next(); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+		}
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+
+		if got := resp.Message.Text(); got != "Here is the result." {
+			t.Errorf("Message.Text() = %q, want %q", got, "Here is the result.")
+		}
+		var reasoning strings.Builder
+		for _, b := range resp.Message.Content {
+			if rb, ok := b.(llm.ReasoningBlock); ok {
+				reasoning.WriteString(rb.Text)
+			}
+		}
+		if got := reasoning.String(); got != "I could emit <tool_call> here, actually never mind." {
+			t.Errorf("reasoning = %q", got)
+		}
+		if resp.Decoding.ReasoningReclassified {
+			t.Error("Decoding.ReasoningReclassified = true; </think> inside real tool-call payload should remain protected")
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 fallback call, got %d", len(calls))
+		}
+		if calls[0].Name != "write" {
+			t.Errorf("call name = %q, want %q", calls[0].Name, "write")
+		}
+		var args map[string]any
+		if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := args["s"].(string); got != "keep </think> this" {
+			t.Errorf("s = %q, want %q", got, "keep </think> this")
 		}
 	})
 }
