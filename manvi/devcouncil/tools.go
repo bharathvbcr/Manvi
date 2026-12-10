@@ -18,10 +18,12 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -577,10 +579,99 @@ func sharedTool(tl tools.Tool) tools.Tool {
 // --- helpers ---
 
 func decode(call tools.Call, into any) error {
-	if len(call.Arguments) == 0 {
+	raw := bytes.TrimSpace(call.Arguments)
+	if len(raw) == 0 {
 		return nil
 	}
-	return json.Unmarshal(call.Arguments, into)
+	if err := validateStrictJSONObject(raw); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(into); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data after JSON object")
+	}
+	return nil
+}
+
+// validateStrictJSONObject checks that raw is a single JSON object with no
+// duplicate keys (recursively) and no trailing tokens. Rejects null and
+// non-object payloads.
+func validateStrictJSONObject(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok != json.Delim('{') {
+		return errors.New("arguments must be a JSON object")
+	}
+	if err := validateObjectNoDuplicates(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data after JSON object")
+	}
+	return nil
+}
+
+func validateObjectNoDuplicates(dec *json.Decoder) error {
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected string key in JSON object")
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate key %q", key)
+		}
+		seen[key] = struct{}{}
+		if err := validateValueNoDuplicates(dec); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if endTok != json.Delim('}') {
+		return errors.New("expected closing brace for JSON object")
+	}
+	return nil
+}
+
+func validateValueNoDuplicates(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case json.Delim('{'):
+		return validateObjectNoDuplicates(dec)
+	case json.Delim('['):
+		for dec.More() {
+			if err := validateValueNoDuplicates(dec); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if endTok != json.Delim(']') {
+			return errors.New("expected closing bracket for JSON array")
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 func ok(payload any) tools.Result {

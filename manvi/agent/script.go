@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"regexp"
@@ -138,7 +137,7 @@ func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, ca
 		Script   string `json:"script"`
 		MaxCalls *int   `json:"max_calls"`
 	}
-	if err := json.Unmarshal(call.Arguments, &args); err != nil {
+	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
 		return tools.Errorf("bad arguments to %s: %v", tools.ScriptToolName, err)
 	}
 	if strings.TrimSpace(args.Script) == "" {

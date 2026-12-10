@@ -43,6 +43,9 @@ func (r *Registry) policyCheck(ctx context.Context, call tools.Call) tools.Resul
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.Path) == "" {
+		return tools.Errorf("path is required")
+	}
 	op := dc.OpWrite
 	switch args.Operation {
 	case "", "modify":

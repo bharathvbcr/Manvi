@@ -188,6 +188,9 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.Path) == "" {
+		return tools.Errorf("path is required")
+	}
 	if args.Offset < 0 || args.Limit < 0 {
 		return tools.Errorf("offset and limit must not be negative")
 	}
@@ -335,12 +338,19 @@ var afterCreatedCheck = func() {}
 
 func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
+		Path    string  `json:"path"`
+		Content *string `json:"content"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.Path) == "" {
+		return tools.Errorf("path is required")
+	}
+	if args.Content == nil {
+		return tools.Errorf("content is required")
+	}
+	content := *args.Content
 
 	// The lease is checked against the store on every write, not once at
 	// checkout. A lease can expire mid-turn, and a write authorised by a lease
@@ -408,7 +418,7 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 		return tools.Errorf("%v", err)
 	}
 	if pinned != nil {
-		if err := pinned.Write([]byte(args.Content), 0o644); err != nil {
+		if err := pinned.Write([]byte(content), 0o644); err != nil {
 			return writeFailure(decision.Target, "writing "+args.Path, err)
 		}
 	} else {
@@ -418,7 +428,7 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			return tools.Errorf("creating directory for %s: %v", args.Path, err)
 		}
-		if err := writeUnpinned(full, []byte(args.Content)); err != nil {
+		if err := writeUnpinned(full, []byte(content)); err != nil {
 			return writeFailure(decision.Target, "writing "+args.Path, err)
 		}
 	}
@@ -428,10 +438,10 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 	// because none of them changed a file and a checker handed a path that was
 	// never written would report on the wrong thing — or, worse, report a pass
 	// for a write the gate refused.
-	r.inspected.mark(normalized, sha256.Sum256([]byte(args.Content)))
+	r.inspected.mark(normalized, sha256.Sum256([]byte(content)))
 	result := annotate(
 		tools.Result{
-			Text:  fmt.Sprintf("wrote %s (%d bytes)", decision.Target, len(args.Content)),
+			Text:  fmt.Sprintf("wrote %s (%d bytes)", decision.Target, len(content)),
 			Wrote: []string{decision.Target},
 		},
 		decision)
@@ -1470,12 +1480,12 @@ func searchTargets(scope string, files []string, refused map[string]string) []st
 
 func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Path               string `json:"path"`
-		TargetContent      string `json:"target_content"`
-		ReplacementContent string `json:"replacement_content"`
-		StartLine          int    `json:"start_line,omitempty"`
-		EndLine            int    `json:"end_line,omitempty"`
-		AllowMultiple      bool   `json:"allow_multiple,omitempty"`
+		Path               string  `json:"path"`
+		TargetContent      string  `json:"target_content"`
+		ReplacementContent *string `json:"replacement_content"`
+		StartLine          int     `json:"start_line,omitempty"`
+		EndLine            int     `json:"end_line,omitempty"`
+		AllowMultiple      bool    `json:"allow_multiple,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -1486,6 +1496,10 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 	if args.TargetContent == "" {
 		return tools.Errorf("target_content is required")
 	}
+	if args.ReplacementContent == nil {
+		return tools.Errorf("replacement_content is required")
+	}
+	replacementContent := *args.ReplacementContent
 
 	task, refusal := r.authorisingTask(ctx, "patching")
 	if refusal != nil {
@@ -1575,9 +1589,9 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 
 		var replacedChunk string
 		if args.AllowMultiple {
-			replacedChunk = strings.ReplaceAll(chunk, args.TargetContent, args.ReplacementContent)
+			replacedChunk = strings.ReplaceAll(chunk, args.TargetContent, replacementContent)
 		} else {
-			replacedChunk = strings.Replace(chunk, args.TargetContent, args.ReplacementContent, 1)
+			replacedChunk = strings.Replace(chunk, args.TargetContent, replacementContent, 1)
 		}
 
 		var newLines []string
@@ -1600,9 +1614,9 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 		}
 
 		if args.AllowMultiple {
-			content = strings.ReplaceAll(content, args.TargetContent, args.ReplacementContent)
+			content = strings.ReplaceAll(content, args.TargetContent, replacementContent)
 		} else {
-			content = strings.Replace(content, args.TargetContent, args.ReplacementContent, 1)
+			content = strings.Replace(content, args.TargetContent, replacementContent, 1)
 		}
 	}
 
