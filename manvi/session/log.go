@@ -400,6 +400,10 @@ type Log struct {
 	// needed, and always for a chunk, which is never saved. It can be shorter
 	// than events, and is only ever extended.
 	enc []json.RawMessage
+
+	// dropCache caches already-recorded provenance drop keys for the current
+	// post-trim history (see provenance.go). Guarded by mu.
+	dropCache provenanceDropCache
 }
 
 // projection is DeriveMessages' answer, kept warm across appends. Guarded by
