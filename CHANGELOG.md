@@ -47,6 +47,12 @@ under **Unreleased** in the same commit as the code.
   pending-approval strip with resize and `Esc` cues for short panes
   (`area.H <= 6`); and guarded queued card promotion in `AgentView.PopApproval`
   against stray `Esc` presses.
+- `devcouncil_grep`: when the configured `dcgrep` binary advertises
+  `exclude_paths` support, searches with withheld files now run as a single
+  `dcgrep` invocation with exact refused paths excluded in the engine walker
+  before opening or counting, eliminating up to 512-subprocess partitioning and
+  the 512-target fan-out refusal on wide directories. Older `dcgrep` binaries
+  without `exclude_paths` fall back safely to partitioned search.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

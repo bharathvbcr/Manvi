@@ -115,6 +115,7 @@ if [ "$1" = search ]; then
   BODY=$(cat)
   LINK=0
   case "$BODY" in
+    *'"exclude_paths"'*) LINK=1 ;;
     *'"path":".",'*|*'"path":"."}'*) ;;
     *'"path":"'*) LINK=1 ;;
   esac
