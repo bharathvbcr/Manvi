@@ -1,6 +1,11 @@
 package serve
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -446,7 +452,8 @@ func (s *Server) evaluateHostWrite(
 	internal bool,
 	scope *HostScope,
 ) policy.Decision {
-	task := scope.task(op)
+	effectiveScope := s.mergeActiveBundleForFile(root, scope)
+	task := effectiveScope.task(op)
 	fileGate := policy.FileGate{
 		Root:           root,
 		Subsystems:     s.subsystemsFor(root),
@@ -462,7 +469,8 @@ func (s *Server) evaluateHostWrite(
 	d := fileGate.EvaluateFileChange(path, task, op, internal)
 	s.recordDegraded(d.Degraded)
 	if task != nil {
-		// The host declared a task model, so the demotion's own justification —
+		// The host declared a task model (or an active org policy bundle
+		// imposed forbidden_changes), so the demotion's own justification —
 		// "no task model in the embedding host" — is no longer true, and
 		// applying it anyway is the failure this guard exists to prevent.
 		//
@@ -645,6 +653,19 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	if !p.EnforceAllowlist && d.Rule != policy.RuleCommandRemotePush {
 		d = s.posture.demote(d, "serve.posture=host: allowlist not enforced (enforce_allowlist=false)")
 	}
+	// If an active org policy bundle declares allowed_commands, enforce it
+	// without relaxing hard rules or widening any stricter caller allowlist.
+	if active := s.bundleState.activeSnapshot(); active != nil && len(active.Bundle.AllowedCommands) > 0 && !d.Blocked() {
+		orgScope := &dc.Task{
+			ID:              "org-bundle:" + strings.TrimSpace(active.Bundle.ID),
+			Title:           "org policy bundle",
+			AllowedCommands: active.Bundle.AllowedCommands,
+		}
+		orgDecision := cmdGate.EvaluateCommand(p.Command, orgScope)
+		if orgDecision.Blocked() {
+			d = orgDecision
+		}
+	}
 	// A hard refusal for an unreadable construct — `cd`, a heredoc, a
 	// substitution — says the gate could not read the line, not that it forbids
 	// what the line does, and a host may treat it more gently. So, as in
@@ -755,5 +776,308 @@ func parseOperation(raw string) (dc.Operation, error) {
 		return dc.OpDelete, nil
 	default:
 		return "", fmt.Errorf("unknown file operation %q (want create, modify, delete, or write)", raw)
+	}
+}
+
+const (
+	policyBundleDomainPrefix = "gitpulse-policy-bundle/v1\x00"
+	maxPolicyBundleBytes     = 128 * 1024
+	maxPolicyBundleListItems = 128
+)
+
+// PolicyBundleRemoteControls mirrors the unified v2 PolicyBundleSpec
+// remote_controls section shared across Waylode Labs and Waylode Primary.
+type PolicyBundleRemoteControls struct {
+	RelayURL       string `json:"relay_url,omitempty"`
+	RemoteApproval string `json:"remote_approval,omitempty"`
+	AllowPTYInput  bool   `json:"allow_pty_input,omitempty"`
+}
+
+// PolicyBundleSpec is the unified v2 policy bundle schema enforced by Manvi.
+type PolicyBundleSpec struct {
+	ID               string                      `json:"id"`
+	Name             string                      `json:"name"`
+	Version          string                      `json:"version"`
+	AllowedCommands  []string                    `json:"allowed_commands,omitempty"`
+	ForbiddenChanges []string                    `json:"forbidden_changes,omitempty"`
+	SampleCommands   []string                    `json:"sample_commands,omitempty"`
+	SamplePaths      []string                    `json:"sample_paths,omitempty"`
+	RemoteControls   *PolicyBundleRemoteControls `json:"remote_controls,omitempty"`
+}
+
+// PolicyBundleLoadParams is the request payload for policy.bundle.load.
+type PolicyBundleLoadParams struct {
+	SpaceID            string `json:"space_id"`
+	Version            int64  `json:"version"`
+	BundleJSON         string `json:"bundle_json"`
+	SignatureB64       string `json:"signature_b64"`
+	SignerDeviceID     string `json:"signer_device_id"`
+	PinnedPublicKeyB64 string `json:"pinned_public_key_b64,omitempty"`
+	SHA256             string `json:"sha256,omitempty"`
+}
+
+// PolicyBundleStatusResult is returned by policy.bundle.load and
+// policy.bundle.status.
+type PolicyBundleStatusResult struct {
+	Active                bool   `json:"active"`
+	SpaceID               string `json:"space_id,omitempty"`
+	Version               int64  `json:"version,omitempty"`
+	BundleID              string `json:"bundle_id,omitempty"`
+	BundleName            string `json:"bundle_name,omitempty"`
+	BundleVersion         string `json:"bundle_version,omitempty"`
+	SignerDeviceID        string `json:"signer_device_id,omitempty"`
+	SignerFingerprint     string `json:"signer_fingerprint_sha256,omitempty"`
+	SHA256                string `json:"sha256,omitempty"`
+	AllowedCommandsCount  int    `json:"allowed_commands_count"`
+	ForbiddenChangesCount int    `json:"forbidden_changes_count"`
+	LoadedAt              string `json:"loaded_at,omitempty"`
+}
+
+type verifiedBundleRecord struct {
+	SpaceID           string
+	Version           int64
+	SignerDeviceID    string
+	SignerFingerprint string
+	SHA256            string
+	LoadedAt          string
+	Bundle            PolicyBundleSpec
+}
+
+type bundleVersionWatermark struct {
+	version int64
+	sha256  string
+}
+
+type policyBundleState struct {
+	mu         sync.RWMutex
+	pinnedKeys map[string]ed25519.PublicKey
+	watermarks map[string]bundleVersionWatermark
+	active     *verifiedBundleRecord
+}
+
+func newPolicyBundleState(pinned map[string][]byte) policyBundleState {
+	state := policyBundleState{
+		pinnedKeys: make(map[string]ed25519.PublicKey, len(pinned)),
+		watermarks: make(map[string]bundleVersionWatermark),
+	}
+	for spaceID, raw := range pinned {
+		if len(raw) == ed25519.PublicKeySize {
+			cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
+			copy(cp, raw)
+			state.pinnedKeys[spaceID] = cp
+		}
+	}
+	return state
+}
+
+func (b *policyBundleState) activeSnapshot() *verifiedBundleRecord {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.active == nil {
+		return nil
+	}
+	cp := *b.active
+	cp.Bundle.AllowedCommands = append([]string(nil), b.active.Bundle.AllowedCommands...)
+	cp.Bundle.ForbiddenChanges = append([]string(nil), b.active.Bundle.ForbiddenChanges...)
+	return &cp
+}
+
+func (s *Server) mergeActiveBundleForFile(root string, scope *HostScope) *HostScope {
+	active := s.bundleState.activeSnapshot()
+	if active == nil || len(active.Bundle.ForbiddenChanges) == 0 {
+		return scope
+	}
+	if scope == nil {
+		return &HostScope{
+			TaskID:           "org-bundle:" + strings.TrimSpace(active.Bundle.ID),
+			PlannedFiles:     []string{"**"},
+			ForbiddenChanges: append([]string(nil), active.Bundle.ForbiddenChanges...),
+			Worktree:         root,
+		}
+	}
+	merged := *scope
+	merged.ForbiddenChanges = append([]string(nil), scope.ForbiddenChanges...)
+	for _, pattern := range active.Bundle.ForbiddenChanges {
+		exists := false
+		for _, cur := range merged.ForbiddenChanges {
+			if cur == pattern {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			merged.ForbiddenChanges = append(merged.ForbiddenChanges, pattern)
+		}
+	}
+	return &merged
+}
+
+func policyBundleSigningMessage(spaceID string, version int64, sha256Hex string) []byte {
+	return []byte(fmt.Sprintf("%s%s\x00%d\x00%s", policyBundleDomainPrefix, spaceID, version, sha256Hex))
+}
+
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePolicyBundleSpec(spec *PolicyBundleSpec) error {
+	for _, check := range []struct {
+		name   string
+		val    string
+		maxLen int
+	}{
+		{"id", spec.ID, 80},
+		{"name", spec.Name, 120},
+		{"version", spec.Version, 40},
+	} {
+		trimmed := strings.TrimSpace(check.val)
+		if trimmed == "" || len(trimmed) > check.maxLen || hasControlRune(trimmed) {
+			return fmt.Errorf("policy bundle %s is invalid", check.name)
+		}
+	}
+	for _, list := range []struct {
+		name  string
+		items []string
+	}{
+		{"allowed_commands", spec.AllowedCommands},
+		{"forbidden_changes", spec.ForbiddenChanges},
+		{"sample_commands", spec.SampleCommands},
+		{"sample_paths", spec.SamplePaths},
+	} {
+		if len(list.items) > maxPolicyBundleListItems {
+			return fmt.Errorf("policy bundle %s exceeds maximum length", list.name)
+		}
+		for _, item := range list.items {
+			if len(item) > 512 || hasControlRune(item) {
+				return fmt.Errorf("policy bundle %s contains an invalid entry", list.name)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) loadPolicyBundle(raw json.RawMessage) (any, *Error) {
+	var p PolicyBundleLoadParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, badRequest("policy.bundle.load params: %v", err)
+	}
+	spaceID := strings.TrimSpace(p.SpaceID)
+	if spaceID == "" || len(spaceID) > 128 || hasControlRune(spaceID) {
+		return nil, badRequest("policy.bundle.load requires a valid space_id")
+	}
+	signerDeviceID := strings.TrimSpace(p.SignerDeviceID)
+	if signerDeviceID == "" || len(signerDeviceID) > 128 || hasControlRune(signerDeviceID) {
+		return nil, badRequest("policy.bundle.load requires a valid signer_device_id")
+	}
+	if p.Version <= 0 {
+		return nil, badRequest("policy.bundle.load requires a positive version")
+	}
+	if len(p.BundleJSON) == 0 || len(p.BundleJSON) > maxPolicyBundleBytes {
+		return nil, badRequest("policy.bundle.load bundle_json is empty or exceeds size limit")
+	}
+
+	var suppliedKey ed25519.PublicKey
+	if trimmedKey := strings.TrimSpace(p.PinnedPublicKeyB64); trimmedKey != "" {
+		decoded, err := base64.StdEncoding.DecodeString(trimmedKey)
+		if err != nil || len(decoded) != ed25519.PublicKeySize {
+			return nil, badRequest("policy.bundle.load pinned_public_key_b64 must be a base64-encoded 32-byte Ed25519 public key")
+		}
+		suppliedKey = ed25519.PublicKey(decoded)
+	}
+
+	s.bundleState.mu.Lock()
+	defer s.bundleState.mu.Unlock()
+
+	var verifyKey ed25519.PublicKey
+	if serverPinned, ok := s.bundleState.pinnedKeys[spaceID]; ok {
+		if len(suppliedKey) > 0 && !bytes.Equal(serverPinned, suppliedKey) {
+			return nil, badRequest("policy.bundle.load pinned_public_key_b64 does not match server-pinned org verifying key")
+		}
+		verifyKey = serverPinned
+	} else {
+		if len(suppliedKey) == 0 {
+			return nil, badRequest("policy.bundle.load requires a host-pinned Ed25519 verifying key")
+		}
+		verifyKey = suppliedKey
+	}
+
+	digest := sha256.Sum256([]byte(p.BundleJSON))
+	computedSHA := hex.EncodeToString(digest[:])
+	if wantSHA := strings.TrimSpace(p.SHA256); wantSHA != "" && !strings.EqualFold(wantSHA, computedSHA) {
+		return nil, badRequest("policy.bundle.load sha256 digest does not match bundle_json")
+	}
+
+	sigRaw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.SignatureB64))
+	if err != nil || len(sigRaw) != ed25519.SignatureSize {
+		return nil, badRequest("policy.bundle.load signature_b64 must be a base64-encoded 64-byte Ed25519 signature")
+	}
+	msg := policyBundleSigningMessage(spaceID, p.Version, computedSHA)
+	if !ed25519.Verify(verifyKey, msg, sigRaw) {
+		return nil, badRequest("policy.bundle.load Ed25519 signature verification failed")
+	}
+
+	var spec PolicyBundleSpec
+	if err := json.Unmarshal([]byte(p.BundleJSON), &spec); err != nil {
+		return nil, badRequest("policy.bundle.load bundle_json is malformed: %v", err)
+	}
+	if err := validatePolicyBundleSpec(&spec); err != nil {
+		return nil, badRequest("policy.bundle.load: %v", err)
+	}
+
+	if prev, ok := s.bundleState.watermarks[spaceID]; ok {
+		if p.Version < prev.version {
+			return nil, badRequest("policy.bundle.load version rollback refused: received v%d < last verified v%d", p.Version, prev.version)
+		}
+		if p.Version == prev.version && computedSHA != prev.sha256 {
+			return nil, badRequest("policy.bundle.load equivocation refused: v%d digest does not match previously verified bundle", p.Version)
+		}
+	}
+
+	keyFP := sha256.Sum256(verifyKey)
+	rec := &verifiedBundleRecord{
+		SpaceID:           spaceID,
+		Version:           p.Version,
+		SignerDeviceID:    signerDeviceID,
+		SignerFingerprint: hex.EncodeToString(keyFP[:]),
+		SHA256:            computedSHA,
+		LoadedAt:          time.Now().UTC().Format(time.RFC3339),
+		Bundle:            spec,
+	}
+	s.bundleState.watermarks[spaceID] = bundleVersionWatermark{
+		version: p.Version,
+		sha256:  computedSHA,
+	}
+	s.bundleState.active = rec
+
+	return rec.statusResult(), nil
+}
+
+func (s *Server) policyBundleStatus(_ json.RawMessage) (any, *Error) {
+	active := s.bundleState.activeSnapshot()
+	if active == nil {
+		return PolicyBundleStatusResult{Active: false}, nil
+	}
+	return active.statusResult(), nil
+}
+
+func (r *verifiedBundleRecord) statusResult() PolicyBundleStatusResult {
+	return PolicyBundleStatusResult{
+		Active:                true,
+		SpaceID:               r.SpaceID,
+		Version:               r.Version,
+		BundleID:              r.Bundle.ID,
+		BundleName:            r.Bundle.Name,
+		BundleVersion:         r.Bundle.Version,
+		SignerDeviceID:        r.SignerDeviceID,
+		SignerFingerprint:     r.SignerFingerprint,
+		SHA256:                r.SHA256,
+		AllowedCommandsCount:  len(r.Bundle.AllowedCommands),
+		ForbiddenChangesCount: len(r.Bundle.ForbiddenChanges),
+		LoadedAt:              r.LoadedAt,
 	}
 }

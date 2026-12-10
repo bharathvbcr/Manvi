@@ -10,6 +10,8 @@
       "governance.status",
       "hello",
       "local.scan",
+      "policy.bundle.load",
+      "policy.bundle.status",
       "policy.check.command",
       "policy.check.file",
       "serve.cancel"
@@ -112,6 +114,8 @@
     "harness.resolve": "reject",
     "hello": "ignore",
     "local.scan": "ignore",
+    "policy.bundle.load": "ignore",
+    "policy.bundle.status": "ignore",
     "policy.check.command": "ignore",
     "policy.check.file": "ignore",
     "serve.cancel": "ignore",
@@ -237,6 +241,14 @@
     "local.scan": {
       "params": "ScanParams",
       "result": "ScanResult"
+    },
+    "policy.bundle.load": {
+      "params": "PolicyBundleLoadParams",
+      "result": "PolicyBundleStatusResult"
+    },
+    "policy.bundle.status": {
+      "params": "RawJSON",
+      "result": "PolicyBundleStatusResult"
     },
     "policy.check.command": {
       "params": "CommandCheckParams",
@@ -2287,6 +2299,207 @@
         },
         "widened": {
           "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "PolicyBundleLoadParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "bundle_json": {
+          "type": "string",
+          "required": true
+        },
+        "pinned_public_key_b64": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "signature_b64": {
+          "type": "string",
+          "required": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": true
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleRemoteControls": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allow_pty_input": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "relay_url": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "remote_approval": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "PolicyBundleSpec": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allowed_commands": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "forbidden_changes": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "id": {
+          "type": "string",
+          "required": true
+        },
+        "name": {
+          "type": "string",
+          "required": true
+        },
+        "remote_controls": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "allow_pty_input": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
+            "relay_url": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "remote_approval": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
+        "sample_commands": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "sample_paths": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "version": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleStatusResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active": {
+          "type": "boolean",
+          "required": true
+        },
+        "allowed_commands_count": {
+          "type": "integer",
+          "required": true
+        },
+        "bundle_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "bundle_name": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "bundle_version": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "forbidden_changes_count": {
+          "type": "integer",
+          "required": true
+        },
+        "loaded_at": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "signer_fingerprint_sha256": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "space_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "version": {
+          "type": "integer",
           "required": false,
           "omitempty": true
         }

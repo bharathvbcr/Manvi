@@ -172,6 +172,10 @@ const (
 	// OpGovernanceStatus reports the server's authoritative governance summary
 	// (posture tier, strictness, weakened flags, degraded checks, active grants).
 	OpGovernanceStatus = "governance.status"
+	// OpPolicyBundleLoad verifies and activates a signed org policy bundle.
+	OpPolicyBundleLoad = "policy.bundle.load"
+	// OpPolicyBundleStatus reports the active verified org policy bundle state.
+	OpPolicyBundleStatus = "policy.bundle.status"
 	// OpCapabilityProbe reports a model's discovered dimensions and their
 	// provenance.
 	OpCapabilityProbe = "capability.probe"

@@ -41,25 +41,29 @@ var contractTypes = map[string]reflect.Type{
 	"RawJSON":  reflect.TypeFor[json.RawMessage](),
 	"OKResult": reflect.TypeFor[okResult](),
 	// Always-served core plane.
-	"HelloParams":            reflect.TypeFor[HelloParams](),
-	"HelloResult":            reflect.TypeFor[HelloResult](),
-	"GovernanceStatusParams": reflect.TypeFor[GovernanceStatusParams](),
-	"GovernanceSummary":      reflect.TypeFor[GovernanceSummary](),
-	"OpLimit":                reflect.TypeFor[OpLimit](),
-	"FileCheckParams":        reflect.TypeFor[FileCheckParams](),
-	"CommandCheckParams":     reflect.TypeFor[CommandCheckParams](),
-	"HostScope":              reflect.TypeFor[HostScope](),
-	"PolicyDecision":         reflect.TypeFor[policy.Decision](),
-	"ProbeParams":            reflect.TypeFor[ProbeParams](),
-	"ProbeResult":            reflect.TypeFor[ProbeResult](),
-	"ScanParams":             reflect.TypeFor[ScanParams](),
-	"ScanResult":             reflect.TypeFor[ScanResult](),
-	"PrepareParams":          reflect.TypeFor[PrepareParams](),
-	"PrepareResult":          reflect.TypeFor[PrepareResult](),
-	"SettleParams":           reflect.TypeFor[SettleParams](),
-	"SettleResult":           reflect.TypeFor[SettleResult](),
-	"ForgetParams":           reflect.TypeFor[ForgetParams](),
-	"ForgetResult":           reflect.TypeFor[ForgetResult](),
+	"HelloParams":                reflect.TypeFor[HelloParams](),
+	"HelloResult":                reflect.TypeFor[HelloResult](),
+	"GovernanceStatusParams":     reflect.TypeFor[GovernanceStatusParams](),
+	"GovernanceSummary":          reflect.TypeFor[GovernanceSummary](),
+	"OpLimit":                    reflect.TypeFor[OpLimit](),
+	"FileCheckParams":            reflect.TypeFor[FileCheckParams](),
+	"CommandCheckParams":         reflect.TypeFor[CommandCheckParams](),
+	"HostScope":                  reflect.TypeFor[HostScope](),
+	"PolicyBundleLoadParams":     reflect.TypeFor[PolicyBundleLoadParams](),
+	"PolicyBundleStatusResult":   reflect.TypeFor[PolicyBundleStatusResult](),
+	"PolicyBundleSpec":           reflect.TypeFor[PolicyBundleSpec](),
+	"PolicyBundleRemoteControls": reflect.TypeFor[PolicyBundleRemoteControls](),
+	"PolicyDecision":             reflect.TypeFor[policy.Decision](),
+	"ProbeParams":                reflect.TypeFor[ProbeParams](),
+	"ProbeResult":                reflect.TypeFor[ProbeResult](),
+	"ScanParams":                 reflect.TypeFor[ScanParams](),
+	"ScanResult":                 reflect.TypeFor[ScanResult](),
+	"PrepareParams":              reflect.TypeFor[PrepareParams](),
+	"PrepareResult":              reflect.TypeFor[PrepareResult](),
+	"SettleParams":               reflect.TypeFor[SettleParams](),
+	"SettleResult":               reflect.TypeFor[SettleResult](),
+	"ForgetParams":               reflect.TypeFor[ForgetParams](),
+	"ForgetResult":               reflect.TypeFor[ForgetResult](),
 	// Devmap plane.
 	"DevmapStatusParams": reflect.TypeFor[devmapStatusParams](),
 	"DevmapStatusResult": reflect.TypeFor[mapclient.Status](),
@@ -119,15 +123,17 @@ type contractOpSpec struct {
 	Passthrough string `json:"passthrough,omitempty"`
 }
 
-// contractOperations maps every Go-owned operation (all 10 always ops and all 26
+// contractOperations maps every Go-owned operation (all 12 always ops and all 26
 // Go-owned optional ops) to its parameter and result types. The remaining 58
 // passthrough work.* ops are added dynamically from store.WorkbenchMethods().
 var contractOperations = map[string]contractOpSpec{
-	// Always ops (10).
+	// Always ops (12).
 	OpHello:              {Params: "HelloParams", Result: "HelloResult"},
 	OpPolicyCheckFile:    {Params: "FileCheckParams", Result: "PolicyDecision"},
 	OpPolicyCheckCommand: {Params: "CommandCheckParams", Result: "PolicyDecision"},
 	OpGovernanceStatus:   {Params: "GovernanceStatusParams", Result: "GovernanceSummary"},
+	OpPolicyBundleLoad:   {Params: "PolicyBundleLoadParams", Result: "PolicyBundleStatusResult"},
+	OpPolicyBundleStatus: {Params: "RawJSON", Result: "PolicyBundleStatusResult"},
 	OpCapabilityProbe:    {Params: "ProbeParams", Result: "ProbeResult"},
 	OpLocalScan:          {Params: "ScanParams", Result: "ScanResult"},
 	OpChatPrepare:        {Params: "PrepareParams", Result: "PrepareResult"},
@@ -264,6 +270,8 @@ var opsIgnoringUnknownRequestFields = map[string]bool{
 	OpPolicyCheckFile:    true,
 	OpPolicyCheckCommand: true,
 	OpGovernanceStatus:   true,
+	OpPolicyBundleLoad:   true,
+	OpPolicyBundleStatus: true,
 	OpCapabilityProbe:    true,
 	OpLocalScan:          true,
 	OpChatPrepare:        true,
@@ -887,7 +895,7 @@ func TestDescribeTypeEnums(t *testing.T) {
 }
 
 // TestServeContractCoversAllOpsEnvelopesAndErrorCodes verifies that the
-// committed contract covers all 10 always ops, all Go-owned optional ops, all
+// committed contract covers all 12 always ops, all Go-owned optional ops, all
 // dc-store passthrough ops, Request/Response/Error envelopes, and every E_*
 // error code constant declared in manvi/serve/*.go.
 func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
@@ -907,9 +915,9 @@ func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
 		}
 	}
 
-	// All 10 always ops must have non-passthrough schemas.
-	if len(committed.Ops.Always) != 10 {
-		t.Errorf("ops.always count = %d, want 10: %v", len(committed.Ops.Always), committed.Ops.Always)
+	// All 12 always ops must have non-passthrough schemas.
+	if len(committed.Ops.Always) != 12 {
+		t.Errorf("ops.always count = %d, want 12: %v", len(committed.Ops.Always), committed.Ops.Always)
 	}
 	for _, op := range committed.Ops.Always {
 		spec, ok := committed.Operations[op]
