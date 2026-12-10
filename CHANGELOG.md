@@ -27,6 +27,13 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `mcp_call_tool`: split server-name and tool-name validation (`checkMCPServerName`
+  and `checkMCPToolName`) so slash-namespaced MCP and Open Plugin tool names
+  (such as `user-profile/update` and `org/repo/create_issue`) can be invoked and
+  evaluated against DevCouncil allowlist patterns (such as `mcp_call_tool srv/*`
+  or `mcp_call_tool srv/ns/*`), while continuing to reject `/` in `server_name`
+  and empty slash segments, `..` path-traversal segments, control characters,
+  and shell metacharacters in `tool_name`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

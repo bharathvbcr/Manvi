@@ -745,7 +745,7 @@ const (
 )
 
 // validName reports whether s is usable as a server name: the same set the
-// command gate accepts for a server in a target (devcouncil.checkMCPName), so a
+// command gate accepts for a server in a target (devcouncil.checkMCPServerName), so a
 // name that registers is a name that can be gated.
 func validName(s string) bool {
 	if s == "" || len(s) > maxToolNameLen {

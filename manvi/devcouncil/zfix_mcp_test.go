@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -292,5 +293,192 @@ func TestAnOversizedMCPReplyIsBoundedAndSaysSo(t *testing.T) {
 	// anything.
 	if text, note := renderMCPContent([]mcp.ContentBlock{{Type: "text", Text: "fine"}}); text != "fine" || note != "" {
 		t.Errorf("an ordinary reply was altered: %q %q", text, note)
+	}
+}
+
+func TestCheckMCPServerNameAndToolName(t *testing.T) {
+	validServers := []string{
+		"demo",
+		"srv_1-a.b:c",
+		strings.Repeat("a", 256),
+	}
+	for _, name := range validServers {
+		if err := checkMCPServerName(name); err != nil {
+			t.Errorf("checkMCPServerName(%q) unexpected error: %v", name, err)
+		}
+	}
+
+	invalidServers := []string{
+		"",
+		strings.Repeat("a", 257),
+		"demo/sub",
+		"/demo",
+		"demo/",
+		"demo; git status",
+		"demo && echo pwned",
+		"demo\nother",
+		"demo\x00",
+		"demo\x7f",
+	}
+	for _, name := range invalidServers {
+		if err := checkMCPServerName(name); err == nil {
+			t.Errorf("checkMCPServerName(%q) succeeded, want error", name)
+		}
+	}
+
+	validTools := []string{
+		"run_shell",
+		"user-profile/update",
+		"org/repo/create_issue",
+		"v1.0/ns:tool_name-1",
+		"foo..bar/baz",
+		strings.Repeat("a", 127) + "/" + strings.Repeat("b", 128),
+	}
+	for _, name := range validTools {
+		if err := checkMCPToolName(name); err != nil {
+			t.Errorf("checkMCPToolName(%q) unexpected error: %v", name, err)
+		}
+	}
+
+	invalidTools := []string{
+		"",
+		strings.Repeat("a", 257),
+		"/",
+		"/update",
+		"user-profile/",
+		"user-profile//update",
+		"..",
+		"../update",
+		"user-profile/..",
+		"user-profile/../update",
+		"user-profile/update && echo pwned",
+		"user-profile/update;id",
+		"user-profile/update|cat",
+		"user-profile/update$(whoami)",
+		"user-profile/update`id`",
+		"user-profile/update\nid",
+		"user-profile/update\x00",
+		"user-profile/update\x1b",
+		"user-profile/update\x7f",
+		"user-profile/update 'arg'",
+		`user-profile/update "arg"`,
+	}
+	for _, name := range invalidTools {
+		if err := checkMCPToolName(name); err == nil {
+			t.Errorf("checkMCPToolName(%q) succeeded, want error", name)
+		}
+	}
+}
+
+func TestMCPCallToolAllowsSlashNamespacedToolsUnderAllowlist(t *testing.T) {
+	t.Run("server wildcard allows slash-namespaced tools", func(t *testing.T) {
+		f := newFixtureRunner(t, &recordingRunner{})
+		marker := wireMCPStub(t, f)
+		testsupport.SeedTask(t, f.db, testsupport.TaskSeed{
+			ID:    "TASK-MCP-WILDCARD",
+			Title: "allow demo/*",
+			Scope: `{"planned_files":[{"path":"src/calc.go","allowed_change":"modify"}],"allowed_commands":["mcp_call_tool demo/*"]}`,
+		})
+		if out := f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-MCP-WILDCARD"}); out["acquired"] != true {
+			t.Fatalf("checkout = %v", out)
+		}
+
+		for _, toolName := range []string{"user-profile/update", "org/repo/create_issue"} {
+			res := f.call("mcp_call_tool", map[string]any{
+				"server_name": "demo",
+				"tool_name":   toolName,
+				"arguments":   map[string]any{},
+			})
+			if res.IsError {
+				t.Fatalf("mcp_call_tool demo/%s failed under demo/* allowlist: %s", toolName, res.Text)
+			}
+			if res.Blocked {
+				t.Errorf("mcp_call_tool demo/%s reported blocked: %+v", toolName, res)
+			}
+			if !strings.Contains(res.Text, "the tool ran") {
+				t.Errorf("mcp_call_tool demo/%s missing server reply: %s", toolName, res.Text)
+			}
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("expected MCP stub to be spawned: %v", err)
+		}
+	})
+
+	t.Run("namespace prefix wildcard allows matching namespace and blocks others", func(t *testing.T) {
+		f := newFixtureRunner(t, &recordingRunner{})
+		marker := wireMCPStub(t, f)
+		testsupport.SeedTask(t, f.db, testsupport.TaskSeed{
+			ID:    "TASK-MCP-NS",
+			Title: "allow demo/user-profile/*",
+			Scope: `{"planned_files":[{"path":"src/calc.go","allowed_change":"modify"}],"allowed_commands":["mcp_call_tool demo/user-profile/*"]}`,
+		})
+		if out := f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-MCP-NS"}); out["acquired"] != true {
+			t.Fatalf("checkout = %v", out)
+		}
+
+		denied := f.call("mcp_call_tool", map[string]any{
+			"server_name": "demo",
+			"tool_name":   "org/repo/create_issue",
+			"arguments":   map[string]any{},
+		})
+		if !denied.IsError || !denied.Blocked {
+			t.Fatalf("unlisted namespace tool should be blocked by policy gate: %+v", denied)
+		}
+		if !strings.Contains(denied.Text, "mcp_call_tool demo/org/repo/create_issue") {
+			t.Errorf("policy refusal does not name judged target: %s", denied.Text)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("MCP server was spawned for a policy-blocked slash-namespaced tool")
+		}
+
+		allowed := f.call("mcp_call_tool", map[string]any{
+			"server_name": "demo",
+			"tool_name":   "user-profile/update",
+			"arguments":   map[string]any{},
+		})
+		if allowed.IsError || allowed.Blocked {
+			t.Fatalf("allowed namespace tool failed: %+v", allowed)
+		}
+		if !strings.Contains(allowed.Text, "the tool ran") {
+			t.Errorf("allowed namespace tool missing server reply: %s", allowed.Text)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("expected MCP stub to be spawned: %v", err)
+		}
+	})
+}
+
+func TestMCPCallToolRejectsInvalidServerAndSlashToolNamesBeforeGate(t *testing.T) {
+	f := newFixtureFull(t, map[string]string{flags.HarnessPosture: flags.PostureYolo},
+		&recordingRunner{})
+	marker := wireMCPStub(t, f)
+
+	for _, bad := range []struct{ server, tool string }{
+		{"demo/sub", "user-profile/update"},
+		{"demo", "/update"},
+		{"demo", "user-profile/"},
+		{"demo", "user-profile//update"},
+		{"demo", ".."},
+		{"demo", "../update"},
+		{"demo", "user-profile/.."},
+		{"demo", "user-profile/../update"},
+		{"demo", "user-profile/update;id"},
+		{"demo", "user-profile/update\x00"},
+	} {
+		res := f.call("mcp_call_tool", map[string]any{
+			"server_name": bad.server,
+			"tool_name":   bad.tool,
+			"arguments":   map[string]any{},
+		})
+		if !res.IsError {
+			t.Errorf("server_name=%q tool_name=%q was accepted: %s", bad.server, bad.tool, res.Text)
+		}
+		if res.Blocked {
+			t.Errorf("server_name=%q tool_name=%q reached policy gate instead of failing validation: %+v",
+				bad.server, bad.tool, res)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("a call with an invalid server or tool name still reached the MCP server")
 	}
 }
