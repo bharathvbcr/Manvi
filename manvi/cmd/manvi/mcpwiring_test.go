@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -16,7 +16,7 @@ import (
 // registered on every run, and there was no way to turn them off.
 func TestMCPDisabledRefusesRatherThanAnsweringAsThoughItWereOn(t *testing.T) {
 	t.Chdir(t.TempDir())
-	reg := registryWith(t, map[string]string{flags.MCPEnabled: "false"})
+	reg := registryWith(t, map[string]string{manviflags.MCPEnabled: "false"})
 	_, pipeline, err := nativeToolsWith(reg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
@@ -29,7 +29,7 @@ func TestMCPDisabledRefusesRatherThanAnsweringAsThoughItWereOn(t *testing.T) {
 		t.Fatalf("mcp.enabled=false and mcp_list_tools answered %q — "+
 			"a subsystem that was switched off must not report the same result as one that ran", res.Text)
 	}
-	if !strings.Contains(res.Text, flags.MCPEnabled) {
+	if !strings.Contains(res.Text, manviflags.MCPEnabled) {
 		t.Errorf("the refusal does not name the setting responsible: %q", res.Text)
 	}
 }
@@ -48,7 +48,7 @@ func TestTheConfiguredMCPPathIsRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reg := registryWith(t, map[string]string{flags.MCPConfig: "config/servers.json"})
+	reg := registryWith(t, map[string]string{manviflags.MCPConfig: "config/servers.json"})
 	_, pipeline, err := nativeToolsWith(reg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
@@ -62,7 +62,7 @@ func TestTheConfiguredMCPPathIsRead(t *testing.T) {
 	})
 	if strings.Contains(res.Text, "is not registered") {
 		t.Fatalf("%s named a file declaring declared-server and the harness never read it: %q",
-			flags.MCPConfig, res.Text)
+			manviflags.MCPConfig, res.Text)
 	}
 }
 
@@ -71,9 +71,9 @@ func TestTheConfiguredMCPPathIsRead(t *testing.T) {
 // configuration with nothing in it gives.
 func TestAMissingConfiguredMCPPathIsRefused(t *testing.T) {
 	t.Chdir(t.TempDir())
-	reg := registryWith(t, map[string]string{flags.MCPConfig: "config/typo.json"})
+	reg := registryWith(t, map[string]string{manviflags.MCPConfig: "config/typo.json"})
 	if _, _, err := nativeToolsWith(reg, nil); err == nil {
-		t.Fatalf("%s named a file that does not exist and the harness started anyway", flags.MCPConfig)
+		t.Fatalf("%s named a file that does not exist and the harness started anyway", manviflags.MCPConfig)
 	} else if !strings.Contains(err.Error(), "config/typo.json") {
 		t.Errorf("the refusal does not name the path: %v", err)
 	}

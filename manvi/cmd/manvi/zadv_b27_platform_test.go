@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // Adversarial tests for b27-platform (41e38d29): what
@@ -20,8 +21,8 @@ func operatorEnvironment(t *testing.T) string {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", home+"/xdg")
-	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "local")
-	t.Setenv(flags.EnvKey(flags.LLMLocalMaxOutputTokens), "1234")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMDefaultProvider), "local")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalMaxOutputTokens), "1234")
 	for _, dir := range []string{home + "/.manvi", home + "/xdg/manvi", home + "/.config/manvi"} {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			t.Fatal(err)
@@ -43,7 +44,7 @@ func operatorEnvironment(t *testing.T) string {
 func TestAdvB27TheGuardsRegistryReadsNeitherTheEnvironmentNorAnyFile(t *testing.T) {
 	operatorEnvironment(t)
 	reg := registryWith(t, nil)
-	for _, key := range []string{flags.LLMDefaultProvider, flags.LLMLocalMaxOutputTokens} {
+	for _, key := range []string{manviflags.LLMDefaultProvider, manviflags.LLMLocalMaxOutputTokens} {
 		v, err := reg.Lookup(key)
 		if err != nil {
 			t.Fatal(err)
@@ -60,8 +61,8 @@ func TestAdvB27TheGuardsRegistryReadsNeitherTheEnvironmentNorAnyFile(t *testing.
 // from the absence of settings, not from the TUI ignoring them.
 func TestAdvB27AValidLocalConfigIsHonouredByTheTUIDefaultPath(t *testing.T) {
 	reqs := tuiTurn(t, truncatedThenDone(), map[string]string{
-		flags.LLMDefaultProvider:      "local",
-		flags.LLMLocalMaxOutputTokens: "1234",
+		manviflags.LLMDefaultProvider:      "local",
+		manviflags.LLMLocalMaxOutputTokens: "1234",
 	})
 	if len(reqs) == 0 {
 		t.Fatal("the model was never asked")
@@ -95,8 +96,8 @@ func advWriteFile(t *testing.T, path, body string) {
 func TestAdvB27ProductionRegistryHonoursAUserConfigFileAlone(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	unsetEnv(t, flags.EnvKey(flags.LLMDefaultProvider))
-	unsetEnv(t, flags.EnvKey(flags.LLMLocalMaxOutputTokens))
+	unsetEnv(t, manviflags.EnvKey(manviflags.LLMDefaultProvider))
+	unsetEnv(t, manviflags.EnvKey(manviflags.LLMLocalMaxOutputTokens))
 	user := filepath.Join(home, "user-config.yaml")
 	advWriteFile(t, user, "llm.provider.default: local\n")
 	t.Setenv(envUserConfig, user)
@@ -105,14 +106,14 @@ func TestAdvB27ProductionRegistryHonoursAUserConfigFileAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newRegistry: %v", err)
 	}
-	v, err := reg.Lookup(flags.LLMDefaultProvider)
+	v, err := reg.Lookup(manviflags.LLMDefaultProvider)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if v.Raw != "local" || v.Origin != flags.OriginConfig {
 		t.Fatalf("provider = %q from %v, want local from the config file", v.Raw, v.Origin)
 	}
-	want, _, err := reg.Int(flags.LLMLocalMaxOutputTokens)
+	want, _, err := reg.Int(manviflags.LLMLocalMaxOutputTokens)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,8 +128,8 @@ func TestAdvB27ProductionRegistryHonoursAUserConfigFileAlone(t *testing.T) {
 func TestAdvB27ProductionRegistryHonoursACapInTheRepositoryConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	unsetEnv(t, flags.EnvKey(flags.LLMDefaultProvider))
-	unsetEnv(t, flags.EnvKey(flags.LLMLocalMaxOutputTokens))
+	unsetEnv(t, manviflags.EnvKey(manviflags.LLMDefaultProvider))
+	unsetEnv(t, manviflags.EnvKey(manviflags.LLMLocalMaxOutputTokens))
 	user := filepath.Join(home, "user-config.yaml")
 	advWriteFile(t, user, "llm.provider.default: local\n")
 	t.Setenv(envUserConfig, user)
@@ -139,7 +140,7 @@ func TestAdvB27ProductionRegistryHonoursACapInTheRepositoryConfig(t *testing.T) 
 	if err != nil {
 		t.Fatalf("newRegistry: %v", err)
 	}
-	if v, _ := reg.Lookup(flags.LLMLocalMaxOutputTokens); v.Origin != flags.OriginConfig || v.Raw != "1234" {
+	if v, _ := reg.Lookup(manviflags.LLMLocalMaxOutputTokens); v.Origin != flags.OriginConfig || v.Raw != "1234" {
 		t.Fatalf("cap = %q from %v, want 1234 from the config layer", v.Raw, v.Origin)
 	}
 	if got := tuiMaxTokens(reg); got != 1234 {
@@ -153,14 +154,14 @@ func TestAdvB27ProductionRegistryHonoursACapInTheRepositoryConfig(t *testing.T) 
 func TestAdvB27ProductionRegistryHonoursTheEnvironmentAlone(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv(envUserConfig, filepath.Join(t.TempDir(), "absent.yaml"))
-	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "local")
-	t.Setenv(flags.EnvKey(flags.LLMLocalMaxOutputTokens), "1234")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMDefaultProvider), "local")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalMaxOutputTokens), "1234")
 	t.Chdir(t.TempDir())
 	reg, err := newRegistry("")
 	if err != nil {
 		t.Fatalf("newRegistry: %v", err)
 	}
-	if v, _ := reg.Lookup(flags.LLMDefaultProvider); v.Origin != flags.OriginEnv {
+	if v, _ := reg.Lookup(manviflags.LLMDefaultProvider); v.Origin != flags.OriginEnv {
 		t.Fatalf("provider origin = %v, want env", v.Origin)
 	}
 	if got := tuiMaxTokens(reg); got != 1234 {
@@ -177,8 +178,8 @@ func TestAdvB27ProductionRegistryHonoursTheEnvironmentAlone(t *testing.T) {
 func TestAdvB27AConfigJSONHoldingYAMLParsesWhenItIsTheUserConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	unsetEnv(t, flags.EnvKey(flags.LLMDefaultProvider))
-	unsetEnv(t, flags.EnvKey(flags.LLMLocalMaxOutputTokens))
+	unsetEnv(t, manviflags.EnvKey(manviflags.LLMDefaultProvider))
+	unsetEnv(t, manviflags.EnvKey(manviflags.LLMLocalMaxOutputTokens))
 	user := filepath.Join(home, "config.json")
 	advWriteFile(t, user, "llm.provider.default: local\n")
 	t.Setenv(envUserConfig, user)
@@ -187,7 +188,7 @@ func TestAdvB27AConfigJSONHoldingYAMLParsesWhenItIsTheUserConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newRegistry: %v", err)
 	}
-	if v, _ := reg.Lookup(flags.LLMDefaultProvider); v.Raw != "local" || v.Origin != flags.OriginConfig {
+	if v, _ := reg.Lookup(manviflags.LLMDefaultProvider); v.Raw != "local" || v.Origin != flags.OriginConfig {
 		t.Fatalf("provider = %q from %v, want local from config", v.Raw, v.Origin)
 	}
 }
@@ -204,7 +205,7 @@ func TestAdvB27TheGuardsConfigYAMLIsRefusedNamingTheCapKey(t *testing.T) {
 	if err == nil {
 		t.Fatal("the guard's config.yaml loaded as a user config")
 	}
-	if !strings.Contains(err.Error(), flags.LLMLocalMaxOutputTokens) {
-		t.Fatalf("the refusal does not name %s: %v", flags.LLMLocalMaxOutputTokens, err)
+	if !strings.Contains(err.Error(), manviflags.LLMLocalMaxOutputTokens) {
+		t.Fatalf("the refusal does not name %s: %v", manviflags.LLMLocalMaxOutputTokens, err)
 	}
 }

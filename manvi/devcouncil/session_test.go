@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -200,9 +201,9 @@ func TestAChildsOwnCheckoutIsReportedToTheFanOut(t *testing.T) {
 // reads as a control that is in force.
 func TestDelegationIsOffAtDepthZero(t *testing.T) {
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:          flags.PostureStrict,
-		flags.AgentsMaxSpawnDepth:     "0",
-		flags.SubagentsDynamicEnabled: "true",
+		flags.HarnessPosture:               flags.PostureStrict,
+		manviflags.AgentsMaxSpawnDepth:     "0",
+		manviflags.SubagentsDynamicEnabled: "true",
 	})
 
 	for _, tc := range []struct {
@@ -216,11 +217,11 @@ func TestDelegationIsOffAtDepthZero(t *testing.T) {
 	} {
 		res := f.call(tc.name, tc.args)
 		if !res.IsError {
-			t.Errorf("%s dispatched with %s=0: %q", tc.name, flags.AgentsMaxSpawnDepth, res.Text)
+			t.Errorf("%s dispatched with %s=0: %q", tc.name, manviflags.AgentsMaxSpawnDepth, res.Text)
 		}
-		if res.Rule != flags.AgentsMaxSpawnDepth {
+		if res.Rule != manviflags.AgentsMaxSpawnDepth {
 			t.Errorf("%s refused with rule %q, want %s — a refusal that does not name the setting "+
-				"leaves the model rewording and retrying", tc.name, res.Rule, flags.AgentsMaxSpawnDepth)
+				"leaves the model rewording and retrying", tc.name, res.Rule, manviflags.AgentsMaxSpawnDepth)
 		}
 	}
 }

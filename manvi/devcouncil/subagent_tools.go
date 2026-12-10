@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -795,7 +796,7 @@ func (r *Registry) manageSubagents(ctx context.Context, call tools.Call) tools.R
 // too would make this setting mean "no delegation at all" — which is what
 // agents.max_fanout is for.
 func (r *Registry) refuseDynamicRoles() *tools.Result {
-	if r.settingOn(flags.SubagentsDynamicEnabled, true) {
+	if r.settingOn(manviflags.SubagentsDynamicEnabled, true) {
 		return nil
 	}
 	available := make([]string, 0, 8)
@@ -811,11 +812,11 @@ func (r *Registry) refuseDynamicRoles() *tools.Result {
 		"defining subagent types at runtime is off: %s=false. Nothing was registered. "+
 			"The roles this harness already holds can still be dispatched by type_name (%s). "+
 			"Use one of those, or ask the operator to change the setting",
-		flags.SubagentsDynamicEnabled, strings.Join(available, ", "))
+		manviflags.SubagentsDynamicEnabled, strings.Join(available, ", "))
 	// The session log records why a call was refused, and "a setting said no"
 	// is a why. Without this the log holds an error string and nothing an
 	// operator could group or count.
-	res.Rule = flags.SubagentsDynamicEnabled
+	res.Rule = manviflags.SubagentsDynamicEnabled
 	return &res
 }
 
@@ -1418,7 +1419,7 @@ func (r *Registry) delegationBounds() (agents.Bounds, *tools.Result) {
 		// The reason, not the flag, when something other than the flag decided.
 		// A refusal citing agents.max_spawn_depth=0 to an operator who set it
 		// to 2 sends them to look at a setting that is not the cause.
-		cause := fmt.Sprintf("%s=%d", flags.AgentsMaxSpawnDepth, bounds.MaxDepth)
+		cause := fmt.Sprintf("%s=%d", manviflags.AgentsMaxSpawnDepth, bounds.MaxDepth)
 		if bounds.DepthReason != "" {
 			cause = bounds.DepthReason
 		}
@@ -1427,7 +1428,7 @@ func (r *Registry) delegationBounds() (agents.Bounds, *tools.Result) {
 				"Nothing was dispatched and no child ran — this is not a report of zero results. "+
 				"Carry out the work in this turn.",
 			cause)
-		res.Rule = flags.AgentsMaxSpawnDepth
+		res.Rule = manviflags.AgentsMaxSpawnDepth
 		return bounds, &res
 	}
 	return bounds, nil

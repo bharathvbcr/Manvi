@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // recorder is a releaser that records what it was asked to give back, and can
@@ -332,19 +333,19 @@ func TestAdaptiveFanoutLimit(t *testing.T) {
 func TestResolveBoundsIsTheOneReaderOfTheDelegationLimits(t *testing.T) {
 	// No registry: the catalogue's own defaults, not a number retyped at a
 	// call site.
-	if got := ResolveBounds(nil); got.MaxFanout != flags.DefaultAgentsMaxFanout ||
-		got.MaxDepth != flags.DefaultAgentsMaxSpawnDepth {
+	if got := ResolveBounds(nil); got.MaxFanout != manviflags.DefaultAgentsMaxFanout ||
+		got.MaxDepth != manviflags.DefaultAgentsMaxSpawnDepth {
 		t.Errorf("ResolveBounds(nil) = %+v, want the catalogue defaults %d/%d",
-			got, flags.DefaultAgentsMaxSpawnDepth, flags.DefaultAgentsMaxFanout)
+			got, manviflags.DefaultAgentsMaxSpawnDepth, manviflags.DefaultAgentsMaxFanout)
 	}
 
 	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	if err := manviflags.DefineAll(reg); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.LoadConfig(map[string]string{
-		flags.AgentsMaxFanout:     "5",
-		flags.AgentsMaxSpawnDepth: "1",
+		manviflags.AgentsMaxFanout:     "5",
+		manviflags.AgentsMaxSpawnDepth: "1",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +355,7 @@ func TestResolveBoundsIsTheOneReaderOfTheDelegationLimits(t *testing.T) {
 
 	// A local provider is narrowed on top of the setting, because the setting
 	// is a ceiling on intent and this is a ceiling on the hardware.
-	if err := reg.LoadConfig(map[string]string{flags.LLMDefaultProvider: "local"}); err != nil {
+	if err := reg.LoadConfig(map[string]string{manviflags.LLMDefaultProvider: "local"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := ResolveBounds(reg); got.MaxFanout != 2 {

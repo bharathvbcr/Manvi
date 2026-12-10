@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // persistedGrants reads the ledger file the way the next process will.
@@ -38,7 +39,7 @@ func persistedGrants(t *testing.T) []grants.Grant {
 // a truncate, so a crash cannot leave half a ledger for loadGrants to refuse.
 func TestARevokedGrantIsRevokedOnDisk(t *testing.T) {
 	defer setProjectRootForTest(t.TempDir())()
-	reg, err := flags.NewHarnessRegistry(configPath())
+	reg, err := manviflags.NewRegistry(configPath())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +83,7 @@ func TestARevokedGrantIsRevokedOnDisk(t *testing.T) {
 // to clear with `manvi allow`.
 func TestCheckRefusesAnOperandTheGateCannotVerifyAsAHardBlock(t *testing.T) {
 	defer setProjectRootForTest(t.TempDir())()
-	reg, err := flags.NewHarnessRegistry(configPath())
+	reg, err := manviflags.NewRegistry(configPath())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +126,7 @@ func TestWatchNamesALeaseTheStoreCouldNotRead(t *testing.T) {
 	if out, err := seedCmd.CombinedOutput(); err != nil {
 		t.Fatalf("seeding failed: %v %s", err, out)
 	}
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +146,7 @@ func TestWatchNamesALeaseTheStoreCouldNotRead(t *testing.T) {
 func TestLeaseAndWatchCloseTheStoreClientTheyBuild(t *testing.T) {
 	t.Setenv("MANVI_STORE_BINARY", testsupport.DCStore(t))
 	t.Setenv("MANVI_STORE_DB", filepath.Join(t.TempDir(), "state.sqlite"))
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,13 +6,14 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 func routerRegistry(t *testing.T, settings map[string]string) *flags.Registry {
 	t.Helper()
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,10 +46,10 @@ func sectionNames(t *testing.T, sources []prompt.Source) map[string]string {
 // pair-programming and YOLO guidance rather than condensing it.
 func TestCompactPromptKeepsEverySectionTheFullOneHas(t *testing.T) {
 	full := sectionNames(t, promptSources(
-		routerRegistry(t, map[string]string{flags.LLMLocalGuidanceRouter: "false"}),
+		routerRegistry(t, map[string]string{manviflags.LLMLocalGuidanceRouter: "false"}),
 		PromptOptions{Provider: local.Name, TaskToolsOffered: true}))
 	compact := sectionNames(t, promptSources(
-		routerRegistry(t, map[string]string{flags.LLMLocalGuidanceRouter: "true"}),
+		routerRegistry(t, map[string]string{manviflags.LLMLocalGuidanceRouter: "true"}),
 		PromptOptions{Provider: local.Name, TaskToolsOffered: true}))
 
 	for name := range full {
@@ -66,9 +67,9 @@ func TestCompactPromptKeepsEverySectionTheFullOneHas(t *testing.T) {
 func TestCompactPromptIsSmallerThanFull(t *testing.T) {
 	opts := PromptOptions{Provider: local.Name, TaskToolsOffered: true}
 	full, _, _ := assemblePromptReported(
-		routerRegistry(t, map[string]string{flags.LLMLocalGuidanceRouter: "false"}), opts)
+		routerRegistry(t, map[string]string{manviflags.LLMLocalGuidanceRouter: "false"}), opts)
 	compact, _, _ := assemblePromptReported(
-		routerRegistry(t, map[string]string{flags.LLMLocalGuidanceRouter: "true"}), opts)
+		routerRegistry(t, map[string]string{manviflags.LLMLocalGuidanceRouter: "true"}), opts)
 
 	fullTokens := prompt.EstimateTokens(full)
 	compactTokens := prompt.EstimateTokens(compact)
@@ -86,8 +87,8 @@ func TestModeGuidanceFollowsThePosture(t *testing.T) {
 	for _, density := range []string{"false", "true"} {
 		yolo := sectionNames(t, promptSources(
 			routerRegistry(t, map[string]string{
-				flags.HarnessPosture:         flags.PostureYolo,
-				flags.LLMLocalGuidanceRouter: density,
+				flags.HarnessPosture:              flags.PostureYolo,
+				manviflags.LLMLocalGuidanceRouter: density,
 			}),
 			PromptOptions{Provider: local.Name, TaskToolsOffered: true}))
 		if !strings.Contains(yolo["mode-guidance"], "YOLO") {
@@ -96,8 +97,8 @@ func TestModeGuidanceFollowsThePosture(t *testing.T) {
 
 		pair := sectionNames(t, promptSources(
 			routerRegistry(t, map[string]string{
-				flags.HarnessPosture:         flags.PostureStrict,
-				flags.LLMLocalGuidanceRouter: density,
+				flags.HarnessPosture:              flags.PostureStrict,
+				manviflags.LLMLocalGuidanceRouter: density,
 			}),
 			PromptOptions{Provider: local.Name, TaskToolsOffered: true}))
 		if !strings.Contains(pair["mode-guidance"], "Pair Programming") {
@@ -155,7 +156,7 @@ func TestABudgetDropsGuidanceBeforeRules(t *testing.T) {
 
 // The budget is a share of the declared window, and unbounded off local.
 func TestPromptTokenBudgetTracksTheContextWindow(t *testing.T) {
-	reg := routerRegistry(t, map[string]string{flags.LLMLocalContextWindow: "8192"})
+	reg := routerRegistry(t, map[string]string{manviflags.LLMLocalContextWindow: "8192"})
 	if got := promptTokenBudget(reg, local.Name); got != 8192/promptBudgetShare {
 		t.Errorf("budget = %d, want %d", got, 8192/promptBudgetShare)
 	}
@@ -202,7 +203,7 @@ func TestBothDensitiesCarryTheEngineeringPrinciples(t *testing.T) {
 		"current documentation",
 	}
 	for _, router := range []string{"false", "true"} {
-		reg := routerRegistry(t, map[string]string{flags.LLMLocalGuidanceRouter: router})
+		reg := routerRegistry(t, map[string]string{manviflags.LLMLocalGuidanceRouter: router})
 		text, _, faults := assemblePromptReported(reg,
 			PromptOptions{
 				Provider: local.Name, TaskToolsOffered: true,

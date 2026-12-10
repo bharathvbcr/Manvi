@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // Adversarial review of dh-5-reflect, attacks 5 and 7: the reflector as
@@ -15,7 +15,7 @@ import (
 // "unknown tool" to anything else a model names, and a model that loops on the
 // one tool it has is stopped by the sub-agent step ceiling.
 func TestAdvReflectorSurfaceAndStepCeilingHold(t *testing.T) {
-	flagReg, err := flags.NewHarnessRegistry("")
+	flagReg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

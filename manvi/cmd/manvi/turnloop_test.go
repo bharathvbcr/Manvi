@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -122,10 +123,10 @@ func TestTheTUITestRegistryReadsNeitherTheEnvironmentNorAnyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv(envUserConfig, user)
-	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "local")
-	t.Setenv(flags.EnvKey(flags.LLMLocalMaxOutputTokens), "1234")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMDefaultProvider), "local")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalMaxOutputTokens), "1234")
 	reg := registryWith(t, nil)
-	for _, key := range []string{flags.LLMDefaultProvider, flags.LLMLocalMaxOutputTokens} {
+	for _, key := range []string{manviflags.LLMDefaultProvider, manviflags.LLMLocalMaxOutputTokens} {
 		v, err := reg.Lookup(key)
 		if err != nil {
 			t.Fatal(err)

@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // showLocal answers "what can I run on this machine, and how do I run it".
@@ -64,7 +65,7 @@ func showLocal(ctx context.Context, out io.Writer, reg *flags.Registry, args []s
 		timeout = d
 	}
 
-	declared, origin, err := reg.String(flags.LLMLocalBaseURL)
+	declared, origin, err := reg.String(manviflags.LLMLocalBaseURL)
 	if err != nil {
 		return err
 	}
@@ -99,7 +100,7 @@ func showLocal(ctx context.Context, out io.Writer, reg *flags.Registry, args []s
 	_, _ = fmt.Fprintln(out)
 	if pinned {
 		_, _ = fmt.Fprintf(out, "  %s is set to %s (%s), so only that address was tried\n\n",
-			flags.EnvKey(flags.LLMLocalBaseURL), declared, origin)
+			manviflags.EnvKey(manviflags.LLMLocalBaseURL), declared, origin)
 	}
 
 	if len(servers) == 0 {
@@ -129,7 +130,7 @@ func reportNoLocalServers(out io.Writer, endpoints []local.Endpoint, pinned bool
 	}
 	_, _ = fmt.Fprintln(out)
 	_, _ = fmt.Fprintln(out, "  Start a server, or point the harness at one it does not guess:")
-	_, _ = fmt.Fprintf(out, "    export %s=http://127.0.0.1:PORT/v1\n", flags.EnvKey(flags.LLMLocalBaseURL))
+	_, _ = fmt.Fprintf(out, "    export %s=http://127.0.0.1:PORT/v1\n", manviflags.EnvKey(manviflags.LLMLocalBaseURL))
 }
 
 // reportServer renders one server and everything it said about its models.
@@ -260,8 +261,8 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 		// model, and there is nothing to run against yet.
 		return
 	}
-	provider, _, _ := reg.String(flags.LLMDefaultProvider)
-	model, modelOrigin, _ := reg.String(flags.LLMLocalModel)
+	provider, _, _ := reg.String(manviflags.LLMDefaultProvider)
+	model, modelOrigin, _ := reg.String(manviflags.LLMLocalModel)
 
 	needProvider := provider != local.Name
 
@@ -310,7 +311,7 @@ func reportHowToUse(ctx context.Context, out io.Writer, reg *flags.Registry, ser
 		return
 	case strings.TrimSpace(model) != "":
 		_, _ = fmt.Fprintf(out, "  %s is set to %s (%s)\n",
-			flags.EnvKey(flags.LLMLocalModel), model, modelOrigin)
+			manviflags.EnvKey(manviflags.LLMLocalModel), model, modelOrigin)
 	case sole != "":
 		_, _ = fmt.Fprintf(out, "  %s serves one usable model, so a run needs no model set: %s\n",
 			chosen.BaseURL, sole)
@@ -434,7 +435,7 @@ func resolveLocalSelection(ctx context.Context, out io.Writer, reg *flags.Regist
 		return &local.ErrNotServed{BaseURL: adapter.BaseURL(), Model: model, Served: served}
 	}
 
-	_, origin, err := reg.String(flags.LLMLocalBaseURL)
+	_, origin, err := reg.String(manviflags.LLMLocalBaseURL)
 	if err != nil {
 		return err
 	}

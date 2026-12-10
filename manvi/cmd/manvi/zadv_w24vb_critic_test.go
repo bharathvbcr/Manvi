@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -327,7 +328,7 @@ func TestZadv_w24vb_ConcurrentJudgementsOnTwoWorktrees(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

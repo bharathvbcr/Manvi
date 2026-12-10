@@ -10,6 +10,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -44,7 +45,7 @@ func watch(out io.Writer, reg *flags.Registry, args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	model, _, err := reg.String(flags.LLMDefaultProvider)
+	model, _, err := reg.String(manviflags.LLMDefaultProvider)
 	if err != nil {
 		return err
 	}

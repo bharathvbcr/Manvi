@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -431,7 +432,7 @@ func serveHarnessResolver(reg *flags.Registry) *serve.HarnessResolver {
 // refuses the ops that need one, and says why on notes. Every other provider
 // resolves as it did before this followed the run path.
 func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg *flags.Registry) (serve.EnhancementConfiguration, error) {
-	provider, _, err := reg.String(flags.LLMDefaultProvider)
+	provider, _, err := reg.String(manviflags.LLMDefaultProvider)
 	if err != nil {
 		return serve.EnhancementConfiguration{}, err
 	}
@@ -457,7 +458,7 @@ func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg
 	if model := strings.TrimSpace(os.Getenv("MANVI_MODEL")); model != "" {
 		configuration.Model, configuration.ModelSource = model, string(SourceEnv)
 	} else if provider == "local" {
-		model, _, err := reg.String(flags.LLMLocalModel)
+		model, _, err := reg.String(manviflags.LLMLocalModel)
 		if err != nil {
 			return serve.EnhancementConfiguration{}, err
 		}

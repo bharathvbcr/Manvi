@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // Errors callers branch on.
@@ -100,19 +101,19 @@ type Bounds struct {
 // see flags.Def.Max — so a value that reaches here has already been judged.
 func ResolveBounds(reg *flags.Registry) Bounds {
 	b := Bounds{
-		MaxDepth:  flags.DefaultAgentsMaxSpawnDepth,
-		MaxFanout: flags.DefaultAgentsMaxFanout,
+		MaxDepth:  manviflags.DefaultAgentsMaxSpawnDepth,
+		MaxFanout: manviflags.DefaultAgentsMaxFanout,
 	}
 	if reg == nil {
 		return b
 	}
-	if depth, _, err := reg.Int(flags.AgentsMaxSpawnDepth); err == nil && depth >= 0 {
+	if depth, _, err := reg.Int(manviflags.AgentsMaxSpawnDepth); err == nil && depth >= 0 {
 		b.MaxDepth = depth
 	}
-	if fanout, _, err := reg.Int(flags.AgentsMaxFanout); err == nil && fanout >= 1 {
+	if fanout, _, err := reg.Int(manviflags.AgentsMaxFanout); err == nil && fanout >= 1 {
 		b.MaxFanout = fanout
 	}
-	if provider, _, err := reg.String(flags.LLMDefaultProvider); err == nil {
+	if provider, _, err := reg.String(manviflags.LLMDefaultProvider); err == nil {
 		b.MaxFanout = AdaptiveFanoutLimit(provider, b.MaxFanout)
 		// A local session delegates nothing. Not "narrowly" — at all.
 		//

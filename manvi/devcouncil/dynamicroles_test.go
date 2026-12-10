@@ -7,6 +7,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // devcouncil_define_subagent lets a model invent role types at runtime: a name,
@@ -35,8 +36,8 @@ func roleFixture(t *testing.T, settings map[string]string, runner SubAgentRunner
 
 func dynamicOff() map[string]string {
 	return map[string]string{
-		flags.HarnessPosture:          flags.PostureStrict,
-		flags.SubagentsDynamicEnabled: "false",
+		flags.HarnessPosture:               flags.PostureStrict,
+		manviflags.SubagentsDynamicEnabled: "false",
 	}
 }
 
@@ -54,9 +55,9 @@ func TestDefiningARoleIsRefusedWhenDynamicSubagentsAreOff(t *testing.T) {
 		"system_prompt": "You audit things.",
 	})
 	if !res.IsError {
-		t.Fatalf("%s=false still defined a role: %s", flags.SubagentsDynamicEnabled, res.Text)
+		t.Fatalf("%s=false still defined a role: %s", manviflags.SubagentsDynamicEnabled, res.Text)
 	}
-	if !strings.Contains(res.Text, flags.SubagentsDynamicEnabled) {
+	if !strings.Contains(res.Text, manviflags.SubagentsDynamicEnabled) {
 		t.Errorf("the refusal does not name the setting that produced it: %q", res.Text)
 	}
 
@@ -88,7 +89,7 @@ func TestRedefiningABuiltInIsRefusedWhenDynamicSubagentsAreOff(t *testing.T) {
 	})
 	if !res.IsError {
 		t.Fatalf("%s=false allowed a built-in role to be rewritten: %s",
-			flags.SubagentsDynamicEnabled, res.Text)
+			manviflags.SubagentsDynamicEnabled, res.Text)
 	}
 	after, _ := roles.Get("critic")
 	if after.SystemPrompt != before.SystemPrompt {

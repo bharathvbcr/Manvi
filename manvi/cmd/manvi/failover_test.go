@@ -6,13 +6,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // downProvider serves its models and fails every request with err.
@@ -153,11 +153,11 @@ func TestAFallbackOnTheFailedProviderIsNotTried(t *testing.T) {
 }
 
 func TestATierFallbackMustNameItsProvider(t *testing.T) {
-	t.Setenv(flags.EnvKey(tierFallbackKey(agents.TierBasic)), "gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(tierFallbackKey(agents.TierBasic)), "gemini-4-hydrogen")
 	if _, err := resolveTiers(tierRegistry(t), anthropic.Name); err == nil || !strings.Contains(err.Error(), "provider/model") {
 		t.Fatalf("a bare fallback = %v; want it refused", err)
 	}
-	t.Setenv(flags.EnvKey(tierFallbackKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(tierFallbackKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
 	table, err := checkTiers(tierRegistry(t), anthropic.Name)
 	if err != nil {
 		t.Fatal(err)

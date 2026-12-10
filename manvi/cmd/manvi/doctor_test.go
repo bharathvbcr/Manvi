@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // TestDoctorSplitsRepoAndUserConfig verifies that user-config keys
@@ -26,7 +27,7 @@ func TestDoctorSplitsRepoAndUserConfig(t *testing.T) {
 	t.Setenv(envUserConfig, userCfg)
 	t.Setenv("MANVI_MODEL", "")
 	// Point local URL at a closed port so doctor never hits a real local server.
-	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
 
 	reg, err := newRegistry(configPath())
 	if err != nil {
@@ -54,16 +55,16 @@ func TestDoctorSplitsRepoAndUserConfig(t *testing.T) {
 func TestDoctorReportsActiveProviderModelAndCloudReasoning(t *testing.T) {
 	isolatedUserConfig(t)
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
 
 	reg, err := newRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
+	if err := reg.Set(flags.Human, manviflags.LLMDefaultProvider, "anthropic"); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMLocalSupportsReasoning, "false"); err != nil {
+	if err := reg.Set(flags.Human, manviflags.LLMLocalSupportsReasoning, "false"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -86,7 +87,7 @@ func TestDoctorReportsActiveProviderModelAndCloudReasoning(t *testing.T) {
 	}
 
 	// Setting llm.effort on Anthropic should report the requested effort.
-	if err := reg.Set(flags.Human, flags.LLMEffort, "high"); err != nil {
+	if err := reg.Set(flags.Human, manviflags.LLMEffort, "high"); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()
@@ -120,7 +121,7 @@ func TestDoctorAnthropicAccountsHint(t *testing.T) {
 	}
 	providersEnv(t, "", "")
 	isolatedUserConfig(t)
-	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
 
 	reg, err := newRegistry("")
 	if err != nil {

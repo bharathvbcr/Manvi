@@ -6,11 +6,12 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 func doctorText(t *testing.T, set map[string]string) string {
 	t.Helper()
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,9 +39,9 @@ func doctorText(t *testing.T, set map[string]string) string {
 // than as written.
 func TestDoctorReportsReasoningAsRequestedNotAsPermitted(t *testing.T) {
 	on := doctorText(t, map[string]string{
-		flags.LLMDefaultProvider:        "local",
-		flags.LLMLocalSupportsReasoning: "true",
-		flags.LLMEffort:                 "low",
+		manviflags.LLMDefaultProvider:        "local",
+		manviflags.LLMLocalSupportsReasoning: "true",
+		manviflags.LLMEffort:                 "low",
 	})
 	if !strings.Contains(on, "reasoning requested at effort \"low\"") {
 		t.Errorf("doctor did not report reasoning as requested:\n%s", on)
@@ -48,19 +49,19 @@ func TestDoctorReportsReasoningAsRequestedNotAsPermitted(t *testing.T) {
 
 	// The trap: permitted, never asked for.
 	half := doctorText(t, map[string]string{
-		flags.LLMDefaultProvider:        "local",
-		flags.LLMLocalSupportsReasoning: "true",
+		manviflags.LLMDefaultProvider:        "local",
+		manviflags.LLMLocalSupportsReasoning: "true",
 	})
 	if !strings.Contains(half, "not requested") {
 		t.Errorf("doctor reported a no-op reasoning setting as if it were working:\n%s", half)
 	}
-	if !strings.Contains(half, flags.LLMEffort) {
+	if !strings.Contains(half, manviflags.LLMEffort) {
 		t.Errorf("doctor did not name the setting that would fix it:\n%s", half)
 	}
 
 	off := doctorText(t, map[string]string{
-		flags.LLMDefaultProvider:        "local",
-		flags.LLMLocalSupportsReasoning: "false",
+		manviflags.LLMDefaultProvider:        "local",
+		manviflags.LLMLocalSupportsReasoning: "false",
 	})
 	if !strings.Contains(off, "reasoning off") {
 		t.Errorf("doctor did not report reasoning as off:\n%s", off)

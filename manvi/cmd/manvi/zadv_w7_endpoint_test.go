@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // Adversarial tests for the repository refusal of endpoint and provider keys.
@@ -108,7 +109,7 @@ func zadvWantUserConfigRefused(t *testing.T, repo string) {
 	}
 	reg, err := newRegistry(cfg)
 	if err == nil {
-		got, origin, _ := reg.String(flags.LLMXAIBaseURL)
+		got, origin, _ := reg.String(manviflags.LLMXAIBaseURL)
 		t.Fatalf("a user config that resolves into the repository was read: llm.xai.base_url=%q from %s", got, origin)
 	}
 }
@@ -230,7 +231,7 @@ func TestZAdvRepositoryConfigSymlinkToEndpointFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if reg, err := newRegistry(cfg); err == nil {
-		got, origin, _ := reg.String(flags.LLMXAIBaseURL)
+		got, origin, _ := reg.String(manviflags.LLMXAIBaseURL)
 		t.Fatalf("symlinked config accepted: %q from %s", got, origin)
 	}
 }
@@ -288,7 +289,7 @@ func TestZAdvRepositoryConfigSwapBetweenReads(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if got, origin, _ := reg.String(flags.LLMXAIBaseURL); origin != flags.OriginDefault {
+		if got, origin, _ := reg.String(manviflags.LLMXAIBaseURL); origin != flags.OriginDefault {
 			t.Fatalf("after %d attempts the registry took %q from %s", n, got, origin)
 		}
 	}

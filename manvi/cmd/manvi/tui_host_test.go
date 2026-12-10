@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -107,7 +107,7 @@ func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
 // offer the /settings pointer that belongs to reading the table.
 func TestASlashFlagsSetAppliesTheChange(t *testing.T) {
 	h, sink := commandHost(t)
-	if err := h.Command(context.Background(), "S1", "flags", "set "+flags.LLMLocalTemperature+" 0.2"); err != nil {
+	if err := h.Command(context.Background(), "S1", "flags", "set "+manviflags.LLMLocalTemperature+" 0.2"); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := kinds(sink.events), []ui.Kind{ui.KindToolStart, ui.KindToolResult, ui.KindNotice}; !sameKinds(got, want) {
@@ -116,8 +116,8 @@ func TestASlashFlagsSetAppliesTheChange(t *testing.T) {
 	if notice := sink.events[2].Text; strings.Contains(notice, "/settings opens") {
 		t.Errorf("a set was followed by the read-only pointer rather than the change notice: %q", notice)
 	}
-	if v, _, err := h.reg.String(flags.LLMLocalTemperature); err != nil || v != "0.2" {
-		t.Errorf("%s = %q, %v after the set", flags.LLMLocalTemperature, v, err)
+	if v, _, err := h.reg.String(manviflags.LLMLocalTemperature); err != nil || v != "0.2" {
+		t.Errorf("%s = %q, %v after the set", manviflags.LLMLocalTemperature, v, err)
 	}
 }
 

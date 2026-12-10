@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -125,12 +126,12 @@ func TestEffortReachesTheSessionOnlyWhenTheModelAcceptsIt(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			reg, err := flags.NewHarnessRegistry("")
+			reg, err := manviflags.NewRegistry("")
 			if err != nil {
 				t.Fatalf("registry: %v", err)
 			}
 			if c.effort != "" {
-				if err := reg.Set(flags.Human, flags.LLMEffort, c.effort); err != nil {
+				if err := reg.Set(flags.Human, manviflags.LLMEffort, c.effort); err != nil {
 					t.Fatalf("set effort: %v", err)
 				}
 			}
@@ -334,7 +335,7 @@ func TestBareCommandLaunchesTUI(t *testing.T) {
 }
 
 func TestHarnessHostCommandsAreComplete(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatalf("NewHarnessRegistry: %v", err)
 	}
@@ -410,9 +411,9 @@ func TestTUISlashCommandsNewParityAndLogoBlocks(t *testing.T) {
 func TestMaxStepsMalformedValuesAreRefusedAtBootNotReinterpreted(t *testing.T) {
 	for _, raw := range []string{"12x", "1e3", "1 000", "0x10", "1_0", " 12 x", "abc", "12.5"} {
 		t.Run(raw, func(t *testing.T) {
-			t.Setenv(flags.EnvKey(flags.MaxSteps), raw)
-			reg := flags.New()
-			if err := flags.DefineHarnessFlags(reg); err != nil {
+			t.Setenv(manviflags.EnvKey(manviflags.MaxSteps), raw)
+			reg := flags.New(flags.WithEnvPrefix(manviflags.EnvPrefix))
+			if err := manviflags.DefineAll(reg); err != nil {
 				t.Fatal(err)
 			}
 			err := reg.LoadEnv()
@@ -432,7 +433,7 @@ func TestMaxStepsMalformedValuesAreRefusedAtBootNotReinterpreted(t *testing.T) {
 func TestMaxStepsHonoursAWellFormedValue(t *testing.T) {
 	for raw, want := range map[string]int{"1": 1, "24": 24, "1000": 1000} {
 		t.Run(raw, func(t *testing.T) {
-			if got := maxSteps(registryWith(t, map[string]string{flags.MaxSteps: raw})); got != want {
+			if got := maxSteps(registryWith(t, map[string]string{manviflags.MaxSteps: raw})); got != want {
 				t.Fatalf("max_steps=%q gave %d, want %d", raw, got, want)
 			}
 		})
@@ -444,12 +445,12 @@ func TestMaxStepsHonoursAWellFormedValue(t *testing.T) {
 // could not set it, and `manvi flags` could not say where the value in force
 // came from.
 func TestMaxStepsIsReadableFromEveryLayer(t *testing.T) {
-	t.Setenv(flags.EnvKey(flags.MaxSteps), "321")
-	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	t.Setenv(manviflags.EnvKey(manviflags.MaxSteps), "321")
+	reg := flags.New(flags.WithEnvPrefix(manviflags.EnvPrefix))
+	if err := manviflags.DefineAll(reg); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.LoadConfig(map[string]string{flags.MaxSteps: "123"}); err != nil {
+	if err := reg.LoadConfig(map[string]string{manviflags.MaxSteps: "123"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.LoadEnv(); err != nil {
@@ -458,7 +459,7 @@ func TestMaxStepsIsReadableFromEveryLayer(t *testing.T) {
 	if got := maxSteps(reg); got != 321 {
 		t.Fatalf("maxSteps = %d, want the environment layer's 321 to beat the config's 123", got)
 	}
-	v, err := reg.Lookup(flags.MaxSteps)
+	v, err := reg.Lookup(manviflags.MaxSteps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,9 +476,9 @@ func TestMaxStepsIsReadableFromEveryLayer(t *testing.T) {
 func TestMaxStepsNonPositiveUsesTheShippedCeiling(t *testing.T) {
 	for _, raw := range []string{"0", "-1", "-500"} {
 		t.Run(raw, func(t *testing.T) {
-			got := maxSteps(registryWith(t, map[string]string{flags.MaxSteps: raw}))
-			if got != flags.DefaultMaxSteps {
-				t.Fatalf("max_steps=%q gave %d, want the shipped %d", raw, got, flags.DefaultMaxSteps)
+			got := maxSteps(registryWith(t, map[string]string{manviflags.MaxSteps: raw}))
+			if got != manviflags.DefaultMaxSteps {
+				t.Fatalf("max_steps=%q gave %d, want the shipped %d", raw, got, manviflags.DefaultMaxSteps)
 			}
 		})
 	}
@@ -485,8 +486,8 @@ func TestMaxStepsNonPositiveUsesTheShippedCeiling(t *testing.T) {
 
 // TestMaxStepsDefaultIsTheShippedCeiling.
 func TestMaxStepsDefaultIsTheShippedCeiling(t *testing.T) {
-	if got := maxSteps(newTestRegistry(t)); got != flags.DefaultMaxSteps {
-		t.Fatalf("maxSteps = %d, want %d", got, flags.DefaultMaxSteps)
+	if got := maxSteps(newTestRegistry(t)); got != manviflags.DefaultMaxSteps {
+		t.Fatalf("maxSteps = %d, want %d", got, manviflags.DefaultMaxSteps)
 	}
 }
 

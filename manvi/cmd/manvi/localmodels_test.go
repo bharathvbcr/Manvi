@@ -12,6 +12,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // Every test here pins llm.local.base_url through the config layer, which makes
@@ -57,7 +58,7 @@ func fakeOllama(t *testing.T, caps map[string][]string) *httptest.Server {
 
 func pinnedTo(t *testing.T, baseURL string) *flags.Registry {
 	t.Helper()
-	return registryWith(t, map[string]string{flags.LLMLocalBaseURL: baseURL})
+	return registryWith(t, map[string]string{manviflags.LLMLocalBaseURL: baseURL})
 }
 
 // TestLocalListsWhatAServerServesAndWhatCannotRunATurn is the command's whole
@@ -104,7 +105,7 @@ func TestLocalSaysTheCheckRanWhenNothingAnswered(t *testing.T) {
 	if !strings.Contains(got, "http://127.0.0.1:1/v1") {
 		t.Errorf("the address that was tried is not named:\n%s", got)
 	}
-	if !strings.Contains(got, flags.EnvKey(flags.LLMLocalBaseURL)) {
+	if !strings.Contains(got, manviflags.EnvKey(manviflags.LLMLocalBaseURL)) {
 		t.Errorf("the output does not say how to point the harness elsewhere:\n%s", got)
 	}
 }
@@ -258,7 +259,7 @@ func TestSeveralUsableModelsStillRefuses(t *testing.T) {
 		t.Fatal("the harness chose between two usable models")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, flags.EnvKey(flags.LLMLocalModel)) {
+	if !strings.Contains(msg, manviflags.EnvKey(manviflags.LLMLocalModel)) {
 		t.Errorf("the refusal does not name the setting that resolves it: %v", err)
 	}
 	for _, want := range []string{"qwen3.8:27b-mlx", "gemma4:31b-mlx"} {
@@ -298,8 +299,8 @@ func TestAnExplicitModelSettingBeatsDiscovery(t *testing.T) {
 	t.Setenv("MANVI_MODEL", "")
 	srv := fakeOllama(t, map[string][]string{"qwen3.8:27b-mlx": {"completion", "tools"}})
 	reg := registryWith(t, map[string]string{
-		flags.LLMLocalBaseURL: srv.URL + "/v1",
-		flags.LLMLocalModel:   "chosen-by-hand",
+		manviflags.LLMLocalBaseURL: srv.URL + "/v1",
+		manviflags.LLMLocalModel:   "chosen-by-hand",
 	})
 	provider, err := buildProvider(context.Background(), local.Name, reg, credentials.NewResolver(), nil, "")
 	if err != nil {
@@ -487,8 +488,8 @@ func TestResolveReportsProvenanceNotJustValues(t *testing.T) {
 func TestResolveRefusesAModelTheResolvedServerDoesNotServe(t *testing.T) {
 	srv := fakeOllama(t, map[string][]string{"served:7b": {"completion", "tools"}})
 	reg := registryWith(t, map[string]string{
-		flags.LLMLocalBaseURL: srv.URL + "/v1",
-		flags.LLMLocalModel:   "on-some-other-server:7b",
+		manviflags.LLMLocalBaseURL: srv.URL + "/v1",
+		manviflags.LLMLocalModel:   "on-some-other-server:7b",
 	})
 	var out bytes.Buffer
 	err := showLocal(context.Background(), &out, reg, []string{"--resolve"})
@@ -513,8 +514,8 @@ func TestResolveStillAcceptsAServedNamedModel(t *testing.T) {
 		"b:7b": {"completion", "tools"},
 	})
 	reg := registryWith(t, map[string]string{
-		flags.LLMLocalBaseURL: srv.URL + "/v1",
-		flags.LLMLocalModel:   "b:7b",
+		manviflags.LLMLocalBaseURL: srv.URL + "/v1",
+		manviflags.LLMLocalModel:   "b:7b",
 	})
 	var out bytes.Buffer
 	if err := showLocal(context.Background(), &out, reg, []string{"--resolve"}); err != nil {
@@ -559,8 +560,8 @@ func TestPreferredModelOverridesEnvWhenSettlingEndpoints(t *testing.T) {
 func TestLocalEmptyServerDoesNotAdviseProbingEvenWhenRepoSetsModel(t *testing.T) {
 	srv := fakeOllama(t, map[string][]string{})
 	reg := registryWith(t, map[string]string{
-		flags.LLMLocalBaseURL: srv.URL + "/v1",
-		flags.LLMLocalModel:   "qwen3.8:27b-mlx",
+		manviflags.LLMLocalBaseURL: srv.URL + "/v1",
+		manviflags.LLMLocalModel:   "qwen3.8:27b-mlx",
 	})
 	var out bytes.Buffer
 	if err := showLocal(context.Background(), &out, reg, nil); err != nil {

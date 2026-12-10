@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // TestVersionIsATopLevelCommand: a harness pointed at CI has to be able to say
@@ -133,7 +133,7 @@ func TestBuildIdentityReportsAStampedBuild(t *testing.T) {
 // TestDoctorNamesTheBuild: doctor is the "what is my configuration" surface,
 // and which binary produced the report is part of that answer.
 func TestDoctorNamesTheBuild(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

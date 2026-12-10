@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // The banner an operator met on a machine with nothing configured:
@@ -26,7 +26,7 @@ import (
 // settings that would supply one.
 func TestAnUnconfiguredModelCarriesItsRemedy(t *testing.T) {
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierMain)), "")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierMain)), "")
 	reg, err := newRegistry("")
 	if err != nil {
 		t.Fatalf("registry: %v", err)
@@ -41,7 +41,7 @@ func TestAnUnconfiguredModelCarriesItsRemedy(t *testing.T) {
 	if unresolved == "" {
 		t.Fatal("the resolver's reason was discarded; the operator is told nothing to do")
 	}
-	for _, want := range []string{"MANVI_MODEL", flags.EnvKey(tierModelKey(agents.TierMain))} {
+	for _, want := range []string{"MANVI_MODEL", manviflags.EnvKey(tierModelKey(agents.TierMain))} {
 		if !strings.Contains(unresolved, want) {
 			t.Fatalf("the remedy must name what to set (%s): %q", want, unresolved)
 		}
@@ -78,7 +78,7 @@ func TestTheMainTierIsAConfiguredModel(t *testing.T) {
 // of every operator who has already configured one.
 func TestAConfiguredModelSaysNothingExtra(t *testing.T) {
 	t.Setenv("MANVI_MODEL", "claude-opus-5")
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}

@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -192,7 +192,7 @@ func stat(report *devmap.BuildReport, name string) string {
 // Nothing here is fatal. A repository with no devmap on PATH is a repository
 // the harness still runs in, with navigation reporting unavailable.
 func (h *harnessHost) refreshIndexInBackground(ctx context.Context) {
-	on, _, err := h.reg.Bool(flags.HarnessInitEnabled)
+	on, _, err := h.reg.Bool(manviflags.HarnessInitEnabled)
 	if err != nil || !on {
 		return
 	}

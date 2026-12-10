@@ -9,6 +9,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // TestAgentSkillAuthoringByPosture pins the dh-2 security claim "agents cannot
@@ -31,7 +32,7 @@ func TestAgentSkillAuthoringByPosture(t *testing.T) {
 			t.Run(posture+"/"+name, func(t *testing.T) {
 				f := newSkillFixture(t)
 				regFlags := flags.New()
-				if err := flags.DefineHarnessFlags(regFlags); err != nil {
+				if err := manviflags.DefineAll(regFlags); err != nil {
 					t.Fatal(err)
 				}
 				if err := regFlags.LoadConfig(map[string]string{flags.HarnessPosture: posture}); err != nil {

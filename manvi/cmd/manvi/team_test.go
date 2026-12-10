@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
@@ -15,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // A tier written as provider/model runs on that provider. Before tiers could
@@ -22,7 +22,7 @@ import (
 // session refused to start, so a Claude session could not have Gemini scouts.
 func TestATierThatNamesItsProviderRunsThere(t *testing.T) {
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
 	table, err := checkTiers(tierRegistry(t), anthropic.Name)
 	if err != nil {
 		t.Fatalf("a Gemini basic tier on a Claude session was refused: %v", err)
@@ -43,7 +43,7 @@ func TestATierThatNamesItsProviderRunsThere(t *testing.T) {
 // every child of a Gemini session to a model Gemini does not serve — but a tier
 // the operator qualified is.
 func TestOffAnthropicOnlyQualifiedTiersApply(t *testing.T) {
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierAdvisor)), "anthropic/claude-fable-5-1")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierAdvisor)), "anthropic/claude-fable-5-1")
 	table, err := checkTiers(tierRegistry(t), gemini.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -64,13 +64,13 @@ func TestOffAnthropicOnlyQualifiedTiersApply(t *testing.T) {
 
 func TestTheMainTierCannotMoveTheSession(t *testing.T) {
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierMain)), "gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierMain)), "gemini/gemini-4-hydrogen")
 	_, err := resolveTiers(tierRegistry(t), anthropic.Name)
-	if err == nil || !strings.Contains(err.Error(), flags.LLMDefaultProvider) {
-		t.Fatalf("a main tier on another provider = %v; want a refusal naming %s", err, flags.LLMDefaultProvider)
+	if err == nil || !strings.Contains(err.Error(), manviflags.LLMDefaultProvider) {
+		t.Fatalf("a main tier on another provider = %v; want a refusal naming %s", err, manviflags.LLMDefaultProvider)
 	}
 
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierMain)), "anthropic/claude-opus-5-5")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierMain)), "anthropic/claude-opus-5-5")
 	table, err := resolveTiers(tierRegistry(t), anthropic.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func TestTheMainTierCannotMoveTheSession(t *testing.T) {
 // On a local session a prefix that is not a provider this harness has is part
 // of the model id, as local runners' ids often are, and the row applies there.
 func TestALocalModelIDWithASlashRunsOnTheLocalSession(t *testing.T) {
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierLite)), "qwen/qwen3-coder")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierLite)), "qwen/qwen3-coder")
 	table, err := resolveTiers(tierRegistry(t), local.Name)
 	if err != nil {
 		t.Fatalf("a slash in a local model id refused the session: %v", err)
@@ -100,7 +100,7 @@ func TestALocalModelIDWithASlashRunsOnTheLocalSession(t *testing.T) {
 // would run on the session's model with nothing said in the TUI.
 func TestAMistypedTierProviderIsRefusedOffLocal(t *testing.T) {
 	for _, session := range []string{anthropic.Name, gemini.Name} {
-		t.Setenv(flags.EnvKey(tierModelKey(agents.TierBasic)), "gemnii/gemini-4-hydrogen")
+		t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierBasic)), "gemnii/gemini-4-hydrogen")
 		if _, err := resolveTiers(tierRegistry(t), session); err == nil || !strings.Contains(err.Error(), "gemnii") {
 			t.Fatalf("%s session: a mistyped provider = %v; want it refused by name", session, err)
 		}
@@ -112,7 +112,7 @@ func TestAMistypedTierProviderIsRefusedOffLocal(t *testing.T) {
 // "gemini/gemini-4-hydrogen" on a gemini session was silently not applied.
 func TestATierNamingTheSessionsOwnProviderAppliesOffAnthropic(t *testing.T) {
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
 	table, err := checkTiers(tierRegistry(t), gemini.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -127,14 +127,14 @@ func TestATierNamingTheSessionsOwnProviderAppliesOffAnthropic(t *testing.T) {
 }
 
 func TestATierModelTheNamedProviderDoesNotShipIsRefused(t *testing.T) {
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierLite)), "gemini/claude-sonnet-5-5")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierLite)), "gemini/claude-sonnet-5-5")
 	if _, err := checkTiers(tierRegistry(t), anthropic.Name); err == nil || !strings.Contains(err.Error(), "gemini catalogue") {
 		t.Fatalf("= %v, want a refusal against the gemini catalogue", err)
 	}
 }
 
 func TestTheTeamIsReadAndChecked(t *testing.T) {
-	t.Setenv(flags.EnvKey(rosterKey), "fable=advisor:anthropic/claude-fable-5-1,scout=basic:gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(rosterKey), "fable=advisor:anthropic/claude-fable-5-1,scout=basic:gemini/gemini-4-hydrogen")
 	table, err := checkTiers(tierRegistry(t), anthropic.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +153,7 @@ func TestTheTeamIsReadAndChecked(t *testing.T) {
 		t.Errorf("manvi tiers does not show the team:\n%s", out.String())
 	}
 
-	t.Setenv(flags.EnvKey(rosterKey), "bad=basic:gemini/claude-haiku-5-5")
+	t.Setenv(manviflags.EnvKey(rosterKey), "bad=basic:gemini/claude-haiku-5-5")
 	if _, err := checkTiers(tierRegistry(t), anthropic.Name); err == nil || !strings.Contains(err.Error(), "bad") {
 		t.Fatalf("a member on a model its provider does not ship = %v", err)
 	}
@@ -176,7 +176,7 @@ func TestTheTeamIsOperatorScope(t *testing.T) {
 // failed with "not enabled here" in every real run.
 func TestTheSessionRegistryHoldsEveryNamedProvider(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "fixture-gemini-key-team")
-	t.Setenv(flags.EnvKey(rosterKey), "scout=basic:gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(rosterKey), "scout=basic:gemini/gemini-4-hydrogen")
 	reg := tierRegistry(t)
 	table, err := checkTiers(reg, anthropic.Name)
 	if err != nil {
@@ -195,7 +195,7 @@ func TestTheSessionRegistryHoldsEveryNamedProvider(t *testing.T) {
 func TestANamedProviderWithoutACredentialRefusesTheSession(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
 	reg := tierRegistry(t)
 	table, err := checkTiers(reg, anthropic.Name)
 	if err != nil {
@@ -344,10 +344,10 @@ func TestTheTeamIsReadFromTheUserConfig(t *testing.T) {
 // to carry.
 func TestAMixedTeamUnderAnEffortCeilingStarts(t *testing.T) {
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(flags.LLMEffort), "low")
-	t.Setenv(flags.EnvKey(flags.LLMEffortCeiling), "high")
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
-	t.Setenv(flags.EnvKey(rosterKey), "scout=basic:gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMEffort), "low")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMEffortCeiling), "high")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierBasic)), "gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(rosterKey), "scout=basic:gemini/gemini-4-hydrogen")
 	if _, err := checkTiers(tierRegistry(t), anthropic.Name); err != nil {
 		t.Fatalf("a mixed team under an effort ceiling was refused at startup: %v", err)
 	}
@@ -377,7 +377,7 @@ func TestAMixedTeamUnderAnEffortCeilingStarts(t *testing.T) {
 func TestTheCapSaysWhatItDoesNotMeter(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "fixture-gemini-key-cap")
 	t.Setenv(envAnthropicBudget, "5")
-	t.Setenv(flags.EnvKey(rosterKey), "scout=basic:gemini/gemini-4-hydrogen")
+	t.Setenv(manviflags.EnvKey(rosterKey), "scout=basic:gemini/gemini-4-hydrogen")
 	reg := tierRegistry(t)
 	table, err := checkTiers(reg, anthropic.Name)
 	if err != nil {

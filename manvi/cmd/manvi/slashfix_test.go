@@ -12,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -84,13 +85,13 @@ func TestUseInTheFaceSwitchesTheRunningHost(t *testing.T) {
 	if got := uh.read(t); !strings.Contains(got, "llm.provider.default: local") {
 		t.Fatalf("user config = %q, want the saved choice\ntranscript:\n%s", got, transcript(sink))
 	}
-	if provider, _, _ := h.reg.String(flags.LLMDefaultProvider); provider != "local" {
+	if provider, _, _ := h.reg.String(manviflags.LLMDefaultProvider); provider != "local" {
 		t.Errorf("host registry provider = %q, want local\ntranscript:\n%s", provider, transcript(sink))
 	}
-	if base, _, _ := h.reg.String(flags.LLMLocalBaseURL); base != "http://127.0.0.1:9/v1" {
+	if base, _, _ := h.reg.String(manviflags.LLMLocalBaseURL); base != "http://127.0.0.1:9/v1" {
 		t.Errorf("host registry base URL = %q", base)
 	}
-	if model, _, _ := h.reg.String(flags.LLMLocalModel); model != "m" {
+	if model, _, _ := h.reg.String(manviflags.LLMLocalModel); model != "m" {
 		t.Errorf("host registry local model = %q", model)
 	}
 	if s := h.sessions["S1"]; s == nil {
@@ -113,7 +114,7 @@ func TestUseInTheFaceIsRefusedWhileAnotherSessionIsMidTurn(t *testing.T) {
 	if text := transcript(sink); !strings.Contains(text, "S2") {
 		t.Errorf("refusal does not name the busy session:\n%s", text)
 	}
-	if provider, _, _ := h.reg.String(flags.LLMDefaultProvider); provider == "local" {
+	if provider, _, _ := h.reg.String(manviflags.LLMDefaultProvider); provider == "local" {
 		t.Error("host registry switched during another session's turn")
 	}
 }
@@ -123,7 +124,7 @@ func TestUseInTheFaceIsRefusedWhileAnotherSessionIsMidTurn(t *testing.T) {
 // blindly would make this face disagree with every process that honours it.
 func TestUseInTheFaceDoesNotOverrideTheEnvironment(t *testing.T) {
 	uh := newUseHarness(t)
-	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "anthropic")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMDefaultProvider), "anthropic")
 	reg, err := newRegistry("")
 	if err != nil {
 		t.Fatal(err)
@@ -138,11 +139,11 @@ func TestUseInTheFaceDoesNotOverrideTheEnvironment(t *testing.T) {
 	if got := uh.read(t); !strings.Contains(got, "llm.provider.default: local") {
 		t.Errorf("the saved choice was not written: %q", got)
 	}
-	if provider, origin, _ := h.reg.String(flags.LLMDefaultProvider); provider != "anthropic" || origin != flags.OriginEnv {
+	if provider, origin, _ := h.reg.String(manviflags.LLMDefaultProvider); provider != "anthropic" || origin != flags.OriginEnv {
 		t.Errorf("host registry = %q (%s), want anthropic from the environment", provider, origin)
 	}
 	text := transcript(sink)
-	if !strings.Contains(text, flags.EnvKey(flags.LLMDefaultProvider)) || !strings.Contains(text, "keeps") {
+	if !strings.Contains(text, manviflags.EnvKey(manviflags.LLMDefaultProvider)) || !strings.Contains(text, "keeps") {
 		t.Errorf("the face does not say the environment still decides:\n%s", text)
 	}
 }
@@ -223,7 +224,7 @@ func TestDoctorSaysWhichConfigWinsForAKeyBothSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if model, _, _ := reg.String(flags.LLMLocalModel); model != "from-user" {
+	if model, _, _ := reg.String(manviflags.LLMLocalModel); model != "from-user" {
 		t.Fatalf("the registry reads %q; the doctor wording below assumes the user config wins", model)
 	}
 	var out bytes.Buffer
@@ -252,14 +253,14 @@ func TestFlagsLabelsTheUserConfigLayer(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, l := range strings.Split(out.String(), "\n") {
-		if strings.Contains(l, flags.LLMDefaultProvider+" ") {
+		if strings.Contains(l, manviflags.LLMDefaultProvider+" ") {
 			if !strings.Contains(l, "user config") {
 				t.Errorf("row = %q, want the origin to say user config", l)
 			}
 			return
 		}
 	}
-	t.Fatalf("no row for %s:\n%s", flags.LLMDefaultProvider, out.String())
+	t.Fatalf("no row for %s:\n%s", manviflags.LLMDefaultProvider, out.String())
 }
 
 // --- a server that answered with no models ---
@@ -280,7 +281,7 @@ func emptyModelServer(t *testing.T) *httptest.Server {
 func pinnedLocal(t *testing.T, base string) *flags.Registry {
 	t.Helper()
 	newUseHarness(t)
-	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), base)
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalBaseURL), base)
 	reg, err := newRegistry("")
 	if err != nil {
 		t.Fatal(err)
@@ -390,7 +391,7 @@ func TestUseInTheFaceTellsTheStatusBarTheNewModel(t *testing.T) {
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
 	for _, e := range sink.events {
-		if e.Kind == ui.KindNotice && strings.Contains(e.Text, flags.LLMDefaultProvider) {
+		if e.Kind == ui.KindNotice && strings.Contains(e.Text, manviflags.LLMDefaultProvider) {
 			if e.Model != "m" {
 				t.Fatalf("switch notice model = %q, want m", e.Model)
 			}

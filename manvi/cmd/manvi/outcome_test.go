@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 func noticeText(ns []outcomeNotice) string {
@@ -125,7 +125,7 @@ func TestAnEscalationNamesBothEndsAndTheSettingThatAllowedIt(t *testing.T) {
 		Steps: 9, ToolCalls: 9, Stalled: 1, Repeated: 0, BudgetSpent: 15,
 		EffortFrom: "low", EffortTo: "medium", EffortRaised: 1,
 	}, 500))
-	for _, want := range []string{`"low"`, `"medium"`, flags.LLMEffortCeiling} {
+	for _, want := range []string{`"low"`, `"medium"`, manviflags.LLMEffortCeiling} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the escalation notice does not mention %s; summary was:\n%s", want, got)
 		}

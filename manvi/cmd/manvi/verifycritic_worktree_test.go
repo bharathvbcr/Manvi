@@ -9,9 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // The sidecar is launched in a scratch directory, and one sidecar verifies many
@@ -77,7 +77,7 @@ func TestServeCriticReadsTheWorktreeItWasGiven(t *testing.T) {
 		}
 	}
 
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

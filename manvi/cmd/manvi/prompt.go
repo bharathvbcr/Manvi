@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -171,7 +172,7 @@ func promptTokenBudget(reg *flags.Registry, provider string) int {
 	if provider != local.Name {
 		return 0
 	}
-	window, _, err := reg.Int(flags.LLMLocalContextWindow)
+	window, _, err := reg.Int(manviflags.LLMLocalContextWindow)
 	if err != nil || window <= 0 {
 		return 0
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // newTestRegistry builds a harness registry at its shipped defaults.
@@ -24,7 +25,7 @@ func newTestRegistry(t *testing.T) *flags.Registry {
 func registryWith(t *testing.T, settings map[string]string) *flags.Registry {
 	t.Helper()
 	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	if err := manviflags.DefineAll(reg); err != nil {
 		t.Fatal(err)
 	}
 	// As newRegistry defines it: the per-turn spec resolution reads this key.
@@ -52,7 +53,7 @@ func TestStallTimeoutOffActuallyDisablesTheWatchdog(t *testing.T) {
 	for _, raw := range []string{"0", "0s", "off", "OFF", "none"} {
 		t.Run(raw, func(t *testing.T) {
 			cfg, err := localConfig(registryWith(t, map[string]string{
-				flags.LLMLocalStallTimeout: raw,
+				manviflags.LLMLocalStallTimeout: raw,
 			}))
 			if err != nil {
 				t.Fatalf("localConfig: %v", err)
@@ -69,7 +70,7 @@ func TestStallTimeoutOffActuallyDisablesTheWatchdog(t *testing.T) {
 // wait forever on a wedged server, so unset is the armed direction.
 func TestStallTimeoutUnsetArmsTheDefault(t *testing.T) {
 	cfg, err := localConfig(registryWith(t, map[string]string{
-		flags.LLMLocalStallTimeout: "",
+		manviflags.LLMLocalStallTimeout: "",
 	}))
 	if err != nil {
 		t.Fatalf("localConfig: %v", err)
@@ -87,7 +88,7 @@ func TestStallTimeoutUnsetArmsTheDefault(t *testing.T) {
 // TestStallTimeoutExplicitDurationSurvives.
 func TestStallTimeoutExplicitDurationSurvives(t *testing.T) {
 	cfg, err := localConfig(registryWith(t, map[string]string{
-		flags.LLMLocalStallTimeout: "90s",
+		manviflags.LLMLocalStallTimeout: "90s",
 	}))
 	if err != nil {
 		t.Fatalf("localConfig: %v", err)
@@ -102,7 +103,7 @@ func TestStallTimeoutExplicitDurationSurvives(t *testing.T) {
 // contract; the refusal must point at the supported spelling.
 func TestStallTimeoutNegativeIsRefusedAndNamesTheWayToDisable(t *testing.T) {
 	_, err := localConfig(registryWith(t, map[string]string{
-		flags.LLMLocalStallTimeout: "-5m",
+		manviflags.LLMLocalStallTimeout: "-5m",
 	}))
 	if err == nil {
 		t.Fatal("a negative stall timeout must be refused")
@@ -116,7 +117,7 @@ func TestStallTimeoutNegativeIsRefusedAndNamesTheWayToDisable(t *testing.T) {
 // effect and does not complain is worse than one that refuses.
 func TestStallTimeoutGarbageIsRefusedNotIgnored(t *testing.T) {
 	_, err := localConfig(registryWith(t, map[string]string{
-		flags.LLMLocalStallTimeout: "5 minutes",
+		manviflags.LLMLocalStallTimeout: "5 minutes",
 	}))
 	if err == nil {
 		t.Fatal("an unparseable duration must be refused, not silently treated as unset")
@@ -134,12 +135,12 @@ func TestStallTimeoutGarbageIsRefusedNotIgnored(t *testing.T) {
 // network. The setting they mistyped is never mentioned.
 func TestSamplingValueThatCannotBeEncodedIsRefused(t *testing.T) {
 	keys := []string{
-		flags.LLMLocalTemperature,
-		flags.LLMLocalTopP,
-		flags.LLMLocalMinP,
-		flags.LLMLocalRepetitionPenalty,
-		flags.LLMLocalPresencePenalty,
-		flags.LLMLocalFrequencyPenalty,
+		manviflags.LLMLocalTemperature,
+		manviflags.LLMLocalTopP,
+		manviflags.LLMLocalMinP,
+		manviflags.LLMLocalRepetitionPenalty,
+		manviflags.LLMLocalPresencePenalty,
+		manviflags.LLMLocalFrequencyPenalty,
 	}
 	values := []string{"NaN", "nan", "Inf", "+Inf", "-Inf", "infinity"}
 	for _, key := range keys {
@@ -150,7 +151,7 @@ func TestSamplingValueThatCannotBeEncodedIsRefused(t *testing.T) {
 					t.Fatalf("%s=%q was accepted; it cannot be encoded into a request "+
 						"and would fail as a transport error on every turn", key, raw)
 				}
-				if !strings.Contains(err.Error(), flags.EnvKey(key)) {
+				if !strings.Contains(err.Error(), manviflags.EnvKey(key)) {
 					t.Fatalf("the refusal must name the setting the operator has to fix, got %q", err)
 				}
 			})
@@ -168,7 +169,7 @@ func TestSamplingValueMustBePlainDecimal(t *testing.T) {
 	for _, raw := range []string{"0x1p-2", "1_0", "0x1P+3", "1_000"} {
 		t.Run(raw, func(t *testing.T) {
 			_, err := localConfig(registryWith(t, map[string]string{
-				flags.LLMLocalTemperature: raw,
+				manviflags.LLMLocalTemperature: raw,
 			}))
 			if err == nil {
 				t.Fatalf("temperature=%q was accepted as a Go literal; only plain "+
@@ -189,19 +190,19 @@ func TestSamplingValueMustBePlainDecimal(t *testing.T) {
 // the operator's declaration has no effect and nothing reports it.
 func TestSamplingValueOutOfRangeIsRefused(t *testing.T) {
 	cases := []struct{ key, raw string }{
-		{flags.LLMLocalTemperature, "-1"},
-		{flags.LLMLocalTemperature, "999"},
-		{flags.LLMLocalTemperature, "10"},
-		{flags.LLMLocalTopP, "2.5"},
-		{flags.LLMLocalTopP, "-0.5"},
-		{flags.LLMLocalMinP, "1.5"},
-		{flags.LLMLocalMinP, "-0.1"},
-		{flags.LLMLocalRepetitionPenalty, "-1"},
-		{flags.LLMLocalPresencePenalty, "-3"},
-		{flags.LLMLocalPresencePenalty, "2.5"},
-		{flags.LLMLocalFrequencyPenalty, "-2.1"},
-		{flags.LLMLocalFrequencyPenalty, "3"},
-		{flags.LLMLocalTopK, "-5"},
+		{manviflags.LLMLocalTemperature, "-1"},
+		{manviflags.LLMLocalTemperature, "999"},
+		{manviflags.LLMLocalTemperature, "10"},
+		{manviflags.LLMLocalTopP, "2.5"},
+		{manviflags.LLMLocalTopP, "-0.5"},
+		{manviflags.LLMLocalMinP, "1.5"},
+		{manviflags.LLMLocalMinP, "-0.1"},
+		{manviflags.LLMLocalRepetitionPenalty, "-1"},
+		{manviflags.LLMLocalPresencePenalty, "-3"},
+		{manviflags.LLMLocalPresencePenalty, "2.5"},
+		{manviflags.LLMLocalFrequencyPenalty, "-2.1"},
+		{manviflags.LLMLocalFrequencyPenalty, "3"},
+		{manviflags.LLMLocalTopK, "-5"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.key+"="+tc.raw, func(t *testing.T) {
@@ -211,7 +212,7 @@ func TestSamplingValueOutOfRangeIsRefused(t *testing.T) {
 					"applied anyway", tc.key, tc.raw)
 			}
 			got := err.Error()
-			if !strings.Contains(got, flags.EnvKey(tc.key)) {
+			if !strings.Contains(got, manviflags.EnvKey(tc.key)) {
 				t.Fatalf("the refusal must name the setting, got %q", got)
 			}
 			// The rationale localConfig already states for the token caps: an
@@ -229,18 +230,18 @@ func TestSamplingValueOutOfRangeIsRefused(t *testing.T) {
 // refuses a configuration the server would have honoured.
 func TestSamplingValuesAtTheEdgesAreAccepted(t *testing.T) {
 	cases := []struct{ key, raw string }{
-		{flags.LLMLocalTemperature, "0"},
-		{flags.LLMLocalTemperature, "2"},
-		{flags.LLMLocalTemperature, "1e0"},
-		{flags.LLMLocalTopP, "0"},
-		{flags.LLMLocalTopP, "1"},
-		{flags.LLMLocalMinP, "0.05"},
-		{flags.LLMLocalRepetitionPenalty, "1.05"},
-		{flags.LLMLocalPresencePenalty, "-2"},
-		{flags.LLMLocalPresencePenalty, "2"},
-		{flags.LLMLocalFrequencyPenalty, "0"},
-		{flags.LLMLocalTopK, "0"},
-		{flags.LLMLocalTopK, "20"},
+		{manviflags.LLMLocalTemperature, "0"},
+		{manviflags.LLMLocalTemperature, "2"},
+		{manviflags.LLMLocalTemperature, "1e0"},
+		{manviflags.LLMLocalTopP, "0"},
+		{manviflags.LLMLocalTopP, "1"},
+		{manviflags.LLMLocalMinP, "0.05"},
+		{manviflags.LLMLocalRepetitionPenalty, "1.05"},
+		{manviflags.LLMLocalPresencePenalty, "-2"},
+		{manviflags.LLMLocalPresencePenalty, "2"},
+		{manviflags.LLMLocalFrequencyPenalty, "0"},
+		{manviflags.LLMLocalTopK, "0"},
+		{manviflags.LLMLocalTopK, "20"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.key+"="+tc.raw, func(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // useHarness isolates one `manvi use` run: a repository root, a user config
@@ -34,8 +35,8 @@ func newUseHarness(t *testing.T) *useHarness {
 	t.Cleanup(setProjectRootForTest(h.root))
 	t.Setenv(envUserConfig, h.config)
 	for _, name := range []string{
-		flags.EnvKey(flags.LLMDefaultProvider), flags.EnvKey(flags.LLMLocalBaseURL), flags.EnvKey(flags.LLMLocalModel),
-		flags.EnvKey(tierModelKey(agents.TierMain)), "MANVI_MODEL",
+		manviflags.EnvKey(manviflags.LLMDefaultProvider), manviflags.EnvKey(manviflags.LLMLocalBaseURL), manviflags.EnvKey(manviflags.LLMLocalModel),
+		manviflags.EnvKey(tierModelKey(agents.TierMain)), "MANVI_MODEL",
 	} {
 		t.Setenv(name, "")
 		if err := os.Unsetenv(name); err != nil {
@@ -94,7 +95,7 @@ func TestUseCloudWritesTheProviderAndTheMainTierAndTheLoaderReadsThemBack(t *tes
 	if err != nil {
 		t.Fatalf("the next run cannot load what was written: %v", err)
 	}
-	if got, origin, _ := reg.String(flags.LLMDefaultProvider); got != "anthropic" || origin != flags.OriginConfig {
+	if got, origin, _ := reg.String(manviflags.LLMDefaultProvider); got != "anthropic" || origin != flags.OriginConfig {
 		t.Fatalf("provider = %q from %s", got, origin)
 	}
 	if got, _, _ := reg.String(tierModelKey(agents.TierMain)); got != "claude-sonnet-5-5" {
@@ -203,7 +204,7 @@ func TestUseRefusesAUserConfigInsideTheRepository(t *testing.T) {
 // config is absent, so the command itself meets the path.
 func mustRegistryWithoutUserConfig(t *testing.T) *flags.Registry {
 	t.Helper()
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +216,7 @@ func mustRegistryWithoutUserConfig(t *testing.T) *flags.Registry {
 
 func TestUseReportsAnEnvironmentVariableThatShadowsTheSavedChoice(t *testing.T) {
 	h := newUseHarness(t)
-	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "local")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMDefaultProvider), "local")
 	t.Setenv("MANVI_MODEL", "from-env")
 	s := h.status(t, "cloud")
 	if !strings.Contains(h.read(t), "llm.provider.default: anthropic") {
@@ -224,7 +225,7 @@ func TestUseReportsAnEnvironmentVariableThatShadowsTheSavedChoice(t *testing.T) 
 	if s.Mode != "local" || s.ProviderFrom != "env" || s.Model != "from-env" || s.ModelFrom != "env" {
 		t.Fatalf("status = %+v; the environment wins for this run", s)
 	}
-	for _, want := range []string{flags.EnvKey(flags.LLMDefaultProvider), "MANVI_MODEL"} {
+	for _, want := range []string{manviflags.EnvKey(manviflags.LLMDefaultProvider), "MANVI_MODEL"} {
 		found := false
 		for _, name := range s.ShadowedBy {
 			found = found || name == want
@@ -234,21 +235,21 @@ func TestUseReportsAnEnvironmentVariableThatShadowsTheSavedChoice(t *testing.T) 
 		}
 	}
 	out, err := h.run(t)
-	if err != nil || !strings.Contains(out, flags.EnvKey(flags.LLMDefaultProvider)) {
+	if err != nil || !strings.Contains(out, manviflags.EnvKey(manviflags.LLMDefaultProvider)) {
 		t.Fatalf("the human status does not say what shadows the choice: %q, %v", out, err)
 	}
 }
 
 func TestUseShadowsFollowTheMode(t *testing.T) {
 	h := newUseHarness(t)
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierMain)), "claude-haiku-5-5")
-	t.Setenv(flags.EnvKey(flags.LLMLocalModel), "x")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierMain)), "claude-haiku-5-5")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalModel), "x")
 	cloud := h.status(t, "cloud")
-	if len(cloud.ShadowedBy) != 1 || cloud.ShadowedBy[0] != flags.EnvKey(tierModelKey(agents.TierMain)) {
+	if len(cloud.ShadowedBy) != 1 || cloud.ShadowedBy[0] != manviflags.EnvKey(tierModelKey(agents.TierMain)) {
 		t.Fatalf("cloud shadowed_by = %v", cloud.ShadowedBy)
 	}
 	local := h.status(t, "local")
-	if len(local.ShadowedBy) != 1 || local.ShadowedBy[0] != flags.EnvKey(flags.LLMLocalModel) || local.Model != "x" {
+	if len(local.ShadowedBy) != 1 || local.ShadowedBy[0] != manviflags.EnvKey(manviflags.LLMLocalModel) || local.Model != "x" {
 		t.Fatalf("local shadowed_by = %v, model %q", local.ShadowedBy, local.Model)
 	}
 }
@@ -335,7 +336,7 @@ func TestTheUserConfigAcceptsTheLocalModelAndEverythingElseStillRefused(t *testi
 	if err != nil {
 		t.Fatalf("llm.local.model refused in the user config: %v", err)
 	}
-	if got, origin, _ := reg.String(flags.LLMLocalModel); got != "qwen3:8b" || origin != flags.OriginConfig {
+	if got, origin, _ := reg.String(manviflags.LLMLocalModel); got != "qwen3:8b" || origin != flags.OriginConfig {
 		t.Fatalf("llm.local.model = %q from %s", got, origin)
 	}
 	// It chooses no credential and no endpoint; a key that does stays where it was.
@@ -360,7 +361,7 @@ func TestLocalModelPrecedenceAcrossRepositoryUserEnvironmentAndMANVIMODEL(t *tes
 	if err != nil {
 		t.Fatalf("the repository file may set llm.local.model: %v", err)
 	}
-	if got, _, _ := reg.String(flags.LLMLocalModel); got != "from-repo" {
+	if got, _, _ := reg.String(manviflags.LLMLocalModel); got != "from-repo" {
 		t.Fatalf("repository only = %q", got)
 	}
 	if err := os.MkdirAll(filepath.Dir(h.config), 0o700); err != nil {
@@ -373,14 +374,14 @@ func TestLocalModelPrecedenceAcrossRepositoryUserEnvironmentAndMANVIMODEL(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _, _ := reg.String(flags.LLMLocalModel); got != "from-user" {
+	if got, _, _ := reg.String(manviflags.LLMLocalModel); got != "from-user" {
 		t.Fatalf("user over repository = %q", got)
 	}
-	t.Setenv(flags.EnvKey(flags.LLMLocalModel), "from-env")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalModel), "from-env")
 	if reg, err = newRegistry(repoConfig); err != nil {
 		t.Fatal(err)
 	}
-	if got, origin, _ := reg.String(flags.LLMLocalModel); got != "from-env" || origin != flags.OriginEnv {
+	if got, origin, _ := reg.String(manviflags.LLMLocalModel); got != "from-env" || origin != flags.OriginEnv {
 		t.Fatalf("environment = %q from %s", got, origin)
 	}
 }

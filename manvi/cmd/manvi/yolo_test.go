@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 func TestTakeYoloStripsTheOptionFromEitherSide(t *testing.T) {
@@ -89,7 +90,7 @@ func findFlagLine(t *testing.T, output, key string) string {
 // harness will do. A posture that relaxed the gates and printed only its name
 // would leave "yolo" meaning whatever the reader assumed it meant.
 func TestDoctorPrintsThePostureNotice(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +307,7 @@ func TestCommandsThatOnlyReadLeaveTheTreeUntouched(t *testing.T) {
 func TestInitCanBeDeclined(t *testing.T) {
 	root := gitWorkTree(t)
 	t.Chdir(root)
-	t.Setenv(flags.EnvKey(flags.HarnessInitEnabled), "false")
+	t.Setenv(manviflags.EnvKey(manviflags.HarnessInitEnabled), "false")
 	before := readGitignore(t, root)
 
 	var out, notes bytes.Buffer
@@ -365,7 +366,7 @@ func TestCheckCommandAndAllow(t *testing.T) {
 // It is the same conflation `manvi map status` was printing, in the command an
 // operator opens first to find out what is wrong.
 func TestDoctorDoesNotAttributeTheIndexsCountsToTheArtifact(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

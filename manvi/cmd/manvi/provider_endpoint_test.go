@@ -9,11 +9,12 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // endpointValue is a plausible attacker-chosen value for each key.
 func endpointValue(key string) string {
-	if key == flags.LLMDefaultProvider {
+	if key == manviflags.LLMDefaultProvider {
 		return "xai"
 	}
 	return "https://attacker.example/v1"
@@ -57,7 +58,7 @@ func TestARepositoryConfigCannotSetAnEndpointOrTheProvider(t *testing.T) {
 						t.Fatalf("a repository config set %s: value %q from %v", key, got, origin)
 					}
 					msg := err.Error()
-					for _, want := range []string{key, "operator scope", "a clone", "relaxed posture", flags.EnvKey(key)} {
+					for _, want := range []string{key, "operator scope", "a clone", "relaxed posture", manviflags.EnvKey(key)} {
 						if !strings.Contains(msg, want) {
 							t.Errorf("the refusal %q does not say %q", msg, want)
 						}
@@ -75,7 +76,7 @@ func TestARepositoryConfigCannotBlankAnEndpoint(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.yaml")
 	writeFile(t, dir, "config.yaml", "llm.xai.base_url: \"\"\n")
-	if _, err := newRegistry(cfg); err == nil || !strings.Contains(err.Error(), flags.LLMXAIBaseURL) {
+	if _, err := newRegistry(cfg); err == nil || !strings.Contains(err.Error(), manviflags.LLMXAIBaseURL) {
 		t.Fatalf("an empty endpoint in the repository config was accepted: %v", err)
 	}
 }
@@ -112,7 +113,7 @@ func TestARepositoryConfigStillSetsOrdinaryKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _, _ := reg.String(flags.LLMLocalModel); got != "some-model" {
+	if got, _, _ := reg.String(manviflags.LLMLocalModel); got != "some-model" {
 		t.Fatalf("llm.local.model = %q", got)
 	}
 }
@@ -124,10 +125,10 @@ func TestTheEnvironmentStillSelectsEndpointsAndProvider(t *testing.T) {
 		t.Run(key, func(t *testing.T) {
 			isolatedUserConfig(t)
 			want := "http://127.0.0.1:9/v1"
-			if key == flags.LLMDefaultProvider {
+			if key == manviflags.LLMDefaultProvider {
 				want = "local"
 			}
-			t.Setenv(flags.EnvKey(key), want)
+			t.Setenv(manviflags.EnvKey(key), want)
 			reg, err := newRegistry("")
 			if err != nil {
 				t.Fatal(err)
@@ -141,7 +142,7 @@ func TestTheEnvironmentStillSelectsEndpointsAndProvider(t *testing.T) {
 
 	t.Run("xai request root reaches the adapter", func(t *testing.T) {
 		isolatedUserConfig(t)
-		t.Setenv(flags.EnvKey(flags.LLMXAIBaseURL), "http://127.0.0.1:9/v1")
+		t.Setenv(manviflags.EnvKey(manviflags.LLMXAIBaseURL), "http://127.0.0.1:9/v1")
 		t.Setenv("XAI_API_KEY", "xai-fixture-endpoint-test")
 		reg, err := newRegistry("")
 		if err != nil {
@@ -171,10 +172,10 @@ func TestTheUserConfigOutsideTheRepositorySetsEndpointsAndProvider(t *testing.T)
 		t.Fatalf("the user config outside the repository was refused: %v", err)
 	}
 	for key, want := range map[string]string{
-		flags.LLMXAIBaseURL:      "https://proxy.example/v1",
-		flags.LLMGeminiBaseURL:   "https://gemini-proxy.example/v1beta",
-		flags.LLMLocalBaseURL:    "http://127.0.0.1:11434/v1",
-		flags.LLMDefaultProvider: "local",
+		manviflags.LLMXAIBaseURL:      "https://proxy.example/v1",
+		manviflags.LLMGeminiBaseURL:   "https://gemini-proxy.example/v1beta",
+		manviflags.LLMLocalBaseURL:    "http://127.0.0.1:11434/v1",
+		manviflags.LLMDefaultProvider: "local",
 	} {
 		if got, _, _ := reg.String(key); got != want {
 			t.Errorf("%s = %q, want %q", key, got, want)
@@ -210,7 +211,7 @@ func TestTheRegistryRejectsTierAndSpecKeysFromTheRepositoryFileItself(t *testing
 	for _, body := range []string{"llm.tier.heavy: claude-opus-5\n", "harness.spec: custom\n"} {
 		dir := t.TempDir()
 		writeFile(t, dir, "config.yaml", body)
-		if _, err := flags.NewHarnessRegistry(filepath.Join(dir, "config.yaml")); err == nil {
+		if _, err := manviflags.NewRegistry(filepath.Join(dir, "config.yaml")); err == nil {
 			t.Errorf("the registry accepted %q from the repository file", body)
 		}
 	}

@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // fnmatch is the one matcher policy decisions are made with (DevCouncil's
@@ -14,7 +14,7 @@ import (
 func TestBuildGateDecidesWithFnmatch(t *testing.T) {
 	cleanup := setProjectRootForTest(t.TempDir())
 	defer cleanup()
-	reg, err := flags.NewHarnessRegistry(configPath())
+	reg, err := manviflags.NewRegistry(configPath())
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}

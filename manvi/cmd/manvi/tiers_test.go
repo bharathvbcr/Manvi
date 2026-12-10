@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // tierRegistry is the registry a session builds, with no repository config and
@@ -82,7 +83,7 @@ func TestTierMainSuppliesTheMainModel(t *testing.T) {
 		t.Fatalf("resolveModelFor = %q, %q, %v; want claude-opus-5-5 from %s", model, source, err, SourceTierMain)
 	}
 
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierMain)), "claude-sonnet-5-5")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierMain)), "claude-sonnet-5-5")
 	model, source, err = resolveModelFor(context.Background(), anthropic.Name, nil, tierRegistry(t))
 	if err != nil || model != "claude-sonnet-5-5" || source != SourceTierMain {
 		t.Fatalf("resolveModelFor = %q, %q, %v; want the operator's main tier", model, source, err)
@@ -106,21 +107,21 @@ func TestTierMainSuppliesTheMainModel(t *testing.T) {
 // the existing per-session setting and wins when set; the main tier's effort is
 // what applies when it is not.
 func TestTheMainEffortFollowsLLMEffortThenTheTier(t *testing.T) {
-	t.Setenv(flags.EnvKey(tierEffortKey(agents.TierMain)), "medium")
+	t.Setenv(manviflags.EnvKey(tierEffortKey(agents.TierMain)), "medium")
 	reg := tierRegistry(t)
 	if effort, key, from, err := mainEffort(reg, anthropic.Name); err != nil || effort != "medium" ||
 		key != tierEffortKey(agents.TierMain) || from != "env" {
 		t.Fatalf("mainEffort = %q from %s (%s), %v; want medium from the main tier", effort, key, from, err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMEffort, "high"); err != nil {
+	if err := reg.Set(flags.Human, manviflags.LLMEffort, "high"); err != nil {
 		t.Fatal(err)
 	}
-	if effort, key, _, err := mainEffort(reg, anthropic.Name); err != nil || effort != "high" || key != flags.LLMEffort {
+	if effort, key, _, err := mainEffort(reg, anthropic.Name); err != nil || effort != "high" || key != manviflags.LLMEffort {
 		t.Fatalf("mainEffort = %q from %s, %v; want llm.effort to win", effort, key, err)
 	}
 	// Off anthropic there is no tier profile, so only llm.effort is read.
 	reg = tierRegistry(t)
-	if effort, key, _, err := mainEffort(reg, local.Name); err != nil || effort != "" || key != flags.LLMEffort {
+	if effort, key, _, err := mainEffort(reg, local.Name); err != nil || effort != "" || key != manviflags.LLMEffort {
 		t.Fatalf("mainEffort on local = %q from %s, %v; want the tier ignored", effort, key, err)
 	}
 }
@@ -129,7 +130,7 @@ func TestTheMainEffortFollowsLLMEffortThenTheTier(t *testing.T) {
 // operator's next action is to change exactly that line.
 
 func TestStartupRefusesATierModelOutsideTheCatalogue(t *testing.T) {
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierLite)), "claude-sonnet-9")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierLite)), "claude-sonnet-9")
 	_, err := checkTiers(tierRegistry(t), anthropic.Name)
 	requireTierRefusal(t, err, agents.TierLite, "claude-sonnet-9", "catalogue")
 }
@@ -160,20 +161,20 @@ func TestStartupRefusesAnUnpricedTierWhileACapIsSet(t *testing.T) {
 
 func TestStartupRefusesATierEffortTheModelCannotHonour(t *testing.T) {
 	t.Run("an effort on a model that does not reason", func(t *testing.T) {
-		t.Setenv(flags.EnvKey(tierModelKey(agents.TierBasic)), "claude-haiku-4-5")
-		t.Setenv(flags.EnvKey(tierEffortKey(agents.TierBasic)), "high")
+		t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierBasic)), "claude-haiku-4-5")
+		t.Setenv(manviflags.EnvKey(tierEffortKey(agents.TierBasic)), "high")
 		_, err := checkTiers(tierRegistry(t), anthropic.Name)
 		requireTierRefusal(t, err, agents.TierBasic, "llm.tier.basic.effort", "reasoning")
 	})
 	t.Run("an effort the model does not serve", func(t *testing.T) {
-		t.Setenv(flags.EnvKey(tierEffortKey(agents.TierAdvisor)), "extreme")
+		t.Setenv(manviflags.EnvKey(tierEffortKey(agents.TierAdvisor)), "extreme")
 		_, err := checkTiers(tierRegistry(t), anthropic.Name)
 		requireTierRefusal(t, err, agents.TierAdvisor, "llm.tier.advisor.effort", "extreme")
 	})
 	t.Run("a non-reasoning tier does not inherit the session ceiling", func(t *testing.T) {
-		t.Setenv(flags.EnvKey(tierModelKey(agents.TierBasic)), "claude-haiku-4-5")
-		t.Setenv(flags.EnvKey(flags.LLMEffort), "low")
-		t.Setenv(flags.EnvKey(flags.LLMEffortCeiling), "high")
+		t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierBasic)), "claude-haiku-4-5")
+		t.Setenv(manviflags.EnvKey(manviflags.LLMEffort), "low")
+		t.Setenv(manviflags.EnvKey(manviflags.LLMEffortCeiling), "high")
 		table, err := checkTiers(tierRegistry(t), anthropic.Name)
 		if err != nil {
 			t.Fatalf("a tier on a model that cannot reason was refused for the parent's ceiling: %v", err)
@@ -190,8 +191,8 @@ func TestStartupRefusesATierEffortTheModelCannotHonour(t *testing.T) {
 // Every failing tier is reported at once, so one startup refusal does not turn
 // into one per tier. (Adapted from hx/tier-profile's TestStartupReportsEveryFailingTier.)
 func TestStartupReportsEveryFailingTier(t *testing.T) {
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierLite)), "nope-a")
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierBasic)), "nope-b")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierLite)), "nope-a")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierBasic)), "nope-b")
 	_, err := checkTiers(tierRegistry(t), anthropic.Name)
 	if err == nil || !strings.Contains(err.Error(), "tier lite") || !strings.Contains(err.Error(), "tier basic") {
 		t.Fatalf("got %v; want both tiers named", err)
@@ -228,7 +229,7 @@ func TestTheHeadlessRunRefusesABadTierBeforeContactingAnyone(t *testing.T) {
 	// not the refusal this test asks for.
 	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierHeavy)), "claude-opus-9")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierHeavy)), "claude-opus-9")
 
 	var out, notes bytes.Buffer
 	err := run(&out, &notes, []string{"run", "-p", "hello"})
@@ -259,7 +260,7 @@ func TestARepositoryCannotSetATier(t *testing.T) {
 			dir := t.TempDir()
 			t.Chdir(dir)
 			if tc.posture != "" {
-				t.Setenv(flags.EnvKey(flags.HarnessPosture), tc.posture)
+				t.Setenv(manviflags.EnvKey(flags.HarnessPosture), tc.posture)
 			}
 			if err := os.MkdirAll(filepath.Join(dir, ".devcouncil"), 0o750); err != nil {
 				t.Fatal(err)
@@ -317,7 +318,7 @@ func TestTheUserConfigSuppliesTiersAndTheEnvironmentBeatsIt(t *testing.T) {
 		t.Fatalf("lite = %+v, want the user config's values, sourced to %s", lite, path)
 	}
 
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierHeavy)), "claude-opus-5")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierHeavy)), "claude-opus-5")
 	table, err = resolveTiers(tierRegistry(t), anthropic.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -413,7 +414,7 @@ func TestTiersAreInactiveOffAnthropic(t *testing.T) {
 func TestTheTierTableNamesTheSourceOfEachValue(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(tierEffortKey(agents.TierAdvisor)), "max")
+	t.Setenv(manviflags.EnvKey(tierEffortKey(agents.TierAdvisor)), "max")
 	var out, notes bytes.Buffer
 	if err := run(&out, &notes, []string{"tiers"}); err != nil {
 		t.Fatal(err)
@@ -430,7 +431,7 @@ func TestTheTierTableNamesTheSourceOfEachValue(t *testing.T) {
 		t.Errorf("advisor row = %q, want its model from the default and its effort from env", line)
 	}
 
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierLite)), "claude-sonnet-9")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierLite)), "claude-sonnet-9")
 	out.Reset()
 	err := run(&out, &notes, []string{"tiers"})
 	requireTierRefusal(t, err, agents.TierLite, "claude-sonnet-9")

@@ -12,6 +12,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -188,7 +189,7 @@ func stepPrice(provider llm.Provider, model string) func(llm.Usage) (int64, erro
 // catalogue, `manvi flags --all` could not show it and Lookup could not say
 // where it came from.
 //
-// It is flags.MaxSteps now, so a malformed value is refused at boot by
+// It is manviflags.MaxSteps now, so a malformed value is refused at boot by
 // LoadEnv, a config file can set it, and its origin is reportable.
 //
 // What is left here is the one thing the registry's KindInt validation cannot
@@ -202,14 +203,14 @@ func stepPrice(provider llm.Provider, model string) func(llm.Usage) (int64, erro
 var warnMaxSteps sync.Once
 
 func maxSteps(reg *flags.Registry) int {
-	n, origin, err := reg.Int(flags.MaxSteps)
+	n, origin, err := reg.Int(manviflags.MaxSteps)
 	if err != nil || n <= 0 {
 		warnMaxSteps.Do(func() {
 			fmt.Fprintf(os.Stderr,
 				"manvi: %s is not a positive whole number (origin %s); using the default ceiling of %d\n",
-				flags.MaxSteps, origin, flags.DefaultMaxSteps)
+				manviflags.MaxSteps, origin, manviflags.DefaultMaxSteps)
 		})
-		return flags.DefaultMaxSteps
+		return manviflags.DefaultMaxSteps
 	}
 	return n
 }
@@ -226,7 +227,7 @@ func coreToolsOnly(reg *flags.Registry, provider string) bool {
 	if provider != local.Name {
 		return false
 	}
-	return harnessBool(reg, flags.LLMLocalCoreToolsOnly)
+	return harnessBool(reg, manviflags.LLMLocalCoreToolsOnly)
 }
 
 // taskCheckoutTool is the task lifecycle's entry point, and the one tool whose
@@ -279,7 +280,7 @@ func toolOffered(pipeline *tools.Registry, coreOnly bool, name string) bool {
 }
 
 func assertInvariant(reg *flags.Registry) bool {
-	on, _, err := reg.Bool(flags.LogModelVisibleAssert)
+	on, _, err := reg.Bool(manviflags.LogModelVisibleAssert)
 	return err == nil && on
 }
 
@@ -293,13 +294,13 @@ func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
 	if provider != local.Name {
 		return false
 	}
-	return harnessBool(reg, flags.LLMLocalDynamicTools)
+	return harnessBool(reg, manviflags.LLMLocalDynamicTools)
 }
 
 func guidanceRouterEnabled(reg *flags.Registry, provider string) bool {
 	if provider != local.Name {
 		return false
 	}
-	on, _, err := reg.Bool(flags.LLMLocalGuidanceRouter)
+	on, _, err := reg.Bool(manviflags.LLMLocalGuidanceRouter)
 	return err == nil && on
 }

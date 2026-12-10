@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -107,7 +108,7 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 	}
 	_, _ = fmt.Fprintf(out, "  agent overrides %s (max %s)\n", ui.OnOff(agentGrants), ttl)
 
-	provider, providerOrigin, err := reg.String(flags.LLMDefaultProvider)
+	provider, providerOrigin, err := reg.String(manviflags.LLMDefaultProvider)
 	if err != nil {
 		return err
 	}
@@ -315,30 +316,30 @@ func reportConfigFile(out io.Writer, path string, open func(string) (*os.File, e
 // cloud runs never misreport reasoning as off due to a local-only flag.
 func reportDoctorReasoning(out io.Writer, reg *flags.Registry, provider, model string) error {
 	if provider == local.Name {
-		reasoning, _, err := reg.Bool(flags.LLMLocalSupportsReasoning)
+		reasoning, _, err := reg.Bool(manviflags.LLMLocalSupportsReasoning)
 		if err != nil {
 			return err
 		}
-		effort, _, err := reg.String(flags.LLMEffort)
+		effort, _, err := reg.String(manviflags.LLMEffort)
 		if err != nil {
 			return err
 		}
 		switch {
 		case !reasoning:
-			_, _ = fmt.Fprintf(out, "  reasoning       off (%s=false)\n", flags.LLMLocalSupportsReasoning)
+			_, _ = fmt.Fprintf(out, "  reasoning       off (%s=false)\n", manviflags.LLMLocalSupportsReasoning)
 		case effort == "":
 			_, _ = fmt.Fprintln(out, "  reasoning       not requested")
 			_, _ = fmt.Fprintf(out, "                  %s is on, but %s is empty, so no\n",
-				flags.LLMLocalSupportsReasoning, flags.LLMEffort)
+				manviflags.LLMLocalSupportsReasoning, manviflags.LLMEffort)
 			_, _ = fmt.Fprintln(out, "                  reasoning_effort is sent and the model reasons at its own")
-			_, _ = fmt.Fprintf(out, "                  default; set %s to ask for it\n", flags.LLMEffort)
+			_, _ = fmt.Fprintf(out, "                  default; set %s to ask for it\n", manviflags.LLMEffort)
 		default:
 			return reportEffortAndCeiling(out, reg, effort)
 		}
 		return nil
 	}
 
-	effort, _, err := reg.String(flags.LLMEffort)
+	effort, _, err := reg.String(manviflags.LLMEffort)
 	if err != nil {
 		return err
 	}
@@ -362,10 +363,10 @@ func reportDoctorReasoning(out io.Writer, reg *flags.Registry, provider, model s
 	}
 	if model != "" {
 		_, _ = fmt.Fprintf(out, "  reasoning       adaptive (model default on %s; set %s to pin an effort level)\n",
-			model, flags.LLMEffort)
+			model, manviflags.LLMEffort)
 	} else {
 		_, _ = fmt.Fprintf(out, "  reasoning       model default on %s (set %s to request an effort level)\n",
-			provider, flags.LLMEffort)
+			provider, manviflags.LLMEffort)
 	}
 	return nil
 }
@@ -375,17 +376,17 @@ func reportEffortAndCeiling(out io.Writer, reg *flags.Registry, effort string) e
 	// The ceiling belongs beside the base, not in a separate line item: a
 	// turn that goes in circles may climb from one to the other, and an
 	// operator reading only the base would be told half the answer.
-	ceiling, _, err := reg.String(flags.LLMEffortCeiling)
+	ceiling, _, err := reg.String(manviflags.LLMEffortCeiling)
 	if err != nil {
 		return err
 	}
 	if ceiling == "" {
 		_, _ = fmt.Fprintf(out, "                  fixed for the whole turn; set %s to let a\n",
-			flags.LLMEffortCeiling)
+			manviflags.LLMEffortCeiling)
 		_, _ = fmt.Fprintln(out, "                  turn that goes in circles raise it")
 	} else {
 		_, _ = fmt.Fprintf(out, "                  rising to at most %q if calls are refused for\n", ceiling)
-		_, _ = fmt.Fprintf(out, "                  going in circles (%s)\n", flags.LLMEffortCeiling)
+		_, _ = fmt.Fprintf(out, "                  going in circles (%s)\n", manviflags.LLMEffortCeiling)
 	}
 	return nil
 }

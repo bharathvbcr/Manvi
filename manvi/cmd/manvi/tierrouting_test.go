@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // tierProvider serves a fixed set of models, some of which reason, and records
@@ -308,7 +309,7 @@ func TestShowAgentsPrintsRoleTierAndModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
+	if err := reg.Set(flags.Human, manviflags.LLMDefaultProvider, "anthropic"); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -333,12 +334,12 @@ func TestShowAgentsPrintsRoleTierAndModel(t *testing.T) {
 // is where a child of that role would be sent.
 func TestShowAgentsReadsTheConfiguredTierProfile(t *testing.T) {
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierLite)), "claude-haiku-5-5")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierLite)), "claude-haiku-5-5")
 	reg, err := newRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Set(flags.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
+	if err := reg.Set(flags.Human, manviflags.LLMDefaultProvider, "anthropic"); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -366,7 +367,7 @@ func TestShowAgentsReadsTheConfiguredTierProfile(t *testing.T) {
 // escalation would be refused before the critic ran. The fakes above cannot
 // show that; this runs it over the surface a session actually has.
 func TestTheCheckpointCriticRunsOverTheNativeSurface(t *testing.T) {
-	flagReg, err := flags.NewHarnessRegistry("")
+	flagReg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

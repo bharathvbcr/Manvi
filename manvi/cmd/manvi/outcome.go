@@ -3,9 +3,9 @@ package main
 import (
 	"fmt"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -151,7 +151,7 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 			Text: fmt.Sprintf("the answer stopped at the %s output cap — it is cut off, not complete. "+
 				"If the answer was going somewhere, raise the cap; if it was repeating itself, the cap is "+
 				"what stopped it and raising it will only buy a longer loop",
-				flags.LLMLocalMaxOutputTokens),
+				manviflags.LLMLocalMaxOutputTokens),
 			Degraded: []string{"answer truncated by the output cap"},
 		})
 	}
@@ -167,7 +167,7 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 	if o.TruncatedByTokens && !o.FinalTruncated {
 		out = append(out, outcomeNotice{
 			Text: fmt.Sprintf("a response hit the %s output cap during this turn and the turn recovered",
-				flags.LLMLocalMaxOutputTokens),
+				manviflags.LLMLocalMaxOutputTokens),
 		})
 	}
 	// History no longer fits and compaction has nothing left to give. Ahead of
@@ -235,7 +235,7 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 				Text: fmt.Sprintf("%s is set, but this server sends reasoning on its own channel — the "+
 					"declaration was dropped for this turn. Left set it files every answer as reasoning "+
 					"and the turn returns nothing; turn it off for this server",
-					flags.LLMLocalAssumePrefill),
+					manviflags.LLMLocalAssumePrefill),
 				Degraded: []string{"declared reasoning prefill contradicted by the server"},
 			})
 		}
@@ -279,7 +279,7 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 		out = append(out, outcomeNotice{
 			Text: fmt.Sprintf("reasoning effort was raised from %q to %q during this turn (%d time(s)) "+
 				"because calls were refused for going in circles; %s is the ceiling that permitted it",
-				o.EffortFrom, o.EffortTo, o.EffortRaised, flags.LLMEffortCeiling),
+				o.EffortFrom, o.EffortTo, o.EffortRaised, manviflags.LLMEffortCeiling),
 		})
 	}
 	if o.TruncatedBySteps && o.NoProgressSteps > 0 {

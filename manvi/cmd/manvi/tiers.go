@@ -19,6 +19,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -126,7 +127,7 @@ func newRegistry(repoConfig string) (*flags.Registry, error) {
 	if err := refuseRepositoryOperatorKeys(repoConfig); err != nil {
 		return nil, err
 	}
-	reg, err := flags.NewHarnessRegistry(repoConfig)
+	reg, err := manviflags.NewRegistry(repoConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -200,10 +201,10 @@ type operatorScopeRule struct {
 // sent, or which credential is used. The adapters attach the resolved secret to
 // requests at the base URL, so a value from a clone would redirect it.
 var endpointKeys = []string{
-	flags.LLMXAIBaseURL,
-	flags.LLMGeminiBaseURL,
-	flags.LLMLocalBaseURL,
-	flags.LLMDefaultProvider,
+	manviflags.LLMXAIBaseURL,
+	manviflags.LLMGeminiBaseURL,
+	manviflags.LLMLocalBaseURL,
+	manviflags.LLMDefaultProvider,
 }
 
 // isEndpointKey reports whether a config key is one of endpointKeys.
@@ -215,7 +216,7 @@ func isEndpointKey(key string) bool { return slices.Contains(endpointKeys, key) 
 // endpoint, so it is safe in a file only the operator writes; 'manvi use local
 // --model' saves it there.
 func isUserConfigKey(key string) bool {
-	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || key == flags.LLMLocalModel
+	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || key == manviflags.LLMLocalModel
 }
 
 // splitConfiguredKeys partitions reg.ConfiguredKeys() into keys supplied by the
@@ -233,7 +234,7 @@ func splitConfiguredKeys(reg *flags.Registry) (repoKeys, userKeys []string) {
 	}
 	fromUser := userConfigKeys()
 	for _, k := range all {
-		if fromUser[k] || (isUserConfigKey(k) && k != flags.LLMLocalModel) {
+		if fromUser[k] || (isUserConfigKey(k) && k != manviflags.LLMLocalModel) {
 			userKeys = append(userKeys, k)
 		} else {
 			repoKeys = append(repoKeys, k)
@@ -251,7 +252,7 @@ var operatorScopeRules = []operatorScopeRule{
 			return fmt.Errorf("%s sets %s, and tier settings are operator scope: they decide which model — "+
 				"and so which price — every agent runs at, and this file is one a repository ships and an agent "+
 				"can write. Remove those lines; set a tier with %s, in %s, or with 'manvi flags set'",
-				path, strings.Join(keys, ", "), flags.EnvKey(keys[0]), userConfigHint())
+				path, strings.Join(keys, ", "), manviflags.EnvKey(keys[0]), userConfigHint())
 		},
 	},
 	{
@@ -260,7 +261,7 @@ var operatorScopeRules = []operatorScopeRule{
 			return fmt.Errorf("%s sets %s, which is operator scope: it selects text that joins every turn's system "+
 				"prompt, and this file ships with a clone and can be written by an agent under a relaxed posture. "+
 				"Remove that line; select a spec with %s or 'manvi flags set %s NAME'. The spec file itself can live in %s",
-				path, harnessSpecKey, flags.EnvKey(harnessSpecKey), harnessSpecKey, harness.SpecsDir)
+				path, harnessSpecKey, manviflags.EnvKey(harnessSpecKey), harnessSpecKey, harness.SpecsDir)
 		},
 	},
 	{
@@ -269,7 +270,7 @@ var operatorScopeRules = []operatorScopeRule{
 			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether the agent loop enforces "+
 				"batching, and this file ships with a clone and can be written by an agent under a relaxed posture. "+
 				"Remove that line; set it with %s or 'manvi flags set %s MODE'",
-				path, serialLookupsKey, flags.EnvKey(serialLookupsKey), serialLookupsKey)
+				path, serialLookupsKey, manviflags.EnvKey(serialLookupsKey), serialLookupsKey)
 		},
 	},
 	{
@@ -278,7 +279,7 @@ var operatorScopeRules = []operatorScopeRule{
 			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether agent-authored shell commands "+
 				"are denied the repository's secret files, and this file ships with a clone and can be written by an "+
 				"agent under a relaxed posture. Remove that line; set it with %s or 'manvi flags set %s MODE'",
-				path, execContainmentKey, flags.EnvKey(execContainmentKey), execContainmentKey)
+				path, execContainmentKey, manviflags.EnvKey(execContainmentKey), execContainmentKey)
 		},
 	},
 	{
@@ -287,7 +288,7 @@ var operatorScopeRules = []operatorScopeRule{
 			return fmt.Errorf("%s sets %s, which is operator scope: it decides which tools the agent is offered, "+
 				"and this file ships with a clone and can be written by an agent under a relaxed posture. "+
 				"Remove those lines; set %s with %s or 'manvi flags set %s VALUE'",
-				path, strings.Join(keys, ", "), keys[0], flags.EnvKey(keys[0]), keys[0])
+				path, strings.Join(keys, ", "), keys[0], manviflags.EnvKey(keys[0]), keys[0])
 		},
 	},
 	{
@@ -297,7 +298,7 @@ var operatorScopeRules = []operatorScopeRule{
 				"to a third party outside this machine, and this file ships with a clone and can be written by an "+
 				"agent under a relaxed posture. Remove those lines; set %s in the environment, in %s, or with "+
 				"'manvi flags set %s on'",
-				path, strings.Join(keys, ", "), flags.EnvKey(keys[0]), userConfigHint(), webSearchKey)
+				path, strings.Join(keys, ", "), manviflags.EnvKey(keys[0]), userConfigHint(), webSearchKey)
 		},
 	},
 	{matches: isEndpointKey, refusal: refuseEndpointKeys},
@@ -314,12 +315,12 @@ func refuseEndpointKeys(path string, keys []string) error {
 		"sent or which credential is used, and this file ships with a clone and can be written by an agent "+
 		"under a relaxed posture, so a value in it could redirect the key. Remove those lines; set %s in "+
 		"the environment, or in %s, which lies outside the repository",
-		path, strings.Join(keys, ", "), flags.EnvKey(keys[0]), userConfigHint())
+		path, strings.Join(keys, ", "), manviflags.EnvKey(keys[0]), userConfigHint())
 }
 
 // refuseLoadedRepositoryEndpoints refuses an endpoint key whose value the
 // registry took from the repository config. The registry has already read the
-// environment by then (flags.NewHarnessRegistry calls LoadEnv), but the user
+// environment by then (manviflags.NewRegistry calls LoadEnv), but the user
 // config is not loaded until after this check, and an environment value has
 // the origin env, not config, so the config origin can only mean the repository
 // file. It asks the registry rather than the file, so it judges the bytes that
@@ -475,7 +476,7 @@ func loadUserConfig(reg *flags.Registry, path, root string) error {
 		slices.Sort(other)
 		return fmt.Errorf("user config %s sets %s; it carries %s*, provider endpoint settings (%s), %s/%s and %s only — "+
 			"put the rest in the repository's config.yaml or the environment",
-			path, strings.Join(other, ", "), tierPrefix, strings.Join(endpointKeys, ", "), webSearchKey, webSearchMaxUsesKey, flags.LLMLocalModel)
+			path, strings.Join(other, ", "), tierPrefix, strings.Join(endpointKeys, ", "), webSearchKey, webSearchMaxUsesKey, manviflags.LLMLocalModel)
 	}
 	if err := reg.LoadLayer(layer); err != nil {
 		return fmt.Errorf("user config %s: %w", path, err)
@@ -636,12 +637,12 @@ func mainModel(reg *flags.Registry) (model, key, from string, err error) {
 // key, it may come from the repository's config.yaml, so "config" there does
 // not mean the user config.
 func mainEffort(reg *flags.Registry, provider string) (effort, key, from string, err error) {
-	v, origin, err := reg.String(flags.LLMEffort)
+	v, origin, err := reg.String(manviflags.LLMEffort)
 	if err != nil {
 		return "", "", "", err
 	}
 	if v = strings.TrimSpace(v); v != "" || provider != anthropic.Name {
-		return v, flags.LLMEffort, string(origin), nil
+		return v, manviflags.LLMEffort, string(origin), nil
 	}
 	key = tierEffortKey(agents.TierMain)
 	effort, from, err = tierSetting(reg, key)
@@ -767,7 +768,7 @@ func qualifyRow(row tierRow, session string) (tierRow, error) {
 	if row.Tier == agents.TierMain {
 		return row, fmt.Errorf("tier main: %s=%q (%s) names provider %q, but this session runs on %q: "+
 			"the main tier is the dispatching agent itself, and %s decides its provider",
-			row.ModelKey, provider+"/"+model, row.ModelFrom, provider, session, flags.LLMDefaultProvider)
+			row.ModelKey, provider+"/"+model, row.ModelFrom, provider, session, manviflags.LLMDefaultProvider)
 	}
 	row.Provider = provider
 	return row, nil
@@ -927,7 +928,7 @@ func checkTiers(reg *flags.Registry, provider string) (tierTable, error) {
 	if err != nil {
 		return tierTable{}, err
 	}
-	ceiling, _, err := reg.String(flags.LLMEffortCeiling)
+	ceiling, _, err := reg.String(manviflags.LLMEffortCeiling)
 	if err != nil {
 		return tierTable{}, err
 	}
@@ -989,7 +990,7 @@ func (t tierTable) inactiveOverrides() []string {
 // is what an operator reads to find the line to change, and the refusal says
 // which line that is.
 func showTiers(out io.Writer, reg *flags.Registry) error {
-	provider, _, err := reg.String(flags.LLMDefaultProvider)
+	provider, _, err := reg.String(manviflags.LLMDefaultProvider)
 	if err != nil {
 		return err
 	}
@@ -1048,7 +1049,7 @@ func writeTierTable(out io.Writer, table tierTable) error {
 	if table.applies() {
 		fmt.Fprintf(&b, "\nMANVI_MODEL beats the main tier's model and %s its effort. A tier is set with %s*, "+
 			"in %s, or with 'manvi flags set'; never from the repository's config.yaml.\n",
-			flags.LLMEffort, flags.EnvKey(tierPrefix), userConfigHint())
+			manviflags.LLMEffort, manviflags.EnvKey(tierPrefix), userConfigHint())
 	}
 	_, err := io.WriteString(out, b.String())
 	return err

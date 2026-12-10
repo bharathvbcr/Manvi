@@ -11,6 +11,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -87,7 +88,7 @@ func TestParseRunArgsInvalidMaxSteps(t *testing.T) {
 }
 
 func TestRunHeadlessMissingCredentialReportsActionableError(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,7 @@ func TestRunHeadlessMissingCredentialReportsActionableError(t *testing.T) {
 }
 
 func TestSystemPromptAssembly(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,13 +122,13 @@ func TestSystemPromptAssembly(t *testing.T) {
 }
 
 func TestLocalConfigSamplingParsing(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = reg.Set(flags.Human, flags.LLMLocalTemperature, "0.2")
-	_ = reg.Set(flags.Human, flags.LLMLocalTopP, "0.9")
-	_ = reg.Set(flags.Human, flags.LLMLocalRepetitionPenalty, "1.1")
+	_ = reg.Set(flags.Human, manviflags.LLMLocalTemperature, "0.2")
+	_ = reg.Set(flags.Human, manviflags.LLMLocalTopP, "0.9")
+	_ = reg.Set(flags.Human, manviflags.LLMLocalRepetitionPenalty, "1.1")
 
 	cfg, err := localConfig(reg)
 	if err != nil {

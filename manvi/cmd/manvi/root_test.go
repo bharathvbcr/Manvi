@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // setProjectRootForTest overrides the cached project root during testing.
@@ -322,7 +322,7 @@ func TestScaffoldFromSubdirectory(t *testing.T) {
 	cleanup := setProjectRootForTest(root)
 	defer cleanup()
 
-	reg, err := flags.NewHarnessRegistry(configPath())
+	reg, err := manviflags.NewRegistry(configPath())
 	if err != nil {
 		t.Fatalf("flags registry: %v", err)
 	}
@@ -390,7 +390,7 @@ func TestCheckAndAllow_FromSubdirectory(t *testing.T) {
 	cleanup := setProjectRootForTest(root)
 	defer cleanup()
 
-	reg, err := flags.NewHarnessRegistry(configPath())
+	reg, err := manviflags.NewRegistry(configPath())
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}

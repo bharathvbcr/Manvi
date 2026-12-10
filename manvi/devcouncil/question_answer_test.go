@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -171,8 +172,8 @@ func TestAnAskerErrorIsAnErrorNotAnAutoResolve(t *testing.T) {
 func TestPairQuestionsDisabledDoesNotPutQuestionsToAHuman(t *testing.T) {
 	asker := &testQuestionAsker{}
 	f := newFixtureWith(t, map[string]string{
-		flags.HarnessPosture:       flags.PostureStrict,
-		flags.PairQuestionsEnabled: "false",
+		flags.HarnessPosture:            flags.PostureStrict,
+		manviflags.PairQuestionsEnabled: "false",
 	})
 	f.reg.deps.QuestionAsker = asker
 
@@ -193,7 +194,7 @@ func TestPairQuestionsDisabledDoesNotPutQuestionsToAHuman(t *testing.T) {
 		t.Errorf("answered = %v, want false", payload["answered"])
 	}
 	note, _ := payload["note"].(string)
-	if !strings.Contains(note, flags.PairQuestionsEnabled) {
+	if !strings.Contains(note, manviflags.PairQuestionsEnabled) {
 		t.Errorf("note does not name the setting that suppressed the question: %q", note)
 	}
 }

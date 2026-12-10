@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -184,7 +185,7 @@ func TestCheckReportsABlockInItsExitStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.enforce {
-				t.Setenv(flags.EnvKey(flags.PolicyCommandMode), flags.ModeEnforce)
+				t.Setenv(manviflags.EnvKey(flags.PolicyCommandMode), flags.ModeEnforce)
 			}
 			var out, notes bytes.Buffer
 			err := run(&out, &notes, tc.args)

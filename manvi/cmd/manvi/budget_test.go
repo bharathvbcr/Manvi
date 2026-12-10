@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 func TestParseUSDIsExactAndStrict(t *testing.T) {
@@ -41,7 +42,7 @@ func anthropicFixture(t *testing.T, baseURL string) {
 
 func registry(t *testing.T) *flags.Registry {
 	t.Helper()
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

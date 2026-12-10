@@ -8,12 +8,12 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -237,7 +237,7 @@ func TestServeCriticRunsOnTheAdvisorTierNotTheSessionModel(t *testing.T) {
 // An operator's advisor override, read through the same profile `manvi run`
 // reads, is where the critic runs: nothing here names a model.
 func TestServeCriticHonoursAnOperatorAdvisorOverride(t *testing.T) {
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierAdvisor)), "claude-opus-5-5")
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierAdvisor)), "claude-opus-5-5")
 	table, err := checkTiers(tierRegistry(t), anthropic.Name)
 	if err != nil {
 		t.Fatal(err)
@@ -275,8 +275,8 @@ func TestServeCriticStartsOnABadTierAndEveryVerificationNamesIt(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-fixture-critic")
 	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), anthropic.Name)
-	t.Setenv(flags.EnvKey(tierModelKey(agents.TierAdvisor)), "claude-fable-9")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMDefaultProvider), anthropic.Name)
+	t.Setenv(manviflags.EnvKey(tierModelKey(agents.TierAdvisor)), "claude-fable-9")
 
 	critic := newServeCritic(tierRegistry(t))
 	if critic == nil {

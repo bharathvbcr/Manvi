@@ -11,6 +11,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -70,7 +71,7 @@ func TestUseInTheFaceAdoptsAllOrNothing(t *testing.T) {
 	partial := flags.New()
 	for _, k := range real.Keys() {
 		d, _ := real.Def(k)
-		if k == flags.LLMLocalModel {
+		if k == manviflags.LLMLocalModel {
 			d.Mutable = flags.Startup // as though the face read it once at boot
 		}
 		if err := partial.Define(d); err != nil {
@@ -79,12 +80,12 @@ func TestUseInTheFaceAdoptsAllOrNothing(t *testing.T) {
 	}
 	partial.Seal()
 	h.reg = partial
-	before, _, _ := h.reg.String(flags.LLMDefaultProvider)
+	before, _, _ := h.reg.String(manviflags.LLMDefaultProvider)
 	var out bytes.Buffer
 	if _, err := h.useCommand("S1", &out, []string{"local", "--base-url", "http://127.0.0.1:9/v1", "--model", "m"}); err == nil {
 		t.Fatal("a key the face cannot adopt was not reported")
 	}
-	if got, _, _ := h.reg.String(flags.LLMDefaultProvider); got != before {
+	if got, _, _ := h.reg.String(manviflags.LLMDefaultProvider); got != before {
 		t.Fatalf("provider moved to %q although the model could not; want it left at %q", got, before)
 	}
 }
@@ -111,7 +112,7 @@ func TestUseLocalWithNoModelNamesTheProviderOnTheStatusBar(t *testing.T) {
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
 	for _, e := range sink.events {
-		if e.Kind == ui.KindNotice && strings.Contains(e.Text, flags.LLMDefaultProvider) {
+		if e.Kind == ui.KindNotice && strings.Contains(e.Text, manviflags.LLMDefaultProvider) {
 			if e.Model != "local" {
 				t.Fatalf("switch notice model = %q, want local", e.Model)
 			}
@@ -140,7 +141,7 @@ func TestAConcurrentUserConfigEditIsNotLost(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { beforeUserConfigWrite = func(string) {} })
-	if err := setUserConfigValues(path, []configPair{{flags.LLMLocalModel, "m"}}); err != nil {
+	if err := setUserConfigValues(path, []configPair{{manviflags.LLMLocalModel, "m"}}); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(path)
@@ -255,7 +256,7 @@ func TestLocalGivesNoRunAdviceForAnIdleServer(t *testing.T) {
 	reg := newTestRegistry(t)
 	// As on the machine it was seen on: a local model configured and the
 	// provider still cloud, which is the branch that printed the advice.
-	if err := reg.Set(flags.Human, flags.LLMLocalModel, "qwen3:0.6b"); err != nil {
+	if err := reg.Set(flags.Human, manviflags.LLMLocalModel, "qwen3:0.6b"); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer

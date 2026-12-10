@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // runFlags drives the real command dispatch, so what these tests assert is what
@@ -74,7 +75,7 @@ func TestFlagsSetReportsTheDirectionOfASafetyMove(t *testing.T) {
 func TestFlagsSetRefusesStartupFlagsAfterBoot(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	for _, key := range []string{flags.PolicyHardRules, flags.LogModelVisibleAssert} {
+	for _, key := range []string{flags.PolicyHardRules, manviflags.LogModelVisibleAssert} {
 		out, err := runFlags(t, "flags", "set", key, "false")
 		if err == nil {
 			t.Fatalf("%s was moved after boot; output:\n%s", key, out)
@@ -100,7 +101,7 @@ func TestFlagsSetRefusesBadInput(t *testing.T) {
 		{"illegal enum", []string{"flags", "set", flags.PolicyFileMode, "advisery"}, "expected one of"},
 		{"illegal bool", []string{"flags", "set", flags.GrantsEnabled, "yesnt"}, "bool"},
 		{"illegal duration", []string{"flags", "set", flags.GrantsAgentMaxTTL, "soon"}, "duration"},
-		{"illegal int", []string{"flags", "set", flags.MaxSteps, "many"}, "int"},
+		{"illegal int", []string{"flags", "set", manviflags.MaxSteps, "many"}, "int"},
 		{"extra values", []string{"flags", "set", flags.PolicyFileMode, "off", "please"}, "exactly one value"},
 	}
 	for _, c := range cases {
@@ -151,7 +152,7 @@ func TestFlagsSetSaysHowToMakeItDurable(t *testing.T) {
 	if !strings.Contains(out, "as long as this process") {
 		t.Errorf("the report does not say the override is process-scoped:\n%s", out)
 	}
-	if !strings.Contains(out, flags.EnvKey(flags.PolicyFileMode)) {
+	if !strings.Contains(out, manviflags.EnvKey(flags.PolicyFileMode)) {
 		t.Errorf("the report does not name the environment variable that would be durable:\n%s", out)
 	}
 }
@@ -170,9 +171,9 @@ func TestFlagsSetReportsHowFarTheChangeReaches(t *testing.T) {
 		value string
 		want  string
 	}{
-		{flags.MCPEnabled, "false", "sessions opened from now on"},
+		{manviflags.MCPEnabled, "false", "sessions opened from now on"},
 		{flags.GrantsAgentEnabled, "false", "reloaded before the next turn"},
-		{flags.LLMDefaultProvider, "local", "reloaded before the next turn"},
+		{manviflags.LLMDefaultProvider, "local", "reloaded before the next turn"},
 	}
 	for _, c := range cases {
 		t.Run(c.key, func(t *testing.T) {
@@ -228,14 +229,14 @@ func TestFlagsReportExplainsTheMutabilityColumn(t *testing.T) {
 // harness either reloads nothing while promising it did, or promises nothing
 // while a stale copy goes on deciding.
 func TestReloadPlanMatchesTheFlagCatalogue(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	sawReload, sawLive := false, false
 	for _, key := range reg.Keys() {
 		def, _ := reg.Def(key)
-		reach := flags.ReachOf(def)
+		reach := reg.ReachOf(def)
 		plan := reloadPlanFor(key)
 		switch reach {
 		case flags.ReachReload:
@@ -336,7 +337,7 @@ func flagLine(t *testing.T, table, key string) string {
 func flagTable(t *testing.T, posture string) string {
 	t.Helper()
 	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	if err := manviflags.DefineAll(reg); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.LoadConfig(map[string]string{flags.HarnessPosture: posture}); err != nil {

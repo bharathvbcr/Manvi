@@ -23,6 +23,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -520,7 +521,7 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	h.announceOnce.Do(func() { h.firstSession <- s.id })
 
 	posture, _, _ := h.reg.String(flags.HarnessPosture)
-	provider, _, _ := h.reg.String(flags.LLMDefaultProvider)
+	provider, _, _ := h.reg.String(manviflags.LLMDefaultProvider)
 	model, unresolved := h.describeModel(provider)
 	// Weakened settings ride on the session's opening event rather than a
 	// notice of their own. They are still announced on every session and still
@@ -899,7 +900,7 @@ func (h *harnessHost) useCommand(sessionID string, out *bytes.Buffer, fields []s
 			// process lets the saved choice do. Applying it here would make the
 			// face run on something every new manvi will not.
 			_, _ = fmt.Fprintf(out, "%s is set in this environment, so this face keeps %s for %s; new manvi processes read the saved %s only where it is unset\n",
-				flags.EnvKey(p.key), current.Raw, p.key, p.value)
+				manviflags.EnvKey(p.key), current.Raw, p.key, p.value)
 			continue
 		}
 		if d, ok := h.reg.Def(p.key); !ok || (d.Mutable != flags.HumanOnly && d.Mutable != flags.AgentSettable) {
@@ -917,9 +918,9 @@ func (h *harnessHost) useCommand(sessionID string, out *bytes.Buffer, fields []s
 	if !moved {
 		return "", nil
 	}
-	provider, _, _ := h.reg.String(flags.LLMDefaultProvider)
+	provider, _, _ := h.reg.String(manviflags.LLMDefaultProvider)
 	_, _ = fmt.Fprintf(out, "\nthis face now runs on %s; each session re-attaches on its next turn\n", provider)
-	return flags.LLMDefaultProvider, nil
+	return manviflags.LLMDefaultProvider, nil
 }
 
 // reloadedKey is the key applyFlagChange is given when /use moved something
@@ -927,7 +928,7 @@ func (h *harnessHost) useCommand(sessionID string, out *bytes.Buffer, fields []s
 // from values the registry no longer holds.
 func (h *harnessHost) reloadedKey(moved bool) string {
 	if moved {
-		h.applyFlagChange(flags.LLMDefaultProvider)
+		h.applyFlagChange(manviflags.LLMDefaultProvider)
 	}
 	return ""
 }
@@ -1380,8 +1381,8 @@ func (h *harnessHost) reportTurn(sink ui.Sink, own devcouncil.SubAgentUsage, del
 // one. The difference predates the shared constructor and is kept as it was;
 // it is stated here so that it is a decision rather than a drift.
 func tuiMaxTokens(reg *flags.Registry) int {
-	if name, _, err := reg.String(flags.LLMDefaultProvider); err == nil && name == "local" {
-		if capTokens, _, err := reg.Int(flags.LLMLocalMaxOutputTokens); err == nil && capTokens > 0 {
+	if name, _, err := reg.String(manviflags.LLMDefaultProvider); err == nil && name == "local" {
+		if capTokens, _, err := reg.Int(manviflags.LLMLocalMaxOutputTokens); err == nil && capTokens > 0 {
 			return capTokens
 		}
 	}
@@ -1409,7 +1410,7 @@ func (h *harnessHost) creds() (*credentials.Resolver, *credentials.Scrubber) {
 
 // attachProvider resolves the provider, credential, and model for a session.
 func (h *harnessHost) attachProvider(ctx context.Context, s *tuiSession) error {
-	name, _, err := h.reg.String(flags.LLMDefaultProvider)
+	name, _, err := h.reg.String(manviflags.LLMDefaultProvider)
 	if err != nil {
 		return err
 	}
@@ -1474,7 +1475,7 @@ func (h *harnessHost) attachProvider(ctx context.Context, s *tuiSession) error {
 // The plan is built by the function the agent loop uses, so there is one
 // answer rather than two that can drift.
 func (h *harnessHost) resolveEffortCeiling(provider llm.Provider, model, effort string) (string, error) {
-	ceiling, _, err := h.reg.String(flags.LLMEffortCeiling)
+	ceiling, _, err := h.reg.String(manviflags.LLMEffortCeiling)
 	if err != nil {
 		return "", err
 	}
@@ -1484,11 +1485,11 @@ func (h *harnessHost) resolveEffortCeiling(provider llm.Provider, model, effort 
 	capability, ok := provider.Capability(model)
 	if !ok {
 		return "", fmt.Errorf("%s=%s: %s cannot describe model %q, so the ceiling cannot be checked "+
-			"against the tiers it accepts", flags.EnvKey(flags.LLMEffortCeiling), ceiling,
+			"against the tiers it accepts", manviflags.EnvKey(manviflags.LLMEffortCeiling), ceiling,
 			provider.Name(), model)
 	}
 	if _, err := agent.PlanEffort(capability, effort, ceiling); err != nil {
-		return "", fmt.Errorf("%s=%s: %w", flags.EnvKey(flags.LLMEffortCeiling), ceiling, err)
+		return "", fmt.Errorf("%s=%s: %w", manviflags.EnvKey(manviflags.LLMEffortCeiling), ceiling, err)
 	}
 	return ceiling, nil
 }
@@ -1516,7 +1517,7 @@ func (h *harnessHost) resolveEffort(registry *llm.Registry, provider, model stri
 	// Resolve is the same capability gate the agent loop uses before every
 	// request, so attach cannot accept a value the turn would then refuse.
 	if _, _, err := registry.Resolve(provider, llm.Request{Model: model, Effort: effort}); err != nil {
-		return "", fmt.Errorf("%s=%s: %w", flags.EnvKey(key), effort, err)
+		return "", fmt.Errorf("%s=%s: %w", manviflags.EnvKey(key), effort, err)
 	}
 	return effort, nil
 }

@@ -10,9 +10,9 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // stubArtifactProbe makes doctor's probe answer probe and err.
@@ -147,7 +147,7 @@ func TestDoctorNeverShowsAnUndeterminedArtifactFileSystemAsSupported(t *testing.
 func TestDoctorReportIncludesTheArtifactFileSystem(t *testing.T) {
 	isolatedUserConfig(t)
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
 	state := t.TempDir()
 	t.Setenv("MANVI_STATE_DIR", state)
 	reg, err := newRegistry("")

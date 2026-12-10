@@ -15,10 +15,12 @@ import (
 // levels down, so the module is two levels up.
 const moduleRoot = "../.."
 
-// flagsModulePath is where the catalogue lives after Phase 7 moved the flags
-// package into DevCouncil's go_orchestrator. Readers remain in this module; the
-// declaration does not.
-const flagsModulePath = "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+const (
+	// flagsModulePath is where the DevCouncil gate/policy/grants catalogue lives.
+	flagsModulePath = "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	// manviFlagsCatalog is where Manvi's 36 runtime flags live.
+	manviFlagsCatalog = "manviflags/catalog.go"
+)
 
 // Allowlists excuse a declaration that is genuinely not meant to be read yet.
 //
@@ -74,6 +76,7 @@ func findings(t *testing.T) []Finding {
 	}
 	var all []Finding
 	all = append(all, m.FlagsWithoutReaders(catalog, allowedFlags)...)
+	all = append(all, m.FlagsWithoutReaders(manviFlagsCatalog, allowedFlags)...)
 	all = append(all, m.FieldsWithoutReaders("Definition", "agents/definition.go", allowedRoleFields)...)
 	all = append(all, m.ArgFieldsWithoutReaders(allowedToolArgs)...)
 	return all
@@ -146,6 +149,9 @@ func TestTheAllowlistsHoldNothingStale(t *testing.T) {
 	for _, f := range m.FlagsWithoutReaders(catalog, nil) {
 		live[f.Name] = true
 	}
+	for _, f := range m.FlagsWithoutReaders(manviFlagsCatalog, nil) {
+		live[f.Name] = true
+	}
 	for _, f := range m.FieldsWithoutReaders("Definition", "agents/definition.go", nil) {
 		live[f.Name] = true
 	}
@@ -180,11 +186,13 @@ func TestTheGuardIsActuallyExaminingSomething(t *testing.T) {
 		t.Fatalf("the guard parsed only %d files; it is not looking at the harness", len(m.files))
 	}
 
-	// The catalogue must be present and must define flags, or the flag check
+	// Both catalogues must be present and must define flags, or the flag check
 	// silently examines nothing.
-	defined := m.FlagsWithoutReaders(catalog, nil)
-	if len(defined) == 1 && strings.Contains(defined[0].Why, "was not found") {
-		t.Fatal("the flag catalogue was not found; the flag check examined nothing")
+	for _, cat := range []string{catalog, manviFlagsCatalog} {
+		defined := m.FlagsWithoutReaders(cat, nil)
+		if len(defined) == 1 && strings.Contains(defined[0].Why, "was not found") {
+			t.Fatalf("the flag catalogue %s was not found; the flag check examined nothing", cat)
+		}
 	}
 
 	// And agents.Definition must still be a JSON-tagged struct, or the field

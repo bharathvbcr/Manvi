@@ -8,6 +8,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -30,7 +31,7 @@ import (
 // directly rather than left to a convention nobody re-reads.
 func TestVerifyCommandIsNotASetting(t *testing.T) {
 	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	if err := manviflags.DefineAll(reg); err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range reg.Keys() {

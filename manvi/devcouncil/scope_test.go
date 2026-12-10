@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -29,7 +30,7 @@ func (f *fixture) secondSession(t *testing.T) *fixture {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), f.db)
 
 	regFlags := flags.New()
-	if err := flags.DefineHarnessFlags(regFlags); err != nil {
+	if err := manviflags.DefineAll(regFlags); err != nil {
 		t.Fatal(err)
 	}
 	if err := regFlags.LoadConfig(map[string]string{flags.HarnessPosture: flags.PostureStrict}); err != nil {

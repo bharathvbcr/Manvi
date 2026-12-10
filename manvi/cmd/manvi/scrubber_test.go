@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -30,7 +31,7 @@ func TestMCPPassthroughSecretIsScrubbedFromToolResultAndSessionLog(t *testing.T)
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("MANVI_TEST_MCP_TOKEN", passthroughToken)
-			reg, err := flags.NewHarnessRegistry("")
+			reg, err := manviflags.NewRegistry("")
 			if err != nil {
 				t.Fatal(err)
 			}

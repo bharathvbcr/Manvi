@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // Adversarial tests for fix-a: agentWritable delegating to mcp.PathIsInside,
@@ -452,7 +452,7 @@ func TestAdvFixaAdviceNeverNamesAUserConfigInsideTheRepo(t *testing.T) {
 	inside := filepath.Join(root, ".devcouncil", "user.yaml")
 	t.Setenv(envUserConfig, inside)
 
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ func TestAdvFixaAdviceDefaultLocationInsideTheRepo(t *testing.T) {
 	if err != nil {
 		t.Skipf("no user config dir: %v", err)
 	}
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,13 +5,14 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // registryWith builds a flag registry carrying the given settings.
 func registryWith(t *testing.T, values map[string]string) *flags.Registry {
 	t.Helper()
 	reg := flags.New()
-	if err := flags.DefineHarnessFlags(reg); err != nil {
+	if err := manviflags.DefineAll(reg); err != nil {
 		t.Fatal(err)
 	}
 	if len(values) > 0 {
@@ -29,7 +30,7 @@ func registryWith(t *testing.T, values map[string]string) *flags.Registry {
 // narrowed and never switched off, so a local model could still activate the
 // sub-agent group and dispatch a team onto the one GPU it was already using.
 func TestLocalSessionsRunSolo(t *testing.T) {
-	reg := registryWith(t, map[string]string{flags.LLMDefaultProvider: "local"})
+	reg := registryWith(t, map[string]string{manviflags.LLMDefaultProvider: "local"})
 	got := ResolveBounds(reg)
 	if got.MaxDepth != 0 {
 		t.Fatalf("MaxDepth = %d on a local session, want 0 — narrowing delegation is not "+
@@ -38,7 +39,7 @@ func TestLocalSessionsRunSolo(t *testing.T) {
 	if got.DepthReason == "" {
 		t.Fatal("a depth this harness imposed must say why, or the refusal blames the flag")
 	}
-	if strings.Contains(got.DepthReason, flags.AgentsMaxSpawnDepth) {
+	if strings.Contains(got.DepthReason, manviflags.AgentsMaxSpawnDepth) {
 		t.Fatalf("DepthReason = %q; it must name the cause, not the setting that did not decide it",
 			got.DepthReason)
 	}
@@ -49,8 +50,8 @@ func TestLocalSessionsRunSolo(t *testing.T) {
 // misreports their own configuration back at them.
 func TestLocalSoloOverridesAnExplicitDepth(t *testing.T) {
 	reg := registryWith(t, map[string]string{
-		flags.LLMDefaultProvider:  "local",
-		flags.AgentsMaxSpawnDepth: "2",
+		manviflags.LLMDefaultProvider:  "local",
+		manviflags.AgentsMaxSpawnDepth: "2",
 	})
 	if got := ResolveBounds(reg); got.MaxDepth != 0 {
 		t.Fatalf("MaxDepth = %d, want 0: the plane rule is not advisory", got.MaxDepth)
@@ -63,8 +64,8 @@ func TestNonLocalProvidersKeepTheirDepth(t *testing.T) {
 	for _, provider := range []string{"anthropic", "gemini", "xai", "openaicompat"} {
 		t.Run(provider, func(t *testing.T) {
 			reg := registryWith(t, map[string]string{
-				flags.LLMDefaultProvider:  provider,
-				flags.AgentsMaxSpawnDepth: "1",
+				manviflags.LLMDefaultProvider:  provider,
+				manviflags.AgentsMaxSpawnDepth: "1",
 			})
 			got := ResolveBounds(reg)
 			if got.MaxDepth != 1 {
@@ -82,8 +83,8 @@ func TestNonLocalProvidersKeepTheirDepth(t *testing.T) {
 // setting, not dressed up as a hardware decision.
 func TestExplicitZeroDepthIsNotAttributedToTheProvider(t *testing.T) {
 	reg := registryWith(t, map[string]string{
-		flags.LLMDefaultProvider:  "anthropic",
-		flags.AgentsMaxSpawnDepth: "0",
+		manviflags.LLMDefaultProvider:  "anthropic",
+		manviflags.AgentsMaxSpawnDepth: "0",
 	})
 	got := ResolveBounds(reg)
 	if got.MaxDepth != 0 {
@@ -99,8 +100,8 @@ func TestExplicitZeroDepthIsNotAttributedToTheProvider(t *testing.T) {
 // catalogue's default, and a local session that could not read its settings
 // still does not get to delegate on the strength of a failed read.
 func TestUnreadableRegistryDoesNotWiden(t *testing.T) {
-	if got := ResolveBounds(nil); got.MaxDepth > flags.DefaultAgentsMaxSpawnDepth ||
-		got.MaxFanout > flags.DefaultAgentsMaxFanout {
+	if got := ResolveBounds(nil); got.MaxDepth > manviflags.DefaultAgentsMaxSpawnDepth ||
+		got.MaxFanout > manviflags.DefaultAgentsMaxFanout {
 		t.Fatalf("ResolveBounds(nil) = %+v, wider than the catalogue defaults", got)
 	}
 }
@@ -111,8 +112,8 @@ func TestUnreadableRegistryDoesNotWiden(t *testing.T) {
 // device the local cap exists to protect.
 func TestFanoutFollowsWhereTheChildrenActuallyRun(t *testing.T) {
 	reg := registryWith(t, map[string]string{
-		flags.LLMDefaultProvider: "anthropic",
-		flags.AgentsMaxFanout:    "8",
+		manviflags.LLMDefaultProvider: "anthropic",
+		manviflags.AgentsMaxFanout:    "8",
 	})
 	bounds := ResolveBounds(reg)
 	if bounds.MaxFanout != 8 {
@@ -161,7 +162,7 @@ func TestFanoutIsNotNarrowedForInheritingChildren(t *testing.T) {
 // A local session is already capped at 2, so a local child narrows nothing
 // further and must not claim to.
 func TestFanoutOnALocalSessionReportsNoFurtherNarrowing(t *testing.T) {
-	reg := registryWith(t, map[string]string{flags.LLMDefaultProvider: "local"})
+	reg := registryWith(t, map[string]string{manviflags.LLMDefaultProvider: "local"})
 	bounds := ResolveBounds(reg)
 	got, reason := FanoutFor(bounds, []string{"local/model"})
 	if got != bounds.MaxFanout {

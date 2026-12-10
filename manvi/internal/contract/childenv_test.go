@@ -11,7 +11,7 @@ import (
 // child. As with the other allowlists here, an entry that no longer matches a
 // read fails the test.
 var allowedEnvironReads = map[string]string{
-	"cmd/manvi/main.go": "flags.StaleEnv and flags.RetiredEnv read the variable names to report renamed and retired settings; nothing is spawned with them",
+	"cmd/manvi/main.go": "manviflags.StaleEnv and manviflags.RetiredEnv read the variable names to report renamed and retired settings; nothing is spawned with them",
 }
 
 // TestNoChildInheritsThisProcessEnvironment is what `manvi version --json`

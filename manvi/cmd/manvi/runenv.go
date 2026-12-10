@@ -12,6 +12,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -68,7 +69,7 @@ func (e runEnv) subAgentConfig(reg *flags.Registry, pipeline *tools.Registry, na
 // ctx bounds the provider build, which can probe a local server for its address
 // and wait on the spend ledger's lock.
 func buildRunEnv(ctx context.Context, notes io.Writer, reg *flags.Registry, pipeline *tools.Registry) (runEnv, error) {
-	providerName, _, err := reg.String(flags.LLMDefaultProvider)
+	providerName, _, err := reg.String(manviflags.LLMDefaultProvider)
 	if err != nil {
 		return runEnv{}, err
 	}
@@ -104,7 +105,7 @@ func buildRunEnv(ctx context.Context, notes io.Writer, reg *flags.Registry, pipe
 	if err != nil {
 		return runEnv{}, err
 	}
-	effortCeiling, _, err := reg.String(flags.LLMEffortCeiling)
+	effortCeiling, _, err := reg.String(manviflags.LLMEffortCeiling)
 	if err != nil {
 		return runEnv{}, err
 	}
@@ -120,7 +121,7 @@ func buildRunEnv(ctx context.Context, notes io.Writer, reg *flags.Registry, pipe
 			// The same plan the loop builds, from the same function, so a
 			// ceiling accepted here cannot be one the turn then refuses.
 			if _, verr := agent.PlanEffort(capability, effort, effortCeiling); verr != nil {
-				return runEnv{}, fmt.Errorf("%s=%s: %w", flags.EnvKey(flags.LLMEffortCeiling), effortCeiling, verr)
+				return runEnv{}, fmt.Errorf("%s=%s: %w", manviflags.EnvKey(manviflags.LLMEffortCeiling), effortCeiling, verr)
 			}
 		}
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -173,16 +174,16 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 // over the absence of a file this harness guessed at would break every run that
 // has never configured MCP at all.
 func buildMCP(reg *flags.Registry, root string) (*mcp.Manager, error) {
-	on, origin, err := reg.Bool(flags.MCPEnabled)
+	on, origin, err := reg.Bool(manviflags.MCPEnabled)
 	if err != nil {
 		return nil, err
 	}
 	if !on {
 		return mcp.NewDisabledManager(root,
-			fmt.Sprintf("%s=false (%s)", flags.MCPEnabled, origin)), nil
+			fmt.Sprintf("%s=false (%s)", manviflags.MCPEnabled, origin)), nil
 	}
 
-	path, pathOrigin, err := reg.String(flags.MCPConfig)
+	path, pathOrigin, err := reg.String(manviflags.MCPConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +197,7 @@ func buildMCP(reg *flags.Registry, root string) (*mcp.Manager, error) {
 		Path:     path,
 		Declared: pathOrigin != flags.OriginDefault,
 	}); err != nil {
-		return nil, fmt.Errorf("%s=%q (%s): %w", flags.MCPConfig, path, pathOrigin, err)
+		return nil, fmt.Errorf("%s=%q (%s): %w", manviflags.MCPConfig, path, pathOrigin, err)
 	}
 	return mgr, nil
 }

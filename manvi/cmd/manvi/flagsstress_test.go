@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // TestFlagsSetSweepsTheWholeCatalogue.
@@ -17,7 +18,7 @@ import (
 // whose enum lists a value Set refuses — and either of those is a setting an
 // operator can move and then cannot put back.
 func TestFlagsSetSweepsTheWholeCatalogue(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,14 +110,14 @@ func TestFlagsSetThroughTheTUIQuoting(t *testing.T) {
 // unreachable from the composer, where there is no shell to do the quoting.
 func TestClearingAnOptionalSettingIsExpressible(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if _, err := runFlags(t, "flags", "set", flags.LLMLocalTemperature, "0.2"); err != nil {
+	if _, err := runFlags(t, "flags", "set", manviflags.LLMLocalTemperature, "0.2"); err != nil {
 		t.Fatal(err)
 	}
-	out, err := runFlags(t, "flags", "set", flags.LLMLocalTemperature, "")
+	out, err := runFlags(t, "flags", "set", manviflags.LLMLocalTemperature, "")
 	if err != nil {
 		t.Fatalf("clearing an optional setting was refused: %v", err)
 	}
-	if !strings.Contains(out, flags.LLMLocalTemperature) {
+	if !strings.Contains(out, manviflags.LLMLocalTemperature) {
 		t.Errorf("the report does not name the cleared key:\n%s", out)
 	}
 }
@@ -173,7 +174,7 @@ func TestApplyFlagChangeUnderConcurrentAttachment(t *testing.T) {
 	go func() {
 		defer writer.Done()
 		for i := 0; i < 400; i++ {
-			h.applyFlagChange(flags.LLMDefaultProvider)
+			h.applyFlagChange(manviflags.LLMDefaultProvider)
 			h.applyFlagChange(flags.GrantsAgentEnabled)
 			h.applyFlagChange(flags.PolicyFileMode)
 		}

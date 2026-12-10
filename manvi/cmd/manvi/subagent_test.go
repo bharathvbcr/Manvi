@@ -13,8 +13,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -53,7 +53,7 @@ func TestASubAgentWithNoPromptIsRefused(t *testing.T) {
 // real registry rather than a fixture: a child can never spawn a child, and a
 // read-only child cannot reach a mutating tool even by naming it.
 func TestAChildToolSurfaceCannotRecurseOrWrite(t *testing.T) {
-	reg, err := flags.NewHarnessRegistry("")
+	reg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

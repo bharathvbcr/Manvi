@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -189,7 +189,7 @@ func surfaceRegistry(t *testing.T) *tools.Registry {
 // wide. This asserts the property against the real native surface rather than
 // against a list of names copied out of it.
 func TestAChildCannotReachAnySubAgentDispatchTool(t *testing.T) {
-	flagReg, err := flags.NewHarnessRegistry("")
+	flagReg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

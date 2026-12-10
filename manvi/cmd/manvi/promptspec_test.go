@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -104,11 +105,11 @@ func TestTwoAssembliesOfTheSameSpecAreByteIdentical(t *testing.T) {
 func TestASpecSectionNeverDisplacesAnEssentialSectionUnderBudgetPressure(t *testing.T) {
 	// A 2,048-token window is a 256-token prompt budget, far under what the
 	// essential sections cost; the spec section is within its own share (64).
-	settings := map[string]string{harnessSpecKey: "house", flags.LLMLocalContextWindow: "2048"}
+	settings := map[string]string{harnessSpecKey: "house", manviflags.LLMLocalContextWindow: "2048"}
 	reg := specRegistry(t, settings)
 	files := repoFiles{harness.SpecsDir + "/house.json": specJSON("house", "Prefer small functions and name the invariant.")}
 
-	_, base, _, _ := assembleTurn(t, specRegistry(t, map[string]string{flags.LLMLocalContextWindow: "2048"}), local.Name, inputsFor(files, nil, nil), &turnState{})
+	_, base, _, _ := assembleTurn(t, specRegistry(t, map[string]string{manviflags.LLMLocalContextWindow: "2048"}), local.Name, inputsFor(files, nil, nil), &turnState{})
 	text, report, faults, id := assembleTurn(t, reg, local.Name, inputsFor(files, nil, nil), &turnState{})
 
 	if strings.Contains(text, "Prefer small functions") {

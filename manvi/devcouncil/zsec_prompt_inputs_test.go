@@ -9,6 +9,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // promptInputNames are the root files an agent must not be able to write: the
@@ -97,7 +98,7 @@ func TestGateRefusesPromptInputsUnderEveryPosture(t *testing.T) {
 		".devcouncil/plugins/a/plugin.json")
 	for _, posture := range []string{flags.PostureStrict, flags.PostureDev, flags.PostureYolo} {
 		reg := flags.New()
-		if err := flags.DefineHarnessFlags(reg); err != nil {
+		if err := manviflags.DefineAll(reg); err != nil {
 			t.Fatal(err)
 		}
 		if err := reg.LoadConfig(map[string]string{flags.HarnessPosture: posture}); err != nil {

@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // manvi use chooses, once for the whole machine, whether Manvi runs on the
@@ -200,7 +201,7 @@ func useChange(mode, model, baseURL string, given map[string]bool) ([]configPair
 	if mode == modeLocal {
 		provider = local.Name
 	}
-	pairs := []configPair{{flags.LLMDefaultProvider, provider}}
+	pairs := []configPair{{manviflags.LLMDefaultProvider, provider}}
 	if given["model"] {
 		model = strings.TrimSpace(model)
 		if mode == modeCloud {
@@ -212,14 +213,14 @@ func useChange(mode, model, baseURL string, given map[string]bool) ([]configPair
 			if err := checkLocalModelID(model); err != nil {
 				return nil, err
 			}
-			pairs = append(pairs, configPair{flags.LLMLocalModel, model})
+			pairs = append(pairs, configPair{manviflags.LLMLocalModel, model})
 		}
 	}
 	if given["base-url"] {
 		if err := checkLocalBaseURL(baseURL); err != nil {
 			return nil, err
 		}
-		pairs = append(pairs, configPair{flags.LLMLocalBaseURL, baseURL})
+		pairs = append(pairs, configPair{manviflags.LLMLocalBaseURL, baseURL})
 	}
 	return pairs, nil
 }
@@ -258,7 +259,7 @@ func checkLocalBaseURL(raw string) error {
 // useStatusFor reads the mode in force and what each mode would use, through
 // the registry the next run builds.
 func useStatusFor(reg *flags.Registry) useStatus {
-	provider, origin, _ := reg.String(flags.LLMDefaultProvider)
+	provider, origin, _ := reg.String(manviflags.LLMDefaultProvider)
 	s := useStatus{Provider: provider, ProviderFrom: originName(origin), Mode: modeOf(provider),
 		ShadowedBy: []string{}, Warnings: []string{}}
 	if path, err := userConfigPath(); err == nil {
@@ -273,8 +274,8 @@ func useStatusFor(reg *flags.Registry) useStatus {
 		s.Cloud.ModelFrom = originName(flags.OriginEnv)
 	}
 
-	base, baseOrigin, _ := reg.String(flags.LLMLocalBaseURL)
-	localModel, localOrigin, _ := reg.String(flags.LLMLocalModel)
+	base, baseOrigin, _ := reg.String(manviflags.LLMLocalBaseURL)
+	localModel, localOrigin, _ := reg.String(manviflags.LLMLocalModel)
 	s.Local = useLocal{BaseURL: base, BaseURLFrom: originName(baseOrigin), Model: strings.TrimSpace(localModel), ModelFrom: originName(localOrigin)}
 
 	switch s.Mode {
@@ -297,10 +298,10 @@ func useStatusFor(reg *flags.Registry) useStatus {
 
 	shadow := func(key string, origin flags.Origin) {
 		if origin == flags.OriginEnv {
-			s.ShadowedBy = append(s.ShadowedBy, flags.EnvKey(key))
+			s.ShadowedBy = append(s.ShadowedBy, manviflags.EnvKey(key))
 		}
 	}
-	shadow(flags.LLMDefaultProvider, origin)
+	shadow(manviflags.LLMDefaultProvider, origin)
 	if envModel != "" {
 		s.ShadowedBy = append(s.ShadowedBy, "MANVI_MODEL")
 	}
@@ -308,8 +309,8 @@ func useStatusFor(reg *flags.Registry) useStatus {
 	case modeCloud:
 		shadow(tierModelKey(agents.TierMain), tierOrigin)
 	case modeLocal:
-		shadow(flags.LLMLocalBaseURL, baseOrigin)
-		shadow(flags.LLMLocalModel, localOrigin)
+		shadow(manviflags.LLMLocalBaseURL, baseOrigin)
+		shadow(manviflags.LLMLocalModel, localOrigin)
 	}
 	return s
 }
@@ -330,7 +331,7 @@ func humanConfigOrigin(origin, key string, fromUser map[string]bool) string {
 	if origin != string(flags.OriginConfig) {
 		return origin
 	}
-	if fromUser[key] || (isUserConfigKey(key) && key != flags.LLMLocalModel) {
+	if fromUser[key] || (isUserConfigKey(key) && key != manviflags.LLMLocalModel) {
 		return "user config"
 	}
 	return "repo config"
@@ -338,10 +339,10 @@ func humanConfigOrigin(origin, key string, fromUser map[string]bool) string {
 
 func printUseStatus(out io.Writer, s useStatus) error {
 	fromUser := userConfigKeys()
-	providerFrom := humanConfigOrigin(s.ProviderFrom, flags.LLMDefaultProvider, fromUser)
+	providerFrom := humanConfigOrigin(s.ProviderFrom, manviflags.LLMDefaultProvider, fromUser)
 	cloudFrom := humanConfigOrigin(s.Cloud.ModelFrom, tierModelKey(agents.TierMain), fromUser)
-	localBaseFrom := humanConfigOrigin(s.Local.BaseURLFrom, flags.LLMLocalBaseURL, fromUser)
-	localModelFrom := humanConfigOrigin(s.Local.ModelFrom, flags.LLMLocalModel, fromUser)
+	localBaseFrom := humanConfigOrigin(s.Local.BaseURLFrom, manviflags.LLMLocalBaseURL, fromUser)
+	localModelFrom := humanConfigOrigin(s.Local.ModelFrom, manviflags.LLMLocalModel, fromUser)
 	modelFrom := s.ModelFrom
 	switch s.Mode {
 	case modeCloud:

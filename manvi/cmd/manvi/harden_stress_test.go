@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 func TestAdversarialYAMLConfigs(t *testing.T) {
@@ -126,7 +126,7 @@ llm:
 				t.Fatal(err)
 			}
 
-			reg, err := flags.NewHarnessRegistry(cfgPath)
+			reg, err := manviflags.NewRegistry(cfgPath)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error for %s, got nil", tc.name)
@@ -144,15 +144,15 @@ llm:
 			}
 
 			if tc.wantModel != "" {
-				m, _, err := reg.String(flags.LLMLocalModel)
+				m, _, err := reg.String(manviflags.LLMLocalModel)
 				if err != nil || m != tc.wantModel {
 					t.Errorf("model = %q, want %q", m, tc.wantModel)
 				}
 			}
 			if tc.wantInit {
-				on, _, err := reg.Bool(flags.HarnessInitEnabled)
+				on, _, err := reg.Bool(manviflags.HarnessInitEnabled)
 				if err != nil || !on {
-					t.Errorf("%s = %v (err %v), want true", flags.HarnessInitEnabled, on, err)
+					t.Errorf("%s = %v (err %v), want true", manviflags.HarnessInitEnabled, on, err)
 				}
 			}
 		})
@@ -269,7 +269,7 @@ func TestCorruptedDevMapIsRefusedNotIgnored(t *testing.T) {
 	cleanup := setProjectRootForTest(root)
 	defer cleanup()
 
-	reg, err := flags.NewHarnessRegistry(configPath())
+	reg, err := manviflags.NewRegistry(configPath())
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestAbsentDevMapIsNotAnError(t *testing.T) {
 	cleanup := setProjectRootForTest(root)
 	defer cleanup()
 
-	reg, err := flags.NewHarnessRegistry(configPath())
+	reg, err := manviflags.NewRegistry(configPath())
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}

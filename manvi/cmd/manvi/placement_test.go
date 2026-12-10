@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
@@ -190,7 +190,7 @@ func TestRoleModelAndPromptReachTheWire(t *testing.T) {
 	// each of seven research children — a fan-out wide enough for basic — to
 	// the basic tier's model, each under its own role's prompt.
 	t.Run("mixed fan-out", func(t *testing.T) {
-		flagReg, err := flags.NewHarnessRegistry("")
+		flagReg, err := manviflags.NewRegistry("")
 		if err != nil {
 			t.Fatal(err)
 		}

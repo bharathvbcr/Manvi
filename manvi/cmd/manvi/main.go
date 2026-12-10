@@ -23,6 +23,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/bootstrap"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 const usage = `manvi — the DevCouncil execution harness
@@ -418,7 +419,7 @@ func run(out, notes io.Writer, args []string) error {
 	// variable it reads was renamed with it; an environment still exporting the
 	// old names would otherwise be silently ignored — including the safety
 	// flags, which is the one class of setting whose silent loss is worst.
-	if stale := flags.StaleEnv(os.Environ()); len(stale) > 0 {
+	if stale := manviflags.StaleEnv(os.Environ()); len(stale) > 0 {
 		var b strings.Builder
 		b.WriteString("these environment variables use the old prefix and are no longer read:\n")
 		for _, v := range stale {
@@ -433,7 +434,7 @@ func run(out, notes io.Writer, args []string) error {
 	// defined — so MANVI_LLM_PROVIDER_LOCAL_ENABLED would go from doing nothing
 	// silently to doing nothing silently, and the operator who set it would
 	// have no way to learn that the setting is gone or what replaced it.
-	if retired := flags.RetiredEnv(os.Environ()); len(retired) > 0 {
+	if retired := manviflags.RetiredEnv(os.Environ()); len(retired) > 0 {
 		var b strings.Builder
 		b.WriteString("these environment variables set settings this harness no longer has:\n")
 		for _, r := range retired {
@@ -642,7 +643,7 @@ func preparesRepository(args []string) bool {
 // directory should not meet that decision as a failure from sqlite about a
 // directory the harness could have made.
 func scaffold(reg *flags.Registry) (bootstrap.Report, error) {
-	on, _, err := reg.Bool(flags.HarnessInitEnabled)
+	on, _, err := reg.Bool(manviflags.HarnessInitEnabled)
 	if err != nil {
 		return bootstrap.Report{}, err
 	}

@@ -11,9 +11,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -153,7 +153,7 @@ func TestParallelWorktreeSubagentsMutateSameFileWithoutTouchingParentCheckout(t 
 	t.Setenv("MANVI_PROJECT_ROOT", repo)
 	t.Setenv("MANVI_POLICY_FILE_MODE", "advisory")
 
-	flagReg, err := flags.NewHarnessRegistry("")
+	flagReg, err := manviflags.NewRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}

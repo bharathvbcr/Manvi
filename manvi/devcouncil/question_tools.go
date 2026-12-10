@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -86,7 +87,7 @@ func (a ApproverAsker) AskQuestions(ctx context.Context, questions []Question) (
 			// Unique per call, not per position: "QUESTION-0001" named the first
 			// question of every call, so an answer to one bound to the next.
 			ID:       ui.NewRequestID("question"),
-			Rule:     flags.PairQuestionsEnabled,
+			Rule:     manviflags.PairQuestionsEnabled,
 			Severity: "ask",
 			Subject:  "question",
 			// Reason is the card's body, which is where a question belongs: the
@@ -241,10 +242,10 @@ func (r *Registry) askQuestion(ctx context.Context, call tools.Call) tools.Resul
 // The asker being nil is the other gate, checked separately, so a run with the
 // flag on and no UI still does not pretend to have asked.
 func (r *Registry) pairingEnabled() (bool, string) {
-	if r.settingOn(flags.PairQuestionsEnabled, true) {
+	if r.settingOn(manviflags.PairQuestionsEnabled, true) {
 		return true, ""
 	}
-	return false, flags.PairQuestionsEnabled + " is off, so this run does not put questions to a human"
+	return false, manviflags.PairQuestionsEnabled + " is off, so this run does not put questions to a human"
 }
 
 func (r *Registry) postureIsYolo() bool {

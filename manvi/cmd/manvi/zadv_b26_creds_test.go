@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // Adversarial pass on b26-creds: who can make an endpoint Named, and does the
@@ -72,8 +73,8 @@ func advB26SentinelResolver() *credentials.Resolver {
 func advB26Env(t *testing.T, userConfig string) {
 	t.Helper()
 	for _, k := range []string{
-		flags.EnvKey(flags.LLMLocalBaseURL), flags.EnvKey(flags.LLMXAIBaseURL), flags.EnvKey(flags.LLMGeminiBaseURL),
-		flags.EnvKey(flags.LLMDefaultProvider), flags.EnvKey(flags.LLMLocalModel),
+		manviflags.EnvKey(manviflags.LLMLocalBaseURL), manviflags.EnvKey(manviflags.LLMXAIBaseURL), manviflags.EnvKey(manviflags.LLMGeminiBaseURL),
+		manviflags.EnvKey(manviflags.LLMDefaultProvider), manviflags.EnvKey(manviflags.LLMLocalModel),
 	} {
 		t.Setenv(k, "")
 		_ = os.Unsetenv(k)
@@ -131,7 +132,7 @@ func TestAdvB26CredsRepositoryCannotNameALocalEndpoint(t *testing.T) {
 			if err != nil {
 				return // refused: holds
 			}
-			for _, key := range []string{flags.LLMLocalBaseURL, flags.LLMXAIBaseURL, flags.LLMGeminiBaseURL, flags.LLMDefaultProvider} {
+			for _, key := range []string{manviflags.LLMLocalBaseURL, manviflags.LLMXAIBaseURL, manviflags.LLMGeminiBaseURL, manviflags.LLMDefaultProvider} {
 				v, origin, err := reg.String(key)
 				if err != nil {
 					continue
@@ -187,7 +188,7 @@ func TestAdvB26CredsUserConfigThatLeadsIntoTheRepositoryIsNotOperatorScope(t *te
 			if err != nil {
 				return // refused: holds
 			}
-			if v, origin, _ := reg.String(flags.LLMLocalBaseURL); origin != flags.OriginDefault {
+			if v, origin, _ := reg.String(manviflags.LLMLocalBaseURL); origin != flags.OriginDefault {
 				t.Errorf("a user config that is the repository's own file (%s) Named %q (origin %s)", kind, v, origin)
 			}
 		})
@@ -201,14 +202,14 @@ func TestAdvB26CredsEmptyEnvBaseURLIsNotNamed(t *testing.T) {
 	for _, val := range []string{"", "   "} {
 		t.Run("["+val+"]", func(t *testing.T) {
 			advB26Env(t, filepath.Join(t.TempDir(), "absent.yaml"))
-			t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), val)
+			t.Setenv(manviflags.EnvKey(manviflags.LLMLocalBaseURL), val)
 			cfg, root := advB26RepoFile(t, "max_steps: 3\n")
 			defer setProjectRootForTest(root)()
 			reg, err := newRegistry(cfg)
 			if err != nil {
 				t.Skipf("refused at load: %v", err)
 			}
-			base, origin, _ := reg.String(flags.LLMLocalBaseURL)
+			base, origin, _ := reg.String(manviflags.LLMLocalBaseURL)
 			if origin != flags.OriginDefault && strings.TrimSpace(base) == "" {
 				_, cred := resolveLocalEndpoint(context.Background(), reg, base, advB26Local(advB26SentinelResolver()), nil, "")
 				if cred != nil {
@@ -272,7 +273,7 @@ func TestAdvB26CredsUnnamedDefaultServerGetsNoKey(t *testing.T) {
 // to run, and never the key.
 func TestAdvB26CredsUnnamedProtectedServerRefusalNamesTheCommandAndNoKey(t *testing.T) {
 	rec, reg := advB26DefaultPort(t, http.StatusUnauthorized)
-	declared, _, _ := reg.String(flags.LLMLocalBaseURL)
+	declared, _, _ := reg.String(manviflags.LLMLocalBaseURL)
 	var notes strings.Builder
 	base, cred := resolveLocalEndpoint(context.Background(), reg, declared, advB26Local(advB26SentinelResolver()), &notes, "")
 	for _, a := range rec.saw() {
@@ -302,7 +303,7 @@ func TestAdvB26CredsUnnamedProtectedServerRefusalNamesTheCommandAndNoKey(t *test
 func TestAdvB26CredsNamedEnvAddressStillGetsTheKey(t *testing.T) {
 	rec := newAdvB26Recorder(t, http.StatusOK, nil)
 	advB26Env(t, filepath.Join(t.TempDir(), "absent.yaml"))
-	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), rec.URL+"/v1")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalBaseURL), rec.URL+"/v1")
 	cfg, root := advB26RepoFile(t, "max_steps: 3\n")
 	defer setProjectRootForTest(root)()
 	reg, err := newRegistry(cfg)

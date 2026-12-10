@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // probe makes one real request against a provider.
@@ -205,7 +206,7 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 				"dropped for this probe. Left set, the filter starts inside a thinking block that "+
 				"never closes and files every answer as reasoning — turns then end with no answer "+
 				"at all. Unset it for this server",
-			flags.LLMLocalAssumePrefill))
+			manviflags.LLMLocalAssumePrefill))
 	}
 	if len(req.Tools) > 0 {
 		if len(calls) == 0 {

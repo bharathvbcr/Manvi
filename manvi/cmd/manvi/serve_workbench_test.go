@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -39,7 +40,7 @@ func TestServeRejectsAmbiguousWorkbenchDatabaseFlagsBeforeStarting(t *testing.T)
 
 func TestWorkbenchConfigurationUsesExplicitSelectionWithoutDiscovery(t *testing.T) {
 	t.Setenv("MANVI_MODEL", "")
-	reg := registryWith(t, map[string]string{flags.LLMDefaultProvider: "local", flags.LLMLocalModel: "saved-model", flags.LLMLocalBaseURL: "http://127.0.0.1:1/v1"})
+	reg := registryWith(t, map[string]string{manviflags.LLMDefaultProvider: "local", manviflags.LLMLocalModel: "saved-model", manviflags.LLMLocalBaseURL: "http://127.0.0.1:1/v1"})
 	settings, err := workbenchEnhancementConfiguration(context.Background(), io.Discard, reg)
 	if err != nil || settings.Model != "saved-model" || settings.ModelSource != "llm.local.model" {
 		t.Fatalf("configured local selection: %+v %v", settings, err)
@@ -50,7 +51,7 @@ func TestWorkbenchConfigurationUsesExplicitSelectionWithoutDiscovery(t *testing.
 		t.Fatalf("explicit override: %+v %v", settings, err)
 	}
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(flags.LLMLocalModel), "local-only")
+	t.Setenv(manviflags.EnvKey(manviflags.LLMLocalModel), "local-only")
 	settings, err = workbenchEnhancementConfiguration(context.Background(), io.Discard, serveTierRegistry(t, nil))
 	runModel, runSource, runErr := resolveModelFor(context.Background(), anthropic.Name, nil, serveTierRegistry(t, nil))
 	if err != nil || runErr != nil || settings.Model == "local-only" || settings.Model != runModel || settings.ModelSource != serve.ModelSourceDefault {
@@ -66,17 +67,17 @@ func serveTierRegistry(t *testing.T, tiers map[string]string) *flags.Registry {
 	t.Helper()
 	t.Setenv(envUserConfig, filepath.Join(t.TempDir(), "absent.yaml"))
 	t.Setenv("MANVI_MODEL", "")
-	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), anthropic.Name)
+	t.Setenv(manviflags.EnvKey(manviflags.LLMDefaultProvider), anthropic.Name)
 	for _, tier := range agents.Tiers() {
 		for _, key := range []string{tierModelKey(tier), tierEffortKey(tier)} {
-			t.Setenv(flags.EnvKey(key), "")
-			if err := os.Unsetenv(flags.EnvKey(key)); err != nil {
+			t.Setenv(manviflags.EnvKey(key), "")
+			if err := os.Unsetenv(manviflags.EnvKey(key)); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 	for key, value := range tiers {
-		t.Setenv(flags.EnvKey(key), value)
+		t.Setenv(manviflags.EnvKey(key), value)
 	}
 	reg, err := newRegistry("")
 	if err != nil {
@@ -386,7 +387,7 @@ func TestServeRefusesOnlyTheTierAnOpUses(t *testing.T) {
 				_, _ = io.WriteString(w, anthropicRefinementTurn)
 			}))
 			t.Cleanup(provider.Close)
-			host := startServeHost(t, "MANVI_MODEL=", flags.EnvKey(flags.LLMDefaultProvider)+"=anthropic", "ANTHROPIC_API_KEY=sk-ant-fixture-serve-tier",
+			host := startServeHost(t, "MANVI_MODEL=", manviflags.EnvKey(manviflags.LLMDefaultProvider)+"=anthropic", "ANTHROPIC_API_KEY=sk-ant-fixture-serve-tier",
 				"ANTHROPIC_BASE_URL="+provider.URL, "MANVI_USER_CONFIG="+filepath.Join(t.TempDir(), "absent.yaml"), tc.tier)
 			configuration := host.request("work.enhancements.configuration", `{}`)
 			wantModel, wantSource := `"model":"claude-opus-5-5"`, `"model_source":"default"`
@@ -446,7 +447,7 @@ func TestServeAutomaticEnhancementNeedsAnExplicitModel(t *testing.T) {
 				_, _ = io.WriteString(w, anthropicRefinementTurn)
 			}))
 			t.Cleanup(provider.Close)
-			env := append([]string{"MANVI_MODEL=", flags.EnvKey(flags.LLMDefaultProvider) + "=anthropic", "ANTHROPIC_API_KEY=sk-ant-fixture-serve-auto",
+			env := append([]string{"MANVI_MODEL=", manviflags.EnvKey(manviflags.LLMDefaultProvider) + "=anthropic", "ANTHROPIC_API_KEY=sk-ant-fixture-serve-auto",
 				"ANTHROPIC_BASE_URL=" + provider.URL, "MANVI_USER_CONFIG=" + filepath.Join(t.TempDir(), "absent.yaml")}, tc.env...)
 			host := startServeHost(t, env...)
 			configuration := host.request("work.enhancements.configuration", `{}`)

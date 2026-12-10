@@ -315,7 +315,7 @@ type Config struct {
 	// leaves tools on.
 	ChatOnly bool
 	// AssertInvariant enables the model-visible-means-logged check before every
-	// dispatch. Mirrors flags.LogModelVisibleAssert.
+	// dispatch. Mirrors manviflags.LogModelVisibleAssert.
 	AssertInvariant bool
 	// SerialLookups is what the loop does when consecutive steps each make a
 	// single read-only lookup while devcouncil_batch is offered. Empty means

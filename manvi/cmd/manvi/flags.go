@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 )
 
 // --- flags ---
@@ -117,7 +118,7 @@ func setFlag(out io.Writer, reg *flags.Registry, args []string, from surface) (s
 	if from == surfaceSession {
 		// Only where it is true. In a shell there is no session holding a copy
 		// of the old value, so both of these would describe work nobody did.
-		switch flags.ReachOf(def) {
+		switch reg.ReachOf(def) {
 		case flags.ReachNewSession:
 			_, _ = fmt.Fprintln(out, "\nsessions already open keep what they built at start; this applies to sessions opened from now on")
 		case flags.ReachReload:
@@ -139,7 +140,7 @@ func setFlag(out io.Writer, reg *flags.Registry, args []string, from surface) (s
 // tier and endpoint keys go in the user config, and harness.spec has no config
 // home at all, only the environment.
 func durableAdvice(key, raw string) string {
-	env := fmt.Sprintf("export %s=%s", flags.EnvKey(key), raw)
+	env := fmt.Sprintf("export %s=%s", manviflags.EnvKey(key), raw)
 	switch {
 	case isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key):
 		return fmt.Sprintf("%s, or write %s: %s into %s (the user config; %s refuses it in the repository config)",

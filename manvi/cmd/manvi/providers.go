@@ -21,6 +21,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
+	"github.com/bharathvbcr/Manvi/manvi/manviflags"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
@@ -69,13 +70,13 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		}
 		return meterAnthropic(ctx, adapter)
 	case xai.Name:
-		base, _, err := reg.String(flags.LLMXAIBaseURL)
+		base, _, err := reg.String(manviflags.LLMXAIBaseURL)
 		if err != nil {
 			return nil, err
 		}
 		return xai.New(base, resolve), nil
 	case gemini.Name:
-		base, _, err := reg.String(flags.LLMGeminiBaseURL)
+		base, _, err := reg.String(manviflags.LLMGeminiBaseURL)
 		if err != nil {
 			return nil, err
 		}
@@ -118,7 +119,7 @@ func buildTeamRegistry(ctx context.Context, reg *flags.Registry, resolver *crede
 	for _, name := range table.extraProviders() {
 		p, err := buildProvider(ctx, name, reg, resolver, notes, "")
 		if err != nil {
-			return nil, fmt.Errorf("provider %s, named by the tier profile or team (%s): %w", name, flags.EnvKey(tierPrefix), err)
+			return nil, fmt.Errorf("provider %s, named by the tier profile or team (%s): %w", name, manviflags.EnvKey(tierPrefix), err)
 		}
 		if err := registry.Register(p); err != nil {
 			return nil, err
@@ -202,35 +203,35 @@ func armAnthropicFallback(adapter *anthropic.Adapter, resolver *credentials.Reso
 // localConfig reads the operator's declarations about their own server.
 // localConfig assembles the local adapter's declarations from settings.
 func localConfig(reg *flags.Registry) (local.Config, error) {
-	base, _, err := reg.String(flags.LLMLocalBaseURL)
+	base, _, err := reg.String(manviflags.LLMLocalBaseURL)
 	if err != nil {
 		return local.Config{}, err
 	}
-	window, _, err := reg.Int(flags.LLMLocalContextWindow)
+	window, _, err := reg.Int(manviflags.LLMLocalContextWindow)
 	if err != nil {
 		return local.Config{}, err
 	}
-	maxOut, _, err := reg.Int(flags.LLMLocalMaxOutputTokens)
+	maxOut, _, err := reg.Int(manviflags.LLMLocalMaxOutputTokens)
 	if err != nil {
 		return local.Config{}, err
 	}
-	supportsTools, _, err := reg.Bool(flags.LLMLocalSupportsTools)
+	supportsTools, _, err := reg.Bool(manviflags.LLMLocalSupportsTools)
 	if err != nil {
 		return local.Config{}, err
 	}
-	reasoning, _, err := reg.Bool(flags.LLMLocalSupportsReasoning)
+	reasoning, _, err := reg.Bool(manviflags.LLMLocalSupportsReasoning)
 	if err != nil {
 		return local.Config{}, err
 	}
-	assume, _, err := reg.Bool(flags.LLMLocalAssumeModelServed)
+	assume, _, err := reg.Bool(manviflags.LLMLocalAssumeModelServed)
 	if err != nil {
 		return local.Config{}, err
 	}
-	trustDeclared, _, err := reg.Bool(flags.LLMLocalTrustDeclared)
+	trustDeclared, _, err := reg.Bool(manviflags.LLMLocalTrustDeclared)
 	if err != nil {
 		return local.Config{}, err
 	}
-	assumePrefill, _, err := reg.Bool(flags.LLMLocalAssumePrefill)
+	assumePrefill, _, err := reg.Bool(manviflags.LLMLocalAssumePrefill)
 	if err != nil {
 		return local.Config{}, err
 	}
@@ -241,7 +242,7 @@ func localConfig(reg *flags.Registry) (local.Config, error) {
 	if window > 0 && maxOut > window {
 		return local.Config{}, fmt.Errorf(
 			"%s (%d) exceeds %s (%d): a response cannot be larger than the context it is generated in",
-			flags.LLMLocalMaxOutputTokens, maxOut, flags.LLMLocalContextWindow, window)
+			manviflags.LLMLocalMaxOutputTokens, maxOut, manviflags.LLMLocalContextWindow, window)
 	}
 
 	// A malformed sampling value is an error, not a shrug.
@@ -250,35 +251,35 @@ func localConfig(reg *flags.Registry) (local.Config, error) {
 	// silently meant "unset": the operator got the server's default while their
 	// setting sat in the config looking applied. A setting that does not take
 	// effect and does not complain is worse than one that refuses.
-	tempPtr, err := optionalFloat(reg, flags.LLMLocalTemperature, between(0, 2))
+	tempPtr, err := optionalFloat(reg, manviflags.LLMLocalTemperature, between(0, 2))
 	if err != nil {
 		return local.Config{}, err
 	}
-	topPPtr, err := optionalFloat(reg, flags.LLMLocalTopP, between(0, 1))
+	topPPtr, err := optionalFloat(reg, manviflags.LLMLocalTopP, between(0, 1))
 	if err != nil {
 		return local.Config{}, err
 	}
-	minPPtr, err := optionalFloat(reg, flags.LLMLocalMinP, between(0, 1))
+	minPPtr, err := optionalFloat(reg, manviflags.LLMLocalMinP, between(0, 1))
 	if err != nil {
 		return local.Config{}, err
 	}
-	repPenPtr, err := optionalFloat(reg, flags.LLMLocalRepetitionPenalty, atLeast(0))
+	repPenPtr, err := optionalFloat(reg, manviflags.LLMLocalRepetitionPenalty, atLeast(0))
 	if err != nil {
 		return local.Config{}, err
 	}
-	presencePtr, err := optionalFloat(reg, flags.LLMLocalPresencePenalty, between(-2, 2))
+	presencePtr, err := optionalFloat(reg, manviflags.LLMLocalPresencePenalty, between(-2, 2))
 	if err != nil {
 		return local.Config{}, err
 	}
-	frequencyPtr, err := optionalFloat(reg, flags.LLMLocalFrequencyPenalty, between(-2, 2))
+	frequencyPtr, err := optionalFloat(reg, manviflags.LLMLocalFrequencyPenalty, between(-2, 2))
 	if err != nil {
 		return local.Config{}, err
 	}
-	topKPtr, err := optionalInt(reg, flags.LLMLocalTopK, atLeast(0))
+	topKPtr, err := optionalInt(reg, manviflags.LLMLocalTopK, atLeast(0))
 	if err != nil {
 		return local.Config{}, err
 	}
-	seedPtr, err := optionalInt(reg, flags.LLMLocalSeed, unbounded())
+	seedPtr, err := optionalInt(reg, manviflags.LLMLocalSeed, unbounded())
 	if err != nil {
 		return local.Config{}, err
 	}
@@ -288,7 +289,7 @@ func localConfig(reg *flags.Registry) (local.Config, error) {
 	}
 
 	var stopSeqs []string
-	stopStr, _, err := reg.String(flags.LLMLocalStop)
+	stopStr, _, err := reg.String(manviflags.LLMLocalStop)
 	if err != nil {
 		return local.Config{}, err
 	}
@@ -342,7 +343,7 @@ func localConfig(reg *flags.Registry) (local.Config, error) {
 // unchanged. An address the harness guessed or found never does, so adopting a
 // listener cannot also hand it a key; see unnamedEndpointCredential.
 func resolveLocalEndpoint(ctx context.Context, reg *flags.Registry, declared string, resolve func() (credentials.Secret, error), notes io.Writer, preferredModel string) (string, func() (credentials.Secret, error)) {
-	_, origin, err := reg.String(flags.LLMLocalBaseURL)
+	_, origin, err := reg.String(manviflags.LLMLocalBaseURL)
 	if err != nil {
 		// Unreadable settings are not this function's failure to report; the
 		// caller already read the same key and would have returned the error.
@@ -421,7 +422,7 @@ func namedLocalModel(reg *flags.Registry) string {
 	if m := strings.TrimSpace(os.Getenv("MANVI_MODEL")); m != "" {
 		return m
 	}
-	if m, _, err := reg.String(flags.LLMLocalModel); err == nil {
+	if m, _, err := reg.String(manviflags.LLMLocalModel); err == nil {
 		return strings.TrimSpace(m)
 	}
 	return ""
@@ -507,7 +508,7 @@ func resolveModelFor(ctx context.Context, name string, provider llm.Provider, re
 		}
 	}
 	if name == local.Name {
-		if m, _, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
+		if m, _, err := reg.String(manviflags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
 			return strings.TrimSpace(m), SourceSetting, nil
 		}
 		// A local server that serves exactly one model an agent could run
@@ -527,7 +528,7 @@ func resolveModelFor(ctx context.Context, name string, provider llm.Provider, re
 				return model, SourceDiscovered, nil
 			}
 			return "", SourceNone, fmt.Errorf("set %s or MANVI_MODEL — %s",
-				flags.EnvKey(flags.LLMLocalModel), why)
+				manviflags.EnvKey(manviflags.LLMLocalModel), why)
 		}
 	}
 	models := modelsFor(ctx, name, provider)
@@ -542,7 +543,7 @@ func resolveModelFor(ctx context.Context, name string, provider llm.Provider, re
 	}
 	remedy := "MANVI_MODEL"
 	if name == anthropic.Name {
-		remedy += " or " + flags.EnvKey(tierModelKey(agents.TierMain))
+		remedy += " or " + manviflags.EnvKey(tierModelKey(agents.TierMain))
 	}
 	return "", SourceNone, fmt.Errorf("set %s — %s serves: %s%s",
 		remedy, name, strings.Join(shown, ", "), suffix)
@@ -708,11 +709,11 @@ func optionalFloat(reg *flags.Registry, key string, r samplingRange) (*float64, 
 		return nil, nil
 	}
 	if !plainDecimal(raw) {
-		return nil, fmt.Errorf("%s=%q is not a plain decimal number", flags.EnvKey(key), raw)
+		return nil, fmt.Errorf("%s=%q is not a plain decimal number", manviflags.EnvKey(key), raw)
 	}
 	val, parseErr := strconv.ParseFloat(raw, 64)
 	if parseErr != nil {
-		return nil, fmt.Errorf("%s=%q is not a number: %w", flags.EnvKey(key), raw, parseErr)
+		return nil, fmt.Errorf("%s=%q is not a number: %w", manviflags.EnvKey(key), raw, parseErr)
 	}
 	// plainDecimal already rules out every value spelled as a name, but not
 	// "1e400", which overflows to +Inf. Checked on the value rather than the
@@ -720,9 +721,9 @@ func optionalFloat(reg *flags.Registry, key string, r samplingRange) (*float64, 
 	// spellings correctly.
 	if math.IsNaN(val) || math.IsInf(val, 0) {
 		return nil, fmt.Errorf("%s=%q is not a finite number and cannot be encoded into a request",
-			flags.EnvKey(key), raw)
+			manviflags.EnvKey(key), raw)
 	}
-	if err := r.check(flags.EnvKey(key), raw, val); err != nil {
+	if err := r.check(manviflags.EnvKey(key), raw, val); err != nil {
 		return nil, err
 	}
 	return &val, nil
@@ -744,9 +745,9 @@ func optionalInt(reg *flags.Registry, key string, r samplingRange) (*int, error)
 	}
 	val, parseErr := strconv.Atoi(raw)
 	if parseErr != nil {
-		return nil, fmt.Errorf("%s=%q is not a whole number: %w", flags.EnvKey(key), raw, parseErr)
+		return nil, fmt.Errorf("%s=%q is not a whole number: %w", manviflags.EnvKey(key), raw, parseErr)
 	}
-	if err := r.check(flags.EnvKey(key), raw, float64(val)); err != nil {
+	if err := r.check(manviflags.EnvKey(key), raw, float64(val)); err != nil {
 		return nil, err
 	}
 	return &val, nil
@@ -769,7 +770,7 @@ func optionalInt(reg *flags.Registry, key string, r samplingRange) (*int, error)
 // and its tests intact, and puts the vocabulary an operator types where the
 // operator's other settings are read.
 func stallTimeoutSetting(reg *flags.Registry) (time.Duration, error) {
-	raw, _, err := reg.String(flags.LLMLocalStallTimeout)
+	raw, _, err := reg.String(manviflags.LLMLocalStallTimeout)
 	if err != nil {
 		return 0, err
 	}
@@ -788,11 +789,11 @@ func stallTimeoutSetting(reg *flags.Registry) (time.Duration, error) {
 	d, parseErr := time.ParseDuration(raw)
 	if parseErr != nil {
 		return 0, fmt.Errorf("%s=%q is not a duration like 90s or 5m, nor 0/off to disable: %w",
-			flags.EnvKey(flags.LLMLocalStallTimeout), raw, parseErr)
+			manviflags.EnvKey(manviflags.LLMLocalStallTimeout), raw, parseErr)
 	}
 	if d < 0 {
 		return 0, fmt.Errorf("%s=%q is negative; use 0 to disable the stall watchdog",
-			flags.EnvKey(flags.LLMLocalStallTimeout), raw)
+			manviflags.EnvKey(manviflags.LLMLocalStallTimeout), raw)
 	}
 	if d == 0 {
 		// "0s" and friends mean the same as "0".
@@ -838,7 +839,7 @@ func describeActiveModel(reg *flags.Registry, provider string) (model, origin st
 			return def.Model, string(flags.OriginDefault)
 		}
 	case local.Name:
-		if m, orig, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
+		if m, orig, err := reg.String(manviflags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
 			return strings.TrimSpace(m), string(orig)
 		}
 	}
@@ -849,7 +850,7 @@ func activeProviderLine(reg *flags.Registry, th tui.Theme) render.Line {
 	if reg == nil {
 		return nil
 	}
-	provider, origin, err := reg.String(flags.LLMDefaultProvider)
+	provider, origin, err := reg.String(manviflags.LLMDefaultProvider)
 	if err != nil || provider == "" {
 		return nil
 	}
@@ -1140,7 +1141,7 @@ func localReadiness(reg *flags.Registry) readiness {
 		return readiness{stateMisconfigured, err.Error()}
 	}
 
-	declared, origin, err := reg.String(flags.LLMLocalBaseURL)
+	declared, origin, err := reg.String(manviflags.LLMLocalBaseURL)
 	if err != nil {
 		return readiness{stateUnavailable, err.Error()}
 	}
