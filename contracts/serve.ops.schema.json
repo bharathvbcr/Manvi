@@ -1485,6 +1485,14 @@
           "type": "boolean",
           "required": true
         },
+        "controller_state": {
+          "type": "string",
+          "required": true
+        },
+        "has_controller": {
+          "type": "boolean",
+          "required": true
+        },
         "idle_exit_ms": {
           "type": "integer",
           "required": true

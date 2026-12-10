@@ -66,6 +66,17 @@ type ServeJob struct {
 	Continue *ManagedContinueResult `json:"continue,omitempty"`
 }
 
+// Controller lifecycle states reported by serve.status.
+const (
+	// ControllerStateNone means no connection currently holds the controller slot.
+	ControllerStateNone = "none"
+	// ControllerStateActive means a controlling connection is live.
+	ControllerStateActive = "active"
+	// ControllerStateDraining means the previous controller disconnected or was
+	// cancelled by serve.takeover and its in-flight requests are finishing.
+	ControllerStateDraining = "draining"
+)
+
 // ServeStatusResult is serve.status's answer.
 type ServeStatusResult struct {
 	Protocol int `json:"protocol"`
@@ -78,6 +89,12 @@ type ServeStatusResult struct {
 	// Controller says whether the connection that asked is the controlling client.
 	// A connection that is not can read this and take over; it can do nothing else.
 	Controller bool `json:"controller"`
+	// HasController reports whether any connection currently holds the controller
+	// slot (either active or draining).
+	HasController bool `json:"has_controller"`
+	// ControllerState reports the controller slot's lifecycle state: "none",
+	// "active", or "draining".
+	ControllerState string `json:"controller_state"`
 	// Jobs are the managed jobs that have not ended, in id order. At most
 	// MaxManagedSessions.
 	Jobs []ServeJob `json:"jobs"`

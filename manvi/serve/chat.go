@@ -485,7 +485,7 @@ func (s *Server) prepare(raw json.RawMessage) (any, *Error) {
 		return nil, badRequest("chat.prepare harness_digest is %d bytes, over the limit of %d", len(p.HarnessDigest), maxHarnessDigestLen)
 	}
 
-	session := s.chat.get(p.SessionID)
+	session := s.chatTable().get(p.SessionID)
 	prefixNote := session.noteHarness(p.HarnessDigest)
 
 	// Drop what this history no longer references before anything reads the
@@ -740,7 +740,7 @@ func (s *Server) forget(raw json.RawMessage) (any, *Error) {
 	if p.SessionID == "" {
 		return nil, badRequest("chat.forget requires a session_id")
 	}
-	s.chat.drop(p.SessionID)
+	s.chatTable().drop(p.SessionID)
 	return map[string]bool{"forgotten": true}, nil
 }
 

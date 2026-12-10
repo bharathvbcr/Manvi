@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,12 +27,14 @@ import (
 // over a unix socket, with the managed runner (and the provider processes it
 // owns) kept across the clients that come and go.
 //
-// What a client sees is exactly what a stdio host sees: one New(conn, opts)
-// server per connection, so each connection has its own chat state and lane
-// pool and the wire is unchanged. What is shared is what the host-plane modules
-// close over: the managed runner and the store. A connection ending cancels only
-// that connection's requests; managed jobs run on their own contexts and carry
-// on.
+// What a client sees is exactly what a stdio host sees: one per-connection
+// Server with its own wire writer and lane pool so the wire is unchanged and
+// one client disconnect never corrupts another connection's stream. What is
+// shared across connections is what outlives a single client: the host-plane
+// modules (managed runner and store) and the daemon's in-memory caches (chat
+// compaction ledgers and calibrators, capability.probe adapter cache, and the
+// repository subsystem graph cache). A connection ending cancels only that
+// connection's requests; managed jobs run on their own contexts and carry on.
 //
 // Output a job produces while no client is attached is not buffered here. The
 // server never pushes a line the host did not ask for (protocol.go), and a job's
@@ -63,21 +66,26 @@ import (
 //   - A connection that arrives while the slot is free becomes the controller at
 //     once; no handshake is needed, and a stdio host's bytes work unchanged.
 //   - A connection that arrives while there is a controller is a waiting
-//     connection. It is answered E_CONTROLLER_BUSY (retryable) to everything
-//     except serve.status, which reports who the server is and which jobs are
-//     live, and serve.takeover. It is closed after waitingIdle with no request.
+//     connection. While the slot is occupied it is answered E_CONTROLLER_BUSY
+//     (retryable) to everything except serve.status, which reports who the server
+//     is, whether the slot is active/draining/none, and which jobs are live, and
+//     serve.takeover. Once the slot frees, its next non-control request promotes
+//     the connection inline to controller without redialing. It is closed after
+//     waitingIdle with no request.
 //   - The controller leaving frees the slot: closing the connection (or the
-//     process dying, which the kernel closes for it) is a handover, and the next
-//     client to connect controls. The slot is not free until the previous
-//     controller's connection has been fully served out, so a new client never
-//     runs beside a request the old one left in flight; requests it left are
-//     given disconnectGrace to answer a half-closed peer and are then cancelled.
+//     process dying, which the kernel closes for it) marks the controller as
+//     draining until its connection has been fully served out, so a new client
+//     never runs beside a request the old one left in flight; requests it left
+//     are given disconnectGrace to answer a half-closed peer and are then
+//     cancelled.
 //   - serve.takeover is the explicit replacement of a live controller: the
-//     current controller is cancelled and its connection closed, the server waits
-//     (bounded by takeoverWait) for that to finish, and only then does the caller
-//     become the controller. If it does not finish in time the takeover is
-//     refused, retryably, and nothing changes hands: failing closed beats two
-//     writers. Two takeovers racing are decided by whichever claims the slot
+//     current controller is marked draining, cancelled, and its connection closed
+//     first (at most once across concurrent takeovers), the server waits (bounded
+//     by takeoverWait) for that to finish, and only then does the caller become
+//     the controller. If it does not finish in time the takeover is refused,
+//     retryably, reporting that the old controller was closed and its requests
+//     are still draining: failing closed beats two writers. Two takeovers racing
+//     wait on the same done channel and are decided by whichever claims the slot
 //     first; the other is told the server is busy.
 //
 // Jobs keep running while no client is attached. The server ends only on
@@ -98,9 +106,6 @@ const (
 	// maxSocketConns bounds the connections held at once: the controller and the
 	// waiting. Past it a connection is closed without a word.
 	maxSocketConns = 8
-	// maxWaitingLine bounds a line from a connection that is not the controller;
-	// the only requests it can make are tiny.
-	maxWaitingLine = 4 << 10
 	// shutdownWait bounds how long shutdown waits for connection handlers.
 	shutdownWait = 10 * time.Second
 )
@@ -153,6 +158,7 @@ type SocketServer struct {
 	pid      int
 	uid      uint32
 	opts     Options
+	state    *daemonState
 
 	mu      sync.Mutex
 	ctrl    *controller
@@ -163,10 +169,12 @@ type SocketServer struct {
 
 // controller is the one connection that controls the server.
 type controller struct {
-	conn   net.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	conn      net.Conn
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	draining  bool // guarded by SocketServer.mu
+	cancelled bool // guarded by SocketServer.mu; set once takeover cancels/closes conn
 }
 
 // ListenSocket checks the path and its directory, binds the socket and returns
@@ -191,7 +199,14 @@ func ListenSocket(ctx context.Context, cfg SocketConfig) (*SocketServer, error) 
 	if err != nil {
 		return nil, err
 	}
-	s := &SocketServer{cfg: cfg, path: path, pid: os.Getpid(), uid: uid, conns: map[net.Conn]struct{}{}}
+	s := &SocketServer{
+		cfg:   cfg,
+		path:  path,
+		pid:   os.Getpid(),
+		uid:   uid,
+		state: &daemonState{},
+		conns: map[net.Conn]struct{}{},
+	}
 	s.opts = cfg.Options
 	s.opts.Modules = append(append([]Module(nil), cfg.Options.Modules...), ControlModule{Control: s})
 	// The options are validated once, here: a configuration that cannot serve a
@@ -340,14 +355,30 @@ func (s *SocketServer) OwnerID() string { return s.owner }
 // Status implements ServerControl for a controlling connection.
 func (s *SocketServer) Status() ServeStatusResult { return s.status(true) }
 
-func (s *SocketServer) status(controller bool) ServeStatusResult {
+func (s *SocketServer) status(isController bool) ServeStatusResult {
+	s.mu.Lock()
+	ctrl := s.ctrl
+	draining := ctrl != nil && ctrl.draining
+	s.mu.Unlock()
+
+	state := ControllerStateNone
+	switch {
+	case ctrl == nil:
+		state = ControllerStateNone
+	case draining:
+		state = ControllerStateDraining
+	default:
+		state = ControllerStateActive
+	}
 	return ServeStatusResult{
-		Protocol:   ProtocolVersion,
-		OwnerID:    s.owner,
-		ProcessID:  s.pid,
-		Controller: controller,
-		Jobs:       s.cfg.Managed.Jobs(),
-		IdleExitMS: s.cfg.IdleExit.Milliseconds(),
+		Protocol:        ProtocolVersion,
+		OwnerID:         s.owner,
+		ProcessID:       s.pid,
+		Controller:      isController,
+		HasController:   ctrl != nil,
+		ControllerState: state,
+		Jobs:            s.cfg.Managed.Jobs(),
+		IdleExitMS:      s.cfg.IdleExit.Milliseconds(),
 	}
 }
 
@@ -506,13 +537,15 @@ func (s *SocketServer) handle(ctx context.Context, conn *net.UnixConn) {
 		return
 	}
 	reader := bufio.NewReaderSize(conn, 64<<10)
+	var firstLine []byte
 	ctrl := s.claim(ctx, conn)
 	if ctrl == nil {
-		if ctrl = s.serveWaiting(ctx, conn, reader); ctrl == nil {
+		ctrl, firstLine = s.serveWaiting(ctx, conn, reader)
+		if ctrl == nil {
 			return
 		}
 	}
-	s.control(ctrl, reader)
+	s.control(ctrl, reader, firstLine)
 }
 
 // claim makes conn the controller if the slot is free.
@@ -534,22 +567,34 @@ func (s *SocketServer) claimLocked(ctx context.Context, conn net.Conn) *controll
 
 // control serves the controlling client until it is gone, then frees the slot.
 // The slot is freed only after Serve has returned, which is after every request
-// the client left in flight has been answered or cancelled.
-func (s *SocketServer) control(c *controller, reader *bufio.Reader) {
+// the client left in flight has been answered or cancelled. If firstLine is
+// non-empty, it is the pending request that promoted a waiting connection and
+// is fed ahead of reader into the new Server.
+func (s *SocketServer) control(c *controller, reader *bufio.Reader, firstLine []byte) {
 	var grace *time.Timer
 	var mu sync.Mutex
 	// Read here, not where the stream ends: that is a goroutine Serve does not wait
 	// for, and the knob is a variable only so that a test can shorten it.
 	wait := disconnectGrace
 	watched := &endWatch{r: reader, onEnd: func() {
+		s.mu.Lock()
+		c.draining = true
+		s.mu.Unlock()
 		// The stream is over, so the requests still running have nobody to
 		// answer unless the peer only half-closed. Give it the grace, then cancel.
 		mu.Lock()
 		defer mu.Unlock()
 		grace = time.AfterFunc(wait, c.cancel)
 	}}
-	srv := New(stallWriter{c.conn}, s.opts)
-	if err := srv.Serve(c.ctx, watched); err != nil && c.ctx.Err() == nil {
+	var input io.Reader = watched
+	if len(firstLine) > 0 {
+		prefix := make([]byte, len(firstLine)+1)
+		copy(prefix, firstLine)
+		prefix[len(firstLine)] = '\n'
+		input = io.MultiReader(bytes.NewReader(prefix), watched)
+	}
+	srv := newServer(stallWriter{c.conn}, s.opts, s.state)
+	if err := srv.Serve(c.ctx, input); err != nil && c.ctx.Err() == nil {
 		s.logf("the controlling client's stream failed: %v", err)
 	}
 	mu.Lock()
@@ -567,21 +612,36 @@ func (s *SocketServer) control(c *controller, reader *bufio.Reader) {
 }
 
 // serveWaiting answers a connection that is not the controller. It returns the
-// controller this connection has become by serve.takeover, or nil once the
-// connection is to be closed.
-func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, reader *bufio.Reader) *controller {
+// controller this connection has become (by serve.takeover or inline promotion
+// once the slot clears) and any pending request line to dispatch on the new
+// Server, or (nil, nil) once the connection is to be closed.
+func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, reader *bufio.Reader) (*controller, []byte) {
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(waitingIdle)); err != nil {
-			return nil
+			return nil, nil
 		}
-		line, _, err := readLine(reader, maxWaitingLine)
-		if err != nil || ctx.Err() != nil {
-			return nil
+		line, _, err := readLine(reader, maxLineBytes)
+		if err != nil {
+			if oversized := (errLineTooLarge{}); errors.As(err, &oversized) {
+				s.reply(conn, Response{
+					ID: recoverID(oversized.head),
+					OK: false,
+					Error: &Error{
+						Code:    ErrTooLarge,
+						Message: fmt.Sprintf("request line exceeds %d bytes; send fewer messages or compact first", maxLineBytes),
+					},
+				})
+				continue
+			}
+			return nil, nil
+		}
+		if ctx.Err() != nil {
+			return nil, nil
 		}
 		// Cleared before anything is answered, so a connection that becomes the
 		// controller is not left with the waiting connection's idle deadline.
 		if conn.SetReadDeadline(time.Time{}) != nil {
-			return nil
+			return nil, nil
 		}
 		var req Request
 		if json.Unmarshal(line, &req) != nil || req.ID == "" {
@@ -598,12 +658,15 @@ func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, rea
 				continue
 			}
 			s.replyResult(conn, req.ID, ServeTakeoverResult{Controller: true, TookOver: tookOver})
-			return c
+			return c, nil
 		default:
+			if c := s.claim(ctx, conn); c != nil {
+				return c, line
+			}
 			s.reply(conn, Response{ID: req.ID, Error: &Error{
 				Code:      ErrControllerBusy,
 				Retryable: true,
-				Message: "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover +
+				Message: "another client controls this server: retry once it has gone, or send " + OpServeTakeover +
 					" to replace it; " + OpServeStatus + " says who and what is running",
 			}})
 		}
@@ -611,10 +674,11 @@ func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, rea
 }
 
 // takeover makes conn the controller, replacing the current one. The previous
-// controller is cancelled and its connection closed first, and the slot is
-// claimed only after that connection has been served out, so the two are never
-// both live. Refused, retryably, if that does not finish within takeoverWait or
-// if another takeover claimed the slot first.
+// controller is marked draining, cancelled, and its connection closed first
+// (at most once across concurrent takeovers), and the slot is claimed only
+// after that connection has been served out, so the two are never both live.
+// Refused, retryably, if that does not finish within takeoverWait or if another
+// takeover claimed the slot first.
 func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller, bool, *Error) {
 	s.mu.Lock()
 	old := s.ctrl
@@ -622,7 +686,9 @@ func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller
 		s.mu.Unlock()
 		return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
 	}
-	if old != nil {
+	if old != nil && !old.cancelled {
+		old.draining = true
+		old.cancelled = true
 		old.cancel()
 		_ = old.conn.Close()
 	}
@@ -631,19 +697,29 @@ func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller
 		select {
 		case <-old.done:
 		case <-time.After(takeoverWait):
-			return nil, false, &Error{Code: ErrControllerBusy, Retryable: true,
-				Message: fmt.Sprintf("the controlling client was cancelled but its requests had not ended after %s; nothing changed hands", takeoverWait)}
+			return nil, false, &Error{
+				Code:      ErrControllerBusy,
+				Retryable: true,
+				Message: fmt.Sprintf(
+					"the previous controlling client was closed and cancelled, but its in-flight requests are still draining after %s; retry once %s reports no controller",
+					takeoverWait, OpServeStatus,
+				),
+			}
 		case <-ctx.Done():
 			return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down"}
 		}
-		s.logf("a new client took over from the controlling client")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.ctrl != nil || s.closing {
+		s.mu.Unlock()
 		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
 	}
-	return s.claimLocked(ctx, conn), old != nil, nil
+	c := s.claimLocked(ctx, conn)
+	s.mu.Unlock()
+	if old != nil {
+		s.logf("a new client took over from the controlling client")
+	}
+	return c, old != nil, nil
 }
 
 func (s *SocketServer) reply(conn net.Conn, resp Response) {

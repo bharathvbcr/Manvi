@@ -32,6 +32,15 @@ const maxLineBytes = 8 << 20
 // line costs at most this much memory rather than the whole 8 MiB.
 const idHeadBytes = 4 << 10
 
+// daemonState holds the in-memory caches and per-conversation ledgers that
+// outlive a single connection in socket-served mode. Each table is
+// independently mutex-guarded and retains its own memory bounds.
+type daemonState struct {
+	chat       sessionTable
+	probes     probeAdapters
+	graphCache subsystemCache
+}
+
 // Server serves the harness's planes over one stdio pair.
 type Server struct {
 	// hardRules and allowNeighbors mirror the policy flags. They are fixed for
@@ -56,16 +65,19 @@ type Server struct {
 
 	// chat holds per-conversation compaction ledgers and calibrators. It is
 	// what makes compaction one-way rather than recomputed each step.
-	chat sessionTable
+	chat *sessionTable
 	// probes keeps the local adapters capability.probe built, so a repeated
 	// probe does not repeat its round trips. Unlike chat it is a cache: an
 	// entry only ever repeats an answer the server gave, and never one older
 	// than the discovery TTL. See probeAdapters.
-	probes     probeAdapters
+	probes     *probeAdapters
 	subsystems func(root string) policy.SubsystemMap
-	graphCache subsystemCache
-	router     *Router
-	configErr  error
+	graphCache *subsystemCache
+	// fallbackState backs stdio servers (where New allocates private state)
+	// and zero-value Server literals in tests so table accessors never return nil.
+	fallbackState daemonState
+	router        *Router
+	configErr     error
 }
 
 // Options configures a Server.
@@ -102,8 +114,15 @@ type Options struct {
 	Diagnostics io.Writer
 }
 
-// New builds a Server.
+// New builds a Server with private in-memory state.
 func New(w io.Writer, opts Options) *Server {
+	return newServer(w, opts, nil)
+}
+
+// newServer builds a Server, attaching shared daemon state when non-nil or
+// private state otherwise. Connection-scoped transport state (out, laneErr,
+// and the lane pool created by Serve) is always isolated per Server.
+func newServer(w io.Writer, opts Options, shared *daemonState) *Server {
 	posture := opts.Posture
 	if posture == "" {
 		posture = PostureHost
@@ -116,6 +135,15 @@ func New(w io.Writer, opts Options) *Server {
 		subsystems:     opts.Subsystems,
 		out:            bufio.NewWriter(w),
 		diagnostics:    opts.Diagnostics,
+	}
+	if shared != nil {
+		s.chat = &shared.chat
+		s.probes = &shared.probes
+		s.graphCache = &shared.graphCache
+	} else {
+		s.chat = &s.fallbackState.chat
+		s.probes = &s.fallbackState.probes
+		s.graphCache = &s.fallbackState.graphCache
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
@@ -147,6 +175,27 @@ func New(w io.Writer, opts Options) *Server {
 	router.freeze()
 	s.router = router
 	return s
+}
+
+func (s *Server) chatTable() *sessionTable {
+	if s.chat != nil {
+		return s.chat
+	}
+	return &s.fallbackState.chat
+}
+
+func (s *Server) probeCache() *probeAdapters {
+	if s.probes != nil {
+		return s.probes
+	}
+	return &s.fallbackState.probes
+}
+
+func (s *Server) subsystemGraphCache() *subsystemCache {
+	if s.graphCache != nil {
+		return s.graphCache
+	}
+	return &s.fallbackState.graphCache
 }
 
 // ops is the served set, reported by hello so a host can degrade rather than

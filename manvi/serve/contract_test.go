@@ -408,6 +408,8 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 		{"ServeStatusResult", "owner_id", true},
 		{"ServeStatusResult", "process_id", true},
 		{"ServeStatusResult", "controller", true},
+		{"ServeStatusResult", "has_controller", true},
+		{"ServeStatusResult", "controller_state", true},
 		{"ServeStatusResult", "jobs", true},
 		{"ServeStatusResult", "idle_exit_ms", true},
 		{"ServeJob", "id", true},

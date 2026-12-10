@@ -27,6 +27,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `manvi serve --listen` (socket-served mode): hoisted `chat.*` compaction ledgers and token calibrators, `capability.probe` adapter caches, and `policy.check.file` subsystem graph caches onto `SocketServer` so local-LLM KV-cache prefixes and discovery caches survive controller reconnects and takeovers (while keeping connection transport state isolated and stdio mode unchanged). Waiting socket connections now promote inline to controller on their next non-control request once the slot clears, `serve.status` adds `has_controller` and `controller_state` (`"none"`, `"active"`, `"draining"`) additively under protocol version 1, and timed-out `serve.takeover` calls accurately report that the old controller was closed and is still draining.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

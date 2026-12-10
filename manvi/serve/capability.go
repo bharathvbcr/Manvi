@@ -140,7 +140,8 @@ func (s *Server) probe(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		cfg.DiscoveryTimeout = time.Duration(p.TimeoutMS) * time.Millisecond
 	}
 
-	lease := s.probes.lease(cfg)
+	probes := s.probeCache()
+	lease := probes.lease(cfg)
 	result, perr, keep := probeWith(ctx, lease.adapter, cfg, p)
 	if perr != nil && perr.Code == ErrNotServed && lease.hit {
 		// The listing this refusal was read from is up to a TTL old, and the
@@ -149,11 +150,11 @@ func (s *Server) probe(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		// before the pull would refuse a model the server now serves, for as
 		// long as the entry lives — so a refusal from a reused adapter is
 		// asked again of a fresh one before it is believed.
-		s.probes.settle(cfg, lease, false)
-		lease = s.probes.fresh(cfg)
+		probes.settle(cfg, lease, false)
+		lease = probes.fresh(cfg)
 		result, perr, keep = probeWith(ctx, lease.adapter, cfg, p)
 	}
-	s.probes.settle(cfg, lease, keep)
+	probes.settle(cfg, lease, keep)
 	if perr != nil {
 		return nil, perr
 	}

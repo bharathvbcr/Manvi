@@ -343,7 +343,7 @@ func TestSocketServesTheHostProtocolToAnAcceptedClient(t *testing.T) {
 	if match[1] != fmt.Sprint(os.Getpid()) || status.ProcessID != os.Getpid() {
 		t.Fatalf("the owner id names pid %s and the status pid %d, not this process", match[1], status.ProcessID)
 	}
-	if status.OwnerID != h.srv.OwnerID() || status.Protocol != ProtocolVersion || !status.Controller || status.Jobs == nil || len(status.Jobs) != 0 || status.IdleExitMS != time.Hour.Milliseconds() {
+	if status.OwnerID != h.srv.OwnerID() || status.Protocol != ProtocolVersion || !status.Controller || !status.HasController || status.ControllerState != ControllerStateActive || status.Jobs == nil || len(status.Jobs) != 0 || status.IdleExitMS != time.Hour.Milliseconds() {
 		t.Fatalf("status: %+v", status)
 	}
 	// The policy plane answers exactly as it does on stdio.
@@ -589,7 +589,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	default:
 	}
 	waiting := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
-	if waiting.Controller || waiting.OwnerID != h.srv.OwnerID() {
+	if waiting.Controller || !waiting.HasController || waiting.ControllerState != ControllerStateActive || waiting.OwnerID != h.srv.OwnerID() {
 		t.Fatalf("a waiting connection's status: %+v", waiting)
 	}
 	// Garbage is answered, not fatal.
@@ -703,18 +703,26 @@ func TestSocketTakeoverIsRefusedRetryablyWhenTheOldControllerWillNotEnd(t *testi
 
 	b := h.dial()
 	e := wantResponseCode(t, b.call(OpServeTakeover, nil), ErrControllerBusy)
-	if !e.Retryable || !strings.Contains(e.Message, "nothing changed hands") {
-		t.Fatalf("%+v", e)
+	if !e.Retryable || !strings.Contains(e.Message, "closed") || !strings.Contains(e.Message, "draining") || strings.Contains(e.Message, "nothing changed hands") {
+		t.Fatalf("unexpected takeover timeout error: %+v", e)
 	}
-	// Fail closed: the old controller has not been replaced, and B still cannot write.
+	// Fail closed: the old controller is closed and draining, and B still cannot write.
 	if !h.srv.hasController() {
 		t.Fatal("the slot was freed with the old controller's request still running")
+	}
+	draining := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if draining.Controller || !draining.HasController || draining.ControllerState != ControllerStateDraining {
+		t.Fatalf("status while stubborn request drains: %+v", draining)
 	}
 	wantResponseCode(t, b.call(OpHello, nil), ErrControllerBusy)
 	a.expectClosed()
 
 	close(mod.release)
 	h.awaitNoController()
+	free := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if free.Controller || free.HasController || free.ControllerState != ControllerStateNone {
+		t.Fatalf("status after draining finishes: %+v", free)
+	}
 	took := socketResult[ServeTakeoverResult](t, b.call(OpServeTakeover, nil))
 	if !took.Controller || took.TookOver {
 		t.Fatalf("the retry after the old request ended: %+v", took)
@@ -1032,5 +1040,251 @@ func TestStdioServerDoesNotServeTheSocketOps(t *testing.T) {
 	}
 	if deadlineFor(OpServeStopAll) <= maxStopAllWait {
 		t.Fatalf("serve.stop_all's deadline %s does not outlast its longest wait %s", deadlineFor(OpServeStopAll), maxStopAllWait)
+	}
+}
+
+// A client that connects during disconnectGrace sees controller_state="draining",
+// receives E_CONTROLLER_BUSY while draining, and promotes inline on its next
+// non-control request once draining finishes — without redialing or calling
+// serve.takeover.
+func TestSocketWaitingClientPromotesInlineAfterDisconnectGrace(t *testing.T) {
+	setForTest(t, &disconnectGrace, 200*time.Millisecond)
+	mod := newHoldModule()
+	h := startSocketServer(t, SocketConfig{Options: Options{HardRules: true, Modules: []Module{mod}}})
+
+	a := h.dial()
+	a.send("test.hold", nil)
+	mod.awaitEntered(t)
+	a.close()
+
+	b := h.dial()
+	waitFor(t, "controller state to report draining", func() bool {
+		st := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+		return !st.Controller && st.HasController && st.ControllerState == ControllerStateDraining
+	})
+
+	// While A is still draining, non-control ops are refused retryably.
+	e := wantResponseCode(t, b.call(OpHello, nil), ErrControllerBusy)
+	if !e.Retryable {
+		t.Fatalf("expected retryable E_CONTROLLER_BUSY while draining: %+v", e)
+	}
+
+	// Wait for disconnectGrace to expire and A's slot to clear.
+	waitFor(t, "the abandoned request to be cancelled", mod.cancelled.Load)
+	h.awaitNoController()
+
+	// Polling serve.status reports the slot is free without promoting B yet.
+	free := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if free.Controller || free.HasController || free.ControllerState != ControllerStateNone {
+		t.Fatalf("status once slot cleared: %+v", free)
+	}
+
+	// B sends a large (>4 KiB) chat.prepare request on the same connection and
+	// promotes inline to controller without redialing or calling serve.takeover.
+	prep := socketResult[PrepareResult](t, b.call(OpChatPrepare, PrepareParams{
+		SessionID:     "promoted-inline",
+		Messages:      bulkyHistory(10, 60),
+		ContextWindow: 8192,
+	}))
+	if len(prep.Steps) == 0 {
+		t.Fatal("promoted chat.prepare did not compact bulky history")
+	}
+
+	active := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if !active.Controller || !active.HasController || active.ControllerState != ControllerStateActive {
+		t.Fatalf("status after inline promotion: %+v", active)
+	}
+}
+
+// Chat compaction ledgers and token calibrators survive both clean reconnects
+// and explicit serve.takeover handovers on the same socket daemon.
+func TestSocketSharedChatLedgerAndCalibratorSurviveReconnectAndTakeover(t *testing.T) {
+	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
+
+	// Controller A builds a compaction ledger and records a calibration sample.
+	a := h.dial()
+	history := bulkyHistory(10, 60)
+	params := PrepareParams{
+		SessionID:     "shared-chat",
+		System:        "You are a coding assistant.",
+		Messages:      history,
+		ContextWindow: 8192,
+	}
+	first := socketResult[PrepareResult](t, a.call(OpChatPrepare, params))
+	if len(first.Steps) == 0 {
+		t.Fatal("first chat.prepare did not compact anything")
+	}
+	shortened := map[string]string{}
+	for _, step := range first.Steps {
+		shortened[step.ToolCallID] = step.Text
+	}
+	for i := range history {
+		if repl, ok := shortened[history[i].ToolCallID]; ok && history[i].Role == "tool" {
+			history[i].Text = repl
+		}
+	}
+	// Run chat.settle and feed a calibration observation on the next prepare.
+	settleResp := a.call(OpChatSettle, SettleParams{Content: "Done.", FinishReason: "stop"})
+	if !settleResp.OK {
+		t.Fatalf("chat.settle failed: %+v", settleResp.Error)
+	}
+	calParams := PrepareParams{
+		SessionID:            "shared-chat",
+		System:               "You are a coding assistant.",
+		Messages:             history,
+		ContextWindow:        8192,
+		ObservedPromptTokens: int(float64(first.After) * 0.6),
+	}
+	calibrated := socketResult[PrepareResult](t, a.call(OpChatPrepare, calParams))
+	if calibrated.CalibrationSamples != 1 || calibrated.CalibrationRatio >= 1 {
+		t.Fatalf("controller A calibration did not take effect: samples=%d ratio=%v", calibrated.CalibrationSamples, calibrated.CalibrationRatio)
+	}
+
+	// Disconnect A and reconnect as B.
+	a.close()
+	h.awaitNoController()
+
+	b := h.dial()
+	historyB := append(append([]WireMessage(nil), history...),
+		WireMessage{Role: "assistant", Text: "Checked."},
+		WireMessage{Role: "user", Text: "Next step?"},
+	)
+	afterReconnect := socketResult[PrepareResult](t, b.call(OpChatPrepare, PrepareParams{
+		SessionID:     "shared-chat",
+		System:        "You are a coding assistant.",
+		Messages:      historyB,
+		ContextWindow: 8192,
+	}))
+	for _, step := range afterReconnect.Steps {
+		if _, already := shortened[step.ToolCallID]; already {
+			t.Fatalf("reconnect reset compaction ledger: %s was compacted again", step.ToolCallID)
+		}
+	}
+	if afterReconnect.CalibrationSamples != calibrated.CalibrationSamples || afterReconnect.CalibrationRatio != calibrated.CalibrationRatio {
+		t.Fatalf("reconnect reset calibrator: got samples=%d ratio=%v, want samples=%d ratio=%v",
+			afterReconnect.CalibrationSamples, afterReconnect.CalibrationRatio,
+			calibrated.CalibrationSamples, calibrated.CalibrationRatio)
+	}
+
+	// Controller C replaces B via serve.takeover and still sees the same state.
+	c := h.dial()
+	took := socketResult[ServeTakeoverResult](t, c.call(OpServeTakeover, nil))
+	if !took.Controller || !took.TookOver {
+		t.Fatalf("takeover: %+v", took)
+	}
+	b.expectClosed()
+
+	afterTakeover := socketResult[PrepareResult](t, c.call(OpChatPrepare, PrepareParams{
+		SessionID:     "shared-chat",
+		System:        "You are a coding assistant.",
+		Messages:      historyB,
+		ContextWindow: 8192,
+	}))
+	for _, step := range afterTakeover.Steps {
+		if _, already := shortened[step.ToolCallID]; already {
+			t.Fatalf("takeover reset compaction ledger: %s was compacted again", step.ToolCallID)
+		}
+	}
+	if afterTakeover.CalibrationSamples != calibrated.CalibrationSamples || afterTakeover.CalibrationRatio != calibrated.CalibrationRatio {
+		t.Fatalf("takeover reset calibrator: got samples=%d ratio=%v, want samples=%d ratio=%v",
+			afterTakeover.CalibrationSamples, afterTakeover.CalibrationRatio,
+			calibrated.CalibrationSamples, calibrated.CalibrationRatio)
+	}
+}
+
+// A capability.probe result cached by controller A produces a cache hit on
+// controller B after reconnect and on controller C after takeover within TTL.
+func TestSocketSharedProbeCacheSurvivesReconnectAndTakeover(t *testing.T) {
+	stub := newCountingStub(t, "qwen3:8b")
+	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
+	params := ProbeParams{BaseURL: stub.URL + "/v1", Model: "qwen3:8b"}
+
+	a := h.dial()
+	resA := socketResult[ProbeResult](t, a.call(OpCapabilityProbe, params))
+	if resA.ContextWindow != 40960 {
+		t.Fatalf("controller A probe window = %d, want 40960", resA.ContextWindow)
+	}
+	hitsAfterA := stub.hits.Load()
+	if hitsAfterA == 0 {
+		t.Fatal("expected controller A to hit the stub server at least once")
+	}
+
+	a.close()
+	h.awaitNoController()
+
+	b := h.dial()
+	resB := socketResult[ProbeResult](t, b.call(OpCapabilityProbe, params))
+	if resB.ContextWindow != resA.ContextWindow {
+		t.Fatalf("controller B probe window = %d, want %d", resB.ContextWindow, resA.ContextWindow)
+	}
+	if stub.hits.Load() != hitsAfterA {
+		t.Fatalf("controller B missed probe cache after reconnect: hits=%d, want %d", stub.hits.Load(), hitsAfterA)
+	}
+
+	c := h.dial()
+	took := socketResult[ServeTakeoverResult](t, c.call(OpServeTakeover, nil))
+	if !took.Controller || !took.TookOver {
+		t.Fatalf("takeover: %+v", took)
+	}
+	b.expectClosed()
+
+	resC := socketResult[ProbeResult](t, c.call(OpCapabilityProbe, params))
+	if resC.ContextWindow != resA.ContextWindow {
+		t.Fatalf("controller C probe window = %d, want %d", resC.ContextWindow, resA.ContextWindow)
+	}
+	if stub.hits.Load() != hitsAfterA {
+		t.Fatalf("controller C missed probe cache after takeover: hits=%d, want %d", stub.hits.Load(), hitsAfterA)
+	}
+}
+
+// Two concurrent takeovers against a controller with an in-flight stubborn
+// request both wait on the same old.done channel without double-cancelling and
+// leave exactly one controller when the old request finishes.
+func TestSocketConcurrentTakeoversWaitOnSameDrainingController(t *testing.T) {
+	setForTest(t, &takeoverWait, 5*time.Second)
+	mod := newHoldModule()
+	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
+
+	a := h.dial()
+	a.send("test.stubborn", nil)
+	mod.awaitEntered(t)
+
+	b, c := h.dial(), h.dial()
+	idB := b.send(OpServeTakeover, nil)
+	idC := c.send(OpServeTakeover, nil)
+
+	// Wait until the controller is marked draining, then release the stubborn op.
+	waitFor(t, "controller to enter draining state", func() bool {
+		h.srv.mu.Lock()
+		defer h.srv.mu.Unlock()
+		return h.srv.ctrl != nil && h.srv.ctrl.draining && h.srv.ctrl.cancelled
+	})
+	a.expectClosed()
+	close(mod.release)
+
+	var wins int
+	for i, client := range []*socketClient{b, c} {
+		wantID := idB
+		if i == 1 {
+			wantID = idC
+		}
+		resp, err := client.read(5 * time.Second)
+		if err != nil {
+			t.Fatalf("takeover %d read: %v", i, err)
+		}
+		if resp.ID != wantID {
+			t.Fatalf("takeover %d id = %q, want %q", i, resp.ID, wantID)
+		}
+		if resp.OK {
+			wins++
+		} else {
+			e := wantResponseCode(t, resp, ErrControllerBusy)
+			if !e.Retryable {
+				t.Fatalf("losing takeover should be retryable: %+v", e)
+			}
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("wins = %d, want exactly 1", wins)
 	}
 }

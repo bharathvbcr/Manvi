@@ -333,7 +333,7 @@ func (s *Server) subsystemsFor(root string) policy.SubsystemMap {
 		}
 		return nil
 	}
-	return s.graphCache.load(root)
+	return s.subsystemGraphCache().load(root)
 }
 
 type cachedSubsystemEntry struct {
