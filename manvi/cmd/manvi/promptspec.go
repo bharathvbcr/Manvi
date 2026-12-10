@@ -476,6 +476,7 @@ func reservedPromptNames(reg *flags.Registry, opts PromptOptions) []string {
 	full := opts
 	full.SpecSources = nil
 	full.TaskToolsOffered, full.ToolSurface = true, ToolSurfaceModeDynamic
+	full.ArtifactToolsOffered, full.SubagentToolsOffered = true, true
 	full.CodeMapAvailable, full.DocLookupAvailable = true, true
 	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupNav, tools.GroupSubagent,
 		tools.GroupMCP, tools.GroupArtifact, tools.GroupQuestion, tools.GroupWeb}

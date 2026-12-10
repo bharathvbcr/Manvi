@@ -165,10 +165,13 @@ func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 				}
 
 				text := promptText(reg, PromptOptions{
-					Provider:         provider,
-					TaskToolsOffered: taskToolsOffered(pipeline, mode),
-					ToolSurface:      mode,
-					ActiveGroups:     pipeline.ActiveGroups(),
+					Provider:             provider,
+					TaskToolsOffered:     taskToolsOffered(pipeline, mode),
+					BatchOffered:         batchToolOffered(pipeline, mode),
+					ArtifactToolsOffered: artifactToolsOffered(pipeline, mode),
+					SubagentToolsOffered: subagentToolsOffered(pipeline, mode),
+					ToolSurface:          mode,
+					ActiveGroups:         pipeline.ActiveGroups(),
 					// Resolved the same way the faces resolve it, so this test
 					// exercises the decision that ships rather than a second
 					// one written for the test.
@@ -178,6 +181,14 @@ func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 					DocLookupAvailable: true,
 					Areas:              someAreas,
 				})
+				if mode == ToolSurfaceModeCoreOnly {
+					if strings.Contains(text, "Delegating to sub-agents") {
+						t.Error("core-only profile still emitted subagent-guidance")
+					}
+					if strings.Contains(text, ".devcouncil/artifacts/") {
+						t.Error("core-only profile still referenced .devcouncil/artifacts/")
+					}
+				}
 
 				// Direction one: every devcouncil_* tool the prompt names by
 				// its full id must be in the set the model will be given.
@@ -314,5 +325,112 @@ func TestOperatingContractFollowsTheBatchToolAndStaysLight(t *testing.T) {
 	t.Logf("operating contract: %d estimated tokens with the batch line, %d without", with, without)
 	if with > 120 {
 		t.Errorf("the operating contract is %d estimated tokens; it is essential on every request, keep it under 120", with)
+	}
+}
+
+func TestFrontierBasePromptIsCompactAndFreeOfContradictions(t *testing.T) {
+	reg := registryWith(t, nil)
+	opts := PromptOptions{Provider: "anthropic", TaskToolsOffered: true, BatchOffered: true}
+	text, report, faults := assemblePromptReported(reg, opts)
+	if len(faults) != 0 {
+		t.Fatalf("unexpected prompt faults: %v", faults)
+	}
+	// Baseline frontier base prompt was 678 tokens; at least a 30% reduction
+	// means <= 474 tokens.
+	t.Logf("frontier base prompt: %d estimated tokens (%d sections)", report.Tokens, len(report.Included))
+	if report.Tokens > 474 {
+		t.Errorf("frontier base prompt = %d tokens, want <= 474 (>= 30%% reduction from 678 baseline)", report.Tokens)
+	}
+	lower := strings.ToLower(text)
+	for _, forbidden := range []string{
+		".devcouncil/artifacts/",
+		"collaborative ui",
+		"collaborative applications",
+		"delegating to sub-agents",
+	} {
+		if strings.Contains(lower, forbidden) {
+			t.Errorf("frontier base prompt unexpectedly contains %q", forbidden)
+		}
+	}
+
+	// All five behavioral section names remain present and essential flags are preserved.
+	sources := promptSources(reg, opts)
+	essentialByName := map[string]bool{}
+	for _, src := range sources {
+		secs, err := src.Sections()
+		if err != nil {
+			t.Fatalf("source %q: %v", src.Name(), err)
+		}
+		for _, s := range secs {
+			essentialByName[s.Name] = s.Essential
+		}
+	}
+	for _, name := range []string{
+		"codebase-review", "mode-guidance", "problem-deconstruction",
+		"hardening-stress-testing", "inquiry-impact",
+	} {
+		if _, ok := essentialByName[name]; !ok {
+			t.Errorf("behavioral section %q missing from promptRouter", name)
+		}
+	}
+	for _, name := range []string{"identity", "operating-contract", "posture", "tasks", "policy"} {
+		if !essentialByName[name] {
+			t.Errorf("section %q must remain Essential", name)
+		}
+	}
+}
+
+func TestWorkingMethodDoesNotDuplicateBehavioralSections(t *testing.T) {
+	wm := strings.ToLower(workingMethodSection())
+	for _, dup := range []string{
+		"systematically review",
+		"dev map",
+		"deconstruct problems",
+		"characterize baseline behavior",
+		"maximal hardening",
+		"stress-test edge cases",
+		"clarify decisions",
+		"ui workflows",
+	} {
+		if strings.Contains(wm, dup) {
+			t.Errorf("workingMethodSection still duplicates %q:\n%s", dup, wm)
+		}
+	}
+	for _, keep := range []string{
+		"make the smallest change",
+		"stop and say what you changed",
+		"say what is blocking you",
+	} {
+		if !strings.Contains(wm, keep) {
+			t.Errorf("workingMethodSection lost unique rule %q", keep)
+		}
+	}
+}
+
+func TestArtifactAndSubagentGuidanceFollowCapabilities(t *testing.T) {
+	reg := registryWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	base := PromptOptions{
+		Provider:         local.Name,
+		TaskToolsOffered: true,
+		ActiveGroups:     []string{"core", "subagent", "artifact"},
+	}
+
+	inactive := promptText(reg, base)
+	if strings.Contains(inactive, "Delegating to sub-agents") {
+		t.Error("subagent-guidance appeared while SubagentToolsOffered is false")
+	}
+	if strings.Contains(strings.ToLower(inactive), "artifact") {
+		t.Errorf("artifact reference appeared while ArtifactToolsOffered is false:\n%s", inactive)
+	}
+
+	activeOpts := base
+	activeOpts.ArtifactToolsOffered = true
+	activeOpts.SubagentToolsOffered = true
+	active := promptText(reg, activeOpts)
+	if !strings.Contains(active, "Delegating to sub-agents") {
+		t.Error("subagent-guidance missing when SubagentToolsOffered is true and GroupSubagent is active")
+	}
+	if !strings.Contains(strings.ToLower(active), "artifact") {
+		t.Error("YOLO mode-guidance omitted artifact mention when ArtifactToolsOffered is true")
 	}
 }

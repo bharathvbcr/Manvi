@@ -294,12 +294,14 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// it. Two lookups would be two chances to see different state.
 	subRunner, caps := harnessFor(pipeline)
 	promptOpts := PromptOptions{
-		Provider:         provider.Name(),
-		TaskToolsOffered: taskToolsOffered(pipeline, surfaceMode),
-		BatchOffered:     batchToolOffered(pipeline, surfaceMode),
-		ToolSurface:      surfaceMode,
-		ActiveGroups:     pipeline.ActiveGroups(),
-		CodeMapAvailable: codeMapAvailable(caps, pipeline, surfaceMode),
+		Provider:             provider.Name(),
+		TaskToolsOffered:     taskToolsOffered(pipeline, surfaceMode),
+		BatchOffered:         batchToolOffered(pipeline, surfaceMode),
+		ArtifactToolsOffered: artifactToolsOffered(pipeline, surfaceMode),
+		SubagentToolsOffered: subagentToolsOffered(pipeline, surfaceMode),
+		ToolSurface:          surfaceMode,
+		ActiveGroups:         pipeline.ActiveGroups(),
+		CodeMapAvailable:     codeMapAvailable(caps, pipeline, surfaceMode),
 		// No first-party fetch exists here, so this is false on any harness
 		// without an MCP server attached — and the prompt then says nothing
 		// about checking documentation rather than instructing work whose only

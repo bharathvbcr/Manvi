@@ -1301,14 +1301,16 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	s.pipeline.SetDynamicMode(surfaceMode == ToolSurfaceModeDynamic)
 	subRunner, caps := harnessFor(s.pipeline)
 	promptOpts := PromptOptions{
-		Provider:           at.provider.Name(),
-		TaskToolsOffered:   taskToolsOffered(s.pipeline, surfaceMode),
-		BatchOffered:       batchToolOffered(s.pipeline, surfaceMode),
-		ToolSurface:        surfaceMode,
-		ActiveGroups:       s.pipeline.ActiveGroups(),
-		CodeMapAvailable:   codeMapAvailable(caps, s.pipeline, surfaceMode),
-		DocLookupAvailable: caps.DocLookup,
-		Areas:              caps.Areas,
+		Provider:             at.provider.Name(),
+		TaskToolsOffered:     taskToolsOffered(s.pipeline, surfaceMode),
+		BatchOffered:         batchToolOffered(s.pipeline, surfaceMode),
+		ArtifactToolsOffered: artifactToolsOffered(s.pipeline, surfaceMode),
+		SubagentToolsOffered: subagentToolsOffered(s.pipeline, surfaceMode),
+		ToolSurface:          surfaceMode,
+		ActiveGroups:         s.pipeline.ActiveGroups(),
+		CodeMapAvailable:     codeMapAvailable(caps, s.pipeline, surfaceMode),
+		DocLookupAvailable:   caps.DocLookup,
+		Areas:                caps.Areas,
 	}
 	spec := resolveTurnInputs(ctx, h.reg, turnInputs{
 		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: s.pipeline,

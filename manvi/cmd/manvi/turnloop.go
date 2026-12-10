@@ -335,6 +335,20 @@ func batchToolOffered(pipeline *tools.Registry, mode ToolSurfaceMode) bool {
 	return toolOffered(pipeline, mode, tools.BatchToolName)
 }
 
+// createArtifactTool is the artifact store's write entry point, and the tool
+// whose presence decides whether the prompt may mention creating artifacts.
+const createArtifactTool = "devcouncil_create_artifact"
+
+// artifactToolsOffered reports whether the profile offers artifact tools.
+func artifactToolsOffered(pipeline *tools.Registry, mode ToolSurfaceMode) bool {
+	return toolOffered(pipeline, mode, createArtifactTool)
+}
+
+// subagentToolsOffered reports whether the profile offers subagent dispatch.
+func subagentToolsOffered(pipeline *tools.Registry, mode ToolSurfaceMode) bool {
+	return toolOffered(pipeline, mode, spawnSubagentsTool)
+}
+
 // toolOffered reports whether name is in the schemas the profile offers: the
 // whole registry, or its core when ToolSurfaceModeCoreOnly narrows it.
 func toolOffered(pipeline *tools.Registry, mode ToolSurfaceMode, name string) bool {
