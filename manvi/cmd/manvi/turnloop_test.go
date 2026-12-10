@@ -358,7 +358,10 @@ func TestAScriptReadDoesNotSatisfyTheOverwriteGuard(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := scriptedTurns([][2]string{c.read, {"devcouncil_write_file", write}})
-			h := tuiTurnHost(t, p, map[string]string{scriptKey: "on"})
+			// The full profile, so the Extended devcouncil_script (#177) is
+			// offered up front rather than left for dynamic activation under
+			// the minimal default every provider now starts on (#202).
+			h := tuiTurnHost(t, p, map[string]string{scriptKey: "on", toolProfileKey: string(tools.ProfileFull)})
 			if err := os.WriteFile("x.go", []byte("package x\n\nfunc Keep() {}\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -524,7 +527,15 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 	t.Run("provider switch to anthropic and back to local", func(t *testing.T) {
 		ctx := context.Background()
 		localProv := simpleProvider("local", 3)
-		h := tuiTurnHost(t, localProv, nil)
+		// Every provider now defaults to the minimal (dynamic) profile (#202),
+		// so the operator asks for the full profile everywhere and keeps local
+		// on the dynamic surface: the switch to anthropic must still turn
+		// dynamic mode off, and the switch back must restore it with the
+		// earlier activations intact (#88).
+		h := tuiTurnHost(t, localProv, map[string]string{
+			toolProfileKey:            string(tools.ProfileFull),
+			flags.LLMLocalToolSurface: string(ToolSurfaceModeDynamic),
+		})
 		s := h.sessions["S1"]
 		// The full surface omits the DynamicOnly discovery tools (#119), so
 		// "all schemas" is what full mode offers, not the whole catalog.

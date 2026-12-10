@@ -61,7 +61,13 @@ func TestSubsetRebuildsBatchAndScriptDescriptions(t *testing.T) {
 		}
 	}
 
-	sub := reg.Subset(func(tl Tool) bool { return !tl.Extended })
+	// devcouncil_script is Extended (#177), so a plain core projection drops
+	// it; keep it explicitly here so its rebuilt description is still checked
+	// alongside devcouncil_batch.
+	if reg.Subset(func(tl Tool) bool { return !tl.Extended }).Has(ScriptToolName) {
+		t.Errorf("core-only subset kept the Extended %s", ScriptToolName)
+	}
+	sub := reg.Subset(func(tl Tool) bool { return !tl.Extended || tl.Schema.Name == ScriptToolName })
 
 	schemaByName := func(r *Registry) map[string]llm.ToolSchema {
 		out := make(map[string]llm.ToolSchema)

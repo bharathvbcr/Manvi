@@ -364,8 +364,9 @@ func TestDynamicOnlyAndCoreBatchFiltering(t *testing.T) {
 		if !strings.Contains(core[BatchToolName].Description, "core_read") || strings.Contains(core[BatchToolName].Description, "ext_read") {
 			t.Errorf("core batch description = %q, want core_read only", core[BatchToolName].Description)
 		}
-		if !strings.Contains(core[ScriptToolName].Description, "core_read") || strings.Contains(core[ScriptToolName].Description, "ext_read") {
-			t.Errorf("core script description = %q, want core_read only", core[ScriptToolName].Description)
+		// devcouncil_script is Extended (#177), so the core surface omits it.
+		if s, ok := core[ScriptToolName]; ok {
+			t.Errorf("core schemas should omit the Extended %s, got description %q", ScriptToolName, s.Description)
 		}
 	}
 
