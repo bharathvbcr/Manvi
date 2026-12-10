@@ -44,10 +44,11 @@ type ServerConfig struct {
 	Args    []string          `json:"args,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
 	Cwd     string            `json:"cwd,omitempty"`
-	// Timeout is how long a call with no deadline of its own may wait. It
-	// decodes as a time.Duration, which is nanoseconds, so `"timeout": 30` is
-	// thirty nanoseconds; that contract is the owner's to change, and
-	// TimeoutSeconds is the field that says what it means.
+	// Timeout is the upper bound on how long any call to this server may wait,
+	// even when the caller context carries a longer deadline. It decodes as a
+	// time.Duration, which is nanoseconds, so `"timeout": 30` is thirty
+	// nanoseconds; that contract is the owner's to change, and TimeoutSeconds
+	// is the field that says what it means.
 	Timeout time.Duration `json:"timeout,omitempty"`
 	// TimeoutSeconds is Timeout in whole seconds, bounded by maxTimeoutSeconds
 	// and covered by the authorization fingerprint. It applies when Timeout is
@@ -143,9 +144,10 @@ const (
 	// skipped — with a diagnostic saying so — and draining continues, because a
 	// stderr reader that stops is a child that blocks in write(2).
 	maxStderrLine = 1 << 20
-	// defaultCallTimeout applies to calls made on a context with no deadline.
-	// An unbounded wait on a wedged server freezes the whole tool surface;
-	// operators who need longer set Timeout in the server config.
+	// defaultCallTimeout is the default upper bound on every call when neither
+	// Timeout nor TimeoutSeconds is configured. An unbounded wait on a wedged
+	// server freezes the whole tool surface; operators who need longer set
+	// Timeout or TimeoutSeconds in the server config.
 	defaultCallTimeout = 120 * time.Second
 	// writeTimeout bounds how long a stdin write may block. A child that
 	// stopped draining its stdin while its stdout stays alive would otherwise
@@ -950,16 +952,14 @@ func renderID(v any) string {
 
 // Call performs a synchronous JSON-RPC request/response roundtrip.
 //
-// A caller context without a deadline is bounded by cfg.Timeout, or
-// defaultCallTimeout when that is unset: an unbounded wait on a wedged server
-// would freeze the whole tool surface, and nothing in this protocol is worth
-// waiting forever for.
+// Every call is bounded by callCeiling (cfg.Timeout, cfg.TimeoutSeconds, or
+// defaultCallTimeout) as an upper bound, even when the caller context already
+// carries a longer deadline; a shorter caller deadline still fires first.
+// An unbounded wait on a wedged server would freeze the whole tool surface,
+// and nothing in this protocol is worth waiting forever for.
 func (c *Client) Call(ctx context.Context, method string, params any, result any) error {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.callCeiling())
-		defer cancel()
-	}
+	ctx, cancel := c.withCallCeiling(ctx)
+	defer cancel()
 
 	id, respCh, err := c.send(ctx, method, params)
 	if err != nil {
@@ -1005,7 +1005,7 @@ func (c *Client) claimedReply(method string, respCh chan *Response, result any) 
 	return c.replyResult(method, resp, ok, result)
 }
 
-// callCeiling is the bound on a wait whose caller set none.
+// callCeiling is the upper bound on every call to this server.
 func (c *Client) callCeiling() time.Duration {
 	switch {
 	case c.cfg.Timeout > 0:
@@ -1014,6 +1014,12 @@ func (c *Client) callCeiling() time.Duration {
 		return time.Duration(c.cfg.TimeoutSeconds) * time.Second
 	}
 	return defaultCallTimeout
+}
+
+// withCallCeiling caps ctx at callCeiling, keeping the earlier of any parent
+// deadline and callCeiling.
+func (c *Client) withCallCeiling(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, c.callCeiling())
 }
 
 // send registers a pending entry for a new request and writes it. It is the
@@ -1332,11 +1338,8 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	}
 	c.initMu.Unlock()
 
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.callCeiling())
-		defer cancel()
-	}
+	ctx, cancel := c.withCallCeiling(ctx)
+	defer cancel()
 	select {
 	case <-f.done:
 		return f.res, f.err
