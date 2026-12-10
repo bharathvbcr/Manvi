@@ -34,6 +34,8 @@ type Recovery struct {
 	Reasoning string `json:"reasoning,omitempty"`
 	// Calls are the recovered tool calls, in the order the model emitted them.
 	Calls []RecoveredCall `json:"calls,omitempty"`
+	// Malformed are tool calls in <tool_call> markup that failed settlement.
+	Malformed []llm.MalformedCall `json:"malformed,omitempty"`
 	// Format names the spelling that was recognised: "" when the server
 	// parsed the calls itself (or there were none), otherwise "hermes-json",
 	// "qwen-xml" or "fenced-json".
@@ -64,17 +66,24 @@ type Recovery struct {
 func RecoverFromText(text string, tools []llm.ToolSchema, assumePrefill bool) Recovery {
 	visible, reasoning, reclassified := SplitReasoning(text, assumePrefill)
 
-	cleaned, blocks, format := extractFallbackToolCalls(visible, tools)
+	fb := settleFallbackToolCalls(visible, tools, llm.StopEndTurn)
 	out := Recovery{
-		Text:         cleaned,
+		Text:         fb.text,
 		Reasoning:    reasoning,
-		Format:       string(format),
+		Format:       string(fb.format),
 		Reclassified: reclassified,
 	}
-	for _, b := range blocks {
+	for _, b := range fb.calls {
 		out.Calls = append(out.Calls, RecoveredCall{
 			Name:      b.Name,
 			Arguments: string(b.Arguments),
+		})
+	}
+	for _, m := range fb.malformed {
+		out.Malformed = append(out.Malformed, llm.MalformedCall{
+			ID:     m.ID,
+			Name:   m.Name,
+			Reason: m.Reason,
 		})
 	}
 	return out

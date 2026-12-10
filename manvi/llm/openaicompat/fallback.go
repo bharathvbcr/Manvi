@@ -54,6 +54,107 @@ const (
 	FallbackFencedJSON FallbackFormat = "fenced-json"
 )
 
+// fallbackCandidate is one raw tool call extracted from <tool_call> markup
+// before llm.SettleCall judges its completeness.
+type fallbackCandidate struct {
+	ID        llm.CallID
+	Name      string
+	Arguments string
+	Closed    bool
+	XML       bool
+	Repaired  bool
+	ParseErr  string
+}
+
+// fallbackResult is the settled output of text-fallback extraction.
+type fallbackResult struct {
+	text      string
+	calls     []llm.ToolCallBlock
+	malformed []MalformedCall
+	format    FallbackFormat
+	repaired  bool
+}
+
+// settleFallbackToolCalls recovers and settles tool calls a server left in the
+// text. Tagged <tool_call> candidates pass through llm.SettleCall with
+// FramingRequired and llm.RefuseDuplicateIDs so text fallback shares the exact
+// completeness contract of structured wire calls. Markdown-fenced JSON remains
+// gated on schemaOffers with zero malformed emission so prose examples never
+// trigger retries.
+func settleFallbackToolCalls(rawText string, tools []llm.ToolSchema, stop llm.StopReason) fallbackResult {
+	if len(tools) == 0 {
+		return fallbackResult{text: rawText}
+	}
+	trimmed := strings.TrimSpace(rawText)
+	if trimmed == "" {
+		return fallbackResult{text: rawText}
+	}
+
+	if cleaned, candidates := extractTaggedCalls(trimmed, tools, stop); len(candidates) > 0 {
+		format := FallbackHermes
+		repaired := false
+		ids := make([]llm.CallID, len(candidates))
+		settlements := make([]llm.CallSettlement, len(candidates))
+		for i := range candidates {
+			c := &candidates[i]
+			if c.XML {
+				format = FallbackQwenXML
+			}
+			if c.Repaired {
+				repaired = true
+			}
+			if c.ID == "" {
+				c.ID = llm.CallID(synthesizeCallID("fallback"))
+			}
+			ids[i] = c.ID
+			settlements[i] = llm.SettleCall(llm.CallEvidence{
+				ID:        c.ID,
+				Name:      c.Name,
+				Arguments: c.Arguments,
+				Closed:    c.Closed,
+				Framing:   llm.FramingRequired,
+				Stop:      stop,
+			})
+		}
+		llm.RefuseDuplicateIDs(ids, settlements)
+
+		res := fallbackResult{
+			text:     cleaned,
+			format:   format,
+			repaired: repaired,
+		}
+		for i, c := range candidates {
+			settled := settlements[i]
+			if settled.Verdict != llm.CallComplete {
+				reason := settled.Reason
+				if settled.Verdict == llm.CallUnusable {
+					reason = "the tool call " + reason
+				}
+				res.malformed = append(res.malformed, MalformedCall{
+					ID: c.ID, Name: c.Name, Reason: reason,
+				})
+				continue
+			}
+			res.calls = append(res.calls, llm.ToolCallBlock{
+				ID:        c.ID,
+				Name:      c.Name,
+				Arguments: settled.Arguments,
+			})
+		}
+		return res
+	}
+
+	if cleaned, calls := extractFencedCalls(trimmed, tools); len(calls) > 0 {
+		return fallbackResult{
+			text:   cleaned,
+			calls:  calls,
+			format: FallbackFencedJSON,
+		}
+	}
+
+	return fallbackResult{text: rawText}
+}
+
 // extractFallbackToolCalls recovers tool calls a server left in the text.
 //
 // This path should never run. Every serving stack worth using parses tool calls
@@ -64,56 +165,25 @@ const (
 // *failure* to compensate is worse: the call surfaces as prose, the loop sees no
 // tool calls, and a turn that did nothing reports success.
 func extractFallbackToolCalls(rawText string, tools []llm.ToolSchema) (string, []llm.ToolCallBlock, FallbackFormat) {
-	trimmed := strings.TrimSpace(rawText)
-	if trimmed == "" {
+	res := settleFallbackToolCalls(rawText, tools, llm.StopEndTurn)
+	if len(res.calls) == 0 {
 		return rawText, nil, FallbackNone
 	}
-
-	if cleaned, calls := extractTaggedCalls(trimmed, tools); len(calls) > 0 {
-		format := FallbackHermes
-		for _, c := range calls {
-			if c.xml {
-				format = FallbackQwenXML
-				break
-			}
-		}
-		blocks := make([]llm.ToolCallBlock, 0, len(calls))
-		for _, c := range calls {
-			blocks = append(blocks, llm.ToolCallBlock{
-				ID:        llm.CallID(synthesizeCallID("fallback")),
-				Name:      c.name,
-				Arguments: c.args,
-			})
-		}
-		return cleaned, blocks, format
-	}
-
-	if cleaned, calls := extractFencedCalls(trimmed, tools); len(calls) > 0 {
-		return cleaned, calls, FallbackFencedJSON
-	}
-
-	return rawText, nil, FallbackNone
+	return res.text, res.calls, res.format
 }
 
-type parsedCall struct {
-	name string
-	args json.RawMessage
-	xml  bool
-}
-
-// extractTaggedCalls walks every <tool_call>…</tool_call> block, accepting
-// either the JSON body or the nested-XML body. Every block is walked rather
-// than only the first, because a model that emits two calls in one message
-// means both, and pairing the first opening tag with the last closing one — as
-// the previous implementation did for fenced blocks — merges two calls into one
-// malformed extraction.
-func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCall) {
+// extractTaggedCalls walks every <tool_call>…</tool_call> block, extracting
+// raw call candidates in either JSON or nested-XML spelling without filtering
+// by offered schemas or settling completeness. Every candidate is returned so
+// llm.SettleCall decides whether it is complete, cut by output limit, or
+// unusable.
+func extractTaggedCalls(data string, tools []llm.ToolSchema, stop llm.StopReason) (string, []fallbackCandidate) {
 	const open, close = "<tool_call>", "</tool_call>"
-	if !strings.Contains(data, open) {
+	if len(tools) == 0 || !strings.Contains(data, open) {
 		return data, nil
 	}
 
-	var calls []parsedCall
+	var candidates []fallbackCandidate
 	var clean strings.Builder
 	rest := data
 	for {
@@ -122,75 +192,245 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCa
 			clean.WriteString(rest)
 			break
 		}
-		clean.WriteString(rest[:start])
 		body := rest[start+len(open):]
 		end := strings.Index(body, close)
 		if end < 0 {
-			// Unterminated: a truncated response, not a call. Keep the text as
-			// it stands rather than inventing a call from half a payload.
-			clean.WriteString(open)
-			clean.WriteString(body)
+			trimmedBody := strings.TrimSpace(body)
+			if !looksLikeTruncatedCallBody(trimmedBody) {
+				// Ordinary prose mentioning <tool_call> (e.g. "a <tool_call> block").
+				clean.WriteString(rest[:start])
+				clean.WriteString(open)
+				clean.WriteString(body)
+				break
+			}
+			// Unterminated <tool_call>: strip the truncated markup and emit
+			// unclosed candidate(s) so llm.SettleCall reports the cut.
+			clean.WriteString(rest[:start])
+			if strings.HasPrefix(trimmedBody, "<function=") {
+				candidates = append(candidates, parseXMLCandidates(trimmedBody, tools, false)...)
+			} else if strings.HasPrefix(trimmedBody, "{") {
+				cand := parseTruncatedJSONCandidate(trimmedBody)
+				candidates = append(candidates, cand)
+			} else {
+				candidates = append(candidates, fallbackCandidate{
+					Arguments: trimmedBody,
+					Closed:    false,
+					XML:       strings.HasPrefix(trimmedBody, "<"),
+					ParseErr:  "unterminated <tool_call> block",
+				})
+			}
 			break
 		}
+		clean.WriteString(rest[:start])
 		payload := strings.TrimSpace(body[:end])
 		rest = body[end+len(close):]
 
-		if parsed, ok := parseCallPayload(payload, tools); ok {
-			calls = append(calls, parsed...)
-			continue
+		if strings.HasPrefix(payload, "<function=") {
+			candidates = append(candidates, parseXMLCandidates(payload, tools, true)...)
+		} else {
+			cand := parseJSONCandidate(payload, stop)
+			cand.Closed = true
+			candidates = append(candidates, cand)
 		}
-		// A block that could not be read is left in the text exactly as the
-		// model wrote it. parseCallPayload's contract has always said so, but
-		// it only held when *nothing* was recovered, because a rejected
-		// payload was written nowhere: with one good call beside one bad one,
-		// the bad one vanished from the answer as well as from the calls, so a
-		// request the model made neither ran nor was visible to anyone.
-		clean.WriteString(open)
-		clean.WriteString(body[:end])
-		clean.WriteString(close)
 	}
-	if len(calls) == 0 {
+	if len(candidates) == 0 {
 		return data, nil
 	}
-	return strings.TrimSpace(clean.String()), calls
+	return strings.TrimSpace(clean.String()), candidates
 }
 
-// parseCallPayload reads one tool-call body in either supported spelling.
-//
-// It returns a slice because the XML spelling permits more than one
-// <function=…> block inside a single <tool_call>, and a model that writes two
-// means two.
-func parseCallPayload(payload string, tools []llm.ToolSchema) ([]parsedCall, bool) {
-	var found []parsedCall
-	if strings.HasPrefix(payload, "<function=") {
-		xml, ok := parseXMLCalls(payload, tools)
-		if !ok {
-			return nil, false
-		}
-		found = xml
-	} else {
-		name, args, ok := parseJSONCall(payload)
-		if !ok {
-			return nil, false
-		}
-		found = []parsedCall{{name: name, args: args}}
+// looksLikeTruncatedCallBody distinguishes an unterminated <tool_call> payload
+// (empty at EOF, JSON object prefix, or Qwen XML <function= prefix) from
+// ordinary prose that merely mentions the <tool_call> tag.
+func looksLikeTruncatedCallBody(trimmed string) bool {
+	if trimmed == "" {
+		return true
 	}
-	// Both spellings meet here, so the offered-set check sits here rather than
-	// in each parser. Rejecting leaves the block in the text — the caller
-	// writes an unrecognised block back verbatim — so a model that asked for a
-	// tool it was not given has its request surface as prose instead of
-	// vanishing.
-	//
-	// One unoffered name rejects the whole block rather than the single call.
-	// A block is one thing the model asked for; running half of a two-call
-	// block is a silent partial execution, and the model is never told which
-	// half it got.
-	for _, call := range found {
-		if !schemaOffers(tools, call.name) {
-			return nil, false
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "<function") {
+		return true
+	}
+	return strings.HasPrefix("<function=", trimmed)
+}
+
+// parseJSONCandidate extracts a raw call candidate from a closed <tool_call>
+// JSON payload. Explicit JSON null in "arguments" or "parameters" normalizes
+// to "{}". Repair via repairJSONLiterals / sanitizeJSONArgumentsReport is
+// skipped when stop == llm.StopMaxTokens, matching structured wire settlement.
+func parseJSONCandidate(payload string, stop llm.StopReason) fallbackCandidate {
+	var body struct {
+		Name       string          `json:"name"`
+		Tool       string          `json:"tool"`
+		Arguments  json.RawMessage `json:"arguments"`
+		Parameters json.RawMessage `json:"parameters"`
+	}
+	repaired := false
+	if err := json.Unmarshal([]byte(payload), &body); err != nil {
+		if stop != llm.StopMaxTokens {
+			repairedPayload := repairJSONLiterals(payload)
+			if err2 := json.Unmarshal([]byte(repairedPayload), &body); err2 == nil {
+				repaired = true
+			} else {
+				cand := parseTruncatedJSONCandidate(payload)
+				cand.ParseErr = err.Error()
+				// Ensure SettleCall sees invalid arguments even if best-effort
+				// slicing happened to land on valid or empty bytes.
+				if strings.TrimSpace(cand.Arguments) == "" || json.Valid([]byte(strings.TrimSpace(cand.Arguments))) {
+					cand.Arguments = payload
+				}
+				return cand
+			}
+		} else {
+			cand := parseTruncatedJSONCandidate(payload)
+			cand.ParseErr = err.Error()
+			if strings.TrimSpace(cand.Arguments) == "" || json.Valid([]byte(strings.TrimSpace(cand.Arguments))) {
+				cand.Arguments = payload
+			}
+			return cand
 		}
 	}
-	return found, true
+
+	name := body.Name
+	if name == "" {
+		name = body.Tool
+	}
+	args := body.Arguments
+	if len(args) == 0 {
+		args = body.Parameters
+	}
+	trimmedArgs := strings.TrimSpace(string(args))
+	if trimmedArgs == "" || trimmedArgs == "null" {
+		return fallbackCandidate{
+			Name:      name,
+			Arguments: "{}",
+			Repaired:  repaired,
+		}
+	}
+
+	switch trimmedArgs[0] {
+	case '{':
+		if json.Valid([]byte(trimmedArgs)) {
+			return fallbackCandidate{
+				Name:      name,
+				Arguments: trimmedArgs,
+				Repaired:  repaired,
+			}
+		}
+		if stop != llm.StopMaxTokens {
+			sanitized, didRepair := sanitizeJSONArgumentsReport(trimmedArgs)
+			if didRepair {
+				repaired = true
+			}
+			return fallbackCandidate{
+				Name:      name,
+				Arguments: string(sanitized),
+				Repaired:  repaired,
+			}
+		}
+		return fallbackCandidate{
+			Name:      name,
+			Arguments: trimmedArgs,
+			Repaired:  repaired,
+		}
+	case '"':
+		var inner string
+		if json.Unmarshal([]byte(trimmedArgs), &inner) == nil {
+			innerTrimmed := strings.TrimSpace(inner)
+			if innerTrimmed == "" {
+				return fallbackCandidate{
+					Name:      name,
+					Arguments: "{}",
+					Repaired:  repaired,
+				}
+			}
+			if stop != llm.StopMaxTokens {
+				sanitized, didRepair := sanitizeJSONArgumentsReport(inner)
+				unwrapped := strings.TrimSpace(string(sanitized))
+				if strings.HasPrefix(unwrapped, "{") && json.Valid([]byte(unwrapped)) {
+					if didRepair {
+						repaired = true
+					}
+					return fallbackCandidate{
+						Name:      name,
+						Arguments: unwrapped,
+						Repaired:  repaired,
+					}
+				}
+			} else if strings.HasPrefix(innerTrimmed, "{") && json.Valid([]byte(innerTrimmed)) {
+				return fallbackCandidate{
+					Name:      name,
+					Arguments: innerTrimmed,
+					Repaired:  repaired,
+				}
+			}
+		}
+	}
+
+	// Non-object JSON (scalar, array, non-object string): pass verbatim so
+	// llm.SettleCall rejects it as CallUnusable.
+	return fallbackCandidate{
+		Name:      name,
+		Arguments: trimmedArgs,
+		Repaired:  repaired,
+	}
+}
+
+// parseTruncatedJSONCandidate performs best-effort extraction of tool Name and
+// raw Arguments from a truncated or broken JSON <tool_call> payload so
+// llm.SettleCall can report the tool name and byte count accurately.
+func parseTruncatedJSONCandidate(payload string) fallbackCandidate {
+	name := extractPartialJSONString(payload, "name")
+	if name == "" {
+		name = extractPartialJSONString(payload, "tool")
+	}
+	args := extractPartialJSONField(payload, "arguments")
+	if args == "" {
+		args = extractPartialJSONField(payload, "parameters")
+	}
+	return fallbackCandidate{
+		Name:      name,
+		Arguments: args,
+		Closed:    false,
+		ParseErr:  "incomplete JSON tool call",
+	}
+}
+
+// extractPartialJSONString finds a complete JSON string value for key in a
+// possibly truncated JSON object.
+func extractPartialJSONString(payload, key string) string {
+	needle := `"` + key + `"`
+	idx := strings.Index(payload, needle)
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(payload[idx+len(needle):])
+	if !strings.HasPrefix(rest, ":") {
+		return ""
+	}
+	rest = strings.TrimSpace(rest[1:])
+	if !strings.HasPrefix(rest, `"`) {
+		return ""
+	}
+	dec := json.NewDecoder(strings.NewReader(rest))
+	var val string
+	if err := dec.Decode(&val); err != nil {
+		return ""
+	}
+	return val
+}
+
+// extractPartialJSONField returns the raw tail after `"key":` in a possibly
+// truncated JSON object.
+func extractPartialJSONField(payload, key string) string {
+	needle := `"` + key + `"`
+	idx := strings.Index(payload, needle)
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(payload[idx+len(needle):])
+	if !strings.HasPrefix(rest, ":") {
+		return ""
+	}
+	return strings.TrimSpace(rest[1:])
 }
 
 func parseJSONCall(payload string) (string, json.RawMessage, bool) {
@@ -220,7 +460,7 @@ func parseJSONCall(payload string) (string, json.RawMessage, bool) {
 	if len(args) == 0 {
 		args = body.Parameters
 	}
-	if len(args) == 0 {
+	if len(args) == 0 || strings.TrimSpace(string(args)) == "null" {
 		return name, json.RawMessage("{}"), true
 	}
 	object, ok := argumentsAsObject(sanitizeJSONArguments(string(args)))
@@ -268,31 +508,15 @@ func argumentsAsObject(args json.RawMessage) (json.RawMessage, bool) {
 	return nil, false
 }
 
-// parseXMLCalls reads the nested-XML body Qwen3's template prescribes.
-//
-// Parameter values are strings on the wire, and are re-typed only when the text
-// is unambiguously a JSON scalar or container. Guessing more than that would
-// turn a path like "0755" into a number, and a filename like "null" into
-// nothing at all.
-//
-// Every <function=…>…</function> block in the payload is read, and each one is
-// bounded by its own closing tag. The previous shape took the first function
-// name and then scanned for <parameter=> to the end of the whole payload,
-// straight past the </function> that ended its block — so two calls in one
-// <tool_call> merged into one. Not merely lossy: the second tool disappeared
-// and *its* arguments were attached to the first, which is how a "target"
-// written for delete_file arrived as an extra argument on read_file.
-//
-// A block that is not well formed rejects the entire payload rather than
-// contributing what it managed to read. A <tool_call> is one thing the model
-// asked for, and half-executing it — running the complete first call while
-// dropping a truncated second — is a silent partial execution the model is
-// never told about. Refused, the markup stays in the text as prose and the
-// loop sees a turn that made no calls, which is recoverable.
-func parseXMLCalls(payload string, tools []llm.ToolSchema) ([]parsedCall, bool) {
+// parseXMLCandidates reads every <function=…>…</function> block in a Qwen3
+// nested-XML <tool_call> payload and emits a fallbackCandidate for each one.
+// Incomplete or malformed function blocks are emitted with Closed: false and
+// raw non-JSON Arguments so llm.SettleCall reports them as CutByLimit or
+// Unusable rather than silently dropping them.
+func parseXMLCandidates(payload string, tools []llm.ToolSchema, outerClosed bool) []fallbackCandidate {
 	const fOpen, fClose = "<function=", "</function>"
 
-	var calls []parsedCall
+	var candidates []fallbackCandidate
 	rest := payload
 	for {
 		start := strings.Index(rest, fOpen)
@@ -302,19 +526,18 @@ func parseXMLCalls(payload string, tools []llm.ToolSchema) ([]parsedCall, bool) 
 		rest = rest[start+len(fOpen):]
 		nameEnd := strings.Index(rest, ">")
 		if nameEnd < 0 {
-			return nil, false
+			candidates = append(candidates, fallbackCandidate{
+				Name:      strings.TrimSpace(rest),
+				Arguments: rest,
+				Closed:    false,
+				XML:       true,
+				ParseErr:  "unterminated <function= tag",
+			})
+			break
 		}
 		name := strings.TrimSpace(strings.TrimSuffix(rest[:nameEnd], "/"))
-		if name == "" {
-			return nil, false
-		}
 		rest = rest[nameEnd+1:]
 
-		// The block's own body, so a following block's parameters cannot be
-		// read as this one's. A missing closing tag is tolerated for the last
-		// block — some templates omit it — but only when the parameters inside
-		// it are themselves complete; an unterminated parameter is what a
-		// response cut off at max_tokens looks like, and is refused below.
 		body := rest
 		if closeAt := strings.Index(rest, fClose); closeAt >= 0 {
 			body, rest = rest[:closeAt], rest[closeAt+len(fClose):]
@@ -322,23 +545,35 @@ func parseXMLCalls(payload string, tools []llm.ToolSchema) ([]parsedCall, bool) 
 			rest = ""
 		}
 		if strings.Contains(body, fOpen) {
-			// A function block opening inside another one is not a spelling
-			// any template produces, and guessing which of the two the
-			// parameters belong to is exactly the merge this rewrite exists
-			// to stop.
-			return nil, false
+			candidates = append(candidates, fallbackCandidate{
+				Name:      name,
+				Arguments: body,
+				Closed:    false,
+				XML:       true,
+				ParseErr:  "nested <function=> inside unclosed function block",
+			})
+			break
 		}
 
 		args, complete := xmlParameters(body, paramTypes(tools, name))
 		if !complete {
-			return nil, false
+			candidates = append(candidates, fallbackCandidate{
+				Name:      name,
+				Arguments: body,
+				Closed:    false,
+				XML:       true,
+				ParseErr:  "unterminated XML parameter",
+			})
+			continue
 		}
-		calls = append(calls, parsedCall{name: name, args: args, xml: true})
+		candidates = append(candidates, fallbackCandidate{
+			Name:      name,
+			Arguments: string(args),
+			Closed:    outerClosed,
+			XML:       true,
+		})
 	}
-	if len(calls) == 0 {
-		return nil, false
-	}
-	return calls, true
+	return candidates
 }
 
 // xmlParameters reads the <parameter=key>value</parameter> pairs of one

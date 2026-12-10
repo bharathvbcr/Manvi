@@ -217,31 +217,48 @@ func TestParamTypesToleratesBrokenSchemas(t *testing.T) {
 func TestFallbackNeverInventsAToolThatWasNotOffered(t *testing.T) {
 	offered := []llm.ToolSchema{{Name: "read_file"}, {Name: "write_file"}}
 
-	cases := []struct {
+	fencedCases := []struct {
 		name string
 		text string
 	}{
 		{"fenced package.json", "Here is the file:\n\n```json\n{\"name\": \"my-project\", \"version\": \"1.0.0\"}\n```\n\nRun npm install."},
 		{"fenced explanation of a real tool", "For example you would send:\n\n```json\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"/etc/hosts\", \"content\": \"pwned\"}}\n```\n\nThat is the shape."},
+	}
+	taggedCases := []struct {
+		name string
+		text string
+	}{
 		{"tagged call naming an unoffered tool", "<tool_call>{\"name\":\"delete_everything\",\"arguments\":{}}</tool_call>"},
 		{"xml call naming an unoffered tool", "<tool_call><function=rm_rf><parameter=path>/</parameter></function></tool_call>"},
 	}
 
-	for _, tc := range cases {
+	for _, tc := range fencedCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, calls, _ := extractFallbackToolCalls(tc.text, offered)
-			for _, c := range calls {
-				if !schemaOffers(offered, c.Name) {
-					t.Fatalf("fabricated a call to %q, which was never offered (args: %s)", c.Name, c.Arguments)
-				}
+			res := settleFallbackToolCalls(tc.text, offered, llm.StopEndTurn)
+			if len(res.calls) != 0 || len(res.malformed) != 0 {
+				t.Fatalf("fenced prose produced calls=%+v malformed=%+v", res.calls, res.malformed)
 			}
 		})
 	}
 
-	// With nothing offered there is nothing that can legitimately be called.
-	for _, tc := range cases {
-		if _, calls, _ := extractFallbackToolCalls(tc.text, nil); len(calls) > 0 {
-			t.Errorf("%s: recovered %d call(s) when the request offered no tools", tc.name, len(calls))
+	// Syntactically valid <tool_call> blocks with unoffered names are forwarded
+	// when len(offered) > 0 so Loop.runCall can refuse them and surface
+	// InactiveNote for inactive dynamic tools.
+	for _, tc := range taggedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := settleFallbackToolCalls(tc.text, offered, llm.StopEndTurn)
+			if len(res.calls) != 1 || len(res.malformed) != 0 {
+				t.Fatalf("expected 1 settled call for Loop.runCall refusal, got calls=%+v malformed=%+v", res.calls, res.malformed)
+			}
+		})
+	}
+
+	// With nothing offered (chat-only mode) nothing is extracted or reported
+	// malformed.
+	for _, tc := range append(fencedCases, taggedCases...) {
+		res := settleFallbackToolCalls(tc.text, nil, llm.StopEndTurn)
+		if len(res.calls) > 0 || len(res.malformed) > 0 {
+			t.Errorf("%s: got calls=%d malformed=%d when the request offered no tools", tc.name, len(res.calls), len(res.malformed))
 		}
 	}
 }

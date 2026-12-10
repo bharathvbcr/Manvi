@@ -137,8 +137,8 @@ func TestTwoFunctionBlocksInOneToolCallDoNotMerge(t *testing.T) {
 }
 
 // A function block whose own closing tag never arrived is a truncated
-// response, and the whole <tool_call> is refused rather than half-recovered —
-// the same rule the unterminated <tool_call> case already follows.
+// response: settlement reports the truncated call in Malformed so Loop.Run
+// withholds the entire batch rather than half-executing it.
 func TestATruncatedSecondFunctionBlockRefusesTheWholeToolCall(t *testing.T) {
 	// The <tool_call> itself is terminated, so the unterminated-block rule
 	// that already guards a truncated <tool_call> cannot be what saves this.
@@ -146,12 +146,15 @@ func TestATruncatedSecondFunctionBlockRefusesTheWholeToolCall(t *testing.T) {
 		`<function=delete_file><parameter=target>b.tx</tool_call>`
 	offered := []llm.ToolSchema{{Name: "read_file"}, {Name: "delete_file"}}
 
-	text, calls, _ := extractFallbackToolCalls(payload, offered)
-	if len(calls) != 0 {
-		t.Fatalf("recovered %d call(s) from a truncated block: %+v", len(calls), calls)
+	res := settleFallbackToolCalls(payload, offered, llm.StopMaxTokens)
+	if len(res.malformed) != 1 {
+		t.Fatalf("malformed = %+v, want 1 malformed call for truncated delete_file", res.malformed)
 	}
-	if text != payload {
-		t.Error("the text was altered even though nothing was recovered")
+	if res.malformed[0].Name != "delete_file" {
+		t.Errorf("malformed[0].Name = %q, want %q", res.malformed[0].Name, "delete_file")
+	}
+	if strings.Contains(res.text, "<tool_call>") {
+		t.Errorf("raw <tool_call> markup leaked into visible text: %q", res.text)
 	}
 }
 
@@ -333,22 +336,31 @@ func TestADeclaredContainerParameterRefusesAScalar(t *testing.T) {
 func TestRecoveredArgumentsAreAlwaysAJSONObject(t *testing.T) {
 	offered := []llm.ToolSchema{{Name: "read_file"}}
 
-	t.Run("a non-object string is not a call", func(t *testing.T) {
+	t.Run("a non-object string fails settlement as malformed", func(t *testing.T) {
 		payload := `<tool_call>{"name":"read_file","arguments":"not an object"}</tool_call>`
-		text, calls, _ := extractFallbackToolCalls(payload, offered)
-		if len(calls) != 0 {
-			t.Fatalf("recovered %d call(s) with non-object arguments: %s", len(calls), calls[0].Arguments)
+		res := settleFallbackToolCalls(payload, offered, llm.StopEndTurn)
+		if len(res.calls) != 0 {
+			t.Fatalf("recovered %d call(s) with non-object arguments: %s", len(res.calls), res.calls[0].Arguments)
 		}
-		if text != payload {
-			t.Error("the block was deleted from the text even though nothing was recovered")
+		if len(res.malformed) != 1 || res.malformed[0].Name != "read_file" {
+			t.Fatalf("malformed = %+v, want 1 entry for read_file", res.malformed)
+		}
+		if !strings.Contains(res.malformed[0].Reason, "not a JSON object") {
+			t.Errorf("reason = %q, want 'not a JSON object'", res.malformed[0].Reason)
+		}
+		if res.text != "" {
+			t.Errorf("text = %q, want markup stripped", res.text)
 		}
 	})
 
-	t.Run("a scalar is not a call", func(t *testing.T) {
+	t.Run("a scalar fails settlement as malformed", func(t *testing.T) {
 		payload := `<tool_call>{"name":"read_file","arguments":42}</tool_call>`
-		_, calls, _ := extractFallbackToolCalls(payload, offered)
-		if len(calls) != 0 {
-			t.Fatalf("recovered %d call(s) with scalar arguments: %s", len(calls), calls[0].Arguments)
+		res := settleFallbackToolCalls(payload, offered, llm.StopEndTurn)
+		if len(res.calls) != 0 {
+			t.Fatalf("recovered %d call(s) with scalar arguments: %s", len(res.calls), res.calls[0].Arguments)
+		}
+		if len(res.malformed) != 1 || res.malformed[0].Name != "read_file" {
+			t.Fatalf("malformed = %+v, want 1 entry for read_file", res.malformed)
 		}
 	})
 
@@ -357,13 +369,13 @@ func TestRecoveredArgumentsAreAlwaysAJSONObject(t *testing.T) {
 	// recovers a real call that was previously handed on as a string.
 	t.Run("a JSON-encoded object string is unwrapped", func(t *testing.T) {
 		payload := `<tool_call>{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}</tool_call>`
-		_, calls, _ := extractFallbackToolCalls(payload, offered)
-		if len(calls) != 1 {
-			t.Fatalf("expected 1 call, got %d", len(calls))
+		res := settleFallbackToolCalls(payload, offered, llm.StopEndTurn)
+		if len(res.calls) != 1 || len(res.malformed) != 0 {
+			t.Fatalf("calls=%d malformed=%d, want 1 complete call", len(res.calls), len(res.malformed))
 		}
 		var args map[string]any
-		if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
-			t.Fatalf("arguments are not an object: %s (%v)", calls[0].Arguments, err)
+		if err := json.Unmarshal(res.calls[0].Arguments, &args); err != nil {
+			t.Fatalf("arguments are not an object: %s (%v)", res.calls[0].Arguments, err)
 		}
 		if args["path"] != "a.txt" {
 			t.Errorf("path = %v", args["path"])
@@ -371,22 +383,27 @@ func TestRecoveredArgumentsAreAlwaysAJSONObject(t *testing.T) {
 	})
 }
 
-// A rejected block must stay in the text. parseCallPayload's own comment
-// promises this — "rejecting leaves the block in the text" — but it only held
-// when *nothing* was recovered, because the walker wrote a rejected payload
-// nowhere. With one good call alongside one bad one, the bad one vanished
-// entirely: the model's request neither ran nor appeared in the answer.
+// Syntactically valid <tool_call> blocks naming an unoffered (e.g. inactive)
+// tool are forwarded alongside offered calls when len(offered) > 0 so
+// Loop.runCall refuses them with notOfferedText / InactiveNote instead of
+// silently dropping or leaving raw markup in prose.
 func TestARejectedBlockSurvivesAlongsideARecoveredOne(t *testing.T) {
 	payload := `<tool_call>{"name":"read_file","arguments":{"path":"a.txt"}}</tool_call>` +
 		`<tool_call>{"name":"not_offered","arguments":{"x":1}}</tool_call>`
 	offered := []llm.ToolSchema{{Name: "read_file"}}
 
-	text, calls, _ := extractFallbackToolCalls(payload, offered)
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 call, got %d", len(calls))
+	res := settleFallbackToolCalls(payload, offered, llm.StopEndTurn)
+	if len(res.malformed) != 0 {
+		t.Fatalf("unexpected malformed calls: %+v", res.malformed)
 	}
-	if !strings.Contains(text, "not_offered") {
-		t.Errorf("the rejected block was deleted rather than left as prose: %q", text)
+	if len(res.calls) != 2 {
+		t.Fatalf("expected 2 settled calls (including unoffered for Loop.runCall refusal), got %d", len(res.calls))
+	}
+	if res.calls[0].Name != "read_file" || res.calls[1].Name != "not_offered" {
+		t.Errorf("names = %q, %q", res.calls[0].Name, res.calls[1].Name)
+	}
+	if res.text != "" {
+		t.Errorf("raw <tool_call> markup remained in visible text: %q", res.text)
 	}
 }
 
@@ -835,8 +852,11 @@ func TestATruncatedToolCallKeepsItsTextAndYieldsNoCall(t *testing.T) {
 	if len(rec.Calls) != 0 {
 		t.Fatalf("recovered %d call(s) from a truncated block", len(rec.Calls))
 	}
-	if rec.Text != raw {
-		t.Errorf("text = %q,\n   want %q; truncated tool-call text was altered or lost", rec.Text, raw)
+	if len(rec.Malformed) != 1 || rec.Malformed[0].Name != "write" {
+		t.Fatalf("malformed = %+v, want 1 entry naming write", rec.Malformed)
+	}
+	if rec.Text != "writing it now" {
+		t.Errorf("text = %q, want %q (prose preserved, truncated markup stripped)", rec.Text, "writing it now")
 	}
 	if rec.Reasoning != "" {
 		t.Errorf("reasoning = %q; nothing here is reasoning", rec.Reasoning)

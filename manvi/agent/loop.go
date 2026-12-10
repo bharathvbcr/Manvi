@@ -721,6 +721,9 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 		}
 		fmt.Fprintf(&b, "  - %s: %s\n", name, boundField(m.Reason))
 	}
+	if len(response.Message.ToolCalls()) > 0 {
+		b.WriteString("\nNo tool calls from that message were executed.")
+	}
 	if l.hitOutputCap(response) {
 		b.WriteString("\nThe response hit its output limit, which is what cut them off. ")
 		b.WriteString("Make one call at a time, or pass smaller arguments.")
@@ -1020,6 +1023,24 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			continue
 		}
 
+		// A call the adapter could not reconstruct is told to the model rather
+		// than ending the turn. Checked before dispatchCalls so a truncated or
+		// broken multi-call batch executes zero partial sibling calls; the
+		// withheld ToolCallBlocks were already omitted from the persisted
+		// assistant message in streamResponse so strict provider wires never
+		// see unmatched tool_use blocks or orphan tool_results.
+		if len(response.Malformed) > 0 {
+			l.chargeStep(&out, 0, stepTally{})
+			out.Malformed += len(response.Malformed)
+			if err := l.reportMalformed(response); err != nil {
+				return out, err
+			}
+			if err := l.endStep(); err != nil {
+				return out, err
+			}
+			continue
+		}
+
 		calls := response.Message.ToolCalls()
 		if len(calls) > 0 {
 			if err := bus.Serial(l.bus, ctx, &ToolsDispatching{
@@ -1033,22 +1054,6 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			return l.endedByError(ctx, &out, err)
 		}
 		l.chargeStep(&out, len(calls), tally)
-
-		// A call the adapter could not reconstruct is told to the model rather
-		// than ending the turn. The step is not wasted: the model learns that
-		// its request was cut off, which is something it can act on by asking
-		// for less. Left as an error, a response that merely ran out of room
-		// discarded every completed step of the turn with it.
-		if len(response.Malformed) > 0 {
-			out.Malformed += len(response.Malformed)
-			if err := l.reportMalformed(response); err != nil {
-				return out, err
-			}
-			if err := l.endStep(); err != nil {
-				return out, err
-			}
-			continue
-		}
 
 		if err := l.endStep(); err != nil {
 			return out, err
@@ -2008,7 +2013,7 @@ func isNullResponse(r llm.Response) bool {
 	// questions are genuinely different and were briefly conflated here, which
 	// turned "the model thought and had nothing to say" — a real state the
 	// turn's terminal checkpoint exists to handle — into a retry.
-	if len(r.Message.Content) > 0 {
+	if len(r.Message.Content) > 0 || len(r.Malformed) > 0 {
 		return false
 	}
 	// And no tokens of any kind. This is the shape the live endpoint sends:
@@ -2183,13 +2188,36 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Res
 	// is what moves the budget off a byte heuristic and onto the truth.
 	l.calib.Observe(l.lastEstimate, response.Usage.InputTokens)
 
+	persisted := response.Message
+	if len(response.Malformed) > 0 {
+		persisted = stripToolCalls(response.Message)
+	}
 	if _, err := l.log.Append(session.AssistantMessage,
-		session.MessageData{Message: response.Message}); err != nil {
+		session.MessageData{Message: persisted}); err != nil {
 		return llm.Response{}, err
 	}
 	l.openCalls = l.openCalls[:0]
-	for _, call := range response.Message.ToolCalls() {
-		l.openCalls = append(l.openCalls, call.ID)
+	if len(response.Malformed) == 0 {
+		for _, call := range response.Message.ToolCalls() {
+			l.openCalls = append(l.openCalls, call.ID)
+		}
 	}
 	return response, nil
+}
+
+// stripToolCalls returns a shallow copy of msg with ToolCallBlocks removed so
+// withheld sibling calls are never persisted without matching tool results.
+func stripToolCalls(msg llm.Message) llm.Message {
+	if len(msg.Content) == 0 {
+		return msg
+	}
+	filtered := make([]llm.ContentBlock, 0, len(msg.Content))
+	for _, block := range msg.Content {
+		if _, isCall := block.(llm.ToolCallBlock); isCall {
+			continue
+		}
+		filtered = append(filtered, block)
+	}
+	msg.Content = filtered
+	return msg
 }
