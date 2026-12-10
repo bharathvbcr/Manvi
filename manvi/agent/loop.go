@@ -462,6 +462,10 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	// for why that is load-bearing rather than tidy.
 	if b != nil {
 		if _, err := bus.OnWaterfall(b, func(e PreStep, next bus.Next[PreStep]) PreStep {
+			if e.Ctx != nil && e.Ctx.Err() != nil {
+				e.Reject = e.Ctx.Err()
+				return next(e)
+			}
 			messages, err := l.compact(e.Messages)
 			if err != nil {
 				e.Reject = err
@@ -955,6 +959,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// a condition more requests will fix.
 	pauses := 0
 	for step := 1; ; step++ {
+		if err := ctx.Err(); err != nil {
+			return l.endedByError(ctx, &out, err)
+		}
 		// The budget, not the step number. They are the same for a turn that
 		// keeps getting somewhere, and the ceiling still cannot be exceeded
 		// either way, because the cheapest step costs 1.
@@ -1030,6 +1037,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		}
 		tally, err := l.dispatchCalls(ctx, &out, calls)
 		if err != nil {
+			if tally.ran > 0 {
+				l.chargeStep(&out, len(calls), tally)
+			}
 			return l.endedByError(ctx, &out, err)
 		}
 		l.chargeStep(&out, len(calls), tally)
@@ -1221,6 +1231,9 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 // waterfall over it — which is where compaction, and the overflow record when
 // compaction cannot make history fit, happen. It opens the step in the log.
 func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// History is always projected from the log. There is no other source.
 	messages, err := l.log.DeriveMessages()
 	if err != nil {
@@ -1235,6 +1248,9 @@ func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, er
 	}
 	if pre.Reject != nil {
 		return nil, fmt.Errorf("agent: step %d rejected: %w", step, pre.Reject)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	messages = pre.Messages
 
@@ -1392,6 +1408,9 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		l.serialLookups = 0
 	}
 	for _, call := range calls {
+		if err := ctx.Err(); err != nil {
+			return tally, err
+		}
 		if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		}); err != nil {
@@ -1410,6 +1429,9 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		out.ToolCalls++
 
 		if err := l.recordCall(out, call, result); err != nil {
+			return tally, err
+		}
+		if err := ctx.Err(); err != nil {
 			return tally, err
 		}
 	}
@@ -1772,9 +1794,9 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// another model call on work nobody is waiting for. Checked before
 	// the listeners run rather than after, so a sensor that shells out
 	// is not started either.
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
 		l.markCheckpointMissed(out)
-		return true, nil
+		return true, err
 	}
 	checkpoint := &TurnStopping{
 		Turn: turn, Steps: out.Steps, Response: response,
@@ -1799,8 +1821,8 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// sensor that shells out is exactly the place a turn gets
 	// cancelled, and honouring an inject decided before the cancel
 	// would spend the model call the cancel was meant to stop.
-	if ctx.Err() != nil {
-		return true, nil
+	if err := ctx.Err(); err != nil {
+		return true, err
 	}
 	if out.Bounces >= MaxCheckpointBounces {
 		// Still asking, out of budget. The turn ends, and the outcome
