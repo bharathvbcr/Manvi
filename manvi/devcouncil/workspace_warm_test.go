@@ -469,7 +469,7 @@ func findStackedDevmapBinary(t *testing.T) string {
 		candidates = append(candidates, p)
 	}
 	for _, c := range candidates {
-		info, err := os.Stat(c)
+		info, err := os.Stat(c) //nolint:gosec // G703: c is a devmap candidate path the test locates on this host (including MANVI_MAP_BINARY when set in CI)
 		if err != nil || info.IsDir() {
 			continue
 		}
