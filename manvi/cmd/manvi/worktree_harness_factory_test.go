@@ -126,7 +126,7 @@ func TestBootWorkspaceHarnessRootsArtifactsMCPSubsystemsAndDoesNotLeakSkills(t *
 	res, err := wh.pipeline.Run(context.Background(), tools.Call{
 		ID:        "art-1",
 		Name:      "devcouncil_create_artifact",
-		Arguments: json.RawMessage(`{"type":"plan","name":"wt-plan","content":"worktree artifact"}`),
+		Arguments: json.RawMessage(`{"name":"wt-plan","content":"worktree artifact","metadata":{"summary":"worktree plan"}}`),
 	})
 	if err != nil {
 		t.Fatalf("create_artifact: %v", err)
