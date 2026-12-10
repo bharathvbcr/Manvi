@@ -36,8 +36,12 @@ if [ -n "${MANVI_SMOKE_BIN:-}" ]; then
 	node "$root/scripts/smoke-serve-wire.mjs" "$MANVI_SMOKE_BIN"
 elif [ -d "$root/manvi/cmd/manvi" ]; then
 	smoke_bin="$scratch/manvi"
-	echo "check-consumers: building manvi for live NDJSON wire smoke"
-	(cd "$root/manvi" && CGO_ENABLED=0 go build -o "$smoke_bin" ./cmd/manvi)
+	# Stamp main.stampedVersion like every other built manvi: an unstamped
+	# binary is a developer build that resolves its tools by walking up from
+	# its own directory, which is the scratch dir here, not the repository.
+	smoke_version="$(git -C "$root" describe --tags --always --dirty 2>/dev/null || echo unknown)-consumer-smoke"
+	echo "check-consumers: building manvi ${smoke_version} for live NDJSON wire smoke"
+	(cd "$root/manvi" && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=${smoke_version}" -o "$smoke_bin" ./cmd/manvi)
 	node "$root/scripts/smoke-serve-wire.mjs" "$smoke_bin"
 fi
 
