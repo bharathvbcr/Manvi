@@ -955,6 +955,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// a condition more requests will fix.
 	pauses := 0
 	for step := 1; ; step++ {
+		if err := ctx.Err(); err != nil {
+			return l.endedByError(ctx, &out, err)
+		}
 		// The budget, not the step number. They are the same for a turn that
 		// keeps getting somewhere, and the ceiling still cannot be exceeded
 		// either way, because the cheapest step costs 1.

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -155,6 +156,8 @@ func TestACancelMidTurnAfterAWriteIsInterruptedAndKeepsItsError(t *testing.T) {
 		toolTurn("call-1", "write", `{"path":"a.go"}`),
 		textTurn("done"),
 	}, nil)
+	cp := &countingProvider{Provider: h.provider}
+	h.loop.cfg.Provider = cp
 	if err := h.tools.Register(tools.Tool{
 		Schema: llm.ToolSchema{Name: "write", Description: "write"},
 		Handler: func(context.Context, tools.Call) tools.Result {
@@ -168,12 +171,24 @@ func TestACancelMidTurnAfterAWriteIsInterruptedAndKeepsItsError(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	out, err := h.loop.Run(ctx, userMsg("go"))
-	if err == nil {
-		t.Fatalf("a cancelled turn returned no error (sensor %q)", out.Sensor)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled turn returned %v, want context.Canceled (sensor %q)", err, out.Sensor)
 	}
 	if out.Sensor != SensorInterrupted || !hasVerifyReport(h) {
 		t.Fatalf("sensor = %q, report logged = %v; want interrupted and logged", out.Sensor, hasVerifyReport(h))
 	}
+	if cp.calls != 1 {
+		t.Fatalf("Provider.Stream called %d times, want 1", cp.calls)
+	}
+	ts, te, ss, se := boundaryCounts(h.log)
+	if ts != 1 || te != 1 || ss != 1 || se != 1 {
+		t.Fatalf("boundaries = turn %d/%d step %d/%d, want 1/1 and 1/1", ts, te, ss, se)
+	}
+	requireBalanced(t, h.log)
+	if _, err := h.loop.Run(context.Background(), userMsg("next")); err != nil {
+		t.Fatalf("follow-up turn after cancelled write failed: %v", err)
+	}
+	requireBalanced(t, h.log)
 }
 
 // With no check registered, or nothing written, a cancel owes and records nothing.
