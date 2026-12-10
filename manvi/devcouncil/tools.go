@@ -18,10 +18,12 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -577,10 +579,21 @@ func sharedTool(tl tools.Tool) tools.Tool {
 // --- helpers ---
 
 func decode(call tools.Call, into any) error {
-	if len(call.Arguments) == 0 {
+	raw := bytes.TrimSpace(call.Arguments)
+	if len(raw) == 0 {
 		return nil
 	}
-	return json.Unmarshal(call.Arguments, into)
+	if raw[0] != '{' {
+		return errors.New("arguments must be a JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(into); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data after arguments object")
+	}
+	return nil
 }
 
 func ok(payload any) tools.Result {

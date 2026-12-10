@@ -487,7 +487,7 @@ func registerCounter(t *testing.T, h *harness, name string, ran *int) {
 	if err := h.tools.Register(tools.Tool{
 		Schema: llm.ToolSchema{
 			Name: name, Description: name,
-			InputSchema: []byte(`{"type":"object","properties":{}}`),
+			InputSchema: []byte(`{"type":"object"}`),
 		},
 		Handler: func(context.Context, tools.Call) tools.Result {
 			*ran++
@@ -660,7 +660,7 @@ func registerScripted(t *testing.T, h *harness, name string, readOnly bool, outp
 	if err := h.tools.Register(tools.Tool{
 		Schema: llm.ToolSchema{
 			Name: name, Description: name,
-			InputSchema: []byte(`{"type":"object","properties":{}}`),
+			InputSchema: []byte(`{"type":"object"}`),
 		},
 		ReadOnly: readOnly,
 		Handler: func(context.Context, tools.Call) tools.Result {

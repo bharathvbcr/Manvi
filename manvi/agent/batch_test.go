@@ -21,7 +21,7 @@ func registerBatchable(t *testing.T, h *harness, name string, handler tools.Hand
 	t.Helper()
 	if err := h.tools.Register(tools.Tool{
 		Schema: llm.ToolSchema{Name: name, Description: name,
-			InputSchema: []byte(`{"type":"object","properties":{}}`)},
+			InputSchema: []byte(`{"type":"object"}`)},
 		ReadOnly: true, Batchable: true, Handler: handler,
 	}); err != nil {
 		t.Fatal(err)

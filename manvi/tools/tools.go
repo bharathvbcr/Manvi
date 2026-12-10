@@ -269,6 +269,16 @@ type Tool struct {
 	// all three are marked ReadOnly. A tool added later is therefore outside
 	// every batch until someone decides it belongs.
 	Batchable bool
+	// CustomArgValidation opts a tool out of Registry-level argument validation
+	// during dispatch and ValidateCall when its handler implements its own
+	// strict security decoder with structured refusal semantics (such as work_*
+	// forbidden_field codes or devcouncil_define_subagent write_exceptions
+	// refusals). Register still compiles Schema.InputSchema so schema defects
+	// are caught at registration time.
+	CustomArgValidation bool
+	// validator is the compiled InputSchema built once in Register. Immutable
+	// after registration so concurrent dispatch calls share it without locking.
+	validator *compiledSchema
 }
 
 // PreExecute is the waterfall event for the pre-execute stage. A listener may
@@ -396,6 +406,11 @@ func (r *Registry) Register(t Tool) error {
 	if t.Handler == nil {
 		return fmt.Errorf("tools: %q has no handler", t.Schema.Name)
 	}
+	validator, err := compileInputSchema(t.Schema.InputSchema)
+	if err != nil {
+		return fmt.Errorf("tools: %q has invalid InputSchema: %w", t.Schema.Name, err)
+	}
+	t.validator = validator
 	r.tools[t.Schema.Name] = t
 	if r.dynamicMode && (!t.Extended || t.Group == GroupCore) {
 		r.active[t.Schema.Name] = true
@@ -1000,6 +1015,28 @@ func (r *Registry) postExecute(ctx context.Context, call Call, in Result) (out R
 	return post.Result, nil, nil
 }
 
+// ValidateCall validates raw JSON call arguments against the named tool's
+// compiled InputSchema. Returns nil when valid (or when the tool opts into
+// CustomArgValidation), or an error Result with Blocked: false and Rule: ""
+// when validation fails.
+func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
+	r.mu.RLock()
+	tool, ok := r.tools[name]
+	r.mu.RUnlock()
+	if !ok {
+		res := Errorf("unknown tool %q", name)
+		return &res
+	}
+	if tool.CustomArgValidation || tool.validator == nil {
+		return nil
+	}
+	if err := tool.validator.validate(name, raw); err != nil {
+		res := Result{Text: err.Error(), IsError: true}
+		return &res
+	}
+	return nil
+}
+
 func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 	if err := ctx.Err(); err != nil {
 		return Errorf("tool cancelled before dispatch: %v", err)
@@ -1016,6 +1053,11 @@ func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 	}
 	if !isActive {
 		return Errorf("%s", inactiveMessage(tool))
+	}
+	if !tool.CustomArgValidation && tool.validator != nil {
+		if err := tool.validator.validate(call.Name, call.Arguments); err != nil {
+			return Result{Text: err.Error(), IsError: true}
+		}
 	}
 	return tool.Handler(withDispatcher(ctx, r), call)
 }

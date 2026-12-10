@@ -58,7 +58,7 @@ func TestInvokeWithAnEmptyRoleNameIsReadOnly(t *testing.T) {
 	runner := &recordingRunner{}
 	f, _ := fixtureWithRoles(t, runner)
 	payload := f.payload("devcouncil_invoke_subagent", map[string]any{
-		"subagents": []map[string]any{{"role": "reviewer", "prompt": "review it"}},
+		"subagents": []map[string]any{{"type_name": "", "role": "reviewer", "prompt": "review it"}},
 	})
 	runner.mu.Lock()
 	seen := append([]SubAgentRequest(nil), runner.seen...)

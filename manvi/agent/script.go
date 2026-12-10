@@ -134,6 +134,9 @@ func (r *scriptRun) breached() string {
 }
 
 func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+	if res := l.tools.ValidateCall(tools.ScriptToolName, call.Arguments); res != nil {
+		return *res
+	}
 	var args struct {
 		Script   string `json:"script"`
 		MaxCalls *int   `json:"max_calls"`

@@ -81,6 +81,9 @@ type batchSlot struct {
 }
 
 func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+	if res := l.tools.ValidateCall(tools.BatchToolName, call.Arguments); res != nil {
+		return *res
+	}
 	var args struct {
 		Calls []batchItem `json:"calls"`
 	}

@@ -73,7 +73,7 @@ func TestAdvB26SubjectNoRuleReasonMentioningDeleteStaysModify(t *testing.T) {
 	f := newFixture(t)
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
 	got := f.payload("devcouncil_request_override", map[string]string{
-		"path": "internal/c.go", "reason": "please delete the old one and write this",
+		"path": "internal/c.go", "rule": "", "reason": "please delete the old one and write this",
 	})
 	if got["granted"] != true {
 		t.Skipf("not granted: %v", got)

@@ -585,10 +585,10 @@ func TestAdvGrowthWaitsWhenAPriorTurnStoppedMidToolRound(t *testing.T) {
 }
 
 // Item 6. The conversation declared an old schema; the handler registered by
-// the next Loop is new. The loop does not validate arguments against either
-// schema, so a call valid for the declared one reaches the new handler as sent.
-// This pins the observed behaviour: the handler runs, with the old-shaped
-// arguments, and nothing tells the model the definition changed.
+// the next Loop is new. Registry.dispatch validates arguments against the
+// currently registered InputSchema, so a call shaped for the old schema is
+// rejected before reaching the new handler while the wire frame still sends
+// the declared (old) schema.
 func TestAdvArgumentsValidForTheDeclaredSchemaReachTheNewHandler(t *testing.T) {
 	c := newConvo(t, twoTurnScript(), nil)
 	advRegister(t, c.reg, "echo")
@@ -611,8 +611,8 @@ func TestAdvArgumentsValidForTheDeclaredSchemaReachTheNewHandler(t *testing.T) {
 	if err := c.turn("p", "second", nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0] != `{"v":2}` {
-		t.Fatalf("new handler saw %q, want exactly one call with the declared-schema arguments", got)
+	if len(got) != 0 {
+		t.Fatalf("new handler saw %q, want 0 calls because {\"v\":2} violates the new InputSchema", got)
 	}
 	if !strings.Contains(string(c.requests()[3].Tools), `"v":{"type":"integer"}`) {
 		t.Errorf("the declared (old) schema is no longer what goes out: %s", c.requests()[3].Tools)

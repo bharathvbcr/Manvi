@@ -103,7 +103,7 @@ func TestReadFileLineRange(t *testing.T) {
 		{"limit past the end", map[string]any{"path": "lines.txt", "offset": 5, "limit": 10}, "[lines 5-5 of 5]\ne\n", ""},
 		{"limit only", map[string]any{"path": "lines.txt", "limit": 1}, "[lines 1-1 of 5]\na\n", ""},
 		{"past the end", map[string]any{"path": "lines.txt", "offset": 6}, "", "past the end: the file has 5 lines"},
-		{"negative", map[string]any{"path": "lines.txt", "offset": -1}, "", "must not be negative"},
+		{"negative", map[string]any{"path": "lines.txt", "offset": -1}, "", "minimum 1"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
