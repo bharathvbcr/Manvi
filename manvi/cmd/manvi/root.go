@@ -205,7 +205,12 @@ func sharedRoots() []string {
 // If MANVI_STATE_DIR is set to an absolute path, it is used directly.
 // Otherwise, it is resolved relative to the discovered project root (defaulting to <projectRoot>/.devcouncil).
 func stateDir() string {
-	anchor, rel := stateDirParts()
+	return stateDirFor(projectRoot())
+}
+
+// stateDirFor returns the canonical state directory anchored at root.
+func stateDirFor(root string) string {
+	anchor, rel := stateDirPartsFor(root)
 	return filepath.Join(anchor, rel)
 }
 
@@ -215,11 +220,20 @@ func stateDir() string {
 // default and any relative value are anchored at the project root, where a
 // repository's committed links are exactly what must not be followed.
 func stateDirParts() (anchor, rel string) {
+	return stateDirPartsFor(projectRoot())
+}
+
+// stateDirPartsFor splits the state directory anchored at root into trusted
+// anchor and untrusted relative path components.
+func stateDirPartsFor(root string) (anchor, rel string) {
 	raw := env("MANVI_STATE_DIR", ".devcouncil")
 	if filepath.IsAbs(raw) {
 		return filepath.Clean(raw), "."
 	}
-	return projectRoot(), raw
+	if strings.TrimSpace(root) == "" {
+		root = projectRoot()
+	}
+	return root, raw
 }
 
 // errStateDirOutside is what start-up answers when the state directory leaves
@@ -273,7 +287,12 @@ func checkStateDirBelow(root, rel string) error {
 // newArtifactStore is the artifact store over the state directory, built so that
 // a link anywhere below its anchor is refused rather than written through.
 func newArtifactStore() (*artifacts.Store, error) {
-	anchor, rel := stateDirParts()
+	return newArtifactStoreFor(projectRoot())
+}
+
+// newArtifactStoreFor builds the artifact store rooted at root's state directory.
+func newArtifactStoreFor(root string) (*artifacts.Store, error) {
+	anchor, rel := stateDirPartsFor(root)
 	return artifacts.NewStoreUnder(anchor, filepath.Join(rel, "artifacts"))
 }
 
@@ -292,14 +311,26 @@ func storeDBPath() string { return overridablePath("MANVI_STORE_DB", "state.sqli
 // is preferred, falling back to the legacy location (<stateDir>/code_graph.json)
 // only when the canonical file is absent and the legacy file exists.
 func graphArtifactPath() string {
-	if os.Getenv("MANVI_GRAPH") != "" {
-		return overridablePath("MANVI_GRAPH", filepath.Join("graph", "code_graph.json"))
+	return graphArtifactPathFor(projectRoot())
+}
+
+// graphArtifactPathFor resolves the code graph artifact path for root.
+func graphArtifactPathFor(root string) string {
+	if custom := os.Getenv("MANVI_GRAPH"); custom != "" {
+		if filepath.IsAbs(custom) {
+			return filepath.Clean(custom)
+		}
+		if strings.TrimSpace(root) == "" {
+			root = projectRoot()
+		}
+		return filepath.Join(root, custom)
 	}
-	canonical := filepath.Join(stateDir(), "graph", "code_graph.json")
+	state := stateDirFor(root)
+	canonical := filepath.Join(state, "graph", "code_graph.json")
 	if _, err := os.Stat(canonical); err == nil {
 		return canonical
 	}
-	legacy := filepath.Join(stateDir(), "code_graph.json")
+	legacy := filepath.Join(state, "code_graph.json")
 	if _, err := os.Stat(legacy); err == nil {
 		return legacy
 	}

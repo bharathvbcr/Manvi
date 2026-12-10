@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
@@ -81,6 +80,10 @@ type subAgentConfig struct {
 	// reaches the faces and the NDJSON stream without touching what the parent
 	// replays to the model.
 	sink ui.Sink
+	// hostExtensions are explicitly declared non-native tools that should be
+	// registered on isolated worktree children booted through
+	// bootWorkspaceHarness, replacing implicit MergeMissingFrom copying.
+	hostExtensions []tools.Tool
 	// verdictNonce mints the per-dispatch part of a verdict marker. Nil is a
 	// fresh random value; a test sets it to a known one.
 	verdictNonce func() string
@@ -628,32 +631,25 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 				"sub-agent %q cannot run in isolated worktree %s: no native tool surface is attached to re-root",
 				req.Label, wtRoot)
 		}
-		parentGate := cfg.native.Gate()
-		wtGate := &gate.Gate{
-			Flags:                 parentGate.Flags,
-			Ledger:                parentGate.Ledger,
-			Root:                  wtRoot,
-			Subsystems:            parentGate.Subsystems,
-			GlobalAllowedCommands: append([]string(nil), parentGate.GlobalAllowedCommands...),
-			Matcher:               parentGate.Matcher,
-			OnIssue:               parentGate.OnIssue,
-			OnChange:              parentGate.OnChange,
+		shared := harnessSharedFor(cfg.registry, cfg.native)
+		if shared == nil {
+			return childTurn{}, fmt.Errorf(
+				"sub-agent %q cannot run in isolated worktree %s: parent tool surface has no harness factory context",
+				req.Label, wtRoot)
 		}
-		wtMap := warmMapClient(wtRoot)
-		wtNative, err := cfg.native.ForWorktree(wtRoot, wtGate, wtMap, grepClient(wtRoot))
+		wtGate := cfg.native.Gate().NewChild(wtRoot, req.Label)
+		wh, err := bootWorkspaceHarness(workspaceHarnessOpts{
+			root:       wtRoot,
+			gate:       wtGate,
+			shared:     shared,
+			extraTools: cfg.hostExtensions,
+		})
 		if err != nil {
-			_ = wtMap.Close()
 			return childTurn{}, fmt.Errorf("sub-agent %q could not build isolated worktree surface: %w", req.Label, err)
 		}
-		reRooted := cfg.registry.CloneEmpty()
-		if err := wtNative.Register(reRooted); err != nil {
-			_ = wtMap.Close()
-			return childTurn{}, fmt.Errorf("sub-agent %q could not register isolated worktree tools: %w", req.Label, err)
-		}
-		reRooted.MergeMissingFrom(cfg.registry)
-		reRooted.CopyModeFrom(cfg.registry)
-		baseRegistry = reRooted
-		cleanup = func() { _ = wtMap.Close() }
+		wh.pipeline.CopyModeFrom(cfg.registry)
+		baseRegistry = wh.pipeline
+		cleanup = func() { _ = wh.core.plugins.Close() }
 	}
 
 	registry := baseRegistry.Subset(floor)
