@@ -995,7 +995,7 @@ func (m *Manager) loadConfigFile(path string) (found bool, err error) {
 	data, err := m.readDeclaration(path, maxManifestBytes)
 	if err != nil {
 		switch {
-		case errors.Is(err, fs.ErrNotExist):
+		case errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused):
 			return false, nil
 		case errors.Is(err, treefile.ErrTooLarge):
 			return true, fmt.Errorf("mcp: %s is past the %d-byte cap: %w", path, maxManifestBytes, err)
@@ -1045,8 +1045,12 @@ func (m *Manager) readDeclaration(path string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = dir.Close() }()
-	return treefile.ReadFile(dir, filepath.Base(rel), treefile.ReadOptions{Limit: limit})
+	return readTree(dir, filepath.Base(rel), treefile.ReadOptions{Limit: limit})
 }
+
+// readTree is treefile.ReadFile, a variable so a test can inject refused read
+// errors without relying on platform-specific filesystem races.
+var readTree = treefile.ReadFile
 
 // resolve turns a declaration path into one this process can open.
 //
