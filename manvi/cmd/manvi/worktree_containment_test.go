@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -285,13 +284,13 @@ func TestWorktreeChildMCPRunsAtWorktreeRootAndClosesOnExit(t *testing.T) {
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); err != nil {
+		if !wtProcessAlive(pid) {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if err := syscall.Kill(pid, 0); err == nil {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+	if wtProcessAlive(pid) {
+		wtKillProcess(pid)
 		t.Fatalf("worktree MCP subprocess pid %d is still alive after child exit", pid)
 	}
 
