@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -14,25 +13,19 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-// The terminal checkpoint is the seam that decides whether a turn that *looks*
-// finished actually is. These tests fix its contract, and every one of them
-// fails against the shape it replaced — a listener returning an error, and the
-// loop responding by re-asking the model with a history it had already seen.
+// The terminal checkpoint runs once when a turn finishes so listeners can
+// verify changes and record their verdict without bouncing the turn back.
 
-// TestCheckpointInjectIsVisibleToTheModel is the whole reason the contract
-// changed. A listener that wants one more step has to give the model something
-// it did not have, and the loop is what puts it in the log: a listener holding
-// the log would be able to append something the model never saw, which is the
-// one invariant this harness will not trade.
-func TestCheckpointInjectIsVisibleToTheModel(t *testing.T) {
+// TestCheckpointRecordsVerdictAndClosesWithoutBounce verifies that a failing
+// checkpoint verdict is recorded on Outcome and closes the turn in a single
+// pass without injecting any harness RoleUser prompt.
+func TestCheckpointRecordsVerdictAndClosesWithoutBounce(t *testing.T) {
 	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, nil)
 
 	asked := 0
 	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
 		asked++
-		if asked == 1 {
-			e.Inject = "the verifier has not run"
-		}
+		e.Verdict = SensorFailed
 		return nil
 	}); err != nil {
 		t.Fatalf("listen: %v", err)
@@ -42,16 +35,19 @@ func TestCheckpointInjectIsVisibleToTheModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if asked != 2 {
-		t.Fatalf("checkpoint consulted %d times, want 2", asked)
+	if asked != 1 {
+		t.Fatalf("checkpoint consulted %d times, want 1", asked)
 	}
-	if out.Final.Text() != "second" {
-		t.Fatalf("final = %q, want the step after the inject", out.Final.Text())
+	if out.Steps != 1 {
+		t.Fatalf("steps = %d, want 1", out.Steps)
+	}
+	if out.Sensor != SensorFailed {
+		t.Fatalf("sensor = %q, want %q", out.Sensor, SensorFailed)
+	}
+	if out.Final.Text() != "first" {
+		t.Fatalf("final = %q, want %q", out.Final.Text(), "first")
 	}
 
-	// Model-visible means logged: the injected text must be in the projection
-	// the next request is built from, not held in a listener's memory.
-	var found bool
 	for _, e := range h.log.Events() {
 		if e.Type != session.UserMessage {
 			continue
@@ -60,81 +56,8 @@ func TestCheckpointInjectIsVisibleToTheModel(t *testing.T) {
 		if err := json.Unmarshal(e.Data, &data); err != nil {
 			t.Fatalf("decode: %v", err)
 		}
-		if strings.Contains(data.Message.Text(), "the verifier has not run") {
-			found = true
-			if data.Origin != session.OriginHarness {
-				t.Fatalf("inject origin = %q, want %q — an inject the faces cannot tell "+
-					"from an operator message is a lie in the transcript",
-					data.Origin, session.OriginHarness)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("the injected text never reached the log")
-	}
-}
-
-// TestCheckpointBouncesAreBounded is the replacement for riding MaxSteps. A
-// listener that keeps asking is answered twice and then the turn closes: a live
-// model that has already said it is done will keep saying so, and spending 500
-// steps discovering that helps nobody.
-func TestCheckpointBouncesAreBounded(t *testing.T) {
-	turns := make([]replay.Turn, 0, 6)
-	for range 6 {
-		turns = append(turns, textTurn("done"))
-	}
-	h := build(t, turns, nil)
-
-	asked := 0
-	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-		asked++
-		e.Inject = "still not verified"
-		return nil
-	}); err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-
-	out, err := h.loop.Run(context.Background(), userMsg("go"))
-	if err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	if out.Bounces != MaxCheckpointBounces {
-		t.Fatalf("bounces = %d, want %d", out.Bounces, MaxCheckpointBounces)
-	}
-	if out.Steps != MaxCheckpointBounces+1 {
-		t.Fatalf("steps = %d, want %d — the turn rode past the bounce cap",
-			out.Steps, MaxCheckpointBounces+1)
-	}
-	if !out.BouncesExhausted {
-		t.Fatal("a turn closed over a listener still asking for another step must say so")
-	}
-}
-
-// TestCheckpointCounterIsPerTurn guards the defect that made the bounce counter
-// worth putting on the loop rather than in a listener closure: a second turn on
-// the same loop must get its own budget.
-func TestCheckpointCounterIsPerTurn(t *testing.T) {
-	turns := make([]replay.Turn, 0, 8)
-	for range 8 {
-		turns = append(turns, textTurn("done"))
-	}
-	h := build(t, turns, nil)
-
-	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-		e.Inject = "again"
-		return nil
-	}); err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-
-	for turn := 1; turn <= 2; turn++ {
-		out, err := h.loop.Run(context.Background(), userMsg("go"))
-		if err != nil {
-			t.Fatalf("turn %d: %v", turn, err)
-		}
-		if out.Bounces != MaxCheckpointBounces {
-			t.Fatalf("turn %d bounces = %d, want %d — the budget did not reset",
-				turn, out.Bounces, MaxCheckpointBounces)
+		if data.Origin == session.OriginHarness {
+			t.Fatalf("unexpected harness RoleUser bounce prompt injected: %q", data.Message.Text())
 		}
 	}
 }
@@ -243,16 +166,14 @@ func TestCheckpointSkipsAQuestion(t *testing.T) {
 	}
 }
 
-// TestCheckpointDoesNotBounceACancelledTurn: cancellation is the operator
-// saying stop. A bounce fired on the way out would spend another model call on
-// a turn nobody is waiting for.
-func TestCheckpointDoesNotBounceACancelledTurn(t *testing.T) {
+// TestCheckpointClosesACancelledTurn: cancellation ends the turn without
+// extra steps.
+func TestCheckpointClosesACancelledTurn(t *testing.T) {
 	h := build(t, []replay.Turn{textTurn("done"), textTurn("second")}, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
+	if _, err := bus.OnSerial(h.bus, func(_ context.Context, _ *TurnStopping) error {
 		cancel()
-		e.Inject = "one more"
 		return nil
 	}); err != nil {
 		t.Fatalf("listen: %v", err)
@@ -261,9 +182,6 @@ func TestCheckpointDoesNotBounceACancelledTurn(t *testing.T) {
 	out, err := h.loop.Run(ctx, userMsg("go"))
 	if err != nil {
 		t.Fatalf("run: %v", err)
-	}
-	if out.Bounces != 0 {
-		t.Fatalf("bounces = %d on a cancelled turn, want 0", out.Bounces)
 	}
 	if out.Steps != 1 {
 		t.Fatalf("steps = %d, want 1", out.Steps)

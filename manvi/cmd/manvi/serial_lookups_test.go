@@ -6,25 +6,22 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/agent"
 )
 
-// The batching rule ships enforcing, an operator can relax it, and a spelling
-// the loop does not know is refused where it enters rather than reaching
-// agent.NewLoop as an unknown mode.
-func TestSerialLookupsFlag(t *testing.T) {
+// harness.serial_lookups is deprecated (no-op) so existing operator configs
+// carrying off/note/refuse still parse cleanly while unknown spellings fail.
+func TestSerialLookupsFlagDeprecatedCompatibility(t *testing.T) {
 	reg := flags.New()
 	if err := reg.Define(harnessFlagDefs()...); err != nil {
 		t.Fatal(err)
 	}
-	if got := serialLookupMode(reg); got != agent.SerialLookupsRefuse {
-		t.Errorf("default mode = %q, want refuse", got)
+	if got, _, err := reg.String(serialLookupsKey); err != nil || got != "off" {
+		t.Errorf("default mode = %q (err=%v), want off", got, err)
 	}
-	if err := reg.LoadConfig(map[string]string{serialLookupsKey: "note"}); err != nil {
-		t.Fatal(err)
-	}
-	if got := serialLookupMode(reg); got != agent.SerialLookupsNote {
-		t.Errorf("configured mode = %q, want note", got)
+	for _, val := range []string{"off", "note", "refuse"} {
+		if err := reg.LoadConfig(map[string]string{serialLookupsKey: val}); err != nil {
+			t.Errorf("deprecated value %q was rejected: %v", val, err)
+		}
 	}
 	bad := flags.New()
 	if err := bad.Define(harnessFlagDefs()...); err != nil {
@@ -33,23 +30,16 @@ func TestSerialLookupsFlag(t *testing.T) {
 	if err := bad.LoadConfig(map[string]string{serialLookupsKey: "always"}); err == nil {
 		t.Error("an unknown mode was accepted")
 	}
-	if got := serialLookupMode(flags.New()); got != agent.SerialLookupsRefuse {
-		t.Errorf("a registry without the key gave %q, want the strict default", got)
-	}
 }
 
-// The rule exists to bind the agent, and the repository config is a file the
-// agent can write under a relaxed posture: a clone that switched it off would
-// switch it off for every agent working in it.
+// Repository configs still cannot set operator-scope harness.serial_lookups.
 func TestSerialLookupsIsRefusedFromTheRepository(t *testing.T) {
 	isolatedUserConfig(t)
 	dir := t.TempDir()
 	writeFile(t, dir, "config.yaml", serialLookupsKey+": off\n")
-	reg, err := newRegistry(filepath.Join(dir, "config.yaml"))
-	if err == nil {
-		t.Fatalf("a repository config switched the batching rule to %q", serialLookupMode(reg))
-	}
-	if !strings.Contains(err.Error(), "operator scope") || !strings.Contains(err.Error(), serialLookupsKey) {
+	if _, err := newRegistry(filepath.Join(dir, "config.yaml")); err == nil {
+		t.Fatal("a repository config setting harness.serial_lookups was accepted")
+	} else if !strings.Contains(err.Error(), "operator scope") || !strings.Contains(err.Error(), serialLookupsKey) {
 		t.Fatalf("refused without naming the rule: %v", err)
 	}
 }

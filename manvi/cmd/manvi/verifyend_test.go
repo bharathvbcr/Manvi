@@ -29,7 +29,6 @@ func TestExitStatusReflectsTheVerification(t *testing.T) {
 		want    error
 	}{
 		{"failed", agent.Outcome{Sensor: agent.SensorFailed}, errVerifyFailed},
-		{"failed with the bounce cap spent", agent.Outcome{Sensor: agent.SensorFailed, Bounces: 2, BouncesExhausted: true}, errVerifyFailed},
 		{"degraded", agent.Outcome{Sensor: agent.SensorDegraded}, errVerifyNotRun},
 		{"a verdict this build does not know", agent.Outcome{Sensor: "approved"}, errVerifyNotRun},
 		{"the step ceiling wins, being more specific", agent.Outcome{Sensor: agent.SensorFailed, TruncatedBySteps: true}, errTruncated},
@@ -70,9 +69,6 @@ func TestSensorFinalCheckRecordsAndNeverInjects(t *testing.T) {
 	}
 	if e.Verdict != agent.SensorFailed {
 		t.Fatalf("verdict = %q, want failed", e.Verdict)
-	}
-	if e.Inject != "" {
-		t.Fatalf("a final check composed an injection nobody will read: %q", e.Inject)
 	}
 	if got := reportsIn(t, log); len(got) != 1 || got[0].Verdict != "failed" {
 		t.Fatalf("reports = %+v, want the failed verdict recorded", got)
@@ -273,9 +269,6 @@ func TestStepCeilingTurnIsVerifiedToAVerdict(t *testing.T) {
 	got := reportsIn(t, log)
 	if len(got) != 1 || got[0].Verdict != "failed" || len(got[0].Findings) == 0 {
 		t.Fatalf("reports = %+v, want the failed verdict with its findings", got)
-	}
-	if out.Bounces != 0 {
-		t.Fatal("the ceiling's check sent the turn back")
 	}
 }
 

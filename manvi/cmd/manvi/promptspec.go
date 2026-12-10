@@ -11,7 +11,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
-	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
@@ -48,12 +47,11 @@ func harnessFlagDefs() []flags.Def {
 			"the verify command, fetch hosts or MCP servers, and cannot widen a role. Operator scope: " +
 			"never read from the repository's config.yaml.",
 	}, {
-		Key: serialLookupsKey, Kind: flags.KindEnum, Default: string(agent.SerialLookupsRefuse),
-		Values:  []string{string(agent.SerialLookupsOff), string(agent.SerialLookupsNote), string(agent.SerialLookupsRefuse)},
+		Key: serialLookupsKey, Kind: flags.KindEnum, Default: "off",
+		Values:  []string{"off", "note", "refuse"},
 		Mutable: flags.HumanOnly,
-		Description: "What the agent loop does when consecutive steps each make a single read-only lookup while " +
-			"devcouncil_batch is offered: refuse notes the third and refuses the fifth once (sent again, it runs), " +
-			"note only notes every third, off does neither.",
+		Description: "Deprecated (no-op): serial read-only lookup enforcement has been removed so the agent loop " +
+			"runs sequential lookups cleanly. Accepted for backward compatibility with existing configs.",
 	}, {
 		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
 		Values: []string{execContainmentOff, execContainmentSecrets}, Mutable: flags.HumanOnly,
@@ -81,9 +79,8 @@ func harnessFlagDefs() []flags.Def {
 	}, {
 		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set, drops the " +
-			"prompt's line about it, and with it the batching rule that harness.serial_lookups enforces. " +
-			"Operator scope: never read from the repository's config.yaml.",
+		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set and drops the " +
+			"prompt's line about it. Operator scope: never read from the repository's config.yaml.",
 	}}...)
 }
 
@@ -139,17 +136,6 @@ func batchToolWithheld(reg *flags.Registry) bool {
 func harnessBool(reg *flags.Registry, key string) bool {
 	on, _, err := reg.Bool(key)
 	return err == nil && on
-}
-
-// serialLookupMode is the configured mode. A registry that cannot answer, which
-// only a registry built without harnessFlagDefs can be, gets the default and
-// strictest mode rather than none.
-func serialLookupMode(reg *flags.Registry) agent.SerialLookups {
-	mode, _, err := reg.String(serialLookupsKey)
-	if err != nil {
-		return agent.SerialLookupsRefuse
-	}
-	return agent.SerialLookups(mode)
 }
 
 // specIdentity is what the log records about the spec a prompt carried. Both

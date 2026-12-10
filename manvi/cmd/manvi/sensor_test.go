@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 
@@ -74,24 +73,10 @@ func contains(hay []string, needle string) bool {
 	return false
 }
 
-// fakeRunner is a sub-agent runner whose answer the test controls.
-type fakeRunner struct {
-	result devcouncil.SubAgentResult
-	err    error
-	calls  int
-	gotReq devcouncil.SubAgentRequest
-}
-
-func (f *fakeRunner) RunSubAgent(_ context.Context, req devcouncil.SubAgentRequest) (devcouncil.SubAgentResult, error) {
-	f.calls++
-	f.gotReq = req
-	return f.result, f.err
-}
-
 func newSensor(t *testing.T, v pathVerifier) (*sensor, *session.Log) {
 	t.Helper()
 	log := session.NewLog()
-	return &sensor{native: v, log: log, flags: nil}, log
+	return &sensor{native: v, log: log}, log
 }
 
 func reports(t *testing.T, log *session.Log) []session.VerifyReportData {
@@ -124,9 +109,6 @@ func TestSensorSkipsATurnThatChangedNothing(t *testing.T) {
 	if e.Verdict != agent.SensorSkipped {
 		t.Fatalf("verdict = %q, want skipped", e.Verdict)
 	}
-	if e.Inject != "" {
-		t.Fatalf("a read-only turn was bounced: %q", e.Inject)
-	}
 	if v.calls != 0 {
 		t.Fatalf("the verifier ran %d times on a turn that changed nothing", v.calls)
 	}
@@ -147,9 +129,6 @@ func TestSensorDegradesWhenItCannotSeeWhatChanged(t *testing.T) {
 	}
 	if e.Verdict != agent.SensorDegraded {
 		t.Fatalf("verdict = %q, want degraded: nothing named a file, so nothing was examined", e.Verdict)
-	}
-	if e.Inject != "" {
-		t.Fatal("a degraded check bounced the model, which cannot fix a missing file list")
 	}
 	got := reports(t, log)
 	if len(got) != 1 || len(got[0].Degraded) == 0 {
@@ -178,18 +157,15 @@ func TestSensorUsesTheOperatorCommandWhenNoPathsAreKnown(t *testing.T) {
 	}
 }
 
-// A failure bounces once with the findings, and does not reach for a critic on
-// the first look: telling the model what is wrong is usually enough, and a
-// second opinion nobody needed is a full child turn spent.
-func TestSensorBouncesWithFindingsBeforeEscalating(t *testing.T) {
+// A failure records the findings in session.VerifyReport and sets Verdict to
+// SensorFailed without spawning any critic subagent or bouncing.
+func TestSensorRecordsFailedFindingsWithoutAutoCritic(t *testing.T) {
 	v := &fakeVerifier{report: devcouncil.PathReport{
 		Verdict:  devcouncil.VerdictFailed,
 		Findings: []string{"a.go: the error is discarded"},
 		Examined: []string{"a.go"},
 	}}
-	runner := &fakeRunner{}
 	s, log := newSensor(t, v)
-	s.runner = runner
 
 	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}}
 	if err := s.check(context.Background(), e); err != nil {
@@ -198,151 +174,17 @@ func TestSensorBouncesWithFindingsBeforeEscalating(t *testing.T) {
 	if e.Verdict != agent.SensorFailed {
 		t.Fatalf("verdict = %q, want failed", e.Verdict)
 	}
-	if !strings.Contains(e.Inject, "the error is discarded") {
-		t.Fatalf("the inject did not carry the finding: %q", e.Inject)
-	}
-	if !strings.Contains(e.Inject, "harness") {
-		t.Fatal("the inject must say it is the harness speaking, not the operator")
-	}
-	if runner.calls != 0 {
-		t.Fatal("a critic was dispatched on the first failure; the ladder starts cheap")
-	}
-	if got := reports(t, log); len(got) != 1 || got[0].Verdict != "failed" {
+	got := reports(t, log)
+	if len(got) != 1 || got[0].Verdict != "failed" {
 		t.Fatalf("reports = %+v", got)
 	}
-}
-
-// Second failure on the same turn: now the evidence says telling it is not
-// working, and a critic earns its cost.
-func TestSensorEscalatesOnTheSecondFailure(t *testing.T) {
-	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"still broken"},
-	}}
-	runner := &fakeRunner{result: devcouncil.SubAgentResult{
-		Summary: "reviewed\n" + devcouncil.VerdictMarker + " FAIL\n- the lock is never released",
-		Verdict: devcouncil.SubAgentVerdict{
-			Judged: true, Passed: false, Findings: []string{"the lock is never released"},
-		},
-	}}
-	s, _ := newSensor(t, v)
-	s.runner = runner
-
-	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
-	if err := s.check(context.Background(), e); err != nil {
-		t.Fatal(err)
-	}
-	if runner.calls != 1 {
-		t.Fatalf("critic dispatched %d times, want 1", runner.calls)
-	}
-	if runner.gotReq.Verdict != devcouncil.VerdictMarker {
-		t.Fatalf("the critic was not asked for a structured verdict: %+v", runner.gotReq)
-	}
-	if !strings.Contains(e.Inject, "the lock is never released") {
-		t.Fatalf("the critic's finding did not reach the model: %q", e.Inject)
-	}
-}
-
-// Circling is the loop's own evidence that a turn is stuck, and it escalates on
-// the first look rather than waiting for a second.
-func TestSensorEscalatesOnCirclingWithoutWaiting(t *testing.T) {
-	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"broken"},
-	}}
-	runner := &fakeRunner{result: devcouncil.SubAgentResult{Summary: "notes"}}
-	s, _ := newSensor(t, v)
-	s.runner = runner
-
-	e := &agent.TurnStopping{
-		Turn: 1, Mutated: true, Wrote: []string{"a.go"},
-		Circling: agent.NoProgressLimit,
-	}
-	if err := s.check(context.Background(), e); err != nil {
-		t.Fatal(err)
-	}
-	if runner.calls != 1 {
-		t.Fatalf("critic dispatched %d times on a circling turn, want 1", runner.calls)
-	}
-}
-
-// One critic per turn. A second would be asked the same question about the same
-// tree and would cost another child turn to produce the answer already in hand.
-func TestSensorDispatchesOneCriticPerTurn(t *testing.T) {
-	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"broken"},
-	}}
-	runner := &fakeRunner{result: devcouncil.SubAgentResult{Summary: "notes"}}
-	s, _ := newSensor(t, v)
-	s.runner = runner
-
-	for bounce := 1; bounce <= 2; bounce++ {
-		e := &agent.TurnStopping{
-			Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: bounce,
-		}
-		if err := s.check(context.Background(), e); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if runner.calls != 1 {
-		t.Fatalf("critic dispatched %d times within one turn, want 1", runner.calls)
-	}
-
-	// A new turn gets a fresh budget: the counter belongs to the turn, not to
-	// however long whoever owns the bus decides to keep this listener.
-	e := &agent.TurnStopping{Turn: 2, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
-	if err := s.check(context.Background(), e); err != nil {
-		t.Fatal(err)
-	}
-	if runner.calls != 2 {
-		t.Fatalf("critic dispatched %d times across two turns, want 2 — the counter did not reset",
-			runner.calls)
-	}
-}
-
-// A critic that could not run is a check that did not happen. The model is told
-// so rather than left to read the silence as approval.
-func TestSensorNamesACriticThatCouldNotRun(t *testing.T) {
-	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"broken"},
-	}}
-	runner := &fakeRunner{err: errors.New("no model attached")}
-	s, _ := newSensor(t, v)
-	s.runner = runner
-
-	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
-	if err := s.check(context.Background(), e); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(e.Inject, "could not complete") {
-		t.Fatalf("a failed critic dispatch was not reported to the model: %q", e.Inject)
-	}
-}
-
-// A critic that finishes without reaching a verdict has not approved anything,
-// and the inject must not read as though it had.
-func TestSensorTreatsAnUnjudgedCriticAsNoApproval(t *testing.T) {
-	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"broken"},
-	}}
-	runner := &fakeRunner{result: devcouncil.SubAgentResult{
-		Summary: "I looked at it and it seems fine to me.",
-	}}
-	s, _ := newSensor(t, v)
-	s.runner = runner
-
-	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
-	if err := s.check(context.Background(), e); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(e.Inject, "did not reach a verdict") {
-		t.Fatalf("an unjudged critic was not reported as such: %q", e.Inject)
-	}
-	if strings.Contains(e.Inject, "found nothing blocking") {
-		t.Fatal("prose was read as approval")
+	if len(got[0].Findings) != 1 || got[0].Findings[0] != "a.go: the error is discarded" {
+		t.Fatalf("findings = %+v, want recorded finding", got[0].Findings)
 	}
 }
 
 // A truncated answer is not a finished one, whether or not anything was written.
-func TestSensorBouncesATruncatedAnswer(t *testing.T) {
+func TestSensorRecordsATruncatedAnswer(t *testing.T) {
 	v := &fakeVerifier{}
 	s, log := newSensor(t, v)
 
@@ -353,21 +195,12 @@ func TestSensorBouncesATruncatedAnswer(t *testing.T) {
 	if e.Verdict != agent.SensorFailed {
 		t.Fatalf("verdict = %q, want failed", e.Verdict)
 	}
-	if e.Inject == "" {
-		t.Fatal("a cut-off answer closed the turn without being asked to finish")
+	if !e.Unexamined {
+		t.Fatal("expected Unexamined=true for truncated answer")
 	}
-
-	// And only once. The second look does not re-bounce on the same fact — the
-	// model has already been told, and the cap is what stops a loop.
-	e2 := &agent.TurnStopping{Turn: 1, Truncated: true, Bounce: 1}
-	if err := s.check(context.Background(), e2); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(e2.Inject, "output limit") {
-		t.Fatal("the truncation bounce repeated itself")
-	}
-	if got := reports(t, log); len(got) == 0 {
-		t.Fatal("nothing was recorded")
+	got := reports(t, log)
+	if len(got) != 1 || got[0].Source != "output cap" {
+		t.Fatalf("reports = %+v, want one output cap report", got)
 	}
 }
 
@@ -444,11 +277,8 @@ func TestSensorWithNoVerifierIsDegraded(t *testing.T) {
 	}
 }
 
-// A failed check bounces and the loop re-checks inside the same turn, with no
-// new TurnStarting. The baseline belongs to the turn, not to the first read:
-// consumed on read, the re-check ran with "no pre-turn baseline was recorded"
-// and could never be anything but degraded.
-func TestBounceRecheckKeepsTheTurnsBaseline(t *testing.T) {
+// Repeated checks within the same turn keep the turn's captured baseline.
+func TestRecheckKeepsTheTurnsBaseline(t *testing.T) {
 	v := &fakeVerifier{
 		queue: []devcouncil.PathReport{
 			{Verdict: devcouncil.VerdictFailed, Findings: []string{"x"}},
@@ -460,16 +290,16 @@ func TestBounceRecheckKeepsTheTurnsBaseline(t *testing.T) {
 	if err := s.begin(context.Background(), &agent.TurnStarting{Turn: 1}); err != nil {
 		t.Fatal(err)
 	}
-	for bounce := 0; bounce < 2; bounce++ {
-		e := &agent.TurnStopping{Turn: 1, Bounce: bounce, Mutated: true, Wrote: []string{"a.go"}}
+	for check := 0; check < 2; check++ {
+		e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}}
 		if err := s.check(context.Background(), e); err != nil {
 			t.Fatal(err)
 		}
 		if v.gotBaseline.Tree != "deadbeef" {
-			t.Fatalf("check %d (bounce %d, same turn) ran against baseline %+v, want the turn's captured tree",
-				bounce+1, bounce, v.gotBaseline)
+			t.Fatalf("check %d (same turn) ran against baseline %+v, want the turn's captured tree",
+				check+1, v.gotBaseline)
 		}
-		if bounce == 1 && e.Verdict != agent.SensorPassed {
+		if check == 1 && e.Verdict != agent.SensorPassed {
 			t.Fatalf("re-check verdict = %q, want passed", e.Verdict)
 		}
 	}

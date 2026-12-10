@@ -338,9 +338,8 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		maxSteps: opts.maxSteps,
 		chatOnly: opts.chatOnly,
 		check: &sensor{
-			native: native, log: log, flags: reg,
-			runner:  subRunner,
-			roles:   native.Roles(),
+			native:  native,
+			log:     log,
 			command: operatorVerifyCommand(),
 		},
 	}, turnDeps{
@@ -349,7 +348,6 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(reg),
-		serialLookups:   serialLookupMode(reg),
 		log:             log, tools: pipeline,
 	})
 	if err != nil {

@@ -324,3 +324,11 @@ func runReflector(ctx context.Context, notes io.Writer, reg *flags.Registry,
 
 // reflectorRoleName is the shipped role `manvi reflect` runs.
 const reflectorRoleName = "reflector"
+
+func indentLines(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		lines[i] = "  " + l
+	}
+	return strings.Join(lines, "\n")
+}

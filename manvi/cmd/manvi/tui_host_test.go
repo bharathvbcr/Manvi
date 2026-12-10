@@ -134,9 +134,9 @@ func TestASlashCommandForAnUnknownSessionIsAnError(t *testing.T) {
 }
 
 // TestATurnReportsItsSpendAndOutcomeIntoTheTranscript pins what Submit puts in
-// front of the operator after a turn: one usage line summing every step, then
-// one line per outcome notice — here, the bounce the end-of-turn check made
-// and the output cap the first answer hit.
+// front of the operator after a turn: one usage line, then one line per
+// outcome notice — here, the failed end-of-turn check and the output cap the
+// answer hit.
 func TestATurnReportsItsSpendAndOutcomeIntoTheTranscript(t *testing.T) {
 	h := tuiTurnHost(t, truncatedThenDone(), nil)
 	sink := &capturingSink{}
@@ -145,15 +145,15 @@ func TestATurnReportsItsSpendAndOutcomeIntoTheTranscript(t *testing.T) {
 		t.Fatalf("Submit: %v", err)
 	}
 
-	if got, want := kinds(sink.events), []ui.Kind{ui.KindUsage, ui.KindReport, ui.KindReport}; !sameKinds(got, want) {
+	if got, want := kinds(sink.events), []ui.Kind{ui.KindUsage, ui.KindNotice, ui.KindNotice}; !sameKinds(got, want) {
 		t.Fatalf("transcript kinds = %v, want %v (%+v)", got, want, sink.events)
 	}
-	if usage := sink.events[0]; usage.InputTokens != 300 || usage.OutputTokens != 30 {
-		t.Errorf("usage = %d in / %d out, want both steps summed: 300 / 30", usage.InputTokens, usage.OutputTokens)
+	if usage := sink.events[0]; usage.InputTokens != 100 || usage.OutputTokens != 10 {
+		t.Errorf("usage = %d in / %d out, want 100 / 10", usage.InputTokens, usage.OutputTokens)
 	}
-	for i, fragment := range []string{"sent this turn back 1 time", "output cap"} {
+	for i, fragment := range []string{"end-of-turn check failed", "output cap"} {
 		if text := sink.events[i+1].Text; !strings.Contains(text, fragment) {
-			t.Errorf("report %d = %q, want it to mention %q", i, text, fragment)
+			t.Errorf("notice %d = %q, want it to mention %q", i, text, fragment)
 		}
 	}
 }

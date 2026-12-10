@@ -21,6 +21,18 @@ func (r *teamRunner) TierModel(t agents.Tier) (string, string) {
 	return placementModel(r.tiers[t], "anthropic/parent-model")
 }
 
+func placementModel(placement, parent string) (string, string) {
+	pp, pm, _ := strings.Cut(parent, "/")
+	switch p, m, ok := strings.Cut(placement, "/"); {
+	case placement == "":
+		return pp, pm
+	case ok:
+		return p, m
+	default:
+		return pp, placement
+	}
+}
+
 func newTeamRunner(t *testing.T, roster string) *teamRunner {
 	t.Helper()
 	team, err := agents.ParseRoster(roster)

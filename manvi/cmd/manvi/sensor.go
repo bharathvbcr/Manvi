@@ -8,9 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
-	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -63,35 +61,16 @@ type pathVerifier interface {
 type sensor struct {
 	native pathVerifier
 	log    *session.Log
-	flags  *flags.Registry
-	// runner dispatches the critic. Nil when this harness has no sub-agent
-	// runner attached, which is a reason to skip the escalation and say so —
-	// never a reason to report a turn as checked.
-	runner devcouncil.SubAgentRunner
-	// roles is the catalogue the critic's role is read from, so the critic is
-	// the shipped read-only reviewer rather than a child described here. Nil
-	// reads the shipped catalogue.
-	roles *agents.Registry
 	// command is the operator's own verification command. See
 	// operatorVerifyCommand for why it may only come from operator scope.
 	command string
 	// capture is the baseline of the turn captureTurn, recorded in the
-	// background from the turn's start event: it is read by every end-of-turn
-	// check of that turn (a bounce re-checks inside the same turn with no new
-	// start event) and replaced by the next turn's start. Guarded because the
-	// events reach this listener on the bus and nothing promises they arrive on
-	// one goroutine.
+	// background from the turn's start event and replaced by the next turn's
+	// start. Guarded because the events reach this listener on the bus and
+	// nothing promises they arrive on one goroutine.
 	baselineMu  sync.Mutex
 	capture     *baselineCapture
 	captureTurn int
-	// criticDispatched bounds the escalation to one critic per turn. A second
-	// critic on the same turn would be asked the same question about the same
-	// tree, and would cost a full child turn to produce the answer already in
-	// hand.
-	criticDispatched bool
-	// turn is the turn the counters above belong to, so they reset when the
-	// turn does rather than when whoever owns the bus decides to make a new one.
-	turn int
 }
 
 // verifyCommandEnv is the only place an operator verification command is read
@@ -171,24 +150,17 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 	// is not a failure of the check: a cancelled turn does not reach it.
 	_, _ = s.await(ctx, e.Turn)
 
-	if e.Turn != s.turn {
-		s.turn = e.Turn
-		s.criticDispatched = false
-	}
-
 	// A cut-off answer is not a finished one. Handled before the mutation test
 	// because it applies to a question as much as to an edit: a turn that ran
 	// out of room mid-sentence has not answered, whatever else it did.
-	if e.Truncated && e.Bounce == 0 {
+	if e.Truncated {
 		e.Verdict = agent.SensorFailed
-		// Nothing was read: the answer is sent back before the files are.
+		// Nothing was read: the answer stopped before the files were verified.
 		e.Unexamined = true
-		e.Inject = "Your previous answer stopped at the output limit, so it is cut off rather " +
-			"than complete. Finish it — briefly. Do not restate what you already said."
 		return s.record(e, session.VerifyReportData{
-			Verdict: string(agent.SensorFailed), Source: "output cap",
+			Verdict:  string(agent.SensorFailed),
+			Source:   "output cap",
 			Findings: []string{"the answer was truncated by the output cap"},
-			Bounce:   e.Bounce,
 		})
 	}
 
@@ -200,7 +172,6 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 		e.Verdict = agent.SensorSkipped
 		return s.record(e, session.VerifyReportData{
 			Verdict: string(agent.SensorSkipped), Source: "no change",
-			Bounce: e.Bounce,
 		})
 	}
 
@@ -211,7 +182,7 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 	data := session.VerifyReportData{
 		Verdict: string(verdict), Source: report.Source,
 		Paths: report.Examined, Findings: report.Findings,
-		Degraded: report.Degraded, Bounce: e.Bounce,
+		Degraded: report.Degraded,
 	}
 	if sel := report.Selection; sel != nil {
 		data.TestSelection = sel.Summary()
@@ -222,29 +193,7 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 		data.Degraded = append(data.Degraded,
 			"this turn changed more paths than it tracked, so the examined set is incomplete")
 	}
-	if err := s.record(e, data); err != nil {
-		return err
-	}
-
-	if verdict == agent.SensorPassed {
-		return nil
-	}
-	// A degraded check does not bounce. The model cannot fix a missing verifier
-	// binary, and sending it back to try would spend a model call teaching it
-	// that. The degradation is on the outcome and in the log, where the person
-	// who can fix it will see it.
-	if verdict == agent.SensorDegraded {
-		return nil
-	}
-
-	// The ceiling's last look has nowhere to send the model, so nothing is
-	// composed and no critic is paid for.
-	if e.Final {
-		return nil
-	}
-
-	e.Inject = s.injection(ctx, e, report)
-	return nil
+	return s.record(e, data)
 }
 
 // baselineCapture is one turn's baseline while it is being recorded and after.
@@ -440,150 +389,6 @@ func (s *sensor) run(ctx context.Context, e *agent.TurnStopping) devcouncil.Path
 	return report
 }
 
-// injection composes what the model is told, and decides whether a critic is
-// worth dispatching for it.
-func (s *sensor) injection(ctx context.Context, e *agent.TurnStopping, report devcouncil.PathReport) string {
-	var b strings.Builder
-	b.WriteString("The end-of-turn check ran against the files this turn changed and did not pass. " +
-		"This is the harness reporting, not the operator.\n\n")
-	for _, f := range report.Findings {
-		b.WriteString("  - ")
-		b.WriteString(f)
-		b.WriteString("\n")
-	}
-
-	// The escalation, on evidence. A first failure is answered with the
-	// findings alone, because a model that has just been told what is wrong
-	// usually fixes it and a critic would be paying for a second opinion nobody
-	// needed. A second failure — or a turn the loop already judges to be going
-	// in circles — has demonstrated that telling it is not working.
-	if e.Bounce >= 1 || e.Circling >= agent.NoProgressLimit {
-		if verdict, note := s.dispatchCritic(ctx, e, report); note != "" {
-			b.WriteString("\n")
-			b.WriteString(note)
-			b.WriteString("\n")
-			if verdict.Judged && len(verdict.Findings) > 0 {
-				for _, f := range verdict.Findings {
-					b.WriteString("  - ")
-					b.WriteString(f)
-					b.WriteString("\n")
-				}
-			}
-		}
-	}
-
-	if report.Selection != nil {
-		b.WriteString("\n")
-		b.WriteString(report.Selection.Summary())
-		b.WriteString("\n")
-	}
-
-	b.WriteString("\nFix what is listed above, or say plainly that you cannot and why. " +
-		"Do not repeat the previous answer.")
-	return b.String()
-}
-
-// dispatchCritic runs one adversarial reviewer over the turn's changes.
-//
-// The child runs on its own bus and its own log, so nothing it does re-enters
-// this checkpoint: there is no recursion to bound here beyond the one-per-turn
-// rule above. It is bounded anyway by the sub-agent step ceiling, which is far
-// below the parent's.
-func (s *sensor) dispatchCritic(ctx context.Context, e *agent.TurnStopping, report devcouncil.PathReport) (devcouncil.SubAgentVerdict, string) {
-	if s.criticDispatched {
-		return devcouncil.SubAgentVerdict{}, ""
-	}
-	if s.runner == nil {
-		return devcouncil.SubAgentVerdict{}, ""
-	}
-	// The delegation bound applies to the harness's own child as much as to the
-	// model's. An operator who set the depth to zero asked for a harness that
-	// delegates nothing, and a critic dispatched anyway would be this code
-	// deciding its own errand is exempt.
-	if bounds := agents.ResolveBounds(s.flags); bounds.MaxDepth < 1 {
-		return devcouncil.SubAgentVerdict{}, ""
-	}
-	s.criticDispatched = true
-
-	var b strings.Builder
-	b.WriteString("An automated check has failed twice on the same change and the producing agent " +
-		"has not resolved it. Review these files and say what is actually wrong.\n\n")
-	// The claim, not only the files. A reviewer handed a diff can say whether
-	// the code is sound; a reviewer handed the diff *and* what the producer
-	// asserted about it can say whether the assertion is true, which is the
-	// question that was actually failed. Falsifying a stated claim is a
-	// sharper task than open-ended review, and it is the one that catches a
-	// change that is locally correct and does not do what it says.
-	if claim := strings.TrimSpace(e.Response.Message.Text()); claim != "" {
-		b.WriteString("What the producing agent says it did:\n")
-		b.WriteString(indentLines(claim))
-		b.WriteString("\n\nTreat that as a claim to falsify, not as background.\n\n")
-	}
-	for _, p := range report.Examined {
-		b.WriteString("  ")
-		b.WriteString(p)
-		b.WriteString("\n")
-	}
-	if len(report.Findings) > 0 {
-		b.WriteString("\nWhat the check reported:\n")
-		for _, f := range report.Findings {
-			b.WriteString("  - ")
-			b.WriteString(f)
-			b.WriteString("\n")
-		}
-	}
-
-	// The critic runs as the critic role, read-only whatever that role says,
-	// on the tier a verdict routes to. It was dispatched with a label, a
-	// prompt and a verdict marker and nothing else, which left it the parent's
-	// whole write surface and the parent's model: a reviewer that could edit
-	// the change it was asked to judge.
-	critic := s.criticRole()
-	req := devcouncil.SubAgentRequest{
-		Label:   "checkpoint-critic",
-		Prompt:  b.String(),
-		Verdict: devcouncil.VerdictMarker,
-	}
-	devcouncil.ApplyRole(&req, critic, true)
-	req.Tier = agents.Route(critic, true, true, 1)
-	result, err := s.runner.RunSubAgent(ctx, req)
-	if err != nil {
-		// Named, not swallowed. A critic that could not run is a check that did
-		// not happen, and the model is told that rather than being left to read
-		// the silence as approval.
-		return devcouncil.SubAgentVerdict{}, fmt.Sprintf(
-			"A reviewer was dispatched and could not complete (%v), so no second opinion is "+
-				"available here.", err)
-	}
-	verdict := result.Verdict.Reconcile()
-	switch {
-	case !verdict.Judged:
-		return verdict, "A reviewer was dispatched and did not reach a verdict, which is not " +
-			"approval. Its notes:\n" + indentLines(result.Summary)
-	case verdict.Passed:
-		return verdict, "A reviewer looked at the same change and found nothing blocking. The " +
-			"check above still failed, so reconcile the two before finishing."
-	default:
-		return verdict, "A reviewer looked at the same change and agrees it is not ready:"
-	}
-}
-
-// criticRole is the role the checkpoint critic runs under: the catalogue's
-// critic, or the shipped one when this sensor holds no catalogue or the
-// catalogue has none.
-func (s *sensor) criticRole() agents.Definition {
-	if s.roles != nil {
-		if def, ok := s.roles.Get(criticRoleName); ok {
-			return def
-		}
-	}
-	def, _ := agents.NewRegistry().Get(criticRoleName)
-	return def
-}
-
-// criticRoleName is the shipped role the checkpoint critic runs as.
-const criticRoleName = "critic"
-
 // record writes the check's own account into the session log.
 func (s *sensor) record(e *agent.TurnStopping, data session.VerifyReportData) error {
 	if s.log == nil {
@@ -611,19 +416,5 @@ func verdictOf(report devcouncil.PathReport) agent.SensorVerdict {
 	}
 }
 
-// indentLines indents a block for inclusion in an injected message, and bounds
-// it: a child's whole answer pasted into the parent's context is a child
-// deciding how much of the parent's window to spend.
-func indentLines(s string) string {
-	s = devcouncil.TruncateRunes(strings.TrimSpace(s), maxCriticSummaryRunes)
-	var b strings.Builder
-	for line := range strings.Lines(s) {
-		b.WriteString("  ")
-		b.WriteString(line)
-	}
-	return b.String()
-}
-
-// maxCriticSummaryRunes bounds a critic's prose where it enters the parent's
-// history.
-const maxCriticSummaryRunes = 2000
+// criticRoleName is the built-in critic role name in agents.Registry.
+const criticRoleName = "critic"

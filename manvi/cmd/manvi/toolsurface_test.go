@@ -201,6 +201,14 @@ func TestAChildCannotReachAnySubAgentDispatchTool(t *testing.T) {
 	if !pipeline.Has(invokeTool) || !pipeline.Has(spawnSubagentsTool) {
 		t.Fatalf("the dispatch tools are not registered; this test no longer proves anything")
 	}
+	if pipeline.Has("devcouncil_debate") {
+		t.Fatalf("devcouncil_debate must not be registered in the native tool surface")
+	}
+	for _, schema := range pipeline.Schemas() {
+		if schema.Name == "devcouncil_debate" {
+			t.Fatalf("devcouncil_debate must not appear in frontier tool schemas")
+		}
+	}
 
 	p := &scriptedProvider{
 		name: "p", serves: []string{"m"},

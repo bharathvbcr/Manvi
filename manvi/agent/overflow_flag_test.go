@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // overflowMessages is a history with one tool result whose body is resultChars
@@ -208,18 +208,18 @@ func TestFlagSurvivesALaterStepThatFitsButNotALaterTurn(t *testing.T) {
 	}
 }
 
-// Every step of a bounced turn re-runs compaction; each overflowing step
-// appends an event and the outcome stays flagged, so the outcome and the log
-// cannot disagree about whether this turn overflowed.
-func TestBouncedTurnReportsOverflowOnOutcomeAndLog(t *testing.T) {
-	h := overflowLoop(t, hugeSystem, []replay.Turn{textTurn("first"), textTurn("second")})
-	asked := 0
-	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-		asked++
-		if asked == 1 {
-			e.Inject = "keep going"
-		}
-		return nil
+// Every overflowing step in a multi-step turn appends an event and the outcome
+// stays flagged, so the outcome and the log cannot disagree about whether this
+// turn overflowed.
+func TestMultiStepTurnReportsOverflowOnOutcomeAndLog(t *testing.T) {
+	h := overflowLoop(t, hugeSystem, []replay.Turn{
+		toolTurn("c1", "noop", `{}`),
+		textTurn("done"),
+	})
+	if err := h.tools.Register(tools.Tool{
+		Schema:   llm.ToolSchema{Name: "noop"},
+		ReadOnly: true,
+		Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestBouncedTurnReportsOverflowOnOutcomeAndLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	if out.Steps != 2 {
-		t.Fatalf("steps = %d, want 2 (one bounce)", out.Steps)
+		t.Fatalf("steps = %d, want 2", out.Steps)
 	}
 	if !out.ContextOverflowed || countEvents(h, session.ContextOverflow) != 2 {
 		t.Fatalf("flag=%v events=%d, want flag set and one event per overflowing step",

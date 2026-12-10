@@ -77,7 +77,6 @@ func TestZadv_w24va_EverySensorValueLeavesTheExitStatusAndEscalationUnchanged(t 
 		"output cap":   {Steps: 3, Mutated: true, FinalTruncated: true},
 		"no answer":    {Steps: 3, Mutated: true, FinalEmpty: true},
 		"refusal":      {Steps: 3, Mutated: true, StopReason: llm.StopRefusal},
-		"bounced out":  {Steps: 3, Mutated: true, BouncesExhausted: true, Bounces: 2, StopReason: llm.StopEndTurn},
 	}
 	for shape, base := range shapes {
 		wantStatus := outcomeStatus(base)
@@ -98,8 +97,7 @@ func TestZadv_w24va_EverySensorValueLeavesTheExitStatusAndEscalationUnchanged(t 
 			if (got == nil) != (wantStatus == nil) || (got != nil && !errors.Is(got, wantStatus)) {
 				t.Errorf("%s/%s: exit status %v, was %v without a verdict", shape, name, got, wantStatus)
 			}
-			if got := escalationEvidence(o, "an answer", 500); got != wantEvidence &&
-				(v != agent.SensorFailed || shape != "bounced out") {
+			if got := escalationEvidence(o, "an answer", 500); got != wantEvidence {
 				t.Errorf("%s/%s: escalation evidence %q, was %q without a verdict", shape, name, got, wantEvidence)
 			}
 		}

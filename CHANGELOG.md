@@ -27,6 +27,22 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- Removed hardcoded multi-step workflow choreography in favour of composable
+  primitives:
+  - Removed serial-lookup scolding and refusal enforcement from the agent loop
+    (`manvi/agent/batch.go`, `manvi/agent/loop.go`); `devcouncil_batch` remains
+    available as an optional composable tool, and `harness.serial_lookups` is
+    kept as a deprecated no-op setting for backward compatibility.
+  - Removed the `devcouncil_debate` tool (`manvi/devcouncil/debate.go`) and its
+    registration from `GroupSubagent` (native tool count: 54 total, 53 without
+    skills); models can compose multi-role reviews directly with
+    `devcouncil_invoke_subagent` and `devcouncil_send_message`.
+  - Removed automatic checkpoint critic dispatch (`dispatchCritic`) and forced
+    multi-bounce repair loops (`MaxCheckpointBounces`) from end-of-turn
+    verification (`manvi/cmd/manvi/sensor.go`, `manvi/agent/loop.go`). Pre-turn
+    baseline capture and end-of-turn `VerifyPaths` reporting (`session.VerifyReport`
+    and `Outcome` verdict fields) remain intact, and the built-in `critic` role
+    and `manvi serve` verification critic (`verifycritic.go`) are preserved.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

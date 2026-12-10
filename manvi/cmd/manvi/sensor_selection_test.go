@@ -58,7 +58,7 @@ func TestSensorSaysWhenTheSelectionDidNotRun(t *testing.T) {
 	}
 }
 
-func TestSensorBounceTextCarriesTheSelectionAndCaveatsForUnlistedChanges(t *testing.T) {
+func TestSensorRecordsSelectionAndCaveatsForUnlistedChanges(t *testing.T) {
 	v := &fakeVerifier{report: devcouncil.PathReport{
 		Verdict: devcouncil.VerdictFailed, Source: "operator verification command",
 		Findings:  []string{"the verification command exited 1"},
@@ -72,15 +72,13 @@ func TestSensorBounceTextCarriesTheSelectionAndCaveatsForUnlistedChanges(t *test
 		t.Fatal(err)
 	}
 
-	for _, want := range []string{"Selected, not run", "pkg/a_test.go", "could not be listed"} {
-		if !strings.Contains(e.Inject, want) {
-			t.Errorf("bounce text lacks %q:\n%s", want, e.Inject)
-		}
-	}
 	if v.gotCmd != "make check" {
 		t.Fatalf("the operator command was not handed through: %q", v.gotCmd)
 	}
-	if !strings.Contains(reports(t, log)[0].TestSelection, "could not be listed") {
-		t.Fatal("the recorded selection omits the unlisted-changes caveat")
+	got := reports(t, log)[0].TestSelection
+	for _, want := range []string{"Selected, not run", "pkg/a_test.go", "could not be listed"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("recorded selection lacks %q:\n%s", want, got)
+		}
 	}
 }

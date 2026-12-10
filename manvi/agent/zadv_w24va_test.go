@@ -47,19 +47,19 @@ func TestZadv_w24va_ACeilingExactlyAtTheCheckpointStepStillRunsTheCheck(t *testi
 	}
 }
 
-// A bounce that spends the last step leaves the check's own verdict standing.
-func TestZadv_w24va_ACeilingAfterABounceKeepsTheFailedVerdict(t *testing.T) {
+// A failed verdict at the checkpoint stands and closes the turn.
+func TestZadv_w24va_AFailedCheckpointVerdictStands(t *testing.T) {
 	h := zadvWriteThenText(t, 2)
 	zadvListen(t, h, func(_ context.Context, e *TurnStopping) error {
-		e.Verdict, e.Inject = SensorFailed, "fix it"
+		e.Verdict = SensorFailed
 		return nil
 	})
 	out, err := h.loop.Run(context.Background(), userMsg("go"))
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if !out.TruncatedBySteps || out.Sensor != SensorFailed {
-		t.Fatalf("truncated=%v sensor=%q, want the failed verdict to stand", out.TruncatedBySteps, out.Sensor)
+	if out.Sensor != SensorFailed {
+		t.Fatalf("sensor=%q, want the failed verdict to stand", out.Sensor)
 	}
 }
 
@@ -73,11 +73,6 @@ func TestZadv_w24va_CancelDuringTheCheckKeepsWhatTheCheckConcluded(t *testing.T)
 	}{
 		{"concluded passed then cancelled", func(cancel context.CancelFunc, e *TurnStopping) error {
 			e.Verdict = SensorPassed
-			cancel()
-			return nil
-		}, SensorPassed},
-		{"passed with an inject, then cancelled", func(cancel context.CancelFunc, e *TurnStopping) error {
-			e.Verdict, e.Inject = SensorPassed, "one more"
 			cancel()
 			return nil
 		}, SensorPassed},

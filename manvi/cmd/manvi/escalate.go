@@ -42,8 +42,6 @@ func escalationEvidence(o agent.Outcome, summary string, maxSteps int) string {
 		return fmt.Sprintf("the step ceiling (%d) was reached before the turn finished", maxSteps)
 	case summary == "":
 		return fmt.Sprintf("an empty summary after %d step(s)", o.Steps)
-	case o.Sensor == agent.SensorFailed && o.BouncesExhausted:
-		return fmt.Sprintf("the end-of-turn check was still failing after %d attempt(s) to put it right", o.Bounces)
 	}
 	return ""
 }

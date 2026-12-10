@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 
@@ -94,19 +93,14 @@ func TestAPanickingCheckpointListenerDoesNotCertifyTheTurn(t *testing.T) {
 	_, _ = h.loop.Run(context.Background(), userMsg("go"))
 }
 
-// Two listeners, and the second still runs when the first sets an inject. A
-// checkpoint that stopped at the first opinion would silently drop a sensor
-// registered after a pattern listener.
+// Two listeners both run on the terminal checkpoint.
 func TestEveryCheckpointListenerIsConsulted(t *testing.T) {
-	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, nil)
+	h := build(t, []replay.Turn{textTurn("done")}, nil)
 
 	var order []string
 	for _, name := range []string{"a", "b"} {
-		if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
+		if _, err := bus.OnSerial(h.bus, func(_ context.Context, _ *TurnStopping) error {
 			order = append(order, name)
-			if name == "a" && e.Bounce == 0 {
-				e.Inject = "from a"
-			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -116,89 +110,25 @@ func TestEveryCheckpointListenerIsConsulted(t *testing.T) {
 	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
 		t.Fatal(err)
 	}
-	if len(order) != 4 {
-		t.Fatalf("listeners ran %v, want both on each of the two checkpoints", order)
+	if len(order) != 2 || order[0] != "a" || order[1] != "b" {
+		t.Fatalf("listeners ran %v, want [a b]", order)
 	}
 }
 
-// A later listener overriding an earlier one's inject is ordinary composition,
-// and the loop must inject exactly one message per bounce rather than
-// concatenating whatever each listener said.
-func TestOneInjectPerBounce(t *testing.T) {
-	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, nil)
-
-	for _, text := range []string{"first opinion", "second opinion"} {
-		if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-			if e.Bounce == 0 {
-				e.Inject = text
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
-		t.Fatal(err)
-	}
-
-	var harnessMessages int
-	for _, e := range h.log.Events() {
-		if e.Type != session.UserMessage {
-			continue
-		}
-		var d session.MessageData
-		if err := json.Unmarshal(e.Data, &d); err != nil {
-			t.Fatal(err)
-		}
-		if d.Origin == session.OriginHarness {
-			harnessMessages++
-			if !strings.Contains(d.Message.Text(), "second opinion") {
-				t.Fatalf("injected %q, want the last listener's text", d.Message.Text())
-			}
-		}
-	}
-	if harnessMessages != 1 {
-		t.Fatalf("%d harness messages for one bounce, want 1", harnessMessages)
-	}
-}
-
-// An inject that is nothing but whitespace is not a reason to keep the turn
-// open. Treating it as one would spend a model call on an empty message.
-func TestBlankInjectDoesNotBounce(t *testing.T) {
-	h := build(t, []replay.Turn{textTurn("done")}, nil)
-
-	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-		e.Inject = "   \n\t "
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	out, err := h.loop.Run(context.Background(), userMsg("go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out.Bounces != 0 {
-		t.Fatalf("bounces = %d on a blank inject, want 0", out.Bounces)
-	}
-}
-
-// Loops are independent. Two running at once must not share checkpoint state,
-// which is the property that makes the per-turn bounce counter safe.
+// Loops are independent. Two running at once must not share checkpoint state.
 func TestConcurrentLoopsDoNotShareCheckpointState(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			turns := make([]replay.Turn, 0, 4)
-			for range 4 {
-				turns = append(turns, textTurn("done"))
-			}
-			h := buildConcurrent(t, turns)
+			h := buildConcurrent(t, []replay.Turn{textTurn("done")})
 			if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-				e.Inject = fmt.Sprintf("loop %d wants more", i)
+				if i%2 == 0 {
+					e.Verdict = SensorPassed
+				} else {
+					e.Verdict = SensorFailed
+				}
 				return nil
 			}); err != nil {
 				t.Error(err)
@@ -209,8 +139,12 @@ func TestConcurrentLoopsDoNotShareCheckpointState(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if out.Bounces != MaxCheckpointBounces {
-				t.Errorf("loop %d bounced %d times, want %d", i, out.Bounces, MaxCheckpointBounces)
+			want := SensorPassed
+			if i%2 != 0 {
+				want = SensorFailed
+			}
+			if out.Sensor != want {
+				t.Errorf("loop %d sensor = %q, want %q", i, out.Sensor, want)
 			}
 		}()
 	}

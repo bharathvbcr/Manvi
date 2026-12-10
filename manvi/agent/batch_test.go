@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -215,36 +214,41 @@ func TestBatchArgumentsAreBounded(t *testing.T) {
 	}
 }
 
-// Three steps of one lookup each earn one note pointing at the batch — but
-// only when there is a batch tool to point at.
-func TestSerialLookupsEarnANoteOnlyWhenABatchIsOffered(t *testing.T) {
+// Consecutive single read-only lookups run cleanly without harness scolding
+// notices or refusals, even when devcouncil_batch is offered.
+func TestSerialLookupsRunCleanlyWithoutScoldingOrRefusal(t *testing.T) {
 	for _, offered := range []bool{true, false} {
 		t.Run(fmt.Sprint("batch offered=", offered), func(t *testing.T) {
-			h := build(t, []replay.Turn{
-				toolTurn("s1", "probe", `{"n":1}`),
-				toolTurn("s2", "probe", `{"n":2}`),
-				toolTurn("s3", "probe", `{"n":3}`),
-				textTurn("done"),
-			}, nil)
+			ids := []string{"s1", "s2", "s3", "s4", "s5", "s6"}
+			h := build(t, append(probeTurns(ids...), textTurn("done")), longTurn)
 			if offered {
 				withBatch(t, h)
 			}
-			n := 0
-			registerBatchable(t, h, "probe", func(context.Context, tools.Call) tools.Result {
-				n++
-				return tools.Result{Text: fmt.Sprintf("answer %d", n)}
-			})
-			if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			ran := serialProbe(t, h)
+			out, err := h.loop.Run(context.Background(), userMsg("go"))
+			if err != nil {
 				t.Fatal(err)
 			}
-			results := toolResults(t, h)
-			for _, early := range []llm.CallID{"s1", "s2"} {
-				if strings.Contains(results[early], "[harness:") {
-					t.Errorf("%s carries the note before the third serial lookup", early)
-				}
+			if ran.Load() != int64(len(ids)) {
+				t.Fatalf("probe ran %d times, want %d", ran.Load(), len(ids))
 			}
-			if got := strings.Contains(results["s3"], "[harness:"); got != offered {
-				t.Errorf("note on the third lookup = %v, want %v: %q", got, offered, results["s3"])
+			if out.ToolCalls != len(ids) {
+				t.Fatalf("ToolCalls = %d, want %d", out.ToolCalls, len(ids))
+			}
+			for _, e := range h.log.Events() {
+				if e.Type != session.ToolResult {
+					continue
+				}
+				var d session.ToolResultData
+				if err := json.Unmarshal(e.Data, &d); err != nil {
+					t.Fatal(err)
+				}
+				if d.IsError {
+					t.Errorf("%s failed with IsError=true: %q", d.ToolCallID, d.Text)
+				}
+				if strings.Contains(d.Text, "[harness:") {
+					t.Errorf("%s carried harness scolding notice: %q", d.ToolCallID, d.Text)
+				}
 			}
 		})
 	}
@@ -377,133 +381,3 @@ func probeTurns(ids ...string) []replay.Turn {
 }
 
 func longTurn(c *Config) { c.MaxSteps = 40 }
-
-// The fifth lone lookup in a row is refused once, without running, and the
-// same call sent again runs. The refusal is the harness's decision, so it must
-// not enter the repeat ledger (three more identical calls still run) and must
-// be charged as one step, not as a stall.
-func TestSerialLookupsRefuseTheFifthOnceThenRun(t *testing.T) {
-	turns := probeTurns("s1", "s2", "s3", "s4")
-	for _, id := range []string{"s5", "s6", "s7", "s8"} {
-		turns = append(turns, toolTurn(id, "probe", `{"n":"again"}`))
-	}
-	h := build(t, append(turns, textTurn("done")), longTurn)
-	withBatch(t, h)
-	ran := serialProbe(t, h)
-
-	out, err := h.loop.Run(context.Background(), userMsg("go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	results := toolResults(t, h)
-	if !strings.Contains(results["s3"], "refused once") {
-		t.Errorf("the note at three does not warn of the refusal: %q", results["s3"])
-	}
-	if !strings.Contains(results["s5"], "refused, not run") {
-		t.Fatalf("the fifth lone lookup ran: %q", results["s5"])
-	}
-	for _, id := range []llm.CallID{"s6", "s7", "s8"} {
-		if !strings.HasPrefix(results[id], "answer ") {
-			t.Errorf("%s did not run after the refusal: %q", id, results[id])
-		}
-	}
-	if ran.Load() != 7 {
-		t.Errorf("probe ran %d times, want 7 (s5 refused, s6-s8 not stopped by the repeat ledger)", ran.Load())
-	}
-	if out.BudgetSpent != 9 || out.NoProgressSteps != 0 {
-		t.Errorf("BudgetSpent=%d NoProgressSteps=%d, want 9 and 0: the refused step is one step, not a stall",
-			out.BudgetSpent, out.NoProgressSteps)
-	}
-}
-
-// Wrapping a lone lookup in a one-call batch is still a lone lookup.
-func TestSerialLookupsCountAOneCallBatch(t *testing.T) {
-	turns := append(probeTurns("s1", "s2", "s3", "s4"),
-		toolTurn("b5", tools.BatchToolName, `{"calls":[{"tool":"probe","args":{"n":"wrapped"}}]}`),
-		textTurn("done"))
-	h := build(t, turns, longTurn)
-	withBatch(t, h)
-	ran := serialProbe(t, h)
-	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
-		t.Fatal(err)
-	}
-	if got := toolResults(t, h)["b5"]; !strings.Contains(got, "refused, not run") || ran.Load() != 4 {
-		t.Errorf("a one-call batch escaped the rule (ran %d): %q", ran.Load(), got)
-	}
-}
-
-// A step that batches two lookups, or makes a call that is not a lookup, ends
-// the run: the count starts again and nothing is refused.
-func TestSerialLookupsResetOnABatchOrANonLookup(t *testing.T) {
-	for name, breaker := range map[string]replay.Turn{
-		"two-call batch": toolTurn("x", tools.BatchToolName, `{"calls":[{"tool":"probe","args":{"n":"a"}},{"tool":"probe","args":{"n":"b"}}]}`),
-		"non-lookup":     toolTurn("x", "edit", `{}`),
-	} {
-		t.Run(name, func(t *testing.T) {
-			turns := append(probeTurns("s1", "s2", "s3", "s4"), breaker)
-			turns = append(turns, probeTurns("t1", "t2", "t3", "t4")...)
-			h := build(t, append(turns, textTurn("done")), longTurn)
-			withBatch(t, h)
-			serialProbe(t, h)
-			if err := h.tools.Register(tools.Tool{
-				Schema:  llm.ToolSchema{Name: "edit", Description: "edit", InputSchema: []byte(`{"type":"object","properties":{}}`)},
-				Handler: func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "edited"} },
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
-				t.Fatal(err)
-			}
-			for id, text := range toolResults(t, h) {
-				if strings.Contains(text, "refused, not run") {
-					t.Errorf("%s was refused although the run was broken: %q", id, text)
-				}
-			}
-		})
-	}
-}
-
-// off says nothing, note notes every three and never refuses, and with no
-// batch offered there is nothing to point at, so nothing is refused either.
-func TestSerialLookupModes(t *testing.T) {
-	ids := []string{"s1", "s2", "s3", "s4", "s5", "s6"}
-	for _, c := range []struct {
-		name    string
-		mode    SerialLookups
-		offered bool
-		notes   int
-	}{
-		{"off", SerialLookupsOff, true, 0},
-		{"note", SerialLookupsNote, true, 2},
-		{"refuse without a batch", SerialLookupsRefuse, false, 0},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			h := build(t, append(probeTurns(ids...), textTurn("done")), func(cfg *Config) {
-				cfg.MaxSteps = 40
-				cfg.SerialLookups = c.mode
-			})
-			if c.offered {
-				withBatch(t, h)
-			}
-			ran := serialProbe(t, h)
-			if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
-				t.Fatal(err)
-			}
-			notes := 0
-			for _, text := range toolResults(t, h) {
-				notes += strings.Count(text, "[harness:")
-			}
-			if notes != c.notes || ran.Load() != int64(len(ids)) {
-				t.Errorf("notes=%d ran=%d, want %d and %d", notes, ran.Load(), c.notes, len(ids))
-			}
-		})
-	}
-}
-
-func TestNewLoopRefusesAnUnknownSerialLookupMode(t *testing.T) {
-	_, err := NewLoop(Config{Provider: replay.New(replay.Fixture{Provider: "replay"}), Model: "m", MaxSteps: 1,
-		SerialLookups: "always"}, bus.New(), session.NewLog(), nil)
-	if err == nil || !strings.Contains(err.Error(), "SerialLookups") {
-		t.Errorf("an unknown mode was accepted: %v", err)
-	}
-}

@@ -49,13 +49,8 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 		// operator learns to skip, which is how the failing one gets skipped
 		// too.
 	case agent.SensorFailed:
-		text := "the end-of-turn check failed on this turn's changes — the work is not verified"
-		if o.BouncesExhausted {
-			text += ", and the turn ended with the check still failing after " +
-				fmt.Sprintf("%d attempt(s) to put it right", o.Bounces)
-		}
 		out = append(out, outcomeNotice{
-			Text:     text,
+			Text:     "the end-of-turn check failed on this turn's changes — the work is not verified",
 			Degraded: []string{"end-of-turn check failed"},
 		})
 	case agent.SensorDegraded:
@@ -94,23 +89,6 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 				o.InterruptLogFailed + "), so the log does not say so",
 			Degraded: []string{"interrupted-check record not written"},
 		})
-	}
-
-	// A turn that had to be sent back says so even when it eventually passed:
-	// the operator asked for one answer and paid for three, and the reason is
-	// not otherwise visible anywhere in the transcript.
-	if o.Bounces > 0 || o.BouncesExhausted {
-		notice := outcomeNotice{
-			Text: fmt.Sprintf("the end-of-turn check sent this turn back %d time(s) before it closed",
-				o.Bounces),
-		}
-		if o.BouncesExhausted {
-			notice.Text = fmt.Sprintf(
-				"the end-of-turn check was still not satisfied after %d attempt(s), which is the "+
-					"limit; the turn ended with the objection standing", o.Bounces)
-			notice.Degraded = []string{"the end-of-turn check was never satisfied"}
-		}
-		out = append(out, notice)
 	}
 
 	// The written-path list is what the check ran against, so a list that was

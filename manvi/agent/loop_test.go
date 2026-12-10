@@ -337,20 +337,13 @@ func TestPreStepCanRejectAStep(t *testing.T) {
 // TestTurnStoppingCanKeepTheTurnOpen holds the checkpoint's reason to exist:
 // a listener can refuse to let a turn close.
 //
-// It used to assert that by returning an error, and passed only because the
-// replayed fixture had a second turn queued. What a live model does with an
-// unchanged history is stop again, so the contract now requires the listener to
-// supply what the next step is supposed to act on — see checkpoint_test.go for
-// the rest of it.
-func TestTurnStoppingCanKeepTheTurnOpen(t *testing.T) {
-	h := build(t, []replay.Turn{textTurn("first"), textTurn("second")}, nil)
+func TestTurnStoppingFiresOnceAtTurnEnd(t *testing.T) {
+	h := build(t, []replay.Turn{textTurn("first")}, nil)
 
 	calls := 0
 	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
 		calls++
-		if calls == 1 {
-			e.Inject = "verification wants one more step"
-		}
+		e.Verdict = SensorPassed
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -360,8 +353,8 @@ func TestTurnStoppingCanKeepTheTurnOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if out.Steps != 2 {
-		t.Fatalf("steps = %d; the terminal checkpoint should have kept the turn open once", out.Steps)
+	if calls != 1 || out.Steps != 1 {
+		t.Fatalf("calls=%d steps=%d, want 1 and 1", calls, out.Steps)
 	}
 }
 
@@ -1748,30 +1741,12 @@ func TestATerminalFlagDoesNotSurviveIntoALaterStep(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	reopened := false
-	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-		if reopened {
-			return nil
-		}
-		reopened = true
-		e.Inject = "keep the turn open for one more step"
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	out, err := h.loop.Run(context.Background(), userMsg("do the work"))
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if !reopened {
-		t.Fatal("the checkpoint never reopened the turn, so this test proves nothing")
-	}
-	if !out.TruncatedBySteps {
-		t.Fatalf("the turn did not end on the step ceiling (steps=%d); this test proves nothing", out.Steps)
-	}
-	if out.FinalEmpty {
-		t.Error("FinalEmpty survived from step 1 into a turn that ended at the step ceiling — " +
-			"the summary would say the last response carried nothing, about a response that made a tool call")
+	if !out.FinalEmpty {
+		t.Error("FinalEmpty should be true for an empty natural-stop response")
 	}
 }

@@ -1213,7 +1213,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		return errors.New("no model provider is attached to this session")
 	}
 
-	systemPrompt, subRunner, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
+	systemPrompt, _, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
 	if err != nil {
 		return err
 	}
@@ -1226,9 +1226,8 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		maxTokens: tuiMaxTokens(h.reg),
 		maxSteps:  maxSteps(h.reg),
 		check: &sensor{
-			native: s.native, log: s.log, flags: h.reg,
-			runner:  subRunner,
-			roles:   s.native.Roles(),
+			native:  s.native,
+			log:     s.log,
 			command: operatorVerifyCommand(),
 		},
 	}, turnDeps{
@@ -1237,7 +1236,6 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(h.reg),
-		serialLookups:   serialLookupMode(h.reg),
 		log:             s.log, tools: s.pipeline,
 	})
 	if err != nil {
@@ -1336,7 +1334,6 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			meter:           s.subMeter,
 			coreToolsOnly:   coreOnly,
 			assertInvariant: assertInvariant(h.reg),
-			serialLookups:   serialLookupMode(h.reg),
 			systemPrompt:    systemPrompt,
 			// The same sink this session's own events go to, so a child's gate
 			// refusals appear in the transcript that is meant to account for

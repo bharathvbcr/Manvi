@@ -74,7 +74,7 @@ func TestStepCeilingRunsTheCheckOnTheFinalTree(t *testing.T) {
 	if !out.TruncatedBySteps {
 		t.Fatal("fixture: the turn was meant to end on the ceiling")
 	}
-	if len(seen) != 1 || !seen[0].Final || seen[0].Bounce != 0 {
+	if len(seen) != 1 || !seen[0].Final {
 		t.Fatalf("checkpoints = %+v, want exactly one, Final", seen)
 	}
 	if out.Sensor != SensorPassed {
@@ -83,73 +83,6 @@ func TestStepCeilingRunsTheCheckOnTheFinalTree(t *testing.T) {
 	if len(verifyReports(t, h)) != 0 {
 		// The recording belongs to the listener, which here recorded nothing.
 		t.Fatal("the loop wrote a report of its own beside a listener's verdict")
-	}
-}
-
-// A failed check, a bounce, more edits, then the ceiling: the standing verdict
-// describes an earlier tree, so the check runs again rather than reporting it.
-func TestCeilingAfterABounceRechecksTheLaterEdits(t *testing.T) {
-	h := checkedLoop(t, []replay.Turn{
-		toolTurn("c1", "write", `{"path":"a.go"}`),
-		textTurn("done"),
-		toolTurn("c2", "write", `{"path":"b.go"}`),
-		toolTurn("c3", "write", `{"path":"c.go"}`),
-	}, 3)
-	var seen []TurnStopping
-	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-		seen = append(seen, *e)
-		if e.Bounce == 0 && !e.Final {
-			e.Verdict, e.Inject = SensorFailed, "fix it"
-			return nil
-		}
-		e.Verdict = SensorPassed
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	out, err := h.loop.Run(context.Background(), userMsg("go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(seen) != 2 || !seen[1].Final || seen[1].Bounce != 1 {
-		t.Fatalf("checkpoints = %+v, want the bounce and then a Final one", seen)
-	}
-	if out.Sensor != SensorPassed {
-		t.Fatalf("sensor = %q: the stale failed verdict was kept over a later check", out.Sensor)
-	}
-}
-
-// A ceiling with nothing changed since the last verdict does not pay for a
-// second identical check.
-func TestCeilingDoesNotRecheckAnUnchangedTree(t *testing.T) {
-	h := checkedLoop(t, []replay.Turn{
-		toolTurn("c1", "write", `{"path":"a.go"}`),
-		textTurn("done"),
-		toolTurn("c2", "noop", `{}`),
-	}, 3)
-	if err := h.tools.Register(tools.Tool{
-		Schema: llm.ToolSchema{Name: "noop"}, ReadOnly: true,
-		Handler: func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var seen []TurnStopping
-	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-		seen = append(seen, *e)
-		e.Verdict, e.Inject = SensorFailed, "fix it"
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	out, err := h.loop.Run(context.Background(), userMsg("go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(seen) != 1 {
-		t.Fatalf("checkpoints = %d, want 1: nothing changed after the failed verdict", len(seen))
-	}
-	if out.Sensor != SensorFailed {
-		t.Fatalf("sensor = %q, want the standing failed verdict", out.Sensor)
 	}
 }
 
@@ -225,24 +158,23 @@ func TestUncheckedLoopRecordsNothingExtra(t *testing.T) {
 	}
 }
 
-// The cut-off-answer verdict is reached before any file is read. A turn that
-// then ends some other way has still not had its changes examined, and must not
-// finish on a "failed" that reads as though they had been.
+// The cut-off-answer verdict is reached before any file is read. Leaving
+// Unexamined true keeps the check owed so sealUnchecked marks the turn degraded
+// rather than claiming the files were examined.
 func TestUnexaminedVerdictDoesNotDischargeTheCheck(t *testing.T) {
 	h := checkedLoop(t, []replay.Turn{
 		toolTurn("c1", "write", `{"path":"a.go"}`),
 		textTurn("cut off"),
 	}, 8)
 	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-		e.Verdict, e.Unexamined, e.Inject = SensorFailed, true, "finish it"
+		e.Verdict, e.Unexamined = SensorFailed, true
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// The bounce is answered by a provider that has run dry: the turn errors.
 	out, err := h.loop.Run(context.Background(), userMsg("go"))
-	if err == nil {
-		t.Fatal("fixture: the turn was meant to fail after the bounce")
+	if err != nil {
+		t.Fatalf("run: %v", err)
 	}
 	if out.Sensor != SensorDegraded {
 		t.Fatalf("sensor = %q, want degraded: no file was ever examined", out.Sensor)

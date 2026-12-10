@@ -154,12 +154,21 @@ func TestTheTUIBoundsOutputAtTheLocalCap(t *testing.T) {
 	}
 }
 
-// TestTheTUIsEndOfTurnCheckIsOnTheLoopsBus: a truncated answer is bounced.
+// TestTheTUIsEndOfTurnCheckIsOnTheLoopsBus: a truncated answer is verified by
+// the sensor on the loop's bus and recorded without bouncing.
 func TestTheTUIsEndOfTurnCheckIsOnTheLoopsBus(t *testing.T) {
-	reqs := tuiTurn(t, truncatedThenDone(), nil)
-	if len(reqs) != 2 {
-		t.Fatalf("the model was asked %d time(s), want 2: a truncated answer the sensor "+
-			"did not bounce means the check is not listening on the loop's bus", len(reqs))
+	p := truncatedThenDone()
+	h := tuiTurnHost(t, p, nil)
+	if err := h.Submit(context.Background(), "S1", "answer me"); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if reqs := p.Requests(); len(reqs) != 1 {
+		t.Fatalf("the model was asked %d time(s), want 1 (no bounce loop)", len(reqs))
+	}
+	s := h.sessions["S1"]
+	got := reports(t, s.log)
+	if len(got) != 1 || got[0].Verdict != "failed" || got[0].Source != "output cap" {
+		t.Fatalf("reports = %+v, want one failed output-cap report from the sensor on the loop's bus", got)
 	}
 }
 
@@ -195,26 +204,23 @@ func TestASubAgentLeavesTheOutputBoundToTheAdapterAndHasNoSensor(t *testing.T) {
 // TestHeadlessRunLeavesTheOutputBoundToTheAdapterAndChecksTheTurn drives the
 // shipped binary. `manvi run` names no output bound — the local adapter then
 // applies the window it discovered, which is the point of leaving it zero —
-// and its end-of-turn check bounces a truncated answer like the TUI's does.
+// and its end-of-turn check records a failed report for a truncated answer
+// without bouncing.
 func TestHeadlessRunLeavesTheOutputBoundToTheAdapterAndChecksTheTurn(t *testing.T) {
 	model := &e2eModel{reply: func(turn int) (map[string]any, string) {
-		if turn == 1 {
-			return map[string]any{"content": "half an ans"}, "length"
-		}
-		return map[string]any{"content": "the whole answer"}, "stop"
+		return map[string]any{"content": "half an ans"}, "length"
 	}}
 	base := model.start(t)
 	repo := e2eRepo(t)
 
 	state := t.TempDir()
 	out, status := e2eRun(t, repo, base, "answer me", "MANVI_STATE_DIR="+state)
-	if status != 0 {
-		t.Fatalf("exit %d\n%s", status, out)
+	if status != 3 {
+		t.Fatalf("exit %d, want 3 (output cap)\n%s", status, out)
 	}
 	seen := model.seen()
-	if len(seen) != 2 {
-		t.Fatalf("the model server saw %d request(s), want 2: a truncated answer the sensor "+
-			"did not bounce means the check is not listening on the loop's bus\n%s", len(seen), out)
+	if len(seen) != 1 {
+		t.Fatalf("the model server saw %d request(s), want 1 (no bounce loop)\n%s", len(seen), out)
 	}
 	// Not the TUI's 8192: the bound is the adapter's, from discovery.
 	if got := seen[0].MaxTokens; got == 8192 || got <= 0 {
@@ -275,17 +281,15 @@ func lookupsThenDone() *replay.Provider {
 	})
 }
 
-// The setting reaches the loop a face builds: on the default the fifth lone
-// lookup in a row comes back refused, and with the operator's "off" it runs.
-// Observed from what the model was sent, not read off the plumbing.
-func TestTheFaceHandsTheSerialLookupModeToTheLoop(t *testing.T) {
+// Consecutive single read-only lookups run cleanly without refusal or scolding,
+// regardless of whether the deprecated harness.serial_lookups flag is set.
+func TestTheFaceRunsConsecutiveSingleLookupsWithoutRefusal(t *testing.T) {
 	for _, c := range []struct {
-		name    string
-		set     map[string]string
-		refused bool
+		name string
+		set  map[string]string
 	}{
-		{"default", nil, true},
-		{"off", map[string]string{serialLookupsKey: "off"}, false},
+		{"default", nil},
+		{"deprecated refuse", map[string]string{serialLookupsKey: "refuse"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			reqs := tuiTurn(t, lookupsThenDone(), c.set)
@@ -304,8 +308,8 @@ func TestTheFaceHandsTheSerialLookupModeToTheLoop(t *testing.T) {
 					}
 				}
 			}
-			if got := strings.Contains(sent.String(), "refused, not run"); got != c.refused {
-				t.Fatalf("fifth lookup refused = %v, want %v", got, c.refused)
+			if strings.Contains(sent.String(), "refused, not run") || strings.Contains(sent.String(), "[harness:") {
+				t.Fatalf("consecutive single lookup was refused or scolded: %q", sent.String())
 			}
 		})
 	}

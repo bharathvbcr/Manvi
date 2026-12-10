@@ -180,28 +180,14 @@ type TurnStopping struct {
 	// closed as degraded rather than as having been examined.
 	Unexamined bool
 
-	// Inject, when a listener sets it, is appended to the log as a message from
-	// the harness and the turn takes another step. Bounded by
-	// MaxCheckpointBounces per turn; past that the loop ignores it and closes,
-	// recording BouncesExhausted rather than pretending the turn was clean.
-	Inject string
 	// Verdict is what the listener's check concluded, carried onto the outcome
 	// so no face can render a failed check as a completed turn. A listener that
 	// leaves it empty is treated as having run no check at all.
 	Verdict SensorVerdict
-	// Bounce is which attempt this is within the turn: zero the first time the
-	// checkpoint fires, one after a single inject, and so on. A listener that
-	// wants to escalate on the second look reads this rather than keeping its
-	// own counter — a counter in a listener closure outlives the turn, and the
-	// two faces disagree about how long a bus does.
-	Bounce int
 	// Circling is how many calls this turn were refused for repeating
 	// themselves or for getting nowhere. It is the same evidence the loop
 	// already escalates reasoning effort on, offered here so a listener can
-	// escalate on it too rather than inventing a second definition of "stuck".
-	//
-	// Offered rather than acted on: what to do about a circling turn is a
-	// policy question, and this package deliberately holds no policy.
+	// observe it without inventing a second definition of "stuck".
 	Circling int
 }
 
@@ -231,19 +217,6 @@ const (
 	// which says no check existed; here one existed and never looked.
 	SensorInterrupted SensorVerdict = "interrupted"
 )
-
-// MaxCheckpointBounces is how many times one turn may be sent back for another
-// step by the terminal checkpoint.
-//
-// Two. The shape it is sized for is the one the bench produces: a check fails,
-// the model is told what failed and fixes it, the check runs again. A third
-// bounce has never been the difference between a fixed turn and a stuck one —
-// a model that has been told twice and changed nothing is not going to be told
-// into it — and every bounce is a full model call plus the steps it drags
-// behind it. The alternative that was rejected is riding MaxSteps, which
-// defaults to 500 and charges StallCost 3 for the steps a bounced turn tends to
-// produce: the same dead end, discovered an hour later.
-const MaxCheckpointBounces = 2
 
 // Config drives one loop.
 type Config struct {
@@ -317,10 +290,6 @@ type Config struct {
 	// AssertInvariant enables the model-visible-means-logged check before every
 	// dispatch. Mirrors flags.LogModelVisibleAssert.
 	AssertInvariant bool
-	// SerialLookups is what the loop does when consecutive steps each make a
-	// single read-only lookup while devcouncil_batch is offered. Empty means
-	// SerialLookupsRefuse; see agent/batch.go.
-	SerialLookups SerialLookups
 	// Price, when set, prices one response's usage in nano-USD. Nil means the
 	// model has no price table here, and every step is counted as unpriced.
 	//
@@ -358,9 +327,6 @@ type Loop struct {
 	log     *session.Log
 	tools   *tools.Registry
 	repeats *repeatTracker
-	// serialLookups counts consecutive steps that each made exactly one
-	// batchable lookup; see nudgeSerialLookups. Per-turn state.
-	serialLookups int
 	// progress decides whether a step got anywhere. It is rebuilt per turn,
 	// after tool registration, because it reads the registry to learn which
 	// tools are allowed to mutate.
@@ -439,9 +405,6 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	}
 	if cfg.MaxSteps <= 0 {
 		return nil, errors.New("agent: MaxSteps must be positive; an unbounded turn is not a turn")
-	}
-	if !serialLookupModes[cfg.SerialLookups] {
-		return nil, fmt.Errorf("agent: SerialLookups %q is not off, note or refuse", cfg.SerialLookups)
 	}
 
 	plan, err := planEffort(cfg)
@@ -909,14 +872,6 @@ type Outcome struct {
 	// could not be written to the session log; empty when it was written or none
 	// was owed.
 	InterruptLogFailed string
-	// Bounces counts the times the checkpoint sent this turn back for another
-	// step.
-	Bounces int
-	// BouncesExhausted is true when the checkpoint was still asking for another
-	// step at the point the cap ran out. The turn ended without the check being
-	// satisfied, and saying so is the difference between a bounded gate and a
-	// gate that quietly gave up.
-	BouncesExhausted bool
 }
 
 // Run drives one turn to completion.
@@ -1063,13 +1018,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		}
 
 		if len(calls) == 0 {
-			stop, err := l.closeOrBounce(ctx, &out, currentTurn, response)
-			if err != nil {
+			if err := l.closeTurn(ctx, &out, currentTurn, response); err != nil {
 				return out, err
 			}
-			if stop {
-				break
-			}
+			break
 		}
 	}
 
@@ -1176,7 +1128,6 @@ func (l *Loop) announceTurnEnd(ctx context.Context) {
 func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	l.repeats = newRepeatTracker()
 	l.progress = newProgressTracker(l.tools)
-	l.serialLookups = 0
 	l.overflowed = false
 	l.openCalls = nil
 	turnEvent, err := l.log.Append(session.TurnStart, nil)
@@ -1377,20 +1328,12 @@ type stepTally struct {
 	// observable progress. It is per step rather than per call so a step
 	// that refused three calls climbs one rung, not three.
 	circling bool
-	// serialRefused records that the step's one call was refused for being
-	// another lone lookup. The harness made that call, not the model's
-	// circling, so chargeStep charges it as one step rather than as a stall.
-	serialRefused bool
 }
 
 // dispatchCalls runs one response's tool calls in order, recording each call,
 // what the gate made of it, and its result.
 func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.ToolCallBlock) (stepTally, error) {
 	var tally stepTally
-	single := l.singleLookup(calls)
-	if !single {
-		l.serialLookups = 0
-	}
 	for _, call := range calls {
 		if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
@@ -1398,15 +1341,7 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 			return tally, err
 		}
 
-		result, refused := l.refuseSerialLookup(single)
-		if refused {
-			tally.serialRefused = true
-		} else {
-			result = l.runCall(ctx, out, &tally, call)
-			if single {
-				result = l.noteSerialLookup(result)
-			}
-		}
+		result := l.runCall(ctx, out, &tally, call)
 		out.ToolCalls++
 
 		if err := l.recordCall(out, call, result); err != nil {
@@ -1717,11 +1652,6 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 func (l *Loop) chargeStep(out *Outcome, calls int, tally stepTally) {
 	// The step is charged here, before any path that leaves the iteration,
 	// so no route through the loop can take a step without paying for it.
-	if tally.serialRefused && tally.ran == 0 {
-		// The only call was refused by refuseSerialLookup: nothing ran, and
-		// the step is charged like a text-only one, not as waste.
-		calls = 0
-	}
 	cost, noProgress := l.progress.endStep(calls, tally.ran, tally.progressed)
 	out.BudgetSpent += cost
 	if noProgress {
@@ -1747,16 +1677,13 @@ func (l *Loop) chargeStep(out *Outcome, calls int, tally stepTally) {
 	}
 }
 
-// closeOrBounce handles a step whose response made no tool calls: the turn
-// looks finished, and the terminal checkpoint decides whether it is. It
-// reports stop when the turn ends here, and false when the checkpoint sent it
-// back for another step.
-func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, response llm.Response) (bool, error) {
+// closeTurn handles a step whose response made no tool calls: it records final
+// response flags and consults the terminal checkpoint so listeners can verify
+// and record their verdict before the turn closes.
+func (l *Loop) closeTurn(ctx context.Context, out *Outcome, turn int, response llm.Response) error {
 	// Not always a natural stop. A response with no tool calls that
 	// stopped on the output cap did not finish — it ran out of room
-	// mid-sentence — and the break below would end the turn as though
-	// it had. Recorded before the checkpoint, which may yet keep the
-	// turn open and let a later step finish the answer properly.
+	// mid-sentence.
 	out.FinalTruncated = l.hitOutputCap(response)
 	// Asked of the response itself rather than of the stop reason, so
 	// a server that mislabels why it stopped cannot turn a dead end
@@ -1764,17 +1691,11 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// stripped before the caller ever sees the message.
 	out.FinalEmpty = strings.TrimSpace(response.Message.Text()) == ""
 
-	// Natural stop. The terminal checkpoint may keep the turn open —
-	// a verification gate that wants one more step, for instance.
-	//
-	// Cancellation short-circuits it. A cancelled turn is the operator
-	// saying stop, and a bounce fired on the way out would spend
-	// another model call on work nobody is waiting for. Checked before
-	// the listeners run rather than after, so a sensor that shells out
-	// is not started either.
+	// Cancellation short-circuits the checkpoint so a sensor that shells out
+	// is not started for work nobody is waiting for.
 	if ctx.Err() != nil {
 		l.markCheckpointMissed(out)
-		return true, nil
+		return nil
 	}
 	checkpoint := &TurnStopping{
 		Turn: turn, Steps: out.Steps, Response: response,
@@ -1782,50 +1703,10 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 		WroteTruncated:      out.WroteTruncated,
 		UnenumeratedEffects: out.UnenumeratedEffects,
 		Truncated:           out.FinalTruncated, Empty: out.FinalEmpty,
-		Bounce: out.Bounces, Circling: out.Repeated + out.Stalled,
+		Circling: out.Repeated + out.Stalled,
 	}
-	listenerFailed, err := l.consult(ctx, out, checkpoint)
-	if err != nil {
-		return false, err
-	}
-	if listenerFailed {
-		return true, nil
-	}
-	inject := strings.TrimSpace(checkpoint.Inject)
-	if inject == "" {
-		return true, nil
-	}
-	// Asked again after the listeners rather than only before them. A
-	// sensor that shells out is exactly the place a turn gets
-	// cancelled, and honouring an inject decided before the cancel
-	// would spend the model call the cancel was meant to stop.
-	if ctx.Err() != nil {
-		return true, nil
-	}
-	if out.Bounces >= MaxCheckpointBounces {
-		// Still asking, out of budget. The turn ends, and the outcome
-		// says the check was not satisfied — the alternative is a turn
-		// that looks complete because the thing objecting to it ran out
-		// of ways to object.
-		out.BouncesExhausted = true
-		return true, nil
-	}
-	// The loop appends, not the listener. A user-role message is the
-	// only model-visible slot a natural stop leaves — there is no tool
-	// call to answer, so an orphan tool result would break projection —
-	// and the origin marks it as the harness's own words so no face
-	// attributes it to the operator.
-	if _, err := l.log.Append(session.UserMessage, session.MessageData{
-		Message: llm.Message{
-			Role:    llm.RoleUser,
-			Content: []llm.ContentBlock{llm.TextBlock{Text: inject}},
-		},
-		Origin: session.OriginHarness,
-	}); err != nil {
-		return false, err
-	}
-	out.Bounces++
-	return false, nil
+	_, err := l.consult(ctx, out, checkpoint)
+	return err
 }
 
 // checkRegistered marks a bus that has a check on its checkpoint, as opposed to
@@ -1890,7 +1771,6 @@ func (l *Loop) recordCheckpointReport(out *Outcome, verdict SensorVerdict, reaso
 		Source:   "checkpoint",
 		Paths:    out.Wrote,
 		Degraded: []string{reason},
-		Bounce:   out.Bounces,
 	})
 	return err
 }
@@ -1941,8 +1821,8 @@ func (l *Loop) finalCheck(ctx context.Context, out *Outcome, turn int) (ran bool
 		Mutated: out.Mutated, Wrote: out.Wrote,
 		WroteTruncated:      out.WroteTruncated,
 		UnenumeratedEffects: out.UnenumeratedEffects,
-		Bounce:              out.Bounces, Circling: out.Repeated + out.Stalled,
-		Final: true,
+		Circling:            out.Repeated + out.Stalled,
+		Final:               true,
 	})
 	return true, err
 }
@@ -1975,7 +1855,6 @@ func (l *Loop) sealUnchecked(ctx context.Context, out *Outcome, runErr *error) {
 		Degraded: []string{
 			reason + ", so this turn's changes were not verified",
 		},
-		Bounce: out.Bounces,
 	}); err != nil && *runErr == nil {
 		*runErr = err
 	}
