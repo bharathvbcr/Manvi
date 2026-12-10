@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -215,5 +216,133 @@ func TestDynamicToolActivationAndSearch(t *testing.T) {
 	}
 	if len(r.ActiveSchemas()) != 4 {
 		t.Fatalf("expected 4 active schemas after deactivating nav, got %d", len(r.ActiveSchemas()))
+	}
+}
+
+func TestSyncDynamicModePersistsActiveAndDisablesCleanly(t *testing.T) {
+	b := bus.New()
+	r := NewRegistry(b)
+
+	mustReg := func(name, group string, extended, readOnly bool) {
+		t.Helper()
+		if err := r.Register(Tool{
+			Schema:   llm.ToolSchema{Name: name, Description: name},
+			Group:    group,
+			Extended: extended,
+			ReadOnly: readOnly,
+			Handler:  func(context.Context, Call) Result { return Result{Text: "ok"} },
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustReg("read_file", GroupCore, false, true)
+	mustReg("dev_inspect", GroupCore, true, true)
+	mustReg("git_status", GroupGit, true, true)
+	mustReg(ActivateToolName, GroupCore, false, true)
+	mustReg(SearchToolName, GroupCore, false, true)
+
+	r.SyncDynamicMode(true)
+	if !r.IsDynamic() {
+		t.Fatal("expected dynamic mode enabled")
+	}
+	active := map[string]bool{}
+	for _, s := range r.ActiveSchemas() {
+		active[s.Name] = true
+	}
+	if !active["read_file"] || !active[ActivateToolName] {
+		t.Fatalf("expected read_file and activate tool active, got %v", active)
+	}
+	if active["dev_inspect"] || active["git_status"] || active[SearchToolName] {
+		t.Fatalf("extended/threshold-gated tools leaked into initial active set: %v", active)
+	}
+
+	// Activate git_status and call SyncDynamicMode(true) again (simulating next TUI turn).
+	if _, err := r.Activate("git_status"); err != nil {
+		t.Fatal(err)
+	}
+	r.SyncDynamicMode(true)
+	active = map[string]bool{}
+	for _, s := range r.ActiveSchemas() {
+		active[s.Name] = true
+	}
+	if !active["git_status"] {
+		t.Fatal("SyncDynamicMode(true) wiped previously activated tool")
+	}
+
+	// Threshold exceeded activates search tool.
+	r.SetSearchToolThreshold(2)
+	if !r.SearchToolActive() {
+		t.Fatal("expected search tool active when catalog exceeds threshold")
+	}
+
+	// Disabling dynamic mode hides discovery tools from Active*Schemas and clears manifest.
+	r.SyncDynamicMode(false)
+	if r.IsDynamic() {
+		t.Fatal("expected dynamic mode disabled")
+	}
+	if got := r.InactiveManifest(); got != "" {
+		t.Fatalf("expected empty manifest when dynamic mode is off, got %q", got)
+	}
+	for _, schemas := range [][]llm.ToolSchema{
+		r.ActiveSchemas(),
+		r.ActiveCoreSchemas(),
+		r.ActiveReadOnlySchemas(),
+		r.ActiveCoreReadOnlySchemas(),
+	} {
+		for _, s := range schemas {
+			if s.Name == ActivateToolName || s.Name == SearchToolName {
+				t.Fatalf("discovery tool %s leaked when dynamic mode is off", s.Name)
+			}
+		}
+	}
+}
+
+func TestInactiveManifestDeterministicAndCapped(t *testing.T) {
+	b := bus.New()
+	r := NewRegistry(b)
+
+	mustReg := func(name, group string, extended bool) {
+		t.Helper()
+		if err := r.Register(Tool{
+			Schema:   llm.ToolSchema{Name: name, Description: name},
+			Group:    group,
+			Extended: extended,
+			ReadOnly: true,
+			Handler:  func(context.Context, Call) Result { return Result{Text: "ok"} },
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustReg("read_file", GroupCore, false)
+	mustReg(ActivateToolName, GroupCore, false)
+	mustReg(SearchToolName, GroupCore, false)
+	mustReg("zeta_tool", GroupNav, true)
+	mustReg("alpha_tool", GroupNav, true)
+	mustReg("git_status", GroupGit, true)
+	mustReg("git_branches", GroupGit, true)
+
+	r.SyncDynamicMode(true)
+	first := r.InactiveManifest()
+	second := r.InactiveManifest()
+	if first != second {
+		t.Fatalf("manifest is not deterministic:\n%s\nvs\n%s", first, second)
+	}
+	want := "Deferred tools (group: names):\n  - git: git_branches, git_status\n  - nav: alpha_tool, zeta_tool"
+	if first != want {
+		t.Fatalf("manifest mismatch:\ngot:\n%s\nwant:\n%s", first, want)
+	}
+
+	// Register many deferred tools to verify size cap stays under 300 tokens (~1200 bytes).
+	for i := range 80 {
+		mustReg(fmt.Sprintf("mcp_extra_tool_%03d", i), GroupMCP, true)
+	}
+	large := r.InactiveManifest()
+	if len(large) > maxManifestBytes+64 {
+		t.Fatalf("manifest exceeded cap: %d bytes", len(large))
+	}
+	if !strings.Contains(large, "more deferred tools") {
+		t.Fatalf("expected truncation summary in capped manifest, got:\n%s", large)
 	}
 }

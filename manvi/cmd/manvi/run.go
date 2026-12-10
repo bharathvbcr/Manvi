@@ -283,19 +283,19 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 
 	coreOnly := coreToolsOnly(reg, provider.Name())
 	dynamic := dynamicToolsEnabled(reg, provider.Name())
-	if dynamic {
-		pipeline.EnableDynamic()
-	}
+	pipeline.SyncDynamicMode(dynamic)
 	// Read once, under the lock, before either the prompt or the runner needs
 	// it. Two lookups would be two chances to see different state.
 	subRunner, caps := harnessFor(pipeline)
 	promptOpts := PromptOptions{
-		Provider:         provider.Name(),
-		TaskToolsOffered: taskToolsOffered(pipeline, coreOnly),
-		BatchOffered:     batchToolOffered(pipeline, coreOnly),
-		DynamicTools:     dynamic,
-		ActiveGroups:     pipeline.ActiveGroups(),
-		CodeMapAvailable: codeMapAvailable(caps, pipeline, dynamic, coreOnly),
+		Provider:          provider.Name(),
+		TaskToolsOffered:  taskToolsOffered(pipeline, coreOnly),
+		BatchOffered:      batchToolOffered(pipeline, coreOnly),
+		DynamicTools:      dynamic,
+		ToolManifest:      pipeline.InactiveManifest(),
+		SearchToolOffered: pipeline.SearchToolActive(),
+		ActiveGroups:      pipeline.ActiveGroups(),
+		CodeMapAvailable:  codeMapAvailable(caps, pipeline, dynamic, coreOnly),
 		// No first-party fetch exists here, so this is false on any harness
 		// without an MCP server attached — and the prompt then says nothing
 		// about checking documentation rather than instructing work whose only

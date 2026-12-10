@@ -40,19 +40,41 @@ func firstRequest(t *testing.T, set map[string]string) llm.Request {
 	return reqs[0]
 }
 
-// Every provider can ask for the core set or for dynamic activation, and the
-// defaults stay what they were: a non-local provider is offered everything.
-// Observed from the request the model was sent.
+// Every provider defaults to dynamic activation with a compact manifest, and
+// setting harness.dynamic_tools=false disables dynamic mode and hides
+// discovery tools. Observed from the request the model was sent.
 func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
-	full := firstRequest(t, nil)
+	dyn := firstRequest(t, nil)
+	dynNames := offeredNames(dyn)
+	if !dynNames[tools.BatchToolName] || !dynNames[tools.ActivateToolName] {
+		t.Fatalf("the default dynamic surface lost a required tool: batch=%v activate=%v",
+			dynNames[tools.BatchToolName], dynNames[tools.ActivateToolName])
+	}
+	for _, deferred := range []string{"devcouncil_spawn_subagents", "devcouncil_dev_inspect", "devcouncil_git_status", tools.SearchToolName} {
+		if dynNames[deferred] {
+			t.Errorf("default dynamic surface should exclude %s up front", deferred)
+		}
+	}
+	if !strings.Contains(dyn.System, "Deferred tools (group: names):") {
+		t.Error("default dynamic surface did not inject the compact deferred-tool manifest")
+	}
+
+	full := firstRequest(t, map[string]string{dynamicKey: "false"})
 	fullNames := offeredNames(full)
-	if !fullNames[tools.BatchToolName] || !fullNames["devcouncil_spawn_subagents"] {
-		t.Fatalf("the default surface lost a tool it offered before: batch=%v spawn=%v",
-			fullNames[tools.BatchToolName], fullNames["devcouncil_spawn_subagents"])
+	if !fullNames[tools.BatchToolName] || !fullNames["devcouncil_spawn_subagents"] || !fullNames["devcouncil_git_status"] {
+		t.Fatalf("harness.dynamic_tools=false did not restore full surface: batch=%v spawn=%v git=%v",
+			fullNames[tools.BatchToolName], fullNames["devcouncil_spawn_subagents"], fullNames["devcouncil_git_status"])
+	}
+	if fullNames[tools.ActivateToolName] || fullNames[tools.SearchToolName] {
+		t.Errorf("harness.dynamic_tools=false should hide discovery tools, got activate=%v search=%v",
+			fullNames[tools.ActivateToolName], fullNames[tools.SearchToolName])
+	}
+	if strings.Contains(full.System, "Deferred tools (group: names):") || strings.Contains(full.System, tools.ActivateToolName) {
+		t.Error("harness.dynamic_tools=false left the compact manifest or discovery instructions in the prompt")
 	}
 
 	t.Run("core only", func(t *testing.T) {
-		req := firstRequest(t, map[string]string{coreOnlyKey: "true"})
+		req := firstRequest(t, map[string]string{coreOnlyKey: "true", dynamicKey: "false"})
 		if len(req.Tools) >= len(full.Tools) {
 			t.Fatalf("core_tools_only offered %d tools, the full set is %d", len(req.Tools), len(full.Tools))
 		}
@@ -78,7 +100,7 @@ func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
 	})
 
 	t.Run("local flags keep working off the local provider only", func(t *testing.T) {
-		req := firstRequest(t, map[string]string{"llm.local.core_tools_only": "true"})
+		req := firstRequest(t, map[string]string{"llm.local.core_tools_only": "true", dynamicKey: "false"})
 		if len(req.Tools) != len(full.Tools) {
 			t.Fatalf("a local-only setting changed a non-local offer: %d vs %d", len(req.Tools), len(full.Tools))
 		}
@@ -173,5 +195,30 @@ func TestCoreSurfaceIsSmallerThanTheFullSurface(t *testing.T) {
 	}
 	if coreTokens >= fullTokens {
 		t.Fatalf("core set estimates %d tokens, full set %d", coreTokens, fullTokens)
+	}
+
+	pipeline.SyncDynamicMode(true)
+	manifest := pipeline.InactiveManifest()
+	if manifest == "" {
+		t.Fatal("expected non-empty compact manifest in dynamic mode")
+	}
+	manifestTokens := prompt.EstimateTokens(manifest)
+	t.Logf("compact manifest: %d bytes, ~%d tokens", len(manifest), manifestTokens)
+	if manifestTokens >= 300 {
+		t.Fatalf("compact manifest is %d tokens, exceeds 300-token guardrail:\n%s", manifestTokens, manifest)
+	}
+	if _, err := pipeline.Activate("devcouncil_git_status"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulating a second TUI turn: SyncDynamicMode(true) must retain activated tools.
+	pipeline.SyncDynamicMode(true)
+	foundGit := false
+	for _, s := range pipeline.ActiveSchemas() {
+		if s.Name == "devcouncil_git_status" {
+			foundGit = true
+		}
+	}
+	if !foundGit {
+		t.Fatal("SyncDynamicMode(true) did not retain devcouncil_git_status across turns")
 	}
 }

@@ -19,18 +19,27 @@ func TestActivatingAGroupGrowsTheOfferedSet(t *testing.T) {
 		t.Fatalf("dynamic mode offered %d of %d tools; it is not narrowing anything", before, all)
 	}
 
-	// The discovery pair must survive the narrowing, or nothing below is
-	// reachable in a real turn.
-	for _, name := range []string{"devcouncil_search_tools", "devcouncil_activate_tools"} {
-		found := false
-		for _, s := range f.pipe.ActiveSchemas() {
-			if s.Name == name {
-				found = true
-			}
+	// devcouncil_activate_tools must survive the narrowing, while
+	// devcouncil_search_tools, devcouncil_dev_inspect, and git tools stay
+	// deferred below the catalog threshold.
+	activeSet := map[string]bool{}
+	for _, s := range f.pipe.ActiveSchemas() {
+		activeSet[s.Name] = true
+	}
+	if !activeSet["devcouncil_activate_tools"] {
+		t.Fatal("devcouncil_activate_tools is not offered under dynamic mode; the set can never grow")
+	}
+	for _, deferred := range []string{"devcouncil_search_tools", "devcouncil_dev_inspect", "devcouncil_git_status", "devcouncil_git_commit"} {
+		if activeSet[deferred] {
+			t.Fatalf("%s should not be active initially in dynamic mode", deferred)
 		}
-		if !found {
-			t.Fatalf("%s is not offered under dynamic mode; the set can never grow", name)
-		}
+	}
+
+	// Below threshold the compact manifest lists deferred tools, and when the
+	// catalog exceeds the threshold devcouncil_search_tools becomes active too.
+	f.pipe.SetSearchToolThreshold(1)
+	if !f.pipe.SearchToolActive() {
+		t.Fatal("devcouncil_search_tools should be active when catalog exceeds threshold")
 	}
 
 	// Search must find something that is not currently offered.

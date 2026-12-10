@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -266,10 +267,11 @@ func TestActivationCannotWidenAFilteredStep(t *testing.T) {
 	}
 }
 
-// A refused call to a registered but inactive tool carries the registry's own
-// hint to activate it, when the model can act on it.
+// Calling an inactive registered tool in dynamic mode auto-activates it when
+// permitted by ReadOnly and CoreToolsOnly, and refuses it without activating
+// when disallowed or when discovery is not offered.
 func TestARefusedInactiveToolCarriesTheActivationHint(t *testing.T) {
-	t.Run("activation tool offered", func(t *testing.T) {
+	t.Run("permitted inactive tool auto-activates and runs with valid args", func(t *testing.T) {
 		h, _, ran := dynamicHarness(t, []replay.Turn{
 			toolTurn("c1", "specialized_tool", `{}`),
 			textTurn("done"),
@@ -278,10 +280,65 @@ func TestARefusedInactiveToolCarriesTheActivationHint(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := resultFor(t, h, "c1")
-		want := `registered but not currently active in context; call ` + tools.ActivateToolName +
-			` with {"tools": ["specialized_tool"]} to activate it`
-		if ran.Load() != 0 || !r.IsError || !strings.Contains(resultText(r), want) {
-			t.Fatalf("ran %d times; the model was shown %+v, want the registry's hint %q", ran.Load(), r, want)
+		if ran.Load() != 1 || r.IsError {
+			t.Fatalf("ran %d times; result=%+v, want 1 run and non-error", ran.Load(), r)
+		}
+		active := false
+		for _, s := range h.tools.ActiveSchemas() {
+			if s.Name == "specialized_tool" {
+				active = true
+			}
+		}
+		if !active {
+			t.Fatal("specialized_tool was not activated into the registry")
+		}
+	})
+
+	t.Run("missing required args activates tool and returns schema hint", func(t *testing.T) {
+		special := tools.Tool{
+			ReadOnly: true,
+			Schema: llm.ToolSchema{
+				InputSchema: json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}`),
+			},
+		}
+		h, _, ran := dynamicHarness(t, []replay.Turn{
+			toolTurn("c1", "specialized_tool", `{}`),
+			toolTurn("c2", "specialized_tool", `{"target":"foo"}`),
+			textTurn("done"),
+		}, nil, special, true)
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		r1 := resultFor(t, h, "c1")
+		if !r1.IsError || !strings.Contains(resultText(r1), "has been activated") || !strings.Contains(resultText(r1), `"required":["target"]`) {
+			t.Fatalf("first call expected activation + schema hint, got %+v", r1)
+		}
+		r2 := resultFor(t, h, "c2")
+		if r2.IsError || ran.Load() != 1 {
+			t.Fatalf("second call expected 1 run and success, got ran=%d result=%+v", ran.Load(), r2)
+		}
+	})
+
+	t.Run("prerequisites in Requires are also activated", func(t *testing.T) {
+		h, _, ran := dynamicHarness(t, []replay.Turn{
+			toolTurn("c1", "specialized_tool", `{}`),
+			textTurn("done"),
+		}, nil, tools.Tool{ReadOnly: true, Requires: []string{"prereq_tool"}}, true)
+		countingTool(t, h.tools, tools.Tool{
+			Schema: llm.ToolSchema{Name: "prereq_tool"}, ReadOnly: true, Extended: true, Group: "specialized",
+		})
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if ran.Load() != 1 {
+			t.Fatalf("specialized_tool ran %d times, want 1", ran.Load())
+		}
+		active := map[string]bool{}
+		for _, s := range h.tools.ActiveSchemas() {
+			active[s.Name] = true
+		}
+		if !active["specialized_tool"] || !active["prereq_tool"] {
+			t.Fatalf("expected specialized_tool and prereq_tool active, got %v", active)
 		}
 	})
 
@@ -299,7 +356,7 @@ func TestARefusedInactiveToolCarriesTheActivationHint(t *testing.T) {
 		}
 	})
 
-	t.Run("no hint when the activation tool was not offered", func(t *testing.T) {
+	t.Run("no activation when the activation tool was not offered", func(t *testing.T) {
 		h := build(t, []replay.Turn{
 			toolTurn("c1", "specialized_tool", `{}`),
 			textTurn("done"),
@@ -317,17 +374,41 @@ func TestARefusedInactiveToolCarriesTheActivationHint(t *testing.T) {
 		}
 	})
 
-	t.Run("read-only loop gets the generic text", func(t *testing.T) {
+	t.Run("read-only loop refuses mutating inactive tool without activating it", func(t *testing.T) {
 		h, _, ran := dynamicHarness(t, []replay.Turn{
 			toolTurn("c1", "specialized_tool", `{}`),
 			textTurn("done"),
-		}, func(c *Config) { c.ReadOnly = true }, tools.Tool{ReadOnly: true}, true)
+		}, func(c *Config) { c.ReadOnly = true }, tools.Tool{ReadOnly: false}, true)
 		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
 			t.Fatal(err)
 		}
 		got := resultText(resultFor(t, h, "c1"))
 		if ran.Load() != 0 || !strings.Contains(got, "not offered") {
 			t.Fatalf("ran %d times; the model was shown %q", ran.Load(), got)
+		}
+		for _, s := range h.tools.ActiveSchemas() {
+			if s.Name == "specialized_tool" {
+				t.Fatal("mutating tool was activated in a ReadOnly loop")
+			}
+		}
+	})
+
+	t.Run("core-only loop refuses extended inactive tool without activating it", func(t *testing.T) {
+		h, _, ran := dynamicHarness(t, []replay.Turn{
+			toolTurn("c1", "specialized_tool", `{}`),
+			textTurn("done"),
+		}, func(c *Config) { c.CoreToolsOnly = true }, tools.Tool{ReadOnly: true}, true)
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		got := resultText(resultFor(t, h, "c1"))
+		if ran.Load() != 0 || !strings.Contains(got, "not offered") {
+			t.Fatalf("ran %d times; the model was shown %q", ran.Load(), got)
+		}
+		for _, s := range h.tools.ActiveSchemas() {
+			if s.Name == "specialized_tool" {
+				t.Fatal("extended tool was activated in a CoreToolsOnly loop")
+			}
 		}
 	})
 }

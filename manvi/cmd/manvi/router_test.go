@@ -225,18 +225,34 @@ func TestBothDensitiesCarryTheEngineeringPrinciples(t *testing.T) {
 // instead of loading the right one.
 func TestDynamicToolsPromptTellsTheModelHowToLoadMore(t *testing.T) {
 	reg := routerRegistry(t, nil)
-	opts := PromptOptions{Provider: local.Name, TaskToolsOffered: true, DynamicTools: true}
+	manifest := "Deferred tools (group: names):\n  - git: devcouncil_git_status"
+	opts := PromptOptions{
+		Provider: local.Name, TaskToolsOffered: true, DynamicTools: true,
+		ToolManifest: manifest, SearchToolOffered: false,
+	}
 	text, _, faults := assemblePromptReported(reg, opts)
 	if len(faults) != 0 {
 		t.Fatalf("%v", faults)
 	}
-	for _, want := range []string{"devcouncil_search_tools", "devcouncil_activate_tools", "working set"} {
+	for _, want := range []string{"devcouncil_activate_tools", "working set", manifest} {
 		if !strings.Contains(text, want) {
 			t.Errorf("dynamic prompt does not mention %q", want)
 		}
 	}
+	if strings.Contains(text, "devcouncil_search_tools") {
+		t.Error("dynamic prompt mentioned devcouncil_search_tools when SearchToolOffered is false")
+	}
 	if strings.Contains(text, "A tool that is not listed does not exist") {
 		t.Error("the dynamic prompt still claims unlisted tools do not exist, which is false when the set can grow")
+	}
+
+	opts.SearchToolOffered = true
+	withSearch, _, faults := assemblePromptReported(reg, opts)
+	if len(faults) != 0 {
+		t.Fatalf("%v", faults)
+	}
+	if !strings.Contains(withSearch, "devcouncil_search_tools") {
+		t.Error("dynamic prompt omitted devcouncil_search_tools when SearchToolOffered is true")
 	}
 }
 

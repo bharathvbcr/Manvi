@@ -1284,15 +1284,15 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, bool, error) {
 	coreOnly := coreToolsOnly(h.reg, at.provider.Name())
 	dynamic := dynamicToolsEnabled(h.reg, at.provider.Name())
-	if dynamic {
-		s.pipeline.EnableDynamic()
-	}
+	s.pipeline.SyncDynamicMode(dynamic)
 	subRunner, caps := harnessFor(s.pipeline)
 	promptOpts := PromptOptions{
 		Provider:           at.provider.Name(),
 		TaskToolsOffered:   taskToolsOffered(s.pipeline, coreOnly),
 		BatchOffered:       batchToolOffered(s.pipeline, coreOnly),
 		DynamicTools:       dynamic,
+		ToolManifest:       s.pipeline.InactiveManifest(),
+		SearchToolOffered:  s.pipeline.SearchToolActive(),
 		ActiveGroups:       s.pipeline.ActiveGroups(),
 		CodeMapAvailable:   codeMapAvailable(caps, s.pipeline, dynamic, coreOnly),
 		DocLookupAvailable: caps.DocLookup,

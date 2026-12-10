@@ -126,10 +126,11 @@ func TestHeadlessRunOffersTheWorkToolsAndChatOnlyOffersNone(t *testing.T) {
 		}
 	}
 
-	// The default dynamic profile: not on the first request, found by search.
+	// The default dynamic profile: board tools are deferred, listed in the
+	// compact manifest, and expanded in one step via devcouncil_activate_tools.
 	dynamic := &e2eModel{reply: func(turn int) (map[string]any, string) {
 		if turn == 1 {
-			return toolCall("devcouncil_search_tools", map[string]any{"query": "work_create_item"})
+			return toolCall("devcouncil_activate_tools", map[string]any{"tools": []string{"work_create_item"}})
 		}
 		return map[string]any{"content": "ok"}, "stop"
 	}}
@@ -138,17 +139,18 @@ func TestHeadlessRunOffersTheWorkToolsAndChatOnlyOffersNone(t *testing.T) {
 	}
 	seen := dynamic.seen()
 	if len(seen) < 2 {
-		t.Fatalf("the dynamic run made %d request(s), want the search and its follow-up", len(seen))
+		t.Fatalf("the dynamic run made %d request(s), want the activation and its follow-up", len(seen))
 	}
 	first := e2eOffered(seen[0])
-	if !first["devcouncil_search_tools"] {
-		t.Fatal("the dynamic profile did not offer devcouncil_search_tools; the board tools would be undiscoverable")
+	if !first["devcouncil_activate_tools"] {
+		t.Fatal("the dynamic profile did not offer devcouncil_activate_tools; the board tools would be undiscoverable")
 	}
 	if held := workToolsIn(first); len(held) != 0 {
 		t.Errorf("the dynamic profile offered %v up front; the board tools are Extended", held)
 	}
-	if !strings.Contains(marshal(t, seen[1].Messages), "work_create_item") {
-		t.Errorf("searching for work_create_item found nothing, so a dynamic session cannot reach the board:\n%s", marshal(t, seen[1].Messages))
+	second := e2eOffered(seen[1])
+	if !second["work_create_item"] {
+		t.Errorf("activating work_create_item did not offer it on the next step; offered work tools: %v", workToolsIn(second))
 	}
 
 	// --chat-only offers the model no tools at all, board tools included.

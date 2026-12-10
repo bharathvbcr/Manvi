@@ -46,6 +46,13 @@ type PromptOptions struct {
 	// tool, which is the failure llm.local.core_tools_only was measured
 	// producing (0/32 on tasks needing an omitted tool, never once declining).
 	DynamicTools bool
+	// ToolManifest is the compact, sorted summary of inactive tools grouped by
+	// capability (from tools.Registry.InactiveManifest), injected into
+	// tool-discovery when DynamicTools is true.
+	ToolManifest string
+	// SearchToolOffered reports whether devcouncil_search_tools is active
+	// (only when the catalog exceeds the configured size threshold).
+	SearchToolOffered bool
 	// ActiveGroups names the tool groups the model can actually reach this
 	// turn, from tools.Registry.ActiveGroups. Guidance for a group the model
 	// does not hold is context spent on a capability that is not there.
@@ -423,7 +430,7 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 		// rest can be fetched reaches for the nearest listed tool instead of
 		// the right one.
 		r.Vary("tool-discovery", 46, true, func(prompt.RouterConfig) string {
-			return toolDiscoverySection()
+			return toolDiscoverySection(opts.ToolManifest, opts.SearchToolOffered)
 		})
 	}
 	r.Vary("working-method", 50, false,
@@ -709,15 +716,22 @@ func toolContractSection(dynamic, codeMap bool) string {
 // It is the other half of dynamic loading. Narrowing the set without it does
 // not make a model ask for what is missing; it makes it answer with what is
 // present, which is how "which task next?" gets answered by list_dir.
-func toolDiscoverySection() string {
-	return "Loading more tools:\n" +
-		"  - The listed tools are a working set. Task lifecycle, code-graph navigation,\n" +
-		"    sub-agents, artifacts and MCP tools exist but are not loaded yet.\n" +
-		"  - devcouncil_search_tools finds them by keyword or group and costs no context.\n" +
-		"  - devcouncil_activate_tools loads them by name or by group — task, nav, subagent,\n" +
-		"    artifact, mcp — and they are callable from the next step onward.\n" +
-		"  - When no listed tool does what the step needs, search and activate. Do not\n" +
-		"    substitute the closest listed tool, and do not report the work impossible."
+func toolDiscoverySection(manifest string, searchOffered bool) string {
+	var b strings.Builder
+	b.WriteString("Loading more tools:\n" +
+		"  - The listed tools are a working set; deferred tools can be expanded on demand.\n" +
+		"  - Call devcouncil_activate_tools with tool or group names (e.g. git, task, nav,\n" +
+		"    subagent, artifact, mcp) to load their full schemas in one step, or call a\n" +
+		"    listed deferred tool directly when its arguments are simple.\n")
+	if searchOffered {
+		b.WriteString("  - devcouncil_search_tools searches the catalog by keyword or group.\n")
+	}
+	b.WriteString("  - When no listed tool does what the step needs, activate the right one. Do not\n" +
+		"    substitute the closest listed tool, and do not report the work impossible.")
+	if manifest != "" {
+		b.WriteString("\n" + manifest)
+	}
+	return b.String()
 }
 
 // workingMethodSection gives the shape of a turn and, importantly, its end.

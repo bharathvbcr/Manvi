@@ -27,6 +27,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -751,27 +752,18 @@ func (l *Loop) schemas() []llm.ToolSchema {
 	if l.tools == nil {
 		return nil
 	}
-	if l.tools.IsDynamic() {
-		switch {
-		case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
-			return l.tools.ActiveCoreReadOnlySchemas()
-		case l.cfg.ReadOnly:
-			return l.tools.ActiveReadOnlySchemas()
-		case l.cfg.CoreToolsOnly:
-			return l.tools.ActiveCoreSchemas()
-		default:
-			return l.tools.ActiveSchemas()
-		}
-	}
+	// Active*Schemas handles both dynamic mode (only active tools) and static
+	// mode (all non-discovery tools), so discovery tools stay hidden when
+	// dynamic mode is off.
 	switch {
 	case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
-		return l.tools.CoreReadOnlySchemas()
+		return l.tools.ActiveCoreReadOnlySchemas()
 	case l.cfg.ReadOnly:
-		return l.tools.ReadOnlySchemas()
+		return l.tools.ActiveReadOnlySchemas()
 	case l.cfg.CoreToolsOnly:
-		return l.tools.CoreSchemas()
+		return l.tools.ActiveCoreSchemas()
 	default:
-		return l.tools.Schemas()
+		return l.tools.ActiveSchemas()
 	}
 }
 
@@ -1423,6 +1415,10 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 	repeat := l.repeats.seen(call.Name, call.Arguments)
 	switch {
 	case !l.allows(call.Name):
+		if autoRes, handled := l.tryAutoActivate(ctx, out, tally, call); handled {
+			result = autoRes
+			break
+		}
 		// The registry knows more tools than a step offers: a chat-only run
 		// offers none, a read-only or core-only loop offers a filtered set, a
 		// dynamic registry offers what is active. A provider that builds a
@@ -1598,6 +1594,81 @@ func (l *Loop) allows(name string) bool {
 		}
 	}
 	return false
+}
+
+// tryAutoActivate handles a direct call to a registered inactive tool in
+// dynamic mode when discovery is offered and the tool is permitted by the
+// loop's ReadOnly and CoreToolsOnly constraints. It activates the tool (and
+// its Requires prerequisites) in one step, then either runs it through the
+// full guarded pipeline (preserving policy gates and task lease checks) when
+// arguments satisfy the schema's required fields, or returns the activated
+// schema hint so the model can retry on the next step.
+func (l *Loop) tryAutoActivate(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, bool) {
+	if l.offered == nil || l.tools == nil {
+		return tools.Result{}, false
+	}
+	if _, canActivate := l.offered[tools.ActivateToolName]; !canActivate {
+		return tools.Result{}, false
+	}
+	if _, withheld := l.candidates[call.Name]; withheld {
+		return tools.Result{}, false
+	}
+	schema, ok := l.tools.CanAutoActivate(call.Name, l.cfg.ReadOnly, l.cfg.CoreToolsOnly)
+	if !ok {
+		return tools.Result{}, false
+	}
+	if _, err := l.tools.Activate(call.Name); err != nil {
+		return tools.Result{}, false
+	}
+	if reason := validateAutoActivateArgs(schema.InputSchema, call.Arguments); reason != "" {
+		schemaText := string(schema.InputSchema)
+		if schemaText == "" {
+			schemaText = `{}`
+		}
+		return tools.Result{
+			IsError: true,
+			Text: fmt.Sprintf("tool %q has been activated into context, but %s. Call it again with arguments matching schema: %s",
+				boundField(call.Name), reason, schemaText),
+		}, true
+	}
+	res := l.tools.Run(ctx, tools.Call{
+		ID: call.ID, Name: call.Name, Arguments: call.Arguments,
+	})
+	l.account(out, tally, call.Name, res)
+	return res, true
+}
+
+// validateAutoActivateArgs checks that raw arguments are a JSON object (or
+// empty when no required fields exist) containing every key listed in the
+// schema's top-level "required" array. Returns "" when valid.
+func validateAutoActivateArgs(inputSchema, rawArgs json.RawMessage) string {
+	var spec struct {
+		Required []string `json:"required"`
+	}
+	if len(inputSchema) > 0 {
+		_ = json.Unmarshal(inputSchema, &spec)
+	}
+	trimmed := strings.TrimSpace(string(rawArgs))
+	if trimmed == "" {
+		if len(spec.Required) > 0 {
+			return fmt.Sprintf("missing required argument(s): %s", strings.Join(spec.Required, ", "))
+		}
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(rawArgs, &obj); err != nil || obj == nil {
+		return "arguments must be a JSON object"
+	}
+	var missing []string
+	for _, req := range spec.Required {
+		if _, exists := obj[req]; !exists {
+			missing = append(missing, req)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Sprintf("missing required argument(s): %s", strings.Join(missing, ", "))
+	}
+	return ""
 }
 
 // notOfferedText is what the model is told about a call it was not allowed to

@@ -44,6 +44,7 @@ import (
 // Group constants for logical categorization of tools.
 const (
 	GroupCore     = "core"
+	GroupGit      = "git"
 	GroupTask     = "task"
 	GroupNav      = "nav"
 	GroupSubagent = "subagent"
@@ -315,11 +316,12 @@ type PostExecute struct {
 
 // Registry holds tools and runs the pipeline.
 type Registry struct {
-	mu          sync.RWMutex
-	tools       map[string]Tool
-	active      map[string]bool
-	dynamicMode bool
-	bus         *bus.Bus
+	mu              sync.RWMutex
+	tools           map[string]Tool
+	active          map[string]bool
+	dynamicMode     bool
+	searchThreshold int
+	bus             *bus.Bus
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -397,14 +399,68 @@ func (r *Registry) Register(t Tool) error {
 		return fmt.Errorf("tools: %q has no handler", t.Schema.Name)
 	}
 	r.tools[t.Schema.Name] = t
-	if r.dynamicMode && (!t.Extended || t.Group == GroupCore) {
-		r.active[t.Schema.Name] = true
+	if r.dynamicMode {
+		if r.shouldInitiallyActivateLocked(t) {
+			r.active[t.Schema.Name] = true
+		}
+		if len(r.tools) > r.effectiveSearchThresholdLocked() {
+			if _, ok := r.tools[SearchToolName]; ok {
+				r.active[SearchToolName] = true
+			}
+		}
 	}
 	return nil
 }
 
+// effectiveSearchThresholdLocked returns the catalog size above which
+// devcouncil_search_tools is offered in dynamic mode.
+func (r *Registry) effectiveSearchThresholdLocked() int {
+	if r.searchThreshold > 0 {
+		return r.searchThreshold
+	}
+	return DefaultSearchToolThreshold
+}
+
+// SetSearchToolThreshold configures the catalog size threshold above which
+// devcouncil_search_tools is activated in dynamic mode. Values <= 0 reset to
+// DefaultSearchToolThreshold.
+func (r *Registry) SetSearchToolThreshold(threshold int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.searchThreshold = threshold
+	if r.dynamicMode {
+		r.syncSearchToolLocked()
+	}
+}
+
+func (r *Registry) shouldInitiallyActivateLocked(t Tool) bool {
+	if t.Extended {
+		return false
+	}
+	if t.Schema.Name == SearchToolName {
+		return len(r.tools) > r.effectiveSearchThresholdLocked()
+	}
+	return true
+}
+
+func (r *Registry) syncSearchToolLocked() {
+	if _, ok := r.tools[SearchToolName]; !ok {
+		return
+	}
+	if len(r.tools) > r.effectiveSearchThresholdLocked() {
+		r.active[SearchToolName] = true
+	} else {
+		delete(r.active, SearchToolName)
+	}
+}
+
+func isDiscoveryTool(name string) bool {
+	return name == ActivateToolName || name == SearchToolName
+}
+
 // EnableDynamic turns on dynamic tool activation mode and activates the initial set of tools.
-// If initial is empty, defaults to activating all non-extended (or GroupCore) tools.
+// If initial is empty, defaults to activating all non-extended tools (with
+// devcouncil_search_tools gated on the catalog size threshold).
 func (r *Registry) EnableDynamic(initial ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -413,7 +469,7 @@ func (r *Registry) EnableDynamic(initial ...string) {
 
 	if len(initial) == 0 {
 		for name, t := range r.tools {
-			if !t.Extended || t.Group == GroupCore {
+			if r.shouldInitiallyActivateLocked(t) {
 				r.active[name] = true
 			}
 		}
@@ -434,19 +490,42 @@ func (r *Registry) IsDynamic() bool {
 	return r.dynamicMode
 }
 
-// SetDynamicMode explicitly enables or disables dynamic mode.
-func (r *Registry) SetDynamicMode(enabled bool) {
+// SyncDynamicMode transitions dynamic mode to enabled without discarding
+// already-activated tools when dynamic mode remains on across turns. Turning
+// dynamic mode off disables it cleanly so discovery tools are hidden.
+func (r *Registry) SyncDynamicMode(enabled bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.dynamicMode = enabled
-	if enabled && len(r.active) == 0 {
+	if !enabled {
+		r.dynamicMode = false
+		return
+	}
+	r.dynamicMode = true
+	if len(r.active) == 0 {
 		for name, t := range r.tools {
-			if !t.Extended || t.Group == GroupCore {
+			if r.shouldInitiallyActivateLocked(t) {
 				r.active[name] = true
 			}
 		}
 		r.resolveDependenciesLocked()
+	} else if len(r.tools) > r.effectiveSearchThresholdLocked() {
+		if _, ok := r.tools[SearchToolName]; ok {
+			r.active[SearchToolName] = true
+		}
 	}
+}
+
+// SetDynamicMode explicitly enables or disables dynamic mode.
+func (r *Registry) SetDynamicMode(enabled bool) {
+	r.SyncDynamicMode(enabled)
+}
+
+// SearchToolActive reports whether devcouncil_search_tools is currently active
+// in dynamic mode.
+func (r *Registry) SearchToolActive() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.dynamicMode && r.active[SearchToolName]
 }
 
 // Activate marks named tools or entire tool groups as active in the offered set.
@@ -553,12 +632,12 @@ func (r *Registry) CoreReadOnlySchemas() []llm.ToolSchema {
 }
 
 // ActiveSchemas returns schemas of all active tools when dynamic mode is on,
-// or all schemas when dynamic mode is off, sorted deterministically by name.
+// or all non-discovery schemas when dynamic mode is off, sorted deterministically by name.
 func (r *Registry) ActiveSchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return true })
+		return r.schemasLocked(func(t Tool) bool { return !isDiscoveryTool(t.Schema.Name) })
 	}
 	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] })
 }
@@ -568,7 +647,7 @@ func (r *Registry) ActiveCoreSchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return !t.Extended })
+		return r.schemasLocked(func(t Tool) bool { return !t.Extended && !isDiscoveryTool(t.Schema.Name) })
 	}
 	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended })
 }
@@ -578,7 +657,7 @@ func (r *Registry) ActiveReadOnlySchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly })
+		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly && !isDiscoveryTool(t.Schema.Name) })
 	}
 	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && t.ReadOnly })
 }
@@ -588,9 +667,105 @@ func (r *Registry) ActiveCoreReadOnlySchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
-		return r.schemasLocked(func(t Tool) bool { return !t.Extended && t.ReadOnly })
+		return r.schemasLocked(func(t Tool) bool { return !t.Extended && t.ReadOnly && !isDiscoveryTool(t.Schema.Name) })
 	}
 	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended && t.ReadOnly })
+}
+
+// maxManifestBytes bounds InactiveManifest so it stays well under 300 tokens
+// (~4 bytes/token -> ~1000 bytes) even when large MCP toolsets are attached.
+const maxManifestBytes = 1000
+
+// InactiveManifest returns a compact, deterministic, alphabetically sorted
+// summary of inactive tools grouped by capability without parameter schemas.
+// Returns "" when dynamic mode is off or no deferred tools remain inactive.
+func (r *Registry) InactiveManifest() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.dynamicMode {
+		return ""
+	}
+	hideSearch := len(r.tools) <= r.effectiveSearchThresholdLocked()
+	byGroup := map[string][]string{}
+	for name, t := range r.tools {
+		if r.active[name] {
+			continue
+		}
+		if name == ActivateToolName || (hideSearch && name == SearchToolName) {
+			continue
+		}
+		group := t.Group
+		if group == "" {
+			group = "other"
+		}
+		byGroup[group] = append(byGroup[group], name)
+	}
+	if len(byGroup) == 0 {
+		return ""
+	}
+	groups := make([]string, 0, len(byGroup))
+	for g := range byGroup {
+		groups = append(groups, g)
+	}
+	sort.Strings(groups)
+
+	var b strings.Builder
+	b.WriteString("Deferred tools (group: names):")
+	omitted := 0
+	for _, g := range groups {
+		names := byGroup[g]
+		sort.Strings(names)
+		line := "\n  - " + g + ": " + strings.Join(names, ", ")
+		if b.Len()+len(line) <= maxManifestBytes {
+			b.WriteString(line)
+			continue
+		}
+		// Fit as many sorted names from this group as the byte cap allows.
+		prefix := "\n  - " + g + ": "
+		if b.Len()+len(prefix)+len(names[0]) > maxManifestBytes {
+			omitted += len(names)
+			continue
+		}
+		b.WriteString(prefix)
+		for i, n := range names {
+			sep := ""
+			if i > 0 {
+				sep = ", "
+			}
+			if b.Len()+len(sep)+len(n) > maxManifestBytes {
+				omitted += len(names) - i
+				break
+			}
+			b.WriteString(sep)
+			b.WriteString(n)
+		}
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, "\n  - (+%d more deferred tools)", omitted)
+	}
+	return b.String()
+}
+
+// CanAutoActivate reports whether name is a registered inactive tool in dynamic
+// mode that is permitted under the caller's ReadOnly and CoreToolsOnly filters,
+// returning its schema when auto-activation is allowed.
+func (r *Registry) CanAutoActivate(name string, readOnly, coreOnly bool) (llm.ToolSchema, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.dynamicMode {
+		return llm.ToolSchema{}, false
+	}
+	t, ok := r.tools[name]
+	if !ok || r.active[name] {
+		return llm.ToolSchema{}, false
+	}
+	if readOnly && !t.ReadOnly {
+		return llm.ToolSchema{}, false
+	}
+	if coreOnly && t.Extended {
+		return llm.ToolSchema{}, false
+	}
+	return t.Schema, true
 }
 
 func (r *Registry) schemasLocked(filter func(Tool) bool) []llm.ToolSchema {
@@ -715,11 +890,12 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := &Registry{
-		tools:       make(map[string]Tool, len(r.tools)),
-		active:      make(map[string]bool, len(r.active)),
-		dynamicMode: r.dynamicMode,
-		bus:         r.bus,
-		scrub:       r.scrub,
+		tools:           make(map[string]Tool, len(r.tools)),
+		active:          make(map[string]bool, len(r.active)),
+		dynamicMode:     r.dynamicMode,
+		searchThreshold: r.searchThreshold,
+		bus:             r.bus,
+		scrub:           r.scrub,
 	}
 	for name, t := range r.tools {
 		if keep(t) {
@@ -739,10 +915,11 @@ func (r *Registry) CloneEmpty() *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return &Registry{
-		tools:  make(map[string]Tool, len(r.tools)),
-		active: make(map[string]bool, len(r.active)),
-		bus:    r.bus,
-		scrub:  r.scrub,
+		tools:           make(map[string]Tool, len(r.tools)),
+		active:          make(map[string]bool, len(r.active)),
+		searchThreshold: r.searchThreshold,
+		bus:             r.bus,
+		scrub:           r.scrub,
 	}
 }
 
@@ -775,6 +952,7 @@ func (r *Registry) CopyModeFrom(src *Registry) {
 	}
 	src.mu.RLock()
 	dyn := src.dynamicMode
+	threshold := src.searchThreshold
 	active := make(map[string]bool, len(src.active))
 	for k, v := range src.active {
 		if v {
@@ -786,6 +964,7 @@ func (r *Registry) CopyModeFrom(src *Registry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.dynamicMode = dyn
+	r.searchThreshold = threshold
 	if dyn {
 		r.active = make(map[string]bool, len(active))
 		for k := range active {
@@ -1169,8 +1348,13 @@ func (r *Registry) Batchable(name string) bool {
 }
 
 // ActivateToolName is the tool a model calls to activate others in dynamic mode.
-// The inactive-tool message names it, so the name has one owner here.
-const ActivateToolName = "devcouncil_activate_tools"
+// SearchToolName is the catalog search tool, hidden in dynamic mode unless the
+// catalog exceeds DefaultSearchToolThreshold (or Registry.SetSearchToolThreshold).
+const (
+	ActivateToolName           = "devcouncil_activate_tools"
+	SearchToolName             = "devcouncil_search_tools"
+	DefaultSearchToolThreshold = 60
+)
 
 func inactiveMessage(tool Tool) string {
 	return fmt.Sprintf("tool %q (group %q) is registered but not currently active in context; call %s with {\"tools\": [%q]} to activate it",

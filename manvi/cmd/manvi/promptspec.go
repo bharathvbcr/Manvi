@@ -73,11 +73,12 @@ func harnessFlagDefs() []flags.Def {
 			"same for the local provider alone; either one turns it on. Operator scope: never read from the " +
 			"repository's config.yaml.",
 	}, {
-		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
-		Description: "Start every provider from the core tool set and let the model load the rest on demand with " +
-			"devcouncil_search_tools and devcouncil_activate_tools, instead of sending every schema each request. " +
-			"llm.local.dynamic_tools does the same for the local provider alone (and defaults on there); either " +
-			"one turns it on. Operator scope: never read from the repository's config.yaml.",
+		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "true", Mutable: flags.HumanOnly,
+		Description: "Start every provider from the core tool set with a compact deferred-tool manifest and let " +
+			"the model load the rest on demand with devcouncil_activate_tools (or direct invocation), instead " +
+			"of sending every schema each request. Set to false to disable dynamic mode and send all tool " +
+			"schemas up front. llm.local.dynamic_tools overrides this for the local provider alone. Operator " +
+			"scope: never read from the repository's config.yaml.",
 	}, {
 		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
