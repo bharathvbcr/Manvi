@@ -507,3 +507,92 @@ func TestNewLoopRefusesAnUnknownSerialLookupMode(t *testing.T) {
 		t.Errorf("an unknown mode was accepted: %v", err)
 	}
 }
+
+// Stringified JSON object arguments in devcouncil_batch are unwrapped once;
+// triple-encoded strings, plain strings, empty strings, and non-object values
+// are refused before dispatch.
+func TestBatchUnwrapsStringifiedObjectArgsOnce(t *testing.T) {
+	t.Run("single-wrapped object dispatches unwrapped", func(t *testing.T) {
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"probe","args":"{\"path\":\"a.go\"}"}]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		var gotArgs string
+		registerBatchable(t, h, "probe", func(_ context.Context, call tools.Call) tools.Result {
+			gotArgs = string(call.Arguments)
+			return tools.Result{Text: "ok"}
+		})
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if gotArgs != `{"path":"a.go"}` {
+			t.Fatalf("inner tool received %q, want %q", gotArgs, `{"path":"a.go"}`)
+		}
+		if text := toolResults(t, h)["b1"]; !strings.Contains(text, "ok") || strings.Contains(text, "refused") {
+			t.Fatalf("unexpected batch result:\n%s", text)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"triple-encoded string", `"\"{\\\"path\\\":\\\"a.go\\\"}\""`},
+		{"plain string", `"not an object"`},
+		{"empty string", `""`},
+		{"stringified array", `"[1,2]"`},
+		{"number", `42`},
+		{"array", `[1,2]`},
+		{"null", `null`},
+	} {
+		t.Run("refuses "+tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"calls":[{"tool":"probe","args":%s}]}`, tc.args)
+			h := build(t, []replay.Turn{
+				toolTurn("b1", tools.BatchToolName, payload),
+				textTurn("done"),
+			}, nil)
+			withBatch(t, h)
+			var ran atomic.Int32
+			registerBatchable(t, h, "probe", func(context.Context, tools.Call) tools.Result {
+				ran.Add(1)
+				return tools.Result{Text: "ran"}
+			})
+			if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+				t.Fatal(err)
+			}
+			if ran.Load() != 0 {
+				t.Fatalf("%s ran %d time(s), want 0", tc.name, ran.Load())
+			}
+			if text := toolResults(t, h)["b1"]; !strings.Contains(text, "refused, not run") {
+				t.Fatalf("expected refusal in batch result:\n%s", text)
+			}
+		})
+	}
+}
+
+// Mixing object and equivalent single-wrapped args in a batch shares the same
+// repeat-ledger entry so stringifying cannot bypass RepeatLimit.
+func TestBatchRepeatLedgerNormalizesStringifiedArgs(t *testing.T) {
+	objCall := `{"tool":"probe","args":{"path":"a.go"}}`
+	strCall := `{"tool":"probe","args":"{\"path\":\"a.go\"}"}`
+	h := build(t, []replay.Turn{
+		toolTurn("b1", tools.BatchToolName, fmt.Sprintf(`{"calls":[%s,%s,%s,%s]}`, objCall, strCall, objCall, strCall)),
+		textTurn("done"),
+	}, nil)
+	withBatch(t, h)
+	var ran atomic.Int32
+	registerBatchable(t, h, "probe", func(context.Context, tools.Call) tools.Result {
+		ran.Add(1)
+		return tools.Result{Text: "same"}
+	})
+	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+		t.Fatal(err)
+	}
+	if got := ran.Load(); got != RepeatLimit {
+		t.Fatalf("equivalent object/stringified calls ran %d times, want %d", got, RepeatLimit)
+	}
+	if !strings.Contains(toolResults(t, h)["b1"], "already made") {
+		t.Error("expected repeat refusal in batch result")
+	}
+}

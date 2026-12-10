@@ -321,8 +321,21 @@ func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Val
 	case !l.allows(name):
 		return args, l.notOfferedText(name)
 	}
-	if len(args) == 0 {
+	trimmed := strings.TrimSpace(string(args))
+	if trimmed == "" {
 		args = jsontext.Value("{}")
+	} else {
+		if trimmed[0] == '"' {
+			var inner string
+			if err := json.Unmarshal([]byte(trimmed), &inner); err != nil {
+				return args, "args must be a JSON object"
+			}
+			trimmed = strings.TrimSpace(inner)
+		}
+		if len(trimmed) == 0 || trimmed[0] != '{' || !jsontext.Value(trimmed).IsValid() {
+			return args, "args must be a JSON object"
+		}
+		args = jsontext.Value(trimmed)
 	}
 	// The same ledger a top-level call is counted in, so a container is not a
 	// way round the repeat refusal.

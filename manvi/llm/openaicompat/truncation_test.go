@@ -374,6 +374,116 @@ func TestAValidCallIsNotMarkedRepaired(t *testing.T) {
 	}
 }
 
+// TestRepairUnwrapsStringifiedObjectArgumentsOnce verifies that a JSON string
+// literal holding a JSON object is unwrapped once and marked repaired, while
+// triple-encoded payloads, plain strings, empty JSON strings, and non-object
+// JSON stay rejected without marking ArgumentsRepaired.
+func TestRepairUnwrapsStringifiedObjectArgumentsOnce(t *testing.T) {
+	t.Run("single-wrapped object", func(t *testing.T) {
+		resp, err := callArguments(t, `"{\"pattern\":\"foo\"}"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("malformed = %+v, want none", resp.Malformed)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 {
+			t.Fatalf("calls = %d, want 1", len(calls))
+		}
+		var got map[string]any
+		if err := json.Unmarshal(calls[0].Arguments, &got); err != nil {
+			t.Fatalf("unmarshal %s: %v", calls[0].Arguments, err)
+		}
+		if got["pattern"] != "foo" {
+			t.Fatalf("arguments = %s", calls[0].Arguments)
+		}
+		if !resp.Decoding.ArgumentsRepaired || resp.Decoding.Clean() {
+			t.Fatalf("unwrapped call must record ArgumentsRepaired: %+v", resp.Decoding)
+		}
+	})
+
+	t.Run("single-wrapped object with repairable inner json", func(t *testing.T) {
+		resp, err := callArguments(t, `"{\"pattern\":\"foo\",\"flag\":True,}"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("malformed = %+v, want none", resp.Malformed)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 {
+			t.Fatalf("calls = %d, want 1", len(calls))
+		}
+		var got map[string]any
+		if err := json.Unmarshal(calls[0].Arguments, &got); err != nil {
+			t.Fatalf("unmarshal %s: %v", calls[0].Arguments, err)
+		}
+		if got["pattern"] != "foo" || got["flag"] != true {
+			t.Fatalf("arguments = %s", calls[0].Arguments)
+		}
+		if !resp.Decoding.ArgumentsRepaired || resp.Decoding.Clean() {
+			t.Fatalf("unwrapped+repaired call must record ArgumentsRepaired: %+v", resp.Decoding)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"triple-encoded string", `"\"{\\\"pattern\\\":\\\"foo\\\"}\""`},
+		{"plain string", `"not an object"`},
+		{"empty JSON string", `""`},
+		{"whitespace JSON string", `"   "`},
+		{"stringified array", `"[1,2]"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := callArguments(t, tc.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls := resp.Message.ToolCalls(); len(calls) != 0 {
+				t.Fatalf("calls = %d (%s), want 0", len(calls), calls[0].Arguments)
+			}
+			if len(resp.Malformed) != 1 {
+				t.Fatalf("malformed = %+v, want 1", resp.Malformed)
+			}
+			if resp.Decoding.ArgumentsRepaired {
+				t.Fatalf("rejected stringified call must not set ArgumentsRepaired: %+v", resp.Decoding)
+			}
+		})
+	}
+
+	t.Run("max_tokens bypasses unwrapping", func(t *testing.T) {
+		frame, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+			"delta": map[string]any{"tool_calls": []any{map[string]any{
+				"index": 0, "id": "c1", "function": map[string]any{"name": "grep", "arguments": `"{\"pattern\":\"foo\"}"`}}}},
+			"finish_reason": "length"}}})
+		url, _ := serveBodies(t, "data: "+string(frame)+"\n\ndata: [DONE]\n\n")
+		resp, err := settle(t, adapterAt(url, nil), offered("grep"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if calls := resp.Message.ToolCalls(); len(calls) != 0 {
+			t.Fatalf("max_tokens response dispatched a call: %s", calls[0].Arguments)
+		}
+		if len(resp.Malformed) != 1 {
+			t.Fatalf("malformed = %+v, want 1", resp.Malformed)
+		}
+		if resp.Decoding.ArgumentsRepaired {
+			t.Fatalf("max_tokens response must bypass sanitizeJSONArgumentsReport: %+v", resp.Decoding)
+		}
+	})
+
+	t.Run("fallback refuses triple-encoded arguments", func(t *testing.T) {
+		payload := `<tool_call>{"name":"grep","arguments":"\"{\\\"pattern\\\":\\\"foo\\\"}\""}</tool_call>`
+		_, calls, _ := extractFallbackToolCalls(payload, offered("grep"))
+		if len(calls) != 0 {
+			t.Fatalf("fallback unwrapped twice and recovered %d call(s): %s", len(calls), calls[0].Arguments)
+		}
+	})
+}
+
 func FuzzRepairNeverRewritesAStringValue(f *testing.F) {
 	for _, seed := range []string{"a,]", ",}", ", ]", ",\n}", "plain", `q"uote,}`, "\\,]", "日本,]語", ""} {
 		f.Add(seed)
