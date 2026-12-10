@@ -68,13 +68,23 @@ func (r *Registry) readRefusal(rel string) string { return readRefusalAt(r.deps.
 // one judgement, so a caller that only needs a gated reader (a host op reading
 // a spec) cannot judge a path more leniently than read_file does.
 func readRefusalAt(root, rel string) string {
-	switch policy.ClassifyRead(root, rel) {
-	case policy.ReadOutsideRoot:
+	class := policy.ClassifyRead(root, rel)
+	if class == policy.ReadOutsideRoot {
 		return ruleOutsideRoot
-	case policy.ReadSecretPath:
+	}
+	aliased := len(aliasedPaths(root, []string{rel})) > 0
+	if class == policy.ReadSecretPath {
+		// policy also refuses a file that shares its inode with a credential's
+		// name (or whose other names it cannot see) under the secret-read rule.
+		// When the name asked for is not itself a credential spelling and the
+		// file is a hard link, that verdict came from the link, and the rule
+		// that says so is the aliased one: its name is not what marks it.
+		if aliased && !policy.SecretPathSpelling(rel) {
+			return ruleAliasedRead
+		}
 		return string(policy.RuleSecretRead)
 	}
-	if len(aliasedPaths(root, []string{rel})) > 0 {
+	if aliased {
 		return ruleAliasedRead
 	}
 	return ""
