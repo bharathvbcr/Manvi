@@ -165,17 +165,14 @@ func TestWriteDoesNotWaitOnAHungImpactLookup(t *testing.T) {
 	start := time.Now()
 	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
 	elapsed := time.Since(start)
-	t.Logf("write with a hung impact lookup returned after %s", elapsed)
+	t.Logf("write with a hung impact stub returned after %s", elapsed)
 	if res.IsError {
 		t.Fatalf("write refused: %s", res.Text)
 	}
-	if elapsed > writeImpactTimeout+5*time.Second {
-		t.Errorf("write waited %s on the impact lookup, bound is %s", elapsed, writeImpactTimeout)
+	if elapsed > 2*time.Second {
+		t.Errorf("write waited %s; writes must not run synchronous devmap impact", elapsed)
 	}
-	if !strings.Contains(res.Text, "impact check did not run") || !strings.Contains(res.Text, "unknown") {
-		t.Errorf("a write whose impact lookup did not finish does not say impact is unknown:\n%s", res.Text)
-	}
-	if strings.Contains(res.Text, "no callers") {
-		t.Errorf("an unfinished lookup read as a clean one:\n%s", res.Text)
+	if strings.Contains(res.Text, "impact") {
+		t.Errorf("write should not run synchronous impact check:\n%s", res.Text)
 	}
 }

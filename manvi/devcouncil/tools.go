@@ -164,6 +164,9 @@ type Registry struct {
 	// written is the paths this session wrote and the index generation current
 	// at each write; see writeimpact.go.
 	written writtenSet
+	// lastIndexGen caches the most recently observed DevMap generation ID so
+	// noteWriteImpact can record written paths without spawning DevMap.
+	lastIndexGen atomic.Int64
 }
 
 // New builds the tool surface.

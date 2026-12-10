@@ -19,7 +19,7 @@ type stubIndex struct {
 }
 
 func statusDoc(generation int, fresh bool) string {
-	return fmt.Sprintf(`{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+	return fmt.Sprintf(`{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,`+
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
 		`"generation_id":%d,"node_count":10,"edge_count":20,"is_fresh":%t,`+
 		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`, generation, fresh)
@@ -89,90 +89,40 @@ const emptyExplore = `{"definitions":{"hidden":0,"items":[],"resolution":"Availa
 	`"truncated":false,"source_freshness":{"fresh":null,"reason":"not checked"}},"seeds":[],"seeds_total":0,"total_impacted":0,"unmatched_targets":[]},` +
 	`"budget":{"total":3000},"limit":10,"query":"Sub"}`
 
-// A write's result names who calls into the file, from which generation, and
-// says so when the index has not seen the write.
-func TestWriteResultCarriesTheImpactSummary(t *testing.T) {
+// Writes and patches record paths in writtenSet with zero DevMap subprocesses.
+func TestWriteAndPatchRunZeroDevmapSubprocesses(t *testing.T) {
 	f := newFixture(t)
 	checkedOut(t, f)
-	newStubIndex(t, f, 4, false)
+	s := newStubIndex(t, f, 4, false)
 
-	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
+	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n// a\n"})
 	if res.IsError {
 		t.Fatalf("write refused: %s", res.Text)
 	}
-	for _, want := range []string{"wrote src/calc.go", "index generation 4", "2 caller(s) of src/calc.go",
-		"b/b.go::Bar", "c/c.go::Baz", "The index is stale"} {
-		if !strings.Contains(res.Text, want) {
-			t.Errorf("write result lacks %q:\n%s", want, res.Text)
-		}
+	if !strings.Contains(res.Text, "wrote src/calc.go") {
+		t.Errorf("write result lacks confirmation:\n%s", res.Text)
 	}
-	if strings.Contains(res.Text, "src/calc.go::Twice") {
-		t.Errorf("a caller inside the written file was listed as an outside caller:\n%s", res.Text)
+	if strings.Contains(res.Text, "impact") {
+		t.Errorf("write should not run synchronous impact query:\n%s", res.Text)
 	}
 	if len(res.Wrote) != 1 || res.Wrote[0] != "src/calc.go" {
 		t.Errorf("Wrote = %v", res.Wrote)
 	}
-}
 
-func TestPatchResultCarriesTheImpactSummary(t *testing.T) {
-	f := newFixture(t)
-	checkedOut(t, f)
-	if res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n// a\n"}); res.IsError {
-		t.Fatal(res.Text)
-	}
-	newStubIndex(t, f, 5, true)
-	res := f.call("devcouncil_patch_file", map[string]any{
+	res = f.call("devcouncil_patch_file", map[string]any{
 		"path": "src/calc.go", "target_content": "// a", "replacement_content": "// b"})
 	if res.IsError {
 		t.Fatalf("patch refused: %s", res.Text)
 	}
-	if !strings.Contains(res.Text, "patched src/calc.go") || !strings.Contains(res.Text, "index generation 5") ||
-		!strings.Contains(res.Text, "b/b.go::Bar") {
-		t.Errorf("patch result has no impact summary:\n%s", res.Text)
+	if !strings.Contains(res.Text, "patched src/calc.go") {
+		t.Errorf("patch result lacks confirmation:\n%s", res.Text)
 	}
-	if strings.Contains(res.Text, "stale") {
-		t.Errorf("a fresh index was described as stale:\n%s", res.Text)
+	if strings.Contains(res.Text, "impact") {
+		t.Errorf("patch should not run synchronous impact query:\n%s", res.Text)
 	}
-}
 
-func TestWriteImpactCapsTheCallers(t *testing.T) {
-	f := newFixture(t)
-	checkedOut(t, f)
-	s := newStubIndex(t, f, 4, true)
-	var items []string
-	for i := 0; i < 25; i++ {
-		items = append(items, fmt.Sprintf(`{"source_file":"p/f%02d.go","source_symbol":"p/f%02d.go::Fn%02d","target_file":"src/calc.go"}`, i, i, i))
-	}
-	s.set(t, "impact", `{"items":[`+strings.Join(items, ",")+`],"resolution":"Available","shown":25,"total":40,"hidden":15,"tokens_used":300,"truncated":true}`)
-	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
-	if !strings.Contains(res.Text, "25 caller(s)") || !strings.Contains(res.Text, "and 15 more") ||
-		!strings.Contains(res.Text, "lower bound") {
-		t.Errorf("cap or truncation not stated:\n%s", res.Text)
-	}
-	if strings.Contains(res.Text, "Fn10") {
-		t.Errorf("more than 10 callers were named:\n%s", res.Text)
-	}
-	if extra := len(res.Text) - len("wrote src/calc.go (14 bytes)"); extra > writeImpactMaxBytes+8 {
-		t.Errorf("the summary is %d bytes, past the %d bound", extra, writeImpactMaxBytes)
-	}
-}
-
-// An index that cannot answer leaves the write intact and says the check did
-// not run, rather than saying nothing or reporting no callers.
-func TestWriteImpactSaysWhenTheCheckDidNotRun(t *testing.T) {
-	f := newFixture(t)
-	checkedOut(t, f)
-	s := newStubIndex(t, f, 4, true)
-	s.set(t, "status", `{"generation_id":0}`)
-	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
-	if res.IsError || !strings.Contains(res.Text, "wrote src/calc.go") {
-		t.Fatalf("an unavailable index failed the write: %+v", res)
-	}
-	if !strings.Contains(res.Text, "impact check did not run") || !strings.Contains(res.Text, "unknown") {
-		t.Errorf("the write result does not say the impact check did not run:\n%s", res.Text)
-	}
-	if strings.Contains(res.Text, "no callers") {
-		t.Errorf("an unavailable index was reported as having no callers:\n%s", res.Text)
+	if calls, err := os.ReadFile(filepath.Join(s.dir, "calls")); err == nil && strings.Contains(string(calls), "impact") {
+		t.Errorf("write/patch invoked synchronous devmap impact:\n%s", calls)
 	}
 }
 
@@ -229,6 +179,10 @@ func TestStaleNoticeNamesOnlyPathsTheIndexHasNotSeen(t *testing.T) {
 	checkedOut(t, f)
 	s := newStubIndex(t, f, 4, false)
 	s.set(t, "explore", emptyExplore)
+	// Observe generation 4 so lastIndexGen is populated without spawning devmap on write.
+	if res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "Sub"}); res.IsError {
+		t.Fatal(res.Text)
+	}
 	if res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"}); res.IsError {
 		t.Fatal(res.Text)
 	}

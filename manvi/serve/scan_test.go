@@ -22,7 +22,7 @@ import (
 func goodStatus() *mapclient.Status {
 	return &mapclient.Status{
 		DBPath: "db", GenerationID: 7, NodeCount: 100, EdgeCount: 200, IsFresh: true,
-		HostContractVersion: 1, SchemaRelation: "current", ReaderReady: true, QueryReady: true,
+		HostContractVersion: mapclient.HostContractVersion, SchemaRelation: "current", ReaderReady: true, QueryReady: true,
 		Capabilities: map[string]any{"affected": true},
 	}
 }
@@ -368,7 +368,7 @@ func TestScanRefusesAnIndexItCannotTrustAndNamesDevmapStatus(t *testing.T) {
 	root := scanRepo(t, map[string]string{"a.go": "package a\n"})
 	reason := "source tree differs from the indexed generation"
 	cases := map[string]*mapclient.Status{
-		"empty store":     {HostContractVersion: 1, ReaderReady: true, QueryReady: true, IsFresh: true},
+		"empty store":     {HostContractVersion: mapclient.HostContractVersion, ReaderReady: true, QueryReady: true, IsFresh: true},
 		"not query ready": func() *mapclient.Status { s := goodStatus(); s.QueryReady = false; return s }(),
 		"degraded":        func() *mapclient.Status { s := goodStatus(); s.DegradedReason = &reason; return s }(),
 		"stale":           func() *mapclient.Status { s := goodStatus(); s.IsFresh = false; return s }(),

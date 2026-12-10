@@ -3,7 +3,6 @@ package devcouncil
 import (
 	"encoding/json"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
@@ -43,37 +42,36 @@ func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
 	}
 }
 
-func TestExtendedCodeArgsValidatesAndBuildsAll9ExtendedKinds(t *testing.T) {
+func TestCodeQueryForArgsValidatesAll9ExtendedKinds(t *testing.T) {
 	cases := []struct {
-		name      string
-		args      codeQueryArgs
-		wantFirst string
-		wantHas   string
+		name     string
+		args     codeQueryArgs
+		wantKind devmap.QueryKind
 	}{
-		{"blast", codeQueryArgs{Kind: "blast", Since: "HEAD~1", Depth: 2}, "blast", "--since"},
-		{"suspects", codeQueryArgs{Kind: "suspects", Query: "Foo", Since: "HEAD~2"}, "suspects", "Foo"},
-		{"skeleton", codeQueryArgs{Kind: "skeleton", File: "a.go"}, "skeleton", "a.go"},
-		{"literals", codeQueryArgs{Kind: "literals", Query: "--flag", Exact: true}, "literals", "--exact"},
-		{"doc_drift", codeQueryArgs{Kind: "doc_drift", Targets: []string{"README.md"}}, "doc-drift", "README.md"},
-		{"routes", codeQueryArgs{Kind: "routes", Filter: "/v1"}, "routes", "--filter"},
-		{"api_impact", codeQueryArgs{Kind: "api_impact", Route: "GET /v1"}, "api-impact", "GET /v1"},
-		{"cypher", codeQueryArgs{Kind: "cypher", Query: "MATCH (a)-[:calls]->(b) RETURN a, b", Limit: 5}, "cypher", "--limit"},
-		{"preview", codeQueryArgs{Kind: "preview", File: "a.go", Content: "package a\n"}, "preview", "--content"},
+		{"blast", codeQueryArgs{Kind: "blast", Since: "HEAD~1", Depth: 2}, devmap.QueryBlast},
+		{"suspects", codeQueryArgs{Kind: "suspects", Query: "Foo", Since: "HEAD~2"}, devmap.QuerySuspects},
+		{"skeleton", codeQueryArgs{Kind: "skeleton", File: "a.go"}, devmap.QuerySkeleton},
+		{"literals", codeQueryArgs{Kind: "literals", Query: "--flag", Exact: true}, devmap.QueryLiterals},
+		{"doc_drift", codeQueryArgs{Kind: "doc_drift", Targets: []string{"README.md"}}, devmap.QueryDocDrift},
+		{"routes", codeQueryArgs{Kind: "routes", Filter: "/v1"}, devmap.QueryRoutes},
+		{"api_impact", codeQueryArgs{Kind: "api_impact", Route: "GET /v1"}, devmap.QueryAPIImpact},
+		{"cypher", codeQueryArgs{Kind: "cypher", Query: "MATCH (a)-[:calls]->(b) RETURN a, b", Limit: 5}, devmap.QueryCypher},
+		{"preview", codeQueryArgs{Kind: "preview", File: "a.go", Content: "package a\n"}, devmap.QueryPreview},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cli, stdin, err := extendedCodeArgs("/repo", tc.args)
+			q, err := codeQueryForArgs(tc.args)
 			if err != nil {
-				t.Fatalf("extendedCodeArgs(%s): %v", tc.name, err)
+				t.Fatalf("codeQueryForArgs(%s): %v", tc.name, err)
 			}
-			if len(cli) == 0 || cli[0] != tc.wantFirst {
-				t.Fatalf("cli[0] = %q, want %q (all=%q)", cli, tc.wantFirst, cli)
+			if q.Kind != tc.wantKind {
+				t.Fatalf("kind = %q, want %q", q.Kind, tc.wantKind)
 			}
-			if !strings.Contains(strings.Join(cli, " "), tc.wantHas) {
-				t.Fatalf("cli %q missing %q", cli, tc.wantHas)
+			if q.Budget != codeDefaultBudget {
+				t.Fatalf("budget = %d, want default %d", q.Budget, codeDefaultBudget)
 			}
-			if tc.args.Kind == "preview" && stdin != tc.args.Content {
-				t.Fatalf("preview stdin = %q, want %q", stdin, tc.args.Content)
+			if tc.args.Kind == "preview" && q.Content != tc.args.Content {
+				t.Fatalf("preview content = %q, want %q", q.Content, tc.args.Content)
 			}
 		})
 	}

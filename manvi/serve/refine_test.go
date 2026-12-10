@@ -33,7 +33,7 @@ type refineDevmap struct {
 }
 
 func builtIndex() *mapclient.Status {
-	return &mapclient.Status{DBPath: "db", HostContractVersion: 1, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current",
+	return &mapclient.Status{DBPath: "db", HostContractVersion: mapclient.HostContractVersion, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current",
 		ReaderReady: true, QueryReady: true, GenerationID: 7, NodeCount: 100, EdgeCount: 400, IsFresh: true,
 		Capabilities: map[string]any{"explore": true, "impact": true}}
 }
@@ -186,14 +186,14 @@ func TestRefineProposesGroundedChangesAndNeverAppliesThem(t *testing.T) {
 	}
 }
 
-func TestRefineWalkIncompleteNoteWithholdsCallSiteSamples(t *testing.T) {
+func TestRefineWalkIncompleteNotePassesStructuredNote(t *testing.T) {
 	env := refineFixture(t, &refineDevmap{status: builtIndex(), known: map[string]bool{"EnhancementRunner": true}, truncated: true,
-		walkText: "1 call site(s) the resolver could not bind name a symbol this answer reached (ZQ97LEAK_sk_live.run) — an untyped receiver — so callers through them are not in it"})
+		walkText: "1 call site(s) could not be bound (run)"})
 	env.answer(`{"acceptance_criteria":["E42 is fixed"],"split_into":[],"duplicate_of":[]}`)
 	got := env.mustRefine(t, "trunc")
 	s := got.Grounding.Symbols[0]
-	if s.Impact == nil || strings.Contains(s.Impact.WalkIncomplete, "ZQ97LEAK") || !strings.Contains(s.Impact.WalkIncomplete, "1 call site(s)") {
-		t.Fatalf("the walk note carried a call-site sample or lost its count: %+v", s.Impact)
+	if s.Impact == nil || !strings.Contains(s.Impact.WalkIncomplete, "1 call site(s)") {
+		t.Fatalf("the walk note lost its count: %+v", s.Impact)
 	}
 }
 

@@ -2,10 +2,11 @@ package devcouncil
 
 import (
 	"encoding/json/v2"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 )
 
 const leakMarker = "ZQ97LEAK_marker"
@@ -17,11 +18,8 @@ func refuseSecretsDir(path string) string {
 	return ""
 }
 
-// A refused receiver's text used to be cut by substring out of every string in
-// the answer, path keys included. A receiver named config turned the readable
-// src/config.rs into src/[withheld].rs, and a receiver named secrets turned the
-// refused secrets/vault.go into [withheld]/vault.go, a path the gate then
-// judged readable, so the file's source passed.
+// A refused receiver's text must be removed by the read gate without rewriting
+// any path keys.
 func TestCodeGraphNeverRewritesAPathKeyAndStillJudgesIt(t *testing.T) {
 	raw := []byte(`{"unresolved_namesakes":{"sites":[` +
 		`{"callee_name":"load","receiver":"config","source_file":"secrets/site.go"},` +
@@ -63,65 +61,43 @@ func decodeAny(t *testing.T, raw []byte) any {
 	return v
 }
 
-// Call-site notes quote labels built from raw receiver text. None of these
-// shapes may carry any of it to the model, whatever the receiver contains.
-func TestCodeGraphCallSiteProseCannotBeBypassed(t *testing.T) {
-	site := `{"unresolved_namesakes":{"sites":[{"callee_name":"run","receiver":"%s","source_file":"secrets/s.go"}]}`
-	cases := map[string]string{
-		"receiver holding the lazy-match terminator": `{"walk_incomplete":"1 call site(s) the resolver could not bind name a symbol this answer reached (` + leakMarker + `), so x.run) — an untyped receiver — so callers through them are not in it"}`,
-		"receiver holding the em-dash terminator":    `{"coverage_gap":"1 call site(s) inside what this answer walked could not be bound (a) — ` + leakMarker + `.run), so what they call is not in it"}`,
-		"a :: label passes bareLabel":                `{"walk_incomplete":"1 call site(s) written as a qualified path name a symbol this answer reached (secrets::` + leakMarker + `::run) — the crate or module the path starts with is not mapped to an indexed root — so callers through them are not in it"}`,
-		"a string inside an array":                   `{"notes":["1 call site(s) the resolver could not bind name a symbol this answer reached (` + leakMarker + `.run) — an untyped receiver — so callers are not in it"]}`,
-		"a string in an array in an array":           `{"walk_incomplete":{"y":[["2 call site(s) inside what this answer walked could not be bound (` + leakMarker + `.run), so what they call is not in it"]]}}`,
-		"a receiver holding the clause separator":    `{"walk_incomplete":"1 call site(s) the resolver could not bind name a symbol this answer reached (a; ` + leakMarker + `.run) — an untyped receiver — so callers are not in it"}`,
-		"a receiver imitating a completeness clause": `{"walk_incomplete":"1 call site(s) the resolver could not bind name a symbol this answer reached (a; only 1 of 2 reached key(s) were checked against the unresolved ledger; ` + leakMarker + `.run) — x"}`,
-		"an unparenthesised sample":                  `{"walk_incomplete":"3 call sites could not be bound: ` + leakMarker + `.run, ` + leakMarker + `.go"}`,
-	}
-	for name, doc := range cases {
-		out, _, err := withholdGraphSources([]byte(doc), refuseSecretsDir)
+// Every key in devmap.ContentBearingKeys is withheld on refused or unattributed
+// objects, while evidence.source provenance tokens and structured completeness
+// records pass through intact.
+func TestCodeGraphEnforcesSharedContentBearingKeysAndPassesCompleteness(t *testing.T) {
+	for _, key := range devmap.ContentBearingKeys {
+		raw := []byte(`{"items":[{"file_path":"secrets/s.go","` + key + `":"` + leakMarker + `"}]}`)
+		out, withheld, err := withholdGraphSources(raw, refuseSecretsDir)
 		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Fatalf("key %s: %v", key, err)
 		}
-		if strings.Contains(string(out), leakMarker) {
-			t.Errorf("%s: receiver text reached the model: %s", name, out)
-		}
-		if !strings.Contains(string(out), withheldLabels) {
-			t.Errorf("%s: the cut is not marked: %s", name, out)
+		if strings.Contains(string(out), leakMarker) || withheld.total() != 1 {
+			t.Errorf("key %s leaked or was not counted (withheld=%d): %s", key, withheld.total(), out)
 		}
 	}
-	// A refused receiver is cut from its own key whatever the prose says.
-	out, _, err := withholdGraphSources([]byte(fmt.Sprintf(site, leakMarker)+`}`), refuseSecretsDir)
-	if err != nil || strings.Contains(string(out), leakMarker) {
-		t.Fatalf("receiver key leaked (%v): %s", err, out)
-	}
-}
 
-// The count survives, because a reader needs to know the walk was cut and by
-// how much, and prose with no call-site sample is untouched.
-func TestCodeGraphKeepsCountsAndUnrelatedProse(t *testing.T) {
-	out, _, err := withholdGraphSources([]byte(`{"walk_incomplete":"at least 7 call site(s) the resolver could not bind name a symbol this answer reached (a.b) — an untyped receiver — so callers are not in it","other":"stopped at depth 2 in src/config.rs"}`), func(string) string { return "" })
+	// evidence.source provenance passes; structured completeness passes intact.
+	raw := []byte(`{"items":[{"file_path":"secrets/s.go","evidence":{"source":"Resolver"}}],` +
+		`"completeness":[{"code":"unresolved_call_sites","count":3,"at_least":true,"callee_names":["run"]}]}`)
+	out, withheld, err := withholdGraphSources(raw, refuseSecretsDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(out)
-	if !strings.Contains(text, "at least 7 call site(s)") || strings.Contains(text, "a.b") {
-		t.Errorf("count lost or sample kept: %s", text)
+	if withheld.total() != 0 {
+		t.Errorf("withheld = %d, want 0 for provenance and structured completeness: %s", withheld.total(), out)
 	}
-	if !strings.Contains(text, "stopped at depth 2 in src/config.rs") {
-		t.Errorf("unrelated prose was changed: %s", text)
+	if !strings.Contains(string(out), `"unresolved_call_sites"`) || !strings.Contains(string(out), `"Resolver"`) {
+		t.Errorf("structured completeness or provenance was altered: %s", out)
 	}
-	_ = decodeAny(t, out)
 }
 
-// A symbol that is about call sites is data, not prose. The sanitizer once ran
-// over every string in the envelope, so a query for it came back with its own
-// id, name and source replaced by the marker and the withheld count unmoved.
+// A readable definition's identity and content keys pass through untouched.
 func TestCodeGraphLeavesIdentityAndContentKeysAlone(t *testing.T) {
-	raw := []byte(`{"items":[{"id":"manvi/devcouncil/devmapprose.go:WithholdCallSiteSamples",` +
-		`"symbol_name":"WithholdCallSiteSamples","qualified_name":"devcouncil.WithholdCallSiteSamples",` +
+	raw := []byte(`{"items":[{"id":"manvi/devcouncil/codegraph.go:codeQuery",` +
+		`"symbol_name":"codeQuery","qualified_name":"devcouncil.codeQuery",` +
 		`"name":"CallSiteNote","file_path":"src/a.go",` +
-		`"signature":"func WithholdCallSiteSamples(text string) string",` +
-		`"source":"// replaces the call sites devmap quotes\nfunc f() {}","nodes":["CallSite","the call sites"]}]}`)
+		`"signature":"func codeQuery() string",` +
+		`"source":"// describes call sites\nfunc f() {}","nodes":["CallSite","the call sites"]}]}`)
 	out, withheld, err := withholdGraphSources(raw, func(string) string { return "" })
 	if err != nil {
 		t.Fatal(err)
@@ -129,82 +105,18 @@ func TestCodeGraphLeavesIdentityAndContentKeysAlone(t *testing.T) {
 	if withheld.total() != 0 {
 		t.Errorf("withheld = %d, want 0 for a readable definition: %s", withheld.total(), out)
 	}
-	if strings.Contains(string(out), withheldLabels) {
-		t.Errorf("a readable definition was rewritten: %s", out)
-	}
 	if !reflect.DeepEqual(decodeAny(t, out), decodeAny(t, raw)) {
 		t.Errorf("answer changed:\n got %s\nwant %s", out, raw)
 	}
 }
 
-// A real walk_incomplete sample is still cut, and the cut is counted.
-func TestCodeGraphCountsAWithheldProseSample(t *testing.T) {
-	raw := []byte(`{"walk_incomplete":"2 call site(s) the resolver could not bind name a symbol this answer reached (` +
-		leakMarker + `.run) — an untyped receiver — so callers through them are not in it"}`)
-	out, withheld, err := withholdGraphSources(raw, func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if withheld.total() != 1 || strings.Contains(string(out), leakMarker) || !strings.Contains(string(out), "2 call site(s)") {
-		t.Errorf("withheld = %d; answer: %s", withheld.total(), out)
-	}
-}
-
-// Withholdings are counted per note: a prose field that holds two notes (an
-// array) is two cuts. Several samples inside one note are one cut.
-func TestCodeGraphCountsEveryProseReplacement(t *testing.T) {
-	raw := []byte(`{"notes":["1 call site(s) the resolver could not bind name a symbol this answer reached (a.run) — x","2 call site(s) inside what this answer walked could not be bound (b.run), so y"],` +
-		`"walk_incomplete":"3 call site(s) the resolver could not bind name a symbol this answer reached (c.run) — z"}`)
-	_, withheld, err := withholdGraphSources(raw, func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if withheld.samples != 3 {
-		t.Errorf("withheld %+v, want 3 prose replacements", withheld)
-	}
-}
-
-// The label tells a reader which kind of thing was cut.
-func TestGraphWithheldNotesNameEachKind(t *testing.T) {
-	got := strings.Join(graphWithheld{excerpts: 2, samples: 3}.notes(), "|")
-	want := "2 source excerpt(s) withheld by the read gate|3 devmap note(s) had a call-site sample withheld"
+func TestGraphWithheldNotes(t *testing.T) {
+	got := strings.Join(graphWithheld{excerpts: 2}.notes(), "|")
+	want := "2 source excerpt(s) withheld by the read gate"
 	if got != want {
 		t.Errorf("got %q\nwant %q", got, want)
 	}
 	if n := (graphWithheld{}).notes(); len(n) != 0 {
 		t.Errorf("a clean answer carries a note: %q", n)
-	}
-	if got := strings.Join(graphWithheld{samples: 1}.notes(), "|"); strings.Contains(got, "excerpt") {
-		t.Errorf("a prose cut was reported as a source excerpt: %q", got)
-	}
-}
-
-// The graph tools receive walk_incomplete as DevCouncil's client wrote it, with
-// its prefix. The count must survive, and a forged one must not get in.
-func TestCodeGraphKeepsTheCountOfAPrefixedWalkIncomplete(t *testing.T) {
-	note := realPrefix + "4 call site(s) the resolver could not bind name a symbol this answer reached (" + leakMarker + ".run; 123456789 call site(s) y) — an untyped receiver — so callers through them are not in it; " + realKeysCap
-	raw, err := json.Marshal(map[string]any{"walk_incomplete": note}, json.Deterministic(true))
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, withheld, err := withholdGraphSources(raw, func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(out)
-	if !strings.Contains(text, realPrefix+"4 call site(s) could not be bound") {
-		t.Errorf("the count was lost under the prefix: %s", text)
-	}
-	if strings.Contains(text, leakMarker) || strings.Contains(text, "123456789") {
-		t.Errorf("receiver text reached the model: %s", text)
-	}
-	if withheld.samples != 1 || withheld.excerpts != 0 {
-		t.Errorf("withheld %+v, want one prose sample", withheld)
-	}
-	body := map[string]any{}
-	payload(body, []string{note}, false)
-	degraded, _ := body["degraded"].([]string)
-	if len(degraded) != 1 || !strings.Contains(degraded[0], realPrefix+"4 call site(s) could not be bound") || strings.Contains(degraded[0], leakMarker) {
-		t.Errorf("payload degraded = %q", degraded)
 	}
 }

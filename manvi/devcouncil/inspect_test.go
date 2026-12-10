@@ -450,22 +450,20 @@ func TestCodeGraphGatesAskEvidenceUnits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The fixture's coverage_gap quotes a call-site sample, which is withheld
-	// whatever the file (devmapprose.go) and counted: exactly one withholding,
-	// and every readable unit keeps its excerpt.
-	const proseSamples = 1
+	// Every readable unit keeps its excerpt; no regex prose scrubbing is run
+	// under host contract v2.
 	if strings.Count(string(kept), `"source_span":`) != spans {
 		t.Errorf("readable units lost excerpts: %d of %d kept", strings.Count(string(kept), `"source_span":`), spans)
 	}
-	if withheld.total() != proseSamples || !strings.Contains(string(kept), "[call-site sample withheld]") {
-		t.Errorf("withheld %d, want only the %d call-site prose sample(s), marked", withheld, proseSamples)
+	if withheld.total() != 0 {
+		t.Errorf("withheld %d, want 0 for readable units", withheld.total())
 	}
 	_, withheld, err = withholdGraphSources(raw, func(string) string { return "path.secret_read" })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if withheld.total() != spans+proseSamples {
-		t.Errorf("refused units: withheld %d, want all %d spans plus %d prose sample(s)", withheld.total(), spans, proseSamples)
+	if withheld.total() != spans {
+		t.Errorf("refused units: withheld %d, want all %d spans", withheld.total(), spans)
 	}
 }
 
@@ -664,36 +662,32 @@ func TestCodeGraphGatesReceiverTextFromSecretPaths(t *testing.T) {
 		}
 		return ""
 	}
-	for _, name := range []string{"devmap_impact_secret_receiver.json", "devmap_ask_secret_receiver.json"} {
-		raw, err := os.ReadFile(filepath.Join("testdata", name)) // #nosec G304 -- a fixed testdata name
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(raw), token) {
-			t.Fatalf("%s no longer carries the fixture token; regenerate it from devmap", name)
-		}
-		out, withheld, err := withholdGraphSources(raw, refuse)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(out), token) {
-			t.Errorf("%s: receiver text from a secret path passed the read gate: %s", name, out)
-		}
-		if !strings.Contains(string(out), withheldLabels) {
-			t.Errorf("%s: the cut is not marked in the answer (withheld excerpts %d): %s", name, withheld.total(), out)
-		}
+	// Under host contract v2, DevMap emits structured completeness records
+	// without raw receiver text in prose, while unresolved_namesakes.sites
+	// still carries the receiver field (a ContentBearingKey) attributed to
+	// source_file. The read gate withholds it on refused paths.
+	raw := []byte(`{"items":[],"unresolved_namesakes":{"sites":[` +
+		`{"callee_name":"run","receiver":"` + token + `","source_file":"secrets/client.go"}]},` +
+		`"completeness":[{"code":"unresolved_call_sites","count":1,"callee_names":["run"]}]}`)
+	out, withheld, err := withholdGraphSources(raw, refuse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), token) {
+		t.Errorf("receiver text from a secret path passed the read gate: %s", out)
+	}
+	if withheld.total() != 1 || !strings.Contains(string(out), `"withheld":"path.secret_read"`) {
+		t.Errorf("the cut is not marked in the answer (withheld excerpts %d): %s", withheld.total(), out)
 	}
 }
 
 // A receiver from a readable file still reaches the model, as its own receiver
-// field. The prose that quotes it does not: a call-site sample is withheld
-// wherever it is quoted, because the sample carries no file to judge. A site
-// naming no file is cut: the check cannot run.
+// field. A site naming no file is cut: the check cannot run.
 func TestCodeGraphKeepsReadableReceiverAndCutsUnattributedOne(t *testing.T) {
 	raw := []byte(`{"unresolved_namesakes":{"sites":[` +
 		`{"callee_name":"go","receiver":"pool","source_file":"src/a.go"},` +
 		`{"callee_name":"go","receiver":"orphan_receiver"}]},` +
-		`"walk_incomplete":"2 call site(s) the resolver could not bind name a symbol this answer reached (pool.go, orphan_receiver.go) — an untyped receiver — so callers are not in it"}`)
+		`"completeness":[{"code":"unresolved_call_sites","count":2,"callee_names":["go"]}]}`)
 	out, _, err := withholdGraphSources(raw, func(string) string { return "" })
 	if err != nil {
 		t.Fatal(err)

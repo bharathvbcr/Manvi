@@ -346,11 +346,7 @@ func (r *Registry) fileContextFor(ctx context.Context, client *devmap.Client, fi
 // readers of devmap prose, the verify record and the test-selection caveat,
 // use DevmapNoteText, which ends in the same function.)
 func payload(body map[string]any, degraded []string, stale bool) tools.Result {
-	clean := make([]string, len(degraded))
-	for i, note := range degraded {
-		clean[i] = WithholdCallSiteSamples(note)
-	}
-	degraded = dedupe(clean)
+	degraded = dedupe(degraded)
 	if stale {
 		body["stale"] = true
 	}
@@ -368,6 +364,24 @@ func payload(body map[string]any, degraded []string, stale bool) tools.Result {
 		return tools.Errorf("rendering the answer: %v", err)
 	}
 	return tools.Result{Text: string(raw), Degraded: degraded}
+}
+
+// DevmapNoteText reads a devmap walk_incomplete or coverage_gap value as plain
+// text: empty when the walk was complete (absent, null, or false), the message
+// when it is a JSON string, or the raw trimmed value otherwise. Under host
+// contract v2, DevMap itself never embeds raw source receivers in completeness
+// notes, so no regex prose scrubbing is performed here.
+func DevmapNoteText(raw []byte) string {
+	text := strings.TrimSpace(string(raw))
+	switch text {
+	case "", "null", "false":
+		return ""
+	}
+	var message string
+	if err := json.Unmarshal(raw, &message); err == nil {
+		return strings.TrimSpace(message)
+	}
+	return text
 }
 
 // split partitions edges touching a file into what it depends on and what

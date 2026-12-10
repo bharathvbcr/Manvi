@@ -28,7 +28,7 @@ func (f *fakeDevmap) Advanced(_ context.Context, q mapclient.AdvancedQuery) (map
 func TestDevmapModuleNegotiatesAndPreservesCompleteness(t *testing.T) {
 	fake := &fakeDevmap{result: mapclient.AdvancedResult{
 		Data:  json.RawMessage(`{"items":[{"symbol_name":"Router"}],"resolution":"Available","shown":1,"total":7,"hidden":6,"truncated":true,"tokens_used":12,"walk_incomplete":"lower bound"}`),
-		Index: &mapclient.Status{DBPath: "db", HostContractVersion: 1, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 3, IsFresh: true, Capabilities: map[string]any{"impact": true}},
+		Index: &mapclient.Status{DBPath: "db", HostContractVersion: mapclient.HostContractVersion, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 3, IsFresh: true, Capabilities: map[string]any{"impact": true}},
 	}}
 	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{DevmapModule{ForRoot: func(string) DevmapClient { return fake }}}},
 		Request{ID: "h", Op: OpHello},
@@ -61,7 +61,7 @@ func TestDevmapDependencyFailureIsTypedAndSessionSurvives(t *testing.T) {
 }
 
 func TestDevmapStatusAcceptsWhitespaceObjectAndRejectsFields(t *testing.T) {
-	fake := &fakeDevmap{result: mapclient.AdvancedResult{Index: &mapclient.Status{HostContractVersion: 1}}}
+	fake := &fakeDevmap{result: mapclient.AdvancedResult{Index: &mapclient.Status{HostContractVersion: mapclient.HostContractVersion}}}
 	responses := roundTrip(t, Options{Modules: []Module{DevmapModule{ForRoot: func(string) DevmapClient { return fake }}}},
 		Request{ID: "space", Op: OpDevmapStatus, Params: json.RawMessage(" \n { \"root\": " + quote(devmapRoot(t)) + " } \t")},
 		Request{ID: "field", Op: OpDevmapStatus, Params: rootParams(t, `"extra":1`)})
@@ -167,7 +167,7 @@ func TestDevmapRefusesMissingOrUnusableRootsWithoutBuildingAClient(t *testing.T)
 func TestDevmapBindsTheClientToTheRequestedRoot(t *testing.T) {
 	root := devmapRoot(t)
 	var got []string
-	fake := &fakeDevmap{result: mapclient.AdvancedResult{Index: &mapclient.Status{HostContractVersion: 1}}}
+	fake := &fakeDevmap{result: mapclient.AdvancedResult{Index: &mapclient.Status{HostContractVersion: mapclient.HostContractVersion}}}
 	module := DevmapModule{ForRoot: func(r string) DevmapClient { got = append(got, r); return fake }}
 	r := roundTrip(t, Options{Modules: []Module{module}}, Request{ID: "s", Op: OpDevmapStatus, Params: json.RawMessage(`{"root":` + quote(root) + `}`)})[0]
 	if !r.OK || len(got) != 1 || got[0] != root {
@@ -177,7 +177,7 @@ func TestDevmapBindsTheClientToTheRequestedRoot(t *testing.T) {
 
 func TestDevmapRefusesAnEnvelopeAboutAnotherRepository(t *testing.T) {
 	data := `{"repository":{"root":"/somewhere/else"},"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0}`
-	fake := &fakeDevmap{result: mapclient.AdvancedResult{Data: json.RawMessage(data), Index: &mapclient.Status{DBPath: "db", HostContractVersion: 1, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 3, IsFresh: true, Capabilities: map[string]any{"impact": true}}}}
+	fake := &fakeDevmap{result: mapclient.AdvancedResult{Data: json.RawMessage(data), Index: &mapclient.Status{DBPath: "db", HostContractVersion: mapclient.HostContractVersion, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 3, IsFresh: true, Capabilities: map[string]any{"impact": true}}}}
 	r := roundTrip(t, Options{Modules: []Module{DevmapModule{ForRoot: func(string) DevmapClient { return fake }}}},
 		Request{ID: "q", Op: OpDevmapQuery, Params: rootParams(t, `"kind":"impact","query":"R","depth":1`)})[0]
 	if r.OK || r.Error == nil || r.Error.Code != ErrDependency || !strings.Contains(r.Error.Message, "/somewhere/else") {
@@ -195,7 +195,7 @@ func TestDevmapRefusesAnEnvelopeWhoseRepositoryCannotBeRead(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			data := `{"repository":` + repository + `,"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0}`
-			fake := &fakeDevmap{result: mapclient.AdvancedResult{Data: json.RawMessage(data), Index: &mapclient.Status{DBPath: "db", HostContractVersion: 1, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 3, IsFresh: true, Capabilities: map[string]any{"impact": true}}}}
+			fake := &fakeDevmap{result: mapclient.AdvancedResult{Data: json.RawMessage(data), Index: &mapclient.Status{DBPath: "db", HostContractVersion: mapclient.HostContractVersion, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 3, IsFresh: true, Capabilities: map[string]any{"impact": true}}}}
 			r := roundTrip(t, Options{Modules: []Module{DevmapModule{ForRoot: func(string) DevmapClient { return fake }}}},
 				Request{ID: "q", Op: OpDevmapQuery, Params: rootParams(t, `"kind":"impact","query":"R","depth":1`)})[0]
 			if r.OK || r.Error == nil || r.Error.Code != ErrDependency {
