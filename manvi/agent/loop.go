@@ -1185,6 +1185,9 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	}
 	l.turnOpen = true
 	currentTurn := turnEvent.Turn
+	if l.tools != nil {
+		l.tools.SetTurn(currentTurn)
+	}
 	// Before the first step, so a listener recording the pre-turn tree records
 	// it before anything can have changed. Its failure ends the turn: a
 	// listener that could not establish a baseline would otherwise have its

@@ -277,6 +277,7 @@ func opaqueKey(blockKind string, path []string, key string) bool {
 var schemaKeys = collectSchemaKeys(
 	[]string{"kind", "role", "content", "provenance"},
 	SystemPromptData{}, NullResponseData{}, VerifyReportData{}, PromptAssembledData{}, StepEndData{},
+	ToolActivationData{}, ToolDeactivationData{},
 	MessageData{}, ToolCallData{}, ToolResultData{}, DenialData{}, QualificationData{}, GrantData{},
 	DropData{}, CompactionData{}, MalformedCallData{}, DecodingData{}, OverflowData{},
 	FrameData{}, NoticeData{}, llm.ToolSchema{},

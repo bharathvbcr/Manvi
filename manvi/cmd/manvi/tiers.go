@@ -305,7 +305,8 @@ var operatorScopeRules = []operatorScopeRule{
 
 // isToolOfferingKey matches the settings that choose which tools a turn offers.
 func isToolOfferingKey(key string) bool {
-	return key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey
+	return key == toolProfileKey || key == toolIdleTurnsKey ||
+		key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey
 }
 
 // refuseEndpointKeys is the refusal for endpoint keys set in the repository file.

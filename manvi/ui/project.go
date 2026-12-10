@@ -266,6 +266,20 @@ func Project(e session.Event) []Event {
 		}
 		return diagnostic(e, base, data)
 
+	case session.ToolActivated:
+		var data session.ToolActivationData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		return diagnostic(e, base, data)
+
+	case session.ToolDeactivated:
+		var data session.ToolDeactivationData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		return diagnostic(e, base, data)
+
 	case session.ToolResultCompacted:
 		var data session.CompactionData
 		if err := json.Unmarshal(e.Data, &data); err != nil {

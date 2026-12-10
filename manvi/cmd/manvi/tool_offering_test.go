@@ -40,19 +40,33 @@ func firstRequest(t *testing.T, set map[string]string) llm.Request {
 	return reqs[0]
 }
 
-// Every provider can ask for the core set or for dynamic activation, and the
-// defaults stay what they were: a non-local provider is offered everything.
+// Every provider starts on the minimal (dynamic) profile by default and can
+// select full, standard, core-only, or legacy dynamic_tools aliases.
 // Observed from the request the model was sent.
 func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
-	full := firstRequest(t, nil)
+	def := firstRequest(t, nil)
+	defNames := offeredNames(def)
+	if !defNames[tools.BatchToolName] || !defNames[tools.ActivateToolName] || !defNames[tools.SearchToolName] {
+		t.Fatalf("the default minimal surface is missing bootstrap/discovery tools: batch=%v activate=%v search=%v",
+			defNames[tools.BatchToolName], defNames[tools.ActivateToolName], defNames[tools.SearchToolName])
+	}
+	if defNames["devcouncil_spawn_subagents"] {
+		t.Fatal("the default minimal surface offered an extended subagent tool up front")
+	}
+
+	full := firstRequest(t, map[string]string{toolProfileKey: string(tools.ProfileFull)})
 	fullNames := offeredNames(full)
 	if !fullNames[tools.BatchToolName] || !fullNames["devcouncil_spawn_subagents"] {
-		t.Fatalf("the default surface lost a tool it offered before: batch=%v spawn=%v",
+		t.Fatalf("the full profile lost a tool it offered before: batch=%v spawn=%v",
 			fullNames[tools.BatchToolName], fullNames["devcouncil_spawn_subagents"])
+	}
+	if fullNames[tools.SearchToolName] || fullNames[tools.ActivateToolName] {
+		t.Fatalf("the full profile must omit discovery tools: search=%v activate=%v",
+			fullNames[tools.SearchToolName], fullNames[tools.ActivateToolName])
 	}
 
 	t.Run("core only", func(t *testing.T) {
-		req := firstRequest(t, map[string]string{coreOnlyKey: "true"})
+		req := firstRequest(t, map[string]string{coreOnlyKey: "true", toolProfileKey: string(tools.ProfileFull)})
 		if len(req.Tools) >= len(full.Tools) {
 			t.Fatalf("core_tools_only offered %d tools, the full set is %d", len(req.Tools), len(full.Tools))
 		}
@@ -79,8 +93,8 @@ func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
 
 	t.Run("local flags keep working off the local provider only", func(t *testing.T) {
 		req := firstRequest(t, map[string]string{"llm.local.core_tools_only": "true"})
-		if len(req.Tools) != len(full.Tools) {
-			t.Fatalf("a local-only setting changed a non-local offer: %d vs %d", len(req.Tools), len(full.Tools))
+		if len(req.Tools) != len(def.Tools) {
+			t.Fatalf("a local-only setting changed a non-local offer: %d vs %d", len(req.Tools), len(def.Tools))
 		}
 	})
 }
