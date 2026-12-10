@@ -829,3 +829,232 @@ jobs:
           path: ${{ runner.temp }}/step-times.tsv
           if-no-files-found: ignore
           retention-days: 14
+
+  # Standalone live DevMap contract verification. Runs in parallel with the core
+  # verify.sh legs so core leg build times and caches stay untouched while every
+  # PR and push to main verifies Manvi against the real pinned `devmap` binary
+  # built from ../DevCouncil/rust.
+  devmap-contract:
+    name: devmap-contract (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CGO_ENABLED: "0"
+      MANVI_REQUIRE_MODULE_PINS: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: false
+
+      - name: Go cache locations
+        id: go
+        run: |
+          {
+            echo "build=$(go env GOCACHE)"
+            echo "mod=$(go env GOMODCACHE)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go.outputs.build }}
+            ${{ steps.go.outputs.mod }}
+          key: go-${{ matrix.os }}-devmap-contract-${{ hashFiles('manvi/go.mod', 'manvi/go.sum') }}
+          restore-keys: go-${{ matrix.os }}-devmap-contract-
+
+      - name: Rust toolchain
+        run: |
+          . scripts/tool-versions.env
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+
+      - name: Restore DevMap Rust build
+        id: devmap-cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ../DevCouncil/rust/target
+          key: devmap-cargo-${{ matrix.os }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+          restore-keys: devmap-cargo-${{ matrix.os }}-
+
+      - name: Build devmap binary
+        id: devmap-build
+        working-directory: ../DevCouncil/rust
+        run: |
+          cargo build -p devmap-cli --bin devmap
+          bin="$(pwd)/target/debug/devmap"
+          if [ ! -x "$bin" ]; then
+            echo "built devmap binary not found at $bin" >&2
+            exit 1
+          fi
+          echo "MANVI_MAP_BINARY=$bin" >> "$GITHUB_ENV"
+          "$bin" --version
+
+      - name: Save DevMap Rust build
+        if: ${{ !cancelled() && steps.devmap-build.outcome == 'success' && steps.devmap-cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ../DevCouncil/rust/target
+          key: devmap-cargo-${{ matrix.os }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+
+      - name: Live worktree stacked seed test
+        id: worktree-test
+        working-directory: manvi
+        run: |
+          go test -json -count=1 -timeout 10m -run '^TestGitWorktreeCoordinatorRealDevmapBinaryStackedSeed$' ./devcouncil \
+            | tee "$RUNNER_TEMP/devmap-worktree.json"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Live contract tests (status, build, manifest, core and extended)
+        id: contract-test
+        working-directory: manvi
+        run: |
+          go test -tags=devmap_contract -json -count=1 -timeout 10m -run '^TestDevmapLiveContract' ./serve \
+            | tee "$RUNNER_TEMP/devmap-contract.json"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Save Go caches
+        if: ${{ !cancelled() && steps.worktree-test.outcome == 'success' && steps.contract-test.outcome == 'success' && steps.go-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go.outputs.build }}
+            ${{ steps.go.outputs.mod }}
+          key: go-${{ matrix.os }}-devmap-contract-${{ hashFiles('manvi/go.mod', 'manvi/go.sum') }}
+
+      # Fail closed if any live contract test was skipped or if zero tests ran.
+      - name: Reject skipped or missing live contract tests
+        if: ${{ !cancelled() && steps.devmap-build.outcome == 'success' }}
+        run: |
+          python3 - "$RUNNER_TEMP/devmap-worktree.json" "$RUNNER_TEMP/devmap-contract.json" <<'PY'
+          import json
+          import sys
+
+          failed = False
+          for path in sys.argv[1:]:
+              passed = 0
+              skipped = []
+              errored = []
+              with open(path, encoding="utf-8") as fh:
+                  for raw in fh:
+                      raw = raw.strip()
+                      if not raw:
+                          continue
+                      try:
+                          ev = json.loads(raw)
+                      except json.JSONDecodeError:
+                          continue
+                      test_name = ev.get("Test")
+                      if not test_name:
+                          continue
+                      action = ev.get("Action")
+                      if action == "pass":
+                          passed += 1
+                      elif action == "skip":
+                          skipped.append(f"{ev.get('Package', '')}.{test_name}")
+                      elif action == "fail":
+                          errored.append(f"{ev.get('Package', '')}.{test_name}")
+              print(f"{path}: passed={passed} skipped={len(skipped)} failed={len(errored)}")
+              if skipped:
+                  print(f"ERROR: skipped live contract test(s) in {path}: {', '.join(skipped)}", file=sys.stderr)
+                  failed = True
+              if errored:
+                  print(f"ERROR: failed live contract test(s) in {path}: {', '.join(errored)}", file=sys.stderr)
+                  failed = True
+              if passed == 0:
+                  print(f"ERROR: zero tests passed in {path}", file=sys.stderr)
+                  failed = True
+          if failed:
+              sys.exit(1)
+          PY
+
+      - name: Repo navigation check (fixture)
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d "${RUNNER_TEMP}/devmap-nav.XXXXXX")"
+          trap 'rm -rf "$fixture"' EXIT
+          git -C "$fixture" init --quiet
+          git -C "$fixture" config user.name "Manvi CI"
+          git -C "$fixture" config user.email "manvi-ci@example.com"
+          mkdir -p "$fixture/pkg"
+          cat > "$fixture/go.mod" <<'EOF'
+          module example.com/navfixture
+
+          go 1.24
+          EOF
+          cat > "$fixture/pkg/calc.go" <<'EOF'
+          package pkg
+
+          func ComputeAnswer() int { return 42 }
+          EOF
+          git -C "$fixture" add .
+          git -C "$fixture" -c commit.gpgsign=false commit --quiet -m "fixture"
+          "$MANVI_MAP_BINARY" --root "$fixture" build --manifest --json > /dev/null
+          mapout="$("$MANVI_MAP_BINARY" --root "$fixture" status --json)"
+          if [ -f "$fixture/.devmap/graph/code_graph.json" ]; then
+            graph="$fixture/.devmap/graph/code_graph.json"
+          elif [ -f "$fixture/.devcouncil/graph/code_graph.json" ]; then
+            graph="$fixture/.devcouncil/graph/code_graph.json"
+          elif [ -f "$fixture/.devcouncil/code_graph.json" ]; then
+            graph="$fixture/.devcouncil/code_graph.json"
+          elif [ -f "$fixture/.devmap/code_graph.json" ]; then
+            graph="$fixture/.devmap/code_graph.json"
+          else
+            echo "code_graph.json missing after devmap build --manifest" >&2
+            exit 1
+          fi
+          indexed=0
+          stale=0
+          while IFS= read -r relpath; do
+            [ -n "$relpath" ] || continue
+            indexed=$((indexed + 1))
+            [ -e "$fixture/$relpath" ] || stale=$((stale + 1))
+          done < <(python3 scripts/graph-file-paths.py "$graph")
+          if [ "$indexed" -eq 0 ] || [ "$stale" -gt 0 ]; then
+            echo "repo navigation graph mismatch: indexed=$indexed stale=$stale" >&2
+            exit 1
+          fi
+          index_gen="$(printf '%s' "$mapout" | grep -o '"generation_id":[[:space:]]*[0-9]*' | head -1 | grep -o '[0-9]*$')"
+          graph_gen="$(grep -o '"generation_id":[[:space:]]*[0-9]*' "$graph" | head -1 | grep -o '[0-9]*$')"
+          graph_head="$(grep -o '"generated_head":[[:space:]]*"[0-9a-f]*"' "$graph" | head -1 | grep -oE '[0-9a-f]{7,}')"
+          head_sha="$(git -C "$fixture" rev-parse HEAD)"
+          if [ -z "$index_gen" ] || [ "$index_gen" != "$graph_gen" ]; then
+            echo "generation mismatch: status=$index_gen graph=$graph_gen" >&2
+            exit 1
+          fi
+          if [ -z "$graph_head" ] || [ "$graph_head" != "$head_sha" ]; then
+            echo "generated_head mismatch: graph=$graph_head head=$head_sha" >&2
+            exit 1
+          fi
+          echo "repo navigation fixture ok: indexed=$indexed generation=$index_gen head=${head_sha:0:12}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: devmap-contract-logs-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/devmap-worktree.json
+            ${{ runner.temp }}/devmap-contract.json
+          if-no-files-found: ignore
+          retention-days: 14

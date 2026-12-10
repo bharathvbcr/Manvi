@@ -301,7 +301,10 @@ func (w *PooledDevmap) ExtendedQuery(ctx context.Context, q ExtendedDevmapQuery)
 		return mapclient.AdvancedResult{}, err
 	}
 	defer done()
-	status, err := c.Status(ctx)
+	// Warm MCP status omits host_contract_version (a CLI-only field); read status
+	// through a direct CLI client, mirroring dc/devmap.Client.Advanced.
+	cliStatus := mapclient.New(c.Binary, c.Root)
+	status, err := cliStatus.Status(ctx)
 	if err != nil {
 		return mapclient.AdvancedResult{}, err
 	}

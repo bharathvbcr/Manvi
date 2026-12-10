@@ -10,7 +10,7 @@
       "legs": [
         "checks"
       ],
-      "why": "devmap is DevCouncil's binary; this repository does not build it."
+      "why": "devmap is DevCouncil's binary; core verify.sh legs do not build it. Live devmap verification runs in the dedicated devmap-contract CI job."
     },
     {
       "text": "local — this gate makes no request. The harness reports:",
@@ -288,7 +288,7 @@
       "legs": [
         "go-test"
       ],
-      "why": "Needs DevCouncil's devmap binary (built under ../DevCouncil/rust/target or on PATH); this repository does not build it, the same reason the checks leg names devmap not found."
+      "why": "Needs DevCouncil's devmap binary (built under ../DevCouncil/rust/target or on PATH); core verify.sh legs do not build it, the same reason the checks leg names devmap not found. Live devmap verification runs in the dedicated devmap-contract CI job."
     },
     {
       "test": "github.com/bharathvbcr/Manvi/manvi/codingagent.TestAdvW16CaseVariantCwdDoesNotReadAMarkerInHome",
