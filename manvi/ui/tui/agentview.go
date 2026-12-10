@@ -36,7 +36,8 @@ type AgentView struct {
 	retiredSincePaint bool
 
 	// queued holds follow-up prompts typed while a turn was running.
-	queued []string
+	queued      []string
+	queuePaused bool
 
 	// phase is what the running turn was last seen doing, and outcome how the
 	// last turn ended, until the operator has seen it. Both are for the
@@ -294,12 +295,51 @@ func (v *AgentView) Queue(text string) { v.queued = append(v.queued, text) }
 
 // Dequeue takes the next queued follow-up.
 func (v *AgentView) Dequeue() (string, bool) {
-	if len(v.queued) == 0 {
+	if v == nil || len(v.queued) == 0 {
 		return "", false
 	}
 	next := v.queued[0]
 	v.queued = v.queued[1:]
+	if len(v.queued) == 0 {
+		v.queuePaused = false
+	}
 	return next, true
+}
+
+// PopNextQueued removes and returns the next queued follow-up prompt.
+func (v *AgentView) PopNextQueued() (string, bool) {
+	return v.Dequeue()
+}
+
+// ClearQueue discards all queued follow-ups and clears the paused flag.
+func (v *AgentView) ClearQueue() int {
+	if v == nil {
+		return 0
+	}
+	n := len(v.queued)
+	v.queued = nil
+	v.queuePaused = false
+	return n
+}
+
+// QueuePaused reports whether queued follow-ups are paused awaiting operator action.
+func (v *AgentView) QueuePaused() bool {
+	if v == nil {
+		return false
+	}
+	return v.queuePaused
+}
+
+// SetQueuePaused sets whether queued follow-ups are paused. An empty queue is never paused.
+func (v *AgentView) SetQueuePaused(paused bool) {
+	if v == nil {
+		return
+	}
+	if len(v.queued) == 0 {
+		v.queuePaused = false
+		return
+	}
+	v.queuePaused = paused
 }
 
 // Queued exposes the pending follow-ups.
@@ -609,20 +649,37 @@ func (v *AgentView) liveThoughtPreview() string {
 }
 
 func (v *AgentView) drawQueue(b *render.Buffer, r render.Rect, th Theme) {
-	if r.Empty() {
+	if r.Empty() || r.W <= 2 {
 		return
 	}
 	b.Fill(r, ' ', th.Base())
 	g := th.Glyphs()
-	render.Styled("queued while busy — sent when this turn ends", th.Subtle()).
+	header := "queued while busy — sent when this turn ends"
+	headerStyle := th.Subtle()
+	if v.queuePaused {
+		header = "queue paused — /queue send, /queue edit, or /queue clear"
+		headerStyle = th.Status(StatusWarn)
+	}
+	render.Styled(header, headerStyle).
 		DrawIn(b, render.Rect{X: r.X + 1, Y: r.Y, W: r.W - 2, H: 1})
-	for i, q := range v.queued {
-		if i+1 >= r.H {
-			break
-		}
+	itemRows := r.H - 1
+	if itemRows <= 0 {
+		return
+	}
+	shown := len(v.queued)
+	overflow := 0
+	if len(v.queued) > itemRows {
+		shown = max(itemRows-1, 0)
+		overflow = len(v.queued) - shown
+	}
+	for i := range shown {
 		render.Styled("  "+g.Arrow+" ", th.Status(StatusInfo)).
-			Append(strings.ReplaceAll(q, "\n", " "), th.Muted()).
+			Append(strings.ReplaceAll(v.queued[i], "\n", " "), th.Muted()).
 			Truncate(r.W-2).Draw(b, r.X+1, r.Y+1+i)
+	}
+	if overflow > 0 {
+		render.Styled("  +"+itoa(overflow)+" more queued", th.Subtle()).
+			Truncate(r.W-2).Draw(b, r.X+1, r.Y+1+shown)
 	}
 }
 
