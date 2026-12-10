@@ -29,7 +29,11 @@
 //     bad request would take every other in-flight call down with it.
 //   - Unknown fields are ignored rather than refused, in both directions. The
 //     host and the harness are versioned and shipped separately, so a newer
-//     harness must not break an older host by adding a result field.
+//     harness must not break an older host by adding a result field, and a
+//     newer host must not break an older harness by adding a request field.
+//     Security-sensitive additive request fields (such as new harness or policy
+//     posture flags) must still gate on `hello` capability checks whenever
+//     silent fallback would be unsafe.
 package serve
 
 import "encoding/json"
@@ -42,6 +46,13 @@ import "encoding/json"
 // the only case a host cannot absorb silently — and the case where continuing
 // to talk is worse than refusing to.
 const ProtocolVersion = 1
+
+// MinProtocolVersion and MaxProtocolVersion bound the inclusive protocol
+// version range this harness can negotiate during `hello`.
+const (
+	MinProtocolVersion = ProtocolVersion
+	MaxProtocolVersion = ProtocolVersion
+)
 
 // maxTokenCount bounds every token count a host may state.
 //
@@ -187,8 +198,12 @@ const (
 
 // HelloParams is what the host declares about itself.
 type HelloParams struct {
-	// Protocol is the version the host was built against.
+	// Protocol is the version the host was built against. Required and positive.
 	Protocol int `json:"protocol"`
+	// MinProtocol and MaxProtocol optionally declare the inclusive protocol
+	// version range the host can speak for version negotiation.
+	MinProtocol int `json:"min_protocol,omitempty"`
+	MaxProtocol int `json:"max_protocol,omitempty"`
 	// Host names the calling program, for diagnostics only.
 	Host string `json:"host,omitempty"`
 }
@@ -196,6 +211,10 @@ type HelloParams struct {
 // HelloResult is what the harness declares back.
 type HelloResult struct {
 	Protocol int `json:"protocol"`
+	// MinProtocol and MaxProtocol report the inclusive protocol version range
+	// this harness supports for negotiation.
+	MinProtocol int `json:"min_protocol,omitempty"`
+	MaxProtocol int `json:"max_protocol,omitempty"`
 	// Ops lists the operations this build serves, so a host can degrade
 	// gracefully rather than discovering an unimplemented op mid-turn.
 	Ops []string `json:"ops"`

@@ -502,12 +502,12 @@ func TestOrganizeRepositoryFilterDoesNotHideBlockers(t *testing.T) {
 	}
 }
 
-func TestOrganizeRefusesUnknownFieldsAndLongIDs(t *testing.T) {
+func TestOrganizeIgnoresUnknownFieldsAndRefusesLongIDs(t *testing.T) {
 	f := &organizeFakeStore{withLinks: true}
 	suggestNow = func() time.Time { return time.Unix(suggestTestNow, 0) }
 	t.Cleanup(func() { suggestNow = time.Now })
-	if _, err := Organize(context.Background(), f, json.RawMessage(`{"limit":1}`)); err == nil {
-		t.Fatal("unknown field accepted")
+	if _, err := Organize(context.Background(), f, json.RawMessage(`{"limit":1}`)); err != nil {
+		t.Fatalf("unknown field refused: %v", err)
 	}
 	long := strings.Repeat("x", 129)
 	if _, err := Organize(context.Background(), f, json.RawMessage(`{"request_id":"`+long+`"}`)); err == nil {

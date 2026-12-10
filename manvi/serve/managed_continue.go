@@ -262,7 +262,7 @@ func (r *ManagedRunner) Continue(ctx context.Context, raw json.RawMessage) (Mana
 		return ManagedContinueResult{}, badRequest("managed continue params exceed their byte limit or contain invalid Unicode")
 	}
 	var in ManagedContinueParams
-	if e := strictParams(raw, opManagedContinue, &in); e != nil {
+	if e := decodeParams(raw, opManagedContinue, &in); e != nil {
 		return ManagedContinueResult{}, e
 	}
 	if !managedID(in.ID) {

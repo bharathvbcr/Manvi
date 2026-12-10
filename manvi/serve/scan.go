@@ -1,7 +1,6 @@
 package serve
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -233,15 +232,7 @@ func (v ScanView) clone() ScanView {
 }
 
 func scanStrict(raw json.RawMessage, into any) *Error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(into); err != nil {
-		return badRequest("scan params: %v", err)
-	}
-	if dec.More() {
-		return badRequest("scan params: trailing data")
-	}
-	return nil
+	return decodeParams(raw, "scan", into)
 }
 
 var scanRevision = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@^~{}-]{0,199}$`)

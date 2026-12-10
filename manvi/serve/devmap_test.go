@@ -31,7 +31,7 @@ func TestDevmapModuleNegotiatesAndPreservesCompleteness(t *testing.T) {
 		Index: &mapclient.Status{DBPath: "db", HostContractVersion: 1, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 3, IsFresh: true, Capabilities: map[string]any{"impact": true}},
 	}}
 	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{DevmapModule{ForRoot: func(string) DevmapClient { return fake }}}},
-		Request{ID: "h", Op: OpHello},
+		Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
 		Request{ID: "q", Op: OpDevmapQuery, Params: rootParams(t, `"kind":"impact","query":"Router","depth":3,"budget":900,"min_rung":"high"`)})
 	if !strings.Contains(string(responses[0].Result), OpDevmapQuery) || !strings.Contains(string(responses[0].Result), OpDevmapStatus) {
 		t.Fatalf("hello = %s", responses[0].Result)
@@ -50,7 +50,7 @@ func TestDevmapDependencyFailureIsTypedAndSessionSurvives(t *testing.T) {
 	fake := &fakeDevmap{err: errors.New("devmap schema 18 is incompatible with expected schema 19")}
 	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{DevmapModule{ForRoot: func(string) DevmapClient { return fake }}}},
 		Request{ID: "bad", Op: OpDevmapQuery, Params: rootParams(t, `"kind":"impact","query":"Router","depth":3`)},
-		Request{ID: "ok", Op: OpHello})
+		Request{ID: "ok", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	responses = byID(t, responses, "bad", "ok")
 	if responses[0].OK || responses[0].Error == nil || responses[0].Error.Code != ErrDependency {
 		t.Fatalf("dependency failure = %+v", responses[0])
@@ -60,16 +60,20 @@ func TestDevmapDependencyFailureIsTypedAndSessionSurvives(t *testing.T) {
 	}
 }
 
-func TestDevmapStatusAcceptsWhitespaceObjectAndRejectsFields(t *testing.T) {
+func TestDevmapStatusAcceptsWhitespaceObjectAndIgnoresUnknownFields(t *testing.T) {
 	fake := &fakeDevmap{result: mapclient.AdvancedResult{Index: &mapclient.Status{HostContractVersion: 1}}}
 	responses := roundTrip(t, Options{Modules: []Module{DevmapModule{ForRoot: func(string) DevmapClient { return fake }}}},
 		Request{ID: "space", Op: OpDevmapStatus, Params: json.RawMessage(" \n { \"root\": " + quote(devmapRoot(t)) + " } \t")},
-		Request{ID: "field", Op: OpDevmapStatus, Params: rootParams(t, `"extra":1`)})
+		Request{ID: "field", Op: OpDevmapStatus, Params: rootParams(t, `"extra":1`)},
+		Request{ID: "array", Op: OpDevmapStatus, Params: json.RawMessage(`[]`)})
 	if !responses[0].OK {
 		t.Fatalf("whitespace object refused: %+v", responses[0])
 	}
-	if responses[1].OK || responses[1].Error == nil || responses[1].Error.Code != ErrBadRequest {
-		t.Fatalf("unexpected status params accepted: %+v", responses[1])
+	if !responses[1].OK {
+		t.Fatalf("unknown field refused: %+v", responses[1])
+	}
+	if responses[2].OK || responses[2].Error == nil || responses[2].Error.Code != ErrBadRequest {
+		t.Fatalf("non-object status params accepted: %+v", responses[2])
 	}
 }
 

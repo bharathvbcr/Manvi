@@ -54,7 +54,7 @@ func automaticInput(raw json.RawMessage) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
 	}
-	_, err := enhancementObject(raw, 1024)
+	_, err := decodeWireObject(raw, 1024)
 	return err
 }
 

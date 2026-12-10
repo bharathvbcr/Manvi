@@ -429,7 +429,7 @@ func TestAssistParamsAreDecodedStrictly(t *testing.T) {
 		{"dry run needs neither prompt", `{"max_output_tokens":10,"dry_run":true}`, true},
 		{"dry run with empty prompts", `{"system":"","user":"","max_output_tokens":10,"dry_run":true}`, true},
 		{"dry_run false is an ordinary call", `{"system":"s","user":"u","max_output_tokens":10,"dry_run":false}`, true},
-		{"unknown field", `{"system":"s","user":"u","max_output_tokens":10,"temperature":0}`, false},
+		{"unknown field", `{"system":"s","user":"u","max_output_tokens":10,"temperature":0}`, true},
 		{"case-variant key", `{"System":"s","user":"u","max_output_tokens":10}`, false},
 		{"duplicate key", `{"system":"s","system":"t","user":"u","max_output_tokens":10}`, false},
 		{"system over cap", `{"system":"` + big(32769) + `","user":"u","max_output_tokens":10}`, false},
@@ -466,10 +466,10 @@ func TestAssistParamsAreDecodedStrictly(t *testing.T) {
 func TestAssistWireRefusesBadParamsBeforeAnyProviderWork(t *testing.T) {
 	env := newAssistEnv(t, nil)
 	responses := roundTrip(t, Options{Modules: []Module{assistModule(env)}},
-		Request{ID: "unknown", Op: OpWorkAssistComplete, Params: json.RawMessage(`{"system":"s","user":"u","max_output_tokens":9,"extra":1}`)},
+		Request{ID: "dup", Op: OpWorkAssistComplete, Params: json.RawMessage(`{"system":"s","system":"t","user":"u","max_output_tokens":9}`)},
 		Request{ID: "empty", Op: OpWorkAssistComplete, Params: json.RawMessage(`{"system":"s","user":"","max_output_tokens":9}`)},
 		Request{ID: "none", Op: OpWorkAssistComplete})
-	for _, r := range byID(t, responses, "unknown", "empty", "none") {
+	for _, r := range byID(t, responses, "dup", "empty", "none") {
 		if r.OK || r.Error == nil || r.Error.Code != ErrBadRequest {
 			t.Errorf("%s = %+v", r.ID, r)
 		}
@@ -522,7 +522,7 @@ func TestAssistIsAHostOperationOnItsOwnLane(t *testing.T) {
 		t.Fatalf("deadline = %v", got)
 	}
 	env := newAssistEnv(t, nil)
-	resp := roundTrip(t, Options{Modules: []Module{assistModule(env)}}, Request{ID: "h", Op: OpHello})[0]
+	resp := roundTrip(t, Options{Modules: []Module{assistModule(env)}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	var hello HelloResult
 	if err := json.Unmarshal(resp.Result, &hello); err != nil {
 		t.Fatal(err)
@@ -534,7 +534,7 @@ func TestAssistIsAHostOperationOnItsOwnLane(t *testing.T) {
 		t.Fatalf("limits = %+v", got)
 	}
 	// Like refine, it is served only where an enhancement selection is configured.
-	bare := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: env.runner.client, Runner: env.runner}}}, Request{ID: "h", Op: OpHello})[0]
+	bare := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: env.runner.client, Runner: env.runner}}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	if bytes.Contains(bare.Result, []byte(OpWorkAssistComplete)) {
 		t.Fatalf("assist advertised without a configuration: %s", bare.Result)
 	}
@@ -594,7 +594,7 @@ func TestAssistAnswersBusyOnTheWireWhileTwoAreInFlightAndNeverQueuesBehindThem(t
 		t.Fatalf("third = %+v", third)
 	}
 	// Other lanes are untouched while two assist calls are held.
-	s.send("hello", OpHello, "")
+	s.send("hello", OpHello, `{"protocol":1}`)
 	if r := s.await("hello", time.Second); !r.OK {
 		t.Fatalf("hello: %+v", r)
 	}

@@ -224,8 +224,8 @@ func (m WorkbenchModule) Configure(r *Router) error {
 				var p struct {
 					RepoRoot string `json:"repo_root"`
 				}
-				if err := json.Unmarshal(raw, &p); err != nil {
-					return nil, badRequest("refinement params: %v", err)
+				if e := decodeParams(raw, "refinement", &p); e != nil {
+					return nil, e
 				}
 				root, e := canonicalRepoRoot(ctx, "repo_root", p.RepoRoot)
 				if e != nil {
@@ -260,7 +260,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 				if len(raw) == 0 {
 					raw = json.RawMessage(`{}`)
 				}
-				if _, err := enhancementObject(raw, 1024); err != nil {
+				if _, err := decodeWireObject(raw, 1024); err != nil {
 					return nil, &Error{Code: "invalid_input", Message: err.Error()}
 				}
 				return configuration, nil

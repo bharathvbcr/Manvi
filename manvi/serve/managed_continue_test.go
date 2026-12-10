@@ -564,7 +564,7 @@ func TestManagedContinueBoundsTheMessageTheRateAndThePreparation(t *testing.T) {
 	}
 	for name, params := range map[string]string{
 		"no request id": `{"id":"run","message":"x"}`,
-		"unknown field": `{"id":"run","request_id":"r","message":"x","resume":true}`,
+		"duplicate key": `{"id":"run","id":"run","request_id":"r","message":"x"}`,
 		"no run":        `{"request_id":"r","message":"x"}`,
 		"not json":      `[1]`,
 	} {

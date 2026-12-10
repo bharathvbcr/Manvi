@@ -553,8 +553,11 @@ func TestScanRootIsValidatedAndNeverTheSidecarCwd(t *testing.T) {
 			t.Errorf("since %q: %+v", since, e)
 		}
 	}
-	if _, e := h.runner.Start(context.Background(), json.RawMessage(`{"repo_root":"/x","extra":1}`)); e == nil || e.Code != ErrBadRequest {
-		t.Errorf("unknown field: %+v", e)
+	if _, e := h.runner.Start(context.Background(), json.RawMessage(`{"repo_root":"/x","extra":1}`)); e == nil || e.Code != ErrBadRoot {
+		t.Errorf("unknown field should be ignored and still validate root: %+v", e)
+	}
+	if _, e := h.runner.Start(context.Background(), json.RawMessage(`{"repo_root":"/x","repo_root":"/y"}`)); e == nil || e.Code != ErrBadRequest {
+		t.Errorf("duplicate field: %+v", e)
 	}
 	// The factories are only ever asked about the validated root.
 	if v := h.scan(t, repo, ""); v.RepoRoot != repo {
@@ -723,7 +726,7 @@ func TestScanOpsAreServedOnTheirOwnLaneAndRefuseBadRoots(t *testing.T) {
 	t.Cleanup(client.Close)
 	module := WorkbenchModule{Client: client, Scan: h.runner}
 	responses := roundTrip(t, Options{Modules: []Module{module}},
-		Request{ID: "hello", Op: OpHello},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
 		Request{ID: "rel", Op: OpScanGaps, Params: json.RawMessage(`{"repo_root":"relative/path"}`)},
 		Request{ID: "get", Op: OpScanGet, Params: json.RawMessage(`{"scan_id":"nope"}`)},
 		Request{ID: "cancel", Op: OpScanCancel, Params: json.RawMessage(`{"scan_id":"nope"}`)},

@@ -363,8 +363,16 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		t.Fatal("a protocol mismatch was accepted")
 	}
 
+	// Omitted params and protocol: 0 are rejected with E_BAD_REQUEST.
+	for _, raw := range []json.RawMessage{nil, json.RawMessage(`{}`), json.RawMessage(`{"protocol":0}`)} {
+		r := roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: raw})[0]
+		if r.OK || r.Error == nil || r.Error.Code != ErrBadRequest {
+			t.Fatalf("hello(%s) = %+v, want E_BAD_REQUEST", raw, r)
+		}
+	}
+
 	// And the matching version is accepted, reporting what it serves.
-	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello})[0]
+	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}
@@ -579,7 +587,7 @@ func TestCancellationEndsServeWhileStdinStaysOpen(t *testing.T) {
 	go func() { done <- srv.Serve(ctx, pr) }()
 
 	// One full round trip proves the server was live on the blocking read.
-	req, err := json.Marshal(Request{ID: "live", Op: OpHello})
+	req, err := json.Marshal(Request{ID: "live", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
