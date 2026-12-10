@@ -12,6 +12,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // Compaction shortens tool results to keep a turn inside the model's context
@@ -559,89 +560,9 @@ func withImageNotice(text string, n int) string {
 // difference between a short result and a shortened one — an implicit cut reads
 // as "the tool found this much", which is a fact that was never true.
 func CompactToolResultText(text string, maxChars int) string {
-	if maxChars <= 0 || len(text) <= maxChars {
-		return text
-	}
-
-	lines := strings.Split(text, "\n")
-	if len(lines) >= 8 {
-		// The elision notice comes out of the budget rather than being added on
-		// top of it. Splitting maxChars in half for the two ends and then
-		// appending the marker made the result overshoot the floor it was
-		// compacted to — measured at 8 bytes over the 1200 floor and 44 over
-		// the 120 floor — and made this function non-idempotent, so compacting
-		// an already-compacted result produced a third distinct string. Both
-		// matter to the prefix cache: the floor is the number the planner
-		// budgeted against, and any changed byte invalidates everything after
-		// it. len(lines) is used for the marker's width because it is an upper
-		// bound on the omitted count, so reserving it can never under-reserve.
-		marker := fmt.Sprintf(CompactionMarker, len(lines))
-		budget := maxChars - len(marker) - 1
-		half := budget / 2
-		var head []string
-		used := 0
-		for _, ln := range lines {
-			if used+len(ln)+1 > half {
-				break
-			}
-			head = append(head, ln)
-			used += len(ln) + 1
-		}
-		var tail []string
-		used = 0
-		// From len(head), not len(head)+1: head occupies indices 0..len(head)-1,
-		// so index len(head) is the first line the head did not take and there
-		// is no overlap. Starting one later discarded a line that had budget.
-		for i := len(lines) - 1; i >= len(head); i-- {
-			if used+len(lines[i])+1 > half {
-				break
-			}
-			tail = append([]string{lines[i]}, tail...)
-			used += len(lines[i]) + 1
-		}
-		omitted := len(lines) - len(head) - len(tail)
-		if omitted > 0 && len(head)+len(tail) > 0 {
-			var b strings.Builder
-			for _, ln := range head {
-				b.WriteString(ln)
-				b.WriteString("\n")
-			}
-			fmt.Fprintf(&b, CompactionMarker+"\n", omitted)
-			for i, ln := range tail {
-				b.WriteString(ln)
-				if i < len(tail)-1 {
-					b.WriteString("\n")
-				}
-			}
-			// Never longer than the input, and never over the floor it was
-			// asked for. Failing either, fall through to the rune cut below
-			// rather than return something that breaks the caller's budget.
-			if out := b.String(); len(out) < len(text) && len(out) <= maxChars {
-				return out
-			}
-		}
-	}
-
-	// Few lines, or the line-wise attempt did not help: cut on a rune boundary
-	// so the result is still valid UTF-8, which a byte slice through a
-	// multi-byte character would not be.
-	runes := []rune(text)
-	keep := maxChars
-	if keep > len(runes) {
-		keep = len(runes)
-	}
-	for keep > 0 && len(string(runes[:keep])) > maxChars {
-		keep--
-	}
-	out := string(runes[:keep]) + "\n" + fmt.Sprintf(CompactionMarker, 0)
-
-	// The elision notice has a length of its own, so on a short result it can
-	// cost more than it saves. Compaction that makes the prompt bigger is
-	// strictly worse than leaving it alone: it spends context and breaks the
-	// prefix to achieve nothing.
-	if len(out) >= len(text) {
-		return text
-	}
+	out, _ := tools.TruncateHeadTail(text, maxChars, func(omittedLines, _ int) string {
+		return fmt.Sprintf(CompactionMarker, omittedLines)
+	})
 	return out
 }
 

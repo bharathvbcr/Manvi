@@ -60,6 +60,15 @@ under **Unreleased** in the same commit as the code.
   `agent.Loop` so a `devcouncil_read_file` result compacted before the model
   sees it is not marked as read in full for `devcouncil_write_file`'s overwrite
   guard.
+- Budget-aware `PostExecute` tool output capping: `Loop.runCall` now computes a
+  per-result byte cap from `Loop.Budget()`, static prompt/schema tokens, and the
+  tokenizer `Calibrator`, passing it via `tools.View` (and bounding
+  `devcouncil_batch` by the same cap). A stateless `PostExecute` listener on
+  `tools.Registry` truncates oversized `Result.Text` and `Result.Content` text
+  blocks on UTF-8 rune boundaries using shared head-and-tail truncation while
+  preserving `ImageBlock` entries, credential scrubbing, and `hygiene` escaping.
+  Truncated results clear `Result.OnShown`, so `devcouncil_write_file` continues
+  to refuse overwriting files whose read was truncated.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

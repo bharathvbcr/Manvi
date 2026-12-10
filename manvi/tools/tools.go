@@ -339,11 +339,12 @@ type PostExecute struct {
 
 // Registry holds tools and runs the pipeline.
 type Registry struct {
-	mu          sync.RWMutex
-	tools       map[string]Tool
-	active      map[string]bool
-	dynamicMode bool
-	bus         *bus.Bus
+	mu               sync.RWMutex
+	tools            map[string]Tool
+	active           map[string]bool
+	dynamicMode      bool
+	bus              *bus.Bus
+	outputCapEnabled bool
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -399,11 +400,13 @@ func (r *Registry) scrubText(text string) string {
 
 // NewRegistry returns a registry bound to an event bus.
 func NewRegistry(b *bus.Bus) *Registry {
-	return &Registry{
+	r := &Registry{
 		tools:  map[string]Tool{},
 		active: map[string]bool{},
 		bus:    b,
 	}
+	_ = r.EnableOutputCap()
+	return r
 }
 
 // Register adds a tool. A duplicate name is an error: two tools answering to
@@ -799,11 +802,12 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := &Registry{
-		tools:       make(map[string]Tool, len(r.tools)),
-		active:      make(map[string]bool, len(r.active)),
-		dynamicMode: r.dynamicMode,
-		bus:         r.bus,
-		scrub:       r.scrub,
+		tools:            make(map[string]Tool, len(r.tools)),
+		active:           make(map[string]bool, len(r.active)),
+		dynamicMode:      r.dynamicMode,
+		bus:              r.bus,
+		outputCapEnabled: r.outputCapEnabled,
+		scrub:            r.scrub,
 	}
 	for name, t := range r.tools {
 		if keep(t) {
@@ -823,10 +827,11 @@ func (r *Registry) CloneEmpty() *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return &Registry{
-		tools:  make(map[string]Tool, len(r.tools)),
-		active: make(map[string]bool, len(r.active)),
-		bus:    r.bus,
-		scrub:  r.scrub,
+		tools:            make(map[string]Tool, len(r.tools)),
+		active:           make(map[string]bool, len(r.active)),
+		bus:              r.bus,
+		outputCapEnabled: r.outputCapEnabled,
+		scrub:            r.scrub,
 	}
 }
 
@@ -1274,6 +1279,11 @@ type View struct {
 	// Filtered is set when only lines matching a pattern are kept, so even a
 	// short answer may not arrive whole.
 	Filtered bool
+	// DeferCap is set by container tools (devcouncil_batch, devcouncil_script)
+	// that filter and bound the handler's raw output themselves after Run
+	// returns, so PostExecute leaves the result untouched for the container's
+	// own fold.
+	DeferCap bool
 }
 
 // WithView attaches the view a call's answer will be cut to.

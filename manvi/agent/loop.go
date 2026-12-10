@@ -35,6 +35,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -541,6 +542,56 @@ func (l *Loop) Budget() Budget {
 		reserved = window / 2
 	}
 	return Budget{ContextWindow: window, ReservedOutput: reserved, Overhead: templateOverhead}
+}
+
+const (
+	// minToolResultCapBytes is the floor below which a single tool result is
+	// never capped, even on a tiny or heavily-loaded context window.
+	minToolResultCapBytes = 4 << 10
+	// baseToolResultCapCeiling is the ceiling for a 32K context window; larger
+	// windows scale up to maxToolResultCapBytes.
+	baseToolResultCapCeiling = 64 << 10
+	// maxToolResultCapBytes is the global upper bound on a single tool result.
+	maxToolResultCapBytes = 256 << 10
+	// toolResultCapFraction is the share of remaining threshold tokens that a
+	// single tool result may consume.
+	toolResultCapFraction = 0.35
+	// toolResultBytesPerToken is a conservative bytes-per-estimated-token
+	// factor for code and JSON tool outputs.
+	toolResultBytesPerToken = 3.0
+)
+
+// toolResultCapBytes computes the per-result byte cap from the loop's context
+// budget, static prompt and tool schemas, and tokenizer calibration ratio.
+func (l *Loop) toolResultCapBytes() int {
+	budget := l.Budget()
+	threshold := budget.Threshold()
+	staticTokens := prompt.EstimateTokens(l.cfg.SystemPrompt) + CountToolTokens(l.wireSchemas())
+	remainingTokens := threshold - l.calib.Calibrated(staticTokens)
+	if remainingTokens < 0 {
+		remainingTokens = 0
+	}
+
+	ratio := l.calib.Ratio()
+	capTokens := float64(remainingTokens) * toolResultCapFraction
+	capBytes := int((capTokens / ratio) * toolResultBytesPerToken)
+
+	window := budget.ContextWindow
+	if window > maxThreshold {
+		window = maxThreshold
+	}
+	ceiling := max(baseToolResultCapCeiling, window*2)
+	if ceiling > maxToolResultCapBytes {
+		ceiling = maxToolResultCapBytes
+	}
+
+	if capBytes < minToolResultCapBytes {
+		return minToolResultCapBytes
+	}
+	if capBytes > ceiling {
+		return ceiling
+	}
+	return capBytes
 }
 
 // compact plans, records and re-derives. It returns the history to send.
@@ -1620,7 +1671,11 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		result = l.runScript(ctx, out, tally, call)
 
 	default:
-		result = l.tools.Run(tools.WithDeferredShown(ctx), tools.Call{
+		// The view carries the budget-aware output cap; deferred-shown tells
+		// handlers the loop commits Result.OnShown itself (recordCall queues
+		// it on pendingShown) once the model receives the answer uncompacted.
+		callCtx := tools.WithView(tools.WithDeferredShown(ctx), tools.View{MaxBytes: l.toolResultCapBytes()})
+		result = l.tools.Run(callCtx, tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
 		l.account(out, tally, call.Name, result)

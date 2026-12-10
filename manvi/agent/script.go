@@ -294,7 +294,7 @@ func (r *scriptRun) toolFunc(ctx context.Context, name string) *starlark.Builtin
 		}
 
 		id := llm.CallID(fmt.Sprintf("%s#%d", r.id, r.calls))
-		view := tools.View{MaxLines: maxBatchLines, MaxBytes: maxBatchCallBytes}
+		view := tools.View{MaxLines: maxBatchLines, MaxBytes: maxBatchCallBytes, DeferCap: true}
 		result := r.l.tools.Run(tools.WithView(ctx, view), tools.Call{ID: id, Name: name, Arguments: []byte(callArgs)})
 		r.out.ToolCalls++
 		r.l.account(r.out, r.tally, name, result)
