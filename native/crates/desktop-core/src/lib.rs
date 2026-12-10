@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 pub use visual::{
-    PixelPoint, PixelRect, ResolvedTarget, VisualAnchor, VisualMatch, resolve_visual,
-    revalidate_visual,
+    PixelPoint, PixelRect, ResolvedTarget, VisualAnchor, VisualMatch, protected_node_rects,
+    resolve_visual, resolve_visual_with_protected, revalidate_visual, sensitive_pixel_rect,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -483,6 +483,8 @@ pub struct WorkerRequest {
     pub expected_nodes: Option<Vec<Node>>,
     #[serde(default)]
     pub expected_input: Option<InputStamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_regions: Vec<PixelRect>,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {

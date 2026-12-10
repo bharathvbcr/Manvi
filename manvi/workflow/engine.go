@@ -515,6 +515,9 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.Observation = event.Observation
 		rung := ladder[event.Observation.StrategyIndex]
 		if anchor := rung.Visual; anchor != nil {
+			if step.Kind != "click" || step.Effect != "change" {
+				return previous, nil, errors.New("visual targets support only explicitly approved change-effect clicks")
+			}
 			v := event.Observation.Visual
 			if v == nil || v.TargetID != event.Observation.TargetID || v.AnchorSHA256 != anchor.SHA256 || len(v.FrameSHA256) != 64 || !v.Matched.Inside(anchor.FrameWidth, anchor.FrameHeight) || v.Matched.Width != anchor.Width || v.Matched.Height != anchor.Height {
 				return previous, nil, errors.New("visual observation lacks its native match binding")
@@ -704,6 +707,9 @@ func consultRecovery(p *Program, s State, step Step, obs Observation, inputs map
 	}
 	for _, r := range p.spec.Recoveries {
 		if r.When.Target != obs.Target {
+			continue
+		}
+		if p.spec.Targets[r.When.Target].HasVisual() || p.spec.Targets[r.Action.Target].HasVisual() {
 			continue
 		}
 		if s.RecoveryCounts[r.ID] >= r.Max {
