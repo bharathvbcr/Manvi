@@ -238,7 +238,7 @@ func TestBankBalanceObservesOncePerDispatchNotOncePerStep(t *testing.T) {
 	for _, step := range []string{"settle", "route", "balance"} {
 		n := 0
 		for _, r := range records {
-			if r.Kind == "observation" && r.ActionID == "run:"+step {
+			if r.Kind == "observation" && r.ActionID == "run:"+step+":dispatch:2" {
 				n++
 			}
 		}

@@ -155,17 +155,170 @@ func TestDeclaredRecoveryExecutesAndRecordsRecoveryID(t *testing.T) {
 	if !seen {
 		t.Fatal("recovery_id missing from records")
 	}
+	d.mu.Lock()
+	ids := append([]string(nil), d.actionIDs...)
+	d.mu.Unlock()
+	if len(ids) != 2 || ids[0] == ids[1] {
+		t.Fatalf("expected 2 distinct dispatched action IDs, got %v", ids)
+	}
+}
+
+func TestRepeatedDeclaredRecoveriesProduceUniqueActionIDs(t *testing.T) {
+	balance := "$1,250.00"
+	o := observationFixture(t)
+	o.Nodes = []Node{
+		{ID: "dismiss", Role: "button", Name: "Dismiss", Enabled: true, Actions: []string{"press"}},
+		{ID: "balance", Role: "text_field", Name: "Balance", Value: &balance, Enabled: true},
+	}
+	spec := workflow.Capability{
+		SchemaVersion: 1, ID: "bank", Revision: "1", Application: "bank",
+		Targets: map[string]workflow.Selector{
+			"search":  {Role: "button", Name: "Search"},
+			"dismiss": {Role: "button", Name: "Dismiss"},
+			"balance": {Name: "Balance"},
+		},
+		Recoveries: []workflow.Recovery{{
+			ID:     "dismiss_overlay",
+			When:   workflow.RecoveryWhen{Target: "search", Predicate: workflow.Predicate{Op: "exists"}},
+			Action: workflow.RecoveryAction{Kind: "press", Target: "dismiss"},
+			Max:    2,
+		}},
+		Limits: workflow.Limits{MaxActions: 40, ActiveSeconds: 300, ObservationAttempts: 1, InterventionSeconds: 600},
+		Steps: []workflow.Step{
+			{ID: "search", Kind: "press", Target: "search", Effect: "read"},
+			{ID: "read", Kind: "extract", Target: "balance", Effect: "read", Output: "balance", OutputType: "money", Currency: "USD"},
+		},
+	}
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acts := 0
+	d := &countingDesktop{testDesktop: testDesktop{observation: o}, afterAct: func(d *countingDesktop) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		acts++
+		if acts >= 2 {
+			d.observation.Nodes = []Node{
+				{ID: "search", Role: "button", Name: "Search", Enabled: true, Actions: []string{"press"}},
+				{ID: "balance", Role: "text_field", Name: "Balance", Value: &balance, Enabled: true},
+			}
+		}
+	}}
+	opts := RunOptions{
+		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+	}
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.State.Phase != workflow.Completed {
+		t.Fatalf("%+v %v", result, err)
+	}
+	if result.State.RecoveryCounts["dismiss_overlay"] != 2 {
+		t.Fatalf("recovery counts=%v", result.State.RecoveryCounts)
+	}
+	d.mu.Lock()
+	ids := append([]string(nil), d.actionIDs...)
+	d.mu.Unlock()
+	if len(ids) != 3 {
+		t.Fatalf("expected 3 dispatched actions (2 recoveries + 1 step), got %v", ids)
+	}
+	uniq := map[string]bool{}
+	for _, id := range ids {
+		if len(id) == 0 || len(id) > 160 {
+			t.Fatalf("dispatched action ID out of bounds: %q (%d)", id, len(id))
+		}
+		if uniq[id] {
+			t.Fatalf("duplicate dispatched action ID: %v", ids)
+		}
+		uniq[id] = true
+	}
+}
+
+type actionBinding struct {
+	sessionID     string
+	runID         string
+	epoch         uint64
+	observationID string
+	targetID      string
+	kind          string
+	effect        string
+	text          string
+	hasText       bool
+	scrollY       int32
+	hasScrollY    bool
+}
+
+type recordedAction struct {
+	binding actionBinding
+	receipt Receipt
 }
 
 type countingDesktop struct {
 	testDesktop
-	afterAct func(*countingDesktop)
+	afterAct  func(*countingDesktop)
+	seen      map[string]recordedAction
+	actionIDs []string
 }
 
 func (d *countingDesktop) Act(ctx context.Context, s Session, a Action) (Receipt, error) {
+	if a.ActionID == "" || len(a.ActionID) > 160 {
+		return Receipt{ActionID: a.ActionID, Delivery: "not_sent"}, &BrokerError{
+			Code:     "invalid_action",
+			Delivery: "not_sent",
+			Message:  "Action and target identities must be nonempty and bounded",
+		}
+	}
+	binding := actionBinding{
+		sessionID:     s.ID,
+		runID:         s.RunID,
+		epoch:         s.Epoch,
+		observationID: a.ObservationID,
+		targetID:      a.TargetID,
+		kind:          a.Kind,
+		effect:        a.Effect,
+	}
+	if a.Text != nil {
+		binding.text = *a.Text
+		binding.hasText = true
+	}
+	if a.ScrollY != nil {
+		binding.scrollY = *a.ScrollY
+		binding.hasScrollY = true
+	}
+	d.mu.Lock()
+	if d.seen == nil {
+		d.seen = map[string]recordedAction{}
+	}
+	if prev, ok := d.seen[a.ActionID]; ok {
+		d.mu.Unlock()
+		if prev.binding != binding {
+			return Receipt{ActionID: a.ActionID, Delivery: "not_sent"}, &BrokerError{
+				Code:     "action_id_conflict",
+				Delivery: "not_sent",
+				Message:  "Action ID was already used with different inputs or context",
+			}
+		}
+		return prev.receipt, nil
+	}
+	d.mu.Unlock()
+
 	receipt, err := d.testDesktop.Act(ctx, s, a)
-	if err == nil && d.afterAct != nil {
-		d.afterAct(d)
+	if err == nil {
+		d.mu.Lock()
+		d.seen[a.ActionID] = recordedAction{binding: binding, receipt: receipt}
+		d.actionIDs = append(d.actionIDs, a.ActionID)
+		d.mu.Unlock()
+		if d.afterAct != nil {
+			d.afterAct(d)
+		}
 	}
 	return receipt, err
 }
