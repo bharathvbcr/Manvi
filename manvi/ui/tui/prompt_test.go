@@ -107,6 +107,44 @@ func TestTriggerDetection(t *testing.T) {
 	}
 }
 
+func TestActiveTriggerAtCursorZero(t *testing.T) {
+	cases := []struct {
+		text          string
+		wantAfterStep Trigger
+	}{
+		{"/", Trigger{Kind: '/', Query: "", Start: 0}},
+		{"/check", Trigger{Kind: '/', Query: "", Start: 0}},
+		{"/etc/hosts", Trigger{Kind: '/', Query: "", Start: 0}},
+		{"/check\nnext", Trigger{Kind: '/', Query: "", Start: 0}},
+		{"@top", Trigger{Kind: '@', Query: "", Start: 0}},
+	}
+	for _, c := range cases {
+		t.Run(c.text, func(t *testing.T) {
+			p := NewPrompt()
+			p.SetValue(c.text)
+			p.SetCursor(0)
+			if got := p.ActiveTrigger(); got != (Trigger{}) {
+				t.Fatalf("at cursor 0: ActiveTrigger() = %+v, want zero Trigger", got)
+			}
+			p.MoveRight()
+			if got := p.ActiveTrigger(); got != c.wantAfterStep {
+				t.Fatalf("at cursor 1: ActiveTrigger() = %+v, want %+v", got, c.wantAfterStep)
+			}
+		})
+	}
+
+	t.Run("out-of-range cursor", func(t *testing.T) {
+		p := &Prompt{runes: []rune("/check"), cursor: 99}
+		if got := p.ActiveTrigger(); got != (Trigger{}) {
+			t.Fatalf("out-of-range cursor: ActiveTrigger() = %+v, want zero Trigger", got)
+		}
+		p.cursor = -1
+		if got := p.ActiveTrigger(); got != (Trigger{}) {
+			t.Fatalf("negative cursor: ActiveTrigger() = %+v, want zero Trigger", got)
+		}
+	})
+}
+
 func TestApplyCompletionReplacesOnlyTheTrigger(t *testing.T) {
 	p := NewPrompt()
 	p.SetValue("look at @src/ma")

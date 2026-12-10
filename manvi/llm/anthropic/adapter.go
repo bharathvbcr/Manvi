@@ -168,6 +168,7 @@ const (
 	BlockThinking         = "thinking"
 	BlockRedactedThinking = "redacted_thinking"
 	BlockToolUse          = "tool_use"
+	BlockToolReference    = "tool_reference"
 
 	DeltaText      = "text_delta"
 	DeltaThinking  = "thinking_delta"
@@ -438,9 +439,10 @@ type wireThinking struct {
 }
 
 type wireTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema"`
+	DeferLoading bool            `json:"defer_loading,omitempty"`
 }
 
 type wireMessage struct {
@@ -466,6 +468,9 @@ type wireBlock struct {
 	ToolUseID string      `json:"tool_use_id,omitempty"`
 	Content   []wireBlock `json:"content,omitempty"`
 	IsError   bool        `json:"is_error,omitempty"`
+
+	// tool_reference
+	ToolName string `json:"tool_name,omitempty"`
 
 	// image
 	Source *wireSource `json:"source,omitempty"`
@@ -613,9 +618,16 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 	if req.NoToolCalls && len(req.Tools) > 0 {
 		out.ToolChoice = &wireToolChoice{Type: "none"}
 	}
+	canDefer := false
+	if c, ok := Capability(req.Model); ok {
+		canDefer = c.SupportsDeferredTools
+	}
 	for _, tool := range req.Tools {
 		out.Tools = append(out.Tools, wireTool{
-			Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema,
+			Name:         tool.Name,
+			Description:  tool.Description,
+			InputSchema:  tool.InputSchema,
+			DeferLoading: canDefer && tool.Deferred,
 		})
 	}
 	search, withSearch, err := a.searchTool(req)
@@ -628,7 +640,7 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 	}
 	var pairs pairing
 	for i, msg := range req.Messages {
-		converted, keep, err := toWireMessage(msg)
+		converted, keep, err := toWireMessageFor(msg, canDefer)
 		if err != nil {
 			return nil, fmt.Errorf("anthropic: message %d: %w", i, err)
 		}
@@ -672,6 +684,10 @@ const emptyErrorResultText = "(no output)"
 // not model output but the caller's mistake, and dropping it would change who
 // spoke last, so it is refused.
 func toWireMessage(msg llm.Message) (wire wireMessage, keep bool, err error) {
+	return toWireMessageFor(msg, true)
+}
+
+func toWireMessageFor(msg llm.Message, canDefer bool) (wire wireMessage, keep bool, err error) {
 	// A role:"system" message inside the conversation is the documented
 	// append-only way to change instructions after the start (shared/
 	// prompt-caching.md, "Mid-conversation system messages": no beta header,
@@ -680,7 +696,7 @@ func toWireMessage(msg llm.Message) (wire wireMessage, keep bool, err error) {
 	// checked in ValidateRequest, where the model is known.
 	out := wireMessage{Role: string(msg.Role)}
 	for _, block := range msg.Content {
-		converted, ok, err := toWireBlock(block)
+		converted, ok, err := toWireBlockFor(block, canDefer)
 		if err != nil {
 			return wireMessage{}, false, err
 		}
@@ -705,6 +721,10 @@ func toWireMessage(msg llm.Message) (wire wireMessage, keep bool, err error) {
 // read_file result; thinking cut off by max_tokens before its signature), so
 // fixing only the producers would leave every old session unreplayable.
 func toWireBlock(block llm.ContentBlock) (wire wireBlock, ok bool, err error) {
+	return toWireBlockFor(block, true)
+}
+
+func toWireBlockFor(block llm.ContentBlock, canDefer bool) (wire wireBlock, ok bool, err error) {
 	switch b := block.(type) {
 	case llm.TextBlock:
 		// Empty text violates TextBlockParam's minLength 1 (the reference). A
@@ -753,7 +773,7 @@ func toWireBlock(block llm.ContentBlock) (wire wireBlock, ok bool, err error) {
 		// placeholder, which also tells the model something happened.
 		out := wireBlock{Type: "tool_result", ToolUseID: string(b.ToolCallID), IsError: b.IsError}
 		for _, inner := range b.Content {
-			converted, keep, err := toWireBlock(inner)
+			converted, keep, err := toWireBlockFor(inner, canDefer)
 			if err != nil {
 				return wireBlock{}, false, err
 			}
@@ -765,6 +785,11 @@ func toWireBlock(block llm.ContentBlock) (wire wireBlock, ok bool, err error) {
 			out.Content = []wireBlock{{Type: BlockText, Text: emptyErrorResultText}}
 		}
 		return out, true, nil
+	case llm.ToolReferenceBlock:
+		if !canDefer || b.ToolName == "" {
+			return wireBlock{}, false, nil
+		}
+		return wireBlock{Type: BlockToolReference, ToolName: b.ToolName}, true, nil
 	default:
 		return wireBlock{}, false, fmt.Errorf("anthropic: cannot send a %s block", block.Kind())
 	}
@@ -1149,6 +1174,7 @@ func (s *stream) Response() (llm.Response, error) {
 	hostedContent := false
 	// Calls are settled first, together, because whether one may dispatch can
 	// depend on another: two calls sharing an id are both refused.
+	hitCap := llm.HitOutputCap(s.stopReason, s.usage.OutputTokens, s.maxTokensApplied)
 	callIndexes := make([]int, 0, len(s.order))
 	callIDs := make([]llm.CallID, 0, len(s.order))
 	settlements := make([]llm.CallSettlement, 0, len(s.order))
@@ -1158,7 +1184,7 @@ func (s *stream) Response() (llm.Response, error) {
 			callIDs = append(callIDs, llm.CallID(acc.toolID))
 			settlements = append(settlements, llm.SettleCall(llm.CallEvidence{
 				ID: llm.CallID(acc.toolID), Name: acc.toolName, Arguments: acc.args.String(),
-				Closed: acc.sealed, Framing: llm.FramingRequired, Stop: s.stopReason,
+				Closed: acc.sealed, Framing: llm.FramingRequired, Stop: s.stopReason, OutputCapHit: hitCap,
 			}))
 		}
 	}
@@ -1190,7 +1216,7 @@ func (s *stream) Response() (llm.Response, error) {
 			// Complete when sealed, like a client call; a prefix is never kept,
 			// because a replayed half-query is a request the API refuses.
 			if !acc.sealed {
-				if s.stopReason == llm.StopMaxTokens {
+				if hitCap {
 					continue
 				}
 				return llm.Response{}, fmt.Errorf(

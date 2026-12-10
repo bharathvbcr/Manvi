@@ -37,6 +37,10 @@ func TestSettleCallIsOneRuleForWhatACompleteCallIs(t *testing.T) {
 		{"blank name at the limit stays unusable", CallEvidence{ID: "i", Name: "  ", Closed: true, Stop: StopMaxTokens}, CallUnusable, "", "no function name"},
 		{"no id", CallEvidence{Name: "n", Arguments: "{}", Closed: true}, CallUnusable, "", "no id"},
 		{"no id on a wire that answers by name", CallEvidence{Name: "n", Arguments: "{}", Closed: true, IDOptional: true}, CallComplete, "{}", ""},
+		{"unframed wire, no bytes, OutputCapHit with end_turn, is cut", CallEvidence{ID: "i", Name: "n", Framing: FramingNone, Stop: StopEndTurn, OutputCapHit: true}, CallCutByLimit, "", "output limit after 0 bytes"},
+		{"cut object, OutputCapHit with end_turn, is cut", CallEvidence{ID: "i", Name: "n", Arguments: "{\"a\":", Framing: FramingNone, Stop: StopEndTurn, OutputCapHit: true}, CallCutByLimit, "", "output limit"},
+		{"required framing, unclosed whole object, OutputCapHit with end_turn, is cut", CallEvidence{ID: "i", Name: "n", Arguments: "{}", Framing: FramingRequired, Stop: StopEndTurn, OutputCapHit: true}, CallCutByLimit, "", "before the wire closed"},
+		{"unframed wire, complete object, OutputCapHit with end_turn, is complete", CallEvidence{ID: "i", Name: "n", Arguments: "{\"a\":1}", Framing: FramingNone, Stop: StopEndTurn, OutputCapHit: true}, CallComplete, "{\"a\":1}", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got := SettleCall(c.e)
@@ -132,5 +136,31 @@ func TestBoundKindKeepsEmptyDistinctAndNamesDistinctPastTheCut(t *testing.T) {
 	}
 	if !utf8.ValidString(boundKind(strings.Repeat("€", 100))) || strings.ContainsAny(boundKind("a\x1bb\nc"), "\x1b\n") {
 		t.Fatal("not sanitised or cut mid-rune")
+	}
+}
+
+func TestHitOutputCap(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		stop             StopReason
+		outputTokens     int
+		maxTokensApplied int
+		want             bool
+	}{
+		{"wire reported max_tokens without bound", StopMaxTokens, 0, 0, true},
+		{"wire reported max_tokens below bound", StopMaxTokens, 100, 2048, true},
+		{"end_turn reached exact bound", StopEndTurn, 2048, 2048, true},
+		{"end_turn exceeded bound", StopEndTurn, 2049, 2048, true},
+		{"tool_use reached exact bound", StopToolUse, 2048, 2048, true},
+		{"end_turn below bound", StopEndTurn, 2047, 2048, false},
+		{"end_turn with zero bound", StopEndTurn, 2048, 0, false},
+		{"end_turn with negative bound", StopEndTurn, 2048, -1, false},
+		{"empty stop with zero tokens and zero bound", "", 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HitOutputCap(tc.stop, tc.outputTokens, tc.maxTokensApplied); got != tc.want {
+				t.Fatalf("HitOutputCap(%q, %d, %d) = %v, want %v", tc.stop, tc.outputTokens, tc.maxTokensApplied, got, tc.want)
+			}
+		})
 	}
 }

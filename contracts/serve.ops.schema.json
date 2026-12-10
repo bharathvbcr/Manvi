@@ -1999,6 +1999,10 @@
       "type": "object",
       "required": false,
       "fields": {
+        "budget_envelope": {
+          "type": "string",
+          "required": false
+        },
         "expected_revision": {
           "type": "integer",
           "required": true
@@ -2146,6 +2150,10 @@
           "required": true
         },
         "state": {
+          "type": "string",
+          "required": true
+        },
+        "task_id": {
           "type": "string",
           "required": true
         }
@@ -4490,6 +4498,10 @@
           "type": "string",
           "required": true
         },
+        "budget_envelope": {
+          "type": "string",
+          "required": false
+        },
         "head": {
           "type": "string",
           "required": true
@@ -4497,6 +4509,10 @@
         "item_id": {
           "type": "string",
           "required": true
+        },
+        "manual_override": {
+          "type": "boolean",
+          "required": false
         },
         "request_id": {
           "type": "string",

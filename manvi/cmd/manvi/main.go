@@ -70,13 +70,13 @@ Usage:
   manvi version --check [--prerelease]  Ask GitHub releases whether a newer release exists (only when you run it)
   manvi help, -h, --help            Show this help
 
-Commands that keep state — the face, run, reflect, serve, watch, tool, allow,
+Commands that keep state — the face, run, reflect, watch, tool, allow,
 lease, and map build/rebuild — first prepare the repository they are standing
 in: the state directory the harness writes into and, inside a git working tree,
 the .gitignore rules that keep that directory out of a commit. It is
 idempotent, it only ever adds, it never adds a rule that would ignore a tracked
 file, and it reports on stderr what it changed. Every other command — help,
-version, flags, logo, logs, providers, tiers, agents, budget, tools, check, an unknown command, a
+version, serve, flags, logo, logs, providers, tiers, agents, budget, tools, check, an unknown command, a
 missing or unknown subcommand, or '--help' after any command — leaves the
 working tree as it found it. 'manvi tui' also brings the navigation index up to date, in the
 background, so the first frame does not wait on a build whose cost scales with
@@ -616,11 +616,11 @@ func preparesRepository(args []string) bool {
 	if len(args) == 0 {
 		return true // the bare command is the full-screen face
 	}
-	if len(args) > 1 && (args[1] == "-h" || args[1] == "--help") {
+	if len(args) > 1 && helpRequested(args[1:]) {
 		return false
 	}
 	switch args[0] {
-	case "tui", "run", "serve", "watch", "reflect":
+	case "tui", "run", "watch", "reflect":
 		return true
 	case "tool", "allow":
 		// Each needs an argument to do anything; without one it is a usage
@@ -707,7 +707,7 @@ var subcommandHelp = map[string]string{
 	"watch":        "usage: manvi watch [--json]\n\nRender the event stream as a terminal face or NDJSON for CI.",
 	"tui":          "usage: manvi tui\n\nLaunch the full-screen interactive terminal face (same as running bare 'manvi').",
 	"map":          "usage: manvi map status | build | rebuild\n\nInspect, build, or rebuild the repository code graph index.",
-	"probe":        "usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n\nMake one real live request to verify a provider's wire contract (anthropic, gemini, local, xai).",
+	"probe":        "usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n\nMake one real live request to verify a provider's wire contract (anthropic, bedrock, gemini, local, xai).",
 	"logo":         "usage: manvi logo [--svg]\n\nPrint the Fold M mark in the terminal, or emit it as SVG.",
 	"version":      "usage: manvi version [--json] [--check [--prerelease]]\n\nPrint build identity (version, revision, toolchain), or check GitHub releases for updates.",
 }

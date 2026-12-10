@@ -229,6 +229,65 @@ func TestPreExecuteDenialShortCircuits(t *testing.T) {
 	}
 }
 
+// TestPolicyDenialRecordsSessionEvent verifies that a handler returning a
+// blocked policy refusal increments Outcome.Denied and records session.PolicyDenied.
+func TestPolicyDenialRecordsSessionEvent(t *testing.T) {
+	h := build(t, []replay.Turn{
+		toolTurn("call-1", "write", `{"path":"secret.env"}`),
+		textTurn("understood"),
+	}, nil)
+
+	wrote := false
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "write"},
+		Handler: func(_ context.Context, call tools.Call) tools.Result {
+			if strings.Contains(string(call.Arguments), ".env") {
+				return tools.Result{
+					Text: "Secret and credential paths are never writable.", IsError: true,
+					Blocked: true, Rule: "path.secret", Severity: "hard",
+				}
+			}
+			wrote = true
+			return tools.Result{Text: "written"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("write the env file"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if wrote {
+		t.Fatal("a refused write must not perform the write")
+	}
+	if out.Denied != 1 {
+		t.Fatalf("outcome recorded %d denials, want 1", out.Denied)
+	}
+
+	// The denial is a first-class session event beside the tool result, so the
+	// evidence trail explains the refusal.
+	var denials, results int
+	for _, event := range h.log.Events() {
+		switch event.Type {
+		case session.PolicyDenied:
+			denials++
+			var data session.DenialData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				t.Fatal(err)
+			}
+			if data.Rule != "path.secret" || data.Severity != "hard" {
+				t.Fatalf("denial event = %+v", data)
+			}
+		case session.ToolResult:
+			results++
+		}
+	}
+	if denials != 1 || results != 1 {
+		t.Fatalf("log has %d denials and %d results, want 1 and 1", denials, results)
+	}
+}
+
 func TestStepCeilingIsReportedNotSilent(t *testing.T) {
 	h := build(t, []replay.Turn{
 		toolTurn("c1", "noop", `{}`),

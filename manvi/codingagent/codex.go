@@ -37,6 +37,15 @@ type Options struct {
 	// `agy acp --include-default-customizations=false`) that accept per-session
 	// MCP definitions during session creation and resumption.
 	McpServers []McpServer
+	// MaxTurns caps the number of agentic turns for managed Claude runs.
+	// Zero uses DefaultClaudeMaxTurns; values above MaxClaudeTurnsBound are rejected.
+	MaxTurns int
+	// MaxBudgetUSD caps USD spend for managed Claude runs.
+	// Zero uses DefaultClaudeMaxBudgetUSD; values above MaxClaudeBudgetUSDBound are rejected.
+	MaxBudgetUSD float64
+	// ExtraEnv appends or overrides environment variables on the spawned managed
+	// provider process (e.g. attenuated WAYLODE_BUDGET_ENVELOPE).
+	ExtraEnv []string
 }
 
 // McpEnvVar is a single environment variable passed to an explicit ACP MCP server.
@@ -402,7 +411,7 @@ func startCodex(ctx context.Context, options Options, args []string) (*Codex, er
 	if _, _, _, err := policy(options); err != nil {
 		return nil, beforeStart(err)
 	}
-	wire, err := startConnection(ctx, program, args, cwd, validateCodexFrame)
+	wire, err := startConnectionWithExtraEnv(ctx, program, args, cwd, options.ExtraEnv, validateCodexFrame)
 	if err != nil {
 		return nil, err
 	}

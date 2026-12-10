@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -46,11 +47,10 @@ Postures:
   devcouncil  The harness's own posture: a task is required and its absence is
               a denial.
 
-The host should set MANVI_HARNESS_INIT_ENABLED=false before spawning this.
-Every manvi command otherwise prepares the repository it stands in — creating
-the state directory and adding managed .gitignore rules — which is right for a
-command an operator ran and wrong for a sidecar that happens to have been
-spawned inside someone else's project.
+'manvi serve' leaves its working directory untouched — it does not create a
+state directory or modify .gitignore in the directory it is spawned in. Hosts
+that may spawn older manvi binaries can still set MANVI_HARNESS_INIT_ENABLED=false
+as defense in depth.
 
 --workbench-db explicitly enables work.* repository groups and task storage in
 a profile database. Its parent directory must already exist. Use a separate
@@ -263,6 +263,10 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err := managed.SetHarness(resolver); err != nil {
 			return err
 		}
+		managed.SetQuotas(
+			positiveEnvInt("MANVI_MANAGED_MAX_PER_TASK"),
+			positiveEnvInt("MANVI_MANAGED_MAX_PER_DAY"),
+		)
 		scan, err = serve.NewScanRunner(serve.ScanDeps{
 			// Every client is built for the root the scan validated, never for
 			// this process's working directory.
@@ -286,6 +290,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			CoverageFile:   os.Getenv("MANVI_COVERAGE"),
 			Devmap:         func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
 			Lease:          managed.Lease("verification"),
+			MaxAutoPerTask: positiveEnvInt("MANVI_VERIFY_MAX_PER_TASK"),
+			MaxPerDay:      positiveEnvInt("MANVI_VERIFY_MAX_PER_DAY"),
 		})
 		if err != nil {
 			return err
@@ -601,4 +607,16 @@ func resolveWaylodeMcpBinary() (resolved, bin string) {
 
 func isUsableMcpBinary(resolved, bin string) bool {
 	return filepath.IsAbs(resolved) && resolved != unresolvedTool(bin) && isExecutableFile(resolved)
+}
+
+func positiveEnvInt(name string) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
 }

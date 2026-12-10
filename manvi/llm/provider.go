@@ -12,6 +12,11 @@ type ToolSchema struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"input_schema"`
+	// Deferred marks a tool declared up front with deferred loading so a
+	// provider that supports it keeps the schema out of active prompt context
+	// until a ToolReferenceBlock activates it. Providers without deferred
+	// loading ignore this flag.
+	Deferred bool `json:"deferred,omitempty"`
 }
 
 // Request is one model call, in neutral terms.
@@ -85,6 +90,11 @@ type Capability struct {
 	// instructions after thinking blocks exist, so the loop freezes the
 	// top-level system prompt only where this is true.
 	MidConversationSystem bool `json:"mid_conversation_system,omitempty"`
+	// SupportsDeferredTools is set when the model accepts defer_loading on
+	// tool definitions and tool_reference blocks in tool_result content to
+	// expand deferred tools mid-turn without mutating the top-level tools
+	// array.
+	SupportsDeferredTools bool `json:"supports_deferred_tools,omitempty"`
 	// RejectsSampling is set when the model refuses a request that pins
 	// temperature. A caller that would otherwise pin one leaves it unset for
 	// such a model: the adapter refuses the request before it is sent rather
@@ -219,11 +229,12 @@ const (
 
 // Usage is token accounting, recorded per call.
 type Usage struct {
-	InputTokens      int `json:"input_tokens"`
-	OutputTokens     int `json:"output_tokens"`
-	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
-	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
+	InputTokens        int `json:"input_tokens"`
+	OutputTokens       int `json:"output_tokens"`
+	CacheReadTokens    int `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens   int `json:"cache_write_tokens,omitempty"`
+	CacheWrite1hTokens int `json:"cache_write_1h_tokens,omitempty"`
+	ReasoningTokens    int `json:"reasoning_tokens,omitempty"`
 	// WebSearchRequests is the number of provider-hosted web searches this
 	// call was billed for, a charge in addition to its tokens.
 	WebSearchRequests int `json:"web_search_requests,omitempty"`

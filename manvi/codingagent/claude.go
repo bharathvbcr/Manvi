@@ -62,6 +62,12 @@ const (
 	// descendant may keep the stdout pipe open after the process is gone.
 	claudeProbeTimeout   = 10 * time.Second
 	claudeProbeWaitDelay = 2 * time.Second
+
+	// Safe defaults and hard upper bounds for managed Claude CLI execution caps.
+	DefaultClaudeMaxTurns     = 50
+	MaxClaudeTurnsBound       = 200
+	DefaultClaudeMaxBudgetUSD = 10.0
+	MaxClaudeBudgetUSDBound   = 100.0
 )
 
 type claudePending struct {
@@ -241,7 +247,11 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	if err != nil {
 		return nil, beforeStart(err)
 	}
-	args := argv(mode, session)
+	maxTurns, maxBudgetUSD, err := resolveClaudeCaps(options.MaxTurns, options.MaxBudgetUSD)
+	if err != nil {
+		return nil, beforeStart(err)
+	}
+	args := applyClaudeCapArgs(argv(mode, session), maxTurns, maxBudgetUSD)
 	if opaque(options.Resume) {
 		// argv is claudeArgs for a real launch. Swap its session flag here so
 		// claudeArgs itself stays the new-session line every other test pins.
@@ -273,7 +283,7 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	if isoErr != nil {
 		return nil, beforeStart(isoErr)
 	}
-	wire, err := startConnectionOverrides(ctx, program, args, cwd, childenv.Inherit(), seatOverrides, validateClaudeFrame)
+	wire, err := startConnectionOverrides(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), options.ExtraEnv), seatOverrides, validateClaudeFrame)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +324,82 @@ func claudeArgs(mode, session string) []string {
 		"--permission-prompt-tool", "stdio",
 		"--setting-sources", "user",
 		"--session-id", session,
+		"--max-turns", strconv.Itoa(DefaultClaudeMaxTurns),
+		"--max-budget-usd", fmt.Sprintf("%.2f", DefaultClaudeMaxBudgetUSD),
 	}
+}
+
+// resolveClaudeCaps validates user-provided turn and dollar overrides against
+// hard upper bounds, substituting safe defaults when an override is zero.
+func resolveClaudeCaps(maxTurns int, maxBudgetUSD float64) (int, float64, error) {
+	turns := maxTurns
+	if turns == 0 {
+		turns = DefaultClaudeMaxTurns
+	}
+	if turns < 0 || turns > MaxClaudeTurnsBound {
+		return 0, 0, fmt.Errorf("managed Claude max_turns %d out of bounds (1..=%d)", maxTurns, MaxClaudeTurnsBound)
+	}
+	budget := maxBudgetUSD
+	if budget == 0 {
+		budget = DefaultClaudeMaxBudgetUSD
+	}
+	if math.IsNaN(budget) || math.IsInf(budget, 0) || budget < 0 || budget > MaxClaudeBudgetUSDBound {
+		return 0, 0, fmt.Errorf("managed Claude max_budget_usd %v out of bounds (0..=%.2f]", maxBudgetUSD, MaxClaudeBudgetUSDBound)
+	}
+	return turns, budget, nil
+}
+
+// applyClaudeCapArgs ensures --max-turns and --max-budget-usd are present in
+// args, replacing existing flag values in place when already present or
+// inserting them before any `--` separator otherwise.
+func applyClaudeCapArgs(args []string, maxTurns int, maxBudgetUSD float64) []string {
+	turnsVal := strconv.Itoa(maxTurns)
+	budgetVal := fmt.Sprintf("%.2f", maxBudgetUSD)
+	out := append([]string(nil), args...)
+
+	hasTurns := false
+	hasBudget := false
+	for i := 0; i < len(out)-1; i++ {
+		switch out[i] {
+		case "--max-turns":
+			out[i+1] = turnsVal
+			hasTurns = true
+			i++
+		case "--max-budget-usd":
+			out[i+1] = budgetVal
+			hasBudget = true
+			i++
+		}
+	}
+
+	var extra []string
+	if !hasTurns {
+		extra = append(extra, "--max-turns", turnsVal)
+	}
+	if !hasBudget {
+		extra = append(extra, "--max-budget-usd", budgetVal)
+	}
+	if len(extra) == 0 {
+		return out
+	}
+	if sep := slices.Index(out, "--"); sep >= 0 {
+		inserted := make([]string, 0, len(out)+len(extra))
+		inserted = append(inserted, out[:sep]...)
+		inserted = append(inserted, extra...)
+		inserted = append(inserted, out[sep:]...)
+		return inserted
+	}
+	return append(out, extra...)
+}
+
+// claudeArgsWithCaps builds the managed Claude CLI args with validated turn
+// and budget caps.
+func claudeArgsWithCaps(mode, session string, maxTurns int, maxBudgetUSD float64) ([]string, error) {
+	turns, budget, err := resolveClaudeCaps(maxTurns, maxBudgetUSD)
+	if err != nil {
+		return nil, err
+	}
+	return applyClaudeCapArgs(claudeArgs(mode, session), turns, budget), nil
 }
 
 func claudeMcpConfigJSON(servers []McpServer) (string, error) {

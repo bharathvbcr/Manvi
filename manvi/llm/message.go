@@ -27,11 +27,12 @@ import (
 type BlockKind string
 
 const (
-	KindText       BlockKind = "text"
-	KindReasoning  BlockKind = "reasoning"
-	KindImage      BlockKind = "image"
-	KindToolCall   BlockKind = "tool_call"
-	KindToolResult BlockKind = "tool_result"
+	KindText          BlockKind = "text"
+	KindReasoning     BlockKind = "reasoning"
+	KindImage         BlockKind = "image"
+	KindToolCall      BlockKind = "tool_call"
+	KindToolResult    BlockKind = "tool_result"
+	KindToolReference BlockKind = "tool_reference"
 )
 
 // ContentBlock is one piece of a message. Every adapter maps to and from these.
@@ -88,6 +89,15 @@ type ToolResultBlock struct {
 }
 
 func (ToolResultBlock) Kind() BlockKind { return KindToolResult }
+
+// ToolReferenceBlock references a deferred tool by name inside a tool_result
+// content list, asking a provider that supports deferred tool loading to expand
+// the tool's schema into active context on the next step.
+type ToolReferenceBlock struct {
+	ToolName string `json:"tool_name"`
+}
+
+func (ToolReferenceBlock) Kind() BlockKind { return KindToolReference }
 
 // ResultKey names one tool result within a history: the call it answers and
 // which of the results answering that id it is, counted from 1 in history order.
@@ -279,6 +289,8 @@ func BlockSendable(block ContentBlock) bool {
 		return strings.TrimSpace(b.Text) != ""
 	case ReasoningBlock:
 		return b.Redacted || b.Signature != ""
+	case ToolReferenceBlock:
+		return b.ToolName != ""
 	default:
 		return true
 	}

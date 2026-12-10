@@ -50,21 +50,21 @@ var catalogue = llm.Catalogue{
 		Provider: Name, Model: "claude-fable-5-1",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-opus-5-5": {
 		Provider: Name, Model: "claude-opus-5-5",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-sonnet-5-5": {
 		Provider: Name, Model: "claude-sonnet-5-5",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-haiku-5-5": {
@@ -73,21 +73,21 @@ var catalogue = llm.Catalogue{
 		// and reasons; its price steps up above a 100K-token prompt (see prices).
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-opus-5": {
 		Provider: Name, Model: "claude-opus-5",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-opus-4-8": {
 		Provider: Name, Model: "claude-opus-4-8",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-sonnet-5": {
@@ -101,7 +101,7 @@ var catalogue = llm.Catalogue{
 		Provider: Name, Model: "claude-fable-5",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, MidConversationSystem: true,
+		SupportsReasoning: true, MidConversationSystem: true, SupportsDeferredTools: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
 	"claude-haiku-4-5": {
@@ -116,45 +116,23 @@ var catalogue = llm.Catalogue{
 	},
 }
 
-// prices are first-party API rates in nano-USD per token ($1/MTok = 1000),
-// transcribed from https://platform.claude.com/docs/en/about-claude/pricing.
-// Cache writes are the 5-minute TTL rate, 1.25x input, which is the only TTL
-// this adapter requests. Cache reads are 0.025x input on Fable 5.1, 0.05x on
-// Opus 5.5 and Sonnet 5.5, and 0.1x everywhere else, Haiku 5.5's two tiers
-// included. Haiku 5.5 is the one model priced by prompt length; the rest bill
-// the whole 1M window at one rate. Thinking is billed as output and
-// Anthropic's output_tokens already includes it.
-var prices = map[string]budget.Prices{
-	"claude-fable-5-1":  flat(10_000, 50_000, 250),
-	"claude-fable-5":    flat(10_000, 50_000, 1_000),
-	"claude-opus-5-5":   flat(4_000, 20_000, 200),
-	"claude-opus-5":     flat(5_000, 25_000, 500),
-	"claude-opus-4-8":   flat(5_000, 25_000, 500),
-	"claude-sonnet-5-5": flat(2_000, 10_000, 100),
-	"claude-sonnet-5":   flat(2_000, 10_000, 200),
-	"claude-haiku-5-5": {
-		Rates:             budget.Rates{Input: 100, Output: 500, CacheWrite: 125, CacheRead: 10},
-		LongPromptAbove:   100_000,
-		LongRates:         budget.Rates{Input: 500, Output: 2_500, CacheWrite: 625, CacheRead: 50},
-		ReasoningInOutput: true,
-		SearchRequest:     searchRequestNanoUSD,
-	},
-	"claude-haiku-4-5": flat(1_000, 5_000, 100),
-}
+// prices are loaded at init from the shared versioned JSON pricing catalog
+// embedded in package budget (manvi/llm/budget/pricing_catalog.json), filtered
+// to the models served by this adapter's catalogue. Rates are in nano-USD per
+// token ($1/MTok = 1000).
+var prices = loadAnthropicPrices()
 
-func flat(input, output, cacheRead int64) budget.Prices {
-	return budget.Prices{
-		Rates:             budget.Rates{Input: input, Output: output, CacheWrite: input * 5 / 4, CacheRead: cacheRead},
-		ReasoningInOutput: true,
-		SearchRequest:     searchRequestNanoUSD,
+func loadAnthropicPrices() map[string]budget.Prices {
+	cat, err := budget.DefaultCatalog()
+	if err != nil {
+		panic(fmt.Sprintf("anthropic: load shared pricing catalog: %v", err))
 	}
+	served := make(map[string]bool, len(catalogue))
+	for model := range catalogue {
+		served[model] = true
+	}
+	return cat.PricesForProvider(Name, served)
 }
-
-// searchRequestNanoUSD is the web search tool's price on the Claude API, "$10
-// USD per 1,000 searches" (platform.claude.com/docs/en/agents-and-tools/tool-use/
-// web-search-tool, "Usage and pricing"), charged once per search that does not
-// fail. It is the same for every model.
-const searchRequestNanoUSD = 10_000_000
 
 // PriceOf returns what a model costs, for budget metering.
 func PriceOf(model string) (budget.Prices, bool) {

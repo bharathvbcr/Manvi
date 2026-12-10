@@ -205,6 +205,26 @@ under **Unreleased** in the same commit as the code.
   `thought` summary disagrees with `llm.ReasoningBlock.Text` and rejects
   unrecognized non-text blocks inside `model_output` `content` or `thought`
   `summary`.
+- MCP tool-name and server-name validation is now unified in `manvi/mcp` via
+  `ValidateServerName` and `ValidateToolName`. Slash-namespaced MCP and Open
+  Plugin tool names (such as `user-profile/update` and `org/repo/create_issue`,
+  matching SEP-986 and MCP 2025-11-25) are now accepted consistently across
+  `tools/list` discovery, Open Plugin manifest parsing, and `mcp_call_tool`
+  invocation, while empty slash segments, `..` path-traversal segments, control
+  characters, shell metacharacters, and `/` in server names remain rejected.
+- `manvi serve` no longer prepares or modifies its working directory on startup
+  or help invocations (no `.devcouncil` creation or `.gitignore` edits even when
+  `MANVI_HARNESS_INIT_ENABLED` is unset). `preparesRepository` now uses
+  `helpRequested(args[1:])` so non-leading `-h`/`--help` flags before `--` never
+  trigger repository scaffolding on any command.
+- `manvi serve`: once the async response writer fails or stalls and cancels
+  the session, lane workers skip every request still queued instead of running
+  its mutation with no way to answer it. In unix socket mode,
+  `stallWriter.Write` closes the connection on a write or deadline failure, so
+  a stalled controller is released at the write-stall bound without waiting
+  for `disconnectGrace`, the stream failure is logged, and no grace timer is
+  armed for a connection the server closed itself or after the session ended.
+  Clean end-of-input sessions still drain and flush all queued requests.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

@@ -1169,10 +1169,14 @@ func validateToolContent(data ToolResultData) error {
 		return errors.New("session: tool result cannot contain both text and content")
 	}
 	for _, block := range data.Content {
-		switch block.(type) {
+		switch b := block.(type) {
 		case llm.TextBlock, llm.ImageBlock:
+		case llm.ToolReferenceBlock:
+			if b.ToolName == "" {
+				return errors.New("session: tool reference block has no tool name")
+			}
 		default:
-			return errors.New("session: tool result content must be text or image")
+			return errors.New("session: tool result content must be text, image, or tool reference")
 		}
 	}
 	return nil
@@ -1279,11 +1283,11 @@ func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error
 }
 
 // shapesHistory reports whether an event of this type is part of the history a
-// request replays: a message, a tool result, or the text a compaction puts in
-// the place of one.
+// request replays: a message, a tool result, the text a compaction puts in the
+// place of one, a wire frame, a wire notice, or a system prompt.
 func shapesHistory(t Type) bool {
 	switch t {
-	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted:
+	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted, WireFrame, WireNotice, SystemPrompt:
 		return true
 	default:
 		return false

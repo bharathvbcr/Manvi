@@ -280,16 +280,55 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 			SourceFile   string `json:"source_file"`
 			SourceSymbol string `json:"source_symbol"`
 		} `json:"items"`
-		Truncated  bool           `json:"truncated"`
-		Resolution jsontext.Value `json:"resolution"`
+		Truncated           bool           `json:"truncated"`
+		Resolution          jsontext.Value `json:"resolution"`
+		WalkIncomplete      jsontext.Value `json:"walk_incomplete"`
+		UnresolvedNamesakes *struct {
+			Names           []string         `json:"names"`
+			NamesNotChecked int              `json:"names_not_checked"`
+			Sites           []jsontext.Value `json:"sites"`
+			SitesOmitted    int              `json:"sites_omitted"`
+			Truncated       bool             `json:"truncated"`
+		} `json:"unresolved_namesakes"`
 	}
 	if err := json.Unmarshal(res.Data, &answer); err != nil {
 		return fmt.Sprintf("impact check did not run: the answer was unreadable (%s). Callers of %s are unknown.",
 			clipLine(err.Error(), 100), target), generation
 	}
+	var warnings []string
+	if note := DevmapNoteText(answer.WalkIncomplete); note != "" {
+		warnings = append(warnings, "Walk incomplete: "+clipLine(note, 160)+".")
+	}
+	if u := answer.UnresolvedNamesakes; u != nil {
+		siteCount := len(u.Sites) + u.SitesOmitted
+		if siteCount > 0 || u.NamesNotChecked > 0 || u.Truncated {
+			var parts []string
+			if siteCount > 0 {
+				if u.Truncated {
+					parts = append(parts, fmt.Sprintf("at least %d unresolved namesake call site(s)", siteCount))
+				} else {
+					parts = append(parts, fmt.Sprintf("%d unresolved namesake call site(s)", siteCount))
+				}
+			}
+			if u.NamesNotChecked > 0 {
+				parts = append(parts, fmt.Sprintf("%d name(s) not checked", u.NamesNotChecked))
+			}
+			if len(parts) == 0 {
+				parts = append(parts, "unresolved namesake lookup was truncated")
+			}
+			warnings = append(warnings, "Unresolved namesakes: "+strings.Join(parts, ", ")+".")
+		}
+	}
+	if gaps := activeCoverageGaps(res.Index.CoverageGaps); len(gaps) > 0 {
+		warnings = append(warnings, "Index coverage gaps: "+strings.Join(gaps, ", ")+".")
+	}
+	suffix := stale
+	if len(warnings) > 0 {
+		suffix += " " + strings.Join(warnings, " ")
+	}
 	if string(answer.Resolution) != `"Available"` {
 		return fmt.Sprintf("impact (index generation %d): %s is not in the index yet, so its callers are unknown.%s",
-			generation, target, stale), generation
+			generation, target, suffix), generation
 	}
 	seen := map[string]bool{}
 	var callers []string
@@ -303,7 +342,7 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 	sort.Strings(callers)
 	if len(callers) == 0 {
 		return fmt.Sprintf("impact (index generation %d): no callers of %s outside it in the index%s.%s",
-			generation, target, truncatedNote(answer.Truncated), stale), generation
+			generation, target, truncatedNote(answer.Truncated), suffix), generation
 	}
 	shown := callers
 	if len(shown) > writeImpactCallers {
@@ -314,7 +353,42 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 	if len(shown) < len(callers) {
 		line += fmt.Sprintf(" and %d more", len(callers)-len(shown))
 	}
-	return clipLine(line, writeImpactMaxBytes-len(stale)) + "." + stale, generation
+	budget := writeImpactMaxBytes - len(suffix) - 1
+	if budget < 80 {
+		budget = 80
+	}
+	return clipLine(line, budget) + "." + suffix, generation
+}
+
+func activeCoverageGaps(gaps map[string]any) []string {
+	if len(gaps) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(gaps))
+	for k := range gaps {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var active []string
+	for _, k := range keys {
+		bucket, ok := gaps[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		total := 0
+		switch v := bucket["total"].(type) {
+		case float64:
+			total = int(v)
+		case int:
+			total = v
+		case int64:
+			total = int(v)
+		}
+		if total > 0 {
+			active = append(active, fmt.Sprintf("%s=%d", k, total))
+		}
+	}
+	return active
 }
 
 func truncatedNote(truncated bool) string {
