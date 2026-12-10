@@ -17,6 +17,29 @@ import (
 	"time"
 )
 
+func TestDefaultIsolationPolicyParity(t *testing.T) {
+	if DefaultIsolationPosture != PostureContained {
+		t.Fatalf("DefaultIsolationPosture = %q, want %q", DefaultIsolationPosture, PostureContained)
+	}
+	got := DefaultIsolationPolicy()
+	if got.Posture != PostureContained {
+		t.Fatalf("DefaultIsolationPolicy().Posture = %q, want %q", got.Posture, PostureContained)
+	}
+	if got.Runtime != RuntimeAuto {
+		t.Fatalf("DefaultIsolationPolicy().Runtime = %q, want %q", got.Runtime, RuntimeAuto)
+	}
+	if got.Egress.Mode != EgressOpen || !got.Egress.DenyRawIPs {
+		t.Fatalf("DefaultIsolationPolicy().Egress = %+v, want mode=open deny_raw_ips=true", got.Egress)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal(DefaultIsolationPolicy()): %v", err)
+	}
+	if !strings.Contains(string(raw), `"posture":"contained"`) {
+		t.Fatalf("serialized default policy missing posture=contained: %s", raw)
+	}
+}
+
 func TestCanSpawnChildMonotonic(t *testing.T) {
 	cases := []struct {
 		parent, child IsolationPosture

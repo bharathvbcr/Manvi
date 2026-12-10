@@ -27,6 +27,10 @@ const (
 	PostureNative    IsolationPosture = "native"
 	PostureContained IsolationPosture = "contained"
 	PostureContainer IsolationPosture = "container"
+
+	// DefaultIsolationPosture is the global default containment tier matching
+	// DevCouncil's protocols/isolation/v1.schema.json.
+	DefaultIsolationPosture = PostureContained
 )
 
 // Valid reports whether p is a recognized IsolationPosture.
@@ -152,6 +156,19 @@ type IsolationPolicy struct {
 	WritableRoots          []string             `json:"writable_roots,omitempty"`
 	AllowDevcontainer      bool                 `json:"allow_devcontainer,omitempty"`
 	BreakGlassDevcontainer bool                 `json:"break_glass_devcontainer,omitempty"`
+}
+
+// DefaultIsolationPolicy returns the canonical default IsolationPolicy matching
+// DevCouncil's protocols/isolation/v1.schema.json (`posture: "contained"`).
+func DefaultIsolationPolicy() IsolationPolicy {
+	return IsolationPolicy{
+		Posture: DefaultIsolationPosture,
+		Runtime: RuntimeAuto,
+		Egress: EgressPolicy{
+			Mode:       EgressOpen,
+			DenyRawIPs: true,
+		},
+	}
 }
 
 // EffectiveIsolation describes the resolved containment enforced for a run.
