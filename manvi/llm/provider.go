@@ -330,6 +330,13 @@ type Stream interface {
 	Close() error
 }
 
+// UsageReporter is optionally implemented by a Stream that can report the usage
+// it has seen so far before the stream settles. For a stream cut short, the
+// prompt side of that usage is final once the provider has sent it.
+type UsageReporter interface {
+	UsageSoFar() (Usage, bool)
+}
+
 // Provider is one model backend behind the seam.
 type Provider interface {
 	// Name is the adapter's stable identifier, e.g. "anthropic" or "xai". It is

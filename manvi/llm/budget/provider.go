@@ -264,15 +264,22 @@ func (s *budgetStream) resolve(usage *llm.Usage) error {
 	return s.err
 }
 
+// UsageSoFar forwards the inner stream's observed usage when it implements
+// UsageReporter, so metering a provider never hides partial usage from callers
+// inspecting a cut-short stream.
+func (s *budgetStream) UsageSoFar() (llm.Usage, bool) {
+	reporter, ok := s.inner.(UsageReporter)
+	if !ok {
+		return llm.Usage{}, false
+	}
+	return reporter.UsageSoFar()
+}
+
 // partialBound bounds an unsettled attempt by the prompt usage its stream
 // reported before it ended, or returns -1 to keep the full reservation when
 // the stream reported none.
 func (s *budgetStream) partialBound() int64 {
-	reporter, ok := s.inner.(UsageReporter)
-	if !ok {
-		return -1
-	}
-	u, ok := reporter.UsageSoFar()
+	u, ok := s.UsageSoFar()
 	if !ok {
 		return -1
 	}
