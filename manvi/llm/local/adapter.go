@@ -194,7 +194,9 @@ func (a *Adapter) capabilityFor(ctx context.Context, model string) llm.Capabilit
 	}
 	if dims.CapabilitiesKnown {
 		cap.SupportsTools = cap.SupportsTools && dims.SupportsTools
-		cap.SupportsImages = dims.SupportsVision
+		// openaicompat.toWireMessages does not encode ImageBlock, so leave
+		// cap.SupportsImages false to reject image requests during
+		// Capability.Validate. dims.SupportsVision still carries server metadata.
 		if !a.cfg.SupportsReasoning && dims.SupportsReasoning {
 			// Discovering that a server understands thinking does not mean it
 			// accepts the reasoning_effort field, which is a separate wire

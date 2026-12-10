@@ -660,3 +660,54 @@ func TestEmptyModelServerIsDiscoveredByScanAndResolve(t *testing.T) {
 		t.Errorf("Adapter.Models on empty server = %v, want ErrNoModelsListed", err)
 	}
 }
+
+func TestOllamaModelWithEmptyCapabilitiesRemainsUsable(t *testing.T) {
+	cases := []struct {
+		name string
+		caps []string
+	}{
+		{name: "nil", caps: nil},
+		{name: "empty", caps: []string{}},
+		{name: "blank-only", caps: []string{"", "  ", "\t"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := ollamaFleet(t, "0.5.0", map[string][]string{
+				"legacy-chat:7b":          tc.caps,
+				"nomic-embed-text:latest": {"embedding"},
+			})
+
+			servers := Scan(context.Background(), ScanOptions{
+				Endpoints:    endpointsOf(srv.URL),
+				Capabilities: true,
+				Timeout:      10 * time.Second,
+			})
+			if len(servers) != 1 {
+				t.Fatalf("found %d servers, want 1", len(servers))
+			}
+
+			usable := servers[0].Usable()
+			if len(usable) != 1 || usable[0].ID != "legacy-chat:7b" {
+				t.Fatalf("usable = %+v, want only legacy-chat:7b", usable)
+			}
+			if usable[0].CapabilitiesKnown {
+				t.Error("CapabilitiesKnown = true, want false when Ollama omits capabilities")
+			}
+			if usable[0].ContextWindow != 262144 || usable[0].Source != SourceOllama {
+				t.Errorf("dims = %+v, want discovered ContextWindow 262144 from %q", usable[0].Dimensions, SourceOllama)
+			}
+			if usable[0].Embedding() {
+				t.Error("Embedding() = true, want false when capabilities are unknown")
+			}
+			if usable[0].Why() != "" {
+				t.Errorf("Why() = %q, want empty string for usable model", usable[0].Why())
+			}
+
+			model, why := SoleUsableModel(servers[0])
+			if model != "legacy-chat:7b" || why != "" {
+				t.Fatalf("SoleUsableModel = (%q, %q), want (%q, %q)", model, why, "legacy-chat:7b", "")
+			}
+		})
+	}
+}
