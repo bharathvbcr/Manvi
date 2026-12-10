@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 // These cover the declared Options that reach the wire or the decoder. Each one
@@ -212,6 +214,85 @@ func TestTheDeclaredPrefillReachesTheStream(t *testing.T) {
 				}
 			} else if got != "The unused import is fmt." {
 				t.Errorf("declared prefill did not separate the reasoning: %q", got)
+			}
+		})
+	}
+}
+
+// TestHeaderTimeoutRespectsDisabledStallTimeoutAndPreservesHostedDefaults checks
+// that openaicompat.New disables ResponseHeaderTimeout when HeaderTimeout is 0
+// and StallTimeout is negative, honours explicit HeaderTimeout values, and
+// preserves the transport's default (2m hosted, 15m loopback) otherwise.
+func TestHeaderTimeoutRespectsDisabledStallTimeoutAndPreservesHostedDefaults(t *testing.T) {
+	noopValidate := func(llm.Request) error { return nil }
+	noopHeader := func() (http.Header, error) { return http.Header{}, nil }
+
+	for _, tc := range []struct {
+		name          string
+		baseURL       string
+		stallTimeout  time.Duration
+		headerTimeout time.Duration
+		want          time.Duration
+	}{
+		{
+			name:         "hosted default keeps hosted header timeout",
+			baseURL:      "https://api.x.ai/v1",
+			stallTimeout: 0,
+			want:         transport.DefaultHostedHeaderTimeout,
+		},
+		{
+			name:         "hosted positive stall keeps hosted header timeout",
+			baseURL:      "https://api.x.ai/v1",
+			stallTimeout: 20 * time.Minute,
+			want:         transport.DefaultHostedHeaderTimeout,
+		},
+		{
+			name:         "hosted negative stall disables header timeout",
+			baseURL:      "https://api.x.ai/v1",
+			stallTimeout: -1,
+			want:         0,
+		},
+		{
+			name:          "hosted explicit header timeout overrides negative stall",
+			baseURL:       "https://api.x.ai/v1",
+			stallTimeout:  -1,
+			headerTimeout: 3 * time.Minute,
+			want:          3 * time.Minute,
+		},
+		{
+			name:          "hosted negative header timeout disables header timeout",
+			baseURL:       "https://api.x.ai/v1",
+			stallTimeout:  5 * time.Minute,
+			headerTimeout: -1,
+			want:          0,
+		},
+		{
+			name:         "loopback default keeps first-token header timeout",
+			baseURL:      "http://127.0.0.1:11434/v1",
+			stallTimeout: 0,
+			want:         transport.DefaultFirstTokenTimeout,
+		},
+		{
+			name:         "loopback negative stall disables header timeout",
+			baseURL:      "http://127.0.0.1:11434/v1",
+			stallTimeout: -1,
+			want:         0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(Options{
+				Name:          "p",
+				BaseURL:       tc.baseURL,
+				Validate:      noopValidate,
+				Header:        noopHeader,
+				StallTimeout:  tc.stallTimeout,
+				HeaderTimeout: tc.headerTimeout,
+			})
+			if got := a.Client().ResponseHeaderTimeout; got != tc.want {
+				t.Errorf("ResponseHeaderTimeout = %s, want %s", got, tc.want)
+			}
+			if a.Client().NoRetryHeaderTimeout {
+				t.Error("NoRetryHeaderTimeout = true, want false by default for openaicompat")
 			}
 		})
 	}

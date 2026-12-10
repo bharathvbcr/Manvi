@@ -126,6 +126,61 @@ func TestAMuteServerIsBoundedByTheResponseHeaderTimeout(t *testing.T) {
 	}
 }
 
+// TestNoRetryHeaderTimeoutFailsOnFirstAttempt: when a client opts out of
+// retrying header timeouts, both Post and PostStream stop after one attempt
+// and classify the failure as non-retryable.
+func TestNoRetryHeaderTimeoutFailsOnFirstAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*Client) error
+	}{
+		{
+			name: "Post",
+			call: func(c *Client) error {
+				resp, err := c.Post(context.Background(), "/x", map[string]string{"a": "b"})
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				return err
+			},
+		},
+		{
+			name: "PostStream",
+			call: func(c *Client) error {
+				body, err := c.PostStream(context.Background(), "/x", map[string]string{"a": "b"}, nil)
+				if body != nil {
+					_ = body.Close()
+				}
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, hits := muteServer(t)
+			c := New("p", s.URL, nil)
+			c.ResponseHeaderTimeout = 40 * time.Millisecond
+			c.NoRetryHeaderTimeout = true
+			c.Retry = RetryPolicy{MaxAttempts: 4, BaseDelay: time.Millisecond}
+
+			err := tc.call(c)
+			if err == nil {
+				t.Fatal("a mute server answered")
+			}
+			var timeout *ErrHeaderTimeout
+			if !errors.As(err, &timeout) || !timeout.Timeout() {
+				t.Fatalf("err = %v, want a typed header timeout", err)
+			}
+			var te *Error
+			if !errors.As(err, &te) || te.Retryable() || te.Attempts != 1 {
+				t.Fatalf("err = %#v, want a non-retryable failure after 1 attempt", err)
+			}
+			if n := hits.Load(); n > 1 {
+				t.Fatalf("server saw %d attempts, want at most 1", n)
+			}
+		})
+	}
+}
+
 // TestTheHeaderTimeoutDoesNotCutOffAHealthyStream: it is a time-to-first-byte
 // bound, so a body that keeps flowing for many times the limit is read whole.
 func TestTheHeaderTimeoutDoesNotCutOffAHealthyStream(t *testing.T) {
