@@ -9,20 +9,12 @@
 // A pre-execute listener that returns without calling next short-circuits: the
 // tool body never runs and the loop is not told which listener decided.
 //
-// What that seam is NOT, despite what this comment used to say: it is not where
-// the policy gate lives. The DevCouncil write gate is enforced per handler —
-// each of writeFile, patchFile, deleteFile and execCommand calls it directly —
-// and nothing in production registers a pre-execute listener at all. The
-// paragraph describing the gate and an approval prompt sitting side by side as
-// ordinary listeners described a design, in the present tense, that was never
-// built.
-//
-// It is corrected rather than deleted because the difference matters to anyone
-// reasoning about where a refusal can come from. A reader who believed this
-// would look for the gate here, find nothing, and conclude that writes are
-// ungated — or, worse, add a second gate at this seam beside the one that is
-// already deciding. The waterfall is real and is used for redaction and
-// panic containment; the gate is in the handlers.
+// Pre-handler policy checks (dynamic role flags, spawn depth bounds, lease
+// validity, inherited lease ownership) register on tools/pre-execute so
+// Registry.Run promotes their refusals to Result.Blocked automatically.
+// Path- and command-level DevCouncil gate evaluations still run inside the
+// handlers that know the resolved target, and multi-operation or runtime
+// refusals report through the context-scoped PolicyAudit recorder.
 package tools
 
 import (
@@ -320,6 +312,7 @@ type Registry struct {
 	active      map[string]bool
 	dynamicMode bool
 	bus         *bus.Bus
+	busOnce     *sync.Map
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -376,10 +369,34 @@ func (r *Registry) scrubText(text string) string {
 // NewRegistry returns a registry bound to an event bus.
 func NewRegistry(b *bus.Bus) *Registry {
 	return &Registry{
-		tools:  map[string]Tool{},
-		active: map[string]bool{},
-		bus:    b,
+		tools:   map[string]Tool{},
+		active:  map[string]bool{},
+		bus:     b,
+		busOnce: &sync.Map{},
 	}
+}
+
+// OnPreExecute registers a pre-execute waterfall listener on the registry's
+// event bus.
+func (r *Registry) OnPreExecute(fn func(PreExecute, bus.Next[PreExecute]) PreExecute) (bus.Dispose, error) {
+	return bus.OnWaterfall(r.bus, fn)
+}
+
+// OnPreExecuteOnce registers a pre-execute waterfall listener at most once per
+// underlying event bus for the given key. Subsets and CloneEmpty registries
+// share the same bus and once-table, so re-registering a worktree tool surface
+// on a cloned registry does not stack duplicate listeners on the parent's bus.
+func (r *Registry) OnPreExecuteOnce(key string, fn func(PreExecute, bus.Next[PreExecute]) PreExecute) error {
+	if r.busOnce != nil {
+		if _, loaded := r.busOnce.LoadOrStore(key, struct{}{}); loaded {
+			return nil
+		}
+	}
+	_, err := bus.OnWaterfall(r.bus, fn)
+	if err != nil && r.busOnce != nil {
+		r.busOnce.Delete(key)
+	}
+	return err
 }
 
 // Register adds a tool. A duplicate name is an error: two tools answering to
@@ -719,6 +736,7 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 		active:      make(map[string]bool, len(r.active)),
 		dynamicMode: r.dynamicMode,
 		bus:         r.bus,
+		busOnce:     r.busOnce,
 		scrub:       r.scrub,
 	}
 	for name, t := range r.tools {
@@ -741,8 +759,9 @@ func (r *Registry) CloneEmpty() *Registry {
 	return &Registry{
 		tools:  make(map[string]Tool, len(r.tools)),
 		active: make(map[string]bool, len(r.active)),
-		bus:    r.bus,
-		scrub:  r.scrub,
+		bus:     r.bus,
+		busOnce: r.busOnce,
+		scrub:   r.scrub,
 	}
 }
 
@@ -859,6 +878,9 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 		// post-execute rewrite, and the panic recovery immediately above. A
 		// credential in a panic message is still a credential.
 		result.Text = r.scrubText(result.Text)
+		if audit := PolicyAuditFrom(ctx); audit != nil {
+			audit.sanitize(thirdParty, r.scrubText)
+		}
 		if len(result.Content) > 0 {
 			if result.Text != "" {
 				result = Errorf("tool result cannot contain both Text and Content")
@@ -900,8 +922,12 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 		return stagePanic("pre-execute", pre.panicked)
 	}
 	// A listener may have rewritten the call — a path normaliser, a scope
-	// clamp — so the rewritten form is what runs and what post-execute sees.
+	// clamp — or attached validated state to pre.Ctx, so the rewritten form is
+	// what runs and what post-execute sees.
 	call = pre.Call
+	if pre.Ctx != nil {
+		ctx = pre.Ctx
+	}
 	if err := ctx.Err(); err != nil {
 		return Errorf("tool cancelled before execution: %v", err)
 	}

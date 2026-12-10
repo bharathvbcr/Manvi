@@ -1398,18 +1398,19 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 			return tally, err
 		}
 
+		var audit *tools.PolicyAudit
 		result, refused := l.refuseSerialLookup(single)
 		if refused {
 			tally.serialRefused = true
 		} else {
-			result = l.runCall(ctx, out, &tally, call)
+			result, audit = l.runCall(ctx, out, &tally, call)
 			if single {
 				result = l.noteSerialLookup(result)
 			}
 		}
 		out.ToolCalls++
 
-		if err := l.recordCall(out, call, result); err != nil {
+		if err := l.recordCallWithAudit(out, call, result, audit); err != nil {
 			return tally, err
 		}
 	}
@@ -1417,9 +1418,11 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 }
 
 // runCall runs one tool call, or refuses it because the turn is going in
-// circles, and returns the result the model will be shown.
-func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+// circles, and returns the result the model will be shown along with any
+// per-call policy audit collector attached to the call's context.
+func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, *tools.PolicyAudit) {
 	var result tools.Result
+	var audit *tools.PolicyAudit
 	repeat := l.repeats.seen(call.Name, call.Arguments)
 	switch {
 	case !l.allows(call.Name):
@@ -1524,12 +1527,13 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		result = l.runScript(ctx, out, tally, call)
 
 	default:
-		result = l.tools.Run(ctx, tools.Call{
+		audit = tools.NewPolicyAudit(call.ID, call.Name)
+		result = l.tools.Run(tools.WithPolicyAudit(ctx, audit), tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
 		l.account(out, tally, call.Name, result)
 	}
-	return result
+	return result, audit
 }
 
 // account folds one call that actually ran into the step's tally and the
@@ -1624,7 +1628,11 @@ func (l *Loop) notOfferedText(name string) string {
 // recordCall records what the gate made of one call, any grant it applied,
 // and the result the model is shown.
 func (l *Loop) recordCall(out *Outcome, call llm.ToolCallBlock, result tools.Result) error {
-	if err := l.recordPolicy(out, call.ID, call.Name, result); err != nil {
+	return l.recordCallWithAudit(out, call, result, nil)
+}
+
+func (l *Loop) recordCallWithAudit(out *Outcome, call llm.ToolCallBlock, result tools.Result, audit *tools.PolicyAudit) error {
+	if err := l.recordPolicyWithAudit(out, call.ID, call.Name, result, audit); err != nil {
 		return err
 	}
 
@@ -1643,6 +1651,31 @@ func (l *Loop) recordCall(out *Outcome, call llm.ToolCallBlock, result tools.Res
 // which has no tool_use block of its own, can be recorded here under its
 // derived ID without leaving an orphan for a provider to reject.
 func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result tools.Result) error {
+	return l.recordPolicyWithAudit(out, id, name, result, nil)
+}
+
+func (l *Loop) recordPolicyWithAudit(out *Outcome, id llm.CallID, name string, result tools.Result, audit *tools.PolicyAudit) error {
+	var audited []tools.PolicyDenial
+	if audit != nil {
+		audited = audit.Denials()
+	}
+	for _, d := range audited {
+		out.Denied++
+		callID := d.ToolCallID
+		if callID == "" {
+			callID = id
+		}
+		toolName := d.Tool
+		if toolName == "" {
+			toolName = name
+		}
+		if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
+			ToolCallID: callID, Tool: toolName,
+			Rule: d.Rule, Severity: d.Severity, Reason: d.Reason,
+		}); err != nil {
+			return err
+		}
+	}
 	// A gate decision is recorded as its own event *in addition to*
 	// the tool result, so the evidence trail explains the outcome
 	// without the model-facing result having to carry policy detail.
@@ -1684,12 +1717,14 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 			return err
 		}
 	case result.Blocked:
-		out.Denied++
-		if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
-			ToolCallID: id, Tool: name,
-			Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
-		}); err != nil {
-			return err
+		if !denialAlreadyAudited(audited, result) {
+			out.Denied++
+			if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
+				ToolCallID: id, Tool: name,
+				Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
+			}); err != nil {
+				return err
+			}
 		}
 	case result.Qualified():
 		out.Qualified++
@@ -1710,6 +1745,19 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		}
 	}
 	return nil
+}
+
+// denialAlreadyAudited reports whether a Blocked result's refusal was already
+// emitted to the call's PolicyAudit recorder, preventing duplicate PolicyDenied
+// events and double-counted Outcome.Denied increments.
+func denialAlreadyAudited(audited []tools.PolicyDenial, result tools.Result) bool {
+	for _, d := range audited {
+		if d.Rule == result.Rule && d.Severity == result.Severity &&
+			(d.Reason == result.Text || strings.HasPrefix(result.Text, d.Reason)) {
+			return true
+		}
+	}
+	return false
 }
 
 // chargeStep spends the step's cost from the turn's budget, and raises the

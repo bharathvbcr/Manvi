@@ -27,6 +27,18 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- Policy refusal auditing: moved pre-handler policy checks (dynamic role flags,
+  spawn depth bounds, lease validity, and inherited lease ownership) into
+  `tools/pre-execute` listeners on `tools.Registry` with validated task state
+  cached on the call context, so `Registry.Run` marks refusals `Blocked: true`
+  and `Loop` logs `session.PolicyDenied` automatically. Added a context-scoped
+  `tools.PolicyAudit` recorder injected by `Loop`, `runBatch`, and `runScript`
+  (preserving derived `ToolCallID` attribution and deduplicating against
+  `Result.Blocked`) so multi-server `mcp_list_tools` surveys, work-board
+  refusals, and denied `devcouncil_request_override` calls emit
+  `session.PolicyDenied` and increment `Outcome.Denied`. Denied
+  `devcouncil_request_override` calls now return `IsError: true` so stall
+  detection is not reset.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

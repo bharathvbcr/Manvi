@@ -55,7 +55,7 @@ const (
 // has no business interpreting is refused before git ever sees it.
 var showObjectRe = regexp.MustCompile(`^[0-9A-Za-z._/~^:{}-]+$`)
 
-func (r *Registry) gitTools() []tools.Tool {
+func (r *Registry) gitTools(policies map[string]preExecRule) []tools.Tool {
 	return []tools.Tool{
 		{
 			Schema: schema("devcouncil_git_status",
@@ -96,7 +96,7 @@ func (r *Registry) gitTools() []tools.Tool {
 			Handler:   r.gitShow,
 			Batchable: true,
 		},
-		{
+		markPreExec(policies, preExecLeaseValid, "staging", tools.Tool{
 			Schema: schema("devcouncil_git_stage",
 				"Stage named paths for the next commit. Passes the command policy gate — the same "+
 					"ladder as devcouncil_exec_command — and refuses outright to stage credential and "+
@@ -104,8 +104,8 @@ func (r *Registry) gitTools() []tools.Tool {
 				`{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"repository-relative paths to stage (as devcouncil_git_status reports them)"}},"required":["paths"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.gitStage,
-		},
-		{
+		}),
+		markPreExec(policies, preExecLeaseValid, "committing", tools.Tool{
 			Schema: schema("devcouncil_git_commit",
 				"Commit everything currently staged with the given message. Passes the command "+
 					"policy gate and refuses if the staged set contains a secret path, whatever "+
@@ -114,7 +114,7 @@ func (r *Registry) gitTools() []tools.Tool {
 				`{"type":"object","properties":{"message":{"type":"string"},"allow_empty":{"type":"boolean","description":"permit a commit with no staged changes (default false)"}},"required":["message"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.gitCommit,
-		},
+		}),
 	}
 }
 

@@ -398,14 +398,21 @@ func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.R
 		args.Reason, state.TaskID)
 	if err != nil {
 		// A refusal is the seam working. Say which authority could clear it,
-		// so the agent asks a human instead of retrying.
-		return ok(map[string]any{
+		// so the agent asks a human instead of retrying. Mark IsError so
+		// progress tracking does not treat a denied override as a mutation,
+		// and report the denial to the context audit recorder.
+		res := ok(map[string]any{
 			"granted":          false,
 			"rule":             string(decision.Rule),
 			"severity":         string(decision.Severity),
 			"error":            err.Error(),
 			"suggested_action": humanPath(decision),
 		})
+		res.IsError = true
+		res.Rule = string(decision.Rule)
+		res.Severity = string(decision.Severity)
+		tools.RecordPolicyDenial(ctx, res.Rule, res.Severity, res.Text)
+		return res
 	}
 	payload := map[string]any{
 		"granted":    true,

@@ -78,6 +78,7 @@ type batchSlot struct {
 	filter  *regexp.Regexp
 	limit   int
 	result  tools.Result
+	audit   *tools.PolicyAudit
 }
 
 func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
@@ -120,7 +121,9 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			}
 			defer func() { <-sem }()
 			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil}
-			slot.result = l.tools.Run(tools.WithView(ctx, view),
+			slot.audit = tools.NewPolicyAudit(slot.id, slot.item.Tool)
+			slotCtx := tools.WithPolicyAudit(tools.WithView(ctx, view), slot.audit)
+			slot.result = l.tools.Run(slotCtx,
 				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
 		}(slot)
 	}
@@ -139,7 +142,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		}
 		out.ToolCalls++
 		l.account(out, tally, slot.item.Tool, slot.result)
-		if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
+		if err := l.recordPolicyWithAudit(out, slot.id, slot.item.Tool, slot.result, slot.audit); err != nil {
 			return tools.Errorf("recording batch call %d: %v", i+1, err)
 		}
 		if slot.result.IsError {

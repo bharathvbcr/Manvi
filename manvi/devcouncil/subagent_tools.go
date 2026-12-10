@@ -78,28 +78,28 @@ func (r *Registry) fallbackPlane() *subagentPlane {
 	return fresh
 }
 
-func (r *Registry) subagentTools() []tools.Tool {
+func (r *Registry) subagentTools(policies map[string]preExecRule) []tools.Tool {
 	invokeParams := `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"}},"required":["type_name","role","prompt"]}}},"required":["subagents"]}`
 	if r.deps.Workspaces != nil {
 		invokeParams = `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["type_name","role","prompt"]}}},"required":["subagents"]}`
 	}
-	return append(r.debateTools(),
-		tools.Tool{
+	return append(r.debateTools(policies),
+		markPreExec(policies, preExecDynamicRoles, "", tools.Tool{
 			Schema: schema("devcouncil_define_subagent",
 				"Dynamically define or update a specialized subagent type with a custom role, system prompt, and tool configuration.",
 				`{"type":"object","properties":{"name":{"type":"string","description":"unique name for subagent type"},"role":{"type":"string","description":"role description"},"description":{"type":"string","description":"human-readable description"},"system_prompt":{"type":"string","description":"detailed system prompt"},"model":{"type":"string","description":"a tier, not a model id: basic, lite or heavy, at or below the role's ceiling (heavy when enable_write_tools is true, lite otherwise); model ids and providers are refused"},"tier":{"type":"string","description":"the dearest tier this role may run on: basic, lite or heavy, at or below its ceiling (heavy when enable_write_tools is true, lite otherwise); omit to take the ceiling"},"enable_mcp_tools":{"type":"boolean","description":"admit the mcp tool group; false takes it away from the child"},"enable_write_tools":{"type":"boolean","description":"false makes the child read-only"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"allowlist of tool names; it only ever removes, never widens what enable_write_tools and enable_mcp_tools permit"}},"required":["name","description","system_prompt"]}`),
 			Group:    tools.GroupSubagent,
 			Handler:  r.defineSubagent,
 			Extended: true,
-		},
-		tools.Tool{
+		}),
+		markPreExec(policies, preExecSpawnDepth, "", tools.Tool{
 			Schema: schema("devcouncil_invoke_subagent",
 				"Invoke one or more subagents concurrently by name with custom task prompts, returning their unique conversation IDs and execution outcomes.",
 				invokeParams),
 			Group:    tools.GroupSubagent,
 			Handler:  r.invokeSubagents,
 			Extended: true,
-		},
+		}),
 		tools.Tool{
 			Schema: schema("devcouncil_send_message",
 				"Send a message or instruction to an active subagent by its conversation ID.",

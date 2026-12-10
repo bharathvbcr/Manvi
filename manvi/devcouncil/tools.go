@@ -220,7 +220,8 @@ func (r *Registry) RootSession() *Session { return r.session }
 func (r *Registry) Register(reg *tools.Registry) error {
 	r.toolsReg = reg
 	offerSkills := r.decideSkillTool()
-	for _, t := range r.Tools() {
+	policies := map[string]preExecRule{}
+	for _, t := range r.buildTools(policies) {
 		if t.Schema.Name == loadSkillToolName && !offerSkills {
 			continue
 		}
@@ -228,7 +229,7 @@ func (r *Registry) Register(reg *tools.Registry) error {
 			return err
 		}
 	}
-	return nil
+	return r.registerPreExecute(reg, policies)
 }
 
 // Tools returns the full native catalogue: every tool the harness can offer,
@@ -259,6 +260,10 @@ func (r *Registry) Register(reg *tools.Registry) error {
 // half of this rule that can be stated mechanically; devcouncil's profile tests
 // enforce the other half against this file's own source.
 func (r *Registry) Tools() []tools.Tool {
+	return r.buildTools(nil)
+}
+
+func (r *Registry) buildTools(policies map[string]preExecRule) []tools.Tool {
 	spawnParams := `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"prompt":{"type":"string"},"task_id":{"type":"string"},"read_only":{"type":"boolean"},"type":{"type":"string","description":"subagent role name; the role's model and system prompt are used (default: inherit this agent's)"}},"required":["label","prompt"]}}},"required":["tasks"]}`
 	if r.deps.Workspaces != nil {
 		spawnParams = `{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"prompt":{"type":"string"},"task_id":{"type":"string"},"read_only":{"type":"boolean"},"type":{"type":"string","description":"subagent role name; the role's model and system prompt are used (default: inherit this agent's)"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["label","prompt"]}}},"required":["tasks"]}`
@@ -298,7 +303,7 @@ func (r *Registry) Tools() []tools.Tool {
 			// the release.
 			Requires: []string{"devcouncil_release_task"},
 		}),
-		sharedTool(tools.Tool{
+		markPreExec(policies, preExecInheritedLease, "renew", sharedTool(tools.Tool{
 			Schema: schema("devcouncil_renew_lease",
 				"Extend the current lease before it expires. Renewal only works before expiry; "+
 					"after that, check the task out again.",
@@ -307,8 +312,8 @@ func (r *Registry) Tools() []tools.Tool {
 			Handler:  r.renew,
 			Extended: true,
 			Requires: []string{"devcouncil_checkout_task"},
-		}),
-		sharedTool(tools.Tool{
+		})),
+		markPreExec(policies, preExecInheritedLease, "release", sharedTool(tools.Tool{
 			Schema: schema("devcouncil_release_task",
 				"Release the current lease so another agent can take the task. "+
 					"Call this when you finish, or when you are abandoning the work.",
@@ -316,10 +321,10 @@ func (r *Registry) Tools() []tools.Tool {
 			Group:    tools.GroupTask,
 			Handler:  r.release,
 			Requires: []string{"devcouncil_checkout_task"},
-		}),
+		})),
 
 		// --- guarded mutation ---
-		sharedTool(tools.Tool{
+		markPreExec(policies, preExecLeaseValid, "checking a write", sharedTool(tools.Tool{
 			Schema: schema("devcouncil_policy_check_write",
 				"Ask whether a write would be allowed, without performing it. "+
 					"Call this when you are unsure whether a path is in scope — it is cheaper than a refused write. "+
@@ -328,7 +333,7 @@ func (r *Registry) Tools() []tools.Tool {
 			ReadOnly: true,
 			Group:    tools.GroupCore,
 			Handler:  r.policyCheck,
-		}),
+		})),
 		{
 			Schema: schema("devcouncil_read_file",
 				"Read a file from the repository. Pass offset and limit to read only a line range; "+
@@ -349,38 +354,38 @@ func (r *Registry) Tools() []tools.Tool {
 			Group:    tools.GroupCore,
 			Handler:  r.loadSkill,
 		},
-		{
+		markPreExec(policies, preExecLeaseValid, "writing", tools.Tool{
 			Schema: schema("devcouncil_write_file",
 				"Write a file. The write passes the policy gate and requires a valid lease. "+
 					"A refusal tells you the rule and whether an override could clear it.",
 				`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.writeFile,
-		},
-		{
+		}),
+		markPreExec(policies, preExecLeaseValid, "patching", tools.Tool{
 			Schema: schema("devcouncil_patch_file",
 				"Replace an exact target text substring with replacement text in a file. "+
 					"Avoids rewriting entire large files. Passes write policy gate (dc.OpModify) and requires a valid lease.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"path of file to modify"},"target_content":{"type":"string","description":"exact text block to replace"},"replacement_content":{"type":"string","description":"new text to replace target_content with"},"start_line":{"type":"integer","description":"optional start line (1-indexed) to bound search"},"end_line":{"type":"integer","description":"optional end line (1-indexed) to bound search"},"allow_multiple":{"type":"boolean","description":"allow replacing multiple occurrences if found"}},"required":["path","target_content","replacement_content"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.patchFile,
-		},
-		{
+		}),
+		markPreExec(policies, preExecLeaseValid, "deleting", tools.Tool{
 			Schema: schema("devcouncil_delete_file",
 				"Delete a file from the repository. Passes the write policy gate (dc.OpDelete) "+
 					"and requires a valid task lease.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"path to delete"}},"required":["path"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.deleteFile,
-		},
-		{
+		}),
+		markPreExec(policies, preExecLeaseValid, "running commands", tools.Tool{
 			Schema: schema("devcouncil_exec_command",
 				"Execute a shell command inside the repository. Requires an active task lease. "+
 					"Commands pass the command policy gate before execution.",
 				`{"type":"object","properties":{"command":{"type":"string","description":"shell command to run"}},"required":["command"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.execCommand,
-		},
+		}),
 		{
 			Schema: schema("devcouncil_list_dir",
 				"List contents of a directory in the repository. Without recursive, reports the literal "+
@@ -434,7 +439,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Group:    tools.GroupCore,
 			Handler:  r.activateTools,
 		},
-		{
+		markPreExec(policies, preExecSpawnDepth, "", tools.Tool{
 			Schema: schema("devcouncil_spawn_subagents",
 				"Concurrently dispatch sub-agent tasks in bounded worker pool with lease tracking and cancellation cleanup. "+
 					"Give a task a type to run it as a defined role, on that role's model.",
@@ -442,7 +447,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Group:    tools.GroupSubagent,
 			Handler:  r.spawnSubagents,
 			Extended: true,
-		},
+		}),
 
 		// --- the override seam ---
 		{
@@ -518,16 +523,16 @@ func (r *Registry) Tools() []tools.Tool {
 	// neighbour rule reads.
 	set = append(set, r.navigationTools()...)
 	// Subagent orchestration tools.
-	set = append(set, r.subagentTools()...)
+	set = append(set, r.subagentTools(policies)...)
 	// MCP 2.0 and Open Plugin tools.
-	set = append(set, r.mcpTools()...)
+	set = append(set, r.mcpToolsWithPolicies(policies)...)
 	// Structured artifact management tools.
-	set = append(set, r.artifactTools()...)
+	set = append(set, r.artifactTools(policies)...)
 	// Interactive pair programming and question tools.
 	set = append(set, r.askQuestionTools()...)
 	// Native git integration: structured reads plus gate-arbitrated staging
 	// and committing.
-	set = append(set, r.gitTools()...)
+	set = append(set, r.gitTools(policies)...)
 	// Bridge to the external DevCouncil CLI's project-level views.
 	set = append(set, r.devTools()...)
 	// Documentation lookup. Contributes nothing unless an operator configured
@@ -706,6 +711,9 @@ func (r *Registry) authorisingTask(ctx context.Context, verb string) (*dc.Task, 
 	state := r.sessionFor(ctx).State()
 	if state.TaskID == "" || state.Token == "" {
 		return nil, nil
+	}
+	if cached, ok := cachedAuthTaskFrom(ctx); ok && cached.taskID == state.TaskID && cached.token == state.Token {
+		return cached.task, nil
 	}
 	valid, err := r.deps.Store.Valid(ctx, state.TaskID, state.Token)
 	if err != nil {

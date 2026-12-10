@@ -293,10 +293,12 @@ func (r *scriptRun) toolFunc(ctx context.Context, name string) *starlark.Builtin
 
 		id := llm.CallID(fmt.Sprintf("%s#%d", r.id, r.calls))
 		view := tools.View{MaxLines: maxBatchLines, MaxBytes: maxBatchCallBytes}
-		result := r.l.tools.Run(tools.WithView(ctx, view), tools.Call{ID: id, Name: name, Arguments: []byte(callArgs)})
+		audit := tools.NewPolicyAudit(id, name)
+		callCtx := tools.WithPolicyAudit(tools.WithView(ctx, view), audit)
+		result := r.l.tools.Run(callCtx, tools.Call{ID: id, Name: name, Arguments: []byte(callArgs)})
 		r.out.ToolCalls++
 		r.l.account(r.out, r.tally, name, result)
-		if err := r.l.recordPolicy(r.out, id, name, result); err != nil {
+		if err := r.l.recordPolicyWithAudit(r.out, id, name, result, audit); err != nil {
 			r.fatal = fmt.Errorf("recording script call %d: %w", r.calls, err)
 			reason := r.fatal.Error()
 			r.setBreach(reason)

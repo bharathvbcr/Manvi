@@ -14,9 +14,9 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-func (r *Registry) artifactTools() []tools.Tool {
+func (r *Registry) artifactTools(policies map[string]preExecRule) []tools.Tool {
 	return []tools.Tool{
-		{
+		markPreExec(policies, preExecLeaseValid, "creating an artifact", tools.Tool{
 			Schema: schema("devcouncil_create_artifact",
 				"Create a persistent structured artifact (e.g. implementation plan, walkthrough, research notes, "+
 					"architecture design document) under .devcouncil/artifacts/.",
@@ -24,15 +24,15 @@ func (r *Registry) artifactTools() []tools.Tool {
 			Group:    tools.GroupArtifact,
 			Handler:  r.createArtifact,
 			Extended: true,
-		},
-		{
+		}),
+		markPreExec(policies, preExecLeaseValid, "updating an artifact", tools.Tool{
 			Schema: schema("devcouncil_update_artifact",
 				"Update an existing structured artifact's content and metadata, incrementing its revision.",
 				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"new artifact contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}}}},"required":["name","content"]}`),
 			Group:    tools.GroupArtifact,
 			Handler:  r.updateArtifact,
 			Extended: true,
-		},
+		}),
 		{
 			Schema: schema("devcouncil_list_artifacts",
 				"List all persistent artifacts currently recorded in .devcouncil/artifacts/.",

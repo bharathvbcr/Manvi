@@ -256,10 +256,10 @@ func (a *workAPI) lockRepo(ctx context.Context, repo string) (release func(), re
 	case lock <- struct{}{}:
 		return func() { <-lock }, nil
 	case <-ctx.Done():
-		res := refuse("cancelled", "the call was cancelled while it waited for another proposal to this repository to finish; nothing was written")
+		res := refuse(ctx, "cancelled", "the call was cancelled while it waited for another proposal to this repository to finish; nothing was written")
 		return nil, &res
 	case <-timer.C:
-		res := refuse("busy", "another proposal to this repository did not finish in time, so this one was not attempted; nothing was written")
+		res := refuse(ctx, "busy", "another proposal to this repository did not finish in time, so this one was not attempted; nothing was written")
 		return nil, &res
 	}
 }
@@ -267,8 +267,10 @@ func (a *workAPI) lockRepo(ctx context.Context, repo string) (release func(), re
 // --- refusals ---
 
 // refuse is a typed refusal: the code is the Rule and sits inside the JSON the
-// model parses, as every refusal in this package does.
-func refuse(code, message string, extra ...any) tools.Result {
+// model parses, as every refusal in this package does. It also reports the
+// refusal to the context-scoped policy audit recorder so the agent loop logs
+// session.PolicyDenied and increments Outcome.Denied.
+func refuse(ctx context.Context, code, message string, extra ...any) tools.Result {
 	payload := map[string]any{"error": code, "message": message}
 	for i := 0; i+1 < len(extra); i += 2 {
 		if key, ok := extra[i].(string); ok {
@@ -279,16 +281,17 @@ func refuse(code, message string, extra ...any) tools.Result {
 	res.IsError = true
 	res.Rule = "work." + code
 	res.Severity = "hard"
+	tools.RecordPolicyDenial(ctx, res.Rule, res.Severity, res.Text)
 	return res
 }
 
 // notFound is the one answer for an id that is absent, deleted, linked to
 // another repository, or linked to more than one. It names nothing, so it is
 // byte-identical across those cases and is no oracle for which one it was.
-func notFound() tools.Result { return refuse("not_found", "no such task") }
+func notFound(ctx context.Context) tools.Result { return refuse(ctx, "not_found", "no such task") }
 
-func capRefusal(name string, limit, got int) tools.Result {
-	return refuse("cap_exceeded",
+func capRefusal(ctx context.Context, name string, limit, got int) tools.Result {
+	return refuse(ctx, "cap_exceeded",
 		fmt.Sprintf("cap %s exceeded: limit %d, %d requested; nothing was written and nothing was truncated", name, limit, got),
 		"cap", name, "limit", limit, "got", got)
 }
@@ -296,18 +299,18 @@ func capRefusal(name string, limit, got int) tools.Result {
 // storeRefusal maps a store refusal to a typed one. A refusal that did not
 // reach the store's commit is a definite no-write; anything else (transport,
 // a killed child) is not, and is reported as a failure to determine.
-func storeRefusal(what string, err error) tools.Result {
+func storeRefusal(ctx context.Context, what string, err error) tools.Result {
 	var refusal *store.WorkbenchError
 	if errors.As(err, &refusal) {
 		switch refusal.Code {
 		case "revision_conflict":
-			return refuse("stale_revision", "the task changed since expected_revision was read; read it again and retry")
+			return refuse(ctx, "stale_revision", "the task changed since expected_revision was read; read it again and retry")
 		case "idempotency_conflict":
-			return refuse("request_conflict", "the store already holds a different request under this host-minted request id; nothing was written and this is not retried as a new write")
+			return refuse(ctx, "request_conflict", "the store already holds a different request under this host-minted request id; nothing was written and this is not retried as a new write")
 		case "not_found":
-			return notFound()
+			return notFound(ctx)
 		}
-		return refuse("store_refused", fmt.Sprintf("%s was refused by the store: %s", what, refusal.Code), "store_code", refusal.Code)
+		return refuse(ctx, "store_refused", fmt.Sprintf("%s was refused by the store: %s", what, refusal.Code), "store_code", refusal.Code)
 	}
 	return unavailable(what, err)
 }
@@ -327,7 +330,7 @@ var forbiddenWorkFields = []string{
 
 // checkFields rejects any argument outside allowed. Duplicate keys are refused
 // as well, because decoders disagree about which of two wins.
-func checkFields(raw json.RawMessage, allowed ...string) (map[string]json.RawMessage, *tools.Result) {
+func checkFields(ctx context.Context, raw json.RawMessage, allowed ...string) (map[string]json.RawMessage, *tools.Result) {
 	fields := map[string]json.RawMessage{}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return fields, nil
@@ -335,27 +338,27 @@ func checkFields(raw json.RawMessage, allowed ...string) (map[string]json.RawMes
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
-		res := refuse("invalid_arguments", "arguments must be a JSON object")
+		res := refuse(ctx, "invalid_arguments", "arguments must be a JSON object")
 		return nil, &res
 	}
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			res := refuse("invalid_arguments", "arguments are not valid JSON")
+			res := refuse(ctx, "invalid_arguments", "arguments are not valid JSON")
 			return nil, &res
 		}
 		key, isString := keyTok.(string)
 		if !isString {
-			res := refuse("invalid_arguments", "arguments are not valid JSON")
+			res := refuse(ctx, "invalid_arguments", "arguments are not valid JSON")
 			return nil, &res
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
-			res := refuse("invalid_arguments", "arguments are not valid JSON")
+			res := refuse(ctx, "invalid_arguments", "arguments are not valid JSON")
 			return nil, &res
 		}
 		if _, dup := fields[key]; dup {
-			res := refuse("invalid_arguments", fmt.Sprintf("argument %q is given twice", key), "field", key)
+			res := refuse(ctx, "invalid_arguments", fmt.Sprintf("argument %q is given twice", key), "field", key)
 			return nil, &res
 		}
 		fields[key] = value
@@ -366,21 +369,21 @@ func checkFields(raw json.RawMessage, allowed ...string) (map[string]json.RawMes
 		if slices.Contains(forbiddenWorkFields, key) {
 			code, why = "forbidden_field", "cannot be set by an agent through this tool"
 		}
-		res := refuse(code, fmt.Sprintf("%q %s; the call was rejected, not partly applied", key, why), "field", key)
+		res := refuse(ctx, code, fmt.Sprintf("%q %s; the call was rejected, not partly applied", key, why), "field", key)
 		return nil, &res
 	}
 	if _, err := dec.Token(); err != nil {
-		res := refuse("invalid_arguments", "arguments are not valid JSON")
+		res := refuse(ctx, "invalid_arguments", "arguments are not valid JSON")
 		return nil, &res
 	}
 	if dec.More() {
-		res := refuse("invalid_arguments", "arguments hold more than one JSON value")
+		res := refuse(ctx, "invalid_arguments", "arguments hold more than one JSON value")
 		return nil, &res
 	}
 	return fields, nil
 }
 
-func decodeField(fields map[string]json.RawMessage, key string, into any) *tools.Result {
+func decodeField(ctx context.Context, fields map[string]json.RawMessage, key string, into any) *tools.Result {
 	raw, present := fields[key]
 	if !present {
 		return nil
@@ -388,7 +391,7 @@ func decodeField(fields map[string]json.RawMessage, key string, into any) *tools
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(into); err != nil {
-		res := refuse("invalid_arguments", fmt.Sprintf("argument %q has the wrong type", key), "field", key)
+		res := refuse(ctx, "invalid_arguments", fmt.Sprintf("argument %q has the wrong type", key), "field", key)
 		return &res
 	}
 	return nil
@@ -508,7 +511,7 @@ func (a *workAPI) repository(ctx context.Context) (string, *tools.Result) {
 		err = json.Unmarshal(raw, &got)
 	}
 	if err != nil || got.Item.ID != localRepositoryID {
-		res := refuse("repository_unmapped",
+		res := refuse(ctx, "repository_unmapped",
 			"no repository could be resolved for this session's store, so the board tools refuse: the session has no mapping to a workbench repository_id",
 			"cause", errText(err))
 		return "", &res
@@ -550,7 +553,7 @@ func (a *workAPI) fetch(ctx context.Context, id string) (*boardItem, json.RawMes
 // reported as absent, so the caller answers one not_found for all of them.
 func (a *workAPI) linked(ctx context.Context, repo, id string) (*boardItem, json.RawMessage, *tools.Result) {
 	if !workIdent(id) || len(id) > 128 {
-		res := notFound()
+		res := notFound(ctx)
 		return nil, nil, &res
 	}
 	item, raw, err := a.fetch(ctx, id)
@@ -559,7 +562,7 @@ func (a *workAPI) linked(ctx context.Context, repo, id string) (*boardItem, json
 		return nil, nil, &res
 	}
 	if item == nil || !item.linkedToExactly(repo) {
-		res := notFound()
+		res := notFound(ctx)
 		return nil, nil, &res
 	}
 	return item, raw, nil
@@ -574,24 +577,24 @@ func (a *workAPI) linked(ctx context.Context, repo, id string) (*boardItem, json
 func (a *workAPI) live(ctx context.Context, sess *Session) (SessionState, *tools.Result) {
 	state := sess.State()
 	if err := held(state); err != nil {
-		res := refuse("no_lease", err.Error())
+		res := refuse(ctx, "no_lease", err.Error())
 		return state, &res
 	}
 	if state.Inherited {
-		res := refuse("inherited_session", "this sub-agent inherited its lease from the agent that dispatched it and does not own it; it may read the board but not write it")
+		res := refuse(ctx, "inherited_session", "this sub-agent inherited its lease from the agent that dispatched it and does not own it; it may read the board but not write it")
 		return state, &res
 	}
 	if err := ctx.Err(); err != nil {
-		res := refuse("cancelled", "the call was cancelled before a write was attempted")
+		res := refuse(ctx, "cancelled", "the call was cancelled before a write was attempted")
 		return state, &res
 	}
 	valid, err := a.board.Valid(ctx, state.TaskID, state.Token)
 	if err != nil {
-		res := refuse("liveness_unknown", "the lease could not be checked against the store, so no write was made", "cause", err.Error())
+		res := refuse(ctx, "liveness_unknown", "the lease could not be checked against the store, so no write was made", "cause", err.Error())
 		return state, &res
 	}
 	if !valid {
-		res := refuse("lease_invalid", "the lease is no longer valid; check the task out again before writing")
+		res := refuse(ctx, "lease_invalid", "the lease is no longer valid; check the task out again before writing")
 		return state, &res
 	}
 	return state, nil
@@ -605,20 +608,20 @@ func (a *workAPI) live(ctx context.Context, sess *Session) (SessionState, *tools
 func (a *workAPI) recheck(ctx context.Context, sess *Session, pinned SessionState) *tools.Result {
 	current := sess.State()
 	if current.TaskID != pinned.TaskID || current.Token != pinned.Token || current.Inherited {
-		res := refuse("lease_invalid", "the session no longer holds the lease this call began under; check the task out again before writing")
+		res := refuse(ctx, "lease_invalid", "the session no longer holds the lease this call began under; check the task out again before writing")
 		return &res
 	}
 	if err := ctx.Err(); err != nil {
-		res := refuse("cancelled", "the call was cancelled before a write was attempted")
+		res := refuse(ctx, "cancelled", "the call was cancelled before a write was attempted")
 		return &res
 	}
 	valid, err := a.board.Valid(ctx, pinned.TaskID, pinned.Token)
 	if err != nil {
-		res := refuse("liveness_unknown", "the lease could not be checked against the store, so no write was made", "cause", err.Error())
+		res := refuse(ctx, "liveness_unknown", "the lease could not be checked against the store, so no write was made", "cause", err.Error())
 		return &res
 	}
 	if !valid {
-		res := refuse("lease_invalid", "the lease is no longer valid; check the task out again before writing")
+		res := refuse(ctx, "lease_invalid", "the lease is no longer valid; check the task out again before writing")
 		return &res
 	}
 	return nil
@@ -637,7 +640,7 @@ func (a *workAPI) put(ctx context.Context, sess *Session, pinned SessionState, b
 	}
 	raw, err := a.call(ctx, "items.put", body)
 	if err != nil {
-		res := storeRefusal("the task write", err)
+		res := storeRefusal(ctx, "the task write", err)
 		return nil, &res
 	}
 	receipt := map[string]any{}
@@ -654,15 +657,19 @@ func (a *workAPI) put(ctx context.Context, sess *Session, pinned SessionState, b
 // agent supplies none of it. The whole id is asserted within the store's
 // identifier rule and 128 characters.
 func (a *workAPI) requestID(sess *Session, phase, itemID string, revision int64, content any) (string, *tools.Result) {
+	return a.requestIDWithContext(context.Background(), sess, phase, itemID, revision, content)
+}
+
+func (a *workAPI) requestIDWithContext(ctx context.Context, sess *Session, phase, itemID string, revision int64, content any) (string, *tools.Result) {
 	canonical, err := json.Marshal(content)
 	if err != nil {
-		res := refuse("invalid_arguments", "the write could not be canonicalised")
+		res := refuse(ctx, "invalid_arguments", "the write could not be canonicalised")
 		return "", &res
 	}
 	sum := sha256.Sum256([]byte(phase + "\x00" + itemID + "\x00" + strconv.FormatInt(revision, 10) + "\x00" + string(canonical)))
 	id := "agent_" + a.runID + "_" + a.sessionID(sess) + "_" + hex.EncodeToString(sum[:8])
 	if len(id) > 128 || !workIdent(id) {
-		res := refuse("request_id_invalid", "the host-minted request id is outside the identifier rule", "length", len(id))
+		res := refuse(ctx, "request_id_invalid", "the host-minted request id is outside the identifier rule", "length", len(id))
 		return "", &res
 	}
 	return id, nil
@@ -688,7 +695,7 @@ func receiptRevision(receipt map[string]any) int64 {
 // --- reads ---
 
 func (a *workAPI) list(ctx context.Context, _ *Session, call tools.Call) tools.Result {
-	if _, refused := checkFields(call.Arguments); refused != nil {
+	if _, refused := checkFields(ctx, call.Arguments); refused != nil {
 		return *refused
 	}
 	repo, refused := a.repository(ctx)
@@ -742,12 +749,12 @@ type idArgs struct {
 }
 
 func (a *workAPI) readByID(ctx context.Context, call tools.Call, read func(item *boardItem, raw json.RawMessage) (json.RawMessage, error)) tools.Result {
-	fields, refused := checkFields(call.Arguments, "id")
+	fields, refused := checkFields(ctx, call.Arguments, "id")
 	if refused != nil {
 		return *refused
 	}
 	var args idArgs
-	if refused := decodeField(fields, "id", &args.ID); refused != nil {
+	if refused := decodeField(ctx, fields, "id", &args.ID); refused != nil {
 		return *refused
 	}
 	repo, refused := a.repository(ctx)
@@ -760,7 +767,7 @@ func (a *workAPI) readByID(ctx context.Context, call tools.Call, read func(item 
 	}
 	out, err := read(item, raw)
 	if err != nil {
-		return storeRefusal("the task read", err)
+		return storeRefusal(ctx, "the task read", err)
 	}
 	framed, err := frameBoardRead(string(out))
 	if err != nil {
@@ -788,50 +795,50 @@ func (a *workAPI) history(ctx context.Context, _ *Session, call tools.Call) tool
 // --- create ---
 
 func (a *workAPI) create(ctx context.Context, sess *Session, call tools.Call) tools.Result {
-	fields, refused := checkFields(call.Arguments, "title", "description", "checklist")
+	fields, refused := checkFields(ctx, call.Arguments, "title", "description", "checklist")
 	if refused != nil {
 		return *refused
 	}
 	var title, description string
 	var checklist []string
 	for key, into := range map[string]any{"title": &title, "description": &description, "checklist": &checklist} {
-		if refused := decodeField(fields, key, into); refused != nil {
+		if refused := decodeField(ctx, fields, key, into); refused != nil {
 			return *refused
 		}
 	}
 	if strings.TrimSpace(title) == "" {
-		return refuse("invalid_arguments", "title is required", "field", "title")
+		return refuse(ctx, "invalid_arguments", "title is required", "field", "title")
 	}
 	if n := utf8.RuneCountInString(title); n > a.caps.titleChars {
-		return capRefusal("title_chars", a.caps.titleChars, n)
+		return capRefusal(ctx, "title_chars", a.caps.titleChars, n)
 	}
 	if len(description) > a.caps.descriptionBytes {
-		return capRefusal("description_bytes", a.caps.descriptionBytes, len(description))
+		return capRefusal(ctx, "description_bytes", a.caps.descriptionBytes, len(description))
 	}
 	if len(checklist) > a.caps.checklistEntries {
-		return capRefusal("checklist_entries", a.caps.checklistEntries, len(checklist))
+		return capRefusal(ctx, "checklist_entries", a.caps.checklistEntries, len(checklist))
 	}
 	if err := validateAgentText("title", title); err != nil {
-		return refuse("invalid_arguments", err.Error(), "field", "title")
+		return refuse(ctx, "invalid_arguments", err.Error(), "field", "title")
 	}
 	if strings.ContainsAny(title, "\n\r\t") {
-		return refuse("invalid_arguments", "a title is a single line", "field", "title")
+		return refuse(ctx, "invalid_arguments", "a title is a single line", "field", "title")
 	}
 	if err := validateAgentText("description", description); err != nil {
-		return refuse("invalid_arguments", err.Error(), "field", "description")
+		return refuse(ctx, "invalid_arguments", err.Error(), "field", "description")
 	}
 	for _, text := range checklist {
 		if err := validateChecklistEntry(text); err != nil {
-			return refuse("invalid_arguments", err.Error(), "field", "checklist")
+			return refuse(ctx, "invalid_arguments", err.Error(), "field", "checklist")
 		}
 	}
 	entries := make([]checkEntry, 0, len(checklist))
 	for _, text := range checklist {
 		if strings.TrimSpace(text) == "" {
-			return refuse("invalid_arguments", "a checklist entry must not be blank", "field", "checklist")
+			return refuse(ctx, "invalid_arguments", "a checklist entry must not be blank", "field", "checklist")
 		}
 		if n := utf8.RuneCountInString(text); n > a.caps.checklistChars {
-			return capRefusal("checklist_entry_chars", a.caps.checklistChars, n)
+			return capRefusal(ctx, "checklist_entry_chars", a.caps.checklistChars, n)
 		}
 		entries = append(entries, checkEntry{Text: text})
 	}
@@ -862,14 +869,14 @@ func (a *workAPI) create(ctx context.Context, sess *Session, call tools.Call) to
 	if own != nil {
 		var err error
 		if ownRegion, err = findLogRegion(own.Logs); err != nil {
-			return refuse("log_region_damaged", err.Error())
+			return refuse(ctx, "log_region_damaged", err.Error())
 		}
 		ownStats = statsOf(own.Logs, ownRegion)
 		if ownStats.creates+1 > a.caps.createsPerTask {
-			return capRefusal("created_tasks_per_task", a.caps.createsPerTask, ownStats.creates+1)
+			return capRefusal(ctx, "created_tasks_per_task", a.caps.createsPerTask, ownStats.creates+1)
 		}
 		if ownStats.entries+1 > a.caps.writesPerTask {
-			return capRefusal("writes_per_task", a.caps.writesPerTask, ownStats.entries+1)
+			return capRefusal(ctx, "writes_per_task", a.caps.writesPerTask, ownStats.entries+1)
 		}
 	}
 	if refused := a.checkRepositoryCaps(ctx, repo); refused != nil {
@@ -885,20 +892,20 @@ func (a *workAPI) create(ctx context.Context, sess *Session, call tools.Call) to
 	if existing, _, err := a.fetch(ctx, itemID); err != nil {
 		return unavailable("task read", err)
 	} else if existing != nil {
-		return refuse("request_replayed", "a task already exists under the host-minted id; this is a replay, not a new write")
+		return refuse(ctx, "request_replayed", "a task already exists under the host-minted id; this is a replay, not a new write")
 	}
 
 	if own != nil {
-		reserveReq, refused := a.requestID(sess, "reserve", own.ID, own.Revision, map[string]string{"create": itemID})
+		reserveReq, refused := a.requestIDWithContext(ctx, sess, "reserve", own.ID, own.Revision, map[string]string{"create": itemID})
 		if refused != nil {
 			return *refused
 		}
 		if ownStats.reqs[reserveReq] {
-			return refuse("request_replayed", "this request id is already recorded in the task's agent log; it is not applied again", "request_id", reserveReq)
+			return refuse(ctx, "request_replayed", "this request id is already recorded in the task's agent log; it is not applied again", "request_id", reserveReq)
 		}
 		entry := a.entryPrefix(sess, "create", reserveReq) + " created backlog task " + itemID
 		if ownStats.bytes+len(entry)+1 > a.caps.regionBytes {
-			return capRefusal("agent_log_bytes", a.caps.regionBytes, ownStats.bytes+len(entry)+1)
+			return capRefusal(ctx, "agent_log_bytes", a.caps.regionBytes, ownStats.bytes+len(entry)+1)
 		}
 		// The own task's audit line is written before the task it names, so a
 		// failure leaves a counted slot that nothing used rather than a task the
@@ -910,7 +917,7 @@ func (a *workAPI) create(ctx context.Context, sess *Session, call tools.Call) to
 		}
 	}
 
-	req, refused := a.requestID(sess, "create", itemID, 0, map[string]any{"title": title, "description": description, "checklist": checklist})
+	req, refused := a.requestIDWithContext(ctx, sess, "create", itemID, 0, map[string]any{"title": title, "description": description, "checklist": checklist})
 	if refused != nil {
 		return *refused
 	}
@@ -986,13 +993,13 @@ func (a *workAPI) checkRepositoryCaps(ctx context.Context, repo string) *tools.R
 		return &res
 	}
 	if open >= a.caps.openProposed {
-		res := refuse("cap_exceeded",
+		res := refuse(ctx, "cap_exceeded",
 			fmt.Sprintf("cap open_proposed_per_repository exceeded: %d of %d open agent-proposed backlog tasks; nothing was written", open, a.caps.openProposed),
 			"cap", "open_proposed_per_repository", "limit", a.caps.openProposed, "got", open)
 		return &res
 	}
 	if !complete {
-		res := refuse("count_unavailable", "the backlog is too large to count agent-proposed tasks completely, so creation is refused rather than guessed", "cap", "open_proposed_per_repository")
+		res := refuse(ctx, "count_unavailable", "the backlog is too large to count agent-proposed tasks completely, so creation is refused rather than guessed", "cap", "open_proposed_per_repository")
 		return &res
 	}
 	cutoff := a.now().Add(-time.Hour).Unix()
@@ -1002,13 +1009,13 @@ func (a *workAPI) checkRepositoryCaps(ctx context.Context, repo string) *tools.R
 		return &res
 	}
 	if recent >= a.caps.createsPerHour {
-		res := refuse("cap_exceeded",
+		res := refuse(ctx, "cap_exceeded",
 			fmt.Sprintf("cap created_per_repository_per_hour exceeded: %d of %d in the last hour; nothing was written", recent, a.caps.createsPerHour),
 			"cap", "created_per_repository_per_hour", "limit", a.caps.createsPerHour, "got", recent)
 		return &res
 	}
 	if !complete {
-		res := refuse("count_unavailable", "the board is too large to count the last hour's agent-proposed tasks completely, so creation is refused rather than guessed", "cap", "created_per_repository_per_hour")
+		res := refuse(ctx, "count_unavailable", "the board is too large to count the last hour's agent-proposed tasks completely, so creation is refused rather than guessed", "cap", "created_per_repository_per_hour")
 		return &res
 	}
 	return nil
@@ -1072,7 +1079,7 @@ type updateArgs struct {
 }
 
 func (a *workAPI) update(ctx context.Context, sess *Session, call tools.Call) tools.Result {
-	fields, refused := checkFields(call.Arguments, "id", "expected_revision", "status", "tick", "log", "related_item_id")
+	fields, refused := checkFields(ctx, call.Arguments, "id", "expected_revision", "status", "tick", "log", "related_item_id")
 	if refused != nil {
 		return *refused
 	}
@@ -1081,26 +1088,26 @@ func (a *workAPI) update(ctx context.Context, sess *Session, call tools.Call) to
 		"id": &args.ID, "expected_revision": &args.ExpectedRevision, "status": &args.Status,
 		"tick": &args.Tick, "log": &args.Log, "related_item_id": &args.RelatedItemID,
 	} {
-		if refused := decodeField(fields, key, into); refused != nil {
+		if refused := decodeField(ctx, fields, key, into); refused != nil {
 			return *refused
 		}
 	}
 	if args.ExpectedRevision == nil || *args.ExpectedRevision <= 0 {
-		return refuse("invalid_arguments", "expected_revision is required: the revision of the task you last read", "field", "expected_revision")
+		return refuse(ctx, "invalid_arguments", "expected_revision is required: the revision of the task you last read", "field", "expected_revision")
 	}
 	if args.Status == "" && len(args.Tick) == 0 && args.Log == "" && args.RelatedItemID == "" {
-		return refuse("invalid_arguments", "nothing to do: give status, tick, log or related_item_id")
+		return refuse(ctx, "invalid_arguments", "nothing to do: give status, tick, log or related_item_id")
 	}
 	if args.Status != "" && args.Status != "in_progress" && args.Status != "review" {
-		return refuse("status_refused",
+		return refuse(ctx, "status_refused",
 			"an agent may move its own task to in_progress or review only; done is a person's acceptance and is never an agent's move",
 			"status", args.Status)
 	}
 	if len(args.Log) > a.caps.logAppendBytes {
-		return capRefusal("log_append_bytes", a.caps.logAppendBytes, len(args.Log))
+		return capRefusal(ctx, "log_append_bytes", a.caps.logAppendBytes, len(args.Log))
 	}
 	if err := validateAgentText("log", args.Log); err != nil {
-		return refuse("invalid_arguments", err.Error())
+		return refuse(ctx, "invalid_arguments", err.Error())
 	}
 
 	state, refused := a.live(ctx, sess)
@@ -1112,21 +1119,21 @@ func (a *workAPI) update(ctx context.Context, sess *Session, call tools.Call) to
 		return *refused
 	}
 	if args.ID != "" && args.ID != state.TaskID {
-		return refuse("not_own_task", "an agent writes only the task it holds; to propose work on another task, create a proposed task in the backlog")
+		return refuse(ctx, "not_own_task", "an agent writes only the task it holds; to propose work on another task, create a proposed task in the backlog")
 	}
 	own, refused := a.ownTaskIfMapped(ctx, repo, state)
 	if refused != nil {
 		return *refused
 	}
 	if own == nil {
-		return refuse("own_task_unmapped",
+		return refuse(ctx, "own_task_unmapped",
 			fmt.Sprintf("the task this session holds (%s) is not a live board item linked to exactly this session's repository, so there is no own task to write; proposing backlog tasks still works", state.TaskID))
 	}
 	if own.Revision != *args.ExpectedRevision {
-		return refuse("stale_revision", "the task changed since expected_revision was read; read it again and retry", "revision", own.Revision)
+		return refuse(ctx, "stale_revision", "the task changed since expected_revision was read; read it again and retry", "revision", own.Revision)
 	}
 	if own.Status == "done" {
-		return refuse("status_refused", "the task is done; an agent does not reopen a task a person accepted")
+		return refuse(ctx, "status_refused", "the task is done; an agent does not reopen a task a person accepted")
 	}
 
 	status := own.Status
@@ -1134,7 +1141,7 @@ func (a *workAPI) update(ctx context.Context, sess *Session, call tools.Call) to
 		status = args.Status
 	}
 	if status == own.Status && len(args.Tick) == 0 && args.Log == "" && args.RelatedItemID == "" {
-		return refuse("invalid_arguments", "the task is already in that status and nothing else was asked for; nothing would change", "field", "status")
+		return refuse(ctx, "invalid_arguments", "the task is already in that status and nothing else was asked for; nothing would change", "field", "status")
 	}
 	body := own.resend("", status)
 	var summary []string
@@ -1146,7 +1153,7 @@ func (a *workAPI) update(ctx context.Context, sess *Session, call tools.Call) to
 		ticked := make([]string, 0, len(args.Tick))
 		for _, idx := range args.Tick {
 			if idx < 0 || idx >= len(list) {
-				return refuse("invalid_arguments", fmt.Sprintf("checklist index %d is out of range (0 to %d)", idx, len(list)-1), "field", "tick")
+				return refuse(ctx, "invalid_arguments", fmt.Sprintf("checklist index %d is out of range (0 to %d)", idx, len(list)-1), "field", "tick")
 			}
 			list[idx].Done = true
 			ticked = append(ticked, strconv.Itoa(idx))
@@ -1156,17 +1163,17 @@ func (a *workAPI) update(ctx context.Context, sess *Session, call tools.Call) to
 	}
 	if args.RelatedItemID != "" {
 		if args.RelatedItemID == own.ID {
-			return refuse("invalid_arguments", "a task cannot link to itself", "field", "related_item_id")
+			return refuse(ctx, "invalid_arguments", "a task cannot link to itself", "field", "related_item_id")
 		}
 		// The same check a read makes, with the same answer for every failure.
 		if _, _, refused := a.linked(ctx, repo, args.RelatedItemID); refused != nil {
 			return *refused
 		}
 		if slices.ContainsFunc(own.Links, func(l linkEntry) bool { return l.ItemID == args.RelatedItemID }) {
-			return refuse("invalid_arguments", "the task already links to that task", "field", "related_item_id")
+			return refuse(ctx, "invalid_arguments", "the task already links to that task", "field", "related_item_id")
 		}
 		if len(own.Links) >= 64 {
-			return capRefusal("links", 64, len(own.Links)+1)
+			return capRefusal(ctx, "links", 64, len(own.Links)+1)
 		}
 		body["links"] = append(slices.Clone(own.Links), linkEntry{Kind: "related", ItemID: args.RelatedItemID})
 		summary = append(summary, "link related "+args.RelatedItemID)
@@ -1174,19 +1181,19 @@ func (a *workAPI) update(ctx context.Context, sess *Session, call tools.Call) to
 
 	region, err := findLogRegion(own.Logs)
 	if err != nil {
-		return refuse("log_region_damaged", err.Error())
+		return refuse(ctx, "log_region_damaged", err.Error())
 	}
 	stats := statsOf(own.Logs, region)
 	if stats.entries+1 > a.caps.writesPerTask {
-		return capRefusal("writes_per_task", a.caps.writesPerTask, stats.entries+1)
+		return capRefusal(ctx, "writes_per_task", a.caps.writesPerTask, stats.entries+1)
 	}
 	content := map[string]any{"status": args.Status, "tick": args.Tick, "log": args.Log, "related": args.RelatedItemID}
-	req, refused := a.requestID(sess, "update", own.ID, own.Revision, content)
+	req, refused := a.requestIDWithContext(ctx, sess, "update", own.ID, own.Revision, content)
 	if refused != nil {
 		return *refused
 	}
 	if stats.reqs[req] {
-		return refuse("request_replayed", "this request id is already recorded in the task's agent log; it is not applied again", "request_id", req)
+		return refuse(ctx, "request_replayed", "this request id is already recorded in the task's agent log; it is not applied again", "request_id", req)
 	}
 	if len(summary) == 0 {
 		summary = append(summary, "note")
@@ -1196,7 +1203,7 @@ func (a *workAPI) update(ctx context.Context, sess *Session, call tools.Call) to
 		entry += "\n" + indentNote(args.Log)
 	}
 	if stats.bytes+len(entry)+1 > a.caps.regionBytes {
-		return capRefusal("agent_log_bytes", a.caps.regionBytes, stats.bytes+len(entry)+1)
+		return capRefusal(ctx, "agent_log_bytes", a.caps.regionBytes, stats.bytes+len(entry)+1)
 	}
 	body["request_id"] = req
 	body["logs"] = appendLogEntry(own.Logs, region, entry)

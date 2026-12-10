@@ -61,8 +61,8 @@ const (
 // concedes to the name.
 var debateLabels = []string{"A", "B", "C", "D"}
 
-func (r *Registry) debateTools() []tools.Tool {
-	return []tools.Tool{{
+func (r *Registry) debateTools(policies map[string]preExecRule) []tools.Tool {
+	return []tools.Tool{markPreExec(policies, preExecSpawnDepth, "", tools.Tool{
 		Schema: schema("devcouncil_debate",
 			"Run a structured debate: 2-4 read-only participants (tiers or team member names, at least two on different models) "+
 				"answer a question independently, then rebut each other for up to 3 rounds; a judge who sees the answers but not "+
@@ -72,7 +72,7 @@ func (r *Registry) debateTools() []tools.Tool {
 		Group:    tools.GroupSubagent,
 		Handler:  r.debate,
 		Extended: true,
-	}}
+	})}
 }
 
 // debater is one participant as the debate runs it.
