@@ -152,8 +152,8 @@ var bindings = []Binding{
 	{Keys: []string{"down", "j"}, Cmd: CmdNextItem, Ctx: CtxApproval, Label: "next option"},
 	{Keys: []string{"up", "k"}, Cmd: CmdPrevItem, Ctx: CtxApproval, Label: "prev option"},
 	{Keys: []string{"space"}, Cmd: CmdToggleSelect, Ctx: CtxApproval, Label: "tick option"},
-	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxApproval, Label: "scroll command up"},
-	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxApproval, Label: "scroll command down"},
+	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxApproval, Label: "scroll card up"},
+	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxApproval, Label: "scroll card down"},
 	{Keys: []string{"v"}, Cmd: CmdToggleApprovalDiff, Ctx: CtxApproval, Label: "expand diff"},
 	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxApproval, Label: "confirm", Hint: true},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxApproval, Label: "deny", Hint: true},
@@ -362,6 +362,10 @@ func (a *App) key(binding string) []Effect {
 	if ctx == CtxApproval && len(binding) == 1 && binding[0] >= '1' && binding[0] <= '9' {
 		if v := a.Current(); v != nil && v.Approval() != nil {
 			card := v.Approval()
+			if card.ControlsClipped() {
+				a.setNotice(approvalClippedNotice, StatusWarn)
+				return nil
+			}
 			idx := int(binding[0] - '1')
 			if idx < len(card.options()) {
 				card.option = idx
@@ -580,7 +584,8 @@ func (a *App) key(binding string) []Effect {
 		}
 		if ctx == CtxApproval {
 			if v := a.Current(); v != nil && v.Approval() != nil {
-				v.Approval().ScrollSubject(-subjectRowBudget)
+				card := v.Approval()
+				card.ScrollBody(-card.BodyPageSize())
 			}
 			return nil
 		}
@@ -595,7 +600,8 @@ func (a *App) key(binding string) []Effect {
 		}
 		if ctx == CtxApproval {
 			if v := a.Current(); v != nil && v.Approval() != nil {
-				v.Approval().ScrollSubject(subjectRowBudget)
+				card := v.Approval()
+				card.ScrollBody(card.BodyPageSize())
 			}
 			return nil
 		}
