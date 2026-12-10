@@ -194,8 +194,8 @@ func New(w io.Writer, opts Options) *Server {
 		out:               bufio.NewWriter(w),
 		writeStallTimeout: stallTimeout,
 		diagnostics:       opts.Diagnostics,
-		bundleState:       newPolicyBundleState(opts.PinnedOrgPolicyKeys),
 	}
+	s.bundleState.init(opts.PinnedOrgPolicyKeys)
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
 		OpHello:              func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) },
