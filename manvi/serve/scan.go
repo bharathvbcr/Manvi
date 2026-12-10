@@ -420,6 +420,16 @@ func (r *ScanRunner) Cancel(raw json.RawMessage) (any, *Error) {
 	return view, nil
 }
 
+// ActiveCount is how many scans are currently running or stopping.
+func (r *ScanRunner) ActiveCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.active) + r.stopping
+}
+
 // Close cancels every scan and waits for them, bounded.
 func (r *ScanRunner) Close() error {
 	r.mu.Lock()
