@@ -38,8 +38,14 @@ func TestRigorWireParityDisallowUnknownFields(t *testing.T) {
 	if health.SchemaVersion == nil || *health.SchemaVersion != rigorSchemaVersion {
 		t.Fatalf("health schema_version = %v, want %d", health.SchemaVersion, rigorSchemaVersion)
 	}
-	if len(health.Capabilities) == 0 {
-		t.Fatalf("dcverify health advertised no capabilities: %s", healthOut)
+	// capabilities is additive in v1: the pinned DevCouncil binary may omit it,
+	// while newer binaries advertise it. In both cases DisallowUnknownFields()
+	// above verifies wire parity and available() verifies compatibility.
+	if err := (rigorClient{Binary: bin}).available(context.Background()); err != nil {
+		t.Fatalf("rigorClient.available() rejected real dcverify binary: %v", err)
+	}
+	if health.Capabilities != nil && len(health.Capabilities) == 0 {
+		t.Fatalf("dcverify health advertised an empty capabilities array: %s", healthOut)
 	}
 
 	// 2. Check reply parity exercising findings, coverage gaps, skipped_by_type,
@@ -74,8 +80,10 @@ diff --git a/README.md b/README.md
 	if err := cdec.Decode(&out); err != nil {
 		t.Fatalf("rigorResult missed a wire field from dcverify check: %v\nraw: %s", err, checkOut)
 	}
-	if out.SchemaVersion == nil || *out.SchemaVersion != rigorSchemaVersion {
-		t.Fatalf("check schema_version = %v, want %d", out.SchemaVersion, rigorSchemaVersion)
+	// schema_version in check replies is optional/additive in v1: the pinned
+	// DevCouncil binary may omit it, while newer binaries emit schema_version=1.
+	if out.SchemaVersion != nil && *out.SchemaVersion != rigorSchemaVersion {
+		t.Fatalf("check schema_version = %d, want %d", *out.SchemaVersion, rigorSchemaVersion)
 	}
 	if out.Substance == nil || len(out.Substance.Files) == 0 {
 		t.Fatalf("expected substance with per-file breakdown, got %+v", out.Substance)
