@@ -717,7 +717,7 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 	// and stale temp-file sweeping run when creating a new session or when the
 	// periodic sweep threshold triggers.
 	if prevPath != "" {
-		_ = os.Remove(prevPath)
+		removeBestEffort(prevPath)
 	}
 	if needSweep {
 		s.pruneDirectory(id, nextGen, maxSessions, afterList)
@@ -820,8 +820,12 @@ func writeNewStream(dir, target, id string, step func(string), write func(io.Wri
 	}()
 	at("created")
 
-	bw := saveBufPool.Get().(*bufio.Writer)
-	bw.Reset(tmp)
+	bw, ok := saveBufPool.Get().(*bufio.Writer)
+	if !ok || bw == nil {
+		bw = bufio.NewWriterSize(tmp, 64<<10)
+	} else {
+		bw.Reset(tmp)
+	}
 	defer func() {
 		bw.Reset(io.Discard)
 		saveBufPool.Put(bw)
@@ -1026,7 +1030,7 @@ func (s *Store) pruneDirectory(id string, keepGeneration, maxSessions int, after
 		nm := entry.Name()
 		if strings.HasSuffix(nm, ".tmp") {
 			if info, err := entry.Info(); err == nil && info.ModTime().Before(cutoff) {
-				_ = os.Remove(filepath.Join(s.dir, nm))
+				removeBestEffort(filepath.Join(s.dir, nm))
 			}
 			continue
 		}
@@ -1035,7 +1039,7 @@ func (s *Store) pruneDirectory(id string, keepGeneration, maxSessions int, after
 			continue
 		}
 		if gotID == id && generation < keepGeneration {
-			_ = os.Remove(filepath.Join(s.dir, nm))
+			removeBestEffort(filepath.Join(s.dir, nm))
 			continue
 		}
 		allGens[gotID] = append(allGens[gotID], genEntry{generation: generation, name: nm})
@@ -1074,7 +1078,7 @@ func (s *Store) pruneDirectory(id string, keepGeneration, maxSessions int, after
 		// published a newer generation after the listing declared it stale.
 		for _, g := range allGens[stale.ID] {
 			if g.generation <= stale.Generation {
-				_ = os.Remove(filepath.Join(s.dir, g.name))
+				removeBestEffort(filepath.Join(s.dir, g.name))
 			}
 		}
 		s.mu.Lock()
@@ -1085,6 +1089,10 @@ func (s *Store) pruneDirectory(id string, keepGeneration, maxSessions int, after
 		}
 		s.mu.Unlock()
 	}
+}
+
+func removeBestEffort(path string) {
+	_ = os.Remove(path)
 }
 
 func name(id string, generation int) string {
