@@ -228,6 +228,7 @@ func Project(e session.Event) []Event {
 		base.CacheReadTokens = data.Usage.CacheReadTokens
 		base.CacheWriteTokens = data.Usage.CacheWriteTokens
 		base.CostNanoUSD = data.CostNanoUSD
+		base.Partial = data.Partial
 		// The same convention turn.usage uses, so a consumer that knows how to
 		// read one reads the other: a step no table covered is counted, never
 		// folded into a zero charge.

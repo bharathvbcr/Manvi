@@ -41,7 +41,10 @@ func (s *enhancementTestStream) Next() (llm.Chunk, error) {
 	return llm.Chunk{}, io.EOF
 }
 func (s *enhancementTestStream) Response() (llm.Response, error) { return s.response, nil }
-func (s *enhancementTestStream) Close() error                    { s.closed = true; return s.closeErr }
+func (s *enhancementTestStream) UsageSoFar() (llm.Usage, bool) {
+	return s.response.Usage, s.response.Usage.InputTokens > 0
+}
+func (s *enhancementTestStream) Close() error { s.closed = true; return s.closeErr }
 
 func enhancementSource(t testing.TB, title, description string, fields ...string) enhancementRecord {
 	t.Helper()

@@ -219,8 +219,9 @@ type finishingStream struct {
 	usage  llm.Usage
 }
 
-func (s *finishingStream) Next() (llm.Chunk, error) { return llm.Chunk{}, nil }
-func (s *finishingStream) Close() error             { return nil }
+func (s *finishingStream) Next() (llm.Chunk, error)      { return llm.Chunk{}, nil }
+func (s *finishingStream) UsageSoFar() (llm.Usage, bool) { return llm.Usage{}, false }
+func (s *finishingStream) Close() error                  { return nil }
 func (s *finishingStream) Response() (llm.Response, error) {
 	s.cancel()
 	return llm.Response{Usage: s.usage}, nil

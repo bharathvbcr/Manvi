@@ -177,6 +177,10 @@ type Event struct {
 	// NoResponse marks a step.usage for a step that ended without a response,
 	// whose zero usage is not an unpriced step's: its UnpricedSteps stays 0.
 	NoResponse bool `json:"no_response,omitempty"`
+	// Partial marks a step.usage whose stream ended before settling, so the
+	// recorded tokens and cost reflect observed prompt spend rather than a
+	// final bill.
+	Partial bool `json:"partial,omitempty"`
 
 	// Verify report fields. Degraded, above, is the checks that could not run.
 	// Bounce is the attempt within the turn, and absent means the first.

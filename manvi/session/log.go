@@ -228,6 +228,11 @@ type (
 		// closed it — so its zero usage and absent price are not an unpriced
 		// step's. A step that was answered never carries it.
 		NoResponse bool `json:"no_response,omitempty"`
+		// Partial says the stream ended before settling, so the recorded usage
+		// reflects what the server reported before interruption (authoritative
+		// prompt tokens, possibly incomplete output tokens) and CostNanoUSD is
+		// a known floor rather than a final bill.
+		Partial bool `json:"partial,omitempty"`
 	}
 	// MessageData carries a whole message.
 	MessageData struct {

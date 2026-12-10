@@ -276,6 +276,13 @@ func (s *scriptedStream) Response() (llm.Response, error) {
 	}, nil
 }
 
+func (s *scriptedStream) UsageSoFar() (llm.Usage, bool) {
+	if !s.done {
+		return llm.Usage{}, false
+	}
+	return s.turn.Usage, s.turn.Usage.InputTokens > 0
+}
+
 func (s *scriptedStream) Close() error { return nil }
 
 // The round trip this package promises: drive a live provider through Record,

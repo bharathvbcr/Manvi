@@ -51,8 +51,9 @@ func (p *stubProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream,
 
 type stubStream struct{ done bool }
 
-func (s *stubStream) Next() (llm.Chunk, error) { return llm.Chunk{}, io.EOF }
-func (s *stubStream) Close() error             { return nil }
+func (s *stubStream) Next() (llm.Chunk, error)      { return llm.Chunk{}, io.EOF }
+func (s *stubStream) UsageSoFar() (llm.Usage, bool) { return llm.Usage{}, false }
+func (s *stubStream) Close() error                  { return nil }
 func (s *stubStream) Response() (llm.Response, error) {
 	return llm.Response{
 		Message: llm.Message{

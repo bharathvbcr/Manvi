@@ -172,8 +172,17 @@ func TestProjectCoversTheRecordsHeadlessCallersNeverSaw(t *testing.T) {
 		{"unpriced step end", session.StepEnd, session.StepEndData{
 			Usage: llm.Usage{InputTokens: 1},
 		}, KindStepUsage, func(t *testing.T, e Event) {
-			if e.UnpricedSteps != 1 || e.CostNanoUSD != 0 {
+			if e.UnpricedSteps != 1 || e.CostNanoUSD != 0 || e.Partial {
 				t.Errorf("an unpriced step reads as %+v", e)
+			}
+		}},
+		{"partial step end", session.StepEnd, session.StepEndData{
+			Usage:       llm.Usage{InputTokens: 200, CacheReadTokens: 40, OutputTokens: 5},
+			CostNanoUSD: 650, Priced: true, Partial: true,
+		}, KindStepUsage, func(t *testing.T, e Event) {
+			if !e.Partial || e.NoResponse || e.InputTokens != 200 || e.CacheReadTokens != 40 ||
+				e.OutputTokens != 5 || e.CostNanoUSD != 650 || e.UnpricedSteps != 0 {
+				t.Errorf("partial step usage = %+v", e)
 			}
 		}},
 		{"verify passed", session.VerifyReport, session.VerifyReportData{

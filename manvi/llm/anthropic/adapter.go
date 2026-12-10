@@ -1248,7 +1248,7 @@ func (s *stream) Response() (llm.Response, error) {
 // Close releases the stream.
 func (s *stream) Close() error { return s.sse.Close() }
 
-// UsageSoFar reports the usage seen so far, answering budget.UsageReporter.
+// UsageSoFar reports the usage seen so far.
 // The prompt counts are final once message_start has arrived; the output
 // count is whatever the stream reached, and a caller bounding a cut-short
 // attempt must not treat it as final.

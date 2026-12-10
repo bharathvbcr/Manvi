@@ -1421,6 +1421,11 @@ func signatureFor(msg llm.Message, id llm.CallID) string {
 	return state.CallSignatures[string(id)]
 }
 
+// UsageSoFar reports the usage the stream has observed so far.
+func (s *stream) UsageSoFar() (llm.Usage, bool) {
+	return s.usage, s.usage.InputTokens > 0
+}
+
 func (s *stream) Close() error {
 	s.closed = true
 	s.pending = nil

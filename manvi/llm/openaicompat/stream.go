@@ -734,8 +734,8 @@ func (s *stream) Response() (llm.Response, error) {
 
 func (s *stream) Close() error { return s.sse.Close() }
 
-// UsageSoFar reports the usage the stream had seen, answering
-// budget.UsageReporter. A prompt count is only trustworthy once the server has
+// UsageSoFar reports the usage the stream had seen.
+// A prompt count is only trustworthy once the server has
 // sent one, so a stream that reported none answers false and the caller keeps
 // the worst-case reservation.
 func (s *stream) UsageSoFar() (llm.Usage, bool) {

@@ -239,6 +239,13 @@ func (s *stream) Response() (llm.Response, error) {
 	return clone(s.response)
 }
 
+func (s *stream) UsageSoFar() (llm.Usage, bool) {
+	if !s.done {
+		return llm.Usage{}, false
+	}
+	return s.response.Usage, s.response.Usage.InputTokens > 0
+}
+
 func (s *stream) Close() error {
 	s.closed = true
 	return nil
@@ -340,6 +347,8 @@ func (s *recordingStream) Response() (llm.Response, error) {
 	s.recorded = true
 	return resp, nil
 }
+
+func (s *recordingStream) UsageSoFar() (llm.Usage, bool) { return s.inner.UsageSoFar() }
 
 func (s *recordingStream) Close() error { return s.inner.Close() }
 

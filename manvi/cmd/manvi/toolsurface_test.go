@@ -61,8 +61,9 @@ func (p *scriptedProvider) Stream(ctx context.Context, req llm.Request) (llm.Str
 
 type scriptedStream struct{ resp llm.Response }
 
-func (s *scriptedStream) Next() (llm.Chunk, error) { return llm.Chunk{}, io.EOF }
-func (s *scriptedStream) Close() error             { return nil }
+func (s *scriptedStream) Next() (llm.Chunk, error)      { return llm.Chunk{}, io.EOF }
+func (s *scriptedStream) UsageSoFar() (llm.Usage, bool) { return llm.Usage{}, false }
+func (s *scriptedStream) Close() error                  { return nil }
 func (s *scriptedStream) Response() (llm.Response, error) {
 	return s.resp, nil
 }

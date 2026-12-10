@@ -85,6 +85,7 @@ func (s *hangingStream) Next() (llm.Chunk, error) {
 	return llm.Chunk{}, s.ctx.Err()
 }
 func (s *hangingStream) Response() (llm.Response, error) { return llm.Response{}, s.ctx.Err() }
+func (s *hangingStream) UsageSoFar() (llm.Usage, bool)   { return llm.Usage{}, false }
 func (s *hangingStream) Close() error                    { return nil }
 
 func TestACancelMidStreamLeavesTheLogBalancedAndReusable(t *testing.T) {

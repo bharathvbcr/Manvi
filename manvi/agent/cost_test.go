@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 // costTurns is a two-step turn whose steps straddle a pricing threshold: each
@@ -268,4 +270,217 @@ func TestDraftIsTheFirstRequestTheTurnWouldSend(t *testing.T) {
 	if n := h.log.Len(); n != 0 {
 		t.Errorf("drafting recorded %d events; it must record nothing", n)
 	}
+}
+
+// customStreamProvider wraps a provider and returns a scripted llm.Stream.
+type customStreamProvider struct {
+	llm.Provider
+	stream llm.Stream
+}
+
+func (p *customStreamProvider) Stream(context.Context, llm.Request) (llm.Stream, error) {
+	return p.stream, nil
+}
+
+// scriptedCostStream lets a test control Next, Response, UsageSoFar, and Close.
+type scriptedCostStream struct {
+	chunks       []llm.Chunk
+	cursor       int
+	nextErr      error
+	response     llm.Response
+	responseErr  error
+	usageSoFar   llm.Usage
+	hasPartial   bool
+	closeErr     error
+	closed       bool
+}
+
+func (s *scriptedCostStream) Next() (llm.Chunk, error) {
+	if s.cursor < len(s.chunks) {
+		c := s.chunks[s.cursor]
+		s.cursor++
+		return c, nil
+	}
+	if s.nextErr != nil {
+		return llm.Chunk{}, s.nextErr
+	}
+	return llm.Chunk{}, io.EOF
+}
+
+func (s *scriptedCostStream) Response() (llm.Response, error) {
+	if s.responseErr != nil {
+		return llm.Response{}, s.responseErr
+	}
+	return s.response, nil
+}
+
+func (s *scriptedCostStream) UsageSoFar() (llm.Usage, bool) {
+	return s.usageSoFar, s.hasPartial
+}
+
+func (s *scriptedCostStream) Close() error {
+	s.closed = true
+	return s.closeErr
+}
+
+func TestPartialUsageRecordedOnStreamFailureAndProjectedToUI(t *testing.T) {
+	partialUsage := llm.Usage{InputTokens: 200, CacheReadTokens: 50, OutputTokens: 12}
+	price := func(u llm.Usage) (int64, error) {
+		return int64(u.InputTokens*3 + u.OutputTokens*10), nil
+	}
+	streamErr := context.Canceled
+	h := build(t, nil, func(c *Config) { c.Price = price })
+	h.loop.cfg.Provider = &customStreamProvider{
+		Provider: h.provider,
+		stream: &scriptedCostStream{
+			chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "half"}},
+			nextErr:    streamErr,
+			usageSoFar: partialUsage,
+			hasPartial: true,
+		},
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if !errors.Is(err, streamErr) {
+		t.Fatalf("Run error = %v, want %v", err, streamErr)
+	}
+	wantCost := int64(200*3 + 12*10)
+	if out.Usage != partialUsage || out.CostNanoUSD != wantCost || out.UnpricedSteps != 0 {
+		t.Fatalf("outcome usage=%+v cost=%d unpriced=%d; want usage=%+v cost=%d unpriced=0",
+			out.Usage, out.CostNanoUSD, out.UnpricedSteps, partialUsage, wantCost)
+	}
+
+	ends := stepEnds(t, h)
+	if len(ends) != 1 {
+		t.Fatalf("%d step/end events, want 1", len(ends))
+	}
+	wantStep := session.StepEndData{
+		Usage:       partialUsage,
+		CostNanoUSD: wantCost,
+		Priced:      true,
+		Partial:     true,
+	}
+	if ends[0] != wantStep {
+		t.Fatalf("step/end = %+v, want %+v", ends[0], wantStep)
+	}
+
+	// Verify ui.Project surfaces the partial flag on the projected step.usage event.
+	var projected []ui.Event
+	for _, ev := range h.log.Events() {
+		if ev.Type == session.StepEnd {
+			projected = append(projected, ui.Project(ev)...)
+		}
+	}
+	if len(projected) != 1 {
+		t.Fatalf("projected %d step.usage events, want 1", len(projected))
+	}
+	got := projected[0]
+	if got.Kind != ui.KindStepUsage || !got.Partial || got.NoResponse ||
+		got.InputTokens != 200 || got.CacheReadTokens != 50 || got.OutputTokens != 12 ||
+		got.CostNanoUSD != wantCost || got.UnpricedSteps != 0 {
+		t.Fatalf("projected step.usage = %+v, want partial=true with usage and cost %d", got, wantCost)
+	}
+}
+
+func TestSettledUsagePreservedOnAssistantMessageAppendFailure(t *testing.T) {
+	settledUsage := llm.Usage{InputTokens: 150, OutputTokens: 30}
+	price := func(u llm.Usage) (int64, error) {
+		return int64(u.InputTokens + u.OutputTokens*5), nil
+	}
+	h := build(t, nil, func(c *Config) { c.Price = price })
+	// Invalid json.RawMessage makes session.Log.Append(session.AssistantMessage, ...)
+	// fail at JSON marshaling while the subsequent StepEnd append still succeeds.
+	h.loop.cfg.Provider = &customStreamProvider{
+		Provider: h.provider,
+		stream: &scriptedCostStream{
+			response: llm.Response{
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{ID: "c1", Name: "read", Arguments: json.RawMessage(`{broken`)},
+					},
+				},
+				StopReason: llm.StopToolUse,
+				Usage:      settledUsage,
+			},
+		},
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err == nil {
+		t.Fatal("expected AssistantMessage append error, got nil")
+	}
+	wantCost := int64(150 + 30*5)
+	if out.Usage != settledUsage || out.CostNanoUSD != wantCost || out.UnpricedSteps != 0 {
+		t.Fatalf("outcome usage=%+v cost=%d unpriced=%d; want usage=%+v cost=%d unpriced=0",
+			out.Usage, out.CostNanoUSD, out.UnpricedSteps, settledUsage, wantCost)
+	}
+
+	ends := stepEnds(t, h)
+	if len(ends) != 1 {
+		t.Fatalf("%d step/end events, want 1", len(ends))
+	}
+	wantStep := session.StepEndData{
+		Usage:       settledUsage,
+		CostNanoUSD: wantCost,
+		Priced:      true,
+		Partial:     false,
+	}
+	if ends[0] != wantStep {
+		t.Fatalf("step/end = %+v, want settled usage with Partial=false: %+v", ends[0], wantStep)
+	}
+}
+
+func TestStreamCloseErrorSurfacesFromLoopRun(t *testing.T) {
+	t.Run("joined with streaming error", func(t *testing.T) {
+		streamErr := errors.New("stream truncated")
+		closeErr := errors.New("ledger retain failed")
+		h := build(t, nil, nil)
+		h.loop.cfg.Provider = &customStreamProvider{
+			Provider: h.provider,
+			stream: &scriptedCostStream{
+				nextErr:  streamErr,
+				closeErr: closeErr,
+			},
+		}
+
+		_, err := h.loop.Run(context.Background(), userMsg("go"))
+		if !errors.Is(err, streamErr) || !errors.Is(err, closeErr) {
+			t.Fatalf("Run error = %v, want both %v and %v joined", err, streamErr, closeErr)
+		}
+	})
+
+	t.Run("surfaced on otherwise clean stream", func(t *testing.T) {
+		closeErr := errors.New("close failed")
+		settledUsage := llm.Usage{InputTokens: 40, OutputTokens: 10}
+		h := build(t, nil, func(c *Config) {
+			c.Price = func(u llm.Usage) (int64, error) { return int64(u.InputTokens + u.OutputTokens), nil }
+		})
+		h.loop.cfg.Provider = &customStreamProvider{
+			Provider: h.provider,
+			stream: &scriptedCostStream{
+				response: llm.Response{
+					Message: llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "done"}},
+					},
+					StopReason: llm.StopEndTurn,
+					Usage:      settledUsage,
+				},
+				closeErr: closeErr,
+			},
+		}
+
+		out, err := h.loop.Run(context.Background(), userMsg("go"))
+		if !errors.Is(err, closeErr) {
+			t.Fatalf("Run error = %v, want %v", err, closeErr)
+		}
+		if out.Usage != settledUsage || out.CostNanoUSD != 50 {
+			t.Fatalf("outcome usage=%+v cost=%d, want %+v and 50", out.Usage, out.CostNanoUSD, settledUsage)
+		}
+		ends := stepEnds(t, h)
+		if len(ends) != 1 || ends[0].Partial || ends[0].Usage != settledUsage || ends[0].CostNanoUSD != 50 {
+			t.Fatalf("step/end = %+v, want settled usage with Partial=false", ends)
+		}
+	})
 }

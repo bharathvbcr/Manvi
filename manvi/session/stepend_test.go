@@ -60,3 +60,41 @@ func TestStepEndWithAndWithoutPayloadBothRestore(t *testing.T) {
 		t.Errorf("restored %d payloaded and %d bare step/end events, want 1 and 1", payloads, bare)
 	}
 }
+
+// TestLegacyStepEndJSONWithoutPartialDecodesCleanly verifies that older
+// step/end JSON payloads written before the partial field existed decode
+// cleanly with Partial set to false, and that partial records round-trip.
+func TestLegacyStepEndJSONWithoutPartialDecodesCleanly(t *testing.T) {
+	legacy := []byte(`{"usage":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":2},"cost_nano_usd":42,"priced":true}`)
+	var got StepEndData
+	if err := json.Unmarshal(legacy, &got); err != nil {
+		t.Fatalf("legacy step/end JSON failed to decode: %v", err)
+	}
+	want := StepEndData{
+		Usage:       llm.Usage{InputTokens: 10, OutputTokens: 5, CacheReadTokens: 2},
+		CostNanoUSD: 42,
+		Priced:      true,
+		Partial:     false,
+	}
+	if got != want {
+		t.Fatalf("decoded legacy step/end = %+v, want %+v", got, want)
+	}
+
+	partial := StepEndData{
+		Usage:       llm.Usage{InputTokens: 100},
+		CostNanoUSD: 300,
+		Priced:      true,
+		Partial:     true,
+	}
+	raw, err := json.Marshal(partial)
+	if err != nil {
+		t.Fatalf("marshal partial step/end: %v", err)
+	}
+	var roundTripped StepEndData
+	if err := json.Unmarshal(raw, &roundTripped); err != nil {
+		t.Fatalf("unmarshal partial step/end: %v", err)
+	}
+	if roundTripped != partial {
+		t.Fatalf("round-tripped partial step/end = %+v, want %+v", roundTripped, partial)
+	}
+}

@@ -145,8 +145,9 @@ func TestAdvB31OpsStreamThatNeverPassedTheGateIsNotASilentSuccess(t *testing.T) 
 
 type advCanned struct{}
 
-func (advCanned) Next() (llm.Chunk, error) { return llm.Chunk{}, io.EOF }
-func (advCanned) Close() error             { return nil }
+func (advCanned) Next() (llm.Chunk, error)      { return llm.Chunk{}, io.EOF }
+func (advCanned) UsageSoFar() (llm.Usage, bool) { return llm.Usage{}, false }
+func (advCanned) Close() error                  { return nil }
 func (advCanned) Response() (llm.Response, error) {
 	return llm.Response{Usage: llm.Usage{InputTokens: 1000, OutputTokens: 10}}, nil
 }

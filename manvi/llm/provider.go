@@ -326,6 +326,10 @@ type Stream interface {
 	Next() (Chunk, error)
 	// Response is valid only after Next has returned io.EOF.
 	Response() (Response, error)
+	// UsageSoFar reports the usage the stream has observed so far and whether
+	// any prompt usage has arrived. For a stream cut short before settling, the
+	// prompt side is authoritative while the output side may be incomplete.
+	UsageSoFar() (Usage, bool)
 	// Close releases the stream. Safe to call more than once.
 	Close() error
 }

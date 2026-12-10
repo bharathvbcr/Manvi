@@ -479,3 +479,52 @@ func TestSettlementKeepsEveryAdmittedAttemptOfAStreamCall(t *testing.T) {
 		t.Fatalf("an earlier admitted attempt was left in flight: %+v", s)
 	}
 }
+
+func TestBudgetStreamForwardsUsageSoFarAndBoundsUnsettledReservation(t *testing.T) {
+	const truncatedSSE = "event: message_start\n" +
+		"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":200,\"cache_creation_input_tokens\":50}}}\n\n" +
+		"event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, truncatedSSE)
+	}))
+	defer server.Close()
+
+	inner := anthropic.New(server.URL, adaptertest.Secret("fixture-key"))
+	l := ledger(t, 10_000_000_000)
+	p := &budget.Provider{Inner: inner, Ledger: l}
+	req := request()
+	req.MaxTokens = 100
+
+	stream, err := p.Stream(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Next(); err != nil {
+		t.Fatalf("first chunk failed: %v", err)
+	}
+	u, ok := stream.UsageSoFar()
+	if !ok || u.InputTokens != 1250 || u.CacheReadTokens != 200 || u.CacheWriteTokens != 50 {
+		t.Fatalf("budgetStream.UsageSoFar() = %+v, %v; want forwarded prompt usage", u, ok)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	prices, ok := inner.PriceOf(req.Model)
+	if !ok {
+		t.Fatalf("no price for %s", req.Model)
+	}
+	wantBound, err := prices.Bound(u, req.MaxTokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := snapshot(t, l)
+	if s.RetainedAttempts != 1 || s.RetainedNanoUSD != wantBound {
+		t.Fatalf("retained = %d attempts / %d nanoUSD, want 1 / %d (upper output bound)",
+			s.RetainedAttempts, s.RetainedNanoUSD, wantBound)
+	}
+}
