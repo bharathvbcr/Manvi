@@ -89,7 +89,7 @@ func TestServeReadOfAnOlderProfileIsATypedRefusalAndLeavesTheProfileUntouched(t 
 		Request{ID: "get", Op: "work.items.get", Params: json.RawMessage(`{"id":"t"}`)},
 	)
 	for _, r := range responses {
-		if r.OK || r.Error == nil || r.Error.Code != "schema_upgrade_required" {
+		if r.OK || r.Error == nil || r.Error.Code != ErrSchemaUpgradeRequired {
 			t.Fatalf("%s: the read of an older profile was not the typed refusal: %+v", r.ID, r)
 		}
 	}

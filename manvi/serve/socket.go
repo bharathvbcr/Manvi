@@ -634,13 +634,16 @@ func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller
 			return nil, false, &Error{Code: ErrControllerBusy, Retryable: true,
 				Message: fmt.Sprintf("the controlling client was cancelled but its requests had not ended after %s; nothing changed hands", takeoverWait)}
 		case <-ctx.Done():
-			return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down"}
+			return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
 		}
 		s.logf("a new client took over from the controlling client")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctrl != nil || s.closing {
+	if s.closing {
+		return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
+	}
+	if s.ctrl != nil {
 		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
 	}
 	return s.claimLocked(ctx, conn), old != nil, nil
@@ -657,7 +660,12 @@ func (s *SocketServer) reply(conn net.Conn, resp Response) {
 func (s *SocketServer) replyResult(conn net.Conn, id string, result any) {
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		s.reply(conn, Response{ID: id, Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding the answer: %v", err)}})
+		s.logf("internal defect: encoding answer for %s: %v", id, err)
+		s.reply(conn, Response{ID: id, Error: &Error{
+			Code:      ErrInternal,
+			Message:   "the harness failed while encoding the response; this is a defect in manvi, not in the request",
+			Retryable: false,
+		}})
 		return
 	}
 	s.reply(conn, Response{ID: id, OK: true, Result: encoded})

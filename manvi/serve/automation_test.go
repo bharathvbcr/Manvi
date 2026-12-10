@@ -270,7 +270,7 @@ func TestAutomaticCloseDuringDebouncePreservesQueueAndRefusesReopening(t *testin
 		t.Fatal("shutdown lost queued text")
 	}
 	response := automaticRequest(t, client, runner, "wake", "{}", "test-model")
-	if response.OK || response.Error == nil || response.Error.Code != "closed" {
+	if response.OK || response.Error == nil || response.Error.Code != ErrClosed || response.Error.Retryable {
 		t.Fatalf("closed worker wake was not refused precisely: %+v", response)
 	}
 }
@@ -347,7 +347,7 @@ func TestAutomaticControlsRejectPayloadsWithoutOpeningStorage(t *testing.T) {
 	for _, op := range []string{"wake", "worker"} {
 		for _, raw := range []string{`[]`, `{"enabled":true}`, `{"x":1,"\u0078":2}`} {
 			response := automaticRequest(t, client, runner, op, raw, "test-model")
-			if response.OK || response.Error == nil || response.Error.Code != "invalid_input" {
+			if response.OK || response.Error == nil || response.Error.Code != ErrBadRequest {
 				t.Fatalf("invalid control crossed the boundary: %+v", response)
 			}
 		}

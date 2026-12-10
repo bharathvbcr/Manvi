@@ -231,6 +231,10 @@ type HelloResult struct {
 	// which does not withhold them.
 	WithholdsProviderCredentials bool     `json:"withholds_provider_credentials"`
 	WithheldProviderEnv          []string `json:"withheld_provider_env"`
+	// CanonicalErrors reports that every handler on this wire emits registered
+	// uppercase E_* error codes with policy-defined retryable semantics. Absent
+	// or false means a build that predates canonical error negotiation.
+	CanonicalErrors bool `json:"canonical_errors"`
 }
 
 // OpLimit is one op's lane and server-side deadline.

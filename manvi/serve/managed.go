@@ -222,12 +222,12 @@ type ManagedPrepared struct {
 }
 
 // ErrHarnessBusy means the checkout is held: a managed run with a harness is
-// live on it, or this attempt asks for a harness and another run is. Not
-// retryable until that run ends.
+// live on it, or this attempt asks for a harness and another run is. Retryable
+// once that run or lease ends.
 const ErrHarnessBusy = "E_HARNESS_BUSY"
 
 func harnessBusy(format string, args ...any) *Error {
-	return &Error{Code: ErrHarnessBusy, Message: fmt.Sprintf(format, args...)}
+	return newServeErrorf(ErrHarnessBusy, format, args...)
 }
 
 // checkoutReader is one lease in the checkout table: a job that reads a

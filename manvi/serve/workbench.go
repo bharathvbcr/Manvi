@@ -203,7 +203,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			for _, op := range []string{"wake", "worker"} {
 				if err := r.Register("work.enhancements."+op, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 					if err := automaticInput(raw); err != nil {
-						return nil, &Error{Code: "invalid_input", Message: err.Error()}
+						return nil, badRequest("%s", err.Error())
 					}
 					if op == "worker" {
 						return m.Runner.AutomaticStatus(), nil
@@ -261,7 +261,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 					raw = json.RawMessage(`{}`)
 				}
 				if _, err := enhancementObject(raw, 1024); err != nil {
-					return nil, &Error{Code: "invalid_input", Message: err.Error()}
+					return nil, badRequest("%s", err.Error())
 				}
 				return configuration, nil
 			}); err != nil {
@@ -280,19 +280,20 @@ func (m WorkbenchModule) Configure(r *Router) error {
 }
 
 func workbenchHostError(dependency string, err error) *Error {
-	var refusal *store.WorkbenchError
-	if errors.As(err, &refusal) {
-		return &Error{Code: refusal.Code, Message: refusal.Message}
-	}
 	// A typed refusal from this package, a harness one for instance, keeps its
-	// code: a host branches on it, and E_DEPENDENCY would say the wrong thing.
+	// code and retryable flag: a host branches on them, and E_DEPENDENCY would
+	// say the wrong thing.
 	var typed *Error
 	if errors.As(err, &typed) && typed != nil {
 		return typed
 	}
+	var refusal *store.WorkbenchError
+	if errors.As(err, &refusal) {
+		return mapWorkbenchError(refusal)
+	}
 	var materialise *harnessMaterialiseError
 	if errors.As(err, &materialise) {
-		return &Error{Code: ErrHarnessMaterialise, Message: materialise.cause.Error()}
+		return newServeError(ErrHarnessMaterialise, materialise.cause.Error())
 	}
 	return dependencyError(dependency, err)
 }

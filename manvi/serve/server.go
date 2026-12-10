@@ -335,10 +335,8 @@ func recoveredTo(diagnostics io.Writer, fn func() (any, *Error)) (result any, op
 		_, _ = fmt.Fprintf(diagnostics, "manvi serve: internal defect: %v\n%s\n", panicked, debug.Stack())
 		result = nil
 		opErr = &Error{
-			Code: ErrInternal,
-			Message: fmt.Sprintf(
-				"the harness failed while serving this request: %v; "+
-					"this is a defect in manvi, not in the request", panicked),
+			Code:      ErrInternal,
+			Message:   "the harness failed while serving this request; this is a defect in manvi, not in the request",
 			Retryable: false,
 		}
 	}()
@@ -361,9 +359,14 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 		// The handler produced something unserialisable. That is a defect
 		// here, not in the request, and it is reported as one rather than
 		// dropped — a host waiting on this id would otherwise hang forever.
+		_, _ = fmt.Fprintf(diagnostics, "manvi serve: internal defect: encoding %s result: %v\n", req.Op, err)
 		s.writeResponse(Response{
 			ID: req.ID, OK: false,
-			Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding %s result: %v", req.Op, err)},
+			Error: &Error{
+				Code:      ErrInternal,
+				Message:   "the harness failed while encoding the response; this is a defect in manvi, not in the request",
+				Retryable: false,
+			},
 		})
 		return
 	}
@@ -406,6 +409,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		OpLimits:                     s.opLimits(),
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
+		CanonicalErrors:              true,
 	}, nil
 }
 
