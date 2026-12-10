@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -754,12 +755,19 @@ func (s *SocketServer) promotedCtrl(w *waiter) *controller {
 func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Reader) {
 	// Clear any waiting or promotion-wakeup deadline before attaching.
 	_ = c.conn.SetReadDeadline(time.Time{})
+	var writeFailed atomic.Bool
 	var grace *time.Timer
+	var stopped bool
 	var mu sync.Mutex
 	// Read here, not where the stream ends: that is a goroutine Attach does not
 	// wait for, and the knob is a variable only so that a test can shorten it.
 	wait := disconnectGrace
 	watched := &endWatch{r: reader, onEnd: func() {
+		// If a write failure already closed the connection, Serve is already
+		// aborting its session immediately without waiting for disconnectGrace.
+		if writeFailed.Load() {
+			return
+		}
 		// The stream is over, so the requests still running have nobody to
 		// answer unless the peer only half-closed. Mark the controller draining
 		// and give it the grace before cancelling.
@@ -773,12 +781,19 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 		s.mu.Unlock()
 		mu.Lock()
 		defer mu.Unlock()
+		if stopped {
+			return
+		}
 		grace = time.AfterFunc(wait, c.cancel)
 	}}
-	if err := s.server.Attach(c.ctx, watched, stallWriter{c.conn}); err != nil && c.ctx.Err() == nil {
+	if err := s.server.Attach(c.ctx, watched, stallWriter{
+		conn:   c.conn,
+		onFail: func() { writeFailed.Store(true) },
+	}); err != nil && c.ctx.Err() == nil {
 		s.logf("the controlling client's stream failed: %v", err)
 	}
 	mu.Lock()
+	stopped = true
 	if grace != nil {
 		grace.Stop()
 	}
@@ -1066,7 +1081,7 @@ func (s *SocketServer) reply(conn net.Conn, resp Response) bool {
 	if err != nil {
 		return false
 	}
-	_, err = stallWriter{conn}.Write(append(encoded, '\n'))
+	_, err = stallWriter{conn: conn}.Write(append(encoded, '\n'))
 	return err == nil
 }
 
@@ -1095,11 +1110,25 @@ func (e *endWatch) Read(p []byte) (int, error) {
 
 // stallWriter writes to a client with a deadline on every write, so one that has
 // stopped reading ends the connection instead of holding it.
-type stallWriter struct{ conn net.Conn }
+type stallWriter struct {
+	conn   net.Conn
+	onFail func()
+}
 
 func (w stallWriter) Write(p []byte) (int, error) {
 	if err := w.conn.SetWriteDeadline(time.Now().Add(socketWriteStall)); err != nil {
+		if w.onFail != nil {
+			w.onFail()
+		}
+		_ = w.conn.Close()
 		return 0, err
 	}
-	return w.conn.Write(p)
+	n, err := w.conn.Write(p)
+	if err != nil {
+		if w.onFail != nil {
+			w.onFail()
+		}
+		_ = w.conn.Close()
+	}
+	return n, err
 }

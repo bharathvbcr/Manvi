@@ -300,6 +300,12 @@ func (l *lanes) runJob(job laneJob) {
 		})
 		return
 	}
+	// The session context was cancelled (output write failure, stall, or
+	// shutdown) after this job was queued: its response could never reach
+	// the client, so skip it rather than run a mutation blind.
+	if job.ctx.Err() != nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(job.ctx, deadlineFor(job.req.Op))
 	defer cancel()
 	l.s.dispatchLane(ctx, job.req, job.entry)

@@ -217,6 +217,14 @@ under **Unreleased** in the same commit as the code.
   `MANVI_HARNESS_INIT_ENABLED` is unset). `preparesRepository` now uses
   `helpRequested(args[1:])` so non-leading `-h`/`--help` flags before `--` never
   trigger repository scaffolding on any command.
+- `manvi serve`: once the async response writer fails or stalls and cancels
+  the session, lane workers skip every request still queued instead of running
+  its mutation with no way to answer it. In unix socket mode,
+  `stallWriter.Write` closes the connection on a write or deadline failure, so
+  a stalled controller is released at the write-stall bound without waiting
+  for `disconnectGrace`, the stream failure is logged, and no grace timer is
+  armed for a connection the server closed itself or after the session ended.
+  Clean end-of-input sessions still drain and flush all queued requests.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

@@ -1433,3 +1433,177 @@ func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
 		t.Fatalf("takeover when closing mid-wait = %+v, want non-retryable %s", e, ErrControllerBusy)
 	}
 }
+
+// largeMutationModule registers work.items.update returning a large payload so
+// a client that stops reading fills the unix socket buffer and triggers
+// socketWriteStall deterministically. delay paces each mutation: responses go
+// through the async respWriter's bounded queue, so without pacing every
+// queued mutation could run before the stall is detected.
+type largeMutationModule struct {
+	payload  string
+	delay    time.Duration
+	started  chan int32
+	executed atomic.Int32
+}
+
+func newLargeMutationModule(payloadBytes int) *largeMutationModule {
+	return &largeMutationModule{
+		payload: strings.Repeat("x", payloadBytes),
+		started: make(chan int32, 64),
+	}
+}
+
+func (m *largeMutationModule) Configure(r *Router) error {
+	return r.Register("work.items.update", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if m.delay > 0 {
+			select {
+			case <-time.After(m.delay):
+			case <-ctx.Done():
+				return nil, &Error{Code: ErrDependency, Message: ctx.Err().Error(), Retryable: true}
+			}
+		}
+		n := m.executed.Add(1)
+		select {
+		case m.started <- n:
+		default:
+		}
+		var p struct {
+			Tag string `json:"tag"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		return map[string]string{"tag": p.Tag, "pad": m.payload}, nil
+	})
+}
+
+// drainToClosed reads all buffered data from a socket until EOF/error and fails
+// if the server never closed the connection.
+func (c *socketClient) drainToClosed(timeout time.Duration) {
+	c.t.Helper()
+	if err := c.conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		c.t.Fatal(err)
+	}
+	_, err := io.Copy(io.Discard, c.r)
+	if err == nil {
+		return
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		c.t.Fatal("the server did not close the stalled connection")
+	}
+}
+
+// A stalled controlling client times out at socketWriteStall, has its
+// connection closed immediately without waiting for disconnectGrace, runs zero
+// post-stall queued mutations, logs the stream failure, and releases the slot
+// so a second client connects without E_CONTROLLER_BUSY.
+func TestSocketStalledControllerAbortsAndReleasesSlot(t *testing.T) {
+	setForTest(t, &socketWriteStall, 80*time.Millisecond)
+	setForTest(t, &disconnectGrace, 5*time.Second)
+
+	mod := newLargeMutationModule(128 << 10)
+	mod.delay = 40 * time.Millisecond
+	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
+
+	stalled := h.dial()
+	const queued = 20
+	start := time.Now()
+	for i := range queued {
+		stalled.send("work.items.update", map[string]string{"tag": fmt.Sprintf("m%d", i+1)})
+	}
+
+	// Wait for the server to abort the stalled controller and free the slot.
+	h.awaitNoController()
+	elapsed := time.Since(start)
+	if elapsed >= disconnectGrace/2 {
+		t.Fatalf("stalled controller held slot for %v (disconnectGrace=%v); expected prompt abort at socketWriteStall", elapsed, disconnectGrace)
+	}
+
+	executedAtRelease := mod.executed.Load()
+	if executedAtRelease >= queued {
+		t.Fatalf("all %d queued mutations ran despite write stall; expected post-stall mutations to be skipped", executedAtRelease)
+	}
+
+	// The server closed the stalled connection and logged the stream failure.
+	stalled.drainToClosed(5 * time.Second)
+	waitFor(t, "stream failure to be logged", func() bool {
+		return strings.Contains(h.log.String(), "the controlling client's stream failed")
+	})
+
+	// No further post-stall mutations execute after slot release.
+	time.Sleep(50 * time.Millisecond)
+	if got := mod.executed.Load(); got != executedAtRelease {
+		t.Fatalf("post-stall mutations continued running: %d -> %d", executedAtRelease, got)
+	}
+
+	// A second client connects and takes control without E_CONTROLLER_BUSY.
+	next := h.dial()
+	if resp := next.call(OpHello, nil); !resp.OK {
+		t.Fatalf("second client after stall was refused: %+v", resp.Error)
+	}
+}
+
+// serve.takeover and SocketServer.shutdown both complete cleanly when a
+// controlling client hits a write stall concurrently.
+func TestSocketTakeoverAndShutdownDuringWriteStall(t *testing.T) {
+	t.Run("takeover", func(t *testing.T) {
+		setForTest(t, &socketWriteStall, 150*time.Millisecond)
+		setForTest(t, &disconnectGrace, 5*time.Second)
+
+		mod := newLargeMutationModule(128 << 10)
+		h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
+
+		stalled := h.dial()
+		for i := range 20 {
+			stalled.send("work.items.update", map[string]string{"tag": fmt.Sprintf("t%d", i+1)})
+		}
+		select {
+		case <-mod.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first mutation never started")
+		}
+
+		replacement := h.dial()
+		took := socketResult[ServeTakeoverResult](t, replacement.call(OpServeTakeover, nil))
+		if !took.Controller {
+			t.Fatalf("takeover result: %+v, want Controller=true", took)
+		}
+		if resp := replacement.call(OpHello, nil); !resp.OK {
+			t.Fatalf("replacement controller failed hello: %+v", resp.Error)
+		}
+		stalled.drainToClosed(5 * time.Second)
+	})
+
+	t.Run("shutdown", func(t *testing.T) {
+		setForTest(t, &socketWriteStall, 150*time.Millisecond)
+		setForTest(t, &disconnectGrace, 5*time.Second)
+
+		mod := newLargeMutationModule(128 << 10)
+		h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
+		path := h.srv.Path()
+
+		stalled := h.dial()
+		for i := range 20 {
+			stalled.send("work.items.update", map[string]string{"tag": fmt.Sprintf("s%d", i+1)})
+		}
+		select {
+		case <-mod.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first mutation never started")
+		}
+
+		start := time.Now()
+		if err := h.stop(); err != nil {
+			t.Fatalf("shutdown returned %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= disconnectGrace/2 {
+			t.Fatalf("shutdown took %v during write stall", elapsed)
+		}
+		if strings.Contains(h.log.String(), "had not finished after") {
+			t.Fatalf("shutdown leaked connection handlers:\n%s", h.log.String())
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("socket file outlived shutdown: %v", err)
+		}
+		stalled.drainToClosed(5 * time.Second)
+	})
+}
