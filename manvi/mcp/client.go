@@ -1596,17 +1596,10 @@ func (c *Client) checkToolListing(list []Tool) error {
 			"the listing was refused rather than truncated", c.Name(), len(list), maxToolsPerServer)
 	}
 	for i, tool := range list {
+		if err := ValidateToolName(tool.Name); err != nil {
+			return fmt.Errorf("mcp: server %s advertised an invalid tool at index %d: %w", c.Name(), i, err)
+		}
 		switch {
-		case tool.Name == "":
-			return fmt.Errorf("mcp: server %s advertised a tool at index %d with no name", c.Name(), i)
-		case len(tool.Name) > maxToolNameLen:
-			return fmt.Errorf("mcp: server %s advertised a tool name of %d bytes, past the %d cap",
-				c.Name(), len(tool.Name), maxToolNameLen)
-		case hasControlChars(tool.Name):
-			// A newline or an escape sequence in a name is not a name. It is
-			// an attempt to forge structure in whatever renders the listing.
-			return fmt.Errorf("mcp: server %s advertised a tool name containing control characters: %q",
-				c.Name(), truncateForMessage(tool.Name))
 		case len(tool.Description) > maxToolDescLen:
 			return fmt.Errorf("mcp: server %s advertised a %d-byte description for tool %q, past the %d cap",
 				c.Name(), len(tool.Description), tool.Name, maxToolDescLen)
