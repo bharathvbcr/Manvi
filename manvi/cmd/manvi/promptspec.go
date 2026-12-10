@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -56,16 +57,19 @@ func harnessFlagDefs() []flags.Def {
 			"note only notes every third, off does neither.",
 	}, {
 		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
-		Values: []string{execContainmentOff, execContainmentSecrets}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_exec_command runs under a macOS seatbelt profile (sandbox-exec) that denies " +
-			"reading the repository's secret files (DevCouncil's policy.SecretPathPatterns), so grep -r, rg or a " +
-			"program the agent builds cannot read what a command naming the path would be refused. The same " +
-			"profile denies writing, hard-linking and deleting those files, and renaming any directory above them " +
-			"(up to the repository root and its parents), so a secret cannot be moved out from under its deny; " +
-			"ordinary files are unaffected. Not contained: a secret-named file created outside a secret directory " +
-			"while the command runs, the verify command, and a host where Apple removes the deprecated " +
-			"sandbox-exec. secrets turns it on; where sandbox-exec is unavailable the command is refused, never " +
-			"run uncontained. Operator scope: never read from the repository's config.yaml.",
+		Values: []string{execContainmentOff, execContainmentSecrets, execContainmentWorkspace}, Mutable: flags.HumanOnly,
+		Description: "Whether devcouncil_exec_command and runVerifyCommand run under OS containment. " +
+			"secrets uses a macOS seatbelt profile (/usr/bin/sandbox-exec) denying access to the repository's " +
+			"secret files (DevCouncil's policy.SecretPathPatterns). workspace uses workspace-level OS containment " +
+			"(/usr/bin/sandbox-exec on macOS, /usr/bin/bwrap on Linux). Under harness.posture=strict when unset, " +
+			"defaults to secrets on darwin and workspace on linux; under dev and yolo defaults to off. " +
+			"Explicit values always win. When containment is enabled and the host launcher is unavailable, " +
+			"commands fail closed and never run uncontained. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: execContainmentAllowPathsKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
+		Description: "Comma-separated list of repository-relative paths (files or directories) exempted from " +
+			"secret-file denials under harness.exec_containment (for example a test fixture .env file). " +
+			"Paths outside the repository root are rejected. Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
 		Description: "Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, " +
@@ -87,26 +91,86 @@ func harnessFlagDefs() []flags.Def {
 	}}...)
 }
 
-// execContainmentKey names the switch for secret-file containment of shell
-// commands; see devcouncil.Deps.ExecContainment. Off unless the operator turns
-// it on, which is the behaviour of every release before it.
+// execContainmentKey names the switch for OS containment of shell and verify
+// commands; see devcouncil.Deps.ExecContainment.
 const execContainmentKey = "harness.exec_containment"
+
+// execContainmentAllowPathsKey names the operator-scope allowlist of
+// repository-relative paths exempted from secret-file containment.
+const execContainmentAllowPathsKey = "harness.exec_containment_allow_paths"
 
 // Values of execContainmentKey.
 const (
-	execContainmentOff     = "off"
-	execContainmentSecrets = "secrets"
+	execContainmentOff       = "off"
+	execContainmentSecrets   = "secrets"
+	execContainmentWorkspace = "workspace"
 )
 
-// execContainmentMode is the configured mode. A registry that cannot answer,
-// which only one built without harnessFlagDefs can be, is off: that is the
-// behaviour before the switch existed.
+// isExecContainmentKey reports whether key is one of the operator-scope
+// containment flags.
+func isExecContainmentKey(key string) bool {
+	return key == execContainmentKey || key == execContainmentAllowPathsKey
+}
+
+// execContainmentMode returns the effective containment mode for the current
+// host OS.
 func execContainmentMode(reg *flags.Registry) string {
-	mode, _, err := reg.String(execContainmentKey)
-	if err != nil || mode == "" {
-		return execContainmentOff
-	}
+	mode, _ := effectiveExecContainment(reg)
 	return mode
+}
+
+// effectiveExecContainment resolves the effective containment mode and the
+// origin that decided it for the current host OS.
+func effectiveExecContainment(reg *flags.Registry) (string, flags.Origin) {
+	return effectiveExecContainmentForOS(reg, runtime.GOOS)
+}
+
+// effectiveExecContainmentForOS resolves the effective containment mode and
+// origin for goos. Explicit operator settings always win; when
+// harness.exec_containment is at OriginDefault and harness.posture is strict,
+// darwin resolves to secrets and linux resolves to workspace, while dev and
+// yolo remain off.
+func effectiveExecContainmentForOS(reg *flags.Registry, goos string) (string, flags.Origin) {
+	mode, origin, err := reg.String(execContainmentKey)
+	if err != nil {
+		return execContainmentOff, flags.OriginDefault
+	}
+	if origin != flags.OriginDefault {
+		if mode == "" {
+			return execContainmentOff, origin
+		}
+		return mode, origin
+	}
+	posture, postureOrigin, err := reg.String(flags.HarnessPosture)
+	if err != nil {
+		return execContainmentOff, flags.OriginDefault
+	}
+	if posture == flags.PostureStrict {
+		derivedOrigin := flags.Origin(fmt.Sprintf("%s=%s/%s", flags.HarnessPosture, flags.PostureStrict, postureOrigin))
+		switch goos {
+		case "darwin":
+			return execContainmentSecrets, derivedOrigin
+		case "linux":
+			return execContainmentWorkspace, derivedOrigin
+		}
+	}
+	return execContainmentOff, flags.OriginDefault
+}
+
+// execContainmentAllowPaths parses the operator-scope comma-separated
+// repository-relative allowlist from harness.exec_containment_allow_paths.
+func execContainmentAllowPaths(reg *flags.Registry) []string {
+	raw, _, err := reg.String(execContainmentAllowPathsKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 // serialLookupsKey names the batching rule's mode; see agent.SerialLookups.

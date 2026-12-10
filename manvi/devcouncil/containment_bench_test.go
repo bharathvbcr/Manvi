@@ -48,7 +48,7 @@ func BenchmarkExecContainmentOverhead(b *testing.B) {
 				}
 				return elapsed
 			}
-			if _, err := containArgv(ctx, root, nil, base); err != nil {
+			if _, err := containArgv(ctx, root, nil, nil, base); err != nil {
 				b.Skipf("containment benchmark did not run: %v (launcher %s)", err, launcher)
 			}
 
@@ -59,7 +59,7 @@ func BenchmarkExecContainmentOverhead(b *testing.B) {
 					off = append(off, float64(run(base).Nanoseconds()))
 				}
 				start := time.Now()
-				argv, err := containArgv(ctx, root, nil, base)
+				argv, err := containArgv(ctx, root, nil, nil, base)
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -502,7 +502,14 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
 	defer cancel()
 
-	out, exit, timedOut, err := runShell(cmdCtx, r.deps.Root, command)
+	argv, err := r.containedShellArgv(cmdCtx, command)
+	if err != nil {
+		report.Verdict = VerdictDegraded
+		report.Degraded = append(report.Degraded, err.Error())
+		return
+	}
+
+	out, exit, timedOut, err := runArgv(cmdCtx, r.deps.Root, argv)
 	switch {
 	case timedOut:
 		report.Verdict = VerdictDegraded
