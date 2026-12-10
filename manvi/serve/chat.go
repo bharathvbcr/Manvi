@@ -694,9 +694,10 @@ func (s *Server) settle(raw json.RawMessage) (any, *Error) {
 		PrefillDisproved: prefillDisproved,
 	}
 
-	// A cap that landed inside call markup: the opening tag is still in the
-	// text because the parser refused to close it, and no call came out.
-	if truncated && len(recovery.Calls) == 0 && looksLikeUnterminatedCall(recovery.Text) {
+	// A cap that landed inside call markup: either the fallback parser reported
+	// a malformed <tool_call> block (and stripped it from recovery.Text), or an
+	// unclosed tag remains in recovery.Text.
+	if truncated && len(recovery.Calls) == 0 && (len(recovery.Malformed) > 0 || looksLikeUnterminatedCall(recovery.Text)) {
 		out.TruncatedMidCall = true
 		out.RetryMessage = "Your previous message hit the output limit partway through a tool " +
 			"call, so it was not run. Nothing was executed and no work was lost. Reissue just " +

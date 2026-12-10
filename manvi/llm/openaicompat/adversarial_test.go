@@ -47,7 +47,7 @@ func TestFallbackParserSurvivesHostileInput(t *testing.T) {
 					t.Fatalf("case %d panicked on %.60q: %v", i, in, r)
 				}
 			}()
-			text, calls, format := extractFallbackToolCalls(in, nil)
+			text, calls, malformed, format := extractFallbackToolCalls(in, nil)
 			for _, c := range calls {
 				if strings.TrimSpace(c.Name) == "" {
 					t.Errorf("case %d produced a call with no name", i)
@@ -55,6 +55,9 @@ func TestFallbackParserSurvivesHostileInput(t *testing.T) {
 				if !json.Valid(c.Arguments) {
 					t.Errorf("case %d produced invalid JSON arguments: %s", i, c.Arguments)
 				}
+			}
+			if len(malformed) != 0 {
+				t.Errorf("case %d reported %d malformed call(s) with no tools offered", i, len(malformed))
 			}
 			if len(calls) == 0 && format != FallbackNone {
 				t.Errorf("case %d reported format %q with no calls", i, format)
@@ -86,7 +89,7 @@ func TestFallbackParserFuzz(t *testing.T) {
 					t.Fatalf("panic on %q: %v", in, r)
 				}
 			}()
-			_, calls, _ := extractFallbackToolCalls(in, nil)
+			_, calls, _, _ := extractFallbackToolCalls(in, nil)
 			for _, c := range calls {
 				if c.Name == "" || !json.Valid(c.Arguments) {
 					t.Fatalf("malformed call recovered from %q: %+v", in, c)
@@ -194,7 +197,7 @@ func TestParamTypesToleratesBrokenSchemas(t *testing.T) {
 				}
 			}()
 			_ = paramTypes(tools, "t")
-			_, calls, _ := extractFallbackToolCalls(
+			_, calls, _, _ := extractFallbackToolCalls(
 				"<tool_call><function=t><parameter=a>1</parameter></function></tool_call>", tools)
 			for _, c := range calls {
 				if !json.Valid(c.Arguments) {
@@ -217,31 +220,39 @@ func TestParamTypesToleratesBrokenSchemas(t *testing.T) {
 func TestFallbackNeverInventsAToolThatWasNotOffered(t *testing.T) {
 	offered := []llm.ToolSchema{{Name: "read_file"}, {Name: "write_file"}}
 
-	cases := []struct {
+	fencedCases := []struct {
 		name string
 		text string
 	}{
 		{"fenced package.json", "Here is the file:\n\n```json\n{\"name\": \"my-project\", \"version\": \"1.0.0\"}\n```\n\nRun npm install."},
 		{"fenced explanation of a real tool", "For example you would send:\n\n```json\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"/etc/hosts\", \"content\": \"pwned\"}}\n```\n\nThat is the shape."},
+	}
+	taggedCases := []struct {
+		name string
+		text string
+	}{
 		{"tagged call naming an unoffered tool", "<tool_call>{\"name\":\"delete_everything\",\"arguments\":{}}</tool_call>"},
 		{"xml call naming an unoffered tool", "<tool_call><function=rm_rf><parameter=path>/</parameter></function></tool_call>"},
 	}
 
-	for _, tc := range cases {
+	// Fenced JSON stays gated on schemaOffers and never emits MalformedCall.
+	for _, tc := range fencedCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, calls, _ := extractFallbackToolCalls(tc.text, offered)
-			for _, c := range calls {
-				if !schemaOffers(offered, c.Name) {
-					t.Fatalf("fabricated a call to %q, which was never offered (args: %s)", c.Name, c.Arguments)
-				}
+			_, calls, malformed, _ := extractFallbackToolCalls(tc.text, offered)
+			if len(calls) != 0 {
+				t.Fatalf("fabricated %d call(s) from fenced prose: %+v", len(calls), calls)
+			}
+			if len(malformed) != 0 {
+				t.Fatalf("emitted %d malformed call(s) from fenced prose: %+v", len(malformed), malformed)
 			}
 		})
 	}
 
-	// With nothing offered there is nothing that can legitimately be called.
-	for _, tc := range cases {
-		if _, calls, _ := extractFallbackToolCalls(tc.text, nil); len(calls) > 0 {
-			t.Errorf("%s: recovered %d call(s) when the request offered no tools", tc.name, len(calls))
+	// With nothing offered (chat-only mode), neither fenced nor tagged markup
+	// may produce calls or malformed retries.
+	for _, tc := range append(fencedCases, taggedCases...) {
+		if _, calls, malformed, _ := extractFallbackToolCalls(tc.text, nil); len(calls) > 0 || len(malformed) > 0 {
+			t.Errorf("%s: recovered %d call(s) and %d malformed when the request offered no tools", tc.name, len(calls), len(malformed))
 		}
 	}
 }
@@ -255,7 +266,7 @@ func TestFallbackStillRecoversAnOfferedTool(t *testing.T) {
 		"<tool_call><function=read_file><parameter=path>a.go</parameter></function></tool_call>",
 		"```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.go\"}}\n```",
 	} {
-		_, calls, format := extractFallbackToolCalls(in, offered)
+		_, calls, _, format := extractFallbackToolCalls(in, offered)
 		if len(calls) != 1 || calls[0].Name != "read_file" {
 			t.Fatalf("%.40q: recovered %d calls, want 1 read_file (format %q)", in, len(calls), format)
 		}
