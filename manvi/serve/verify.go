@@ -56,6 +56,9 @@ const (
 	OpVerifyTask = "work.verify.task"
 	// OpVerifyGet reads a verification record.
 	OpVerifyGet = "work.verify.get"
+	// OpVerifyCancel stops a running verification job, settling it as degraded
+	// and releasing its worktree lease.
+	OpVerifyCancel = "work.verify.cancel"
 
 	// verifyEvidenceType is the dc-store evidence type a record is stored under.
 	// Evidence rows are append-only; the newest row for a request_id is its
@@ -160,6 +163,7 @@ type VerifyRunner struct {
 }
 
 type verifyJob struct {
+	itemID string
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -198,6 +202,18 @@ type VerifyTaskParams struct {
 type VerifyGetParams struct {
 	ItemID    string `json:"item_id"`
 	RequestID string `json:"request_id,omitempty"`
+}
+
+// VerifyCancelParams is the work.verify.cancel request.
+type VerifyCancelParams struct {
+	RequestID string `json:"request_id"`
+	ItemID    string `json:"item_id,omitempty"`
+}
+
+// VerifyCancelResult is the work.verify.cancel answer.
+type VerifyCancelResult struct {
+	RequestID string `json:"request_id"`
+	Cancelled bool   `json:"cancelled"`
 }
 
 // VerifyChanges describes the change set the verdict is about.
@@ -395,7 +411,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.deps.Timeout)
-	job := &verifyJob{cancel: cancel, done: make(chan struct{})}
+	job := &verifyJob{itemID: params.ItemID, cancel: cancel, done: make(chan struct{})}
 	r.jobs[params.RequestID] = job
 	r.wg.Add(1)
 	handedOver = true
@@ -505,6 +521,34 @@ func (r *VerifyRunner) Get(ctx context.Context, raw json.RawMessage) (VerifyResu
 		return VerifyResult{}, &store.WorkbenchError{Code: "not_found", Message: "no verification record for that item and request"}
 	}
 	return VerifyResult{Record: *record, Replayed: true}, nil
+}
+
+// Cancel stops a running verification job by request_id. It performs only
+// in-memory state lookup and context cancellation so it can run inline on the
+// read loop; the job's goroutine settles the record as degraded and releases
+// its CheckoutLease within verifyStopGrace. Cancelling an unknown or finished
+// request_id is an idempotent no-op.
+func (r *VerifyRunner) Cancel(raw json.RawMessage) (VerifyCancelResult, error) {
+	var params VerifyCancelParams
+	if err := decodeStrict(raw, &params); err != nil {
+		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+	}
+	if strings.TrimSpace(params.RequestID) == "" || len(params.RequestID) > 128 || !utf8.ValidString(params.RequestID) || strings.ContainsAny(params.RequestID, "\x00\n\r") {
+		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: "request_id is required"}
+	}
+	if len(params.ItemID) > 128 || !utf8.ValidString(params.ItemID) || strings.ContainsAny(params.ItemID, "\x00\n\r") {
+		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: "item_id is not a usable string"}
+	}
+	r.mu.Lock()
+	job := r.jobs[params.RequestID]
+	if job == nil || (params.ItemID != "" && job.itemID != params.ItemID) {
+		r.mu.Unlock()
+		return VerifyCancelResult{RequestID: params.RequestID, Cancelled: false}, nil
+	}
+	cancel := job.cancel
+	r.mu.Unlock()
+	cancel()
+	return VerifyCancelResult{RequestID: params.RequestID, Cancelled: true}, nil
 }
 
 // lookupLocked finds the newest stored record for an item, optionally for one

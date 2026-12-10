@@ -11,6 +11,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -32,6 +34,19 @@ const maxLineBytes = 8 << 20
 // line costs at most this much memory rather than the whole 8 MiB.
 const idHeadBytes = 4 << 10
 
+// responseQueueSize bounds how many encoded response lines can be buffered
+// waiting for the async writer goroutine before producers experience
+// backpressure and eventually trigger a write-stall shutdown.
+const responseQueueSize = 128
+
+// defaultWriteStallTimeout bounds how long a stalled response consumer may
+// block writing or draining before Serve cancels its context and exits cleanly.
+var defaultWriteStallTimeout = 30 * time.Second
+
+// errWriteStall is returned by Serve when the response writer cannot deliver
+// output within the write-stall timeout.
+var errWriteStall = errors.New("response write stalled past timeout")
+
 // Server serves the harness's planes over one stdio pair.
 type Server struct {
 	// hardRules and allowNeighbors mirror the policy flags. They are fixed for
@@ -46,14 +61,14 @@ type Server struct {
 	// diagnostics is Options.Diagnostics; nil means os.Stderr.
 	diagnostics io.Writer
 
-	// out serializes writes. The read loop and every lane write to it (see
-	// lanes.go), and two goroutines interleaving partial lines would corrupt
-	// the stream in a way neither side could resynchronise.
-	mu  sync.Mutex
-	out *bufio.Writer
-	// laneErr is the first write failure a lane hit. A lane cannot return it
-	// to anyone, so Serve reports it when it ends.
-	laneErr error
+	// mu and out are used directly only when dispatch/writeResponse is called
+	// outside Serve (unit tests). During Serve, all responses flow through
+	// writer's bounded channel and single writer goroutine.
+	mu                sync.Mutex
+	out               *bufio.Writer
+	writeStallTimeout time.Duration
+	writer            atomic.Pointer[respWriter]
+	pool              atomic.Pointer[lanes]
 
 	// chat holds per-conversation compaction ledgers and calibrators. It is
 	// what makes compaction one-way rather than recomputed each step.
@@ -105,6 +120,10 @@ type Options struct {
 	// answers on the wire: today the stack of a recovered panic. Nil means
 	// os.Stderr. It must not be the protocol stream.
 	Diagnostics io.Writer
+	// WriteStallTimeout bounds how long a stalled response consumer may block
+	// output before Serve cancels its context and exits. Zero uses
+	// defaultWriteStallTimeout.
+	WriteStallTimeout time.Duration
 }
 
 // New builds a Server.
@@ -113,15 +132,20 @@ func New(w io.Writer, opts Options) *Server {
 	if posture == "" {
 		posture = PostureHost
 	}
+	stallTimeout := opts.WriteStallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = defaultWriteStallTimeout
+	}
 	s := &Server{
-		hardRules:       opts.HardRules,
-		hardRulesOrigin: opts.HardRulesOrigin,
-		allowNeighbors:  opts.AllowNeighbors,
-		allowSameDir:    opts.AllowSameDir,
-		posture:         posture,
-		subsystems:      opts.Subsystems,
-		out:             bufio.NewWriter(w),
-		diagnostics:     opts.Diagnostics,
+		hardRules:         opts.HardRules,
+		hardRulesOrigin:   opts.HardRulesOrigin,
+		allowNeighbors:    opts.AllowNeighbors,
+		allowSameDir:      opts.AllowSameDir,
+		posture:           posture,
+		subsystems:        opts.Subsystems,
+		out:               bufio.NewWriter(w),
+		writeStallTimeout: stallTimeout,
+		diagnostics:       opts.Diagnostics,
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
@@ -133,6 +157,7 @@ func New(w io.Writer, opts Options) *Server {
 		OpChatPrepare:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
 		OpChatSettle:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) },
 		OpChatForget:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) },
+		OpServeCancel:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.cancelRequest(raw) },
 	}
 	for _, name := range ops {
 		if err := router.Register(name, builtins[name]); err != nil {
@@ -166,6 +191,7 @@ var ops = []string{
 	OpChatPrepare,
 	OpChatSettle,
 	OpChatForget,
+	OpServeCancel,
 }
 
 // Serve reads requests until r is exhausted or ctx is cancelled.
@@ -184,19 +210,25 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
+	serveCtx, cancelServe := context.WithCancelCause(ctx)
+	defer cancelServe(nil)
+
+	writer := newRespWriter(s.out, s.writeStallTimeout, cancelServe)
+	s.writer.Store(writer)
 	pool := newLanes(s)
-	// Every way out of the loop waits for the lanes: their requests were
-	// accepted, so each is owed its one response.
+	s.pool.Store(pool)
+	// Every way out of the loop waits for the lanes (so every accepted request
+	// enqueues its one response) and then closes the async writer to flush.
+	// If the writer stalled or failed, serveCtx is already cancelled and
+	// writer.close returns without hanging on a blocked stdout syscall.
 	defer func() {
 		pool.drain()
-		if flushErr := s.flush(); err == nil {
-			err = flushErr
-		}
-		s.mu.Lock()
+		s.pool.Store(nil)
+		writer.close()
+		s.writer.Store(nil)
 		if err == nil {
-			err = s.laneErr
+			err = writer.err()
 		}
-		s.mu.Unlock()
 	}()
 	reader := bufio.NewReaderSize(r, 64<<10)
 
@@ -211,7 +243,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 			line, _, err := readLine(reader, maxLineBytes)
 			select {
 			case lines <- readResult{line, err}:
-			case <-ctx.Done():
+			case <-serveCtx.Done():
 				return
 			}
 			if err != nil {
@@ -230,16 +262,16 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		var line []byte
 		var readErr error
 		select {
-		case <-ctx.Done():
-			return s.flush()
+		case <-serveCtx.Done():
+			return nil
 		case rr, ok := <-lines:
 			if !ok {
-				return s.flush()
+				return nil
 			}
 			line, readErr = rr.line, rr.err
 		}
 		if errors.Is(readErr, io.EOF) {
-			return s.flush()
+			return nil
 		}
 		if readErr != nil {
 			if oversized := (errLineTooLarge{}); errors.As(readErr, &oversized) {
@@ -257,12 +289,11 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 						Message: fmt.Sprintf("request line exceeds %d bytes; send fewer messages or compact first", maxLineBytes),
 					},
 				})
-				if flushErr := s.flush(); flushErr != nil {
-					return flushErr
+				if serveCtx.Err() != nil {
+					return nil
 				}
 				continue
 			}
-			_ = s.flush()
 			return readErr
 		}
 		if len(line) == 0 {
@@ -293,16 +324,16 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		// a lane it could be overtaken by a later request and wait behind a
 		// slow one, for an answer that needs no work at all.
 		if lane := s.laneOf(req.Op); lane != "" {
-			if !pool.submit(ctx, lane, req) {
+			if !pool.submit(serveCtx, lane, req) {
 				s.writeResponse(busy(req, lane))
 			} else {
 				continue
 			}
 		} else {
-			s.dispatch(ctx, req)
+			s.dispatch(serveCtx, req)
 		}
-		if err := s.flush(); err != nil {
-			return err
+		if serveCtx.Err() != nil {
+			return nil
 		}
 	}
 }
@@ -353,12 +384,25 @@ func recoveredTo(diagnostics io.Writer, fn func() (any, *Error)) (result any, op
 
 // dispatch runs one request and writes exactly one response.
 func (s *Server) dispatch(ctx context.Context, req Request) {
+	s.dispatchLane(ctx, req, nil)
+}
+
+// dispatchLane runs one request and writes exactly one response. When entry is
+// non-nil and was cancelled via serve.cancel, any handler error is reported as
+// E_CANCELLED.
+func (s *Server) dispatchLane(ctx context.Context, req Request, entry *laneEntry) {
 	diagnostics := s.diagnostics
 	if diagnostics == nil {
 		diagnostics = os.Stderr
 	}
 	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
+		if entry != nil && entry.cancelled.Load() {
+			opErr = &Error{
+				Code:    ErrCancelled,
+				Message: "request was cancelled",
+			}
+		}
 		s.writeResponse(Response{ID: req.ID, OK: false, Error: opErr})
 		return
 	}
@@ -374,6 +418,24 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 		return
 	}
 	s.writeResponse(Response{ID: req.ID, OK: true, Result: encoded})
+}
+
+func (s *Server) cancelRequest(raw json.RawMessage) (any, *Error) {
+	var p ServeCancelParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, badRequest("serve.cancel params: %v", err)
+	}
+	if strings.TrimSpace(p.RequestID) == "" {
+		return nil, badRequest("serve.cancel requires a request_id")
+	}
+	cancelled := false
+	if pool := s.pool.Load(); pool != nil {
+		cancelled = pool.cancel(p.RequestID)
+	}
+	return ServeCancelResult{
+		RequestID: p.RequestID,
+		Cancelled: cancelled,
+	}, nil
 }
 
 func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {
@@ -435,32 +497,155 @@ func (s *Server) opLimits() map[string]OpLimit {
 	return limits
 }
 
+// respWriter decouples response generation from output I/O via a bounded queue
+// and a single writer goroutine. A stalled consumer triggers cancelServe after
+// stallTimeout instead of deadlocking Server.mu across lanes and the read loop.
+type respWriter struct {
+	out          *bufio.Writer
+	stallTimeout time.Duration
+	cancelServe  context.CancelCauseFunc
+
+	queue  chan []byte
+	done   chan struct{}
+	failed chan struct{}
+
+	failOnce sync.Once
+	errMu    sync.Mutex
+	writeErr error
+}
+
+func newRespWriter(out *bufio.Writer, stallTimeout time.Duration, cancelServe context.CancelCauseFunc) *respWriter {
+	if stallTimeout <= 0 {
+		stallTimeout = defaultWriteStallTimeout
+	}
+	w := &respWriter{
+		out:          out,
+		stallTimeout: stallTimeout,
+		cancelServe:  cancelServe,
+		queue:        make(chan []byte, responseQueueSize),
+		done:         make(chan struct{}),
+		failed:       make(chan struct{}),
+	}
+	go w.loop()
+	return w
+}
+
+func (w *respWriter) fail(err error) {
+	w.failOnce.Do(func() {
+		w.errMu.Lock()
+		w.writeErr = err
+		w.errMu.Unlock()
+		close(w.failed)
+		if w.cancelServe != nil {
+			w.cancelServe(err)
+		}
+	})
+}
+
+func (w *respWriter) err() error {
+	w.errMu.Lock()
+	defer w.errMu.Unlock()
+	return w.writeErr
+}
+
+func (w *respWriter) enqueue(line []byte) {
+	select {
+	case <-w.failed:
+		return
+	default:
+	}
+	select {
+	case w.queue <- line:
+		return
+	case <-w.failed:
+		return
+	default:
+	}
+	timer := time.NewTimer(w.stallTimeout)
+	defer timer.Stop()
+	select {
+	case w.queue <- line:
+	case <-w.failed:
+	case <-timer.C:
+		w.fail(errWriteStall)
+	}
+}
+
+func (w *respWriter) loop() {
+	defer close(w.done)
+	for line := range w.queue {
+		if !w.writeBounded(line, len(w.queue) == 0) {
+			return
+		}
+	}
+	_ = w.flushBounded()
+}
+
+func (w *respWriter) writeBounded(line []byte, flush bool) bool {
+	timer := time.AfterFunc(w.stallTimeout, func() {
+		w.fail(errWriteStall)
+	})
+	defer timer.Stop()
+	if _, err := w.out.Write(line); err != nil {
+		w.fail(err)
+		return false
+	}
+	if flush {
+		if err := w.out.Flush(); err != nil {
+			w.fail(err)
+			return false
+		}
+	}
+	return true
+}
+
+func (w *respWriter) flushBounded() bool {
+	timer := time.AfterFunc(w.stallTimeout, func() {
+		w.fail(errWriteStall)
+	})
+	defer timer.Stop()
+	if err := w.out.Flush(); err != nil {
+		w.fail(err)
+		return false
+	}
+	return true
+}
+
+// close finishes draining queued responses. Must only be called after all
+// producers (the read loop and drained lane workers) have stopped calling
+// enqueue. If the writer has already failed or stalled, close returns without
+// blocking on a stuck underlying write.
+func (w *respWriter) close() {
+	close(w.queue)
+	select {
+	case <-w.done:
+	case <-w.failed:
+	}
+}
+
 // writeResponse writes one terminal line for a request.
 func (s *Server) writeResponse(resp Response) {
 	encoded, err := json.Marshal(resp)
 	if err != nil {
 		return
 	}
+	line := append(encoded, '\n')
+	if w := s.writer.Load(); w != nil {
+		w.enqueue(line)
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, _ = s.out.Write(encoded)
-	_ = s.out.WriteByte('\n')
+	_, _ = s.out.Write(line)
 }
 
 func (s *Server) flush() error {
+	if s.writer.Load() != nil {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.out.Flush()
-}
-
-// flushLane flushes after a lane's response and keeps the first failure for
-// Serve to report.
-func (s *Server) flushLane() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.out.Flush(); err != nil && s.laneErr == nil {
-		s.laneErr = err
-	}
 }
 
 // errLineTooLarge reports a request line past the cap.

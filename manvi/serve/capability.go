@@ -203,6 +203,9 @@ func probeWith(ctx context.Context, adapter *local.Adapter, cfg local.Config, p 
 	}
 
 	dims := adapter.Dimensions(ctx, p.Model)
+	if err := ctx.Err(); err != nil {
+		return ProbeResult{}, &Error{Code: ErrUnreachable, Message: err.Error(), Retryable: true}, false
+	}
 	cap, _ := adapter.Capability(p.Model)
 	// A declared window is the server's answer only when the operator asked
 	// for the declaration; otherwise it is what a probe that got nothing back

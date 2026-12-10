@@ -533,9 +533,9 @@ func bytesContain(raw []byte, part string) bool {
 	return strings.Contains(string(raw), part)
 }
 
-func TestOrganizeLaneIsWork(t *testing.T) {
-	if laneFor(OpTasksOrganize) != "work" {
-		t.Fatalf("lane = %q", laneFor(OpTasksOrganize))
+func TestOrganizeLaneIsWorkAnalysis(t *testing.T) {
+	if laneFor(OpTasksOrganize) != "work-analysis" {
+		t.Fatalf("lane = %q, want work-analysis", laneFor(OpTasksOrganize))
 	}
 }
 
