@@ -59,10 +59,10 @@ func offered(names ...string) []llm.ToolSchema {
 	return out
 }
 
-// settle runs a request to its end and returns the response or the first error.
-func settle(t *testing.T, a *Adapter, tools []llm.ToolSchema) (llm.Response, error) {
+// settleRequest runs a request to its end and returns the response or the first error.
+func settleRequest(t *testing.T, a *Adapter, req llm.Request) (llm.Response, error) {
 	t.Helper()
-	stream, err := a.Stream(context.Background(), llm.Request{Model: "m", Tools: tools})
+	stream, err := a.Stream(context.Background(), req)
 	if err != nil {
 		return llm.Response{}, err
 	}
@@ -75,6 +75,12 @@ func settle(t *testing.T, a *Adapter, tools []llm.ToolSchema) (llm.Response, err
 		}
 	}
 	return stream.Response()
+}
+
+// settle runs a request to its end and returns the response or the first error.
+func settle(t *testing.T, a *Adapter, tools []llm.ToolSchema) (llm.Response, error) {
+	t.Helper()
+	return settleRequest(t, a, llm.Request{Model: "m", Tools: tools})
 }
 
 const callStart = `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"bash"}}]}}]}` + "\n\n"
@@ -451,4 +457,213 @@ func TestTextFallbackIsOffUnlessAskedFor(t *testing.T) {
 		t.Fatalf("opt-in lost the recovery: err=%v calls=%d format=%q",
 			err, len(resp.Message.ToolCalls()), resp.Decoding.FallbackFormat)
 	}
+}
+
+// --- output-cap truncation under finish_reason="stop" --------------------
+
+func toolCallStreamWithUsage(t *testing.T, args, finishReason string, completionTokens int) string {
+	t.Helper()
+	callDelta := map[string]any{
+		"index": 0,
+		"id":    "call_cap",
+		"function": map[string]any{
+			"name":      "bash",
+			"arguments": args,
+		},
+	}
+	frame1, err := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{
+			"delta":         map[string]any{"tool_calls": []any{callDelta}},
+			"finish_reason": finishReason,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame2, err := json.Marshal(map[string]any{
+		"choices": []any{},
+		"usage": map[string]any{
+			"prompt_tokens":     50,
+			"completion_tokens": completionTokens,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "data: " + string(frame1) + "\n\ndata: " + string(frame2) + "\n\ndata: [DONE]\n\n"
+}
+
+// TestCappedFinishReasonStopRejectsTruncatedToolCalls: servers such as omlx
+// 0.6.2 emit finish_reason="stop" when generation hits max_tokens. When
+// completion_tokens >= MaxTokens, tool-call settlement must skip JSON repair
+// and classify empty, repairable-prefix, and unparseable calls as cut by the
+// output limit rather than dispatching or misclassifying them.
+func TestCappedFinishReasonStopRejectsTruncatedToolCalls(t *testing.T) {
+	cases := []struct {
+		name string
+		args string
+	}{
+		{name: "empty arguments", args: ""},
+		{name: "repairable prefix arguments", args: `{"path":"a.go"} {"trailing`},
+		{name: "unparseable arguments", args: `{"command":"echo hi`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			url, _ := serveBodies(t, toolCallStreamWithUsage(t, tc.args, "stop", 2048))
+			resp, err := settleRequest(t, adapterAt(url, nil), llm.Request{
+				Model:     "m",
+				Tools:     offered("bash"),
+				MaxTokens: 2048,
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if calls := resp.Message.ToolCalls(); len(calls) != 0 {
+				t.Fatalf("capped stream dispatched %d tool call(s): %+v", len(calls), calls)
+			}
+			if resp.Decoding.ArgumentsRepaired {
+				t.Fatalf("Decoding.ArgumentsRepaired = true, want false on capped stream")
+			}
+			if len(resp.Malformed) != 1 {
+				t.Fatalf("malformed = %+v, want 1 entry", resp.Malformed)
+			}
+			if !strings.Contains(resp.Malformed[0].Reason, "cut off by the output limit") {
+				t.Fatalf("malformed[0].Reason = %q, want output-limit reason", resp.Malformed[0].Reason)
+			}
+			if resp.StopReason != llm.StopEndTurn {
+				t.Fatalf("StopReason = %q, want %q (raw stop reason preserved)", resp.StopReason, llm.StopEndTurn)
+			}
+			if resp.MaxTokensApplied != 2048 {
+				t.Fatalf("MaxTokensApplied = %d, want 2048", resp.MaxTokensApplied)
+			}
+		})
+	}
+}
+
+// TestUncappedFinishReasonStopDispatchesAndRepairs: below the output cap,
+// finish_reason="stop" continues to dispatch empty zero-argument calls as {}
+// and repair non-truncated JSON arguments.
+func TestUncappedFinishReasonStopDispatchesAndRepairs(t *testing.T) {
+	t.Run("empty zero-argument call", func(t *testing.T) {
+		url, _ := serveBodies(t, toolCallStreamWithUsage(t, "", "stop", 100))
+		resp, err := settleRequest(t, adapterAt(url, nil), llm.Request{
+			Model:     "m",
+			Tools:     offered("bash"),
+			MaxTokens: 2048,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 || string(calls[0].Arguments) != "{}" {
+			t.Fatalf("calls = %+v, want 1 call with {}", calls)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("malformed = %+v, want none", resp.Malformed)
+		}
+		if resp.Decoding.ArgumentsRepaired {
+			t.Fatalf("Decoding.ArgumentsRepaired = true, want false")
+		}
+		if resp.StopReason != llm.StopToolUse {
+			t.Fatalf("StopReason = %q, want %q", resp.StopReason, llm.StopToolUse)
+		}
+	})
+
+	t.Run("repairable non-truncated JSON", func(t *testing.T) {
+		url, _ := serveBodies(t, toolCallStreamWithUsage(t, `{"flag": True}`, "stop", 100))
+		resp, err := settleRequest(t, adapterAt(url, nil), llm.Request{
+			Model:     "m",
+			Tools:     offered("bash"),
+			MaxTokens: 2048,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 || !json.Valid(calls[0].Arguments) {
+			t.Fatalf("calls = %+v, want 1 repaired call", calls)
+		}
+		if !resp.Decoding.ArgumentsRepaired {
+			t.Fatalf("Decoding.ArgumentsRepaired = false, want true")
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("malformed = %+v, want none", resp.Malformed)
+		}
+	})
+}
+
+// TestUnboundedMaxTokensReliesOnFinishReasonOnly: when both Request.MaxTokens
+// and Options.DefaultMaxTokens are 0 (no explicit output bound), settlement
+// must rely solely on finish_reason and never treat the stream as capped.
+func TestUnboundedMaxTokensReliesOnFinishReasonOnly(t *testing.T) {
+	t.Run("finish_reason stop dispatches empty args", func(t *testing.T) {
+		url, _ := serveBodies(t, toolCallStreamWithUsage(t, "", "stop", 2048))
+		a := adapterAt(url, nil)
+		a.opts.DefaultMaxTokens = 0
+		resp, err := settleRequest(t, a, llm.Request{
+			Model:     "m",
+			Tools:     offered("bash"),
+			MaxTokens: 0,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.MaxTokensApplied != 0 {
+			t.Fatalf("MaxTokensApplied = %d, want 0", resp.MaxTokensApplied)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 || string(calls[0].Arguments) != "{}" {
+			t.Fatalf("calls = %+v, want 1 call with {}", calls)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("malformed = %+v, want none", resp.Malformed)
+		}
+	})
+
+	t.Run("finish_reason stop repairs JSON", func(t *testing.T) {
+		url, _ := serveBodies(t, toolCallStreamWithUsage(t, `{"flag": True}`, "stop", 2048))
+		a := adapterAt(url, nil)
+		a.opts.DefaultMaxTokens = 0
+		resp, err := settleRequest(t, a, llm.Request{
+			Model:     "m",
+			Tools:     offered("bash"),
+			MaxTokens: 0,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.MaxTokensApplied != 0 {
+			t.Fatalf("MaxTokensApplied = %d, want 0", resp.MaxTokensApplied)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 || !json.Valid(calls[0].Arguments) {
+			t.Fatalf("calls = %+v, want 1 repaired call", calls)
+		}
+		if !resp.Decoding.ArgumentsRepaired {
+			t.Fatalf("Decoding.ArgumentsRepaired = false, want true")
+		}
+	})
+
+	t.Run("finish_reason length still rejects as cut", func(t *testing.T) {
+		url, _ := serveBodies(t, toolCallStreamWithUsage(t, "", "length", 2048))
+		a := adapterAt(url, nil)
+		a.opts.DefaultMaxTokens = 0
+		resp, err := settleRequest(t, a, llm.Request{
+			Model:     "m",
+			Tools:     offered("bash"),
+			MaxTokens: 0,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.MaxTokensApplied != 0 {
+			t.Fatalf("MaxTokensApplied = %d, want 0", resp.MaxTokensApplied)
+		}
+		if calls := resp.Message.ToolCalls(); len(calls) != 0 {
+			t.Fatalf("calls = %+v, want none", calls)
+		}
+		if len(resp.Malformed) != 1 || !strings.Contains(resp.Malformed[0].Reason, "cut off by the output limit") {
+			t.Fatalf("malformed = %+v, want 1 output-limit entry", resp.Malformed)
+		}
+	})
 }
