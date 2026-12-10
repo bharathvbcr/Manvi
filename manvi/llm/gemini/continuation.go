@@ -297,16 +297,49 @@ func (c *continuation) steps(dropped *droppedCalls) ([]json.RawMessage, error) {
 	return out, nil
 }
 
-// Replaying opaque fields must not override a caller's changed tool arguments
-// or prose. That would send a request different from the neutral journal.
+type continuationContentBlock struct {
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Thought string `json:"thought"`
+}
+
+func thoughtBlockText(block continuationContentBlock) string {
+	if block.Thought != "" {
+		return block.Thought
+	}
+	return block.Text
+}
+
+func messageReasoning(msg llm.Message) string {
+	var b strings.Builder
+	for _, block := range msg.Content {
+		if r, ok := block.(llm.ReasoningBlock); ok {
+			b.WriteString(r.Text)
+		}
+	}
+	return b.String()
+}
+
+func unknownContentBlockError(stepType, field, blockType string) error {
+	if blockType == "" {
+		return fmt.Errorf("gemini: continuation %s.%s holds a block with no type; this adapter cannot verify it against the journaled message, so the turn is refused rather than replayed", stepType, field)
+	}
+	return fmt.Errorf("gemini: continuation %s.%s holds a block of unsupported type %q; this adapter cannot verify it against the journaled message, so the turn is refused rather than replayed", stepType, field, llm.TruncateForMessage(blockType))
+}
+
+// Replaying opaque fields must not override a caller's changed tool arguments,
+// prose, or reasoning. That would send a request different from the neutral
+// journal.
 func validateContinuation(msg llm.Message, steps []json.RawMessage) error {
 	var calls []llm.ToolCallBlock
 	var text strings.Builder
+	var reasoning strings.Builder
 	for _, raw := range steps {
 		var step struct {
 			Type, ID, Name string
 			Arguments      json.RawMessage
-			Content        []wireContent
+			Content        []continuationContentBlock
+			Summary        []continuationContentBlock
 		}
 		if err := json.Unmarshal(raw, &step); err != nil {
 			return fmt.Errorf("gemini: invalid continuation step: %w", err)
@@ -321,13 +354,52 @@ func validateContinuation(msg llm.Message, steps []json.RawMessage) error {
 		if !knownStepType(step.Type) {
 			return fmt.Errorf("gemini: continuation holds a step of unknown type %q; this adapter cannot verify it against the journaled message, so the turn is refused rather than replayed", llm.TruncateForMessage(step.Type))
 		}
-		if step.Type == TypeFunctionCall {
+		switch step.Type {
+		case TypeFunctionCall:
+			if len(step.Content) > 0 || len(step.Summary) > 0 {
+				return fmt.Errorf("gemini: continuation %s step holds unexpected content blocks; this adapter cannot verify them against the journaled message, so the turn is refused rather than replayed", step.Type)
+			}
 			calls = append(calls, llm.ToolCallBlock{ID: llm.CallID(step.ID), Name: step.Name, Arguments: step.Arguments})
-		}
-		if step.Type == InputModelOutput {
+		case StepThought:
+			for _, block := range step.Summary {
+				switch block.Type {
+				case DeltaText:
+					reasoning.WriteString(block.Text)
+				case DeltaThought:
+					reasoning.WriteString(thoughtBlockText(block))
+				default:
+					return unknownContentBlockError(step.Type, "summary", block.Type)
+				}
+			}
 			for _, block := range step.Content {
-				if block.Type == DeltaText {
+				switch block.Type {
+				case DeltaText:
+					reasoning.WriteString(block.Text)
+				case DeltaThought:
+					reasoning.WriteString(thoughtBlockText(block))
+				default:
+					return unknownContentBlockError(step.Type, "content", block.Type)
+				}
+			}
+		case InputModelOutput:
+			for _, block := range step.Content {
+				switch block.Type {
+				case DeltaText:
 					text.WriteString(block.Text)
+				case DeltaThought:
+					reasoning.WriteString(thoughtBlockText(block))
+				default:
+					return unknownContentBlockError(step.Type, "content", block.Type)
+				}
+			}
+			for _, block := range step.Summary {
+				switch block.Type {
+				case DeltaText:
+					reasoning.WriteString(block.Text)
+				case DeltaThought:
+					reasoning.WriteString(thoughtBlockText(block))
+				default:
+					return unknownContentBlockError(step.Type, "summary", block.Type)
 				}
 			}
 		}
@@ -335,6 +407,9 @@ func validateContinuation(msg llm.Message, steps []json.RawMessage) error {
 	expected := msg.ToolCalls()
 	if len(calls) != len(expected) || text.String() != msg.Text() {
 		return errors.New("gemini: private continuation differs from journaled assistant content; use parameter references for sensitive data or start a new history")
+	}
+	if reasoning.String() != messageReasoning(msg) {
+		return errors.New("gemini: private continuation differs from journaled assistant reasoning; use parameter references for sensitive data or start a new history")
 	}
 	for i, call := range calls {
 		if (call.ID != expected[i].ID && string(call.ID) != wireCallID(expected[i].ID)) || call.Name != expected[i].Name || !equalArguments(call.Arguments, expected[i].Arguments) {
