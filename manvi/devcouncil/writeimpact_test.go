@@ -1,14 +1,18 @@
 package devcouncil
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // stubIndex is a devmap whose status, explore and impact answers are files the
@@ -89,8 +93,9 @@ const emptyExplore = `{"definitions":{"hidden":0,"items":[],"resolution":"Availa
 	`"truncated":false,"source_freshness":{"fresh":null,"reason":"not checked"}},"seeds":[],"seeds_total":0,"total_impacted":0,"unmatched_targets":[]},` +
 	`"budget":{"total":3000},"limit":10,"query":"Sub"}`
 
-// A write's result names who calls into the file, from which generation, and
-// says so when the index has not seen the write.
+// A write returns immediately without blocking on DevMap, records the path in
+// writtenSet synchronously, computes impact in the background, and serves the
+// cached impact summary on subsequent edits.
 func TestWriteResultCarriesTheImpactSummary(t *testing.T) {
 	f := newFixture(t)
 	checkedOut(t, f)
@@ -100,17 +105,39 @@ func TestWriteResultCarriesTheImpactSummary(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("write refused: %s", res.Text)
 	}
-	for _, want := range []string{"wrote src/calc.go", "index generation 4", "2 caller(s) of src/calc.go",
-		"b/b.go::Bar", "c/c.go::Baz", "The index is stale"} {
-		if !strings.Contains(res.Text, want) {
-			t.Errorf("write result lacks %q:\n%s", want, res.Text)
-		}
-	}
-	if strings.Contains(res.Text, "src/calc.go::Twice") {
-		t.Errorf("a caller inside the written file was listed as an outside caller:\n%s", res.Text)
+	if !strings.Contains(res.Text, "wrote src/calc.go") {
+		t.Errorf("write result lacks wrote line:\n%s", res.Text)
 	}
 	if len(res.Wrote) != 1 || res.Wrote[0] != "src/calc.go" {
 		t.Errorf("Wrote = %v", res.Wrote)
+	}
+
+	// Wait for the background impact worker to populate the cache.
+	f.reg.impact.wait()
+	entry, ok := f.reg.impact.cached("src/calc.go")
+	if !ok {
+		t.Fatal("background impact lookup did not populate cache")
+	}
+	for _, want := range []string{"index generation 4", "2 caller(s) of src/calc.go",
+		"b/b.go::Bar", "c/c.go::Baz", "The index is stale"} {
+		if !strings.Contains(entry.line, want) {
+			t.Errorf("cached impact lacks %q:\n%s", want, entry.line)
+		}
+	}
+	if strings.Contains(entry.line, "src/calc.go::Twice") {
+		t.Errorf("a caller inside the written file was listed as an outside caller:\n%s", entry.line)
+	}
+
+	// A subsequent patch immediately includes the cached impact summary.
+	patch := f.call("devcouncil_patch_file", map[string]any{
+		"path": "src/calc.go", "target_content": "package calc", "replacement_content": "package calc // v2"})
+	if patch.IsError {
+		t.Fatalf("patch refused: %s", patch.Text)
+	}
+	for _, want := range []string{"patched src/calc.go", "index generation 4", "b/b.go::Bar"} {
+		if !strings.Contains(patch.Text, want) {
+			t.Errorf("patch result lacks cached %q:\n%s", want, patch.Text)
+		}
 	}
 }
 
@@ -126,12 +153,19 @@ func TestPatchResultCarriesTheImpactSummary(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("patch refused: %s", res.Text)
 	}
-	if !strings.Contains(res.Text, "patched src/calc.go") || !strings.Contains(res.Text, "index generation 5") ||
-		!strings.Contains(res.Text, "b/b.go::Bar") {
-		t.Errorf("patch result has no impact summary:\n%s", res.Text)
+	if !strings.Contains(res.Text, "patched src/calc.go") {
+		t.Errorf("patch result lacks patched line:\n%s", res.Text)
 	}
-	if strings.Contains(res.Text, "stale") {
-		t.Errorf("a fresh index was described as stale:\n%s", res.Text)
+	f.reg.impact.wait()
+	entry, ok := f.reg.impact.cached("src/calc.go")
+	if !ok {
+		t.Fatal("background impact lookup did not populate cache after patch")
+	}
+	if !strings.Contains(entry.line, "index generation 5") || !strings.Contains(entry.line, "b/b.go::Bar") {
+		t.Errorf("cached patch impact missing expected summary:\n%s", entry.line)
+	}
+	if strings.Contains(entry.line, "stale") {
+		t.Errorf("a fresh index was described as stale:\n%s", entry.line)
 	}
 }
 
@@ -144,16 +178,21 @@ func TestWriteImpactCapsTheCallers(t *testing.T) {
 		items = append(items, fmt.Sprintf(`{"source_file":"p/f%02d.go","source_symbol":"p/f%02d.go::Fn%02d","target_file":"src/calc.go"}`, i, i, i))
 	}
 	s.set(t, "impact", `{"items":[`+strings.Join(items, ",")+`],"resolution":"Available","shown":25,"total":40,"hidden":15,"tokens_used":300,"truncated":true}`)
-	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
-	if !strings.Contains(res.Text, "25 caller(s)") || !strings.Contains(res.Text, "and 15 more") ||
-		!strings.Contains(res.Text, "lower bound") {
-		t.Errorf("cap or truncation not stated:\n%s", res.Text)
+	f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
+	f.reg.impact.wait()
+	entry, ok := f.reg.impact.cached("src/calc.go")
+	if !ok {
+		t.Fatal("background impact lookup did not populate cache")
 	}
-	if strings.Contains(res.Text, "Fn10") {
-		t.Errorf("more than 10 callers were named:\n%s", res.Text)
+	if !strings.Contains(entry.line, "25 caller(s)") || !strings.Contains(entry.line, "and 15 more") ||
+		!strings.Contains(entry.line, "lower bound") {
+		t.Errorf("cap or truncation not stated:\n%s", entry.line)
 	}
-	if extra := len(res.Text) - len("wrote src/calc.go (14 bytes)"); extra > writeImpactMaxBytes+8 {
-		t.Errorf("the summary is %d bytes, past the %d bound", extra, writeImpactMaxBytes)
+	if strings.Contains(entry.line, "Fn10") {
+		t.Errorf("more than 10 callers were named:\n%s", entry.line)
+	}
+	if len(entry.line) > writeImpactMaxBytes+8 {
+		t.Errorf("the summary is %d bytes, past the %d bound", len(entry.line), writeImpactMaxBytes)
 	}
 }
 
@@ -173,6 +212,89 @@ func TestWriteImpactSaysWhenTheCheckDidNotRun(t *testing.T) {
 	}
 	if strings.Contains(res.Text, "no callers") {
 		t.Errorf("an unavailable index was reported as having no callers:\n%s", res.Text)
+	}
+	f.reg.impact.wait()
+	entry, ok := f.reg.impact.cached("src/calc.go")
+	if !ok || !strings.Contains(entry.line, "impact check did not run") || strings.Contains(entry.line, "no callers") {
+		t.Errorf("cached unavailable impact = (%+v, %v)", entry, ok)
+	}
+}
+
+// Writes, patches, and deletes return immediately without blocking on a hung
+// DevMap binary, still update writtenSet synchronously, deduplicate in-flight
+// lookups per path, and cancel in-flight lookups when the session context ends.
+func TestWriteMutationsDoNotBlockOnDevMapAndDeduplicatePerPath(t *testing.T) {
+	f := newFixture(t)
+	checkedOut(t, f)
+	s := newStubIndex(t, f, 4, false)
+	bin := filepath.Join(s.dir, "devmap")
+	script, err := os.ReadFile(bin) // #nosec G304 -- stub created by newStubIndex
+	if err != nil {
+		t.Fatal(err)
+	}
+	hung := strings.Replace(string(script), "  impact) cat ", "  impact) exec sleep 30; cat ", 1)
+	if err := os.WriteFile(bin, []byte(hung), 0o700); err != nil { // #nosec G306 G703 -- test executable
+		t.Fatal(err)
+	}
+
+	// Authorize delete alongside write/patch before starting the latency check.
+	insertTask(t, f.db, "TASK-DEL", `[{"path":"src/calc.go","allowed_change":"modify"},{"path":"src/del.go","allowed_change":"delete"}]`)
+	if err := os.MkdirAll(filepath.Join(f.root, "src"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "src", "del.go"), []byte("package calc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.call("devcouncil_release_task", map[string]any{})
+	if out := f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-DEL"}); out["acquired"] != true {
+		t.Fatalf("checkout TASK-DEL = %v", out)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runWithCtx := func(name string, args any) tools.Result {
+		raw, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.pipe.Run(ctx, tools.Call{ID: "c1", Name: name, Arguments: raw})
+	}
+
+	start := time.Now()
+	if res := runWithCtx("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n// v1\n"}); res.IsError {
+		t.Fatalf("write failed: %s", res.Text)
+	}
+	if res := runWithCtx("devcouncil_patch_file", map[string]any{"path": "src/calc.go", "target_content": "// v1", "replacement_content": "// v2"}); res.IsError {
+		t.Fatalf("patch failed: %s", res.Text)
+	}
+	if res := runWithCtx("devcouncil_delete_file", map[string]string{"path": "src/del.go"}); res.IsError {
+		t.Fatalf("delete failed: %s", res.Text)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("write + patch + delete blocked for %s on hung devmap, expected immediate return", elapsed)
+	}
+
+	// writtenSet is updated synchronously for both paths before DevMap completes.
+	paths, _ := f.reg.written.unseen(4, false)
+	if len(paths) != 2 || paths[0] != "src/calc.go" || paths[1] != "src/del.go" {
+		t.Fatalf("writtenSet = %v, want [src/calc.go src/del.go]", paths)
+	}
+
+	// Only one in-flight lookup is permitted per path (write+patch on src/calc.go deduplicate to 1, delete on src/del.go is 1).
+	f.reg.impact.mu.Lock()
+	inflight := len(f.reg.impact.inflight)
+	f.reg.impact.mu.Unlock()
+	if inflight != 2 {
+		t.Fatalf("inflight lookups = %d, want 2 (1 per unique path)", inflight)
+	}
+
+	// Cancelling the session context terminates the in-flight background worker promptly.
+	cancelStart := time.Now()
+	cancel()
+	f.reg.impact.wait()
+	if waitDur := time.Since(cancelStart); waitDur > 5*time.Second {
+		t.Fatalf("cancelled background worker took %s to exit", waitDur)
 	}
 }
 
@@ -232,6 +354,8 @@ func TestStaleNoticeNamesOnlyPathsTheIndexHasNotSeen(t *testing.T) {
 	if res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"}); res.IsError {
 		t.Fatal(res.Text)
 	}
+	// Let the background impact lookup record generation 4 before the index rebuilds.
+	f.reg.impact.wait()
 	// The index is rebuilt (generation 5) but some other file differs, so it is
 	// still not fresh. src/calc.go was in that build.
 	s.set(t, "status", statusDoc(5, false))
