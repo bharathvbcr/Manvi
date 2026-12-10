@@ -831,3 +831,62 @@ func TestVerifyStartPreservesTypedErrorRetryableAndRefusesClosed(t *testing.T) {
 		t.Fatalf("closed refusal = %+v, want non-retryable closed", wire)
 	}
 }
+
+func TestVerifyAutoPerTaskCapStopsRepeatedAutoRunsButAllowsReplayAndManualVerify(t *testing.T) {
+	h := newVerifyHarness(t, []string{"adds A"}, func(d *VerifyDeps) {
+		d.MaxAutoPerTask = 2
+	})
+	h.change()
+
+	// Two distinct auto-verifications succeed up to the configured cap of 2.
+	first := h.settled("t", "auto-t-head1")
+	if first.Outcome != VerifyPassed {
+		t.Fatalf("first auto outcome = %q, want passed", first.Outcome)
+	}
+	second := h.settled("t", "auto-t-head2")
+	if second.Outcome != VerifyPassed {
+		t.Fatalf("second auto outcome = %q, want passed", second.Outcome)
+	}
+
+	// Replaying an already-known auto request_id still replays cleanly at the cap.
+	replayRaw, err := json.Marshal(VerifyTaskParams{
+		RequestID: "auto-t-head2",
+		ItemID:    "t",
+		Worktree:  h.repo,
+		Base:      h.base,
+		Head:      "HEAD",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := h.runner.Start(context.Background(), replayRaw)
+	if err != nil {
+		t.Fatalf("replay at cap failed: %v", err)
+	}
+	if !replayed.Replayed || replayed.Record.RequestID != "auto-t-head2" {
+		t.Fatalf("expected replay of auto-t-head2, got %+v", replayed)
+	}
+
+	// A third distinct auto-verification on the same task is refused with budget_exceeded.
+	thirdRaw, err := json.Marshal(VerifyTaskParams{
+		RequestID: "auto-t-head3",
+		ItemID:    "t",
+		Worktree:  h.repo,
+		Base:      h.base,
+		Head:      "HEAD",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.runner.Start(context.Background(), thirdRaw)
+	var wbErr *store.WorkbenchError
+	if !errors.As(err, &wbErr) || wbErr.Code != "budget_exceeded" {
+		t.Fatalf("expected budget_exceeded on 3rd auto verification, got %v", err)
+	}
+
+	// Manual Verify on the same cap-held task still succeeds.
+	manual := h.settled("t", "manual-t-head3-12345")
+	if manual.Outcome != VerifyPassed {
+		t.Fatalf("manual verify on cap-held task outcome = %q, want passed", manual.Outcome)
+	}
+}
