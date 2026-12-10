@@ -138,7 +138,7 @@ func TestASlashCommandForAnUnknownSessionIsAnError(t *testing.T) {
 // one line per outcome notice — here, the bounce the end-of-turn check made
 // and the output cap the first answer hit.
 func TestATurnReportsItsSpendAndOutcomeIntoTheTranscript(t *testing.T) {
-	h := tuiTurnHost(t, truncatedThenDone(), nil)
+	h := tuiTurnHost(t, truncatedThenDone(), map[string]string{checkpointBouncesKey: "2"})
 	sink := &capturingSink{}
 	h.sinks = func(string) ui.Sink { return sink }
 	if err := h.Submit(context.Background(), "S1", "answer me"); err != nil {

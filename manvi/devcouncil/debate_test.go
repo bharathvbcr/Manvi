@@ -84,9 +84,36 @@ func decodeDebate(t *testing.T, text string) map[string]any {
 	return out
 }
 
-func TestADebateRunsRoundsAndAJudgeOnTheNamedMembers(t *testing.T) {
+func fixtureWithDebate(t *testing.T, runner SubAgentRunner) (*fixture, *agents.Registry) {
+	t.Helper()
+	f, roles := fixtureWithRoles(t, runner)
+	f.reg.deps.EnableDebateTool = true
+	for _, tl := range f.reg.debateTools() {
+		if err := f.pipe.Register(tl); err != nil {
+			t.Fatalf("register %s: %v", tl.Schema.Name, err)
+		}
+	}
+	return f, roles
+}
+
+func TestDebateToolIsNotRegisteredByDefault(t *testing.T) {
 	runner := newDebateRunner(t, debateAnswers)
 	f, _ := fixtureWithRoles(t, runner)
+	if f.pipe.Has(debateTool) {
+		t.Fatalf("%s was registered by default; want opt-in via EnableDebateTool", debateTool)
+	}
+	res := f.call(debateTool, map[string]any{
+		"question":     "q",
+		"participants": []string{"fable", "carbon"},
+	})
+	if !res.IsError || !strings.Contains(res.Text, "unknown tool") {
+		t.Fatalf("calling disabled %s returned %+v, want unknown tool error", debateTool, res)
+	}
+}
+
+func TestADebateRunsRoundsAndAJudgeOnTheNamedMembers(t *testing.T) {
+	runner := newDebateRunner(t, debateAnswers)
+	f, _ := fixtureWithDebate(t, runner)
 
 	res := f.call(debateTool, map[string]any{
 		"question":     "Where should the lock be released?",
@@ -140,7 +167,7 @@ func TestADebateRunsRoundsAndAJudgeOnTheNamedMembers(t *testing.T) {
 
 func TestADebateBetweenCopiesOfOneModelIsRefused(t *testing.T) {
 	runner := newDebateRunner(t, debateAnswers)
-	f, _ := fixtureWithRoles(t, runner)
+	f, _ := fixtureWithDebate(t, runner)
 
 	res := f.call(debateTool, map[string]any{
 		"question":     "q",
@@ -156,7 +183,7 @@ func TestADebateBetweenCopiesOfOneModelIsRefused(t *testing.T) {
 
 func TestADebateRefusesARawModelID(t *testing.T) {
 	runner := newDebateRunner(t, debateAnswers)
-	f, _ := fixtureWithRoles(t, runner)
+	f, _ := fixtureWithDebate(t, runner)
 
 	res := f.call(debateTool, map[string]any{
 		"question":     "q",
@@ -177,7 +204,7 @@ func TestAJudgeWithoutADecisionLineDecidesNothing(t *testing.T) {
 		}
 		return debateAnswers(req)
 	})
-	f, _ := fixtureWithRoles(t, runner)
+	f, _ := fixtureWithDebate(t, runner)
 
 	res := f.call(debateTool, map[string]any{
 		"question": "q", "participants": []string{"fable", "carbon"}, "rounds": 1,
@@ -198,7 +225,7 @@ func TestADebateWithTooFewAnswersStops(t *testing.T) {
 		}
 		return debateAnswers(req)
 	})
-	f, _ := fixtureWithRoles(t, runner)
+	f, _ := fixtureWithDebate(t, runner)
 
 	res := f.call(debateTool, map[string]any{
 		"question": "q", "participants": []string{"fable", "carbon"},
@@ -215,7 +242,7 @@ func TestADebateWithTooFewAnswersStops(t *testing.T) {
 
 func TestDebateBoundsItsArguments(t *testing.T) {
 	runner := newDebateRunner(t, debateAnswers)
-	f, _ := fixtureWithRoles(t, runner)
+	f, _ := fixtureWithDebate(t, runner)
 	for name, args := range map[string]map[string]any{
 		"one participant":   {"question": "q", "participants": []string{"fable"}},
 		"five participants": {"question": "q", "participants": []string{"fable", "carbon", "lite", "basic", "heavy"}},
@@ -252,7 +279,7 @@ func TestHarnessNotesNeverReachTheJudgeOrTheOtherParticipants(t *testing.T) {
 		res.Summary = AppendSubAgentNote(res.Summary, "it runs on team member "+req.Member+", which the operator placed")
 		return res, err
 	})
-	f, _ := fixtureWithRoles(t, runner)
+	f, _ := fixtureWithDebate(t, runner)
 	res := f.call(debateTool, map[string]any{
 		"question": "Where should the lock be released?", "participants": []string{"fable", "carbon"}, "rounds": 2,
 	})
@@ -280,7 +307,7 @@ func TestHarnessNotesNeverReachTheJudgeOrTheOtherParticipants(t *testing.T) {
 func TestADebateBetweenOneModelNamedTwoWaysIsRefused(t *testing.T) {
 	runner := newDebateRunner(t, debateAnswers)
 	runner.tiers = map[agents.Tier]string{agents.TierAdvisor: "claude-fable-5-1"}
-	f, _ := fixtureWithRoles(t, runner)
+	f, _ := fixtureWithDebate(t, runner)
 	res := f.call(debateTool, map[string]any{
 		"question": "q", "participants": []string{"advisor", "fable"},
 	})
@@ -301,7 +328,7 @@ func TestAParticipantThatFailsALaterRoundKeepsItsEarlierAnswer(t *testing.T) {
 		}
 		return debateAnswers(req)
 	})
-	f, _ := fixtureWithRoles(t, runner)
+	f, _ := fixtureWithDebate(t, runner)
 	res := f.call(debateTool, map[string]any{
 		"question": "q", "participants": []string{"fable", "carbon"}, "rounds": 2,
 	})
@@ -323,7 +350,7 @@ func TestAPanickingParticipantFailsOnlyItself(t *testing.T) {
 		}
 		return debateAnswers(req)
 	})
-	f, _ := fixtureWithRoles(t, runner)
+	f, _ := fixtureWithDebate(t, runner)
 	res := f.call(debateTool, map[string]any{
 		"question": "q", "participants": []string{"fable", "carbon"}, "rounds": 1,
 	})

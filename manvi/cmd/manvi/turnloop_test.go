@@ -154,9 +154,9 @@ func TestTheTUIBoundsOutputAtTheLocalCap(t *testing.T) {
 	}
 }
 
-// TestTheTUIsEndOfTurnCheckIsOnTheLoopsBus: a truncated answer is bounced.
+// TestTheTUIsEndOfTurnCheckIsOnTheLoopsBus: with bouncing enabled, a truncated answer is bounced.
 func TestTheTUIsEndOfTurnCheckIsOnTheLoopsBus(t *testing.T) {
-	reqs := tuiTurn(t, truncatedThenDone(), nil)
+	reqs := tuiTurn(t, truncatedThenDone(), map[string]string{checkpointBouncesKey: "2"})
 	if len(reqs) != 2 {
 		t.Fatalf("the model was asked %d time(s), want 2: a truncated answer the sensor "+
 			"did not bounce means the check is not listening on the loop's bus", len(reqs))
@@ -207,7 +207,7 @@ func TestHeadlessRunLeavesTheOutputBoundToTheAdapterAndChecksTheTurn(t *testing.
 	repo := e2eRepo(t)
 
 	state := t.TempDir()
-	out, status := e2eRun(t, repo, base, "answer me", "MANVI_STATE_DIR="+state)
+	out, status := e2eRun(t, repo, base, "answer me", "MANVI_STATE_DIR="+state, "MANVI_HARNESS_CHECKPOINT_BOUNCES=2")
 	if status != 0 {
 		t.Fatalf("exit %d\n%s", status, out)
 	}
@@ -275,8 +275,8 @@ func lookupsThenDone() *replay.Provider {
 	})
 }
 
-// The setting reaches the loop a face builds: on the default the fifth lone
-// lookup in a row comes back refused, and with the operator's "off" it runs.
+// The setting reaches the loop a face builds: on the default (off) the fifth
+// lone lookup runs, and with the operator's "refuse" it comes back refused.
 // Observed from what the model was sent, not read off the plumbing.
 func TestTheFaceHandsTheSerialLookupModeToTheLoop(t *testing.T) {
 	for _, c := range []struct {
@@ -284,8 +284,8 @@ func TestTheFaceHandsTheSerialLookupModeToTheLoop(t *testing.T) {
 		set     map[string]string
 		refused bool
 	}{
-		{"default", nil, true},
-		{"off", map[string]string{serialLookupsKey: "off"}, false},
+		{"default", nil, false},
+		{"refuse", map[string]string{serialLookupsKey: "refuse"}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			reqs := tuiTurn(t, lookupsThenDone(), c.set)

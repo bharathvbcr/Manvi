@@ -225,7 +225,7 @@ func TestSerialLookupsEarnANoteOnlyWhenABatchIsOffered(t *testing.T) {
 				toolTurn("s2", "probe", `{"n":2}`),
 				toolTurn("s3", "probe", `{"n":3}`),
 				textTurn("done"),
-			}, nil)
+			}, func(cfg *Config) { cfg.SerialLookups = SerialLookupsRefuse })
 			if offered {
 				withBatch(t, h)
 			}
@@ -378,6 +378,11 @@ func probeTurns(ids ...string) []replay.Turn {
 
 func longTurn(c *Config) { c.MaxSteps = 40 }
 
+func refuseSerialTurn(c *Config) {
+	c.MaxSteps = 40
+	c.SerialLookups = SerialLookupsRefuse
+}
+
 // The fifth lone lookup in a row is refused once, without running, and the
 // same call sent again runs. The refusal is the harness's decision, so it must
 // not enter the repeat ledger (three more identical calls still run) and must
@@ -387,7 +392,7 @@ func TestSerialLookupsRefuseTheFifthOnceThenRun(t *testing.T) {
 	for _, id := range []string{"s5", "s6", "s7", "s8"} {
 		turns = append(turns, toolTurn(id, "probe", `{"n":"again"}`))
 	}
-	h := build(t, append(turns, textTurn("done")), longTurn)
+	h := build(t, append(turns, textTurn("done")), refuseSerialTurn)
 	withBatch(t, h)
 	ran := serialProbe(t, h)
 
@@ -421,7 +426,7 @@ func TestSerialLookupsCountAOneCallBatch(t *testing.T) {
 	turns := append(probeTurns("s1", "s2", "s3", "s4"),
 		toolTurn("b5", tools.BatchToolName, `{"calls":[{"tool":"probe","args":{"n":"wrapped"}}]}`),
 		textTurn("done"))
-	h := build(t, turns, longTurn)
+	h := build(t, turns, refuseSerialTurn)
 	withBatch(t, h)
 	ran := serialProbe(t, h)
 	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
@@ -473,6 +478,7 @@ func TestSerialLookupModes(t *testing.T) {
 		offered bool
 		notes   int
 	}{
+		{"default (empty)", "", true, 0},
 		{"off", SerialLookupsOff, true, 0},
 		{"note", SerialLookupsNote, true, 2},
 		{"refuse without a batch", SerialLookupsRefuse, false, 0},

@@ -49,6 +49,10 @@ type Deps struct {
 	// so withholding it here withholds them too. devcouncil_script, which
 	// chains lookups the way the batch runs them side by side, goes with it.
 	WithholdBatch bool
+	// EnableDebateTool registers devcouncil_debate in the sub-agent tool group.
+	// Off by default so frontier turns omit its schema; the operator's
+	// harness.debate_tool=true enables it.
+	EnableDebateTool bool
 	// ExecContainment is the operator's harness.exec_containment: "" or "off"
 	// runs devcouncil_exec_command as before, "secrets" runs it under a
 	// seatbelt profile denying reads of the repository's secret files (see

@@ -1234,11 +1234,12 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	}, turnDeps{
 		provider: at.provider, models: at.registry, model: at.model,
 		effort: at.effort, effortCeiling: at.effortCeiling,
-		systemPrompt:    systemPrompt,
-		coreToolsOnly:   coreOnly,
-		assertInvariant: assertInvariant(h.reg),
-		serialLookups:   serialLookupMode(h.reg),
-		log:             s.log, tools: s.pipeline,
+		systemPrompt:      systemPrompt,
+		coreToolsOnly:     coreOnly,
+		assertInvariant:   assertInvariant(h.reg),
+		serialLookups:     serialLookupMode(h.reg),
+		checkpointBounces: checkpointBounces(h.reg),
+		log:               s.log, tools: s.pipeline,
 	})
 	if err != nil {
 		return err
