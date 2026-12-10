@@ -85,10 +85,10 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		Calls []batchItem `json:"calls"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
+		return tools.Errorf("bad arguments to %s: %v", l.batchToolName(), err)
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {
-		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls))
+		return tools.Errorf("%s takes 1..%d calls, got %d", l.batchToolName(), tools.MaxBatchCalls, len(args.Calls))
 	}
 
 	// Admission is serial and in order, because the repeat ledger and the
@@ -159,7 +159,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 }
 
 // SerialLookups is what the loop does about consecutive steps that each made a
-// single read-only lookup while devcouncil_batch was offered — the shape a
+// single read-only lookup while the batch tool was offered — the shape a
 // batch exists to replace, since every one of those steps re-sends the whole
 // conversation.
 type SerialLookups string
@@ -204,7 +204,7 @@ func (l *Loop) singleLookup(calls []llm.ToolCallBlock) bool {
 		return false
 	}
 	call := calls[0]
-	if call.Name != tools.BatchToolName {
+	if call.Name != l.batchToolName() {
 		return l.tools.Batchable(call.Name)
 	}
 	var probe struct {
@@ -226,7 +226,8 @@ func (l *Loop) singleLookup(calls []llm.ToolCallBlock) bool {
 // repeat ledger and never reaches the progress tracker: it is the harness's
 // decision, not the model circling, and chargeStep charges it as one step.
 func (l *Loop) refuseSerialLookup(single bool) (tools.Result, bool) {
-	if !single || l.serialLookupMode() != SerialLookupsRefuse || !l.allows(tools.BatchToolName) ||
+	batchName := l.batchToolName()
+	if !single || l.serialLookupMode() != SerialLookupsRefuse || !l.allows(batchName) ||
 		l.serialLookups+1 < serialLookupRefuse {
 		return tools.Result{}, false
 	}
@@ -234,7 +235,7 @@ func (l *Loop) refuseSerialLookup(single bool) (tools.Result, bool) {
 	return tools.Result{IsError: true, Text: fmt.Sprintf("[harness: refused, not run: %d steps in a row each "+
 		"made a single lookup. Send the lookups you still need together in one %s call. If this one depends "+
 		"on the answer before it, send it again on its own and it will run.]", serialLookupRefuse-1,
-		tools.BatchToolName)}, true
+		batchName)}, true
 }
 
 // noteSerialLookup counts a lone lookup that ran, and appends one line to its
@@ -244,15 +245,16 @@ func (l *Loop) refuseSerialLookup(single bool) (tools.Result, bool) {
 func (l *Loop) noteSerialLookup(result tools.Result) tools.Result {
 	l.serialLookups++
 	mode := l.serialLookupMode()
+	batchName := l.batchToolName()
 	if mode == SerialLookupsOff || l.serialLookups != serialLookupNote || len(result.Content) > 0 ||
-		!l.allows(tools.BatchToolName) {
+		!l.allows(batchName) {
 		return result
 	}
 	if mode == SerialLookupsNote {
 		l.serialLookups = 0
 	}
 	result.Text += fmt.Sprintf("\n\n[harness: %d steps in a row each made a single lookup. Lookups that do not "+
-		"depend on each other's answers belong in one %s call.]", serialLookupNote, tools.BatchToolName)
+		"depend on each other's answers belong in one %s call.]", serialLookupNote, batchName)
 	if mode == SerialLookupsRefuse {
 		result.Text = strings.TrimSuffix(result.Text, "]") + fmt.Sprintf(" A lone lookup that would make %d "+
 			"in a row is refused once.]", serialLookupRefuse)
@@ -288,8 +290,8 @@ func (l *Loop) admitBatchItem(slot *batchSlot) string {
 }
 
 // innerKind names a container tool the way a refusal does.
-func innerKind(name string) string {
-	if name == tools.ScriptToolName {
+func (l *Loop) innerKind(name string) string {
+	if name == l.scriptToolName() {
 		return "a script"
 	}
 	return "a batch"
@@ -307,13 +309,15 @@ func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Val
 	switch {
 	case name == "":
 		return args, "a call needs a tool name"
-	case name == tools.BatchToolName || name == tools.ScriptToolName:
-		return args, fmt.Sprintf("%s cannot contain %s", where, innerKind(name))
+	case name == l.batchToolName() || name == l.scriptToolName():
+		return args, fmt.Sprintf("%s cannot contain %s", where, l.innerKind(name))
 	case !l.tools.Has(name):
 		// A model that read a short name somewhere sends it here; saying "not
 		// batchable" sent it off to make every lookup on its own.
-		if full := "devcouncil_" + name; l.tools.Batchable(full) && l.allows(full) {
-			return args, fmt.Sprintf("no tool is named %s; the lookup is %s", boundField(name), full)
+		if prefix := l.toolPrefix(); prefix != "" {
+			if full := prefix + name; l.tools.Batchable(full) && l.allows(full) {
+				return args, fmt.Sprintf("no tool is named %s; the lookup is %s", boundField(name), full)
+			}
 		}
 		return args, fmt.Sprintf("no tool is named %s", boundField(name))
 	case !l.tools.Batchable(name):

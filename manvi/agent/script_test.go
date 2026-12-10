@@ -61,7 +61,7 @@ func scriptArgs(t *testing.T, script string, maxCalls int) string {
 func scriptHarness(t *testing.T, script string, maxCalls int) *harness {
 	t.Helper()
 	h := build(t, []replay.Turn{
-		toolTurn("s1", tools.ScriptToolName, scriptArgs(t, script, maxCalls)),
+		toolTurn("s1", tools.DefaultScriptToolName, scriptArgs(t, script, maxCalls)),
 		textTurn("done"),
 	}, nil)
 	withScript(t, h)
@@ -240,9 +240,9 @@ bad = fails()
 print("error:", bad.error, "refused:", bad.refused)
 w = writer()
 print("writer refused:", w.refused, w.text)
-b = devcouncil_batch(calls=[])
+b = batch(calls=[])
 print("batch refused:", b.refused, b.text)
-s = devcouncil_script(script="print(1)")
+s = script(script="print(1)")
 print("script refused:", s.refused, s.text)
 `, 0)
 	registerBatchable(t, h, "fails", func(context.Context, tools.Call) tools.Result { return tools.Errorf("nope") })
@@ -285,7 +285,7 @@ for i in range(%d):
 
 func TestScriptRefusesAToolThatWasNotOffered(t *testing.T) {
 	h := build(t, []replay.Turn{
-		toolTurn("s1", tools.ScriptToolName, scriptArgs(t, "r = hidden()\nprint(r.refused, r.text)", 0)),
+		toolTurn("s1", tools.DefaultScriptToolName, scriptArgs(t, "r = hidden()\nprint(r.refused, r.text)", 0)),
 		textTurn("done"),
 	}, func(c *Config) { c.CoreToolsOnly = true })
 	withScript(t, h)
@@ -459,7 +459,7 @@ func TestScriptNeverCommitsAReadsOnShown(t *testing.T) {
 	}
 
 	var inBatch atomic.Int64
-	hb := build(t, []replay.Turn{toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"reader"}]}`), textTurn("done")}, nil)
+	hb := build(t, []replay.Turn{toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[{"tool":"reader"}]}`), textTurn("done")}, nil)
 	withScript(t, hb)
 	register(hb, &inBatch)
 	if _, err := hb.loop.Run(context.Background(), userMsg("go")); err != nil {
@@ -517,7 +517,7 @@ func TestScriptEndsWhenTheTurnIsCancelled(t *testing.T) {
 // script is not counted toward the serial-lookup refusal.
 func TestScriptCallResetsTheSerialLookupRun(t *testing.T) {
 	turns := append(probeTurns("s1", "s2", "s3", "s4"),
-		toolTurn("sc", tools.ScriptToolName, scriptArgs(t, "probe(n='in script')", 0)))
+		toolTurn("sc", tools.DefaultScriptToolName, scriptArgs(t, "probe(n='in script')", 0)))
 	turns = append(turns, probeTurns("t1", "t2", "t3", "t4")...)
 	h := build(t, append(turns, textTurn("done")), longTurn)
 	withScript(t, h)

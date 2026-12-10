@@ -173,7 +173,7 @@ func dynamicHarness(t *testing.T, turns []replay.Turn, cfg func(*Config), specia
 	h = build(t, turns, cfg)
 	activations = new(atomic.Int32)
 	if err := h.tools.Register(tools.Tool{
-		Schema: llm.ToolSchema{Name: tools.ActivateToolName}, ReadOnly: activateReadOnly, Group: tools.GroupCore,
+		Schema: llm.ToolSchema{Name: tools.DefaultActivateToolName}, ReadOnly: activateReadOnly, Group: tools.GroupCore,
 		Handler: func(context.Context, tools.Call) tools.Result {
 			activations.Add(1)
 			if _, err := h.tools.Activate("specialized"); err != nil {
@@ -186,14 +186,14 @@ func dynamicHarness(t *testing.T, turns []replay.Turn, cfg func(*Config), specia
 	}
 	special.Schema.Name, special.Group, special.Extended = "specialized_tool", "specialized", true
 	specials = countingTool(t, h.tools, special)
-	h.tools.EnableDynamic(tools.ActivateToolName)
+	h.tools.EnableDynamic(tools.DefaultActivateToolName)
 	return h, activations, specials
 }
 
 // A tool activated in one step is offered in the next, and runs there.
 func TestActivatedToolRunsInTheNextStep(t *testing.T) {
 	h, _, ran := dynamicHarness(t, []replay.Turn{
-		toolTurn("c1", tools.ActivateToolName, `{}`),
+		toolTurn("c1", tools.DefaultActivateToolName, `{}`),
 		toolTurn("c2", "specialized_tool", `{}`),
 		textTurn("done"),
 	}, nil, tools.Tool{ReadOnly: true}, true)
@@ -213,7 +213,7 @@ func TestActivatedToolRunsInTheNextStep(t *testing.T) {
 // a name the request never offered.
 func TestAToolActivatedEarlierInTheResponseRuns(t *testing.T) {
 	h, activations, ran := dynamicHarness(t, []replay.Turn{
-		twoCallTurn(tools.ActivateToolName, `{}`, "specialized_tool", `{}`),
+		twoCallTurn(tools.DefaultActivateToolName, `{}`, "specialized_tool", `{}`),
 		textTurn("done"),
 	}, nil, tools.Tool{ReadOnly: true}, true)
 	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
@@ -247,7 +247,7 @@ func TestActivationCannotWidenAFilteredStep(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h, activations, ran := dynamicHarness(t, []replay.Turn{
-				twoCallTurn(tools.ActivateToolName, `{}`, "specialized_tool", `{}`),
+				twoCallTurn(tools.DefaultActivateToolName, `{}`, "specialized_tool", `{}`),
 				textTurn("done"),
 			}, tc.cfg, tc.special, tc.activateReadOnly)
 			if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
@@ -278,7 +278,7 @@ func TestARefusedInactiveToolCarriesTheActivationHint(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := resultFor(t, h, "c1")
-		want := `registered but not currently active in context; call ` + tools.ActivateToolName +
+		want := `registered but not currently active in context; call ` + tools.DefaultActivateToolName +
 			` with {"tools": ["specialized_tool"]} to activate it`
 		if ran.Load() != 0 || !r.IsError || !strings.Contains(resultText(r), want) {
 			t.Fatalf("ran %d times; the model was shown %+v, want the registry's hint %q", ran.Load(), r, want)
@@ -294,7 +294,7 @@ func TestARefusedInactiveToolCarriesTheActivationHint(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := resultText(resultFor(t, h, "c1"))
-		if !strings.Contains(got, "not offered") || strings.Contains(got, tools.ActivateToolName) {
+		if !strings.Contains(got, "not offered") || strings.Contains(got, tools.DefaultActivateToolName) {
 			t.Fatalf("the model was shown %q", got)
 		}
 	})
@@ -305,14 +305,14 @@ func TestARefusedInactiveToolCarriesTheActivationHint(t *testing.T) {
 			textTurn("done"),
 		}, nil)
 		countingTool(t, h.tools, tools.Tool{Schema: llm.ToolSchema{Name: "reader"}, ReadOnly: true, Group: tools.GroupCore})
-		countingTool(t, h.tools, tools.Tool{Schema: llm.ToolSchema{Name: tools.ActivateToolName}, ReadOnly: true, Extended: true, Group: "meta"})
+		countingTool(t, h.tools, tools.Tool{Schema: llm.ToolSchema{Name: tools.DefaultActivateToolName}, ReadOnly: true, Extended: true, Group: "meta"})
 		ran := countingTool(t, h.tools, tools.Tool{Schema: llm.ToolSchema{Name: "specialized_tool"}, ReadOnly: true, Extended: true, Group: "specialized"})
 		h.tools.EnableDynamic("reader")
 		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
 			t.Fatal(err)
 		}
 		got := resultText(resultFor(t, h, "c1"))
-		if ran.Load() != 0 || !strings.Contains(got, "not offered") || strings.Contains(got, tools.ActivateToolName) {
+		if ran.Load() != 0 || !strings.Contains(got, "not offered") || strings.Contains(got, tools.DefaultActivateToolName) {
 			t.Fatalf("ran %d times; the model was shown %q, which must not point at a tool it was not offered", ran.Load(), got)
 		}
 	})

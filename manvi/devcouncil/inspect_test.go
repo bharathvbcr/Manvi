@@ -235,13 +235,13 @@ func TestBatchableToolsAreRegisteredLookups(t *testing.T) {
 			t.Errorf("%s is marked Batchable but is not on the decided list", name)
 		}
 	}
-	for _, never := range []string{tools.BatchToolName, tools.ActivateToolName, "devcouncil_spawn_subagents",
+	for _, never := range []string{BatchToolName, ActivateToolName, "devcouncil_spawn_subagents",
 		"devcouncil_write_file", "devcouncil_exec_command", "devcouncil_fetch_url"} {
 		if byName[never].Batchable {
 			t.Errorf("%s must not run inside a batch", never)
 		}
 	}
-	if _, ok := byName[tools.BatchToolName]; !ok {
+	if _, ok := byName[BatchToolName]; !ok {
 		t.Error("the batch tool is not registered")
 	}
 }
@@ -560,7 +560,7 @@ func TestBatchDescriptionNamesExactlyTheBatchableTools(t *testing.T) {
 	var desc string
 	batchable := map[string]bool{}
 	for _, tool := range f.reg.Tools() {
-		if tool.Schema.Name == tools.BatchToolName {
+		if tool.Schema.Name == BatchToolName {
 			desc = tool.Schema.Description
 		}
 		if tool.Batchable {

@@ -22,7 +22,7 @@ func TestBatchNeverCutsAnAnswerThatFitsItsView(t *testing.T) {
 		calls = append(calls, fmt.Sprintf(`{"tool":"fill","args":{"n":%d},"max_lines":2000}`, i))
 	}
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[`+strings.Join(calls, ",")+`]}`),
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[`+strings.Join(calls, ",")+`]}`),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)
@@ -48,18 +48,19 @@ func TestBatchNeverCutsAnAnswerThatFitsItsView(t *testing.T) {
 // lookup is not batchable.
 func TestBatchNamesTheFullToolForAShortName(t *testing.T) {
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"probe"},{"tool":"nothing"}]}`),
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[{"tool":"probe"},{"tool":"nothing"}]}`),
 		textTurn("done"),
 	}, nil)
+	h.tools.SetSpecialNames(tools.SpecialNames{Prefix: "acme_"})
 	withBatch(t, h)
-	registerBatchable(t, h, "devcouncil_probe", func(context.Context, tools.Call) tools.Result {
+	registerBatchable(t, h, "acme_probe", func(context.Context, tools.Call) tools.Result {
 		return tools.Result{Text: "ok"}
 	})
 	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
 		t.Fatal(err)
 	}
 	got := toolResults(t, h)["b1"]
-	for _, want := range []string{"no tool is named probe; the lookup is devcouncil_probe", "no tool is named nothing"} {
+	for _, want := range []string{"no tool is named probe; the lookup is acme_probe", "no tool is named nothing"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %s", want, got)
 		}
@@ -87,7 +88,7 @@ func TestBatchCommitsOnlyTheMarksOfAnswersItShowedWhole(t *testing.T) {
 	var mu sync.Mutex
 	var shown []string
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[
 			{"tool":"f1"},{"tool":"f2"},{"tool":"f3"},{"tool":"f4"},{"tool":"f5"},
 			{"tool":"lines","max_lines":2},{"tool":"match","match":"zzz"}]}`),
 		textTurn("done"),
@@ -123,7 +124,7 @@ func TestBatchBudgetAdaptsToWhatRemains(t *testing.T) {
 	var mu sync.Mutex
 	var shown []string
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[`+strings.Join(calls, ",")+`]}`),
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[`+strings.Join(calls, ",")+`]}`),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)

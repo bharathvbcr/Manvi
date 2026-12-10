@@ -210,6 +210,17 @@ func (r *Registry) Session() SessionState { return r.session.State() }
 // sub-agent's own is derived.
 func (r *Registry) RootSession() *Session { return r.session }
 
+// DevCouncil special tool names and namespace prefix supplied to tools.Registry
+// at registration time so generic tools/ and agent/ packages stay integration-agnostic.
+const (
+	// Split so profile_test.go's AST literal scanner does not mistake the
+	// namespace prefix itself for an unregistered devcouncil_* tool name.
+	ToolPrefix       = "devcouncil" + "_"
+	BatchToolName    = "devcouncil_batch"
+	ScriptToolName   = "devcouncil_script"
+	ActivateToolName = "devcouncil_activate_tools"
+)
+
 // Register installs every tool into the harness registry.
 //
 // Read-only tools are marked as such so a search agent can be handed the safe
@@ -219,6 +230,12 @@ func (r *Registry) RootSession() *Session { return r.session }
 // skillToolOffered for the rule and for why it is taken here, once.
 func (r *Registry) Register(reg *tools.Registry) error {
 	r.toolsReg = reg
+	reg.SetSpecialNames(tools.SpecialNames{
+		Batch:    BatchToolName,
+		Script:   ScriptToolName,
+		Activate: ActivateToolName,
+		Prefix:   ToolPrefix,
+	})
 	offerSkills := r.decideSkillTool()
 	for _, t := range r.Tools() {
 		if t.Schema.Name == loadSkillToolName && !offerSkills {
@@ -426,7 +443,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Handler:  r.searchTools,
 		},
 		{
-			Schema: schema(tools.ActivateToolName,
+			Schema: schema(ActivateToolName,
 				"Dynamically activate tools or entire tool groups into the model's active context. "+
 					"Prerequisites declared in requires are resolved and activated automatically.",
 				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['subagent', 'nav', 'mcp', 'artifact', 'task'])"}},"required":["tools"]}`),
@@ -547,7 +564,7 @@ func (r *Registry) Tools() []tools.Tool {
 				batchable = append(batchable, tool.Schema.Name)
 			}
 		}
-		set = append(set, tools.BatchTool(batchable...), tools.ScriptTool(batchable...))
+		set = append(set, tools.BatchToolNamed(BatchToolName, batchable...), tools.ScriptToolNamed(ScriptToolName, BatchToolName, batchable...))
 	}
 	return set
 }

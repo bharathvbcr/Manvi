@@ -257,7 +257,7 @@ func taskToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
 // batchToolOffered reports whether devcouncil_batch is in the profile the
 // model is handed, so the prompt names it only when it can be called.
 func batchToolOffered(pipeline *tools.Registry, coreOnly bool) bool {
-	return toolOffered(pipeline, coreOnly, tools.BatchToolName)
+	return toolOffered(pipeline, coreOnly, pipeline.BatchToolName())
 }
 
 // toolOffered reports whether name is in the schemas the profile offers: the

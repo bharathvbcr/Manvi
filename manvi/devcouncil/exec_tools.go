@@ -24,51 +24,49 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		return tools.Errorf("command is required")
 	}
 
-	task, refusal := r.authorisingTask(ctx, "running commands")
-	if refusal != nil {
-		return *refusal
-	}
-
-	decision, err := r.deps.Gate.EvaluateCommand(args.Command, task)
-	if err != nil {
-		return unavailable("command policy decision", err)
-	}
-
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, args.Command)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
-
-		// Clearing the command is not clearing the write.
-		//
-		// The gate runs its redirect rung only on a command it is about to
-		// permit, so a command denied when EvaluateCommand ran had its
-		// redirect targets skipped -- and an escalation issues the grant
-		// afterwards. That left the write half judged by nobody: a human
-		// cleared `cat seed.txt > unplanned.txt` and the write landed on a
-		// path a direct write_file would have refused as scope.unplanned. The
-		// human was asked once, about the command.
-		//
-		// Only the redirect rung is re-run, not the whole ladder. Re-running
-		// EvaluateCommand would re-litigate the command half against its
-		// normalized target, which the just-issued grant deliberately does not
-		// match -- the grant is keyed to the raw command the human was shown.
-		taskID := ""
-		if task != nil {
-			taskID = task.ID
-		}
-		refused, err := gate.EvaluateRedirects(args.Command, taskID, task != nil,
-			func(target string) (policy.Decision, error) {
-				return r.deps.Gate.EvaluateWrite(target, task, dc.OpWrite)
-			})
-		if err != nil {
-			return unavailable("redirect target policy decision", err)
-		}
-		if refused.Refused {
-			return r.refusal(refused.Decision)
-		}
+	decision, refused := r.evaluateGate(ctx, gateSpec{
+		verb: "running commands",
+		what: "command policy decision",
+		evaluate: func(task *dc.Task) (policy.Decision, error) {
+			return r.deps.Gate.EvaluateCommand(args.Command, task)
+		},
+		escalateSubject: func(policy.Decision) string { return args.Command },
+		afterEscalate: func(task *dc.Task, _ policy.Decision) *tools.Result {
+			// Clearing the command is not clearing the write.
+			//
+			// The gate runs its redirect rung only on a command it is about to
+			// permit, so a command denied when EvaluateCommand ran had its
+			// redirect targets skipped -- and an escalation issues the grant
+			// afterwards. That left the write half judged by nobody: a human
+			// cleared `cat seed.txt > unplanned.txt` and the write landed on a
+			// path a direct write_file would have refused as scope.unplanned. The
+			// human was asked once, about the command.
+			//
+			// Only the redirect rung is re-run, not the whole ladder. Re-running
+			// EvaluateCommand would re-litigate the command half against its
+			// normalized target, which the just-issued grant deliberately does not
+			// match -- the grant is keyed to the raw command the human was shown.
+			taskID := ""
+			if task != nil {
+				taskID = task.ID
+			}
+			redirectRefused, err := gate.EvaluateRedirects(args.Command, taskID, task != nil,
+				func(target string) (policy.Decision, error) {
+					return r.deps.Gate.EvaluateWrite(target, task, dc.OpWrite)
+				})
+			if err != nil {
+				res := unavailable("redirect target policy decision", err)
+				return &res
+			}
+			if redirectRefused.Refused {
+				res := r.refusal(redirectRefused.Decision)
+				return &res
+			}
+			return nil
+		},
+	})
+	if refused != nil {
+		return *refused
 	}
 
 	// The refs as they stand before the shell runs; see refguard.go. A command

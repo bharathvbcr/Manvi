@@ -63,7 +63,7 @@ func toolResults(t *testing.T, h *harness) map[llm.CallID]string {
 // one result for one call — inner calls never become wire messages.
 func TestBatchRunsLookupsConcurrentlyBehindOneResult(t *testing.T) {
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"left"},{"tool":"right"}]}`),
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[{"tool":"left"},{"tool":"right"}]}`),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)
@@ -111,7 +111,7 @@ func TestBatchRunsLookupsConcurrentlyBehindOneResult(t *testing.T) {
 // inside a batch and never runs.
 func TestBatchRefusesWhatIsNotABatchableLookup(t *testing.T) {
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"writer"},{"tool":"devcouncil_batch"},{"tool":"ghost"},{"tool":""},{"tool":"look"}]}`),
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[{"tool":"writer"},{"tool":"batch"},{"tool":"ghost"},{"tool":""},{"tool":"look"}]}`),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)
@@ -143,7 +143,7 @@ func TestBatchRefusesWhatIsNotABatchableLookup(t *testing.T) {
 
 func TestBatchKeepsOnlyTheLinesAskedFor(t *testing.T) {
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"lines","match":"^keep"},{"tool":"lines","args":{"n":2},"max_lines":2}]}`),
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[{"tool":"lines","match":"^keep"},{"tool":"lines","args":{"n":2},"max_lines":2}]}`),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)
@@ -168,7 +168,7 @@ func TestBatchKeepsOnlyTheLinesAskedFor(t *testing.T) {
 func TestBatchCountsInTheRepeatLedger(t *testing.T) {
 	call := `{"tool":"probe"}`
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, fmt.Sprintf(`{"calls":[%s,%s,%s,%s]}`, call, call, call, call)),
+		toolTurn("b1", tools.DefaultBatchToolName, fmt.Sprintf(`{"calls":[%s,%s,%s,%s]}`, call, call, call, call)),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)
@@ -201,7 +201,7 @@ func TestBatchArgumentsAreBounded(t *testing.T) {
 		"bad cap":          `{"calls":[{"tool":"probe","max_lines":99999}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			h := build(t, []replay.Turn{toolTurn("b1", tools.BatchToolName, args), textTurn("done")}, nil)
+			h := build(t, []replay.Turn{toolTurn("b1", tools.DefaultBatchToolName, args), textTurn("done")}, nil)
 			withBatch(t, h)
 			ran := 0
 			registerBatchable(t, h, "probe", func(context.Context, tools.Call) tools.Result { ran++; return tools.Result{Text: "x"} })
@@ -256,7 +256,7 @@ func TestSerialLookupsEarnANoteOnlyWhenABatchIsOffered(t *testing.T) {
 // project into a valid conversation.
 func TestBatchRecordsTheGatesVerdictOnEachInnerCall(t *testing.T) {
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"secret"},{"tool":"qualified"},{"tool":"plain"}]}`),
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[{"tool":"secret"},{"tool":"qualified"},{"tool":"plain"}]}`),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)
@@ -307,7 +307,7 @@ func TestBatchRecordsTheGatesVerdictOnEachInnerCall(t *testing.T) {
 // Line caps do not bound a result whose answer is one enormous line.
 func TestBatchBoundsBytesAsWellAsLines(t *testing.T) {
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"minified"}]}`),
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[{"tool":"minified"}]}`),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)
@@ -330,7 +330,7 @@ func TestBatchBoundsBytesAsWellAsLines(t *testing.T) {
 // side effect that assumes the whole answer was seen can decline.
 func TestBatchTellsEachHandlerWhatItsAnswerWillBeCutTo(t *testing.T) {
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"see","args":{"n":1}},{"tool":"see","args":{"n":2},"match":"x","max_lines":7}]}`),
+		toolTurn("b1", tools.DefaultBatchToolName, `{"calls":[{"tool":"see","args":{"n":1}},{"tool":"see","args":{"n":2},"match":"x","max_lines":7}]}`),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)
@@ -419,7 +419,7 @@ func TestSerialLookupsRefuseTheFifthOnceThenRun(t *testing.T) {
 // Wrapping a lone lookup in a one-call batch is still a lone lookup.
 func TestSerialLookupsCountAOneCallBatch(t *testing.T) {
 	turns := append(probeTurns("s1", "s2", "s3", "s4"),
-		toolTurn("b5", tools.BatchToolName, `{"calls":[{"tool":"probe","args":{"n":"wrapped"}}]}`),
+		toolTurn("b5", tools.DefaultBatchToolName, `{"calls":[{"tool":"probe","args":{"n":"wrapped"}}]}`),
 		textTurn("done"))
 	h := build(t, turns, longTurn)
 	withBatch(t, h)
@@ -436,7 +436,7 @@ func TestSerialLookupsCountAOneCallBatch(t *testing.T) {
 // the run: the count starts again and nothing is refused.
 func TestSerialLookupsResetOnABatchOrANonLookup(t *testing.T) {
 	for name, breaker := range map[string]replay.Turn{
-		"two-call batch": toolTurn("x", tools.BatchToolName, `{"calls":[{"tool":"probe","args":{"n":"a"}},{"tool":"probe","args":{"n":"b"}}]}`),
+		"two-call batch": toolTurn("x", tools.DefaultBatchToolName, `{"calls":[{"tool":"probe","args":{"n":"a"}},{"tool":"probe","args":{"n":"b"}}]}`),
 		"non-lookup":     toolTurn("x", "edit", `{}`),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -505,5 +505,62 @@ func TestNewLoopRefusesAnUnknownSerialLookupMode(t *testing.T) {
 		SerialLookups: "always"}, bus.New(), session.NewLog(), nil)
 	if err == nil || !strings.Contains(err.Error(), "SerialLookups") {
 		t.Errorf("an unknown mode was accepted: %v", err)
+	}
+}
+
+func TestLoopUsesConfiguredSpecialToolNames(t *testing.T) {
+	custom := tools.SpecialNames{
+		Batch:    "acme_batch",
+		Script:   "acme_script",
+		Activate: "acme_activate",
+		Prefix:   "acme_",
+	}
+	h := build(t, []replay.Turn{
+		toolTurn("b1", custom.Batch, `{"calls":[{"tool":"lookup"},{"tool":"acme_lookup"}]}`),
+		toolTurn("s1", custom.Script, `{"script":"r = acme_lookup()\nprint(r.text)"}`),
+		toolTurn("h1", "acme_hidden", `{}`),
+		textTurn("done"),
+	}, nil)
+	h.tools.SetSpecialNames(custom)
+	if err := h.tools.Register(tools.BatchToolNamed(custom.Batch, "acme_lookup")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.ScriptToolNamed(custom.Script, custom.Batch, "acme_lookup")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.Tool{
+		Schema:   llm.ToolSchema{Name: custom.Activate, InputSchema: []byte(`{"type":"object"}`)},
+		Group:    tools.GroupCore,
+		ReadOnly: true,
+		Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	registerBatchable(t, h, "acme_lookup", func(context.Context, tools.Call) tools.Result {
+		return tools.Result{Text: "found-it"}
+	})
+	if err := h.tools.Register(tools.Tool{
+		Schema:   llm.ToolSchema{Name: "acme_hidden", InputSchema: []byte(`{"type":"object"}`)},
+		Group:    tools.GroupNav,
+		Extended: true,
+		Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "hidden"} },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.tools.EnableDynamic(custom.Batch, custom.Script, custom.Activate, "acme_lookup")
+
+	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+		t.Fatal(err)
+	}
+	got := toolResults(t, h)
+	if !strings.Contains(got["b1"], "no tool is named lookup; the lookup is acme_lookup") ||
+		!strings.Contains(got["b1"], "found-it") {
+		t.Errorf("batch result = %s", got["b1"])
+	}
+	if !strings.Contains(got["s1"], "found-it") {
+		t.Errorf("script result = %s", got["s1"])
+	}
+	if !strings.Contains(got["h1"], custom.Activate) {
+		t.Errorf("inactive tool hint = %s, want mention of %s", got["h1"], custom.Activate)
 	}
 }

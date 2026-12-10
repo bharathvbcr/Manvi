@@ -204,19 +204,15 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 	// Deliberately not authorisingTask: a read does not require a lease, and
 	// the rung does not consult the task for anything but the ID it records.
 	// A session holding none still has its reads judged.
-	task, _ := r.currentTask(ctx)
-	//
-	// Judged by rel, the path the read will actually open, and not by what
-	// the model typed: containedRel resolves a short name against the process
-	// working directory when it does not exist under the root, so with the
-	// cwd in secrets/ the name "token.txt" was judged as a plain file and
-	// the read opened secrets/token.txt.
-	decision, err := r.deps.Gate.EvaluateRead(rel, task)
-	if err != nil {
-		return unavailable("read policy decision", err)
-	}
-	if decision.Blocked() {
-		return r.refusal(decision)
+	decision, refused := r.evaluateGate(ctx, gateSpec{
+		skipLeaseCheck: true,
+		what:           "read policy decision",
+		evaluate: func(task *dc.Task) (policy.Decision, error) {
+			return r.deps.Gate.EvaluateRead(rel, task)
+		},
+	})
+	if refused != nil {
+		return *refused
 	}
 	data, err := readContained(ctx, r.deps.Root, rel, maxToolReadBytes)
 	if err != nil {
@@ -345,43 +341,49 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 	// The lease is checked against the store on every write, not once at
 	// checkout. A lease can expire mid-turn, and a write authorised by a lease
 	// that has since lapsed is a write two agents could both believe they own.
-	task, refusal := r.authorisingTask(ctx, "writing")
-	if refusal != nil {
-		return *refusal
-	}
-	// Asked before the write, because afterwards every path exists. See
-	// reuse.go: this is what turns "extend existing seams rather than
-	// duplicating" from a line in the system prompt into something that
-	// actually looks.
-	reusePath, creating := r.createdPath(args.Path)
-	afterCreatedCheck()
 	// The target is pinned BEFORE the ladder runs and before any approval
 	// prompt: the identity snapshot has to predate human-scale delays, or a
 	// concurrent actor could swap a directory for a symlink while the prompt
 	// sat open and the kernel would follow it at open time. See safefs.go.
-	normalized, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
-	var pinned *pinnedTarget
-	if !outside {
-		var err error
-		pinned, err = pinWriteTarget(r.deps.Root, normalized)
-		if err != nil {
-			return tools.Errorf("%v", err)
-		}
-		// What the write replaces is what the pin saw, and the pin fails closed
-		// on a stat error. The earlier createdPath answer folds an unreadable
-		// path into "new", so it cannot decide the guard below.
-		creating = !pinned.targetExisted
-	}
-	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpWrite)
-	if err != nil {
-		return unavailable("policy decision", err)
-	}
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, decision.Target)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
+	var (
+		reusePath  string
+		creating   bool
+		normalized string
+		outside    bool
+		pinned     *pinnedTarget
+	)
+	decision, refused := r.evaluateGate(ctx, gateSpec{
+		verb: "writing",
+		what: "policy decision",
+		beforeEvaluate: func() *tools.Result {
+			// Asked before the write, because afterwards every path exists. See
+			// reuse.go: this is what turns "extend existing seams rather than
+			// duplicating" from a line in the system prompt into something that
+			// actually looks.
+			reusePath, creating = r.createdPath(args.Path)
+			afterCreatedCheck()
+			normalized, outside = policy.NormalizeRepoPath(r.deps.Root, args.Path)
+			if !outside {
+				var err error
+				pinned, err = pinWriteTarget(r.deps.Root, normalized)
+				if err != nil {
+					res := tools.Errorf("%v", err)
+					return &res
+				}
+				// What the write replaces is what the pin saw, and the pin fails closed
+				// on a stat error. The earlier createdPath answer folds an unreadable
+				// path into "new", so it cannot decide the guard below.
+				creating = !pinned.targetExisted
+			}
+			return nil
+		},
+		evaluate: func(task *dc.Task) (policy.Decision, error) {
+			return r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpWrite)
+		},
+		escalateSubject: func(d policy.Decision) string { return d.Target },
+	})
+	if refused != nil {
+		return *refused
 	}
 	// The guard runs for every in-root target the pin found: creating is now the
 	// pin's answer, not the earlier existence check's.
@@ -478,20 +480,16 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		return tools.Errorf("path is required")
 	}
 
-	task, refusal := r.authorisingTask(ctx, "deleting")
-	if refusal != nil {
-		return *refusal
-	}
-	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpDelete)
-	if err != nil {
-		return unavailable("policy decision", err)
-	}
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, decision.Target)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
+	decision, refused := r.evaluateGate(ctx, gateSpec{
+		verb: "deleting",
+		what: "policy decision",
+		evaluate: func(task *dc.Task) (policy.Decision, error) {
+			return r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpDelete)
+		},
+		escalateSubject: func(d policy.Decision) string { return d.Target },
+	})
+	if refused != nil {
+		return *refused
 	}
 
 	// Delete is pinned like write: a directory swapped to an escaping symlink
@@ -1487,32 +1485,32 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 		return tools.Errorf("target_content is required")
 	}
 
-	task, refusal := r.authorisingTask(ctx, "patching")
-	if refusal != nil {
-		return *refusal
-	}
 	// Pinned before evaluation and before any approval prompt: patch is
 	// read-modify-write, so both halves must address the same verified file,
 	// and a directory swapped mid-deliberation must void the whole operation.
-	normalizedPatch, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
 	var pinned *pinnedTarget
-	if !outside {
-		var err error
-		pinned, err = pinWriteTarget(r.deps.Root, normalizedPatch)
-		if err != nil {
-			return tools.Errorf("%v", err)
-		}
-	}
-	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpModify)
-	if err != nil {
-		return unavailable("policy decision", err)
-	}
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, decision.Target)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
+	decision, refused := r.evaluateGate(ctx, gateSpec{
+		verb: "patching",
+		what: "policy decision",
+		beforeEvaluate: func() *tools.Result {
+			normalizedPatch, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
+			if !outside {
+				var err error
+				pinned, err = pinWriteTarget(r.deps.Root, normalizedPatch)
+				if err != nil {
+					res := tools.Errorf("%v", err)
+					return &res
+				}
+			}
+			return nil
+		},
+		evaluate: func(task *dc.Task) (policy.Decision, error) {
+			return r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpModify)
+		},
+		escalateSubject: func(d policy.Decision) string { return d.Target },
+	})
+	if refused != nil {
+		return *refused
 	}
 
 	full, err := r.resolvePath(args.Path)

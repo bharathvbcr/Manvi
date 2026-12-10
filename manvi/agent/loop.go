@@ -318,9 +318,13 @@ type Config struct {
 	// dispatch. Mirrors flags.LogModelVisibleAssert.
 	AssertInvariant bool
 	// SerialLookups is what the loop does when consecutive steps each make a
-	// single read-only lookup while devcouncil_batch is offered. Empty means
+	// single read-only lookup while the batch tool is offered. Empty means
 	// SerialLookupsRefuse; see agent/batch.go.
 	SerialLookups SerialLookups
+	// ToolNames optionally overrides the special tool names (batch, script,
+	// activate) and namespace prefix read from the tools.Registry. Empty fields
+	// fall back to the registry's configured SpecialNames.
+	ToolNames tools.SpecialNames
 	// Price, when set, prices one response's usage in nano-USD. Nil means the
 	// model has no price table here, and every step is counted as unpriced.
 	//
@@ -1512,13 +1516,13 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 				NoProgressLimit, call.Name),
 		}
 
-	case call.Name == tools.BatchToolName:
+	case call.Name == l.batchToolName():
 		// Expanded here, not in a handler: every inner call has to pass the
 		// same offered-set, repeat and accounting path as a top-level one,
 		// and those live on the loop. See batch.go.
 		result = l.runBatch(ctx, out, tally, call)
 
-	case call.Name == tools.ScriptToolName:
+	case call.Name == l.scriptToolName():
 		// Expanded here for the same reason as the batch: every call the
 		// script makes passes the loop's own admission and accounting.
 		result = l.runScript(ctx, out, tally, call)
@@ -1607,8 +1611,36 @@ func (l *Loop) allows(name string) bool {
 // filters on more than activity, so there the hint could promise what activation
 // cannot deliver); otherwise the hint would point at something the model cannot
 // call.
+func (l *Loop) batchToolName() string {
+	if l.cfg.ToolNames.Batch != "" {
+		return l.cfg.ToolNames.Batch
+	}
+	return l.tools.BatchToolName()
+}
+
+func (l *Loop) scriptToolName() string {
+	if l.cfg.ToolNames.Script != "" {
+		return l.cfg.ToolNames.Script
+	}
+	return l.tools.ScriptToolName()
+}
+
+func (l *Loop) activateToolName() string {
+	if l.cfg.ToolNames.Activate != "" {
+		return l.cfg.ToolNames.Activate
+	}
+	return l.tools.ActivateToolName()
+}
+
+func (l *Loop) toolPrefix() string {
+	if l.cfg.ToolNames.Prefix != "" {
+		return l.cfg.ToolNames.Prefix
+	}
+	return l.tools.ToolPrefix()
+}
+
 func (l *Loop) notOfferedText(name string) string {
-	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.cfg.ReadOnly && !l.cfg.CoreToolsOnly && l.tools != nil {
+	if _, canActivate := l.offered[l.activateToolName()]; canActivate && !l.cfg.ReadOnly && !l.cfg.CoreToolsOnly && l.tools != nil {
 		if note, ok := l.tools.InactiveNote(name); ok {
 			return note
 		}

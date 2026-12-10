@@ -25,34 +25,22 @@ func registryWith(t *testing.T, handler Handler) (*Registry, *bus.Bus) {
 }
 
 // TestAToolBodyRunsExactlyOncePerCall is the side-effect invariant. A tool that
-// writes a file must write it once, whether or not a listener wraps dispatch
-// and whatever the body returns.
+// writes a file must write it once, whatever the body returns.
 func TestAToolBodyRunsExactlyOncePerCall(t *testing.T) {
 	cases := []struct {
-		name    string
-		result  Result
-		wrapped bool
+		name   string
+		result Result
 	}{
-		{"empty result, unwrapped", Result{}, false},
-		{"empty result, wrapped", Result{}, true},
-		{"normal result, unwrapped", Result{Text: "ok"}, false},
-		{"normal result, wrapped", Result{Text: "ok"}, true},
+		{"empty result", Result{}},
+		{"normal result", Result{Text: "ok"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			r, b := registryWith(t, func(ctx context.Context, c Call) Result {
+			r, _ := registryWith(t, func(ctx context.Context, c Call) Result {
 				calls.Add(1)
 				return tc.result
 			})
-			if tc.wrapped {
-				if _, err := bus.OnWaterfall(b, func(e Execute, next bus.Next[Execute]) Execute {
-					e.Result = e.Dispatch()
-					return next(e)
-				}); err != nil {
-					t.Fatal(err)
-				}
-			}
 			r.Run(context.Background(), Call{ID: "1", Name: "probe"})
 			if got := calls.Load(); got != 1 {
 				t.Fatalf("the tool body ran %d times, want exactly 1", got)
@@ -61,26 +49,44 @@ func TestAToolBodyRunsExactlyOncePerCall(t *testing.T) {
 	}
 }
 
-// TestPreExecuteShortCircuitSkipsTheBody is the gate's mechanism: a listener
-// that decides must stop the body from running at all.
-func TestPreExecuteShortCircuitSkipsTheBody(t *testing.T) {
-	var calls atomic.Int32
-	r, b := registryWith(t, func(ctx context.Context, c Call) Result {
-		calls.Add(1)
-		return Result{Text: "should not happen"}
+// TestSpecialNamesAreConfigurableAndInherited verifies custom special tool
+// names and prefix configuration, including propagation across Subset/CloneEmpty
+// and InactiveNote hints.
+func TestSpecialNamesAreConfigurableAndInherited(t *testing.T) {
+	r := NewRegistry(bus.New())
+	r.SetSpecialNames(SpecialNames{
+		Batch:    "acme_batch",
+		Script:   "acme_script",
+		Activate: "acme_activate",
+		Prefix:   "acme_",
 	})
-	if _, err := bus.OnWaterfall(b, func(e PreExecute, next bus.Next[PreExecute]) PreExecute {
-		e.Decided = &Result{Text: "denied", IsError: true, Rule: "scope.unplanned"}
-		return next(e)
+	if err := r.Register(Tool{
+		Schema:   llm.ToolSchema{Name: "acme_hidden"},
+		Group:    GroupNav,
+		Extended: true,
+		Handler:  func(context.Context, Call) Result { return Result{Text: "ok"} },
 	}); err != nil {
 		t.Fatal(err)
 	}
-	res := r.Run(context.Background(), Call{ID: "1", Name: "probe"})
-	if calls.Load() != 0 {
-		t.Fatal("a short-circuited call must not reach the tool body")
+	r.EnableDynamic()
+
+	note, ok := r.InactiveNote("acme_hidden")
+	if !ok || !strings.Contains(note, "acme_activate") {
+		t.Fatalf("InactiveNote = (%q, %v), want hint naming acme_activate", note, ok)
 	}
-	if !res.IsError || res.Rule != "scope.unplanned" {
-		t.Fatalf("result = %+v, want the deciding listener's outcome", res)
+	res := r.Run(context.Background(), Call{ID: "1", Name: "acme_hidden"})
+	if !res.IsError || !strings.Contains(res.Text, "acme_activate") {
+		t.Fatalf("Run on inactive tool = %+v, want hint naming acme_activate", res)
+	}
+
+	sub := r.Subset(func(Tool) bool { return true })
+	if sub.BatchToolName() != "acme_batch" || sub.ScriptToolName() != "acme_script" ||
+		sub.ActivateToolName() != "acme_activate" || sub.ToolPrefix() != "acme_" {
+		t.Fatalf("Subset did not inherit SpecialNames: %+v", sub.SpecialNames())
+	}
+	cloned := r.CloneEmpty()
+	if cloned.SpecialNames() != r.SpecialNames() {
+		t.Fatalf("CloneEmpty did not inherit SpecialNames: %+v", cloned.SpecialNames())
 	}
 }
 

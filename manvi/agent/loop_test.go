@@ -161,36 +161,27 @@ func TestMultiStepTurnWithToolCalls(t *testing.T) {
 	}
 }
 
-// TestPreExecuteDenialShortCircuits is the other half of the gate: denying at
-// pre-execute skips the body, and the loop is never told which listener decided.
-func TestPreExecuteDenialShortCircuits(t *testing.T) {
+// TestPolicyDenialRecordsSessionEvent verifies that a handler returning a
+// blocked policy refusal increments Outcome.Denied and records session.PolicyDenied.
+func TestPolicyDenialRecordsSessionEvent(t *testing.T) {
 	h := build(t, []replay.Turn{
 		toolTurn("call-1", "write", `{"path":"secret.env"}`),
 		textTurn("understood"),
 	}, nil)
 
-	bodyRan := false
+	wrote := false
 	if err := h.tools.Register(tools.Tool{
 		Schema: llm.ToolSchema{Name: "write"},
-		Handler: func(context.Context, tools.Call) tools.Result {
-			bodyRan = true
+		Handler: func(_ context.Context, call tools.Call) tools.Result {
+			if strings.Contains(string(call.Arguments), ".env") {
+				return tools.Result{
+					Text: "Secret and credential paths are never writable.", IsError: true,
+					Blocked: true, Rule: "path.secret", Severity: "hard",
+				}
+			}
+			wrote = true
 			return tools.Result{Text: "written"}
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// The gate mounts as an ordinary listener. It knows nothing about the loop,
-	// and the loop knows nothing about it.
-	if _, err := bus.OnWaterfall(h.bus, func(e tools.PreExecute, next bus.Next[tools.PreExecute]) tools.PreExecute {
-		if strings.Contains(string(e.Call.Arguments), ".env") {
-			e.Decided = &tools.Result{
-				Text: "Secret and credential paths are never writable.", IsError: true,
-				Rule: "path.secret", Severity: "hard",
-			}
-			return e // short-circuit: next is never called
-		}
-		return next(e)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -199,8 +190,8 @@ func TestPreExecuteDenialShortCircuits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if bodyRan {
-		t.Fatal("a short-circuited pre-execute must not run the tool body")
+	if wrote {
+		t.Fatal("a refused write must not perform the write")
 	}
 	if out.Denied != 1 {
 		t.Fatalf("outcome recorded %d denials, want 1", out.Denied)

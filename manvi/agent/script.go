@@ -26,7 +26,7 @@ import (
 //
 // A batch cannot use one call's answer in the next, so a lookup that depends on
 // the one before it costs a step, and every step re-sends the whole
-// conversation. devcouncil_script runs a short Starlark program whose only
+// conversation. The script tool runs a short Starlark program whose only
 // functions are the registry's tools, so the second call's arguments can come
 // from the first call's answer.
 //
@@ -134,15 +134,16 @@ func (r *scriptRun) breached() string {
 }
 
 func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+	scriptName := l.scriptToolName()
 	var args struct {
 		Script   string `json:"script"`
 		MaxCalls *int   `json:"max_calls"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return tools.Errorf("bad arguments to %s: %v", tools.ScriptToolName, err)
+		return tools.Errorf("bad arguments to %s: %v", scriptName, err)
 	}
 	if strings.TrimSpace(args.Script) == "" {
-		return tools.Errorf("%s needs a script", tools.ScriptToolName)
+		return tools.Errorf("%s needs a script", scriptName)
 	}
 	if len(args.Script) > tools.MaxScriptBytes {
 		return tools.Errorf("the script is %d bytes; the limit is %d", len(args.Script), tools.MaxScriptBytes)
@@ -158,14 +159,14 @@ func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, ca
 	// Fail closed: a script that cannot be memory-bounded does not start.
 	baseline, measured := heapSample()
 	if !measured {
-		return tools.Errorf("%s cannot run: the Go runtime does not report %s, so the script's memory bound cannot be enforced", tools.ScriptToolName, heapMetric)
+		return tools.Errorf("%s cannot run: the Go runtime does not report %s, so the script's memory bound cannot be enforced", scriptName, heapMetric)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, scriptWallTime)
 	defer cancel()
 	run := &scriptRun{l: l, out: out, tally: tally, id: call.ID, maxCalls: maxCalls}
 
-	thread := &starlark.Thread{Name: tools.ScriptToolName}
+	thread := &starlark.Thread{Name: scriptName}
 	thread.Print = run.print
 	thread.SetMaxExecutionSteps(scriptMaxSteps)
 	thread.OnMaxSteps = func(t *starlark.Thread) {
