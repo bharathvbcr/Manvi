@@ -1,17 +1,24 @@
 package sandbox
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -712,4 +719,759 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 	if out, oErr := run("python3 -c \"import socket; s=socket.create_connection(('127.0.0.1', " + otherPortStr + "), 2); print(s.recv(32).decode())\""); oErr == nil || strings.Contains(out, "OTHER_PORT_LEAKED") {
 		t.Errorf("non-proxy localhost port connect succeeded under EgressAllowlist: err=%v out=%q", oErr, out)
 	}
+}
+
+func TestWorkspaceSpecFailClosedEgressDefaultsAndValidation(t *testing.T) {
+	// Zero-value WorkspaceSpec (only WorktreeRoot set) must fail closed on both macOS and Linux.
+	zeroSpec := WorkspaceSpec{WorktreeRoot: "/tmp/work"}
+
+	profile, err := BuildSeatbeltProfile(zeroSpec)
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile(zero-value): %v", err)
+	}
+	if !strings.Contains(profile, "(deny network*)") {
+		t.Fatalf("zero-value Seatbelt profile must emit (deny network*):\n%s", profile)
+	}
+	if strings.Contains(profile, "(allow network-outbound") {
+		t.Fatalf("zero-value Seatbelt profile must not allow outbound network:\n%s", profile)
+	}
+
+	bwrapArgs, err := BuildBwrapArgs(zeroSpec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(zero-value): %v", err)
+	}
+	if !slices.Contains(bwrapArgs, "--unshare-net") {
+		t.Fatalf("zero-value bwrap args must include --unshare-net: %v", bwrapArgs)
+	}
+
+	// Explicit EgressOpen omits network denial on both macOS and Linux.
+	openSpec := WorkspaceSpec{WorktreeRoot: "/tmp/work", EgressMode: EgressOpen}
+	openProfile, err := BuildSeatbeltProfile(openSpec)
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile(EgressOpen): %v", err)
+	}
+	if strings.Contains(openProfile, "(deny network*)") {
+		t.Fatalf("EgressOpen Seatbelt profile should not emit (deny network*):\n%s", openProfile)
+	}
+	openBwrap, err := BuildBwrapArgs(openSpec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(EgressOpen): %v", err)
+	}
+	if slices.Contains(openBwrap, "--unshare-net") {
+		t.Fatalf("EgressOpen bwrap args should not include --unshare-net: %v", openBwrap)
+	}
+
+	// Unknown egress mode and invalid ports must error on both macOS and Linux.
+	badSpecs := []WorkspaceSpec{
+		{WorktreeRoot: "/tmp/work", EgressMode: EgressMode("bogus")},
+		{WorktreeRoot: "/tmp/work", ProxyPort: -1},
+		{WorktreeRoot: "/tmp/work", ProxyPort: 65536},
+	}
+	for _, spec := range badSpecs {
+		if _, err := BuildSeatbeltProfile(spec); err == nil {
+			t.Errorf("BuildSeatbeltProfile(%+v) succeeded, want error", spec)
+		}
+		if _, err := BuildBwrapArgs(spec); err == nil {
+			t.Errorf("BuildBwrapArgs(%+v) succeeded, want error", spec)
+		}
+	}
+}
+
+func TestBwrapAllowlistKeepsUnshareNetAndMountsOnlyProxySocket(t *testing.T) {
+	// Even when ProxyPort > 0, Linux bwrap MUST keep --unshare-net enabled.
+	portOnlySpec := WorkspaceSpec{
+		WorktreeRoot: "/tmp/work",
+		EgressMode:   EgressAllowlist,
+		ProxyPort:    18080,
+	}
+	portOnlyArgs, err := BuildBwrapArgs(portOnlySpec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(portOnly): %v", err)
+	}
+	if !slices.Contains(portOnlyArgs, "--unshare-net") {
+		t.Fatalf("bwrap EgressAllowlist with ProxyPort > 0 must keep --unshare-net: %v", portOnlyArgs)
+	}
+
+	// With ProxySocketPath, bwrap mounts only that socket and keeps --unshare-net.
+	sockPath := "/tmp/manvi-px-unit/p.sock"
+	bridgeSpec := WorkspaceSpec{
+		WorktreeRoot:    "/tmp/work",
+		EgressMode:      EgressAllowlist,
+		ProxySocketPath: sockPath,
+	}
+	bridgeArgs, err := BuildBwrapArgs(bridgeSpec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(bridge): %v", err)
+	}
+	if !slices.Contains(bridgeArgs, "--unshare-net") {
+		t.Fatalf("bwrap EgressAllowlist with ProxySocketPath must keep --unshare-net: %v", bridgeArgs)
+	}
+	joined := strings.Join(bridgeArgs, " ")
+	wantBind := "--bind " + sockPath + " " + sockPath
+	if !strings.Contains(joined, wantBind) {
+		t.Fatalf("bwrap args missing %q in: %s", wantBind, joined)
+	}
+	if strings.Contains(joined, "--bind /tmp/manvi-px-unit /tmp/manvi-px-unit") {
+		t.Fatalf("bwrap args must mount only the socket file, not its parent dir: %s", joined)
+	}
+
+	// WrapWithBwrap wraps argv with the in-namespace loopback forwarder.
+	wrapped, err := WrapWithBwrap(bridgeSpec, []string{"sh", "-c", "echo ok"}, func() (string, error) {
+		return BwrapPath, nil
+	})
+	if err != nil {
+		t.Fatalf("WrapWithBwrap(bridge): %v", err)
+	}
+	sepIdx := slices.Index(wrapped, "--")
+	if sepIdx < 0 || sepIdx+4 >= len(wrapped) {
+		t.Fatalf("unexpected wrapped argv: %v", wrapped)
+	}
+	inner := wrapped[sepIdx+1:]
+	if inner[1] != "-c" || inner[3] != sockPath || !slices.Equal(inner[4:], []string{"sh", "-c", "echo ok"}) {
+		t.Fatalf("inner bridged argv = %v, want [<python3> -c <script> %s sh -c echo ok]", inner, sockPath)
+	}
+
+	// Under EgressDenyAll, ProxySocketPath is never mounted and argv is never bridged.
+	denySpec := WorkspaceSpec{
+		WorktreeRoot:    "/tmp/work",
+		EgressMode:      EgressDenyAll,
+		ProxySocketPath: sockPath,
+	}
+	denyWrapped, err := WrapWithBwrap(denySpec, []string{"sh", "-c", "true"}, func() (string, error) {
+		return BwrapPath, nil
+	})
+	if err != nil {
+		t.Fatalf("WrapWithBwrap(deny): %v", err)
+	}
+	if strings.Contains(strings.Join(denyWrapped, " "), sockPath) {
+		t.Fatalf("EgressDenyAll must not mount or reference ProxySocketPath: %v", denyWrapped)
+	}
+
+	// Relative ProxySocketPath must fail closed.
+	if _, err := BuildBwrapArgs(WorkspaceSpec{
+		WorktreeRoot:    "/tmp/work",
+		EgressMode:      EgressAllowlist,
+		ProxySocketPath: "relative/p.sock",
+	}); err == nil {
+		t.Fatal("expected error for relative ProxySocketPath")
+	}
+}
+
+func TestHostBrokerMaskArgs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skipf("symlink fixture test skipped on windows")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const uid = 1001
+	runUserDir := filepath.Join(root, "run", "user", strconv.Itoa(uid))
+	runDbusDir := filepath.Join(root, "run", "dbus")
+	varDir := filepath.Join(root, "var")
+	for _, d := range []string{runUserDir, runDbusDir, varDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dockerSock := filepath.Join(root, "run", "docker.sock")
+	if err := os.WriteFile(dockerSock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Mirror Linux /var/run -> ../run so docker.sock is reached via both paths and deduplicated.
+	if err := os.Symlink("../run", filepath.Join(varDir, "run")); err != nil {
+		t.Fatal(err)
+	}
+
+	args := hostBrokerMaskArgs(root, uid)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--tmpfs " + runUserDir,
+		"--tmpfs " + runDbusDir,
+		"--ro-bind /dev/null " + dockerSock,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("hostBrokerMaskArgs missing %q in: %s", want, joined)
+		}
+	}
+	if count := strings.Count(joined, dockerSock); count != 1 {
+		t.Errorf("expected docker.sock to be masked once after symlink deduplication, got %d in: %s", count, joined)
+	}
+
+	// Nonexistent paths must be skipped cleanly.
+	emptyRoot := t.TempDir()
+	if emptyArgs := hostBrokerMaskArgs(emptyRoot, uid); len(emptyArgs) != 0 {
+		t.Errorf("expected no mask args for empty root, got %v", emptyArgs)
+	}
+}
+
+func TestEgressPolicyEvaluationAndBlockedIPs(t *testing.T) {
+	allowPolicy := EgressPolicy{
+		Mode:           EgressAllowlist,
+		AllowedDomains: []string{"api.anthropic.com", "*.github.com"},
+		DenyRawIPs:     true,
+	}
+	hostCases := []struct {
+		policy EgressPolicy
+		host   string
+		want   EgressDecision
+	}{
+		// Fail-closed zero-value and explicit deny-all policies.
+		{EgressPolicy{}, "api.anthropic.com", DecisionBlockedDenyAll},
+		{EgressPolicy{Mode: EgressDenyAll}, "api.anthropic.com", DecisionBlockedDenyAll},
+		// Allowlist matching (exact, case-insensitive, trailing dot, wildcard).
+		{allowPolicy, "api.anthropic.com", DecisionAllowed},
+		{allowPolicy, "API.ANTHROPIC.COM.", DecisionAllowed},
+		{allowPolicy, "github.com", DecisionAllowed},
+		{allowPolicy, "raw.github.com", DecisionAllowed},
+		{allowPolicy, "evil-github.com", DecisionBlockedAllowlist},
+		{allowPolicy, "example.com", DecisionBlockedAllowlist},
+		// Raw IP and local host encodings blocked when DenyRawIPs is true.
+		{allowPolicy, "1.1.1.1", DecisionBlockedRawIP},
+		{allowPolicy, "[2606:4700:4700::1111]", DecisionBlockedRawIP},
+		{allowPolicy, "127.0.0.1", DecisionBlockedRawIP},
+		{allowPolicy, "localhost", DecisionBlockedRawIP},
+		{allowPolicy, "api.localhost", DecisionBlockedRawIP},
+		{allowPolicy, "2130706433", DecisionBlockedRawIP},
+		{allowPolicy, "0x7f000001", DecisionBlockedRawIP},
+		{allowPolicy, "127.1", DecisionBlockedRawIP},
+		{allowPolicy, "0177.0.0.1", DecisionBlockedRawIP},
+		// Cloud metadata endpoints blocked unconditionally even under EgressOpen + DenyRawIPs=false.
+		{EgressPolicy{Mode: EgressOpen, DenyRawIPs: false}, "169.254.169.254", DecisionBlockedMetadataSSRF},
+		{EgressPolicy{Mode: EgressOpen, DenyRawIPs: false}, "100.100.100.200", DecisionBlockedMetadataSSRF},
+		{EgressPolicy{Mode: EgressOpen, DenyRawIPs: false}, "metadata.google.internal", DecisionBlockedMetadataSSRF},
+		{EgressPolicy{Mode: EgressOpen, DenyRawIPs: false}, "metadata.goog", DecisionBlockedMetadataSSRF},
+		{EgressPolicy{Mode: EgressOpen, DenyRawIPs: false}, "metadata.azure.internal", DecisionBlockedMetadataSSRF},
+		{EgressPolicy{Mode: EgressOpen, DenyRawIPs: false}, "[fd00:ec2::254]", DecisionBlockedMetadataSSRF},
+		// Empty host rejected as invalid.
+		{allowPolicy, "", DecisionBlockedInvalid},
+	}
+	for _, tc := range hostCases {
+		if got := EvaluateEgressHost(tc.policy, tc.host); got != tc.want {
+			t.Errorf("EvaluateEgressHost(%+v, %q) = %q, want %q", tc.policy, tc.host, got, tc.want)
+		}
+	}
+
+	blockedIPs := []string{
+		"0.0.0.0",
+		"10.0.0.1",
+		"100.64.0.1",
+		"100.100.100.200",
+		"127.0.0.1",
+		"169.254.169.254",
+		"172.16.0.1",
+		"172.31.255.254",
+		"192.168.1.1",
+		"198.18.0.1",
+		"224.0.0.1",
+		"255.255.255.255",
+		"::",
+		"::1",
+		"fe80::1",
+		"fc00::1",
+		"fd00:ec2::254",
+		"::ffff:127.0.0.1",
+		"::ffff:169.254.169.254",
+		"64:ff9b::10.0.0.1",
+		"2002:c0a8:0101::1",
+		"ff02::1",
+	}
+	for _, raw := range blockedIPs {
+		addr := netip.MustParseAddr(raw)
+		if !IsBlockedResolvedIP(addr) {
+			t.Errorf("IsBlockedResolvedIP(%s) = false, want true", raw)
+		}
+	}
+
+	allowedIPs := []string{
+		"1.1.1.1",
+		"8.8.8.8",
+		"93.184.216.34",
+		"172.32.0.1",
+		"100.128.0.1",
+		"2606:4700:4700::1111",
+	}
+	for _, raw := range allowedIPs {
+		addr := netip.MustParseAddr(raw)
+		if IsBlockedResolvedIP(addr) {
+			t.Errorf("IsBlockedResolvedIP(%s) = true, want false", raw)
+		}
+	}
+}
+
+func TestEgressProxyHTTPAndConnectEnforcement(t *testing.T) {
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "HTTP_UPSTREAM_OK:"+r.URL.Path)
+	}))
+	defer httpSrv.Close()
+	httpAddr := httpSrv.Listener.Addr().(*net.TCPAddr)
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "TLS_CONNECT_OK:"+r.URL.Path)
+	}))
+	defer tlsSrv.Close()
+	tlsAddr := tlsSrv.Listener.Addr().(*net.TCPAddr)
+
+	policy := EgressPolicy{
+		Mode:           EgressAllowlist,
+		AllowedDomains: []string{"allowed.test", "rebind-private.test", "rebind-meta.test"},
+		DenyRawIPs:     true,
+	}
+	resolver := func(_ context.Context, host string) ([]netip.Addr, error) {
+		switch strings.ToLower(host) {
+		case "allowed.test":
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		case "rebind-private.test":
+			return []netip.Addr{netip.MustParseAddr("10.0.0.5")}, nil
+		case "rebind-meta.test":
+			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		default:
+			return nil, fmt.Errorf("unexpected lookup for %s", host)
+		}
+	}
+
+	proxy, err := startEgressProxyWithOptions(t.Context(), policy, egressProxyOptions{
+		resolver:             resolver,
+		allowLoopbackForTest: true,
+	})
+	if err != nil {
+		t.Fatalf("startEgressProxyWithOptions: %v", err)
+	}
+	defer func() { _ = proxy.Close() }()
+
+	proxyURL, err := url.Parse(proxy.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Plain HTTP to allowlisted domain succeeds.
+	httpClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := httpClient.Get(fmt.Sprintf("http://allowed.test:%d/ping", httpAddr.Port))
+	if err != nil {
+		t.Fatalf("proxied HTTP GET to allowlisted domain failed: %v", err)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "HTTP_UPSTREAM_OK:/ping" {
+		t.Fatalf("proxied HTTP GET = %d %q, want 200 HTTP_UPSTREAM_OK:/ping", resp.StatusCode, body)
+	}
+
+	// 2. HTTPS CONNECT tunnel to allowlisted domain passes end-to-end encrypted.
+	tlsTransport := tlsSrv.Client().Transport.(*http.Transport).Clone()
+	tlsTransport.Proxy = http.ProxyURL(proxyURL)
+	tlsTransport.TLSClientConfig.ServerName = "127.0.0.1"
+	tlsClient := &http.Client{Transport: tlsTransport, Timeout: 5 * time.Second}
+	tResp, err := tlsClient.Get(fmt.Sprintf("https://allowed.test:%d/tls", tlsAddr.Port))
+	if err != nil {
+		t.Fatalf("proxied HTTPS CONNECT to allowlisted domain failed: %v", err)
+	}
+	tBody, _ := io.ReadAll(io.LimitReader(tResp.Body, 4096))
+	_ = tResp.Body.Close()
+	if tResp.StatusCode != http.StatusOK || string(tBody) != "TLS_CONNECT_OK:/tls" {
+		t.Fatalf("proxied HTTPS CONNECT = %d %q, want 200 TLS_CONNECT_OK:/tls", tResp.StatusCode, tBody)
+	}
+
+	// 3. Blocked targets (non-allowlisted domain, literal raw IP, cloud metadata, DNS rebinding).
+	blockedURLs := []string{
+		fmt.Sprintf("http://blocked.test:%d/", httpAddr.Port),
+		"http://93.184.216.34/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		fmt.Sprintf("http://rebind-private.test:%d/", httpAddr.Port),
+		fmt.Sprintf("http://rebind-meta.test:%d/", httpAddr.Port),
+	}
+	for _, u := range blockedURLs {
+		r, rErr := httpClient.Get(u)
+		if rErr != nil {
+			t.Fatalf("GET %s transport error: %v", u, rErr)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Errorf("GET %s status = %d, want 403 Forbidden", u, r.StatusCode)
+		}
+	}
+
+	// 4. CONNECT to raw IP, metadata, and DNS-rebinding targets returns 403.
+	for _, target := range []string{
+		"93.184.216.34:443",
+		"169.254.169.254:443",
+		"rebind-private.test:443",
+		"rebind-meta.test:443",
+	} {
+		status := rawProxyRequestStatus(t, proxy.Addr(), "CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n\r\n")
+		if status != http.StatusForbidden {
+			t.Errorf("CONNECT %s status = %d, want 403 Forbidden", target, status)
+		}
+	}
+
+	// 5. Production-default proxy (allowLoopbackForTest=false) blocks DNS answers resolving to loopback.
+	prodProxy, err := startEgressProxyWithOptions(t.Context(), EgressPolicy{
+		Mode:           EgressAllowlist,
+		AllowedDomains: []string{"loopback.test"},
+		DenyRawIPs:     true,
+	}, egressProxyOptions{
+		resolver: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("startEgressProxyWithOptions(prod): %v", err)
+	}
+	defer func() { _ = prodProxy.Close() }()
+	if status := rawProxyRequestStatus(t, prodProxy.Addr(), fmt.Sprintf("GET http://loopback.test:%d/ HTTP/1.1\r\nHost: loopback.test\r\n\r\n", httpAddr.Port)); status != http.StatusForbidden {
+		t.Errorf("production proxy loopback DNS rebind status = %d, want 403 Forbidden", status)
+	}
+}
+
+func TestEgressProxyGuardrailsAndCleanShutdown(t *testing.T) {
+	// 1. Oversized request header (> 64 KiB) returns 431.
+	proxy, err := startEgressProxyWithOptions(t.Context(), EgressPolicy{
+		Mode: EgressDenyAll,
+	}, egressProxyOptions{
+		headTimeout:        200 * time.Millisecond,
+		maxConcurrentConns: 2,
+	})
+	if err != nil {
+		t.Fatalf("startEgressProxyWithOptions: %v", err)
+	}
+
+	oversized := "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Pad: " + strings.Repeat("A", maxRequestHeadBytes+1024) + "\r\n\r\n"
+	if status := rawProxyRequestStatus(t, proxy.Addr(), oversized); status != http.StatusRequestHeaderFieldsTooLarge {
+		t.Errorf("oversized header status = %d, want 431", status)
+	}
+
+	// 2. Stalled header read returns 408 Request Timeout.
+	stalledConn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(stalledConn, "GET http://example.com/ HTTP/1.1\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(stalledConn), nil)
+	_ = stalledConn.Close()
+	if err != nil {
+		t.Fatalf("reading 408 response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Errorf("stalled header status = %d, want 408", resp.StatusCode)
+	}
+
+	// 3. Concurrency cap rejects connections beyond maxConcurrentConns.
+	hold1, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hold1.Close() }()
+	hold2, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hold2.Close() }()
+	// Give the accept loop a moment to admit hold1 and hold2 into the semaphore.
+	time.Sleep(30 * time.Millisecond)
+	if status := rawProxyRequestStatus(t, proxy.Addr(), "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"); status != http.StatusServiceUnavailable {
+		t.Errorf("over-cap connection status = %d, want 503", status)
+	}
+
+	// 4. Close removes Unix socket file and exits all goroutines cleanly without leaks.
+	sockPath := proxy.UnixSocketPath()
+	if runtime.GOOS != "windows" {
+		if sockPath == "" {
+			t.Fatal("expected non-empty UnixSocketPath on unix")
+		}
+		if _, err := os.Stat(sockPath); err != nil {
+			t.Fatalf("expected Unix socket %s to exist before Close: %v", sockPath, err)
+		}
+	}
+	if err := proxy.Close(); err != nil {
+		t.Fatalf("proxy.Close(): %v", err)
+	}
+	if sockPath != "" {
+		if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+			t.Errorf("expected Unix socket %s to be removed after Close, stat err=%v", sockPath, err)
+		}
+		if _, err := os.Stat(filepath.Dir(sockPath)); !os.IsNotExist(err) {
+			t.Errorf("expected Unix socket dir to be removed after Close, stat err=%v", err)
+		}
+	}
+
+	// 5. Goroutine leak check across a fresh StartEgressProxy + Close cycle.
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	beforeG := runtime.NumGoroutine()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p2, err := StartEgressProxy(ctx, EgressPolicy{Mode: EgressDenyAll})
+	if err != nil {
+		cancel()
+		t.Fatalf("StartEgressProxy: %v", err)
+	}
+	p2Sock := p2.UnixSocketPath()
+	cancel()
+	if err := p2.Close(); err != nil {
+		t.Fatalf("p2.Close: %v", err)
+	}
+	if p2Sock != "" {
+		if _, err := os.Stat(p2Sock); !os.IsNotExist(err) {
+			t.Errorf("expected p2 socket %s removed after Close, err=%v", p2Sock, err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && runtime.NumGoroutine() > beforeG+1 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if afterG := runtime.NumGoroutine(); afterG > beforeG+1 {
+		t.Errorf("goroutine leak after StartEgressProxy/Close: before=%d after=%d", beforeG, afterG)
+	}
+}
+
+func TestNetnsBridgeForwarderEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skipf("Unix socket netns bridge test skipped on windows")
+	}
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "BRIDGED_OK:"+r.URL.Path)
+	}))
+	defer httpSrv.Close()
+	httpAddr := httpSrv.Listener.Addr().(*net.TCPAddr)
+
+	proxy, err := startEgressProxyWithOptions(t.Context(), EgressPolicy{
+		Mode:           EgressAllowlist,
+		AllowedDomains: []string{"allowed.test"},
+		DenyRawIPs:     true,
+	}, egressProxyOptions{
+		resolver: func(_ context.Context, host string) ([]netip.Addr, error) {
+			if strings.EqualFold(host, "allowed.test") {
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			}
+			return nil, fmt.Errorf("unexpected host %s", host)
+		},
+		allowLoopbackForTest: true,
+	})
+	if err != nil {
+		t.Fatalf("startEgressProxyWithOptions: %v", err)
+	}
+	defer func() { _ = proxy.Close() }()
+
+	// A. Pure-Go StartLoopbackBridge forwarding TCP -> Unix socket -> EgressProxy.
+	bridge, err := StartLoopbackBridge(t.Context(), proxy.UnixSocketPath())
+	if err != nil {
+		t.Fatalf("StartLoopbackBridge: %v", err)
+	}
+	defer func() { _ = bridge.Close() }()
+
+	bridgeURL, err := url.Parse(bridge.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(bridgeURL)},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := client.Get(fmt.Sprintf("http://allowed.test:%d/go-bridge", httpAddr.Port))
+	if err != nil {
+		t.Fatalf("Go loopback bridge GET failed: %v", err)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "BRIDGED_OK:/go-bridge" {
+		t.Fatalf("Go loopback bridge = %d %q, want 200 BRIDGED_OK:/go-bridge", resp.StatusCode, body)
+	}
+
+	// B. Python netns bridge wrapper script (used inside Linux bwrap --unshare-net).
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not installed, skipping Python netns bridge wrapper test: %v", err)
+	}
+	checkScript := fmt.Sprintf(`
+import os, urllib.request, urllib.error
+
+assert os.environ.get("HTTP_PROXY", "").startswith("http://127.0.0.1:"), os.environ.get("HTTP_PROXY")
+assert os.environ.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:"), os.environ.get("HTTPS_PROXY")
+
+with urllib.request.urlopen("http://allowed.test:%d/py-bridge", timeout=5) as r:
+    assert r.status == 200, r.status
+    data = r.read().decode()
+    assert data == "BRIDGED_OK:/py-bridge", data
+
+for blocked in ("http://blocked.test:%d/", "http://93.184.216.34/", "http://169.254.169.254/latest/meta-data/"):
+    try:
+        urllib.request.urlopen(blocked, timeout=5)
+        raise AssertionError("expected 403 for " + blocked)
+    except urllib.error.HTTPError as e:
+        assert e.code == 403, (blocked, e.code)
+
+print("PY_NETNS_BRIDGE_OK")
+`, httpAddr.Port, httpAddr.Port)
+
+	wrapped, err := WrapArgvWithNetnsBridge(proxy.UnixSocketPath(), []string{netnsBridgePythonLookup(), "-c", checkScript})
+	if err != nil {
+		t.Fatalf("WrapArgvWithNetnsBridge: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, wrapped[0], wrapped[1:]...) // #nosec G204 -- test runs fixed python3 bridge
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "PY_NETNS_BRIDGE_OK") {
+		t.Fatalf("Python netns bridge failed: err=%v out=%q", err, out)
+	}
+
+	// Verify child non-zero exit code is propagated verbatim.
+	exitWrapped, err := WrapArgvWithNetnsBridge(proxy.UnixSocketPath(), []string{"sh", "-c", "exit 42"})
+	if err != nil {
+		t.Fatalf("WrapArgvWithNetnsBridge(exit 42): %v", err)
+	}
+	exitCmd := exec.CommandContext(ctx, exitWrapped[0], exitWrapped[1:]...) // #nosec G204 -- test runs fixed python3 bridge
+	exitErr := exitCmd.Run()
+	var ee *exec.ExitError
+	if !errors.As(exitErr, &ee) || ee.ExitCode() != 42 {
+		t.Fatalf("expected exit code 42, got err=%v", exitErr)
+	}
+}
+
+func TestLinuxBwrapNetnsProxyBridgeLive(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("live bwrap netns test skipped on non-linux OS %s", runtime.GOOS)
+	}
+	if _, err := os.Stat(BwrapPath); err != nil {
+		t.Skipf("live bwrap netns test skipped: %s unavailable: %v", BwrapPath, err)
+	}
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelProbe()
+	if err := exec.CommandContext(probeCtx, BwrapPath, "--ro-bind", "/", "/", "--unshare-net", "--", "true").Run(); err != nil {
+		t.Skipf("live bwrap netns test skipped: unprivileged bwrap --unshare-net unavailable here: %v", err)
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree := filepath.Join(base, "wt")
+	tmpDir := filepath.Join(base, "tmp")
+	homeDir := filepath.Join(base, "home")
+	for _, d := range []string{worktree, tmpDir, homeDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "BWRAP_BRIDGED_OK")
+	}))
+	defer httpSrv.Close()
+	httpAddr := httpSrv.Listener.Addr().(*net.TCPAddr)
+
+	hostOnlyLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hostOnlyLn.Close() }()
+	_, hostOnlyPortStr, _ := net.SplitHostPort(hostOnlyLn.Addr().String())
+	go func() {
+		for {
+			c, aErr := hostOnlyLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_, _ = io.WriteString(c, "HOST_LOCALHOST_LEAKED\n")
+			_ = c.Close()
+		}
+	}()
+
+	proxy, err := startEgressProxyWithOptions(t.Context(), EgressPolicy{
+		Mode:           EgressAllowlist,
+		AllowedDomains: []string{"allowed.test"},
+		DenyRawIPs:     true,
+	}, egressProxyOptions{
+		resolver: func(_ context.Context, host string) ([]netip.Addr, error) {
+			if strings.EqualFold(host, "allowed.test") {
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			}
+			return nil, fmt.Errorf("unexpected host %s", host)
+		},
+		allowLoopbackForTest: true,
+	})
+	if err != nil {
+		t.Fatalf("startEgressProxyWithOptions: %v", err)
+	}
+	defer func() { _ = proxy.Close() }()
+
+	spec := WorkspaceSpec{
+		Provider:        "shell",
+		WorktreeRoot:    worktree,
+		TmpDir:          tmpDir,
+		HomeDir:         homeDir,
+		EgressMode:      EgressAllowlist,
+		ProxySocketPath: proxy.UnixSocketPath(),
+	}
+
+	script := fmt.Sprintf(`
+import socket, urllib.request, urllib.error
+
+# 1. Allowlisted domain succeeds via bridged proxy.
+with urllib.request.urlopen("http://allowed.test:%d/", timeout=5) as r:
+    assert r.status == 200 and r.read().decode() == "BWRAP_BRIDGED_OK"
+
+# 2. Non-allowlisted domain and metadata fail via proxy.
+for blocked in ("http://blocked.test:%d/", "http://169.254.169.254/latest/meta-data/"):
+    try:
+        urllib.request.urlopen(blocked, timeout=5)
+        raise AssertionError("expected 403 for " + blocked)
+    except urllib.error.HTTPError as e:
+        assert e.code == 403, (blocked, e.code)
+
+# 3. Direct host localhost port is unreachable inside --unshare-net.
+try:
+    s = socket.create_connection(("127.0.0.1", %s), timeout=1)
+    s.close()
+    raise AssertionError("host localhost port was reachable inside --unshare-net")
+except OSError:
+    pass
+
+# 4. Direct connect to 169.254.169.254 fails inside --unshare-net.
+try:
+    s = socket.create_connection(("169.254.169.254", 80), timeout=1)
+    s.close()
+    raise AssertionError("169.254.169.254 was reachable inside --unshare-net")
+except OSError:
+    pass
+
+print("BWRAP_LIVE_NETNS_OK")
+`, httpAddr.Port, httpAddr.Port, hostOnlyPortStr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	wrapped, err := WrapCommand(ctx, spec, []string{netnsBridgePythonLookup(), "-c", script})
+	if err != nil {
+		t.Fatalf("WrapCommand: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, wrapped[0], wrapped[1:]...) // #nosec G204 -- test runs fixed /usr/bin/bwrap
+	cmd.Dir = worktree
+	cmd.Env = SanitizedSandboxEnv(os.Environ())
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "BWRAP_LIVE_NETNS_OK") {
+		t.Fatalf("live bwrap netns bridge test failed: err=%v out=%q", err, out)
+	}
+}
+
+func rawProxyRequestStatus(t *testing.T, addr, rawReq string) int {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
 }

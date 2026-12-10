@@ -353,13 +353,20 @@ type WorkspaceSpec struct {
 	GitPointerFile bool
 	// EgressMode optionally configures egress handling explicitly
 	// (EgressDenyAll, EgressAllowlist, or EgressOpen). When empty, ProxyPort > 0
-	// implies allowlist mode and DenyNetwork implies deny-all mode.
+	// or ProxySocketPath != "" implies allowlist mode; otherwise zero-value
+	// WorkspaceSpec defaults fail-closed to EgressDenyAll.
 	EgressMode EgressMode
 	// DenyNetwork disables outbound networking (on Seatbelt via (deny network*),
 	// blocking Unix sockets as well; on Linux bwrap via --unshare-net).
+	// Retained for backwards compatibility; zero-value WorkspaceSpec already
+	// defaults to EgressDenyAll unless EgressOpen is set explicitly.
 	DenyNetwork bool
 	// ProxyPort, when > 0 on Seatbelt, limits outbound TCP to localhost:<ProxyPort>.
 	ProxyPort int
+	// ProxySocketPath, when non-empty on Linux bwrap under EgressAllowlist,
+	// bind-mounts only this per-session host Unix socket into the --unshare-net
+	// sandbox and wraps argv with an in-namespace loopback TCP-to-Unix forwarder.
+	ProxySocketPath string
 }
 
 // PrepareWorkspaceSpec resolves symlinks, git boundary paths (including
@@ -398,6 +405,14 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 			spec.HomeDir = realHome
 		} else {
 			spec.HomeDir = filepath.Clean(spec.HomeDir)
+		}
+	}
+
+	if spec.ProxySocketPath != "" {
+		if realSock, sErr := filepath.EvalSymlinks(spec.ProxySocketPath); sErr == nil {
+			spec.ProxySocketPath = realSock
+		} else {
+			spec.ProxySocketPath = filepath.Clean(spec.ProxySocketPath)
 		}
 	}
 
@@ -481,11 +496,23 @@ func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, err
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, 1+len(bwrapArgs)+1+len(argv))
+	egressMode, err := resolveEgressMode(spec)
+	if err != nil {
+		return nil, err
+	}
+	targetArgv := argv
+	if egressMode == EgressAllowlist && strings.TrimSpace(spec.ProxySocketPath) != "" {
+		bridged, bErr := WrapArgvWithNetnsBridge(spec.ProxySocketPath, argv)
+		if bErr != nil {
+			return nil, bErr
+		}
+		targetArgv = bridged
+	}
+	out := make([]string, 0, 1+len(bwrapArgs)+1+len(targetArgv))
 	out = append(out, launcher)
 	out = append(out, bwrapArgs...)
 	out = append(out, "--")
-	out = append(out, argv...)
+	out = append(out, targetArgv...)
 	return out, nil
 }
 
@@ -558,12 +585,13 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 		}
 	}
 
-	if spec.ProxyPort < 0 || spec.ProxyPort > 65535 {
-		return "", fmt.Errorf("sandbox: invalid proxy port %d", spec.ProxyPort)
+	egressMode, err := resolveEgressMode(spec)
+	if err != nil {
+		return "", err
 	}
 	// Network restriction: (deny network*) blocks TCP/UDP and Unix domain sockets
 	// (e.g. docker.sock, SSH_AUTH_SOCK) under both EgressDenyAll and EgressAllowlist.
-	switch spec.EgressMode {
+	switch egressMode {
 	case EgressDenyAll:
 		b.WriteString("(deny network*)\n")
 	case EgressAllowlist:
@@ -573,15 +601,6 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 		}
 	case EgressOpen:
 		// Open egress requested explicitly; leave networking unrestricted.
-	case "":
-		if spec.ProxyPort > 0 {
-			b.WriteString("(deny network*)\n")
-			b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
-		} else if spec.DenyNetwork {
-			b.WriteString("(deny network*)\n")
-		}
-	default:
-		return "", fmt.Errorf("sandbox: unknown egress mode %q", spec.EgressMode)
 	}
 
 	if b.Len() > maxProfileBytes {
@@ -597,6 +616,10 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	if spec.WorktreeRoot == "" {
 		return nil, errors.New("sandbox: worktree root is required for bwrap")
 	}
+	egressMode, err := resolveEgressMode(spec)
+	if err != nil {
+		return nil, err
+	}
 	args := []string{
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
@@ -606,6 +629,11 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	if spec.TmpDir != "" && spec.TmpDir != spec.WorktreeRoot {
 		args = append(args, "--bind", spec.TmpDir, spec.TmpDir)
 	}
+
+	// Mask host credential-broker Unix sockets (/run/user/<uid>, /run/dbus,
+	// /var/run/docker.sock, /run/docker.sock) so sandboxed children cannot reach
+	// host D-Bus, keyring, gpg-agent, or Docker sockets even under --ro-bind / /.
+	args = append(args, hostBrokerMaskArgs("/", os.Getuid())...)
 
 	// Mask existing sensitive $HOME directories (--tmpfs) and files (--ro-bind /dev/null).
 	for _, hpath := range protectedHomePaths(spec.HomeDir) {
@@ -656,11 +684,103 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		}
 	}
 
-	if spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0)) {
+	if egressMode == EgressAllowlist && strings.TrimSpace(spec.ProxySocketPath) != "" {
+		sockPath, sErr := validateProxySocketPath(spec.ProxySocketPath)
+		if sErr != nil {
+			return nil, sErr
+		}
+		args = append(args, "--bind", sockPath, sockPath)
+	}
+
+	if egressMode != EgressOpen {
 		args = append(args, "--unshare-net")
 	}
 	args = append(args, "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent")
 	return args, nil
+}
+
+// resolveEgressMode normalizes WorkspaceSpec egress settings fail-closed:
+//   - Invalid ProxyPort (< 0 or > 65535) and unknown EgressMode return an error.
+//   - EgressOpen must be requested explicitly.
+//   - When EgressMode is empty, ProxyPort > 0 or ProxySocketPath != "" selects
+//     EgressAllowlist; otherwise zero-value WorkspaceSpec defaults to EgressDenyAll.
+func resolveEgressMode(spec WorkspaceSpec) (EgressMode, error) {
+	if spec.ProxyPort < 0 || spec.ProxyPort > 65535 {
+		return "", fmt.Errorf("sandbox: invalid proxy port %d", spec.ProxyPort)
+	}
+	switch spec.EgressMode {
+	case EgressDenyAll:
+		return EgressDenyAll, nil
+	case EgressAllowlist:
+		return EgressAllowlist, nil
+	case EgressOpen:
+		return EgressOpen, nil
+	case "":
+		if spec.ProxyPort > 0 || strings.TrimSpace(spec.ProxySocketPath) != "" {
+			return EgressAllowlist, nil
+		}
+		return EgressDenyAll, nil
+	default:
+		return "", fmt.Errorf("sandbox: unknown egress mode %q", spec.EgressMode)
+	}
+}
+
+// hostBrokerMaskArgs returns bwrap mount flags hiding host credential-broker
+// Unix sockets under root ("/" in production; a fixture tree in tests):
+//   - --tmpfs over /run/user/<uid> and /run/dbus
+//   - --ro-bind /dev/null over /var/run/docker.sock and /run/docker.sock
+//
+// Symlinks (such as /var/run -> ../run) are resolved first so a single socket
+// is masked once. Nonexistent paths are skipped because bwrap cannot create
+// mount points under --ro-bind / /.
+func hostBrokerMaskArgs(root string, uid int) []string {
+	dirs := []string{
+		filepath.Join(root, "run", "user", strconv.Itoa(uid)),
+		filepath.Join(root, "run", "dbus"),
+	}
+	sockets := []string{
+		filepath.Join(root, "var", "run", "docker.sock"),
+		filepath.Join(root, "run", "docker.sock"),
+	}
+	seen := make(map[string]bool, len(dirs)+len(sockets))
+	var args []string
+	for _, dir := range dirs {
+		canon := canonicalizeExistingPath(dir)
+		if info, err := os.Stat(canon); err == nil && info.IsDir() && !seen[canon] {
+			seen[canon] = true
+			args = append(args, "--tmpfs", canon)
+		}
+	}
+	for _, sock := range sockets {
+		canon := canonicalizeExistingPath(sock)
+		if info, err := os.Stat(canon); err == nil && !info.IsDir() && !seen[canon] {
+			seen[canon] = true
+			args = append(args, "--ro-bind", "/dev/null", canon)
+		}
+	}
+	return args
+}
+
+func canonicalizeExistingPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return filepath.Clean(p)
+}
+
+func validateProxySocketPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("sandbox: proxy socket path must not be empty")
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("sandbox: proxy socket path contains NUL byte")
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("sandbox: proxy socket path %q must be absolute", raw)
+	}
+	return clean, nil
 }
 
 // FindSecretPaths enumerates repository paths matching policy.SecretPathPatterns.
