@@ -7,6 +7,7 @@ package main
 // FAIL on the w23-containment tip.
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -224,6 +225,48 @@ func TestZadvNonPreparingCommandsDoNotWriteThroughALinkedStateDir(t *testing.T) 
 				names = append(names, e.Name())
 			}
 			t.Errorf("manvi %v created %v through the linked state directory", args, names)
+		}
+	}
+}
+
+// manvi serve and non-leading help flags do not prepare the repository, so they
+// must succeed with empty stderr and leave a linked .devcouncil untouched even
+// when MANVI_HARNESS_INIT_ENABLED is unset.
+func TestZadvServeAndNonLeadingHelpSkipStateDirPrep(t *testing.T) {
+	unsetEnvForTest(t, "MANVI_HARNESS_INIT_ENABLED")
+	for _, tc := range []struct {
+		args     []string
+		wantExit int
+	}{
+		{[]string{"serve"}, 0},
+		{[]string{"serve", "help"}, 0},
+		{[]string{"serve", "--posture", "host", "--help"}, 0},
+		{[]string{"run", "--quiet", "--help"}, 0},
+		{[]string{"run", "--model", "x", "--help"}, 1},
+	} {
+		withClosedStdin(t)
+		root, outside := zadvTree(t)
+		restore := setProjectRootForTest(root)
+		t.Setenv("MANVI_STATE_DIR", "")
+		if err := os.Symlink(outside, filepath.Join(root, ".devcouncil")); err != nil {
+			restore()
+			t.Skip(err)
+		}
+		var out, notes bytes.Buffer
+		st := exitStatus(&out, &notes, tc.args)
+		restore()
+		if st != tc.wantExit {
+			t.Errorf("manvi %v exited %d, want %d (stdout=%q stderr=%q)", tc.args, st, tc.wantExit, out.String(), notes.String())
+		}
+		if tc.wantExit == 0 && notes.Len() != 0 {
+			t.Errorf("manvi %v wrote unexpected stderr: %q", tc.args, notes.String())
+		}
+		if es, _ := os.ReadDir(outside); len(es) != 0 {
+			names := make([]string, 0, len(es))
+			for _, e := range es {
+				names = append(names, e.Name())
+			}
+			t.Errorf("manvi %v created %v through the linked state directory", tc.args, names)
 		}
 	}
 }
