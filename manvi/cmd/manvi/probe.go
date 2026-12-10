@@ -15,7 +15,14 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 )
 
-// probe makes one real request against a provider.
+type probeTurnResult struct {
+	response llm.Response
+	text     string
+	kinds    map[llm.ChunkKind]int
+	elapsed  time.Duration
+}
+
+// probe makes a live wire-contract check against a provider.
 //
 // It exists because of a gap that no amount of local testing closes. The three
 // adapters are tested against scripted servers that replay captured event
@@ -75,6 +82,10 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 		}
 	}
 
+	return probeProvider(ctx, out, provider, name, model, effort, secret)
+}
+
+func probeProvider(ctx context.Context, out io.Writer, provider llm.Provider, name, model, effort string, secret credentials.Secret) error {
 	// The probe offers a tool, and this is the point of it.
 	//
 	// It used to send text only, so it validated the text path and returned a
@@ -96,7 +107,7 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 		// Deliberately trivial and deterministic. The probe is asking whether
 		// the wire contract holds, not whether the model is any good, and a
 		// long generation makes it slower and dearer for no extra signal.
-		System: "You verify tool calling. Call manvi_probe_echo with the word \"ok\". Call the tool; do not answer in prose.",
+		System: "You verify tool calling. First call manvi_probe_echo with the word \"ok\". Once you receive the tool result, reply in prose with the echoed word.",
 		Messages: []llm.Message{{
 			Role:    llm.RoleUser,
 			Content: []llm.ContentBlock{llm.TextBlock{Text: `Call manvi_probe_echo with word="ok".`}},
@@ -124,44 +135,20 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout(name))
 	defer cancel()
 
-	started := time.Now()
-	stream, err := provider.Stream(ctx, req)
-	if err != nil {
-		return fmt.Errorf("the request was refused before any content arrived: %w", err)
-	}
-	defer stream.Close()
-
 	// A scrubber armed with this run's credential, because a provider that
 	// echoes the key back inside an error body would otherwise print it to the
 	// terminal — which is where an operator copies from when filing a bug.
 	scrubber := credentials.NewScrubber()
 	scrubber.Watch(secret)
 
-	var text strings.Builder
-	kinds := map[llm.ChunkKind]int{}
-	for {
-		chunk, err := stream.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("the stream failed after %d chunk(s): %s",
-				total(kinds), scrubber.Clean(err.Error()))
-		}
-		kinds[chunk.Kind]++
-		if chunk.Kind == llm.ChunkText {
-			text.WriteString(chunk.Text)
-		}
-	}
-
-	response, err := stream.Response()
+	turn1, err := runProbeTurn(ctx, provider, req, scrubber, "")
 	if err != nil {
-		return fmt.Errorf("the stream did not settle: %s", scrubber.Clean(err.Error()))
+		return err
 	}
-	elapsed := time.Since(started)
+	response := turn1.response
 
 	calls := response.Message.ToolCalls()
-	_, _ = fmt.Fprintf(out, "  reply        %q\n", scrubber.Clean(strings.TrimSpace(text.String())))
+	_, _ = fmt.Fprintf(out, "  reply        %q\n", scrubber.Clean(strings.TrimSpace(turn1.text)))
 	if len(req.Tools) > 0 {
 		switch {
 		case len(calls) == 0:
@@ -172,9 +159,12 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 			// out of the message text. That works, but it is a misconfigured
 			// server and it will keep costing correctness elsewhere.
 			_, _ = fmt.Fprintf(out, "  tool call    %s (recovered by the harness from %s text — "+
-				"the server did not parse it)\n", calls[0].Name, response.Decoding.FallbackFormat)
+				"the server did not parse it)\n", scrubber.Clean(calls[0].Name), response.Decoding.FallbackFormat)
 		default:
-			_, _ = fmt.Fprintf(out, "  tool call    %s (parsed by the server)\n", calls[0].Name)
+			_, _ = fmt.Fprintf(out, "  tool call    %s (parsed by the server)\n", scrubber.Clean(calls[0].Name))
+		}
+		if len(calls) > 0 {
+			_, _ = fmt.Fprintf(out, "  tool args    %s\n", scrubber.Clean(strings.TrimSpace(string(calls[0].Arguments))))
 		}
 	}
 	if response.Usage.CacheReuse() >= 0 {
@@ -191,7 +181,7 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 	if response.Usage.ReasoningTokens > 0 {
 		_, _ = fmt.Fprintf(out, " / %d reasoning", response.Usage.ReasoningTokens)
 	}
-	_, _ = fmt.Fprintf(out, "\n  chunks       %s\n  elapsed      %s\n\n", describe(kinds), elapsed.Round(time.Millisecond))
+	_, _ = fmt.Fprintf(out, "\n  chunks       %s\n  elapsed      %s\n\n", describe(turn1.kinds), turn1.elapsed.Round(time.Millisecond))
 
 	// The checks that make this a verdict rather than a transcript.
 	var complaints []string
@@ -207,6 +197,8 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 				"at all. Unset it for this server",
 			flags.LLMLocalAssumePrefill))
 	}
+	var echoedWord string
+	validToolCall := false
 	if len(req.Tools) > 0 {
 		if len(calls) == 0 {
 			complaints = append(complaints,
@@ -214,6 +206,14 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 					"Either the server does not implement tool calling for this model, or it is "+
 					"emitting calls in a shape neither it nor this harness parses — in which case "+
 					"an agent turn will end reporting success with no work done")
+		} else {
+			word, complaint := validateProbeCall(calls[0], probeTool.Name, scrubber)
+			if complaint != "" {
+				complaints = append(complaints, complaint)
+			} else {
+				echoedWord = word
+				validToolCall = true
+			}
 		}
 		if response.Decoding.FallbackFormat != "" {
 			complaints = append(complaints,
@@ -221,14 +221,14 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 					"parsing tool calls for this model. Start it with the tool parser its chat "+
 					"template needs; the harness can compensate but should not have to")
 		}
-	} else if strings.TrimSpace(text.String()) == "" {
+	} else if strings.TrimSpace(turn1.text) == "" {
 		complaints = append(complaints,
 			"no text arrived; the decoder saw a stream but produced nothing, which is what a shape change looks like")
 	}
 	if len(response.Malformed) > 0 {
 		complaints = append(complaints, fmt.Sprintf(
 			"%d tool call(s) could not be reconstructed: %s",
-			len(response.Malformed), response.Malformed[0].Reason))
+			len(response.Malformed), scrubber.Clean(response.Malformed[0].Reason)))
 	}
 	if response.Usage.InputTokens == 0 && response.Usage.OutputTokens == 0 {
 		if name == local.Name {
@@ -246,6 +246,57 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 		complaints = append(complaints,
 			"the stop reason did not map to a known value; this adapter's mapping is out of date")
 	}
+
+	if len(req.Tools) > 0 && validToolCall {
+		history := []llm.Message{
+			req.Messages[0],
+			response.Message,
+			{
+				Role: llm.RoleUser,
+				Content: []llm.ContentBlock{
+					llm.ToolResultBlock{
+						ToolCallID: calls[0].ID,
+						Content:    []llm.ContentBlock{llm.TextBlock{Text: echoedWord}},
+					},
+				},
+			},
+		}
+		prepared, _ := llm.PrepareHistoryFor(history, provider, model)
+		req2 := req
+		req2.Messages = prepared
+
+		turn2, err := runProbeTurn(ctx, provider, req2, scrubber, "turn 2 ")
+		if err != nil {
+			return err
+		}
+		resp2 := turn2.response
+		reply2 := strings.TrimSpace(turn2.text)
+		if reply2 == "" {
+			reply2 = strings.TrimSpace(resp2.Message.Text())
+		}
+		_, _ = fmt.Fprintf(out, "  tool result  %q\n", scrubber.Clean(reply2))
+		_, _ = fmt.Fprintf(out, "  stop reason  %s\n", resp2.StopReason)
+		_, _ = fmt.Fprintf(out, "  usage        %d in / %d out", resp2.Usage.InputTokens, resp2.Usage.OutputTokens)
+		if resp2.Usage.ReasoningTokens > 0 {
+			_, _ = fmt.Fprintf(out, " / %d reasoning", resp2.Usage.ReasoningTokens)
+		}
+		_, _ = fmt.Fprintf(out, "\n  chunks       %s\n  elapsed      %s\n\n", describe(turn2.kinds), turn2.elapsed.Round(time.Millisecond))
+
+		if reply2 == "" {
+			complaints = append(complaints,
+				"turn 2: no assistant text arrived after the tool result; the server did not complete the tool-result round-trip")
+		}
+		if len(resp2.Malformed) > 0 {
+			complaints = append(complaints, fmt.Sprintf(
+				"turn 2: %d tool call(s) could not be reconstructed: %s",
+				len(resp2.Malformed), scrubber.Clean(resp2.Malformed[0].Reason)))
+		}
+		if resp2.StopReason == llm.StopOther {
+			complaints = append(complaints,
+				"turn 2: the stop reason did not map to a known value; this adapter's mapping is out of date")
+		}
+	}
+
 	if len(complaints) > 0 {
 		for _, c := range complaints {
 			_, _ = fmt.Fprintf(out, "  PROBLEM      %s\n", c)
@@ -255,6 +306,78 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 
 	_, _ = fmt.Fprintf(out, "  OK — %s's live wire contract matches what this adapter was built against\n", name)
 	return nil
+}
+
+func runProbeTurn(ctx context.Context, provider llm.Provider, req llm.Request, scrubber *credentials.Scrubber, prefix string) (probeTurnResult, error) {
+	started := time.Now()
+	stream, err := provider.Stream(ctx, req)
+	if err != nil {
+		return probeTurnResult{}, fmt.Errorf("%sthe request was refused before any content arrived: %s",
+			prefix, scrubber.Clean(err.Error()))
+	}
+	defer stream.Close()
+
+	var text strings.Builder
+	kinds := map[llm.ChunkKind]int{}
+	for {
+		chunk, err := stream.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return probeTurnResult{}, fmt.Errorf("%sthe stream failed after %d chunk(s): %s",
+				prefix, total(kinds), scrubber.Clean(err.Error()))
+		}
+		kinds[chunk.Kind]++
+		if chunk.Kind == llm.ChunkText {
+			text.WriteString(chunk.Text)
+		}
+	}
+
+	response, err := stream.Response()
+	if err != nil {
+		return probeTurnResult{}, fmt.Errorf("%sthe stream did not settle: %s",
+			prefix, scrubber.Clean(err.Error()))
+	}
+
+	return probeTurnResult{
+		response: response,
+		text:     text.String(),
+		kinds:    kinds,
+		elapsed:  time.Since(started),
+	}, nil
+}
+
+func validateProbeCall(call llm.ToolCallBlock, expectedName string, scrubber *credentials.Scrubber) (string, string) {
+	if call.Name != expectedName {
+		return "", fmt.Sprintf(
+			"the tool call named %q instead of %q; the server or model did not honour the offered tool schema",
+			scrubber.Clean(call.Name), expectedName)
+	}
+	var args map[string]any
+	if err := json.Unmarshal(call.Arguments, &args); err != nil || args == nil {
+		return "", fmt.Sprintf(
+			"tool call %q arguments did not decode as a JSON object: %s",
+			expectedName, scrubber.Clean(strings.TrimSpace(string(call.Arguments))))
+	}
+	rawWord, ok := args["word"]
+	if !ok {
+		return "", fmt.Sprintf(
+			"tool call %q is missing required string argument \"word\" (got %s)",
+			expectedName, scrubber.Clean(strings.TrimSpace(string(call.Arguments))))
+	}
+	word, ok := rawWord.(string)
+	if !ok {
+		return "", fmt.Sprintf(
+			"tool call %q argument \"word\" must be a string (got %s)",
+			expectedName, scrubber.Clean(strings.TrimSpace(string(call.Arguments))))
+	}
+	if strings.TrimSpace(word) == "" {
+		return "", fmt.Sprintf(
+			"tool call %q argument \"word\" must be a non-empty string (got %s)",
+			expectedName, scrubber.Clean(strings.TrimSpace(string(call.Arguments))))
+	}
+	return word, ""
 }
 
 // adapterFor builds one provider adapter and names a default model to probe.
