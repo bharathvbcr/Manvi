@@ -60,6 +60,18 @@ type Adapter struct {
 // with a proxy that does check.
 func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 	cfg = cfg.withDefaults()
+	headerTimeout := cfg.HeaderTimeout
+	if headerTimeout == 0 {
+		if cfg.StallTimeout < 0 {
+			headerTimeout = -1
+		} else {
+			effectiveStall := cfg.StallTimeout
+			if effectiveStall == 0 {
+				effectiveStall = openaicompat.DefaultStallTimeout
+			}
+			headerTimeout = transport.FirstTokenBudget(effectiveStall)
+		}
+	}
 	a := &Adapter{cfg: cfg, now: time.Now}
 	a.Adapter = openaicompat.New(openaicompat.Options{
 		Name:             Name,
@@ -73,6 +85,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		// built this flag and the catalogue agree.
 		SendReasoningEffort:    cfg.SupportsReasoning,
 		StallTimeout:           cfg.StallTimeout,
+		HeaderTimeout:          headerTimeout,
 		AssumeReasoningPrefill: cfg.AssumeReasoningPrefill,
 		// A local server is the one place a tool call can be left in the text:
 		// it is only as good as the tool-call parser it was launched with. A
@@ -102,6 +115,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 			return h, nil
 		},
 	})
+	a.Adapter.Client().NoRetryHeaderTimeout = true
 	return a
 }
 

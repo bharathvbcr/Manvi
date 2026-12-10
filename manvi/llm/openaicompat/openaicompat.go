@@ -100,9 +100,10 @@ type Options struct {
 	// Response.Decoding.FallbackFormat.
 	TextToolFallback bool
 	// HeaderTimeout bounds the wait for response headers: zero keeps the
-	// transport's default for the endpoint (see transport.Client), negative
-	// disables the bound. It is a time-to-first-byte limit and never cuts off a
-	// stream that is already flowing.
+	// transport's default for the endpoint (see transport.Client) unless
+	// StallTimeout is negative (which disables both), and negative disables
+	// the bound. It is a time-to-first-byte limit and never cuts off a stream
+	// that is already flowing.
 	HeaderTimeout time.Duration
 
 	// stallClock drives the stall watchdog. Unexported because production has
@@ -179,7 +180,7 @@ func New(opts Options) *Adapter {
 	switch {
 	case opts.HeaderTimeout > 0:
 		client.ResponseHeaderTimeout = opts.HeaderTimeout
-	case opts.HeaderTimeout < 0:
+	case opts.HeaderTimeout < 0, opts.HeaderTimeout == 0 && opts.StallTimeout < 0:
 		client.ResponseHeaderTimeout = 0
 	}
 	return &Adapter{opts: opts, client: client}
