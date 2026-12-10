@@ -37,6 +37,12 @@ type Options struct {
 	// `agy acp --include-default-customizations=false`) that accept per-session
 	// MCP definitions during session creation and resumption.
 	McpServers []McpServer
+	// MaxTurns, when > 0, caps the number of agentic turns the provider CLI may
+	// execute (e.g. Claude Code's --max-turns).
+	MaxTurns int
+	// MaxBudgetUSD, when > 0, caps the cumulative dollar spend the provider CLI
+	// may incur (e.g. Claude Code's --max-budget-usd).
+	MaxBudgetUSD float64
 }
 
 // McpEnvVar is a single environment variable passed to an explicit ACP MCP server.
@@ -205,6 +211,12 @@ type Event struct {
 	// awaiting a person.
 	CancelledID string
 	Tools       []Tool
+	// CostUSD carries the provider-reported cumulative turn cost in US dollars
+	// when reported on a completion frame (e.g. Claude Code's total_cost_usd).
+	CostUSD float64
+	// TruncatedBySteps reports that the provider terminated the turn because it
+	// hit its step/turn ceiling (e.g. Claude Code's error_max_turns).
+	TruncatedBySteps bool
 }
 
 // ErrCallbackWithdrawn is returned for an answer to a callback the provider

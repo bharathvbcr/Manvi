@@ -48,9 +48,12 @@ const laneQueue = 32
 func laneFor(op string) string {
 	switch op {
 	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpChatPrepare, OpChatSettle, OpChatForget,
-		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover:
+		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover,
+		OpBudgetRegister, OpBudgetStatus, OpBudgetRecord, OpBudgetRelease,
+		OpMaviStop, OpMaviInterrupt:
 		// serve.status only reads, and serve.takeover on a controlling connection
 		// only says it already controls: neither may queue behind a slow lane.
+		// Budget pool ops and Mavi stop/interrupt are instant in-memory operations.
 		return ""
 	case OpServeStopAll:
 		// It waits, up to a bound, for the jobs it cancelled to end. A lane of its
@@ -80,6 +83,8 @@ func laneFor(op string) string {
 		// Its own lane: a scan claim checks the index and must not queue
 		// behind, or hold up, board reads and writes.
 		return "scan"
+	case strings.HasPrefix(op, "work.mavi."):
+		return "mavi"
 	case strings.HasPrefix(op, "work.runs.managed."):
 		return "managed"
 	case strings.HasPrefix(op, "work."):

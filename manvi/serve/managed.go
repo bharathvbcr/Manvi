@@ -99,6 +99,20 @@ type ManagedRunner struct {
 	// closes; made when the first hold is taken, closed once by Close.
 	reapStop chan struct{}
 	stopOnce sync.Once
+	// pool enforces aggregate dollar budgets across grouped managed and Mavi runs.
+	pool *BudgetPool
+	// maviSessions tracks local interactive Mavi sessions hosted behind the
+	// same progress-aware supervisor; guarded by mu.
+	maviSessions map[string]*maviSessionEntry
+}
+
+func (r *ManagedRunner) budgetPool() *BudgetPool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pool == nil {
+		r.pool = NewBudgetPool()
+	}
+	return r.pool
 }
 
 type managedRun struct {
@@ -194,6 +208,12 @@ type managedJob struct {
 	// turn, which is every run unless the host asked. cont is guarded by mu.
 	maxContinue int
 	cont        *continuation
+	// Supervisor caps and budget-pool membership configured at Prepare time.
+	maxTurns     int
+	maxBudgetUSD float64
+	stallLimit   int
+	budgetGroup  string
+	supervisor   *supervisedSession
 }
 type managedCallback struct {
 	request  codingagent.Request
@@ -752,6 +772,18 @@ type ManagedPrepareParams struct {
 	// codingagent.MaxContinuations, and only for a provider in
 	// codingagent.ContinuableProviders. See managed_continue.go.
 	MaxContinuations int `json:"max_continuations,omitempty"`
+	// MaxTurns, when > 0, caps agentic steps/turns both in the provider CLI
+	// (e.g. Claude's --max-turns) and in Manvi's stream supervisor.
+	MaxTurns int `json:"max_turns,omitempty"`
+	// MaxBudgetUSD, when > 0, caps cumulative spend for this session both in
+	// the provider CLI (e.g. Claude's --max-budget-usd) and in Manvi's supervisor.
+	MaxBudgetUSD float64 `json:"max_budget_usd,omitempty"`
+	// StallLimit, when > 0, overrides agent.NoProgressLimit (3) for consecutive
+	// no-progress tool steps before Manvi cancels the session.
+	StallLimit int `json:"stall_limit,omitempty"`
+	// BudgetGroup, when set, attaches this run to a shared budget pool group
+	// registered via work.budget.register.
+	BudgetGroup string `json:"budget_group,omitempty"`
 }
 
 // SetHarness gives the runner the means to resolve a harness. Without it an
@@ -848,7 +880,7 @@ func NewManagedRunner(client *store.Client, factory ManagedFactory, failureText 
 	if client == nil || factory == nil || failureText == nil {
 		return nil, errors.New("managed runner requires a store, provider factory and error scrubber")
 	}
-	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow)}, nil
+	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow), pool: NewBudgetPool(), maviSessions: make(map[string]*maviSessionEntry)}, nil
 }
 func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.RawMessage, error) {
 	input, err := json.Marshal(struct {
@@ -874,13 +906,22 @@ func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.Ra
 // native host must inspect the returned PID's OS creation identity, then call
 // Activate. Merely reading a run or its status never starts a model turn.
 func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (ManagedPrepared, error) {
-	fields, err := enhancementObject(raw, 4096, "id", "request_id", "expected_revision", "harness", "parent_run_id", "max_continuations")
+	fields, err := enhancementObject(raw, 4096, "id", "request_id", "expected_revision", "harness", "parent_run_id", "max_continuations", "max_turns", "max_budget_usd", "stall_limit", "budget_group")
 	if err != nil {
 		return ManagedPrepared{}, err
 	}
 	maxContinue, e := continuationBudget(fields["max_continuations"])
 	if e != nil {
 		return ManagedPrepared{}, e
+	}
+	maxTurns, maxBudgetUSD, stallLimit, budgetGroup, se := parseSupervisorOptions(fields)
+	if se != nil {
+		return ManagedPrepared{}, se
+	}
+	if budgetGroup != "" {
+		if berr := r.budgetPool().CheckAdmission(budgetGroup); berr != nil {
+			return ManagedPrepared{}, berr
+		}
 	}
 	var request generationRequest
 	if json.Unmarshal(raw, &request) != nil || request.ID == "" || request.RequestID == "" || request.ExpectedRevision < 1 {
@@ -948,10 +989,10 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		// The job outlives the request that prepared it, so it keeps the request's
 		// values and drops its cancellation.
 		jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Hour)
-		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue)}
+		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), maxTurns: maxTurns, maxBudgetUSD: maxBudgetUSD, stallLimit: stallLimit, budgetGroup: budgetGroup}
 		r.jobs[request.ID] = job
 		go r.prepare(jobCtx, job)
-	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue {
+	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue || job.maxTurns != maxTurns || job.maxBudgetUSD != maxBudgetUSD || job.stallLimit != stallLimit || job.budgetGroup != budgetGroup {
 		r.mu.Unlock()
 		return ManagedPrepared{}, errors.New("retry the original managed preparation request")
 	}
@@ -1056,7 +1097,15 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		}
 	}
 	if err == nil {
-		provider, err = r.factory(ctx, codingagent.Options{Provider: run.Provider, Cwd: run.Cwd, Mode: run.Mode, AcknowledgeBypass: run.Bypass, Resume: resume})
+		provider, err = r.factory(ctx, codingagent.Options{
+			Provider:          run.Provider,
+			Cwd:               run.Cwd,
+			Mode:              run.Mode,
+			AcknowledgeBypass: run.Bypass,
+			Resume:            resume,
+			MaxTurns:          job.maxTurns,
+			MaxBudgetUSD:      job.maxBudgetUSD,
+		})
 	}
 	// The slot was taken so a second poll cannot start a second process. A
 	// factory that never started one gives the slot back; the host can retry.
@@ -1071,8 +1120,29 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	if err == nil && provider == nil {
 		err = errors.New("managed factory returned no process")
 	}
+	var sup *supervisedSession
+	if err == nil && provider != nil {
+		if job.budgetGroup != "" {
+			if berr := r.budgetPool().AttachRun(job.budgetGroup, job.id, job.cancel); berr != nil {
+				err = berr
+			}
+		}
+		if err == nil {
+			sup = newSupervisedSession(provider, SupervisorConfig{
+				RunID:        job.id,
+				MaxTurns:     job.maxTurns,
+				MaxBudgetUSD: job.maxBudgetUSD,
+				StallLimit:   job.stallLimit,
+				BudgetGroup:  job.budgetGroup,
+				Pool:         r.budgetPool(),
+				Cancel:       job.cancel,
+			})
+			provider = sup
+		}
+	}
 	job.mu.Lock()
 	job.provider = provider
+	job.supervisor = sup
 	job.err = err
 	if err == nil {
 		job.phase = "awaiting_activation"
@@ -1412,6 +1482,7 @@ func marshalProtocol(job *managedJob, revision int64, id, thread string, turn *s
 }
 func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	defer close(job.done)
+	defer r.budgetPool().DetachRun(job.budgetGroup, job.id)
 	defer job.cancel()
 	// Runs before done closes: no follow-up is taken once this loop is gone, and
 	// one that was claimed in the same instant is answered rather than left.
@@ -2343,6 +2414,7 @@ func (r *ManagedRunner) Stop(raw json.RawMessage) error {
 // closeMargin for the run's bookkeeping after it, so a run that is still within its
 // reap budget is not reported unresolved.
 func (r *ManagedRunner) Close() error {
+	r.closeMaviSessions()
 	r.mu.Lock()
 	r.closed = true
 	if r.reapStop != nil {

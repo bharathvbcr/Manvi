@@ -403,6 +403,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		Ops:                          s.router.operations(),
 		Posture:                      string(s.posture),
 		ManagedProviders:             s.router.managed(),
+		ManagedCapabilities:          s.router.managedCaps(),
 		OpLimits:                     s.opLimits(),
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
