@@ -19,7 +19,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
 // ManagedSession is one provider connection, never an external terminal.
@@ -83,22 +82,6 @@ type ManagedRunner struct {
 	closed  bool
 	// harness resolves the harness an attempt names; nil until SetHarness.
 	harness *HarnessResolver
-	// checkoutMu makes the conflict check on a checkout and the attempt's
-	// registration on it one step; see enterCheckout. Taken before mu and before
-	// any job's mu.
-	checkoutMu sync.Mutex
-	// readers are the verification and scan jobs holding a checkout to read its
-	// diff, each a lease from Lease; guarded by checkoutMu. A harness attempt is
-	// refused on a checkout a reader holds, and a reader is refused on a checkout
-	// a harness attempt has taken, so the block is never in a diff being read.
-	readers []*checkoutReader
-	// blocked is the checkouts whose harness block no live run holds and that
-	// has not been taken out, each with why; guarded by mu. See blockedCheckout.
-	blocked []*blockedCheckout
-	// reapStop ends the background reapers of held checkouts when the runner
-	// closes; made when the first hold is taken, closed once by Close.
-	reapStop chan struct{}
-	stopOnce sync.Once
 }
 
 type managedRun struct {
@@ -130,27 +113,12 @@ type managedJob struct {
 	id, owner, session string
 	preparation        generationRequest
 	// harnessRef is the harness the host asked this attempt to carry, zero for
-	// none. harnessDigest is the digest of the spec it resolved to, harnessFile
-	// the instruction file its block was written to, and materialised what takes
-	// the block out again; all four are set before the provider exists.
-	harnessRef    ManagedHarness
-	harnessDigest string
-	harnessFile   string
-	materialised  *harnessMaterialisation
-	// revisableHold is set by the finish of a run that ended through the run's own
-	// Close, so that a hold it takes may later revise the run (see reviseHeldRun).
-	// A run abandoned before it was active is recorded unresolved whatever Close
-	// says, and keeps that.
-	revisableHold bool
-	// checkout is the resolved directory this attempt runs in and checkoutInfo
-	// the directory itself, which is what checkouts are compared by (see
-	// sameCheckout); wantsHarness is whether it asked for a harness, and recovery
-	// what Prepare found and cleared there before anything else (see
-	// enterCheckout).
-	checkout     string
-	checkoutInfo os.FileInfo
-	wantsHarness bool
-	recovery     string
+	// none. harnessDigest is the digest of the spec it resolved to, and
+	// harnessInstructions is the ephemeral text delivered through the provider's
+	// session channel without mutating files in the checkout.
+	harnessRef          ManagedHarness
+	harnessDigest       string
+	harnessInstructions string
 	// ctx is the job's lifetime and cancel ends it: Stop, Close and the
 	// two-hour bound all act through it. Every provider call derives from it,
 	// so a session that owns no process still ends when the job does.
@@ -221,189 +189,6 @@ type ManagedPrepared struct {
 	HarnessRecovery string `json:"harness_recovery,omitempty"`
 }
 
-// ErrHarnessBusy means the checkout is held: a managed run with a harness is
-// live on it, or this attempt asks for a harness and another run is. Not
-// retryable until that run ends.
-const ErrHarnessBusy = "E_HARNESS_BUSY"
-
-func harnessBusy(format string, args ...any) *Error {
-	return &Error{Code: ErrHarnessBusy, Message: fmt.Sprintf(format, args...)}
-}
-
-// checkoutReader is one lease in the checkout table: a job that reads a
-// worktree's diff, by what it is, for the refusal that names it.
-type checkoutReader struct {
-	info os.FileInfo
-	path string
-	what string
-}
-
-// CheckoutLease takes a worktree for a job that reads its diff and returns the
-// function that gives it back. The error is a refusal and nothing is held. The
-// release is idempotent and safe to call from any goroutine, and a job calls it
-// on every way it can end.
-type CheckoutLease func(worktree string) (release func(), e *Error)
-
-// Lease is the CheckoutLease for jobs of one kind, named in the refusal a
-// harness attempt gets while one is held ("verification", "scan"). A lease is
-// refused while a managed harness block may be in the worktree (HarnessBusy), or
-// while an attempt that carries a harness has claimed it: its block is about to
-// be, or already is, in the diff. The check and the claim are one step under
-// checkoutMu, the lock enterCheckout takes for the reverse check, so a reader
-// and a harness attempt that arrive together cannot both be admitted.
-//
-// A reader does not refuse an attempt without a harness: such a run writes the
-// agent's own work, which is what is verified.
-func (r *ManagedRunner) Lease(what string) CheckoutLease {
-	return func(worktree string) (func(), *Error) {
-		resolved, info, ok := resolvedCheckout(worktree)
-		if !ok {
-			return nil, badRoot("%s worktree does not exist or cannot be resolved", what)
-		}
-		r.checkoutMu.Lock()
-		defer r.checkoutMu.Unlock()
-		if e := r.HarnessBusy(resolved); e != nil {
-			return nil, e
-		}
-		if e := r.harnessClaim(resolved, info); e != nil {
-			return nil, e
-		}
-		reader := &checkoutReader{info: info, path: resolved, what: what}
-		r.readers = append(r.readers, reader)
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				r.checkoutMu.Lock()
-				defer r.checkoutMu.Unlock()
-				r.readers = slices.DeleteFunc(r.readers, func(held *checkoutReader) bool { return held == reader })
-			})
-		}, nil
-	}
-}
-
-// harnessClaim refuses a reader when a live attempt that carries a harness has
-// claimed the checkout (enterCheckout) but not yet written its block, which
-// HarnessBusy cannot see: it reports blocks written. The block is about to be in
-// the diff the reader would take. checkoutMu is held, so no attempt is between
-// its check and its claim.
-func (r *ManagedRunner) harnessClaim(resolved string, info os.FileInfo) *Error {
-	r.mu.Lock()
-	jobs := make([]*managedJob, 0, len(r.jobs))
-	for _, j := range r.jobs {
-		jobs = append(jobs, j)
-	}
-	r.mu.Unlock()
-	for _, j := range jobs {
-		select {
-		case <-j.done:
-			continue
-		default:
-		}
-		j.mu.Lock()
-		claimed := j.wantsHarness && checkoutsOverlap(j.checkoutInfo, j.checkout, info, resolved)
-		j.mu.Unlock()
-		if claimed {
-			return harnessBusy("a managed run is preparing a harness on this worktree: its block is about to be in the checkout, so a diff taken now would not be the agent's; try again when the run has ended")
-		}
-	}
-	return nil
-}
-
-// enterCheckout is what an attempt does about its checkout before anything else
-// touches it, and it does it for every attempt, with a harness or without:
-//
-//   - one live harness per checkout. An attempt that asks for a harness is
-//     refused while any other managed run is live on that checkout, and an
-//     attempt that does not is refused while a run with a harness is, because the
-//     block is in the instruction file and in the checkout's diff until that run
-//     ends, and a second run would read it as repository content and have it in
-//     its own diff. Two attempts without a harness share a checkout as they
-//     always did. The check and the claim are one step under checkoutMu.
-//   - an attempt that asks for a harness is also refused while a verification or
-//     scan holds the checkout to read its diff (Lease): the block would be in the
-//     diff the verdict is about. The reverse is Lease's refusal.
-//   - a block a run left behind (Manvi died mid-run) is taken out, by the same
-//     exact-bytes rule as any restore, and reported in the prepare result. A block
-//     the agent edited inside, or a record that is not a block Manvi wrote, is
-//     refused once, typed, and the record is cleared. Any other failure to take a
-//     block out (the file cannot be read, or is past the bound) is refused, typed,
-//     and the record is kept: the block may still be in the file, so every attempt
-//     on the checkout is refused until the cause is put right.
-//
-// A checkout that cannot be resolved has nothing to guard; a harness attempt on
-// one is refused where its spec is read.
-func (r *ManagedRunner) enterCheckout(job *managedJob, run managedRun) error {
-	wants := job.harnessRef != (ManagedHarness{})
-	resolved, info, ok := resolvedCheckout(run.Cwd)
-	if !ok {
-		if wants {
-			return badRoot("cwd does not exist or cannot be resolved")
-		}
-		return nil // nothing to guard for an attempt with no harness
-	}
-	r.checkoutMu.Lock()
-	defer r.checkoutMu.Unlock()
-	if reason := r.heldReason(resolved, info); reason != "" {
-		r.recheckHeld(resolved, info)
-		return harnessBusy("%s", reason)
-	}
-	if wants {
-		for _, reader := range r.readers {
-			if checkoutsOverlap(reader.info, reader.path, info, resolved) {
-				return harnessBusy("a %s is reading this checkout's diff, and an attempt with a harness would put its block in what it reads; try again when it ends", reader.what)
-			}
-		}
-	}
-	r.mu.Lock()
-	others := make([]*managedJob, 0, len(r.jobs))
-	for _, o := range r.jobs {
-		if o != job {
-			others = append(others, o)
-		}
-	}
-	r.mu.Unlock()
-	for _, o := range others {
-		select {
-		case <-o.done:
-			continue
-		default:
-		}
-		o.mu.Lock()
-		same, harnessed := checkoutsOverlap(o.checkoutInfo, o.checkout, info, resolved), o.wantsHarness
-		o.mu.Unlock()
-		switch {
-		case !same:
-		case wants:
-			return harnessBusy("another managed run is live on this checkout, and an attempt with a harness takes it alone: its block would be in the other run's diff; try again when that run ends")
-		case harnessed:
-			return harnessBusy("a managed run with a harness is live on this checkout: its block is in the instruction file and in the checkout's diff until it ends; try again when that run ends")
-		}
-	}
-	note, err := recoverPendingHarness(resolved)
-	r.settleBlocked(info, resolved, err)
-	if err != nil {
-		return err
-	}
-	job.mu.Lock()
-	job.checkout, job.checkoutInfo, job.wantsHarness, job.recovery = resolved, info, wants, note
-	job.mu.Unlock()
-	return nil
-}
-
-// resolvedCheckout is a directory with its symbolic links resolved, the
-// directory itself as the file system names it, and whether both could be had.
-func resolvedCheckout(dir string) (string, os.FileInfo, bool) {
-	resolved, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", nil, false
-	}
-	info, err := os.Stat(resolved)
-	if err != nil || !info.IsDir() {
-		return "", nil, false
-	}
-	return resolved, info, true
-}
-
 // closeMargin is what ManagedRunner.Close allows a run beyond codingagent's close
 // budget: the receipt and the release that follow the connection's close.
 const closeMargin = 2 * time.Second
@@ -411,317 +196,21 @@ const closeMargin = 2 * time.Second
 // managedCloseWait is how long ManagedRunner.Close waits for its runs.
 func managedCloseWait() time.Duration { return codingagent.CloseBudget() + closeMargin }
 
-// sameCheckout says whether two checkouts are one directory. A checkout is keyed
-// by the directory, not by how its path is spelled: on a case-insensitive volume
-// .../MyRepo and .../myrepo are two spellings of one directory and so one
-// checkout, and a case-folded string would be wrong on a case-sensitive volume,
-// where they are two. os.SameFile compares what the file system calls the
-// directory (device and inode; on Windows the volume serial number and file
-// index), so it is right on both, and a link to the directory is the directory.
-// A job with no directory (nil) is on no checkout.
-func sameCheckout(a, b os.FileInfo) bool {
-	return a != nil && b != nil && os.SameFile(a, b)
-}
-
-// checkoutsOverlap says whether two checkouts share files that one working tree
-// owns: they are one directory (sameCheckout), or one lies inside the other with no
-// git working-tree boundary between them (hasGitBoundary). A run started in a
-// subdirectory of a worktree (a monorepo package is where agents are most often
-// pointed) writes files the worktree's other runs and verifications read, and a
-// run at the root writes the subdirectory's, so a hold or a live harness on either
-// holds the other. A linked worktree nested in a repository (Waylode puts them
-// under <repo>/.claude/worktrees and .gitpulse/worktrees) is another working tree
-// with its own files, and a submodule is a repository of its own: neither is
-// overlapped by its container. The paths are the resolved ones (resolvedCheckout),
-// compared by mcp.PathIsInside, the repository's one containment rule; two sibling
-// directories do not overlap. A path that cannot be compared is taken to overlap,
-// since this is a refusal's test and the failure it must not have is admitting.
-// A checkout with no directory (nil) overlaps nothing.
-func checkoutsOverlap(aInfo os.FileInfo, aPath string, bInfo os.FileInfo, bPath string) bool {
-	if sameCheckout(aInfo, bInfo) {
-		return true
+// renderHarnessInstructions renders a resolved harness spec into ephemeral
+// session instructions delivered through the provider's in-memory session
+// channel. Returns "" when the spec has no sections.
+func renderHarnessInstructions(spec harness.Spec) string {
+	n := spec.Normalized()
+	if len(n.Sections) == 0 {
+		return ""
 	}
-	if aInfo == nil || bInfo == nil || aPath == "" || bPath == "" {
-		return false
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Manvi Harness (%s, digest=%s)\n", spec.Name, spec.Digest())
+	for _, sec := range n.Sections {
+		b.WriteString("\n## " + sec.Name + "\n\n")
+		b.WriteString(strings.TrimRight(sec.Text, "\n") + "\n")
 	}
-	for _, pair := range [2][2]string{{aPath, bPath}, {bPath, aPath}} {
-		outer, inner := pair[0], pair[1]
-		outerInfo := aInfo
-		if outer == bPath {
-			outerInfo = bInfo
-		}
-		inside, err := mcp.PathIsInside(outer, inner)
-		if err != nil {
-			return true
-		}
-		if inside && !hasGitBoundary(outerInfo, outer, inner) {
-			return true
-		}
-	}
-	return false
-}
-
-// hasGitBoundary says whether a separate git working tree starts between outer and
-// inner, where inner is inside outer. Walking from inner up to, and not including,
-// outer, a directory D holds a boundary only if it holds a marker the outer tree's
-// own records confirm:
-//
-//   - the walk reads .git with Lstat; a directory with no .git entry is no
-//     boundary, and no git process runs for it. An Lstat error other than
-//     not-exist ends the walk with no boundary, which is overlap: the check fails
-//     closed.
-//   - (a) the marker is well formed (wellFormedGitMarker): a real .git directory
-//     holding HEAD, or a regular file reading "gitdir: <path>" where the path is a
-//     directory. A symlink named .git is never well formed. This is read from the
-//     file system, not from git's output, so it does not depend on locale or PATH.
-//   - (b) the outer checkout's index tracks no file under D (indexTracksUnder).
-//
-// (b) is the part an agent cannot forge. (a) is a file anyone running in the tree
-// can write, and the hold exists for exactly that agent or its straggler. But a
-// forged repository in a directory the outer tree tracks is still a directory
-// whose files the outer tree owns, and its index says so; a genuine linked
-// worktree or embedded repository sits in a directory the outer tree does not
-// track (git status in the outer does not descend into an embedded repository, and
-// the diff captured for the outer names none of its files; see
-// TestGitDiffOfARootDoesNotCaptureANestedLanesFiles), and a submodule is a gitlink
-// entry, which is not a tracked file under it. Git failing, timing out or the
-// outer being unreadable is not a boundary: overlap holds. When the outer is not
-// inside a git repository at all there is no index to consult and (a) alone
-// decides, so a forged repository in a plain, non-git outer is believed; that outer
-// has no records of what it owns.
-//
-// outer is found by sameCheckout as well as by spelling, because inner may reach it
-// through a case variant on a case-insensitive volume, and a walk that stepped past
-// it would read the repository's own .git as a boundary. The path of D below outer
-// is built from the names of the chain between them, outer's child first and D
-// last, each in the spelling the file system stores (onDiskName), never from a
-// string comparison of the two paths. The chain is complete before any D is
-// judged, and the candidates are then judged from inner outward. A component
-// whose stored spelling cannot be settled (no entry, or two that differ only by
-// case) is overlap.
-func hasGitBoundary(outerInfo os.FileInfo, outer, inner string) bool {
-	// First climb from inner to outer, so that the names of the whole chain are
-	// known: the path of D below outer is its ancestors' names down to D, which a
-	// climb from inner cannot know until it arrives.
-	var chain []string // directories from inner up to, not including, outer
-	for dir := inner; ; {
-		if info, err := os.Stat(dir); err == nil && sameCheckout(outerInfo, info) {
-			break
-		}
-		if dir == outer {
-			break
-		}
-		chain = append(chain, dir)
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return false
-		}
-		dir = parent
-	}
-	for i, dir := range chain {
-		_, err := os.Lstat(filepath.Join(dir, ".git"))
-		switch {
-		case err == nil:
-			names := make([]string, 0, len(chain)-i)
-			for j := len(chain) - 1; j >= i; j-- {
-				name, ok := onDiskName(chain[j])
-				if !ok {
-					return false
-				}
-				names = append(names, name)
-			}
-			rel := filepath.ToSlash(filepath.Join(names...))
-			if wellFormedGitMarker(dir) && !indexTracksUnder(outer, rel) {
-				return true
-			}
-		case !errors.Is(err, os.ErrNotExist):
-			return false
-		}
-	}
-	return false
-}
-
-// onDiskName is the name the file system stores for dir within its parent. inner
-// may spell dir in another case on a case-insensitive volume, and the outer index
-// is queried case-sensitively, so the query must carry the stored spelling. An
-// entry spelled exactly like dir wins (on a case-sensitive volume it is the one
-// directory, and on a case-insensitive one it is the stored name). Otherwise
-// exactly one entry may match with its case folded; none, several, or a parent
-// that cannot be read is not answerable, and the caller fails closed.
-func onDiskName(dir string) (string, bool) {
-	name := filepath.Base(dir)
-	entries, err := os.ReadDir(filepath.Dir(dir))
-	if err != nil {
-		return "", false
-	}
-	folded := ""
-	matches := 0
-	for _, e := range entries {
-		if e.Name() == name {
-			return name, true
-		}
-		if strings.EqualFold(e.Name(), name) {
-			folded = e.Name()
-			matches++
-		}
-	}
-	return folded, matches == 1
-}
-
-// gitMarkerMax bounds how much of a .git file wellFormedGitMarker reads.
-const gitMarkerMax = 4096
-
-// wellFormedGitMarker says whether dir/.git is something git would take as the
-// start of a repository: a directory (not a link to one) holding HEAD, or a
-// regular file (not a link) whose first line is "gitdir: <path>" naming a
-// directory that exists, a relative path being read from dir.
-func wellFormedGitMarker(dir string) bool {
-	marker := filepath.Join(dir, ".git")
-	info, err := os.Lstat(marker)
-	if err != nil {
-		return false
-	}
-	switch {
-	case info.Mode().IsDir():
-		_, err := os.Stat(filepath.Join(marker, "HEAD"))
-		return err == nil
-	case info.Mode().IsRegular():
-		f, err := os.Open(marker) // #nosec G304 -- the path is a .git entry under a checkout being asked about.
-		if err != nil {
-			return false
-		}
-		defer func() { _ = f.Close() }()
-		buf := make([]byte, gitMarkerMax)
-		n, _ := io.ReadFull(f, buf)
-		line, _, _ := strings.Cut(string(buf[:n]), "\n")
-		target, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "gitdir: ")
-		if !ok || target == "" {
-			return false
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(dir, target)
-		}
-		st, err := os.Stat(target)
-		if err != nil {
-			return false
-		}
-		return st.IsDir()
-	}
-	return false
-}
-
-// indexTrackingTimeout bounds the one git process indexTracksUnder starts.
-const indexTrackingTimeout = 3 * time.Second
-
-// gitlinkMode is the index mode of a submodule's entry.
-const gitlinkMode = "160000"
-
-// gitlinkEntryMax is the size of one `ls-files -z --stage` entry for a path of
-// length 0 in the longest object format (sha256): mode, space, 64 hex digits,
-// space, stage, tab, and the terminating NUL.
-const gitlinkEntryMax = len(gitlinkMode) + 1 + 64 + 1 + 1 + 1 + 1
-
-// indexTracksUnder says whether the index of the git checkout holding outer lists
-// anything at or under rel (slash-separated, relative to outer) other than rel
-// itself being a submodule, or whether that cannot be told. True means "tracked or
-// unknown", the fail-closed answer: git failing or timing out is true. False is a
-// successful run listing nothing, or listing exactly one entry, a gitlink whose
-// path is rel (D itself is a submodule), or an outer that lies in no repository,
-// where there is no index. Any other entry, a gitlink deeper down included, is a
-// file the outer tree owns: a forged marker at D with a submodule planted beside
-// tracked files must not read as a boundary. It runs git through runGit, the
-// host's one git runner, which pins core.hooksPath and core.fsmonitor and builds
-// the child's environment (so a GIT_DIR a parent exported cannot change the
-// answer, and GIT_OPTIONAL_LOCKS=0 keeps it from taking the index lock). The read
-// is capped at the size of the one exempt entry, so a second entry of any kind
-// is output past the cap, which runGit reports as truncated, and that is tracked:
-// the work is bounded however many files are tracked. It judges output and exit
-// status, never git's messages. --literal-pathspecs makes rel a path and not a
-// pattern.
-func indexTracksUnder(outer, rel string) bool {
-	if !insideGitRepository(outer) {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), indexTrackingTimeout)
-	defer cancel()
-	out, truncated, err := runGit(ctx, outer, gitlinkEntryMax+len(rel), "--literal-pathspecs", "ls-files", "-z", "--stage", "--", rel)
-	if err != nil || truncated {
-		return true
-	}
-	if len(out) == 0 {
-		return false
-	}
-	meta, path, ok := strings.Cut(strings.TrimSuffix(string(out), "\x00"), "\t")
-	if !ok || strings.ContainsRune(path, 0) || path != rel {
-		return true
-	}
-	return !strings.HasPrefix(meta, gitlinkMode+" ")
-}
-
-// insideGitRepository says whether outer, or a directory above it, holds a .git
-// entry: whether there is a repository whose index could know what outer owns. It
-// reads the file system with Lstat, as hasGitBoundary does.
-func insideGitRepository(outer string) bool {
-	for dir := outer; ; {
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			return true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return false
-		}
-		dir = parent
-	}
-}
-
-// HarnessBusy reports, for a worktree, whether a harness block may be in it: a
-// managed run with a harness is live on it, or one left a record that has not
-// been applied (and, when this process tried to apply it and could not, why).
-// Anything that captures the worktree's diff asks first and refuses, so no check
-// judges a change the agent did not make. It is refused and not worked around by
-// excluding the span: a refusal is honest about what the diff would have held.
-// Nil means no block is known to be there.
-func (r *ManagedRunner) HarnessBusy(worktree string) *Error {
-	resolved, info, ok := resolvedCheckout(worktree)
-	if !ok {
-		return nil
-	}
-	r.mu.Lock()
-	jobs := make([]*managedJob, 0, len(r.jobs))
-	for _, j := range r.jobs {
-		jobs = append(jobs, j)
-	}
-	r.mu.Unlock()
-	for _, j := range jobs {
-		select {
-		case <-j.done:
-			continue
-		default:
-		}
-		j.mu.Lock()
-		live := checkoutsOverlap(j.checkoutInfo, j.checkout, info, resolved) && j.materialised != nil
-		j.mu.Unlock()
-		if live {
-			return harnessBusy("a managed harness run is in progress on this worktree: its block is in the checkout until the run ends, so its diff is not the agent's; verify again when the run has ended")
-		}
-	}
-	if reason := r.heldReason(resolved, info); reason != "" {
-		return harnessBusy("%s", reason)
-	}
-	if harnessRecordPending(resolved) {
-		// What is said comes from the record and the file on disk, not from what this
-		// process remembers: after a restart nothing is remembered, and the next
-		// prepare may refuse as well as succeed.
-		note, refused := leftBlockNote(resolved)
-		switch {
-		case refused:
-			return harnessBusy("a managed harness run left its block in this worktree and taking it out is refused, so the block may still be in the instruction file and every work.runs.managed.prepare on this checkout is refused until that is put right: %s", note)
-		case r.blockedReason(info) != "":
-			return harnessBusy("a managed harness run left its block in this worktree and taking it out failed: %s; the block may still be in the instruction file, and every work.runs.managed.prepare on this checkout is refused until that is put right (%s)", r.blockedReason(info), note)
-		}
-		return harnessBusy("a managed harness run left its block in this worktree and it has not been taken out (%s); the next work.runs.managed.prepare on this checkout takes it out and reports it, or refuses naming why", note)
-	}
-	return nil
+	return b.String()
 }
 
 // ManagedHarness names the harness a managed attempt should carry. Only a
@@ -818,16 +307,6 @@ func (r *ManagedRunner) resolveHarness(ctx context.Context, run managedRun, ref 
 		return harness.Spec{}, "", e
 	}
 	return spec, root, nil
-}
-
-// takeMaterialised hands finish what takes the harness block out of the
-// checkout, once: the job no longer holds it afterwards.
-func (j *managedJob) takeMaterialised() *harnessMaterialisation {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	m := j.materialised
-	j.materialised = nil
-	return m
 }
 
 // managedOwnerID is the owner a managed attempt records:
@@ -969,51 +448,48 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	if job.provider == nil {
 		return ManagedPrepared{}, errors.New("managed process is no longer available")
 	}
-	return ManagedPrepared{2, job.id, job.owner, job.session, job.provider.PID(), job.phase, job.harnessDigest, job.recovery}, nil
+	return ManagedPrepared{2, job.id, job.owner, job.session, job.provider.PID(), job.phase, job.harnessDigest, ""}, nil
 }
 func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	defer close(job.ready)
 	run, _, err := r.run(ctx, job.id)
 	if err == nil {
 		job.providerName, job.cwd, job.mode = run.Provider, run.Cwd, run.Mode
-		// Refused before the claim and before the checkout is entered, so the
-		// saved attempt stays prepared and the host can retry without follow-ups.
+		// Refused before the claim, so the saved attempt stays prepared and the
+		// host can retry without follow-ups.
 		if job.maxContinue > 0 && !codingagent.SupportsContinue(run.Provider) {
 			err = continueUnsupported("the %s adapter cannot take a follow-up turn, so a run prepared with max_continuations is refused rather than started without it", run.Provider)
 		}
 	}
-	// The bound is checked on the turn the provider will receive, not on the
-	// brief alone: a brief just under the adapter's limit would otherwise pass
-	// here and be refused by StartTurn after the process was already claimed.
-	// A follow-up's turn is the queued message, not the task brief again.
+	// A harness is resolved and judged before the attempt is claimed, so a
+	// refused one leaves the saved attempt prepared and the host free to
+	// correct it. Nothing is written to the checkout.
+	var harnessInstructions string
+	if err == nil && job.harnessRef != (ManagedHarness{}) {
+		var spec harness.Spec
+		spec, _, err = r.resolveHarness(ctx, run, job.harnessRef)
+		if err == nil {
+			harnessInstructions = renderHarnessInstructions(spec)
+			job.mu.Lock()
+			job.harnessDigest = spec.Digest()
+			job.harnessInstructions = harnessInstructions
+			job.mu.Unlock()
+		}
+	}
+	// The bound is checked on the combined ephemeral instructions and turn text
+	// the provider will receive, preserving the 128 KiB turn budget.
 	if err == nil && job.parentID != "" {
 		turnText, matchErr := r.followMessage(job.parentID, run.Provider, run.Cwd, run.Mode)
 		if matchErr != nil {
 			err = matchErr
-		} else if len(withHarnessNote(turnText, harnessFileFor(job.harnessRef, run.Provider))) > 128*1024 || strings.TrimSpace(turnText) == "" {
+		} else if len(harnessInstructions)+len(turnText) > codingagent.MaxTurnBytes || strings.TrimSpace(turnText) == "" {
 			err = errors.New("a managed attempt must be fresh, name a provider with a managed adapter, and carry a complete brief within 128 KiB")
 		} else {
 			job.turnText = turnText
 		}
 	}
-	if err == nil && (run.State != "prepared" || run.Kind != "managed" || !codingagent.IsManagedProvider(run.Provider) || run.Revision != job.preparation.ExpectedRevision || len(withHarnessNote(managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue), harnessFileFor(job.harnessRef, run.Provider))) > 128*1024 || strings.TrimSpace(run.Brief.Markdown) == "") {
+	if err == nil && (run.State != "prepared" || run.Kind != "managed" || !codingagent.IsManagedProvider(run.Provider) || run.Revision != job.preparation.ExpectedRevision || len(harnessInstructions)+len(managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue)) > codingagent.MaxTurnBytes || strings.TrimSpace(run.Brief.Markdown) == "") {
 		err = errors.New("a managed attempt must be fresh, name a provider with a managed adapter, and carry a complete brief within 128 KiB")
-	}
-	if err == nil {
-		err = r.enterCheckout(job, run) //nolint:contextcheck // the reaper recheckHeld may start is a runner-lifetime worker ended by Close; this attempt's context must not end it
-	}
-	// A harness is resolved and judged before the attempt is claimed, so a
-	// refused one leaves the saved attempt prepared and the host free to
-	// correct it. Nothing is written until the claim has succeeded.
-	var spec harness.Spec
-	var root string
-	if err == nil && job.harnessRef != (ManagedHarness{}) {
-		spec, root, err = r.resolveHarness(ctx, run, job.harnessRef)
-		if err == nil {
-			job.mu.Lock()
-			job.harnessDigest = spec.Digest()
-			job.mu.Unlock()
-		}
 	}
 	claimed := false
 	if err == nil {
@@ -1029,22 +505,6 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			claimed = err == nil
 		}
 	}
-	// The harness is written into the checkout after the claim and before any
-	// process exists, so a failed write aborts the run with nothing running: it
-	// never starts without the spec it was asked to carry. It is taken out again
-	// when the run finishes, by finish, whichever way it ends.
-	aborted := false
-	if err == nil && job.harnessRef != (ManagedHarness{}) {
-		var m *harnessMaterialisation
-		m, err = materialiseHarness(root, run.Provider, spec)
-		aborted = err != nil
-		job.mu.Lock()
-		job.materialised = m
-		if m != nil {
-			job.harnessFile = m.File
-		}
-		job.mu.Unlock()
-	}
 	var provider ManagedSession
 	resume := ""
 	if err == nil && job.parentID != "" {
@@ -1056,7 +516,14 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		}
 	}
 	if err == nil {
-		provider, err = r.factory(ctx, codingagent.Options{Provider: run.Provider, Cwd: run.Cwd, Mode: run.Mode, AcknowledgeBypass: run.Bypass, Resume: resume})
+		provider, err = r.factory(ctx, codingagent.Options{
+			Provider:            run.Provider,
+			Cwd:                 run.Cwd,
+			Mode:                run.Mode,
+			AcknowledgeBypass:   run.Bypass,
+			Resume:              resume,
+			SessionInstructions: harnessInstructions,
+		})
 	}
 	// The slot was taken so a second poll cannot start a second process. A
 	// factory that never started one gives the slot back; the host can retry.
@@ -1087,7 +554,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		}
 		if claimed {
 			outcome, providerState := "unresolved", "unresolved"
-			if aborted || codingagent.NoProcessStarted(err) {
+			if codingagent.NoProcessStarted(err) {
 				outcome, providerState = "failed", "failed"
 			} else if errors.Is(err, context.Canceled) {
 				// Stop or Close ended the preparation. The factory owns its
@@ -1098,7 +565,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			}
 			// finish keeps its store error on the job (job.err), which is
 			// where this goroutine's caller reads the run's end from.
-			_ = r.finish(job, outcome, nil, err, providerState, nil)
+			_ = r.finish(job, outcome, nil, err, providerState)
 		}
 		job.cancel()
 		close(job.done)
@@ -1122,9 +589,9 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		}
 		job.mu.Unlock()
 		if !activated {
-			exit, closeErr := provider.Close()
+			_, closeErr := provider.Close()
 			// The store error, if any, is kept on the job by finish.
-			_ = r.finish(job, "unresolved", nil, errors.Join(errors.New("managed preparation ended before activation"), closeErr), "interrupted", unconfirmedSession(provider, exit))
+			_ = r.finish(job, "unresolved", nil, errors.Join(errors.New("managed preparation ended before activation"), closeErr), "interrupted")
 			job.cancel()
 			close(job.done)
 		}
@@ -1281,48 +748,30 @@ func (j *managedJob) claimActivation(owner, session string, pid int) (receipt js
 // receipt before returning the confirmed runs.started receipt.
 var managedActivateInitWait = 2 * time.Second
 
-func managedTurn(provider, mode, brief string, maxContinue int) string {
+func managedTurn(_, mode, brief string, maxContinue int) string {
 	var opening string
 	if maxContinue > 0 {
 		opening = fmt.Sprintf(
-			"You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is an unattended multi-turn session (up to %d follow-up turns after the first): permission requests go to the host's approval queue, and the host or peer agents may deliver follow-up messages between turns. Nobody can answer a question you ask in text while a turn is running, so when you finish a step or need a person's decision, stop cleanly and state what is done or needed.",
+			"Managed unattended multi-turn session (up to %d follow-up turns). Permission requests go to the host approval queue; stop cleanly when a step is done or needs a person's decision.",
 			maxContinue,
 		)
 	} else {
-		opening = "You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is one unattended turn: permission requests go to the host's approval queue, but nobody can answer a question you ask in text before the turn ends, so when you need a person's decision, stop and say what is needed."
+		opening = "Managed unattended single-turn session. Permission requests go to the host approval queue; stop and state what is needed if a person's decision is required."
 	}
 	parts := []string{opening}
-	switch provider {
-	case "claude":
-		parts = append(parts, "This session loads user settings only, so the repository's project instructions, rules, skills and MCP servers were not loaded for you. Before anything else, read the repository's AGENTS.md and CLAUDE.md, and any rules or skills directories it has, and follow them.")
-	case "agy":
-		parts = append(parts, "This session disables default customizations, so repository-local hooks and custom plugins were not loaded automatically. Before anything else, read the repository's AGENTS.md and GEMINI.md, and any rules or skills directories it has, and follow them.")
-	}
 	if mode == "inspect" {
 		parts = append(parts, "Inspect and propose a plan; do not modify files or change the task's status.")
 	} else {
-		parts = append(parts, "Carry out the saved task within the selected permission mode. When coordinating with peer agents in this repository, use the attached waylode_agent_inbox, waylode_agent_send, and waylode_inbox_read tools to check and exchange handoffs. When every acceptance criterion is met and your verification passed, mark the task done with the waylode_complete_task tool (a legacy gitpulse-mcp build names it gitpulse_complete_task), using the id on the brief's Task: line and a short summary of what changed and how you verified it; if anything is unfinished or needs a person's judgement, use status review instead and say what remains. If this session has neither tool (Manvi attaches it only when waylode-mcp or gitpulse-mcp resolves, and your own MCP servers are not loaded here), end your turn by stating the task id, the status you would have set and that summary.")
+		parts = append(parts, "Carry out the saved task within the selected permission mode using the attached tools. When work is complete and verified, update or report the task status with a concise summary of changes and verification.")
 	}
 	parts = append(parts, "Do not publish changes (push, merge, release) on the user's behalf.")
-	// Say the brief carries guidance only when this brief does. Manvi and the
-	// store that renders briefs ship separately, so a store that predates the
-	// section must not be described as having it.
-	if strings.Contains(brief, managedGuidanceHeading) {
-		parts = append(parts, "The task brief follows. It opens with the agent guidance every Waylode handoff carries, then the saved task.")
-	} else {
-		parts = append(parts, "The task brief follows. Before you change anything, read the repository's own instructions and the code the task touches, and verify your work with the project's own checks.")
-	}
 	return strings.Join(append(parts, brief), "\n\n")
 }
 
-// managedGuidanceHeading is the section dc-store's brief renders its agent
-// guidance under (dc-store `AGENT_GUIDANCE_HEADING`).
-const managedGuidanceHeading = "\n## Agent guidance\n"
-
 func (r *ManagedRunner) abandon(job *managedJob, cause error) {
-	exit, err := job.provider.Close()
+	_, err := job.provider.Close()
 	// The store error, if any, is kept on the job by finish.
-	_ = r.finish(job, "unresolved", nil, errors.Join(cause, err), "interrupted", unconfirmedSession(job.provider, exit))
+	_ = r.finish(job, "unresolved", nil, errors.Join(cause, err), "interrupted")
 	close(job.done)
 }
 
@@ -1465,7 +914,7 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	signalInit()
 	if err == nil {
 		job.startedFirstTurn()
-		err = job.provider.StartTurn(ctx, withHarnessNote(brief, job.harnessFile))
+		err = job.provider.StartTurn(ctx, brief)
 	}
 	var turn *string
 	lastCheckpoint := time.Time{}
@@ -1639,12 +1088,7 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 		finalState = "" // The protocol record owns the initialized provider state.
 	}
 	outcome, code := runOutcome(exit, closeErr)
-	// A hold taken by this finish is one a later Close may settle: the run is
-	// revised then to what outcome would have been had the group been gone now.
-	job.mu.Lock()
-	job.revisableHold = true
-	job.mu.Unlock()
-	finishErr := r.finish(job, outcome, code, err, finalState, unconfirmedSession(job.provider, exit))
+	finishErr := r.finish(job, outcome, code, err, finalState)
 	// Arm only after finish has released the checkout, and never for a timeout.
 	// A provider-reported failure and a clean stop both arm. The queued message
 	// is snapshotted here: a follow that arrives after this is refused.
@@ -2213,39 +1657,8 @@ func (r *ManagedRunner) resolve(ctx context.Context, job *managedJob, callback *
 	return err
 }
 
-// finish records the end of a run. unconfirmed is the session whose process is
-// not confirmed gone (see unconfirmedSession), nil when it is, or when the run has no
-// session to ask again (a factory that failed owns its own cleanup).
-func (r *ManagedRunner) finish(job *managedJob, outcome string, code *int, cause error, providerState string, unconfirmed ManagedSession) error {
-	// Before anything is recorded, and whatever the run's end: the checkout is
-	// given back without the harness block. A restore that fails is part of the
-	// reason the run is recorded with, typed, because a block left behind is a
-	// change in the checkout the agent did not make. Its record is kept (see
-	// recoverPendingHarness), and why is kept beside it for HarnessBusy.
-	//
-	// The exception is a process not confirmed gone: it may be reading and
-	// writing the instruction file, and a restore is a read and then a write over
-	// it, so it would overwrite the agent's edit in between and give the checkout
-	// to the next run while the agent may still be in it. The block and its record
-	// stay, the checkout is held (holdCheckout), and the run is recorded
-	// unresolved, as the caller already records it. A run with no block is held
-	// the same way, with nothing to leave in place: what it would give the next
-	// run is a checkout an agent, or a tool the agent started, may still be
-	// writing.
-	m := job.takeMaterialised()
-	if unconfirmed != nil && r.holdCheckout(job, unconfirmed, m) {
-		// A harness run says what it left behind. A plain run left nothing, and its
-		// reason stays what failed; the hold is told by the refusals (holdMessage).
-		if m != nil {
-			cause = errors.Join(cause, errors.New("the agent process is not confirmed to have exited, so its harness block was left in the checkout and the checkout is held"))
-		}
-	} else if restoreErr := m.Restore(); restoreErr != nil {
-		cause = errors.Join(cause, restoreErr)
-		job.mu.Lock()
-		info, root := job.checkoutInfo, job.checkout
-		job.mu.Unlock()
-		r.settleBlocked(info, root, fmt.Errorf("run %s: %w", job.id, restoreErr))
-	}
+// finish records the end of a run.
+func (r *ManagedRunner) finish(job *managedJob, outcome string, code *int, cause error, providerState string) error {
 	_, storeErr := r.recordRun(job, outcome, code, cause, providerState)
 	job.mu.Lock()
 	job.phase = outcome
@@ -2345,9 +1758,6 @@ func (r *ManagedRunner) Stop(raw json.RawMessage) error {
 func (r *ManagedRunner) Close() error {
 	r.mu.Lock()
 	r.closed = true
-	if r.reapStop != nil {
-		r.stopOnce.Do(func() { close(r.reapStop) })
-	}
 	var jobs []*managedJob
 	for _, j := range r.jobs {
 		jobs = append(jobs, j)

@@ -132,11 +132,19 @@ func Organize(ctx context.Context, board SuggestStore, raw json.RawMessage) (Org
 		return OrganizeResult{}, &store.WorkbenchError{Code: "invalid_input", Message: "request_id and repository_id are at most 128 bytes"}
 	}
 	now := suggestNow()
-	items, read, err := organizeReadBoard(ctx, board)
+	read, err := loadOpenBoard(ctx, board, boardReadOptions{requireTotalOnCut: true})
 	if err != nil {
 		return OrganizeResult{}, err
 	}
-	if err := organizeHydrate(ctx, board, items); err != nil {
+	items := read.items
+	if err := hydrateBoardItems(ctx, board, items, boardHydrateOptions{
+		limit: organizeMaxHydrate,
+		apply: func(dst *suggestItem, fetched suggestItem) {
+			if fetched.Revision > 0 {
+				dst.Revision = fetched.Revision
+			}
+		},
+	}); err != nil {
 		return OrganizeResult{}, err
 	}
 
@@ -236,7 +244,7 @@ func Organize(ctx context.Context, board SuggestStore, raw json.RawMessage) (Org
 	if params.RepositoryID != "" && read.unread > 0 {
 		note = "The read cap is per column of the whole board, so some of the unread rows may belong to other repositories."
 	}
-	ended := read.ended
+	ended := read.complete
 	return OrganizeResult{
 		OK: true, RequestID: params.RequestID, GeneratedAt: now.Unix(), Method: "deterministic",
 		Changes: changes, Order: order, Groups: groups,
@@ -308,171 +316,6 @@ func organizeDue(due *int64) int64 {
 		return int64(^uint64(0) >> 1)
 	}
 	return *due
-}
-
-type organizeReadState struct {
-	unread int
-	ended  bool
-}
-
-func organizeReadBoard(ctx context.Context, board SuggestStore) ([]*suggestItem, organizeReadState, error) {
-	var items []*suggestItem
-	state := organizeReadState{ended: true}
-	seen := map[string]bool{}
-	for _, status := range suggestOpenStatuses {
-		kept, unread, ended, err := organizeReadColumn(ctx, board, status, seen)
-		if err != nil {
-			return nil, organizeReadState{}, err
-		}
-		items = append(items, kept...)
-		state.unread += unread
-		if !ended {
-			state.ended = false
-		}
-	}
-	return items, state, nil
-}
-
-// organizeReadColumn pages one status. fetched counts every row the store
-// returned, including archived or completed cards, so unread is total minus
-// rows actually read and not a guess about which of them were open.
-func organizeReadColumn(ctx context.Context, board SuggestStore, status string, seen map[string]bool) ([]*suggestItem, int, bool, error) {
-	var kept []*suggestItem
-	cursor := ""
-	fetched := 0
-	var total *int
-	var cut bool
-	for page := 0; ; page++ {
-		if page == organizeMaxPages {
-			cut = true
-			break
-		}
-		input := map[string]any{"status": status, "archived": false, "limit": organizePageSize}
-		if cursor != "" {
-			input["cursor"] = cursor
-		}
-		in, err := json.Marshal(input)
-		if err != nil {
-			return nil, 0, false, err
-		}
-		out, err := board.Workbench(ctx, "items.list", in)
-		if err != nil {
-			return nil, 0, false, err
-		}
-		var res struct {
-			Items      []*suggestItem `json:"items"`
-			HasMore    bool           `json:"has_more"`
-			NextCursor string         `json:"next_cursor"`
-			Total      *int           `json:"total"`
-		}
-		if err := json.Unmarshal(out, &res); err != nil {
-			return nil, 0, false, fmt.Errorf("decode items.list: %w", err)
-		}
-		fetched += len(res.Items)
-		if res.Total != nil {
-			total = res.Total
-		}
-		for _, item := range res.Items {
-			if item == nil || item.ID == "" || seen[item.ID] || item.Archived || item.CompletedAt != nil {
-				continue
-			}
-			seen[item.ID] = true
-			item.Status = status
-			kept = append(kept, item)
-		}
-		if !res.HasMore {
-			if total != nil && *total < fetched {
-				return nil, 0, false, organizeTotalError(*total, fetched)
-			}
-			if total != nil && *total > fetched {
-				return kept, *total - fetched, false, nil
-			}
-			return kept, 0, true, nil
-		}
-		if res.NextCursor == "" || res.NextCursor == cursor {
-			cut = true
-			break
-		}
-		cursor = res.NextCursor
-	}
-	if !cut {
-		return kept, 0, true, nil
-	}
-	if total == nil {
-		return nil, 0, false, &store.WorkbenchError{
-			Code:    "unreadable_remainder",
-			Message: "items.list had more tasks and did not say how many, so the unread count would be a guess",
-		}
-	}
-	if *total < fetched {
-		return nil, 0, false, organizeTotalError(*total, fetched)
-	}
-	return kept, *total - fetched, false, nil
-}
-
-func organizeTotalError(total, fetched int) error {
-	return &store.WorkbenchError{
-		Code:    "unreadable_remainder",
-		Message: fmt.Sprintf("items.list total %d is less than the %d tasks already read", total, fetched),
-	}
-}
-
-// organizeHydrate reads links for open cards the list omitted, best-first, up
-// to organizeMaxHydrate. A card it does not read keeps Links == nil, which the
-// proposal treats as unknown: it will not say the task blocks work, and it
-// will not lower the task's priority.
-func organizeHydrate(ctx context.Context, board SuggestStore, items []*suggestItem) error {
-	type entry struct {
-		item  *suggestItem
-		index int
-	}
-	var queue []entry
-	for i, item := range items {
-		if item.Links == nil {
-			queue = append(queue, entry{item, i})
-		}
-	}
-	slices.SortFunc(queue, func(a, b entry) int {
-		if c := cmp.Compare(a.item.priority(), b.item.priority()); c != 0 {
-			return c
-		}
-		if c := compareDue(a.item.DueAt, b.item.DueAt); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.index, b.index)
-	})
-	for n, e := range queue {
-		if n == organizeMaxHydrate {
-			break
-		}
-		item := e.item
-		in, err := json.Marshal(map[string]string{"id": item.ID})
-		if err != nil {
-			return err
-		}
-		out, err := board.Workbench(ctx, "items.get", in)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			continue
-		}
-		var res struct {
-			Item suggestItem `json:"item"`
-		}
-		if err := json.Unmarshal(out, &res); err != nil {
-			continue
-		}
-		links := []suggestLink{}
-		if res.Item.Links != nil {
-			links = *res.Item.Links
-		}
-		item.Links = &links
-		if res.Item.Revision > 0 {
-			item.Revision = res.Item.Revision
-		}
-	}
-	return nil
 }
 
 func organizeGroups(items []*suggestItem, byID map[string]*suggestItem, inScope func(*suggestItem) bool) []OrganizeGroup {

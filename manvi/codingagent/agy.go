@@ -100,6 +100,9 @@ func openAgy(ctx context.Context, options Options, argv func(mode string) []stri
 }
 
 func startAgy(ctx context.Context, options Options, argv func(mode string) []string) (*Agy, error) {
+	if err := validateSessionInstructions("Antigravity", options.SessionInstructions); err != nil {
+		return nil, beforeStart(err)
+	}
 	program, err := exec.LookPath(options.Program)
 	if err != nil {
 		return nil, beforeStart(fmt.Errorf("resolve managed Antigravity executable: %w", err))
@@ -321,16 +324,24 @@ func (s *Agy) Initialize(ctx context.Context) error {
 	var sessionReply json.RawMessage
 	resumed := opaque(s.options.Resume)
 	if resumed {
-		sessionReply, err = s.call(ready, "session/resume", map[string]any{
+		params := map[string]any{
 			"sessionId":  s.options.Resume,
 			"cwd":        s.options.Cwd,
 			"mcpServers": mcpServers,
-		})
+		}
+		if s.options.SessionInstructions != "" {
+			params["systemInstructions"] = s.options.SessionInstructions
+		}
+		sessionReply, err = s.call(ready, "session/resume", params)
 	} else {
-		sessionReply, err = s.call(ready, "session/new", map[string]any{
+		params := map[string]any{
 			"cwd":        s.options.Cwd,
 			"mcpServers": mcpServers,
-		})
+		}
+		if s.options.SessionInstructions != "" {
+			params["systemInstructions"] = s.options.SessionInstructions
+		}
+		sessionReply, err = s.call(ready, "session/new", params)
 	}
 	if err != nil {
 		return err
@@ -499,7 +510,7 @@ func (s *Agy) Close() (Exit, error) {
 func (s *Agy) StartTurn(ctx context.Context, brief string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.ready || s.started || strings.TrimSpace(brief) == "" || len(brief) > 128*1024 || !utf8.ValidString(brief) || strings.ContainsRune(brief, 0) {
+	if !s.ready || s.started || strings.TrimSpace(brief) == "" || len(s.options.SessionInstructions)+len(brief) > MaxTurnBytes || !utf8.ValidString(brief) || strings.ContainsRune(brief, 0) {
 		return errors.New("a managed connection accepts one bounded, nonblank task brief")
 	}
 	s.started = true

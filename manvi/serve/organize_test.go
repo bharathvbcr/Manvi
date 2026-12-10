@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 // an unread count. It records every method. items.put and evidence are failures
 // the proposal must never reach.
 type organizeFakeStore struct {
+	mu        sync.Mutex
 	items     []map[string]any
 	withLinks bool
 	omitTotal bool
@@ -37,6 +39,8 @@ type organizeFakeStore struct {
 }
 
 func (f *organizeFakeStore) Workbench(_ context.Context, method string, input json.RawMessage) (json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.methods = append(f.methods, method)
 	if method == "items.put" {
 		f.puts++

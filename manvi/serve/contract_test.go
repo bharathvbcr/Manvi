@@ -30,8 +30,6 @@ var contractTypes = map[string]reflect.Type{
 	"HelloParams":        reflect.TypeFor[HelloParams](),
 	"HelloResult":        reflect.TypeFor[HelloResult](),
 	"OpLimit":            reflect.TypeFor[OpLimit](),
-	"DevmapStatusParams": reflect.TypeFor[devmapStatusParams](),
-	"DevmapQueryParams":  reflect.TypeFor[devmapQueryParams](),
 	"RefineParams":       reflect.TypeFor[refineRequest](),
 	"FileCheckParams":    reflect.TypeFor[FileCheckParams](),
 	"CommandCheckParams": reflect.TypeFor[CommandCheckParams](),
@@ -201,7 +199,6 @@ func currentContract(t *testing.T) serveContract {
 	t.Cleanup(func() { _ = scan.Close() })
 	full := opsOf(t, Options{Modules: []Module{
 		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}},
-		DevmapModule{ForRoot: func(string) DevmapClient { return &fakeDevmap{} }},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
 	}})

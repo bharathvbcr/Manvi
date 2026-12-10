@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -19,9 +20,11 @@ func TestManagedCloseWaitsAtLeastCodingagentsCloseBudget(t *testing.T) {
 // is inside codingagent's close budget: Close waits for it and reports nothing.
 func TestShutdownWaitsOutAProviderCloseWithinTheBudget(t *testing.T) {
 	root := scanRepo(t, map[string]string{"CLAUDE.md": "project rules\n"})
-	var session *managedTestSession
-	m := unconfirmedLifecycle(t, root, &session, func(s *managedTestSession) {
+	var m *managedLifecycle
+	m = newManagedLifecycleAt(t, root, "claude", func(ctx context.Context, o codingagent.Options) *managedTestSession {
+		s := m.fixtureSession(ctx, o)
 		s.closeDelay = 6500 * time.Millisecond
+		return s
 	})
 	prepared, err := m.runner.Prepare(t.Context(), preparing("launch", ""))
 	if err != nil {

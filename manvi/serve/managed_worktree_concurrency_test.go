@@ -3,7 +3,6 @@ package serve
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -77,6 +75,7 @@ func TestManagedRunnerParallelDistinctWorktreesAndSameCheckoutBusy(t *testing.T)
 
 	var mu sync.Mutex
 	sessions := map[string]*managedTestSession{}
+	instructions := map[string]string{}
 	runner, err := NewManagedRunner(client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {
 		cfg := codingagent.Effective{
 			Cwd: options.Cwd, ApprovalPolicy: "on-request", ApprovalsReviewer: "user",
@@ -88,6 +87,7 @@ func TestManagedRunnerParallelDistinctWorktreesAndSameCheckoutBusy(t *testing.T)
 		s := &managedTestSession{ctx: ctx, config: cfg, events: make(chan codingagent.Event, 16), withRequest: true}
 		mu.Lock()
 		sessions[options.Cwd] = s
+		instructions[options.Cwd] = options.SessionInstructions
 		mu.Unlock()
 		return s, nil
 	}, func(err error) string { return err.Error() })
@@ -130,48 +130,34 @@ func TestManagedRunnerParallelDistinctWorktreesAndSameCheckoutBusy(t *testing.T)
 		t.Fatalf("parallel distinct-worktree harnessed runs failed: wtA=%v wtB=%v", errA, errB)
 	}
 
-	// Both checkouts must hold live harness blocks simultaneously.
+	// Both sessions must receive ephemeral SessionInstructions while leaving CLAUDE.md untouched on disk.
 	for name, dir := range map[string]string{"wtA": wtA, "wtB": wtB} {
-		if busy := runner.HarnessBusy(dir); busy == nil || busy.Code != ErrHarnessBusy {
-			t.Fatalf("%s is not marked busy while its harness run is live: %v", name, busy)
+		mu.Lock()
+		gotInstr := instructions[dir]
+		mu.Unlock()
+		if !strings.Contains(gotInstr, "house-rules") {
+			t.Fatalf("%s session missing ephemeral harness instructions: %q", name, gotInstr)
 		}
-		if body := readFile(t, dir, "CLAUDE.md"); !strings.Contains(body, harnessBeginMarker) {
-			t.Fatalf("%s CLAUDE.md missing live harness block: %q", name, body)
+		if body := readFile(t, dir, "CLAUDE.md"); body != "rules\n" {
+			t.Fatalf("%s CLAUDE.md was mutated on disk: %q", name, body)
+		}
+		if status := gitIn(t, dir, "status", "--porcelain"); status != "" {
+			t.Fatalf("%s git status dirty during live run: %q", name, status)
 		}
 	}
 
-	// Layer 2 (ManagedRunner.enterCheckout): even through a symlink alias to wtA,
-	// same-checkout admission fails closed with ErrHarnessBusy while wtB is live.
-	wtAAlias := filepath.Join(t.TempDir(), "wtA-symlink")
-	if err := os.Symlink(wtA, wtAAlias); err != nil {
-		t.Fatal(err)
-	}
-	probeJob := &managedJob{done: make(chan struct{}), harnessRef: ManagedHarness{Kind: "named", Name: "registered"}}
-	sameCheckoutErr := runner.enterCheckout(probeJob, managedRun{Cwd: wtAAlias})
-	var typed *Error
-	if !errors.As(sameCheckoutErr, &typed) || typed.Code != ErrHarnessBusy {
-		t.Fatalf("concurrent enterCheckout on busy wtA symlink returned %v, want %s", sameCheckoutErr, ErrHarnessBusy)
-	}
-
-	// Stop both live runs cleanly and verify both checkouts restore CLAUDE.md byte-for-byte.
+	// Stop both live runs cleanly and verify both checkouts stay untouched.
 	for _, runID := range []string{"run-a1", "run-b1"} {
 		if err := runner.Stop(json.RawMessage(fmt.Sprintf(`{"id":%q}`, runID))); err != nil {
 			t.Fatalf("Stop %s: %v", runID, err)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if runner.HarnessBusy(wtA) == nil && runner.HarnessBusy(wtB) == nil {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
 	for name, dir := range map[string]string{"wtA": wtA, "wtB": wtB} {
-		if busy := runner.HarnessBusy(dir); busy != nil {
-			t.Fatalf("%s remained busy after run stopped: %v", name, busy)
-		}
 		if got := readFile(t, dir, "CLAUDE.md"); got != "rules\n" {
-			t.Fatalf("%s CLAUDE.md was not restored cleanly: %q", name, got)
+			t.Fatalf("%s CLAUDE.md changed after run stopped: %q", name, got)
+		}
+		if status := gitIn(t, dir, "status", "--porcelain"); status != "" {
+			t.Fatalf("%s git status dirty after run stopped: %q", name, status)
 		}
 	}
 }

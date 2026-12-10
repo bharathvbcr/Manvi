@@ -613,3 +613,153 @@ func TestRefineGroundsInTheRequestedRootAndRefusesWithoutOne(t *testing.T) {
 		t.Fatalf("refine = %+v, roots = %v", r, roots)
 	}
 }
+
+func TestRefineToolEnabledQueriesOnDemandWithoutPrefetch(t *testing.T) {
+	devmap := &refineDevmap{status: builtIndex(), known: map[string]bool{"EnhancementRunner": true}}
+	env := refineFixture(t, devmap)
+	env.provider.cap.SupportsTools = true
+
+	var round atomic.Int32
+	env.provider.stream = func(ctx context.Context, req llm.Request) (llm.Stream, error) {
+		n := round.Add(1)
+		env.calls.Add(1)
+		env.requests <- req
+		if n == 1 {
+			// On round 1, zero pre-fetch DevMap queries should have happened yet.
+			if asked := devmap.asked(); len(asked) != 0 {
+				t.Errorf("pre-fetch ran %d devmap queries before round 1: %+v", len(asked), asked)
+			}
+			names := map[string]bool{}
+			for _, tool := range req.Tools {
+				names[tool.Name] = true
+			}
+			for _, want := range []string{"board_list", "devmap_explore", "devmap_impact"} {
+				if !names[want] {
+					t.Errorf("round 1 missing tool %q in %+v", want, req.Tools)
+				}
+			}
+			return &enhancementTestStream{response: llm.Response{
+				StopReason:       llm.StopToolUse,
+				MaxTokensApplied: req.MaxTokens,
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{ID: "c1", Name: "devmap_explore", Arguments: json.RawMessage(`{"symbol":"EnhancementRunner"}`)},
+						llm.ToolCallBlock{ID: "c2", Name: "devmap_impact", Arguments: json.RawMessage(`{"symbol":"EnhancementRunner"}`)},
+						llm.ToolCallBlock{ID: "c3", Name: "board_list", Arguments: json.RawMessage(`{}`)},
+					},
+				},
+			}}, nil
+		}
+		// Round 2 should carry tool results back to the model.
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role != llm.RoleUser || len(last.Content) != 3 {
+			t.Errorf("round 2 last message = %+v, want 3 tool results", last)
+		}
+		finalJSON := `{"acceptance_criteria":["E42 no longer fails EnhancementRunner"],
+			"split_into":[` + fullSplits("Diagnose E42") + `,` + fullSplits("Fix E42") + `],
+			"duplicate_of":[{"id":"d","reason":"same E42 failure"}],"rationale":"tool-grounded"}`
+		return &enhancementTestStream{response: llm.Response{
+			StopReason:       llm.StopEndTurn,
+			MaxTokensApplied: req.MaxTokens,
+			Message:          llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: finalJSON}}},
+		}}, nil
+	}
+
+	got := env.mustRefine(t, "tool-grounded-1")
+	if got.Applied || !got.OK || got.EnhancementID == "" {
+		t.Fatalf("unexpected RefineResult header: %+v", got)
+	}
+	if got.Grounding.Status != "grounded" || got.Grounding.GenerationID != 7 || len(got.Grounding.Symbols) != 1 {
+		t.Fatalf("grounding = %+v", got.Grounding)
+	}
+	if !got.Grounding.Symbols[0].Found || got.Grounding.Symbols[0].Impact == nil {
+		t.Fatalf("symbol grounding missing explore/impact: %+v", got.Grounding.Symbols[0])
+	}
+	if got.Grounding.Board.Scanned == 0 {
+		t.Fatalf("board grounding not populated after board_list: %+v", got.Grounding.Board)
+	}
+	if len(got.Proposal.AcceptanceCriteria) != 1 || len(got.Proposal.Splits) != 2 || len(got.Proposal.Duplicates) != 1 || len(got.Dropped) != 0 {
+		t.Fatalf("proposal = %+v dropped = %+v", got.Proposal, got.Dropped)
+	}
+	cites := got.Proposal.AcceptanceCriteria[0].Cites
+	if len(cites) != 2 || cites[0] != "devmap:explore:EnhancementRunner" || cites[1] != "devmap:impact:EnhancementRunner" {
+		t.Fatalf("unexpected citations: %v", cites)
+	}
+	if len(got.Proposal.Duplicates[0].Cites) != 1 || got.Proposal.Duplicates[0].Cites[0] != "board:items.list" {
+		t.Fatalf("unexpected duplicate citations: %v", got.Proposal.Duplicates[0].Cites)
+	}
+	if gotCalls := env.calls.Load(); gotCalls != 2 {
+		t.Fatalf("model calls = %d, want 2", gotCalls)
+	}
+}
+
+func TestRefineToolEnabledSkipsDevmapWhenModelAnswersDirectly(t *testing.T) {
+	devmap := &refineDevmap{status: builtIndex(), known: map[string]bool{"EnhancementRunner": true}}
+	env := refineFixture(t, devmap)
+	env.provider.cap.SupportsTools = true
+	env.answer(`{"acceptance_criteria":["E42 returns a clear error"],"split_into":[],"duplicate_of":[{"id":"d","reason":"guessed without board_list"}]}`)
+
+	got := env.mustRefine(t, "tool-direct-1")
+	if asked := devmap.asked(); len(asked) != 0 {
+		t.Fatalf("expected zero devmap queries when model answered directly, got %+v", asked)
+	}
+	if got.Grounding.Status != "no_symbols" {
+		t.Fatalf("grounding status = %q, want no_symbols", got.Grounding.Status)
+	}
+	// Duplicate proposed without calling board_list must be dropped fail-closed.
+	if len(got.Proposal.Duplicates) != 0 || len(got.Dropped) != 1 || got.Dropped[0].Kind != "duplicate_of" {
+		t.Fatalf("unverified duplicate should be dropped: proposal=%+v dropped=%+v", got.Proposal.Duplicates, got.Dropped)
+	}
+}
+
+func TestRefineToolEnabledHandlesUnknownToolAndEnforcesRoundBudget(t *testing.T) {
+	devmap := &refineDevmap{status: builtIndex()}
+	env := refineFixture(t, devmap)
+	env.provider.cap.SupportsTools = true
+
+	var calls atomic.Int32
+	env.provider.stream = func(ctx context.Context, req llm.Request) (llm.Stream, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			return &enhancementTestStream{response: llm.Response{
+				StopReason:       llm.StopToolUse,
+				MaxTokensApplied: req.MaxTokens,
+				Message: llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.ToolCallBlock{ID: "bad1", Name: "shell_exec", Arguments: json.RawMessage(`{}`)}},
+				},
+			}}, nil
+		}
+		last := req.Messages[len(req.Messages)-1]
+		res, ok := last.Content[0].(llm.ToolResultBlock)
+		if !ok || !res.IsError {
+			t.Errorf("unknown tool did not produce IsError tool result: %+v", last.Content)
+		}
+		return &enhancementTestStream{response: llm.Response{
+			StopReason:       llm.StopEndTurn,
+			MaxTokensApplied: req.MaxTokens,
+			Message:          llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: `{"acceptance_criteria":["Recovered after unknown tool"],"split_into":[],"duplicate_of":[]}`}}},
+		}}, nil
+	}
+	got := env.mustRefine(t, "tool-unknown-1")
+	if len(got.Proposal.AcceptanceCriteria) != 1 {
+		t.Fatalf("proposal = %+v", got.Proposal)
+	}
+
+	// Now verify a model that keeps requesting tools past maxRefineToolRounds is refused.
+	env.provider.stream = func(ctx context.Context, req llm.Request) (llm.Stream, error) {
+		return &enhancementTestStream{response: llm.Response{
+			StopReason:       llm.StopToolUse,
+			MaxTokensApplied: req.MaxTokens,
+			Message: llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.ToolCallBlock{ID: "loop", Name: "board_list", Arguments: json.RawMessage(`{}`)}},
+			},
+		}}, nil
+	}
+	if _, err := env.refine(t.Context(), "tool-budget-exhausted", 2); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("exhausted tool rounds err = %v, want budget error", err)
+	}
+}
+

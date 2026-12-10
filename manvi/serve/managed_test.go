@@ -427,8 +427,13 @@ func TestManagedHostPersistsCallbacksAndRequiresNativeActivationBeforeOneTurn(t 
 			if !found || !strings.HasPrefix(brief, "## Agent guidance\n") || !containsEither(brief, "waylode_insights", "gitpulse_insights") || !strings.Contains(brief, "## Title\nInspect fixture\n") {
 				t.Fatalf("the managed turn did not deliver the recorded brief with its guidance:\n%s", turn)
 			}
-			if !strings.Contains(preface, "waylode_complete_task") || !strings.Contains(preface, "Do not publish changes") {
-				t.Fatalf("an ask-mode turn lost its completion or publishing rule:\n%s", preface)
+			if !strings.Contains(preface, "Do not publish changes") {
+				t.Fatalf("an ask-mode turn lost its publishing rule:\n%s", preface)
+			}
+			for _, forbidden := range []string{"waylode_complete_task", "gitpulse_complete_task", "waylode_agent_inbox", "waylode_agent_send", "waylode_inbox_read"} {
+				if strings.Contains(preface, forbidden) {
+					t.Fatalf("managedTurn preface still hardcodes host MCP tool %q:\n%s", forbidden, preface)
+				}
 			}
 			if withRequest && session.replies.Load() != 1 {
 				t.Fatal("human response was lost or duplicated")
@@ -449,11 +454,10 @@ func TestManagedHostPersistsCallbacksAndRequiresNativeActivationBeforeOneTurn(t 
 	}
 }
 
-// TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim: only an attempt
-// that may edit is told how to finish the task, every attempt is told not to
-// publish, only a Claude session (which loads user settings alone) is told the
-// repository's own instructions were not loaded, and the recorded brief rides
-// along byte for byte at the end.
+// TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim: every attempt is
+// told not to publish, inspect attempts are told not to modify files or status,
+// no host-specific MCP tool names or provider file-reading boilerplate appear
+// in the preface, and the recorded brief rides along byte for byte at the end.
 func TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim(t *testing.T) {
 	brief := "# Task brief v1\n\n## Agent guidance\nRead before you write.\n\n## Title\nKeep E42 `$(touch nope)` 🧪\n"
 	for _, provider := range []string{"claude", "codex", "agy"} {
@@ -463,33 +467,27 @@ func TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim(t *testing.T) {
 			if !found {
 				t.Fatalf("%s/%s: the brief is not carried verbatim at the end:\n%s", provider, mode, turn)
 			}
-			if !strings.Contains(preface, "This is one unattended turn") {
+			if !strings.Contains(preface, "Managed unattended single-turn session") {
 				t.Fatalf("%s/%s: single-turn prompt missing single-turn phrasing:\n%s", provider, mode, preface)
 			}
-			if strings.Contains(preface, "waylode_complete_task") == (mode == "inspect") {
-				t.Fatalf("%s/%s: completion rule is wrong for the mode:\n%s", provider, mode, preface)
-			}
-			// An inspect turn names neither spelling of the completion tool.
-			if mode == "inspect" && containsEither(preface, "waylode_complete_task", "gitpulse_complete_task") {
-				t.Fatalf("%s/inspect: names a completion tool it must not use:\n%s", provider, preface)
-			}
-			if mode != "inspect" && !strings.Contains(preface, "waylode_agent_inbox") {
-				t.Fatalf("%s/%s: non-inspect turn missing A2A peer guidance:\n%s", provider, mode, preface)
+			for _, forbidden := range []string{
+				"waylode_complete_task",
+				"gitpulse_complete_task",
+				"waylode_agent_inbox",
+				"waylode_agent_send",
+				"waylode_inbox_read",
+				"read the repository's AGENTS.md and CLAUDE.md",
+				"read the repository's AGENTS.md and GEMINI.md",
+			} {
+				if strings.Contains(preface, forbidden) {
+					t.Fatalf("%s/%s: preface must not contain %q:\n%s", provider, mode, forbidden, preface)
+				}
 			}
 			if mode == "inspect" && !strings.Contains(preface, "do not modify files or change the task's status") {
 				t.Fatalf("%s/inspect: not told to leave files and status alone:\n%s", provider, preface)
 			}
 			if !strings.Contains(preface, "Do not publish changes (push, merge, release)") {
 				t.Fatalf("%s/%s: publishing rule missing:\n%s", provider, mode, preface)
-			}
-			if strings.Contains(preface, "read the repository's AGENTS.md and CLAUDE.md") != (provider == "claude") {
-				t.Fatalf("%s/%s: claude project-instructions notice is wrong for the provider:\n%s", provider, mode, preface)
-			}
-			if strings.Contains(preface, "read the repository's AGENTS.md and GEMINI.md") != (provider == "agy") {
-				t.Fatalf("%s/%s: agy project-instructions notice is wrong for the provider:\n%s", provider, mode, preface)
-			}
-			if !strings.Contains(preface, "It opens with the agent guidance") {
-				t.Fatalf("%s/%s: a brief with guidance was not described as having it:\n%s", provider, mode, preface)
 			}
 		}
 	}
@@ -498,11 +496,10 @@ func TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim(t *testing.T) {
 	if strings.Contains(multi, "This is one unattended turn") || !strings.Contains(multi, "multi-turn session (up to 4 follow-up turns") {
 		t.Fatalf("multi-turn prompt misdescribed continuations:\n%s", multi)
 	}
-	// A store that predates the guidance section ships separately from this
-	// binary; its brief must not be described as carrying guidance it lacks.
+	// A store that predates the guidance section still carries the brief verbatim.
 	old := "# Task brief v1\n\n## Title\nKeep E42\n"
 	turn := managedTurn("codex", "edit", old, 0)
-	if strings.Contains(turn, "It opens with the agent guidance") || !strings.Contains(turn, "read the repository's own instructions") || !strings.HasSuffix(turn, "\n\n"+old) {
+	if !strings.HasSuffix(turn, "\n\n"+old) {
 		t.Fatalf("a brief without guidance was misdescribed:\n%s", turn)
 	}
 }

@@ -27,6 +27,12 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `manvi serve` and managed coding-agent sessions:
+  - Harness spec sections are now delivered ephemerally over each provider's in-memory session channel (`claude --append-system-prompt`, Codex `developerInstructions`, Antigravity `systemInstructions`) under a combined 128 KiB turn budget instead of mutating checkout files (`CLAUDE.md`, `AGENTS.md`, `.devcouncil/managed-harness-pending.json`), removing `harness_materialise.go` and checkout-overlap locks (`Lease`, `HarnessBusy`).
+  - Stripped hardcoded Waylode MCP tool names and provider file-reading boilerplate from `managedTurn`.
+  - Removed unused `devmap.status` and `devmap.query` RPC handlers from `manvi serve` and updated `contracts/serve.ops.schema.json` and `contracts/CHECKSUMS`.
+  - Consolidated `work.tasks.organize` and `work.tasks.suggest` board paging and link hydration into a shared loader (`board_loader.go`) using bounded parallel `items.get` workers.
+  - Converted `work.enhancements.refine` to a bounded tool-enabled refinement turn with on-demand read-only DevMap (`devmap_explore`, `devmap_impact`) and board (`board_list`) tools while preserving the `RefineResult` contract.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

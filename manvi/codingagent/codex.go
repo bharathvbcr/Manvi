@@ -17,7 +17,11 @@ import (
 	"unicode/utf8"
 )
 
-const MaxFrameBytes = 1024 * 1024
+const (
+	MaxFrameBytes = 1024 * 1024
+	// MaxTurnBytes bounds the combined ephemeral session instructions and task brief.
+	MaxTurnBytes = 128 * 1024
+)
 
 // Options contains host-selected settings. Program is an absolute executable
 // path or a name resolved through the host PATH. Bypass is explicit for this connection and is never inferred from defaults.
@@ -37,6 +41,23 @@ type Options struct {
 	// `agy acp --include-default-customizations=false`) that accept per-session
 	// MCP definitions during session creation and resumption.
 	McpServers []McpServer
+	// SessionInstructions carries ephemeral harness instructions delivered
+	// through the provider's in-memory session channel rather than mutating
+	// repository instruction files on disk.
+	SessionInstructions string
+}
+
+func validateSessionInstructions(provider, s string) error {
+	if s == "" {
+		return nil
+	}
+	if !utf8.ValidString(s) || strings.ContainsRune(s, 0) {
+		return fmt.Errorf("managed %s session instructions must be valid UTF-8 without NUL bytes", provider)
+	}
+	if len(s) > MaxTurnBytes {
+		return fmt.Errorf("managed %s session instructions exceed the %d-byte turn budget", provider, MaxTurnBytes)
+	}
+	return nil
 }
 
 // McpEnvVar is a single environment variable passed to an explicit ACP MCP server.
@@ -379,6 +400,9 @@ func openCodex(ctx context.Context, options Options, args []string) (*Codex, err
 	return s, nil
 }
 func startCodex(ctx context.Context, options Options, args []string) (*Codex, error) {
+	if err := validateSessionInstructions("Codex", options.SessionInstructions); err != nil {
+		return nil, beforeStart(err)
+	}
 	if len(options.McpServers) > 0 {
 		mcpServers, err := normalizeMcpServers("Codex", options.McpServers)
 		if err != nil {
@@ -444,20 +468,22 @@ func (s *Codex) Initialize(ctx context.Context) error {
 		// ephemeral:true: that would ask Codex to mint a new thread.
 		method = "thread/resume"
 		params, err = json.Marshal(struct {
-			ThreadID string `json:"threadId"`
-			Cwd      string `json:"cwd"`
-			Approval string `json:"approvalPolicy"`
-			Reviewer string `json:"approvalsReviewer"`
-			Sandbox  string `json:"sandbox"`
-		}{options.Resume, options.Cwd, approval, reviewer, sandbox})
+			ThreadID              string `json:"threadId"`
+			Cwd                   string `json:"cwd"`
+			Approval              string `json:"approvalPolicy"`
+			Reviewer              string `json:"approvalsReviewer"`
+			Sandbox               string `json:"sandbox"`
+			DeveloperInstructions string `json:"developerInstructions,omitempty"`
+		}{options.Resume, options.Cwd, approval, reviewer, sandbox, options.SessionInstructions})
 	} else {
 		params, err = json.Marshal(struct {
-			Cwd       string `json:"cwd"`
-			Approval  string `json:"approvalPolicy"`
-			Reviewer  string `json:"approvalsReviewer"`
-			Sandbox   string `json:"sandbox"`
-			Ephemeral bool   `json:"ephemeral"`
-		}{options.Cwd, approval, reviewer, sandbox, true})
+			Cwd                   string `json:"cwd"`
+			Approval              string `json:"approvalPolicy"`
+			Reviewer              string `json:"approvalsReviewer"`
+			Sandbox               string `json:"sandbox"`
+			Ephemeral             bool   `json:"ephemeral"`
+			DeveloperInstructions string `json:"developerInstructions,omitempty"`
+		}{options.Cwd, approval, reviewer, sandbox, true, options.SessionInstructions})
 	}
 	if err != nil {
 		return err
@@ -544,7 +570,7 @@ func (s *Codex) Close() (Exit, error) {
 func (s *Codex) StartTurn(ctx context.Context, brief string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.ready || s.started || strings.TrimSpace(brief) == "" || len(brief) > 128*1024 {
+	if !s.ready || s.started || strings.TrimSpace(brief) == "" || len(s.options.SessionInstructions)+len(brief) > MaxTurnBytes {
 		return errors.New("a managed connection accepts one bounded, nonblank task brief")
 	}
 	s.started = true // Uncertain send can never become a second model turn.

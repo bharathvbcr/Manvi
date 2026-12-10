@@ -130,12 +130,6 @@ type VerifyDeps struct {
 	CoverageFile   string
 	// Devmap returns the code-intelligence client for a worktree.
 	Devmap func(worktree string) DevmapClient
-	// Lease, when set, takes the worktree in the managed runner's checkout table
-	// for the life of the job: it refuses the verification when a managed harness
-	// block may be in the worktree, and while the lease is held a managed harness
-	// prepare on the worktree is refused. Nil means none is known (no managed
-	// lane). See ManagedRunner.Lease.
-	Lease CheckoutLease
 	// NewVerifier builds the path verifier for a worktree. Nil uses
 	// devcouncil.NewPathVerifier.
 	NewVerifier func(root, verifierBinary, coverageFile string) (devcouncil.PathChecker, error)
@@ -329,31 +323,9 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 	// The worktree is the only root this job reads. It must exist and be the
 	// top of a git work tree; nothing falls back to the process's directory.
-	root, e := canonicalRepoRoot(ctx, "worktree", params.Worktree)
-	if e != nil {
+	if _, e := canonicalRepoRoot(ctx, "worktree", params.Worktree); e != nil {
 		return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
 	}
-	// What is verified is the agent's diff. While a managed harness block is in
-	// the worktree the diff is not, so the check refuses and does not judge it;
-	// and while this job reads the diff, a harness prepare on the worktree is
-	// refused. The lease is the same table entry for both, held until the job
-	// ends: every return below gives it back, and the job's goroutine takes it
-	// over once it exists.
-	release := func() {}
-	if lease := r.deps.Lease; lease != nil {
-		held, e := lease(root)
-		if e != nil {
-			return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
-		}
-		release = held
-	}
-	handedOver := false
-	defer func() {
-		if !handedOver {
-			release()
-		}
-	}()
-
 	// One claim at a time. The check-then-write below is not atomic in storage,
 	// so two identical requests must not both find nothing and both claim.
 	r.mu.Lock()
@@ -398,21 +370,11 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	job := &verifyJob{cancel: cancel, done: make(chan struct{})}
 	r.jobs[params.RequestID] = job
 	r.wg.Add(1)
-	handedOver = true
-	// Released once, as soon as the checks are done with the worktree and
-	// before the verdict is recorded, so a caller that sees the verdict can
-	// take the worktree at once. Persisting first left a window in which a
-	// settled verification still refused a harness prepare (seen in the race
-	// leg: TestAHarnessPrepareIsRefusedWhileAVerificationHoldsTheWorktree). The
-	// deferred call covers a job that never reaches that line.
-	releaseOnce := sync.OnceFunc(release)
 	go func() {
 		defer r.wg.Done()
-		defer releaseOnce()
 		defer close(job.done)
 		defer cancel()
 		settled := r.executeBounded(jobCtx, record, item, scope)
-		releaseOnce()
 		// Settled on a context of its own: the job context is exactly what ended
 		// when the deadline fired or the host shut down, and the verdict that
 		// says so still has to be recorded.

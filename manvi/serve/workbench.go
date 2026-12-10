@@ -290,9 +290,5 @@ func workbenchHostError(dependency string, err error) *Error {
 	if errors.As(err, &typed) && typed != nil {
 		return typed
 	}
-	var materialise *harnessMaterialiseError
-	if errors.As(err, &materialise) {
-		return &Error{Code: ErrHarnessMaterialise, Message: materialise.cause.Error()}
-	}
 	return dependencyError(dependency, err)
 }

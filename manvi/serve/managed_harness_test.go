@@ -15,18 +15,25 @@ import (
 )
 
 // These tests run a managed attempt over a real task store (the store-backed
-// ones; see managed_lifecycle_test.go) in a real git work tree, with a harness.
+// ones; see managed_lifecycle_test.go) in a real git work tree, with a harness
+// delivered ephemerally through codingagent.Options.SessionInstructions.
 
-func harnessLifecycle(t *testing.T, root, provider string, reads *atomic.Value, starts *atomic.Int32) *managedLifecycle {
+func readFile(t *testing.T, root, rel string) string {
 	t.Helper()
-	instruction, _ := harnessInstructionFile(provider)
+	// #nosec G304 -- test helper reading under t.TempDir.
+	b, err := os.ReadFile(filepath.Join(root, rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func harnessLifecycle(t *testing.T, root, provider string, captured *atomic.Value, starts *atomic.Int32) *managedLifecycle {
+	t.Helper()
 	var m *managedLifecycle
 	m = newManagedLifecycleAt(t, root, provider, func(ctx context.Context, o codingagent.Options) *managedTestSession {
 		starts.Add(1)
-		// What the CLI would find when it starts: read here, before the session
-		// exists, and judged by the test afterwards.
-		b, _ := os.ReadFile(filepath.Join(root, instruction)) // #nosec G304 -- a file under this test's own t.TempDir
-		reads.Store(string(b))
+		captured.Store(o.SessionInstructions)
 		s := m.fixtureSession(ctx, o)
 		s.withRequest = false
 		return s
@@ -58,11 +65,11 @@ func activate(t *testing.T, m *managedLifecycle, p ManagedPrepared) {
 	}
 }
 
-func TestManagedHarnessIsWrittenBeforeTheProcessAndRestoredWhenTheRunEnds(t *testing.T) {
+func TestManagedHarnessIsInjectedEphemerallyWithoutTouchingCheckout(t *testing.T) {
 	root := scanRepo(t, map[string]string{"CLAUDE.md": "project rules\n"})
-	var atStart atomic.Value
+	var captured atomic.Value
 	var starts atomic.Int32
-	m := harnessLifecycle(t, root, "claude", &atStart, &starts)
+	m := harnessLifecycle(t, root, "claude", &captured, &starts)
 
 	prepared, err := m.runner.Prepare(t.Context(), preparing("launch", `{"kind":"named","name":"registered"}`))
 	if err != nil {
@@ -75,9 +82,24 @@ func TestManagedHarnessIsWrittenBeforeTheProcessAndRestoredWhenTheRunEnds(t *tes
 	if prepared.HarnessDigest != spec.Digest() {
 		t.Fatalf("prepared digest = %q, want the spec's %q", prepared.HarnessDigest, spec.Digest())
 	}
-	if started, _ := atStart.Load().(string); !strings.Contains(started, harnessBeginMarker) || !strings.HasPrefix(started, "project rules\n") {
-		t.Fatalf("the harness was not in the instruction file when the process started:\n%s", started)
+	if prepared.HarnessRecovery != "" {
+		t.Fatalf("prepared recovery = %q, want empty", prepared.HarnessRecovery)
 	}
+	instr, _ := captured.Load().(string)
+	if !strings.Contains(instr, "house-rules") {
+		t.Fatalf("SessionInstructions missing harness sections:\n%s", instr)
+	}
+	// Checkout files must NEVER be mutated before, during, or after the run.
+	if got := readFile(t, root, "CLAUDE.md"); got != "project rules\n" {
+		t.Fatalf("CLAUDE.md was mutated during live run:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".devcouncil", "managed-harness-pending.json")); !os.IsNotExist(err) {
+		t.Fatalf("managed-harness-pending.json was created: err=%v", err)
+	}
+	if status := gitIn(t, root, "status", "--porcelain"); status != "" {
+		t.Fatalf("checkout dirty during live run: %q", status)
+	}
+
 	activate(t, m, prepared)
 	run, raw := m.finished()
 	if run.State != "exited" {
@@ -85,10 +107,10 @@ func TestManagedHarnessIsWrittenBeforeTheProcessAndRestoredWhenTheRunEnds(t *tes
 	}
 
 	if got := readFile(t, root, "CLAUDE.md"); got != "project rules\n" {
-		t.Fatalf("the checkout was not given back as it was:\n%s", got)
+		t.Fatalf("CLAUDE.md changed after run:\n%s", got)
 	}
 	if status := gitIn(t, root, "status", "--porcelain"); status != "" {
-		t.Fatalf("the run's diff carries the harness: %q", status)
+		t.Fatalf("checkout dirty after run: %q", status)
 	}
 	var configuration map[string]any
 	if err := json.Unmarshal([]byte(run.Configuration), &configuration); err != nil {
@@ -103,18 +125,19 @@ func TestManagedHarnessIsWrittenBeforeTheProcessAndRestoredWhenTheRunEnds(t *tes
 		}
 	}
 	turn, _ := m.session.sent.Load().(string)
-	if !strings.Contains(turn, "CLAUDE.md") || !strings.Contains(turn, "BEGIN MANVI HARNESS") {
-		t.Fatalf("the turn does not tell the agent where the harness is:\n%s", turn)
+	preface, _, _ := strings.Cut(turn, "\n\n# Task brief v1\n\n")
+	if strings.Contains(preface, "BEGIN MANVI HARNESS") || strings.Contains(preface, "CLAUDE.md") {
+		t.Fatalf("the turn preface should not reference on-disk harness files:\n%s", preface)
 	}
 }
 
-// An attempt with no harness is what it always was: nothing written, nothing in
-// the configuration, nothing added to the turn.
+// An attempt with no harness is what it always was: no SessionInstructions,
+// nothing in the configuration, nothing added to the checkout.
 func TestManagedAttemptWithoutAHarnessIsUnchanged(t *testing.T) {
 	root := scanRepo(t, map[string]string{"AGENTS.md": "rules\n"})
-	var atStart atomic.Value
+	var captured atomic.Value
 	var starts atomic.Int32
-	m := harnessLifecycle(t, root, "codex", &atStart, &starts)
+	m := harnessLifecycle(t, root, "codex", &captured, &starts)
 	prepared, err := m.runner.Prepare(t.Context(), preparing("launch", ""))
 	if err != nil {
 		t.Fatal(err)
@@ -122,55 +145,72 @@ func TestManagedAttemptWithoutAHarnessIsUnchanged(t *testing.T) {
 	if prepared.HarnessDigest != "" {
 		t.Fatalf("a digest appeared with no harness: %q", prepared.HarnessDigest)
 	}
+	if instr, _ := captured.Load().(string); instr != "" {
+		t.Fatalf("SessionInstructions = %q, want empty", instr)
+	}
 	activate(t, m, prepared)
 	run, _ := m.finished()
 	if strings.Contains(run.Configuration, "harness_digest") {
 		t.Fatalf("the configuration names a harness there was none of: %s", run.Configuration)
-	}
-	if turn, _ := m.session.sent.Load().(string); strings.Contains(turn, "MANVI HARNESS") {
-		t.Fatalf("the turn mentions a harness there was none of:\n%s", turn)
 	}
 	if got := readFile(t, root, "AGENTS.md"); got != "rules\n" {
 		t.Fatalf("an attempt with no harness changed the checkout: %q", got)
 	}
 }
 
-// A harness that cannot be written aborts the run: no process starts, the
-// failure is typed, the run is recorded failed, and the file is as it was.
-func TestManagedFailedMaterialisationAbortsTheRunWithoutAProcess(t *testing.T) {
-	root := scanRepo(t, map[string]string{"README.md": "x"})
-	outside := filepath.Join(t.TempDir(), "elsewhere.md")
-	if err := os.WriteFile(outside, []byte("not yours\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(root, "CLAUDE.md")); err != nil {
-		t.Fatal(err)
-	}
-	var atStart atomic.Value
+// If the provider rejects session instructions at start, Prepare fails closed
+// without mutating the checkout and records the run failed.
+func TestManagedProviderRejectionFailsClosedWithoutTouchingCheckout(t *testing.T) {
+	root := scanRepo(t, map[string]string{"CLAUDE.md": "rules\n"})
+	var captured atomic.Value
 	var starts atomic.Int32
-	m := harnessLifecycle(t, root, "claude", &atStart, &starts)
+	m := harnessLifecycle(t, root, "claude", &captured, &starts)
+	m.runner.factory = func(ctx context.Context, o codingagent.Options) (ManagedSession, error) {
+		starts.Add(1)
+		captured.Store(o.SessionInstructions)
+		return nil, errors.New("provider rejected session instructions")
+	}
 
 	_, err := m.runner.Prepare(t.Context(), preparing("launch", `{"kind":"named","name":"registered"}`))
-	if err == nil {
-		t.Fatal("a run whose harness could not be written was prepared")
-	}
-	var typed *harnessMaterialiseError
-	if !errors.As(err, &typed) {
-		t.Fatalf("the failure is not the typed materialisation error: %T %v", err, err)
-	}
-	if got := workbenchHostError("managed preparation", err); got.Code != ErrHarnessMaterialise {
-		t.Fatalf("the host sees code %s, want %s", got.Code, ErrHarnessMaterialise)
-	}
-	if starts.Load() != 0 {
-		t.Fatal("a process was started for a run that could not carry its harness")
+	if err == nil || !strings.Contains(err.Error(), "provider rejected session instructions") {
+		t.Fatalf("Prepare err = %v, want provider rejection", err)
 	}
 	run, raw := m.finished()
-	if run.State != "failed" {
-		t.Fatalf("the aborted run is recorded %s, want failed: %s", run.State, raw)
+	if run.State != "failed" && run.State != "unresolved" {
+		t.Fatalf("the aborted run is recorded %s, want failed or unresolved: %s", run.State, raw)
 	}
-	// #nosec G304 -- a file under this test's own t.TempDir.
-	if got, _ := os.ReadFile(outside); string(got) != "not yours\n" {
-		t.Fatalf("the link's target was written: %q", got)
+	if got := readFile(t, root, "CLAUDE.md"); got != "rules\n" {
+		t.Fatalf("CLAUDE.md was mutated: %q", got)
+	}
+	if status := gitIn(t, root, "status", "--porcelain"); status != "" {
+		t.Fatalf("checkout dirty after provider rejection: %q", status)
+	}
+}
+
+// A harness whose rendered instructions exceed the 128 KiB combined turn budget
+// fails closed before spawning any provider process.
+func TestManagedOversizedHarnessFailsClosedBeforeSpawn(t *testing.T) {
+	root := scanRepo(t, map[string]string{"CLAUDE.md": "rules\n"})
+	var captured atomic.Value
+	var starts atomic.Int32
+	m := harnessLifecycle(t, root, "claude", &captured, &starts)
+	huge := harness.Spec{
+		Name:     "huge",
+		Sections: []harness.Section{{Name: "house-rules", Order: 70, Text: strings.Repeat("x", codingagent.MaxTurnBytes)}},
+	}
+	if err := m.runner.harness.Catalogue.Register(huge); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := m.runner.Prepare(t.Context(), preparing("launch", `{"kind":"named","name":"huge"}`))
+	if err == nil {
+		t.Fatal("Prepare admitted oversized harness, want refusal")
+	}
+	if starts.Load() != 0 {
+		t.Fatalf("provider started %d times for oversized harness, want 0", starts.Load())
+	}
+	if status := gitIn(t, root, "status", "--porcelain"); status != "" {
+		t.Fatalf("checkout dirty after oversized harness refusal: %q", status)
 	}
 }
 
@@ -178,9 +218,9 @@ func TestManagedFailedMaterialisationAbortsTheRunWithoutAProcess(t *testing.T) {
 // stays prepared and the host can send it again, corrected.
 func TestManagedRefusedHarnessLeavesTheAttemptPrepared(t *testing.T) {
 	root := scanRepo(t, map[string]string{"CLAUDE.md": "rules\n"})
-	var atStart atomic.Value
+	var captured atomic.Value
 	var starts atomic.Int32
-	m := harnessLifecycle(t, root, "claude", &atStart, &starts)
+	m := harnessLifecycle(t, root, "claude", &captured, &starts)
 
 	for name, member := range map[string]string{
 		"reserved section name": `{"kind":"named","name":"bad"}`,
@@ -216,16 +256,17 @@ func TestManagedRefusedHarnessLeavesTheAttemptPrepared(t *testing.T) {
 	m.finished()
 }
 
-// However the run ends, the block is taken out before it is recorded finished;
-// a stop is the end that gives no chance to a clean exit path.
-func TestManagedStopRestoresTheHarness(t *testing.T) {
+// Stopping a live harnessed run (or an ungraceful crash) leaves zero checkout
+// mutation because harness instructions live solely in the ephemeral session.
+func TestManagedStopLeavesCheckoutClean(t *testing.T) {
 	root := scanRepo(t, map[string]string{"AGENTS.md": "rules\n"})
 	var m *managedLifecycle
-	var atStart atomic.Value
+	var captured atomic.Value
 	var starts atomic.Int32
-	m = harnessLifecycle(t, root, "codex", &atStart, &starts)
+	m = harnessLifecycle(t, root, "codex", &captured, &starts)
 	// A session that is waiting on a human never finishes by itself.
 	m.runner.factory = func(ctx context.Context, o codingagent.Options) (ManagedSession, error) {
+		captured.Store(o.SessionInstructions)
 		s := m.fixtureSession(ctx, o)
 		m.session = s
 		return s, nil
@@ -234,8 +275,8 @@ func TestManagedStopRestoresTheHarness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := readFile(t, root, "AGENTS.md"); !strings.Contains(got, harnessBeginMarker) {
-		t.Fatal("the harness was not written for the live run")
+	if got := readFile(t, root, "AGENTS.md"); got != "rules\n" {
+		t.Fatalf("AGENTS.md was mutated during live run:\n%s", got)
 	}
 	activate(t, m, prepared)
 	m.awaitDecisions(1)
@@ -244,37 +285,9 @@ func TestManagedStopRestoresTheHarness(t *testing.T) {
 	}
 	m.finished()
 	if got := readFile(t, root, "AGENTS.md"); got != "rules\n" {
-		t.Fatalf("a stopped run left the harness in the checkout:\n%s", got)
+		t.Fatalf("a stopped run changed the checkout:\n%s", got)
 	}
 	if status := gitIn(t, root, "status", "--porcelain"); status != "" {
-		t.Fatalf("the stopped run's diff carries the harness: %q", status)
-	}
-}
-
-// A run that died with Manvi left its block and a record. The next attempt on
-// that checkout, with or without a harness of its own, takes the block out
-// exactly before anything else, and says so in its prepare result.
-func TestManagedPrepareRecoversADeadRunsBlockAndReportsIt(t *testing.T) {
-	root := scanRepo(t, map[string]string{"AGENTS.md": "rules"})
-	if _, err := materialiseHarness(root, "codex", specWithSections(t, houseRules)); err != nil {
-		t.Fatal(err)
-	}
-	var atStart atomic.Value
-	var starts atomic.Int32
-	m := harnessLifecycle(t, root, "codex", &atStart, &starts)
-	prepared, err := m.runner.Prepare(t.Context(), preparing("launch", ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(prepared.HarnessRecovery, "AGENTS.md") {
-		t.Fatalf("the recovery was not reported: %+v", prepared)
-	}
-	if started, _ := atStart.Load().(string); started != "rules" {
-		t.Fatalf("the process started before the dead run's block was out: %q", started)
-	}
-	activate(t, m, prepared)
-	m.finished()
-	if got := readFile(t, root, "AGENTS.md"); got != "rules" {
-		t.Fatalf("the checkout is not as it was: %q", got)
+		t.Fatalf("the stopped run's diff is dirty: %q", status)
 	}
 }

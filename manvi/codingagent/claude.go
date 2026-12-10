@@ -201,6 +201,9 @@ func claudeSessionID() (string, error) {
 // mode and the session identity this host chose, so a test can wrap the real
 // arguments rather than reinventing them and drifting from what ships.
 func startClaude(ctx context.Context, options Options, argv func(mode, session string) []string) (*Claude, error) {
+	if err := validateSessionInstructions("Claude", options.SessionInstructions); err != nil {
+		return nil, beforeStart(err)
+	}
 	program, err := exec.LookPath(options.Program)
 	if err != nil {
 		return nil, beforeStart(fmt.Errorf("resolve managed Claude executable: %w", err))
@@ -268,6 +271,9 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	// lightpanda, …) was gone. The two left were tools plugins register
 	// in-process (cockpit's and blast-radius's selfcheck), which the flag does
 	// not cover.
+	if options.SessionInstructions != "" {
+		args = append(args, "--append-system-prompt", options.SessionInstructions)
+	}
 	args = append(args, "--strict-mcp-config")
 	args, resolvedSandbox, sandboxOwner, isoErr := resolveClaudeIsolation(ctx, cwd, options.Mode, args, seatOverrides)
 	if isoErr != nil {
@@ -564,7 +570,7 @@ func (s *Claude) await(ctx context.Context, id string) (json.RawMessage, error) 
 func (s *Claude) StartTurn(ctx context.Context, brief string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.ready || s.started || strings.TrimSpace(brief) == "" || len(brief) > 128*1024 {
+	if !s.ready || s.started || strings.TrimSpace(brief) == "" || len(s.options.SessionInstructions)+len(brief) > MaxTurnBytes {
 		return errors.New("a managed connection accepts one bounded, nonblank task brief")
 	}
 	s.started = true // Uncertain send can never become a second model turn.

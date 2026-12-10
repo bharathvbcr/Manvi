@@ -213,19 +213,27 @@ func Suggest(ctx context.Context, board SuggestStore, raw json.RawMessage) (Sugg
 	}
 	now := suggestNow().UTC()
 
-	items, complete, err := suggestReadBoard(ctx, board)
+	read, err := loadOpenBoard(ctx, board, boardReadOptions{})
 	if err != nil {
 		return SuggestResult{}, err
 	}
+	items := read.items
 	result := SuggestResult{OK: true, RequestID: params.RequestID, GeneratedAt: now.Unix(),
-		Suggestions: []Suggestion{}, Blocked: []SuggestBlocked{}, Board: SuggestBoard{Scanned: len(items), Complete: complete}}
+		Suggestions: []Suggestion{}, Blocked: []SuggestBlocked{}, Board: SuggestBoard{Scanned: len(items), Complete: read.complete}}
 	inScope := func(item *suggestItem) bool {
 		return params.RepositoryID == "" || item.inRepository(params.RepositoryID)
 	}
 	passesPriority := func(item *suggestItem) bool {
 		return params.MaxPriority == nil || item.priority() <= *params.MaxPriority
 	}
-	if err := suggestHydrate(ctx, board, items, func(item *suggestItem) bool { return inScope(item) && passesPriority(item) }); err != nil {
+	if err := hydrateBoardItems(ctx, board, items, boardHydrateOptions{
+		limit:      suggestMaxHydrate,
+		eligible:   func(item *suggestItem) bool { return suggestStatuses[item.Status] },
+		prioritize: func(item *suggestItem) bool { return inScope(item) && passesPriority(item) },
+		apply: func(dst *suggestItem, fetched suggestItem) {
+			dst.Description = fetched.Description
+		},
+	}); err != nil {
 		return SuggestResult{}, err
 	}
 	for _, item := range items {
@@ -566,121 +574,3 @@ func verificationSignal(ctx context.Context, board SuggestStore, id string) (Sug
 // errEvidenceTruncated says a task's evidence read was cut before it showed a
 // verification record, so the task counts as unchecked.
 var errEvidenceTruncated = errors.New("evidence list truncated")
-
-// suggestReadBoard reads every open column, page by page up to a bound.
-// complete is false when a bound cut any column.
-func suggestReadBoard(ctx context.Context, board SuggestStore) ([]*suggestItem, bool, error) {
-	var items []*suggestItem
-	complete := true
-	seen := map[string]bool{}
-	for _, status := range suggestOpenStatuses {
-		cursor := ""
-		for page := 0; ; page++ {
-			if page == suggestMaxPages {
-				complete = false
-				break
-			}
-			input := map[string]any{"status": status, "archived": false, "limit": suggestPageSize}
-			if cursor != "" {
-				input["cursor"] = cursor
-			}
-			in, err := json.Marshal(input)
-			if err != nil {
-				return nil, false, err
-			}
-			out, err := board.Workbench(ctx, "items.list", in)
-			if err != nil {
-				return nil, false, err
-			}
-			var res struct {
-				Items      []*suggestItem `json:"items"`
-				HasMore    bool           `json:"has_more"`
-				NextCursor string         `json:"next_cursor"`
-			}
-			if err := json.Unmarshal(out, &res); err != nil {
-				return nil, false, fmt.Errorf("decode items.list: %w", err)
-			}
-			for _, item := range res.Items {
-				if item == nil || item.ID == "" || seen[item.ID] || item.Archived || item.CompletedAt != nil {
-					continue
-				}
-				seen[item.ID] = true
-				item.Status = status
-				items = append(items, item)
-			}
-			if !res.HasMore {
-				break
-			}
-			if res.NextCursor == "" {
-				complete = false
-				break
-			}
-			cursor = res.NextCursor
-		}
-	}
-	return items, complete, nil
-}
-
-// suggestHydrate reads the cards a list page returned without links through
-// items.get, at most suggestMaxHydrate of them. Only the columns a task can be
-// suggested from are read, and best-first: cards the request wants (first),
-// then by priority, due date and board position, so the budget goes to likely
-// winners. Cards it does not read keep Links == nil.
-func suggestHydrate(ctx context.Context, board SuggestStore, items []*suggestItem, wanted func(*suggestItem) bool) error {
-	type entry struct {
-		item  *suggestItem
-		index int
-		want  bool
-	}
-	var queue []entry
-	for i, item := range items {
-		if item.Links == nil && suggestStatuses[item.Status] {
-			queue = append(queue, entry{item, i, wanted(item)})
-		}
-	}
-	slices.SortFunc(queue, func(a, b entry) int {
-		if a.want != b.want {
-			if a.want {
-				return -1
-			}
-			return 1
-		}
-		if c := cmp.Compare(a.item.priority(), b.item.priority()); c != 0 {
-			return c
-		}
-		if c := compareDue(a.item.DueAt, b.item.DueAt); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.index, b.index)
-	})
-	for n, e := range queue {
-		if n == suggestMaxHydrate {
-			break
-		}
-		item := e.item
-		in, err := json.Marshal(map[string]string{"id": item.ID})
-		if err != nil {
-			return err
-		}
-		out, err := board.Workbench(ctx, "items.get", in)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			continue
-		}
-		var res struct {
-			Item suggestItem `json:"item"`
-		}
-		if err := json.Unmarshal(out, &res); err != nil {
-			continue
-		}
-		links := []suggestLink{}
-		if res.Item.Links != nil {
-			links = *res.Item.Links
-		}
-		item.Links = &links
-		item.Description = res.Item.Description
-	}
-	return nil
-}
