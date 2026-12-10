@@ -297,16 +297,18 @@ func (c *continuation) steps(dropped *droppedCalls) ([]json.RawMessage, error) {
 	return out, nil
 }
 
-// Replaying opaque fields must not override a caller's changed tool arguments
-// or prose. That would send a request different from the neutral journal.
+// Replaying opaque fields must not override a caller's changed tool arguments,
+// prose, or reasoning. That would send a request different from the neutral journal.
 func validateContinuation(msg llm.Message, steps []json.RawMessage) error {
 	var calls []llm.ToolCallBlock
 	var text strings.Builder
+	var thought strings.Builder
 	for _, raw := range steps {
 		var step struct {
 			Type, ID, Name string
 			Arguments      json.RawMessage
 			Content        []wireContent
+			Summary        []wireContent
 		}
 		if err := json.Unmarshal(raw, &step); err != nil {
 			return fmt.Errorf("gemini: invalid continuation step: %w", err)
@@ -324,16 +326,21 @@ func validateContinuation(msg llm.Message, steps []json.RawMessage) error {
 		if step.Type == TypeFunctionCall {
 			calls = append(calls, llm.ToolCallBlock{ID: llm.CallID(step.ID), Name: step.Name, Arguments: step.Arguments})
 		}
-		if step.Type == InputModelOutput {
-			for _, block := range step.Content {
-				if block.Type == DeltaText {
-					text.WriteString(block.Text)
-				}
+		for _, block := range step.Content {
+			if block.Type != DeltaText {
+				return fmt.Errorf("gemini: continuation holds an unsupported content block of type %q; this adapter cannot verify it against the journaled message, so the turn is refused rather than replayed", llm.TruncateForMessage(block.Type))
 			}
+			text.WriteString(block.Text)
+		}
+		for _, block := range step.Summary {
+			if block.Type != DeltaText {
+				return fmt.Errorf("gemini: continuation holds an unsupported thought summary block of type %q; this adapter cannot verify it against the journaled message, so the turn is refused rather than replayed", llm.TruncateForMessage(block.Type))
+			}
+			thought.WriteString(block.Text)
 		}
 	}
 	expected := msg.ToolCalls()
-	if len(calls) != len(expected) || text.String() != msg.Text() {
+	if len(calls) != len(expected) || text.String() != msg.Text() || thought.String() != messageReasoning(msg) {
 		return errors.New("gemini: private continuation differs from journaled assistant content; use parameter references for sensitive data or start a new history")
 	}
 	for i, call := range calls {
@@ -342,6 +349,16 @@ func validateContinuation(msg llm.Message, steps []json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+func messageReasoning(msg llm.Message) string {
+	var out strings.Builder
+	for _, block := range msg.Content {
+		if r, ok := block.(llm.ReasoningBlock); ok {
+			out.WriteString(r.Text)
+		}
+	}
+	return out.String()
 }
 
 // knownStepType reports whether a model step is one the adapter reads: the
