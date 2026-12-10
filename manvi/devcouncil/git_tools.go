@@ -96,7 +96,7 @@ func (r *Registry) gitTools() []tools.Tool {
 			Handler:   r.gitShow,
 			Batchable: true,
 		},
-		{
+		r.gated(tools.Tool{
 			Schema: schema("devcouncil_git_stage",
 				"Stage named paths for the next commit. Passes the command policy gate — the same "+
 					"ladder as devcouncil_exec_command — and refuses outright to stage credential and "+
@@ -104,8 +104,8 @@ func (r *Registry) gitTools() []tools.Tool {
 				`{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"repository-relative paths to stage (as devcouncil_git_status reports them)"}},"required":["paths"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.gitStage,
-		},
-		{
+		}, r.gitStageGate()),
+		r.gated(tools.Tool{
 			Schema: schema("devcouncil_git_commit",
 				"Commit everything currently staged with the given message. Passes the command "+
 					"policy gate and refuses if the staged set contains a secret path, whatever "+
@@ -114,7 +114,7 @@ func (r *Registry) gitTools() []tools.Tool {
 				`{"type":"object","properties":{"message":{"type":"string"},"allow_empty":{"type":"boolean","description":"permit a commit with no staged changes (default false)"}},"required":["message"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.gitCommit,
-		},
+		}, r.gitCommitGate()),
 	}
 }
 
@@ -454,34 +454,40 @@ func (r *Registry) gitShow(ctx context.Context, call tools.Call) tools.Result {
 // Authorisation is the command gate's, through the exact command line the
 // equivalent shell invocation would have used, so a task allowlist, a global
 // allowlist, a grant, or a posture answers once — for both routes.
-func (r *Registry) gitStage(ctx context.Context, call tools.Call) tools.Result {
+func (r *Registry) prepareGitStage(ctx context.Context, call tools.Call) (rel, argv []string, commandLine string, errRes *tools.Result) {
 	var args struct {
 		Paths []string `json:"paths"`
 	}
 	if err := decode(call, &args); err != nil {
-		return tools.Errorf("bad arguments: %v", err)
+		res := tools.Errorf("bad arguments: %v", err)
+		return nil, nil, "", &res
 	}
 	if len(args.Paths) == 0 {
-		return tools.Errorf("paths is required")
+		res := tools.Errorf("paths is required")
+		return nil, nil, "", &res
 	}
 
-	rel := make([]string, 0, len(args.Paths))
+	rel = make([]string, 0, len(args.Paths))
 	for _, p := range args.Paths {
 		normalized, outside := policy.NormalizeRepoPath(r.deps.Root, p)
 		if outside {
-			return tools.Errorf("path %q does not resolve inside the repository", p)
+			res := tools.Errorf("path %q does not resolve inside the repository", p)
+			return nil, nil, "", &res
 		}
 		rel = append(rel, normalized)
 	}
 	leaked, err := secretPaths(r.matcher(), rel)
 	if err != nil {
-		return unavailable("secret-path check", err)
+		res := unavailable("secret-path check", err)
+		return nil, nil, "", &res
 	}
 	if len(leaked) > 0 {
-		return secretRefusal("stage", leaked)
+		res := secretRefusal("stage", leaked)
+		return nil, nil, "", &res
 	}
 	if aliased := aliasedPaths(r.deps.Root, rel); len(aliased) > 0 {
-		return aliasedRefusal("stage", aliased)
+		res := aliasedRefusal("stage", aliased)
+		return nil, nil, "", &res
 	}
 
 	// The names above were judged as spelled, so git must read them as spelled:
@@ -494,7 +500,8 @@ func (r *Registry) gitStage(ctx context.Context, call tools.Call) tools.Result {
 		append([]string{"ls-files", "-z", "--others", "--modified", "--deleted", "--exclude-standard", "--"},
 			literalSpecs(rel)...)...)
 	if err != nil {
-		return unavailable("staged-set check", err)
+		res := unavailable("staged-set check", err)
+		return nil, nil, "", &res
 	}
 	var expanded []string
 	for _, p := range strings.Split(would, "\x00") {
@@ -504,59 +511,67 @@ func (r *Registry) gitStage(ctx context.Context, call tools.Call) tools.Result {
 	}
 	leaked, err = secretPaths(r.matcher(), expanded)
 	if err != nil {
-		return unavailable("secret-path check", err)
+		res := unavailable("secret-path check", err)
+		return nil, nil, "", &res
 	}
 	if len(leaked) > 0 {
-		return secretRefusal("stage", leaked)
+		res := secretRefusal("stage", leaked)
+		return nil, nil, "", &res
 	}
 	if aliased := aliasedPaths(r.deps.Root, expanded); len(aliased) > 0 {
-		return aliasedRefusal("stage", aliased)
+		res := aliasedRefusal("stage", aliased)
+		return nil, nil, "", &res
 	}
 
-	argv := append([]string{"add", "--"}, rel...)
-	commandLine := renderCommandLine(append([]string{"git"}, argv...))
+	argv = append([]string{"add", "--"}, rel...)
+	commandLine = renderCommandLine(append([]string{"git"}, argv...))
+	return rel, argv, commandLine, nil
+}
+
+func (r *Registry) gitStage(ctx context.Context, _ tools.Call) tools.Result {
+	st, _ := ctx.Value(gitStageStateKey{}).(gitStageState)
 	// Literal through the environment rather than the argv, so the line the gate
 	// judges stays the command the shell equivalent would have been, which is
 	// what allowlists and grants are written against; the setting only narrows
 	// what git matches.
-	return r.gatedGit(ctx, "staging", commandLine, argv, map[string]any{
-		"staged": rel,
+	return r.runGitExec(ctx, st.argv, map[string]any{
+		"staged": st.rel,
 	}, gitRunOptions{env: []string{"GIT_LITERAL_PATHSPECS=1"}})
 }
 
-// gitCommit commits the staged set. The staged paths are re-checked against
-// the secret patterns at commit time, not trusted to whatever staged them:
-// the index is writable by anything with repository access, and the commit is
-// the moment contents become history.
-func (r *Registry) gitCommit(ctx context.Context, call tools.Call) tools.Result {
+func (r *Registry) prepareGitCommit(ctx context.Context, call tools.Call) (st gitCommitState, commandLine string, errRes *tools.Result) {
 	var args struct {
 		Message    string `json:"message"`
 		AllowEmpty bool   `json:"allow_empty"`
 	}
 	if err := decode(call, &args); err != nil {
-		return tools.Errorf("bad arguments: %v", err)
+		res := tools.Errorf("bad arguments: %v", err)
+		return gitCommitState{}, "", &res
 	}
 	if strings.TrimSpace(args.Message) == "" {
-		return tools.Errorf("message is required")
+		res := tools.Errorf("message is required")
+		return gitCommitState{}, "", &res
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	checkCtx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
-	refusal, checkedTree, scanNotes := r.checkStagedForCommit(ctx)
+	refusal, checkedTree, scanNotes := r.checkStagedForCommit(checkCtx)
 	if refusal != nil {
-		return *refusal
+		return gitCommitState{}, "", refusal
 	}
 	// Where the branch stands now, so a commit that has to be taken back can
 	// be taken back to it.
 	var prev string
-	born, err := headExists(ctx, r.deps.Root)
+	born, err := headExists(checkCtx, r.deps.Root)
 	if err != nil {
-		return unavailable("HEAD", err)
+		res := unavailable("HEAD", err)
+		return gitCommitState{}, "", &res
 	}
 	if born {
-		out, err := runGit(ctx, r.deps.Root, "rev-parse", "--verify", "HEAD")
+		out, err := runGit(checkCtx, r.deps.Root, "rev-parse", "--verify", "HEAD")
 		if err != nil {
-			return unavailable("HEAD", err)
+			res := unavailable("HEAD", err)
+			return gitCommitState{}, "", &res
 		}
 		prev = strings.TrimSpace(out)
 	}
@@ -565,14 +580,32 @@ func (r *Registry) gitCommit(ctx context.Context, call tools.Call) tools.Result 
 	if args.AllowEmpty {
 		argv = append(argv, "--allow-empty")
 	}
-	commandLine := renderCommandLine(append([]string{"git"}, argv...))
+	commandLine = renderCommandLine(append([]string{"git"}, argv...))
+	return gitCommitState{
+		argv:        argv,
+		message:     args.Message,
+		checkedTree: checkedTree,
+		prev:        prev,
+		scanNotes:   scanNotes,
+	}, commandLine, nil
+}
 
-	extra := map[string]any{"message": args.Message}
-	if len(scanNotes) > 0 {
+// gitCommit commits the staged set. The staged paths are re-checked against
+// the secret patterns at commit time, not trusted to whatever staged them:
+// the index is writable by anything with repository access, and the commit is
+// the moment contents become history.
+func (r *Registry) gitCommit(ctx context.Context, _ tools.Call) tools.Result {
+	st, _ := ctx.Value(gitCommitStateKey{}).(gitCommitState)
+
+	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	defer cancel()
+
+	extra := map[string]any{"message": st.message}
+	if len(st.scanNotes) > 0 {
 		// A bound held back part of the content check without refusing the
 		// commit. The payload says which and what was still checked; Degraded is
 		// the list the session log records for a result that is not a clean pass.
-		extra["scan_notes"] = scanNotes
+		extra["scan_notes"] = st.scanNotes
 	}
 	// What is reported is what landed, not what was staged: once git has made
 	// the commit it is read back, held to the checked tree, and its id and files
@@ -584,7 +617,7 @@ func (r *Registry) gitCommit(ctx context.Context, call tools.Call) tools.Result 
 			return fmt.Errorf("the commit was made and HEAD could not be read back to check it (%v); "+
 				"inspect it with devcouncil_git_show before anything else", err)
 		}
-		if err := r.confirmLanded(ctx, checkedTree, prev, sha); err != nil {
+		if err := r.confirmLanded(ctx, st.checkedTree, st.prev, sha); err != nil {
 			return err
 		}
 		payload["head"] = map[string]string{"sha": sha, "subject": subject}
@@ -597,9 +630,9 @@ func (r *Registry) gitCommit(ctx context.Context, call tools.Call) tools.Result 
 		}
 		return nil
 	}
-	res := r.gatedGit(ctx, "committing", commandLine, argv, extra, gitRunOptions{afterSuccess: landed})
+	res := r.runGitExec(ctx, st.argv, extra, gitRunOptions{afterSuccess: landed})
 	if !res.IsError {
-		res.Degraded = append(res.Degraded, degradedList(scanNotes)...)
+		res.Degraded = append(res.Degraded, degradedList(st.scanNotes)...)
 	}
 	return res
 }
@@ -678,24 +711,7 @@ type gitRunOptions struct {
 	afterSuccess func(payload map[string]any) error
 }
 
-func (r *Registry) gatedGit(ctx context.Context, verb, commandLine string, argv []string, extra map[string]any, opts gitRunOptions) tools.Result {
-	task, refusal := r.authorisingTask(ctx, verb)
-	if refusal != nil {
-		return *refusal
-	}
-
-	decision, err := r.deps.Gate.EvaluateCommand(commandLine, task)
-	if err != nil {
-		return unavailable("command policy decision", err)
-	}
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, commandLine)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
-	}
-
+func (r *Registry) runGitExec(ctx context.Context, argv []string, extra map[string]any, opts gitRunOptions) tools.Result {
 	// The same construction site as every read-side git child, so the paths
 	// in a commit summary are spelled the way the verifier reads them.
 	spec := gitSpec(r.deps.Root, "", argv)
@@ -731,15 +747,15 @@ func (r *Registry) gatedGit(ctx context.Context, verb, commandLine string, argv 
 	}
 
 	if exitCode != 0 {
-		return annotate(failure(payload, fmt.Sprintf(
-			"git %s failed with exit code %d", argv[0], exitCode)), decision)
+		return failure(payload, fmt.Sprintf(
+			"git %s failed with exit code %d", argv[0], exitCode))
 	}
 	if opts.afterSuccess != nil {
 		if err := opts.afterSuccess(payload); err != nil {
-			return annotate(failure(payload, err.Error()), decision)
+			return failure(payload, err.Error())
 		}
 	}
-	return annotate(ok(payload), decision)
+	return ok(payload)
 }
 
 // secretPaths reports which of paths match the harness's secret-path

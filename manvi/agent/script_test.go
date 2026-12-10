@@ -235,16 +235,16 @@ print("second saw:", second.text)
 // A refusal or a failed call is data the script can branch on, not a crash:
 // Starlark has no try.
 func TestScriptSeesRefusalsAndErrorsAsValues(t *testing.T) {
-	h := scriptHarness(t, `
+	h := scriptHarness(t, fmt.Sprintf(`
 bad = fails()
 print("error:", bad.error, "refused:", bad.refused)
 w = writer()
 print("writer refused:", w.refused, w.text)
-b = devcouncil_batch(calls=[])
+b = %s(calls=[])
 print("batch refused:", b.refused, b.text)
-s = devcouncil_script(script="print(1)")
+s = %s(script="print(1)")
 print("script refused:", s.refused, s.text)
-`, 0)
+`, tools.BatchToolName, tools.ScriptToolName), 0)
 	registerBatchable(t, h, "fails", func(context.Context, tools.Call) tools.Result { return tools.Errorf("nope") })
 	wrote := 0
 	if err := h.tools.Register(tools.Tool{

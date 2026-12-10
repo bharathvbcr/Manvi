@@ -35,46 +35,8 @@ func (r *Registry) currentTask(ctx context.Context) (*dc.Task, error) {
 	return task.Domain(), nil
 }
 
-func (r *Registry) policyCheck(ctx context.Context, call tools.Call) tools.Result {
-	var args struct {
-		Path      string `json:"path"`
-		Operation string `json:"operation"`
-	}
-	if err := decode(call, &args); err != nil {
-		return tools.Errorf("bad arguments: %v", err)
-	}
-	op := dc.OpWrite
-	switch args.Operation {
-	case "", "modify":
-		op = dc.OpWrite
-	case "create":
-		op = dc.OpCreate
-	case "delete":
-		op = dc.OpDelete
-	default:
-		return tools.Errorf("invalid operation %q: must be create, modify, or delete", args.Operation)
-	}
-	// The same resolution devcouncil_write_file performs, through the same
-	// owner, and deliberately not a stricter one.
-	//
-	// This tool exists to preview that write, so any state in which the two
-	// disagree is a state in which the cheap call lies about the expensive one.
-	// It used to call currentTask, which refuses outright when no lease is
-	// held, while the write called authorisingTask, which hands the gate a nil
-	// task and lets the posture decide. Under the shipped dev posture and under
-	// yolo the write therefore succeeded while the preview reported a hard stop
-	// for the same path — and under core_tools_only the preview's refusal named
-	// devcouncil_checkout_task, a tool that profile had removed. An agent that
-	// checked before writing was told the work was impossible; one that skipped
-	// the check wrote the file.
-	task, refusal := r.authorisingTask(ctx, "checking a write")
-	if refusal != nil {
-		return *refusal
-	}
-	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, op)
-	if err != nil {
-		return unavailable("policy decision", err)
-	}
+func (r *Registry) policyCheck(ctx context.Context, _ tools.Call) tools.Result {
+	decision := decisionFromContext(ctx)
 	return ok(r.decisionPayload(decision))
 }
 
@@ -311,7 +273,9 @@ func annotate(result tools.Result, d policy.Decision) tools.Result {
 	result.GrantID = d.GrantID
 	result.GrantedBy = d.GrantedBy
 	result.Demoted = d.Demoted
-	result.Degraded = d.Degraded
+	if len(d.Degraded) > 0 {
+		result.Degraded = append(append([]string(nil), d.Degraded...), result.Degraded...)
+	}
 	result.Widened = d.Widened
 	if d.Demoted != "" {
 		result.Text += fmt.Sprintf("\n[%s would have blocked this: %s — allowed by %s]",

@@ -2,18 +2,16 @@ package devcouncil
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 func (r *Registry) mcpTools() []tools.Tool {
 	return []tools.Tool{
-		{
+		r.gated(tools.Tool{
 			Schema: schema("mcp_list_tools",
 				"List available tools from configured Model Context Protocol (MCP 2.0) servers and Open Plugins.",
 				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"}},"required":[]}`),
@@ -22,8 +20,8 @@ func (r *Registry) mcpTools() []tools.Tool {
 			ReadOnly:   true,
 			Handler:    r.mcpListTools,
 			Extended:   true,
-		},
-		{
+		}, r.mcpListToolsGate()),
+		r.gated(tools.Tool{
 			Schema: schema("mcp_call_tool",
 				"Call a tool on an external MCP 2.0 server or Open Plugin over stateless JSON-RPC.",
 				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":"object","description":"tool arguments object"}},"required":["server_name","tool_name","arguments"]}`),
@@ -31,8 +29,8 @@ func (r *Registry) mcpTools() []tools.Tool {
 			ThirdParty: true,
 			Handler:    r.mcpCallTool,
 			Extended:   true,
-		},
-		{
+		}, r.mcpCallToolGate()),
+		r.gated(tools.Tool{
 			Schema: schema("mcp_list_resources",
 				"List resources exposed by a target MCP server.",
 				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"}},"required":["server_name"]}`),
@@ -41,8 +39,8 @@ func (r *Registry) mcpTools() []tools.Tool {
 			ReadOnly:   true,
 			Handler:    r.mcpListResources,
 			Extended:   true,
-		},
-		{
+		}, r.mcpListResourcesGate()),
+		r.gated(tools.Tool{
 			Schema: schema("mcp_read_resource",
 				"Read the contents of a resource from a target MCP server by URI.",
 				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"uri":{"type":"string","description":"resource URI"}},"required":["server_name","uri"]}`),
@@ -51,7 +49,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 			ReadOnly:   true,
 			Handler:    r.mcpReadResource,
 			Extended:   true,
-		},
+		}, r.mcpReadResourceGate()),
 	}
 }
 
@@ -96,87 +94,29 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 		return tools.Errorf("bad arguments: %v", err)
 	}
 
-	mgr := r.getMCPManager()
+	st, _ := ctx.Value(mcpListToolsKey{}).(mcpListToolsState)
 	if args.ServerName != "" {
-		if err := checkMCPName("server_name", args.ServerName); err != nil {
-			return tools.Errorf("%v", err)
-		}
-		// Asked before the gate, as the other MCP tools do: a missing manager is
-		// a configuration fault, not a policy refusal.
-		if err := mgr.Unavailable(); err != nil {
-			return tools.Errorf("accessing MCP server %q: %v", args.ServerName, err)
-		}
-		// The gate is consulted before Client, which is what starts the process.
-		// A server that cannot start — unregistered, or not authorized — is
-		// refused by Client itself without one, and its refusal is the more
-		// useful answer, so it is not hidden behind a policy decision about a
-		// call that was never going to run.
-		//
-		// The survey carries one read of the authorization list to both
-		// questions, and Client is told whether the gate was consulted: a server
-		// that was not startable when asked and is when Client looks (an operator
-		// authorized it between the two) is not started on a gate nobody
-		// consulted.
-		survey := mgr.BeginSurvey()
-		var decision policy.Decision
-		gated := survey.CanStart(args.ServerName)
-		if gated {
-			var refused *tools.Result
-			decision, refused = r.gateMCPAccess(ctx, "listing MCP tools", mcpListToolsTarget(args.ServerName))
-			if refused != nil {
-				return *refused
-			}
-		}
-		client, err := survey.Client(ctx, args.ServerName, gated)
+		client, err := st.survey.Client(ctx, args.ServerName, st.gated)
 		if err != nil {
-			return annotate(tools.Errorf("accessing MCP server %q: %v", args.ServerName, err), decision)
+			return tools.Errorf("accessing MCP server %q: %v", args.ServerName, err)
 		}
 		tList, err := client.ListTools(ctx)
 		if err != nil {
-			return annotate(tools.Errorf("listing tools from %q: %v", args.ServerName, err), decision)
+			return tools.Errorf("listing tools from %q: %v", args.ServerName, err)
 		}
-		return annotate(ok(map[string]any{
+		return ok(map[string]any{
 			"server": args.ServerName,
 			"tools":  tList,
-		}), decision)
+		})
 	}
 
-	if err := mgr.Unavailable(); err != nil {
-		return tools.Errorf("listing MCP tools: %v", err)
-	}
-	return r.listAllMCPTools(ctx, mgr)
+	return r.listAllMCPTools(ctx, st)
 }
 
-// listAllMCPTools surveys every server, consulting the gate first for each one
-// the survey would start. A server the gate refuses appears in the survey with
-// the refusal as its Error, so it is not mistaken for a server with no tools;
-// the servers that need no process (a manifest's static list) and the ones that
-// cannot start (their own refusal says why) are surveyed as before.
-func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.Result {
-	names := mgr.ServerNames()
-	// One read of the authorization list for the whole survey: the gate is asked
-	// about the servers this read says would start, and the same read decides
-	// whether each of them may, so a server cannot become startable between the
-	// two and be started without a gate decision.
-	survey := mgr.BeginSurvey()
-	refusedBy := make(map[string]string)
-	surveyed := make([]string, 0, len(names))
-	decided := make(map[string]bool, len(names))
-	var decisions []policy.Decision
-	for _, name := range names {
-		if survey.NeedsGate(name) {
-			decision, refused := r.gateMCPAccess(ctx, "listing MCP tools", mcpListToolsTarget(name))
-			if refused != nil {
-				refusedBy[name] = refused.Text
-				continue
-			}
-			decided[name] = true
-			decisions = append(decisions, decision)
-		}
-		surveyed = append(surveyed, name)
-	}
-
-	listed, err := survey.ListTools(ctx, surveyed, decided)
+// listAllMCPTools surveys every server using the authorization snapshot and
+// per-server gate decisions settled in PreExecute.
+func (r *Registry) listAllMCPTools(ctx context.Context, st mcpListToolsState) tools.Result {
+	listed, err := st.survey.ListTools(ctx, st.surveyed, st.decided)
 	if err != nil {
 		return tools.Errorf("listing MCP tools: %v", err)
 	}
@@ -184,24 +124,16 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 	for _, entry := range listed {
 		byName[entry.Server] = entry
 	}
-	servers := make([]mcp.ServerTools, 0, len(names))
-	for _, name := range names {
-		if reason, refused := refusedBy[name]; refused {
+	servers := make([]mcp.ServerTools, 0, len(st.names))
+	for _, name := range st.names {
+		if reason, refused := st.refusedBy[name]; refused {
 			servers = append(servers, mcp.ServerTools{Server: name, Error: reason})
 			continue
 		}
 		servers = append(servers, byName[name])
 	}
 
-	result := ok(map[string]any{"servers": servers})
-	for _, decision := range decisions {
-		if !decision.Clean() {
-			// One result, several judgements: it carries the first that was not
-			// a plain allow, so a qualified allow still travels to the run report.
-			return annotate(result, decision)
-		}
-	}
-	return result
+	return ok(map[string]any{"servers": servers})
 }
 
 // Bounds on what one MCP tool call may return into a model's context. The
@@ -313,43 +245,6 @@ func checkMCPResourceURI(uri string) error {
 	return nil
 }
 
-// gateMCPAccess runs one MCP operation through the command gate and returns the
-// settled decision, or the refusal to hand back unchanged.
-//
-// Shared by the two resource tools so they cannot drift into two different
-// answers for the same question. mcp_call_tool keeps its own copy of this
-// sequence only because its refusal text names the tool as well as the server.
-func (r *Registry) gateMCPAccess(ctx context.Context, verb, target string) (policy.Decision, *tools.Result) {
-	task, refusal := r.authorisingTask(ctx, verb)
-	if refusal != nil {
-		return policy.Decision{}, refusal
-	}
-	// A gate that is not there does not mean an operation that is permitted.
-	// This is an error result, not a pass — see unavailable.
-	if r.deps.Gate == nil {
-		res := unavailable("MCP resource policy decision",
-			errors.New("this harness was built without a policy gate, so nothing was read"))
-		return policy.Decision{}, &res
-	}
-	decision, err := r.deps.Gate.EvaluateCommand(target, task)
-	if err != nil {
-		res := unavailable("MCP resource policy decision", err)
-		return policy.Decision{}, &res
-	}
-	if decision.Blocked() {
-		// The subject is the operation the human is being asked to clear, not
-		// the decision's own target: an approval card naming something other
-		// than what will run is not consent.
-		escalated, ok := r.escalate(ctx, decision, target)
-		if !ok {
-			res := r.refusal(decision)
-			return policy.Decision{}, &res
-		}
-		decision = escalated
-	}
-	return decision, nil
-}
-
 func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
 		ServerName string         `json:"server_name"`
@@ -359,60 +254,14 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
-	if strings.TrimSpace(args.ServerName) == "" {
-		return tools.Errorf("server_name is required")
-	}
-	if strings.TrimSpace(args.ToolName) == "" {
-		return tools.Errorf("tool_name is required")
-	}
-	if err := checkMCPName("server_name", args.ServerName); err != nil {
-		return tools.Errorf("%v", err)
-	}
-	if err := checkMCPName("tool_name", args.ToolName); err != nil {
-		return tools.Errorf("%v", err)
-	}
 
 	mgr := r.getMCPManager()
-	// Asked before the gate so that a surface with no manager keeps reporting
-	// the configuration fault it has, rather than a policy refusal for a call
-	// that was never going to reach a server.
-	if err := mgr.Unavailable(); err != nil {
-		return tools.Errorf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
-	}
-
-	task, refusal := r.authorisingTask(ctx, "calling an MCP tool")
-	if refusal != nil {
-		return *refusal
-	}
-
-	// A gate that is not there does not mean a call that is permitted. This is
-	// an error result, not a pass — see unavailable.
-	if r.deps.Gate == nil {
-		return unavailable("MCP tool policy decision",
-			errors.New("this harness was built without a policy gate, so the call was not made"))
-	}
-	decision, err := r.deps.Gate.EvaluateCommand(mcpToolTarget(args.ServerName, args.ToolName), task)
-	if err != nil {
-		return unavailable("MCP tool policy decision", err)
-	}
-	if decision.Blocked() {
-		// The subject is the operation the human is being asked to clear, not
-		// the decision's own target: an approval card that names something
-		// other than what will run is not consent.
-		escalated, ok := r.escalate(ctx, decision,
-			mcpToolTarget(args.ServerName, args.ToolName))
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
-	}
-
 	res, err := mgr.CallTool(ctx, args.ServerName, args.ToolName, args.Arguments)
 	if err != nil {
-		return annotate(tools.Result{
+		return tools.Result{
 			Text:    fmt.Sprintf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err),
 			IsError: true,
-		}, decision)
+		}
 	}
 
 	outText, truncated := renderMCPContent(res.Content)
@@ -426,10 +275,10 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		outText += "\n[" + truncated + "]"
 	}
 
-	return annotate(tools.Result{
+	return tools.Result{
 		Text:    outText,
 		IsError: res.IsError,
-	}, decision)
+	}
 }
 
 // renderMCPContent flattens a tool reply into text, bounded, saying so when it
@@ -480,44 +329,24 @@ func (r *Registry) mcpListResources(ctx context.Context, call tools.Call) tools.
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
-	if strings.TrimSpace(args.ServerName) == "" {
-		return tools.Errorf("server_name is required")
-	}
-
-	if err := checkMCPName("server_name", args.ServerName); err != nil {
-		return tools.Errorf("%v", err)
-	}
 
 	mgr := r.getMCPManager()
-	// Asked before the gate so that a surface with no manager keeps reporting
-	// the configuration fault it has, rather than a policy refusal for a
-	// listing that was never going to reach a server.
-	if err := mgr.Unavailable(); err != nil {
-		return tools.Errorf("listing resources on %s: %v", args.ServerName, err)
-	}
-
-	decision, refused := r.gateMCPAccess(ctx, "listing MCP resources",
-		mcpListResourcesTarget(args.ServerName))
-	if refused != nil {
-		return *refused
-	}
-
-	// Only now: Client spawns the server process, which is itself the effect
-	// the gate is there to decide about.
+	// Client spawns the server process, which is itself the effect the gate
+	// decided about in PreExecute.
 	client, err := mgr.Client(ctx, args.ServerName)
 	if err != nil {
-		return annotate(tools.Errorf("accessing server %s: %v", args.ServerName, err), decision)
+		return tools.Errorf("accessing server %s: %v", args.ServerName, err)
 	}
 
 	res, err := client.ListResources(ctx)
 	if err != nil {
-		return annotate(tools.Errorf("listing resources on %s: %v", args.ServerName, err), decision)
+		return tools.Errorf("listing resources on %s: %v", args.ServerName, err)
 	}
 
-	return annotate(ok(map[string]any{
+	return ok(map[string]any{
 		"server":    args.ServerName,
 		"resources": res,
-	}), decision)
+	})
 }
 
 func (r *Registry) mcpReadResource(ctx context.Context, call tools.Call) tools.Result {
@@ -528,42 +357,16 @@ func (r *Registry) mcpReadResource(ctx context.Context, call tools.Call) tools.R
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
-	if strings.TrimSpace(args.ServerName) == "" {
-		return tools.Errorf("server_name is required")
-	}
-	if strings.TrimSpace(args.URI) == "" {
-		return tools.Errorf("uri is required")
-	}
-
-	if err := checkMCPName("server_name", args.ServerName); err != nil {
-		return tools.Errorf("%v", err)
-	}
-	if err := checkMCPResourceURI(args.URI); err != nil {
-		return tools.Errorf("%v", err)
-	}
 
 	mgr := r.getMCPManager()
-	// Asked before the gate, for the reason mcp_call_tool asks first: a
-	// missing manager is a configuration fault, not a policy refusal.
-	if err := mgr.Unavailable(); err != nil {
+	contents, err := mgr.ReadResource(ctx, args.ServerName, args.URI)
+	if err != nil {
 		return tools.Errorf("reading resource %s on %s: %v", args.URI, args.ServerName, err)
 	}
 
-	decision, refused := r.gateMCPAccess(ctx, "reading an MCP resource",
-		mcpReadResourceTarget(args.ServerName, args.URI))
-	if refused != nil {
-		return *refused
-	}
-
-	contents, err := mgr.ReadResource(ctx, args.ServerName, args.URI)
-	if err != nil {
-		return annotate(tools.Errorf("reading resource %s on %s: %v", args.URI, args.ServerName, err),
-			decision)
-	}
-
-	return annotate(ok(map[string]any{
+	return ok(map[string]any{
 		"server":   args.ServerName,
 		"uri":      args.URI,
 		"contents": contents,
-	}), decision)
+	})
 }

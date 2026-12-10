@@ -8,15 +8,13 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 func (r *Registry) artifactTools() []tools.Tool {
 	return []tools.Tool{
-		{
+		r.gated(tools.Tool{
 			Schema: schema("devcouncil_create_artifact",
 				"Create a persistent structured artifact (e.g. implementation plan, walkthrough, research notes, "+
 					"architecture design document) under .devcouncil/artifacts/.",
@@ -24,15 +22,15 @@ func (r *Registry) artifactTools() []tools.Tool {
 			Group:    tools.GroupArtifact,
 			Handler:  r.createArtifact,
 			Extended: true,
-		},
-		{
+		}, r.artifactWriteGate("creating an artifact")),
+		r.gated(tools.Tool{
 			Schema: schema("devcouncil_update_artifact",
 				"Update an existing structured artifact's content and metadata, incrementing its revision.",
 				`{"type":"object","properties":{"name":{"type":"string","description":"artifact filename (e.g. implementation_plan.md)"},"content":{"type":"string","description":"new artifact contents"},"metadata":{"type":"object","properties":{"summary":{"type":"string"},"user_facing":{"type":"boolean"},"request_feedback":{"type":"boolean"}}}},"required":["name","content"]}`),
 			Group:    tools.GroupArtifact,
 			Handler:  r.updateArtifact,
 			Extended: true,
-		},
+		}, r.artifactWriteGate("updating an artifact")),
 		{
 			Schema: schema("devcouncil_list_artifacts",
 				"List all persistent artifacts currently recorded in .devcouncil/artifacts/.",
@@ -55,79 +53,6 @@ const artifactDir = ".devcouncil/artifacts"
 // by the store's confinement rather than by the plan — and an allow reached
 // that way must not be indistinguishable from one the plan authorised.
 const artifactStoreScope = "scope.artifact_store"
-
-// authoriseArtifactWrite settles who may write an artifact and what the result
-// has to admit about it.
-//
-// Neither create nor update consulted the gate or required a lease, and this
-// harness has no PreExecute listeners — gating is per handler, so a handler
-// that does not ask is simply ungated. Two tools ended up disagreeing about one
-// directory: devcouncil_write_file refuses `.devcouncil/artifacts/note.md` as a
-// hard rule that "no override clears, by any authority", while
-// devcouncil_create_artifact wrote the file beside it in the same run, with no
-// task checked out and nothing in the record to say so.
-//
-// The hard rule is not the thing to relax. `.devcouncil/` holds the task store,
-// the config and the grant ledger, and a general-purpose write tool pointed
-// into it reaches all of that — which is the whole of what that rung protects.
-// What the artifact tools have and write_file does not is confinement: a name
-// the store sanitises, under one subtree that holds nothing security-bearing.
-// So neither tool changes what it may reach; the artifact tools start asking
-// the two questions they were skipping.
-//
-// The first is the lease. An artifact is a record of work on a task, and one
-// written with no task checked out is a record nothing can attribute — the same
-// thing devcouncil_write_file refuses through policy.RuleNoTask. That rule is
-// soft, so a gate mode demotes it, and it is demoted here for the same reason
-// gate.settle demotes it there: an operator who set the file gate to advisory
-// or off has said they do not want scope enforcement, and this is that same
-// statement. Applied locally because an artifact is not a repository write and
-// does not pass through EvaluateWrite; the mode still has to mean one thing.
-//
-// The second is the record, which is artifactStoreScope above.
-func (r *Registry) authoriseArtifactWrite(ctx context.Context, verb string) (policy.Decision, *tools.Result) {
-	task, refusal := r.authorisingTask(ctx, verb)
-	if refusal != nil {
-		return policy.Decision{}, refusal
-	}
-	if task != nil {
-		return policy.Decision{
-			Action: policy.Allow, Rule: policy.RuleNone, Severity: policy.None,
-			Reason:   "The artifact store confines this write to " + artifactDir + ".",
-			Target:   artifactDir,
-			TaskID:   task.ID,
-			Degraded: []string{artifactStoreScope},
-		}, nil
-	}
-
-	d := policy.Decision{
-		Action: policy.Deny, Rule: policy.RuleNoTask, Severity: policy.SeverityOf(policy.RuleNoTask),
-		Reason: "No task is checked out, so an artifact written now records work nothing can attribute. " +
-			"Call devcouncil_checkout_task first.",
-		Target:   artifactDir,
-		Degraded: []string{artifactStoreScope},
-	}
-	if r.deps.Gate == nil || r.deps.Gate.Flags == nil {
-		// The mode could not be resolved, so it cannot have said "off". A
-		// demotion that could not be checked must never resolve the same way as
-		// one that was checked and applied.
-		res := r.refusal(d)
-		return d, &res
-	}
-	mode, origin, err := flags.EffectiveGateMode(r.deps.Gate.Flags, flags.PolicyFileMode)
-	if err != nil {
-		res := unavailable("the file gate mode", err)
-		return d, &res
-	}
-	switch mode {
-	case flags.ModeAdvisory, flags.ModeOff:
-		d.Action = policy.Allow
-		d.Demoted = fmt.Sprintf("%s=%s (%s)", flags.PolicyFileMode, mode, origin)
-		return d, nil
-	}
-	res := r.refusal(d)
-	return d, &res
-}
 
 func (r *Registry) getArtifactStore() (*artifacts.Store, error) {
 	if r.deps.Artifacts != nil {
@@ -157,11 +82,6 @@ func (r *Registry) createArtifact(ctx context.Context, call tools.Call) tools.Re
 		return tools.Errorf("artifact name is required")
 	}
 
-	decision, refusal := r.authoriseArtifactWrite(ctx, "creating an artifact")
-	if refusal != nil {
-		return *refusal
-	}
-
 	store, err := r.getArtifactStore()
 	if err != nil {
 		return tools.Errorf("accessing artifact store: %v", err)
@@ -184,7 +104,7 @@ func (r *Registry) createArtifact(ctx context.Context, call tools.Call) tools.Re
 	// omission, and the one thing downstream must never have to guess is
 	// whether a short list is short because little was written or because
 	// something filtered it.
-	return artifactSaved("created", art, err, decision)
+	return artifactSaved("created", art, err)
 }
 
 func (r *Registry) updateArtifact(ctx context.Context, call tools.Call) tools.Result {
@@ -198,11 +118,6 @@ func (r *Registry) updateArtifact(ctx context.Context, call tools.Call) tools.Re
 	}
 	if strings.TrimSpace(args.Name) == "" {
 		return tools.Errorf("artifact name is required")
-	}
-
-	decision, refusal := r.authoriseArtifactWrite(ctx, "updating an artifact")
-	if refusal != nil {
-		return *refusal
 	}
 
 	store, err := r.getArtifactStore()
@@ -227,7 +142,7 @@ func (r *Registry) updateArtifact(ctx context.Context, call tools.Call) tools.Re
 	// omission, and the one thing downstream must never have to guess is
 	// whether a short list is short because little was written or because
 	// something filtered it.
-	return artifactSaved("updated", art, err, decision)
+	return artifactSaved("updated", art, err)
 }
 
 // artifactSaved is the result of a Create or Update that wrote the artifact.
@@ -238,7 +153,7 @@ func (r *Registry) updateArtifact(ctx context.Context, call tools.Call) tools.Re
 // "create" would only answer that it exists, and a silent success would hide
 // the risk. It is deliberately not Result.Degraded, which feeds the policy
 // outcome "allowed but not on the rules alone" and would misreport this.
-func artifactSaved(status string, art *artifacts.Artifact, err error, decision policy.Decision) tools.Result {
+func artifactSaved(status string, art *artifacts.Artifact, err error) tools.Result {
 	payload := map[string]any{
 		"status":   status,
 		"artifact": art.Name,
@@ -252,7 +167,7 @@ func artifactSaved(status string, art *artifacts.Artifact, err error, decision p
 	}
 	result := ok(payload)
 	result.Wrote = []string{art.Path}
-	return annotate(result, decision)
+	return result
 }
 
 func (r *Registry) listArtifacts(ctx context.Context, call tools.Call) tools.Result {

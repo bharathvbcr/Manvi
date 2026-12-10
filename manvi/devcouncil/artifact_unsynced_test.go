@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -21,7 +20,7 @@ func TestArtifactSavedReportsUnconfirmedDurabilityWithoutAnError(t *testing.T) {
 	art := &artifacts.Artifact{Name: "plan.md", Path: "/s/plan.md", Revision: 2}
 	cause := fmt.Errorf("artifacts: plan.md: %w", artifacts.ErrPublishedUnsynced)
 
-	res := artifactSaved("updated", art, cause, policy.Decision{})
+	res := artifactSaved("updated", art, cause)
 	if res.IsError {
 		t.Fatalf("a published artifact was reported as an error: %s", res.Text)
 	}
@@ -39,7 +38,7 @@ func TestArtifactSavedReportsUnconfirmedDurabilityWithoutAnError(t *testing.T) {
 		t.Errorf("payload does not name the durability risk: %v", payload)
 	}
 
-	clean := artifactSaved("created", art, nil, policy.Decision{})
+	clean := artifactSaved("created", art, nil)
 	var cleanPayload map[string]any
 	if err := json.Unmarshal([]byte(clean.Text), &cleanPayload); err != nil {
 		t.Fatal(err)

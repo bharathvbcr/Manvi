@@ -139,10 +139,10 @@ func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, ca
 		MaxCalls *int   `json:"max_calls"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return tools.Errorf("bad arguments to %s: %v", tools.ScriptToolName, err)
+		return tools.Errorf("bad arguments to %s: %v", call.Name, err)
 	}
 	if strings.TrimSpace(args.Script) == "" {
-		return tools.Errorf("%s needs a script", tools.ScriptToolName)
+		return tools.Errorf("%s needs a script", call.Name)
 	}
 	if len(args.Script) > tools.MaxScriptBytes {
 		return tools.Errorf("the script is %d bytes; the limit is %d", len(args.Script), tools.MaxScriptBytes)
@@ -158,14 +158,14 @@ func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, ca
 	// Fail closed: a script that cannot be memory-bounded does not start.
 	baseline, measured := heapSample()
 	if !measured {
-		return tools.Errorf("%s cannot run: the Go runtime does not report %s, so the script's memory bound cannot be enforced", tools.ScriptToolName, heapMetric)
+		return tools.Errorf("%s cannot run: the Go runtime does not report %s, so the script's memory bound cannot be enforced", call.Name, heapMetric)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, scriptWallTime)
 	defer cancel()
 	run := &scriptRun{l: l, out: out, tally: tally, id: call.ID, maxCalls: maxCalls}
 
-	thread := &starlark.Thread{Name: tools.ScriptToolName}
+	thread := &starlark.Thread{Name: call.Name}
 	thread.Print = run.print
 	thread.SetMaxExecutionSteps(scriptMaxSteps)
 	thread.OnMaxSteps = func(t *starlark.Thread) {

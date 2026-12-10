@@ -164,6 +164,9 @@ type Registry struct {
 	// written is the paths this session wrote and the index generation current
 	// at each write; see writeimpact.go.
 	written writtenSet
+	// gates is the declarative policy gate registry keyed by tool name.
+	gatesMu sync.RWMutex
+	gates   map[string]toolGate
 }
 
 // New builds the tool surface.
@@ -183,7 +186,7 @@ func New(deps Deps) (*Registry, error) {
 	if deps.LeaseTTL <= 0 {
 		deps.LeaseTTL = 15 * time.Minute
 	}
-	return &Registry{deps: deps, session: &Session{}}, nil
+	return &Registry{deps: deps, session: &Session{}, gates: map[string]toolGate{}}, nil
 }
 
 // Gate is the gate that decides this surface's writes.
@@ -219,6 +222,7 @@ func (r *Registry) RootSession() *Session { return r.session }
 // skillToolOffered for the rule and for why it is taken here, once.
 func (r *Registry) Register(reg *tools.Registry) error {
 	r.toolsReg = reg
+	reg.SetNamespacePrefix(NamespacePrefix)
 	offerSkills := r.decideSkillTool()
 	for _, t := range r.Tools() {
 		if t.Schema.Name == loadSkillToolName && !offerSkills {
@@ -228,7 +232,7 @@ func (r *Registry) Register(reg *tools.Registry) error {
 			return err
 		}
 	}
-	return nil
+	return r.mountGateMiddleware(reg)
 }
 
 // Tools returns the full native catalogue: every tool the harness can offer,
@@ -319,7 +323,7 @@ func (r *Registry) Tools() []tools.Tool {
 		}),
 
 		// --- guarded mutation ---
-		sharedTool(tools.Tool{
+		r.gated(sharedTool(tools.Tool{
 			Schema: schema("devcouncil_policy_check_write",
 				"Ask whether a write would be allowed, without performing it. "+
 					"Call this when you are unsure whether a path is in scope — it is cheaper than a refused write. "+
@@ -328,8 +332,8 @@ func (r *Registry) Tools() []tools.Tool {
 			ReadOnly: true,
 			Group:    tools.GroupCore,
 			Handler:  r.policyCheck,
-		}),
-		{
+		}), r.policyCheckGate()),
+		r.gated(tools.Tool{
 			Schema: schema("devcouncil_read_file",
 				"Read a file from the repository. Pass offset and limit to read only a line range; "+
 					"the answer then starts with the range and the file's line count.",
@@ -338,7 +342,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Group:     tools.GroupCore,
 			Handler:   r.readFile,
 			Batchable: true,
-		},
+		}, r.readFileGate()),
 		{
 			Schema: schema(loadSkillToolName,
 				"Load a repository skill by name: the full instructions from .agents/skills/<name>/SKILL.md. "+
@@ -349,38 +353,38 @@ func (r *Registry) Tools() []tools.Tool {
 			Group:    tools.GroupCore,
 			Handler:  r.loadSkill,
 		},
-		{
+		r.gated(tools.Tool{
 			Schema: schema("devcouncil_write_file",
 				"Write a file. The write passes the policy gate and requires a valid lease. "+
 					"A refusal tells you the rule and whether an override could clear it.",
 				`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.writeFile,
-		},
-		{
+		}, r.writeFileGate()),
+		r.gated(tools.Tool{
 			Schema: schema("devcouncil_patch_file",
 				"Replace an exact target text substring with replacement text in a file. "+
 					"Avoids rewriting entire large files. Passes write policy gate (dc.OpModify) and requires a valid lease.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"path of file to modify"},"target_content":{"type":"string","description":"exact text block to replace"},"replacement_content":{"type":"string","description":"new text to replace target_content with"},"start_line":{"type":"integer","description":"optional start line (1-indexed) to bound search"},"end_line":{"type":"integer","description":"optional end line (1-indexed) to bound search"},"allow_multiple":{"type":"boolean","description":"allow replacing multiple occurrences if found"}},"required":["path","target_content","replacement_content"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.patchFile,
-		},
-		{
+		}, r.patchFileGate()),
+		r.gated(tools.Tool{
 			Schema: schema("devcouncil_delete_file",
 				"Delete a file from the repository. Passes the write policy gate (dc.OpDelete) "+
 					"and requires a valid task lease.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"path to delete"}},"required":["path"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.deleteFile,
-		},
-		{
+		}, r.deleteFileGate()),
+		r.gated(tools.Tool{
 			Schema: schema("devcouncil_exec_command",
 				"Execute a shell command inside the repository. Requires an active task lease. "+
 					"Commands pass the command policy gate before execution.",
 				`{"type":"object","properties":{"command":{"type":"string","description":"shell command to run"}},"required":["command"]}`),
 			Group:   tools.GroupCore,
 			Handler: r.execCommand,
-		},
+		}, r.execCommandGate()),
 		{
 			Schema: schema("devcouncil_list_dir",
 				"List contents of a directory in the repository. Without recursive, reports the literal "+
@@ -426,12 +430,13 @@ func (r *Registry) Tools() []tools.Tool {
 			Handler:  r.searchTools,
 		},
 		{
-			Schema: schema(tools.ActivateToolName,
+			Schema: schema(ActivateToolName,
 				"Dynamically activate tools or entire tool groups into the model's active context. "+
 					"Prerequisites declared in requires are resolved and activated automatically.",
 				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['subagent', 'nav', 'mcp', 'artifact', 'task'])"}},"required":["tools"]}`),
 			ReadOnly: true,
 			Group:    tools.GroupCore,
+			Role:     tools.RoleActivate,
 			Handler:  r.activateTools,
 		},
 		{
@@ -547,7 +552,10 @@ func (r *Registry) Tools() []tools.Tool {
 				batchable = append(batchable, tool.Schema.Name)
 			}
 		}
-		set = append(set, tools.BatchTool(batchable...), tools.ScriptTool(batchable...))
+		set = append(set,
+			tools.BatchToolNamed(BatchToolName, batchable...),
+			tools.ScriptToolNamed(ScriptToolName, BatchToolName, batchable...),
+		)
 	}
 	return set
 }

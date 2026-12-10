@@ -9,20 +9,14 @@
 // A pre-execute listener that returns without calling next short-circuits: the
 // tool body never runs and the loop is not told which listener decided.
 //
-// What that seam is NOT, despite what this comment used to say: it is not where
-// the policy gate lives. The DevCouncil write gate is enforced per handler —
-// each of writeFile, patchFile, deleteFile and execCommand calls it directly —
-// and nothing in production registers a pre-execute listener at all. The
-// paragraph describing the gate and an approval prompt sitting side by side as
-// ordinary listeners described a design, in the present tense, that was never
-// built.
-//
-// It is corrected rather than deleted because the difference matters to anyone
-// reasoning about where a refusal can come from. A reader who believed this
-// would look for the gate here, find nothing, and conclude that writes are
-// ungated — or, worse, add a second gate at this seam beside the one that is
-// already deciding. The waterfall is real and is used for redaction and
-// panic containment; the gate is in the handlers.
+// Production surfaces mount policy enforcement and result annotation on these
+// stages: DevCouncil registers a PreExecute listener that validates leases,
+// runs pre-gate hooks (such as TOCTOU target pinning), evaluates policy,
+// handles escalation, and short-circuits refusals via PreExecute.Decided; and
+// a PostExecute listener that annotates allowed results from the settled
+// decision carried in context. Registry itself registers a final PostExecute
+// listener for third-party hygiene escaping and credential scrubbing, backed
+// by a panic-recovery and scrubbing backstop in Registry.Run.
 package tools
 
 import (
@@ -217,6 +211,21 @@ func Errorf(format string, args ...any) Result {
 	return Result{Text: fmt.Sprintf(format, args...), IsError: true}
 }
 
+// Role identifies a special harness capability a tool provides so core
+// packages can dispatch on declared roles rather than hardcoded tool names.
+type Role string
+
+const (
+	// RoleNone marks an ordinary tool with no special loop dispatch role.
+	RoleNone Role = ""
+	// RoleBatch marks the concurrent read-only lookup container tool.
+	RoleBatch Role = "batch"
+	// RoleScript marks the Starlark read-only lookup scripting tool.
+	RoleScript Role = "script"
+	// RoleActivate marks the dynamic tool-activation tool.
+	RoleActivate Role = "activate"
+)
+
 // Handler runs a tool.
 type Handler func(ctx context.Context, call Call) Result
 
@@ -226,6 +235,9 @@ type Tool struct {
 	Handler Handler
 	// Group is the category/subsystem this tool belongs to.
 	Group string
+	// Role declares a special harness role (batch, script, activate) so the
+	// registry and agent loop dispatch by role instead of tool name.
+	Role Role
 	// ReadOnly marks a tool that cannot mutate. Search agents get only these.
 	ReadOnly bool
 	// Extended marks a tool outside the core edit loop — task lifecycle, code
@@ -311,6 +323,9 @@ type PostExecute struct {
 	Ctx    context.Context
 	Call   Call
 	Result Result
+	// sanitized records whether the registry's built-in hygiene/scrubbing
+	// PostExecute listener completed on this call.
+	sanitized *bool
 }
 
 // Registry holds tools and runs the pipeline.
@@ -320,10 +335,113 @@ type Registry struct {
 	active      map[string]bool
 	dynamicMode bool
 	bus         *bus.Bus
+	prefix      string
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
 	scrub func(string) string
+}
+
+// Bus returns the event bus backing this registry's execution waterfall.
+func (r *Registry) Bus() *bus.Bus {
+	return r.bus
+}
+
+// SetNamespacePrefix configures the tool-name prefix (for example, "acme_")
+// used to resolve short-name lookup hints inside container tools.
+func (r *Registry) SetNamespacePrefix(prefix string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.prefix = prefix
+}
+
+// NamespacePrefix returns the configured tool-name prefix, if any.
+func (r *Registry) NamespacePrefix() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.prefix
+}
+
+// HasRole reports whether the named registered tool declares role.
+func (r *Registry) HasRole(name string, role Role) bool {
+	if role == RoleNone || name == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.tools[name]
+	return ok && t.Role == role
+}
+
+// ToolNameForRole returns the registered tool name declaring role, or "" if
+// none is registered. When multiple tools share a role, the lexicographically
+// smallest name is returned for determinism.
+func (r *Registry) ToolNameForRole(role Role) string {
+	if role == RoleNone {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.toolNameForRoleLocked(role)
+}
+
+func (r *Registry) toolNameForRoleLocked(role Role) string {
+	best := ""
+	for name, t := range r.tools {
+		if t.Role == role && (best == "" || name < best) {
+			best = name
+		}
+	}
+	return best
+}
+
+// IsCallable reports whether name is registered and active in dynamic mode.
+func (r *Registry) IsCallable(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, ok := r.tools[name]; !ok {
+		return false
+	}
+	return !r.dynamicMode || r.active[name]
+}
+
+// ResolveShortBatchable resolves a short tool name (without namespace prefix)
+// to a registered, batchable, allowed full tool name. When NamespacePrefix is
+// configured it checks prefix+name directly; otherwise it matches a unique
+// registered batchable tool ending with "_"+name.
+func (r *Registry) ResolveShortBatchable(name string, allowed func(string) bool) (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	r.mu.RLock()
+	prefix := r.prefix
+	if prefix != "" {
+		full := prefix + name
+		t, ok := r.tools[full]
+		r.mu.RUnlock()
+		if ok && t.Batchable && (allowed == nil || allowed(full)) {
+			return full, true
+		}
+		return "", false
+	}
+	suffix := "_" + name
+	var candidates []string
+	for full, t := range r.tools {
+		if t.Batchable && strings.HasSuffix(full, suffix) {
+			candidates = append(candidates, full)
+		}
+	}
+	r.mu.RUnlock()
+	var match string
+	for _, full := range candidates {
+		if allowed == nil || allowed(full) {
+			if match != "" {
+				return "", false
+			}
+			match = full
+		}
+	}
+	return match, match != ""
 }
 
 // SetScrubber installs the credential backstop every tool result passes
@@ -375,11 +493,35 @@ func (r *Registry) scrubText(text string) string {
 
 // NewRegistry returns a registry bound to an event bus.
 func NewRegistry(b *bus.Bus) *Registry {
-	return &Registry{
+	if b == nil {
+		b = bus.New()
+	}
+	r := &Registry{
 		tools:  map[string]Tool{},
 		active: map[string]bool{},
 		bus:    b,
 	}
+	r.installPostExecuteHygiene()
+	return r
+}
+
+// installPostExecuteHygiene mounts the final PostExecute listener for
+// third-party escaping and credential scrubbing. Registered first as around-
+// middleware calling next(ev) before sanitizing, it runs after all other
+// PostExecute listeners (such as policy result annotation).
+func (r *Registry) installPostExecuteHygiene() {
+	_, _ = bus.OnWaterfall(r.bus, func(ev PostExecute, next bus.Next[PostExecute]) PostExecute {
+		ev = next(ev)
+		reg := Dispatcher(ev.Ctx)
+		if reg == nil {
+			reg = r
+		}
+		ev.Result = reg.sanitizeResult(ev.Call.Name, ev.Result)
+		if ev.sanitized != nil {
+			*ev.sanitized = true
+		}
+		return ev
+	})
 }
 
 // Register adds a tool. A duplicate name is an error: two tools answering to
@@ -719,6 +861,7 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 		active:      make(map[string]bool, len(r.active)),
 		dynamicMode: r.dynamicMode,
 		bus:         r.bus,
+		prefix:      r.prefix,
 		scrub:       r.scrub,
 	}
 	for name, t := range r.tools {
@@ -732,18 +875,22 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 	return out
 }
 
-// CloneEmpty returns an empty registry sharing this registry's event bus and
-// credential scrubber, so an isolated worktree child surface re-registers its
-// own filesystem-rooted tools without dropping result redaction.
+// CloneEmpty returns an empty registry with its own isolated event bus while
+// preserving this registry's credential scrubber and namespace prefix, so an
+// isolated worktree child surface can re-register its own filesystem-rooted
+// tools and policy middleware without interfering with the parent bus.
 func (r *Registry) CloneEmpty() *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return &Registry{
+	out := &Registry{
 		tools:  make(map[string]Tool, len(r.tools)),
 		active: make(map[string]bool, len(r.active)),
-		bus:    r.bus,
+		bus:    bus.New(),
+		prefix: r.prefix,
 		scrub:  r.scrub,
 	}
+	out.installPostExecuteHygiene()
+	return out
 }
 
 // MergeMissingFrom copies any tools registered on src whose names are not yet
@@ -832,65 +979,75 @@ func stagePanic(stage string, panicked any) Result {
 	}
 }
 
+// sanitizeResult applies third-party hygiene escaping, credential scrubbing,
+// and Content block validation/cloning.
+func (r *Registry) sanitizeResult(name string, result Result) Result {
+	// Third-party text is made inert first, so the scrubber below sees what a
+	// reader will see: a credential split by a zero-width joiner is still a
+	// credential once the joiner is shown.
+	thirdParty := r.thirdParty(name)
+	if thirdParty {
+		result.Text = hygiene.EscapeResult(result.Text)
+		// The notes a failed stage leaves, which quote what panicked.
+		for i, note := range result.Degraded {
+			result.Degraded[i] = hygiene.Escape(note)
+		}
+	}
+	// Scrubbed last, so every way out is covered: the ordinary path, a listener
+	// short-circuit, a refusal, a post-execute rewrite, and panic recovery.
+	result.Text = r.scrubText(result.Text)
+	if len(result.Content) > 0 {
+		if result.Text != "" {
+			return Errorf("tool result cannot contain both Text and Content")
+		}
+		owned := make(llm.Content, 0, len(result.Content))
+		for _, block := range result.Content {
+			switch b := block.(type) {
+			case llm.TextBlock:
+				text := b.Text
+				if thirdParty {
+					text = hygiene.EscapeResult(text)
+				}
+				owned = append(owned, llm.TextBlock{Text: r.scrubText(text)})
+			case llm.ImageBlock:
+				if len(b.Data) == 0 || (b.MediaType != "image/png" && b.MediaType != "image/jpeg" && b.MediaType != "image/webp" && b.MediaType != "image/gif") {
+					return Errorf("tool result has an empty image or unsupported media type")
+				}
+				b.Data = append([]byte(nil), b.Data...)
+				owned = append(owned, b)
+			default:
+				return Errorf("tool result content must be text or image")
+			}
+		}
+		result.Content = owned
+	}
+	return result
+}
+
 // Run executes one call through the full pipeline.
 func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 	// Approval must examine a snapshot, not caller-owned mutable JSON bytes.
 	call.Arguments = append(json.RawMessage(nil), call.Arguments...)
+	sanitized := false
 	defer func() {
 		// A backstop for anything the per-stage recoveries below do not cover
 		// — the bus itself, or a panic raised while building a refusal. It
 		// fails closed for the same reason they do.
 		if panicked := recover(); panicked != nil {
 			result = stagePanic("tool", panicked)
+			sanitized = false
 		}
-		// Third-party text is made inert first, so the scrubber below sees what a
-		// reader will see: a credential split by a zero-width joiner is still a
-		// credential once the joiner is shown.
-		thirdParty := r.thirdParty(call.Name)
-		if thirdParty {
-			result.Text = hygiene.EscapeResult(result.Text)
-			// The notes a failed stage leaves, which quote what panicked.
-			for i, note := range result.Degraded {
-				result.Degraded[i] = hygiene.Escape(note)
-			}
-		}
-		// Scrubbed last, on the named return, so every way out of this function
-		// is covered: the ordinary path, a listener short-circuit, a refusal, a
-		// post-execute rewrite, and the panic recovery immediately above. A
-		// credential in a panic message is still a credential.
-		result.Text = r.scrubText(result.Text)
-		if len(result.Content) > 0 {
-			if result.Text != "" {
-				result = Errorf("tool result cannot contain both Text and Content")
-				return
-			}
-			owned := make(llm.Content, 0, len(result.Content))
-			for _, block := range result.Content {
-				switch b := block.(type) {
-				case llm.TextBlock:
-					text := b.Text
-					if thirdParty {
-						text = hygiene.EscapeResult(text)
-					}
-					owned = append(owned, llm.TextBlock{Text: r.scrubText(text)})
-				case llm.ImageBlock:
-					if len(b.Data) == 0 || (b.MediaType != "image/png" && b.MediaType != "image/jpeg" && b.MediaType != "image/webp" && b.MediaType != "image/gif") {
-						result = Errorf("tool result has an empty image or unsupported media type")
-						return
-					}
-					b.Data = append([]byte(nil), b.Data...)
-					owned = append(owned, b)
-				default:
-					result = Errorf("tool result content must be text or image")
-					return
-				}
-			}
-			result.Content = owned
+		// Backstop scrubbing & escaping on the named return so a panicking
+		// PostExecute listener, an early cancellation, or a stage panic can
+		// never leak secrets or unescaped third-party text.
+		if !sanitized {
+			result = r.sanitizeResult(call.Name, result)
 		}
 	}()
 	if err := ctx.Err(); err != nil {
 		return Errorf("tool cancelled before admission: %v", err)
 	}
+	ctx = withDispatcher(ctx, r)
 
 	pre, err := r.preExecute(ctx, call)
 	if err != nil {
@@ -900,8 +1057,12 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 		return stagePanic("pre-execute", pre.panicked)
 	}
 	// A listener may have rewritten the call — a path normaliser, a scope
-	// clamp — so the rewritten form is what runs and what post-execute sees.
+	// clamp — or attached settled policy decisions and pinned handles to Ctx,
+	// so both travel into Execute and PostExecute.
 	call = pre.Call
+	if pre.Ctx != nil {
+		ctx = pre.Ctx
+	}
 	if err := ctx.Err(); err != nil {
 		return Errorf("tool cancelled before execution: %v", err)
 	}
@@ -931,11 +1092,12 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 		result = execResult
 	}
 
-	post, panicked, err := r.postExecute(ctx, call, result)
+	post, panicked, err := r.postExecute(ctx, call, result, &sanitized)
 	if err != nil {
 		return Errorf("tool pipeline: %v", err)
 	}
 	if panicked != nil {
+		sanitized = false
 		return stagePanic("post-execute", panicked)
 	}
 	return post
@@ -985,7 +1147,7 @@ func (r *Registry) execute(ctx context.Context, call Call) (result Result, panic
 
 // postExecute runs redaction and truncation, catching a panic rather than
 // returning text the redactor did not finish with.
-func (r *Registry) postExecute(ctx context.Context, call Call, in Result) (out Result, panicked any, err error) {
+func (r *Registry) postExecute(ctx context.Context, call Call, in Result, sanitized *bool) (out Result, panicked any, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			panicked = p
@@ -993,7 +1155,7 @@ func (r *Registry) postExecute(ctx context.Context, call Call, in Result) (out R
 			err = nil
 		}
 	}()
-	post, err := bus.Waterfall(r.bus, PostExecute{Ctx: ctx, Call: call, Result: in})
+	post, err := bus.Waterfall(r.bus, PostExecute{Ctx: ctx, Call: call, Result: in, sanitized: sanitized})
 	if err != nil {
 		return Result{}, nil, err
 	}
@@ -1007,6 +1169,7 @@ func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 	r.mu.RLock()
 	tool, ok := r.tools[call.Name]
 	isActive := !r.dynamicMode || r.active[call.Name]
+	activateName := r.toolNameForRoleLocked(RoleActivate)
 	r.mu.RUnlock()
 	if !ok {
 		// An unknown tool is an error result rather than a panic or an empty
@@ -1015,7 +1178,7 @@ func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 		return Errorf("unknown tool %q", call.Name)
 	}
 	if !isActive {
-		return Errorf("%s", inactiveMessage(tool))
+		return Errorf("%s", inactiveMessage(tool, activateName))
 	}
 	return tool.Handler(withDispatcher(ctx, r), call)
 }
@@ -1042,20 +1205,29 @@ func Dispatcher(ctx context.Context) *Registry {
 	return r
 }
 
-// BatchToolName is the tool that runs several independent lookups in one step.
-// The agent loop runs it itself (see agent/batch.go); the registered handler
-// only refuses, for a caller that reaches it without a loop.
-const BatchToolName = "devcouncil_batch"
+// BatchToolName is the default name of the tool that runs several independent
+// lookups in one step. The agent loop dispatches on RoleBatch (see
+// agent/batch.go); the registered handler only refuses, for a caller that
+// reaches it without a loop.
+const BatchToolName = "batch"
 
 // MaxBatchCalls is the most calls one batch may carry.
 const MaxBatchCalls = 16
 
-// BatchTool is the batch tool's registration. Its schema has one owner here,
-// beside the name the loop dispatches on. batchable is the full names of the
-// tools the surface marks Batchable; the description names exactly those, so it
-// cannot drift from what the loop admits. With none it says only that the
-// lookups are the read-only ones the tool list marks as batchable.
+// BatchTool is the batch tool's registration using the default BatchToolName.
 func BatchTool(batchable ...string) Tool {
+	return BatchToolNamed(BatchToolName, batchable...)
+}
+
+// BatchToolNamed builds a RoleBatch tool registration under name. batchable is
+// the full names of the tools the surface marks Batchable; the description
+// names exactly those, so it cannot drift from what the loop admits. With none
+// it says only that the lookups are the read-only ones the tool list marks as
+// batchable.
+func BatchToolNamed(name string, batchable ...string) Tool {
+	if name == "" {
+		name = BatchToolName
+	}
 	names := slices.Clone(batchable)
 	slices.Sort(names)
 	names = slices.Compact(names)
@@ -1065,7 +1237,7 @@ func BatchTool(batchable ...string) Tool {
 	}
 	return Tool{
 		Schema: llm.ToolSchema{
-			Name: BatchToolName,
+			Name: name,
 			Description: "Run up to 16 independent read-only lookups in one step, concurrently, and get back " +
 				"only the lines you ask for. Name each tool in full. The tools a batch may carry: " + lookups + ". " +
 				"Use it whenever you would otherwise make several lookups one step at a time. Calls cannot " +
@@ -1075,18 +1247,20 @@ func BatchTool(batchable ...string) Tool {
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"tool":{"type":"string"},"args":{"type":"object"},"match":{"type":"string","description":"RE2 regular expression; keep only matching lines"},"max_lines":{"type":"integer","minimum":1,"maximum":2000}},"required":["tool"]}}},"required":["calls"]}`),
 		},
 		Group:    GroupCore,
+		Role:     RoleBatch,
 		ReadOnly: true,
 		Handler: func(context.Context, Call) Result {
-			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran; call the tools one at a time", BatchToolName)
+			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran; call the tools one at a time", name)
 		},
 	}
 }
 
-// ScriptToolName is the tool that runs a short Starlark script whose calls are
-// the read-only lookups, so one step can chain them: the second call's arguments
-// may come from the first call's answer. The agent loop runs it itself (see
-// agent/script.go); the registered handler only refuses.
-const ScriptToolName = "devcouncil_script"
+// ScriptToolName is the default name of the tool that runs a short Starlark
+// script whose calls are the read-only lookups, so one step can chain them:
+// the second call's arguments may come from the first call's answer. The agent
+// loop dispatches on RoleScript (see agent/script.go); the registered handler
+// only refuses.
+const ScriptToolName = "script"
 
 const (
 	// DefaultScriptCalls is how many tool calls a script may make when it names
@@ -1098,35 +1272,55 @@ const (
 	MaxScriptBytes = 16 << 10
 )
 
-// ScriptTool is the script tool's registration, with its schema owned here
-// beside the name the loop dispatches on. callable is the full names of the
-// lookups the surface marks Batchable; the description names exactly those.
+// ScriptTool is the script tool's registration using the default ScriptToolName.
 func ScriptTool(callable ...string) Tool {
+	return ScriptToolNamed(ScriptToolName, BatchToolName, callable...)
+}
+
+// ScriptToolNamed builds a RoleScript tool registration under name, referencing
+// batchName for independent lookups. callable is the full names of the lookups
+// the surface marks Batchable; the description names exactly those.
+func ScriptToolNamed(name, batchName string, callable ...string) Tool {
+	if name == "" {
+		name = ScriptToolName
+	}
+	if batchName == "" {
+		batchName = BatchToolName
+	}
 	names := slices.Clone(callable)
 	slices.Sort(names)
 	names = slices.Compact(names)
 	lookups := "the read-only lookups of this tool list"
+	exampleTool := "grep"
 	if len(names) > 0 {
 		lookups = strings.Join(names, ", ")
+		exampleTool = names[0]
+		for _, n := range names {
+			if strings.HasSuffix(n, "_grep") || n == "grep" {
+				exampleTool = n
+				break
+			}
+		}
 	}
 	return Tool{
 		Schema: llm.ToolSchema{
-			Name: ScriptToolName,
+			Name: name,
 			Description: "Chain read-only lookups in one step with a short Starlark script (Python-like; no imports, " +
 				"files or network). Use it when a lookup needs the answer of the one before it; independent lookups " +
-				"belong in devcouncil_batch. Callable, by full name with keyword arguments only: " + lookups + ". " +
+				"belong in " + batchName + ". Callable, by full name with keyword arguments only: " + lookups + ". " +
 				"Each call returns a struct with .text (the answer, cut at 32 KiB), .error (true when the call failed or " +
 				"was refused) and .truncated; json.decode parses a JSON answer. Output is what print() writes. " +
-				"Example: r = devcouncil_grep(pattern=\"func Run\"); print(r.text). " +
+				"Example: r = " + exampleTool + "(pattern=\"func Run\"); print(r.text). " +
 				"Bounds: max_calls (default 16, at most 32), 1e6 interpreter steps, 30 s, 128 KiB of output; a breach " +
 				"ends the script and keeps its output so far. A file read inside a script is never counted as read in " +
 				"full, so read it on its own before writing it.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"script":{"type":"string","maxLength":16384},"max_calls":{"type":"integer","minimum":1,"maximum":32}},"required":["script"]}`),
 		},
 		Group:    GroupCore,
+		Role:     RoleScript,
 		ReadOnly: true,
 		Handler: func(context.Context, Call) Result {
-			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran; call the tools one at a time", ScriptToolName)
+			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran; call the tools one at a time", name)
 		},
 	}
 }
@@ -1168,13 +1362,16 @@ func (r *Registry) Batchable(name string) bool {
 	return ok && t.Batchable
 }
 
-// ActivateToolName is the tool a model calls to activate others in dynamic mode.
-// The inactive-tool message names it, so the name has one owner here.
-const ActivateToolName = "devcouncil_activate_tools"
+// ActivateToolName is the default name of the tool a model calls to activate
+// others in dynamic mode when no RoleActivate tool is registered.
+const ActivateToolName = "activate_tools"
 
-func inactiveMessage(tool Tool) string {
+func inactiveMessage(tool Tool, activateName string) string {
+	if activateName == "" {
+		activateName = ActivateToolName
+	}
 	return fmt.Sprintf("tool %q (group %q) is registered but not currently active in context; call %s with {\"tools\": [%q]} to activate it",
-		tool.Schema.Name, tool.Group, ActivateToolName, tool.Schema.Name)
+		tool.Schema.Name, tool.Group, activateName, tool.Schema.Name)
 }
 
 // InactiveNote is dispatch's message for a tool that is registered but not
@@ -1185,11 +1382,12 @@ func (r *Registry) InactiveNote(name string) (string, bool) {
 	r.mu.RLock()
 	tool, ok := r.tools[name]
 	inactive := ok && r.dynamicMode && !r.active[name]
+	activateName := r.toolNameForRoleLocked(RoleActivate)
 	r.mu.RUnlock()
 	if !inactive {
 		return "", false
 	}
-	return inactiveMessage(tool), true
+	return inactiveMessage(tool, activateName), true
 }
 
 // Has reports whether a tool is registered.

@@ -7,9 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -22,53 +19,6 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	}
 	if strings.TrimSpace(args.Command) == "" {
 		return tools.Errorf("command is required")
-	}
-
-	task, refusal := r.authorisingTask(ctx, "running commands")
-	if refusal != nil {
-		return *refusal
-	}
-
-	decision, err := r.deps.Gate.EvaluateCommand(args.Command, task)
-	if err != nil {
-		return unavailable("command policy decision", err)
-	}
-
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, args.Command)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
-
-		// Clearing the command is not clearing the write.
-		//
-		// The gate runs its redirect rung only on a command it is about to
-		// permit, so a command denied when EvaluateCommand ran had its
-		// redirect targets skipped -- and an escalation issues the grant
-		// afterwards. That left the write half judged by nobody: a human
-		// cleared `cat seed.txt > unplanned.txt` and the write landed on a
-		// path a direct write_file would have refused as scope.unplanned. The
-		// human was asked once, about the command.
-		//
-		// Only the redirect rung is re-run, not the whole ladder. Re-running
-		// EvaluateCommand would re-litigate the command half against its
-		// normalized target, which the just-issued grant deliberately does not
-		// match -- the grant is keyed to the raw command the human was shown.
-		taskID := ""
-		if task != nil {
-			taskID = task.ID
-		}
-		refused, err := gate.EvaluateRedirects(args.Command, taskID, task != nil,
-			func(target string) (policy.Decision, error) {
-				return r.deps.Gate.EvaluateWrite(target, task, dc.OpWrite)
-			})
-		if err != nil {
-			return unavailable("redirect target policy decision", err)
-		}
-		if refused.Refused {
-			return r.refusal(refused.Decision)
-		}
 	}
 
 	// The refs as they stand before the shell runs; see refguard.go. A command
@@ -94,7 +44,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	outText, exitCode, timedOut, runErr := runArgv(cmdCtx, r.deps.Root, argv)
 	elapsed := time.Since(start)
 
-	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
+	res := r.commandResult(args.Command, outText, exitCode, timedOut, runErr, elapsed)
 	// After the command however it ended, including a timeout or a failure.
 	violation, between := r.guardFinish(ctx, run, args.Command)
 	if violation != nil {
@@ -108,25 +58,25 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 }
 
 // commandResult is what the model is told about a command that ran.
-func (r *Registry) commandResult(command string, decision policy.Decision, outText string, exitCode int, timedOut bool, runErr error, elapsed time.Duration) tools.Result {
+func (r *Registry) commandResult(command string, outText string, exitCode int, timedOut bool, runErr error, elapsed time.Duration) tools.Result {
 	if timedOut {
-		return annotate(tools.Result{
+		return tools.Result{
 			Text:    "command timed out after 5m:\n" + outText,
 			IsError: true,
-		}, decision)
+		}
 	}
 	if runErr != nil {
-		return annotate(tools.Result{
+		return tools.Result{
 			Text:    fmt.Sprintf("failed to execute command %q: %v", command, runErr),
 			IsError: true,
-		}, decision)
+		}
 	}
 
 	resultText := fmt.Sprintf("exit code %d (took %s)\n%s", exitCode, elapsed.Round(time.Millisecond), outText)
-	return annotate(tools.Result{
+	return tools.Result{
 		Text:    strings.TrimRight(resultText, "\n"),
 		IsError: exitCode != 0,
-	}, decision)
+	}
 }
 
 // runShell executes command under `sh -c` in dir, bounded by the deadline on

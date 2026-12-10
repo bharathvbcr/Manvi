@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // The operator settings that choose which tool schemas a turn offers. They are
@@ -46,9 +46,9 @@ func firstRequest(t *testing.T, set map[string]string) llm.Request {
 func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
 	full := firstRequest(t, nil)
 	fullNames := offeredNames(full)
-	if !fullNames[tools.BatchToolName] || !fullNames["devcouncil_spawn_subagents"] {
+	if !fullNames[devcouncil.BatchToolName] || !fullNames["devcouncil_spawn_subagents"] {
 		t.Fatalf("the default surface lost a tool it offered before: batch=%v spawn=%v",
-			fullNames[tools.BatchToolName], fullNames["devcouncil_spawn_subagents"])
+			fullNames[devcouncil.BatchToolName], fullNames["devcouncil_spawn_subagents"])
 	}
 
 	t.Run("core only", func(t *testing.T) {
@@ -59,7 +59,7 @@ func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
 		if offeredNames(req)["devcouncil_spawn_subagents"] {
 			t.Error("core_tools_only still offered a sub-agent tool")
 		}
-		if !offeredNames(req)[tools.BatchToolName] {
+		if !offeredNames(req)[devcouncil.BatchToolName] {
 			t.Error("core_tools_only dropped devcouncil_batch, which is a core tool")
 		}
 	})
@@ -69,10 +69,10 @@ func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
 		if len(req.Tools) >= len(full.Tools) {
 			t.Fatalf("dynamic_tools offered %d tools, the full set is %d", len(req.Tools), len(full.Tools))
 		}
-		if !offeredNames(req)[tools.ActivateToolName] {
+		if !offeredNames(req)[devcouncil.ActivateToolName] {
 			t.Error("dynamic_tools did not offer the activation tool, so an omitted tool cannot be fetched")
 		}
-		if !strings.Contains(req.System, tools.ActivateToolName) {
+		if !strings.Contains(req.System, devcouncil.ActivateToolName) {
 			t.Error("dynamic_tools offered the tools but the prompt does not describe discovery")
 		}
 	})
@@ -90,19 +90,19 @@ func TestOperatorSettingsReachTheOfferedSchemas(t *testing.T) {
 // offered.
 func TestBatchToolSwitchWithholdsTheToolTheLineAndTheRule(t *testing.T) {
 	on := firstRequest(t, nil)
-	if !offeredNames(on)[tools.BatchToolName] || !strings.Contains(on.System, "devcouncil_batch") {
+	if !offeredNames(on)[devcouncil.BatchToolName] || !strings.Contains(on.System, "devcouncil_batch") {
 		t.Fatal("the default turn does not offer the batch tool and name it in the prompt")
 	}
 
 	set := map[string]string{batchKey: "off"}
 	off := firstRequest(t, set)
-	if offeredNames(off)[tools.BatchToolName] {
+	if offeredNames(off)[devcouncil.BatchToolName] {
 		t.Error("harness.batch_tool=off still offered devcouncil_batch")
 	}
 	if strings.Contains(off.System, "devcouncil_batch") {
 		t.Error("harness.batch_tool=off left devcouncil_batch in the system prompt")
 	}
-	if offeredNames(off)[tools.ScriptToolName] {
+	if offeredNames(off)[devcouncil.ScriptToolName] {
 		t.Error("harness.batch_tool=off still offered devcouncil_script, the batch tool's chaining companion")
 	}
 	if len(off.Tools) != len(on.Tools)-2 {

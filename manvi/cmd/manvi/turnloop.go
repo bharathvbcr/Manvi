@@ -254,10 +254,17 @@ func taskToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return toolOffered(pipeline, coreOnly, taskCheckoutTool)
 }
 
-// batchToolOffered reports whether devcouncil_batch is in the profile the
+// batchToolOffered reports whether the batch tool is in the profile the
 // model is handed, so the prompt names it only when it can be called.
 func batchToolOffered(pipeline *tools.Registry, coreOnly bool) bool {
-	return toolOffered(pipeline, coreOnly, tools.BatchToolName)
+	if pipeline == nil {
+		return false
+	}
+	batchName := pipeline.ToolNameForRole(tools.RoleBatch)
+	if batchName == "" {
+		return false
+	}
+	return toolOffered(pipeline, coreOnly, batchName)
 }
 
 // toolOffered reports whether name is in the schemas the profile offers: the

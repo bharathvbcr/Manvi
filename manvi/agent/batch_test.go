@@ -111,7 +111,7 @@ func TestBatchRunsLookupsConcurrentlyBehindOneResult(t *testing.T) {
 // inside a batch and never runs.
 func TestBatchRefusesWhatIsNotABatchableLookup(t *testing.T) {
 	h := build(t, []replay.Turn{
-		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"writer"},{"tool":"devcouncil_batch"},{"tool":"ghost"},{"tool":""},{"tool":"look"}]}`),
+		toolTurn("b1", tools.BatchToolName, fmt.Sprintf(`{"calls":[{"tool":"writer"},{"tool":%q},{"tool":"ghost"},{"tool":""},{"tool":"look"}]}`, tools.BatchToolName)),
 		textTurn("done"),
 	}, nil)
 	withBatch(t, h)

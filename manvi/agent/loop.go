@@ -1512,13 +1512,13 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 				NoProgressLimit, call.Name),
 		}
 
-	case call.Name == tools.BatchToolName:
+	case l.tools.HasRole(call.Name, tools.RoleBatch):
 		// Expanded here, not in a handler: every inner call has to pass the
 		// same offered-set, repeat and accounting path as a top-level one,
 		// and those live on the loop. See batch.go.
 		result = l.runBatch(ctx, out, tally, call)
 
-	case call.Name == tools.ScriptToolName:
+	case l.tools.HasRole(call.Name, tools.RoleScript):
 		// Expanded here for the same reason as the batch: every call the
 		// script makes passes the loop's own admission and accounting.
 		result = l.runScript(ctx, out, tally, call)
@@ -1608,9 +1608,15 @@ func (l *Loop) allows(name string) bool {
 // cannot deliver); otherwise the hint would point at something the model cannot
 // call.
 func (l *Loop) notOfferedText(name string) string {
-	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.cfg.ReadOnly && !l.cfg.CoreToolsOnly && l.tools != nil {
-		if note, ok := l.tools.InactiveNote(name); ok {
-			return note
+	if l.tools != nil && !l.cfg.ReadOnly && !l.cfg.CoreToolsOnly {
+		activateName := l.tools.ToolNameForRole(tools.RoleActivate)
+		if activateName == "" {
+			activateName = tools.ActivateToolName
+		}
+		if _, canActivate := l.offered[activateName]; canActivate {
+			if note, ok := l.tools.InactiveNote(name); ok {
+				return note
+			}
 		}
 	}
 	note := ""

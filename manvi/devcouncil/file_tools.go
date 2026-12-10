@@ -14,7 +14,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
@@ -191,32 +190,14 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 	if args.Offset < 0 || args.Limit < 0 {
 		return tools.Errorf("offset and limit must not be negative")
 	}
-	rel, contained := r.containedRel(args.Path)
-	if !contained {
-		return tools.Errorf("path %q is outside the repository", args.Path)
-	}
-	// Reads go through the gate, exactly as writes do. Containment answers
-	// "is this file in the repository", which is a different question from
-	// "may this agent see it": .env is inside the repository. Without this the
-	// write gate refused .env as path.secret while this handler returned its
-	// contents, and the credential scrubber downstream only replaces values
-	// this process was handed — it has never seen the repository's own.
-	// Deliberately not authorisingTask: a read does not require a lease, and
-	// the rung does not consult the task for anything but the ID it records.
-	// A session holding none still has its reads judged.
-	task, _ := r.currentTask(ctx)
-	//
-	// Judged by rel, the path the read will actually open, and not by what
-	// the model typed: containedRel resolves a short name against the process
-	// working directory when it does not exist under the root, so with the
-	// cwd in secrets/ the name "token.txt" was judged as a plain file and
-	// the read opened secrets/token.txt.
-	decision, err := r.deps.Gate.EvaluateRead(rel, task)
-	if err != nil {
-		return unavailable("read policy decision", err)
-	}
-	if decision.Blocked() {
-		return r.refusal(decision)
+	st, ok := ctx.Value(readFileStateKey{}).(readFileState)
+	rel := st.rel
+	if !ok {
+		var contained bool
+		rel, contained = r.containedRel(args.Path)
+		if !contained {
+			return tools.Errorf("path %q is outside the repository", args.Path)
+		}
 	}
 	data, err := readContained(ctx, r.deps.Root, rel, maxToolReadBytes)
 	if err != nil {
@@ -233,7 +214,7 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 	// mark is returned on the result and the agent loop commits it once it has
 	// shown the answer whole. See tools.Result.OnShown.
 	if args.Offset == 0 && args.Limit == 0 {
-		result := annotate(tools.Result{Text: string(data)}, decision)
+		result := tools.Result{Text: string(data)}
 		// What the model sees is the scrubbed text (tools.Registry.Run scrubs
 		// every result), so a digest of the raw bytes would claim a read of
 		// bytes the model never saw: a rewrite from the placeholder text would
@@ -263,7 +244,7 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 	if err != nil {
 		return tools.Errorf("reading %s: %v", args.Path, err)
 	}
-	return annotate(tools.Result{Text: text}, decision)
+	return tools.Result{Text: text}
 }
 
 // overwriteRefusal is the audit-first rule for write_file over an existing
@@ -342,47 +323,12 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 		return tools.Errorf("bad arguments: %v", err)
 	}
 
-	// The lease is checked against the store on every write, not once at
-	// checkout. A lease can expire mid-turn, and a write authorised by a lease
-	// that has since lapsed is a write two agents could both believe they own.
-	task, refusal := r.authorisingTask(ctx, "writing")
-	if refusal != nil {
-		return *refusal
-	}
-	// Asked before the write, because afterwards every path exists. See
-	// reuse.go: this is what turns "extend existing seams rather than
-	// duplicating" from a line in the system prompt into something that
-	// actually looks.
-	reusePath, creating := r.createdPath(args.Path)
-	afterCreatedCheck()
-	// The target is pinned BEFORE the ladder runs and before any approval
-	// prompt: the identity snapshot has to predate human-scale delays, or a
-	// concurrent actor could swap a directory for a symlink while the prompt
-	// sat open and the kernel would follow it at open time. See safefs.go.
-	normalized, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
-	var pinned *pinnedTarget
-	if !outside {
-		var err error
-		pinned, err = pinWriteTarget(r.deps.Root, normalized)
-		if err != nil {
-			return tools.Errorf("%v", err)
-		}
-		// What the write replaces is what the pin saw, and the pin fails closed
-		// on a stat error. The earlier createdPath answer folds an unreadable
-		// path into "new", so it cannot decide the guard below.
-		creating = !pinned.targetExisted
-	}
-	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpWrite)
-	if err != nil {
-		return unavailable("policy decision", err)
-	}
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, decision.Target)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
-	}
+	decision := decisionFromContext(ctx)
+	pin, _ := ctx.Value(writePinStateKey{}).(writePinState)
+	normalized, outside := pin.normalized, pin.outside
+	pinned := pin.pinned
+	reusePath, creating := pin.reusePath, pin.creating
+
 	// The guard runs for every in-root target the pin found: creating is now the
 	// pin's answer, not the earlier existence check's.
 	// Audit before overwrite, asked after the gate so a write the policy
@@ -429,12 +375,10 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 	// never written would report on the wrong thing — or, worse, report a pass
 	// for a write the gate refused.
 	r.inspected.mark(normalized, sha256.Sum256([]byte(args.Content)))
-	result := annotate(
-		tools.Result{
-			Text:  fmt.Sprintf("wrote %s (%d bytes)", decision.Target, len(args.Content)),
-			Wrote: []string{decision.Target},
-		},
-		decision)
+	result := tools.Result{
+		Text:  fmt.Sprintf("wrote %s (%d bytes)", decision.Target, len(args.Content)),
+		Wrote: []string{decision.Target},
+	}
 	if creating {
 		result = annotateReuse(result, r.checkReuse(ctx, reusePath))
 	}
@@ -478,21 +422,7 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		return tools.Errorf("path is required")
 	}
 
-	task, refusal := r.authorisingTask(ctx, "deleting")
-	if refusal != nil {
-		return *refusal
-	}
-	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpDelete)
-	if err != nil {
-		return unavailable("policy decision", err)
-	}
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, decision.Target)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
-	}
+	decision := decisionFromContext(ctx)
 
 	// Delete is pinned like write: a directory swapped to an escaping symlink
 	// between evaluation and unlink would otherwise delete wherever the link
@@ -507,12 +437,11 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		// A path that comes back is a new file the agent has not read, and the
 		// index still holds the file that is gone.
 		r.inspected.forget(normalizedDelete)
-		return r.noteWriteImpact(ctx, annotate(
+		return r.noteWriteImpact(ctx,
 			tools.Result{
 				Text:  fmt.Sprintf("deleted %s", decision.Target),
 				Wrote: []string{decision.Target},
-			},
-			decision), decision.Target)
+			}, decision.Target)
 	}
 
 	full, err := r.resolvePath(args.Path)
@@ -528,12 +457,10 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		return tools.Errorf("deleting %s: %v", args.Path, err)
 	}
 
-	return annotate(
-		tools.Result{
-			Text:  fmt.Sprintf("deleted %s", decision.Target),
-			Wrote: []string{decision.Target},
-		},
-		decision)
+	return tools.Result{
+		Text:  fmt.Sprintf("deleted %s", decision.Target),
+		Wrote: []string{decision.Target},
+	}
 }
 
 func (r *Registry) listDir(ctx context.Context, call tools.Call) tools.Result {
@@ -1487,33 +1414,9 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 		return tools.Errorf("target_content is required")
 	}
 
-	task, refusal := r.authorisingTask(ctx, "patching")
-	if refusal != nil {
-		return *refusal
-	}
-	// Pinned before evaluation and before any approval prompt: patch is
-	// read-modify-write, so both halves must address the same verified file,
-	// and a directory swapped mid-deliberation must void the whole operation.
-	normalizedPatch, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
-	var pinned *pinnedTarget
-	if !outside {
-		var err error
-		pinned, err = pinWriteTarget(r.deps.Root, normalizedPatch)
-		if err != nil {
-			return tools.Errorf("%v", err)
-		}
-	}
-	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpModify)
-	if err != nil {
-		return unavailable("policy decision", err)
-	}
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, decision.Target)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
-	}
+	decision := decisionFromContext(ctx)
+	pin, _ := ctx.Value(patchPinStateKey{}).(patchPinState)
+	pinned := pin.pinned
 
 	full, err := r.resolvePath(args.Path)
 	if err != nil {
@@ -1619,12 +1522,11 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 		r.inspected.mark(decision.Target, sha256.Sum256([]byte(content)))
 	}
 
-	return r.noteWriteImpact(ctx, annotate(
+	return r.noteWriteImpact(ctx,
 		tools.Result{
 			Text:  fmt.Sprintf("patched %s (%d bytes)", decision.Target, len(content)),
 			Wrote: []string{decision.Target},
-		},
-		decision), decision.Target)
+		}, decision.Target)
 }
 
 // matchCandidates keeps the paths that match pattern, either whole or by their
