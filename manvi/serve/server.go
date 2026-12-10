@@ -50,9 +50,11 @@ type Server struct {
 	// the stream in a way neither side could resynchronise.
 	mu  sync.Mutex
 	out *bufio.Writer
-	// laneErr is the first write failure a lane hit. A lane cannot return it
-	// to anyone, so Serve reports it when it ends.
-	laneErr error
+	// writeErr is the first write or flush failure observed on out. Once set,
+	// bufio.Writer has permanently latched the error, so abortServe cancels the
+	// active Serve session immediately.
+	writeErr   error
+	abortServe context.CancelFunc
 
 	// chat holds per-conversation compaction ledgers and calibrators. It is
 	// what makes compaction one-way rather than recomputed each step.
@@ -178,9 +180,17 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.abortServe = serveCancel
+	if s.writeErr != nil {
+		serveCancel()
+	}
+	s.mu.Unlock()
 	pool := newLanes(s)
-	// Every way out of the loop waits for the lanes: their requests were
-	// accepted, so each is owed its one response.
+	// Every way out of the loop waits for the lanes: on a healthy stream each
+	// accepted request is owed its one response, while a failed output stream
+	// cancels serveCtx and skips remaining queued lane jobs.
 	defer func() {
 		pool.drain()
 		if flushErr := s.flush(); err == nil {
@@ -188,9 +198,11 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		}
 		s.mu.Lock()
 		if err == nil {
-			err = s.laneErr
+			err = s.writeErr
 		}
+		s.abortServe = nil
 		s.mu.Unlock()
+		serveCancel()
 	}()
 	reader := bufio.NewReaderSize(r, 64<<10)
 
@@ -205,7 +217,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 			line, _, err := readLine(reader, maxLineBytes)
 			select {
 			case lines <- readResult{line, err}:
-			case <-ctx.Done():
+			case <-serveCtx.Done():
 				return
 			}
 			if err != nil {
@@ -221,16 +233,22 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 	}()
 
 	for {
+		if writeErr := s.streamErr(); writeErr != nil {
+			return writeErr
+		}
 		var line []byte
 		var readErr error
 		select {
-		case <-ctx.Done():
+		case <-serveCtx.Done():
 			return s.flush()
 		case rr, ok := <-lines:
 			if !ok {
 				return s.flush()
 			}
 			line, readErr = rr.line, rr.err
+		}
+		if writeErr := s.streamErr(); writeErr != nil {
+			return writeErr
 		}
 		if errors.Is(readErr, io.EOF) {
 			return s.flush()
@@ -271,6 +289,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 				OK:    false,
 				Error: badRequest("malformed request line: %v", jsonErr),
 			})
+			if flushErr := s.flush(); flushErr != nil {
+				return flushErr
+			}
 			continue
 		}
 		if req.ID == "" {
@@ -278,6 +299,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 				OK:    false,
 				Error: badRequest("request is missing an id; a response the host cannot route is indistinguishable from a hang"),
 			})
+			if flushErr := s.flush(); flushErr != nil {
+				return flushErr
+			}
 			continue
 		}
 
@@ -287,13 +311,13 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		// a lane it could be overtaken by a later request and wait behind a
 		// slow one, for an answer that needs no work at all.
 		if lane := s.laneOf(req.Op); lane != "" {
-			if !pool.submit(ctx, lane, req) {
+			if !pool.submit(serveCtx, lane, req) {
 				s.writeResponse(busy(req, lane))
 			} else {
 				continue
 			}
 		} else {
-			s.dispatch(ctx, req)
+			s.dispatch(serveCtx, req)
 		}
 		if err := s.flush(); err != nil {
 			return err
@@ -424,32 +448,67 @@ func (s *Server) opLimits() map[string]OpLimit {
 	return limits
 }
 
+// recordWriteErrLocked stores the first non-nil output stream error under s.mu
+// and returns the active session cancel func (if any) to call outside s.mu.
+func (s *Server) recordWriteErrLocked(err error) context.CancelFunc {
+	if err == nil || s.writeErr != nil {
+		return nil
+	}
+	s.writeErr = err
+	return s.abortServe
+}
+
+// streamErr reports the first output stream error recorded by this server.
+func (s *Server) streamErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeErr
+}
+
 // writeResponse writes one terminal line for a request.
 func (s *Server) writeResponse(resp Response) {
 	encoded, err := json.Marshal(resp)
 	if err != nil {
 		return
 	}
+	var cancel context.CancelFunc
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.out.Write(encoded)
-	_ = s.out.WriteByte('\n')
+	if s.writeErr == nil {
+		if _, err := s.out.Write(encoded); err != nil {
+			cancel = s.recordWriteErrLocked(err)
+		} else if err := s.out.WriteByte('\n'); err != nil {
+			cancel = s.recordWriteErrLocked(err)
+		}
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (s *Server) flush() error {
+	var cancel context.CancelFunc
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.out.Flush()
+	if s.writeErr != nil {
+		err := s.writeErr
+		s.mu.Unlock()
+		return err
+	}
+	err := s.out.Flush()
+	if err != nil {
+		cancel = s.recordWriteErrLocked(err)
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return err
 }
 
-// flushLane flushes after a lane's response and keeps the first failure for
-// Serve to report.
+// flushLane flushes after a lane's response and records the first failure,
+// cancelling the active session immediately.
 func (s *Server) flushLane() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.out.Flush(); err != nil && s.laneErr == nil {
-		s.laneErr = err
-	}
+	_ = s.flush()
 }
 
 // errLineTooLarge reports a request line past the cap.

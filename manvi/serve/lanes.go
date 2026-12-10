@@ -203,6 +203,9 @@ func (l *lanes) submit(ctx context.Context, name string, req Request) bool {
 func (l *lanes) run(q chan laneJob) {
 	defer l.wg.Done()
 	for job := range q {
+		if l.s.streamErr() != nil {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(job.ctx, deadlineFor(job.req.Op))
 		l.s.dispatch(ctx, job.req)
 		cancel()

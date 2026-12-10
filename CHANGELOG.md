@@ -27,6 +27,14 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `manvi serve`: abort the active session immediately on the first output write
+  or flush error instead of continuing to execute queued lane mutations against
+  a latched `bufio.Writer` error; inline protocol error responses (malformed
+  JSON and missing request IDs) now flush immediately. In unix socket mode,
+  `stallWriter.Write` closes the connection on write or deadline failure so a
+  stalled controller exits without waiting for `disconnectGrace`, logs the
+  stream failure, and releases the controller slot promptly while clean
+  end-of-input sessions still drain and flush all queued requests.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

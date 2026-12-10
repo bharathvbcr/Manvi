@@ -1,13 +1,17 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -405,5 +409,181 @@ func TestSessionAwaitKeepsResponsesForLaterAwaits(t *testing.T) {
 		if r := s.await("c", 5*time.Second); r.ID != "c" || !r.OK {
 			t.Fatalf("c #%d = %+v", i+1, r)
 		}
+	}
+}
+
+// failOnceWriter returns a single transient error on its first Write and
+// succeeds thereafter, exercising bufio.Writer's permanent error latching.
+type failOnceWriter struct {
+	mu     sync.Mutex
+	failed bool
+	err    error
+	buf    bytes.Buffer
+}
+
+func (w *failOnceWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.failed {
+		w.failed = true
+		return 0, w.err
+	}
+	return w.buf.Write(p)
+}
+
+type countingMutationModule struct {
+	gate     chan struct{}
+	executed atomic.Int32
+	mu       sync.Mutex
+	tags     []string
+}
+
+func (m *countingMutationModule) Configure(r *Router) error {
+	return r.Register("work.items.update", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		var p struct {
+			Tag string `json:"tag"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if m.gate != nil {
+			select {
+			case <-m.gate:
+			case <-ctx.Done():
+				return nil, &Error{Code: ErrDependency, Message: ctx.Err().Error(), Retryable: true}
+			}
+		}
+		m.executed.Add(1)
+		m.mu.Lock()
+		m.tags = append(m.tags, p.Tag)
+		m.mu.Unlock()
+		return map[string]string{"updated": p.Tag}, nil
+	})
+}
+
+// A single transient write/flush error on a lane mutation poisons bufio.Writer,
+// so Server.Serve must abort immediately with that error and execute zero
+// follow-up mutations.
+func TestLaneWriteErrorAbortsSessionAndSkipsFollowUpMutations(t *testing.T) {
+	mod := &countingMutationModule{gate: make(chan struct{})}
+	out := &failOnceWriter{err: os.ErrDeadlineExceeded}
+	inR, inW := io.Pipe()
+	defer func() { _ = inW.Close() }()
+
+	srv := New(out, Options{Modules: []Module{mod}})
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(t.Context(), inR)
+	}()
+
+	// Pipeline 6 mutations on the work lane while the first is gated so all
+	// follow-ups are already queued before the first flush fails.
+	const total = 6
+	for i := range total {
+		tag := "m" + strconv.Itoa(i+1)
+		line, err := json.Marshal(Request{
+			ID:     tag,
+			Op:     "work.items.update",
+			Params: json.RawMessage(`{"tag":"` + tag + `"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inW.Write(append(line, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Release the gate so m1 finishes and hits os.ErrDeadlineExceeded on flush.
+	close(mod.gate)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Serve returned %v, want os.ErrDeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not abort promptly after lane flush failure")
+	}
+
+	if got := mod.executed.Load(); got != 1 {
+		t.Fatalf("executed %d mutations after first flush error, want 1 (zero follow-ups)", got)
+	}
+}
+
+// A clean stdin EOF with a healthy output writer still executes and flushes
+// every queued lane mutation before exiting with nil error.
+func TestCleanEOFExecutesAndFlushesAllQueuedLaneMutations(t *testing.T) {
+	mod := &countingMutationModule{}
+	var in bytes.Buffer
+	const total = 6
+	ids := make([]string, 0, total)
+	for i := range total {
+		id := "m" + strconv.Itoa(i+1)
+		ids = append(ids, id)
+		line, err := json.Marshal(Request{
+			ID:     id,
+			Op:     "work.items.update",
+			Params: json.RawMessage(`{"tag":"` + id + `"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Write(append(line, '\n'))
+	}
+
+	var out bytes.Buffer
+	srv := New(&out, Options{Modules: []Module{mod}})
+	if err := srv.Serve(t.Context(), &in); err != nil {
+		t.Fatalf("Serve returned %v on clean EOF with healthy writer", err)
+	}
+	if got := mod.executed.Load(); got != total {
+		t.Fatalf("executed %d mutations on clean EOF, want %d", got, total)
+	}
+	var responses []Response
+	dec := json.NewDecoder(&out)
+	for dec.More() {
+		var r Response
+		if err := dec.Decode(&r); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		responses = append(responses, r)
+	}
+	if len(responses) != total {
+		t.Fatalf("flushed %d responses, want %d", len(responses), total)
+	}
+	for _, r := range byID(t, responses, ids...) {
+		if !r.OK {
+			t.Fatalf("response %s failed: %+v", r.ID, r.Error)
+		}
+	}
+}
+
+// Inline error responses for malformed JSON and missing request IDs are flushed
+// immediately and abort the session if flushing fails.
+func TestInlineProtocolErrorsFlushAndAbortOnWriteFailure(t *testing.T) {
+	for name, line := range map[string]string{
+		"malformed json": "{not json\n",
+		"missing id":     `{"op":"hello"}` + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := &failOnceWriter{err: os.ErrDeadlineExceeded}
+			inR, inW := io.Pipe()
+			defer func() { _ = inW.Close() }()
+
+			srv := New(out, Options{})
+			done := make(chan error, 1)
+			go func() {
+				done <- srv.Serve(t.Context(), inR)
+			}()
+			if _, err := inW.Write([]byte(line)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("Serve returned %v, want os.ErrDeadlineExceeded", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Serve did not abort promptly after inline error flush failure")
+			}
+		})
 	}
 }
