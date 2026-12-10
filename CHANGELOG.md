@@ -51,6 +51,15 @@ under **Unreleased** in the same commit as the code.
   batch); the read result says so. The write-impact lookup
   keeps its 8 s cap, now documented with a measurement.
 
+### Fixed
+
+- TUI multi-turn dynamic tool mode: `harnessHost.prepareTurn` now calls
+  `s.pipeline.SetDynamicMode(dynamic)` unconditionally instead of
+  `s.pipeline.EnableDynamic()` when dynamic mode is on. Activated extended tool
+  groups are preserved across turns while dynamic mode remains enabled, and
+  disabling `llm.local.dynamic_tools` or switching to a non-local provider turns
+  dynamic mode off and restores all tool schemas.
+
 
 **The 2026-11-23 land** (one entry per landed lane)
 
