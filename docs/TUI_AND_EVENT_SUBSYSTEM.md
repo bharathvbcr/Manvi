@@ -319,17 +319,18 @@ flowchart TB
 | `Tab` | Global | Cycle focus: Composer → Transcript → Inspector (when open) |
 | `F1` / `Ctrl+X` | Global | Show keyboard shortcuts and help (`/help`) |
 | `Ctrl+C` | Global | Cancel running turn (or double-press to clear draft when idle) |
-| `Ctrl+Q` / `Ctrl+D` | Global | Quit (double-press confirmation; `Ctrl+D` deletes in Prompt) |
+| `Ctrl+Q` / `Ctrl+D` | Global | Quit (double-press confirmation; `Ctrl+D` deletes in Prompt when non-empty, falls back to quit when empty) |
 | `Ctrl+Z` | Global | Suspend TUI and restore host terminal |
 | `Ctrl+L` | Global | Force full terminal redraw |
 | `Enter` | Prompt | Send prompt (or insert newline in multiline mode) |
-| `Shift+Enter` / `Alt+Enter` | Prompt | Insert newline |
-| `Ctrl+M` | Prompt | Toggle multiline mode |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Prompt | Insert newline (or send prompt in multiline mode) |
+| `Alt+M` | Prompt | Toggle multiline mode (`/multiline`) |
 | `Alt+E` / `F4` | Prompt | Compose/edit draft in external `$VISUAL` / `$EDITOR` (`/edit` fallback) |
 | `Ctrl+R` | Prompt | Open searchable prompt history (`HistoryOverlay`) |
-| `Ctrl+V` | Prompt | Paste plain text from local OS clipboard |
-| `Ctrl+Z` / `Ctrl+_` | Prompt | Undo prompt edit |
-| `Ctrl+Y` | Prompt | Yank from kill ring |
+| `Ctrl+F` | Prompt / Transcript | Search transcript (`SearchOverlay`) |
+| `Ctrl+V` | Prompt / Overlay / Approval | Paste plain text from local OS clipboard into active text target |
+| `Ctrl+Z` / `Ctrl+_` | Prompt | Undo prompt edit (`Ctrl+Z` falls back to suspend when undo stack is empty) |
+| `Ctrl+Y` | Prompt | Yank from kill ring (falls back to theme picker when kill ring is empty) |
 | `Esc` (2×) | Prompt | Clear current draft |
 | `↑` / `k`, `↓` / `j` | Transcript | Select previous / next entry |
 | `e` / `Enter`, `E`, `R` | Transcript | Toggle entry or capsule fold / fold all / expand all |

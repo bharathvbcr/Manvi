@@ -145,6 +145,7 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+w", "alt+backspace"}, Cmd: CmdDeleteWord, Ctx: CtxOverlay},
 	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxOverlay},
 	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxOverlay},
+	{Keys: []string{"ctrl+v"}, Cmd: CmdPasteClipboard, Ctx: CtxOverlay},
 
 	// An approval card is modal on purpose: it is a human-in-the-loop control,
 	// and letting the keys behind it through is how one gets answered by
@@ -168,11 +169,12 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+w", "alt+backspace"}, Cmd: CmdDeleteWord, Ctx: CtxApproval},
 	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxApproval},
 	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxApproval},
+	{Keys: []string{"ctrl+v"}, Cmd: CmdPasteClipboard, Ctx: CtxApproval},
 
 	// Prompt.
 	{Keys: []string{"enter"}, Cmd: CmdSubmit, Ctx: CtxPrompt, Label: "send"},
-	{Keys: []string{"shift+enter", "alt+enter"}, Cmd: CmdNewline, Ctx: CtxPrompt, Label: "newline"},
-	{Keys: []string{"ctrl+m"}, Cmd: CmdMultiline, Ctx: CtxPrompt, Label: "multiline"},
+	{Keys: []string{"shift+enter", "alt+enter", "ctrl+j"}, Cmd: CmdNewline, Ctx: CtxPrompt, Label: "newline"},
+	{Keys: []string{"alt+m"}, Cmd: CmdMultiline, Ctx: CtxPrompt, Label: "multiline"},
 	{Keys: []string{"up"}, Cmd: CmdHistoryPrev, Ctx: CtxPrompt, Label: "history"},
 	{Keys: []string{"down"}, Cmd: CmdHistoryNext, Ctx: CtxPrompt, Label: "history"},
 	{Keys: []string{"left"}, Cmd: CmdCursorLeft, Ctx: CtxPrompt},
@@ -190,6 +192,7 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+z", "ctrl+_"}, Cmd: CmdUndo, Ctx: CtxPrompt, Label: "undo"},
 	{Keys: []string{"ctrl+o"}, Cmd: CmdExpandPaste, Ctx: CtxPrompt, Label: "expand paste"},
 	{Keys: []string{"ctrl+r"}, Cmd: CmdHistorySearch, Ctx: CtxPrompt, Label: "history search"},
+	{Keys: []string{"ctrl+f"}, Cmd: CmdSearch, Ctx: CtxPrompt, Label: "search"},
 	{Keys: []string{"ctrl+v"}, Cmd: CmdPasteClipboard, Ctx: CtxPrompt, Label: "paste"},
 	{Keys: []string{"alt+e", "f4"}, Cmd: CmdExternalEditor, Ctx: CtxPrompt, Label: "external editor"},
 	{Keys: []string{"esc"}, Cmd: CmdClearDraft, Ctx: CtxPrompt, Label: "clear"},
@@ -464,7 +467,15 @@ func (a *App) key(binding string) []Effect {
 		}
 		return nil
 	case CmdPasteClipboard:
+		if a.textTarget() == nil {
+			return nil
+		}
 		return []Effect{EffectPasteClipboard{}}
+	case CmdSearch:
+		if v := a.Current(); v != nil {
+			a.overlay = SearchOverlay(v.Scroll.SearchQuery())
+		}
+		return nil
 	case CmdExternalEditor:
 		if ctx != CtxPrompt {
 			return nil
@@ -525,16 +536,17 @@ func (a *App) key(binding string) []Effect {
 	case CmdSubmit:
 		return a.submit()
 	case CmdNewline:
+		if ctx == CtxPrompt {
+			if v := a.Current(); v != nil && v.Prompt.Multiline {
+				return a.submitForced()
+			}
+		}
 		if p := a.textTarget(); p != nil {
 			p.Insert('\n')
 		}
 		return nil
 	case CmdMultiline:
-		if v := a.Current(); v != nil {
-			v.Prompt.Multiline = !v.Prompt.Multiline
-			a.setNotice("multiline "+ui.OnOff(v.Prompt.Multiline)+" — enter "+
-				map[bool]string{true: "inserts a newline", false: "sends"}[v.Prompt.Multiline], StatusInfo)
-		}
+		a.toggleMultiline()
 		return nil
 	case CmdAccept:
 		return a.accept()
@@ -640,15 +652,31 @@ func (a *App) key(binding string) []Effect {
 			return nil
 		}
 	}
-	if p := a.textTarget(); p != nil && a.promptKey(p, binding, ctx) {
-		if a.overlay != nil && a.overlay.Searchable {
-			a.overlay.Refilter()
-		} else {
-			a.refreshCompletion()
+	if p := a.textTarget(); p != nil {
+		effects, edited := a.promptKey(p, binding, ctx)
+		if edited {
+			if a.overlay != nil && a.overlay.Searchable {
+				a.overlay.Refilter()
+			} else {
+				a.refreshCompletion()
+			}
 		}
-		return nil
+		return effects
 	}
 	return nil
+}
+
+func (a *App) toggleMultiline() {
+	v := a.Current()
+	if v == nil {
+		return
+	}
+	v.Prompt.Multiline = !v.Prompt.Multiline
+	if v.Prompt.Multiline {
+		a.setNotice("multiline "+ui.OnOff(true)+" — enter inserts a newline, alt+enter or ctrl+j sends", StatusInfo)
+	} else {
+		a.setNotice("multiline "+ui.OnOff(false)+" — enter sends", StatusInfo)
+	}
 }
 
 func (a *App) scrollbackKey(v *AgentView, binding string, ctx Context) bool {
@@ -687,12 +715,6 @@ func (a *App) scrollbackKey(v *AgentView, binding string, ctx Context) bool {
 		sb.SetFoldAll(true)
 	case CmdExpandAll:
 		sb.SetFoldAll(false)
-	case CmdSearch:
-		query := ""
-		if sb.SearchQuery() != "" {
-			query = sb.SearchQuery()
-		}
-		a.overlay = SearchOverlay(query)
 	case CmdFindNext:
 		if sb.NextMatch(a.Theme) {
 			a.setNotice(sb.SearchStatus(), StatusInfo)
@@ -715,7 +737,7 @@ func (a *App) scrollbackKey(v *AgentView, binding string, ctx Context) bool {
 	return true
 }
 
-func (a *App) promptKey(p *Prompt, binding string, ctx Context) bool {
+func (a *App) promptKey(p *Prompt, binding string, ctx Context) ([]Effect, bool) {
 	cmd := resolve(binding, ctx)
 	if cmd == CmdNone {
 		cmd = resolve(binding, CtxPrompt)
@@ -736,6 +758,9 @@ func (a *App) promptKey(p *Prompt, binding string, ctx Context) bool {
 	case CmdBackspace:
 		p.Backspace()
 	case CmdDelete:
+		if ctx == CtxPrompt && p.Empty() {
+			return a.fallbackGlobal(binding), false
+		}
 		p.Delete()
 	case CmdDeleteWord:
 		p.DeleteWord()
@@ -744,9 +769,17 @@ func (a *App) promptKey(p *Prompt, binding string, ctx Context) bool {
 	case CmdDeleteToEnd:
 		p.DeleteToEnd()
 	case CmdYank:
-		p.Yank()
+		if !p.Yank() {
+			if ctx == CtxPrompt {
+				return a.fallbackGlobal(binding), false
+			}
+		}
 	case CmdUndo:
-		p.Undo()
+		if !p.Undo() {
+			if ctx == CtxPrompt {
+				return a.fallbackGlobal(binding), false
+			}
+		}
 	case CmdExpandPaste:
 		if p.ExpandPastes() {
 			a.setNotice("expanded paste", StatusInfo)
@@ -754,11 +787,25 @@ func (a *App) promptKey(p *Prompt, binding string, ctx Context) bool {
 			// When there are no paste chips to expand in the composer, Ctrl+O
 			// acts as the universal verbose-transcript toggle.
 			a.toggleStackWork()
+			return nil, false
 		}
 	default:
-		return false
+		return nil, false
 	}
-	return true
+	return nil, true
+}
+
+func (a *App) fallbackGlobal(binding string) []Effect {
+	switch resolve(binding, CtxGlobal) {
+	case CmdQuit:
+		return a.requestQuit()
+	case CmdTheme:
+		a.overlay = ThemeOverlay(a.Theme.Name)
+		return nil
+	case CmdSuspend:
+		return []Effect{EffectSuspend{}}
+	}
+	return nil
 }
 
 func (a *App) history(delta int) []Effect {

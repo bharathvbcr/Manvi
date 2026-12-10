@@ -98,3 +98,31 @@ func TestAnUnboundKeyIsNoCommand(t *testing.T) {
 		}
 	}
 }
+
+// TestPortableComposerAndModalBindings verifies the terminal-portable multiline
+// toggle, multiline submit/newline chords, composer search, and modal clipboard
+// paste bindings.
+func TestPortableComposerAndModalBindings(t *testing.T) {
+	cases := []struct {
+		key  string
+		ctx  Context
+		want Cmd
+	}{
+		{"alt+m", CtxPrompt, CmdMultiline},
+		{"ctrl+m", CtxPrompt, CmdNone},
+		{"ctrl+j", CtxPrompt, CmdNewline},
+		{"alt+enter", CtxPrompt, CmdNewline},
+		{"shift+enter", CtxPrompt, CmdNewline},
+		{"ctrl+j", CtxScrollback, CmdScrollDown},
+		{"ctrl+f", CtxPrompt, CmdSearch},
+		{"ctrl+f", CtxScrollback, CmdSearch},
+		{"ctrl+v", CtxPrompt, CmdPasteClipboard},
+		{"ctrl+v", CtxOverlay, CmdPasteClipboard},
+		{"ctrl+v", CtxApproval, CmdPasteClipboard},
+	}
+	for _, tc := range cases {
+		if got := resolve(tc.key, tc.ctx); got != tc.want {
+			t.Errorf("resolve(%q, %v) = %v, want %v", tc.key, tc.ctx, got, tc.want)
+		}
+	}
+}

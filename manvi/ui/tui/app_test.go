@@ -1619,3 +1619,237 @@ func TestTheCommandRefusalNamesEveryHostCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestMultilineToggleAndSubmitChords(t *testing.T) {
+	a, _ := newTestApp()
+
+	// Alt+M toggles multiline mode on and updates both notice and frame title.
+	key(a, "alt+m")
+	if !a.Current().Prompt.Multiline {
+		t.Fatal("alt+m did not enable multiline mode")
+	}
+	notice, _ := a.Notice()
+	if !strings.Contains(notice, "alt+enter") || !strings.Contains(notice, "ctrl+j") {
+		t.Fatalf("multiline notice = %q, want active submit shortcuts", notice)
+	}
+
+	frame := strings.Join(screen(a, 100, 30), "\n")
+	if !strings.Contains(frame, "alt+enter") || !strings.Contains(frame, "ctrl+j") {
+		t.Fatalf("composer border title did not advertise multiline submit shortcuts:\n%s", frame)
+	}
+
+	// While multiline is on, Enter inserts a newline and each submit chord sends.
+	for _, chord := range []string{"alt+enter", "shift+enter", "ctrl+j"} {
+		typeText(a, "line one")
+		if effects := key(a, "enter"); len(effects) != 0 {
+			t.Fatalf("enter in multiline mode emitted %#v, want newline", effects)
+		}
+		typeText(a, "line two")
+		if got := a.Current().Prompt.Value(); got != "line one\nline two" {
+			t.Fatalf("buffer after enter in multiline = %q, want %q", got, "line one\nline two")
+		}
+		effects := key(a, chord)
+		if len(effects) != 1 {
+			t.Fatalf("%s in multiline mode emitted %#v, want EffectSubmit", chord, effects)
+		}
+		sub, ok := effects[0].(EffectSubmit)
+		if !ok || sub.Text != "line one\nline two" {
+			t.Fatalf("%s emitted %#v, want EffectSubmit with multiline text", chord, effects[0])
+		}
+	}
+
+	// /multiline command toggles multiline mode off and is discoverable in uiCommands.
+	typeText(a, "/multiline")
+	key(a, "enter")
+	if a.Current().Prompt.Multiline {
+		t.Fatal("/multiline did not disable multiline mode")
+	}
+	found := false
+	for _, spec := range a.menuCommands() {
+		if spec.Name == "multiline" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("/multiline missing from menuCommands()")
+	}
+
+	// In single-line mode, Ctrl+J inserts a newline rather than submitting.
+	typeText(a, "first")
+	if effects := key(a, "ctrl+j"); len(effects) != 0 {
+		t.Fatalf("ctrl+j in single-line mode emitted %#v, want newline", effects)
+	}
+	typeText(a, "second")
+	if got := a.Current().Prompt.Value(); got != "first\nsecond" {
+		t.Fatalf("buffer after ctrl+j in single-line mode = %q, want %q", got, "first\nsecond")
+	}
+}
+
+func TestPromptStateAwareGlobalFallbacks(t *testing.T) {
+	t.Run("ctrl+d quits on empty buffer but protects non-empty draft", func(t *testing.T) {
+		a, _ := newTestApp()
+
+		// Delete key on empty buffer never quits.
+		if effects := key(a, "delete"); len(effects) != 0 || !a.quitArmed.IsZero() {
+			t.Fatalf("delete on empty buffer armed quit or emitted %#v", effects)
+		}
+
+		// Non-empty draft: cursor at end of line must NOT trigger quit.
+		typeText(a, "draft")
+		if effects := key(a, "ctrl+d"); len(effects) != 0 || !a.quitArmed.IsZero() {
+			t.Fatalf("ctrl+d at end of non-empty draft triggered quit: armed=%v effects=%#v", !a.quitArmed.IsZero(), effects)
+		}
+		// Non-empty draft: cursor before text deletes forward without quitting.
+		a.Current().Prompt.MoveHome()
+		if effects := key(a, "ctrl+d"); len(effects) != 0 || !a.quitArmed.IsZero() {
+			t.Fatalf("ctrl+d mid-draft triggered quit: armed=%v effects=%#v", !a.quitArmed.IsZero(), effects)
+		}
+		if got := a.Current().Prompt.Value(); got != "raft" {
+			t.Fatalf("buffer after ctrl+d = %q, want %q", got, "raft")
+		}
+
+		// Empty buffer: double-press ctrl+d arms and then emits EffectQuit.
+		a.Current().Prompt.Clear()
+		if effects := key(a, "ctrl+d"); len(effects) != 0 || a.quitArmed.IsZero() {
+			t.Fatalf("first ctrl+d on empty buffer did not arm quit: armed=%v effects=%#v", !a.quitArmed.IsZero(), effects)
+		}
+		effects := key(a, "ctrl+d")
+		if len(effects) != 1 || !a.Quitting() {
+			t.Fatalf("second ctrl+d on empty buffer did not quit: quitting=%v effects=%#v", a.Quitting(), effects)
+		}
+		if _, ok := effects[0].(EffectQuit); !ok {
+			t.Fatalf("got %#v, want EffectQuit", effects[0])
+		}
+	})
+
+	t.Run("ctrl+y opens theme picker when kill ring is empty and yanks when non-empty", func(t *testing.T) {
+		a, _ := newTestApp()
+		key(a, "ctrl+y")
+		if a.overlay == nil || a.overlay.Kind != OverlayTheme {
+			t.Fatalf("ctrl+y with empty kill ring opened %#v, want OverlayTheme", a.overlay)
+		}
+		key(a, "esc")
+
+		typeText(a, "hello")
+		key(a, "ctrl+u") // kills "hello" into kill ring
+		key(a, "ctrl+y")
+		if a.overlay != nil {
+			t.Fatalf("ctrl+y with non-empty kill ring opened overlay %#v", a.overlay)
+		}
+		if got := a.Current().Prompt.Value(); got != "hello" {
+			t.Fatalf("buffer after yank = %q, want %q", got, "hello")
+		}
+	})
+
+	t.Run("ctrl+z suspends when undo stack is empty and undoes when non-empty", func(t *testing.T) {
+		a, _ := newTestApp()
+
+		// ctrl+_ is not bound globally, so it must not suspend.
+		if effects := key(a, "ctrl+_"); len(effects) != 0 {
+			t.Fatalf("ctrl+_ with empty undo stack emitted %#v, want none", effects)
+		}
+
+		effects := key(a, "ctrl+z")
+		if len(effects) != 1 {
+			t.Fatalf("ctrl+z with empty undo stack emitted %#v, want EffectSuspend", effects)
+		}
+		if _, ok := effects[0].(EffectSuspend); !ok {
+			t.Fatalf("got %#v, want EffectSuspend", effects[0])
+		}
+
+		// With an edit in the undo stack, ctrl+z undoes instead of suspending.
+		typeText(a, "ab")
+		if effects := key(a, "ctrl+z"); len(effects) != 0 {
+			t.Fatalf("ctrl+z with non-empty undo stack emitted %#v, want undo", effects)
+		}
+		if got := a.Current().Prompt.Value(); got != "a" {
+			t.Fatalf("buffer after undo = %q, want %q", got, "a")
+		}
+	})
+}
+
+func TestCtrlFOpensSearchFromPrompt(t *testing.T) {
+	a, _ := newTestApp()
+	a.Current().Apply(ui.Event{Kind: ui.KindText, Text: "needle in the transcript"})
+
+	if a.Context() != CtxPrompt {
+		t.Fatalf("initial context = %v, want CtxPrompt", a.Context())
+	}
+	key(a, "ctrl+f")
+	if a.overlay == nil || a.overlay.Kind != OverlaySearch {
+		t.Fatalf("ctrl+f in CtxPrompt opened %#v, want OverlaySearch", a.overlay)
+	}
+	typeText(a, "needle")
+	key(a, "enter")
+
+	if a.overlay != nil {
+		t.Fatal("SearchOverlay remained open after enter")
+	}
+	if a.Current().Focus != CtxScrollback {
+		t.Fatalf("focus after search accept = %v, want CtxScrollback", a.Current().Focus)
+	}
+	if a.Current().Scroll.MatchCount() == 0 {
+		t.Fatal("expected highlighted matches after submitting search query")
+	}
+}
+
+func TestCtrlVPasteInOverlaysAndApprovals(t *testing.T) {
+	t.Run("searchable overlay emits EffectPasteClipboard while non-editable overlay ignores it", func(t *testing.T) {
+		a, _ := newTestApp()
+		key(a, "ctrl+f")
+		if a.overlay == nil || a.overlay.Kind != OverlaySearch {
+			t.Fatal("expected SearchOverlay")
+		}
+		effects := key(a, "ctrl+v")
+		if len(effects) != 1 {
+			t.Fatalf("ctrl+v in SearchOverlay emitted %#v, want EffectPasteClipboard", effects)
+		}
+		if _, ok := effects[0].(EffectPasteClipboard); !ok {
+			t.Fatalf("got %#v, want EffectPasteClipboard", effects[0])
+		}
+		a.Dispatch(ActionPaste{Text: "error 42"})
+		if got := a.overlay.Query().Value(); got != "error 42" {
+			t.Fatalf("SearchOverlay query after paste = %q, want %q", got, "error 42")
+		}
+		key(a, "esc")
+
+		// Non-editable overlay (searchable=false, textTarget()==nil) ignores ctrl+v.
+		a.overlay = NewOverlay(OverlayHelp, "info", nil, false)
+		if effects := key(a, "ctrl+v"); len(effects) != 0 {
+			t.Fatalf("ctrl+v in non-editable overlay emitted %#v, want none", effects)
+		}
+	})
+
+	t.Run("approval card gates ctrl+v by inertness and active reason editor", func(t *testing.T) {
+		a, _ := newTestApp()
+		raiseApprovalCold(a, true)
+
+		// Inert approval card must block ctrl+v even if forced into reason stage.
+		a.Current().Approval().stage = stageReason
+		if effects := key(a, "ctrl+v"); len(effects) != 0 {
+			t.Fatalf("ctrl+v on inert approval card emitted %#v, want none", effects)
+		}
+
+		// Active card in choice stage has no textTarget(), so ctrl+v is ignored.
+		a.Current().Approval().stage = stageChoose
+		settleApproval(a)
+		if effects := key(a, "ctrl+v"); len(effects) != 0 {
+			t.Fatalf("ctrl+v on approval card choice stage emitted %#v, want none", effects)
+		}
+
+		// Active card in reason editor emits EffectPasteClipboard and accepts paste.
+		a.Current().Approval().stage = stageReason
+		effects := key(a, "ctrl+v")
+		if len(effects) != 1 {
+			t.Fatalf("ctrl+v in active approval reason editor emitted %#v, want EffectPasteClipboard", effects)
+		}
+		if _, ok := effects[0].(EffectPasteClipboard); !ok {
+			t.Fatalf("got %#v, want EffectPasteClipboard", effects[0])
+		}
+		a.Dispatch(ActionPaste{Text: "approved for hotfix"})
+		if got := a.Current().Approval().Prompt().Value(); got != "approved for hotfix" {
+			t.Fatalf("approval reason after paste = %q, want %q", got, "approved for hotfix")
+		}
+	})
+}

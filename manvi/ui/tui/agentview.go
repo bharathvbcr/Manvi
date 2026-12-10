@@ -650,7 +650,7 @@ func (v *AgentView) drawPrompt(b *render.Buffer, r render.Rect, th Theme, tick i
 		if len(title) == 0 {
 			title = render.Styled(" ", th.Base())
 		}
-		title = title.Append("multiline ", render.Style{Fg: th.Accent, Bg: th.Bg})
+		title = title.Append("multiline (alt+enter / ctrl+j to send) ", render.Style{Fg: th.Accent, Bg: th.Bg})
 	}
 
 	var subtitle render.Line
