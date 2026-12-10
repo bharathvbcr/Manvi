@@ -82,11 +82,124 @@ func TestGitPulsesPolicyRequestsDecode(t *testing.T) {
 	root := t.TempDir()
 	for _, req := range []Request{
 		rawRequest(t, OpPolicyCheckFile, map[string]any{"root": root, "path": "src/lib.rs", "op": "modify", "scope": gitpulseScope(root)}),
-		rawRequest(t, OpPolicyCheckCommand, map[string]any{"command": "cargo build", "root": root, "scope": gitpulseScope(root)}),
+		rawRequest(t, OpPolicyCheckCommand, map[string]any{"command": "cargo build", "root": root, "scope": gitpulseScope(root), "enforce_allowlist": false}),
 		rawRequest(t, OpPolicyCheckCommand, map[string]any{"command": "cargo build", "root": root, "allowed_commands": []string{"cargo *"}}),
 	} {
 		if resp := roundTrip(t, hostOpts(), req)[0]; !resp.OK {
 			t.Errorf("%s: GitPulse's request was refused: %+v", req.Op, resp.Error)
 		}
+	}
+}
+
+func TestDevCouncilPostureDeniesUnscopedCommandWithNoLease(t *testing.T) {
+	root := t.TempDir()
+	opts := Options{HardRules: true, Posture: PostureDevCouncil}
+
+	// Non-bootstrap command with nil scope denies with command.no_lease,
+	// even if top-level allowed_commands is provided.
+	for _, params := range []map[string]any{
+		{"command": "ls -la", "root": root},
+		{"command": "cargo test", "root": root, "allowed_commands": []string{"cargo *"}},
+	} {
+		d := decodeDecision(t, roundTrip(t, opts, rawRequest(t, OpPolicyCheckCommand, params))[0])
+		if d.Action != policy.Deny || d.Rule != policy.RuleCommandNoLease {
+			t.Errorf("params=%v: got action=%q rule=%q, want deny/%q", params, d.Action, d.Rule, policy.RuleCommandNoLease)
+		}
+		if d.Demoted != "" {
+			t.Errorf("params=%v: DevCouncil posture must never demote: %q", params, d.Demoted)
+		}
+	}
+
+	// Bootstrap commands still pass without a task lease.
+	boot := decodeDecision(t, roundTrip(t, opts, rawRequest(t, OpPolicyCheckCommand, map[string]any{
+		"command": "git status", "root": root,
+	}))[0])
+	if boot.Action != policy.Allow {
+		t.Errorf("bootstrap git status: got action=%q rule=%q, want allow", boot.Action, boot.Rule)
+	}
+}
+
+func TestHostPostureEnforcesScopedCommandAllowlistByDefault(t *testing.T) {
+	root := t.TempDir()
+	// Scoped request with omitted enforce_allowlist denies unlisted commands.
+	denied := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
+		"command": "cargo build",
+		"root":    root,
+		"scope":   gitpulseScope(root, "cargo test*"),
+	}))[0])
+	if denied.Action != policy.Deny || denied.Rule != policy.RuleCommandNotAllowed {
+		t.Fatalf("scoped unlisted command: got action=%q rule=%q demoted=%q, want deny/%q",
+			denied.Action, denied.Rule, denied.Demoted, policy.RuleCommandNotAllowed)
+	}
+	if denied.Demoted != "" {
+		t.Fatalf("scoped unlisted command should not be demoted: %q", denied.Demoted)
+	}
+
+	// Scoped request with explicit enforce_allowlist=false demotes command.not_allowed
+	// with an explicit caller-requested demotion reason.
+	demoted := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
+		"command":           "cargo build",
+		"root":              root,
+		"scope":             gitpulseScope(root, "cargo test*"),
+		"enforce_allowlist": false,
+	}))[0])
+	if demoted.Action != policy.Allow || demoted.Rule != policy.RuleCommandNotAllowed {
+		t.Fatalf("scoped enforce_allowlist=false: got action=%q rule=%q, want allow/%q",
+			demoted.Action, demoted.Rule, policy.RuleCommandNotAllowed)
+	}
+	if demoted.Demoted == "" {
+		t.Fatalf("scoped enforce_allowlist=false must record a non-empty demoted reason")
+	}
+
+	// Hard rules and unsafe redirects are still blocked even with enforce_allowlist=false.
+	hard := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
+		"command":           "git push --force origin main",
+		"root":              root,
+		"scope":             gitpulseScope(root, "cargo test*"),
+		"enforce_allowlist": false,
+	}))[0])
+	if hard.Action != policy.Deny || hard.Severity != policy.Hard || hard.Demoted != "" {
+		t.Fatalf("hard rule under scoped enforce_allowlist=false: got action=%q severity=%q demoted=%q",
+			hard.Action, hard.Severity, hard.Demoted)
+	}
+
+	redir := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
+		"command":           "cargo build > .env",
+		"root":              root,
+		"scope":             gitpulseScope(root, "cargo test*"),
+		"enforce_allowlist": false,
+	}))[0])
+	if redir.Action != policy.Deny || redir.Rule != policy.RuleSecretPath {
+		t.Fatalf("unsafe redirect under scoped enforce_allowlist=false: got action=%q rule=%q, want deny/%q",
+			redir.Action, redir.Rule, policy.RuleSecretPath)
+	}
+}
+
+func TestHostPostureUnscopedCommandDemotesHonestly(t *testing.T) {
+	root := t.TempDir()
+	// Unscoped without allowed_commands -> demotes command.no_lease.
+	noLease := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
+		"command": "ls -la", "root": root,
+	}))[0])
+	if noLease.Action != policy.Allow || noLease.Rule != policy.RuleCommandNoLease || noLease.Demoted == "" {
+		t.Fatalf("unscoped without allowlist: got action=%q rule=%q demoted=%q, want allow/%q with demoted reason",
+			noLease.Action, noLease.Rule, noLease.Demoted, policy.RuleCommandNoLease)
+	}
+
+	// Unscoped with top-level allowed_commands -> demotes command.not_allowed for unlisted commands.
+	notAllowed := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
+		"command": "ls -la", "root": root, "allowed_commands": []string{"cargo *"},
+	}))[0])
+	if notAllowed.Action != policy.Allow || notAllowed.Rule != policy.RuleCommandNotAllowed || notAllowed.Demoted == "" {
+		t.Fatalf("unscoped with allowlist: got action=%q rule=%q demoted=%q, want allow/%q with demoted reason",
+			notAllowed.Action, notAllowed.Rule, notAllowed.Demoted, policy.RuleCommandNotAllowed)
+	}
+
+	// Unscoped with matching top-level allowed_commands -> clean allow.
+	clean := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
+		"command": "cargo test", "root": root, "allowed_commands": []string{"cargo *"},
+	}))[0])
+	if clean.Action != policy.Allow || clean.Demoted != "" {
+		t.Fatalf("unscoped matching allowlist: got action=%q demoted=%q, want clean allow", clean.Action, clean.Demoted)
 	}
 }

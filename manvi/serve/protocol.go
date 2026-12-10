@@ -201,6 +201,18 @@ type HelloResult struct {
 	Ops []string `json:"ops"`
 	// Posture names how taskless policy decisions are resolved. See Posture.
 	Posture string `json:"posture"`
+	// HardRules reports whether repository hard rules are active for this
+	// server process. False is always sent explicitly so detached clients can
+	// detect weakened safety gates during the hello handshake without reading
+	// stderr.
+	HardRules bool `json:"hard_rules"`
+	// HardRulesOrigin names where the effective HardRules setting came from
+	// (for example default, env, flag, or config).
+	HardRulesOrigin string `json:"hard_rules_origin,omitempty"`
+	// AllowNeighbors mirrors policy.scope.allow_neighbors.
+	AllowNeighbors bool `json:"allow_neighbors"`
+	// AllowSameDir mirrors policy.scope.allow_same_dir.
+	AllowSameDir bool `json:"allow_same_dir"`
 	// ManagedProviders names the coding agents this build has a managed
 	// adapter for. Ops alone cannot answer that: `work.runs.managed.prepare`
 	// is registered whenever a ManagedRunner exists, so a codex-only build and

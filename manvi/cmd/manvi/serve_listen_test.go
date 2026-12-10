@@ -115,6 +115,27 @@ func TestServeCommandListensOnASocketAndExitsWhenIdle(t *testing.T) {
 	if !found[serve.OpServeStatus] || !found[serve.OpServeStopAll] || !found[serve.OpServeTakeover] {
 		t.Fatalf("the socket server does not advertise its own ops: %v", hello.Ops)
 	}
+	if !hello.HardRules || hello.HardRulesOrigin == "" || hello.Posture != string(serve.PostureHost) {
+		t.Fatalf("hello over --listen missing policy flags: %+v", hello)
+	}
+	if _, err := conn.Write([]byte(`{"id":"2","op":"serve.status"}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	statusLine, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var statusResp serve.Response
+	if err := json.Unmarshal(statusLine, &statusResp); err != nil || !statusResp.OK {
+		t.Fatalf("serve.status over the socket: %s %v", statusLine, err)
+	}
+	var status serve.ServeStatusResult
+	if err := json.Unmarshal(statusResp.Result, &status); err != nil {
+		t.Fatal(err)
+	}
+	if !status.HardRules || status.Posture != string(serve.PostureHost) {
+		t.Fatalf("serve.status over --listen missing gate posture: %+v", status)
+	}
 	// Connected, it stays up past the idle period.
 	time.Sleep(1200 * time.Millisecond)
 	select {

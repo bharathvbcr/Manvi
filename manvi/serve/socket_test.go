@@ -343,8 +343,11 @@ func TestSocketServesTheHostProtocolToAnAcceptedClient(t *testing.T) {
 	if match[1] != fmt.Sprint(os.Getpid()) || status.ProcessID != os.Getpid() {
 		t.Fatalf("the owner id names pid %s and the status pid %d, not this process", match[1], status.ProcessID)
 	}
-	if status.OwnerID != h.srv.OwnerID() || status.Protocol != ProtocolVersion || !status.Controller || status.Jobs == nil || len(status.Jobs) != 0 || status.IdleExitMS != time.Hour.Milliseconds() {
+	if status.OwnerID != h.srv.OwnerID() || status.Protocol != ProtocolVersion || !status.Controller || status.Jobs == nil || len(status.Jobs) != 0 || status.IdleExitMS != time.Hour.Milliseconds() || !status.HardRules || status.Posture != string(PostureHost) {
 		t.Fatalf("status: %+v", status)
+	}
+	if !hello.HardRules || hello.Posture != string(PostureHost) {
+		t.Fatalf("hello policy flags: %+v", hello)
 	}
 	// The policy plane answers exactly as it does on stdio.
 	resp := c.call(OpPolicyCheckFile, FileCheckParams{Path: "/etc/passwd", Root: "/tmp"})
@@ -589,7 +592,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	default:
 	}
 	waiting := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
-	if waiting.Controller || waiting.OwnerID != h.srv.OwnerID() {
+	if waiting.Controller || waiting.OwnerID != h.srv.OwnerID() || waiting.Posture != string(PostureHost) {
 		t.Fatalf("a waiting connection's status: %+v", waiting)
 	}
 	// Garbage is answered, not fatal.
