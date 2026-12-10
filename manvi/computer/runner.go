@@ -637,6 +637,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					executionErr = err
 					continue
 				}
+				r.finishIntervention(InterventionReturned)
 				for _, cmd := range commands {
 					launch(cmd)
 				}
@@ -759,7 +760,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					launch(cmd)
 				}
 			case "pause", "takeover":
-				if s.Phase == workflow.Paused && !inputPending {
+				if s.Phase == workflow.Paused && !pending && !inputPending {
 					if control.Kind == "takeover" {
 						r.setController(ControllerHuman)
 					}
@@ -815,7 +816,6 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				cancelWork = cancel
 				capturedSession := session
 				resume := control.Kind == "resume" || control.Kind == "handback"
-				handback := control.Kind == "handback" || control.Kind == "resume"
 				go func() {
 					if f, ok := opts.Desktop.(Focuser); ok {
 						_, err := f.Focus(workCtx, capturedSession)
@@ -823,6 +823,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 							select {
 							case results <- workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume}:
 							case <-ctx.Done():
+							case <-r.done:
 							}
 							return
 						}
@@ -833,9 +834,6 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						if result.err = result.capture(raw, opts.Privacy); result.err == nil {
 							result.fingerprint, result.fingerprinted = result.semantic, true
 						}
-					}
-					if handback && err == nil {
-						r.finishIntervention(InterventionReturned)
 					}
 					select {
 					case results <- result:
