@@ -37,6 +37,12 @@ type Options struct {
 	// `agy acp --include-default-customizations=false`) that accept per-session
 	// MCP definitions during session creation and resumption.
 	McpServers []McpServer
+	// MaxTurns caps the number of agentic turns for managed Claude runs.
+	// Zero uses DefaultClaudeMaxTurns; values above MaxClaudeTurnsBound are rejected.
+	MaxTurns int
+	// MaxBudgetUSD caps USD spend for managed Claude runs.
+	// Zero uses DefaultClaudeMaxBudgetUSD; values above MaxClaudeBudgetUSDBound are rejected.
+	MaxBudgetUSD float64
 }
 
 // McpEnvVar is a single environment variable passed to an explicit ACP MCP server.
