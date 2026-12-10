@@ -122,3 +122,28 @@ func TestVerifyRunnerDailyQuotaEnforcedAndResetsNextUTCDay(t *testing.T) {
 	now = time.Date(2026, 12, 11, 0, 5, 0, 0, time.UTC)
 	h.settled("t2", "day-next-1")
 }
+
+func TestVerifyRunnerDailyQuotaCountsSameRequestIDAcrossItems(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	h := newVerifyHarness(t, []string{"adds A"}, func(d *VerifyDeps) {
+		d.MaxPerTask = 10
+		d.MaxPerDay = 2
+		d.Now = func() time.Time { return now }
+	})
+	h.putItem("t2", `["adds B"]`)
+	h.putItem("t3", `["adds C"]`)
+	h.change()
+
+	// Both items reuse the same request_id; daily quota must count them as 2 distinct runs.
+	h.settled("t", "shared-req")
+	h.settled("t2", "shared-req")
+
+	raw3, _ := json.Marshal(VerifyTaskParams{
+		RequestID: "shared-req", ItemID: "t3", Worktree: h.repo, Base: h.base, Head: "HEAD",
+	})
+	_, err := h.runner.Start(t.Context(), raw3)
+	var refusal *store.WorkbenchError
+	if !errors.As(err, &refusal) || refusal.Code != "quota_exceeded" {
+		t.Fatalf("expected daily quota_exceeded when distinct items reuse request_id, got %v", err)
+	}
+}
