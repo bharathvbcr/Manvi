@@ -788,8 +788,12 @@ Seventeen adds a cross-repository execution queue (`work_queue`,
 two-way GitHub issue sync state, an opt-in confirmed durable outbox, and the
 `items.readiness` op. A schema sixteen host does not know these tables and
 cannot enforce their lease or delivery invariants, so it must refuse the
-profile. The release pin
-(`scripts/module-pins.txt`, DevCouncil) carries workbench 17 with
+profile.
+Eighteen adds an optional structured assignee, `owner_account_id`
+(`gh:<digits>`, `g:<sub>` or `oidc:<sub>`), beside the plain-text `owner`. It
+changes no table, but a schema seventeen host rewrites item bodies without
+preserving the field, so it must refuse the profile. The release pin
+(`scripts/module-pins.txt`, DevCouncil) carries workbench 18 with
 `dc-store` 11, as recorded in `CHANGELOG.md`; a Manvi built before that move
 refuses an upgraded profile.
 

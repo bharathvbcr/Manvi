@@ -56,6 +56,16 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- DevCouncil pin moved from `3a001e5b` to `2c42722e`, the DevCouncil
+  integration branch (181 commits, not yet on DevCouncil main). It carries
+  DevCouncil #183's `safefile.ResolvePath`, `safefile.IsReparsePoint` and
+  `safefile.IsReparseDirEntry`, which the sandbox and devcouncil file tools
+  (#166) need. Workbench schema moves 17 to 18 (optional structured
+  `owner_account_id` assignee; a schema 17 host refuses an upgraded profile)
+  and the devmap store 30 to 33; dc-store stays 11, and the docs schema
+  re-read gate is re-read at the new pin. The pin must move again once that
+  branch lands on DevCouncil main. gusset stays at `cce5c673`.
+
 - `llm/local`: reuse runtime identity and llama.cpp `/props` probe results
   across `Adapter.identify`, `Adapter.Survey`, and `Adapter.probeDimensions`,
   and share a single `GET /health` read across models during `Survey` for
