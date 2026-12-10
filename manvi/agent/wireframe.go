@@ -136,8 +136,15 @@ func (l *Loop) planFrame() (*session.FrameData, error) {
 	}, nil
 }
 
+// isDynamicTools reports whether the loop's tool registry uses dynamic tool
+// activation.
+func (l *Loop) isDynamicTools() bool {
+	return l.tools != nil && l.tools.IsDynamic()
+}
+
 // growFrame is the frame that re-declares frame with the wanted tools it lacks,
-// at a turn boundary; nil when there is nothing to add or the turn is not over.
+// at a turn boundary (or mid-turn when dynamic tool activation is enabled); nil
+// when there is nothing to add or a non-dynamic turn is not over.
 func (l *Loop) growFrame(frame *session.FrameData, wanted []llm.ToolSchema) (*session.FrameData, error) {
 	added := undeclared(frame.Tools, wanted)
 	if len(added) == 0 {
@@ -148,8 +155,13 @@ func (l *Loop) growFrame(frame *session.FrameData, wanted []llm.ToolSchema) (*se
 		return nil, err
 	}
 	// Mid tool round the assistant turn awaiting its result keeps its signed
-	// reasoning, so the growth waits for the turn to end.
-	if !AtTurnBoundary(history) {
+	// reasoning, so the growth waits for the turn to end — except when dynamic
+	// tool activation is enabled and newly activated tools must be declared on
+	// the next step. Mid-turn growth invalidates the prompt cache prefix and
+	// strips prior signed reasoning (including the in-progress turn's), which
+	// carries a documented API risk on models or accounts that require signed
+	// thinking blocks on an active tool-use turn.
+	if !AtTurnBoundary(history) && !l.isDynamicTools() {
 		return nil, nil
 	}
 	return &session.FrameData{

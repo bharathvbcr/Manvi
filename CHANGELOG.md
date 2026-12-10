@@ -27,6 +27,13 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- Dynamic tool activation on frozen Anthropic Claude sessions: `assembleRequest`
+  now re-settles the wire frame mid-turn when `devcouncil_activate_tools`
+  activates schemas missing from the frozen `tools` declaration, and `growFrame`
+  permits appending a `WhyToolsAdded` `WireFrame` event mid-turn for dynamic
+  registries (stripping prior signed thinking blocks as a leading run so the
+  expanded `tools` array goes out on the next step without waiting for a user
+  turn boundary). Non-dynamic turns keep the existing `AtTurnBoundary` guard.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

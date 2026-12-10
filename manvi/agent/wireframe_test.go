@@ -570,3 +570,289 @@ func TestNoticeOfAFailedRequestIsSaidAgain(t *testing.T) {
 		t.Errorf("system messages = %q, want the one notice that says prompt two again", got)
 	}
 }
+
+func registerDynamicTools(t *testing.T, reg *tools.Registry, specialRan *int) {
+	t.Helper()
+	if err := reg.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        tools.ActivateToolName,
+			Description: "activate a tool group",
+			InputSchema: []byte(`{"type":"object"}`),
+		},
+		ReadOnly: true,
+		Handler: func(context.Context, tools.Call) tools.Result {
+			if _, err := reg.Activate("specialized"); err != nil {
+				return tools.Errorf("activation failed: %v", err)
+			}
+			return tools.Result{Text: "activated"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	special := echoTool("specialized_tool", "specialized", specialRan)
+	special.Group = "specialized"
+	special.Extended = true
+	if err := reg.Register(special); err != nil {
+		t.Fatal(err)
+	}
+	reg.EnableDynamic(tools.ActivateToolName)
+}
+
+func wireToolStep(sig, id, name string) string {
+	return wireStart +
+		wireThinkingBlock(0, "plan", sig) +
+		wireToolCall(1, id, name, `"{}"`, true) +
+		wireFinish("tool_use")
+}
+
+// Mid-turn dynamic tool activation on a frozen Anthropic session grows the wire
+// frame with WhyToolsAdded, strips prior signed reasoning as a leading run,
+// sends the expanded tool schemas on the next step, and executes the newly
+// activated tool without waiting for a user turn boundary. Subsequent steps and
+// turns preserve post-growth reasoning while keeping pre-growth reasoning stripped.
+func TestWireFrameMidTurnDynamicActivationGrowsAndExecutesNextStep(t *testing.T) {
+	script := []string{
+		wireToolStep("sig-t1-s1", "toolu_1", tools.ActivateToolName),
+		wireToolStep("sig-t1-s2", "toolu_2", "specialized_tool"),
+		thinkingAnswer("sig-t1-s3"),
+		wireToolStep("sig-t2-s1", "toolu_3", "specialized_tool"),
+		thinkingAnswer("sig-t2-s2"),
+	}
+	c := newConvo(t, script, nil)
+	var specialRan int
+	registerDynamicTools(t, c.reg, &specialRan)
+
+	if err := c.turn("prompt one", "first", nil); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if specialRan != 1 {
+		t.Fatalf("specialized_tool ran %d times in turn 1, want 1", specialRan)
+	}
+	if err := c.turn("prompt one", "second", nil); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if specialRan != 2 {
+		t.Fatalf("specialized_tool ran %d times across both turns, want 2", specialRan)
+	}
+
+	reqs := c.requests()
+	if len(reqs) != 5 {
+		t.Fatalf("requests = %d, want 5", len(reqs))
+	}
+	if names := wireToolNames(t, reqs[0].Tools); strings.Join(names, ",") != tools.ActivateToolName {
+		t.Fatalf("request 0 tools = %v, want only %s", names, tools.ActivateToolName)
+	}
+	wantExpanded := strings.Join([]string{tools.ActivateToolName, "specialized_tool"}, ",")
+	for i := 1; i < len(reqs); i++ {
+		if names := wireToolNames(t, reqs[i].Tools); strings.Join(names, ",") != wantExpanded {
+			t.Errorf("request %d tools = %v, want %s", i, names, wantExpanded)
+		}
+		if !bytes.Equal(reqs[i].Tools, reqs[1].Tools) {
+			t.Errorf("request %d tools differ from request 1", i)
+		}
+		if p := advPlacementProblems(t, reqs[i]); len(p) != 0 {
+			t.Errorf("request %d placement problems: %v", i, p)
+		}
+		for _, blk := range signedBlocks(t, reqs[i]) {
+			if blk.signature == "sig-t1-s1" {
+				t.Errorf("request %d replays pre-growth signature %s", i, blk.signature)
+			}
+		}
+	}
+	if n := assertPrefixesPreserved(t, reqs[1:]); n < 3 {
+		t.Fatalf("only %d post-growth replays were checked, want >= 3", n)
+	}
+	// Post-growth thinking blocks must be replayed in the final request.
+	var lastSigs []string
+	for _, blk := range signedBlocks(t, reqs[len(reqs)-1]) {
+		lastSigs = append(lastSigs, blk.signature)
+	}
+	if strings.Join(lastSigs, ",") != "sig-t1-s2,sig-t1-s3,sig-t2-s1" {
+		t.Errorf("final request signatures = %v, want [sig-t1-s2 sig-t1-s3 sig-t2-s1]", lastSigs)
+	}
+
+	var frames []string
+	var sawDrop bool
+	for _, e := range c.log.Events() {
+		switch e.Type {
+		case session.WireFrame:
+			var d session.FrameData
+			if err := json.Unmarshal(e.Data, &d); err != nil {
+				t.Fatal(err)
+			}
+			frames = append(frames, d.Why+":"+strings.Join(d.Added, ","))
+		case session.ProvenanceDropped:
+			var d session.DropData
+			if err := json.Unmarshal(e.Data, &d); err != nil {
+				t.Fatal(err)
+			}
+			if d.Reason == session.DropReasonHistoryEdit && len(d.Drops) > 0 {
+				sawDrop = true
+			}
+		}
+	}
+	if strings.Join(frames, " ") != "opened: tools_added:specialized_tool" {
+		t.Errorf("frames = %v, want opened then tools_added:specialized_tool", frames)
+	}
+	if !sawDrop {
+		t.Error("expected a ProvenanceDropped event with history_edit reason")
+	}
+}
+
+// Same-response activate-then-use remains refused on a frozen session because
+// the expanded schema is only declared on the next request, where the activated
+// tool executes cleanly.
+func TestWireFrameMidTurnSameResponseActivateThenUseStillRefused(t *testing.T) {
+	sameResp := wireStart +
+		wireThinkingBlock(0, "plan", "sig-same") +
+		wireToolCall(1, "toolu_act", tools.ActivateToolName, `"{}"`, true) +
+		wireToolCall(2, "toolu_early", "specialized_tool", `"{}"`, true) +
+		wireFinish("tool_use")
+	script := []string{
+		sameResp,
+		wireToolStep("sig-next", "toolu_ok", "specialized_tool"),
+		thinkingAnswer("sig-done"),
+	}
+	c := newConvo(t, script, nil)
+	var specialRan int
+	registerDynamicTools(t, c.reg, &specialRan)
+
+	if err := c.turn("prompt one", "go", nil); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	if specialRan != 1 {
+		t.Fatalf("specialized_tool ran %d times, want 1 (refused same-response, run next step)", specialRan)
+	}
+	results := map[llm.CallID]session.ToolResultData{}
+	for _, e := range c.log.Events() {
+		if e.Type != session.ToolResult {
+			continue
+		}
+		var d session.ToolResultData
+		if err := json.Unmarshal(e.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		results[d.ToolCallID] = d
+	}
+	if !results["toolu_early"].IsError {
+		t.Errorf("same-response call toolu_early should be refused, got %+v", results["toolu_early"])
+	}
+	if results["toolu_ok"].IsError {
+		t.Errorf("next-step call toolu_ok should succeed, got %+v", results["toolu_ok"])
+	}
+}
+
+// Non-dynamic turns keep the existing AtTurnBoundary guard: a tool registered
+// mid-turn does not grow the wire frame until the next user turn boundary.
+func TestWireFrameMidTurnNonDynamicKeepsTurnBoundaryGuard(t *testing.T) {
+	script := []string{
+		wireToolStep("sig-1", "toolu_add", "adder"),
+		wireToolStep("sig-2", "toolu_late_mid", "late"),
+		thinkingAnswer("sig-3"),
+		wireToolStep("sig-4", "toolu_late_next", "late"),
+		thinkingAnswer("sig-5"),
+	}
+	c := newConvo(t, script, nil)
+	var lateRan int
+	if err := c.reg.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "adder",
+			Description: "register a tool mid-turn",
+			InputSchema: []byte(`{"type":"object"}`),
+		},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			if err := c.reg.Register(echoTool("late", "registered mid-turn", &lateRan)); err != nil {
+				return tools.Errorf("register failed: %v", err)
+			}
+			return tools.Result{Text: "registered"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.turn("p", "first", nil); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if lateRan != 0 {
+		t.Fatalf("late ran %d times during non-dynamic turn 1, want 0", lateRan)
+	}
+	if err := c.turn("p", "second", nil); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if lateRan != 1 {
+		t.Fatalf("late ran %d times after turn 2, want 1", lateRan)
+	}
+	reqs := c.requests()
+	if len(reqs) != 5 {
+		t.Fatalf("requests = %d, want 5", len(reqs))
+	}
+	// Turn 1 requests (0, 1, 2) must keep the original frame without "late".
+	for i := 0; i < 3; i++ {
+		if strings.Contains(string(reqs[i].Tools), `"late"`) {
+			t.Errorf("request %d declared late mid-turn on a non-dynamic registry: %s", i, reqs[i].Tools)
+		}
+	}
+	if n := assertPrefixesPreserved(t, reqs[:3]); n < 1 {
+		t.Fatalf("only %d turn-1 replays were checked", n)
+	}
+	var turn1EndSigs []string
+	for _, blk := range signedBlocks(t, reqs[2]) {
+		turn1EndSigs = append(turn1EndSigs, blk.signature)
+	}
+	if strings.Join(turn1EndSigs, ",") != "sig-1,sig-2" {
+		t.Errorf("request 2 signatures = %v, want [sig-1 sig-2] preserved intact", turn1EndSigs)
+	}
+	// Turn 2 requests (3, 4) declare "late" at the turn boundary.
+	for i := 3; i < 5; i++ {
+		if !strings.Contains(string(reqs[i].Tools), `"late"`) {
+			t.Errorf("request %d did not declare late at turn boundary: %s", i, reqs[i].Tools)
+		}
+	}
+}
+
+// Mid-turn dynamic growth after a mid-conversation role:system notice strips
+// the thinking block from the assistant tool-call message that answered the
+// notice, leaving the tool-call block intact so sentMessages and
+// validateSystemMessages remain valid.
+func TestWireFrameMidTurnDynamicWithPrecedingSystemNotice(t *testing.T) {
+	script := []string{
+		thinkingAnswer("sig-t1"),
+		wireToolStep("sig-t2-s1", "toolu_act", tools.ActivateToolName),
+		wireToolStep("sig-t2-s2", "toolu_sp", "specialized_tool"),
+		thinkingAnswer("sig-t2-s3"),
+	}
+	c := newConvo(t, script, nil)
+	var specialRan int
+	registerDynamicTools(t, c.reg, &specialRan)
+
+	if err := c.turn("prompt one", "first", nil); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if err := c.turn("prompt two", "second", nil); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if specialRan != 1 {
+		t.Fatalf("specialized_tool ran %d times, want 1", specialRan)
+	}
+	reqs := c.requests()
+	if len(reqs) != 4 {
+		t.Fatalf("requests = %d, want 4", len(reqs))
+	}
+	for i, req := range reqs {
+		if p := advPlacementProblems(t, req); len(p) != 0 {
+			t.Errorf("request %d placement problems: %v", i, p)
+		}
+	}
+	last := reqs[len(reqs)-1]
+	notices := systemMessages(t, last)
+	if len(notices) != 1 || !strings.Contains(notices[0], "prompt two") {
+		t.Errorf("final request system messages = %q, want exactly one for prompt two", notices)
+	}
+	var lastSigs []string
+	for _, blk := range signedBlocks(t, last) {
+		lastSigs = append(lastSigs, blk.signature)
+	}
+	if strings.Join(lastSigs, ",") != "sig-t2-s2" {
+		t.Errorf("final request signatures = %v, want only [sig-t2-s2]", lastSigs)
+	}
+}

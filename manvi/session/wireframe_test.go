@@ -226,3 +226,81 @@ func TestRetentionTrimCarriesFrameAndNoticeState(t *testing.T) {
 	}
 	check(second)
 }
+
+// A WireFrame (WhyToolsAdded) appended mid-turn right after a ToolResult marks
+// all assistant messages before the boundary as stale: StripStale removes their
+// signed thinking blocks as a leading run, leaves the assistant tool-call
+// message sendable, preserves post-growth signed thinking blocks, and
+// RecordStale records the drop without error.
+func TestWireFrameMidTurnGrowthStripsLeadingRunAndRecordsDrops(t *testing.T) {
+	log := NewLog()
+	mustAppend(t, log, WireFrame, FrameData{System: "s", Why: WhyOpened})
+	mustAppend(t, log, UserMessage, MessageData{Message: user("go")})
+	mustAppend(t, log, AssistantMessage, MessageData{Message: llm.Message{
+		Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			llm.ReasoningBlock{Text: "pre", Signature: "sig-pre"},
+			llm.ToolCallBlock{ID: "c1", Name: "devcouncil_activate_tools", Arguments: json.RawMessage(`{}`)},
+		},
+	}})
+	mustAppend(t, log, ToolResult, ToolResultData{ToolCallID: "c1", Text: "activated"})
+	// Mid-turn growth boundary immediately after the tool result.
+	mustAppend(t, log, WireFrame, FrameData{System: "s", Why: WhyToolsAdded, Added: []string{"specialized_tool"}})
+	mustAppend(t, log, AssistantMessage, MessageData{Message: llm.Message{
+		Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			llm.ReasoningBlock{Text: "post-1", Signature: "sig-post-1"},
+			llm.ToolCallBlock{ID: "c2", Name: "specialized_tool", Arguments: json.RawMessage(`{}`)},
+		},
+	}})
+	mustAppend(t, log, ToolResult, ToolResultData{ToolCallID: "c2", Text: "done"})
+	mustAppend(t, log, AssistantMessage, MessageData{Message: llm.Message{
+		Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			llm.ReasoningBlock{Text: "post-2", Signature: "sig-post-2"},
+			llm.TextBlock{Text: "finished"},
+		},
+	}})
+
+	msgs, err := log.DeriveMessages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, drops, err := log.StripStale(msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drops) != 1 || drops[0].MessageIndex != 1 || drops[0].Blocks != 1 || drops[0].Reason != DropReasonHistoryEdit || drops[0].Suffix {
+		t.Fatalf("drops = %+v, want one leading-run history_edit drop at message 1", drops)
+	}
+	if !out[1].HasSendableContent() {
+		t.Fatalf("stripped assistant tool-call message must remain sendable: %+v", out[1])
+	}
+	if len(out[1].Content) != 1 {
+		t.Fatalf("out[1].Content = %+v, want only the ToolCallBlock", out[1].Content)
+	}
+	if tc, ok := out[1].Content[0].(llm.ToolCallBlock); !ok || tc.ID != "c1" {
+		t.Fatalf("out[1].Content[0] = %#v, want ToolCallBlock c1", out[1].Content[0])
+	}
+	got := signaturesOf(out)
+	want := map[int]string{3: "sig-post-1", 5: "sig-post-2"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("signatures kept = %v, want %v", got, want)
+	}
+
+	if err := log.RecordStale(drops, "anthropic", "claude-opus-5-5"); err != nil {
+		t.Fatalf("RecordStale: %v", err)
+	}
+	if err := log.RecordStale(drops, "anthropic", "claude-opus-5-5"); err != nil {
+		t.Fatalf("second RecordStale: %v", err)
+	}
+	dropEvents := 0
+	for _, e := range log.Events() {
+		if e.Type == ProvenanceDropped {
+			dropEvents++
+		}
+	}
+	if dropEvents != 1 {
+		t.Errorf("ProvenanceDropped events = %d, want 1 (deduplicated)", dropEvents)
+	}
+}

@@ -2030,8 +2030,10 @@ func (l *Loop) step(ctx context.Context, messages []llm.Message) (llm.Response, 
 // waterfall and checked before anything goes on the wire.
 func (l *Loop) assembleRequest(ctx context.Context, messages []llm.Message) (llm.Request, error) {
 	schemas := l.schemas()
-	if l.wire.Frame == nil {
-		// A request assembled outside a turn (Run settles the frame first).
+	if l.wire.Frame == nil || (l.isDynamicTools() && len(undeclared(l.wire.Frame.Tools, schemas)) > 0) {
+		// A request assembled outside a turn (Run settles the frame first),
+		// or a mid-turn dynamic tool activation whose active schemas are not
+		// yet declared in the frozen wire frame.
 		if err := l.settleFrame(); err != nil {
 			return llm.Request{}, err
 		}
