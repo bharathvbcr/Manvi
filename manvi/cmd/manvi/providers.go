@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
@@ -68,6 +69,17 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 			return nil, err
 		}
 		return meterAnthropic(ctx, adapter)
+	case bedrock.Name:
+		secret, err := resolver.Resolve(bedrock.Name)
+		if err != nil {
+			return nil, err
+		}
+		creds, err := bedrock.ResolveCredentials(secret)
+		if err != nil {
+			return nil, err
+		}
+		adapter := bedrock.New(env("MANVI_BEDROCK_ENDPOINT", ""), env("AWS_REGION", ""), resolve)
+		return meterBedrock(ctx, adapter, creds.RemainingNanoUSD, creds.IsBrokered())
 	case xai.Name:
 		base, _, err := reg.String(flags.LLMXAIBaseURL)
 		if err != nil {
@@ -439,7 +451,7 @@ func knownProvider(name string) bool {
 
 // providerNames lists every provider this binary can construct.
 func providerNames() []string {
-	return []string{anthropic.Name, gemini.Name, local.Name, xai.Name}
+	return []string{anthropic.Name, bedrock.Name, gemini.Name, local.Name, xai.Name}
 }
 
 // probeModel names a model to send `manvi probe` at when the operator did not
@@ -452,6 +464,8 @@ func probeModel(name string) string {
 	switch name {
 	case anthropic.Name:
 		return "claude-haiku-5-5"
+	case bedrock.Name:
+		return bedrock.DefaultProbeModel
 	case xai.Name:
 		return "grok-4.6"
 	case gemini.Name:

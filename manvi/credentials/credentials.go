@@ -286,6 +286,10 @@ const AnthropicWorkspaceEnv = "ANTHROPIC_WORKSPACE_ID"
 // adapter: buildProvider constructs no provider by this name.
 const AnthropicFallback = "anthropic-fallback"
 
+// BedrockSTSBundleEnv names the JSON-encoded scoped STS credential bundle
+// delivered over MANVI_CREDENTIAL_FD (or set directly for testing).
+const BedrockSTSBundleEnv = "MANVI_BEDROCK_STS_BUNDLE" //nolint:gosec // G101: environment variable name, not a credential
+
 // AnthropicFallbackKeyEnv and AnthropicFallbackWorkspaceEnv carry the fallback
 // key and the workspace it acts in. The workspace is the fallback's own: the
 // primary's ANTHROPIC_WORKSPACE_ID belongs to the primary's organisation and
@@ -440,6 +444,23 @@ func DefaultRequirements() []Requirement {
 			// Either console's key travels in the same x-goog-api-key header,
 			// so the variable names below are unchanged by the choice.
 			Doc: "https://console.cloud.google.com/apis/credentials (a Cloud console API key for the Generative Language API)",
+		},
+		{
+			Provider: "bedrock",
+			EnvVars:  []string{BedrockSTSBundleEnv, "AWS_ACCESS_KEY_ID", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"},
+			Doc:      "brokered STS credential bundle over MANVI_CREDENTIAL_FD, or AWS credentials/profile for BYOK Bedrock",
+			Related: []string{
+				"AWS_SECRET_ACCESS_KEY",
+				"AWS_SESSION_TOKEN",
+				"AWS_REGION",
+				"AWS_DEFAULT_REGION",
+				"AWS_SHARED_CREDENTIALS_FILE",
+				"AWS_CONFIG_FILE",
+				"AWS_WEB_IDENTITY_TOKEN_FILE",
+				"AWS_ROLE_ARN",
+				"AWS_CONTAINER_CREDENTIALS_FULL_URI",
+				"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+			},
 		},
 		{
 			Provider: "local",

@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
@@ -900,6 +901,8 @@ func shippedCatalogue(provider string) (tierCatalogue, bool) {
 	switch provider {
 	case anthropic.Name:
 		return anthropicTiers{}, true
+	case bedrock.Name:
+		return pricedCatalogue{capability: bedrock.Capability, priceOf: bedrock.PriceOf}, true
 	case gemini.Name:
 		return staticCatalogue{capability: gemini.Capability}, true
 	case xai.Name:
@@ -918,6 +921,14 @@ type staticCatalogue struct {
 
 func (s staticCatalogue) Capability(model string) (llm.Capability, bool) { return s.capability(model) }
 func (staticCatalogue) PriceOf(string) (budget.Prices, bool)             { return budget.Prices{}, false }
+
+type pricedCatalogue struct {
+	capability func(string) (llm.Capability, bool)
+	priceOf    func(string) (budget.Prices, bool)
+}
+
+func (p pricedCatalogue) Capability(model string) (llm.Capability, bool) { return p.capability(model) }
+func (p pricedCatalogue) PriceOf(model string) (budget.Prices, bool)     { return p.priceOf(model) }
 
 // checkTiers resolves and checks the profile a session on provider will run,
 // against the shipped catalogue, the spend cap meterAnthropic reads, and the

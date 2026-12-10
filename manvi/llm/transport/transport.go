@@ -254,6 +254,11 @@ type Client struct {
 	// so a credential can be refreshed between attempts rather than captured
 	// once at construction.
 	Header func() (http.Header, error)
+	// Sign, when non-nil, signs the assembled HTTP request and its body payload
+	// on every attempt (after Header is applied and before send). It is used by
+	// request-signing protocols such as AWS SigV4 that depend on the final URL,
+	// headers, timestamp, and payload hash.
+	Sign func(req *http.Request, payload []byte) error
 	// RequestIDHeader names the response header carrying the provider's trace
 	// id, so failures are reportable to that provider's support.
 	RequestIDHeader string
@@ -719,6 +724,13 @@ func (c *Client) attempt(ctx context.Context, method, path string, payload []byt
 			for _, value := range values {
 				req.Header.Add(key, value)
 			}
+		}
+	}
+
+	if c.Sign != nil {
+		if err := c.Sign(req, payload); err != nil {
+			return nil, &Error{Provider: c.Provider, permanent: true, notSent: true,
+				Err: fmt.Errorf("signing request: %w", err)}
 		}
 	}
 

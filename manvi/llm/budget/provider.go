@@ -33,10 +33,12 @@ type SearchBounder interface {
 	MaxSearches(req llm.Request) int
 }
 
-// Provider meters an inner provider against a Ledger.
+// Provider meters an inner provider against a Ledger, a per-lease LeaseCap, or
+// both.
 type Provider struct {
-	Inner  llm.Provider
-	Ledger *Ledger
+	Inner    llm.Provider
+	Ledger   *Ledger
+	LeaseCap *LeaseCap
 }
 
 func (p *Provider) Name() string                                   { return p.Inner.Name() }
@@ -63,8 +65,8 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 	if p.Inner == nil {
 		return nil, errors.New("inner provider required")
 	}
-	if p.Ledger == nil {
-		return nil, errors.New("budget ledger required")
+	if p.Ledger == nil && p.LeaseCap == nil {
+		return nil, errors.New("budget ledger or lease cap required")
 	}
 	limits, err := p.limits(req)
 	if err != nil {
@@ -72,27 +74,51 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 	}
 
 	rejector, _ := p.Inner.(UnbilledRejector)
+	type admittedAttempt struct {
+		ledgerID uint64
+		leaseID  uint64
+	}
 	var mu sync.Mutex
-	var admitted []uint64
+	var admitted []admittedAttempt
 	gate := func(ctx context.Context, info transport.AttemptInfo) (func(transport.AttemptResult) error, error) {
 		amount, err := limits.reserve(info.RequestBytes)
 		if err != nil {
 			return nil, err
 		}
-		id, err := p.Ledger.reserve(ctx, req.Model, amount)
-		if err != nil {
-			return nil, err
+		var leaseID uint64
+		if p.LeaseCap != nil {
+			leaseID, err = p.LeaseCap.reserve(amount)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var ledgerID uint64
+		if p.Ledger != nil {
+			ledgerID, err = p.Ledger.reserve(ctx, req.Model, amount)
+			if err != nil {
+				if p.LeaseCap != nil {
+					p.LeaseCap.release(leaseID)
+				}
+				return nil, err
+			}
 		}
 		mu.Lock()
-		admitted = append(admitted, id)
+		admitted = append(admitted, admittedAttempt{ledgerID: ledgerID, leaseID: leaseID})
 		mu.Unlock()
 		// The ledger keeps ctx's values but not its cancellation when it records
 		// the result: see resolveContext.
 		return func(r transport.AttemptResult) error {
-			return p.Ledger.transportResult(ctx, id, r, r.State == transport.AttemptRejected && rejector != nil && rejector.RejectionUnbilled(r.Status))
+			unbilled := r.State == transport.AttemptRejected && rejector != nil && rejector.RejectionUnbilled(r.Status)
+			if p.LeaseCap != nil {
+				p.LeaseCap.transportResult(leaseID, r, unbilled)
+			}
+			if p.Ledger != nil {
+				return p.Ledger.transportResult(ctx, ledgerID, r, unbilled)
+			}
+			return nil
 		}, nil
 	}
-	ids := func() []uint64 { mu.Lock(); defer mu.Unlock(); return slices.Clone(admitted) }
+	ids := func() []admittedAttempt { mu.Lock(); defer mu.Unlock(); return slices.Clone(admitted) }
 
 	stream, err := p.Inner.Stream(transport.WithAttemptGate(ctx, gate), req)
 	if err != nil || stream == nil {
@@ -102,7 +128,19 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 		// Every attempt the server accepted before the adapter gave up was
 		// still sent; each keeps its reservation. One that was already
 		// resolved is left alone.
-		return nil, errors.Join(err, p.retainAll(ctx, ids()))
+		all := ids()
+		for _, a := range all {
+			if p.LeaseCap != nil {
+				p.LeaseCap.retain(a.leaseID)
+			}
+		}
+		var ledgerIDs []uint64
+		for _, a := range all {
+			if a.ledgerID != 0 {
+				ledgerIDs = append(ledgerIDs, a.ledgerID)
+			}
+		}
+		return nil, errors.Join(err, p.retainAll(ctx, ledgerIDs))
 	}
 	// The attempt that answered is the last one admitted; it settles from the
 	// stream's usage. An earlier attempt the inner provider made before it
@@ -110,19 +148,49 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 	// this wrapper can see, so it keeps its reservation now rather than staying
 	// in flight until a process exit reclaims it.
 	all := ids()
-	var id uint64
+	var ledgerID, leaseID uint64
 	if n := len(all); n > 0 {
-		id = all[n-1]
-		if err := p.retainAll(ctx, all[:n-1]); err != nil {
-			return nil, errors.Join(err, stream.Close(), p.Ledger.retain(ctx, id))
+		ledgerID = all[n-1].ledgerID
+		leaseID = all[n-1].leaseID
+		var prevLedgerIDs []uint64
+		for _, a := range all[:n-1] {
+			if p.LeaseCap != nil {
+				p.LeaseCap.retain(a.leaseID)
+			}
+			if a.ledgerID != 0 {
+				prevLedgerIDs = append(prevLedgerIDs, a.ledgerID)
+			}
+		}
+		if err := p.retainAll(ctx, prevLedgerIDs); err != nil {
+			if p.LeaseCap != nil {
+				p.LeaseCap.retain(leaseID)
+			}
+			var rerr error
+			if p.Ledger != nil && ledgerID != 0 {
+				rerr = p.Ledger.retain(ctx, ledgerID)
+			}
+			return nil, errors.Join(err, stream.Close(), rerr)
 		}
 	}
-	return &budgetStream{ctx: ctx, inner: stream, prices: limits.prices, outputBound: limits.output, searches: limits.searches, ledger: p.Ledger, id: id}, nil
+	return &budgetStream{
+		ctx:         ctx,
+		inner:       stream,
+		prices:      limits.prices,
+		outputBound: limits.output,
+		searches:    limits.searches,
+		ledger:      p.Ledger,
+		id:          ledgerID,
+		leaseCap:    p.LeaseCap,
+		leaseID:     leaseID,
+	}, nil
 }
 
 // retainAll keeps the reservation of every attempt in ids, and reports every
 // failure to do so.
 func (p *Provider) retainAll(ctx context.Context, ids []uint64) error {
+	if p.Ledger == nil {
+		return nil
+	}
 	var err error
 	for _, id := range ids {
 		err = errors.Join(err, p.Ledger.retain(ctx, id))
@@ -229,6 +297,8 @@ type budgetStream struct {
 	searches    int
 	ledger      *Ledger
 	id          uint64
+	leaseCap    *LeaseCap
+	leaseID     uint64
 
 	once sync.Once
 	err  error
@@ -251,15 +321,33 @@ func (s *budgetStream) Next() (llm.Chunk, error) {
 func (s *budgetStream) resolve(usage *llm.Usage) error {
 	s.once.Do(func() {
 		if usage == nil {
-			s.err = s.ledger.retainAt(s.ctx, s.id, s.partialBound())
+			bound := s.partialBound()
+			if s.leaseCap != nil {
+				s.leaseCap.retainAt(s.leaseID, bound)
+			}
+			if s.ledger != nil {
+				s.err = s.ledger.retainAt(s.ctx, s.id, bound)
+			}
 			return
 		}
 		charge, err := s.prices.Charge(*usage)
 		if err != nil {
-			s.err = errors.Join(fmt.Errorf("%w; its reservation is kept", err), s.ledger.retain(s.ctx, s.id))
+			if s.leaseCap != nil {
+				s.leaseCap.retain(s.leaseID)
+			}
+			var rerr error
+			if s.ledger != nil {
+				rerr = s.ledger.retain(s.ctx, s.id)
+			}
+			s.err = errors.Join(fmt.Errorf("%w; its reservation is kept", err), rerr)
 			return
 		}
-		s.err = s.ledger.settle(s.ctx, s.id, charge)
+		if s.leaseCap != nil {
+			s.leaseCap.settle(s.leaseID, charge)
+		}
+		if s.ledger != nil {
+			s.err = s.ledger.settle(s.ctx, s.id, charge)
+		}
 	})
 	return s.err
 }
