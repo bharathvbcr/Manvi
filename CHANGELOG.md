@@ -71,9 +71,13 @@ under **Unreleased** in the same commit as the code.
   Workbench schema moves 17 to 18 (optional structured
   `owner_account_id` assignee; a schema 17 host refuses an upgraded profile)
   and the devmap store 30 to 34 (minimum reader stays 30); dc-store stays 11,
-  and the docs schema re-read gate is re-read at the new pin. The pin must
-  move again once that branch lands on DevCouncil main. gusset stays at
-  `cce5c673`.
+  and the docs schema re-read gate is re-read at the new pin. The vendored
+  `contracts/` follows the pin: `README.md` and `lease.schema.md` are
+  DevCouncil's `backend/contracts` copies at `f9e1977d`, and
+  `dcgrep.schema.json` and `devmap.mcp.schema.json`, which DevCouncil added
+  there, are vendored for the first time; `contracts/CHECKSUMS` is refreshed
+  to match. The pin must move again once that branch lands on DevCouncil
+  main. gusset stays at `cce5c673`.
 
 - `llm/local`: reuse runtime identity and llama.cpp `/props` probe results
   across `Adapter.identify`, `Adapter.Survey`, and `Adapter.probeDimensions`,
