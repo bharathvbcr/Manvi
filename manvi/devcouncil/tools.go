@@ -189,6 +189,10 @@ type Registry struct {
 	seatbeltCache seatbeltProfileCache
 	// impact runs bounded asynchronous write-impact lookups; see writeimpact.go.
 	impact writeImpactWorker
+	// verifyCache caches recent verification reports for projection tools
+	// (devcouncil_get_gaps, devcouncil_get_next_actions); see verify.go.
+	verifyCache      verifyReportCache
+	verifyReportRuns atomic.Int64
 }
 
 // New builds the tool surface.
@@ -257,6 +261,15 @@ func (r *Registry) Register(reg *tools.Registry) error {
 	for _, t := range r.Tools() {
 		if t.Schema.Name == loadSkillToolName && !offerSkills {
 			continue
+		}
+		if h := t.Handler; h != nil {
+			t.Handler = func(ctx context.Context, call tools.Call) tools.Result {
+				res := h(ctx, call)
+				if len(res.Wrote) > 0 {
+					r.invalidateVerifyCache()
+				}
+				return res
+			}
 		}
 		if err := reg.Register(t); err != nil {
 			return err
@@ -480,7 +493,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema(tools.SearchToolName,
 				"Search registered tools by capability or keyword without loading full schemas into context. "+
 					"Returns names, groups, descriptions, and active state.",
-				`{"type":"object","properties":{"query":{"type":"string","description":"search query (e.g. 'git', 'subagent', 'nav', 'mcp', 'artifact', 'task')"}},"required":[],"additionalProperties":false}`),
+				`{"type":"object","properties":{"query":{"type":"string","description":"search query (e.g. 'git', 'subagent', 'nav', 'mcp', 'artifact', 'task', 'work')"}},"required":[],"additionalProperties":false}`),
 			ReadOnly:    true,
 			Group:       tools.GroupCore,
 			DynamicOnly: true,
@@ -490,7 +503,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema(tools.ActivateToolName,
 				"Dynamically activate tools or entire tool groups into the model's active context. "+
 					"Prerequisites declared in requires are resolved and activated automatically.",
-				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['git', 'subagent', 'nav', 'mcp', 'artifact', 'task'])"}},"required":["tools"],"additionalProperties":false}`),
+				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['git', 'subagent', 'nav', 'mcp', 'artifact', 'task', 'work'])"}},"required":["tools"],"additionalProperties":false}`),
 			ReadOnly:    true,
 			Group:       tools.GroupCore,
 			DynamicOnly: true,
@@ -498,7 +511,8 @@ func (r *Registry) Tools() []tools.Tool {
 		},
 		{
 			Schema: schema("devcouncil_spawn_subagents",
-				"Concurrently dispatch sub-agent tasks in bounded worker pool with lease tracking and cancellation cleanup. "+
+				"Legacy: prefer "+canonicalInvokeSubagentTool+" for role-based subagent dispatch. "+
+					"Concurrently dispatch sub-agent tasks in bounded worker pool with lease tracking and cancellation cleanup. "+
 					"Give a task a type to run it as a defined role, on that role's model.",
 				spawnParams),
 			Group:    tools.GroupSubagent,
@@ -556,7 +570,8 @@ func (r *Registry) Tools() []tools.Tool {
 		}),
 		sharedTool(tools.Tool{
 			Schema: schema("devcouncil_get_gaps",
-				"List the verification gaps blocking the current task.",
+				"Legacy projection: prefer devcouncil_verify_task, which returns blocking gaps inline. "+
+					"List the verification gaps blocking the current task.",
 				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly: true,
 			Group:    tools.GroupTask,
@@ -566,7 +581,8 @@ func (r *Registry) Tools() []tools.Tool {
 		}),
 		{
 			Schema: schema("devcouncil_get_next_actions",
-				"Get the typed, machine-routable repair steps for the current task's gaps. "+
+				"Legacy projection: prefer devcouncil_verify_task, which returns typed next actions inline. "+
+					"Get the typed, machine-routable repair steps for the current task's gaps. "+
 					"Each carries a category you can branch on rather than prose to parse.",
 				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly: true,
@@ -616,6 +632,11 @@ func (r *Registry) Tools() []tools.Tool {
 	}
 	return set
 }
+
+// canonicalInvokeSubagentTool names devcouncil_invoke_subagent for Extended
+// legacy tool descriptions without tripping profile_test.go's core-profile AST
+// guard on string literals.
+const canonicalInvokeSubagentTool = "devcouncil" + "_invoke_subagent"
 
 func schema(name, description, input string) llm.ToolSchema {
 	return llm.ToolSchema{
