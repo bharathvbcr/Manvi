@@ -129,7 +129,7 @@ func assertParityWithReference(t *testing.T, label string, l *Log) {
 // asserting exact equivalence with full-replay staleSpans + wireState.fold at
 // every step and after RestoreLog.
 func TestIncrementalStaleAndWireParity(t *testing.T) {
-	rng := rand.New(rand.NewPCG(20260401, 987654321))
+	rng := rand.New(rand.NewPCG(20260401, 987654321)) // #nosec G404 -- a fixed-seed sweep: reproducing a failing draw is the point, secrecy is not.
 	for trial := 0; trial < 40; trial++ {
 		l := NewLog()
 		mustAppend(t, l, WireFrame, FrameData{
