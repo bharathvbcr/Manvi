@@ -628,3 +628,31 @@ func (b *Buffer) BlendBackground(r Rect, c Color, t float64) {
 		}
 	}
 }
+
+// Highlight tints a rect's background toward c, falling back to SGR attributes
+// whenever colour blending cannot produce a visible tint — specifically when c
+// is Default (as under NoColorTheme) or when blending cell.Style.Bg with c
+// resolves to Default.
+func (b *Buffer) Highlight(r Rect, c Color, t float64, fallback Attr) {
+	for y := r.Y; y < r.Bottom(); y++ {
+		if y < 0 || y >= b.H {
+			continue
+		}
+		for x := r.X; x < r.Right(); x++ {
+			if x < 0 || x >= b.W {
+				continue
+			}
+			cell := &b.cells[y*b.W+x]
+			if c.IsDefault() {
+				cell.Style.Attrs |= fallback
+				continue
+			}
+			blended := cell.Style.Bg.Blend(c, t)
+			if blended.IsDefault() {
+				cell.Style.Attrs |= fallback
+				continue
+			}
+			cell.Style.Bg = blended
+		}
+	}
+}

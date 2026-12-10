@@ -482,9 +482,9 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 	head := render.Styled(g.Thought+" ", th.AccentStyle()).
 		Append(fmt.Sprintf("Step %d/%d", idx+1, len(thoughts)), th.Strong())
 	if cur.live {
-		head = head.Append(" · live", render.Style{Fg: th.Accent, Bg: th.Bg})
+		head = head.Append(" "+g.Dot+" live", render.Style{Fg: th.Accent, Bg: th.Bg})
 	} else if d := cur.until.Sub(cur.Event.At); !cur.Event.At.IsZero() && d >= time.Second {
-		head = head.Append(" · "+shortDuration(d), th.Subtle())
+		head = head.Append(" "+g.Dot+" "+shortDuration(d), th.Subtle())
 	}
 	if cur.Event.Agent != "" {
 		head = head.Append(" ["+cur.Event.Agent+"]", th.Subtle())
@@ -611,16 +611,16 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 			hdr := render.Styled(chev+" ["+ag+"] ", th.Status(StatusInfo)).
 				Append(fmt.Sprintf("%d events", len(list)), th.Subtle())
 			if blocks > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d failed", blocks), th.Status(StatusBlock))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d failed", g.Dot, blocks), th.Status(StatusBlock))
 			}
 			if grants > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d granted", grants), th.Status(StatusGranted))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d granted", g.Dot, grants), th.Status(StatusGranted))
 			}
 			if degraded > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d unrun", degraded), th.Status(StatusDegraded))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d unrun", g.Dot, degraded), th.Status(StatusDegraded))
 			}
 			if warns > 0 {
-				hdr = hdr.Append(fmt.Sprintf(" · %d warn", warns), th.Status(StatusWarn))
+				hdr = hdr.Append(fmt.Sprintf(" %s %d warn", g.Dot, warns), th.Status(StatusWarn))
 			}
 			agentLines[len(lines)] = ag
 			lines = append(lines, hdr.Truncate(r.W))

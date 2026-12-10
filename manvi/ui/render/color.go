@@ -15,6 +15,7 @@ package render
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -125,6 +126,37 @@ func hexDigit(c byte) int {
 
 // IsDefault reports whether the colour defers to the terminal.
 func (c Color) IsDefault() bool { return c.kind == kindDefault }
+
+// Luminance returns the WCAG 2.x relative luminance of c in [0, 1].
+// Default has no RGB components and reports (0, false).
+func (c Color) Luminance() (float64, bool) {
+	r, g, b, ok := c.RGBA()
+	if !ok {
+		return 0, false
+	}
+	channel := func(v uint8) float64 {
+		f := float64(v) / 255
+		if f <= 0.04045 {
+			return f / 12.92
+		}
+		return math.Pow((f+0.055)/1.055, 2.4)
+	}
+	return 0.2126*channel(r) + 0.7152*channel(g) + 0.0722*channel(b), true
+}
+
+// ContrastRatio returns the WCAG contrast ratio between a and b in [1, 21].
+// If either colour is Default, it reports (0, false).
+func ContrastRatio(a, b Color) (float64, bool) {
+	la, ok1 := a.Luminance()
+	lb, ok2 := b.Luminance()
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	if la < lb {
+		la, lb = lb, la
+	}
+	return (la + 0.05) / (lb + 0.05), true
+}
 
 // RGBA returns the colour's approximate 8-bit components, which is what
 // blending and contrast need. Default has no components and reports false.

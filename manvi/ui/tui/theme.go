@@ -27,6 +27,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/brand"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/Manvi/manvi/ui/term"
 )
 
 // Theme is the semantic palette. Views name roles, never colours, so a
@@ -181,12 +182,28 @@ func NoColorTheme() Theme {
 
 // PickTheme resolves the theme from the environment and the colour profile.
 func PickTheme(profile render.Profile, unicode bool) Theme {
+	light, known := term.DetectLightBackground()
+	return PickThemeFor(profile, unicode, render.Default, known, light)
+}
+
+// PickThemeFor resolves the theme from MANVI_TUI_THEME, the colour profile,
+// and the host terminal's measured background colour or polarity.
+func PickThemeFor(profile render.Profile, unicode bool, hostBg render.Color, lightKnown, light bool) Theme {
 	envTheme := os.Getenv("MANVI_TUI_THEME")
-	if t, ok := PickThemeByName(envTheme, profile, unicode); ok {
+	if t, ok := PickThemeByNameFor(envTheme, profile, unicode, hostBg, lightKnown, light); ok {
 		return t
 	}
 	if profile == render.NoColor {
 		return PickThemeByNameUnchecked("plain", profile, unicode)
+	}
+	if hostLight, ok := term.IsLightColor(hostBg); ok {
+		if hostLight {
+			return PickThemeByNameUnchecked("light", profile, unicode)
+		}
+		return PickThemeByNameUnchecked("dark", profile, unicode)
+	}
+	if lightKnown && light {
+		return PickThemeByNameUnchecked("light", profile, unicode)
 	}
 	return PickThemeByNameUnchecked("dark", profile, unicode)
 }
@@ -195,15 +212,63 @@ func PickTheme(profile render.Profile, unicode bool) Theme {
 // so Manvi blends natively into Ghostty, Kitty, WezTerm, or iTerm2 themes while
 // keeping Manvi's Fold M crimson accent and full status separability.
 func TerminalTheme() Theme {
-	t := Dark()
+	light, known := term.DetectLightBackground()
+	return TerminalThemeFor(render.Default, known, light)
+}
+
+// TerminalThemeFor adapts the transparent terminal theme to a measured host
+// background colour (or inferred polarity), selecting light or dark text and
+// status palettes and deriving raised, overlay, and selection surfaces by
+// blending against the host background rather than hardcoding dark surfaces.
+func TerminalThemeFor(hostBg render.Color, lightKnown, light bool) Theme {
+	isLight := false
+	if hostLight, ok := term.IsLightColor(hostBg); ok {
+		isLight = hostLight
+	} else if lightKnown {
+		isLight = light
+	}
+
+	var t Theme
+	if isLight {
+		t = Light()
+	} else {
+		t = Dark()
+	}
 	t.Name = "terminal"
 	t.Bg = render.Default
 	t.BgInset = render.Default
+
+	if !hostBg.IsDefault() {
+		if isLight {
+			t.BgRaised = hostBg.Blend(render.RGB(0, 0, 0), 0.04)
+			t.BgOverlay = hostBg.Blend(render.RGB(0, 0, 0), 0.08)
+			if c, ok := render.ContrastRatio(t.Accent, hostBg); ok && c < 3.0 {
+				t.Accent = render.Hex(brand.Red900)
+				t.BorderFocus = t.Accent
+			}
+			t.Selection = hostBg.Blend(t.Accent, 0.14)
+		} else {
+			t.BgRaised = hostBg.Blend(render.RGB(255, 255, 255), 0.06)
+			t.BgOverlay = hostBg.Blend(render.RGB(255, 255, 255), 0.10)
+			if c, ok := render.ContrastRatio(t.Accent, hostBg); ok && c < 3.0 {
+				t.Accent = render.Hex(brand.Red300)
+				t.BorderFocus = t.Accent
+			}
+			t.Selection = hostBg.Blend(t.Accent, 0.25)
+		}
+	}
 	return t
 }
 
 // PickThemeByName resolves a theme by name ("dark", "light", "terminal", "plain").
 func PickThemeByName(name string, profile render.Profile, unicode bool) (Theme, bool) {
+	light, known := term.DetectLightBackground()
+	return PickThemeByNameFor(name, profile, unicode, render.Default, known, light)
+}
+
+// PickThemeByNameFor resolves a theme by name while passing any measured host
+// background colour and polarity into the adaptive "terminal" theme.
+func PickThemeByNameFor(name string, profile render.Profile, unicode bool, hostBg render.Color, lightKnown, light bool) (Theme, bool) {
 	var t Theme
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "light":
@@ -211,7 +276,7 @@ func PickThemeByName(name string, profile render.Profile, unicode bool) (Theme, 
 	case "dark":
 		t = Dark()
 	case "terminal", "transparent", "adaptive":
-		t = TerminalTheme()
+		t = TerminalThemeFor(hostBg, lightKnown, light)
 	case "plain", "none", "mono", "nocolor":
 		t = NoColorTheme()
 	default:
@@ -399,9 +464,12 @@ const (
 type Glyphs struct {
 	Pass, Block, Warn, Granted, Degraded string
 	Tool, Lease, Bullet, Arrow           string
+	ArrowUp, ArrowDown                   string
 	Collapsed, Expanded                  string
 	Spinner                              []string
-	VBar, Caret                          string
+	VBar, HBar, Caret                    string
+	BoxTopLeft, BoxBottomLeft            string
+	Ellipsis, Dash                       string
 	// Prompt marks what the operator typed, in the transcript and in the
 	// composer. Thought marks the model's thinking. Dot separates the items of
 	// a status row.
@@ -414,16 +482,22 @@ func (t Theme) Glyphs() Glyphs {
 		return Glyphs{
 			Pass: "ok", Block: "XX", Warn: "!!", Granted: "G>", Degraded: "??",
 			Tool: ">>", Lease: "#", Bullet: "*", Arrow: "->",
+			ArrowUp: "^", ArrowDown: "v",
 			Collapsed: "+", Expanded: "-",
-			Spinner: render.SpinnerASCII, VBar: "|", Caret: "_",
+			Spinner: render.SpinnerASCII, VBar: "|", HBar: "-", Caret: "_",
+			BoxTopLeft: "+", BoxBottomLeft: "+",
+			Ellipsis: "...", Dash: "-",
 			Prompt: ">", Thought: "~", Dot: "-",
 		}
 	}
 	return Glyphs{
 		Pass: "✓", Block: "✕", Warn: "⚠", Granted: "◈", Degraded: "◐",
 		Tool: "⚙", Lease: "⌁", Bullet: "•", Arrow: "→",
+		ArrowUp: "↑", ArrowDown: "↓",
 		Collapsed: "▸", Expanded: "▾",
-		Spinner: render.SpinnerDots, VBar: "│", Caret: "▏",
+		Spinner: render.SpinnerDots, VBar: "│", HBar: "─", Caret: "▏",
+		BoxTopLeft: "┌", BoxBottomLeft: "└",
+		Ellipsis: "…", Dash: "—",
 		Prompt: "›", Thought: "✻", Dot: "·",
 	}
 }

@@ -311,11 +311,11 @@ func (c *ApprovalCard) options() []string {
 		return append(out, writeInOption)
 	}
 	if !c.Request.Grantable {
-		return []string{"acknowledge — this rule is never grantable [esc/enter]"}
+		return []string{"acknowledge - this rule is never grantable [esc/enter]"}
 	}
 	return []string{
-		"deny — the operation is refused [esc]",
-		"allow once — record a scoped, reasoned grant [enter]",
+		"deny - the operation is refused [esc]",
+		"allow once - record a scoped, reasoned grant [enter]",
 	}
 }
 
@@ -589,11 +589,11 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 				toggleHint = "  [v expand]"
 			}
 		}
-		add(render.Styled("┌─ diff preview ", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}).
+		add(render.Styled(g.BoxTopLeft+g.HBar+" diff preview ", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}).
 			Append(toggleHint, muted))
 		for idx, dl := range diffLines {
 			if idx >= maxDiff {
-				add(render.Styled(fmt.Sprintf("│ … %d more diff lines (press v to toggle)", len(diffLines)-maxDiff), muted))
+				add(render.Styled(fmt.Sprintf("%s %s %d more diff lines (press v to toggle)", g.VBar, g.Ellipsis, len(diffLines)-maxDiff), muted))
 				break
 			}
 			st := muted
@@ -605,9 +605,9 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 			case strings.HasPrefix(dl, "@@"):
 				st = render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}
 			}
-			add(render.Styled("│ ", muted).Append(render.TruncateWidth(dl, width-3, "…"), st))
+			add(render.Styled(g.VBar+" ", muted).Append(render.TruncateWidth(dl, width-3, g.Ellipsis), st))
 		}
-		add(render.Styled("└─", muted))
+		add(render.Styled(g.BoxBottomLeft+g.HBar, muted))
 		blank()
 	}
 
@@ -646,7 +646,7 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 		if c.isQuestion() {
 			add(render.Styled("your answer (goes back to the model as you type it)", muted))
 		} else {
-			add(render.Styled("reason (required — a grant nobody can review later is not issued)", muted))
+			add(render.Styled("reason (required "+g.Dash+" a grant nobody can review later is not issued)", muted))
 		}
 		reasonRow = len(lines)
 		blank()

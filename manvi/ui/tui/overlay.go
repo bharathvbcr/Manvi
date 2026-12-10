@@ -462,13 +462,27 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	}
 	// Recorded for the pointer: a click is tested against the rows as they
 	// were drawn, window offset included.
+	g := th.Glyphs()
+	asciiItem := func(s string) string {
+		if th.Unicode {
+			return s
+		}
+		repl := strings.NewReplacer(
+			"•", g.Bullet,
+			"·", g.Dot,
+			"─", g.HBar,
+			"…", g.Ellipsis,
+			"—", g.Dash,
+		)
+		return repl.Replace(s)
+	}
 	o.listRect, o.listTop = inner, top
 	for i := 0; i < inner.H && top+i < len(o.filtered); i++ {
 		it := o.filtered[top+i]
 		y := inner.Y + i
 		if it.Header {
 			heading := render.Style{Fg: th.Accent, Bg: th.BgOverlay, Attrs: render.Bold}
-			render.Styled(" "+it.Label, heading).Truncate(inner.W).Draw(b, inner.X, y)
+			render.Styled(" "+asciiItem(it.Label), heading).Truncate(inner.W).Draw(b, inner.X, y)
 			continue
 		}
 		selected := top+i == o.sel
@@ -477,22 +491,36 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		labelStyle := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
 		detailStyle := render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}
 		if it.Status != StatusNeutral {
-			labelStyle.Fg = th.Status(it.Status).Fg
+			st := th.Status(it.Status)
+			labelStyle.Fg = st.Fg
+			labelStyle.Attrs |= st.Attrs
 		}
 		if selected {
 			labelStyle.Bg, detailStyle.Bg = th.Selection, th.Selection
 			labelStyle.Attrs |= render.Bold
+			if th.monochrome() {
+				labelStyle.Attrs |= render.Reverse
+				detailStyle.Attrs |= render.Reverse
+			}
 		} else if hovered {
 			labelStyle.Bg, detailStyle.Bg = th.BgInset, th.BgInset
 		}
 
 		row := render.Rect{X: inner.X, Y: y, W: inner.W, H: 1}
 		if selected {
-			b.Fill(row, ' ', render.Style{Bg: th.Selection})
+			fillStyle := render.Style{Bg: th.Selection}
+			if th.monochrome() {
+				fillStyle.Attrs |= render.Reverse
+			}
+			b.Fill(row, ' ', fillStyle)
 		} else if hovered {
 			b.Fill(row, ' ', render.Style{Bg: th.BgInset})
 		}
-		line := render.Styled("  ", labelStyle).Append(it.Label, labelStyle)
+		prefix := "  "
+		if selected {
+			prefix = g.Prompt + " "
+		}
+		line := render.Styled(prefix, labelStyle).Append(asciiItem(it.Label), labelStyle)
 		if it.Detail != "" {
 			// Padded to the column only while a detail still has room beside
 			// it: on a narrow box the label keeps its width and the detail is
@@ -500,7 +528,7 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 			if pad := min(o.Align, inner.W/2) + 2; line.Width() < pad {
 				line = line.Pad(pad, labelStyle)
 			}
-			line = line.Append("  "+it.Detail, detailStyle)
+			line = line.Append("  "+asciiItem(it.Detail), detailStyle)
 		}
 		line.Truncate(inner.W).Draw(b, inner.X, y)
 	}
@@ -620,6 +648,13 @@ func HelpOverlay() *Overlay {
 
 // SessionsOverlay renders the active sessions list for quick switching.
 func SessionsOverlay(views []*AgentView, active int) *Overlay {
+	return SessionsOverlayFor(views, active, Theme{Unicode: true})
+}
+
+// SessionsOverlayFor renders the active sessions list using the theme's glyphs.
+func SessionsOverlayFor(views []*AgentView, active int, th Theme) *Overlay {
+	g := th.Glyphs()
+	sep := " " + g.Bullet + " "
 	var items []Item
 	now := time.Now()
 	for i, v := range views {
@@ -638,13 +673,13 @@ func SessionsOverlay(views []*AgentView, active int) *Overlay {
 		}
 		detail := chip
 		if v.Status.Model != "" {
-			detail += " • " + v.Status.Model
+			detail += sep + v.Status.Model
 		}
 		if v.Status.TaskID != "" {
-			detail += " • task: " + v.Status.TaskID
+			detail += sep + "task: " + v.Status.TaskID
 		}
 		if !v.Activity().IsZero() {
-			detail += " • " + shortDuration(now.Sub(v.Activity())) + " ago"
+			detail += sep + shortDuration(now.Sub(v.Activity())) + " ago"
 		}
 		marker := ""
 		if i == active {
@@ -1088,7 +1123,9 @@ func (a *App) acceptOverlay() []Effect {
 	case OverlayTheme:
 		a.overlay = nil
 		// Resolved against the terminal's capability, not the outgoing theme's.
-		a.Theme = PickThemeByNameUnchecked(item.Value, a.Profile, a.Unicode)
+		if th, ok := PickThemeByNameFor(item.Value, a.Profile, a.Unicode, a.HostBg, a.HostLightKnown, a.HostLight); ok {
+			a.Theme = th
+		}
 		return nil
 	case OverlayCopy:
 		a.overlay = nil

@@ -6,7 +6,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -258,4 +261,280 @@ func TestPlainThemeDrawsNoTile(t *testing.T) {
 	if !unicode.LogoBlocks() {
 		t.Fatal("a unicode dark theme cannot draw the block mark")
 	}
+}
+
+// TerminalThemeFor must adapt foreground, status palette, and blended surfaces
+// to both light and dark measured host backgrounds while meeting WCAG contrast
+// floors against the real host colour.
+func TestTerminalThemeAdaptsToHostBackground(t *testing.T) {
+	hosts := []struct {
+		name  string
+		hex   string
+		light bool
+	}{
+		{"white", "#ffffff", true},
+		{"solarized-light", "#fdf6e3", true},
+		{"github-light", "#f6f8fa", true},
+		{"github-dark", "#0d1117", false},
+		{"pure-black", "#000000", false},
+		{"dracula", "#282a36", false},
+	}
+
+	for _, h := range hosts {
+		t.Run(h.name, func(t *testing.T) {
+			hostBg := render.Hex(h.hex)
+			th := TerminalThemeFor(hostBg, true, h.light)
+			if th.Name != "terminal" {
+				t.Fatalf("Name = %q, want terminal", th.Name)
+			}
+			if !th.Bg.IsDefault() || !th.BgInset.IsDefault() {
+				t.Fatalf("TerminalThemeFor must keep Bg/BgInset Default, got Bg=%+v BgInset=%+v", th.Bg, th.BgInset)
+			}
+			// Primary text must clear 4.5:1 on the host background and every
+			// derived surface (BgRaised, BgOverlay, Selection).
+			for surfName, surf := range map[string]render.Color{
+				"host":      hostBg,
+				"BgRaised":  th.BgRaised,
+				"BgOverlay": th.BgOverlay,
+				"Selection": th.Selection,
+			} {
+				if got := contrast(t, th.Fg, surf); got < 4.5 {
+					t.Fatalf("%s: Fg contrast on %s is %.2f:1, below 4.5:1", h.name, surfName, got)
+				}
+			}
+			if got := contrast(t, th.Accent, hostBg); got < 3.0 {
+				t.Fatalf("%s: Accent contrast on host is %.2f:1, below 3:1", h.name, got)
+			}
+			// Light hosts must not retain Dark()'s hardcoded #161b22/#1c2128.
+			if h.light {
+				if th.BgRaised == render.Hex("#161b22") || th.BgOverlay == render.Hex("#1c2128") {
+					t.Fatalf("%s: light TerminalThemeFor kept hardcoded dark surfaces", h.name)
+				}
+			}
+		})
+	}
+}
+
+func TestPickThemeAdaptsToLightHostAndCOLORFGBG(t *testing.T) {
+	t.Setenv("MANVI_TUI_THEME", "")
+	t.Setenv("COLORFGBG", "")
+
+	if th := PickThemeFor(render.TrueColor, true, render.Hex("#ffffff"), true, true); th.Name != "light" {
+		t.Fatalf("light host bg picked %q, want light", th.Name)
+	}
+	if th := PickThemeFor(render.TrueColor, true, render.Hex("#0d1117"), true, false); th.Name != "dark" {
+		t.Fatalf("dark host bg picked %q, want dark", th.Name)
+	}
+	if th := PickThemeFor(render.NoColor, true, render.Hex("#ffffff"), true, true); th.Name != "plain" {
+		t.Fatalf("NoColor profile picked %q, want plain", th.Name)
+	}
+
+	t.Setenv("COLORFGBG", "0;15")
+	if th := PickTheme(render.TrueColor, true); th.Name != "light" {
+		t.Fatalf("COLORFGBG=0;15 picked %q, want light", th.Name)
+	}
+	t.Setenv("COLORFGBG", "15;0")
+	if th := PickTheme(render.TrueColor, true); th.Name != "dark" {
+		t.Fatalf("COLORFGBG=15;0 picked %q, want dark", th.Name)
+	}
+}
+
+func TestNoColorRenderedBuffersPreserveCues(t *testing.T) {
+	th := NoColorTheme()
+	th.Unicode = false
+
+	t.Run("scrollback search selection and drag highlights", func(t *testing.T) {
+		sb := NewScrollback()
+		sb.Append(ui.Event{Kind: ui.KindText, Text: "first match alpha"})
+		sb.Append(ui.Event{Kind: ui.KindTurnStart, Text: "next"})
+		sb.Append(ui.Event{Kind: ui.KindText, Text: "second match beta"})
+		sb.searchQuery = "match"
+		sb.matches = []int{0, 2}
+		sb.selected = 0
+		sb.sel = TextSelection{Active: true, AnchorRow: 1, AnchorCol: 0, EndRow: 1, EndCol: 4}
+
+		b := render.NewBuffer(40, 6)
+		sb.Draw(b, b.Bounds(), th, true)
+
+		hasReverse := false
+		hasUnderline := false
+		for y := range b.H {
+			for x := range b.W {
+				attrs := b.Cell(x, y).Style.Attrs
+				if attrs&render.Reverse != 0 {
+					hasReverse = true
+				}
+				if attrs&render.Underline != 0 {
+					hasUnderline = true
+				}
+			}
+		}
+		if !hasReverse {
+			t.Fatal("selected scrollback row / drag span did not emit Reverse under NoColorTheme")
+		}
+		if !hasUnderline {
+			t.Fatal("search match in scrollback did not emit Underline under NoColorTheme")
+		}
+	})
+
+	t.Run("dashboard selected row has marker and reverse", func(t *testing.T) {
+		v1 := NewAgentView("s1", "First Session")
+		v2 := NewAgentView("s2", "Second Session")
+		var d Dashboard
+		d.sel = 1
+		b := render.NewBuffer(80, 12)
+		d.Draw(b, b.Bounds(), th, []*AgentView{v1, v2}, "s1", 0, false)
+
+		if !strings.Contains(bufferString(b), th.Glyphs().Prompt) {
+			t.Fatalf("dashboard did not render selection marker %q under NoColorTheme", th.Glyphs().Prompt)
+		}
+		hasReverse := false
+		for y := range b.H {
+			for x := range b.W {
+				if b.Cell(x, y).Style.Attrs&render.Reverse != 0 {
+					hasReverse = true
+				}
+			}
+		}
+		if !hasReverse {
+			t.Fatal("dashboard selected row did not emit Reverse under NoColorTheme")
+		}
+	})
+
+	t.Run("overlay preserves status attrs and draws selection marker", func(t *testing.T) {
+		ov := NewOverlay(OverlaySessions, "sessions", []Item{
+			{Label: "blocked-item", Detail: "err", Status: StatusBlock},
+			{Label: "granted-item", Detail: "ok", Status: StatusGranted},
+		}, false)
+		b := render.NewBuffer(60, 12)
+		ov.Draw(b, b.Bounds(), th)
+
+		text := bufferString(b)
+		if !strings.Contains(text, th.Glyphs().Prompt+" blocked-item") {
+			t.Fatalf("overlay missing leading selection marker on selected row:\n%s", text)
+		}
+		hasUnderline := false
+		hasReverse := false
+		for y := range b.H {
+			for x := range b.W {
+				attrs := b.Cell(x, y).Style.Attrs
+				if attrs&render.Underline != 0 {
+					hasUnderline = true
+				}
+				if attrs&render.Reverse != 0 {
+					hasReverse = true
+				}
+			}
+		}
+		if !hasUnderline {
+			t.Fatal("overlay dropped StatusGranted Underline attribute")
+		}
+		if !hasReverse {
+			t.Fatal("overlay selected row missing Reverse attribute under NoColorTheme")
+		}
+	})
+
+	t.Run("statusbar PostureYolo emits Reverse under reducedPalette", func(t *testing.T) {
+		b := render.NewBuffer(80, 1)
+		DrawStatusBar(b, b.Bounds(), th, Status{Posture: flags.PostureYolo, Model: "test"}, 0, nil, false)
+		hasReverse := false
+		for x := range b.W {
+			if b.Cell(x, 0).Style.Attrs&render.Reverse != 0 {
+				hasReverse = true
+				break
+			}
+		}
+		if !hasReverse {
+			t.Fatal("DrawStatusBar PostureYolo did not emit Reverse under NoColorTheme")
+		}
+	})
+}
+
+func TestASCIIModeEmitsPureASCII(t *testing.T) {
+	th := Dark()
+	th.Unicode = false
+
+	assertASCII := func(t *testing.T, name string, b *render.Buffer) {
+		t.Helper()
+		for y := range b.H {
+			for x := range b.W {
+				r := b.Cell(x, y).R
+				if r > 127 {
+					t.Fatalf("%s emitted non-ASCII rune %q (U+%04X) at (%d,%d)", name, r, r, x, y)
+				}
+			}
+		}
+	}
+
+	now := time.Now()
+	v := NewAgentView("s1", "Build Feature")
+	v.Status.Model = "claude"
+	v.Status.InputTokens = 1500
+	v.Status.OutputTokens = 400
+	v.Status.Grants = 1
+	v.Status.Posture = "strict"
+	v.Apply(ui.Event{Kind: ui.KindReasoning, Text: "analyzing diff", At: now.Add(-5 * time.Second)})
+	v.Apply(ui.Event{Kind: ui.KindToolResult, Agent: "sub1", Tool: "read", IsError: true, Text: "failed", At: now})
+
+	t.Run("statusbar", func(t *testing.T) {
+		b := render.NewBuffer(100, 1)
+		DrawStatusBar(b, b.Bounds(), th, v.Status, 0, nil, false)
+		assertASCII(t, "DrawStatusBar", b)
+	})
+
+	t.Run("tabbar", func(t *testing.T) {
+		vErr := NewAgentView("s2", "Broken")
+		vErr.err = "boom"
+		b := render.NewBuffer(100, 1)
+		DrawSessionTabBar(b, b.Bounds(), th, []*AgentView{v, vErr}, 0, 0)
+		assertASCII(t, "DrawSessionTabBar", b)
+	})
+
+	t.Run("dashboard", func(t *testing.T) {
+		var d Dashboard
+		b := render.NewBuffer(120, 24)
+		d.Draw(b, b.Bounds(), th, []*AgentView{v}, v.ID, 0, false)
+		assertASCII(t, "Dashboard", b)
+	})
+
+	t.Run("sessions-overlay", func(t *testing.T) {
+		ov := SessionsOverlayFor([]*AgentView{v}, 0, th)
+		b := render.NewBuffer(100, 20)
+		ov.Draw(b, b.Bounds(), th)
+		assertASCII(t, "SessionsOverlay", b)
+	})
+
+	t.Run("help-overlay", func(t *testing.T) {
+		ov := HelpOverlay()
+		b := render.NewBuffer(100, 20)
+		ov.Draw(b, b.Bounds(), th)
+		assertASCII(t, "HelpOverlay", b)
+	})
+
+	t.Run("approval-diff", func(t *testing.T) {
+		card := NewApprovalCard(ui.Request{
+			Rule:    "write-gate",
+			Subject: "file",
+			Path:    "a.go",
+			Reason:  "confirm edit",
+			Diff:    "@@ -1,2 +1,2 @@\n-old\n+new\n",
+		}, make(chan ui.Decision, 1))
+		b := render.NewBuffer(100, 24)
+		card.Draw(b, b.Bounds(), th, 0, false)
+		assertASCII(t, "ApprovalCard", b)
+	})
+
+	t.Run("inspector", func(t *testing.T) {
+		var ins Inspector
+		ins.Open = true
+		ins.Tab = TabThink
+		b := render.NewBuffer(60, 20)
+		ins.Draw(b, b.Bounds(), th, v, false)
+		assertASCII(t, "Inspector(Thoughts)", b)
+
+		ins.Tab = TabSteps
+		b2 := render.NewBuffer(60, 20)
+		ins.Draw(b2, b2.Bounds(), th, v, false)
+		assertASCII(t, "Inspector(Steps)", b2)
+	})
 }

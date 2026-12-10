@@ -199,7 +199,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		top = d.sel - visible + 1
 	}
 	if top > 0 {
-		render.Styled("… "+itoa(top)+" above", th.Subtle()).
+		render.Styled(g.Ellipsis+" "+itoa(top)+" above", th.Subtle()).
 			DrawIn(b, render.Rect{X: body.X, Y: body.Y - 1, W: body.W, H: 1})
 	}
 
@@ -207,7 +207,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		v := views[i]
 		y := body.Y + (i-top)*rowHeight
 		if y+1 >= body.Bottom() {
-			render.Styled("… "+itoa(len(views)-i)+" more", th.Subtle()).
+			render.Styled(g.Ellipsis+" "+itoa(len(views)-i)+" more", th.Subtle()).
 				DrawIn(b, render.Rect{X: body.X, Y: y, W: body.W, H: 1})
 			break
 		}
@@ -247,13 +247,18 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		}
 
 		marker := "  "
-		if v.ID == active {
+		switch {
+		case selected && v.ID == active:
+			marker = g.Prompt + g.Caret
+		case selected:
+			marker = g.Prompt + " "
+		case v.ID == active:
 			marker = g.Caret + " "
 		}
 		line := render.Styled(marker, render.Style{Fg: th.Accent, Bg: bg}).
 			Append(render.PadWidth(" "+chip+" ", 9), chipStyle).
 			Append(" ", metaStyle).
-			Append(render.TruncateWidth(v.Title, 32, "…"), nameStyle)
+			Append(render.TruncateWidth(v.Title, 32, g.Ellipsis), nameStyle)
 		if v.Status.TaskID != "" {
 			line = line.Append("  "+v.Status.TaskID, render.Style{Fg: th.Info, Bg: bg})
 		}
@@ -265,8 +270,8 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 			meta = meta.Append(v.Status.Model+"  ", metaStyle)
 		}
 		if v.Status.InputTokens > 0 || v.Status.OutputTokens > 0 {
-			meta = meta.Append(compactCount(v.Status.InputTokens)+"↓ "+
-				compactCount(v.Status.OutputTokens)+"↑  ", metaStyle)
+			meta = meta.Append(compactCount(v.Status.InputTokens)+g.ArrowDown+" "+
+				compactCount(v.Status.OutputTokens)+g.ArrowUp+"  ", metaStyle)
 		}
 		if v.Status.Grants > 0 {
 			meta = meta.Append(g.Granted+" "+itoa(v.Status.Grants)+" granted  ",
@@ -286,20 +291,20 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 			meta = meta.Append(age, render.Style{Fg: th.FgSubtle, Bg: bg})
 		}
 		if v.Error() != "" {
-			meta = meta.Append("  "+render.TruncateWidth(v.Error(), 40, "…"),
+			meta = meta.Append("  "+render.TruncateWidth(v.Error(), 40, g.Ellipsis),
 				render.Style{Fg: th.Danger, Bg: bg})
 		}
 		meta.Truncate(body.W).Draw(b, body.X, y+1)
+
+		if selected && th.monochrome() {
+			b.Highlight(rowRect, render.Default, 0, render.Reverse)
+		}
 	}
 
 	if !divArea.Empty() && body.H > 0 {
-		divGlyph := "│"
-		if !th.Unicode {
-			divGlyph = "|"
-		}
 		divStyle := render.Style{Fg: th.ruleColor(), Bg: th.Bg}
 		for y := divArea.Y; y < divArea.Bottom(); y++ {
-			b.SetString(divArea.X, y, divGlyph, divStyle)
+			b.SetString(divArea.X, y, g.VBar, divStyle)
 		}
 	}
 	if !previewArea.Empty() && body.H > 0 && d.sel >= 0 && d.sel < len(views) {
@@ -335,11 +340,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 	lines = append(lines, render.Styled(title+"  ", th.Strong()).Append("["+stateChip+"]", stateStyle))
 
-	hBar := "─"
-	if !th.Unicode {
-		hBar = "-"
-	}
-	lines = append(lines, render.Styled(strings.Repeat(hBar, pane.W), render.Style{Fg: th.ruleColor(), Bg: th.Bg}))
+	lines = append(lines, render.Styled(strings.Repeat(g.HBar, pane.W), render.Style{Fg: th.ruleColor(), Bg: th.Bg}))
 
 	st := v.Status
 	strict, why := st.StrictSummary()
@@ -347,19 +348,19 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	if !strict {
 		postureStyle = th.Status(StatusWarn).With(render.Bold)
 	}
-	postureLine := render.Styled("Posture  ", th.Subtle()).Append(orDash(st.Posture), postureStyle)
+	postureLine := render.Styled("Posture  ", th.Subtle()).Append(orDashGlyph(st.Posture, g), postureStyle)
 	if !strict && why != "" {
 		postureLine = postureLine.Append(" ("+why+")", th.Status(StatusWarn))
 	}
 	lines = append(lines, postureLine)
 
-	modelText := orDash(st.Model)
+	modelText := orDashGlyph(st.Model, g)
 	if st.InputTokens > 0 || st.OutputTokens > 0 {
-		modelText += " · " + compactCount(st.InputTokens) + "↓ " + compactCount(st.OutputTokens) + "↑"
+		modelText += " " + g.Dot + " " + compactCount(st.InputTokens) + g.ArrowDown + " " + compactCount(st.OutputTokens) + g.ArrowUp
 	}
 	lines = append(lines, render.Styled("Model    ", th.Subtle()).Append(modelText, th.Base()))
 
-	leaseText := "—"
+	leaseText := g.Dash
 	leaseStyle := th.Muted()
 	if st.TaskID != "" {
 		leaseText = st.TaskID
@@ -372,7 +373,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 	lines = append(lines, render.Styled("Lease    ", th.Subtle()).
 		Append(leaseText, leaseStyle).
-		Append("  ·  ", th.Subtle()).
+		Append("  "+g.Dot+"  ", th.Subtle()).
 		Append(grantLabel, grantStyle))
 
 	if len(st.Degraded) > 0 {
@@ -404,7 +405,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 		}
 		wait := "waiting " + shortDuration(now.Sub(card.arrived))
 		if q := v.PendingApprovals(); q > 0 {
-			wait += " · +" + itoa(q) + " queued"
+			wait += " " + g.Dot + " +" + itoa(q) + " queued"
 		}
 		lines = append(lines, render.Styled(wait, th.Subtle()))
 		lines = append(lines, render.Styled("Press Enter to open session and answer", th.Subtle()))
