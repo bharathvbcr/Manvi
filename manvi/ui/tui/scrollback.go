@@ -1270,6 +1270,29 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		s.barCol = -1
 		return 0
 	}
+	// Capture the top visible entry and intra-entry row offset before reflowing
+	// so manual scroll stays anchored across width changes.
+	anchorEntry := -1
+	anchorOffset := 0
+	if s.viewW > 0 && !s.follow && len(s.entries) > 0 {
+		prevLayout := s.layout
+		if len(prevLayout) == 0 {
+			prevLayout = s.rows(th, s.viewW)
+		}
+		idx := s.scroll
+		if s.dropped > 0 {
+			idx--
+		}
+		if idx >= 0 && idx < len(prevLayout) {
+			anchorEntry = prevLayout[idx].entry
+			if !prevLayout[idx].gap {
+				for j := idx - 1; j >= 0 && prevLayout[j].entry == anchorEntry && !prevLayout[j].gap; j-- {
+					anchorOffset++
+				}
+			}
+		}
+	}
+
 	body := r
 	s.retain(th.Name, r.W-1, r.W)
 	// A scrollbar column is reserved only when there is something to scroll,
@@ -1290,6 +1313,11 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 
 	if s.viewW > 0 && body.W != s.viewW {
 		s.sel.Clear()
+		if !s.follow && anchorEntry >= 0 {
+			if mapped, ok := anchorScrollRow(rows, anchorEntry, anchorOffset, s.dropped > 0); ok {
+				s.scroll = mapped
+			}
+		}
 	}
 	s.view, s.viewW = body, body.W
 	if s.follow {
@@ -1367,6 +1395,37 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		drawScrollbar(b, render.Rect{X: r.Right() - 1, Y: r.Y, W: 1, H: r.H}, s.scroll, r.H, total, th)
 	}
 	return total
+}
+
+// anchorScrollRow maps an entry index and intra-entry non-gap row offset into
+// rows after a width change, clamping offset to the entry's last row so a
+// wider reflow does not spill into the following entry.
+func anchorScrollRow(rows []rowRef, entry, offset int, hasDropped bool) (int, bool) {
+	first, last := -1, -1
+	for i := range rows {
+		if rows[i].gap {
+			continue
+		}
+		if rows[i].entry == entry {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		} else if first >= 0 {
+			break
+		}
+	}
+	if first < 0 {
+		return 0, false
+	}
+	target := first + offset
+	if target > last {
+		target = last
+	}
+	if hasDropped {
+		target++
+	}
+	return target, true
 }
 
 // drawScrollbar paints a proportional thumb.

@@ -440,6 +440,9 @@ func (a *App) key(binding string) []Effect {
 			if !v.Inspector.Open && v.Focus == CtxInspector {
 				v.Focus = CtxPrompt
 			}
+			if a.width > 0 && a.width < inspectorMinWidth {
+				a.setNotice("Inspector requires at least "+itoa(inspectorMinWidth)+" columns", StatusInfo)
+			}
 		}
 		return nil
 	case CmdToggleVerbose:

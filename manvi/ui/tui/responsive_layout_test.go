@@ -1,0 +1,292 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+)
+
+func TestResponsiveSessionTabBar(t *testing.T) {
+	th := unicodeDark()
+
+	makeViews := func(approvalIdx int) []*AgentView {
+		views := make([]*AgentView, 5)
+		for i := range views {
+			views[i] = NewAgentView("S"+itoa(i+1), "session-long-title-"+itoa(i+1))
+		}
+		if approvalIdx >= 0 {
+			views[approvalIdx].PushApproval(NewApprovalCard(ui.Request{
+				Rule:   "shell.exec",
+				Reason: "run command",
+			}, make(chan ui.Decision, 1)))
+		}
+		return views
+	}
+
+	cases := []struct {
+		name        string
+		width       int
+		active      int
+		approvalIdx int
+		wantHints   bool
+	}{
+		{name: "40cols_active0_hiddenApprovalEnd", width: 40, active: 0, approvalIdx: 4, wantHints: false},
+		{name: "40cols_active2_hiddenApprovalStart", width: 40, active: 2, approvalIdx: 0, wantHints: false},
+		{name: "40cols_active4_hiddenApprovalStart", width: 40, active: 4, approvalIdx: 0, wantHints: false},
+		{name: "50cols_active3_hiddenApprovalEnd", width: 50, active: 3, approvalIdx: 0, wantHints: false},
+		{name: "70cols_active4_noHints", width: 70, active: 4, approvalIdx: 0, wantHints: false},
+		{name: "132cols_wide_withHints", width: 132, active: 2, approvalIdx: -1, wantHints: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			views := makeViews(tc.approvalIdx)
+			b := render.NewBuffer(tc.width, 1)
+			refs := DrawSessionTabBar(b, b.Bounds(), th, views, tc.active, 0)
+			row := bufferString(b)
+
+			var activeRef *TabRef
+			for i := range refs {
+				if !refs[i].IsNewButton && refs[i].SessionIndex == tc.active {
+					activeRef = &refs[i]
+					break
+				}
+			}
+			if activeRef == nil {
+				t.Fatalf("width=%d active=%d: active tab not in TabRefs %+v (row=%q)", tc.width, tc.active, refs, row)
+			}
+			if activeRef.Rect.X < 0 || activeRef.Rect.Right() > tc.width || activeRef.Rect.W <= 0 {
+				t.Fatalf("width=%d: invalid active TabRef rect %+v", tc.width, activeRef.Rect)
+			}
+
+			// Active tab prefix "N:" must appear in the rendered row.
+			wantPrefix := itoa(tc.active+1) + ":"
+			if !strings.Contains(row, wantPrefix) {
+				t.Fatalf("width=%d active=%d: row %q missing active prefix %q", tc.width, tc.active, row, wantPrefix)
+			}
+
+			// At 40 columns with long titles, active title should be truncated cleanly.
+			if tc.width == 40 && !strings.Contains(row, "…") {
+				t.Fatalf("width=40: expected truncated title with ellipsis in %q", row)
+			}
+
+			// If the approval session is not rendered, overflow warning must surface.
+			if tc.approvalIdx >= 0 {
+				approvalRendered := false
+				for _, ref := range refs {
+					if !ref.IsNewButton && ref.SessionIndex == tc.approvalIdx {
+						approvalRendered = true
+						break
+					}
+				}
+				if !approvalRendered {
+					if !strings.Contains(row, "+") || !strings.Contains(row, th.Glyphs().Warn+"1") {
+						t.Fatalf("width=%d: hidden approval not surfaced in %q", tc.width, row)
+					}
+				}
+			}
+
+			hasHints := strings.Contains(row, "ctrl+t next")
+			if tc.width <= 70 && hasHints {
+				t.Fatalf("width=%d: hints must not render at <= 70 cols: %q", tc.width, row)
+			}
+			if tc.wantHints && !hasHints {
+				t.Fatalf("width=%d: expected hints on wide bar: %q", tc.width, row)
+			}
+		})
+	}
+}
+
+func TestResponsiveLiveThoughtFallbackAndInspectorToggle(t *testing.T) {
+	a, _ := newTestApp()
+	a.Theme = unicodeDark()
+	v := a.Current()
+	v.Scroll.StackWork = true
+	v.Inspector.Open = true
+
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	a.Dispatch(ActionEvent{
+		SessionID: "S1",
+		Event:     ui.Event{Kind: ui.KindReasoning, Text: "evaluating narrow layout fallback"},
+	})
+
+	// At 100 columns (< inspectorMinWidth=116), drawerRect is empty so the
+	// compact liveThoughtPreview strip must appear, while Inspector.Open stays true.
+	buf := drawAt(a, 100, 24)
+	frame := bufferString(buf)
+	if !strings.Contains(frame, "evaluating narrow layout fallback") {
+		t.Fatalf("100 cols: expected liveThoughtPreview strip when drawer is hidden:\n%s", frame)
+	}
+	if !v.Inspector.Open {
+		t.Fatal("100 cols: AgentView.Draw must keep v.Inspector.Open unchanged")
+	}
+
+	// Pressing ctrl+b at 100 columns must show a status notice about the
+	// 116-column minimum width and must not silence live reasoning.
+	key(a, "ctrl+b")
+	if !strings.Contains(a.notice, "116") {
+		t.Fatalf("ctrl+b at 100 cols: notice = %q, want mention of 116 columns", a.notice)
+	}
+	buf = drawAt(a, 100, 24)
+	frame = bufferString(buf)
+	if !strings.Contains(frame, "evaluating narrow layout fallback") {
+		t.Fatalf("ctrl+b at 100 cols: live reasoning was silenced:\n%s", frame)
+	}
+
+	// Widening to 132 columns restores the Inspector drawer when open.
+	v.Inspector.Open = true
+	buf = drawAt(a, 132, 24)
+	if v.Inspector.rect.Empty() {
+		t.Fatal("132 cols: expected Inspector drawer to restore after widening")
+	}
+	_ = buf
+}
+
+func TestResponsiveOverlayShortViewports(t *testing.T) {
+	items := []Item{
+		{Label: "Alpha", Value: "alpha"},
+		{Label: "Beta", Value: "beta"},
+		{Label: "Gamma", Value: "gamma"},
+		{Label: "Delta", Value: "delta"},
+		{Label: "Epsilon", Value: "epsilon"},
+	}
+
+	cases := []struct {
+		height       int
+		minListItems int
+	}{
+		{height: 7, minListItems: 1},
+		{height: 8, minListItems: 2},
+		{height: 10, minListItems: 2},
+		{height: 12, minListItems: 3},
+		{height: 14, minListItems: 4},
+		{height: 30, minListItems: 5},
+	}
+
+	for _, tc := range cases {
+		t.Run("H="+itoa(tc.height), func(t *testing.T) {
+			a, _ := newTestApp()
+			ov := NewOverlay(OverlayPalette, "Commands", items, true)
+			a.overlay = ov
+
+			buf := drawAt(a, 80, tc.height)
+			frame := bufferString(buf)
+
+			if ov.listRect.H < tc.minListItems {
+				t.Fatalf("H=%d: listRect.H = %d, want >= %d (overlayRect=%+v)", tc.height, ov.listRect.H, tc.minListItems, a.overlayRect)
+			}
+			for i := 0; i < tc.minListItems; i++ {
+				if !strings.Contains(frame, items[i].Label) {
+					t.Fatalf("H=%d: expected item %q in frame:\n%s", tc.height, items[i].Label, frame)
+				}
+				if got := ov.ItemAt(ov.listRect.X+2, ov.listRect.Y+i); got != i {
+					t.Fatalf("H=%d: ItemAt row %d = %d, want %d", tc.height, i, got, i)
+				}
+			}
+		})
+	}
+}
+
+func TestResponsiveOverlayCompleteAnchoring(t *testing.T) {
+	items := []Item{
+		{Label: "/help", Value: "/help"},
+		{Label: "/model", Value: "/model"},
+		{Label: "/theme", Value: "/theme"},
+		{Label: "/clear", Value: "/clear"},
+		{Label: "/compact", Value: "/compact"},
+		{Label: "/settings", Value: "/settings"},
+		{Label: "/sessions", Value: "/sessions"},
+		{Label: "/copy", Value: "/copy"},
+	}
+
+	cases := []struct {
+		name   string
+		height int
+		draft  string
+	}{
+		{name: "short12_singleline", height: 12, draft: "/"},
+		{name: "short12_multiline", height: 12, draft: "line1\nline2\n/"},
+		{name: "short8_singleline", height: 8, draft: "/"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := newTestApp()
+			v := a.Current()
+			v.Prompt.SetValue(tc.draft)
+			a.overlay = NewOverlay(OverlayComplete, "Slash Commands", items, false)
+
+			_ = drawAt(a, 80, tc.height)
+
+			composerTop := v.promptRect.Y - 1
+			if a.overlayRect.Bottom() > composerTop {
+				t.Fatalf("%s: OverlayComplete rect %+v overlaps composer frame top %d (promptRect=%+v)",
+					tc.name, a.overlayRect, composerTop, v.promptRect)
+			}
+			if a.overlayRect.Y < 0 {
+				t.Fatalf("%s: OverlayComplete Y=%d < 0", tc.name, a.overlayRect.Y)
+			}
+		})
+	}
+}
+
+func TestResponsiveScrollbackResizeAnchorsEntry(t *testing.T) {
+	th := unicodeDark()
+	s := NewScrollback()
+	for i := 0; i < 12; i++ {
+		s.Append(ui.Event{
+			Kind: ui.KindTurnStart,
+			Text: "prompt " + itoa(i),
+		})
+		s.Append(ui.Event{
+			Kind: ui.KindText,
+			Text: "ENTRY_" + itoa(i) + ": " + strings.Repeat("word ", 22),
+		})
+	}
+
+	// Draw at 100 columns first.
+	b100 := render.NewBuffer(100, 12)
+	s.Draw(b100, b100.Bounds(), th, true)
+
+	// Scroll up so entry K=8 sits at the top of the viewport.
+	const targetEntry = 8
+	targetRow := -1
+	for i, r := range s.layout {
+		if !r.gap && r.entry == targetEntry {
+			targetRow = i
+			break
+		}
+	}
+	if targetRow < 0 {
+		t.Fatalf("could not locate entry %d in initial layout", targetEntry)
+	}
+	s.scroll = targetRow
+	s.follow = false
+	s.Draw(b100, b100.Bounds(), th, true)
+
+	// Resize to 60 columns: entry K=8 must stay at the top of the viewport.
+	b60 := render.NewBuffer(60, 12)
+	s.Draw(b60, b60.Bounds(), th, true)
+	if s.follow {
+		t.Fatal("resize must not re-enable follow mode")
+	}
+	if s.scroll >= len(s.layout) || s.layout[s.scroll].entry != targetEntry {
+		gotEntry := -1
+		if s.scroll >= 0 && s.scroll < len(s.layout) {
+			gotEntry = s.layout[s.scroll].entry
+		}
+		t.Fatalf("after 100->60 resize: top visible entry = %d (scroll=%d), want %d", gotEntry, s.scroll, targetEntry)
+	}
+
+	// Resize back to 100 columns: entry K=8 must still stay at the top.
+	s.Draw(b100, b100.Bounds(), th, true)
+	if s.scroll >= len(s.layout) || s.layout[s.scroll].entry != targetEntry {
+		gotEntry := -1
+		if s.scroll >= 0 && s.scroll < len(s.layout) {
+			gotEntry = s.layout[s.scroll].entry
+		}
+		t.Fatalf("after 60->100 resize: top visible entry = %d (scroll=%d), want %d", gotEntry, s.scroll, targetEntry)
+	}
+}

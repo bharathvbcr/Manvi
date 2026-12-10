@@ -499,11 +499,37 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 	bg := th.BgRaised
 	b.Fill(r, ' ', render.Style{Fg: th.FgMuted, Bg: bg})
 
-	var tabs []TabRef
-	curX := r.X + 1
-	drawnCount := 0
-	hiddenApprovals := 0
+	if r.W <= 2 {
+		return nil
+	}
+	if active < 0 {
+		active = 0
+	} else if active >= len(views) {
+		active = len(views) - 1
+	}
 
+	// Right side hints are only shown on terminals wider than 70 columns.
+	dot := "  " + g.Dot + "  "
+	right := render.Styled("ctrl+t next"+dot+"ctrl+s switch"+dot+"ctrl+g all", render.Style{Fg: th.FgSubtle, Bg: bg})
+	rightW := right.Width()
+
+	usableW := r.W - 2 // 1 col left margin + 1 col right margin
+	hintReserve := 0
+	if r.W > 70 && usableW-(rightW+2) >= 24 {
+		hintReserve = rightW + 2
+	}
+	tabBudget := usableW - hintReserve
+
+	type tabSpec struct {
+		badge      string
+		badgeStyle render.Style
+		tabStyle   render.Style
+		title      string
+		chromeW    int // leading space + badge + trailing space
+		fullW      int
+	}
+	specs := make([]tabSpec, len(views))
+	totalFullW := 0
 	for i, v := range views {
 		selected := i == active
 		tabBg := bg
@@ -539,52 +565,202 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 		if v.Title != "" {
 			title = itoa(i+1) + ":" + v.Title
 		}
-		tabLine := render.Styled(" ", tabStyle).
-			Append(badge, badgeStyle).
-			Append(title+" ", tabStyle)
+		chromeW := 2 + render.StringWidth(badge)
+		fullW := chromeW + render.StringWidth(title)
+		specs[i] = tabSpec{
+			badge:      badge,
+			badgeStyle: badgeStyle,
+			tabStyle:   tabStyle,
+			title:      title,
+			chromeW:    chromeW,
+			fullW:      fullW,
+		}
+		totalFullW += fullW
+		if i > 0 {
+			totalFullW++
+		}
+	}
 
-		w := tabLine.Width()
-		if curX+w >= r.Right()-18 {
-			for j := i; j < len(views); j++ {
-				if views[j].Approval() != nil {
-					hiddenApprovals++
+	// overflowWidth computes the width of the "+N [⚠M]" overflow indicator (plus
+	// its leading 1-column gap) when only [start, end] are rendered.
+	overflowWidth := func(start, end int) (hidden, hiddenApprovals, width int) {
+		hidden = len(views) - (end - start + 1)
+		if hidden <= 0 {
+			return 0, 0, 0
+		}
+		for j, v := range views {
+			if j >= start && j <= end {
+				continue
+			}
+			if v.Approval() != nil {
+				hiddenApprovals++
+			}
+		}
+		ov := "+" + itoa(hidden)
+		if hiddenApprovals > 0 {
+			ov += " " + g.Warn + itoa(hiddenApprovals)
+		}
+		return hidden, hiddenApprovals, 1 + render.StringWidth(ov)
+	}
+
+	start, end := 0, len(views)-1
+	widths := make([]int, len(views))
+	if totalFullW <= tabBudget {
+		for i := range specs {
+			widths[i] = specs[i].fullW
+		}
+	} else {
+		// Window around active and truncate long titles before dropping tabs.
+		const targetCap = 14
+		cappedW := func(i int) int {
+			if specs[i].fullW < targetCap {
+				return specs[i].fullW
+			}
+			return targetCap
+		}
+		start, end = active, active
+		// Expand alternating right and left around active while each additional
+		// tab (at capped width) plus the remaining overflow badge fits.
+		for step := 0; start > 0 || end < len(views)-1; step++ {
+			grew := false
+			tryExpand := func(ns, ne int) bool {
+				_, _, ovW := overflowWidth(ns, ne)
+				need := 0
+				for k := ns; k <= ne; k++ {
+					need += cappedW(k)
+					if k > ns {
+						need++
+					}
+				}
+				if need+ovW <= tabBudget {
+					start, end = ns, ne
+					return true
+				}
+				return false
+			}
+			if step%2 == 0 {
+				if end+1 < len(views) && tryExpand(start, end+1) {
+					grew = true
+				} else if start-1 >= 0 && tryExpand(start-1, end) {
+					grew = true
+				}
+			} else {
+				if start-1 >= 0 && tryExpand(start-1, end) {
+					grew = true
+				} else if end+1 < len(views) && tryExpand(start, end+1) {
+					grew = true
 				}
 			}
-			break
+			if !grew {
+				break
+			}
 		}
 
+		_, _, ovW := overflowWidth(start, end)
+		availForTabs := tabBudget - ovW
+		if availForTabs < 1 {
+			availForTabs = tabBudget
+		}
+		used := 0
+		for k := start; k <= end; k++ {
+			widths[k] = cappedW(k)
+			used += widths[k]
+			if k > start {
+				used++
+			}
+		}
+		if used > availForTabs {
+			// Single active tab exceeds remaining width: shrink to fit.
+			widths[active] = max(1, availForTabs)
+		} else if slack := availForTabs - used; slack > 0 {
+			// Give leftover budget back toward untruncated titles, active first.
+			grow := func(k int) {
+				if slack <= 0 {
+					return
+				}
+				want := specs[k].fullW - widths[k]
+				if want <= 0 {
+					return
+				}
+				if want > slack {
+					want = slack
+				}
+				widths[k] += want
+				slack -= want
+			}
+			grow(active)
+			for d := 1; slack > 0 && (active-d >= start || active+d <= end); d++ {
+				if active+d <= end {
+					grow(active + d)
+				}
+				if active-d >= start {
+					grow(active - d)
+				}
+			}
+		}
+	}
+
+	ellipsis := "…"
+	if !th.Unicode {
+		ellipsis = "..."
+	}
+
+	var tabs []TabRef
+	curX := r.X + 1
+	for i := start; i <= end; i++ {
+		sp := specs[i]
+		title := sp.title
+		maxTitleW := widths[i] - sp.chromeW
+		if maxTitleW < 1 {
+			title = ""
+		} else if render.StringWidth(title) > maxTitleW {
+			title = render.TruncateWidth(title, maxTitleW, ellipsis)
+		}
+		tabLine := render.Styled(" ", sp.tabStyle).
+			Append(sp.badge, sp.badgeStyle).
+			Append(title+" ", sp.tabStyle).
+			Truncate(widths[i])
+
+		w := tabLine.Width()
+		if curX+w > r.Right() {
+			break
+		}
 		tabRect := render.Rect{X: curX, Y: r.Y, W: w, H: 1}
 		tabLine.Draw(b, curX, r.Y)
 		tabs = append(tabs, TabRef{SessionIndex: i, Rect: tabRect})
 		curX += w + 1
-		drawnCount++
 	}
 
 	// Never drop overflow tabs silently: show +N overflow and surface any
 	// off-screen session waiting on human approval.
-	if hidden := len(views) - drawnCount; hidden > 0 && curX < r.Right()-6 {
+	hidden, hiddenApprovals, _ := overflowWidth(start, end)
+	if hidden > 0 && curX < r.Right()-1 {
 		ov := render.Styled("+"+itoa(hidden), render.Style{Fg: th.FgMuted, Bg: bg})
 		if hiddenApprovals > 0 {
 			ov = ov.Append(" "+g.Warn+itoa(hiddenApprovals), render.Style{Fg: th.Danger, Bg: bg, Attrs: render.Bold})
 		}
-		ov.Truncate(r.Right()-curX-1).Draw(b, curX, r.Y)
+		ov = ov.Truncate(r.Right() - curX - 1)
+		ov.Draw(b, curX, r.Y)
 		curX += ov.Width() + 1
 	}
 
 	// "+ New" tab button
 	newW := 7
-	if curX+newW < r.Right()-24 {
+	newLimit := r.Right() - 1
+	if hintReserve > 0 {
+		newLimit = r.Right() - hintReserve
+	}
+	if curX+newW <= newLimit {
 		newRect := render.Rect{X: curX, Y: r.Y, W: newW, H: 1}
 		render.Styled(" + ", render.Style{Fg: th.Accent, Bg: bg, Attrs: render.Bold}).
 			Append("New ", render.Style{Fg: th.FgSubtle, Bg: bg}).Draw(b, curX, r.Y)
 		tabs = append(tabs, TabRef{IsNewButton: true, Rect: newRect})
+		curX += newW + 1
 	}
 
 	// Right side hints, written as the shortcut bar writes its own.
-	dot := "  " + g.Dot + "  "
-	right := render.Styled("ctrl+t next"+dot+"ctrl+s switch"+dot+"ctrl+g all", render.Style{Fg: th.FgSubtle, Bg: bg})
-	if r.W > 70 && r.Right()-right.Width()-1 > curX+newW {
-		right.Draw(b, r.Right()-right.Width()-1, r.Y)
+	if r.W > 70 && r.Right()-rightW-1 >= curX {
+		right.Draw(b, r.Right()-rightW-1, r.Y)
 	}
 
 	return tabs
