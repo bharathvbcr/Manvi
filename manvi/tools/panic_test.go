@@ -173,3 +173,38 @@ func TestThePipelineKeepsGatingAfterAPanic(t *testing.T) {
 		t.Fatalf("the tool body ran %d time(s); no call was ever approved", ran.Load())
 	}
 }
+
+// A panicking scrubber must not hand back the raw result. The scrubber is the
+// last pass over a result, so a panic there is caught by Run's outer backstop
+// and fails closed rather than returning text that was never scrubbed.
+func TestAPanickingScrubberDoesNotLeakTheRawResult(t *testing.T) {
+	r := NewRegistry(bus.New())
+	if err := r.Register(Tool{
+		Schema: llm.ToolSchema{Name: "read_secret", Description: "d"},
+		Handler: func(context.Context, Call) Result {
+			return Result{Text: "AKIA_SUPER_SECRET_TOKEN"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.SetScrubber(func(string) string {
+		panic("the scrubber blew up")
+	})
+
+	result, err := r.Run(context.Background(), Call{ID: "1", Name: "read_secret"})
+	if err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	if strings.Contains(result.Text, "AKIA_SUPER_SECRET_TOKEN") {
+		t.Fatal("unredacted output was returned after the scrubber panicked")
+	}
+	if !result.IsError {
+		t.Fatalf("a panicking scrubber produced a success: %+v", result)
+	}
+	if !result.Qualified() {
+		t.Error("the result is not qualified, so nothing records that scrubbing did not run")
+	}
+	if result.PipelinePanic == "" {
+		t.Error("PipelinePanic was empty after scrubber panic")
+	}
+}

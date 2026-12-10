@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -12,6 +11,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
@@ -666,38 +666,22 @@ func isValidURIScheme(s string) bool {
 // gateMCPAccess runs one MCP operation through the command gate and returns the
 // settled decision, or the refusal to hand back unchanged.
 //
-// Shared by the two resource tools so they cannot drift into two different
-// answers for the same question. mcp_call_tool keeps its own copy of this
-// sequence only because its refusal text names the tool as well as the server.
+// Shared by all MCP tools (tool calls, tool listing, resource listing, and
+// resource reading) so they cannot drift into different answers for the same
+// policy question.
 func (r *Registry) gateMCPAccess(ctx context.Context, verb, target string) (policy.Decision, *tools.Result) {
-	task, refusal := r.authorisingTask(ctx, verb)
-	if refusal != nil {
-		return policy.Decision{}, refusal
-	}
-	// A gate that is not there does not mean an operation that is permitted.
-	// This is an error result, not a pass — see unavailable.
-	if r.deps.Gate == nil {
-		res := unavailable("MCP resource policy decision",
-			errors.New("this harness was built without a policy gate, so nothing was read"))
-		return policy.Decision{}, &res
-	}
-	decision, err := r.deps.Gate.EvaluateCommand(target, task)
-	if err != nil {
-		res := unavailable("MCP resource policy decision", err)
-		return policy.Decision{}, &res
-	}
-	if decision.Blocked() {
+	return r.evaluateGate(ctx, gateSpec{
+		verb:       verb,
+		what:       "MCP policy decision",
+		nilGateErr: "this harness was built without a policy gate, so the MCP operation was not permitted",
+		evaluate: func(task *dc.Task) (policy.Decision, error) {
+			return r.deps.Gate.EvaluateCommand(target, task)
+		},
 		// The subject is the operation the human is being asked to clear, not
 		// the decision's own target: an approval card naming something other
 		// than what will run is not consent.
-		escalated, ok := r.escalate(ctx, decision, target)
-		if !ok {
-			res := r.refusal(decision)
-			return policy.Decision{}, &res
-		}
-		decision = escalated
-	}
-	return decision, nil
+		escalateSubject: func(policy.Decision) string { return target },
+	})
 }
 
 func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Result {
@@ -767,31 +751,10 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		}
 	}
 
-	task, refusal := r.authorisingTask(ctx, "calling an MCP tool")
-	if refusal != nil {
-		return *refusal
-	}
-
-	// A gate that is not there does not mean a call that is permitted. This is
-	// an error result, not a pass — see unavailable.
-	if r.deps.Gate == nil {
-		return unavailable("MCP tool policy decision",
-			errors.New("this harness was built without a policy gate, so the call was not made"))
-	}
-	decision, err := r.deps.Gate.EvaluateCommand(mcpToolTarget(args.ServerName, args.ToolName), task)
-	if err != nil {
-		return unavailable("MCP tool policy decision", err)
-	}
-	if decision.Blocked() {
-		// The subject is the operation the human is being asked to clear, not
-		// the decision's own target: an approval card that names something
-		// other than what will run is not consent.
-		escalated, ok := r.escalate(ctx, decision,
-			mcpToolTarget(args.ServerName, args.ToolName))
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
+	decision, refused := r.gateMCPAccess(ctx, "calling an MCP tool",
+		mcpToolTarget(args.ServerName, args.ToolName))
+	if refused != nil {
+		return *refused
 	}
 
 	res, err := mgr.CallTool(ctx, args.ServerName, args.ToolName, toolArgs)

@@ -1518,6 +1518,15 @@ func stagePanic(stage string, panicked any) Result {
 func (r *Registry) Run(ctx context.Context, call Call) (result Result, err error) {
 	// Approval must examine a snapshot, not caller-owned mutable JSON bytes.
 	call.Arguments = append(json.RawMessage(nil), call.Arguments...)
+	// Outer backstop: if escaping or scrubbing below itself panics, fail closed
+	// and never hand back the raw, unredacted output. It runs after the deferred
+	// function below, so it is the last word on what leaves this function.
+	defer func() {
+		if panicked := recover(); panicked != nil {
+			result = stagePanic("tool", panicked)
+			err = nil
+		}
+	}()
 	defer func() {
 		// A backstop for anything the per-stage recoveries below do not cover
 		// — the bus itself, or a panic raised while building a refusal. It

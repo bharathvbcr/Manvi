@@ -2,6 +2,7 @@ package devcouncil
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -32,6 +33,114 @@ func (r *Registry) currentTask(ctx context.Context) (*dc.Task, error) {
 		return nil, fmt.Errorf("task %s is held but has no record", state.TaskID)
 	}
 	return task.Domain(), nil
+}
+
+// gateSpec describes one policy-gated DevCouncil operation routed through
+// evaluateGate / runGated.
+type gateSpec struct {
+	// verb names the operation in lease-invalid messages (e.g. "writing",
+	// "deleting", "running commands"). Ignored when skipLeaseCheck is true.
+	verb string
+	// skipLeaseCheck uses currentTask instead of authorisingTask (used by
+	// readFile, which is judged without requiring a lease).
+	skipLeaseCheck bool
+	// what describes the decision for unavailable(...) error messages.
+	what string
+	// nilGateErr customizes the fail-closed error when r.deps.Gate == nil.
+	nilGateErr string
+	// allowNilGate permits evaluate to run when r.deps.Gate == nil (used only
+	// by authoriseArtifactWrite, which handles a nil gate explicitly).
+	allowNilGate bool
+	// beforeEvaluate runs after lease verification and before evaluate (for
+	// example, pinWriteTarget in writeFile and patchFile before any approval
+	// prompt). Returning a non-nil result aborts immediately.
+	beforeEvaluate func() *tools.Result
+	// evaluate computes the policy decision for task.
+	evaluate func(task *dc.Task) (policy.Decision, error)
+	// previewOnly returns the decision without escalating or refusing (used by
+	// policyCheck).
+	previewOnly bool
+	// escalateSubject, when non-nil, enables human approval escalation for a
+	// blocked decision using the concrete operation string it returns.
+	escalateSubject func(policy.Decision) string
+	// afterEscalate runs only when a blocked decision was cleared by human
+	// escalation (for example, gate.EvaluateRedirects in execCommand).
+	// Returning a non-nil result refuses the call.
+	afterEscalate func(task *dc.Task, decision policy.Decision) *tools.Result
+}
+
+// evaluateGate is the single gating path for DevCouncil handlers: lease
+// verification, optional pre-gate hook (such as TOCTOU target pinning),
+// nil-gate fail-closed check, policy evaluation, optional human escalation,
+// optional post-escalation hook (such as redirect evaluation), and refusal
+// formatting.
+func (r *Registry) evaluateGate(ctx context.Context, spec gateSpec) (policy.Decision, *tools.Result) {
+	var task *dc.Task
+	if spec.skipLeaseCheck {
+		task, _ = r.currentTask(ctx)
+	} else {
+		var refusal *tools.Result
+		task, refusal = r.authorisingTask(ctx, spec.verb)
+		if refusal != nil {
+			return policy.Decision{}, refusal
+		}
+	}
+
+	if spec.beforeEvaluate != nil {
+		if aborted := spec.beforeEvaluate(); aborted != nil {
+			return policy.Decision{}, aborted
+		}
+	}
+
+	what := spec.what
+	if what == "" {
+		what = "policy decision"
+	}
+	if !spec.allowNilGate && r.deps.Gate == nil {
+		msg := spec.nilGateErr
+		if msg == "" {
+			msg = "this harness was built without a policy gate"
+		}
+		res := unavailable(what, errors.New(msg))
+		return policy.Decision{}, &res
+	}
+
+	decision, err := spec.evaluate(task)
+	if err != nil {
+		res := unavailable(what, err)
+		return policy.Decision{}, &res
+	}
+	if spec.previewOnly {
+		return decision, nil
+	}
+	if decision.Blocked() {
+		if spec.escalateSubject == nil {
+			res := r.refusal(decision)
+			return policy.Decision{}, &res
+		}
+		escalated, ok := r.escalate(ctx, decision, spec.escalateSubject(decision))
+		if !ok {
+			res := r.refusal(decision)
+			return policy.Decision{}, &res
+		}
+		decision = escalated
+		if spec.afterEscalate != nil {
+			if refused := spec.afterEscalate(task, decision); refused != nil {
+				return policy.Decision{}, refused
+			}
+		}
+	}
+	return decision, nil
+}
+
+// runGated evaluates spec via evaluateGate and, when permitted, runs body and
+// annotates its result with the settled policy decision.
+func (r *Registry) runGated(ctx context.Context, spec gateSpec, body func(policy.Decision) tools.Result) tools.Result {
+	decision, refused := r.evaluateGate(ctx, spec)
+	if refused != nil {
+		return *refused
+	}
+	return annotate(body(decision), decision)
 }
 
 func (r *Registry) policyCheck(ctx context.Context, call tools.Call) tools.Result {
@@ -69,13 +178,16 @@ func (r *Registry) policyCheck(ctx context.Context, call tools.Call) tools.Resul
 	// devcouncil_checkout_task, a tool that profile had removed. An agent that
 	// checked before writing was told the work was impossible; one that skipped
 	// the check wrote the file.
-	task, refusal := r.authorisingTask(ctx, "checking a write")
-	if refusal != nil {
-		return *refusal
-	}
-	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, op)
-	if err != nil {
-		return unavailable("policy decision", err)
+	decision, refused := r.evaluateGate(ctx, gateSpec{
+		verb:        "checking a write",
+		what:        "policy decision",
+		previewOnly: true,
+		evaluate: func(task *dc.Task) (policy.Decision, error) {
+			return r.deps.Gate.EvaluateWrite(args.Path, task, op)
+		},
+	})
+	if refused != nil {
+		return *refused
 	}
 	return ok(r.decisionPayload(decision))
 }

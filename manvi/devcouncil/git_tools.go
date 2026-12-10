@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -686,21 +687,16 @@ type gitRunOptions struct {
 }
 
 func (r *Registry) gatedGit(ctx context.Context, verb, commandLine string, argv []string, extra map[string]any, opts gitRunOptions) tools.Result {
-	task, refusal := r.authorisingTask(ctx, verb)
-	if refusal != nil {
-		return *refusal
-	}
-
-	decision, err := r.deps.Gate.EvaluateCommand(commandLine, task)
-	if err != nil {
-		return unavailable("command policy decision", err)
-	}
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, commandLine)
-		if !ok {
-			return r.refusal(decision)
-		}
-		decision = escalated
+	decision, refused := r.evaluateGate(ctx, gateSpec{
+		verb: verb,
+		what: "command policy decision",
+		evaluate: func(task *dc.Task) (policy.Decision, error) {
+			return r.deps.Gate.EvaluateCommand(commandLine, task)
+		},
+		escalateSubject: func(policy.Decision) string { return commandLine },
+	})
+	if refused != nil {
+		return *refused
 	}
 
 	// The same construction site as every read-side git child, so the paths

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
@@ -86,47 +87,46 @@ const artifactStoreScope = "scope.artifact_store"
 //
 // The second is the record, which is artifactStoreScope above.
 func (r *Registry) authoriseArtifactWrite(ctx context.Context, verb string) (policy.Decision, *tools.Result) {
-	task, refusal := r.authorisingTask(ctx, verb)
-	if refusal != nil {
-		return policy.Decision{}, refusal
-	}
-	if task != nil {
-		return policy.Decision{
-			Action: policy.Allow, Rule: policy.RuleNone, Severity: policy.None,
-			Reason:   "The artifact store confines this write to " + artifactDir + ".",
-			Target:   artifactDir,
-			TaskID:   task.ID,
-			Degraded: []string{artifactStoreScope},
-		}, nil
-	}
+	return r.evaluateGate(ctx, gateSpec{
+		verb:         verb,
+		what:         "the file gate mode",
+		allowNilGate: true,
+		evaluate: func(task *dc.Task) (policy.Decision, error) {
+			if task != nil {
+				return policy.Decision{
+					Action: policy.Allow, Rule: policy.RuleNone, Severity: policy.None,
+					Reason:   "The artifact store confines this write to " + artifactDir + ".",
+					Target:   artifactDir,
+					TaskID:   task.ID,
+					Degraded: []string{artifactStoreScope},
+				}, nil
+			}
 
-	d := policy.Decision{
-		Action: policy.Deny, Rule: policy.RuleNoTask, Severity: policy.SeverityOf(policy.RuleNoTask),
-		Reason: "No task is checked out, so an artifact written now records work nothing can attribute. " +
-			"Call devcouncil_checkout_task first.",
-		Target:   artifactDir,
-		Degraded: []string{artifactStoreScope},
-	}
-	if r.deps.Gate == nil || r.deps.Gate.Flags == nil {
-		// The mode could not be resolved, so it cannot have said "off". A
-		// demotion that could not be checked must never resolve the same way as
-		// one that was checked and applied.
-		res := r.refusal(d)
-		return d, &res
-	}
-	mode, origin, err := flags.EffectiveGateMode(r.deps.Gate.Flags, flags.PolicyFileMode)
-	if err != nil {
-		res := unavailable("the file gate mode", err)
-		return d, &res
-	}
-	switch mode {
-	case flags.ModeAdvisory, flags.ModeOff:
-		d.Action = policy.Allow
-		d.Demoted = fmt.Sprintf("%s=%s (%s)", flags.PolicyFileMode, mode, origin)
-		return d, nil
-	}
-	res := r.refusal(d)
-	return d, &res
+			d := policy.Decision{
+				Action: policy.Deny, Rule: policy.RuleNoTask, Severity: policy.SeverityOf(policy.RuleNoTask),
+				Reason: "No task is checked out, so an artifact written now records work nothing can attribute. " +
+					"Call devcouncil_checkout_task first.",
+				Target:   artifactDir,
+				Degraded: []string{artifactStoreScope},
+			}
+			if r.deps.Gate == nil || r.deps.Gate.Flags == nil {
+				// The mode could not be resolved, so it cannot have said "off". A
+				// demotion that could not be checked must never resolve the same way as
+				// one that was checked and applied.
+				return d, nil
+			}
+			mode, origin, err := flags.EffectiveGateMode(r.deps.Gate.Flags, flags.PolicyFileMode)
+			if err != nil {
+				return d, err
+			}
+			switch mode {
+			case flags.ModeAdvisory, flags.ModeOff:
+				d.Action = policy.Allow
+				d.Demoted = fmt.Sprintf("%s=%s (%s)", flags.PolicyFileMode, mode, origin)
+			}
+			return d, nil
+		},
+	})
 }
 
 func (r *Registry) getArtifactStore() (*artifacts.Store, error) {
