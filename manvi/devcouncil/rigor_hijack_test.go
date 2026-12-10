@@ -2,17 +2,22 @@ package devcouncil
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 )
 
 func TestGapsFromMapsRunnerHijackAsBlockingSecurityAction(t *testing.T) {
-	gaps, actions := gapsFrom("TASK-HIJACK", &rigorResult{
+	gaps, actions := gapsFrom("TASK-HIJACK", &dcverify.Result{
 		OK:    true,
 		Files: 1,
-		Findings: []Finding{{
+		Findings: []dcverify.Finding{{
 			Gate:     "runner_hijack",
 			Severity: "blocking",
 			Path:     "tests/conftest.py",
@@ -30,10 +35,10 @@ func TestGapsFromMapsRunnerHijackAsBlockingSecurityAction(t *testing.T) {
 }
 
 func TestGapsFromMapsLeanTCBAsBlockingSecurityAction(t *testing.T) {
-	gaps, actions := gapsFrom("TASK-LEAN", &rigorResult{
+	gaps, actions := gapsFrom("TASK-LEAN", &dcverify.Result{
 		OK:    true,
 		Files: 1,
-		Findings: []Finding{{
+		Findings: []dcverify.Finding{{
 			Gate:     "lean_tcb",
 			Severity: "blocking",
 			Path:     "specs/Proof.lean",
@@ -216,7 +221,10 @@ func TestRunRigorDegradationNamesEveryOwnedGate(t *testing.T) {
 	if len(degraded) != 1 {
 		t.Fatalf("want one degradation, got %v", degraded)
 	}
-	for _, gate := range []string{"secret_scan", "stub_detection", "diff_coverage", "runner_hijack", "lean_tcb"} {
+	for _, gate := range []string{
+		"secret_scan", "stub_detection", "diff_coverage", "runner_hijack",
+		"lean_tcb", "assert_free_test", "skipped_test", "substance",
+	} {
 		if !strings.Contains(degraded[0], gate) {
 			t.Errorf("degradation %q omits gate %s", degraded[0], gate)
 		}
@@ -241,7 +249,7 @@ func TestGapsFromUsesDevCouncilWording(t *testing.T) {
 		{"lean_tcb", "", 0, "Replace the Lean 4 TCB soundness hole, metaprogramming escape, or non-standard axiom/extern hook in the affected file with a kernel- and lean4checker-verified proof, then re-verify."},
 		{"some_future_gate", "a/x.go", 1, "the verifier's own message"},
 	} {
-		_, actions := gapsFrom("T", &rigorResult{Findings: []Finding{
+		_, actions := gapsFrom("T", &dcverify.Result{Findings: []dcverify.Finding{
 			{Gate: tc.gate, Severity: "blocking", Path: tc.path, Line: tc.line, Message: "the verifier's own message"},
 		}})
 		if len(actions) != 1 || actions[0].Action != tc.want {
@@ -318,5 +326,115 @@ func TestLeanFilesInDiffCountsDistinctPaths(t *testing.T) {
 	diff := leanDiff(2) + "diff --git a/specs/S0.lean b/specs/S0.lean\n+++ b/specs/S0.lean\ndiff --git a/x.go b/x.go\n+++ b/x.go\n+++ /dev/null\n"
 	if got := leanFilesInDiff(diff); got != 2 {
 		t.Fatalf("leanFilesInDiff = %d, want 2", got)
+	}
+}
+
+func TestRigorRejectsNewlineInPlannedPathBeforeExec(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stand-in")
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	bin := writeScript(t, dir, "dcverify", "touch '"+marker+"'\nexit 0\n")
+
+	for _, bad := range []string{"src/a\nb.go", "src/a\rb.go"} {
+		res, err := rigorClient{Binary: bin}.run(t.Context(), "", []string{bad}, "")
+		if err == nil || res != nil {
+			t.Fatalf("planned=%q: got (%v, %v), want error and nil result", bad, res, err)
+		}
+		if !strings.Contains(err.Error(), "line break") {
+			t.Errorf("planned=%q: err = %q, want mention of line break", bad, err)
+		}
+		if _, statErr := os.Stat(marker); statErr == nil {
+			t.Fatalf("planned=%q: dcverify was executed despite invalid planned path", bad)
+		}
+	}
+}
+
+func TestRigorRedactsMalformedStdoutAndCapsStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stand-in")
+	}
+	dir := t.TempDir()
+
+	// Malformed stdout on exit 0 must not echo raw stdout bytes.
+	secret := "SUPER_SECRET_DIFF_LINE_987654321"
+	binStdout := writeScript(t, dir, "dcverify-stdout", "cat >/dev/null\nprintf '%s' '"+secret+"'\n")
+	_, err := rigorClient{Binary: binStdout}.run(t.Context(), "", nil, "")
+	if err == nil {
+		t.Fatal("expected parse error for malformed stdout")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("error leaked raw stdout: %q", err)
+	}
+	if !strings.Contains(err.Error(), "bytes on stdout") {
+		t.Errorf("error = %q, want byte count on stdout", err)
+	}
+
+	// Long stderr on non-zero exit must be capped at 512 bytes.
+	tail := "UNIQUE_TAIL_MARKER_PAST_512"
+	pad := strings.Repeat("x", 600)
+	binStderr := writeScript(t, dir, "dcverify-stderr",
+		"cat >/dev/null\nprintf '%s%s\\n' '"+pad+"' '"+tail+"' >&2\nexit 2\n")
+	_, err = rigorClient{Binary: binStderr}.run(t.Context(), "", nil, "")
+	if err == nil {
+		t.Fatal("expected error for failing verifier")
+	}
+	if strings.Contains(err.Error(), tail) {
+		t.Errorf("error did not cap stderr at 512 bytes: %q", err)
+	}
+}
+
+func TestRigorRejectsPostDecodeValidationViolationsBeforeGapsFrom(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stand-in")
+	}
+	const validSub = `"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}`
+	cases := []struct {
+		name string
+		json string
+		want string
+	}{
+		{
+			name: "traversal path",
+			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"../outside.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],` + validSub + `}`,
+			want: "climbs out",
+		},
+		{
+			name: "unknown gate",
+			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"unknown_gate","severity":"blocking","strength":"derived","path":"src/a.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],` + validSub + `}`,
+			want: "cannot map to a gap",
+		},
+		{
+			name: "unknown severity",
+			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"warning","strength":"derived","path":"src/a.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],` + validSub + `}`,
+			want: "severity",
+		},
+		{
+			name: "unrequested coverage gaps",
+			json: `{"ok":true,"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go","added_lines":2,"uncovered_lines":[1]}],"coverage_skipped_by_type":[],` + validSub + `}`,
+			want: "without a coverage profile",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := writeScript(t, t.TempDir(), "dcverify", "cat >/dev/null\nprintf '%s\\n' '"+tc.json+"'\n")
+			r := &Registry{}
+			r.deps.VerifierBinary = bin
+			gaps, actions, degraded := r.runRigor(t.Context(), "", nil, "TASK-VAL")
+			if len(gaps) != 1 || gaps[0].Type != gapRigorDidNotRun || !gaps[0].Blocking {
+				t.Fatalf("gaps = %+v, want one blocking %s gap", gaps, gapRigorDidNotRun)
+			}
+			if !strings.Contains(gaps[0].Detail, tc.want) {
+				t.Errorf("gap detail = %q, want %q", gaps[0].Detail, tc.want)
+			}
+			if len(actions) != 1 || actions[0].Category != "fix_environment" || actions[0].File != "" {
+				t.Errorf("actions = %+v, want only fix_environment with no forwarded finding path", actions)
+			}
+			if len(degraded) != 1 || !strings.Contains(degraded[0], tc.want) {
+				t.Errorf("degraded = %v, want mention of %q", degraded, tc.want)
+			}
+		})
 	}
 }

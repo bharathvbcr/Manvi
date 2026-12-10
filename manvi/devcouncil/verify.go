@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -242,7 +243,7 @@ const coverageUnmeasuredNote = "diff_coverage: no coverage file was supplied, so
 // result. A verifier that cannot be reached, a diff that cannot be parsed, and
 // a diff that is genuinely clean would otherwise all produce the same report.
 func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, taskID string) ([]Gap, []NextAction, []string) {
-	const owned = "secret_scan, stub_detection, diff_coverage, runner_hijack, lean_tcb"
+	owned := strings.Join(dcverify.OwnedGates(), ", ")
 	var degraded []string
 
 	client := rigorClient{Binary: r.deps.VerifierBinary, Root: r.deps.Root}

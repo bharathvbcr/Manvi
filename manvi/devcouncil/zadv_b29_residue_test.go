@@ -1,6 +1,9 @@
 package devcouncil
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"regexp"
@@ -8,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 )
 
 // pinnedDevCouncil is the archive go.mod's replace directive points at, seen
@@ -215,34 +220,140 @@ func TestAdvB29ResidueDevCouncilTableRowsAreArithmeticallyRight(t *testing.T) {
 	}
 }
 
-// Attack 2: which code reaches DevCouncil's Client (step+60s) instead of
-// rigorClient. Nothing under manvi/ may import dc/dcverify, or a caller could
-// get the shorter deadline and be killed mid-sequence.
+// Attack 2: every dcverify.Client call under manvi/ must route through
+// rigorClient with childenv.Inherit() and the multi-file Lean deadline from
+// c.deadline(...). Other packages may import dcverify only for metadata such as
+// OwnedGates(), never to construct or invoke a dcverify.Client that would
+// bypass rigorClient.deadline or inherit provider credentials.
 func TestAdvB29ResidueNoCallerReachesDevCouncilDcverifyClient(t *testing.T) {
-	var hits []string
+	const dcverifyImport = "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	tree := os.DirFS("..")
+	fset := token.NewFileSet()
+	checkedRigor := false
+
 	err := fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || !strings.HasSuffix(p, ".go") {
+		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
 			return nil
 		}
 		raw, rerr := fs.ReadFile(tree, p)
 		if rerr != nil {
 			return rerr
 		}
-		if strings.Contains(string(raw), "go_orchestrator/dc/dcverify\"") {
-			hits = append(hits, p)
+		file, perr := parser.ParseFile(fset, p, raw, 0)
+		if perr != nil {
+			return perr
+		}
+		alias := ""
+		for _, imp := range file.Imports {
+			if strings.Trim(imp.Path.Value, `"`) == dcverifyImport {
+				if imp.Name != nil {
+					alias = imp.Name.Name
+				} else {
+					alias = "dcverify"
+				}
+				break
+			}
+		}
+		if alias == "" {
+			return nil
+		}
+
+		// Inspect every function body for dcverify.Client construction / calls.
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			var constructsClient, callsCheck, setsChildEnv, callsDeadline, setsReqTimeout bool
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.CallExpr:
+					if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+						if id, ok := sel.X.(*ast.Ident); ok && id.Name == alias && sel.Sel.Name == "New" {
+							constructsClient = true
+						}
+						if sel.Sel.Name == "Check" {
+							callsCheck = true
+							for _, arg := range node.Args {
+								if lit, ok := arg.(*ast.CompositeLit); ok {
+									for _, elt := range lit.Elts {
+										if kv, ok := elt.(*ast.KeyValueExpr); ok {
+											if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Timeout" {
+												setsReqTimeout = true
+											}
+										}
+									}
+								}
+							}
+						}
+						if sel.Sel.Name == "deadline" {
+							callsDeadline = true
+						}
+					}
+				case *ast.CompositeLit:
+					if sel, ok := node.Type.(*ast.SelectorExpr); ok {
+						if id, ok := sel.X.(*ast.Ident); ok && id.Name == alias && sel.Sel.Name == "Client" {
+							constructsClient = true
+							for _, elt := range node.Elts {
+								if kv, ok := elt.(*ast.KeyValueExpr); ok {
+									if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Env" && isChildenvInheritCall(kv.Value) {
+										setsChildEnv = true
+									}
+								}
+							}
+						}
+					}
+				case *ast.AssignStmt:
+					for i, lhs := range node.Lhs {
+						if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "Env" && i < len(node.Rhs) {
+							if isChildenvInheritCall(node.Rhs[i]) {
+								setsChildEnv = true
+							}
+						}
+					}
+				}
+				return true
+			})
+
+			if !constructsClient && !callsCheck {
+				continue
+			}
+			if p != "devcouncil/rigor.go" {
+				t.Errorf("%s (%s): constructs or invokes dcverify.Client outside devcouncil/rigor.go", p, fn.Name.Name)
+				continue
+			}
+			checkedRigor = true
+			if !setsChildEnv {
+				t.Errorf("%s (%s): dcverify.Client does not set Env = childenv.Inherit()", p, fn.Name.Name)
+			}
+			if callsCheck && (!callsDeadline || !setsReqTimeout) {
+				t.Errorf("%s (%s): dcverify.Client.Check must compute the Lean deadline via deadline() and pass Request.Timeout", p, fn.Name.Name)
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) != 0 {
-		t.Errorf("these files import DevCouncil's dcverify client and bypass rigorClient.deadline: %v", hits)
+	if !checkedRigor {
+		t.Fatal("expected devcouncil/rigor.go to construct and invoke dcverify.Client")
 	}
+}
+
+func isChildenvInheritCall(expr ast.Expr) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == "childenv" && sel.Sel.Name == "Inherit"
 }
 
 // Attack 5: gapsFrom wording against DevCouncil's canonical dc.RigorActionText
@@ -280,7 +391,7 @@ func TestAdvB29ResidueGapsFromWordingMatchesDevCouncilForEveryGate(t *testing.T)
 	}
 	for _, tc := range cases {
 		t.Run(tc.gate, func(t *testing.T) {
-			_, actions := gapsFrom("T", &rigorResult{Findings: []Finding{
+			_, actions := gapsFrom("T", &dcverify.Result{Findings: []dcverify.Finding{
 				{Gate: tc.gate, Severity: "blocking", Path: path, Line: 7, Message: "dc-verify says so", Evidence: "e"},
 			}})
 			if len(actions) != 1 || actions[0].Action != tc.want {
@@ -293,7 +404,7 @@ func TestAdvB29ResidueGapsFromWordingMatchesDevCouncilForEveryGate(t *testing.T)
 // Attack 5b: DevCouncil names "the affected file" when a finding has no path.
 func TestAdvB29ResidueGapsFromEmptyPathUsesAffectedFile(t *testing.T) {
 	for _, gate := range []string{"runner_hijack", "lean_tcb"} {
-		_, actions := gapsFrom("T", &rigorResult{Findings: []Finding{{Gate: gate, Severity: "blocking", Path: "", Line: 0}}})
+		_, actions := gapsFrom("T", &dcverify.Result{Findings: []dcverify.Finding{{Gate: gate, Severity: "blocking", Path: "", Line: 0}}})
 		if len(actions) != 1 || !strings.Contains(actions[0].Action, "the affected file") {
 			t.Errorf("gate %s with empty path: %q does not say \"the affected file\" as next_actions.go does", gate, firstAction(actions))
 		}
