@@ -145,6 +145,10 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+w", "alt+backspace"}, Cmd: CmdDeleteWord, Ctx: CtxOverlay},
 	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxOverlay},
 	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxOverlay},
+	{Keys: []string{"ctrl+y"}, Cmd: CmdYank, Ctx: CtxOverlay},
+	{Keys: []string{"ctrl+z", "ctrl+_"}, Cmd: CmdUndo, Ctx: CtxOverlay},
+	{Keys: []string{"ctrl+v"}, Cmd: CmdPasteClipboard, Ctx: CtxOverlay},
+	{Keys: []string{"shift+enter", "alt+enter"}, Cmd: CmdNewline, Ctx: CtxOverlay},
 
 	// An approval card is modal on purpose: it is a human-in-the-loop control,
 	// and letting the keys behind it through is how one gets answered by
@@ -168,6 +172,9 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+w", "alt+backspace"}, Cmd: CmdDeleteWord, Ctx: CtxApproval},
 	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxApproval},
 	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxApproval},
+	{Keys: []string{"ctrl+y"}, Cmd: CmdYank, Ctx: CtxApproval},
+	{Keys: []string{"ctrl+z", "ctrl+_"}, Cmd: CmdUndo, Ctx: CtxApproval},
+	{Keys: []string{"ctrl+v"}, Cmd: CmdPasteClipboard, Ctx: CtxApproval},
 
 	// Prompt.
 	{Keys: []string{"enter"}, Cmd: CmdSubmit, Ctx: CtxPrompt, Label: "send"},
@@ -464,6 +471,9 @@ func (a *App) key(binding string) []Effect {
 		}
 		return nil
 	case CmdPasteClipboard:
+		if a.textTarget() == nil {
+			return nil
+		}
 		return []Effect{EffectPasteClipboard{}}
 	case CmdExternalEditor:
 		if ctx != CtxPrompt {
@@ -527,6 +537,11 @@ func (a *App) key(binding string) []Effect {
 	case CmdNewline:
 		if p := a.textTarget(); p != nil {
 			p.Insert('\n')
+			if a.overlay != nil && a.overlay.Searchable {
+				a.overlay.Refilter()
+			} else {
+				a.refreshCompletion()
+			}
 		}
 		return nil
 	case CmdMultiline:

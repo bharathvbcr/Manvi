@@ -198,6 +198,9 @@ func (a *App) Current() *AgentView {
 // time it spends there is not time the operator spent reading it.
 func (a *App) setActive(idx int) {
 	a.leaveCurrent()
+	if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+		a.overlay = nil
+	}
 	a.active = idx
 }
 
@@ -290,11 +293,14 @@ func (a *App) syncCounts() {
 
 // Context is where keys are currently being resolved.
 func (a *App) Context() Context {
-	if a.overlay != nil {
+	if a.overlay != nil && a.overlay.Kind != OverlayComplete {
 		return CtxOverlay
 	}
 	if v := a.Current(); v != nil && v.activeCard() != nil && a.mode == ModeSession {
 		return CtxApproval
+	}
+	if a.overlay != nil {
+		return CtxOverlay
 	}
 	if a.mode == ModeDashboard {
 		return CtxDashboard
@@ -608,7 +614,7 @@ func approvalAlwaysLive(binding string) bool {
 // card: without this, Esc to close the palette followed by Enter would land on
 // a card nobody has looked at, and an already armed card would take it.
 func (a *App) noteOverlayInput() {
-	if a.overlay == nil {
+	if a.overlay == nil || a.overlay.Kind == OverlayComplete {
 		return
 	}
 	if v := a.Current(); v != nil {
@@ -649,6 +655,9 @@ func (a *App) approvalRequested(t ActionApprovalRequest) []Effect {
 	card.done = t.Done
 	card.clock = func() time.Time { return a.now() }
 	v.PushApproval(card)
+	if a.overlay != nil && a.overlay.Kind == OverlayComplete && a.Current() == v {
+		a.overlay = nil
+	}
 	v.Apply(ui.Event{
 		Kind: ui.KindApproval, At: time.Now().UTC(),
 		Text: t.Request.Reason, Rule: t.Request.Rule, Severity: t.Request.Severity,
@@ -678,6 +687,10 @@ func denyEffect(reply chan ui.Decision, why string) Effect {
 func (a *App) accept() []Effect {
 	if a.overlay != nil {
 		if a.overlay.Kind == OverlayComplete {
+			if v := a.Current(); v != nil && v.Approval() != nil {
+				a.overlay = nil
+				return nil
+			}
 			o := a.overlay
 			item, ok := o.Selected()
 			if o.Trigger.Kind == '/' {
