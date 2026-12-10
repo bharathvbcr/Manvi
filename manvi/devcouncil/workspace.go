@@ -2,6 +2,7 @@ package devcouncil
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
 const (
@@ -391,5 +393,11 @@ func (r *Registry) ForWorktree(worktreeRoot string, wtGate *gate.Gate, wtMap *de
 	// floor), so clear Workspaces and SubAgent on the child surface too.
 	deps.SubAgent = nil
 	deps.Workspaces = nil
+	// Fail closed on parent-bound subsystems in isolated worktrees so a child
+	// cannot write to the parent checkout's artifact store or invoke/start
+	// parent-rooted MCP servers.
+	deps.Artifacts = nil
+	deps.ArtifactsErr = errors.New("artifact tools are disabled in isolated worktrees")
+	deps.MCP = mcp.NewDisabledManager(worktreeRoot, "MCP servers are disabled in isolated worktrees")
 	return New(deps)
 }
