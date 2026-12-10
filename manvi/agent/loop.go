@@ -707,6 +707,17 @@ func (l *Loop) effectiveMaxTokens() int {
 	return 0
 }
 
+func (l *Loop) recordMalformedCalls(malformed []llm.MalformedCall) error {
+	for _, m := range malformed {
+		if _, err := l.log.Append(session.MalformedToolCall, session.MalformedCallData{
+			ToolCallID: llm.CallID(boundField(string(m.ID))), Tool: boundField(m.Name), Reason: boundField(m.Reason),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // reportMalformed records the failure and hands the model a usable account of
 // it, as a user message rather than a tool result: a tool result must name a
 // call id the assistant message actually contains, and a call that could not be
@@ -728,18 +739,15 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 		b.WriteString("\nSend the call again in full.")
 	}
 
-	for _, m := range response.Malformed {
-		if _, err := l.log.Append(session.MalformedToolCall, session.MalformedCallData{
-			ToolCallID: llm.CallID(boundField(string(m.ID))), Tool: boundField(m.Name), Reason: boundField(m.Reason),
-		}); err != nil {
-			return err
-		}
+	if err := l.recordMalformedCalls(response.Malformed); err != nil {
+		return err
 	}
 	_, err := l.log.Append(session.UserMessage, session.MessageData{
 		Message: llm.Message{
 			Role:    llm.RoleUser,
 			Content: []llm.ContentBlock{llm.TextBlock{Text: b.String()}},
 		},
+		Origin: session.OriginHarness,
 	})
 	return err
 }
@@ -869,6 +877,10 @@ type Outcome struct {
 	Panicked int
 	// Malformed counts tool calls the adapter could not reconstruct.
 	Malformed int
+	// MalformedExhausted is true when consecutive steps produced only
+	// unreconstructable tool calls until maxMalformedRetries was reached and
+	// the loop stopped retrying rather than spinning to MaxSteps.
+	MalformedExhausted bool
 	// Decoding reports compensations the adapter made across the turn, so a
 	// misconfigured server is visible in the outcome rather than only in a log.
 	Decoding llm.DecodingReport
@@ -954,6 +966,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// across the turn, for the same reason: a provider that keeps pausing is not
 	// a condition more requests will fix.
 	pauses := 0
+	// malformedRetries counts consecutive steps that emitted only malformed
+	// tool calls with no valid calls. Reset on any step that yields valid tool
+	// calls or a non-malformed reply.
+	malformedRetries := 0
 	for step := 1; ; step++ {
 		// The budget, not the step number. They are the same for a turn that
 		// keeps getting somewhere, and the ceiling still cannot be exceeded
@@ -1032,6 +1048,11 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		if err != nil {
 			return l.endedByError(ctx, &out, err)
 		}
+		malformedOnly := len(calls) == 0 && len(response.Malformed) > 0
+		if malformedOnly {
+			tally.malformedOnly = true
+			tally.circling = true
+		}
 		l.chargeStep(&out, len(calls), tally)
 
 		// A call the adapter could not reconstruct is told to the model rather
@@ -1041,6 +1062,28 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		// discarded every completed step of the turn with it.
 		if len(response.Malformed) > 0 {
 			out.Malformed += len(response.Malformed)
+			if malformedOnly {
+				malformedRetries++
+				if malformedRetries >= maxMalformedRetries {
+					if err := l.recordMalformedCalls(response.Malformed); err != nil {
+						return out, err
+					}
+					out.MalformedExhausted = true
+					if err := l.endStep(); err != nil {
+						return out, err
+					}
+					ran, err := l.finalCheck(ctx, &out, currentTurn)
+					if err != nil {
+						return out, err
+					}
+					if !ran {
+						l.markCheckpointMissed(&out)
+					}
+					break
+				}
+			} else {
+				malformedRetries = 0
+			}
 			if err := l.reportMalformed(response); err != nil {
 				return out, err
 			}
@@ -1049,6 +1092,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			}
 			continue
 		}
+		malformedRetries = 0
 
 		if err := l.endStep(); err != nil {
 			return out, err
@@ -1381,6 +1425,9 @@ type stepTally struct {
 	// another lone lookup. The harness made that call, not the model's
 	// circling, so chargeStep charges it as one step rather than as a stall.
 	serialRefused bool
+	// malformedOnly records that the step produced no valid tool calls and at
+	// least one unreconstructable tool call, so chargeStep bills it as a stall.
+	malformedOnly bool
 }
 
 // dispatchCalls runs one response's tool calls in order, recording each call,
@@ -1722,7 +1769,7 @@ func (l *Loop) chargeStep(out *Outcome, calls int, tally stepTally) {
 		// the step is charged like a text-only one, not as waste.
 		calls = 0
 	}
-	cost, noProgress := l.progress.endStep(calls, tally.ran, tally.progressed)
+	cost, noProgress := l.progress.endStep(calls, tally.ran, tally.progressed, tally.malformedOnly)
 	out.BudgetSpent += cost
 	if noProgress {
 		out.NoProgressSteps++
@@ -1992,6 +2039,10 @@ const maxNullRetries = 3
 // that paused. Past it the turn ends on llm.StopPause and says so, unfinished.
 const maxPauses = 4
 
+// maxMalformedRetries bounds how many consecutive steps may emit only
+// malformed tool calls before the loop stops retrying and ends the turn.
+const maxMalformedRetries = 3
+
 // isNullResponse reports a response the server completed having generated
 // nothing: no text, no tool call, and no output tokens.
 //
@@ -2008,7 +2059,11 @@ func isNullResponse(r llm.Response) bool {
 	// questions are genuinely different and were briefly conflated here, which
 	// turned "the model thought and had nothing to say" — a real state the
 	// turn's terminal checkpoint exists to handle — into a retry.
-	if len(r.Message.Content) > 0 {
+	//
+	// Malformed tool calls are also non-null output even when a local server
+	// omits SSE usage frames: they need immediate malformed feedback, not a
+	// silent null-response retry.
+	if len(r.Message.Content) > 0 || len(r.Malformed) > 0 {
 		return false
 	}
 	// And no tokens of any kind. This is the shape the live endpoint sends:

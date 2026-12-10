@@ -338,3 +338,13 @@ func TestAnInterruptLogFailureIsReportedAsDegraded(t *testing.T) {
 		t.Fatalf("no degraded notice carries the log failure: %+v", ns)
 	}
 }
+
+func TestMalformedExhaustedIsReportedAsDegraded(t *testing.T) {
+	ns := outcomeNotices(agent.Outcome{Malformed: 3, MalformedExhausted: true, Steps: 3}, 500)
+	if len(ns) != 1 || len(ns[0].Degraded) == 0 {
+		t.Fatalf("notices = %+v, want one degraded notice", ns)
+	}
+	if !strings.Contains(ns[0].Text, "retry cap") {
+		t.Fatalf("notice does not mention retry cap: %q", ns[0].Text)
+	}
+}

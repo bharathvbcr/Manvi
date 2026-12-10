@@ -188,11 +188,17 @@ func (p *progressTracker) mutated(name string, result tools.Result) bool {
 
 // endStep folds a finished step into the streak. It returns what the step costs
 // against the budget, and whether it was a step that ran work and got nowhere.
-func (p *progressTracker) endStep(calls, ran int, progressed bool) (cost int, noProgress bool) {
+func (p *progressTracker) endStep(calls, ran int, progressed, malformedOnly bool) (cost int, noProgress bool) {
 	if p == nil {
 		return 1, false
 	}
 	switch {
+	case malformedOnly:
+		// Every tool call the model attempted could not be reconstructed, so
+		// nothing ran and nothing could have changed. Charge as a stall and
+		// advance the no-progress streak rather than treating it like prose.
+		p.streak++
+		return StallCost, true
 	case calls == 0:
 		// Text only. Whether prose advanced the task is not something this loop
 		// can judge, and guessing in either direction would be inventing an

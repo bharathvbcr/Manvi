@@ -213,12 +213,19 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 			Degraded: []string{"tool pipeline panicked"},
 		})
 	}
-	if o.Malformed > 0 {
-		out = append(out, outcomeNotice{
+	if o.Malformed > 0 || o.MalformedExhausted {
+		notice := outcomeNotice{
 			Text: fmt.Sprintf("%d tool call(s) could not be read as sent and were asked for again",
 				o.Malformed),
 			Degraded: []string{"tool calls arrived malformed"},
-		})
+		}
+		if o.MalformedExhausted {
+			notice.Text = fmt.Sprintf(
+				"%d tool call(s) could not be read as sent and the turn hit the consecutive malformed-call retry cap; the turn ended without completing",
+				o.Malformed)
+			notice.Degraded = []string{"malformed tool call retries exhausted"}
+		}
+		out = append(out, notice)
 	}
 	// A server that had to be compensated for is misconfigured for the model it
 	// serves, and the compensation is invisible in the answer it produced.

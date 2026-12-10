@@ -345,7 +345,13 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: message %d: %w", a.opts.Name, i, err)
 		}
-		out.Messages = append(out.Messages, converted...)
+		for _, wm := range converted {
+			if wm.Role == "user" && len(out.Messages) > 0 && out.Messages[len(out.Messages)-1].Role == "user" {
+				out.Messages[len(out.Messages)-1].Content += "\n\n" + wm.Content
+				continue
+			}
+			out.Messages = append(out.Messages, wm)
+		}
 	}
 	for _, tool := range req.Tools {
 		params := tool.InputSchema

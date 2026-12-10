@@ -785,3 +785,90 @@ func TestAStringErrorFieldDoesNotAbandonTheStream(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildRequestCoalescesConsecutiveUserMessages(t *testing.T) {
+	adapter := New(Options{
+		Name:     "local",
+		BaseURL:  "http://127.0.0.1:0",
+		Validate: func(req llm.Request) error { return nil },
+		Header:   func() (http.Header, error) { return http.Header{}, nil },
+	})
+
+	req := llm.Request{
+		Model:  "mistral-small",
+		System: "system prompt",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "first prompt"}}},
+			// Empty assistant message omitted by toWireMessages leaves adjacent user messages.
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: ""}}},
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "malformed feedback 1"}}},
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "malformed feedback 2"}}},
+		},
+	}
+
+	wire, err := adapter.buildRequest(req)
+	if err != nil {
+		t.Fatalf("buildRequest failed: %v", err)
+	}
+	if len(wire.Messages) != 2 {
+		t.Fatalf("expected 2 wire messages (system + coalesced user), got %d: %+v", len(wire.Messages), wire.Messages)
+	}
+	if wire.Messages[0].Role != "system" || wire.Messages[0].Content != "system prompt" {
+		t.Errorf("unexpected system message: %+v", wire.Messages[0])
+	}
+	wantUser := "first prompt\n\nmalformed feedback 1\n\nmalformed feedback 2"
+	if wire.Messages[1].Role != "user" || wire.Messages[1].Content != wantUser {
+		t.Errorf("user message = %+v, want role=user content=%q", wire.Messages[1], wantUser)
+	}
+}
+
+func TestBuildRequestDoesNotMergeNonUserRoles(t *testing.T) {
+	adapter := New(Options{
+		Name:     "local",
+		BaseURL:  "http://127.0.0.1:0",
+		Validate: func(req llm.Request) error { return nil },
+		Header:   func() (http.Header, error) { return http.Header{}, nil },
+	})
+
+	req := llm.Request{
+		Model:  "llama3",
+		System: "sys",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}},
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "c1", Name: "echo", Arguments: json.RawMessage(`{"x":1}`)},
+				llm.ToolCallBlock{ID: "c2", Name: "echo", Arguments: json.RawMessage(`{"x":2}`)},
+			}},
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: "c1", Content: []llm.ContentBlock{llm.TextBlock{Text: "r1"}}},
+				llm.ToolResultBlock{ToolCallID: "c2", Content: []llm.ContentBlock{llm.TextBlock{Text: "r2"}}},
+			}},
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "feedback after tool"}}},
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "part 1"}}},
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "part 2"}}},
+		},
+	}
+
+	wire, err := adapter.buildRequest(req)
+	if err != nil {
+		t.Fatalf("buildRequest failed: %v", err)
+	}
+	wantRoles := []string{"system", "user", "assistant", "tool", "tool", "user", "assistant", "assistant"}
+	if len(wire.Messages) != len(wantRoles) {
+		t.Fatalf("got %d wire messages (%+v), want %d", len(wire.Messages), wire.Messages, len(wantRoles))
+	}
+	for i, want := range wantRoles {
+		if wire.Messages[i].Role != want {
+			t.Errorf("message[%d].Role = %q, want %q", i, wire.Messages[i].Role, want)
+		}
+	}
+	if wire.Messages[3].ToolCallID != "c1" || wire.Messages[3].Content != "r1" {
+		t.Errorf("tool message[3] = %+v", wire.Messages[3])
+	}
+	if wire.Messages[4].ToolCallID != "c2" || wire.Messages[4].Content != "r2" {
+		t.Errorf("tool message[4] = %+v", wire.Messages[4])
+	}
+	if wire.Messages[5].Content != "feedback after tool" {
+		t.Errorf("user message[5] = %+v", wire.Messages[5])
+	}
+}
