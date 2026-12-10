@@ -9,10 +9,10 @@ use atspi::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err, now_ms, revalidate_visual,
-    same_target, validate_state,
+    Action, ActionKind, AsyncCaptureSource, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH,
+    MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt, ResolvedTarget,
+    Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text,
+    err, now_ms, observe_bracketed_async, revalidate_visual, same_target, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -1079,12 +1079,53 @@ async fn keyboard_text(
     }
     Ok(())
 }
-fn act_visual(
+struct LiveSource<'a> {
+    display: &'a Display,
+    connection: &'a AccessibilityConnection,
+    window_id: u64,
+}
+impl AsyncCaptureSource for LiveSource<'_> {
+    async fn window(&mut self) -> Result<Window> {
+        self.display
+            .window(u32::try_from(self.window_id).map_err(native)?)
+    }
+    async fn tree(&mut self, window: &Window) -> Result<TreeRead> {
+        let (nodes, _, complete) = tree(self.display, self.connection, window).await?;
+        let foreground = self
+            .display
+            .window(u32::try_from(window.window_id).map_err(native)?)?
+            .foreground;
+        Ok(TreeRead {
+            nodes,
+            complete,
+            foreground,
+        })
+    }
+    async fn image(&mut self, window: &Window) -> Result<(Window, Screenshot)> {
+        let screenshot = self.display.capture(window)?;
+        let captured = self
+            .display
+            .window(u32::try_from(window.window_id).map_err(native)?)?;
+        Ok((captured, screenshot))
+    }
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+    async fn pause_ms(&mut self, ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn act_visual(
     display: &Display,
+    connection: &AccessibilityConnection,
     window: &Window,
     visual: &VisualMatch,
     anchor: &VisualAnchor,
     action: &Action,
+    expected_state: &str,
+    expected_nodes: &[Node],
 ) -> Result<Receipt> {
     let fresh = display.window(u32::try_from(window.window_id).map_err(native)?)?;
     if fresh.process_identity != window.process_identity
@@ -1096,6 +1137,20 @@ fn act_visual(
             "Visual window identity or geometry changed",
         ));
     }
+    if !fresh.foreground {
+        return Err(err(
+            "foreground_mismatch",
+            "Visual action requires the attached foreground window",
+        ));
+    }
+    let (nodes, _, complete) = tree(display, connection, &fresh).await?;
+    if !complete {
+        return Err(err(
+            "tree_incomplete",
+            "Visual action requires a complete observation",
+        ));
+    }
+    validate_state(expected_nodes, &nodes, expected_state)?;
     let capture = display.capture(&fresh)?;
     let (x, y) = revalidate_visual(&fresh, &capture, anchor, visual, action)?;
     let mut derived = action.clone();
@@ -1166,34 +1221,27 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
             let expected = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            let window = display.window(u32::try_from(expected.window_id).map_err(native)?)?;
-            if window.process_identity != expected.process_identity {
-                return Err(err(
-                    "process_changed",
-                    "Application process identity changed",
-                ));
-            }
-            let tree_at_ms = now_ms();
-            let (nodes, _, complete) = tree(&display, &connection, &window).await?;
-            let screenshot = display.capture(&window)?;
-            let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
-            if !after.bounds.near(window.bounds, 1.0) {
-                return Err(err(
-                    "observation_inconsistent",
-                    "Window moved during capture",
-                ));
-            }
+            let bracketed = observe_bracketed_async(
+                &mut LiveSource {
+                    display: &display,
+                    connection: &connection,
+                    window_id: expected.window_id,
+                },
+                &expected.process_identity,
+            )
+            .await?;
+            let complete = bracketed.complete;
             serde_json::to_value(Observation {
                 input_stamp: None,
                 // No hardware admission guard on this platform.
                 pointer_motion: false,
                 observation_id: String::new(),
                 epoch: 0,
-                captured_at_ms: now_ms(),
-                tree_at_ms,
-                window,
-                nodes,
-                screenshot,
+                captured_at_ms: bracketed.captured_at_ms,
+                tree_at_ms: bracketed.tree_at_ms,
+                window: bracketed.window,
+                nodes: bracketed.nodes,
+                screenshot: bracketed.screenshot,
                 complete,
                 truncated_reason: if complete {
                     None
@@ -1232,15 +1280,21 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                     )
                     .await?
                 }
-                ResolvedTarget::Visual { visual } => act_visual(
-                    &display,
-                    &window,
-                    &visual,
-                    &request
-                        .visual_anchor
-                        .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
-                    &action,
-                )?,
+                ResolvedTarget::Visual { visual } => {
+                    act_visual(
+                        &display,
+                        &connection,
+                        &window,
+                        &visual,
+                        &request
+                            .visual_anchor
+                            .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
+                        &action,
+                        &expected_state,
+                        &expected_nodes,
+                    )
+                    .await?
+                }
             };
             serde_json::to_value(receipt).map_err(native)
         }
