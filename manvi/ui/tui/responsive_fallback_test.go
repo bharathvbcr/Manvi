@@ -168,8 +168,20 @@ func TestResponsiveTabBarTruncatesLongActiveTitle(t *testing.T) {
 	if !strings.Contains(tabText, "…") {
 		t.Fatalf("expected active tab title to be truncated with ellipsis, got %q (full row: %q)", tabText, row)
 	}
-	if !strings.Contains(row, "+1") {
-		t.Fatalf("expected +1 overflow indicator for second tab, got %q", row)
+	// #114's DrawSessionTabBar (kept over #180's at merge) truncates long
+	// titles before dropping tabs, so at 45 columns the second tab still fits
+	// and must be drawn; it must never be dropped silently.
+	secondDrawn := false
+	for _, ref := range refs {
+		if !ref.IsNewButton && ref.SessionIndex == 1 {
+			secondDrawn = true
+		}
+	}
+	if !secondDrawn {
+		t.Fatalf("expected second tab to be drawn after truncating the active title, got %q", row)
+	}
+	if strings.Contains(row, "+1") {
+		t.Fatalf("no tab is hidden, so no +1 overflow indicator is expected, got %q", row)
 	}
 }
 
