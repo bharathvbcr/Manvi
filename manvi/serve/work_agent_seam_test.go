@@ -141,7 +141,7 @@ func TestEnhancementRunHoldsNoWorkTool(t *testing.T) {
 // own ops, and no name is spelled like a work_ tool.
 func TestHostOperationsCarryNoAgentTool(t *testing.T) {
 	client := enhancementFixture(t)
-	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client}}}, Request{ID: "hello", Op: OpHello})
+	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client}}}, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if len(responses) != 1 || !responses[0].OK {
 		t.Fatalf("hello failed: %+v", responses)
 	}

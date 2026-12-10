@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -493,27 +494,50 @@ func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {
 }
 
 func (s *Server) hello(raw json.RawMessage) (any, *Error) {
-	var p HelloParams
-	// Params are optional on hello: a host that only wants to learn the
-	// version has nothing to declare.
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, badRequest("hello params: %v", err)
-		}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, badRequest("hello params are required with a positive protocol version")
 	}
-	if p.Protocol != 0 && p.Protocol != ProtocolVersion {
+	var p HelloParams
+	if err := json.Unmarshal(trimmed, &p); err != nil {
+		return nil, badRequest("hello params: %v", err)
+	}
+	if p.Protocol <= 0 {
+		return nil, badRequest("hello requires a positive protocol version, got %d", p.Protocol)
+	}
+	if p.MinProtocol < 0 || p.MaxProtocol < 0 {
+		return nil, badRequest("hello min_protocol (%d) and max_protocol (%d) must be non-negative", p.MinProtocol, p.MaxProtocol)
+	}
+	hostMin, hostMax := p.Protocol, p.Protocol
+	if p.MinProtocol > 0 {
+		hostMin = p.MinProtocol
+	}
+	if p.MaxProtocol > 0 {
+		hostMax = p.MaxProtocol
+	}
+	if hostMin > hostMax {
+		return nil, badRequest("hello protocol range is invalid: min_protocol %d exceeds max_protocol %d", hostMin, hostMax)
+	}
+	if p.Protocol < hostMin || p.Protocol > hostMax {
+		return nil, badRequest("hello protocol %d is outside declared range [%d, %d]", p.Protocol, hostMin, hostMax)
+	}
+	negotiatedMin := max(hostMin, MinProtocolVersion)
+	negotiatedMax := min(hostMax, MaxProtocolVersion)
+	if negotiatedMin > negotiatedMax {
 		return nil, &Error{
 			Code: ErrBadRequest,
 			Message: fmt.Sprintf(
-				"protocol mismatch: host speaks %d, this harness speaks %d — "+
+				"protocol mismatch: host speaks %d (range %d..%d), this harness speaks %d (range %d..%d) — "+
 					"a field that changed meaning would be mis-decoded rather than rejected, "+
 					"so the mismatch is refused here instead of surfacing as a wrong policy decision",
-				p.Protocol, ProtocolVersion),
+				p.Protocol, hostMin, hostMax, ProtocolVersion, MinProtocolVersion, MaxProtocolVersion),
 		}
 	}
 	capability := childenv.Advertised()
 	return HelloResult{
-		Protocol:                     ProtocolVersion,
+		Protocol:                     negotiatedMax,
+		MinProtocol:                  MinProtocolVersion,
+		MaxProtocol:                  MaxProtocolVersion,
 		Ops:                          s.router.operations(),
 		Posture:                      string(s.posture),
 		HardRules:                    s.hardRules,

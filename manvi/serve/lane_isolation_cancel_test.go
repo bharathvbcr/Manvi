@@ -56,7 +56,7 @@ func TestServeCancelAbortsInFlightCapabilityProbe(t *testing.T) {
 	}
 
 	// The session stays open and continues serving requests.
-	s.send("after", OpHello, "")
+	s.send("after", OpHello, `{"protocol":1}`)
 	if r := s.await("after", 2*time.Second); !r.OK {
 		t.Fatalf("hello after cancel failed: %+v", r.Error)
 	}
@@ -102,7 +102,7 @@ func TestServeCancelAbortsInFlightDevmapQuery(t *testing.T) {
 		t.Fatalf("cancelled devmap.query = %+v, want %s", qResp, ErrCancelled)
 	}
 
-	s.send("after", OpHello, "")
+	s.send("after", OpHello, `{"protocol":1}`)
 	if r := s.await("after", 2*time.Second); !r.OK {
 		t.Fatalf("hello after cancel failed: %+v", r.Error)
 	}
@@ -486,7 +486,7 @@ func TestStdioWriteStallCancelsServerInsteadOfDeadlocking(t *testing.T) {
 	<-m.started
 	go func() {
 		for i := range responseQueueSize + 16 {
-			req := Request{ID: "h" + string(rune('a'+(i%26))), Op: OpHello}
+			req := Request{ID: "h" + string(rune('a'+(i%26))), Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)}
 			line, _ := json.Marshal(req)
 			if _, err := inW.Write(append(line, '\n')); err != nil {
 				return

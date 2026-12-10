@@ -34,7 +34,7 @@ func TestEnhancementConfigurationIsNegotiatedWithoutOpeningStorageOrProviders(t 
 	})
 	configuration := &EnhancementConfiguration{OK: true, Provider: "local", Model: "chosen-model", ModelSource: "llm.local.model", Providers: []string{"local", "anthropic"}}
 	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner, Configuration: configuration}}},
-		Request{ID: "hello", Op: OpHello},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
 		Request{ID: "configuration", Op: "work.enhancements.configuration"},
 		Request{ID: "empty", Op: "work.enhancements.configuration", Params: json.RawMessage(`{}`)},
 		Request{ID: "unknown", Op: "work.enhancements.configuration", Params: json.RawMessage(`{"provider":"other"}`)},
@@ -68,7 +68,7 @@ func TestWorkbenchHostProtocolReachesTheRealPersistentStore(t *testing.T) {
 	t.Cleanup(client.Close)
 	options := Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}}
 	responses := roundTrip(t, options,
-		Request{ID: "hello", Op: OpHello},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
 		Request{ID: "repo", Op: "work.repositories.put", Params: json.RawMessage(`{"request_id":"r","id":"repo","expected_revision":0,"name":"Manvi","identity_key":"clone:r"}`)},
 		Request{ID: "workspace", Op: "work.workspaces.put", Params: json.RawMessage(`{"request_id":"w","id":"ws","expected_revision":0,"name":"Devtools","repository_ids":["repo"]}`)},
 		Request{ID: "task", Op: "work.items.put", Params: json.RawMessage(`{"request_id":"t","id":"task","expected_revision":0,"title":"Fix startup lag","repository_ids":["repo"],"primary_repository_id":"repo"}`)},
@@ -101,7 +101,7 @@ func TestWorkbenchHostProtocolReachesTheRealPersistentStore(t *testing.T) {
 }
 
 func TestWorkbenchRequiresAnExplicitHostModule(t *testing.T) {
-	responses := roundTrip(t, Options{}, Request{ID: "hello", Op: OpHello}, Request{ID: "work", Op: "work.items.list"})
+	responses := roundTrip(t, Options{}, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)}, Request{ID: "work", Op: "work.items.list"})
 	if strings.Contains(string(responses[0].Result), `"work.items.list"`) || responses[1].OK {
 		t.Fatal("default server implicitly enabled profile mutations")
 	}

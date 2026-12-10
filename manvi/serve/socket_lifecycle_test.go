@@ -293,7 +293,7 @@ func TestListenSocketConcurrentStaleSocketRace(t *testing.T) {
 	})
 
 	c := dialSocket(t, path)
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("winner socket failed to serve hello")
 	}
 	if info, err := os.Lstat(path); err != nil || !os.SameFile(info, winner.made) {

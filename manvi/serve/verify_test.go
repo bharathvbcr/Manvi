@@ -659,7 +659,7 @@ func TestVerifyJobDeadlineDegradesASlowCriticAndLeavesTheServerResponsive(t *tes
 	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: h.client, Managed: managed, Verify: h.runner}}},
 		Request{ID: "verify", Op: OpVerifyTask, Params: h.params("t", "req-1")},
 		Request{ID: "stop", Op: opManagedStop, Params: json.RawMessage(`{"id":"none"}`)},
-		Request{ID: "hello", Op: OpHello})
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if len(responses) != 3 {
 		t.Fatalf("got %d responses, want 3", len(responses))
 	}
