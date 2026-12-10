@@ -145,13 +145,11 @@ func ParsePluginManifest(data []byte) (*PluginManifest, error) {
 			"it was refused rather than truncated", m.Name, len(m.Tools), maxManifestTools)
 	}
 	for i, tool := range m.Tools {
+		if err := ValidateToolName(tool.Name); err != nil {
+			return nil, fmt.Errorf("openplugin: manifest %q declares an invalid tool at index %d: %w",
+				m.Name, i, err)
+		}
 		switch {
-		case tool.Name == "":
-			return nil, fmt.Errorf("openplugin: manifest %q declares a tool at index %d with no name",
-				m.Name, i)
-		case len(tool.Name) > maxToolNameLen || hasControlChars(tool.Name):
-			return nil, fmt.Errorf("openplugin: manifest %q declares an unusable tool name at index %d "+
-				"(control characters, or longer than %d bytes)", m.Name, i, maxToolNameLen)
 		case len(tool.Description) > maxToolDescLen:
 			return nil, fmt.Errorf("openplugin: manifest %q declares a %d-byte description for tool %q, "+
 				"past the %d cap", m.Name, len(tool.Description), tool.Name, maxToolDescLen)
@@ -469,9 +467,8 @@ func parseMCPServers(data []byte, path string) ([]*PluginManifest, error) {
 	sort.Strings(names)
 	out := make([]*PluginManifest, 0, len(names))
 	for _, name := range names {
-		if name == "" || hasControlChars(name) || len(name) > maxToolNameLen {
-			return nil, fmt.Errorf("openplugin: a server name is unusable as an identifier "+
-				"(empty, control characters, or longer than %d bytes)", maxToolNameLen)
+		if err := ValidateServerName(name); err != nil {
+			return nil, fmt.Errorf("openplugin: %w", err)
 		}
 		cfg := doc.MCPServers[name]
 		cfg.Name = name
