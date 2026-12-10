@@ -95,9 +95,18 @@ func decodeStrictArgs(raw []byte, dst any) error {
 	return json.Unmarshal(trimmed, dst, json.RejectUnknownMembers(true))
 }
 
+// badContainerArgs words a schema refusal of a container tool's own arguments
+// the way the container's strict decode does ("bad arguments to <tool>: ..."),
+// so a payload is refused in one voice whichever check caught it first. The
+// schema validator's reason, and the rest of the result, are kept as they are.
+func badContainerArgs(name string, invalid tools.Result) tools.Result {
+	invalid.Text = fmt.Sprintf("bad arguments to %s: %s", name, invalid.Text)
+	return invalid
+}
+
 func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
 	if invalid := l.tools.ValidateCall(tools.BatchToolName, []byte(call.Arguments)); invalid != nil {
-		return *invalid, nil
+		return badContainerArgs(tools.BatchToolName, *invalid), nil
 	}
 	var args struct {
 		Calls []batchItem `json:"calls"`

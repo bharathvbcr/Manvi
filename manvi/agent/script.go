@@ -136,7 +136,7 @@ func (r *scriptRun) breached() string {
 
 func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
 	if invalid := l.tools.ValidateCall(tools.ScriptToolName, []byte(call.Arguments)); invalid != nil {
-		return *invalid, nil
+		return badContainerArgs(tools.ScriptToolName, *invalid), nil
 	}
 	var args struct {
 		Script   string `json:"script"`
