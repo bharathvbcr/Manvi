@@ -36,6 +36,7 @@ func TestCloneMessagesMatchesTheCodecRoundTrip(t *testing.T) {
 					TextBlock{Text: strings.Repeat("line\n", 50)},
 					ImageBlock{MediaType: "image/png", Data: []byte{0, 1, 2, 255}},
 					ImageBlock{MediaType: "image/png", Data: []byte{}},
+					ToolReferenceBlock{ToolName: "specialized_tool"},
 				}},
 				ToolResultBlock{ToolCallID: "c2", IsError: true},
 				ToolResultBlock{ToolCallID: "c3", Content: []ContentBlock{}},

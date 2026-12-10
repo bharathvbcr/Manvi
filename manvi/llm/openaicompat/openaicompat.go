@@ -412,15 +412,20 @@ func toWireMessages(msg llm.Message, name string) ([]wireMessage, error) {
 		case llm.ToolResultBlock:
 			var body strings.Builder
 			for _, inner := range b.Content {
-				if t, ok := inner.(llm.TextBlock); ok {
+				switch t := inner.(type) {
+				case llm.TextBlock:
 					body.WriteString(t.Text)
-				} else {
+				case llm.ToolReferenceBlock:
+					// Deferred tool references are Anthropic-only; ignore cleanly.
+				default:
 					return nil, fmt.Errorf("this adapter cannot send non-text tool result content (%T)", inner)
 				}
 			}
 			results = append(results, wireMessage{
 				Role: "tool", ToolCallID: string(b.ToolCallID), Content: body.String(),
 			})
+		case llm.ToolReferenceBlock:
+			// Deferred tool references are Anthropic-only; ignore cleanly.
 		default:
 			return nil, fmt.Errorf("cannot send a %s block", block.Kind())
 		}

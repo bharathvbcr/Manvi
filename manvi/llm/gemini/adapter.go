@@ -347,6 +347,10 @@ func toWireInputShaped(msg llm.Message, shape historyShapeInfo) ([]wireInput, er
 		case llm.ToolResultBlock:
 			var content []wireContent
 			for _, inner := range b.Content {
+				if _, ok := inner.(llm.ToolReferenceBlock); ok {
+					// Deferred tool references are Anthropic-only; ignore cleanly.
+					continue
+				}
 				c, err := inputContent(inner)
 				if err != nil {
 					return nil, err
@@ -391,6 +395,8 @@ func toWireInputShaped(msg llm.Message, shape historyShapeInfo) ([]wireInput, er
 				return nil, err
 			}
 			primary.Content = append(primary.Content, c)
+		case llm.ToolReferenceBlock:
+			// Deferred tool references are Anthropic-only; ignore cleanly.
 		default:
 			return nil, fmt.Errorf("cannot send a %s block", block.Kind())
 		}

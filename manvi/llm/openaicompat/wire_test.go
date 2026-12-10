@@ -31,6 +31,12 @@ func TestAToolMessageAlwaysCarriesContent(t *testing.T) {
 		{"non-empty tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "out"}}},
 		}}, `[{"role":"tool","tool_call_id":"call_1","content":"out"}]`},
+		{"tool output with tool reference ignored", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "activated"},
+				llm.ToolReferenceBlock{ToolName: "specialized_tool"},
+			}},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"activated"}]`},
 		{"assistant with only a call has no content", llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
 			llm.ToolCallBlock{ID: "call_1", Name: "t", Arguments: json.RawMessage(`{}`)},
 		}}, `[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"t","arguments":"{}"}}]}]`},

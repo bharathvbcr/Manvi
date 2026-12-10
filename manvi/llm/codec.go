@@ -68,6 +68,9 @@ type wireBlock struct {
 	ToolCallID CallID      `json:"tool_call_id,omitempty"`
 	Content    []wireBlock `json:"content,omitempty"`
 	IsError    bool        `json:"is_error,omitempty"`
+
+	// tool reference
+	ToolName string `json:"tool_name,omitempty"`
 }
 
 func toWire(block ContentBlock) (wireBlock, error) {
@@ -90,6 +93,8 @@ func toWire(block ContentBlock) (wireBlock, error) {
 			nested = append(nested, encoded)
 		}
 		return wireBlock{Kind: KindToolResult, ToolCallID: b.ToolCallID, Content: nested, IsError: b.IsError}, nil
+	case ToolReferenceBlock:
+		return wireBlock{Kind: KindToolReference, ToolName: b.ToolName}, nil
 	default:
 		return wireBlock{}, fmt.Errorf("llm: cannot encode content block of type %T", block)
 	}
@@ -115,6 +120,8 @@ func fromWire(w wireBlock) (ContentBlock, error) {
 			nested = append(nested, decoded)
 		}
 		return ToolResultBlock{ToolCallID: w.ToolCallID, Content: nested, IsError: w.IsError}, nil
+	case KindToolReference:
+		return ToolReferenceBlock{ToolName: w.ToolName}, nil
 	case "":
 		return nil, fmt.Errorf("llm: content block has no kind")
 	default:

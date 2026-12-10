@@ -159,7 +159,7 @@ func TestContentBlockRoundTrip(t *testing.T) {
 			ReasoningBlock{Text: "thinking", Signature: "sig", Redacted: true},
 			ImageBlock{MediaType: "image/png", Data: []byte{1, 2, 3}},
 			ToolCallBlock{ID: "c1", Name: "read", Arguments: json.RawMessage(`{"p":"a"}`)},
-			ToolResultBlock{ToolCallID: "c1", Content: []ContentBlock{TextBlock{Text: "out"}}, IsError: true},
+			ToolResultBlock{ToolCallID: "c1", Content: []ContentBlock{TextBlock{Text: "out"}, ToolReferenceBlock{ToolName: "special"}}, IsError: true},
 		},
 		Provenance: &AssistantProvenance{Provider: "anthropic", Model: "m1"},
 	}
@@ -187,8 +187,12 @@ func TestContentBlockRoundTrip(t *testing.T) {
 		t.Fatalf("reasoning fields lost: %+v", reasoning)
 	}
 	result := decoded.Content[4].(ToolResultBlock)
-	if !result.IsError || len(result.Content) != 1 {
+	if !result.IsError || len(result.Content) != 2 {
 		t.Fatalf("nested tool result lost: %+v", result)
+	}
+	ref, ok := result.Content[1].(ToolReferenceBlock)
+	if !ok || ref.ToolName != "special" {
+		t.Fatalf("nested tool reference lost: %+v", result.Content[1])
 	}
 }
 

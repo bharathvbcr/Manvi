@@ -585,6 +585,11 @@ func CountRequestTokens(systemPrompt string, tools []llm.ToolSchema, messages []
 func CountToolTokens(tools []llm.ToolSchema) int {
 	total := 0
 	for _, t := range tools {
+		if t.Deferred {
+			// Deferred tools stay out of active prompt context until expanded
+			// via a tool_reference block.
+			continue
+		}
 		// Name, description and schema all cross the wire, plus the JSON
 		// scaffolding around each entry.
 		total += prompt.EstimateTokens(t.Name)
@@ -650,6 +655,8 @@ func countMessageBlocks(msg llm.Message) int {
 					total += prompt.EstimateTokens(ib.Text)
 				case llm.ImageBlock:
 					total += ImageTokens(ib)
+				case llm.ToolReferenceBlock:
+					total += prompt.EstimateTokens(ib.ToolName) + 4
 				}
 			}
 			total += 8
