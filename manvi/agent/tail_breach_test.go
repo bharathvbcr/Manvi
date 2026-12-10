@@ -7,6 +7,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -117,20 +118,22 @@ func (p *recordingProvider) Stream(ctx context.Context, req llm.Request) (llm.St
 	return p.Provider.Stream(ctx, req)
 }
 
-// End-to-end test: a 256 KiB step-1 tool result on a 32,768-token window
-// triggers Pass 2 compaction on step 2, records ToolResultCompacted, records
-// zero ContextOverflow events, keeps Outcome.ContextOverflowed false, sends a
-// prompt under Budget.Threshold() to Provider.Stream, and preserves the raw
-// 256 KiB output in session.ToolResult on disk.
+// End-to-end test: a step-1 tool result on a 32,768-token window that is over
+// the budget on its own triggers Pass 2 compaction on step 2, records
+// ToolResultCompacted, records zero ContextOverflow events, keeps
+// Outcome.ContextOverflowed false, sends a prompt under Budget.Threshold() to
+// Provider.Stream, and preserves the raw output in session.ToolResult on disk.
+//
+// The PostExecute output cap (toolResultCapBytes) bounds a result in bytes at
+// an assumed few bytes per token, so a plain 256 KiB read is cut down before it
+// is logged and never reaches the planner. The result here is as large as the
+// cap lets through, made of text dense enough in tokens (one per byte) that it
+// still breaches the protected tail: the case the cap cannot cover and Pass 2
+// exists for.
 func TestLoopRunCompactsOversizedStep1ToolResultOn32KWindow(t *testing.T) {
 	c := caps("local-32k")
 	c.ContextWindow = 32768
 	c.MaxOutputTokens = 8192
-
-	raw256K := strings.Repeat("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n", 4096) // 256 KiB
-	if len(raw256K) != 256*1024 {
-		t.Fatalf("setup: len(raw256K) = %d, want %d", len(raw256K), 256*1024)
-	}
 
 	step1Turn := toolTurn("c1", "big_read", `{}`)
 	// Omit synthetic Usage so the calibrator stays at 1.0 rather than scaling
@@ -153,11 +156,18 @@ func TestLoopRunCompactsOversizedStep1ToolResultOn32KWindow(t *testing.T) {
 		cfg.MaxTokens = 8192
 		cfg.SystemPrompt = "you are a coding assistant"
 	})
+	// One token per byte: single characters separated by commas, 64 bytes a
+	// line, as many lines as fit under the output cap.
+	denseLine := strings.Repeat("0,", 31) + "0\n"
+	raw := strings.Repeat(denseLine, h.loop.toolResultCapBytes()/len(denseLine))
+	if est, threshold := prompt.EstimateTokens(raw), h.loop.Budget().Threshold(); est <= threshold {
+		t.Fatalf("setup: result estimates %d tokens, want over Budget.Threshold() = %d", est, threshold)
+	}
 	if err := h.tools.Register(tools.Tool{
-		Schema:   llm.ToolSchema{Name: "big_read", Description: "returns 256 KiB", InputSchema: []byte(`{"type":"object"}`)},
+		Schema:   llm.ToolSchema{Name: "big_read", Description: "returns a token-dense result", InputSchema: []byte(`{"type":"object"}`)},
 		ReadOnly: true,
 		Handler: func(context.Context, tools.Call) tools.Result {
-			return tools.Result{Text: raw256K}
+			return tools.Result{Text: raw}
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -185,7 +195,7 @@ func TestLoopRunCompactsOversizedStep1ToolResultOn32KWindow(t *testing.T) {
 	if step2Tokens > threshold {
 		t.Fatalf("step 2 request tokens = %d > Budget.Threshold() = %d", step2Tokens, threshold)
 	}
-	if !logContainsText(h.log, raw256K) {
-		t.Fatal("raw 256 KiB tool output was not preserved in session.ToolResult on disk")
+	if !logContainsText(h.log, raw) {
+		t.Fatal("raw tool output was not preserved in session.ToolResult on disk")
 	}
 }

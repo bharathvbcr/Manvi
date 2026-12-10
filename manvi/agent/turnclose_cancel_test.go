@@ -192,8 +192,10 @@ func TestCancelDuringFirstOfTwoToolCallsSkipsSecondCompactionAndPhantomStep(t *t
 	defer cancel()
 
 	var secondRan atomic.Int32
-	// Large output pushes history past the small context window so a phantom
-	// step 2 would otherwise trigger compaction or overflow.
+	// Large output pushes history toward the small context window so a phantom
+	// step 2 would otherwise trigger compaction or overflow. The PostExecute
+	// output cap logs it head-cut; a phantom step is still caught by the
+	// Provider.Stream count and the step/start and step/end counts below.
 	largeOutput := strings.Repeat("x", 16000)
 	if err := h.tools.Register(tools.Tool{
 		Schema: llm.ToolSchema{Name: "first", Description: "first"},
@@ -248,7 +250,11 @@ func TestCancelDuringFirstOfTwoToolCallsSkipsSecondCompactionAndPhantomStep(t *t
 			if err := json.Unmarshal(ev.Data, &d); err != nil {
 				t.Fatalf("decode tool result: %v", err)
 			}
-			if d.ToolCallID == "call-1" && d.Text == largeOutput && !d.IsError {
+			// The first call's own output, as the PostExecute output cap
+			// (PR #115) left it: 16000 bytes is over the cap on this window,
+			// so it is logged head-cut with the omission notice.
+			if d.ToolCallID == "call-1" && !d.IsError && strings.HasPrefix(d.Text, largeOutput[:64]) &&
+				(d.Text == largeOutput || strings.Contains(d.Text, "output truncated")) {
 				gotReal = true
 			}
 			if d.ToolCallID == "call-2" && d.Text == unwoundCallText && d.IsError {
