@@ -21,7 +21,7 @@ func (f *fakeExtendedDevmap) ExtendedQuery(_ context.Context, q ExtendedDevmapQu
 
 func TestDevmapModuleRoutesAllExtendedKindsAndValidatesParams(t *testing.T) {
 	status := &mapclient.Status{
-		DBPath: "db", HostContractVersion: 1, SchemaVersion: 29, ExpectedSchemaVersion: 29,
+		DBPath: "db", HostContractVersion: 2, SchemaVersion: 29, ExpectedSchemaVersion: 29,
 		SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 7, IsFresh: true,
 	}
 	cases := []struct {

@@ -101,7 +101,7 @@ Consumers must read `shown`, `total`, `hidden`, `truncated`, `tokens_used`,
 `resolution`, and `walk_incomplete` where present; a capped or incomplete walk
 is not complete coverage. Manvi verifies that `shown` equals the number of
 returned items, `shown + hidden == total`, and `truncated == (hidden > 0)`.
-It also refuses a query unless `host_contract_version` is `1`, both
+It also refuses a query unless `host_contract_version` is `2`, both
 `reader_ready` and `query_ready` are true, the requested capability is
 advertised, and status supplies a non-empty database path and positive
 generation. Schema numbers and `schema_relation` remain diagnostics: the

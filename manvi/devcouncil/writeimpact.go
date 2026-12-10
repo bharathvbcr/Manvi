@@ -2,7 +2,6 @@ package devcouncil
 
 import (
 	"context"
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"path/filepath"
@@ -158,8 +157,10 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 		return "impact check did not run: " + clipLine(err.Error(), 160) + ". Callers of " + target + " are unknown.", 0
 	}
 	generation := res.Index.GenerationID
+	env := res.Completeness
+	env.Normalize()
 	stale := ""
-	if !res.Index.IsFresh {
+	if env.IsStale() {
 		stale = " The index is stale: it does not include this write, so this is who called into the file before it."
 	}
 	var answer struct {
@@ -167,17 +168,16 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 			SourceFile   string `json:"source_file"`
 			SourceSymbol string `json:"source_symbol"`
 		} `json:"items"`
-		Truncated  bool           `json:"truncated"`
-		Resolution jsontext.Value `json:"resolution"`
 	}
 	if err := json.Unmarshal(res.Data, &answer); err != nil {
 		return fmt.Sprintf("impact check did not run: the answer was unreadable (%s). Callers of %s are unknown.",
 			clipLine(err.Error(), 100), target), generation
 	}
-	if string(answer.Resolution) != `"Available"` {
+	if env.Resolution.Status == devmap.ResolutionUnavailable {
 		return fmt.Sprintf("impact (index generation %d): %s is not in the index yet, so its callers are unknown.%s",
 			generation, target, stale), generation
 	}
+	caveats := completenessCaveats(env)
 	seen := map[string]bool{}
 	var callers []string
 	for _, item := range answer.Items {
@@ -189,19 +189,39 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 	}
 	sort.Strings(callers)
 	if len(callers) == 0 {
-		return fmt.Sprintf("impact (index generation %d): no callers of %s outside it in the index%s.%s",
-			generation, target, truncatedNote(answer.Truncated), stale), generation
+		return fmt.Sprintf("impact (index generation %d): no callers of %s outside it in the index%s%s.%s",
+			generation, target, truncatedNote(env.CapTruncation.Truncated), caveats, stale), generation
 	}
 	shown := callers
 	if len(shown) > writeImpactCallers {
 		shown = shown[:writeImpactCallers]
 	}
-	line := fmt.Sprintf("impact (index generation %d): %d caller(s) of %s outside it%s: %s",
-		generation, len(callers), target, truncatedNote(answer.Truncated), strings.Join(shown, ", "))
+	line := fmt.Sprintf("impact (index generation %d): %d caller(s) of %s outside it%s%s: %s",
+		generation, len(callers), target, truncatedNote(env.CapTruncation.Truncated), caveats, strings.Join(shown, ", "))
 	if len(shown) < len(callers) {
 		line += fmt.Sprintf(" and %d more", len(callers)-len(shown))
 	}
 	return clipLine(line, writeImpactMaxBytes-len(stale)) + "." + stale, generation
+}
+
+func completenessCaveats(env devmap.CompletenessEnvelope) string {
+	var parts []string
+	if len(env.GraphCoverageGaps) > 0 {
+		parts = append(parts, fmt.Sprintf("graph coverage gaps: %s", strings.Join(env.GraphCoverageGaps, "; ")))
+	}
+	if len(env.CallBlindFiles) > 0 {
+		parts = append(parts, fmt.Sprintf("%d call-blind file(s)", len(env.CallBlindFiles)))
+	}
+	if len(env.UnmatchedTargets) > 0 {
+		parts = append(parts, fmt.Sprintf("%d unmatched target(s)", len(env.UnmatchedTargets)))
+	}
+	if env.UnresolvedNamesakes.Present {
+		parts = append(parts, fmt.Sprintf("%d unresolved namesake call site(s)", env.UnresolvedNamesakes.Count))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " [incomplete: " + strings.Join(parts, "; ") + "]"
 }
 
 func truncatedNote(truncated bool) string {
