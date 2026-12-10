@@ -576,7 +576,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	// handleStillNamed). The entry the handle was opened through, once unlinked,
 	// is never the name again, so asking about it settles what the count could
 	// not.
-	still, err := handleStillNamed(root, f, name)
+	still, err := checkHandleStillNamed(root, f, name)
 	if err != nil {
 		return 0, fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, cannotConfirm(err))
 	}
@@ -587,7 +587,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	if err != nil {
 		return 0, fmt.Errorf("treefile: inspecting %q after counting its links: %w", name, err)
 	}
-	same, err := unchangedAcross(before, named, after)
+	same, err := checkUnchangedAcross(before, named, after)
 	if err != nil {
 		return 0, fmt.Errorf("treefile: confirming %q: %w", name, cannotConfirm(err))
 	}
@@ -601,6 +601,13 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 // taken in one observation with that lookup; known is false where the platform
 // cannot take one. A variable so a test can stand in for such a platform.
 var nameLinkCount = countNameLinks
+
+// checkHandleStillNamed and checkUnchangedAcross are the other confirmation
+// steps in confirmNamed; variables so tests can inject errors through ReadFile.
+var (
+	checkHandleStillNamed = handleStillNamed
+	checkUnchangedAcross  = unchangedAcross
+)
 
 // Check opens name as ReadFile would and applies every refusal, without reading
 // the body.
