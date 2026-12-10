@@ -477,10 +477,10 @@ func (r *Registry) Tools() []tools.Tool {
 			Batchable: true,
 		},
 		{
-			Schema: schema("devcouncil_search_tools",
+			Schema: schema(tools.SearchToolName,
 				"Search registered tools by capability or keyword without loading full schemas into context. "+
 					"Returns names, groups, descriptions, and active state.",
-				`{"type":"object","properties":{"query":{"type":"string","description":"search query (e.g. 'subagent', 'nav', 'mcp', 'artifact', 'task')"}},"required":[],"additionalProperties":false}`),
+				`{"type":"object","properties":{"query":{"type":"string","description":"search query (e.g. 'git', 'subagent', 'nav', 'mcp', 'artifact', 'task')"}},"required":[],"additionalProperties":false}`),
 			ReadOnly:    true,
 			Group:       tools.GroupCore,
 			DynamicOnly: true,
@@ -490,7 +490,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema(tools.ActivateToolName,
 				"Dynamically activate tools or entire tool groups into the model's active context. "+
 					"Prerequisites declared in requires are resolved and activated automatically.",
-				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['subagent', 'nav', 'mcp', 'artifact', 'task'])"}},"required":["tools"],"additionalProperties":false}`),
+				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['git', 'subagent', 'nav', 'mcp', 'artifact', 'task'])"}},"required":["tools"],"additionalProperties":false}`),
 			ReadOnly:    true,
 			Group:       tools.GroupCore,
 			DynamicOnly: true,

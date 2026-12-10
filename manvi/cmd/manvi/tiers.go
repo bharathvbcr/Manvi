@@ -315,7 +315,8 @@ var operatorScopeRules = []operatorScopeRule{
 
 // isToolOfferingKey matches the settings that choose which tools a turn offers.
 func isToolOfferingKey(key string) bool {
-	return key == toolSurfaceKey || key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey || key == scriptToolKey || key == debateToolKey
+	return key == toolSurfaceKey || key == toolProfileKey || key == toolIdleTurnsKey ||
+		key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey || key == scriptToolKey || key == debateToolKey
 }
 
 // isCheckpointKey matches the settings that govern end-of-turn checkpoint

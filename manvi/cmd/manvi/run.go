@@ -285,11 +285,13 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	if surfaceWarn != "" {
 		_, _ = fmt.Fprintf(notes, "manvi: %s\n", surfaceWarn)
 	}
-	if surfaceMode == ToolSurfaceModeDynamic {
-		pipeline.EnableDynamic()
-	} else {
-		pipeline.SetDynamicMode(false)
-	}
+	// SyncToolProfile turns dynamic mode on for a Dynamic surface (minimal or
+	// standard profile) and off for Full and CoreOnly, without wiping tools a
+	// resumed session had activated; the replay restores those.
+	pipeline.SyncToolProfile(resolveToolProfile(reg, provider.Name()))
+	replayToolActivations(log, pipeline)
+	attachToolActivationLogger(log, pipeline)
+	prepareSessionTools(reg, log, pipeline, provider.Name())
 	// Read once, under the lock, before either the prompt or the runner needs
 	// it. Two lookups would be two chances to see different state.
 	subRunner, caps := harnessFor(pipeline)

@@ -78,9 +78,23 @@ func harnessFlagDefs() []flags.Def {
 		Description: "Tool surface mode for every provider: full (offer every non-discovery tool), dynamic (start " +
 			"with the core set and load extended tools on demand via devcouncil_search_tools / devcouncil_activate_tools), " +
 			"or core_only (offer only core edit-loop tools, omitting discovery and extended tools). Empty leaves the " +
-			"provider default in force (dynamic for local via llm.local.tool_surface, full for other providers). " +
-			"Replaces the deprecated harness.core_tools_only and harness.dynamic_tools booleans. Operator scope: " +
-			"never read from the repository's config.yaml.",
+			"provider default in force (harness.tool_profile, minimal and therefore dynamic for every provider by " +
+			"default; llm.local.tool_surface on the local provider). Replaces the deprecated harness.core_tools_only " +
+			"and harness.dynamic_tools booleans. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: toolProfileKey, Kind: flags.KindEnum, Default: string(tools.ProfileMinimal),
+		Values:  []string{string(tools.ProfileMinimal), string(tools.ProfileStandard), string(tools.ProfileFull)},
+		Mutable: flags.HumanOnly,
+		Description: "Tool schema exposure profile for every provider: minimal starts in dynamic mode with " +
+			"bootstrap and discovery tools only; standard adds common everyday groups (git, nav) while " +
+			"keeping the rest on demand; full disables dynamic mode, exposes every tool up front, and " +
+			"omits discovery tools. An explicit harness.tool_surface or core_tools_only setting takes " +
+			"precedence. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: toolIdleTurnsKey, Kind: flags.KindInt, Default: "6", Mutable: flags.HumanOnly,
+		Description: "Number of consecutive user turns an activated extended tool group may go unused before " +
+			"being evicted at the next turn boundary (0 disables idle eviction). Operator scope: never read " +
+			"from the repository's config.yaml.",
 	}, {
 		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
 		Description: "Deprecated: use harness.tool_surface=core_only instead. Offer only the core tool set, " +
@@ -89,11 +103,12 @@ func harnessFlagDefs() []flags.Def {
 			"one turns it on. Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
-		Description: "Deprecated: use harness.tool_surface=dynamic instead. Start every provider from the core " +
-			"tool set and let the model load the rest on demand with devcouncil_search_tools and " +
-			"devcouncil_activate_tools, instead of sending every schema each request. llm.local.dynamic_tools " +
-			"does the same for the local provider alone (and defaults on there); either one turns it on. " +
-			"Operator scope: never read from the repository's config.yaml.",
+		Description: "Deprecated: use harness.tool_surface=dynamic (or harness.tool_profile) instead. " +
+			"Backward-compatible alias for harness.tool_profile: when harness.tool_surface and " +
+			"harness.tool_profile are unset, true selects minimal (dynamic: load the rest on demand with " +
+			"devcouncil_search_tools and devcouncil_activate_tools) and false selects full. " +
+			"llm.local.dynamic_tools acts as the local-provider alias. Operator scope: never read from the " +
+			"repository's config.yaml.",
 	}, {
 		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
@@ -215,6 +230,8 @@ const serialLookupsKey = "harness.serial_lookups"
 // behalf, so all of them are operator scope.
 const (
 	toolSurfaceKey          = "harness.tool_surface"
+	toolProfileKey          = "harness.tool_profile"
+	toolIdleTurnsKey        = "harness.tool_idle_turns"
 	coreToolsOnlyKey        = "harness.core_tools_only"
 	dynamicToolsKey         = "harness.dynamic_tools"
 	batchToolKey            = "harness.batch_tool"

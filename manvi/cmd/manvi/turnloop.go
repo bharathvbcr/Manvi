@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -228,25 +229,28 @@ func maxSteps(reg *flags.Registry) int {
 }
 
 // resolveToolSurfaceMode resolves the single mutually exclusive tool surface
-// mode for one turn from harness.tool_surface, llm.local.tool_surface, and
-// deprecated boolean fallbacks. When legacy booleans are used, it returns a
-// deprecation (and, if conflicting, conflict-resolution) notice.
+// mode for one turn from harness.tool_surface, harness.tool_profile,
+// llm.local.tool_surface, and deprecated boolean fallbacks. When legacy
+// booleans are used, it returns a deprecation (and, if conflicting,
+// conflict-resolution) notice.
 //
 // Precedence:
 //  1. harness.tool_surface (when non-empty) applies to every provider.
 //  2. On the local provider, llm.local.tool_surface applies when explicitly set
 //     (origin != OriginDefault).
-//  3. Deprecated booleans (harness.core_tools_only, harness.dynamic_tools, and
-//     on local llm.local.core_tools_only, llm.local.dynamic_tools) apply when
-//     no enum flag is explicitly set, with CoreOnly taking precedence if both
-//     core_tools_only and dynamic_tools are true.
-//  4. Defaults: Dynamic for local (from llm.local.tool_surface), Full otherwise.
+//  3. Deprecated core_tools_only booleans (harness.core_tools_only, and on
+//     local llm.local.core_tools_only) select CoreOnly, which also wins over a
+//     conflicting dynamic_tools.
+//  4. An explicit harness.tool_profile: full selects Full, minimal and
+//     standard select Dynamic.
+//  5. Deprecated dynamic_tools booleans (harness.dynamic_tools, and on local
+//     llm.local.dynamic_tools) when explicitly set: true selects Dynamic,
+//     false selects Full.
+//  6. Defaults: harness.tool_profile's default (minimal, so Dynamic) for every
+//     provider; on local, llm.local.tool_surface's default.
 func resolveToolSurfaceMode(reg *flags.Registry, provider string) (ToolSurfaceMode, string) {
 	if reg == nil {
-		if provider == local.Name {
-			return ToolSurfaceModeDynamic, ""
-		}
-		return ToolSurfaceModeFull, ""
+		return ToolSurfaceModeDynamic, ""
 	}
 
 	if v, _, err := reg.String(toolSurfaceKey); err == nil && v != "" {
@@ -254,7 +258,8 @@ func resolveToolSurfaceMode(reg *flags.Registry, provider string) (ToolSurfaceMo
 	}
 
 	hCore, _, _ := reg.Bool(coreToolsOnlyKey)
-	hDyn, _, _ := reg.Bool(dynamicToolsKey)
+	hDyn, hDynOrigin, _ := reg.Bool(dynamicToolsKey)
+	profile, profileExplicit := toolProfileSetting(reg)
 
 	if provider != local.Name {
 		switch {
@@ -265,11 +270,16 @@ func resolveToolSurfaceMode(reg *flags.Registry, provider string) (ToolSurfaceMo
 		case hCore:
 			return ToolSurfaceModeCoreOnly,
 				"harness.core_tools_only is deprecated; set harness.tool_surface=core_only instead"
+		case profileExplicit:
+			return surfaceModeForProfile(profile), ""
 		case hDyn:
 			return ToolSurfaceModeDynamic,
 				"harness.dynamic_tools is deprecated; set harness.tool_surface=dynamic instead"
+		case hDynOrigin != flags.OriginDefault:
+			return ToolSurfaceModeFull,
+				"harness.dynamic_tools is deprecated; set harness.tool_surface=full instead"
 		default:
-			return ToolSurfaceModeFull, ""
+			return surfaceModeForProfile(profile), ""
 		}
 	}
 
@@ -283,7 +293,7 @@ func resolveToolSurfaceMode(reg *flags.Registry, provider string) (ToolSurfaceMo
 
 	coreOn := hCore || lCore
 	dynExplicitOn := hDyn || (lDynOrigin != flags.OriginDefault && lDyn)
-	dynExplicitOff := !hDyn && lDynOrigin != flags.OriginDefault && !lDyn
+	dynExplicitOff := !hDyn && ((hDynOrigin != flags.OriginDefault) || (lDynOrigin != flags.OriginDefault && !lDyn))
 
 	switch {
 	case coreOn && dynExplicitOn:
@@ -297,6 +307,8 @@ func resolveToolSurfaceMode(reg *flags.Registry, provider string) (ToolSurfaceMo
 		}
 		return ToolSurfaceModeCoreOnly,
 			"llm.local.core_tools_only is deprecated; set llm.local.tool_surface=core_only instead"
+	case profileExplicit:
+		return surfaceModeForProfile(profile), ""
 	case dynExplicitOn:
 		if hDyn {
 			return ToolSurfaceModeDynamic,
@@ -305,6 +317,10 @@ func resolveToolSurfaceMode(reg *flags.Registry, provider string) (ToolSurfaceMo
 		return ToolSurfaceModeDynamic,
 			"llm.local.dynamic_tools is deprecated; set llm.local.tool_surface=dynamic instead"
 	case dynExplicitOff:
+		if hDynOrigin != flags.OriginDefault {
+			return ToolSurfaceModeFull,
+				"harness.dynamic_tools is deprecated; set harness.tool_surface=full instead"
+		}
 		return ToolSurfaceModeFull,
 			"llm.local.dynamic_tools is deprecated; set llm.local.tool_surface=full instead"
 	}
@@ -313,6 +329,32 @@ func resolveToolSurfaceMode(reg *flags.Registry, provider string) (ToolSurfaceMo
 		return ToolSurfaceMode(localVal), ""
 	}
 	return ToolSurfaceModeDynamic, ""
+}
+
+// toolProfileSetting reads harness.tool_profile and reports whether it was set
+// explicitly. An unknown value falls back to minimal.
+func toolProfileSetting(reg *flags.Registry) (tools.Profile, bool) {
+	if reg == nil {
+		return tools.ProfileMinimal, false
+	}
+	mode, origin, err := reg.String(toolProfileKey)
+	if err != nil {
+		return tools.ProfileMinimal, false
+	}
+	switch tools.Profile(mode) {
+	case tools.ProfileMinimal, tools.ProfileStandard, tools.ProfileFull:
+		return tools.Profile(mode), origin != flags.OriginDefault
+	}
+	return tools.ProfileMinimal, false
+}
+
+// surfaceModeForProfile maps a tool profile onto the surface mode it implies:
+// full offers everything up front, minimal and standard load on demand.
+func surfaceModeForProfile(p tools.Profile) ToolSurfaceMode {
+	if p.IsDynamic() {
+		return ToolSurfaceModeDynamic
+	}
+	return ToolSurfaceModeFull
 }
 
 // taskCheckoutTool is the task lifecycle's entry point, and the one tool whose
@@ -372,6 +414,117 @@ func toolOffered(pipeline *tools.Registry, mode ToolSurfaceMode, name string) bo
 func assertInvariant(reg *flags.Registry) bool {
 	on, _, err := reg.Bool(flags.LogModelVisibleAssert)
 	return err == nil && on
+}
+
+// resolveToolProfile resolves the effective tool profile for provider. The
+// surface mode (resolveToolSurfaceMode) decides whether tools load on demand:
+// Full and CoreOnly map to ProfileFull (dynamic mode off, discovery tools
+// omitted); Dynamic maps to harness.tool_profile when it names a dynamic
+// profile (standard), and to minimal otherwise.
+//
+// Effective precedence, therefore:
+//  1. harness.tool_surface, llm.local.tool_surface (local) and the deprecated
+//     core_tools_only booleans.
+//  2. Explicit harness.tool_profile (minimal, standard, full).
+//  3. Explicit harness.dynamic_tools alias (true -> minimal, false -> full).
+//  4. For the local provider, explicit llm.local.dynamic_tools alias.
+//  5. Default: minimal (dynamic) for all providers.
+func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
+	mode, _ := resolveToolSurfaceMode(reg, provider)
+	if mode != ToolSurfaceModeDynamic {
+		return tools.ProfileFull
+	}
+	if p, _ := toolProfileSetting(reg); p.IsDynamic() {
+		return p
+	}
+	return tools.ProfileMinimal
+}
+
+// toolIdleTurns returns the configured idle-turn eviction window. Zero or
+// negative values disable idle eviction.
+func toolIdleTurns(reg *flags.Registry) int {
+	n, _, err := reg.Int(toolIdleTurnsKey)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// dynamicToolsEnabled reports whether tools load on demand under the resolved
+// tool profile.
+func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
+	return resolveToolProfile(reg, provider).IsDynamic()
+}
+
+// replayToolActivations replays recorded tool activation, deactivation, and
+// extended-tool-use events from log onto pipeline. Existing session logs that
+// contain no tool-activation events are a clean no-op and fall back to the
+// bootstrap set.
+func replayToolActivations(log *session.Log, pipeline *tools.Registry) {
+	if log == nil || pipeline == nil {
+		return
+	}
+	for _, ev := range log.Events() {
+		switch ev.Type {
+		case session.ToolActivated:
+			var data session.ToolActivationData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && len(data.Tools) > 0 {
+				pipeline.ReplayActivation(data.Tools, ev.Turn)
+			}
+		case session.ToolDeactivated:
+			var data session.ToolDeactivationData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && len(data.Tools) > 0 {
+				pipeline.ReplayDeactivation(data.Tools)
+			}
+		case session.ToolCall:
+			var data session.ToolCallData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && data.Name != "" {
+				pipeline.ReplayToolUse(data.Name, ev.Turn)
+			}
+		}
+	}
+	pipeline.SetTurn(log.Turn())
+}
+
+// attachToolActivationLogger records dynamic tool activations and
+// deactivations into log so resumed sessions restore the active working set.
+func attachToolActivationLogger(log *session.Log, pipeline *tools.Registry) {
+	if log == nil || pipeline == nil {
+		return
+	}
+	pipeline.OnActivationChange(func(ev tools.ActivationEvent) {
+		if len(ev.Tools) == 0 {
+			return
+		}
+		if ev.Activated {
+			_, _ = log.Append(session.ToolActivated, session.ToolActivationData{
+				Tools:  ev.Tools,
+				Groups: ev.Groups,
+				Reason: ev.Reason,
+			})
+		} else {
+			_, _ = log.Append(session.ToolDeactivated, session.ToolDeactivationData{
+				Tools:  ev.Tools,
+				Groups: ev.Groups,
+				Reason: ev.Reason,
+			})
+		}
+	})
+}
+
+// prepareSessionTools synchronizes pipeline to the active profile for provider
+// and evicts extended groups that have gone unused past the idle turn window
+// before the next user turn starts.
+func prepareSessionTools(reg *flags.Registry, log *session.Log, pipeline *tools.Registry, provider string) bool {
+	profile := resolveToolProfile(reg, provider)
+	nextTurn := 1
+	if log != nil {
+		nextTurn = log.Turn() + 1
+	}
+	pipeline.SetTurn(nextTurn)
+	pipeline.SyncToolProfile(profile)
+	pipeline.EvictIdle(nextTurn, toolIdleTurns(reg))
+	return profile.IsDynamic()
 }
 
 func guidanceRouterEnabled(reg *flags.Registry, provider string) bool {

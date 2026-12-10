@@ -263,10 +263,16 @@ func TestLocalDefaultsAreTheOptimizedPair(t *testing.T) {
 	if !guidanceRouterEnabled(reg, local.Name) {
 		t.Error("the guidance router is off by default for local")
 	}
-	// And neither may leak to a frontier provider, where the prompt has never
-	// been the scarce resource and the tool set is chosen for accuracy.
-	if mode, _ := resolveToolSurfaceMode(reg, "anthropic"); mode != ToolSurfaceModeFull || guidanceRouterEnabled(reg, "anthropic") {
-		t.Errorf("a local-only optimization leaked to a frontier provider: surface=%q", mode)
+	// Dynamic tools now default on (minimal profile) for every provider,
+	// while the guidance router remains a local-only optimization.
+	if mode, warn := resolveToolSurfaceMode(reg, "anthropic"); mode != ToolSurfaceModeDynamic || warn != "" {
+		t.Errorf("frontier default surface = (%q, %q), want (%q, \"\")", mode, warn, ToolSurfaceModeDynamic)
+	}
+	if !dynamicToolsEnabled(reg, "anthropic") {
+		t.Error("dynamic tools (minimal profile) should default on for frontier providers")
+	}
+	if guidanceRouterEnabled(reg, "anthropic") {
+		t.Error("a local-only guidance router optimization is enabled for a frontier provider")
 	}
 }
 
