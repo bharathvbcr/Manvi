@@ -95,3 +95,140 @@ func TestVisualProgramAndEventsOwnTheirAnchorsAndMatches(t *testing.T) {
 		t.Fatal("visual event aliases state or bypasses approval")
 	}
 }
+
+func TestVisualFallbackLadderCompileRejectsNonClickNonChangeAndRecoveries(t *testing.T) {
+	var base Capability
+	if err := json.Unmarshal(visualDocument(t), &base); err != nil {
+		t.Fatal(err)
+	}
+	anchor := base.Targets["search"].Visual
+	ladder := Selector{
+		Strategies: []Selector{
+			{Role: "button", Name: "Search"},
+			{Visual: anchor},
+		},
+		Rationale: "fallback to visual anchor",
+		Stability: "visual",
+	}
+
+	// Valid change-effect click with semantic-to-visual fallback compiles.
+	valid := base
+	valid.Targets = map[string]Selector{"search": ladder, "balance": base.Targets["balance"]}
+	validRaw, err := json.Marshal(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Compile(validRaw); err != nil {
+		t.Fatalf("valid semantic-to-visual change click rejected: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*Capability)
+	}{
+		{
+			name: "read_effect_click_with_visual_fallback",
+			mutate: func(c *Capability) {
+				c.Targets["search"] = ladder
+				c.Steps[0].Kind = "click"
+				c.Steps[0].Effect = "read"
+			},
+		},
+		{
+			name: "non_click_change_with_visual_fallback",
+			mutate: func(c *Capability) {
+				c.Targets["search"] = ladder
+				c.Steps[0].Kind = "press"
+				c.Steps[0].Effect = "change"
+			},
+		},
+		{
+			name: "extract_with_visual_fallback",
+			mutate: func(c *Capability) {
+				c.Targets["search"] = ladder
+				c.Steps[0].Kind = "extract"
+				c.Steps[0].Output = "pixels"
+				c.Steps[0].OutputType = "string"
+				c.Steps[0].Effect = "read"
+			},
+		},
+		{
+			name: "recovery_when_target_with_visual_fallback",
+			mutate: func(c *Capability) {
+				c.Targets["search"] = Selector{Role: "button", Name: "Search"}
+				c.Targets["overlay"] = ladder
+				c.Targets["dismiss"] = Selector{Role: "button", Name: "Dismiss"}
+				c.Recoveries = []Recovery{{
+					ID:     "dismiss_overlay",
+					When:   RecoveryWhen{Target: "overlay", Predicate: Predicate{Op: "exists"}},
+					Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+					Max:    1,
+				}}
+			},
+		},
+		{
+			name: "recovery_action_target_with_visual_fallback",
+			mutate: func(c *Capability) {
+				c.Targets["search"] = Selector{Role: "button", Name: "Search"}
+				c.Targets["dismiss"] = ladder
+				c.Recoveries = []Recovery{{
+					ID:     "dismiss_overlay",
+					When:   RecoveryWhen{Target: "search", Predicate: Predicate{Op: "exists"}},
+					Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+					Max:    1,
+				}}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var c Capability
+			if err := json.Unmarshal(visualDocument(t), &c); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&c)
+			raw, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Compile(raw); err == nil {
+				t.Fatalf("%s: expected Compile to reject visual fallback", tc.name)
+			}
+		})
+	}
+}
+
+func TestReducerRejectsVisualMatchOnNonClickOrReadStep(t *testing.T) {
+	p, err := Compile(visualDocument(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := p.Capability().Targets["search"].Visual
+	for _, mutate := range []func(*Program){
+		func(prog *Program) { prog.spec.Steps[0].Effect = "read" },
+		func(prog *Program) { prog.spec.Steps[0].Kind = "press" },
+	} {
+		clone := &Program{raw: p.raw, digest: p.digest, spec: p.Capability(), positions: p.positions}
+		mutate(clone)
+		s := start(t, clone)
+		e := inputEvent(s, "observed")
+		e.Observation = Observation{
+			ID:         "frame",
+			TargetID:   "visual-1",
+			Matches:    1,
+			Complete:   true,
+			Actionable: true,
+			Visual: &VisualMatch{
+				TargetID:     "visual-1",
+				AnchorSHA256: a.SHA256,
+				FrameSHA256:  strings.Repeat("a", 64),
+				Matched:      PixelRect{Width: 8, Height: 8},
+			},
+		}
+		if _, _, err := Reduce(clone, s, e, nil); err == nil {
+			t.Fatal("reducer accepted visual match on non-click or read-effect step")
+		}
+	}
+}
+

@@ -3,10 +3,10 @@
 use crate::platform::{SupervisedChild, inherit_lease, terminate, watch_parent};
 use desktop_core::err as error;
 use desktop_core::{
-    Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
-    resolve_visual, state_fingerprint,
+    Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_NODES, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, PixelRect, Request, ResolvedTarget,
+    Response, Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms,
+    protected_node_rects, resolve, resolve_visual_with_protected, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -114,7 +114,13 @@ fn platform(request: WorkerRequest) -> Result<Value> {
         let observation_id = request
             .observation_id
             .ok_or_else(|| error("invalid_request", "Observation identity required"))?;
-        let visual = resolve_visual(&window, &capture, &anchor, &observation_id)?;
+        let visual = resolve_visual_with_protected(
+            &window,
+            &capture,
+            &anchor,
+            &observation_id,
+            &request.protected_regions,
+        )?;
         return serde_json::to_value(ResolvedTarget::Visual { visual })
             .map_err(|e| DesktopError::new("serialization", e.to_string()));
     }
@@ -175,6 +181,7 @@ pub fn run() -> Result<()> {
                 expected_state: None,
                 expected_nodes: None,
                 expected_input: None,
+                protected_regions: Vec::new(),
             })?;
             output(Response::success("probe", value))
         }
@@ -334,6 +341,7 @@ fn dispatch(
         expected_state: None,
         expected_nodes: None,
         expected_input: None,
+        protected_regions: Vec::new(),
     };
     if request.id.is_empty() || request.id.len() > 160 {
         return Err(error(
@@ -499,6 +507,8 @@ fn dispatch(
             struct Payload {
                 observation_id: String,
                 selector: Selector,
+                #[serde(default)]
+                protected_regions: Vec<PixelRect>,
             }
             let payload: Payload = decode(request.payload.clone())?;
             let observed = observation(session, &payload.observation_id)?;
@@ -522,11 +532,39 @@ fn dispatch(
                         "Visual target cache is full; observe again",
                     ));
                 }
+                if payload.protected_regions.len() > MAX_NODES {
+                    return Err(error(
+                        "protected_region",
+                        "Too many protected pixel regions",
+                    ));
+                }
+                for rect in &payload.protected_regions {
+                    if !rect.inside(observed.screenshot.width, observed.screenshot.height) {
+                        return Err(error(
+                            "protected_region",
+                            "Protected pixel region is outside the scoped frame",
+                        ));
+                    }
+                }
+                let mut protected = payload.protected_regions;
+                protected.extend(protected_node_rects(
+                    observed.window.bounds,
+                    &observed.nodes,
+                    observed.screenshot.width,
+                    observed.screenshot.height,
+                )?);
+                if protected.iter().any(|r| anchor.search.overlaps(*r)) {
+                    return Err(error(
+                        "protected_region",
+                        "Visual search overlaps protected pixels",
+                    ));
+                }
                 let mut worker = make_worker("resolve_target");
                 worker.window = Some(observed.window.clone());
                 worker.capture = Some(observed.screenshot.clone());
                 worker.observation_id = Some(payload.observation_id);
                 worker.visual_anchor = Some(anchor);
+                worker.protected_regions = protected;
                 pending.insert(
                     request.id.clone(),
                     start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
@@ -1639,5 +1677,121 @@ mod tests {
         release_idle_lease(&mut lease, &sessions, &HashMap::new());
         assert!(lease.is_none());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn resolve_target_rejects_overlapping_host_protected_region_before_worker() {
+        let (mut sessions, mut request) = visual_fixture();
+        let anchor = sessions["session"].visual_targets["visual-fixture"]
+            .1
+            .clone();
+        request.op = "resolve_target".into();
+        request.payload = json!({
+            "observation_id": "observed",
+            "selector": {"visual": anchor},
+            "protected_regions": [{"x": 10, "y": 10, "width": 20, "height": 10}]
+        });
+        let err = dispatch_without_helper(&request, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "protected_region");
+        assert!(sessions["session"].pending.is_none());
+    }
+
+    #[test]
+    fn resolve_target_rejects_overlapping_password_or_redacted_node_without_host_regions() {
+        let (mut sessions, mut request) = visual_fixture();
+        let anchor = sessions["session"].visual_targets["visual-fixture"]
+            .1
+            .clone();
+        let obs = sessions
+            .get_mut("session")
+            .unwrap()
+            .observation
+            .as_mut()
+            .unwrap();
+        obs.window.bounds = desktop_core::Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 80.0,
+            height: 80.0,
+        };
+        obs.window.scale = 1.25;
+        obs.screenshot.width = 100;
+        obs.screenshot.height = 100;
+        obs.nodes.push(desktop_core::Node {
+            id: "pwd".into(),
+            role: "password_text".into(),
+            name: "Password".into(),
+            value: None,
+            identifier: None,
+            parent: None,
+            bounds: Some(desktop_core::Bounds {
+                x: 8.0,
+                y: 8.0,
+                width: 16.0,
+                height: 8.0,
+            }),
+            enabled: true,
+            editable: true,
+            actions: vec![],
+            native_path: vec![1],
+        });
+        request.op = "resolve_target".into();
+        request.payload = json!({
+            "observation_id": "observed",
+            "selector": {"visual": anchor}
+        });
+        let err = dispatch_without_helper(&request, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "protected_region");
+        assert!(sessions["session"].pending.is_none());
+    }
+
+    #[test]
+    fn resolve_target_fails_closed_on_invalid_protected_regions_or_unbounded_sensitive_node() {
+        let (mut sessions, mut request) = visual_fixture();
+        let anchor = sessions["session"].visual_targets["visual-fixture"]
+            .1
+            .clone();
+        request.op = "resolve_target".into();
+        request.payload = json!({
+            "observation_id": "observed",
+            "selector": {"visual": anchor},
+            "protected_regions": [{"x": 95, "y": 95, "width": 20, "height": 20}]
+        });
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "protected_region"
+        );
+
+        let obs = sessions
+            .get_mut("session")
+            .unwrap()
+            .observation
+            .as_mut()
+            .unwrap();
+        obs.nodes.push(desktop_core::Node {
+            id: "redacted-no-bounds".into(),
+            role: "text_field".into(),
+            name: "Token".into(),
+            value: Some("[redacted]".into()),
+            identifier: None,
+            parent: None,
+            bounds: None,
+            enabled: true,
+            editable: false,
+            actions: vec![],
+            native_path: vec![2],
+        });
+        request.payload = json!({
+            "observation_id": "observed",
+            "selector": {"visual": anchor}
+        });
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "protected_region"
+        );
     }
 }

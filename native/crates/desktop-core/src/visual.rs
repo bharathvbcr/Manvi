@@ -3,7 +3,7 @@ use crate::{
     sha256_hex,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 
@@ -20,13 +20,105 @@ pub struct PixelRect {
     pub height: u32,
 }
 
+const REDACTED_TEXT: &str = "[redacted]";
+const MASK_COLOR: Rgba<u8> = Rgba([20, 20, 24, 255]);
+
 impl PixelRect {
-    fn inside(self, width: u32, height: u32) -> bool {
+    pub fn inside(self, width: u32, height: u32) -> bool {
         self.width > 0
             && self.height > 0
             && self.x.checked_add(self.width).is_some_and(|v| v <= width)
             && self.y.checked_add(self.height).is_some_and(|v| v <= height)
     }
+
+    pub fn overlaps(self, other: Self) -> bool {
+        if self.width == 0 || self.height == 0 || other.width == 0 || other.height == 0 {
+            return false;
+        }
+        let sx1 = u64::from(self.x) + u64::from(self.width);
+        let sy1 = u64::from(self.y) + u64::from(self.height);
+        let ox1 = u64::from(other.x) + u64::from(other.width);
+        let oy1 = u64::from(other.y) + u64::from(other.height);
+        u64::from(self.x) < ox1
+            && u64::from(other.x) < sx1
+            && u64::from(self.y) < oy1
+            && u64::from(other.y) < sy1
+    }
+}
+
+/// Projects a sensitive node's window-space bounds into frame pixel coordinates
+/// using the exact same floor/ceil + 2px padding and frame intersection rule as
+/// Go's `sensitivePixelRect` across integer and non-integer HiDPI scales.
+pub fn sensitive_pixel_rect(
+    node_bounds: Option<Bounds>,
+    window_bounds: Bounds,
+    width: u32,
+    height: u32,
+) -> Result<Option<PixelRect>> {
+    let Some(bounds) = node_bounds.filter(|b| b.valid()) else {
+        return Err(failure(
+            "protected_region",
+            "Sensitive region has no reliable bounds",
+        ));
+    };
+    if !window_bounds.valid() || width == 0 || height == 0 {
+        return Err(failure(
+            "protected_region",
+            "Capture geometry is unavailable for protected region projection",
+        ));
+    }
+    let sx = f64::from(width) / window_bounds.width;
+    let sy = f64::from(height) / window_bounds.height;
+    let x0_f = ((bounds.x - window_bounds.x) * sx).floor() - 2.0;
+    let y0_f = ((bounds.y - window_bounds.y) * sy).floor() - 2.0;
+    let x1_f = ((bounds.x + bounds.width - window_bounds.x) * sx).ceil() + 2.0;
+    let y1_f = ((bounds.y + bounds.height - window_bounds.y) * sy).ceil() + 2.0;
+    if ![x0_f, y0_f, x1_f, y1_f].into_iter().all(f64::is_finite) {
+        return Err(failure(
+            "protected_region",
+            "Sensitive region projection is not finite",
+        ));
+    }
+    let x0 = x0_f.clamp(0.0, f64::from(width)) as u32;
+    let y0 = y0_f.clamp(0.0, f64::from(height)) as u32;
+    let x1 = x1_f.clamp(0.0, f64::from(width)) as u32;
+    let y1 = y1_f.clamp(0.0, f64::from(height)) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return Ok(None);
+    }
+    Ok(Some(PixelRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }))
+}
+
+fn is_protected_node(node: &Node) -> bool {
+    if node.value.as_deref() == Some(REDACTED_TEXT) {
+        return true;
+    }
+    let role = node.role.to_ascii_lowercase();
+    role.contains("password") || role.contains("secure")
+}
+
+/// Computes projected pixel rectangles for intrinsically protected controls
+/// (password/secure text fields and already-redacted nodes) in `nodes`.
+pub fn protected_node_rects(
+    window_bounds: Bounds,
+    nodes: &[Node],
+    width: u32,
+    height: u32,
+) -> Result<Vec<PixelRect>> {
+    let mut rects = Vec::new();
+    for node in nodes {
+        if is_protected_node(node)
+            && let Some(rect) = sensitive_pixel_rect(node.bounds, window_bounds, width, height)?
+        {
+            rects.push(rect);
+        }
+    }
+    Ok(rects)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -172,6 +264,7 @@ fn matched_frame(
     window: &Window,
     capture: &Screenshot,
     anchor: &VisualAnchor,
+    protected: &[PixelRect],
 ) -> Result<(PixelRect, String)> {
     anchor.validate()?;
     if !window.bounds.valid()
@@ -206,13 +299,24 @@ fn matched_frame(
             "A visual anchor must be opaque and nonuniform",
         ));
     }
-    let (_, frame) = decode_png(
+    let (_, mut frame) = decode_png(
         &capture.base64,
         capture.width,
         capture.height,
         12 * 1024 * 1024,
     )?;
     let frame_hash = sha256_hex(frame.as_raw());
+    for rect in protected {
+        let x0 = rect.x.min(frame.width());
+        let y0 = rect.y.min(frame.height());
+        let x1 = rect.x.saturating_add(rect.width).min(frame.width());
+        let y1 = rect.y.saturating_add(rect.height).min(frame.height());
+        for py in y0..y1 {
+            for px in x0..x1 {
+                frame.put_pixel(px, py, MASK_COLOR);
+            }
+        }
+    }
     let mut found = None;
     let mut compared = 0u64;
     for y in anchor.search.y..=anchor.search.y + anchor.search.height - anchor.height {
@@ -277,13 +381,23 @@ pub fn resolve_visual(
     anchor: &VisualAnchor,
     observation_id: &str,
 ) -> Result<VisualMatch> {
+    resolve_visual_with_protected(window, capture, anchor, observation_id, &[])
+}
+
+pub fn resolve_visual_with_protected(
+    window: &Window,
+    capture: &Screenshot,
+    anchor: &VisualAnchor,
+    observation_id: &str,
+    protected: &[PixelRect],
+) -> Result<VisualMatch> {
     if observation_id.is_empty() || observation_id.len() > 160 {
         return Err(failure(
             "invalid_request",
             "Visual resolution requires a bounded observation identity",
         ));
     }
-    let (matched, frame_sha256) = matched_frame(window, capture, anchor)?;
+    let (matched, frame_sha256) = matched_frame(window, capture, anchor, protected)?;
     let binding = serde_json::to_vec(&(observation_id, window, anchor, matched, &frame_sha256))
         .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
     Ok(VisualMatch {
@@ -319,7 +433,7 @@ pub fn revalidate_visual(
             "Visual targets accept only their bound click offset",
         ));
     }
-    let (matched, frame_hash) = matched_frame(window, capture, anchor)?;
+    let (matched, frame_hash) = matched_frame(window, capture, anchor, &[])?;
     if matched != expected.matched
         || !screen_bounds(window, anchor, matched).near(expected.screen_bounds, 0.0)
         || frame_hash != expected.frame_sha256
@@ -637,5 +751,158 @@ mod tests {
                 .code,
             "visual_search_limit"
         );
+    }
+
+    #[test]
+    fn sensitive_pixel_rect_matches_go_projection_across_hidpi_scales() {
+        use super::{protected_node_rects, sensitive_pixel_rect};
+        use crate::Node;
+
+        // Non-integer HiDPI 1.5x scale: window (10, 20, 100x80) -> 150x120 pixels.
+        let win = Bounds {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 80.0,
+        };
+        let node = Bounds {
+            x: 15.0,
+            y: 25.0,
+            width: 20.0,
+            height: 10.0,
+        };
+        assert_eq!(
+            sensitive_pixel_rect(Some(node), win, 150, 120).unwrap(),
+            Some(PixelRect {
+                x: 5,
+                y: 5,
+                width: 35,
+                height: 20,
+            })
+        );
+
+        // Non-integer HiDPI 1.25x scale with negative window origin.
+        let neg_win = Bounds {
+            x: -20.0,
+            y: -10.0,
+            width: 80.0,
+            height: 80.0,
+        };
+        let neg_node = Bounds {
+            x: -10.5,
+            y: -2.2,
+            width: 12.4,
+            height: 8.4,
+        };
+        // sx = 100/80 = 1.25, sy = 1.25
+        // x0 = floor(9.5*1.25) - 2 = floor(11.875) - 2 = 9
+        // y0 = floor(7.8*1.25) - 2 = floor(9.75) - 2 = 7
+        // x1 = ceil(21.9*1.25) + 2 = ceil(27.375) + 2 = 30
+        // y1 = ceil(16.2*1.25) + 2 = ceil(20.25) + 2 = 23
+        assert_eq!(
+            sensitive_pixel_rect(Some(neg_node), neg_win, 100, 100).unwrap(),
+            Some(PixelRect {
+                x: 9,
+                y: 7,
+                width: 21,
+                height: 16,
+            })
+        );
+
+        // Wholly off-screen sensitive control yields None (empty intersection).
+        let offscreen = Bounds {
+            x: 200.0,
+            y: 200.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        assert_eq!(
+            sensitive_pixel_rect(Some(offscreen), win, 150, 120).unwrap(),
+            None
+        );
+
+        // Missing or invalid bounds fail closed with protected_region.
+        assert_eq!(
+            sensitive_pixel_rect(None, win, 150, 120).unwrap_err().code,
+            "protected_region"
+        );
+
+        // protected_node_rects detects password/secure roles and [redacted] values.
+        let nodes = vec![
+            Node {
+                id: "n1".into(),
+                role: "password_text".into(),
+                name: "Pass".into(),
+                value: None,
+                identifier: None,
+                parent: None,
+                bounds: Some(node),
+                enabled: true,
+                editable: true,
+                actions: vec![],
+                native_path: vec![0],
+            },
+            Node {
+                id: "n2".into(),
+                role: "text_field".into(),
+                name: "Public".into(),
+                value: Some("visible".into()),
+                identifier: None,
+                parent: None,
+                bounds: Some(node),
+                enabled: true,
+                editable: true,
+                actions: vec![],
+                native_path: vec![1],
+            },
+            Node {
+                id: "n3".into(),
+                role: "text_field".into(),
+                name: "Secret".into(),
+                value: Some("[redacted]".into()),
+                identifier: None,
+                parent: None,
+                bounds: Some(node),
+                enabled: true,
+                editable: false,
+                actions: vec![],
+                native_path: vec![2],
+            },
+        ];
+        let rects = protected_node_rects(win, &nodes, 150, 120).unwrap();
+        assert_eq!(rects.len(), 2);
+    }
+
+    #[test]
+    fn resolve_visual_with_protected_masks_protected_pixels_before_matching() {
+        use super::resolve_visual_with_protected;
+
+        let (window, capture, anchor, _, _) = fixture();
+        // Masking the region containing the template prevents matching as a secondary safeguard.
+        let overlapping = [PixelRect {
+            x: 10,
+            y: 12,
+            width: 8,
+            height: 8,
+        }];
+        assert_eq!(
+            resolve_visual_with_protected(&window, &capture, &anchor, "o", &overlapping)
+                .unwrap_err()
+                .code,
+            "target_missing"
+        );
+
+        // Masking an unrelated region still allows matching and preserves the raw full-frame hash.
+        let disjoint = [PixelRect {
+            x: 40,
+            y: 40,
+            width: 10,
+            height: 10,
+        }];
+        let unmasked = resolve_visual(&window, &capture, &anchor, "o").unwrap();
+        let masked =
+            resolve_visual_with_protected(&window, &capture, &anchor, "o", &disjoint).unwrap();
+        assert_eq!(masked.matched, unmasked.matched);
+        assert_eq!(masked.frame_sha256, unmasked.frame_sha256);
     }
 }

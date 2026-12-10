@@ -115,6 +115,16 @@ func (s Selector) Ladder() []Selector {
 	return []Selector{flat}
 }
 
+// HasVisual reports whether any rung in the selector ladder is a visual anchor.
+func (s Selector) HasVisual() bool {
+	for _, rung := range s.Ladder() {
+		if rung.Visual != nil {
+			return true
+		}
+	}
+	return false
+}
+
 type Predicate struct {
 	Op       string `json:"op"`
 	Expected Ref    `json:"expected"`
@@ -397,6 +407,9 @@ func Compile(raw []byte) (*Program, error) {
 		if _, ok := c.Targets[r.Action.Target]; !ok {
 			return nil, fmt.Errorf("recovery %s references missing action.target", r.ID)
 		}
+		if c.Targets[r.When.Target].HasVisual() || c.Targets[r.Action.Target].HasVisual() {
+			return nil, fmt.Errorf("recovery %s cannot use visual targets", r.ID)
+		}
 		if r.Max < 1 || r.Max > 5 {
 			return nil, fmt.Errorf("recovery %s max must be 1..5", r.ID)
 		}
@@ -432,7 +445,7 @@ func Compile(raw []byte) (*Program, error) {
 		if s.Effect != "read" && s.Effect != "change" {
 			return nil, fmt.Errorf("step %s needs explicit effect", s.ID)
 		}
-		if primary := c.Targets[s.Target].Primary(); primary.Visual != nil && (s.Kind != "click" || s.Effect != "change") {
+		if c.Targets[s.Target].HasVisual() && (s.Kind != "click" || s.Effect != "change") {
 			return nil, errors.New("visual targets support only explicitly approved change-effect clicks")
 		}
 		switch s.Kind {
