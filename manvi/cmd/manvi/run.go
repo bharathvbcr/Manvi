@@ -291,6 +291,8 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	subRunner, caps := harnessFor(pipeline)
 	promptOpts := PromptOptions{
 		Provider:         provider.Name(),
+		Tools:            pipeline,
+		CoreOnly:         coreOnly,
 		TaskToolsOffered: taskToolsOffered(pipeline, coreOnly),
 		BatchOffered:     batchToolOffered(pipeline, coreOnly),
 		DynamicTools:     dynamic,

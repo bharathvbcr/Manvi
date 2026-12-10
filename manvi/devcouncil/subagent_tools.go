@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -604,6 +605,9 @@ func (r resolvedRole) apply(req *SubAgentRequest) {
 	}
 	req.ModelSpec = r.Def.Model
 	req.SystemPrompt = r.Def.SystemPrompt
+	if len(r.Def.PromptSections) > 0 {
+		req.PromptSections = append([]prompt.SectionDescriptor(nil), r.Def.PromptSections...)
+	}
 	req.Surface = r.Surface
 	req.ReadOnly = r.ReadOnly
 }
@@ -914,6 +918,11 @@ type SubAgentRequest struct {
 	// the parent's builder prompt — the bill would move and the behaviour would
 	// not.
 	SystemPrompt string
+	// PromptSections carries declarative, capability-predicated sections from
+	// the role definition (and any dispatch-level contract sections such as
+	// criterion verdicts). When non-empty, the sub-agent runner compiles them
+	// against the child's actual narrowed tool surface via prompt.Registry.
+	PromptSections []prompt.SectionDescriptor
 	// Surface is the tool set the role declared: whether it admits the MCP
 	// group, and any allowlist it named. A zero value means no role was named
 	// and the child inherits the parent's surface, narrowed only by ReadOnly.

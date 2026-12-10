@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 )
 
 // ManagedSession is one provider connection, never an external terminal.
@@ -97,8 +98,28 @@ type ManagedRunner struct {
 	blocked []*blockedCheckout
 	// reapStop ends the background reapers of held checkouts when the runner
 	// closes; made when the first hold is taken, closed once by Close.
-	reapStop chan struct{}
-	stopOnce sync.Once
+	reapStop   chan struct{}
+	stopOnce   sync.Once
+	lastPrompt prompt.Report
+}
+
+func (r *ManagedRunner) recordPromptReport(report prompt.Report) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.lastPrompt = report
+	r.mu.Unlock()
+}
+
+// LastPromptReport returns the most recent prompt.Report compiled by this runner.
+func (r *ManagedRunner) LastPromptReport() prompt.Report {
+	if r == nil {
+		return prompt.Report{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastPrompt
 }
 
 type managedRun struct {
@@ -1203,7 +1224,8 @@ func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json
 	launched = true
 	// A follow-up's session already has the task. Sending the brief again would
 	// repeat the first turn. The queued message is the one turn this process gets.
-	brief := managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue)
+	brief, promptReport := compileManagedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue)
+	r.recordPromptReport(promptReport)
 	if job.parentID != "" {
 		brief = turnText
 	}
@@ -1282,37 +1304,83 @@ func (j *managedJob) claimActivation(owner, session string, pid int) (receipt js
 var managedActivateInitWait = 2 * time.Second
 
 func managedTurn(provider, mode, brief string, maxContinue int) string {
-	var opening string
-	if maxContinue > 0 {
-		opening = fmt.Sprintf(
-			"You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is an unattended multi-turn session (up to %d follow-up turns after the first): permission requests go to the host's approval queue, and the host or peer agents may deliver follow-up messages between turns. Nobody can answer a question you ask in text while a turn is running, so when you finish a step or need a person's decision, stop cleanly and state what is done or needed.",
-			maxContinue,
-		)
-	} else {
-		opening = "You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is one unattended turn: permission requests go to the host's approval queue, but nobody can answer a question you ask in text before the turn ends, so when you need a person's decision, stop and say what is needed."
-	}
-	parts := []string{opening}
-	switch provider {
-	case "claude":
-		parts = append(parts, "This session loads user settings only, so the repository's project instructions, rules, skills and MCP servers were not loaded for you. Before anything else, read the repository's AGENTS.md and CLAUDE.md, and any rules or skills directories it has, and follow them.")
-	case "agy":
-		parts = append(parts, "This session disables default customizations, so repository-local hooks and custom plugins were not loaded automatically. Before anything else, read the repository's AGENTS.md and GEMINI.md, and any rules or skills directories it has, and follow them.")
-	}
-	if mode == "inspect" {
-		parts = append(parts, "Inspect and propose a plan; do not modify files or change the task's status.")
-	} else {
-		parts = append(parts, "Carry out the saved task within the selected permission mode. When coordinating with peer agents in this repository, use the attached waylode_agent_inbox, waylode_agent_send, and waylode_inbox_read tools to check and exchange handoffs. When every acceptance criterion is met and your verification passed, mark the task done with the waylode_complete_task tool (a legacy gitpulse-mcp build names it gitpulse_complete_task), using the id on the brief's Task: line and a short summary of what changed and how you verified it; if anything is unfinished or needs a person's judgement, use status review instead and say what remains. If this session has neither tool (Manvi attaches it only when waylode-mcp or gitpulse-mcp resolves, and your own MCP servers are not loaded here), end your turn by stating the task id, the status you would have set and that summary.")
-	}
-	parts = append(parts, "Do not publish changes (push, merge, release) on the user's behalf.")
-	// Say the brief carries guidance only when this brief does. Manvi and the
-	// store that renders briefs ship separately, so a store that predates the
-	// section must not be described as having it.
-	if strings.Contains(brief, managedGuidanceHeading) {
-		parts = append(parts, "The task brief follows. It opens with the agent guidance every Waylode handoff carries, then the saved task.")
-	} else {
-		parts = append(parts, "The task brief follows. Before you change anything, read the repository's own instructions and the code the task touches, and verify your work with the project's own checks.")
-	}
-	return strings.Join(append(parts, brief), "\n\n")
+	text, _ := compileManagedTurn(provider, mode, brief, maxContinue)
+	return text
+}
+
+// compileManagedTurn compiles the managed turn preface through the shared
+// prompt.Registry using declarative Providers and RequiresWrite predicates, and
+// appends brief verbatim at the end so its exact bytes are preserved.
+func compileManagedTurn(provider, mode, brief string, maxContinue int) (string, prompt.Report) {
+	reg := prompt.NewRegistry()
+	_ = reg.Register(
+		prompt.SectionDescriptor{
+			Name:      "managed-opening",
+			Order:     10,
+			Essential: true,
+			Render: func(prompt.CapabilitySurface) string {
+				if maxContinue > 0 {
+					return fmt.Sprintf(
+						"You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is an unattended multi-turn session (up to %d follow-up turns after the first): permission requests go to the host's approval queue, and the host or peer agents may deliver follow-up messages between turns. Nobody can answer a question you ask in text while a turn is running, so when you finish a step or need a person's decision, stop cleanly and state what is done or needed.",
+						maxContinue,
+					)
+				}
+				return "You are a managed coding agent that Manvi started for a saved Waylode task, in the checkout that is your working directory. This is one unattended turn: permission requests go to the host's approval queue, but nobody can answer a question you ask in text before the turn ends, so when you need a person's decision, stop and say what is needed."
+			},
+		},
+		prompt.SectionDescriptor{
+			Name:      "managed-claude-settings",
+			Order:     20,
+			Essential: true,
+			Providers: []string{"claude"},
+			Text:      "This session loads user settings only, so the repository's project instructions, rules, skills and MCP servers were not loaded for you. Before anything else, read the repository's AGENTS.md and CLAUDE.md, and any rules or skills directories it has, and follow them.",
+		},
+		prompt.SectionDescriptor{
+			Name:      "managed-agy-settings",
+			Order:     20,
+			Essential: true,
+			Providers: []string{"agy"},
+			Text:      "This session disables default customizations, so repository-local hooks and custom plugins were not loaded automatically. Before anything else, read the repository's AGENTS.md and GEMINI.md, and any rules or skills directories it has, and follow them.",
+		},
+		prompt.SectionDescriptor{
+			Name:      "managed-scope",
+			Order:     30,
+			Essential: true,
+			Render: func(s prompt.CapabilitySurface) string {
+				if !s.CanWrite() {
+					return "Inspect and propose a plan; do not modify files or change the task's status."
+				}
+				return ""
+			},
+		},
+		prompt.SectionDescriptor{
+			Name:          "managed-execute-scope",
+			Order:         30,
+			Essential:     true,
+			RequiresWrite: true,
+			Text:          "Carry out the saved task within the selected permission mode. When coordinating with peer agents in this repository, use the attached waylode_agent_inbox, waylode_agent_send, and waylode_inbox_read tools to check and exchange handoffs. When every acceptance criterion is met and your verification passed, mark the task done with the waylode_complete_task tool (a legacy gitpulse-mcp build names it gitpulse_complete_task), using the id on the brief's Task: line and a short summary of what changed and how you verified it; if anything is unfinished or needs a person's judgement, use status review instead and say what remains. If this session has neither tool (Manvi attaches it only when waylode-mcp or gitpulse-mcp resolves, and your own MCP servers are not loaded here), end your turn by stating the task id, the status you would have set and that summary.",
+		},
+		prompt.SectionDescriptor{
+			Name:      "managed-no-publish",
+			Order:     40,
+			Essential: true,
+			Text:      "Do not publish changes (push, merge, release) on the user's behalf.",
+		},
+		prompt.SectionDescriptor{
+			Name:      "managed-brief-intro",
+			Order:     50,
+			Essential: true,
+			Render: func(prompt.CapabilitySurface) string {
+				if strings.Contains(brief, managedGuidanceHeading) {
+					return "The task brief follows. It opens with the agent guidance every Waylode handoff carries, then the saved task."
+				}
+				return "The task brief follows. Before you change anything, read the repository's own instructions and the code the task touches, and verify your work with the project's own checks."
+			},
+		},
+	)
+	surface := prompt.NewSurface(provider, prompt.DensityFull, nil, nil, mode != "inspect")
+	preface, report := reg.Compile(surface, 0)
+	return preface + "\n\n" + brief, report
 }
 
 // managedGuidanceHeading is the section dc-store's brief renders its agent

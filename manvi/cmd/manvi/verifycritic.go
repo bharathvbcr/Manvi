@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	promptpkg "github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -107,10 +108,15 @@ func (c *serveCritic) Judge(ctx context.Context, worktree, prompt string, criter
 		return "", fmt.Errorf("the critic will not judge %q: %w", worktree, err)
 	}
 	req := devcouncil.SubAgentRequest{Label: "verify-critic", Prompt: strings.TrimSpace(prompt), WorktreePath: root}
-	// The role's own placement, prompt and surface, read-only whatever the role
-	// says: the same policy the checkpoint critic runs under.
+	// The role's own placement, prompt sections and surface, read-only whatever
+	// the role says: the same policy the checkpoint critic runs under.
 	devcouncil.ApplyRole(&req, runtime.def, true)
-	req.SystemPrompt = strings.TrimRight(runtime.def.SystemPrompt, "\n") + "\n\n" + devcouncil.CriterionVerdictInstruction(criteria)
+	req.PromptSections = append(req.PromptSections, promptpkg.SectionDescriptor{
+		Name:      "criterion-verdict",
+		Order:     80,
+		Essential: true,
+		Text:      devcouncil.CriterionVerdictInstruction(criteria),
+	})
 	// A verdict goes to the advisor tier. Without a tier the child inherits the
 	// session's model, which is the tier profile bypassed.
 	req.Tier = agents.Route(runtime.def, true, true, 1)

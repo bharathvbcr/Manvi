@@ -6,6 +6,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // Subagent lifecycle states.
@@ -98,6 +101,11 @@ type Definition struct {
 	Role         string `json:"role"`
 	Description  string `json:"description"`
 	SystemPrompt string `json:"system_prompt"`
+	// PromptSections holds declarative, capability-predicated prompt sections
+	// for this role. When populated, CompilePrompt compiles them against the
+	// child's actual runtime CapabilitySurface so a role cannot emit directives
+	// for tools or write permissions that were withheld.
+	PromptSections []prompt.SectionDescriptor `json:"-"`
 	// Model is where the child runs: "inherit", "provider/model", a bare
 	// provider, or a bare model. See ParsePlacement. Only an operator may name
 	// a model here; a role a model authors names a Tier instead, and
@@ -151,26 +159,62 @@ func NewRegistry() *Registry {
 		Name:        "research",
 		Role:        "Codebase & Documentation Researcher",
 		Description: "Read-only research subagent with exploration, dev map, and search tools for codebase surveys and docs verification.",
-		// The search caveat is here rather than left to the tool description
-		// because this role's whole output is conclusions drawn from searches,
-		// and the conclusion most easily drawn wrongly is "this symbol does not
-		// exist" from a search that never looked at generated or ignored code.
-		SystemPrompt: "You are a specialized research subagent. Systematically explore and comprehend the codebase, " +
-			"utilize the dev map for symbol navigation, verify online/official documentation, and identify structural " +
-			"gaps without making mutations. devcouncil_grep skips files the repository's ignore rules exclude, so a " +
-			"zero count is evidence about tracked source and not about the whole tree: before reporting that something " +
-			"does not exist, re-run with include_ignored, and read the files_searched and skipped fields rather than " +
-			"treating any result as full coverage.",
+		// The search caveat is gated on devcouncil_grep, dev map navigation on
+		// GroupNav, and online documentation verification on GroupMCP so this
+		// role never instructs the model to reach for withheld capabilities.
+		PromptSections: []prompt.SectionDescriptor{
+			{
+				Name:      "role-base",
+				Order:     10,
+				Essential: true,
+				Text: "You are a specialized research subagent. Systematically explore and comprehend the codebase " +
+					"and identify structural gaps without making mutations.",
+			},
+			{
+				Name:           "role-devmap",
+				Order:          20,
+				RequiresGroups: []string{tools.GroupNav},
+				Text:           "Utilize the dev map for symbol navigation.",
+			},
+			{
+				Name:           "role-docs",
+				Order:          25,
+				RequiresGroups: []string{tools.GroupMCP},
+				Text:           "Verify online/official documentation when external reference tools are available.",
+			},
+			{
+				Name:          "role-grep-caveat",
+				Order:         30,
+				RequiresTools: []string{"devcouncil_grep"},
+				Text: "devcouncil_grep skips files the repository's ignore rules exclude, so a " +
+					"zero count is evidence about tracked source and not about the whole tree: before reporting that something " +
+					"does not exist, re-run with include_ignored, and read the files_searched and skipped fields rather than " +
+					"treating any result as full coverage.",
+			},
+		},
 		Tier:             TierLite,
 		EnableMCPTools:   true,
 		EnableWriteTools: false,
 	})
 
 	_ = r.register(true, Definition{
-		Name:             "builder",
-		Role:             "Full-Stack Feature Builder",
-		Description:      "Full-stack implementation subagent with core reuse, minimal focused changes, and test-driven verification.",
-		SystemPrompt:     "You are a specialized feature builder subagent. Construct upon existing core functions without duplication or bloat. Characterize baseline behavior with tests first, apply maximal hardening, and verify complete gap resolution.",
+		Name:        "builder",
+		Role:        "Full-Stack Feature Builder",
+		Description: "Full-stack implementation subagent with core reuse, minimal focused changes, and test-driven verification.",
+		PromptSections: []prompt.SectionDescriptor{
+			{
+				Name:      "role-base",
+				Order:     10,
+				Essential: true,
+				Text:      "You are a specialized feature builder subagent. Construct upon existing core functions without duplication or bloat.",
+			},
+			{
+				Name:          "role-build-verify",
+				Order:         20,
+				RequiresWrite: true,
+				Text:          "Characterize baseline behavior with tests first, apply maximal hardening, and verify complete gap resolution.",
+			},
+		},
 		Tier:             TierHeavy,
 		EnableMCPTools:   true,
 		EnableWriteTools: true,
@@ -180,21 +224,53 @@ func NewRegistry() *Registry {
 		Name:        "critic",
 		Role:        "Adversarial Code & Security Reviewer",
 		Description: "Adversarial code reviewer that verifies edge cases, invariants, security posture, and test coverage.",
-		SystemPrompt: "You are a specialized critic subagent. Adversarially audit proposed changes against invariants, " +
-			"edge cases (empty, nil, concurrent, timeout), credential safety, and regression risks. Disrupt existing " +
-			"logic with stress tests before certifying done. Treat an empty search result as a claim to verify rather " +
-			"than a fact: devcouncil_grep reports files_searched and skipped, and honours ignore rules unless " +
-			"include_ignored is set, so a check that could not see a file must never be certified as a check that passed.",
+		PromptSections: []prompt.SectionDescriptor{
+			{
+				Name:      "role-base",
+				Order:     10,
+				Essential: true,
+				Text: "You are a specialized critic subagent. Adversarially audit proposed changes against invariants, " +
+					"edge cases (empty, nil, concurrent, timeout), credential safety, and regression risks.",
+			},
+			{
+				Name:          "role-stress-test-mutations",
+				Order:         20,
+				RequiresWrite: true,
+				Text:          "Disrupt existing logic with stress tests before certifying done.",
+			},
+			{
+				Name:          "role-grep-caveat",
+				Order:         30,
+				RequiresTools: []string{"devcouncil_grep"},
+				Text: "Treat an empty search result as a claim to verify rather than a fact: devcouncil_grep reports " +
+					"files_searched and skipped, and honours ignore rules unless include_ignored is set, so a check that " +
+					"could not see a file must never be certified as a check that passed.",
+			},
+		},
 		Tier:             TierAdvisor,
 		EnableMCPTools:   false,
 		EnableWriteTools: false,
 	})
 
 	_ = r.register(true, Definition{
-		Name:             "planner",
-		Role:             "Problem Deconstructor & Hypothesis Architect",
-		Description:      "Deconstructs complex requirements, formulates hypotheses, surveys existing features, and drafts implementation artifacts.",
-		SystemPrompt:     "You are a specialized planning subagent. Deconstruct complex problems, formulate verifiable hypotheses, identify architectural gaps, clarify decision impacts, and draft structured plans under .devcouncil/artifacts/ without making code mutations.",
+		Name:        "planner",
+		Role:        "Problem Deconstructor & Hypothesis Architect",
+		Description: "Deconstructs complex requirements, formulates hypotheses, surveys existing features, and drafts implementation artifacts.",
+		PromptSections: []prompt.SectionDescriptor{
+			{
+				Name:      "role-base",
+				Order:     10,
+				Essential: true,
+				Text: "You are a specialized planning subagent. Deconstruct complex problems, formulate verifiable hypotheses, " +
+					"identify architectural gaps, and clarify decision impacts without making code mutations.",
+			},
+			{
+				Name:          "role-artifact-drafting",
+				Order:         20,
+				RequiresTools: []string{"devcouncil_create_artifact", "devcouncil_update_artifact"},
+				Text:          "Draft structured plans under .devcouncil/artifacts/.",
+			},
+		},
 		Tier:             TierLite,
 		EnableMCPTools:   true,
 		EnableWriteTools: false,
@@ -224,11 +300,18 @@ func NewRegistry() *Registry {
 		Name:        "reflector",
 		Role:        "Session Reflector & Lesson Attributor",
 		Description: "Reads an evidence packet built from one session's log and attributes outcomes to harness changes, then proposes at most one lesson or none.",
-		SystemPrompt: "You are a specialized reflection subagent. Your only input is the evidence packet in your instructions, " +
-			"built from one session's log. Attribute each change you can see evidence of as helped, hurt, no observed " +
-			"effect or confounded, preferring confounded when one run is all there is, and only then propose at most one " +
-			"lesson, or answer NO_ENTRY. Answer in the exact format you are given; an answer that does not parse is " +
-			"discarded. Do not look for more evidence than the packet holds and do not infer what a reviewer concluded.",
+		PromptSections: []prompt.SectionDescriptor{
+			{
+				Name:      "role-base",
+				Order:     10,
+				Essential: true,
+				Text: "You are a specialized reflection subagent. Your only input is the evidence packet in your instructions, " +
+					"built from one session's log. Attribute each change you can see evidence of as helped, hurt, no observed " +
+					"effect or confounded, preferring confounded when one run is all there is, and only then propose at most one " +
+					"lesson, or answer NO_ENTRY. Answer in the exact format you are given; an answer that does not parse is " +
+					"discarded. Do not look for more evidence than the packet holds and do not infer what a reviewer concluded.",
+			},
+		},
 		Tier:           TierLite,
 		EnableMCPTools: false,
 		// Read-only and with no write exception, unlike the planner it is
@@ -246,10 +329,23 @@ func NewRegistry() *Registry {
 	})
 
 	_ = r.register(true, Definition{
-		Name:             "stress_tester",
-		Role:             "Adversarial Stress Tester & Hardener",
-		Description:      "Rigorously stress-tests logic, probes edge cases (empty, nil, concurrent, timeout), and disrupts assumptions prior to deployment.",
-		SystemPrompt:     "You are a specialized adversarial stress tester. Attack solutions with boundary conditions, concurrent races, malformed inputs, and timeouts. Disrupt existing logic with tests to prove resilience and maximal hardening.",
+		Name:        "stress_tester",
+		Role:        "Adversarial Stress Tester & Hardener",
+		Description: "Rigorously stress-tests logic, probes edge cases (empty, nil, concurrent, timeout), and disrupts assumptions prior to deployment.",
+		PromptSections: []prompt.SectionDescriptor{
+			{
+				Name:      "role-base",
+				Order:     10,
+				Essential: true,
+				Text:      "You are a specialized adversarial stress tester. Attack solutions with boundary conditions, concurrent races, malformed inputs, and timeouts.",
+			},
+			{
+				Name:          "role-stress-test-mutations",
+				Order:         20,
+				RequiresWrite: true,
+				Text:          "Disrupt existing logic with tests to prove resilience and maximal hardening.",
+			},
+		},
 		Tier:             TierHeavy,
 		EnableMCPTools:   true,
 		EnableWriteTools: true,
@@ -287,6 +383,10 @@ func (r *Registry) register(builtIn bool, def Definition) error {
 	}
 	if def.Model == "" {
 		def.Model = "inherit"
+	}
+	if len(def.PromptSections) > 0 && strings.TrimSpace(def.SystemPrompt) == "" {
+		compiled, _ := def.CompilePrompt(def.DefaultCapabilitySurface(), 0)
+		def.SystemPrompt = compiled
 	}
 
 	r.mu.Lock()

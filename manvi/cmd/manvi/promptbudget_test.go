@@ -101,7 +101,7 @@ func TestProjectInstructionsAreNotCutWithoutABudget(t *testing.T) {
 	}
 }
 
-// The four guidance sections survive an oversized instructions file. This is
+// The trailing local guidance survives an oversized instructions file. This is
 // the property the bound exists for, asserted end to end rather than through
 // the token arithmetic above.
 func TestGuidanceSurvivesAnOversizedInstructionsFile(t *testing.T) {
@@ -110,9 +110,8 @@ func TestGuidanceSurvivesAnOversizedInstructionsFile(t *testing.T) {
 
 	text, _ := instructionsTurn(t, "local", repoReader(dir))
 	for _, want := range []string{
-		"Problem Deconstruction & Hypotheses",
-		"Hardening & Adversarial Stress-Testing",
-		"Inquiry & Decision Impact",
+		"Working method:",
+		"stop and say what you changed",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("an oversized AGENTS.md displaced %q", want)

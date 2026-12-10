@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -699,21 +700,10 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		return childTurn{}, err
 	}
 
-	// A role's own prompt replaces the parent's. Empty means the role had none
-	// — the "self" role, or an untyped fan-out — and the child inherits, which
-	// is what those cases want.
-	systemPrompt := cfg.systemPrompt
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		systemPrompt = req.SystemPrompt
-	}
-	// A child asked for a judgement is told, in its own prompt, the exact shape
-	// the judgement has to arrive in. The instruction and the reader are
-	// written together in verdict.go for the reason every parse-the-prose
-	// scheme fails: a contract only one side knows about is not a contract.
-	//
-	// The marker is minted for this dispatch. A constant marker is spelled in
-	// this file and in every document the child may quote back, and a line of
-	// quoted file text that starts with it was a verdict.
+	// Compile the child's system prompt through the shared prompt.Registry
+	// against the child's actual narrowed tool surface so role directives for
+	// withheld tools or write permissions are automatically omitted and
+	// recorded in the child's session log via prompt.Report.
 	verdictMarker := ""
 	if strings.TrimSpace(req.Verdict) != "" {
 		nonce := cfg.verdictNonce
@@ -721,8 +711,9 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 			nonce = newVerdictNonce
 		}
 		verdictMarker = devcouncil.DispatchVerdictMarker(req.Verdict, nonce())
-		systemPrompt = strings.TrimRight(systemPrompt, "\n") + "\n\n" + devcouncil.VerdictInstruction(verdictMarker)
 	}
+	systemPrompt, promptReport := compileSubAgentPrompt(cfg, req, registry, placed.provider.Name(), verdictMarker)
+	_ = recordPromptAssembly(log, promptReport, systemPrompt, 0, specIdentity{})
 
 	var inbox <-chan string
 	if req.ConsumeInbox != nil {
@@ -777,6 +768,40 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		loop: loop, provider: placed.provider, model: placed.model,
 		notes: placed.notes, cleanup: cleanup, verdictMarker: verdictMarker,
 	}, nil
+}
+
+// compileSubAgentPrompt compiles a child turn's system prompt through the
+// shared prompt.Registry against the child's actual narrowed tool registry.
+func compileSubAgentPrompt(cfg *subAgentConfig, req devcouncil.SubAgentRequest, registry *tools.Registry, providerName, verdictMarker string) (string, prompt.Report) {
+	childSurface := surfaceFromToolRegistry(registry, providerName, prompt.DensityFull, cfg.coreToolsOnly, req.ReadOnly)
+	pReg := prompt.NewRegistry()
+	switch {
+	case len(req.PromptSections) > 0:
+		_ = pReg.Register(req.PromptSections...)
+	case strings.TrimSpace(req.SystemPrompt) != "":
+		_ = pReg.Register(prompt.SectionDescriptor{
+			Name:      "role-prompt",
+			Order:     10,
+			Essential: true,
+			Text:      req.SystemPrompt,
+		})
+	case strings.TrimSpace(cfg.systemPrompt) != "":
+		_ = pReg.Register(prompt.SectionDescriptor{
+			Name:      "inherited-prompt",
+			Order:     10,
+			Essential: true,
+			Text:      cfg.systemPrompt,
+		})
+	}
+	if verdictMarker != "" {
+		_ = pReg.Register(prompt.SectionDescriptor{
+			Name:      "verdict-contract",
+			Order:     90,
+			Essential: true,
+			Text:      devcouncil.VerdictInstruction(verdictMarker),
+		})
+	}
+	return pReg.Compile(childSurface, 0)
 }
 
 // AdmitSubAgents sizes what each child's first request will reserve against

@@ -1290,6 +1290,8 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	subRunner, caps := harnessFor(s.pipeline)
 	promptOpts := PromptOptions{
 		Provider:           at.provider.Name(),
+		Tools:              s.pipeline,
+		CoreOnly:           coreOnly,
 		TaskToolsOffered:   taskToolsOffered(s.pipeline, coreOnly),
 		BatchOffered:       batchToolOffered(s.pipeline, coreOnly),
 		DynamicTools:       dynamic,

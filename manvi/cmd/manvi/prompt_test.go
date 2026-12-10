@@ -215,34 +215,44 @@ func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 	}
 }
 
-// TestPromptContainsCoreEngineeringPrinciples asserts that the unconditional
-// engineering principles are embedded and attributable across providers.
-//
-// The two that used to be listed here and no longer are — check the
-// documentation, navigate by the dev map — moved to
-// TestCapabilityGuidanceFollowsTheCapability, because they are no longer
-// unconditional. Both name something this harness may not have: there is no
-// first-party fetch at all, and the code graph needs a binary, an index and an
-// activated tool group. They are asserted there in both directions.
-func TestPromptContainsCoreEngineeringPrinciples(t *testing.T) {
+// TestDefaultSessionsOmitRigidBehavioralScaffoldsAndDuplicateRules verifies
+// that default frontier and local sessions contain only essential contract
+// sections (zero rigid behavioral scaffolds and zero duplicated working-method
+// rules), while optional behavioral workflow guidance ships as skill templates
+// in promptskills.go.
+func TestDefaultSessionsOmitRigidBehavioralScaffoldsAndDuplicateRules(t *testing.T) {
 	reg := registryWith(t, nil)
 	for _, provider := range []string{"anthropic", "gemini", "xai", local.Name} {
 		got := promptText(reg, PromptOptions{Provider: provider, TaskToolsOffered: true})
-		principles := []struct {
-			name string
-			key  string
-		}{
-			{"Systematic Review & Core Reuse", "Systematic Review & Core Reuse"},
-			{"No duplication/bloat", "Strictly avoid duplication"},
-			{"Problem Deconstruction & Hypotheses", "Problem Deconstruction & Hypotheses"},
-			{"Characterize baseline tests", "characterize baseline behavior with tests"},
-			{"Hardening & Adversarial Testing", "Hardening & Adversarial Stress-Testing"},
-			{"Inquiry & Decision Impact", "Inquiry & Decision Impact"},
+		forbidden := []string{
+			"Systematic Review & Core Reuse",
+			"Strictly avoid duplication",
+			"Problem Deconstruction & Hypotheses",
+			"characterize baseline behavior with tests",
+			"Hardening & Adversarial Stress-Testing",
+			"Inquiry & Decision Impact",
+			"Pair Programming & Guidance",
+			"YOLO Autonomous Mode",
+			"Deconstruct problems, formulate hypotheses",
+			"Apply maximal hardening and stress-test edge cases",
+			"Clarify decisions and surface impact early",
 		}
-		for _, p := range principles {
-			if !strings.Contains(got, p.key) {
-				t.Errorf("provider %q: prompt missing principle %s (%q)", provider, p.name, p.key)
+		for _, text := range forbidden {
+			if strings.Contains(got, text) {
+				t.Errorf("provider %q: default prompt still contains rigid/duplicated scaffold %q", provider, text)
 			}
+		}
+	}
+	// All five removed behavioral sections must be available as optional skill templates.
+	for _, name := range []string{
+		"codebase-review",
+		"mode-guidance",
+		"problem-deconstruction",
+		"hardening-stress-testing",
+		"inquiry-impact",
+	} {
+		if tmpl, ok := LookupBehavioralSkillTemplate(name); !ok || strings.TrimSpace(tmpl.Body) == "" {
+			t.Errorf("optional behavioral skill template %q is missing or empty", name)
 		}
 	}
 }

@@ -1,6 +1,11 @@
 package agents
 
-import "github.com/bharathvbcr/Manvi/manvi/tools"
+import (
+	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
+)
 
 // ToolSurface is the tool set a role declares for the child it describes.
 //
@@ -90,6 +95,51 @@ func (d Definition) Surface() ToolSurface {
 		Allowed:  d.AllowedTools,
 		Writes:   d.WriteExceptions,
 	}
+}
+
+// DefaultCapabilitySurface derives a prompt.Surface directly from this role's
+// declared permissions (EnableWriteTools, EnableMCPTools, AllowedTools,
+// WriteExceptions). Runtime dispatchers pass the child's actual narrowed tool
+// registry surface to CompilePrompt; this helper is used for default static
+// compilation when registering built-in roles.
+func (d Definition) DefaultCapabilitySurface() prompt.Surface {
+	var toolNames []string
+	var groupNames []string
+
+	if len(d.AllowedTools) > 0 {
+		toolNames = append(toolNames, d.AllowedTools...)
+	} else {
+		// Unnarrowed built-in roles have core read tools such as devcouncil_grep
+		// and nav tools unless restricted by AllowedTools.
+		toolNames = append(toolNames, "devcouncil_grep")
+		groupNames = append(groupNames, tools.GroupCore, tools.GroupNav)
+		if d.EnableMCPTools {
+			groupNames = append(groupNames, tools.GroupMCP)
+		}
+	}
+	toolNames = append(toolNames, d.WriteExceptions...)
+
+	return prompt.NewSurface("", prompt.DensityFull, toolNames, groupNames, d.EnableWriteTools)
+}
+
+// CompilePrompt compiles this role's declarative PromptSections (or its legacy
+// SystemPrompt fallback) against surface through prompt.Registry.
+func (d Definition) CompilePrompt(surface prompt.CapabilitySurface, budget int) (string, prompt.Report) {
+	if surface == nil {
+		surface = d.DefaultCapabilitySurface()
+	}
+	reg := prompt.NewRegistry()
+	if len(d.PromptSections) > 0 {
+		_ = reg.Register(d.PromptSections...)
+	} else if strings.TrimSpace(d.SystemPrompt) != "" {
+		_ = reg.Register(prompt.SectionDescriptor{
+			Name:      "role-prompt",
+			Order:     10,
+			Essential: true,
+			Text:      d.SystemPrompt,
+		})
+	}
+	return reg.Compile(surface, budget)
 }
 
 // Constrains reports whether this surface would narrow anything. A surface that

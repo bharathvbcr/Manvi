@@ -389,7 +389,8 @@ func reservedPromptNames(reg *flags.Registry, opts PromptOptions) []string {
 		tools.GroupMCP, tools.GroupArtifact, tools.GroupQuestion, tools.GroupWeb}
 	full.Areas = []repomap.AreaSummary{{Name: "area", Files: 1}}
 	full.Skills = prompt.Static(skillsSourceName, skillsSectionOrder, false, "x")
-	names := []string{skillsSourceName, projectInstructionsName}
+	pReg, _, _ := promptRegistry(reg, full)
+	names := append([]string{skillsSourceName, projectInstructionsName}, pReg.Names()...)
 	for _, provider := range []string{opts.Provider, local.Name, "anthropic"} {
 		full.Provider = provider
 		for _, src := range promptSources(reg, full) {

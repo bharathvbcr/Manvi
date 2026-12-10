@@ -26,6 +26,14 @@ import (
 type PromptOptions struct {
 	// Provider selects provider-specific scaffolding.
 	Provider string
+	// Tools, when non-nil, is the live tools.Registry from which the
+	// CapabilitySurface (offered tools, active groups, write permissions) is
+	// derived directly.
+	Tools *tools.Registry
+	// CoreOnly narrows the derived tool surface to CoreSchemas when Tools is set.
+	CoreOnly bool
+	// Surface, when non-nil, overrides the derived CapabilitySurface directly.
+	Surface prompt.CapabilitySurface
 	// TaskToolsOffered reports whether the task-lifecycle tools are in the set
 	// the model can see. When they are not, the prompt must not tell it to use
 	// them: naming a tool that is not offered spends tokens teaching the model
@@ -107,10 +115,30 @@ type PromptOptions struct {
 // in every resumed session, exactly like one that carried them — and the
 // evidence trail could not explain the difference in behaviour.
 func assemblePromptReported(reg *flags.Registry, opts PromptOptions) (string, prompt.Report, []string) {
-	text, report, faults := assembleSections(promptSources(reg, opts), promptTokenBudget(reg, opts.Provider))
+	pReg, surface, regFaults := promptRegistry(reg, opts)
+	budget := promptTokenBudget(reg, opts.Provider)
+	text, report := pReg.Compile(surface, budget)
+	faults := append(regFaults, reportFaults(report)...)
 	faults = append(faults, opts.InstructionNotices...)
 	faults = append(faults, opts.SkillNotices...)
 	return text, report, append(faults, opts.SpecNotices...)
+}
+
+// reportFaults extracts actionable prompt faults (failed contributors, budget
+// drops, empty contributions) from report while ignoring intentional capability
+// or provider omissions recorded in Report.Omitted.
+func reportFaults(report prompt.Report) []string {
+	var faults []string
+	for _, f := range report.Failed {
+		faults = append(faults, fmt.Sprintf("%q is missing from the prompt: %s", f.Source, f.Reason))
+	}
+	for _, o := range report.Omitted {
+		if prompt.IsCapabilityOmission(o) {
+			continue
+		}
+		faults = append(faults, fmt.Sprintf("%q is missing from the prompt: %s", o.Source, o.Reason))
+	}
+	return faults
 }
 
 // recordPromptAssembly writes what a turn's prompt actually carried into the
@@ -183,305 +211,347 @@ func promptTokenBudget(reg *flags.Registry, provider string) int {
 // window that is 4,096 tokens, against a full prompt of roughly 900.
 const promptBudgetShare = 8
 
-// promptSources lists the sections a turn's prompt is built from, in the order
-// they are contributed. Order within the prompt is the Section.Order field, not
-// this slice — see prompt.Assemble.
-func promptSources(reg *flags.Registry, opts PromptOptions) []prompt.Source {
-	return promptRouter(reg, opts).Sources()
+// surfaceFromToolRegistry derives a prompt.Surface directly from a live
+// tools.Registry so prompt compilation is structurally aligned with the exact
+// tools, groups, and write permissions offered to the model.
+func surfaceFromToolRegistry(pipeline *tools.Registry, provider string, density prompt.Density, coreOnly, readOnly bool) prompt.Surface {
+	if pipeline == nil {
+		return prompt.NewSurface(provider, density, nil, nil, !readOnly)
+	}
+	schemas := pipeline.Schemas()
+	if coreOnly {
+		schemas = pipeline.CoreSchemas()
+	}
+	toolNames := make([]string, 0, len(schemas))
+	offered := make(map[string]bool, len(schemas))
+	for _, s := range schemas {
+		toolNames = append(toolNames, s.Name)
+		offered[s.Name] = true
+	}
+	canWrite := false
+	if !readOnly {
+		for _, summary := range pipeline.ListSummaries() {
+			if offered[summary.Name] && !summary.ReadOnly {
+				canWrite = true
+				break
+			}
+		}
+	}
+	return prompt.NewSurface(provider, density, toolNames, pipeline.ActiveGroups(), canWrite)
 }
 
-// promptRouter builds the routed prompt for a turn.
-//
-// There is one definition of every section here, and the router picks the
-// wording. What stood here before was two branches — one per state of
-// llm.local.guidance_router — holding the same twelve sections at two lengths,
-// which is the duplication this repo refuses everywhere else. It had already
-// drifted: the compact branch dropped mode-guidance entirely, so turning the
-// router on silently took away the pair-programming and YOLO guidance rather
-// than shortening it. A single list cannot lose a section that way.
-func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
-	provider := opts.Provider
-	posture, _, _ := reg.String(flags.HarnessPosture)
-
+// capabilitySurfaceForOptions resolves the CapabilitySurface for a turn from
+// opts.Surface, opts.Tools, or legacy PromptOptions fields.
+func capabilitySurfaceForOptions(reg *flags.Registry, opts PromptOptions) prompt.CapabilitySurface {
 	density := prompt.DensityFull
-	if guidanceRouterEnabled(reg, provider) {
+	if guidanceRouterEnabled(reg, opts.Provider) {
 		density = prompt.DensityCompact
 	}
-	r := prompt.NewRouter(prompt.RouterConfig{
-		Density:      density,
-		Provider:     provider,
-		ActiveGroups: opts.ActiveGroups,
-	})
-
-	// Essential is the line between what the model must be told and what makes
-	// it work better. Identity, posture, the task rules, the policy rule and
-	// the tool contract are the first: a model that has lost the policy section
-	// to a budget is a model that will try the write the gate refused. The
-	// working method, the review and hardening guidance, and whatever the
-	// project's own instructions file says are the second — worth sending, not
-	// worth sending in place of a rule.
-	// Identity and the policy rule are the same at either density: both are
-	// already as short as they can be said, and shortening a rule is how a rule
-	// stops being followed.
-	r.Vary("identity", 10, true, func(prompt.RouterConfig) string {
-		return "You are a builder agent inside MANVI (DevCouncil harness).\n\n" +
-			"Work through the native devcouncil_* tools. They are the only way to read or write\n" +
-			"files here, and every write passes a policy gate before it lands."
-	})
-
-	r.Vary("posture", 20, true, func(cfg prompt.RouterConfig) string {
-		text := fmt.Sprintf("Posture: %s.", posture)
-		effect := flags.DescribePosture(posture)
-		if !effect.Relaxed {
-			return text
-		}
-		text += "\n" + effect.Notice
-		if cfg.Density == prompt.DensityFull {
-			text += "\n" +
-				"A relaxed posture is not permission to widen what you were asked to do: it\n" +
-				"means the operator, not the gate, is the only thing left checking."
-		}
-		return text
-	})
-
-	// The operating contract: what every turn does regardless of the task,
-	// short enough to be essential. Each line is a behaviour the harness also
-	// enforces or measures somewhere — the overwrite guard refuses an unread
-	// file, the loop notes serial lookups — so the prompt states a rule the
-	// model will meet, not a wish. The batch line follows the tool, like every
-	// other line that names one.
-	r.Vary("operating-contract", 12, true, func(prompt.RouterConfig) string {
-		return operatingContractSection(opts.BatchOffered)
-	})
-
-	r.Vary("codebase-review", 22, false, func(cfg prompt.RouterConfig) string {
-		if cfg.Density == prompt.DensityCompact {
-			return "Systematic Review & Core Reuse:\n" +
-				"Review the codebase to understand existing functions. Strictly avoid duplication:\n" +
-				"extend existing seams."
-		}
-		return "Systematic Review & Core Reuse:\n" +
-			"Upon initiating any project, systematically review the codebase to comprehend existing\n" +
-			"functions, registries, and features. Construct upon them as a deliberate core.\n" +
-			"Strictly avoid duplication, parallel abstractions, and bloat: extend existing seams\n" +
-			"rather than standing up duplicate implementations."
-	})
-
-	// This was one section telling the model to do two things it could not
-	// necessarily do: check current documentation, and navigate by the dev map.
-	// Neither capability is guaranteed — there is no first-party fetch in this
-	// harness at all, and the code-graph tools are Extended, so on a dynamic
-	// surface they are not offered until something activates them, and even
-	// then they need an index and a binary. The section shipped unconditionally
-	// in both densities, so the ordinary local run was instructed to use tools
-	// it did not hold and to consult sources it could not reach.
-	//
-	// PromptOptions already states the rule this breaks — "naming a tool that is
-	// not offered spends tokens teaching the model to reach for something that
-	// does not exist" — and already applies it to the task tools. Split in two
-	// and gated the same way, so each half appears exactly when the thing it
-	// names is real.
-	if opts.DocLookupAvailable {
-		r.Vary("grounding-docs", 23, false, func(cfg prompt.RouterConfig) string {
-			if cfg.Density == prompt.DensityCompact {
-				return "Grounding:\n" +
-					"Check current documentation rather than relying on memory."
-			}
-			return "Grounding:\n" +
-				"When working with a language, library, or framework, check its current documentation\n" +
-				"rather than relying on memory or intuition. Recall of an API is a guess about the\n" +
-				"version in front of you; the documentation is the version in front of you."
-		})
+	if opts.Surface != nil {
+		return opts.Surface
 	}
-
-	if opts.CodeMapAvailable {
-		r.Vary("devmap-grounding", 24, false, func(cfg prompt.RouterConfig) string {
-			if cfg.Density == prompt.DensityCompact {
-				return "Dev map:\n" +
-					"Use the repository dev map for structured symbol navigation rather than guessing\n" +
-					"at paths."
-			}
-			return "Dev map:\n" +
-				"This repository has a code index. Use the dev map and code intelligence for structured\n" +
-				"navigation and exact symbol relationships rather than guessing at paths or grepping for\n" +
-				"names you expect to exist."
-		})
+	var base prompt.Surface
+	if opts.Tools != nil {
+		base = surfaceFromToolRegistry(opts.Tools, opts.Provider, density, opts.CoreOnly, false)
+	} else {
+		var toolNames []string
+		if opts.TaskToolsOffered {
+			toolNames = append(toolNames, taskCheckoutTool, "devcouncil_next_task")
+		}
+		if opts.BatchOffered {
+			toolNames = append(toolNames, "devcouncil_batch")
+		}
+		if opts.DynamicTools {
+			toolNames = append(toolNames, "devcouncil_search_tools", tools.ActivateToolName)
+		}
+		base = prompt.NewSurface(opts.Provider, density, toolNames, opts.ActiveGroups, true)
 	}
-
-	// The shape of the repository, supplied rather than requested.
-	//
-	// The section above used to tell the model to go and find the structure;
-	// this hands it over. It costs a few dozen tokens and removes the round
-	// trips a model otherwise spends discovering that a repository has a policy
-	// layer and where it lives.
-	if len(opts.Areas) > 0 {
-		r.Vary("repo-orientation", 21, false, func(cfg prompt.RouterConfig) string {
-			return repoOrientationSection(opts.Areas, cfg.Density)
-		})
+	// Preserve explicit option flags when tests or callers override them beside
+	// or without a live registry.
+	if opts.TaskToolsOffered && !base.HasTool(taskCheckoutTool) {
+		if base.Tools == nil {
+			base.Tools = make(map[string]bool)
+		}
+		base.Tools[taskCheckoutTool] = true
+		base.Tools["devcouncil_next_task"] = true
 	}
-
-	// Kept in both densities. Which of these two the model is reading is the
-	// difference between it asking before acting and it acting alone, and a
-	// shorter prompt is not worth getting that backwards.
-	r.Vary("mode-guidance", 25, false, func(cfg prompt.RouterConfig) string {
-		if posture == flags.PostureYolo {
-			if cfg.Density == prompt.DensityCompact {
-				return "YOLO Autonomous Mode:\n" +
-					"Execute decisively and autonomously. Explore, test hypotheses, and create structured\n" +
-					"artifacts. When options are ambiguous, proceed with the recommended default."
-			}
-			return "YOLO Autonomous Mode:\n" +
-				"Move fast with decisive, autonomous execution. Take initiative to explore, discover files, " +
-				"test hypotheses, and create structured artifacts. When options are ambiguous, proceed with the recommended default."
+	if opts.BatchOffered && !base.HasTool("devcouncil_batch") {
+		if base.Tools == nil {
+			base.Tools = make(map[string]bool)
 		}
-		if cfg.Density == prompt.DensityCompact {
-			return "Pair Programming & Guidance:\n" +
-				"Collaborate transparently. State the rationale for non-obvious changes, the tradeoffs,\n" +
-				"and the verification evidence. Plan before acting on underspecified requirements."
-		}
-		return "Pair Programming & Guidance:\n" +
-			"Collaborate transparently with the user. Clearly communicate rationale for non-obvious changes, " +
-			"design tradeoffs, and verification evidence. For underspecified requirements, formulate structured plans."
-	})
-
-	r.Vary("tasks", 30, true, func(cfg prompt.RouterConfig) string {
-		if !opts.TaskToolsOffered {
-			// The task tools are not in this model's set, so there is nothing
-			// to check out and nothing to look for.
-			return "There is no task to check out here. Read, edit and run commands directly;\n" +
-				"the gate judges each write on its own."
-		}
-		if cfg.Density == prompt.DensityCompact {
-			return "Tasks: devcouncil_next_task lists planned work. Check a task out only if it is\n" +
-				"listed there — task ids cannot be invented. If the work is not a planned task,\n" +
-				"read, edit and run commands directly."
-		}
-		return "Tasks: devcouncil_next_task lists planned work. Check a task out only if it is\n" +
-			"listed there — task ids cannot be invented, and inventing one is refused. If the\n" +
-			"work you were asked to do is not a planned task, do not look for one and do not\n" +
-			"check one out: read, edit and run commands directly. The gate judges each write\n" +
-			"on its own in that case."
-	})
-
-	r.Vary("policy", 40, true, func(prompt.RouterConfig) string {
-		return "A blocked write is not a reason to try another path to the same file — in\n" +
-			"particular, do not write through the shell what the write tool refused. Say what\n" +
-			"was blocked and why, and let the operator decide."
-	})
-
-	r.Vary("problem-deconstruction", 42, false, func(cfg prompt.RouterConfig) string {
-		if cfg.Density == prompt.DensityCompact {
-			return "Problem Deconstruction & Hypotheses:\n" +
-				"Deconstruct the problem and state hypotheses before implementing.\n" +
-				"Break it before you fix it: characterize baseline behavior with tests first."
-		}
-		return "Problem Deconstruction & Hypotheses:\n" +
-			"Before implementation, deconstruct problems and formulate explicit hypotheses.\n" +
-			"Verify completeness by identifying and resolving all gaps.\n" +
-			"Break it before you fix it: characterize baseline behavior with tests before modifying code,\n" +
-			"and maintain clean persistent artifacts under .devcouncil/artifacts/."
-	})
-
-	r.Vary("hardening-stress-testing", 43, false, func(cfg prompt.RouterConfig) string {
-		if cfg.Density == prompt.DensityCompact {
-			return "Hardening & Adversarial Stress-Testing:\n" +
-				"Validate boundaries, fail closed, bound timeouts and retries, propagate cancellation,\n" +
-				"and adversarially probe edge cases (empty, nil, boundary, concurrent, timeout)."
-		}
-		return "Hardening & Adversarial Stress-Testing:\n" +
-			"Guarantee universality and resilience by applying maximal hardening measures: validate boundaries,\n" +
-			"fail closed, bound timeouts and retries, and propagate cancellation. Rigorously stress-test and\n" +
-			"adversarially probe the solution (empty, nil, boundary, concurrent, and error inputs) to disrupt\n" +
-			"existing logic and confirm robustness prior to deployment."
-	})
-
-	r.Vary("inquiry-impact", 44, false, func(cfg prompt.RouterConfig) string {
-		if cfg.Density == prompt.DensityCompact {
-			return "Inquiry & Decision Impact:\n" +
-				"Clarify intent and surface architectural trade-offs before undertaking complex tasks\n" +
-				"or designing collaborative UI."
-		}
-		return "Inquiry & Decision Impact:\n" +
-			"Prioritize inquiry and clarify the impact of decisions before undertaking complex tasks\n" +
-			"or designing the UI for collaborative applications. Clarify user intent and surface\n" +
-			"architectural trade-offs early."
-	})
-
-	// Local-only, in both densities. These three answer questions a local model
-	// asks and a frontier one does not — what the environment is, what the tool
-	// contract requires literally, how to proceed when unsure — and they are
-	// the sections whose absence shows up as malformed calls rather than as
-	// worse judgement.
-	onLocal := prompt.WhenProvider(local.Name)
-	r.Vary("environment", 15, true, func(prompt.RouterConfig) string { return environmentSection() }, onLocal)
-	r.Vary("tool-contract", 45, true, func(prompt.RouterConfig) string {
-		return toolContractSection(opts.DynamicTools, opts.CodeMapAvailable)
-	}, onLocal)
+		base.Tools["devcouncil_batch"] = true
+	}
 	if opts.DynamicTools {
-		// Essential, and not only for local. The offered set is smaller than
-		// the registry whenever this is on, and a model that does not know the
-		// rest can be fetched reaches for the nearest listed tool instead of
-		// the right one.
-		r.Vary("tool-discovery", 46, true, func(prompt.RouterConfig) string {
-			return toolDiscoverySection()
-		})
+		if base.Tools == nil {
+			base.Tools = make(map[string]bool)
+		}
+		base.Tools["devcouncil_search_tools"] = true
+		base.Tools[tools.ActivateToolName] = true
 	}
-	r.Vary("working-method", 50, false,
-		func(prompt.RouterConfig) string { return workingMethodSection(opts.CodeMapAvailable) }, onLocal)
-
-	// Guidance that follows capability. These sections cost nothing on a turn
-	// where their tools are not loaded, and appear on the turn the model
-	// activates the group — which is exactly when it needs them and has not
-	// been told anything about how the tools behave.
-	//
-	// The existence hint lives in tool-discovery, not here, and that split is
-	// load-bearing: gating the hint on the same condition would mean a model
-	// could only learn a group exists after activating it, which it would
-	// never do.
-	// Gated on the capability as well as on the group. "Active group" and
-	// "offered tool" are different questions and core_tools_only is where they
-	// diverge: it narrows the schemas the model receives and leaves the group
-	// list alone, so this section named devcouncil_graph_query to a model that
-	// had not been given it.
-	navGuidance := func(prompt.RouterConfig) string {
-		return "Dev map navigation:\n" +
-			"  - devcouncil_code answers from the code graph: explore (definitions with callers\n" +
-			"    and callees), impact (what depends on it), trace (how A reaches B) and affected\n" +
-			"    (which tests reach it). Ask it before grep for \"who calls this\", \"what\n" +
-			"    breaks\" and \"which tests cover this\".\n" +
-			"  - The graph is built from an index that can be stale. When it disagrees with\n" +
-			"    the file you just read, the file wins."
+	if len(opts.ActiveGroups) > 0 {
+		if base.Groups == nil {
+			base.Groups = make(map[string]bool)
+		}
+		for _, g := range opts.ActiveGroups {
+			base.Groups[strings.ToLower(g)] = true
+		}
+	}
+	if opts.DocLookupAvailable {
+		if base.Groups == nil {
+			base.Groups = make(map[string]bool)
+		}
+		base.Groups[tools.GroupWeb] = true
 	}
 	if opts.CodeMapAvailable {
-		r.Vary("nav-guidance", 26, false, navGuidance, prompt.WhenGroupActive(tools.GroupNav))
+		if base.Tools == nil {
+			base.Tools = make(map[string]bool)
+		}
+		base.Tools[codeMapCapabilityMarker] = true
 	}
+	return base
+}
 
-	r.Vary("subagent-guidance", 27, false, func(prompt.RouterConfig) string {
-		return "Delegating to sub-agents:\n" +
-			"  - Give each child one scoped instruction and the context to act on it; a child\n" +
-			"    does not see this conversation.\n" +
-			"  - A child cannot dispatch children, so do not plan a tree.\n" +
-			"  - Read what each child returned before acting on it. An empty summary is a\n" +
-			"    failure, not a silent success."
-	}, prompt.WhenGroupActive(tools.GroupSubagent))
+// codeMapCapabilityMarker is a capability key representing a live code map
+// (index + binary + reachable nav tools).
+const codeMapCapabilityMarker = "capability:code_map"
 
-	// The project's own instructions are the one section with no bound on their
-	// size: AGENTS.md is whatever the repo wrote. It is not Essential for that
-	// reason — a file that grew past the budget must lose to the rules, not
-	// push them out.
+// promptSources returns the active prompt.Sources for a turn, derived from the
+// shared declarative prompt.Registry. Kept for callers and tests that inspect
+// active sections directly.
+func promptSources(reg *flags.Registry, opts PromptOptions) []prompt.Source {
+	pReg, surface, _ := promptRegistry(reg, opts)
+	_, report := pReg.Compile(surface, 0)
+	included := make(map[string]bool, len(report.Included))
+	for _, in := range report.Included {
+		included[in.Name] = true
+	}
+	// Reconstruct active sources deterministically from the compiled registry.
+	var out []prompt.Source
+	for _, d := range defaultPromptDescriptors(reg, opts) {
+		if !included[d.Name] {
+			continue
+		}
+		text := d.Text
+		if d.Render != nil {
+			text = d.Render(surface)
+		}
+		out = append(out, prompt.Static(d.Name, d.Order, d.Essential, text))
+	}
 	if opts.Instructions != nil {
-		r.Add(opts.Instructions)
+		out = append(out, opts.Instructions)
 	}
 	if opts.Skills != nil {
-		r.Add(opts.Skills)
+		out = append(out, opts.Skills)
 	}
-	// Last, so a spec's section is the final thing registered as well as the
-	// final thing ordered. The assembler refuses a name already registered, so
-	// a spec section that reuses a fixed name loses to it.
+	out = append(out, opts.SpecSources...)
+	return out
+}
+
+// defaultPromptDescriptors declares the default system prompt catalog.
+// The five rigid behavioral scaffolds (codebase-review, mode-guidance,
+// problem-deconstruction, hardening-stress-testing, inquiry-impact) are no
+// longer compiled by default; they ship as optional workspace skill templates
+// in promptskills.go.
+func defaultPromptDescriptors(reg *flags.Registry, opts PromptOptions) []prompt.SectionDescriptor {
+	posture, _, _ := reg.String(flags.HarnessPosture)
+	descs := []prompt.SectionDescriptor{
+		{
+			Name:      "identity",
+			Order:     10,
+			Essential: true,
+			Text: "You are a builder agent inside MANVI (DevCouncil harness).\n\n" +
+				"Work through the native devcouncil_* tools. They are the only way to read or write\n" +
+				"files here, and every write passes a policy gate before it lands.",
+		},
+		{
+			Name:      "operating-contract",
+			Order:     12,
+			Essential: true,
+			Render: func(s prompt.CapabilitySurface) string {
+				return operatingContractSection(s.HasTool("devcouncil_batch"))
+			},
+		},
+		{
+			Name:      "environment",
+			Order:     15,
+			Essential: true,
+			Providers: []string{local.Name},
+			Render:    func(prompt.CapabilitySurface) string { return environmentSection() },
+		},
+		{
+			Name:      "posture",
+			Order:     20,
+			Essential: true,
+			Render: func(s prompt.CapabilitySurface) string {
+				text := fmt.Sprintf("Posture: %s.", posture)
+				effect := flags.DescribePosture(posture)
+				if !effect.Relaxed {
+					return text
+				}
+				text += "\n" + effect.Notice
+				if s.Density() == prompt.DensityFull {
+					text += "\n" +
+						"A relaxed posture is not permission to widen what you were asked to do: it\n" +
+						"means the operator, not the gate, is the only thing left checking."
+				}
+				return text
+			},
+		},
+		{
+			Name:           "grounding-docs",
+			Order:          23,
+			Essential:      false,
+			RequiresGroups: []string{tools.GroupWeb},
+			Render: func(s prompt.CapabilitySurface) string {
+				if s.Density() == prompt.DensityCompact {
+					return "Grounding:\n" +
+						"Check current documentation rather than relying on memory."
+				}
+				return "Grounding:\n" +
+					"When working with a language, library, or framework, check its current documentation\n" +
+					"rather than relying on memory or intuition. Recall of an API is a guess about the\n" +
+					"version in front of you; the documentation is the version in front of you."
+			},
+		},
+		{
+			Name:          "devmap-grounding",
+			Order:         24,
+			Essential:     false,
+			RequiresTools: []string{codeMapCapabilityMarker},
+			Render: func(s prompt.CapabilitySurface) string {
+				if s.Density() == prompt.DensityCompact {
+					return "Dev map:\n" +
+						"Use the repository dev map for structured symbol navigation rather than guessing\n" +
+						"at paths."
+				}
+				return "Dev map:\n" +
+					"This repository has a code index. Use the dev map and code intelligence for structured\n" +
+					"navigation and exact symbol relationships rather than guessing at paths or grepping for\n" +
+					"names you expect to exist."
+			},
+		},
+		{
+			Name:           "nav-guidance",
+			Order:          26,
+			Essential:      false,
+			RequiresTools:  []string{codeMapCapabilityMarker},
+			RequiresGroups: []string{tools.GroupNav},
+			Text: "Dev map navigation:\n" +
+				"  - devcouncil_code answers from the code graph: explore (definitions with callers\n" +
+				"    and callees), impact (what depends on it), trace (how A reaches B) and affected\n" +
+				"    (which tests reach it). Ask it before grep for \"who calls this\", \"what\n" +
+				"    breaks\" and \"which tests cover this\".\n" +
+				"  - The graph is built from an index that can be stale. When it disagrees with\n" +
+				"    the file you just read, the file wins.",
+		},
+		{
+			Name:           "subagent-guidance",
+			Order:          27,
+			Essential:      false,
+			RequiresGroups: []string{tools.GroupSubagent},
+			Text: "Delegating to sub-agents:\n" +
+				"  - Give each child one scoped instruction and the context to act on it; a child\n" +
+				"    does not see this conversation.\n" +
+				"  - A child cannot dispatch children, so do not plan a tree.\n" +
+				"  - Read what each child returned before acting on it. An empty summary is a\n" +
+				"    failure, not a silent success.",
+		},
+		{
+			Name:      "tasks",
+			Order:     30,
+			Essential: true,
+			Render: func(s prompt.CapabilitySurface) string {
+				if !s.HasTool(taskCheckoutTool) {
+					return "There is no task to check out here. Read, edit and run commands directly;\n" +
+						"the gate judges each write on its own."
+				}
+				if s.Density() == prompt.DensityCompact {
+					return "Tasks: devcouncil_next_task lists planned work. Check a task out only if it is\n" +
+						"listed there — task ids cannot be invented. If the work is not a planned task,\n" +
+						"read, edit and run commands directly."
+				}
+				return "Tasks: devcouncil_next_task lists planned work. Check a task out only if it is\n" +
+					"listed there — task ids cannot be invented, and inventing one is refused. If the\n" +
+					"work you were asked to do is not a planned task, do not look for one and do not\n" +
+					"check one out: read, edit and run commands directly. The gate judges each write\n" +
+					"on its own in that case."
+			},
+		},
+		{
+			Name:      "policy",
+			Order:     40,
+			Essential: true,
+			Text: "A blocked write is not a reason to try another path to the same file — in\n" +
+				"particular, do not write through the shell what the write tool refused. Say what\n" +
+				"was blocked and why, and let the operator decide.",
+		},
+		{
+			Name:      "tool-contract",
+			Order:     45,
+			Essential: true,
+			Providers: []string{local.Name},
+			Render: func(s prompt.CapabilitySurface) string {
+				dynamic := s.HasTool("devcouncil_search_tools") && s.HasTool(tools.ActivateToolName)
+				return toolContractSection(dynamic, s.HasTool(codeMapCapabilityMarker))
+			},
+		},
+		{
+			Name:          "tool-discovery",
+			Order:         46,
+			Essential:     true,
+			RequiresTools: []string{"devcouncil_search_tools", tools.ActivateToolName},
+			Text:          toolDiscoverySection(),
+		},
+		{
+			Name:      "working-method",
+			Order:     50,
+			Essential: false,
+			Providers: []string{local.Name},
+			Text:      workingMethodSection(),
+		},
+	}
+	if len(opts.Areas) > 0 {
+		areas := opts.Areas
+		descs = append(descs, prompt.SectionDescriptor{
+			Name:      "repo-orientation",
+			Order:     21,
+			Essential: false,
+			Render: func(s prompt.CapabilitySurface) string {
+				return repoOrientationSection(areas, s.Density())
+			},
+		})
+	}
+	return descs
+}
+
+// promptRegistry constructs the shared declarative prompt.Registry and its
+// derived CapabilitySurface for a turn.
+func promptRegistry(reg *flags.Registry, opts PromptOptions) (*prompt.Registry, prompt.CapabilitySurface, []string) {
+	pReg := prompt.NewRegistry()
+	surface := capabilitySurfaceForOptions(reg, opts)
+	var faults []string
+	for _, d := range defaultPromptDescriptors(reg, opts) {
+		if err := pReg.Register(d); err != nil {
+			faults = append(faults, fmt.Sprintf("%q was not registered: %v", d.Name, err))
+		}
+	}
+	for _, src := range []prompt.Source{opts.Instructions, opts.Skills} {
+		if src == nil {
+			continue
+		}
+		if err := pReg.AddSource(src); err != nil {
+			faults = append(faults, fmt.Sprintf("%q was not registered: %v", src.Name(), err))
+		}
+	}
 	for _, src := range opts.SpecSources {
-		r.Add(src)
+		if src == nil {
+			continue
+		}
+		if err := pReg.AddSource(src); err != nil {
+			faults = append(faults, fmt.Sprintf("%q was not registered: %v", src.Name(), err))
+		}
 	}
-	return r
+	return pReg, surface, faults
 }
 
 // projectInstructionFiles are the files the project's own instructions are read
@@ -720,24 +790,13 @@ func toolDiscoverySection() string {
 		"    substitute the closest listed tool, and do not report the work impossible."
 }
 
-// workingMethodSection gives the shape of a turn and, importantly, its end.
+// workingMethodSection gives the local-only stopping and blocker rules without
+// duplicating behavioral workflow guidance (which now ships as optional skills).
 // Not essential: it is guidance rather than contract, so it yields to budget
 // before the policy and tool sections do.
-func workingMethodSection(codeMap bool) string {
-	// The same conditional as the sections above. "Review existing code" is
-	// true everywhere; "and dev map navigation" is only true where there is a
-	// dev map, and it shipped on every local run regardless.
-	review := "  - Systematically review existing code before changing anything.\n"
-	if codeMap {
-		review = "  - Systematically review existing code and dev map navigation before changing\n" +
-			"    anything.\n"
-	}
-	return "Working method:\n" + review +
-		"  - Deconstruct problems, formulate hypotheses, and identify gaps upfront.\n" +
-		"  - Characterize baseline behavior with tests first; reuse and extend the core without bloat.\n" +
+func workingMethodSection() string {
+	return "Working method:\n" +
 		"  - Make the smallest change that does the job, then check it.\n" +
-		"  - Apply maximal hardening and stress-test edge cases before completing.\n" +
-		"  - Clarify decisions and surface impact early on complex or UI workflows.\n" +
 		"  - When the task is done, stop and say what you changed. Do not keep calling tools\n" +
 		"    to confirm work you have already confirmed.\n" +
 		"  - If you cannot finish, say what is blocking you rather than doing something else\n" +

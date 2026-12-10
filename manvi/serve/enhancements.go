@@ -15,6 +15,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 )
 
 // enhancementJobTimeout bounds one provider call. Keep it below the durable
@@ -37,6 +38,26 @@ type EnhancementRunner struct {
 	closed      bool
 	refines     refineState
 	assist      assistState
+	lastPrompt  prompt.Report
+}
+
+func (r *EnhancementRunner) recordPromptReport(report prompt.Report) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.lastPrompt = report
+	r.mu.Unlock()
+}
+
+// LastPromptReport returns the most recent prompt.Report compiled by this runner.
+func (r *EnhancementRunner) LastPromptReport() prompt.Report {
+	if r == nil {
+		return prompt.Report{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastPrompt
 }
 
 type enhancementJob struct {

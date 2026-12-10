@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -123,4 +125,103 @@ func (n *noticeOnce) fresh(notices []string) []string {
 	}
 	n.last, n.seen = sum, true
 	return notices
+}
+
+// OptionalBehavioralSkillTemplates returns the five optional behavioral
+// workflow templates that were removed from the default compiled system prompt.
+// Workspaces that want these workflows can install them under .agents/skills/
+// (via WriteBehavioralSkillTemplates) so they load on demand through
+// skillsForPrompt and devcouncil_load_skill instead of inflating every turn.
+func OptionalBehavioralSkillTemplates() []harness.Skill {
+	return []harness.Skill{
+		{
+			Name:        "codebase-review",
+			Description: "Systematic codebase review and core reuse guidance before implementing changes.",
+			Body: "Systematic Review & Core Reuse:\n" +
+				"Upon initiating any project, systematically review the codebase to comprehend existing\n" +
+				"functions, registries, and features. Construct upon them as a deliberate core.\n" +
+				"Strictly avoid duplication, parallel abstractions, and bloat: extend existing seams\n" +
+				"rather than standing up duplicate implementations.",
+		},
+		{
+			Name:        "mode-guidance",
+			Description: "Workflow guidance for pair programming vs autonomous YOLO execution posture.",
+			Body: "Pair Programming & Guidance:\n" +
+				"Collaborate transparently with the user. Clearly communicate rationale for non-obvious changes,\n" +
+				"design tradeoffs, and verification evidence. For underspecified requirements, formulate structured plans.\n\n" +
+				"YOLO Autonomous Mode:\n" +
+				"Move fast with decisive, autonomous execution. Take initiative to explore, discover files,\n" +
+				"test hypotheses, and create structured artifacts. When options are ambiguous, proceed with the recommended default.",
+		},
+		{
+			Name:        "problem-deconstruction",
+			Description: "Deconstruct problems, formulate hypotheses, and characterize baseline behavior with tests first.",
+			Body: "Problem Deconstruction & Hypotheses:\n" +
+				"Before implementation, deconstruct problems and formulate explicit hypotheses.\n" +
+				"Verify completeness by identifying and resolving all gaps.\n" +
+				"Break it before you fix it: characterize baseline behavior with tests before modifying code,\n" +
+				"and maintain clean persistent artifacts under .devcouncil/artifacts/.",
+		},
+		{
+			Name:        "hardening-stress-testing",
+			Description: "Maximal hardening, boundary validation, and adversarial stress-testing workflow.",
+			Body: "Hardening & Adversarial Stress-Testing:\n" +
+				"Guarantee universality and resilience by applying maximal hardening measures: validate boundaries,\n" +
+				"fail closed, bound timeouts and retries, and propagate cancellation. Rigorously stress-test and\n" +
+				"adversarially probe the solution (empty, nil, boundary, concurrent, and error inputs) to disrupt\n" +
+				"existing logic and confirm robustness prior to deployment.",
+		},
+		{
+			Name:        "inquiry-impact",
+			Description: "Clarify user intent and surface architectural trade-offs early on complex or UI tasks.",
+			Body: "Inquiry & Decision Impact:\n" +
+				"Prioritize inquiry and clarify the impact of decisions before undertaking complex tasks\n" +
+				"or designing the UI for collaborative applications. Clarify user intent and surface\n" +
+				"architectural trade-offs early.",
+		},
+	}
+}
+
+// LookupBehavioralSkillTemplate returns one optional behavioral skill template by name.
+func LookupBehavioralSkillTemplate(name string) (harness.Skill, bool) {
+	for _, s := range OptionalBehavioralSkillTemplates() {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return harness.Skill{}, false
+}
+
+// RenderBehavioralSkillTemplate formats a skill template as a SKILL.md document
+// compatible with harness.LoadSkills.
+func RenderBehavioralSkillTemplate(s harness.Skill) string {
+	return fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", s.Name, s.Description, strings.TrimSpace(s.Body))
+}
+
+// WriteBehavioralSkillTemplates writes the named optional behavioral skill
+// templates (or all five when names is empty) into skillsDir/<name>/SKILL.md
+// so they can be discovered and loaded via skillsForPrompt and devcouncil_load_skill.
+func WriteBehavioralSkillTemplates(skillsDir string, names ...string) error {
+	templates := OptionalBehavioralSkillTemplates()
+	if len(names) > 0 {
+		selected := make([]harness.Skill, 0, len(names))
+		for _, name := range names {
+			s, ok := LookupBehavioralSkillTemplate(name)
+			if !ok {
+				return fmt.Errorf("unknown behavioral skill template %q", name)
+			}
+			selected = append(selected, s)
+		}
+		templates = selected
+	}
+	for _, s := range templates {
+		dir := filepath.Join(skillsDir, s.Name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, harness.SkillFile), []byte(RenderBehavioralSkillTemplate(s)), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }
