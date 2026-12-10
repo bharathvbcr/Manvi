@@ -486,17 +486,7 @@ func (a *App) key(binding string) []Effect {
 			case TabThink:
 				v.Inspector.StepThought(-1, len(thoughtsOf(v.Scroll.Entries())))
 			case TabDiffs:
-				eds := editsOf(v.Scroll.Entries())
-				if len(eds) > 0 {
-					idx := v.Inspector.diffIdx
-					if idx < 0 || idx >= len(eds) {
-						idx = len(eds) - 1
-					}
-					if idx > 0 {
-						v.Inspector.diffIdx = idx - 1
-						v.Inspector.scroll = 0
-					}
-				}
+				v.Inspector.StepDiff(-1, len(inspectorEditsOf(v.Scroll.Entries())))
 			}
 		}
 		return nil
@@ -506,17 +496,7 @@ func (a *App) key(binding string) []Effect {
 			case TabThink:
 				v.Inspector.StepThought(1, len(thoughtsOf(v.Scroll.Entries())))
 			case TabDiffs:
-				eds := editsOf(v.Scroll.Entries())
-				if len(eds) > 0 {
-					idx := v.Inspector.diffIdx
-					if idx < 0 || idx >= len(eds) {
-						idx = len(eds) - 1
-					}
-					if idx+1 < len(eds) {
-						v.Inspector.diffIdx = idx + 1
-						v.Inspector.scroll = 0
-					}
-				}
+				v.Inspector.StepDiff(1, len(inspectorEditsOf(v.Scroll.Entries())))
 			}
 		}
 		return nil

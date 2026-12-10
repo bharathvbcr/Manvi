@@ -305,6 +305,13 @@ func editSize(fields map[string]any) (added, removed int, ok bool) {
 	if many, _ := fields["allow_multiple"].(bool); many || !hasBefore || !hasAfter {
 		return 0, 0, false
 	}
+	added, removed = diffLineCounts(before, after)
+	return added, removed, true
+}
+
+// diffLineCounts returns the added and removed line counts between before and
+// after after trimming shared leading and trailing context lines.
+func diffLineCounts(before, after string) (added, removed int) {
 	split := func(s string) []string {
 		if s = strings.TrimRight(s, "\n"); s == "" {
 			return nil
@@ -318,7 +325,7 @@ func editSize(fields map[string]any) (added, removed int, ok bool) {
 	for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
 		a, b = a[:len(a)-1], b[:len(b)-1]
 	}
-	return len(b), len(a), true
+	return len(b), len(a)
 }
 
 // failedCall is a call's row with what went wrong after it, in the failure
