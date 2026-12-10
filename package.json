@@ -35,7 +35,7 @@
   },
   "devDependencies": {
     "jsdom": "^31.0.0",
-    "mermaid": "^12.3.0"
+    "mermaid": "^12.4.0"
   },
   "overrides": {
     "lodash-es": "4.18.1",
