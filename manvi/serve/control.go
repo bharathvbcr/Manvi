@@ -84,6 +84,8 @@ type ServeStatusResult struct {
 	// IdleExitMS is how long the server waits with no client and no job before it
 	// exits, in milliseconds.
 	IdleExitMS int64 `json:"idle_exit_ms"`
+	// Policy reports the server's active policy posture and enforcement flags.
+	Policy ServePolicy `json:"policy"`
 }
 
 // ServeStopAllParams is serve.stop_all's request.

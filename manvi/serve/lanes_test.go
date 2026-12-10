@@ -348,7 +348,7 @@ func TestAnUnknownOpIsRefusedWithoutWaitingOnALane(t *testing.T) {
 // from the server's deadline.
 func TestHelloAdvertisesEachOpsLaneAndDeadline(t *testing.T) {
 	m := newBlockingModule()
-	resp := roundTrip(t, Options{Modules: []Module{m}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+	resp := roundTrip(t, Options{Modules: []Module{m}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)})[0]
 	var hello HelloResult
 	if err := json.Unmarshal(resp.Result, &hello); err != nil {
 		t.Fatal(err)

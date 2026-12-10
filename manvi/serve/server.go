@@ -38,10 +38,11 @@ type Server struct {
 	// the process lifetime, because they are operator posture rather than
 	// per-request arguments — a host that could weaken hard rules per call
 	// would make the gate advisory.
-	hardRules      bool
-	allowNeighbors bool
-	allowSameDir   bool
-	posture        Posture
+	hardRules       bool
+	hardRulesOrigin string
+	allowNeighbors  bool
+	allowSameDir    bool
+	posture         Posture
 	// diagnostics is Options.Diagnostics; nil means os.Stderr.
 	diagnostics io.Writer
 
@@ -75,6 +76,8 @@ type Options struct {
 	// embedders must set it explicitly. False is honoured but reported, because a
 	// gate that was turned off must never look like a gate that passed.
 	HardRules bool
+	// HardRulesOrigin records where HardRules came from (default, env, flag, etc.).
+	HardRulesOrigin string
 	// AllowNeighbors mirrors policy.scope.allow_neighbors.
 	AllowNeighbors bool
 	// AllowSameDir mirrors policy.scope.allow_same_dir.
@@ -102,6 +105,31 @@ type Options struct {
 	Diagnostics io.Writer
 }
 
+// servePolicy returns the structured policy summary for these options.
+func (o Options) servePolicy() ServePolicy {
+	posture := o.Posture
+	if posture == "" {
+		posture = PostureHost
+	}
+	return ServePolicy{
+		Posture:         string(posture),
+		HardRules:       o.HardRules,
+		HardRulesOrigin: o.HardRulesOrigin,
+		AllowNeighbors:  o.AllowNeighbors,
+		AllowSameDir:    o.AllowSameDir,
+	}
+}
+
+func (s *Server) servePolicy() ServePolicy {
+	return ServePolicy{
+		Posture:         string(s.posture),
+		HardRules:       s.hardRules,
+		HardRulesOrigin: s.hardRulesOrigin,
+		AllowNeighbors:  s.allowNeighbors,
+		AllowSameDir:    s.allowSameDir,
+	}
+}
+
 // New builds a Server.
 func New(w io.Writer, opts Options) *Server {
 	posture := opts.Posture
@@ -109,13 +137,14 @@ func New(w io.Writer, opts Options) *Server {
 		posture = PostureHost
 	}
 	s := &Server{
-		hardRules:      opts.HardRules,
-		allowNeighbors: opts.AllowNeighbors,
-		allowSameDir:   opts.AllowSameDir,
-		posture:        posture,
-		subsystems:     opts.Subsystems,
-		out:            bufio.NewWriter(w),
-		diagnostics:    opts.Diagnostics,
+		hardRules:       opts.HardRules,
+		hardRulesOrigin: opts.HardRulesOrigin,
+		allowNeighbors:  opts.AllowNeighbors,
+		allowSameDir:    opts.AllowSameDir,
+		posture:         posture,
+		subsystems:      opts.Subsystems,
+		out:             bufio.NewWriter(w),
+		diagnostics:     opts.Diagnostics,
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
@@ -402,6 +431,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		Protocol:                     ProtocolVersion,
 		Ops:                          s.router.operations(),
 		Posture:                      string(s.posture),
+		Policy:                       s.servePolicy(),
 		ManagedProviders:             s.router.managed(),
 		OpLimits:                     s.opLimits(),
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,

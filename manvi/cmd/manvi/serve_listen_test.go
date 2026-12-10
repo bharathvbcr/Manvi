@@ -93,7 +93,7 @@ func TestServeCommandListensOnASocketAndExitsWhenIdle(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, err := conn.Write([]byte(`{"id":"1","op":"hello","params":{"protocol":1}}` + "\n")); err != nil {
+	if _, err := conn.Write([]byte(`{"id":"1","op":"hello","params":{"protocol":2}}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
 	line, err := bufio.NewReader(conn).ReadBytes('\n')

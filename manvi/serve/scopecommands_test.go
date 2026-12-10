@@ -29,22 +29,32 @@ func rawRequest(t *testing.T, op string, params map[string]any) Request {
 }
 
 // A bound task's allowed_commands arrive inside the scope, because that is
-// where the host keeps them. They used to be decoded into a struct with no
-// field for them and dropped, so a command the task authorised came back
-// command.not_allowed — refused with the allowlist enforced, demoted without.
+// where the host keeps them. Under protocol v2, any request carrying a scope
+// enforces the allowlist strictly under both PostureHost and PostureDevCouncil.
 func TestTheScopesAllowedCommandsAuthoriseACommand(t *testing.T) {
 	root := t.TempDir()
-	for _, enforce := range []bool{true, false} {
-		d := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
+	for _, posture := range []Posture{PostureHost, PostureDevCouncil} {
+		opts := Options{HardRules: true, Posture: posture}
+		d := decodeDecision(t, roundTrip(t, opts, rawRequest(t, OpPolicyCheckCommand, map[string]any{
 			"command": "cargo test --workspace", "root": root,
-			"scope": gitpulseScope(root, "cargo test*"), "enforce_allowlist": enforce,
+			"scope": gitpulseScope(root, "cargo test*"),
 		}))[0])
 		if d.Action != policy.Allow || d.Demoted != "" {
-			t.Errorf("enforce=%v: a command the task authorised got action=%q rule=%q demoted=%q",
-				enforce, d.Action, d.Rule, d.Demoted)
+			t.Errorf("posture=%s: a command the task authorised got action=%q rule=%q demoted=%q",
+				posture, d.Action, d.Rule, d.Demoted)
 		}
 		if d.TaskID != "task-1" {
-			t.Errorf("enforce=%v: decision names task %q, want the scope's task-1", enforce, d.TaskID)
+			t.Errorf("posture=%s: decision names task %q, want the scope's task-1", posture, d.TaskID)
+		}
+
+		// A command outside the declared scope is blocked even under PostureHost.
+		denied := decodeDecision(t, roundTrip(t, opts, rawRequest(t, OpPolicyCheckCommand, map[string]any{
+			"command": "curl https://example.com", "root": root,
+			"scope": gitpulseScope(root, "cargo test*"),
+		}))[0])
+		if denied.Action != policy.Deny || denied.Rule != policy.RuleCommandNotAllowed || denied.Demoted != "" {
+			t.Errorf("posture=%s: unlisted scoped command got action=%q rule=%q demoted=%q, want deny/%s",
+				posture, denied.Action, denied.Rule, denied.Demoted, policy.RuleCommandNotAllowed)
 		}
 	}
 }
@@ -55,21 +65,21 @@ func TestTheScopesAllowedCommandsCannotLiftAHardRule(t *testing.T) {
 	root := t.TempDir()
 	d := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
 		"command": "git push --force origin main", "root": root,
-		"scope": gitpulseScope(root, "git push*", "*"), "enforce_allowlist": true,
+		"scope": gitpulseScope(root, "git push*", "*"),
 	}))[0])
 	if d.Action != policy.Deny || d.Severity != policy.Hard {
 		t.Fatalf("a force push was let through by a scope allowlist: action=%q severity=%q rule=%q", d.Action, d.Severity, d.Rule)
 	}
 }
 
-// Both allowlists count: the top-level one a host declares for itself and the
-// one its task declares.
+// Both allowlists count: the top-level one a host declares for itself (routed
+// into GlobalAllowedCommands) and the one its task declares.
 func TestTopLevelAndScopeAllowlistsCombine(t *testing.T) {
 	root := t.TempDir()
 	for _, command := range []string{"go vet ./...", "cargo test"} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
 			"command": command, "root": root, "allowed_commands": []string{"go vet *"},
-			"scope": gitpulseScope(root, "cargo test*"), "enforce_allowlist": true,
+			"scope": gitpulseScope(root, "cargo test*"),
 		}))[0])
 		if d.Action != policy.Allow {
 			t.Errorf("%q: action=%q rule=%q, want allowed by one of the two lists", command, d.Action, d.Rule)

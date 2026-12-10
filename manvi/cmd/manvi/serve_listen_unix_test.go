@@ -82,7 +82,7 @@ func TestServeListenSurvivesItsStartersStderrClosingAndAHangup(t *testing.T) {
 
 	hello := func(conn net.Conn, r *bufio.Reader, id string) serve.Response {
 		t.Helper()
-		if _, err := conn.Write([]byte(`{"id":"` + id + `","op":"hello","params":{"protocol":1}}` + "\n")); err != nil {
+		if _, err := conn.Write([]byte(`{"id":"` + id + `","op":"hello","params":{"protocol":2}}` + "\n")); err != nil {
 			t.Fatal(err)
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))

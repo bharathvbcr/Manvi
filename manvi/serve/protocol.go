@@ -41,7 +41,7 @@ import "encoding/json"
 // those compatible. It moves when an existing field changes meaning, which is
 // the only case a host cannot absorb silently — and the case where continuing
 // to talk is worse than refusing to.
-const ProtocolVersion = 1
+const ProtocolVersion = 2
 
 // maxTokenCount bounds every token count a host may state.
 //
@@ -193,6 +193,15 @@ type HelloParams struct {
 	Host string `json:"host,omitempty"`
 }
 
+// ServePolicy reports the server's active policy posture and flags.
+type ServePolicy struct {
+	Posture         string `json:"posture"`
+	HardRules       bool   `json:"hard_rules"`
+	HardRulesOrigin string `json:"hard_rules_origin"`
+	AllowNeighbors  bool   `json:"allow_neighbors"`
+	AllowSameDir    bool   `json:"allow_same_dir"`
+}
+
 // HelloResult is what the harness declares back.
 type HelloResult struct {
 	Protocol int `json:"protocol"`
@@ -201,6 +210,8 @@ type HelloResult struct {
 	Ops []string `json:"ops"`
 	// Posture names how taskless policy decisions are resolved. See Posture.
 	Posture string `json:"posture"`
+	// Policy reports the server's active policy posture and enforcement flags.
+	Policy ServePolicy `json:"policy"`
 	// ManagedProviders names the coding agents this build has a managed
 	// adapter for. Ops alone cannot answer that: `work.runs.managed.prepare`
 	// is registered whenever a ManagedRunner exists, so a codex-only build and

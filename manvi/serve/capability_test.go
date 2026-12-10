@@ -11,7 +11,7 @@ import (
 // A host that put a credential in this process's environment can confirm from
 // the running process that no child inherits it, and which names that covers.
 func TestHelloAdvertisesTheWithheldProviderEnvironment(t *testing.T) {
-	responses := roundTrip(t, Options{}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
+	responses := roundTrip(t, Options{}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)})
 	if len(responses) != 1 {
 		t.Fatalf("hello produced %d responses, want 1", len(responses))
 	}

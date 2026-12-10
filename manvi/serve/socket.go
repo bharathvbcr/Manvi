@@ -348,6 +348,7 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 		Controller: controller,
 		Jobs:       s.cfg.Managed.Jobs(),
 		IdleExitMS: s.cfg.IdleExit.Milliseconds(),
+		Policy:     s.cfg.Options.servePolicy(),
 	}
 }
 

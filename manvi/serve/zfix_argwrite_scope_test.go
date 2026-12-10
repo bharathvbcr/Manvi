@@ -8,9 +8,17 @@ import (
 )
 
 // gitPulseScope is the scope GitPulse sends for a checkout bound to a task that
-// plans one file.
+// plans one file and allows the commands under test.
 func gitPulseScope() *HostScope {
-	return &HostScope{TaskID: "TASK-FENCE", PlannedFiles: []string{"src/planned.rs"}}
+	return &HostScope{
+		TaskID:       "TASK-FENCE",
+		PlannedFiles: []string{"src/planned.rs"},
+		AllowedCommands: []string{
+			"rm *", "truncate *", "touch *", "dd *", "perl *", "install *",
+			"ln *", "rsync *", "patch *", "sed *", "printf *", "tee *",
+			"cp *", "mv *", "git *", "echo *", "xargs *", "find *",
+		},
+	}
 }
 
 // The fence has to hold for every command that writes a file through its

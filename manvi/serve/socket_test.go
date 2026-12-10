@@ -346,6 +346,13 @@ func TestSocketServesTheHostProtocolToAnAcceptedClient(t *testing.T) {
 	if status.OwnerID != h.srv.OwnerID() || status.Protocol != ProtocolVersion || !status.Controller || status.Jobs == nil || len(status.Jobs) != 0 || status.IdleExitMS != time.Hour.Milliseconds() {
 		t.Fatalf("status: %+v", status)
 	}
+	wantPolicy := ServePolicy{Posture: string(PostureHost), HardRules: true, AllowNeighbors: true}
+	if hello.Policy != wantPolicy {
+		t.Fatalf("hello.Policy = %+v, want %+v", hello.Policy, wantPolicy)
+	}
+	if status.Policy != wantPolicy {
+		t.Fatalf("status.Policy = %+v, want %+v", status.Policy, wantPolicy)
+	}
 	// The policy plane answers exactly as it does on stdio.
 	resp := c.call(OpPolicyCheckFile, FileCheckParams{Path: "/etc/passwd", Root: "/tmp"})
 	if !resp.OK {

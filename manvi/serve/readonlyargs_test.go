@@ -18,7 +18,7 @@ func TestReadOnlyCommandsAreJudgedByTheirArguments(t *testing.T) {
 		"pytest --basetemp=/tmp/elsewhere",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), rawRequest(t, OpPolicyCheckCommand, map[string]any{
-			"command": command, "root": root, "enforce_allowlist": true,
+			"command": command, "root": root, "scope": gitpulseScope(root),
 		}))[0])
 		if d.Action == policy.Allow {
 			t.Errorf("%q was allowed (rule=%q); its arguments write or read outside the read-only contract", command, d.Rule)
