@@ -59,6 +59,21 @@ type ManagedFactory func(context.Context, codingagent.Options) (ManagedSession, 
 // the host had both already accepted.
 const MaxManagedSessions = 64
 
+// DefaultManagedMaxPerTask bounds persisted managed runs per board task across
+// restarts before a new provider session is spawned.
+const DefaultManagedMaxPerTask = 5
+
+// DefaultManagedMaxPerDay bounds persisted managed runs across the workspace
+// per UTC day before a new provider session is spawned.
+const DefaultManagedMaxPerDay = 40
+
+// managedQuotaListLimit and managedQuotaMaxPages bound runs.list pagination
+// during quota checks so latency stays capped under large run tables.
+const (
+	managedQuotaListLimit = 200
+	managedQuotaMaxPages  = 5
+)
+
 // managedStore is the part of the task store a managed run speaks to. It is
 // *store.Client in production; a test wraps it to hold one call, so it can show
 // what is and is not blocked behind that call.
@@ -104,11 +119,20 @@ type ManagedRunner struct {
 	// is configured, Prepare fails closed on missing/invalid/exhausted envelopes.
 	budgetKey     *[32]byte
 	requireBudget bool
-	now           func() time.Time
+	// Durable per-task and daily UTC managed run quotas; guarded by quotaMu
+	// across the quota check and runs.claim so concurrent launches cannot race
+	// past the cap.
+	quotaMu    sync.Mutex
+	maxPerTask int
+	maxPerDay  int
+	// now is the clock shared by budget envelope expiry and the daily quota;
+	// nil means time.Now.
+	now func() time.Time
 }
 
 type managedRun struct {
 	ID             string `json:"id"`
+	TaskID         string `json:"task_id"`
 	Revision       int64  `json:"revision"`
 	Kind           string `json:"kind"`
 	State          string `json:"state"`
@@ -872,7 +896,143 @@ func NewManagedRunner(client *store.Client, factory ManagedFactory, failureText 
 	if client == nil || factory == nil || failureText == nil {
 		return nil, errors.New("managed runner requires a store, provider factory and error scrubber")
 	}
-	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow)}, nil
+	return &ManagedRunner{
+		client:      client,
+		factory:     factory,
+		failureText: failureText,
+		jobs:        make(map[string]*managedJob),
+		follows:     make(map[string]*armedFollow),
+		maxPerTask:  DefaultManagedMaxPerTask,
+		maxPerDay:   DefaultManagedMaxPerDay,
+		now:         time.Now,
+	}, nil
+}
+
+// SetQuotas configures durable per-task and daily UTC managed run limits.
+// Non-positive values keep the respective default.
+func (r *ManagedRunner) SetQuotas(maxPerTask, maxPerDay int) {
+	r.quotaMu.Lock()
+	defer r.quotaMu.Unlock()
+	if maxPerTask > 0 {
+		r.maxPerTask = maxPerTask
+	}
+	if maxPerDay > 0 {
+		r.maxPerDay = maxPerDay
+	}
+}
+
+type managedRunListPage struct {
+	Items      []managedRunSummary `json:"items"`
+	NextCursor string              `json:"next_cursor"`
+	HasMore    bool                `json:"has_more"`
+}
+
+type managedRunSummary struct {
+	ID        string `json:"id"`
+	TaskID    string `json:"task_id"`
+	Kind      string `json:"kind"`
+	State     string `json:"state"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// checkManagedQuotaLocked enforces durable per-task and daily UTC managed run
+// quotas against dc-store's work_runs table. Caller must hold r.quotaMu.
+func (r *ManagedRunner) checkManagedQuotaLocked(ctx context.Context, run managedRun) error {
+	if run.TaskID != "" && r.maxPerTask > 0 {
+		count := 0
+		cursor := ""
+		for range managedQuotaMaxPages {
+			req := map[string]any{
+				"task_id": run.TaskID,
+				"newest":  true,
+				"limit":   managedQuotaListLimit,
+			}
+			if cursor != "" {
+				req["cursor"] = cursor
+			}
+			input, err := json.Marshal(req)
+			if err != nil {
+				return err
+			}
+			raw, err := r.client.Workbench(ctx, "runs.list", input)
+			if err != nil {
+				return err
+			}
+			var page managedRunListPage
+			if err := json.Unmarshal(raw, &page); err != nil {
+				return err
+			}
+			for _, item := range page.Items {
+				if item.ID == run.ID || item.Kind != "managed" || item.State == "prepared" {
+					continue
+				}
+				count++
+				if count >= r.maxPerTask {
+					return &store.WorkbenchError{
+						Code:    "quota_exceeded",
+						Message: fmt.Sprintf("task %s reached the managed run quota (%d/%d)", run.TaskID, count, r.maxPerTask),
+					}
+				}
+			}
+			if !page.HasMore || page.NextCursor == "" {
+				break
+			}
+			cursor = page.NextCursor
+		}
+	}
+	if r.maxPerDay > 0 {
+		nowFn := r.now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		dayStart := nowFn().UTC().Truncate(24 * time.Hour)
+		dayStartUnix := dayStart.Unix()
+		count := 0
+		cursor := ""
+		for range managedQuotaMaxPages {
+			req := map[string]any{
+				"newest": true,
+				"limit":  managedQuotaListLimit,
+			}
+			if cursor != "" {
+				req["cursor"] = cursor
+			}
+			input, err := json.Marshal(req)
+			if err != nil {
+				return err
+			}
+			raw, err := r.client.Workbench(ctx, "runs.list", input)
+			if err != nil {
+				return err
+			}
+			var page managedRunListPage
+			if err := json.Unmarshal(raw, &page); err != nil {
+				return err
+			}
+			reachedOlderDay := false
+			for _, item := range page.Items {
+				if item.CreatedAt < dayStartUnix {
+					reachedOlderDay = true
+					break
+				}
+				if item.ID == run.ID || item.Kind != "managed" || item.State == "prepared" {
+					continue
+				}
+				count++
+				if count >= r.maxPerDay {
+					return &store.WorkbenchError{
+						Code:    "quota_exceeded",
+						Message: fmt.Sprintf("workspace reached the daily managed run quota (%d/%d for %s UTC)", count, r.maxPerDay, dayStart.Format("2006-01-02")),
+					}
+				}
+			}
+			if reachedOlderDay || !page.HasMore || page.NextCursor == "" {
+				break
+			}
+			cursor = page.NextCursor
+		}
+	}
+	return nil
 }
 func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.RawMessage, error) {
 	input, err := json.Marshal(struct {
@@ -1052,17 +1212,22 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	}
 	claimed := false
 	if err == nil {
-		claim, e := json.Marshal(struct {
-			generationRequest
-			Owner   string `json:"owner_id"`
-			Session string `json:"session_id"`
-			Kind    string `json:"kind"`
-		}{job.preparation, job.owner, job.session, "managed"})
-		err = e
+		r.quotaMu.Lock()
+		err = r.checkManagedQuotaLocked(ctx, run)
 		if err == nil {
-			_, err = r.client.Workbench(ctx, "runs.claim", claim)
-			claimed = err == nil
+			claim, e := json.Marshal(struct {
+				generationRequest
+				Owner   string `json:"owner_id"`
+				Session string `json:"session_id"`
+				Kind    string `json:"kind"`
+			}{job.preparation, job.owner, job.session, "managed"})
+			err = e
+			if err == nil {
+				_, err = r.client.Workbench(ctx, "runs.claim", claim)
+				claimed = err == nil
+			}
 		}
+		r.quotaMu.Unlock()
 	}
 	// The harness is written into the checkout after the claim and before any
 	// process exists, so a failed write aborts the run with nothing running: it

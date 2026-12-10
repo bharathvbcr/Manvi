@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -262,6 +263,10 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err := managed.SetHarness(resolver); err != nil {
 			return err
 		}
+		managed.SetQuotas(
+			positiveEnvInt("MANVI_MANAGED_MAX_PER_TASK"),
+			positiveEnvInt("MANVI_MANAGED_MAX_PER_DAY"),
+		)
 		scan, err = serve.NewScanRunner(serve.ScanDeps{
 			// Every client is built for the root the scan validated, never for
 			// this process's working directory.
@@ -285,6 +290,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			CoverageFile:   os.Getenv("MANVI_COVERAGE"),
 			Devmap:         func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
 			Lease:          managed.Lease("verification"),
+			MaxAutoPerTask: positiveEnvInt("MANVI_VERIFY_MAX_PER_TASK"),
+			MaxPerDay:      positiveEnvInt("MANVI_VERIFY_MAX_PER_DAY"),
 		})
 		if err != nil {
 			return err
@@ -600,4 +607,16 @@ func resolveWaylodeMcpBinary() (resolved, bin string) {
 
 func isUsableMcpBinary(resolved, bin string) bool {
 	return filepath.IsAbs(resolved) && resolved != unresolvedTool(bin) && isExecutableFile(resolved)
+}
+
+func positiveEnvInt(name string) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
 }
