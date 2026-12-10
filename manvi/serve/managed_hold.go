@@ -60,6 +60,10 @@ type blockedCheckout struct {
 	// rechecks counts the times an attempt on the checkout restarted a reaper that
 	// had used its attempts.
 	rechecks int
+	// reapActive and reapGuard track the active reaper goroutine's WorkGuard
+	// lease; guarded by ManagedRunner.mu.
+	reapActive bool
+	reapGuard  *WorkGuard
 }
 
 // reapInterval is the pause between the reaper's asks and maxReapAttempts how
@@ -157,9 +161,18 @@ func (r *ManagedRunner) holdCheckout(job *managedJob, session ManagedSession, m 
 		r.stopOnce.Do(func() { close(r.reapStop) }) // a hold taken while closing is not asked about
 	}
 	stop := r.reapStop
+	r.startReaperLocked(b, stop)
 	r.mu.Unlock()
-	go r.reap(b, stop)
 	return true
+}
+
+// startReaperLocked marks b as actively reaping, acquires WorkKindReaper on the
+// runner's WorkGuard, and spawns the reaper goroutine. r.mu must be held.
+func (r *ManagedRunner) startReaperLocked(b *blockedCheckout, stop <-chan struct{}) {
+	b.reapActive = true
+	b.reapGuard = r.guard
+	r.guard.Acquire(WorkKindReaper)
+	go r.reap(b, stop)
 }
 
 // heldReason is why a checkout is held for an unconfirmed exit, or "".
@@ -180,6 +193,14 @@ func (r *ManagedRunner) heldReason(path string, info os.FileInfo) string {
 // its waits and nobody else anything: an attempt on the held checkout is refused
 // at once, and every other checkout goes on.
 func (r *ManagedRunner) reap(b *blockedCheckout, stop <-chan struct{}) {
+	defer func() {
+		r.mu.Lock()
+		b.reapActive = false
+		g := b.reapGuard
+		b.reapGuard = nil
+		r.mu.Unlock()
+		g.Release(WorkKindReaper)
+	}()
 	for attempt := 0; attempt < b.attempts; attempt++ {
 		exit, err := b.session.Close()
 		if exitConfirmed(exit) {
@@ -310,7 +331,7 @@ func (r *ManagedRunner) recheckHeld(path string, info os.FileInfo) {
 		if b.session != nil && b.gaveUp && checkoutsOverlap(b.info, b.root, info, path) {
 			b.gaveUp = false
 			b.rechecks++
-			go r.reap(b, r.reapStop)
+			r.startReaperLocked(b, r.reapStop)
 			return
 		}
 	}

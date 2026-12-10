@@ -143,6 +143,9 @@ type VerifyDeps struct {
 	Timeout time.Duration
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// WorkGuard optionally tracks active verification leases for daemon idle
+	// supervision. Nil-safe.
+	WorkGuard *WorkGuard
 }
 
 // VerifyRunner owns verification jobs. Storage claims make a request replay
@@ -162,6 +165,30 @@ type VerifyRunner struct {
 type verifyJob struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	guard  *WorkGuard
+}
+
+// SetWorkGuard attaches a WorkGuard to track active verification leases.
+// Nil-safe; any jobs already running acquire a lease on the new guard.
+func (r *VerifyRunner) SetWorkGuard(g *WorkGuard) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.deps.WorkGuard == g {
+		return
+	}
+	r.deps.WorkGuard = g
+	if g == nil {
+		return
+	}
+	for _, job := range r.jobs {
+		if job.guard == nil {
+			job.guard = g
+			g.Acquire(WorkKindVerify)
+		}
+	}
 }
 
 // NewVerifyRunner validates deps and returns a runner.
@@ -395,8 +422,10 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.deps.Timeout)
-	job := &verifyJob{cancel: cancel, done: make(chan struct{})}
+	jobGuard := r.deps.WorkGuard
+	job := &verifyJob{cancel: cancel, done: make(chan struct{}), guard: jobGuard}
 	r.jobs[params.RequestID] = job
+	jobGuard.Acquire(WorkKindVerify)
 	r.wg.Add(1)
 	handedOver = true
 	// Released once, as soon as the checks are done with the worktree and
@@ -408,6 +437,13 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	releaseOnce := sync.OnceFunc(release)
 	go func() {
 		defer r.wg.Done()
+		defer func() {
+			r.mu.Lock()
+			g := job.guard
+			job.guard = nil
+			r.mu.Unlock()
+			g.Release(WorkKindVerify)
+		}()
 		defer releaseOnce()
 		defer close(job.done)
 		defer cancel()

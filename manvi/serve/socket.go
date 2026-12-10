@@ -138,6 +138,15 @@ type SocketConfig struct {
 	// Log receives one line per notable event (a refused peer, a takeover, the
 	// reason the server stopped). Nil discards them.
 	Log io.Writer
+	// WorkGuard optionally tracks active work leases across daemon runners.
+	// When nil, ListenSocket creates an internal WorkGuard and attaches it to
+	// Managed if configured.
+	WorkGuard *WorkGuard
+	// OnDrain, when set, runs during the draining phase of shutdown while the
+	// socket remains bound and rejects non-status requests with E_SERVER_DRAINING.
+	// The listener is closed, the socket unlinked, and the lockfile released only
+	// after OnDrain returns.
+	OnDrain func(context.Context) error
 
 	// peer reads a connection's peer uid; tests replace it.
 	peer func(*net.UnixConn) (uint32, error)
@@ -145,20 +154,25 @@ type SocketConfig struct {
 
 // SocketServer is a bound socket and the controller state of the server on it.
 type SocketServer struct {
-	cfg      SocketConfig
-	listener *net.UnixListener
-	path     string
-	made     os.FileInfo
-	owner    string
-	pid      int
-	uid      uint32
-	opts     Options
+	cfg        SocketConfig
+	listener   *net.UnixListener
+	lock       *socketLock
+	guard      *WorkGuard
+	idleNotify chan struct{}
+	path       string
+	made       os.FileInfo
+	owner      string
+	pid        int
+	uid        uint32
+	opts       Options
 
-	mu      sync.Mutex
-	ctrl    *controller
-	conns   map[net.Conn]struct{}
-	closing bool
-	wg      sync.WaitGroup
+	mu       sync.Mutex
+	ctrl     *controller
+	conns    map[net.Conn]struct{}
+	connSeq  uint64
+	draining bool
+	closing  bool
+	wg       sync.WaitGroup
 }
 
 // controller is the one connection that controls the server.
@@ -191,7 +205,19 @@ func ListenSocket(ctx context.Context, cfg SocketConfig) (*SocketServer, error) 
 	if err != nil {
 		return nil, err
 	}
-	s := &SocketServer{cfg: cfg, path: path, pid: os.Getpid(), uid: uid, conns: map[net.Conn]struct{}{}}
+	guard := cfg.WorkGuard
+	if guard == nil {
+		guard = NewWorkGuard()
+	}
+	s := &SocketServer{
+		cfg:        cfg,
+		guard:      guard,
+		idleNotify: make(chan struct{}, 1),
+		path:       path,
+		pid:        os.Getpid(),
+		uid:        uid,
+		conns:      map[net.Conn]struct{}{},
+	}
 	s.opts = cfg.Options
 	s.opts.Modules = append(append([]Module(nil), cfg.Options.Modules...), ControlModule{Control: s})
 	// The options are validated once, here: a configuration that cannot serve a
@@ -202,20 +228,31 @@ func ListenSocket(ctx context.Context, cfg SocketConfig) (*SocketServer, error) 
 	if s.owner, err = managedOwnerID(); err != nil {
 		return nil, err
 	}
+	lock, err := acquireSocketLock(path, uid)
+	if err != nil {
+		return nil, err
+	}
 	if err := clearStaleSocket(ctx, path, uid); err != nil {
+		_ = lock.Release()
 		return nil, err
 	}
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
+		_ = lock.Release()
 		return nil, fmt.Errorf("listen on %s: %w", path, err)
 	}
 	// The unlink on close would remove whatever is at the path, which by then may
 	// not be our file; shutdown removes it only after checking.
 	listener.SetUnlinkOnClose(false)
 	s.listener = listener
+	s.lock = lock
 	if err := s.secureSocket(); err != nil {
 		_ = listener.Close()
+		_ = lock.Release()
 		return nil, err
+	}
+	if cfg.Managed != nil {
+		cfg.Managed.SetWorkGuard(guard)
 	}
 	return s, nil
 }
@@ -341,12 +378,17 @@ func (s *SocketServer) OwnerID() string { return s.owner }
 func (s *SocketServer) Status() ServeStatusResult { return s.status(true) }
 
 func (s *SocketServer) status(controller bool) ServeStatusResult {
+	s.mu.Lock()
+	draining := s.draining
+	s.mu.Unlock()
 	return ServeStatusResult{
 		Protocol:   ProtocolVersion,
 		OwnerID:    s.owner,
 		ProcessID:  s.pid,
 		Controller: controller,
 		Jobs:       s.cfg.Managed.Jobs(),
+		Background: s.guard.BackgroundStatus(),
+		Draining:   draining,
 		IdleExitMS: s.cfg.IdleExit.Milliseconds(),
 	}
 }
@@ -362,31 +404,33 @@ func (s *SocketServer) logf(format string, args ...any) {
 }
 
 // Serve accepts clients until ctx ends, the idle period passes, or the listener
-// fails, then closes the socket and removes its file. Managed jobs are not
-// touched: the caller owns the runner and closes it.
+// fails, then enters draining mode to run OnDrain (if configured) before closing
+// the socket, removing its file, and releasing the lockfile.
 func (s *SocketServer) Serve(ctx context.Context) error {
-	ctx, stop := context.WithCancelCause(ctx)
-	defer stop(nil)
+	runCtx, stopRun := context.WithCancelCause(ctx)
+	defer stopRun(nil)
+	drainCtx, stopDrain := context.WithCancel(context.Background())
+	defer stopDrain()
 	acceptErr := make(chan error, 1)
-	go func() { acceptErr <- s.acceptLoop(ctx) }()
-	go s.watchIdle(ctx, stop)
+	go func() { acceptErr <- s.acceptLoop(runCtx, drainCtx) }()
+	go s.watchIdle(runCtx, stopRun)
 	var err error
 	select {
-	case <-ctx.Done():
+	case <-runCtx.Done():
 	case err = <-acceptErr:
-		stop(err)
+		stopRun(err)
 	}
-	s.shutdown()
-	switch cause := context.Cause(ctx); {
+	drainErr := s.shutdown(drainCtx, stopDrain)
+	switch cause := context.Cause(runCtx); {
 	case errors.Is(cause, errIdleExit):
 		s.logf("exiting: %v", cause)
 	case err != nil:
 		s.logf("exiting: %v", err)
 	}
-	return err
+	return errors.Join(err, drainErr)
 }
 
-func (s *SocketServer) acceptLoop(ctx context.Context) error {
+func (s *SocketServer) acceptLoop(runCtx, drainCtx context.Context) error {
 	failures := 0
 	for {
 		conn, err := s.listener.AcceptUnix()
@@ -402,7 +446,7 @@ func (s *SocketServer) acceptLoop(ctx context.Context) error {
 			select {
 			case <-time.After(time.Duration(failures) * 20 * time.Millisecond):
 				continue
-			case <-ctx.Done():
+			case <-drainCtx.Done():
 				return nil
 			}
 		}
@@ -414,63 +458,155 @@ func (s *SocketServer) acceptLoop(ctx context.Context) error {
 			continue
 		}
 		s.conns[conn] = struct{}{}
+		s.connSeq++
 		s.wg.Add(1)
 		s.mu.Unlock()
-		go s.handle(ctx, conn)
+		s.notifyIdle()
+		go s.handle(runCtx, drainCtx, conn)
 	}
 }
 
-// watchIdle ends the server once there has been no client and no live managed job
-// for IdleExit. A client or a job resets the clock.
+func (s *SocketServer) notifyIdle() {
+	select {
+	case s.idleNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (s *SocketServer) isDraining() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.draining || s.closing
+}
+
+func serverDrainingError() *Error {
+	return &Error{
+		Code:      ErrServerDraining,
+		Retryable: true,
+		Message:   "the server is shutting down and draining active work; retry once teardown completes",
+	}
+}
+
+func (s *SocketServer) activitySeqLocked() uint64 {
+	return s.connSeq + s.guard.Seq()
+}
+
+// watchIdle ends the server once there has been no client, no live managed job,
+// and no active WorkGuard lease for IdleExit. Every connection accept/close and
+// WorkGuard state transition resets or stops the single timer immediately without
+// periodic polling.
 func (s *SocketServer) watchIdle(ctx context.Context, stop context.CancelCauseFunc) {
-	tick := min(max(s.cfg.IdleExit/4, 5*time.Millisecond), time.Second)
-	ticker := time.NewTicker(tick)
-	defer ticker.Stop()
-	var idleSince time.Time
+	timer := time.NewTimer(s.cfg.IdleExit)
+	timerActive := true
+	stopTimer := func() {
+		if !timerActive {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerActive = false
+	}
+	defer stopTimer()
+
+	evalIdle := func() (idle bool, seq uint64) {
+		jobs := s.cfg.Managed.LiveJobCount()
+		s.mu.Lock()
+		seq = s.activitySeqLocked()
+		idle = jobs == 0 && len(s.conns) == 0 && s.guard.ActiveCount() == 0
+		s.mu.Unlock()
+		return idle, seq
+	}
+
+	var armedSeq uint64
+	if idle, seq := evalIdle(); idle {
+		armedSeq = seq
+	} else {
+		stopTimer()
+	}
+
+	guardCh := s.guard.Changed()
 	for {
+		var timerCh <-chan time.Time
+		if timerActive {
+			timerCh = timer.C
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-		}
-		// Jobs are counted before the lock: they can only be added by a client,
-		// and a client holds a connection, which the lock checks.
-		jobs := s.cfg.Managed.LiveJobCount()
-		s.mu.Lock()
-		idle := len(s.conns) == 0 && jobs == 0
-		due := idle && !idleSince.IsZero() && time.Since(idleSince) >= s.cfg.IdleExit
-		if due {
-			// Under the same lock as the check, so a client that arrives after it
-			// is refused rather than accepted into a server that is leaving.
-			s.closing = true
-		}
-		s.mu.Unlock()
-		switch {
-		case due:
-			stop(errIdleExit)
-			return
-		case !idle:
-			idleSince = time.Time{}
-		case idleSince.IsZero():
-			idleSince = time.Now()
+		case <-s.idleNotify:
+			stopTimer()
+			if idle, seq := evalIdle(); idle {
+				armedSeq = seq
+				timer.Reset(s.cfg.IdleExit)
+				timerActive = true
+			}
+		case <-guardCh:
+			stopTimer()
+			if idle, seq := evalIdle(); idle {
+				armedSeq = seq
+				timer.Reset(s.cfg.IdleExit)
+				timerActive = true
+			}
+		case <-timerCh:
+			timerActive = false
+			jobs := s.cfg.Managed.LiveJobCount()
+			s.mu.Lock()
+			seq := s.activitySeqLocked()
+			idle := jobs == 0 && len(s.conns) == 0 && s.guard.ActiveCount() == 0
+			due := idle && seq == armedSeq
+			if due {
+				// Under the same lock as the check, so a client that arrives after it
+				// is placed in draining mode rather than accepted as a controller.
+				s.draining = true
+			}
+			s.mu.Unlock()
+			if due {
+				stop(errIdleExit)
+				return
+			}
+			if idle {
+				armedSeq = seq
+				timer.Reset(s.cfg.IdleExit)
+				timerActive = true
+			}
 		}
 	}
 }
 
-// shutdown stops accepting, ends every connection and removes the socket file.
-func (s *SocketServer) shutdown() {
+// shutdown enters draining mode, ends the controlling client, runs OnDrain
+// while the socket stays bound to answer E_SERVER_DRAINING, and finally closes
+// the listener, unlinks the socket, and releases the lockfile.
+func (s *SocketServer) shutdown(drainCtx context.Context, stopDrain context.CancelFunc) error {
+	s.mu.Lock()
+	s.draining = true
+	ctrl := s.ctrl
+	s.mu.Unlock()
+	if ctrl != nil {
+		ctrl.cancel()
+		_ = ctrl.conn.Close()
+		select {
+		case <-ctrl.done:
+		case <-time.After(shutdownWait):
+			s.logf("controlling client handler had not finished after %s; proceeding with drain", shutdownWait)
+		}
+	}
+	var drainErr error
+	if s.cfg.OnDrain != nil {
+		drainErr = s.cfg.OnDrain(drainCtx)
+	}
 	s.mu.Lock()
 	s.closing = true
 	conns := make([]net.Conn, 0, len(s.conns))
 	for conn := range s.conns {
 		conns = append(conns, conn)
 	}
-	ctrl := s.ctrl
 	s.mu.Unlock()
+	stopDrain()
 	_ = s.listener.Close()
-	if ctrl != nil {
-		ctrl.cancel()
-	}
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
@@ -485,16 +621,22 @@ func (s *SocketServer) shutdown() {
 	if info, err := os.Lstat(s.path); err == nil && os.SameFile(info, s.made) {
 		_ = os.Remove(s.path)
 	}
+	if s.lock != nil {
+		_ = s.lock.Release()
+	}
+	return drainErr
 }
 
 // handle serves one accepted connection from its first byte to its last.
-func (s *SocketServer) handle(ctx context.Context, conn *net.UnixConn) {
+func (s *SocketServer) handle(runCtx, drainCtx context.Context, conn *net.UnixConn) {
 	defer s.wg.Done()
 	defer func() {
 		_ = conn.Close()
 		s.mu.Lock()
 		delete(s.conns, conn)
+		s.connSeq++
 		s.mu.Unlock()
+		s.notifyIdle()
 	}()
 	uid, err := s.cfg.peer(conn)
 	if err != nil {
@@ -506,9 +648,9 @@ func (s *SocketServer) handle(ctx context.Context, conn *net.UnixConn) {
 		return
 	}
 	reader := bufio.NewReaderSize(conn, 64<<10)
-	ctrl := s.claim(ctx, conn)
+	ctrl := s.claim(runCtx, conn)
 	if ctrl == nil {
-		if ctrl = s.serveWaiting(ctx, conn, reader); ctrl == nil {
+		if ctrl = s.serveWaiting(runCtx, drainCtx, conn, reader); ctrl == nil {
 			return
 		}
 	}
@@ -519,7 +661,7 @@ func (s *SocketServer) handle(ctx context.Context, conn *net.UnixConn) {
 func (s *SocketServer) claim(ctx context.Context, conn net.Conn) *controller {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctrl != nil || s.closing {
+	if s.ctrl != nil || s.draining || s.closing {
 		return nil
 	}
 	return s.claimLocked(ctx, conn)
@@ -569,13 +711,13 @@ func (s *SocketServer) control(c *controller, reader *bufio.Reader) {
 // serveWaiting answers a connection that is not the controller. It returns the
 // controller this connection has become by serve.takeover, or nil once the
 // connection is to be closed.
-func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, reader *bufio.Reader) *controller {
+func (s *SocketServer) serveWaiting(runCtx, drainCtx context.Context, conn *net.UnixConn, reader *bufio.Reader) *controller {
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(waitingIdle)); err != nil {
 			return nil
 		}
 		line, _, err := readLine(reader, maxWaitingLine)
-		if err != nil || ctx.Err() != nil {
+		if err != nil || drainCtx.Err() != nil {
 			return nil
 		}
 		// Cleared before anything is answered, so a connection that becomes the
@@ -588,11 +730,17 @@ func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, rea
 			s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")})
 			continue
 		}
-		switch req.Op {
-		case OpServeStatus:
+		if req.Op == OpServeStatus {
 			s.replyResult(conn, req.ID, s.status(false))
+			continue
+		}
+		if s.isDraining() {
+			s.reply(conn, Response{ID: req.ID, Error: serverDrainingError()})
+			continue
+		}
+		switch req.Op {
 		case OpServeTakeover:
-			c, tookOver, e := s.takeover(ctx, conn)
+			c, tookOver, e := s.takeover(runCtx, conn)
 			if e != nil {
 				s.reply(conn, Response{ID: req.ID, Error: e})
 				continue
@@ -618,9 +766,9 @@ func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, rea
 func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller, bool, *Error) {
 	s.mu.Lock()
 	old := s.ctrl
-	if s.closing {
+	if s.draining || s.closing {
 		s.mu.Unlock()
-		return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
+		return nil, false, serverDrainingError()
 	}
 	if old != nil {
 		old.cancel()
@@ -634,13 +782,16 @@ func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller
 			return nil, false, &Error{Code: ErrControllerBusy, Retryable: true,
 				Message: fmt.Sprintf("the controlling client was cancelled but its requests had not ended after %s; nothing changed hands", takeoverWait)}
 		case <-ctx.Done():
-			return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down"}
+			return nil, false, serverDrainingError()
 		}
 		s.logf("a new client took over from the controlling client")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctrl != nil || s.closing {
+	if s.draining || s.closing {
+		return nil, false, serverDrainingError()
+	}
+	if s.ctrl != nil {
 		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
 	}
 	return s.claimLocked(ctx, conn), old != nil, nil

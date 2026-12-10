@@ -144,6 +144,10 @@ const (
 	// controlling client and this connection is not it. Retryable: the slot frees
 	// when that client disconnects, and serve.takeover replaces it on purpose.
 	ErrControllerBusy = "E_CONTROLLER_BUSY"
+	// ErrServerDraining means a socket-served `manvi serve` is shutting down and
+	// tearing down its runners. Retryable: wait for teardown to finish before
+	// reconnecting or starting a replacement server.
+	ErrServerDraining = "E_SERVER_DRAINING"
 )
 
 // Operations.

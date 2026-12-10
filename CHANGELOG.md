@@ -27,6 +27,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `manvi serve` (socket mode): introduced `serve.Supervisor` and `WorkGuard` to centralize daemon lifecycle supervision across `SocketServer`, `ManagedRunner`, `VerifyRunner`, `ScanRunner`, `EnhancementRunner`, `WarmDevmapPool`, and `store.Client`. Replaced the polling loop in `watchIdle` with an event-driven `time.Timer` driven by connection events and `WorkGuard` leases, serialized concurrent daemon starts on an exclusive `<socket>.lock` `flock` before `clearStaleSocket`, added an explicit bounded `draining` state returning retryable `E_SERVER_DRAINING` to non-status requests while tearing down runners in dependency order before unlinking the socket, and extended `serve.status` additively with optional `background` and `draining` fields.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

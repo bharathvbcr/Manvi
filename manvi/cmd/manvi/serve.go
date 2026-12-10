@@ -167,17 +167,27 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	// the sidecar in a scratch directory. WarmDevmapPool reuses one bounded
 	// `devmap mcp` stdio session per canonical root (`P0.3`).
 	devmapPool := serve.NewWarmDevmapPool(toolBinary("MANVI_MAP_BINARY", "devmap"))
-	defer func() { _ = devmapPool.Close() }()
+	supervised := false
+	defer func() {
+		if !supervised {
+			_ = devmapPool.Close()
+		}
+	}()
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
 	modules := []serve.Module{serve.DevmapModule{ForRoot: forRoot}, serve.HarnessModule{Resolver: resolver}}
+	var client *store.Client
 	var runner *serve.EnhancementRunner
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
 	var verify *serve.VerifyRunner
 	if workbenchDB != "" {
-		client := store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
-		defer client.Close()
+		client = store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
+		defer func() {
+			if !supervised {
+				client.Close()
+			}
+		}()
 		scrubber := newArmedScrubber(nil)
 		runner, err = serve.NewEnhancementRunner(client, func(ctx context.Context, name, model string) (llm.Provider, error) {
 			if err := ctx.Err(); err != nil {
@@ -298,23 +308,41 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		Diagnostics:    notes,
 	}
 	if listenPath != "" {
-		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed)
+		var ran bool
+		err, ran = serveOnSocket(ctx, notes, serve.SupervisorConfig{
+			Socket: serve.SocketConfig{
+				Path:     listenPath,
+				Options:  options,
+				Managed:  managed,
+				IdleExit: idleExit,
+				Log:      notes,
+			},
+			Managed:     managed,
+			Verify:      verify,
+			Scan:        scan,
+			Enhancement: runner,
+			Devmap:      devmapPool,
+			Store:       client,
+		})
+		supervised = ran
 	} else {
 		err = serve.New(os.Stdout, options).Serve(ctx, os.Stdin)
 	}
-	if managed != nil {
-		err = errors.Join(err, managed.Close())
+	if !supervised {
+		if managed != nil {
+			err = errors.Join(err, managed.Close())
+		}
+		if runner != nil {
+			err = errors.Join(err, runner.Close())
+		}
+		if scan != nil {
+			err = errors.Join(err, scan.Close())
+		}
+		if verify != nil {
+			err = errors.Join(err, verify.Close())
+		}
+		err = errors.Join(err, devmapPool.Close())
 	}
-	if runner != nil {
-		err = errors.Join(err, runner.Close())
-	}
-	if scan != nil {
-		err = errors.Join(err, scan.Close())
-	}
-	if verify != nil {
-		err = errors.Join(err, verify.Close())
-	}
-	err = errors.Join(err, devmapPool.Close())
 	// The policy plane's engine handle, if this build links one. Bounded: a
 	// stuck engine is reported as a shutdown error and left to process exit,
 	// never joined without a limit.
@@ -392,16 +420,16 @@ const defaultServeIdleExit = 5 * time.Minute
 // Caught rather than signal.Ignore'd: an ignored signal cannot be given back, and
 // a Notify is undone by Stop. Nothing reads the channel; the runtime never blocks
 // on a full one.
-func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner) error {
+func serveOnSocket(ctx context.Context, notes io.Writer, cfg serve.SupervisorConfig) (error, bool) {
 	detached := make(chan os.Signal, 1)
 	signal.Notify(detached, syscall.SIGHUP, syscall.SIGPIPE)
 	defer signal.Stop(detached)
-	server, err := serve.ListenSocket(ctx, serve.SocketConfig{Path: path, Options: options, Managed: managed, IdleExit: idleExit, Log: notes})
+	sup, err := serve.NewSupervisor(ctx, cfg)
 	if err != nil {
-		return err
+		return err, false
 	}
-	_, _ = fmt.Fprintf(notes, "manvi serve: listening on %s (owner %s, pid %d); idle exit %s\n", server.Path(), server.OwnerID(), os.Getpid(), idleExit)
-	return server.Serve(ctx)
+	_, _ = fmt.Fprintf(notes, "manvi serve: listening on %s (owner %s, pid %d); idle exit %s\n", sup.Path(), sup.OwnerID(), os.Getpid(), cfg.Socket.IdleExit)
+	return sup.Run(ctx), true
 }
 
 // serveHarnessResolver is what harness.resolve and a managed attempt's harness

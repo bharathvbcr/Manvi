@@ -99,6 +99,58 @@ type ManagedRunner struct {
 	// closes; made when the first hold is taken, closed once by Close.
 	reapStop chan struct{}
 	stopOnce sync.Once
+	// guard optionally tracks live jobs, process reapers, and armed follow
+	// queues for daemon idle supervision. Nil-safe.
+	guard *WorkGuard
+}
+
+// SetWorkGuard attaches a WorkGuard to track live managed jobs, process
+// reapers, and armed follow queues. Nil-safe; any work already active acquires
+// leases on the new guard immediately.
+func (r *ManagedRunner) SetWorkGuard(g *WorkGuard) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.guard == g {
+		return
+	}
+	r.guard = g
+	if g == nil {
+		return
+	}
+	for _, j := range r.jobs {
+		select {
+		case <-j.done:
+		default:
+			if j.guard == nil {
+				j.guard = g
+				g.Acquire(WorkKindManaged)
+			}
+		}
+	}
+	for _, b := range r.blocked {
+		if b.reapActive && b.reapGuard == nil {
+			b.reapGuard = g
+			g.Acquire(WorkKindReaper)
+		}
+	}
+	for _, f := range r.follows {
+		if !f.taken && f.guard == nil {
+			f.guard = g
+			g.Acquire(WorkKindFollowQueue)
+		}
+	}
+}
+
+func (r *ManagedRunner) closeJobDone(job *managedJob) {
+	close(job.done)
+	r.mu.Lock()
+	g := job.guard
+	job.guard = nil
+	r.mu.Unlock()
+	g.Release(WorkKindManaged)
 }
 
 type managedRun struct {
@@ -129,6 +181,9 @@ type managedJob struct {
 	mu                 sync.Mutex
 	id, owner, session string
 	preparation        generationRequest
+	// guard holds the WorkGuard on which this job acquired WorkKindManaged;
+	// guarded by ManagedRunner.mu.
+	guard *WorkGuard
 	// harnessRef is the harness the host asked this attempt to carry, zero for
 	// none. harnessDigest is the digest of the spec it resolved to, harnessFile
 	// the instruction file its block was written to, and materialised what takes
@@ -948,8 +1003,9 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		// The job outlives the request that prepared it, so it keeps the request's
 		// values and drops its cancellation.
 		jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Hour)
-		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue)}
+		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), guard: r.guard}
 		r.jobs[request.ID] = job
+		r.guard.Acquire(WorkKindManaged)
 		go r.prepare(jobCtx, job)
 	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue {
 		r.mu.Unlock()
@@ -1101,7 +1157,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			_ = r.finish(job, outcome, nil, err, providerState, nil)
 		}
 		job.cancel()
-		close(job.done)
+		r.closeJobDone(job)
 		return
 	}
 	// An abandoned preparation cannot keep a helper alive indefinitely. The
@@ -1126,7 +1182,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			// The store error, if any, is kept on the job by finish.
 			_ = r.finish(job, "unresolved", nil, errors.Join(errors.New("managed preparation ended before activation"), closeErr), "interrupted", unconfirmedSession(provider, exit))
 			job.cancel()
-			close(job.done)
+			r.closeJobDone(job)
 		}
 	}()
 }
@@ -1323,7 +1379,7 @@ func (r *ManagedRunner) abandon(job *managedJob, cause error) {
 	exit, err := job.provider.Close()
 	// The store error, if any, is kept on the job by finish.
 	_ = r.finish(job, "unresolved", nil, errors.Join(cause, err), "interrupted", unconfirmedSession(job.provider, exit))
-	close(job.done)
+	r.closeJobDone(job)
 }
 
 // The effective configuration is written once and never revised.
@@ -1411,7 +1467,7 @@ func marshalProtocol(job *managedJob, revision int64, id, thread string, turn *s
 	}{job.id, id, revision, job.owner, job.session, thread, turn, state, job.configuration, output, truncated})
 }
 func (r *ManagedRunner) drive(job *managedJob, brief string) {
-	defer close(job.done)
+	defer r.closeJobDone(job)
 	defer job.cancel()
 	// Runs before done closes: no follow-up is taken once this loop is gone, and
 	// one that was claimed in the same instant is answered rather than left.
@@ -1851,6 +1907,7 @@ const maxFollowMessage = 128 * 1024
 type armedFollow struct {
 	threadID, message, provider, cwd, mode string
 	taken                                  bool
+	guard                                  *WorkGuard
 }
 
 type followResult struct {
@@ -1927,21 +1984,30 @@ func (r *ManagedRunner) followMessage(id, provider, cwd, mode string) (string, e
 
 func (r *ManagedRunner) takeFollow(id string) (string, bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	f := r.follows[id]
 	if f == nil || f.taken || !managedID(f.threadID) {
+		r.mu.Unlock()
 		return "", false
 	}
 	f.taken = true
-	return f.threadID, true
+	g := f.guard
+	f.guard = nil
+	thread := f.threadID
+	r.mu.Unlock()
+	g.Release(WorkKindFollowQueue)
+	return thread, true
 }
 
 func (r *ManagedRunner) releaseFollow(id, thread string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	f := r.follows[id]
-	if f != nil && f.threadID == thread {
+	if f != nil && f.threadID == thread && f.taken {
 		f.taken = false
+		if !r.closed && f.guard == nil {
+			f.guard = r.guard
+			r.guard.Acquire(WorkKindFollowQueue)
+		}
 	}
 }
 
@@ -1962,7 +2028,12 @@ func (r *ManagedRunner) armFollow(job *managedJob, thread string) {
 	if r.follows[job.id] != nil {
 		return
 	}
-	r.follows[job.id] = &armedFollow{threadID: thread, message: message, provider: provider, cwd: cwd, mode: mode}
+	var g *WorkGuard
+	if !r.closed {
+		g = r.guard
+		g.Acquire(WorkKindFollowQueue)
+	}
+	r.follows[job.id] = &armedFollow{threadID: thread, message: message, provider: provider, cwd: cwd, mode: mode, guard: g}
 }
 
 // Follow queues one message on a live run, or reports that queue. A second
@@ -2353,7 +2424,17 @@ func (r *ManagedRunner) Close() error {
 		jobs = append(jobs, j)
 		j.cancel()
 	}
+	var followGuards []*WorkGuard
+	for _, f := range r.follows {
+		if f.guard != nil {
+			followGuards = append(followGuards, f.guard)
+			f.guard = nil
+		}
+	}
 	r.mu.Unlock()
+	for _, g := range followGuards {
+		g.Release(WorkKindFollowQueue)
+	}
 	deadline := time.NewTimer(managedCloseWait())
 	defer deadline.Stop()
 	for _, j := range jobs {

@@ -115,6 +115,9 @@ type ScanDeps struct {
 	Lease CheckoutLease
 	// Deadline bounds one scan; zero means 90 s.
 	Deadline time.Duration
+	// WorkGuard optionally tracks active scan leases for daemon idle
+	// supervision. Nil-safe.
+	WorkGuard *WorkGuard
 }
 
 // ScanRunner owns scan jobs. The claim is in-process: two concurrent requests
@@ -143,6 +146,30 @@ type scanJob struct {
 	// stopping is set by Cancel when it moved the job from active to the
 	// runner's stopping count.
 	stopping bool
+	guard    *WorkGuard
+}
+
+// SetWorkGuard attaches a WorkGuard to track active scan leases.
+// Nil-safe; any scans already running acquire a lease on the new guard.
+func (r *ScanRunner) SetWorkGuard(g *WorkGuard) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.deps.WorkGuard == g {
+		return
+	}
+	r.deps.WorkGuard = g
+	if g == nil {
+		return
+	}
+	for _, job := range r.active {
+		if job.guard == nil {
+			job.guard = g
+			g.Acquire(WorkKindScan)
+		}
+	}
 }
 
 func NewScanRunner(deps ScanDeps) (*ScanRunner, error) {
@@ -363,12 +390,14 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 		return nil, &Error{Code: ErrBusy, Message: "too many scans are running", Retryable: true}
 	}
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.deps.Deadline)
-	job := &scanJob{cancel: cancel, view: ScanView{
+	jobGuard := r.deps.WorkGuard
+	job := &scanJob{cancel: cancel, guard: jobGuard, view: ScanView{
 		ScanID: id, State: scanRunning, RepoRoot: root, Since: p.Since, MaxProposals: p.MaxProposals,
 		StartedAt: time.Now().Unix(), Generation: status.GenerationID, Coverage: []ScanCoverage{}, Proposals: []ScanProposal{},
 	}}
 	r.jobs[id] = job
 	r.active[root] = job
+	jobGuard.Acquire(WorkKindScan)
 	r.wg.Add(1)
 	view := job.view.clone()
 	r.mu.Unlock()
@@ -466,6 +495,13 @@ func (s *scanState) note(category, status, detail string, hidden int) {
 
 func (r *ScanRunner) run(ctx context.Context, job *scanJob, dm ScanDevmap, release func()) {
 	defer r.wg.Done()
+	defer func() {
+		r.mu.Lock()
+		g := job.guard
+		job.guard = nil
+		r.mu.Unlock()
+		g.Release(WorkKindScan)
+	}()
 	defer release()
 	defer job.cancel()
 	st := &scanState{root: job.view.RepoRoot, since: job.view.Since}

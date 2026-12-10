@@ -1481,9 +1481,44 @@
       "type": "object",
       "required": false,
       "fields": {
+        "background": {
+          "type": "object",
+          "required": false,
+          "nullable": true,
+          "fields": {
+            "enhancements": {
+              "type": "integer",
+              "required": true
+            },
+            "follow_queues": {
+              "type": "integer",
+              "required": true
+            },
+            "reapers": {
+              "type": "integer",
+              "required": true
+            },
+            "scans": {
+              "type": "integer",
+              "required": true
+            },
+            "total": {
+              "type": "integer",
+              "required": true
+            },
+            "verifications": {
+              "type": "integer",
+              "required": true
+            }
+          }
+        },
         "controller": {
           "type": "boolean",
           "required": true
+        },
+        "draining": {
+          "type": "boolean",
+          "required": false
         },
         "idle_exit_ms": {
           "type": "integer",

@@ -66,6 +66,17 @@ type ServeJob struct {
 	Continue *ManagedContinueResult `json:"continue,omitempty"`
 }
 
+// ServeBackgroundStatus summarizes non-managed background work holding the
+// daemon open, grouped by work kind.
+type ServeBackgroundStatus struct {
+	Verifications int `json:"verifications"`
+	Scans         int `json:"scans"`
+	Enhancements  int `json:"enhancements"`
+	Reapers       int `json:"reapers"`
+	FollowQueues  int `json:"follow_queues"`
+	Total         int `json:"total"`
+}
+
 // ServeStatusResult is serve.status's answer.
 type ServeStatusResult struct {
 	Protocol int `json:"protocol"`
@@ -81,6 +92,12 @@ type ServeStatusResult struct {
 	// Jobs are the managed jobs that have not ended, in id order. At most
 	// MaxManagedSessions.
 	Jobs []ServeJob `json:"jobs"`
+	// Background reports active counts of non-managed background work holding
+	// the server open. Optional and additive for backward compatibility.
+	Background *ServeBackgroundStatus `json:"background,omitempty"`
+	// Draining is true while the server is shutting down and tearing down its
+	// runners before unlinking the socket.
+	Draining bool `json:"draining,omitempty"`
 	// IdleExitMS is how long the server waits with no client and no job before it
 	// exits, in milliseconds.
 	IdleExitMS int64 `json:"idle_exit_ms"`

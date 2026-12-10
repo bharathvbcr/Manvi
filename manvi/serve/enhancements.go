@@ -35,6 +35,7 @@ type EnhancementRunner struct {
 	active      *enhancementJob
 	automatic   *automaticWorker
 	closed      bool
+	guard       *WorkGuard
 	refines     refineState
 	assist      assistState
 }
@@ -46,6 +47,25 @@ type enhancementJob struct {
 	done      chan struct{}
 	taskID    string
 	automatic bool
+	guard     *WorkGuard
+}
+
+// SetWorkGuard attaches a WorkGuard to track active enhancement leases.
+// Nil-safe; an active enhancement already running acquires a lease on the new guard.
+func (r *EnhancementRunner) SetWorkGuard(g *WorkGuard) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.guard == g {
+		return
+	}
+	r.guard = g
+	if g != nil && r.active != nil && r.active.guard == nil {
+		r.active.guard = g
+		g.Acquire(WorkKindEnhancement)
+	}
 }
 
 type enhancementRecord struct {
@@ -158,6 +178,8 @@ func (r *EnhancementRunner) Generate(ctx context.Context, raw json.RawMessage) (
 		return nil, &store.WorkbenchError{Code: "busy", Message: "the enhancement worker is busy or closed"}
 	}
 	r.active = job
+	job.guard = r.guard
+	job.guard.Acquire(WorkKindEnhancement)
 	r.mu.Unlock()
 	claim, err := json.Marshal(generationClaim{request, owner})
 	if err != nil {
@@ -190,8 +212,11 @@ func (r *EnhancementRunner) finish(job *enhancementJob) {
 	if r.active == job {
 		r.active = nil
 	}
+	g := job.guard
+	job.guard = nil
 	close(job.done)
 	r.mu.Unlock()
+	g.Release(WorkKindEnhancement)
 }
 
 func (r *EnhancementRunner) watch(ctx context.Context, job *enhancementJob, done chan<- struct{}) {
