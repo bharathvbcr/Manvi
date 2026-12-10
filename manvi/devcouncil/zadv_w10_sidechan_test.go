@@ -508,8 +508,12 @@ exec "$REAL" "$@"
 }
 
 // G4 check 5: the fan-out refusal is pattern-independent, and carries no content.
+// The refusal exists only on the partitioned path a dcgrep without exclude_paths
+// takes (a current one searches around the withheld file in one run), so the
+// search goes through the legacy wrapper, as TestGrepRefusesAFanOutPastTheSubsearchBound does.
 func TestAdvGrepFanOutRefusalIsPatternIndependent(t *testing.T) {
 	f := newFixture(t)
+	f.reg.deps.Grep = dcgrep.New(legacyDCGrepWrapper(t), f.root)
 	for i := range grepMaxSubsearches + 5 {
 		writeRepoFile(t, f.root, fmt.Sprintf("config/f%d.txt", i), "x\n")
 	}
