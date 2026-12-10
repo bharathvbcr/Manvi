@@ -78,6 +78,30 @@ func TestClaimFDSuppliesTheKeyWithoutTouchingTheEnvironment(t *testing.T) {
 	}
 }
 
+func TestClaimFDAcceptsManviLabsToken(t *testing.T) {
+	const labsTok = "waylode-labs-fd-token-9876543210"
+	fd := payloadFD(t, `{"MANVI_LABS_TOKEN":"`+labsTok+`"}`)
+	if err := claimWith(t, strconv.Itoa(fd)); err != nil {
+		t.Fatalf("ClaimFD(MANVI_LABS_TOKEN): %v", err)
+	}
+	for _, kv := range os.Environ() {
+		if strings.Contains(kv, labsTok) {
+			t.Fatalf("MANVI_LABS_TOKEN leaked into environment: %s", kv)
+		}
+	}
+	secret, err := credentials.NewResolver().Resolve("labs")
+	if err != nil {
+		t.Fatalf("Resolve(labs): %v", err)
+	}
+	got, err := secret.Reveal()
+	if err != nil || got != labsTok {
+		t.Fatalf("Resolve(labs) = %q, %v; want %q", got, err, labsTok)
+	}
+	if !credentials.FDHolds("labs") {
+		t.Fatal("FDHolds(labs) = false")
+	}
+}
+
 func TestClaimFDNeverReachesAChild(t *testing.T) {
 	fd := payloadFD(t, "{\"ANTHROPIC_API_KEY\":\""+fdSecret+"\"}")
 	if err := claimWith(t, strconv.Itoa(fd)); err != nil {

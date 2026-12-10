@@ -6,6 +6,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 )
@@ -45,11 +46,13 @@ func TestEveryAdapterOrdersItsEffortLevelsLeastFirst(t *testing.T) {
 	catalogued := map[string]func(string) (llm.Capability, bool){
 		"anthropic": anthropic.Capability,
 		"gemini":    gemini.Capability,
+		"labs":      labs.Capability,
 		"xai":       xai.Capability,
 	}
 	models := map[string][]string{
 		"anthropic": anthropic.Models(),
 		"gemini":    gemini.Models(),
+		"labs":      labs.Models(),
 		"xai":       xai.Models(),
 	}
 

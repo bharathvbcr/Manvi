@@ -19,6 +19,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -80,6 +81,13 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 			return nil, err
 		}
 		return gemini.New(base, resolve), nil
+	case labs.Name:
+		return labs.New(
+			env(labs.EnvGatewayURL, ""),
+			env(labs.EnvSessionID, ""),
+			labsHarnessVersion(),
+			resolve,
+		), nil
 	case local.Name:
 		cfg, err := localConfig(reg)
 		if err != nil {
@@ -439,7 +447,7 @@ func knownProvider(name string) bool {
 
 // providerNames lists every provider this binary can construct.
 func providerNames() []string {
-	return []string{anthropic.Name, gemini.Name, local.Name, xai.Name}
+	return []string{anthropic.Name, gemini.Name, labs.Name, local.Name, xai.Name}
 }
 
 // probeModel names a model to send `manvi probe` at when the operator did not
@@ -456,6 +464,8 @@ func probeModel(name string) string {
 		return "grok-4.6"
 	case gemini.Name:
 		return "gemini-3.5-flash-lite"
+	case labs.Name:
+		return labs.DefaultProbeModel
 	default:
 		return ""
 	}
@@ -505,6 +515,9 @@ func resolveModelFor(ctx context.Context, name string, provider llm.Provider, re
 		if model != "" {
 			return model, SourceTierMain, nil
 		}
+	}
+	if name == labs.Name {
+		return labs.DefaultModel, SourceSetting, nil
 	}
 	if name == local.Name {
 		if m, _, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
@@ -563,6 +576,8 @@ func modelsFor(ctx context.Context, name string, provider llm.Provider) []string
 		models = xai.Models()
 	case gemini.Name:
 		models = gemini.Models()
+	case labs.Name:
+		models = labs.Models()
 	case local.Name:
 		if adapter, ok := provider.(*local.Adapter); ok {
 			served, err := adapter.Models(ctx)

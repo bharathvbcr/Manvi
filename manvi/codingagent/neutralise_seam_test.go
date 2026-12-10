@@ -125,8 +125,8 @@ func TestNeutraliseSeamEveryEventExitIsNeutraliseEvent(t *testing.T) {
 			})
 		}
 	}
-	if nexts != 3 {
-		t.Errorf("found %d adapter Next methods, want 3 (agy, claude, codex): update this test with the new adapter", nexts)
+	if nexts != 4 {
+		t.Errorf("found %d adapter Next methods, want 4 (agy, claude, codex, labs): update this test with the new adapter", nexts)
 	}
 }
 

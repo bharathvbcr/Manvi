@@ -12,8 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
 )
 
 // The Anthropic spend cap is opt-in and account-wide.
@@ -93,17 +95,22 @@ func meterAnthropic(ctx context.Context, p llm.Provider) (llm.Provider, error) {
 	return &budget.Provider{Inner: p, Ledger: ledger}, nil
 }
 
-// budgetCommand is `manvi budget [reconcile]`.
+// budgetCommand is `manvi budget [reconcile|labs]`.
 func budgetCommand(ctx context.Context, out io.Writer, args []string) error {
 	var b strings.Builder
 	var err error
 	switch {
 	case len(args) == 0:
 		err = showBudget(ctx, &b)
+		if err == nil {
+			showLabsBudgetIfConfigured(ctx, &b)
+		}
 	case len(args) == 1 && args[0] == "reconcile":
 		err = reconcileBudget(ctx, &b)
+	case len(args) == 1 && args[0] == "labs":
+		err = showLabsBudget(ctx, &b)
 	default:
-		return fmt.Errorf("usage: budget [reconcile]")
+		return fmt.Errorf("usage: budget [reconcile|labs]")
 	}
 	// Rendered whole and written once, so a write that does not land is this
 	// command's error rather than a line silently missing from its answer.
@@ -191,5 +198,54 @@ func showBudget(ctx context.Context, out *strings.Builder) error {
 	}
 	_, _ = fmt.Fprintln(out)
 	_, _ = fmt.Fprintln(out, "  This ledger counts only requests Manvi metered; the Anthropic Console shows the account balance.")
+	return nil
+}
+
+// showLabsBudgetIfConfigured appends the server-authoritative Labs grant
+// balance when a Labs token is present in this process (via MANVI_CREDENTIAL_FD
+// or MANVI_LABS_TOKEN). When no Labs token is present, zero network calls are
+// made so Primary BYOK users stay 100% local.
+func showLabsBudgetIfConfigured(ctx context.Context, out *strings.Builder) {
+	resolver := credentials.NewResolver()
+	if _, err := resolver.Resolve(labs.Name); err != nil {
+		return
+	}
+	_, _ = fmt.Fprintln(out)
+	if err := showLabsBudget(ctx, out); err != nil {
+		_, _ = fmt.Fprintf(out, "  labs grant unavailable: %v\n", err)
+	}
+}
+
+func labsHarnessVersion() string {
+	if v := strings.TrimSpace(stampedVersion); v != "" {
+		return "manvi/" + v
+	}
+	return labs.DefaultHarnessVersion
+}
+
+// showLabsBudget queries the Waylode Labs gateway for the server-authoritative
+// Bedrock grant balance and renders it as read-only.
+func showLabsBudget(ctx context.Context, out *strings.Builder) error {
+	resolver := credentials.NewResolver()
+	if _, err := resolver.Resolve(labs.Name); err != nil {
+		return err
+	}
+	adapter := labs.New(
+		env(labs.EnvGatewayURL, ""),
+		env(labs.EnvSessionID, ""),
+		labsHarnessVersion(),
+		func() (credentials.Secret, error) { return resolver.Resolve(labs.Name) },
+	)
+	bal, err := adapter.FetchBalance(ctx)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(out, "labs bedrock grant (server-authoritative, read-only)")
+	_, _ = fmt.Fprintln(out)
+	_, _ = fmt.Fprintf(out, "  cap        %s (%d nano-USD)\n", budget.USD(bal.CapNanoUSD), bal.CapNanoUSD)
+	_, _ = fmt.Fprintf(out, "  spent      %s (%d nano-USD)\n", budget.USD(bal.SpentNanoUSD), bal.SpentNanoUSD)
+	_, _ = fmt.Fprintf(out, "  remaining  %s (%d nano-USD)\n", budget.USD(bal.RemainingNanoUSD), bal.RemainingNanoUSD)
+	_, _ = fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out, "  Enforced server-side by the Waylode Labs gateway; local edits cannot raise or reset this cap.")
 	return nil
 }

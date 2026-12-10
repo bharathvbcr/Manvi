@@ -21,6 +21,7 @@ func providersEnv(t *testing.T, key, workspace string) {
 	t.Setenv("ANTHROPIC_API_KEY", key)
 	t.Setenv(credentials.AnthropicWorkspaceEnv, workspace)
 	for _, v := range []string{"XAI_API_KEY", "GROK_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+		credentials.LabsTokenEnv,
 		credentials.AnthropicFallbackKeyEnv, credentials.AnthropicFallbackWorkspaceEnv} {
 		t.Setenv(v, "")
 	}
@@ -46,7 +47,7 @@ func TestProvidersIsATableWithTheRemedyBeneath(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
-	if lines[0] != "providers  1 of 4 ready" {
+	if lines[0] != "providers  1 of 5 ready" {
 		t.Errorf("header = %q, want the count of usable providers", lines[0])
 	}
 	row := func(name string) (int, string) {
@@ -133,7 +134,7 @@ func TestTheFallbackKeyIsReportedOnTheAnthropicRow(t *testing.T) {
 	if strings.Contains(text, key) || strings.Contains(text, fallback) {
 		t.Fatalf("the report disclosed a key:\n%s", text)
 	}
-	if strings.Contains(text, credentials.AnthropicFallback+" ") || !strings.HasPrefix(text, "providers  1 of 4 ready") {
+	if strings.Contains(text, credentials.AnthropicFallback+" ") || !strings.HasPrefix(text, "providers  1 of 5 ready") {
 		t.Fatalf("the fallback was reported as a provider of its own:\n%s", text)
 	}
 	want := "ANTHROPIC_API_KEY · " + plural(len(key), "char") + " · fallback from ANTHROPIC_API_KEY_FALLBACK (" +
@@ -255,7 +256,7 @@ func TestProvidersReportsEmptyModelLocalServerAndActiveDefault(t *testing.T) {
 	}
 	text := out.String()
 	for _, want := range []string{
-		"providers  0 of 4 ready",
+		"providers  0 of 5 ready",
 		"answered but serves no models; pull or load a model",
 		"default provider: anthropic · claude-opus-5-5",
 		"anthropic-account exec",

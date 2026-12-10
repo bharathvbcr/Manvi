@@ -12,6 +12,8 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 )
 
@@ -190,6 +192,19 @@ func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []strin
 	_, _ = fmt.Fprintf(out, "  usage        %d in / %d out", response.Usage.InputTokens, response.Usage.OutputTokens)
 	if response.Usage.ReasoningTokens > 0 {
 		_, _ = fmt.Fprintf(out, " / %d reasoning", response.Usage.ReasoningTokens)
+	}
+	if pricer, ok := provider.(budget.Pricer); ok {
+		if p, found := pricer.PriceOf(model); found {
+			if nano, cerr := p.Charge(response.Usage); cerr == nil {
+				_, _ = fmt.Fprintf(out, "\n  cost         %s (%d nano-USD)", budget.USD(nano), nano)
+			}
+		}
+	}
+	if labsAdapter, ok := provider.(*labs.Adapter); ok {
+		if bal, hasBal := labsAdapter.LastBalance(); hasBal {
+			_, _ = fmt.Fprintf(out, "\n  labs balance %s remaining of %s (server-authoritative, read-only)",
+				budget.USD(bal.RemainingNanoUSD), budget.USD(bal.CapNanoUSD))
+		}
 	}
 	_, _ = fmt.Fprintf(out, "\n  chunks       %s\n  elapsed      %s\n\n", describe(kinds), elapsed.Round(time.Millisecond))
 

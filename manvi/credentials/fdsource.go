@@ -36,6 +36,7 @@ const MaxCredentialFDPayload = 16 << 10
 // learns that this build does not take it.
 var fdCredentialProviders = map[string]string{
 	"ANTHROPIC_API_KEY": "anthropic",
+	LabsTokenEnv:        "labs",
 }
 
 var (

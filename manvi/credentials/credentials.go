@@ -293,6 +293,11 @@ const AnthropicFallback = "anthropic-fallback"
 const (
 	AnthropicFallbackKeyEnv       = "ANTHROPIC_API_KEY_FALLBACK"
 	AnthropicFallbackWorkspaceEnv = "ANTHROPIC_WORKSPACE_ID_FALLBACK"
+	// LabsTokenEnv carries the short-lived Manvi-scoped Waylode Labs session
+	// token used by the metered Bedrock gateway. Delivered over
+	// MANVI_CREDENTIAL_FD in managed runs, kept in locked memory, and withheld
+	// from every child process.
+	LabsTokenEnv = "MANVI_LABS_TOKEN" //nolint:gosec // G101: environment variable name, not a credential value
 )
 
 // ProviderEnv names every environment variable that carries a provider
@@ -440,6 +445,11 @@ func DefaultRequirements() []Requirement {
 			// Either console's key travels in the same x-goog-api-key header,
 			// so the variable names below are unchanged by the choice.
 			Doc: "https://console.cloud.google.com/apis/credentials (a Cloud console API key for the Generative Language API)",
+		},
+		{
+			Provider: "labs",
+			EnvVars:  []string{LabsTokenEnv},
+			Doc:      "Waylode Labs metered Bedrock session token (delivered via MANVI_CREDENTIAL_FD by Waylode)",
 		},
 		{
 			Provider: "local",

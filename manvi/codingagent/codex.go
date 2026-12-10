@@ -56,7 +56,7 @@ type McpServer struct {
 // ManagedProviders are the providers with a managed adapter in this package.
 // The workbench gates on this list; a provider absent from it has a terminal
 // lane and no managed one.
-var ManagedProviders = []string{"codex", "claude", "agy"}
+var ManagedProviders = []string{"codex", "claude", "agy", "labs"}
 
 // IsManagedProvider reports whether a stored run's provider has an adapter.
 func IsManagedProvider(provider string) bool {
