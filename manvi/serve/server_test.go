@@ -401,7 +401,7 @@ func TestAnUnknownFileOperationIsRefused(t *testing.T) {
 
 // --- capability.probe ---
 
-// ollamaStub answers the two endpoints the Ollama probe reads.
+// ollamaStub answers the endpoints the Ollama probe reads.
 func ollamaStub(t *testing.T, model string, contextLength int, capabilities []string) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -417,6 +417,10 @@ func ollamaStub(t *testing.T, model string, contextLength int, capabilities []st
 		// Arch-prefixed, exactly as Ollama returns it.
 		_, _ = fmt.Fprintf(w, `{"model_info":{"qwen3.context_length":%d},"capabilities":%s}`,
 			contextLength, caps)
+	})
+	mux.HandleFunc("/api/ps", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"models":[{"name":%q,"model":%q,"context_length":%d}]}`,
+			model, model, contextLength)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -456,8 +460,8 @@ func TestProbeDiscoveryBeatsTheHostsDeclaration(t *testing.T) {
 	if !got.Discovered {
 		t.Error("Discovered = false for a window read off the server")
 	}
-	if got.Source != "ollama:/api/show" {
-		t.Errorf("Source = %q, want ollama:/api/show", got.Source)
+	if got.Source != "ollama:/api/ps" {
+		t.Errorf("Source = %q, want ollama:/api/ps", got.Source)
 	}
 	if !got.CapabilitiesKnown || !got.SupportsTools {
 		t.Errorf("capabilities not carried through: known=%v tools=%v",

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -20,9 +21,11 @@ import (
 // the operator must declare one. That is true of the OpenAI model listing and
 // false of the servers this adapter actually talks to:
 //
-//   - Ollama's /api/show returns "<arch>.context_length" in model_info, and a
-//     capabilities list naming tools, vision and thinking — three of the things
-//     the flag catalogue currently asks an operator to assert by hand.
+//   - Ollama's /api/show returns a capabilities list (tools, vision, thinking,
+//     completion), any Modelfile parameters (such as num_ctx), and the weights'
+//     "<arch>.context_length" training maximum in model_info. Its /api/ps
+//     reports the active runtime context_length for loaded models, which is the
+//     binding window when a model is resident.
 //   - vLLM puts max_model_len on each entry of /v1/models.
 //   - llama.cpp's /props reports the n_ctx the server was actually started with,
 //     which is the number that matters: a 262k model served with -c 8192 has an
@@ -48,6 +51,10 @@ const (
 	SourceDeclared Source = "declared"
 	// SourceOllama is Ollama's /api/show.
 	SourceOllama Source = "ollama:/api/show"
+	// SourceOllamaPS is Ollama's /api/ps runtime context_length for a loaded model.
+	SourceOllamaPS Source = "ollama:/api/ps"
+	// SourceOllamaParameters is a num_ctx directive from Ollama's /api/show parameters.
+	SourceOllamaParameters Source = "ollama:/api/show (parameters)"
 	// SourceVLLM is the max_model_len field on /v1/models.
 	SourceVLLM Source = "vllm:/v1/models"
 	// SourceLlamaCPP is llama.cpp's /props.
@@ -123,6 +130,18 @@ func (d Dimensions) Describe() string {
 type ollamaShow struct {
 	ModelInfo    map[string]json.RawMessage `json:"model_info"`
 	Capabilities []string                   `json:"capabilities"`
+	Parameters   string                     `json:"parameters"`
+}
+
+// ollamaPS is the useful part of Ollama's /api/ps.
+type ollamaPS struct {
+	Models []ollamaPSModel `json:"models"`
+}
+
+type ollamaPSModel struct {
+	Name          string `json:"name"`
+	Model         string `json:"model"`
+	ContextLength int    `json:"context_length"`
 }
 
 // llamaProps is the useful part of llama.cpp's /props.
@@ -193,7 +212,7 @@ func (a *Adapter) probeDimensions(ctx context.Context, model string) Dimensions 
 	// and says nothing about the native endpoints, so it does not end the run.
 	probes := []func() (Dimensions, bool){
 		func() (Dimensions, bool) { return a.probeVLLM(ctx, model) },
-		func() (Dimensions, bool) { return a.probeOllama(ctx, model) },
+		func() (Dimensions, bool) { return a.probeOllama(ctx, model, declared) },
 		func() (Dimensions, bool) { return a.probeLlamaCPP(ctx) },
 		func() (Dimensions, bool) { return a.probeMLX(ctx, model) },
 	}
@@ -267,7 +286,7 @@ func (a *Adapter) unprobedDimensions() Dimensions {
 // vision capability because a number beside it was wrong would trade one silent
 // misconfiguration for another.
 func believable(d, declared Dimensions) Dimensions {
-	if d.ContextWindow <= maxPlausibleContextWindow {
+	if !d.Discovered() || d.ContextWindow <= maxPlausibleContextWindow {
 		return d
 	}
 	out := d
@@ -295,7 +314,7 @@ func (a *Adapter) probeVLLM(ctx context.Context, model string) (Dimensions, bool
 	return Dimensions{ContextWindow: window, Source: SourceVLLM}, true
 }
 
-func (a *Adapter) probeOllama(ctx context.Context, model string) (Dimensions, bool) {
+func (a *Adapter) probeOllama(ctx context.Context, model string, declared Dimensions) (Dimensions, bool) {
 	// /api/show sits beside the OpenAI-compatible surface, not under it: the
 	// base URL ends in /v1 and this endpoint does not.
 	base, ok := a.nativeRoot()
@@ -315,12 +334,11 @@ func (a *Adapter) probeOllama(ctx context.Context, model string) (Dimensions, bo
 		return Dimensions{}, false
 	}
 
-	window := contextLengthFrom(show.ModelInfo)
-	if window == 0 {
-		return Dimensions{}, false
+	d := Dimensions{
+		ContextWindow:     declared.ContextWindow,
+		Source:            SourceDeclared,
+		CapabilitiesKnown: true,
 	}
-
-	d := Dimensions{ContextWindow: window, Source: SourceOllama, CapabilitiesKnown: true}
 	for _, c := range show.Capabilities {
 		switch c {
 		case "tools":
@@ -333,7 +351,89 @@ func (a *Adapter) probeOllama(ctx context.Context, model string) (Dimensions, bo
 			d.SupportsCompletion = true
 		}
 	}
+
+	// Resolve the active runtime window in strict precedence order:
+	//  1. Loaded runtime context_length from GET /api/ps.
+	//  2. Modelfile num_ctx from POST /api/show parameters.
+	//  3. Declared ContextWindow (SourceDeclared); model_info.<arch>.context_length
+	//     is the GGUF training maximum, never a runtime window on its own.
+	if psWindow, ok := a.ollamaPSContextLength(ctx, base, model); ok {
+		d.ContextWindow = psWindow
+		d.Source = SourceOllamaPS
+	} else if paramWindow, ok := parseOllamaNumCtx(show.Parameters); ok {
+		d.ContextWindow = paramWindow
+		d.Source = SourceOllamaParameters
+	}
+
+	// When both a runtime limit and a GGUF training maximum exist, cap the
+	// discovered window at the training maximum.
+	if trainingMax := contextLengthFrom(show.ModelInfo); d.Discovered() && trainingMax > 0 && trainingMax < d.ContextWindow {
+		d.ContextWindow = trainingMax
+	}
+
 	return d, true
+}
+
+// ollamaPSContextLength queries Ollama's GET /api/ps for the active runtime
+// context_length of a currently loaded model.
+func (a *Adapter) ollamaPSContextLength(ctx context.Context, base, model string) (int, bool) {
+	body, err := a.getBoundedAbsolute(ctx, base+"/api/ps")
+	if err != nil {
+		return 0, false
+	}
+	var ps ollamaPS
+	if json.Unmarshal(body, &ps) != nil {
+		return 0, false
+	}
+	want := normalizeOllamaModel(model)
+	if want == "" {
+		return 0, false
+	}
+	for _, m := range ps.Models {
+		if m.ContextLength <= 0 {
+			continue
+		}
+		if normalizeOllamaModel(m.Name) == want || normalizeOllamaModel(m.Model) == want {
+			return m.ContextLength, true
+		}
+	}
+	return 0, false
+}
+
+// normalizeOllamaModel appends ":latest" to bare model names so requests that
+// omit the default tag match /api/ps entries that include it.
+func normalizeOllamaModel(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	lastSlash := strings.LastIndex(name, "/")
+	if !strings.Contains(name[lastSlash+1:], ":") {
+		return name + ":latest"
+	}
+	return name
+}
+
+// parseOllamaNumCtx scans Ollama's /api/show parameters string for positive
+// num_ctx directives and returns the last valid positive value to match
+// Modelfile override order.
+func parseOllamaNumCtx(parameters string) (int, bool) {
+	var (
+		window int
+		found  bool
+	)
+	for _, line := range strings.Split(parameters, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != "num_ctx" {
+			continue
+		}
+		n, err := strconv.Atoi(fields[1])
+		if err != nil || n <= 0 {
+			continue
+		}
+		window, found = n, true
+	}
+	return window, found
 }
 
 // contextLengthFrom picks the text context window out of Ollama's model_info.

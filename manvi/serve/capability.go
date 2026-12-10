@@ -65,8 +65,8 @@ type ProbeParams struct {
 type ProbeResult struct {
 	Model         string `json:"model"`
 	ContextWindow int    `json:"context_window"`
-	// Source is "declared", "ollama:/api/show", "vllm:/v1/models", or
-	// "llama.cpp:/props".
+	// Source is "declared", "ollama:/api/ps", "ollama:/api/show (parameters)",
+	// "ollama:/api/show", "vllm:/v1/models", "llama.cpp:/props", or "mlx:/health".
 	Source string `json:"source"`
 	// Discovered reports whether Source is a server rather than a setting.
 	Discovered bool `json:"discovered"`

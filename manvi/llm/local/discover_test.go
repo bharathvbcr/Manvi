@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// ollamaServer mimics the endpoints Ollama actually exposes, including the
-// architecture-prefixed context_length key and the capability list.
+// ollamaServer mimics the endpoints Ollama actually exposes, including /api/show
+// capabilities/model_info and /api/ps runtime context_length.
 func ollamaServer(t *testing.T, model string, contextLength int, caps []string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -24,6 +24,14 @@ func ollamaServer(t *testing.T, model string, contextLength int, caps []string) 
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"model_info":   map[string]any{"qwen3_5.context_length": contextLength},
 				"capabilities": caps,
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"name":           model,
+					"model":          model,
+					"context_length": contextLength,
+				}},
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -44,10 +52,10 @@ func TestContextWindowIsDiscoveredFromOllama(t *testing.T) {
 		t.Fatalf("ContextWindow = %d, want 262144 — the declared 32768 wastes 94%% of the model",
 			dims.ContextWindow)
 	}
-	if !dims.Discovered() || dims.Source != SourceOllama {
-		t.Fatalf("Source = %q, want %q", dims.Source, SourceOllama)
+	if !dims.Discovered() || dims.Source != SourceOllamaPS {
+		t.Fatalf("Source = %q, want %q", dims.Source, SourceOllamaPS)
 	}
-	if !strings.Contains(dims.Describe(), "ollama") {
+	if !strings.Contains(dims.Describe(), "ollama:/api/ps") {
 		t.Errorf("Describe() hides the provenance: %q", dims.Describe())
 	}
 
@@ -263,7 +271,15 @@ func TestAnImplausibleDiscoveredWindowIsNotBelieved(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
 		case "/api/show":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"model_info": map[string]any{"x.context_length": 10000000000},
+				"capabilities": []string{"completion"},
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"name":           model,
+					"model":          model,
+					"context_length": 10000000000,
+				}},
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -300,6 +316,14 @@ func TestAPlausibleLargeWindowIsStillBelieved(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"model_info": map[string]any{"qwen3_5.context_length": 262144},
 			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"name":           model,
+					"model":          model,
+					"context_length": 262144,
+				}},
+			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -318,32 +342,15 @@ func TestAPlausibleLargeWindowIsStillBelieved(t *testing.T) {
 // same server gave the same model a 262144-token budget in one process and a
 // 1024-token one in the next, both reported as authoritative.
 func TestTheTextContextLengthKeyWinsOverAComponentKey(t *testing.T) {
-	const model = "qwen3vl"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/models":
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
-		case "/api/show":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"model_info": map[string]any{
-					"general.architecture":          "qwen3vl",
-					"qwen3vl.context_length":        262144,
-					"qwen3vl.vision.context_length": 1024,
-				},
-				"capabilities": []string{"completion", "vision"},
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
+	info := map[string]json.RawMessage{
+		"general.architecture":          json.RawMessage(`"qwen3vl"`),
+		"qwen3vl.context_length":        json.RawMessage(`262144`),
+		"qwen3vl.vision.context_length": json.RawMessage(`1024`),
+	}
 
-	// Fresh adapters, because the cache would hide a per-process choice behind
-	// one lucky first answer.
 	for i := 0; i < 40; i++ {
-		a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
-		if got := a.Dimensions(context.Background(), model).ContextWindow; got != 262144 {
-			t.Fatalf("run %d: ContextWindow = %d, want the text window 262144 rather than the vision sub-key",
+		if got := contextLengthFrom(info); got != 262144 {
+			t.Fatalf("run %d: contextLengthFrom = %d, want the text window 262144 rather than the vision sub-key",
 				i, got)
 		}
 	}
@@ -353,30 +360,16 @@ func TestTheTextContextLengthKeyWinsOverAComponentKey(t *testing.T) {
 // every server publishes general.architecture, so the tie-break must still be
 // deterministic — and must still prefer the top-level key over a component one.
 func TestTheContextLengthKeyIsChosenDeterministicallyWithoutAnArchitecture(t *testing.T) {
-	const model = "m"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/models":
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
-		case "/api/show":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"model_info": map[string]any{
-					"llava.context_length":        131072,
-					"llava.vision.context_length": 1024,
-					"llava.audio.context_length":  512,
-					"clip.vision.context_length":  768,
-				},
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
+	info := map[string]json.RawMessage{
+		"llava.context_length":        json.RawMessage(`131072`),
+		"llava.vision.context_length": json.RawMessage(`1024`),
+		"llava.audio.context_length":  json.RawMessage(`512`),
+		"clip.vision.context_length":  json.RawMessage(`768`),
+	}
 
 	for i := 0; i < 40; i++ {
-		a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
-		if got := a.Dimensions(context.Background(), model).ContextWindow; got != 131072 {
-			t.Fatalf("run %d: ContextWindow = %d, want the top-level 131072", i, got)
+		if got := contextLengthFrom(info); got != 131072 {
+			t.Fatalf("run %d: contextLengthFrom = %d, want the top-level 131072", i, got)
 		}
 	}
 }
@@ -499,5 +492,283 @@ func TestAHungProbeIsNotReportedAsPublishingNoWindow(t *testing.T) {
 	}
 	if strings.Contains(dims.Describe(), "publishes no window") {
 		t.Fatalf("Describe() = %q: a server that never answered was reported as publishing no window", dims.Describe())
+	}
+}
+
+func TestOllamaDiscoveryPrefersPSContextLengthOverModelInfo(t *testing.T) {
+	const model = "qwen3:8b"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3.context_length": 262144},
+				"parameters":   "num_ctx 16384\ntemperature 0.7",
+				"capabilities": []string{"completion", "tools"},
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"name":           model,
+					"model":          model,
+					"context_length": 8192,
+				}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.ContextWindow != 8192 {
+		t.Fatalf("ContextWindow = %d, want 8192 from /api/ps", dims.ContextWindow)
+	}
+	if dims.Source != SourceOllamaPS || !dims.Discovered() {
+		t.Fatalf("Source = %q (discovered=%v), want %q", dims.Source, dims.Discovered(), SourceOllamaPS)
+	}
+	if !strings.Contains(dims.Describe(), "ollama:/api/ps") {
+		t.Errorf("Describe() = %q, want /api/ps provenance", dims.Describe())
+	}
+
+	cap, ok := a.Capability(model)
+	if !ok {
+		t.Fatal("model not served")
+	}
+	if cap.ContextWindow != 8192 {
+		t.Fatalf("cap.ContextWindow = %d, want 8192", cap.ContextWindow)
+	}
+	if cap.MaxOutputTokens != 4096 {
+		t.Fatalf("cap.MaxOutputTokens = %d, want 4096 (half of 8192)", cap.MaxOutputTokens)
+	}
+}
+
+func TestOllamaDiscoveryUsesParametersNumCtxWhenNotLoaded(t *testing.T) {
+	const model = "qwen3:8b"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3.context_length": 262144},
+				"parameters":   "num_ctx 16384\ntemperature 0.7",
+				"capabilities": []string{"completion", "tools"},
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.ContextWindow != 16384 {
+		t.Fatalf("ContextWindow = %d, want 16384 from /api/show parameters", dims.ContextWindow)
+	}
+	if dims.Source != SourceOllamaParameters || !dims.Discovered() {
+		t.Fatalf("Source = %q (discovered=%v), want %q", dims.Source, dims.Discovered(), SourceOllamaParameters)
+	}
+	if !strings.Contains(dims.Describe(), "ollama:/api/show (parameters)") {
+		t.Errorf("Describe() = %q, want /api/show (parameters) provenance", dims.Describe())
+	}
+
+	cap, ok := a.Capability(model)
+	if !ok {
+		t.Fatal("model not served")
+	}
+	if cap.ContextWindow != 16384 {
+		t.Fatalf("cap.ContextWindow = %d, want 16384", cap.ContextWindow)
+	}
+	if cap.MaxOutputTokens != 8192 {
+		t.Fatalf("cap.MaxOutputTokens = %d, want 8192 (half of 16384)", cap.MaxOutputTokens)
+	}
+}
+
+func TestOllamaDiscoveryFallsBackToDeclaredWhenRuntimeUnknown(t *testing.T) {
+	const model = "qwen3:8b"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3.context_length": 262144},
+				"parameters":   "temperature 0.7",
+				"capabilities": []string{"completion", "tools", "vision"},
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.ContextWindow != 32768 {
+		t.Fatalf("ContextWindow = %d, want declared 32768 (not raw model_info 262144)", dims.ContextWindow)
+	}
+	if dims.Source != SourceDeclared || dims.Discovered() {
+		t.Fatalf("Source = %q (discovered=%v), want %q", dims.Source, dims.Discovered(), SourceDeclared)
+	}
+	if dims.ProbeFailed {
+		t.Fatal("ProbeFailed = true, want false when /api/show succeeded")
+	}
+	if !dims.CapabilitiesKnown || !dims.SupportsTools || !dims.SupportsVision || !dims.SupportsCompletion {
+		t.Fatalf("capabilities lost on declared fallback: %+v", dims)
+	}
+	if !strings.Contains(dims.Describe(), "declared") {
+		t.Errorf("Describe() = %q, want declared fallback", dims.Describe())
+	}
+}
+
+func TestOllamaDiscoveryMatchesImplicitLatestTagInPS(t *testing.T) {
+	const model = "qwen3"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3.context_length": 262144},
+				"capabilities": []string{"completion", "tools"},
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"name":           "qwen3:latest",
+					"model":          "qwen3:latest",
+					"context_length": 8192,
+				}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.ContextWindow != 8192 || dims.Source != SourceOllamaPS {
+		t.Fatalf("dims = %+v, want 8192 from %q", dims, SourceOllamaPS)
+	}
+}
+
+func TestOllamaDiscoveryIgnoresInvalidNumCtxParameters(t *testing.T) {
+	cases := []struct {
+		name   string
+		params string
+		want   int
+		wantOK bool
+	}{
+		{name: "empty", params: "", want: 0, wantOK: false},
+		{name: "non-numeric", params: "num_ctx banana", want: 0, wantOK: false},
+		{name: "zero", params: "num_ctx 0", want: 0, wantOK: false},
+		{name: "negative", params: "num_ctx -4096", want: 0, wantOK: false},
+		{name: "missing value", params: "num_ctx", want: 0, wantOK: false},
+		{name: "trailing tokens", params: "num_ctx 8192 extra", want: 0, wantOK: false},
+		{name: "last valid wins", params: "num_ctx 4096\nnum_ctx 16384\nnum_ctx bogus", want: 16384, wantOK: true},
+		{name: "whitespace padded", params: "temperature                    0.7\nnum_ctx                        12288\r\n", want: 12288, wantOK: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseOllamaNumCtx(tc.params)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("parseOllamaNumCtx(%q) = (%d, %v), want (%d, %v)", tc.params, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestOllamaDiscoveryCapsRuntimeWindowAtTrainingMax(t *testing.T) {
+	const model = "qwen3:8b"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3.context_length": 32768},
+				"capabilities": []string{"completion"},
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{{
+					"name":           model,
+					"model":          model,
+					"context_length": 65536,
+				}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 16384, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.ContextWindow != 32768 || dims.Source != SourceOllamaPS {
+		t.Fatalf("dims = %+v, want 32768 capped at training max from %q", dims, SourceOllamaPS)
+	}
+}
+
+func TestOllamaDiscoveryHandlesPS404Gracefully(t *testing.T) {
+	const model = "qwen3:8b"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3.context_length": 262144},
+				"parameters":   "num_ctx 12288",
+				"capabilities": []string{"completion", "tools"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.ContextWindow != 12288 || dims.Source != SourceOllamaParameters || dims.ProbeFailed {
+		t.Fatalf("dims = %+v, want 12288 from %q with ProbeFailed=false", dims, SourceOllamaParameters)
+	}
+}
+
+func TestNonOllamaServerDoesNotProbePS(t *testing.T) {
+	const model = "qwen3"
+	var psCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/ps":
+			psCalls++
+			w.WriteHeader(http.StatusNotFound)
+		case "/props":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"default_generation_settings": map[string]any{"n_ctx": 8192},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.ContextWindow != 8192 || dims.Source != SourceLlamaCPP {
+		t.Fatalf("dims = %+v, want 8192 from llama.cpp", dims)
+	}
+	if psCalls != 0 {
+		t.Fatalf("/api/ps was called %d times against a non-Ollama server, want 0", psCalls)
 	}
 }
