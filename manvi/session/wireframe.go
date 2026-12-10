@@ -247,6 +247,7 @@ func (l *Log) assumeTrimmedThrough(droppedTurns int) {
 	}
 	if droppedTurns > 0 || l.events[0].Seq > 1 {
 		l.wire.through = l.events[len(l.events)-1].Seq
+		l.historyEpoch++
 	}
 }
 
@@ -291,25 +292,34 @@ func (l *Log) Wire() WireState {
 // already pays on an edited log, and is kept until the next event. ok is false
 // for a log that was never edited, whose incremental state is already right.
 func (l *Log) strippedWire() (WireState, bool) {
-	edited, floor := false, 0
+	edited := false
 	if err := l.withProjection(func(p *projection) {
-		floor = l.wire.through
-		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || floor > 0
+		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || l.wire.through > 0
 	}); err != nil || !edited {
 		return WireState{}, false
 	}
 	l.mu.RLock()
-	if l.strippedAt == l.seq && l.stripped != nil {
+	if l.stripped != nil && l.strippedEpoch == l.historyEpoch {
 		out := cloneWire(*l.stripped)
 		l.mu.RUnlock()
 		return out, true
 	}
-	events, seq := append([]Event(nil), l.events...), l.seq
+	events := append([]Event(nil), l.events...)
+	floor := l.wire.through
+	epoch := l.historyEpoch
+	var sp spans
+	haveSpans := l.spansCache != nil && l.spansEpoch == epoch
+	if haveSpans {
+		sp = *l.spansCache
+	}
 	l.mu.RUnlock()
 
-	sp, err := staleSpans(events, floor)
-	if err != nil {
-		return WireState{}, false
+	if !haveSpans {
+		var err error
+		sp, err = staleSpans(events, floor)
+		if err != nil {
+			return WireState{}, false
+		}
 	}
 	w := wireState{stale: make(map[int]bool, len(sp.seqs))}
 	for i, seqNo := range sp.seqs {
@@ -323,8 +333,19 @@ func (l *Log) strippedWire() (WireState, bool) {
 		}
 	}
 	l.mu.Lock()
-	state := w.WireState
-	l.stripped, l.strippedAt = &state, seq
+	l.strippedRebuilds++
+	if !haveSpans {
+		l.spansComputes++
+	}
+	if l.historyEpoch == epoch {
+		if !haveSpans {
+			cachedSp := sp
+			l.spansCache = &cachedSp
+			l.spansEpoch = epoch
+		}
+		state := w.WireState
+		l.stripped, l.strippedEpoch = &state, epoch
+	}
 	l.mu.Unlock()
 	return cloneWire(w.WireState), true
 }

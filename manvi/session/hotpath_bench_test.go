@@ -96,3 +96,54 @@ func BenchmarkStoreSave(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkStaleSpansAndWireWarmEpoch measures StepStart followed by StripStale
+// and Wire on a compacted ~1,000-event log with ten 200 KB images. Because
+// StepStart does not advance historyEpoch, both StripStale and Wire hit the
+// epoch cache in microseconds.
+func BenchmarkStaleSpansAndWireWarmEpoch(b *testing.B) {
+	log := NewLog()
+	benchAppend(b, log, WireFrame, FrameData{System: "sys", Why: WhyOpened})
+	benchHistory(b, log, 330, 512, 10)
+	benchAppend(b, log, ToolResultCompacted, CompactionData{ToolCallID: "call-0", Text: "short"})
+	msgs, err := log.DeriveMessages()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, _, err := log.StripStale(msgs); err != nil {
+		b.Fatal(err)
+	}
+	_ = log.Wire()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchAppend(b, log, StepStart, nil)
+		if _, _, err := log.StripStale(msgs); err != nil {
+			b.Fatal(err)
+		}
+		_ = log.Wire()
+	}
+}
+
+// BenchmarkStaleSpansColdRefresh measures a cold staleSpans scan on a compacted
+// ~1,000-event log with and without ten 200 KB images to verify that light
+// decoding avoids base64-decoding image tool-result payloads.
+func BenchmarkStaleSpansColdRefresh(b *testing.B) {
+	for _, images := range []int{0, 10} {
+		b.Run(fmt.Sprintf("events=1000/images=%d", images), func(b *testing.B) {
+			log := NewLog()
+			benchAppend(b, log, WireFrame, FrameData{System: "sys", Why: WhyOpened})
+			benchHistory(b, log, 330, 512, images)
+			benchAppend(b, log, ToolResultCompacted, CompactionData{ToolCallID: "call-0", Text: "short"})
+			events := log.snapshot()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := staleSpans(events, 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

@@ -232,3 +232,162 @@ func TestRedactedReasoningIsStrippedAndTheLogIsLeftAlone(t *testing.T) {
 		t.Errorf("the projection lost reasoning it should still hold: %v", got)
 	}
 }
+
+// Non-history events (StepStart, AssistantChunk, ToolCall, StepEnd,
+// ProvenanceDropped) do not advance historyEpoch and must hit both the
+// StripStale and Wire caches.
+func TestNonHistoryEventsKeepStaleAndWireCachesWarm(t *testing.T) {
+	log := NewLog()
+	mustAppend(t, log, WireFrame, FrameData{System: "sys", Why: WhyOpened})
+	staleFixture(t, log, 3)
+	compact(t, log, "c1", true)
+
+	msgs, err := log.DeriveMessages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := log.StripStale(msgs); err != nil {
+		t.Fatal(err)
+	}
+	_ = log.Wire()
+
+	epochBefore := log.historyEpoch
+	spansBefore := log.spansComputes
+	wireBefore := log.strippedRebuilds
+	if spansBefore != 1 {
+		t.Fatalf("spansComputes = %d after initial StripStale+Wire, want 1", spansBefore)
+	}
+	if wireBefore != 1 {
+		t.Fatalf("strippedRebuilds = %d after initial Wire, want 1", wireBefore)
+	}
+
+	nonHistory := []struct {
+		t       Type
+		payload any
+	}{
+		{StepStart, nil},
+		{AssistantChunk, map[string]any{"text": "hello"}},
+		{ToolCall, map[string]any{"id": "c9", "name": "read"}},
+		{ProvenanceDropped, DropData{Reason: DropReasonHistoryEdit}},
+		{StepEnd, nil},
+	}
+	for _, ev := range nonHistory {
+		mustAppend(t, log, ev.t, ev.payload)
+		if log.historyEpoch != epochBefore {
+			t.Fatalf("appending %s advanced historyEpoch from %d to %d", ev.t, epochBefore, log.historyEpoch)
+		}
+		if _, _, err := log.StripStale(msgs); err != nil {
+			t.Fatal(err)
+		}
+		_ = log.Wire()
+		if log.spansComputes != spansBefore {
+			t.Fatalf("appending %s caused staleSpans recompute: got %d, want %d", ev.t, log.spansComputes, spansBefore)
+		}
+		if log.strippedRebuilds != wireBefore {
+			t.Fatalf("appending %s caused strippedWire rebuild: got %d, want %d", ev.t, log.strippedRebuilds, wireBefore)
+		}
+	}
+}
+
+// StripStale and Wire in the same history epoch share one cached staleSpans
+// calculation regardless of call order.
+func TestStripStaleAndWireShareCachedSpansInSameEpoch(t *testing.T) {
+	t.Run("StripStaleThenWire", func(t *testing.T) {
+		log := NewLog()
+		mustAppend(t, log, WireFrame, FrameData{System: "sys", Why: WhyOpened})
+		staleFixture(t, log, 3)
+		compact(t, log, "c0", true)
+		msgs, err := log.DeriveMessages()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := log.StripStale(msgs); err != nil {
+			t.Fatal(err)
+		}
+		if log.spansComputes != 1 {
+			t.Fatalf("spansComputes after StripStale = %d, want 1", log.spansComputes)
+		}
+		_ = log.Wire()
+		if log.spansComputes != 1 {
+			t.Fatalf("spansComputes after StripStale+Wire = %d, want 1", log.spansComputes)
+		}
+	})
+
+	t.Run("WireThenStripStale", func(t *testing.T) {
+		log := NewLog()
+		mustAppend(t, log, WireFrame, FrameData{System: "sys", Why: WhyOpened})
+		staleFixture(t, log, 3)
+		compact(t, log, "c0", true)
+		msgs, err := log.DeriveMessages()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = log.Wire()
+		if log.spansComputes != 1 {
+			t.Fatalf("spansComputes after Wire = %d, want 1", log.spansComputes)
+		}
+		if _, _, err := log.StripStale(msgs); err != nil {
+			t.Fatal(err)
+		}
+		if log.spansComputes != 1 {
+			t.Fatalf("spansComputes after Wire+StripStale = %d, want 1", log.spansComputes)
+		}
+	})
+}
+
+// Appending a WireNotice while strippedWire is warm folds the notice onto the
+// cached WireState so freezeRequest's immediate Wire() refresh does not trigger
+// a second full-log replay, while a later unanswered UserMessage invalidates
+// and rolls back the notice.
+func TestWireNoticeFoldsOntoWarmStrippedCache(t *testing.T) {
+	log := NewLog()
+	mustAppend(t, log, WireFrame, FrameData{System: "first", Why: WhyOpened})
+	staleFixture(t, log, 2)
+	compact(t, log, "c0", true)
+
+	// Warm both caches.
+	w0 := log.Wire()
+	if w0.Delivered != "first" || w0.Told != nil {
+		t.Fatalf("initial Wire = %+v, want Delivered=first Told=nil", w0)
+	}
+	spansBefore := log.spansComputes
+	wireBefore := log.strippedRebuilds
+
+	// Append a WireNotice (as freezeRequest does) and immediately read Wire().
+	appendNotice(t, log, NoticeData{Text: "updated", Prompt: "second", Offered: []string{"read"}})
+	w1 := log.Wire()
+	if w1.Delivered != "second" || len(w1.Told) != 1 || w1.Told[0] != "read" {
+		t.Fatalf("Wire after notice = %+v, want Delivered=second Told=[read]", w1)
+	}
+	if log.spansComputes != spansBefore {
+		t.Errorf("WireNotice + Wire triggered staleSpans recompute: got %d, want %d", log.spansComputes, spansBefore)
+	}
+	if log.strippedRebuilds != wireBefore {
+		t.Errorf("WireNotice + Wire triggered strippedWire rebuild: got %d, want %d", log.strippedRebuilds, wireBefore)
+	}
+
+	// If a UserMessage follows without an answering AssistantMessage, the notice
+	// went unanswered and Wire() must roll back to the predecessor state.
+	mustAppend(t, log, UserMessage, MessageData{Message: user("retry")})
+	w2 := log.Wire()
+	if w2.Delivered != "first" || w2.Told != nil {
+		t.Fatalf("Wire after unanswered notice = %+v, want Delivered=first Told=nil", w2)
+	}
+}
+
+// assumeTrimmedThrough mutates l.wire.through outside Append and must advance
+// historyEpoch so any previously cached spans or stripped wire are invalidated.
+func TestAssumeTrimmedThroughAdvancesHistoryEpoch(t *testing.T) {
+	log := NewLog()
+	staleFixture(t, log, 2)
+	epochBefore := log.historyEpoch
+	log.assumeTrimmedThrough(1)
+	if log.historyEpoch != epochBefore+1 {
+		t.Fatalf("historyEpoch = %d after assumeTrimmedThrough, want %d", log.historyEpoch, epochBefore+1)
+	}
+	// A second call when l.wire.through is already set is a no-op.
+	log.assumeTrimmedThrough(2)
+	if log.historyEpoch != epochBefore+1 {
+		t.Fatalf("historyEpoch = %d after no-op assumeTrimmedThrough, want %d", log.historyEpoch, epochBefore+1)
+	}
+}

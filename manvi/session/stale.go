@@ -102,17 +102,16 @@ type StaleDrop struct {
 // record what was removed and why in the same shape the log keeps for other
 // reasoning drops (DropData).
 func (l *Log) StripStale(msgs []llm.Message) ([]llm.Message, []StaleDrop, error) {
-	edited, floor := false, 0
+	edited := false
 	if err := l.withProjection(func(p *projection) {
-		floor = l.wire.through
-		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || floor > 0
+		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || l.wire.through > 0
 	}); err != nil {
 		return nil, nil, err
 	}
 	if !edited {
 		return msgs, nil, nil
 	}
-	spans, err := staleSpans(l.snapshot(), floor)
+	spans, err := l.cachedStaleSpans()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -307,6 +306,37 @@ type spans struct {
 	trimmed int
 }
 
+// cachedStaleSpans returns the staleSpans result for the log's current
+// historyEpoch, reusing the cached value when warm and computing it outside
+// the lock on a miss. Callers must treat the returned slices as read-only.
+func (l *Log) cachedStaleSpans() (spans, error) {
+	l.mu.RLock()
+	if l.spansCache != nil && l.spansEpoch == l.historyEpoch {
+		sp := *l.spansCache
+		l.mu.RUnlock()
+		return sp, nil
+	}
+	events := append([]Event(nil), l.events...)
+	floor := l.wire.through
+	epoch := l.historyEpoch
+	l.mu.RUnlock()
+
+	sp, err := staleSpans(events, floor)
+	if err != nil {
+		return spans{}, err
+	}
+
+	l.mu.Lock()
+	l.spansComputes++
+	if l.historyEpoch == epoch {
+		cached := sp
+		l.spansCache = &cached
+		l.spansEpoch = epoch
+	}
+	l.mu.Unlock()
+	return sp, nil
+}
+
 // staleSpans is staleMessages plus the shape of the cut: where the stale prefix
 // ends, and how much of it is stale because of a retention trim rather than any
 // other edit.
@@ -353,19 +383,23 @@ func staleSpans(events []Event, floor int) (spans, error) {
 	}
 	for _, event := range events {
 		switch event.Type {
-		case UserMessage, AssistantMessage:
+		case UserMessage:
+			flush()
+			push(projected{seq: event.Seq}, true)
+		case AssistantMessage:
 			var data MessageData
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return spans{}, fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}
-			if event.Type == AssistantMessage && len(data.Message.Content) == 0 {
+			if len(data.Message.Content) == 0 {
 				continue
 			}
 			flush()
-			push(projected{seq: event.Seq, hollow: event.Type == AssistantMessage && !data.Message.HasSendableContent()},
-				event.Type == UserMessage)
+			push(projected{seq: event.Seq, hollow: !data.Message.HasSendableContent()}, false)
 		case ToolResult:
-			var data ToolResultData
+			var data struct {
+				ToolCallID llm.CallID `json:"tool_call_id"`
+			}
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return spans{}, fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}

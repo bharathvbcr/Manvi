@@ -27,6 +27,13 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- `session.Log` now caches `staleSpans` and `strippedWire` by a history-only
+  epoch (`historyEpoch`) instead of `l.seq`, shares the cached `spans` across
+  `StripStale` and `Wire`, folds mid-conversation `WireNotice` appends onto a
+  warm `stripped` `WireState`, and uses lightweight decoding in `staleSpans`
+  (skipping `UserMessage` unmarshaling and reading only `tool_call_id` from
+  `ToolResult` events) to eliminate redundant per-step replays and image payload
+  decoding on edited Anthropic sessions.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

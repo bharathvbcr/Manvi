@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -360,10 +361,24 @@ type Log struct {
 	// sequence number that restarted at 1 would make two different events in
 	// one session's history carry the same id.
 	seq int
+	// historyEpoch increments only on events that can affect staleSpans or the
+	// stripped wire state (UserMessage, AssistantMessage, ToolResult,
+	// WireNotice, WireFrame, ToolResultCompacted), or when assumeTrimmedThrough
+	// updates l.wire.through. Non-history events (StepStart, AssistantChunk,
+	// ToolCall, StepEnd, ProvenanceDropped, etc.) leave it unchanged.
+	historyEpoch int
+	// spansCache holds the latest staleSpans result for spansEpoch, shared
+	// between StripStale and strippedWire.
+	spansCache *spans
+	spansEpoch int
 	// stripped is the wire state recomputed for an edited log (Log.Wire), as of
-	// the event strippedAt.
-	stripped   *WireState
-	strippedAt int
+	// historyEpoch == strippedEpoch.
+	stripped      *WireState
+	strippedEpoch int
+	// spansComputes and strippedRebuilds count cold cache recomputations under
+	// l.mu for tests.
+	spansComputes    int
+	strippedRebuilds int
 	// observers are notified after each append. They exist so a live face — a
 	// terminal, an editor plugin — can render a turn as it happens without
 	// keeping its own copy of the conversation.
@@ -832,6 +847,29 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 	// Decoded and checked above, so this cannot fail on what was just accepted.
 	_ = l.wire.fold(event.Seq, t, raw)
 	l.extendProjection(t, event.Seq, projected)
+	if affectsHistoryEpoch(t) {
+		prevEpoch := l.historyEpoch
+		l.historyEpoch++
+		// A mid-conversation WireNotice appended after Wire() warmed l.stripped
+		// only updates Delivered/Told and does not alter earlier stale spans.
+		// Fold it onto the cached WireState so the immediate Wire() refresh in
+		// freezeRequest avoids a second full-log staleSpans + wireState.fold pass.
+		// spansEpoch is intentionally not advanced so StripStale recomputes spans
+		// if called after the notice.
+		if t == WireNotice && l.stripped != nil && l.strippedEpoch == prevEpoch {
+			if data, ok := projected.(NoticeData); ok {
+				next := cloneWire(*l.stripped)
+				if data.Prompt != "" {
+					next.Delivered = data.Prompt
+				}
+				if len(data.Offered) > 0 {
+					next.Told = slices.Clone(data.Offered)
+				}
+				l.stripped = &next
+				l.strippedEpoch = l.historyEpoch
+			}
+		}
+	}
 	observers := append([]func(Event){}, l.observers...)
 	l.mu.Unlock()
 
@@ -981,6 +1019,17 @@ func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error
 func shapesHistory(t Type) bool {
 	switch t {
 	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted:
+		return true
+	default:
+		return false
+	}
+}
+
+// affectsHistoryEpoch reports whether appending an event of type t can change
+// staleSpans or the stripped wire state.
+func affectsHistoryEpoch(t Type) bool {
+	switch t {
+	case UserMessage, AssistantMessage, ToolResult, WireNotice, WireFrame, ToolResultCompacted:
 		return true
 	default:
 		return false
