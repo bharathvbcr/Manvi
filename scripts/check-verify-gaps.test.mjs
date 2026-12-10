@@ -18,7 +18,6 @@ const UBUNTU = [
   "",
   "\x1b[33mPASS\x1b[0m with gates that did not run:",
   `    - ${UBUNTU_SKIPS.length} of 3005 test(s) skipped, so their assertions did not run: ` + UBUNTU_SKIPS.join(", "),
-  "    - devmap not found — repo navigation is unverified here",
   "    - local — this gate makes no request. The harness reports:",
   "    - anthropic, gemini and xai are verified against scripted servers only.",
   // The bench leg's C6 fork denial, which bwrap cannot give (since 2026-11-19).
@@ -29,12 +28,12 @@ const UBUNTU = [
 test("the ubuntu verdict CI produced is fully expected", () => {
   const found = parseVerdict(UBUNTU);
   assert.equal(found.skips.length, UBUNTU_SKIPS.length);
-  assert.equal(found.gaps.length, 4);
+  assert.equal(found.gaps.length, 3);
   assert.deepEqual(compare(found, EXPECTED, "ubuntu-latest"), { unexpectedGaps: [], unexpectedSkips: [], stale: [] });
 });
 
 test("a new NOT COVERED line fails", () => {
-  const found = parseVerdict(UBUNTU.replace("    - devmap not found", "    - sqlite3 not on PATH — schema readability is unverified here\n    - devmap not found"));
+  const found = parseVerdict(UBUNTU.replace("    - local —", "    - sqlite3 not on PATH — schema readability is unverified here\n    - local —"));
   assert.deepEqual(compare(found, EXPECTED, "ubuntu-latest").unexpectedGaps, [
     "sqlite3 not on PATH — schema readability is unverified here",
   ]);
@@ -83,11 +82,10 @@ test("the macos verdict CI produced is fully expected", () => {
     "github.com/bharathvbcr/Manvi/manvi/session.TestAdvFirstSaveKillChild",
     "github.com/bharathvbcr/Manvi/manvi/ui/tui.TestEveryUntrustedEventFieldIsCleanedOnTheWayIntoTheFrame/agent",
     "github.com/bharathvbcr/Manvi/manvi/ui/tui.TestEveryUntrustedEventFieldIsCleanedOnTheWayIntoTheFrame/path",
-    // Since 2026-11-19: three tests that need an installed agy, Claude Code or
-    // devmap binary, which no runner has, measured on macOS.
+    // Since 2026-11-19: two tests that need an installed agy or Claude Code
+    // binary, which no runner has, measured on macOS.
     "github.com/bharathvbcr/Manvi/manvi/codingagent.TestAgyRealBinaryACPHandshakeAndCrossProcessResume",
     "github.com/bharathvbcr/Manvi/manvi/codingagent.TestRealClaudeBinaryStreamJSONHandshake",
-    "github.com/bharathvbcr/Manvi/manvi/devcouncil.TestGitWorktreeCoordinatorRealDevmapBinaryStackedSeed",
     "github.com/bharathvbcr/Manvi/manvi/internal/treefile.TestCheckAliasLeavesBothSpellingsOfAnExistingPairReachable",
     "github.com/bharathvbcr/Manvi/manvi/cmd/geminiproxy.TestAdvB31OpsTransportErrorsOfEveryKindOmitTheKey/tls_handshake_to_http",
     "github.com/bharathvbcr/Manvi/manvi/devcouncil.TestCloneHelperProcess",
@@ -113,7 +111,6 @@ test("the macos verdict CI produced is fully expected", () => {
   const log = [
     "PASS with gates that did not run:",
     `    - ${skips.length} of 3005 test(s) skipped, so their assertions did not run: ${skips.join(", ")}`,
-    "    - devmap not found — repo navigation is unverified here",
     "    - local — this gate makes no request. The harness reports:",
     "    - anthropic, gemini and xai are verified against scripted servers only.",
   ].join("\n");
@@ -228,12 +225,12 @@ test("a leg is compared only against its own entries", () => {
   // The whole-script verdict holds both legs' gaps, so judged as one leg each
   // half of it is unexpected there.
   const asGoTest = compare(found, EXPECTED, "ubuntu-latest", "default", "go-test");
-  assert.equal(asGoTest.unexpectedGaps.length, 4, "checks- and bench-leg gaps must not be excused in the go-test leg");
+  assert.equal(asGoTest.unexpectedGaps.length, 3, "checks- and bench-leg gaps must not be excused in the go-test leg");
   assert.equal(asGoTest.unexpectedSkips.length, 0);
   const asChecks = compare(found, EXPECTED, "ubuntu-latest", "default", "checks");
   assert.deepEqual(asChecks.unexpectedGaps.map((g) => g.split(":")[0]), ["bench/stress_test.py"], "the bench leg's gap must not be excused in checks");
   const asBench = compare(found, EXPECTED, "ubuntu-latest", "default", "bench");
-  assert.equal(asBench.unexpectedGaps.length, 3, "checks-leg gaps must not be excused in the bench leg");
+  assert.equal(asBench.unexpectedGaps.length, 2, "checks-leg gaps must not be excused in the bench leg");
   assert.equal(asChecks.unexpectedSkips.length, UBUNTU_SKIPS.length, "go-test-leg skips must not be excused in the checks leg");
 });
 

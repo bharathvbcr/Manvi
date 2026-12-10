@@ -456,11 +456,15 @@ func TestGitWorktreeCoordinatorParallelIsolationRetentionAndCleanup(t *testing.T
 func findStackedDevmapBinary(t *testing.T) string {
 	t.Helper()
 	manviRoot := repoRoot(t)
-	candidates := []string{
+	var candidates []string
+	if envBin := strings.TrimSpace(os.Getenv("MANVI_MAP_BINARY")); envBin != "" {
+		candidates = append(candidates, envBin)
+	}
+	candidates = append(candidates,
 		filepath.Join(manviRoot, "..", "DevCouncil", ".gitpulse", "worktrees", "zero-copy-worktrees-fix", "rust", "target", "debug", "devmap"),
 		filepath.Join(manviRoot, "..", "DevCouncil", "rust", "target", "debug", "devmap"),
 		filepath.Join(manviRoot, "..", "DevCouncil", "rust", "target", "release", "devmap"),
-	}
+	)
 	if p, err := exec.LookPath("devmap"); err == nil {
 		candidates = append(candidates, p)
 	}
