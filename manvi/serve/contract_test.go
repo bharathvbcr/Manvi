@@ -27,9 +27,11 @@ const contractPath = "../../contracts/serve.ops.schema.json"
 // contract gives them. The map is the only hand-kept part of the contract; the
 // field sets are read from the Go types themselves.
 var contractTypes = map[string]reflect.Type{
-	"HelloParams":        reflect.TypeFor[HelloParams](),
-	"HelloResult":        reflect.TypeFor[HelloResult](),
-	"OpLimit":            reflect.TypeFor[OpLimit](),
+	"HelloParams":            reflect.TypeFor[HelloParams](),
+	"HelloResult":            reflect.TypeFor[HelloResult](),
+	"GovernanceStatusParams": reflect.TypeFor[GovernanceStatusParams](),
+	"GovernanceSummary":      reflect.TypeFor[GovernanceSummary](),
+	"OpLimit":                reflect.TypeFor[OpLimit](),
 	"DevmapStatusParams": reflect.TypeFor[devmapStatusParams](),
 	"DevmapQueryParams":  reflect.TypeFor[devmapQueryParams](),
 	"RefineParams":       reflect.TypeFor[refineRequest](),

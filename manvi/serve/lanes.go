@@ -47,7 +47,7 @@ const laneQueue = 32
 // laneFor names the lane op runs on, or "" for inline.
 func laneFor(op string) string {
 	switch op {
-	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpChatPrepare, OpChatSettle, OpChatForget,
+	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpGovernanceStatus, OpChatPrepare, OpChatSettle, OpChatForget,
 		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover:
 		// serve.status only reads, and serve.takeover on a controlling connection
 		// only says it already controls: neither may queue behind a slow lane.
