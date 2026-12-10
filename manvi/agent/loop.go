@@ -456,6 +456,16 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 		effort:     cfg.Effort, // openingEffort, before the Loop exists
 	}
 
+	if log != nil {
+		samples, err := log.CalibrationSamples(cfg.Provider.Name(), cfg.Model)
+		if err != nil {
+			return nil, fmt.Errorf("agent: reading calibration samples: %w", err)
+		}
+		for _, sample := range samples {
+			l.calib.Observe(sample.Estimated, sample.Actual)
+		}
+	}
+
 	// Compaction runs in the pre-step waterfall, but it does not rewrite the
 	// messages travelling through it. It appends to the log and re-derives, so
 	// what the model receives is what the log says — see agent/compaction.go
@@ -1311,7 +1321,14 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 	recorded := response.Usage
 	recorded.OutputTokensPerSecond = finiteRate(recorded.OutputTokensPerSecond)
 	recorded.PromptTokensPerSecond = finiteRate(recorded.PromptTokensPerSecond)
-	l.spent = session.StepEndData{Usage: recorded, CostNanoUSD: charge, Priced: priced}
+	l.spent = session.StepEndData{
+		Usage:                recorded,
+		CostNanoUSD:          charge,
+		Priced:               priced,
+		EstimatedInputTokens: l.lastEstimate,
+		Provider:             l.cfg.Provider.Name(),
+		Model:                l.cfg.Model,
+	}
 	// Throughput is a rate, not a total: the last step's is what an
 	// operator wants to see, and summing them would be meaningless.
 	if response.Usage.OutputTokensPerSecond > 0 {
