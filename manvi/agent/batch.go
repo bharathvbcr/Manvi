@@ -119,7 +119,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 				return
 			}
 			defer func() { <-sem }()
-			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil}
+			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil, DeferCap: true}
 			slot.result = l.tools.Run(tools.WithView(ctx, view),
 				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
 		}(slot)
@@ -130,7 +130,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	// exactly as if the calls had been made one after another.
 	var text strings.Builder
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
-	remaining := maxBatchBytes
+	remaining := min(maxBatchBytes, l.toolResultCapBytes())
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
