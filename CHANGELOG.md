@@ -80,6 +80,10 @@ under **Unreleased** in the same commit as the code.
   namespace. Added `EgressPolicy.Validate()` to reject unenforceable
   `DenyRawIPs` / `EgressAllowlist` configurations while preserving wire
   compatibility with Waylode's `protocols/isolation/v1.schema.json`.
+- `devcouncil_script` is now gated behind the opt-in operator switch
+  `harness.script_tool` (default `off`, operator scope) and marked `Extended: true`
+  so default turns and core-only profiles omit its schema; `harness.batch_tool=off`
+  continues to withhold it even when `harness.script_tool=on`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
