@@ -161,6 +161,15 @@ func continuationBudget(raw json.RawMessage) (int, *Error) {
 	return n, nil
 }
 
+// continueClaimReserve is the per-remaining-turn output headroom reserved by
+// drive when a run can still take continuation turns, so an earlier turn cannot
+// fill maxManagedOutput and leave no room for durable follow-up claim lines.
+const continueClaimReserve = 512
+
+type outputSpan struct {
+	start, end int
+}
+
 // continuation is a run's follow-up state. Guarded by the job's mu.
 type continuation struct {
 	max int
@@ -181,6 +190,9 @@ type continuation struct {
 	// requests carries the one request the parked drive loop is handed. Its
 	// capacity is one because a claim leaves parked false until the loop is done.
 	requests chan *continueRequest
+	// claimSpans records the byte ranges of durable follow-up claim lines in
+	// job.output so compaction preserves prior claims. Owned by the drive loop.
+	claimSpans []outputSpan
 }
 
 func newContinuation(max int) *continuation {
@@ -231,6 +243,23 @@ func (j *managedJob) canContinue() bool {
 	defer j.mu.Unlock()
 	c := j.cont
 	return c != nil && !c.unresolved && !c.ended && c.turns < 1+c.max
+}
+
+// outputLimit returns the byte cap drive applies to turn text. Runs that still
+// have continuation turns remaining reserve headroom for future durable claim
+// lines; single-turn runs and final turns may use the full maxManagedOutput.
+func (j *managedJob) outputLimit() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	c := j.cont
+	if c == nil || c.unresolved || c.ended || c.turns >= 1+c.max {
+		return maxManagedOutput
+	}
+	reserve := ((1 + c.max) - c.turns) * continueClaimReserve
+	if reserve >= maxManagedOutput {
+		return 0
+	}
+	return maxManagedOutput - reserve
 }
 
 // endContinuation closes the run to follow-ups for good and answers a request
@@ -457,6 +486,7 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 		}
 		return false, false, err
 	}
+	idleDeadline := time.Now().Add(managedIdleBudget)
 	idle := time.NewTimer(managedIdleBudget)
 	defer idle.Stop()
 	// Nothing reads the provider while the run waits for a message, so its exit is
@@ -476,7 +506,7 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 			c.last = time.Now()
 			c.parked = false
 		} else {
-			c.parked, c.idleUntil = true, time.Now().Add(managedIdleBudget)
+			c.parked, c.idleUntil = true, idleDeadline
 		}
 		job.mu.Unlock()
 		if req == nil {
@@ -549,10 +579,12 @@ func (r *ManagedRunner) deliver(job *managedJob, c *continuation, req *continueR
 	ctx, stop := context.WithTimeout(job.ctx, continueSendBudget)
 	defer stop()
 	claim := fmt.Sprintf("\n[follow-up %d claimed: request %q, %d bytes, sha256 %s]\n", n, req.id, len(req.message), req.receipt.digest)
-	if job.output.Len()+len(claim) > maxManagedOutput {
+	if !compactOutputForClaim(job, c, len(claim)) {
 		return r.refuseFollowUp(job, c, req, n, Error{Code: ErrContinueLimit, Message: "the run's saved output has no room for the claim, so nothing was sent"}, false), nil
 	}
+	claimStart := job.output.Len()
 	job.output.WriteString(claim)
+	c.claimSpans = append(c.claimSpans, outputSpan{start: claimStart, end: job.output.Len()})
 	// The claim is durable once this checkpoint is acknowledged. If it is not,
 	// the store may or may not hold the line, but nothing was sent either way,
 	// and the note below says so.
@@ -643,6 +675,58 @@ func continueRefusalError(err error) (Error, bool) {
 		return *runEnded("the run is stopping; nothing was sent"), true
 	}
 	return Error{Code: ErrDependency, Message: "the provider refused the follow-up for a reason this host does not know; nothing was sent"}, false
+}
+
+// compactOutputForClaim ensures job.output has room for claimLen bytes within
+// maxManagedOutput. When compaction is needed, prior durable claim lines are
+// preserved verbatim and only non-claim turn text is cut at safe neutralised
+// boundaries via codingagent.CutNeutralised.
+func compactOutputForClaim(job *managedJob, c *continuation, claimLen int) bool {
+	if job.output.Len()+claimLen <= maxManagedOutput {
+		return true
+	}
+	target := maxManagedOutput - claimLen
+	if target < 0 {
+		return false
+	}
+	existing := job.output.String()
+	claimsTotal := 0
+	for _, s := range c.claimSpans {
+		if s.start >= 0 && s.end <= len(existing) && s.start <= s.end {
+			claimsTotal += s.end - s.start
+		}
+	}
+	if claimsTotal > target {
+		return false
+	}
+	remText := target - claimsTotal
+	var buf strings.Builder
+	buf.Grow(target)
+	newSpans := make([]outputSpan, 0, len(c.claimSpans))
+	pos := 0
+	for _, s := range c.claimSpans {
+		if s.start < pos || s.end > len(existing) || s.start > s.end {
+			continue
+		}
+		if s.start > pos && remText > 0 {
+			kept := codingagent.CutNeutralised(existing[pos:s.start], remText)
+			buf.WriteString(kept)
+			remText -= len(kept)
+		}
+		spanStart := buf.Len()
+		buf.WriteString(existing[s.start:s.end])
+		newSpans = append(newSpans, outputSpan{start: spanStart, end: buf.Len()})
+		pos = s.end
+	}
+	if pos < len(existing) && remText > 0 {
+		kept := codingagent.CutNeutralised(existing[pos:], remText)
+		buf.WriteString(kept)
+	}
+	job.output.Reset()
+	job.output.WriteString(buf.String())
+	c.claimSpans = newSpans
+	job.truncated = true
+	return true
 }
 
 // appendNote adds a line to the run's saved output when it fits. The claim line
