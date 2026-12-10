@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -162,6 +163,28 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var hostRPC *serve.HostRPC
+	if posture == serve.PostureHost {
+		hostRPC = serve.NewHostRPC(hostBudgetRPCEnvEnabled())
+		hostAuth := budget.NewHostAuthorizer(func(callCtx context.Context, op string, params any, result any) error {
+			err := hostRPC.Call(callCtx, op, params, result)
+			if err == nil {
+				return nil
+			}
+			var se *serve.Error
+			if errors.As(err, &se) {
+				return &budget.HostRPCError{Code: se.Code, Message: se.Message}
+			}
+			return err
+		}, 0)
+		defer setHostBudgetAuthorizer(func() budget.Authorizer {
+			if hostRPC.BudgetAuthorityEnabled() {
+				return hostAuth
+			}
+			return nil
+		})()
+	}
+
 	// Every devmap client is built for a root the request named and the server
 	// validated, never for this process's working directory: Waylode launches
 	// the sidecar in a scratch directory. WarmDevmapPool reuses one bounded
@@ -296,6 +319,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		Subsystems:     devmapPool.SubsystemsForRoot,
 		Modules:        modules,
 		Diagnostics:    notes,
+		HostRPC:        hostRPC,
 	}
 	if listenPath != "" {
 		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed)

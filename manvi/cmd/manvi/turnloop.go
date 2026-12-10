@@ -135,23 +135,47 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 	return loop, nil
 }
 
-// stepPrice prices one response's usage from the table the provider publishes
-// for model, or is nil when it publishes none — a local server, or a model the
-// table does not list — so the loop counts those steps as unpriced rather than
-// as free.
+// stepPrice prices one response's usage from the host-RPC Authorizer's settled
+// cost when available, falling back to the provider's published table or the
+// local fallback catalog for hosted providers (Anthropic, Gemini, xAI). It
+// returns nil for providers with no pricing (such as local servers), so the
+// loop counts those steps as unpriced rather than as free.
 //
 // Every face builds its loop here, so the parent's turn and every child's are
-// priced by the same function from the same table the spend cap uses.
+// priced by the same function from the same authority the spend cap uses.
 func stepPrice(provider llm.Provider, model string) func(llm.Usage) (int64, error) {
-	pricer, ok := provider.(budget.Pricer)
-	if !ok {
+	if provider == nil {
 		return nil
 	}
-	prices, ok := pricer.PriceOf(model)
-	if !ok {
+	reporter, hasReporter := provider.(budget.CostReporter)
+	var fallback budget.Prices
+	var hasFallback bool
+	if pricer, ok := provider.(budget.Pricer); ok {
+		if prices, ok := pricer.PriceOf(model); ok {
+			fallback = prices
+			hasFallback = true
+		}
+	}
+	if !hasFallback {
+		if prices, ok := budget.FallbackPriceOf(provider.Name(), model); ok {
+			fallback = prices
+			hasFallback = true
+		}
+	}
+	if !hasReporter && !hasFallback {
 		return nil
 	}
-	return prices.Charge
+	return func(u llm.Usage) (int64, error) {
+		if hasReporter {
+			if cost, ok := reporter.SettledCost(model, u); ok {
+				return cost, nil
+			}
+		}
+		if hasFallback {
+			return fallback.Charge(u)
+		}
+		return 0, fmt.Errorf("budget: no price for %s model %q", provider.Name(), model)
+	}
 }
 
 // maxSteps bounds a turn. A ceiling in code, not a prompt instruction.

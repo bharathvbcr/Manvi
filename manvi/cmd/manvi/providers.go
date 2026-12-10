@@ -67,19 +67,19 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		if err := applyWebSearch(adapter, reg); err != nil {
 			return nil, err
 		}
-		return meterAnthropic(ctx, adapter)
+		return meterHostedProvider(ctx, adapter)
 	case xai.Name:
 		base, _, err := reg.String(flags.LLMXAIBaseURL)
 		if err != nil {
 			return nil, err
 		}
-		return xai.New(base, resolve), nil
+		return meterHostedProvider(ctx, xai.New(base, resolve))
 	case gemini.Name:
 		base, _, err := reg.String(flags.LLMGeminiBaseURL)
 		if err != nil {
 			return nil, err
 		}
-		return gemini.New(base, resolve), nil
+		return meterHostedProvider(ctx, gemini.New(base, resolve))
 	case local.Name:
 		cfg, err := localConfig(reg)
 		if err != nil {

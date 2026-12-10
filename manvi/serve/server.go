@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -66,6 +67,12 @@ type Server struct {
 	graphCache subsystemCache
 	router     *Router
 	configErr  error
+	hostRPC    *HostRPC
+
+	hostCallMu       sync.Mutex
+	hostCallSeq      atomic.Uint64
+	pendingHostCalls map[string]chan Response
+	hostClosed       bool
 }
 
 // Options configures a Server.
@@ -100,6 +107,10 @@ type Options struct {
 	// answers on the wire: today the stack of a recovered panic. Nil means
 	// os.Stderr. It must not be the protocol stream.
 	Diagnostics io.Writer
+	// HostRPC, when non-nil, binds each active Serve session so harness
+	// components (such as the host budget authorizer) can issue reverse RPCs
+	// back to the host over the same NDJSON channel.
+	HostRPC *HostRPC
 }
 
 // New builds a Server.
@@ -116,6 +127,7 @@ func New(w io.Writer, opts Options) *Server {
 		subsystems:     opts.Subsystems,
 		out:            bufio.NewWriter(w),
 		diagnostics:    opts.Diagnostics,
+		hostRPC:        opts.HostRPC,
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
@@ -178,6 +190,11 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
+	if s.hostRPC != nil {
+		s.hostRPC.Bind(s)
+		defer s.hostRPC.Unbind(s)
+	}
+	defer s.closePendingHostCalls()
 	pool := newLanes(s)
 	// Every way out of the loop waits for the lanes: their requests were
 	// accepted, so each is owed its one response.
@@ -262,8 +279,15 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		if len(line) == 0 {
 			continue
 		}
-		var req Request
-		if jsonErr := json.Unmarshal(line, &req); jsonErr != nil {
+		var frame struct {
+			ID     string          `json:"id"`
+			Op     string          `json:"op"`
+			Params json.RawMessage `json:"params,omitempty"`
+			OK     *bool           `json:"ok,omitempty"`
+			Result json.RawMessage `json:"result,omitempty"`
+			Error  *Error          `json:"error,omitempty"`
+		}
+		if jsonErr := json.Unmarshal(line, &frame); jsonErr != nil {
 			// No id to correlate against — the line did not parse — so the
 			// error goes out with an empty id. A host cannot route it to a
 			// waiting call, but it can log it, which beats silence.
@@ -273,6 +297,16 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 			})
 			continue
 		}
+		if frame.Op == "" && frame.OK != nil && frame.ID != "" {
+			s.deliverHostResponse(Response{
+				ID:     frame.ID,
+				OK:     *frame.OK,
+				Result: frame.Result,
+				Error:  frame.Error,
+			})
+			continue
+		}
+		req := Request{ID: frame.ID, Op: frame.Op, Params: frame.Params}
 		if req.ID == "" {
 			s.writeResponse(Response{
 				OK:    false,
@@ -397,11 +431,15 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 				p.Protocol, ProtocolVersion),
 		}
 	}
+	if p.BudgetAuthority && s.hostRPC != nil {
+		s.hostRPC.EnableBudgetAuthority()
+	}
 	capability := childenv.Advertised()
 	return HelloResult{
 		Protocol:                     ProtocolVersion,
 		Ops:                          s.router.operations(),
 		Posture:                      string(s.posture),
+		BudgetRPC:                    s.hostRPC != nil,
 		ManagedProviders:             s.router.managed(),
 		OpLimits:                     s.opLimits(),
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
