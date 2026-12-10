@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
@@ -916,6 +917,8 @@ func shippedCatalogue(provider string) (tierCatalogue, bool) {
 	switch provider {
 	case anthropic.Name:
 		return anthropicTiers{}, true
+	case bedrock.Name:
+		return staticCatalogue{capability: bedrock.Capability, priceOf: bedrock.PriceOf}, true
 	case gemini.Name:
 		return staticCatalogue{capability: gemini.Capability, priceOf: gemini.PriceOf}, true
 	case xai.Name:

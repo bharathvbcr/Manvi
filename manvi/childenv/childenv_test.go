@@ -85,3 +85,21 @@ func TestInheritWithholdsFromThisProcessEnvironment(t *testing.T) {
 		t.Fatalf("Inherit() = %q", env)
 	}
 }
+
+func TestWithoutProviderCredentialsStripsAllAWSVars(t *testing.T) {
+	in := []string{
+		"AWS_ACCESS_KEY_ID=ASIA123",
+		"AWS_SECRET_ACCESS_KEY=secret",
+		"AWS_SESSION_TOKEN=tok",
+		"AWS_REGION=us-east-1",
+		"AWS_CUSTOM_UNLISTED=dropme",
+		"aws_lower_var=dropme-too",
+		"MANVI_BEDROCK_STS_BUNDLE={}",
+		"PATH=/bin",
+	}
+	got := WithoutProviderCredentials(in)
+	want := []string{"PATH=/bin"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("WithoutProviderCredentials = %q, want %q", got, want)
+	}
+}

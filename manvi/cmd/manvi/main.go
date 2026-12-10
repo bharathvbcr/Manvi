@@ -707,7 +707,7 @@ var subcommandHelp = map[string]string{
 	"watch":        "usage: manvi watch [--json]\n\nRender the event stream as a terminal face or NDJSON for CI.",
 	"tui":          "usage: manvi tui\n\nLaunch the full-screen interactive terminal face (same as running bare 'manvi').",
 	"map":          "usage: manvi map status | build | rebuild\n\nInspect, build, or rebuild the repository code graph index.",
-	"probe":        "usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n\nMake one real live request to verify a provider's wire contract (anthropic, gemini, local, xai).",
+	"probe":        "usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n\nMake one real live request to verify a provider's wire contract (anthropic, bedrock, gemini, local, xai).",
 	"logo":         "usage: manvi logo [--svg]\n\nPrint the Fold M mark in the terminal, or emit it as SVG.",
 	"version":      "usage: manvi version [--json] [--check [--prerelease]]\n\nPrint build identity (version, revision, toolchain), or check GitHub releases for updates.",
 }

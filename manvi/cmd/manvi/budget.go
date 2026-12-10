@@ -31,6 +31,8 @@ const (
 	envBudgetLedger    = "MANVI_BUDGET_LEDGER"
 	envAnthropicBudget = "MANVI_ANTHROPIC_BUDGET_USD"
 	envAnthropicLedger = "MANVI_ANTHROPIC_BUDGET_LEDGER"
+	envBedrockBudget   = "MANVI_BEDROCK_BUDGET_USD"
+	envBedrockLedger   = "MANVI_BEDROCK_BUDGET_LEDGER"
 )
 
 // usdPattern is a plain dollar amount. Exponents, signs and the float
@@ -144,6 +146,69 @@ func meterProvider(ctx context.Context, p llm.Provider) (llm.Provider, error) {
 		return nil, fmt.Errorf("budget: %w", err)
 	}
 	return &budget.Provider{Inner: p, Ledger: ledger}, nil
+}
+
+// bedrockLedgerPath is where the optional local Bedrock ledger lives.
+func bedrockLedgerPath() (string, error) {
+	if p := strings.TrimSpace(os.Getenv(envBedrockLedger)); p != "" {
+		if !filepath.IsAbs(p) {
+			return "", fmt.Errorf("%s=%q must be an absolute path", envBedrockLedger, p)
+		}
+		return filepath.Clean(p), nil
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("locating the bedrock budget ledger: %w (set %s)", err, envBedrockLedger)
+	}
+	return filepath.Join(dir, "manvi", "budget", "bedrock.json"), nil
+}
+
+// meterBedrock enforces a per-lease spend cap whenever brokered STS credentials
+// carry a lease or remaining balance, and optionally attaches a local ledger
+// when MANVI_BEDROCK_BUDGET_USD is configured for BYOK runs.
+func meterBedrock(ctx context.Context, p llm.Provider, leaseLimitNanoUSD int64, brokered bool) (llm.Provider, error) {
+	var leaseCap *budget.LeaseCap
+	if brokered {
+		leaseCap = budget.NewLeaseCap(leaseLimitNanoUSD)
+	}
+
+	var ledger *budget.Ledger
+	if raw := strings.TrimSpace(os.Getenv(envBedrockBudget)); raw != "" {
+		limit, err := parseUSD(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", envBedrockBudget, err)
+		}
+		path, err := bedrockLedgerPath()
+		if err != nil {
+			return nil, err
+		}
+		ledger, err = budget.Open(ctx, path, limit)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", envBedrockBudget, err)
+		}
+	} else {
+		// Without a Bedrock-specific cap, the shared multi-provider caps
+		// (MANVI_BUDGET_*) meter Bedrock like every other hosted provider.
+		limits, configured, err := resolveBudgetLimits()
+		if err != nil {
+			return nil, err
+		}
+		if configured {
+			path, err := budgetLedgerPath()
+			if err != nil {
+				return nil, err
+			}
+			ledger, err = budget.OpenWithLimits(ctx, path, limits)
+			if err != nil {
+				return nil, fmt.Errorf("budget: %w", err)
+			}
+		}
+	}
+
+	if leaseCap == nil && ledger == nil {
+		return p, nil
+	}
+	return &budget.Provider{Inner: p, Ledger: ledger, LeaseCap: leaseCap}, nil
 }
 
 // budgetCommand is `manvi budget [reconcile]`.

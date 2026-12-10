@@ -128,7 +128,8 @@ func withoutProviderCredentials(environ []string, fold bool) []string {
 	}
 	env := make([]string, 0, len(environ))
 	for _, entry := range environ {
-		if drop[envKey(entryName(entry), fold)] {
+		name := entryName(entry)
+		if drop[envKey(name, fold)] || strings.HasPrefix(strings.ToUpper(name), "AWS_") {
 			continue
 		}
 		env = append(env, entry)

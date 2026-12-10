@@ -113,6 +113,20 @@ var nonAnthropicProviderEnvAllowlist = []string{
 	"GROK_API_KEY",
 	"LOCAL_API_KEY",
 	"OPENAI_API_KEY",
+	credentials.BedrockSTSBundleEnv,
+	"AWS_ACCESS_KEY_ID",
+	"AWS_PROFILE",
+	"AWS_DEFAULT_PROFILE",
+	"AWS_SECRET_ACCESS_KEY",
+	"AWS_SESSION_TOKEN",
+	"AWS_REGION",
+	"AWS_DEFAULT_REGION",
+	"AWS_SHARED_CREDENTIALS_FILE",
+	"AWS_CONFIG_FILE",
+	"AWS_WEB_IDENTITY_TOKEN_FILE",
+	"AWS_ROLE_ARN",
+	"AWS_CONTAINER_CREDENTIALS_FULL_URI",
+	"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
 }
 
 // execBaseEnv returns base with any set non-Anthropic provider credentials from
