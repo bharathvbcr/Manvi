@@ -86,9 +86,16 @@ before dispatch. It snapshots caller-owned argument bytes before approval.
 For desktop broker communication (`computer.Client`), a call cancelled or timed out
 after its request was written now stops and retires the broker for all mutative/acting
 operations (`act`, `human_act`, `approve`, `attach`, `focus`, `resume`), ensuring delayed
-or orphaned actions cannot execute after the caller abandons the call. Read-only operations
-(`probe`, `observe`, `resolve`, `pause`, `detach`) only drop their pending map entry without
-retiring the broker. Empty provider responses consume the agent's hard step budget.
+or orphaned actions cannot execute after the caller abandons the call. Read-only worker
+operations (`probe`, `observe`, `resolve`, `resolve_target`) drop their pending map entry
+and send a bounded `cancel` request (using `context.WithoutCancel(ctx)`) targeting the
+abandoned `request_id`; the broker terminates the in-flight read-only helper immediately
+and clears `session.pending` without advancing `session.epoch` or mutating cached session
+state (or returns idempotent success if the helper already finished). If the `cancel`
+request itself fails or times out, the client fails closed and retires the broker via
+`c.stop`. Synchronous control operations (`pause`, `detach`) only drop their pending map
+entry without retiring the broker. Empty provider responses consume the agent's hard step
+budget.
 
 ## Gemini continuation
 
