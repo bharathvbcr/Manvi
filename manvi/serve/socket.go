@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -538,6 +539,7 @@ func (s *SocketServer) claimLocked(ctx context.Context, conn net.Conn) *controll
 func (s *SocketServer) control(c *controller, reader *bufio.Reader) {
 	var grace *time.Timer
 	var mu sync.Mutex
+	var aborted atomic.Bool
 	// Read here, not where the stream ends: that is a goroutine Serve does not wait
 	// for, and the knob is a variable only so that a test can shorten it.
 	wait := disconnectGrace
@@ -546,10 +548,22 @@ func (s *SocketServer) control(c *controller, reader *bufio.Reader) {
 		// answer unless the peer only half-closed. Give it the grace, then cancel.
 		mu.Lock()
 		defer mu.Unlock()
+		if aborted.Load() {
+			return
+		}
 		grace = time.AfterFunc(wait, c.cancel)
 	}}
 	srv := New(stallWriter{c.conn}, s.opts)
-	if err := srv.Serve(c.ctx, watched); err != nil && c.ctx.Err() == nil {
+	srv.onAbort = func() {
+		aborted.Store(true)
+		mu.Lock()
+		if grace != nil {
+			grace.Stop()
+		}
+		mu.Unlock()
+		_ = c.conn.Close()
+	}
+	if err := srv.Serve(c.ctx, watched); err != nil && (c.ctx.Err() == nil || aborted.Load()) {
 		s.logf("the controlling client's stream failed: %v", err)
 	}
 	mu.Lock()
@@ -684,7 +698,12 @@ type stallWriter struct{ conn net.Conn }
 
 func (w stallWriter) Write(p []byte) (int, error) {
 	if err := w.conn.SetWriteDeadline(time.Now().Add(socketWriteStall)); err != nil {
+		_ = w.conn.Close()
 		return 0, err
 	}
-	return w.conn.Write(p)
+	n, err := w.conn.Write(p)
+	if err != nil {
+		_ = w.conn.Close()
+	}
+	return n, err
 }

@@ -1034,3 +1034,98 @@ func TestStdioServerDoesNotServeTheSocketOps(t *testing.T) {
 		t.Fatalf("serve.stop_all's deadline %s does not outlast its longest wait %s", deadlineFor(OpServeStopAll), maxStopAllWait)
 	}
 }
+
+// A controller that stops reading must be closed and evicted after either
+// socketWriteStall or response queue saturation, without waiting for
+// disconnectGrace, without running post-stall mutations, and freeing the slot
+// for a waiting client without E_CONTROLLER_BUSY.
+func TestSocketEvictsStalledControllerAndFreesSlot(t *testing.T) {
+	cases := []struct {
+		name           string
+		writeStall     time.Duration
+		queueCap       int
+		enqueueTimeout time.Duration
+		wantLog        string
+	}{
+		{
+			name:           "write_stall",
+			writeStall:     150 * time.Millisecond,
+			queueCap:       64,
+			enqueueTimeout: 5 * time.Second,
+			wantLog:        "the controlling client's stream failed",
+		},
+		{
+			name:           "queue_saturation",
+			writeStall:     5 * time.Second,
+			queueCap:       2,
+			enqueueTimeout: 100 * time.Millisecond,
+			wantLog:        "response queue saturated",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setForTest(t, &disconnectGrace, 5*time.Second)
+			setForTest(t, &socketWriteStall, tc.writeStall)
+			setForTest(t, &responseQueueCap, tc.queueCap)
+			setForTest(t, &responseEnqueueTimeout, tc.enqueueTimeout)
+
+			blob := strings.Repeat("A", 64<<10)
+			var mutations atomic.Int32
+			mod := &funcModule{handlers: map[string]Handler{
+				"work.items.update": func(_ context.Context, _ json.RawMessage) (any, *Error) {
+					mutations.Add(1)
+					return map[string]string{"blob": blob}, nil
+				},
+			}}
+
+			h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
+			stalled := h.dial()
+			if !stalled.call(OpHello, nil).OK {
+				t.Fatal("stalled client did not become controller")
+			}
+
+			// Verify a second client sees E_CONTROLLER_BUSY while stalled holds the slot.
+			waiting := h.dial()
+			wantResponseCode(t, waiting.call(OpHello, nil), ErrControllerBusy)
+
+			// Flood the stalled controller with large lane responses without reading
+			// from stalled.conn, filling the socket send buffer and/or response queue.
+			const totalRequests = 40
+			start := time.Now()
+			for range totalRequests {
+				line, _ := json.Marshal(Request{ID: fmt.Sprintf("m%d", stalled.n+1), Op: "work.items.update"})
+				stalled.n++
+				if _, err := stalled.conn.Write(append(line, '\n')); err != nil {
+					break
+				}
+			}
+
+			// Eviction must happen well before disconnectGrace (5s).
+			h.awaitNoController()
+			if elapsed := time.Since(start); elapsed >= 3*time.Second {
+				t.Fatalf("eviction took %v, expected well below disconnectGrace (5s)", elapsed)
+			}
+
+			// Zero post-stall mutations should run once the controller is evicted.
+			afterEviction := mutations.Load()
+			time.Sleep(100 * time.Millisecond)
+			if later := mutations.Load(); later != afterEviction {
+				t.Fatalf("mutations grew after eviction: %d -> %d", afterEviction, later)
+			}
+			if afterEviction >= totalRequests {
+				t.Fatalf("all %d mutations ran before eviction; expected stalled queue to drop trailing work", afterEviction)
+			}
+
+			waitFor(t, "eviction reason to be logged", func() bool {
+				return strings.Contains(h.log.String(), tc.wantLog)
+			})
+
+			// A new client must now take control immediately without E_CONTROLLER_BUSY.
+			next := h.dial()
+			if resp := next.call(OpHello, nil); !resp.OK {
+				t.Fatalf("next client failed after stalled controller eviction: %+v", resp.Error)
+			}
+		})
+	}
+}

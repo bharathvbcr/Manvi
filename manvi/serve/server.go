@@ -10,7 +10,6 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
-	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -45,14 +44,12 @@ type Server struct {
 	// diagnostics is Options.Diagnostics; nil means os.Stderr.
 	diagnostics io.Writer
 
-	// out serializes writes. The read loop and every lane write to it (see
-	// lanes.go), and two goroutines interleaving partial lines would corrupt
-	// the stream in a way neither side could resynchronise.
-	mu  sync.Mutex
-	out *bufio.Writer
-	// laneErr is the first write failure a lane hit. A lane cannot return it
-	// to anyone, so Serve reports it when it ends.
-	laneErr error
+	// dest is the underlying response stream. Each Serve call wraps it in a
+	// bounded async responseWriter owned by one writer goroutine so blocking
+	// writes never hold a mutex across lanes or inline operations.
+	dest    io.Writer
+	onAbort func()
+	writer  *responseWriter
 
 	// chat holds per-conversation compaction ledgers and calibrators. It is
 	// what makes compaction one-way rather than recomputed each step.
@@ -114,7 +111,7 @@ func New(w io.Writer, opts Options) *Server {
 		allowSameDir:   opts.AllowSameDir,
 		posture:        posture,
 		subsystems:     opts.Subsystems,
-		out:            bufio.NewWriter(w),
+		dest:           w,
 		diagnostics:    opts.Diagnostics,
 	}
 	router := &Router{handlers: map[string]Handler{}}
@@ -178,19 +175,23 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	rw := newResponseWriter(s.dest, serveCtx, cancelServe, s.onAbort)
+	s.writer = rw
 	pool := newLanes(s)
-	// Every way out of the loop waits for the lanes: their requests were
-	// accepted, so each is owed its one response.
+	// Every way out of the loop waits for the lanes, closes the response queue,
+	// and waits for the writer goroutine to flush and exit. Registered after
+	// defer cancelServe() so on clean io.EOF lanes drain before serveCtx ends.
 	defer func() {
 		pool.drain()
-		if flushErr := s.flush(); err == nil {
-			err = flushErr
+		rw.close()
+		rw.wait()
+		s.writer = nil
+		if streamErr := rw.streamErr(); streamErr != nil {
+			err = streamErr
 		}
-		s.mu.Lock()
-		if err == nil {
-			err = s.laneErr
-		}
-		s.mu.Unlock()
 	}()
 	reader := bufio.NewReaderSize(r, 64<<10)
 
@@ -205,7 +206,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 			line, _, err := readLine(reader, maxLineBytes)
 			select {
 			case lines <- readResult{line, err}:
-			case <-ctx.Done():
+			case <-serveCtx.Done():
 				return
 			}
 			if err != nil {
@@ -224,16 +225,19 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		var line []byte
 		var readErr error
 		select {
-		case <-ctx.Done():
-			return s.flush()
+		case <-serveCtx.Done():
+			return nil
 		case rr, ok := <-lines:
 			if !ok {
-				return s.flush()
+				return nil
 			}
 			line, readErr = rr.line, rr.err
 		}
+		if serveCtx.Err() != nil {
+			return nil
+		}
 		if errors.Is(readErr, io.EOF) {
-			return s.flush()
+			return nil
 		}
 		if readErr != nil {
 			if oversized := (errLineTooLarge{}); errors.As(readErr, &oversized) {
@@ -243,20 +247,18 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 				// take every other in-flight call down with it — the exact
 				// outcome the protocol refuses to accept for a bad request —
 				// and the host would read it as "the sidecar exited".
-				s.writeResponse(Response{
+				if !s.writeResponse(Response{
 					ID: recoverID(oversized.head),
 					OK: false,
 					Error: &Error{
 						Code:    ErrTooLarge,
 						Message: fmt.Sprintf("request line exceeds %d bytes; send fewer messages or compact first", maxLineBytes),
 					},
-				})
-				if flushErr := s.flush(); flushErr != nil {
-					return flushErr
+				}) {
+					return nil
 				}
 				continue
 			}
-			_ = s.flush()
 			return readErr
 		}
 		if len(line) == 0 {
@@ -267,17 +269,21 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 			// No id to correlate against — the line did not parse — so the
 			// error goes out with an empty id. A host cannot route it to a
 			// waiting call, but it can log it, which beats silence.
-			s.writeResponse(Response{
+			if !s.writeResponse(Response{
 				OK:    false,
 				Error: badRequest("malformed request line: %v", jsonErr),
-			})
+			}) {
+				return nil
+			}
 			continue
 		}
 		if req.ID == "" {
-			s.writeResponse(Response{
+			if !s.writeResponse(Response{
 				OK:    false,
 				Error: badRequest("request is missing an id; a response the host cannot route is indistinguishable from a hang"),
-			})
+			}) {
+				return nil
+			}
 			continue
 		}
 
@@ -287,16 +293,13 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		// a lane it could be overtaken by a later request and wait behind a
 		// slow one, for an answer that needs no work at all.
 		if lane := s.laneOf(req.Op); lane != "" {
-			if !pool.submit(ctx, lane, req) {
-				s.writeResponse(busy(req, lane))
-			} else {
-				continue
+			if !pool.submit(serveCtx, lane, req) {
+				if !s.writeResponse(busy(req, lane)) {
+					return nil
+				}
 			}
 		} else {
-			s.dispatch(ctx, req)
-		}
-		if err := s.flush(); err != nil {
-			return err
+			s.dispatch(serveCtx, req)
 		}
 	}
 }
@@ -424,32 +427,22 @@ func (s *Server) opLimits() map[string]OpLimit {
 	return limits
 }
 
-// writeResponse writes one terminal line for a request.
-func (s *Server) writeResponse(resp Response) {
+// writeResponse marshals one terminal line for a request and enqueues it to the
+// active responseWriter without holding any lock across io.Writer.Write.
+func (s *Server) writeResponse(resp Response) bool {
 	encoded, err := json.Marshal(resp)
 	if err != nil {
-		return
+		return true
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.out.Write(encoded)
-	_ = s.out.WriteByte('\n')
+	if s.writer != nil {
+		return s.writer.enqueue(encoded)
+	}
+	_, _ = s.dest.Write(append(encoded, '\n'))
+	return true
 }
 
 func (s *Server) flush() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.out.Flush()
-}
-
-// flushLane flushes after a lane's response and keeps the first failure for
-// Serve to report.
-func (s *Server) flushLane() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.out.Flush(); err != nil && s.laneErr == nil {
-		s.laneErr = err
-	}
+	return nil
 }
 
 // errLineTooLarge reports a request line past the cap.
