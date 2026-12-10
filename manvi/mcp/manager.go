@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -245,29 +246,172 @@ const maxTrustFileBytes = 4 << 20
 // error and so fails closed (the servers it covered are not started, and running
 // ones are closed, loudly).
 func readTrustFile(path string) ([]byte, error) {
+	data, _, err := readTrustFileWithInfo(path)
+	return data, err
+}
+
+func readTrustFileWithInfo(path string) ([]byte, os.FileInfo, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 -- the operator's own trust file path
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
+		return nil, nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
 	}
 	if info.Size() > maxTrustFileBytes {
-		return nil, fmt.Errorf("%d bytes, over the %d-byte limit", info.Size(), maxTrustFileBytes)
+		return nil, nil, fmt.Errorf("%d bytes, over the %d-byte limit", info.Size(), maxTrustFileBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxTrustFileBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data) > maxTrustFileBytes {
-		return nil, fmt.Errorf("grew past the %d-byte limit while it was read", maxTrustFileBytes)
+		return nil, nil, fmt.Errorf("grew past the %d-byte limit while it was read", maxTrustFileBytes)
 	}
-	return data, nil
+	return data, info, nil
+}
+
+type trustCacheKey struct {
+	path      string
+	trustList string
+	size      int64
+	mtimeNS   int64
+	mode      fs.FileMode
+	dev       uint64
+	ino       uint64
+	hasInode  bool
+}
+
+type trustCacheEntry struct {
+	valid bool
+	key   trustCacheKey
+	store trustStore
+}
+
+func buildTrustCacheKey(path, trustList string, info os.FileInfo) trustCacheKey {
+	dev, ino, ok := fileStatIdentity(info)
+	return trustCacheKey{
+		path:      path,
+		trustList: trustList,
+		size:      info.Size(),
+		mtimeNS:   info.ModTime().UnixNano(),
+		mode:      info.Mode(),
+		dev:       dev,
+		ino:       ino,
+		hasInode:  ok,
+	}
+}
+
+func populateEnvTrustFingerprints(store *trustStore, trustList string) {
+	for _, fp := range strings.FieldsFunc(trustList, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		store.fingerprints[strings.ToLower(strings.TrimSpace(fp))] = struct{}{}
+	}
+}
+
+func (m *Manager) invalidateTrustCache() {
+	m.trustCacheMu.Lock()
+	m.trustCache = trustCacheEntry{}
+	m.trustCacheMu.Unlock()
+}
+
+// loadTrustStoreCached caches parsed mcp-trust.json data keyed by file stat
+// metadata (mtime, size, mode, device, and inode) plus path and MANVI_MCP_TRUST.
+// Any stat change, removal, permission error, or in-repo path immediately
+// invalidates the cache and fails closed.
+func (m *Manager) loadTrustStoreCached() trustStore {
+	envList := os.Getenv(TrustListEnv)
+	store := trustStore{fingerprints: map[string]struct{}{}}
+	populateEnvTrustFingerprints(&store, envList)
+
+	path, err := trustFilePath()
+	if err != nil {
+		m.invalidateTrustCache()
+		store.err = err
+		return store
+	}
+	store.path = path
+
+	if inside, err := PathIsInside(m.root, path); err != nil {
+		m.invalidateTrustCache()
+		store.err = fmt.Errorf("could not tell whether the authorization file %s lies inside %s: %w",
+			path, m.root, err)
+		return store
+	} else if inside {
+		m.invalidateTrustCache()
+		store.err = fmt.Errorf("the authorization file %s lies inside the repository %s; "+
+			"an authorization a checked-out tree can write is not an authorization, so it was not read",
+			path, m.root)
+		return store
+	}
+
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		m.invalidateTrustCache()
+		if !os.IsNotExist(statErr) {
+			store.err = fmt.Errorf("reading the authorization file %s: %w", path, statErr)
+		}
+		return store
+	}
+	if !info.Mode().IsRegular() {
+		m.invalidateTrustCache()
+		store.err = fmt.Errorf("reading the authorization file %s: not a regular file (%s)", path, info.Mode().Type())
+		return store
+	}
+
+	key := buildTrustCacheKey(path, envList, info)
+	if key.hasInode {
+		m.trustCacheMu.Lock()
+		if m.trustCache.valid && m.trustCache.key == key {
+			cached := m.trustCache.store
+			m.trustCacheMu.Unlock()
+			return cached
+		}
+		m.trustCacheMu.Unlock()
+	}
+
+	data, fdInfo, readErr := readTrustFileWithInfo(path)
+	m.trustFileReads.Add(1)
+	if readErr != nil {
+		m.invalidateTrustCache()
+		if !os.IsNotExist(readErr) {
+			store.err = fmt.Errorf("reading the authorization file %s: %w", path, readErr)
+		}
+		return store
+	}
+	var tf TrustFile
+	if err := json.Unmarshal(data, &tf); err != nil {
+		m.invalidateTrustCache()
+		store.err = fmt.Errorf("parsing the authorization file %s: %w", path, err)
+		return store
+	}
+	for _, entry := range tf.Authorized {
+		if fp := strings.ToLower(strings.TrimSpace(entry.Fingerprint)); fp != "" {
+			store.fingerprints[fp] = struct{}{}
+		}
+	}
+
+	fdKey := buildTrustCacheKey(path, envList, fdInfo)
+	if fdKey.hasInode {
+		m.trustCacheMu.Lock()
+		m.trustCache = trustCacheEntry{
+			valid: true,
+			key:   fdKey,
+			store: store,
+		}
+		m.trustCacheMu.Unlock()
+	}
+	return store
+}
+
+func (m *Manager) trustFileReadCount() int64 {
+	return m.trustFileReads.Load()
 }
 
 func trustFilePath() (string, error) {
@@ -517,7 +661,7 @@ func (m *Manager) readTrust() trustStore {
 	if m.trustLoader != nil {
 		return m.trustLoader(m.root)
 	}
-	return loadTrustStore(m.root)
+	return m.loadTrustStoreCached()
 }
 
 // authKind is why authorizeWith refused, for a caller that has to tell the
@@ -667,6 +811,11 @@ type Manager struct {
 	closed bool
 	// flights is the connection in progress for each server name. See Client.
 	flights map[string]*flight
+
+	// trustCache caches parsed mcp-trust.json data keyed by stat metadata.
+	trustCacheMu   sync.Mutex
+	trustCache     trustCacheEntry
+	trustFileReads atomic.Int64
 }
 
 // flight is one connection being made. Callers that arrive while it is in
@@ -1564,7 +1713,7 @@ func (m *Manager) BeginSurvey() *Survey {
 }
 
 // maxConcurrentSurveys bounds how many servers a survey starts at once.
-const maxConcurrentSurveys = 8
+const maxConcurrentSurveys = 4
 
 // startable reports whether name is registered and passes authorization under
 // this survey's read.
@@ -1605,6 +1754,18 @@ func (s *Survey) staticTools(name string) ([]Tool, bool) {
 func (s *Survey) ServesStatically(name string) bool {
 	_, ok := s.staticTools(name)
 	return ok
+}
+
+// StaticTools returns a copy of the tool list declared in an authorized plugin
+// manifest for name, without spawning any server process.
+func (s *Survey) StaticTools(name string) ([]Tool, bool) {
+	list, ok := s.staticTools(name)
+	if !ok {
+		return nil, false
+	}
+	out := make([]Tool, len(list))
+	copy(out, list)
+	return out, true
 }
 
 // NeedsGate reports whether surveying name would reach a process: it can start

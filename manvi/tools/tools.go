@@ -403,6 +403,39 @@ func (r *Registry) Register(t Tool) error {
 	return nil
 }
 
+// RegisterOrUpdateMCP installs or updates a dynamically discovered MCP tool.
+// It refuses to overwrite non-MCP tools or any of the four static MCP
+// compatibility meta-tools, and preserves active state across re-syncs.
+func (r *Registry) RegisterOrUpdateMCP(t Tool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t.Schema.Name == "" {
+		return fmt.Errorf("tools: tool has no name")
+	}
+	if t.Handler == nil {
+		return fmt.Errorf("tools: %q has no handler", t.Schema.Name)
+	}
+	if t.Group != GroupMCP {
+		return fmt.Errorf("tools: %q is not in group %q", t.Schema.Name, GroupMCP)
+	}
+	switch t.Schema.Name {
+	case "mcp_list_tools", "mcp_call_tool", "mcp_list_resources", "mcp_read_resource":
+		return fmt.Errorf("tools: %q is a built-in MCP meta-tool and cannot be overwritten", t.Schema.Name)
+	}
+	if existing, dup := r.tools[t.Schema.Name]; dup {
+		if existing.Group != GroupMCP {
+			return fmt.Errorf("tools: %q is already registered in group %q", t.Schema.Name, existing.Group)
+		}
+		r.tools[t.Schema.Name] = t
+		return nil
+	}
+	r.tools[t.Schema.Name] = t
+	if r.dynamicMode && (!t.Extended || t.Group == GroupCore) {
+		r.active[t.Schema.Name] = true
+	}
+	return nil
+}
+
 // EnableDynamic turns on dynamic tool activation mode and activates the initial set of tools.
 // If initial is empty, defaults to activating all non-extended (or GroupCore) tools.
 func (r *Registry) EnableDynamic(initial ...string) {

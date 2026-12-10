@@ -228,6 +228,7 @@ func (r *Registry) Register(reg *tools.Registry) error {
 			return err
 		}
 	}
+	r.registerStaticMCPTools(reg)
 	return nil
 }
 
@@ -774,7 +775,14 @@ func (r *Registry) activateTools(ctx context.Context, call tools.Call) tools.Res
 	if reg == nil {
 		return unavailable("tool activation", errors.New("tool registry not attached"))
 	}
-	activated, err := reg.Activate(args.Tools...)
+	targets, refused, err := r.lazySyncMCPTargets(ctx, reg, args.Tools)
+	if refused != nil {
+		return *refused
+	}
+	if err != nil {
+		return tools.Errorf("activation failed: %v", err)
+	}
+	activated, err := reg.Activate(targets...)
 	if err != nil {
 		return tools.Errorf("activation failed: %v", err)
 	}
