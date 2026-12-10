@@ -359,7 +359,10 @@ func (r *Registry) adminDirs(ctx context.Context) (gitDirs, error) {
 			return gitDirs{}, fmt.Errorf("git named an object format this guard does not know: %q", lines[2])
 		}
 		switch strings.TrimSpace(lines[3]) {
-		case "files":
+		// A git before 2.45 does not fail on --show-ref-format: rev-parse echoes
+		// an option it does not know back as an argument and exits 0. Such a
+		// git has no reftable repositories, so the echo means the files backend.
+		case "files", "--show-ref-format":
 		case "reftable":
 			dirs.reftable = true
 		default:
