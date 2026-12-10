@@ -37,6 +37,17 @@ type SearchBounder interface {
 type Provider struct {
 	Inner  llm.Provider
 	Ledger *Ledger
+	// Pricer supplies per-model prices when non-nil, overriding any Pricer
+	// implemented by Inner. When nil, Inner.(Pricer) is used.
+	Pricer Pricer
+}
+
+func (p *Provider) pricer() (Pricer, bool) {
+	if p.Pricer != nil {
+		return p.Pricer, true
+	}
+	pricer, ok := p.Inner.(Pricer)
+	return pricer, ok
 }
 
 func (p *Provider) Name() string                                   { return p.Inner.Name() }
@@ -145,7 +156,7 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 	if !ok || !gated.AttemptGateSupported() {
 		return requestLimits{}, fmt.Errorf("budget: provider %s does not route every attempt through the admission gate", p.Inner.Name())
 	}
-	pricer, ok := p.Inner.(Pricer)
+	pricer, ok := p.pricer()
 	if !ok {
 		return requestLimits{}, fmt.Errorf("budget: provider %s publishes no prices", p.Inner.Name())
 	}
@@ -153,8 +164,11 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 	if !ok {
 		return requestLimits{}, fmt.Errorf("budget: no price for %s model %q; it cannot be metered", p.Inner.Name(), req.Model)
 	}
+	if err := prices.Validate(); err != nil {
+		return requestLimits{}, fmt.Errorf("budget: invalid price for %s model %q: %w", p.Inner.Name(), req.Model, err)
+	}
 	capability, ok := p.Inner.Capability(req.Model)
-	if !ok || capability.ContextWindow <= 0 || capability.MaxOutputTokens <= 0 {
+	if !ok || capability.ContextWindow <= 0 {
 		return requestLimits{}, fmt.Errorf("budget: %s model %q has no known limits to bound a reservation", p.Inner.Name(), req.Model)
 	}
 	outputBound := capability.MaxOutputTokens
@@ -162,6 +176,9 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 		outputBound = reporter.AppliedMaxTokens(req)
 	} else if req.MaxTokens > 0 {
 		outputBound = req.MaxTokens
+	}
+	if outputBound <= 0 {
+		return requestLimits{}, fmt.Errorf("budget: %s model %q has no known limits to bound a reservation", p.Inner.Name(), req.Model)
 	}
 	searches := 0
 	if bounder, ok := p.Inner.(SearchBounder); ok {
@@ -211,10 +228,11 @@ func (p *Provider) Estimate(req llm.Request) (int64, error) {
 	return limits.reserve(len(body))
 }
 
-// PriceOf forwards the inner provider's price table, so metering a provider
-// never hides what its usage costs from anything pricing it afterwards.
+// PriceOf forwards the active price table (Pricer when set, otherwise the
+// inner provider's Pricer), so metering a provider never hides what its usage
+// costs from anything pricing it afterwards.
 func (p *Provider) PriceOf(model string) (Prices, bool) {
-	pricer, ok := p.Inner.(Pricer)
+	pricer, ok := p.pricer()
 	if !ok {
 		return Prices{}, false
 	}

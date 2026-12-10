@@ -61,3 +61,19 @@ func (a *Adapter) Capability(model string) (llm.Capability, bool) { return Capab
 func (a *Adapter) ReplayableOn(fromModel, toModel string) bool {
 	return ReplayableOn(fromModel, toModel)
 }
+
+// AttemptGateSupported declares that every xAI chat-completions attempt,
+// retries included, goes through the shared transport admission gate:
+// openaicompat.Adapter.Stream's only HTTP call is client.PostStream.
+func (*Adapter) AttemptGateSupported() bool { return true }
+
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. 500, 502, 503,
+// and 504 are excluded because they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 422, 429:
+		return true
+	}
+	return false
+}

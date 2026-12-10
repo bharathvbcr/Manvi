@@ -409,6 +409,7 @@ type stream struct {
 	order []*callAccumulator
 
 	usage      llm.Usage
+	promptSeen bool
 	stopReason llm.StopReason
 	// completed is set by interaction.completed, the event that carries the
 	// interaction's final status and usage. With the `done` event it is one of
@@ -845,7 +846,29 @@ func (s *stream) decodedBytes() int {
 	return total
 }
 
+func (s *stream) recordUsage(u *wireEventUsage) {
+	if u == nil {
+		return
+	}
+	if u.TotalInputTokens > 0 {
+		s.usage.InputTokens = u.TotalInputTokens
+		s.promptSeen = true
+	}
+	if u.TotalOutputTokens > 0 {
+		s.usage.OutputTokens = u.TotalOutputTokens
+	}
+	if u.ThoughtTokens > 0 {
+		s.usage.ReasoningTokens = u.ThoughtTokens
+	}
+	if u.TotalCachedTokens > 0 {
+		s.usage.CacheReadTokens = u.TotalCachedTokens
+	}
+}
+
 func (s *stream) apply(kind string, ev wireEvent) (llm.Chunk, bool, error) {
+	if ev.Interaction != nil {
+		s.recordUsage(ev.Interaction.Usage)
+	}
 	if ev.Error != nil {
 		// status first, code as the fallback, and the parenthesis omitted
 		// entirely when neither is set — the same order errorInFrame uses, so
@@ -869,12 +892,6 @@ func (s *stream) apply(kind string, ev wireEvent) (llm.Chunk, bool, error) {
 		if ev.Interaction != nil {
 			if err := failedStatus(ev.Interaction.Status); err != nil {
 				return llm.Chunk{}, false, err
-			}
-			if u := ev.Interaction.Usage; u != nil {
-				s.usage.InputTokens = u.TotalInputTokens
-				s.usage.OutputTokens = u.TotalOutputTokens
-				s.usage.ReasoningTokens = u.ThoughtTokens
-				s.usage.CacheReadTokens = u.TotalCachedTokens
 			}
 			s.stopReason = mapStatus(ev.Interaction.Status)
 		}
@@ -1427,6 +1444,14 @@ func (s *stream) Close() error {
 	return s.sse.Close()
 }
 
+// UsageSoFar reports the usage seen so far, answering budget.UsageReporter.
+// The prompt counts are authoritative once an interaction frame carrying
+// total_input_tokens has arrived; output may still be incomplete on a stream
+// cut short, so the caller bounds output separately.
+func (s *stream) UsageSoFar() (llm.Usage, bool) {
+	return s.usage, s.promptSeen
+}
+
 var errStreamClosed = errors.New("gemini: stream is closed")
 
 // fail records err as the stream's failure and discards any chunks the failed
@@ -1472,3 +1497,17 @@ func (a *Adapter) ReplayableOn(fromModel, toModel string) bool {
 // AttemptGateSupported declares that every Interactions HTTP attempt uses the
 // shared transport admission gate, including retries and streaming preflight.
 func (*Adapter) AttemptGateSupported() bool { return true }
+
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. Each status
+// here is a pre-execution refusal — invalid request (400), unauthenticated
+// (401), billing (402), forbidden (403), not found (404), payload too large
+// (413), or rate limited (429). 500, 502, 503, and 504 are excluded because
+// they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 429:
+		return true
+	}
+	return false
+}

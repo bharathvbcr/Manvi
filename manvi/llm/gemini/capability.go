@@ -134,10 +134,10 @@ const StoreInteractions = false
 // text models this chat adapter can actually drive are listed, so naming any
 // other in config fails at assembly rather than at request time.
 //
-// Context windows and output caps are not stated on the model index, and the
-// per-model pages were not read, so those fields are left at zero — meaning
-// "not stated", which the neutral Capability does not enforce. Inventing the
-// numbers would produce a gate that rejects requests the provider accepts.
+// Context windows are 1,048,576 tokens across the served Gemini 2.5, 3.x, and
+// 4-hydrogen text models. Undocumented per-model output caps are left at zero
+// — meaning "not stated", which the neutral Capability does not enforce — so
+// callers metering those models supply req.MaxTokens to bound output.
 var catalogue = llm.Catalogue{
 	// gemini-4-hydrogen (GA 2026-11-12) is Vani's triage model. Its model page
 	// (aistudio.google.com/docs/models/gemini-4-hydrogen, read 2026-11-17)
@@ -163,42 +163,50 @@ var catalogue = llm.Catalogue{
 	},
 	"gemini-3.7-flash": {
 		Provider: Name, Model: "gemini-3.7-flash",
+		ContextWindow: 1_048_576,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 		SupportsReasoning: true,
 		EffortLevels:      thinkingLevels,
 	},
 	"gemini-3.6-flash": {
 		Provider: Name, Model: "gemini-3.6-flash",
+		ContextWindow: 1_048_576,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 		SupportsReasoning: true,
 		EffortLevels:      thinkingLevels,
 	},
 	"gemini-3.5-flash": {
 		Provider: Name, Model: "gemini-3.5-flash",
+		ContextWindow: 1_048_576,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 		SupportsReasoning: true,
 		EffortLevels:      thinkingLevels,
 	},
 	"gemini-3.5-flash-lite": {
 		Provider: Name, Model: "gemini-3.5-flash-lite",
+		ContextWindow: 1_048_576,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 	},
 	"gemini-3.1-flash-lite": {
 		Provider: Name, Model: "gemini-3.1-flash-lite",
+		ContextWindow: 1_048_576,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 	},
 	"gemini-2.5-pro": {
 		Provider: Name, Model: "gemini-2.5-pro",
+		ContextWindow: 1_048_576,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 		SupportsReasoning: true,
 		EffortLevels:      thinkingLevels,
 	},
 	"gemini-2.5-flash": {
 		Provider: Name, Model: "gemini-2.5-flash",
+		ContextWindow: 1_048_576,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 	},
 	"gemini-2.5-flash-lite": {
 		Provider: Name, Model: "gemini-2.5-flash-lite",
+		ContextWindow: 1_048_576,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 	},
 }

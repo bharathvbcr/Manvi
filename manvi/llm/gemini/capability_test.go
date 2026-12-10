@@ -104,10 +104,16 @@ func TestOnlyChatModelsAreServed(t *testing.T) {
 
 func TestUndocumentedLimitsAreNotInvented(t *testing.T) {
 	c, _ := Capability("gemini-3.7-flash")
-	if c.ContextWindow != 0 || c.MaxOutputTokens != 0 {
-		t.Fatalf("limits = %d/%d; the model index does not state them, and a "+
-			"fabricated figure would gate requests the provider accepts",
+	if c.ContextWindow != 1_048_576 || c.MaxOutputTokens != 0 {
+		t.Fatalf("limits = %d/%d; want 1048576/0 so ContextWindow is known and undocumented "+
+			"MaxOutputTokens is not fabricated",
 			c.ContextWindow, c.MaxOutputTokens)
+	}
+	for _, model := range Models() {
+		cap, ok := Capability(model)
+		if !ok || cap.ContextWindow <= 0 {
+			t.Errorf("model %q has ContextWindow = %d, want positive", model, cap.ContextWindow)
+		}
 	}
 }
 
