@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -103,7 +103,7 @@ func TestGateRefusesPromptInputsUnderEveryPosture(t *testing.T) {
 		if err := reg.LoadConfig(map[string]string{flags.HarnessPosture: posture}); err != nil {
 			t.Fatal(err)
 		}
-		g, err := gate.New(reg, t.TempDir(), nil)
+		g, err := gate.New(testPolicySettings{reg: reg}, t.TempDir(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

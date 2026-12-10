@@ -16,7 +16,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
@@ -47,7 +46,10 @@ func (r *Registry) resolvePath(path string) (string, error) {
 	}
 
 	normalized, _ := policy.NormalizeRepoPath(r.deps.Root, path)
-	hardRules, _, err := flags.EffectiveHardRules(r.deps.Gate.Flags)
+	if r.deps.Gate == nil || r.deps.Gate.Settings == nil {
+		return "", fmt.Errorf("path %q is outside the repository", path)
+	}
+	hardRules, _, err := r.deps.Gate.Settings.HardRules()
 	if err != nil {
 		// An unreadable setting is not permission. The containment stands.
 		return "", fmt.Errorf("path %q is outside the repository, and the hard-rules setting could not be read: %w", path, err)

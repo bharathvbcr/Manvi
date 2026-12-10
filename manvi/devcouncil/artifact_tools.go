@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -107,14 +107,14 @@ func (r *Registry) authoriseArtifactWrite(ctx context.Context, verb string) (pol
 		Target:   artifactDir,
 		Degraded: []string{artifactStoreScope},
 	}
-	if r.deps.Gate == nil || r.deps.Gate.Flags == nil {
+	if r.deps.Gate == nil || r.deps.Gate.Settings == nil {
 		// The mode could not be resolved, so it cannot have said "off". A
 		// demotion that could not be checked must never resolve the same way as
 		// one that was checked and applied.
 		res := r.refusal(d)
 		return d, &res
 	}
-	mode, origin, err := flags.EffectiveGateMode(r.deps.Gate.Flags, flags.PolicyFileMode)
+	mode, origin, err := r.deps.Gate.Settings.FileMode()
 	if err != nil {
 		res := unavailable("the file gate mode", err)
 		return d, &res

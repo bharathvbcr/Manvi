@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -183,7 +183,7 @@ func TestZadv_w24vb_MergedParentToolsAreNotWorktreeRootedReaders(t *testing.T) {
 	}
 	cfg := runtime.runner.cfg
 	parentGate := cfg.native.Gate()
-	wtGate := &gate.Gate{Flags: parentGate.Flags, Ledger: parentGate.Ledger, Root: repo, Subsystems: parentGate.Subsystems, Matcher: parentGate.Matcher}
+	wtGate := &gate.Gate{Settings: parentGate.Settings, Ledger: parentGate.Ledger, Root: repo, Subsystems: parentGate.Subsystems, Matcher: parentGate.Matcher}
 	wtNative, err := cfg.native.ForWorktree(repo, wtGate, warmMapClient(repo), grepClient(repo))
 	if err != nil {
 		t.Fatal(err)

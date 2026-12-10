@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -35,12 +35,12 @@ func (f *fixture) secondSession(t *testing.T) *fixture {
 	if err := regFlags.LoadConfig(map[string]string{flags.HarnessPosture: flags.PostureStrict}); err != nil {
 		t.Fatal(err)
 	}
-	g, err := gate.New(regFlags, f.root, nil)
+	g, err := gate.New(testPolicySettings{reg: regFlags}, f.root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	reg, err := New(Deps{
-		Store: client, Gate: g, Root: f.root, LeaseTTL: 10 * time.Minute,
+		Store: client, Flags: regFlags, Gate: g, Root: f.root, LeaseTTL: 10 * time.Minute,
 		VerifierBinary: testsupport.DCVerify(t),
 		Grep:           dcgrep.New(testsupport.DCGrep(t), f.root),
 	})

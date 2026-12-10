@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/grants"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -29,6 +29,85 @@ import (
 // neighbour rule differently by construction, and `manvi check PATH` was built
 // here while the write it was predicting was judged there — a prediction from a
 // gate that is not the one deciding is not a prediction.
+// gatePolicySettings adapts Manvi's full *flags.Registry to DevCouncil's narrow
+// 12-key gate.PolicySettings contract.
+type gatePolicySettings struct {
+	reg *flags.Registry
+}
+
+func (a gatePolicySettings) Posture() (string, error) {
+	v, _, err := a.reg.String(flags.HarnessPosture)
+	return v, err
+}
+
+func (a gatePolicySettings) FileMode() (string, string, error) {
+	m, origin, err := flags.EffectiveGateMode(a.reg, flags.PolicyFileMode)
+	return m, string(origin), err
+}
+
+func (a gatePolicySettings) CommandMode() (string, string, error) {
+	m, origin, err := flags.EffectiveGateMode(a.reg, flags.PolicyCommandMode)
+	return m, string(origin), err
+}
+
+func (a gatePolicySettings) HardRules() (bool, string, error) {
+	on, origin, err := flags.EffectiveHardRules(a.reg)
+	return on, string(origin), err
+}
+
+func (a gatePolicySettings) AllowNeighbors() (bool, error) {
+	v, _, err := a.reg.Bool(flags.PolicyNeighborScope)
+	return v, err
+}
+
+func (a gatePolicySettings) AllowSameDir() (bool, error) {
+	v, _, err := a.reg.Bool(flags.PolicyScopeSameDir)
+	return v, err
+}
+
+func (a gatePolicySettings) GrantsEnabled() (bool, error) {
+	v, _, err := a.reg.Bool(flags.GrantsEnabled)
+	return v, err
+}
+
+func (a gatePolicySettings) GrantsAgentEnabled() (bool, error) {
+	v, _, err := a.reg.Bool(flags.GrantsAgentEnabled)
+	return v, err
+}
+
+func (a gatePolicySettings) GrantsRequireReason() (bool, error) {
+	v, _, err := a.reg.Bool(flags.GrantsRequireReason)
+	return v, err
+}
+
+func (a gatePolicySettings) GrantsAgentMaxTTL() (time.Duration, error) {
+	v, _, err := a.reg.Duration(flags.GrantsAgentMaxTTL)
+	return v, err
+}
+
+func (a gatePolicySettings) GrantsHumanMaxTTL() (time.Duration, error) {
+	v, _, err := a.reg.Duration(flags.GrantsHumanMaxTTL)
+	return v, err
+}
+
+func (a gatePolicySettings) GrantsAgentCommands() (bool, error) {
+	v, _, err := a.reg.Bool(flags.GrantsAgentCommands)
+	return v, err
+}
+
+func (a gatePolicySettings) Weakened() []gate.WeakenedSetting {
+	weak := a.reg.Weakened()
+	out := make([]gate.WeakenedSetting, 0, len(weak))
+	for _, v := range weak {
+		out = append(out, gate.WeakenedSetting{
+			Key:    v.Key,
+			Value:  v.Raw,
+			Origin: string(v.Origin),
+		})
+	}
+	return out
+}
+
 func buildGate(reg *flags.Registry) (*gate.Gate, *repomap.Map, error) {
 	root := projectRoot()
 	// One repo-navigation service, three consumers: the gate's neighbour rule,
@@ -50,7 +129,7 @@ func buildGate(reg *flags.Registry) (*gate.Gate, *repomap.Map, error) {
 	if m != nil {
 		subsystems = m
 	}
-	g, err := gate.New(reg, root, subsystems)
+	g, err := gate.New(gatePolicySettings{reg: reg}, root, subsystems)
 	if err != nil {
 		return nil, nil, err
 	}

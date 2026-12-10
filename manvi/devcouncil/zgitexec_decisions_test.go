@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 )
 
 // These tests pin two owner/Fable decisions recorded in gitSpec's comment

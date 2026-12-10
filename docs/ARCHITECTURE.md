@@ -373,6 +373,7 @@ Manvi/
 │   ├── credentials/           # Credential detection & terminal scrubber
 │   ├── devcouncil/            # Native tool implementations & TUI escalation
 │   ├── fetch/                 # Bounded https documentation lookup & egress policy
+│   ├── flags/                 # Settings catalog, origin tracking & postures
 │   ├── gorules/               # Ruleguard custom static invariants
 │   ├── gussetcheck/           # Gusset engine availability & cgo verification
 │   ├── harness/               # Harness spec validation & role limits
@@ -407,7 +408,6 @@ Manvi/
 ├── ../DevCouncil/backend/go_orchestrator/  # SIBLING checkout (not in this repo): Go packages imported via manvi/go.mod
 │   ├── dc/                    # Domain types & IPC clients (dcgrep, dcverify, devmap, store)
 │   ├── durablelog/            # Redacted, bounded, 7-day file log for `manvi serve` (see `manvi logs`)
-│   ├── flags/                 # Settings catalog, origin tracking & postures
 │   ├── fnmatch/               # Go fnmatch glob engine
 │   ├── gate/                  # Composite policy & override gate
 │   ├── grants/                # Human & agent grant ledger

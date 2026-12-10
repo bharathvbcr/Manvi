@@ -35,6 +35,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/fetch"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -56,6 +57,7 @@ type Deps struct {
 	// Only exec_command is contained; the verify command is the operator's own.
 	ExecContainment string
 	Store           *store.Client
+	Flags           *flags.Registry
 	Gate            *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
@@ -628,10 +630,10 @@ func okDegraded(payload map[string]any, notes []string) tools.Result {
 // That is the caller's job, and for anything that suppresses a check it is not
 // optional — see runRigor.
 func (r *Registry) settingOn(key string, whenUnknown bool) bool {
-	if r.deps.Gate == nil || r.deps.Gate.Flags == nil {
+	if r.deps.Flags == nil {
 		return whenUnknown
 	}
-	on, _, err := r.deps.Gate.Flags.Bool(key)
+	on, _, err := r.deps.Flags.Bool(key)
 	if err != nil {
 		return whenUnknown
 	}

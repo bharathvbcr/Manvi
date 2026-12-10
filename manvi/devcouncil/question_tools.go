@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -248,10 +248,10 @@ func (r *Registry) pairingEnabled() (bool, string) {
 }
 
 func (r *Registry) postureIsYolo() bool {
-	if r.deps.Gate == nil || r.deps.Gate.Flags == nil {
+	if r.deps.Gate == nil || r.deps.Gate.Settings == nil {
 		return false
 	}
-	p, _, err := r.deps.Gate.Flags.String(flags.HarnessPosture)
+	p, err := r.deps.Gate.Settings.Posture()
 	return err == nil && p == flags.PostureYolo
 }
 

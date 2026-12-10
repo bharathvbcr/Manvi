@@ -630,7 +630,7 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		}
 		parentGate := cfg.native.Gate()
 		wtGate := &gate.Gate{
-			Flags:                 parentGate.Flags,
+			Settings:              parentGate.Settings,
 			Ledger:                parentGate.Ledger,
 			Root:                  wtRoot,
 			Subsystems:            parentGate.Subsystems,

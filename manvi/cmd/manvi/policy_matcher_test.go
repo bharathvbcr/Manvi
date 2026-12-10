@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 )
 
 // fnmatch is the one matcher policy decisions are made with (DevCouncil's

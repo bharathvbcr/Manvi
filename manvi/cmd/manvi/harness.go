@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -90,6 +90,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 
 	native, err := devcouncil.New(devcouncil.Deps{
 		Store:          storeClient(),
+		Flags:          reg,
 		Gate:           g,
 		Root:           root,
 		LeaseTTL:       15 * time.Minute,

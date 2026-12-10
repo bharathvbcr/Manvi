@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 )
 
@@ -37,7 +37,7 @@ func TestAgentSkillAuthoringByPosture(t *testing.T) {
 				if err := regFlags.LoadConfig(map[string]string{flags.HarnessPosture: posture}); err != nil {
 					t.Fatal(err)
 				}
-				g, err := gate.New(regFlags, f.root, nil)
+				g, err := gate.New(testPolicySettings{reg: regFlags}, f.root, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

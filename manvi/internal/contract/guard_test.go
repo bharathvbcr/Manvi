@@ -18,7 +18,7 @@ const moduleRoot = "../.."
 // flagsModulePath is where the catalogue lives after Phase 7 moved the flags
 // package into DevCouncil's go_orchestrator. Readers remain in this module; the
 // declaration does not.
-const flagsModulePath = "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+const flagsModulePath = "github.com/bharathvbcr/Manvi/manvi/flags"
 
 // Allowlists excuse a declaration that is genuinely not meant to be read yet.
 //
@@ -79,32 +79,11 @@ func findings(t *testing.T) []Finding {
 	return all
 }
 
-// harnessAndFlags resolves the catalogue path and every go_orchestrator package
-// that still holds production readers for those flags after Phase 7 moved the
-// catalogue out of this module. Manvi remains the primary tree; the extras are
-// only the declaration site and its cross-module readers.
+// harnessAndFlags resolves the catalogue path inside this module.
 func harnessAndFlags(t *testing.T) (catalogFile string, extraRoots []string) {
 	t.Helper()
-	catalog, flagsRoot := flagsCatalog(t)
-	extraRoots = []string{flagsRoot}
-	for _, pkg := range []string{
-		"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate",
-		"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/cmd/devcouncil",
-	} {
-		cmd := exec.CommandContext(context.Background(), "go", "list", "-f", "{{.Dir}}", pkg)
-		cmd.Dir = moduleRoot
-		out, err := cmd.Output()
-		if err != nil {
-			var stderr []byte
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				stderr = ee.Stderr
-			}
-			t.Fatalf("resolving %s via go list: %v\n%s%s", pkg, err, out, stderr)
-		}
-		extraRoots = append(extraRoots, string(bytes.TrimSpace(out)))
-	}
-	return catalog, extraRoots
+	catalog, _ := flagsCatalog(t)
+	return catalog, nil
 }
 
 // TestNoDeclaredCapabilityIsInert is the guard.
