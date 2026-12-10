@@ -182,7 +182,10 @@ func TestEvictIdleDeactivatesUnusedExtendedGroupsAndAllowsReactivation(t *testin
 
 	// Turn 3: use nav tool so nav stays fresh, subagent stays at lastUsed=1.
 	r.SetTurn(3)
-	res := r.Run(context.Background(), Call{ID: "c1", Name: "a_nav_graph"})
+	res, err := r.Run(context.Background(), Call{ID: "c1", Name: "a_nav_graph"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 	if res.IsError {
 		t.Fatalf("nav tool failed: %s", res.Text)
 	}

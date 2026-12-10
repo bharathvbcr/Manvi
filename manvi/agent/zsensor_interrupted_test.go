@@ -114,7 +114,8 @@ func (s cancelingStream) Response() (llm.Response, error) {
 }
 
 // Cancelled after the last response and before the checkpoint: the cancel branch
-// in closeOrBounce, which ends the turn with context.Canceled.
+// in closeOrBounce, which marks the checkpoint missed and ends the turn with
+// context.Canceled.
 func TestACancelBeforeTheCheckpointIsNotTheNoCheckVerdict(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

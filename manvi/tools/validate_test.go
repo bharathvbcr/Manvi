@@ -115,7 +115,10 @@ func TestDispatchValidatesSchemaAndFormatsErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			before := called
-			res := reg.Run(context.Background(), Call{ID: "c1", Name: "write_doc", Arguments: json.RawMessage(tc.args)})
+			res, err := reg.Run(context.Background(), Call{ID: "c1", Name: "write_doc", Arguments: json.RawMessage(tc.args)})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
 			if !res.IsError {
 				t.Fatalf("got IsError=false, want true; text=%q", res.Text)
 			}
@@ -140,7 +143,10 @@ func TestDispatchValidatesSchemaAndFormatsErrors(t *testing.T) {
 	}
 
 	// Valid empty string content must pass.
-	res := reg.Run(context.Background(), Call{ID: "c2", Name: "write_doc", Arguments: json.RawMessage(`{"path":"a.go","content":""}`)})
+	res, err := reg.Run(context.Background(), Call{ID: "c2", Name: "write_doc", Arguments: json.RawMessage(`{"path":"a.go","content":""}`)})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 	if res.IsError {
 		t.Fatalf("empty string content was rejected: %s", res.Text)
 	}
@@ -181,7 +187,10 @@ func TestDispatchStrictJSONDecodingAndParameterlessTools(t *testing.T) {
 
 	// Empty and whitespace arguments are treated as {} for parameterless tools.
 	for _, raw := range []json.RawMessage{nil, json.RawMessage(""), json.RawMessage("   "), json.RawMessage("{}")} {
-		res := reg.Run(context.Background(), Call{ID: "c1", Name: "ping", Arguments: raw})
+		res, err := reg.Run(context.Background(), Call{ID: "c1", Name: "ping", Arguments: raw})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
 		if res.IsError {
 			t.Fatalf("ping(%q) failed: %s", string(raw), res.Text)
 		}
@@ -204,7 +213,10 @@ func TestDispatchStrictJSONDecodingAndParameterlessTools(t *testing.T) {
 	}
 	for _, tc := range bad {
 		before := called
-		res := reg.Run(context.Background(), Call{ID: "c2", Name: tc.tool, Arguments: json.RawMessage(tc.raw)})
+		res, err := reg.Run(context.Background(), Call{ID: "c2", Name: tc.tool, Arguments: json.RawMessage(tc.raw)})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
 		if !res.IsError || res.Blocked || res.Rule != "" {
 			t.Errorf("%s(%s): got IsError=%v Blocked=%v Rule=%q text=%q", tc.tool, tc.raw, res.IsError, res.Blocked, res.Rule, res.Text)
 		}
@@ -250,22 +262,22 @@ func TestRegisterAndEnforceComplexJSONSchemaKeywords(t *testing.T) {
 	}
 
 	// Fails pattern in $defs.
-	if res := reg.Run(context.Background(), Call{ID: "1", Name: "advanced", Arguments: json.RawMessage(`{"id":"1","tag":"BAD_TAG"}`)}); !res.IsError {
+	if res, err := reg.Run(context.Background(), Call{ID: "1", Name: "advanced", Arguments: json.RawMessage(`{"id":"1","tag":"BAD_TAG"}`)}); err != nil || !res.IsError {
 		t.Fatalf("pattern mismatch was accepted")
 	}
 	// Fails oneOf (both id and slug given).
-	if res := reg.Run(context.Background(), Call{ID: "2", Name: "advanced", Arguments: json.RawMessage(`{"id":"1","slug":"a"}`)}); !res.IsError {
+	if res, err := reg.Run(context.Background(), Call{ID: "2", Name: "advanced", Arguments: json.RawMessage(`{"id":"1","slug":"a"}`)}); err != nil || !res.IsError {
 		t.Fatalf("oneOf violation (both) was accepted")
 	}
 	// Fails oneOf (neither given).
-	if res := reg.Run(context.Background(), Call{ID: "3", Name: "advanced", Arguments: json.RawMessage(`{"tag":"ok-1"}`)}); !res.IsError {
+	if res, err := reg.Run(context.Background(), Call{ID: "3", Name: "advanced", Arguments: json.RawMessage(`{"tag":"ok-1"}`)}); err != nil || !res.IsError {
 		t.Fatalf("oneOf violation (neither) was accepted")
 	}
 	if called != 0 {
 		t.Fatalf("handler ran %d times on invalid calls", called)
 	}
 	// Valid call passes.
-	if res := reg.Run(context.Background(), Call{ID: "4", Name: "advanced", Arguments: json.RawMessage(`{"slug":"my-item","tag":"v1-beta"}`)}); res.IsError {
+	if res, err := reg.Run(context.Background(), Call{ID: "4", Name: "advanced", Arguments: json.RawMessage(`{"slug":"my-item","tag":"v1-beta"}`)}); err != nil || res.IsError {
 		t.Fatalf("valid advanced call failed: %s", res.Text)
 	}
 	if called != 1 {

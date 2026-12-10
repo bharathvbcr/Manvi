@@ -11,11 +11,15 @@ import (
 )
 
 func callRaw(f *fixture, name, raw string) tools.Result {
-	return f.pipe.Run(context.Background(), tools.Call{
+	res, err := f.pipe.Run(context.Background(), tools.Call{
 		ID:        "c1",
 		Name:      name,
 		Arguments: json.RawMessage(raw),
 	})
+	if err != nil {
+		f.t.Fatalf("%s: %v", name, err)
+	}
+	return res
 }
 
 func TestDecodeStrictValidation(t *testing.T) {

@@ -123,11 +123,14 @@ func TestBootWorkspaceHarnessRootsArtifactsMCPSubsystemsAndDoesNotLeakSkills(t *
 			parentCore, wh.core.artifacts)
 	}
 	wantArtifactPath := filepath.Join(wt, ".devcouncil", "artifacts", "wt-plan")
-	res := wh.pipeline.Run(context.Background(), tools.Call{
+	res, err := wh.pipeline.Run(context.Background(), tools.Call{
 		ID:        "art-1",
 		Name:      "devcouncil_create_artifact",
 		Arguments: json.RawMessage(`{"type":"plan","name":"wt-plan","content":"worktree artifact"}`),
 	})
+	if err != nil {
+		t.Fatalf("create_artifact: %v", err)
+	}
 	if res.IsError {
 		// Container overlayfs refuses treefile hard-link verification, but the
 		// error still names the exact target path the store attempted to write.

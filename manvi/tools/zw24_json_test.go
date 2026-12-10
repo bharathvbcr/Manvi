@@ -19,7 +19,10 @@ func TestAThirdPartyJSONResultStaysJSONAndStaysInert(t *testing.T) {
 	}
 	// Pretty-printed with carriage returns, as a server written for Windows might.
 	doc = []byte("{\r\n  " + string(doc[1:len(doc)-1]) + "\r\n}")
-	got := w23Registry(t, "mcp_json", true, string(doc)).Run(context.Background(), Call{ID: "1", Name: "mcp_json", Arguments: []byte(`{}`)})
+	got, err := w23Registry(t, "mcp_json", true, string(doc)).Run(context.Background(), Call{ID: "1", Name: "mcp_json", Arguments: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if strings.ContainsRune(got.Text, '\r') {
 		t.Fatalf("a live carriage return reached the result: %q", got.Text)
 	}

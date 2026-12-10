@@ -257,7 +257,11 @@ func TestWriteMutationsDoNotBlockOnDevMapAndDeduplicatePerPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return f.pipe.Run(ctx, tools.Call{ID: "c1", Name: name, Arguments: raw})
+		res, err := f.pipe.Run(ctx, tools.Call{ID: "c1", Name: name, Arguments: raw})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return res
 	}
 
 	start := time.Now()

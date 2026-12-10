@@ -54,11 +54,14 @@ func TestBatchStrictDecoding(t *testing.T) {
 
 	t.Run("trailing token rejected directly", func(t *testing.T) {
 		h := build(t, []replay.Turn{textTurn("done")}, nil)
-		res := h.loop.runBatch(context.Background(), &Outcome{}, &stepTally{}, llm.ToolCallBlock{
+		res, err := h.loop.runBatch(context.Background(), &Outcome{}, &stepTally{}, llm.ToolCallBlock{
 			ID:        "b1",
 			Name:      tools.BatchToolName,
 			Arguments: []byte(`{"calls":[{"tool":"look"}]} {}`),
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !res.IsError || res.Blocked {
 			t.Fatalf("expected IsError=true, Blocked=false; got IsError=%v Blocked=%v text=%q", res.IsError, res.Blocked, res.Text)
 		}
@@ -100,11 +103,14 @@ func TestScriptStrictDecoding(t *testing.T) {
 
 	t.Run("trailing token rejected directly", func(t *testing.T) {
 		h := build(t, []replay.Turn{textTurn("done")}, nil)
-		res := h.loop.runScript(context.Background(), &Outcome{}, &stepTally{}, llm.ToolCallBlock{
+		res, err := h.loop.runScript(context.Background(), &Outcome{}, &stepTally{}, llm.ToolCallBlock{
 			ID:        "s1",
 			Name:      tools.ScriptToolName,
 			Arguments: []byte(`{"script":"print(1)"} {}`),
 		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		if !res.IsError || res.Blocked {
 			t.Fatalf("expected IsError=true, Blocked=false; got IsError=%v Blocked=%v text=%q", res.IsError, res.Blocked, res.Text)
 		}

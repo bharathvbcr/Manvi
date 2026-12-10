@@ -188,11 +188,15 @@ func TestWriteAndPatchFileSchemaValidationPreventsDataLoss(t *testing.T) {
 	assertUnchanged(t, "write_file with text alias")
 
 	// 3. write_file with null content
-	res = f.pipe.Run(context.Background(), tools.Call{
+	var err error
+	res, err = f.pipe.Run(context.Background(), tools.Call{
 		ID:        "w-null",
 		Name:      "devcouncil_write_file",
 		Arguments: json.RawMessage(`{"path":"keep.txt","content":null}`),
 	})
+	if err != nil {
+		t.Fatalf("write_file with null content: %v", err)
+	}
 	if !res.IsError || res.Blocked || res.Rule != "" {
 		t.Fatalf("write_file with null content: got IsError=%v Blocked=%v Rule=%q text=%q", res.IsError, res.Blocked, res.Rule, res.Text)
 	}
@@ -322,11 +326,14 @@ func TestNativeToolsRejectAliasedMissingDuplicateNullAndOutOfBoundsArgs(t *testi
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := f.pipe.Run(context.Background(), tools.Call{
+			res, err := f.pipe.Run(context.Background(), tools.Call{
 				ID:        "c1",
 				Name:      tc.tool,
 				Arguments: json.RawMessage(tc.raw),
 			})
+			if err != nil {
+				t.Fatalf("%s: %v", tc.tool, err)
+			}
 			if !res.IsError {
 				t.Fatalf("%s(%s): got IsError=false, text=%q", tc.tool, tc.raw, res.Text)
 			}

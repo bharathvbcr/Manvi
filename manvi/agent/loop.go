@@ -1558,7 +1558,17 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		if refused {
 			tally.serialRefused = true
 		} else {
-			result = l.runCall(ctx, out, &tally, call)
+			var err error
+			result, err = l.runCall(ctx, out, &tally, call)
+			if err != nil {
+				if hasToolResult(result) {
+					out.ToolCalls++
+					if recErr := l.recordCall(out, call, result); recErr != nil {
+						return tally, recErr
+					}
+				}
+				return tally, err
+			}
 			if single {
 				result = l.noteSerialLookup(result)
 			}
@@ -1575,9 +1585,18 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 	return tally, nil
 }
 
+// hasToolResult reports whether a tools.Result carries output, policy state, or
+// recorded writes from a handler that ran, as opposed to the zero Result
+// returned when a call was cancelled before execution.
+func hasToolResult(r tools.Result) bool {
+	return r.Text != "" || len(r.Content) > 0 || r.IsError || len(r.Wrote) > 0 ||
+		r.Rule != "" || r.GrantID != "" || r.Demoted != "" || r.Widened != "" ||
+		len(r.Degraded) > 0 || r.Blocked || r.PipelinePanic != ""
+}
+
 // runCall runs one tool call, or refuses it because the turn is going in
 // circles, and returns the result the model will be shown.
-func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
 	var result tools.Result
 	repeat := l.repeats.seen(call.Name, call.Arguments)
 	switch {
@@ -1675,24 +1694,31 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		// Expanded here, not in a handler: every inner call has to pass the
 		// same offered-set, repeat and accounting path as a top-level one,
 		// and those live on the loop. See batch.go.
-		result = l.runBatch(ctx, out, tally, call)
+		return l.runBatch(ctx, out, tally, call)
 
 	case call.Name == tools.ScriptToolName:
 		// Expanded here for the same reason as the batch: every call the
 		// script makes passes the loop's own admission and accounting.
-		result = l.runScript(ctx, out, tally, call)
+		return l.runScript(ctx, out, tally, call)
 
 	default:
 		// The view carries the budget-aware output cap; deferred-shown tells
 		// handlers the loop commits Result.OnShown itself (recordCall queues
 		// it on pendingShown) once the model receives the answer uncompacted.
 		callCtx := tools.WithView(tools.WithDeferredShown(ctx), tools.View{MaxBytes: l.toolResultCapBytes()})
-		result = l.tools.Run(callCtx, tools.Call{
+		var err error
+		result, err = l.tools.Run(callCtx, tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
+		if err != nil {
+			if hasToolResult(result) {
+				l.account(out, tally, call.Name, result)
+			}
+			return result, err
+		}
 		l.account(out, tally, call.Name, result)
 	}
-	return result
+	return result, nil
 }
 
 // account folds one call that actually ran into the step's tally and the

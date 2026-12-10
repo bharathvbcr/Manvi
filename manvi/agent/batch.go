@@ -81,6 +81,7 @@ type batchSlot struct {
 	limit   int
 	ran     bool
 	result  tools.Result
+	err     error
 }
 
 // decodeStrictArgs decodes a tool call's JSON arguments into dst, requiring a
@@ -94,18 +95,18 @@ func decodeStrictArgs(raw []byte, dst any) error {
 	return json.Unmarshal(trimmed, dst, json.RejectUnknownMembers(true))
 }
 
-func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
 	if invalid := l.tools.ValidateCall(tools.BatchToolName, []byte(call.Arguments)); invalid != nil {
-		return *invalid
+		return *invalid, nil
 	}
 	var args struct {
 		Calls []batchItem `json:"calls"`
 	}
 	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
-		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
+		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err), nil
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {
-		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls))
+		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls)), nil
 	}
 
 	// Admission is serial and in order, because the repeat ledger and the
@@ -136,17 +137,18 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
-				slot.result = tools.Errorf("not run: %v", ctx.Err())
+				slot.err = ctx.Err()
 				return
 			}
 			defer func() { <-sem }()
 			if ctx.Err() != nil {
 				slot.result = tools.Errorf("not run: %v", ctx.Err())
+				slot.err = ctx.Err()
 				return
 			}
 			slot.ran = true
 			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil, DeferCap: true}
-			slot.result = l.tools.Run(tools.WithView(ctx, view),
+			slot.result, slot.err = l.tools.Run(tools.WithView(ctx, view),
 				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
 		}(slot)
 	}
@@ -158,17 +160,27 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
 	remaining := min(maxBatchBytes, l.toolResultCapBytes())
 	var shown []func()
+	var firstErr error
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
 			fmt.Fprintf(&text, " — refused, not run\n%s\n", slot.refusal)
 			continue
 		}
+		if slot.err != nil {
+			if firstErr == nil {
+				firstErr = slot.err
+			}
+			if !hasToolResult(slot.result) {
+				fmt.Fprintf(&text, " — error\nnot run: %v\n", slot.err)
+				continue
+			}
+		}
 		if slot.ran {
 			out.ToolCalls++
 			l.account(out, tally, slot.item.Tool, slot.result)
 			if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
-				return tools.Errorf("recording batch call %d: %v", i+1, err)
+				return tools.Errorf("recording batch call %d: %v", i+1, err), nil
 			}
 		}
 		if slot.result.IsError {
@@ -183,9 +195,12 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		// the batch was not cancelled, and deferred onto the batch result's
 		// OnShown so the loop commits it only once the model actually
 		// receives the batch result uncompacted.
-		if ctx.Err() == nil && whole && !slot.result.IsError && slot.result.OnShown != nil {
+		if ctx.Err() == nil && slot.err == nil && whole && !slot.result.IsError && slot.result.OnShown != nil {
 			shown = append(shown, slot.result.OnShown)
 		}
+	}
+	if firstErr != nil {
+		return tools.Result{Text: text.String(), IsError: true}, firstErr
 	}
 	res := tools.Result{Text: text.String()}
 	if len(shown) > 0 {
@@ -195,7 +210,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			}
 		}
 	}
-	return res
+	return res, nil
 }
 
 // SerialLookups is what the loop does about consecutive steps that each made a

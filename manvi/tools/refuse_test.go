@@ -68,7 +68,10 @@ func TestRunScrubsAndEscapesDenialReasons(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := reg.Run(context.Background(), Call{ID: "c1", Name: "mcp_survey"})
+	got, err := reg.Run(context.Background(), Call{ID: "c1", Name: "mcp_survey"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 	if len(got.Denials) != 1 {
 		t.Fatalf("Denials len = %d, want 1", len(got.Denials))
 	}

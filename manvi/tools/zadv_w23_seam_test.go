@@ -19,7 +19,8 @@ func zadvSeamRegistry(t *testing.T, name string, thirdParty bool, h Handler) *Re
 }
 
 func zadvRun(r *Registry, name string) Result {
-	return r.Run(context.Background(), Call{ID: "1", Name: name, Arguments: []byte(`{}`)})
+	res, _ := r.Run(context.Background(), Call{ID: "1", Name: name, Arguments: []byte(`{}`)})
+	return res
 }
 
 func zadvLive(s string) bool {

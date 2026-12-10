@@ -68,8 +68,8 @@ func TestSessionWithoutSkillsHasNeitherTheToolNorTheSection(t *testing.T) {
 	if surfaceHasSkillTool(pipeline) {
 		t.Fatalf("a repository with no skills was offered %s", skillToolName)
 	}
-	if res := pipeline.Run(context.Background(), tools.Call{ID: "c", Name: skillToolName, Arguments: []byte(`{"name":"x"}`)}); !res.IsError || !strings.Contains(res.Text, "unknown tool") {
-		t.Fatalf("calling the absent tool = %v %q, want an unknown-tool error", res.IsError, res.Text)
+	if res, err := pipeline.Run(context.Background(), tools.Call{ID: "c", Name: skillToolName, Arguments: []byte(`{"name":"x"}`)}); err != nil || !res.IsError || !strings.Contains(res.Text, "unknown tool") {
+		t.Fatalf("calling the absent tool = err=%v %v %q, want an unknown-tool error", err, res.IsError, res.Text)
 	}
 
 	src, notices := skillsForPrompt(context.Background(), native, 4096)

@@ -36,7 +36,10 @@ func TestPostExecuteTruncatesTextWithHeadTailAndClearsOnShown(t *testing.T) {
 
 	const capBytes = 2048
 	ctx := WithView(context.Background(), View{MaxBytes: capBytes})
-	res := r.Run(ctx, Call{ID: "c1", Name: "devcouncil_read_file"})
+	res, err := r.Run(ctx, Call{ID: "c1", Name: "devcouncil_read_file"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 
 	if res.IsError {
 		t.Fatalf("unexpected error: %s", res.Text)
@@ -81,7 +84,10 @@ func TestPostExecuteTruncatesMultiByteTextOnRuneBoundary(t *testing.T) {
 	}
 
 	const capBytes = 512
-	res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "mcp_query"})
+	res, err := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "mcp_query"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 	if res.IsError {
 		t.Fatalf("unexpected error: %s", res.Text)
 	}
@@ -124,7 +130,10 @@ func TestPostExecuteTruncatesContentBlocksPreservingImagesAndExclusion(t *testin
 	}
 
 	const capBytes = 1024
-	res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "mcp_rich"})
+	res, err := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "mcp_rich"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 	if res.IsError {
 		t.Fatalf("unexpected error: %s", res.Text)
 	}
@@ -174,7 +183,10 @@ func TestPostExecuteKeepsUntruncatedResultAndOnShownIntact(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res := r.Run(WithView(context.Background(), View{MaxBytes: 4096}), Call{ID: "c1", Name: "small"})
+	res, err := r.Run(WithView(context.Background(), View{MaxBytes: 4096}), Call{ID: "c1", Name: "small"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 	if res.IsError || res.Text != "hello world" {
 		t.Fatalf("unexpected result: %+v", res)
 	}
@@ -203,7 +215,10 @@ func TestPostExecuteScrubsAndEscapesAfterTruncation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res := r.Run(WithView(context.Background(), View{MaxBytes: 1024}), Call{ID: "c1", Name: "third_party_tool"})
+	res, err := r.Run(WithView(context.Background(), View{MaxBytes: 1024}), Call{ID: "c1", Name: "third_party_tool"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 	if res.IsError {
 		t.Fatalf("unexpected error: %s", res.Text)
 	}

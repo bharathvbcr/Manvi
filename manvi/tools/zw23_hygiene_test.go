@@ -25,7 +25,10 @@ func w23Registry(t *testing.T, name string, thirdParty bool, text string) *Regis
 // made visible, at the one seam every result passes through.
 func TestAThirdPartyResultIsEscapedAtTheSeam(t *testing.T) {
 	const hostile = "see evil\u202egpj.exe and \x1b[2J"
-	got := w23Registry(t, "mcp_x", true, hostile).Run(context.Background(), Call{ID: "1", Name: "mcp_x", Arguments: []byte(`{}`)})
+	got, err := w23Registry(t, "mcp_x", true, hostile).Run(context.Background(), Call{ID: "1", Name: "mcp_x", Arguments: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if strings.ContainsRune(got.Text, '\u202e') || strings.ContainsRune(got.Text, 0x1b) {
 		t.Fatalf("a live override or escape sequence reached the result: %q", got.Text)
 	}
@@ -38,7 +41,10 @@ func TestAThirdPartyResultIsEscapedAtTheSeam(t *testing.T) {
 // read legitimately returns what is in the file.
 func TestAFirstPartyResultIsNotRewritten(t *testing.T) {
 	const own = "a\x1b[0m\u200db"
-	got := w23Registry(t, "read_thing", false, own).Run(context.Background(), Call{ID: "1", Name: "read_thing", Arguments: []byte(`{}`)})
+	got, err := w23Registry(t, "read_thing", false, own).Run(context.Background(), Call{ID: "1", Name: "read_thing", Arguments: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if got.Text != own {
 		t.Fatalf("a first-party result was rewritten: %q", got.Text)
 	}

@@ -615,9 +615,12 @@ func (s *tuiSession) release(ctx context.Context) error {
 	if s.native.Session().TaskID == "" {
 		return nil
 	}
-	result := s.pipeline.Run(ctx, tools.Call{
+	result, err := s.pipeline.Run(ctx, tools.Call{
 		ID: "shutdown", Name: "devcouncil_release_task", Arguments: []byte(`{}`),
 	})
+	if err != nil {
+		return err
+	}
 	if result.IsError {
 		return errors.New(result.Text)
 	}

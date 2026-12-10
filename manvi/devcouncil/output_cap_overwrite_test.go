@@ -40,11 +40,11 @@ func TestTruncatedReadRefusesOverwriteWhileUntruncatedReadAllowsIt(t *testing.T)
 
 	// 1. Truncated read: small View.MaxBytes triggers PostExecute truncation.
 	smallViewCtx := tools.WithView(context.Background(), tools.View{MaxBytes: 2048})
-	truncatedRead := f.pipe.Run(smallViewCtx, tools.Call{
+	truncatedRead, err := f.pipe.Run(smallViewCtx, tools.Call{
 		ID: "r1", Name: "devcouncil_read_file", Arguments: readArgs,
 	})
-	if truncatedRead.IsError {
-		t.Fatalf("truncated read errored: %s", truncatedRead.Text)
+	if err != nil || truncatedRead.IsError {
+		t.Fatalf("truncated read errored: err=%v text=%s", err, truncatedRead.Text)
 	}
 	if len(truncatedRead.Text) > 2048 {
 		t.Errorf("truncated read len = %d, want <= 2048", len(truncatedRead.Text))
@@ -71,11 +71,11 @@ func TestTruncatedReadRefusesOverwriteWhileUntruncatedReadAllowsIt(t *testing.T)
 	// 2. Untruncated read: generous View.MaxBytes keeps the answer whole and
 	// preserves Result.OnShown; invoking it marks the file inspected.
 	largeViewCtx := tools.WithView(context.Background(), tools.View{MaxBytes: 256 << 10})
-	wholeRead := f.pipe.Run(largeViewCtx, tools.Call{
+	wholeRead, err := f.pipe.Run(largeViewCtx, tools.Call{
 		ID: "r2", Name: "devcouncil_read_file", Arguments: readArgs,
 	})
-	if wholeRead.IsError {
-		t.Fatalf("untruncated read errored: %s", wholeRead.Text)
+	if err != nil || wholeRead.IsError {
+		t.Fatalf("untruncated read errored: err=%v text=%s", err, wholeRead.Text)
 	}
 	if wholeRead.OnShown == nil {
 		t.Fatal("untruncated read under View did not populate Result.OnShown")

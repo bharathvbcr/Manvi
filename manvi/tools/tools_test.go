@@ -54,7 +54,7 @@ func TestAToolBodyRunsExactlyOncePerCall(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			r.Run(context.Background(), Call{ID: "1", Name: "probe"})
+			_, _ = r.Run(context.Background(), Call{ID: "1", Name: "probe"})
 			if got := calls.Load(); got != 1 {
 				t.Fatalf("the tool body ran %d times, want exactly 1", got)
 			}
@@ -76,7 +76,10 @@ func TestPreExecuteShortCircuitSkipsTheBody(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	res := r.Run(context.Background(), Call{ID: "1", Name: "probe"})
+	res, err := r.Run(context.Background(), Call{ID: "1", Name: "probe"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if calls.Load() != 0 {
 		t.Fatal("a short-circuited call must not reach the tool body")
 	}
@@ -89,7 +92,10 @@ func TestPreExecuteShortCircuitSkipsTheBody(t *testing.T) {
 // exist, and the turn continues rather than the process failing.
 func TestUnknownToolIsAnErrorResult(t *testing.T) {
 	r, _ := registryWith(t, func(ctx context.Context, c Call) Result { return Result{} })
-	res := r.Run(context.Background(), Call{ID: "1", Name: "nope"})
+	res, err := r.Run(context.Background(), Call{ID: "1", Name: "nope"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if !res.IsError || !strings.Contains(res.Text, "nope") {
 		t.Fatalf("result = %+v, want an error naming the unknown tool", res)
 	}

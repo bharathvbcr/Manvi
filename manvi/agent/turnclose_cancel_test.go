@@ -451,3 +451,104 @@ func TestCancelDuringBatchSkipsUnstartedSlotsAndOnShown(t *testing.T) {
 	}
 	requireBalanced(t, h.log)
 }
+
+func TestCancelDuringFirstToolNearCompactionThreshold(t *testing.T) {
+	twoCalls := replay.Turn{
+		Chunks: []llm.Chunk{
+			{Kind: llm.ChunkToolCallStart, ToolCallID: "call-1", ToolName: "first"},
+			{Kind: llm.ChunkToolCallStart, ToolCallID: "call-2", ToolName: "second"},
+		},
+		Message: llm.Message{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "call-1", Name: "first", Arguments: json.RawMessage(`{}`)},
+				llm.ToolCallBlock{ID: "call-2", Name: "second", Arguments: json.RawMessage(`{}`)},
+			},
+		},
+		StopReason: llm.StopToolUse,
+		Usage:      llm.Usage{InputTokens: 20, OutputTokens: 8},
+	}
+	h := overflowLoop(t, 200, []replay.Turn{twoCalls, textTurn("done")})
+	// Seed prior history under the compaction threshold on step 1, so step 1
+	// does not compact, while adding first's large result would cross the
+	// threshold if the loop entered step 2.
+	logHistory(t, h, overflowMessages(10000, false))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	secondCalls := 0
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "first"},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			cancel()
+			return tools.Result{Text: strings.Repeat("partial output line\n", 600)}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "second"},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			secondCalls++
+			return tools.Result{Text: "should not run"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cp := &countingProvider{Provider: h.loop.cfg.Provider}
+	h.loop.cfg.Provider = cp
+
+	_, err := h.loop.Run(ctx, userMsg("go"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", err)
+	}
+	if secondCalls != 0 {
+		t.Fatalf("second tool ran %d times after cancel, want 0", secondCalls)
+	}
+	if got := cp.streams.Load(); got != 1 {
+		t.Fatalf("Provider.Stream calls = %d, want 1", got)
+	}
+	if got := countEvents(h, session.StepStart); got != 1 {
+		t.Fatalf("StepStart events = %d, want 1", got)
+	}
+	if got := countEvents(h, session.ToolResultCompacted); got != 0 {
+		t.Fatalf("ToolResultCompacted events = %d, want 0", got)
+	}
+	requireBalanced(t, h.log)
+	results := requireEveryCallAnsweredOnce(t, h.log, 3)
+	if !results["call-2"].IsError || answerText(results["call-2"]) != unwoundCallText {
+		t.Fatalf("call-2 result = %+v, want unwoundCallText error", results["call-2"])
+	}
+}
+
+func TestCancelDuringToolOnFinalBudgetedStep(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h := build(t, []replay.Turn{
+		toolTurn("call-1", "work", `{}`),
+		textTurn("done"),
+	}, func(c *Config) {
+		c.MaxSteps = 1
+	})
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "work"},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			cancel()
+			return tools.Result{Text: "partial"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(ctx, userMsg("go"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", err)
+	}
+	if out.TruncatedBySteps {
+		t.Fatal("TruncatedBySteps = true, want false on cancelled final step")
+	}
+	requireBalanced(t, h.log)
+}
