@@ -2,9 +2,13 @@ package devcouncil
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
@@ -16,7 +20,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_list_tools",
 				"List available tools from configured Model Context Protocol (MCP 2.0) servers and Open Plugins.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"}},"required":[]}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"},"include_schemas":{"type":"boolean","description":"include full inputSchema payloads (defaults to true for single-server listings and false for multi-server listings)"}},"required":[]}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,
@@ -88,9 +92,306 @@ func mcpListToolsTarget(server string) string {
 	return fmt.Sprintf("mcp_list_tools %s", server)
 }
 
+// mcpToolIndex caches MCP tool metadata from completed server listings so
+// devcouncil_search_tools can surface known server tools and mcp_call_tool can
+// validate arguments locally against cached InputSchema definitions.
+type mcpToolIndex struct {
+	mu      sync.RWMutex
+	servers map[string][]mcp.Tool
+}
+
+func (idx *mcpToolIndex) recordServer(server string, list []mcp.Tool) {
+	if server == "" {
+		return
+	}
+	copied := make([]mcp.Tool, len(list))
+	for i, t := range list {
+		copied[i] = mcp.Tool{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: append(json.RawMessage(nil), t.InputSchema...),
+			ReadOnly:    t.ReadOnly,
+		}
+	}
+	idx.mu.Lock()
+	if idx.servers == nil {
+		idx.servers = make(map[string][]mcp.Tool)
+	}
+	idx.servers[server] = copied
+	idx.mu.Unlock()
+}
+
+func (idx *mcpToolIndex) lookup(server, tool string) (mcp.Tool, bool) {
+	idx.mu.RLock()
+	list := idx.servers[server]
+	idx.mu.RUnlock()
+	for _, t := range list {
+		if t.Name == tool {
+			return t, true
+		}
+	}
+	return mcp.Tool{}, false
+}
+
+func (idx *mcpToolIndex) snapshot() map[string][]mcp.Tool {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if len(idx.servers) == 0 {
+		return nil
+	}
+	out := make(map[string][]mcp.Tool, len(idx.servers))
+	for server, list := range idx.servers {
+		out[server] = append([]mcp.Tool(nil), list...)
+	}
+	return out
+}
+
+// lookupMCPTool returns the cached MCP tool definition from completed listings
+// or authorized static plugin manifests.
+func (r *Registry) lookupMCPTool(server, tool string) (mcp.Tool, bool) {
+	if t, ok := r.mcpIndex.lookup(server, tool); ok {
+		return t, true
+	}
+	if r.deps.MCP != nil && r.deps.MCP.Enabled() {
+		for _, entry := range r.deps.MCP.StaticServerTools() {
+			if entry.Server != server {
+				continue
+			}
+			for _, t := range entry.Tools {
+				if t.Name == tool {
+					return t, true
+				}
+			}
+		}
+	}
+	return mcp.Tool{}, false
+}
+
+// searchMCPTools searches authorized static plugin manifests and cached live
+// server listings, labelling each match with its target server name.
+func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.ToolSummary {
+	// Respect sub-agent tool boundaries: if mcp_call_tool is not registered on
+	// the dispatching registry, do not advertise MCP server tools.
+	var mcpCallActive bool
+	hasMCPCall := false
+	for _, s := range reg.Search("mcp_call_tool") {
+		if s.Name == "mcp_call_tool" {
+			hasMCPCall = true
+			mcpCallActive = s.Active
+			break
+		}
+	}
+	if !hasMCPCall {
+		return nil
+	}
+
+	merged := make(map[string][]mcp.Tool)
+	if r.deps.MCP != nil && r.deps.MCP.Enabled() {
+		for _, entry := range r.deps.MCP.StaticServerTools() {
+			if len(entry.Tools) > 0 {
+				merged[entry.Server] = entry.Tools
+			}
+		}
+	}
+	for server, list := range r.mcpIndex.snapshot() {
+		merged[server] = list
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+
+	servers := make([]string, 0, len(merged))
+	for server := range merged {
+		servers = append(servers, server)
+	}
+	sort.Strings(servers)
+
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []tools.ToolSummary
+	for _, server := range servers {
+		serverLower := strings.ToLower(server)
+		list := append([]mcp.Tool(nil), merged[server]...)
+		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+		for _, t := range list {
+			if q == "" ||
+				strings.Contains(strings.ToLower(t.Name), q) ||
+				strings.Contains(serverLower, q) ||
+				strings.Contains(strings.ToLower(t.Description), q) ||
+				strings.Contains(tools.GroupMCP, q) {
+				out = append(out, tools.ToolSummary{
+					Name:        t.Name,
+					Server:      server,
+					Group:       tools.GroupMCP,
+					Description: t.Description,
+					Active:      mcpCallActive,
+					ReadOnly:    t.ReadOnly,
+					Extended:    true,
+				})
+			}
+		}
+	}
+	return out
+}
+
+// mcpListedTool is the model-facing representation of a tool returned by
+// mcp_list_tools. InputSchema uses omitempty so multi-server listings can omit
+// full schemas by default without emitting "inputSchema":null.
+type mcpListedTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
+	ReadOnly    bool            `json:"readOnly,omitempty"`
+}
+
+type mcpListedServer struct {
+	Server string          `json:"server"`
+	Tools  []mcpListedTool `json:"tools,omitempty"`
+	Error  string          `json:"error,omitempty"`
+	Static bool            `json:"static,omitempty"`
+}
+
+func formatMCPListedTools(list []mcp.Tool, includeSchemas bool) []mcpListedTool {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]mcpListedTool, len(list))
+	for i, t := range list {
+		item := mcpListedTool{
+			Name:        t.Name,
+			Description: t.Description,
+			ReadOnly:    t.ReadOnly,
+		}
+		if includeSchemas && len(t.InputSchema) > 0 {
+			item.InputSchema = t.InputSchema
+		}
+		out[i] = item
+	}
+	return out
+}
+
+// maxMCPListBudget reserves headroom inside maxMCPResultBytes for the degraded
+// note array and any policy demotion suffix appended by annotate.
+const maxMCPListBudget = maxMCPResultBytes - 1024
+
+func buildSingleServerListResult(server string, tList []mcp.Tool, includeSchemas bool) tools.Result {
+	listed := formatMCPListedTools(tList, includeSchemas)
+	payload := map[string]any{
+		"server": server,
+		"tools":  listed,
+	}
+	if data, err := json.Marshal(payload); err == nil && len(data) <= maxMCPResultBytes {
+		return tools.Result{Text: string(data)}
+	}
+
+	stripped := formatMCPListedTools(tList, false)
+	if includeSchemas {
+		note := fmt.Sprintf("mcp_list_tools for %q exceeded the %d-byte budget with schemas; omitted inputSchema payloads",
+			server, maxMCPResultBytes)
+		strippedPayload := map[string]any{
+			"server": server,
+			"tools":  stripped,
+		}
+		res := okDegraded(strippedPayload, []string{note})
+		if !res.IsError && len(res.Text) <= maxMCPListBudget {
+			return res
+		}
+	}
+
+	kept := make([]mcpListedTool, 0, len(stripped))
+	used := len(server) + 64
+	for _, item := range stripped {
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			continue
+		}
+		if used+len(encoded)+1 > maxMCPListBudget {
+			break
+		}
+		kept = append(kept, item)
+		used += len(encoded) + 1
+	}
+	note := fmt.Sprintf("mcp_list_tools for %q exceeded the %d-byte budget; showing %d of %d tools without inputSchema payloads",
+		server, maxMCPResultBytes, len(kept), len(tList))
+	return okDegraded(map[string]any{
+		"server": server,
+		"tools":  kept,
+	}, []string{note})
+}
+
+func buildMultiServerListResult(servers []mcp.ServerTools, includeSchemas bool) tools.Result {
+	formatAll := func(withSchemas bool) []mcpListedServer {
+		out := make([]mcpListedServer, len(servers))
+		for i, s := range servers {
+			out[i] = mcpListedServer{
+				Server: s.Server,
+				Tools:  formatMCPListedTools(s.Tools, withSchemas),
+				Error:  s.Error,
+				Static: s.Static,
+			}
+		}
+		return out
+	}
+
+	listed := formatAll(includeSchemas)
+	payload := map[string]any{"servers": listed}
+	if data, err := json.Marshal(payload); err == nil && len(data) <= maxMCPResultBytes {
+		return tools.Result{Text: string(data)}
+	}
+
+	stripped := formatAll(false)
+	if includeSchemas {
+		note := fmt.Sprintf("mcp_list_tools exceeded the %d-byte budget with schemas; omitted inputSchema payloads (pass server_name with include_schemas: true to inspect one server)",
+			maxMCPResultBytes)
+		res := okDegraded(map[string]any{"servers": stripped}, []string{note})
+		if !res.IsError && len(res.Text) <= maxMCPListBudget {
+			return res
+		}
+	}
+
+	totalTools := 0
+	for _, s := range stripped {
+		totalTools += len(s.Tools)
+	}
+	keptServers := make([]mcpListedServer, 0, len(stripped))
+	shownTools := 0
+	used := 64
+	for _, s := range stripped {
+		entry := mcpListedServer{
+			Server: s.Server,
+			Error:  s.Error,
+			Static: s.Static,
+		}
+		headerBytes, err := json.Marshal(entry)
+		if err != nil {
+			continue
+		}
+		if used+len(headerBytes)+2 > maxMCPListBudget {
+			break
+		}
+		used += len(headerBytes) + 2
+		for _, t := range s.Tools {
+			tb, err := json.Marshal(t)
+			if err != nil {
+				continue
+			}
+			if used+len(tb)+1 > maxMCPListBudget {
+				break
+			}
+			entry.Tools = append(entry.Tools, t)
+			used += len(tb) + 1
+			shownTools++
+		}
+		keptServers = append(keptServers, entry)
+	}
+	note := fmt.Sprintf("mcp_list_tools exceeded the %d-byte budget; showing %d of %d tools across %d of %d servers (pass server_name to inspect one server)",
+		maxMCPResultBytes, shownTools, totalTools, len(keptServers), len(servers))
+	return okDegraded(map[string]any{"servers": keptServers}, []string{note})
+}
+
 func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		ServerName string `json:"server_name,omitempty"`
+		ServerName     string `json:"server_name,omitempty"`
+		IncludeSchemas *bool  `json:"include_schemas,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -135,16 +436,22 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 		if err != nil {
 			return annotate(tools.Errorf("listing tools from %q: %v", args.ServerName, err), decision)
 		}
-		return annotate(ok(map[string]any{
-			"server": args.ServerName,
-			"tools":  tList,
-		}), decision)
+		r.mcpIndex.recordServer(args.ServerName, tList)
+		includeSchemas := true
+		if args.IncludeSchemas != nil {
+			includeSchemas = *args.IncludeSchemas
+		}
+		return annotate(buildSingleServerListResult(args.ServerName, tList, includeSchemas), decision)
 	}
 
 	if err := mgr.Unavailable(); err != nil {
 		return tools.Errorf("listing MCP tools: %v", err)
 	}
-	return r.listAllMCPTools(ctx, mgr)
+	includeSchemas := false
+	if args.IncludeSchemas != nil {
+		includeSchemas = *args.IncludeSchemas
+	}
+	return r.listAllMCPTools(ctx, mgr, includeSchemas)
 }
 
 // listAllMCPTools surveys every server, consulting the gate first for each one
@@ -152,7 +459,7 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 // the refusal as its Error, so it is not mistaken for a server with no tools;
 // the servers that need no process (a manifest's static list) and the ones that
 // cannot start (their own refusal says why) are surveyed as before.
-func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.Result {
+func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager, includeSchemas bool) tools.Result {
 	names := mgr.ServerNames()
 	// One read of the authorization list for the whole survey: the gate is asked
 	// about the servers this read says would start, and the same read decides
@@ -183,6 +490,9 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 	byName := make(map[string]mcp.ServerTools, len(listed))
 	for _, entry := range listed {
 		byName[entry.Server] = entry
+		if entry.Error == "" && !entry.Static {
+			r.mcpIndex.recordServer(entry.Server, entry.Tools)
+		}
 	}
 	servers := make([]mcp.ServerTools, 0, len(names))
 	for _, name := range names {
@@ -193,7 +503,7 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 		servers = append(servers, byName[name])
 	}
 
-	result := ok(map[string]any{"servers": servers})
+	result := buildMultiServerListResult(servers, includeSchemas)
 	for _, decision := range decisions {
 		if !decision.Clean() {
 			// One result, several judgements: it carries the first that was not
@@ -275,42 +585,83 @@ func mcpListResourcesTarget(server string) string {
 	return fmt.Sprintf("mcp_list_resources %s", server)
 }
 
+var mcpURIGateEncoder = strings.NewReplacer(
+	"?", "%3F",
+	"&", "%26",
+	"#", "%23",
+)
+
 func mcpReadResourceTarget(server, uri string) string {
-	return fmt.Sprintf("mcp_read_resource %s %s", server, uri)
+	return fmt.Sprintf("mcp_read_resource %s %s", server, mcpURIGateEncoder.Replace(uri))
 }
 
 // maxMCPResourceURI bounds a URI before it is rendered into a gate target.
 const maxMCPResourceURI = 2048
 
-// checkMCPResourceURI rejects a resource URI that could not be rendered into
-// the gate's target unambiguously.
+// checkMCPResourceURI validates that uri is a bounded RFC 3986 URI that can be
+// rendered into the command gate's target unambiguously after deterministic
+// percent-encoding of ?, &, and #.
 //
 // The URI reaches here either from the model or from a server's own resource
-// listing, so it is attacker-influenced on both routes. The gate splits its
-// subject into a command chain before judging it, so a URI containing ";",
-// "&&", "|", a newline, "$(" or a backtick would be split into parts that were
-// never one operation: the thing judged would not be the thing read. Refusing
-// is the fix; sanitising would leave two spellings of the same read.
-//
-// The accepted set is deliberately narrower than RFC 3986 — no "?", "&", "#",
-// "*", "!", "$", quotes or parentheses — which costs query-string URIs and
-// buys a target that no server-supplied string can restructure. A server that
-// needs one of those characters is a refusal an operator can see and answer,
-// which is the direction this has to fail.
+// listing, so it is attacker-influenced on both routes. RFC 3986 query and
+// fragment delimiters (?, &, #) are accepted and percent-encoded inside
+// mcpReadResourceTarget before Gate.EvaluateCommand sees the target, while
+// whitespace, control characters, malformed percent-escapes, missing schemes,
+// and shell-injection characters (;, |, $, `, quotes, parentheses, globs) are
+// rejected outright.
 func checkMCPResourceURI(uri string) error {
 	if len(uri) > maxMCPResourceURI {
 		return fmt.Errorf("uri is %d bytes, past the %d-byte limit", len(uri), maxMCPResourceURI)
 	}
-	for _, r := range uri {
+	for i := 0; i < len(uri); i++ {
+		c := uri[i]
+		if c <= 0x20 || c >= 0x7f {
+			return fmt.Errorf("uri %q contains non-printable or whitespace byte 0x%02x", uri, c)
+		}
 		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case strings.ContainsRune("_-.:/~%+@,=", r):
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte("_-.:/~%+@,=?&#", c) >= 0:
+			if c == '%' {
+				if i+2 >= len(uri) || !isHexDigit(uri[i+1]) || !isHexDigit(uri[i+2]) {
+					return fmt.Errorf("uri %q contains an invalid percent-encoding at offset %d", uri, i)
+				}
+			}
 		default:
-			return fmt.Errorf("uri %q contains %q; a resource URI is limited to letters, digits, "+
-				"and the characters _-.:/~%%+@,= so it cannot restructure the policy target", uri, r)
+			return fmt.Errorf("uri %q contains %q; a resource URI must be a valid RFC 3986 URI "+
+				"without shell metacharacters", uri, rune(c))
 		}
 	}
+	parsed, err := url.Parse(uri)
+	if err != nil {
+		return fmt.Errorf("uri %q is not a valid RFC 3986 URI: %w", uri, err)
+	}
+	if !isValidURIScheme(parsed.Scheme) {
+		return fmt.Errorf("uri %q must include a valid RFC 3986 scheme", uri)
+	}
 	return nil
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isValidURIScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				return false
+			}
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 // gateMCPAccess runs one MCP operation through the command gate and returns the
@@ -378,6 +729,11 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	// that was never going to reach a server.
 	if err := mgr.Unavailable(); err != nil {
 		return tools.Errorf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
+	}
+	if cached, ok := r.lookupMCPTool(args.ServerName, args.ToolName); ok {
+		if err := validateMCPArguments(cached.InputSchema, args.Arguments); err != nil {
+			return tools.Errorf("invalid arguments for MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
+		}
 	}
 
 	task, refusal := r.authorisingTask(ctx, "calling an MCP tool")

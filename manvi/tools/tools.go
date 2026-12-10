@@ -60,6 +60,7 @@ const (
 // ToolSummary is a compact descriptive summary of a registered tool for discovery.
 type ToolSummary struct {
 	Name        string `json:"name"`
+	Server      string `json:"server,omitempty"`
 	Group       string `json:"group,omitempty"`
 	Description string `json:"description"`
 	Active      bool   `json:"active"`

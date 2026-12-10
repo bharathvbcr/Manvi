@@ -311,7 +311,9 @@ func annotate(result tools.Result, d policy.Decision) tools.Result {
 	result.GrantID = d.GrantID
 	result.GrantedBy = d.GrantedBy
 	result.Demoted = d.Demoted
-	result.Degraded = d.Degraded
+	if len(d.Degraded) > 0 {
+		result.Degraded = append(result.Degraded, d.Degraded...)
+	}
 	result.Widened = d.Widened
 	if d.Demoted != "" {
 		result.Text += fmt.Sprintf("\n[%s would have blocked this: %s — allowed by %s]",
