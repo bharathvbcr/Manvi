@@ -90,6 +90,67 @@ func TestUserMessagesAreNeverTouched(t *testing.T) {
 	}
 }
 
+func TestPrepareHistoryCoalescesAdjacentTextOnlyUserMessages(t *testing.T) {
+	u1 := Message{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "first"}}}
+	u2 := Message{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "second"}}}
+	u3 := Message{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "third"}}}
+
+	out, drops := PrepareHistoryFor([]Message{u1, u2, u3}, silentProvider{name: "local"}, "qwen3")
+	if len(drops) != 0 {
+		t.Fatalf("unexpected drops: %+v", drops)
+	}
+	if len(out) != 1 || out[0].Role != RoleUser {
+		t.Fatalf("expected 1 coalesced user message, got %+v", out)
+	}
+	if len(out[0].Content) != 3 {
+		t.Fatalf("expected 3 text blocks in order, got %d", len(out[0].Content))
+	}
+	for i, want := range []string{"first", "second", "third"} {
+		tb, ok := out[0].Content[i].(TextBlock)
+		if !ok || tb.Text != want {
+			t.Fatalf("block %d = %#v, want TextBlock{%q}", i, out[0].Content[i], want)
+		}
+	}
+	// Original message slice must not be mutated.
+	if len(u1.Content) != 1 {
+		t.Fatalf("coalescing mutated caller's message Content slice: %+v", u1.Content)
+	}
+}
+
+func TestPrepareHistoryDoesNotMergeToolResultsOrImagesIntoUserText(t *testing.T) {
+	toolResult := Message{
+		Role: RoleUser,
+		Content: []ContentBlock{
+			ToolResultBlock{
+				ToolCallID: "call_1",
+				Content:    []ContentBlock{TextBlock{Text: "ok"}},
+			},
+		},
+	}
+	textUser := Message{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "next"}}}
+	imageUser := Message{Role: RoleUser, Content: []ContentBlock{ImageBlock{MediaType: "image/png", Data: []byte{1}}}}
+
+	out, _ := PrepareHistoryFor([]Message{toolResult, textUser, imageUser}, silentProvider{name: "local"}, "qwen3")
+	if len(out) != 3 {
+		t.Fatalf("tool result and image user messages must stay separate, got %d messages", len(out))
+	}
+}
+
+func TestPrepareHistoryPreservesAlternatingHistoryUntouched(t *testing.T) {
+	history := []Message{
+		{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "hello"}}},
+		{Role: RoleAssistant, Content: []ContentBlock{TextBlock{Text: "hi"}}},
+		{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "bye"}}},
+	}
+	out, drops := PrepareHistoryFor(history, silentProvider{name: "anthropic"}, "claude")
+	if len(drops) != 0 {
+		t.Fatalf("unexpected drops: %+v", drops)
+	}
+	if len(out) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(out))
+	}
+}
+
 func TestContentBlockRoundTrip(t *testing.T) {
 	original := Message{
 		Role: RoleAssistant,

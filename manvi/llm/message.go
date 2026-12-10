@@ -400,5 +400,56 @@ func prepareHistory(messages []Message, targetProvider, targetModel string, repl
 			drops = append(drops, drop)
 		}
 	}
-	return out, drops
+	return coalesceUserMessages(out), drops
+}
+
+// isTextOnlyUser reports whether msg is a RoleUser message containing one or
+// more TextBlock items and no other block kinds. Messages carrying
+// ToolResultBlock or ImageBlock items are excluded so OpenAI-compatible wire
+// serialization (which emits tool results as separate role:"tool" messages)
+// and multimodal turns remain intact.
+func isTextOnlyUser(msg Message) bool {
+	if msg.Role != RoleUser || len(msg.Content) == 0 {
+		return false
+	}
+	for _, block := range msg.Content {
+		if _, ok := block.(TextBlock); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// coalesceUserMessages merges consecutive text-only RoleUser messages into a
+// single canonical RoleUser message preserving the original TextBlocks in
+// order. When no adjacent text-only RoleUser messages exist, the slice is
+// returned unchanged so prompt-caching boundaries are preserved.
+func coalesceUserMessages(messages []Message) []Message {
+	hasAdjacent := false
+	for i := 1; i < len(messages); i++ {
+		if isTextOnlyUser(messages[i-1]) && isTextOnlyUser(messages[i]) {
+			hasAdjacent = true
+			break
+		}
+	}
+	if !hasAdjacent {
+		return messages
+	}
+
+	out := make([]Message, 0, len(messages))
+	for _, msg := range messages {
+		if len(out) > 0 && isTextOnlyUser(out[len(out)-1]) && isTextOnlyUser(msg) {
+			prev := out[len(out)-1]
+			merged := make([]ContentBlock, 0, len(prev.Content)+len(msg.Content))
+			merged = append(merged, prev.Content...)
+			merged = append(merged, msg.Content...)
+			out[len(out)-1] = Message{
+				Role:    RoleUser,
+				Content: merged,
+			}
+			continue
+		}
+		out = append(out, msg)
+	}
+	return out
 }
