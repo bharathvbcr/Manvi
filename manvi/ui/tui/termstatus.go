@@ -41,9 +41,10 @@ func (a *App) titleMark() string {
 // What a running turn was last seen doing. "running <tool>" is built where the
 // tool's name arrives.
 const (
-	phaseWorking  = "working"
-	phaseThinking = "thinking"
-	phaseWriting  = "writing"
+	phaseWorking    = "working"
+	phaseThinking   = "thinking"
+	phaseWriting    = "writing"
+	phaseCompacting = "compacting context"
 )
 
 // turnOutcome is how a session's last turn ended, kept until the operator has
@@ -81,7 +82,7 @@ func (v *AgentView) tabState(now time.Time) (tabState, string) {
 	case v.Status.Busy:
 		if !v.lastActivity.IsZero() && now.Sub(v.lastActivity) >= stallWarnSecs*time.Second {
 			// No count of seconds: it would be a new title every second.
-			return tabStalled, "no progress"
+			return tabStalled, "no response"
 		}
 		if v.phase != "" {
 			return tabRunning, v.phase
