@@ -22,7 +22,7 @@ import (
 // point is named in the answer, and asking costs nothing. A model would add
 // latency and a place for the order to drift without adding a signal the table
 // lacks; a host that wants prose can render the signals itself.
-const OpTasksSuggest = "work.tasks.suggest"
+// OpTasksSuggest is generated in idl_gen.go from contracts/serve.openrpc.json.
 
 // The per-run limits. A board over a limit is reported as incomplete, never
 // presented as the whole board.

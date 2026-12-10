@@ -56,32 +56,7 @@ import (
 // has a lane of its own so it does not queue behind a prepare's handshake.
 const opManagedContinue = "work.runs.managed.continue"
 
-// Error codes of work.runs.managed.continue. A host may meet a code it does not
-// know and handles it as a generic failure.
-const (
-	// ErrContinueUnsupported means the provider, or this run's preparation,
-	// cannot take a follow-up turn. Not retryable.
-	ErrContinueUnsupported = "E_CONTINUE_UNSUPPORTED"
-	// ErrTurnInFlight means a turn is running, or the run is not between turns.
-	// Retryable once the status read says parked.
-	ErrTurnInFlight = "E_TURN_IN_FLIGHT"
-	// ErrContinueLimit means the run took all the turns it was prepared for, or
-	// its saved output has no room left for the claim. Not retryable.
-	ErrContinueLimit = "E_CONTINUE_LIMIT"
-	// ErrContinueRate means follow-ups came faster than one per
-	// continueMinInterval. Retryable.
-	ErrContinueRate = "E_CONTINUE_RATE"
-	// ErrContinueUnresolved means a follow-up's delivery cannot be told from a
-	// lost one. It is never resent and the run ends unresolved. Not retryable,
-	// and the same request id answers the same way.
-	ErrContinueUnresolved = "E_CONTINUE_UNRESOLVED"
-	// ErrContinuePending means the wait for the delivery's outcome ran out before
-	// it was known. Retrying with the same request id returns it.
-	ErrContinuePending = "E_CONTINUE_PENDING"
-	// ErrRunEnded means the run no longer takes follow-ups: it ended, was stopped,
-	// or this host does not own it.
-	ErrRunEnded = "E_RUN_ENDED"
-)
+// Error codes of work.runs.managed.continue are generated in idl_gen.go from contracts/serve.openrpc.json.
 
 var (
 	// managedIdleBudget is how long a parked run waits for its next message

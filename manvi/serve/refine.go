@@ -25,7 +25,7 @@ import (
 // returned; the host reviews it and applies what it accepts through the
 // ordinary work.enhancements.accept (fields, and split_ids for new tasks), or
 // rejects it with work.enhancements.dismiss.
-const OpWorkRefine = "work.enhancements.refine"
+// OpWorkRefine is generated in idl_gen.go from contracts/serve.openrpc.json.
 
 // The per-run limits. A refinement over any of them is refused whole rather
 // than truncated, so a reviewer never sees a capped sample presented as the

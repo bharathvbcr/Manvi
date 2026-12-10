@@ -14,24 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 )
 
-// OpWorkAssistComplete is one plain, tool-free model completion for the host's
-// own AI features: explaining a commit, writing a commit message, suggesting a
-// branch name. It is a host operation only: it is registered by WorkbenchModule
-// beside OpWorkRefine, on the host's enhancement selection, and never offered to
-// an agent. It reads and writes no board state and stores nothing.
-//
-// The host never holds the model's credential, so the call is made here, by the
-// provider the selection names and no other. It does not share the enhancement
-// runner's single generation slot: a task enhancement in flight never makes an
-// explain-commit call answer busy.
-const OpWorkAssistComplete = "work.assist.complete"
-
-// ErrProviderAuth answers an assist call the model provider refused because it
-// rejected the credential itself (Anthropic: HTTP 401, a wrong, revoked or
-// disabled key). It is not retryable: the same key fails the same way until it
-// is replaced. A host branches on the code, never on the message, which stays
-// the runner's redacted provider text.
-const ErrProviderAuth = "E_PROVIDER_AUTH"
+// OpWorkAssistComplete and ErrProviderAuth are generated in idl_gen.go from contracts/serve.openrpc.json.
 
 // The per-call limits. A request over any of them is refused whole, never
 // truncated, so the host never sees an answer to a prompt it did not send.

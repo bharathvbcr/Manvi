@@ -21,7 +21,7 @@ import (
 // fields the store already holds, so the same board always yields the same
 // proposal. A person accepts a row before the host writes it, through the
 // existing revision-checked items.put. This op does not write.
-const OpTasksOrganize = "work.tasks.organize"
+// OpTasksOrganize is generated in idl_gen.go from contracts/serve.openrpc.json.
 
 const (
 	// organizePageSize and organizeMaxPages bound one status column's read,

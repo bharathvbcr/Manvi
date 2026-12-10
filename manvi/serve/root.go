@@ -8,12 +8,7 @@ import (
 	"strings"
 )
 
-// ErrBadRoot means a repository root the request named is not usable: not
-// absolute, missing, a symlink, or not the top of a git work tree. It is never
-// retryable, and the server never substitutes its own working directory for
-// it: a sidecar's cwd is wherever its host launched it, so an answer about
-// that directory is an answer about the wrong tree.
-const ErrBadRoot = "E_BAD_ROOT"
+// ErrBadRoot is generated in idl_gen.go from contracts/serve.openrpc.json.
 
 func badRoot(format string, args ...any) *Error {
 	return &Error{Code: ErrBadRoot, Message: fmt.Sprintf(format, args...)}

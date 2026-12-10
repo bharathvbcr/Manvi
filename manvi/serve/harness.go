@@ -35,17 +35,7 @@ import (
 // posture, MCP, verify, fetch or write-exception field is refused by name, an
 // Essential or otherwise reserved section name is refused, and every problem is
 // listed, not the first. A spec is data and is never executed.
-const OpHarnessResolve = "harness.resolve"
-
-// Harness error codes. Both are non-retryable: the same spec fails the same way.
-const (
-	// ErrHarnessRefused means the spec was found or supplied and is refused: it
-	// carries a field a spec may not carry, or fails validation. The message
-	// lists every problem.
-	ErrHarnessRefused = "E_HARNESS_REFUSED"
-	// ErrHarnessNotFound means no spec has that name in the place named.
-	ErrHarnessNotFound = "E_HARNESS_NOT_FOUND"
-)
+// OpHarnessResolve, ErrHarnessRefused, and ErrHarnessNotFound are generated in idl_gen.go from contracts/serve.openrpc.json.
 
 // Harness spec kinds.
 const (

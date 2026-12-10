@@ -52,10 +52,7 @@ import (
 // one that did not.
 
 const (
-	// OpVerifyTask starts, or replays, one verification.
-	OpVerifyTask = "work.verify.task"
-	// OpVerifyGet reads a verification record.
-	OpVerifyGet = "work.verify.get"
+	// OpVerifyTask and OpVerifyGet are generated in idl_gen.go from contracts/serve.openrpc.json.
 
 	// verifyEvidenceType is the dc-store evidence type a record is stored under.
 	// Evidence rows are append-only; the newest row for a request_id is its

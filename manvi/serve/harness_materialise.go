@@ -99,9 +99,7 @@ var recordMu sync.Mutex
 // and the unlink. A test uses it to put another run's write into that window.
 var recordReadHook func()
 
-// ErrHarnessMaterialise is the typed reason a managed run was aborted because
-// its harness could not be written into the checkout, or taken out of it.
-const ErrHarnessMaterialise = "E_HARNESS_MATERIALISE"
+// ErrHarnessMaterialise is generated in idl_gen.go from contracts/serve.openrpc.json.
 
 // errRecordUnusable and errBlockModified are the two restore refusals that leave
 // nothing a later restore could do, so recovery clears the record on them: the
