@@ -444,9 +444,12 @@ func callTool(out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, pi
 		return err
 	}
 
-	result := pipeline.Run(context.Background(), tools.Call{
+	result, err := pipeline.Run(context.Background(), tools.Call{
 		ID: "cli", Name: args[0], Arguments: json.RawMessage(payload),
 	})
+	if err != nil {
+		return err
+	}
 
 	// A tool result is file contents, grep hits, or a command's stdout: bytes
 	// this harness did not write, going to a terminal that executes control

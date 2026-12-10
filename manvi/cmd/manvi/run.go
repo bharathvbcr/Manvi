@@ -273,10 +273,12 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		}
 		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer releaseCancel()
-		result := pipeline.Run(releaseCtx, tools.Call{
+		result, err := pipeline.Run(releaseCtx, tools.Call{
 			ID: "shutdown", Name: "devcouncil_release_task", Arguments: []byte(`{}`),
 		})
-		if result.IsError {
+		if err != nil {
+			_, _ = fmt.Fprintf(notes, "manvi: the lease did not release cleanly: %v\n", err)
+		} else if result.IsError {
 			_, _ = fmt.Fprintf(notes, "manvi: the lease did not release cleanly: %s\n", result.Text)
 		}
 	}()
@@ -663,10 +665,13 @@ func saveSession(notes io.Writer, store *session.Store, id string, log *session.
 }
 
 func checkoutFor(ctx context.Context, pipeline *tools.Registry, task string) error {
-	result := pipeline.Run(ctx, tools.Call{
+	result, err := pipeline.Run(ctx, tools.Call{
 		ID: "checkout", Name: "devcouncil_checkout_task",
 		Arguments: []byte(fmt.Sprintf(`{"task_id":%q}`, task)),
 	})
+	if err != nil {
+		return fmt.Errorf("could not check out %s: %w", task, err)
+	}
 	if result.IsError {
 		return fmt.Errorf("could not check out %s: %s", task, result.Text)
 	}

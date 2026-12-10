@@ -50,11 +50,11 @@ func TestTheAttendedToolSurfacePutsQuestionsToTheOperator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := pipeline.Run(context.Background(), tools.Call{
+	res, err := pipeline.Run(context.Background(), tools.Call{
 		ID: "c1", Name: "devcouncil_ask_question", Arguments: args,
 	})
-	if res.IsError {
-		t.Fatalf("ask question failed: %s", res.Text)
+	if err != nil || res.IsError {
+		t.Fatalf("ask question failed: err=%v text=%s", err, res.Text)
 	}
 	if len(ap.seen) != 1 {
 		t.Fatalf("the operator was asked %d times, want 1: the question never reached them", len(ap.seen))
@@ -99,11 +99,11 @@ func TestAnUnattendedToolSurfaceAttachesNoAsker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := pipeline.Run(context.Background(), tools.Call{
+	res, err := pipeline.Run(context.Background(), tools.Call{
 		ID: "c1", Name: "devcouncil_ask_question", Arguments: args,
 	})
-	if res.IsError {
-		t.Fatalf("ask question failed: %s", res.Text)
+	if err != nil || res.IsError {
+		t.Fatalf("ask question failed: err=%v text=%s", err, res.Text)
 	}
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(res.Text), &payload); err != nil {

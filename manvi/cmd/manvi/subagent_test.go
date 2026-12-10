@@ -91,11 +91,11 @@ func TestAChildToolSurfaceCannotRecurseOrWrite(t *testing.T) {
 		if readOnly.Has(mutating) {
 			t.Errorf("a read-only child can reach %s", mutating)
 		}
-		res := readOnly.Run(context.Background(), tools.Call{
+		res, err := readOnly.Run(context.Background(), tools.Call{
 			ID: "1", Name: mutating, Arguments: []byte(`{}`),
 		})
-		if !res.IsError || !strings.Contains(res.Text, "unknown tool") {
-			t.Errorf("a read-only child ran %s: err=%v %q", mutating, res.IsError, res.Text)
+		if err != nil || !res.IsError || !strings.Contains(res.Text, "unknown tool") {
+			t.Errorf("a read-only child ran %s: err=%v isErr=%v %q", mutating, err, res.IsError, res.Text)
 		}
 	}
 }

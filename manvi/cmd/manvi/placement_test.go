@@ -228,9 +228,9 @@ func TestRoleModelAndPromptReachTheWire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res := pipeline.Run(context.Background(), tools.Call{ID: "c1", Name: "devcouncil_invoke_subagent", Arguments: raw})
-		if res.IsError {
-			t.Fatalf("invoke_subagent: %s", res.Text)
+		res, err := pipeline.Run(context.Background(), tools.Call{ID: "c1", Name: "devcouncil_invoke_subagent", Arguments: raw})
+		if err != nil || res.IsError {
+			t.Fatalf("invoke_subagent: err=%v text=%s", err, res.Text)
 		}
 
 		byModel := map[string]int{}

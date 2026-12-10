@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
@@ -67,24 +68,25 @@ func TestZadv_w24va_ACeilingAfterABounceKeepsTheFailedVerdict(t *testing.T) {
 // the cancellation, and a check that gave up is degraded, not interrupted.
 func TestZadv_w24va_CancelDuringTheCheckKeepsWhatTheCheckConcluded(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		fn   func(cancel context.CancelFunc, e *TurnStopping) error
-		want SensorVerdict
+		name    string
+		fn      func(cancel context.CancelFunc, e *TurnStopping) error
+		want    SensorVerdict
+		wantErr error
 	}{
 		{"concluded passed then cancelled", func(cancel context.CancelFunc, e *TurnStopping) error {
 			e.Verdict = SensorPassed
 			cancel()
 			return nil
-		}, SensorPassed},
+		}, SensorPassed, nil},
 		{"passed with an inject, then cancelled", func(cancel context.CancelFunc, e *TurnStopping) error {
 			e.Verdict, e.Inject = SensorPassed, "one more"
 			cancel()
 			return nil
-		}, SensorPassed},
+		}, SensorPassed, context.Canceled},
 		{"gave up with the context error", func(cancel context.CancelFunc, e *TurnStopping) error {
 			cancel()
 			return context.Canceled
-		}, SensorDegraded},
+		}, SensorDegraded, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := zadvWriteThenText(t, 8)
@@ -92,8 +94,8 @@ func TestZadv_w24va_CancelDuringTheCheckKeepsWhatTheCheckConcluded(t *testing.T)
 			defer cancel()
 			zadvListen(t, h, func(_ context.Context, e *TurnStopping) error { return tc.fn(cancel, e) })
 			out, err := h.loop.Run(ctx, userMsg("go"))
-			if err != nil {
-				t.Fatalf("run: %v", err)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("run err = %v, want %v", err, tc.wantErr)
 			}
 			if out.Sensor != tc.want {
 				t.Fatalf("sensor = %q, want %q", out.Sensor, tc.want)

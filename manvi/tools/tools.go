@@ -833,7 +833,7 @@ func stagePanic(stage string, panicked any) Result {
 }
 
 // Run executes one call through the full pipeline.
-func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
+func (r *Registry) Run(ctx context.Context, call Call) (result Result, err error) {
 	// Approval must examine a snapshot, not caller-owned mutable JSON bytes.
 	call.Arguments = append(json.RawMessage(nil), call.Arguments...)
 	defer func() {
@@ -842,6 +842,7 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 		// fails closed for the same reason they do.
 		if panicked := recover(); panicked != nil {
 			result = stagePanic("tool", panicked)
+			err = nil
 		}
 		// Third-party text is made inert first, so the scrubber below sees what a
 		// reader will see: a credential split by a zero-width joiner is still a
@@ -888,24 +889,25 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 			result.Content = owned
 		}
 	}()
-	if err := ctx.Err(); err != nil {
-		return Errorf("tool cancelled before admission: %v", err)
+	if cerr := ctx.Err(); cerr != nil {
+		return Result{}, cerr
 	}
 
-	pre, err := r.preExecute(ctx, call)
-	if err != nil {
-		return Errorf("tool pipeline: %v", err)
+	pre, preErr := r.preExecute(ctx, call)
+	if preErr != nil {
+		return Errorf("tool pipeline: %v", preErr), nil
 	}
 	if pre.panicked != nil {
-		return stagePanic("pre-execute", pre.panicked)
+		return stagePanic("pre-execute", pre.panicked), nil
 	}
 	// A listener may have rewritten the call — a path normaliser, a scope
 	// clamp — so the rewritten form is what runs and what post-execute sees.
 	call = pre.Call
-	if err := ctx.Err(); err != nil {
-		return Errorf("tool cancelled before execution: %v", err)
+	if cerr := ctx.Err(); cerr != nil {
+		return Result{}, cerr
 	}
 
+	executed := false
 	if pre.Decided != nil {
 		// Short-circuited. The body never runs, and the loop is not told which
 		// listener decided; it only sees the outcome.
@@ -921,24 +923,30 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 			result.Blocked = true
 		}
 	} else {
-		execResult, panicked, err := r.execute(ctx, call)
-		if err != nil {
-			return Errorf("tool pipeline: %v", err)
+		executed = true
+		execResult, panicked, execErr := r.execute(ctx, call)
+		if execErr != nil {
+			return Errorf("tool pipeline: %v", execErr), nil
 		}
 		if panicked != nil {
-			return stagePanic("execute", panicked)
+			return stagePanic("execute", panicked), nil
 		}
 		result = execResult
 	}
 
-	post, panicked, err := r.postExecute(ctx, call, result)
-	if err != nil {
-		return Errorf("tool pipeline: %v", err)
+	post, panicked, postErr := r.postExecute(ctx, call, result)
+	if postErr != nil {
+		return Errorf("tool pipeline: %v", postErr), nil
 	}
 	if panicked != nil {
-		return stagePanic("post-execute", panicked)
+		return stagePanic("post-execute", panicked), nil
 	}
-	return post
+	if executed {
+		if cerr := ctx.Err(); cerr != nil {
+			return post, cerr
+		}
+	}
+	return post, nil
 }
 
 // preExecute runs the approval and policy waterfall, catching a panic rather
@@ -1001,8 +1009,8 @@ func (r *Registry) postExecute(ctx context.Context, call Call, in Result) (out R
 }
 
 func (r *Registry) dispatch(ctx context.Context, call Call) Result {
-	if err := ctx.Err(); err != nil {
-		return Errorf("tool cancelled before dispatch: %v", err)
+	if ctx.Err() != nil {
+		return Result{}
 	}
 	r.mu.RLock()
 	tool, ok := r.tools[call.Name]

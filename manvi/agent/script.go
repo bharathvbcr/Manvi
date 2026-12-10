@@ -105,14 +105,16 @@ var scriptIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // scriptRun is one script's state. Everything but breach is touched only by the
 // goroutine running the interpreter.
 type scriptRun struct {
-	l        *Loop
-	out      *Outcome
-	tally    *stepTally
-	id       llm.CallID
-	maxCalls int
-	calls    int
-	output   strings.Builder
-	fatal    error
+	l         *Loop
+	out       *Outcome
+	tally     *stepTally
+	id        llm.CallID
+	parentCtx context.Context
+	maxCalls  int
+	calls     int
+	output    strings.Builder
+	fatal     error
+	ctxErr    error
 
 	mu     sync.Mutex
 	breach string
@@ -133,37 +135,38 @@ func (r *scriptRun) breached() string {
 	return r.breach
 }
 
-func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
 	var args struct {
 		Script   string `json:"script"`
 		MaxCalls *int   `json:"max_calls"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return tools.Errorf("bad arguments to %s: %v", tools.ScriptToolName, err)
+		return tools.Errorf("bad arguments to %s: %v", tools.ScriptToolName, err), nil
 	}
 	if strings.TrimSpace(args.Script) == "" {
-		return tools.Errorf("%s needs a script", tools.ScriptToolName)
+		return tools.Errorf("%s needs a script", tools.ScriptToolName), nil
 	}
 	if len(args.Script) > tools.MaxScriptBytes {
-		return tools.Errorf("the script is %d bytes; the limit is %d", len(args.Script), tools.MaxScriptBytes)
+		return tools.Errorf("the script is %d bytes; the limit is %d", len(args.Script), tools.MaxScriptBytes), nil
 	}
 	maxCalls := tools.DefaultScriptCalls
 	if args.MaxCalls != nil {
 		maxCalls = *args.MaxCalls
 	}
 	if maxCalls < 1 || maxCalls > tools.MaxScriptCalls {
-		return tools.Errorf("max_calls must be in 1..%d, got %d", tools.MaxScriptCalls, maxCalls)
+		return tools.Errorf("max_calls must be in 1..%d, got %d", tools.MaxScriptCalls, maxCalls), nil
 	}
 
 	// Fail closed: a script that cannot be memory-bounded does not start.
 	baseline, measured := heapSample()
 	if !measured {
-		return tools.Errorf("%s cannot run: the Go runtime does not report %s, so the script's memory bound cannot be enforced", tools.ScriptToolName, heapMetric)
+		return tools.Errorf("%s cannot run: the Go runtime does not report %s, so the script's memory bound cannot be enforced", tools.ScriptToolName, heapMetric), nil
 	}
 
+	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, scriptWallTime)
 	defer cancel()
-	run := &scriptRun{l: l, out: out, tally: tally, id: call.ID, maxCalls: maxCalls}
+	run := &scriptRun{l: l, out: out, tally: tally, id: call.ID, parentCtx: parentCtx, maxCalls: maxCalls}
 
 	thread := &starlark.Thread{Name: tools.ScriptToolName}
 	thread.Print = run.print
@@ -216,7 +219,14 @@ func (l *Loop) runScript(ctx context.Context, out *Outcome, tally *stepTally, ca
 	close(done)
 	watcher.Wait()
 
-	return run.result(err)
+	res := run.result(err)
+	if run.ctxErr != nil {
+		return res, run.ctxErr
+	}
+	if cerr := parentCtx.Err(); cerr != nil {
+		return res, cerr
+	}
+	return res, nil
 }
 
 // ctxReason names why the script's context ended.
@@ -293,20 +303,27 @@ func (r *scriptRun) toolFunc(ctx context.Context, name string) *starlark.Builtin
 
 		id := llm.CallID(fmt.Sprintf("%s#%d", r.id, r.calls))
 		view := tools.View{MaxLines: maxBatchLines, MaxBytes: maxBatchCallBytes}
-		result := r.l.tools.Run(tools.WithView(ctx, view), tools.Call{ID: id, Name: name, Arguments: []byte(callArgs)})
-		r.out.ToolCalls++
-		r.l.account(r.out, r.tally, name, result)
-		if err := r.l.recordPolicy(r.out, id, name, result); err != nil {
-			r.fatal = fmt.Errorf("recording script call %d: %w", r.calls, err)
-			reason := r.fatal.Error()
-			r.setBreach(reason)
-			return nil, errors.New(reason)
+		result, runErr := r.l.tools.Run(tools.WithView(ctx, view), tools.Call{ID: id, Name: name, Arguments: []byte(callArgs)})
+		if runErr == nil || hasToolResult(result) {
+			r.out.ToolCalls++
+			r.l.account(r.out, r.tally, name, result)
+			if err := r.l.recordPolicy(r.out, id, name, result); err != nil {
+				r.fatal = fmt.Errorf("recording script call %d: %w", r.calls, err)
+				reason := r.fatal.Error()
+				r.setBreach(reason)
+				return nil, errors.New(reason)
+			}
 		}
 		// A call that returned because the context ended (a blocked tool freed by
 		// the bound) must end the script now. Left to the watcher goroutine alone,
 		// the interpreter can run on to the next statement before the breach is
 		// recorded, and print() would still write after the bound.
-		if err := ctx.Err(); err != nil {
+		if runErr != nil || ctx.Err() != nil {
+			if r.ctxErr == nil {
+				if cerr := r.parentCtx.Err(); cerr != nil {
+					r.ctxErr = cerr
+				}
+			}
 			reason := ctxReason(ctx)
 			r.setBreach(reason)
 			return nil, errors.New(reason)

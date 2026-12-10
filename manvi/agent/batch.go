@@ -78,17 +78,18 @@ type batchSlot struct {
 	filter  *regexp.Regexp
 	limit   int
 	result  tools.Result
+	err     error
 }
 
-func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
 	var args struct {
 		Calls []batchItem `json:"calls"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
+		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err), nil
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {
-		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls))
+		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls)), nil
 	}
 
 	// Admission is serial and in order, because the repeat ledger and the
@@ -115,12 +116,12 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
-				slot.result = tools.Errorf("not run: %v", ctx.Err())
+				slot.err = ctx.Err()
 				return
 			}
 			defer func() { <-sem }()
 			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil}
-			slot.result = l.tools.Run(tools.WithView(ctx, view),
+			slot.result, slot.err = l.tools.Run(tools.WithView(ctx, view),
 				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
 		}(slot)
 	}
@@ -131,16 +132,26 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	var text strings.Builder
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
 	remaining := maxBatchBytes
+	var firstErr error
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
 			fmt.Fprintf(&text, " — refused, not run\n%s\n", slot.refusal)
 			continue
 		}
+		if slot.err != nil {
+			if firstErr == nil {
+				firstErr = slot.err
+			}
+			if !hasToolResult(slot.result) {
+				fmt.Fprintf(&text, " — error\nnot run: %v\n", slot.err)
+				continue
+			}
+		}
 		out.ToolCalls++
 		l.account(out, tally, slot.item.Tool, slot.result)
 		if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
-			return tools.Errorf("recording batch call %d: %v", i+1, err)
+			return tools.Errorf("recording batch call %d: %v", i+1, err), nil
 		}
 		if slot.result.IsError {
 			text.WriteString(" — error")
@@ -151,11 +162,14 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		remaining -= len(kept)
 		// Committed only for an answer the model was shown in full: a file
 		// the fold cut is not a file read, whatever the handler hoped.
-		if whole && !slot.result.IsError && slot.result.OnShown != nil {
+		if whole && !slot.result.IsError && slot.result.OnShown != nil && slot.err == nil {
 			slot.result.OnShown()
 		}
 	}
-	return tools.Result{Text: text.String()}
+	if firstErr != nil {
+		return tools.Result{Text: text.String(), IsError: true}, firstErr
+	}
+	return tools.Result{Text: text.String()}, nil
 }
 
 // SerialLookups is what the loop does about consecutive steps that each made a

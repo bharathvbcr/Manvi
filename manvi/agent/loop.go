@@ -462,6 +462,12 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	// for why that is load-bearing rather than tidy.
 	if b != nil {
 		if _, err := bus.OnWaterfall(b, func(e PreStep, next bus.Next[PreStep]) PreStep {
+			if e.Ctx != nil {
+				if err := e.Ctx.Err(); err != nil {
+					e.Reject = err
+					return e
+				}
+			}
 			messages, err := l.compact(e.Messages)
 			if err != nil {
 				e.Reject = err
@@ -955,6 +961,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// a condition more requests will fix.
 	pauses := 0
 	for step := 1; ; step++ {
+		if err := ctx.Err(); err != nil {
+			return l.endedByError(ctx, &out, err)
+		}
 		// The budget, not the step number. They are the same for a turn that
 		// keeps getting somewhere, and the ceiling still cannot be exceeded
 		// either way, because the cheapest step costs 1.
@@ -1221,6 +1230,9 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 // waterfall over it — which is where compaction, and the overflow record when
 // compaction cannot make history fit, happen. It opens the step in the log.
 func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// History is always projected from the log. There is no other source.
 	messages, err := l.log.DeriveMessages()
 	if err != nil {
@@ -1235,6 +1247,9 @@ func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, er
 	}
 	if pre.Reject != nil {
 		return nil, fmt.Errorf("agent: step %d rejected: %w", step, pre.Reject)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	messages = pre.Messages
 
@@ -1392,6 +1407,9 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		l.serialLookups = 0
 	}
 	for _, call := range calls {
+		if err := ctx.Err(); err != nil {
+			return tally, err
+		}
 		if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		}); err != nil {
@@ -1402,7 +1420,17 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		if refused {
 			tally.serialRefused = true
 		} else {
-			result = l.runCall(ctx, out, &tally, call)
+			var err error
+			result, err = l.runCall(ctx, out, &tally, call)
+			if err != nil {
+				if hasToolResult(result) {
+					out.ToolCalls++
+					if recErr := l.recordCall(out, call, result); recErr != nil {
+						return tally, recErr
+					}
+				}
+				return tally, err
+			}
 			if single {
 				result = l.noteSerialLookup(result)
 			}
@@ -1416,9 +1444,18 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 	return tally, nil
 }
 
+// hasToolResult reports whether a tools.Result carries output, policy state, or
+// recorded writes from a handler that ran, as opposed to the zero Result
+// returned when a call was cancelled before execution.
+func hasToolResult(r tools.Result) bool {
+	return r.Text != "" || len(r.Content) > 0 || r.IsError || len(r.Wrote) > 0 ||
+		r.Rule != "" || r.GrantID != "" || r.Demoted != "" || r.Widened != "" ||
+		len(r.Degraded) > 0 || r.Blocked || r.PipelinePanic != ""
+}
+
 // runCall runs one tool call, or refuses it because the turn is going in
 // circles, and returns the result the model will be shown.
-func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
 	var result tools.Result
 	repeat := l.repeats.seen(call.Name, call.Arguments)
 	switch {
@@ -1516,20 +1553,27 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		// Expanded here, not in a handler: every inner call has to pass the
 		// same offered-set, repeat and accounting path as a top-level one,
 		// and those live on the loop. See batch.go.
-		result = l.runBatch(ctx, out, tally, call)
+		return l.runBatch(ctx, out, tally, call)
 
 	case call.Name == tools.ScriptToolName:
 		// Expanded here for the same reason as the batch: every call the
 		// script makes passes the loop's own admission and accounting.
-		result = l.runScript(ctx, out, tally, call)
+		return l.runScript(ctx, out, tally, call)
 
 	default:
-		result = l.tools.Run(ctx, tools.Call{
+		var err error
+		result, err = l.tools.Run(ctx, tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
+		if err != nil {
+			if hasToolResult(result) {
+				l.account(out, tally, call.Name, result)
+			}
+			return result, err
+		}
 		l.account(out, tally, call.Name, result)
 	}
-	return result
+	return result, nil
 }
 
 // account folds one call that actually ran into the step's tally and the
@@ -1772,9 +1816,9 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// another model call on work nobody is waiting for. Checked before
 	// the listeners run rather than after, so a sensor that shells out
 	// is not started either.
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
 		l.markCheckpointMissed(out)
-		return true, nil
+		return true, err
 	}
 	checkpoint := &TurnStopping{
 		Turn: turn, Steps: out.Steps, Response: response,
@@ -1799,8 +1843,8 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// sensor that shells out is exactly the place a turn gets
 	// cancelled, and honouring an inject decided before the cancel
 	// would spend the model call the cancel was meant to stop.
-	if ctx.Err() != nil {
-		return true, nil
+	if err := ctx.Err(); err != nil {
+		return true, err
 	}
 	if out.Bounces >= MaxCheckpointBounces {
 		// Still asking, out of budget. The turn ends, and the outcome
