@@ -600,7 +600,7 @@ func (o *Overlay) position() string {
 func HelpOverlay() *Overlay {
 	var items []Item
 	seen := map[Context]bool{}
-	for _, ctx := range []Context{CtxGlobal, CtxPrompt, CtxScrollback, CtxDashboard, CtxApproval, CtxOverlay} {
+	for _, ctx := range helpContexts {
 		for _, b := range allBindings() {
 			if b.Ctx != ctx || b.Label == "" {
 				continue

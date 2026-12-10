@@ -46,6 +46,11 @@ type App struct {
 	quitArmed time.Time
 	quit      bool
 
+	// closeArmed and closeArmedID support the double-press confirmation for
+	// closing a dashboard session.
+	closeArmed   time.Time
+	closeArmedID string
+
 	// now is the clock the approval card's activation gate reads. Tests move
 	// it; the runner leaves it at the wall clock.
 	now func() time.Time
@@ -118,6 +123,10 @@ type App struct {
 
 // Doublepress is the window for confirmations and the double-Escape binding.
 const DoublePress = 800 * time.Millisecond
+
+// closeConfirmWindow is the double-press confirmation window for closing a
+// session from the dashboard, matching requestQuit.
+const closeConfirmWindow = 2 * time.Second
 
 // NewApp builds the application state.
 func NewApp(th Theme, host Host) *App {
@@ -843,12 +852,40 @@ func (a *App) closeSelected() []Effect {
 	if a.mode != ModeDashboard || len(a.views) == 0 {
 		return nil
 	}
-	v := a.views[a.dashboard.Selected()]
-	return []Effect{EffectCloseSession{SessionID: v.ID}}
+	idx := a.dashboard.Selected()
+	if idx < 0 || idx >= len(a.views) {
+		return nil
+	}
+	v := a.views[idx]
+	now := time.Now()
+	if a.now != nil {
+		now = a.now()
+	}
+	if a.closeArmedID == v.ID && !a.closeArmed.IsZero() && now.Sub(a.closeArmed) < closeConfirmWindow {
+		a.closeArmed = time.Time{}
+		a.closeArmedID = ""
+		return []Effect{EffectCloseSession{SessionID: v.ID}}
+	}
+	a.closeArmed = now
+	a.closeArmedID = v.ID
+	name := v.Title
+	if name == "" {
+		name = v.ID
+	}
+	if v.Status.Busy {
+		a.setNotice("press x again to close "+name+" — turn still running", StatusWarn)
+	} else {
+		a.setNotice("press x again to close "+name, StatusInfo)
+	}
+	return nil
 }
 
 // RemoveSession drops a session from the view after the host released it.
 func (a *App) RemoveSession(id string) {
+	if a.closeArmedID == id {
+		a.closeArmed = time.Time{}
+		a.closeArmedID = ""
+	}
 	for i, v := range a.views {
 		if v.ID != id {
 			continue
@@ -876,11 +913,19 @@ func (a *App) RemoveSession(id string) {
 }
 
 func (a *App) submit() []Effect {
+	return a.submitDraft(false)
+}
+
+func (a *App) forceSubmit() []Effect {
+	return a.submitDraft(true)
+}
+
+func (a *App) submitDraft(force bool) []Effect {
 	v := a.Current()
 	if v == nil {
 		return nil
 	}
-	if v.Prompt.Multiline {
+	if v.Prompt.Multiline && !force {
 		v.Prompt.Insert('\n')
 		return nil
 	}

@@ -29,6 +29,7 @@ const (
 	CmdFocusToggle
 	CmdCancel
 	CmdSubmit
+	CmdForceSubmit
 	CmdNewline
 	CmdMultiline
 	CmdHistoryPrev
@@ -171,8 +172,9 @@ var bindings = []Binding{
 
 	// Prompt.
 	{Keys: []string{"enter"}, Cmd: CmdSubmit, Ctx: CtxPrompt, Label: "send"},
+	{Keys: []string{"ctrl+j"}, Cmd: CmdForceSubmit, Ctx: CtxPrompt, Label: "send (multiline)"},
 	{Keys: []string{"shift+enter", "alt+enter"}, Cmd: CmdNewline, Ctx: CtxPrompt, Label: "newline"},
-	{Keys: []string{"ctrl+m"}, Cmd: CmdMultiline, Ctx: CtxPrompt, Label: "multiline"},
+	{Keys: []string{"alt+m"}, Cmd: CmdMultiline, Ctx: CtxPrompt, Label: "multiline"},
 	{Keys: []string{"up"}, Cmd: CmdHistoryPrev, Ctx: CtxPrompt, Label: "history"},
 	{Keys: []string{"down"}, Cmd: CmdHistoryNext, Ctx: CtxPrompt, Label: "history"},
 	{Keys: []string{"left"}, Cmd: CmdCursorLeft, Ctx: CtxPrompt},
@@ -187,7 +189,7 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxPrompt},
 	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxPrompt},
 	{Keys: []string{"ctrl+y"}, Cmd: CmdYank, Ctx: CtxPrompt, Label: "yank"},
-	{Keys: []string{"ctrl+z", "ctrl+_"}, Cmd: CmdUndo, Ctx: CtxPrompt, Label: "undo"},
+	{Keys: []string{"ctrl+_"}, Cmd: CmdUndo, Ctx: CtxPrompt, Label: "undo"},
 	{Keys: []string{"ctrl+o"}, Cmd: CmdExpandPaste, Ctx: CtxPrompt, Label: "expand paste"},
 	{Keys: []string{"ctrl+r"}, Cmd: CmdHistorySearch, Ctx: CtxPrompt, Label: "history search"},
 	{Keys: []string{"ctrl+v"}, Cmd: CmdPasteClipboard, Ctx: CtxPrompt, Label: "paste"},
@@ -238,7 +240,7 @@ var bindings = []Binding{
 	{Keys: []string{"G", "end"}, Cmd: CmdBottom, Ctx: CtxDashboard, Label: "last"},
 	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxDashboard, Label: "open", Hint: true},
 	{Keys: []string{"r"}, Cmd: CmdRenameSession, Ctx: CtxDashboard, Label: "rename", Hint: true},
-	{Keys: []string{"ctrl+x"}, Cmd: CmdCloseSession, Ctx: CtxDashboard, Label: "close session"},
+	{Keys: []string{"x"}, Cmd: CmdCloseSession, Ctx: CtxDashboard, Label: "close session"},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxDashboard, Label: "back", Hint: true},
 
 	// Global. Ctrl+C is deliberately not quit: in raw mode it is the only way
@@ -248,7 +250,7 @@ var bindings = []Binding{
 	{Keys: []string{"tab"}, Cmd: CmdFocusToggle, Ctx: CtxGlobal, Label: "focus", Hint: true},
 	{Keys: []string{"ctrl+p"}, Cmd: CmdPalette, Ctx: CtxGlobal, Label: "commands", Hint: true},
 	{Keys: []string{"f1", "ctrl+x"}, Cmd: CmdHelp, Ctx: CtxGlobal, Label: "keys"},
-	{Keys: []string{"ctrl+q", "ctrl+d"}, Cmd: CmdQuit, Ctx: CtxGlobal, Label: "quit"},
+	{Keys: []string{"ctrl+q"}, Cmd: CmdQuit, Ctx: CtxGlobal, Label: "quit"},
 	{Keys: []string{"ctrl+n"}, Cmd: CmdNewSession, Ctx: CtxGlobal, Label: "new session"},
 	{Keys: []string{"ctrl+g"}, Cmd: CmdDashboard, Ctx: CtxGlobal, Label: "dashboard"},
 	{Keys: []string{"ctrl+t"}, Cmd: CmdNextSession, Ctx: CtxGlobal, Label: "next session"},
@@ -260,7 +262,7 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+s"}, Cmd: CmdSessions, Ctx: CtxGlobal, Label: "sessions"},
 	{Keys: []string{"ctrl+b"}, Cmd: CmdToggleInspector, Ctx: CtxGlobal, Label: "drawer"},
 	{Keys: []string{"ctrl+o"}, Cmd: CmdToggleVerbose, Ctx: CtxGlobal, Label: "expand work"},
-	{Keys: []string{"ctrl+y"}, Cmd: CmdTheme, Ctx: CtxGlobal, Label: "theme"},
+	{Keys: []string{"alt+t"}, Cmd: CmdTheme, Ctx: CtxGlobal, Label: "theme"},
 	{Keys: []string{"ctrl+z"}, Cmd: CmdSuspend, Ctx: CtxGlobal, Label: "suspend"},
 	{Keys: []string{"ctrl+l"}, Cmd: CmdRedraw, Ctx: CtxGlobal, Label: "redraw"},
 }
@@ -304,6 +306,18 @@ func hintsFor(ctx Context) []Binding {
 		}
 	}
 	return out
+}
+
+// helpContexts is the authoritative ordered list of all Context values shared
+// by the help modal and keymap invariant tests.
+var helpContexts = []Context{
+	CtxGlobal,
+	CtxPrompt,
+	CtxScrollback,
+	CtxInspector,
+	CtxDashboard,
+	CtxApproval,
+	CtxOverlay,
 }
 
 // allBindings exposes the table for the help modal.
@@ -524,6 +538,8 @@ func (a *App) key(binding string) []Effect {
 		return a.cancel()
 	case CmdSubmit:
 		return a.submit()
+	case CmdForceSubmit:
+		return a.forceSubmit()
 	case CmdNewline:
 		if p := a.textTarget(); p != nil {
 			p.Insert('\n')
@@ -533,7 +549,7 @@ func (a *App) key(binding string) []Effect {
 		if v := a.Current(); v != nil {
 			v.Prompt.Multiline = !v.Prompt.Multiline
 			a.setNotice("multiline "+ui.OnOff(v.Prompt.Multiline)+" — enter "+
-				map[bool]string{true: "inserts a newline", false: "sends"}[v.Prompt.Multiline], StatusInfo)
+				map[bool]string{true: "inserts a newline (ctrl+j sends)", false: "sends"}[v.Prompt.Multiline], StatusInfo)
 		}
 		return nil
 	case CmdAccept:
