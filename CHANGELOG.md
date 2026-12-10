@@ -23,6 +23,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Added
 
+- `docs/04-visual-architecture-guide.html`: added WCAG 2.2 Level AAA (>= 7:1) high-contrast light and dark theme layers driven by `@media (prefers-contrast: more)` and a persistent header contrast toggle (`toggleContrast()` with `aria-pressed` and `localStorage` fallback), explicit accessible inline link styling, `@media (forced-colors: active)` support for Windows High Contrast Mode, and baseline Level AA contrast token fixes across default light and dark themes.
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
 
 ### Changed
