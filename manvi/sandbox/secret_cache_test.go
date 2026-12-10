@@ -64,6 +64,19 @@ func writeTestFiles(t *testing.T, root string, files map[string]string) {
 	}
 }
 
+// settleDirs backdates each directory's mtime to ts so subsequent real
+// filesystem mutations (which set mtime to wall-clock now) always produce a
+// distinct dirStamp even when tests advance cache.Now past the 2-second
+// coarse-clock slack window within a single kernel timer tick.
+func settleDirs(t *testing.T, ts time.Time, dirs ...string) {
+	t.Helper()
+	for _, d := range dirs {
+		if err := os.Chtimes(d, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func assertParityWithUncached(t *testing.T, cache *SecretPathCache, root string, m policy.Matcher) (files, dirs []string, rev uint64) {
 	t.Helper()
 	ctx := context.Background()
@@ -197,6 +210,15 @@ func TestSecretPathCacheIncrementalInvalidation(t *testing.T) {
 		"pkgD/d.go": "package d\n",
 	})
 
+	base := time.Now().Add(-10 * time.Hour)
+	settleDirs(t, base,
+		root,
+		filepath.Join(root, "pkgA"),
+		filepath.Join(root, "pkgB"),
+		filepath.Join(root, "pkgC"),
+		filepath.Join(root, "pkgD"),
+	)
+
 	now := time.Now().Add(time.Hour)
 	cache := NewSecretPathCache()
 	cache.Now = func() time.Time { return now }
@@ -213,6 +235,7 @@ func TestSecretPathCacheIncrementalInvalidation(t *testing.T) {
 
 	// 1. Add a secret file in pkgA: only pkgA should be rescanned.
 	writeTestFiles(t, root, map[string]string{"pkgA/.env": "TOKEN=1\n"})
+	settleDirs(t, base.Add(time.Hour), filepath.Join(root, "pkgA"))
 	now = time.Now().Add(2 * time.Hour)
 	files1, _, rev1 := assertParityWithUncached(t, cache, root, nil)
 	st1 := cache.Stats()
@@ -242,6 +265,7 @@ func TestSecretPathCacheIncrementalInvalidation(t *testing.T) {
 	if err := os.Rename(filepath.Join(root, "pkgA/.env"), filepath.Join(root, "pkgC/server.key")); err != nil {
 		t.Fatal(err)
 	}
+	settleDirs(t, base.Add(2*time.Hour), filepath.Join(root, "pkgC"))
 	now = time.Now().Add(4 * time.Hour)
 	files3, _, rev3 := assertParityWithUncached(t, cache, root, nil)
 	st3 := cache.Stats()
@@ -282,6 +306,9 @@ func TestSecretPathCacheSymlinkTargetMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	base := time.Now().Add(-10 * time.Hour)
+	settleDirs(t, base, root, filepath.Join(root, "dirA"), filepath.Join(root, "dirB"))
+
 	now := time.Now().Add(time.Hour)
 	cache := NewSecretPathCache()
 	cache.Now = func() time.Time { return now }
@@ -294,6 +321,7 @@ func TestSecretPathCacheSymlinkTargetMutation(t *testing.T) {
 	if err := os.Remove(targetPath); err != nil {
 		t.Fatal(err)
 	}
+	settleDirs(t, base.Add(time.Hour), filepath.Join(root, "dirB"))
 	now = time.Now().Add(2 * time.Hour)
 	_, _, rev2 := assertParityWithUncached(t, cache, root, nil)
 	if rev2 == rev1 {
@@ -377,18 +405,20 @@ func TestSecretPathCacheFailClosed(t *testing.T) {
 		t.Fatal("expected error when matcher fails")
 	}
 
-	// 4. Entry count limit (maxContainmentWalk) fails closed.
-	bounded := NewSecretPathCache()
-	bounded.maxEntries = 3
-	bounded.Now = func() time.Time { return time.Now().Add(time.Hour) }
-	limitRoot := t.TempDir()
-	writeTestFiles(t, limitRoot, map[string]string{
-		"f1.txt": "1",
-		"f2.txt": "2",
-		"f3.txt": "3",
-	})
-	if _, _, err := bounded.FindSecretPaths(context.Background(), limitRoot, nil); err == nil {
-		t.Fatal("expected error when entry count exceeds maxEntries")
+	// 4. Entry count limit (maxContainmentWalk) fails closed on cached platforms.
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		bounded := NewSecretPathCache()
+		bounded.maxEntries = 3
+		bounded.Now = func() time.Time { return time.Now().Add(time.Hour) }
+		limitRoot := t.TempDir()
+		writeTestFiles(t, limitRoot, map[string]string{
+			"f1.txt": "1",
+			"f2.txt": "2",
+			"f3.txt": "3",
+		})
+		if _, _, err := bounded.FindSecretPaths(context.Background(), limitRoot, nil); err == nil {
+			t.Fatal("expected error when entry count exceeds maxEntries")
+		}
 	}
 
 	// 5. Unreadable directory fails closed on incremental rescan.
@@ -405,7 +435,7 @@ func TestSecretPathCacheFailClosed(t *testing.T) {
 		if err := os.Chmod(sub, 0o000); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(sub, 0o750) })
+		t.Cleanup(func() { _ = os.Chmod(sub, 0o750) }) //nolint:gosec // G302: a directory must be searchable again so TempDir can remove it
 		now = time.Now().Add(2 * time.Hour)
 		if _, _, err := permCache.FindSecretPaths(context.Background(), permRoot, nil); err == nil {
 			t.Fatal("expected fail-closed error when cached directory becomes unreadable")

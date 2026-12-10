@@ -37,6 +37,17 @@ func TestRegistryContainmentReusesSecretCacheAndProfile(t *testing.T) {
 		"pkgB/b.go":       "package b\n",
 		"secrets/key.txt": "secret\n",
 	})
+	base := time.Now().Add(-10 * time.Hour)
+	for _, dir := range []string{
+		f.root,
+		filepath.Join(f.root, "pkgA"),
+		filepath.Join(f.root, "pkgB"),
+		filepath.Join(f.root, "secrets"),
+	} {
+		if err := os.Chtimes(dir, base, base); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	now := time.Now().Add(time.Hour)
 	f.reg.secretCache.Now = func() time.Time { return now }

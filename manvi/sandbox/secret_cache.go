@@ -15,18 +15,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
-const (
-	// secretStampSlack matches the 2-second coarse-clock safety window in
-	// devcouncil/treesnap.go: any directory whose mtime or ctime is within
-	// this window of the scan or lookup start is treated as fresh and
-	// rescanned rather than trusted from cache.
-	secretStampSlack = 2 * time.Second
-
-	// secretCacheWorkers bounds the parallel Lstat worker pool used to
-	// validate cached directory stamps, matching grepRefusalWorkers.
-	secretCacheWorkers = 8
-)
-
 // dirStamp holds the metadata fields read from a single Lstat of a directory.
 // Any change to the directory's entries, permissions, or replacement by a
 // different object changes at least one of these fields.
@@ -98,6 +86,18 @@ type SecretPathCache struct {
 	dirHits    atomic.Uint64
 	matchCalls atomic.Uint64
 }
+
+const (
+	// secretStampSlack matches the 2-second coarse-clock safety window in
+	// devcouncil/treesnap.go: any directory whose mtime or ctime is within
+	// this window of the scan or lookup start is treated as fresh and
+	// rescanned rather than trusted from cache.
+	secretStampSlack = 2 * time.Second
+
+	// secretCacheWorkers bounds the parallel Lstat worker pool used to
+	// validate cached directory stamps, matching grepRefusalWorkers.
+	secretCacheWorkers = 8
+)
 
 // NewSecretPathCache returns an initialized SecretPathCache.
 func NewSecretPathCache() *SecretPathCache {
@@ -246,7 +246,9 @@ func (c *SecretPathCache) FindSecretPathsWithRevision(ctx context.Context, root 
 	}
 
 	if allValid {
-		c.dirHits.Add(uint64(len(allDirs)))
+		for range allDirs {
+			c.dirHits.Add(1)
+		}
 		if !entry.hasSecretSymlinks {
 			return slices.Clone(entry.files), slices.Clone(entry.secretDirs), entry.rev, nil
 		}
@@ -514,20 +516,15 @@ func parallelEachDir(n int, fn func(i int)) {
 		}
 		return
 	}
-	var next atomic.Int64
 	var wg sync.WaitGroup
-	for range workers {
+	for w := range workers {
 		wg.Add(1)
-		go func() {
+		go func(start int) {
 			defer wg.Done()
-			for {
-				i := int(next.Add(1)) - 1
-				if i >= n {
-					return
-				}
+			for i := start; i < n; i += workers {
 				fn(i)
 			}
-		}()
+		}(w)
 	}
 	wg.Wait()
 }
