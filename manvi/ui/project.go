@@ -92,6 +92,7 @@ func Project(e session.Event) []Event {
 			return []Event{decodeFailure(e, err)}
 		}
 		base.Kind = KindToolStart
+		base.CallID = string(data.ID)
 		base.Tool = data.Name
 		base.Arguments = data.Arguments
 		return []Event{base}
@@ -102,6 +103,7 @@ func Project(e session.Event) []Event {
 			return []Event{decodeFailure(e, err)}
 		}
 		base.Kind = KindToolResult
+		base.CallID = string(data.ToolCallID)
 		base.Text = data.Text
 		base.IsError = data.IsError
 		return []Event{base}
@@ -112,6 +114,7 @@ func Project(e session.Event) []Event {
 			return []Event{decodeFailure(e, err)}
 		}
 		base.Kind = KindPolicy
+		base.CallID = string(data.ToolCallID)
 		base.Text = data.Reason
 		base.Rule = data.Rule
 		base.Severity = data.Severity
@@ -128,6 +131,7 @@ func Project(e session.Event) []Event {
 		// the call through — replaying it as a bare rule would show an allowed
 		// write as a refused one.
 		base.Kind = KindPolicy
+		base.CallID = string(data.ToolCallID)
 		base.Text = data.Reason
 		base.Rule = data.Rule
 		base.Severity = data.Severity

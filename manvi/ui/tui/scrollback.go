@@ -96,6 +96,18 @@ type Scrollback struct {
 	sel TextSelection
 	// hoverEntry is the entry currently under the mouse pointer, or -1.
 	hoverEntry int
+
+	// openByID maps (Agent, CallID) to the index in entries of an open
+	// KindToolStart carrying a non-empty CallID.
+	openByID map[callKey]int
+	// openByAgent tracks the indices in entries of open KindToolStart entries
+	// per Agent in append order, for O(1) ambiguity checks and bounds maintenance.
+	openByAgent map[string][]int
+}
+
+type callKey struct {
+	agent string
+	id    string
 }
 
 // rowRef points a rendered row back at the entry that produced it.
@@ -252,26 +264,23 @@ func (s *Scrollback) Append(ev ui.Event) {
 		// Shown as it arrives, and collapsed by settle once it has stopped.
 		e.live = true
 	case ui.KindToolResult:
-		// One that comes straight after its call takes the call's row: a call
-		// and its outcome are one thing that happened, and were two rows. Only
-		// straight after — with a policy decision between them the call keeps
-		// its own row, and what is attached to it stays under it.
+		// A result with a non-empty CallID pairs deterministically with the open
+		// KindToolStart sharing (Agent, CallID). Without a CallID (e.g. slash
+		// commands or legacy streams), pairing falls back to scanning backward
+		// across other agents' entries and same-agent decisions while refusing
+		// to guess when more than one call for ev.Agent is open.
 		//
-		// A result carries no id of the call it answers, so the pairing is by
-		// position. The agent loop runs a response's calls one at a time, each
-		// logged, run and answered before the next is logged (agent
-		// dispatchCalls), so the call a result follows is the call it answers.
-		// Where that is not plain from the transcript itself — two calls by the
-		// same agent open at once — nothing is paired: each call and each
-		// result keeps a row, and no result is drawn as another call's.
+		// When the paired call is immediately adjacent (at == n-1), the result
+		// absorbs the call's row so a call and its outcome stay one row. When
+		// non-adjacent (at < n-1), the call keeps its own row in past tense,
+		// while the result retains e.call for diff synthesis and call context.
 		n := len(s.entries)
-		at := n - 1
-		for at >= 0 && decision(s.entries[at].Event.Kind) && s.entries[at].Event.Agent == ev.Agent {
-			at--
-		}
-		if at >= 0 && s.answers(at, ev) {
+		at := s.matchCall(ev)
+		if at >= 0 {
 			call := s.entries[at]
 			call.result = e
+			e.call = call
+			s.closeOpenCall(at, call.Event)
 			if call.operator {
 				// The output of a command the operator typed is the answer they are
 				// waiting for; folded it read "Ran /doctor · 33 lines" until they
@@ -279,7 +288,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 				e.operator, e.Folded = true, false
 			}
 			if at == n-1 {
-				e.call, call.absorbed = call, true
+				call.absorbed = true
 				call.Invalidate()
 				s.changed(at)
 				if s.selected == at {
@@ -288,8 +297,8 @@ func (s *Scrollback) Append(ev ui.Event) {
 				}
 			} else {
 				// The call keeps its row, which now says how it came out.
-				e.under = true
-				e.absorbed = s.restates(at, n, ev)
+				e.under = s.onlySameAgentDecisions(at, n, ev.Agent)
+				e.absorbed = s.restates(at, n, ev, e.under)
 				call.Invalidate()
 				s.changed(at)
 			}
@@ -300,7 +309,11 @@ func (s *Scrollback) Append(ev ui.Event) {
 		// to see; they remain Foldable so the operator can collapse them later.
 		e.Folded = e.Foldable && !isSlashCommand(e)
 	}
+	idx := len(s.entries)
 	s.entries = append(s.entries, e)
+	if ev.Kind == ui.KindToolStart {
+		s.trackOpenCall(idx, ev)
+	}
 	s.bytes += entryBytes(e)
 	s.enforceBounds()
 }
@@ -358,6 +371,30 @@ func (s *Scrollback) enforceBounds() {
 		}
 		s.expandedCapsules = shifted
 	}
+	if len(s.openByID) > 0 {
+		shifted := make(map[callKey]int, len(s.openByID))
+		for k, idx := range s.openByID {
+			if idx >= drop {
+				shifted[k] = idx - drop
+			}
+		}
+		s.openByID = shifted
+	}
+	if len(s.openByAgent) > 0 {
+		shifted := make(map[string][]int, len(s.openByAgent))
+		for agent, list := range s.openByAgent {
+			var kept []int
+			for _, idx := range list {
+				if idx >= drop {
+					kept = append(kept, idx-drop)
+				}
+			}
+			if len(kept) > 0 {
+				shifted[agent] = kept
+			}
+		}
+		s.openByAgent = shifted
+	}
 	s.sel.Clear()
 }
 
@@ -367,6 +404,90 @@ func (s *Scrollback) settleLast() {
 	if n := len(s.entries); n > 0 && s.entries[n-1].settle() {
 		s.changed(n - 1)
 	}
+}
+
+func (s *Scrollback) trackOpenCall(idx int, ev ui.Event) {
+	if s.openByAgent == nil {
+		s.openByAgent = make(map[string][]int)
+	}
+	s.openByAgent[ev.Agent] = append(s.openByAgent[ev.Agent], idx)
+	if ev.CallID != "" {
+		if s.openByID == nil {
+			s.openByID = make(map[callKey]int)
+		}
+		s.openByID[callKey{agent: ev.Agent, id: ev.CallID}] = idx
+	}
+}
+
+func (s *Scrollback) closeOpenCall(at int, ev ui.Event) {
+	if ev.CallID != "" {
+		key := callKey{agent: ev.Agent, id: ev.CallID}
+		if cur, ok := s.openByID[key]; ok && cur == at {
+			delete(s.openByID, key)
+		}
+	}
+	if list := s.openByAgent[ev.Agent]; len(list) > 0 {
+		for i := len(list) - 1; i >= 0; i-- {
+			if list[i] == at {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(s.openByAgent, ev.Agent)
+		} else {
+			s.openByAgent[ev.Agent] = list
+		}
+	}
+}
+
+// matchCall finds the index of the open KindToolStart that ev answers, or -1.
+// When ev.CallID is non-empty, matching is an O(1) lookup scoped by (Agent, CallID).
+// When ev.CallID is empty, it falls back to scanning backward across other
+// agents' entries and same-agent decisions while refusing ambiguous matches.
+func (s *Scrollback) matchCall(ev ui.Event) int {
+	if ev.CallID != "" {
+		at, ok := s.openByID[callKey{agent: ev.Agent, id: ev.CallID}]
+		if !ok || at < 0 || at >= len(s.entries) {
+			return -1
+		}
+		call := s.entries[at]
+		if call.Event.Kind != ui.KindToolStart || call.result != nil || call.Event.Agent != ev.Agent {
+			return -1
+		}
+		if ev.Tool != "" && ev.Tool != call.Event.Tool {
+			return -1
+		}
+		return at
+	}
+	if len(s.openByAgent[ev.Agent]) == 0 {
+		return -1
+	}
+	at := len(s.entries) - 1
+	for at >= 0 {
+		prev := s.entries[at].Event
+		if prev.Agent != ev.Agent || decision(prev.Kind) {
+			at--
+			continue
+		}
+		break
+	}
+	if at >= 0 && s.answers(at, ev) {
+		return at
+	}
+	return -1
+}
+
+// onlySameAgentDecisions reports whether every entry strictly between call and
+// end is a decision event belonging to agent.
+func (s *Scrollback) onlySameAgentDecisions(call, end int, agent string) bool {
+	for i := call + 1; i < end; i++ {
+		ev := s.entries[i].Event
+		if ev.Agent != agent || !decision(ev.Kind) {
+			return false
+		}
+	}
+	return true
 }
 
 // answers reports whether a result is the answer to the call at an index: the
@@ -380,10 +501,13 @@ func (s *Scrollback) answers(at int, result ui.Event) bool {
 	if result.Tool != "" && result.Tool != call.Event.Tool {
 		return false
 	}
+	if open := s.openByAgent[result.Agent]; len(open) == 1 && open[0] == at {
+		return true
+	}
 	for i := at - 1; i >= 0; i-- {
 		prev := s.entries[i]
 		if prev.Event.Agent != result.Agent {
-			break
+			continue
 		}
 		switch {
 		case prev.Event.Kind == ui.KindToolStart && prev.result == nil:
@@ -409,16 +533,19 @@ func (s *Scrollback) answers(at int, result ui.Event) bool {
 //
 // A result that carries a qualification of its own is never dropped: the grant
 // or the unrun check it names is drawn under it and nowhere else.
-func (s *Scrollback) restates(call, end int, result ui.Event) bool {
+func (s *Scrollback) restates(call, end int, result ui.Event, under bool) bool {
 	text := strings.TrimSpace(result.Text)
 	if text == "" || result.Qualified() {
 		return false
 	}
-	if !result.IsError && confirms(s.entries[call].Event, text) {
+	if under && !result.IsError && confirms(s.entries[call].Event, text) {
 		return true
 	}
 	for _, d := range s.entries[call+1 : end] {
-		if d.Event.Kind == ui.KindPolicy && strings.TrimSpace(d.Event.Text) == text {
+		if d.Event.Kind == ui.KindPolicy &&
+			d.Event.Agent == result.Agent &&
+			(result.CallID == "" || d.Event.CallID == "" || d.Event.CallID == result.CallID) &&
+			strings.TrimSpace(d.Event.Text) == text {
 			return true
 		}
 	}
