@@ -46,11 +46,10 @@ Postures:
   devcouncil  The harness's own posture: a task is required and its absence is
               a denial.
 
-The host should set MANVI_HARNESS_INIT_ENABLED=false before spawning this.
-Every manvi command otherwise prepares the repository it stands in — creating
-the state directory and adding managed .gitignore rules — which is right for a
-command an operator ran and wrong for a sidecar that happens to have been
-spawned inside someone else's project.
+'manvi serve' leaves its working directory untouched — it does not create a
+state directory or modify .gitignore in the directory it is spawned in. Hosts
+that may spawn older manvi binaries can still set MANVI_HARNESS_INIT_ENABLED=false
+as defense in depth.
 
 --workbench-db explicitly enables work.* repository groups and task storage in
 a profile database. Its parent directory must already exist. Use a separate
