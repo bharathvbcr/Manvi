@@ -23,6 +23,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Added
 
+- `ui.Event.CallID` (`call_id,omitempty`): `ui.Project` now carries tool call IDs from `ToolCall`, `ToolResult`, `PolicyDenied`, and `PolicyQualified` session records so the TUI and NDJSON consumers can correlate interleaved parent and subagent tool calls deterministically by `(Agent, CallID)` while falling back to same-agent positional pairing when `call_id` is absent.
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
 
 ### Changed

@@ -35,6 +35,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.Agent = clean(e.Agent)
 	e.Text = clean(e.Text)
 	e.Detail = clean(e.Detail)
+	e.CallID = clean(e.CallID)
 	e.Tool = clean(e.Tool)
 	e.Rule = clean(e.Rule)
 	e.Severity = clean(e.Severity)
