@@ -110,6 +110,7 @@ func TestCalibrationLetsMoreHistorySurvive(t *testing.T) {
 // Config.Calibrator), turn 2 resets to ratio 1.0 and prematurely compacts the
 // turn 1 tool results.
 func TestSharedCalibratorPreventsPrematureCompactionAcrossTurns(t *testing.T) {
+	const serverRatio = 0.64
 	runTwoTurns := func(t *testing.T, shareCalibrator bool) ([]llm.ResultKey, *Calibrator) {
 		t.Helper()
 		log := session.NewLog()
@@ -119,12 +120,15 @@ func TestSharedCalibratorPreventsPrematureCompactionAcrossTurns(t *testing.T) {
 			SupportsTools: true, SupportsStreaming: true,
 		}
 
-		// Two large multi-line tool results (~3300 raw est tokens each) plus
-		// four small tail results push raw history (~6700 tokens) above the
-		// compaction threshold (~4915), while a ~0.64 calibrated ratio keeps
-		// it well below threshold (~4300 tokens).
-		bigText := bigOutput(250, "payload")
-		toolCall := func(id, name, args string, inputTokens int) replay.Turn {
+		// Five medium multi-line tool results plus four small tail results
+		// push raw history above the compaction threshold, while a ~0.64
+		// calibrated ratio keeps it well below threshold. Each medium result
+		// stays under the PostExecute output cap (toolResultCapBytes), so the
+		// session log holds it whole: a capped result would shrink the history
+		// this test needs to be over budget uncalibrated.
+		// Distinct per call, so the progress guard does not refuse a repeat.
+		bigText := func(call tools.Call) string { return bigOutput(64, string(call.ID)) }
+		toolCall := func(id, name, args string) replay.Turn {
 			return replay.Turn{
 				Chunks: []llm.Chunk{{Kind: llm.ChunkToolCallStart, ToolCallID: llm.CallID(id), ToolName: name}},
 				Message: llm.Message{
@@ -134,15 +138,15 @@ func TestSharedCalibratorPreventsPrematureCompactionAcrossTurns(t *testing.T) {
 					},
 				},
 				StopReason: llm.StopToolUse,
-				Usage:      llm.Usage{InputTokens: inputTokens, OutputTokens: 16},
+				Usage:      llm.Usage{OutputTokens: 16},
 			}
 		}
-		doneTurn := func(text string, inputTokens int) replay.Turn {
+		doneTurn := func(text string) replay.Turn {
 			return replay.Turn{
 				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: text}},
 				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: text}}},
 				StopReason: llm.StopEndTurn,
-				Usage:      llm.Usage{InputTokens: inputTokens, OutputTokens: 16},
+				Usage:      llm.Usage{OutputTokens: 16},
 			}
 		}
 
@@ -151,7 +155,7 @@ func TestSharedCalibratorPreventsPrematureCompactionAcrossTurns(t *testing.T) {
 			if err := reg.Register(tools.Tool{
 				Schema:   llm.ToolSchema{Name: "big_read", Description: "return a large payload"},
 				ReadOnly: true,
-				Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: bigText} },
+				Handler:  func(_ context.Context, call tools.Call) tools.Result { return tools.Result{Text: bigText(call)} },
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -170,26 +174,30 @@ func TestSharedCalibratorPreventsPrematureCompactionAcrossTurns(t *testing.T) {
 			shared = &Calibrator{}
 		}
 
-		// Turn 1: provider reports ~64% of the raw heuristic estimate on each
-		// step, so the calibrator converges around 0.64 and turn 1 stays under
-		// the compaction threshold.
+		// Turn 1: provider reports 64% of the raw heuristic estimate of each
+		// request it is sent, so the calibrator converges around 0.64 and
+		// turn 1 stays under the compaction threshold.
 		turn1Bus := bus.New()
 		turn1Tools := registerTools(turn1Bus)
-		turn1Provider := replay.New(replay.Fixture{
+		turn1Replay := replay.New(replay.Fixture{
 			Provider:     "replay",
 			Capabilities: []llm.Capability{cap},
 			Turns: []replay.Turn{
-				toolCall("call-1", "big_read", `{"n":1}`, 30),
-				toolCall("call-2", "big_read", `{"n":2}`, 1400),
-				toolCall("call-3", "small_read", `{"n":1}`, 2800),
-				toolCall("call-4", "small_read", `{"n":2}`, 2810),
-				toolCall("call-5", "small_read", `{"n":3}`, 2820),
-				toolCall("call-6", "small_read", `{"n":4}`, 2830),
-				doneTurn("turn 1 done", 2840),
+				toolCall("call-1", "big_read", `{"n":1}`),
+				toolCall("call-2", "big_read", `{"n":2}`),
+				toolCall("call-3", "big_read", `{"n":3}`),
+				toolCall("call-4", "big_read", `{"n":4}`),
+				toolCall("call-5", "big_read", `{"n":5}`),
+				toolCall("call-6", "small_read", `{"n":1}`),
+				toolCall("call-7", "small_read", `{"n":2}`),
+				toolCall("call-8", "small_read", `{"n":3}`),
+				toolCall("call-9", "small_read", `{"n":4}`),
+				doneTurn("turn 1 done"),
 			},
 		})
+		turn1Provider := scaledPromptProvider{Provider: turn1Replay, ratio: serverRatio}
 		turn1Models := llm.NewRegistry()
-		if err := turn1Models.Register(turn1Provider); err != nil {
+		if err := turn1Models.Register(turn1Replay); err != nil {
 			t.Fatal(err)
 		}
 		loop1, err := NewLoop(Config{
@@ -220,13 +228,14 @@ func TestSharedCalibratorPreventsPrematureCompactionAcrossTurns(t *testing.T) {
 		// Turn 2: fresh Loop against the same log.
 		turn2Bus := bus.New()
 		turn2Tools := registerTools(turn2Bus)
-		turn2Provider := replay.New(replay.Fixture{
+		turn2Replay := replay.New(replay.Fixture{
 			Provider:     "replay",
 			Capabilities: []llm.Capability{cap},
-			Turns:        []replay.Turn{doneTurn("turn 2 done", 2860)},
+			Turns:        []replay.Turn{doneTurn("turn 2 done")},
 		})
+		turn2Provider := scaledPromptProvider{Provider: turn2Replay, ratio: serverRatio}
 		turn2Models := llm.NewRegistry()
-		if err := turn2Models.Register(turn2Provider); err != nil {
+		if err := turn2Models.Register(turn2Replay); err != nil {
 			t.Fatal(err)
 		}
 		loop2, err := NewLoop(Config{
@@ -270,4 +279,35 @@ func TestSharedCalibratorPreventsPrematureCompactionAcrossTurns(t *testing.T) {
 	if len(compactedReset) == 0 {
 		t.Fatal("control run with nil Config.Calibrator did not compact on turn 2; test threshold setup is too loose")
 	}
+}
+
+// scaledPromptProvider is a replay provider whose server counts every prompt
+// at ratio times the harness's own estimate of the request it was sent, the
+// way a real tokenizer runs consistently below the byte heuristic. Deriving the
+// count from the request rather than scripting it keeps the ratio the same
+// whatever shape the history takes on the way (tool output capping, wire
+// projection), so the calibrator converges on ratio.
+type scaledPromptProvider struct {
+	*replay.Provider
+	ratio float64
+}
+
+func (p scaledPromptProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	stream, err := p.Provider.Stream(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	estimate := CountRequestTokens(req.System, req.Tools, req.Messages)
+	return &scaledPromptStream{Stream: stream, input: int(float64(estimate) * p.ratio)}, nil
+}
+
+type scaledPromptStream struct {
+	llm.Stream
+	input int
+}
+
+func (s *scaledPromptStream) Response() (llm.Response, error) {
+	resp, err := s.Stream.Response()
+	resp.Usage.InputTokens = s.input
+	return resp, err
 }
