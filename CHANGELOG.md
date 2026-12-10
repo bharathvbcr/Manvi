@@ -56,9 +56,11 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
-- DevCouncil pin moved from `3a001e5b` to `2c42722e`, the DevCouncil
-  integration branch (181 commits, not yet on DevCouncil main). It carries
-  DevCouncil #183's `safefile.ResolvePath`, `safefile.IsReparsePoint` and
+- DevCouncil pin moved from `3a001e5b` to `48330b06`, the DevCouncil
+  integration branch tip (195 commits, not yet on DevCouncil main), which
+  includes that branch's post-merge compile fixes (among them the missing
+  `io/fs` import in `policy/file.go`, `c9333a8b`). It carries DevCouncil
+  #183's `safefile.ResolvePath`, `safefile.IsReparsePoint` and
   `safefile.IsReparseDirEntry`, which the sandbox and devcouncil file tools
   (#166) need. Workbench schema moves 17 to 18 (optional structured
   `owner_account_id` assignee; a schema 17 host refuses an upgraded profile)
