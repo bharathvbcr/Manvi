@@ -301,11 +301,13 @@ func TestGlobalShortcutsSessionsAndTheme(t *testing.T) {
 	}
 	key(a, "esc")
 
-	// Move focus to scrollback so CtxPrompt's ctrl+y (yank) does not shadow global CmdTheme.
-	a.Current().Focus = CtxScrollback
-	key(a, "ctrl+y")
+	// alt+t opens the theme overlay directly from CtxPrompt without shadowing.
+	if a.Context() != CtxPrompt {
+		t.Fatalf("expected CtxPrompt before alt+t, got %v", a.Context())
+	}
+	key(a, "alt+t")
 	if a.overlay == nil || a.overlay.Kind != OverlayTheme {
-		t.Fatalf("ctrl+y did not open theme overlay: %+v", a.overlay)
+		t.Fatalf("alt+t did not open theme overlay: %+v", a.overlay)
 	}
 }
 
