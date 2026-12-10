@@ -301,13 +301,13 @@ func TestGlobalShortcutsSessionsAndTheme(t *testing.T) {
 	}
 	key(a, "esc")
 
-	// alt+t opens the theme overlay directly from CtxPrompt without shadowing.
+	// Global CmdTheme (ctrl+y) is no longer shadowed in CtxPrompt.
 	if a.Context() != CtxPrompt {
-		t.Fatalf("expected CtxPrompt before alt+t, got %v", a.Context())
+		t.Fatalf("expected CtxPrompt before ctrl+y, got %v", a.Context())
 	}
-	key(a, "alt+t")
+	key(a, "ctrl+y")
 	if a.overlay == nil || a.overlay.Kind != OverlayTheme {
-		t.Fatalf("alt+t did not open theme overlay: %+v", a.overlay)
+		t.Fatalf("ctrl+y did not open theme overlay from CtxPrompt: %+v", a.overlay)
 	}
 }
 

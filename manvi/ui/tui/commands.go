@@ -18,6 +18,7 @@ var uiCommands = []CommandSpec{
 	{Name: "inspector", Summary: "toggle the right-hand thinking, steps, diffs, and info drawer (Ctrl+B)"},
 	{Name: "stack", Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first)"},
 	{Name: "edit", Summary: "compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4)"},
+	{Name: "multiline", Summary: "toggle multiline composer mode (Alt+M)"},
 	{Name: "copy", Summary: "open the smart copy menu for replies, code blocks, diffs, and thinking"},
 	{Name: "queue", Summary: "manage queued prompts (/queue, /queue send, /queue clear)"},
 	{Name: "theme", Summary: "choose a colour palette (dark, light, terminal, plain)"},
@@ -289,6 +290,9 @@ func (a *App) runCommand(name, args string) []Effect {
 		return nil
 	case "edit":
 		return a.launchExternalEditor()
+	case "multiline":
+		a.toggleMultiline()
+		return nil
 	case "copy":
 		if ov := CopyOverlay(v); ov != nil {
 			a.overlay = ov

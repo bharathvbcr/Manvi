@@ -627,10 +627,10 @@ func TestPromptGlobalThemeAndSuspendWithoutLeavingPrompt(t *testing.T) {
 		t.Fatalf("initial context = %v, want CtxPrompt", a.Context())
 	}
 
-	// alt+t opens the theme overlay directly from CtxPrompt.
-	key(a, "alt+t")
+	// ctrl+y opens the theme overlay directly from CtxPrompt (yank is alt+y).
+	key(a, "ctrl+y")
 	if a.overlay == nil || a.overlay.Kind != OverlayTheme {
-		t.Fatalf("alt+t from CtxPrompt did not open theme overlay: %+v", a.overlay)
+		t.Fatalf("ctrl+y from CtxPrompt did not open theme overlay: %+v", a.overlay)
 	}
 	key(a, "esc")
 	if a.Context() != CtxPrompt {
