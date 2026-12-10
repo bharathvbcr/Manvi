@@ -828,3 +828,200 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 		t.Errorf("non-proxy localhost port connect succeeded under EgressAllowlist: err=%v out=%q", oErr, out)
 	}
 }
+
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+}
+
+func TestFindSecretPathsSymlinkedSecretDirs(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outsideSecrets := filepath.Join(base, "outside-secrets")
+	outsideCreds := filepath.Join(base, "outside-creds")
+	for _, d := range []string{outsideSecrets, outsideCreds} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsidePlain := filepath.Join(base, "plain.txt")
+	outsideEnv := filepath.Join(base, "real-env")
+	for f, body := range map[string]string{
+		filepath.Join(outsideSecrets, "vault.txt"): "SECRET",
+		filepath.Join(outsideCreds, "token.json"):  "SECRET",
+		outsidePlain: "NOT_A_SECRET",
+		outsideEnv:   "TOKEN=1",
+	} {
+		if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("root and nested symlinked secret dirs", func(t *testing.T) {
+		repo := filepath.Join(base, "repo-dirs")
+		if err := os.MkdirAll(repo, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, outsideSecrets, filepath.Join(repo, "secrets"))
+		mustSymlink(t, outsideCreds, filepath.Join(repo, "pkg", "credentials"))
+		mustSymlink(t, outsideEnv, filepath.Join(repo, ".env"))
+
+		files, dirs, err := FindSecretPaths(context.Background(), repo, nil)
+		if err != nil {
+			t.Fatalf("FindSecretPaths: %v", err)
+		}
+		if !slices.Equal(files, []string{outsideEnv}) {
+			t.Errorf("files = %v, want [%s]", files, outsideEnv)
+		}
+		wantDirs := []string{outsideCreds, outsideSecrets}
+		if !slices.Equal(dirs, wantDirs) {
+			t.Errorf("dirs = %v, want %v", dirs, wantDirs)
+		}
+
+		homeDir := filepath.Join(base, "claude-home")
+		if err := os.MkdirAll(homeDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := BuildClaudeSandboxSettings(context.Background(), ClaudeSandboxConfig{
+			WorktreeRoot:        repo,
+			HomeDir:             homeDir,
+			AutoDiscoverSecrets: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("BuildClaudeSandboxSettings: %v", err)
+		}
+		var parsed ClaudeSettings
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		for _, wantDir := range wantDirs {
+			if !slices.Contains(parsed.Sandbox.Filesystem.DenyRead, wantDir) {
+				t.Errorf("Claude denyRead missing %q: %v", wantDir, parsed.Sandbox.Filesystem.DenyRead)
+			}
+			wantRule := "Read(" + claudeAbsRule(wantDir) + "/**)"
+			if !slices.Contains(parsed.Permissions.Deny, wantRule) {
+				t.Errorf("Claude permissions.deny missing %q: %v", wantRule, parsed.Permissions.Deny)
+			}
+		}
+	})
+
+	t.Run("dangling symlinked secret dir", func(t *testing.T) {
+		repo := filepath.Join(base, "repo-dangling")
+		if err := os.MkdirAll(repo, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(repo, "secrets")
+		mustSymlink(t, filepath.Join(base, "does-not-exist"), link)
+
+		files, dirs, err := FindSecretPaths(context.Background(), repo, nil)
+		if err != nil {
+			t.Fatalf("FindSecretPaths failed on dangling symlink: %v", err)
+		}
+		if !slices.Equal(files, []string{link}) {
+			t.Errorf("files = %v, want [%s]", files, link)
+		}
+		if len(dirs) != 0 {
+			t.Errorf("dirs = %v, want empty", dirs)
+		}
+	})
+
+	t.Run("symlink loop on secret dir", func(t *testing.T) {
+		repo := filepath.Join(base, "repo-loop")
+		if err := os.MkdirAll(repo, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		loopA := filepath.Join(base, "loop-a")
+		loopB := filepath.Join(base, "loop-b")
+		mustSymlink(t, loopB, loopA)
+		mustSymlink(t, loopA, loopB)
+		rootLink := filepath.Join(repo, "secrets")
+		nestedLink := filepath.Join(repo, "pkg", "credentials")
+		mustSymlink(t, loopA, rootLink)
+		mustSymlink(t, "credentials", nestedLink)
+
+		files, dirs, err := FindSecretPaths(context.Background(), repo, nil)
+		if err != nil {
+			t.Fatalf("FindSecretPaths failed on symlink loop: %v", err)
+		}
+		wantFiles := []string{nestedLink, rootLink}
+		if !slices.Equal(files, wantFiles) {
+			t.Errorf("files = %v, want %v", files, wantFiles)
+		}
+		if len(dirs) != 0 {
+			t.Errorf("dirs = %v, want empty", dirs)
+		}
+	})
+
+	t.Run("symlink named secrets pointing to regular file", func(t *testing.T) {
+		repo := filepath.Join(base, "repo-file-target")
+		if err := os.MkdirAll(repo, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		mustSymlink(t, outsidePlain, filepath.Join(repo, "secrets"))
+		mustSymlink(t, outsidePlain, filepath.Join(repo, "pkg", "credentials"))
+
+		files, dirs, err := FindSecretPaths(context.Background(), repo, nil)
+		if err != nil {
+			t.Fatalf("FindSecretPaths: %v", err)
+		}
+		if len(files) != 0 || len(dirs) != 0 {
+			t.Errorf("expected no denials for regular-file symlink target, got files=%v dirs=%v", files, dirs)
+		}
+	})
+}
+
+func TestBuildBwrapArgsSymlinkedSecretDirs(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeDir := filepath.Join(base, "home")
+	worktree := filepath.Join(base, "wt")
+	outsideSecrets := filepath.Join(base, "outside-secrets")
+	outsideCreds := filepath.Join(base, "outside-creds")
+	for _, d := range []string{homeDir, worktree, outsideSecrets, outsideCreds} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsidePlain := filepath.Join(base, "plain.txt")
+	if err := os.WriteFile(outsidePlain, []byte("plain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mustSymlink(t, outsideSecrets, filepath.Join(worktree, "secrets"))
+	mustSymlink(t, outsideCreds, filepath.Join(worktree, "pkg", "credentials"))
+	mustSymlink(t, outsidePlain, filepath.Join(worktree, "sub", "secrets"))
+
+	spec, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
+		WorktreeRoot:        worktree,
+		HomeDir:             homeDir,
+		AutoDiscoverSecrets: true,
+		DenyNetwork:         true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec: %v", err)
+	}
+	args, err := BuildBwrapArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	for _, wantDir := range []string{outsideSecrets, outsideCreds} {
+		wantMount := "--tmpfs " + wantDir + " --remount-ro " + wantDir
+		if !strings.Contains(joined, wantMount) {
+			t.Errorf("bwrap args missing %q in:\n%s", wantMount, joined)
+		}
+	}
+	if strings.Contains(joined, outsidePlain) {
+		t.Errorf("bwrap args must not deny regular file target %q of secrets symlink:\n%s", outsidePlain, joined)
+	}
+}

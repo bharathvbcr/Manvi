@@ -704,11 +704,18 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 		rel = filepath.ToSlash(rel)
 		switch {
 		case d.Type()&fs.ModeSymlink != 0:
-			hit, mErr := matches(rel)
+			fileHit, mErr := matches(rel)
 			if mErr != nil {
 				return mErr
 			}
-			if !hit {
+			dirHit := false
+			if !fileHit {
+				dirHit, mErr = matches(rel + "/" + subtreeProbe)
+				if mErr != nil {
+					return mErr
+				}
+			}
+			if !fileHit && !dirHit {
 				return nil
 			}
 			target, lErr := filepath.EvalSymlinks(path)
@@ -719,6 +726,9 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 			info, sErr := os.Stat(target)
 			if sErr != nil {
 				return sErr
+			}
+			if !fileHit && !info.IsDir() {
+				return nil
 			}
 			deny(target, info.IsDir())
 		case d.IsDir():
