@@ -30,9 +30,12 @@ type App struct {
 	Theme Theme
 	// Profile and Unicode are what the terminal can actually do, which is not
 	// the same question as what the current theme uses. See NewApp.
-	Profile render.Profile
-	Unicode bool
-	Host    Host
+	Profile        render.Profile
+	Unicode        bool
+	HostBg         render.Color
+	HostLight      bool
+	HostLightKnown bool
+	Host           Host
 
 	views  []*AgentView
 	active int

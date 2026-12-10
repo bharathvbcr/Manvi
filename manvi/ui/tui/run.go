@@ -100,7 +100,9 @@ func New(cfg Config) (*Runner, error) {
 	if !t.IsTerminal() {
 		return nil, term.ErrNotATerminal
 	}
-	th := PickTheme(t.Profile(), t.Unicode())
+	hostBg, _ := t.Background()
+	light, lightKnown := t.LightBackground()
+	th := PickThemeFor(t.Profile(), t.Unicode(), hostBg, lightKnown, light)
 	return &Runner{
 		cfg:      cfg,
 		term:     t,
@@ -267,6 +269,14 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 	}); err != nil {
 		return err
 	}
+	// Terminal.Start may have probed the real host background via OSC 11.
+	// Refresh the app's recorded host colour and resolve the theme with it
+	// before painting the first frame.
+	if hostBg, ok := r.term.Background(); ok {
+		r.app.HostBg = hostBg
+	}
+	r.app.HostLight, r.app.HostLightKnown = r.term.LightBackground()
+	r.app.Theme = PickThemeFor(r.term.Profile(), r.term.Unicode(), r.app.HostBg, r.app.HostLightKnown, r.app.HostLight)
 	// Registered first so it runs last: the producers are released (done is
 	// closed) and the terminal is back before the wait, and a turn cancelled by
 	// quitting finishes persisting before Run returns, which is before the
@@ -1185,5 +1195,9 @@ func newAppFor(th Theme, host Host, t *term.Terminal) *App {
 	a := NewApp(th, host)
 	a.Profile = t.Profile()
 	a.Unicode = t.Unicode()
+	if bg, ok := t.Background(); ok {
+		a.HostBg = bg
+	}
+	a.HostLight, a.HostLightKnown = t.LightBackground()
 	return a
 }

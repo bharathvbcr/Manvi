@@ -135,10 +135,13 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 		postureStyle = render.Style{Fg: th.FgSubtle, Bg: bg}
 	case st.Posture == flags.PostureYolo:
 		postureStyle = render.Style{Fg: th.Danger, Bg: bg, Attrs: render.Bold}
+		if th.reducedPalette() {
+			postureStyle.Attrs |= render.Reverse
+		}
 	case flags.DescribePosture(st.Posture).Relaxed:
 		postureStyle = strong
 	}
-	put(0, false, render.Styled(orDash(st.Posture), postureStyle))
+	put(0, false, render.Styled(orDashGlyph(st.Posture, g), postureStyle))
 
 	if st.TaskID != "" {
 		put(2, false, render.Styled(st.TaskID, render.Style{Fg: th.Info, Bg: bg, Attrs: render.Bold}))
@@ -152,7 +155,7 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 		put(10, true, render.Sparkline(spark, render.Style{Fg: th.AccentDim, Bg: bg}))
 	}
 	if st.InputTokens > 0 || st.OutputTokens > 0 {
-		put(5, true, render.Styled(compactCount(st.InputTokens)+"↓ "+compactCount(st.OutputTokens)+"↑", base))
+		put(5, true, render.Styled(compactCount(st.InputTokens)+g.ArrowDown+" "+compactCount(st.OutputTokens)+g.ArrowUp, base))
 	}
 	if st.Grants > 0 {
 		put(1, true, render.Styled(g.Granted+" "+itoa(st.Grants)+" granted",
@@ -479,6 +482,13 @@ func orDash(s string) string {
 	return s
 }
 
+func orDashGlyph(s string, g Glyphs) string {
+	if s == "" {
+		return g.Dash
+	}
+	return s
+}
+
 // compactCount renders a token count in a fixed handful of characters, so the
 // bar's layout does not shift as a turn runs.
 func compactCount(n int) string {
@@ -559,7 +569,7 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 			badge = g.Warn + " "
 			badgeStyle = render.Style{Fg: th.Fg, Bg: tabBg, Attrs: render.Bold}
 		} else if v.Error() != "" {
-			badge = "✕ "
+			badge = g.Block + " "
 			badgeStyle = render.Style{Fg: th.Danger, Bg: tabBg, Attrs: render.Bold}
 		} else if v.Status.Busy {
 			badge = render.Spinner(g.Spinner, tick) + " "

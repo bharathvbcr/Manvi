@@ -1443,6 +1443,12 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			start = 0
 		}
 	}
+	tint := func(c render.Color) render.Color {
+		if th.monochrome() {
+			return render.Default
+		}
+		return c
+	}
 	for i := start; i < len(rows) && row < r.H; i++ {
 		if rows[i].gap {
 			// Blank, and left out of the selection and search tints: a
@@ -1458,25 +1464,29 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			// A lighter wash of the selection's own colour for the other
 			// matches, so the selected one is the stronger of the same thing.
 			band := render.Rect{X: r.X, Y: y, W: r.W, H: 1}
-			b.BlendBackground(band, th.Selection, 0.3)
+			b.Highlight(band, tint(th.Selection), 0.3, render.Underline)
 		}
 		if s.rowSelected(rows[i]) {
 			// A tint rather than a fill, so the severity colouring underneath —
 			// which is the thing the operator is selecting in order to read —
 			// survives the highlight.
 			band := render.Rect{X: r.X, Y: y, W: r.W, H: 1}
-			b.BlendBackground(band, th.Selection, 0.65)
+			b.Highlight(band, tint(th.Selection), 0.65, render.Reverse)
 			if focused && rows[i].first {
-				b.SetString(r.X, y, th.Glyphs().Caret, render.Style{Fg: th.Accent, Bg: th.Selection})
+				caretStyle := render.Style{Fg: th.Accent, Bg: th.Selection}
+				if th.monochrome() {
+					caretStyle.Attrs |= render.Reverse
+				}
+				b.SetString(r.X, y, th.Glyphs().Caret, caretStyle)
 			}
 		} else if s.hoverEntry >= 0 && rows[i].entry == s.hoverEntry && rows[i].capsuleStart >= 0 {
 			// Gentle hover wash on interactive capsule headers so they read as clickable.
 			band := render.Rect{X: body.X, Y: y, W: body.W, H: 1}
-			b.BlendBackground(band, th.Selection, 0.25)
+			b.Highlight(band, tint(th.Selection), 0.25, render.Underline)
 		}
 		if c0, c1, ok := s.sel.RowSpan(i, body.W); ok {
 			band := render.Rect{X: body.X + c0, Y: y, W: c1 - c0 + 1, H: 1}
-			b.BlendBackground(band, th.Info, 0.45)
+			b.Highlight(band, tint(th.Info), 0.45, render.Reverse)
 		}
 		row++
 	}

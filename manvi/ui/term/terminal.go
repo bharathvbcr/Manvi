@@ -45,8 +45,12 @@ type Terminal struct {
 	// started again is not left deaf to resizes.
 	stop chan struct{}
 
-	profile render.Profile
-	unicode bool
+	profile    render.Profile
+	unicode    bool
+	bg         render.Color
+	hasBg      bool
+	lightBg    bool
+	hasLightBg bool
 	// mouse, motion, paste, focus, and kitty record what was enabled, so
 	// teardown disables exactly what setup turned on.
 	mouse  bool
@@ -70,6 +74,8 @@ func New(in, out *os.File) *Terminal {
 	}
 	t.profile = detectProfile(out)
 	t.unicode = detectUnicode()
+	t.bg = render.Default
+	t.lightBg, t.hasLightBg = DetectLightBackground()
 	return t
 }
 
@@ -102,6 +108,32 @@ func (t *Terminal) Profile() render.Profile { return t.profile }
 
 // Unicode reports whether box-drawing and block glyphs are safe to use.
 func (t *Terminal) Unicode() bool { return t.unicode }
+
+// Background returns the measured host terminal background colour if OSC 11
+// probing succeeded, or (render.Default, false) otherwise.
+func (t *Terminal) Background() (render.Color, bool) {
+	if t == nil {
+		return render.Default, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.hasBg {
+		return render.Default, false
+	}
+	return t.bg, true
+}
+
+// LightBackground reports whether the host terminal has a light background
+// (from measured OSC 11 luminance, or COLORFGBG as fallback) and whether
+// polarity could be determined.
+func (t *Terminal) LightBackground() (light bool, known bool) {
+	if t == nil {
+		return false, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lightBg, t.hasLightBg
+}
 
 // Border returns the border set appropriate to this terminal.
 func (t *Terminal) Border() render.Border {
@@ -186,6 +218,21 @@ func (t *Terminal) Start(opts Options) error {
 	}
 	t.saved = saved
 	t.started = true
+
+	// Probe the host background via OSC 11 while in raw mode and before
+	// enabling mouse/focus modes or starting input.Reader.
+	if shouldProbeBackground(t.profile) {
+		if bg, ok := probeBackground(t.in, t.out, probeTimeout); ok {
+			t.bg = bg
+			t.hasBg = true
+			if light, ok := IsLightColor(bg); ok {
+				t.lightBg = light
+				t.hasLightBg = true
+			}
+		} else {
+			t.lightBg, t.hasLightBg = DetectLightBackground()
+		}
+	}
 
 	var b strings.Builder
 	if opts.AltScreen {

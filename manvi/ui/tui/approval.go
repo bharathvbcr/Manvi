@@ -344,11 +344,11 @@ func (c *ApprovalCard) options() []string {
 		return append(out, writeInOption)
 	}
 	if !c.Request.Grantable {
-		return []string{"acknowledge — this rule is never grantable [esc/enter]"}
+		return []string{"acknowledge - this rule is never grantable [esc/enter]"}
 	}
 	return []string{
-		"deny — the operation is refused [esc]",
-		"allow once — record a scoped, reasoned grant [enter]",
+		"deny - the operation is refused [esc]",
+		"allow once - record a scoped, reasoned grant [enter]",
 	}
 }
 
@@ -626,11 +626,11 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 				toggleHint = "  [v expand]"
 			}
 		}
-		addBody(render.Styled("┌─ diff preview ", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}).
+		addBody(render.Styled(g.BoxTopLeft+g.HBar+" diff preview ", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}).
 			Append(toggleHint, muted))
 		for idx, dl := range diffLines {
 			if idx >= maxDiff {
-				addBody(render.Styled(fmt.Sprintf("│ … %d more diff lines (press v to toggle)", len(diffLines)-maxDiff), muted))
+				addBody(render.Styled(fmt.Sprintf("%s %s %d more diff lines (press v to toggle)", g.VBar, g.Ellipsis, len(diffLines)-maxDiff), muted))
 				break
 			}
 			st := muted
@@ -642,9 +642,9 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 			case strings.HasPrefix(dl, "@@"):
 				st = render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}
 			}
-			addBody(render.Styled("│ ", muted).Append(render.TruncateWidth(dl, width-3, "…"), st))
+			addBody(render.Styled(g.VBar+" ", muted).Append(render.TruncateWidth(dl, width-3, g.Ellipsis), st))
 		}
-		addBody(render.Styled("└─", muted))
+		addBody(render.Styled(g.BoxBottomLeft+g.HBar, muted))
 	}
 
 	// Pinned action footer: clickable choices, multi-select hint, reason
@@ -681,7 +681,7 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 		if c.isQuestion() {
 			addFooter(render.Styled("your answer (goes back to the model as you type it)", muted))
 		} else {
-			addFooter(render.Styled("reason (required — a grant nobody can review later is not issued)", muted))
+			addFooter(render.Styled("reason (required "+g.Dash+" a grant nobody can review later is not issued)", muted))
 		}
 		res.reasonRow = len(res.footer)
 		blankFooter()
