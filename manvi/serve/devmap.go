@@ -503,30 +503,23 @@ func (m DevmapModule) query(ctx context.Context, raw json.RawMessage) (any, *Err
 	if e != nil {
 		return nil, e
 	}
-	if isExtendedDevmapKind(p.Kind) {
-		extQuery, err := buildExtendedDevmapQuery(p)
-		if err != nil {
-			return nil, badRequest("devmap.query params: %v", err)
-		}
-		extClient, ok := client.(DevmapExtendedClient)
-		if !ok {
-			return nil, dependencyError("devmap query", fmt.Errorf("adapter does not support extended query kind %q", p.Kind))
-		}
-		result, err := extClient.ExtendedQuery(ctx, extQuery)
-		if err != nil {
-			return nil, dependencyError("devmap query", err)
-		}
-		if err := validateExtendedDevmapResult(result); err != nil {
-			return nil, dependencyError("devmap query", err)
-		}
-		if err := envelopeRootMatches(result.Data, root); err != nil {
-			return nil, dependencyError("devmap query", err)
-		}
-		return result, nil
-	}
 	query := mapclient.AdvancedQuery{
-		Kind: p.Kind, Query: p.Query, To: p.To, Targets: p.Targets,
-		Depth: p.Depth, Budget: p.Budget, MinConfidence: p.MinConfidence, MinRung: p.MinRung,
+		Kind:          p.Kind,
+		Query:         p.Query,
+		To:            p.To,
+		Targets:       p.Targets,
+		Depth:         p.Depth,
+		Budget:        p.Budget,
+		MinConfidence: p.MinConfidence,
+		MinRung:       p.MinRung,
+		Since:         p.Since,
+		At:            p.At,
+		File:          p.File,
+		Content:       p.Content,
+		Route:         p.Route,
+		Filter:        p.Filter,
+		Exact:         p.Exact,
+		Limit:         p.Limit,
 	}
 	if err := mapclient.ValidateAdvancedQuery(query); err != nil {
 		return nil, badRequest("devmap.query params: %v", err)

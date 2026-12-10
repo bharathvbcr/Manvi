@@ -89,90 +89,72 @@ const emptyExplore = `{"definitions":{"hidden":0,"items":[],"resolution":"Availa
 	`"truncated":false,"source_freshness":{"fresh":null,"reason":"not checked"}},"seeds":[],"seeds_total":0,"total_impacted":0,"unmatched_targets":[]},` +
 	`"budget":{"total":3000},"limit":10,"query":"Sub"}`
 
-// A write's result names who calls into the file, from which generation, and
-// says so when the index has not seen the write.
-func TestWriteResultCarriesTheImpactSummary(t *testing.T) {
+// File write, patch, and delete complete without spawning synchronous DevMap
+// subprocesses, while still populating writtenSet so subsequent devcouncil_code
+// queries report unseen edits in index_notice.
+func TestWritePatchDeleteSpawnZeroDevmapSubprocesses(t *testing.T) {
 	f := newFixture(t)
 	checkedOut(t, f)
-	newStubIndex(t, f, 4, false)
+	if err := os.MkdirAll(filepath.Join(f.root, "src"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "src", "calc.go"), []byte("package calc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(f.root, "internal"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "internal", "extra.go"), []byte("package internal\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.call("devcouncil_read_file", map[string]string{"path": "src/calc.go"}); res.IsError {
+		t.Fatalf("read seed file failed: %s", res.Text)
+	}
+	if ov := f.payload("devcouncil_request_override", map[string]string{
+		"path": "internal/extra.go", "rule": "scope.unplanned", "reason": "delete temporary file",
+	}); ov["granted"] != true {
+		t.Fatalf("granting delete override failed: %v", ov)
+	}
 
-	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
+	s := newStubIndex(t, f, 4, false)
+
+	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n// a\n"})
 	if res.IsError {
 		t.Fatalf("write refused: %s", res.Text)
 	}
-	for _, want := range []string{"wrote src/calc.go", "index generation 4", "2 caller(s) of src/calc.go",
-		"b/b.go::Bar", "c/c.go::Baz", "The index is stale"} {
-		if !strings.Contains(res.Text, want) {
-			t.Errorf("write result lacks %q:\n%s", want, res.Text)
-		}
+	if !strings.Contains(res.Text, "wrote src/calc.go") {
+		t.Errorf("unexpected write text: %s", res.Text)
 	}
-	if strings.Contains(res.Text, "src/calc.go::Twice") {
-		t.Errorf("a caller inside the written file was listed as an outside caller:\n%s", res.Text)
+	if strings.Contains(res.Text, "impact") {
+		t.Errorf("write result should not run synchronous impact hook:\n%s", res.Text)
 	}
 	if len(res.Wrote) != 1 || res.Wrote[0] != "src/calc.go" {
 		t.Errorf("Wrote = %v", res.Wrote)
 	}
-}
 
-func TestPatchResultCarriesTheImpactSummary(t *testing.T) {
-	f := newFixture(t)
-	checkedOut(t, f)
-	if res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n// a\n"}); res.IsError {
-		t.Fatal(res.Text)
-	}
-	newStubIndex(t, f, 5, true)
-	res := f.call("devcouncil_patch_file", map[string]any{
+	res = f.call("devcouncil_patch_file", map[string]any{
 		"path": "src/calc.go", "target_content": "// a", "replacement_content": "// b"})
 	if res.IsError {
 		t.Fatalf("patch refused: %s", res.Text)
 	}
-	if !strings.Contains(res.Text, "patched src/calc.go") || !strings.Contains(res.Text, "index generation 5") ||
-		!strings.Contains(res.Text, "b/b.go::Bar") {
-		t.Errorf("patch result has no impact summary:\n%s", res.Text)
+	if strings.Contains(res.Text, "impact") {
+		t.Errorf("patch result should not run synchronous impact hook:\n%s", res.Text)
 	}
-	if strings.Contains(res.Text, "stale") {
-		t.Errorf("a fresh index was described as stale:\n%s", res.Text)
-	}
-}
 
-func TestWriteImpactCapsTheCallers(t *testing.T) {
-	f := newFixture(t)
-	checkedOut(t, f)
-	s := newStubIndex(t, f, 4, true)
-	var items []string
-	for i := 0; i < 25; i++ {
-		items = append(items, fmt.Sprintf(`{"source_file":"p/f%02d.go","source_symbol":"p/f%02d.go::Fn%02d","target_file":"src/calc.go"}`, i, i, i))
+	res = f.call("devcouncil_delete_file", map[string]string{"path": "internal/extra.go"})
+	if res.IsError {
+		t.Fatalf("delete refused: %s", res.Text)
 	}
-	s.set(t, "impact", `{"items":[`+strings.Join(items, ",")+`],"resolution":"Available","shown":25,"total":40,"hidden":15,"tokens_used":300,"truncated":true}`)
-	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
-	if !strings.Contains(res.Text, "25 caller(s)") || !strings.Contains(res.Text, "and 15 more") ||
-		!strings.Contains(res.Text, "lower bound") {
-		t.Errorf("cap or truncation not stated:\n%s", res.Text)
+	if strings.Contains(res.Text, "impact") {
+		t.Errorf("delete result should not run synchronous impact hook:\n%s", res.Text)
 	}
-	if strings.Contains(res.Text, "Fn10") {
-		t.Errorf("more than 10 callers were named:\n%s", res.Text)
-	}
-	if extra := len(res.Text) - len("wrote src/calc.go (14 bytes)"); extra > writeImpactMaxBytes+8 {
-		t.Errorf("the summary is %d bytes, past the %d bound", extra, writeImpactMaxBytes)
-	}
-}
 
-// An index that cannot answer leaves the write intact and says the check did
-// not run, rather than saying nothing or reporting no callers.
-func TestWriteImpactSaysWhenTheCheckDidNotRun(t *testing.T) {
-	f := newFixture(t)
-	checkedOut(t, f)
-	s := newStubIndex(t, f, 4, true)
-	s.set(t, "status", `{"generation_id":0}`)
-	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
-	if res.IsError || !strings.Contains(res.Text, "wrote src/calc.go") {
-		t.Fatalf("an unavailable index failed the write: %+v", res)
+	if calls, err := os.ReadFile(filepath.Join(s.dir, "calls")); err == nil && len(strings.TrimSpace(string(calls))) > 0 {
+		t.Fatalf("write/patch/delete spawned DevMap subprocesses: %q", string(calls))
 	}
-	if !strings.Contains(res.Text, "impact check did not run") || !strings.Contains(res.Text, "unknown") {
-		t.Errorf("the write result does not say the impact check did not run:\n%s", res.Text)
-	}
-	if strings.Contains(res.Text, "no callers") {
-		t.Errorf("an unavailable index was reported as having no callers:\n%s", res.Text)
+	unseen, _ := f.reg.written.unseen(4, false)
+	if !strings.Contains(strings.Join(unseen, ","), "src/calc.go") || !strings.Contains(strings.Join(unseen, ","), "internal/extra.go") {
+		t.Fatalf("writtenSet missing edited paths: %v", unseen)
 	}
 }
 
@@ -222,13 +204,18 @@ func TestCodeAnswerLeadsWithAStaleNoticeAfterAWrite(t *testing.T) {
 	}
 }
 
-// A path written under an earlier generation than the current one is in the
-// index; only the paths the current generation cannot contain are named.
+// A path written under an earlier observed generation than the current one is
+// in the index; only the paths the current generation cannot contain are named.
 func TestStaleNoticeNamesOnlyPathsTheIndexHasNotSeen(t *testing.T) {
 	f := newFixture(t)
 	checkedOut(t, f)
 	s := newStubIndex(t, f, 4, false)
 	s.set(t, "explore", emptyExplore)
+	// Observe generation 4 via an initial code query so writtenSet knows the
+	// current generation in memory without spawning a subprocess on write.
+	if res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "Sub"}); res.IsError {
+		t.Fatal(res.Text)
+	}
 	if res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"}); res.IsError {
 		t.Fatal(res.Text)
 	}

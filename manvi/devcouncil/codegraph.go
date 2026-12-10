@@ -1,20 +1,14 @@
 package devcouncil
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
-	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
-	"time"
-	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -108,6 +102,17 @@ type codeQueryArgs struct {
 	Budget        int      `json:"budget"`
 }
 
+type codeAnswerPayload struct {
+	IndexNotice     string         `json:"index_notice,omitempty"`
+	Answer          jsontext.Value `json:"answer"`
+	AnswerIsPartial bool           `json:"answer_is_partial,omitempty"`
+	Degraded        []string       `json:"degraded,omitempty"`
+	IndexGeneration *int           `json:"index_generation,omitempty"`
+	Kind            string         `json:"kind"`
+	SharedEnvelope  map[string]any `json:"shared_envelope,omitempty"`
+	Stale           bool           `json:"stale,omitempty"`
+}
+
 func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result {
 	var args codeQueryArgs
 	if err := decode(call, &args); err != nil {
@@ -117,31 +122,20 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 	if err != nil {
 		return unavailable("code graph", err)
 	}
-	var res devmap.AdvancedResult
-	if isExtendedCodeKind(args.Kind) {
-		cliArgs, stdinContent, valErr := extendedCodeArgs(client.Root, args)
-		if valErr != nil {
-			return tools.Errorf("%v", valErr)
-		}
-		res, err = runExtendedCodeCLI(ctx, client, args.Kind, cliArgs, stdinContent)
-		if err != nil {
-			return unavailable("code graph "+args.Kind, err)
-		}
-	} else {
-		q, valErr := codeQueryFor(args.Kind, args.Query, args.To, args.Targets, args.Depth, args.Budget)
-		if valErr != nil {
-			return tools.Errorf("%v", valErr)
-		}
-		res, err = client.Advanced(devmap.WithCall(ctx), q)
-		if err != nil {
-			return unavailable("code graph "+args.Kind, err)
-		}
+	q, valErr := codeQueryFromArgs(args)
+	if valErr != nil {
+		return tools.Errorf("%v", valErr)
 	}
-	data, withheld, err := withholdGraphSources(res.Data, func(path string) string { return r.readRefusal(path) })
+	res, err := client.Advanced(devmap.WithCall(ctx), q)
 	if err != nil {
 		return unavailable("code graph "+args.Kind, err)
 	}
-	data, shared, err := hoistSharedEnvelopeFields(data)
+	sanitizeProse := !producerOmitsReceiverProse(res.Index)
+	data, withheld, shared, err := processGraphAnswer(
+		res.Data,
+		func(path string) string { return r.readRefusal(path) },
+		sanitizeProse,
+	)
 	if err != nil {
 		return unavailable("code graph "+args.Kind, err)
 	}
@@ -149,46 +143,33 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		return tools.Errorf("the %s answer is %d bytes after redaction, past the %d-byte bound; "+
 			"ask again with a smaller budget or depth", args.Kind, len(data), maxCodeAnswerBytes)
 	}
-	body := map[string]any{"kind": args.Kind, "answer": jsontext.Value(data)}
-	var notes []string
-	stale := false
-	if res.Index != nil {
-		body["index_generation"] = res.Index.GenerationID
-		stale = !res.Index.IsFresh
-	}
-	notes = append(notes, withheld.notes()...)
-	if shared != nil {
-		body["shared_envelope"] = shared
-	}
-	result := payload(body, notes, stale)
-	if notice := r.staleIndexNotice(res.Index); notice != "" {
-		return withLeadingField(result, "index_notice", notice)
-	}
-	return result
-}
 
-// withLeadingField puts a string field first in a payload's JSON object.
-//
-// payload renders its map in key order, which would leave a field named for its
-// importance in the middle of the answer. A stale-index notice is read before
-// the answer or not at all, so it is spliced ahead of the rest. A result that
-// is an error, or whose text is not an indented object, is returned as it is:
-// the notice then is not shown, but the answer is not corrupted.
-func withLeadingField(res tools.Result, key, value string) tools.Result {
-	const open = "{\n"
-	if res.IsError || !strings.HasPrefix(res.Text, open) {
-		return res
+	rawNotes := withheld.notes()
+	cleanNotes := make([]string, len(rawNotes))
+	for i, note := range rawNotes {
+		cleanNotes[i] = WithholdCallSiteSamplesFor(res.Index, note)
 	}
-	name, err := json.Marshal(key)
+	degraded := dedupe(cleanNotes)
+
+	resp := codeAnswerPayload{
+		IndexNotice:     r.staleIndexNotice(res.Index),
+		Answer:          jsontext.Value(data),
+		AnswerIsPartial: len(degraded) > 0,
+		Degraded:        degraded,
+		Kind:            args.Kind,
+		SharedEnvelope:  shared,
+	}
+	if res.Index != nil {
+		gen := res.Index.GenerationID
+		resp.IndexGeneration = &gen
+		resp.Stale = !res.Index.IsFresh
+		r.written.noteGeneration(gen)
+	}
+	encoded, err := json.Marshal(resp, jsontext.WithIndent("  "), jsontext.SpaceAfterColon(true), json.Deterministic(true))
 	if err != nil {
-		return res
+		return tools.Errorf("rendering the answer: %v", err)
 	}
-	text, err := json.Marshal(value)
-	if err != nil {
-		return res
-	}
-	res.Text = open + "  " + string(name) + ": " + string(text) + ",\n" + res.Text[len(open):]
-	return res
+	return tools.Result{Text: string(encoded), Degraded: degraded}
 }
 
 // sharedEnvelopeFields are the completeness fields devmap repeats on every
@@ -230,6 +211,18 @@ func hoistSharedEnvelopeFields(raw []byte) ([]byte, map[string]any, error) {
 		}
 	}
 	walk(root)
+	shared := hoistEnvelopes(envelopes)
+	if shared == nil {
+		return raw, nil, nil
+	}
+	out, err := json.Marshal(root, json.Deterministic(true))
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, shared, nil
+}
+
+func hoistEnvelopes(envelopes []map[string]any) map[string]any {
 	shared := map[string]any{}
 	for _, field := range sharedEnvelopeFields {
 		holders, value, ok := identicalEverywhere(envelopes, field)
@@ -242,14 +235,10 @@ func hoistSharedEnvelopeFields(raw []byte) ([]byte, map[string]any, error) {
 		shared[field] = value
 	}
 	if len(shared) == 0 {
-		return raw, nil, nil
+		return nil
 	}
 	shared["note"] = "each of these was identical in every sub-envelope of the answer and is removed from each"
-	out, err := json.Marshal(root, json.Deterministic(true))
-	if err != nil {
-		return nil, nil, err
-	}
-	return out, shared, nil
+	return shared
 }
 
 // identicalEverywhere reports the envelopes carrying field, and its value, when
@@ -278,258 +267,71 @@ func identicalEverywhere(envelopes []map[string]any, field string) ([]map[string
 	return envelopes, value, true
 }
 
-// codeQueryFor validates the model's arguments into the bounded query, applying
-// this tool's defaults before devmap's own validation runs.
+// codeQueryFor validates the core query arguments into a bounded AdvancedQuery.
 func codeQueryFor(kind, query, to string, targets []string, depth, budget int) (devmap.AdvancedQuery, error) {
-	if devmap.QueryKind(kind) != devmap.QueryAskEvidence {
+	return codeQueryFromArgs(codeQueryArgs{
+		Kind:    kind,
+		Query:   query,
+		To:      to,
+		Targets: targets,
+		Depth:   depth,
+		Budget:  budget,
+	})
+}
+
+// codeQueryFromArgs validates all 14 devcouncil_code query kinds into a bounded
+// devmap.AdvancedQuery, applying this tool's defaults and upper bounds before
+// DevCouncil's own ValidateAdvancedQuery runs.
+func codeQueryFromArgs(args codeQueryArgs) (devmap.AdvancedQuery, error) {
+	kind := devmap.QueryKind(args.Kind)
+	depth := args.Depth
+	switch kind {
+	case devmap.QueryExplore, devmap.QueryImpact, devmap.QueryTrace, devmap.QueryAffected:
 		if depth == 0 {
 			depth = 2
 		}
 		if depth < 1 || depth > codeMaxDepth {
 			return devmap.AdvancedQuery{}, fmt.Errorf("depth must be in 1..%d, got %d", codeMaxDepth, depth)
 		}
-	}
-	if budget == 0 {
-		budget = codeDefaultBudget
-	}
-	if budget < 1 || budget > codeMaxBudget {
-		return devmap.AdvancedQuery{}, fmt.Errorf("budget must be in 1..%d, got %d", codeMaxBudget, budget)
-	}
-	q := devmap.AdvancedQuery{Kind: devmap.QueryKind(kind), Query: strings.TrimSpace(query), To: strings.TrimSpace(to),
-		Targets: targets, Depth: depth, Budget: budget}
-	switch q.Kind {
-	case devmap.QueryExplore, devmap.QueryImpact, devmap.QueryTrace, devmap.QueryAffected, devmap.QueryAskEvidence:
+	case devmap.QueryAskEvidence:
+		// ask_evidence takes no depth; ValidateAdvancedQuery enforces depth == 0.
+	case devmap.QueryBlast, devmap.QuerySuspects, devmap.QuerySkeleton, devmap.QueryLiterals,
+		devmap.QueryDocDrift, devmap.QueryRoutes, devmap.QueryAPIImpact, devmap.QueryCypher, devmap.QueryPreview:
+		if depth < 0 || depth > codeMaxDepth {
+			return devmap.AdvancedQuery{}, fmt.Errorf("depth must be in 1..%d, got %d", codeMaxDepth, depth)
+		}
 	default:
 		return devmap.AdvancedQuery{}, fmt.Errorf(
-			"kind must be one of explore, impact, trace, affected, ask_evidence, blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, or preview; got %q", kind)
-	}
-	if err := devmap.ValidateAdvancedQuery(q); err != nil {
-		return devmap.AdvancedQuery{}, err
-	}
-	return q, nil
-}
-
-func isExtendedCodeKind(kind string) bool {
-	switch kind {
-	case "blast", "suspects", "skeleton", "literals", "doc_drift", "routes", "api_impact", "cypher", "preview":
-		return true
-	default:
-		return false
-	}
-}
-
-func safeCodeArg(name, value string, allowDash bool) (string, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return "", nil
-	}
-	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, 0) {
-		return "", fmt.Errorf("%s contains invalid Unicode or NUL", name)
-	}
-	if !allowDash && strings.HasPrefix(trimmed, "-") {
-		return "", fmt.Errorf("%s must not start with '-'", name)
-	}
-	return trimmed, nil
-}
-
-func extendedCodeArgs(root string, args codeQueryArgs) (cliArgs []string, stdinContent string, err error) {
-	depth := args.Depth
-	if depth < 0 || depth > codeMaxDepth {
-		return nil, "", fmt.Errorf("depth must be in 1..%d, got %d", codeMaxDepth, depth)
+			"kind must be one of explore, impact, trace, affected, ask_evidence, blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, or preview; got %q", args.Kind)
 	}
 	budget := args.Budget
 	if budget == 0 {
 		budget = codeDefaultBudget
 	}
 	if budget < 1 || budget > codeMaxBudget {
-		return nil, "", fmt.Errorf("budget must be in 1..%d, got %d", codeMaxBudget, budget)
+		return devmap.AdvancedQuery{}, fmt.Errorf("budget must be in 1..%d, got %d", codeMaxBudget, budget)
 	}
-	if args.Limit < 0 || args.Limit > 500 {
-		return nil, "", fmt.Errorf("limit must be in 1..500, got %d", args.Limit)
+	q := devmap.AdvancedQuery{
+		Kind:          kind,
+		Query:         strings.TrimSpace(args.Query),
+		To:            strings.TrimSpace(args.To),
+		Targets:       args.Targets,
+		Depth:         depth,
+		Budget:        budget,
+		MinConfidence: args.MinConfidence,
+		Since:         strings.TrimSpace(args.Since),
+		At:            strings.TrimSpace(args.At),
+		File:          strings.TrimSpace(args.File),
+		Content:       args.Content,
+		Route:         strings.TrimSpace(args.Route),
+		Filter:        strings.TrimSpace(args.Filter),
+		Exact:         args.Exact,
+		Limit:         args.Limit,
 	}
-	if args.MinConfidence < 0 || args.MinConfidence > 1 {
-		return nil, "", fmt.Errorf("min_confidence must be in 0..1, got %v", args.MinConfidence)
+	if err := devmap.ValidateAdvancedQuery(q); err != nil {
+		return devmap.AdvancedQuery{}, err
 	}
-
-	query, err := safeCodeArg("query", args.Query, args.Kind == "literals")
-	if err != nil {
-		return nil, "", err
-	}
-	since, err := safeCodeArg("since", args.Since, false)
-	if err != nil {
-		return nil, "", err
-	}
-	at, err := safeCodeArg("at", args.At, false)
-	if err != nil {
-		return nil, "", err
-	}
-	file, err := safeCodeArg("file", args.File, false)
-	if err != nil {
-		return nil, "", err
-	}
-	route, err := safeCodeArg("route", args.Route, false)
-	if err != nil {
-		return nil, "", err
-	}
-	filter, err := safeCodeArg("filter", args.Filter, false)
-	if err != nil {
-		return nil, "", err
-	}
-	var targets []string
-	for _, t := range args.Targets {
-		tok, err := safeCodeArg("targets", t, false)
-		if err != nil {
-			return nil, "", err
-		}
-		if tok != "" {
-			targets = append(targets, tok)
-		}
-	}
-
-	base := []string{"--root", root, "--json"}
-	switch args.Kind {
-	case "blast":
-		if since == "" && at == "" {
-			return nil, "", fmt.Errorf("blast requires since or at")
-		}
-		if since != "" && at != "" {
-			return nil, "", fmt.Errorf("blast accepts either since or at, not both")
-		}
-		out := append([]string{"blast"}, base...)
-		if since != "" {
-			out = append(out, "--since", since)
-		}
-		if at != "" {
-			out = append(out, "--at", at)
-		}
-		if depth > 0 {
-			out = append(out, "--depth", strconv.Itoa(depth))
-		}
-		return out, "", nil
-	case "suspects":
-		if query == "" || since == "" {
-			return nil, "", fmt.Errorf("suspects requires query (symptom) and since")
-		}
-		out := append([]string{"suspects"}, base...)
-		out = append(out, "--since", since)
-		if depth > 0 {
-			out = append(out, "--depth", strconv.Itoa(depth))
-		}
-		return append(out, query), "", nil
-	case "skeleton":
-		if file == "" {
-			file = query
-		}
-		if file == "" {
-			return nil, "", fmt.Errorf("skeleton requires file (or query)")
-		}
-		out := append([]string{"skeleton"}, base...)
-		out = append(out, "--budget", strconv.Itoa(budget), file)
-		return out, "", nil
-	case "literals":
-		if query == "" {
-			return nil, "", fmt.Errorf("literals requires query")
-		}
-		out := append([]string{"literals"}, base...)
-		if args.Exact {
-			out = append(out, "--exact")
-		}
-		out = append(out, "--budget", strconv.Itoa(budget), "--", query)
-		return out, "", nil
-	case "doc_drift":
-		out := append([]string{"doc-drift"}, base...)
-		out = append(out, "--budget", strconv.Itoa(budget))
-		return append(out, targets...), "", nil
-	case "routes":
-		if filter == "" {
-			filter = query
-		}
-		out := append([]string{"routes"}, base...)
-		if filter != "" {
-			out = append(out, "--filter", filter)
-		}
-		return out, "", nil
-	case "api_impact":
-		if route == "" {
-			route = query
-		}
-		if route == "" {
-			return nil, "", fmt.Errorf("api_impact requires route (or query)")
-		}
-		out := append([]string{"api-impact"}, base...)
-		return append(out, route), "", nil
-	case "cypher":
-		if query == "" {
-			return nil, "", fmt.Errorf("cypher requires query")
-		}
-		out := append([]string{"cypher"}, base...)
-		if args.Limit > 0 {
-			out = append(out, "--limit", strconv.Itoa(args.Limit))
-		}
-		return append(out, query), "", nil
-	case "preview":
-		if file == "" {
-			return nil, "", fmt.Errorf("preview requires file")
-		}
-		if args.Content == "" {
-			return nil, "", fmt.Errorf("preview requires content")
-		}
-		if !utf8.ValidString(args.Content) || strings.ContainsRune(args.Content, 0) {
-			return nil, "", fmt.Errorf("content contains invalid Unicode or NUL")
-		}
-		if len(args.Content) > 512<<10 {
-			return nil, "", fmt.Errorf("preview content exceeds 512 KiB")
-		}
-		out := append([]string{"preview"}, base...)
-		out = append(out, "--file", file, "--content", "-", "--budget", strconv.Itoa(budget))
-		if args.MinConfidence > 0 {
-			out = append(out, "--min-confidence", strconv.FormatFloat(args.MinConfidence, 'f', -1, 64))
-		}
-		return out, args.Content, nil
-	default:
-		return nil, "", fmt.Errorf("unsupported kind %q", args.Kind)
-	}
-}
-
-func runExtendedCodeCLI(ctx context.Context, client *devmap.Client, kind string, cliArgs []string, stdinContent string) (devmap.AdvancedResult, error) {
-	status, err := client.Status(devmap.WithCall(ctx))
-	if err != nil {
-		return devmap.AdvancedResult{}, err
-	}
-	timeout := client.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	// #nosec G204 -- client.Binary is the operator-configured devmap binary; cliArgs are validated above.
-	cmd := exec.CommandContext(runCtx, client.Binary, cliArgs...)
-	cmd.Dir = client.Root
-	cmd.Env = childenv.Inherit()
-	if kind == "preview" {
-		cmd.Stdin = strings.NewReader(stdinContent)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = strings.TrimSpace(stdout.String())
-		}
-		if detail != "" {
-			return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", err, detail)
-		}
-		return devmap.AdvancedResult{}, err
-	}
-	raw := bytes.TrimSpace(stdout.Bytes())
-	if len(raw) == 0 || !jsontext.Value(raw).IsValid() {
-		return devmap.AdvancedResult{}, fmt.Errorf("devmap %s returned invalid JSON", kind)
-	}
-	return devmap.AdvancedResult{
-		Data:  append([]byte(nil), raw...),
-		Index: status,
-	}, nil
+	return q, nil
 }
 
 // sourceKeys are the envelope fields that carry file content. The list is
@@ -548,22 +350,16 @@ var sourceKeys = []string{"source", "source_span", "source_indent", "signature",
 // they pass the gate; any other value under evidence is still an excerpt.
 var resolutionSources = map[string]bool{"Resolver": true, "Stored": true, "Reconstructed": true}
 
-// withholdGraphSources removes every source excerpt the read gate would not let
-// the agent read, and every excerpt it cannot attribute to a file.
-//
-// The envelope is devmap's, passed through so its completeness fields
-// (truncated, walk_incomplete, unresolved namesakes) reach the model intact.
-// But an excerpt is file content: devcouncil_graph_query withholds a span by
-// the same rule, and a second graph tool that passed raw source through would
-// be a way round the read gate. An excerpt whose object names no file is
-// withheld too — the check cannot run, and a check that cannot run must not
-// pass.
-func withholdGraphSources(raw []byte, refuse func(string) string) ([]byte, graphWithheld, error) {
+// processGraphAnswer performs read-gate source redaction, optional call-site
+// prose sanitization, and shared completeness-envelope hoisting in a single
+// JSON unmarshal, tree walk, and deterministic marshal pass.
+func processGraphAnswer(raw []byte, refuse func(string) string, sanitizeProse bool) ([]byte, graphWithheld, map[string]any, error) {
 	var root any
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, graphWithheld{}, fmt.Errorf("unparseable graph answer: %w", err)
+		return nil, graphWithheld{}, nil, fmt.Errorf("unparseable graph answer: %w", err)
 	}
 	var withheld graphWithheld
+	var envelopes []map[string]any
 	var walk func(v any, parent string)
 	walk = func(v any, parent string) {
 		switch node := v.(type) {
@@ -589,11 +385,79 @@ func withholdGraphSources(raw []byte, refuse func(string) string) ([]byte, graph
 					withheld.excerpts++
 				}
 			}
-			// Only devmap's prose fields are rewritten. Identity keys (id,
-			// symbol_name, qualified_name, name, nodes) and content keys
-			// (sourceKeys) are never run through the sanitizer: a symbol whose
-			// name or body mentions "call site" is data, and the path gate
-			// already judges its content.
+			// Only devmap's prose fields are rewritten (when legacy prose
+			// sanitization is active). Identity keys (id, symbol_name,
+			// qualified_name, name, nodes) and content keys (sourceKeys) are
+			// never run through the sanitizer.
+			if sanitizeProse {
+				for key, child := range node {
+					if proseKeys[key] {
+						var replaced int
+						node[key], replaced = withholdProse(child)
+						withheld.samples += replaced
+					}
+				}
+			}
+			if _, ok := node[envelopeMarker]; ok {
+				envelopes = append(envelopes, node)
+			}
+			for name, child := range node {
+				walk(child, name)
+			}
+		case []any:
+			for _, child := range node {
+				walk(child, parent)
+			}
+		}
+	}
+	walk(root, "")
+	shared := hoistEnvelopes(envelopes)
+	out, err := json.Marshal(root, json.Deterministic(true))
+	if err != nil {
+		return nil, graphWithheld{}, nil, err
+	}
+	return out, withheld, shared, nil
+}
+
+// withholdGraphSources removes every source excerpt the read gate would not let
+// the agent read, and every excerpt it cannot attribute to a file.
+//
+// The envelope is devmap's, passed through so its completeness fields
+// (truncated, walk_incomplete, unresolved namesakes) reach the model intact.
+// But an excerpt is file content: devcouncil_graph_query withholds a span by
+// the same rule, and a second graph tool that passed raw source through would
+// be a way round the read gate. An excerpt whose object names no file is
+// withheld too — the check cannot run, and a check that cannot run must not
+// pass.
+func withholdGraphSources(raw []byte, refuse func(string) string) ([]byte, graphWithheld, error) {
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil, graphWithheld{}, fmt.Errorf("unparseable graph answer: %w", err)
+	}
+	var withheld graphWithheld
+	var walk func(v any, parent string)
+	walk = func(v any, parent string) {
+		switch node := v.(type) {
+		case map[string]any:
+			path := nodePath(node)
+			for _, key := range sourceKeys {
+				value, ok := node[key].(string)
+				if !ok {
+					continue
+				}
+				if parent == "evidence" && key == "source" && resolutionSources[value] {
+					continue
+				}
+				rule := "source not attributable to a file"
+				if path != "" {
+					rule = refuse(path)
+				}
+				if rule != "" {
+					delete(node, key)
+					node["withheld"] = rule
+					withheld.excerpts++
+				}
+			}
 			for key, child := range node {
 				if proseKeys[key] {
 					var replaced int

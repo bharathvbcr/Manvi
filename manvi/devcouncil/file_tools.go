@@ -438,7 +438,7 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 	if creating {
 		result = annotateReuse(result, r.checkReuse(ctx, reusePath))
 	}
-	return r.noteWriteImpact(ctx, result, decision.Target)
+	return r.noteWriteImpact(result, decision.Target)
 }
 
 // writeFailure is the result of a write that did not complete. When the failure
@@ -507,7 +507,7 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		// A path that comes back is a new file the agent has not read, and the
 		// index still holds the file that is gone.
 		r.inspected.forget(normalizedDelete)
-		return r.noteWriteImpact(ctx, annotate(
+		return r.noteWriteImpact(annotate(
 			tools.Result{
 				Text:  fmt.Sprintf("deleted %s", decision.Target),
 				Wrote: []string{decision.Target},
@@ -1619,7 +1619,7 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 		r.inspected.mark(decision.Target, sha256.Sum256([]byte(content)))
 	}
 
-	return r.noteWriteImpact(ctx, annotate(
+	return r.noteWriteImpact(annotate(
 		tools.Result{
 			Text:  fmt.Sprintf("patched %s (%d bytes)", decision.Target, len(content)),
 			Wrote: []string{decision.Target},

@@ -3,8 +3,66 @@ package devcouncil
 import (
 	"encoding/json/v2"
 	"regexp"
+	"strconv"
 	"strings"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 )
+
+// producerOmitsReceiverProse reports whether the DevMap producer that generated
+// an answer is known to omit raw receiver source text from its prose notes
+// (DevCouncil/rust/devmap-query/src/engine/gaps.rs). It fails closed (false)
+// when status is absent, unknown, or from an older pinned binary so legacy
+// binaries remain protected by WithholdCallSiteSamples.
+func producerOmitsReceiverProse(status *devmap.Status) bool {
+	if status == nil {
+		return false
+	}
+	if status.Capabilities != nil {
+		if raw, exists := status.Capabilities["prose_omits_receivers"]; exists {
+			omits, ok := raw.(bool)
+			return ok && omits
+		}
+	}
+	return binaryVersionAtLeast(status.BinaryVersion, 0, 2, 6)
+}
+
+func binaryVersionAtLeast(version string, minMajor, minMinor, minPatch int) bool {
+	v := strings.TrimSpace(strings.TrimPrefix(version, "v"))
+	if v == "" {
+		return false
+	}
+	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 3 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	patch, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil || major < 0 || minor < 0 || patch < 0 {
+		return false
+	}
+	if major != minMajor {
+		return major > minMajor
+	}
+	if minor != minMinor {
+		return minor > minMinor
+	}
+	return patch >= minPatch
+}
+
+// WithholdCallSiteSamplesFor skips regex prose rewriting when the producer
+// status proves raw receiver text is already omitted from prose, while keeping
+// older or unverified binaries protected by WithholdCallSiteSamples.
+func WithholdCallSiteSamplesFor(status *devmap.Status, text string) string {
+	if producerOmitsReceiverProse(status) {
+		return text
+	}
+	return WithholdCallSiteSamples(text)
+}
 
 // WithheldCallSiteSample replaces a sample of call-site labels in devmap prose.
 const WithheldCallSiteSample = "[call-site sample withheld]"

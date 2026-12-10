@@ -142,9 +142,8 @@ func TestUnredactedReadStillCountsAsReadInFull(t *testing.T) {
 	}
 }
 
-// A hung index must not hold a write for longer than writeImpactTimeout plus
-// the write's own work, and the result must say the callers are unknown rather
-// than read as a clean check. The slack absorbs host load, not a second wait.
+// Writes never spawn synchronous DevMap subprocesses, so even a hung devmap
+// binary cannot delay devcouncil_write_file.
 func TestWriteDoesNotWaitOnAHungImpactLookup(t *testing.T) {
 	f := newFixture(t)
 	checkedOut(t, f)
@@ -165,17 +164,14 @@ func TestWriteDoesNotWaitOnAHungImpactLookup(t *testing.T) {
 	start := time.Now()
 	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
 	elapsed := time.Since(start)
-	t.Logf("write with a hung impact lookup returned after %s", elapsed)
+	t.Logf("write with a hung devmap binary returned after %s", elapsed)
 	if res.IsError {
 		t.Fatalf("write refused: %s", res.Text)
 	}
-	if elapsed > writeImpactTimeout+5*time.Second {
-		t.Errorf("write waited %s on the impact lookup, bound is %s", elapsed, writeImpactTimeout)
+	if elapsed > 2*time.Second {
+		t.Errorf("write waited %s despite no synchronous impact lookup expected", elapsed)
 	}
-	if !strings.Contains(res.Text, "impact check did not run") || !strings.Contains(res.Text, "unknown") {
-		t.Errorf("a write whose impact lookup did not finish does not say impact is unknown:\n%s", res.Text)
-	}
-	if strings.Contains(res.Text, "no callers") {
-		t.Errorf("an unfinished lookup read as a clean one:\n%s", res.Text)
+	if calls, err := os.ReadFile(filepath.Join(s.dir, "calls")); err == nil && strings.Contains(string(calls), "impact") {
+		t.Errorf("write spawned unexpected DevMap impact subprocess: %q", string(calls))
 	}
 }

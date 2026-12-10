@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 )
 
 const leakMarker = "ZQ97LEAK_marker"
@@ -206,5 +208,54 @@ func TestCodeGraphKeepsTheCountOfAPrefixedWalkIncomplete(t *testing.T) {
 	degraded, _ := body["degraded"].([]string)
 	if len(degraded) != 1 || !strings.Contains(degraded[0], realPrefix+"4 call site(s) could not be bound") || strings.Contains(degraded[0], leakMarker) {
 		t.Errorf("payload degraded = %q", degraded)
+	}
+}
+
+func TestWithholdCallSiteSamplesGatedByProducerCapabilityOrVersion(t *testing.T) {
+	note := "2 call site(s) the resolver could not bind name a symbol this answer reached (callee_only) — an untyped receiver — so callers through them are not in it"
+
+	// Legacy / pinned / unknown producers remain protected by regex sanitization.
+	for name, status := range map[string]*devmap.Status{
+		"nil status":            nil,
+		"empty version":         {BinaryVersion: ""},
+		"pinned 0.2.5":          {BinaryVersion: "0.2.5"},
+		"explicit false cap":    {BinaryVersion: "0.3.0", Capabilities: map[string]any{"prose_omits_receivers": false}},
+		"malformed version str": {BinaryVersion: "dev"},
+	} {
+		if got := WithholdCallSiteSamplesFor(status, note); !strings.Contains(got, WithheldCallSiteSample) {
+			t.Errorf("%s: expected regex sanitization to run, got %q", name, got)
+		}
+	}
+
+	// Newer DevMap builds (>= 0.2.6 or explicit capability) skip regex rewriting.
+	for name, status := range map[string]*devmap.Status{
+		"capability true on 0.2.5": {BinaryVersion: "0.2.5", Capabilities: map[string]any{"prose_omits_receivers": true}},
+		"version 0.2.6":            {BinaryVersion: "0.2.6"},
+		"version v0.3.0-rc1":       {BinaryVersion: "v0.3.0-rc1"},
+	} {
+		if got := WithholdCallSiteSamplesFor(status, note); got != note {
+			t.Errorf("%s: expected prose rewriting to be skipped, got %q", name, got)
+		}
+	}
+
+	// Single-pass processGraphAnswer still enforces read-gate redaction even
+	// when prose rewriting is skipped for newer DevMap builds.
+	raw := []byte(`{"a":{"truncated":false,"source_freshness":{"fresh":null},"file_path":"secrets/vault.go","source":"` + leakMarker + `","walk_incomplete":"` + note + `"},` +
+		`"b":{"truncated":false,"source_freshness":{"fresh":null}}}`)
+	out, withheld, shared, err := processGraphAnswer(raw, refuseSecretsDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), leakMarker) {
+		t.Errorf("read gate did not redact source when prose rewriting skipped: %s", out)
+	}
+	if withheld.excerpts != 1 || withheld.samples != 0 {
+		t.Errorf("withheld = %+v, want {excerpts:1 samples:0}", withheld)
+	}
+	if !strings.Contains(string(out), "callee_only") {
+		t.Errorf("prose should be preserved when sanitizeProse=false: %s", out)
+	}
+	if shared == nil || shared["source_freshness"] == nil {
+		t.Errorf("shared_envelope should still hoist source_freshness in single pass: %+v", shared)
 	}
 }
