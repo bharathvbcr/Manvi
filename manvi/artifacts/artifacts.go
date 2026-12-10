@@ -570,7 +570,7 @@ func (s *Store) Get(name string) (*Artifact, error) {
 // notFoundOr words a missing artifact as ErrNotFound and passes every other
 // error through unchanged.
 func notFoundOr(clean string, err error) error {
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 		return fmt.Errorf("artifacts: artifact %q %w", clean, ErrNotFound)
 	}
 	return err
@@ -692,7 +692,7 @@ func readArtifact(root *os.Root, clean, fullPath string, withContent bool) (*Art
 		}
 	case errors.Is(err, ErrUnsupportedFileSystem):
 		return nil, err
-	case !errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, treefile.ErrRefused) || !errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("artifacts: the metadata of %q is unreadable: %w", clean, err)
 	}
 	art.Name = clean
@@ -826,7 +826,7 @@ func (s *Store) List() ([]*Artifact, error) {
 
 		art, err := readArtifact(root, name, s.contentPath(name), false)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
+			if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 				return nil // removed while the walk was running
 			}
 			skipped = append(skipped, EntryError{Name: name, Reason: err.Error(), Err: err})

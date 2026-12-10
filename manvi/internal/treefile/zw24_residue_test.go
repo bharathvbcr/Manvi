@@ -799,3 +799,83 @@ func TestANameReplacedBetweenTheLookupAndTheCountIsReadAgain(t *testing.T) {
 		t.Logf("sent round by the check before the read (events: %q)", events)
 	}
 }
+
+// When safefile.OpenNoFollow returns fs.ErrNotExist and the fallback Lstat
+// returns a non-absence error, openRegular must not join fs.ErrNotExist into
+// the result: refusals (ENOTDIR, ELOOP) match ErrRefused alone, host errors
+// (EACCES, EIO) match neither ErrRefused nor fs.ErrNotExist, and genuine
+// absence still returns fs.ErrNotExist.
+func TestOpenRegularLstatFallbackErrorsNeverMatchErrNotExist(t *testing.T) {
+	anchor, _ := tree(t)
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	saved := lookupName
+	t.Cleanup(func() { lookupName = saved })
+
+	refusalCases := []struct {
+		name  string
+		errno syscall.Errno
+	}{
+		{name: "ENOTDIR", errno: syscall.ENOTDIR},
+		{name: "ELOOP", errno: syscall.ELOOP},
+	}
+	for _, tc := range refusalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			lookupName = func(_ *os.Root, name string) (fs.FileInfo, error) {
+				return nil, &fs.PathError{Op: "lstat", Path: name, Err: tc.errno}
+			}
+			_, err := ReadFile(root, "absent", ReadOptions{Limit: 16})
+			if !errors.Is(err, ErrRefused) {
+				t.Fatalf("%s fallback = %v; want ErrRefused", tc.name, err)
+			}
+			if !errors.Is(err, tc.errno) {
+				t.Fatalf("%s fallback = %v; want cause %v", tc.name, err, tc.errno)
+			}
+			if errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s fallback = %v; must not match fs.ErrNotExist", tc.name, err)
+			}
+		})
+	}
+
+	hostCases := []struct {
+		name  string
+		errno syscall.Errno
+		want  error
+	}{
+		{name: "EACCES", errno: syscall.EACCES, want: fs.ErrPermission},
+		{name: "EIO", errno: syscall.EIO, want: syscall.EIO},
+	}
+	for _, tc := range hostCases {
+		t.Run(tc.name, func(t *testing.T) {
+			lookupName = func(_ *os.Root, name string) (fs.FileInfo, error) {
+				return nil, &fs.PathError{Op: "lstat", Path: name, Err: tc.errno}
+			}
+			_, err := ReadFile(root, "absent", ReadOptions{Limit: 16})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("%s fallback = %v; want %v", tc.name, err, tc.want)
+			}
+			if errors.Is(err, ErrRefused) {
+				t.Fatalf("%s fallback = %v; must not match ErrRefused", tc.name, err)
+			}
+			if errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s fallback = %v; must not match fs.ErrNotExist", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("Absent", func(t *testing.T) {
+		lookupName = saved
+		_, err := ReadFile(root, "absent", ReadOptions{Limit: 16})
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("absent file = %v; want fs.ErrNotExist", err)
+		}
+		if errors.Is(err, ErrRefused) {
+			t.Fatalf("absent file = %v; must not match ErrRefused", err)
+		}
+	})
+}
+
