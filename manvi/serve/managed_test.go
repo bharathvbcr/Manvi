@@ -427,7 +427,7 @@ func TestManagedHostPersistsCallbacksAndRequiresNativeActivationBeforeOneTurn(t 
 			if !found || !strings.HasPrefix(brief, "## Agent guidance\n") || !containsEither(brief, "waylode_insights", "gitpulse_insights") || !strings.Contains(brief, "## Title\nInspect fixture\n") {
 				t.Fatalf("the managed turn did not deliver the recorded brief with its guidance:\n%s", turn)
 			}
-			if !strings.Contains(preface, "waylode_complete_task") || !strings.Contains(preface, "Do not publish changes") {
+			if !strings.Contains(preface, "task-completion tool") || !strings.Contains(preface, "Do not publish changes") {
 				t.Fatalf("an ask-mode turn lost its completion or publishing rule:\n%s", preface)
 			}
 			if withRequest && session.replies.Load() != 1 {
@@ -466,15 +466,17 @@ func TestManagedTurnScopesTheAttemptAndKeepsTheBriefVerbatim(t *testing.T) {
 			if !strings.Contains(preface, "This is one unattended turn") {
 				t.Fatalf("%s/%s: single-turn prompt missing single-turn phrasing:\n%s", provider, mode, preface)
 			}
-			if strings.Contains(preface, "waylode_complete_task") == (mode == "inspect") {
+			if strings.Contains(preface, "task-completion tool") == (mode == "inspect") {
 				t.Fatalf("%s/%s: completion rule is wrong for the mode:\n%s", provider, mode, preface)
 			}
-			// An inspect turn names neither spelling of the completion tool.
-			if mode == "inspect" && containsEither(preface, "waylode_complete_task", "gitpulse_complete_task") {
-				t.Fatalf("%s/inspect: names a completion tool it must not use:\n%s", provider, preface)
+			// No mode hardcodes Waylode or legacy GitPulse MCP tool names.
+			for _, forbidden := range []string{"waylode_complete_task", "gitpulse_complete_task", "waylode_agent_inbox", "waylode_agent_send", "waylode_inbox_read"} {
+				if strings.Contains(preface, forbidden) {
+					t.Fatalf("%s/%s: managedTurn must not hardcode %q:\n%s", provider, mode, forbidden, preface)
+				}
 			}
-			if mode != "inspect" && !strings.Contains(preface, "waylode_agent_inbox") {
-				t.Fatalf("%s/%s: non-inspect turn missing A2A peer guidance:\n%s", provider, mode, preface)
+			if mode != "inspect" && !strings.Contains(preface, "attached MCP tools") {
+				t.Fatalf("%s/%s: non-inspect turn missing generic MCP guidance:\n%s", provider, mode, preface)
 			}
 			if mode == "inspect" && !strings.Contains(preface, "do not modify files or change the task's status") {
 				t.Fatalf("%s/inspect: not told to leave files and status alone:\n%s", provider, preface)
