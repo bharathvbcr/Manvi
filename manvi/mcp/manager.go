@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -176,11 +177,61 @@ type trustStore struct {
 	err error
 }
 
-// loadTrustStore reads the authorization list fresh.
-//
-// Fresh on every check, not cached, so an operator who authorizes a server can
-// retry without restarting the harness — and so a revocation takes effect the
-// moment it is written rather than at the next boot.
+// trustStatKey identifies a trust file version by its filesystem metadata so
+// loadTrustStore can skip re-reading and re-parsing mcp-trust.json when
+// mtime, size, inode, and device are unchanged.
+type trustStatKey struct {
+	mtimeUnixNano int64
+	size          int64
+	ino           uint64
+	dev           uint64
+}
+
+type cachedTrustFile struct {
+	key          trustStatKey
+	fingerprints []string
+}
+
+const maxTrustCacheEntries = 32
+
+var (
+	trustCacheMu    sync.RWMutex
+	trustCache      = map[string]cachedTrustFile{}
+	trustParseCount atomic.Int64
+)
+
+func invalidateTrustCache(path string) {
+	trustCacheMu.Lock()
+	delete(trustCache, path)
+	trustCacheMu.Unlock()
+}
+
+func lookupTrustCache(path string, key trustStatKey) ([]string, bool) {
+	trustCacheMu.RLock()
+	entry, ok := trustCache[path]
+	trustCacheMu.RUnlock()
+	if !ok || entry.key != key {
+		return nil, false
+	}
+	return entry.fingerprints, true
+}
+
+func storeTrustCache(path string, key trustStatKey, fingerprints []string) {
+	trustCacheMu.Lock()
+	if len(trustCache) >= maxTrustCacheEntries {
+		clear(trustCache)
+	}
+	trustCache[path] = cachedTrustFile{
+		key:          key,
+		fingerprints: fingerprints,
+	}
+	trustCacheMu.Unlock()
+}
+
+// loadTrustStore reads the authorization list, caching parsed fingerprints by
+// file stat metadata (mtime, size, inode, device) so repeated checks avoid
+// re-parsing mcp-trust.json when unchanged while still enforcing additions,
+// revocations, and read errors immediately.
 //
 // root is the repository this manager serves. A trust file resolving to
 // somewhere inside it is refused outright: the whole mechanism rests on the
@@ -213,22 +264,58 @@ func loadTrustStore(root string) trustStore {
 		return store
 	}
 
-	data, readErr := readTrustFile(path)
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		invalidateTrustCache(path)
+		if !os.IsNotExist(statErr) {
+			store.err = fmt.Errorf("reading the authorization file %s: %w", path, statErr)
+		}
+		return store
+	}
+	if !info.Mode().IsRegular() {
+		invalidateTrustCache(path)
+		store.err = fmt.Errorf("reading the authorization file %s: not a regular file (%s)", path, info.Mode().Type())
+		return store
+	}
+	if info.Size() > maxTrustFileBytes {
+		invalidateTrustCache(path)
+		store.err = fmt.Errorf("reading the authorization file %s: %d bytes, over the %d-byte limit",
+			path, info.Size(), maxTrustFileBytes)
+		return store
+	}
+	if stamp, ok := trustFileStamp(info); ok {
+		if cached, hit := lookupTrustCache(path, stamp); hit {
+			for _, fp := range cached {
+				store.fingerprints[fp] = struct{}{}
+			}
+			return store
+		}
+	}
+
+	data, readInfo, readErr := readTrustFileWithInfo(path)
 	if readErr != nil {
+		invalidateTrustCache(path)
 		if !os.IsNotExist(readErr) {
 			store.err = fmt.Errorf("reading the authorization file %s: %w", path, readErr)
 		}
 		return store
 	}
+	trustParseCount.Add(1)
 	var tf TrustFile
 	if err := json.Unmarshal(data, &tf); err != nil {
+		invalidateTrustCache(path)
 		store.err = fmt.Errorf("parsing the authorization file %s: %w", path, err)
 		return store
 	}
+	fps := make([]string, 0, len(tf.Authorized))
 	for _, entry := range tf.Authorized {
 		if fp := strings.ToLower(strings.TrimSpace(entry.Fingerprint)); fp != "" {
+			fps = append(fps, fp)
 			store.fingerprints[fp] = struct{}{}
 		}
+	}
+	if readStamp, ok := trustFileStamp(readInfo); ok {
+		storeTrustCache(path, readStamp, fps)
 	}
 	return store
 }
@@ -237,37 +324,38 @@ func loadTrustStore(root string) trustStore {
 // hundred bytes an entry; anything near this is not one.
 const maxTrustFileBytes = 4 << 20
 
-// readTrustFile reads the authorization file as a bounded, regular file only. The
-// path is the operator's, but it may be a FIFO or a device or something enormous,
-// and this runs under a survey on every call: it is opened O_NONBLOCK so a FIFO
-// cannot hang the open, refused unless the handle is a regular file, and read
-// through a limit, so no more than the cap is ever held. Anything unreadable is an
-// error and so fails closed (the servers it covered are not started, and running
-// ones are closed, loudly).
-func readTrustFile(path string) ([]byte, error) {
+// readTrustFileWithInfo reads the authorization file as a bounded, regular file
+// only and returns the FileInfo from the opened descriptor so cache keys match
+// the exact file contents read. The path is the operator's, but it may be a
+// FIFO or a device or something enormous, and this runs under a survey on every
+// call: it is opened O_NONBLOCK so a FIFO cannot hang the open, refused unless
+// the handle is a regular file, and read through a limit, so no more than the
+// cap is ever held. Anything unreadable is an error and so fails closed (the
+// servers it covered are not started, and running ones are closed, loudly).
+func readTrustFileWithInfo(path string) ([]byte, fs.FileInfo, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 -- the operator's own trust file path
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
+		return nil, nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
 	}
 	if info.Size() > maxTrustFileBytes {
-		return nil, fmt.Errorf("%d bytes, over the %d-byte limit", info.Size(), maxTrustFileBytes)
+		return nil, nil, fmt.Errorf("%d bytes, over the %d-byte limit", info.Size(), maxTrustFileBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxTrustFileBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data) > maxTrustFileBytes {
-		return nil, fmt.Errorf("grew past the %d-byte limit while it was read", maxTrustFileBytes)
+		return nil, nil, fmt.Errorf("grew past the %d-byte limit while it was read", maxTrustFileBytes)
 	}
-	return data, nil
+	return data, info, nil
 }
 
 func trustFilePath() (string, error) {
@@ -1586,7 +1674,31 @@ func (m *Manager) BeginSurvey() *Survey {
 }
 
 // maxConcurrentSurveys bounds how many servers a survey starts at once.
-const maxConcurrentSurveys = 8
+const maxConcurrentSurveys = 4
+
+// StaticServerTools returns tools advertised by authorized static plugin
+// manifests without starting any server processes.
+func (m *Manager) StaticServerTools() []ServerTools {
+	if m == nil || !m.Enabled() {
+		return nil
+	}
+	names := m.ServerNames()
+	if len(names) == 0 {
+		return nil
+	}
+	survey := m.BeginSurvey()
+	var out []ServerTools
+	for _, name := range names {
+		if tools, ok := survey.staticTools(name); ok {
+			out = append(out, ServerTools{
+				Server: name,
+				Tools:  append([]Tool(nil), tools...),
+				Static: true,
+			})
+		}
+	}
+	return out
+}
 
 // startable reports whether name is registered and passes authorization under
 // this survey's read.
