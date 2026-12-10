@@ -80,3 +80,12 @@ func growWorkingSet(need uintptr) error {
 	}
 	return nil
 }
+
+// lockedMemoryLimitExhausted has no RLIMIT_MEMLOCK equivalent on Windows.
+func lockedMemoryLimitExhausted(int) bool { return false }
+
+// isLockedMemoryQuotaErr reports whether err is a Windows working-set or
+// locked-memory quota error where probing a smaller page count may still succeed.
+func isLockedMemoryQuotaErr(err error) bool {
+	return errors.Is(err, windows.ERROR_WORKING_SET_QUOTA) || errors.Is(err, windows.ERROR_NOT_ENOUGH_MEMORY)
+}

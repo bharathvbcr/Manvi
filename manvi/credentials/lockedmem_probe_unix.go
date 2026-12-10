@@ -29,3 +29,22 @@ func probeLockedMemory(pages int) error {
 	}
 	return lockErr
 }
+
+// lockedMemoryLimitExhausted reports whether the process's RLIMIT_MEMLOCK is
+// already below pages, which guarantees any mlock of pages would fail.
+func lockedMemoryLimitExhausted(pages int) bool {
+	var lim unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_MEMLOCK, &lim); err != nil {
+		return false
+	}
+	if uint64(lim.Cur) == uint64(unix.RLIM_INFINITY) {
+		return false
+	}
+	return uint64(lim.Cur) < uint64(pages)*uint64(os.Getpagesize())
+}
+
+// isLockedMemoryQuotaErr reports whether err is a kernel locked-memory quota
+// error where probing a smaller page count may still succeed.
+func isLockedMemoryQuotaErr(err error) bool {
+	return errors.Is(err, unix.ENOMEM) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EAGAIN)
+}
