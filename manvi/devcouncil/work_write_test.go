@@ -434,7 +434,18 @@ func TestWorkLivenessIsRecheckedImmediatelyBeforeThePut(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		env.api.beforePut = func(context.Context) { cancel() }
 		env.board.reset()
-		p := env.refusal(env.callCtx(ctx, "work_update_own_item", map[string]any{"expected_revision": own.Revision, "log": "x"}))
+		// tools.Registry.Run reports a call whose context ended while it ran
+		// as context.Canceled beside the result the tool returned (#135), so
+		// the error is expected here and the typed refusal is still the result.
+		raw, err := json.Marshal(map[string]any{"expected_revision": own.Revision, "log": "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, runErr := env.pipe.Run(ctx, tools.Call{ID: "w1", Name: "work_update_own_item", Arguments: raw})
+		if !errors.Is(runErr, context.Canceled) {
+			t.Errorf("Run returned error %v, want context.Canceled", runErr)
+		}
+		p := env.refusal(res)
 		if p.Error != "cancelled" || env.putCalls() != 0 {
 			t.Errorf("answered %q with %d put(s), want cancelled and none", p.Error, env.putCalls())
 		}
