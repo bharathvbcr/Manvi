@@ -707,6 +707,19 @@ func (l *Loop) effectiveMaxTokens() int {
 	return 0
 }
 
+// recordMalformedEvents appends a session.MalformedToolCall event for each
+// tool call the adapter could not reconstruct, without injecting a retry prompt.
+func (l *Loop) recordMalformedEvents(response llm.Response) error {
+	for _, m := range response.Malformed {
+		if _, err := l.log.Append(session.MalformedToolCall, session.MalformedCallData{
+			ToolCallID: llm.CallID(boundField(string(m.ID))), Tool: boundField(m.Name), Reason: boundField(m.Reason),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // reportMalformed records the failure and hands the model a usable account of
 // it, as a user message rather than a tool result: a tool result must name a
 // call id the assistant message actually contains, and a call that could not be
@@ -728,18 +741,15 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 		b.WriteString("\nSend the call again in full.")
 	}
 
-	for _, m := range response.Malformed {
-		if _, err := l.log.Append(session.MalformedToolCall, session.MalformedCallData{
-			ToolCallID: llm.CallID(boundField(string(m.ID))), Tool: boundField(m.Name), Reason: boundField(m.Reason),
-		}); err != nil {
-			return err
-		}
+	if err := l.recordMalformedEvents(response); err != nil {
+		return err
 	}
 	_, err := l.log.Append(session.UserMessage, session.MessageData{
 		Message: llm.Message{
 			Role:    llm.RoleUser,
 			Content: []llm.ContentBlock{llm.TextBlock{Text: b.String()}},
 		},
+		Origin: session.OriginHarness,
 	})
 	return err
 }
@@ -954,6 +964,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// across the turn, for the same reason: a provider that keeps pausing is not
 	// a condition more requests will fix.
 	pauses := 0
+	// malformedRetries counts responses whose tool calls the adapter could not
+	// reconstruct, across the turn: a model that keeps emitting unreadable calls
+	// will not recover by burning the entire step budget.
+	malformedRetries := 0
 	for step := 1; ; step++ {
 		// The budget, not the step number. They are the same for a turn that
 		// keeps getting somewhere, and the ceiling still cannot be exceeded
@@ -1041,13 +1055,19 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		// discarded every completed step of the turn with it.
 		if len(response.Malformed) > 0 {
 			out.Malformed += len(response.Malformed)
-			if err := l.reportMalformed(response); err != nil {
+			if malformedRetries < maxMalformedRetries {
+				malformedRetries++
+				if err := l.reportMalformed(response); err != nil {
+					return out, err
+				}
+				if err := l.endStep(); err != nil {
+					return out, err
+				}
+				continue
+			}
+			if err := l.recordMalformedEvents(response); err != nil {
 				return out, err
 			}
-			if err := l.endStep(); err != nil {
-				return out, err
-			}
-			continue
 		}
 
 		if err := l.endStep(); err != nil {
@@ -1992,6 +2012,11 @@ const maxNullRetries = 3
 // that paused. Past it the turn ends on llm.StopPause and says so, unfinished.
 const maxPauses = 4
 
+// maxMalformedRetries bounds how many times a turn asks the model to resend
+// unreadable tool calls. Past it the final malformed events are recorded and
+// the step falls through to closeOrBounce.
+const maxMalformedRetries = 3
+
 // isNullResponse reports a response the server completed having generated
 // nothing: no text, no tool call, and no output tokens.
 //
@@ -2009,6 +2034,12 @@ func isNullResponse(r llm.Response) bool {
 	// turned "the model thought and had nothing to say" — a real state the
 	// turn's terminal checkpoint exists to handle — into a retry.
 	if len(r.Message.Content) > 0 {
+		return false
+	}
+	// A response carrying malformed tool calls is handled by the malformed
+	// retry path, not the null-response retry path, even when the server
+	// reported zero output tokens.
+	if len(r.Malformed) > 0 {
 		return false
 	}
 	// And no tokens of any kind. This is the shape the live endpoint sends:
