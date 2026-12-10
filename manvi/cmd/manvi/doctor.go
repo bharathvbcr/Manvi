@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -96,6 +98,8 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		_, _ = fmt.Fprintln(out, "                  repository boundary are not enforced; writes can land")
 		_, _ = fmt.Fprintln(out, "                  anywhere, and every decision is recorded as unchecked")
 	}
+
+	reportDoctorContainment(out, reg)
 
 	agentGrants, _, err := reg.Bool(flags.GrantsAgentEnabled)
 	if err != nil {
@@ -514,5 +518,72 @@ func reportArtifactFileSystem(out io.Writer, store *artifacts.Store) {
 	}
 	if probe.Ancestor {
 		_, _ = fmt.Fprintf(out, "                  %s does not exist yet; probed its nearest existing directory\n", hygiene.EscapeLine(probe.Dir))
+	}
+}
+
+// execContainmentLauncherProbe reports the fixed-path sandbox launcher binary
+// and whether it is present and executable on goos for mode. Replaced only in
+// tests.
+var execContainmentLauncherProbe = probeExecContainmentLauncher
+
+func probeExecContainmentLauncher(goos, mode string) (string, error) {
+	switch mode {
+	case execContainmentSecrets:
+		if goos != "darwin" {
+			return sandbox.SandboxExecPath, fmt.Errorf("%s exists only on macOS and this host is %s", sandbox.SandboxExecPath, goos)
+		}
+		return sandbox.SandboxExecPath, checkExecutableFile(sandbox.SandboxExecPath)
+	case execContainmentWorkspace, execContainmentOff, "":
+		switch goos {
+		case "darwin":
+			return sandbox.SandboxExecPath, checkExecutableFile(sandbox.SandboxExecPath)
+		case "linux":
+			return sandbox.BwrapPath, checkExecutableFile(sandbox.BwrapPath)
+		default:
+			return "", fmt.Errorf("local OS containment is unsupported on %s", goos)
+		}
+	default:
+		return "", fmt.Errorf("unknown containment mode %q", mode)
+	}
+}
+
+func checkExecutableFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("%s is not an executable file", path)
+	}
+	return nil
+}
+
+// reportDoctorContainment prints the effective shell containment mode, its
+// origin, and the availability of the host's fixed-path launcher binary
+// (/usr/bin/sandbox-exec on macOS, /usr/bin/bwrap on Linux).
+func reportDoctorContainment(out io.Writer, reg *flags.Registry) {
+	mode, origin := effectiveExecContainment(reg)
+	_, _ = fmt.Fprintf(out, "  containment     %s (%s)\n", mode, origin)
+
+	launcher, err := execContainmentLauncherProbe(runtime.GOOS, mode)
+	active := mode == execContainmentSecrets || mode == execContainmentWorkspace
+	switch {
+	case active && err == nil:
+		_, _ = fmt.Fprintf(out, "                  %s reachable — devcouncil_exec_command runs contained\n", launcher)
+	case active && err != nil:
+		if launcher != "" {
+			_, _ = fmt.Fprintf(out, "                  %s UNAVAILABLE: %v\n", launcher, err)
+		} else {
+			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
+		}
+		_, _ = fmt.Fprintln(out, "                  devcouncil_exec_command will refuse rather than run uncontained")
+	case err == nil:
+		_, _ = fmt.Fprintf(out, "                  %s reachable (inactive while containment is off)\n", launcher)
+	default:
+		if launcher != "" {
+			_, _ = fmt.Fprintf(out, "                  %s UNAVAILABLE: %v\n", launcher, err)
+		} else {
+			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
+		}
 	}
 }

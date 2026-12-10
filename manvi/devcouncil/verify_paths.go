@@ -282,7 +282,10 @@ func VerifyPresent(ctx context.Context, c PathChecker, paths []string, command s
 // of 128 paths out of 200 settled as "passed". Only a report with none of the
 // three passes.
 func (p PathReport) settle() PathReport {
-	p.Verdict = settleVerdict(len(p.Findings) > 0, len(p.Degraded) > 0 || len(p.Omitted) > 0)
+	owed := len(p.Omitted) > 0 || slices.ContainsFunc(p.Degraded, func(note string) bool {
+		return !isVerifyUncontainedNote(note)
+	})
+	p.Verdict = settleVerdict(len(p.Findings) > 0, owed)
 	return p
 }
 
@@ -498,11 +501,30 @@ func (r *Registry) untrackedAmong(ctx context.Context, paths []string) ([]string
 // degraded rather than failed: "the build is broken" and "the checker is not
 // installed" are different facts, and collapsing them teaches an operator to
 // ignore the one that matters.
+const verifyUncontainedNotePrefix = "verification command ran uncontained while harness.exec_containment="
+
+func verifyUncontainedNote(mode string) string {
+	return fmt.Sprintf(
+		"%s%s is active (no verify allowlist is configured yet)",
+		verifyUncontainedNotePrefix, mode)
+}
+
+func isVerifyUncontainedNote(note string) bool {
+	return strings.HasPrefix(note, verifyUncontainedNotePrefix)
+}
+
+func isContainmentActive(mode string) bool {
+	return mode == ContainmentSecrets || mode == ContainmentWorkspace
+}
+
 func (r *Registry) runVerifyCommand(ctx context.Context, command string, report *PathReport) {
 	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
 	defer cancel()
 
 	out, exit, timedOut, err := runShell(cmdCtx, r.deps.Root, command)
+	if err == nil && isContainmentActive(r.deps.ExecContainment) {
+		report.Degraded = append(report.Degraded, verifyUncontainedNote(r.deps.ExecContainment))
+	}
 	switch {
 	case timedOut:
 		report.Verdict = VerdictDegraded

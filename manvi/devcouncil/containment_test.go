@@ -529,3 +529,31 @@ func TestWorkspaceContainmentRunsLive(t *testing.T) {
 		t.Fatalf("worktree write failed under workspace containment: %s", res.Text)
 	}
 }
+
+func TestWorkspaceContainmentRoutesToBwrap(t *testing.T) {
+	old := workspaceWrapCommand
+	t.Cleanup(func() { workspaceWrapCommand = old })
+	workspaceWrapCommand = func(_ context.Context, spec sandbox.WorkspaceSpec, argv []string) ([]string, error) {
+		return sandbox.WrapWithBwrap(spec, argv, func() (string, error) {
+			return sandbox.BwrapPath, nil
+		})
+	}
+
+	f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+	f.reg.deps.ExecContainment = ContainmentWorkspace
+	if err := os.WriteFile(filepath.Join(f.root, ".env"), []byte("T="+fakeToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := f.reg.containedShellArgv(context.Background(), "echo hello")
+	if err != nil {
+		t.Fatalf("containedShellArgv(workspace) failed: %v", err)
+	}
+	if len(got) < 4 || got[0] != sandbox.BwrapPath {
+		t.Fatalf("containedShellArgv(workspace) = %v, want launcher %q", got, sandbox.BwrapPath)
+	}
+	tail := got[len(got)-3:]
+	if tail[0] != "sh" || tail[1] != "-c" || tail[2] != "echo hello" {
+		t.Fatalf("containedShellArgv(workspace) tail = %v, want [sh -c echo hello]", tail)
+	}
+}

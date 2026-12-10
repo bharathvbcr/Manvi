@@ -210,6 +210,59 @@ func TestVerifyPathsFailsOnANonZeroVerificationCommand(t *testing.T) {
 	}
 }
 
+func TestVerifyPathsRecordsUncontainedNoticeWhenContainmentActive(t *testing.T) {
+	for _, mode := range []string{ContainmentSecrets, ContainmentWorkspace} {
+		t.Run(mode+"/passes", func(t *testing.T) {
+			f := newFixture(t)
+			f.reg.deps.ExecContainment = mode
+			writeRepoFile(t, f.root, "a.go", "package a\n\nfunc A() {}\n")
+
+			got := f.reg.VerifyPaths(context.Background(), []string{"a.go"}, "true", Baseline{})
+			if got.Verdict != VerdictPassed {
+				t.Fatalf("verdict = %q, want passed (degraded=%v, findings=%v)", got.Verdict, got.Degraded, got.Findings)
+			}
+			joined := strings.Join(got.Degraded, "\n")
+			want := verifyUncontainedNote(mode)
+			if !strings.Contains(joined, want) {
+				t.Fatalf("degraded = %v, want uncontained notice %q", got.Degraded, want)
+			}
+		})
+
+		t.Run(mode+"/fails", func(t *testing.T) {
+			f := newFixture(t)
+			f.reg.deps.ExecContainment = mode
+			writeRepoFile(t, f.root, "a.go", "package a\n\nfunc A() {}\n")
+
+			got := f.reg.VerifyPaths(context.Background(), []string{"a.go"}, "exit 1", Baseline{})
+			if got.Verdict != VerdictFailed {
+				t.Fatalf("verdict = %q, want failed", got.Verdict)
+			}
+			joined := strings.Join(got.Degraded, "\n")
+			want := verifyUncontainedNote(mode)
+			if !strings.Contains(joined, want) {
+				t.Fatalf("degraded = %v, want uncontained notice %q", got.Degraded, want)
+			}
+		})
+	}
+
+	for _, mode := range []string{"", ContainmentOff} {
+		t.Run("off_"+mode, func(t *testing.T) {
+			f := newFixture(t)
+			f.reg.deps.ExecContainment = mode
+			writeRepoFile(t, f.root, "a.go", "package a\n\nfunc A() {}\n")
+
+			got := f.reg.VerifyPaths(context.Background(), []string{"a.go"}, "true", Baseline{})
+			if got.Verdict != VerdictPassed {
+				t.Fatalf("verdict = %q, want passed", got.Verdict)
+			}
+			joined := strings.Join(got.Degraded, "\n")
+			if strings.Contains(joined, verifyUncontainedNotePrefix) {
+				t.Fatalf("unexpected uncontained notice when containment is off: %v", got.Degraded)
+			}
+		})
+	}
+}
+
 // A command that cannot start is not the same fact as a build that is broken,
 // and folding them teaches an operator to ignore the one that matters.
 func TestVerifyPathsDegradesWhenTheCommandCannotRun(t *testing.T) {

@@ -134,3 +134,75 @@ func TestDoctorAnthropicAccountsHint(t *testing.T) {
 		t.Errorf("doctor missing anthropic-account hint when ~/.anthropic-accounts exists:\n%s", out.String())
 	}
 }
+
+func TestDoctorReportsContainmentModeAndLauncherStatus(t *testing.T) {
+	isolatedUserConfig(t)
+	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+
+	oldProbe := execContainmentLauncherProbe
+	t.Cleanup(func() { execContainmentLauncherProbe = oldProbe })
+
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Set(flags.Human, execContainmentKey, execContainmentWorkspace); err != nil {
+		t.Fatal(err)
+	}
+
+	execContainmentLauncherProbe = func(_, _ string) (string, error) {
+		return "/usr/bin/bwrap", nil
+	}
+	var out bytes.Buffer
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"containment     workspace (override)",
+		"/usr/bin/bwrap reachable — devcouncil_exec_command runs contained",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("doctor output missing %q:\n%s", want, text)
+		}
+	}
+
+	execContainmentLauncherProbe = func(_, _ string) (string, error) {
+		return "/usr/bin/bwrap", os.ErrNotExist
+	}
+	out.Reset()
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text = out.String()
+	for _, want := range []string{
+		"containment     workspace (override)",
+		"/usr/bin/bwrap UNAVAILABLE:",
+		"devcouncil_exec_command will refuse rather than run uncontained",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("doctor output missing %q:\n%s", want, text)
+		}
+	}
+
+	// Off mode still prints effective mode, origin, and launcher availability.
+	if err := reg.Set(flags.Human, execContainmentKey, execContainmentOff); err != nil {
+		t.Fatal(err)
+	}
+	execContainmentLauncherProbe = func(_, _ string) (string, error) {
+		return "/usr/bin/sandbox-exec", nil
+	}
+	out.Reset()
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text = out.String()
+	for _, want := range []string{
+		"containment     off (override)",
+		"/usr/bin/sandbox-exec reachable (inactive while containment is off)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("doctor output missing %q:\n%s", want, text)
+		}
+	}
+}

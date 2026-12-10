@@ -51,9 +51,12 @@ type Deps struct {
 	WithholdBatch bool
 	// ExecContainment is the operator's harness.exec_containment: "" or "off"
 	// runs devcouncil_exec_command as before, "secrets" runs it under a
-	// seatbelt profile denying reads of the repository's secret files (see
-	// containment.go) and refuses the command where that cannot be arranged.
-	// Only exec_command is contained; the verify command is the operator's own.
+	// macOS seatbelt profile denying reads of the repository's secret files,
+	// and "workspace" runs it under macOS seatbelt or Linux bubblewrap to
+	// confine writes to the workspace and deny repository secrets (see
+	// containment.go), refusing the command where the launcher is unavailable.
+	// Only exec_command is contained; the verify command is the operator's own
+	// and records an uncontained audit notice while containment is active.
 	ExecContainment string
 	Store           *store.Client
 	Gate            *gate.Gate

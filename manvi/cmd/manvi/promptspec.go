@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -56,16 +57,17 @@ func harnessFlagDefs() []flags.Def {
 			"note only notes every third, off does neither.",
 	}, {
 		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
-		Values: []string{execContainmentOff, execContainmentSecrets}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_exec_command runs under a macOS seatbelt profile (sandbox-exec) that denies " +
-			"reading the repository's secret files (DevCouncil's policy.SecretPathPatterns), so grep -r, rg or a " +
-			"program the agent builds cannot read what a command naming the path would be refused. The same " +
-			"profile denies writing, hard-linking and deleting those files, and renaming any directory above them " +
-			"(up to the repository root and its parents), so a secret cannot be moved out from under its deny; " +
-			"ordinary files are unaffected. Not contained: a secret-named file created outside a secret directory " +
-			"while the command runs, the verify command, and a host where Apple removes the deprecated " +
-			"sandbox-exec. secrets turns it on; where sandbox-exec is unavailable the command is refused, never " +
-			"run uncontained. Operator scope: never read from the repository's config.yaml.",
+		Values: []string{execContainmentOff, execContainmentSecrets, execContainmentWorkspace}, Mutable: flags.HumanOnly,
+		Description: "Whether devcouncil_exec_command runs under OS shell containment. secrets (macOS only) runs under " +
+			"a seatbelt profile (/usr/bin/sandbox-exec) that denies reading, writing, linking, cloning and deleting " +
+			"the repository's secret files (DevCouncil's policy.SecretPathPatterns) and renaming ancestor directories. " +
+			"workspace runs under macOS seatbelt (/usr/bin/sandbox-exec) or Linux bubblewrap (/usr/bin/bwrap) to " +
+			"confine writes to the workspace, deny repository secrets, and disable network access. Under strict " +
+			"posture, an unset flag defaults to secrets on macOS and workspace on Linux; under dev and yolo postures " +
+			"it defaults to off. Where the required host launcher is unavailable the command is refused, never run " +
+			"uncontained. Not contained: a secret-named file created outside a secret directory while the command runs, " +
+			"and the operator verification command (which records an uncontained notice while containment is active). " +
+			"Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
 		Description: "Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, " +
@@ -94,18 +96,44 @@ const execContainmentKey = "harness.exec_containment"
 
 // Values of execContainmentKey.
 const (
-	execContainmentOff     = "off"
-	execContainmentSecrets = "secrets"
+	execContainmentOff       = "off"
+	execContainmentSecrets   = "secrets"
+	execContainmentWorkspace = "workspace"
 )
 
-// execContainmentMode is the configured mode. A registry that cannot answer,
-// which only one built without harnessFlagDefs can be, is off: that is the
-// behaviour before the switch existed.
-func execContainmentMode(reg *flags.Registry) string {
-	mode, _, err := reg.String(execContainmentKey)
+// effectiveExecContainment resolves the effective shell containment mode and
+// its origin. An explicit operator setting always wins; when the flag is still
+// at its default and harness.posture is strict, macOS defaults to secrets and
+// Linux defaults to workspace. A registry without harnessFlagDefs resolves to
+// off.
+func effectiveExecContainment(reg *flags.Registry) (string, flags.Origin) {
+	return effectiveExecContainmentForOS(reg, runtime.GOOS)
+}
+
+func effectiveExecContainmentForOS(reg *flags.Registry, goos string) (string, flags.Origin) {
+	mode, origin, err := reg.String(execContainmentKey)
 	if err != nil || mode == "" {
-		return execContainmentOff
+		return execContainmentOff, flags.OriginDefault
 	}
+	if origin != flags.OriginDefault {
+		return mode, origin
+	}
+	posture, postureOrigin, err := reg.String(flags.HarnessPosture)
+	if err == nil && posture == flags.PostureStrict {
+		derivedOrigin := flags.Origin(fmt.Sprintf("%s=%s/%s", flags.HarnessPosture, flags.PostureStrict, postureOrigin))
+		switch goos {
+		case "darwin":
+			return execContainmentSecrets, derivedOrigin
+		case "linux":
+			return execContainmentWorkspace, derivedOrigin
+		}
+	}
+	return execContainmentOff, origin
+}
+
+// execContainmentMode is the effective containment mode for the current host.
+func execContainmentMode(reg *flags.Registry) string {
+	mode, _ := effectiveExecContainment(reg)
 	return mode
 }
 

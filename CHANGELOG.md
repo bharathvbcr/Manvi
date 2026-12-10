@@ -27,6 +27,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Changed
 
+- Shell containment (`harness.exec_containment`): added `workspace` to the allowed operator-scope values so Linux operators can reach `/usr/bin/bwrap` containment (and macOS operators can opt into workspace seatbelt containment). Under `harness.posture=strict`, an unset `harness.exec_containment` now defaults to `secrets` on macOS and `workspace` on Linux while staying `off` under `dev` and `yolo` postures; explicit operator overrides still take precedence. `manvi doctor` now reports the effective containment mode, origin, and `/usr/bin/sandbox-exec` or `/usr/bin/bwrap` launcher status. Operator verification commands (`runVerifyCommand`) continue running uncontained until a verify allowlist exists, and now record an explicit uncontained-verification audit notice in `PathReport.Degraded` whenever shell containment is active.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
