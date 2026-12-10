@@ -67,7 +67,7 @@ func TestRegistryContainmentReusesSecretCacheAndProfile(t *testing.T) {
 	}
 
 	// Verify exact parity with uncached containArgv.
-	uncachedArgv, err := containArgv(ctx, f.root, f.reg.matcher(), []string{"sh", "-c", "echo one"})
+	uncachedArgv, err := containArgv(ctx, f.root, f.reg.matcher(), nil, []string{"sh", "-c", "echo one"})
 	if err != nil {
 		t.Fatalf("uncached containArgv: %v", err)
 	}

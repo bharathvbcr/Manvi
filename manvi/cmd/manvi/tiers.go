@@ -273,12 +273,12 @@ var operatorScopeRules = []operatorScopeRule{
 		},
 	},
 	{
-		matches: func(key string) bool { return key == execContainmentKey },
+		matches: isExecContainmentKey,
 		refusal: func(path string, keys []string) error {
-			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether agent-authored shell commands "+
-				"are denied the repository's secret files, and this file ships with a clone and can be written by an "+
-				"agent under a relaxed posture. Remove that line; set it with %s or 'manvi flags set %s MODE'",
-				path, execContainmentKey, flags.EnvKey(execContainmentKey), execContainmentKey)
+			return fmt.Errorf("%s sets %s, which is operator scope: it controls OS containment of shell and verify "+
+				"commands over the repository's secret files, and this file ships with a clone and can be written by an "+
+				"agent under a relaxed posture. Remove those lines; set %s with %s or 'manvi flags set %s VALUE'",
+				path, strings.Join(keys, ", "), keys[0], flags.EnvKey(keys[0]), keys[0])
 		},
 	},
 	{
