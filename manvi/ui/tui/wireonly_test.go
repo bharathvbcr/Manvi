@@ -46,6 +46,9 @@ func TestTheTranscriptDropsWireOnlyKinds(t *testing.T) {
 	}
 }
 
+// Compaction reaches the view through ui.Project: the session record becomes a
+// wire-only diagnostic and a KindStatus beside it. The status sets the
+// compaction phase and refreshes activity; the diagnostic adds nothing.
 func TestCompactionDiagnosticsUpdatePhaseAndActivityWithoutTranscriptLine(t *testing.T) {
 	for _, evType := range []string{"context/tool_result_compacted", "context/overflow"} {
 		t.Run(evType, func(t *testing.T) {
@@ -59,9 +62,13 @@ func TestCompactionDiagnosticsUpdatePhaseAndActivityWithoutTranscriptLine(t *tes
 				Type: evType,
 				Data: json.RawMessage(`{}`),
 			})
+			if v.phase != phaseWorking || !v.lastActivity.Equal(stale) {
+				t.Errorf("a compaction diagnostic alone changed the view: phase %q, lastActivity %v", v.phase, v.lastActivity)
+			}
+			v.Apply(ui.Event{Kind: ui.KindStatus, Phase: "compacting", Text: "compacting context"})
 
 			if v.Scroll.Len() != 0 {
-				t.Errorf("scrollback len = %d, want 0 for wire-only diagnostic", v.Scroll.Len())
+				t.Errorf("scrollback len = %d, want 0 for wire-only diagnostic and status", v.Scroll.Len())
 			}
 			if v.phase != phaseCompacting {
 				t.Errorf("phase = %q, want %q", v.phase, phaseCompacting)

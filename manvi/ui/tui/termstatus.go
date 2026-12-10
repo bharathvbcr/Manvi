@@ -82,6 +82,9 @@ func (v *AgentView) tabState(now time.Time) (tabState, string) {
 	case v.Approval() != nil:
 		return tabApproval, "needs approval"
 	case v.Status.Busy:
+		if v.expectedWaitActive(now) {
+			return tabRunning, v.waitTabPhase()
+		}
 		if !v.lastActivity.IsZero() && now.Sub(v.lastActivity) >= stallWarnSecs*time.Second {
 			// No count of seconds: it would be a new title every second.
 			return tabStalled, "no response"

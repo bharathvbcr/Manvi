@@ -40,7 +40,14 @@ type Status struct {
 	// since it last produced anything. Both are for the working row.
 	BusySecs  int
 	StallSecs int
-	Sessions  int
+	// WaitPhase, WaitSecs, WaitAttempt, and WaitMaxAttempts describe an
+	// expected wait window (retry backoff or context compaction) so the
+	// working row shows the wait phase/countdown and suppresses stall warnings.
+	WaitPhase       string
+	WaitSecs        int
+	WaitAttempt     int
+	WaitMaxAttempts int
+	Sessions        int
 	// Multiline reports whether the composer is in multiline mode (Enter inserts a newline).
 	Multiline bool
 }
@@ -232,11 +239,22 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 	g := th.Glyphs()
 	b.Fill(r, ' ', th.Base())
 
+	expectedWait := st.WaitPhase != "" && st.WaitSecs > 0
 	label := st.BusyLabel
-	if label == "" {
+	switch {
+	case st.WaitPhase == "retrying" && st.WaitSecs > 0:
+		label = "retrying in " + itoa(st.WaitSecs) + "s"
+		if st.WaitAttempt > 0 && st.WaitMaxAttempts > 0 {
+			label += " (attempt " + itoa(st.WaitAttempt) + "/" + itoa(st.WaitMaxAttempts) + ")"
+		}
+	case st.WaitPhase == "compacting" && st.WaitSecs > 0:
+		label = "compacting context"
+	case label == "":
 		label = "working"
 	}
 	switch {
+	case expectedWait:
+		// A retry backoff or compaction inside its window is not a stall.
 	case st.StallSecs >= stallWarnSecs:
 		label = label + " (no response " + itoa(st.StallSecs) + "s)"
 	case st.StallSecs >= 15:
@@ -247,7 +265,7 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 	fg := th.Accent
 	labelFg := th.Fg
 	var labelAttrs render.Attr
-	if st.StallSecs >= stallWarnSecs {
+	if !expectedWait && st.StallSecs >= stallWarnSecs {
 		labelAttrs = render.Bold
 	}
 	meta := "ctrl+c to interrupt"
