@@ -1058,6 +1058,82 @@ func (l *Log) persistableEncoded() ([]Event, []json.RawMessage, error) {
 	return kept, perEvent, nil
 }
 
+// persistableEncodedSince returns only the persistable events (excluding
+// AssistantChunk) with Seq > afterSeq, along with their JSON encodings.
+//
+// prefixMatches is true when the log is a strict append-only extension past
+// afterSeq (i.e. there is an event with Seq == afterSeq immediately preceding
+// the returned tail, or the log ends at afterSeq). When prefixMatches is false,
+// callers fall back to a full checkpoint rewrite via persistableEncoded.
+func (l *Log) persistableEncodedSince(afterSeq int) ([]Event, []json.RawMessage, bool, error) {
+	l.mu.RLock()
+	n := len(l.events)
+	if n == 0 {
+		l.mu.RUnlock()
+		return nil, nil, false, nil
+	}
+	// Scan from the tail: steady-state saves append a small number of events
+	// per turn, so finding afterSeq is O(new events) rather than O(history).
+	start := n
+	for start > 0 && l.events[start-1].Seq > afterSeq {
+		start--
+	}
+	if start == 0 || l.events[start-1].Seq != afterSeq {
+		l.mu.RUnlock()
+		return nil, nil, false, nil
+	}
+	if start == n {
+		l.mu.RUnlock()
+		return nil, nil, true, nil
+	}
+	tail := append([]Event(nil), l.events[start:]...)
+	knownLen := len(l.enc)
+	var cachedTail []json.RawMessage
+	if knownLen > start {
+		cachedTail = l.enc[start:min(knownLen, n)]
+	}
+	l.mu.RUnlock()
+
+	encodeFrom := len(cachedTail)
+	fresh := make([]json.RawMessage, 0, len(tail)-encodeFrom)
+	for _, event := range tail[encodeFrom:] {
+		if event.Type == AssistantChunk {
+			fresh = append(fresh, nil)
+			continue
+		}
+		encoded, err := json.Marshal(event)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("session: encoding event %d: %w", event.Seq, err)
+		}
+		fresh = append(fresh, encoded)
+	}
+
+	// Only extend l.enc when it is already contiguous up to start+encodeFrom,
+	// preserving the invariant that l.enc[i] corresponds to l.events[i].
+	if len(fresh) > 0 && knownLen == start+encodeFrom {
+		l.mu.Lock()
+		if len(l.enc) == knownLen {
+			l.enc = append(l.enc, fresh...)
+		}
+		l.mu.Unlock()
+	}
+
+	kept := make([]Event, 0, len(tail))
+	perEvent := make([]json.RawMessage, 0, len(tail))
+	for i, event := range tail {
+		if event.Type == AssistantChunk {
+			continue
+		}
+		kept = append(kept, event)
+		if i < encodeFrom {
+			perEvent = append(perEvent, cachedTail[i])
+		} else {
+			perEvent = append(perEvent, fresh[i-encodeFrom])
+		}
+	}
+	return kept, perEvent, true, nil
+}
+
 func cloneEvent(event Event) Event {
 	event.Data = append(json.RawMessage(nil), event.Data...)
 	return event

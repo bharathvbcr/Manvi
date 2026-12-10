@@ -241,6 +241,7 @@ func TestPruneDoesNotDeleteAGenerationPublishedAfterItLooked(t *testing.T) {
 func TestLoadRetriesWhenTheGenerationItPickedIsSuperseded(t *testing.T) {
 	dir := t.TempDir()
 	writer := NewStore(dir)
+	writer.setCompactionLimits(1, 0)
 	id := newID(t)
 	log := NewLog()
 	conversation(t, log, "seed", "r", "done")
