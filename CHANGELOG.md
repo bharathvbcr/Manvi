@@ -991,6 +991,14 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- **Go 1.27.4 → 1.27.5 and `serde_json` → 1.0.157, for security advisories.**
+  `govulncheck` reported four reachable Go standard-library advisories under
+  go1.27.4 (`GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`, `GO-2026-7038`),
+  all fixed in go1.27.5; `manvi/go.mod` and the docs/gate comments that quote
+  the Go patch level now name 1.27.5. `cargo audit` reported three `serde_json`
+  advisories (`RUSTSEC-2026-0659`, `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`) in
+  `crates/Cargo.lock` and `native/Cargo.lock`, all fixed by updating
+  `serde_json` to `1.0.157`.
 - Security (Windows): `manvi check /etc/passwd` (and `\x`, `C:foo`) was judged
   inside the project and allowed, because `filepath.IsAbs` is false for a path
   that is rooted but names no drive, so the CLI resolved it under the working
