@@ -26,6 +26,12 @@ func TestTrustStoreCacheReusesUnchangedFileAndInvalidatesOnRevocationOrRemoval(t
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	info, err := os.Stat(trust)
+	if err != nil {
+		t.Fatalf("stat trust file: %v", err)
+	}
+	_, _, hasInode := fileStatIdentity(info)
+
 	// First Client call reads mcp-trust.json once.
 	c1, err := m.Client(ctx, "docs")
 	if err != nil {
@@ -39,7 +45,7 @@ func TestTrustStoreCacheReusesUnchangedFileAndInvalidatesOnRevocationOrRemoval(t
 	}
 
 	// Repeated Client and CallTool calls reuse the cached trust store while
-	// stat metadata is unchanged.
+	// stat metadata is unchanged (on platforms exposing inode identity).
 	for i := 0; i < 4; i++ {
 		if _, err := m.Client(ctx, "docs"); err != nil {
 			t.Fatalf("cached Client #%d: %v", i, err)
@@ -48,8 +54,9 @@ func TestTrustStoreCacheReusesUnchangedFileAndInvalidatesOnRevocationOrRemoval(t
 			t.Fatalf("cached CallTool #%d: %v", i, err)
 		}
 	}
-	if reads := m.trustFileReadCount(); reads != 1 {
-		t.Fatalf("expected trust store cache hits (still 1 file read), got %d", reads)
+	readsBeforeRevoke := m.trustFileReadCount()
+	if hasInode && readsBeforeRevoke != 1 {
+		t.Fatalf("expected trust store cache hits (still 1 file read), got %d", readsBeforeRevoke)
 	}
 
 	// Revoke authorization by rewriting mcp-trust.json with an empty list.
@@ -65,8 +72,8 @@ func TestTrustStoreCacheReusesUnchangedFileAndInvalidatesOnRevocationOrRemoval(t
 	if !strings.Contains(err.Error(), "was closed") {
 		t.Fatalf("expected running server to be dropped on revocation, got: %v", err)
 	}
-	if reads := m.trustFileReadCount(); reads != 2 {
-		t.Fatalf("expected trust file reload on modification (2 reads), got %d", reads)
+	if reads := m.trustFileReadCount(); reads != readsBeforeRevoke+1 {
+		t.Fatalf("expected trust file reload on modification (%d reads), got %d", readsBeforeRevoke+1, reads)
 	}
 	if c1.Alive() {
 		t.Fatal("revoked client process is still alive")
