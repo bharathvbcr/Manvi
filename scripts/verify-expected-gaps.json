@@ -491,46 +491,6 @@
       "why": "Asserts behaviour on a case-insensitive volume. The Linux runner's filesystem is case-sensitive, so a case-variant spelling names a different path and the test skips; macos-latest (APFS) runs it. Unmasked 2026-11-19, when this leg stopped failing at go test before the skip check."
     },
     {
-      "test": "github.com/bharathvbcr/Manvi/manvi/serve.TestCheckoutsOverlapRefusesACaseVariantSpellingOfAHeldCheckout",
-      "os": [
-        "ubuntu-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "Asserts behaviour on a case-insensitive volume. The Linux runner's filesystem is case-sensitive, so a case-variant spelling names a different path and the test skips; macos-latest (APFS) runs it. Unmasked 2026-11-19, when this leg stopped failing at go test before the skip check."
-    },
-    {
-      "test": "github.com/bharathvbcr/Manvi/manvi/serve.TestACaseAliasOfALiveCheckoutIsTheSameCheckout",
-      "os": [
-        "ubuntu-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "Asserts behaviour on a case-insensitive volume. The Linux runner's filesystem is case-sensitive, so a case-variant spelling names a different path and the test skips; macos-latest (APFS) runs it. Unmasked 2026-11-19, when this leg stopped failing at go test before the skip check."
-    },
-    {
-      "test": "github.com/bharathvbcr/Manvi/manvi/serve.TestZadvW17CaseVariantOuterIsNotSteppedPast",
-      "os": [
-        "ubuntu-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "Asserts behaviour on a case-insensitive volume. The Linux runner's filesystem is case-sensitive, so a case-variant spelling names a different path and the test skips; macos-latest (APFS) runs it. Unmasked 2026-11-19, when this leg stopped failing at go test before the skip check."
-    },
-    {
-      "test": "github.com/bharathvbcr/Manvi/manvi/serve.TestZadvW17CaseVariantLinkedWorktreeStaysSeparate",
-      "os": [
-        "ubuntu-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "Asserts behaviour on a case-insensitive volume. The Linux runner's filesystem is case-sensitive, so a case-variant spelling names a different path and the test skips; macos-latest (APFS) runs it. Unmasked 2026-11-19, when this leg stopped failing at go test before the skip check."
-    },
-    {
       "test": "github.com/bharathvbcr/Manvi/manvi/artifacts.TestZadvHelperProcess",
       "os": [
         "ubuntu-latest",
