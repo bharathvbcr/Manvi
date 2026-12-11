@@ -22,6 +22,11 @@ func TestLoadTrustStoreCachesUnchangedFileAndInvalidatesOnChange(t *testing.T) {
 	fp := Fingerprint(cfg)
 
 	writeTrust(t, trust, fp)
+	info, err := os.Stat(trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cacheSupported := trustFileStamp(info)
 	before := trustParseCount.Load()
 
 	s1 := loadTrustStore(root)
@@ -36,7 +41,8 @@ func TestLoadTrustStoreCachesUnchangedFileAndInvalidatesOnChange(t *testing.T) {
 		t.Fatalf("expected 1 parse on first load, got %d", afterFirst-before)
 	}
 
-	// Second load with unchanged stat metadata must hit cache without re-parsing.
+	// Second load with unchanged stat metadata must hit cache on Unix (where
+	// trustFileStamp returns true) or fall back to re-parsing on non-Unix.
 	s2 := loadTrustStore(root)
 	if s2.err != nil {
 		t.Fatalf("second loadTrustStore error: %v", s2.err)
@@ -44,8 +50,13 @@ func TestLoadTrustStoreCachesUnchangedFileAndInvalidatesOnChange(t *testing.T) {
 	if _, ok := s2.fingerprints[strings.ToLower(fp)]; !ok {
 		t.Fatalf("cached loadTrustStore missing fingerprint %s", fp)
 	}
-	if got := trustParseCount.Load(); got != afterFirst {
-		t.Fatalf("expected cache hit with no re-parse, parse count went %d -> %d", afterFirst, got)
+	afterSecond := trustParseCount.Load()
+	if cacheSupported {
+		if afterSecond != afterFirst {
+			t.Fatalf("expected cache hit with no re-parse, parse count went %d -> %d", afterFirst, afterSecond)
+		}
+	} else if afterSecond != afterFirst+1 {
+		t.Fatalf("expected uncached re-parse when stat cache is unsupported, parse count went %d -> %d", afterFirst, afterSecond)
 	}
 
 	// Revoke the fingerprint (different file size): must immediately re-parse and revoke.
@@ -58,8 +69,8 @@ func TestLoadTrustStoreCachesUnchangedFileAndInvalidatesOnChange(t *testing.T) {
 		t.Fatal("revoked fingerprint remained present after trust file update")
 	}
 	afterRevoke := trustParseCount.Load()
-	if afterRevoke != afterFirst+1 {
-		t.Fatalf("expected re-parse on revocation, parse count went %d -> %d", afterFirst, afterRevoke)
+	if afterRevoke != afterSecond+1 {
+		t.Fatalf("expected re-parse on revocation, parse count went %d -> %d", afterSecond, afterRevoke)
 	}
 
 	// Atomic replacement (new inode) with re-authorized fingerprint must immediately take effect.
