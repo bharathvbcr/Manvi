@@ -20,7 +20,15 @@ import (
 
 func startUnixTestProxy(t *testing.T, handler http.Handler) string {
 	t.Helper()
-	sockPath := filepath.Join(t.TempDir(), "proxy.sock")
+	// Use a short temp directory rather than t.TempDir() so the socket path
+	// stays well below the 104/108-byte sockaddr_un.sun_path limit on macOS
+	// and Windows even for long test names.
+	dir, err := os.MkdirTemp("", "labs-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "p.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix: %v", err)
@@ -192,6 +200,12 @@ func TestStreamFailsClosedWhenLedgerUnavailable(t *testing.T) {
 }
 
 func TestRefusesRemoteURLAndMissingSocketOnLocalLaptop(t *testing.T) {
+	if got, err := ValidateSocketPath(""); err != nil || got != DefaultSocketPath {
+		t.Fatalf("ValidateSocketPath(\"\") = %q, %v; want %q, nil", got, err, DefaultSocketPath)
+	}
+	if got, err := ValidateSocketPath(DefaultSocketPath); err != nil || got != DefaultSocketPath {
+		t.Fatalf("ValidateSocketPath(DefaultSocketPath) = %q, %v; want %q, nil", got, err, DefaultSocketPath)
+	}
 	if _, err := New("https://bedrock-runtime.us-east-1.amazonaws.com", nil); err == nil {
 		t.Fatal("expected URL to be rejected")
 	}

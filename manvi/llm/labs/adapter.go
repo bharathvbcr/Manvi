@@ -102,6 +102,9 @@ func ValidateSocketPath(raw string) (string, error) {
 	if strings.ContainsAny(p, "\x00\r\n") {
 		return "", fmt.Errorf("%s: proxy socket path contains control characters", Name)
 	}
+	if p == DefaultSocketPath {
+		return DefaultSocketPath, nil
+	}
 	if !filepath.IsAbs(p) {
 		return "", fmt.Errorf("%s: proxy socket path %q must be absolute", Name, p)
 	}

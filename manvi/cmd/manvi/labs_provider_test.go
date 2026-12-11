@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,7 +58,12 @@ func TestLabsReadinessTracksSocketPresence(t *testing.T) {
 		t.Fatalf("missing socket readiness = %+v, want %q", r, stateNotSet)
 	}
 
-	sock := filepath.Join(t.TempDir(), "live.sock")
+	dir, err := os.MkdirTemp("", "labs-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "live.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatalf("listen unix: %v", err)
