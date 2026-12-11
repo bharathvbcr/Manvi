@@ -1,6 +1,9 @@
 package serve
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,6 +67,9 @@ const (
 // over a protected branch — and those are the rules the host is embedding the
 // gate *for*. A Warn already allows and is passed through with its note.
 func (p Posture) demote(d policy.Decision, reason string) policy.Decision {
+	if d.Rule == policy.RuleCommandRemotePrMutation {
+		return d
+	}
 	if p != PostureHost || d.Action != policy.Deny || d.Severity != policy.Soft {
 		return d
 	}
@@ -241,6 +247,52 @@ type CommandCheckParams struct {
 	// A host that wants the full ladder sets this true and supplies a real
 	// allowlist. That is a tightening, so it is opt-in rather than default.
 	EnforceAllowlist bool `json:"enforce_allowlist,omitempty"`
+	// Approval is a host-verified operator approval reference for a remote PR
+	// mutation command (RuleCommandRemotePrMutation). Only the embedding host
+	// supplies this on policy.check.command; raw agent shells never have
+	// access to it.
+	Approval *HostApprovalRef `json:"approval,omitempty"`
+}
+
+// HostApprovalRef carries a host-verified operator approval bound to the exact
+// command digest.
+type HostApprovalRef struct {
+	// ApprovalID is the durable approval record identifier in the host's
+	// workbench ledger.
+	ApprovalID string `json:"approval_id"`
+	// CommandDigest is the lowercase SHA-256 hex digest of the exact command
+	// string being evaluated.
+	CommandDigest string `json:"command_digest"`
+	// ApprovedBy identifies the operator or host surface that recorded consent.
+	ApprovedBy string `json:"approved_by,omitempty"`
+}
+
+// CommandDigest returns the lowercase SHA-256 hex digest of command.
+func CommandDigest(command string) string {
+	sum := sha256.Sum256([]byte(command))
+	return hex.EncodeToString(sum[:])
+}
+
+// verifyHostApproval reports whether ref is a valid host approval bound to the
+// exact command string.
+func verifyHostApproval(ref *HostApprovalRef, command string) (approvalID, approvedBy string, ok bool) {
+	if ref == nil {
+		return "", "", false
+	}
+	id := strings.TrimSpace(ref.ApprovalID)
+	if id == "" {
+		return "", "", false
+	}
+	expected := CommandDigest(command)
+	got := strings.TrimSpace(ref.CommandDigest)
+	if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+		return "", "", false
+	}
+	by := strings.TrimSpace(ref.ApprovedBy)
+	if by == "" {
+		by = "host"
+	}
+	return id, by, true
 }
 
 // errCommandRootMissing is what the redirect rung's write evaluator reports
@@ -453,6 +505,20 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 		AllowedCommands: allowed,
 	}
 	d := cmdGate.EvaluateCommand(p.Command, scope)
+
+	// Remote PR mutations are a Hard rule and never demoted by PostureHost.
+	// They may be cleared on this plane ONLY when the embedding host supplies a
+	// verified approval reference bound to the exact command digest. Redirection
+	// targets are still judged below so an approved PR command can never smuggle
+	// a write to .env or outside the root.
+	if d.Action == policy.Deny && d.Rule == policy.RuleCommandRemotePrMutation {
+		if approvalID, approvedBy, ok := verifyHostApproval(p.Approval, p.Command); ok {
+			d.Action = policy.Allow
+			d.GrantID = approvalID
+			d.GrantedBy = approvedBy
+			d.Reason = fmt.Sprintf("Remote PR mutation cleared by host approval %s.", approvalID)
+		}
+	}
 
 	// The files this command line redirects into are judged before the
 	// demotion below, for the same reason the harness gate judges them before
