@@ -11,7 +11,7 @@ import (
 )
 
 func TestValidateContinuationThoughtSummariesAndContent(t *testing.T) {
-	const secret = "sk-thought-secret-value"
+	const sentinel = "thought-sensitive-canary-value"
 	const redacted = "[REDACTED-THOUGHT]"
 
 	t.Run("valid signature-only thought step with empty summary", func(t *testing.T) {
@@ -37,12 +37,12 @@ func TestValidateContinuationThoughtSummariesAndContent(t *testing.T) {
 			},
 		}
 		cases := map[string]json.RawMessage{
-			"summary text block":    json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"type":"text","text":"plan using ` + secret + `"}]}`),
-			"summary thought field": json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"type":"thought","thought":"plan using ` + secret + `"}]}`),
-			"summary thought text":  json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"type":"thought","text":"plan using ` + secret + `"}]}`),
-			"content text block":    json.RawMessage(`{"type":"thought","signature":"sig","content":[{"type":"text","text":"plan using ` + secret + `"}]}`),
-			"content thought field": json.RawMessage(`{"type":"thought","signature":"sig","content":[{"type":"thought","thought":"plan using ` + secret + `"}]}`),
-			"content thought text":  json.RawMessage(`{"type":"thought","signature":"sig","content":[{"type":"thought","text":"plan using ` + secret + `"}]}`),
+			"summary text block":    json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"type":"text","text":"plan using ` + sentinel + `"}]}`),
+			"summary thought field": json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"type":"thought","thought":"plan using ` + sentinel + `"}]}`),
+			"summary thought text":  json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"type":"thought","text":"plan using ` + sentinel + `"}]}`),
+			"content text block":    json.RawMessage(`{"type":"thought","signature":"sig","content":[{"type":"text","text":"plan using ` + sentinel + `"}]}`),
+			"content thought field": json.RawMessage(`{"type":"thought","signature":"sig","content":[{"type":"thought","thought":"plan using ` + sentinel + `"}]}`),
+			"content thought text":  json.RawMessage(`{"type":"thought","signature":"sig","content":[{"type":"thought","text":"plan using ` + sentinel + `"}]}`),
 		}
 		modelOut := json.RawMessage(`{"type":"model_output","content":[{"type":"text","text":"done"}]}`)
 		for name, thoughtStep := range cases {
@@ -51,7 +51,7 @@ func TestValidateContinuationThoughtSummariesAndContent(t *testing.T) {
 				if err == nil {
 					t.Fatal("mismatched thought step was accepted")
 				}
-				if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), redacted) {
+				if strings.Contains(err.Error(), sentinel) || strings.Contains(err.Error(), redacted) {
 					t.Fatalf("diagnostic leaked payload: %v", err)
 				}
 				if !strings.Contains(err.Error(), "parameter references") {
@@ -119,31 +119,31 @@ func TestValidateContinuationThoughtSummariesAndContent(t *testing.T) {
 			wantText string
 		}{
 			"model_output.content unknown type": {
-				steps:    []json.RawMessage{json.RawMessage(`{"type":"model_output","content":[{"type":"text","text":"ok"},{"type":"image","data":"` + secret + `"}]}`)},
+				steps:    []json.RawMessage{json.RawMessage(`{"type":"model_output","content":[{"type":"text","text":"ok"},{"type":"image","data":"` + sentinel + `"}]}`)},
 				wantText: "image",
 			},
 			"model_output.content empty type": {
-				steps:    []json.RawMessage{json.RawMessage(`{"type":"model_output","content":[{"type":"text","text":"ok"},{"text":"` + secret + `"}]}`)},
+				steps:    []json.RawMessage{json.RawMessage(`{"type":"model_output","content":[{"type":"text","text":"ok"},{"text":"` + sentinel + `"}]}`)},
 				wantText: "no type",
 			},
 			"model_output.summary unknown type": {
-				steps:    []json.RawMessage{json.RawMessage(`{"type":"model_output","content":[{"type":"text","text":"ok"}],"summary":[{"type":"audio","text":"` + secret + `"}]}`)},
+				steps:    []json.RawMessage{json.RawMessage(`{"type":"model_output","content":[{"type":"text","text":"ok"}],"summary":[{"type":"audio","text":"` + sentinel + `"}]}`)},
 				wantText: "audio",
 			},
 			"thought.summary unknown type": {
-				steps:    []json.RawMessage{json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"type":"encrypted_blob","text":"` + secret + `"}]}`), modelOut},
+				steps:    []json.RawMessage{json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"type":"encrypted_blob","text":"` + sentinel + `"}]}`), modelOut},
 				wantText: "encrypted_blob",
 			},
 			"thought.summary empty type": {
-				steps:    []json.RawMessage{json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"text":"` + secret + `"}]}`), modelOut},
+				steps:    []json.RawMessage{json.RawMessage(`{"type":"thought","signature":"sig","summary":[{"text":"` + sentinel + `"}]}`), modelOut},
 				wantText: "no type",
 			},
 			"thought.content unknown type": {
-				steps:    []json.RawMessage{json.RawMessage(`{"type":"thought","signature":"sig","content":[{"type":"binary","text":"` + secret + `"}]}`), modelOut},
+				steps:    []json.RawMessage{json.RawMessage(`{"type":"thought","signature":"sig","content":[{"type":"binary","text":"` + sentinel + `"}]}`), modelOut},
 				wantText: "binary",
 			},
 			"function_call unexpected content": {
-				steps:    []json.RawMessage{json.RawMessage(`{"type":"function_call","id":"c1","name":"read","arguments":{},"content":[{"type":"text","text":"` + secret + `"}]}`), modelOut},
+				steps:    []json.RawMessage{json.RawMessage(`{"type":"function_call","id":"c1","name":"read","arguments":{},"content":[{"type":"text","text":"` + sentinel + `"}]}`), modelOut},
 				wantText: "unexpected content blocks",
 			},
 		}
@@ -153,7 +153,7 @@ func TestValidateContinuationThoughtSummariesAndContent(t *testing.T) {
 				if err == nil {
 					t.Fatal("unsupported content block was accepted")
 				}
-				if strings.Contains(err.Error(), secret) {
+				if strings.Contains(err.Error(), sentinel) {
 					t.Fatalf("diagnostic leaked payload: %v", err)
 				}
 				if !strings.Contains(err.Error(), tc.wantText) {
@@ -260,10 +260,10 @@ func TestUnmodifiedThoughtStreamsSettleAndReplay(t *testing.T) {
 
 func TestStreamSettlementRejectsMismatchedThoughtSummaryAndUnknownBlock(t *testing.T) {
 	t.Run("step.stop summary disagrees with streamed reasoning", func(t *testing.T) {
-		const secret = "unstreamed-secret-thought"
+		const sentinel = "unstreamed-canary-thought"
 		body := sse(
 			[2]string{"step.start", `{"event_type":"step.start","index":0,"step":{"type":"thought"}}`},
-			[2]string{"step.stop", `{"event_type":"step.stop","index":0,"step":{"type":"thought","signature":"sig","summary":[{"type":"text","text":"` + secret + `"}]}}`},
+			[2]string{"step.stop", `{"event_type":"step.stop","index":0,"step":{"type":"thought","signature":"sig","summary":[{"type":"text","text":"` + sentinel + `"}]}}`},
 			[2]string{"step.start", `{"event_type":"step.start","index":1,"step":{"type":"model_output"}}`},
 			[2]string{"step.delta", `{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"ok"}}`},
 			[2]string{"step.stop", `{"event_type":"step.stop","index":1}`},
@@ -278,8 +278,8 @@ func TestStreamSettlementRejectsMismatchedThoughtSummaryAndUnknownBlock(t *testi
 		if err == nil {
 			t.Fatal("settlement accepted a step.stop summary absent from neutral reasoning")
 		}
-		if strings.Contains(err.Error(), secret) {
-			t.Fatalf("settlement error leaked secret: %v", err)
+		if strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("settlement error leaked sentinel: %v", err)
 		}
 	})
 
@@ -310,15 +310,15 @@ func TestStreamSettlementRejectsMismatchedThoughtSummaryAndUnknownBlock(t *testi
 }
 
 func TestScrubbedSessionReasoningFailsClosedOnGeminiReplay(t *testing.T) {
-	const secret = "sk-gemini-thought-secret-999"
+	const sentinel = "gemini-thought-canary-999"
 	const redacted = "[REDACTED]"
 	scrub := func(s string) string {
-		return strings.ReplaceAll(s, secret, redacted)
+		return strings.ReplaceAll(s, sentinel, redacted)
 	}
 
 	body := sse(
 		[2]string{"step.start", `{"event_type":"step.start","index":0,"step":{"type":"thought"}}`},
-		[2]string{"step.delta", `{"event_type":"step.delta","index":0,"delta":{"type":"thought","thought":"inspecting token ` + secret + `"}}`},
+		[2]string{"step.delta", `{"event_type":"step.delta","index":0,"delta":{"type":"thought","thought":"inspecting value ` + sentinel + `"}}`},
 		[2]string{"step.delta", `{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig-1"}}`},
 		[2]string{"step.stop", `{"event_type":"step.stop","index":0}`},
 		[2]string{"step.start", `{"event_type":"step.start","index":1,"step":{"type":"model_output"}}`},
@@ -355,7 +355,7 @@ func TestScrubbedSessionReasoningFailsClosedOnGeminiReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := messageReasoning(msgs[1]); strings.Contains(got, secret) || !strings.Contains(got, redacted) {
+		if got := messageReasoning(msgs[1]); strings.Contains(got, sentinel) || !strings.Contains(got, redacted) {
 			t.Fatalf("expected scrubbed reasoning in projected message, got %q", got)
 		}
 
@@ -368,7 +368,7 @@ func TestScrubbedSessionReasoningFailsClosedOnGeminiReplay(t *testing.T) {
 		if err == nil {
 			t.Fatal("replayed unscrubbed thought summary after Log.SetScrubber redacted ReasoningBlock.Text")
 		}
-		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), redacted) {
+		if strings.Contains(err.Error(), sentinel) || strings.Contains(err.Error(), redacted) {
 			t.Fatalf("replay diagnostic leaked payload: %v", err)
 		}
 		if !strings.Contains(err.Error(), "parameter references") {
@@ -392,7 +392,7 @@ func TestScrubbedSessionReasoningFailsClosedOnGeminiReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := messageReasoning(msgs[1]); strings.Contains(got, secret) || !strings.Contains(got, redacted) {
+		if got := messageReasoning(msgs[1]); strings.Contains(got, sentinel) || !strings.Contains(got, redacted) {
 			t.Fatalf("expected scrubbed reasoning in restored message, got %q", got)
 		}
 
@@ -405,7 +405,7 @@ func TestScrubbedSessionReasoningFailsClosedOnGeminiReplay(t *testing.T) {
 		if err == nil {
 			t.Fatal("replayed unscrubbed thought summary after RestoreSensitiveLog redacted ReasoningBlock.Text")
 		}
-		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), redacted) {
+		if strings.Contains(err.Error(), sentinel) || strings.Contains(err.Error(), redacted) {
 			t.Fatalf("replay diagnostic leaked payload: %v", err)
 		}
 		if !strings.Contains(err.Error(), "parameter references") {
