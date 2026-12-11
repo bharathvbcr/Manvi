@@ -466,7 +466,9 @@ func (p *richProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream,
 		if err != nil {
 			return nil, err
 		}
-		_ = resp.Body.Close()
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 	}
 	if p.streamErr != nil {
 		return nil, p.streamErr
@@ -650,7 +652,10 @@ func TestRecordMinimalProviderFallbacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	reporter := s.(budget.UsageReporter)
+	reporter, ok := s.(budget.UsageReporter)
+	if !ok {
+		t.Fatalf("stream %T does not implement budget.UsageReporter", s)
+	}
 	if u, ok := reporter.UsageSoFar(); ok || u != (llm.Usage{}) {
 		t.Errorf("UsageSoFar() = (%+v, %v) for minimal stream, want zero/false", u, ok)
 	}
