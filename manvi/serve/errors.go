@@ -7,6 +7,13 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 )
 
+// errorPolicy defines the canonical wire code and default retryable semantics
+// for one serve error.
+type errorPolicy struct {
+	Code      string
+	Retryable bool
+}
+
 // Canonical wire error codes for workbench and store refusals.
 //
 // Core serve codes live in protocol.go and domain-specific codes in their
@@ -36,13 +43,6 @@ const (
 	// schema that the read-only sidecar will not migrate implicitly.
 	ErrSchemaUpgradeRequired = "E_SCHEMA_UPGRADE_REQUIRED"
 )
-
-// errorPolicy defines the canonical wire code and default retryable semantics
-// for one serve error.
-type errorPolicy struct {
-	Code      string
-	Retryable bool
-}
 
 // canonicalErrorPolicies is the single registry of every E_* wire code emitted
 // by `manvi serve` and its default Retryable value.

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +15,16 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 )
+
+type stubCritic struct{}
+
+type fakeScanDevmap struct {
+	status *mapclient.Status
+}
+
+type fakeScanBoard struct{}
+
+type moduleFunc func(*Router) error
 
 // Every registered error code and workbenchHostError mapping must emit a
 // canonical uppercase E_* code and a policy-defined retryable flag.
@@ -117,13 +126,16 @@ func TestVerifyPreservesTypedErrorsAndShutdownRetryable(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = runner.Close() })
 
-	badRootParams, _ := json.Marshal(VerifyTaskParams{
+	badRootParams, err := json.Marshal(VerifyTaskParams{
 		RequestID: "req-bad-root",
 		ItemID:    "item-1",
 		Worktree:  nonGitDir,
 		Base:      "HEAD",
 		Head:      "HEAD",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = runner.Start(t.Context(), badRootParams)
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Code != ErrBadRoot || typed.Retryable {
@@ -149,13 +161,16 @@ func TestVerifyPreservesTypedErrorsAndShutdownRetryable(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = busyRunner.Close() })
 
-	leaseParams, _ := json.Marshal(VerifyTaskParams{
+	leaseParams, err := json.Marshal(VerifyTaskParams{
 		RequestID: "req-lease",
 		ItemID:    "item-1",
 		Worktree:  repo,
 		Base:      "HEAD",
 		Head:      "HEAD",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = busyRunner.Start(t.Context(), leaseParams)
 	var leaseErr *Error
 	if !errors.As(err, &leaseErr) || leaseErr.Code != ErrHarnessBusy || !leaseErr.Retryable {
@@ -167,14 +182,19 @@ func TestVerifyPreservesTypedErrorsAndShutdownRetryable(t *testing.T) {
 	}
 
 	// 3. Closed verification worker maps to canonical non-retryable E_CLOSED.
-	runner.Close()
-	closedParams, _ := json.Marshal(VerifyTaskParams{
+	if err := runner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closedParams, err := json.Marshal(VerifyTaskParams{
 		RequestID: "req-closed",
 		ItemID:    "item-1",
 		Worktree:  repo,
 		Base:      "HEAD",
 		Head:      "HEAD",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = runner.Start(t.Context(), closedParams)
 	wireClosed := workbenchHostError("verification", err)
 	if wireClosed.Code != ErrClosed || wireClosed.Retryable {
@@ -207,8 +227,13 @@ func TestManagedBusyAndShutdownRetryableAlignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scanRunner.Close()
-	scanParams, _ := json.Marshal(GapScanParams{RepoRoot: repo})
+	if err := scanRunner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	scanParams, err := json.Marshal(GapScanParams{RepoRoot: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, scanErr := scanRunner.Start(t.Context(), scanParams)
 	if scanErr == nil || scanErr.Code != ErrClosed || scanErr.Retryable {
 		t.Fatalf("closed scan runner = %+v, want Code=%s Retryable=false", scanErr, ErrClosed)
@@ -302,14 +327,8 @@ func TestPanicAndMarshalErrorsAreSanitizedOnTheWire(t *testing.T) {
 	}
 }
 
-type stubCritic struct{}
-
 func (stubCritic) Judge(context.Context, string, string, int) (string, error) {
 	return "", nil
-}
-
-type fakeScanDevmap struct {
-	status *mapclient.Status
 }
 
 func (f fakeScanDevmap) Status(context.Context) (*mapclient.Status, error) { return f.status, nil }
@@ -320,22 +339,15 @@ func (fakeScanDevmap) Advanced(context.Context, mapclient.AdvancedQuery) (mapcli
 	return mapclient.AdvancedResult{}, nil
 }
 
-type fakeScanBoard struct{}
-
 func (fakeScanBoard) Workbench(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }
-
-type moduleFunc func(*Router) error
 
 func (f moduleFunc) Configure(r *Router) error { return f(r) }
 
 func initTestGitRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	cmd := exec.CommandContext(t.Context(), "git", "init", dir)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v: %s", err, out)
-	}
+	gitIn(t, dir, "init", "-q")
 	return dir
 }
