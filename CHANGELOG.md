@@ -982,6 +982,14 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- **Go 1.27.4 → 1.27.5, for GO-2026-7052, GO-2026-7051, GO-2026-7049, and
+  GO-2026-7038.** `govulncheck` found four reachable standard-library
+  vulnerabilities under go1.27.4 (`net/http/httputil` ReverseProxy trailer CPU
+  usage, `net/http` IDNA CPU usage and HTTPS proxy HTTP/2 connection pooling,
+  and `encoding/json` excessive memory consumption from unused decoding errors),
+  all fixed in go1.27.5. The `go` line in `manvi/go.mod` now names 1.27.5, and
+  so do the docs and gate comments that quote it. CI and the release workflow
+  follow `go.mod`.
 - Security (Windows): `manvi check /etc/passwd` (and `\x`, `C:foo`) was judged
   inside the project and allowed, because `filepath.IsAbs` is false for a path
   that is rooted but names no drive, so the CLI resolved it under the working
