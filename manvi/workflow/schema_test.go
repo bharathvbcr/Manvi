@@ -303,9 +303,7 @@ func TestRepeatedRecoveryIncrementsCommandRecoveryCount(t *testing.T) {
 	// After both recoveries complete, the step itself still uses the unchanged ActionID and empty RecoveryID/RecoveryCount.
 	e := observed(s)
 	e.Observation = Observation{ID: "obs-ready", TargetID: "search", Target: "search", Matches: 1, Complete: true, Actionable: true}
-	var cmds []Command
-	var err error
-	s, cmds, err = Reduce(p, s, e, nil)
+	_, cmds, err := Reduce(p, s, e, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
