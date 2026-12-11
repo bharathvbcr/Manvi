@@ -148,15 +148,20 @@ func (e *workEnv) call(name string, args any) tools.Result {
 
 func (e *workEnv) callCtx(ctx context.Context, name string, args any) tools.Result {
 	e.t.Helper()
-	raw, err := json.Marshal(args)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	res, err := e.pipe.Run(ctx, tools.Call{ID: "w1", Name: name, Arguments: raw})
+	res, err := e.callCtxErr(ctx, name, args)
 	if err != nil {
 		e.t.Fatalf("%s: %v", name, err)
 	}
 	return res
+}
+
+func (e *workEnv) callCtxErr(ctx context.Context, name string, args any) (tools.Result, error) {
+	e.t.Helper()
+	raw, err := json.Marshal(args)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return e.pipe.Run(ctx, tools.Call{ID: "w1", Name: name, Arguments: raw})
 }
 
 func (e *workEnv) callRaw(name, raw string) tools.Result {

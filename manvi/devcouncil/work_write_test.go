@@ -434,7 +434,11 @@ func TestWorkLivenessIsRecheckedImmediatelyBeforeThePut(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		env.api.beforePut = func(context.Context) { cancel() }
 		env.board.reset()
-		p := env.refusal(env.callCtx(ctx, "work_update_own_item", map[string]any{"expected_revision": own.Revision, "log": "x"}))
+		res, err := env.callCtxErr(ctx, "work_update_own_item", map[string]any{"expected_revision": own.Revision, "log": "x"})
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", err)
+		}
+		p := env.refusal(res)
 		if p.Error != "cancelled" || env.putCalls() != 0 {
 			t.Errorf("answered %q with %d put(s), want cancelled and none", p.Error, env.putCalls())
 		}
