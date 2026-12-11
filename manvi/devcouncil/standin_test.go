@@ -31,7 +31,7 @@ const standinSidecar = "devcouncil-standin.json"
 
 // standinSpec is the sidecar's content.
 type standinSpec struct {
-	// Mode is "devmap-failing-deps", "dcverify-slow" or "git-listing".
+	// Mode is "devmap-failing-deps", "dcverify-slow", "dcverify-reply" or "git-listing".
 	Mode string `json:"mode"`
 	// FailFile is the path whose deps query devmap-failing-deps fails.
 	FailFile string `json:"fail_file,omitempty"`
@@ -42,6 +42,16 @@ type standinSpec struct {
 	// Stdout and Stderr, then kills itself when Kill is set and otherwise
 	// exits with Exit.
 	Listing *standinListing `json:"listing,omitempty"`
+	// Reply is what a dcverify-reply stand-in writes to stdout/stderr after
+	// draining stdin, optionally touching TouchFile before exiting with Exit.
+	Reply *standinReply `json:"reply,omitempty"`
+}
+
+type standinReply struct {
+	Stdout    string `json:"stdout,omitempty"`
+	Stderr    string `json:"stderr,omitempty"`
+	Exit      int    `json:"exit,omitempty"`
+	TouchFile string `json:"touch_file,omitempty"`
 }
 
 type standinListing struct {
@@ -115,6 +125,17 @@ func runStandinIfAsked() (int, bool) {
 	case "dcverify-slow":
 		// Never answers within any bound the tests set.
 		time.Sleep(30 * time.Second)
+		return 0, true
+	case "dcverify-reply":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		if spec.Reply != nil {
+			if spec.Reply.TouchFile != "" {
+				_ = os.WriteFile(spec.Reply.TouchFile, []byte("ran\n"), 0o600) // #nosec G306 -- test marker file
+			}
+			_, _ = os.Stdout.WriteString(spec.Reply.Stdout)
+			_, _ = os.Stderr.WriteString(spec.Reply.Stderr)
+			return spec.Reply.Exit, true
+		}
 		return 0, true
 	case "devmap-failing-deps":
 		return devmapFailingDeps(os.Args[1:], spec.FailFile), true

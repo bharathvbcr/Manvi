@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -330,12 +329,12 @@ func TestLeanFilesInDiffCountsDistinctPaths(t *testing.T) {
 }
 
 func TestRigorRejectsNewlineInPlannedPathBeforeExec(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script stand-in")
-	}
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
-	bin := writeScript(t, dir, "dcverify", "touch '"+marker+"'\nexit 0\n")
+	bin := installStandin(t, "dcverify", standinSpec{
+		Mode:  "dcverify-reply",
+		Reply: &standinReply{TouchFile: marker},
+	})
 
 	for _, bad := range []string{"src/a\nb.go", "src/a\rb.go"} {
 		res, err := rigorClient{Binary: bin}.run(t.Context(), "", []string{bad}, "")
@@ -352,14 +351,12 @@ func TestRigorRejectsNewlineInPlannedPathBeforeExec(t *testing.T) {
 }
 
 func TestRigorRedactsMalformedStdoutAndCapsStderr(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script stand-in")
-	}
-	dir := t.TempDir()
-
 	// Malformed stdout on exit 0 must not echo raw stdout bytes.
 	secret := "SUPER_SECRET_DIFF_LINE_987654321"
-	binStdout := writeScript(t, dir, "dcverify-stdout", "cat >/dev/null\nprintf '%s' '"+secret+"'\n")
+	binStdout := installStandin(t, "dcverify", standinSpec{
+		Mode:  "dcverify-reply",
+		Reply: &standinReply{Stdout: secret},
+	})
 	_, err := rigorClient{Binary: binStdout}.run(t.Context(), "", nil, "")
 	if err == nil {
 		t.Fatal("expected parse error for malformed stdout")
@@ -374,8 +371,10 @@ func TestRigorRedactsMalformedStdoutAndCapsStderr(t *testing.T) {
 	// Long stderr on non-zero exit must be capped at 512 bytes.
 	tail := "UNIQUE_TAIL_MARKER_PAST_512"
 	pad := strings.Repeat("x", 600)
-	binStderr := writeScript(t, dir, "dcverify-stderr",
-		"cat >/dev/null\nprintf '%s%s\\n' '"+pad+"' '"+tail+"' >&2\nexit 2\n")
+	binStderr := installStandin(t, "dcverify", standinSpec{
+		Mode:  "dcverify-reply",
+		Reply: &standinReply{Stderr: pad + tail + "\n", Exit: 2},
+	})
 	_, err = rigorClient{Binary: binStderr}.run(t.Context(), "", nil, "")
 	if err == nil {
 		t.Fatal("expected error for failing verifier")
@@ -386,9 +385,6 @@ func TestRigorRedactsMalformedStdoutAndCapsStderr(t *testing.T) {
 }
 
 func TestRigorRejectsPostDecodeValidationViolationsBeforeGapsFrom(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script stand-in")
-	}
 	const validSub = `"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}`
 	cases := []struct {
 		name string
@@ -419,7 +415,10 @@ func TestRigorRejectsPostDecodeValidationViolationsBeforeGapsFrom(t *testing.T) 
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			bin := writeScript(t, t.TempDir(), "dcverify", "cat >/dev/null\nprintf '%s\\n' '"+tc.json+"'\n")
+			bin := installStandin(t, "dcverify", standinSpec{
+				Mode:  "dcverify-reply",
+				Reply: &standinReply{Stdout: tc.json + "\n"},
+			})
 			r := &Registry{}
 			r.deps.VerifierBinary = bin
 			gaps, actions, degraded := r.runRigor(t.Context(), "", nil, "TASK-VAL")
