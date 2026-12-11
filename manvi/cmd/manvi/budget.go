@@ -72,13 +72,17 @@ func budgetConfigured() bool {
 // MANVI_BUDGET_LEDGER and falling back to the legacy
 // MANVI_ANTHROPIC_BUDGET_LEDGER alias or the user config directory.
 func budgetLedgerPath() (string, error) {
-	for _, key := range []string{envBudgetLedger, envAnthropicLedger} {
-		if p := strings.TrimSpace(os.Getenv(key)); p != "" {
-			if !filepath.IsAbs(p) {
-				return "", fmt.Errorf("%s=%q must be an absolute path", key, p)
-			}
-			return filepath.Clean(p), nil
+	if p := strings.TrimSpace(os.Getenv(envBudgetLedger)); p != "" {
+		if !filepath.IsAbs(p) {
+			return "", fmt.Errorf("%s=%q must be an absolute path", envBudgetLedger, p)
 		}
+		return filepath.Clean(p), nil
+	}
+	if p := strings.TrimSpace(os.Getenv(envAnthropicLedger)); p != "" {
+		if !filepath.IsAbs(p) {
+			return "", fmt.Errorf("%s=%q must be an absolute path", envAnthropicLedger, p)
+		}
+		return filepath.Clean(p), nil
 	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
