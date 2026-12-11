@@ -231,4 +231,3 @@ func TestReducerRejectsVisualMatchOnNonClickOrReadStep(t *testing.T) {
 		}
 	}
 }
-

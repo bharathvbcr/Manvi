@@ -139,6 +139,29 @@ func validateLadderVisualPrivacy(raw Observation, policy PrivacyPolicy, s workfl
 	return nil
 }
 
+func rectToPixelRect(r image.Rectangle) (PixelRect, bool) {
+	if r.Empty() || r.Min.X < 0 || r.Min.Y < 0 || r.Min.X > math.MaxUint32 || r.Min.Y > math.MaxUint32 {
+		return PixelRect{}, false
+	}
+	dx, dy := r.Dx(), r.Dy()
+	if dx <= 0 || dy <= 0 || dx > math.MaxUint32 || dy > math.MaxUint32 {
+		return PixelRect{}, false
+	}
+	return PixelRect{
+		X:      uint32(r.Min.X),
+		Y:      uint32(r.Min.Y),
+		Width:  uint32(dx),
+		Height: uint32(dy),
+	}, true
+}
+
+func pixelRectOverlaps(a, b PixelRect) bool {
+	return uint64(a.X) < uint64(b.X)+uint64(b.Width) &&
+		uint64(b.X) < uint64(a.X)+uint64(a.Width) &&
+		uint64(a.Y) < uint64(b.Y)+uint64(b.Height) &&
+		uint64(b.Y) < uint64(a.Y)+uint64(a.Height)
+}
+
 func protectedPixelRects(raw Observation, policy PrivacyPolicy) ([]PixelRect, error) {
 	w, h := int(raw.Screenshot.Width), int(raw.Screenshot.Height)
 	plan := policy.plan(raw.Nodes)
@@ -149,13 +172,8 @@ func protectedPixelRects(raw Observation, policy PrivacyPolicy) ([]PixelRect, er
 			if err != nil {
 				return nil, fmt.Errorf("sensitive control %s: %w", policy.describeNode(n), err)
 			}
-			if !r.Empty() {
-				rects = append(rects, PixelRect{
-					X:      uint32(r.Min.X),
-					Y:      uint32(r.Min.Y),
-					Width:  uint32(r.Dx()),
-					Height: uint32(r.Dy()),
-				})
+			if pr, ok := rectToPixelRect(r); ok {
+				rects = append(rects, pr)
 			}
 		}
 	}
@@ -167,14 +185,12 @@ func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRec
 	if !search.Inside(w, h) {
 		return errors.New("visual search is outside scoped frame")
 	}
-	region := image.Rect(int(search.X), int(search.Y), int(search.X+search.Width), int(search.Y+search.Height))
 	rects, err := protectedPixelRects(raw, policy)
 	if err != nil {
 		return err
 	}
 	for _, r := range rects {
-		pr := image.Rect(int(r.X), int(r.Y), int(r.X+r.Width), int(r.Y+r.Height))
-		if pr.Overlaps(region) {
+		if pixelRectOverlaps(r, search) {
 			return errors.New("visual search overlaps protected pixels")
 		}
 	}

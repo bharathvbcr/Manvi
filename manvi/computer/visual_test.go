@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/draw"
@@ -404,7 +405,7 @@ func TestFallbackVisualRungBindsFullFrameDigestAndRevalidates(t *testing.T) {
 	d := &protectedVisualDesktop{visualDesktop: &visualDesktop{testDesktop: base}}
 	opts.Desktop = d
 	opts.Privacy = PrivacyPolicy{PID: 1, WindowID: 2, SensitiveTargets: []Selector{{Name: "Member ID"}}}
-	var revalidatedStrategy int = -1
+	revalidatedStrategy := -1
 	opts.OnRecord = func(r Record) error {
 		if r.Kind == "observation" && r.Stage == "approval_revalidation" {
 			revalidatedStrategy = r.StrategyIndex
@@ -501,9 +502,7 @@ func TestResolveLadderStopsImmediatelyOnProtectedRegionError(t *testing.T) {
 	}
 	_, _, err = resolveLadder(context.Background(), d, Session{ID: "s", RunID: "r", Epoch: 1, Window: o.Window}, o.ID, sel, []PixelRect{{X: 60, Y: 40, Width: 8, Height: 8}})
 	var be *BrokerError
-	if err == nil || !strings.Contains(err.Error(), "protected_region") {
+	if !errors.As(err, &be) || be.Code != "protected_region" {
 		t.Fatalf("expected immediate protected_region error, got %v", err)
 	}
-	_ = be
 }
-
