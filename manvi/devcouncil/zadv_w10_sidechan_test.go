@@ -507,7 +507,9 @@ exec "$REAL" "$@"
 	}
 }
 
-// G4 check 5: the fan-out refusal is pattern-independent, and carries no content.
+// G4 check 5: past the legacy sub-search fan-out bound, both excluded-path
+// searches and the legacy partitioned fan-out refusal are pattern-independent
+// and carry no content from the withheld file.
 func TestAdvGrepFanOutRefusalIsPatternIndependent(t *testing.T) {
 	f := newFixture(t)
 	for i := range grepMaxSubsearches + 5 {
@@ -516,9 +518,17 @@ func TestAdvGrepFanOutRefusalIsPatternIndependent(t *testing.T) {
 	writeRepoFile(t, f.root, "config/.env", "TOKEN=abc\n")
 	a := advGrepRaw(t, f, `^TOKEN=a`, map[string]any{"include_ignored": true})
 	b := advGrepRaw(t, f, `^TOKEN=z`, map[string]any{"include_ignored": true})
-	if a != b || !strings.Contains(a, "isError=true") || !strings.Contains(a, "separate searches") {
-		t.Errorf("fan-out refusal depends on the pattern or did not fire:\n  %s\n  %s", a, b)
+	if a != b || !strings.Contains(a, "isError=false") || !strings.Contains(a, `"config/.env"`) {
+		t.Errorf("excluded search past fan-out bound depends on the pattern or did not withhold config/.env:\n  %s\n  %s", a, b)
 	}
+	t.Run("legacy_fallback", func(t *testing.T) {
+		f.reg.deps.Grep = dcgrep.New(legacyDCGrepWrapper(t), f.root)
+		la := advGrepRaw(t, f, `^TOKEN=a`, map[string]any{"include_ignored": true})
+		lb := advGrepRaw(t, f, `^TOKEN=z`, map[string]any{"include_ignored": true})
+		if la != lb || !strings.Contains(la, "isError=true") || !strings.Contains(la, "separate searches") {
+			t.Errorf("fan-out refusal depends on the pattern or did not fire:\n  %s\n  %s", la, lb)
+		}
+	})
 }
 
 // The listing ceiling: a truncated listing is refused before any search is read,
