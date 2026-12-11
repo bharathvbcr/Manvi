@@ -66,7 +66,8 @@ func TestStreamResponseReturnsCanceledAfterDrainingBufferedFrames(t *testing.T) 
 }
 
 func TestNewStreamNilContextDefaultsToBackground(t *testing.T) {
-	s := newStream(nil, io.NopCloser(strings.NewReader(bufferedAnthropicSSE)), "claude-opus-5-5", 100)
+	var nilCtx context.Context
+	s := newStream(nilCtx, io.NopCloser(strings.NewReader(bufferedAnthropicSSE)), "claude-opus-5-5", 100)
 	defer func() { _ = s.Close() }()
 
 	for {

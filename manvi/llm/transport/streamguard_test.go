@@ -312,7 +312,7 @@ func TestPreflightStreamLateTimerDoesNotCloseAcceptedBody(t *testing.T) {
 			if body.closed.Load() != 0 {
 				t.Fatalf("late preflight timer closed accepted body %d time(s)", body.closed.Load())
 			}
-			got, err := io.ReadAll(accepted.Body)
+			got, err := io.ReadAll(io.LimitReader(accepted.Body, 4096))
 			if err != nil {
 				t.Fatalf("reading accepted body after late timer: %v", err)
 			}
@@ -351,7 +351,7 @@ func TestPreflightStreamTimerRaceDoesNotCloseAcceptedBody(t *testing.T) {
 		if n := closes.Load(); n != 0 {
 			t.Fatalf("racing timer closed accepted body %d time(s)", n)
 		}
-		got, err := io.ReadAll(accepted.Body)
+		got, err := io.ReadAll(io.LimitReader(accepted.Body, 4096))
 		if err != nil {
 			t.Fatalf("reading accepted body failed: %v", err)
 		}
@@ -413,4 +413,3 @@ func TestPreflightStreamReturnsCancelledError(t *testing.T) {
 		}
 	})
 }
-

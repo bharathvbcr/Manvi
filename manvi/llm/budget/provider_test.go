@@ -551,4 +551,3 @@ func TestGeminiPreflightCancellationReturnsErrorWithoutLiveStream(t *testing.T) 
 		t.Fatalf("snapshot = %+v, want 1 retained attempt, 0 settled, 0 in-flight", s)
 	}
 }
-

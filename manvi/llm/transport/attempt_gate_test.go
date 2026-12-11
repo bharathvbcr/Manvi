@@ -243,4 +243,3 @@ func (c closeHookReadCloser) Close() error {
 	}
 	return c.ReadCloser.Close()
 }
-
