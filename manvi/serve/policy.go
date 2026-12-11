@@ -241,6 +241,12 @@ type CommandCheckParams struct {
 	// A host that wants the full ladder sets this true and supplies a real
 	// allowlist. That is a tightening, so it is opt-in rather than default.
 	EnforceAllowlist bool `json:"enforce_allowlist,omitempty"`
+	// ApprovalTicket carries a signed, single-use v1 human approval ticket
+	// authorizing a remote PR mutation command (`command.remote_pr_mutation`).
+	ApprovalTicket *policy.ApprovalTicket `json:"approval_ticket,omitempty"`
+	// HeadOID optionally pins the expected PR head commit SHA when the command
+	// itself does not carry --match-head-commit (e.g. `gh pr close`).
+	HeadOID string `json:"head_oid,omitempty"`
 }
 
 // errCommandRootMissing is what the redirect rung's write evaluator reports
@@ -466,6 +472,28 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	// outcome a host might expect to be demoted and must not be.
 	if !p.EnforceAllowlist {
 		d = s.posture.demote(d, "serve.posture=host: allowlist not enforced (enforce_allowlist=false)")
+	}
+	// Remote PR mutations (`command.remote_pr_mutation`) are Hard rules and
+	// never demote under any posture. They may proceed only when accompanied by
+	// a cryptographically verified, unconsumed single-use approval ticket whose
+	// signed plan matches the command's PR number, action, and head_oid.
+	if d.Blocked() && d.Rule == policy.RuleCommandRemotePrMutation {
+		if p.ApprovalTicket == nil {
+			return d, nil
+		}
+		if s.ticketVerifier == nil {
+			d.Reason = "Remote pull-request mutation denied: no local approval ticket verifier is configured."
+			return d, nil
+		}
+		if err := s.ticketVerifier.VerifyAndConsumeForCommand(p.ApprovalTicket, p.Command, p.HeadOID); err != nil {
+			d.Reason = fmt.Sprintf("Remote pull-request mutation denied: %v", err)
+			return d, nil
+		}
+		d.Action = policy.Allow
+		d.GrantID = p.ApprovalTicket.TicketID
+		d.GrantedBy = p.ApprovalTicket.IssuedBy
+		d.Reason = fmt.Sprintf("Authorized by signed single-use approval ticket %s (plan %s).",
+			p.ApprovalTicket.TicketID, p.ApprovalTicket.PlanDigest)
 	}
 	// A hard refusal for an unreadable construct — `cd`, a heredoc, a
 	// substitution — says the gate could not read the line, not that it forbids

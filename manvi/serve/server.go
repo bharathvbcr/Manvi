@@ -61,11 +61,12 @@ type Server struct {
 	// probe does not repeat its round trips. Unlike chat it is a cache: an
 	// entry only ever repeats an answer the server gave, and never one older
 	// than the discovery TTL. See probeAdapters.
-	probes     probeAdapters
-	subsystems func(root string) policy.SubsystemMap
-	graphCache subsystemCache
-	router     *Router
-	configErr  error
+	probes         probeAdapters
+	subsystems     func(root string) policy.SubsystemMap
+	ticketVerifier *policy.TicketVerifier
+	graphCache     subsystemCache
+	router         *Router
+	configErr      error
 }
 
 // Options configures a Server.
@@ -100,6 +101,9 @@ type Options struct {
 	// answers on the wire: today the stack of a recovered panic. Nil means
 	// os.Stderr. It must not be the protocol stream.
 	Diagnostics io.Writer
+	// TicketVerifier verifies signed single-use v1 approval tickets and
+	// records consumed nonces in a local replay ledger for remote PR mutations.
+	TicketVerifier *policy.TicketVerifier
 }
 
 // New builds a Server.
@@ -114,6 +118,7 @@ func New(w io.Writer, opts Options) *Server {
 		allowSameDir:   opts.AllowSameDir,
 		posture:        posture,
 		subsystems:     opts.Subsystems,
+		ticketVerifier: opts.TicketVerifier,
 		out:            bufio.NewWriter(w),
 		diagnostics:    opts.Diagnostics,
 	}

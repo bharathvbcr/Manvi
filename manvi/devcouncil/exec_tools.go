@@ -15,7 +15,9 @@ import (
 
 func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Command string `json:"command"`
+		Command        string                 `json:"command"`
+		ApprovalTicket *policy.ApprovalTicket `json:"approval_ticket,omitempty"`
+		HeadOID        string                 `json:"head_oid,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -35,11 +37,27 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	}
 
 	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, args.Command)
-		if !ok {
-			return r.refusal(decision)
+		if decision.Rule == policy.RuleCommandRemotePrMutation {
+			if args.ApprovalTicket == nil || r.deps.TicketVerifier == nil {
+				return r.refusal(decision)
+			}
+			if err := r.deps.TicketVerifier.VerifyAndConsumeForCommand(args.ApprovalTicket, args.Command, args.HeadOID); err != nil {
+				denied := decision
+				denied.Reason = fmt.Sprintf("Remote pull-request mutation denied: %v", err)
+				return r.refusal(denied)
+			}
+			decision.Action = policy.Allow
+			decision.GrantID = args.ApprovalTicket.TicketID
+			decision.GrantedBy = args.ApprovalTicket.IssuedBy
+			decision.Reason = fmt.Sprintf("Authorized by signed single-use approval ticket %s (plan %s).",
+				args.ApprovalTicket.TicketID, args.ApprovalTicket.PlanDigest)
+		} else {
+			escalated, ok := r.escalate(ctx, decision, args.Command)
+			if !ok {
+				return r.refusal(decision)
+			}
+			decision = escalated
 		}
-		decision = escalated
 
 		// Clearing the command is not clearing the write.
 		//

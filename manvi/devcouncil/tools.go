@@ -31,6 +31,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
@@ -137,6 +138,9 @@ type Deps struct {
 	// reads and launches work from. See docs/WORKBENCH.md, "Owner decisions of
 	// 2026-11-07".
 	Work *WorkBinding
+	// TicketVerifier cryptographically verifies signed single-use v1 approval
+	// tickets and enforces the local nonce replay ledger for remote PR mutations.
+	TicketVerifier *policy.TicketVerifier
 }
 
 // Registry holds the tool set and the per-agent session.
