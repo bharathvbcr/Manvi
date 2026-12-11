@@ -640,14 +640,165 @@ func TestServeContractDeclaresAssistComplete(t *testing.T) {
 	if f := params.Fields["max_output_tokens"]; f == nil || !f.Required {
 		t.Errorf("max_output_tokens = %+v; it is required, a dry run included", f)
 	}
-	for _, name := range []string{"system", "user", "dry_run"} {
+	for _, name := range []string{"system", "user", "dry_run", "caller_class"} {
 		if f := params.Fields[name]; f == nil || f.Required {
-			t.Errorf("%s = %+v; it may be absent on a dry run", name, f)
+			t.Errorf("%s = %+v; it may be absent on a dry run or interactive call", name, f)
 		}
 	}
 	for _, name := range []string{"ok", "provider", "model", "context_window", "max_output_tokens", "text", "reasoning", "stop_reason", "truncated", "input_tokens", "output_tokens", "redactions"} {
 		if f := result.Fields[name]; f == nil || !f.Required {
 			t.Errorf("result %s = %+v", name, f)
+		}
+	}
+}
+
+func TestAssistDecodeCallerClassValidation(t *testing.T) {
+	// Omitted caller_class defaults to "interactive".
+	got, err := decodeAssistParams([]byte(`{"system":"s","user":"u","max_output_tokens":100}`))
+	if err != nil {
+		t.Fatalf("omitted caller_class failed: %v", err)
+	}
+	if got.CallerClass != AssistCallerInteractive {
+		t.Fatalf("omitted caller_class = %q; want %q", got.CallerClass, AssistCallerInteractive)
+	}
+
+	// Explicit "interactive" and "background" are accepted.
+	for _, class := range []string{AssistCallerInteractive, AssistCallerBackground} {
+		raw := []byte(`{"system":"s","user":"u","max_output_tokens":100,"caller_class":"` + class + `"}`)
+		got, err := decodeAssistParams(raw)
+		if err != nil {
+			t.Fatalf("caller_class=%q failed: %v", class, err)
+		}
+		if got.CallerClass != class {
+			t.Fatalf("caller_class = %q; want %q", got.CallerClass, class)
+		}
+	}
+
+	// Any other value is rejected as E_BAD_REQUEST.
+	for _, bad := range []string{"steward", "BACKGROUND", "admin"} {
+		raw := []byte(`{"system":"s","user":"u","max_output_tokens":100,"caller_class":"` + bad + `"}`)
+		_, err := decodeAssistParams(raw)
+		if err == nil || err.Code != ErrBadRequest {
+			t.Fatalf("caller_class=%q: err = %v; want %s", bad, err, ErrBadRequest)
+		}
+	}
+}
+
+func TestHelloAdvertisesAssistCallerClassesWhenAssistServed(t *testing.T) {
+	env := newAssistEnv(t, nil)
+	resp := roundTrip(t, Options{Modules: []Module{assistModule(env)}}, Request{ID: "h", Op: OpHello})[0]
+	var hello HelloResult
+	if err := json.Unmarshal(resp.Result, &hello); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{AssistCallerInteractive, AssistCallerBackground}
+	if !slices.Equal(hello.AssistCallerClasses, want) {
+		t.Fatalf("hello.AssistCallerClasses = %v; want %v", hello.AssistCallerClasses, want)
+	}
+
+	// Without work.assist.complete registered, assist_caller_classes is omitted.
+	bare := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: env.runner.client, Runner: env.runner}}}, Request{ID: "h", Op: OpHello})[0]
+	if bytes.Contains(bare.Result, []byte("assist_caller_classes")) {
+		t.Fatalf("assist_caller_classes advertised without assist op: %s", bare.Result)
+	}
+}
+
+func TestAssistBackgroundCloudSlidingWindowRateLimit(t *testing.T) {
+	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	env := newAssistEnv(t, func(_ context.Context, req llm.Request) (llm.Stream, error) {
+		return assistAnswer(req, llm.StopEndTurn, "ok", "", llm.Usage{InputTokens: 10, OutputTokens: 5}), nil
+	})
+	env.runner.assist.now = func() time.Time { return now }
+	env.runner.SetAssistBudget(AssistBudget{Window: time.Hour, MaxCalls: 2, MaxDailyTokens: 100_000})
+
+	bgParams := json.RawMessage(`{"system":"s","user":"u","max_output_tokens":64,"caller_class":"background"}`)
+	interactiveParams := json.RawMessage(`{"system":"s","user":"u","max_output_tokens":64}`)
+	opts := Options{Modules: []Module{assistModule(env)}}
+
+	// First two background calls succeed.
+	for i := range 2 {
+		r := roundTrip(t, opts, Request{ID: "bg", Op: OpWorkAssistComplete, Params: bgParams})[0]
+		if !r.OK {
+			t.Fatalf("background call %d failed: %+v", i+1, r.Error)
+		}
+		now = now.Add(5 * time.Minute)
+	}
+
+	// Third background call within the sliding window fails with E_BUDGET_EXCEEDED.
+	limited := roundTrip(t, opts, Request{ID: "bg3", Op: OpWorkAssistComplete, Params: bgParams})[0]
+	if limited.OK || limited.Error == nil || limited.Error.Code != ErrBudgetExceeded {
+		t.Fatalf("third background call = %+v; want %s", limited, ErrBudgetExceeded)
+	}
+	if env.streams.Load() != 2 {
+		t.Fatalf("budget-exceeded call reached provider: streams = %d", env.streams.Load())
+	}
+
+	// Interactive calls continue to succeed while background calls are rate-limited.
+	inter := roundTrip(t, opts, Request{ID: "int1", Op: OpWorkAssistComplete, Params: interactiveParams})[0]
+	if !inter.OK {
+		t.Fatalf("interactive call blocked by background rate limit: %+v", inter.Error)
+	}
+
+	// Advance past the first call's window; one slot opens up.
+	now = now.Add(51 * time.Minute)
+	recovered := roundTrip(t, opts, Request{ID: "bg4", Op: OpWorkAssistComplete, Params: bgParams})[0]
+	if !recovered.OK {
+		t.Fatalf("background call after window expiry failed: %+v", recovered.Error)
+	}
+}
+
+func TestAssistBackgroundCloudDailyTokenBudget(t *testing.T) {
+	now := time.Date(2026, 6, 15, 23, 0, 0, 0, time.UTC)
+	env := newAssistEnv(t, func(_ context.Context, req llm.Request) (llm.Stream, error) {
+		return assistAnswer(req, llm.StopEndTurn, "ok", "", llm.Usage{InputTokens: 600, OutputTokens: 400}), nil
+	})
+	env.runner.assist.now = func() time.Time { return now }
+	env.runner.SetAssistBudget(AssistBudget{Window: time.Hour, MaxCalls: 50, MaxDailyTokens: 1500})
+
+	bg := AssistParams{System: "s", User: "u", MaxOutputTokens: 64, CallerClass: AssistCallerBackground}
+	interactive := AssistParams{System: "s", User: "u", MaxOutputTokens: 64, CallerClass: AssistCallerInteractive}
+
+	// Call 1: 1000 tokens (under 1500).
+	if _, err := env.runner.Assist(t.Context(), bg, assistConfig); err != nil {
+		t.Fatalf("call 1: %v", err)
+	}
+	// Call 2: admitted at 1000 < 1500, brings total to 2000 (>= 1500).
+	if _, err := env.runner.Assist(t.Context(), bg, assistConfig); err != nil {
+		t.Fatalf("call 2: %v", err)
+	}
+	// Call 3: rejected with E_BUDGET_EXCEEDED.
+	_, err := env.runner.Assist(t.Context(), bg, assistConfig)
+	var wireErr *Error
+	if !errors.As(err, &wireErr) || wireErr.Code != ErrBudgetExceeded {
+		t.Fatalf("call 3 err = %v; want %s", err, ErrBudgetExceeded)
+	}
+
+	// Interactive calls are unaffected while daily background token budget is exhausted.
+	if _, err := env.runner.Assist(t.Context(), interactive, assistConfig); err != nil {
+		t.Fatalf("interactive call blocked by background token budget: %v", err)
+	}
+
+	// Next UTC day resets the daily token budget.
+	now = now.Add(2 * time.Hour) // 2026-06-16 01:00 UTC
+	if _, err := env.runner.Assist(t.Context(), bg, assistConfig); err != nil {
+		t.Fatalf("background call after UTC day rollover failed: %v", err)
+	}
+}
+
+func TestAssistLocalProviderBypassesCloudBudget(t *testing.T) {
+	env := newAssistEnv(t, func(_ context.Context, req llm.Request) (llm.Stream, error) {
+		return assistAnswer(req, llm.StopEndTurn, "ok", "", llm.Usage{InputTokens: 5000, OutputTokens: 5000}), nil
+	})
+	env.provider.name = "local"
+	env.provider.cap.Provider = "local"
+	env.runner.SetAssistBudget(AssistBudget{Window: time.Hour, MaxCalls: 1, MaxDailyTokens: 100})
+
+	localCfg := EnhancementConfiguration{OK: true, Provider: "local", Model: "claude-test", ModelSource: "settings", Providers: []string{"local"}}
+	bg := AssistParams{System: "s", User: "u", MaxOutputTokens: 64, CallerClass: AssistCallerBackground}
+
+	for i := range 3 {
+		if _, err := env.runner.Assist(t.Context(), bg, localCfg); err != nil {
+			t.Fatalf("local background call %d failed: %v", i+1, err)
 		}
 	}
 }

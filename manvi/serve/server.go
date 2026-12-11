@@ -398,6 +398,10 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		}
 	}
 	capability := childenv.Advertised()
+	var assistCallerClasses []string
+	if _, ok := s.router.handlers[OpWorkAssistComplete]; ok {
+		assistCallerClasses = []string{AssistCallerInteractive, AssistCallerBackground}
+	}
 	return HelloResult{
 		Protocol:                     ProtocolVersion,
 		Ops:                          s.router.operations(),
@@ -406,6 +410,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		OpLimits:                     s.opLimits(),
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
+		AssistCallerClasses:          assistCallerClasses,
 	}, nil
 }
 
