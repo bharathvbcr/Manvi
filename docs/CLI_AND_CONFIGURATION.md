@@ -152,7 +152,7 @@ Safety-critical and `startup` are separate properties. Most safety flags — `ha
 
 ## Operator-scope settings
 
-Four values are read from the process environment and from nowhere else. All four are
+Six values are read from the process environment and from nowhere else. All six are
 deliberately absent from the settings table below, because settings load from
 `.devcouncil/config.yaml` — a file inside the repository, protected by a rung
 that a relaxed posture switches off. A value the agent can write into the
@@ -164,6 +164,8 @@ repository is not a value that can authorise anything.
 | `MANVI_FETCH_HOSTS` | Comma- or space-separated hosts `devcouncil_fetch_url` may reach. **Unset means no outbound network access, and the tool is not offered at all.** |
 | `MANVI_ANTHROPIC_BUDGET_USD` | Account-wide Anthropic spend cap in dollars (`200`, `49.50`). Unset means unmetered. A value that is set but unusable stops the Anthropic provider from starting. |
 | `MANVI_ANTHROPIC_BUDGET_LEDGER` | Absolute path of the shared ledger. Unset means `<user config dir>/manvi/budget/anthropic.json`. The ledger is per machine: attempts whose process has exited are reclaimed by pid. |
+| `MANVI_BEDROCK_BUDGET_USD` | Optional local Bedrock spend cap in dollars (`20`, `49.50`). Unset means BYOK Bedrock is unmetered locally (brokered STS leases still enforce their per-lease cap from `remaining_nano_usd`). A value that is set but unusable stops the Bedrock provider from starting. |
+| `MANVI_BEDROCK_BUDGET_LEDGER` | Absolute path of the shared Bedrock budget ledger. Unset means `<user config dir>/manvi/budget/bedrock.json`. |
 
 ```bash
 MANVI_VERIFY_COMMAND="go test ./..." \
@@ -192,6 +194,7 @@ held in the harness's credential store ahead of the environment outranks all of 
 | `XAI_API_KEY`, `GROK_API_KEY` | `xai` | In that order. |
 | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `gemini` | In that order. A Google Cloud console API key; the same `x-goog-api-key` header either way. |
 | `LOCAL_API_KEY`, `OPENAI_API_KEY` | `local` | Optional: a local server that checks no key needs none. `OPENAI_API_KEY` is honoured only for a base URL on this machine, so a key set for another vendor's service is never sent to an arbitrary host. |
+| `MANVI_BEDROCK_STS_BUNDLE`, `AWS_ACCESS_KEY_ID`, `AWS_PROFILE`, `AWS_DEFAULT_PROFILE` | `bedrock` | In that order. `MANVI_BEDROCK_STS_BUNDLE` carries a JSON STS credential bundle (also accepted via `MANVI_CREDENTIAL_FD`). `AWS_ACCESS_KEY_ID` pairs with `AWS_SECRET_ACCESS_KEY` (and optional `AWS_SESSION_TOKEN`). `AWS_PROFILE` / `AWS_DEFAULT_PROFILE` resolve a named profile from `AWS_SHARED_CREDENTIALS_FILE` / `AWS_CONFIG_FILE` (defaulting to `~/.aws/credentials` and `~/.aws/config`). All `AWS_*` variables and `MANVI_BEDROCK_STS_BUNDLE` are stripped from child process environments. |
 | `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` | none | Never sent anywhere by the harness. They are read so the output scrubber of the quick-action commands can redact their values from what a command prints. |
 
 **Logging.** Read by `manvi serve` and `manvi logs`; see [Logs](#logs).
@@ -210,6 +213,8 @@ held in the harness's credential store ahead of the environment outranks all of 
 | `ANTHROPIC_WORKSPACE_ID` | Workspace an `anthropic` API key that is not scoped to one acts in (`wrkspc_...`), sent as the `anthropic-workspace-id` header. Unset or blank sends no header. A value that is not letters, digits, `_` and `-`, or is too long, refuses to build the provider, naming the variable, and `manvi providers` reports the key as misconfigured. |
 | `ANTHROPIC_API_KEY_FALLBACK` | A second `anthropic` key, from a different Console organisation. Credit belongs to an organisation and cannot be pooled, so this is how a second funded organisation is used. When the primary key's request is refused with a 400 `invalid_request_error` saying the credit balance is too low, that same request is sent once on this key, and every later request in the process goes straight to it. Nothing else fails over: not a rate limit (429), a spend limit you set (also a 400, with a different message), a 402, a 404 workspace or a 5xx, and never an error that arrives inside a stream the API already accepted, so no tool call or partial response is ever replayed. `manvi run` and `manvi probe` print a line naming the variable when the switch happens; the TUI and `manvi serve` do not surface it yet. `manvi providers` and `manvi doctor` report the key's source and length beneath the `anthropic` row, never its value. Unset means no failover. |
 | `ANTHROPIC_WORKSPACE_ID_FALLBACK` | Workspace the fallback key acts in, under the same rules as `ANTHROPIC_WORKSPACE_ID`. It is the fallback's own: the primary's workspace belongs to the primary's organisation and is a 404 `Workspace not found` under any other key. Set without `ANTHROPIC_API_KEY_FALLBACK`, it is reported as misconfigured. |
+| `AWS_REGION` | AWS region for the `bedrock` provider (falls back to `AWS_DEFAULT_REGION`, then `us-east-1` when unset and not specified by the STS bundle or AWS profile). |
+| `MANVI_BEDROCK_ENDPOINT` | Optional Bedrock Runtime endpoint URL override (e.g. a VPC endpoint or local test server). Unset uses `https://bedrock-runtime.<region>.amazonaws.com` (or the endpoint field in a brokered STS bundle). |
 
 **Binaries.** Each names a path and is used as given when set; it is never second-guessed.
 Unset, a release-stamped binary looks next to its own executable, then on `PATH`; a
