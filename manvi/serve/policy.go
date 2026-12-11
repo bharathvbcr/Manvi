@@ -630,19 +630,16 @@ type policyBundleState struct {
 	active     *verifiedBundleRecord
 }
 
-func newPolicyBundleState(pinned map[string][]byte) policyBundleState {
-	state := policyBundleState{
-		pinnedKeys: make(map[string]ed25519.PublicKey, len(pinned)),
-		watermarks: make(map[string]bundleVersionWatermark),
-	}
+func (b *policyBundleState) init(pinned map[string][]byte) {
+	b.pinnedKeys = make(map[string]ed25519.PublicKey, len(pinned))
+	b.watermarks = make(map[string]bundleVersionWatermark)
 	for spaceID, raw := range pinned {
 		if len(raw) == ed25519.PublicKeySize {
 			cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
 			copy(cp, raw)
-			state.pinnedKeys[spaceID] = cp
+			b.pinnedKeys[spaceID] = cp
 		}
 	}
-	return state
 }
 
 func (b *policyBundleState) activeSnapshot() *verifiedBundleRecord {

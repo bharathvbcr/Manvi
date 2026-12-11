@@ -30,7 +30,10 @@ func signTestPolicyBundle(
 	shaHex := hex.EncodeToString(sum[:])
 	msg := policyBundleSigningMessage(spaceID, version, shaHex)
 	sig := ed25519.Sign(priv, msg)
-	pub := priv.Public().(ed25519.PublicKey)
+	pub, ok := priv.Public().(ed25519.PublicKey)
+	if !ok {
+		t.Fatalf("expected ed25519.PublicKey, got %T", priv.Public())
+	}
 	return PolicyBundleLoadParams{
 		SpaceID:            spaceID,
 		Version:            version,
