@@ -21,7 +21,19 @@ func TestVerifyRunnerPerTaskQuotaPersistsAcrossRestartsAndHonorsManualOverride(t
 	h.change()
 
 	// Seed a driver could_not_run evidence row; it must not consume quota.
-	if _, err := h.client.EvidenceAppend(t.Context(), verifyEvidenceType, "t", "", "", json.RawMessage(`{"request_id":"auto-t-cnr","item_id":"t","state":"could_not_run","outcome":"","worktree":"`+h.repo+`","head":"HEAD","degraded":["sidecar down"]}`)); err != nil {
+	cnrData, err := json.Marshal(map[string]any{
+		"request_id": "auto-t-cnr",
+		"item_id":    "t",
+		"state":      verifyStateCouldNotRun,
+		"outcome":    "",
+		"worktree":   h.repo,
+		"head":       "HEAD",
+		"degraded":   []string{"sidecar down"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.EvidenceAppend(t.Context(), verifyEvidenceType, "t", "", "", cnrData); err != nil {
 		t.Fatal(err)
 	}
 
