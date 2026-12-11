@@ -38,16 +38,16 @@ type Server struct {
 	// the process lifetime, because they are operator posture rather than
 	// per-request arguments — a host that could weaken hard rules per call
 	// would make the gate advisory.
-	hardRules      bool
-	allowNeighbors bool
-	allowSameDir   bool
-	posture        Posture
-	postureTier    string
-	weakenedFlags  []string
-	degradedMu     sync.Mutex
-	degradedChecks []string
+	hardRules        bool
+	allowNeighbors   bool
+	allowSameDir     bool
+	posture          Posture
+	postureTier      string
+	weakenedFlags    []string
+	degradedMu       sync.Mutex
+	degradedChecks   []string
 	activeGrantCount int
-	activeGrants   func(root string) int
+	activeGrants     func(root string) int
 	// diagnostics is Options.Diagnostics; nil means os.Stderr.
 	diagnostics io.Writer
 

@@ -903,4 +903,3 @@ func TestGovernanceStatusResolvesRootGrantsAndDegradedChecks(t *testing.T) {
 		t.Fatalf("with root /repo/a: got %+v, want non-strict with 3 overrides", g2)
 	}
 }
-
