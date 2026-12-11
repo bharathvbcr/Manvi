@@ -497,7 +497,7 @@ func (*pricedOpenAICompat) PriceOf(string) (budget.Prices, bool) {
 
 func TestBudgetStreamForwardsUsageSoFar(t *testing.T) {
 	// Compile-time check that budget.UsageReporter is aliased to llm.UsageReporter.
-	var _ budget.UsageReporter = (llm.UsageReporter)(nil)
+	var _ = func(u *llm.UsageReporter) *budget.UsageReporter { return u }
 
 	t.Run("anthropic", func(t *testing.T) {
 		const cut = `event: message_start
