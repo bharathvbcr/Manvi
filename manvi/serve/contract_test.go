@@ -69,6 +69,12 @@ var contractTypes = map[string]reflect.Type{
 	// The host-only one-shot completion: work.assist.complete.
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
+	// The PR orchestration plane: pr.sync, pr.cluster, pr.plan, pr.execute.
+	"PRSyncParams":    reflect.TypeFor[PRSyncParams](),
+	"PRClusterParams": reflect.TypeFor[PRClusterParams](),
+	"PRPlanParams":    reflect.TypeFor[PRPlanParams](),
+	"PRExecuteParams": reflect.TypeFor[PRExecuteParams](),
+	"PRCommandResult": reflect.TypeFor[PRCommandResult](),
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -204,6 +210,7 @@ func currentContract(t *testing.T) serveContract {
 		DevmapModule{ForRoot: func(string) DevmapClient { return &fakeDevmap{} }},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
+		PRModule{Workbench: client},
 	}})
 	var optional []string
 	for _, op := range full {

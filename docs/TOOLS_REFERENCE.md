@@ -1,6 +1,6 @@
 # DevCouncil Native Tool Suite Reference
 
-MANVI implements the DevCouncil development tool suite natively in Go and Rust — **54 core tools**, as reported by `manvi tools` in a repository with no skills: 44 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (55 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
+MANVI implements the DevCouncil development tool suite natively in Go and Rust — **58 core tools**, as reported by `manvi tools` in a repository with no skills: 48 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (59 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), PR orchestration (`devcouncil_pr_*` delegating to `waylode-worktree pr --json`), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
 
 ---
 
@@ -15,7 +15,7 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust �
 | **Verification & Evidence** | 4 | Inspect git diffs, run verification rigor gates, and obtain typed repair actions. |
 | **Code Graph & Navigation** | 4 | Explore definitions, impact, traces and affected tests; query AST symbol definitions, detect dead code, and analyze blast radii. |
 | **Git Integration** | 6 | Structured version-control reads (status, log, branches, show) plus gate-arbitrated staging and committing. |
-| **External CLI Bridge** | 1 | Optional pin (`MANVI_DEVCOUNCIL_BINARY`) for a status/gaps/check inspect binary. The Python `dev` CLI is deleted; Go `devcouncil` does not implement those sections. Prefer native tools. |
+| **External CLI Bridge & PR Orchestration** | 5 | Optional pin (`MANVI_DEVCOUNCIL_BINARY`) for a status/gaps/check inspect binary plus local-first PR orchestration (`devcouncil_pr_sync`, `devcouncil_pr_cluster`, `devcouncil_pr_plan`, `devcouncil_pr_execute`) delegating to `waylode-worktree pr --json`. |
 | **Tool Discovery & Activation** | 2 | Search the registry by capability and pull tools or whole groups into the model's active context. |
 | **Sub-Agent Management** | 5 | Define, invoke, message, and terminate specialized sub-agents by conversation ID, and run a structured debate between models. |
 | **Artifacts** | 3 | Create, list, and revise persistent structured artifacts under `.devcouncil/artifacts/`. |
@@ -28,7 +28,7 @@ it is registered only when an operator sets `MANVI_FETCH_HOSTS`, so an
 unconfigured harness offers the counted set and a configured one offers exactly
 one more. See [Documentation lookup](#documentation-lookup).
 
-The fourteen rows above sum to the 55 tools `manvi tools` reports when the repository has skills: the 54 core tools, plus `devcouncil_load_skill`.
+The fourteen rows above sum to the 59 tools `manvi tools` reports when the repository has skills: the 58 core tools, plus `devcouncil_load_skill`.
 
 `devcouncil_load_skill` is the one tool counted above that is **registered only
 when the repository has skills**. It is decided once, when a session opens: the
@@ -140,6 +140,10 @@ schema means.
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
 | `devcouncil_dev_inspect` | Read-only | `section` (`status`\|`gaps`\|`check`), `task_id` (string, optional) | Runs a **pinned** inspect binary (`MANVI_DEVCOUNCIL_BINARY` required). PATH `dev`/`devcouncil` are not consulted: the Python CLI is deleted and Go `devcouncil` does not implement `status`/`gaps`/`check`. Prefer native `devcouncil_verify_task` and `manvi map` — both callable from the core profile, unlike `devcouncil_get_gaps`. When a pin is set, `check` still passes `--verify`; non-JSON output and truncation notes reach the model via `degraded`, never parsed as structure. |
+| `devcouncil_pr_sync` | Read-only | `remote` (string, opt), `pr_numbers` (int[], opt), `offline` (bool, opt) | Fetches pull request head refs (`refs/pull/<n>/head`) locally via `waylode-worktree pr sync --json` for offline inspection and clustering. |
+| `devcouncil_pr_cluster` | Read-only | `base_ref` (string, opt), `locked_branches` (string[], opt) | Clusters locally fetched pull requests deterministically by canonical `git patch-id --stable` via `waylode-worktree pr cluster --json` with zero forge API calls. |
+| `devcouncil_pr_plan` | Read-only | `base_ref` (string, opt), `merge_method` (enum, opt), `delete_branch` (bool, opt), `locked_branches` (string[], opt) | Builds a deterministic, hash-pinned dry-run merge and duplicate-closure plan locally via `waylode-worktree pr dry-run --json`. |
+| `devcouncil_pr_execute` | Write | `plan_hash` (string), `approval_receipt` (string), `approved_by` (string, opt), `base_ref` (string, opt), `merge_method` (enum, opt), `delete_branch` (bool, opt), `locked_branches` (string[], opt), `expected_head_shas` (string[], opt), `rate_limit_delay_ms` (int, opt) | Executes an approval-gated PR merge and duplicate-closure plan via `waylode-worktree pr apply --json`. Fails closed unless both `plan_hash` and `approval_receipt` are supplied; never uses `--admin` or force-pushes. |
 
 ---
 

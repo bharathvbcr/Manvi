@@ -16,6 +16,10 @@
       "devmap.query",
       "devmap.status",
       "harness.resolve",
+      "pr.cluster",
+      "pr.execute",
+      "pr.plan",
+      "pr.sync",
       "serve.status",
       "serve.stop_all",
       "serve.takeover",
@@ -1055,6 +1059,177 @@
         "request_id": {
           "type": "string",
           "required": false
+        }
+      }
+    },
+    "PRClusterParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "base_ref": {
+          "type": "string",
+          "required": false
+        },
+        "locked_branches": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRCommandResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "decision_id": {
+          "type": "string",
+          "required": false
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "op": {
+          "type": "string",
+          "required": true
+        },
+        "output": {
+          "type": "any",
+          "required": false
+        },
+        "refusal": {
+          "type": "string",
+          "required": false
+        },
+        "refusal_code": {
+          "type": "string",
+          "required": false
+        },
+        "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRExecuteParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "approval_receipt": {
+          "type": "string",
+          "required": false
+        },
+        "approved_by": {
+          "type": "string",
+          "required": false
+        },
+        "base_ref": {
+          "type": "string",
+          "required": false
+        },
+        "decision_id": {
+          "type": "string",
+          "required": false
+        },
+        "delete_branch": {
+          "type": "boolean",
+          "required": false
+        },
+        "expected_head_shas": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "locked_branches": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "merge_method": {
+          "type": "string",
+          "required": false
+        },
+        "plan_hash": {
+          "type": "string",
+          "required": true
+        },
+        "rate_limit_delay_ms": {
+          "type": "integer",
+          "required": false,
+          "nullable": true
+        },
+        "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRPlanParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "base_ref": {
+          "type": "string",
+          "required": false
+        },
+        "delete_branch": {
+          "type": "boolean",
+          "required": false
+        },
+        "locked_branches": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "merge_method": {
+          "type": "string",
+          "required": false
+        },
+        "root": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRSyncParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "offline": {
+          "type": "boolean",
+          "required": false
+        },
+        "pr_numbers": {
+          "type": "array",
+          "required": false,
+          "items": {
+            "type": "integer",
+            "required": false
+          }
+        },
+        "remote": {
+          "type": "string",
+          "required": false
+        },
+        "root": {
+          "type": "string",
+          "required": true
         }
       }
     },
