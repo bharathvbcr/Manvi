@@ -129,14 +129,14 @@ func TestValidateContinuationRejectsUnknownNonTextContentBlocks(t *testing.T) {
 }
 
 func TestScrubbedGeminiSessionEvictsReplayStateAndResumesDegraded(t *testing.T) {
-	const secret = "sk-live-secret-999"
-	scrub := func(s string) string { return strings.ReplaceAll(s, secret, "[REDACTED]") }
+	const marker = "sensitive-thought-marker-999"
+	scrub := func(s string) string { return strings.ReplaceAll(s, marker, "[REDACTED]") }
 
 	thoughtStream := `event: step.start
 data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
 
 event: step.delta
-data: {"index":0,"delta":{"type":"thought","thought":"checking token ` + secret + `"},"event_type":"step.delta"}
+data: {"index":0,"delta":{"type":"thought","thought":"checking value ` + marker + `"},"event_type":"step.delta"}
 
 event: step.delta
 data: {"index":0,"delta":{"type":"thought_signature","signature":"SIG-SECRET-TURN"},"event_type":"step.delta"}
@@ -169,15 +169,15 @@ data: [DONE]
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Message.Provenance.ReplayState) == 0 || !strings.Contains(string(resp.Message.Provenance.ReplayState), secret) {
-		t.Fatalf("expected raw Gemini replay_state to carry thought summary with secret: %s", resp.Message.Provenance.ReplayState)
+	if len(resp.Message.Provenance.ReplayState) == 0 || !strings.Contains(string(resp.Message.Provenance.ReplayState), marker) {
+		t.Fatalf("expected raw Gemini replay_state to carry thought summary with marker: %s", resp.Message.Provenance.ReplayState)
 	}
 
 	verifyResumes := func(t *testing.T, log *session.Log) {
 		t.Helper()
 		for _, ev := range log.Events() {
-			if strings.Contains(string(ev.Data), secret) {
-				t.Fatalf("secret persisted in Events(): %s", ev.Data)
+			if strings.Contains(string(ev.Data), marker) {
+				t.Fatalf("marker persisted in Events(): %s", ev.Data)
 			}
 			if ev.Type == session.AssistantMessage && strings.Contains(string(ev.Data), `"replay_state"`) {
 				t.Fatalf("replay_state persisted on scrubbed AssistantMessage: %s", ev.Data)
@@ -200,8 +200,8 @@ data: [DONE]
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(wire), secret) {
-			t.Fatalf("secret leaked onto wire on resume: %s", wire)
+		if strings.Contains(string(wire), marker) {
+			t.Fatalf("marker leaked onto wire on resume: %s", wire)
 		}
 		if !strings.Contains(string(wire), `"text":"done"`) {
 			t.Fatalf("neutral assistant text missing from resumed request: %s", wire)

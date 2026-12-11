@@ -91,13 +91,29 @@ func dropReplayState(raw json.RawMessage) (json.RawMessage, error) {
 	if err := json.Unmarshal(trimmed, &payload); err != nil {
 		return nil, err
 	}
+	msgRaw, ok := payload["message"]
+	if !ok {
+		return raw, nil
+	}
+	msgTrimmed := bytes.TrimSpace(msgRaw)
+	if len(msgTrimmed) == 0 || msgTrimmed[0] != '{' {
+		return raw, nil
+	}
 	var message map[string]json.RawMessage
-	if json.Unmarshal(payload["message"], &message) != nil || message == nil {
+	if err := json.Unmarshal(msgTrimmed, &message); err != nil {
+		return nil, err
+	}
+	provRaw, ok := message["provenance"]
+	if !ok {
+		return raw, nil
+	}
+	provTrimmed := bytes.TrimSpace(provRaw)
+	if len(provTrimmed) == 0 || provTrimmed[0] != '{' {
 		return raw, nil
 	}
 	var provenance map[string]json.RawMessage
-	if json.Unmarshal(message["provenance"], &provenance) != nil || provenance == nil {
-		return raw, nil
+	if err := json.Unmarshal(provTrimmed, &provenance); err != nil {
+		return nil, err
 	}
 	state, ok := provenance["replay_state"]
 	if !ok {
