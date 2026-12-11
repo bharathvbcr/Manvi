@@ -69,6 +69,19 @@ var contractTypes = map[string]reflect.Type{
 	// The host-only one-shot completion: work.assist.complete.
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
+	// PR orchestration daemon ops: pr.sync, pr.list, pr.cluster, pr.plan, pr.execute, pr.status.
+	"PRSyncParams":    reflect.TypeFor[PRSyncParams](),
+	"PRSyncResult":    reflect.TypeFor[PRSyncResult](),
+	"PRListParams":    reflect.TypeFor[PRListParams](),
+	"PRListResult":    reflect.TypeFor[PRListResult](),
+	"PRClusterParams": reflect.TypeFor[PRClusterParams](),
+	"PRClusterResult": reflect.TypeFor[PRClusterResult](),
+	"PRPlanParams":    reflect.TypeFor[PRPlanParams](),
+	"PRPlanResult":    reflect.TypeFor[PRPlanResult](),
+	"PRExecuteParams": reflect.TypeFor[PRExecuteParams](),
+	"PRExecuteResult": reflect.TypeFor[PRExecuteResult](),
+	"PRStatusParams":  reflect.TypeFor[PRStatusParams](),
+	"PRStatusResult":  reflect.TypeFor[PRStatusResult](),
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -199,8 +212,13 @@ func currentContract(t *testing.T) serveContract {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = scan.Close() })
+	prRunner, err := NewPRRunner(PRDeps{Client: client, StateDir: filepath.Join(t.TempDir(), "pr-daemon")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prRunner.Close() })
 	full := opsOf(t, Options{Modules: []Module{
-		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}},
+		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, PR: prRunner, Configuration: &EnhancementConfiguration{}},
 		DevmapModule{ForRoot: func(string) DevmapClient { return &fakeDevmap{} }},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},

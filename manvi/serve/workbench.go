@@ -28,6 +28,9 @@ type WorkbenchModule struct {
 	// unregistered, so a build with no critic never offers a verdict it cannot
 	// back.
 	Verify *VerifyRunner
+	// PR enables pr.sync, pr.list, pr.cluster, pr.plan, pr.execute, and
+	// pr.status backed by the workbench store and local Git objects.
+	PR *PRRunner
 }
 
 // ModelSourceDefault is the ModelSource of a model nothing the operator set
@@ -58,6 +61,9 @@ func (m WorkbenchModule) Configure(r *Router) error {
 	}
 	if m.Verify != nil && m.Verify.deps.Client != m.Client {
 		return errors.New("verify runner and host module must share the same profile client")
+	}
+	if m.PR != nil && m.PR.client != nil && m.PR.client != m.Client {
+		return errors.New("pr runner and host module must share the same profile client")
 	}
 	for _, method := range store.WorkbenchMethods() {
 		if err := r.Register("work."+method, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
@@ -194,6 +200,20 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			return result, nil
 		}); err != nil {
 			return err
+		}
+	}
+	if m.PR != nil {
+		for op, handler := range map[string]func(context.Context, json.RawMessage) (any, *Error){
+			OpPRSync:    func(ctx context.Context, raw json.RawMessage) (any, *Error) { return m.PR.Sync(ctx, raw) },
+			OpPRList:    func(ctx context.Context, raw json.RawMessage) (any, *Error) { return m.PR.List(ctx, raw) },
+			OpPRCluster: func(ctx context.Context, raw json.RawMessage) (any, *Error) { return m.PR.Cluster(ctx, raw) },
+			OpPRPlan:    func(ctx context.Context, raw json.RawMessage) (any, *Error) { return m.PR.Plan(ctx, raw) },
+			OpPRExecute: func(ctx context.Context, raw json.RawMessage) (any, *Error) { return m.PR.Execute(ctx, raw) },
+			OpPRStatus:  func(ctx context.Context, raw json.RawMessage) (any, *Error) { return m.PR.Status(ctx, raw) },
+		} {
+			if err := r.Register(op, handler); err != nil {
+				return err
+			}
 		}
 	}
 	if m.Runner != nil {

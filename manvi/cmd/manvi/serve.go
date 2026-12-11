@@ -286,7 +286,15 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err != nil {
 			return err
 		}
-		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Devmap: forRoot, Scan: scan, Verify: verify})
+		prRunner, err := serve.NewPRRunner(serve.PRDeps{
+			Client:   client,
+			StateDir: filepath.Join(filepath.Dir(workbenchDB), "pr-daemon"),
+		})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = prRunner.Close() }()
+		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Devmap: forRoot, Scan: scan, Verify: verify, PR: prRunner})
 	}
 	options := serve.Options{
 		HardRules:      hardRules,

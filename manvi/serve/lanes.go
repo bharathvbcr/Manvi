@@ -48,9 +48,9 @@ const laneQueue = 32
 func laneFor(op string) string {
 	switch op {
 	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpChatPrepare, OpChatSettle, OpChatForget,
-		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover:
-		// serve.status only reads, and serve.takeover on a controlling connection
-		// only says it already controls: neither may queue behind a slow lane.
+		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover, OpPRStatus:
+		// serve.status and pr.status only read, and serve.takeover on a controlling connection
+		// only says it already controls: none may queue behind a slow lane.
 		return ""
 	case OpServeStopAll:
 		// It waits, up to a bound, for the jobs it cancelled to end. A lane of its
@@ -76,6 +76,8 @@ func laneFor(op string) string {
 		return "managed-continue"
 	case strings.HasPrefix(op, "devmap."):
 		return "devmap"
+	case strings.HasPrefix(op, "pr."):
+		return "pr"
 	case strings.HasPrefix(op, "work.scan."):
 		// Its own lane: a scan claim checks the index and must not queue
 		// behind, or hold up, board reads and writes.
@@ -147,6 +149,8 @@ func opDeadline(op string) time.Duration {
 	case op == OpServeStopAll:
 		// The longest wait the op accepts (maxStopAllWait) plus the cancels around it.
 		return maxStopAllWait + 30*time.Second
+	case strings.HasPrefix(op, "pr."):
+		return 3 * time.Minute
 	case strings.HasPrefix(op, "devmap."), strings.HasPrefix(op, "work."):
 		return time.Minute
 	default:

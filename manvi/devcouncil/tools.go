@@ -137,6 +137,8 @@ type Deps struct {
 	// reads and launches work from. See docs/WORKBENCH.md, "Owner decisions of
 	// 2026-11-07".
 	Work *WorkBinding
+	// PR connects native devcouncil_pr_* tools to the manvi serve PR daemon.
+	PR PRClient
 }
 
 // Registry holds the tool set and the per-agent session.
@@ -528,6 +530,8 @@ func (r *Registry) Tools() []tools.Tool {
 	// Native git integration: structured reads plus gate-arbitrated staging
 	// and committing.
 	set = append(set, r.gitTools()...)
+	// Native PR orchestration tools backed by the manvi serve PR daemon.
+	set = append(set, r.prTools()...)
 	// Bridge to the external DevCouncil CLI's project-level views.
 	set = append(set, r.devTools()...)
 	// Documentation lookup. Contributes nothing unless an operator configured

@@ -144,6 +144,9 @@ const (
 	// controlling client and this connection is not it. Retryable: the slot frees
 	// when that client disconnects, and serve.takeover replaces it on purpose.
 	ErrControllerBusy = "E_CONTROLLER_BUSY"
+	// ErrPRApprovalRequired means pr.execute was called without a resolved
+	// work.decisions.* approval matching the exact plan digest and pinned head SHAs.
+	ErrPRApprovalRequired = "E_PR_APPROVAL_REQUIRED"
 )
 
 // Operations.
@@ -183,6 +186,13 @@ const (
 	OpServeStatus   = "serve.status"
 	OpServeStopAll  = "serve.stop_all"
 	OpServeTakeover = "serve.takeover"
+	// PR orchestration daemon ops backed by local Git objects and work.decisions.*.
+	OpPRSync    = "pr.sync"
+	OpPRList    = "pr.list"
+	OpPRCluster = "pr.cluster"
+	OpPRPlan    = "pr.plan"
+	OpPRExecute = "pr.execute"
+	OpPRStatus  = "pr.status"
 )
 
 // HelloParams is what the host declares about itself.
