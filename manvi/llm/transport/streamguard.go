@@ -112,10 +112,9 @@ func PreflightStream(resp *http.Response, provider string, wait time.Duration, j
 }
 
 // PreflightStreamContext is PreflightStream with an explicit cancellation
-// context. When ctx is nil, it falls back to resp.Request.Context() (or
-// context.Background()). When ctx is done before the stream is accepted, it
-// returns a non-retryable cancelled *Error with Status 0 so AttemptGate
-// records AttemptUnknown rather than AttemptAccepted.
+// context. When ctx is done before the stream is accepted, it returns a
+// non-retryable cancelled *Error with Status 0 so AttemptGate records
+// AttemptUnknown rather than AttemptAccepted.
 func PreflightStreamContext(ctx context.Context, resp *http.Response, provider string, wait time.Duration, judge FrameJudge) (StreamAccepted, *Error) {
 	return preflightStreamWithClock(ctx, resp, provider, wait, nil, judge)
 }
@@ -128,11 +127,10 @@ func responseContext(resp *http.Response) context.Context {
 }
 
 func preflightStreamWithClock(ctx context.Context, resp *http.Response, provider string, wait time.Duration, clock StallClock, judge FrameJudge) (StreamAccepted, *Error) {
-	if ctx == nil {
-		ctx = responseContext(resp)
-	}
-	if err := ctx.Err(); err != nil {
-		return StreamAccepted{}, &Error{Provider: provider, Err: err, cancelled: true}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return StreamAccepted{}, &Error{Provider: provider, Err: err, cancelled: true}
+		}
 	}
 
 	var (
@@ -180,8 +178,10 @@ func preflightStreamWithClock(ctx context.Context, resp *http.Response, provider
 
 	var seen bytes.Buffer
 	acceptStream := func() (StreamAccepted, *Error) {
-		if err := ctx.Err(); err != nil {
-			return StreamAccepted{}, &Error{Provider: provider, Err: err, cancelled: true}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return StreamAccepted{}, &Error{Provider: provider, Err: err, cancelled: true}
+			}
 		}
 		if !claim() {
 			return StreamAccepted{}, &Error{Provider: provider, Err: &ErrStalled{Idle: wait, BeforeFirstToken: true}}
@@ -244,8 +244,10 @@ func preflightStreamWithClock(ctx context.Context, resp *http.Response, provider
 		}
 
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return StreamAccepted{}, &Error{Provider: provider, Err: ctxErr, cancelled: true}
+			if ctx != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return StreamAccepted{}, &Error{Provider: provider, Err: ctxErr, cancelled: true}
+				}
 			}
 			if stall := stalled(); stall != nil {
 				return StreamAccepted{}, stall

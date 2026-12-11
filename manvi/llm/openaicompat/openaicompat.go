@@ -295,7 +295,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	// bodyclose takes preflight(...), which returns the judge PostStream calls
 	// on each response, for a call that yields an unclosed response. The body
 	// is respBody, owned and closed by the stream newStream returns.
-	respBody, err := a.client.PostStream(ctx, ChatCompletionsPath, body, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
+	respBody, err := a.client.PostStream(ctx, ChatCompletionsPath, body, preflight(ctx, wait, a.opts.Name)) //nolint:bodyclose // see above
 	if err != nil {
 		return nil, err
 	}

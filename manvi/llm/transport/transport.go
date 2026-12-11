@@ -1252,10 +1252,9 @@ func NewSSE(body io.ReadCloser, done string) *SSE {
 // buffered lines. A nil context is treated as context.Background(). Must be
 // called before the first Next.
 func (s *SSE) WithContext(ctx context.Context) *SSE {
-	if ctx == nil {
-		ctx = context.Background()
+	if ctx != nil {
+		s.ctx = ctx
 	}
-	s.ctx = ctx
 	return s
 }
 

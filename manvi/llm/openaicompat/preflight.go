@@ -1,6 +1,7 @@
 package openaicompat
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -25,9 +26,9 @@ import (
 // Inspection ends at the first chunk that carries a delta, a finish_reason or
 // usage, so an error after output has begun is never retried: nothing may be
 // re-issued once a chunk could have reached the caller.
-func preflight(wait time.Duration, name string) func(*http.Response) (transport.StreamAccepted, *transport.Error) {
+func preflight(ctx context.Context, wait time.Duration, name string) func(*http.Response) (transport.StreamAccepted, *transport.Error) {
 	return func(resp *http.Response) (transport.StreamAccepted, *transport.Error) {
-		return transport.PreflightStream(resp, name, wait, func(frame string) (bool, *transport.Error) {
+		return transport.PreflightStreamContext(ctx, resp, name, wait, func(frame string) (bool, *transport.Error) {
 			return judgeFrame(name, frame)
 		})
 	}

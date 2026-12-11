@@ -834,9 +834,6 @@ type accumulator struct {
 }
 
 func newStream(ctx context.Context, body io.ReadCloser, model string, maxTokensApplied int) *stream {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	return &stream{
 		ctx: ctx,
 		// No [DONE] sentinel: this API ends the stream with message_stop and

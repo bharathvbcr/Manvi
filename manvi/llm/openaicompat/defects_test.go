@@ -206,7 +206,7 @@ func TestAParameterValueMayContainItsOwnClosingTag(t *testing.T) {
 // optional in the shape this wire is copied from, and a harness must not
 // corrupt when it is absent. The id is the discriminator when present.
 func TestDeltasWithoutAnIndexAreKeptApartByTheirIDs(t *testing.T) {
-	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(context.Background(), nil, "m", nil, Options{Name: "local"}, 0)
 	// Neither fragment carries an index; the continuation fragments carry
 	// neither an index nor an id, which is what a fragment-per-token server
 	// looks like.
@@ -246,7 +246,7 @@ func TestDeltasWithoutAnIndexAreKeptApartByTheirIDs(t *testing.T) {
 // The wire's index stays the primary key: a server that does send indices and
 // repeats the id on every fragment must not have its calls split apart.
 func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
-	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(context.Background(), nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: 0, ID: "x", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Index: 0, ID: "x", Function: wireCallFunc{Arguments: `1}`}}})
 	if len(s.calls) != 1 {
@@ -262,7 +262,7 @@ func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
 // synthetic id as soon as it is created, so this cannot be decided by asking
 // whether it already has one.
 func TestALateArrivingIDAdoptsTheOpenCall(t *testing.T) {
-	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(context.Background(), nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: 0, Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Index: 0, ID: "real", Function: wireCallFunc{Arguments: `1}`}}})
 	if len(s.calls) != 1 {
@@ -397,7 +397,7 @@ func TestARejectedBlockSurvivesAlongsideARecoveredOne(t *testing.T) {
 // logged, rendered and then persisted the same response. The settled response
 // is a value, and reading it must not change it.
 func TestResponseIsIdempotent(t *testing.T) {
-	s := newStream(nil, nil, "m", nil, Options{Name: "local"}, 0)
+	s := newStream(context.Background(), nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{
 		{Index: 0, ID: "broken", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
 	})

@@ -119,9 +119,6 @@ type callAccumulator struct {
 // used it directly — every test that did — was exercising a stream production
 // never builds.
 func newStream(ctx context.Context, body io.ReadCloser, model string, tools []llm.ToolSchema, opts Options, maxTokensApplied int) *stream {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	st := &stream{
 		ctx:         ctx,
 		sse:         transport.NewSSEWithStall(body, DoneSentinel, opts.StallTimeout, opts.stallClock).WithContext(ctx),

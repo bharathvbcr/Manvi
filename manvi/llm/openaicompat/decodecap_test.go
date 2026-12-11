@@ -1,6 +1,7 @@
 package openaicompat
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -39,7 +40,7 @@ func TestToolCallBookkeepingCountsAgainstTheDecodeCap(t *testing.T) {
 	}
 	body.WriteString("data: [DONE]\n\n")
 
-	s := newStream(nil, io.NopCloser(strings.NewReader(body.String())), "m", nil,
+	s := newStream(context.Background(), io.NopCloser(strings.NewReader(body.String())), "m", nil,
 		Options{Name: "test", Validate: func(llm.Request) error { return nil }}, 0)
 	defer s.Close()
 
@@ -64,7 +65,7 @@ func TestToolCallBookkeepingCountsAgainstTheDecodeCap(t *testing.T) {
 // accumulator must be small enough that a real response — a handful of calls
 // carrying real arguments — is nowhere near the ceiling.
 func TestAnOrdinaryToolCallIsNotChargedIntoRefusal(t *testing.T) {
-	s := newStream(nil, io.NopCloser(strings.NewReader("data: [DONE]\n\n")), "m", nil,
+	s := newStream(context.Background(), io.NopCloser(strings.NewReader("data: [DONE]\n\n")), "m", nil,
 		Options{Name: "test", Validate: func(llm.Request) error { return nil }}, 0)
 	defer s.Close()
 

@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
@@ -83,7 +84,7 @@ func FuzzStreamNeverSettlesIntoAToolCallItCannotRoute(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, body string) {
-		s := newStream(nil, io.NopCloser(strings.NewReader(body)), "fuzz-model", 0)
+		s := newStream(context.Background(), io.NopCloser(strings.NewReader(body)), "fuzz-model", 0)
 		defer func() {
 			if err := s.Close(); err != nil {
 				t.Errorf("closing the stream: %v", err)
