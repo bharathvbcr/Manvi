@@ -768,19 +768,28 @@ func TestFindSecretPathsParityWithOddAndUnicodeNames(t *testing.T) {
 		"deep/nested/.netrc":            "secret",
 		"deep/nested/ordinary_file.txt": "ok",
 	}
+	for name := range seed {
+		// Windows filesystems forbid quotes, backslashes, control characters, and
+		// wildcard/separator characters in filenames; keep the rest of the parity
+		// tree (including Unicode case-fold orbits) active on Windows.
+		if runtime.GOOS == "windows" && strings.ContainsAny(name, "\"\\\t\n*<>|?:") {
+			delete(seed, name)
+		}
+	}
 	writeTestFiles(t, root, seed)
 
 	if err := os.Symlink(filepath.Join(root, "target_file.txt"), filepath.Join(root, "link.key")); err != nil {
-		t.Skipf("symlinks unsupported here: %v", err)
-	}
-	if err := os.Symlink(filepath.Join(root, "target_dir"), filepath.Join(root, "dirlink.pem")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(root, "does-not-exist"), filepath.Join(root, "dangling.key")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(root, "target_file.txt"), filepath.Join(root, "ordinary_link.txt")); err != nil {
-		t.Fatal(err)
+		t.Logf("symlinks unsupported here, skipping symlink cases: %v", err)
+	} else {
+		if err := os.Symlink(filepath.Join(root, "target_dir"), filepath.Join(root, "dirlink.pem")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "does-not-exist"), filepath.Join(root, "dangling.key")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "target_file.txt"), filepath.Join(root, "ordinary_link.txt")); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Build expected sets with a simple sequential reference walk using fnmatch directly.

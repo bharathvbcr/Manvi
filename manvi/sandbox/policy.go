@@ -1240,6 +1240,9 @@ func FindSecretPathsWithOptions(ctx context.Context, root string, m policy.Match
 	}
 	wg.Wait()
 
+	if walkErr == nil {
+		walkErr = ctx.Err()
+	}
 	if walkErr != nil {
 		return nil, nil, fmt.Errorf("enumerating secret files under %s: %w", root, walkErr)
 	}
