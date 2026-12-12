@@ -35,12 +35,15 @@ func (r *ManagedRunner) LiveJobCount() int { return len(r.liveJobs()) }
 
 // ActiveCount is the count of live managed jobs, active background process-group
 // reapers, and armed follow-up queues that have not yet been launched.
+// Finished receipts in r.history are never counted so they do not delay idle exit.
 func (r *ManagedRunner) ActiveCount() int {
 	if r == nil {
 		return 0
 	}
+	now := r.nowTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneFollowsLocked(now)
 	n := 0
 	for _, j := range r.jobs {
 		select {
@@ -60,6 +63,101 @@ func (r *ManagedRunner) ActiveCount() int {
 		}
 	}
 	return n
+}
+
+// ArmedFollows returns compact summaries of armed follow-ups currently held by
+// the runner, omitting message bodies. It acquires only r.mu and never blocks
+// on provider I/O or checkoutMu.
+func (r *ManagedRunner) ArmedFollows() []ServeArmedFollow {
+	if r == nil {
+		return nil
+	}
+	now := r.nowTime()
+	r.mu.Lock()
+	r.pruneFollowsLocked(now)
+	if len(r.follows) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	out := make([]ServeArmedFollow, 0, len(r.follows))
+	for runID, f := range r.follows {
+		if f == nil {
+			continue
+		}
+		state := "ready"
+		if f.taken {
+			state = "launching"
+		}
+		var armedAt int64
+		if !f.armedAt.IsZero() {
+			armedAt = f.armedAt.Unix()
+		}
+		out = append(out, ServeArmedFollow{
+			RunID:    runID,
+			ThreadID: f.threadID,
+			Provider: f.provider,
+			Cwd:      f.cwd,
+			Mode:     f.mode,
+			State:    state,
+			ArmedAt:  armedAt,
+		})
+	}
+	r.mu.Unlock()
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].RunID < out[b].RunID })
+	return out
+}
+
+// BlockedCheckouts returns snapshots of checkouts currently held for an
+// unconfirmed exit or blocked by a failed harness restore. It acquires only
+// r.mu and never blocks on provider I/O or checkoutMu.
+func (r *ManagedRunner) BlockedCheckouts() []ServeBlockedCheckout {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if len(r.blocked) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	out := make([]ServeBlockedCheckout, 0, len(r.blocked))
+	for _, b := range r.blocked {
+		if b == nil {
+			continue
+		}
+		entry := ServeBlockedCheckout{
+			Root:  b.root,
+			RunID: b.runID,
+		}
+		if !b.since.IsZero() {
+			entry.Since = b.since.Unix()
+		}
+		if b.session != nil {
+			entry.Kind = "hold"
+			entry.GaveUp = b.gaveUp
+			entry.Reason = b.holdMessage()
+		} else {
+			entry.Kind = "restore_failed"
+			entry.Reason = b.reason
+		}
+		out = append(out, entry)
+	}
+	r.mu.Unlock()
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].Root != out[b].Root {
+			return out[a].Root < out[b].Root
+		}
+		if out[a].RunID != out[b].RunID {
+			return out[a].RunID < out[b].RunID
+		}
+		return out[a].Kind < out[b].Kind
+	})
+	return out
 }
 
 // Jobs describes the managed jobs that have not ended. It reads and changes

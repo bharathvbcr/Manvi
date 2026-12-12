@@ -3868,6 +3868,87 @@
         }
       }
     },
+    "ServeArmedFollow": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "armed_at": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "cwd": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "mode": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "provider": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "run_id": {
+          "type": "string",
+          "required": true
+        },
+        "state": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "ready",
+            "launching"
+          ]
+        },
+        "thread_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ServeBlockedCheckout": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "gave_up": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "kind": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "hold",
+            "restore_failed"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "root": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "run_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "since": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
     "ServeCancelParams": {
       "type": "object",
       "required": false,
@@ -4044,6 +4125,99 @@
       "type": "object",
       "required": false,
       "fields": {
+        "armed_follows": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "armed_at": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "cwd": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "mode": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "provider": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "run_id": {
+                "type": "string",
+                "required": true
+              },
+              "state": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "ready",
+                  "launching"
+                ]
+              },
+              "thread_id": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        },
+        "blocked_checkouts": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "gave_up": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "kind": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "hold",
+                  "restore_failed"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "root": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "run_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "since": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        },
         "controller": {
           "type": "boolean",
           "required": true
