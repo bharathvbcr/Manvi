@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -194,6 +193,7 @@ type controller struct {
 	ctx                context.Context
 	cancel             context.CancelFunc
 	done               chan struct{}
+	host               string
 	draining           bool
 	disconnectDraining bool
 	takeoverDraining   bool
@@ -396,7 +396,9 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 	s.mu.Lock()
 	hasCtrl := s.ctrl != nil
 	state := ControllerStateNone
+	ctrlHost := ""
 	if s.ctrl != nil {
+		ctrlHost = s.ctrl.host
 		if s.ctrl.draining {
 			state = ControllerStateDraining
 		} else {
@@ -412,6 +414,7 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 		Controller:      controller,
 		HasController:   hasCtrl,
 		ControllerState: state,
+		ControllerHost:  ctrlHost,
 		WaitingClients:  waiting,
 		Jobs:            s.cfg.Managed.Jobs(),
 		IdleExitMS:      s.cfg.IdleExit.Milliseconds(),
@@ -636,18 +639,20 @@ func (s *SocketServer) handle(ctx context.Context, conn *net.UnixConn) {
 		return
 	}
 	reader := bufio.NewReaderSize(conn, 64<<10)
+	session := &connSession{state: sessionAwaitingHello}
 	ctrl, w := s.claimOrEnqueue(ctx, conn)
 	var stream io.Reader = reader
 	if ctrl == nil {
 		if w == nil {
 			return
 		}
-		ctrl, stream = s.serveWaiting(ctx, w, reader)
+		session.waiting = true
+		ctrl, stream = s.serveWaiting(ctx, w, reader, session)
 		if ctrl == nil {
 			return
 		}
 	}
-	s.control(ctx, ctrl, stream)
+	s.control(ctx, ctrl, stream, session)
 }
 
 // claimOrEnqueue atomically makes conn the controller when the slot is free
@@ -740,13 +745,24 @@ func (s *SocketServer) promotedCtrl(w *waiter) *controller {
 	return w.ctrl
 }
 
+func (s *SocketServer) setControllerHost(c *controller, host string) {
+	s.mu.Lock()
+	if s.ctrl == c {
+		c.host = host
+	}
+	s.mu.Unlock()
+}
+
 // control serves the controlling client until it is gone, then frees the slot
 // and promotes the next queued waiter. The slot is freed only after Attach has
 // returned, which is after every request the client left in flight has been
 // answered or cancelled.
-func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Reader) {
+func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Reader, session *connSession) {
 	// Clear any waiting or promotion-wakeup deadline before attaching.
 	_ = c.conn.SetReadDeadline(time.Time{})
+	if session != nil && session.state == sessionControlling && session.host != "" {
+		s.setControllerHost(c, session.host)
+	}
 	var grace *time.Timer
 	var mu sync.Mutex
 	// Read here, not where the stream ends: that is a goroutine Attach does not
@@ -768,7 +784,8 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 		defer mu.Unlock()
 		grace = time.AfterFunc(wait, c.cancel)
 	}}
-	if err := s.server.Attach(c.ctx, watched, stallWriter{c.conn}); err != nil && c.ctx.Err() == nil {
+	onHost := func(host string) { s.setControllerHost(c, host) }
+	if err := s.server.attachSession(c.ctx, watched, stallWriter{c.conn}, session, onHost); err != nil && c.ctx.Err() == nil {
 		s.logf("the controlling client's stream failed: %v", err)
 	}
 	mu.Lock()
@@ -779,18 +796,29 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 	s.releaseController(ctx, c)
 }
 
-// serveWaiting answers a connection that is queued for handover. It returns
-// the promoted controller and the reader (with any buffered line replayed)
-// once the connection becomes the controller via FIFO promotion or
-// serve.takeover, or (nil, nil) when the connection is to be closed.
-func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufio.Reader) (*controller, io.Reader) {
+// promoteSession transitions a waiting session into controlling state when
+// promoted to the controller slot, preserving pre-handshake or failed states.
+func (s *SocketServer) promoteSession(c *controller, session *connSession) {
+	session.waiting = false
+	if session.state == sessionWaiting {
+		session.state = sessionControlling
+		s.setControllerHost(c, session.host)
+	}
+}
+
+// serveWaiting answers a connection that is queued for handover. It uses the
+// shared connFramer and connSession state machine so framing, error handling,
+// and mandatory hello negotiation match stdio and controlling connections.
+func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufio.Reader, session *connSession) (*controller, io.Reader) {
 	conn := w.conn
+	framer := newConnFramer(reader, stallWriter{conn})
 	for {
 		s.mu.Lock()
 		if w.ctrl != nil {
 			c := w.ctrl
 			s.mu.Unlock()
 			_ = conn.SetReadDeadline(time.Time{})
+			s.promoteSession(c, session)
 			return c, reader
 		}
 		if err := conn.SetReadDeadline(time.Now().Add(waitingIdle)); err != nil {
@@ -800,11 +828,11 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 		}
 		s.mu.Unlock()
 
-		line, partial, err := readWaitingLine(reader, maxWaitingLine)
+		line, partial, err := readFrameLine(reader, session.maxLineBytes())
 		if err != nil {
 			if c := s.promotedCtrl(w); c != nil {
 				// Promotion interrupted our read via a past deadline. Clear the
-				// deadline and replay any partial bytes into Server.Attach.
+				// deadline and replay any partial bytes into Server.attachSession.
 				if ctx.Err() != nil {
 					s.releaseController(ctx, c)
 					return nil, nil
@@ -813,6 +841,7 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 					s.releaseController(ctx, c)
 					return nil, nil
 				}
+				s.promoteSession(c, session)
 				if len(partial) > 0 {
 					return c, io.MultiReader(bytes.NewReader(partial), reader)
 				}
@@ -821,13 +850,7 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 			if oversized := (errLineTooLarge{}); errors.As(err, &oversized) && ctx.Err() == nil {
 				// The line was drained to its boundary; refuse it and keep
 				// waiting, as the controlling connection does.
-				if conn.SetReadDeadline(time.Time{}) == nil && s.reply(conn, Response{
-					ID: recoverID(oversized.head),
-					Error: &Error{
-						Code:    ErrTooLarge,
-						Message: fmt.Sprintf("request line exceeds %d bytes", maxWaitingLine),
-					},
-				}) {
+				if conn.SetReadDeadline(time.Time{}) == nil && framer.writeOversizedError(oversized) == nil {
 					continue
 				}
 			}
@@ -851,48 +874,101 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 			return nil, nil
 		}
 		// If we were promoted while reading this line, hand the line directly
-		// to Server.Attach so the first request succeeds without E_CONTROLLER_BUSY.
+		// to Server.attachSession so the first request succeeds without E_CONTROLLER_BUSY.
 		if c := s.promotedCtrl(w); c != nil {
+			s.promoteSession(c, session)
 			return c, replayLine(line, reader)
 		}
-		if len(line) == 0 {
+
+		kind, req, _, badErr := decodeFrame(line)
+		switch kind {
+		case frameEmpty, frameHostResponse:
 			continue
-		}
-		var req Request
-		if json.Unmarshal(line, &req) != nil || req.ID == "" {
-			if !s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")}) {
+		case frameBadRequest:
+			if framer.writeResponse(Response{OK: false, Error: badErr}) != nil {
 				return nil, nil
 			}
 			continue
 		}
+
+		switch session.state {
+		case sessionFailed:
+			if framer.writeResponse(Response{ID: req.ID, OK: false, Error: handshakeFailedError()}) != nil {
+				return nil, nil
+			}
+			continue
+		case sessionAwaitingHello:
+			if req.Op != OpHello {
+				if framer.writeResponse(Response{ID: req.ID, OK: false, Error: handshakeRequiredError(req.Op)}) != nil {
+					return nil, nil
+				}
+				continue
+			}
+			res, meta, opErr := s.server.evalHello(req.Params)
+			if meta.protocolMismatch {
+				session.state = sessionFailed
+			}
+			if opErr != nil {
+				if framer.writeResponse(Response{ID: req.ID, OK: false, Error: opErr}) != nil {
+					return nil, nil
+				}
+				continue
+			}
+			session.host = meta.host
+			session.budgetAuthority = meta.budgetAuthority
+			session.state = sessionWaiting
+			if framer.writeResult(req.ID, res) != nil {
+				return nil, nil
+			}
+			continue
+		}
+
 		switch req.Op {
+		case OpHello:
+			res, meta, opErr := s.server.evalHello(req.Params)
+			if meta.protocolMismatch {
+				session.state = sessionFailed
+			}
+			if opErr != nil {
+				if framer.writeResponse(Response{ID: req.ID, OK: false, Error: opErr}) != nil {
+					return nil, nil
+				}
+				continue
+			}
+			session.host = meta.host
+			session.budgetAuthority = meta.budgetAuthority
+			if framer.writeResult(req.ID, res) != nil {
+				return nil, nil
+			}
 		case OpServeStatus:
-			if !s.replyResult(conn, req.ID, s.status(false)) {
+			if framer.writeResult(req.ID, s.status(false)) != nil {
 				return nil, nil
 			}
 		case OpServeTakeover:
 			c, tookOver, e := s.takeover(ctx, w)
 			if e != nil {
-				if !s.reply(conn, Response{ID: req.ID, Error: e}) {
+				if framer.writeResponse(Response{ID: req.ID, OK: false, Error: e}) != nil {
 					return nil, nil
 				}
 				continue
 			}
-			s.replyResult(conn, req.ID, ServeTakeoverResult{Controller: true, TookOver: tookOver})
+			s.promoteSession(c, session)
+			_ = framer.writeResult(req.ID, ServeTakeoverResult{Controller: true, TookOver: tookOver})
 			return c, reader
 		default:
 			// If the previous controller is draining from a disconnect and this
 			// connection is next in line, hold the first request briefly until
 			// draining completes so a reconnecting host does not need to poll.
 			if c, ok := s.waitForDisconnectDrain(ctx, w); ok {
+				s.promoteSession(c, session)
 				return c, replayLine(line, reader)
 			}
-			if !s.reply(conn, Response{ID: req.ID, Error: &Error{
+			if framer.writeResponse(Response{ID: req.ID, OK: false, Error: &Error{
 				Code:      ErrControllerBusy,
 				Retryable: true,
 				Message: "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover +
 					" to replace it; " + OpServeStatus + " says who and what is running",
-			}}) {
+			}}) != nil {
 				return nil, nil
 			}
 		}
@@ -1006,55 +1082,6 @@ func (s *SocketServer) lostHandoverError() *Error {
 		return &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
 	}
 	return &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
-}
-
-// readWaitingLine reads one newline-terminated line up to max bytes. If reading
-// fails after partial bytes were already consumed from r (for example because
-// promotion set a past read deadline), those bytes are returned in partial so
-// the promoted connection can replay them into Server.Attach.
-func readWaitingLine(r *bufio.Reader, max int) (line, partial []byte, err error) {
-	var buf []byte
-	for {
-		chunk, readErr := r.ReadSlice('\n')
-		if len(buf)+len(chunk) > max {
-			if errors.Is(readErr, bufio.ErrBufferFull) {
-				_ = discardTo(r, '\n')
-			}
-			head := append(append([]byte(nil), buf...), chunk...)
-			if len(head) > idHeadBytes {
-				head = head[:idHeadBytes]
-			}
-			return nil, nil, errLineTooLarge{max: max, head: head}
-		}
-		buf = append(buf, chunk...)
-		if errors.Is(readErr, bufio.ErrBufferFull) {
-			continue
-		}
-		if readErr != nil {
-			if readErr == io.EOF && len(buf) > 0 {
-				return trimNewline(buf), nil, nil
-			}
-			return nil, buf, readErr
-		}
-		return trimNewline(buf), nil, nil
-	}
-}
-
-func (s *SocketServer) reply(conn net.Conn, resp Response) bool {
-	encoded, err := json.Marshal(resp)
-	if err != nil {
-		return false
-	}
-	_, err = stallWriter{conn}.Write(append(encoded, '\n'))
-	return err == nil
-}
-
-func (s *SocketServer) replyResult(conn net.Conn, id string, result any) bool {
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		return s.reply(conn, Response{ID: id, Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding the answer: %v", err)}})
-	}
-	return s.reply(conn, Response{ID: id, OK: true, Result: encoded})
 }
 
 // endWatch tells its owner when the stream under it has ended or failed.

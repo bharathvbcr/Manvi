@@ -82,6 +82,9 @@ func TestPolicyBundleVerifyAndApply_EnforcesRulesAndRejectsInvalidSignature(t *t
 		in.WriteByte('\n')
 	}
 
+	// 0. Mandatory hello handshake.
+	writeReq("0", OpHello, HelloParams{Protocol: ProtocolVersion, Host: "test"})
+
 	// 1. Invalid Ed25519 signature MUST fail closed.
 	writeReq("1", OpPolicyBundleVerifyAndApply, PolicyBundleVerifyAndApplyParams{
 		SpaceID:            "sp_acme",
@@ -153,9 +156,10 @@ func TestPolicyBundleVerifyAndApply_EnforcesRulesAndRejectsInvalidSignature(t *t
 	}
 
 	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
-	if len(lines) != 8 {
-		t.Fatalf("expected 8 responses, got %d:\n%s", len(lines), outBuf.String())
+	if len(lines) != 9 {
+		t.Fatalf("expected 9 responses, got %d:\n%s", len(lines), outBuf.String())
 	}
+	lines = lines[1:]
 
 	decode := func(line string) Response {
 		var r Response

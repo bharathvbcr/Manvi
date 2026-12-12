@@ -334,6 +334,7 @@ func startServeHost(t *testing.T, extraEnv ...string) *serveHost {
 		}
 		return response
 	}
+	host.request(serve.OpHello, `{"protocol":1,"host":"test"}`)
 	return host
 }
 

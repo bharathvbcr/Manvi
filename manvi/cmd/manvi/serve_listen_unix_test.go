@@ -114,6 +114,9 @@ func TestServeListenSurvivesItsStartersStderrClosingAndAHangup(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = second.Close() })
 	secondReader := bufio.NewReader(second)
+	if !hello(second, secondReader, "h2").OK {
+		t.Fatal("the second client hello failed")
+	}
 	if _, err := second.Write([]byte(`{"id":"t","op":"serve.takeover"}` + "\n")); err != nil {
 		t.Fatal(err)
 	}

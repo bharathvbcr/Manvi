@@ -26,13 +26,21 @@ func harnessResolveLine(t *testing.T, provider, spec string) serve.Response {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
-	srv := serve.New(&out, serve.Options{HardRules: true, Modules: []serve.Module{serve.HarnessModule{Resolver: serveHarnessResolver(reg)}}})
-	if err := srv.Serve(context.Background(), strings.NewReader(string(line)+"\n")); err != nil {
+	helloLine, err := json.Marshal(serve.Request{ID: "0", Op: serve.OpHello, Params: json.RawMessage(`{"protocol":1,"host":"test"}`)})
+	if err != nil {
 		t.Fatal(err)
 	}
+	var out bytes.Buffer
+	srv := serve.New(&out, serve.Options{HardRules: true, Modules: []serve.Module{serve.HarnessModule{Resolver: serveHarnessResolver(reg)}}})
+	if err := srv.Serve(context.Background(), strings.NewReader(string(helloLine)+"\n"+string(line)+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	respLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(respLines) != 2 {
+		t.Fatalf("expected 2 responses (hello + resolve), got %d: %q", len(respLines), out.String())
+	}
 	var resp serve.Response
-	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+	if err := json.Unmarshal([]byte(respLines[1]), &resp); err != nil {
 		t.Fatalf("undecodable response %q: %v", out.String(), err)
 	}
 	return resp

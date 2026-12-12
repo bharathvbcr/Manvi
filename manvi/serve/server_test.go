@@ -24,10 +24,26 @@ import (
 )
 
 // roundTrip drives the server over one in-memory stdio pair and returns the
-// lines it wrote, which is the same path the host takes.
+// lines it wrote, which is the same path the host takes. When the first
+// request is not hello, roundTrip completes the mandatory hello handshake first
+// and omits that synthetic handshake response from the returned slice.
 func roundTrip(t *testing.T, opts Options, requests ...Request) []Response {
 	t.Helper()
+	const syntheticHelloID = "__roundtrip_hello__"
+	injectedHello := len(requests) > 0 && requests[0].Op != OpHello
 	var in strings.Builder
+	if injectedHello {
+		helloReq := Request{
+			ID:     syntheticHelloID,
+			Op:     OpHello,
+			Params: json.RawMessage(`{"protocol":1,"host":"test"}`),
+		}
+		encoded, err := json.Marshal(helloReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.WriteString(string(encoded) + "\n")
+	}
 	for _, req := range requests {
 		encoded, err := json.Marshal(req)
 		if err != nil {
@@ -35,7 +51,21 @@ func roundTrip(t *testing.T, opts Options, requests ...Request) []Response {
 		}
 		in.WriteString(string(encoded) + "\n")
 	}
-	return runLines(t, opts, in.String())
+	responses := runLines(t, opts, in.String())
+	if !injectedHello {
+		return responses
+	}
+	out := make([]Response, 0, len(responses))
+	for _, resp := range responses {
+		if resp.ID == syntheticHelloID {
+			if !resp.OK {
+				t.Fatalf("synthetic hello failed: %+v", resp.Error)
+			}
+			continue
+		}
+		out = append(out, resp)
+	}
+	return out
 }
 
 func runLines(t *testing.T, opts Options, stdin string) []Response {
@@ -238,15 +268,19 @@ func TestABadLineIsAnswered_AndTheStreamSurvivesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	responses := runLines(t, hostOpts(),
-		"{not json at all\n"+
+		`{"id":"h","op":"hello","params":{"protocol":1}}`+"\n"+
+			"{not json at all\n"+
 			`{"id":"","op":"hello"}`+"\n"+
 			`{"id":"3","op":"no.such.op"}`+"\n"+
 			string(good)+"\n")
 
-	if len(responses) != 4 {
-		t.Fatalf("got %d responses, want 4 — the stream did not survive", len(responses))
+	if len(responses) != 5 {
+		t.Fatalf("got %d responses, want 5 — the stream did not survive", len(responses))
 	}
-	for i, resp := range responses[:3] {
+	if !responses[0].OK || responses[0].ID != "h" {
+		t.Fatalf("hello failed: %+v", responses[0])
+	}
+	for i, resp := range responses[1:4] {
 		if resp.OK {
 			t.Errorf("response %d: OK = true, want a failure", i)
 		}
@@ -257,8 +291,8 @@ func TestABadLineIsAnswered_AndTheStreamSurvivesIt(t *testing.T) {
 			t.Errorf("response %d: a malformed request is not retryable", i)
 		}
 	}
-	if !responses[3].OK || responses[3].ID != "2" {
-		t.Fatalf("the request after three bad lines did not succeed: %+v", responses[3])
+	if !responses[4].OK || responses[4].ID != "2" {
+		t.Fatalf("the request after three bad lines did not succeed: %+v", responses[4])
 	}
 }
 
@@ -359,7 +393,8 @@ func TestAnOversizedLineIsRefusedWithoutKillingTheSession(t *testing.T) {
 
 	var out strings.Builder
 	srv := New(&out, hostOpts())
-	err = srv.Serve(context.Background(), strings.NewReader(huge+string(good)+"\n"))
+	helloLine := `{"id":"h","op":"hello","params":{"protocol":1}}` + "\n"
+	err = srv.Serve(context.Background(), strings.NewReader(helloLine+huge+string(good)+"\n"))
 	if err != nil {
 		t.Fatalf("Serve returned %v; an oversized line must be refused, not fatal", err)
 	}
@@ -372,11 +407,11 @@ func TestAnOversizedLineIsRefusedWithoutKillingTheSession(t *testing.T) {
 		}
 		responses = append(responses, resp)
 	}
-	if len(responses) != 2 {
-		t.Fatalf("got %d response(s), want 2 (refusal + the good request): %+v", len(responses), responses)
+	if len(responses) != 3 {
+		t.Fatalf("got %d response(s), want 3 (hello + refusal + the good request): %+v", len(responses), responses)
 	}
 
-	refusal := responses[0]
+	refusal := responses[1]
 	if refusal.ID != "big" {
 		t.Fatalf("refusal id = %q, want the oversized request's id recovered from its head", refusal.ID)
 	}
@@ -389,8 +424,8 @@ func TestAnOversizedLineIsRefusedWithoutKillingTheSession(t *testing.T) {
 
 	// The session survived: the ordinary request behind the oversized one was
 	// served normally.
-	if !responses[1].OK {
-		t.Fatalf("the request after an oversized line failed: %+v", responses[1].Error)
+	if !responses[2].OK {
+		t.Fatalf("the request after an oversized line failed: %+v", responses[2].Error)
 	}
 }
 
@@ -419,6 +454,7 @@ func TestRepeatedOversizedLinesNeverEndTheSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	var in strings.Builder
+	in.WriteString(`{"id":"h","op":"hello","params":{"protocol":1}}` + "\n")
 	for i := 0; i < 3; i++ {
 		in.WriteString(`{"id":"big` + fmt.Sprint(i) + `","op":"hello","params":{"pad":"` +
 			strings.Repeat("y", maxLineBytes) + `"}}` + "\n")
@@ -427,16 +463,16 @@ func TestRepeatedOversizedLinesNeverEndTheSession(t *testing.T) {
 	in.WriteString("\n")
 
 	responses := runLines(t, hostOpts(), in.String())
-	if len(responses) != 4 {
-		t.Fatalf("got %d response(s), want 4: %+v", len(responses), responses)
+	if len(responses) != 5 {
+		t.Fatalf("got %d response(s), want 5: %+v", len(responses), responses)
 	}
-	for i, resp := range responses[:3] {
+	for i, resp := range responses[1:4] {
 		if resp.OK || resp.Error == nil || resp.Error.Code != ErrTooLarge {
 			t.Fatalf("response %d = %+v, want an E_TOO_LARGE refusal", i, resp)
 		}
 	}
-	if !responses[3].OK {
-		t.Fatalf("the request after three oversized lines failed: %+v", responses[3].Error)
+	if !responses[4].OK {
+		t.Fatalf("the request after three oversized lines failed: %+v", responses[4].Error)
 	}
 }
 
@@ -878,18 +914,28 @@ func TestProbeRefusesATimeoutThatWouldWedgeTheDispatcher(t *testing.T) {
 	}
 }
 
-type failWriter struct{ err error }
+type failAfterNWriter struct {
+	allow int
+	err   error
+}
 
-func (f failWriter) Write([]byte) (int, error) { return 0, f.err }
+func (f *failAfterNWriter) Write(p []byte) (int, error) {
+	if f.allow > 0 {
+		f.allow--
+		return len(p), nil
+	}
+	return 0, f.err
+}
 
 func TestServerAttachReusesStateAndResetsWriteError(t *testing.T) {
 	mod := newHoldModule()
 	srv := New(io.Discard, Options{HardRules: true, Modules: []Module{mod}})
 
-	// First attachment hits a write error on a lane op so laneErr is recorded.
+	// First attachment completes hello, then hits a write error on a lane op.
 	writeErr := errors.New("broken pipe")
 	close(mod.release)
-	err := srv.Attach(context.Background(), strings.NewReader(`{"id":"1","op":"test.hold"}`+"\n"), failWriter{err: writeErr})
+	input := `{"id":"h","op":"hello","params":{"protocol":1}}` + "\n" + `{"id":"1","op":"test.hold"}` + "\n"
+	err := srv.Attach(context.Background(), strings.NewReader(input), &failAfterNWriter{allow: 1, err: writeErr})
 	if !errors.Is(err, writeErr) {
 		t.Fatalf("first Attach err = %v, want %v", err, writeErr)
 	}

@@ -155,6 +155,11 @@ func (h *socketHarness) dial() *socketClient {
 	return dialSocket(h.t, h.srv.Path())
 }
 
+func (h *socketHarness) dialRaw() *socketClient {
+	h.t.Helper()
+	return dialRawSocket(h.t, h.srv.Path())
+}
+
 type socketClient struct {
 	t    *testing.T
 	conn net.Conn
@@ -162,7 +167,7 @@ type socketClient struct {
 	n    int
 }
 
-func dialSocket(t *testing.T, path string) *socketClient {
+func dialRawSocket(t *testing.T, path string) *socketClient {
 	t.Helper()
 	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(t.Context(), "unix", path)
 	if err != nil {
@@ -170,6 +175,16 @@ func dialSocket(t *testing.T, path string) *socketClient {
 	}
 	c := &socketClient{t: t, conn: conn, r: bufio.NewReader(conn)}
 	t.Cleanup(c.close)
+	return c
+}
+
+func dialSocket(t *testing.T, path string) *socketClient {
+	t.Helper()
+	c := dialRawSocket(t, path)
+	resp := c.call(OpHello, HelloParams{Protocol: ProtocolVersion, Host: "test"})
+	if !resp.OK {
+		t.Fatalf("dialSocket hello failed: %+v", resp.Error)
+	}
 	return c
 }
 
@@ -520,7 +535,7 @@ func TestSocketClosesAConnectionWhosePeerIsNotThisUserWithoutAnswering(t *testin
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := startSocketServer(t, SocketConfig{Options: hostOpts(), peer: peer})
-			c := h.dial()
+			c := h.dialRaw()
 			// The server may close before this is written; either way nothing answers.
 			_, _ = c.conn.Write([]byte(`{"id":"1","op":"hello"}` + "\n"))
 			c.expectClosed()
@@ -577,7 +592,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	b := h.dial()
 	// Everything but status and takeover is turned away, retryably, and never
 	// reaches the op: B has no way to write.
-	for _, op := range []string{OpHello, OpPolicyCheckFile, OpServeStopAll, "test.hold", "work.runs.managed.stop"} {
+	for _, op := range []string{OpGovernanceStatus, OpPolicyCheckFile, OpServeStopAll, "test.hold", "work.runs.managed.stop"} {
 		e := wantResponseCode(t, b.call(op, nil), ErrControllerBusy)
 		if !e.Retryable || !strings.Contains(e.Message, OpServeTakeover) {
 			t.Fatalf("%s: %+v", op, e)
@@ -731,7 +746,7 @@ func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) 
 	}
 	// Sending a normal request holds briefly until A drains, then auto-promotes
 	// B without redialing or calling serve.takeover.
-	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+	if !b.call(OpGovernanceStatus, nil).OK {
 		t.Fatal("the queued client did not promote after the old controller drained")
 	}
 	if !mod.cancelled.Load() {
@@ -783,7 +798,7 @@ func TestSocketTakeoverIsRefusedRetryablyWhenTheOldControllerWillNotEnd(t *testi
 	if draining.Controller || !draining.HasController || draining.ControllerState != ControllerStateDraining || draining.WaitingClients != 1 {
 		t.Fatalf("status during stubborn drain: %+v", draining)
 	}
-	wantResponseCode(t, b.call(OpHello, HelloParams{Protocol: ProtocolVersion}), ErrControllerBusy)
+	wantResponseCode(t, b.call(OpGovernanceStatus, nil), ErrControllerBusy)
 	a.expectClosed()
 
 	// Once the stubborn request finishes, B promotes automatically without redialing.
@@ -835,7 +850,7 @@ func TestSocketTwoTakeoversAtOnceLeaveExactlyOneController(t *testing.T) {
 	}
 	working := 0
 	for _, client := range []*socketClient{b, c} {
-		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"hello","params":{"protocol":1}}` + "\n"))
+		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"governance.status"}` + "\n"))
 		if resp, err := client.read(3 * time.Second); err == nil && resp.ID == "probe" && resp.OK {
 			working++
 		}
@@ -853,7 +868,7 @@ func TestSocketConnectionsAreBounded(t *testing.T) {
 		c.call(OpServeStatus, nil)
 		clients = append(clients, c)
 	}
-	extra := h.dial()
+	extra := h.dialRaw()
 	// Closed before it was heard, so the write itself may already fail.
 	_, _ = extra.conn.Write([]byte(`{"id":"1","op":"serve.status"}` + "\n"))
 	extra.expectClosed()
@@ -1276,7 +1291,7 @@ func TestSocketHandoverQueuePromotesInFIFOOrder(t *testing.T) {
 	if stCAfterA.Controller || stCAfterA.WaitingClients != 1 {
 		t.Fatalf("C should still be queued behind B: %+v", stCAfterA)
 	}
-	wantResponseCode(t, c.call(OpHello, HelloParams{Protocol: ProtocolVersion}), ErrControllerBusy)
+	wantResponseCode(t, c.call(OpGovernanceStatus, nil), ErrControllerBusy)
 
 	// B disconnects -> C promotes automatically.
 	b.close()

@@ -494,6 +494,7 @@
     "E_CONTINUE_UNSUPPORTED",
     "E_CONTROLLER_BUSY",
     "E_DEPENDENCY",
+    "E_HANDSHAKE_REQUIRED",
     "E_HARNESS_BUSY",
     "E_HARNESS_MATERIALISE",
     "E_HARNESS_NOT_FOUND",
@@ -3948,6 +3949,11 @@
         "controller": {
           "type": "boolean",
           "required": true
+        },
+        "controller_host": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
         },
         "controller_state": {
           "type": "string",

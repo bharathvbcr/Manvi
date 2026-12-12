@@ -153,6 +153,9 @@ const (
 	// controlling client and this connection is not it. Retryable: the slot frees
 	// when that client disconnects, and serve.takeover replaces it on purpose.
 	ErrControllerBusy = "E_CONTROLLER_BUSY"
+	// ErrHandshakeRequired means the client sent an operation before completing
+	// the mandatory hello handshake on this connection.
+	ErrHandshakeRequired = "E_HANDSHAKE_REQUIRED"
 	// ErrCancelled means the host cancelled this request with serve.cancel
 	// before it finished.
 	ErrCancelled = "E_CANCELLED"

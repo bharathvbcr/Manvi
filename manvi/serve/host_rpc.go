@@ -146,19 +146,13 @@ func (s *Server) CallHost(ctx context.Context, op string, params any, out any) e
 }
 
 func (s *Server) writeHostRequest(req Request) error {
-	encoded, err := json.Marshal(req)
-	if err != nil {
-		return err
-	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, err := s.out.Write(encoded); err != nil {
-		return err
+	f := s.framer
+	s.mu.Unlock()
+	if f == nil {
+		return ErrHostUnavailable
 	}
-	if err := s.out.WriteByte('\n'); err != nil {
-		return err
-	}
-	return s.out.Flush()
+	return f.writeHostRequest(req)
 }
 
 func (s *Server) deliverHostResponse(resp Response) {

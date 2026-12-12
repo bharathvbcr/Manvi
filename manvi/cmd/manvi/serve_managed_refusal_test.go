@@ -165,6 +165,7 @@ func TestServeRecordsARefusedProviderCallbackAsTheRunsVisibleReason(t *testing.T
 				}
 				return response.Result
 			}
+			request(serve.OpHello, `{"protocol":1,"host":"test"}`)
 			request("work.repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+gitDir))
 			request("work.items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 			request("work.runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":%q,"permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, tc.provider, repo, gitDir, gitDir))

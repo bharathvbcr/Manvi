@@ -90,6 +90,10 @@ type ServeStatusResult struct {
 	HasController bool `json:"has_controller"`
 	// ControllerState is "none", "active", or "draining".
 	ControllerState string `json:"controller_state"`
+	// ControllerHost is the host name declared in the active controller's
+	// hello params (HelloParams.Host), empty if no controller is active or
+	// the controller omitted host.
+	ControllerHost string `json:"controller_host,omitempty"`
 	// WaitingClients is the number of non-controlling connections currently
 	// queued for handover.
 	WaitingClients int `json:"waiting_clients"`

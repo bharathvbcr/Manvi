@@ -88,6 +88,10 @@ func startSession(t *testing.T, ctx context.Context, opts Options) *session {
 			s.got <- r
 		}
 	}()
+	s.send("__start_hello__", OpHello, `{"protocol":1,"host":"test"}`)
+	if r := s.await("__start_hello__", 5*time.Second); !r.OK {
+		t.Fatalf("startSession hello failed: %+v", r.Error)
+	}
 	return s
 }
 
@@ -316,7 +320,7 @@ func TestEndOfInputDrainsEveryLane(t *testing.T) {
 	close(m.release)
 	var in strings.Builder
 	ids := []string{}
-	for i, op := range []string{"test.block", "work.items.update", "work.runs.managed.prepare", OpHello, "test.block"} {
+	for i, op := range []string{OpHello, "test.block", "work.items.update", "work.runs.managed.prepare", OpHello, "test.block"} {
 		id := "r" + strconv.Itoa(i)
 		ids = append(ids, id)
 		params := json.RawMessage(`{"tag":"` + id + `"}`)

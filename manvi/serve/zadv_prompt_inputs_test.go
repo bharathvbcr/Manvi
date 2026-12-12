@@ -24,16 +24,18 @@ func TestAdvInternalIsWireControlledAndLiftsThePromptInputRung(t *testing.T) {
 		opts := hostOpts()
 		opts.HardRules = hard
 		root := t.TempDir()
-		raw := `{"id":"1","op":"policy.check.file","params":{"root":` + jsonString(root) + `,"path":"pkg/deep/AGENTS.md","internal":true}}` + "\n"
+		raw := `{"id":"h","op":"hello","params":{"protocol":1}}` + "\n" +
+			`{"id":"1","op":"policy.check.file","params":{"root":` + jsonString(root) + `,"path":"pkg/deep/AGENTS.md","internal":true}}` + "\n"
 		resp := runLines(t, opts, raw)
-		d := decodeDecision(t, resp[0])
+		d := decodeDecision(t, resp[1])
 		if d.Blocked() {
 			t.Fatalf("hard=%v: raw internal=true write to a nested AGENTS.md = %s/%s; the characterisation changed", hard, d.Action, d.Rule)
 		}
 		// The secret rung is not exempted by internal: it must still hold.
 		if hard {
-			raw = `{"id":"2","op":"policy.check.file","params":{"root":` + jsonString(root) + `,"path":".env","internal":true}}` + "\n"
-			if e := decodeDecision(t, runLines(t, opts, raw)[0]); !e.Blocked() || e.Rule != policy.RuleSecretPath {
+			raw = `{"id":"h","op":"hello","params":{"protocol":1}}` + "\n" +
+				`{"id":"2","op":"policy.check.file","params":{"root":` + jsonString(root) + `,"path":".env","internal":true}}` + "\n"
+			if e := decodeDecision(t, runLines(t, opts, raw)[1]); !e.Blocked() || e.Rule != policy.RuleSecretPath {
 				t.Errorf("internal=true must not lift the secret rung: %s/%s", e.Action, e.Rule)
 			}
 		}
@@ -49,8 +51,9 @@ func TestAdvCommandPlaneNeverHonoursInternal(t *testing.T) {
 		opts := hostOpts()
 		opts.HardRules = hard
 		for _, cmd := range []string{"echo x > AGENTS.md", "echo x | tee pkg/CLAUDE.md", "cp a .mcp.json", "rm AGENTS.md"} {
-			raw := `{"id":"1","op":"policy.check.command","params":{"command":` + jsonString(cmd) + `,"root":` + jsonString(root) + `,"internal":true}}` + "\n"
-			d := decodeDecision(t, runLines(t, opts, raw)[0])
+			raw := `{"id":"h","op":"hello","params":{"protocol":1}}` + "\n" +
+				`{"id":"1","op":"policy.check.command","params":{"command":` + jsonString(cmd) + `,"root":` + jsonString(root) + `,"internal":true}}` + "\n"
+			d := decodeDecision(t, runLines(t, opts, raw)[1])
 			if !d.Blocked() || d.Rule != policy.RuleRestrictedPath {
 				t.Errorf("hard=%v %q = %s/%s, want blocked by %s", hard, cmd, d.Action, d.Rule, policy.RuleRestrictedPath)
 			}

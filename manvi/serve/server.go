@@ -60,14 +60,9 @@ type Server struct {
 	// defaultOut is the writer passed to New, used by Serve for stdio mode.
 	defaultOut io.Writer
 
-	// out serializes writes. The read loop and every lane write to it (see
-	// lanes.go), and two goroutines interleaving partial lines would corrupt
-	// the stream in a way neither side could resynchronise.
-	mu  sync.Mutex
-	out *bufio.Writer
-	// laneErr is the first write failure a lane hit. A lane cannot return it
-	// to anyone, so Attach reports it when the session ends.
-	laneErr error
+	// mu guards framer and activeLanes.
+	mu     sync.Mutex
+	framer *connFramer
 	// activeLanes is the live lane pool while Serve is running, used by
 	// serve.cancel to cancel queued or in-flight lane requests.
 	activeLanes *lanes
@@ -182,7 +177,7 @@ func New(w io.Writer, opts Options) *Server {
 		activeGrants:     opts.ActiveGrants,
 		subsystems:       opts.Subsystems,
 		defaultOut:       w,
-		out:              bufio.NewWriter(w),
+		framer:           newConnFramer(nil, w),
 		diagnostics:      opts.Diagnostics,
 		hostRPC:          opts.HostRPC,
 	}
@@ -262,7 +257,17 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) error {
 // Before returning, Attach drains every in-flight lane response, flushes w,
 // and resets connection-scoped write state so no response or error from this
 // session can leak onto the next connection.
-func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err error) {
+func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) error {
+	return s.attachSession(ctx, r, w, &connSession{state: sessionAwaitingHello}, nil)
+}
+
+func (s *Server) attachSession(
+	ctx context.Context,
+	r io.Reader,
+	w io.Writer,
+	session *connSession,
+	onControllerHost func(string),
+) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
@@ -271,17 +276,22 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 	}
 	defer s.attachMu.Unlock()
 
-	if w == nil {
-		w = io.Discard
+	if session == nil {
+		session = &connSession{state: sessionAwaitingHello}
 	}
+	reader := bufio.NewReaderSize(r, 64<<10)
+	framer := newConnFramer(reader, w)
+
 	s.mu.Lock()
-	s.out = bufio.NewWriter(w)
-	s.laneErr = nil
+	s.framer = framer
 	s.mu.Unlock()
 
 	if s.hostRPC != nil {
 		s.hostRPC.Bind(s)
 		defer s.hostRPC.Unbind(s)
+		if session.state == sessionControlling && session.budgetAuthority {
+			s.hostRPC.EnableBudgetAuthority()
+		}
 	}
 	defer s.closePendingHostCalls()
 
@@ -298,38 +308,43 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 			s.activeLanes = nil
 		}
 		s.mu.Unlock()
-		if flushErr := s.flush(); err == nil {
+		if flushErr := framer.flush(); err == nil {
 			err = flushErr
 		}
-		s.mu.Lock()
 		if err == nil {
-			err = s.laneErr
+			err = framer.err()
 		}
-		s.laneErr = nil
-		s.out = bufio.NewWriter(io.Discard)
+		s.mu.Lock()
+		s.framer = newConnFramer(nil, io.Discard)
 		s.mu.Unlock()
 	}()
-	reader := bufio.NewReaderSize(r, 64<<10)
 
 	type readResult struct {
 		line []byte
 		err  error
 	}
+	nextMax := make(chan int)
 	lines := make(chan readResult)
 	go func() {
 		defer close(lines)
 		for {
-			line, _, err := readLine(reader, maxLineBytes)
+			var limit int
 			select {
-			case lines <- readResult{line, err}:
+			case limit = <-nextMax:
 			case <-ctx.Done():
 				return
 			}
-			if err != nil {
+			line, _, readErr := readFrameLine(reader, limit)
+			select {
+			case lines <- readResult{line, readErr}:
+			case <-ctx.Done():
+				return
+			}
+			if readErr != nil {
 				// An oversized line is refused downstream and the session
 				// lives on, so the producer keeps reading past it. Anything
 				// else — EOF, a failed stream — ends the feed.
-				if errors.As(err, new(errLineTooLarge)) {
+				if errors.As(readErr, new(errLineTooLarge)) {
 					continue
 				}
 				return
@@ -338,87 +353,112 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 	}()
 
 	for {
+		select {
+		case <-ctx.Done():
+			return framer.flush()
+		case nextMax <- session.maxLineBytes():
+		}
+
 		var line []byte
 		var readErr error
 		select {
 		case <-ctx.Done():
-			return s.flush()
+			return framer.flush()
 		case rr, ok := <-lines:
 			if !ok {
-				return s.flush()
+				return framer.flush()
 			}
 			line, readErr = rr.line, rr.err
 		}
 		if errors.Is(readErr, io.EOF) {
-			return s.flush()
+			return framer.flush()
 		}
 		if readErr != nil {
 			if oversized := (errLineTooLarge{}); errors.As(readErr, &oversized) {
-				// An oversized request is refused like any other: one
-				// response, correlated by id where the head preserved one,
-				// and the session lives on. Killing the connection here would
-				// take every other in-flight call down with it — the exact
-				// outcome the protocol refuses to accept for a bad request —
-				// and the host would read it as "the sidecar exited".
-				s.writeResponse(Response{
-					ID: recoverID(oversized.head),
-					OK: false,
-					Error: &Error{
-						Code:    ErrTooLarge,
-						Message: fmt.Sprintf("request line exceeds %d bytes; send fewer messages or compact first", maxLineBytes),
-					},
-				})
-				if flushErr := s.flush(); flushErr != nil {
-					return flushErr
+				if writeErr := framer.writeOversizedError(oversized); writeErr != nil {
+					return writeErr
 				}
 				continue
 			}
-			_ = s.flush()
+			_ = framer.flush()
 			return readErr
 		}
-		if len(line) == 0 {
+
+		kind, req, hostResp, badErr := decodeFrame(line)
+		switch kind {
+		case frameEmpty:
 			continue
-		}
-		var frame struct {
-			ID     string          `json:"id"`
-			Op     string          `json:"op"`
-			Params json.RawMessage `json:"params,omitempty"`
-			OK     *bool           `json:"ok,omitempty"`
-			Result json.RawMessage `json:"result,omitempty"`
-			Error  *Error          `json:"error,omitempty"`
-		}
-		if jsonErr := json.Unmarshal(line, &frame); jsonErr != nil {
-			// No id to correlate against — the line did not parse — so the
-			// error goes out with an empty id. A host cannot route it to a
-			// waiting call, but it can log it, which beats silence.
-			s.writeResponse(Response{
-				OK:    false,
-				Error: badRequest("malformed request line: %v", jsonErr),
-			})
-			if flushErr := s.flush(); flushErr != nil {
-				return flushErr
+		case frameBadRequest:
+			if writeErr := framer.writeResponse(Response{OK: false, Error: badErr}); writeErr != nil {
+				return writeErr
 			}
 			continue
-		}
-		if frame.Op == "" && frame.OK != nil && frame.ID != "" {
-			s.deliverHostResponse(Response{
-				ID:     frame.ID,
-				OK:     *frame.OK,
-				Result: frame.Result,
-				Error:  frame.Error,
-			})
+		case frameHostResponse:
+			s.deliverHostResponse(hostResp)
 			continue
 		}
-		req := Request{ID: frame.ID, Op: frame.Op, Params: frame.Params}
-		if req.ID == "" {
-			s.writeResponse(Response{
-				OK:    false,
-				Error: badRequest("request is missing an id; a response the host cannot route is indistinguishable from a hang"),
-			})
-			if flushErr := s.flush(); flushErr != nil {
-				return flushErr
+
+		switch session.state {
+		case sessionFailed:
+			if writeErr := framer.writeResponse(Response{ID: req.ID, OK: false, Error: handshakeFailedError()}); writeErr != nil {
+				return writeErr
 			}
 			continue
+		case sessionAwaitingHello:
+			if req.Op != OpHello {
+				if writeErr := framer.writeResponse(Response{ID: req.ID, OK: false, Error: handshakeRequiredError(req.Op)}); writeErr != nil {
+					return writeErr
+				}
+				continue
+			}
+			res, meta, opErr := s.evalHello(req.Params)
+			if meta.protocolMismatch {
+				session.state = sessionFailed
+			}
+			if opErr != nil {
+				if writeErr := framer.writeResponse(Response{ID: req.ID, OK: false, Error: opErr}); writeErr != nil {
+					return writeErr
+				}
+				continue
+			}
+			session.host = meta.host
+			session.budgetAuthority = meta.budgetAuthority
+			session.state = sessionControlling
+			if meta.budgetAuthority && s.hostRPC != nil {
+				s.hostRPC.EnableBudgetAuthority()
+			}
+			if onControllerHost != nil {
+				onControllerHost(meta.host)
+			}
+			if writeErr := framer.writeResult(req.ID, res); writeErr != nil {
+				return writeErr
+			}
+			continue
+		case sessionControlling:
+			if req.Op == OpHello {
+				res, meta, opErr := s.evalHello(req.Params)
+				if meta.protocolMismatch {
+					session.state = sessionFailed
+				}
+				if opErr != nil {
+					if writeErr := framer.writeResponse(Response{ID: req.ID, OK: false, Error: opErr}); writeErr != nil {
+						return writeErr
+					}
+					continue
+				}
+				session.host = meta.host
+				session.budgetAuthority = meta.budgetAuthority
+				if meta.budgetAuthority && s.hostRPC != nil {
+					s.hostRPC.EnableBudgetAuthority()
+				}
+				if onControllerHost != nil {
+					onControllerHost(meta.host)
+				}
+				if writeErr := framer.writeResult(req.ID, res); writeErr != nil {
+					return writeErr
+				}
+				continue
+			}
 		}
 
 		// Cheap operations are answered here; anything that can block goes to
@@ -428,15 +468,15 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 		// slow one, for an answer that needs no work at all.
 		if lane := s.laneOf(req.Op); lane != "" {
 			if !pool.submit(ctx, lane, req) {
-				s.writeResponse(busy(req, lane))
-			} else {
-				continue
+				if writeErr := framer.writeResponse(busy(req, lane)); writeErr != nil {
+					return writeErr
+				}
 			}
-		} else {
-			s.dispatch(ctx, req)
+			continue
 		}
-		if err := s.flush(); err != nil {
-			return err
+		s.dispatch(ctx, req)
+		if writeErr := framer.err(); writeErr != nil {
+			return writeErr
 		}
 	}
 }
@@ -547,19 +587,36 @@ func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {
 	return handler(ctx, req.Params)
 }
 
+type helloMeta struct {
+	host             string
+	budgetAuthority  bool
+	protocolMismatch bool
+}
+
 func (s *Server) hello(raw json.RawMessage) (any, *Error) {
+	res, meta, opErr := s.evalHello(raw)
+	if opErr != nil {
+		return nil, opErr
+	}
+	if meta.budgetAuthority && s.hostRPC != nil {
+		s.hostRPC.EnableBudgetAuthority()
+	}
+	return res, nil
+}
+
+func (s *Server) evalHello(raw json.RawMessage) (HelloResult, helloMeta, *Error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, badRequest("hello params are required")
+		return HelloResult{}, helloMeta{}, badRequest("hello params are required")
 	}
 	var p HelloParams
 	if e := decodeParams(raw, OpHello, &p); e != nil {
-		return nil, e
+		return HelloResult{}, helloMeta{}, e
 	}
 	if p.Protocol <= 0 {
-		return nil, badRequest("hello requires a positive protocol version, got %d", p.Protocol)
+		return HelloResult{}, helloMeta{}, badRequest("hello requires a positive protocol version, got %d", p.Protocol)
 	}
 	if p.MinProtocol < 0 || p.MaxProtocol < 0 {
-		return nil, badRequest("hello min_protocol (%d) and max_protocol (%d) must not be negative", p.MinProtocol, p.MaxProtocol)
+		return HelloResult{}, helloMeta{}, badRequest("hello min_protocol (%d) and max_protocol (%d) must not be negative", p.MinProtocol, p.MaxProtocol)
 	}
 	hostMin, hostMax := p.Protocol, p.Protocol
 	if p.MinProtocol > 0 {
@@ -569,15 +626,15 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		hostMax = p.MaxProtocol
 	}
 	if hostMin > hostMax {
-		return nil, badRequest("hello protocol range is invalid: min_protocol %d exceeds max_protocol %d", hostMin, hostMax)
+		return HelloResult{}, helloMeta{}, badRequest("hello protocol range is invalid: min_protocol %d exceeds max_protocol %d", hostMin, hostMax)
 	}
 	if p.Protocol < hostMin || p.Protocol > hostMax {
-		return nil, badRequest("hello protocol %d is outside declared range [%d, %d]", p.Protocol, hostMin, hostMax)
+		return HelloResult{}, helloMeta{}, badRequest("hello protocol %d is outside declared range [%d, %d]", p.Protocol, hostMin, hostMax)
 	}
 	low := max(hostMin, MinProtocolVersion)
 	high := min(hostMax, MaxProtocolVersion)
 	if low > high {
-		return nil, &Error{
+		return HelloResult{}, helloMeta{protocolMismatch: true}, &Error{
 			Code: ErrBadRequest,
 			Message: fmt.Sprintf(
 				"protocol mismatch: host speaks %d (range [%d, %d]), this harness speaks %d (range [%d, %d]) — "+
@@ -585,9 +642,6 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 					"so the mismatch is refused here instead of surfacing as a wrong policy decision",
 				p.Protocol, hostMin, hostMax, ProtocolVersion, MinProtocolVersion, MaxProtocolVersion),
 		}
-	}
-	if p.BudgetAuthority && s.hostRPC != nil {
-		s.hostRPC.EnableBudgetAuthority()
 	}
 	capability := childenv.Advertised()
 	governance := s.governanceSummary("")
@@ -614,7 +668,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
 		AssistCallerClasses:          assistCallerClasses,
-	}, nil
+	}, helloMeta{host: strings.TrimSpace(p.Host), budgetAuthority: p.BudgetAuthority}, nil
 }
 
 // opLimits reports the lane and deadline each served op runs under, read from
@@ -632,32 +686,24 @@ func (s *Server) opLimits() map[string]OpLimit {
 	return limits
 }
 
-// writeResponse writes one terminal line for a request.
+// writeResponse writes one terminal line for a request and flushes immediately.
 func (s *Server) writeResponse(resp Response) {
-	encoded, err := json.Marshal(resp)
-	if err != nil {
-		return
-	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.out.Write(encoded)
-	_ = s.out.WriteByte('\n')
+	f := s.framer
+	s.mu.Unlock()
+	if f != nil {
+		_ = f.writeResponse(resp)
+	}
 }
 
 func (s *Server) flush() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.out.Flush()
-}
-
-// flushLane flushes after a lane's response and keeps the first failure for
-// Serve to report.
-func (s *Server) flushLane() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.out.Flush(); err != nil && s.laneErr == nil {
-		s.laneErr = err
+	f := s.framer
+	s.mu.Unlock()
+	if f == nil {
+		return nil
 	}
+	return f.flush()
 }
 
 // errLineTooLarge reports a request line past the cap.
@@ -850,60 +896,6 @@ func skipJSONValue(b []byte, i int) (int, bool) {
 			i++
 		}
 		return i, i < len(b)
-	}
-}
-
-// readLine reads one newline-terminated line, refusing one longer than max.
-//
-// It returns the line without its terminator, and io.EOF only when no bytes
-// were read — a final line without a trailing newline is returned as a line,
-// because a host that writes one and waits for the answer would otherwise wait
-// forever. A line longer than max returns an errLineTooLarge whose head
-// carries the first idHeadBytes of the line; the remainder is drained so the
-// next read starts at a real line boundary rather than parsing the tail as
-// requests the host never sent.
-func readLine(r *bufio.Reader, max int) ([]byte, []byte, error) {
-	var buf []byte
-	var head []byte
-	for {
-		chunk, err := r.ReadSlice('\n')
-		if len(buf)+len(chunk) > max {
-			// Drain to the terminator so the *next* read starts at a real line
-			// boundary. Without this the oversized line's tail is parsed as
-			// requests, and a host gets a burst of malformed-line errors it
-			// never sent anything to cause.
-			if errors.Is(err, bufio.ErrBufferFull) {
-				_ = discardTo(r, '\n')
-			}
-			// Every earlier chunk is already mirrored into head; only this one
-			// can still contribute bytes toward the retained prefix.
-			if len(head) < idHeadBytes {
-				take := len(chunk)
-				if take > idHeadBytes-len(head) {
-					take = idHeadBytes - len(head)
-				}
-				head = append(head, chunk[:take]...)
-			}
-			return nil, head, errLineTooLarge{max: max, head: head}
-		}
-		buf = append(buf, chunk...)
-		if len(head) < idHeadBytes {
-			take := len(chunk)
-			if take > idHeadBytes-len(head) {
-				take = idHeadBytes - len(head)
-			}
-			head = append(head, chunk[:take]...)
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if err != nil {
-			if err == io.EOF && len(buf) > 0 {
-				return trimNewline(buf), head, nil
-			}
-			return nil, head, err
-		}
-		return trimNewline(buf), head, nil
 	}
 }
 

@@ -274,13 +274,11 @@ func (l *lanes) runJob(job laneJob) {
 	defer job.cancel()
 	if job.entry.cancelled.Load() {
 		l.s.writeResponse(Response{ID: job.req.ID, OK: false, Error: cancelledError()})
-		l.s.flushLane()
 		return
 	}
 	ctx, cancel := context.WithTimeout(job.ctx, deadlineFor(job.req.Op))
 	defer cancel()
 	l.s.dispatchLane(ctx, job.req, job.entry)
-	l.s.flushLane()
 }
 
 func cancelledError() *Error {
