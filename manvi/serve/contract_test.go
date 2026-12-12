@@ -207,6 +207,7 @@ var contractOperations = map[string]contractOpSpec{
 var contractErrorCodes = []string{
 	ErrBadRequest,
 	ErrBadRoot,
+	ErrBudgetExceeded,
 	ErrBusy,
 	ErrCancelled,
 	ErrContinueLimit,
