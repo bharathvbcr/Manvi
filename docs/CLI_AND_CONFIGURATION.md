@@ -676,9 +676,9 @@ or by listing it in MANVI_MCP_TRUST. Read the command above before you do: autho
 
 ## Repository Auto-Preparation Lifecycle
 
-Commands that keep state prepare the repository in which they run, so there is no separate init step: the bare `manvi` face, `tui`, `run`, `reflect`, `serve`, `watch`, `doctor`, `tool`, `allow`, `lease list|acquire|release`, and `map build|rebuild`.
+Commands that keep state prepare the repository in which they run, so there is no separate init step: the bare `manvi` face, `tui`, `run`, `reflect`, `watch`, `tool`, `allow`, `lease list|acquire|release`, and `map build|rebuild`.
 
-Every other command leaves the working tree exactly as it found it: `help`, `version`, `flags`, `logo`, `logs`, `providers`, `tools`, `local`, `probe`, `check`, `map status`, `pull`/`push`/`issues`, `gusset-check`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
+Every other command leaves the working tree exactly as it found it: `help`, `version`, `serve`, `doctor`, `flags`, `logo`, `logs`, `providers`, `tools`, `local`, `probe`, `check`, `map status`, `pull`/`push`/`issues`, `gusset-check`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
 
 | Step | Behavior |
 |---|---|

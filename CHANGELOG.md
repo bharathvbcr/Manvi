@@ -98,6 +98,11 @@ under **Unreleased** in the same commit as the code.
   `resolveLadder` enforces `validateVisualPrivacy` before every visual rung and
   post-approval revalidation now resolves via `resolveLadder` so purely semantic
   multi-rung fallback ladders succeed after approval.
+- `manvi serve` no longer prepares or modifies its working directory on startup
+  or help invocations (no `.devcouncil` creation or `.gitignore` edits even when
+  `MANVI_HARNESS_INIT_ENABLED` is unset). `preparesRepository` now uses
+  `helpRequested(args[1:])` so non-leading `-h`/`--help` flags before `--` never
+  trigger repository scaffolding on any command.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
