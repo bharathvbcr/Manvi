@@ -130,6 +130,10 @@
       "params": "DevmapStatusParams",
       "result": "DevmapStatusResult"
     },
+    "governance.status": {
+      "params": "GovernanceStatusParams",
+      "result": "GovernanceSummary"
+    },
     "harness.resolve": {
       "params": "HarnessResolveParams",
       "result": "HarnessResolveResult"
@@ -463,6 +467,7 @@
     "chat.settle": "ignore",
     "devmap.query": "ignore",
     "devmap.status": "reject",
+    "governance.status": "reject",
     "harness.resolve": "reject",
     "hello": "ignore",
     "local.scan": "ignore",
@@ -1247,7 +1252,8 @@
       "fields": {
         "root": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -1262,6 +1268,7 @@
         "degraded_checks": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -1270,6 +1277,7 @@
         "non_strict_reasons": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -1290,6 +1298,7 @@
         "weakened_flags": {
           "type": "array",
           "required": true,
+          "nullable": true,
           "items": {
             "type": "string",
             "required": false
@@ -1501,6 +1510,57 @@
         "command_allowlist_default": {
           "type": "string",
           "required": true
+        },
+        "governance": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "active_grant_count": {
+              "type": "integer",
+              "required": true
+            },
+            "degraded_checks": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "non_strict_reasons": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "posture_tier": {
+              "type": "string",
+              "required": true
+            },
+            "serve_posture": {
+              "type": "string",
+              "required": true
+            },
+            "strict_run": {
+              "type": "boolean",
+              "required": true
+            },
+            "weakened_flags": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
         },
         "hard_rules": {
           "type": "boolean",
