@@ -251,6 +251,11 @@ type CommandCheckParams struct {
 	// A host that wants the full ladder sets this true and supplies a real
 	// allowlist. That is a tightening, so it is opt-in rather than default.
 	EnforceAllowlist bool `json:"enforce_allowlist,omitempty"`
+	// UserInitiated marks a command triggered directly by a human in the
+	// host's UI (e.g. clicking Push in Waylode) rather than an autonomous
+	// agent shell. It clears soft command.remote_push denials while keeping
+	// command.force_push and all other hard rules enforced.
+	UserInitiated bool `json:"user_initiated,omitempty"`
 }
 
 // errCommandRootMissing is what the redirect rung's write evaluator reports
@@ -540,10 +545,19 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	// demoted, so without this a host asking about `nope > .env` would be told
 	// "allowed" — the allowlist refusal demoted, the write to .env never
 	// looked at.
+	// Explicit human-initiated UI actions (e.g. clicking Push in the desktop
+	// client) may clear soft command.remote_push denials, while force pushes
+	// and all other hard rules remain strictly enforced.
+	if p.UserInitiated && d.Action == policy.Deny && d.Rule == policy.RuleCommandRemotePush && d.Severity == policy.Soft {
+		d.Action = policy.Allow
+		d.Demoted = "serve.user_initiated: human UI push"
+	}
 	// An empty command has nothing to run and nothing to grant; it is Hard, so
 	// it never reaches this demotion. Stated here because it is the one command
 	// outcome a host might expect to be demoted and must not be.
-	if !p.EnforceAllowlist {
+	// command.remote_push is a git-safety soft rule (not an allowlist miss), so
+	// enforce_allowlist=false under PostureHost must never demote it.
+	if !p.EnforceAllowlist && d.Rule != policy.RuleCommandRemotePush {
 		d = s.posture.demote(d, "serve.posture=host: allowlist not enforced (enforce_allowlist=false)")
 	}
 	// A hard refusal for an unreadable construct — `cd`, a heredoc, a
