@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -344,6 +345,9 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 				var foundComputeBase, foundComputeAnswer bool
 				for _, rawItem := range items {
 					item, _ := rawItem.(map[string]any)
+					if item["file_path"] != "pkg/lib.rs" {
+						t.Errorf("skeleton item missing local file_path=pkg/lib.rs: %v", item)
+					}
 					if _, hasWithheld := item["withheld"]; hasWithheld {
 						t.Fatalf("allowed skeleton item unexpectedly withheld: %v", item)
 					}
@@ -376,6 +380,9 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 				var foundComputeBase bool
 				for _, rawSym := range syms {
 					sym, _ := rawSym.(map[string]any)
+					if sym["file_path"] != "pkg/lib.rs" {
+						t.Errorf("preview symbol missing local file_path=pkg/lib.rs: %v", sym)
+					}
 					if _, hasWithheld := sym["withheld"]; hasWithheld {
 						t.Fatalf("allowed preview symbol unexpectedly withheld: %v", sym)
 					}
@@ -414,8 +421,8 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 				Name:      "devcouncil_code_extended",
 				Arguments: rawArgs,
 			})
-			if !res.IsError {
-				t.Fatalf("expected %s to be refused by read gate, got success: %s", tc.name, res.Text)
+			if !res.IsError || !res.Blocked || res.Rule != "path.secret_read" {
+				t.Fatalf("expected %s to be refused by read gate with path.secret_read, got %+v", tc.name, res)
 			}
 			if !strings.Contains(res.Text, "withheld") {
 				t.Fatalf("expected refusal reason in error text, got: %s", res.Text)
@@ -431,6 +438,17 @@ func TestLiveDevmapWithholdGraphSourcesRedactsRestrictedResponses(t *testing.T) 
 	defer cancel()
 
 	client := devmap.New(devmapBin, root)
+	reg := &Registry{
+		session: &Session{},
+		deps:    Deps{Root: root, Map: client},
+	}
+	keys := reg.graphKeyContract(ctx, client)
+	if !slices.Contains(keys.sourceKeys, "was") {
+		t.Fatalf("status-derived sourceKeys %v missing \"was\"", keys.sourceKeys)
+	}
+	if !slices.Contains(keys.pathKeys, "file_path") {
+		t.Fatalf("status-derived pathKeys %v missing \"file_path\"", keys.pathKeys)
+	}
 	refuseSecret := func(path string) string {
 		slash := filepath.ToSlash(path)
 		if strings.HasSuffix(slash, "pkg/secret_cfg.go") || strings.HasSuffix(slash, "pkg/secret_cfg.rs") {
@@ -517,9 +535,9 @@ func TestLiveDevmapWithholdGraphSourcesRedactsRestrictedResponses(t *testing.T) 
 	if !strings.Contains(string(skelRes.Data), "secret_key_id") {
 		t.Fatalf("expected raw skeleton JSON to contain signature before redaction: %s", skelRes.Data)
 	}
-	redactedSkel, withheldSkel, err := withholdGraphSources(skelRes.Data, refuseSecret)
+	redactedSkel, withheldSkel, err := withholdGraphSourcesWithKeys(skelRes.Data, refuseSecret, keys)
 	if err != nil {
-		t.Fatalf("withholdGraphSources(skeleton): %v", err)
+		t.Fatalf("withholdGraphSourcesWithKeys(skeleton): %v", err)
 	}
 	if withheldSkel.excerpts == 0 {
 		t.Fatalf("expected withheld.excerpts > 0 for restricted skeleton response: %s", skelRes.Data)
@@ -549,9 +567,9 @@ func TestLiveDevmapWithholdGraphSourcesRedactsRestrictedResponses(t *testing.T) 
 	if !strings.Contains(string(prevRes.Data), "secret_key_id") {
 		t.Fatalf("expected raw preview JSON to contain on-disk `was` before redaction: %s", prevRes.Data)
 	}
-	redactedPrev, withheldPrev, err := withholdGraphSources(prevRes.Data, refuseSecret)
+	redactedPrev, withheldPrev, err := withholdGraphSourcesWithKeys(prevRes.Data, refuseSecret, keys)
 	if err != nil {
-		t.Fatalf("withholdGraphSources(preview): %v", err)
+		t.Fatalf("withholdGraphSourcesWithKeys(preview): %v", err)
 	}
 	if withheldPrev.excerpts == 0 {
 		t.Fatalf("expected withheld.excerpts > 0 for restricted preview response: %s", prevRes.Data)
@@ -596,9 +614,9 @@ func TestLiveDevmapWithholdGraphSourcesRedactsRestrictedResponses(t *testing.T) 
 	if err != nil {
 		t.Fatalf("runExtendedCodeCLI(allowed skeleton): %v", err)
 	}
-	keptSkel, withheldAllowedSkel, err := withholdGraphSources(allowedSkelRes.Data, refuseSecret)
+	keptSkel, withheldAllowedSkel, err := withholdGraphSourcesWithKeys(allowedSkelRes.Data, refuseSecret, keys)
 	if err != nil {
-		t.Fatalf("withholdGraphSources(allowed skeleton): %v", err)
+		t.Fatalf("withholdGraphSourcesWithKeys(allowed skeleton): %v", err)
 	}
 	if withheldAllowedSkel.excerpts != 0 {
 		t.Fatalf("expected 0 withheld excerpts for allowed skeleton, got %d: %s", withheldAllowedSkel.excerpts, keptSkel)
@@ -608,5 +626,21 @@ func TestLiveDevmapWithholdGraphSourcesRedactsRestrictedResponses(t *testing.T) 
 	}
 	if strings.Contains(string(keptSkel), `"withheld"`) {
 		t.Fatalf("allowed skeleton unexpectedly marked withheld: %s", keptSkel)
+	}
+
+	// 6. Secret-path pre-check in codeQuery refuses skeleton and preview before
+	// invoking devmap.
+	for _, args := range []map[string]any{
+		{"kind": "skeleton", "file": ".env"},
+		{"kind": "preview", "file": ".env", "content": "SECRET=1\n"},
+	} {
+		rawArgs, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("marshal args: %v", err)
+		}
+		res := reg.codeQuery(ctx, tools.Call{Name: "devcouncil_code_extended", Arguments: rawArgs})
+		if !res.IsError || !res.Blocked || res.Rule != "path.secret_read" {
+			t.Fatalf("expected blocked secret refusal for %v, got %+v", args, res)
+		}
 	}
 }

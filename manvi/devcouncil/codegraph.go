@@ -1,14 +1,20 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"os/exec"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -154,7 +160,12 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		}
 		if (q.Kind == devmapext.QuerySkeleton || q.Kind == devmapext.QueryPreview) && q.File != "" {
 			if rule := r.readRefusal(q.File); rule != "" {
-				return tools.Errorf("refusing %s on %s: it is withheld by %s%s", q.Kind, q.File, rule, withheldRemedy(rule))
+				return tools.Result{
+					Text:    fmt.Sprintf("code graph %s refused for %s: it is withheld by %s%s", q.Kind, q.File, rule, withheldRemedy(rule)),
+					IsError: true,
+					Blocked: true,
+					Rule:    rule,
+				}
 			}
 		}
 		res, err = runExtendedCodeCLI(ctx, client, q)
@@ -171,7 +182,8 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 			return unavailable("code graph "+args.Kind, err)
 		}
 	}
-	data, withheld, shared, err := processGraphAnswer(res.Data, func(path string) string { return r.readRefusal(path) })
+	keys := r.graphKeyContract(ctx, client)
+	data, withheld, shared, err := processGraphAnswerWithKeys(res.Data, func(path string) string { return r.readRefusal(path) }, keys)
 	if err != nil {
 		return unavailable("code graph "+args.Kind, err)
 	}
@@ -235,13 +247,17 @@ const envelopeMarker = "truncated"
 
 // processGraphAnswer runs read-gate source withholding, call-site prose
 // sanitization, and shared-envelope hoisting in a single JSON unmarshal, walk,
-// and deterministic marshal pass.
+// and deterministic marshal pass using the compiled-in default key contract.
 func processGraphAnswer(raw []byte, refuse func(string) string) ([]byte, graphWithheld, map[string]any, error) {
+	return processGraphAnswerWithKeys(raw, refuse, defaultGraphKeyContract())
+}
+
+func processGraphAnswerWithKeys(raw []byte, refuse func(string) string, keys graphKeyContract) ([]byte, graphWithheld, map[string]any, error) {
 	var root any
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, graphWithheld{}, nil, fmt.Errorf("unparseable graph answer: %w", err)
 	}
-	withheld, envelopes := walkGraphTree(root, refuse, true)
+	withheld, envelopes := walkGraphTree(root, refuse, true, keys.withDefaults())
 	shared := hoistEnvelopes(envelopes)
 	out, err := json.Marshal(root, json.Deterministic(true))
 	if err != nil {
@@ -263,7 +279,7 @@ func hoistSharedEnvelopeFields(raw []byte) ([]byte, map[string]any, error) {
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, nil, fmt.Errorf("unparseable graph answer: %w", err)
 	}
-	_, envelopes := walkGraphTree(root, nil, false)
+	_, envelopes := walkGraphTree(root, nil, false, defaultGraphKeyContract())
 	shared := hoistEnvelopes(envelopes)
 	if shared == nil {
 		return raw, nil, nil
@@ -395,15 +411,135 @@ func runExtendedCodeCLI(ctx context.Context, client *devmap.Client, q devmapext.
 	return devmapext.Run(ctx, client, q)
 }
 
-// sourceKeys are the envelope fields that carry file content. The list is
-// maintained here, mirroring the content-bearing key list DevCouncil's
-// feat/devmap-ask-evidence work publishes; the pinned devmap (d938f7f8) has no
-// such symbol to import, and its own answers are not withheld for any of these.
+// sourceKeys are the compiled-in fallback envelope fields that carry file
+// content when probing an older devmap binary that does not publish
+// content_bearing_keys in `devmap --json status`.
 // receiver is the raw text of an unbound call's receiver (up to 64 characters of
 // source), so it is content: an unresolved_namesakes site names its file in
-// source_file. evidence.source shares a name with source and is provenance;
+// source_file. was is the on-disk declaration text prior to a candidate preview
+// edit. evidence.source shares a name with source and is provenance;
 // resolutionSources below lets it through.
 var sourceKeys = []string{"source", "source_span", "source_indent", "signature", "value", "receiver", "was"}
+
+type graphKeyContract struct {
+	sourceKeys []string
+	pathKeys   []string
+}
+
+func defaultGraphKeyContract() graphKeyContract {
+	return graphKeyContract{
+		sourceKeys: sourceKeys,
+		pathKeys:   pathKeys,
+	}
+}
+
+func (k graphKeyContract) withDefaults() graphKeyContract {
+	if len(k.sourceKeys) == 0 {
+		k.sourceKeys = sourceKeys
+	}
+	if len(k.pathKeys) == 0 {
+		k.pathKeys = pathKeys
+	}
+	return k
+}
+
+type graphKeyCache struct {
+	mu     sync.Mutex
+	binary string
+	keys   graphKeyContract
+	probed bool
+}
+
+// graphKeyContract loads content_bearing_keys and path_keys published by
+// `devmap --json status` once per binary, falling back to the compiled-in
+// defaults for older binaries that omit those fields.
+func (r *Registry) graphKeyContract(ctx context.Context, client *devmap.Client) graphKeyContract {
+	if client == nil || strings.TrimSpace(client.Binary) == "" {
+		return defaultGraphKeyContract()
+	}
+	r.graphKeys.mu.Lock()
+	if r.graphKeys.probed && r.graphKeys.binary == client.Binary {
+		keys := r.graphKeys.keys
+		r.graphKeys.mu.Unlock()
+		return keys
+	}
+	r.graphKeys.mu.Unlock()
+
+	keys, ok := probeGraphKeyContract(ctx, client)
+	if !ok {
+		return defaultGraphKeyContract()
+	}
+	r.graphKeys.mu.Lock()
+	r.graphKeys.binary = client.Binary
+	r.graphKeys.keys = keys
+	r.graphKeys.probed = true
+	r.graphKeys.mu.Unlock()
+	return keys
+}
+
+func probeGraphKeyContract(ctx context.Context, client *devmap.Client) (graphKeyContract, bool) {
+	timeout := 10 * time.Second
+	if client.Timeout > 0 && client.Timeout < timeout {
+		timeout = client.Timeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// #nosec G204 -- client.Binary is the operator-configured devmap binary; args are fixed.
+	cmd := exec.CommandContext(probeCtx, client.Binary, "--json", "status")
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Dir = client.Root
+	cmd.Env = childenv.Inherit()
+	stdout := devmapext.NewLimitedBuffer(devmapext.DefaultMaxOutputBytes)
+	stderr := devmapext.NewLimitedBuffer(devmapext.DefaultMaxStderrBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	runErr, timedOut := proc.RunBounded(probeCtx, func() error {
+		err := cmd.Run()
+		if cmd.Process != nil {
+			proc.KillGroup(cmd.Process.Pid)
+		}
+		return err
+	})
+	if timedOut || runErr != nil || stdout.Overflow() {
+		return graphKeyContract{}, false
+	}
+	raw := bytes.TrimSpace(stdout.Bytes())
+	if len(raw) == 0 {
+		return graphKeyContract{}, false
+	}
+	var doc struct {
+		ContentBearingKeys []string `json:"content_bearing_keys"`
+		PathKeys           []string `json:"path_keys"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return graphKeyContract{}, false
+	}
+	keys := defaultGraphKeyContract()
+	if clean := cleanKeyList(doc.ContentBearingKeys); len(clean) > 0 {
+		keys.sourceKeys = clean
+	}
+	if clean := cleanKeyList(doc.PathKeys); len(clean) > 0 {
+		keys.pathKeys = clean
+	}
+	return keys, true
+}
+
+func cleanKeyList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, k := range in {
+		k = strings.TrimSpace(k)
+		if k != "" && !slices.Contains(out, k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
 
 // resolutionSources are the values of devmap's ResolutionSource
 // (devmap-resolve model.rs), which an edge's evidence object carries under
@@ -422,11 +558,15 @@ var resolutionSources = map[string]bool{"Resolver": true, "Stored": true, "Recon
 // withheld too — the check cannot run, and a check that cannot run must not
 // pass.
 func withholdGraphSources(raw []byte, refuse func(string) string) ([]byte, graphWithheld, error) {
+	return withholdGraphSourcesWithKeys(raw, refuse, defaultGraphKeyContract())
+}
+
+func withholdGraphSourcesWithKeys(raw []byte, refuse func(string) string, keys graphKeyContract) ([]byte, graphWithheld, error) {
 	var root any
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, graphWithheld{}, fmt.Errorf("unparseable graph answer: %w", err)
 	}
-	withheld, _ := walkGraphTree(root, refuse, true)
+	withheld, _ := walkGraphTree(root, refuse, true, keys.withDefaults())
 	out, err := json.Marshal(root, json.Deterministic(true))
 	if err != nil {
 		return nil, graphWithheld{}, err
@@ -437,27 +577,29 @@ func withholdGraphSources(raw []byte, refuse func(string) string) ([]byte, graph
 // walkGraphTree performs a single recursive pass over a decoded DevMap JSON
 // tree, optionally redacting source excerpts and call-site prose while
 // collecting completeness envelopes for shared-field hoisting.
-func walkGraphTree(root any, refuse func(string) string, redact bool) (graphWithheld, []map[string]any) {
+func walkGraphTree(root any, refuse func(string) string, redact bool, keys graphKeyContract) (graphWithheld, []map[string]any) {
+	keys = keys.withDefaults()
 	var withheld graphWithheld
 	var envelopes []map[string]any
 	var walk func(v any, parent, inheritedPath string)
 	walk = func(v any, parent, inheritedPath string) {
 		switch node := v.(type) {
 		case map[string]any:
-			// An object that names no file of its own belongs to the file its
-			// nearest enclosing object names (a SkeletonReport carries "file"
-			// once, and its items carry only their signatures). Evidence
-			// objects are the exception: their source is a resolution enum
-			// checked against a fixed set, and borrowing a path would let a
-			// non-enum value through on a readable file's say-so.
-			path := nodePath(node)
+			// Prefer the object's own local path key (every modern devmap
+			// content-bearing item carries file_path/source_file locally); fall
+			// back to the nearest enclosing object's path only for older
+			// binaries whose SkeletonReport carried "file" at top level alone.
+			// Evidence objects are the exception: their source is a resolution
+			// enum checked against a fixed set, and borrowing a path would let
+			// a non-enum value through on a readable file's say-so.
+			path := nodePathWithKeys(node, keys.pathKeys)
 			if path == "" && parent != "evidence" {
 				path = inheritedPath
 			}
 			if redact {
 				// Judged first, from the object as devmap wrote it: nothing below
 				// may have touched a path key before the gate reads it.
-				for _, key := range sourceKeys {
+				for _, key := range keys.sourceKeys {
 					value, ok := node[key].(string)
 					if !ok {
 						continue
@@ -583,7 +725,11 @@ func isPathKey(key string) bool { return slices.Contains(pathKeys, key) }
 
 // nodePath is the file an envelope object names, under any of the pathKeys.
 func nodePath(node map[string]any) string {
-	for _, key := range pathKeys {
+	return nodePathWithKeys(node, pathKeys)
+}
+
+func nodePathWithKeys(node map[string]any, keys []string) string {
+	for _, key := range keys {
 		if path, _ := node[key].(string); path != "" {
 			return path
 		}
