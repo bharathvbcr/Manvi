@@ -12,15 +12,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
-	"github.com/bharathvbcr/Manvi/manvi/fetch"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -64,166 +60,21 @@ func agentTools(reg *flags.Registry, approver ui.Approver, sessionID string) (*d
 	return buildNativeTools(reg, approver, devcouncil.WorkBindingFor(sessionID))
 }
 
-// workspaceHarnessShared holds process-level services that a parent session
-// creates once and shares with every isolated worktree child booted from it.
-type workspaceHarnessShared struct {
-	reg             *flags.Registry
-	store           *store.Client
-	fetch           *fetch.Client
-	subRegistry     *agents.Registry
-	subMgr          *agents.InstanceManager
-	toolResolver    *credentials.Resolver
-	toolScrubber    *credentials.Scrubber
-	approver        ui.Approver
-	extraSkillDirs  []string
-	verifierBinary  string
-	coverageFile    string
-	withholdBatch   bool
-	execContainment string
-	hostExtensions  []tools.Tool
-}
-
-// workspaceHarnessOpts configures one call to bootWorkspaceHarness.
-type workspaceHarnessOpts struct {
-	root        string
-	gate        *gate.Gate
-	shared      *workspaceHarnessShared
-	subRunner   *subAgentRunner
-	workspaces  devcouncil.WorkspaceCoordinator
-	workBinding *devcouncil.WorkBinding
-	extraTools  []tools.Tool
-}
-
-// workspaceHarness is the fully wired, plugin-managed tool surface for one
-// workspace root (either the parent checkout or an isolated worktree child).
-// The caller owns lifecycle disposal via core.plugins.Close().
-type workspaceHarness struct {
-	native   *devcouncil.Registry
-	pipeline *tools.Registry
-	core     *harnessCore
-	caps     harnessCapability
-}
-
-// bootWorkspaceHarness is the single factory that builds all workspace-scoped
-// dependencies (Root, Gate, Artifacts, MCP, Map, Grep, Subsystems) and wires
-// them together with shared process-level services (Store, Fetch,
-// SubagentRegistry, SubagentMgr, scrubber) under one plugin kernel.
-//
-// Both parent sessions and isolated worktree children boot through this
-// factory. Process-global exit handlers are NOT registered here: parent
-// callers register onProcessExit once, while worktree children dispose their
-// kernel in childTurn.cleanup.
-func bootWorkspaceHarness(opts workspaceHarnessOpts) (*workspaceHarness, error) {
-	if opts.shared == nil {
-		return nil, errors.New("harness: nil shared services")
-	}
-	if strings.TrimSpace(opts.root) == "" {
-		return nil, errors.New("harness: empty workspace root")
-	}
-	if opts.gate == nil {
-		return nil, errors.New("harness: nil policy gate")
-	}
-
-	core, err := bootHarnessCoreWith(opts.shared.reg, opts.root, opts.shared.fetch)
-	if err != nil {
-		return nil, err
-	}
-	if opts.shared.fetch == nil {
-		opts.shared.fetch = core.fetch
-	}
-
-	// Keep the gate's subsystem map aligned with the workspace's own loaded
-	// graph, using a nil interface when no graph exists for this root.
-	var gateSubsystems policy.SubsystemMap
-	if core.subsystems != nil {
-		gateSubsystems = core.subsystems
-	}
-	opts.gate.Subsystems = gateSubsystems
-
-	var subAgent devcouncil.SubAgentRunner
-	if opts.subRunner != nil {
-		subAgent = opts.subRunner
-	}
-
-	native, err := devcouncil.New(devcouncil.Deps{
-		Store:          opts.shared.store,
-		Gate:           opts.gate,
-		Root:           opts.root,
-		LeaseTTL:       15 * time.Minute,
-		VerifierBinary: opts.shared.verifierBinary,
-		CoverageFile:   opts.shared.coverageFile,
-		Map:            core.codeMap,
-		Grep:           core.grep,
-		// Operator scope only. See operatorFetchHosts: an allowlist the agent
-		// could write into the repository would not be one.
-		Fetch:             core.fetch,
-		Subsystems:        core.subsystems,
-		Approver:          opts.shared.approver,
-		QuestionAsker:     questionAsker(opts.shared.approver),
-		Artifacts:         core.artifacts,
-		ArtifactsErr:      core.artifactsErr,
-		MCP:               core.mcp,
-		SubagentRegistry:  opts.shared.subRegistry,
-		SubagentMgr:       opts.shared.subMgr,
-		SubAgent:          subAgent,
-		Workspaces:        opts.workspaces,
-		ExtraSkillDirs:    opts.shared.extraSkillDirs,
-		WithholdBatch:     opts.shared.withholdBatch,
-		ExecContainment:   opts.shared.execContainment,
-		KnownSecret:       knownSecretIn(opts.shared.toolScrubber, opts.shared.toolResolver),
-		KnownSecretMaxLen: knownSecretMaxLenIn(opts.shared.toolScrubber, opts.shared.toolResolver),
-		Work:              opts.workBinding,
-	})
-	if err != nil {
-		_ = core.plugins.Close()
-		return nil, err
-	}
-
-	pipeline := core.tools
-	// Armed before any tool can run. Every result the model sees, and every
-	// result the session log writes to disk, goes through this.
-	pipeline.SetScrubber(armedClean(opts.shared.toolScrubber, opts.shared.toolResolver))
-	if err := native.Register(pipeline); err != nil {
-		_ = core.plugins.Close()
-		return nil, err
-	}
-	for _, ext := range opts.shared.hostExtensions {
-		if err := pipeline.Register(ext); err != nil {
-			_ = core.plugins.Close()
-			return nil, err
-		}
-	}
-	for _, ext := range opts.extraTools {
-		if err := pipeline.Register(ext); err != nil {
-			_ = core.plugins.Close()
-			return nil, err
-		}
-	}
-
-	caps := harnessCapability{
-		CodeMapConfigured: native.CodeMapConfigured(),
-		DocLookup:         docLookupAvailable(core.fetch, core.mcp),
-	}
-	if core.subsystems != nil {
-		caps.Areas = core.subsystems.Areas()
-	}
-	core.shared = opts.shared
-	return &workspaceHarness{
-		native:   native,
-		pipeline: pipeline,
-		core:     core,
-		caps:     caps,
-	}, nil
-}
-
 // buildNativeTools is the one constructor behind both. work is nil for every
 // surface that is not a model-driven session.
 func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcouncil.WorkBinding) (*devcouncil.Registry, *tools.Registry, error) {
-	g, _, err := buildGate(reg)
+	g, subsystems, err := buildGate(reg)
 	if err != nil {
 		return nil, nil, err
 	}
 	root := projectRoot()
+
+	core, err := bootHarnessCore(reg, root)
+	if err != nil {
+		return nil, nil, err
+	}
+	subRegistry := agents.NewRegistry()
+	subMgr := agents.NewInstanceManager()
 
 	// One scrubber for the tool surface, built before the surface so the
 	// commit check and the result scrubber ask the same question of the same
@@ -231,51 +82,77 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	toolResolver := credentials.NewResolver()
 	toolScrubber := newArmedScrubber(toolResolver)
 
-	shared := &workspaceHarnessShared{
-		reg:             reg,
-		store:           storeClient(),
-		subRegistry:     agents.NewRegistry(),
-		subMgr:          agents.NewInstanceManager(),
-		toolResolver:    toolResolver,
-		toolScrubber:    toolScrubber,
-		approver:        approver,
-		extraSkillDirs:  harness.ConfiguredExtraSkillDirs(),
-		verifierBinary:  toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-		coverageFile:    os.Getenv("MANVI_COVERAGE"),
-		withholdBatch:   batchToolWithheld(reg),
-		execContainment: execContainmentMode(reg),
-	}
-
 	// Built empty and attached later, once a provider and the tool registry
 	// below exist. Until something attaches it the tool refuses, which is the
 	// behaviour that replaced it reporting completed work it never did.
 	subRunner := &subAgentRunner{}
+	mc := warmMapClient(root)
 
-	wh, err := bootWorkspaceHarness(workspaceHarnessOpts{
-		root:      root,
-		gate:      g,
-		shared:    shared,
-		subRunner: subRunner,
-		workspaces: &devcouncil.GitWorktreeCoordinator{
+	native, err := devcouncil.New(devcouncil.Deps{
+		Store:          storeClient(),
+		Gate:           g,
+		Root:           root,
+		LeaseTTL:       15 * time.Minute,
+		VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+		CoverageFile:   os.Getenv("MANVI_COVERAGE"),
+		Map:            mc,
+		Grep:           grepClient(root),
+		// Operator scope only. See operatorFetchHosts: an allowlist the agent
+		// could write into the repository would not be one.
+		Fetch:            core.fetch,
+		Subsystems:       subsystems,
+		Approver:         approver,
+		QuestionAsker:    questionAsker(approver),
+		Artifacts:        core.artifacts,
+		ArtifactsErr:     core.artifactsErr,
+		MCP:              core.mcp,
+		SubagentRegistry: subRegistry,
+		SubagentMgr:      subMgr,
+		SubAgent:         subRunner,
+		Workspaces: &devcouncil.GitWorktreeCoordinator{
 			Root:         root,
 			DevmapBinary: toolBinary("MANVI_MAP_BINARY", "devmap"),
 		},
-		workBinding: work,
+		ExtraSkillDirs:    harness.ConfiguredExtraSkillDirs(),
+		WithholdBatch:     batchToolWithheld(reg),
+		ExecContainment:   execContainmentMode(reg),
+		KnownSecret:       knownSecretIn(toolScrubber, toolResolver),
+		KnownSecretMaxLen: knownSecretMaxLenIn(toolScrubber, toolResolver),
+		Work:              work,
 	})
 	if err != nil {
+		_ = mc.Close()
+		_ = core.plugins.Close()
 		return nil, nil, err
+	}
+	pipeline := core.tools
+	// Armed before any tool can run. Every result the model sees, and every
+	// result the session log writes to disk, goes through this.
+	pipeline.SetScrubber(armedClean(toolScrubber, toolResolver))
+	if err := native.Register(pipeline); err != nil {
+		_ = mc.Close()
+		_ = core.plugins.Close()
+		return nil, nil, err
+	}
+	caps := harnessCapability{
+		CodeMapConfigured: native.CodeMapConfigured(),
+		DocLookup:         docLookupAvailable(core.fetch, core.mcp),
+	}
+	if subsystems != nil {
+		caps.Areas = subsystems.Areas()
 	}
 	// The manager spawns server subprocesses lazily and keeps them for the
 	// life of the process. Close lives on the plugin kernel — the one place
-	// every tool surface passes through — so servers and warm map clients die
-	// with their harness instead of outliving it.
+	// every tool surface passes through — so servers die with their harness
+	// instead of outliving it. CloseAll existed and was tested, but nothing
+	// ever called it until this teardown was registered.
 	onProcessExit(func() {
-		wh.native.Close()
-		_ = wh.core.plugins.Close()
+		native.Close()
+		_ = mc.Close()
+		_ = core.plugins.Close()
 	})
-	rememberHarness(wh.pipeline, subRunner, wh.caps, wh.core)
-	rememberHarnessNative(wh.native, shared)
-	return wh.native, wh.pipeline, nil
+	rememberHarness(pipeline, subRunner, caps, core)
+	return native, pipeline, nil
 }
 
 // buildMCP constructs the MCP manager a tool surface will hold.
@@ -385,14 +262,6 @@ var harnessCaps = map[*tools.Registry]harnessCapability{}
 
 var harnessCores = map[*tools.Registry]*harnessCore{}
 
-var harnessSharedByNative = map[*devcouncil.Registry]*workspaceHarnessShared{}
-
-func rememberHarnessNative(native *devcouncil.Registry, shared *workspaceHarnessShared) {
-	harnessMu.Lock()
-	defer harnessMu.Unlock()
-	harnessSharedByNative[native] = shared
-}
-
 // rememberHarness records one tool surface's runner, capabilities and plugin
 // kernel together, under one lock, because they are written at one point and
 // read at one point and splitting the guard would only invite them to diverge.
@@ -408,15 +277,6 @@ func harnessCoreFor(pipeline *tools.Registry) *harnessCore {
 	harnessMu.Lock()
 	defer harnessMu.Unlock()
 	return harnessCores[pipeline]
-}
-
-func harnessSharedFor(pipeline *tools.Registry, native *devcouncil.Registry) *workspaceHarnessShared {
-	harnessMu.Lock()
-	defer harnessMu.Unlock()
-	if core := harnessCores[pipeline]; core != nil && core.shared != nil {
-		return core.shared
-	}
-	return harnessSharedByNative[native]
 }
 
 // harnessFor returns what was recorded for a tool surface. A surface nothing

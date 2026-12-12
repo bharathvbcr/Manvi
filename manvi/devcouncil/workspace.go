@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
@@ -363,4 +366,30 @@ func validateWorkspaceMode(coordinator WorkspaceCoordinator, raw string) (string
 			"workspace %q is not supported: valid modes are %q (parent tree) or %q (isolated git worktree). Nothing was dispatched",
 			mode, WorkspaceInherit, WorkspaceWorktree)
 	}
+}
+
+// ForWorktree builds a child Registry whose filesystem, git, policy gate,
+// navigator, and repository search are hermetically rooted at worktreeRoot,
+// while sharing the parent's task/lease Store, role catalogue, instance
+// manager, and secret scrubbers.
+func (r *Registry) ForWorktree(worktreeRoot string, wtGate *gate.Gate, wtMap *devmap.Client, wtGrep *dcgrep.Client) (*Registry, error) {
+	if r == nil {
+		return nil, fmt.Errorf("devcouncil: nil parent registry")
+	}
+	if strings.TrimSpace(worktreeRoot) == "" {
+		return nil, fmt.Errorf("devcouncil: empty worktree root")
+	}
+	if wtGate == nil {
+		return nil, fmt.Errorf("devcouncil: nil worktree gate")
+	}
+	deps := r.deps
+	deps.Root = worktreeRoot
+	deps.Gate = wtGate
+	deps.Map = wtMap
+	deps.Grep = wtGrep
+	// Child registries never dispatch nested sub-agents (enforced structurally by
+	// floor), so clear Workspaces and SubAgent on the child surface too.
+	deps.SubAgent = nil
+	deps.Workspaces = nil
+	return New(deps)
 }
