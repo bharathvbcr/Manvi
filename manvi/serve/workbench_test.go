@@ -34,7 +34,7 @@ func TestEnhancementConfigurationIsNegotiatedWithoutOpeningStorageOrProviders(t 
 	})
 	configuration := &EnhancementConfiguration{OK: true, Provider: "local", Model: "chosen-model", ModelSource: "llm.local.model", Providers: []string{"local", "anthropic"}}
 	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner, Configuration: configuration}}},
-		Request{ID: "hello", Op: OpHello},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
 		Request{ID: "configuration", Op: "work.enhancements.configuration"},
 		Request{ID: "empty", Op: "work.enhancements.configuration", Params: json.RawMessage(`{}`)},
 		Request{ID: "unknown", Op: "work.enhancements.configuration", Params: json.RawMessage(`{"provider":"other"}`)},
@@ -44,15 +44,15 @@ func TestEnhancementConfigurationIsNegotiatedWithoutOpeningStorageOrProviders(t 
 	if !responses[0].OK || !strings.Contains(string(responses[0].Result), `"work.enhancements.configuration"`) {
 		t.Fatal("configuration was not negotiated")
 	}
-	for _, response := range responses[1:3] {
+	for _, response := range responses[1:4] {
 		var got EnhancementConfiguration
 		if !response.OK || json.Unmarshal(response.Result, &got) != nil || got.Model != configuration.Model || got.ModelSource != configuration.ModelSource || len(got.Providers) != 2 {
 			t.Fatalf("configuration result: %+v", response)
 		}
 	}
-	for _, response := range responses[3:] {
+	for _, response := range responses[4:] {
 		if response.OK || response.Error == nil || response.Error.Code != "invalid_input" {
-			t.Fatalf("configuration accepted controls: %+v", response)
+			t.Fatalf("configuration accepted malformed input: %+v", response)
 		}
 	}
 	if providerCalls != 0 {
@@ -68,7 +68,7 @@ func TestWorkbenchHostProtocolReachesTheRealPersistentStore(t *testing.T) {
 	t.Cleanup(client.Close)
 	options := Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}}
 	responses := roundTrip(t, options,
-		Request{ID: "hello", Op: OpHello},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
 		Request{ID: "repo", Op: "work.repositories.put", Params: json.RawMessage(`{"request_id":"r","id":"repo","expected_revision":0,"name":"Manvi","identity_key":"clone:r"}`)},
 		Request{ID: "workspace", Op: "work.workspaces.put", Params: json.RawMessage(`{"request_id":"w","id":"ws","expected_revision":0,"name":"Devtools","repository_ids":["repo"]}`)},
 		Request{ID: "task", Op: "work.items.put", Params: json.RawMessage(`{"request_id":"t","id":"task","expected_revision":0,"title":"Fix startup lag","repository_ids":["repo"],"primary_repository_id":"repo"}`)},
@@ -101,7 +101,7 @@ func TestWorkbenchHostProtocolReachesTheRealPersistentStore(t *testing.T) {
 }
 
 func TestWorkbenchRequiresAnExplicitHostModule(t *testing.T) {
-	responses := roundTrip(t, Options{}, Request{ID: "hello", Op: OpHello}, Request{ID: "work", Op: "work.items.list"})
+	responses := roundTrip(t, Options{}, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)}, Request{ID: "work", Op: "work.items.list"})
 	if strings.Contains(string(responses[0].Result), `"work.items.list"`) || responses[1].OK {
 		t.Fatal("default server implicitly enabled profile mutations")
 	}

@@ -123,11 +123,11 @@ func (r *EnhancementRunner) record(ctx context.Context, id string) (enhancementR
 // Generate returns after claiming the attempt. Inference never occupies a
 // dispatch lane, so questions, cancellation and board reads can proceed.
 func (r *EnhancementRunner) Generate(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
-	if _, err := enhancementObject(raw, 4096, "id", "request_id", "expected_revision"); err != nil {
-		return nil, err
+	if len(raw) > 4096 {
+		return nil, errors.New("generation params exceed 4096 bytes")
 	}
 	var request generationRequest
-	if err := json.Unmarshal(raw, &request); err != nil {
+	if err := decodeWireParams(raw, &request); err != nil {
 		return nil, err
 	}
 	if request.ID == "" || request.RequestID == "" || request.ExpectedRevision < 1 {

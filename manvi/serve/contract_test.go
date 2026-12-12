@@ -92,7 +92,9 @@ var contractTypes = map[string]reflect.Type{
 	"SuggestResult":             reflect.TypeFor[SuggestResult](),
 	"OrganizeParams":            reflect.TypeFor[OrganizeParams](),
 	"OrganizeResult":            reflect.TypeFor[OrganizeResult](),
-	// The harness plane.
+	// The harness plane. PrepareParams and PrepareResult are the chat plane's
+	// existing shapes, declared here for the first time so that the optional
+	// harness_digest and prefix_moved fields are part of what a host mirrors.
 	"HarnessResolveParams": reflect.TypeFor[HarnessResolveParams](),
 	"HarnessResolveResult": reflect.TypeFor[HarnessResolveResult](),
 	// The ops of a socket-served server (`manvi serve --listen`): serve.status,

@@ -265,11 +265,7 @@ func TestHarnessResolveRefusesAMalformedRequest(t *testing.T) {
 		"inline missing":    map[string]any{"session_id": "s", "provider": "local", "spec": map[string]any{"kind": "inline"}},
 		"inline and name":   map[string]any{"session_id": "s", "provider": "local", "spec": map[string]any{"kind": "inline", "name": "other", "inline": json.RawMessage(goodSpec)}},
 		"inline on named":   map[string]any{"session_id": "s", "provider": "local", "spec": map[string]any{"kind": "named", "name": "registered", "inline": json.RawMessage(goodSpec)}},
-		// A field this build does not know could be a widening the host believes
-		// was applied, so it is refused, not dropped.
-		"unknown param":    map[string]any{"session_id": "s", "provider": "local", "tier": "frontier", "spec": map[string]any{"kind": "named", "name": "registered"}},
-		"unknown spec key": map[string]any{"session_id": "s", "provider": "local", "spec": map[string]any{"kind": "named", "name": "registered", "write_exceptions": []string{"**"}}},
-		"bad provider":     map[string]any{"session_id": "s", "provider": "../x", "spec": map[string]any{"kind": "named", "name": "registered"}},
+		"bad provider":      map[string]any{"session_id": "s", "provider": "../x", "spec": map[string]any{"kind": "named", "name": "registered"}},
 	}
 	for name, params := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -279,6 +275,18 @@ func TestHarnessResolveRefusesAMalformedRequest(t *testing.T) {
 			}
 			if resp.Error.Code != ErrBadRequest && resp.Error.Code != ErrBadRoot {
 				t.Fatalf("code = %s, want a bad request: %s", resp.Error.Code, resp.Error.Message)
+			}
+		})
+	}
+	// Unknown wire fields are ignored rather than refused per protocol.go.
+	for name, params := range map[string]any{
+		"unknown param":    map[string]any{"session_id": "s", "provider": "local", "tier": "frontier", "spec": map[string]any{"kind": "named", "name": "registered"}},
+		"unknown spec key": map[string]any{"session_id": "s", "provider": "local", "spec": map[string]any{"kind": "named", "name": "registered", "write_exceptions": []string{"**"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := resolveVia(t, r, params)
+			if !resp.OK {
+				t.Fatalf("unknown wire field refused: %+v", resp.Error)
 			}
 		})
 	}

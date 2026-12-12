@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -83,17 +82,16 @@ type AssistResult struct {
 	Redactions int `json:"redactions"`
 }
 
-// decodeAssistParams reads and validates the request. It is stricter than the
-// decoder every other op uses: an unknown or case-variant member, a duplicate
-// member, invalid UTF-8 (a raw byte or a lone surrogate escape) and trailing
-// content are all refused, because a prompt that was silently repaired is not
-// the prompt the host sent.
+// decodeAssistParams reads and validates the request. Unknown keys are ignored
+// per the wire protocol, while structural validation (case-sensitive matching,
+// duplicate member rejection, valid UTF-8 without lone surrogates, and no
+// trailing content) is enforced by decodeWireParams.
 func decodeAssistParams(raw []byte) (AssistParams, *Error) {
 	var params AssistParams
 	if len(raw) == 0 {
 		return params, badRequest("assist params are required")
 	}
-	if err := json.Unmarshal(raw, &params, json.RejectUnknownMembers(true)); err != nil {
+	if err := decodeWireParams(raw, &params); err != nil {
 		return params, badRequest("assist params: %v", err)
 	}
 	switch {

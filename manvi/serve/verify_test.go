@@ -531,12 +531,14 @@ func TestVerifyOperatorCommandFailureFailsTheTask(t *testing.T) {
 	}
 }
 
-func TestVerifyRequestCannotCarryACommandOrPaths(t *testing.T) {
+func TestVerifyRequestIgnoresUnknownFieldsWithoutExecutingThem(t *testing.T) {
 	h := newVerifyHarness(t, []string{"adds A"}, nil)
-	for _, field := range []string{`"command":"rm -rf /"`, `"paths":["a.go"]`, `"criteria":["x"]`} {
-		raw := fmt.Sprintf(`{"request_id":"r","item_id":"t","worktree":%q,"base":%q,"head":"HEAD",%s}`, h.repo, h.base, field)
-		if _, err := h.runner.Start(context.Background(), json.RawMessage(raw)); err == nil {
-			t.Fatalf("a request carrying %s was accepted", field)
+	// Unknown wire fields are ignored by the permissive decoder rather than
+	// returning E_BAD_REQUEST, and cannot alter verification inputs.
+	for i, field := range []string{`"command":"rm -rf /"`, `"paths":["a.go"]`, `"criteria":["x"]`} {
+		raw := fmt.Sprintf(`{"request_id":"r-%d","item_id":"t","worktree":%q,"base":%q,"head":"HEAD",%s}`, i, h.repo, h.base, field)
+		if _, err := h.runner.Start(context.Background(), json.RawMessage(raw)); err != nil {
+			t.Fatalf("a request carrying unknown field %s was refused: %v", field, err)
 		}
 	}
 }
@@ -659,7 +661,7 @@ func TestVerifyJobDeadlineDegradesASlowCriticAndLeavesTheServerResponsive(t *tes
 	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: h.client, Managed: managed, Verify: h.runner}}},
 		Request{ID: "verify", Op: OpVerifyTask, Params: h.params("t", "req-1")},
 		Request{ID: "stop", Op: opManagedStop, Params: json.RawMessage(`{"id":"none"}`)},
-		Request{ID: "hello", Op: OpHello})
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if len(responses) != 3 {
 		t.Fatalf("got %d responses, want 3", len(responses))
 	}

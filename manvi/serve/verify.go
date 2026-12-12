@@ -332,15 +332,7 @@ func decodeStrict(raw json.RawMessage, into any) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(into); err != nil {
-		return err
-	}
-	if decoder.More() {
-		return errors.New("trailing data after the request object")
-	}
-	return nil
+	return decodeWireParams(raw, into)
 }
 
 // Start validates and durably claims one verification, then runs it on a job

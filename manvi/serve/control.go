@@ -146,7 +146,7 @@ func (m ControlModule) Configure(r *Router) error {
 	return r.Register(OpServeStopAll, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		var p ServeStopAllParams
 		if len(raw) > 0 {
-			if e := strictParams(raw, OpServeStopAll, &p); e != nil {
+			if e := decodeParams(raw, OpServeStopAll, &p); e != nil {
 				return nil, e
 			}
 		}

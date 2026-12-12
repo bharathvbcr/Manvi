@@ -499,7 +499,7 @@ func TestSocketReplacesAStaleSocketButNeverALiveOne(t *testing.T) {
 	}
 	live := startSocketServer(t, SocketConfig{Path: path, Options: hostOpts()})
 	c := live.dial()
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the server on the replaced socket does not answer")
 	}
 
@@ -508,7 +508,7 @@ func TestSocketReplacesAStaleSocketButNeverALiveOne(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already being served") {
 		t.Fatalf("a live socket was taken over: %v", err)
 	}
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the first server stopped answering after the refused second")
 	}
 }
@@ -570,7 +570,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	mod := newHoldModule()
 	h := startSocketServer(t, SocketConfig{Options: Options{HardRules: true, Modules: []Module{mod}}})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the first client does not control")
 	}
 
@@ -619,7 +619,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	if !socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)).Controller {
 		t.Fatal("the new controller does not control")
 	}
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the new controller cannot send ops")
 	}
 	if !strings.Contains(h.log.String(), "took over") {
@@ -630,7 +630,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 func TestSocketWaitingClientHandlesOversizedAndEmptyLines(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the first client does not control")
 	}
 
@@ -687,13 +687,13 @@ func TestSocketWaitingClientHandlesOversizedAndEmptyLines(t *testing.T) {
 func TestSocketNewClientAfterTheControllerDisconnectedIsServedWithoutATakeover(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("no first controller")
 	}
 	a.close()
 	h.awaitNoController()
 	b := h.dial()
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the next client after a disconnect was not served")
 	}
 	// A takeover that finds the slot free claims it and says nobody was replaced.
@@ -731,7 +731,7 @@ func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) 
 	}
 	// Sending a normal request holds briefly until A drains, then auto-promotes
 	// B without redialing or calling serve.takeover.
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the queued client did not promote after the old controller drained")
 	}
 	if !mod.cancelled.Load() {
@@ -783,7 +783,7 @@ func TestSocketTakeoverIsRefusedRetryablyWhenTheOldControllerWillNotEnd(t *testi
 	if draining.Controller || !draining.HasController || draining.ControllerState != ControllerStateDraining || draining.WaitingClients != 1 {
 		t.Fatalf("status during stubborn drain: %+v", draining)
 	}
-	wantResponseCode(t, b.call(OpHello, nil), ErrControllerBusy)
+	wantResponseCode(t, b.call(OpHello, HelloParams{Protocol: ProtocolVersion}), ErrControllerBusy)
 	a.expectClosed()
 
 	// Once the stubborn request finishes, B promotes automatically without redialing.
@@ -795,7 +795,7 @@ func TestSocketTakeoverIsRefusedRetryablyWhenTheOldControllerWillNotEnd(t *testi
 	if !took.Controller || took.TookOver {
 		t.Fatalf("takeover after automatic promotion: %+v", took)
 	}
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the promoted controller cannot send ops")
 	}
 }
@@ -803,7 +803,7 @@ func TestSocketTakeoverIsRefusedRetryablyWhenTheOldControllerWillNotEnd(t *testi
 func TestSocketTwoTakeoversAtOnceLeaveExactlyOneController(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("no first controller")
 	}
 	b, c := h.dial(), h.dial()
@@ -835,7 +835,7 @@ func TestSocketTwoTakeoversAtOnceLeaveExactlyOneController(t *testing.T) {
 	}
 	working := 0
 	for _, client := range []*socketClient{b, c} {
-		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"hello"}` + "\n"))
+		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"hello","params":{"protocol":1}}` + "\n"))
 		if resp, err := client.read(3 * time.Second); err == nil && resp.ID == "probe" && resp.OK {
 			working++
 		}
@@ -970,11 +970,9 @@ func TestSocketStopAllEndsEveryJobAndSaysWhichEnded(t *testing.T) {
 	c := h.dial()
 
 	for name, params := range map[string]any{
-		"negative wait":   map[string]int{"wait_ms": -1},
-		"wait too long":   map[string]int{"wait_ms": int(maxStopAllWait.Milliseconds()) + 1},
-		"unknown member":  map[string]bool{"everything": true},
-		"not an object":   []int{1},
-		"trailing member": map[string]any{"wait_ms": 10, "x": nil},
+		"negative wait": map[string]int{"wait_ms": -1},
+		"wait too long": map[string]int{"wait_ms": int(maxStopAllWait.Milliseconds()) + 1},
+		"not an object": []int{1},
 	} {
 		if resp := c.call(OpServeStopAll, params); resp.OK || resp.Error.Code != ErrBadRequest {
 			t.Fatalf("%s was accepted: %+v", name, resp)
@@ -984,7 +982,8 @@ func TestSocketStopAllEndsEveryJobAndSaysWhichEnded(t *testing.T) {
 		t.Fatal("a refused stop_all stopped something")
 	}
 
-	res := socketResult[ServeStopAllResult](t, c.call(OpServeStopAll, map[string]int{"wait_ms": 5000}))
+	// Unknown additive fields are ignored per protocol.go.
+	res := socketResult[ServeStopAllResult](t, c.call(OpServeStopAll, map[string]any{"wait_ms": 5000, "extra_future_flag": true}))
 	if len(res.Stopped) != 1 || res.Stopped[0] != "run" || len(res.Pending) != 0 {
 		t.Fatalf("stop_all: %+v", res)
 	}
@@ -1277,14 +1276,14 @@ func TestSocketHandoverQueuePromotesInFIFOOrder(t *testing.T) {
 	if stCAfterA.Controller || stCAfterA.WaitingClients != 1 {
 		t.Fatalf("C should still be queued behind B: %+v", stCAfterA)
 	}
-	wantResponseCode(t, c.call(OpHello, nil), ErrControllerBusy)
+	wantResponseCode(t, c.call(OpHello, HelloParams{Protocol: ProtocolVersion}), ErrControllerBusy)
 
 	// B disconnects -> C promotes automatically.
 	b.close()
 	waitFor(t, "C to promote", func() bool {
 		return socketResult[ServeStatusResult](t, c.call(OpServeStatus, nil)).Controller
 	})
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("promoted C cannot send ops")
 	}
 	stCPromoted := socketResult[ServeStatusResult](t, c.call(OpServeStatus, nil))
@@ -1331,7 +1330,7 @@ func TestSocketTakeoverTimeoutPreservesFrontOfQueuePriority(t *testing.T) {
 	waitFor(t, "C to promote with takeover priority", func() bool {
 		return socketResult[ServeStatusResult](t, c.call(OpServeStatus, nil)).Controller
 	})
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("C cannot send ops after priority promotion")
 	}
 	if stB := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)); stB.Controller || stB.WaitingClients != 1 {
@@ -1343,7 +1342,7 @@ func TestSocketTakeoverTimeoutPreservesFrontOfQueuePriority(t *testing.T) {
 	waitFor(t, "B to promote after C leaves", func() bool {
 		return socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)).Controller
 	})
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("B cannot send ops after promoting")
 	}
 }
@@ -1352,7 +1351,7 @@ func TestSocketWaitingIdleClosesIdleQueuedConnection(t *testing.T) {
 	setForTest(t, &waitingIdle, 120*time.Millisecond)
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("A does not control")
 	}
 
@@ -1379,7 +1378,7 @@ func TestSocketZeroCrossConnectionResponseLeakage(t *testing.T) {
 
 	b := h.dial()
 	// B sends hello during disconnectGrace and promotes after A's lane drains.
-	resp := b.call(OpHello, nil)
+	resp := b.call(OpHello, HelloParams{Protocol: ProtocolVersion})
 	if !resp.OK {
 		t.Fatalf("B hello failed: %+v", resp.Error)
 	}
