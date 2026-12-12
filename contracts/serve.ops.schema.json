@@ -1638,6 +1638,15 @@
           "omitempty": true,
           "nullable": true
         },
+        "queue_action": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "resume",
+            "clear"
+          ]
+        },
         "queue_if_busy": {
           "type": "boolean",
           "required": false,
@@ -1669,6 +1678,31 @@
           "required": false,
           "omitempty": true
         },
+        "last_refusal": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "code": {
+              "type": "string",
+              "required": true
+            },
+            "message": {
+              "type": "string",
+              "required": true
+            },
+            "request_id": {
+              "type": "string",
+              "required": true
+            },
+            "retryable": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
         "max_turns": {
           "type": "integer",
           "required": true
@@ -1677,6 +1711,26 @@
           "type": "integer",
           "required": false,
           "omitempty": true
+        },
+        "queue_paused": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "queued_count": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "queued_request_ids": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
         },
         "repeated": {
           "type": "boolean",
@@ -3867,6 +3921,31 @@
               "required": false,
               "omitempty": true
             },
+            "last_refusal": {
+              "type": "object",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "fields": {
+                "code": {
+                  "type": "string",
+                  "required": true
+                },
+                "message": {
+                  "type": "string",
+                  "required": true
+                },
+                "request_id": {
+                  "type": "string",
+                  "required": true
+                },
+                "retryable": {
+                  "type": "boolean",
+                  "required": false,
+                  "omitempty": true
+                }
+              }
+            },
             "max_turns": {
               "type": "integer",
               "required": true
@@ -3875,6 +3954,26 @@
               "type": "integer",
               "required": false,
               "omitempty": true
+            },
+            "queue_paused": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
+            "queued_count": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "queued_request_ids": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
             },
             "repeated": {
               "type": "boolean",
@@ -3994,6 +4093,31 @@
                     "required": false,
                     "omitempty": true
                   },
+                  "last_refusal": {
+                    "type": "object",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "fields": {
+                      "code": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "message": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "request_id": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "retryable": {
+                        "type": "boolean",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  },
                   "max_turns": {
                     "type": "integer",
                     "required": true
@@ -4002,6 +4126,26 @@
                     "type": "integer",
                     "required": false,
                     "omitempty": true
+                  },
+                  "queue_paused": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "queued_count": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "queued_request_ids": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
                   },
                   "repeated": {
                     "type": "boolean",
