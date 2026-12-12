@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -56,7 +55,7 @@ func zadvCritic(t *testing.T, posture string, provider llm.Provider, model strin
 	}
 	runner.attach(subAgentConfig{
 		provider: provider, models: models, model: model, registry: pipeline, native: native,
-		systemPrompt: "parent", meter: &subAgentMeter{},
+		systemPrompt: "parent", meter: &subAgentMeter{}, hostExtensions: extra,
 	})
 	def, ok := agents.NewRegistry().Get(criticRoleName)
 	if !ok {
@@ -182,18 +181,22 @@ func TestZadv_w24vb_MergedParentToolsAreNotWorktreeRootedReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := runtime.runner.cfg
-	parentGate := cfg.native.Gate()
-	wtGate := &gate.Gate{Flags: parentGate.Flags, Ledger: parentGate.Ledger, Root: repo, Subsystems: parentGate.Subsystems, Matcher: parentGate.Matcher}
-	wtNative, err := cfg.native.ForWorktree(repo, wtGate, warmMapClient(repo), grepClient(repo))
+	shared := harnessSharedFor(pipeline, cfg.native)
+	if shared == nil {
+		t.Fatal("parent pipeline has no harness factory context")
+	}
+	wtGate := cfg.native.Gate().NewChild(repo, "verify-critic")
+	wh, err := bootWorkspaceHarness(workspaceHarnessOpts{
+		root:   repo,
+		gate:   wtGate,
+		shared: shared,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rooted := pipeline.CloneEmpty()
-	if err := wtNative.Register(rooted); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { _ = wh.core.plugins.Close() })
 	have := map[string]bool{}
-	for _, s := range rooted.Schemas() {
+	for _, s := range wh.pipeline.Schemas() {
 		have[s.Name] = true
 	}
 	var merged []string
