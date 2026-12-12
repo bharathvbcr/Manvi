@@ -61,8 +61,12 @@ type Runner struct {
 	// terminal mode restoration before Stop runs.
 	editors sync.WaitGroup
 
-	mu      sync.Mutex
-	cancels map[string]context.CancelFunc
+	mu       sync.Mutex
+	cancels  map[string]context.CancelFunc
+	turnDone map[string]chan struct{}
+	// closeDrainTimeout overrides turnDrainTimeout for EffectCloseSession when
+	// set (used by tests).
+	closeDrainTimeout time.Duration
 	// savedStderr and stderrWriter hold the capture installed for the run.
 	savedStderr  *os.File
 	stderrWriter *os.File
@@ -98,13 +102,14 @@ func New(cfg Config) (*Runner, error) {
 	}
 	th := PickTheme(t.Profile(), t.Unicode())
 	return &Runner{
-		cfg:     cfg,
-		term:    t,
-		app:     newAppFor(th, cfg.Host, t),
-		actions: make(chan Action, 512),
-		cancels: map[string]context.CancelFunc{},
-		done:    make(chan struct{}),
-		focused: true,
+		cfg:      cfg,
+		term:     t,
+		app:      newAppFor(th, cfg.Host, t),
+		actions:  make(chan Action, 512),
+		cancels:  map[string]context.CancelFunc{},
+		turnDone: map[string]chan struct{}{},
+		done:     make(chan struct{}),
+		focused:  true,
 	}, nil
 }
 
@@ -249,6 +254,9 @@ func (r *Runner) Busy(exclude string) []string {
 const (
 	minFrame = 8 * time.Millisecond
 	tickRate = 100 * time.Millisecond
+	// maxActionDrain bounds how many queued harness actions the UI loop drains
+	// per iteration before yielding to terminal input and frame painting.
+	maxActionDrain = 64
 )
 
 // Run drives the UI until the operator quits or ctx is cancelled.
@@ -352,6 +360,33 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 		}
 	}()
 
+	handleInput := func(ev input.Event, ok bool) (done bool, retErr error) {
+		if !ok {
+			return true, nil
+		}
+		if e, isErr := ev.(input.Error); isErr {
+			if errors.Is(e.Err, io.EOF) {
+				return true, nil
+			}
+			return true, e.Err
+		}
+		moved := false
+		for _, act := range actionsFor(ev) {
+			if m, ok := act.(ActionMotion); ok {
+				if m.X == lastMotionX && m.Y == lastMotionY && m.Button == lastMotionB {
+					continue
+				}
+				lastMotionX, lastMotionY, lastMotionB = m.X, m.Y, m.Button
+			}
+			r.apply(ctx, act)
+			moved = true
+		}
+		if moved {
+			dirty = true
+		}
+		return false, nil
+	}
+
 	for !r.app.Quitting() {
 		var readerEvents <-chan input.Event
 		if r.reader != nil && !r.ttyPaused {
@@ -359,28 +394,8 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 		}
 		select {
 		case ev, ok := <-readerEvents:
-			if !ok {
-				return nil
-			}
-			if e, isErr := ev.(input.Error); isErr {
-				if errors.Is(e.Err, io.EOF) {
-					return nil
-				}
-				return e.Err
-			}
-			moved := false
-			for _, act := range actionsFor(ev) {
-				if m, ok := act.(ActionMotion); ok {
-					if m.X == lastMotionX && m.Y == lastMotionY && m.Button == lastMotionB {
-						continue
-					}
-					lastMotionX, lastMotionY, lastMotionB = m.X, m.Y, m.Button
-				}
-				r.apply(ctx, act)
-				moved = true
-			}
-			if moved {
-				dirty = true
+			if done, err := handleInput(ev, ok); done {
+				return err
 			}
 
 		case act := <-r.actions:
@@ -413,15 +428,17 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 		if !dirty {
 			continue
 		}
-		// Coalesce: drain whatever else is already queued before painting, so a
-		// burst of streamed text becomes one frame rather than one per delta.
-		drained := true
-		for drained {
-			select {
-			case act := <-r.actions:
-				r.apply(ctx, act)
-			default:
-				drained = false
+		// Coalesce: drain up to maxActionDrain queued actions before painting,
+		// yielding immediately if terminal input arrives so event bursts never
+		// starve Ctrl+C or freeze frame updates.
+		if r.reader != nil && !r.ttyPaused {
+			readerEvents = r.reader.Events()
+		} else {
+			readerEvents = nil
+		}
+		if ev, ok, hasInput := r.drainActions(ctx, readerEvents); hasInput {
+			if done, err := handleInput(ev, ok); done {
+				return err
 			}
 		}
 
@@ -436,6 +453,41 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 		dirty = false
 	}
 	return nil
+}
+
+// drainActions drains up to maxActionDrain queued actions from r.actions,
+// checking readerEvents non-blockingly so terminal input (such as Ctrl+C) is
+// never starved by a sustained burst of harness events.
+func (r *Runner) drainActions(
+	ctx context.Context,
+	readerEvents <-chan input.Event,
+) (ev input.Event, ok bool, hasInput bool) {
+	for range maxActionDrain {
+		if r.app != nil && r.app.Quitting() {
+			return nil, false, false
+		}
+		if readerEvents != nil && !r.ttyPaused {
+			select {
+			case ev, ok = <-readerEvents:
+				return ev, ok, true
+			default:
+			}
+		}
+		select {
+		case act := <-r.actions:
+			r.apply(ctx, act)
+		default:
+			return nil, false, false
+		}
+	}
+	if readerEvents != nil && !r.ttyPaused {
+		select {
+		case ev, ok = <-readerEvents:
+			return ev, ok, true
+		default:
+		}
+	}
+	return nil, false, false
 }
 
 // clean prepares untrusted text for the frame: credential values removed,
@@ -789,6 +841,17 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 		}
 		r.cfg.Host.Cancel(t.SessionID)
 
+	case EffectForceStop:
+		r.mu.Lock()
+		cancel := r.cancels[t.SessionID]
+		delete(r.cancels, t.SessionID)
+		delete(r.turnDone, t.SessionID)
+		r.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		r.cfg.Host.Cancel(t.SessionID)
+
 	case EffectDecide:
 		// The channel is buffered by the sender, so this never blocks the loop.
 		select {
@@ -808,12 +871,37 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 
 	case EffectCloseSession:
 		go func() {
+			r.mu.Lock()
+			cancel := r.cancels[t.SessionID]
+			done := r.turnDone[t.SessionID]
+			r.mu.Unlock()
+			if cancel != nil {
+				cancel()
+				r.cfg.Host.Cancel(t.SessionID)
+			}
+			if done != nil {
+				timeout := r.closeDrainTimeout
+				if timeout <= 0 {
+					timeout = turnDrainTimeout
+				}
+				timer := time.NewTimer(timeout)
+				select {
+				case <-done:
+					timer.Stop()
+				case <-timer.C:
+					r.post(ActionNotice{
+						SessionID: t.SessionID,
+						Text:      "closing session timed out waiting for running turn to stop",
+						Status:    StatusWarn,
+					})
+				}
+			}
 			// A session's teardown runs on a fresh context. Cancelling the work
 			// is exactly what strands the lease it holds, and the release is the
 			// call that undoes that damage — it cannot be made on the context
 			// that was just cancelled.
-			releaseCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
+			releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer releaseCancel()
 			if err := r.cfg.Host.CloseSession(releaseCtx, t.SessionID); err != nil {
 				r.post(ActionNotice{
 					SessionID: t.SessionID,
@@ -902,7 +990,14 @@ func (actionRemoveSession) action() {}
 // startTurn runs work for a session, reporting start and end as actions.
 func (r *Runner) startTurn(parent context.Context, sessionID string, work func(context.Context) error) {
 	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
 	r.mu.Lock()
+	if r.cancels == nil {
+		r.cancels = map[string]context.CancelFunc{}
+	}
+	if r.turnDone == nil {
+		r.turnDone = map[string]chan struct{}{}
+	}
 	if prev := r.cancels[sessionID]; prev != nil {
 		// One turn per session. Two would interleave their writes into one
 		// session log, and that log is the only thing the model's history is
@@ -922,24 +1017,37 @@ func (r *Runner) startTurn(parent context.Context, sessionID string, work func(c
 		return
 	}
 	r.cancels[sessionID] = cancel
+	r.turnDone[sessionID] = done
 	r.mu.Unlock()
 
 	r.loopPost(ActionTurnStarted{SessionID: sessionID})
 	r.turns.Add(1)
 	go func() {
 		defer r.turns.Done()
+		defer close(done)
 		defer func() {
 			r.mu.Lock()
-			delete(r.cancels, sessionID)
+			if r.turnDone[sessionID] == done {
+				delete(r.cancels, sessionID)
+				delete(r.turnDone, sessionID)
+			}
 			r.mu.Unlock()
 			cancel()
 		}()
 		err := r.guardTurn(ctx, work)
-		if errors.Is(err, context.Canceled) {
+		canceled := errors.Is(err, context.Canceled)
+		if canceled {
 			// A cancel the operator asked for is not a failure to report as one.
 			err = nil
+		} else if err == nil && errors.Is(ctx.Err(), context.Canceled) {
+			canceled = true
 		}
-		r.post(ActionTurnEnded{SessionID: sessionID, Err: err})
+		r.mu.Lock()
+		active := r.turnDone[sessionID] == done
+		r.mu.Unlock()
+		if active {
+			r.post(ActionTurnEnded{SessionID: sessionID, Err: err, Canceled: canceled})
+		}
 	}()
 }
 

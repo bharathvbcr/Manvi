@@ -75,6 +75,7 @@ const (
 	CmdDeleteToStart
 	CmdDeleteToEnd
 	CmdClearDraft
+	CmdClearQueue
 	CmdExpandPaste
 	CmdYank
 	CmdUndo
@@ -127,7 +128,7 @@ type Binding struct {
 // and implements it in another documents keys it does not have.
 var bindings = []Binding{
 	// Overlays first.
-	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxOverlay, Label: "close", Hint: true},
+	{Keys: []string{"esc", "ctrl+c"}, Cmd: CmdDismiss, Ctx: CtxOverlay, Label: "close", Hint: true},
 	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxOverlay, Label: "select", Hint: true},
 	{Keys: []string{"down", "ctrl+n"}, Cmd: CmdNextItem, Ctx: CtxOverlay, Label: "next"},
 	{Keys: []string{"up", "ctrl+p"}, Cmd: CmdPrevItem, Ctx: CtxOverlay, Label: "prev"},
@@ -245,6 +246,7 @@ var bindings = []Binding{
 	// to interrupt a turn, and a harness that exits on it loses the transcript
 	// of whatever the operator was trying to stop.
 	{Keys: []string{"ctrl+c"}, Cmd: CmdCancel, Ctx: CtxGlobal, Label: "cancel turn"},
+	{Keys: []string{"alt+k"}, Cmd: CmdClearQueue, Ctx: CtxGlobal, Label: "clear queue"},
 	{Keys: []string{"tab"}, Cmd: CmdFocusToggle, Ctx: CtxGlobal, Label: "focus", Hint: true},
 	{Keys: []string{"ctrl+p"}, Cmd: CmdPalette, Ctx: CtxGlobal, Label: "commands", Hint: true},
 	{Keys: []string{"f1", "ctrl+x"}, Cmd: CmdHelp, Ctx: CtxGlobal, Label: "keys"},
@@ -534,6 +536,8 @@ func (a *App) key(binding string) []Effect {
 		return nil
 	case CmdClearDraft:
 		return a.clearDraft()
+	case CmdClearQueue:
+		return a.clearQueue()
 	case CmdCopy:
 		if v := a.Current(); v != nil {
 			if ctx == CtxInspector && v.Inspector != nil {
