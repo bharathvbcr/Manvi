@@ -131,6 +131,9 @@ func TestWorktreeChildWithoutSkillsOmitsLoadSkillButKeepsHostTools(t *testing.T)
 	}
 
 	runner, _ := harnessFor(pipeline)
+	if runner == nil {
+		t.Fatal("nativeTools did not attach subAgentRunner")
+	}
 	provider := &scriptProvider{calls: [][2]string{
 		{"custom_host_probe", `{}`},
 		{"devcouncil_load_skill", `{"name":"parent-only"}`},
@@ -202,6 +205,9 @@ func TestWorktreeChildGateDenialReportsToParentGateStrict(t *testing.T) {
 	}
 
 	runner, _ := harnessFor(pipeline)
+	if runner == nil {
+		t.Fatal("nativeTools did not attach subAgentRunner")
+	}
 	provider := &scriptProvider{calls: [][2]string{
 		{"devcouncil_write_file", `{"path":".env","content":"SECRET=1\n"}`},
 	}}

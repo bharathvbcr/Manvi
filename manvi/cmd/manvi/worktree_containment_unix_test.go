@@ -89,7 +89,7 @@ func buildWTMCPStub(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(dir, "wt-mcp-stub")
-		if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil {
 			wtMCPStubErr = fmt.Errorf("build wt-mcp-stub: %w\n%s", err, out)
 			return
 		}
@@ -240,6 +240,9 @@ func TestWorktreeChildMCPRunsAtWorktreeRootAndClosesOnExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	disRunner, _ := harnessFor(disPipeline)
+	if disRunner == nil {
+		t.Fatal("nativeTools did not attach subAgentRunner")
+	}
 	disProvider := &scriptProvider{calls: [][2]string{
 		{"mcp_list_tools", `{"server_name":"wtprobe"}`},
 	}}
