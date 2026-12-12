@@ -128,11 +128,11 @@ type contractOpSpec struct {
 	Passthrough string `json:"passthrough,omitempty"`
 }
 
-// contractOperations maps every Go-owned operation (all 9 always ops and all 30
+// contractOperations maps every Go-owned operation (all 10 always ops and all 30
 // Go-owned optional ops) to its parameter and result types. The remaining 58
 // passthrough work.* ops are added dynamically from store.WorkbenchMethods().
 var contractOperations = map[string]contractOpSpec{
-	// Always ops (9).
+	// Always ops (10).
 	OpHello:              {Params: "HelloParams", Result: "HelloResult"},
 	OpPolicyCheckFile:    {Params: "FileCheckParams", Result: "PolicyDecision"},
 	OpPolicyCheckCommand: {Params: "CommandCheckParams", Result: "PolicyDecision"},
@@ -1128,9 +1128,9 @@ func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
 		}
 	}
 
-	// All 9 always ops must have non-passthrough schemas.
-	if len(committed.Ops.Always) != 9 {
-		t.Errorf("ops.always count = %d, want 9: %v", len(committed.Ops.Always), committed.Ops.Always)
+	// All 10 always ops must have non-passthrough schemas.
+	if len(committed.Ops.Always) != 10 {
+		t.Errorf("ops.always count = %d, want 10: %v", len(committed.Ops.Always), committed.Ops.Always)
 	}
 	for _, op := range committed.Ops.Always {
 		spec, ok := committed.Operations[op]
