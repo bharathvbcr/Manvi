@@ -1115,7 +1115,6 @@ func TestStdioServerDoesNotServeTheSocketOps(t *testing.T) {
 	}
 }
 
-<<<<<<< HEAD
 func TestSocketPersistentStateSurvivesDisconnectAndTakeover(t *testing.T) {
 	stub := newCountingStub(t, "qwen3:8b")
 	repoDir := t.TempDir()
@@ -1386,7 +1385,7 @@ func TestSocketZeroCrossConnectionResponseLeakage(t *testing.T) {
 	// No stray response from A's cancelled test.hold may appear on B's socket.
 	b.expectSilence(120 * time.Millisecond)
 }
-=======
+
 func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
 	// Case 1: server is already closing before takeover acquires the slot.
 	s := &SocketServer{closing: true}
@@ -1433,4 +1432,3 @@ func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
 		t.Fatalf("takeover when closing mid-wait = %+v, want non-retryable %s", e, ErrControllerBusy)
 	}
 }
->>>>>>> refs/remotes/pr/173
