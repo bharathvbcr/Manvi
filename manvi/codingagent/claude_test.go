@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1273,4 +1274,57 @@ func TestClaudeSandboxEffectiveAndSingleOwnerCoordination(t *testing.T) {
 			t.Fatalf("unexpected container sandbox: %+v", eff.Sandbox)
 		}
 	})
+}
+
+func TestClaudeExecutionCapsDefaultsOverridesAndValidation(t *testing.T) {
+	defaults := claudeArgs("manual", "session-caps")
+	joined := strings.Join(defaults, " ")
+	if !strings.Contains(joined, "--max-turns 50") {
+		t.Fatalf("expected default --max-turns 50 in %q", joined)
+	}
+	if !strings.Contains(joined, "--max-budget-usd 10.00") {
+		t.Fatalf("expected default --max-budget-usd 10.00 in %q", joined)
+	}
+
+	// Custom valid overrides replace defaults cleanly.
+	overridden, err := claudeArgsWithCaps("manual", "session-caps", 25, 4.5)
+	if err != nil {
+		t.Fatalf("claudeArgsWithCaps valid override failed: %v", err)
+	}
+	joinedOverride := strings.Join(overridden, " ")
+	if !strings.Contains(joinedOverride, "--max-turns 25") || !strings.Contains(joinedOverride, "--max-budget-usd 4.50") {
+		t.Fatalf("expected overridden caps in %q", joinedOverride)
+	}
+	if strings.Contains(joinedOverride, "--max-turns 50") || strings.Contains(joinedOverride, "--max-budget-usd 10.00") {
+		t.Fatalf("default caps leaked alongside overrides: %q", joinedOverride)
+	}
+
+	// Flags are always placed before `--` separator.
+	withSep := applyClaudeCapArgs([]string{"--permission-mode", "manual", "--", "fix the bug"}, 12, 2.25)
+	sepIdx := slices.Index(withSep, "--")
+	turnsIdx := slices.Index(withSep, "--max-turns")
+	budgetIdx := slices.Index(withSep, "--max-budget-usd")
+	if sepIdx < 0 || turnsIdx < 0 || budgetIdx < 0 || turnsIdx > sepIdx || budgetIdx > sepIdx {
+		t.Fatalf("cap flags must precede `--`: %v", withSep)
+	}
+
+	// Invalid overrides are rejected.
+	for _, tc := range []struct {
+		name   string
+		turns  int
+		budget float64
+	}{
+		{name: "negative turns", turns: -1, budget: 0},
+		{name: "turns above upper bound", turns: MaxClaudeTurnsBound + 1, budget: 0},
+		{name: "negative budget", turns: 0, budget: -0.5},
+		{name: "budget above upper bound", turns: 0, budget: MaxClaudeBudgetUSDBound + 0.01},
+		{name: "NaN budget", turns: 0, budget: math.NaN()},
+		{name: "Inf budget", turns: 0, budget: math.Inf(1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := claudeArgsWithCaps("manual", "session-caps", tc.turns, tc.budget); err == nil {
+				t.Fatalf("expected error for %s (turns=%d, budget=%v)", tc.name, tc.turns, tc.budget)
+			}
+		})
+	}
 }
