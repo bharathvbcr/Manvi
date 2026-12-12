@@ -23,6 +23,12 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- The rigor verifier client refuses planned paths containing a line break
+  (they would be split into two patterns), no longer echoes the verifier's raw
+  stdout on a parse failure (byte count only), caps the stderr it does echo at
+  512 bytes on a UTF-8 boundary, and the degradation line names every gate the
+  client owns (`assert_free_test`, `skipped_test` and `substance` were missing).
+
 - The write-impact summary after `devcouncil_write_file`/`patch_file` now carries
   the index's completeness caveats (`walk_incomplete`, unresolved namesake
   candidates, index coverage gaps) with or without callers, so a call-blind
