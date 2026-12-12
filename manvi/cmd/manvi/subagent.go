@@ -651,18 +651,10 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 			_ = wtMap.Close()
 			return childTurn{}, fmt.Errorf("sub-agent %q could not register isolated worktree tools: %w", req.Label, err)
 		}
-		nativeToolsList := cfg.native.Tools()
-		nativeNames := make(map[string]bool, len(nativeToolsList))
-		for _, t := range nativeToolsList {
-			nativeNames[t.Schema.Name] = true
-		}
-		reRooted.MergeMissingFromExcluding(cfg.registry, nativeNames)
+		reRooted.MergeMissingFrom(cfg.registry)
 		reRooted.CopyModeFrom(cfg.registry)
 		baseRegistry = reRooted
-		cleanup = func() {
-			parentGate.MergeFrom(wtGate)
-			_ = wtMap.Close()
-		}
+		cleanup = func() { _ = wtMap.Close() }
 	}
 
 	registry := baseRegistry.Subset(floor)
