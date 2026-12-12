@@ -23,6 +23,27 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- `serve` assist and enhancement results no longer trust a raw `stop` at the
+  output cap: an answer that used its whole output bound is flagged truncated
+  (and refused where truncation is not allowed), the same rule the OpenAI-
+  compatible stream uses, now shared as `llm.HitOutputCap`.
+
+- A cancelled request no longer keeps serving a stream it already buffered. The
+  transport rechecks the context after the accept callback (so a cancelled
+  attempt is not recorded as accepted), `transport.SSE` can be bound to a
+  context, and the Anthropic, OpenAI-compatible and Gemini decoders report the
+  context's error from `Next` and `Response` instead of draining buffered
+  frames.
+
+- A Gemini interaction that ends `failed` or `cancelled` now keeps the usage
+  it reported, and the stream answers `UsageSoFar`, so a spend-capped run
+  charges what the interaction consumed instead of the worst-case reservation.
+
+- A cold stale-span scan of a session log no longer decodes image payloads:
+  it reads only the call id of each tool result and skips user messages after
+  checking they parse, so a computer-use session's first refresh after an edit
+  stops allocating megabytes of image data.
+
 - Compaction planning and server-side overflow checks now project history
   through the same read-only wire filters as request assembly (stripping
   non-replayable reasoning blocks, stale reasoning, and uncarried
