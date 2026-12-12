@@ -187,8 +187,16 @@ func (s *Server) governanceStatus(raw json.RawMessage) (any, *Error) {
 // could authorise — a write to .env, a path outside the root, a force push
 // over a protected branch — and those are the rules the host is embedding the
 // gate *for*. A Warn already allows and is passed through with its note.
+//
+// Remote pull-request mutations (`gh pr merge` and `gh pr close`) are never
+// demoted under PostureHost: an embedding host must explicitly authorise them
+// through its allowlist rather than letting soft `command.not_allowed` denials
+// turn into allows.
 func (p Posture) demote(d policy.Decision, reason string) policy.Decision {
 	if p != PostureHost || d.Action != policy.Deny || d.Severity != policy.Soft {
+		return d
+	}
+	if d.Rule == policy.RuleCommandNotAllowed && isRemotePRMutationCommand(d.Target) {
 		return d
 	}
 	demoted := d
@@ -208,6 +216,272 @@ func (p Posture) commandAllowlistDefault() string {
 		return "enforce"
 	}
 	return "demote"
+}
+
+// isRemotePRMutationCommand reports whether any shell clause (or command
+// substitution inside it) invokes `gh pr merge` or `gh pr close`.
+func isRemotePRMutationCommand(command string) bool {
+	for _, clause := range splitShellClauses(command) {
+		if clauseInvokesRemotePRMutation(clause) {
+			return true
+		}
+	}
+	for _, sub := range extractCommandSubstitutions(command) {
+		if isRemotePRMutationCommand(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractCommandSubstitutions returns the inner text of unquoted or
+// double-quoted `$(...)` and backtick command substitutions.
+func extractCommandSubstitutions(command string) []string {
+	var subs []string
+	runes := []rune(command)
+	var quote rune
+	escaped := false
+
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote == '\'' {
+			if r == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		if r == '\'' && quote == 0 {
+			quote = '\''
+			continue
+		}
+		if r == '"' {
+			if quote == '"' {
+				quote = 0
+			} else {
+				quote = '"'
+			}
+			continue
+		}
+		if r == '$' && i+1 < len(runes) && runes[i+1] == '(' {
+			start := i + 2
+			depth := 1
+			j := start
+			subEsc := false
+			var subQuote rune
+			for j < len(runes) && depth > 0 {
+				c := runes[j]
+				if subEsc {
+					subEsc = false
+					j++
+					continue
+				}
+				if subQuote != 0 {
+					if c == '\\' && subQuote == '"' {
+						subEsc = true
+					} else if c == subQuote {
+						subQuote = 0
+					}
+					j++
+					continue
+				}
+				switch c {
+				case '\\':
+					subEsc = true
+				case '\'', '"':
+					subQuote = c
+				case '(':
+					depth++
+				case ')':
+					depth--
+				}
+				j++
+			}
+			if depth == 0 {
+				subs = append(subs, string(runes[start:j-1]))
+				i = j - 1
+			} else {
+				subs = append(subs, string(runes[start:]))
+				break
+			}
+			continue
+		}
+		if r == '`' {
+			start := i + 1
+			j := start
+			subEsc := false
+			for j < len(runes) {
+				c := runes[j]
+				if subEsc {
+					subEsc = false
+					j++
+					continue
+				}
+				if c == '\\' {
+					subEsc = true
+					j++
+					continue
+				}
+				if c == '`' {
+					break
+				}
+				j++
+			}
+			if j < len(runes) {
+				subs = append(subs, string(runes[start:j]))
+				i = j
+			} else {
+				subs = append(subs, string(runes[start:]))
+				break
+			}
+		}
+	}
+	return subs
+}
+
+// splitShellClauses splits a command line on unquoted shell clause separators
+// (`;`, `&&`, `||`, `|`, and newlines).
+func splitShellClauses(command string) [][]string {
+	var clauses [][]string
+	var current []string
+	var tok strings.Builder
+	var quote rune
+	escaped := false
+
+	flushTok := func() {
+		if tok.Len() > 0 {
+			current = append(current, tok.String())
+			tok.Reset()
+		}
+	}
+	flushClause := func() {
+		flushTok()
+		if len(current) > 0 {
+			clauses = append(clauses, current)
+			current = nil
+		}
+	}
+
+	runes := []rune(command)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if escaped {
+			tok.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if r == '\\' && quote == '"' {
+				escaped = true
+				continue
+			}
+			if r == quote {
+				quote = 0
+				continue
+			}
+			tok.WriteRune(r)
+			continue
+		}
+		switch r {
+		case '\\':
+			escaped = true
+		case '\'', '"':
+			quote = r
+		case ' ', '\t', '\r':
+			flushTok()
+		case ';', '\n':
+			flushClause()
+		case '&':
+			if i+1 < len(runes) && runes[i+1] == '&' {
+				flushClause()
+				i++
+			} else {
+				flushClause()
+			}
+		case '|':
+			flushClause()
+			if i+1 < len(runes) && runes[i+1] == '|' {
+				i++
+			}
+		default:
+			tok.WriteRune(r)
+		}
+	}
+	flushClause()
+	return clauses
+}
+
+func clauseInvokesRemotePRMutation(tokens []string) bool {
+	i := 0
+	for i < len(tokens) {
+		t := tokens[i]
+		if isEnvAssignment(t) {
+			i++
+			continue
+		}
+		base := commandBasename(t)
+		if base == "env" {
+			i++
+			for i < len(tokens) && (strings.HasPrefix(tokens[i], "-") || isEnvAssignment(tokens[i])) {
+				i++
+			}
+			continue
+		}
+		if base == "command" {
+			i++
+			for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if i+2 >= len(tokens) {
+		return false
+	}
+	prog := commandBasename(tokens[i])
+	if prog != "gh" && prog != "gh.exe" {
+		return false
+	}
+	if tokens[i+1] != "pr" {
+		return false
+	}
+	sub := tokens[i+2]
+	return sub == "merge" || sub == "close"
+}
+
+func isEnvAssignment(token string) bool {
+	eq := strings.IndexByte(token, '=')
+	if eq <= 0 {
+		return false
+	}
+	for idx := 0; idx < eq; idx++ {
+		c := token[idx]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if idx == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func commandBasename(token string) string {
+	idx := strings.LastIndexAny(token, `/\`)
+	if idx >= 0 {
+		token = token[idx+1:]
+	}
+	return strings.ToLower(token)
 }
 
 // FileCheckParams is one file-write evaluation.
