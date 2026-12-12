@@ -255,6 +255,9 @@ type Config struct {
 	Provider llm.Provider
 	Registry *llm.Registry
 	Model    string
+	// MaxMalformedRetries bounds consecutive steps that emit only malformed
+	// tool calls (no valid tool calls). Zero uses DefaultMaxMalformedRetries.
+	MaxMalformedRetries int
 	// Effort is the reasoning tier a turn *starts* at. It is not necessarily
 	// the tier every request carries: see EffortCeiling.
 	Effort string
@@ -458,6 +461,12 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	}
 	if cfg.MaxSteps <= 0 {
 		return nil, errors.New("agent: MaxSteps must be positive; an unbounded turn is not a turn")
+	}
+	if cfg.MaxMalformedRetries < 0 {
+		return nil, errors.New("agent: MaxMalformedRetries must not be negative")
+	}
+	if cfg.MaxMalformedRetries == 0 {
+		cfg.MaxMalformedRetries = DefaultMaxMalformedRetries
 	}
 	if !serialLookupModes[cfg.SerialLookups] {
 		return nil, fmt.Errorf("agent: SerialLookups %q is not off, note or refuse", cfg.SerialLookups)
@@ -1211,7 +1220,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		// discarded every completed step of the turn with it.
 		if len(response.Malformed) > 0 {
 			out.Malformed += len(response.Malformed)
-			if len(calls) == 0 && malformedStreak >= maxMalformedRetries {
+			if len(calls) == 0 && malformedStreak >= l.cfg.MaxMalformedRetries {
 				out.MalformedExhausted = true
 				if err := l.recordMalformedEvents(response); err != nil {
 					return out, err
@@ -2242,7 +2251,12 @@ const maxPauses = 4
 
 // maxMalformedRetries bounds how many consecutive malformed-only steps a turn
 // will retry before stopping early.
-const maxMalformedRetries = 3
+const maxMalformedRetries = DefaultMaxMalformedRetries
+
+// DefaultMaxMalformedRetries is how many consecutive malformed-only steps a
+// turn tolerates before terminating with Outcome.MalformedExhausted; it is what
+// Config.MaxMalformedRetries means when left at zero.
+const DefaultMaxMalformedRetries = 3
 
 // isNullResponse reports a response the server completed having generated
 // nothing: no text, no tool call (valid or malformed), and no output tokens.
