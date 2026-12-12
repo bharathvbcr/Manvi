@@ -881,10 +881,7 @@ func (l *Loop) reportMalformed(response llm.Response) error {
 }
 
 func (l *Loop) schemas() []llm.ToolSchema {
-	if l.cfg.ChatOnly {
-		return nil
-	}
-	if l.tools == nil {
+	if l.cfg.ChatOnly || l.tools == nil {
 		return nil
 	}
 	if l.tools.IsDynamic() {
@@ -898,6 +895,17 @@ func (l *Loop) schemas() []llm.ToolSchema {
 		default:
 			return l.tools.ActiveSchemas()
 		}
+	}
+	return l.declarableSchemas()
+}
+
+// declarableSchemas returns every tool schema this loop's filters permit,
+// including tools that are currently inactive in dynamic mode. Wire frames
+// declare this set up front so mid-turn activation can widen the offered set
+// via notices without mutating top-level tools.
+func (l *Loop) declarableSchemas() []llm.ToolSchema {
+	if l.cfg.ChatOnly || l.tools == nil {
+		return nil
 	}
 	switch {
 	case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
