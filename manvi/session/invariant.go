@@ -70,6 +70,11 @@ func AssertModelVisible(log *Log, request []llm.Message) error {
 			} else {
 				lastErr = err
 			}
+			if end, ok := matchCoalescedUser(derived, at, sent); ok {
+				at = end
+				matched = true
+				break
+			}
 			at++
 		}
 		if !matched {
@@ -91,6 +96,74 @@ func AssertModelVisible(log *Log, request []llm.Message) error {
 	// deliberately. Only the reverse — content the model saw that nothing
 	// recorded — is a violation.
 	return nil
+}
+
+// matchCoalescedUser checks whether sent (a text-only RoleUser message) is the
+// exact in-order concatenation of a contiguous run of logged text-only
+// RoleUser messages starting at derived[start].
+//
+// Between matched RoleUser messages in the run, only messages that request
+// assembly legitimately omits — reasoning-only assistant messages with no
+// visible content and mid-conversation system notices — may be skipped. Any
+// visible assistant turn, tool result, unlogged block, skipped user turn, or
+// reordering causes a mismatch.
+func matchCoalescedUser(derived []llm.Message, start int, sent llm.Message) (int, bool) {
+	if !isTextOnlyUser(sent) || !isTextOnlyUser(derived[start]) {
+		return 0, false
+	}
+	pos := start
+	blockIdx := 0
+	for pos < len(derived) && blockIdx < len(sent.Content) {
+		cur := derived[pos]
+		if pos > start && isSkippableBetweenCoalescedUsers(cur) {
+			pos++
+			continue
+		}
+		if !isTextOnlyUser(cur) {
+			return 0, false
+		}
+		if blockIdx+len(cur.Content) > len(sent.Content) {
+			return 0, false
+		}
+		for k, block := range cur.Content {
+			if !equalVisibleBlock(block, sent.Content[blockIdx+k]) {
+				return 0, false
+			}
+		}
+		blockIdx += len(cur.Content)
+		pos++
+	}
+	if blockIdx != len(sent.Content) {
+		return 0, false
+	}
+	return pos, true
+}
+
+func isTextOnlyUser(msg llm.Message) bool {
+	if msg.Role != llm.RoleUser || len(msg.Content) == 0 {
+		return false
+	}
+	for _, block := range msg.Content {
+		if _, ok := block.(llm.TextBlock); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isSkippableBetweenCoalescedUsers(msg llm.Message) bool {
+	if msg.Role == llm.RoleSystem {
+		return true
+	}
+	if msg.Role == llm.RoleAssistant {
+		for _, block := range msg.Content {
+			if block.Kind() != llm.KindReasoning {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // sameVisibleContent compares what a model would read, ignoring provenance.

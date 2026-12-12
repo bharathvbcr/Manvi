@@ -191,6 +191,12 @@ func journalOf(t *testing.T, payloads ...any) []Event {
 			}
 		case ToolResultData:
 			typ = ToolResult
+		case FrameData:
+			typ = WireFrame
+		case NoticeData:
+			typ = WireNotice
+		case SystemPromptData:
+			typ = SystemPrompt
 		default:
 			t.Fatalf("unsupported payload %T", p)
 		}
@@ -270,6 +276,64 @@ func TestRestoreScrubDropsSignedReasoningAfterAnEdit(t *testing.T) {
 			[]string{"SIG-0", ""}, []float64{0, 1}},
 		{"nothing rewritten", []any{MessageData{Message: user("one")}, signedTurn("clean", "a", "SIG-1"), MessageData{Message: user("two")}, next},
 			[]string{"SIG-1", "SIG-2"}, []float64{0, 0}},
+		{"a wire frame system prompt", []any{
+			FrameData{System: "instructions hunter2", Why: WhyOpened},
+			MessageData{Message: user("one")}, signedTurn("clean", "a", "SIG-1"),
+			MessageData{Message: user("two")}, next,
+		}, []string{"", ""}, []float64{1, 1}},
+		{"a wire frame tool definition", []any{
+			FrameData{
+				System: "clean",
+				Tools: []llm.ToolSchema{{
+					Name:        "echo",
+					Description: "echoes hunter2",
+					InputSchema: json.RawMessage(`{"type":"object"}`),
+				}},
+				Why: WhyOpened,
+			},
+			MessageData{Message: user("one")}, signedTurn("clean", "a", "SIG-1"),
+			MessageData{Message: user("two")}, next,
+		}, []string{"", ""}, []float64{1, 1}},
+		{"a WhyToolsAdded wire frame", []any{
+			FrameData{
+				System: "clean",
+				Tools:  []llm.ToolSchema{{Name: "echo", Description: "d", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+				Why:    WhyOpened,
+			},
+			MessageData{Message: user("one")}, signedTurn("clean", "a", "SIG-1"),
+			FrameData{
+				System: "clean",
+				Tools: []llm.ToolSchema{
+					{Name: "echo", Description: "d", InputSchema: json.RawMessage(`{"type":"object"}`)},
+					{Name: "read", Description: "reads hunter2", InputSchema: json.RawMessage(`{"type":"object"}`)},
+				},
+				Why:   WhyToolsAdded,
+				Added: []string{"read"},
+			},
+			MessageData{Message: user("two")}, next, third,
+		}, []string{"SIG-1", "", ""}, []float64{0, 1, 1}},
+		{"a wire notice", []any{
+			MessageData{Message: user("one")}, signedTurn("clean", "a", "SIG-1"),
+			MessageData{Message: user("two")},
+			NoticeData{Text: "updated instructions hunter2", Prompt: "prompt v2 hunter2", Offered: []string{"echo"}},
+			next, third,
+		}, []string{"SIG-1", "", ""}, []float64{0, 1, 1}},
+		{"a system prompt", []any{
+			MessageData{Message: user("one")}, signedTurn("clean", "a", "SIG-1"),
+			SystemPromptData{Text: "instructions hunter2"},
+			MessageData{Message: user("two")}, next, third,
+		}, []string{"SIG-1", "", ""}, []float64{0, 1, 1}},
+		{"clean wire and prompt events", []any{
+			FrameData{
+				System: "clean",
+				Tools:  []llm.ToolSchema{{Name: "echo", Description: "d", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+				Why:    WhyOpened,
+			},
+			SystemPromptData{Text: "clean"},
+			MessageData{Message: user("one")}, signedTurn("clean", "a", "SIG-1"),
+			NoticeData{Text: "clean notice", Prompt: "clean v2", Offered: []string{"echo"}},
+			MessageData{Message: user("two")}, next,
+		}, []string{"SIG-1", "SIG-2"}, []float64{0, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l, err := RestoreSensitiveLog(journalOf(t, tc.journal...), reasoningScrub)
@@ -296,6 +360,16 @@ func TestRestoreScrubDropsSignedReasoningAfterAnEdit(t *testing.T) {
 			for _, ev := range l.Events() {
 				if strings.Contains(string(ev.Data), reasoningSecret) {
 					t.Fatalf("secret survived the restore: %s", ev.Data)
+				}
+			}
+			second, err := RestoreSensitiveLog(l.Events(), reasoningScrub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, b := l.Events(), second.Events()
+			for i := range a {
+				if string(a[i].Data) != string(b[i].Data) {
+					t.Errorf("event %d is not a fixed point on second restore:\n%s\n%s", i, a[i].Data, b[i].Data)
 				}
 			}
 		})

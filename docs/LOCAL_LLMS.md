@@ -77,9 +77,10 @@ Resolution precedence is lowest-first:
 manvi probe local
 ```
 
-`manvi probe local` offers the local model a tool and requires a tool call response, because tool calling is the path that actually breaks agent harnesses. It reports:
+`manvi probe local` offers the local model a tool (`manvi_probe_echo`) and requires a schema-compliant tool call response (exact tool name and non-empty `word` string argument), then completes a turn-2 tool-result round-trip before reporting `OK` — because tool calling and tool-result replay are the paths that actually break agent harnesses. It reports:
 - Whether the **server** parsed the call natively into OpenAI tool call format, OR
-- Whether the **harness** had to recover it from raw message text (e.g. Qwen XML, Hermes JSON).
+- Whether the **harness** had to recover it from raw message text (e.g. Qwen XML, Hermes JSON),
+- The decoded tool call arguments and the assistant's turn-2 reply after receiving the tool result.
 
 > [!NOTE]
 > Recovery works reliably, but indicates that the server lacks a native tool parser for the model it serves, which may incur slight latency or token overhead.
@@ -113,10 +114,13 @@ If a local server hosts exactly one model capable of driving coding turns, no `M
 
 ### 3. Discovered Context Dimensions with Declared Fallback
 Context windows are dynamically retrieved from server metadata:
-- Ollama: `/api/show` returns `<arch>.context_length` and capabilities
+- Ollama: `/api/ps` returns the active runtime `context_length` for loaded models, `/api/show` `parameters` provides Modelfile `num_ctx`, and `/api/show` `model_info.<arch>.context_length` provides the GGUF training maximum (used as an upper clamp, never as an unverified runtime budget). Outgoing Ollama chat turns send `options.num_ctx` matching the resolved window so cold models allocate the exact KV-cache size MANVI compacts against.
 - vLLM: `max_model_len` from model card
 - llama.cpp: `/props` returns active `n_ctx`
-If the server exposes no dimensions, MANVI falls back to `llm.local.context_window` (default `32768`).
+If the server exposes no runtime window, MANVI falls back to `llm.local.context_window` (default `32768`). Non-Ollama servers (vLLM, llama.cpp, MLX) never receive Ollama-specific `options` or `num_ctx` fields.
+
+> [!NOTE]
+> Changing `num_ctx` causes Ollama to reload the model and reallocate KV-cache VRAM. Declaring a `llm.local.context_window` larger than available GPU memory can fail with an out-of-memory error from Ollama. When a model is already loaded in `/api/ps`, MANVI prefers its active `context_length` to avoid unnecessary reloads.
 
 ### 4. Prefix-Cache-Preserving Compaction (1.5s vs 120s)
 Local server inference throughput relies heavily on prompt-prefix KV cache reuse. Rewriting history on every turn invalidates the KV cache, triggering a full prompt re-prefill (**120s for a 14.7k-token prompt on a 4-bit 27B model**). 

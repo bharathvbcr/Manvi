@@ -104,7 +104,7 @@ func TestTwoFunctionBlocksInOneToolCallDoNotMerge(t *testing.T) {
 		`<function=delete_file><parameter=target>b.txt</parameter></function></tool_call>`
 	offered := []llm.ToolSchema{{Name: "read_file"}, {Name: "delete_file"}}
 
-	_, calls, format := extractFallbackToolCalls(payload, offered)
+	_, calls, _, format := extractFallbackToolCalls(payload, offered)
 	if len(calls) != 2 {
 		t.Fatalf("expected both calls, got %d: %+v", len(calls), calls)
 	}
@@ -138,7 +138,8 @@ func TestTwoFunctionBlocksInOneToolCallDoNotMerge(t *testing.T) {
 
 // A function block whose own closing tag never arrived is a truncated
 // response, and the whole <tool_call> is refused rather than half-recovered —
-// the same rule the unterminated <tool_call> case already follows.
+// reported as a MalformedCall and stripped from visible text so the loop can
+// ask the model to retry.
 func TestATruncatedSecondFunctionBlockRefusesTheWholeToolCall(t *testing.T) {
 	// The <tool_call> itself is terminated, so the unterminated-block rule
 	// that already guards a truncated <tool_call> cannot be what saves this.
@@ -146,12 +147,18 @@ func TestATruncatedSecondFunctionBlockRefusesTheWholeToolCall(t *testing.T) {
 		`<function=delete_file><parameter=target>b.tx</tool_call>`
 	offered := []llm.ToolSchema{{Name: "read_file"}, {Name: "delete_file"}}
 
-	text, calls, _ := extractFallbackToolCalls(payload, offered)
+	text, calls, malformed, _ := extractFallbackToolCalls(payload, offered)
 	if len(calls) != 0 {
 		t.Fatalf("recovered %d call(s) from a truncated block: %+v", len(calls), calls)
 	}
-	if text != payload {
-		t.Error("the text was altered even though nothing was recovered")
+	if len(malformed) != 1 {
+		t.Fatalf("expected 1 malformed call, got %d: %+v", len(malformed), malformed)
+	}
+	if malformed[0].Name != "delete_file" {
+		t.Errorf("malformed name = %q, want %q", malformed[0].Name, "delete_file")
+	}
+	if text != "" {
+		t.Errorf("raw malformed markup leaked into text: %q", text)
 	}
 }
 
@@ -176,7 +183,7 @@ func TestAParameterValueMayContainItsOwnClosingTag(t *testing.T) {
 		InputSchema: []byte(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}`),
 	}}
 
-	_, calls, _ := extractFallbackToolCalls(payload, offered)
+	_, calls, _, _ := extractFallbackToolCalls(payload, offered)
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 call, got %d", len(calls))
 	}
@@ -243,12 +250,14 @@ func TestDeltasWithoutAnIndexAreKeptApartByTheirIDs(t *testing.T) {
 	}
 }
 
+func wireIndex(i int) *int { return &i }
+
 // The wire's index stays the primary key: a server that does send indices and
 // repeats the id on every fragment must not have its calls split apart.
 func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
-	s.applyToolCalls([]wireToolCall{{Index: 0, ID: "x", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
-	s.applyToolCalls([]wireToolCall{{Index: 0, ID: "x", Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Arguments: `1}`}}})
 	if len(s.calls) != 1 {
 		t.Fatalf("one call was split into %d", len(s.calls))
 	}
@@ -263,8 +272,8 @@ func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
 // whether it already has one.
 func TestALateArrivingIDAdoptsTheOpenCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
-	s.applyToolCalls([]wireToolCall{{Index: 0, Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
-	s.applyToolCalls([]wireToolCall{{Index: 0, ID: "real", Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "real", Function: wireCallFunc{Arguments: `1}`}}})
 	if len(s.calls) != 1 {
 		t.Fatalf("one call was split into %d", len(s.calls))
 	}
@@ -273,6 +282,227 @@ func TestALateArrivingIDAdoptsTheOpenCall(t *testing.T) {
 	}
 	if s.calls[0].id != "real" {
 		t.Errorf("id = %q, want the server's own id", s.calls[0].id)
+	}
+}
+
+// Two calls at different explicit indices that reuse the same wire id must stay
+// isolated in separate accumulators even when later fragments repeat the id and
+// interleave, and settlement must refuse both.
+func TestDuplicateIDsAcrossIndicesStayIsolatedAndAreRefused(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{
+		{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
+		{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}},
+	})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	if len(s.calls) != 2 {
+		t.Fatalf("expected 2 isolated accumulators, got %d", len(s.calls))
+	}
+	if got := s.calls[0].args.String(); got != `{"a":1}` {
+		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
+	}
+	if got := s.calls[1].args.String(); got != `{"b":2}` {
+		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
+	}
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			t.Fatalf("duplicate-id call dispatched: %+v", call)
+		}
+	}
+	if len(resp.Malformed) != 2 {
+		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+}
+
+// When two calls share a wire id and the first is malformed/incomplete while
+// the second has valid arguments, neither may dispatch.
+func TestDuplicateIDWithMalformedSiblingStillRefusesCompleteCall(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{
+		{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
+		{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Name: "beta", Arguments: `{"b":2}`}},
+	})
+	s.done = true
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			t.Fatalf("call sharing id with malformed sibling dispatched: %+v", call)
+		}
+	}
+	if len(resp.Malformed) != 2 {
+		t.Fatalf("expected 2 malformed calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+	if !strings.Contains(resp.Malformed[0].Reason, "incomplete arguments") {
+		t.Errorf("first call lost its original reason: %+v", resp.Malformed[0])
+	}
+	if !strings.Contains(resp.Malformed[1].Reason, "shares id") {
+		t.Errorf("second call was not refused as duplicate id: %+v", resp.Malformed[1])
+	}
+}
+
+// Two omitted-index calls reusing the same wire id must stay isolated and both
+// be refused at settlement rather than merging into slot 0.
+func TestOmittedIndexCallsWithDuplicateIDStayIsolatedAndAreRefused(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{ID: "dup", Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	if len(s.calls) != 2 {
+		t.Fatalf("expected 2 isolated accumulators, got %d", len(s.calls))
+	}
+	if got := s.calls[0].args.String(); got != `{"a":1}` {
+		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
+	}
+	if got := s.calls[1].args.String(); got != `{"b":2}` {
+		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
+	}
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			t.Fatalf("duplicate-id omitted-index call dispatched: %+v", call)
+		}
+	}
+	if len(resp.Malformed) != 2 {
+		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+}
+
+// Two omitted-index calls with empty ids must open separate accumulators when
+// a new function name arrives, and each continuation fragment must stay with
+// the active omitted-index call.
+func TestOmittedIndexCallsWithEmptyIDsStayIsolated(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	if len(resp.Malformed) != 0 {
+		t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+	}
+	var got []llm.ToolCallBlock
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			got = append(got, call)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 calls, got %d: %+v", len(got), got)
+	}
+	if got[0].Name != "alpha" || string(got[0].Arguments) != `{"a":1}` {
+		t.Errorf("call 0 = %s %s", got[0].Name, got[0].Arguments)
+	}
+	if got[1].Name != "beta" || string(got[1].Arguments) != `{"b":2}` {
+		t.Errorf("call 1 = %s %s", got[1].Name, got[1].Arguments)
+	}
+	if got[0].ID == "" || got[1].ID == "" || got[0].ID == got[1].ID {
+		t.Errorf("expected distinct synthesized ids, got %q and %q", got[0].ID, got[1].ID)
+	}
+}
+
+// Omitted-index tracking is separate from explicit index 0: a fragment without
+// index or id must not append to the call open at explicit index 0.
+func TestOmittedIndexContinuationDoesNotJoinExplicitIndexZero(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
+	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	if len(s.calls) != 2 {
+		t.Fatalf("expected 2 calls, got %d", len(s.calls))
+	}
+	if got := s.calls[0].args.String(); got != `{"a":1}` {
+		t.Errorf("explicit index 0 call was mutated: %q", got)
+	}
+	if got := s.calls[1].args.String(); got != `{"b":2}` {
+		t.Errorf("omitted-index call args = %q, want %q", got, `{"b":2}`)
+	}
+}
+
+// A late-arriving id that collides with another accumulator's id still adopts
+// its own open accumulator, marks the id duplicated, and causes both calls to
+// be refused at settlement.
+func TestLateArrivingDuplicateIDMarksDuplicateAndRefusesBoth(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "dup", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), Function: wireCallFunc{Name: "beta", Arguments: `{"b":`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Arguments: `2}`}}})
+	s.done = true
+
+	if len(s.calls) != 2 {
+		t.Fatalf("expected 2 calls, got %d", len(s.calls))
+	}
+	if got := s.calls[1].args.String(); got != `{"b":2}` {
+		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
+	}
+	if !s.duplicateIDs["dup"] {
+		t.Error("expected duplicateIDs[dup] to be true")
+	}
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			t.Fatalf("duplicate-id call dispatched: %+v", call)
+		}
+	}
+	if len(resp.Malformed) != 2 {
+		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+}
+
+// A fragment carrying a non-empty name for an accumulator whose name is still
+// empty must populate that accumulator rather than splitting one call in two.
+func TestLateArrivingFunctionNamePopulatesEmptyAccumulator(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "c1"}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
+	s.done = true
+
+	if len(s.calls) != 1 {
+		t.Fatalf("one call was split into %d", len(s.calls))
+	}
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	if len(resp.Malformed) != 0 {
+		t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+	}
+	var got []llm.ToolCallBlock
+	for _, block := range resp.Message.Content {
+		if call, ok := block.(llm.ToolCallBlock); ok {
+			got = append(got, call)
+		}
+	}
+	if len(got) != 1 || got[0].ID != "c1" || got[0].Name != "alpha" || string(got[0].Arguments) != `{"a":1}` {
+		t.Fatalf("got = %+v", got)
 	}
 }
 
@@ -297,7 +527,7 @@ func TestADeclaredContainerParameterRefusesAScalar(t *testing.T) {
 			"good":{"type":"object"},"alsogood":{"type":"array"}}}`),
 	}}
 
-	_, calls, _ := extractFallbackToolCalls(payload, offered)
+	_, calls, _, _ := extractFallbackToolCalls(payload, offered)
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 call, got %d", len(calls))
 	}
@@ -333,22 +563,37 @@ func TestADeclaredContainerParameterRefusesAScalar(t *testing.T) {
 func TestRecoveredArgumentsAreAlwaysAJSONObject(t *testing.T) {
 	offered := []llm.ToolSchema{{Name: "read_file"}}
 
-	t.Run("a non-object string is not a call", func(t *testing.T) {
+	t.Run("a non-object string is reported malformed", func(t *testing.T) {
 		payload := `<tool_call>{"name":"read_file","arguments":"not an object"}</tool_call>`
-		text, calls, _ := extractFallbackToolCalls(payload, offered)
+		text, calls, malformed, _ := extractFallbackToolCalls(payload, offered)
 		if len(calls) != 0 {
 			t.Fatalf("recovered %d call(s) with non-object arguments: %s", len(calls), calls[0].Arguments)
 		}
-		if text != payload {
-			t.Error("the block was deleted from the text even though nothing was recovered")
+		if len(malformed) != 1 {
+			t.Fatalf("expected 1 malformed call, got %d: %+v", len(malformed), malformed)
+		}
+		if malformed[0].Name != "read_file" {
+			t.Errorf("malformed name = %q, want %q", malformed[0].Name, "read_file")
+		}
+		if text != "" {
+			t.Errorf("raw malformed markup leaked into text: %q", text)
 		}
 	})
 
-	t.Run("a scalar is not a call", func(t *testing.T) {
+	t.Run("a scalar is reported malformed", func(t *testing.T) {
 		payload := `<tool_call>{"name":"read_file","arguments":42}</tool_call>`
-		_, calls, _ := extractFallbackToolCalls(payload, offered)
+		text, calls, malformed, _ := extractFallbackToolCalls(payload, offered)
 		if len(calls) != 0 {
 			t.Fatalf("recovered %d call(s) with scalar arguments: %s", len(calls), calls[0].Arguments)
+		}
+		if len(malformed) != 1 {
+			t.Fatalf("expected 1 malformed call, got %d: %+v", len(malformed), malformed)
+		}
+		if malformed[0].Name != "read_file" {
+			t.Errorf("malformed name = %q, want %q", malformed[0].Name, "read_file")
+		}
+		if text != "" {
+			t.Errorf("raw malformed markup leaked into text: %q", text)
 		}
 	})
 
@@ -357,7 +602,10 @@ func TestRecoveredArgumentsAreAlwaysAJSONObject(t *testing.T) {
 	// recovers a real call that was previously handed on as a string.
 	t.Run("a JSON-encoded object string is unwrapped", func(t *testing.T) {
 		payload := `<tool_call>{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}</tool_call>`
-		_, calls, _ := extractFallbackToolCalls(payload, offered)
+		_, calls, malformed, _ := extractFallbackToolCalls(payload, offered)
+		if len(malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", malformed)
+		}
 		if len(calls) != 1 {
 			t.Fatalf("expected 1 call, got %d", len(calls))
 		}
@@ -371,22 +619,27 @@ func TestRecoveredArgumentsAreAlwaysAJSONObject(t *testing.T) {
 	})
 }
 
-// A rejected block must stay in the text. parseCallPayload's own comment
-// promises this — "rejecting leaves the block in the text" — but it only held
-// when *nothing* was recovered, because the walker wrote a rejected payload
-// nowhere. With one good call alongside one bad one, the bad one vanished
-// entirely: the model's request neither ran nor appeared in the answer.
-func TestARejectedBlockSurvivesAlongsideARecoveredOne(t *testing.T) {
+// A syntactically valid <tool_call> naming an unoffered tool is forwarded
+// alongside an offered sibling when tools are offered, so Loop.runCall can
+// refuse it with notOfferedText / InactiveNote instead of dropping it or
+// leaving raw markup in prose.
+func TestAnUnofferedTaggedBlockIsForwardedAlongsideAnOfferedOne(t *testing.T) {
 	payload := `<tool_call>{"name":"read_file","arguments":{"path":"a.txt"}}</tool_call>` +
 		`<tool_call>{"name":"not_offered","arguments":{"x":1}}</tool_call>`
 	offered := []llm.ToolSchema{{Name: "read_file"}}
 
-	text, calls, _ := extractFallbackToolCalls(payload, offered)
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 call, got %d", len(calls))
+	text, calls, malformed, _ := extractFallbackToolCalls(payload, offered)
+	if len(malformed) != 0 {
+		t.Fatalf("unexpected malformed calls: %+v", malformed)
 	}
-	if !strings.Contains(text, "not_offered") {
-		t.Errorf("the rejected block was deleted rather than left as prose: %q", text)
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 calls, got %d: %+v", len(calls), calls)
+	}
+	if calls[0].Name != "read_file" || calls[1].Name != "not_offered" {
+		t.Errorf("names = %q, %q", calls[0].Name, calls[1].Name)
+	}
+	if text != "" {
+		t.Errorf("raw markup leaked into text: %q", text)
 	}
 }
 
@@ -399,7 +652,7 @@ func TestARejectedBlockSurvivesAlongsideARecoveredOne(t *testing.T) {
 func TestResponseIsIdempotent(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{
-		{Index: 0, ID: "broken", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
+		{Index: wireIndex(0), ID: "broken", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}},
 	})
 	s.done = true
 
@@ -725,7 +978,7 @@ func TestASplitToolCallOpenerStillProtectsItsPayload(t *testing.T) {
 		if text != raw {
 			t.Fatalf("filtered text = %q,\n              want %q", text, raw)
 		}
-		_, calls, _ := extractFallbackToolCalls(text, offered)
+		_, calls, _, _ := extractFallbackToolCalls(text, offered)
 		if len(calls) != 1 {
 			t.Fatalf("expected 1 call from %q, got %d", text, len(calls))
 		}
@@ -809,12 +1062,160 @@ func TestReasoningOutsideToolCallMarkupIsStillStripped(t *testing.T) {
 	})
 
 	t.Run("a considered call inside a think block is not dispatched", func(t *testing.T) {
-		rec := RecoverFromText("<think>maybe "+call+"</think>no thanks", offered, false)
+		plainCall := `<tool_call><function=write><parameter=s>draft</parameter></function></tool_call>`
+		rec := RecoverFromText("<think>maybe "+plainCall+"</think>no thanks", offered, false)
 		if len(rec.Calls) != 0 {
 			t.Fatalf("dispatched %d call(s) the model only thought about", len(rec.Calls))
 		}
 		if rec.Text != "no thanks" {
 			t.Errorf("text = %q, want %q", rec.Text, "no thanks")
+		}
+		if rec.Reasoning != "maybe "+plainCall {
+			t.Errorf("reasoning = %q, want %q", rec.Reasoning, "maybe "+plainCall)
+		}
+
+		// A considered call inside <think> whose payload contains a literal
+		// "</think>" closes the think block early (cosmetic reasoning leak is
+		// preferred over letting an unclosed <tool_call> swallow the answer),
+		// and still dispatches no call because <tool_call> stayed in reasoning.
+		rec = RecoverFromText("<think>maybe "+call+"</think>no thanks", offered, false)
+		if len(rec.Calls) != 0 {
+			t.Fatalf("dispatched %d call(s) from a considered call containing </think>", len(rec.Calls))
+		}
+		if !strings.HasSuffix(rec.Text, "no thanks") {
+			t.Errorf("text = %q; visible answer was lost", rec.Text)
+		}
+	})
+}
+
+// An unclosed <tool_call> mention inside a think block must not suspend closing
+// think-tag matching. Otherwise the closing </think> (or </thought>), the
+// visible answer, and any real fallback tool call after it are all swallowed
+// into reasoning. Outside think blocks, <tool_call> payload protection still
+// applies so a literal </think> in a tool argument survives intact.
+func TestUnclosedToolCallInsideThinkDoesNotSwallowAnswer(t *testing.T) {
+	offered := []llm.ToolSchema{{
+		Name:        "write",
+		InputSchema: []byte(`{"type":"object","properties":{"s":{"type":"string"}}}`),
+	}}
+	realCall := `<tool_call><function=write><parameter=s>keep </think> this</parameter></function></tool_call>`
+	raw := "<think>I could emit <tool_call> here, actually never mind.</think>Here is the result." + realCall
+
+	t.Run("RecoverFromText preserves answer and fallback call", func(t *testing.T) {
+		rec := RecoverFromText(raw, offered, false)
+		if rec.Reasoning != "I could emit <tool_call> here, actually never mind." {
+			t.Errorf("reasoning = %q", rec.Reasoning)
+		}
+		if rec.Text != "Here is the result." {
+			t.Errorf("text = %q, want %q", rec.Text, "Here is the result.")
+		}
+		if rec.Reclassified {
+			t.Error("Reclassified = true; </think> inside real tool-call payload should remain protected")
+		}
+		if len(rec.Calls) != 1 {
+			t.Fatalf("expected 1 fallback call, got %d", len(rec.Calls))
+		}
+		if rec.Calls[0].Name != "write" {
+			t.Errorf("call name = %q, want %q", rec.Calls[0].Name, "write")
+		}
+		var args map[string]any
+		if err := json.Unmarshal([]byte(rec.Calls[0].Arguments), &args); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := args["s"].(string); got != "keep </think> this" {
+			t.Errorf("s = %q, want %q", got, "keep </think> this")
+		}
+	})
+
+	t.Run("thought tag closes after unclosed tool_call", func(t *testing.T) {
+		rec := RecoverFromText("<thought>mentioning <tool_call> in reasoning</thought>visible answer", offered, false)
+		if rec.Reasoning != "mentioning <tool_call> in reasoning" {
+			t.Errorf("reasoning = %q", rec.Reasoning)
+		}
+		if rec.Text != "visible answer" {
+			t.Errorf("text = %q, want %q", rec.Text, "visible answer")
+		}
+	})
+
+	t.Run("prefilled think closes after unclosed tool_call", func(t *testing.T) {
+		rec := RecoverFromText("mentioning <tool_call> in prefilled reasoning</think>visible answer", offered, true)
+		if rec.Reasoning != "mentioning <tool_call> in prefilled reasoning" {
+			t.Errorf("reasoning = %q", rec.Reasoning)
+		}
+		if rec.Text != "visible answer" {
+			t.Errorf("text = %q, want %q", rec.Text, "visible answer")
+		}
+	})
+
+	t.Run("SSE stream byte-by-byte matches whole-string recovery", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for i := 0; i < len(raw); i++ {
+				frame, _ := json.Marshal(map[string]any{
+					"choices": []any{map[string]any{
+						"index": 0,
+						"delta": map[string]any{"content": raw[i : i+1]},
+					}},
+				})
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", frame)
+			}
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		t.Cleanup(srv.Close)
+
+		a := New(Options{
+			Name:             "local",
+			BaseURL:          srv.URL,
+			TextToolFallback: true,
+			Validate:         func(llm.Request) error { return nil },
+			Header:           func() (http.Header, error) { return http.Header{}, nil },
+		})
+		s, err := a.Stream(context.Background(), llm.Request{Model: "qwen", Tools: offered})
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		for {
+			if _, err := s.Next(); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+		}
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+
+		if got := resp.Message.Text(); got != "Here is the result." {
+			t.Errorf("Message.Text() = %q, want %q", got, "Here is the result.")
+		}
+		var reasoning strings.Builder
+		for _, b := range resp.Message.Content {
+			if rb, ok := b.(llm.ReasoningBlock); ok {
+				reasoning.WriteString(rb.Text)
+			}
+		}
+		if got := reasoning.String(); got != "I could emit <tool_call> here, actually never mind." {
+			t.Errorf("reasoning = %q", got)
+		}
+		if resp.Decoding.ReasoningReclassified {
+			t.Error("Decoding.ReasoningReclassified = true; </think> inside real tool-call payload should remain protected")
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 fallback call, got %d", len(calls))
+		}
+		if calls[0].Name != "write" {
+			t.Errorf("call name = %q, want %q", calls[0].Name, "write")
+		}
+		var args map[string]any
+		if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := args["s"].(string); got != "keep </think> this" {
+			t.Errorf("s = %q, want %q", got, "keep </think> this")
 		}
 	})
 }
@@ -835,8 +1236,17 @@ func TestATruncatedToolCallKeepsItsTextAndYieldsNoCall(t *testing.T) {
 	if len(rec.Calls) != 0 {
 		t.Fatalf("recovered %d call(s) from a truncated block", len(rec.Calls))
 	}
-	if rec.Text != raw {
-		t.Errorf("text = %q,\n   want %q; truncated tool-call text was altered or lost", rec.Text, raw)
+	if len(rec.Malformed) != 1 {
+		t.Fatalf("expected 1 malformed call, got %d: %+v", len(rec.Malformed), rec.Malformed)
+	}
+	if rec.Malformed[0].Name != "write" {
+		t.Errorf("malformed name = %q, want %q", rec.Malformed[0].Name, "write")
+	}
+	if !strings.Contains(rec.Malformed[0].Reason, "</think>") {
+		t.Errorf("malformed reason = %q; protected payload inside truncated block was altered", rec.Malformed[0].Reason)
+	}
+	if rec.Text != "writing it now" {
+		t.Errorf("text = %q, want %q; raw malformed markup leaked or prose was lost", rec.Text, "writing it now")
 	}
 	if rec.Reasoning != "" {
 		t.Errorf("reasoning = %q; nothing here is reasoning", rec.Reasoning)

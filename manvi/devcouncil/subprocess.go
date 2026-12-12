@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -34,8 +35,9 @@ type procSpec struct {
 	// env is the child's whole environment, and is required: os/exec reads
 	// nil as "inherit this process's", provider keys included, so runProc
 	// refuses a spec without one. childenv builds every value used here.
-	env   []string
-	stdin io.Reader
+	env        []string
+	stdin      io.Reader
+	extraFiles []*os.File
 	// stdout, when set, receives the child's stdout as it is written instead of
 	// a capture: the way to read an output too large to hold, such as a blob.
 	// It then owns bounding what it takes; stdoutLimit and combined do not
@@ -135,6 +137,9 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	cmd.Dir = spec.dir
 	cmd.Env = spec.env
 	cmd.Stdin = spec.stdin
+	if len(spec.extraFiles) > 0 {
+		cmd.ExtraFiles = spec.extraFiles
+	}
 
 	stdout := newCapture(spec.stdoutLimit)
 	stderr := stdout

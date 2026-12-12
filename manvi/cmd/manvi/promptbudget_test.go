@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 // chdir moves into dir for the duration of the test, for the tests that prove
@@ -233,6 +233,7 @@ func TestTUISessionsPersist(t *testing.T) {
 	if err := h.persist(s); err != nil {
 		t.Fatalf("persist: %v", err)
 	}
+	h.Flush()
 
 	store := session.NewStore(sessionsDir())
 	loaded, _, err := store.Load("abc123")
@@ -281,6 +282,7 @@ func TestTUISessionsPersistEveryTurn(t *testing.T) {
 			t.Fatalf("persist after turn %d: %v", turn+1, err)
 		}
 	}
+	h.Flush()
 
 	loaded, _, err := session.NewStore(sessionsDir()).Load("abc123")
 	if err != nil {
@@ -298,7 +300,10 @@ func TestTUIPersistStillRefusesAnotherRunsNewerGeneration(t *testing.T) {
 	t.Setenv("MANVI_STATE_DIR", t.TempDir())
 
 	log := session.NewLog()
-	h := &harnessHost{}
+	sink := &capturingSink{}
+	h := &harnessHost{
+		sinks: func(string) ui.Sink { return sink },
+	}
 	s := &tuiSession{id: "S1", storeID: "abc123", log: log}
 	appendUser := func(text string) {
 		t.Helper()
@@ -312,6 +317,7 @@ func TestTUIPersistStillRefusesAnotherRunsNewerGeneration(t *testing.T) {
 	if err := h.persist(s); err != nil {
 		t.Fatalf("first persist: %v", err)
 	}
+	h.Flush()
 
 	other := session.NewStore(sessionsDir())
 	resumed, _, err := other.Load("abc123")
@@ -328,9 +334,25 @@ func TestTUIPersistStillRefusesAnotherRunsNewerGeneration(t *testing.T) {
 	}
 
 	appendUser("second")
-	var conflict *session.ConflictError
-	if err := h.persist(s); !errors.As(err, &conflict) {
-		t.Fatalf("persist over another run's generation = %v, want a *session.ConflictError", err)
+	if err := h.persist(s); err != nil {
+		t.Fatalf("second persist enqueue: %v", err)
+	}
+	h.Flush()
+
+	sink.mu.Lock()
+	events := append([]ui.Event(nil), sink.events...)
+	sink.mu.Unlock()
+	if len(events) == 0 {
+		t.Fatal("persist over another run's generation emitted no notice on the session sink")
+	}
+	foundConflict := false
+	for _, ev := range events {
+		if ev.Kind == ui.KindNotice && strings.Contains(ev.Text, "was written by another run") {
+			foundConflict = true
+		}
+	}
+	if !foundConflict {
+		t.Fatalf("session sink events = %+v, want a KindNotice reporting the conflict", events)
 	}
 }
 

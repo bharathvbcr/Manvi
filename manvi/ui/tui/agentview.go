@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -36,7 +37,8 @@ type AgentView struct {
 	retiredSincePaint bool
 
 	// queued holds follow-up prompts typed while a turn was running.
-	queued []string
+	queued      []string
+	queuePaused bool
 
 	// phase is what the running turn was last seen doing, and outcome how the
 	// last turn ended, until the operator has seen it. Both are for the
@@ -59,8 +61,53 @@ type AgentView struct {
 	lastActivity  time.Time
 	// busySince is when the running turn started, for the working row's clock.
 	busySince time.Time
+	// waitPhase, waitUntil, waitAttempt, and waitMaxAttempts track an expected
+	// wait (retry backoff or context compaction) so stall warnings stay quiet
+	// until the wait window expires.
+	waitPhase       string
+	waitUntil       time.Time
+	waitAttempt     int
+	waitMaxAttempts int
+	// now supplies the current time; nil defaults to time.Now.
+	now func() time.Time
 	// err is the last turn error, shown until the next turn starts.
 	err string
+}
+
+// compactionWaitGrace suppresses stall warnings during local KV cache
+// re-prefill after context compaction.
+const compactionWaitGrace = 120 * time.Second
+
+func (v *AgentView) clock() time.Time {
+	if v != nil && v.now != nil {
+		return v.now()
+	}
+	return time.Now()
+}
+
+func (v *AgentView) clearWait() {
+	v.waitPhase = ""
+	v.waitUntil = time.Time{}
+	v.waitAttempt = 0
+	v.waitMaxAttempts = 0
+}
+
+func (v *AgentView) expectedWaitActive(now time.Time) bool {
+	return v.waitPhase != "" && !v.waitUntil.IsZero() && now.Before(v.waitUntil)
+}
+
+func (v *AgentView) waitTabPhase() string {
+	switch v.waitPhase {
+	case "compacting":
+		return "compacting context"
+	case "retrying":
+		return "retrying"
+	default:
+		if v.phase != "" {
+			return v.phase
+		}
+		return phaseWorking
+	}
 }
 
 // NewAgentView builds an empty session view.
@@ -83,10 +130,49 @@ func (v *AgentView) Apply(ev ui.Event) {
 	// terminal never draws. Nor lastActivity: they trail visible activity, so
 	// they add nothing the dashboard's timing column does not already have.
 	if ev.Kind.WireOnly() {
+		if ev.Kind == ui.KindDiagnostic && (ev.Type == "context/tool_result_compacted" || ev.Type == "context/overflow") {
+			v.phase = phaseCompacting
+			v.lastActivity = time.Now()
+			if v.firstActivity.IsZero() {
+				v.firstActivity = v.lastActivity
+			}
+		}
+		return
+	}
+	now := v.clock()
+	if ev.Kind == ui.KindStatus {
+		v.lastActivity = now
+		if v.firstActivity.IsZero() {
+			v.firstActivity = now
+		}
+		switch ev.Phase {
+		case "retrying":
+			v.waitPhase = "retrying"
+			v.waitAttempt = ev.Attempt
+			v.waitMaxAttempts = ev.MaxAttempts
+			if waitDur := time.Duration(ev.WaitMillis) * time.Millisecond; waitDur > 0 {
+				v.waitUntil = now.Add(waitDur)
+			} else {
+				v.waitUntil = time.Time{}
+			}
+			v.phase = "retrying"
+		case "compacting":
+			v.waitPhase = "compacting"
+			v.waitAttempt = 0
+			v.waitMaxAttempts = 0
+			waitDur := time.Duration(ev.WaitMillis) * time.Millisecond
+			if waitDur <= 0 {
+				waitDur = compactionWaitGrace
+			}
+			v.waitUntil = now.Add(waitDur)
+			v.phase = "compacting context"
+		default:
+			v.clearWait()
+		}
 		return
 	}
 	v.Scroll.Append(ev)
-	v.lastActivity = time.Now()
+	v.lastActivity = now
 	if v.firstActivity.IsZero() {
 		v.firstActivity = v.lastActivity
 	}
@@ -119,12 +205,18 @@ func (v *AgentView) Apply(ev ui.Event) {
 			v.Status.TaskID = ev.TaskID
 		}
 	case ui.KindError:
+		v.clearWait()
 		v.err = ev.Text
+	case ui.KindTurnEnd:
+		v.clearWait()
 	case ui.KindReasoning:
+		v.clearWait()
 		v.phase = phaseThinking
 	case ui.KindText:
+		v.clearWait()
 		v.phase = phaseWriting
 	case ui.KindToolStart:
+		v.clearWait()
 		// The tool's name and nothing else. Its arguments are where a path or
 		// a command line would be, and this ends up on a tab.
 		v.phase = phaseWorking
@@ -132,6 +224,7 @@ func (v *AgentView) Apply(ev ui.Event) {
 			v.phase = "running " + ev.Tool
 		}
 	case ui.KindToolResult:
+		v.clearWait()
 		v.phase = phaseWorking
 	}
 
@@ -163,18 +256,20 @@ func (v *AgentView) SetBusy(busy bool, label string) {
 	if v == nil {
 		return
 	}
+	now := v.clock()
 	if busy && !v.Status.Busy {
-		v.busySince = time.Now()
+		v.busySince = now
 	}
 	v.Status.Busy = busy
 	v.Status.BusyLabel = label
 	v.phase = phaseWorking
+	v.clearWait()
 	if busy {
 		// A turn starting is activity. Without this a stall is measured from
 		// the last event of the turn before, and a turn begun on a session that
 		// had sat idle for a minute would open already "stalled", on the status
 		// bar and on the tab, until its first event arrived.
-		v.lastActivity = time.Now()
+		v.lastActivity = now
 		v.err = ""
 	}
 }
@@ -186,6 +281,9 @@ func (v *AgentView) SetBusy(busy bool, label string) {
 func (v *AgentView) activity() string {
 	if l := v.Status.BusyLabel; l != "" && l != "working" {
 		return l
+	}
+	if v.phase == phaseCompacting {
+		return phaseCompacting
 	}
 	entries := v.Scroll.Entries()
 	if len(entries) == 0 {
@@ -235,9 +333,6 @@ func (v *AgentView) retireWithdrawn() {
 		v.noteWithdrawn(v.approval)
 		v.PopApproval()
 		v.retiredSincePaint = true
-		if v.approval != nil {
-			v.approval.guarded = true
-		}
 	}
 	if len(v.pending) == 0 {
 		return
@@ -277,6 +372,7 @@ func (v *AgentView) PopApproval() {
 	v.approval = nil
 	if len(v.pending) > 0 {
 		v.approval, v.pending = v.pending[0], v.pending[1:]
+		v.approval.guarded = true
 	}
 }
 
@@ -294,12 +390,51 @@ func (v *AgentView) Queue(text string) { v.queued = append(v.queued, text) }
 
 // Dequeue takes the next queued follow-up.
 func (v *AgentView) Dequeue() (string, bool) {
-	if len(v.queued) == 0 {
+	if v == nil || len(v.queued) == 0 {
 		return "", false
 	}
 	next := v.queued[0]
 	v.queued = v.queued[1:]
+	if len(v.queued) == 0 {
+		v.queuePaused = false
+	}
 	return next, true
+}
+
+// PopNextQueued removes and returns the next queued follow-up prompt.
+func (v *AgentView) PopNextQueued() (string, bool) {
+	return v.Dequeue()
+}
+
+// ClearQueue discards all queued follow-ups and clears the paused flag.
+func (v *AgentView) ClearQueue() int {
+	if v == nil {
+		return 0
+	}
+	n := len(v.queued)
+	v.queued = nil
+	v.queuePaused = false
+	return n
+}
+
+// QueuePaused reports whether queued follow-ups are paused awaiting operator action.
+func (v *AgentView) QueuePaused() bool {
+	if v == nil {
+		return false
+	}
+	return v.queuePaused
+}
+
+// SetQueuePaused sets whether queued follow-ups are paused. An empty queue is never paused.
+func (v *AgentView) SetQueuePaused(paused bool) {
+	if v == nil {
+		return
+	}
+	if len(v.queued) == 0 {
+		v.queuePaused = false
+		return
+	}
+	v.queuePaused = paused
 }
 
 // Queued exposes the pending follow-ups.
@@ -364,15 +499,32 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		v.Prompt.Placeholder = Tip(tick / 50)
 	}
 
-	// Calculate stall duration during busy turns
-	if v.Status.Busy && !v.lastActivity.IsZero() {
-		v.Status.StallSecs = int(time.Since(v.lastActivity).Seconds())
-	} else {
+	// Calculate stall duration and active wait state during busy turns
+	now := v.clock()
+	if v.Status.Busy && v.expectedWaitActive(now) {
+		rem := int(math.Ceil(v.waitUntil.Sub(now).Seconds()))
+		if rem < 1 {
+			rem = 1
+		}
+		v.Status.WaitPhase = v.waitPhase
+		v.Status.WaitSecs = rem
+		v.Status.WaitAttempt = v.waitAttempt
+		v.Status.WaitMaxAttempts = v.waitMaxAttempts
 		v.Status.StallSecs = 0
+	} else {
+		v.Status.WaitPhase = ""
+		v.Status.WaitSecs = 0
+		v.Status.WaitAttempt = 0
+		v.Status.WaitMaxAttempts = 0
+		if v.Status.Busy && !v.lastActivity.IsZero() {
+			v.Status.StallSecs = int(now.Sub(v.lastActivity).Seconds())
+		} else {
+			v.Status.StallSecs = 0
+		}
 	}
 	v.Status.BusySecs = 0
 	if v.Status.Busy && !v.busySince.IsZero() {
-		v.Status.BusySecs = int(time.Since(v.busySince).Seconds())
+		v.Status.BusySecs = int(now.Sub(v.busySince).Seconds())
 	}
 
 	// Nothing is pinned to the top: the transcript has the screen down to the
@@ -467,10 +619,11 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		st := v.Status
 		st.BusyLabel = v.activity()
 		DrawActivity(b, working, th, st, tick, fxOn)
-		// When the Inspector Drawer is closed and stacked mode is active,
+		// When the Inspector Drawer is not visible (closed or hidden because the
+		// terminal is narrower than inspectorMinWidth) and stacked mode is active,
 		// regenerate the active thinking trace in one compact line directly
 		// above the working row so it never floods the transcript.
-		if (v.Inspector == nil || !v.Inspector.Open) && v.Scroll.StackWork && area.H > 6 {
+		if drawerRect.Empty() && v.Scroll.StackWork && area.H > 6 {
 			if thought := v.liveThoughtPreview(); thought != "" {
 				var thinkRow render.Rect
 				area, thinkRow = area.SplitBottom(1)
@@ -503,6 +656,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	// A blocking approval takes the space above the composer. It is drawn last
 	// in the stack so nothing can overlap it.
 	var caret render.Rect
+	shortApprovalInPrompt := false
 	if v.approval != nil && area.H > 6 {
 		v.approval.Index = 1
 		v.approval.Total = 1 + v.PendingApprovals()
@@ -514,10 +668,25 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		area, card = area.SplitBottom(h)
 		caret = v.approval.Draw(b, card, th, tick, fxOn)
 	} else if v.approval != nil {
-		// Too small to draw: it must also be unclickable, or a control the
-		// operator cannot see would still be answering clicks.
+		// Too small to draw the boxed card: disarm and clear hit-test rects so
+		// hidden controls cannot answer keys or clicks, and render a visible
+		// compact pending-approval strip with recovery guidance.
 		v.approval.cardRect = render.Rect{}
+		v.approval.bodyRect = render.Rect{}
+		v.approval.optionRows = v.approval.optionRows[:0]
+		v.approval.reasonRect = render.Rect{}
+		v.approval.controlsClipped = true
+		v.approval.subjectEndPainted = false
 		v.approval.leave()
+		if area.H >= 1 {
+			var strip render.Rect
+			area, strip = area.SplitBottom(1)
+			v.drawCompactApprovalStrip(b, strip, th)
+		} else if !promptRect.Empty() {
+			v.drawCompactApprovalStrip(b, render.Rect{X: promptRect.X, Y: promptRect.Y, W: promptRect.W, H: 1}, th)
+			v.promptRect = render.Rect{}
+			shortApprovalInPrompt = true
+		}
 	}
 
 	v.Scroll.Draw(b, area, th, v.Focus == CtxScrollback)
@@ -546,9 +715,11 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		v.Inspector.Draw(b, drawerRect, th, v, v.Focus == CtxInspector)
 	}
 
-	promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn)
-	if v.approval == nil {
-		caret = promptCaret
+	if !shortApprovalInPrompt {
+		promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn)
+		if v.approval == nil {
+			caret = promptCaret
+		}
 	}
 
 	ctx := v.Focus
@@ -565,6 +736,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	if v.Scroll.SearchQuery() != "" {
 		extra = append(extra, v.Scroll.SearchStatus()+" (n/N)")
 	}
+	v.Status.Multiline = v.Prompt.Multiline
 	DrawFooter(b, footer, th, v.Status, ctx, tick, spark, fxOn, extra...)
 	return caret
 }
@@ -608,21 +780,72 @@ func (v *AgentView) liveThoughtPreview() string {
 	return ui.OneLine(text)
 }
 
+func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th Theme) {
+	if r.Empty() || v.approval == nil {
+		return
+	}
+	g := th.Glyphs()
+	fg := th.Status(StatusWarn).Fg
+	if v.approval.isQuestion() {
+		fg = th.Info
+	} else if !v.approval.Request.Grantable {
+		fg = th.Danger
+	}
+	st := render.Style{Fg: fg, Bg: th.BgOverlay, Attrs: render.Bold}
+	b.Fill(r, ' ', st)
+
+	total := 1 + v.PendingApprovals()
+	var text string
+	if v.approval.isQuestion() {
+		text = " ? question pending"
+		if total > 1 {
+			text += " (" + itoa(total) + " waiting)"
+		}
+		text += " — resize taller to answer, or press esc to dismiss "
+	} else {
+		text = " " + g.Warn + " approval pending"
+		if total > 1 {
+			text += " (" + itoa(total) + " waiting)"
+		} else if v.approval.Request.Rule != "" {
+			text += " (" + v.approval.Request.Rule + ")"
+		}
+		text += " — resize taller to review, or press esc to deny "
+	}
+	render.Styled(text, st).Truncate(r.W).Draw(b, r.X, r.Y)
+}
+
 func (v *AgentView) drawQueue(b *render.Buffer, r render.Rect, th Theme) {
-	if r.Empty() {
+	if r.Empty() || r.W <= 2 {
 		return
 	}
 	b.Fill(r, ' ', th.Base())
 	g := th.Glyphs()
-	render.Styled("queued while busy — sent when this turn ends", th.Subtle()).
+	header := "queued while busy — sent when this turn ends"
+	headerStyle := th.Subtle()
+	if v.queuePaused {
+		header = "queue paused — /queue send, /queue edit, or /queue clear"
+		headerStyle = th.Status(StatusWarn)
+	}
+	render.Styled(header, headerStyle).
 		DrawIn(b, render.Rect{X: r.X + 1, Y: r.Y, W: r.W - 2, H: 1})
-	for i, q := range v.queued {
-		if i+1 >= r.H {
-			break
-		}
+	itemRows := r.H - 1
+	if itemRows <= 0 {
+		return
+	}
+	shown := len(v.queued)
+	overflow := 0
+	if len(v.queued) > itemRows {
+		shown = max(itemRows-1, 0)
+		overflow = len(v.queued) - shown
+	}
+	for i := range shown {
 		render.Styled("  "+g.Arrow+" ", th.Status(StatusInfo)).
-			Append(strings.ReplaceAll(q, "\n", " "), th.Muted()).
+			Append(strings.ReplaceAll(v.queued[i], "\n", " "), th.Muted()).
 			Truncate(r.W-2).Draw(b, r.X+1, r.Y+1+i)
+	}
+	if overflow > 0 {
+		render.Styled("  +"+itoa(overflow)+" more queued", th.Subtle()).
+			Truncate(r.W-2).Draw(b, r.X+1, r.Y+1+shown)
 	}
 }
 

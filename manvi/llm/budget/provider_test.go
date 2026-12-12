@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
@@ -548,4 +549,115 @@ data: {"type":"message_stop"}
 	if resp.Usage.TaskID != "task-haiku-long-search" {
 		t.Fatalf("TaskID = %q, want %q", resp.Usage.TaskID, "task-haiku-long-search")
 	}
+}
+
+type pricedOpenAICompat struct {
+	*openaicompat.Adapter
+}
+
+func (*pricedOpenAICompat) Capability(string) (llm.Capability, bool) {
+	return llm.Capability{ContextWindow: 100_000, MaxOutputTokens: 100}, true
+}
+
+func (*pricedOpenAICompat) AttemptGateSupported() bool { return true }
+
+func (*pricedOpenAICompat) PriceOf(string) (budget.Prices, bool) {
+	return budget.Prices{Rates: budget.Rates{Input: 10, Output: 20, CacheWrite: 10, CacheRead: 2}}, true
+}
+
+func TestBudgetStreamForwardsUsageSoFar(t *testing.T) {
+	// Compile-time check that budget.UsageReporter is aliased to llm.UsageReporter.
+	var _ = func(u *llm.UsageReporter) *budget.UsageReporter { return u }
+
+	t.Run("anthropic", func(t *testing.T) {
+		const cut = `event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":200,"cache_read_input_tokens":800}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+`
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, cut)
+		}))
+		defer server.Close()
+
+		p := &budget.Provider{Inner: anthropic.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: ledger(t, 1_000_000_000)}
+		stream, err := p.Stream(context.Background(), request())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = stream.Close() }()
+
+		for {
+			if _, err := stream.Next(); err != nil {
+				break
+			}
+		}
+		reporter, ok := stream.(llm.UsageReporter)
+		if !ok {
+			t.Fatal("budgetStream does not implement llm.UsageReporter")
+		}
+		u, ok := reporter.UsageSoFar()
+		if !ok || u.InputTokens != 1000 || u.CacheReadTokens != 800 {
+			t.Fatalf("UsageSoFar() = (%+v, %v), want InputTokens=1000 CacheReadTokens=800, true", u, ok)
+		}
+	})
+
+	t.Run("openaicompat", func(t *testing.T) {
+		const cut = `data: {"choices":[{"delta":{"content":"The"}}],"usage":{"prompt_tokens":77,"completion_tokens":1}}` + "\n\n"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, cut)
+		}))
+		defer server.Close()
+
+		inner := &pricedOpenAICompat{Adapter: openaicompat.New(openaicompat.Options{
+			Name:             "test-oai",
+			BaseURL:          server.URL,
+			DefaultMaxTokens: 100,
+			Validate:         func(llm.Request) error { return nil },
+			Header:           func() (http.Header, error) { return http.Header{}, nil },
+		})}
+		p := &budget.Provider{Inner: inner, Ledger: ledger(t, 1_000_000_000)}
+		req := request()
+		req.Model = "oai-model"
+		stream, err := p.Stream(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = stream.Close() }()
+
+		for {
+			if _, err := stream.Next(); err != nil {
+				break
+			}
+		}
+		reporter, ok := stream.(llm.UsageReporter)
+		if !ok {
+			t.Fatal("budgetStream does not implement llm.UsageReporter")
+		}
+		u, ok := reporter.UsageSoFar()
+		if !ok || u.InputTokens != 77 || u.OutputTokens != 1 {
+			t.Fatalf("UsageSoFar() = (%+v, %v), want InputTokens=77 OutputTokens=1, true", u, ok)
+		}
+	})
+
+	t.Run("inner without UsageReporter returns false", func(t *testing.T) {
+		p := &budget.Provider{Inner: &deadlineProbe{}, Ledger: ledger(t, 1_000_000_000)}
+		stream, err := p.Stream(context.Background(), request())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = stream.Close() }()
+
+		reporter, ok := stream.(llm.UsageReporter)
+		if !ok {
+			t.Fatal("budgetStream does not implement llm.UsageReporter")
+		}
+		if u, ok := reporter.UsageSoFar(); ok || u != (llm.Usage{}) {
+			t.Fatalf("UsageSoFar() = (%+v, %v), want zero usage and false", u, ok)
+		}
+	})
 }

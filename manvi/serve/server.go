@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -38,12 +40,25 @@ type Server struct {
 	// the process lifetime, because they are operator posture rather than
 	// per-request arguments — a host that could weaken hard rules per call
 	// would make the gate advisory.
-	hardRules      bool
-	allowNeighbors bool
-	allowSameDir   bool
-	posture        Posture
+	hardRules        bool
+	hardRulesOrigin  string
+	allowNeighbors   bool
+	allowSameDir     bool
+	posture          Posture
+	postureTier      string
+	weakenedFlags    []string
+	degradedMu       sync.Mutex
+	degradedChecks   []string
+	activeGrantCount int
+	activeGrants     func(root string) int
 	// diagnostics is Options.Diagnostics; nil means os.Stderr.
 	diagnostics io.Writer
+
+	// attachMu enforces single-session attachment: two connections may never
+	// attach to the same Server concurrently.
+	attachMu sync.Mutex
+	// defaultOut is the writer passed to New, used by Serve for stdio mode.
+	defaultOut io.Writer
 
 	// out serializes writes. The read loop and every lane write to it (see
 	// lanes.go), and two goroutines interleaving partial lines would corrupt
@@ -51,8 +66,11 @@ type Server struct {
 	mu  sync.Mutex
 	out *bufio.Writer
 	// laneErr is the first write failure a lane hit. A lane cannot return it
-	// to anyone, so Serve reports it when it ends.
+	// to anyone, so Attach reports it when the session ends.
 	laneErr error
+	// activeLanes is the live lane pool while Serve is running, used by
+	// serve.cancel to cancel queued or in-flight lane requests.
+	activeLanes *lanes
 
 	// chat holds per-conversation compaction ledgers and calibrators. It is
 	// what makes compaction one-way rather than recomputed each step.
@@ -66,6 +84,18 @@ type Server struct {
 	graphCache subsystemCache
 	router     *Router
 	configErr  error
+	hostRPC    *HostRPC
+
+	hostCallMu       sync.Mutex
+	hostCallSeq      atomic.Uint64
+	pendingHostCalls map[string]chan Response
+	hostClosed       bool
+
+	// bundleMu guards the stateless in-memory org policy bundle applied via
+	// policy.bundle.verify_and_apply for this serve session. Anti-rollback
+	// persistence remains owned by the host (policy-bundle-state.json).
+	bundleMu     sync.RWMutex
+	activeBundle *appliedPolicyBundle
 }
 
 // Options configures a Server.
@@ -75,6 +105,10 @@ type Options struct {
 	// embedders must set it explicitly. False is honoured but reported, because a
 	// gate that was turned off must never look like a gate that passed.
 	HardRules bool
+	// HardRulesOrigin records where HardRules came from, typically the origin
+	// returned by flags.EffectiveHardRules, so hello can report why hard rules
+	// are on or off to detached clients.
+	HardRulesOrigin string
 	// AllowNeighbors mirrors policy.scope.allow_neighbors.
 	AllowNeighbors bool
 	// AllowSameDir mirrors policy.scope.allow_same_dir.
@@ -88,6 +122,21 @@ type Options struct {
 	// since a process being driven over stdio by another program is by
 	// definition embedded.
 	Posture Posture
+	// PostureTier optionally supplies the operator's canonical harness posture
+	// ("strict", "dev", or "yolo") from flags.HarnessPosture. When empty, it is
+	// derived from Posture and HardRules via ResolvePostureTier.
+	PostureTier string
+	// WeakenedFlags names safety flags off their safest defaults (formatted as
+	// KEY=VALUE (ORIGIN) matching the TUI status bar).
+	WeakenedFlags []string
+	// DegradedChecks seeds checks known to be unable to run at server startup.
+	DegradedChecks []string
+	// ActiveGrantCount seeds the active override grant count for governance
+	// summaries when ActiveGrants is nil or no root is supplied.
+	ActiveGrantCount int
+	// ActiveGrants optionally resolves the active grant count for a repository
+	// root when governance.status is queried with a root parameter.
+	ActiveGrants func(root string) int
 	// Subsystems resolves the repository's subsystem map (code_graph.json) for
 	// policy.check.file's neighbor-scope rung. When nil, the server lazily reads
 	// and caches the root's code_graph.json when present.
@@ -100,6 +149,10 @@ type Options struct {
 	// answers on the wire: today the stack of a recovered panic. Nil means
 	// os.Stderr. It must not be the protocol stream.
 	Diagnostics io.Writer
+	// HostRPC, when non-nil, binds each active Serve session so harness
+	// components (such as the host budget authorizer) can issue reverse RPCs
+	// back to the host over the same NDJSON channel.
+	HostRPC *HostRPC
 }
 
 // New builds a Server.
@@ -108,25 +161,44 @@ func New(w io.Writer, opts Options) *Server {
 	if posture == "" {
 		posture = PostureHost
 	}
+	postureTier := ResolvePostureTier(posture, opts.PostureTier, opts.HardRules)
+	weakened := make([]string, len(opts.WeakenedFlags))
+	copy(weakened, opts.WeakenedFlags)
+	degraded := make([]string, len(opts.DegradedChecks))
+	copy(degraded, opts.DegradedChecks)
+	if w == nil {
+		w = io.Discard
+	}
 	s := &Server{
-		hardRules:      opts.HardRules,
-		allowNeighbors: opts.AllowNeighbors,
-		allowSameDir:   opts.AllowSameDir,
-		posture:        posture,
-		subsystems:     opts.Subsystems,
-		out:            bufio.NewWriter(w),
-		diagnostics:    opts.Diagnostics,
+		hardRules:        opts.HardRules,
+		hardRulesOrigin:  opts.HardRulesOrigin,
+		allowNeighbors:   opts.AllowNeighbors,
+		allowSameDir:     opts.AllowSameDir,
+		posture:          posture,
+		postureTier:      postureTier,
+		weakenedFlags:    weakened,
+		degradedChecks:   degraded,
+		activeGrantCount: opts.ActiveGrantCount,
+		activeGrants:     opts.ActiveGrants,
+		subsystems:       opts.Subsystems,
+		defaultOut:       w,
+		out:              bufio.NewWriter(w),
+		diagnostics:      opts.Diagnostics,
+		hostRPC:          opts.HostRPC,
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
-		OpHello:              func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) },
-		OpPolicyCheckFile:    func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) },
-		OpPolicyCheckCommand: func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) },
-		OpCapabilityProbe:    s.probe,
-		OpLocalScan:          s.localScan,
-		OpChatPrepare:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
-		OpChatSettle:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) },
-		OpChatForget:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) },
+		OpHello:                      func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) },
+		OpPolicyCheckFile:            func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) },
+		OpPolicyCheckCommand:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) },
+		OpPolicyBundleVerifyAndApply: func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.verifyAndApplyBundle(raw) },
+		OpGovernanceStatus:           func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.governanceStatus(raw) },
+		OpCapabilityProbe:            s.probe,
+		OpLocalScan:                  s.localScan,
+		OpChatPrepare:                func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
+		OpChatSettle:                 func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) },
+		OpChatForget:                 func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) },
+		OpServeCancel:                func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.serveCancel(raw) },
 	}
 	for _, name := range ops {
 		if err := router.Register(name, builtins[name]); err != nil {
@@ -155,11 +227,14 @@ var ops = []string{
 	OpHello,
 	OpPolicyCheckFile,
 	OpPolicyCheckCommand,
+	OpGovernanceStatus,
+	OpPolicyBundleVerifyAndApply,
 	OpCapabilityProbe,
 	OpLocalScan,
 	OpChatPrepare,
 	OpChatSettle,
 	OpChatForget,
+	OpServeCancel,
 }
 
 // Serve reads requests until r is exhausted or ctx is cancelled.
@@ -174,15 +249,55 @@ var ops = []string{
 // producer may end up parked on a read of a stdin nobody will ever close; it
 // exits when cancellation fires, which is exactly the case where it matters,
 // and dies with the process otherwise.
-func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
+func (s *Server) Serve(ctx context.Context, r io.Reader) error {
+	return s.Attach(ctx, r, s.defaultOut)
+}
+
+// Attach serves one connection's transport pair (r, w) on this Server until r
+// is exhausted, ctx is cancelled, or the stream fails. Long-lived state (chat
+// sessions, capability probe cache, subsystem graph cache, router) persists
+// across sequential Attach calls. Two connections may never attach
+// concurrently.
+//
+// Before returning, Attach drains every in-flight lane response, flushes w,
+// and resets connection-scoped write state so no response or error from this
+// session can leak onto the next connection.
+func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
+	if !s.attachMu.TryLock() {
+		return errors.New("server already has an attached session")
+	}
+	defer s.attachMu.Unlock()
+
+	if w == nil {
+		w = io.Discard
+	}
+	s.mu.Lock()
+	s.out = bufio.NewWriter(w)
+	s.laneErr = nil
+	s.mu.Unlock()
+
+	if s.hostRPC != nil {
+		s.hostRPC.Bind(s)
+		defer s.hostRPC.Unbind(s)
+	}
+	defer s.closePendingHostCalls()
+
 	pool := newLanes(s)
+	s.mu.Lock()
+	s.activeLanes = pool
+	s.mu.Unlock()
 	// Every way out of the loop waits for the lanes: their requests were
 	// accepted, so each is owed its one response.
 	defer func() {
 		pool.drain()
+		s.mu.Lock()
+		if s.activeLanes == pool {
+			s.activeLanes = nil
+		}
+		s.mu.Unlock()
 		if flushErr := s.flush(); err == nil {
 			err = flushErr
 		}
@@ -190,6 +305,8 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		if err == nil {
 			err = s.laneErr
 		}
+		s.laneErr = nil
+		s.out = bufio.NewWriter(io.Discard)
 		s.mu.Unlock()
 	}()
 	reader := bufio.NewReaderSize(r, 64<<10)
@@ -262,8 +379,15 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		if len(line) == 0 {
 			continue
 		}
-		var req Request
-		if jsonErr := json.Unmarshal(line, &req); jsonErr != nil {
+		var frame struct {
+			ID     string          `json:"id"`
+			Op     string          `json:"op"`
+			Params json.RawMessage `json:"params,omitempty"`
+			OK     *bool           `json:"ok,omitempty"`
+			Result json.RawMessage `json:"result,omitempty"`
+			Error  *Error          `json:"error,omitempty"`
+		}
+		if jsonErr := json.Unmarshal(line, &frame); jsonErr != nil {
 			// No id to correlate against — the line did not parse — so the
 			// error goes out with an empty id. A host cannot route it to a
 			// waiting call, but it can log it, which beats silence.
@@ -271,13 +395,29 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 				OK:    false,
 				Error: badRequest("malformed request line: %v", jsonErr),
 			})
+			if flushErr := s.flush(); flushErr != nil {
+				return flushErr
+			}
 			continue
 		}
+		if frame.Op == "" && frame.OK != nil && frame.ID != "" {
+			s.deliverHostResponse(Response{
+				ID:     frame.ID,
+				OK:     *frame.OK,
+				Result: frame.Result,
+				Error:  frame.Error,
+			})
+			continue
+		}
+		req := Request{ID: frame.ID, Op: frame.Op, Params: frame.Params}
 		if req.ID == "" {
 			s.writeResponse(Response{
 				OK:    false,
 				Error: badRequest("request is missing an id; a response the host cannot route is indistinguishable from a hang"),
 			})
+			if flushErr := s.flush(); flushErr != nil {
+				return flushErr
+			}
 			continue
 		}
 
@@ -335,10 +475,8 @@ func recoveredTo(diagnostics io.Writer, fn func() (any, *Error)) (result any, op
 		_, _ = fmt.Fprintf(diagnostics, "manvi serve: internal defect: %v\n%s\n", panicked, debug.Stack())
 		result = nil
 		opErr = &Error{
-			Code: ErrInternal,
-			Message: fmt.Sprintf(
-				"the harness failed while serving this request: %v; "+
-					"this is a defect in manvi, not in the request", panicked),
+			Code:      ErrInternal,
+			Message:   "the harness failed while serving this request; this is a defect in manvi, not in the request",
 			Retryable: false,
 		}
 	}()
@@ -347,12 +485,21 @@ func recoveredTo(diagnostics io.Writer, fn func() (any, *Error)) (result any, op
 
 // dispatch runs one request and writes exactly one response.
 func (s *Server) dispatch(ctx context.Context, req Request) {
+	s.dispatchLane(ctx, req, nil)
+}
+
+// dispatchLane runs one request and writes exactly one response, normalizing
+// errors from a serve.cancel-cancelled request to E_CANCELLED.
+func (s *Server) dispatchLane(ctx context.Context, req Request, cancelEntry *laneCancelEntry) {
 	diagnostics := s.diagnostics
 	if diagnostics == nil {
 		diagnostics = os.Stderr
 	}
 	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
+		if cancelEntry != nil && cancelEntry.cancelled.Load() {
+			opErr = cancelledError()
+		}
 		s.writeResponse(Response{ID: req.ID, OK: false, Error: opErr})
 		return
 	}
@@ -361,13 +508,35 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 		// The handler produced something unserialisable. That is a defect
 		// here, not in the request, and it is reported as one rather than
 		// dropped — a host waiting on this id would otherwise hang forever.
+		_, _ = fmt.Fprintf(diagnostics, "manvi serve: encoding %s result: %v\n", req.Op, err)
 		s.writeResponse(Response{
 			ID: req.ID, OK: false,
-			Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding %s result: %v", req.Op, err)},
+			Error: &Error{
+				Code:      ErrInternal,
+				Message:   "the harness failed to encode the response; this is a defect in manvi, not in the request",
+				Retryable: false,
+			},
 		})
 		return
 	}
 	s.writeResponse(Response{ID: req.ID, OK: true, Result: encoded})
+}
+
+func (s *Server) serveCancel(raw json.RawMessage) (any, *Error) {
+	var p ServeCancelParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, badRequest("serve.cancel params: %v", err)
+		}
+	}
+	if strings.TrimSpace(p.ID) == "" {
+		return nil, badRequest("serve.cancel requires a non-empty id")
+	}
+	s.mu.Lock()
+	pool := s.activeLanes
+	s.mu.Unlock()
+	cancelled := pool != nil && pool.cancel(p.ID)
+	return ServeCancelResult{ID: p.ID, Cancelled: cancelled}, nil
 }
 
 func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {
@@ -379,33 +548,72 @@ func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {
 }
 
 func (s *Server) hello(raw json.RawMessage) (any, *Error) {
-	var p HelloParams
-	// Params are optional on hello: a host that only wants to learn the
-	// version has nothing to declare.
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, badRequest("hello params: %v", err)
-		}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, badRequest("hello params are required")
 	}
-	if p.Protocol != 0 && p.Protocol != ProtocolVersion {
+	var p HelloParams
+	if e := decodeParams(raw, OpHello, &p); e != nil {
+		return nil, e
+	}
+	if p.Protocol <= 0 {
+		return nil, badRequest("hello requires a positive protocol version, got %d", p.Protocol)
+	}
+	if p.MinProtocol < 0 || p.MaxProtocol < 0 {
+		return nil, badRequest("hello min_protocol (%d) and max_protocol (%d) must not be negative", p.MinProtocol, p.MaxProtocol)
+	}
+	hostMin, hostMax := p.Protocol, p.Protocol
+	if p.MinProtocol > 0 {
+		hostMin = p.MinProtocol
+	}
+	if p.MaxProtocol > 0 {
+		hostMax = p.MaxProtocol
+	}
+	if hostMin > hostMax {
+		return nil, badRequest("hello protocol range is invalid: min_protocol %d exceeds max_protocol %d", hostMin, hostMax)
+	}
+	if p.Protocol < hostMin || p.Protocol > hostMax {
+		return nil, badRequest("hello protocol %d is outside declared range [%d, %d]", p.Protocol, hostMin, hostMax)
+	}
+	low := max(hostMin, MinProtocolVersion)
+	high := min(hostMax, MaxProtocolVersion)
+	if low > high {
 		return nil, &Error{
 			Code: ErrBadRequest,
 			Message: fmt.Sprintf(
-				"protocol mismatch: host speaks %d, this harness speaks %d — "+
+				"protocol mismatch: host speaks %d (range [%d, %d]), this harness speaks %d (range [%d, %d]) — "+
 					"a field that changed meaning would be mis-decoded rather than rejected, "+
 					"so the mismatch is refused here instead of surfacing as a wrong policy decision",
-				p.Protocol, ProtocolVersion),
+				p.Protocol, hostMin, hostMax, ProtocolVersion, MinProtocolVersion, MaxProtocolVersion),
 		}
 	}
+	if p.BudgetAuthority && s.hostRPC != nil {
+		s.hostRPC.EnableBudgetAuthority()
+	}
 	capability := childenv.Advertised()
+	governance := s.governanceSummary("")
+	var assistCallerClasses []string
+	if _, ok := s.router.handlers[OpWorkAssistComplete]; ok {
+		assistCallerClasses = []string{AssistCallerInteractive, AssistCallerBackground}
+	}
 	return HelloResult{
-		Protocol:                     ProtocolVersion,
+		Protocol:                     high,
+		MinProtocol:                  MinProtocolVersion,
+		MaxProtocol:                  MaxProtocolVersion,
 		Ops:                          s.router.operations(),
 		Posture:                      string(s.posture),
+		HardRules:                    s.hardRules,
+		HardRulesOrigin:              s.hardRulesOrigin,
+		AllowNeighbors:               s.allowNeighbors,
+		AllowSameDir:                 s.allowSameDir,
+		CommandAllowlistDefault:      s.posture.commandAllowlistDefault(),
+		BudgetRPC:                    s.hostRPC != nil,
+		Governance:                   &governance,
 		ManagedProviders:             s.router.managed(),
+		ManagedCapabilities:          s.router.managedCaps(),
 		OpLimits:                     s.opLimits(),
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
+		AssistCallerClasses:          assistCallerClasses,
 	}, nil
 }
 

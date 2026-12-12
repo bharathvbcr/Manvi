@@ -227,6 +227,54 @@ func TestAToolActivatedEarlierInTheResponseRuns(t *testing.T) {
 	}
 }
 
+// The same activate-then-use guarantee holds on a frozen Anthropic conversation
+// where top-level tools cannot mutate mid-turn: all loop-eligible tools are
+// declared up front and activation widens the offered set via WireNotice.
+func TestActivatedToolRunsOnFrozenAnthropicProvider(t *testing.T) {
+	t.Run("next step", func(t *testing.T) {
+		script := []string{
+			wireStart + wireThinkingBlock(0, "activate", "sig-1") +
+				wireToolCall(1, "c1", tools.ActivateToolName, `"{}"`, true) + wireFinish("tool_use"),
+			wireStart + wireThinkingBlock(0, "use", "sig-2") +
+				wireToolCall(1, "c2", "specialized_read", `"{}"`, true) + wireFinish("tool_use"),
+			thinkingAnswer("sig-3"),
+		}
+		c := newConvo(t, script, nil)
+		activations, ran, _ := registerDynamicTools(t, c.reg, true)
+		if err := c.turn("p", "go", nil); err != nil {
+			t.Fatal(err)
+		}
+		if *activations != 1 || *ran != 1 {
+			t.Fatalf("activations=%d specialized_read=%d, want 1 and 1", *activations, *ran)
+		}
+		if res := loggedToolResult(t, c.log, "c2"); res.IsError {
+			t.Fatalf("the activated call came back as an error: %+v", res)
+		}
+		assertFrameStable(t, c.requests())
+	})
+
+	t.Run("same response", func(t *testing.T) {
+		script := []string{
+			wireStart + wireThinkingBlock(0, "activate and use", "sig-1") +
+				wireToolCall(1, "a", tools.ActivateToolName, `"{}"`, true) +
+				wireToolCall(2, "b", "specialized_read", `"{}"`, true) + wireFinish("tool_use"),
+			thinkingAnswer("sig-2"),
+		}
+		c := newConvo(t, script, nil)
+		activations, ran, _ := registerDynamicTools(t, c.reg, true)
+		if err := c.turn("p", "go", nil); err != nil {
+			t.Fatal(err)
+		}
+		if *activations != 1 || *ran != 1 {
+			t.Fatalf("activations=%d specialized_read=%d, want 1 and 1", *activations, *ran)
+		}
+		if res := loggedToolResult(t, c.log, "b"); res.IsError {
+			t.Fatalf("the activated call came back as an error: %+v", res)
+		}
+		assertFrameStable(t, c.requests())
+	})
+}
+
 // Activation cannot widen a step the loop's own filters narrowed. A chat-only
 // run refuses the activation call itself, so nothing becomes active; a
 // read-only or core-only step that does activate still selects only what it

@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -15,6 +17,9 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 )
 
 func TestParseUSDIsExactAndStrict(t *testing.T) {
@@ -226,5 +231,172 @@ func TestBudgetCommandArguments(t *testing.T) {
 		if err := budgetCommand(context.Background(), io.Discard, args); err == nil {
 			t.Errorf("budget %v was accepted", args)
 		}
+	}
+}
+
+func TestMultiProviderMeteringStepPriceAndZeroCostLocal(t *testing.T) {
+	const geminiTurn = `event: interaction.created
+data: {"interaction":{"id":"i1","status":"in_progress"}}
+
+event: step.start
+data: {"index":0,"step":{"type":"model_output"}}
+
+event: step.delta
+data: {"index":0,"delta":{"type":"text","text":"hello"}}
+
+event: step.stop
+data: {"index":0}
+
+event: interaction.completed
+data: {"interaction":{"id":"i1","status":"completed","usage":{"total_input_tokens":1000,"total_output_tokens":100}}}
+
+data: [DONE]
+
+`
+	const xaiTurn = `data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}
+
+data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100}}
+
+data: [DONE]
+
+`
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, geminiTurn)
+	}))
+	defer geminiSrv.Close()
+
+	var xaiHits atomic.Int32
+	xaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		xaiHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, xaiTurn)
+	}))
+	defer xaiSrv.Close()
+
+	ledgerPath := filepath.Join(t.TempDir(), "shared-ledger.json")
+	t.Setenv(envBudgetLedger, ledgerPath)
+	t.Setenv(envBudgetDaily, "25")
+	t.Setenv(envBudgetRun, "5")
+	t.Setenv(envAnthropicBudget, "")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-fixture")
+	t.Setenv("GEMINI_API_KEY", "fixture-gemini-key")
+	t.Setenv("XAI_API_KEY", "fixture-xai-key")
+	t.Setenv(flags.EnvKey(flags.LLMGeminiBaseURL), geminiSrv.URL)
+	t.Setenv(flags.EnvKey(flags.LLMXAIBaseURL), xaiSrv.URL)
+
+	reg := registry(t)
+	resolver := credentials.NewResolver()
+
+	// Anthropic, Gemini, and xAI are all metered and priced by stepPrice.
+	anth, err := buildProvider(context.Background(), anthropic.Name, reg, resolver, io.Discard, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := anth.(*budget.Provider); !ok {
+		t.Fatalf("anthropic provider = %T, want *budget.Provider", anth)
+	}
+	if stepPrice(anth, "claude-sonnet-5-5") == nil {
+		t.Fatal("stepPrice returned nil for anthropic")
+	}
+
+	gem, err := buildProvider(context.Background(), gemini.Name, reg, resolver, io.Discard, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := gem.(*budget.Provider); !ok {
+		t.Fatalf("gemini provider = %T, want *budget.Provider", gem)
+	}
+	if stepPrice(gem, "gemini-4-hydrogen") == nil {
+		t.Fatal("stepPrice returned nil for gemini")
+	}
+
+	xaiP, err := buildProvider(context.Background(), xai.Name, reg, resolver, io.Discard, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := xaiP.(*budget.Provider); !ok {
+		t.Fatalf("xai provider = %T, want *budget.Provider", xaiP)
+	}
+	if stepPrice(xaiP, "grok-4.6") == nil {
+		t.Fatal("stepPrice returned nil for xai")
+	}
+
+	// Local models remain explicitly zero-cost and unblocked when USD caps are active.
+	localAdapter := local.New(local.Config{BaseURL: "http://127.0.0.1:11434/v1"}, nil)
+	meteredLocal, err := meterProvider(context.Background(), localAdapter)
+	if err != nil {
+		t.Fatalf("meterProvider(local) failed under active caps: %v", err)
+	}
+	if _, ok := meteredLocal.(*local.Adapter); !ok {
+		t.Fatalf("meterProvider(local) = %T, want unwrapped *local.Adapter", meteredLocal)
+	}
+
+	// Execute a Gemini turn and an xAI turn and verify schema v3 ledger settlement.
+	runTurn := func(p llm.Provider, model string) {
+		t.Helper()
+		s, err := p.Stream(context.Background(), llm.Request{
+			Model:     model,
+			MaxTokens: 256,
+			Messages:  []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+		})
+		if err != nil {
+			t.Fatalf("%s stream: %v", p.Name(), err)
+		}
+		for {
+			if _, err := s.Next(); err != nil {
+				break
+			}
+		}
+		if _, err := s.Response(); err != nil {
+			t.Fatalf("%s response: %v", p.Name(), err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("%s close: %v", p.Name(), err)
+		}
+	}
+	runTurn(gem, "gemini-4-hydrogen")
+	runTurn(xaiP, "grok-4.6")
+
+	snap, err := budget.Inspect(context.Background(), ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.SchemaVersion != 3 {
+		t.Fatalf("SchemaVersion = %d, want 3", snap.SchemaVersion)
+	}
+	if snap.Providers[gemini.Name].Settled != 1 || snap.Providers[gemini.Name].SpentNanoUSD <= 0 {
+		t.Fatalf("gemini provider bucket = %+v", snap.Providers[gemini.Name])
+	}
+	if snap.Providers[xai.Name].Settled != 1 || snap.Providers[xai.Name].SpentNanoUSD <= 0 {
+		t.Fatalf("xai provider bucket = %+v", snap.Providers[xai.Name])
+	}
+
+	var report strings.Builder
+	if err := showBudget(context.Background(), &report); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"daily cap  $25.00", "run cap    $5.00", "daily ", "runs ", "providers ", "gemini", "xai"} {
+		if !strings.Contains(report.String(), want) {
+			t.Errorf("showBudget missing %q:\n%s", want, report.String())
+		}
+	}
+
+	// A tiny per-run cap blocks before sending HTTP traffic.
+	t.Setenv(envBudgetRun, "0.000001")
+	tightXAI, err := buildProvider(context.Background(), xai.Name, reg, resolver, io.Discard, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitsBefore := xaiHits.Load()
+	if _, err := tightXAI.Stream(context.Background(), llm.Request{
+		Model:     "grok-4.6",
+		MaxTokens: 256,
+		Messages:  []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+	}); !errors.Is(err, budget.ErrExhausted) {
+		t.Fatalf("over-cap xAI stream = %v, want budget.ErrExhausted", err)
+	}
+	if xaiHits.Load() != hitsBefore {
+		t.Fatalf("HTTP request was sent despite budget exhaustion: hits %d -> %d", hitsBefore, xaiHits.Load())
 	}
 }

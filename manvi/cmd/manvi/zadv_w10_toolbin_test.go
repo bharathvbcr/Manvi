@@ -185,9 +185,12 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"codingagent/agy.go":            "LookPath of toolBinary output, requires absolute",
 		"devcouncil/workspace.go":       "LookPath of the configured DevmapBinary",
 		"devcouncil/devbridge.go":       "operator-pinned env only",
+		"devcouncil/pr_tools.go":        "LookPath of MANVI_WAYLODE_WORKTREE_BINARY or waylode-worktree; the result must be absolute before exec, so cmd.Dir (the agent-writable root) cannot redirect it",
+		"serve/pr.go":                   "same resolution and absolute-path requirement as devcouncil/pr_tools.go, for the pr.* serve operations",
 		"serve/verify_checks.go":        "LookPath of the configured VerifierBinary",
 		"cmd/anthropic-account/main.go": "lookPath injection for the account tool",
 		"internal/contract/env.go":      "comment",
+		"sandbox/netns_bridge.go":       "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",
 		"ui/tui/trustedtool.go":         "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
 	}
 	var found []string

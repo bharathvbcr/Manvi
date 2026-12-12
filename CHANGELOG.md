@@ -21,12 +21,187 @@ under **Unreleased** in the same commit as the code.
 
 ## [Unreleased]
 
+### Fixed
+
+- Compaction planning and server-side overflow checks now project history
+  through the same read-only wire filters as request assembly (stripping
+  non-replayable reasoning blocks, stale reasoning, and uncarried
+  mid-conversation system notices without logging duplicate drops). Local and
+  xAI reasoning sessions and cross-provider handoffs no longer count stripped
+  reasoning tokens toward the context budget, preventing premature tool-result
+  compaction, KV prefix cache invalidation, and false context-overflow events.
+
 ### Added
 
+- PR orchestration plane (`pr.sync`, `pr.cluster`, `pr.plan`, `pr.execute`) in `manvi serve` and matching native tools (`devcouncil_pr_sync`, `devcouncil_pr_cluster`, `devcouncil_pr_plan`, `devcouncil_pr_execute`). Read-only and dry-run operations delegate locally to `waylode-worktree pr --json`; `pr.execute` / `devcouncil_pr_execute` fail closed unless a verified `plan_hash` and either an explicit `approval_receipt` or an approved `work.decisions` `decision_id` are supplied.
+- `docs/04-visual-architecture-guide.html`: added WCAG 2.2 Level AAA (>= 7:1) high-contrast light and dark theme layers driven by `@media (prefers-contrast: more)` and a persistent header contrast toggle (`toggleContrast()` with `aria-pressed` and `localStorage` fallback), explicit accessible inline link styling, `@media (forced-colors: active)` support for Windows High Contrast Mode, and baseline Level AA contrast token fixes across default light and dark themes.
+- Sandbox network isolation (`manvi/sandbox`): unified egress mode resolution so zero-value `WorkspaceSpec` defaults fail-closed to `EgressDenyAll` on both macOS Seatbelt and Linux bubblewrap (requiring explicit `EgressOpen` for unrestricted networking), kept `--unshare-net` enabled for Linux `EgressAllowlist`, added host credential-broker Unix socket masking (`/run/user/<uid>`, `/run/dbus`, `/var/run/docker.sock`, `/run/docker.sock`), added an unprivileged Linux network-namespace loopback TCP-to-Unix proxy bridge (`WrapArgvWithNetnsBridge`, `StartLoopbackBridge`), and added an in-process Go HTTP/CONNECT egress proxy (`StartEgressProxy`) enforcing `AllowedDomains`, `DenyRawIPs`, DNS-before-dial SSRF/cloud-metadata checks, header/concurrency/timeout guardrails, and leak-free session cleanup.
+- `ui.Event.CallID` (`call_id,omitempty`): `ui.Project` now carries tool call IDs from `ToolCall`, `ToolResult`, `PolicyDenied`, and `PolicyQualified` session records so the TUI and NDJSON consumers can correlate interleaved parent and subagent tool calls deterministically by `(Agent, CallID)` while falling back to same-agent positional pairing when `call_id` is absent.
+- Provider-adaptive tool profiles with prompt-cache stability: added operator-scoped `harness.tool_profile` (`minimal`, `standard`, `full`, defaulting to `minimal` for all providers; `harness.dynamic_tools` and `llm.local.dynamic_tools` remain backward-compatible aliases) and `harness.tool_idle_turns` (default `6`, `0` disables eviction). `tools.Registry.SyncToolProfile` preserves active tools across turns and mid-session switches, omits `devcouncil_search_tools` and `devcouncil_activate_tools` under `full`, emits `ActiveSchemas()` with sorted bootstrap tools followed by dynamically activated tools in activation order for KV-cache prefix stability, persists and replays `tool/activated` and `tool/deactivated` events in session logs, and evicts idle extended tool groups at turn boundaries. Classified `devcouncil_git_*` (`git` group) and `devcouncil_dev_inspect` (`dev` group) as extended tools and fixed the initial active predicate to `!t.Extended`.
+- `devcouncil_code_extended` Extended tool in `tools.GroupNav` carrying the 9 specialized CLI-backed devmap operations (`blast`, `suspects`, `skeleton`, `literals`, `doc_drift`, `routes`, `api_impact`, `cypher`, `preview`), shrinking core `devcouncil_code` to the 5 `devmap.Client.Advanced` kinds and 6 parameters.
+- `tools.GroupWork` (`"work"`) tool group decoupling the 6 `work_*` board tools from `tools.GroupTask`.
+- Short-lived verification report cache in `manvi/devcouncil` (keyed by active lease token, git revision, and working-tree diff digest, invalidated immediately on mutating calls and lease changes) so `devcouncil_get_gaps` and `devcouncil_get_next_actions` reuse `devcouncil_verify_task` reports.
+- Probe caching for `devcouncil_dev_inspect` (`resolveDevCLI` / `isGoDevCouncilBinary`) keyed by `MANVI_DEVCOUNCIL_BINARY`, resolved path, file size, and modification time, and moved `devcouncil_dev_inspect` from `tools.GroupCore` to `tools.GroupTask`.
+- Unified `agents.InstanceManager` tracking, cancellation, and inbox messaging for `devcouncil_spawn_subagents` children alongside `devcouncil_invoke_subagent`.
+- Legacy guidance in `devcouncil_search_tools` descriptions for `devcouncil_spawn_subagents`, `devcouncil_graph_query`, `devcouncil_code_dead`, `devcouncil_graph_context`, `devcouncil_get_gaps`, and `devcouncil_get_next_actions`.
+
+- Native desktop broker read-only `cancel` operation: `manvi-desktop` now accepts a `cancel` request targeting an in-flight read-only helper (`probe`, `observe`, or visual `resolve_target`), bypassing the `MAX_HELPERS` gate, terminating the orphaned worker, clearing `session.pending`, and succeeding idempotently for already-completed requests without advancing `session.epoch` or altering cached session state (mutative ops remain uncancellable). `computer.Client.awaitReply` now sends a bounded `cancel` handshake using `context.WithoutCancel(ctx)` when a written read-only worker call is cancelled or times out, and fails closed by retiring the broker if `cancel` fails or times out.
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
 
 ### Changed
 
+- `devcouncil` ref-guard root-file rollback (`writeRootFile`): replaced the
+  predictable `.guard-tmp` `os.WriteFile`/`os.Rename` sequence with
+  `os.OpenRoot` + `treefile.Publish` (random `O_CREAT|O_EXCL|O_NOFOLLOW`
+  temporary sibling with `ExactPerm: true, Replace: true`) and switched mode
+  inspection to `Lstat`, refusing non-regular targets so a planted `.guard-tmp`
+  symlink cannot redirect rollback writes outside `.git/`.
+- TUI approval card: split `ApprovalCard` into a scrollable body (rule, subject,
+  task, reason, and diff preview) and a pinned action footer (decision options,
+  multi-select instructions, `stageReason` editor, and non-grantable notice) so
+  options and the reason editor stay visible in 80x24 terminals with collapsed
+  or expanded diffs. Replaced subject-only paging with unified body scrolling
+  via `PgUp`, `PgDn`, and mouse wheel over the body area; gated `markPainted()`,
+  `1`–`9`, and `Enter` on full visibility of active controls; added a compact
+  pending-approval strip with resize and `Esc` cues for short panes
+  (`area.H <= 6`); and guarded queued card promotion in `AgentView.PopApproval`
+  against stray `Esc` presses.
+- Budget-aware `PostExecute` tool output capping: `Loop.runCall` now computes a
+  per-result byte cap from `Loop.Budget()`, static prompt/schema tokens, and the
+  tokenizer `Calibrator`, passing it via `tools.View` (and bounding
+  `devcouncil_batch` by the same cap). A stateless `PostExecute` listener on
+  `tools.Registry` truncates oversized `Result.Text` and `Result.Content` text
+  blocks on UTF-8 rune boundaries using shared head-and-tail truncation while
+  preserving `ImageBlock` entries, credential scrubbing, and `hygiene` escaping.
+  Truncated results clear `Result.OnShown`, so `devcouncil_write_file` continues
+  to refuse overwriting files whose read was truncated.
+- `tools.Registry`: compiles every tool's `InputSchema` at registration time
+  with `github.com/santhosh-tekuri/jsonschema/v6` and validates call arguments
+  before handler execution (including `devcouncil_batch` and `devcouncil_script`
+  via `Registry.ValidateCall`), rejecting missing required fields, unknown keys,
+  wrong types, enum/range violations, duplicate JSON keys, trailing tokens, and
+  `null` payloads with concise single-paragraph errors. Every native tool object
+  schema declaring `properties` now sets `"additionalProperties": false` (while
+  keeping free-form `mcp_call_tool.arguments` and `devcouncil_batch.calls[].args`
+  open), enforced by `TestNativeToolSchemasRequireAdditionalPropertiesFalse`.
+- System prompt router and built-in role prompts: condensed the five behavioral
+  sections (`codebase-review`, `mode-guidance`, `problem-deconstruction`,
+  `hardening-stress-testing`, `inquiry-impact`) to concise single-line guidance
+  by default (reducing the frontier base prompt from 678 to 454 estimated
+  tokens), removed duplicate bullets from `workingMethodSection`, gated
+  `subagent-guidance` and artifact mentions on `PromptOptions.SubagentToolsOffered`
+  and `PromptOptions.ArtifactToolsOffered`, updated built-in `critic` and
+  `research` role prompts to match their read-only and offered-tool
+  capabilities, and routed CLI subagent, verification critic, and reflector
+  system prompts through `prompt.Assembler` with `session.PromptAssembled`
+  logging on child turns.
+- Gemini continuation (`manvi/llm/gemini`): stripped human-readable `summary`
+  fields from `thought` steps before persisting version 2 `ReplayState`
+  (preserving `signature` and unknown opaque fields, while keeping
+  `llm.ReasoningBlock.Text` in the neutral message for UI and scrubbing).
+  `validateContinuation` now fails closed on legacy v2 journals whose retained
+  `thought` summary disagrees with `llm.ReasoningBlock.Text` and rejects
+  unrecognized non-text blocks inside `model_output` `content` or `thought`
+  `summary`.
+- Native desktop broker & computer runner: extended the `Action` wire contract with an optional `recovery_scope` field (formatted as `<recovery_id>:<count>` by the Go runner from `workflow.Command.RecoveryID` and `RecoveryCount`) and keyed broker action deduplication by `(action_id, recovery_scope)` instead of `action_id` alone. Declared recoveries (single or repeated) and their parent step action now coexist cleanly without triggering `action_id_conflict` while keeping `workflow.State.ActionID` unchanged and preserving same-namespace conflict rejection.
+- `workflow` / `computer`: `workflow.Compile` and `workflow.DecodeOverlay` now
+  reject target `Strategies` ladders that mix semantic and visual rungs, and
+  `workflow.Compile` inspects every rung of `Ladder()` to reject visual targets
+  in `Recoveries`, non-click steps, and read-effect steps. In `computer`,
+  `resolveLadder` enforces `validateVisualPrivacy` before every visual rung and
+  post-approval revalidation now resolves via `resolveLadder` so purely semantic
+  multi-rung fallback ladders succeed after approval.
+- `manvi serve` no longer prepares or modifies its working directory on startup
+  or help invocations (no `.devcouncil` creation or `.gitignore` edits even when
+  `MANVI_HARNESS_INIT_ENABLED` is unset). `preparesRepository` now uses
+  `helpRequested(args[1:])` so non-leading `-h`/`--help` flags before `--` never
+  trigger repository scaffolding on any command.
+- `llm/local`: reuse runtime identity and llama.cpp `/props` probe results
+  across `Adapter.identify`, `Adapter.Survey`, and `Adapter.probeDimensions`,
+  and share a single `GET /health` read across models during `Survey` for
+  unidentified and LM Studio servers. Multi-model `Survey` now issues 1 request
+  for vLLM, 3 for llama.cpp, M + 2 for Ollama, and 5 for MLX or generic
+  servers, while keeping `probeMLX` uncached across separate `Dimensions` calls.
+- `docs/04-visual-architecture-guide.html`: fixed narrow-viewport horizontal
+  overflow (WCAG 2.2 SC 1.4.10) with responsive CSS grid/flex/code reflow rules,
+  transformed all four `table.matrix` tables into stacked mobile cards below
+  640px with `data-label` field labels and explicit ARIA table roles (WCAG 2.2
+  SC 1.3.1), and made the SQLite task-lease `pre.code` block keyboard focusable
+  with a visible `:focus-visible` outline (WCAG 2.2 SC 2.1.1 and SC 2.4.7).
+- `sandbox.FindSecretPaths`: replaced the single-threaded `filepath.WalkDir`
+  loop with a bounded concurrent directory walker and a compiled
+  `policy.SecretPathPatterns` pre-filter that rejects non-matching basenames
+  and path segments before calling `m.MatchAnyFold`, while preserving exact
+  case-folding, Unicode, fail-closed bounds, and deterministic sorted output.
+  Added `FindSecretPathsWithOptions`, `SecretWalkOptions`, and
+  `DefaultPruneDirs` for opt-in pruning of dependency and build directories
+  (`node_modules`, `vendor`, `target`; off by default).
+- `manvi/sandbox`: fail closed on unset egress configuration across both macOS
+  Seatbelt and Linux bubblewrap. Zero-value `WorkspaceSpec` values now default
+  to `EgressDenyAll` (`(deny network*)` on macOS, `--unshare-net` on Linux)
+  unless `EgressOpen` is explicitly set (and `DenyNetwork: true` alongside
+  `EgressOpen` is rejected). Unknown `EgressMode` values, out-of-range
+  `ProxyPort` values, and `EgressAllowlist` with `ProxyPort <= 0` are rejected.
+  `BuildBwrapArgs` now returns `ErrUnsupportedLinuxAllowlist` whenever
+  `EgressAllowlist` is requested on Linux instead of sharing the host network
+  namespace. Added `EgressPolicy.Validate()` to reject unenforceable
+  `DenyRawIPs` / `EgressAllowlist` configurations while preserving wire
+  compatibility with Waylode's `protocols/isolation/v1.schema.json`.
+- TUI session persistence: `harnessHost.persist` now enqueues turn saves onto a
+  per-session asynchronous coalescing worker instead of blocking interactive
+  turn completion on disk `fsync`. Rapid consecutive turns coalesce into at most
+  one follow-up `Store.Save`, clean TUI exit, tab close, and panic recovery
+  flush queued saves synchronously via `harnessHost.Flush()`, and background
+  save errors surface on the session sink as `ui.KindNotice` events.
+  `session.Store` now uses per-session locks so concurrent TUI tabs persist in
+  parallel. Headless `manvi run` continues to save synchronously on exit.
+- Compaction token counting (`agent.CountRequestTokensFor`, `agent.PlanCompactionFor`,
+  `agent.EstimateAfterServerClearingFor`) is now replayability-aware via
+  `llm.MessageReasoningReplayable`: reasoning blocks that `llm.PrepareHistoryFor`
+  strips for the target provider/model (such as `local` and `xai`), along with
+  the 4-token per-message scaffolding of reasoning-only assistant messages
+  dropped by that strip, are skipped in place without cloning message slices.
+  This prevents premature tool-result compaction, KV cache invalidation, and
+  false `ContextOverflow` events on non-replayable reasoning sessions.
+- Compaction (`PlanCompactionCalibrated`): added a two-pass tail-breach fallback
+  so oversized tool results inside `ProtectedTail` (such as a 256 KiB read on
+  step 1 against a 32K local context window) are shortened using a wider tail
+  floor ladder (`tailCompactFloors`: 16000, 8000, 4000, 1200, 400, 120) only
+  when Pass 1 still exceeds `Budget.Threshold()`. Normal turns and turns where
+  Pass 1 suffices leave `ProtectedTail` untouched, and full raw tool outputs
+  remain durable in `session.ToolResult`. Deferred `Result.OnShown` commits in
+  `agent.Loop` so a `devcouncil_read_file` result compacted before the model
+  sees it is not marked as read in full for `devcouncil_write_file`'s overwrite
+  guard.
+- `devcouncil_script` is now gated behind the opt-in operator switch
+  `harness.script_tool` (default `off`, operator scope) and marked `Extended: true`
+  so default turns and core-only profiles omit its schema; `harness.batch_tool=off`
+  continues to withhold it even when `harness.script_tool=on`.
+- MCP tool-name and server-name validation is now unified in `manvi/mcp` via
+  `ValidateServerName` and `ValidateToolName`. Slash-namespaced MCP and Open
+  Plugin tool names (such as `user-profile/update` and `org/repo/create_issue`,
+  matching SEP-986 and MCP 2025-11-25) are now accepted consistently across
+  `tools/list` discovery, Open Plugin manifest parsing, and `mcp_call_tool`
+  invocation, while empty slash segments, `..` path-traversal segments, control
+  characters, shell metacharacters, and `/` in server names remain rejected.
+- `mcp_call_tool`: split server-name and tool-name validation (`checkMCPServerName`
+  and `checkMCPToolName`) so slash-namespaced MCP and Open Plugin tool names
+  (such as `user-profile/update` and `org/repo/create_issue`) can be invoked and
+  evaluated against DevCouncil allowlist patterns (such as `mcp_call_tool srv/*`
+  or `mcp_call_tool srv/ns/*`), while continuing to reject `/` in `server_name`
+  and empty slash segments, `..` path-traversal segments, control characters,
+  and shell metacharacters in `tool_name`.
+- `llm/local`: Ollama context discovery now reads the runtime window from `/api/ps` (`context_length`) and `/api/show` `parameters` (`num_ctx`) rather than trusting `model_info.<arch>.context_length` (the GGUF training maximum) as a runtime budget. Outgoing Ollama chat requests send `options.num_ctx` matching the resolved window (clamped to the model's training maximum), while non-Ollama servers (vLLM, llama.cpp, MLX, xAI) never receive Ollama-specific `options` or `num_ctx` fields.
+- `manvi serve --listen`: `SocketServer` now constructs one persistent `Server`
+  instance and attaches each controller via `Server.Attach`, preserving chat
+  compaction ledgers, token calibrators, `capability.probe` caches, and
+  `graphCache` entries across reconnects and takeovers. Waiting connections
+  enter a bounded FIFO handover queue that auto-promotes in arrival order once
+  draining completes (and holds a first request briefly during
+  `disconnectGrace`), `serve.status` adds `has_controller`, `controller_state`
+  (`none`, `active`, `draining`), and `waiting_clients`, and a timed-out
+  `serve.takeover` returns an explicit draining error while preserving
+  front-of-queue handover priority.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
@@ -43,6 +218,29 @@ under **Unreleased** in the same commit as the code.
   while the file shows redacted, whichever tool showed it (range read, grep,
   batch); the read result says so. The write-impact lookup
   keeps its 8 s cap, now documented with a measurement.
+
+### Fixed
+
+- TUI multi-turn dynamic tool mode: `harnessHost.prepareTurn` now calls
+  `s.pipeline.SetDynamicMode(dynamic)` unconditionally instead of
+  `s.pipeline.EnableDynamic()` when dynamic mode is on. Activated extended tool
+  groups are preserved across turns while dynamic mode remains enabled, and
+  disabling `llm.local.dynamic_tools` or switching to a non-local provider turns
+  dynamic mode off and restores all tool schemas.
+
+- `manvi serve` managed runs:
+  - `Activate` now runs `runs.get` and `runs.started` on a bounded context derived from `job.ctx` rather than the caller's request context, so a client disconnect mid-activation lets `runs.started` finish and caches the receipt for retries while `Stop`/`Close` still cancel activation and abandon the run.
+  - Multi-turn continuation runs now reserve output headroom in `drive` when further continuation turns remain and compact prior turn text at safe neutralised boundaries (preserving prior durable claim lines) in `deliver`, preventing a full 128 KiB turn from rejecting Turn 2+ with `E_CONTINUE_LIMIT`.
+  - `awaitContinuation` now captures `idleDeadline` once alongside the `idle` timer so refused follow-ups no longer advance `idle_deadline` past actual timer expiry.
+  - Consumed `r.follows` entries are now deleted via `consumeFollow` after follow-up activation succeeds and on non-retryable failure or abandon paths, eliminating the per-run follow-up map leak and perpetual `"launching"` status while preserving `releaseFollow` retry on `NoProcessStarted`.
+- `manvi serve`: flush `E_BAD_REQUEST` responses immediately for malformed JSON
+  lines and requests missing an `id` so live streams do not stall waiting for
+  the output buffer to fill or stdin to close. On Unix sockets, waiting
+  connections now answer oversized lines with `E_TOO_LARGE` (recovering any
+  request `id` from the line head) and ignore empty lines.
+### Removed
+
+- `devcouncil_script` and the embedded Starlark script runtime (`go.starlark.net`), shrinking core tool schemas, simplifying `Loop.runCall` and `admitInner`, and removing the 10 ms process-wide heap-polling goroutine. Use `devcouncil_batch` for parallel read-only lookups or standard sequential tool calls for multi-hop chains.
 
 
 **The 2026-11-23 land** (one entry per landed lane)
@@ -982,6 +1180,21 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- `openaicompat` (`tagFilter`): `<tool_call>` now suspends think-tag filtering
+  only outside think blocks (`!inThink`). Previously, an unclosed `<tool_call>`
+  mention inside `<think>…</think>` or `<thought>…</thought>` entered
+  `inToolCall` mode and ignored closing think tags, swallowing the closing tag,
+  visible answer, and any fallback tool calls into reasoning. Tool-call payload
+  protection outside think blocks is unchanged.
+- **Go 1.27.4 → 1.27.5, for GO-2026-7052, GO-2026-7051, GO-2026-7049, and
+  GO-2026-7038.** `govulncheck` found four reachable standard-library
+  vulnerabilities under go1.27.4 (three in `net/http` / HTTP/2 and one in
+- **Go 1.27.4 → 1.27.5, for GO-2026-7052, GO-2026-7051, GO-2026-7049, and
+  GO-2026-7038.** `govulncheck` found four reachable standard-library
+  vulnerabilities under go1.27.4 (`net/http/internal/http2`, `net/http`, and
+  `encoding/json`), all fixed in go1.27.5. The `go` line in `manvi/go.mod` now
+  names 1.27.5, and so do the docs and gate comments that quote it. CI and the
+  release workflow follow `go.mod`.
 - Security (Windows): `manvi check /etc/passwd` (and `\x`, `C:foo`) was judged
   inside the project and allowed, because `filepath.IsAbs` is false for a path
   that is rooted but names no drive, so the CLI resolved it under the working

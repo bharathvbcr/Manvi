@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 )
@@ -372,11 +374,12 @@ func TestAMixedTeamUnderAnEffortCeilingStarts(t *testing.T) {
 	}
 }
 
-// The Anthropic spend cap meters anthropic only; a session that builds another
-// provider under it says so rather than looking capped.
-func TestTheCapSaysWhatItDoesNotMeter(t *testing.T) {
+// Hosted team children (e.g. Gemini) are metered under the active spend cap
+// without emitting an unmetered-provider warning.
+func TestHostedTeamChildrenAreMeteredWithoutWarning(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "fixture-gemini-key-cap")
 	t.Setenv(envAnthropicBudget, "5")
+	t.Setenv(envBudgetLedger, filepath.Join(t.TempDir(), "ledger.json"))
 	t.Setenv(flags.EnvKey(rosterKey), "scout=basic:gemini/gemini-4-hydrogen")
 	reg := tierRegistry(t)
 	table, err := checkTiers(reg, anthropic.Name)
@@ -385,10 +388,18 @@ func TestTheCapSaysWhatItDoesNotMeter(t *testing.T) {
 	}
 	session := &tierProvider{name: anthropic.Name, reasons: map[string][]string{"parent-model": nil}}
 	var notes strings.Builder
-	if _, err := buildTeamRegistry(context.Background(), reg, credentials.NewResolver(), &notes, session, table); err != nil {
+	registry, err := buildTeamRegistry(context.Background(), reg, credentials.NewResolver(), &notes, session, table)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(notes.String(), "not metered") || !strings.Contains(notes.String(), gemini.Name) {
-		t.Fatalf("notes = %q; want the unmetered provider named", notes.String())
+	if strings.Contains(notes.String(), "not metered") {
+		t.Fatalf("notes = %q; hosted providers must be metered without an unmetered warning", notes.String())
+	}
+	p, ok := registry.Get(gemini.Name)
+	if !ok {
+		t.Fatal("gemini provider missing from team registry")
+	}
+	if _, ok := p.(*budget.Provider); !ok {
+		t.Fatalf("gemini team provider = %T, want *budget.Provider", p)
 	}
 }

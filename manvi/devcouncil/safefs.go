@@ -900,50 +900,61 @@ func WritePinned(root, rel string, data []byte, perm fs.FileMode) error {
 	return pinned.Write(data, perm)
 }
 
-// RemovePinned deletes the leaf at a pinned location. The removal is issued
-// against the verified parent's descriptor and never follows a final-component
-// symlink, so neither the leaf nor any directory above it can redirect it.
-func RemovePinned(root, rel string) error {
-	pinned, err := pinForOp(root, rel, "remove")
-	if err != nil {
-		return err
+// Remove deletes the leaf at the pinned location through the verified parent's
+// descriptor, refusing if the target did not exist at pin time, if any
+// directory in the chain changed identity or became a symlink, or if the leaf
+// changed identity, became a directory, or became a symlink.
+func (p *pinnedTarget) Remove() error {
+	if !p.targetExisted {
+		return fmt.Errorf("file %s does not exist: %w", p.rel, fs.ErrNotExist)
 	}
-	chain, err := pinned.openVerifiedParent("remove", false)
+	chain, err := p.openVerifiedParent("remove", false)
 	if err != nil {
 		return err
 	}
 	defer chain.Close()
 
-	leaf := pinned.leafName()
+	leaf := p.leafName()
 	li, err := chain.parent().Lstat(leaf)
 	if err != nil {
-		return fmt.Errorf("removing %q: %w", rel, err)
+		return fmt.Errorf("removing %q: %w", p.rel, err)
+	}
+	if li.Mode()&fs.ModeSymlink != 0 {
+		return &symlinkRefusal{component: leaf, during: "remove"}
 	}
 	if li.IsDir() {
-		return fmt.Errorf("refusing to remove %q: it is a directory", rel)
+		return fmt.Errorf("refusing to remove %q: it is a directory", p.rel)
 	}
-	if pinned.targetExisted {
-		id, ok := identityOf(li)
-		if !ok {
-			return fmt.Errorf("platform cannot identify files; refusing to remove %q", rel)
-		}
-		if !id.Equal(pinned.targetIdent) {
-			return fmt.Errorf(
-				"refusing to remove %q: the file at that path changed identity between policy "+
-					"evaluation and removal (filesystem identity differs)",
-				rel)
-		}
+	id, ok := identityOf(li)
+	if !ok {
+		return fmt.Errorf("platform cannot identify files; refusing to remove %q", p.rel)
 	}
-	if err := chain.stillLinked(pinned.parts); err != nil {
+	if !id.Equal(p.targetIdent) {
+		return fmt.Errorf(
+			"refusing to remove %q: the file at that path changed identity between policy "+
+				"evaluation and removal (filesystem identity differs)",
+			p.rel)
+	}
+	if err := chain.stillLinked(p.parts); err != nil {
 		return err
 	}
 	if err := chain.parent().Remove(leaf); err != nil {
 		if errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.EPERM) {
-			return fmt.Errorf("refusing to remove %q: it is a directory", rel)
+			return fmt.Errorf("refusing to remove %q: it is a directory", p.rel)
 		}
-		return fmt.Errorf("removing %q: %w", rel, err)
+		return fmt.Errorf("removing %q: %w", p.rel, err)
 	}
 	return nil
+}
+
+// RemovePinned pins and then deletes the leaf in one step, for callers that
+// have no deliberation window between evaluation and removal.
+func RemovePinned(root, rel string) error {
+	pinned, err := pinForOp(root, rel, "remove")
+	if err != nil {
+		return err
+	}
+	return pinned.Remove()
 }
 
 // containedUnder reports whether child is root itself or lies beneath it.

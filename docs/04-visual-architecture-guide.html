@@ -40,22 +40,26 @@
     --sunken:     #E5E2DA;
     --ink:        #181B1A;
     --ink-2:      #414644;
-    --ink-3:      #6E7673;
+    --ink-3:      #575E5C;
     --rule:       #D4D0C7;
     --rule-soft:  #E2DFD7;
     --brand:      #9E2A2B;
     --brand-soft: #F7EAE9;
-    --accent:     #C9384A;
+    --accent:     #B32D3F;
     --accent-soft:#FBECEE;
-    --go:         #0A7E9E;
+    --go:         #076985;
     --go-soft:    #E0F2F7;
-    --rust:       #BA4E18;
+    --rust:       #A84414;
     --rust-soft:  #FBEFE8;
     --amber:      #995A19;
     --amber-soft: #FBF0E4;
     --crit:       #A8291F;
     --ok:         #236B43;
     --ok-soft:    #E4F3EB;
+    --focus-ring: #C9384A;
+    --link:       #07647E;
+    --link-hover: #044659;
+    --link-visited:#5B2E91;
     --shadow:     0 2px 4px rgba(0,0,0,0.04), 0 12px 32px -8px rgba(0,0,0,0.08);
 
     --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -70,13 +74,14 @@
       --sunken:     #282D2B;
       --ink:        #EAECEB;
       --ink-2:      #B2B8B6;
-      --ink-3:      #7C8582;
+      --ink-3:      #97A19E;
       --rule:       #2A302E;
       --rule-soft:  #222725;
-      --brand:      #E05A5D;
+      --brand:      #F07578;
       --brand-soft: #381B1C;
       --accent:     #F06577;
       --accent-soft:#3D1A1E;
+      --focus-ring: #F06577;
       --go:         #38BCD8;
       --go-soft:    #11313A;
       --rust:       #F07C3D;
@@ -86,6 +91,9 @@
       --crit:       #F2685E;
       --ok:         #57C788;
       --ok-soft:    #123522;
+      --link:       #63C9E3;
+      --link-hover: #97DFF0;
+      --link-visited:#C7A4FF;
       --shadow:     0 2px 4px rgba(0,0,0,0.3), 0 12px 32px -8px rgba(0,0,0,0.6);
     }
   }
@@ -97,13 +105,14 @@
     --sunken:     #282D2B;
     --ink:        #EAECEB;
     --ink-2:      #B2B8B6;
-    --ink-3:      #7C8582;
+    --ink-3:      #97A19E;
     --rule:       #2A302E;
     --rule-soft:  #222725;
-    --brand:      #E05A5D;
+    --brand:      #F07578;
     --brand-soft: #381B1C;
     --accent:     #F06577;
     --accent-soft:#3D1A1E;
+    --focus-ring: #F06577;
     --go:         #38BCD8;
     --go-soft:    #11313A;
     --rust:       #F07C3D;
@@ -113,33 +122,194 @@
     --crit:       #F2685E;
     --ok:         #57C788;
     --ok-soft:    #123522;
+    --link:       #63C9E3;
+    --link-hover: #97DFF0;
+    --link-visited:#C7A4FF;
     --shadow:     0 2px 4px rgba(0,0,0,0.3), 0 12px 32px -8px rgba(0,0,0,0.6);
   }
 
-  :root[data-theme="light"] {
-    --paper:      #F6F5F2;
-    --surface:    #FCFBF9;
-    --surface-2:  #EFECE6;
-    --sunken:     #E5E2DA;
-    --ink:        #181B1A;
-    --ink-2:      #414644;
-    --ink-3:      #6E7673;
-    --rule:       #D4D0C7;
-    --rule-soft:  #E2DFD7;
-    --brand:      #9E2A2B;
-    --brand-soft: #F7EAE9;
-    --accent:     #C9384A;
-    --accent-soft:#FBECEE;
-    --go:         #0A7E9E;
-    --go-soft:    #E0F2F7;
-    --rust:       #BA4E18;
-    --rust-soft:  #FBEFE8;
-    --amber:      #995A19;
-    --amber-soft: #FBF0E4;
-    --crit:       #A8291F;
-    --ok:         #236B43;
-    --ok-soft:    #E4F3EB;
-    --shadow:     0 2px 4px rgba(0,0,0,0.04), 0 12px 32px -8px rgba(0,0,0,0.08);
+  /* High-contrast light layer (WCAG 2.2 AAA >= 7:1) */
+  @media (prefers-contrast: more) {
+    :root:not([data-contrast="standard"]) {
+      --paper:      #FFFFFF;
+      --surface:    #FFFFFF;
+      --surface-2:  #F2F2F0;
+      --sunken:     #EAEAE6;
+      --ink:        #0A0C0B;
+      --ink-2:      #1F2422;
+      --ink-3:      #3A403E;
+      --rule:       #59605E;
+      --rule-soft:  #757D7A;
+      --brand:      #7A1A1B;
+      --brand-soft: #FDECEC;
+      --accent:     #8F1D2C;
+      --accent-soft:#FDECEF;
+      --go:         #044E63;
+      --go-soft:    #E3F4F8;
+      --rust:       #7D300A;
+      --rust-soft:  #FDF0E8;
+      --amber:      #6E3E0B;
+      --amber-soft: #FDF2E4;
+      --crit:       #821B13;
+      --ok:         #154D2E;
+      --ok-soft:    #E4F5EC;
+      --link:       #044B61;
+      --link-hover: #023342;
+      --link-visited:#482475;
+      --shadow:     none;
+    }
+  }
+
+  :root[data-contrast="high"] {
+    --paper:      #FFFFFF;
+    --surface:    #FFFFFF;
+    --surface-2:  #F2F2F0;
+    --sunken:     #EAEAE6;
+    --ink:        #0A0C0B;
+    --ink-2:      #1F2422;
+    --ink-3:      #3A403E;
+    --rule:       #59605E;
+    --rule-soft:  #757D7A;
+    --brand:      #7A1A1B;
+    --brand-soft: #FDECEC;
+    --accent:     #8F1D2C;
+    --accent-soft:#FDECEF;
+    --go:         #044E63;
+    --go-soft:    #E3F4F8;
+    --rust:       #7D300A;
+    --rust-soft:  #FDF0E8;
+    --amber:      #6E3E0B;
+    --amber-soft: #FDF2E4;
+    --crit:       #821B13;
+    --ok:         #154D2E;
+    --ok-soft:    #E4F5EC;
+    --link:       #044B61;
+    --link-hover: #023342;
+    --link-visited:#482475;
+    --shadow:     none;
+  }
+
+  /* High-contrast dark layer (WCAG 2.2 AAA >= 7:1) */
+  @media (prefers-color-scheme: dark) and (prefers-contrast: more) {
+    :root:not([data-theme="light"]):not([data-contrast="standard"]) {
+      --paper:      #000000;
+      --surface:    #0B0D0C;
+      --surface-2:  #141816;
+      --sunken:     #1B201E;
+      --ink:        #FFFFFF;
+      --ink-2:      #E2E6E4;
+      --ink-3:      #BCC4C1;
+      --rule:       #8A9490;
+      --rule-soft:  #5C6562;
+      --brand:      #FF9EA0;
+      --brand-soft: #2E1011;
+      --accent:     #FF9AA7;
+      --accent-soft:#301015;
+      --go:         #6CE0F7;
+      --go-soft:    #0A242B;
+      --rust:       #FFAE7E;
+      --rust-soft:  #2E160A;
+      --amber:      #FFC778;
+      --amber-soft: #2B1B09;
+      --crit:       #FFA19A;
+      --ok:         #7FE8AC;
+      --ok-soft:    #0A2617;
+      --link:       #7BE0F7;
+      --link-hover: #B0EEFC;
+      --link-visited:#D9C2FF;
+      --shadow:     none;
+    }
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"])[data-contrast="high"] {
+      --paper:      #000000;
+      --surface:    #0B0D0C;
+      --surface-2:  #141816;
+      --sunken:     #1B201E;
+      --ink:        #FFFFFF;
+      --ink-2:      #E2E6E4;
+      --ink-3:      #BCC4C1;
+      --rule:       #8A9490;
+      --rule-soft:  #5C6562;
+      --brand:      #FF9EA0;
+      --brand-soft: #2E1011;
+      --accent:     #FF9AA7;
+      --accent-soft:#301015;
+      --go:         #6CE0F7;
+      --go-soft:    #0A242B;
+      --rust:       #FFAE7E;
+      --rust-soft:  #2E160A;
+      --amber:      #FFC778;
+      --amber-soft: #2B1B09;
+      --crit:       #FFA19A;
+      --ok:         #7FE8AC;
+      --ok-soft:    #0A2617;
+      --link:       #7BE0F7;
+      --link-hover: #B0EEFC;
+      --link-visited:#D9C2FF;
+      --shadow:     none;
+    }
+  }
+
+  @media (prefers-contrast: more) {
+    :root[data-theme="dark"]:not([data-contrast="standard"]) {
+      --paper:      #000000;
+      --surface:    #0B0D0C;
+      --surface-2:  #141816;
+      --sunken:     #1B201E;
+      --ink:        #FFFFFF;
+      --ink-2:      #E2E6E4;
+      --ink-3:      #BCC4C1;
+      --rule:       #8A9490;
+      --rule-soft:  #5C6562;
+      --brand:      #FF9EA0;
+      --brand-soft: #2E1011;
+      --accent:     #FF9AA7;
+      --accent-soft:#301015;
+      --go:         #6CE0F7;
+      --go-soft:    #0A242B;
+      --rust:       #FFAE7E;
+      --rust-soft:  #2E160A;
+      --amber:      #FFC778;
+      --amber-soft: #2B1B09;
+      --crit:       #FFA19A;
+      --ok:         #7FE8AC;
+      --ok-soft:    #0A2617;
+      --link:       #7BE0F7;
+      --link-hover: #B0EEFC;
+      --link-visited:#D9C2FF;
+      --shadow:     none;
+    }
+  }
+
+  :root[data-theme="dark"][data-contrast="high"] {
+    --paper:      #000000;
+    --surface:    #0B0D0C;
+    --surface-2:  #141816;
+    --sunken:     #1B201E;
+    --ink:        #FFFFFF;
+    --ink-2:      #E2E6E4;
+    --ink-3:      #BCC4C1;
+    --rule:       #8A9490;
+    --rule-soft:  #5C6562;
+    --brand:      #FF9EA0;
+    --brand-soft: #2E1011;
+    --accent:     #FF9AA7;
+    --accent-soft:#301015;
+    --go:         #6CE0F7;
+    --go-soft:    #0A242B;
+    --rust:       #FFAE7E;
+    --rust-soft:  #2E160A;
+    --amber:      #FFC778;
+    --amber-soft: #2B1B09;
+    --crit:       #FFA19A;
+    --ok:         #7FE8AC;
+    --ok-soft:    #0A2617;
+    --link:       #7BE0F7;
+    --link-hover: #B0EEFC;
+    --link-visited:#D9C2FF;
+    --shadow:     none;
   }
 
   * { box-sizing: border-box; }
@@ -153,8 +323,97 @@
     padding: 0 24px 100px;
     -webkit-font-smoothing: antialiased;
   }
+  @media (max-width: 480px) {
+    body { padding: 0 16px 100px; }
+  }
+
+  a {
+    color: var(--link);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  a:visited { color: var(--link-visited); }
+  a:hover { color: var(--link-hover); }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+
+  .skip-link {
+    position: fixed;
+    top: -100px;
+    left: 12px;
+    z-index: 1000;
+    padding: 8px 14px;
+    background: var(--surface);
+    color: var(--ink);
+    border: 2px solid var(--accent);
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    text-decoration: none;
+    box-shadow: var(--shadow);
+  }
+  .skip-link:focus,
+  .skip-link:focus-visible {
+    top: 12px;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  main:focus:not(:focus-visible) { outline: none; }
+
+  a {
+    color: var(--link);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  a:visited { color: var(--link-visited); }
+  a:hover { color: var(--link-hover); }
+  a:focus-visible {
+    outline: 2px solid var(--link);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
 
   .wrap { max-width: 1060px; margin: 0 auto; }
+
+  .skip-link {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .skip-link:focus,
+  .skip-link:focus-visible {
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    width: auto;
+    height: auto;
+    margin: 0;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+    z-index: 1000;
+    padding: 8px 14px;
+    background: var(--surface);
+    color: var(--ink);
+    border: 2px solid var(--accent);
+    border-radius: 6px;
+    box-shadow: var(--shadow);
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    text-decoration: none;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  main:focus { outline: none; }
+  main:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 
   header.mast {
     padding: 60px 0 24px;
@@ -191,7 +450,14 @@
     letter-spacing: -.02em;
   }
 
-  .theme-toggle {
+  .header-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .contrast-toggle {
     font-family: var(--mono);
     font-size: 12px;
     background: var(--surface-2);
@@ -202,6 +468,66 @@
     cursor: pointer;
   }
 
+  fieldset.theme-picker {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .theme-picker-group {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface-2);
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .theme-picker input[type="radio"] {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    pointer-events: none;
+  }
+  .theme-picker label {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.2;
+    padding: 5px 10px;
+    border-radius: 4px;
+    color: var(--ink-2);
+    cursor: pointer;
+    user-select: none;
+  }
+  .theme-picker label:hover { color: var(--ink); }
+  .theme-picker input[type="radio"]:checked + label {
+    background: var(--surface);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+  }
+  .theme-picker input[type="radio"]:focus-visible + label {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .contrast-toggle:hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
+  .contrast-toggle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .contrast-toggle[aria-pressed="true"] {
+    border-color: var(--ink);
+    color: var(--ink);
+    font-weight: 600;
+  }
+
   .nav-bar {
     display: flex;
     flex-wrap: wrap;
@@ -210,7 +536,8 @@
     border-bottom: 1px solid var(--rule);
     margin-bottom: 40px;
   }
-  .nav-link {
+  .nav-link,
+  .nav-link:visited {
     font-family: var(--mono);
     font-size: 12.5px;
     text-decoration: none;
@@ -220,7 +547,9 @@
     border: 1px solid var(--rule-soft);
     border-radius: 4px;
   }
+  .nav-link:visited { color: var(--ink-2); }
   .nav-link:hover { border-color: var(--accent); color: var(--accent); }
+  .nav-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   h2 {
     font-size: 24px;
@@ -236,7 +565,7 @@
   /* Dual Plane Architecture Grid */
   .plane-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
     gap: 20px;
     margin: 24px 0 40px;
   }
@@ -249,6 +578,7 @@
     box-shadow: var(--shadow);
     position: relative;
     overflow: hidden;
+    min-width: 0;
   }
   .plane-card.go-card { border-top: 4px solid var(--go); }
   .plane-card.rust-card { border-top: 4px solid var(--rust); }
@@ -279,7 +609,9 @@
     border-radius: 4px;
     margin-bottom: 8px;
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
+    gap: 4px 12px;
   }
   .component-list li span.pkg { font-weight: 600; }
   .component-list li span.role { color: var(--ink-3); font-size: 11.5px; }
@@ -326,6 +658,7 @@
     padding: 16px 0;
     border-bottom: 1px solid var(--rule-soft);
   }
+  .ladder-step > * { min-width: 0; }
   .ladder-step:last-child { border-bottom: none; }
 
   .step-num {
@@ -350,6 +683,7 @@
     padding: 3px 8px;
     border-radius: 3px;
     background: var(--sunken);
+    overflow-wrap: anywhere;
   }
   .rule-pill.hard { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
   .rule-pill.soft { background: var(--amber-soft); color: var(--amber); }
@@ -364,7 +698,7 @@
   }
   .sim-controls {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
     gap: 16px;
     margin-bottom: 20px;
   }
@@ -384,6 +718,31 @@
     color: var(--ink);
     font-family: var(--mono);
     font-size: 13px;
+  }
+  .sim-field select:focus-visible, .sim-field input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .sim-actions {
+    display: flex;
+    justify-content: flex-start;
+    margin-bottom: 16px;
+  }
+  .sim-submit {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    background: var(--ink);
+    color: var(--paper);
+    border: 1px solid var(--ink);
+    border-radius: 4px;
+    padding: 8px 16px;
+    cursor: pointer;
+  }
+  .sim-submit:hover { opacity: 0.88; }
+  .sim-submit:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .sim-output {
@@ -411,6 +770,17 @@
     overflow: hidden;
     border: 1px solid var(--rule);
   }
+  table.matrix caption {
+    caption-side: top;
+    text-align: left;
+    padding: 0 0 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+    font-weight: 600;
+  }
   table.matrix th, table.matrix td {
     padding: 12px 16px;
     border-bottom: 1px solid var(--rule-soft);
@@ -431,10 +801,24 @@
     background: var(--sunken);
     padding: 2px 6px;
     border-radius: 3px;
+    overflow-wrap: anywhere;
   }
 
   /* ---- Added: descriptive panels, explorer, trace, tables ---- */
   html { scroll-behavior: smooth; scroll-padding-top: 16px; }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+  }
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  summary:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--paper);
+  }
   .sub { color: var(--ink-3); font-size: 14px; margin: 6px 0 0; max-width: 62ch; }
   .tldr {
     background: var(--surface); border: 1px solid var(--rule); border-left: 4px solid var(--brand);
@@ -452,6 +836,7 @@
   .callout.ok { background: var(--ok-soft); border-left-color: var(--ok); }
   .callout strong { color: var(--ink); }
   .scroll-x { overflow-x: auto; margin: 0 0 24px; }
+  .scroll-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .scroll-x table.matrix { margin: 0; min-width: 620px; }
   table.matrix td code { white-space: nowrap; }
 
@@ -469,9 +854,9 @@
   .comp-btn[data-kind="rust"] { border-left-color: var(--rust); }
   .comp-btn[data-kind="link"] { border-left-color: var(--accent); }
   .comp-btn:hover { background: var(--surface-2); }
-  .comp-btn[aria-pressed="true"] { background: var(--surface-2); border-color: var(--ink-3); outline: 2px solid var(--ink-3); outline-offset: -2px; }
-  .comp-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .detail-panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 22px 24px; box-shadow: var(--shadow); }
+  .comp-btn[aria-pressed="true"] { background: var(--surface-2); border-color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--ink-3); }
+  .comp-btn[aria-pressed="true"]:focus-visible { box-shadow: inset 0 0 0 1px var(--ink-3), 0 0 0 2px var(--paper); }
+  .detail-panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 22px 24px; box-shadow: var(--shadow); min-width: 0; }
   .detail-panel h3 { margin: 0 0 4px; font-family: var(--mono); font-size: 18px; }
   .detail-panel .lang { font-family: var(--mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 12px; }
   .detail-panel dl { margin: 0; }
@@ -479,9 +864,9 @@
   .detail-panel dd { margin: 4px 0 0; font-size: 14.5px; color: var(--ink-2); }
 
   /* Cards */
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin: 16px 0 32px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; margin: 16px 0 32px; }
   .card { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 20px; }
-  .card h4 { margin: 0 0 6px; font-size: 15px; }
+  .card h3, .card h4 { margin: 0 0 6px; font-size: 15px; }
   .card p { margin: 0; font-size: 14px; color: var(--ink-2); }
   .card .tag { font-family: var(--mono); font-size: 11px; color: var(--ink-3); display: block; margin-bottom: 6px; letter-spacing: .08em; text-transform: uppercase; }
 
@@ -494,7 +879,7 @@
   .chip.degraded { background: var(--sunken); color: var(--ink-2); }
 
   /* Simulator trace */
-  .sim-result { border: 1px solid var(--rule); border-radius: 6px; padding: 16px; background: var(--paper); }
+  .sim-result { display: block; border: 1px solid var(--rule); border-radius: 6px; padding: 16px; background: var(--paper); }
   .sim-headline { font-family: var(--mono); font-size: 15px; font-weight: 700; margin-bottom: 4px; }
   .sim-why { font-size: 14px; color: var(--ink-2); margin: 0 0 14px; }
   .trace { list-style: none; margin: 0; padding: 0; font-family: var(--mono); font-size: 12.5px; }
@@ -502,9 +887,12 @@
   .trace .mark { font-weight: 700; text-align: center; }
   .trace .m-pass { color: var(--ok); } .trace .m-stop { color: var(--crit); } .trace .m-fire { color: var(--amber); } .trace .m-skip { color: var(--ink-3); }
   .trace .t-name { color: var(--ink); } .trace .t-detail { color: var(--ink-3); display: block; font-size: 12px; }
-  .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  fieldset.presets { border: 1px solid var(--rule); border-radius: 6px; padding: 10px 14px 12px; margin: 0 0 16px; min-width: 0; }
+  fieldset.presets legend { font-family: var(--mono); font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); padding: 0 6px; }
+  .presets-list { display: flex; flex-wrap: wrap; gap: 8px; }
   .presets button { font-family: var(--mono); font-size: 12px; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 4px; padding: 5px 10px; color: var(--ink-2); cursor: pointer; }
   .presets button:hover { border-color: var(--accent); color: var(--accent); }
+  .presets button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   details.more { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 10px 16px; margin: 0 0 12px; }
   details.more summary { cursor: pointer; font-weight: 600; font-size: 15px; }
@@ -512,6 +900,7 @@
   details.more p, details.more li { font-size: 14px; color: var(--ink-2); }
 
   pre.code { background: var(--sunken); padding: 14px 16px; border-radius: 6px; font-family: var(--mono); font-size: 13px; overflow-x: auto; margin: 0 0 20px; }
+  pre.code:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   .steps { counter-reset: s; list-style: none; padding: 0; margin: 12px 0 24px; }
   .steps li { counter-increment: s; position: relative; padding: 0 0 14px 44px; font-size: 14.5px; color: var(--ink-2); }
@@ -519,9 +908,133 @@
   .steps li strong { color: var(--ink); }
   footer.foot { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--ink-3); }
   footer.foot a { color: var(--ink-2); }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  @media (max-width: 640px) {
+    body { padding: 0 16px 100px; }
+    .scroll-x { overflow-x: visible; }
+    .scroll-x table.matrix { min-width: 0; }
+    table.matrix {
+      display: block;
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      overflow: visible;
+    }
+    table.matrix thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+    table.matrix tbody {
+      display: block;
+    }
+    table.matrix tr {
+      display: block;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    table.matrix tr:last-child {
+      margin-bottom: 0;
+    }
+    table.matrix td {
+      display: block;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--rule-soft);
+      overflow-wrap: anywhere;
+    }
+    table.matrix td:first-child {
+      padding-top: 0;
+    }
+    table.matrix td:last-child {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+    table.matrix td::before {
+      content: attr(data-label);
+      display: block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      margin-bottom: 3px;
+    }
+    table.matrix td code {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .plane-card,
+    .ipc-banner,
+    .ladder-box,
+    .sim-container,
+    .sim-result,
+    .detail-panel,
+    .card,
+    .tldr,
+    .callout,
+    details.more,
+    table.matrix {
+      border: 1px solid CanvasText;
+      box-shadow: none;
+    }
+    .plane-tag,
+    .badge-no-cgo,
+    .rule-pill,
+    .chip,
+    .step-num,
+    .theme-picker-group,
+    .contrast-toggle,
+    .nav-link,
+    .comp-btn,
+    .presets button {
+      border: 1px solid CanvasText;
+    }
+    .comp-btn[aria-pressed="true"],
+    .contrast-toggle[aria-pressed="true"] {
+      border-color: Highlight;
+      outline: 2px solid Highlight;
+    }
+    a {
+      color: LinkText;
+    }
+    a:focus-visible,
+    button:focus-visible,
+    select:focus-visible,
+    input:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+  }
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 
 <div class="wrap">
   <header class="mast">
@@ -547,7 +1060,20 @@
         <p class="sub">A visual tour of how MANVI turns a language model into a coding agent you can audit: what runs where, what the policy gate decides, and why a turn can be trusted to have ended.</p>
       </div>
     </div>
-    <button class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
+    <div class="header-controls">
+      <fieldset class="theme-picker">
+        <legend class="sr-only">Theme</legend>
+        <div class="theme-picker-group">
+          <input type="radio" name="theme" id="themeAuto" value="auto" checked>
+          <label for="themeAuto">Auto</label>
+          <input type="radio" name="theme" id="themeDark" value="dark">
+          <label for="themeDark">Dark</label>
+          <input type="radio" name="theme" id="themeLight" value="light">
+          <label for="themeLight">Light</label>
+        </div>
+      </fieldset>
+      <button type="button" class="contrast-toggle" id="contrastToggle" aria-pressed="false" onclick="toggleContrast()">Contrast: Standard</button>
+    </div>
   </header>
 
   <nav class="nav-bar" aria-label="Sections">
@@ -564,6 +1090,7 @@
     <a href="AGENT_AND_TURN_LIFECYCLE.md" class="nav-link">LIFECYCLE.md</a>
   </nav>
 
+  <main id="main-content" tabindex="-1">
   <div class="tldr">
     <strong>MANVI in four sentences.</strong> MANVI is a coding-agent <em>harness</em>: it runs the model loop, enforces what the agent may touch, and records everything. It is written in Go for the IO-bound parts and delegates the CPU-bound, determinism-critical parts to DevCouncil components written in Rust.
     <ul>
@@ -735,89 +1262,101 @@
     <h2>4. Outcome States &amp; Postures</h2>
     <p class="lead">Every operation ends in one of five states. The state, not just allow/deny, is what appears in the transcript and the run report.</p>
 
-    <div class="scroll-x">
+    <div class="scroll-x" tabindex="0" role="region" aria-label="Policy outcome states">
     <table class="matrix">
-      <thead><tr><th>Outcome</th><th>Meaning</th><th>Metadata carried</th></tr></thead>
+      <caption>Policy decision outcome states and metadata</caption>
+      <thead><tr><th scope="col">Outcome</th><th scope="col">Meaning</th><th scope="col">Metadata carried</th></tr></thead>
       <tbody>
-        <tr><td><span class="chip passed">Passed</span></td><td>All rules evaluated and satisfied. The only state that counts as clean.</td><td>None</td></tr>
-        <tr><td><span class="chip blocked">Blocked</span></td><td>A hard rule fired, or a soft rule fired with no grant and no relaxing posture.</td><td>Rule, reason, severity</td></tr>
-        <tr><td><span class="chip granted">Granted</span></td><td>Allowed because an explicit override was recorded.</td><td>Rule, grant ID, grantor, reason, expiry</td></tr>
-        <tr><td><span class="chip demoted">Demoted</span></td><td>Allowed because posture (<code>dev</code>/<code>yolo</code>) relaxed a soft rule.</td><td>Demoting posture, shadowed rule</td></tr>
-        <tr><td><span class="chip degraded">Degraded</span></td><td>The check ran without an optional dependency, or a hard rule was switched off. It did <em>not</em> run in full.</td><td>Degraded subsystem name</td></tr>
+        <tr><td data-label="Outcome"><span class="chip passed">Passed</span></td><td data-label="Meaning">All rules evaluated and satisfied. The only state that counts as clean.</td><td data-label="Metadata carried">None</td></tr>
+        <tr><td data-label="Outcome"><span class="chip blocked">Blocked</span></td><td data-label="Meaning">A hard rule fired, or a soft rule fired with no grant and no relaxing posture.</td><td data-label="Metadata carried">Rule, reason, severity</td></tr>
+        <tr><td data-label="Outcome"><span class="chip granted">Granted</span></td><td data-label="Meaning">Allowed because an explicit override was recorded.</td><td data-label="Metadata carried">Rule, grant ID, grantor, reason, expiry</td></tr>
+        <tr><td data-label="Outcome"><span class="chip demoted">Demoted</span></td><td data-label="Meaning">Allowed because posture (<code>dev</code>/<code>yolo</code>) relaxed a soft rule.</td><td data-label="Metadata carried">Demoting posture, shadowed rule</td></tr>
+        <tr><td data-label="Outcome"><span class="chip degraded">Degraded</span></td><td data-label="Meaning">The check ran without an optional dependency, or a hard rule was switched off. It did <em>not</em> run in full.</td><td data-label="Metadata carried">Degraded subsystem name</td></tr>
       </tbody>
     </table>
     </div>
 
-    <div class="scroll-x">
+    <div class="scroll-x" tabindex="0" role="region" aria-label="Harness posture comparison">
     <table class="matrix">
-      <thead><tr><th>Behaviour</th><th><code>strict</code></th><th><code>dev</code> (default)</th><th><code>yolo</code></th></tr></thead>
+      <caption>Harness posture behaviour matrix</caption>
+      <thead><tr><th scope="col">Behaviour</th><th scope="col"><code>strict</code></th><th scope="col"><code>dev</code> (default)</th><th scope="col"><code>yolo</code></th></tr></thead>
       <tbody>
-        <tr><td>Root containment</td><td>Enforced</td><td>Enforced</td><td>Off (recorded as degraded)</td></tr>
-        <tr><td>Credential &amp; git hard rules</td><td>Enforced</td><td>Enforced</td><td>Off (recorded as degraded)</td></tr>
-        <tr><td>Task-scope soft rules</td><td>Enforced</td><td>Advisory (demoted)</td><td>Off</td></tr>
-        <tr><td>Operator escalation (TUI)</td><td>Prompts a modal</td><td>No prompts</td><td>No prompts</td></tr>
-        <tr><td>Run classification</td><td>Strict</td><td>Weakened</td><td>Weakened</td></tr>
-        <tr><td>Who may grant</td><td>Human / agent</td><td>Human / agent</td><td>Human only</td></tr>
+        <tr><td data-label="Behaviour">Root containment</td><td data-label="strict">Enforced</td><td data-label="dev (default)">Enforced</td><td data-label="yolo">Off (recorded as degraded)</td></tr>
+        <tr><td data-label="Behaviour">Credential &amp; git hard rules</td><td data-label="strict">Enforced</td><td data-label="dev (default)">Enforced</td><td data-label="yolo">Off (recorded as degraded)</td></tr>
+        <tr><td data-label="Behaviour">Task-scope soft rules</td><td data-label="strict">Enforced</td><td data-label="dev (default)">Advisory (demoted)</td><td data-label="yolo">Off</td></tr>
+        <tr><td data-label="Behaviour">Operator escalation (TUI)</td><td data-label="strict">Prompts a modal</td><td data-label="dev (default)">No prompts</td><td data-label="yolo">No prompts</td></tr>
+        <tr><td data-label="Behaviour">Run classification</td><td data-label="strict">Strict</td><td data-label="dev (default)">Weakened</td><td data-label="yolo">Weakened</td></tr>
+        <tr><td data-label="Behaviour">Who may grant</td><td data-label="strict">Human / agent</td><td data-label="dev (default)">Human / agent</td><td data-label="yolo">Human only</td></tr>
+        <tr><td data-label="Behaviour"><code>manvi serve --posture</code></td><td data-label="strict"><code>devcouncil</code> (hard rules on)</td><td data-label="dev (default)"><code>host</code> (demotes taskless soft rules)</td><td data-label="yolo"><code>host</code> / <code>devcouncil</code> with hard rules off</td></tr>
       </tbody>
     </table>
     </div>
-    <p class="note">Posture constrains <em>writing</em>, never <em>looking</em>: <code>devcouncil_read_file</code>, <code>devcouncil_list_dir</code>, <code>devcouncil_grep</code> and <code>devcouncil_find_files</code> are limited by root containment alone and never enter the policy gate. A <code>dev</code> run that denied nothing is not evidence that nothing would have been denied, which is why a demoted run is never reported as strictly clean.</p>
+    <p class="note">Posture constrains <em>writing</em>, never <em>looking</em>: <code>devcouncil_read_file</code>, <code>devcouncil_list_dir</code>, <code>devcouncil_grep</code> and <code>devcouncil_find_files</code> are limited by root containment alone and never enter the policy gate. A <code>dev</code> run that denied nothing is not evidence that nothing would have been denied, which is why a demoted run is never reported as strictly clean. Over the sidecar plane, <code>manvi serve</code> maps <code>devcouncil</code> onto <code>strict</code> (when hard rules and flags are intact), <code>host</code> onto <code>dev</code>, and disabled hard rules onto <code>yolo</code>, emitting the same canonical <code>posture_tier</code> and non-strict reasons as the TUI.</p>
   </section>
 
   <section id="simulator">
     <h2>5. Interactive Policy &amp; Posture Simulator</h2>
     <p class="lead">Try a file write against the ladder. The trace shows which rung decided and which were never reached. This is an illustrative model of the documented ladder, not the real gate; the real one lives in <code>DevCouncil/backend/go_orchestrator/gate</code> and <code>policy</code> (imported by <code>manvi/go.mod</code>).</p>
 
-    <div class="presets" aria-label="Presets">
-      <button type="button" onclick="preset('src/main.go','dev','src/main.go,src/util.go','unrelated','none','tui')">In-plan write</button>
-      <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','tui')">Unplanned, strict</button>
-      <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','ci')">Unplanned, strict, CI</button>
-      <button type="button" onclick="preset('.env','dev','src/main.go','unrelated','human','tui')">Write .env with a grant</button>
-      <button type="button" onclick="preset('../outside.txt','yolo','src/main.go','unrelated','none','tui')">Escape the repo</button>
-    </div>
+    <fieldset class="presets">
+      <legend>Presets</legend>
+      <div class="presets-list">
+        <button type="button" onclick="preset('src/main.go','dev','src/main.go,src/util.go','unrelated','none','tui')">In-plan write</button>
+        <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','tui')">Unplanned, strict</button>
+        <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','ci')">Unplanned, strict, CI</button>
+        <button type="button" onclick="preset('.env','dev','src/main.go','unrelated','human','tui')">Write .env with a grant</button>
+        <button type="button" onclick="preset('../outside.txt','yolo','src/main.go','unrelated','none','tui')">Escape the repo</button>
+      </div>
+    </fieldset>
 
     <div class="sim-container">
-      <div class="sim-controls">
-        <div class="sim-field">
-          <label for="simPath">Target file path</label>
-          <input type="text" id="simPath" value="src/helper.go" oninput="runSim()">
+      <form id="simForm">
+        <div class="sim-controls">
+          <div class="sim-field">
+            <label for="simPath">Target file path</label>
+            <input type="text" id="simPath" value="src/helper.go">
+          </div>
+          <div class="sim-field">
+            <label for="simPosture">Harness posture</label>
+            <select id="simPosture">
+              <option value="dev">dev (shipped default)</option>
+              <option value="strict">strict (enforce all)</option>
+              <option value="yolo">yolo (gates off)</option>
+            </select>
+          </div>
+          <div class="sim-field">
+            <label for="simPlanned">Task planned files</label>
+            <input type="text" id="simPlanned" value="src/main.go,src/util.go">
+          </div>
+          <div class="sim-field">
+            <label for="simGraph">Relation to planned files</label>
+            <select id="simGraph">
+              <option value="unrelated">Unrelated subsystem</option>
+              <option value="neighbour">Declared neighbour / same subsystem</option>
+            </select>
+          </div>
+          <div class="sim-field">
+            <label for="simGrant">Active grant</label>
+            <select id="simGrant">
+              <option value="none">No grant</option>
+              <option value="human">Human grant (G-101)</option>
+              <option value="agent">Agent grant (15 min TTL)</option>
+            </select>
+          </div>
+          <div class="sim-field">
+            <label for="simSession">Session (matters under strict)</label>
+            <select id="simSession">
+              <option value="tui">Attended TUI</option>
+              <option value="ci">Unattended / CI</option>
+            </select>
+          </div>
         </div>
-        <div class="sim-field">
-          <label for="simPosture">Harness posture</label>
-          <select id="simPosture" onchange="runSim()">
-            <option value="dev">dev (shipped default)</option>
-            <option value="strict">strict (enforce all)</option>
-            <option value="yolo">yolo (gates off)</option>
-          </select>
+        <div class="sim-actions">
+          <button type="submit" class="sim-submit">Evaluate policy</button>
         </div>
-        <div class="sim-field">
-          <label for="simPlanned">Task planned files</label>
-          <input type="text" id="simPlanned" value="src/main.go,src/util.go" oninput="runSim()">
-        </div>
-        <div class="sim-field">
-          <label for="simGraph">Relation to planned files</label>
-          <select id="simGraph" onchange="runSim()">
-            <option value="unrelated">Unrelated subsystem</option>
-            <option value="neighbour">Declared neighbour / same subsystem</option>
-          </select>
-        </div>
-        <div class="sim-field">
-          <label for="simGrant">Active grant</label>
-          <select id="simGrant" onchange="runSim()">
-            <option value="none">No grant</option>
-            <option value="human">Human grant (G-101)</option>
-            <option value="agent">Agent grant (15 min TTL)</option>
-          </select>
-        </div>
-        <div class="sim-field">
-          <label for="simSession">Session (matters under strict)</label>
-          <select id="simSession" onchange="runSim()">
-            <option value="tui">Attended TUI</option>
-            <option value="ci">Unattended / CI</option>
-          </select>
-        </div>
-      </div>
-      <div class="sim-result" id="simResult" aria-live="polite">Evaluating...</div>
+        <output class="sim-result" id="simResult" for="simPath simPosture simPlanned simGraph simGrant simSession">Evaluating...</output>
+      </form>
+      <div id="simStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
     </div>
   </section>
 
@@ -827,15 +1366,16 @@
       The agent loop in <code>manvi/agent</code> terminates on tangible evidence, not on the model declaring victory. History is always projected fresh from the append-only session log on disk.
     </p>
 
-    <div class="scroll-x">
+    <div class="scroll-x" tabindex="0" role="region" aria-label="Turn lifecycle stages">
     <table class="matrix">
-      <thead><tr><th>Stage</th><th>Component</th><th>Guarantee &amp; invariant</th></tr></thead>
+      <caption>Turn lifecycle stages, components, and invariants</caption>
+      <thead><tr><th scope="col">Stage</th><th scope="col">Component</th><th scope="col">Guarantee &amp; invariant</th></tr></thead>
       <tbody>
-        <tr><td><strong>1. History projection</strong></td><td><code>session.Project()</code></td><td>Messages are projected from the log each step. <code>AssertModelVisible</code> aborts the turn if anything the model sees lacks a log record, so in-memory drift cannot occur.</td></tr>
-        <tr><td><strong>2. Pre-step waterfall</strong></td><td><code>bus.PreStep</code></td><td>Lets listeners compact context (appending <code>ToolResultCompacted</code> events, never rewriting history) or reject the step before any tokens are spent.</td></tr>
-        <tr><td><strong>3. Streaming provider</strong></td><td><code>llm.Stream()</code></td><td>Separates reasoning from text and tool calls; records each delta, token usage and the provider's replay state for deterministic resume.</td></tr>
-        <tr><td><strong>4. Tool execution</strong></td><td><code>tools.Execute()</code></td><td>Pre-execute waterfall, then the policy gate, then the tool body, then post-execute. The result carries its qualification (grant ID, demotion, degraded checks) back to the model and the log.</td></tr>
-        <tr><td><strong>5. Termination evidence</strong></td><td><code>agent.TurnStopping</code></td><td>When the model emits no tool calls, a serial checkpoint judges what the turn actually did before the loop is allowed to end.</td></tr>
+        <tr><td data-label="Stage"><strong>1. History projection</strong></td><td data-label="Component"><code>session.Project()</code></td><td data-label="Guarantee &amp; invariant">Messages are projected from the log each step. <code>AssertModelVisible</code> aborts the turn if anything the model sees lacks a log record, so in-memory drift cannot occur.</td></tr>
+        <tr><td data-label="Stage"><strong>2. Pre-step waterfall</strong></td><td data-label="Component"><code>bus.PreStep</code></td><td data-label="Guarantee &amp; invariant">Lets listeners compact context (appending <code>ToolResultCompacted</code> events, never rewriting history) or reject the step before any tokens are spent.</td></tr>
+        <tr><td data-label="Stage"><strong>3. Streaming provider</strong></td><td data-label="Component"><code>llm.Stream()</code></td><td data-label="Guarantee &amp; invariant">Separates reasoning from text and tool calls; records each delta, token usage and the provider's replay state for deterministic resume.</td></tr>
+        <tr><td data-label="Stage"><strong>4. Tool execution</strong></td><td data-label="Component"><code>tools.Execute()</code></td><td data-label="Guarantee &amp; invariant">Pre-execute waterfall, then the policy gate, then the tool body, then post-execute. The result carries its qualification (grant ID, demotion, degraded checks) back to the model and the log.</td></tr>
+        <tr><td data-label="Stage"><strong>5. Termination evidence</strong></td><td data-label="Component"><code>agent.TurnStopping</code></td><td data-label="Guarantee &amp; invariant">When the model emits no tool calls, a serial checkpoint judges what the turn actually did before the loop is allowed to end.</td></tr>
       </tbody>
     </table>
     </div>
@@ -858,7 +1398,7 @@
     <p class="lead">
       Multi-agent safety is enforced by the database, not by Go. Two agents can never both hold an active lease on a task, because SQLite refuses the second row.
     </p>
-    <pre class="code">CREATE UNIQUE INDEX ux_task_leases_active ON task_leases (task_id) WHERE status = 'active';</pre>
+    <pre class="code" tabindex="0" role="region" aria-label="SQLite active task lease unique index">CREATE UNIQUE INDEX ux_task_leases_active ON task_leases (task_id) WHERE status = 'active';</pre>
     <ol class="steps">
       <li><strong>Acquire.</strong> <code>dcstore</code> opens <code>BEGIN IMMEDIATE</code> and inserts a lease row. A unique-index violation comes back as <code>{"ok":false,"error":"task held by ..."}</code>.</li>
       <li><strong>Renew and release.</strong> Leases carry a token and expiry; heartbeats extend them and release frees them.</li>
@@ -869,27 +1409,30 @@
 
   <section id="build-deps">
     <h2>8. Build, Dependencies &amp; Failure Modes</h2>
-    <p class="lead">A full source build needs Go 1.27.4, Rust 1.100.0 and a C compiler (<code>dc-store</code> compiles SQLite from source rather than trusting the host's <code>libsqlite3</code>). The dependency set is a gate: <code>verify.sh</code> fails on any Go package outside the allowlist.</p>
+    <p class="lead">A full source build needs Go 1.27.5, Rust 1.100.0 and a C compiler (<code>dc-store</code> compiles SQLite from source rather than trusting the host's <code>libsqlite3</code>). The dependency set is a gate: <code>verify.sh</code> fails on any Go package outside the allowlist.</p>
 
+    <h3 class="sec">Dependency surfaces</h3>
     <div class="cards">
-      <div class="card"><span class="tag">Go module</span><h4>Small, audited surface</h4><p><code>memguard</code> seals credentials at rest, and the ruleguard DSL is lint-only and excluded from every build. Everything else is the standard library, plus the pinned DevCouncil and Gusset modules.</p></div>
-      <div class="card"><span class="tag">Rust crates</span><h4>Two external families</h4><p><code>rusqlite</code> (bundled) for the store, and ripgrep's engine crates for <code>dc-grep</code>. <code>dc-glob</code> and <code>dc-verify</code> have no external dependencies, and <code>cargo audit</code> runs on every gate.</p></div>
-      <div class="card"><span class="tag">Docs tooling</span><h4>Dev-time only</h4><p>Mermaid diagrams are parsed with the real grammar on node, provisioned by bun from <code>bun.lock</code>, and <code>bun audit</code> checks the lockfile. Nothing here reaches the <code>manvi</code> binary.</p></div>
+      <div class="card"><span class="tag">Go module</span><h3>Small, audited surface</h3><p><code>memguard</code> seals credentials at rest, and the ruleguard DSL is lint-only and excluded from every build. Everything else is the standard library, plus the pinned DevCouncil and Gusset modules.</p></div>
+      <div class="card"><span class="tag">Rust crates</span><h3>Two external families</h3><p><code>rusqlite</code> (bundled) for the store, and ripgrep's engine crates for <code>dc-grep</code>. <code>dc-glob</code> and <code>dc-verify</code> have no external dependencies, and <code>cargo audit</code> runs on every gate.</p></div>
+      <div class="card"><span class="tag">Docs tooling</span><h3>Dev-time only</h3><p>Mermaid diagrams are parsed with the real grammar on node, provisioned by bun from <code>bun.lock</code>, and <code>bun audit</code> checks the lockfile. Nothing here reaches the <code>manvi</code> binary.</p></div>
     </div>
 
     <h3 class="sec">What happens when a component is missing</h3>
-    <div class="scroll-x">
+    <div class="scroll-x" tabindex="0" role="region" aria-label="Missing component consequences">
     <table class="matrix">
-      <thead><tr><th>Missing binary</th><th>Consequence</th></tr></thead>
+      <caption>Consequences of missing Rust components</caption>
+      <thead><tr><th scope="col">Missing binary</th><th scope="col">Consequence</th></tr></thead>
       <tbody>
-        <tr><td><code>dcverify</code></td><td>Secret scanning, stub detection and diff coverage report as <em>did not run</em> in the decision's degraded list; they are never counted as passing.</td></tr>
-        <tr><td><code>dcstore</code></td><td>Store-backed tools fail hard: no leases, no tasks, no mutual exclusion. Under <code>dev</code> a Go-only build still drives turns, with writes landing as <span class="chip demoted">demoted</span>.</td></tr>
-        <tr><td><code>dcgrep</code></td><td><code>devcouncil_grep</code> refuses and names the build command and <code>MANVI_GREP_BINARY</code>. There is no Go fallback, because a second search implementation would answer differently, and a missing searcher reporting zero matches is worse than being unavailable.</td></tr>
+        <tr><td data-label="Missing binary"><code>dcverify</code></td><td data-label="Consequence">Secret scanning, stub detection and diff coverage report as <em>did not run</em> in the decision's degraded list; they are never counted as passing.</td></tr>
+        <tr><td data-label="Missing binary"><code>dcstore</code></td><td data-label="Consequence">Store-backed tools fail hard: no leases, no tasks, no mutual exclusion. Under <code>dev</code> a Go-only build still drives turns, with writes landing as <span class="chip demoted">demoted</span>.</td></tr>
+        <tr><td data-label="Missing binary"><code>dcgrep</code></td><td data-label="Consequence"><code>devcouncil_grep</code> refuses and names the build command and <code>MANVI_GREP_BINARY</code>. There is no Go fallback, because a second search implementation would answer differently, and a missing searcher reporting zero matches is worse than being unavailable.</td></tr>
       </tbody>
     </table>
     </div>
     <p class="note">Binaries are discovered through the <code>MANVI_*_BINARY</code> environment variables first, then <code>PATH</code>, then sibling build artifacts in <code>crates/target/{release,debug}</code>. <code>manvi doctor</code> reports what it found.</p>
   </section>
+  </main>
 
   <footer class="foot">
     Continue with <a href="ARCHITECTURE.md">ARCHITECTURE.md</a>, <a href="POLICY_AND_SAFETY.md">POLICY_AND_SAFETY.md</a>, <a href="AGENT_AND_TURN_LIFECYCLE.md">AGENT_AND_TURN_LIFECYCLE.md</a> and <a href="TRADE_OFFS.md">TRADE_OFFS.md</a>, or return to the <a href="README.md">documentation index</a>.
@@ -897,18 +1440,90 @@
 </div>
 
 <script>
-function toggleTheme() {
+function applyTheme(value) {
   const root = document.documentElement;
-  const current = root.getAttribute('data-theme');
-  const next = current === 'dark' ? 'light' : current === 'light' ? 'auto' : 'dark';
-  if (next === 'auto') {
-    root.removeAttribute('data-theme');
-    document.querySelector('.theme-toggle').textContent = 'Theme: Auto';
+  if (value === 'dark' || value === 'light') {
+    root.setAttribute('data-theme', value);
   } else {
-    root.setAttribute('data-theme', next);
-    document.querySelector('.theme-toggle').textContent = 'Theme: ' + next.charAt(0).toUpperCase() + next.slice(1);
+    root.removeAttribute('data-theme');
   }
 }
+
+document.querySelectorAll('input[name="theme"]').forEach(radio => {
+  radio.addEventListener('change', (e) => {
+    if (e.target.checked) applyTheme(e.target.value);
+  });
+});
+const initialTheme = document.querySelector('input[name="theme"]:checked');
+if (initialTheme) applyTheme(initialTheme.value);
+
+const CONTRAST_KEY = 'manvi-contrast';
+
+function readStoredContrast() {
+  try {
+    const val = window.localStorage.getItem(CONTRAST_KEY);
+    return val === 'high' || val === 'standard' ? val : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeStoredContrast(val) {
+  try {
+    window.localStorage.setItem(CONTRAST_KEY, val);
+  } catch (_) {
+    // Ignore storage errors on sandboxed or file:// origins.
+  }
+}
+
+function prefersMoreContrast() {
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-contrast: more)').matches);
+}
+
+function isHighContrastActive() {
+  const attr = document.documentElement.getAttribute('data-contrast');
+  if (attr === 'high') return true;
+  if (attr === 'standard') return false;
+  return prefersMoreContrast();
+}
+
+function syncContrastButton() {
+  const btn = document.getElementById('contrastToggle');
+  if (!btn) return;
+  const high = isHighContrastActive();
+  btn.setAttribute('aria-pressed', high ? 'true' : 'false');
+  btn.textContent = high ? 'Contrast: High' : 'Contrast: Standard';
+}
+
+function initContrast() {
+  const stored = readStoredContrast();
+  if (stored) {
+    document.documentElement.setAttribute('data-contrast', stored);
+  }
+  syncContrastButton();
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-contrast: more)');
+    const onChange = () => {
+      if (!document.documentElement.hasAttribute('data-contrast')) {
+        syncContrastButton();
+      }
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+    } else if (typeof mq.addListener === 'function') {
+      mq.addListener(onChange);
+    }
+  }
+}
+
+function toggleContrast() {
+  const next = isHighContrastActive() ? 'standard' : 'high';
+  document.documentElement.setAttribute('data-contrast', next);
+  writeStoredContrast(next);
+  syncContrastButton();
+}
+
+initContrast();
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -938,7 +1553,7 @@ const COMPONENTS = [
     reach: 'In-process; every step projects history from it.',
     fail: 'A corrupt generation is refused, not half-read. A model-visible message with no log record aborts the turn.' },
   { group: GO, kind: 'go', lang: 'Go', name: 'manvi/tools',
-    owns: 'The guarded pipeline for the 55 native tools (54 without repo skills): pre-execute waterfall, gate, body, post-execute, with qualification metadata attached to every result.',
+    owns: 'The guarded pipeline for the 58 native tools (57 without repo skills): pre-execute waterfall, gate, body, post-execute, with qualification metadata attached to every result.',
     reach: 'In-process. Component-backed tools exec a binary across the process boundary.',
     fail: 'A blocked call returns a policy error with rule and reason to the model rather than failing silently.' },
   { group: GO, kind: 'go', lang: 'Go', name: 'manvi/fetch',
@@ -1016,6 +1631,36 @@ function selectComponent(i) {
 }
 
 /* ---------- Policy simulator (illustrative model of the documented ladder) ---------- */
+let simTimer = null;
+let simStatusRaf = null;
+
+function announceSimStatus(msg) {
+  const status = document.getElementById('simStatus');
+  if (!status) return;
+  if (simStatusRaf !== null) {
+    cancelAnimationFrame(simStatusRaf);
+    simStatusRaf = null;
+  }
+  if (status.textContent === msg) {
+    status.textContent = '';
+    simStatusRaf = requestAnimationFrame(() => {
+      simStatusRaf = null;
+      status.textContent = msg;
+    });
+  } else {
+    status.textContent = msg;
+  }
+}
+
+function scheduleSim() {
+  runSim({ announce: false });
+  clearTimeout(simTimer);
+  simTimer = setTimeout(() => {
+    simTimer = null;
+    runSim({ announce: true });
+  }, 350);
+}
+
 function preset(path, posture, planned, graph, grant, session) {
   document.getElementById('simPath').value = path;
   document.getElementById('simPosture').value = posture;
@@ -1023,10 +1668,14 @@ function preset(path, posture, planned, graph, grant, session) {
   document.getElementById('simGraph').value = graph;
   document.getElementById('simGrant').value = grant;
   document.getElementById('simSession').value = session;
-  runSim();
+  runSim({ announce: true });
 }
 
-function runSim() {
+function runSim({ announce = false } = {}) {
+  if (announce && simTimer !== null) {
+    clearTimeout(simTimer);
+    simTimer = null;
+  }
   const path = document.getElementById('simPath').value.trim();
   const posture = document.getElementById('simPosture').value;
   const planned = document.getElementById('simPlanned').value.split(',').map(s => s.trim()).filter(Boolean);
@@ -1039,18 +1688,28 @@ function runSim() {
                  '4. Grants ledger', '5. Posture demotion', '6. Operator escalation'];
   const trace = names.map(n => ({ name: n, state: 'skip', detail: 'Not reached.' }));
   const set = (i, state, detail) => { trace[i].state = state; trace[i].detail = detail; };
-  const marks = { pass: ['✓', 'm-pass'], stop: ['✕', 'm-stop'], fire: ['!', 'm-fire'], skip: ['–', 'm-skip'] };
+  const marks = {
+    pass: ['✓', 'm-pass', 'Passed: '],
+    stop: ['✕', 'm-stop', 'Blocked: '],
+    fire: ['!', 'm-fire', 'Rule fired: '],
+    skip: ['–', 'm-skip', 'Skipped: ']
+  };
   const finish = (cls, label, rule, why) => {
     out.innerHTML =
       '<div class="sim-headline"><span class="chip ' + cls + '">' + esc(label) + '</span>' + (rule ? ' <code>' + esc(rule) + '</code>' : '') + '</div>' +
       '<p class="sim-why">' + why + '</p>' +
       '<ol class="trace">' + trace.map(t => {
         const m = marks[t.state];
-        return '<li><span class="mark ' + m[1] + '">' + m[0] + '</span><span><span class="t-name">' + esc(t.name) + '</span><span class="t-detail">' + esc(t.detail) + '</span></span></li>';
+        return '<li><span class="mark ' + m[1] + '" aria-hidden="true">' + m[0] + '</span><span><span class="sr-only">' + esc(m[2]) + '</span><span class="t-name">' + esc(t.name) + '</span><span class="t-detail">' + esc(t.detail) + '</span></span></li>';
       }).join('') + '</ol>';
+    if (announce) announceSimStatus(rule ? label + ': ' + rule : label);
   };
 
-  if (!path) { out.textContent = 'Enter a target path.'; return; }
+  if (!path) {
+    out.textContent = 'Enter a target path.';
+    if (announce) announceSimStatus('Enter a target path.');
+    return;
+  }
   const p = path.replace(/^\.\//, '');
 
   // Rung 1: root containment holds under strict and dev; yolo turns it off
@@ -1132,8 +1791,20 @@ function runSim() {
   finish('blocked', 'Blocked (soft rule, no approver)', 'scope.unplanned', 'Under <code>strict</code> with no human to ask, the soft rule blocks the write outright. Add the file to the task plan or issue a grant to proceed.');
 }
 
+const simForm = document.getElementById('simForm');
+simForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  runSim({ announce: true });
+});
+simForm.querySelectorAll('input[type="text"]').forEach(inp => {
+  inp.addEventListener('input', scheduleSim);
+});
+simForm.querySelectorAll('select').forEach(sel => {
+  sel.addEventListener('change', () => runSim({ announce: true }));
+});
+
 renderExplorer();
-runSim();
+runSim({ announce: false });
 </script>
 
 </body>

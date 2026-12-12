@@ -92,6 +92,7 @@ func Project(e session.Event) []Event {
 			return []Event{decodeFailure(e, err)}
 		}
 		base.Kind = KindToolStart
+		base.CallID = string(data.ID)
 		base.Tool = data.Name
 		base.Arguments = data.Arguments
 		return []Event{base}
@@ -102,6 +103,7 @@ func Project(e session.Event) []Event {
 			return []Event{decodeFailure(e, err)}
 		}
 		base.Kind = KindToolResult
+		base.CallID = string(data.ToolCallID)
 		base.Text = data.Text
 		base.IsError = data.IsError
 		return []Event{base}
@@ -112,6 +114,7 @@ func Project(e session.Event) []Event {
 			return []Event{decodeFailure(e, err)}
 		}
 		base.Kind = KindPolicy
+		base.CallID = string(data.ToolCallID)
 		base.Text = data.Reason
 		base.Rule = data.Rule
 		base.Severity = data.Severity
@@ -128,6 +131,7 @@ func Project(e session.Event) []Event {
 		// the call through — replaying it as a bare rule would show an allowed
 		// write as a refused one.
 		base.Kind = KindPolicy
+		base.CallID = string(data.ToolCallID)
 		base.Text = data.Reason
 		base.Rule = data.Rule
 		base.Severity = data.Severity
@@ -286,6 +290,20 @@ func Project(e session.Event) []Event {
 		}
 		return diagnostic(e, base, data)
 
+	case session.ToolActivated:
+		var data session.ToolActivationData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		return diagnostic(e, base, data)
+
+	case session.ToolDeactivated:
+		var data session.ToolDeactivationData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		return diagnostic(e, base, data)
+
 	case session.ToolResultCompacted:
 		var data session.CompactionData
 		if err := json.Unmarshal(e.Data, &data); err != nil {
@@ -294,14 +312,24 @@ func Project(e session.Event) []Event {
 		// The shortened text is the model's copy of a result tool.result
 		// already carried whole; the sizes are what the diagnostic is for.
 		data.Text = ""
-		return diagnostic(e, base, data)
+		return append(diagnostic(e, base, data), Event{
+			Kind:  KindStatus,
+			At:    e.At,
+			Phase: "compacting",
+			Text:  "compacting context",
+		})
 
 	case session.ContextOverflow:
 		var data session.OverflowData
 		if err := json.Unmarshal(e.Data, &data); err != nil {
 			return []Event{decodeFailure(e, err)}
 		}
-		return diagnostic(e, base, data)
+		return append(diagnostic(e, base, data), Event{
+			Kind:  KindStatus,
+			At:    e.At,
+			Phase: "compacting",
+			Text:  "compacting context",
+		})
 
 	case session.MalformedToolCall:
 		var data session.MalformedCallData

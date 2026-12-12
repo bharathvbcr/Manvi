@@ -309,7 +309,9 @@ func TestFileStaysBoundedAsSpendAccumulates(t *testing.T) {
 	if s.Settled != 301 || s.SpentNanoUSD != 903 {
 		t.Fatalf("snapshot = %+v", s)
 	}
-	if after.Size() > info.Size()+8 {
+	// Lifetime, daily, and per-run counters each grow by a few decimal digits
+	// from 1 to 301 settlements, while the file stays O(1) rather than O(N).
+	if after.Size() > info.Size()+24 {
 		t.Fatalf("ledger grew from %d to %d bytes; settled attempts must fold into totals", info.Size(), after.Size())
 	}
 }
@@ -489,5 +491,135 @@ func TestAWedgedLockHolderCannotHangAnOperation(t *testing.T) {
 	defer func() { lockWait = saved }()
 	if _, err := l.reserve(context.Background(), "m", 1); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v, want the bounded wait to expire", err)
+	}
+}
+
+func TestSchemaV2MigratesCleanlyToV3(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "anthropic.json")
+	v2 := `{
+  "schema_version": 2,
+  "spent_nano_usd": 123456,
+  "retained_nano_usd": 7890,
+  "settled": 4,
+  "retained_attempts": 1,
+  "refused_attempts": 2,
+  "overruns": 1,
+  "next_id": 6,
+  "in_flight": [
+    {
+      "id": 5,
+      "model": "claude-sonnet-5-5",
+      "state": "accepted",
+      "reserved_nano_usd": 5000,
+      "pid": 1,
+      "started_unix": 1700000000
+    }
+  ]
+}`
+	if err := os.WriteFile(path, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Inspect(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Inspect v2 ledger: %v", err)
+	}
+	if s.SchemaVersion != 3 {
+		t.Fatalf("SchemaVersion = %d, want 3", s.SchemaVersion)
+	}
+	if s.SpentNanoUSD != 123456 || s.RetainedNanoUSD != 7890 || s.Settled != 4 ||
+		s.RetainedAttempts != 1 || s.RefusedAttempts != 2 || s.Overruns != 1 ||
+		s.NextID != 6 || len(s.InFlight) != 1 || s.InFlight[0].ID != 5 {
+		t.Fatalf("v2 fields were not preserved: %+v", s)
+	}
+}
+
+func TestDailyCapEnforcedAndRollsOverAtUTCMidnight(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	now := time.Date(2026, 12, 10, 23, 59, 50, 0, time.UTC)
+	l, err := OpenWithLimits(context.Background(), path, Limits{
+		DailyNanoUSD: 500,
+		RunID:        "run-midnight",
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := l.reserveFor(context.Background(), "gemini", "gemini-4-hydrogen", 400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.transportResult(context.Background(), id, transport.AttemptResult{State: transport.AttemptAccepted}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.settle(context.Background(), id, 400); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.reserveFor(context.Background(), "gemini", "gemini-4-hydrogen", 200); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("same-day over-cap reservation = %v, want ErrExhausted", err)
+	}
+
+	// Advance past UTC midnight; a fresh daily bucket opens automatically.
+	now = time.Date(2026, 12, 11, 0, 0, 1, 0, time.UTC)
+	id2, err := l.reserveFor(context.Background(), "xai", "grok-4.6", 200)
+	if err != nil {
+		t.Fatalf("post-midnight reservation failed: %v", err)
+	}
+	if err := l.transportResult(context.Background(), id2, transport.AttemptResult{State: transport.AttemptAccepted}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.settle(context.Background(), id2, 150); err != nil {
+		t.Fatal(err)
+	}
+	s := snapshot(t, l)
+	if s.Daily["2026-12-10"].SpentNanoUSD != 400 || s.Daily["2026-12-11"].SpentNanoUSD != 150 {
+		t.Fatalf("daily buckets = %+v", s.Daily)
+	}
+	if s.Providers["gemini"].SpentNanoUSD != 400 || s.Providers["xai"].SpentNanoUSD != 150 {
+		t.Fatalf("provider buckets = %+v", s.Providers)
+	}
+}
+
+func TestPerRunCapEnforcedAtomically(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	runA, err := OpenWithLimits(context.Background(), path, Limits{
+		DailyNanoUSD: 1000,
+		RunNanoUSD:   300,
+		RunID:        "run-a",
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := runA.reserveFor(context.Background(), "anthropic", "claude-sonnet-5-5", 250)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runA.transportResult(context.Background(), id, transport.AttemptResult{State: transport.AttemptAccepted}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := runA.settle(context.Background(), id, 250); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runA.reserveFor(context.Background(), "anthropic", "claude-sonnet-5-5", 100); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("run-a over-cap reservation = %v, want ErrExhausted", err)
+	}
+	headroom, err := runA.Headroom(context.Background())
+	if err != nil || headroom != 50 {
+		t.Fatalf("run-a headroom = %d, %v; want 50", headroom, err)
+	}
+
+	// A separate run sharing the same ledger still has daily headroom.
+	runB, err := OpenWithLimits(context.Background(), path, Limits{
+		DailyNanoUSD: 1000,
+		RunNanoUSD:   300,
+		RunID:        "run-b",
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runB.reserveFor(context.Background(), "gemini", "gemini-4-hydrogen", 100); err != nil {
+		t.Fatalf("run-b reservation failed: %v", err)
 	}
 }

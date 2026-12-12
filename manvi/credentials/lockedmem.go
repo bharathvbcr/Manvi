@@ -55,24 +55,9 @@ var memguardSlot = make(chan struct{}, 1)
 // join it, so guarded refuses at once.
 var memguardStuck atomic.Int64
 
-// Page budgets for the probe. Only the pages between memguard's guard pages
-// are mlocked, rounded up to whole pages: NewBuffer(n) locks pagesFor(n).
-const (
-	// coldKeyPages is the key coffer's three 32-byte buffers, allocated on the
-	// first enclave operation of the process, or after a Purge.
-	coldKeyPages = 3
-	// keyViewPages is the 32-byte copy of the key every seal and open makes.
-	keyViewPages = 1
-	// enclavePages is what sealing or opening costs on top of any plaintext
-	// buffer: the key view, plus a cold key in case this is the first call.
-	// Over-probing costs a few pages for a few microseconds; under-probing is
-	// the deadlock.
-	enclavePages = coldKeyPages + keyViewPages
-)
-
 // lockedMemoryProbe is probeLockedMemory, as a variable so a test can fail one
-// particular allocation — the scrubber's, after its Open succeeded — which a
-// process-wide limit cannot single out.
+// particular allocation — the scrubber's, for example — which a process-wide
+// limit cannot single out.
 var lockedMemoryProbe = probeLockedMemory
 
 // pagesFor is how many pages memguard locks to hold n bytes.

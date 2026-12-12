@@ -42,6 +42,28 @@ type Artifact struct {
 	Revision  int       `json:"revision"`
 }
 
+// artifactSidecar is the on-disk JSON schema for <name>.meta.json.
+// Artifact content lives in <name> and is intentionally omitted here.
+type artifactSidecar struct {
+	Name      string    `json:"name"`
+	Path      string    `json:"path"`
+	Metadata  Metadata  `json:"metadata"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Revision  int       `json:"revision"`
+}
+
+func sidecarFromArtifact(art *Artifact) artifactSidecar {
+	return artifactSidecar{
+		Name:      art.Name,
+		Path:      art.Path,
+		Metadata:  art.Metadata,
+		CreatedAt: art.CreatedAt,
+		UpdatedAt: art.UpdatedAt,
+		Revision:  art.Revision,
+	}
+}
+
 // Store provides atomic artifact persistence and retrieval.
 //
 // The store directory is never trusted as a path string. Every operation opens
@@ -307,7 +329,7 @@ func (s *Store) Create(name, content string, meta Metadata) (*Artifact, error) {
 		Revision:  1,
 	}
 
-	metaBytes, err := json.MarshalIndent(art, "", "  ")
+	metaBytes, err := json.MarshalIndent(sidecarFromArtifact(art), "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("artifacts: encoding metadata for %q: %w", clean, err)
 	}
@@ -494,28 +516,32 @@ func (s *Store) update(name, content string, meta *Metadata, expected int) (*Art
 	if err != nil {
 		return nil, fmt.Errorf("artifacts: the metadata of %q is unreadable, so its revision history cannot be continued: %w", clean, err)
 	}
-	var existing Artifact
-	if err := json.Unmarshal(metaData, &existing); err != nil {
+	var sidecar artifactSidecar
+	if err := json.Unmarshal(metaData, &sidecar); err != nil {
 		return nil, fmt.Errorf("artifacts: the metadata of %q is corrupt, so its revision history cannot be continued: %w", clean, err)
 	}
-	if existing.Revision < 1 || existing.CreatedAt.IsZero() {
+	if sidecar.Revision < 1 || sidecar.CreatedAt.IsZero() {
 		return nil, fmt.Errorf("artifacts: the metadata of %q has no revision history to continue", clean)
 	}
-	if expected > 0 && existing.Revision != expected {
+	if expected > 0 && sidecar.Revision != expected {
 		return nil, fmt.Errorf("artifacts: %q is at revision %d, not the %d the caller read: %w",
-			clean, existing.Revision, expected, ErrRevisionConflict)
+			clean, sidecar.Revision, expected, ErrRevisionConflict)
 	}
 
-	existing.Name = clean
-	existing.Path = cPath
-	existing.Content = content
-	existing.UpdatedAt = time.Now()
-	existing.Revision++
+	existing := Artifact{
+		Name:      clean,
+		Path:      cPath,
+		Content:   content,
+		Metadata:  sidecar.Metadata,
+		CreatedAt: sidecar.CreatedAt,
+		UpdatedAt: time.Now(),
+		Revision:  sidecar.Revision + 1,
+	}
 	if meta != nil {
 		existing.Metadata = *meta
 	}
 
-	metaBytes, err := json.MarshalIndent(existing, "", "  ")
+	metaBytes, err := json.MarshalIndent(sidecarFromArtifact(&existing), "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("artifacts: encoding metadata for %q: %w", clean, err)
 	}
@@ -570,7 +596,7 @@ func (s *Store) Get(name string) (*Artifact, error) {
 // notFoundOr words a missing artifact as ErrNotFound and passes every other
 // error through unchanged.
 func notFoundOr(clean string, err error) error {
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 		return fmt.Errorf("artifacts: artifact %q %w", clean, ErrNotFound)
 	}
 	return err
@@ -613,9 +639,10 @@ func requireOnDiskName(root *os.Root, clean string) error {
 // Artifacts are plans, notes and lessons read whole into memory by tools; the
 // store had no bound, so a sparse or planted file could be read to exhaustion.
 //
-// maxSidecarBytes bounds a sidecar on read. A sidecar embeds the artifact's
-// content as JSON, which escaping can expand up to six-fold, so it is not
-// bounded by the content limit itself.
+// maxSidecarBytes bounds a sidecar on read. New sidecars omit content, but
+// legacy sidecars embedded the artifact's content as JSON (which escaping can
+// expand up to six-fold), so this limit is retained to keep legacy sidecars
+// readable.
 const (
 	maxArtifactBytes = 4 << 20
 	maxSidecarBytes  = 8 * maxArtifactBytes
@@ -687,12 +714,17 @@ func readArtifact(root *os.Root, clean, fullPath string, withContent bool) (*Art
 	metaBytes, err := readContained(root, clean+metaSuffix, maxSidecarBytes, true)
 	switch {
 	case err == nil:
-		if err := json.Unmarshal(metaBytes, art); err != nil {
+		var sidecar artifactSidecar
+		if err := json.Unmarshal(metaBytes, &sidecar); err != nil {
 			return nil, fmt.Errorf("artifacts: the metadata of %q is corrupt: %w", clean, err)
 		}
+		art.Metadata = sidecar.Metadata
+		art.CreatedAt = sidecar.CreatedAt
+		art.UpdatedAt = sidecar.UpdatedAt
+		art.Revision = sidecar.Revision
 	case errors.Is(err, ErrUnsupportedFileSystem):
 		return nil, err
-	case !errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, treefile.ErrRefused) || !errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("artifacts: the metadata of %q is unreadable: %w", clean, err)
 	}
 	art.Name = clean
@@ -826,7 +858,7 @@ func (s *Store) List() ([]*Artifact, error) {
 
 		art, err := readArtifact(root, name, s.contentPath(name), false)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
+			if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 				return nil // removed while the walk was running
 			}
 			skipped = append(skipped, EntryError{Name: name, Reason: err.Error(), Err: err})

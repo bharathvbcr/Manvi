@@ -1171,6 +1171,15 @@ func TestTheFrameKeepsToItsPalette(t *testing.T) {
 			rows := strings.Split(bufferString(b), "\n")
 			for y := 0; y < 60; y++ {
 				added := strings.HasPrefix(strings.TrimLeft(rows[y], " │|"), "+")
+				// A side-by-side diff puts the added line in the right column
+				// after " │ ", formatted as "<line> + <text>".
+				sideAddX := -1
+				if sep := strings.Index(rows[y], " │ "); sep >= 0 {
+					after := rows[y][sep+len(" │ "):]
+					if trimmed := strings.TrimLeft(after, " 0123456789"); strings.HasPrefix(trimmed, "+ ") {
+						sideAddX = render.StringWidth(rows[y][:sep+len(" │ ")])
+					}
+				}
 				// How many lines an edit added is the other place a green is
 				// allowed: the word a green cell is in starts with the plus.
 				word := func(x int) string {
@@ -1185,7 +1194,7 @@ func TestTheFrameKeepsToItsPalette(t *testing.T) {
 					case b.Cell(x, y).R == ' ':
 						// A blank has no foreground to see.
 					case fam == "neutral", fam == "red", fam == "blue":
-					case fam == "green" && (added || word(x) == "+"):
+					case fam == "green" && (added || word(x) == "+" || (sideAddX >= 0 && x >= sideAddX)):
 					default:
 						t.Fatalf("%s theme, %s: %q at %d,%d is drawn in a %s:\n%s", th.Name, view, string(b.Cell(x, y).R), x, y, fam, rows[y])
 					}

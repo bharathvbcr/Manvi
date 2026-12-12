@@ -213,7 +213,13 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 			Degraded: []string{"tool pipeline panicked"},
 		})
 	}
-	if o.Malformed > 0 {
+	if o.MalformedExhausted {
+		out = append(out, outcomeNotice{
+			Text: fmt.Sprintf("the turn stopped after %d malformed tool call(s) could not be read "+
+				"and consecutive retries were exhausted (malformed-call retry cap reached)", o.Malformed),
+			Degraded: []string{"repeated malformed tool calls exhausted retries"},
+		})
+	} else if o.Malformed > 0 {
 		out = append(out, outcomeNotice{
 			Text: fmt.Sprintf("%d tool call(s) could not be read as sent and were asked for again",
 				o.Malformed),

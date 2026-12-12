@@ -830,3 +830,114 @@ func TestAReplacedTextIsNotTakenForAGrownOne(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectorStreamingTextPreservesDataAndDiffCaches(t *testing.T) {
+	a, _ := newTestApp()
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindReasoning, Text: "initial reasoning line one\nline two",
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolStart, Tool: "patch_file",
+		Arguments: []byte(`{"path":"cache.go","target_content":"a := 1","replacement_content":"a := 2"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Tool: "patch_file", Text: "patched cache.go",
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindText, Text: "Streaming reply: ",
+	}})
+
+	ins := a.Current().Inspector
+	ins.Toggle()
+	ins.SetTab(TabDiffs)
+	drawAt(a, 160, 30)
+
+	if len(ins.cache.edits) != 1 || len(ins.cache.diffLines) == 0 {
+		t.Fatalf("expected populated inspector diff cache, edits=%d diffLines=%d", len(ins.cache.edits), len(ins.cache.diffLines))
+	}
+	editsPtr := &ins.cache.edits[0]
+	diffLinesPtr := &ins.cache.diffLines[0]
+
+	// Stream multiple KindText deltas: cachedData and diffLines must not invalidate.
+	for i := 0; i < 10; i++ {
+		a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+			Kind: ui.KindText, Text: "delta " + itoa(i) + " ",
+		}})
+		drawAt(a, 160, 30)
+	}
+	if &ins.cache.edits[0] != editsPtr {
+		t.Fatal("streaming KindText deltas invalidated Inspector.cache.edits")
+	}
+	if &ins.cache.diffLines[0] != diffLinesPtr {
+		t.Fatal("streaming KindText deltas invalidated Inspector.cache.diffLines")
+	}
+
+	// Unchanged TabThink frames must reuse cached wrapped lines.
+	ins.SetTab(TabThink)
+	drawAt(a, 160, 30)
+	if len(ins.cache.thinkLines) == 0 {
+		t.Fatal("expected populated Inspector.cache.thinkLines")
+	}
+	thinkLinesPtr := &ins.cache.thinkLines[0]
+	for i := 0; i < 5; i++ {
+		drawAt(a, 160, 30)
+	}
+	if &ins.cache.thinkLines[0] != thinkLinesPtr {
+		t.Fatal("unchanged TabThink frames recomputed cachedThinkLines")
+	}
+}
+
+func TestDashboardPreviewTicksPreserveEntryCacheAndHandleEdgeCases(t *testing.T) {
+	a := NewApp(unicodeDark(), &stubHost{})
+	v := a.AddSession("S1", "session one")
+	for i := 1; i <= 12; i++ {
+		v.Apply(ui.Event{Kind: ui.KindNotice, Text: "row " + itoa(i)})
+	}
+	// Lay out the scrollback at a primary width of 100.
+	sbBuf := render.NewBuffer(100, 30)
+	v.Scroll.Draw(sbBuf, sbBuf.Bounds(), a.Theme, true)
+	entries := v.Scroll.Entries()
+	lastEntry := entries[len(entries)-1]
+	origWidth := lastEntry.cacheWidth
+	if origWidth == 0 || len(lastEntry.cacheLines) == 0 {
+		t.Fatalf("expected populated entry cache, width=%d len=%d", origWidth, len(lastEntry.cacheLines))
+	}
+	origLinePtr := &lastEntry.cacheLines[0]
+
+	// Switch to wide dashboard (preview pane width differs from 100) and draw multiple ticks.
+	key(a, "ctrl+g")
+	buf := render.NewBuffer(132, 36)
+	a.dashboard.Draw(buf, buf.Bounds(), a.Theme, a.views, v.ID, 1, false)
+	if !a.dashboard.preview.valid || len(a.dashboard.preview.lines) != 8 {
+		t.Fatalf("expected 8 cached preview lines, valid=%v len=%d", a.dashboard.preview.valid, len(a.dashboard.preview.lines))
+	}
+	previewPtr := &a.dashboard.preview.lines[0]
+
+	for tick := 2; tick <= 10; tick++ {
+		a.dashboard.Draw(buf, buf.Bounds(), a.Theme, a.views, v.ID, tick, false)
+	}
+	if lastEntry.cacheWidth != origWidth || &lastEntry.cacheLines[0] != origLinePtr {
+		t.Fatalf("dashboard preview overwrote Entry cache: width %d -> %d", origWidth, lastEntry.cacheWidth)
+	}
+	if &a.dashboard.preview.lines[0] != previewPtr {
+		t.Fatal("dashboard preview recomputed lines on idle ticks")
+	}
+
+	// Edge case: fewer than limit lines + trailing absorbed entry.
+	vShort := a.AddSession("S2", "short")
+	vShort.Apply(ui.Event{Kind: ui.KindNotice, Text: "first notice"})
+	vShort.Apply(ui.Event{Kind: ui.KindToolStart, Tool: "read_file", Arguments: []byte(`{"path":"a.go"}`)})
+	vShort.Apply(ui.Event{Kind: ui.KindToolResult, Tool: "read_file", Text: "ok"})
+	// Mark a synthetic trailing absorbed entry to ensure reverse walk skips it safely.
+	vShort.Scroll.entries = append(vShort.Scroll.entries, &Entry{
+		Event:    ui.Event{Kind: ui.KindToolStart, Tool: "read_file"},
+		absorbed: true,
+	})
+	rows := recentTranscriptLines(vShort, a.Theme, 50, 8)
+	if len(rows) < 2 {
+		t.Fatalf("expected at least 2 tail lines, got %d", len(rows))
+	}
+	if !strings.Contains(rows[0].Text(), "first notice") {
+		t.Fatalf("tail lines not in chronological order: first=%q last=%q", rows[0].Text(), rows[len(rows)-1].Text())
+	}
+}

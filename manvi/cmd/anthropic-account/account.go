@@ -113,6 +113,7 @@ var nonAnthropicProviderEnvAllowlist = []string{
 	"GROK_API_KEY",
 	"LOCAL_API_KEY",
 	"OPENAI_API_KEY",
+	"MANVI_LABS_SESSION_TOKEN",
 }
 
 // execBaseEnv returns base with any set non-Anthropic provider credentials from

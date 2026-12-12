@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -910,23 +911,37 @@ func TestReasonEditorIsDrawnWhenTheAllowStageIsReached(t *testing.T) {
 }
 
 func TestATruncatedCardSaysSoRatherThanHidingAnOption(t *testing.T) {
-	// A terminal too short for the card must not answer by quietly dropping
-	// rows off the bottom.
+	// With a pinned action footer, 90x8 keeps both options visible and scrolls
+	// the body; a height too small for the pinned footer (90x5) reports
+	// truncation and disarms rather than clipping options silently.
 	a, _ := newTestApp()
 	raiseApproval(a, true)
 	card := a.Current().Approval()
 
 	b := render.NewBuffer(90, 8)
 	card.Draw(b, render.Rect{X: 0, Y: 0, W: 90, H: 8}, a.Theme, 0, false)
-	var frame strings.Builder
+	var frame8 strings.Builder
 	for y := 0; y < 8; y++ {
 		for x := 0; x < 90; x++ {
-			frame.WriteRune(b.Cell(x, y).R)
+			frame8.WriteRune(b.Cell(x, y).R)
 		}
-		frame.WriteString("\n")
+		frame8.WriteString("\n")
 	}
-	if !strings.Contains(frame.String(), "truncated") {
-		t.Fatalf("a clipped card did not report itself:\n%s", frame.String())
+	if !strings.Contains(frame8.String(), "1. deny") || !strings.Contains(frame8.String(), "2. allow once") {
+		t.Fatalf("pinned footer options missing at 90x8:\n%s", frame8.String())
+	}
+
+	b5 := render.NewBuffer(90, 5)
+	card.Draw(b5, render.Rect{X: 0, Y: 0, W: 90, H: 5}, a.Theme, 0, false)
+	var frame5 strings.Builder
+	for y := 0; y < 5; y++ {
+		for x := 0; x < 90; x++ {
+			frame5.WriteRune(b5.Cell(x, y).R)
+		}
+		frame5.WriteString("\n")
+	}
+	if !strings.Contains(frame5.String(), "truncated") {
+		t.Fatalf("a card too small for its footer did not report itself:\n%s", frame5.String())
 	}
 }
 
@@ -1617,5 +1632,267 @@ func TestTheCommandRefusalNamesEveryHostCommand(t *testing.T) {
 		if effects := key(a, "enter"); len(effects) != 0 {
 			t.Errorf("/%s started a turn while one was running: %#v", spec.Name, effects)
 		}
+	}
+}
+
+func TestCancelledTurnPausesQueueAndRecordsNotice(t *testing.T) {
+	a, _ := newTestApp()
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	typeText(a, "follow up one")
+	key(a, "enter")
+	typeText(a, "follow up two")
+	key(a, "enter")
+
+	effects := a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+	if len(effects) != 0 {
+		t.Fatalf("cancelled turn emitted effects %#v, want none", effects)
+	}
+	v := a.Current()
+	if !v.QueuePaused() {
+		t.Fatal("expected queue to be paused after cancelled turn")
+	}
+	if got := v.Queued(); len(got) != 2 || got[0] != "follow up one" || got[1] != "follow up two" {
+		t.Fatalf("queued prompts = %v, want both preserved", got)
+	}
+	entries := v.Scroll.Entries()
+	if len(entries) == 0 {
+		t.Fatal("expected cancellation transcript entry, got none")
+	}
+	last := entries[len(entries)-1]
+	if last.Event.Kind != ui.KindNotice || last.Event.Text != "turn cancelled" {
+		t.Fatalf("last entry = (%v, %q), want (KindNotice, \"turn cancelled\")", last.Event.Kind, last.Event.Text)
+	}
+	notice, kind := a.Notice()
+	if kind != StatusWarn || !strings.Contains(notice, "/queue send") || !strings.Contains(notice, "/queue edit") || !strings.Contains(notice, "/queue clear") {
+		t.Fatalf("notice = %q (%v), want warning explaining /queue commands", notice, kind)
+	}
+
+	// Starting a new turn clears the paused flag.
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	if v.QueuePaused() {
+		t.Fatal("ActionTurnStarted should clear queuePaused")
+	}
+}
+
+func TestFailedTurnPausesQueueWithoutAutoSubmitting(t *testing.T) {
+	a, _ := newTestApp()
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	typeText(a, "queued after failure")
+	key(a, "enter")
+
+	effects := a.Dispatch(ActionTurnEnded{SessionID: "S1", Err: errors.New("provider timeout")})
+	if len(effects) != 0 {
+		t.Fatalf("failed turn emitted effects %#v, want none", effects)
+	}
+	v := a.Current()
+	if !v.QueuePaused() {
+		t.Fatal("expected queue to be paused after failed turn")
+	}
+	if got := v.Queued(); len(got) != 1 || got[0] != "queued after failure" {
+		t.Fatalf("queued prompts = %v, want preserved", got)
+	}
+	entries := v.Scroll.Entries()
+	if len(entries) == 0 {
+		t.Fatal("expected error entry in transcript")
+	}
+	last := entries[len(entries)-1]
+	if last.Event.Kind != ui.KindError || !strings.Contains(last.Event.Text, "provider timeout") {
+		t.Fatalf("last entry = (%v, %q), want KindError with provider timeout", last.Event.Kind, last.Event.Text)
+	}
+}
+
+func TestQueueSlashCommandsIdleAndBusy(t *testing.T) {
+	// /queue edit refuses to overwrite a non-empty composer draft.
+	t.Run("edit_refuses_draft_overwrite", func(t *testing.T) {
+		a, _ := newTestApp()
+		v := a.Current()
+		v.Queue("queued prompt")
+		v.Prompt.SetValue("existing draft")
+
+		effects := a.runCommand("queue", "edit")
+		if len(effects) != 0 {
+			t.Fatalf("got effects %#v, want none", effects)
+		}
+		if got := v.Prompt.Value(); got != "existing draft" {
+			t.Fatalf("draft was overwritten: got %q, want %q", got, "existing draft")
+		}
+		if got := v.Queued(); len(got) != 1 || got[0] != "queued prompt" {
+			t.Fatalf("queue was modified: %v", got)
+		}
+		notice, kind := a.Notice()
+		if kind != StatusWarn || !strings.Contains(notice, "draft") {
+			t.Fatalf("notice = %q (%v), want draft preservation warning", notice, kind)
+		}
+	})
+
+	// /queue edit pops next queued prompt into empty composer and focuses CtxPrompt (both idle and busy).
+	t.Run("edit_pops_into_empty_composer", func(t *testing.T) {
+		a, _ := newTestApp()
+		v := a.Current()
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		v.Queue("first")
+		v.Queue("second")
+
+		typeText(a, "/queue edit")
+		if effects := key(a, "enter"); len(effects) != 0 {
+			t.Fatalf("got effects %#v, want none", effects)
+		}
+		if got := v.Prompt.Value(); got != "first" {
+			t.Fatalf("prompt = %q, want %q", got, "first")
+		}
+		if v.Focus != CtxPrompt {
+			t.Fatalf("focus = %v, want CtxPrompt", v.Focus)
+		}
+		if got := v.Queued(); len(got) != 1 || got[0] != "second" {
+			t.Fatalf("remaining queue = %v, want [second]", got)
+		}
+
+		// Clearing the draft and invoking /queue edit while scrollback has focus focuses CtxPrompt.
+		v.Prompt.Clear()
+		v.Focus = CtxScrollback
+		if effects := a.runCommand("queue", "edit"); len(effects) != 0 {
+			t.Fatalf("got effects %#v, want none", effects)
+		}
+		if got := v.Prompt.Value(); got != "second" {
+			t.Fatalf("prompt = %q, want %q", got, "second")
+		}
+		if v.Focus != CtxPrompt {
+			t.Fatalf("focus = %v, want CtxPrompt", v.Focus)
+		}
+		if len(v.Queued()) != 0 {
+			t.Fatalf("remaining queue = %v, want empty", v.Queued())
+		}
+	})
+
+	// /queue clear empties queue and clears queuePaused (idle and busy).
+	t.Run("clear_empties_queue", func(t *testing.T) {
+		a, _ := newTestApp()
+		v := a.Current()
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		v.Queue("one")
+		v.Queue("two")
+		a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+		if !v.QueuePaused() {
+			t.Fatal("expected queue paused")
+		}
+
+		typeText(a, "/queue clear")
+		if effects := key(a, "enter"); len(effects) != 0 {
+			t.Fatalf("got effects %#v, want none", effects)
+		}
+		if len(v.Queued()) != 0 {
+			t.Fatalf("queue not empty: %v", v.Queued())
+		}
+		if v.QueuePaused() {
+			t.Fatal("queuePaused not cleared after /queue clear")
+		}
+		notice, _ := a.Notice()
+		if !strings.Contains(notice, "2") {
+			t.Fatalf("notice = %q, want cleared count 2", notice)
+		}
+	})
+
+	// /queue send when idle resumes and submits next item; bare /queue does the same when paused and idle.
+	t.Run("send_and_bare_queue_when_idle", func(t *testing.T) {
+		a, _ := newTestApp()
+		v := a.Current()
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		v.Queue("first")
+		v.Queue("second")
+		a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+
+		typeText(a, "/queue send")
+		effects := key(a, "enter")
+		if len(effects) != 1 {
+			t.Fatalf("/queue send produced %#v, want 1 EffectSubmit", effects)
+		}
+		sub, ok := effects[0].(EffectSubmit)
+		if !ok || sub.Text != "first" {
+			t.Fatalf("got %#v, want EffectSubmit(first)", effects[0])
+		}
+		if v.QueuePaused() {
+			t.Fatal("queuePaused should be false after /queue send")
+		}
+
+		// Pause again and verify bare /queue resumes when paused and idle.
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+		if !v.QueuePaused() {
+			t.Fatal("expected queue paused again")
+		}
+		typeText(a, "/queue")
+		effects = key(a, "enter")
+		if len(effects) != 1 {
+			t.Fatalf("bare /queue produced %#v, want 1 EffectSubmit", effects)
+		}
+		sub, ok = effects[0].(EffectSubmit)
+		if !ok || sub.Text != "second" {
+			t.Fatalf("got %#v, want EffectSubmit(second)", effects[0])
+		}
+		if v.QueuePaused() {
+			t.Fatal("queuePaused should be false after bare /queue")
+		}
+	})
+
+	// /queue send while busy clears queuePaused without starting a second turn,
+	// so the queue resumes automatically when the active turn succeeds.
+	t.Run("send_while_busy_unpauses_for_next_turn_end", func(t *testing.T) {
+		a, _ := newTestApp()
+		v := a.Current()
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		v.Queue("after active")
+		v.SetQueuePaused(true)
+
+		typeText(a, "/queue send")
+		if effects := key(a, "enter"); len(effects) != 0 {
+			t.Fatalf("/queue send while busy emitted %#v, want none", effects)
+		}
+		if v.QueuePaused() {
+			t.Fatal("queuePaused should be cleared by /queue send while busy")
+		}
+		effects := a.Dispatch(ActionTurnEnded{SessionID: "S1"})
+		if len(effects) != 1 {
+			t.Fatalf("turn end produced %#v, want queued item submitted", effects)
+		}
+		if sub, ok := effects[0].(EffectSubmit); !ok || sub.Text != "after active" {
+			t.Fatalf("got %#v, want EffectSubmit(after active)", effects[0])
+		}
+	})
+}
+
+func TestDrawQueuePausedHeaderAndOverflowRow(t *testing.T) {
+	v := NewAgentView("S1", "session one")
+	v.Queue("prompt one")
+	v.Queue("prompt two")
+	v.Queue("prompt three")
+	v.Queue("prompt four")
+	v.Queue("prompt five")
+	v.SetQueuePaused(true)
+
+	b := render.NewBuffer(80, 4)
+	v.drawQueue(b, render.Rect{X: 0, Y: 0, W: 80, H: 4}, Dark())
+
+	lines := make([]string, 4)
+	for y := range 4 {
+		var sb strings.Builder
+		for x := range 80 {
+			c := b.Cell(x, y)
+			if c.R != 0 {
+				sb.WriteRune(c.R)
+			}
+		}
+		lines[y] = strings.TrimRight(sb.String(), " ")
+	}
+	if !strings.Contains(lines[0], "queue paused") {
+		t.Fatalf("row 0 = %q, want paused header", lines[0])
+	}
+	if !strings.Contains(lines[1], "prompt one") {
+		t.Fatalf("row 1 = %q, want first queued prompt", lines[1])
+	}
+	if !strings.Contains(lines[2], "prompt two") {
+		t.Fatalf("row 2 = %q, want second queued prompt", lines[2])
+	}
+	if !strings.Contains(lines[3], "+3 more queued") {
+		t.Fatalf("row 3 = %q, want '+3 more queued' overflow row", lines[3])
 	}
 }

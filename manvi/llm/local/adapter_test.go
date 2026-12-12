@@ -606,3 +606,208 @@ func TestTheDimensionCacheIsBounded(t *testing.T) {
 		t.Fatalf("the dimension cache holds %d entries, above the %d bound", n, maxDimEntries)
 	}
 }
+
+// TestOllamaStreamSendsNumCtxMatchingBudgetedWindow asserts that a cold Ollama
+// model with a declared 32768 window receives options.num_ctx: 32768 and
+// max_tokens: 16384 on outgoing chat requests.
+func TestOllamaStreamSendsNumCtxMatchingBudgetedWindow(t *testing.T) {
+	const model = "qwen3:8b"
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3.context_length": 262144},
+				"capabilities": []string{"completion", "tools"},
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []any{}})
+		case "/v1/chat/completions":
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&captured)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	cap, ok := a.Capability(model)
+	if !ok {
+		t.Fatal("model not served")
+	}
+	if cap.ContextWindow != 32768 || cap.MaxOutputTokens != 16384 {
+		t.Fatalf("cap = %+v, want ContextWindow=32768 MaxOutputTokens=16384", cap)
+	}
+
+	stream, err := a.Stream(context.Background(), llm.Request{
+		Model:    model,
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	_ = stream.Close()
+
+	opts, ok := captured["options"].(map[string]any)
+	if !ok {
+		t.Fatalf("options missing from Ollama request body: %v", captured)
+	}
+	if got := int(opts["num_ctx"].(float64)); got != 32768 {
+		t.Fatalf("options.num_ctx = %d, want 32768", got)
+	}
+	if got := int(captured["max_tokens"].(float64)); got != 16384 {
+		t.Fatalf("max_tokens = %d, want 16384", got)
+	}
+}
+
+// TestOllamaStreamClampsNumCtxToTrainingMaximum asserts Config.ContextWindow
+// exceeding model_info training maximum clamps both Capability and wire num_ctx.
+func TestOllamaStreamClampsNumCtxToTrainingMaximum(t *testing.T) {
+	const model = "qwen3:8b"
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3.context_length": 262144},
+				"capabilities": []string{"completion", "tools"},
+			})
+		case "/api/ps":
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []any{}})
+		case "/v1/chat/completions":
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&captured)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 524288, SupportsTools: true}, noCredential)
+	cap, ok := a.Capability(model)
+	if !ok {
+		t.Fatal("model not served")
+	}
+	if cap.ContextWindow != 262144 {
+		t.Fatalf("cap.ContextWindow = %d, want 262144 (clamped to training maximum)", cap.ContextWindow)
+	}
+
+	stream, err := a.Stream(context.Background(), llm.Request{
+		Model:    model,
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	_ = stream.Close()
+
+	opts, ok := captured["options"].(map[string]any)
+	if !ok {
+		t.Fatalf("options missing from Ollama request body: %v", captured)
+	}
+	if got := int(opts["num_ctx"].(float64)); got != 262144 {
+		t.Fatalf("options.num_ctx = %d, want 262144", got)
+	}
+}
+
+// TestNonOllamaServerReceivesNoNumCtxField asserts vLLM and llama.cpp mock
+// servers receive neither num_ctx nor options in the serialized request JSON.
+func TestNonOllamaServerReceivesNoNumCtxField(t *testing.T) {
+	const model = "qwen3"
+	for _, tc := range []struct {
+		name    string
+		handler func(captured *string) http.HandlerFunc
+	}{
+		{
+			name: "vllm",
+			handler: func(captured *string) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/models":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"data": []map[string]any{{"id": model, "max_model_len": 65536}},
+						})
+					case "/v1/chat/completions":
+						raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+						*captured = string(raw)
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+						_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}
+			},
+		},
+		{
+			name: "llama.cpp",
+			handler: func(captured *string) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/models":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"data": []map[string]any{{"id": model}},
+						})
+					case "/props":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"default_generation_settings": map[string]any{"n_ctx": 16384},
+						})
+					case "/v1/chat/completions":
+						raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+						*captured = string(raw)
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+						_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body string
+			srv := httptest.NewServer(tc.handler(&body))
+			defer srv.Close()
+
+			a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+			stream, err := a.Stream(context.Background(), llm.Request{
+				Model:    model,
+				NumCtx:   32768, // even if a caller sets NumCtx, non-Ollama must strip it
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+			})
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			for {
+				if _, err := stream.Next(); err != nil {
+					break
+				}
+			}
+			_ = stream.Close()
+
+			if strings.Contains(body, "num_ctx") || strings.Contains(body, `"options"`) {
+				t.Fatalf("%s server received Ollama-specific fields: %s", tc.name, body)
+			}
+		})
+	}
+}

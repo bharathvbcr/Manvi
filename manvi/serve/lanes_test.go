@@ -166,10 +166,16 @@ func TestStopIsAnsweredWhilePrepareHoldsItsLane(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 		t.Fatalf("stop answered after %v while prepare held the managed lane", elapsed)
 	}
-	for _, op := range []string{OpHello, OpPolicyCheckCommand} {
-		s.send(op, op, `{"command":"true","root":"/tmp"}`)
-		if r := s.await(op, time.Second); !r.OK && op == OpHello {
-			t.Fatalf("%s failed: %+v", op, r.Error)
+	for _, tc := range []struct {
+		op     string
+		params string
+	}{
+		{OpHello, `{"protocol":1}`},
+		{OpPolicyCheckCommand, `{"command":"true","root":"/tmp"}`},
+	} {
+		s.send(tc.op, tc.op, tc.params)
+		if r := s.await(tc.op, time.Second); !r.OK && tc.op == OpHello {
+			t.Fatalf("%s failed: %+v", tc.op, r.Error)
 		}
 	}
 }
@@ -313,7 +319,11 @@ func TestEndOfInputDrainsEveryLane(t *testing.T) {
 	for i, op := range []string{"test.block", "work.items.update", "work.runs.managed.prepare", OpHello, "test.block"} {
 		id := "r" + strconv.Itoa(i)
 		ids = append(ids, id)
-		line, _ := json.Marshal(Request{ID: id, Op: op, Params: json.RawMessage(`{"tag":"` + id + `"}`)})
+		params := json.RawMessage(`{"tag":"` + id + `"}`)
+		if op == OpHello {
+			params = json.RawMessage(`{"protocol":1,"tag":"` + id + `"}`)
+		}
+		line, _ := json.Marshal(Request{ID: id, Op: op, Params: params})
 		in.Write(append(line, '\n'))
 	}
 	responses := runLines(t, Options{Modules: []Module{m}}, in.String())
@@ -385,8 +395,8 @@ func TestHelloAdvertisesEachOpsLaneAndDeadline(t *testing.T) {
 // finish first.
 func TestSessionAwaitKeepsResponsesForLaterAwaits(t *testing.T) {
 	s := startSession(t, t.Context(), Options{})
-	s.send("a", OpHello, "")
-	s.send("b", OpHello, "")
+	s.send("a", OpHello, `{"protocol":1}`)
+	s.send("b", OpHello, `{"protocol":1}`)
 	// Hello is answered inline, in arrival order, so "a" is read first here.
 	if r := s.await("b", 5*time.Second); r.ID != "b" || !r.OK {
 		t.Fatalf("b = %+v", r)
@@ -395,9 +405,9 @@ func TestSessionAwaitKeepsResponsesForLaterAwaits(t *testing.T) {
 		t.Fatalf("a = %+v", r)
 	}
 	// A reused id keeps both answers: neither overwrites the other while held.
-	s.send("c", OpHello, "")
-	s.send("c", OpHello, "")
-	s.send("d", OpHello, "")
+	s.send("c", OpHello, `{"protocol":1}`)
+	s.send("c", OpHello, `{"protocol":1}`)
+	s.send("d", OpHello, `{"protocol":1}`)
 	if r := s.await("d", 5*time.Second); r.ID != "d" || !r.OK {
 		t.Fatalf("d = %+v", r)
 	}
@@ -405,5 +415,172 @@ func TestSessionAwaitKeepsResponsesForLaterAwaits(t *testing.T) {
 		if r := s.await("c", 5*time.Second); r.ID != "c" || !r.OK {
 			t.Fatalf("c #%d = %+v", i+1, r)
 		}
+	}
+}
+
+// serve.cancel runs inline, cancels both running and queued lane requests, and
+// normalizes their terminal responses to E_CANCELLED without dropping the
+// connection or wedging the lane.
+func TestServeCancelCancelsRunningAndQueuedLaneRequests(t *testing.T) {
+	m := newBlockingModule()
+	s := startSession(t, t.Context(), Options{Modules: []Module{m}})
+	defer close(m.release)
+
+	s.send("slow", "test.block", `{"tag":"slow"}`)
+	if tag := <-m.started; tag != "slow" {
+		t.Fatalf("started %q, want slow", tag)
+	}
+	// Queue a second request behind "slow" on the same lane.
+	s.send("queued", "test.block", `{"tag":"queued"}`)
+
+	// Cancel the queued request first, then the running one.
+	s.send("c-queued", OpServeCancel, `{"id":"queued"}`)
+	cq := s.await("c-queued", time.Second)
+	if !cq.OK {
+		t.Fatalf("cancel queued failed: %+v", cq.Error)
+	}
+	var cqRes ServeCancelResult
+	if err := json.Unmarshal(cq.Result, &cqRes); err != nil {
+		t.Fatal(err)
+	}
+	if cqRes.ID != "queued" || !cqRes.Cancelled {
+		t.Fatalf("cancel queued result = %+v, want {ID:queued Cancelled:true}", cqRes)
+	}
+
+	start := time.Now()
+	s.send("c-slow", OpServeCancel, `{"id":"slow"}`)
+	cs := s.await("c-slow", time.Second)
+	if !cs.OK {
+		t.Fatalf("cancel slow failed: %+v", cs.Error)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("serve.cancel waited %v behind a blocked lane", elapsed)
+	}
+	var csRes ServeCancelResult
+	if err := json.Unmarshal(cs.Result, &csRes); err != nil {
+		t.Fatal(err)
+	}
+	if csRes.ID != "slow" || !csRes.Cancelled {
+		t.Fatalf("cancel slow result = %+v, want {ID:slow Cancelled:true}", csRes)
+	}
+
+	got := s.awaitAll(2*time.Second, "slow", "queued")
+	for _, id := range []string{"slow", "queued"} {
+		r := got[id]
+		if r.OK || r.Error == nil || r.Error.Code != ErrCancelled {
+			t.Fatalf("%s response = %+v, want %s", id, r, ErrCancelled)
+		}
+	}
+
+	// The queued request was cancelled before it started, so it never ran.
+	m.mu.Lock()
+	order := append([]string(nil), m.order...)
+	m.mu.Unlock()
+	if len(order) != 1 || order[0] != "slow" {
+		t.Fatalf("handler ran %v, want only [slow]", order)
+	}
+
+	// Cancelling an unknown id is a non-error no-op.
+	s.send("c-none", OpServeCancel, `{"id":"no-such-id"}`)
+	cn := s.await("c-none", time.Second)
+	if !cn.OK {
+		t.Fatalf("cancel unknown failed: %+v", cn.Error)
+	}
+	var cnRes ServeCancelResult
+	if err := json.Unmarshal(cn.Result, &cnRes); err != nil {
+		t.Fatal(err)
+	}
+	if cnRes.Cancelled {
+		t.Fatalf("cancel unknown reported cancelled=true: %+v", cnRes)
+	}
+
+	// Empty id is refused.
+	s.send("c-empty", OpServeCancel, `{}`)
+	ce := s.await("c-empty", time.Second)
+	if ce.OK || ce.Error == nil || ce.Error.Code != ErrBadRequest {
+		t.Fatalf("cancel empty = %+v, want %s", ce, ErrBadRequest)
+	}
+}
+
+type laneSplitModule struct {
+	release chan struct{}
+	started chan string
+}
+
+func (m *laneSplitModule) Configure(r *Router) error {
+	block := func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		var p struct {
+			Tag string `json:"tag"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		m.started <- p.Tag
+		select {
+		case <-m.release:
+			return map[string]string{"tag": p.Tag}, nil
+		case <-ctx.Done():
+			return nil, &Error{Code: ErrDependency, Message: ctx.Err().Error(), Retryable: true}
+		}
+	}
+	fast := func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return map[string]bool{"ok": true}, nil
+	}
+	for _, op := range []string{OpScanGaps, OpTasksOrganize, OpTasksSuggest} {
+		if err := r.Register(op, block); err != nil {
+			return err
+		}
+	}
+	for _, op := range []string{OpScanGet, OpScanCancel, "work.items.put"} {
+		if err := r.Register(op, fast); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// work.scan.cancel, work.scan.get, and work.items.put complete without waiting
+// behind work.scan.gaps or work.tasks.organize.
+func TestScanControlsAndBoardCRUDDoNotQueueBehindScansOrAnalytics(t *testing.T) {
+	if laneFor(OpScanGet) != "" || laneFor(OpScanCancel) != "" {
+		t.Fatalf("scan controls lanes = get:%q cancel:%q, want inline", laneFor(OpScanGet), laneFor(OpScanCancel))
+	}
+	if laneFor(OpTasksOrganize) != "work-read" || laneFor(OpTasksSuggest) != "work-read" {
+		t.Fatalf("analytics lanes = organize:%q suggest:%q, want work-read", laneFor(OpTasksOrganize), laneFor(OpTasksSuggest))
+	}
+	if laneFor("work.items.put") != "work" {
+		t.Fatalf("work.items.put lane = %q, want work", laneFor("work.items.put"))
+	}
+	if laneFor(OpServeCancel) != "" || laneFor(OpVerifyCancel) != "" {
+		t.Fatalf("cancel ops lanes = serve:%q verify:%q, want inline", laneFor(OpServeCancel), laneFor(OpVerifyCancel))
+	}
+
+	m := &laneSplitModule{release: make(chan struct{}), started: make(chan string, 16)}
+	s := startSession(t, t.Context(), Options{Modules: []Module{m}})
+	defer close(m.release)
+
+	// Hold both the scan lane and the work-read lane.
+	s.send("scan-run", OpScanGaps, `{"tag":"scan"}`)
+	s.send("org-run", OpTasksOrganize, `{"tag":"organize"}`)
+	seen := map[string]bool{}
+	for len(seen) < 2 {
+		select {
+		case tag := <-m.started:
+			seen[tag] = true
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for scan and organize to start; saw %v", seen)
+		}
+	}
+
+	start := time.Now()
+	s.send("scan-get", OpScanGet, `{}`)
+	s.send("scan-cancel", OpScanCancel, `{}`)
+	s.send("item-put", "work.items.put", `{}`)
+	got := s.awaitAll(time.Second, "scan-get", "scan-cancel", "item-put")
+	for _, id := range []string{"scan-get", "scan-cancel", "item-put"} {
+		if !got[id].OK {
+			t.Fatalf("%s failed: %+v", id, got[id].Error)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("scan controls and board CRUD waited %v behind blocked scan/organize", elapsed)
 	}
 }

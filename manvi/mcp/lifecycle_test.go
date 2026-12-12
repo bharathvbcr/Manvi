@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -148,5 +149,131 @@ func TestInitializeIsNeverCancelled(t *testing.T) {
 		if strings.Contains(f, "notifications/cancelled") {
 			t.Fatalf("initialize was cancelled: %s", f)
 		}
+	}
+}
+
+func TestCallCeilingCapsLongerParentDeadline(t *testing.T) {
+	c, in := newWiredClient()
+	c.cfg.Timeout = 50 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := c.Call(ctx, "tools/call", map[string]any{"name": "x"}, nil)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Call err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Fatalf("Call took %v, want < 200ms (server Timeout 50ms must cap 500ms parent deadline)", elapsed)
+	}
+
+	fr := in.frames()
+	if len(fr) != 2 {
+		t.Fatalf("want request then cancellation, got %q", fr)
+	}
+	var n struct {
+		Method string `json:"method"`
+		Params struct {
+			RequestID int64 `json:"requestId"`
+		} `json:"params"`
+	}
+	if json.Unmarshal([]byte(fr[1]), &n) != nil || n.Method != "notifications/cancelled" || n.Params.RequestID != 1 {
+		t.Fatalf("second frame is not a cancellation of request 1: %s", fr[1])
+	}
+}
+
+func TestCallRespectsShorterParentDeadline(t *testing.T) {
+	c, _ := newWiredClient()
+	c.cfg.Timeout = 500 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := c.Call(ctx, "tools/call", map[string]any{"name": "x"}, nil)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Call err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Fatalf("Call took %v, want < 200ms (50ms parent deadline must trigger before 500ms server Timeout)", elapsed)
+	}
+}
+
+func TestInitializeCeilingCapsLongerParentDeadline(t *testing.T) {
+	c, in := newWiredClient()
+	c.cfg.Timeout = 50 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := c.Initialize(ctx)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Initialize err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Fatalf("Initialize took %v, want < 200ms (server Timeout 50ms must cap 500ms parent deadline)", elapsed)
+	}
+	for _, f := range in.frames() {
+		if strings.Contains(f, "notifications/cancelled") {
+			t.Fatalf("initialize must not send notifications/cancelled: %s", f)
+		}
+	}
+}
+
+func TestCallToolAndReadResourceRespectTimeoutSecondsUnderTurnDeadline(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(ctx context.Context, c *Client) error
+	}{
+		{
+			name: "CallTool",
+			call: func(ctx context.Context, c *Client) error {
+				_, err := c.CallTool(ctx, "stalled", nil)
+				return err
+			},
+		},
+		{
+			name: "ReadResource",
+			call: func(ctx context.Context, c *Client) error {
+				_, err := c.ReadResource(ctx, "file:///stalled")
+				return err
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, in := newWiredClient()
+			c.cfg.Timeout = 0
+			c.cfg.TimeoutSeconds = 1
+			c.initResult = &InitializeResult{}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			defer cancel()
+
+			start := time.Now()
+			err := tc.call(ctx, c)
+			elapsed := time.Since(start)
+
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("%s err = %v, want context.DeadlineExceeded", tc.name, err)
+			}
+			if elapsed >= 5*time.Second {
+				t.Fatalf("%s took %v, want < 5s (TimeoutSeconds=1 must cap 30m parent deadline)", tc.name, elapsed)
+			}
+			fr := in.frames()
+			if len(fr) != 2 || !strings.Contains(fr[1], `"notifications/cancelled"`) {
+				t.Fatalf("%s frames = %q, want request followed by notifications/cancelled", tc.name, fr)
+			}
+		})
 	}
 }

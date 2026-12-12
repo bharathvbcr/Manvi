@@ -88,15 +88,14 @@ type tagFilter struct {
 	// difference — by the time the parser sees the text the bytes are already
 	// gone. Hence the flag here rather than a repair downstream.
 	//
-	// Suspension preserves the current classification rather than forcing
-	// text: a block opened inside a think block stays reasoning. That keeps
-	// both truncation directions fail-safe. A <tool_call> opened in the answer
-	// and never closed leaves the tail as text, so no answer is deleted; one
-	// opened inside reasoning and never closed leaves the tail as reasoning, so
-	// no private chain of thought leaks into the answer. Nothing is buffered
-	// while waiting for the closer — protected bytes are emitted as they
-	// arrive — so an unclosed block costs no memory and cannot defeat
-	// MaxDecodedResponseBytes.
+	// Suspension applies only outside think blocks (!inThink), so inThink and
+	// inToolCall are mutually exclusive. A <tool_call> opened in visible text
+	// and never closed leaves the tail as text, so no answer is deleted. Inside
+	// a think block, an unclosed <tool_call> mention must not suspend </think>
+	// matching or it would swallow the closing tag, visible answer, and any
+	// fallback tool call after it. Nothing is buffered while waiting for the
+	// closer — protected bytes are emitted as they arrive — so an unclosed
+	// block costs no memory and cannot defeat MaxDecodedResponseBytes.
 	inToolCall bool
 }
 
@@ -501,7 +500,6 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 			break
 		}
 
-		toolIdx := strings.Index(data, toolCallOpen)
 		closeIdx, closeLen := findFirst(data, closeTags)
 		// A nested opening tag deepens the block rather than being ignored.
 		// The tag itself is still framing and is dropped, so no think tag ever
@@ -509,24 +507,14 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 		// nesting instead of the outer block.
 		nestIdx, nestLen := findFirst(data, openTags)
 
-		// A tool-call block opened inside reasoning is protected on the same
-		// terms and stays classified as reasoning. A model that thinks about
-		// calling a tool writes the whole block out inside its think block, and
-		// leaving that unprotected let the payload's own "</think>" close the
-		// real block early: the rest of the deliberation, the stray closing
-		// tag and the parameter markup all landed in the answer. The considered
-		// call is still not dispatched — it is reasoning, and
-		// extractFallbackToolCalls only ever sees visible text.
-		if toolIdx >= 0 && (nestIdx < 0 || toolIdx < nestIdx) && (closeIdx < 0 || toolIdx < closeIdx) {
-			if toolIdx > 0 {
-				out = f.emit(out, f.classify(data[:toolIdx]))
-			}
-			end := toolIdx + len(toolCallOpen)
-			out = f.emit(out, f.classify(data[toolIdx:end]))
-			data = data[end:]
-			f.inToolCall = true
-			continue
-		}
+		// <tool_call> is intentionally not matched inside think blocks:
+		// inToolCall applies only outside think blocks. Suspending tag
+		// matching inside reasoning let an unclosed <tool_call> mention
+		// swallow </think>, visible text, and real fallback tool calls. A
+		// balanced <tool_call> inside <think> whose payload contains a literal
+		// "</think>" now closes the think block early (a cosmetic leak into
+		// visible text, safer than silent answer deletion) and still dispatches
+		// no call because the <tool_call> opener stays in reasoning.
 
 		if nestIdx >= 0 && (closeIdx < 0 || nestIdx < closeIdx) {
 			if nestIdx > 0 {
@@ -550,7 +538,7 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 			f.resolved = true
 			continue
 		}
-		if partial := partialSuffix(data, carryTags); partial > 0 {
+		if partial := partialSuffix(data, allTags); partial > 0 {
 			if safe := data[:len(data)-partial]; safe != "" {
 				out = f.emit(out, filteredChunk{reasoning: safe})
 			}

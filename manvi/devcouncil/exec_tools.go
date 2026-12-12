@@ -85,13 +85,14 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 
 	// Containment is built after the gate and before anything runs, and an
 	// argv that could not be contained is never run uncontained.
-	argv, err := r.containedShellArgv(cmdCtx, args.Command)
+	wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
 	if err != nil {
 		return tools.Errorf("%v", err)
 	}
+	defer func() { _ = wrapped.Close() }()
 
 	start := time.Now()
-	outText, exitCode, timedOut, runErr := runArgv(cmdCtx, r.deps.Root, argv)
+	outText, exitCode, timedOut, runErr := runArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
 	elapsed := time.Since(start)
 
 	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
@@ -153,9 +154,10 @@ func runShell(ctx context.Context, dir, command string) (string, int, bool, erro
 
 // runArgv is runShell for an argv the caller has already built, which is how a
 // contained command reaches the one child-process owner.
-func runArgv(ctx context.Context, dir string, argv []string) (string, int, bool, error) {
+func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.File) (string, int, bool, error) {
 	res := runProc(ctx, procSpec{
 		argv: argv, dir: dir, env: sanitizedEnv(dir),
+		extraFiles:  extraFiles,
 		stdoutLimit: 1024 * 1024, combined: true,
 	})
 	output := string(res.stdout)

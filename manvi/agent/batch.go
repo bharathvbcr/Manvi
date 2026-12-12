@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -77,14 +79,29 @@ type batchSlot struct {
 	refusal string
 	filter  *regexp.Regexp
 	limit   int
+	ran     bool
 	result  tools.Result
 }
 
+// decodeStrictArgs decodes a tool call's JSON arguments into dst, requiring a
+// single JSON object with no unknown fields, no duplicate keys, and no trailing
+// tokens. Rejects empty, null, and non-object payloads.
+func decodeStrictArgs(raw []byte, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("arguments must be a JSON object")
+	}
+	return json.Unmarshal(trimmed, dst, json.RejectUnknownMembers(true))
+}
+
 func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+	if invalid := l.tools.ValidateCall(tools.BatchToolName, []byte(call.Arguments)); invalid != nil {
+		return *invalid
+	}
 	var args struct {
 		Calls []batchItem `json:"calls"`
 	}
-	if err := json.Unmarshal(call.Arguments, &args); err != nil {
+	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
 		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {
@@ -109,6 +126,10 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		if slot.refusal != "" {
 			continue
 		}
+		if ctx.Err() != nil {
+			slot.result = tools.Errorf("not run: %v", ctx.Err())
+			continue
+		}
 		wg.Add(1)
 		go func(slot *batchSlot) {
 			defer wg.Done()
@@ -119,7 +140,12 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 				return
 			}
 			defer func() { <-sem }()
-			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil}
+			if ctx.Err() != nil {
+				slot.result = tools.Errorf("not run: %v", ctx.Err())
+				return
+			}
+			slot.ran = true
+			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil, DeferCap: true}
 			slot.result = l.tools.Run(tools.WithView(ctx, view),
 				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
 		}(slot)
@@ -130,17 +156,20 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	// exactly as if the calls had been made one after another.
 	var text strings.Builder
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
-	remaining := maxBatchBytes
+	remaining := min(maxBatchBytes, l.toolResultCapBytes())
+	var shown []func()
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
 			fmt.Fprintf(&text, " — refused, not run\n%s\n", slot.refusal)
 			continue
 		}
-		out.ToolCalls++
-		l.account(out, tally, slot.item.Tool, slot.result)
-		if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
-			return tools.Errorf("recording batch call %d: %v", i+1, err)
+		if slot.ran {
+			out.ToolCalls++
+			l.account(out, tally, slot.item.Tool, slot.result)
+			if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
+				return tools.Errorf("recording batch call %d: %v", i+1, err)
+			}
 		}
 		if slot.result.IsError {
 			text.WriteString(" — error")
@@ -149,56 +178,27 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		kept, whole := batchKeep(slot, batchCallBudget(remaining))
 		text.WriteString(kept)
 		remaining -= len(kept)
-		// Committed only for an answer the model was shown in full: a file
-		// the fold cut is not a file read, whatever the handler hoped.
-		if whole && !slot.result.IsError && slot.result.OnShown != nil {
-			slot.result.OnShown()
+		// Collected only for an answer the fold kept whole, and deferred onto
+		// the batch result's OnShown so the loop commits it only once the
+		// model actually receives the batch result uncompacted.
+		if ctx.Err() == nil && whole && !slot.result.IsError && slot.result.OnShown != nil {
+			shown = append(shown, slot.result.OnShown)
 		}
 	}
-	return tools.Result{Text: text.String()}
-}
-
-// SerialLookups is what the loop does about consecutive steps that each made a
-// single read-only lookup while devcouncil_batch was offered — the shape a
-// batch exists to replace, since every one of those steps re-sends the whole
-// conversation.
-type SerialLookups string
-
-const (
-	// SerialLookupsOff says nothing and refuses nothing.
-	SerialLookupsOff SerialLookups = "off"
-	// SerialLookupsNote appends one line to the result every
-	// serialLookupNote steps in the run.
-	SerialLookupsNote SerialLookups = "note"
-	// SerialLookupsRefuse notes at serialLookupNote and refuses the lookup
-	// that would make serialLookupRefuse in a row. It is the default.
-	SerialLookupsRefuse SerialLookups = "refuse"
-)
-
-// serialLookupModes is every accepted spelling. Empty is the default, refuse.
-var serialLookupModes = map[SerialLookups]bool{
-	"": true, SerialLookupsOff: true, SerialLookupsNote: true, SerialLookupsRefuse: true,
-}
-
-const (
-	// serialLookupNote is how many consecutive one-lookup steps earn a note.
-	serialLookupNote = 3
-	// serialLookupRefuse is the run length at which, in refuse mode, the next
-	// lone lookup is refused instead of run.
-	serialLookupRefuse = 5
-)
-
-// serialLookupMode is the configured mode with the default applied.
-func (l *Loop) serialLookupMode() SerialLookups {
-	if l.cfg.SerialLookups == "" {
-		return SerialLookupsRefuse
+	res := tools.Result{Text: text.String()}
+	if len(shown) > 0 {
+		res.OnShown = func() {
+			for _, fn := range shown {
+				fn()
+			}
+		}
 	}
-	return l.cfg.SerialLookups
+	return res
 }
 
 // singleLookup reports whether a step's calls are one lookup: one batchable
-// call, or a batch holding exactly one call. The second counts because
-// wrapping a lone lookup in a batch is otherwise the way round the rule.
+// call, or a batch holding exactly one call. Used for passive lookup-pattern
+// telemetry in session.Log; it never refuses or modifies tool results.
 func (l *Loop) singleLookup(calls []llm.ToolCallBlock) bool {
 	if l.tools == nil || len(calls) != 1 {
 		return false
@@ -214,50 +214,6 @@ func (l *Loop) singleLookup(calls []llm.ToolCallBlock) bool {
 		return false
 	}
 	return len(probe.Calls) == 1
-}
-
-// refuseSerialLookup returns the refusal for a lone lookup that would extend
-// the run to serialLookupRefuse, and resets the run, so the same call sent
-// again runs: a chain of lookups that really do depend on each other costs one
-// step per serialLookupRefuse and can never deadlock. ok is false when the call
-// should run.
-//
-// The refusal happens before the call reaches runCall, so it never enters the
-// repeat ledger and never reaches the progress tracker: it is the harness's
-// decision, not the model circling, and chargeStep charges it as one step.
-func (l *Loop) refuseSerialLookup(single bool) (tools.Result, bool) {
-	if !single || l.serialLookupMode() != SerialLookupsRefuse || !l.allows(tools.BatchToolName) ||
-		l.serialLookups+1 < serialLookupRefuse {
-		return tools.Result{}, false
-	}
-	l.serialLookups = 0
-	return tools.Result{IsError: true, Text: fmt.Sprintf("[harness: refused, not run: %d steps in a row each "+
-		"made a single lookup. Send the lookups you still need together in one %s call. If this one depends "+
-		"on the answer before it, send it again on its own and it will run.]", serialLookupRefuse-1,
-		tools.BatchToolName)}, true
-}
-
-// noteSerialLookup counts a lone lookup that ran, and appends one line to its
-// result when the run reaches serialLookupNote. Appended after the call was
-// observed, so the stall tracker's digest of the result is unchanged, and only
-// said when the batch tool is actually offered.
-func (l *Loop) noteSerialLookup(result tools.Result) tools.Result {
-	l.serialLookups++
-	mode := l.serialLookupMode()
-	if mode == SerialLookupsOff || l.serialLookups != serialLookupNote || len(result.Content) > 0 ||
-		!l.allows(tools.BatchToolName) {
-		return result
-	}
-	if mode == SerialLookupsNote {
-		l.serialLookups = 0
-	}
-	result.Text += fmt.Sprintf("\n\n[harness: %d steps in a row each made a single lookup. Lookups that do not "+
-		"depend on each other's answers belong in one %s call.]", serialLookupNote, tools.BatchToolName)
-	if mode == SerialLookupsRefuse {
-		result.Text = strings.TrimSuffix(result.Text, "]") + fmt.Sprintf(" A lone lookup that would make %d "+
-			"in a row is refused once.]", serialLookupRefuse)
-	}
-	return result
 }
 
 // admitBatchItem returns why one inner call may not run, or "" when it may.
@@ -287,28 +243,17 @@ func (l *Loop) admitBatchItem(slot *batchSlot) string {
 	return ""
 }
 
-// innerKind names a container tool the way a refusal does.
-func innerKind(name string) string {
-	if name == tools.ScriptToolName {
-		return "a script"
-	}
-	return "a batch"
-}
-
-// admitInner is the admission every call made on a container tool's behalf
-// passes, a batch item or a script's call alike: a tool the registry has,
-// offered this step, a read-only lookup, not a container itself, and within the
-// repeat ledger a top-level call is counted in. One function, so the two
-// containers cannot drift apart about what may run inside them. where names the
-// container in the refusal ("a batch", "a script"). It returns the arguments to
-// run with (an absent object becomes {}) and the refusal, "" when the call may
-// run.
+// admitInner is the admission every call made inside a batch passes: a tool the
+// registry has, offered this step, a read-only lookup, not a batch itself, and
+// within the repeat ledger a top-level call is counted in. where names the
+// container in the refusal ("a batch"). It returns the arguments to run with
+// (an absent object becomes {}) and the refusal, "" when the call may run.
 func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Value, string) {
 	switch {
 	case name == "":
 		return args, "a call needs a tool name"
-	case name == tools.BatchToolName || name == tools.ScriptToolName:
-		return args, fmt.Sprintf("%s cannot contain %s", where, innerKind(name))
+	case name == tools.BatchToolName:
+		return args, fmt.Sprintf("%s cannot contain a batch", where)
 	case !l.tools.Has(name):
 		// A model that read a short name somewhere sends it here; saying "not
 		// batchable" sent it off to make every lookup on its own.
@@ -321,8 +266,21 @@ func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Val
 	case !l.allows(name):
 		return args, l.notOfferedText(name)
 	}
-	if len(args) == 0 {
+	trimmed := strings.TrimSpace(string(args))
+	if trimmed == "" {
 		args = jsontext.Value("{}")
+	} else {
+		if trimmed[0] == '"' {
+			var inner string
+			if err := json.Unmarshal([]byte(trimmed), &inner); err != nil {
+				return args, "args must be a JSON object"
+			}
+			trimmed = strings.TrimSpace(inner)
+		}
+		if len(trimmed) == 0 || trimmed[0] != '{' || !jsontext.Value(trimmed).IsValid() {
+			return args, "args must be a JSON object"
+		}
+		args = jsontext.Value(trimmed)
 	}
 	// The same ledger a top-level call is counted in, so a container is not a
 	// way round the repeat refusal.

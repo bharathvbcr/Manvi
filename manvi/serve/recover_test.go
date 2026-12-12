@@ -2,6 +2,8 @@ package serve
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -106,4 +108,68 @@ func TestRecoveredToWritesTheStackToTheNamedStream(t *testing.T) {
 			t.Errorf("diagnostics lack %q:\n%s", want, diagnostics.String())
 		}
 	}
+	if strings.Contains(opErr.Message, "boom") {
+		t.Errorf("wire message leaked panic value: %q", opErr.Message)
+	}
+}
+
+type testHandlerModule struct {
+	op string
+	fn Handler
+}
+
+func (m testHandlerModule) Configure(r *Router) error { return r.Register(m.op, m.fn) }
+
+func TestDispatchSanitizesPanicAndMarshalErrorsOnTheWire(t *testing.T) {
+	t.Run("panic", func(t *testing.T) {
+		var diag bytes.Buffer
+		responses := roundTrip(t, Options{
+			Diagnostics: &diag,
+			Modules: []Module{testHandlerModule{
+				op: "test.panic",
+				fn: func(context.Context, json.RawMessage) (any, *Error) {
+					panic("secret-internal-panic-detail")
+				},
+			}},
+		}, Request{ID: "p1", Op: "test.panic"})
+		if len(responses) != 1 {
+			t.Fatalf("got %d responses, want 1", len(responses))
+		}
+		resp := responses[0]
+		if resp.OK || resp.Error == nil || resp.Error.Code != ErrInternal || resp.Error.Retryable {
+			t.Fatalf("panic response = %+v, want non-retryable %s", resp, ErrInternal)
+		}
+		if strings.Contains(resp.Error.Message, "secret-internal-panic-detail") {
+			t.Errorf("wire message leaked panic detail: %q", resp.Error.Message)
+		}
+		if !strings.Contains(diag.String(), "secret-internal-panic-detail") {
+			t.Errorf("diagnostics did not record panic detail:\n%s", diag.String())
+		}
+	})
+
+	t.Run("marshal error", func(t *testing.T) {
+		var diag bytes.Buffer
+		responses := roundTrip(t, Options{
+			Diagnostics: &diag,
+			Modules: []Module{testHandlerModule{
+				op: "test.unmarshalable",
+				fn: func(context.Context, json.RawMessage) (any, *Error) {
+					return make(chan int), nil
+				},
+			}},
+		}, Request{ID: "m1", Op: "test.unmarshalable"})
+		if len(responses) != 1 {
+			t.Fatalf("got %d responses, want 1", len(responses))
+		}
+		resp := responses[0]
+		if resp.OK || resp.Error == nil || resp.Error.Code != ErrInternal || resp.Error.Retryable {
+			t.Fatalf("marshal error response = %+v, want non-retryable %s", resp, ErrInternal)
+		}
+		if strings.Contains(resp.Error.Message, "chan int") || strings.Contains(resp.Error.Message, "unsupported type") {
+			t.Errorf("wire message leaked raw marshal error: %q", resp.Error.Message)
+		}
+		if !strings.Contains(diag.String(), "chan int") {
+			t.Errorf("diagnostics did not record marshal error detail:\n%s", diag.String())
+		}
+	})
 }

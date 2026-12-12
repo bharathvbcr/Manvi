@@ -98,3 +98,34 @@ func TestReplayabilityIsClaimedOnlyWhenDocumented(t *testing.T) {
 			"produce silent quality loss instead of a reported drop")
 	}
 }
+
+func TestEveryModelHasValidPricesAndAttemptGate(t *testing.T) {
+	adapter := New("", nil)
+	if !adapter.AttemptGateSupported() {
+		t.Fatal("xai.Adapter must support the transport attempt gate via openaicompat.Adapter")
+	}
+	if got := adapter.AppliedMaxTokens(req("grok-4.6")); got != DefaultMaxTokens {
+		t.Fatalf("AppliedMaxTokens = %d, want %d", got, DefaultMaxTokens)
+	}
+	for _, model := range Models() {
+		p, ok := adapter.PriceOf(model)
+		if !ok {
+			t.Errorf("%s has no price entry", model)
+			continue
+		}
+		if err := p.Validate(); err != nil {
+			t.Errorf("%s has invalid prices: %v", model, err)
+		}
+	}
+	if _, ok := adapter.PriceOf("grok-unknown"); ok {
+		t.Error("unknown model must not be priced")
+	}
+	for status, want := range map[int]bool{
+		400: true, 401: true, 402: true, 403: true, 404: true, 413: true, 429: true, 503: true,
+		500: false, 504: false,
+	} {
+		if got := adapter.RejectionUnbilled(status); got != want {
+			t.Errorf("RejectionUnbilled(%d) = %v, want %v", status, got, want)
+		}
+	}
+}

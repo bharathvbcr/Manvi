@@ -2,12 +2,15 @@ package devcouncil
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 // These tests drive the lease-free check against a real repository, because the
@@ -443,5 +446,76 @@ func TestVerifyCommandTimeoutIsBounded(t *testing.T) {
 	if verifyCommandTimeout > 10*time.Minute {
 		t.Fatalf("the verification command may run for %s at the end of every mutating turn",
 			verifyCommandTimeout)
+	}
+}
+
+func TestRunVerifyCommandDegradesCleanlyWhenContainmentUnavailable(t *testing.T) {
+	old := workspaceWrapCommand
+	t.Cleanup(func() { workspaceWrapCommand = old })
+	workspaceWrapCommand = func(context.Context, sandbox.WorkspaceSpec, []string) (*sandbox.WrappedCommand, error) {
+		return nil, errors.New("sandbox: /usr/bin/bwrap is missing")
+	}
+
+	f := newFixture(t)
+	f.reg.deps.ExecContainment = ContainmentWorkspace
+	writeRepoFile(t, f.root, "a.go", "package a\n")
+	marker := filepath.Join(f.root, "should-not-exist.txt")
+
+	got := f.reg.VerifyPaths(context.Background(), []string{"a.go"},
+		"echo ran > "+marker+"; exit 0", Baseline{})
+	if got.Verdict != VerdictDegraded {
+		t.Fatalf("verdict = %q, want degraded; findings=%v degraded=%v", got.Verdict, got.Findings, got.Degraded)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verify command executed despite containment failure (stat err: %v)", err)
+	}
+	joined := strings.Join(got.Degraded, "\n")
+	if !strings.Contains(joined, "workspace containment") || !strings.Contains(joined, "not run") {
+		t.Fatalf("expected containment error in report.Degraded, got: %v", got.Degraded)
+	}
+}
+
+func TestRunVerifyCommandRoutesThroughContainedShellArgvWithAllowlist(t *testing.T) {
+	old := workspaceWrapCommand
+	t.Cleanup(func() { workspaceWrapCommand = old })
+	var captured sandbox.WorkspaceSpec
+	workspaceWrapCommand = func(_ context.Context, spec sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
+		captured = spec
+		// Return argv as-is to verify routing and secret filtering without requiring
+		// host bwrap/sandbox-exec in restricted environments.
+		return &sandbox.WrappedCommand{Argv: argv}, nil
+	}
+
+	f := newFixture(t)
+	realRoot, err := filepath.EvalSymlinks(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRepoFile(t, f.root, "a.go", "package a\n")
+	writeRepoFile(t, f.root, ".env", "SECRET="+fakeToken+"\n")
+	writeRepoFile(t, f.root, "testdata/.env", "FIXTURE=ok\n")
+	f.reg.deps.ExecContainment = ContainmentWorkspace
+	f.reg.deps.ExecContainmentAllowPaths = []string{"testdata/.env"}
+
+	report := PathReport{Verdict: VerdictPassed}
+	f.reg.runVerifyCommand(context.Background(), "cat testdata/.env >/dev/null", &report)
+	if report.Verdict != VerdictPassed {
+		t.Fatalf("verdict = %q, want passed; degraded=%v findings=%v", report.Verdict, report.Degraded, report.Findings)
+	}
+	wantSecret := filepath.Join(realRoot, ".env")
+	if len(captured.RepoSecretFiles) != 1 || captured.RepoSecretFiles[0] != wantSecret {
+		t.Fatalf("captured.RepoSecretFiles = %v, want [%s] (allowlisted testdata/.env excluded)", captured.RepoSecretFiles, wantSecret)
+	}
+
+	// Out-of-root allowlist entry must degrade and not execute the command.
+	f.reg.deps.ExecContainmentAllowPaths = []string{"../outside/.env"}
+	marker := filepath.Join(f.root, "escape-ran.txt")
+	badReport := PathReport{Verdict: VerdictPassed}
+	f.reg.runVerifyCommand(context.Background(), "echo ran > "+marker, &badReport)
+	if badReport.Verdict != VerdictDegraded {
+		t.Fatalf("verdict = %q, want degraded for invalid allowlist", badReport.Verdict)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verify command ran despite invalid allowlist (stat err: %v)", err)
 	}
 }
