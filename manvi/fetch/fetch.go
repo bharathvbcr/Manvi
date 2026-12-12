@@ -53,6 +53,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -180,7 +181,7 @@ func NewWithBroker(allowed []string, limits Limits, broker BrokerConfig) (*Clien
 	if sock == "" {
 		return nil, errors.New("fetch: broker socket path is required")
 	}
-	if !strings.HasPrefix(sock, "/") {
+	if !filepath.IsAbs(sock) {
 		return nil, fmt.Errorf("fetch: broker socket path %q must be absolute", sock)
 	}
 	prefix := strings.TrimSpace(broker.ReverseProxyPrefix)

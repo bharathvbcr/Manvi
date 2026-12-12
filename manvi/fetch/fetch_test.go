@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -391,7 +392,12 @@ func TestNewWithBrokerRoutesOverUnixSocketAndIgnoresAmbientProxy(t *testing.T) {
 		t.Fatal("expected error for relative broker socket path")
 	}
 
-	sockPath := filepath.Join(t.TempDir(), "proxy.sock")
+	sockDir, err := os.MkdirTemp("", "mf-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "p.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix: %v", err)
