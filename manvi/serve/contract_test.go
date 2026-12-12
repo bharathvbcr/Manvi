@@ -108,18 +108,20 @@ var contractTypes = map[string]reflect.Type{
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
 	// Shared budget pool and Mavi session ops.
-	"BudgetRegisterParams": reflect.TypeFor[BudgetRegisterParams](),
-	"BudgetStatusParams":   reflect.TypeFor[BudgetStatusParams](),
-	"BudgetRecordParams":   reflect.TypeFor[BudgetRecordParams](),
-	"BudgetReleaseParams":  reflect.TypeFor[BudgetReleaseParams](),
-	"BudgetGroupStatus":    reflect.TypeFor[BudgetGroupStatus](),
-	"MaviStartParams":      reflect.TypeFor[MaviStartParams](),
-	"MaviStartResult":      reflect.TypeFor[MaviStartResult](),
-	"MaviSendParams":       reflect.TypeFor[MaviSendParams](),
-	"MaviPollParams":       reflect.TypeFor[MaviPollParams](),
-	"MaviPollResult":       reflect.TypeFor[MaviPollResult](),
-	"MaviAnswerParams":     reflect.TypeFor[MaviAnswerParams](),
-	"MaviControlParams":    reflect.TypeFor[MaviControlParams](),
+	"BudgetRegisterParams":  reflect.TypeFor[BudgetRegisterParams](),
+	"BudgetStatusParams":    reflect.TypeFor[BudgetStatusParams](),
+	"BudgetRecordParams":    reflect.TypeFor[BudgetRecordParams](),
+	"BudgetReleaseParams":   reflect.TypeFor[BudgetReleaseParams](),
+	"BudgetGroupStatus":     reflect.TypeFor[BudgetGroupStatus](),
+	"MaviStartParams":       reflect.TypeFor[MaviStartParams](),
+	"MaviStartResult":       reflect.TypeFor[MaviStartResult](),
+	"MaviSendParams":        reflect.TypeFor[MaviSendParams](),
+	"MaviPollParams":        reflect.TypeFor[MaviPollParams](),
+	"MaviPollResult":        reflect.TypeFor[MaviPollResult](),
+	"MaviAnswerParams":      reflect.TypeFor[MaviAnswerParams](),
+	"MaviControlParams":     reflect.TypeFor[MaviControlParams](),
+	"MaviFingerprintParams": reflect.TypeFor[MaviFingerprintParams](),
+	"MaviFingerprintResult": reflect.TypeFor[MaviFingerprintResult](),
 	// The PR orchestration plane: pr.sync, pr.cluster, pr.plan, pr.execute.
 	"PRSyncParams":    reflect.TypeFor[PRSyncParams](),
 	"PRClusterParams": reflect.TypeFor[PRClusterParams](),
@@ -164,6 +166,7 @@ var contractOperations = map[string]contractOpSpec{
 	OpMaviAnswer:                      {Params: "MaviAnswerParams", Result: "OKResult"},
 	OpMaviInterrupt:                   {Params: "MaviControlParams", Result: "OKResult"},
 	OpMaviStop:                        {Params: "MaviControlParams", Result: "OKResult"},
+	OpMaviFingerprint:                 {Params: "MaviFingerprintParams", Result: "MaviFingerprintResult"},
 	OpHarnessResolve:                  {Params: "HarnessResolveParams", Result: "HarnessResolveResult"},
 	OpServeStatus:                     {Result: "ServeStatusResult"},
 	OpServeStopAll:                    {Params: "ServeStopAllParams", Result: "ServeStopAllResult"},
@@ -778,7 +781,7 @@ func TestServeContractDeclaresSupervisorAndBudgetPoolAdditively(t *testing.T) {
 	}
 	for _, op := range []string{
 		OpBudgetRegister, OpBudgetStatus, OpBudgetRecord, OpBudgetRelease,
-		OpMaviStart, OpMaviSend, OpMaviPoll, OpMaviAnswer, OpMaviInterrupt, OpMaviStop,
+		OpMaviStart, OpMaviSend, OpMaviPoll, OpMaviAnswer, OpMaviInterrupt, OpMaviStop, OpMaviFingerprint,
 	} {
 		if !slices.Contains(committed.Ops.Optional, op) || slices.Contains(committed.Ops.Always, op) {
 			t.Errorf("%s must be under ops.optional and not ops.always in the committed contract", op)
