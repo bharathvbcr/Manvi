@@ -19,6 +19,7 @@ const (
 	coreOnlyKey = "harness.core_tools_only"
 	dynamicKey  = "harness.dynamic_tools"
 	batchKey    = "harness.batch_tool"
+	scriptKey   = "harness.script_tool"
 )
 
 func offeredNames(req llm.Request) map[string]bool {
@@ -93,6 +94,25 @@ func TestBatchToolSwitchWithholdsTheToolTheLineAndTheRule(t *testing.T) {
 	if !offeredNames(on)[tools.BatchToolName] || !strings.Contains(on.System, "devcouncil_batch") {
 		t.Fatal("the default turn does not offer the batch tool and name it in the prompt")
 	}
+	if offeredNames(on)[tools.ScriptToolName] {
+		t.Error("the default turn still offered devcouncil_script without harness.script_tool=on")
+	}
+
+	scriptOn := firstRequest(t, map[string]string{scriptKey: "on"})
+	if !offeredNames(scriptOn)[tools.ScriptToolName] {
+		t.Error("harness.script_tool=on did not offer devcouncil_script")
+	}
+	if len(scriptOn.Tools) != len(on.Tools)+1 {
+		t.Errorf("harness.script_tool=on offered %d tools, want %d (default + devcouncil_script)", len(scriptOn.Tools), len(on.Tools)+1)
+	}
+	scriptCoreOnly := firstRequest(t, map[string]string{scriptKey: "on", coreOnlyKey: "true"})
+	if offeredNames(scriptCoreOnly)[tools.ScriptToolName] {
+		t.Error("harness.core_tools_only=true still offered devcouncil_script, which must be Extended")
+	}
+	scriptWithBatchOff := firstRequest(t, map[string]string{scriptKey: "on", batchKey: "off"})
+	if offeredNames(scriptWithBatchOff)[tools.ScriptToolName] {
+		t.Error("harness.batch_tool=off still offered devcouncil_script when harness.script_tool=on")
+	}
 
 	set := map[string]string{batchKey: "off"}
 	off := firstRequest(t, set)
@@ -105,8 +125,8 @@ func TestBatchToolSwitchWithholdsTheToolTheLineAndTheRule(t *testing.T) {
 	if offeredNames(off)[tools.ScriptToolName] {
 		t.Error("harness.batch_tool=off still offered devcouncil_script, the batch tool's chaining companion")
 	}
-	if len(off.Tools) != len(on.Tools)-2 {
-		t.Errorf("off withheld %d tools, want exactly the batch tool and the script tool", len(on.Tools)-len(off.Tools))
+	if len(off.Tools) != len(on.Tools)-1 {
+		t.Errorf("off withheld %d tools, want exactly the batch tool", len(on.Tools)-len(off.Tools))
 	}
 
 	reqs := tuiTurn(t, lookupsThenDone(), set)
@@ -127,16 +147,19 @@ func TestBatchToolSwitchWithholdsTheToolTheLineAndTheRule(t *testing.T) {
 	}
 }
 
-// The three settings change what the agent can reach, so a repository config
+// The four settings change what the agent can reach, so a repository config
 // the agent can write may not set them.
 func TestToolOfferingSettingsAreRefusedFromTheRepository(t *testing.T) {
-	for _, key := range []string{coreOnlyKey, dynamicKey, batchKey} {
+	for _, key := range []string{coreOnlyKey, dynamicKey, batchKey, scriptKey} {
 		t.Run(key, func(t *testing.T) {
 			isolatedUserConfig(t)
 			dir := t.TempDir()
 			value := "true"
-			if key == batchKey {
+			switch key {
+			case batchKey:
 				value = "off"
+			case scriptKey:
+				value = "on"
 			}
 			writeFile(t, dir, "config.yaml", key+": "+value+"\n")
 			if _, err := newRegistry(filepath.Join(dir, "config.yaml")); err == nil ||

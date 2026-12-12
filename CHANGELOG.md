@@ -110,6 +110,10 @@ under **Unreleased** in the same commit as the code.
   unidentified and LM Studio servers. Multi-model `Survey` now issues 1 request
   for vLLM, 3 for llama.cpp, M + 2 for Ollama, and 5 for MLX or generic
   servers, while keeping `probeMLX` uncached across separate `Dimensions` calls.
+- `devcouncil_script` is now gated behind the opt-in operator switch
+  `harness.script_tool` (default `off`, operator scope) and marked `Extended: true`
+  so default turns and core-only profiles omit its schema; `harness.batch_tool=off`
+  continues to withhold it even when `harness.script_tool=on`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
