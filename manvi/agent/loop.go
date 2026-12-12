@@ -43,9 +43,12 @@ import (
 // rewrite the messages or reject the step entirely — compaction and steering
 // both live here.
 type PreStep struct {
-	Ctx      context.Context
-	Turn     int
-	Step     int
+	Ctx  context.Context
+	Turn int
+	Step int
+	// Messages is a read-only projection view of the log's history. Listeners
+	// may replace or reslice Messages, but must treat message blocks and byte
+	// slices as read-only and copy-on-write before editing.
 	Messages []llm.Message
 	// Reject, when set, abandons the step without spending it.
 	Reject error
@@ -550,7 +553,7 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	}
 	planned := messages
 	if !holds {
-		if planned, err = l.log.DeriveMessages(); err != nil {
+		if planned, err = l.log.DeriveMessagesView(); err != nil {
 			return nil, err
 		}
 	}
@@ -589,7 +592,7 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	// Re-derive rather than patching in place. The projection is the only
 	// thing that decides what a compaction means, and reading it back here is
 	// what guarantees the request and the log cannot disagree.
-	return l.log.DeriveMessages()
+	return l.log.DeriveMessagesView()
 }
 
 // reportServerSideOverflow records the overflow the server cannot fix. The
@@ -1222,7 +1225,7 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 // compaction cannot make history fit, happen. It opens the step in the log.
 func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, error) {
 	// History is always projected from the log. There is no other source.
-	messages, err := l.log.DeriveMessages()
+	messages, err := l.log.DeriveMessagesView()
 	if err != nil {
 		return nil, err
 	}
