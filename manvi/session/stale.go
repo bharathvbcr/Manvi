@@ -357,19 +357,32 @@ func staleSpans(events []Event, floor int) (spans, error) {
 	}
 	for _, event := range events {
 		switch event.Type {
-		case UserMessage, AssistantMessage:
+		case UserMessage:
+			// Only its position matters, so the payload is checked for
+			// well-formedness and otherwise skipped: a user message can carry
+			// images, and decoding them here is the cost of a cold refresh.
+			var skip struct{}
+			if err := json.Unmarshal(event.Data, &skip); err != nil {
+				return spans{}, fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			flush()
+			push(projected{seq: event.Seq}, true)
+		case AssistantMessage:
 			var data MessageData
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return spans{}, fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}
-			if event.Type == AssistantMessage && len(data.Message.Content) == 0 {
+			if len(data.Message.Content) == 0 {
 				continue
 			}
 			flush()
-			push(projected{seq: event.Seq, hollow: event.Type == AssistantMessage && !data.Message.HasSendableContent()},
-				event.Type == UserMessage)
+			push(projected{seq: event.Seq, hollow: !data.Message.HasSendableContent()}, false)
 		case ToolResult:
-			var data ToolResultData
+			// Only the call id is needed; the result's own content, which may
+			// hold images, is skipped rather than decoded.
+			var data struct {
+				ToolCallID llm.CallID `json:"tool_call_id"`
+			}
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return spans{}, fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}

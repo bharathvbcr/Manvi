@@ -23,6 +23,11 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- A cold stale-span scan of a session log no longer decodes image payloads:
+  it reads only the call id of each tool result and skips user messages after
+  checking they parse, so a computer-use session's first refresh after an edit
+  stops allocating megabytes of image data.
+
 - Compaction planning and server-side overflow checks now project history
   through the same read-only wire filters as request assembly (stripping
   non-replayable reasoning blocks, stale reasoning, and uncarried
