@@ -271,3 +271,24 @@ func TestTabWithNoSessionAndWithAnUntitledOne(t *testing.T) {
 	_ = a.AddSession("S9", "")
 	wantTab(t, a, "S9", term.ProgressNone)
 }
+
+func TestCancelledTurnShowsCancelledUntilInputOrNextTurn(t *testing.T) {
+	a := newTabApp()
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+	wantTab(t, a, "cancelled · session one", term.ProgressNone)
+
+	for range 20 {
+		a.Dispatch(ActionTick{})
+	}
+	wantTab(t, a, "cancelled · session one", term.ProgressNone)
+
+	a.Dispatch(ActionKey{Binding: "down"})
+	wantTab(t, a, "session one", term.ProgressNone)
+
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+	wantTab(t, a, "cancelled · session one", term.ProgressNone)
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	wantTab(t, a, "working · session one", term.ProgressBusy)
+}

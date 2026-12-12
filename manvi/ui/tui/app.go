@@ -440,6 +440,7 @@ func (a *App) Dispatch(act Action) []Effect {
 	case ActionTurnStarted:
 		if v := a.viewByID(t.SessionID); v != nil {
 			v.SetBusy(true, "working")
+			v.SetQueuePaused(false)
 		}
 		return nil
 
@@ -648,18 +649,25 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 		v.outcome = outcomeFailed
 		v.Apply(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: t.Err.Error()})
 	case t.Canceled:
-		v.outcome = outcomeNone
+		v.outcome = outcomeCanceled
+		v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: "turn cancelled"})
 	default:
 		v.outcome = outcomeDone
-	}
-	if closing || t.Err != nil || t.Canceled {
+		v.SetQueuePaused(false)
+		// A follow-up typed during the turn goes now. It is sent rather than
+		// silently dropped, and it is sent one at a time so a queue of three does
+		// not start three concurrent turns on one session.
+		if next, ok := v.Dequeue(); ok && !closing {
+			return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+		}
 		return nil
 	}
-	// A follow-up typed during the turn goes now. It is sent rather than
-	// silently dropped, and it is sent one at a time so a queue of three does
-	// not start three concurrent turns on one session.
-	if next, ok := v.Dequeue(); ok {
-		return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+	if closing {
+		return nil
+	}
+	if len(v.queued) > 0 {
+		v.SetQueuePaused(true)
+		a.setNotice("queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusWarn)
 	}
 	return nil
 }

@@ -54,6 +54,7 @@ type turnOutcome int
 const (
 	outcomeNone turnOutcome = iota
 	outcomeDone
+	outcomeCanceled
 	outcomeFailed
 )
 
@@ -68,6 +69,7 @@ type tabState int
 const (
 	tabIdle tabState = iota
 	tabDone
+	tabCanceled
 	tabRunning
 	tabStalled
 	tabFailed
@@ -90,6 +92,8 @@ func (v *AgentView) tabState(now time.Time) (tabState, string) {
 		return tabRunning, phaseWorking
 	case v.outcome == outcomeFailed:
 		return tabFailed, "failed"
+	case v.outcome == outcomeCanceled:
+		return tabCanceled, "cancelled"
 	case v.outcome == outcomeDone:
 		return tabDone, "done"
 	}
