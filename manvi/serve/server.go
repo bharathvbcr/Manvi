@@ -290,6 +290,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 				OK:    false,
 				Error: badRequest("malformed request line: %v", jsonErr),
 			})
+			if flushErr := s.flush(); flushErr != nil {
+				return flushErr
+			}
 			continue
 		}
 		if req.ID == "" {
@@ -297,6 +300,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 				OK:    false,
 				Error: badRequest("request is missing an id; a response the host cannot route is indistinguishable from a hang"),
 			})
+			if flushErr := s.flush(); flushErr != nil {
+				return flushErr
+			}
 			continue
 		}
 

@@ -141,6 +141,12 @@ under **Unreleased** in the same commit as the code.
   - Multi-turn continuation runs now reserve output headroom in `drive` when further continuation turns remain and compact prior turn text at safe neutralised boundaries (preserving prior durable claim lines) in `deliver`, preventing a full 128 KiB turn from rejecting Turn 2+ with `E_CONTINUE_LIMIT`.
   - `awaitContinuation` now captures `idleDeadline` once alongside the `idle` timer so refused follow-ups no longer advance `idle_deadline` past actual timer expiry.
   - Consumed `r.follows` entries are now deleted via `consumeFollow` after follow-up activation succeeds and on non-retryable failure or abandon paths, eliminating the per-run follow-up map leak and perpetual `"launching"` status while preserving `releaseFollow` retry on `NoProcessStarted`.
+- `manvi serve`: flush `E_BAD_REQUEST` responses immediately for malformed JSON
+  lines and requests missing an `id` so live streams do not stall waiting for
+  the output buffer to fill or stdin to close. On Unix sockets, waiting
+  connections now answer oversized lines with `E_TOO_LARGE` (recovering any
+  request `id` from the line head) and ignore empty lines.
+
 
 **The 2026-11-23 land** (one entry per landed lane)
 

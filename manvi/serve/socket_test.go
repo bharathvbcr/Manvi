@@ -627,6 +627,63 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	}
 }
 
+func TestSocketWaitingClientHandlesOversizedAndEmptyLines(t *testing.T) {
+	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
+	a := h.dial()
+	if !a.call(OpHello, nil).OK {
+		t.Fatal("the first client does not control")
+	}
+
+	b := h.dial()
+
+	// Empty lines are ignored on waiting connections, matching stdio Server.Serve.
+	if _, err := b.conn.Write([]byte("\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	status := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if status.Controller || status.OwnerID != h.srv.OwnerID() {
+		t.Fatalf("status after empty lines: %+v", status)
+	}
+
+	// An oversized line with a recoverable ID returns E_TOO_LARGE naming
+	// maxWaitingLine, and the waiting connection stays open.
+	oversizedWithID := `{"id":"wait-big","op":"serve.status","params":{"pad":"` +
+		strings.Repeat("x", maxWaitingLine) + `"}}` + "\n"
+	if _, err := b.conn.Write([]byte(oversizedWithID)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := b.read(5 * time.Second)
+	if err != nil {
+		t.Fatalf("reading E_TOO_LARGE response: %v", err)
+	}
+	if resp.ID != "wait-big" {
+		t.Fatalf("oversized response id = %q, want %q", resp.ID, "wait-big")
+	}
+	e := wantResponseCode(t, resp, ErrTooLarge)
+	if !strings.Contains(e.Message, fmt.Sprintf("%d", maxWaitingLine)) {
+		t.Fatalf("E_TOO_LARGE message %q does not name maxWaitingLine (%d)", e.Message, maxWaitingLine)
+	}
+
+	// An oversized line with no recoverable ID still returns a visible E_TOO_LARGE.
+	if _, err := b.conn.Write([]byte(strings.Repeat("y", maxWaitingLine+64) + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	noIDResp, err := b.read(5 * time.Second)
+	if err != nil {
+		t.Fatalf("reading E_TOO_LARGE response without id: %v", err)
+	}
+	if noIDResp.ID != "" {
+		t.Fatalf("oversized response without id got id = %q, want empty", noIDResp.ID)
+	}
+	wantResponseCode(t, noIDResp, ErrTooLarge)
+
+	// The waiting connection survived and still answers serve.status.
+	statusAfter := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if statusAfter.Controller || statusAfter.OwnerID != h.srv.OwnerID() {
+		t.Fatalf("status after oversized lines: %+v", statusAfter)
+	}
+}
+
 func TestSocketNewClientAfterTheControllerDisconnectedIsServedWithoutATakeover(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()

@@ -575,7 +575,25 @@ func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, rea
 			return nil
 		}
 		line, _, err := readLine(reader, maxWaitingLine)
-		if err != nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			if oversized := (errLineTooLarge{}); errors.As(err, &oversized) {
+				if conn.SetReadDeadline(time.Time{}) != nil {
+					return nil
+				}
+				if !s.reply(conn, Response{
+					ID: recoverID(oversized.head),
+					Error: &Error{
+						Code:    ErrTooLarge,
+						Message: fmt.Sprintf("request line exceeds %d bytes", maxWaitingLine),
+					},
+				}) {
+					return nil
+				}
+				continue
+			}
 			return nil
 		}
 		// Cleared before anything is answered, so a connection that becomes the
@@ -583,29 +601,40 @@ func (s *SocketServer) serveWaiting(ctx context.Context, conn *net.UnixConn, rea
 		if conn.SetReadDeadline(time.Time{}) != nil {
 			return nil
 		}
+		if len(line) == 0 {
+			continue
+		}
 		var req Request
 		if json.Unmarshal(line, &req) != nil || req.ID == "" {
-			s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")})
+			if !s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")}) {
+				return nil
+			}
 			continue
 		}
 		switch req.Op {
 		case OpServeStatus:
-			s.replyResult(conn, req.ID, s.status(false))
+			if !s.replyResult(conn, req.ID, s.status(false)) {
+				return nil
+			}
 		case OpServeTakeover:
 			c, tookOver, e := s.takeover(ctx, conn)
 			if e != nil {
-				s.reply(conn, Response{ID: req.ID, Error: e})
+				if !s.reply(conn, Response{ID: req.ID, Error: e}) {
+					return nil
+				}
 				continue
 			}
 			s.replyResult(conn, req.ID, ServeTakeoverResult{Controller: true, TookOver: tookOver})
 			return c
 		default:
-			s.reply(conn, Response{ID: req.ID, Error: &Error{
+			if !s.reply(conn, Response{ID: req.ID, Error: &Error{
 				Code:      ErrControllerBusy,
 				Retryable: true,
 				Message: "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover +
 					" to replace it; " + OpServeStatus + " says who and what is running",
-			}})
+			}}) {
+				return nil
+			}
 		}
 	}
 }
@@ -646,21 +675,21 @@ func (s *SocketServer) takeover(ctx context.Context, conn net.Conn) (*controller
 	return s.claimLocked(ctx, conn), old != nil, nil
 }
 
-func (s *SocketServer) reply(conn net.Conn, resp Response) {
+func (s *SocketServer) reply(conn net.Conn, resp Response) bool {
 	encoded, err := json.Marshal(resp)
 	if err != nil {
-		return
+		return false
 	}
-	_, _ = stallWriter{conn}.Write(append(encoded, '\n'))
+	_, err = stallWriter{conn}.Write(append(encoded, '\n'))
+	return err == nil
 }
 
-func (s *SocketServer) replyResult(conn net.Conn, id string, result any) {
+func (s *SocketServer) replyResult(conn net.Conn, id string, result any) bool {
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		s.reply(conn, Response{ID: id, Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding the answer: %v", err)}})
-		return
+		return s.reply(conn, Response{ID: id, Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding the answer: %v", err)}})
 	}
-	s.reply(conn, Response{ID: id, OK: true, Result: encoded})
+	return s.reply(conn, Response{ID: id, OK: true, Result: encoded})
 }
 
 // endWatch tells its owner when the stream under it has ended or failed.
