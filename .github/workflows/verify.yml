@@ -207,6 +207,37 @@ jobs:
           key: cargo-${{ matrix.os }}-${{ matrix.leg }}-${{ hashFiles('crates/Cargo.lock', 'native/Cargo.lock', 'scripts/tool-versions.env') }}
           restore-keys: cargo-${{ matrix.os }}-${{ matrix.leg }}-
 
+      # Build the pinned DevCouncil devmap binary for the legs that exercise live
+      # code-graph contracts (go-test) and repo-navigation freshness (checks).
+      # ../DevCouncil/rust/target is cached separately from crates/target so the
+      # analysis-plane workspace and crate-pin audit remain untouched.
+      - name: Restore pinned devmap build
+        id: devmap-cache
+        if: matrix.leg == 'go-test' || matrix.leg == 'checks'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../DevCouncil/rust/target
+          key: devmap-${{ matrix.os }}-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+          restore-keys: devmap-${{ matrix.os }}-${{ matrix.leg }}-
+
+      - name: Build pinned devmap
+        id: devmap-build
+        if: matrix.leg == 'go-test' || matrix.leg == 'checks'
+        run: |
+          devmap_dir="$(cd ../DevCouncil/rust && pwd)/target/debug"
+          (cd ../DevCouncil/rust && cargo build -p devmap-cli --bin devmap)
+          test -x "$devmap_dir/devmap"
+          echo "MANVI_MAP_BINARY=$devmap_dir/devmap" >> "$GITHUB_ENV"
+          echo "$devmap_dir" >> "$GITHUB_PATH"
+          "$devmap_dir/devmap" --version
+
+      - name: Save pinned devmap build
+        if: ${{ !cancelled() && (matrix.leg == 'go-test' || matrix.leg == 'checks') && steps.devmap-build.outcome == 'success' && steps.devmap-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../DevCouncil/rust/target
+          key: devmap-${{ matrix.os }}-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+
       # Every tool verify.sh will otherwise report as NOT COVERED, at the
       # versions in scripts/tool-versions.env. They used to float so the gate
       # would catch a new linter's new rule while the change that trips it was
@@ -320,10 +351,10 @@ jobs:
           key: cargo-${{ matrix.os }}-${{ matrix.leg }}-${{ hashFiles('crates/Cargo.lock', 'native/Cargo.lock', 'scripts/tool-versions.env') }}
 
       # verify.sh always ends with gates it could not run — the hosted provider
-      # adapters are checked against scripted servers, devmap is not built by
-      # this repository, and no local model server is listening here. Those are
-      # expected and listed, with reasons and the leg each belongs to, in
-      # scripts/verify-expected-gaps.json. A missing *analysis tool* is not: it
+      # adapters are checked against scripted servers and no local model server
+      # is listening here. Those are expected and listed, with reasons and the
+      # leg each belongs to, in scripts/verify-expected-gaps.json. A missing
+      # *analysis tool* is not: it
       # means the step above failed to provision and the gate that did not run
       # would have been read as a gate that passed. Any other NOT COVERED line,
       # and any skipped test that is not listed for this runner and leg, fails
@@ -747,6 +778,30 @@ jobs:
             ${{ matrix.cargo }}
           key: cargo-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('crates/Cargo.lock', 'native/Cargo.lock', 'scripts/tool-versions.env') }}
           restore-keys: cargo-ubuntu-latest-${{ matrix.leg }}-
+      - name: Restore pinned devmap build
+        id: devmap-cache
+        if: matrix.leg == 'go-test' || matrix.leg == 'checks'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../DevCouncil/rust/target
+          key: devmap-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+          restore-keys: devmap-ubuntu-latest-${{ matrix.leg }}-
+      - name: Build pinned devmap
+        id: devmap-build
+        if: matrix.leg == 'go-test' || matrix.leg == 'checks'
+        run: |
+          devmap_dir="$(cd ../DevCouncil/rust && pwd)/target/debug"
+          (cd ../DevCouncil/rust && cargo build -p devmap-cli --bin devmap)
+          test -x "$devmap_dir/devmap"
+          echo "MANVI_MAP_BINARY=$devmap_dir/devmap" >> "$GITHUB_ENV"
+          echo "$devmap_dir" >> "$GITHUB_PATH"
+          "$devmap_dir/devmap" --version
+      - name: Save pinned devmap build
+        if: ${{ !cancelled() && (matrix.leg == 'go-test' || matrix.leg == 'checks') && steps.devmap-build.outcome == 'success' && steps.devmap-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../DevCouncil/rust/target
+          key: devmap-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
       # Only the fuzz leg is the checks leg, and it runs the Go analysis tools
       # as part of its steps; the race leg runs none of them.
       - name: Analysis tools

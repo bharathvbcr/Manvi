@@ -335,6 +335,15 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 		return devmap.AdvancedResult{}, err
 	}
 	if status == nil || status.HostContractVersion <= 0 {
+		// Warm MCP devmap_status omits host_contract_version; qualify against
+		// the CLI status endpoint the same way dc/devmap.Client.Advanced does.
+		cliStatus, cliErr := devmap.New(client.Binary, client.Root).Status(devmap.WithCall(ctx))
+		if cliErr != nil {
+			return devmap.AdvancedResult{}, cliErr
+		}
+		status = cliStatus
+	}
+	if status == nil || status.HostContractVersion <= 0 {
 		return devmap.AdvancedResult{}, errors.New("devmap returned no usable index status")
 	}
 	args := Args(client.Root, q)
