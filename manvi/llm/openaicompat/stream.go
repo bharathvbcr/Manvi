@@ -642,11 +642,12 @@ func (s *stream) Response() (llm.Response, error) {
 	// in the text, so anything in the text that looks like one is the model
 	// quoting an example, and running it would execute prose.
 	if s.textFallback && len(s.callOrder) == 0 && visibleText != "" {
-		cleaned, extracted, format := extractFallbackToolCalls(visibleText, s.tools)
-		if len(extracted) > 0 {
+		cleaned, extracted, fbMalformed, format := extractFallbackToolCalls(visibleText, s.tools)
+		if len(extracted) > 0 || len(fbMalformed) > 0 {
 			visibleText = cleaned
 			fallbackCalls = extracted
 			s.fallbackFormat = format
+			s.malformed = append(s.malformed, fbMalformed...)
 		}
 	}
 
@@ -707,6 +708,7 @@ func (s *stream) Response() (llm.Response, error) {
 		})
 	}
 	llm.RefuseDuplicateIDs(ids, settlements)
+	validWireCalls := 0
 	for i, acc := range accs {
 		settled := settlements[i]
 		if settled.Verdict != llm.CallComplete {
@@ -725,6 +727,7 @@ func (s *stream) Response() (llm.Response, error) {
 			})
 			continue
 		}
+		validWireCalls++
 		msg.Content = append(msg.Content, llm.ToolCallBlock{
 			ID: llm.CallID(acc.id), Name: acc.name, Arguments: settled.Arguments,
 		})
@@ -741,7 +744,7 @@ func (s *stream) Response() (llm.Response, error) {
 	// A finish reason of "stop" or "other" alongside tool calls means the turn ends with
 	// tools pending; the neutral vocabulary distinguishes those, and the loop
 	// branches on it.
-	totalCalls := len(s.callOrder) - len(s.malformed) + len(fallbackCalls)
+	totalCalls := validWireCalls + len(fallbackCalls)
 	if totalCalls > 0 && (stop == llm.StopEndTurn || stop == llm.StopOther) {
 		stop = llm.StopToolUse
 	}
