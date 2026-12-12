@@ -66,6 +66,7 @@
       "work.items.put",
       "work.items.restore",
       "work.mavi.answer",
+      "work.mavi.fingerprint",
       "work.mavi.interrupt",
       "work.mavi.poll",
       "work.mavi.send",
@@ -323,6 +324,10 @@
       "params": "MaviAnswerParams",
       "result": "OKResult"
     },
+    "work.mavi.fingerprint": {
+      "params": "MaviFingerprintParams",
+      "result": "MaviFingerprintResult"
+    },
     "work.mavi.interrupt": {
       "params": "MaviControlParams",
       "result": "OKResult"
@@ -569,6 +574,7 @@
     "work.items.put": "reject",
     "work.items.restore": "reject",
     "work.mavi.answer": "reject",
+    "work.mavi.fingerprint": "reject",
     "work.mavi.interrupt": "reject",
     "work.mavi.poll": "reject",
     "work.mavi.send": "reject",
@@ -2012,6 +2018,68 @@
         }
       }
     },
+    "MaviFingerprintParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "dir": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviFingerprintResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "entries": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "code": {
+                "type": "string",
+                "required": true
+              },
+              "len": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true,
+                "nullable": true
+              },
+              "mtime_ns": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true,
+                "nullable": true
+              },
+              "path": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        },
+        "in_repo": {
+          "type": "boolean",
+          "required": true
+        },
+        "partial": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "root": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
     "MaviPollParams": {
       "type": "object",
       "required": false,
@@ -2176,6 +2244,45 @@
           "type": "integer",
           "required": false,
           "omitempty": true
+        },
+        "pending": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "digest": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "id": {
+                "type": "string",
+                "required": true
+              },
+              "kind": {
+                "type": "string",
+                "required": true
+              },
+              "payload": {
+                "type": "string",
+                "required": true
+              },
+              "thread_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "turn_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
         },
         "repeated": {
           "type": "boolean",

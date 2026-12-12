@@ -100,6 +100,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			"stall_telemetry",
 			"turn_and_budget_caps",
 			"mavi_session",
+			"mavi_fingerprint",
 		}
 		if err := r.Register(OpBudgetRegister, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			return m.Managed.BudgetRegister(raw)
@@ -126,34 +127,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(OpMaviStart, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-			return m.Managed.MaviStart(ctx, raw)
-		}); err != nil {
-			return err
-		}
-		if err := r.Register(OpMaviSend, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-			return m.Managed.MaviSend(ctx, raw)
-		}); err != nil {
-			return err
-		}
-		if err := r.Register(OpMaviPoll, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-			return m.Managed.MaviPoll(ctx, raw)
-		}); err != nil {
-			return err
-		}
-		if err := r.Register(OpMaviAnswer, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-			return m.Managed.MaviAnswer(ctx, raw)
-		}); err != nil {
-			return err
-		}
-		if err := r.Register(OpMaviInterrupt, func(_ context.Context, raw json.RawMessage) (any, *Error) {
-			return m.Managed.MaviInterrupt(raw)
-		}); err != nil {
-			return err
-		}
-		if err := r.Register(OpMaviStop, func(_ context.Context, raw json.RawMessage) (any, *Error) {
-			return m.Managed.MaviStop(raw)
-		}); err != nil {
+		if err := registerMaviOps(r, m.Managed); err != nil {
 			return err
 		}
 		if err := r.Register("work.runs.managed.prepare", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
