@@ -91,7 +91,7 @@ func TestEnhancementGenerationIsAsyncDurableAndDoesNotRepeatModelCalls(t *testin
 		return &enhancementTestStream{response: llm.Response{StopReason: llm.StopEndTurn, MaxTokensApplied: req.MaxTokens, Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: `{"title":"Resolve E42"}`}}}}}, nil
 	}
 	runner := enhancementTestRunner(t, client, provider)
-	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner}}},
+	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner, LegacyCRUDProxy: true}}},
 		Request{ID: "start", Op: "work.enhancements.generate", Params: json.RawMessage(`{"id":"e","request_id":"start","expected_revision":1}`)},
 		Request{ID: "board", Op: "work.items.list"}, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if len(responses) == 3 {

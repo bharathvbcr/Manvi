@@ -1,9 +1,13 @@
 package contract
 
 import (
+	"encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,6 +15,30 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
+
+type serveOpsSchema struct {
+	Ops struct {
+		Always   []string `json:"always"`
+		Optional []string `json:"optional"`
+	} `json:"ops"`
+	Operations map[string]serveOpSpec     `json:"operations"`
+	Types      map[string]serveSchemaNode `json:"types"`
+}
+
+type serveOpSpec struct {
+	Params      string `json:"params"`
+	Result      string `json:"result"`
+	Passthrough string `json:"passthrough"`
+}
+
+type serveSchemaNode struct {
+	Type     string                     `json:"type"`
+	Required bool                       `json:"required"`
+	Nullable bool                       `json:"nullable"`
+	Enum     []string                   `json:"enum"`
+	Fields   map[string]serveSchemaNode `json:"fields"`
+	Items    *serveSchemaNode           `json:"items"`
+}
 
 // The documentation is a declaration layer too, and it was the one nothing
 // checked.
@@ -695,4 +723,356 @@ func TestPolicyDocNamesOnlyRulesThatExist(t *testing.T) {
 		}
 	}
 	t.Logf("checked %d rule ids against the catalogue", len(seen))
+}
+
+// jsonBlocks returns every fenced ```json block in a Markdown document along
+// with its 1-indexed opening fence line number.
+func jsonBlocks(body string) []struct {
+	Line int
+	Body string
+} {
+	var out []struct {
+		Line int
+		Body string
+	}
+	lines := strings.Split(body, "\n")
+	for i := 0; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) != "```json" {
+			continue
+		}
+		start := i
+		var block []string
+		for i++; i < len(lines) && strings.TrimSpace(lines[i]) != "```"; i++ {
+			block = append(block, lines[i])
+		}
+		out = append(out, struct {
+			Line int
+			Body string
+		}{start + 1, strings.Join(block, "\n")})
+	}
+	return out
+}
+
+// hasRequiredField reports whether an object schema node declares any field
+// with required: true.
+func hasRequiredField(node serveSchemaNode) bool {
+	for _, f := range node.Fields {
+		if f.Required {
+			return true
+		}
+	}
+	return false
+}
+
+// validateJSONAgainstSchema recursively checks val against a contracts/serve.ops.schema.json
+// type node, returning every unknown key, missing required field, type mismatch,
+// or invalid enum value.
+func validateJSONAgainstSchema(node serveSchemaNode, val any, path string) []string {
+	if val == nil {
+		if node.Nullable || node.Type == "any" {
+			return nil
+		}
+		return []string{fmt.Sprintf("%s: null is not allowed for non-nullable %s", path, node.Type)}
+	}
+	switch node.Type {
+	case "any":
+		return nil
+	case "string":
+		s, ok := val.(string)
+		if !ok {
+			return []string{fmt.Sprintf("%s: expected string, got %T", path, val)}
+		}
+		if len(node.Enum) > 0 && !slices.Contains(node.Enum, s) {
+			return []string{fmt.Sprintf("%s: value %q is not in enum %v", path, s, node.Enum)}
+		}
+		return nil
+	case "boolean":
+		if _, ok := val.(bool); !ok {
+			return []string{fmt.Sprintf("%s: expected boolean, got %T", path, val)}
+		}
+		return nil
+	case "integer":
+		f, ok := val.(float64)
+		if !ok || math.Trunc(f) != f {
+			return []string{fmt.Sprintf("%s: expected integer, got %v (%T)", path, val, val)}
+		}
+		return nil
+	case "number":
+		if _, ok := val.(float64); !ok {
+			return []string{fmt.Sprintf("%s: expected number, got %T", path, val)}
+		}
+		return nil
+	case "array":
+		arr, ok := val.([]any)
+		if !ok {
+			return []string{fmt.Sprintf("%s: expected array, got %T", path, val)}
+		}
+		if node.Items == nil {
+			return nil
+		}
+		var errs []string
+		for i, elem := range arr {
+			errs = append(errs, validateJSONAgainstSchema(*node.Items, elem, fmt.Sprintf("%s[%d]", path, i))...)
+		}
+		return errs
+	case "map":
+		m, ok := val.(map[string]any)
+		if !ok {
+			return []string{fmt.Sprintf("%s: expected object/map, got %T", path, val)}
+		}
+		if node.Items == nil {
+			return nil
+		}
+		var errs []string
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			errs = append(errs, validateJSONAgainstSchema(*node.Items, m[k], path+"."+k)...)
+		}
+		return errs
+	case "object":
+		m, ok := val.(map[string]any)
+		if !ok {
+			return []string{fmt.Sprintf("%s: expected object, got %T", path, val)}
+		}
+		var errs []string
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fieldSchema, declared := node.Fields[k]
+			if !declared {
+				errs = append(errs, fmt.Sprintf("%s: undeclared key %q", path, k))
+				continue
+			}
+			errs = append(errs, validateJSONAgainstSchema(fieldSchema, m[k], path+"."+k)...)
+		}
+		fieldNames := make([]string, 0, len(node.Fields))
+		for name := range node.Fields {
+			fieldNames = append(fieldNames, name)
+		}
+		sort.Strings(fieldNames)
+		for _, name := range fieldNames {
+			if node.Fields[name].Required {
+				if _, present := m[name]; !present {
+					errs = append(errs, fmt.Sprintf("%s: missing required field %q", path, name))
+				}
+			}
+		}
+		return errs
+	default:
+		return []string{fmt.Sprintf("%s: unsupported schema type %q", path, node.Type)}
+	}
+}
+
+// validateServeHostPlaneDoc validates every fenced JSON block in a host-plane
+// doc against contracts/serve.ops.schema.json and checks hello.ops against the
+// schema's always-served ops and default CLI modules.
+func validateServeHostPlaneDoc(docBody string, schema serveOpsSchema, defaultOptionalOps []string) (int, []string) {
+	blocks := jsonBlocks(docBody)
+	var errs []string
+	reqOpsByID := map[string]string{}
+
+	allDeclaredOps := map[string]bool{}
+	for _, op := range schema.Ops.Always {
+		allDeclaredOps[op] = true
+	}
+	for _, op := range schema.Ops.Optional {
+		allDeclaredOps[op] = true
+	}
+
+	reqSchema := schema.Types["Request"]
+	respSchema := schema.Types["Response"]
+
+	for _, blk := range blocks {
+		loc := fmt.Sprintf("docs/SERVE_HOST_PLANE.md:%d", blk.Line)
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(blk.Body), &obj); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: invalid JSON: %v", loc, err))
+			continue
+		}
+
+		_, hasOp := obj["op"]
+		_, hasOK := obj["ok"]
+		switch {
+		case hasOp:
+			errs = append(errs, validateJSONAgainstSchema(reqSchema, obj, loc+" (Request)")...)
+			op, _ := obj["op"].(string)
+			id, _ := obj["id"].(string)
+			if id != "" && op != "" {
+				reqOpsByID[id] = op
+			}
+			spec, known := schema.Operations[op]
+			if !known {
+				errs = append(errs, fmt.Sprintf("%s: op %q is not declared in contracts/serve.ops.schema.json", loc, op))
+				continue
+			}
+			if spec.Params != "" {
+				paramsSchema, ok := schema.Types[spec.Params]
+				if !ok {
+					errs = append(errs, fmt.Sprintf("%s: schema type %q for op %q params not found", loc, spec.Params, op))
+					continue
+				}
+				paramsVal, hasParams := obj["params"]
+				if !hasParams {
+					if hasRequiredField(paramsSchema) {
+						errs = append(errs, fmt.Sprintf("%s (%s): missing required \"params\" object (%s has required fields)", loc, op, spec.Params))
+					}
+					continue
+				}
+				errs = append(errs, validateJSONAgainstSchema(paramsSchema, paramsVal, fmt.Sprintf("%s (%s params)", loc, op))...)
+			}
+		case hasOK:
+			errs = append(errs, validateJSONAgainstSchema(respSchema, obj, loc+" (Response)")...)
+			id, _ := obj["id"].(string)
+			op, matched := reqOpsByID[id]
+			if !matched {
+				errs = append(errs, fmt.Sprintf("%s: response id %q has no preceding request example", loc, id))
+				continue
+			}
+			spec, known := schema.Operations[op]
+			if !known {
+				continue
+			}
+			okVal, _ := obj["ok"].(bool)
+			if !okVal || spec.Result == "" || spec.Result == "RawJSON" {
+				continue
+			}
+			resultSchema, ok := schema.Types[spec.Result]
+			if !ok {
+				errs = append(errs, fmt.Sprintf("%s: schema type %q for op %q result not found", loc, spec.Result, op))
+				continue
+			}
+			resultVal, hasResult := obj["result"]
+			if !hasResult {
+				errs = append(errs, fmt.Sprintf("%s (%s): ok response is missing \"result\"", loc, op))
+				continue
+			}
+			errs = append(errs, validateJSONAgainstSchema(resultSchema, resultVal, fmt.Sprintf("%s (%s result)", loc, op))...)
+
+			if op == "hello" {
+				if resMap, ok := resultVal.(map[string]any); ok {
+					if rawOps, ok := resMap["ops"].([]any); ok {
+						seenOps := map[string]bool{}
+						docOps := make([]string, 0, len(rawOps))
+						for _, raw := range rawOps {
+							name, ok := raw.(string)
+							if !ok {
+								continue
+							}
+							if seenOps[name] {
+								errs = append(errs, fmt.Sprintf("%s (hello.ops): duplicate op %q", loc, name))
+							}
+							seenOps[name] = true
+							docOps = append(docOps, name)
+							if !allDeclaredOps[name] {
+								errs = append(errs, fmt.Sprintf("%s (hello.ops): undeclared op %q", loc, name))
+							}
+						}
+						if !slices.IsSorted(docOps) {
+							errs = append(errs, fmt.Sprintf("%s (hello.ops): ops list is not sorted alphabetically", loc))
+						}
+						for _, reqOp := range schema.Ops.Always {
+							if !seenOps[reqOp] {
+								errs = append(errs, fmt.Sprintf("%s (hello.ops): missing always-served op %q", loc, reqOp))
+							}
+						}
+						for _, reqOp := range defaultOptionalOps {
+							if !seenOps[reqOp] {
+								errs = append(errs, fmt.Sprintf("%s (hello.ops): missing default-registered op %q", loc, reqOp))
+							}
+						}
+					}
+				}
+			}
+		default:
+			errs = append(errs, fmt.Sprintf("%s: JSON block is neither a Request (missing \"op\") nor a Response (missing \"ok\")", loc))
+		}
+	}
+	return len(blocks), errs
+}
+
+// TestServeHostPlaneExamplesMatchSchema pins every fenced JSON request and
+// response example in docs/SERVE_HOST_PLANE.md to contracts/serve.ops.schema.json
+// and checks hello.ops against always-served ops and default CLI modules.
+func TestServeHostPlaneExamplesMatchSchema(t *testing.T) {
+	rawSchema := readDoc(t, filepath.Join(docRoot, "contracts", "serve.ops.schema.json"))
+	var schema serveOpsSchema
+	if err := json.Unmarshal([]byte(rawSchema), &schema); err != nil {
+		t.Fatalf("parsing contracts/serve.ops.schema.json: %v", err)
+	}
+	if len(schema.Operations) < 10 || len(schema.Types) < 10 {
+		t.Fatalf("contracts/serve.ops.schema.json loaded only %d operations and %d types", len(schema.Operations), len(schema.Types))
+	}
+
+	var defaultOptionalOps []string
+	serveCmd := readDoc(t, filepath.Join(docRoot, "manvi", "cmd", "manvi", "serve.go"))
+	if strings.Contains(serveCmd, "serve.HarnessModule{") {
+		defaultOptionalOps = append(defaultOptionalOps, "harness.resolve")
+	}
+
+	docBody := readDoc(t, filepath.Join(docRoot, "docs", "SERVE_HOST_PLANE.md"))
+	checked, errs := validateServeHostPlaneDoc(docBody, schema, defaultOptionalOps)
+	if checked < 10 {
+		t.Fatalf("only %d JSON blocks found in docs/SERVE_HOST_PLANE.md; this check examined almost nothing", checked)
+	}
+	for _, err := range errs {
+		t.Error(err)
+	}
+
+	t.Run("rejects_missing_required_field_and_undeclared_top_level_task_id", func(t *testing.T) {
+		drifted := "```json\n" +
+			`{"id":"r1","op":"policy.check.file","params":{"path":"a.go","task_id":"TASK-1"}}` +
+			"\n```\n"
+		_, got := validateServeHostPlaneDoc(drifted, schema, nil)
+		joined := strings.Join(got, "\n")
+		if !strings.Contains(joined, `missing required field "root"`) {
+			t.Errorf("expected missing required field \"root\", got: %v", got)
+		}
+		if !strings.Contains(joined, `undeclared key "task_id"`) {
+			t.Errorf("expected undeclared key \"task_id\", got: %v", got)
+		}
+	})
+
+	t.Run("rejects_fabricated_policy_decision_keys", func(t *testing.T) {
+		drifted := "```json\n" +
+			`{"id":"r2","op":"policy.check.file","params":{"root":"/abs/repo","path":"a.go"}}` +
+			"\n```\n```json\n" +
+			`{"id":"r2","ok":true,"result":{"decision":"allow","outcome":"ok","action":"allow","rule":"","severity":"none","reason":"ok","target":"a.go"}}` +
+			"\n```\n"
+		_, got := validateServeHostPlaneDoc(drifted, schema, nil)
+		joined := strings.Join(got, "\n")
+		if !strings.Contains(joined, `undeclared key "decision"`) {
+			t.Errorf("expected undeclared key \"decision\", got: %v", got)
+		}
+		if !strings.Contains(joined, `undeclared key "outcome"`) {
+			t.Errorf("expected undeclared key \"outcome\", got: %v", got)
+		}
+	})
+
+	t.Run("rejects_stale_hello_without_params_or_missing_ops", func(t *testing.T) {
+		drifted := "```json\n" +
+			`{"id":"r3","op":"hello"}` +
+			"\n```\n```json\n" +
+			`{"id":"r3","ok":true,"result":{"protocol":1,"posture":"host","ops":["hello"]}}` +
+			"\n```\n"
+		_, got := validateServeHostPlaneDoc(drifted, schema, defaultOptionalOps)
+		joined := strings.Join(got, "\n")
+		if !strings.Contains(joined, `missing required "params" object`) {
+			t.Errorf("expected missing required params error, got: %v", got)
+		}
+		if !strings.Contains(joined, `missing required field "hard_rules"`) {
+			t.Errorf("expected missing required field \"hard_rules\", got: %v", got)
+		}
+		if !strings.Contains(joined, `missing always-served op "policy.check.file"`) {
+			t.Errorf("expected missing always-served op error, got: %v", got)
+		}
+	})
+
+	t.Logf("validated %d JSON examples in docs/SERVE_HOST_PLANE.md against contracts/serve.ops.schema.json", checked)
 }

@@ -33,7 +33,7 @@ func TestManagedFactoryStartsExactlyTheAdvertisedAdapterSet(t *testing.T) {
 	// the first `}` inside is an `if err != nil` arm, and stopping there read
 	// only the first case, which is exactly the blind spot being tested for.
 	factory := regexp.
-		MustCompile(`(?s)NewManagedRunner\(client, func\(.*?switch options\.Provider \{(.*?)\n\t+default:`).
+		MustCompile(`(?s)managedFactory := func\(.*?switch options\.Provider \{(.*?)\n\t+default:`).
 		FindSubmatch(source)
 	if factory == nil {
 		t.Fatal("the managed factory no longer routes with a `switch options.Provider` closed by a `default:` " +

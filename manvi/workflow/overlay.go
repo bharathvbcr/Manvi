@@ -62,8 +62,15 @@ func (o Overlay) validate() error {
 	return nil
 }
 
+func effectiveApprovalRetries(l Limits) int {
+	if l.MaxApprovalRetries > 0 {
+		return l.MaxApprovalRetries
+	}
+	return l.ObservationAttempts
+}
+
 func validateLimits(l Limits) error {
-	if l.MaxActions < 1 || l.MaxActions > 1000 || l.ActiveSeconds < 1 || l.ActiveSeconds > 3600 || l.ObservationAttempts < 1 || l.ObservationAttempts > 5 || l.InterventionSeconds < 1 || l.InterventionSeconds > 3600 {
+	if l.MaxActions < 1 || l.MaxActions > 1000 || l.ActiveSeconds < 1 || l.ActiveSeconds > 3600 || l.ObservationAttempts < 1 || l.ObservationAttempts > 5 || l.InterventionSeconds < 1 || l.InterventionSeconds > 3600 || l.MaxApprovalRetries < 0 || l.MaxApprovalRetries > 5 {
 		return errors.New("limits are missing or outside supported bounds")
 	}
 	return nil
@@ -113,7 +120,7 @@ func narrowLimits(base, over Limits) (Limits, error) {
 	if err := validateLimits(over); err != nil {
 		return Limits{}, err
 	}
-	if over.MaxActions > base.MaxActions || over.ActiveSeconds > base.ActiveSeconds || over.ObservationAttempts > base.ObservationAttempts || over.InterventionSeconds > base.InterventionSeconds {
+	if over.MaxActions > base.MaxActions || over.ActiveSeconds > base.ActiveSeconds || over.ObservationAttempts > base.ObservationAttempts || over.InterventionSeconds > base.InterventionSeconds || effectiveApprovalRetries(over) > effectiveApprovalRetries(base) {
 		return Limits{}, errors.New("overlay limits widen base budgets")
 	}
 	return over, nil
