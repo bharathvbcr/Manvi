@@ -44,6 +44,7 @@ func SetStderrSink(w io.Writer) (restore func()) {
 
 const maxResponseBytes = 20 << 20
 const maxRequestBytes = 256 << 10
+const cancelTimeout = 2 * time.Second
 
 type Bounds struct {
 	X      float64 `json:"x"`
@@ -317,12 +318,20 @@ func (c *Client) Close() error {
 // request is written leaves the client usable. Once any of it may have reached
 // the broker, a cancel retires the broker, and every later call fails with that
 // cause, unless the op is in readOnlyOps and the request was written whole: a
-// slow observe then costs one call, not the run.
+// slow observe then costs one call, not the run (after sending a bounded cancel
+// for read-only worker ops, or retiring the broker if that cancel fails).
 func (c *Client) Call(ctx context.Context, op string, session *Session, payload json.RawMessage) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	id := fmt.Sprintf("request-%d", c.next.Add(1))
+	return c.call(ctx, id, op, session, payload)
+}
+
+func (c *Client) call(ctx context.Context, id, op string, session *Session, payload json.RawMessage) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	req := request{ID: id, Op: op, Payload: payload}
 	if len(payload) == 0 {
 		req.Payload = json.RawMessage(`{}`)
@@ -388,11 +397,11 @@ func (c *Client) Call(ctx context.Context, op string, session *Session, payload 
 	if writeErr != nil {
 		return nil, errors.Join(writeErr, c.stop(writeErr))
 	}
-	return c.awaitReply(ctx, op, ch)
+	return c.awaitReply(ctx, id, op, session, ch)
 }
 
 // awaitReply waits for the reply to a request that has been written whole.
-func (c *Client) awaitReply(ctx context.Context, op string, ch <-chan pendingResult) (json.RawMessage, error) {
+func (c *Client) awaitReply(ctx context.Context, id, op string, session *Session, ch <-chan pendingResult) (json.RawMessage, error) {
 	select {
 	case result := <-ch:
 		return result.unwrap()
@@ -407,10 +416,18 @@ func (c *Client) awaitReply(ctx context.Context, op string, ch <-chan pendingRes
 	default:
 	}
 	if readOnlyOps[op] {
-		// Nothing was asked of the desktop, so there is nothing to stop. Call's
-		// deferred delete drops the pending entry, read discards a reply that has
-		// no waiting call, and request ids are never reused, so a late reply cannot
-		// reach a newer call.
+		if cancellableReadOnlyOps[op] {
+			// Drop the abandoned request's pending slot before issuing cancel so a
+			// late or cancelled reply is discarded and the queue cannot deadlock at
+			// capacity. If cancel itself fails or times out, fail closed and retire
+			// the broker.
+			c.mu.Lock()
+			delete(c.pending, id)
+			c.mu.Unlock()
+			if err := c.cancelReadOnly(ctx, id, session); err != nil {
+				return nil, errors.Join(ctx.Err(), c.stop(err))
+			}
+		}
 		return nil, ctx.Err()
 	}
 	// The broker has the request and may act on it: a click, a keystroke or a
@@ -420,22 +437,54 @@ func (c *Client) awaitReply(ctx context.Context, op string, ch <-chan pendingRes
 	return nil, errors.Join(ctx.Err(), c.stop(ctx.Err()))
 }
 
+func (c *Client) cancelReadOnly(ctx context.Context, targetID string, session *Session) error {
+	cancelCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
+	defer stop()
+	payload, err := json.Marshal(struct {
+		RequestID string `json:"request_id"`
+	}{RequestID: targetID})
+	if err != nil {
+		return err
+	}
+	_, err = c.call(cancelCtx, "cancel-"+targetID, "cancel", session, payload)
+	return err
+}
+
 // readOnlyOps are the operations whose cancellation after the request was
 // written needs no retirement of the broker: they only read, or only make the
 // broker safer. Anything not listed is treated as able to act, so a new
 // operation fails closed.
 //
-//	probe, observe, resolve  read the desktop or the broker's state.
-//	pause                    fences actions; a late pause leaves later actions
-//	                         refused on a stale epoch, never performed.
-//	detach                   ends the session; a late detach performs no input.
+//	probe, observe, resolve, resolve_target  read the desktop or the broker's state;
+//	                                         cancelling them sends a bounded cancel
+//	                                         request so orphaned helpers stop immediately.
+//	pause                                    fences actions; a late pause leaves later
+//	                                         actions refused on a stale epoch, never performed.
+//	detach                                   ends the session; a late detach performs no input.
 //
 // Retired on cancel: act and human_act (input), approve (grants authority to
 // act), attach (it may focus the window, and an uncertain attachment must not be
 // reused, see AttachFocusedReady), focus (it moves keyboard focus, which decides
 // where a following keystroke lands) and resume (it lifts the fence a pause or a
 // person put up).
-var readOnlyOps = map[string]bool{"probe": true, "observe": true, "resolve": true, "pause": true, "detach": true}
+var readOnlyOps = map[string]bool{
+	"probe":          true,
+	"observe":        true,
+	"resolve":        true,
+	"resolve_target": true,
+	"pause":          true,
+	"detach":         true,
+}
+
+// cancellableReadOnlyOps are read-only operations that may have an in-flight
+// broker helper process and therefore send a bounded cancel request on
+// post-write cancellation.
+var cancellableReadOnlyOps = map[string]bool{
+	"probe":          true,
+	"observe":        true,
+	"resolve":        true,
+	"resolve_target": true,
+}
 
 // unwrap turns a broker reply into Call's results, refusing replies that
 // contradict themselves.
