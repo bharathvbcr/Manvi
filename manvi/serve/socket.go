@@ -341,6 +341,10 @@ func (s *SocketServer) OwnerID() string { return s.owner }
 func (s *SocketServer) Status() ServeStatusResult { return s.status(true) }
 
 func (s *SocketServer) status(controller bool) ServeStatusResult {
+	posture := s.opts.Posture
+	if posture == "" {
+		posture = PostureHost
+	}
 	return ServeStatusResult{
 		Protocol:   ProtocolVersion,
 		OwnerID:    s.owner,
@@ -348,6 +352,8 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 		Controller: controller,
 		Jobs:       s.cfg.Managed.Jobs(),
 		IdleExitMS: s.cfg.IdleExit.Milliseconds(),
+		HardRules:  s.opts.HardRules,
+		Posture:    string(posture),
 	}
 }
 

@@ -49,7 +49,7 @@ func TestServeFenceHoldsForEveryArgumentWriter(t *testing.T) {
 		for _, class := range classes {
 			command := strings.ReplaceAll(template, "TARGET", class.target)
 			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
-				Command: command, Root: root, Scope: gitPulseScope(),
+				Command: command, Root: root, Scope: gitPulseScope(), EnforceAllowlist: boolPtr(false),
 			}))[0])
 			if class.deny {
 				if d.Action != policy.Deny || d.Rule != class.rule || d.Severity != policy.SeverityOf(class.rule) {
@@ -79,7 +79,7 @@ func TestServeFenceRefusesWritesItCannotJudgeOnlyUnderAScope(t *testing.T) {
 		"find docs -delete",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
-			Command: command, Root: root, Scope: gitPulseScope(),
+			Command: command, Root: root, Scope: gitPulseScope(), EnforceAllowlist: boolPtr(false),
 		}))[0])
 		if d.Action != policy.Deny || d.Rule != policy.RuleCommandSubstitution || !strings.Contains(d.Reason, "declared scope") {
 			t.Errorf("%q with a scope = %s/%s (%s), want a command.substitution refusal naming the scope",

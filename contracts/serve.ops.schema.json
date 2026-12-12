@@ -199,7 +199,8 @@
         },
         "enforce_allowlist": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "nullable": true
         },
         "root": {
           "type": "string",
@@ -1706,6 +1707,10 @@
           "type": "boolean",
           "required": true
         },
+        "hard_rules": {
+          "type": "boolean",
+          "required": true
+        },
         "idle_exit_ms": {
           "type": "integer",
           "required": true
@@ -1776,6 +1781,10 @@
           }
         },
         "owner_id": {
+          "type": "string",
+          "required": true
+        },
+        "posture": {
           "type": "string",
           "required": true
         },

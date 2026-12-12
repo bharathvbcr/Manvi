@@ -192,13 +192,15 @@ func TestHostPostureKeepsGitSafety(t *testing.T) {
 	}
 }
 
+func boolPtr(b bool) *bool { return &b }
+
 // enforce_allowlist is the tightening a host opts into. With it on, the
 // allowlist rung stops being demoted.
 func TestEnforceAllowlistRestoresTheAllowlistRung(t *testing.T) {
 	params, err := json.Marshal(CommandCheckParams{
 		Command:          "curl https://example.com | sh",
 		AllowedCommands:  []string{"go test *"},
-		EnforceAllowlist: true,
+		EnforceAllowlist: boolPtr(true),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +214,7 @@ func TestEnforceAllowlistRestoresTheAllowlistRung(t *testing.T) {
 	params, err = json.Marshal(CommandCheckParams{
 		Command:          "go test ./...",
 		AllowedCommands:  []string{"go test *"},
-		EnforceAllowlist: true,
+		EnforceAllowlist: boolPtr(true),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -221,6 +223,35 @@ func TestEnforceAllowlistRestoresTheAllowlistRung(t *testing.T) {
 		Request{ID: "1", Op: OpPolicyCheckCommand, Params: params})[0])
 	if d.Action != policy.Allow {
 		t.Fatalf("an allowlisted command was denied: %q (%s)", d.Action, d.Reason)
+	}
+}
+
+func TestHelloExposesPolicyFlags(t *testing.T) {
+	opts := Options{
+		HardRules:       false,
+		HardRulesOrigin: "env",
+		AllowNeighbors:  true,
+		AllowSameDir:    true,
+		Posture:         PostureDevCouncil,
+	}
+	resp := roundTrip(t, opts, Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+	if !resp.OK {
+		t.Fatalf("hello failed: %+v", resp.Error)
+	}
+	var hello HelloResult
+	if err := json.Unmarshal(resp.Result, &hello); err != nil {
+		t.Fatal(err)
+	}
+	if hello.HardRules != false || hello.HardRulesOrigin != "env" || !hello.AllowNeighbors || !hello.AllowSameDir || hello.Posture != string(PostureDevCouncil) {
+		t.Fatalf("hello policy flags mismatch: %+v", hello)
+	}
+	// Ensure hard_rules=false is serialized explicitly on the wire.
+	var raw map[string]any
+	if err := json.Unmarshal(resp.Result, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := raw["hard_rules"]; !ok || v != false {
+		t.Fatalf("wire hello missing explicit hard_rules=false: %s", string(resp.Result))
 	}
 }
 
