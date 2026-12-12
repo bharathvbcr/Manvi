@@ -152,6 +152,11 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		if valErr != nil {
 			return tools.Errorf("%v", valErr)
 		}
+		if (q.Kind == devmapext.QuerySkeleton || q.Kind == devmapext.QueryPreview) && q.File != "" {
+			if rule := r.readRefusal(q.File); rule != "" {
+				return tools.Errorf("refusing %s on %s: it is withheld by %s%s", q.Kind, q.File, rule, withheldRemedy(rule))
+			}
+		}
 		res, err = runExtendedCodeCLI(ctx, client, q)
 		if err != nil {
 			return unavailable("code graph "+args.Kind, err)
@@ -398,7 +403,7 @@ func runExtendedCodeCLI(ctx context.Context, client *devmap.Client, q devmapext.
 // source), so it is content: an unresolved_namesakes site names its file in
 // source_file. evidence.source shares a name with source and is provenance;
 // resolutionSources below lets it through.
-var sourceKeys = []string{"source", "source_span", "source_indent", "signature", "value", "receiver"}
+var sourceKeys = []string{"source", "source_span", "source_indent", "signature", "value", "receiver", "was"}
 
 // resolutionSources are the values of devmap's ResolutionSource
 // (devmap-resolve model.rs), which an edge's evidence object carries under
@@ -435,14 +440,21 @@ func withholdGraphSources(raw []byte, refuse func(string) string) ([]byte, graph
 func walkGraphTree(root any, refuse func(string) string, redact bool) (graphWithheld, []map[string]any) {
 	var withheld graphWithheld
 	var envelopes []map[string]any
-	var walk func(v any, parent string)
-	walk = func(v any, parent string) {
+	var walk func(v any, parent, inheritedPath string)
+	walk = func(v any, parent, inheritedPath string) {
 		switch node := v.(type) {
 		case map[string]any:
+			effectivePath := ""
 			if redact {
 				// Judged first, from the object as devmap wrote it: nothing below
-				// may have touched a path key before the gate reads it.
-				path := nodePath(node)
+				// may have touched a path key before the gate reads it. A child's
+				// own path key overrides any inherited ancestor path; an edge's
+				// evidence object never inherits the edge's source_file so a
+				// non-enum evidence.source cannot pass as attributed text.
+				effectivePath = nodePath(node)
+				if effectivePath == "" && parent != "evidence" {
+					effectivePath = inheritedPath
+				}
 				for _, key := range sourceKeys {
 					value, ok := node[key].(string)
 					if !ok {
@@ -452,8 +464,8 @@ func walkGraphTree(root any, refuse func(string) string, redact bool) (graphWith
 						continue
 					}
 					rule := "source not attributable to a file"
-					if path != "" {
-						rule = refuse(path)
+					if effectivePath != "" {
+						rule = refuse(effectivePath)
 					}
 					if rule != "" {
 						delete(node, key)
@@ -478,15 +490,15 @@ func walkGraphTree(root any, refuse func(string) string, redact bool) (graphWith
 				envelopes = append(envelopes, node)
 			}
 			for name, child := range node {
-				walk(child, name)
+				walk(child, name, effectivePath)
 			}
 		case []any:
 			for _, child := range node {
-				walk(child, parent)
+				walk(child, parent, inheritedPath)
 			}
 		}
 	}
-	walk(root, "")
+	walk(root, "", "")
 	return withheld, envelopes
 }
 
@@ -560,9 +572,10 @@ func withholdProse(v any) (any, int) {
 }
 
 // pathKeys are the keys under which an envelope object names its file:
-// file_path, path, and source_file (an unresolved call site). The gate reads a
-// path from these, so no redaction may rewrite their values.
-var pathKeys = []string{"file_path", "path", "source_file"}
+// file_path, path, source_file (an unresolved call site), and file (a skeleton
+// report). The gate reads a path from these, so no redaction may rewrite their
+// values.
+var pathKeys = []string{"file_path", "path", "source_file", "file"}
 
 func isPathKey(key string) bool { return slices.Contains(pathKeys, key) }
 
