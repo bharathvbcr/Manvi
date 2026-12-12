@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -80,11 +82,22 @@ type batchSlot struct {
 	result  tools.Result
 }
 
+// decodeStrictArgs decodes a tool call's JSON arguments into dst, requiring a
+// single JSON object with no unknown fields, no duplicate keys, and no trailing
+// tokens. Rejects empty, null, and non-object payloads.
+func decodeStrictArgs(raw []byte, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("arguments must be a JSON object")
+	}
+	return json.Unmarshal(trimmed, dst, json.RejectUnknownMembers(true))
+}
+
 func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
 	var args struct {
 		Calls []batchItem `json:"calls"`
 	}
-	if err := json.Unmarshal(call.Arguments, &args); err != nil {
+	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
 		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {

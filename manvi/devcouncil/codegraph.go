@@ -113,6 +113,9 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.Kind) == "" {
+		return tools.Errorf("kind is required")
+	}
 	client, err := r.navigator()
 	if err != nil {
 		return unavailable("code graph", err)
