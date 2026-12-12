@@ -30,7 +30,22 @@ type Dashboard struct {
 	// layout — two copies of the same arithmetic are how a click lands on
 	// the row beside the one under the pointer, and the recomputed copy is
 	// the one that goes stale.
-	rows []render.Rect
+	rows    []render.Rect
+	preview dashboardPreviewCache
+}
+
+type dashboardPreviewCache struct {
+	sessionID   string
+	entryCount  int
+	dropped     int
+	lastEntry   *Entry
+	lastTextLen int
+	lastResult  *Entry
+	width       int
+	theme       string
+	limit       int
+	lines       []render.Line
+	valid       bool
 }
 
 // Clamp keeps the selection inside the list.
@@ -64,6 +79,7 @@ func (d *Dashboard) Select(i int) { d.sel = i }
 func (d *Dashboard) Invalidate() {
 	d.rows = nil
 	d.hover = 0
+	d.preview = dashboardPreviewCache{}
 }
 
 // Page moves the highlight by a screenful of rows, for pgup/pgdn. The page is
@@ -427,7 +443,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 			lines = append(lines, render.Line{})
 		}
 		lines = append(lines, render.Styled("Recent Transcript", th.Strong()))
-		rows := recentTranscriptLines(v, th, pane.W, 8)
+		rows := d.cachedRecentTranscriptLines(v, th, pane.W, 8)
 		if len(rows) == 0 {
 			lines = append(lines, render.Styled("No transcript activity yet.", th.Subtle()))
 		} else {
@@ -440,20 +456,71 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 }
 
-func recentTranscriptLines(v *AgentView, th Theme, width, limit int) []render.Line {
-	if v == nil || v.Scroll == nil || limit <= 0 {
+func (d *Dashboard) cachedRecentTranscriptLines(v *AgentView, th Theme, width, limit int) []render.Line {
+	if v == nil || v.Scroll == nil || width <= 0 || limit <= 0 {
 		return nil
 	}
-	refs := v.Scroll.rows(th, width)
-	var nonGap []render.Line
-	for _, ref := range refs {
-		if ref.gap && len(ref.line) == 0 {
+	entries := v.Scroll.Entries()
+	var last *Entry
+	var lastTextLen int
+	var lastResult *Entry
+	if n := len(entries); n > 0 {
+		last = entries[n-1]
+		lastTextLen = last.Body.Len()
+		lastResult = last.result
+	}
+	dropped := v.Scroll.Dropped()
+	c := &d.preview
+	if c.valid &&
+		c.sessionID == v.ID &&
+		c.entryCount == len(entries) &&
+		c.dropped == dropped &&
+		c.lastEntry == last &&
+		c.lastTextLen == lastTextLen &&
+		c.lastResult == lastResult &&
+		c.width == width &&
+		c.theme == th.Name &&
+		c.limit == limit {
+		return c.lines
+	}
+	lines := recentTranscriptLines(v, th, width, limit)
+	*c = dashboardPreviewCache{
+		sessionID:   v.ID,
+		entryCount:  len(entries),
+		dropped:     dropped,
+		lastEntry:   last,
+		lastTextLen: lastTextLen,
+		lastResult:  lastResult,
+		width:       width,
+		theme:       th.Name,
+		limit:       limit,
+		lines:       lines,
+		valid:       true,
+	}
+	return lines
+}
+
+func recentTranscriptLines(v *AgentView, th Theme, width, limit int) []render.Line {
+	if v == nil || v.Scroll == nil || width <= 0 || limit <= 0 {
+		return nil
+	}
+	entries := v.Scroll.Entries()
+	collected := make([]render.Line, 0, limit)
+	for i := len(entries) - 1; i >= 0 && len(collected) < limit; i-- {
+		e := entries[i]
+		if e.absorbed {
 			continue
 		}
-		nonGap = append(nonGap, ref.line)
+		lines := e.linesAt(th, width)
+		for j := len(lines) - 1; j >= 0 && len(collected) < limit; j-- {
+			if len(lines[j]) == 0 {
+				continue
+			}
+			collected = append(collected, lines[j])
+		}
 	}
-	if len(nonGap) > limit {
-		nonGap = nonGap[len(nonGap)-limit:]
+	for l, r := 0, len(collected)-1; l < r; l, r = l+1, r-1 {
+		collected[l], collected[r] = collected[r], collected[l]
 	}
-	return nonGap
+	return collected
 }

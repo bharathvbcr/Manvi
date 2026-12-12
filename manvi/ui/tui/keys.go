@@ -210,6 +210,7 @@ var bindings = []Binding{
 	{Keys: []string{"["}, Cmd: CmdInspectorPrevTab, Ctx: CtxInspector, Label: "prev tab"},
 	{Keys: []string{"left", "h"}, Cmd: CmdInspectorStepPrev, Ctx: CtxInspector, Label: "prev step"},
 	{Keys: []string{"right", "l"}, Cmd: CmdInspectorStepNext, Ctx: CtxInspector, Label: "next step"},
+	{Keys: []string{"e", "enter"}, Cmd: CmdToggleFold, Ctx: CtxInspector, Label: "fold", Hint: true},
 	{Keys: []string{"y"}, Cmd: CmdCopy, Ctx: CtxInspector, Label: "copy", Hint: true},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxInspector, Label: "back to prompt", Hint: true},
 
@@ -513,21 +514,27 @@ func (a *App) key(binding string) []Effect {
 		return nil
 	case CmdInspectorStepPrev:
 		if v := a.Current(); v != nil && v.Inspector != nil {
+			entries := v.Scroll.Entries()
 			switch v.Inspector.Tab {
 			case TabThink:
-				v.Inspector.StepThought(-1, len(thoughtsOf(v.Scroll.Entries())))
+				v.Inspector.StepThought(-1, len(thoughtsOf(entries)))
+			case TabSteps:
+				v.Inspector.StepAgent(-1, len(stepSubagentsOf(entries)))
 			case TabDiffs:
-				v.Inspector.StepDiff(-1, len(inspectorEditsOf(v.Scroll.Entries())))
+				v.Inspector.StepDiff(-1, len(inspectorEditsOf(entries)))
 			}
 		}
 		return nil
 	case CmdInspectorStepNext:
 		if v := a.Current(); v != nil && v.Inspector != nil {
+			entries := v.Scroll.Entries()
 			switch v.Inspector.Tab {
 			case TabThink:
-				v.Inspector.StepThought(1, len(thoughtsOf(v.Scroll.Entries())))
+				v.Inspector.StepThought(1, len(thoughtsOf(entries)))
+			case TabSteps:
+				v.Inspector.StepAgent(1, len(stepSubagentsOf(entries)))
 			case TabDiffs:
-				v.Inspector.StepDiff(1, len(inspectorEditsOf(v.Scroll.Entries())))
+				v.Inspector.StepDiff(1, len(inspectorEditsOf(entries)))
 			}
 		}
 		return nil
@@ -666,6 +673,11 @@ func (a *App) key(binding string) []Effect {
 				return nil
 			case CmdPageDown:
 				v.Inspector.ScrollBy(10)
+				return nil
+			case CmdToggleFold:
+				if v.Inspector.Tab == TabSteps {
+					v.Inspector.ToggleFocusedAgent(v.Scroll.Entries())
+				}
 				return nil
 			}
 		}
