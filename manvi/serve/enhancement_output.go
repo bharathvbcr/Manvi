@@ -195,7 +195,10 @@ type completion struct {
 	// Text is the visible answer; Reasoning is kept apart and is never part of it.
 	Text, Reasoning string
 	Stop            llm.StopReason
-	Usage           llm.Usage
+	// Truncated is whether the output reached its cap, which a server may report
+	// under a normal stop reason; Stop alone cannot answer it.
+	Truncated bool
+	Usage     llm.Usage
 	// MaxTokens is the output bound the request carried.
 	MaxTokens int
 }
@@ -301,7 +304,7 @@ func (r *EnhancementRunner) complete(ctx context.Context, providerName, model, s
 	if err != nil {
 		return done, err
 	}
-	truncated := response.StopReason == llm.StopMaxTokens
+	truncated := llm.HitOutputCap(response.StopReason, response.Usage.OutputTokens, response.MaxTokensApplied)
 	if truncated && !limits.AllowTruncation {
 		return done, errors.New("model hit the output token limit before finishing the enhancement JSON; narrow the requested fields or raise the model output cap, then retry")
 	}
@@ -332,7 +335,7 @@ func (r *EnhancementRunner) complete(ctx context.Context, providerName, model, s
 		}
 	}
 	return completion{Capability: capability, Text: visible.String(), Reasoning: reasoning.String(),
-		Stop: response.StopReason, Usage: response.Usage, MaxTokens: maxTokens}, nil
+		Stop: response.StopReason, Truncated: truncated, Usage: response.Usage, MaxTokens: maxTokens}, nil
 }
 
 func enhancementProviderFailure(err error, model string) error {

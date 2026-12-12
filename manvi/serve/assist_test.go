@@ -141,6 +141,21 @@ func TestAssistReportsTruncationAtTheOutputCap(t *testing.T) {
 	}
 }
 
+// A local server may report a normal stop at the cap; the output count against
+// the applied bound is what shows the answer was cut.
+func TestAssistFlagsCapReachedUnderANormalStop(t *testing.T) {
+	env := newAssistEnv(t, func(_ context.Context, req llm.Request) (llm.Stream, error) {
+		return assistAnswer(req, llm.StopEndTurn, "a partial ans", "", llm.Usage{OutputTokens: req.MaxTokens}), nil
+	})
+	got, err := env.runner.Assist(t.Context(), assistParams("s", "u", 100), assistConfig)
+	if err != nil {
+		t.Fatalf("a capped answer is a result, not an error: %v", err)
+	}
+	if !got.Truncated {
+		t.Fatalf("an answer that used its whole output bound under stop %q was not flagged truncated: %+v", got.StopReason, *got)
+	}
+}
+
 func TestAssistRefusesWhatIsNotACompleteOrCappedAnswer(t *testing.T) {
 	for _, stop := range []llm.StopReason{llm.StopRefusal, llm.StopToolUse, llm.StopOther} {
 		env := newAssistEnv(t, func(_ context.Context, req llm.Request) (llm.Stream, error) {

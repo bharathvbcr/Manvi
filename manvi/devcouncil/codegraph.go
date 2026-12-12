@@ -435,14 +435,23 @@ func withholdGraphSources(raw []byte, refuse func(string) string) ([]byte, graph
 func walkGraphTree(root any, refuse func(string) string, redact bool) (graphWithheld, []map[string]any) {
 	var withheld graphWithheld
 	var envelopes []map[string]any
-	var walk func(v any, parent string)
-	walk = func(v any, parent string) {
+	var walk func(v any, parent, inheritedPath string)
+	walk = func(v any, parent, inheritedPath string) {
 		switch node := v.(type) {
 		case map[string]any:
+			// An object that names no file of its own belongs to the file its
+			// nearest enclosing object names (a SkeletonReport carries "file"
+			// once, and its items carry only their signatures). Evidence
+			// objects are the exception: their source is a resolution enum
+			// checked against a fixed set, and borrowing a path would let a
+			// non-enum value through on a readable file's say-so.
+			path := nodePath(node)
+			if path == "" && parent != "evidence" {
+				path = inheritedPath
+			}
 			if redact {
 				// Judged first, from the object as devmap wrote it: nothing below
 				// may have touched a path key before the gate reads it.
-				path := nodePath(node)
 				for _, key := range sourceKeys {
 					value, ok := node[key].(string)
 					if !ok {
@@ -478,15 +487,15 @@ func walkGraphTree(root any, refuse func(string) string, redact bool) (graphWith
 				envelopes = append(envelopes, node)
 			}
 			for name, child := range node {
-				walk(child, name)
+				walk(child, name, path)
 			}
 		case []any:
 			for _, child := range node {
-				walk(child, parent)
+				walk(child, parent, inheritedPath)
 			}
 		}
 	}
-	walk(root, "")
+	walk(root, "", "")
 	return withheld, envelopes
 }
 
@@ -560,9 +569,10 @@ func withholdProse(v any) (any, int) {
 }
 
 // pathKeys are the keys under which an envelope object names its file:
-// file_path, path, and source_file (an unresolved call site). The gate reads a
-// path from these, so no redaction may rewrite their values.
-var pathKeys = []string{"file_path", "path", "source_file"}
+// file_path, path, source_file (an unresolved call site), and file (a
+// SkeletonReport). The gate reads a path from these, so no redaction may
+// rewrite their values.
+var pathKeys = []string{"file_path", "path", "source_file", "file"}
 
 func isPathKey(key string) bool { return slices.Contains(pathKeys, key) }
 

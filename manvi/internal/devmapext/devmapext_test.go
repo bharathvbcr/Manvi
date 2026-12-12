@@ -3,6 +3,7 @@ package devmapext
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -142,6 +143,129 @@ func TestRunEnforcesBoundsAndProcessGroupTimeout(t *testing.T) {
 		}
 		if elapsed > 3*time.Second {
 			t.Fatalf("timeout took %s, expected prompt process-group kill", elapsed)
+		}
+	})
+}
+
+func TestValidateStatus(t *testing.T) {
+	ready := func() *devmap.Status {
+		return &devmap.Status{
+			HostContractVersion: 1, SchemaRelation: "current", ReaderReady: true, QueryReady: true,
+			DBPath: "/tmp/index.db", GenerationID: 7, Capabilities: map[string]any{"explore": true},
+		}
+	}
+	if err := ValidateStatus(ready(), string(QuerySkeleton)); err != nil {
+		t.Fatalf("ready status with an absent capability key rejected: %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*devmap.Status)
+	}{
+		{"wrong contract version", func(s *devmap.Status) { s.HostContractVersion = 0 }},
+		{"reader not ready", func(s *devmap.Status) { s.ReaderReady = false }},
+		{"query not ready", func(s *devmap.Status) { s.QueryReady = false }},
+		{"blank db path", func(s *devmap.Status) { s.DBPath = "   " }},
+		{"non-positive generation", func(s *devmap.Status) { s.GenerationID = 0 }},
+		{"capability disabled", func(s *devmap.Status) { s.Capabilities[string(QuerySkeleton)] = false }},
+		{"capability not a bool", func(s *devmap.Status) { s.Capabilities[string(QuerySkeleton)] = "yes" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := ready()
+			tc.mutate(st)
+			if err := ValidateStatus(st, string(QuerySkeleton)); err == nil {
+				t.Fatalf("ValidateStatus accepted a status with %s", tc.name)
+			}
+		})
+	}
+	if err := ValidateStatus(nil, string(QuerySkeleton)); err == nil {
+		t.Fatal("ValidateStatus accepted a nil status")
+	}
+}
+
+// Run refuses to run on an index that is not ready, and refuses an answer
+// whose snapshot changed while the query ran.
+func TestRunQualifiesAgainstReadinessAndSnapshot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	status := func(db string, generation int, queryReady bool, extra string) string {
+		return fmt.Sprintf(`{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+			`"schema_relation":"current","reader_ready":true,"query_ready":%t,"db_path":"%s",`+
+			`"generation_id":%d,"is_fresh":true,"capabilities":{"explore":true%s}}`, queryReady, db, generation, extra)
+	}
+	// The first status read answers status1 and every later one status2; the
+	// stub records each subcommand it is asked for.
+	stub := func(t *testing.T, status1, status2 string) (*devmap.Client, string) {
+		t.Helper()
+		dir := t.TempDir()
+		calls := filepath.Join(dir, "calls")
+		seen := filepath.Join(dir, "status-seen")
+		files := map[string]string{"s1.json": status1, "s2.json": status2}
+		for name, content := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := "#!/bin/sh\n" +
+			"sub=\"$1\"\n" +
+			"if [ \"$1\" = \"--json\" ]; then sub=\"$2\"; fi\n" +
+			"echo \"$sub\" >> " + calls + "\n" +
+			"if [ \"$sub\" = \"status\" ]; then\n" +
+			"  if [ -f " + seen + " ]; then cat " + filepath.Join(dir, "s2.json") + "; else touch " + seen + "; cat " + filepath.Join(dir, "s1.json") + "; fi\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"printf '{\"routes\":[]}\\n'\n"
+		bin := filepath.Join(dir, "devmap")
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		return devmap.New(bin, dir), calls
+	}
+	ran := func(t *testing.T, calls string) bool {
+		t.Helper()
+		raw, _ := os.ReadFile(calls)
+		return strings.Contains(string(raw), "routes")
+	}
+
+	t.Run("unready index never runs the query", func(t *testing.T) {
+		st := status("db", 4, false, "")
+		c, calls := stub(t, st, st)
+		if _, err := Run(context.Background(), c, Query{Kind: QueryRoutes}); err == nil || !strings.Contains(err.Error(), "not ready") {
+			t.Fatalf("err = %v, want a not-ready refusal", err)
+		}
+		if ran(t, calls) {
+			t.Fatal("the query ran against an unready index")
+		}
+	})
+	t.Run("disabled capability never runs the query", func(t *testing.T) {
+		st := status("db", 4, true, `,"routes":false`)
+		c, calls := stub(t, st, st)
+		if _, err := Run(context.Background(), c, Query{Kind: QueryRoutes}); err == nil || !strings.Contains(err.Error(), "disabled") {
+			t.Fatalf("err = %v, want a disabled-capability refusal", err)
+		}
+		if ran(t, calls) {
+			t.Fatal("the query ran with its capability disabled")
+		}
+	})
+	t.Run("generation change during the query is refused", func(t *testing.T) {
+		c, _ := stub(t, status("db", 4, true, ""), status("db", 5, true, ""))
+		if _, err := Run(context.Background(), c, Query{Kind: QueryRoutes}); err == nil || !strings.Contains(err.Error(), "changed during") {
+			t.Fatalf("err = %v, want an index-changed refusal", err)
+		}
+	})
+	t.Run("database change during the query is refused", func(t *testing.T) {
+		c, _ := stub(t, status("db-a", 4, true, ""), status("db-b", 4, true, ""))
+		if _, err := Run(context.Background(), c, Query{Kind: QueryRoutes}); err == nil || !strings.Contains(err.Error(), "changed during") {
+			t.Fatalf("err = %v, want an index-changed refusal", err)
+		}
+	})
+	t.Run("stable ready index answers", func(t *testing.T) {
+		st := status("db", 4, true, "")
+		c, _ := stub(t, st, st)
+		res, err := Run(context.Background(), c, Query{Kind: QueryRoutes})
+		if err != nil || res.Index == nil || res.Index.GenerationID != 4 {
+			t.Fatalf("Run = (%+v, %v), want generation 4", res, err)
 		}
 	})
 }
