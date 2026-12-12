@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -639,24 +640,55 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 			OnIssue:               parentGate.OnIssue,
 			OnChange:              parentGate.OnChange,
 		}
+		// The artifact store and the MCP manager are rooted at the worktree too:
+		// inheriting the parent's would let a child write artifacts into, and
+		// start servers from, the parent checkout it was isolated from. A store
+		// the worktree's state directory refuses is carried as the refusal, so
+		// the child's artifact tools fail closed rather than falling back.
+		wtArtifacts, wtArtifactsErr := newArtifactStoreFor(wtRoot)
+		if wtArtifactsErr != nil {
+			wtArtifacts = nil
+		}
+		var wtMCP *mcp.Manager
+		if parentGate != nil && parentGate.Flags != nil {
+			var err error
+			wtMCP, err = buildMCP(parentGate.Flags, wtRoot)
+			if err != nil {
+				return childTurn{}, fmt.Errorf("sub-agent %q could not configure isolated worktree MCP: %w", req.Label, err)
+			}
+		} else {
+			wtMCP = mcp.NewDisabledManager(wtRoot, "no flag registry attached to worktree sub-agent")
+		}
 		wtMap := warmMapClient(wtRoot)
-		wtNative, err := cfg.native.ForWorktree(wtRoot, wtGate, wtMap, grepClient(wtRoot))
-		if err != nil {
+		closeWT := func() {
+			wtMCP.CloseAll()
 			_ = wtMap.Close()
+		}
+		wtNative, err := cfg.native.ForWorktree(devcouncil.WorktreeDeps{
+			Root:         wtRoot,
+			Gate:         wtGate,
+			Map:          wtMap,
+			Grep:         grepClient(wtRoot),
+			Artifacts:    wtArtifacts,
+			ArtifactsErr: wtArtifactsErr,
+			MCP:          wtMCP,
+		})
+		if err != nil {
+			closeWT()
 			return childTurn{}, fmt.Errorf("sub-agent %q could not build isolated worktree surface: %w", req.Label, err)
 		}
 		reRooted := cfg.registry.CloneEmpty()
 		if err := wtNative.Register(reRooted); err != nil {
-			_ = wtMap.Close()
+			closeWT()
 			return childTurn{}, fmt.Errorf("sub-agent %q could not register isolated worktree tools: %w", req.Label, err)
 		}
-		reRooted.MergeMissingFrom(cfg.registry)
+		reRooted.MergeMissingFromExcluding(cfg.registry, nativeToolNames(cfg.native))
 		reRooted = reRooted.Subset(func(t tools.Tool) bool {
 			return cfg.registry.Has(t.Schema.Name)
 		})
 		reRooted.CopyModeFrom(cfg.registry)
 		baseRegistry = reRooted
-		cleanup = func() { _ = wtMap.Close() }
+		cleanup = closeWT
 	}
 
 	registry := baseRegistry.Subset(floor)
@@ -1005,4 +1037,20 @@ func assembleSubAgentPrompt(parentPrompt, rolePrompt, verdictInstruction string)
 	}
 	text, report, _ := assembleSections(sources, 0)
 	return text, report
+}
+
+// nativeToolNames returns the full set of tool names in native's catalogue,
+// including conditionally registered tools like devcouncil_load_skill, so a
+// worktree child's filtered merge never pulls a parent-rooted native tool back
+// into the child registry.
+func nativeToolNames(native *devcouncil.Registry) map[string]bool {
+	if native == nil {
+		return nil
+	}
+	catalogue := native.Tools()
+	names := make(map[string]bool, len(catalogue))
+	for _, t := range catalogue {
+		names[t.Schema.Name] = true
+	}
+	return names
 }

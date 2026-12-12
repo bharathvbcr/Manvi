@@ -25,9 +25,13 @@ const (
 )
 
 // inspectorMinWidth is the narrowest terminal width that splits side-by-side
-// with the Inspector Drawer. Below this width, the drawer is hidden so the main
+// with the Inspector Drawer. Below this width (down to inspectorModalMinWidth),
+// the Inspector opens as a centered modal overlay instead, so the main
 // conversation never gets cramped.
-const inspectorMinWidth = 116
+const (
+	inspectorMinWidth      = 116
+	inspectorModalMinWidth = 28
+)
 
 // Inspector is the toggleable right-hand Adaptive Workbench drawer (Ctrl+B).
 //

@@ -879,6 +879,9 @@ type Event struct {
 // and put the type inside the JSON, and some terminate with a literal
 // "[DONE]" sentinel while others just close the stream.
 type SSE struct {
+	// ctx, when bound with WithContext, ends the stream the moment it is done,
+	// even while complete events are still buffered.
+	ctx    context.Context
 	reader *bufio.Reader
 	closer io.Closer
 	// Done is the sentinel payload that terminates the stream, e.g. "[DONE]".
@@ -1325,6 +1328,14 @@ func NewSSE(body io.ReadCloser, done string) *SSE {
 	return s
 }
 
+// WithContext binds ctx to the stream: once it is done, Next reports its error
+// instead of draining what was already buffered. A nil ctx leaves the stream
+// unbound. Call it before the first Next.
+func (s *SSE) WithContext(ctx context.Context) *SSE {
+	s.ctx = ctx
+	return s
+}
+
 // sseReaderSize is the read buffer behind every stream. See NewSSE.
 const sseReaderSize = 1 << 20
 
@@ -1512,6 +1523,13 @@ func (s *SSE) isDone(data []byte) bool {
 func (s *SSE) Next() (Event, error) {
 	if s.err != nil {
 		return Event{}, s.err
+	}
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			s.err = err
+			s.release()
+			return Event{}, err
+		}
 	}
 	event, err := s.next()
 	if s.err != nil {
@@ -1822,6 +1840,22 @@ func (c *Client) PostStream(
 			}
 			accepted, rejected := accept(resp)
 			if rejected == nil {
+				// The caller may have given up while accept read the response.
+				// Handing back a stream for a context that is already done would
+				// record the attempt as accepted and leave the cancellation to
+				// the first read.
+				if err := ctx.Err(); err != nil {
+					if accepted.Body != nil {
+						_ = accepted.Body.Close()
+					} else {
+						_ = resp.Body.Close()
+					}
+					failure = &Error{Provider: c.Provider, Attempts: attempt, Err: err, cancelled: true}
+					if accErr := c.finishAttempt(finish, resp, failure, attempt); accErr != nil {
+						return nil, accErr
+					}
+					return nil, failure
+				}
 				if err := c.finishAttempt(finish, resp, nil, attempt); err != nil {
 					if accepted.Body != nil {
 						_ = accepted.Body.Close()
