@@ -65,7 +65,7 @@ func (r *Registry) devTools() []tools.Tool {
 					". Read-only; needs no lease.",
 				`{"type":"object","properties":{"section":{"type":"string","enum":["status","gaps","check"],"description":"which project view to query (default: status)"},"task_id":{"type":"string","description":"with section=gaps, scope the gaps to one task"}},"additionalProperties":false}`),
 			ReadOnly: true,
-			Group:    tools.GroupCore,
+			Group:    tools.GroupDev,
 			Extended: true,
 			Handler:  r.devInspect,
 		},

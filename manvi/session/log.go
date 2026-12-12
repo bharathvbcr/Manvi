@@ -129,6 +129,13 @@ const (
 	// looked exactly like one that carried them, and the evidence trail could
 	// not explain the difference in behaviour.
 	PromptAssembled Type = "system/prompt_assembled"
+	// ToolActivated records that dynamic tools were activated into the offered
+	// set, so a resumed session can restore the active working set without
+	// forcing re-discovery.
+	ToolActivated Type = "tool/activated"
+	// ToolDeactivated records that dynamic tools were removed from the offered
+	// set (explicitly or by turn-boundary idle eviction).
+	ToolDeactivated Type = "tool/deactivated"
 )
 
 // Event is one durable record.
@@ -209,6 +216,18 @@ type (
 		// existed. The digest is what shows a spec edited between two turns.
 		SpecName   string `json:"spec_name,omitempty"`
 		SpecDigest string `json:"spec_digest,omitempty"`
+	}
+	// ToolActivationData records tools activated into the dynamic working set.
+	ToolActivationData struct {
+		Tools  []string `json:"tools,omitempty"`
+		Groups []string `json:"groups,omitempty"`
+		Reason string   `json:"reason,omitempty"`
+	}
+	// ToolDeactivationData records tools deactivated from the dynamic working set.
+	ToolDeactivationData struct {
+		Tools  []string `json:"tools,omitempty"`
+		Groups []string `json:"groups,omitempty"`
+		Reason string   `json:"reason,omitempty"`
 	}
 	// StepEndData is what one step spent. It is the step's own figure, not a
 	// running total: the turn's sum is the sum of these.
@@ -1006,6 +1025,13 @@ func (l *Log) Events() []Event {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return cloneEvents(l.events)
+}
+
+// Turn returns the current turn number of the log (0 before the first turn).
+func (l *Log) Turn() int {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.turn
 }
 
 // snapshot is Events without the copy, for a caller in this package that only
