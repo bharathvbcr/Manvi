@@ -1403,6 +1403,17 @@ docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestP
 (( docs_ran == 8 )) || fail "the documentation contract ran only ${docs_ran} of 8 checks"
 printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire and the exit codes all agree with the code\n'
 
+step "Docs — SERVE_HOST_PLANE.md generated sections match the contract"
+serve_doc_tmp="$(mktemp)"
+(cd manvi && MANVI_SERVE_DOCS_OUT="$serve_doc_tmp" go test -count=1 ./serve -run '^TestServeHostPlaneDocMatchesGenerator$') \
+  || { rm -f "$serve_doc_tmp"; fail "generating docs/SERVE_HOST_PLANE.md failed"; }
+if ! diff -u docs/SERVE_HOST_PLANE.md "$serve_doc_tmp"; then
+  rm -f "$serve_doc_tmp"
+  fail "docs/SERVE_HOST_PLANE.md differs from the schema/fixture generator — regenerate with: (cd manvi && MANVI_UPDATE_SERVE_DOCS=1 go test ./serve -run '^TestServeHostPlaneDocMatchesGenerator$')"
+fi
+rm -f "$serve_doc_tmp"
+printf '    covered: docs/SERVE_HOST_PLANE.md generated sections are byte-identical to the generator\n'
+
 # The Go suite's mermaid check is structural: it knows the edge operators and
 # nothing else. Two diagrams shipped broken straight past it — a participant
 # named `Loop`, which Mermaid's lexer reads as its reserved `loop` keyword
