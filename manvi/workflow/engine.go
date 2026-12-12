@@ -1,9 +1,14 @@
 package workflow
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 )
+
+const maxActionIDBytes = 160
 
 type Phase string
 
@@ -153,8 +158,12 @@ type State struct {
 	Attempts    int   `json:"attempts"`
 	// ActionAttempt advances only after explicit recoverable not_sent input.
 	// It stays monotonic across pauses so a native deduplication ID is never reused.
-	ActionAttempt int         `json:"action_attempt,omitempty"`
-	Observation   Observation `json:"observation"`
+	ActionAttempt int `json:"action_attempt,omitempty"`
+	// DispatchSeq increments monotonically every time Reduce emits an act
+	// command (normal step actions, approved actions, and recoveries) and is
+	// never reset across steps or pauses so every native action ID is unique.
+	DispatchSeq int         `json:"dispatch_seq,omitempty"`
+	Observation Observation `json:"observation"`
 	// Reuse is the id of an observation the pending "resolve" command was told
 	// to resolve against. It is set only between that command and its answer;
 	// empty in every terminal state and in every trace written before it existed.
@@ -256,7 +265,19 @@ func (s State) ActionID(p *Program) string {
 	if s.ActionAttempt > 0 {
 		id += fmt.Sprintf(":attempt:%d", s.ActionAttempt+1)
 	}
+	if s.DispatchSeq > 0 {
+		id += fmt.Sprintf(":dispatch:%d", s.DispatchSeq)
+	}
+	if len(id) > maxActionIDBytes {
+		sum := sha256.Sum256([]byte(id))
+		return "aid:" + hex.EncodeToString(sum[:])
+	}
 	return id
+}
+
+func (s State) legacyActionID(p *Program) string {
+	s.DispatchSeq = 0
+	return s.ActionID(p)
 }
 
 // Clone returns a State that shares no map or pointer with s. It is the one
@@ -321,6 +342,9 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 	}
 	if previous.ActionAttempt < 0 || previous.ActionAttempt > p.spec.Limits.ObservationAttempts {
 		return previous, nil, errors.New("invalid action attempt state")
+	}
+	if previous.DispatchSeq < 0 {
+		return previous, nil, errors.New("invalid dispatch sequence state")
 	}
 	if event.RunID != previous.RunID || event.SessionID != previous.SessionID || event.Epoch != previous.Epoch {
 		return previous, nil, errors.New("stale or foreign event context")
@@ -533,6 +557,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 				s.Phase = AwaitingApproval
 				return s, []Command{command("request_approval")}, nil
 			}
+			s.DispatchSeq++
 			s.Phase = Acting
 			return s, []Command{command("act")}, nil
 		}
@@ -545,6 +570,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if s.Phase != AwaitingApproval || event.ActionID != s.ActionID(p) || event.Observation.ID != s.Observation.ID {
 			return previous, nil, errors.New("approval does not match pending action and observation")
 		}
+		s.DispatchSeq++
 		s.Phase = Acting
 		return s, []Command{command("act")}, nil
 	case "deny":
@@ -692,6 +718,7 @@ func consultRecovery(p *Program, s State, step Step, obs Observation, inputs map
 			next, _, err := fail(s, FailureActionLimit, "action limit exceeded")
 			return next, nil, true, err
 		}
+		s.DispatchSeq++
 		s.Phase = Acting
 		cmd := Command{
 			Kind:          "act",
@@ -868,6 +895,16 @@ func advance(p *Program, s State, next, observed string) (State, []Command, erro
 // Replay reconstructs recorded transitions. It has no executor to dispatch the
 // resulting commands, even when the original journal includes native actions.
 func Replay(p *Program, initial State, events []Event, inputs map[string]Value) (State, error) {
+	s, err := replayStrict(p, initial, events, inputs)
+	if err != nil && isLegacyTrace(initial, events) {
+		if legacyState, legacyErr := replayLegacy(p, initial, events, inputs); legacyErr == nil {
+			return legacyState, nil
+		}
+	}
+	return s, err
+}
+
+func replayStrict(p *Program, initial State, events []Event, inputs map[string]Value) (State, error) {
 	s := initial
 	for _, e := range events {
 		next, _, err := Reduce(p, s, e, inputs)
@@ -876,5 +913,33 @@ func Replay(p *Program, initial State, events []Event, inputs map[string]Value) 
 		}
 		s = next
 	}
+	return s, nil
+}
+
+func isLegacyTrace(initial State, events []Event) bool {
+	if initial.DispatchSeq != 0 {
+		return false
+	}
+	for _, e := range events {
+		if strings.Contains(e.ActionID, ":dispatch:") || strings.HasPrefix(e.ActionID, "aid:") {
+			return false
+		}
+	}
+	return true
+}
+
+func replayLegacy(p *Program, initial State, events []Event, inputs map[string]Value) (State, error) {
+	s := initial
+	for _, e := range events {
+		if s.DispatchSeq > 0 && e.ActionID != "" && e.ActionID == s.legacyActionID(p) {
+			e.ActionID = s.ActionID(p)
+		}
+		next, _, err := Reduce(p, s, e, inputs)
+		if err != nil {
+			return s, fmt.Errorf("event %d: %w", e.Sequence, err)
+		}
+		s = next
+	}
+	s.DispatchSeq = 0
 	return s, nil
 }
