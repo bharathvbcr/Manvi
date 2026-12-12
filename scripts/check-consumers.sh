@@ -37,7 +37,7 @@ if [ -n "${MANVI_SMOKE_BIN:-}" ]; then
 elif [ -d "$root/manvi/cmd/manvi" ]; then
 	smoke_bin="$scratch/manvi"
 	echo "check-consumers: building manvi for live NDJSON wire smoke"
-	(cd "$root/manvi" && CGO_ENABLED=0 go build -o "$smoke_bin" ./cmd/manvi)
+	(cd "$root/manvi" && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=consumer-smoke" -o "$smoke_bin" ./cmd/manvi)
 	node "$root/scripts/smoke-serve-wire.mjs" "$smoke_bin"
 fi
 

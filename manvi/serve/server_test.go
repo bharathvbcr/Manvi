@@ -326,7 +326,7 @@ func TestBadRequestLinesFlushBeforeEOF(t *testing.T) {
 		t.Fatalf("empty id response = %+v, want %s", missingID, ErrBadRequest)
 	}
 
-	if _, err := io.WriteString(inW, `{"id":"live","op":"hello"}`+"\n"); err != nil {
+	if _, err := io.WriteString(inW, `{"id":"live","op":"hello","params":{"protocol":1}}`+"\n"); err != nil {
 		t.Fatal(err)
 	}
 	okResp := readLineWithTimeout("valid hello after bad lines")
@@ -896,7 +896,7 @@ func TestServerAttachReusesStateAndResetsWriteError(t *testing.T) {
 
 	// Second attachment with a healthy writer must not inherit the stale laneErr.
 	var out bytes.Buffer
-	if err := srv.Attach(context.Background(), strings.NewReader(`{"id":"2","op":"hello"}`+"\n"), &out); err != nil {
+	if err := srv.Attach(context.Background(), strings.NewReader(`{"id":"2","op":"hello","params":{"protocol":1}}`+"\n"), &out); err != nil {
 		t.Fatalf("second Attach inherited stale error: %v", err)
 	}
 	var resp Response

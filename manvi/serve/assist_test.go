@@ -686,7 +686,7 @@ func TestAssistDecodeCallerClassValidation(t *testing.T) {
 
 func TestHelloAdvertisesAssistCallerClassesWhenAssistServed(t *testing.T) {
 	env := newAssistEnv(t, nil)
-	resp := roundTrip(t, Options{Modules: []Module{assistModule(env)}}, Request{ID: "h", Op: OpHello})[0]
+	resp := roundTrip(t, Options{Modules: []Module{assistModule(env)}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	var hello HelloResult
 	if err := json.Unmarshal(resp.Result, &hello); err != nil {
 		t.Fatal(err)
@@ -697,7 +697,7 @@ func TestHelloAdvertisesAssistCallerClassesWhenAssistServed(t *testing.T) {
 	}
 
 	// Without work.assist.complete registered, assist_caller_classes is omitted.
-	bare := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: env.runner.client, Runner: env.runner}}}, Request{ID: "h", Op: OpHello})[0]
+	bare := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: env.runner.client, Runner: env.runner}}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	if bytes.Contains(bare.Result, []byte("assist_caller_classes")) {
 		t.Fatalf("assist_caller_classes advertised without assist op: %s", bare.Result)
 	}

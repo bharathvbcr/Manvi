@@ -975,7 +975,7 @@ func (s *SocketServer) takeover(ctx context.Context, w *waiter) (*controller, bo
 			s.logf("a new client took over from the controlling client")
 			return c, true, nil
 		}
-		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
+		return nil, false, s.lostHandoverError()
 	case <-old.done:
 		// promoteNextLocked runs before close(old.done), so w.ctrl is already
 		// populated if this caller won the handover.
@@ -983,7 +983,7 @@ func (s *SocketServer) takeover(ctx context.Context, w *waiter) (*controller, bo
 			s.logf("a new client took over from the controlling client")
 			return c, true, nil
 		}
-		return nil, false, &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
+		return nil, false, s.lostHandoverError()
 	case <-timer.C:
 		return nil, false, &Error{
 			Code:      ErrControllerBusy,
@@ -993,6 +993,19 @@ func (s *SocketServer) takeover(ctx context.Context, w *waiter) (*controller, bo
 	case <-ctx.Done():
 		return nil, false, &Error{Code: ErrControllerBusy, Message: "the server is shutting down"}
 	}
+}
+
+// lostHandoverError explains a takeover that ended without promoting its
+// caller: a server that is closing will never hand over, so retrying cannot
+// help; otherwise another client took the slot first and a retry may win.
+func (s *SocketServer) lostHandoverError() *Error {
+	s.mu.Lock()
+	closing := s.closing
+	s.mu.Unlock()
+	if closing {
+		return &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
+	}
+	return &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
 }
 
 // readWaitingLine reads one newline-terminated line up to max bytes. If reading

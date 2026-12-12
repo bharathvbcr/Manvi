@@ -1389,7 +1389,7 @@ func TestSocketZeroCrossConnectionResponseLeakage(t *testing.T) {
 func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
 	// Case 1: server is already closing before takeover acquires the slot.
 	s := &SocketServer{closing: true}
-	_, _, e := s.takeover(context.Background(), nil)
+	_, _, e := s.takeover(context.Background(), &waiter{promoted: make(chan struct{})})
 	if e == nil || e.Code != ErrControllerBusy || e.Retryable {
 		t.Fatalf("takeover while closing = %+v, want non-retryable %s", e, ErrControllerBusy)
 	}
@@ -1407,7 +1407,7 @@ func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
 			done:   make(chan struct{}),
 		},
 	}
-	_, _, e = s2.takeover(ctx, nil)
+	_, _, e = s2.takeover(ctx, &waiter{promoted: make(chan struct{})})
 	if e == nil || e.Code != ErrControllerBusy || e.Retryable {
 		t.Fatalf("takeover on cancelled ctx = %+v, want non-retryable %s", e, ErrControllerBusy)
 	}
@@ -1427,7 +1427,7 @@ func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
 			done:   done,
 		},
 	}
-	_, _, e = s3.takeover(context.Background(), nil)
+	_, _, e = s3.takeover(context.Background(), &waiter{promoted: make(chan struct{})})
 	if e == nil || e.Code != ErrControllerBusy || e.Retryable {
 		t.Fatalf("takeover when closing mid-wait = %+v, want non-retryable %s", e, ErrControllerBusy)
 	}
