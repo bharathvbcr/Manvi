@@ -1224,6 +1224,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 
 		response, err := l.step(ctx, messages)
 		if err != nil {
+			if hasUsage(response.Usage) {
+				l.recordUsage(&out, step, response.Usage)
+			}
 			return l.endedByError(ctx, &out, err)
 		}
 		if err := l.absorbResponse(&out, step, response); err != nil {
@@ -1568,26 +1571,33 @@ func boundField(s string) string {
 	return string(runes[:maxMalformedField]) + "… (truncated)"
 }
 
-// absorbResponse folds one step's response into the outcome: its usage, its
-// message, the decoding compensations it needed and whether it hit the output
-// cap.
-func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) error {
-	out.Steps = step
-	out.StopReason = response.StopReason
-	out.Usage.InputTokens += response.Usage.InputTokens
-	out.Usage.OutputTokens += response.Usage.OutputTokens
-	out.Usage.ReasoningTokens += response.Usage.ReasoningTokens
-	out.Usage.CacheReadTokens += response.Usage.CacheReadTokens
-	out.Usage.CacheWriteTokens += response.Usage.CacheWriteTokens
-	out.Usage.WebSearchRequests += response.Usage.WebSearchRequests
-	charge, priced := l.price(out, response.Usage)
+// hasUsage reports whether any billable or countable usage was observed.
+func hasUsage(u llm.Usage) bool {
+	return u.InputTokens > 0 ||
+		u.OutputTokens > 0 ||
+		u.CacheReadTokens > 0 ||
+		u.CacheWriteTokens > 0 ||
+		u.ReasoningTokens > 0 ||
+		u.WebSearchRequests > 0
+}
+
+// recordUsage folds one step's usage and charge into the outcome and stashes
+// it on the loop for the step's closing StepEnd record, clearing NoResponse.
+func (l *Loop) recordUsage(out *Outcome, step int, usage llm.Usage) {
+	out.Usage.InputTokens += usage.InputTokens
+	out.Usage.OutputTokens += usage.OutputTokens
+	out.Usage.ReasoningTokens += usage.ReasoningTokens
+	out.Usage.CacheReadTokens += usage.CacheReadTokens
+	out.Usage.CacheWriteTokens += usage.CacheWriteTokens
+	out.Usage.WebSearchRequests += usage.WebSearchRequests
+	charge, priced := l.price(out, usage)
 	if priced && charge > 0 {
 		_ = RecordSpendStep(
 			l.cfg.SpendConfigDir,
 			l.sessionID,
 			l.repoPath,
 			l.cfg.Model,
-			response.Usage,
+			usage,
 			charge,
 			l.currentTurn,
 			step,
@@ -1597,7 +1607,7 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 	// has no NaN or Inf: one such value from a server would fail the append and
 	// with it an answered, paid step. The record carries a rate only when it is
 	// a usable one.
-	recorded := response.Usage
+	recorded := usage
 	recorded.OutputTokensPerSecond = finiteRate(recorded.OutputTokensPerSecond)
 	recorded.PromptTokensPerSecond = finiteRate(recorded.PromptTokensPerSecond)
 	l.spent = session.StepEndData{
@@ -1610,12 +1620,21 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 	}
 	// Throughput is a rate, not a total: the last step's is what an
 	// operator wants to see, and summing them would be meaningless.
-	if response.Usage.OutputTokensPerSecond > 0 {
-		out.Usage.OutputTokensPerSecond = response.Usage.OutputTokensPerSecond
+	if usage.OutputTokensPerSecond > 0 {
+		out.Usage.OutputTokensPerSecond = usage.OutputTokensPerSecond
 	}
-	if response.Usage.PromptTokensPerSecond > 0 {
-		out.Usage.PromptTokensPerSecond = response.Usage.PromptTokensPerSecond
+	if usage.PromptTokensPerSecond > 0 {
+		out.Usage.PromptTokensPerSecond = usage.PromptTokensPerSecond
 	}
+}
+
+// absorbResponse folds one step's response into the outcome: its usage, its
+// message, the decoding compensations it needed and whether it hit the output
+// cap.
+func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) error {
+	out.Steps = step
+	out.StopReason = response.StopReason
+	l.recordUsage(out, step, response.Usage)
 	out.Final = response.Message
 
 	if !response.Decoding.Clean() {
@@ -2368,7 +2387,8 @@ func (l *Loop) step(ctx context.Context, messages []llm.Message) (llm.Response, 
 	}
 	resp, err := l.streamResponse(ctx, request)
 	if err != nil {
-		return llm.Response{}, err
+		// The partial usage a failed stream reported travels with the error.
+		return resp, err
 	}
 	l.commitPendingShown()
 	return resp, nil
@@ -2492,9 +2512,22 @@ func (l *Loop) Draft(user llm.Message) llm.Request {
 	return request
 }
 
+// partialResponse reads any usage the stream already observed before failing.
+func partialResponse(stream llm.Stream) llm.Response {
+	reporter, ok := stream.(llm.UsageReporter)
+	if !ok {
+		return llm.Response{}
+	}
+	partial, ok := reporter.UsageSoFar()
+	if !ok {
+		return llm.Response{}
+	}
+	return llm.Response{Usage: partial}
+}
+
 // streamResponse sends the request, records every chunk as it arrives and
 // then the assistant message the stream assembled.
-func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Response, error) {
+func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp llm.Response, retErr error) {
 	// Held so the server's own prompt_tokens can be compared against it below.
 	// The estimate is over the request as finally shaped, after every waterfall
 	// — comparing against anything else would be measuring a prompt that was
@@ -2505,7 +2538,11 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Res
 	if err != nil {
 		return llm.Response{}, err
 	}
-	defer func() { _ = stream.Close() }()
+	defer func() {
+		if closeErr := stream.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, closeErr)
+		}
+	}()
 
 	for {
 		chunk, err := stream.Next()
@@ -2513,16 +2550,19 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Res
 			break
 		}
 		if err != nil {
-			return llm.Response{}, err
+			return partialResponse(stream), err
 		}
 		if _, err := l.log.Append(session.AssistantChunk, chunk); err != nil {
-			return llm.Response{}, err
+			return partialResponse(stream), err
 		}
 	}
 
 	response, err := stream.Response()
 	if err != nil {
-		return llm.Response{}, err
+		if hasUsage(response.Usage) {
+			return llm.Response{Usage: response.Usage}, err
+		}
+		return partialResponse(stream), err
 	}
 	// The server counted the prompt with the real tokenizer. Feeding that back
 	// is what moves the budget off a byte heuristic and onto the truth.
@@ -2530,7 +2570,7 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Res
 
 	if _, err := l.log.Append(session.AssistantMessage,
 		session.MessageData{Message: response.Message}); err != nil {
-		return llm.Response{}, err
+		return response, err
 	}
 	l.openCalls = l.openCalls[:0]
 	for _, call := range response.Message.ToolCalls() {
