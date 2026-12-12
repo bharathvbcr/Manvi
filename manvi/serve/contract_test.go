@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
@@ -442,5 +445,214 @@ func TestServeContractDeclaresScopeAllowedCommands(t *testing.T) {
 	}
 	if _, ok := scope.Fields["allowed_commands"]; !ok {
 		t.Fatal("HostScope does not declare allowed_commands")
+	}
+}
+
+const serveHostPlaneDocPath = "../../docs/SERVE_HOST_PLANE.md"
+
+func decodeStrictJSON(raw json.RawMessage, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data after JSON value")
+	}
+	return nil
+}
+
+func extractMarkdownJSONObjects(md string) ([]json.RawMessage, error) {
+	var objs []json.RawMessage
+	lines := strings.Split(md, "\n")
+	inJSON := false
+	var block strings.Builder
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !inJSON {
+			if trimmed == "```json" {
+				inJSON = true
+				block.Reset()
+			}
+			continue
+		}
+		if trimmed == "```" {
+			inJSON = false
+			dec := json.NewDecoder(strings.NewReader(block.String()))
+			for {
+				var raw json.RawMessage
+				err := dec.Decode(&raw)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					return nil, err
+				}
+				objs = append(objs, raw)
+			}
+			continue
+		}
+		block.WriteString(line)
+		block.WriteByte('\n')
+	}
+	return objs, nil
+}
+
+// TestServeHostPlaneDocExamplesMatchRuntimeSchemas pins the JSON request and
+// response examples in docs/SERVE_HOST_PLANE.md against the live Go wire types
+// so documentation examples cannot drift from the runtime schemas.
+func TestServeHostPlaneDocExamplesMatchRuntimeSchemas(t *testing.T) {
+	rawDoc, err := os.ReadFile(serveHostPlaneDocPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", serveHostPlaneDocPath, err)
+	}
+	objs, err := extractMarkdownJSONObjects(string(rawDoc))
+	if err != nil {
+		t.Fatalf("parse json blocks in %s: %v", serveHostPlaneDocPath, err)
+	}
+
+	type docFrame struct {
+		ID     string          `json:"id"`
+		Op     string          `json:"op"`
+		Params json.RawMessage `json:"params"`
+		OK     *bool           `json:"ok"`
+		Result json.RawMessage `json:"result"`
+	}
+
+	reqOpByID := map[string]string{}
+	fileParamsByID := map[string]FileCheckParams{}
+	cmdParamsByID := map[string]CommandCheckParams{}
+	seenReq := map[string]int{}
+	seenResp := map[string]int{}
+
+	for i, raw := range objs {
+		var frame docFrame
+		if err := json.Unmarshal(raw, &frame); err != nil {
+			t.Fatalf("json object #%d in %s: %v", i, serveHostPlaneDocPath, err)
+		}
+		if frame.Op != "" {
+			if frame.ID != "" {
+				reqOpByID[frame.ID] = frame.Op
+			}
+			switch frame.Op {
+			case OpPolicyCheckFile:
+				var p FileCheckParams
+				if err := decodeStrictJSON(frame.Params, &p); err != nil {
+					t.Errorf("%s request %q params failed strict decode into FileCheckParams: %v", frame.Op, frame.ID, err)
+					continue
+				}
+				if p.Root == "" {
+					t.Errorf("%s request %q must include non-empty root", frame.Op, frame.ID)
+				}
+				if p.Path == "" {
+					t.Errorf("%s request %q must include non-empty path", frame.Op, frame.ID)
+				}
+				fileParamsByID[frame.ID] = p
+				seenReq[frame.Op]++
+			case OpPolicyCheckCommand:
+				var p CommandCheckParams
+				if err := decodeStrictJSON(frame.Params, &p); err != nil {
+					t.Errorf("%s request %q params failed strict decode into CommandCheckParams: %v", frame.Op, frame.ID, err)
+					continue
+				}
+				if p.Command == "" {
+					t.Errorf("%s request %q must include non-empty command", frame.Op, frame.ID)
+				}
+				cmdParamsByID[frame.ID] = p
+				seenReq[frame.Op]++
+			case OpDevmapStatus:
+				var p devmapStatusParams
+				if err := decodeStrictJSON(frame.Params, &p); err != nil {
+					t.Errorf("%s request %q params failed strict decode into devmapStatusParams: %v", frame.Op, frame.ID, err)
+					continue
+				}
+				if p.Root == "" {
+					t.Errorf("%s request %q must include non-empty root", frame.Op, frame.ID)
+				}
+				seenReq[frame.Op]++
+			case OpDevmapQuery:
+				var p devmapQueryParams
+				if err := decodeStrictJSON(frame.Params, &p); err != nil {
+					t.Errorf("%s request %q params failed strict decode into devmapQueryParams: %v", frame.Op, frame.ID, err)
+					continue
+				}
+				if p.Root == "" {
+					t.Errorf("%s request %q must include non-empty root", frame.Op, frame.ID)
+				}
+				q := mapclient.AdvancedQuery{
+					Kind: p.Kind, Query: p.Query, To: p.To, Targets: p.Targets,
+					Depth: p.Depth, Budget: p.Budget, MinConfidence: p.MinConfidence, MinRung: p.MinRung,
+				}
+				if err := mapclient.ValidateAdvancedQuery(q); err != nil {
+					t.Errorf("%s request %q invalid query: %v", frame.Op, frame.ID, err)
+				}
+				seenReq[frame.Op]++
+			}
+			continue
+		}
+
+		if frame.OK == nil || !*frame.OK {
+			continue
+		}
+		op := reqOpByID[frame.ID]
+		switch op {
+		case OpPolicyCheckFile, OpPolicyCheckCommand:
+			var got policy.Decision
+			if err := decodeStrictJSON(frame.Result, &got); err != nil {
+				t.Errorf("%s response %q result failed strict decode into policy.Decision: %v", op, frame.ID, err)
+				continue
+			}
+			if got.Action != policy.Allow && got.Action != policy.Warn && got.Action != policy.Deny {
+				t.Errorf("%s response %q has invalid action %q", op, frame.ID, got.Action)
+			}
+			if got.Severity != policy.None && got.Severity != policy.Soft && got.Severity != policy.Hard && got.Severity != policy.WarnSeverity {
+				t.Errorf("%s response %q has invalid severity %q", op, frame.ID, got.Severity)
+			}
+			if got.Target == "" {
+				t.Errorf("%s response %q must include non-empty target", op, frame.ID)
+			}
+
+			// Verify the documented response matches live runtime evaluation.
+			var reqParams any
+			if op == OpPolicyCheckFile {
+				p := fileParamsByID[frame.ID]
+				p.Root = t.TempDir()
+				reqParams = p
+			} else {
+				p := cmdParamsByID[frame.ID]
+				p.Root = t.TempDir()
+				reqParams = p
+			}
+			rawParams, err := json.Marshal(reqParams)
+			if err != nil {
+				t.Fatalf("marshal %s params: %v", op, err)
+			}
+			resp := roundTrip(t, Options{HardRules: true, Posture: PostureHost}, Request{
+				ID: frame.ID, Op: op, Params: rawParams,
+			})[0]
+			if !resp.OK {
+				t.Errorf("%s live evaluation failed: %+v", op, resp.Error)
+				continue
+			}
+			var live policy.Decision
+			if err := decodeStrictJSON(resp.Result, &live); err != nil {
+				t.Fatalf("%s live result decode: %v", op, err)
+			}
+			if got.Action != live.Action || got.Rule != live.Rule || got.Severity != live.Severity || got.Target != live.Target || got.TaskID != live.TaskID {
+				t.Errorf("%s documented decision does not match live runtime output:\n doc:  %+v\n live: %+v", op, got, live)
+			}
+			seenResp[op]++
+		}
+	}
+
+	for _, op := range []string{OpPolicyCheckFile, OpPolicyCheckCommand, OpDevmapStatus, OpDevmapQuery} {
+		if seenReq[op] == 0 {
+			t.Errorf("%s has no request example checked in %s", op, serveHostPlaneDocPath)
+		}
+	}
+	for _, op := range []string{OpPolicyCheckFile, OpPolicyCheckCommand} {
+		if seenResp[op] == 0 {
+			t.Errorf("%s has no response example checked in %s", op, serveHostPlaneDocPath)
+		}
 	}
 }
