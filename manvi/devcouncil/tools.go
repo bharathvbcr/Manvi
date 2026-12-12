@@ -166,6 +166,8 @@ type Registry struct {
 	// written is the paths this session wrote and the index generation current
 	// at each write; see writeimpact.go.
 	written writtenSet
+	// impact runs bounded asynchronous write-impact lookups; see writeimpact.go.
+	impact writeImpactWorker
 }
 
 // New builds the tool surface.
@@ -186,6 +188,15 @@ func New(deps Deps) (*Registry, error) {
 		deps.LeaseTTL = 15 * time.Minute
 	}
 	return &Registry{deps: deps, session: &Session{}}, nil
+}
+
+// Close cancels any in-flight background write-impact lookups and waits for
+// them to finish.
+func (r *Registry) Close() {
+	if r == nil {
+		return
+	}
+	r.impact.close()
 }
 
 // Gate is the gate that decides this surface's writes.
