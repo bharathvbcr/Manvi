@@ -55,8 +55,8 @@ func TestCancelDuringTurnWithQueuedPromptsDoesNotAutoSubmit(t *testing.T) {
 	if v.Status.Busy {
 		t.Fatal("session remained busy after cancelled turn ended")
 	}
-	if v.outcome != outcomeNone {
-		t.Fatalf("outcome = %v, want outcomeNone", v.outcome)
+	if v.outcome != outcomeCanceled {
+		t.Fatalf("outcome = %v, want outcomeCanceled", v.outcome)
 	}
 	if len(v.Queued()) != 2 {
 		t.Fatalf("queued prompts were consumed on cancel: got %v", v.Queued())
