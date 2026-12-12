@@ -159,7 +159,7 @@ func TestMaviSocketSessionSurvivesReconnectAndPreservesApproval(t *testing.T) {
 	}
 	defer func() { _ = managed.Close() }()
 
-	sockDir := filepath.Join(t.TempDir(), "s")
+	sockDir := filepath.Join(socketTestDir(t), "s")
 	sockPath := filepath.Join(sockDir, "serve.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
