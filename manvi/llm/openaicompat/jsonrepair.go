@@ -145,18 +145,32 @@ func sanitizeJSONArguments(raw string) json.RawMessage {
 
 // sanitizeJSONArgumentsReport is sanitizeJSONArguments plus whether the payload
 // was rewritten to get there — a fence stripped, a substring extracted, a
-// literal or trailing comma repaired. The caller records it, because a tool
-// receiving arguments the model did not literally send is something an operator
-// needs to be able to see. Empty arguments are `{}`, which is a claim about the
-// absence of arguments rather than a rewrite; whether an empty payload may be
-// believed is the caller's decision, because only the caller knows if the call
-// was framed as complete.
+// stringified object unwrapped, or a literal or trailing comma repaired. The
+// caller records it, because a tool receiving arguments the model did not
+// literally send is something an operator needs to be able to see. Empty
+// arguments are `{}`, which is a claim about the absence of arguments rather
+// than a rewrite; whether an empty payload may be believed is the caller's
+// decision, because only the caller knows if the call was framed as complete.
 func sanitizeJSONArgumentsReport(raw string) (json.RawMessage, bool) {
+	return sanitizeJSONArgumentsWithUnwrap(raw, true)
+}
+
+func sanitizeJSONArgumentsWithUnwrap(raw string, allowUnwrap bool) (json.RawMessage, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return json.RawMessage("{}"), false
 	}
 	if json.Valid([]byte(trimmed)) {
+		if allowUnwrap && trimmed[0] == '"' {
+			var inner string
+			if json.Unmarshal([]byte(trimmed), &inner) == nil && strings.TrimSpace(inner) != "" {
+				unwrapped, _ := sanitizeJSONArgumentsWithUnwrap(inner, false)
+				unwrappedTrimmed := strings.TrimSpace(string(unwrapped))
+				if strings.HasPrefix(unwrappedTrimmed, "{") && json.Valid([]byte(unwrappedTrimmed)) {
+					return json.RawMessage(unwrappedTrimmed), true
+				}
+			}
+		}
 		return json.RawMessage(trimmed), false
 	}
 	// Strip markdown code fences: ```json ... ``` or ``` ... ```

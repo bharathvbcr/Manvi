@@ -243,29 +243,15 @@ func parseJSONCall(payload string) (string, json.RawMessage, bool) {
 //
 // The one non-object spelling that is still a call is a JSON-encoded object
 // *string*: OpenAI's own wire spells tool arguments that way, and models copy
-// what they were trained on. That is unwrapped once — once, not repeatedly, so
-// a doubly-encoded payload is refused rather than chased.
+// what they were trained on. sanitizeJSONArguments unwraps that once — once,
+// not repeatedly, so a doubly-encoded payload stays a string and is refused
+// here rather than chased.
 func argumentsAsObject(args json.RawMessage) (json.RawMessage, bool) {
 	trimmed := strings.TrimSpace(string(args))
-	if trimmed == "" {
+	if trimmed == "" || trimmed[0] != '{' || !json.Valid([]byte(trimmed)) {
 		return nil, false
 	}
-	switch trimmed[0] {
-	case '{':
-		if json.Valid([]byte(trimmed)) {
-			return json.RawMessage(trimmed), true
-		}
-	case '"':
-		var inner string
-		if json.Unmarshal([]byte(trimmed), &inner) != nil {
-			return nil, false
-		}
-		unwrapped := strings.TrimSpace(string(sanitizeJSONArguments(inner)))
-		if strings.HasPrefix(unwrapped, "{") && json.Valid([]byte(unwrapped)) {
-			return json.RawMessage(unwrapped), true
-		}
-	}
-	return nil, false
+	return json.RawMessage(trimmed), true
 }
 
 // parseXMLCalls reads the nested-XML body Qwen3's template prescribes.
