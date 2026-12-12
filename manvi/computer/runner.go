@@ -319,6 +319,14 @@ type workResult struct {
 // step's decision close to the screen the previous step left behind.
 const reuseMaxAge = 5 * time.Second
 
+// runnerWorkTimeout bounds a single runner-initiated desktop operation. It must
+// exceed the native broker's HELPER_TIMEOUT (12 s in
+// native/crates/manvi-desktop/src/broker.rs) by at least 2 seconds so slow
+// observations are reaped by the broker and return helper_timeout before
+// client-side abandonment. A variable, not a constant, only so tests can
+// shorten it.
+var runnerWorkTimeout = 14 * time.Second
+
 // captureKeeper holds the one capture a later read step may resolve against, and
 // enforces the reuse invariant from the acts this loop actually launched,
 // independently of the reducer: the first frame taken after any dispatch is never
@@ -496,6 +504,19 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		publish()
 		return commands, nil
 	}
+	fencePausedControl := func() {
+		fenceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		updated, fenceErr := opts.Desktop.Control(fenceCtx, session, "pause")
+		cancel()
+		if fenceErr != nil {
+			executionErr = fenceErr
+			return
+		}
+		session = updated
+		if _, err := apply(workflow.Event{Kind: "fence", NextEpoch: updated.Epoch, Reason: "paused control timeout fence"}); err != nil {
+			executionErr = err
+		}
+	}
 	launch := func(command workflow.Command) {
 		if command.Kind == "request_approval" {
 			return
@@ -523,7 +544,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			keeper.screenChanged()
 		}
 		retained := keeper.kept
-		workCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
 		cancelWork = cancel
 		capturedSession := session
 		outputs := ownedState(s).Outputs
@@ -619,8 +640,11 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 			if result.resume {
 				if result.err != nil {
+					if errors.Is(result.err, context.DeadlineExceeded) || errors.Is(result.err, context.Canceled) {
+						fencePausedControl()
+					}
 					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: result.err.Error()}); err != nil {
-						executionErr = err
+						executionErr = errors.Join(executionErr, err)
 					}
 					continue
 				}
@@ -645,8 +669,11 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 			if result.human {
 				if result.err != nil {
+					if errors.Is(result.err, context.DeadlineExceeded) || errors.Is(result.err, context.Canceled) {
+						fencePausedControl()
+					}
 					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Actor: result.actor, Reason: result.err.Error()}); err != nil {
-						executionErr = err
+						executionErr = errors.Join(executionErr, err)
 					}
 				}
 				if executionErr == nil && result.receipt != nil && (result.receipt.Delivery == "unknown" || (result.receipt.Delivery == "sent" && result.err != nil)) {
@@ -812,7 +839,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					}
 				}
 				pending = true
-				workCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
 				cancelWork = cancel
 				capturedSession := session
 				resume := control.Kind == "resume" || control.Kind == "handback"
@@ -874,7 +901,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				}
 				pending = true
 				inputPending = true
-				workCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
 				cancelWork = cancel
 				capturedSession := session
 				a := review.action
