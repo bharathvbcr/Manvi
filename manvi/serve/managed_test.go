@@ -877,3 +877,152 @@ func TestProtocolWriteFitsTheStoreCapForEveryJSONExpandingByte(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedFollowEntryDeletedAfterLaunchAndAbandon(t *testing.T) {
+	armParent := func(t *testing.T, onFollow func(context.Context, codingagent.Options) (*managedTestSession, error)) *managedLifecycle {
+		t.Helper()
+		var parent *managedTestSession
+		var m *managedLifecycle
+		m = newManagedLifecycle(t, func(ctx context.Context, o codingagent.Options) *managedTestSession {
+			s := m.fixtureSession(ctx, o)
+			s.withRequest = false
+			if o.Resume == "" {
+				parent = s
+				s.leaveOpen = true
+				return s
+			}
+			s.leaveOpen = false
+			s.config.Thread.ID = o.Resume
+			return s
+		})
+		if onFollow != nil {
+			origFactory := m.runner.factory
+			m.runner.factory = func(ctx context.Context, o codingagent.Options) (ManagedSession, error) {
+				if o.Resume != "" {
+					return onFollow(ctx, o)
+				}
+				return origFactory(ctx, o)
+			}
+		}
+		m.start("launch")
+		if _, err := m.runner.Follow(json.RawMessage(`{"id":"run","message":"follow-up body"}`)); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(5 * time.Second); ; {
+			current, _, readErr := m.runner.run(t.Context(), "run")
+			if readErr == nil && current.Turn != nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("parent never recorded turn id")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		parent.events <- codingagent.Event{Text: "done", Status: "completed"}
+		m.finished()
+		ready, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`))
+		if err != nil || ready.State != "ready" {
+			t.Fatalf("parent follow not ready: %+v %v", ready, err)
+		}
+		return m
+	}
+
+	t.Run("deleted after successful activation", func(t *testing.T) {
+		m := armParent(t, nil)
+		next := strings.ReplaceAll(strings.ReplaceAll(m.prepare, `"id":"run"`, `"id":"run2"`), `"request_id":"prep"`, `"request_id":"prep2"`)
+		enhancementCall(t, m.client, "runs.prepare", next)
+		prepared, err := m.runner.Prepare(t.Context(), json.RawMessage(`{"id":"run2","request_id":"launch2","expected_revision":1,"parent_run_id":"run"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		launching, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`))
+		if err != nil || launching.State != "launching" {
+			t.Fatalf("expected state=launching before Activate, got %+v %v", launching, err)
+		}
+		if _, err := m.runner.Activate(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":"run2","owner_id":%q,"session_id":%q,"process_id":123,"process_start":"fixture-native-observation"}`, prepared.Owner, prepared.Session))); err != nil {
+			t.Fatal(err)
+		}
+		m.runner.mu.Lock()
+		_, stillPresent := m.runner.follows["run"]
+		m.runner.mu.Unlock()
+		if stillPresent {
+			t.Fatal("r.follows[\"run\"] was not deleted after successful follow-up activation")
+		}
+		if status, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`)); err == nil {
+			t.Fatalf("Follow status after launch = %+v, want error instead of lingering state", status)
+		}
+	})
+
+	t.Run("released on NoProcessStarted and deleted on non-retryable factory error", func(t *testing.T) {
+		var failErr error
+		m := armParent(t, func(ctx context.Context, o codingagent.Options) (*managedTestSession, error) {
+			return nil, failErr
+		})
+		// First: retryable NoProcessStarted error keeps entry in ready state.
+		_, preSpawnErr := codingagent.StartCodex(t.Context(), codingagent.Options{Program: filepath.Join(t.TempDir(), "missing-codex"), Cwd: t.TempDir(), Mode: "ask"})
+		if !codingagent.NoProcessStarted(preSpawnErr) {
+			t.Fatalf("expected NoProcessStarted error, got %v", preSpawnErr)
+		}
+		failErr = preSpawnErr
+		next := strings.ReplaceAll(strings.ReplaceAll(m.prepare, `"id":"run"`, `"id":"run2"`), `"request_id":"prep"`, `"request_id":"prep2"`)
+		enhancementCall(t, m.client, "runs.prepare", next)
+		if _, err := m.runner.Prepare(t.Context(), json.RawMessage(`{"id":"run2","request_id":"launch2","expected_revision":1,"parent_run_id":"run"}`)); err == nil {
+			t.Fatal("expected Prepare to fail on NoProcessStarted")
+		}
+		ready, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`))
+		if err != nil || ready.State != "ready" {
+			t.Fatalf("NoProcessStarted should release follow back to ready, got %+v %v", ready, err)
+		}
+
+		// Second: non-retryable factory error deletes entry from r.follows.
+		failErr = errors.New("process may have started")
+		next3 := strings.ReplaceAll(strings.ReplaceAll(m.prepare, `"id":"run"`, `"id":"run3"`), `"request_id":"prep"`, `"request_id":"prep3"`)
+		enhancementCall(t, m.client, "runs.prepare", next3)
+		if _, err := m.runner.Prepare(t.Context(), json.RawMessage(`{"id":"run3","request_id":"launch3","expected_revision":1,"parent_run_id":"run"}`)); err == nil {
+			t.Fatal("expected Prepare to fail on non-retryable factory error")
+		}
+		m.runner.mu.Lock()
+		_, stillPresent := m.runner.follows["run"]
+		m.runner.mu.Unlock()
+		if stillPresent {
+			t.Fatal("r.follows[\"run\"] was not deleted after non-retryable factory failure")
+		}
+		if status, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`)); err == nil {
+			t.Fatalf("Follow status after non-retryable failure = %+v, want error", status)
+		}
+	})
+
+	t.Run("deleted when activation is abandoned", func(t *testing.T) {
+		m := armParent(t, nil)
+		next := strings.ReplaceAll(strings.ReplaceAll(m.prepare, `"id":"run"`, `"id":"run2"`), `"request_id":"prep"`, `"request_id":"prep2"`)
+		enhancementCall(t, m.client, "runs.prepare", next)
+		prepared, err := m.runner.Prepare(t.Context(), json.RawMessage(`{"id":"run2","request_id":"launch2","expected_revision":1,"parent_run_id":"run"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Cancel run2 before Activate so Activate fails and abandons.
+		if err := m.runner.Stop(json.RawMessage(`{"id":"run2"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = m.runner.Activate(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":"run2","owner_id":%q,"session_id":%q,"process_id":123,"process_start":"fixture-native-observation"}`, prepared.Owner, prepared.Session)))
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			m.runner.mu.Lock()
+			_, stillPresent := m.runner.follows["run"]
+			m.runner.mu.Unlock()
+			if !stillPresent {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		m.runner.mu.Lock()
+		_, stillPresent := m.runner.follows["run"]
+		m.runner.mu.Unlock()
+		if stillPresent {
+			t.Fatal("r.follows[\"run\"] was not deleted after abandoned activation")
+		}
+		if status, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`)); err == nil {
+			t.Fatalf("Follow status after abandoned activation = %+v, want error", status)
+		}
+	})
+}

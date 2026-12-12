@@ -187,6 +187,7 @@ type managedJob struct {
 	providerName  string
 	cwd, mode     string
 	parentID      string
+	followThread  string
 	turnText      string
 	settled       bool
 	// maxContinue is the follow-up turns this run was prepared to take after its
@@ -1073,6 +1074,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	}
 	job.mu.Lock()
 	job.provider = provider
+	job.followThread = resume
 	job.err = err
 	if err == nil {
 		job.phase = "awaiting_activation"
@@ -1081,6 +1083,9 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	}
 	job.mu.Unlock()
 	if err != nil {
+		if job.parentID != "" && resume != "" && !codingagent.NoProcessStarted(err) {
+			r.consumeFollow(job.parentID, resume)
+		}
 		if provider != nil {
 			_, closeErr := provider.Close()
 			err = errors.Join(err, closeErr)
@@ -1122,6 +1127,9 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		}
 		job.mu.Unlock()
 		if !activated {
+			if job.parentID != "" && resume != "" {
+				r.consumeFollow(job.parentID, resume)
+			}
 			exit, closeErr := provider.Close()
 			// The store error, if any, is kept on the job by finish.
 			_ = r.finish(job, "unresolved", nil, errors.Join(errors.New("managed preparation ended before activation"), closeErr), "interrupted", unconfirmedSession(provider, exit))
@@ -1167,11 +1175,23 @@ func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json
 	launched := false
 	defer func() {
 		if !launched {
+			job.mu.Lock()
+			followThread := job.followThread
+			job.mu.Unlock()
+			if job.parentID != "" && followThread != "" {
+				r.consumeFollow(job.parentID, followThread)
+			}
 			job.cancel()
 			go r.abandon(job, errors.New("managed activation did not produce a confirmed running receipt"))
 		}
 	}()
-	run, _, err := r.run(ctx, job.id)
+	// Derive a bounded store context from job.ctx rather than the caller's ctx:
+	// a client disconnect must not cancel runs.started after claimActivation has
+	// marked the job activated, while Stop and Close still cancel activation
+	// through job.ctx.
+	storeCtx, stopStore := context.WithTimeout(job.ctx, managedActivateStoreBudget)
+	defer stopStore()
+	run, _, err := r.run(storeCtx, job.id)
 	if err != nil {
 		return nil, err
 	}
@@ -1191,7 +1211,7 @@ func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json
 	if err != nil {
 		return nil, err
 	}
-	result, err := r.client.Workbench(ctx, "runs.started", input)
+	result, err := r.client.Workbench(storeCtx, "runs.started", input)
 	if err != nil {
 		return nil, err
 	}
@@ -1199,8 +1219,12 @@ func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json
 	job.activation = append(json.RawMessage(nil), result...)
 	job.phase = "running"
 	turnText := job.turnText
+	followThread := job.followThread
 	job.mu.Unlock()
 	launched = true
+	if job.parentID != "" && followThread != "" {
+		r.consumeFollow(job.parentID, followThread)
+	}
 	// A follow-up's session already has the task. Sending the brief again would
 	// repeat the first turn. The queued message is the one turn this process gets.
 	brief := managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue)
@@ -1280,6 +1304,11 @@ func (j *managedJob) claimActivation(owner, session string, pid int) (receipt js
 // and runs.protocol("ready") to surface provider_thread_id in the activate
 // receipt before returning the confirmed runs.started receipt.
 var managedActivateInitWait = 2 * time.Second
+
+// managedActivateStoreBudget bounds Activate's store round trips (runs.get and
+// runs.started) on a context derived from job.ctx so client disconnects do not
+// abandon an activated run.
+var managedActivateStoreBudget = 30 * time.Second
 
 func managedTurn(provider, mode, brief string, maxContinue int) string {
 	var opening string
@@ -1493,7 +1522,10 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 		}
 		changed := false
 		if e.Text != "" {
-			remaining := maxManagedOutput - job.output.Len()
+			remaining := job.outputLimit() - job.output.Len()
+			if remaining < 0 {
+				remaining = 0
+			}
 			text := e.Text
 			if len(text) > remaining {
 				// Cut at a whole escape: the seam has already escaped this text.
@@ -1942,6 +1974,15 @@ func (r *ManagedRunner) releaseFollow(id, thread string) {
 	f := r.follows[id]
 	if f != nil && f.threadID == thread {
 		f.taken = false
+	}
+}
+
+func (r *ManagedRunner) consumeFollow(id, thread string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f := r.follows[id]
+	if f != nil && f.threadID == thread {
+		delete(r.follows, id)
 	}
 }
 

@@ -97,6 +97,11 @@ under **Unreleased** in the same commit as the code.
   disabling `llm.local.dynamic_tools` or switching to a non-local provider turns
   dynamic mode off and restores all tool schemas.
 
+- `manvi serve` managed runs:
+  - `Activate` now runs `runs.get` and `runs.started` on a bounded context derived from `job.ctx` rather than the caller's request context, so a client disconnect mid-activation lets `runs.started` finish and caches the receipt for retries while `Stop`/`Close` still cancel activation and abandon the run.
+  - Multi-turn continuation runs now reserve output headroom in `drive` when further continuation turns remain and compact prior turn text at safe neutralised boundaries (preserving prior durable claim lines) in `deliver`, preventing a full 128 KiB turn from rejecting Turn 2+ with `E_CONTINUE_LIMIT`.
+  - `awaitContinuation` now captures `idleDeadline` once alongside the `idle` timer so refused follow-ups no longer advance `idle_deadline` past actual timer expiry.
+  - Consumed `r.follows` entries are now deleted via `consumeFollow` after follow-up activation succeeds and on non-retryable failure or abandon paths, eliminating the per-run follow-up map leak and perpetual `"launching"` status while preserving `releaseFollow` retry on `NoProcessStarted`.
 
 **The 2026-11-23 land** (one entry per landed lane)
 
