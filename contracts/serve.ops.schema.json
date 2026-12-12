@@ -635,7 +635,8 @@
       "fields": {
         "caller_class": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "dry_run": {
           "type": "boolean",
@@ -1698,6 +1699,16 @@
         "allow_same_dir": {
           "type": "boolean",
           "required": true
+        },
+        "assist_caller_classes": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
         },
         "command_allowlist_default": {
           "type": "string",

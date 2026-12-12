@@ -33,10 +33,10 @@ const OpWorkAssistComplete = "work.assist.complete"
 // the runner's redacted provider text.
 const ErrProviderAuth = "E_PROVIDER_AUTH"
 
-// ErrBudgetExceeded answers a background cloud assist call refused because the
-// server's sliding-window call limit or daily token budget was reached.
-// Interactive callers and local providers are unaffected.
-const ErrBudgetExceeded = "E_BUDGET_EXCEEDED"
+// ErrBudgetExceeded (declared in budget_pool.go) also answers a background
+// cloud assist call refused because the server's sliding-window call limit or
+// daily token budget was reached. Interactive callers and local providers are
+// unaffected.
 
 // Assist caller classes distinguish interactive user actions from background
 // automation. Omitted caller_class defaults to AssistCallerInteractive.
