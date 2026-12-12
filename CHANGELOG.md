@@ -23,6 +23,14 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- TUI background polarity: a light terminal that does not export `COLORFGBG`
+  (Ghostty, Kitty, WezTerm, iTerm2, anything over ssh) was painted with the dark
+  theme. `Terminal.Start` now asks the terminal for its background with an OSC 11
+  query, bounded to 75 ms and sent only when both ends are a tty, colour is on,
+  and neither `MANVI_TUI_THEME` nor `COLORFGBG` already answers; a silent
+  terminal costs that wait and nothing else. A reply that arrives late is
+  discarded by the input decoder instead of reaching the composer as typed
+  text. Salvaged from closed PR #197.
 - TUI Inspector below 116 columns: Ctrl+B and `/inspector` used to report
   "inspector open" while nothing was drawn. From 28 to 115 columns the
   Inspector now opens as a centered modal overlay (keys, wheel, click and
