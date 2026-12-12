@@ -1015,6 +1015,33 @@ printf '    covered: a search that opened no files is distinguishable from one t
 
 rm -rf "$grepdir"
 
+step "Cross-repo — schema parity (dc-parity)"
+dc_parity_bin="${DC_PARITY_BIN:-}"
+if [[ -z "$dc_parity_bin" ]] && have dc-parity; then
+  dc_parity_bin="$(command -v dc-parity)"
+elif [[ -z "$dc_parity_bin" && -x "../DevCouncil/rust/target/release/dc-parity" ]]; then
+  dc_parity_bin="../DevCouncil/rust/target/release/dc-parity"
+elif [[ -z "$dc_parity_bin" && -x "../DevCouncil/rust/target/debug/dc-parity" ]]; then
+  dc_parity_bin="../DevCouncil/rust/target/debug/dc-parity"
+elif [[ -z "$dc_parity_bin" && -f "../DevCouncil/rust/dc-parity/Cargo.toml" ]]; then
+  (cd ../DevCouncil/rust && cargo build -q -p dc-parity --bin dc-parity) \
+    || fail "building dc-parity from ../DevCouncil/rust"
+  dc_parity_bin="../DevCouncil/rust/target/debug/dc-parity"
+fi
+if [[ -n "$dc_parity_bin" && -x "$dc_parity_bin" ]]; then
+  parity_args=(--json --manvi "$PWD" --dcstore-bin "$RUST_DEBUG/dcstore" --dcverify-bin "$RUST_DEBUG/dcverify" --dcgrep-bin "$RUST_DEBUG/dcgrep")
+  if [[ -d "../DevCouncil" ]]; then
+    parity_args+=(--devcouncil "../DevCouncil")
+  fi
+  parity_out="$("$dc_parity_bin" "${parity_args[@]}")" \
+    || { printf '%s\n' "$parity_out" >&2; fail "dc-parity schema parity check failed"; }
+  grep -q '"ok":true' <<<"$parity_out" \
+    || { printf '%s\n' "$parity_out" >&2; fail "dc-parity did not report ok:true"; }
+  printf '    covered: dc-parity verified schema compatibility across DevCouncil, Manvi pin, and built binaries\n'
+else
+  notcovered "dc-parity not available — cross-repo schema parity was not checked"
+fi
+
 # Repo navigation. The index is optional — a machine without devmap can still
 # run everything else — so its absence is reported rather than failing the gate.
 #
