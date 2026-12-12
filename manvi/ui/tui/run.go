@@ -409,13 +409,11 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 			}
 
 		case <-r.term.Resized():
-			w, h := r.term.Size()
-			r.painter.Resize(w, h)
-			r.apply(ctx, ActionResize{W: w, H: h})
+			r.syncTermSize(ctx, false)
 			dirty = true
 
 		case <-r.term.Resumed():
-			r.painter.Invalidate()
+			r.syncTermSize(ctx, true)
 			dirty = true
 
 		case <-frameWait:
@@ -490,6 +488,23 @@ func (r *Runner) drainActions(
 	return nil, false, false
 }
 
+// syncTermSize queries the current terminal dimensions, resizes (and optionally
+// invalidates) the painter, and dispatches ActionResize to the app.
+func (r *Runner) syncTermSize(ctx context.Context, invalidate bool) {
+	if r.term != nil {
+		w, h := r.term.Size()
+		if r.painter != nil {
+			r.painter.Resize(w, h)
+			if invalidate {
+				r.painter.Invalidate()
+			}
+		}
+		r.apply(ctx, ActionResize{W: w, H: h})
+	} else if invalidate && r.painter != nil {
+		r.painter.Invalidate()
+	}
+}
+
 // clean prepares untrusted text for the frame: credential values removed,
 // terminal control sequences neutralised.
 //
@@ -538,16 +553,7 @@ func (r *Runner) apply(ctx context.Context, act Action) {
 			r.reader = input.NewReader(r.cfg.In)
 			go r.reader.Run()
 		}
-		if r.term != nil {
-			w, h := r.term.Size()
-			if r.painter != nil {
-				r.painter.Resize(w, h)
-				r.painter.Invalidate()
-			}
-			r.apply(ctx, ActionResize{W: w, H: h})
-		} else if r.painter != nil {
-			r.painter.Invalidate()
-		}
+		r.syncTermSize(ctx, true)
 		if t.Err != nil {
 			r.loopPost(ActionNotice{Text: "external editor failed: " + t.Err.Error(), Status: StatusWarn})
 			return
