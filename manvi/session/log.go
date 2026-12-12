@@ -228,6 +228,15 @@ type (
 		// closed it — so its zero usage and absent price are not an unpriced
 		// step's. A step that was answered never carries it.
 		NoResponse bool `json:"no_response,omitempty"`
+		// EstimatedInputTokens is the harness's pre-request heuristic token
+		// estimate for this step, paired with Usage.InputTokens to calibrate
+		// the estimator across turn boundaries and resumed sessions.
+		EstimatedInputTokens int `json:"estimated_input_tokens,omitempty"`
+		// Provider and Model identify the tokenizer that produced Usage.
+		// Calibration only replays contiguous samples from the active
+		// (provider, model) run.
+		Provider string `json:"provider,omitempty"`
+		Model    string `json:"model,omitempty"`
 	}
 	// MessageData carries a whole message.
 	MessageData struct {
@@ -1134,6 +1143,62 @@ func (l *Log) CompactedCalls() (map[llm.CallID]struct{}, error) {
 		}
 	}
 	return out, nil
+}
+
+// CalibrationSample is one (estimated, actual) input-token pair from an
+// answered step, used to hydrate the token budget calibrator across turns and
+// resumed sessions.
+type CalibrationSample struct {
+	Estimated int
+	Actual    int
+}
+
+// CalibrationSamples returns the (Estimated, Actual) input-token observations
+// from the trailing contiguous run of answered step/end events matching
+// (provider, model).
+//
+// Intervening answered steps from a different provider or model reset the run
+// so a new tokenizer starts uncalibrated. Steps marked NoResponse are ignored
+// so a failed request does not discard earlier calibration. Records without
+// positive estimated and actual counts (including legacy step/end events) are
+// skipped.
+func (l *Log) CalibrationSamples(provider, model string) ([]CalibrationSample, error) {
+	if l == nil {
+		return nil, nil
+	}
+	l.mu.RLock()
+	events := append([]Event(nil), l.events...)
+	l.mu.RUnlock()
+
+	var samples []CalibrationSample
+	for _, event := range events {
+		if event.Type != StepEnd {
+			continue
+		}
+		if len(event.Data) == 0 {
+			samples = samples[:0]
+			continue
+		}
+		var data StepEndData
+		if err := json.Unmarshal(event.Data, &data); err != nil {
+			return nil, fmt.Errorf("session: event %d: %w", event.Seq, err)
+		}
+		if data.NoResponse {
+			continue
+		}
+		if data.Provider != provider || data.Model != model {
+			samples = samples[:0]
+			continue
+		}
+		if data.EstimatedInputTokens <= 0 || data.Usage.InputTokens <= 0 {
+			continue
+		}
+		samples = append(samples, CalibrationSample{
+			Estimated: data.EstimatedInputTokens,
+			Actual:    data.Usage.InputTokens,
+		})
+	}
+	return samples, nil
 }
 
 // withProjection runs read against the projection once it is warm, building it
