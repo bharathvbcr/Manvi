@@ -33,6 +33,9 @@ type Config struct {
 	// FirstSession, when set, is created at launch and revealed once the
 	// startup Fold M unfold completes (or immediately when animation is off).
 	FirstSession bool
+	// InitialPrompt, when non-empty, is submitted to the first session as soon
+	// as it is created (supporting `manvi --prompt TEXT` / `manvi tui --prompt TEXT`).
+	InitialPrompt string
 	// Scrubber removes known credential values from everything on its way to
 	// the frame. Optional only in the sense that an empty one is used when it
 	// is nil; a caller that has resolved credentials must pass the scrubber
@@ -68,7 +71,8 @@ type Runner struct {
 	stderrWriter *os.File
 	// done closes when the runner stops. Every producer outside the loop
 	// selects on it (see post), because after the stop nothing drains actions.
-	done chan struct{}
+	done              chan struct{}
+	initialPromptOnce sync.Once
 
 	focused   bool
 	ttyPaused bool
@@ -804,6 +808,11 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 				return
 			}
 			r.post(ActionSessionAdded{ID: id, Title: title})
+			if prompt := strings.TrimSpace(r.cfg.InitialPrompt); prompt != "" {
+				r.initialPromptOnce.Do(func() {
+					r.runEffect(ctx, EffectSubmit{SessionID: id, Text: prompt})
+				})
+			}
 		}()
 
 	case EffectCloseSession:

@@ -28,7 +28,8 @@ import (
 const usage = `manvi — the DevCouncil execution harness
 
 Usage:
-  manvi                             Full-screen face: transcript, composer, approvals, dashboard
+  manvi [--prompt TEXT] [--resume ID]
+                                    Full-screen face: transcript, composer, approvals, dashboard
   manvi doctor                      Check configuration, store reachability, and weakened gates
   manvi gusset-check                Prove the linked Rust engine is dc-glob on Gusset
   manvi flags [--all]               Show settings, their values, and where each value came from
@@ -48,16 +49,17 @@ Usage:
   manvi tiers                       Show the model and effort each tier runs at, and where each came from
   manvi local [--resolve]           Find local model servers; --resolve prints what a run would use,
                                     --timeout DURATION bounds the scan
-  manvi use|global [cloud|local] [--json]
-                                    Choose, for every app that runs manvi, the cloud (Claude) or a local model server;
-                                    cloud takes --model, local takes --base-url and --model
+  manvi use|global [cloud|bedrock|local] [--json]
+                                    Choose, for every app that runs manvi, the cloud (Claude), AWS Bedrock, or a local model server;
+                                    cloud takes --model, bedrock takes --model and --region, local takes --base-url and --model
   manvi pull                        Fast-forward the current branch; refuses a dirty tree
   manvi push                        Push the current branch to its configured upstream
   manvi issues                      Report open GitHub issues, newest activity first
   manvi watch [--json]              Render the event stream: a terminal face, or NDJSON for CI
   manvi run [-p] PROMPT             Drive one turn with no terminal: scripts, CI, benchmarks
   manvi reflect --session ID        Turn one finished session into at most one lesson, filed under .devcouncil/artifacts/lessons/
-  manvi tui                         Full-screen face: transcript, composer, approvals, dashboard
+  manvi tui [--prompt TEXT] [--resume ID]
+                                    Full-screen face: transcript, composer, approvals, dashboard
   manvi map build                   Index the repository for navigation and the neighbour rule
   manvi map rebuild                 Discard the index and rebuild it, when its analysis is in doubt
   manvi map status                  Report index freshness, areas, and how permissive the rule is
@@ -505,8 +507,8 @@ func run(out, notes io.Writer, args []string) error {
 		}
 	}
 
-	if len(args) == 0 {
-		return runTUI(reg, nil)
+	if len(args) == 0 || isTUIFlag(args[0]) {
+		return runTUI(reg, args)
 	}
 
 	switch args[0] {
@@ -613,8 +615,8 @@ func grepClient(root string) *dcgrep.Client {
 // until it is listed here, which fails toward a store that says it cannot open
 // rather than toward a file nobody asked to have changed.
 func preparesRepository(args []string) bool {
-	if len(args) == 0 {
-		return true // the bare command is the full-screen face
+	if len(args) == 0 || isTUIFlag(args[0]) {
+		return true // the bare command (with optional TUI flags) is the full-screen face
 	}
 	if len(args) > 1 && (args[1] == "-h" || args[1] == "--help") {
 		return false
@@ -705,11 +707,20 @@ var subcommandHelp = map[string]string{
 	"push":         "usage: manvi push\n\nPush the current branch to its configured upstream.",
 	"issues":       "usage: manvi issues\n\nReport open GitHub issues via gh, newest activity first.",
 	"watch":        "usage: manvi watch [--json]\n\nRender the event stream as a terminal face or NDJSON for CI.",
-	"tui":          "usage: manvi tui\n\nLaunch the full-screen interactive terminal face (same as running bare 'manvi').",
+	"tui":          "usage: manvi tui [--prompt TEXT] [--resume ID] [--yolo]\n\nLaunch the full-screen interactive terminal face (same as running bare 'manvi').",
 	"map":          "usage: manvi map status | build | rebuild\n\nInspect, build, or rebuild the repository code graph index.",
-	"probe":        "usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n\nMake one real live request to verify a provider's wire contract (anthropic, gemini, local, xai).",
+	"probe":        "usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n\nMake one real live request to verify a provider's wire contract (anthropic, bedrock, gemini, local, xai).",
 	"logo":         "usage: manvi logo [--svg]\n\nPrint the Fold M mark in the terminal, or emit it as SVG.",
 	"version":      "usage: manvi version [--json] [--check [--prerelease]]\n\nPrint build identity (version, revision, toolchain), or check GitHub releases for updates.",
+}
+
+// isTUIFlag reports whether arg is a flag accepted directly by bare `manvi`
+// (forwarded to runTUI).
+func isTUIFlag(arg string) bool {
+	return arg == "--prompt" || arg == "-p" || arg == "--resume" ||
+		strings.HasPrefix(arg, "--prompt=") ||
+		strings.HasPrefix(arg, "-p=") ||
+		strings.HasPrefix(arg, "--resume=")
 }
 
 // takeYolo removes every --yolo from args and reports whether one was there.

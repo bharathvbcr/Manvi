@@ -62,6 +62,17 @@ func tierFallbackKey(t agents.Tier) string { return tierModelKey(t) + ".fallback
 // environment and 'manvi flags set'. See agents.ParseRoster for the grammar.
 const rosterKey = tierPrefix + "roster"
 
+// bedrockRegionKey and bedrockModelKey configure Amazon Bedrock routing in
+// operator scope (user config, environment, or flags set).
+const (
+	bedrockRegionKey = "llm.bedrock.region"
+	bedrockModelKey  = "llm.bedrock.model"
+)
+
+func isBedrockKey(key string) bool {
+	return key == bedrockRegionKey || key == bedrockModelKey
+}
+
 // isTierKey reports whether a config key belongs to the tier namespace. The
 // bare "llm.tier" counts: a scalar there is a typo for one of the keys under it,
 // and refusing it as a tier key says which rule it broke.
@@ -95,13 +106,23 @@ func tierFlagDefs() []flags.Def {
 			},
 		)
 	}
-	defs = append(defs, flags.Def{
-		Key: rosterKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
-		Description: "The team a dispatching model may choose from by name: comma-separated " +
-			"name=tier:provider/model[@effort] entries, for example " +
-			"fable=advisor:anthropic/claude-fable-5-2,scout=basic:gemini/gemini-4-hydrogen. " +
-			"A member is admitted only at or below a role's ceiling, by its own tier. Operator scope, as a tier is.",
-	})
+	defs = append(defs,
+		flags.Def{
+			Key: rosterKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
+			Description: "The team a dispatching model may choose from by name: comma-separated " +
+				"name=tier:provider/model[@effort] entries, for example " +
+				"fable=advisor:anthropic/claude-fable-5-2,scout=basic:gemini/gemini-4-hydrogen. " +
+				"A member is admitted only at or below a role's ceiling, by its own tier. Operator scope, as a tier is.",
+		},
+		flags.Def{
+			Key: bedrockRegionKey, Kind: flags.KindString, Default: "us-east-1", Mutable: flags.HumanOnly,
+			Description: "AWS region for Amazon Bedrock Runtime requests (e.g. us-east-1). Operator scope.",
+		},
+		flags.Def{
+			Key: bedrockModelKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
+			Description: "Amazon Bedrock model or inference profile ID (e.g. us.anthropic.claude-sonnet-4-6-v1). Operator scope.",
+		},
+	)
 	return defs
 }
 
@@ -215,7 +236,7 @@ func isEndpointKey(key string) bool { return slices.Contains(endpointKeys, key) 
 // endpoint, so it is safe in a file only the operator writes; 'manvi use local
 // --model' saves it there.
 func isUserConfigKey(key string) bool {
-	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || key == flags.LLMLocalModel
+	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || isBedrockKey(key) || key == flags.LLMLocalModel
 }
 
 // splitConfiguredKeys partitions reg.ConfiguredKeys() into keys supplied by the

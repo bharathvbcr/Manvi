@@ -30,12 +30,67 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
+// tuiOptions holds the CLI flags accepted by `manvi` / `manvi tui`.
+type tuiOptions struct {
+	prompt string
+	resume string
+}
+
+// parseTUIArgs parses `--prompt` (`-p`) and `--resume` flags for the interactive TUI.
+func parseTUIArgs(args []string) (tuiOptions, error) {
+	var opts tuiOptions
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		next := func(name string) (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("manvi tui: %s requires a value", name)
+			}
+			i++
+			return args[i], nil
+		}
+		switch {
+		case arg == "-p" || arg == "--prompt":
+			v, err := next(arg)
+			if err != nil {
+				return tuiOptions{}, err
+			}
+			opts.prompt = v
+		case strings.HasPrefix(arg, "--prompt="):
+			opts.prompt = strings.TrimPrefix(arg, "--prompt=")
+		case strings.HasPrefix(arg, "-p="):
+			opts.prompt = strings.TrimPrefix(arg, "-p=")
+		case arg == "--resume":
+			v, err := next(arg)
+			if err != nil {
+				return tuiOptions{}, err
+			}
+			opts.resume = strings.TrimSpace(v)
+			if opts.resume == "" {
+				return tuiOptions{}, errors.New("manvi tui: --resume requires a session id or unique prefix")
+			}
+		case strings.HasPrefix(arg, "--resume="):
+			opts.resume = strings.TrimSpace(strings.TrimPrefix(arg, "--resume="))
+			if opts.resume == "" {
+				return tuiOptions{}, errors.New("manvi tui: --resume requires a session id or unique prefix")
+			}
+		default:
+			return tuiOptions{}, fmt.Errorf("manvi tui: unknown argument %q (supported: --prompt TEXT, --resume ID, --yolo)", arg)
+		}
+	}
+	return opts, nil
+}
+
 // runTUI starts the full-screen face.
 func runTUI(reg *flags.Registry, args []string) error {
+	opts, err := parseTUIArgs(args)
+	if err != nil {
+		return err
+	}
 	host := &harnessHost{
-		reg:          reg,
-		sessions:     map[string]*tuiSession{},
-		firstSession: make(chan string, 1),
+		reg:             reg,
+		sessions:        map[string]*tuiSession{},
+		firstSession:    make(chan string, 1),
+		resumeSessionID: opts.resume,
 	}
 
 	// The credential backstop, armed before the first frame. `manvi run`,
@@ -46,10 +101,11 @@ func runTUI(reg *flags.Registry, args []string) error {
 	_, scrubber := host.creds()
 
 	runner, err := tui.New(tui.Config{
-		Host:         host,
-		Title:        "manvi",
-		FirstSession: true,
-		Scrubber:     scrubber,
+		Host:          host,
+		Title:         "manvi",
+		FirstSession:  true,
+		InitialPrompt: opts.prompt,
+		Scrubber:      scrubber,
 	})
 	if errors.Is(err, term.ErrNotATerminal) {
 		// Named rather than generic. "not a terminal" sends an operator looking
@@ -354,6 +410,9 @@ type harnessHost struct {
 	// do with. Buffered, and sent to once, so the send never blocks the UI.
 	firstSession chan string
 	announceOnce sync.Once
+	// resumeSessionID, when non-empty, is consumed by the first NewSession call
+	// so `manvi --resume ID` / `manvi tui --resume ID` resumes that saved session.
+	resumeSessionID string
 
 	mu       sync.Mutex
 	sessions map[string]*tuiSession
@@ -393,8 +452,8 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 		{Name: "agents", Summary: "sub-agent roles, the tier each runs on, and that tier's model"},
 		{Name: "budget", Args: "[reconcile]", Summary: "Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD"},
 		{Name: "local", Args: "[--resolve] [--timeout DURATION]", Summary: "find local model servers and what they serve"},
-		{Name: "use", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "run on the cloud or on a local model server, for this and every new manvi", Mutating: true},
-		{Name: "global", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "alias for /use — the same cloud/local switch", Mutating: true},
+		{Name: "use", Args: "[cloud|bedrock|local] [--model ID] [--region REGION] [--base-url URL]", Summary: "run on the cloud, AWS Bedrock, or a local model server, for this and every new manvi", Mutating: true},
+		{Name: "global", Args: "[cloud|bedrock|local] [--model ID] [--region REGION] [--base-url URL]", Summary: "alias for /use — the same cloud/bedrock/local switch", Mutating: true},
 		{Name: "tiers", Summary: "which model each agent tier runs, and where each value came from"},
 		{Name: "version", Summary: "which build this is"},
 		{Name: "pull", Summary: "fast-forward the current branch; refuses a dirty tree", Mutating: true},
@@ -495,18 +554,35 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	h.mu.Lock()
 	h.seq++
 	id := fmt.Sprintf("S%d", h.seq)
+	resumeRef := h.resumeSessionID
+	h.resumeSessionID = ""
 	h.mu.Unlock()
 
-	// Minted here rather than derived from the tab label, which is not a valid
-	// identifier and is reused by the next run's first tab. It is minted before
-	// the tool surface because the surface names its board audit trail by it.
-	storeID, err := session.NewID()
-	if err != nil {
-		return "", "", fmt.Errorf("this session could not be given a durable identifier: %w", err)
+	var (
+		storeID    string
+		resumedLog *session.Log
+		err        error
+	)
+	if resumeRef != "" {
+		storeID, resumedLog, err = openSession(io.Discard, h.sessionStore(), runOptions{resume: resumeRef})
+		if err != nil {
+			return "", "", fmt.Errorf("resuming session %q: %w", resumeRef, err)
+		}
+	} else {
+		// Minted here rather than derived from the tab label, which is not a valid
+		// identifier and is reused by the next run's first tab. It is minted before
+		// the tool surface because the surface names its board audit trail by it.
+		storeID, err = session.NewID()
+		if err != nil {
+			return "", "", fmt.Errorf("this session could not be given a durable identifier: %w", err)
+		}
 	}
 	s, err := newSessionState(h.reg, id, storeID, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	if err != nil {
 		return "", "", err
+	}
+	if resumedLog != nil {
+		s.log = resumedLog
 	}
 
 	sink := h.sinkFor(id)

@@ -459,6 +459,22 @@ func DefaultRequirements() []Requirement {
 			// going. A variable added here that names someone else's service
 			// must be added to that check too.
 		},
+		{
+			Provider: "bedrock",
+			EnvVars:  []string{"AWS_BEARER_TOKEN_BEDROCK"},
+			Doc:      "AWS Bedrock credentials via AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, ~/.aws/credentials, or AWS_BEARER_TOKEN_BEDROCK",
+			// AWS SigV4 credentials may come from ~/.aws/credentials or AWS_* env vars,
+			// so a bearer token env var is optional here.
+			Optional: true,
+			Related: []string{
+				"AWS_ACCESS_KEY_ID",
+				"AWS_SECRET_ACCESS_KEY",
+				"AWS_SESSION_TOKEN",
+				"AWS_PROFILE",
+				"AWS_REGION",
+				"AWS_DEFAULT_REGION",
+			},
+		},
 	}
 }
 
