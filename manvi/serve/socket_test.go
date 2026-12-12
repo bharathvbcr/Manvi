@@ -1534,3 +1534,42 @@ func TestSocketEvictsStalledControllerAndFreesSlot(t *testing.T) {
 		})
 	}
 }
+
+// An answer the encoder cannot serialise is a defect in the harness. The wire
+// message says so without carrying what json.Marshal quoted from the value; the
+// reason goes to the log.
+func TestSocketReplyResultDoesNotPutTheEncoderErrorOnTheWire(t *testing.T) {
+	var log strings.Builder
+	s := &SocketServer{cfg: SocketConfig{Log: &log}}
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+
+	got := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(client).ReadString('\n')
+		got <- line
+	}()
+	// A channel has no JSON form, so the encoder fails with its own wording.
+	unserialisable := struct{ SecretFieldName chan int }{make(chan int)}
+	s.replyResult(server, "q1", unserialisable)
+	var line string
+	select {
+	case line = <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no response reached the client")
+	}
+	var resp Response
+	if err := json.Unmarshal([]byte(line), &resp); err != nil {
+		t.Fatalf("decode %q: %v", line, err)
+	}
+	if resp.OK || resp.Error == nil || resp.Error.Code != ErrInternal || resp.ID != "q1" {
+		t.Fatalf("response = %+v, want an E_INTERNAL error for q1", resp)
+	}
+	if strings.Contains(line, "SecretFieldName") || strings.Contains(line, "chan") || strings.Contains(line, "unsupported") {
+		t.Fatalf("the encoder's error reached the wire: %s", line)
+	}
+	if !strings.Contains(log.String(), "unsupported type") {
+		t.Fatalf("the reason was not logged: %q", log.String())
+	}
+}

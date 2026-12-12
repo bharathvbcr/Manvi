@@ -1072,7 +1072,14 @@ func (s *SocketServer) reply(conn net.Conn, resp Response) bool {
 func (s *SocketServer) replyResult(conn net.Conn, id string, result any) bool {
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		return s.reply(conn, Response{ID: id, Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding the answer: %v", err)}})
+		// The reason stays in the log: the wire message names the defect without
+		// carrying whatever the encoder quoted from the value (server.go does
+		// the same for a lane's result).
+		s.logf("encoding the answer to %s: %v", id, err)
+		return s.reply(conn, Response{ID: id, Error: &Error{
+			Code:    ErrInternal,
+			Message: "the harness failed to encode the response; this is a defect in manvi, not in the request",
+		}})
 	}
 	return s.reply(conn, Response{ID: id, OK: true, Result: encoded})
 }

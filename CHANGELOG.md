@@ -23,6 +23,10 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- The socket transport no longer puts a JSON encoder's raw error text into the
+  wire message when it cannot serialise an answer; the reason goes to the log
+  and the client gets the same generic E_INTERNAL message the stdio path sends.
+
 - `manvi serve` no longer ignores response write failures. Responses go through
   one bounded queue (frames and bytes) with a single writer goroutine, so no lock
   is held across a blocking write; the first write error, or a client that stops
