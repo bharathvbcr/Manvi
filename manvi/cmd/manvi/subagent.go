@@ -65,6 +65,9 @@ type subAgentConfig struct {
 	coreToolsOnly   bool
 	assertInvariant bool
 	systemPrompt    string
+	// sessionID is the parent face's session identifier so child turns
+	// accumulate spend under the same per-session spend breaker cap.
+	sessionID string
 	// native is the devcouncil surface this run's tools are bound to. It is
 	// held so a child can be given its own lease session derived from the
 	// dispatching agent's, rather than writing through the one every agent in
@@ -799,6 +802,7 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   cfg.coreToolsOnly,
 		assertInvariant: cfg.assertInvariant,
+		sessionID:       cfg.sessionID,
 		log:             log,
 		tools:           registry,
 		inbox:           inbox,

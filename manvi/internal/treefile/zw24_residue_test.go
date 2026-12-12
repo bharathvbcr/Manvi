@@ -878,3 +878,56 @@ func TestOpenRegularLstatFallbackErrorsNeverMatchErrNotExist(t *testing.T) {
 		}
 	})
 }
+
+func TestIsNotExistExcludesRefusalsAndFileSystemErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "plain ErrNotExist", err: fs.ErrNotExist, want: true},
+		{name: "wrapped ErrNotExist", err: &fs.PathError{Op: "open", Path: "x", Err: fs.ErrNotExist}, want: true},
+		{name: "ErrRefused only", err: ErrRefused, want: false},
+		{name: "ErrRefused joined with ErrNotExist", err: errors.Join(ErrRefused, fs.ErrNotExist), want: false},
+		{name: "ErrUnsupportedFileSystem joined with ErrNotExist", err: errors.Join(ErrUnsupportedFileSystem, fs.ErrNotExist), want: false},
+		{name: "ErrFileSystemUnknown joined with ErrNotExist", err: errors.Join(ErrFileSystemUnknown, fs.ErrNotExist), want: false},
+		{name: "other error", err: syscall.EACCES, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsNotExist(tc.err); got != tc.want {
+				t.Fatalf("IsNotExist(%v) = %v; want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOpenRegularLinkCountUnsupportedNormalizesToCannotConfirm(t *testing.T) {
+	anchor, _ := tree(t)
+	if err := os.WriteFile(filepath.Join(anchor, "doc.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	saved := handleLinkCount
+	t.Cleanup(func() { handleLinkCount = saved })
+	handleLinkCount = func(*os.File) (uint64, error) {
+		return 0, errors.Join(errors.New("platform cannot count file links"), errors.ErrUnsupported)
+	}
+
+	_, err = ReadFile(root, "doc.txt", ReadOptions{Limit: 64, SingleLink: true})
+	if err == nil {
+		t.Fatal("ReadFile succeeded when LinkCount returned ErrUnsupported")
+	}
+	if !errors.Is(err, ErrCannotConfirmSingleLink) {
+		t.Fatalf("ReadFile error = %v; want ErrCannotConfirmSingleLink", err)
+	}
+	if errors.Is(err, ErrRefused) {
+		t.Fatalf("ReadFile error = %v; must not match ErrRefused", err)
+	}
+}

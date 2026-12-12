@@ -1496,6 +1496,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(h.reg),
+		sessionID:       sessionID,
 		log:             s.log, tools: turnTools,
 	})
 	if err != nil {
@@ -1624,6 +1625,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			coreToolsOnly:   coreOnly,
 			assertInvariant: assertInvariant(h.reg),
 			systemPrompt:    systemPrompt,
+			sessionID:       sessionID,
 			// The same sink this session's own events go to, so a child's gate
 			// refusals appear in the transcript that is meant to account for
 			// the turn rather than vanishing with the child.

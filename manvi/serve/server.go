@@ -536,13 +536,17 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 	s.dispatchLane(ctx, req, nil)
 }
 
+func (s *Server) diagnosticsWriter() io.Writer {
+	if s.diagnostics != nil {
+		return s.diagnostics
+	}
+	return os.Stderr
+}
+
 // dispatchLane runs one request and writes exactly one response, normalizing
 // errors from a serve.cancel-cancelled request to E_CANCELLED.
 func (s *Server) dispatchLane(ctx context.Context, req Request, cancelEntry *laneCancelEntry) {
-	diagnostics := s.diagnostics
-	if diagnostics == nil {
-		diagnostics = os.Stderr
-	}
+	diagnostics := s.diagnosticsWriter()
 	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
 		if cancelEntry != nil && cancelEntry.cancelled.Load() {
@@ -651,6 +655,10 @@ func (s *Server) evalHello(raw json.RawMessage) (HelloResult, helloMeta, *Error)
 				p.Protocol, hostMin, hostMax, ProtocolVersion, MinProtocolVersion, MaxProtocolVersion),
 		}
 	}
+	host := strings.TrimSpace(p.Host)
+	if host != "" {
+		_, _ = fmt.Fprintf(s.diagnosticsWriter(), "manvi serve: hello host=%q protocol=%d\n", host, high)
+	}
 	capability := childenv.Advertised()
 	governance := s.governanceSummary("")
 	var assistCallerClasses []string
@@ -676,7 +684,7 @@ func (s *Server) evalHello(raw json.RawMessage) (HelloResult, helloMeta, *Error)
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
 		AssistCallerClasses:          assistCallerClasses,
-	}, helloMeta{host: strings.TrimSpace(p.Host), budgetAuthority: p.BudgetAuthority}, nil
+	}, helloMeta{host: host, budgetAuthority: p.BudgetAuthority}, nil
 }
 
 // opLimits reports the lane and deadline each served op runs under, read from

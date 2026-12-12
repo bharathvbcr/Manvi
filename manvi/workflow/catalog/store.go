@@ -222,7 +222,7 @@ func (s Store) List() ([]Entry, error) {
 // it decides what every revision's status is.
 func readPointer(dir *os.Root, id string) (current Entry, has bool, err error) {
 	raw, err := readRegular(dir, "current.json")
-	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
+	if treefile.IsNotExist(err) {
 		return Entry{}, false, nil
 	}
 	if err != nil {
@@ -320,7 +320,7 @@ func (s Store) Get(id, revision string) (Entry, error) {
 	}
 	unknown := errors.New("unknown catalog revision")
 	root, err := s.open(false)
-	if errors.Is(err, os.ErrNotExist) {
+	if treefile.IsNotExist(err) {
 		return Entry{}, unknown
 	}
 	if err != nil {
@@ -328,7 +328,7 @@ func (s Store) Get(id, revision string) (Entry, error) {
 	}
 	defer root.Close()
 	dir, err := openChild(root, id, false)
-	if errors.Is(err, os.ErrNotExist) {
+	if treefile.IsNotExist(err) {
 		return Entry{}, unknown
 	}
 	if err != nil {
@@ -340,7 +340,7 @@ func (s Store) Get(id, revision string) (Entry, error) {
 		return Entry{}, err
 	}
 	entry, matched, err := s.revisionEntry(dir, id, revision+".json", current, hasCurrent)
-	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
+	if treefile.IsNotExist(err) {
 		return Entry{}, unknown
 	}
 	if err != nil {

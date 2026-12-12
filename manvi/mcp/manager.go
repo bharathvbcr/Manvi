@@ -1064,7 +1064,7 @@ func (m *Manager) loadConfigFile(path string) (found bool, err error) {
 	data, err := m.readDeclaration(path, maxManifestBytes)
 	if err != nil {
 		switch {
-		case errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused):
+		case treefile.IsNotExist(err):
 			return false, nil
 		case errors.Is(err, treefile.ErrTooLarge):
 			return true, fmt.Errorf("mcp: %s is past the %d-byte cap: %w", path, maxManifestBytes, err)

@@ -122,7 +122,7 @@ func TestServeRecordsARefusedProviderCallbackAsTheRunsVisibleReason(t *testing.T
 			t.Cleanup(cancel)
 			// #nosec G204 -- binary is the one e2eBinary built into its own temp
 			// directory; the remaining arguments are literals and a temp path.
-			cmd := exec.CommandContext(ctx, binary, "serve", "--posture", "host", "--workbench-db", filepath.Join(t.TempDir(), "profile.sqlite"))
+			cmd := exec.CommandContext(ctx, binary, "serve", "--posture", "host", "--workbench-db", filepath.Join(t.TempDir(), "profile.sqlite"), "--legacy-workbench-crud")
 			cmd.Dir = repo
 			cmd.Env = append(os.Environ(), "MANVI_HARNESS_INIT_ENABLED=false", "DEVCOUNCIL_ROOT="+repo,
 				"MANVI_STORE_BINARY="+storeBinary, "MANVI_CLAUDE_BINARY="+fixture, "MANVI_CODEX_BINARY="+fixture, "MANVI_AGY_BINARY="+fixture)

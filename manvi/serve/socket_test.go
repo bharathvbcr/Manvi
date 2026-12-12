@@ -1448,6 +1448,25 @@ func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
 	}
 }
 
+func TestSocketProtocolMismatchDoesNotLeakAcrossConnections(t *testing.T) {
+	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
+	root := t.TempDir()
+
+	a := h.dial()
+	mismatch := a.call(OpHello, HelloParams{Protocol: 999, Host: "future-host"})
+	wantResponseCode(t, mismatch, ErrBadRequest)
+
+	refused := a.call(OpPolicyCheckFile, FileCheckParams{Root: root, Path: "src/main.go"})
+	wantResponseCode(t, refused, ErrBadRequest)
+	a.close()
+
+	b := h.dial()
+	resp := b.call(OpPolicyCheckFile, FileCheckParams{Root: root, Path: "src/main.go"})
+	if !resp.OK {
+		t.Fatalf("next connection after mismatched client failed: %+v", resp.Error)
+	}
+}
+
 // A controller that stops reading must be closed and evicted after either
 // socketWriteStall or response queue saturation, without waiting for
 // disconnectGrace, without running post-stall mutations, and freeing the slot

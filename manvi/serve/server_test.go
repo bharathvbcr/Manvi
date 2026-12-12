@@ -920,10 +920,12 @@ type failAfterNWriter struct {
 }
 
 func (f *failAfterNWriter) Write(p []byte) (int, error) {
-	if f.allow > 0 {
-		f.allow--
+	frames := max(bytes.Count(p, []byte{'\n'}), 1)
+	if f.allow >= frames {
+		f.allow -= frames
 		return len(p), nil
 	}
+	f.allow = 0
 	return 0, f.err
 }
 
@@ -1140,5 +1142,139 @@ func TestGovernanceStatusResolvesRootGrantsAndDegradedChecks(t *testing.T) {
 	}
 	if g2.StrictRun || g2.ActiveGrantCount != 3 || len(g2.NonStrictReasons) != 1 || g2.NonStrictReasons[0] != "3 override(s) applied" {
 		t.Fatalf("with root /repo/a: got %+v, want non-strict with 3 overrides", g2)
+	}
+}
+
+func TestHelloProtocolMismatchLatchesAndRefusesSubsequentOps(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+		_ = outR.Close()
+	})
+
+	srv := New(outW, hostOpts())
+	serveErr := make(chan error, 1)
+	go func() {
+		err := srv.Serve(context.Background(), inR)
+		_ = outW.Close()
+		serveErr <- err
+	}()
+
+	reader := bufio.NewReader(outR)
+	sendAndRead := func(label string, req Request) Response {
+		t.Helper()
+		encoded, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("%s: marshal request: %v", label, err)
+		}
+		if _, err := inW.Write(append(encoded, '\n')); err != nil {
+			t.Fatalf("%s: write request: %v", label, err)
+		}
+		type readResult struct {
+			line string
+			err  error
+		}
+		ch := make(chan readResult, 1)
+		go func() {
+			line, err := reader.ReadString('\n')
+			ch <- readResult{line: line, err: err}
+		}()
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				t.Fatalf("%s: read response: %v", label, res.err)
+			}
+			var resp Response
+			if err := json.Unmarshal([]byte(res.line), &resp); err != nil {
+				t.Fatalf("%s: decode response %q: %v", label, res.line, err)
+			}
+			return resp
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: timed out waiting for flushed response before EOF", label)
+			return Response{}
+		}
+	}
+
+	root := t.TempDir()
+	mismatch := sendAndRead("mismatched hello", Request{
+		ID:     "h1",
+		Op:     OpHello,
+		Params: json.RawMessage(`{"protocol":999,"host":"future-host"}`),
+	})
+	if mismatch.OK || mismatch.ID != "h1" || mismatch.Error == nil || mismatch.Error.Code != ErrBadRequest {
+		t.Fatalf("mismatched hello = %+v, want %s", mismatch, ErrBadRequest)
+	}
+
+	refused := sendAndRead("policy.check.file after mismatch", fileCheck(t, "f1", root, "src/main.go"))
+	if refused.OK || refused.ID != "f1" || refused.Error == nil || refused.Error.Code != ErrBadRequest {
+		t.Fatalf("policy.check.file after mismatch = %+v, want %s", refused, ErrBadRequest)
+	}
+
+	// Protocol mismatch is permanently latched on the connection: even a
+	// subsequent compatible hello and follow-up ops remain refused.
+	recovered := sendAndRead("valid hello", Request{
+		ID:     "h2",
+		Op:     OpHello,
+		Params: json.RawMessage(`{"protocol":1,"host":"gitpulse"}`),
+	})
+	if recovered.OK || recovered.ID != "h2" || recovered.Error == nil || recovered.Error.Code != ErrBadRequest {
+		t.Fatalf("valid hello after mismatch = %+v, want %s", recovered, ErrBadRequest)
+	}
+
+	stillRefused := sendAndRead("policy.check.file after second hello", fileCheck(t, "f2", root, "src/main.go"))
+	if stillRefused.OK || stillRefused.ID != "f2" || stillRefused.Error == nil || stillRefused.Error.Code != ErrBadRequest {
+		t.Fatalf("policy.check.file after second hello = %+v, want %s", stillRefused, ErrBadRequest)
+	}
+
+	if err := inW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveErr; err != nil {
+		t.Fatalf("Serve returned %v, want nil", err)
+	}
+}
+
+func TestPolicyCheckFileRequiresPriorHello(t *testing.T) {
+	root := t.TempDir()
+	encoded, err := json.Marshal(fileCheck(t, "no-hello", root, "src/main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := runLines(t, hostOpts(), string(encoded)+"\n")[0]
+	if resp.OK || resp.ID != "no-hello" || resp.Error == nil || resp.Error.Code != ErrHandshakeRequired {
+		t.Fatalf("policy.check.file without prior hello = %+v, want %s", resp, ErrHandshakeRequired)
+	}
+}
+
+func TestHelloLogsHostToDiagnostics(t *testing.T) {
+	var diag bytes.Buffer
+	opts := hostOpts()
+	opts.Diagnostics = &diag
+
+	var out bytes.Buffer
+	srv := New(&out, opts)
+	req, err := json.Marshal(Request{
+		ID:     "h1",
+		Op:     OpHello,
+		Params: json.RawMessage(`{"protocol":1,"host":"gitpulse"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Serve(context.Background(), bytes.NewReader(append(req, '\n'))); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	var resp Response
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("decode hello response: %v", err)
+	}
+	if !resp.OK || resp.ID != "h1" {
+		t.Fatalf("hello response = %+v, want ok", resp)
+	}
+	if !strings.Contains(diag.String(), `host="gitpulse"`) {
+		t.Fatalf("diagnostics did not log hello host:\n%s", diag.String())
 	}
 }

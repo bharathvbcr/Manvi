@@ -409,16 +409,18 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 	waiting := len(s.queue)
 	s.mu.Unlock()
 	return ServeStatusResult{
-		Protocol:        ProtocolVersion,
-		OwnerID:         s.owner,
-		ProcessID:       s.pid,
-		Controller:      controller,
-		HasController:   hasCtrl,
-		ControllerState: state,
-		ControllerHost:  ctrlHost,
-		WaitingClients:  waiting,
-		Jobs:            s.cfg.Managed.Jobs(),
-		IdleExitMS:      s.cfg.IdleExit.Milliseconds(),
+		Protocol:         ProtocolVersion,
+		OwnerID:          s.owner,
+		ProcessID:        s.pid,
+		Controller:       controller,
+		HasController:    hasCtrl,
+		ControllerState:  state,
+		ControllerHost:   ctrlHost,
+		WaitingClients:   waiting,
+		Jobs:             s.cfg.Managed.Jobs(),
+		ArmedFollows:     s.cfg.Managed.ArmedFollows(),
+		BlockedCheckouts: s.cfg.Managed.BlockedCheckouts(),
+		IdleExitMS:       s.cfg.IdleExit.Milliseconds(),
 	}
 }
 

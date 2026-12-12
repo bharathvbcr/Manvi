@@ -1185,9 +1185,11 @@ type Outcome struct {
 // Each step goes through the same phases, in order, and each phase is its own
 // method: enterStep projects history and runs the pre-step waterfall, which is
 // where compaction happens; step assembles the request and streams the
-// response; absorbResponse folds that response into the outcome; dispatchCalls
-// runs its tool calls; chargeStep spends the budget. A step with no tool calls
-// ends at closeOrBounce, the terminal checkpoint.
+// response; recordUsage accounts for its tokens and cost;
+// appendAssistantMessage journals the response; absorbResponse folds that
+// response into the outcome; dispatchCalls runs its tool calls; chargeStep
+// spends the budget. A step with no tool calls ends at closeOrBounce, the
+// terminal checkpoint.
 func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr error) {
 	// Every exit leaves the log balanced. A failed turn used to return with
 	// turn/start and step/start still open, so the projected stream carried a
@@ -1260,6 +1262,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			if hasUsage(response.Usage) {
 				l.recordUsage(&out, step, response.Usage)
 			}
+			return l.endedByError(ctx, &out, err)
+		}
+		l.recordUsage(&out, step, response.Usage)
+		if err := l.appendAssistantMessage(response); err != nil {
 			return l.endedByError(ctx, &out, err)
 		}
 		if err := l.absorbResponse(&out, step, response); err != nil {
@@ -1559,7 +1565,7 @@ func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, er
 	}
 	// Per step, so a step that ends without a response cannot inherit the
 	// previous step's figures. It reads as having had no response until
-	// absorbResponse replaces it.
+	// recordUsage replaces it.
 	l.spent = session.StepEndData{NoResponse: true}
 	l.stepOpen = true
 	return messages, nil
@@ -1627,7 +1633,8 @@ func hasUsage(u llm.Usage) bool {
 		u.CacheReadTokens > 0 ||
 		u.CacheWriteTokens > 0 ||
 		u.ReasoningTokens > 0 ||
-		u.WebSearchRequests > 0
+		u.WebSearchRequests > 0 ||
+		(u.PricingSource != "" && u.SettledCostNanoUSD >= 0)
 }
 
 // recordUsage folds one step's usage and charge into the outcome and stashes
@@ -1691,13 +1698,13 @@ func (l *Loop) recordUsage(out *Outcome, step int, usage llm.Usage) {
 	}
 }
 
-// absorbResponse folds one step's response into the outcome: its usage, its
-// message, the decoding compensations it needed and whether it hit the output
-// cap.
+// absorbResponse folds one step's response into the outcome: its step count,
+// stop reason, message, the decoding compensations it needed, and whether it
+// hit the output cap. Usage and cost are recorded earlier by recordUsage before
+// appending the assistant message.
 func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) error {
 	out.Steps = step
 	out.StopReason = response.StopReason
-	l.recordUsage(out, step, response.Usage)
 	out.Final = response.Message
 
 	if !response.Decoding.Clean() {
@@ -1897,8 +1904,14 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 	case call.Name == tools.BatchToolName:
 		// Expanded here, not in a handler: every inner call has to pass the
 		// same offered-set, repeat and accounting path as a top-level one,
-		// and those live on the loop. See batch.go.
-		result = l.runBatch(ctx, out, tally, call)
+		// and those live on the loop. Run through the registry pipeline via
+		// RunWith so admission, PreExecute, Execute, PostExecute, panic
+		// recovery, and scrubbing apply to the outer batch call. See batch.go.
+		result = l.tools.RunWith(ctx, tools.Call{
+			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
+		}, func(ctx context.Context, call tools.Call) tools.Result {
+			return l.runBatch(ctx, out, tally, call)
+		})
 
 	default:
 		callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
@@ -2576,8 +2589,22 @@ func partialResponse(stream llm.Stream) llm.Response {
 	return llm.Response{Usage: partial}
 }
 
-// streamResponse sends the request, records every chunk as it arrives and
-// then the assistant message the stream assembled.
+// appendAssistantMessage records the settled assistant message in the session
+// log and tracks its tool calls as open only after the append succeeds.
+func (l *Loop) appendAssistantMessage(response llm.Response) error {
+	if _, err := l.log.Append(session.AssistantMessage,
+		session.MessageData{Message: response.Message}); err != nil {
+		return err
+	}
+	l.openCalls = l.openCalls[:0]
+	for _, call := range response.Message.ToolCalls() {
+		l.openCalls = append(l.openCalls, call.ID)
+	}
+	return nil
+}
+
+// streamResponse sends the request, records every chunk as it arrives, and
+// returns the settled response the stream assembled.
 func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp llm.Response, retErr error) {
 	// Held so the server's own prompt_tokens can be compared against it below.
 	// The estimate is over the request as finally shaped, after every waterfall
@@ -2618,14 +2645,5 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 	// The server counted the prompt with the real tokenizer. Feeding that back
 	// is what moves the budget off a byte heuristic and onto the truth.
 	l.calib.Observe(l.lastEstimate, response.Usage.InputTokens)
-
-	if _, err := l.log.Append(session.AssistantMessage,
-		session.MessageData{Message: response.Message}); err != nil {
-		return response, err
-	}
-	l.openCalls = l.openCalls[:0]
-	for _, call := range response.Message.ToolCalls() {
-		l.openCalls = append(l.openCalls, call.ID)
-	}
 	return response, nil
 }
