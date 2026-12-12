@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -55,20 +58,61 @@ type secretDenials struct {
 	literals, subpaths []string
 }
 
+// seatbeltProfileCache caches the rendered Seatbelt SBPL profile keyed by the
+// SecretPathCache revision so repeated commands with an unchanged secret set
+// skip re-rendering the profile string.
+type seatbeltProfileCache struct {
+	mu      sync.Mutex
+	rev     uint64
+	profile string
+	builds  atomic.Uint64
+}
+
+func (p *seatbeltProfileCache) render(rev uint64, denials secretDenials) (string, error) {
+	if p == nil || rev == 0 {
+		return seatbeltProfile(denials)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rev == rev && p.profile != "" {
+		return p.profile, nil
+	}
+	rendered, err := seatbeltProfile(denials)
+	if err != nil {
+		return "", err
+	}
+	p.rev = rev
+	p.profile = rendered
+	p.builds.Add(1)
+	return rendered, nil
+}
+
 // containArgv wraps argv so it runs under a seatbelt profile that denies
 // reading the repository's secret files, or says why it cannot. It never
 // returns an uncontained argv alongside a nil error: a caller that gets an
 // error must not run the command.
-func containArgv(ctx context.Context, root string, m policy.Matcher, argv []string) ([]string, error) {
+func containArgv(ctx context.Context, root string, m policy.Matcher, allowPaths, argv []string) ([]string, error) {
+	return containArgvWithCache(ctx, root, m, allowPaths, argv, nil, nil)
+}
+
+func containArgvWithCache(
+	ctx context.Context,
+	root string,
+	m policy.Matcher,
+	allowPaths []string,
+	argv []string,
+	cache *sandbox.SecretPathCache,
+	profCache *seatbeltProfileCache,
+) ([]string, error) {
 	launcher, err := containmentLookup()
 	if err != nil {
 		return nil, err
 	}
-	denials, err := findSecretDenials(ctx, root, m)
+	files, dirs, rev, err := discoverSecrets(ctx, root, m, allowPaths, cache)
 	if err != nil {
 		return nil, err
 	}
-	profile, err := seatbeltProfile(denials)
+	profile, err := profCache.render(rev, secretDenials{literals: files, subpaths: dirs})
 	if err != nil {
 		return nil, err
 	}
@@ -77,13 +121,182 @@ func containArgv(ctx context.Context, root string, m policy.Matcher, argv []stri
 
 // findSecretDenials enumerates, under root, what policy.SecretPathPatterns
 // names, delegating the tree walk to sandbox.FindSecretPaths so secret path
-// discovery has one owner across containment modes.
-func findSecretDenials(ctx context.Context, root string, m policy.Matcher) (secretDenials, error) {
-	files, dirs, err := sandbox.FindSecretPaths(ctx, root, m)
+// discovery has one owner across containment modes, then excluding any
+// operator-allowlisted repo-relative paths.
+func findSecretDenials(ctx context.Context, root string, m policy.Matcher, allowPaths []string) (secretDenials, error) {
+	files, dirs, _, err := discoverSecrets(ctx, root, m, allowPaths, nil)
 	if err != nil {
 		return secretDenials{}, err
 	}
 	return secretDenials{literals: files, subpaths: dirs}, nil
+}
+
+// discoverSecrets enumerates the secret files and directories under root,
+// through cache when one is supplied, and removes operator-allowlisted paths.
+// The returned revision keys seatbeltProfileCache; it is zero (never cached)
+// when no cache is in use or an allowlist expanded secret directories, because
+// that expansion reads the tree outside the cache's change tracking.
+func discoverSecrets(ctx context.Context, root string, m policy.Matcher, allowPaths []string, cache *sandbox.SecretPathCache) (files, dirs []string, rev uint64, err error) {
+	resolvedAllow, err := resolveContainmentAllowPaths(root, allowPaths)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if cache != nil {
+		files, dirs, rev, err = cache.FindSecretPathsWithRevision(ctx, root, m)
+	} else {
+		files, dirs, err = sandbox.FindSecretPaths(ctx, root, m)
+	}
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if len(resolvedAllow) > 0 {
+		rev = 0
+	}
+	files, dirs, err = filterAllowedSecrets(files, dirs, resolvedAllow)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return files, dirs, rev, nil
+}
+
+// resolveContainmentAllowPaths normalizes operator-supplied repo-relative
+// allowlist entries against root and rejects any path that escapes root or
+// names root itself.
+func resolveContainmentAllowPaths(root string, allowPaths []string) ([]string, error) {
+	if len(allowPaths) == 0 {
+		return nil, nil
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolving containment root %s: %w", root, err)
+	}
+	set := map[string]bool{}
+	for _, raw := range allowPaths {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		normalized, outside := policy.NormalizeRepoPath(root, trimmed)
+		if outside || normalized == "" {
+			return nil, fmt.Errorf("containment allowlist path %q is outside repository root", raw)
+		}
+		if normalized == "." {
+			return nil, fmt.Errorf("containment allowlist path %q must name a path inside the repository root, not the root itself", raw)
+		}
+		full := filepath.Join(realRoot, filepath.FromSlash(normalized))
+		if resolved, err := filepath.EvalSymlinks(full); err == nil {
+			if !isPathEqualOrUnder(resolved, realRoot) || resolved == realRoot {
+				return nil, fmt.Errorf("containment allowlist path %q resolves outside repository root", raw)
+			}
+			full = resolved
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("resolving containment allowlist path %q: %w", raw, err)
+		}
+		set[full] = true
+	}
+	return sortedPaths(set), nil
+}
+
+func isPathEqualOrUnder(path, prefix string) bool {
+	if path == prefix {
+		return true
+	}
+	return strings.HasPrefix(path, prefix+string(filepath.Separator))
+}
+
+func isPathAllowed(path string, allowed []string) bool {
+	for _, a := range allowed {
+		if isPathEqualOrUnder(path, a) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAllowedDescendant(dir string, allowed []string) bool {
+	prefix := dir + string(filepath.Separator)
+	for _, a := range allowed {
+		if strings.HasPrefix(a, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// filterAllowedSecrets removes operator-allowlisted paths from the secret
+// denial sets. When an allowlisted path lies inside a denied secret directory,
+// that directory is expanded into denials on its non-allowlisted siblings so
+// only the allowlisted path is exposed.
+func filterAllowedSecrets(files, dirs, allowed []string) ([]string, []string, error) {
+	if len(allowed) == 0 {
+		return files, dirs, nil
+	}
+	fileSet := map[string]bool{}
+	dirSet := map[string]bool{}
+	for _, f := range files {
+		if !isPathAllowed(f, allowed) {
+			fileSet[f] = true
+		}
+	}
+	for _, d := range dirs {
+		if isPathAllowed(d, allowed) {
+			continue
+		}
+		if !hasAllowedDescendant(d, allowed) {
+			dirSet[d] = true
+			continue
+		}
+		if err := expandAllowedSecretDir(d, allowed, fileSet, dirSet); err != nil {
+			return nil, nil, err
+		}
+	}
+	return sortedPaths(fileSet), sortedPaths(dirSet), nil
+}
+
+func expandAllowedSecretDir(sdir string, allowed []string, fileSet, dirSet map[string]bool) error {
+	return filepath.WalkDir(sdir, func(path string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return fmt.Errorf("expanding secret directory %s: %w", path, wErr)
+		}
+		if path == sdir {
+			return nil
+		}
+		if isPathAllowed(path, allowed) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		switch {
+		case d.Type()&fs.ModeSymlink != 0:
+			target, lErr := filepath.EvalSymlinks(path)
+			if lErr != nil {
+				fileSet[path] = true
+				return nil //nolint:nilerr // dangling link is denied by name
+			}
+			if isPathAllowed(target, allowed) {
+				return nil
+			}
+			info, sErr := os.Stat(target)
+			if sErr != nil {
+				return sErr
+			}
+			if info.IsDir() {
+				dirSet[target] = true
+			} else {
+				fileSet[target] = true
+			}
+		case d.IsDir():
+			if hasAllowedDescendant(path, allowed) {
+				return nil
+			}
+			dirSet[path] = true
+			return fs.SkipDir
+		default:
+			fileSet[path] = true
+		}
+		return nil
+	})
 }
 
 func sortedPaths(set map[string]bool) []string {
@@ -194,8 +407,19 @@ func sbplString(s string) (string, error) {
 
 var workspaceWrapCommand = sandbox.WrapExecCommand
 
-func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, argv []string) (*sandbox.WrappedCommand, error) {
-	files, dirs, err := sandbox.FindSecretPaths(ctx, root, m)
+func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, allowPaths, argv []string) (*sandbox.WrappedCommand, error) {
+	return workspaceContainArgvWithCache(ctx, root, m, allowPaths, argv, nil)
+}
+
+func workspaceContainArgvWithCache(
+	ctx context.Context,
+	root string,
+	m policy.Matcher,
+	allowPaths []string,
+	argv []string,
+	cache *sandbox.SecretPathCache,
+) (*sandbox.WrappedCommand, error) {
+	files, dirs, _, err := discoverSecrets(ctx, root, m, allowPaths, cache)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +435,7 @@ func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, ar
 }
 
 // containedShellArgv is the argv (and any sandbox extra file descriptors) that
-// exec_command runs for command under mode. Anything other than off, secrets,
+// exec_command and runVerifyCommand run for command under mode. Anything other than off, secrets,
 // or workspace is refused, as is a host that cannot contain: the command is not
 // run, and the message says containment was unavailable.
 func (r *Registry) containedShellArgv(ctx context.Context, command string) (*sandbox.WrappedCommand, error) {
@@ -220,14 +444,14 @@ func (r *Registry) containedShellArgv(ctx context.Context, command string) (*san
 	case "", ContainmentOff:
 		return &sandbox.WrappedCommand{Argv: argv}, nil
 	case ContainmentSecrets:
-		wrapped, err := containArgv(ctx, r.deps.Root, r.matcher(), argv)
+		wrapped, err := containArgvWithCache(ctx, r.deps.Root, r.matcher(), r.deps.ExecContainmentAllowPaths, argv, &r.secretCache, &r.seatbeltCache)
 		if err != nil {
 			return nil, fmt.Errorf("secret-file containment is on (harness.exec_containment=secrets) but unavailable: %w; "+
 				"the command was not run", err)
 		}
 		return &sandbox.WrappedCommand{Argv: wrapped}, nil
 	case ContainmentWorkspace:
-		wrapped, err := workspaceContainArgv(ctx, r.deps.Root, r.matcher(), argv)
+		wrapped, err := workspaceContainArgvWithCache(ctx, r.deps.Root, r.matcher(), r.deps.ExecContainmentAllowPaths, argv, &r.secretCache)
 		if err != nil {
 			return nil, fmt.Errorf("workspace containment is on (harness.exec_containment=workspace) but unavailable: %w; "+
 				"the command was not run", err)

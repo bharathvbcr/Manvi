@@ -35,6 +35,7 @@ under **Unreleased** in the same commit as the code.
 
 - PR orchestration plane (`pr.sync`, `pr.cluster`, `pr.plan`, `pr.execute`) in `manvi serve` and matching native tools (`devcouncil_pr_sync`, `devcouncil_pr_cluster`, `devcouncil_pr_plan`, `devcouncil_pr_execute`). Read-only and dry-run operations delegate locally to `waylode-worktree pr --json`; `pr.execute` / `devcouncil_pr_execute` fail closed unless a verified `plan_hash` and either an explicit `approval_receipt` or an approved `work.decisions` `decision_id` are supplied.
 - `docs/04-visual-architecture-guide.html`: added WCAG 2.2 Level AAA (>= 7:1) high-contrast light and dark theme layers driven by `@media (prefers-contrast: more)` and a persistent header contrast toggle (`toggleContrast()` with `aria-pressed` and `localStorage` fallback), explicit accessible inline link styling, `@media (forced-colors: active)` support for Windows High Contrast Mode, and baseline Level AA contrast token fixes across default light and dark themes.
+- Sandbox network isolation (`manvi/sandbox`): unified egress mode resolution so zero-value `WorkspaceSpec` defaults fail-closed to `EgressDenyAll` on both macOS Seatbelt and Linux bubblewrap (requiring explicit `EgressOpen` for unrestricted networking), kept `--unshare-net` enabled for Linux `EgressAllowlist`, added host credential-broker Unix socket masking (`/run/user/<uid>`, `/run/dbus`, `/var/run/docker.sock`, `/run/docker.sock`), added an unprivileged Linux network-namespace loopback TCP-to-Unix proxy bridge (`WrapArgvWithNetnsBridge`, `StartLoopbackBridge`), and added an in-process Go HTTP/CONNECT egress proxy (`StartEgressProxy`) enforcing `AllowedDomains`, `DenyRawIPs`, DNS-before-dial SSRF/cloud-metadata checks, header/concurrency/timeout guardrails, and leak-free session cleanup.
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
 
 ### Changed
@@ -117,6 +118,25 @@ under **Unreleased** in the same commit as the code.
   640px with `data-label` field labels and explicit ARIA table roles (WCAG 2.2
   SC 1.3.1), and made the SQLite task-lease `pre.code` block keyboard focusable
   with a visible `:focus-visible` outline (WCAG 2.2 SC 2.1.1 and SC 2.4.7).
+- `sandbox.FindSecretPaths`: replaced the single-threaded `filepath.WalkDir`
+  loop with a bounded concurrent directory walker and a compiled
+  `policy.SecretPathPatterns` pre-filter that rejects non-matching basenames
+  and path segments before calling `m.MatchAnyFold`, while preserving exact
+  case-folding, Unicode, fail-closed bounds, and deterministic sorted output.
+  Added `FindSecretPathsWithOptions`, `SecretWalkOptions`, and
+  `DefaultPruneDirs` for opt-in pruning of dependency and build directories
+  (`node_modules`, `vendor`, `target`; off by default).
+- `manvi/sandbox`: fail closed on unset egress configuration across both macOS
+  Seatbelt and Linux bubblewrap. Zero-value `WorkspaceSpec` values now default
+  to `EgressDenyAll` (`(deny network*)` on macOS, `--unshare-net` on Linux)
+  unless `EgressOpen` is explicitly set (and `DenyNetwork: true` alongside
+  `EgressOpen` is rejected). Unknown `EgressMode` values, out-of-range
+  `ProxyPort` values, and `EgressAllowlist` with `ProxyPort <= 0` are rejected.
+  `BuildBwrapArgs` now returns `ErrUnsupportedLinuxAllowlist` whenever
+  `EgressAllowlist` is requested on Linux instead of sharing the host network
+  namespace. Added `EgressPolicy.Validate()` to reject unenforceable
+  `DenyRawIPs` / `EgressAllowlist` configurations while preserving wire
+  compatibility with Waylode's `protocols/isolation/v1.schema.json`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

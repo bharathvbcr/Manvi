@@ -16,8 +16,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
@@ -132,11 +135,61 @@ func (m EgressMode) Valid() bool {
 }
 
 // EgressPolicy configures outbound network filtering and credential injection.
+//
+// DenyRawIPs requires an enforcing egress proxy boundary (such as Waylode's
+// egress_proxy.rs, which blocks raw IP targets, private/link-local/RFC1918/ULA
+// ranges, and cloud metadata SSRF endpoints) or EgressDenyAll, which blocks all
+// network traffic at the OS sandbox boundary. OS sandboxes alone cannot inspect
+// hostnames or block raw IP dials without a proxy.
 type EgressPolicy struct {
 	Mode                    EgressMode `json:"mode"`
 	AllowedDomains          []string   `json:"allowed_domains,omitempty"`
 	DenyRawIPs              bool       `json:"deny_raw_ips"`
 	InjectCredentialOrigins []string   `json:"inject_credential_origins,omitempty"`
+	// EnforcedByProxy records that a verified enforcing egress proxy (such as
+	// Waylode's egress_proxy.rs) mediates traffic for this policy. Excluded from
+	// JSON serialization so the wire schema stays compatible with Waylode's
+	// protocols/isolation/v1.schema.json (additionalProperties: false).
+	EnforcedByProxy bool `json:"-"`
+}
+
+// Validate checks that the egress policy is internally consistent and fails
+// closed when DenyRawIPs or EgressAllowlist cannot be enforced.
+func (p EgressPolicy) Validate() error {
+	if !p.Mode.Valid() {
+		return fmt.Errorf("sandbox: invalid egress policy mode %q", p.Mode)
+	}
+	switch p.Mode {
+	case EgressDenyAll:
+		// All network egress is blocked at the OS sandbox boundary, which
+		// satisfies DenyRawIPs without requiring an egress proxy.
+		return nil
+	case EgressOpen:
+		if p.DenyRawIPs {
+			return errors.New("sandbox: DenyRawIPs cannot be enforced in open egress mode; use EgressDenyAll or EgressAllowlist with an enforcing egress proxy")
+		}
+		return nil
+	case EgressAllowlist:
+		hasDomain := false
+		for _, d := range p.AllowedDomains {
+			if strings.TrimSpace(d) != "" {
+				hasDomain = true
+				break
+			}
+		}
+		if !hasDomain {
+			return errors.New("sandbox: allowlist egress policy requires at least one allowed domain")
+		}
+		if !p.EnforcedByProxy {
+			if p.DenyRawIPs {
+				return errors.New("sandbox: allowlist egress policy with DenyRawIPs requires an enforcing egress proxy boundary (EnforcedByProxy)")
+			}
+			return errors.New("sandbox: allowlist egress policy requires an enforcing egress proxy boundary (EnforcedByProxy)")
+		}
+		return nil
+	default:
+		return fmt.Errorf("sandbox: invalid egress policy mode %q", p.Mode)
+	}
 }
 
 // ResourceLimits bounds CPU, memory, and PID usage for container lanes.
@@ -198,6 +251,7 @@ const (
 	maxProfileBytes    = 256 * 1024
 	maxGitConfigBytes  = 1024 * 1024
 	subtreeProbe       = ".manvi-containment-probe"
+	fnmatchMaxUnits    = 16384
 )
 
 var (
@@ -206,6 +260,14 @@ var (
 	ErrNestedSandbox = errors.New("sandbox: refusing to nest OS sandbox over provider-owned sandbox")
 	// ErrUnsupportedOS is returned on platforms without local OS workspace sandboxing.
 	ErrUnsupportedOS = errors.New("sandbox: local OS containment is unsupported on this OS")
+
+	// containmentWalkLimit is the active entry bound for FindSecretPaths.
+	// It equals maxContainmentWalk in production and may be overridden in tests.
+	containmentWalkLimit = maxContainmentWalk
+	// ErrUnsupportedLinuxAllowlist is returned by BuildBwrapArgs when allowlist
+	// egress is requested on Linux bubblewrap, which cannot enforce single-port
+	// allowlists without a network-namespace bridge.
+	ErrUnsupportedLinuxAllowlist = errors.New("sandbox: linux bubblewrap cannot enforce single-port allowlists without a network-namespace bridge; use EgressDenyAll or Tier 2 container isolation")
 )
 
 // CanSpawnChild enforces monotonic containment: a contained parent cannot spawn
@@ -362,6 +424,9 @@ type WorkspaceSpec struct {
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
 	AutoDiscoverSecrets bool
+	// SecretWalk optionally configures secret-path discovery when
+	// AutoDiscoverSecrets is true. The zero value preserves default pruning.
+	SecretWalk SecretWalkOptions
 	// GitDir, GitCommonDir, HooksPath, and GitPointerFile protect hooks,
 	// config, commondir, modules, and .git pointer files in standalone repos
 	// and linked worktrees. Resolved automatically when empty.
@@ -369,15 +434,82 @@ type WorkspaceSpec struct {
 	GitCommonDir   string
 	HooksPath      string
 	GitPointerFile bool
-	// EgressMode optionally configures egress handling explicitly
-	// (EgressDenyAll, EgressAllowlist, or EgressOpen). When empty, ProxyPort > 0
-	// implies allowlist mode and DenyNetwork implies deny-all mode.
+	// EgressMode configures egress handling explicitly (EgressDenyAll,
+	// EgressAllowlist, or EgressOpen). When empty, ProxyPort > 0 implies
+	// EgressAllowlist and ProxyPort == 0 fails closed to EgressDenyAll
+	// regardless of DenyNetwork. Callers must set EgressOpen explicitly to
+	// permit unrestricted networking.
 	EgressMode EgressMode
 	// DenyNetwork disables outbound networking (on Seatbelt via (deny network*),
-	// blocking Unix sockets as well; on Linux bwrap via --unshare-net).
+	// blocking Unix sockets as well; on Linux bwrap via --unshare-net). Setting
+	// DenyNetwork alongside EgressOpen is rejected as a conflicting configuration.
 	DenyNetwork bool
 	// ProxyPort, when > 0 on Seatbelt, limits outbound TCP to localhost:<ProxyPort>.
+	// Valid values are 0..65535; EgressAllowlist requires a port in 1..65535.
 	ProxyPort int
+	// EgressPolicy, when non-nil, is validated against the resolved egress mode
+	// and proxy boundary so DenyRawIPs and allowlist rules fail closed when they
+	// cannot be enforced.
+	EgressPolicy *EgressPolicy
+	// ProxySocketPath, when non-empty on Linux bwrap under EgressAllowlist,
+	// bind-mounts only this per-session host Unix socket into the --unshare-net
+	// sandbox and wraps argv with an in-namespace loopback TCP-to-Unix forwarder.
+	ProxySocketPath string
+}
+
+// resolveWorkspaceEgress validates and resolves the effective EgressMode for
+// spec. It fails closed: an empty EgressMode with ProxyPort == 0 resolves to
+// EgressDenyAll regardless of DenyNetwork.
+func resolveWorkspaceEgress(spec WorkspaceSpec) (EgressMode, error) {
+	if spec.ProxyPort < 0 || spec.ProxyPort > 65535 {
+		return "", fmt.Errorf("sandbox: invalid proxy port %d (must be 0..65535)", spec.ProxyPort)
+	}
+
+	requested := spec.EgressMode
+	if spec.EgressPolicy != nil && spec.EgressPolicy.Mode != "" {
+		if requested != "" && requested != spec.EgressPolicy.Mode {
+			return "", fmt.Errorf("sandbox: conflicting egress mode %q and egress policy mode %q", requested, spec.EgressPolicy.Mode)
+		}
+		if requested == "" {
+			requested = spec.EgressPolicy.Mode
+		}
+	}
+
+	var resolved EgressMode
+	switch requested {
+	case "":
+		if spec.ProxyPort > 0 || strings.TrimSpace(spec.ProxySocketPath) != "" {
+			resolved = EgressAllowlist
+		} else {
+			resolved = EgressDenyAll
+		}
+	case EgressDenyAll:
+		resolved = EgressDenyAll
+	case EgressAllowlist:
+		if spec.ProxyPort <= 0 && strings.TrimSpace(spec.ProxySocketPath) == "" {
+			return "", errors.New("sandbox: allowlist egress requires a positive proxy port (1..65535) or a proxy socket path")
+		}
+		resolved = EgressAllowlist
+	case EgressOpen:
+		if spec.DenyNetwork {
+			return "", errors.New("sandbox: conflicting egress configuration: DenyNetwork cannot be true with EgressOpen")
+		}
+		resolved = EgressOpen
+	default:
+		return "", fmt.Errorf("sandbox: unknown egress mode %q", requested)
+	}
+
+	if spec.EgressPolicy != nil {
+		ep := *spec.EgressPolicy
+		if ep.Mode == "" {
+			ep.Mode = resolved
+		}
+		if err := ep.Validate(); err != nil {
+			return "", err
+		}
+	}
+
+	return resolved, nil
 }
 
 // PrepareWorkspaceSpec resolves symlinks, git boundary paths (including
@@ -389,6 +521,11 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	if strings.TrimSpace(spec.WorktreeRoot) == "" {
 		return WorkspaceSpec{}, errors.New("sandbox: worktree root is required")
 	}
+	egressMode, err := resolveWorkspaceEgress(spec)
+	if err != nil {
+		return WorkspaceSpec{}, err
+	}
+	spec.EgressMode = egressMode
 	realRoot, err := filepath.EvalSymlinks(spec.WorktreeRoot)
 	if err != nil {
 		return WorkspaceSpec{}, fmt.Errorf("sandbox: resolving worktree %s: %w", spec.WorktreeRoot, err)
@@ -419,6 +556,14 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 		}
 	}
 
+	if spec.ProxySocketPath != "" {
+		if realSock, sErr := filepath.EvalSymlinks(spec.ProxySocketPath); sErr == nil {
+			spec.ProxySocketPath = realSock
+		} else {
+			spec.ProxySocketPath = filepath.Clean(spec.ProxySocketPath)
+		}
+	}
+
 	if spec.GitDir == "" && spec.GitCommonDir == "" {
 		gb, gErr := ResolveGitBoundary(spec.WorktreeRoot, spec.HomeDir)
 		if gErr == nil {
@@ -434,7 +579,7 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	}
 
 	if spec.AutoDiscoverSecrets && len(spec.RepoSecretFiles) == 0 && len(spec.RepoSecretDirs) == 0 {
-		files, dirs, sErr := FindSecretPaths(ctx, spec.WorktreeRoot, m)
+		files, dirs, sErr := FindSecretPathsWithOptions(ctx, spec.WorktreeRoot, m, spec.SecretWalk)
 		if sErr != nil {
 			return WorkspaceSpec{}, sErr
 		}
@@ -542,12 +687,32 @@ func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, err
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, 1+len(bwrapArgs)+1+len(argv))
+	targetArgv := argv
+	if bridged, bErr := bridgedArgv(spec, argv); bErr != nil {
+		return nil, bErr
+	} else if bridged != nil {
+		targetArgv = bridged
+	}
+	out := make([]string, 0, 1+len(bwrapArgs)+1+len(targetArgv))
 	out = append(out, launcher)
 	out = append(out, bwrapArgs...)
 	out = append(out, "--")
-	out = append(out, argv...)
+	out = append(out, targetArgv...)
 	return out, nil
+}
+
+// bridgedArgv wraps argv with the in-namespace loopback-to-Unix forwarder when
+// spec requests allowlist egress through a per-session proxy socket. It
+// returns nil when no bridge applies.
+func bridgedArgv(spec WorkspaceSpec, argv []string) ([]string, error) {
+	egressMode, err := resolveWorkspaceEgress(spec)
+	if err != nil {
+		return nil, err
+	}
+	if egressMode != EgressAllowlist || strings.TrimSpace(spec.ProxySocketPath) == "" {
+		return nil, nil
+	}
+	return WrapArgvWithNetnsBridge(spec.ProxySocketPath, argv)
 }
 
 // WrapWithBwrapExec builds bubblewrap arguments, prepends the fixed
@@ -582,11 +747,20 @@ func WrapWithBwrapExec(spec WorkspaceSpec, argv []string, lookup func() (string,
 		}
 		return nil, err
 	}
-	out := make([]string, 0, 1+len(bwrapArgs)+1+len(argv))
+	targetArgv := argv
+	if bridge, bErr := bridgedArgv(spec, argv); bErr != nil {
+		for _, f := range extraFiles {
+			_ = f.Close()
+		}
+		return nil, bErr
+	} else if bridge != nil {
+		targetArgv = bridge
+	}
+	out := make([]string, 0, 1+len(bwrapArgs)+1+len(targetArgv))
 	out = append(out, launcher)
 	out = append(out, bwrapArgs...)
 	out = append(out, "--")
-	out = append(out, argv...)
+	out = append(out, targetArgv...)
 	return &WrappedCommand{
 		Argv:       out,
 		ExtraFiles: extraFiles,
@@ -602,6 +776,10 @@ func WrapWithBwrapExec(spec WorkspaceSpec, argv []string, lookup func() (string,
 func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 	if spec.WorktreeRoot == "" {
 		return "", errors.New("sandbox: worktree root is required for seatbelt profile")
+	}
+	egressMode, err := resolveWorkspaceEgress(spec)
+	if err != nil {
+		return "", err
 	}
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n")
@@ -664,30 +842,21 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 		}
 	}
 
-	if spec.ProxyPort < 0 || spec.ProxyPort > 65535 {
-		return "", fmt.Errorf("sandbox: invalid proxy port %d", spec.ProxyPort)
-	}
 	// Network restriction: (deny network*) blocks TCP/UDP and Unix domain sockets
 	// (e.g. docker.sock, SSH_AUTH_SOCK) under both EgressDenyAll and EgressAllowlist.
-	switch spec.EgressMode {
+	switch egressMode {
 	case EgressDenyAll:
 		b.WriteString("(deny network*)\n")
 	case EgressAllowlist:
-		b.WriteString("(deny network*)\n")
-		if spec.ProxyPort > 0 {
-			b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
+		if spec.ProxyPort <= 0 {
+			return "", errors.New("sandbox: seatbelt allowlist egress requires a positive proxy port (1..65535); ProxySocketPath is only supported on Linux bwrap")
 		}
+		b.WriteString("(deny network*)\n")
+		b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
 	case EgressOpen:
 		// Open egress requested explicitly; leave networking unrestricted.
-	case "":
-		if spec.ProxyPort > 0 {
-			b.WriteString("(deny network*)\n")
-			b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
-		} else if spec.DenyNetwork {
-			b.WriteString("(deny network*)\n")
-		}
 	default:
-		return "", fmt.Errorf("sandbox: unknown egress mode %q", spec.EgressMode)
+		return "", fmt.Errorf("sandbox: unknown egress mode %q", egressMode)
 	}
 
 	if b.Len() > maxProfileBytes {
@@ -721,13 +890,20 @@ func isSharedHostTmpDir(tmpDir string) bool {
 // bwrapDeniesNetwork reports whether bwrap should isolate the network namespace
 // and block AF_UNIX sockets for spec.
 func bwrapDeniesNetwork(spec WorkspaceSpec) bool {
-	return spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0))
+	mode, err := resolveWorkspaceEgress(spec)
+	// An invalid configuration is refused by buildBwrapArgs; report no
+	// isolation here so no seccomp pipe is opened for a launch that will fail.
+	return err == nil && mode == EgressDenyAll
 }
 
 // BuildBwrapArgs builds Linux bubblewrap argv flags (before "-- <cmd>") for
 // workspace containment. Nonexistent paths and symlinked runtime socket
 // directories are omitted from --tmpfs / --ro-bind overlays because bwrap
-// aborts launch on invalid mount targets.
+// aborts launch on invalid mount targets. Protected
+// git administrative paths under writable mounts (WorktreeRoot or TmpDir) are
+// never silently skipped: existing git metadata directories are overlaid
+// read-only with --ro-bind, and uncovered absent git admin paths fail closed
+// without mutating the host repository.
 func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	return buildBwrapArgs(spec, -1)
 }
@@ -736,6 +912,19 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	if spec.WorktreeRoot == "" {
 		return nil, errors.New("sandbox: worktree root is required for bwrap")
 	}
+	egressMode, err := resolveWorkspaceEgress(spec)
+	if err != nil {
+		isAllowlistRequested := spec.EgressMode == EgressAllowlist ||
+			(spec.EgressMode == "" && spec.EgressPolicy != nil && spec.EgressPolicy.Mode == EgressAllowlist)
+		if isAllowlistRequested && spec.ProxyPort == 0 && strings.TrimSpace(spec.ProxySocketPath) == "" {
+			return nil, fmt.Errorf("%w: %w", ErrUnsupportedLinuxAllowlist, err)
+		}
+		return nil, err
+	}
+	if egressMode == EgressAllowlist && strings.TrimSpace(spec.ProxySocketPath) == "" {
+		return nil, ErrUnsupportedLinuxAllowlist
+	}
+	writableRoots := []string{spec.WorktreeRoot}
 	args := []string{
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
@@ -755,7 +944,13 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	// directory distinct from the shared host /tmp directory.
 	if !isSharedHostTmpDir(spec.TmpDir) && spec.TmpDir != spec.WorktreeRoot {
 		args = append(args, "--bind", spec.TmpDir, spec.TmpDir)
+		writableRoots = append(writableRoots, spec.TmpDir)
 	}
+
+	// Mask host credential-broker Unix sockets (/run/user/<uid>, /run/dbus,
+	// /var/run/docker.sock, /run/docker.sock) so sandboxed children cannot reach
+	// host D-Bus, keyring, gpg-agent, or Docker sockets even under --ro-bind / /.
+	args = append(args, hostBrokerMaskArgs("/", os.Getuid())...)
 
 	// Mask existing sensitive $HOME directories (--tmpfs) and files (--ro-bind /dev/null).
 	for _, hpath := range protectedHomePaths(spec.HomeDir) {
@@ -782,129 +977,775 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 		}
 	}
 
-	// Overlay existing git hooks, modules, core.hooksPath, config files, and .git pointer file.
+	// Overlay git metadata directories, hooks, modules, core.hooksPath, config
+	// files, and .git pointer files. Never leave nonexistent git admin paths
+	// writable under WorktreeRoot or TmpDir.
 	gitProtectedDirs, gitProtectedFiles := protectedGitPaths(spec)
 	repoDotGit := ""
 	if repoRoot := gitRepoRootOf(spec); repoRoot != "" {
 		repoDotGit = filepath.Join(repoRoot, ".git")
 	}
-	for _, hdir := range gitProtectedDirs {
-		if info, err := os.Lstat(hdir); err == nil && info.IsDir() {
-			args = append(args, "--tmpfs", hdir, "--remount-ro", hdir)
-		}
-	}
-	for _, cfgFile := range gitProtectedFiles {
-		info, err := os.Lstat(cfgFile)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		if spec.GitPointerFile && cfgFile == repoDotGit {
-			// Preserve readable gitdir: content while making the pointer file read-only.
-			args = append(args, "--ro-bind", cfgFile, cfgFile)
-		} else {
-			args = append(args, "--ro-bind", "/dev/null", cfgFile)
+	hasGitRepo := spec.GitDir != "" || spec.GitCommonDir != "" || spec.GitPointerFile
+	if !hasGitRepo && repoDotGit != "" {
+		if _, err := os.Lstat(repoDotGit); err == nil {
+			hasGitRepo = true
 		}
 	}
 
-	if bwrapDeniesNetwork(spec) {
+	var roProtected []string
+	mountedFiles := map[string]bool{}
+
+	// First, if repoDotGit is an existing non-symlink file (e.g. linked worktree
+	// pointer file), bind-mount it read-only before inspecting children under it.
+	if repoDotGit != "" {
+		if info, err := os.Lstat(repoDotGit); err == nil && !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			if spec.GitPointerFile {
+				// Preserve readable gitdir: content while making the pointer file read-only.
+				args = append(args, "--ro-bind", repoDotGit, repoDotGit)
+			} else {
+				args = append(args, "--ro-bind", "/dev/null", repoDotGit)
+			}
+			roProtected = append(roProtected, repoDotGit)
+			mountedFiles[repoDotGit] = true
+		}
+	}
+
+	// Overlay existing git metadata directories that lie inside writable mounts
+	// read-only so absent children (hooks, modules, config.worktree, commondir,
+	// etc.) cannot be created without mutating the host repository.
+	for _, metaDir := range dedupeSorted([]string{repoDotGit, spec.GitDir, spec.GitCommonDir}) {
+		if !isPathWithinAny(metaDir, writableRoots) || isPathWithinAny(metaDir, roProtected) {
+			continue
+		}
+		if info, err := os.Lstat(metaDir); err == nil && info.IsDir() {
+			args = append(args, "--ro-bind", metaDir, metaDir)
+			roProtected = append(roProtected, metaDir)
+		}
+	}
+
+	isSyntheticNonGitPath := func(p string) bool {
+		return !hasGitRepo && repoDotGit != "" && isPathWithin(p, repoDotGit)
+	}
+
+	for _, hdir := range gitProtectedDirs {
+		info, err := os.Lstat(hdir)
+		if err == nil {
+			switch {
+			case info.IsDir():
+				args = append(args, "--tmpfs", hdir, "--remount-ro", hdir)
+				roProtected = append(roProtected, hdir)
+				continue
+			case info.Mode()&os.ModeSymlink == 0:
+				args = append(args, "--ro-bind", "/dev/null", hdir)
+				roProtected = append(roProtected, hdir)
+				continue
+			}
+		}
+		if isPathWithinAny(hdir, roProtected) || !isPathWithinAny(hdir, writableRoots) || isSyntheticNonGitPath(hdir) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: cannot protect absent writable git path %q under bwrap without mutating host workspace: %w", hdir, err)
+		}
+		return nil, fmt.Errorf("sandbox: cannot protect symlinked writable git path %q under bwrap", hdir)
+	}
+
+	for _, cfgFile := range gitProtectedFiles {
+		if mountedFiles[cfgFile] {
+			continue
+		}
+		info, err := os.Lstat(cfgFile)
+		if err == nil {
+			switch {
+			case !info.IsDir() && info.Mode()&os.ModeSymlink == 0:
+				args = append(args, "--ro-bind", "/dev/null", cfgFile)
+				roProtected = append(roProtected, cfgFile)
+				continue
+			case info.IsDir():
+				args = append(args, "--tmpfs", cfgFile, "--remount-ro", cfgFile)
+				roProtected = append(roProtected, cfgFile)
+				continue
+			}
+		}
+		if isPathWithinAny(cfgFile, roProtected) || !isPathWithinAny(cfgFile, writableRoots) || isSyntheticNonGitPath(cfgFile) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: cannot protect absent writable git path %q under bwrap without mutating host workspace: %w", cfgFile, err)
+		}
+		return nil, fmt.Errorf("sandbox: cannot protect symlinked writable git path %q under bwrap", cfgFile)
+	}
+
+	switch egressMode {
+	case EgressDenyAll:
 		args = append(args, "--unshare-net")
 		if seccompFD >= 0 {
 			args = append(args, "--seccomp", strconv.Itoa(seccompFD))
 		}
+	case EgressAllowlist:
+		// Only the per-session proxy socket crosses into the network-less
+		// namespace; WrapWithBwrap and WrapWithBwrapExec bridge argv to it.
+		sockPath, sErr := validateProxySocketPath(spec.ProxySocketPath)
+		if sErr != nil {
+			return nil, sErr
+		}
+		args = append(args, "--bind", sockPath, sockPath, "--unshare-net")
+	case EgressOpen:
+		// Open egress requested explicitly; share host network namespace.
+	default:
+		return nil, fmt.Errorf("sandbox: unknown egress mode %q", egressMode)
 	}
 	args = append(args, "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent")
 	return args, nil
 }
 
+// DefaultPruneDirs returns the well-known dependency and build directory names
+// skipped when SecretWalkOptions.PruneDependencyDirs is enabled.
+func DefaultPruneDirs() []string {
+	return []string{
+		"node_modules",
+		"vendor",
+		"target",
+	}
+}
+
+// SecretWalkOptions configures optional behavior for FindSecretPathsWithOptions.
+// The zero value preserves full security parity with policy.SecretPathPatterns
+// (pruning only .git/objects and matched secret directories).
+type SecretWalkOptions struct {
+	// PruneDependencyDirs, when true, skips well-known dependency and build
+	// directories returned by DefaultPruneDirs (node_modules, vendor, target)
+	// during traversal. Off by default because secret-named files inside those
+	// directories would otherwise not be discovered.
+	PruneDependencyDirs bool
+	// PruneDirs specifies additional directory names (e.g. "dist") or
+	// slash-separated relative paths (e.g. "web/build") to skip during
+	// traversal. Empty by default.
+	PruneDirs []string
+}
+
+type secretPathPrefilter struct {
+	exactBasenames   map[string]struct{}
+	exactSegments    map[string]struct{}
+	basenameSuffixes []string
+	segmentPrefixes  []string
+	hasFallback      bool
+	probeMayMatch    bool
+}
+
+type compiledSecretPrefilter struct {
+	patterns []string
+	filter   *secretPathPrefilter
+}
+
+var cachedSecretPrefilter atomic.Pointer[compiledSecretPrefilter]
+
+func getSecretPathPrefilter(patterns []string) *secretPathPrefilter {
+	if cached := cachedSecretPrefilter.Load(); cached != nil && slices.Equal(cached.patterns, patterns) {
+		return cached.filter
+	}
+	f := compileSecretPathPrefilter(patterns)
+	cachedSecretPrefilter.Store(&compiledSecretPrefilter{
+		patterns: slices.Clone(patterns),
+		filter:   f,
+	})
+	return f
+}
+
+func compileSecretPathPrefilter(patterns []string) *secretPathPrefilter {
+	f := &secretPathPrefilter{
+		exactBasenames: make(map[string]struct{}),
+		exactSegments:  make(map[string]struct{}),
+	}
+	suffixSet := make(map[string]struct{})
+	prefixSet := make(map[string]struct{})
+
+	for _, raw := range patterns {
+		if fnmatch.Oversized(raw) {
+			f.hasFallback = true
+			continue
+		}
+		p := fnmatch.Fold(raw)
+		if p == "" {
+			continue
+		}
+		switch {
+		case !strings.ContainsAny(p, "*?["):
+			base := p
+			if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+				base = p[idx+1:]
+			}
+			f.exactBasenames[base] = struct{}{}
+		case strings.HasPrefix(p, "**/"):
+			rest := p[3:]
+			switch {
+			case !strings.ContainsAny(rest, "*?["):
+				base := rest
+				if idx := strings.LastIndexByte(rest, '/'); idx >= 0 {
+					base = rest[idx+1:]
+				}
+				f.exactBasenames[base] = struct{}{}
+			case strings.HasSuffix(rest, "/**"):
+				mid := rest[:len(rest)-3]
+				if mid != "" && !strings.ContainsAny(mid, "/*?[") {
+					f.exactSegments[mid] = struct{}{}
+				} else {
+					f.hasFallback = true
+				}
+			default:
+				pref := strings.TrimRight(rest, "*")
+				if len(pref) < len(rest) && pref != "" && !strings.ContainsAny(pref, "/*?[") {
+					prefixSet[pref] = struct{}{}
+				} else {
+					f.hasFallback = true
+				}
+			}
+		case strings.HasSuffix(p, "/**"):
+			mid := p[:len(p)-3]
+			if mid != "" && !strings.ContainsAny(mid, "/*?[") {
+				f.exactSegments[mid] = struct{}{}
+			} else {
+				f.hasFallback = true
+			}
+		case strings.HasPrefix(p, "*"):
+			suf := strings.TrimLeft(p, "*")
+			if suf != "" && !strings.ContainsAny(suf, "/*?[") {
+				suffixSet[suf] = struct{}{}
+			} else {
+				f.hasFallback = true
+			}
+		case strings.HasSuffix(p, "*"):
+			pref := strings.TrimRight(p, "*")
+			if pref != "" && !strings.ContainsAny(pref, "/*?[") {
+				prefixSet[pref] = struct{}{}
+			} else {
+				f.hasFallback = true
+			}
+		default:
+			f.hasFallback = true
+		}
+	}
+
+	for suf := range suffixSet {
+		f.basenameSuffixes = append(f.basenameSuffixes, suf)
+	}
+	sort.Strings(f.basenameSuffixes)
+	for pref := range prefixSet {
+		f.segmentPrefixes = append(f.segmentPrefixes, pref)
+	}
+	sort.Strings(f.segmentPrefixes)
+
+	f.probeMayMatch = f.mayMatchFile(subtreeProbe, len(subtreeProbe))
+	return f
+}
+
+func (f *secretPathPrefilter) mayMatchFile(name string, relLen int) bool {
+	if f.hasFallback || relLen > fnmatchMaxUnits {
+		return true
+	}
+	isASCII, hasUpper := scanASCII(name)
+	if !isASCII {
+		return f.matchFileFolded(fnmatch.Fold(name))
+	}
+	if !hasUpper {
+		return f.matchFileFolded(name)
+	}
+	if len(name) <= 256 {
+		var buf [256]byte
+		lowerASCII(buf[:len(name)], name)
+		return f.matchFileFoldedBytes(buf[:len(name)])
+	}
+	return f.matchFileFolded(strings.ToLower(name))
+}
+
+func (f *secretPathPrefilter) mayMatchDirSegment(name string, probeRelLen int) bool {
+	if f.hasFallback || probeRelLen > fnmatchMaxUnits {
+		return true
+	}
+	isASCII, hasUpper := scanASCII(name)
+	if !isASCII {
+		return f.matchDirFolded(fnmatch.Fold(name))
+	}
+	if !hasUpper {
+		return f.matchDirFolded(name)
+	}
+	if len(name) <= 256 {
+		var buf [256]byte
+		lowerASCII(buf[:len(name)], name)
+		return f.matchDirFoldedBytes(buf[:len(name)])
+	}
+	return f.matchDirFolded(strings.ToLower(name))
+}
+
+func (f *secretPathPrefilter) matchFileFolded(folded string) bool {
+	if _, ok := f.exactBasenames[folded]; ok {
+		return true
+	}
+	for _, suf := range f.basenameSuffixes {
+		if strings.HasSuffix(folded, suf) {
+			return true
+		}
+	}
+	for _, pref := range f.segmentPrefixes {
+		if strings.HasPrefix(folded, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *secretPathPrefilter) matchFileFoldedBytes(folded []byte) bool {
+	if _, ok := f.exactBasenames[string(folded)]; ok {
+		return true
+	}
+	for _, suf := range f.basenameSuffixes {
+		if bytesHasSuffixString(folded, suf) {
+			return true
+		}
+	}
+	for _, pref := range f.segmentPrefixes {
+		if bytesHasPrefixString(folded, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *secretPathPrefilter) matchDirFolded(folded string) bool {
+	if _, ok := f.exactSegments[folded]; ok {
+		return true
+	}
+	for _, pref := range f.segmentPrefixes {
+		if strings.HasPrefix(folded, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *secretPathPrefilter) matchDirFoldedBytes(folded []byte) bool {
+	if _, ok := f.exactSegments[string(folded)]; ok {
+		return true
+	}
+	for _, pref := range f.segmentPrefixes {
+		if bytesHasPrefixString(folded, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanASCII(s string) (isASCII, hasUpper bool) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return false, false
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		}
+	}
+	return true, hasUpper
+}
+
+func lowerASCII(dst []byte, src string) {
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst[i] = c
+	}
+}
+
+func bytesHasPrefixString(b []byte, prefix string) bool {
+	if len(b) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if b[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func bytesHasSuffixString(b []byte, suffix string) bool {
+	if len(b) < len(suffix) {
+		return false
+	}
+	off := len(b) - len(suffix)
+	for i := 0; i < len(suffix); i++ {
+		if b[off+i] != suffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type dirPruner struct {
+	names    map[string]struct{}
+	relPaths map[string]struct{}
+}
+
+func newDirPruner(opts SecretWalkOptions) dirPruner {
+	var p dirPruner
+	add := func(raw string) {
+		cleaned := strings.Trim(filepath.ToSlash(strings.TrimSpace(raw)), "/")
+		if cleaned == "" || cleaned == "." {
+			return
+		}
+		if strings.ContainsRune(cleaned, '/') {
+			if p.relPaths == nil {
+				p.relPaths = make(map[string]struct{})
+			}
+			p.relPaths[cleaned] = struct{}{}
+		} else {
+			if p.names == nil {
+				p.names = make(map[string]struct{})
+			}
+			p.names[cleaned] = struct{}{}
+		}
+	}
+	if opts.PruneDependencyDirs {
+		for _, d := range DefaultPruneDirs() {
+			add(d)
+		}
+	}
+	for _, d := range opts.PruneDirs {
+		add(d)
+	}
+	return p
+}
+
+func (p dirPruner) shouldPrune(name, rel string) bool {
+	if rel == ".git/objects" {
+		return true
+	}
+	if len(p.names) > 0 {
+		if _, ok := p.names[name]; ok {
+			return true
+		}
+	}
+	if len(p.relPaths) > 0 {
+		if _, ok := p.relPaths[rel]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+type walkDirTask struct {
+	path             string
+	rel              string
+	ancestorMayMatch bool
+}
+
+// hostBrokerMaskArgs returns bwrap mount flags hiding host credential-broker
+// Unix sockets under root ("/" in production; a fixture tree in tests):
+//   - --tmpfs over /run/user/<uid> and /run/dbus
+//   - --ro-bind /dev/null over /var/run/docker.sock and /run/docker.sock
+//
+// Symlinks (such as /var/run -> ../run) are resolved first so a single socket
+// is masked once. Nonexistent paths are skipped because bwrap cannot create
+// mount points under --ro-bind / /.
+func hostBrokerMaskArgs(root string, uid int) []string {
+	dirs := []string{
+		filepath.Join(root, "run", "user", strconv.Itoa(uid)),
+		filepath.Join(root, "run", "dbus"),
+	}
+	sockets := []string{
+		filepath.Join(root, "var", "run", "docker.sock"),
+		filepath.Join(root, "run", "docker.sock"),
+	}
+	seen := make(map[string]bool, len(dirs)+len(sockets))
+	var args []string
+	for _, dir := range dirs {
+		canon := canonicalizeExistingPath(dir)
+		if info, err := os.Stat(canon); err == nil && info.IsDir() && !seen[canon] {
+			seen[canon] = true
+			args = append(args, "--tmpfs", canon)
+		}
+	}
+	for _, sock := range sockets {
+		canon := canonicalizeExistingPath(sock)
+		if info, err := os.Stat(canon); err == nil && !info.IsDir() && !seen[canon] {
+			seen[canon] = true
+			args = append(args, "--ro-bind", "/dev/null", canon)
+		}
+	}
+	return args
+}
+
+func canonicalizeExistingPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return filepath.Clean(p)
+}
+
+func validateProxySocketPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("sandbox: proxy socket path must not be empty")
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("sandbox: proxy socket path contains NUL byte")
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("sandbox: proxy socket path %q must be absolute", raw)
+	}
+	return clean, nil
+}
+
 // FindSecretPaths enumerates repository paths matching policy.SecretPathPatterns.
 func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files, dirs []string, err error) {
+	return FindSecretPathsWithOptions(ctx, root, m, SecretWalkOptions{})
+}
+
+// FindSecretPathsWithOptions enumerates repository paths matching
+// policy.SecretPathPatterns using a bounded concurrent directory walker and a
+// compiled pattern pre-filter. Optional directory pruning is controlled by opts.
+func FindSecretPathsWithOptions(ctx context.Context, root string, m policy.Matcher, opts SecretWalkOptions) (files, dirs []string, err error) {
 	if m == nil {
 		m = policy.GoMatcher
+	}
+	if cErr := ctx.Err(); cErr != nil {
+		return nil, nil, fmt.Errorf("enumerating secret files under %s: %w", root, cErr)
 	}
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolving %s: %w", root, err)
 	}
-	fileSet, dirSet := map[string]bool{}, map[string]bool{}
-	matches := func(rel string) (bool, error) { return m.MatchAnyFold(policy.SecretPathPatterns, rel) }
-	deny := func(realPath string, isDir bool) {
-		if isDir {
-			dirSet[realPath] = true
-		} else {
-			fileSet[realPath] = true
+	rootInfo, statErr := os.Stat(realRoot)
+	if statErr != nil {
+		return nil, nil, fmt.Errorf("enumerating secret files under %s: walking %s: %w", root, realRoot, statErr)
+	}
+	if !rootInfo.IsDir() {
+		return nil, nil, nil
+	}
+
+	patterns := policy.SecretPathPatterns
+	prefilter := getSecretPathPrefilter(patterns)
+	pruner := newDirPruner(opts)
+	maxEntries := int64(containmentWalkLimit)
+
+	var (
+		mu      sync.Mutex
+		cond    = sync.NewCond(&mu)
+		queue   = []walkDirTask{{path: realRoot, rel: "", ancestorMayMatch: false}}
+		active  int
+		walkErr error
+		fileSet = map[string]bool{}
+		dirSet  = map[string]bool{}
+
+		seen atomic.Int64
+		stop atomic.Bool
+	)
+	seen.Store(1) // root entry, matching filepath.WalkDir accounting
+
+	fail := func(e error) {
+		stop.Store(true)
+		mu.Lock()
+		if walkErr == nil {
+			walkErr = e
+		}
+		cond.Broadcast()
+		mu.Unlock()
+	}
+
+	processDir := func(task walkDirTask) {
+		if stop.Load() {
+			return
+		}
+		if cErr := ctx.Err(); cErr != nil {
+			fail(cErr)
+			return
+		}
+		entries, rErr := os.ReadDir(task.path)
+		if rErr != nil {
+			fail(fmt.Errorf("walking %s: %w", task.path, rErr))
+			return
+		}
+		if total := seen.Add(int64(len(entries))); total > maxEntries {
+			fail(fmt.Errorf("more than %d entries under %s", maxEntries, realRoot))
+			return
+		}
+
+		var (
+			localFiles []string
+			localDirs  []string
+			subdirs    []walkDirTask
+		)
+		baseRelLen := len(task.rel)
+		if baseRelLen > 0 {
+			baseRelLen++ // for "/"
+		}
+
+		for i, d := range entries {
+			if i&1023 == 1023 {
+				if stop.Load() {
+					return
+				}
+				if cErr := ctx.Err(); cErr != nil {
+					fail(cErr)
+					return
+				}
+			}
+			name := d.Name()
+			switch {
+			case d.Type()&fs.ModeSymlink != 0:
+				childRel := name
+				if task.rel != "" {
+					childRel = task.rel + "/" + name
+				}
+				// A link is denied when its own name matches as a file, or when
+				// it names a secret directory subtree and resolves to a directory.
+				mayFile := task.ancestorMayMatch || prefilter.mayMatchFile(name, baseRelLen+len(name))
+				mayDir := task.ancestorMayMatch || prefilter.probeMayMatch ||
+					prefilter.mayMatchDirSegment(name, len(childRel)+1+len(subtreeProbe))
+				if !mayFile && !mayDir {
+					continue
+				}
+				fileHit := false
+				if mayFile {
+					var mErr error
+					fileHit, mErr = m.MatchAnyFold(patterns, childRel)
+					if mErr != nil {
+						fail(mErr)
+						return
+					}
+				}
+				dirHit := false
+				if !fileHit && mayDir {
+					var mErr error
+					dirHit, mErr = m.MatchAnyFold(patterns, childRel+"/"+subtreeProbe)
+					if mErr != nil {
+						fail(mErr)
+						return
+					}
+				}
+				if !fileHit && !dirHit {
+					continue
+				}
+				childPath := filepath.Join(task.path, name)
+				target, lErr := filepath.EvalSymlinks(childPath)
+				if lErr != nil {
+					localFiles = append(localFiles, childPath)
+					continue // dangling link is denied by name
+				}
+				info, sErr := os.Stat(target)
+				if sErr != nil {
+					fail(sErr)
+					return
+				}
+				if !fileHit && !info.IsDir() {
+					continue
+				}
+				if info.IsDir() {
+					localDirs = append(localDirs, target)
+				} else {
+					localFiles = append(localFiles, target)
+				}
+			case d.IsDir():
+				childRel := name
+				if task.rel != "" {
+					childRel = task.rel + "/" + name
+				}
+				if pruner.shouldPrune(name, childRel) {
+					continue
+				}
+				childPath := filepath.Join(task.path, name)
+				nameMayMatch := prefilter.mayMatchDirSegment(name, len(childRel)+1+len(subtreeProbe))
+				if task.ancestorMayMatch || nameMayMatch || prefilter.probeMayMatch {
+					hit, mErr := m.MatchAnyFold(patterns, childRel+"/"+subtreeProbe)
+					if mErr != nil {
+						fail(mErr)
+						return
+					}
+					if hit {
+						localDirs = append(localDirs, childPath)
+						continue
+					}
+				}
+				subdirs = append(subdirs, walkDirTask{
+					path:             childPath,
+					rel:              childRel,
+					ancestorMayMatch: task.ancestorMayMatch || nameMayMatch,
+				})
+			default:
+				if !task.ancestorMayMatch && !prefilter.mayMatchFile(name, baseRelLen+len(name)) {
+					continue
+				}
+				childRel := name
+				if task.rel != "" {
+					childRel = task.rel + "/" + name
+				}
+				hit, mErr := m.MatchAnyFold(patterns, childRel)
+				if mErr != nil {
+					fail(mErr)
+					return
+				}
+				if hit {
+					localFiles = append(localFiles, filepath.Join(task.path, name))
+				}
+			}
+		}
+
+		if len(localFiles) > 0 || len(localDirs) > 0 || len(subdirs) > 0 {
+			mu.Lock()
+			for _, f := range localFiles {
+				fileSet[f] = true
+			}
+			for _, d := range localDirs {
+				dirSet[d] = true
+			}
+			if walkErr == nil && len(subdirs) > 0 {
+				queue = append(queue, subdirs...)
+				cond.Broadcast()
+			}
+			mu.Unlock()
 		}
 	}
 
-	seen := 0
-	walkErr := filepath.WalkDir(realRoot, func(path string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return fmt.Errorf("walking %s: %w", path, wErr)
-		}
-		if seen++; seen > maxContainmentWalk {
-			return fmt.Errorf("more than %d entries under %s", maxContainmentWalk, realRoot)
-		}
-		if seen%1024 == 0 {
-			if cErr := ctx.Err(); cErr != nil {
-				return cErr
-			}
-		}
-		rel, rErr := filepath.Rel(realRoot, path)
-		if rErr != nil || rel == "." {
-			return rErr
-		}
-		rel = filepath.ToSlash(rel)
-		switch {
-		case d.Type()&fs.ModeSymlink != 0:
-			fileHit, mErr := matches(rel)
-			if mErr != nil {
-				return mErr
-			}
-			dirHit := false
-			if !fileHit {
-				dirHit, mErr = matches(rel + "/" + subtreeProbe)
-				if mErr != nil {
-					return mErr
+	numWorkers := max(1, min(runtime.GOMAXPROCS(0), 8))
+	var wg sync.WaitGroup
+	wg.Add(numWorkers)
+	for range numWorkers {
+		go func() {
+			defer wg.Done()
+			for {
+				mu.Lock()
+				for walkErr == nil && len(queue) == 0 && active > 0 {
+					cond.Wait()
 				}
+				if walkErr != nil || len(queue) == 0 {
+					mu.Unlock()
+					return
+				}
+				last := len(queue) - 1
+				task := queue[last]
+				queue = queue[:last]
+				active++
+				mu.Unlock()
+
+				processDir(task)
+
+				mu.Lock()
+				active--
+				if walkErr != nil || (active == 0 && len(queue) == 0) {
+					cond.Broadcast()
+				}
+				mu.Unlock()
 			}
-			if !fileHit && !dirHit {
-				return nil
-			}
-			target, lErr := filepath.EvalSymlinks(path)
-			if lErr != nil {
-				deny(path, false)
-				return nil //nolint:nilerr // dangling link is denied by name
-			}
-			info, sErr := os.Stat(target)
-			if sErr != nil {
-				return sErr
-			}
-			if !fileHit && !info.IsDir() {
-				return nil
-			}
-			deny(target, info.IsDir())
-		case d.IsDir():
-			if rel == ".git/objects" {
-				return fs.SkipDir
-			}
-			hit, mErr := matches(rel + "/" + subtreeProbe)
-			if mErr != nil {
-				return mErr
-			}
-			if hit {
-				deny(path, true)
-				return fs.SkipDir
-			}
-		default:
-			hit, mErr := matches(rel)
-			if mErr != nil {
-				return mErr
-			}
-			if hit {
-				deny(path, false)
-			}
-		}
-		return nil
-	})
+		}()
+	}
+	wg.Wait()
+
+	if walkErr == nil {
+		walkErr = ctx.Err()
+	}
 	if walkErr != nil {
 		return nil, nil, fmt.Errorf("enumerating secret files under %s: %w", root, walkErr)
 	}
@@ -1280,4 +2121,58 @@ func sortedMapKeys(set map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func isPathWithinAny(path string, roots []string) bool {
+	if path == "" {
+		return false
+	}
+	for _, root := range roots {
+		if isPathWithin(path, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPathWithin(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	if isCleanedPathWithin(filepath.Clean(path), filepath.Clean(root)) {
+		return true
+	}
+	return isCleanedPathWithin(resolveExistingPrefix(path), resolveExistingPrefix(root))
+}
+
+func isCleanedPathWithin(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// resolveExistingPrefix resolves symlinks on the longest existing ancestor of
+// path and re-attaches any nonexistent trailing components so containment checks
+// remain accurate when an absent path traverses a symlinked parent directory.
+func resolveExistingPrefix(path string) string {
+	cur := filepath.Clean(path)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(path)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }

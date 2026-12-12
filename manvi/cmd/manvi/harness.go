@@ -113,12 +113,13 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 			Root:         root,
 			DevmapBinary: toolBinary("MANVI_MAP_BINARY", "devmap"),
 		},
-		ExtraSkillDirs:    harness.ConfiguredExtraSkillDirs(),
-		WithholdBatch:     batchToolWithheld(reg),
-		ExecContainment:   execContainmentMode(reg),
-		KnownSecret:       knownSecretIn(toolScrubber, toolResolver),
-		KnownSecretMaxLen: knownSecretMaxLenIn(toolScrubber, toolResolver),
-		Work:              work,
+		ExtraSkillDirs:            harness.ConfiguredExtraSkillDirs(),
+		WithholdBatch:             batchToolWithheld(reg),
+		ExecContainment:           execContainmentMode(reg),
+		ExecContainmentAllowPaths: execContainmentAllowPaths(reg),
+		KnownSecret:               knownSecretIn(toolScrubber, toolResolver),
+		KnownSecretMaxLen:         knownSecretMaxLenIn(toolScrubber, toolResolver),
+		Work:                      work,
 	})
 	if err != nil {
 		_ = mc.Close()

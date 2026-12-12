@@ -39,6 +39,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/fetch"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -52,13 +53,19 @@ type Deps struct {
 	// chains lookups the way the batch runs them side by side, goes with it.
 	WithholdBatch bool
 	// ExecContainment is the operator's harness.exec_containment: "" or "off"
-	// runs devcouncil_exec_command as before, "secrets" runs it under a
-	// seatbelt profile denying reads of the repository's secret files (see
-	// containment.go) and refuses the command where that cannot be arranged.
-	// Only exec_command is contained; the verify command is the operator's own.
+	// runs shell and verify commands uncontained, "secrets" runs them under a
+	// macOS seatbelt profile denying reads of the repository's secret files,
+	// and "workspace" runs them under OS workspace containment (macOS seatbelt
+	// or Linux bubblewrap). Both contained modes fail closed when the host
+	// launcher is unavailable.
 	ExecContainment string
-	Store           *store.Client
-	Gate            *gate.Gate
+	// ExecContainmentAllowPaths is the operator's
+	// harness.exec_containment_allow_paths: repo-relative paths (files or
+	// directories) exempted from secret-file denials under ExecContainment.
+	// Paths outside Root (or Root itself) are rejected.
+	ExecContainmentAllowPaths []string
+	Store                     *store.Client
+	Gate                      *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.
@@ -168,6 +175,12 @@ type Registry struct {
 	written writtenSet
 	// impact runs bounded asynchronous write-impact lookups; see writeimpact.go.
 	impact writeImpactWorker
+	// secretCache caches per-directory secret path discovery across contained
+	// shell commands; shared by both secrets and workspace containment modes.
+	secretCache sandbox.SecretPathCache
+	// seatbeltCache caches the rendered Seatbelt profile keyed by secretCache
+	// revision so unchanged secret sets skip profile rendering.
+	seatbeltCache seatbeltProfileCache
 }
 
 // New builds the tool surface.

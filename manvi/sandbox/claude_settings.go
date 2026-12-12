@@ -20,6 +20,7 @@ type ClaudeSandboxConfig struct {
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
 	AutoDiscoverSecrets bool
+	SecretWalk          SecretWalkOptions
 	GitRepoRoot         string
 	GitDir              string
 	GitCommonDir        string
@@ -105,7 +106,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	}
 
 	if cfg.AutoDiscoverSecrets && len(cfg.RepoSecretFiles) == 0 && len(cfg.RepoSecretDirs) == 0 {
-		files, dirs, sErr := FindSecretPaths(ctx, cfg.GitRepoRoot, m)
+		files, dirs, sErr := FindSecretPathsWithOptions(ctx, cfg.GitRepoRoot, m, cfg.SecretWalk)
 		if sErr != nil {
 			return nil, sErr
 		}
