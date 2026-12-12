@@ -446,6 +446,17 @@ type Loop struct {
 	sessionID   string
 	repoPath    string
 	currentTurn int
+	// pendingShown holds Result.OnShown callbacks from tool results recorded in
+	// the preceding step that have not yet been shown to the model. Compaction
+	// drops any entry whose result it shortens before the model sees it; step
+	// commits the rest once the request containing them has been sent.
+	pendingShown []pendingShown
+}
+
+type pendingShown struct {
+	callID llm.CallID
+	seq    int
+	fn     func()
 }
 
 // NewLoop builds a driver.
@@ -691,6 +702,9 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	if err := plan.Apply(l.log); err != nil {
 		return nil, err
 	}
+	if len(l.pendingShown) > 0 {
+		l.dropCompactedShown(plan)
+	}
 	if plan.Insufficient {
 		if err := l.reportOverflow(plan); err != nil {
 			return nil, err
@@ -726,6 +740,57 @@ func (l *Loop) projectForWire(messages []llm.Message) ([]llm.Message, error) {
 	}
 	prepared, _ := llm.PrepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
 	return prepared, nil
+}
+
+// dropCompactedShown removes pending OnShown callbacks for any tool result
+// shortened by plan before the model ever saw it.
+func (l *Loop) dropCompactedShown(plan CompactionPlan) {
+	var keys []llm.ResultKey
+	byCallID := make(map[llm.CallID]struct{})
+	for _, step := range plan.Steps {
+		if step.Occurrence > 0 {
+			keys = append(keys, llm.ResultKey{ID: step.ToolCallID, Occurrence: step.Occurrence})
+		} else {
+			byCallID[step.ToolCallID] = struct{}{}
+		}
+	}
+	bySeq := make(map[int]struct{}, len(keys))
+	if len(keys) > 0 {
+		seqs, err := l.log.ResultSeqs(keys)
+		if err != nil {
+			// Fail closed: if we cannot confirm which results were compacted,
+			// do not commit any pending read marks.
+			l.pendingShown = nil
+			return
+		}
+		for _, seq := range seqs {
+			bySeq[seq] = struct{}{}
+		}
+	}
+	kept := l.pendingShown[:0]
+	for _, p := range l.pendingShown {
+		if _, dropped := bySeq[p.seq]; dropped {
+			continue
+		}
+		if _, dropped := byCallID[p.callID]; dropped {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	l.pendingShown = kept
+}
+
+// commitPendingShown invokes deferred OnShown callbacks for tool results that
+// reached the model uncompacted and clears the pending list.
+func (l *Loop) commitPendingShown() {
+	if len(l.pendingShown) == 0 {
+		return
+	}
+	pending := l.pendingShown
+	l.pendingShown = nil
+	for _, p := range pending {
+		p.fn()
+	}
 }
 
 // reportServerSideOverflow records the overflow the server cannot fix. The
@@ -1380,6 +1445,7 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	l.serialLookups = 0
 	l.overflowed = false
 	l.openCalls = nil
+	l.pendingShown = nil
 	turnEvent, err := l.log.Append(session.TurnStart, nil)
 	if err != nil {
 		return 0, err
@@ -1761,12 +1827,9 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 
 	default:
 		callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
-		result = l.tools.Run(callCtx, tools.Call{
+		result = l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
-		if !result.IsError && result.OnShown != nil {
-			result.OnShown()
-		}
 		l.account(out, tally, call.Name, result)
 	}
 	return result
@@ -1868,10 +1931,18 @@ func (l *Loop) recordCall(out *Outcome, call llm.ToolCallBlock, result tools.Res
 		return err
 	}
 
-	if _, err := l.log.Append(session.ToolResult, session.ToolResultData{
+	ev, err := l.log.Append(session.ToolResult, session.ToolResultData{
 		ToolCallID: call.ID, Text: result.Text, Content: result.Content, IsError: result.IsError,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
+	}
+	if !result.IsError && result.OnShown != nil {
+		l.pendingShown = append(l.pendingShown, pendingShown{
+			callID: call.ID,
+			seq:    ev.Seq,
+			fn:     result.OnShown,
+		})
 	}
 	l.answered(call.ID)
 	return nil
@@ -2295,7 +2366,12 @@ func (l *Loop) step(ctx context.Context, messages []llm.Message) (llm.Response, 
 	if err != nil {
 		return llm.Response{}, err
 	}
-	return l.streamResponse(ctx, request)
+	resp, err := l.streamResponse(ctx, request)
+	if err != nil {
+		return llm.Response{}, err
+	}
+	l.commitPendingShown()
+	return resp, nil
 }
 
 // assembleRequest builds the request one step sends, shaped by the llm/request
