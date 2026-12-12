@@ -8,7 +8,6 @@
 package bedrock
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -29,6 +28,8 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 // Name is the adapter's stable provider identifier.
@@ -180,13 +181,52 @@ func IsValidModelID(model string) bool {
 	return strings.Contains(model, ".")
 }
 
+// prices are loaded at init from the shared versioned JSON pricing catalog
+// embedded in package budget (manvi/llm/budget/pricing_catalog.json).
+var prices = loadBedrockPrices()
+
+func loadBedrockPrices() map[string]budget.Prices {
+	cat, err := budget.DefaultCatalog()
+	if err != nil {
+		panic(fmt.Sprintf("bedrock: load shared pricing catalog: %v", err))
+	}
+	return cat.PricesForProvider(Name, nil)
+}
+
+func normalizeModelID(model string) string {
+	m := strings.TrimSpace(model)
+	for _, prefix := range []string{"us.", "eu.", "apac."} {
+		if strings.HasPrefix(m, prefix) {
+			return strings.TrimPrefix(m, prefix)
+		}
+	}
+	return m
+}
+
+// PriceOf returns what a Bedrock model costs, for budget metering. Regional
+// inference profile prefixes (us., eu., apac.) are normalized before lookup.
+// Unknown models return false so active budget caps fail closed.
+func PriceOf(model string) (budget.Prices, bool) {
+	m := strings.TrimSpace(model)
+	if p, ok := prices[m]; ok {
+		return p, true
+	}
+	norm := normalizeModelID(m)
+	if norm != m {
+		if p, ok := prices[norm]; ok {
+			return p, true
+		}
+	}
+	return budget.Prices{}, false
+}
+
 // Adapter implements llm.Provider for AWS Bedrock Runtime.
 type Adapter struct {
 	region   string
 	endpoint string
 	resolve  func() (credentials.Secret, error)
 	cfg      Config
-	client   *http.Client
+	client   *transport.Client
 	now      func() time.Time
 }
 
@@ -206,19 +246,20 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 	if endpoint == "" {
 		endpoint = fmt.Sprintf("https://bedrock-runtime.%s.amazonaws.com", region)
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Transport: &http.Transport{
-				ResponseHeaderTimeout: 60 * time.Second,
-			},
-		}
-	}
 	now := cfg.Now
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	return &Adapter{
+	client := transport.New(Name, endpoint, func() (http.Header, error) {
+		h := http.Header{}
+		h.Set("Accept", "application/vnd.amazon.eventstream")
+		return h, nil
+	})
+	client.RequestIDHeader = "x-amzn-requestid"
+	if cfg.HTTPClient != nil {
+		client.HTTP = cfg.HTTPClient
+	}
+	a := &Adapter{
 		region:   region,
 		endpoint: endpoint,
 		resolve:  resolve,
@@ -226,6 +267,8 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		client:   client,
 		now:      now,
 	}
+	a.client.SignRequest = a.authorizeRequest
+	return a
 }
 
 // Name returns "bedrock".
@@ -239,6 +282,32 @@ func (a *Adapter) Capability(model string) (llm.Capability, bool) {
 	return Capability(model)
 }
 
+// PriceOf answers budget.Pricer.
+func (a *Adapter) PriceOf(model string) (budget.Prices, bool) {
+	return PriceOf(model)
+}
+
+// AttemptGateSupported declares that every Bedrock Runtime HTTP attempt,
+// including retries, passes through transport.Client's admission gate.
+func (*Adapter) AttemptGateSupported() bool { return true }
+
+// AppliedMaxTokens answers budget.MaxTokensReporter with the exact max_tokens
+// bound Stream sends for req.
+func (a *Adapter) AppliedMaxTokens(req llm.Request) int {
+	cap, ok := a.Capability(req.Model)
+	if !ok {
+		return req.MaxTokens
+	}
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultMaxTokens
+		if cap.MaxOutputTokens > 0 && maxTokens > cap.MaxOutputTokens {
+			maxTokens = cap.MaxOutputTokens
+		}
+	}
+	return maxTokens
+}
+
 // Stream begins a streaming Bedrock Runtime invocation for req.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
 	cap, ok := a.Capability(req.Model)
@@ -249,13 +318,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		return nil, err
 	}
 
-	maxTokens := req.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = defaultMaxTokens
-		if cap.MaxOutputTokens > 0 && maxTokens > cap.MaxOutputTokens {
-			maxTokens = cap.MaxOutputTokens
-		}
-	}
+	maxTokens := a.AppliedMaxTokens(req)
 
 	bodyBytes, err := encodeAnthropicBedrockBody(req, maxTokens)
 	if err != nil {
@@ -263,27 +326,11 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	}
 
 	escapedModel := url.PathEscape(req.Model)
-	reqURL := fmt.Sprintf("%s/model/%s/invoke-with-response-stream", a.endpoint, escapedModel)
+	path := fmt.Sprintf("/model/%s/invoke-with-response-stream", escapedModel)
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(bodyBytes))
+	resp, err := a.client.Post(ctx, path, json.RawMessage(bodyBytes))
 	if err != nil {
-		return nil, fmt.Errorf("bedrock: build request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/vnd.amazon.eventstream")
-
-	if err := a.authorizeRequest(httpReq, bodyBytes); err != nil {
 		return nil, err
-	}
-
-	resp, err := a.client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("bedrock: request failed: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("bedrock: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 
 	return &eventStream{
@@ -609,8 +656,10 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 		Index   int    `json:"index"`
 		Message struct {
 			Usage struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
+				InputTokens              int `json:"input_tokens"`
+				OutputTokens             int `json:"output_tokens"`
+				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 			} `json:"usage"`
 		} `json:"message"`
 		ContentBlock struct {
@@ -626,8 +675,10 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 			StopReason  string `json:"stop_reason"`
 		} `json:"delta"`
 		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens              int `json:"input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &ev); err != nil {
@@ -636,8 +687,18 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 
 	switch ev.Type {
 	case "message_start":
-		s.usage.InputTokens += ev.Message.Usage.InputTokens
-		s.usage.OutputTokens += ev.Message.Usage.OutputTokens
+		if ev.Message.Usage.InputTokens > 0 {
+			s.usage.InputTokens = ev.Message.Usage.InputTokens
+		}
+		if ev.Message.Usage.OutputTokens > 0 {
+			s.usage.OutputTokens = ev.Message.Usage.OutputTokens
+		}
+		if ev.Message.Usage.CacheReadInputTokens > 0 {
+			s.usage.CacheReadTokens = ev.Message.Usage.CacheReadInputTokens
+		}
+		if ev.Message.Usage.CacheCreationInputTokens > 0 {
+			s.usage.CacheWriteTokens = ev.Message.Usage.CacheCreationInputTokens
+		}
 	case "content_block_start":
 		if ev.ContentBlock.Type == "tool_use" {
 			tc := &pendingToolCall{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
@@ -671,8 +732,17 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 			}
 		}
 	case "message_delta":
+		if ev.Usage.InputTokens > 0 {
+			s.usage.InputTokens = ev.Usage.InputTokens
+		}
 		if ev.Usage.OutputTokens > 0 {
 			s.usage.OutputTokens = ev.Usage.OutputTokens
+		}
+		if ev.Usage.CacheReadInputTokens > 0 {
+			s.usage.CacheReadTokens = ev.Usage.CacheReadInputTokens
+		}
+		if ev.Usage.CacheCreationInputTokens > 0 {
+			s.usage.CacheWriteTokens = ev.Usage.CacheCreationInputTokens
 		}
 		if ev.Delta.StopReason != "" {
 			s.stopReason = mapStopReason(ev.Delta.StopReason)
@@ -729,6 +799,10 @@ func (s *eventStream) Response() (llm.Response, error) {
 			reason = llm.StopEndTurn
 		}
 	}
+	// Anthropic's wire input_tokens counts only uncached input tokens, while
+	// llm.Usage.InputTokens is the whole prompt (matching anthropic.wholePrompt).
+	usage := s.usage
+	usage.InputTokens += usage.CacheReadTokens + usage.CacheWriteTokens
 	return llm.Response{
 		Message: llm.Message{
 			Role:    llm.RoleAssistant,
@@ -739,7 +813,7 @@ func (s *eventStream) Response() (llm.Response, error) {
 			},
 		},
 		StopReason:       reason,
-		Usage:            s.usage,
+		Usage:            usage,
 		MaxTokensApplied: s.maxTokensApplied,
 	}, nil
 }

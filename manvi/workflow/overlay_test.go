@@ -123,3 +123,87 @@ func TestCompileWithOverlayRejectsIdentityMismatch(t *testing.T) {
 		t.Fatal("capability identity mismatch accepted")
 	}
 }
+
+func TestMaxApprovalRetriesValidationAndOverlayNarrowing(t *testing.T) {
+	// Capabilities without max_approval_retries compile cleanly and omit it from JSON.
+	base := schemaBase(t)
+	base.ID = "bank.balance"
+	base.Revision = "1"
+	base.Limits = DefaultLimits()
+	base.Limits.ObservationAttempts = 4
+	baseRaw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Compile(baseRaw)
+	if err != nil {
+		t.Fatalf("base without max_approval_retries failed to compile: %v", err)
+	}
+	if p.Capability().Limits.MaxApprovalRetries != 0 || effectiveMaxApprovalRetries(p) != 4 {
+		t.Fatalf("expected fallback to ObservationAttempts=4, got cap=%d effective=%d", p.Capability().Limits.MaxApprovalRetries, effectiveMaxApprovalRetries(p))
+	}
+
+	// Out-of-range MaxApprovalRetries are rejected by Compile.
+	for _, bad := range []int{-1, 6} {
+		invalid := base
+		invalid.Limits.MaxApprovalRetries = bad
+		raw, _ := json.Marshal(invalid)
+		if _, err := Compile(raw); err == nil {
+			t.Fatalf("Compile accepted out-of-range max_approval_retries=%d", bad)
+		}
+	}
+
+	// Overlay narrowing implicit cap (4 -> 2) is accepted.
+	narrow := base.Limits
+	narrow.MaxApprovalRetries = 2
+	merged, err := ApplyOverlay(base, Overlay{
+		SchemaVersion: 1, CapabilityID: base.ID, Revision: base.Revision, Tenant: "south",
+		Limits: &narrow,
+	})
+	if err != nil {
+		t.Fatalf("overlay narrowing implicit max_approval_retries rejected: %v", err)
+	}
+	if merged.Limits.MaxApprovalRetries != 2 {
+		t.Fatalf("expected merged MaxApprovalRetries=2, got %d", merged.Limits.MaxApprovalRetries)
+	}
+
+	// Overlay widening implicit cap (4 -> 5) is rejected.
+	wideImplicit := base.Limits
+	wideImplicit.MaxApprovalRetries = 5
+	if _, err := ApplyOverlay(base, Overlay{
+		SchemaVersion: 1, CapabilityID: base.ID, Revision: base.Revision, Tenant: "south",
+		Limits: &wideImplicit,
+	}); err == nil {
+		t.Fatal("overlay widening implicit max_approval_retries accepted")
+	}
+
+	// Base with explicit MaxApprovalRetries=2: narrowing to 1 accepted, widening to 3 or omitting with ObservationAttempts=3 rejected.
+	base.Limits.MaxApprovalRetries = 2
+	narrowExplicit := base.Limits
+	narrowExplicit.MaxApprovalRetries = 1
+	if merged, err := ApplyOverlay(base, Overlay{
+		SchemaVersion: 1, CapabilityID: base.ID, Revision: base.Revision, Tenant: "south",
+		Limits: &narrowExplicit,
+	}); err != nil || merged.Limits.MaxApprovalRetries != 1 {
+		t.Fatalf("overlay narrowing explicit max_approval_retries failed: %+v %v", merged.Limits, err)
+	}
+
+	wideExplicit := base.Limits
+	wideExplicit.MaxApprovalRetries = 3
+	if _, err := ApplyOverlay(base, Overlay{
+		SchemaVersion: 1, CapabilityID: base.ID, Revision: base.Revision, Tenant: "south",
+		Limits: &wideExplicit,
+	}); err == nil {
+		t.Fatal("overlay widening explicit max_approval_retries accepted")
+	}
+
+	implicitWiden := base.Limits
+	implicitWiden.ObservationAttempts = 3
+	implicitWiden.MaxApprovalRetries = 0
+	if _, err := ApplyOverlay(base, Overlay{
+		SchemaVersion: 1, CapabilityID: base.ID, Revision: base.Revision, Tenant: "south",
+		Limits: &implicitWiden,
+	}); err == nil {
+		t.Fatal("overlay implicitly widening explicit max_approval_retries via fallback accepted")
+	}
+}

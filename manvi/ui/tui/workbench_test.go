@@ -151,6 +151,7 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "Done."}})
 
 	// Toggle inspector open with Ctrl+B and draw wide enough for split pane.
+	a.Dispatch(ActionResize{W: 160, H: 30})
 	key(a, "ctrl+b")
 	if !a.Current().Inspector.Open {
 		t.Fatal("ctrl+b did not open inspector")
@@ -168,10 +169,18 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 		t.Fatalf("Diffs tab did not render synthesized edit diff:\n%s", diffFrame)
 	}
 
-	// On narrow terminals (< inspectorMinWidth), drawer stays hidden so transcript is not cramped.
+	// On narrow terminals (28..115 cols) the Inspector renders as a centered
+	// modal overlay instead of splitting the transcript.
+	a.Dispatch(ActionResize{W: 80, H: 24})
 	narrow := drawAt(a, 80, 24)
+	if a.overlayRect.Empty() || a.Current().Inspector.rect.Empty() {
+		t.Fatalf("inspector should render as modal overlay on 80-col terminal, overlay=%+v rect=%+v", a.overlayRect, a.Current().Inspector.rect)
+	}
+	// Below 28 columns it cannot fit even as a modal overlay.
+	a.Dispatch(ActionResize{W: 24, H: 24})
+	_ = drawAt(a, 24, 24)
 	if !a.Current().Inspector.rect.Empty() {
-		t.Fatalf("inspector should not split on narrow 80-col terminal, rect=%+v", a.Current().Inspector.rect)
+		t.Fatalf("inspector should stay hidden below 28 cols, rect=%+v", a.Current().Inspector.rect)
 	}
 	_ = narrow
 }

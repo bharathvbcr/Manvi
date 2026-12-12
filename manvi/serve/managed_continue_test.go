@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -540,7 +541,7 @@ func TestManagedContinueReplayReturnsTheFirstAnswerAndSendsNothing(t *testing.T)
 		t.Fatal(err)
 	}
 	again, err := m.send("c1", "Once only")
-	if err != nil || again != first {
+	if err != nil || !reflect.DeepEqual(again, first) {
 		t.Fatalf("replay: %+v %v, first %+v", again, err, first)
 	}
 	_, err = m.send("c1", "A different message")
@@ -1037,4 +1038,286 @@ func TestManagedContinueIdleDeadlineDoesNotDriftAfterRefusal(t *testing.T) {
 	}
 	m.stop()
 	m.finished()
+}
+
+func TestManagedContinueQueuedRefusalPausesQueueAndSurfacesStatus(t *testing.T) {
+	m := continuable(t, func(s *managedTestSession) {
+		s.leaveOpen = true
+		s.continueOpen = true
+	})
+	fault := &claimFaultStore{managedStore: m.runner.client}
+	m.runner.client = fault
+	m.startContinuable(3)
+	for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("first turn never began: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	sendQueued := func(reqID, msg string) (ManagedContinueResult, error) {
+		raw, err := json.Marshal(map[string]any{
+			"id":            "run",
+			"request_id":    reqID,
+			"message":       msg,
+			"queue_if_busy": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.runner.Continue(t.Context(), raw)
+	}
+
+	if r1, err := sendQueued("q1", "Queued 1"); err != nil || r1.State != "queued" {
+		t.Fatalf("q1 = %+v, %v", r1, err)
+	}
+	if r2, err := sendQueued("q2", "Queued 2"); err != nil || r2.State != "queued" {
+		t.Fatalf("q2 = %+v, %v", r2, err)
+	}
+
+	// Status read and serve.status both expose pending queued items while running.
+	running := m.state()
+	if running.State != "running" || running.QueuedCount != 2 || !reflect.DeepEqual(running.QueuedRequestIDs, []string{"q1", "q2"}) || running.QueuePaused || running.LastRefusal != nil {
+		t.Fatalf("running status with queue = %+v", running)
+	}
+	jobs := m.runner.Jobs()
+	if len(jobs) != 1 || jobs[0].Continue == nil || jobs[0].Continue.QueuedCount != 2 || !reflect.DeepEqual(jobs[0].Continue.QueuedRequestIDs, []string{"q1", "q2"}) {
+		t.Fatalf("serve.status jobs while running = %+v", jobs)
+	}
+
+	// Trigger a transient store checkpoint failure when q1 is popped after Turn 1.
+	fault.failClaims.Store(true)
+	m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
+
+	parked := m.awaitState("parked")
+	if !parked.QueuePaused || parked.QueuedCount != 1 || !reflect.DeepEqual(parked.QueuedRequestIDs, []string{"q2"}) {
+		t.Fatalf("parked status after queued refusal = %+v", parked)
+	}
+	if parked.Turn != 1 {
+		t.Fatalf("refused queued follow-up consumed a turn: %+v", parked)
+	}
+	if parked.LastRefusal == nil || parked.LastRefusal.RequestID != "q1" || parked.LastRefusal.Code != ErrDependency || !strings.Contains(parked.LastRefusal.Message, "nothing was sent") {
+		t.Fatalf("last_refusal = %+v", parked.LastRefusal)
+	}
+	if got := m.session.offered(); len(got) != 0 {
+		t.Fatalf("queued refusal must prevent out-of-order delivery; offered = %q", got)
+	}
+
+	// serve.status reflects the same paused queue and refusal details.
+	jobs = m.runner.Jobs()
+	if len(jobs) != 1 || jobs[0].Continue == nil || !jobs[0].Continue.QueuePaused || jobs[0].Continue.QueuedCount != 1 ||
+		!reflect.DeepEqual(jobs[0].Continue.QueuedRequestIDs, []string{"q2"}) ||
+		jobs[0].Continue.LastRefusal == nil || jobs[0].Continue.LastRefusal.RequestID != "q1" {
+		t.Fatalf("serve.status jobs while paused = %+v", jobs)
+	}
+
+	// Retrying the refused request_id returns the stored refusal error without re-submitting.
+	failedBefore := fault.failed.Load()
+	_, err := sendQueued("q1", "Queued 1")
+	e := continueErrorOf(t, err, ErrDependency)
+	if !strings.Contains(e.Message, "nothing was sent") {
+		t.Fatalf("retried q1 error = %+v", e)
+	}
+	if fault.failed.Load() != failedBefore || len(m.session.offered()) != 0 {
+		t.Fatalf("retrying refused q1 re-submitted a turn: failed=%d->%d offered=%q", failedBefore, fault.failed.Load(), m.session.offered())
+	}
+
+	// Retrying still-queued q2 returns queued idempotently.
+	if r2Again, err := sendQueued("q2", "Queued 2"); err != nil || r2Again.State != "queued" || r2Again.RequestID != "q2" {
+		t.Fatalf("retried q2 = %+v, %v", r2Again, err)
+	}
+
+	// New submissions while the queue is paused are refused until resume or clear.
+	_, err = sendQueued("q3", "Queued 3")
+	wantContinueCode(t, err, ErrBusy)
+	_, err = m.send("s1", "Direct while paused")
+	wantContinueCode(t, err, ErrBusy)
+
+	m.stop()
+	m.finished()
+}
+
+func TestManagedContinueQueueActionResumeAndClear(t *testing.T) {
+	t.Run("resume delivers remaining queued item", func(t *testing.T) {
+		m := continuable(t, func(s *managedTestSession) {
+			s.leaveOpen = true
+			s.continueOpen = true
+		})
+		fault := &claimFaultStore{managedStore: m.runner.client}
+		m.runner.client = fault
+		m.startContinuable(3)
+		for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+			if time.Now().After(deadline) {
+				t.Fatalf("first turn never began: %+v", m.state())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		for _, item := range [][2]string{{"q1", "Queued 1"}, {"q2", "Queued 2"}} {
+			raw, _ := json.Marshal(map[string]any{"id": "run", "request_id": item[0], "message": item[1], "queue_if_busy": true})
+			if _, err := m.runner.Continue(t.Context(), raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		fault.failClaims.Store(true)
+		m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
+		parked := m.awaitState("parked")
+		if !parked.QueuePaused || parked.QueuedCount != 1 {
+			t.Fatalf("expected paused queue with 1 item, got %+v", parked)
+		}
+
+		// Resolve the store fault and resume the queue.
+		fault.failClaims.Store(false)
+		resumed, err := m.runner.Continue(t.Context(), json.RawMessage(`{"id":"run","queue_action":"resume"}`))
+		if err != nil {
+			t.Fatalf("queue_action resume: %v", err)
+		}
+		if resumed.QueuePaused || resumed.LastRefusal != nil {
+			t.Fatalf("resume did not clear pause/refusal: %+v", resumed)
+		}
+
+		for deadline := time.Now().Add(10 * time.Second); len(m.session.offered()) < 1; {
+			if time.Now().After(deadline) {
+				t.Fatalf("q2 was not delivered after resume (state=%+v)", m.state())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := m.session.offered(); len(got) != 1 || got[0] != "Queued 2" {
+			t.Fatalf("offered = %q, want [Queued 2]", got)
+		}
+
+		m.session.events <- codingagent.Event{Text: "Turn 2 done", Status: "completed"}
+		after := m.awaitState("parked")
+		if after.Turn != 2 || after.QueuedCount != 0 || after.QueuePaused || after.LastRefusal != nil {
+			t.Fatalf("after resumed turn = %+v", after)
+		}
+		m.stop()
+		m.finished()
+	})
+
+	t.Run("clear cancels remaining items and retains cancelled receipts", func(t *testing.T) {
+		m := continuable(t, func(s *managedTestSession) {
+			s.leaveOpen = true
+			s.continueOpen = true
+		})
+		fault := &claimFaultStore{managedStore: m.runner.client}
+		m.runner.client = fault
+		m.startContinuable(3)
+		for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+			if time.Now().After(deadline) {
+				t.Fatalf("first turn never began: %+v", m.state())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		for _, item := range [][2]string{{"q1", "Queued 1"}, {"q2", "Queued 2"}, {"q3", "Queued 3"}} {
+			raw, _ := json.Marshal(map[string]any{"id": "run", "request_id": item[0], "message": item[1], "queue_if_busy": true})
+			if _, err := m.runner.Continue(t.Context(), raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		fault.failClaims.Store(true)
+		m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
+		parked := m.awaitState("parked")
+		if !parked.QueuePaused || parked.QueuedCount != 2 {
+			t.Fatalf("expected paused queue with 2 items, got %+v", parked)
+		}
+
+		fault.failClaims.Store(false)
+		cleared, err := m.runner.Continue(t.Context(), json.RawMessage(`{"id":"run","queue_action":"clear"}`))
+		if err != nil {
+			t.Fatalf("queue_action clear: %v", err)
+		}
+		if cleared.QueuePaused || cleared.QueuedCount != 0 || len(cleared.QueuedRequestIDs) != 0 || cleared.LastRefusal != nil {
+			t.Fatalf("clear result = %+v", cleared)
+		}
+		if len(m.session.offered()) != 0 {
+			t.Fatalf("clear must not deliver queued items: %q", m.session.offered())
+		}
+
+		// Retrying cleared queued items returns E_CANCELLED; retrying refused q1 still returns E_DEPENDENCY.
+		for _, item := range [][2]string{{"q2", "Queued 2"}, {"q3", "Queued 3"}} {
+			_, err := m.send(item[0], item[1])
+			wantContinueCode(t, err, ErrCancelled)
+		}
+		_, err = m.send("q1", "Queued 1")
+		wantContinueCode(t, err, ErrDependency)
+
+		// A fresh follow-up now succeeds normally.
+		res, err := m.send("s1", "Fresh after clear")
+		if err != nil || res.State != "delivered" || res.Turn != 2 {
+			t.Fatalf("fresh follow-up after clear = %+v, %v", res, err)
+		}
+		m.session.events <- codingagent.Event{Text: "Turn 2 done", Status: "completed"}
+		m.awaitState("parked")
+		m.stop()
+		m.finished()
+	})
+
+	t.Run("validation rejects message with queue_action and invalid action", func(t *testing.T) {
+		m := continuable(t, nil)
+		m.startContinuable(2)
+		m.awaitState("parked")
+
+		_, err := m.runner.Continue(t.Context(), json.RawMessage(`{"id":"run","request_id":"r1","message":"hi","queue_action":"resume"}`))
+		wantContinueCode(t, err, ErrBadRequest)
+
+		_, err = m.runner.Continue(t.Context(), json.RawMessage(`{"id":"run","queue_action":"drop"}`))
+		wantContinueCode(t, err, ErrBadRequest)
+
+		m.stop()
+		m.finished()
+	})
+}
+
+func TestManagedContinuePausedQueueIdleTimerMatchesAdvertisedDeadline(t *testing.T) {
+	was := managedIdleBudget
+	managedIdleBudget = 300 * time.Millisecond
+	t.Cleanup(func() { managedIdleBudget = was })
+
+	m := continuable(t, func(s *managedTestSession) {
+		s.leaveOpen = true
+		s.continueOpen = true
+	})
+	fault := &claimFaultStore{managedStore: m.runner.client}
+	m.runner.client = fault
+	m.startContinuable(3)
+	for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("first turn never began: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, item := range [][2]string{{"q1", "Queued 1"}, {"q2", "Queued 2"}} {
+		raw, _ := json.Marshal(map[string]any{"id": "run", "request_id": item[0], "message": item[1], "queue_if_busy": true})
+		if _, err := m.runner.Continue(t.Context(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fault.failClaims.Store(true)
+	m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
+
+	parked := m.awaitState("parked")
+	fault.failClaims.Store(false)
+	if !parked.QueuePaused || parked.IdleDeadline == 0 {
+		t.Fatalf("expected paused parked state with IdleDeadline, got %+v", parked)
+	}
+	parkedAt := time.Now()
+	run, _ := m.finished()
+	elapsed := time.Since(parkedAt)
+	if run.State != "exited" || run.ProviderState != "completed" {
+		t.Fatalf("paused idle run ended as %s/%s", run.State, run.ProviderState)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("paused run took %s to expire; expected near %s", elapsed, managedIdleBudget)
+	}
+	// Advertised idle_deadline (in Unix seconds) matches when the run actually expired.
+	expiredSec := time.Now().Unix()
+	if diff := expiredSec - parked.IdleDeadline; diff < -1 || diff > 2 {
+		t.Fatalf("expired at %d, advertised idle_deadline=%d (diff=%ds)", expiredSec, parked.IdleDeadline, diff)
+	}
+	// Remaining queued receipt was finished with E_RUN_ENDED by endContinuation.
+	_, err := m.send("q2", "Queued 2")
+	wantContinueCode(t, err, ErrRunEnded)
 }

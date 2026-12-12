@@ -75,6 +75,38 @@ const (
 	ControllerStateDraining = "draining"
 )
 
+// ServeArmedFollow summarizes one armed follow-up waiting on the runner.
+// It omits the message body (up to 128 KiB) so serve.status and serve.state stay compact.
+type ServeArmedFollow struct {
+	RunID        string `json:"run_id"`
+	ThreadID     string `json:"thread_id"`
+	Provider     string `json:"provider,omitempty"`
+	Cwd          string `json:"cwd,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	State        string `json:"state"`
+	Taken        bool   `json:"taken"`
+	MessageBytes int    `json:"message_bytes"`
+	ArmedAt      int64  `json:"armed_at,omitempty"`
+	ExpiresAt    int64  `json:"expires_at,omitempty"`
+}
+
+// ServeBlockedCheckout describes a checkout currently held for an unconfirmed
+// process exit ("hold") or blocked by a failed harness restore ("restore_failed").
+type ServeBlockedCheckout struct {
+	Root      string `json:"root,omitempty"`
+	Kind      string `json:"kind"`
+	RunID     string `json:"run_id,omitempty"`
+	Since     int64  `json:"since,omitempty"`
+	GaveUp    bool   `json:"gave_up,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	HasBlock  bool   `json:"has_block,omitempty"`
+	File      string `json:"file,omitempty"`
+	Nonce     string `json:"nonce,omitempty"`
+	Attempts  int    `json:"attempts,omitempty"`
+	Rechecks  int    `json:"rechecks,omitempty"`
+	LastClose string `json:"last_close,omitempty"`
+}
+
 // ServeStatusResult is serve.status's answer.
 type ServeStatusResult struct {
 	Protocol int `json:"protocol"`
@@ -98,6 +130,12 @@ type ServeStatusResult struct {
 	// Jobs are the managed jobs that have not ended, in id order. At most
 	// MaxManagedSessions.
 	Jobs []ServeJob `json:"jobs"`
+	// ArmedFollows summarizes armed follow-up messages waiting on the runner,
+	// in run_id order. Message bodies are omitted.
+	ArmedFollows []ServeArmedFollow `json:"armed_follows,omitempty"`
+	// BlockedCheckouts lists checkouts held for an unconfirmed process exit or
+	// blocked by a failed harness restore.
+	BlockedCheckouts []ServeBlockedCheckout `json:"blocked_checkouts,omitempty"`
 	// IdleExitMS is how long the server waits with no client and no job before it
 	// exits, in milliseconds.
 	IdleExitMS int64 `json:"idle_exit_ms"`
@@ -105,37 +143,6 @@ type ServeStatusResult struct {
 	ArmedFollowCount int `json:"armed_follow_count,omitempty"`
 	// BlockedCheckoutCount is the number of checkouts currently blocked or held in memory.
 	BlockedCheckoutCount int `json:"blocked_checkout_count,omitempty"`
-}
-
-// ServeArmedFollow describes one armed follow-up held in memory by the managed
-// runner. The follow-up message body is intentionally omitted.
-type ServeArmedFollow struct {
-	RunID        string `json:"run_id"`
-	ThreadID     string `json:"thread_id"`
-	Provider     string `json:"provider,omitempty"`
-	Cwd          string `json:"cwd,omitempty"`
-	Mode         string `json:"mode,omitempty"`
-	Taken        bool   `json:"taken"`
-	MessageBytes int    `json:"message_bytes"`
-	ArmedAt      int64  `json:"armed_at,omitempty"`
-	ExpiresAt    int64  `json:"expires_at,omitempty"`
-}
-
-// ServeBlockedCheckout describes one checkout currently blocked by a failed
-// harness restore or held for an unconfirmed provider process exit.
-type ServeBlockedCheckout struct {
-	Kind      string `json:"kind"`
-	RunID     string `json:"run_id,omitempty"`
-	Root      string `json:"root,omitempty"`
-	Reason    string `json:"reason"`
-	HasBlock  bool   `json:"has_block,omitempty"`
-	File      string `json:"file,omitempty"`
-	Nonce     string `json:"nonce,omitempty"`
-	Since     int64  `json:"since,omitempty"`
-	GaveUp    bool   `json:"gave_up,omitempty"`
-	Attempts  int    `json:"attempts,omitempty"`
-	Rechecks  int    `json:"rechecks,omitempty"`
-	LastClose string `json:"last_close,omitempty"`
 }
 
 // ServeStateResult is serve.state's answer.

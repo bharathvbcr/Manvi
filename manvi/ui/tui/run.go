@@ -267,6 +267,12 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 	}); err != nil {
 		return err
 	}
+	// Start asked the host terminal for its background. When it answered, its
+	// polarity replaces the environment's guess before the first frame, so a
+	// light terminal without COLORFGBG is not painted with the dark theme.
+	if light, known := r.term.MeasuredLightBackground(); known {
+		r.app.Theme = PickThemeFor(r.term.Profile(), r.term.Unicode(), light)
+	}
 	// Registered first so it runs last: the producers are released (done is
 	// closed) and the terminal is back before the wait, and a turn cancelled by
 	// quitting finishes persisting before Run returns, which is before the

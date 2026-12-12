@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -394,5 +395,82 @@ func TestDeleteFileRefusesDirectorySwapDuringEscalation(t *testing.T) {
 	after, err := os.ReadFile(canary)
 	if err != nil || string(after) != "protected\n" {
 		t.Fatalf(".devcouncil/canary.txt was damaged or deleted: %q (%v)", after, err)
+	}
+}
+
+// TestExecCommandBlocksChainedDeleteAfterCommandGrant verifies that in strict
+// posture, `rm src/app.go && printf unallowed-ran` (where src/app.go is
+// modify-only) escalates once, and that grant does not clear the write half:
+// the post-escalation EvaluateRedirectsOpsInRoot check detects dc.OpDelete on
+// src/app.go and refuses with scope.operation instead of running the command.
+func TestExecCommandBlocksChainedDeleteAfterCommandGrant(t *testing.T) {
+	approver := &recordingApprover{decision: ui.Decision{
+		Allow: true, Reason: "approved command", By: "human",
+	}}
+	f := newFixture(t).withApprover(approver)
+	insertTask(t, f.db, "TASK-APP", `[{"path":"src/app.go","allowed_change":"modify"}]`)
+	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-APP"})
+
+	appPath := filepath.Join(f.root, "src", "app.go")
+	if err := os.MkdirAll(filepath.Dir(appPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(appPath, []byte("package app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res := f.call("devcouncil_exec_command", map[string]string{
+		"command": "rm src/app.go && printf unallowed-ran",
+	})
+	if !res.IsError {
+		t.Fatalf("chained rm + unallowed command executed after a single grant: %s", res.Text)
+	}
+	if len(approver.asked) != 1 {
+		t.Fatalf("approver asked %d times, want 1: %#v", len(approver.asked), approver.asked)
+	}
+	// The pinned Gate.EvaluateCommand judges redirect/argument write targets
+	// even when the command itself is soft-refused, so the one question the
+	// human is asked already names the write half (scope.operation).
+	if approver.asked[0].Rule != string(policy.RuleOperation) {
+		t.Fatalf("approver asked about %q, want %q", approver.asked[0].Rule, policy.RuleOperation)
+	}
+	if res.Rule != string(policy.RuleOperation) {
+		t.Fatalf("post-escalation refusal rule = %q, want %q (text: %s)", res.Rule, policy.RuleOperation, res.Text)
+	}
+	if strings.Contains(res.Text, "unallowed-ran") {
+		t.Fatalf("unallowed command output appeared in result: %s", res.Text)
+	}
+	if _, err := os.Stat(appPath); err != nil {
+		t.Fatalf("src/app.go was deleted despite scope.operation refusal: %v", err)
+	}
+}
+
+// TestExecCommandRefusesSiblingWorktreeResetHard verifies that a destructive
+// git command targeting a registered sibling worktree is refused as a hard
+// command.substitution denial without consulting the approver.
+func TestExecCommandRefusesSiblingWorktreeResetHard(t *testing.T) {
+	approver := &recordingApprover{decision: ui.Decision{
+		Allow: true, Reason: "would approve", By: "human",
+	}}
+	f := newFixture(t).withApprover(approver)
+	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
+
+	siblingRoot := filepath.Join(t.TempDir(), "wt-sibling")
+	cmd := exec.Command("git", "-C", f.root, "worktree", "add", "-b", "feat-sib", siblingRoot)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add: %v\n%s", err, out)
+	}
+
+	res := f.call("devcouncil_exec_command", map[string]string{
+		"command": "git -C " + filepath.ToSlash(siblingRoot) + " reset --hard HEAD~1",
+	})
+	if !res.IsError {
+		t.Fatalf("sibling worktree reset --hard was allowed: %s", res.Text)
+	}
+	if len(approver.asked) != 0 {
+		t.Fatalf("hard sibling worktree refusal must not prompt approver: %#v", approver.asked)
+	}
+	if res.Rule != string(policy.RuleCommandSubstitution) {
+		t.Fatalf("refusal rule = %q, want %q (text: %s)", res.Rule, policy.RuleCommandSubstitution, res.Text)
 	}
 }

@@ -35,13 +35,15 @@ func (r *ManagedRunner) LiveJobCount() int { return len(r.liveJobs()) }
 
 // ActiveCount is the count of live managed jobs, active background process-group
 // reapers, and armed follow-up queues that have not yet been launched.
+// Finished receipts in r.history are never counted so they do not delay idle exit.
 func (r *ManagedRunner) ActiveCount() int {
 	if r == nil {
 		return 0
 	}
+	now := r.nowTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pruneExpiredFollowsLocked(r.currentTime())
+	r.pruneFollowsLocked(now)
 	n := 0
 	for _, j := range r.jobs {
 		select {
@@ -60,6 +62,15 @@ func (r *ManagedRunner) ActiveCount() int {
 			n++
 		}
 	}
+	for _, m := range r.maviSessions {
+		if m != nil {
+			select {
+			case <-m.done:
+			default:
+				n++
+			}
+		}
+	}
 	return n
 }
 
@@ -69,9 +80,10 @@ func (r *ManagedRunner) StateCounts() (armedFollows, blockedCheckouts int) {
 	if r == nil {
 		return 0, 0
 	}
+	now := r.nowTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pruneExpiredFollowsLocked(r.currentTime())
+	r.pruneFollowsLocked(now)
 	for _, f := range r.follows {
 		if f != nil {
 			armedFollows++
@@ -85,6 +97,124 @@ func (r *ManagedRunner) StateCounts() (armedFollows, blockedCheckouts int) {
 	return armedFollows, blockedCheckouts
 }
 
+// armedFollowsLocked snapshots armed follow-ups without message bodies.
+// Caller holds r.mu.
+func (r *ManagedRunner) armedFollowsLocked(now time.Time) []ServeArmedFollow {
+	r.pruneFollowsLocked(now)
+	if len(r.follows) == 0 {
+		return nil
+	}
+	out := make([]ServeArmedFollow, 0, len(r.follows))
+	for runID, f := range r.follows {
+		if f == nil {
+			continue
+		}
+		state := "ready"
+		if f.taken {
+			state = "launching"
+		}
+		item := ServeArmedFollow{
+			RunID:        runID,
+			ThreadID:     f.threadID,
+			Provider:     f.provider,
+			Cwd:          f.cwd,
+			Mode:         f.mode,
+			State:        state,
+			Taken:        f.taken,
+			MessageBytes: len(f.message),
+		}
+		if !f.armedAt.IsZero() {
+			item.ArmedAt = f.armedAt.Unix()
+			if !f.taken && followTTL > 0 {
+				item.ExpiresAt = f.armedAt.Add(followTTL).Unix()
+			}
+		}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].RunID < out[b].RunID })
+	return out
+}
+
+// blockedCheckoutsLocked snapshots held and restore-failed checkouts.
+// Caller holds r.mu.
+func (r *ManagedRunner) blockedCheckoutsLocked() []ServeBlockedCheckout {
+	if len(r.blocked) == 0 {
+		return nil
+	}
+	out := make([]ServeBlockedCheckout, 0, len(r.blocked))
+	for _, b := range r.blocked {
+		if b == nil {
+			continue
+		}
+		entry := ServeBlockedCheckout{
+			Root:  b.root,
+			RunID: b.runID,
+		}
+		if !b.since.IsZero() {
+			entry.Since = b.since.Unix()
+		}
+		if b.session != nil {
+			entry.Kind = "hold"
+			entry.GaveUp = b.gaveUp
+			entry.Reason = b.holdMessage()
+			entry.HasBlock = b.block
+			entry.File = b.file
+			entry.Nonce = b.nonce
+			entry.Attempts = b.attempts
+			entry.Rechecks = b.rechecks
+			entry.LastClose = b.lastClose
+		} else {
+			entry.Kind = "restore_failed"
+			entry.Reason = b.reason
+		}
+		out = append(out, entry)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].Root != out[b].Root {
+			return out[a].Root < out[b].Root
+		}
+		if out[a].RunID != out[b].RunID {
+			return out[a].RunID < out[b].RunID
+		}
+		if out[a].Kind != out[b].Kind {
+			return out[a].Kind < out[b].Kind
+		}
+		return out[a].Reason < out[b].Reason
+	})
+	return out
+}
+
+// ArmedFollows returns compact summaries of armed follow-ups currently held by
+// the runner, omitting message bodies. It acquires only r.mu and never blocks
+// on provider I/O or checkoutMu.
+func (r *ManagedRunner) ArmedFollows() []ServeArmedFollow {
+	if r == nil {
+		return nil
+	}
+	now := r.nowTime()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.armedFollowsLocked(now)
+}
+
+// BlockedCheckouts returns snapshots of checkouts currently held for an
+// unconfirmed exit or blocked by a failed harness restore. It acquires only
+// r.mu and never blocks on provider I/O or checkoutMu.
+func (r *ManagedRunner) BlockedCheckouts() []ServeBlockedCheckout {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.blockedCheckoutsLocked()
+}
+
 // State snapshots the runner's armed follow-ups (without message bodies) and
 // blocked or held checkouts without blocking on provider I/O.
 func (r *ManagedRunner) State() ServeStateResult {
@@ -95,77 +225,17 @@ func (r *ManagedRunner) State() ServeStateResult {
 	if r == nil {
 		return out
 	}
+	now := r.nowTime()
 	r.mu.Lock()
-	now := r.currentTime()
-	r.pruneExpiredFollowsLocked(now)
-	for runID, f := range r.follows {
-		if f == nil {
-			continue
-		}
-		item := ServeArmedFollow{
-			RunID:        runID,
-			ThreadID:     f.threadID,
-			Provider:     f.provider,
-			Cwd:          f.cwd,
-			Mode:         f.mode,
-			Taken:        f.taken,
-			MessageBytes: len(f.message),
-		}
-		if !f.armedAt.IsZero() {
-			item.ArmedAt = f.armedAt.Unix()
-			if !f.taken && armedFollowTTL > 0 {
-				item.ExpiresAt = f.armedAt.Add(armedFollowTTL).Unix()
-			}
-		}
-		out.ArmedFollows = append(out.ArmedFollows, item)
-	}
-	for _, b := range r.blocked {
-		if b == nil {
-			continue
-		}
-		if b.session != nil {
-			item := ServeBlockedCheckout{
-				Kind:      "hold",
-				RunID:     b.runID,
-				Root:      b.root,
-				Reason:    b.holdMessage(),
-				HasBlock:  b.block,
-				File:      b.file,
-				Nonce:     b.nonce,
-				GaveUp:    b.gaveUp,
-				Attempts:  b.attempts,
-				Rechecks:  b.rechecks,
-				LastClose: b.lastClose,
-			}
-			if !b.since.IsZero() {
-				item.Since = b.since.Unix()
-			}
-			out.BlockedCheckouts = append(out.BlockedCheckouts, item)
-			continue
-		}
-		out.BlockedCheckouts = append(out.BlockedCheckouts, ServeBlockedCheckout{
-			Kind:   "restore_failed",
-			Root:   b.root,
-			Reason: b.reason,
-		})
-	}
+	follows := r.armedFollowsLocked(now)
+	blocked := r.blockedCheckoutsLocked()
 	r.mu.Unlock()
-	sort.Slice(out.ArmedFollows, func(i, j int) bool {
-		return out.ArmedFollows[i].RunID < out.ArmedFollows[j].RunID
-	})
-	sort.Slice(out.BlockedCheckouts, func(i, j int) bool {
-		a, b := out.BlockedCheckouts[i], out.BlockedCheckouts[j]
-		if a.Root != b.Root {
-			return a.Root < b.Root
-		}
-		if a.RunID != b.RunID {
-			return a.RunID < b.RunID
-		}
-		if a.Kind != b.Kind {
-			return a.Kind < b.Kind
-		}
-		return a.Reason < b.Reason
-	})
+	if follows != nil {
+		out.ArmedFollows = follows
+	}
+	if blocked != nil {
+		out.BlockedCheckouts = blocked
+	}
 	return out
 }
 
@@ -174,10 +244,26 @@ func (r *ManagedRunner) State() ServeStateResult {
 // whether it owns what it finds.
 func (r *ManagedRunner) Jobs() []ServeJob {
 	live := r.liveJobs()
-	out := make([]ServeJob, 0, len(live))
+	mavi := r.liveMaviSessions()
+	out := make([]ServeJob, 0, len(live)+len(mavi))
 	for _, j := range live {
 		out = append(out, j.describe())
 	}
+	for _, m := range mavi {
+		pid := 0
+		if m.provider != nil {
+			pid = m.provider.PID()
+		}
+		out = append(out, ServeJob{
+			ID:        m.id,
+			SessionID: m.id,
+			ProcessID: pid,
+			Phase:     "running",
+			Provider:  m.providerName,
+			Activated: true,
+		})
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
 	return out
 }
 
@@ -210,8 +296,12 @@ func (j *managedJob) describe() ServeJob {
 func (r *ManagedRunner) StopAll(ctx context.Context, wait time.Duration) (stopped, pending []string) {
 	stopped, pending = []string{}, []string{}
 	live := r.liveJobs()
+	mavi := r.liveMaviSessions()
 	for _, j := range live {
 		j.cancel()
+	}
+	for _, m := range mavi {
+		m.cancel()
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -234,5 +324,44 @@ func (r *ManagedRunner) StopAll(ctx context.Context, wait time.Duration) (stoppe
 			pending = append(pending, j.id)
 		}
 	}
+	for _, m := range mavi {
+		if !expired {
+			select {
+			case <-m.done:
+			case <-timer.C:
+				expired = true
+			case <-ctx.Done():
+				expired = true
+			}
+		}
+		select {
+		case <-m.done:
+			stopped = append(stopped, m.id)
+		default:
+			pending = append(pending, m.id)
+		}
+	}
 	return stopped, pending
+}
+
+// liveMaviSessions snapshots live Mavi interactive sessions, in id order.
+func (r *ManagedRunner) liveMaviSessions() []*maviSessionEntry {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	sessions := make([]*maviSessionEntry, 0, len(r.maviSessions))
+	for _, m := range r.maviSessions {
+		if m == nil {
+			continue
+		}
+		select {
+		case <-m.done:
+		default:
+			sessions = append(sessions, m)
+		}
+	}
+	r.mu.Unlock()
+	sort.Slice(sessions, func(a, b int) bool { return sessions[a].id < sessions[b].id })
+	return sessions
 }

@@ -283,17 +283,7 @@ func (a *App) runCommand(name, args string) []Effect {
 		v.Scroll.StackWork = stack
 		return nil
 	case "inspector":
-		if v.Inspector != nil {
-			v.Inspector.Toggle()
-			if v.Inspector.Open {
-				a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
-			} else {
-				if v.Focus == CtxInspector {
-					v.Focus = CtxPrompt
-				}
-				a.setNotice("inspector closed", StatusInfo)
-			}
-		}
+		a.toggleInspector()
 		return nil
 	case "stack", "compact":
 		a.toggleStackWork()

@@ -706,3 +706,101 @@ func TestCodeGraphKeepsReadableReceiverAndCutsUnattributedOne(t *testing.T) {
 		t.Errorf("a receiver with no file passed: %s", out)
 	}
 }
+
+func TestCodeGraphScopedPathInheritanceAndPrecedence(t *testing.T) {
+	refuse := func(path string) string {
+		if strings.HasPrefix(path, "secrets/") {
+			return "path.secret_read"
+		}
+		return ""
+	}
+
+	t.Run("skeleton inherits top-level file for allowed and refused paths", func(t *testing.T) {
+		allowed := []byte(`{"file":"pkg/calc.go","items":[{"qualified_name":"pkg/calc.go::Add","signature":"func Add(a, b int) int"}]}`)
+		out, withheld, err := withholdGraphSources(allowed, refuse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withheld.total() != 0 {
+			t.Fatalf("allowed skeleton withheld %d, want 0: %s", withheld.total(), out)
+		}
+		if !strings.Contains(string(out), "func Add(a, b int) int") {
+			t.Fatalf("allowed skeleton signature stripped: %s", out)
+		}
+
+		restricted := []byte(`{"file":"secrets/vault.go","items":[{"qualified_name":"secrets/vault.go::Open","signature":"func Open(key string)"}]}`)
+		out, withheld, err = withholdGraphSources(restricted, refuse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withheld.excerpts != 1 {
+			t.Fatalf("restricted skeleton withheld %d, want 1: %s", withheld.excerpts, out)
+		}
+		if strings.Contains(string(out), "func Open(key string)") {
+			t.Fatalf("restricted skeleton signature leaked: %s", out)
+		}
+		if !strings.Contains(string(out), "path.secret_read") {
+			t.Fatalf("restricted skeleton missing refusal rule: %s", out)
+		}
+	})
+
+	t.Run("preview inherits file_path for was while leaving candidate now untouched", func(t *testing.T) {
+		raw := []byte(`{"file_path":"secrets/vault.go","symbols":[{"symbol_name":"Open","was":"func Open(secret string)","now":"func Open(updated string)"}]}`)
+		out, withheld, err := withholdGraphSources(raw, refuse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withheld.excerpts != 1 {
+			t.Fatalf("restricted preview withheld %d, want 1: %s", withheld.excerpts, out)
+		}
+		if strings.Contains(string(out), "func Open(secret string)") {
+			t.Fatalf("restricted preview `was` leaked: %s", out)
+		}
+		if !strings.Contains(string(out), "func Open(updated string)") {
+			t.Fatalf("candidate `now` unexpectedly stripped: %s", out)
+		}
+	})
+
+	t.Run("local child path overrides ancestor path and does not leak to siblings", func(t *testing.T) {
+		raw := []byte(`{
+			"file_path":"pkg/allowed.go",
+			"items":[
+				{"source_file":"secrets/override.go","signature":"func SecretOverride()"},
+				{"signature":"func AllowedSibling()"}
+			]
+		}`)
+		out, withheld, err := withholdGraphSources(raw, refuse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withheld.excerpts != 1 {
+			t.Fatalf("withheld %d, want 1: %s", withheld.excerpts, out)
+		}
+		if strings.Contains(string(out), "func SecretOverride()") {
+			t.Fatalf("child with restricted source_file leaked: %s", out)
+		}
+		if !strings.Contains(string(out), "func AllowedSibling()") {
+			t.Fatalf("allowed sibling was affected by restricted sibling: %s", out)
+		}
+
+		// Sibling isolation without an ancestor path: a path on sibling 0 must not
+		// attribute sibling 1.
+		noAncestor := []byte(`{"items":[
+			{"file_path":"pkg/allowed.go","signature":"func First()"},
+			{"signature":"func Orphan()"}
+		]}`)
+		out, withheld, err = withholdGraphSources(noAncestor, refuse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withheld.excerpts != 1 {
+			t.Fatalf("orphan sibling withheld %d, want 1: %s", withheld.excerpts, out)
+		}
+		if !strings.Contains(string(out), "func First()") {
+			t.Fatalf("attributed sibling stripped: %s", out)
+		}
+		if strings.Contains(string(out), "func Orphan()") {
+			t.Fatalf("orphan sibling inherited path from sibling: %s", out)
+		}
+	})
+}

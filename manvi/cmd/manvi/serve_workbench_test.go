@@ -272,17 +272,25 @@ func (h *serveHost) request(op, params string) json.RawMessage {
 }
 
 // startServeHost runs the built binary against a fresh profile database inside
-// a fixture repository. extraEnv is added to the environment.
+// a fixture repository with --legacy-workbench-crud enabled for legacy fixture
+// setup. extraEnv is added to the environment.
 func startServeHost(t *testing.T, extraEnv ...string) *serveHost {
+	return startServeHostWithArgs(t, []string{"--legacy-workbench-crud"}, extraEnv...)
+}
+
+// startServeHostWithArgs runs `manvi serve --workbench-db <db> <extraArgs...>`
+// against a fresh profile database inside a fixture repository.
+func startServeHostWithArgs(t *testing.T, extraArgs []string, extraEnv ...string) *serveHost {
 	t.Helper()
 	binary := e2eBinary(t)
 	storeBinary := testsupport.DCStore(t)
 	repo := e2eRepo(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
+	args := append([]string{"serve", "--workbench-db", filepath.Join(t.TempDir(), "profile.sqlite")}, extraArgs...)
 	// #nosec G204 -- the binary is the one this package built into its own temp
 	// directory; every argument is a literal except the temp profile path.
-	cmd := exec.CommandContext(ctx, binary, "serve", "--workbench-db", filepath.Join(t.TempDir(), "profile.sqlite"))
+	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir = repo
 	cmd.Env = append(append(os.Environ(), "MANVI_HARNESS_INIT_ENABLED=false", "DEVCOUNCIL_ROOT="+repo, "MANVI_STORE_BINARY="+storeBinary), extraEnv...)
 	cmd.WaitDelay = 3 * time.Second
@@ -492,4 +500,49 @@ func TestServeAutomaticEnhancementNeedsAnExplicitModel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServeLegacyWorkbenchCRUDFlag(t *testing.T) {
+	t.Run("default omits legacy CRUD ops and emits no deprecation warning", func(t *testing.T) {
+		host := startServeHostWithArgs(t, nil)
+		helloRaw := host.request(serve.OpHello, `{"protocol":1}`)
+		if strings.Contains(string(helloRaw), `"work.items.list"`) || strings.Contains(string(helloRaw), `"work.items.put"`) {
+			t.Fatalf("default manvi serve --workbench-db advertised legacy CRUD ops: %s", helloRaw)
+		}
+		refused := host.call("work.items.list", `{}`)
+		if refused.OK || refused.Error == nil || refused.Error.Code != serve.ErrBadRequest {
+			t.Fatalf("default manvi serve did not refuse work.items.list: %+v", refused)
+		}
+		if err := host.stdin.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := host.wait(); err != nil {
+			t.Fatalf("CLI shutdown: %v; stderr: %s", err, host.stderr.String())
+		}
+		if strings.Contains(host.stderr.String(), "--legacy-workbench-crud") {
+			t.Fatalf("default mode logged legacy deprecation notice: %s", host.stderr.String())
+		}
+	})
+
+	t.Run("opt-in flag emits stderr deprecation notice and serves frozen CRUD ops", func(t *testing.T) {
+		host := startServeHostWithArgs(t, []string{"--legacy-workbench-crud"})
+		helloRaw := host.request(serve.OpHello, `{"protocol":1}`)
+		if !strings.Contains(string(helloRaw), `"work.items.list"`) || !strings.Contains(string(helloRaw), `"work.items.put"`) {
+			t.Fatalf("--legacy-workbench-crud did not advertise legacy CRUD ops: %s", helloRaw)
+		}
+		listRaw := host.request("work.items.list", `{}`)
+		if !strings.Contains(string(listRaw), `"items"`) {
+			t.Fatalf("work.items.list under --legacy-workbench-crud returned unexpected result: %s", listRaw)
+		}
+		if err := host.stdin.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := host.wait(); err != nil {
+			t.Fatalf("CLI shutdown: %v; stderr: %s", err, host.stderr.String())
+		}
+		stderr := host.stderr.String()
+		if !strings.Contains(stderr, "DEPRECATED") || !strings.Contains(stderr, "--legacy-workbench-crud") || !strings.Contains(stderr, "dcstore") {
+			t.Fatalf("expected stderr deprecation notice pointing to dcstore, got: %q", stderr)
+		}
+	})
 }

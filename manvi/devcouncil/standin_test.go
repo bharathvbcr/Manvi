@@ -34,8 +34,8 @@ const standinSidecar = "devcouncil-standin.json"
 
 // standinSpec is the sidecar's content.
 type standinSpec struct {
-	// Mode is "devmap-failing-deps", "dcverify-slow", "git-listing", or
-	// "dcgrep-concurrency".
+	// Mode is "devmap-failing-deps", "dcverify-slow", "dcverify-reply",
+	// "git-listing", or "dcgrep-concurrency".
 	Mode string `json:"mode"`
 	// FailFile is the path whose deps query devmap-failing-deps fails.
 	FailFile string `json:"fail_file,omitempty"`
@@ -54,6 +54,16 @@ type standinSpec struct {
 	// FailTarget, if non-empty, makes dcgrep-concurrency exit non-zero when
 	// searching that exact target path.
 	FailTarget string `json:"fail_target,omitempty"`
+	// Reply is what a dcverify-reply stand-in writes before exiting or killing itself.
+	Reply *standinReply `json:"reply,omitempty"`
+}
+
+type standinReply struct {
+	Stdout     string `json:"stdout,omitempty"`
+	Stderr     string `json:"stderr,omitempty"`
+	Exit       int    `json:"exit,omitempty"`
+	Kill       bool   `json:"kill,omitempty"`
+	MarkerPath string `json:"marker_path,omitempty"`
 }
 
 type standinListing struct {
@@ -128,6 +138,8 @@ func runStandinIfAsked() (int, bool) {
 		// Never answers within any bound the tests set.
 		time.Sleep(30 * time.Second)
 		return 0, true
+	case "dcverify-reply":
+		return dcverifyReply(spec.Reply), true
 	case "devmap-failing-deps":
 		return devmapFailingDeps(os.Args[1:], spec.FailFile), true
 	case "git-listing":
@@ -260,4 +272,25 @@ func dcgrepConcurrency(args []string, spec standinSpec) int {
 		fmt.Fprintf(os.Stderr, "dcgrep stand-in: running %s: %v\n", spec.RealGrep, runErr)
 		return 128
 	}
+}
+
+// dcverifyReply drains stdin, optionally records a marker file proving the
+// child was spawned, emits configured stdout/stderr, and exits or kills itself.
+func dcverifyReply(r *standinReply) int {
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	if r == nil {
+		return 0
+	}
+	if r.MarkerPath != "" {
+		_ = os.WriteFile(r.MarkerPath, []byte("ran"), 0o600)
+	}
+	_, _ = os.Stdout.WriteString(r.Stdout)
+	_, _ = os.Stderr.WriteString(r.Stderr)
+	if r.Kill {
+		if self, err := os.FindProcess(os.Getpid()); err == nil {
+			_ = self.Kill()
+		}
+		return 137
+	}
+	return r.Exit
 }

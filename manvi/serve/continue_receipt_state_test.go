@@ -106,9 +106,9 @@ func TestContinueReceiptSurvivesSweepAndDaemonRestart(t *testing.T) {
 }
 
 func TestArmedFollowTTLExpiration(t *testing.T) {
-	prevTTL := armedFollowTTL
-	armedFollowTTL = 5 * time.Minute
-	t.Cleanup(func() { armedFollowTTL = prevTTL })
+	prevTTL := followTTL
+	followTTL = 5 * time.Minute
+	t.Cleanup(func() { followTTL = prevTTL })
 
 	now := time.Unix(1_700_000_000, 0)
 	runner := &ManagedRunner{
@@ -139,7 +139,7 @@ func TestArmedFollowTTLExpiration(t *testing.T) {
 	}
 
 	// Advance past TTL: untaken follow-up expires cleanly.
-	now = now.Add(armedFollowTTL + time.Second)
+	now = now.Add(followTTL + time.Second)
 	if got := runner.ActiveCount(); got != 0 {
 		t.Fatalf("ActiveCount after TTL = %d, want 0", got)
 	}
@@ -296,7 +296,7 @@ func TestServeStatusCountsAndServeStateOverSocket(t *testing.T) {
 			if af.RunID != "run-armed" || af.ThreadID != "thread-1" || af.MessageBytes != len(secretBody) || af.Taken {
 				t.Fatalf("unexpected armed_follow: %+v", af)
 			}
-			if af.ArmedAt != now.Unix() || af.ExpiresAt != now.Add(armedFollowTTL).Unix() {
+			if af.ArmedAt != now.Unix() || af.ExpiresAt != now.Add(followTTL).Unix() {
 				t.Fatalf("unexpected armed_follow timestamps: %+v", af)
 			}
 			if len(state.BlockedCheckouts) != 2 {

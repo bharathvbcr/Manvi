@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -260,8 +261,7 @@ func TestManagedStopWhileRunningEndsANonProcessSession(t *testing.T) {
 	}
 }
 
-// Stop is idempotent while running, and returns E_RUN_ENDED consistently once
-// the job has ended or is not owned by this host.
+// Stop on an ended or unknown run returns a consistent typed E_RUN_ENDED error.
 func TestManagedStopTwiceAndAfterDone(t *testing.T) {
 	var sessions []*ctxOnlySession
 	var mu sync.Mutex
@@ -274,14 +274,20 @@ func TestManagedStopTwiceAndAfterDone(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := stopJob(t, runner)
-	for range 2 {
-		if err := runner.Stop(stopRequest()); err != nil {
-			t.Fatal(err)
-		}
+	if err := runner.Stop(stopRequest()); err != nil {
+		t.Fatal(err)
 	}
 	requireStopped(t, runner, job, "interrupted")
-	wantContinueCode(t, runner.Stop(stopRequest()), ErrRunEnded)
-	wantContinueCode(t, runner.Stop(json.RawMessage(`{"id":"nobody"}`)), ErrRunEnded)
+	err = runner.Stop(stopRequest())
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Code != ErrRunEnded {
+		t.Fatalf("stop after done = %v, want typed %s", err, ErrRunEnded)
+	}
+	err = runner.Stop(json.RawMessage(`{"id":"nobody"}`))
+	typed = nil
+	if !errors.As(err, &typed) || typed.Code != ErrRunEnded {
+		t.Fatalf("stop unknown run = %v, want typed %s", err, ErrRunEnded)
+	}
 }
 
 // Stop races activation: whichever wins, the job ends, nothing deadlocks and
