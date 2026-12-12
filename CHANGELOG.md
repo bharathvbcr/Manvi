@@ -23,6 +23,11 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- The write-impact summary after `devcouncil_write_file`/`patch_file` now carries
+  the index's completeness caveats (`walk_incomplete`, unresolved namesake
+  candidates, index coverage gaps) with or without callers, so a call-blind
+  zero-caller result no longer reads like a clean one.
+
 - Compaction planning and server-side overflow checks now project history
   through the same read-only wire filters as request assembly (stripping
   non-replayable reasoning blocks, stale reasoning, and uncarried
