@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -136,5 +137,95 @@ func TestServeCommandListensOnASocketAndExitsWhenIdle(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatalf("the socket outlived the server: %v", err)
+	}
+}
+
+func TestServeCommandSocketHelloReportsWeakenedHardRulesAndPreservesWarning(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("socket-served mode needs peer credentials, which only darwin and linux provide")
+	}
+	dir, err := os.MkdirTemp("", "mvl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "s")
+	var stdout, notes bytes.Buffer
+	done := make(chan error, 1)
+	reg := registryWith(t, map[string]string{
+		flags.PolicyHardRules:     "false",
+		flags.PolicyNeighborScope: "false",
+		flags.PolicyScopeSameDir:  "true",
+	})
+	_, wantOrigin, err := flags.EffectiveHardRules(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		done <- serveCommandNotes(&stdout, &notes, reg, []string{
+			"--listen", path,
+			"--idle-exit", "200ms",
+			"--posture", "devcouncil",
+		})
+	}()
+
+	var conn net.Conn
+	deadline := time.Now().Add(10 * time.Second)
+	for conn == nil {
+		c, dialErr := (&net.Dialer{Timeout: time.Second}).DialContext(t.Context(), "unix", path)
+		if dialErr == nil {
+			conn = c
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server never listened: %v", dialErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := conn.Write([]byte(`{"id":"1","op":"hello","params":{"protocol":1}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serveCommandNotes: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the server did not exit after its idle period")
+	}
+
+	var resp serve.Response
+	if err := json.Unmarshal(line, &resp); err != nil || !resp.OK {
+		t.Fatalf("hello over the socket: %s %v", line, err)
+	}
+	var hello serve.HelloResult
+	if err := json.Unmarshal(resp.Result, &hello); err != nil {
+		t.Fatal(err)
+	}
+	if hello.Posture != string(serve.PostureDevCouncil) {
+		t.Errorf("Posture = %q, want %q", hello.Posture, serve.PostureDevCouncil)
+	}
+	if hello.HardRules {
+		t.Error("HardRules = true, want false")
+	}
+	if hello.HardRulesOrigin != string(wantOrigin) {
+		t.Errorf("HardRulesOrigin = %q, want %q", hello.HardRulesOrigin, wantOrigin)
+	}
+	if hello.AllowNeighbors {
+		t.Error("AllowNeighbors = true, want false")
+	}
+	if !hello.AllowSameDir {
+		t.Error("AllowSameDir = false, want true")
+	}
+	if hello.CommandAllowlistDefault != "enforce" {
+		t.Errorf("CommandAllowlistDefault = %q, want %q", hello.CommandAllowlistDefault, "enforce")
+	}
+	if !strings.Contains(notes.String(), "manvi serve: WEAKENED — hard rules are off") {
+		t.Errorf("notes missing startup weakened warning: %q", notes.String())
 	}
 }

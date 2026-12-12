@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -215,5 +216,88 @@ func TestDynamicToolActivationAndSearch(t *testing.T) {
 	}
 	if len(r.ActiveSchemas()) != 4 {
 		t.Fatalf("expected 4 active schemas after deactivating nav, got %d", len(r.ActiveSchemas()))
+	}
+}
+
+func TestSetDynamicModeLifecycle(t *testing.T) {
+	r := NewRegistry(bus.New())
+	mustReg := func(name, group string, extended bool) {
+		t.Helper()
+		if err := r.Register(Tool{
+			Schema: llm.ToolSchema{
+				Name:        name,
+				Description: "Tool " + name,
+				InputSchema: []byte(`{"type":"object"}`),
+			},
+			Group:    group,
+			Extended: extended,
+			Handler: func(context.Context, Call) Result {
+				return Result{Text: name + " ok"}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustReg("read_file", GroupCore, false)
+	mustReg("write_file", GroupCore, false)
+	mustReg("devmap_find", GroupNav, true)
+	mustReg("verify_task", GroupTask, true)
+
+	// First enable seeds core / non-extended tools.
+	r.SetDynamicMode(true)
+	if !r.IsDynamic() {
+		t.Fatal("expected dynamic mode enabled after SetDynamicMode(true)")
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups after first enable = %v, want %v", got, want)
+	}
+	if got := len(r.ActiveSchemas()); got != 2 {
+		t.Fatalf("ActiveSchemas count after first enable = %d, want 2", got)
+	}
+
+	// Activate an extended group.
+	activated, err := r.Activate(GroupNav)
+	if err != nil {
+		t.Fatalf("Activate(%q): %v", GroupNav, err)
+	}
+	if !slices.Equal(activated, []string{"devmap_find"}) {
+		t.Fatalf("Activate(%q) = %v, want [devmap_find]", GroupNav, activated)
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore, GroupNav}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups after activating nav = %v, want %v", got, want)
+	}
+
+	// Calling SetDynamicMode(true) again preserves active extended tools.
+	r.SetDynamicMode(true)
+	if !r.IsDynamic() {
+		t.Fatal("expected dynamic mode to stay enabled")
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore, GroupNav}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups after repeated SetDynamicMode(true) = %v, want %v", got, want)
+	}
+	if got := len(r.ActiveSchemas()); got != 3 {
+		t.Fatalf("ActiveSchemas count after repeated SetDynamicMode(true) = %d, want 3", got)
+	}
+
+	// Disabling dynamic mode reports all registered groups.
+	r.SetDynamicMode(false)
+	if r.IsDynamic() {
+		t.Fatal("expected dynamic mode disabled after SetDynamicMode(false)")
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore, GroupNav, GroupTask}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups while dynamic mode disabled = %v, want %v", got, want)
+	}
+
+	// Re-enabling dynamic mode preserves prior extended activations without activating others.
+	r.SetDynamicMode(true)
+	if !r.IsDynamic() {
+		t.Fatal("expected dynamic mode re-enabled after SetDynamicMode(true)")
+	}
+	if got, want := r.ActiveGroups(), []string{GroupCore, GroupNav}; !slices.Equal(got, want) {
+		t.Fatalf("ActiveGroups after re-enabling dynamic mode = %v, want %v", got, want)
+	}
+	if got := len(r.ActiveSchemas()); got != 3 {
+		t.Fatalf("ActiveSchemas count after re-enabling dynamic mode = %d, want 3", got)
 	}
 }

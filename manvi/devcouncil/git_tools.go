@@ -61,9 +61,10 @@ func (r *Registry) gitTools() []tools.Tool {
 			Schema: schema("devcouncil_git_status",
 				"Report the working tree's version-control state: current branch, HEAD commit, "+
 					"and which files are staged, modified, or untracked. Read-only; needs no lease.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly:  true,
-			Group:     tools.GroupCore,
+			Group:     tools.GroupGit,
+			Extended:  true,
 			Handler:   r.gitStatus,
 			Batchable: true,
 		},
@@ -71,18 +72,20 @@ func (r *Registry) gitTools() []tools.Tool {
 			Schema: schema("devcouncil_git_log",
 				"List recent commits: hash, author, date, subject. Use this to orient before "+
 					"changing anything, not to reconstruct history.",
-				`{"type":"object","properties":{"max":{"type":"integer","description":"how many commits (default 10, capped at 50)"}}}`),
+				`{"type":"object","properties":{"max":{"type":"integer","description":"how many commits (default 10, capped at 50)"}},"additionalProperties":false}`),
 			ReadOnly:  true,
-			Group:     tools.GroupCore,
+			Group:     tools.GroupGit,
+			Extended:  true,
 			Handler:   r.gitLog,
 			Batchable: true,
 		},
 		{
 			Schema: schema("devcouncil_git_branches",
 				"List local branches with the current one marked.",
-				`{"type":"object","properties":{}}`),
+				`{"type":"object","properties":{},"additionalProperties":false}`),
 			ReadOnly:  true,
-			Group:     tools.GroupCore,
+			Group:     tools.GroupGit,
+			Extended:  true,
 			Handler:   r.gitBranches,
 			Batchable: true,
 		},
@@ -90,9 +93,10 @@ func (r *Registry) gitTools() []tools.Tool {
 			Schema: schema("devcouncil_git_show",
 				"Show one commit's metadata and patch. Defaults to HEAD. The patch is size-capped "+
 					"and reports when it was cut short.",
-				`{"type":"object","properties":{"object":{"type":"string","description":"a commit hash, short hash, branch, tag, or HEAD~N (default: HEAD)"}}}`),
+				`{"type":"object","properties":{"object":{"type":"string","description":"a commit hash, short hash, branch, tag, or HEAD~N (default: HEAD)"}},"additionalProperties":false}`),
 			ReadOnly:  true,
-			Group:     tools.GroupCore,
+			Group:     tools.GroupGit,
+			Extended:  true,
 			Handler:   r.gitShow,
 			Batchable: true,
 		},
@@ -101,9 +105,10 @@ func (r *Registry) gitTools() []tools.Tool {
 				"Stage named paths for the next commit. Passes the command policy gate — the same "+
 					"ladder as devcouncil_exec_command — and refuses outright to stage credential and "+
 					"secret paths under any posture.",
-				`{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"repository-relative paths to stage (as devcouncil_git_status reports them)"}},"required":["paths"]}`),
-			Group:   tools.GroupCore,
-			Handler: r.gitStage,
+				`{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"repository-relative paths to stage (as reported by git status)"}},"required":["paths"],"additionalProperties":false}`),
+			Group:    tools.GroupGit,
+			Extended: true,
+			Handler:  r.gitStage,
 		},
 		{
 			Schema: schema("devcouncil_git_commit",
@@ -111,9 +116,10 @@ func (r *Registry) gitTools() []tools.Tool {
 					"policy gate and refuses if the staged set contains a secret path, whatever "+
 					"staged it. Repository hooks do not run, and the result lists the files that "+
 					"actually landed.",
-				`{"type":"object","properties":{"message":{"type":"string"},"allow_empty":{"type":"boolean","description":"permit a commit with no staged changes (default false)"}},"required":["message"]}`),
-			Group:   tools.GroupCore,
-			Handler: r.gitCommit,
+				`{"type":"object","properties":{"message":{"type":"string"},"allow_empty":{"type":"boolean","description":"permit a commit with no staged changes (default false)"}},"required":["message"],"additionalProperties":false}`),
+			Group:    tools.GroupGit,
+			Extended: true,
+			Handler:  r.gitCommit,
 		},
 	}
 }
@@ -582,7 +588,7 @@ func (r *Registry) gitCommit(ctx context.Context, call tools.Call) tools.Result 
 		sha, subject, found := strings.Cut(strings.TrimRight(head, "\n"), "\x00")
 		if err != nil || !found {
 			return fmt.Errorf("the commit was made and HEAD could not be read back to check it (%v); "+
-				"inspect it with devcouncil_git_show before anything else", err)
+				"inspect it with git show before anything else", err)
 		}
 		if err := r.confirmLanded(ctx, checkedTree, prev, sha); err != nil {
 			return err
@@ -599,6 +605,7 @@ func (r *Registry) gitCommit(ctx context.Context, call tools.Call) tools.Result 
 	}
 	res := r.gatedGit(ctx, "committing", commandLine, argv, extra, gitRunOptions{afterSuccess: landed})
 	if !res.IsError {
+		r.invalidateVerifyCache()
 		res.Degraded = append(res.Degraded, degradedList(scanNotes)...)
 	}
 	return res
@@ -626,7 +633,7 @@ func (r *Registry) confirmLanded(ctx context.Context, checkedTree, prev, landed 
 	line, err := runGit(ctx, r.deps.Root, "rev-list", "--parents", "-n", "1", landed)
 	if err != nil {
 		return fmt.Errorf("commit %s was made and its parents could not be read (%v); nothing was moved; "+
-			"inspect it with devcouncil_git_show before anything else", landed, err)
+			"inspect it with git show before anything else", landed, err)
 	}
 	var wantParents []string
 	if prev != "" {
@@ -635,7 +642,7 @@ func (r *Registry) confirmLanded(ctx context.Context, checkedTree, prev, landed 
 	if gotParents := strings.Fields(line); len(gotParents) < 1 || !slices.Equal(gotParents[1:], wantParents) {
 		return fmt.Errorf("HEAD is %s, which is not the commit this call made on %q: another process moved the "+
 			"branch while the commit was being made, so it was not checked and nothing was moved; "+
-			"inspect the history with devcouncil_git_log before anything else", landed, prev)
+			"inspect the history with git log before anything else", landed, prev)
 	}
 
 	tree, err := runGit(ctx, r.deps.Root, "rev-parse", "--verify", "--quiet", landed+"^{tree}")

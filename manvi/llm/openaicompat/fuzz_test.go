@@ -67,11 +67,23 @@ func FuzzExtractFallbackToolCallsHoldsItsContract(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, raw string) {
-		cleaned, blocks, format := extractFallbackToolCalls(raw, fuzzTools)
+		cleaned, blocks, malformed, format := extractFallbackToolCalls(raw, fuzzTools)
+
+		for i, m := range malformed {
+			if m.ID == "" {
+				t.Fatalf("malformed %d has empty id", i)
+			}
+			if m.Reason == "" {
+				t.Fatalf("malformed %d has empty reason", i)
+			}
+		}
 
 		if len(blocks) == 0 {
 			if format != FallbackNone {
 				t.Fatalf("format %v reported with no calls recovered", format)
+			}
+			if len(cleaned) > len(raw) {
+				t.Fatalf("cleaned text grew from %d to %d bytes", len(raw), len(cleaned))
 			}
 			return
 		}

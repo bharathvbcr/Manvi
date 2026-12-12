@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -62,7 +63,6 @@ type subAgentConfig struct {
 	registry        *tools.Registry
 	coreToolsOnly   bool
 	assertInvariant bool
-	serialLookups   agent.SerialLookups
 	systemPrompt    string
 	// native is the devcouncil surface this run's tools are bound to. It is
 	// held so a child can be given its own lease session derived from the
@@ -558,7 +558,7 @@ func forwardChildEvents(sink ui.Sink, label string) func(session.Event) {
 			// second time. verify.report and diagnostic are evidence, not
 			// totals, and are forwarded with the agent's label.
 			if out.Kind == ui.KindTurnStart || out.Kind == ui.KindTurnEnd ||
-				out.Kind == ui.KindStepUsage {
+				out.Kind == ui.KindStepUsage || out.Kind == ui.KindStatus {
 				continue
 			}
 			out.Agent = label
@@ -651,6 +651,9 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 			return childTurn{}, fmt.Errorf("sub-agent %q could not register isolated worktree tools: %w", req.Label, err)
 		}
 		reRooted.MergeMissingFrom(cfg.registry)
+		reRooted = reRooted.Subset(func(t tools.Tool) bool {
+			return cfg.registry.Has(t.Schema.Name)
+		})
 		reRooted.CopyModeFrom(cfg.registry)
 		baseRegistry = reRooted
 		cleanup = func() { _ = wtMap.Close() }
@@ -699,13 +702,6 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		return childTurn{}, err
 	}
 
-	// A role's own prompt replaces the parent's. Empty means the role had none
-	// — the "self" role, or an untyped fan-out — and the child inherits, which
-	// is what those cases want.
-	systemPrompt := cfg.systemPrompt
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		systemPrompt = req.SystemPrompt
-	}
 	// A child asked for a judgement is told, in its own prompt, the exact shape
 	// the judgement has to arrive in. The instruction and the reader are
 	// written together in verdict.go for the reason every parse-the-prose
@@ -715,13 +711,22 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 	// this file and in every document the child may quote back, and a line of
 	// quoted file text that starts with it was a verdict.
 	verdictMarker := ""
+	verdictInstruction := ""
 	if strings.TrimSpace(req.Verdict) != "" {
 		nonce := cfg.verdictNonce
 		if nonce == nil {
 			nonce = newVerdictNonce
 		}
 		verdictMarker = devcouncil.DispatchVerdictMarker(req.Verdict, nonce())
-		systemPrompt = strings.TrimRight(systemPrompt, "\n") + "\n\n" + devcouncil.VerdictInstruction(verdictMarker)
+		verdictInstruction = devcouncil.VerdictInstruction(verdictMarker)
+	}
+
+	systemPrompt, promptReport := assembleSubAgentPrompt(cfg.systemPrompt, req.SystemPrompt, verdictInstruction)
+	if err := recordPromptAssembly(log, promptReport, systemPrompt, 0, specIdentity{}); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return childTurn{}, fmt.Errorf("sub-agent %q could not record prompt assembly: %w", req.Label, err)
 	}
 
 	var inbox <-chan string
@@ -762,7 +767,6 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   cfg.coreToolsOnly,
 		assertInvariant: cfg.assertInvariant,
-		serialLookups:   cfg.serialLookups,
 		log:             log,
 		tools:           registry,
 		inbox:           inbox,
@@ -980,4 +984,21 @@ func (m *subAgentMeter) Since(before []devcouncil.SubAgentUsage) []devcouncil.Su
 		}
 	}
 	return out
+}
+
+// assembleSubAgentPrompt builds a child agent's system prompt through
+// prompt.Assembler so the base role/parent prompt and optional verdict
+// contract are tracked as named, ordered sections rather than concatenated.
+func assembleSubAgentPrompt(parentPrompt, rolePrompt, verdictInstruction string) (string, prompt.Report) {
+	var sources []prompt.Source
+	if strings.TrimSpace(rolePrompt) != "" {
+		sources = append(sources, prompt.Static("role-prompt", 10, true, rolePrompt))
+	} else if strings.TrimSpace(parentPrompt) != "" {
+		sources = append(sources, prompt.Static("parent-prompt", 10, true, parentPrompt))
+	}
+	if strings.TrimSpace(verdictInstruction) != "" {
+		sources = append(sources, prompt.Static("verdict-contract", 20, true, verdictInstruction))
+	}
+	text, report, _ := assembleSections(sources, 0)
+	return text, report
 }

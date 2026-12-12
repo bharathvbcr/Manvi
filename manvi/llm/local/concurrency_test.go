@@ -32,6 +32,7 @@ func TestConcurrentDimensionLookupsProbeOnce(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"model_info": map[string]any{"qwen3_5.context_length": 262144},
+				"parameters": "num_ctx 262144",
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)

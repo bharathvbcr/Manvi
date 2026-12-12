@@ -86,3 +86,90 @@ func TestARefusedDialIsStillRetried(t *testing.T) {
 			failure.Attempts)
 	}
 }
+
+// TestHeaderResolvedOnceAcrossRetries verifies that Client.do (Post and Get)
+// and Client.PostStream invoke c.Header once per logical request and reuse the
+// resolved headers across retry attempts rather than re-opening sealed
+// credentials on every retry.
+func TestHeaderResolvedOnceAcrossRetries(t *testing.T) {
+	for _, mode := range []string{"post", "get", "post_stream"} {
+		t.Run(mode, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("X-Test-Auth"); got != "token-1" {
+					t.Errorf("attempt %d: X-Test-Auth = %q, want %q", hits.Load()+1, got, "token-1")
+				}
+				if hits.Add(1) < 3 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+			}))
+			defer srv.Close()
+
+			var headerCalls atomic.Int32
+			c := New("test", srv.URL, func() (http.Header, error) {
+				n := headerCalls.Add(1)
+				return http.Header{"X-Test-Auth": {strings.Join([]string{"token", "1"}, "-") + strings.Repeat("-extra", int(n-1))}}, nil
+			})
+			c.Retry = RetryPolicy{MaxAttempts: 4, BaseDelay: 0, MaxDelay: 0}
+
+			switch mode {
+			case "post":
+				resp, err := c.Post(context.Background(), "/v1/x", map[string]string{"a": "b"})
+				if err != nil {
+					t.Fatalf("Post failed: %v", err)
+				}
+				_ = resp.Body.Close()
+			case "get":
+				resp, err := c.Get(context.Background(), "/v1/x")
+				if err != nil {
+					t.Fatalf("Get failed: %v", err)
+				}
+				_ = resp.Body.Close()
+			case "post_stream":
+				body, err := c.PostStream(context.Background(), "/v1/x", map[string]string{"a": "b"}, nil)
+				if err != nil {
+					t.Fatalf("PostStream failed: %v", err)
+				}
+				_ = body.Close()
+			}
+
+			if got := hits.Load(); got != 3 {
+				t.Fatalf("server hits = %d, want 3", got)
+			}
+			if got := headerCalls.Load(); got != 1 {
+				t.Fatalf("c.Header() calls = %d, want 1 across 3 attempts", got)
+			}
+		})
+	}
+}
+
+// TestHeaderNotRetainedAcrossRequests confirms that hoisting c.Header() in
+// Client.do scopes the resolved http.Header to a single logical request rather
+// than caching plaintext headers across distinct requests.
+func TestHeaderNotRetainedAcrossRequests(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var headerCalls atomic.Int32
+	c := New("test", srv.URL, func() (http.Header, error) {
+		headerCalls.Add(1)
+		return http.Header{"X-Test-Auth": {"token"}}, nil
+	})
+	c.Retry = RetryPolicy{MaxAttempts: 2, BaseDelay: 0, MaxDelay: 0}
+
+	for i := 0; i < 2; i++ {
+		resp, err := c.Post(context.Background(), "/v1/x", map[string]string{"a": "b"})
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i+1, err)
+		}
+		_ = resp.Body.Close()
+	}
+	if got := headerCalls.Load(); got != 2 {
+		t.Fatalf("c.Header() calls = %d, want 2 (once per logical request)", got)
+	}
+}

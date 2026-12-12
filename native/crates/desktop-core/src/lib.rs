@@ -397,6 +397,8 @@ pub struct Action {
     pub effect: Effect,
     #[serde(default)]
     pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_scope: Option<String>,
 }
 
 impl Action {
@@ -412,6 +414,16 @@ impl Action {
             return Err(DesktopError::new(
                 "invalid_action",
                 "Action and target identities must be nonempty and bounded",
+            ));
+        }
+        if self
+            .recovery_scope
+            .as_deref()
+            .is_some_and(|s| s.is_empty() || s.len() > 160 || s.contains('\0'))
+        {
+            return Err(DesktopError::new(
+                "invalid_action",
+                "Recovery scope must be nonempty, bounded, and contain no NUL",
             ));
         }
         if self
@@ -703,11 +715,43 @@ mod tests {
             scroll_y: None,
             effect: Effect::Change,
             approval_id: None,
+            recovery_scope: None,
         };
         let hash = a.binding("s", "r", 1).unwrap();
         assert_ne!(hash, a.binding("s", "r", 2).unwrap());
+        a.recovery_scope = Some("dismiss_overlay:1".into());
+        let scoped = a.binding("s", "r", 1).unwrap();
+        assert_ne!(hash, scoped);
+        a.recovery_scope = Some("dismiss_overlay:2".into());
+        assert_ne!(scoped, a.binding("s", "r", 1).unwrap());
+        a.recovery_scope = None;
         a.text = Some("two".into());
         assert_ne!(hash, a.binding("s", "r", 1).unwrap());
+    }
+    #[test]
+    fn recovery_scope_validation_rejects_empty_oversized_and_nul() {
+        let mut a = Action {
+            action_id: "a".into(),
+            observation_id: "o".into(),
+            target_id: "n".into(),
+            kind: ActionKind::Press,
+            text: None,
+            x: None,
+            y: None,
+            scroll_y: None,
+            effect: Effect::Read,
+            approval_id: None,
+            recovery_scope: None,
+        };
+        a.validate().unwrap();
+        a.recovery_scope = Some("dismiss_overlay:1".into());
+        a.validate().unwrap();
+        a.recovery_scope = Some(String::new());
+        assert_eq!(a.validate().unwrap_err().code, "invalid_action");
+        a.recovery_scope = Some("x".repeat(161));
+        assert_eq!(a.validate().unwrap_err().code, "invalid_action");
+        a.recovery_scope = Some("dismiss\0overlay:1".into());
+        assert_eq!(a.validate().unwrap_err().code, "invalid_action");
     }
     #[test]
     fn state_binding_includes_other_form_values_and_geometry() {

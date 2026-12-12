@@ -2,6 +2,8 @@ package transport
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -107,28 +109,47 @@ type FrameJudge func(frame string) (preamble bool, failure *Error)
 // then went mute would hold the call until the caller's context ended. When it
 // trips the body is closed and the failure is an ErrStalled, retryable.
 func PreflightStream(resp *http.Response, provider string, wait time.Duration, judge FrameJudge) (StreamAccepted, *Error) {
-	var tripped bool
-	var mu sync.Mutex
+	return preflightStreamWithClock(resp, provider, wait, realTime{}, judge)
+}
+
+func preflightStreamWithClock(resp *http.Response, provider string, wait time.Duration, clock StallClock, judge FrameJudge) (StreamAccepted, *Error) {
+	var (
+		mu      sync.Mutex
+		settled bool
+		tripped bool
+		timer   StallTimer
+	)
 	if wait > 0 {
-		timer := time.AfterFunc(wait, func() {
+		if clock == nil {
+			clock = realTime{}
+		}
+		timer = clock.AfterFunc(wait, func() {
 			mu.Lock()
+			defer mu.Unlock()
+			if settled {
+				return
+			}
 			tripped = true
-			mu.Unlock()
 			_ = resp.Body.Close()
 		})
-		defer timer.Stop()
 	}
-	stalled := func() *Error {
+	settle := func() *Error {
 		mu.Lock()
-		defer mu.Unlock()
-		if !tripped {
+		settled = true
+		didTrip := tripped
+		mu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
+		if !didTrip {
 			return nil
 		}
 		return &Error{Provider: provider, Err: &ErrStalled{Idle: wait, BeforeFirstToken: true}}
 	}
+	defer settle()
 
 	var seen bytes.Buffer
-	reader := io.LimitReader(resp.Body, preflightLimit)
+	reader := &io.LimitedReader{R: resp.Body, N: preflightLimit}
 	buf := make([]byte, 4096)
 
 	// consumed is how much of seen has already been split into whole frames.
@@ -178,21 +199,45 @@ func PreflightStream(resp *http.Response, provider string, wait time.Duration, j
 				return StreamAccepted{}, failure
 			}
 			if !preamble {
+				if stall := settle(); stall != nil {
+					return StreamAccepted{}, stall
+				}
 				return replay(&seen, resp.Body), nil
 			}
 		}
 
 		if err != nil {
-			if stall := stalled(); stall != nil {
+			if stall := settle(); stall != nil {
 				return StreamAccepted{}, stall
 			}
-			// EOF or a read failure: hand back what there is and let the
-			// decoder report it. A truncated stream is its problem to describe,
-			// not this function's to guess at.
-			return replay(&seen, resp.Body), nil
+			if cause := preflightCancelCause(resp, err); cause != nil {
+				return StreamAccepted{}, &Error{Provider: provider, Err: cause, cancelled: true}
+			}
+			if errors.Is(err, io.EOF) {
+				if reader.N == 0 {
+					return replay(&seen, resp.Body), nil
+				}
+				return StreamAccepted{}, TruncatedStream(provider, "first content frame")
+			}
+			return StreamAccepted{}, &Error{Provider: provider, Err: err, inStream: true}
 		}
 	}
+	if stall := settle(); stall != nil {
+		return StreamAccepted{}, stall
+	}
 	return replay(&seen, resp.Body), nil
+}
+
+func preflightCancelCause(resp *http.Response, err error) error {
+	if resp.Request != nil {
+		if ctxErr := resp.Request.Context().Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
 }
 
 // lineEnding reports the width of the line ending at s[i]: 0 when there is none,

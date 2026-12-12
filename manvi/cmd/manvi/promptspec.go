@@ -6,12 +6,12 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
-	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
@@ -43,79 +43,150 @@ func harnessFlagDefs() []flags.Def {
 	return append(webSearchFlagDefs(), []flags.Def{{
 		Key: harnessSpecKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
 		Description: "Name of the harness spec this session runs with: extra prompt sections, a skills " +
-			"selection, a lessons library and sub-agent roles, from a spec the process registered or " +
+			"selection, a lessons library, sub-agent roles, and an optional post-turn verification policy " +
+			"(bounce limits and declarative review skill), from a spec the process registered or " +
 			".devcouncil/harness/<name>.json. Empty runs none. A spec cannot set flags, tiers, posture, " +
 			"the verify command, fetch hosts or MCP servers, and cannot widen a role. Operator scope: " +
 			"never read from the repository's config.yaml.",
 	}, {
-		Key: serialLookupsKey, Kind: flags.KindEnum, Default: string(agent.SerialLookupsRefuse),
-		Values:  []string{string(agent.SerialLookupsOff), string(agent.SerialLookupsNote), string(agent.SerialLookupsRefuse)},
-		Mutable: flags.HumanOnly,
-		Description: "What the agent loop does when consecutive steps each make a single read-only lookup while " +
-			"devcouncil_batch is offered: refuse notes the third and refuses the fifth once (sent again, it runs), " +
-			"note only notes every third, off does neither.",
-	}, {
 		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
-		Values: []string{execContainmentOff, execContainmentSecrets}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_exec_command runs under a macOS seatbelt profile (sandbox-exec) that denies " +
-			"reading the repository's secret files (DevCouncil's policy.SecretPathPatterns), so grep -r, rg or a " +
-			"program the agent builds cannot read what a command naming the path would be refused. The same " +
-			"profile denies writing, hard-linking and deleting those files, and renaming any directory above them " +
-			"(up to the repository root and its parents), so a secret cannot be moved out from under its deny; " +
-			"ordinary files are unaffected. Not contained: a secret-named file created outside a secret directory " +
-			"while the command runs, the verify command, and a host where Apple removes the deprecated " +
-			"sandbox-exec. secrets turns it on; where sandbox-exec is unavailable the command is refused, never " +
-			"run uncontained. Operator scope: never read from the repository's config.yaml.",
+		Values: []string{execContainmentOff, execContainmentSecrets, execContainmentWorkspace}, Mutable: flags.HumanOnly,
+		Description: "Whether devcouncil_exec_command and runVerifyCommand run under OS containment. " +
+			"secrets uses a macOS seatbelt profile (/usr/bin/sandbox-exec) denying access to the repository's " +
+			"secret files (DevCouncil's policy.SecretPathPatterns). workspace uses workspace-level OS containment " +
+			"(/usr/bin/sandbox-exec on macOS, /usr/bin/bwrap on Linux). Under harness.posture=strict when unset, " +
+			"defaults to secrets on darwin and workspace on linux; under dev and yolo defaults to off. " +
+			"Explicit values always win. When containment is enabled and the host launcher is unavailable, " +
+			"commands fail closed and never run uncontained. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: execContainmentAllowPathsKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
+		Description: "Comma-separated list of repository-relative paths (files or directories) exempted from " +
+			"secret-file denials under harness.exec_containment (for example a test fixture .env file). " +
+			"Paths outside the repository root are rejected. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: toolProfileKey, Kind: flags.KindEnum, Default: string(tools.ProfileMinimal),
+		Values:  []string{string(tools.ProfileMinimal), string(tools.ProfileStandard), string(tools.ProfileFull)},
+		Mutable: flags.HumanOnly,
+		Description: "Tool schema exposure profile for every provider: minimal starts in dynamic mode with " +
+			"bootstrap and discovery tools only; standard adds common everyday groups (git, nav) while " +
+			"keeping the rest on demand; full disables dynamic mode, exposes every tool up front, and " +
+			"omits discovery tools. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: toolIdleTurnsKey, Kind: flags.KindInt, Default: "6", Mutable: flags.HumanOnly,
+		Description: "Number of consecutive user turns an activated extended tool group may go unused before " +
+			"being evicted at the next turn boundary (0 disables idle eviction). Operator scope: never read " +
+			"from the repository's config.yaml.",
 	}, {
 		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
 		Description: "Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, " +
-			"artifact and other extended tools are left out of every request. llm.local.core_tools_only does the " +
+			"artifact and other extended tools are left out of every request. Takes precedence over " +
+			"harness.dynamic_tools and llm.local.dynamic_tools: when enabled, dynamic on-demand tool loading " +
+			"and its discovery/activation tools are disabled. llm.local.core_tools_only does the " +
 			"same for the local provider alone; either one turns it on. Operator scope: never read from the " +
 			"repository's config.yaml.",
 	}, {
 		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
-		Description: "Start every provider from the core tool set and let the model load the rest on demand with " +
-			"devcouncil_search_tools and devcouncil_activate_tools, instead of sending every schema each request. " +
-			"llm.local.dynamic_tools does the same for the local provider alone (and defaults on there); either " +
-			"one turns it on. Operator scope: never read from the repository's config.yaml.",
+		Description: "Backward-compatible alias for harness.tool_profile: when harness.tool_profile is unset, " +
+			"true selects minimal (dynamic) and false selects full. llm.local.dynamic_tools acts as the " +
+			"local-provider alias. harness.core_tools_only (and llm.local.core_tools_only on the local provider) " +
+			"takes precedence over this setting and disables dynamic loading when enabled. " +
+			"Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set, drops the " +
-			"prompt's line about it, and with it the batching rule that harness.serial_lookups enforces. " +
-			"Operator scope: never read from the repository's config.yaml.",
+		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set and drops the " +
+			"prompt's line about it. Operator scope: never read from the repository's config.yaml.",
 	}}...)
 }
 
-// execContainmentKey names the switch for secret-file containment of shell
-// commands; see devcouncil.Deps.ExecContainment. Off unless the operator turns
-// it on, which is the behaviour of every release before it.
+// execContainmentKey names the switch for OS containment of shell and verify
+// commands; see devcouncil.Deps.ExecContainment.
 const execContainmentKey = "harness.exec_containment"
+
+// execContainmentAllowPathsKey names the operator-scope allowlist of
+// repository-relative paths exempted from secret-file containment.
+const execContainmentAllowPathsKey = "harness.exec_containment_allow_paths"
 
 // Values of execContainmentKey.
 const (
-	execContainmentOff     = "off"
-	execContainmentSecrets = "secrets"
+	execContainmentOff       = "off"
+	execContainmentSecrets   = "secrets"
+	execContainmentWorkspace = "workspace"
 )
 
-// execContainmentMode is the configured mode. A registry that cannot answer,
-// which only one built without harnessFlagDefs can be, is off: that is the
-// behaviour before the switch existed.
+// isExecContainmentKey reports whether key is one of the operator-scope
+// containment flags.
+func isExecContainmentKey(key string) bool {
+	return key == execContainmentKey || key == execContainmentAllowPathsKey
+}
+
+// execContainmentMode returns the effective containment mode for the current
+// host OS.
 func execContainmentMode(reg *flags.Registry) string {
-	mode, _, err := reg.String(execContainmentKey)
-	if err != nil || mode == "" {
-		return execContainmentOff
-	}
+	mode, _ := effectiveExecContainment(reg)
 	return mode
 }
 
-// serialLookupsKey names the batching rule's mode; see agent.SerialLookups.
-const serialLookupsKey = "harness.serial_lookups"
+// effectiveExecContainment resolves the effective containment mode and the
+// origin that decided it for the current host OS.
+func effectiveExecContainment(reg *flags.Registry) (string, flags.Origin) {
+	return effectiveExecContainmentForOS(reg, runtime.GOOS)
+}
+
+// effectiveExecContainmentForOS resolves the effective containment mode and
+// origin for goos. Explicit operator settings always win; when
+// harness.exec_containment is at OriginDefault and harness.posture is strict,
+// darwin resolves to secrets and linux resolves to workspace, while dev and
+// yolo remain off.
+func effectiveExecContainmentForOS(reg *flags.Registry, goos string) (string, flags.Origin) {
+	mode, origin, err := reg.String(execContainmentKey)
+	if err != nil {
+		return execContainmentOff, flags.OriginDefault
+	}
+	if origin != flags.OriginDefault {
+		if mode == "" {
+			return execContainmentOff, origin
+		}
+		return mode, origin
+	}
+	posture, postureOrigin, err := reg.String(flags.HarnessPosture)
+	if err != nil {
+		return execContainmentOff, flags.OriginDefault
+	}
+	if posture == flags.PostureStrict {
+		derivedOrigin := flags.Origin(fmt.Sprintf("%s=%s/%s", flags.HarnessPosture, flags.PostureStrict, postureOrigin))
+		switch goos {
+		case "darwin":
+			return execContainmentSecrets, derivedOrigin
+		case "linux":
+			return execContainmentWorkspace, derivedOrigin
+		}
+	}
+	return execContainmentOff, flags.OriginDefault
+}
+
+// execContainmentAllowPaths parses the operator-scope comma-separated
+// repository-relative allowlist from harness.exec_containment_allow_paths.
+func execContainmentAllowPaths(reg *flags.Registry) []string {
+	raw, _, err := reg.String(execContainmentAllowPathsKey)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
 
 // The operator's switches over which tool schemas a turn offers. They apply to
 // every provider; the llm.local.* pair they sit beside names the local provider
-// only. All three change what the agent can reach, so they are operator scope.
+// only. All four change what the agent can reach, so they are operator scope.
 const (
+	toolProfileKey   = "harness.tool_profile"
+	toolIdleTurnsKey = "harness.tool_idle_turns"
 	coreToolsOnlyKey = "harness.core_tools_only"
 	dynamicToolsKey  = "harness.dynamic_tools"
 	batchToolKey     = "harness.batch_tool"
@@ -141,22 +212,12 @@ func harnessBool(reg *flags.Registry, key string) bool {
 	return err == nil && on
 }
 
-// serialLookupMode is the configured mode. A registry that cannot answer, which
-// only a registry built without harnessFlagDefs can be, gets the default and
-// strictest mode rather than none.
-func serialLookupMode(reg *flags.Registry) agent.SerialLookups {
-	mode, _, err := reg.String(serialLookupsKey)
-	if err != nil {
-		return agent.SerialLookupsRefuse
-	}
-	return agent.SerialLookups(mode)
-}
-
-// specIdentity is what the log records about the spec a prompt carried. Both
-// fields are empty when none was applied, including when one was named and
-// refused: the log describes the prompt that was sent.
+// specIdentity is what the log records about the spec a prompt carried, plus
+// any declarative post-turn verification policy it attached. All fields are
+// empty when none was applied, including when one was named and refused.
 type specIdentity struct {
 	Name, Digest string
+	PostTurn     *harness.PostTurnPolicy
 }
 
 // turnInputs is what the faces hand the per-turn resolution: where repository
@@ -222,7 +283,7 @@ func resolveTurnInputs(ctx context.Context, reg *flags.Registry, in turnInputs, 
 	var id specIdentity
 	var only []string
 	if spec != nil {
-		id = specIdentity{Name: spec.Name, Digest: spec.Digest()}
+		id = specIdentity{Name: spec.Name, Digest: spec.Digest(), PostTurn: spec.PostTurn}
 		opts.SpecSources = spec.Sources()
 		only = spec.Skills
 	}
@@ -384,8 +445,9 @@ func reservedPromptNames(reg *flags.Registry, opts PromptOptions) []string {
 	full := opts
 	full.SpecSources = nil
 	full.TaskToolsOffered, full.DynamicTools = true, true
+	full.ArtifactToolsOffered, full.SubagentToolsOffered = true, true
 	full.CodeMapAvailable, full.DocLookupAvailable = true, true
-	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupNav, tools.GroupSubagent,
+	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupWork, tools.GroupNav, tools.GroupSubagent,
 		tools.GroupMCP, tools.GroupArtifact, tools.GroupQuestion, tools.GroupWeb}
 	full.Areas = []repomap.AreaSummary{{Name: "area", Files: 1}}
 	full.Skills = prompt.Static(skillsSourceName, skillsSectionOrder, false, "x")

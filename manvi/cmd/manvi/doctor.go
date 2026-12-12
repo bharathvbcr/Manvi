@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -96,6 +98,8 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		_, _ = fmt.Fprintln(out, "                  repository boundary are not enforced; writes can land")
 		_, _ = fmt.Fprintln(out, "                  anywhere, and every decision is recorded as unchecked")
 	}
+
+	reportExecContainment(out, reg)
 
 	agentGrants, _, err := reg.Bool(flags.GrantsAgentEnabled)
 	if err != nil {
@@ -479,6 +483,78 @@ func staleSuffix(status *devmap.Status) string {
 		return ""
 	}
 	return " — STALE, built before the current working tree"
+}
+
+// containmentDoctorOS and probeContainmentLauncher are seams so tests can
+// verify doctor's containment output across platforms and launcher states.
+var (
+	containmentDoctorOS      = func() string { return runtime.GOOS }
+	probeContainmentLauncher = checkFixedLauncher
+)
+
+// checkFixedLauncher verifies that a fixed absolute launcher binary exists and
+// is executable, never consulting PATH.
+func checkFixedLauncher(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("%s is missing: %w", path, err)
+	}
+	if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("%s is not an executable file", path)
+	}
+	return nil
+}
+
+// reportExecContainment prints the effective containment mode, its origin, any
+// operator-allowlisted paths, and host launcher readiness for
+// /usr/bin/sandbox-exec or /usr/bin/bwrap.
+func reportExecContainment(out io.Writer, reg *flags.Registry) {
+	goos := containmentDoctorOS()
+	mode, origin := effectiveExecContainmentForOS(reg, goos)
+	_, _ = fmt.Fprintf(out, "  containment     %s (%s)\n", mode, origin)
+	if allowPaths := execContainmentAllowPaths(reg); len(allowPaths) > 0 {
+		_, _ = fmt.Fprintf(out, "                  allow paths: %s\n", strings.Join(allowPaths, ", "))
+	}
+
+	reportLauncher := func(path string, active bool) {
+		if err := probeContainmentLauncher(path); err != nil {
+			if active {
+				_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v — contained shell and verify commands will be refused\n", err)
+			} else {
+				_, _ = fmt.Fprintf(out, "                  launcher UNAVAILABLE: %v\n", err)
+			}
+			return
+		}
+		_, _ = fmt.Fprintf(out, "                  launcher ready: %s\n", path)
+	}
+
+	switch mode {
+	case execContainmentSecrets:
+		if goos != "darwin" {
+			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %s exists only on macOS (this host is %s) — contained shell and verify commands will be refused\n",
+				sandbox.SandboxExecPath, goos)
+			return
+		}
+		reportLauncher(sandbox.SandboxExecPath, true)
+	case execContainmentWorkspace:
+		switch goos {
+		case "darwin":
+			reportLauncher(sandbox.SandboxExecPath, true)
+		case "linux":
+			reportLauncher(sandbox.BwrapPath, true)
+		default:
+			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: local OS containment is unsupported on %s — contained shell and verify commands will be refused\n", goos)
+		}
+	default:
+		switch goos {
+		case "darwin":
+			reportLauncher(sandbox.SandboxExecPath, false)
+		case "linux":
+			reportLauncher(sandbox.BwrapPath, false)
+		default:
+			_, _ = fmt.Fprintf(out, "                  launcher UNAVAILABLE: no local OS containment launcher on %s\n", goos)
+		}
+	}
 }
 
 // probeArtifactFileSystem is the artifact store's probe of its own file

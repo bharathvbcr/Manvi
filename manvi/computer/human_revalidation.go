@@ -31,8 +31,10 @@ func (r *workResult) approval(raw Observation, privacy PrivacyPolicy, s workflow
 		return [32]byte{}, err
 	}
 	r.fingerprinted = true
-	if s.Visual != nil {
-		return r.takeoverFingerprint, nil
+	for _, rung := range s.Ladder() {
+		if rung.Visual != nil {
+			return r.takeoverFingerprint, nil
+		}
 	}
 	return r.semantic, nil
 }

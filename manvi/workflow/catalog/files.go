@@ -74,12 +74,17 @@ func openChild(root *os.Root, name string, create bool) (*os.Root, error) {
 // the artifact size bound. Hard links are not refused here: a revision is
 // published by link and its stage removed, so a read in that window sees two.
 func readRegular(root *os.Root, name string) ([]byte, error) {
-	raw, err := treefile.ReadFile(root, name, treefile.ReadOptions{Limit: int64(workflow.MaxArtifactBytes)})
+	raw, err := readTree(root, name, treefile.ReadOptions{Limit: int64(workflow.MaxArtifactBytes)})
 	if errors.Is(err, treefile.ErrRefused) {
 		return nil, fmt.Errorf("catalog artifact must be a bounded regular file: %w", err)
 	}
 	return raw, err
 }
+
+// readTree is treefile.ReadFile, a variable so a test can inject refused read
+// errors without relying on platform-specific filesystem races.
+var readTree = treefile.ReadFile
+
 func directoryEntries(root *os.Root) ([]os.DirEntry, error) {
 	f, err := root.Open(".")
 	if err != nil {
@@ -189,7 +194,7 @@ func (s Store) updateCurrent(dir *os.Root, id string, create, shrink bool, fn fu
 		if decoded != nil {
 			fields = decoded
 		}
-	case !errors.Is(err, os.ErrNotExist) || !create:
+	case errors.Is(err, treefile.ErrRefused) || !errors.Is(err, os.ErrNotExist) || !create:
 		return nil, err
 	}
 	if err := fn(prior, exists, fields); err != nil {

@@ -79,31 +79,49 @@ func (r *Registry) fallbackPlane() *subagentPlane {
 }
 
 func (r *Registry) subagentTools() []tools.Tool {
-	invokeParams := `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"}},"required":["type_name","role","prompt"]}}},"required":["subagents"]}`
+	invokeParams := `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"}},"required":["type_name","role","prompt"],"additionalProperties":false}}},"required":["subagents"],"additionalProperties":false}`
 	if r.deps.Workspaces != nil {
-		invokeParams = `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["type_name","role","prompt"]}}},"required":["subagents"]}`
+		invokeParams = `{"type":"object","properties":{"subagents":{"type":"array","items":{"type":"object","properties":{"type_name":{"type":"string","description":"subagent type name"},"role":{"type":"string","description":"specific role description"},"prompt":{"type":"string","description":"actionable task description"},"model":{"type":"string","description":"optional tier for this child (basic, lite, heavy, advisor) or the name of a member of the operator's team, at or below its role's tier; model ids and providers are refused"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"optional checkout isolation: inherit (parent tree) or worktree (isolated git worktree with stacked DevMap seed)"}},"required":["type_name","role","prompt"],"additionalProperties":false}}},"required":["subagents"],"additionalProperties":false}`
 	}
-	return append(r.debateTools(),
-		tools.Tool{
+	return []tools.Tool{
+		{
 			Schema: schema("devcouncil_define_subagent",
 				"Dynamically define or update a specialized subagent type with a custom role, system prompt, and tool configuration.",
-				`{"type":"object","properties":{"name":{"type":"string","description":"unique name for subagent type"},"role":{"type":"string","description":"role description"},"description":{"type":"string","description":"human-readable description"},"system_prompt":{"type":"string","description":"detailed system prompt"},"model":{"type":"string","description":"a tier, not a model id: basic, lite or heavy, at or below the role's ceiling (heavy when enable_write_tools is true, lite otherwise); model ids and providers are refused"},"tier":{"type":"string","description":"the dearest tier this role may run on: basic, lite or heavy, at or below its ceiling (heavy when enable_write_tools is true, lite otherwise); omit to take the ceiling"},"enable_mcp_tools":{"type":"boolean","description":"admit the mcp tool group; false takes it away from the child"},"enable_write_tools":{"type":"boolean","description":"false makes the child read-only"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"allowlist of tool names; it only ever removes, never widens what enable_write_tools and enable_mcp_tools permit"}},"required":["name","description","system_prompt"]}`),
-			Group:    tools.GroupSubagent,
-			Handler:  r.defineSubagent,
-			Extended: true,
+				`{"type":"object","properties":{"name":{"type":"string","description":"unique name for subagent type"},"role":{"type":"string","description":"role description"},"description":{"type":"string","description":"human-readable description"},"system_prompt":{"type":"string","description":"detailed system prompt"},"model":{"type":"string","description":"a tier, not a model id: basic, lite or heavy, at or below the role's ceiling (heavy when enable_write_tools is true, lite otherwise); model ids and providers are refused"},"tier":{"type":"string","description":"the dearest tier this role may run on: basic, lite or heavy, at or below its ceiling (heavy when enable_write_tools is true, lite otherwise); omit to take the ceiling"},"enable_mcp_tools":{"type":"boolean","description":"admit the mcp tool group; false takes it away from the child"},"enable_write_tools":{"type":"boolean","description":"false makes the child read-only"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"allowlist of tool names; it only ever removes, never widens what enable_write_tools and enable_mcp_tools permit"}},"required":["name","description","system_prompt"],"additionalProperties":false}`),
+			Group:             tools.GroupSubagent,
+			Handler:           r.defineSubagent,
+			OnValidationError: defineSubagentValidationError,
+			Extended:          true,
 		},
 		tools.Tool{
 			Schema: schema("devcouncil_invoke_subagent",
 				"Invoke one or more subagents concurrently by name with custom task prompts, returning their unique conversation IDs and execution outcomes.",
 				invokeParams),
-			Group:    tools.GroupSubagent,
-			Handler:  r.invokeSubagents,
+			Group:   tools.GroupSubagent,
+			Handler: r.invokeSubagents,
+			OnValidationError: func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+				if r.deps.Workspaces == nil {
+					var args struct {
+						Subagents []struct {
+							Workspace string `json:"workspace"`
+						} `json:"subagents"`
+					}
+					if err := json.Unmarshal(call.Arguments, &args); err == nil {
+						for _, s := range args.Subagents {
+							if mode := strings.TrimSpace(s.Workspace); mode != "" {
+								return tools.Errorf("workspace %q is not supported: %s", mode, unimplementedWorkspace)
+							}
+						}
+					}
+				}
+				return errRes
+			},
 			Extended: true,
 		},
 		tools.Tool{
 			Schema: schema("devcouncil_send_message",
 				"Send a message or instruction to an active subagent by its conversation ID.",
-				`{"type":"object","properties":{"recipient":{"type":"string","description":"recipient conversation ID"},"message":{"type":"string","description":"message content"}},"required":["recipient","message"]}`),
+				`{"type":"object","properties":{"recipient":{"type":"string","description":"recipient conversation ID"},"message":{"type":"string","description":"message content"}},"required":["recipient","message"],"additionalProperties":false}`),
 			Group:    tools.GroupSubagent,
 			Handler:  r.sendMessage,
 			Extended: true,
@@ -111,12 +129,12 @@ func (r *Registry) subagentTools() []tools.Tool {
 		tools.Tool{
 			Schema: schema("devcouncil_manage_subagents",
 				"Manage subagents: list active direct subagents with live state, or terminate specific/all subagents.",
-				`{"type":"object","properties":{"action":{"type":"string","enum":["list","kill","kill_all"],"description":"management action"},"conversation_ids":{"type":"array","items":{"type":"string"},"description":"IDs to kill when action is 'kill'"}},"required":["action"]}`),
+				`{"type":"object","properties":{"action":{"type":"string","enum":["list","kill","kill_all"],"description":"management action"},"conversation_ids":{"type":"array","items":{"type":"string"},"description":"IDs to kill when action is 'kill'"}},"required":["action"],"additionalProperties":false}`),
 			Group:    tools.GroupSubagent,
 			Handler:  r.manageSubagents,
 			Extended: true,
 		},
-	)
+	}
 }
 
 func (r *Registry) getSubagentRegistry() *agents.Registry {
@@ -258,6 +276,22 @@ func (a *authoredRole) decode(call tools.Call) *tools.Result {
 	return nil
 }
 
+// defineSubagentValidationError preserves the custom retired-key and
+// write_exceptions refusal messages when schema validation rejects a
+// devcouncil_define_subagent call before the handler runs.
+func defineSubagentValidationError(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+	if refusal := refuseRetiredRoleKeys(call); refusal != nil {
+		return *refusal
+	}
+	var authored authoredRole
+	if refusal := authored.decode(call); refusal != nil {
+		return *refusal
+	}
+	return tools.Errorf("%s A model may declare only name, role, description, "+
+		"system_prompt, model, tier, enable_mcp_tools, enable_write_tools and allowed_tools; "+
+		"anything else, write_exceptions included, is the operator's to grant. Nothing was registered", errRes.Text)
+}
+
 // definition is the agents.Definition a model's declaration amounts to: the
 // operator-only fields keep their zero values.
 func (a authoredRole) definition() agents.Definition {
@@ -326,6 +360,15 @@ func (r *Registry) invokeSubagents(ctx context.Context, call tools.Call) tools.R
 	}
 	workspaceModes := make([]string, len(args.Subagents))
 	for i, s := range args.Subagents {
+		// Empty type_name is deliberately left to resolveRole (which fails
+		// closed to a read-only child and records it in unknown_types, pinned
+		// by TestInvokeWithAnEmptyRoleNameIsReadOnly).
+		if strings.TrimSpace(s.Role) == "" {
+			return tools.Errorf("subagents[%d] requires role", i)
+		}
+		if strings.TrimSpace(s.Prompt) == "" {
+			return tools.Errorf("subagents[%d] (%s) requires prompt", i, s.Role)
+		}
 		mode, err := validateWorkspaceMode(r.deps.Workspaces, s.Workspace)
 		if err != nil {
 			return tools.Errorf("subagents[%d] (%s) asks for workspace %q: %v",
@@ -807,15 +850,14 @@ func (r *Registry) refuseDynamicRoles() *tools.Result {
 	// profile does not offer, because a model narrowed to that profile would be
 	// sent to call something it has not been given. Sub-agent dispatch is
 	// Extended. See TestNoToolNamesAToolTheCoreProfileDoesNotOffer.
-	res := tools.Errorf(
+	// The session log records why a call was refused, and "a setting said no"
+	// is a why. Without this the log holds an error string and nothing an
+	// operator could group or count.
+	res := tools.Refuse(flags.SubagentsDynamicEnabled, "hard",
 		"defining subagent types at runtime is off: %s=false. Nothing was registered. "+
 			"The roles this harness already holds can still be dispatched by type_name (%s). "+
 			"Use one of those, or ask the operator to change the setting",
 		flags.SubagentsDynamicEnabled, strings.Join(available, ", "))
-	// The session log records why a call was refused, and "a setting said no"
-	// is a why. Without this the log holds an error string and nothing an
-	// operator could group or count.
-	res.Rule = flags.SubagentsDynamicEnabled
 	return &res
 }
 
@@ -837,11 +879,16 @@ const unimplementedWorkspace = "this harness has no workspace isolation — " +
 // ignored exactly as before. A retired permission has to say it is retired
 // once, out loud, or its removal is indistinguishable from the bug.
 func refuseRetiredRoleKeys(call tools.Call) *tools.Result {
+	if len(bytes.TrimSpace(call.Arguments)) == 0 {
+		return nil
+	}
 	var retired struct {
 		Workspace           string `json:"workspace"`
 		EnableSubagentTools *bool  `json:"enable_subagent_tools"`
 	}
-	if err := decode(call, &retired); err != nil {
+	// Permissive unmarshal on purpose: call.Arguments also holds valid
+	// authoredRole fields, which authored.decode validates strictly right after.
+	if err := json.Unmarshal(call.Arguments, &retired); err != nil {
 		// Unreadable arguments are the caller's own decode error to report.
 		return nil
 	}
@@ -1253,6 +1300,7 @@ func (r *Registry) spawnSubagents(ctx context.Context, call tools.Call) tools.Re
 	}
 
 	roles := r.getSubagentRegistry()
+	mgr := r.getSubagentManager()
 
 	// Where the children will actually run decides how many may run at once.
 	// The bound above came from the session's default provider, which is the
@@ -1289,7 +1337,7 @@ func (r *Registry) spawnSubagents(ctx context.Context, call tools.Call) tools.Re
 		runner:     runner,
 		requests:   requests,
 		task: func(i int, req SubAgentRequest) agents.Task {
-			return r.spawnTask(args.Tasks[i], req, rolesOf[i], workspaceModes[i], runner)
+			return r.spawnTask(args.Tasks[i], req, rolesOf[i], workspaceModes[i], mgr, runner)
 		},
 		payload:    func(payload map[string]any) { reportUnknownRoles(payload, unknownTypes) },
 		runFailure: "subagent fan-out failed",
@@ -1320,15 +1368,29 @@ func spawnChildRequest(t spawnRequest, role resolvedRole, width int) SubAgentReq
 	return req
 }
 
-// spawnTask is one devcouncil_spawn_subagents child: it holds a lease on the
-// task it names, if it names one, and runs req under the role it was resolved to.
-func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedRole, workspaceMode string, runner SubAgentRunner) agents.Task {
+// spawnTask is one devcouncil_spawn_subagents child: a tracked instance the
+// control plane can list, message, and terminate, holding a lease on the task
+// it names, if it names one, and running req under the role it was resolved to.
+func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedRole, workspaceMode string, mgr *agents.InstanceManager, runner SubAgentRunner) agents.Task {
+	convID := fmt.Sprintf("subagent-%d-%d", time.Now().UnixMilli(), conversationCounter.Add(1))
+
 	return agents.Task{
 		Label: t.Label,
 		Run: func(childCtx context.Context, holder *agents.Holder) (any, error) {
+			childCtx, cancel := context.WithCancel(childCtx)
+			defer cancel()
+
+			inst, err := agents.NewInstance(convID, t.Type, t.Label, cancel)
+			if err != nil {
+				return nil, fmt.Errorf("sub-agent %q could not be tracked: %w", t.Label, err)
+			}
+			if err := mgr.Register(inst); err != nil {
+				return nil, fmt.Errorf("sub-agent %q could not be registered: %w", t.Label, err)
+			}
+
 			wt, err := r.provisionChildWorktree(childCtx, workspaceMode, t.Label)
 			if err != nil {
-				return nil, err
+				return nil, recordFailure(inst, err)
 			}
 			if wt.lease != nil {
 				defer wt.ensureReleased(childCtx, r.deps.Workspaces)
@@ -1350,10 +1412,10 @@ func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedR
 				}
 				lease, err := r.deps.Store.Acquire(childCtx, acquire)
 				if err != nil {
-					return nil, fmt.Errorf("acquiring task %s: %w", t.TaskID, err)
+					return nil, recordFailure(inst, fmt.Errorf("acquiring task %s: %w", t.TaskID, err))
 				}
 				if lease == nil {
-					return nil, fmt.Errorf("task %s is already held by another agent", t.TaskID)
+					return nil, recordFailure(inst, fmt.Errorf("task %s is already held by another agent", t.TaskID))
 				}
 				// Registered before the child does any work with it, so a
 				// cancellation always finds it. See agents.Holder.
@@ -1364,6 +1426,9 @@ func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedR
 			// cleanup that releases one the dispatch named.
 			req := req
 			req.Leases = leaseSinkFor(holder)
+			req.ConsumeInbox = func() (<-chan string, func()) {
+				return inst.AttachInbox(), inst.DetachInbox
+			}
 			if wt.lease != nil {
 				req.WorktreePath = wt.lease.Path
 			}
@@ -1371,10 +1436,14 @@ func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedR
 			out, err := runner.RunSubAgent(childCtx, req)
 			wt.settle(childCtx, r.deps.Workspaces, &out)
 			if err != nil {
-				return wt.attachLeftBehind(leftBehind(out)), fmt.Errorf("sub-agent %s: %w", t.Label, err)
+				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, fmt.Errorf("sub-agent %s: %w", t.Label, err))
 			}
 			if err := requireSummary(t.Label, out.Summary); err != nil {
-				return wt.attachLeftBehind(leftBehind(out)), err
+				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, err)
+			}
+			if err := inst.SetState(agents.StateCompleted, "done"); err != nil {
+				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, fmt.Errorf(
+					"sub-agent %q was terminated before it could report its work: %w", t.Label, err))
 			}
 			child := completedOutcome(out)
 			wt.annotate(child)
@@ -1422,12 +1491,11 @@ func (r *Registry) delegationBounds() (agents.Bounds, *tools.Result) {
 		if bounds.DepthReason != "" {
 			cause = bounds.DepthReason
 		}
-		res := tools.Errorf(
+		res := tools.Refuse(flags.AgentsMaxSpawnDepth, "hard",
 			"delegation is off: %s, so no sub-agent may be dispatched at any width. "+
 				"Nothing was dispatched and no child ran — this is not a report of zero results. "+
 				"Carry out the work in this turn.",
 			cause)
-		res.Rule = flags.AgentsMaxSpawnDepth
 		return bounds, &res
 	}
 	return bounds, nil

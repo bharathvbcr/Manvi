@@ -21,24 +21,16 @@ import (
 // agent writes a file it is behind by exactly the paths the agent touched. Two
 // things follow, and this file owns both:
 //
-//   - noteWriteImpact tells the agent, on the write's own result, who calls
-//     into the file it just changed, labelled with the generation that said so
-//     and with the staleness stated when the index has not seen the write.
+//   - noteWriteImpact records the path synchronously in writtenSet, appends
+//     any cached impact summary without blocking, and schedules a bounded
+//     asynchronous lookup (at most one in-flight per path, cancelled when the
+//     session context ends or Registry.Close is called).
 //   - writtenSet remembers which paths were written and under which generation,
 //     so devcouncil_code can say first which paths its answer cannot contain.
 
 const (
-	// writeImpactTimeout bounds the impact check: a write must not wait on the
-	// index for longer than a lookup is worth. One lookup is three devmap
-	// invocations (status, impact, status). Measured against this repository's
-	// index at host load average 46: status p50 1.1 s, max 1.9 s and impact p50
-	// 1.0 s, max 1.1 s (10 samples each); the whole sequence p50 3.4 s, p90
-	// 5.2 s, max 6.1 s (20 runs). A bound below that max would report healthy
-	// lookups as "did not run", so the cap stays above it. The worst case a
-	// write waits is this context timeout plus the 2 s WaitDelay DevCouncil's
-	// devmap client allows after killing a stuck process, about 10 s. A lookup
-	// that does not finish in time is reported on the write's result as "impact check did not run ...
-	// callers are unknown", never as a clean or empty answer.
+	// writeImpactTimeout bounds each background impact lookup so a stuck
+	// devmap subprocess cannot accumulate across a session.
 	writeImpactTimeout = 8 * time.Second
 	// writeImpactBudget is the token budget of the impact query. The summary
 	// keeps only a handful of names, so a larger answer would be discarded.
@@ -47,38 +39,63 @@ const (
 	writeImpactCallers = 10
 	// writeImpactMaxBytes bounds the summary line, whatever the symbol names.
 	writeImpactMaxBytes = 700
-	// maxWrittenPaths bounds the set; see writtenSet.record.
+	// maxWrittenPaths bounds the set and impact cache; see writtenSet.record.
 	maxWrittenPaths = 1024
 	// noticePathsShown is how many written paths a stale-index header names.
 	noticePathsShown = 10
 )
 
+type writtenEntry struct {
+	generation int
+	seq        uint64
+}
+
 // writtenSet is the repository paths this registry wrote, each with the index
 // generation current when it was written (0 when the index could not say).
 type writtenSet struct {
 	mu      sync.Mutex
-	paths   map[string]int
+	paths   map[string]writtenEntry
+	nextSeq uint64
 	dropped int
 }
 
-// record notes a write. Past maxWrittenPaths a new path is counted, not kept,
+// record notes a write and returns its monotonic sequence number for async
+// generation backfill. Past maxWrittenPaths a new path is counted, not kept,
 // and the notice says so: forgetting here would hide a path the index has not
 // seen, which is the one direction this set must not err in.
-func (s *writtenSet) record(path string, generation int) {
+func (s *writtenSet) record(path string, generation int) uint64 {
 	if path == "" {
-		return
+		return 0
 	}
 	key := inspectedKey(path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, known := s.paths[key]; !known && len(s.paths) >= maxWrittenPaths {
 		s.dropped++
-		return
+		return 0
 	}
 	if s.paths == nil {
-		s.paths = make(map[string]int)
+		s.paths = make(map[string]writtenEntry)
 	}
-	s.paths[key] = generation
+	s.nextSeq++
+	s.paths[key] = writtenEntry{generation: generation, seq: s.nextSeq}
+	return s.nextSeq
+}
+
+// setGeneration backfills the generation observed by an asynchronous lookup
+// when no newer write has superseded seq.
+func (s *writtenSet) setGeneration(path string, seq uint64, generation int) {
+	if path == "" || seq == 0 || generation <= 0 {
+		return
+	}
+	key := inspectedKey(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.paths[key]
+	if ok && entry.seq == seq && entry.generation == 0 {
+		entry.generation = generation
+		s.paths[key] = entry
+	}
 }
 
 // unseen returns the written paths the index at generation current cannot yet
@@ -92,8 +109,8 @@ func (s *writtenSet) unseen(current int, fresh bool) (paths []string, dropped in
 		s.paths, s.dropped = nil, 0
 		return nil, 0
 	}
-	for p, gen := range s.paths {
-		if gen > 0 && current > gen {
+	for p, entry := range s.paths {
+		if entry.generation > 0 && current > entry.generation {
 			delete(s.paths, p)
 			continue
 		}
@@ -101,6 +118,96 @@ func (s *writtenSet) unseen(current int, fresh bool) (paths []string, dropped in
 	}
 	sort.Strings(paths)
 	return paths, s.dropped
+}
+
+type writeImpactEntry struct {
+	line       string
+	generation int
+}
+
+// writeImpactWorker runs asynchronous, per-path-deduplicated write-impact
+// lookups and caches their bounded summaries.
+type writeImpactWorker struct {
+	mu       sync.Mutex
+	closed   bool
+	inflight map[string]context.CancelFunc
+	cache    map[string]writeImpactEntry
+	wg       sync.WaitGroup
+}
+
+func (w *writeImpactWorker) cached(path string) (writeImpactEntry, bool) {
+	key := inspectedKey(path)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	entry, ok := w.cache[key]
+	return entry, ok
+}
+
+// schedule starts at most one in-flight background lookup for target, bounded
+// by writeImpactTimeout and cancelled when ctx ends or close is called.
+func (w *writeImpactWorker) schedule(ctx context.Context, client *devmap.Client, target string, onDone func(generation int)) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	key := inspectedKey(target)
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return false
+	}
+	if w.inflight == nil {
+		w.inflight = make(map[string]context.CancelFunc)
+	}
+	if _, running := w.inflight[key]; running {
+		w.mu.Unlock()
+		return false
+	}
+	runCtx, cancel := context.WithTimeout(devmap.WithCall(ctx), writeImpactTimeout)
+	w.inflight[key] = cancel
+	w.wg.Add(1)
+	w.mu.Unlock()
+
+	go func() {
+		defer w.wg.Done()
+		defer cancel()
+		line, generation := writeImpactLine(runCtx, client, target)
+
+		w.mu.Lock()
+		delete(w.inflight, key)
+		store := !w.closed && runCtx.Err() == nil
+		if store {
+			if w.cache == nil {
+				w.cache = make(map[string]writeImpactEntry)
+			}
+			if _, exists := w.cache[key]; exists || len(w.cache) < maxWrittenPaths {
+				w.cache[key] = writeImpactEntry{line: line, generation: generation}
+			}
+		}
+		w.mu.Unlock()
+
+		if store && onDone != nil && generation > 0 {
+			onDone(generation)
+		}
+	}()
+	return true
+}
+
+func (w *writeImpactWorker) wait() {
+	w.wg.Wait()
+}
+
+func (w *writeImpactWorker) close() {
+	w.mu.Lock()
+	w.closed = true
+	cancels := make([]context.CancelFunc, 0, len(w.inflight))
+	for _, cancel := range w.inflight {
+		cancels = append(cancels, cancel)
+	}
+	w.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	w.wg.Wait()
 }
 
 // staleIndexNotice is the header devcouncil_code puts first when its answer is
@@ -132,18 +239,24 @@ func (r *Registry) staleIndexNotice(status *devmap.Status) string {
 	return b.String()
 }
 
-// noteWriteImpact appends the impact summary to a successful write or patch
-// result and records the path as written. It does nothing when the session has
-// no navigator, and never turns a successful write into a failure: when the
-// index cannot answer, the result says the check did not run.
+// noteWriteImpact records target synchronously in writtenSet, appends any
+// cached impact summary without blocking, and schedules a bounded background
+// impact lookup. It does nothing when the session has no navigator, and never
+// turns a successful write into a failure.
 func (r *Registry) noteWriteImpact(ctx context.Context, res tools.Result, target string) tools.Result {
 	client, err := r.navigator()
 	if err != nil || res.IsError || target == "" || filepath.IsAbs(target) || strings.HasPrefix(target, "..") {
 		return res
 	}
-	line, generation := writeImpactLine(ctx, client, target)
-	r.written.record(target, generation)
-	res.Text += "\n" + line
+	seq := r.written.record(target, 0)
+	if entry, ok := r.impact.cached(target); ok {
+		res.Text += "\n" + entry.line
+	} else {
+		res.Text += "\nimpact check did not run synchronously (running in background): callers of " + target + " are unknown."
+	}
+	r.impact.schedule(ctx, client, target, func(generation int) {
+		r.written.setGeneration(target, seq, generation)
+	})
 	return res
 }
 

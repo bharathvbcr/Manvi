@@ -5,7 +5,9 @@
 .devmap/
 
 # Local AI coding agents
-.agents/
+.agents/*
+!/.agents/
+!.agents/skills/
 .codex/
 .aider*
 .gemini/
@@ -261,3 +263,6 @@ wandb/
 /docs/01-language-decision.html
 /docs/02-build-plan.html
 /docs/03-devcouncil-harness-strategy.html
+
+# Stitch CLI repo binding (stitch config set workspace); local only
+.stitch.json

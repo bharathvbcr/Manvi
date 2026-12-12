@@ -388,14 +388,22 @@ func Compile(raw []byte) (*Program, error) {
 		if !namePattern.MatchString(r.ID) || recoveries[r.ID].ID != "" {
 			return nil, errors.New("invalid or duplicate recovery")
 		}
-		if _, ok := c.Targets[r.When.Target]; !ok {
+		whenTarget, ok := c.Targets[r.When.Target]
+		if !ok {
 			return nil, fmt.Errorf("recovery %s references missing when.target", r.ID)
+		}
+		if selectorHasVisual(whenTarget) {
+			return nil, fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.When.Target)
 		}
 		if r.Action.Kind != "press" {
 			return nil, fmt.Errorf("recovery %s action must be press", r.ID)
 		}
-		if _, ok := c.Targets[r.Action.Target]; !ok {
+		actionTarget, ok := c.Targets[r.Action.Target]
+		if !ok {
 			return nil, fmt.Errorf("recovery %s references missing action.target", r.ID)
+		}
+		if selectorHasVisual(actionTarget) {
+			return nil, fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.Action.Target)
 		}
 		if r.Max < 1 || r.Max > 5 {
 			return nil, fmt.Errorf("recovery %s max must be 1..5", r.ID)
@@ -432,7 +440,7 @@ func Compile(raw []byte) (*Program, error) {
 		if s.Effect != "read" && s.Effect != "change" {
 			return nil, fmt.Errorf("step %s needs explicit effect", s.ID)
 		}
-		if primary := c.Targets[s.Target].Primary(); primary.Visual != nil && (s.Kind != "click" || s.Effect != "change") {
+		if selectorHasVisual(c.Targets[s.Target]) && (s.Kind != "click" || s.Effect != "change") {
 			return nil, errors.New("visual targets support only explicitly approved change-effect clicks")
 		}
 		switch s.Kind {
@@ -499,6 +507,15 @@ func Compile(raw []byte) (*Program, error) {
 	return p, nil
 }
 
+func selectorHasVisual(s Selector) bool {
+	for _, rung := range s.Ladder() {
+		if rung.Visual != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func validateTargetSelector(name string, s Selector) error {
 	if len(s.Strategies) > 0 {
 		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" || s.Visual != nil {
@@ -512,6 +529,8 @@ func validateTargetSelector(name string, s Selector) error {
 		default:
 			return fmt.Errorf("target %q stability must be semantic, identifier, or visual", name)
 		}
+		hasVisual := false
+		hasSemantic := false
 		for i, rung := range s.Strategies {
 			if len(rung.Strategies) > 0 || rung.Rationale != "" || rung.Stability != "" {
 				return fmt.Errorf("target %q rung %d must not nest strategies", name, i)
@@ -519,6 +538,14 @@ func validateTargetSelector(name string, s Selector) error {
 			if err := validateFlatSelector(name, rung); err != nil {
 				return err
 			}
+			if rung.Visual != nil {
+				hasVisual = true
+			} else {
+				hasSemantic = true
+			}
+		}
+		if hasVisual && hasSemantic {
+			return fmt.Errorf("target %q mixes visual and semantic strategies; use either a purely semantic ladder or a dedicated visual target on a change-effect click step", name)
 		}
 		return nil
 	}

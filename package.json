@@ -30,12 +30,13 @@
     "check-mermaid": "./scripts/check-mermaid.mjs"
   },
   "scripts": {
+    "check:docs-a11y": "node scripts/check-docs-a11y.mjs",
     "check:mermaid": "node scripts/check-mermaid.mjs",
     "check:specs": "devcouncil spec validate --all --strict"
   },
   "devDependencies": {
     "jsdom": "^31.0.0",
-    "mermaid": "^12.3.0"
+    "mermaid": "^12.4.0"
   },
   "overrides": {
     "lodash-es": "4.18.1",

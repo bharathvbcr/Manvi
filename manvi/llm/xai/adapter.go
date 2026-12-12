@@ -5,6 +5,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 )
 
@@ -55,6 +56,20 @@ func New(baseURL string, resolve func() (credentials.Secret, error)) *Adapter {
 
 // Capability describes a model this adapter serves.
 func (a *Adapter) Capability(model string) (llm.Capability, bool) { return Capability(model) }
+
+// PriceOf answers budget.Pricer.
+func (a *Adapter) PriceOf(model string) (budget.Prices, bool) { return PriceOf(model) }
+
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. 500 and 504
+// are excluded because they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 429, 503:
+		return true
+	}
+	return false
+}
 
 // ReplayableOn answers the ReasoningReplayer question for this adapter. The
 // OpenAI-compatible wire carries no reasoning field, so nothing is replayable.

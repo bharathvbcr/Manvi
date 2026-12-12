@@ -93,7 +93,7 @@ func TestEnhancementGenerationIsAsyncDurableAndDoesNotRepeatModelCalls(t *testin
 	runner := enhancementTestRunner(t, client, provider)
 	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner}}},
 		Request{ID: "start", Op: "work.enhancements.generate", Params: json.RawMessage(`{"id":"e","request_id":"start","expected_revision":1}`)},
-		Request{ID: "board", Op: "work.items.list"}, Request{ID: "hello", Op: OpHello})
+		Request{ID: "board", Op: "work.items.list"}, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if len(responses) == 3 {
 		responses = byID(t, responses, "start", "board", "hello")
 	}
@@ -196,7 +196,7 @@ func TestEnhancementGenerationRejectsMalformedCancelledAndStaleStarts(t *testing
 		return nil, errors.New("must not run")
 	}}
 	runner := enhancementTestRunner(t, client, provider)
-	for _, input := range []string{`{}`, `{"id":"e","id":"e","request_id":"s","expected_revision":1}`, `{"id":"e","request_id":"s","expected_revision":1,"skip_permissions":true}`, `{"id":"e","request_id":"s","expected_revision":2}`} {
+	for _, input := range []string{`{}`, `{"id":"e","id":"e","request_id":"s","expected_revision":1}`, `{"id":"e","request_id":"s","expected_revision":2}`} {
 		if _, err := runner.Generate(t.Context(), json.RawMessage(input)); err == nil {
 			t.Fatalf("invalid start accepted: %s", input)
 		}

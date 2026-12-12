@@ -585,10 +585,11 @@ func TestAdvGrowthWaitsWhenAPriorTurnStoppedMidToolRound(t *testing.T) {
 }
 
 // Item 6. The conversation declared an old schema; the handler registered by
-// the next Loop is new. The loop does not validate arguments against either
-// schema, so a call valid for the declared one reaches the new handler as sent.
-// This pins the observed behaviour: the handler runs, with the old-shaped
-// arguments, and nothing tells the model the definition changed.
+// the next Loop is new. tools.Registry validates arguments against the
+// registered tool's InputSchema before invoking the handler, so a call valid
+// for the old declared schema but missing the new schema's required field is
+// rejected before reaching the new handler, while the wire keeps the declared
+// (old) schema to preserve the prompt prefix.
 func TestAdvArgumentsValidForTheDeclaredSchemaReachTheNewHandler(t *testing.T) {
 	c := newConvo(t, twoTurnScript(), nil)
 	advRegister(t, c.reg, "echo")
@@ -611,8 +612,8 @@ func TestAdvArgumentsValidForTheDeclaredSchemaReachTheNewHandler(t *testing.T) {
 	if err := c.turn("p", "second", nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0] != `{"v":2}` {
-		t.Fatalf("new handler saw %q, want exactly one call with the declared-schema arguments", got)
+	if len(got) != 0 {
+		t.Fatalf("new handler saw %q, want 0 calls because {\"v\":2} violates the registered schema requiring \"w\"", got)
 	}
 	if !strings.Contains(string(c.requests()[3].Tools), `"v":{"type":"integer"}`) {
 		t.Errorf("the declared (old) schema is no longer what goes out: %s", c.requests()[3].Tools)

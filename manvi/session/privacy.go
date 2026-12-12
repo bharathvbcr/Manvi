@@ -68,7 +68,71 @@ func scrubPayload(t Type, raw json.RawMessage, scrub func(string) string) (json.
 		}
 	}
 	out, err := rewritePayload(raw, watching, false, nil, false, 0)
-	return out, rewrote, err
+	if err != nil {
+		return nil, false, err
+	}
+	if t == AssistantMessage && rewrote {
+		if out, err = dropReplayState(out); err != nil {
+			return nil, false, err
+		}
+	}
+	return out, rewrote, nil
+}
+
+// dropReplayState removes message.provenance.replay_state whole without parsing
+// its provider-specific contents and marks replay_state_redacted on the event
+// payload. If replay_state is absent or null, raw is returned unchanged.
+func dropReplayState(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return raw, nil
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, err
+	}
+	msgRaw, ok := payload["message"]
+	if !ok {
+		return raw, nil
+	}
+	msgTrimmed := bytes.TrimSpace(msgRaw)
+	if len(msgTrimmed) == 0 || msgTrimmed[0] != '{' {
+		return raw, nil
+	}
+	var message map[string]json.RawMessage
+	if err := json.Unmarshal(msgTrimmed, &message); err != nil {
+		return nil, err
+	}
+	provRaw, ok := message["provenance"]
+	if !ok {
+		return raw, nil
+	}
+	provTrimmed := bytes.TrimSpace(provRaw)
+	if len(provTrimmed) == 0 || provTrimmed[0] != '{' {
+		return raw, nil
+	}
+	var provenance map[string]json.RawMessage
+	if err := json.Unmarshal(provTrimmed, &provenance); err != nil {
+		return nil, err
+	}
+	state, ok := provenance["replay_state"]
+	if !ok {
+		return raw, nil
+	}
+	stateTrimmed := bytes.TrimSpace(state)
+	if len(stateTrimmed) == 0 || bytes.Equal(stateTrimmed, []byte("null")) {
+		return raw, nil
+	}
+	delete(provenance, "replay_state")
+	var err error
+	if message["provenance"], err = json.Marshal(provenance); err != nil {
+		return nil, err
+	}
+	if payload["message"], err = json.Marshal(message); err != nil {
+		return nil, err
+	}
+	payload["replay_state_redacted"] = json.RawMessage("true")
+	return json.Marshal(payload)
 }
 
 // dropPrefixInvalidatedReasoning removes the signed reasoning from an assistant
@@ -277,6 +341,7 @@ func opaqueKey(blockKind string, path []string, key string) bool {
 var schemaKeys = collectSchemaKeys(
 	[]string{"kind", "role", "content", "provenance"},
 	SystemPromptData{}, NullResponseData{}, VerifyReportData{}, PromptAssembledData{}, StepEndData{},
+	ToolActivationData{}, ToolDeactivationData{},
 	MessageData{}, ToolCallData{}, ToolResultData{}, DenialData{}, QualificationData{}, GrantData{},
 	DropData{}, CompactionData{}, MalformedCallData{}, DecodingData{}, OverflowData{},
 	FrameData{}, NoticeData{}, llm.ToolSchema{},

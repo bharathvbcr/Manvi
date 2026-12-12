@@ -77,9 +77,15 @@ func TestStateRoundTripsThroughJSON(t *testing.T) {
 
 	// Drive the balance flow far enough to populate Outputs.
 	s := started
+	if raw, err := json.Marshal(s); err != nil || strings.Contains(string(raw), `"dispatch_seq"`) {
+		t.Fatalf("expected dispatch_seq omitted when zero: %s (%v)", raw, err)
+	}
 	e := observed(s)
 	if s, _, err = Reduce(p, s, e, nil); err != nil {
 		t.Fatal(err)
+	}
+	if s.DispatchSeq != 1 {
+		t.Fatalf("expected DispatchSeq=1 after acting observe, got %d", s.DispatchSeq)
 	}
 	assertRoundTrip(t, "afterObserve", s)
 
@@ -122,6 +128,9 @@ func TestRecoveryStateRoundTripsThroughJSON(t *testing.T) {
 	}
 	if len(s.RecoveryCounts) == 0 {
 		t.Fatalf("recovery counts not populated: %+v", s)
+	}
+	if s.DispatchSeq != 1 {
+		t.Fatalf("expected DispatchSeq=1 after recovery dispatch, got %d", s.DispatchSeq)
 	}
 	assertRoundTrip(t, "afterRecovery", s)
 }

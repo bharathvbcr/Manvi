@@ -44,6 +44,20 @@ func isSafetyPinnedStatus(st StatusKind) bool {
 	return st == StatusBlock || st == StatusGranted || st == StatusDegraded || st == StatusWarn
 }
 
+// isEntryPinned reports whether an entry must remain visible even when its
+// enclosing work capsule is collapsed: safety/error outcomes and resolved
+// approval decisions (which keep StatusNeutral so answered questions are not
+// miscoloured as grants).
+func isEntryPinned(e *Entry) bool {
+	if e == nil || e.absorbed {
+		return false
+	}
+	if e.Event.Kind == ui.KindApprovalDone {
+		return true
+	}
+	return isSafetyPinnedStatus(e.Status())
+}
+
 func isWorkEntry(k ui.Kind) bool {
 	switch k {
 	case ui.KindReasoning, ui.KindToolStart, ui.KindToolResult,
@@ -105,9 +119,10 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 			cap.subagents = append(cap.subagents, ev.Agent)
 		}
 
-		// Pin any entry with a non-routine safety/error outcome so collapsing
-		// can never hide a block, failure, grant, demotion, or unrun check.
-		if !e.absorbed && isSafetyPinnedStatus(e.Status()) {
+		// Pin any entry with a non-routine safety/error outcome or resolved
+		// approval decision so collapsing can never hide a block, failure,
+		// grant, demotion, unrun check, or approval verdict.
+		if isEntryPinned(e) {
 			cap.pinned = append(cap.pinned, i)
 		}
 
@@ -125,7 +140,7 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 			}
 			cap.countTool(ev, e.result != nil && !e.result.Event.IsError)
 		case ui.KindToolResult:
-			// Unpaired tool result (no ToolStart absorbed into it).
+			// Unpaired tool result (no paired ToolStart).
 			if e.call == nil && !e.under {
 				cap.other++
 			}

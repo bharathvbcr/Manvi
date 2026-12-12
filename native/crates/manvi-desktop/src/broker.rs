@@ -34,7 +34,7 @@ struct Session {
     visual_targets: HashMap<String, (VisualMatch, VisualAnchor)>,
     read_only_targets: Vec<Selector>,
     approvals: HashMap<String, String>,
-    actions: HashMap<String, (String, Response)>,
+    actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
 }
 struct Pending {
@@ -341,11 +341,69 @@ fn dispatch(
             "Request ID must be nonempty and bounded",
         ));
     }
-    if pending.len() >= MAX_HELPERS && !matches!(request.op.as_str(), "pause" | "detach") {
+    if pending.len() >= MAX_HELPERS && !matches!(request.op.as_str(), "pause" | "detach" | "cancel")
+    {
         return Err(error(
             "broker_busy",
             "Native helper concurrency limit reached",
         ));
+    }
+    if request.op == "cancel" {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Payload {
+            request_id: String,
+        }
+        let payload: Payload = decode(request.payload.clone())?;
+        if payload.request_id.is_empty() || payload.request_id.len() > 160 {
+            return Err(error(
+                "invalid_id",
+                "Target request ID must be nonempty and bounded",
+            ));
+        }
+        let Some(pending_op) = pending.get(&payload.request_id) else {
+            return Ok(Some(json!({
+                "cancelled": false,
+                "request_id": payload.request_id,
+            })));
+        };
+        let target_op = pending_op.request.op.clone();
+        let target_session_id = pending_op.request.session_id.clone();
+        if !matches!(target_op.as_str(), "probe" | "observe" | "resolve_target") {
+            return Err(error(
+                "cancel_unsupported",
+                "Only read-only helper operations can be cancelled",
+            ));
+        }
+        if target_session_id.is_some() {
+            let session = context(sessions, request)?;
+            if request.session_id != target_session_id
+                || session.pending.as_deref() != Some(payload.request_id.as_str())
+            {
+                return Err(error(
+                    "session_mismatch",
+                    "Target request does not belong to this session",
+                ));
+            }
+            session.pending = None;
+        } else if request.session_id.is_some() {
+            return Err(error(
+                "session_mismatch",
+                "Target request is not scoped to a session",
+            ));
+        }
+        if let Some(mut operation) = pending.remove(&payload.request_id) {
+            terminate(&mut operation.child)?;
+            let response = Response::failure(
+                operation.request.id.clone(),
+                error("cancelled", "Native read-only operation cancelled"),
+            );
+            output(response)?;
+        }
+        return Ok(Some(json!({
+            "cancelled": true,
+            "request_id": payload.request_id,
+        })));
     }
     if request.op == "probe" {
         pending.insert(
@@ -427,9 +485,10 @@ fn dispatch(
                 operation.action_binding,
                 decode::<Action>(operation.request.payload),
             ) {
-                session
-                    .actions
-                    .insert(action.action_id, (binding, response.clone()));
+                session.actions.insert(
+                    (action.action_id, action.recovery_scope),
+                    (binding, response.clone()),
+                );
             }
             output(response)?;
         }
@@ -572,8 +631,9 @@ fn dispatch(
                 .as_deref()
                 .ok_or_else(|| error("session_required", "Session required"))?;
             let binding = action.binding(session_id, &session.run_id, session.epoch)?;
+            let action_key = (action.action_id.clone(), action.recovery_scope.clone());
             if matches!(request.op.as_str(), "act" | "human_act")
-                && let Some((previous, response)) = session.actions.get(&action.action_id)
+                && let Some((previous, response)) = session.actions.get(&action_key)
             {
                 if previous != &binding {
                     return Err(error(
@@ -878,9 +938,10 @@ fn completed(
             if let (Some(binding), Ok(action)) =
                 (operation.action_binding, decode::<Action>(request.payload))
             {
-                session
-                    .actions
-                    .insert(action.action_id, (binding, response.clone()));
+                session.actions.insert(
+                    (action.action_id, action.recovery_scope),
+                    (binding, response.clone()),
+                );
             }
         }
     }
@@ -1499,7 +1560,7 @@ mod tests {
     fn action_id_reuse_after_control_transfer_is_rejected() {
         let (mut sessions, request) = fixture();
         sessions.get_mut("session").unwrap().actions.insert(
-            "action".into(),
+            ("action".into(), None),
             (
                 "different-binding".into(),
                 Response::failure("old", error("cancelled", "cancelled").uncertain()),
@@ -1510,6 +1571,57 @@ mod tests {
                 .unwrap_err()
                 .code,
             "action_id_conflict"
+        );
+    }
+    #[test]
+    fn recovery_scope_partitions_recovery_and_step_action_namespaces() {
+        let (mut sessions, mut request) = fixture();
+        // Record a completed recovery action with recovery_scope = Some("dismiss_overlay:1").
+        sessions.get_mut("session").unwrap().actions.insert(
+            ("action".into(), Some("dismiss_overlay:1".into())),
+            (
+                "recovery-1-binding".into(),
+                Response::success("old-rec-1", json!({"action_id":"action","delivery":"sent"})),
+            ),
+        );
+        // Step action with the same action_id and empty recovery_scope must not hit action_id_conflict.
+        // In fixture(), the target requires approval, so passing dedup reaches approval_required.
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "approval_required"
+        );
+        // A second recovery on the same step with a distinct recovery count must also not conflict.
+        request.payload["recovery_scope"] = json!("dismiss_overlay:2");
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "approval_required"
+        );
+        // Reusing the same (action_id, recovery_scope) with a different binding is still rejected.
+        request.payload["recovery_scope"] = json!("dismiss_overlay:1");
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "action_id_conflict"
+        );
+        // Replaying the exact same (action_id, recovery_scope) with matching binding deduplicates.
+        let action: Action = decode(request.payload.clone()).unwrap();
+        let exact_binding = action.binding("session", "run", 1).unwrap();
+        sessions.get_mut("session").unwrap().actions.insert(
+            ("action".into(), Some("dismiss_overlay:1".into())),
+            (
+                exact_binding,
+                Response::success("old-rec-1", json!({"action_id":"action","delivery":"sent"})),
+            ),
+        );
+        assert!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap()
+                .is_none()
         );
     }
     #[test]
@@ -1555,7 +1667,7 @@ mod tests {
         assert_eq!(response["uncertain_delivery"], true);
         assert!(pending.is_empty());
         assert_eq!(
-            sessions["session"].actions["action"]
+            sessions["session"].actions[&("action".into(), None)]
                 .1
                 .error
                 .as_ref()
@@ -1639,5 +1751,207 @@ mod tests {
         release_idle_lease(&mut lease, &sessions, &HashMap::new());
         assert!(lease.is_none());
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn spawn_blocked_helper() -> SupervisedChild {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "broker::tests::helper_fixture_blocks_until_parent_closes_pipe",
+            ])
+            .env("MANVI_TEST_BLOCK_HELPER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        SupervisedChild::new(child).unwrap()
+    }
+
+    #[test]
+    fn cancel_terminates_readonly_observe_preserves_epoch_rejects_act_and_is_idempotent() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        let (mut sessions, mut act_req) = fixture();
+        sessions.get_mut("session").unwrap().paused = true;
+
+        // 1. Running observe worker (even when pending is at MAX_HELPERS) is terminated,
+        //    session.pending is cleared, and epoch/paused/observation stay unchanged.
+        let observe_req = Request {
+            id: "obs-1".into(),
+            op: "observe".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({}),
+        };
+        let mut pending = HashMap::from([(
+            "obs-1".into(),
+            Pending {
+                child: spawn_blocked_helper(),
+                request: observe_req,
+                started: Instant::now(),
+                action_binding: None,
+            },
+        )]);
+        // Fill remaining MAX_HELPERS slots with probe helpers to verify cancel bypasses MAX_HELPERS.
+        for i in 1..MAX_HELPERS {
+            let probe_id = format!("probe-{i}");
+            pending.insert(
+                probe_id.clone(),
+                Pending {
+                    child: spawn_blocked_helper(),
+                    request: Request {
+                        id: probe_id,
+                        op: "probe".into(),
+                        session_id: None,
+                        run_id: None,
+                        epoch: None,
+                        payload: json!({}),
+                    },
+                    started: Instant::now(),
+                    action_binding: None,
+                },
+            );
+        }
+        assert_eq!(pending.len(), MAX_HELPERS);
+        sessions.get_mut("session").unwrap().pending = Some("obs-1".into());
+
+        let (tx, _rx) = mpsc::sync_channel(32);
+
+        // Stale epoch is rejected before touching the running observe helper.
+        let stale_cancel = Request {
+            id: "cancel-stale".into(),
+            op: "cancel".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(99),
+            payload: json!({"request_id": "obs-1"}),
+        };
+        assert_eq!(
+            dispatch(
+                &stale_cancel,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut 0,
+                &mut None,
+            )
+            .unwrap_err()
+            .code,
+            "stale_epoch"
+        );
+        assert!(pending.contains_key("obs-1"));
+        assert_eq!(sessions["session"].pending.as_deref(), Some("obs-1"));
+
+        // Valid cancel terminates observe within 1s, clears session.pending, preserves epoch/paused/observation.
+        let cancel_observe = Request {
+            id: "cancel-obs-1".into(),
+            op: "cancel".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({"request_id": "obs-1"}),
+        };
+        let started = Instant::now();
+        let resp = dispatch(
+            &cancel_observe,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(resp["cancelled"], true);
+        assert_eq!(resp["request_id"], "obs-1");
+        assert!(!pending.contains_key("obs-1"));
+        assert!(sessions["session"].pending.is_none());
+        assert_eq!(sessions["session"].epoch, 1);
+        assert!(sessions["session"].paused);
+        assert!(sessions["session"].observation.is_some());
+
+        // 2. Cancelling an already finished/absent request_id succeeds idempotently.
+        let cancel_again = Request {
+            id: "cancel-obs-1-again".into(),
+            op: "cancel".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({"request_id": "obs-1"}),
+        };
+        let idem = dispatch(
+            &cancel_again,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(idem["cancelled"], false);
+        assert_eq!(idem["request_id"], "obs-1");
+
+        // 3. Cancelling a non-session-scoped probe helper succeeds.
+        let cancel_probe = Request {
+            id: "cancel-probe-1".into(),
+            op: "cancel".into(),
+            session_id: None,
+            run_id: None,
+            epoch: None,
+            payload: json!({"request_id": "probe-1"}),
+        };
+        let probe_resp = dispatch(
+            &cancel_probe,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(probe_resp["cancelled"], true);
+        assert!(!pending.contains_key("probe-1"));
+
+        // 4. Cancelling a mutative act helper is rejected and leaves it pending.
+        act_req.id = "act-1".into();
+        pending.insert(
+            "act-1".into(),
+            Pending {
+                child: spawn_blocked_helper(),
+                request: act_req,
+                started: Instant::now(),
+                action_binding: Some("binding".into()),
+            },
+        );
+        sessions.get_mut("session").unwrap().pending = Some("act-1".into());
+        let cancel_act = Request {
+            id: "cancel-act-1".into(),
+            op: "cancel".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({"request_id": "act-1"}),
+        };
+        assert_eq!(
+            dispatch(
+                &cancel_act,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut 0,
+                &mut None,
+            )
+            .unwrap_err()
+            .code,
+            "cancel_unsupported"
+        );
+        assert!(pending.contains_key("act-1"));
+        assert_eq!(sessions["session"].pending.as_deref(), Some("act-1"));
+
+        // Clean up remaining helper processes.
+        pending.clear();
     }
 }

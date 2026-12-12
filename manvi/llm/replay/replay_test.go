@@ -4,13 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 // This package had no test file. Its playback half was exercised second-hand by
@@ -390,5 +397,555 @@ func TestSaveReportsAPathItCannotWrite(t *testing.T) {
 	rec := NewRecord(&scripted{})
 	if err := rec.Save(filepath.Join(t.TempDir(), "no-such-dir", "f.json")); err == nil {
 		t.Error("Save into a directory that does not exist reported success")
+	}
+}
+
+// richProvider implements all six optional provider contracts and returns a
+// stream implementing budget.UsageReporter, optionally routing attempts through
+// transport.Client so budget.Provider admission gating is exercised end to end.
+type richProvider struct {
+	name          string
+	capability    llm.Capability
+	attemptGated  bool
+	prices        map[string]budget.Prices
+	unbilledCodes map[int]bool
+	appliedTokens int
+	maxSearches   int
+	replayable    func(fromModel, toModel string) bool
+	client        *transport.Client
+	turns         []Turn
+	at            int
+	partialUsage  llm.Usage
+	hasPartial    bool
+	streamErr     error
+	streamFn      func(ctx context.Context, req llm.Request) (llm.Stream, error)
+	streamCalls   atomic.Int32
+}
+
+func (p *richProvider) Name() string {
+	if p.name != "" {
+		return p.name
+	}
+	return "rich"
+}
+
+func (p *richProvider) Capability(model string) (llm.Capability, bool) {
+	if model != p.capability.Model {
+		return llm.Capability{}, false
+	}
+	return p.capability, true
+}
+
+func (p *richProvider) AttemptGateSupported() bool { return p.attemptGated }
+
+func (p *richProvider) PriceOf(model string) (budget.Prices, bool) {
+	pr, ok := p.prices[model]
+	return pr, ok
+}
+
+func (p *richProvider) RejectionUnbilled(status int) bool { return p.unbilledCodes[status] }
+
+func (p *richProvider) AppliedMaxTokens(llm.Request) int { return p.appliedTokens }
+
+func (p *richProvider) MaxSearches(llm.Request) int { return p.maxSearches }
+
+func (p *richProvider) ReplayableOn(fromModel, toModel string) bool {
+	if p.replayable != nil {
+		return p.replayable(fromModel, toModel)
+	}
+	return fromModel == toModel
+}
+
+func (p *richProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	p.streamCalls.Add(1)
+	if p.streamFn != nil {
+		return p.streamFn(ctx, req)
+	}
+	if p.client != nil {
+		resp, err := p.client.Post(ctx, "/messages", req)
+		if err != nil {
+			return nil, err
+		}
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}
+	if p.streamErr != nil {
+		return nil, p.streamErr
+	}
+	turn := p.turns[p.at]
+	p.at++
+	return &richStream{
+		scriptedStream: scriptedStream{turn: turn},
+		partialUsage:   p.partialUsage,
+		hasPartial:     p.hasPartial,
+	}, nil
+}
+
+type richStream struct {
+	scriptedStream
+	partialUsage llm.Usage
+	hasPartial   bool
+}
+
+func (s *richStream) UsageSoFar() (llm.Usage, bool) {
+	return s.partialUsage, s.hasPartial
+}
+
+func testPrices() budget.Prices {
+	return budget.Prices{
+		Rates: budget.Rates{
+			Input:      1_000,
+			Output:     2_000,
+			CacheWrite: 1_250,
+			CacheRead:  100,
+		},
+		SearchRequest: 10_000_000,
+	}
+}
+
+func TestRecordForwardsOptionalProviderAndStreamContracts(t *testing.T) {
+	prices := testPrices()
+	live := &richProvider{
+		capability: llm.Capability{
+			Provider:        "rich",
+			Model:           "mock-model",
+			ContextWindow:   32768,
+			MaxOutputTokens: 8192,
+		},
+		attemptGated:  true,
+		prices:        map[string]budget.Prices{"mock-model": prices},
+		unbilledCodes: map[int]bool{http.StatusTooManyRequests: true},
+		appliedTokens: 4096,
+		maxSearches:   3,
+		replayable: func(fromModel, toModel string) bool {
+			return fromModel == "mock-model" && toModel == "mock-model-sibling"
+		},
+		turns:        []Turn{textTurn("ok", llm.StopEndTurn)},
+		partialUsage: llm.Usage{InputTokens: 42},
+		hasPartial:   true,
+	}
+	rec := NewRecord(live)
+
+	if !rec.AttemptGateSupported() {
+		t.Error("AttemptGateSupported() = false, want true")
+	}
+	live.attemptGated = false
+	if rec.AttemptGateSupported() {
+		t.Error("AttemptGateSupported() = true when inner returned false")
+	}
+
+	gotPrices, ok := rec.PriceOf("mock-model")
+	if !ok || gotPrices != prices {
+		t.Errorf("PriceOf(mock-model) = (%+v, %v), want (%+v, true)", gotPrices, ok, prices)
+	}
+	if _, ok := rec.PriceOf("unknown"); ok {
+		t.Error("PriceOf(unknown) = true, want false")
+	}
+
+	if !rec.RejectionUnbilled(http.StatusTooManyRequests) {
+		t.Error("RejectionUnbilled(429) = false, want true")
+	}
+	if rec.RejectionUnbilled(http.StatusInternalServerError) {
+		t.Error("RejectionUnbilled(500) = true, want false")
+	}
+
+	if got := rec.AppliedMaxTokens(ask("hi")); got != 4096 {
+		t.Errorf("AppliedMaxTokens() = %d, want 4096", got)
+	}
+	if got := rec.MaxSearches(ask("hi")); got != 3 {
+		t.Errorf("MaxSearches() = %d, want 3", got)
+	}
+	if !rec.ReplayableOn("mock-model", "mock-model-sibling") {
+		t.Error("ReplayableOn(mock-model, mock-model-sibling) = false, want true")
+	}
+	if rec.ReplayableOn("mock-model", "other") {
+		t.Error("ReplayableOn(mock-model, other) = true, want false")
+	}
+
+	// Verify PrepareHistoryFor honours forwarded ReasoningReplayer through Record.
+	history := []llm.Message{{
+		Role:       llm.RoleAssistant,
+		Provenance: &llm.AssistantProvenance{Provider: "rich", Model: "mock-model"},
+		Content: []llm.ContentBlock{
+			llm.ReasoningBlock{Text: "thought"},
+			llm.TextBlock{Text: "answer"},
+		},
+	}}
+	adapted, drops := llm.PrepareHistoryFor(history, rec, "mock-model-sibling")
+	if len(drops) != 0 || len(adapted[0].Content) != 2 {
+		t.Errorf("PrepareHistoryFor dropped replayable reasoning: drops=%+v content=%+v", drops, adapted[0].Content)
+	}
+
+	s, err := rec.Stream(context.Background(), ask("hi"))
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	reporter, ok := s.(budget.UsageReporter)
+	if !ok {
+		t.Fatalf("recordingStream does not implement budget.UsageReporter")
+	}
+	u, ok := reporter.UsageSoFar()
+	if !ok || u.InputTokens != 42 {
+		t.Errorf("UsageSoFar() = (%+v, %v), want ({InputTokens:42}, true)", u, ok)
+	}
+	drain(t, s)
+	_ = s.Close()
+}
+
+type minimalWithOutputCap struct {
+	scripted
+}
+
+func (m *minimalWithOutputCap) Capability(model string) (llm.Capability, bool) {
+	if model != "mock-model" {
+		return llm.Capability{}, false
+	}
+	return llm.Capability{
+		Provider:        "scripted",
+		Model:           model,
+		ContextWindow:   8192,
+		MaxOutputTokens: 2048,
+	}, true
+}
+
+func TestRecordMinimalProviderFallbacks(t *testing.T) {
+	live := &minimalWithOutputCap{scripted: scripted{turns: []Turn{textTurn("hi", llm.StopEndTurn)}}}
+	rec := NewRecord(live)
+
+	if rec.AttemptGateSupported() {
+		t.Error("AttemptGateSupported() = true for minimal provider, want false")
+	}
+	if _, ok := rec.PriceOf("mock-model"); ok {
+		t.Error("PriceOf() = true for minimal provider, want false")
+	}
+	if rec.RejectionUnbilled(http.StatusTooManyRequests) {
+		t.Error("RejectionUnbilled() = true for minimal provider, want false")
+	}
+	if got := rec.MaxSearches(ask("hi")); got != 0 {
+		t.Errorf("MaxSearches() = %d for minimal provider, want 0", got)
+	}
+	if !rec.ReplayableOn("mock-model", "mock-model") {
+		t.Error("ReplayableOn(same, same) = false for minimal provider, want true")
+	}
+	if rec.ReplayableOn("mock-model", "other") {
+		t.Error("ReplayableOn(a, b) = true for minimal provider, want false")
+	}
+
+	reqWithMax := ask("hi")
+	reqWithMax.MaxTokens = 512
+	if got := rec.AppliedMaxTokens(reqWithMax); got != 512 {
+		t.Errorf("AppliedMaxTokens(MaxTokens=512) = %d, want 512", got)
+	}
+	if got := rec.AppliedMaxTokens(ask("hi")); got != 2048 {
+		t.Errorf("AppliedMaxTokens(MaxTokens=0) = %d, want Capability.MaxOutputTokens (2048)", got)
+	}
+	if got := rec.AppliedMaxTokens(llm.Request{Model: "unknown"}); got != 0 {
+		t.Errorf("AppliedMaxTokens(unknown) = %d, want 0", got)
+	}
+	// AppliedMaxTokens must query inner.Capability directly without mutating fixture.Capabilities.
+	if caps := rec.Fixture().Capabilities; len(caps) != 0 {
+		t.Errorf("AppliedMaxTokens polluted Fixture().Capabilities: %+v", caps)
+	}
+
+	s, err := rec.Stream(context.Background(), ask("hi"))
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	reporter, ok := s.(budget.UsageReporter)
+	if !ok {
+		t.Fatalf("stream %T does not implement budget.UsageReporter", s)
+	}
+	if u, ok := reporter.UsageSoFar(); ok || u != (llm.Usage{}) {
+		t.Errorf("UsageSoFar() = (%+v, %v) for minimal stream, want zero/false", u, ok)
+	}
+	drain(t, s)
+	_ = s.Close()
+}
+
+func TestRecordWorksWithBudgetProviderInBothOrders(t *testing.T) {
+	prices := testPrices()
+
+	t.Run("budget_wraps_record", func(t *testing.T) {
+		var attempts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client := transport.New("rich", server.URL, nil)
+		live := &richProvider{
+			capability: llm.Capability{
+				Provider:        "rich",
+				Model:           "mock-model",
+				ContextWindow:   32768,
+				MaxOutputTokens: 8192,
+			},
+			attemptGated:  true,
+			prices:        map[string]budget.Prices{"mock-model": prices},
+			unbilledCodes: map[int]bool{http.StatusTooManyRequests: true},
+			appliedTokens: 1024,
+			maxSearches:   1,
+			client:        client,
+			turns: []Turn{
+				textTurn("first", llm.StopEndTurn),
+				textTurn("aborted", llm.StopEndTurn),
+			},
+			partialUsage: llm.Usage{InputTokens: 100},
+			hasPartial:   true,
+		}
+		rec := NewRecord(live)
+		ledger, err := budget.Open(context.Background(), filepath.Join(t.TempDir(), "ledger.json"), 1_000_000_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bp := &budget.Provider{Inner: rec, Ledger: ledger}
+
+		// Turn 1: 429 (unbilled, released) followed by 200 OK (settled).
+		s, err := bp.Stream(context.Background(), ask("hello"))
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		drain(t, s)
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		snap, err := ledger.Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantCost := int64(11*1_000 + 22*2_000)
+		if snap.Settled != 1 || snap.SpentNanoUSD != wantCost || snap.RetainedAttempts != 0 || len(snap.InFlight) != 0 {
+			t.Fatalf("after turn 1: snapshot = %+v, want 1 settled (%d), 0 retained (429 unbilled)", snap, wantCost)
+		}
+		if len(rec.Fixture().Turns) != 1 {
+			t.Fatalf("recorded %d turn(s), want 1", len(rec.Fixture().Turns))
+		}
+
+		// Turn 2: closed before Response(), so budgetStream uses UsageSoFar() via recordingStream.
+		s2, err := bp.Stream(context.Background(), ask("cut short"))
+		if err != nil {
+			t.Fatalf("Stream 2: %v", err)
+		}
+		if err := s2.Close(); err != nil {
+			t.Fatalf("Close 2: %v", err)
+		}
+		snap2, err := ledger.Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// partialBound = 100*1000 (prompt) + 1024*2000 (appliedTokens) + 1*10_000_000 (search) = 12_148_000.
+		wantPartialBound := int64(100*1_000 + 1024*2_000 + 10_000_000)
+		if snap2.RetainedAttempts != 1 || snap2.RetainedNanoUSD != wantPartialBound {
+			t.Fatalf("after aborted turn 2: retained=%d (%d nano-USD), want 1 (%d nano-USD from partial UsageSoFar)",
+				snap2.RetainedAttempts, snap2.RetainedNanoUSD, wantPartialBound)
+		}
+	})
+
+	t.Run("record_wraps_budget", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client := transport.New("rich", server.URL, nil)
+		live := &richProvider{
+			capability: llm.Capability{
+				Provider:        "rich",
+				Model:           "mock-model",
+				ContextWindow:   32768,
+				MaxOutputTokens: 8192,
+			},
+			attemptGated:  true,
+			prices:        map[string]budget.Prices{"mock-model": prices},
+			appliedTokens: 1024,
+			replayable: func(fromModel, toModel string) bool {
+				return fromModel == "mock-model" && toModel == "mock-model-sibling"
+			},
+			client: client,
+			turns: []Turn{
+				textTurn("ok", llm.StopEndTurn),
+				textTurn("canceled-before-response", llm.StopEndTurn),
+			},
+			partialUsage: llm.Usage{InputTokens: 100},
+			hasPartial:   true,
+		}
+		ledger, err := budget.Open(context.Background(), filepath.Join(t.TempDir(), "ledger.json"), 1_000_000_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bp := &budget.Provider{Inner: live, Ledger: ledger}
+		rec := NewRecord(bp)
+
+		if gotPrices, ok := rec.PriceOf("mock-model"); !ok || gotPrices != prices {
+			t.Fatalf("Record(budget.Provider).PriceOf = (%+v, %v), want (%+v, true)", gotPrices, ok, prices)
+		}
+		if !rec.ReplayableOn("mock-model", "mock-model-sibling") {
+			t.Fatal("Record(budget.Provider).ReplayableOn did not forward inner rule")
+		}
+
+		// Normal turn settles ledger and records turn.
+		s, err := rec.Stream(context.Background(), ask("hello"))
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		drain(t, s)
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if len(rec.Fixture().Turns) != 1 {
+			t.Fatalf("recorded %d turn(s), want 1", len(rec.Fixture().Turns))
+		}
+
+		// Canceled before Response(): recordingStream calls inner budgetStream.Response()
+		// first so the ledger reconciles its reservation without recording a turn.
+		ctx, cancel := context.WithCancel(context.Background())
+		s2, err := rec.Stream(ctx, ask("cancel me"))
+		if err != nil {
+			t.Fatalf("Stream 2: %v", err)
+		}
+		for {
+			_, err := s2.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next 2: %v", err)
+			}
+		}
+		cancel()
+		if _, err := s2.Response(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Response after cancel = %v, want context.Canceled", err)
+		}
+		snap, err := ledger.Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.InFlight) != 0 || snap.RetainedAttempts != 1 {
+			t.Fatalf("after canceled Response: snapshot = %+v, want reservation reconciled (0 in-flight, 1 retained)", snap)
+		}
+		if len(rec.Fixture().Turns) != 1 {
+			t.Fatalf("canceled Response recorded a turn: %+v", rec.Fixture().Turns)
+		}
+	})
+}
+
+func TestRecordSkipsCancellationAndRefusesToSettleCanceledStream(t *testing.T) {
+	t.Run("pre_canceled_context_does_not_call_inner_or_record", func(t *testing.T) {
+		live := &richProvider{
+			turns: []Turn{textTurn("never", llm.StopEndTurn)},
+		}
+		rec := NewRecord(live)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := rec.Stream(ctx, ask("go")); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Stream error = %v, want context.Canceled", err)
+		}
+		if live.streamCalls.Load() != 0 {
+			t.Fatalf("inner Stream called %d time(s) on canceled context, want 0", live.streamCalls.Load())
+		}
+		if len(rec.Fixture().Turns) != 0 {
+			t.Fatalf("canceled Stream recorded turns: %+v", rec.Fixture().Turns)
+		}
+	})
+
+	t.Run("cancellation_and_deadline_errors_during_stream_are_not_recorded", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "canceled", err: fmt.Errorf("aborted: %w", context.Canceled)},
+			{name: "deadline_exceeded", err: fmt.Errorf("timed out: %w", context.DeadlineExceeded)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := NewRecord(&scripted{err: tc.err})
+				if _, err := rec.Stream(context.Background(), ask("go")); !errors.Is(err, tc.err) {
+					t.Fatalf("Stream error = %v, want %v", err, tc.err)
+				}
+				if len(rec.Fixture().Turns) != 0 {
+					t.Fatalf("cancellation error %q was recorded: %+v", tc.name, rec.Fixture().Turns)
+				}
+			})
+		}
+
+		// Also verify when ctx is canceled during inner.Stream and inner returns a non-context error.
+		ctx, cancel := context.WithCancel(context.Background())
+		live := &richProvider{
+			streamFn: func(context.Context, llm.Request) (llm.Stream, error) {
+				cancel()
+				return nil, errors.New("connection reset by peer")
+			},
+		}
+		rec := NewRecord(live)
+		if _, err := rec.Stream(ctx, ask("go")); err == nil {
+			t.Fatal("expected error from canceled Stream")
+		}
+		if len(rec.Fixture().Turns) != 0 {
+			t.Fatalf("error during canceled context was recorded: %+v", rec.Fixture().Turns)
+		}
+	})
+
+	t.Run("canceled_recording_stream_refuses_to_settle_or_record", func(t *testing.T) {
+		live := &scripted{turns: []Turn{textTurn("done", llm.StopEndTurn)}}
+		rec := NewRecord(live)
+		ctx, cancel := context.WithCancel(context.Background())
+		s, err := rec.Stream(ctx, ask("go"))
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		for {
+			_, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+		}
+		cancel()
+		if _, err := s.Response(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Response after cancel = %v, want context.Canceled", err)
+		}
+		if len(rec.Fixture().Turns) != 0 {
+			t.Fatalf("canceled stream recorded a turn: %+v", rec.Fixture().Turns)
+		}
+	})
+}
+
+func TestRecordCapabilityClonesEffortLevels(t *testing.T) {
+	innerLevels := []string{"low", "medium", "high"}
+	live := &richProvider{
+		capability: llm.Capability{
+			Provider:        "rich",
+			Model:           "mock-model",
+			ContextWindow:   8192,
+			MaxOutputTokens: 2048,
+			EffortLevels:    innerLevels,
+		},
+	}
+	rec := NewRecord(live)
+
+	got, ok := rec.Capability("mock-model")
+	if !ok {
+		t.Fatal("Capability(mock-model) = false, want true")
+	}
+	// Mutating the returned slice must not affect inner provider or recorded fixture.
+	got.EffortLevels[0] = "caller-mutated"
+	// Mutating the inner provider's slice must not affect the recorded fixture either.
+	innerLevels[1] = "inner-mutated"
+
+	fixture := rec.Fixture()
+	if len(fixture.Capabilities) != 1 {
+		t.Fatalf("recorded %d capabilities, want 1", len(fixture.Capabilities))
+	}
+	want := []string{"low", "medium", "high"}
+	if !slices.Equal(fixture.Capabilities[0].EffortLevels, want) {
+		t.Errorf("Fixture().Capabilities[0].EffortLevels = %v, want %v", fixture.Capabilities[0].EffortLevels, want)
 	}
 }

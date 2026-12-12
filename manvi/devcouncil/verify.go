@@ -2,6 +2,8 @@ package devcouncil
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"slices"
@@ -90,12 +92,31 @@ func (r *Report) BlockingCount() int {
 // ran and found nothing" and "these checks did not run", and a caller reading
 // `passed: true` has to be able to tell which it is holding.
 func (r *Registry) report(ctx context.Context) (*Report, error) {
-	task, err := r.currentTask(ctx)
+	state := r.sessionFor(ctx).State()
+	if err := held(state); err != nil {
+		return nil, err
+	}
+	diff, diffNotes, err := gitDiff(ctx, r.deps.Root)
 	if err != nil {
 		return nil, err
 	}
+	report, err := r.reportWithDiff(ctx, diff, diffNotes)
+	if err != nil {
+		return nil, err
+	}
+	key := verifyCacheKey{
+		taskID:     state.TaskID,
+		leaseToken: state.Token,
+		revision:   r.verifyRevision(ctx),
+		diffDigest: verifyDiffDigest(diff, diffNotes),
+	}
+	r.verifyCache.set(key, report)
+	return report, nil
+}
 
-	diff, diffNotes, err := gitDiff(ctx, r.deps.Root)
+func (r *Registry) reportWithDiff(ctx context.Context, diff string, diffNotes []string) (*Report, error) {
+	r.verifyReportRuns.Add(1)
+	task, err := r.currentTask(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -290,6 +311,17 @@ func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, 
 	}
 	if coverage == "" {
 		degraded = append(degraded, coverageUnmeasuredNote)
+	}
+	stubDegraded, binaryScanDegraded := SplitDegraded(result.StubASTDegraded)
+	if len(stubDegraded) > 0 {
+		degraded = append(degraded, fmt.Sprintf(
+			"stub_detection: syntax tree could not analyse %d file(s), so weaker line checks ran instead: %s",
+			len(stubDegraded), strings.Join(stubDegraded, "; ")))
+	}
+	if len(binaryScanDegraded) > 0 {
+		degraded = append(degraded, fmt.Sprintf(
+			"secret_scan: did not read %d binary file(s), so they have not been scanned for credentials: %s",
+			len(binaryScanDegraded), strings.Join(binaryScanDegraded, "; ")))
 	}
 
 	// Every gate dcverify ran is reported, and no setting here changes that.
@@ -1071,6 +1103,117 @@ func (r *Registry) getDiff(ctx context.Context, call tools.Call) tools.Result {
 	return ok(out)
 }
 
+const verifyCacheTTL = 30 * time.Second
+
+type verifyCacheKey struct {
+	taskID     string
+	leaseToken string
+	revision   string
+	diffDigest string
+}
+
+type verifyCacheEntry struct {
+	key       verifyCacheKey
+	report    *Report
+	expiresAt time.Time
+}
+
+type verifyReportCache struct {
+	mu      sync.Mutex
+	entries map[string]verifyCacheEntry
+	now     func() time.Time
+}
+
+func (c *verifyReportCache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *verifyReportCache) get(key verifyCacheKey) (*Report, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return nil, false
+	}
+	entry, ok := c.entries[key.leaseToken]
+	if !ok || entry.key != key || c.clock().After(entry.expiresAt) {
+		return nil, false
+	}
+	return entry.report, true
+}
+
+func (c *verifyReportCache) set(key verifyCacheKey, report *Report) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]verifyCacheEntry)
+	}
+	if len(c.entries) >= 32 {
+		clear(c.entries)
+	}
+	c.entries[key.leaseToken] = verifyCacheEntry{
+		key:       key,
+		report:    report,
+		expiresAt: c.clock().Add(verifyCacheTTL),
+	}
+}
+
+func (c *verifyReportCache) invalidate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+}
+
+func (r *Registry) invalidateVerifyCache() {
+	r.verifyCache.invalidate()
+}
+
+func (r *Registry) verifyRevision(ctx context.Context) string {
+	out, err := runGit(ctx, r.deps.Root, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+func verifyDiffDigest(diff string, notes []string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(diff))
+	for _, note := range notes {
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(note))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (r *Registry) cachedReport(ctx context.Context) (*Report, error) {
+	state := r.sessionFor(ctx).State()
+	if state.TaskID == "" || state.Token == "" {
+		return r.report(ctx)
+	}
+	diff, diffNotes, err := gitDiff(ctx, r.deps.Root)
+	if err != nil {
+		return nil, err
+	}
+	key := verifyCacheKey{
+		taskID:     state.TaskID,
+		leaseToken: state.Token,
+		revision:   r.verifyRevision(ctx),
+		diffDigest: verifyDiffDigest(diff, diffNotes),
+	}
+	if cached, ok := r.verifyCache.get(key); ok {
+		return cached, nil
+	}
+	report, err := r.reportWithDiff(ctx, diff, diffNotes)
+	if err != nil {
+		return nil, err
+	}
+	r.verifyCache.set(key, report)
+	return report, nil
+}
+
 func (r *Registry) verify(ctx context.Context, call tools.Call) tools.Result {
 	report, err := r.report(ctx)
 	if err != nil {
@@ -1080,7 +1223,7 @@ func (r *Registry) verify(ctx context.Context, call tools.Call) tools.Result {
 }
 
 func (r *Registry) getGaps(ctx context.Context, call tools.Call) tools.Result {
-	report, err := r.report(ctx)
+	report, err := r.cachedReport(ctx)
 	if err != nil {
 		return unavailable("gaps", err)
 	}
@@ -1091,7 +1234,7 @@ func (r *Registry) getGaps(ctx context.Context, call tools.Call) tools.Result {
 }
 
 func (r *Registry) getNextActions(ctx context.Context, call tools.Call) tools.Result {
-	report, err := r.report(ctx)
+	report, err := r.cachedReport(ctx)
 	if err != nil {
 		return unavailable("next actions", err)
 	}

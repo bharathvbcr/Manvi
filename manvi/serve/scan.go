@@ -1,7 +1,6 @@
 package serve
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -233,15 +232,7 @@ func (v ScanView) clone() ScanView {
 }
 
 func scanStrict(raw json.RawMessage, into any) *Error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(into); err != nil {
-		return badRequest("scan params: %v", err)
-	}
-	if dec.More() {
-		return badRequest("scan params: trailing data")
-	}
-	return nil
+	return decodeParams(raw, "scan", into)
 }
 
 var scanRevision = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@^~{}-]{0,199}$`)
@@ -347,7 +338,7 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return nil, &Error{Code: ErrBusy, Message: "the scan runner is shutting down", Retryable: true}
+		return nil, &Error{Code: ErrBusy, Message: "the scan runner is shutting down", Retryable: false}
 	}
 	if job := r.active[root]; job != nil {
 		defer r.mu.Unlock()
@@ -418,6 +409,16 @@ func (r *ScanRunner) Cancel(raw json.RawMessage) (any, *Error) {
 	r.mu.Unlock()
 	job.cancel()
 	return view, nil
+}
+
+// ActiveCount is how many scans are currently running or stopping.
+func (r *ScanRunner) ActiveCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.active) + r.stopping
 }
 
 // Close cancels every scan and waits for them, bounded.

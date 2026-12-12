@@ -70,7 +70,7 @@ func TestAnOrdinaryToolCallIsNotChargedIntoRefusal(t *testing.T) {
 
 	for i := 0; i < 8; i++ {
 		s.applyToolCalls([]wireToolCall{{
-			Index: i,
+			Index: wireIndex(i),
 			ID:    fmt.Sprintf("call_%d", i),
 			Function: wireCallFunc{
 				Name:      "read_file",

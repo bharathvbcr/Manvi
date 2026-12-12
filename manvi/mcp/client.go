@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,7 +33,25 @@ type serverError struct {
 }
 
 func (e *serverError) Error() string {
+	if e.rpc == nil {
+		return fmt.Sprintf("mcp: %s returned an unknown error", e.server)
+	}
+	if data := formatRPCErrorData(e.rpc.Data); data != "" {
+		return fmt.Sprintf("mcp: %s returned error: %s (code %d; data: %s)", e.server, e.rpc.Message, e.rpc.Code, data)
+	}
 	return fmt.Sprintf("mcp: %s returned error: %s (code %d)", e.server, e.rpc.Message, e.rpc.Code)
+}
+
+func formatRPCErrorData(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var compact bytes.Buffer
+	if json.Compact(&compact, trimmed) == nil {
+		return truncateForMessage(compact.String())
+	}
+	return truncateForMessage(string(trimmed))
 }
 
 func (e *serverError) Unwrap() error { return e.rpc }
@@ -44,10 +63,11 @@ type ServerConfig struct {
 	Args    []string          `json:"args,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
 	Cwd     string            `json:"cwd,omitempty"`
-	// Timeout is how long a call with no deadline of its own may wait. It
-	// decodes as a time.Duration, which is nanoseconds, so `"timeout": 30` is
-	// thirty nanoseconds; that contract is the owner's to change, and
-	// TimeoutSeconds is the field that says what it means.
+	// Timeout is the upper bound on how long any call to this server may wait,
+	// even when the caller context carries a longer deadline. It decodes as a
+	// time.Duration, which is nanoseconds, so `"timeout": 30` is thirty
+	// nanoseconds; that contract is the owner's to change, and TimeoutSeconds
+	// is the field that says what it means.
 	Timeout time.Duration `json:"timeout,omitempty"`
 	// TimeoutSeconds is Timeout in whole seconds, bounded by maxTimeoutSeconds
 	// and covered by the authorization fingerprint. It applies when Timeout is
@@ -130,6 +150,9 @@ type Client struct {
 	coalesceKey   string
 	coalesceCount int
 	errMu         sync.Mutex
+
+	toolsMu     sync.RWMutex
+	cachedTools map[string]Tool
 }
 
 const (
@@ -143,9 +166,10 @@ const (
 	// skipped — with a diagnostic saying so — and draining continues, because a
 	// stderr reader that stops is a child that blocks in write(2).
 	maxStderrLine = 1 << 20
-	// defaultCallTimeout applies to calls made on a context with no deadline.
-	// An unbounded wait on a wedged server freezes the whole tool surface;
-	// operators who need longer set Timeout in the server config.
+	// defaultCallTimeout is the default upper bound on every call when neither
+	// Timeout nor TimeoutSeconds is configured. An unbounded wait on a wedged
+	// server freezes the whole tool surface; operators who need longer set
+	// Timeout or TimeoutSeconds in the server config.
 	defaultCallTimeout = 120 * time.Second
 	// writeTimeout bounds how long a stdin write may block. A child that
 	// stopped draining its stdin while its stdout stays alive would otherwise
@@ -807,13 +831,16 @@ func (c *Client) answerServerFrame(line []byte, method string) {
 		} `json:"params"`
 	}
 	if json.Unmarshal(line, &probe) != nil || len(probe.ID) == 0 || string(probe.ID) == "null" {
-		if method == "notifications/cancelled" {
+		switch method {
+		case "notifications/cancelled":
 			// The server abandoned a request it issued, in its own id space, so
 			// it says nothing about any Call of ours and is never matched
 			// against pending ids; the spec asks only that the reason be logged.
 			c.recordCoalesced("inbound-cancelled", fmt.Sprintf("server %s cancelled its request %q: %q",
 				c.Name(), truncateTo(strings.TrimSpace(string(probe.Params.RequestID)), unroutablePreview),
 				truncateTo(strings.TrimSpace(probe.Params.Reason), unroutablePreview)))
+		case "notifications/tools/list_changed":
+			c.clearToolCache()
 		}
 		return
 	}
@@ -950,16 +977,14 @@ func renderID(v any) string {
 
 // Call performs a synchronous JSON-RPC request/response roundtrip.
 //
-// A caller context without a deadline is bounded by cfg.Timeout, or
-// defaultCallTimeout when that is unset: an unbounded wait on a wedged server
-// would freeze the whole tool surface, and nothing in this protocol is worth
-// waiting forever for.
+// Every call is bounded by callCeiling (cfg.Timeout, cfg.TimeoutSeconds, or
+// defaultCallTimeout) as an upper bound, even when the caller context already
+// carries a longer deadline; a shorter caller deadline still fires first.
+// An unbounded wait on a wedged server would freeze the whole tool surface,
+// and nothing in this protocol is worth waiting forever for.
 func (c *Client) Call(ctx context.Context, method string, params any, result any) error {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.callCeiling())
-		defer cancel()
-	}
+	ctx, cancel := c.withCallCeiling(ctx)
+	defer cancel()
 
 	id, respCh, err := c.send(ctx, method, params)
 	if err != nil {
@@ -1005,7 +1030,7 @@ func (c *Client) claimedReply(method string, respCh chan *Response, result any) 
 	return c.replyResult(method, resp, ok, result)
 }
 
-// callCeiling is the bound on a wait whose caller set none.
+// callCeiling is the upper bound on every call to this server.
 func (c *Client) callCeiling() time.Duration {
 	switch {
 	case c.cfg.Timeout > 0:
@@ -1014,6 +1039,12 @@ func (c *Client) callCeiling() time.Duration {
 		return time.Duration(c.cfg.TimeoutSeconds) * time.Second
 	}
 	return defaultCallTimeout
+}
+
+// withCallCeiling caps ctx at callCeiling, keeping the earlier of any parent
+// deadline and callCeiling.
+func (c *Client) withCallCeiling(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, c.callCeiling())
 }
 
 // send registers a pending entry for a new request and writes it. It is the
@@ -1332,11 +1363,8 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	}
 	c.initMu.Unlock()
 
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.callCeiling())
-		defer cancel()
-	}
+	ctx, cancel := c.withCallCeiling(ctx)
+	defer cancel()
 	select {
 	case <-f.done:
 		return f.res, f.err
@@ -1529,7 +1557,43 @@ func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 		// Third-party text that is shown to a model and a terminal; see hygiene.
 		all[i].Description = hygiene.Escape(all[i].Description)
 	}
+	c.setToolCache(all)
 	return all, nil
+}
+
+// CachedTool returns the cached Tool metadata from the most recent ListTools
+// call on this connection, if available.
+func (c *Client) CachedTool(name string) (Tool, bool) {
+	c.toolsMu.RLock()
+	tool, ok := c.cachedTools[name]
+	c.toolsMu.RUnlock()
+	if !ok {
+		return Tool{}, false
+	}
+	if len(tool.InputSchema) > 0 {
+		tool.InputSchema = append(json.RawMessage(nil), tool.InputSchema...)
+	}
+	return tool, true
+}
+
+func (c *Client) setToolCache(list []Tool) {
+	next := make(map[string]Tool, len(list))
+	for _, t := range list {
+		copied := t
+		if len(t.InputSchema) > 0 {
+			copied.InputSchema = append(json.RawMessage(nil), t.InputSchema...)
+		}
+		next[t.Name] = copied
+	}
+	c.toolsMu.Lock()
+	c.cachedTools = next
+	c.toolsMu.Unlock()
+}
+
+func (c *Client) clearToolCache() {
+	c.toolsMu.Lock()
+	c.cachedTools = nil
+	c.toolsMu.Unlock()
 }
 
 const (
@@ -1596,17 +1660,10 @@ func (c *Client) checkToolListing(list []Tool) error {
 			"the listing was refused rather than truncated", c.Name(), len(list), maxToolsPerServer)
 	}
 	for i, tool := range list {
+		if err := ValidateToolName(tool.Name); err != nil {
+			return fmt.Errorf("mcp: server %s advertised an invalid tool at index %d: %w", c.Name(), i, err)
+		}
 		switch {
-		case tool.Name == "":
-			return fmt.Errorf("mcp: server %s advertised a tool at index %d with no name", c.Name(), i)
-		case len(tool.Name) > maxToolNameLen:
-			return fmt.Errorf("mcp: server %s advertised a tool name of %d bytes, past the %d cap",
-				c.Name(), len(tool.Name), maxToolNameLen)
-		case hasControlChars(tool.Name):
-			// A newline or an escape sequence in a name is not a name. It is
-			// an attempt to forge structure in whatever renders the listing.
-			return fmt.Errorf("mcp: server %s advertised a tool name containing control characters: %q",
-				c.Name(), truncateForMessage(tool.Name))
 		case len(tool.Description) > maxToolDescLen:
 			return fmt.Errorf("mcp: server %s advertised a %d-byte description for tool %q, past the %d cap",
 				c.Name(), len(tool.Description), tool.Name, maxToolDescLen)
@@ -1635,6 +1692,9 @@ func hasControlChars(s string) bool {
 func (c *Client) CallTool(ctx context.Context, name string, arguments map[string]any) (*CallToolResult, error) {
 	if _, err := c.Initialize(ctx); err != nil {
 		return nil, err
+	}
+	if arguments == nil {
+		arguments = map[string]any{}
 	}
 
 	params := CallToolParams{
@@ -1718,6 +1778,7 @@ func (c *Client) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
+	c.clearToolCache()
 
 	// Release a handshake in flight and everybody waiting on it. closed is set
 	// first, so a flight that starts after this read fails in send.

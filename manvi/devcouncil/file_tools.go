@@ -188,6 +188,9 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.Path) == "" {
+		return tools.Errorf("path is required")
+	}
 	if args.Offset < 0 || args.Limit < 0 {
 		return tools.Errorf("offset and limit must not be negative")
 	}
@@ -252,7 +255,7 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 			return result
 		}
 		sum := sha256.Sum256(data)
-		if _, inView := tools.ViewFrom(ctx); inView {
+		if _, inView := tools.ViewFrom(ctx); inView || tools.DeferredShown(ctx) {
 			result.OnShown = func() { r.inspected.mark(rel, sum) }
 		} else {
 			r.inspected.mark(rel, sum)
@@ -335,12 +338,19 @@ var afterCreatedCheck = func() {}
 
 func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
+		Path    string  `json:"path"`
+		Content *string `json:"content"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.Path) == "" {
+		return tools.Errorf("path is required")
+	}
+	if args.Content == nil {
+		return tools.Errorf("content is required")
+	}
+	content := *args.Content
 
 	// The lease is checked against the store on every write, not once at
 	// checkout. A lease can expire mid-turn, and a write authorised by a lease
@@ -408,7 +418,7 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 		return tools.Errorf("%v", err)
 	}
 	if pinned != nil {
-		if err := pinned.Write([]byte(args.Content), 0o644); err != nil {
+		if err := pinned.Write([]byte(content), 0o644); err != nil {
 			return writeFailure(decision.Target, "writing "+args.Path, err)
 		}
 	} else {
@@ -418,7 +428,7 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			return tools.Errorf("creating directory for %s: %v", args.Path, err)
 		}
-		if err := writeUnpinned(full, []byte(args.Content)); err != nil {
+		if err := writeUnpinned(full, []byte(content)); err != nil {
 			return writeFailure(decision.Target, "writing "+args.Path, err)
 		}
 	}
@@ -428,10 +438,10 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 	// because none of them changed a file and a checker handed a path that was
 	// never written would report on the wrong thing — or, worse, report a pass
 	// for a write the gate refused.
-	r.inspected.mark(normalized, sha256.Sum256([]byte(args.Content)))
+	r.inspected.mark(normalized, sha256.Sum256([]byte(content)))
 	result := annotate(
 		tools.Result{
-			Text:  fmt.Sprintf("wrote %s (%d bytes)", decision.Target, len(args.Content)),
+			Text:  fmt.Sprintf("wrote %s (%d bytes)", decision.Target, len(content)),
 			Wrote: []string{decision.Target},
 		},
 		decision)
@@ -482,6 +492,19 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 	if refusal != nil {
 		return *refusal
 	}
+	// Delete is pinned BEFORE policy evaluation and before any approval prompt,
+	// matching writeFile and patchFile: a directory or leaf swapped while the
+	// prompt sits open must void the removal rather than unlinking whatever the
+	// swapped path now resolves to.
+	normalizedDelete, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
+	var pinned *pinnedTarget
+	if !outside {
+		var err error
+		pinned, err = pinForOp(r.deps.Root, normalizedDelete, "remove")
+		if err != nil {
+			return tools.Errorf("%v", err)
+		}
+	}
 	decision, err := r.deps.Gate.EvaluateWrite(args.Path, task, dc.OpDelete)
 	if err != nil {
 		return unavailable("policy decision", err)
@@ -494,14 +517,8 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		decision = escalated
 	}
 
-	// Delete is pinned like write: a directory swapped to an escaping symlink
-	// between evaluation and unlink would otherwise delete wherever the link
-	// points. The pin happens after escalation here — unlink has no
-	// deliberation payload — so the residual race is only the microsecond
-	// between pin and syscall, not the whole approval window.
-	normalizedDelete, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
-	if !outside {
-		if err := RemovePinned(r.deps.Root, normalizedDelete); err != nil {
+	if pinned != nil {
+		if err := pinned.Remove(); err != nil {
 			return tools.Errorf("%v", err)
 		}
 		// A path that comes back is a new file the agent has not read, and the
@@ -853,6 +870,10 @@ const (
 	grepMaxSubsearches = 512
 	// grepRefusalWorkers bounds the pool that judges candidate files.
 	grepRefusalWorkers = 8
+	// grepSubsearchWorkers bounds how many partitioned dcgrep child processes
+	// one search runs at once. Even with batchConcurrency = 4 concurrent
+	// devcouncil_grep calls, peak child processes stay bounded at 32.
+	grepSubsearchWorkers = 8
 )
 
 // grepOutcome is a search's answer once every part of the tree the read gate
@@ -1192,12 +1213,13 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 		// Every sub-search echoes the same rule setting, but the engine's
 		// report is kept rather than recomputed: true only if all agree.
 		out.ignoreRules = listing.IgnoreRulesApplied
-		for _, target := range targets {
-			sub := req
-			sub.Path, sub.MaxResults = target, limit
-			res, searchErr := r.deps.Grep.Search(ctx, sub)
-			if searchErr != nil {
-				return nil, nil, nil, searchErr
+		results, searchErr := r.runPartitionedSubsearches(ctx, req, targets, limit)
+		if searchErr != nil {
+			return nil, nil, nil, searchErr
+		}
+		for _, res := range results {
+			if res == nil {
+				continue
 			}
 			out.matches = append(out.matches, keep.keep(res.Matches)...)
 			out.truncated = out.truncated || res.Truncated
@@ -1237,6 +1259,77 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 // errTreeMovedDuringSearch is searchAttempt's report that the engine walked
 // more files than the listing held; searchUnrefused runs the attempt again.
 var errTreeMovedDuringSearch = errors.New("the engine walked a file the listing did not hold")
+
+// runPartitionedSubsearches executes independent dcgrep subsearches across
+// targets using a bounded worker pool. Each worker writes only its own result
+// slot so callers can fold results deterministically in target order. The first
+// error (or parent context cancellation) cancels all queued and in-flight
+// subsearches, and the call waits for every worker and child process to exit
+// before returning. Remaining targets are never short-circuited when matches
+// reach limit because the walked-file check requires complete counts across
+// every target.
+func (r *Registry) runPartitionedSubsearches(
+	ctx context.Context,
+	req dcgrep.Request,
+	targets []string,
+	limit int,
+) ([]*dcgrep.Result, error) {
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	subCtx, cancelSub := context.WithCancel(ctx)
+	defer cancelSub()
+
+	results := make([]*dcgrep.Result, len(targets))
+	next := make(chan int)
+	var errOnce sync.Once
+	var firstErr error
+	var wg sync.WaitGroup
+
+	workers := min(grepSubsearchWorkers, len(targets))
+	for range workers {
+		wg.Go(func() {
+			for i := range next {
+				if subCtx.Err() != nil {
+					return
+				}
+				sub := req
+				sub.Path, sub.MaxResults = targets[i], limit
+				res, searchErr := r.deps.Grep.Search(subCtx, sub)
+				if searchErr != nil {
+					errOnce.Do(func() {
+						firstErr = searchErr
+						cancelSub()
+					})
+					return
+				}
+				results[i] = res
+			}
+		})
+	}
+
+feed:
+	for i := range targets {
+		if subCtx.Err() != nil {
+			break feed
+		}
+		select {
+		case next <- i:
+		case <-subCtx.Done():
+			break feed
+		}
+	}
+	close(next)
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
 
 func addSkipped(dst *dcgrep.Skipped, add dcgrep.Skipped) {
 	dst.TooLarge += add.TooLarge
@@ -1470,12 +1563,12 @@ func searchTargets(scope string, files []string, refused map[string]string) []st
 
 func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Path               string `json:"path"`
-		TargetContent      string `json:"target_content"`
-		ReplacementContent string `json:"replacement_content"`
-		StartLine          int    `json:"start_line,omitempty"`
-		EndLine            int    `json:"end_line,omitempty"`
-		AllowMultiple      bool   `json:"allow_multiple,omitempty"`
+		Path               string  `json:"path"`
+		TargetContent      string  `json:"target_content"`
+		ReplacementContent *string `json:"replacement_content"`
+		StartLine          int     `json:"start_line,omitempty"`
+		EndLine            int     `json:"end_line,omitempty"`
+		AllowMultiple      bool    `json:"allow_multiple,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -1486,6 +1579,10 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 	if args.TargetContent == "" {
 		return tools.Errorf("target_content is required")
 	}
+	if args.ReplacementContent == nil {
+		return tools.Errorf("replacement_content is required")
+	}
+	replacementContent := *args.ReplacementContent
 
 	task, refusal := r.authorisingTask(ctx, "patching")
 	if refusal != nil {
@@ -1575,9 +1672,9 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 
 		var replacedChunk string
 		if args.AllowMultiple {
-			replacedChunk = strings.ReplaceAll(chunk, args.TargetContent, args.ReplacementContent)
+			replacedChunk = strings.ReplaceAll(chunk, args.TargetContent, replacementContent)
 		} else {
-			replacedChunk = strings.Replace(chunk, args.TargetContent, args.ReplacementContent, 1)
+			replacedChunk = strings.Replace(chunk, args.TargetContent, replacementContent, 1)
 		}
 
 		var newLines []string
@@ -1600,9 +1697,9 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 		}
 
 		if args.AllowMultiple {
-			content = strings.ReplaceAll(content, args.TargetContent, args.ReplacementContent)
+			content = strings.ReplaceAll(content, args.TargetContent, replacementContent)
 		} else {
-			content = strings.Replace(content, args.TargetContent, args.ReplacementContent, 1)
+			content = strings.Replace(content, args.TargetContent, replacementContent, 1)
 		}
 	}
 

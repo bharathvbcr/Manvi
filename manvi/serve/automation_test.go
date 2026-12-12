@@ -345,16 +345,16 @@ func TestAutomaticControlsRejectPayloadsWithoutOpeningStorage(t *testing.T) {
 	var calls atomic.Int32
 	runner := enhancementTestRunner(t, client, automaticProvider(&calls))
 	for _, op := range []string{"wake", "worker"} {
-		for _, raw := range []string{`[]`, `{"enabled":true}`, `{"x":1,"\u0078":2}`} {
+		for _, raw := range []string{`[]`, `{"x":1,"\u0078":2}`} {
 			response := automaticRequest(t, client, runner, op, raw, "test-model")
 			if response.OK || response.Error == nil || response.Error.Code != "invalid_input" {
 				t.Fatalf("invalid control crossed the boundary: %+v", response)
 			}
 		}
 	}
-	response := automaticRequest(t, client, runner, "worker", "{}", "test-model")
+	response := automaticRequest(t, client, runner, "worker", `{"enabled":true}`, "test-model")
 	if !response.OK || calls.Load() != 0 || !strings.Contains(string(response.Result), `"state":"not_started"`) {
-		t.Fatalf("read-only worker status started work: %+v", response)
+		t.Fatalf("read-only worker status with unknown field failed or started work: %+v", response)
 	}
 	if _, err := os.Stat(client.DB); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("controls opened storage: %v", err)

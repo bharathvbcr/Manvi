@@ -426,14 +426,46 @@ func TestEveryCauseThatCannotConfirmASingleLinkSaysSo(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = root.Close() })
-	saved := nameLinkCount
-	t.Cleanup(func() { nameLinkCount = saved })
-	for i, answer := range []error{unsupported, other} {
-		nameLinkCount = func(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, error) { return 0, false, answer }
-		data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
-		if data != nil || err == nil || errors.Is(err, ErrCannotConfirmSingleLink) != (i == 0) ||
-			errors.Is(err, ErrRefused) || errors.Is(err, ErrUnsupportedFileSystem) {
-			t.Fatalf("a count that answered %v: %v, %v; want ErrCannotConfirmSingleLink only for the unsupported step", answer, data, err)
-		}
+	for _, step := range []struct {
+		name string
+		stub func(answer error) func()
+	}{
+		{
+			name: "nameLinkCount",
+			stub: func(answer error) func() {
+				saved := nameLinkCount
+				nameLinkCount = func(*os.Root, *os.File, fs.FileInfo, string) (uint64, bool, error) { return 0, false, answer }
+				return func() { nameLinkCount = saved }
+			},
+		},
+		{
+			name: "handleStillNamed",
+			stub: func(answer error) func() {
+				saved := checkHandleStillNamed
+				checkHandleStillNamed = func(*os.Root, *os.File, string) (bool, error) { return false, answer }
+				return func() { checkHandleStillNamed = saved }
+			},
+		},
+		{
+			name: "unchangedAcross",
+			stub: func(answer error) func() {
+				saved := checkUnchangedAcross
+				checkUnchangedAcross = func(_, _, _ fs.FileInfo) (bool, error) { return false, answer }
+				return func() { checkUnchangedAcross = saved }
+			},
+		},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			for i, answer := range []error{unsupported, other} {
+				restore := step.stub(answer)
+				t.Cleanup(restore)
+				data, err := ReadFile(root, "entry", ReadOptions{Limit: 1 << 10, SingleLink: true})
+				restore()
+				if data != nil || err == nil || errors.Is(err, ErrCannotConfirmSingleLink) != (i == 0) ||
+					!errors.Is(err, answer) || errors.Is(err, ErrRefused) || errors.Is(err, ErrUnsupportedFileSystem) {
+					t.Fatalf("%s that answered %v: %v, %v; want ErrCannotConfirmSingleLink only for the unsupported step", step.name, answer, data, err)
+				}
+			}
+		})
 	}
 }

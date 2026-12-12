@@ -80,7 +80,8 @@ func TestNoteUnknownIsSortedDistinctAndBounded(t *testing.T) {
 
 func TestRefuseDuplicateIDsRefusesBothOrNeither(t *testing.T) {
 	done := func() CallSettlement { return CallSettlement{Verdict: CallComplete, Arguments: []byte("{}")} }
-	cut := CallSettlement{Verdict: CallCutByLimit}
+	cut := CallSettlement{Verdict: CallCutByLimit, Reason: "cut off by output limit"}
+	bad := CallSettlement{Verdict: CallUnusable, Reason: "incomplete arguments"}
 
 	both := []CallSettlement{done(), done(), done()}
 	RefuseDuplicateIDs([]CallID{"a", "a", "b"}, both)
@@ -91,11 +92,24 @@ func TestRefuseDuplicateIDsRefusesBothOrNeither(t *testing.T) {
 		t.Fatalf("a duplicate is a refusal, not a report: %+v", both[0])
 	}
 
-	// A whole call and a cut call may share an id: only one would dispatch.
-	mixed := []CallSettlement{done(), cut}
-	RefuseDuplicateIDs([]CallID{"a", "a"}, mixed)
-	if mixed[0].Verdict != CallComplete {
-		t.Fatalf("a whole call was refused for sharing an id with a cut one: %+v", mixed[0])
+	// A whole call sharing an id with a cut or unusable sibling must also be
+	// refused, while preserving the sibling's existing verdict and reason.
+	mixedCut := []CallSettlement{done(), cut}
+	RefuseDuplicateIDs([]CallID{"a", "a"}, mixedCut)
+	if mixedCut[0].Verdict != CallUnusable || len(mixedCut[0].Arguments) != 0 || !strings.Contains(mixedCut[0].Reason, "shares id") {
+		t.Fatalf("whole call sharing id with cut sibling was not refused: %+v", mixedCut[0])
+	}
+	if mixedCut[1].Verdict != CallCutByLimit || mixedCut[1].Reason != cut.Reason {
+		t.Fatalf("cut sibling verdict/reason was overwritten: %+v", mixedCut[1])
+	}
+
+	mixedUnusable := []CallSettlement{bad, done()}
+	RefuseDuplicateIDs([]CallID{"a", "a"}, mixedUnusable)
+	if mixedUnusable[0].Verdict != CallUnusable || mixedUnusable[0].Reason != bad.Reason {
+		t.Fatalf("unusable sibling verdict/reason was overwritten: %+v", mixedUnusable[0])
+	}
+	if mixedUnusable[1].Verdict != CallUnusable || len(mixedUnusable[1].Arguments) != 0 || !strings.Contains(mixedUnusable[1].Reason, "shares id") {
+		t.Fatalf("whole call sharing id with unusable sibling was not refused: %+v", mixedUnusable[1])
 	}
 
 	// Blank ids are not duplicates of each other; the wire that tolerates them
