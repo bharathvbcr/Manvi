@@ -757,17 +757,17 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	if err := mgr.Unavailable(); err != nil {
 		return tools.Errorf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
 	}
-	if cached, ok := r.lookupMCPTool(args.ServerName, args.ToolName); ok {
-		if err := validateMCPArguments(cached.InputSchema, toolArgs); err != nil {
-			return tools.Errorf("invalid arguments for MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
-		}
-	}
-
 	// Validate against cached InputSchema before policy gating so invalid calls
-	// fail locally without triggering approval prompts.
+	// fail locally without triggering approval prompts. A live connection's own
+	// listing is authoritative; the registry's index of completed listings
+	// covers a server that is not currently connected.
 	if tool, ok := mgr.CachedTool(args.ServerName, args.ToolName); ok && len(tool.InputSchema) > 0 {
 		if err := mcp.ValidateToolArguments(tool.InputSchema, toolArgs); err != nil {
 			return tools.Errorf("invalid arguments for %s/%s: %v", args.ServerName, args.ToolName, err)
+		}
+	} else if cached, ok := r.lookupMCPTool(args.ServerName, args.ToolName); ok {
+		if err := validateMCPArguments(cached.InputSchema, toolArgs); err != nil {
+			return tools.Errorf("invalid arguments for MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
 		}
 	}
 
