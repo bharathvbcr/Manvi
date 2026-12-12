@@ -23,6 +23,13 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- TUI Inspector below 116 columns: Ctrl+B and `/inspector` used to report
+  "inspector open" while nothing was drawn. From 28 to 115 columns the
+  Inspector now opens as a centered modal overlay (keys, wheel, click and
+  click-away routed to it, Esc or Ctrl+B closes it), below 28 columns the
+  command refuses with a warning notice, and a resize across 116 columns keeps
+  the tab and scroll and never leaves focus on a drawer that is not drawn.
+  Salvaged from closed PR #189.
 - Compaction planning and server-side overflow checks now project history
   through the same read-only wire filters as request assembly (stripping
   non-replayable reasoning blocks, stale reasoning, and uncarried
