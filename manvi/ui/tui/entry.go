@@ -879,9 +879,10 @@ func stamped(l render.Line, stamp string, width int, fill, quiet render.Style) r
 	return l.Pad(width-w, fill).Append(stamp, quiet)
 }
 
-// resultHead names the call a result answers: the call itself when the result
-// came straight after it, otherwise the tool the result says it is from, or
-// nothing when it says none.
+// resultHead names the call a result answers: nothing when the result sits
+// directly under its call (only same-agent decisions between them), otherwise
+// the paired call itself (adjacent or separated by other agents' entries), or
+// the tool the result says it is from.
 func (e *Entry) resultHead(th Theme) render.Line {
 	state := callDone
 	if e.Event.IsError {
