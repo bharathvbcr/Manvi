@@ -322,10 +322,6 @@ type Config struct {
 	// AssertInvariant enables the model-visible-means-logged check before every
 	// dispatch. Mirrors flags.LogModelVisibleAssert.
 	AssertInvariant bool
-	// SerialLookups is what the loop does when consecutive steps each make a
-	// single read-only lookup while devcouncil_batch is offered. Empty means
-	// SerialLookupsRefuse; see agent/batch.go.
-	SerialLookups SerialLookups
 	// Price, when set, prices one response's usage in nano-USD. Nil means the
 	// model has no price table here, and every step is counted as unpriced.
 	//
@@ -373,7 +369,7 @@ type Loop struct {
 	tools   *tools.Registry
 	repeats *repeatTracker
 	// serialLookups counts consecutive steps that each made exactly one
-	// batchable lookup; see nudgeSerialLookups. Per-turn state.
+	// batchable lookup, recorded as passive telemetry in session.Log. Per-turn state.
 	serialLookups int
 	// progress decides whether a step got anywhere. It is rebuilt per turn,
 	// after tool registration, because it reads the registry to learn which
@@ -458,9 +454,6 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	}
 	if cfg.MaxSteps <= 0 {
 		return nil, errors.New("agent: MaxSteps must be positive; an unbounded turn is not a turn")
-	}
-	if !serialLookupModes[cfg.SerialLookups] {
-		return nil, fmt.Errorf("agent: SerialLookups %q is not off, note or refuse", cfg.SerialLookups)
 	}
 
 	plan, err := planEffort(cfg)
@@ -1557,10 +1550,6 @@ type stepTally struct {
 	// observable progress. It is per step rather than per call so a step
 	// that refused three calls climbs one rung, not three.
 	circling bool
-	// serialRefused records that the step's one call was refused for being
-	// another lone lookup. The harness made that call, not the model's
-	// circling, so chargeStep charges it as one step rather than as a stall.
-	serialRefused bool
 }
 
 // dispatchCalls runs one response's tool calls in order, recording each call,
@@ -1578,18 +1567,20 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 			return tally, err
 		}
 
-		result, refused := l.refuseSerialLookup(single)
-		if refused {
-			tally.serialRefused = true
-		} else {
-			result = l.runCall(ctx, out, &tally, call)
-			if single {
-				result = l.noteSerialLookup(result)
-			}
-		}
+		result := l.runCall(ctx, out, &tally, call)
 		out.ToolCalls++
 
 		if err := l.recordCall(out, call, result); err != nil {
+			return tally, err
+		}
+	}
+	if single {
+		l.serialLookups++
+		if _, err := l.log.Append(session.SerialLookupObserved, session.SerialLookupData{
+			Tool:         calls[0].Name,
+			Consecutive:  l.serialLookups,
+			BatchOffered: l.allows(tools.BatchToolName),
+		}); err != nil {
 			return tally, err
 		}
 	}
@@ -1915,11 +1906,6 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 func (l *Loop) chargeStep(out *Outcome, calls int, tally stepTally) {
 	// The step is charged here, before any path that leaves the iteration,
 	// so no route through the loop can take a step without paying for it.
-	if tally.serialRefused && tally.ran == 0 {
-		// The only call was refused by refuseSerialLookup: nothing ran, and
-		// the step is charged like a text-only one, not as waste.
-		calls = 0
-	}
 	cost, noProgress := l.progress.endStep(calls, tally.ran, tally.progressed)
 	out.BudgetSpent += cost
 	if noProgress {

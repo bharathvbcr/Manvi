@@ -39,6 +39,23 @@ type Spec struct {
 	// Lessons names a lessons library. It is recorded in the digest and not yet
 	// loaded into the prompt: there is no retrieval for it in this release.
 	Lessons string `json:"lessons,omitempty"`
+	// PostTurn configures optional end-of-turn verification bounce limits and
+	// a declarative post-turn review skill. Nil uses the default report-only
+	// policy (zero bounces, no automatic critic).
+	PostTurn *PostTurnPolicy `json:"post_turn,omitempty"`
+}
+
+// PostTurnPolicy is declarative post-turn verification policy carried by a
+// harness spec. It only configures bounded bounce limits and names a
+// repository skill to consult; it never grants tools, widens roles, selects a
+// model or tier, or executes commands.
+type PostTurnPolicy struct {
+	// MaxBounces bounds how many times a failing end-of-turn verification may
+	// bounce the turn back to the model. Zero means report-only (no bounces).
+	MaxBounces int `json:"max_bounces,omitempty"`
+	// ReviewSkill optionally names a repository skill that the agent is asked
+	// to load on demand when a post-turn bounce occurs.
+	ReviewSkill string `json:"review_skill,omitempty"`
 }
 
 // Section is one prompt section a spec contributes.
@@ -139,15 +156,19 @@ func forbiddenKeyFindings(raw []byte) []string {
 	}
 	scan("", top)
 	for k, v := range top {
-		if !strings.EqualFold(k, "roles") {
-			continue
-		}
-		var roles []map[string]json.RawMessage
-		if json.Unmarshal(v, &roles) != nil {
-			continue
-		}
-		for i, role := range roles {
-			scan(fmt.Sprintf("roles[%d]: ", i), role)
+		if strings.EqualFold(k, "roles") {
+			var roles []map[string]json.RawMessage
+			if json.Unmarshal(v, &roles) != nil {
+				continue
+			}
+			for i, role := range roles {
+				scan(fmt.Sprintf("roles[%d]: ", i), role)
+			}
+		} else if strings.EqualFold(k, "post_turn") {
+			var pt map[string]json.RawMessage
+			if json.Unmarshal(v, &pt) == nil {
+				scan("post_turn: ", pt)
+			}
 		}
 	}
 	return found
@@ -189,6 +210,11 @@ func refuseInexactKeys(raw []byte) error {
 			}
 		}
 	}
+	if v, ok := top["post_turn"]; ok {
+		if pt, isObj := asObject(v); isObj {
+			check("post_turn: ", pt, reflect.TypeFor[PostTurnPolicy]())
+		}
+	}
 	if len(found) == 0 {
 		return nil
 	}
@@ -223,6 +249,10 @@ func (s Spec) Clone() Spec {
 		c.Roles = append(c.Roles, r)
 	}
 	c.Skills = slices.Clone(s.Skills)
+	if s.PostTurn != nil {
+		pt := *s.PostTurn
+		c.PostTurn = &pt
+	}
 	return c
 }
 
@@ -244,6 +274,10 @@ func (s Spec) normalized() Spec {
 	sort.SliceStable(n.Roles, func(i, j int) bool { return n.Roles[i].Name < n.Roles[j].Name })
 	n.Skills = append([]string(nil), s.Skills...)
 	sort.Strings(n.Skills)
+	if s.PostTurn != nil && (s.PostTurn.MaxBounces != 0 || s.PostTurn.ReviewSkill != "") {
+		pt := *s.PostTurn
+		n.PostTurn = &pt
+	}
 	return n
 }
 

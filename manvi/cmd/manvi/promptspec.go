@@ -11,7 +11,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
-	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
@@ -43,17 +42,11 @@ func harnessFlagDefs() []flags.Def {
 	return append(webSearchFlagDefs(), []flags.Def{{
 		Key: harnessSpecKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
 		Description: "Name of the harness spec this session runs with: extra prompt sections, a skills " +
-			"selection, a lessons library and sub-agent roles, from a spec the process registered or " +
+			"selection, a lessons library, sub-agent roles, and an optional post-turn verification policy " +
+			"(bounce limits and declarative review skill), from a spec the process registered or " +
 			".devcouncil/harness/<name>.json. Empty runs none. A spec cannot set flags, tiers, posture, " +
 			"the verify command, fetch hosts or MCP servers, and cannot widen a role. Operator scope: " +
 			"never read from the repository's config.yaml.",
-	}, {
-		Key: serialLookupsKey, Kind: flags.KindEnum, Default: string(agent.SerialLookupsRefuse),
-		Values:  []string{string(agent.SerialLookupsOff), string(agent.SerialLookupsNote), string(agent.SerialLookupsRefuse)},
-		Mutable: flags.HumanOnly,
-		Description: "What the agent loop does when consecutive steps each make a single read-only lookup while " +
-			"devcouncil_batch is offered: refuse notes the third and refuses the fifth once (sent again, it runs), " +
-			"note only notes every third, off does neither.",
 	}, {
 		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
 		Values: []string{execContainmentOff, execContainmentSecrets}, Mutable: flags.HumanOnly,
@@ -81,9 +74,8 @@ func harnessFlagDefs() []flags.Def {
 	}, {
 		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set, drops the " +
-			"prompt's line about it, and with it the batching rule that harness.serial_lookups enforces. " +
-			"Operator scope: never read from the repository's config.yaml.",
+		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set and drops the " +
+			"prompt's line about it. Operator scope: never read from the repository's config.yaml.",
 	}}...)
 }
 
@@ -108,9 +100,6 @@ func execContainmentMode(reg *flags.Registry) string {
 	}
 	return mode
 }
-
-// serialLookupsKey names the batching rule's mode; see agent.SerialLookups.
-const serialLookupsKey = "harness.serial_lookups"
 
 // The operator's switches over which tool schemas a turn offers. They apply to
 // every provider; the llm.local.* pair they sit beside names the local provider
@@ -141,22 +130,12 @@ func harnessBool(reg *flags.Registry, key string) bool {
 	return err == nil && on
 }
 
-// serialLookupMode is the configured mode. A registry that cannot answer, which
-// only a registry built without harnessFlagDefs can be, gets the default and
-// strictest mode rather than none.
-func serialLookupMode(reg *flags.Registry) agent.SerialLookups {
-	mode, _, err := reg.String(serialLookupsKey)
-	if err != nil {
-		return agent.SerialLookupsRefuse
-	}
-	return agent.SerialLookups(mode)
-}
-
-// specIdentity is what the log records about the spec a prompt carried. Both
-// fields are empty when none was applied, including when one was named and
-// refused: the log describes the prompt that was sent.
+// specIdentity is what the log records about the spec a prompt carried, plus
+// any declarative post-turn verification policy it attached. All fields are
+// empty when none was applied, including when one was named and refused.
 type specIdentity struct {
 	Name, Digest string
+	PostTurn     *harness.PostTurnPolicy
 }
 
 // turnInputs is what the faces hand the per-turn resolution: where repository
@@ -222,7 +201,7 @@ func resolveTurnInputs(ctx context.Context, reg *flags.Registry, in turnInputs, 
 	var id specIdentity
 	var only []string
 	if spec != nil {
-		id = specIdentity{Name: spec.Name, Digest: spec.Digest()}
+		id = specIdentity{Name: spec.Name, Digest: spec.Digest(), PostTurn: spec.PostTurn}
 		opts.SpecSources = spec.Sources()
 		only = spec.Skills
 	}

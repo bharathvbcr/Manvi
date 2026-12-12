@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -1213,7 +1214,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		return errors.New("no model provider is attached to this session")
 	}
 
-	systemPrompt, subRunner, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
+	systemPrompt, postTurn, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
 	if err != nil {
 		return err
 	}
@@ -1226,9 +1227,10 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		maxTokens: tuiMaxTokens(h.reg),
 		maxSteps:  maxSteps(h.reg),
 		check: &sensor{
-			native: s.native, log: s.log, flags: h.reg,
-			runner:  subRunner,
-			roles:   s.native.Roles(),
+			native:  s.native,
+			log:     s.log,
+			flags:   h.reg,
+			policy:  postTurnPolicyFromSpec(postTurn, h.reg),
 			command: operatorVerifyCommand(),
 		},
 	}, turnDeps{
@@ -1237,7 +1239,6 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(h.reg),
-		serialLookups:   serialLookupMode(h.reg),
 		log:             s.log, tools: s.pipeline,
 	})
 	if err != nil {
@@ -1279,9 +1280,9 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 // prepareTurn assembles what one submission's turn runs with — the system
 // prompt, recorded with any fault in its assembly, and the sub-agent runner
 // re-attached to the session's current provider, model and effort — and
-// returns the prompt, the runner and whether the turn is narrowed to the core
-// tools.
-func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, bool, error) {
+// returns the prompt, any spec-configured post-turn policy, and whether the
+// turn is narrowed to the core tools.
+func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *harness.PostTurnPolicy, bool, error) {
 	coreOnly := coreToolsOnly(h.reg, at.provider.Name())
 	dynamic := dynamicToolsEnabled(h.reg, at.provider.Name())
 	s.pipeline.SetDynamicMode(dynamic)
@@ -1336,7 +1337,6 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			meter:           s.subMeter,
 			coreToolsOnly:   coreOnly,
 			assertInvariant: assertInvariant(h.reg),
-			serialLookups:   serialLookupMode(h.reg),
 			systemPrompt:    systemPrompt,
 			// The same sink this session's own events go to, so a child's gate
 			// refusals appear in the transcript that is meant to account for
@@ -1344,7 +1344,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			sink: h.sinkFor(sessionID),
 		})
 	}
-	return systemPrompt, subRunner, coreOnly, nil
+	return systemPrompt, spec.PostTurn, coreOnly, nil
 }
 
 // reportTurn puts a finished turn's spend and outcome in front of the

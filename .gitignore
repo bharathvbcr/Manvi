@@ -5,7 +5,9 @@
 .devmap/
 
 # Local AI coding agents
-.agents/
+.agents/*
+!/.agents/
+!.agents/skills/
 .codex/
 .aider*
 .gemini/
