@@ -1,12 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -211,18 +211,21 @@ func TestBedrockBudgetCapAndSpendLiveJournal(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
-		events := []string{
-			`{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":500,"cache_creation_input_tokens":200,"output_tokens":0}}}`,
-			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Bedrock OK"}}`,
-			`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}}`,
-			`{"type":"message_stop"}`,
-		}
-		for _, ev := range events {
-			env, _ := json.Marshal(map[string]string{
-				"bytes": base64.StdEncoding.EncodeToString([]byte(ev)),
-			})
-			_, _ = w.Write(encodeTestEventStreamFrame(env))
-		}
+		_, _ = w.Write(encodeTestConverseEvent(t, "messageStart", map[string]any{"role": "assistant"}))
+		_, _ = w.Write(encodeTestConverseEvent(t, "contentBlockDelta", map[string]any{
+			"contentBlockIndex": 0,
+			"delta":             map[string]any{"text": "Bedrock OK"},
+		}))
+		_, _ = w.Write(encodeTestConverseEvent(t, "messageStop", map[string]any{"stopReason": "end_turn"}))
+		_, _ = w.Write(encodeTestConverseEvent(t, "metadata", map[string]any{
+			"usage": map[string]any{
+				"inputTokens":           100,
+				"outputTokens":          50,
+				"totalTokens":           150,
+				"cacheReadInputTokens":  500,
+				"cacheWriteInputTokens": 200,
+			},
+		}))
 	}))
 	defer srv.Close()
 
@@ -304,17 +307,24 @@ func TestBedrockBudgetCapAndSpendLiveJournal(t *testing.T) {
 	}
 }
 
-// encodeTestEventStreamFrame encodes a valid AWS EventStream binary frame
-// carrying payload with IEEE CRC32 prelude and message checksums.
-func encodeTestEventStreamFrame(payload []byte) []byte {
-	totalLen := uint32(12 + len(payload) + 4)
-	buf := make([]byte, totalLen)
-	binary.BigEndian.PutUint32(buf[0:4], totalLen)
-	binary.BigEndian.PutUint32(buf[4:8], 0)
-	preludeCRC := crc32.ChecksumIEEE(buf[0:8])
-	binary.BigEndian.PutUint32(buf[8:12], preludeCRC)
-	copy(buf[12:12+len(payload)], payload)
-	msgCRC := crc32.ChecksumIEEE(buf[0 : totalLen-4])
-	binary.BigEndian.PutUint32(buf[totalLen-4:totalLen], msgCRC)
-	return buf
+// encodeTestConverseEvent encodes a valid AWS Bedrock ConverseStream EventStream frame.
+func encodeTestConverseEvent(t *testing.T, eventType string, payload any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal converse event %s: %v", eventType, err)
+	}
+	msg := eventstream.Message{
+		Headers: eventstream.Headers{
+			{Name: ":message-type", Value: eventstream.StringValue("event")},
+			{Name: ":event-type", Value: eventstream.StringValue(eventType)},
+			{Name: ":content-type", Value: eventstream.StringValue("application/json")},
+		},
+		Payload: raw,
+	}
+	var buf bytes.Buffer
+	if err := eventstream.NewEncoder().Encode(&buf, msg); err != nil {
+		t.Fatalf("encode converse event %s: %v", eventType, err)
+	}
+	return buf.Bytes()
 }

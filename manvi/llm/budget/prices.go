@@ -3,6 +3,7 @@ package budget
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
@@ -15,6 +16,15 @@ type Rates struct {
 	CacheWrite   int64 `json:"cache_write"`
 	CacheWrite1h int64 `json:"cache_write_1h,omitempty"`
 	CacheRead    int64 `json:"cache_read"`
+}
+
+// TierRates holds optional per-service-tier rate tables. Using a value struct
+// keeps Prices comparable with ==/!= while matching the JSON shape
+// {"flex": {...}, "batch": {...}, "priority": {...}}.
+type TierRates struct {
+	Flex     Rates `json:"flex,omitzero"`
+	Batch    Rates `json:"batch,omitzero"`
+	Priority Rates `json:"priority,omitzero"`
 }
 
 // Prices is what one model costs. The provider owns the figures; this package
@@ -33,6 +43,10 @@ type Prices struct {
 	// SearchRequest is what one provider-hosted web search costs, in nano-USD,
 	// charged on top of tokens. Zero for a model with no such tool.
 	SearchRequest int64 `json:"search_request,omitempty"`
+	// TierRates holds optional per-service-tier rate tables (such as "flex" or
+	// "batch"). Requests for a non-standard service tier fail closed unless a
+	// matching entry is published here.
+	TierRates TierRates `json:"tier_rates,omitzero"`
 }
 
 // Pricer is implemented by a provider that publishes per-model prices. A
@@ -74,7 +88,23 @@ func (p Prices) Validate() error {
 		return errors.New("budget: negative long-prompt threshold")
 	}
 	if p.LongPromptAbove > 0 {
-		return p.LongRates.validate()
+		if err := p.LongRates.validate(); err != nil {
+			return err
+		}
+	}
+	for _, entry := range []struct {
+		name  string
+		rates Rates
+	}{
+		{llm.ServiceTierFlex, p.TierRates.Flex},
+		{llm.ServiceTierBatch, p.TierRates.Batch},
+		{llm.ServiceTierPriority, p.TierRates.Priority},
+	} {
+		if entry.rates != (Rates{}) {
+			if err := entry.rates.validate(); err != nil {
+				return fmt.Errorf("budget: tier %q: %w", entry.name, err)
+			}
+		}
 	}
 	return nil
 }
@@ -84,6 +114,39 @@ func (p Prices) tier(promptTokens int) Rates {
 		return p.LongRates
 	}
 	return p.Rates
+}
+
+// normalizeServiceTier canonicalizes a service tier name. Empty, "standard",
+// and "default" all denote the baseline rate table.
+func normalizeServiceTier(tier string) string {
+	t := strings.ToLower(strings.TrimSpace(tier))
+	if t == "" || t == llm.ServiceTierStandard || t == "default" {
+		return ""
+	}
+	return t
+}
+
+// RatesForTier returns the rate table for tier at promptTokens. Standard/empty
+// tiers use the baseline (or long-prompt) rates; non-standard tiers (such as
+// "flex" or "batch") fail closed when not published in TierRates.
+func (p Prices) RatesForTier(tier string, promptTokens int) (Rates, error) {
+	norm := normalizeServiceTier(tier)
+	if norm == "" {
+		return p.tier(promptTokens), nil
+	}
+	var r Rates
+	switch norm {
+	case llm.ServiceTierFlex:
+		r = p.TierRates.Flex
+	case llm.ServiceTierBatch:
+		r = p.TierRates.Batch
+	case llm.ServiceTierPriority:
+		r = p.TierRates.Priority
+	}
+	if r != (Rates{}) {
+		return r, nil
+	}
+	return Rates{}, fmt.Errorf("budget: unpriced service tier %q", norm)
 }
 
 // UnbilledRejector is implemented by a provider that can say an HTTP status
@@ -114,13 +177,22 @@ func (p Prices) Bound(prompt llm.Usage, outputBound int) (int64, error) {
 // token priced at the dearer of a fresh read and a cache write, and every
 // output token the request allows.
 func (p Prices) Reserve(promptBound, outputBound int) (int64, error) {
+	return p.ReserveForTier("", promptBound, outputBound)
+}
+
+// ReserveForTier bounds what one attempt on serviceTier can cost before it is
+// sent. Unpriced non-standard tiers fail closed.
+func (p Prices) ReserveForTier(serviceTier string, promptBound, outputBound int) (int64, error) {
 	if err := p.Validate(); err != nil {
 		return 0, err
 	}
 	if promptBound <= 0 || promptBound > maxTokens || outputBound <= 0 || outputBound > maxTokens {
 		return 0, fmt.Errorf("budget: token bounds %d/%d outside (0, %d]", promptBound, outputBound, maxTokens)
 	}
-	r := p.tier(promptBound)
+	r, err := p.RatesForTier(serviceTier, promptBound)
+	if err != nil {
+		return 0, err
+	}
 	in := max(r.Input, r.CacheWrite)
 	return int64(promptBound)*in + int64(outputBound)*r.Output, nil
 }
@@ -143,7 +215,10 @@ func (p Prices) Charge(u llm.Usage) (int64, error) {
 		return 0, fmt.Errorf("budget: cached tokens (%d read, %d written) exceed the %d-token prompt",
 			u.CacheReadTokens, u.CacheWriteTokens, u.InputTokens)
 	}
-	r := p.tier(u.InputTokens)
+	r, err := p.RatesForTier(u.ServiceTier, u.InputTokens)
+	if err != nil {
+		return 0, err
+	}
 	write5m := u.CacheWriteTokens - u.CacheWrite1hTokens
 	write1hRate := r.CacheWrite1h
 	if write1hRate <= 0 {

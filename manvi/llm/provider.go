@@ -14,9 +14,20 @@ type ToolSchema struct {
 	InputSchema json.RawMessage `json:"input_schema"`
 }
 
+// ServiceTier constants identify inference pricing/scheduling tiers.
+const (
+	ServiceTierStandard = "standard"
+	ServiceTierFlex     = "flex"
+	ServiceTierBatch    = "batch"
+	ServiceTierPriority = "priority"
+)
+
 // Request is one model call, in neutral terms.
 type Request struct {
 	Model string `json:"model"`
+	// ServiceTier selects an inference tier such as "flex", "batch", or
+	// "priority". Empty means the provider's standard/default tier.
+	ServiceTier string `json:"service_tier,omitempty"`
 	// System is the assembled system prompt.
 	System string `json:"system,omitempty"`
 	// Messages is the conversation, already passed through PrepareHistoryFor.
@@ -234,6 +245,9 @@ type Usage struct {
 	// PricingSource identifies the authoritative pricer that populated
 	// SettledCostNanoUSD (for example "manvi_budget").
 	PricingSource string `json:"pricing_source,omitempty"`
+	// ServiceTier records the inference tier billed for this call (e.g.
+	// "flex", "batch", or empty/"standard").
+	ServiceTier string `json:"service_tier,omitempty"`
 	// TaskID optionally attributes this call's usage to a task identifier.
 	TaskID string `json:"task_id,omitempty"`
 	// Throughput, when the server reports it. Zero means it did not.
@@ -362,6 +376,70 @@ type Provider interface {
 	Capability(model string) (Capability, bool)
 	// Stream begins a model call.
 	Stream(ctx context.Context, req Request) (Stream, error)
+}
+
+// BatchJobStatus describes the lifecycle state of an asynchronous batch job.
+type BatchJobStatus string
+
+const (
+	BatchStatusSubmitted          BatchJobStatus = "submitted"
+	BatchStatusValidating         BatchJobStatus = "validating"
+	BatchStatusScheduled          BatchJobStatus = "scheduled"
+	BatchStatusInProgress         BatchJobStatus = "in_progress"
+	BatchStatusCompleted          BatchJobStatus = "completed"
+	BatchStatusPartiallyCompleted BatchJobStatus = "partially_completed"
+	BatchStatusFailed             BatchJobStatus = "failed"
+	BatchStatusStopping           BatchJobStatus = "stopping"
+	BatchStatusStopped            BatchJobStatus = "stopped"
+	BatchStatusExpired            BatchJobStatus = "expired"
+)
+
+// BatchItem is one prompt entry in a batch submission.
+type BatchItem struct {
+	RecordID string  `json:"record_id"`
+	Request  Request `json:"request"`
+}
+
+// BatchRequest describes an asynchronous batch inference job.
+type BatchRequest struct {
+	Model     string      `json:"model"`
+	JobName   string      `json:"job_name,omitempty"`
+	Items     []BatchItem `json:"items"`
+	InputURI  string      `json:"input_uri,omitempty"`
+	OutputURI string      `json:"output_uri,omitempty"`
+	RoleARN   string      `json:"role_arn,omitempty"`
+}
+
+// BatchJob tracks a submitted asynchronous batch inference job.
+type BatchJob struct {
+	ID        string         `json:"id"`
+	Status    BatchJobStatus `json:"status"`
+	Model     string         `json:"model,omitempty"`
+	InputURI  string         `json:"input_uri,omitempty"`
+	OutputURI string         `json:"output_uri,omitempty"`
+	Message   string         `json:"message,omitempty"`
+}
+
+// BatchResultItem is the decoded result for one RecordID in a completed batch.
+type BatchResultItem struct {
+	RecordID string    `json:"record_id"`
+	Response *Response `json:"response,omitempty"`
+	Error    string    `json:"error,omitempty"`
+}
+
+// BatchResult aggregates decoded responses and total usage for a batch job.
+type BatchResult struct {
+	Job   BatchJob          `json:"job"`
+	Items []BatchResultItem `json:"items"`
+	Usage Usage             `json:"usage"`
+}
+
+// BatchProvider is optionally implemented by providers that support
+// asynchronous batch inference jobs (such as AWS Bedrock Batch).
+type BatchProvider interface {
+	SubmitBatch(ctx context.Context, req BatchRequest) (BatchJob, error)
+	GetBatch(ctx context.Context, jobID string) (BatchJob, error)
+	FetchBatchResults(ctx context.Context, job BatchJob) (BatchResult, error)
 }
 
 // Registry resolves providers by name. It is the cx.llm service.

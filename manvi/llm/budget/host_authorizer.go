@@ -58,6 +58,7 @@ type wireTokenUsage struct {
 type wireReserveParams struct {
 	Provider      string `json:"provider"`
 	Model         string `json:"model"`
+	ServiceTier   string `json:"service_tier,omitempty"`
 	PromptTokens  int    `json:"prompt_tokens"`
 	OutputTokens  int    `json:"output_tokens"`
 	MaxSearches   int    `json:"max_searches,omitempty"`
@@ -81,6 +82,7 @@ type wireSettleParams struct {
 	AttemptID     uint64         `json:"attempt_id"`
 	Provider      string         `json:"provider"`
 	Model         string         `json:"model"`
+	ServiceTier   string         `json:"service_tier,omitempty"`
 	Usage         wireTokenUsage `json:"usage"`
 	ChargeNanoUSD int64          `json:"charge_nano_usd"`
 	SessionID     string         `json:"session_id,omitempty"`
@@ -94,6 +96,7 @@ type wireRetainParams struct {
 	AttemptID    uint64          `json:"attempt_id"`
 	Provider     string          `json:"provider"`
 	Model        string          `json:"model"`
+	ServiceTier  string          `json:"service_tier,omitempty"`
 	BoundNanoUSD int64           `json:"bound_nano_usd"`
 	PartialUsage *wireTokenUsage `json:"partial_usage,omitempty"`
 	OutputTokens int             `json:"output_tokens,omitempty"`
@@ -107,6 +110,7 @@ type wireRetainResult struct {
 
 type settledCostKey struct {
 	model  string
+	tier   string
 	input  int
 	output int
 	cacheR int
@@ -178,6 +182,7 @@ func (h *HostAuthorizer) Reserve(ctx context.Context, req ReserveRequest) (uint6
 	err := h.call(callCtx, OpBudgetReserve, wireReserveParams{
 		Provider:      req.Provider,
 		Model:         req.Model,
+		ServiceTier:   req.ServiceTier,
 		PromptTokens:  req.PromptTokens,
 		OutputTokens:  req.OutputTokens,
 		MaxSearches:   req.MaxSearches,
@@ -219,10 +224,15 @@ func (h *HostAuthorizer) Settle(ctx context.Context, req SettleRequest) (int64, 
 	callCtx, cancel := h.withResolveTimeout(ctx)
 	defer cancel()
 	var res wireSettleResult
+	tier := req.ServiceTier
+	if tier == "" {
+		tier = req.Usage.ServiceTier
+	}
 	err := h.call(callCtx, OpBudgetSettle, wireSettleParams{
 		AttemptID:     req.AttemptID,
 		Provider:      req.Provider,
 		Model:         req.Model,
+		ServiceTier:   tier,
 		Usage:         toWireTokenUsage(req.Provider, req.Usage),
 		ChargeNanoUSD: req.ChargeNanoUSD,
 		SessionID:     req.SessionID,
@@ -255,6 +265,7 @@ func (h *HostAuthorizer) Retain(ctx context.Context, req RetainRequest) error {
 		AttemptID:    req.AttemptID,
 		Provider:     req.Provider,
 		Model:        req.Model,
+		ServiceTier:  req.ServiceTier,
 		BoundNanoUSD: req.BoundNanoUSD,
 		PartialUsage: partial,
 		OutputTokens: req.OutputTokens,
@@ -288,6 +299,7 @@ func (h *HostAuthorizer) SettledCost(model string, u llm.Usage) (int64, bool) {
 func makeSettledCostKey(model string, u llm.Usage) settledCostKey {
 	return settledCostKey{
 		model:  model,
+		tier:   normalizeServiceTier(u.ServiceTier),
 		input:  u.InputTokens,
 		output: u.OutputTokens,
 		cacheR: u.CacheReadTokens,

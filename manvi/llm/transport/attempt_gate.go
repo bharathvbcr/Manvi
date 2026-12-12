@@ -52,6 +52,17 @@ func WithAttemptGate(ctx context.Context, gate AttemptGate) context.Context {
 	return context.WithValue(ctx, attemptGateKey{}, gate)
 }
 
+// AttemptGateFromContext returns the AttemptGate attached to ctx, or nil if
+// none was set. External HTTP transports (such as AWS SDK v2 RoundTrippers)
+// use this to enforce the same per-attempt admission control as transport.Client.
+func AttemptGateFromContext(ctx context.Context) AttemptGate {
+	if ctx == nil {
+		return nil
+	}
+	gate, _ := ctx.Value(attemptGateKey{}).(AttemptGate)
+	return gate
+}
+
 func (c *Client) admitAttempt(ctx context.Context, method, path string, payload []byte, number int) (func(AttemptResult) error, *Error) {
 	gate, _ := ctx.Value(attemptGateKey{}).(AttemptGate)
 	if gate == nil {

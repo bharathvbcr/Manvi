@@ -1,30 +1,36 @@
-// Package bedrock implements the AWS Bedrock Runtime provider for Manvi.
+// Package bedrock implements the AWS Bedrock Runtime and Batch provider for Manvi
+// using official pure-Go AWS SDK v2 clients (bedrockruntime, bedrock, and s3).
 //
-// Requests target Anthropic Claude models on AWS Bedrock via the Bedrock
-// Runtime InvokeModelWithResponseStream API using AWS Signature Version 4
-// (SigV4) authentication or an explicit AWS_BEARER_TOKEN_BEDROCK bearer token.
-// Streaming responses are decoded directly from the AWS EventStream binary
-// framing protocol without pulling in external AWS SDK dependencies.
+// Streaming inference uses bedrockruntime.Client.ConverseStream with support
+// for Flex/Priority/Standard service tiers, global/regional inference profile
+// normalization, Effort/thinking serialization via AdditionalModelRequestFields,
+// IAM/SSO default credential chains, and AWS_BEARER_TOKEN_BEDROCK fallback.
+// Every outbound SDK HTTP attempt (including retries) passes through an
+// http.RoundTripper bridge that enforces transport.AttemptGate budget admission.
 package bedrock
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
-	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	awscreds "github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/bedrock"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -42,20 +48,29 @@ const DefaultRegion = "us-east-1"
 const DefaultModel = "anthropic.claude-3-7-sonnet-20250219-v1:0"
 
 // AnthropicBedrockVersion is the required anthropic_version payload field for
-// Anthropic Claude models invoked through Bedrock Runtime.
+// Anthropic Claude models invoked through Bedrock Batch JSONL payloads.
 const AnthropicBedrockVersion = "bedrock-2023-05-31"
 
 const defaultMaxTokens = 8192
 
-// Config configures the Bedrock Runtime adapter.
+// Config configures the Bedrock Runtime and Batch adapter.
 type Config struct {
 	Region          string
 	Endpoint        string
+	BedrockEndpoint string
+	S3Endpoint      string
+	BatchRoleARN    string
 	AccessKeyID     string
 	SecretAccessKey string
 	SessionToken    string
 	HTTPClient      *http.Client
 	Now             func() time.Time
+	// MaxAttempts bounds SDK v2 HTTP retries (including the initial attempt).
+	// Zero defaults to transport.DefaultRetryPolicy().MaxAttempts (4).
+	MaxAttempts int
+	// MaxDelay caps SDK v2 retry backoff. Zero defaults to
+	// transport.DefaultRetryPolicy().MaxDelay (8s).
+	MaxDelay time.Duration
 }
 
 // catalogue lists well-known Bedrock Claude model IDs with their capabilities.
@@ -89,6 +104,38 @@ var catalogue = llm.Catalogue{
 		SupportsTools:     true,
 		SupportsStreaming: true,
 		SupportsImages:    false,
+		SupportsReasoning: false,
+	},
+	"anthropic.claude-sonnet-4-20250514-v1:0": {
+		Provider:          Name,
+		Model:             "anthropic.claude-sonnet-4-20250514-v1:0",
+		ContextWindow:     200000,
+		MaxOutputTokens:   64000,
+		SupportsTools:     true,
+		SupportsStreaming: true,
+		SupportsImages:    true,
+		SupportsReasoning: true,
+		EffortLevels:      []string{"low", "medium", "high"},
+	},
+	"anthropic.claude-opus-4-20250514-v1:0": {
+		Provider:          Name,
+		Model:             "anthropic.claude-opus-4-20250514-v1:0",
+		ContextWindow:     200000,
+		MaxOutputTokens:   32000,
+		SupportsTools:     true,
+		SupportsStreaming: true,
+		SupportsImages:    true,
+		SupportsReasoning: true,
+		EffortLevels:      []string{"low", "medium", "high"},
+	},
+	"anthropic.claude-haiku-4-5-20251001-v1:0": {
+		Provider:          Name,
+		Model:             "anthropic.claude-haiku-4-5-20251001-v1:0",
+		ContextWindow:     200000,
+		MaxOutputTokens:   8192,
+		SupportsTools:     true,
+		SupportsStreaming: true,
+		SupportsImages:    true,
 		SupportsReasoning: false,
 	},
 	"us.anthropic.claude-3-7-sonnet-20250219-v1:0": {
@@ -128,15 +175,26 @@ var catalogue = llm.Catalogue{
 func Models() []string { return catalogue.Models() }
 
 // Capability returns the capability for a Bedrock model ID. Built-in catalogue
-// entries return their exact capability; other valid Bedrock Anthropic model or
-// inference-profile IDs (e.g. eu.anthropic.claude-*, apac.anthropic.claude-*,
-// anthropic.claude-*) are also accepted with standard Claude capabilities.
+// entries return their exact capability; cross-region and global inference
+// profiles (us., eu., apac., global.) inherit their normalized model's
+// capability when present in the catalogue.
 func Capability(model string) (llm.Capability, bool) {
 	if cap, ok := catalogue.Lookup(model); ok {
 		return cap, true
 	}
 	if !IsValidModelID(model) {
 		return llm.Capability{}, false
+	}
+	if norm := normalizeModelID(model); norm != model {
+		if cap, ok := catalogue.Lookup(norm); ok {
+			cap.Model = model
+			return cap, true
+		}
+	}
+	supportsReasoning := strings.Contains(model, "3-7") || strings.Contains(model, "sonnet-4") || strings.Contains(model, "opus-4")
+	var effortLevels []string
+	if supportsReasoning {
+		effortLevels = []string{"low", "medium", "high"}
 	}
 	return llm.Capability{
 		Provider:          Name,
@@ -146,7 +204,8 @@ func Capability(model string) (llm.Capability, bool) {
 		SupportsTools:     true,
 		SupportsStreaming: true,
 		SupportsImages:    true,
-		SupportsReasoning: strings.Contains(model, "3-7") || strings.Contains(model, "sonnet-4") || strings.Contains(model, "opus-4"),
+		SupportsReasoning: supportsReasoning,
+		EffortLevels:      effortLevels,
 	}, true
 }
 
@@ -166,7 +225,7 @@ func IsValidRegion(region string) bool {
 }
 
 // IsValidModelID reports whether model is a syntactically valid AWS Bedrock
-// model or cross-region inference profile ID.
+// model or cross-region / global inference profile ID.
 func IsValidModelID(model string) bool {
 	model = strings.TrimSpace(model)
 	if len(model) < 3 || len(model) > 256 {
@@ -195,7 +254,7 @@ func loadBedrockPrices() map[string]budget.Prices {
 
 func normalizeModelID(model string) string {
 	m := strings.TrimSpace(model)
-	for _, prefix := range []string{"us.", "eu.", "apac."} {
+	for _, prefix := range []string{"us.", "eu.", "apac.", "global."} {
 		if strings.HasPrefix(m, prefix) {
 			return strings.TrimPrefix(m, prefix)
 		}
@@ -204,8 +263,9 @@ func normalizeModelID(model string) string {
 }
 
 // PriceOf returns what a Bedrock model costs, for budget metering. Regional
-// inference profile prefixes (us., eu., apac.) are normalized before lookup.
-// Unknown models return false so active budget caps fail closed.
+// and global inference profile prefixes (us., eu., apac., global.) are
+// normalized before lookup. Unknown models return false so active budget caps
+// fail closed.
 func PriceOf(model string) (budget.Prices, bool) {
 	m := strings.TrimSpace(model)
 	if p, ok := prices[m]; ok {
@@ -220,17 +280,29 @@ func PriceOf(model string) (budget.Prices, bool) {
 	return budget.Prices{}, false
 }
 
-// Adapter implements llm.Provider for AWS Bedrock Runtime.
+// Adapter implements llm.Provider and llm.BatchProvider for AWS Bedrock.
 type Adapter struct {
-	region   string
-	endpoint string
-	resolve  func() (credentials.Secret, error)
-	cfg      Config
-	client   *transport.Client
-	now      func() time.Time
+	region          string
+	endpoint        string
+	bedrockEndpoint string
+	s3Endpoint      string
+	resolve         func() (credentials.Secret, error)
+	cfg             Config
+	now             func() time.Time
+
+	gateTransport *attemptGateRoundTripper
+	httpClient    *http.Client
+	maxAttempts   int
+	maxDelay      time.Duration
+
+	clientsMu     sync.Mutex
+	runtimeClient *bedrockruntime.Client
+	bedrockClient *bedrock.Client
+	s3Client      *s3.Client
+	bearerActive  bool
 }
 
-// New constructs a Bedrock Runtime adapter for region.
+// New constructs a Bedrock adapter for region using AWS SDK v2.
 func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 	region := strings.TrimSpace(cfg.Region)
 	if region == "" {
@@ -243,31 +315,51 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		region = DefaultRegion
 	}
 	endpoint := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
-	if endpoint == "" {
-		endpoint = fmt.Sprintf("https://bedrock-runtime.%s.amazonaws.com", region)
-	}
+	bedrockEndpoint := strings.TrimRight(strings.TrimSpace(cfg.BedrockEndpoint), "/")
+	s3Endpoint := strings.TrimRight(strings.TrimSpace(cfg.S3Endpoint), "/")
 	now := cfg.Now
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	client := transport.New(Name, endpoint, func() (http.Header, error) {
-		h := http.Header{}
-		h.Set("Accept", "application/vnd.amazon.eventstream")
-		return h, nil
-	})
-	client.RequestIDHeader = "x-amzn-requestid"
-	if cfg.HTTPClient != nil {
-		client.HTTP = cfg.HTTPClient
+
+	defRetry := transport.DefaultRetryPolicy()
+	maxAttempts := cfg.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defRetry.MaxAttempts
 	}
+	maxDelay := cfg.MaxDelay
+	if maxDelay <= 0 {
+		maxDelay = defRetry.MaxDelay
+	}
+
+	var baseRT http.RoundTripper = http.DefaultTransport
+	if cfg.HTTPClient != nil && cfg.HTTPClient.Transport != nil {
+		baseRT = cfg.HTTPClient.Transport
+	}
+
 	a := &Adapter{
-		region:   region,
-		endpoint: endpoint,
-		resolve:  resolve,
-		cfg:      cfg,
-		client:   client,
-		now:      now,
+		region:          region,
+		endpoint:        endpoint,
+		bedrockEndpoint: bedrockEndpoint,
+		s3Endpoint:      s3Endpoint,
+		resolve:         resolve,
+		cfg:             cfg,
+		now:             now,
+		maxAttempts:     maxAttempts,
+		maxDelay:        maxDelay,
 	}
-	a.client.SignRequest = a.authorizeRequest
+	a.gateTransport = &attemptGateRoundTripper{
+		base:        baseRT,
+		bearerToken: a.resolveBearerToken,
+	}
+	a.httpClient = &http.Client{
+		Transport: a.gateTransport,
+	}
+	if cfg.HTTPClient != nil {
+		a.httpClient.CheckRedirect = cfg.HTTPClient.CheckRedirect
+		a.httpClient.Jar = cfg.HTTPClient.Jar
+		a.httpClient.Timeout = cfg.HTTPClient.Timeout
+	}
 	return a
 }
 
@@ -287,9 +379,25 @@ func (a *Adapter) PriceOf(model string) (budget.Prices, bool) {
 	return PriceOf(model)
 }
 
-// AttemptGateSupported declares that every Bedrock Runtime HTTP attempt,
-// including retries, passes through transport.Client's admission gate.
-func (*Adapter) AttemptGateSupported() bool { return true }
+// AttemptGateSupported declares that every outbound Bedrock SDK v2 HTTP
+// attempt, including retries, passes through attemptGateRoundTripper.
+func (a *Adapter) AttemptGateSupported() bool { return a != nil && a.gateTransport != nil }
+
+// RejectionUnbilled answers budget.UnbilledRejector for Bedrock HTTP errors
+// guaranteed to have been rejected before inference billing.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusTooManyRequests,
+		http.StatusServiceUnavailable:
+		return true
+	default:
+		return false
+	}
+}
 
 // AppliedMaxTokens answers budget.MaxTokensReporter with the exact max_tokens
 // bound Stream sends for req.
@@ -308,7 +416,198 @@ func (a *Adapter) AppliedMaxTokens(req llm.Request) int {
 	return maxTokens
 }
 
-// Stream begins a streaming Bedrock Runtime invocation for req.
+func (a *Adapter) resolveBearerToken() (string, bool, error) {
+	if a.resolve != nil {
+		secret, err := a.resolve()
+		if err != nil {
+			return "", false, err
+		}
+		if secret.Present() && secret.Source() == "AWS_BEARER_TOKEN_BEDROCK" {
+			token, err := secret.Reveal()
+			if err != nil {
+				return "", false, err
+			}
+			if strings.TrimSpace(token) != "" {
+				return strings.TrimSpace(token), true, nil
+			}
+		}
+	}
+	if bearer := strings.TrimSpace(os.Getenv("AWS_BEARER_TOKEN_BEDROCK")); bearer != "" {
+		return bearer, true, nil
+	}
+	return "", false, nil
+}
+
+func (a *Adapter) ensureClients(ctx context.Context) (*bedrockruntime.Client, *bedrock.Client, *s3.Client, error) {
+	_, hasBearer, err := a.resolveBearerToken()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	a.clientsMu.Lock()
+	defer a.clientsMu.Unlock()
+
+	if a.runtimeClient != nil && a.bedrockClient != nil && a.s3Client != nil && a.bearerActive == hasBearer {
+		return a.runtimeClient, a.bedrockClient, a.s3Client, nil
+	}
+
+	opts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithRegion(a.region),
+		awsconfig.WithHTTPClient(a.httpClient),
+		awsconfig.WithRetryer(func() aws.Retryer {
+			return a.newRetryer()
+		}),
+	}
+	if hasBearer {
+		opts = append(opts, awsconfig.WithCredentialsProvider(aws.AnonymousCredentials{}))
+	} else if strings.TrimSpace(a.cfg.AccessKeyID) != "" && strings.TrimSpace(a.cfg.SecretAccessKey) != "" {
+		opts = append(opts, awsconfig.WithCredentialsProvider(
+			awscreds.NewStaticCredentialsProvider(
+				strings.TrimSpace(a.cfg.AccessKeyID),
+				strings.TrimSpace(a.cfg.SecretAccessKey),
+				strings.TrimSpace(a.cfg.SessionToken),
+			),
+		))
+	}
+
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("bedrock: load AWS SDK v2 config: %w", err)
+	}
+
+	var rtOpts []func(*bedrockruntime.Options)
+	if a.endpoint != "" {
+		rtOpts = append(rtOpts, func(o *bedrockruntime.Options) {
+			o.BaseEndpoint = aws.String(a.endpoint)
+		})
+	}
+	var brOpts []func(*bedrock.Options)
+	if a.bedrockEndpoint != "" {
+		brOpts = append(brOpts, func(o *bedrock.Options) {
+			o.BaseEndpoint = aws.String(a.bedrockEndpoint)
+		})
+	}
+	var s3Opts []func(*s3.Options)
+	if a.s3Endpoint != "" {
+		s3Opts = append(s3Opts, func(o *s3.Options) {
+			o.BaseEndpoint = aws.String(a.s3Endpoint)
+			o.UsePathStyle = true
+		})
+	}
+
+	a.runtimeClient = bedrockruntime.NewFromConfig(awsCfg, rtOpts...)
+	a.bedrockClient = bedrock.NewFromConfig(awsCfg, brOpts...)
+	a.s3Client = s3.NewFromConfig(awsCfg, s3Opts...)
+	a.bearerActive = hasBearer
+	return a.runtimeClient, a.bedrockClient, a.s3Client, nil
+}
+
+func (a *Adapter) newRetryer() aws.Retryer {
+	std := retry.NewStandard(func(o *retry.StandardOptions) {
+		o.MaxAttempts = a.maxAttempts
+		o.MaxBackoff = a.maxDelay
+		o.Retryables = append([]retry.IsErrorRetryable{nonRetryableAttemptGate{}}, o.Retryables...)
+	})
+	return std
+}
+
+// --- AttemptGate RoundTripper bridge ---
+
+type attemptCounterKey struct{}
+
+func withAttemptCounter(ctx context.Context) context.Context {
+	return context.WithValue(ctx, attemptCounterKey{}, &atomic.Int32{})
+}
+
+func nextAttemptNumber(ctx context.Context) int {
+	if c, ok := ctx.Value(attemptCounterKey{}).(*atomic.Int32); ok && c != nil {
+		return int(c.Add(1))
+	}
+	return 1
+}
+
+type attemptGateError struct {
+	err error
+}
+
+func (e *attemptGateError) Error() string { return e.err.Error() }
+func (e *attemptGateError) Unwrap() error { return e.err }
+
+type nonRetryableAttemptGate struct{}
+
+func (nonRetryableAttemptGate) IsErrorRetryable(err error) aws.Ternary {
+	var gateErr *attemptGateError
+	if errors.As(err, &gateErr) {
+		return aws.FalseTernary
+	}
+	return aws.UnknownTernary
+}
+
+type attemptGateRoundTripper struct {
+	base        http.RoundTripper
+	bearerToken func() (string, bool, error)
+}
+
+func (rt *attemptGateRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	if rt.bearerToken != nil {
+		token, ok, err := rt.bearerToken()
+		if err != nil {
+			return nil, &attemptGateError{err: err}
+		}
+		if ok {
+			req = req.Clone(ctx)
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
+
+	gate := transport.AttemptGateFromContext(ctx)
+	var finish func(transport.AttemptResult) error
+	if gate != nil {
+		reqBytes := 0
+		if req.ContentLength > 0 {
+			reqBytes = int(req.ContentLength)
+		}
+		info := transport.AttemptInfo{
+			Provider:     Name,
+			Method:       req.Method,
+			Path:         req.URL.Path,
+			Number:       nextAttemptNumber(ctx),
+			RequestBytes: reqBytes,
+		}
+		var err error
+		finish, err = gate(ctx, info)
+		if err != nil {
+			return nil, &attemptGateError{err: fmt.Errorf("bedrock: attempt admission: %w", err)}
+		}
+	}
+
+	resp, err := rt.base.RoundTrip(req)
+
+	if finish != nil {
+		res := transport.AttemptResult{State: transport.AttemptUnknown}
+		if err == nil && resp != nil {
+			res.Status = resp.StatusCode
+			res.RequestID = resp.Header.Get("x-amzn-requestid")
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				res.State = transport.AttemptAccepted
+			} else {
+				res.State = transport.AttemptRejected
+			}
+		}
+		if finErr := finish(res); finErr != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, &attemptGateError{err: fmt.Errorf("bedrock: attempt accounting: %w", finErr)}
+		}
+	}
+	return resp, err
+}
+
+// --- ConverseStream request mapping & streaming ---
+
+// Stream begins a streaming Bedrock Runtime ConverseStream invocation for req.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
 	cap, ok := a.Capability(req.Model)
 	if !ok {
@@ -318,274 +617,249 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		return nil, err
 	}
 
-	maxTokens := a.AppliedMaxTokens(req)
-
-	bodyBytes, err := encodeAnthropicBedrockBody(req, maxTokens)
-	if err != nil {
-		return nil, fmt.Errorf("bedrock: encode request: %w", err)
-	}
-
-	escapedModel := url.PathEscape(req.Model)
-	path := fmt.Sprintf("/model/%s/invoke-with-response-stream", escapedModel)
-
-	resp, err := a.client.Post(ctx, path, json.RawMessage(bodyBytes))
+	rtClient, _, _, err := a.ensureClients(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	return &eventStream{
-		body:             resp.Body,
+	maxTokens := a.AppliedMaxTokens(req)
+	input, err := buildConverseStreamInput(req, maxTokens)
+	if err != nil {
+		return nil, fmt.Errorf("bedrock: encode request: %w", err)
+	}
+
+	out, err := rtClient.ConverseStream(withAttemptCounter(ctx), input)
+	if err != nil {
+		return nil, err
+	}
+
+	return &converseStream{
+		stream:           out.GetStream(),
 		model:            req.Model,
+		serviceTier:      req.ServiceTier,
 		maxTokensApplied: maxTokens,
 		toolCalls:        map[int]*pendingToolCall{},
 	}, nil
 }
 
-func (a *Adapter) authorizeRequest(req *http.Request, payload []byte) error {
-	// 1. Bearer token auth (Bedrock API Keys via AWS_BEARER_TOKEN_BEDROCK or resolved secret).
-	if a.resolve != nil {
-		secret, err := a.resolve()
-		if err != nil {
-			return err
-		}
-		if secret.Present() && secret.Source() == "AWS_BEARER_TOKEN_BEDROCK" {
-			token, err := secret.Reveal()
-			if err != nil {
-				return err
-			}
-			req.Header.Set("Authorization", "Bearer "+token)
-			return nil
-		}
-	}
-	if bearer := strings.TrimSpace(os.Getenv("AWS_BEARER_TOKEN_BEDROCK")); bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-		return nil
-	}
-
-	// 2. AWS SigV4 credentials (Config overrides or environment).
-	accessKey := strings.TrimSpace(a.cfg.AccessKeyID)
-	if accessKey == "" {
-		accessKey = strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID"))
-	}
-	secretKey := strings.TrimSpace(a.cfg.SecretAccessKey)
-	if secretKey == "" {
-		secretKey = strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY"))
-	}
-	sessionToken := strings.TrimSpace(a.cfg.SessionToken)
-	if sessionToken == "" {
-		sessionToken = strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN"))
-	}
-
-	if accessKey == "" || secretKey == "" {
-		return errors.New("bedrock: missing AWS credentials (set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or AWS_BEARER_TOKEN_BEDROCK)")
-	}
-	signSigV4(req, payload, accessKey, secretKey, sessionToken, a.region, "bedrock", a.now())
-	return nil
-}
-
-// signSigV4 signs req in place using AWS Signature Version 4.
-func signSigV4(req *http.Request, payload []byte, accessKey, secretKey, sessionToken, region, service string, now time.Time) {
-	amzDate := now.UTC().Format("20060102T150405Z")
-	dateStamp := now.UTC().Format("20060102")
-
-	payloadHash := sha256Hex(payload)
-	req.Header.Set("X-Amz-Date", amzDate)
-	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	if sessionToken != "" {
-		req.Header.Set("X-Amz-Security-Token", sessionToken)
-	}
-	if req.Header.Get("Host") == "" {
-		req.Header.Set("Host", req.URL.Host)
-	}
-
-	canonicalHeaders, signedHeaders := buildCanonicalHeaders(req)
-	canonicalURI := req.URL.EscapedPath()
-	if canonicalURI == "" {
-		canonicalURI = "/"
-	}
-	// AWS SigV4 requires double-encoding path segments for non-S3 services.
-	canonicalURI = doubleEncodePath(canonicalURI)
-
-	canonicalRequest := strings.Join([]string{
-		req.Method,
-		canonicalURI,
-		req.URL.RawQuery,
-		canonicalHeaders,
-		signedHeaders,
-		payloadHash,
-	}, "\n")
-
-	credentialScope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
-	stringToSign := strings.Join([]string{
-		"AWS4-HMAC-SHA256",
-		amzDate,
-		credentialScope,
-		sha256Hex([]byte(canonicalRequest)),
-	}, "\n")
-
-	kDate := hmacSHA256([]byte("AWS4"+secretKey), dateStamp)
-	kRegion := hmacSHA256(kDate, region)
-	kService := hmacSHA256(kRegion, service)
-	kSigning := hmacSHA256(kService, "aws4_request")
-	signature := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
-
-	authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		accessKey, credentialScope, signedHeaders, signature)
-	req.Header.Set("Authorization", authHeader)
-}
-
-func buildCanonicalHeaders(req *http.Request) (string, string) {
-	keys := make([]string, 0, len(req.Header)+1)
-	vals := make(map[string]string, len(req.Header)+1)
-	vals["host"] = req.URL.Host
-	keys = append(keys, "host")
-	for k, v := range req.Header {
-		lk := strings.ToLower(k)
-		if lk == "authorization" || lk == "host" {
-			continue
-		}
-		joined := make([]string, len(v))
-		for i, item := range v {
-			joined[i] = strings.Join(strings.Fields(strings.TrimSpace(item)), " ")
-		}
-		vals[lk] = strings.Join(joined, ",")
-		keys = append(keys, lk)
-	}
-	sort.Strings(keys)
-	var canonical strings.Builder
-	for _, k := range keys {
-		canonical.WriteString(k)
-		canonical.WriteByte(':')
-		canonical.WriteString(vals[k])
-		canonical.WriteByte('\n')
-	}
-	return canonical.String(), strings.Join(keys, ";")
-}
-
-func doubleEncodePath(escapedPath string) string {
-	// Percent signs in already-escaped path segments become %25 for SigV4.
-	return strings.ReplaceAll(escapedPath, "%", "%25")
-}
-
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-func hmacSHA256(key []byte, data string) []byte {
-	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write([]byte(data))
-	return mac.Sum(nil)
-}
-
-// --- Anthropic-on-Bedrock request encoding ---
-
-type bedrockBody struct {
-	AnthropicVersion string           `json:"anthropic_version"`
-	MaxTokens        int              `json:"max_tokens"`
-	System           string           `json:"system,omitempty"`
-	Messages         []bedrockMessage `json:"messages"`
-	Tools            []bedrockTool    `json:"tools,omitempty"`
-	Temperature      *float64         `json:"temperature,omitempty"`
-	TopP             *float64         `json:"top_p,omitempty"`
-	TopK             *int             `json:"top_k,omitempty"`
-	StopSequences    []string         `json:"stop_sequences,omitempty"`
-}
-
-type bedrockMessage struct {
-	Role    string `json:"role"`
-	Content []any  `json:"content"`
-}
-
-type bedrockTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
-}
-
-func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) {
-	msgs := make([]bedrockMessage, 0, len(req.Messages))
+func buildConverseStreamInput(req llm.Request, maxTokens int) (*bedrockruntime.ConverseStreamInput, error) {
+	msgs := make([]types.Message, 0, len(req.Messages))
 	for _, m := range req.Messages {
-		role := string(m.Role)
-		if role == string(llm.RoleSystem) {
+		if m.Role == llm.RoleSystem {
 			continue
 		}
-		var blocks []any
+		role := types.ConversationRoleUser
+		if m.Role == llm.RoleAssistant {
+			role = types.ConversationRoleAssistant
+		}
+		var blocks []types.ContentBlock
 		for _, blk := range m.Content {
 			switch b := blk.(type) {
 			case llm.TextBlock:
-				blocks = append(blocks, map[string]any{"type": "text", "text": b.Text})
+				blocks = append(blocks, &types.ContentBlockMemberText{Value: b.Text})
+			case llm.ReasoningBlock:
+				blocks = append(blocks, &types.ContentBlockMemberReasoningContent{
+					Value: &types.ReasoningContentBlockMemberReasoningText{
+						Value: types.ReasoningTextBlock{
+							Text:      aws.String(b.Text),
+							Signature: optionalString(b.Signature),
+						},
+					},
+				})
 			case llm.ToolCallBlock:
-				var input any = map[string]any{}
+				var inputMap any = map[string]any{}
 				if len(b.Arguments) > 0 {
-					_ = json.Unmarshal(b.Arguments, &input)
+					_ = json.Unmarshal(b.Arguments, &inputMap)
 				}
-				blocks = append(blocks, map[string]any{
-					"type":  "tool_use",
-					"id":    string(b.ID),
-					"name":  b.Name,
-					"input": input,
+				blocks = append(blocks, &types.ContentBlockMemberToolUse{
+					Value: types.ToolUseBlock{
+						ToolUseId: aws.String(string(b.ID)),
+						Name:      aws.String(b.Name),
+						Input:     document.NewLazyDocument(inputMap),
+					},
 				})
 			case llm.ToolResultBlock:
-				var textParts []string
+				var content []types.ToolResultContentBlock
 				for _, tb := range b.Content {
-					if t, ok := tb.(llm.TextBlock); ok {
-						textParts = append(textParts, t.Text)
+					switch t := tb.(type) {
+					case llm.TextBlock:
+						content = append(content, &types.ToolResultContentBlockMemberText{Value: t.Text})
+					case llm.ImageBlock:
+						if fmtImg, ok := mapImageFormat(t.MediaType); ok {
+							content = append(content, &types.ToolResultContentBlockMemberImage{
+								Value: types.ImageBlock{
+									Format: fmtImg,
+									Source: &types.ImageSourceMemberBytes{Value: t.Data},
+								},
+							})
+						}
 					}
 				}
-				blocks = append(blocks, map[string]any{
-					"type":        "tool_result",
-					"tool_use_id": string(b.ToolCallID),
-					"content":     strings.Join(textParts, "\n"),
-					"is_error":    b.IsError,
+				status := types.ToolResultStatusSuccess
+				if b.IsError {
+					status = types.ToolResultStatusError
+				}
+				blocks = append(blocks, &types.ContentBlockMemberToolResult{
+					Value: types.ToolResultBlock{
+						ToolUseId: aws.String(string(b.ToolCallID)),
+						Content:   content,
+						Status:    status,
+					},
 				})
 			case llm.ImageBlock:
-				blocks = append(blocks, map[string]any{
-					"type": "image",
-					"source": map[string]any{
-						"type":       "base64",
-						"media_type": b.MediaType,
-						"data":       base64.StdEncoding.EncodeToString(b.Data),
+				fmtImg, ok := mapImageFormat(b.MediaType)
+				if !ok {
+					return nil, fmt.Errorf("unsupported image media type %q", b.MediaType)
+				}
+				blocks = append(blocks, &types.ContentBlockMemberImage{
+					Value: types.ImageBlock{
+						Format: fmtImg,
+						Source: &types.ImageSourceMemberBytes{Value: b.Data},
 					},
 				})
 			}
 		}
 		if len(blocks) == 0 {
-			blocks = append(blocks, map[string]any{"type": "text", "text": ""})
+			blocks = append(blocks, &types.ContentBlockMemberText{Value: ""})
 		}
-		msgs = append(msgs, bedrockMessage{Role: role, Content: blocks})
+		msgs = append(msgs, types.Message{
+			Role:    role,
+			Content: blocks,
+		})
 	}
 
-	var tools []bedrockTool
-	if !req.NoToolCalls {
+	infCfg := &types.InferenceConfiguration{
+		MaxTokens: aws.Int32(int32(maxTokens)),
+	}
+	if req.Temperature != nil {
+		infCfg.Temperature = aws.Float32(float32(*req.Temperature))
+	}
+	if req.TopP != nil {
+		infCfg.TopP = aws.Float32(float32(*req.TopP))
+	}
+	if len(req.Stop) > 0 {
+		infCfg.StopSequences = req.Stop
+	}
+
+	in := &bedrockruntime.ConverseStreamInput{
+		ModelId:         aws.String(req.Model),
+		Messages:        msgs,
+		InferenceConfig: infCfg,
+	}
+
+	if req.System != "" {
+		in.System = []types.SystemContentBlock{
+			&types.SystemContentBlockMemberText{Value: req.System},
+		}
+	}
+
+	if len(req.Tools) > 0 && !req.NoToolCalls {
+		tools := make([]types.Tool, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			schema := t.InputSchema
-			if len(schema) == 0 {
-				schema = json.RawMessage(`{"type":"object","properties":{}}`)
+			var schemaObj any = map[string]any{"type": "object", "properties": map[string]any{}}
+			if len(t.InputSchema) > 0 {
+				if err := json.Unmarshal(t.InputSchema, &schemaObj); err != nil {
+					return nil, fmt.Errorf("invalid tool schema for %q: %w", t.Name, err)
+				}
 			}
-			tools = append(tools, bedrockTool{
-				Name:        t.Name,
-				Description: t.Description,
-				InputSchema: schema,
+			tools = append(tools, &types.ToolMemberToolSpec{
+				Value: types.ToolSpecification{
+					Name:        aws.String(t.Name),
+					Description: optionalString(t.Description),
+					InputSchema: &types.ToolInputSchemaMemberJson{
+						Value: document.NewLazyDocument(schemaObj),
+					},
+				},
 			})
 		}
+		in.ToolConfig = &types.ToolConfiguration{Tools: tools}
 	}
 
-	body := bedrockBody{
-		AnthropicVersion: AnthropicBedrockVersion,
-		MaxTokens:        maxTokens,
-		System:           req.System,
-		Messages:         msgs,
-		Tools:            tools,
-		Temperature:      req.Temperature,
-		TopP:             req.TopP,
-		TopK:             req.TopK,
-		StopSequences:    req.Stop,
+	if tier, ok, err := mapServiceTier(req.ServiceTier); err != nil {
+		return nil, err
+	} else if ok {
+		in.ServiceTier = &types.ServiceTier{Type: tier}
 	}
-	return json.Marshal(body)
+
+	additional := buildAdditionalModelRequestFields(req, maxTokens)
+	if len(additional) > 0 {
+		in.AdditionalModelRequestFields = document.NewLazyDocument(additional)
+	}
+
+	return in, nil
 }
 
-// --- AWS EventStream binary decoder & Anthropic SSE event adapter ---
+func mapServiceTier(tier string) (types.ServiceTierType, bool, error) {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "", llm.ServiceTierStandard, "default":
+		return "", false, nil
+	case llm.ServiceTierFlex:
+		return types.ServiceTierTypeFlex, true, nil
+	case llm.ServiceTierPriority:
+		return types.ServiceTierTypePriority, true, nil
+	default:
+		return "", false, fmt.Errorf("unsupported ConverseStream service tier %q", tier)
+	}
+}
+
+func mapImageFormat(mediaType string) (types.ImageFormat, bool) {
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "image/png":
+		return types.ImageFormatPng, true
+	case "image/jpeg", "image/jpg":
+		return types.ImageFormatJpeg, true
+	case "image/gif":
+		return types.ImageFormatGif, true
+	case "image/webp":
+		return types.ImageFormatWebp, true
+	default:
+		return "", false
+	}
+}
+
+func optionalString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return aws.String(s)
+}
+
+func thinkingBudgetForEffort(effort string, maxTokens int) int {
+	var target int
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low":
+		target = 1024
+	case "medium":
+		target = 4096
+	case "high":
+		target = 16384
+	case "xhigh", "max":
+		target = 32768
+	default:
+		target = 4096
+	}
+	if maxTokens > 1024 && target >= maxTokens {
+		target = maxTokens - 1
+	}
+	return target
+}
+
+func buildAdditionalModelRequestFields(req llm.Request, maxTokens int) map[string]any {
+	fields := make(map[string]any)
+	if req.TopK != nil {
+		fields["top_k"] = *req.TopK
+	}
+	if req.Effort != "" {
+		fields["output_config"] = map[string]any{"effort": req.Effort}
+		fields["thinking"] = map[string]any{
+			"type":          "enabled",
+			"budget_tokens": thinkingBudgetForEffort(req.Effort, maxTokens),
+		}
+	}
+	return fields
+}
+
+// --- ConverseStream response decoder ---
 
 type pendingToolCall struct {
 	id   string
@@ -593,188 +867,141 @@ type pendingToolCall struct {
 	args strings.Builder
 }
 
-type eventStream struct {
-	body             io.ReadCloser
+type converseStream struct {
+	stream           *bedrockruntime.ConverseStreamEventStream
 	model            string
+	serviceTier      string
 	maxTokensApplied int
 
 	textBuf      strings.Builder
 	reasoningBuf strings.Builder
+	reasoningSig string
 	toolCalls    map[int]*pendingToolCall
 	toolOrder    []int
 	usage        llm.Usage
+	hasUsage     bool
 	stopReason   llm.StopReason
+	emittedDone  bool
 	done         bool
 	err          error
 }
 
-func (s *eventStream) Next() (llm.Chunk, error) {
+func (s *converseStream) Next() (llm.Chunk, error) {
 	if s.done {
 		return llm.Chunk{}, io.EOF
 	}
+	events := s.stream.Events()
 	for {
-		payload, err := readEventStreamFrame(s.body)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
+		ev, ok := <-events
+		if !ok {
+			if err := s.stream.Err(); err != nil {
+				s.err = err
 				s.done = true
-				return llm.Chunk{}, io.EOF
+				return llm.Chunk{}, err
 			}
-			s.err = err
-			s.done = true
-			return llm.Chunk{}, err
-		}
-		if len(payload) == 0 {
-			continue
-		}
-		var env struct {
-			Bytes string `json:"bytes"`
-		}
-		if err := json.Unmarshal(payload, &env); err != nil || env.Bytes == "" {
-			continue
-		}
-		rawEvent, err := base64.StdEncoding.DecodeString(env.Bytes)
-		if err != nil {
-			continue
-		}
-		chunk, emit, stop := s.applyAnthropicEvent(rawEvent)
-		if stop {
-			s.done = true
-			if emit {
-				return chunk, nil
+			if !s.emittedDone {
+				s.emittedDone = true
+				s.done = true
+				return llm.Chunk{Kind: llm.ChunkDone}, nil
 			}
+			s.done = true
 			return llm.Chunk{}, io.EOF
 		}
-		if emit {
-			return chunk, nil
-		}
-	}
-}
 
-func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
-	var ev struct {
-		Type    string `json:"type"`
-		Index   int    `json:"index"`
-		Message struct {
-			Usage struct {
-				InputTokens              int `json:"input_tokens"`
-				OutputTokens             int `json:"output_tokens"`
-				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-			} `json:"usage"`
-		} `json:"message"`
-		ContentBlock struct {
-			Type string `json:"type"`
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"content_block"`
-		Delta struct {
-			Type        string `json:"type"`
-			Text        string `json:"text"`
-			Thinking    string `json:"thinking"`
-			PartialJSON string `json:"partial_json"`
-			StopReason  string `json:"stop_reason"`
-		} `json:"delta"`
-		Usage struct {
-			InputTokens              int `json:"input_tokens"`
-			OutputTokens             int `json:"output_tokens"`
-			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(raw, &ev); err != nil {
-		return llm.Chunk{}, false, false
-	}
-
-	switch ev.Type {
-	case "message_start":
-		if ev.Message.Usage.InputTokens > 0 {
-			s.usage.InputTokens = ev.Message.Usage.InputTokens
-		}
-		if ev.Message.Usage.OutputTokens > 0 {
-			s.usage.OutputTokens = ev.Message.Usage.OutputTokens
-		}
-		if ev.Message.Usage.CacheReadInputTokens > 0 {
-			s.usage.CacheReadTokens = ev.Message.Usage.CacheReadInputTokens
-		}
-		if ev.Message.Usage.CacheCreationInputTokens > 0 {
-			s.usage.CacheWriteTokens = ev.Message.Usage.CacheCreationInputTokens
-		}
-	case "content_block_start":
-		if ev.ContentBlock.Type == "tool_use" {
-			tc := &pendingToolCall{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
-			s.toolCalls[ev.Index] = tc
-			s.toolOrder = append(s.toolOrder, ev.Index)
-			return llm.Chunk{
-				Kind:       llm.ChunkToolCallStart,
-				BlockIndex: ev.Index,
-				ToolCallID: llm.CallID(ev.ContentBlock.ID),
-				ToolName:   ev.ContentBlock.Name,
-			}, true, false
-		}
-	case "content_block_delta":
-		switch ev.Delta.Type {
-		case "text_delta":
-			s.textBuf.WriteString(ev.Delta.Text)
-			return llm.Chunk{Kind: llm.ChunkText, BlockIndex: ev.Index, Text: ev.Delta.Text}, true, false
-		case "thinking_delta":
-			s.reasoningBuf.WriteString(ev.Delta.Thinking)
-			return llm.Chunk{Kind: llm.ChunkReasoning, BlockIndex: ev.Index, Text: ev.Delta.Thinking}, true, false
-		case "input_json_delta":
-			if tc, ok := s.toolCalls[ev.Index]; ok {
-				tc.args.WriteString(ev.Delta.PartialJSON)
+		switch v := ev.(type) {
+		case *types.ConverseStreamOutputMemberContentBlockStart:
+			idx := int(aws.ToInt32(v.Value.ContentBlockIndex))
+			if start, ok := v.Value.Start.(*types.ContentBlockStartMemberToolUse); ok {
+				id := aws.ToString(start.Value.ToolUseId)
+				name := aws.ToString(start.Value.Name)
+				tc := &pendingToolCall{id: id, name: name}
+				s.toolCalls[idx] = tc
+				s.toolOrder = append(s.toolOrder, idx)
 				return llm.Chunk{
-					Kind:         llm.ChunkToolCallDelta,
-					BlockIndex:   ev.Index,
-					ToolCallID:   llm.CallID(tc.id),
-					ToolName:     tc.name,
-					ArgumentsRaw: ev.Delta.PartialJSON,
-				}, true, false
+					Kind:       llm.ChunkToolCallStart,
+					BlockIndex: idx,
+					ToolCallID: llm.CallID(id),
+					ToolName:   name,
+				}, nil
+			}
+		case *types.ConverseStreamOutputMemberContentBlockDelta:
+			idx := int(aws.ToInt32(v.Value.ContentBlockIndex))
+			switch d := v.Value.Delta.(type) {
+			case *types.ContentBlockDeltaMemberText:
+				s.textBuf.WriteString(d.Value)
+				return llm.Chunk{Kind: llm.ChunkText, BlockIndex: idx, Text: d.Value}, nil
+			case *types.ContentBlockDeltaMemberReasoningContent:
+				switch rd := d.Value.(type) {
+				case *types.ReasoningContentBlockDeltaMemberText:
+					s.reasoningBuf.WriteString(rd.Value)
+					return llm.Chunk{Kind: llm.ChunkReasoning, BlockIndex: idx, Text: rd.Value}, nil
+				case *types.ReasoningContentBlockDeltaMemberSignature:
+					s.reasoningSig += rd.Value
+				}
+			case *types.ContentBlockDeltaMemberToolUse:
+				if tc, ok := s.toolCalls[idx]; ok {
+					partial := aws.ToString(d.Value.Input)
+					tc.args.WriteString(partial)
+					return llm.Chunk{
+						Kind:         llm.ChunkToolCallDelta,
+						BlockIndex:   idx,
+						ToolCallID:   llm.CallID(tc.id),
+						ToolName:     tc.name,
+						ArgumentsRaw: partial,
+					}, nil
+				}
+			}
+		case *types.ConverseStreamOutputMemberMessageStop:
+			s.stopReason = mapConverseStopReason(v.Value.StopReason)
+		case *types.ConverseStreamOutputMemberMetadata:
+			if v.Value.Usage != nil {
+				s.usage.InputTokens = int(aws.ToInt32(v.Value.Usage.InputTokens))
+				s.usage.OutputTokens = int(aws.ToInt32(v.Value.Usage.OutputTokens))
+				s.usage.CacheReadTokens = int(aws.ToInt32(v.Value.Usage.CacheReadInputTokens))
+				s.usage.CacheWriteTokens = int(aws.ToInt32(v.Value.Usage.CacheWriteInputTokens))
+				s.hasUsage = true
 			}
 		}
-	case "message_delta":
-		if ev.Usage.InputTokens > 0 {
-			s.usage.InputTokens = ev.Usage.InputTokens
-		}
-		if ev.Usage.OutputTokens > 0 {
-			s.usage.OutputTokens = ev.Usage.OutputTokens
-		}
-		if ev.Usage.CacheReadInputTokens > 0 {
-			s.usage.CacheReadTokens = ev.Usage.CacheReadInputTokens
-		}
-		if ev.Usage.CacheCreationInputTokens > 0 {
-			s.usage.CacheWriteTokens = ev.Usage.CacheCreationInputTokens
-		}
-		if ev.Delta.StopReason != "" {
-			s.stopReason = mapStopReason(ev.Delta.StopReason)
-		}
-	case "message_stop":
-		return llm.Chunk{Kind: llm.ChunkDone}, true, true
 	}
-	return llm.Chunk{}, false, false
 }
 
-func mapStopReason(raw string) llm.StopReason {
-	switch raw {
-	case "end_turn", "stop_sequence":
+// UsageSoFar implements llm.UsageReporter so budget.Provider can tighten
+// retained reservations when a stream terminates early.
+func (s *converseStream) UsageSoFar() (llm.Usage, bool) {
+	if !s.hasUsage {
+		return llm.Usage{}, false
+	}
+	u := s.usage
+	u.InputTokens += u.CacheReadTokens + u.CacheWriteTokens
+	u.ServiceTier = s.serviceTier
+	return u, true
+}
+
+func mapConverseStopReason(r types.StopReason) llm.StopReason {
+	switch r {
+	case types.StopReasonEndTurn, types.StopReasonStopSequence:
 		return llm.StopEndTurn
-	case "tool_use":
+	case types.StopReasonToolUse:
 		return llm.StopToolUse
-	case "max_tokens":
+	case types.StopReasonMaxTokens:
 		return llm.StopMaxTokens
-	case "refusal":
+	case types.StopReasonGuardrailIntervened, types.StopReasonContentFiltered:
 		return llm.StopRefusal
 	default:
 		return llm.StopOther
 	}
 }
 
-func (s *eventStream) Response() (llm.Response, error) {
+func (s *converseStream) Response() (llm.Response, error) {
 	if s.err != nil {
 		return llm.Response{}, s.err
 	}
 	var content []llm.ContentBlock
 	if s.reasoningBuf.Len() > 0 {
-		content = append(content, llm.ReasoningBlock{Text: s.reasoningBuf.String()})
+		content = append(content, llm.ReasoningBlock{
+			Text:      s.reasoningBuf.String(),
+			Signature: s.reasoningSig,
+		})
 	}
 	if s.textBuf.Len() > 0 {
 		content = append(content, llm.TextBlock{Text: s.textBuf.String()})
@@ -799,10 +1026,11 @@ func (s *eventStream) Response() (llm.Response, error) {
 			reason = llm.StopEndTurn
 		}
 	}
-	// Anthropic's wire input_tokens counts only uncached input tokens, while
-	// llm.Usage.InputTokens is the whole prompt (matching anthropic.wholePrompt).
+	// Bedrock Converse inputTokens counts uncached input tokens; llm.Usage.InputTokens
+	// is the whole prompt (uncached + cache read + cache write).
 	usage := s.usage
 	usage.InputTokens += usage.CacheReadTokens + usage.CacheWriteTokens
+	usage.ServiceTier = s.serviceTier
 	return llm.Response{
 		Message: llm.Message{
 			Role:    llm.RoleAssistant,
@@ -818,54 +1046,9 @@ func (s *eventStream) Response() (llm.Response, error) {
 	}, nil
 }
 
-func (s *eventStream) Close() error {
-	return s.body.Close()
-}
-
-// readEventStreamFrame reads one AWS EventStream binary message and returns its
-// payload bytes. Frame layout:
-//
-//	[total_len: 4][headers_len: 4][prelude_crc: 4][headers: headers_len][payload: ...][msg_crc: 4]
-func readEventStreamFrame(r io.Reader) ([]byte, error) {
-	var prelude [12]byte
-	if _, err := io.ReadFull(r, prelude[:]); err != nil {
-		return nil, err
+func (s *converseStream) Close() error {
+	if s.stream == nil {
+		return nil
 	}
-	totalLen := binary.BigEndian.Uint32(prelude[0:4])
-	headersLen := binary.BigEndian.Uint32(prelude[4:8])
-	preludeCRC := binary.BigEndian.Uint32(prelude[8:12])
-	if crc32.ChecksumIEEE(prelude[0:8]) != preludeCRC {
-		return nil, errors.New("bedrock: eventstream prelude CRC mismatch")
-	}
-	const minFrameLen = 16
-	const maxFrameLen = 16 << 20
-	if totalLen < minFrameLen || totalLen > maxFrameLen || 12+headersLen+4 > totalLen {
-		return nil, fmt.Errorf("bedrock: invalid eventstream frame length %d (headers %d)", totalLen, headersLen)
-	}
-	rest := make([]byte, totalLen-12)
-	if _, err := io.ReadFull(r, rest); err != nil {
-		return nil, err
-	}
-	payloadEnd := len(rest) - 4
-	msgCRC := binary.BigEndian.Uint32(rest[payloadEnd:])
-	h := crc32.NewIEEE()
-	_, _ = h.Write(prelude[:])
-	_, _ = h.Write(rest[:payloadEnd])
-	if h.Sum32() != msgCRC {
-		return nil, errors.New("bedrock: eventstream message CRC mismatch")
-	}
-	return rest[headersLen:payloadEnd], nil
-}
-
-// encodeEventStreamFrame encodes a payload into a valid AWS EventStream binary
-// frame (used by tests).
-func encodeEventStreamFrame(payload []byte) []byte {
-	totalLen := uint32(12 + len(payload) + 4)
-	buf := make([]byte, totalLen)
-	binary.BigEndian.PutUint32(buf[0:4], totalLen)
-	binary.BigEndian.PutUint32(buf[4:8], 0)
-	binary.BigEndian.PutUint32(buf[8:12], crc32.ChecksumIEEE(buf[0:8]))
-	copy(buf[12:12+len(payload)], payload)
-	binary.BigEndian.PutUint32(buf[12+len(payload):], crc32.ChecksumIEEE(buf[:12+len(payload)]))
-	return buf
+	return s.stream.Close()
 }

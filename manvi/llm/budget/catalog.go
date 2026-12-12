@@ -15,13 +15,14 @@ const CatalogSchemaVersion = 1
 
 // CatalogModel is one model entry in the shared pricing catalog.
 type CatalogModel struct {
-	ModelID           string `json:"model_id"`
-	Provider          string `json:"provider"`
-	Rates             Rates  `json:"rates"`
-	LongPromptAbove   int    `json:"long_prompt_above,omitempty"`
-	LongRates         Rates  `json:"long_rates,omitempty"`
-	ReasoningInOutput bool   `json:"reasoning_in_output,omitempty"`
-	SearchRequest     int64  `json:"search_request,omitempty"`
+	ModelID           string    `json:"model_id"`
+	Provider          string    `json:"provider"`
+	Rates             Rates     `json:"rates"`
+	LongPromptAbove   int       `json:"long_prompt_above,omitempty"`
+	LongRates         Rates     `json:"long_rates,omitempty"`
+	ReasoningInOutput bool      `json:"reasoning_in_output,omitempty"`
+	SearchRequest     int64     `json:"search_request,omitempty"`
+	TierRates         TierRates `json:"tier_rates,omitzero"`
 }
 
 // Prices converts a catalog entry into the budget package's Prices struct.
@@ -32,6 +33,7 @@ func (m CatalogModel) Prices() Prices {
 		LongRates:         m.LongRates,
 		ReasoningInOutput: m.ReasoningInOutput,
 		SearchRequest:     m.SearchRequest,
+		TierRates:         m.TierRates,
 	}
 }
 
