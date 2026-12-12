@@ -1324,6 +1324,14 @@
           "required": false,
           "omitempty": true
         },
+        "max_protocol": {
+          "type": "integer",
+          "required": false
+        },
+        "min_protocol": {
+          "type": "integer",
+          "required": false
+        },
         "protocol": {
           "type": "integer",
           "required": true

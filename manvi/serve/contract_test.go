@@ -259,13 +259,39 @@ type contractField struct {
 	Fields    map[string]*contractField `json:"fields,omitempty"`
 }
 
+const (
+	unknownRequestFieldsIgnore = "ignore"
+	unknownRequestFieldsReject = "reject"
+)
+
+// opsIgnoringUnknownRequestFields lists the served operations whose request
+// decoders silently ignore unknown JSON object keys. Every other served
+// operation rejects unknown request fields (via strictParams, scanStrict,
+// decodeStrict, enhancementObject, json.RejectUnknownMembers, DisallowUnknownFields,
+// or dc-store's Input.fields).
+var opsIgnoringUnknownRequestFields = map[string]bool{
+	OpHello:              true,
+	OpPolicyCheckFile:    true,
+	OpPolicyCheckCommand: true,
+	OpCapabilityProbe:    true,
+	OpLocalScan:          true,
+	OpChatPrepare:        true,
+	OpChatSettle:         true,
+	OpChatForget:         true,
+	OpDevmapQuery:        true,
+	OpServeStatus:        true,
+	OpServeTakeover:      true,
+	opManagedWake:        true,
+}
+
 type serveContract struct {
-	Comment    string                    `json:"$comment"`
-	Protocol   int                       `json:"protocol"`
-	Ops        contractOps               `json:"ops"`
-	Operations map[string]contractOpSpec `json:"operations"`
-	Errors     []string                  `json:"errors"`
-	Types      map[string]*contractField `json:"types"`
+	Comment              string                    `json:"$comment"`
+	Protocol             int                       `json:"protocol"`
+	Ops                  contractOps               `json:"ops"`
+	Operations           map[string]contractOpSpec `json:"operations"`
+	Errors               []string                  `json:"errors"`
+	UnknownRequestFields map[string]string         `json:"unknown_request_fields"`
+	Types                map[string]*contractField `json:"types"`
 }
 
 type contractOps struct {
@@ -476,15 +502,24 @@ func currentContract(t *testing.T) serveContract {
 	errs := slices.Clone(contractErrorCodes)
 	slices.Sort(errs)
 
+	unknownRequestFields := make(map[string]string, len(full))
+	for _, op := range full {
+		if opsIgnoringUnknownRequestFields[op] {
+			unknownRequestFields[op] = unknownRequestFieldsIgnore
+		} else {
+			unknownRequestFields[op] = unknownRequestFieldsReject
+		}
+	}
 	c := serveContract{
 		Comment: "Generated from the Go types in manvi/serve by TestServeContractMatchesGoTypes; " +
 			"regenerate with MANVI_UPDATE_CONTRACT=1. Hosts mirror it and fail when they send a " +
 			"field or name an op this file does not declare. Additive-only within a protocol version.",
-		Protocol:   ProtocolVersion,
-		Ops:        contractOps{Always: always, Optional: optional},
-		Operations: opsMap,
-		Errors:     errs,
-		Types:      map[string]*contractField{},
+		Protocol:             ProtocolVersion,
+		Ops:                  contractOps{Always: always, Optional: optional},
+		Operations:           opsMap,
+		Errors:               errs,
+		UnknownRequestFields: unknownRequestFields,
+		Types:                map[string]*contractField{},
 	}
 	for name, typ := range contractTypes {
 		c.Types[name] = describeType(typ)
@@ -1186,4 +1221,33 @@ func scanServeErrorCodes(t *testing.T) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+func TestServeContractDeclaresHelloNegotiationAdditively(t *testing.T) {
+	raw, err := os.ReadFile(contractPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed serveContract
+	if err := json.Unmarshal(raw, &committed); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		typ, field string
+		required   bool
+	}{
+		{"HelloParams", "protocol", true},
+		{"HelloParams", "min_protocol", false},
+		{"HelloParams", "max_protocol", false},
+		{"HelloResult", "protocol", true},
+		{"HelloResult", "min_protocol", false},
+		{"HelloResult", "max_protocol", false},
+	} {
+		typ := committed.Types[c.typ]
+		if typ == nil || typ.Fields[c.field] == nil {
+			t.Errorf("%s.%s is not in the committed contract", c.typ, c.field)
+		} else if typ.Fields[c.field].Required != c.required {
+			t.Errorf("%s.%s required = %t, want %t", c.typ, c.field, typ.Fields[c.field].Required, c.required)
+		}
+	}
 }
