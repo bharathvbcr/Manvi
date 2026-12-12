@@ -325,6 +325,40 @@ func (s *Scrollback) enforceBounds() {
 	if drop == 0 {
 		return
 	}
+	prevDropped := s.dropped
+	if len(s.layout) > 0 {
+		droppedRows := len(s.layout)
+		for i, row := range s.layout {
+			if row.entry >= drop && !row.gap {
+				droppedRows = i
+				break
+			}
+		}
+		if droppedRows < len(s.layout) {
+			trimmed := make([]rowRef, len(s.layout)-droppedRows)
+			copy(trimmed, s.layout[droppedRows:])
+			for i := range trimmed {
+				trimmed[i].entry -= drop
+				if trimmed[i].capsuleStart >= drop {
+					trimmed[i].capsuleStart -= drop
+				} else {
+					trimmed[i].capsuleStart = -1
+				}
+			}
+			s.layout = trimmed
+		} else {
+			s.layout = nil
+		}
+		if !s.follow {
+			s.scroll -= droppedRows
+			if prevDropped == 0 {
+				s.scroll++
+			}
+			if s.scroll < 0 {
+				s.scroll = 0
+			}
+		}
+	}
 	s.entries = append([]*Entry(nil), s.entries[drop:]...)
 	s.bytes = held
 	s.dropped += drop
@@ -357,6 +391,30 @@ func (s *Scrollback) enforceBounds() {
 			}
 		}
 		s.expandedCapsules = shifted
+	}
+	if len(s.matches) > 0 {
+		kept := s.matches[:0]
+		pruned := 0
+		for _, idx := range s.matches {
+			if idx < drop {
+				pruned++
+				continue
+			}
+			kept = append(kept, idx-drop)
+		}
+		if len(kept) == 0 {
+			s.matches = nil
+			s.matchIdx = 0
+		} else {
+			s.matches = kept
+			s.matchIdx -= pruned
+			if s.matchIdx < 0 {
+				s.matchIdx = 0
+			}
+			if s.matchIdx >= len(s.matches) {
+				s.matchIdx = len(s.matches) - 1
+			}
+		}
 	}
 	s.sel.Clear()
 }
@@ -1205,10 +1263,10 @@ func (s *Scrollback) SetSearch(query string, th Theme) bool {
 // revealMatch selects idx, expanding any enclosing collapsed work capsule and
 // unfolding the entry if folded so the matched text is visible on screen.
 func (s *Scrollback) revealMatch(idx int, th Theme) {
-	s.selected = idx
 	if idx < 0 || idx >= len(s.entries) {
 		return
 	}
+	s.selected = idx
 	if capStart := s.capsuleOf(idx); capStart >= 0 && !s.expandedCapsules[capStart] {
 		if s.expandedCapsules == nil {
 			s.expandedCapsules = map[int]bool{}
