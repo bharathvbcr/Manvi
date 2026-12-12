@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -128,6 +129,12 @@ func defaultRunWaylodeWorktree(ctx context.Context, root string, args []string) 
 	resolved, err := exec.LookPath(bin)
 	if err != nil {
 		return nil, fmt.Errorf("waylode-worktree binary not found (%s): %w", bin, err)
+	}
+	// cmd.Dir is the agent-writable repository root, so a relative resolution
+	// (an operator value or a PATH entry such as ".") would run an agent-written
+	// file. Only an absolute path is executed.
+	if !filepath.IsAbs(resolved) {
+		return nil, fmt.Errorf("waylode-worktree binary %q resolved to the relative path %q; set %s to an absolute path", bin, resolved, waylodeWorktreeEnvBinary)
 	}
 	runCtx, cancel := context.WithTimeout(ctx, prCommandTimeout)
 	defer cancel()
@@ -338,9 +345,7 @@ func (m PRModule) verifyDecisionApproval(ctx context.Context, decisionID, planHa
 	if m.Workbench == nil {
 		return "", "workbench_unavailable", "Refused: cannot verify decision_id without a configured Workbench client."
 	}
-	reqJSON, err := json.Marshal(struct {
-		ID string `json:"id"`
-	}{ID: decisionID})
+	reqJSON, err := json.Marshal(map[string]string{"id": decisionID})
 	if err != nil {
 		return "", "invalid_decision_id", err.Error()
 	}
@@ -349,7 +354,6 @@ func (m PRModule) verifyDecisionApproval(ctx context.Context, decisionID, planHa
 		return "", "decision_not_found", fmt.Sprintf("Refused: work.decisions.get failed for %q: %v", decisionID, err)
 	}
 	var dec struct {
-		ID       string `json:"id"`
 		Status   string `json:"status"`
 		Decision string `json:"decision"`
 	}

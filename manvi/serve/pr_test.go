@@ -5,12 +5,18 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"testing"
 )
 
 func TestPRModuleDelegatesLocalOpsAndFailsClosedOnExecute(t *testing.T) {
-	root := t.TempDir()
+	// The serve plane refuses a root that passes through a symlink (macOS
+	// TempDir is under /var -> /private/var), so hand it the resolved path.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if out, err := exec.Command("git", "init", root).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v (%s)", err, out)
 	}
