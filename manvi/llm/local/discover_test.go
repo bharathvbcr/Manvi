@@ -653,3 +653,116 @@ func TestCachedRuntimeExpiresAfterDiscoveryTTL(t *testing.T) {
 		t.Fatalf("d2 = %+v, want 262144 from Ollama after DiscoveryTTL expiry", d2)
 	}
 }
+
+func TestEmptyOllamaCapabilitiesPreserveToolsAndContextWindow(t *testing.T) {
+	const model = "custom-chat:latest"
+	cases := []struct {
+		name string
+		caps []string
+	}{
+		{name: "nil", caps: nil},
+		{name: "empty", caps: []string{}},
+		{name: "blank-only", caps: []string{"", "   ", "\t"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := ollamaServer(t, model, 262144, tc.caps)
+
+			a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+			dims := a.Dimensions(context.Background(), model)
+			if dims.ContextWindow != 262144 || dims.Source != SourceOllama {
+				t.Fatalf("dims = %+v, want ContextWindow 262144 from %q", dims, SourceOllama)
+			}
+			if dims.CapabilitiesKnown {
+				t.Fatalf("CapabilitiesKnown = true for %s capabilities; unknown metadata must not be treated as known", tc.name)
+			}
+			if dims.Embedding() {
+				t.Fatalf("Embedding() = true for %s capabilities; unknown metadata must not classify a chat model as embedding", tc.name)
+			}
+
+			cap, ok := a.Capability(model)
+			if !ok {
+				t.Fatal("the model was not served")
+			}
+			if !cap.SupportsTools {
+				t.Fatal("SupportsTools = false; omitting Ollama capabilities must preserve the operator's tool setting")
+			}
+			err := cap.Validate(llm.Request{
+				Model:    model,
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+				Tools:    []llm.ToolSchema{{Name: "read_file"}},
+			})
+			if err != nil {
+				t.Fatalf("Validate rejected tool request despite operator SupportsTools=true: %v", err)
+			}
+
+			disabled := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: false}, noCredential)
+			capDisabled, ok := disabled.Capability(model)
+			if !ok {
+				t.Fatal("the model was not served")
+			}
+			if capDisabled.SupportsTools {
+				t.Fatal("SupportsTools = true; operator SupportsTools=false must stay disabled")
+			}
+		})
+	}
+}
+
+func TestOllamaVisionModelRejectsImagesDuringValidation(t *testing.T) {
+	const model = "qwen3-vl:8b"
+	var chatCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": model, "object": "model"}},
+			})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen3vl.context_length": 131072},
+				"capabilities": []string{"completion", "vision", "tools"},
+			})
+		case "/v1/chat/completions":
+			chatCalls++
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if !dims.SupportsVision {
+		t.Fatal("dims.SupportsVision = false, want true so metadata reporting keeps Ollama vision info")
+	}
+
+	cap, ok := a.Capability(model)
+	if !ok {
+		t.Fatal("the model was not served")
+	}
+	if cap.SupportsImages {
+		t.Fatal("cap.SupportsImages = true, want false because openaicompat does not encode images")
+	}
+
+	_, err := a.Stream(context.Background(), llm.Request{
+		Model: model,
+		Messages: []llm.Message{{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "describe this"},
+				llm.ImageBlock{MediaType: "image/png", Data: []byte{0x89, 'P', 'N', 'G'}},
+			},
+		}},
+	})
+	if err == nil {
+		t.Fatal("Stream accepted an image block; expected early rejection during capability validation")
+	}
+	if !strings.Contains(err.Error(), "does not accept images") {
+		t.Fatalf("Stream error = %q, want capability validation error containing %q", err.Error(), "does not accept images")
+	}
+	if chatCalls != 0 {
+		t.Fatalf("/v1/chat/completions was called %d times; image request must be rejected before wire encoding", chatCalls)
+	}
+}
