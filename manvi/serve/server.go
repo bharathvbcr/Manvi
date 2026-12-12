@@ -54,6 +54,9 @@ type Server struct {
 	// laneErr is the first write failure a lane hit. A lane cannot return it
 	// to anyone, so Serve reports it when it ends.
 	laneErr error
+	// activeLanes is the live lane pool while Serve is running, used by
+	// serve.cancel to cancel queued or in-flight lane requests.
+	activeLanes *lanes
 
 	// chat holds per-conversation compaction ledgers and calibrators. It is
 	// what makes compaction one-way rather than recomputed each step.
@@ -133,6 +136,7 @@ func New(w io.Writer, opts Options) *Server {
 		OpChatPrepare:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
 		OpChatSettle:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) },
 		OpChatForget:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) },
+		OpServeCancel:        func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.serveCancel(raw) },
 	}
 	for _, name := range ops {
 		if err := router.Register(name, builtins[name]); err != nil {
@@ -166,6 +170,7 @@ var ops = []string{
 	OpChatPrepare,
 	OpChatSettle,
 	OpChatForget,
+	OpServeCancel,
 }
 
 // Serve reads requests until r is exhausted or ctx is cancelled.
@@ -185,10 +190,18 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
 	pool := newLanes(s)
+	s.mu.Lock()
+	s.activeLanes = pool
+	s.mu.Unlock()
 	// Every way out of the loop waits for the lanes: their requests were
 	// accepted, so each is owed its one response.
 	defer func() {
 		pool.drain()
+		s.mu.Lock()
+		if s.activeLanes == pool {
+			s.activeLanes = nil
+		}
+		s.mu.Unlock()
 		if flushErr := s.flush(); err == nil {
 			err = flushErr
 		}
@@ -353,12 +366,21 @@ func recoveredTo(diagnostics io.Writer, fn func() (any, *Error)) (result any, op
 
 // dispatch runs one request and writes exactly one response.
 func (s *Server) dispatch(ctx context.Context, req Request) {
+	s.dispatchLane(ctx, req, nil)
+}
+
+// dispatchLane runs one request and writes exactly one response, normalizing
+// errors from a serve.cancel-cancelled request to E_CANCELLED.
+func (s *Server) dispatchLane(ctx context.Context, req Request, cancelEntry *laneCancelEntry) {
 	diagnostics := s.diagnostics
 	if diagnostics == nil {
 		diagnostics = os.Stderr
 	}
 	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
+		if cancelEntry != nil && cancelEntry.cancelled.Load() {
+			opErr = cancelledError()
+		}
 		s.writeResponse(Response{ID: req.ID, OK: false, Error: opErr})
 		return
 	}
@@ -374,6 +396,23 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 		return
 	}
 	s.writeResponse(Response{ID: req.ID, OK: true, Result: encoded})
+}
+
+func (s *Server) serveCancel(raw json.RawMessage) (any, *Error) {
+	var p ServeCancelParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, badRequest("serve.cancel params: %v", err)
+		}
+	}
+	if strings.TrimSpace(p.ID) == "" {
+		return nil, badRequest("serve.cancel requires a non-empty id")
+	}
+	s.mu.Lock()
+	pool := s.activeLanes
+	s.mu.Unlock()
+	cancelled := pool != nil && pool.cancel(p.ID)
+	return ServeCancelResult{ID: p.ID, Cancelled: cancelled}, nil
 }
 
 func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {

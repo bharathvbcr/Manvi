@@ -46,6 +46,8 @@ var contractTypes = map[string]reflect.Type{
 	"ScanView":           reflect.TypeFor[ScanView](),
 	"VerifyTaskParams":   reflect.TypeFor[VerifyTaskParams](),
 	"VerifyGetParams":    reflect.TypeFor[VerifyGetParams](),
+	"VerifyCancelParams": reflect.TypeFor[VerifyCancelParams](),
+	"VerifyCancelResult": reflect.TypeFor[VerifyCancelResult](),
 	"VerifyResult":       reflect.TypeFor[VerifyResult](),
 	"SuggestParams":      reflect.TypeFor[SuggestParams](),
 	"SuggestResult":      reflect.TypeFor[SuggestResult](),
@@ -63,12 +65,14 @@ var contractTypes = map[string]reflect.Type{
 	"PrepareParams":         reflect.TypeFor[PrepareParams](),
 	"PrepareResult":         reflect.TypeFor[PrepareResult](),
 	// The ops of a socket-served server (`manvi serve --listen`): serve.status,
-	// serve.stop_all and serve.takeover.
+	// serve.stop_all and serve.takeover, plus inline serve.cancel.
 	"ServeStatusResult":   reflect.TypeFor[ServeStatusResult](),
 	"ServeJob":            reflect.TypeFor[ServeJob](),
 	"ServeStopAllParams":  reflect.TypeFor[ServeStopAllParams](),
 	"ServeStopAllResult":  reflect.TypeFor[ServeStopAllResult](),
 	"ServeTakeoverResult": reflect.TypeFor[ServeTakeoverResult](),
+	"ServeCancelParams":   reflect.TypeFor[ServeCancelParams](),
+	"ServeCancelResult":   reflect.TypeFor[ServeCancelResult](),
 	// The host-only one-shot completion: work.assist.complete.
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),

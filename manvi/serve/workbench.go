@@ -195,6 +195,15 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
+		if err := r.Register(OpVerifyCancel, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+			result, err := m.Verify.Cancel(raw)
+			if err != nil {
+				return nil, workbenchHostError("verification", err)
+			}
+			return result, nil
+		}); err != nil {
+			return err
+		}
 	}
 	if m.Runner != nil {
 		if m.Configuration != nil {

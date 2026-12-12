@@ -776,10 +776,106 @@ func TestVerifyOpsAreRegisteredOnlyWithARunner(t *testing.T) {
 	h := newVerifyHarness(t, []string{"adds A"}, nil)
 	with := opsOf(t, Options{Modules: []Module{WorkbenchModule{Client: h.client, Verify: h.runner}}})
 	without := opsOf(t, Options{Modules: []Module{WorkbenchModule{Client: h.client}}})
-	for _, op := range []string{OpVerifyTask, OpVerifyGet} {
+	for _, op := range []string{OpVerifyTask, OpVerifyGet, OpVerifyCancel} {
 		if !slices.Contains(with, op) || slices.Contains(without, op) {
 			t.Fatalf("%s advertised with=%v without=%v", op, slices.Contains(with, op), slices.Contains(without, op))
 		}
+	}
+}
+
+func TestVerifyCancelStopsActiveJobAndReleasesLeaseWithinGrace(t *testing.T) {
+	oldGrace := verifyStopGrace
+	verifyStopGrace = 100 * time.Millisecond
+	defer func() { verifyStopGrace = oldGrace }()
+
+	for _, tc := range []struct {
+		name           string
+		ignoreCanceled bool
+	}{
+		{name: "responsive critic", ignoreCanceled: false},
+		{name: "unresponsive critic bounded by verifyStopGrace", ignoreCanceled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			criticStarted := make(chan struct{})
+			criticRelease := make(chan struct{})
+			defer close(criticRelease)
+
+			leaseHeld := make(chan struct{})
+			leaseReleased := make(chan struct{})
+			var leaseOnce sync.Once
+			h := newVerifyHarness(t, []string{"adds A"}, func(d *VerifyDeps) {
+				d.Lease = func(string) (func(), *Error) {
+					close(leaseHeld)
+					return func() { leaseOnce.Do(func() { close(leaseReleased) }) }, nil
+				}
+			})
+			h.critic.answer = func(ctx context.Context, _ string, _ int) (string, error) {
+				close(criticStarted)
+				if tc.ignoreCanceled {
+					<-criticRelease
+					return "", errors.New("abandoned")
+				}
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+			h.change()
+
+			s := startSession(t, t.Context(), Options{Modules: []Module{
+				WorkbenchModule{Client: h.client, Verify: h.runner},
+			}})
+			s.send("start", OpVerifyTask, string(h.params("t", "req-cancel")))
+			startResp := s.await("start", 5*time.Second)
+			if !startResp.OK {
+				t.Fatalf("work.verify.task failed: %+v", startResp.Error)
+			}
+			select {
+			case <-leaseHeld:
+			case <-time.After(2 * time.Second):
+				t.Fatal("verification did not acquire CheckoutLease")
+			}
+			select {
+			case <-criticStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("critic did not start")
+			}
+
+			cancelBegun := time.Now()
+			s.send("cancel", OpVerifyCancel, `{"request_id":"req-cancel"}`)
+			cancelResp := s.await("cancel", time.Second)
+			if !cancelResp.OK {
+				t.Fatalf("work.verify.cancel failed: %+v", cancelResp.Error)
+			}
+			var res VerifyCancelResult
+			if err := json.Unmarshal(cancelResp.Result, &res); err != nil {
+				t.Fatal(err)
+			}
+			if res.RequestID != "req-cancel" || !res.Cancelled {
+				t.Fatalf("cancel result = %+v, want {RequestID:req-cancel Cancelled:true}", res)
+			}
+
+			select {
+			case <-leaseReleased:
+			case <-time.After(verifyStopGrace + time.Second):
+				t.Fatalf("CheckoutLease was not released within verifyStopGrace (%s)", verifyStopGrace)
+			}
+			if elapsed := time.Since(cancelBegun); elapsed > verifyStopGrace+500*time.Millisecond {
+				t.Fatalf("CheckoutLease released after %v (verifyStopGrace=%v)", elapsed, verifyStopGrace)
+			}
+
+			// Unknown request_id returns cancelled=false without error.
+			s.send("cancel-unknown", OpVerifyCancel, `{"request_id":"no-such-req"}`)
+			unk := s.await("cancel-unknown", time.Second)
+			if !unk.OK {
+				t.Fatalf("cancel unknown failed: %+v", unk.Error)
+			}
+			var unkRes VerifyCancelResult
+			if err := json.Unmarshal(unk.Result, &unkRes); err != nil {
+				t.Fatal(err)
+			}
+			if unkRes.Cancelled {
+				t.Fatalf("cancel unknown reported cancelled=true: %+v", unkRes)
+			}
+		})
 	}
 }
 

@@ -353,12 +353,30 @@ type cachedSubsystemEntry struct {
 	graph   *repomap.Map
 }
 
+// subsystemLoadBudget bounds how long an inline policy.check.file waits for an
+// uncached code_graph.json load before degrading honestly to nil. A variable so
+// tests can shorten it.
+var subsystemLoadBudget = 250 * time.Millisecond
+
+// loadCodeGraph loads a code_graph.json artifact. A variable so tests can
+// inject a slow loader without depending on filesystem latency.
+var loadCodeGraph = repomap.LoadIfPresent
+
+type subsystemLoad struct {
+	path    string
+	size    int64
+	modTime time.Time
+	done    chan struct{}
+	graph   *repomap.Map
+}
+
 // subsystemCache caches loaded *repomap.Map artifacts per repository root keyed
 // by file path, size and mtime so policy.check.file evaluates neighbor scope
 // without re-parsing code_graph.json on every write check.
 type subsystemCache struct {
-	mu      sync.Mutex
-	entries map[string]cachedSubsystemEntry
+	mu       sync.Mutex
+	entries  map[string]cachedSubsystemEntry
+	inFlight map[string]*subsystemLoad
 }
 
 func (c *subsystemCache) load(root string) policy.SubsystemMap {
@@ -376,8 +394,11 @@ func (c *subsystemCache) load(root string) policy.SubsystemMap {
 		c.mu.Unlock()
 		return nil
 	}
+	size := info.Size()
+	modTime := info.ModTime()
+
 	c.mu.Lock()
-	if prev, ok := c.entries[canon]; ok && prev.path == graphPath && prev.size == info.Size() && prev.modTime.Equal(info.ModTime()) {
+	if prev, ok := c.entries[canon]; ok && prev.path == graphPath && prev.size == size && prev.modTime.Equal(modTime) {
 		g := prev.graph
 		c.mu.Unlock()
 		if g == nil {
@@ -385,28 +406,72 @@ func (c *subsystemCache) load(root string) policy.SubsystemMap {
 		}
 		return g
 	}
+	flight := c.inFlight[canon]
+	if flight == nil || flight.path != graphPath || flight.size != size || !flight.modTime.Equal(modTime) {
+		if c.inFlight == nil {
+			c.inFlight = make(map[string]*subsystemLoad)
+		}
+		flight = &subsystemLoad{
+			path:    graphPath,
+			size:    size,
+			modTime: modTime,
+			done:    make(chan struct{}),
+		}
+		c.inFlight[canon] = flight
+		loader := loadCodeGraph
+		go func(f *subsystemLoad) {
+			m, err := loader(f.path)
+			c.mu.Lock()
+			if err == nil && m != nil {
+				f.graph = m
+				if c.entries == nil {
+					c.entries = make(map[string]cachedSubsystemEntry)
+				}
+				// Keep the cache bounded for long-lived multi-repo sidecars.
+				if len(c.entries) >= maxWarmDevmapPoolEntries {
+					clear(c.entries)
+				}
+				if c.inFlight[canon] == f {
+					c.entries[canon] = cachedSubsystemEntry{
+						path:    f.path,
+						size:    f.size,
+						modTime: f.modTime,
+						graph:   m,
+					}
+				}
+			}
+			if c.inFlight[canon] == f {
+				delete(c.inFlight, canon)
+			}
+			close(f.done)
+			c.mu.Unlock()
+		}(flight)
+	}
 	c.mu.Unlock()
 
-	m, err := repomap.LoadIfPresent(graphPath)
-	if err != nil || m == nil {
+	budget := subsystemLoadBudget
+	if budget <= 0 {
+		select {
+		case <-flight.done:
+			if flight.graph == nil {
+				return nil
+			}
+			return flight.graph
+		default:
+			return nil
+		}
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-flight.done:
+		if flight.graph == nil {
+			return nil
+		}
+		return flight.graph
+	case <-timer.C:
 		return nil
 	}
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[string]cachedSubsystemEntry)
-	}
-	// Keep the cache bounded for long-lived multi-repo sidecars.
-	if len(c.entries) >= maxWarmDevmapPoolEntries {
-		clear(c.entries)
-	}
-	c.entries[canon] = cachedSubsystemEntry{
-		path:    graphPath,
-		size:    info.Size(),
-		modTime: info.ModTime(),
-		graph:   m,
-	}
-	c.mu.Unlock()
-	return m
 }
 
 // findCodeGraphArtifact locates a repository's code_graph.json, preferring

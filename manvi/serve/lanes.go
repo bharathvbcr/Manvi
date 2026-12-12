@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -48,9 +49,11 @@ const laneQueue = 32
 func laneFor(op string) string {
 	switch op {
 	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpChatPrepare, OpChatSettle, OpChatForget,
-		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover:
-		// serve.status only reads, and serve.takeover on a controlling connection
-		// only says it already controls: neither may queue behind a slow lane.
+		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover,
+		OpServeCancel, OpVerifyCancel, OpScanGet, OpScanCancel:
+		// serve.status only reads, serve.takeover on a controlling connection
+		// only says it already controls, and cancel/status ops for in-flight
+		// work must never queue behind a slow lane.
 		return ""
 	case OpServeStopAll:
 		// It waits, up to a bound, for the jobs it cancelled to end. A lane of its
@@ -80,6 +83,10 @@ func laneFor(op string) string {
 		// Its own lane: a scan claim checks the index and must not queue
 		// behind, or hold up, board reads and writes.
 		return "scan"
+	case op == OpTasksOrganize || op == OpTasksSuggest:
+		// Board-wide read analytics hydrate many items and must not hold up
+		// board CRUD writes (such as work.items.put) on the work lane.
+		return "work-read"
 	case strings.HasPrefix(op, "work.runs.managed."):
 		return "managed"
 	case strings.HasPrefix(op, "work."):
@@ -154,22 +161,34 @@ func opDeadline(op string) time.Duration {
 	}
 }
 
+type laneCancelEntry struct {
+	cancel    context.CancelFunc
+	cancelled atomic.Bool
+}
+
 type laneJob struct {
-	ctx context.Context
-	req Request
+	ctx    context.Context
+	cancel context.CancelFunc
+	req    Request
+	entry  *laneCancelEntry
 }
 
 // lanes runs lane requests. The zero value is unusable; build with newLanes.
 type lanes struct {
-	s      *Server
-	mu     sync.Mutex
-	queues map[string]chan laneJob
-	closed bool
-	wg     sync.WaitGroup
+	s       *Server
+	mu      sync.Mutex
+	queues  map[string]chan laneJob
+	cancels map[string][]*laneCancelEntry
+	closed  bool
+	wg      sync.WaitGroup
 }
 
 func newLanes(s *Server) *lanes {
-	return &lanes{s: s, queues: map[string]chan laneJob{}}
+	return &lanes{
+		s:       s,
+		queues:  map[string]chan laneJob{},
+		cancels: map[string][]*laneCancelEntry{},
+	}
 }
 
 // submit queues req on its lane, starting the lane on first use. It reports
@@ -192,21 +211,80 @@ func (l *lanes) submit(ctx context.Context, name string, req Request) bool {
 			go l.run(q) //nolint:contextcheck // server-lifetime worker; see above
 		}
 	}
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	entry := &laneCancelEntry{cancel: jobCancel}
+	l.cancels[req.ID] = append(l.cancels[req.ID], entry)
 	select {
-	case q <- laneJob{ctx: ctx, req: req}:
+	case q <- laneJob{ctx: jobCtx, cancel: jobCancel, req: req, entry: entry}:
 		return true
 	default:
+		l.removeCancelLocked(req.ID, entry)
+		jobCancel()
 		return false
+	}
+}
+
+// cancel cancels any queued or in-flight lane request with the given wire id.
+func (l *lanes) cancel(id string) bool {
+	l.mu.Lock()
+	entries := append([]*laneCancelEntry(nil), l.cancels[id]...)
+	l.mu.Unlock()
+	if len(entries) == 0 {
+		return false
+	}
+	for _, entry := range entries {
+		entry.cancelled.Store(true)
+		entry.cancel()
+	}
+	return true
+}
+
+func (l *lanes) removeCancel(id string, target *laneCancelEntry) {
+	l.mu.Lock()
+	l.removeCancelLocked(id, target)
+	l.mu.Unlock()
+}
+
+func (l *lanes) removeCancelLocked(id string, target *laneCancelEntry) {
+	entries := l.cancels[id]
+	for i, entry := range entries {
+		if entry == target {
+			entries = append(entries[:i], entries[i+1:]...)
+			if len(entries) == 0 {
+				delete(l.cancels, id)
+			} else {
+				l.cancels[id] = entries
+			}
+			return
+		}
 	}
 }
 
 func (l *lanes) run(q chan laneJob) {
 	defer l.wg.Done()
 	for job := range q {
-		ctx, cancel := context.WithTimeout(job.ctx, deadlineFor(job.req.Op))
-		l.s.dispatch(ctx, job.req)
-		cancel()
+		l.runJob(job)
+	}
+}
+
+func (l *lanes) runJob(job laneJob) {
+	defer l.removeCancel(job.req.ID, job.entry)
+	defer job.cancel()
+	if job.entry.cancelled.Load() {
+		l.s.writeResponse(Response{ID: job.req.ID, OK: false, Error: cancelledError()})
 		l.s.flushLane()
+		return
+	}
+	ctx, cancel := context.WithTimeout(job.ctx, deadlineFor(job.req.Op))
+	defer cancel()
+	l.s.dispatchLane(ctx, job.req, job.entry)
+	l.s.flushLane()
+}
+
+func cancelledError() *Error {
+	return &Error{
+		Code:    ErrCancelled,
+		Message: "request cancelled by serve.cancel",
 	}
 }
 

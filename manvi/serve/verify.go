@@ -56,6 +56,8 @@ const (
 	OpVerifyTask = "work.verify.task"
 	// OpVerifyGet reads a verification record.
 	OpVerifyGet = "work.verify.get"
+	// OpVerifyCancel cancels a running verification job and releases its lease.
+	OpVerifyCancel = "work.verify.cancel"
 
 	// verifyEvidenceType is the dc-store evidence type a record is stored under.
 	// Evidence rows are append-only; the newest row for a request_id is its
@@ -198,6 +200,17 @@ type VerifyTaskParams struct {
 type VerifyGetParams struct {
 	ItemID    string `json:"item_id"`
 	RequestID string `json:"request_id,omitempty"`
+}
+
+// VerifyCancelParams is the work.verify.cancel request.
+type VerifyCancelParams struct {
+	RequestID string `json:"request_id"`
+}
+
+// VerifyCancelResult is the work.verify.cancel answer.
+type VerifyCancelResult struct {
+	RequestID string `json:"request_id"`
+	Cancelled bool   `json:"cancelled"`
 }
 
 // VerifyChanges describes the change set the verdict is about.
@@ -660,6 +673,27 @@ type verifyItem struct {
 	Title          string
 	Criteria       []string
 	CriteriaCapped bool
+}
+
+// Cancel cancels a running verification job by request_id. It never blocks on
+// storage or on the job's goroutine so it is safe to dispatch inline; the job
+// settles and releases its worktree lease within verifyStopGrace.
+func (r *VerifyRunner) Cancel(raw json.RawMessage) (VerifyCancelResult, error) {
+	var params VerifyCancelParams
+	if err := decodeStrict(raw, &params); err != nil {
+		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+	}
+	if strings.TrimSpace(params.RequestID) == "" || len(params.RequestID) > 128 || !utf8.ValidString(params.RequestID) || strings.ContainsAny(params.RequestID, "\x00\n\r") {
+		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: "request_id is required"}
+	}
+	r.mu.Lock()
+	job := r.jobs[params.RequestID]
+	r.mu.Unlock()
+	if job == nil {
+		return VerifyCancelResult{RequestID: params.RequestID, Cancelled: false}, nil
+	}
+	job.cancel()
+	return VerifyCancelResult{RequestID: params.RequestID, Cancelled: true}, nil
 }
 
 // Close cancels running jobs and waits, bounded, for them to settle. A job
