@@ -291,6 +291,7 @@ func (j *managedJob) notifyStream() {
 		close(ch)
 	}
 }
+
 type managedCallback struct {
 	request  codingagent.Request
 	captured store.DecisionRequest
