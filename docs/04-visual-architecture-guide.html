@@ -58,8 +58,8 @@
     --ok-soft:    #E4F3EB;
     --focus-ring: #C9384A;
     --link:       #07647E;
-    --link-hover: #054B60;
-    --link-visited: #5E3A8C;
+    --link-hover: #044659;
+    --link-visited:#5B2E91;
     --shadow:     0 2px 4px rgba(0,0,0,0.04), 0 12px 32px -8px rgba(0,0,0,0.08);
 
     --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -92,8 +92,8 @@
       --ok:         #57C788;
       --ok-soft:    #123522;
       --link:       #63C9E3;
-      --link-hover: #8AD8EC;
-      --link-visited: #C4A5F7;
+      --link-hover: #97DFF0;
+      --link-visited:#C7A4FF;
       --shadow:     0 2px 4px rgba(0,0,0,0.3), 0 12px 32px -8px rgba(0,0,0,0.6);
     }
   }
@@ -123,9 +123,193 @@
     --ok:         #57C788;
     --ok-soft:    #123522;
     --link:       #63C9E3;
-    --link-hover: #8AD8EC;
-    --link-visited: #C4A5F7;
+    --link-hover: #97DFF0;
+    --link-visited:#C7A4FF;
     --shadow:     0 2px 4px rgba(0,0,0,0.3), 0 12px 32px -8px rgba(0,0,0,0.6);
+  }
+
+  /* High-contrast light layer (WCAG 2.2 AAA >= 7:1) */
+  @media (prefers-contrast: more) {
+    :root:not([data-contrast="standard"]) {
+      --paper:      #FFFFFF;
+      --surface:    #FFFFFF;
+      --surface-2:  #F2F2F0;
+      --sunken:     #EAEAE6;
+      --ink:        #0A0C0B;
+      --ink-2:      #1F2422;
+      --ink-3:      #3A403E;
+      --rule:       #59605E;
+      --rule-soft:  #757D7A;
+      --brand:      #7A1A1B;
+      --brand-soft: #FDECEC;
+      --accent:     #8F1D2C;
+      --accent-soft:#FDECEF;
+      --go:         #044E63;
+      --go-soft:    #E3F4F8;
+      --rust:       #7D300A;
+      --rust-soft:  #FDF0E8;
+      --amber:      #6E3E0B;
+      --amber-soft: #FDF2E4;
+      --crit:       #821B13;
+      --ok:         #154D2E;
+      --ok-soft:    #E4F5EC;
+      --link:       #044B61;
+      --link-hover: #023342;
+      --link-visited:#482475;
+      --shadow:     none;
+    }
+  }
+
+  :root[data-contrast="high"] {
+    --paper:      #FFFFFF;
+    --surface:    #FFFFFF;
+    --surface-2:  #F2F2F0;
+    --sunken:     #EAEAE6;
+    --ink:        #0A0C0B;
+    --ink-2:      #1F2422;
+    --ink-3:      #3A403E;
+    --rule:       #59605E;
+    --rule-soft:  #757D7A;
+    --brand:      #7A1A1B;
+    --brand-soft: #FDECEC;
+    --accent:     #8F1D2C;
+    --accent-soft:#FDECEF;
+    --go:         #044E63;
+    --go-soft:    #E3F4F8;
+    --rust:       #7D300A;
+    --rust-soft:  #FDF0E8;
+    --amber:      #6E3E0B;
+    --amber-soft: #FDF2E4;
+    --crit:       #821B13;
+    --ok:         #154D2E;
+    --ok-soft:    #E4F5EC;
+    --link:       #044B61;
+    --link-hover: #023342;
+    --link-visited:#482475;
+    --shadow:     none;
+  }
+
+  /* High-contrast dark layer (WCAG 2.2 AAA >= 7:1) */
+  @media (prefers-color-scheme: dark) and (prefers-contrast: more) {
+    :root:not([data-theme="light"]):not([data-contrast="standard"]) {
+      --paper:      #000000;
+      --surface:    #0B0D0C;
+      --surface-2:  #141816;
+      --sunken:     #1B201E;
+      --ink:        #FFFFFF;
+      --ink-2:      #E2E6E4;
+      --ink-3:      #BCC4C1;
+      --rule:       #8A9490;
+      --rule-soft:  #5C6562;
+      --brand:      #FF9EA0;
+      --brand-soft: #2E1011;
+      --accent:     #FF9AA7;
+      --accent-soft:#301015;
+      --go:         #6CE0F7;
+      --go-soft:    #0A242B;
+      --rust:       #FFAE7E;
+      --rust-soft:  #2E160A;
+      --amber:      #FFC778;
+      --amber-soft: #2B1B09;
+      --crit:       #FFA19A;
+      --ok:         #7FE8AC;
+      --ok-soft:    #0A2617;
+      --link:       #7BE0F7;
+      --link-hover: #B0EEFC;
+      --link-visited:#D9C2FF;
+      --shadow:     none;
+    }
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"])[data-contrast="high"] {
+      --paper:      #000000;
+      --surface:    #0B0D0C;
+      --surface-2:  #141816;
+      --sunken:     #1B201E;
+      --ink:        #FFFFFF;
+      --ink-2:      #E2E6E4;
+      --ink-3:      #BCC4C1;
+      --rule:       #8A9490;
+      --rule-soft:  #5C6562;
+      --brand:      #FF9EA0;
+      --brand-soft: #2E1011;
+      --accent:     #FF9AA7;
+      --accent-soft:#301015;
+      --go:         #6CE0F7;
+      --go-soft:    #0A242B;
+      --rust:       #FFAE7E;
+      --rust-soft:  #2E160A;
+      --amber:      #FFC778;
+      --amber-soft: #2B1B09;
+      --crit:       #FFA19A;
+      --ok:         #7FE8AC;
+      --ok-soft:    #0A2617;
+      --link:       #7BE0F7;
+      --link-hover: #B0EEFC;
+      --link-visited:#D9C2FF;
+      --shadow:     none;
+    }
+  }
+
+  @media (prefers-contrast: more) {
+    :root[data-theme="dark"]:not([data-contrast="standard"]) {
+      --paper:      #000000;
+      --surface:    #0B0D0C;
+      --surface-2:  #141816;
+      --sunken:     #1B201E;
+      --ink:        #FFFFFF;
+      --ink-2:      #E2E6E4;
+      --ink-3:      #BCC4C1;
+      --rule:       #8A9490;
+      --rule-soft:  #5C6562;
+      --brand:      #FF9EA0;
+      --brand-soft: #2E1011;
+      --accent:     #FF9AA7;
+      --accent-soft:#301015;
+      --go:         #6CE0F7;
+      --go-soft:    #0A242B;
+      --rust:       #FFAE7E;
+      --rust-soft:  #2E160A;
+      --amber:      #FFC778;
+      --amber-soft: #2B1B09;
+      --crit:       #FFA19A;
+      --ok:         #7FE8AC;
+      --ok-soft:    #0A2617;
+      --link:       #7BE0F7;
+      --link-hover: #B0EEFC;
+      --link-visited:#D9C2FF;
+      --shadow:     none;
+    }
+  }
+
+  :root[data-theme="dark"][data-contrast="high"] {
+    --paper:      #000000;
+    --surface:    #0B0D0C;
+    --surface-2:  #141816;
+    --sunken:     #1B201E;
+    --ink:        #FFFFFF;
+    --ink-2:      #E2E6E4;
+    --ink-3:      #BCC4C1;
+    --rule:       #8A9490;
+    --rule-soft:  #5C6562;
+    --brand:      #FF9EA0;
+    --brand-soft: #2E1011;
+    --accent:     #FF9AA7;
+    --accent-soft:#301015;
+    --go:         #6CE0F7;
+    --go-soft:    #0A242B;
+    --rust:       #FFAE7E;
+    --rust-soft:  #2E160A;
+    --amber:      #FFC778;
+    --amber-soft: #2B1B09;
+    --crit:       #FFA19A;
+    --ok:         #7FE8AC;
+    --ok-soft:    #0A2617;
+    --link:       #7BE0F7;
+    --link-hover: #B0EEFC;
+    --link-visited:#D9C2FF;
+    --shadow:     none;
   }
 
   * { box-sizing: border-box; }
@@ -176,6 +360,19 @@
   }
 
   main:focus:not(:focus-visible) { outline: none; }
+
+  a {
+    color: var(--link);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  a:visited { color: var(--link-visited); }
+  a:hover { color: var(--link-hover); }
+  a:focus-visible {
+    outline: 2px solid var(--link);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
 
   .wrap { max-width: 1060px; margin: 0 auto; }
 
@@ -253,7 +450,15 @@
     letter-spacing: -.02em;
   }
 
-  .theme-toggle {
+  .header-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .theme-toggle,
+  .contrast-toggle {
     font-family: var(--mono);
     font-size: 12px;
     background: var(--surface-2);
@@ -262,6 +467,21 @@
     border-radius: 4px;
     color: var(--ink-2);
     cursor: pointer;
+  }
+  .theme-toggle:hover,
+  .contrast-toggle:hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
+  .theme-toggle:focus-visible,
+  .contrast-toggle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .contrast-toggle[aria-pressed="true"] {
+    border-color: var(--ink);
+    color: var(--ink);
+    font-weight: 600;
   }
 
   .nav-bar {
@@ -272,7 +492,8 @@
     border-bottom: 1px solid var(--rule);
     margin-bottom: 40px;
   }
-  .nav-link {
+  .nav-link,
+  .nav-link:visited {
     font-family: var(--mono);
     font-size: 12.5px;
     text-decoration: none;
@@ -284,6 +505,7 @@
   }
   .nav-link:visited { color: var(--ink-2); }
   .nav-link:hover { border-color: var(--accent); color: var(--accent); }
+  .nav-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   h2 {
     font-size: 24px;
@@ -691,6 +913,51 @@
       overflow-wrap: anywhere;
     }
   }
+
+  @media (forced-colors: active) {
+    .plane-card,
+    .ipc-banner,
+    .ladder-box,
+    .sim-container,
+    .sim-result,
+    .detail-panel,
+    .card,
+    .tldr,
+    .callout,
+    details.more,
+    table.matrix {
+      border: 1px solid CanvasText;
+      box-shadow: none;
+    }
+    .plane-tag,
+    .badge-no-cgo,
+    .rule-pill,
+    .chip,
+    .step-num,
+    .theme-toggle,
+    .contrast-toggle,
+    .nav-link,
+    .comp-btn,
+    .presets button {
+      border: 1px solid CanvasText;
+    }
+    .comp-btn[aria-pressed="true"],
+    .contrast-toggle[aria-pressed="true"] {
+      border-color: Highlight;
+      outline: 2px solid Highlight;
+    }
+    a {
+      color: LinkText;
+    }
+    a:focus-visible,
+    button:focus-visible,
+    select:focus-visible,
+    input:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+  }
 </style>
 </head>
 <body>
@@ -720,7 +987,10 @@
         <p class="sub">A visual tour of how MANVI turns a language model into a coding agent you can audit: what runs where, what the policy gate decides, and why a turn can be trusted to have ended.</p>
       </div>
     </div>
-    <button type="button" class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
+    <div class="header-controls">
+      <button type="button" class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
+      <button type="button" class="contrast-toggle" id="contrastToggle" aria-pressed="false" onclick="toggleContrast()">Contrast: Standard</button>
+    </div>
     <span id="themeStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
   </header>
 
@@ -1093,6 +1363,74 @@ function toggleTheme() {
   const status = document.getElementById('themeStatus');
   if (status) status.textContent = 'Theme set to ' + label;
 }
+
+const CONTRAST_KEY = 'manvi-contrast';
+
+function readStoredContrast() {
+  try {
+    const val = window.localStorage.getItem(CONTRAST_KEY);
+    return val === 'high' || val === 'standard' ? val : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeStoredContrast(val) {
+  try {
+    window.localStorage.setItem(CONTRAST_KEY, val);
+  } catch (_) {
+    // Ignore storage errors on sandboxed or file:// origins.
+  }
+}
+
+function prefersMoreContrast() {
+  return Boolean(window.matchMedia && window.matchMedia('(prefers-contrast: more)').matches);
+}
+
+function isHighContrastActive() {
+  const attr = document.documentElement.getAttribute('data-contrast');
+  if (attr === 'high') return true;
+  if (attr === 'standard') return false;
+  return prefersMoreContrast();
+}
+
+function syncContrastButton() {
+  const btn = document.getElementById('contrastToggle');
+  if (!btn) return;
+  const high = isHighContrastActive();
+  btn.setAttribute('aria-pressed', high ? 'true' : 'false');
+  btn.textContent = high ? 'Contrast: High' : 'Contrast: Standard';
+}
+
+function initContrast() {
+  const stored = readStoredContrast();
+  if (stored) {
+    document.documentElement.setAttribute('data-contrast', stored);
+  }
+  syncContrastButton();
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-contrast: more)');
+    const onChange = () => {
+      if (!document.documentElement.hasAttribute('data-contrast')) {
+        syncContrastButton();
+      }
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+    } else if (typeof mq.addListener === 'function') {
+      mq.addListener(onChange);
+    }
+  }
+}
+
+function toggleContrast() {
+  const next = isHighContrastActive() ? 'standard' : 'high';
+  document.documentElement.setAttribute('data-contrast', next);
+  writeStoredContrast(next);
+  syncContrastButton();
+}
+
+initContrast();
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
