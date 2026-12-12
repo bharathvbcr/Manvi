@@ -15,6 +15,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
@@ -867,14 +868,14 @@ func (s *stream) apply(kind string, ev wireEvent) (llm.Chunk, bool, error) {
 	case EventInteractionCompleted:
 		s.completed = true
 		if ev.Interaction != nil {
-			if err := failedStatus(ev.Interaction.Status); err != nil {
-				return llm.Chunk{}, false, err
-			}
 			if u := ev.Interaction.Usage; u != nil {
 				s.usage.InputTokens = u.TotalInputTokens
 				s.usage.OutputTokens = u.TotalOutputTokens
 				s.usage.ReasoningTokens = u.ThoughtTokens
 				s.usage.CacheReadTokens = u.TotalCachedTokens
+			}
+			if err := failedStatus(ev.Interaction.Status); err != nil {
+				return llm.Chunk{}, false, err
 			}
 			s.stopReason = mapStatus(ev.Interaction.Status)
 		}
@@ -1427,6 +1428,14 @@ func (s *stream) Close() error {
 	return s.sse.Close()
 }
 
+// UsageSoFar reports the usage the stream had seen, answering
+// budget.UsageReporter. A prompt count is only trustworthy once the server has
+// sent one, so a stream that reported none answers false and the caller keeps
+// the worst-case reservation.
+func (s *stream) UsageSoFar() (llm.Usage, bool) {
+	return s.usage, s.usage.InputTokens > 0
+}
+
 var errStreamClosed = errors.New("gemini: stream is closed")
 
 // fail records err as the stream's failure and discards any chunks the failed
@@ -1467,6 +1476,25 @@ func mapStatus(status string) llm.StopReason {
 // ReplayableOn answers the ReasoningReplayer question for this adapter.
 func (a *Adapter) ReplayableOn(fromModel, toModel string) bool {
 	return ReplayableOn(fromModel, toModel)
+}
+
+// PriceOf answers budget.Pricer.
+func (a *Adapter) PriceOf(model string) (budget.Prices, bool) { return PriceOf(model) }
+
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. Each status
+// here is one the Interactions API documents as a refusal of the request
+// itself (aistudio.google.com/docs/api-errors, read 2026-12-10) — invalid
+// request or failed precondition (400), unauthenticated (401), depleted prepay
+// credits (402), forbidden (403), model or resource not found (404), payload
+// too large (413), or rate/quota limited (429). Uncertain 5xx failures (500,
+// 502, 503, 504) are not here: they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 429:
+		return true
+	}
+	return false
 }
 
 // AttemptGateSupported declares that every Interactions HTTP attempt uses the

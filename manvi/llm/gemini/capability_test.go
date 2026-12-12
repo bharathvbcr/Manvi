@@ -188,3 +188,66 @@ func TestGemini38FlashIsServedWithItsStatedLimits(t *testing.T) {
 		t.Fatalf("a served effort level was refused: %v", err)
 	}
 }
+
+// TestPublishedRates pins every Gemini price to Google AI Studio's model pages
+// (read 2026-12-10) as {input, cache write, cache read, output} in $/MTok x 1000,
+// and ensures only models with verified limits are priced.
+func TestPublishedRates(t *testing.T) {
+	wantRates := map[string][4]int64{
+		"gemini-4-hydrogen": {1_500, 1_500, 75, 7_500},
+		"gemini-3.8-flash":  {750, 750, 75, 3_750},
+	}
+	for model, want := range wantRates {
+		p, ok := PriceOf(model)
+		if !ok {
+			t.Errorf("%s has no price", model)
+			continue
+		}
+		if err := p.Validate(); err != nil {
+			t.Errorf("%s: invalid prices: %v", model, err)
+		}
+		if p.ReasoningInOutput {
+			t.Errorf("%s: Interactions API reports total_thought_tokens separately from total_output_tokens", model)
+		}
+		if got := [4]int64{p.Input, p.CacheWrite, p.CacheRead, p.Output}; got != want {
+			t.Errorf("%s rates = %v, want %v", model, got, want)
+		}
+	}
+	for model := range prices {
+		c, ok := Capability(model)
+		if !ok {
+			t.Errorf("%s is priced but not served", model)
+			continue
+		}
+		if c.ContextWindow <= 0 || c.MaxOutputTokens <= 0 {
+			t.Errorf("%s is priced but lacks verified limits (%d/%d)", model, c.ContextWindow, c.MaxOutputTokens)
+		}
+	}
+	for _, model := range Models() {
+		c, _ := Capability(model)
+		_, priced := PriceOf(model)
+		if (c.ContextWindow <= 0 || c.MaxOutputTokens <= 0) && priced {
+			t.Errorf("%s has unverified limits but is priced", model)
+		}
+	}
+	a := New("", nil)
+	if got, ok := a.PriceOf("gemini-3.8-flash"); !ok || got.Input != 750 {
+		t.Errorf("Adapter.PriceOf(gemini-3.8-flash) = %+v, %v", got, ok)
+	}
+	if _, ok := a.PriceOf("gemini-3.7-flash"); ok {
+		t.Error("Adapter.PriceOf(gemini-3.7-flash) returned ok for unpriced model")
+	}
+}
+
+func TestOnlyRefusalsOfTheRequestItselfAreUnbilled(t *testing.T) {
+	a := New("", nil)
+	for status, want := range map[int]bool{
+		400: true, 401: true, 402: true, 403: true, 404: true, 413: true, 429: true,
+		0: false, 200: false, 408: false, 409: false, 499: false,
+		500: false, 501: false, 502: false, 503: false, 504: false, 529: false,
+	} {
+		if got := a.RejectionUnbilled(status); got != want {
+			t.Errorf("RejectionUnbilled(%d) = %v, want %v", status, got, want)
+		}
+	}
+}
