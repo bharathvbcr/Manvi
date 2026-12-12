@@ -266,8 +266,14 @@ type Client struct {
 	// New sets DefaultHostedHeaderTimeout for a hosted endpoint and
 	// DefaultFirstTokenTimeout for a loopback one, whose server may send no
 	// headers until prefill is done. A timeout is reported as ErrHeaderTimeout
-	// and is retryable like any other transport fault.
+	// and is retryable like any other transport fault unless
+	// NoRetryHeaderTimeout is set.
 	ResponseHeaderTimeout time.Duration
+	// NoRetryHeaderTimeout marks ErrHeaderTimeout as permanent so Post and
+	// PostStream do not replay a request whose headers timed out. Local
+	// inference adapters set this because retrying a timed-out prefill wastes
+	// GPU compute on the same slow prompt.
+	NoRetryHeaderTimeout bool
 
 	// clock arms the response-header timer. Unexported because production has
 	// one clock and nil is it; the seam lets a test hold the timer's callback
@@ -606,6 +612,12 @@ func (c *Client) transportFailure(err error) *Error {
 	var loop *ErrTooManyRedirects
 	if errors.As(err, &loop) {
 		return &Error{Provider: c.Provider, Err: loop, permanent: true}
+	}
+	if c.NoRetryHeaderTimeout {
+		var timeout *ErrHeaderTimeout
+		if errors.As(err, &timeout) {
+			return &Error{Provider: c.Provider, Err: timeout, permanent: true}
+		}
 	}
 	return &Error{Provider: c.Provider, Err: err}
 }
