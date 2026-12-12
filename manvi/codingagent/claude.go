@@ -289,7 +289,7 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	if isoErr != nil {
 		return nil, beforeStart(isoErr)
 	}
-	wire, err := startConnectionOverrides(ctx, program, args, cwd, childenv.Inherit(), seatOverrides, validateClaudeFrame)
+	wire, err := startConnectionOverrides(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), options.ExtraEnv), seatOverrides, validateClaudeFrame)
 	if err != nil {
 		return nil, err
 	}

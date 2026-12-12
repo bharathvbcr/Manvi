@@ -5028,6 +5028,10 @@
           "type": "string",
           "required": true
         },
+        "budget_envelope": {
+          "type": "string",
+          "required": false
+        },
         "head": {
           "type": "string",
           "required": true
