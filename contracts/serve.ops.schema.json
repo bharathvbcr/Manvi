@@ -544,6 +544,11 @@
             "required": false
           }
         },
+        "allowed_push_branch": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "command": {
           "type": "string",
           "required": true

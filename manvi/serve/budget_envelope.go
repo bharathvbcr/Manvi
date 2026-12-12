@@ -56,6 +56,7 @@ type budgetConsumptionRecord struct {
 	Kind         string `json:"kind"`
 	RequestID    string `json:"request_id"`
 	Delta        uint32 `json:"delta"`
+	SpendNano    uint64 `json:"spend_nano,omitempty"`
 	RecordedAtMs uint64 `json:"recorded_at_ms"`
 }
 
@@ -63,8 +64,10 @@ type budgetConsumptionRecord struct {
 type ConsumedBudget struct {
 	Spawns             uint32
 	Verifications      uint32
+	SpendNano          uint64
 	SeenSpawnRequests  map[string]struct{}
 	SeenVerifyRequests map[string]struct{}
+	SeenSpendRequests  map[string]struct{}
 }
 
 type budgetEvidenceStore interface {
@@ -254,12 +257,13 @@ func ScrubBudgetEnvelopes(input string) string {
 	return out.String()
 }
 
-// ReadConsumedBudget reads durable consumption counts for rootTaskID from dc-store,
-// deduplicating by (kind, request_id).
+// ReadConsumedBudget reads durable consumption counts and USD spend for
+// rootTaskID from dc-store, deduplicating by (kind, request_id).
 func ReadConsumedBudget(ctx context.Context, client budgetEvidenceStore, rootTaskID string) (ConsumedBudget, error) {
 	totals := ConsumedBudget{
 		SeenSpawnRequests:  make(map[string]struct{}),
 		SeenVerifyRequests: make(map[string]struct{}),
+		SeenSpendRequests:  make(map[string]struct{}),
 	}
 	if client == nil {
 		return totals, nil
@@ -288,11 +292,18 @@ func ReadConsumedBudget(ctx context.Context, client budgetEvidenceStore, rootTas
 			if _, seen := totals.SeenSpawnRequests[rec.RequestID]; !seen {
 				totals.SeenSpawnRequests[rec.RequestID] = struct{}{}
 				totals.Spawns += delta
+				totals.SpendNano += rec.SpendNano
 			}
 		case "verification":
 			if _, seen := totals.SeenVerifyRequests[rec.RequestID]; !seen {
 				totals.SeenVerifyRequests[rec.RequestID] = struct{}{}
 				totals.Verifications += delta
+				totals.SpendNano += rec.SpendNano
+			}
+		case "spend":
+			if _, seen := totals.SeenSpendRequests[rec.RequestID]; !seen {
+				totals.SeenSpendRequests[rec.RequestID] = struct{}{}
+				totals.SpendNano += rec.SpendNano
 			}
 		}
 	}
@@ -301,6 +312,15 @@ func ReadConsumedBudget(ctx context.Context, client budgetEvidenceStore, rootTas
 
 // RecordBudgetConsumption appends one durable consumption record to dc-store.
 func RecordBudgetConsumption(ctx context.Context, client budgetEvidenceStore, rootTaskID, kind, requestID string, now time.Time) error {
+	return recordBudgetConsumptionWithSpend(ctx, client, rootTaskID, kind, requestID, 1, 0, now)
+}
+
+// RecordBudgetSpend appends one durable SpendNano record for rootTaskID to dc-store.
+func RecordBudgetSpend(ctx context.Context, client budgetEvidenceStore, rootTaskID, requestID string, spendNano uint64, now time.Time) error {
+	return recordBudgetConsumptionWithSpend(ctx, client, rootTaskID, "spend", requestID, 0, spendNano, now)
+}
+
+func recordBudgetConsumptionWithSpend(ctx context.Context, client budgetEvidenceStore, rootTaskID, kind, requestID string, delta uint32, spendNano uint64, now time.Time) error {
 	if client == nil {
 		return nil
 	}
@@ -309,7 +329,8 @@ func RecordBudgetConsumption(ctx context.Context, client budgetEvidenceStore, ro
 		RootTaskID:   rootTaskID,
 		Kind:         kind,
 		RequestID:    requestID,
-		Delta:        1,
+		Delta:        delta,
+		SpendNano:    spendNano,
 		RecordedAtMs: uint64(max(0, now.UnixMilli())),
 	}
 	raw, err := json.Marshal(rec)
@@ -362,6 +383,9 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 		if err != nil {
 			return "", err
 		}
+		if claims.USDCeilingNano > 0 && consumed.SpendNano >= claims.USDCeilingNano {
+			return "", fmt.Errorf("budget envelope USD ceiling reached for task %q (%d of %d nano-USD consumed)", claims.RootTaskID, consumed.SpendNano, claims.USDCeilingNano)
+		}
 		_, already := consumed.SeenSpawnRequests[requestID]
 		if (!already && consumed.Spawns >= claims.RemainingSpawns) || (already && consumed.Spawns > claims.RemainingSpawns) {
 			return "", fmt.Errorf("budget envelope spawn ceiling reached for task %q (%d of %d spawns consumed)", claims.RootTaskID, consumed.Spawns, claims.RemainingSpawns)
@@ -406,6 +430,12 @@ func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyT
 	consumed, err := ReadConsumedBudget(ctx, r.deps.Client, claims.RootTaskID)
 	if err != nil {
 		return &store.WorkbenchError{Code: "store_error", Message: err.Error()}
+	}
+	if claims.USDCeilingNano > 0 && consumed.SpendNano >= claims.USDCeilingNano {
+		return &store.WorkbenchError{
+			Code:    "budget_refused",
+			Message: fmt.Sprintf("budget envelope USD ceiling reached for task %q (%d of %d nano-USD consumed)", claims.RootTaskID, consumed.SpendNano, claims.USDCeilingNano),
+		}
 	}
 	_, already := consumed.SeenVerifyRequests[params.RequestID]
 	if (!already && consumed.Verifications >= claims.RemainingVerifications) || (already && consumed.Verifications > claims.RemainingVerifications) {

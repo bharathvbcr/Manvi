@@ -370,6 +370,7 @@ demotion.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `allowed_commands` | `string[]` | no | omitempty; nullable |
+| `allowed_push_branch` | `string` | no | omitempty |
 | `command` | `string` | yes | — |
 | `enforce_allowlist` | `boolean` | no | omitempty |
 | `root` | `string` | no | omitempty |

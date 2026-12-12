@@ -52,14 +52,80 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndAllowsExplicitAllowlis
 		}
 	}
 
-	// An explicitly allowlisted gh pr merge is cleanly allowed (never demoted).
+	// Autonomous PR merging (`gh pr merge`) is Hard-blocked under both
+	// PostureHost and PostureDevCouncil even when present in AllowedCommands.
 	explicit := "gh pr merge 9 --squash --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --repo acme/gitpulse"
-	d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
-		Command:         explicit,
-		AllowedCommands: []string{explicit},
-	}))[0])
-	if d.Action != policy.Allow || d.Rule != policy.RuleNone || d.Demoted != "" {
-		t.Errorf("explicit allowlisted merge: got action=%q rule=%q demoted=%q, want clean allow", d.Action, d.Rule, d.Demoted)
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{
+		{name: "host", opts: hostOpts()},
+		{name: "devcouncil", opts: Options{Posture: PostureDevCouncil, HardRules: true}},
+	} {
+		d := decodeDecision(t, roundTrip(t, tc.opts, commandCheckWith(t, CommandCheckParams{
+			Command:         explicit,
+			AllowedCommands: []string{explicit},
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("%s explicit allowlisted merge: got action=%q severity=%q rule=%q demoted=%q, want Hard deny", tc.name, d.Action, d.Severity, d.Rule, d.Demoted)
+		}
+	}
+}
+
+func TestBranchPinnedGitPushHardRule(t *testing.T) {
+	const branch = "gitpulse/fix-42"
+	allowed := []string{
+		"git push origin HEAD:refs/heads/gitpulse/fix-42",
+		"git push -u origin refs/heads/gitpulse/fix-42",
+		"git push origin gitpulse/fix-42:refs/heads/gitpulse/fix-42",
+		"git --no-pager push origin HEAD:refs/heads/gitpulse/fix-42",
+	}
+	blocked := []struct {
+		cmd  string
+		rule policy.RuleID
+	}{
+		{"git push", policy.RuleCommandProtectedPush},
+		{"git push origin", policy.RuleCommandProtectedPush},
+		{"git push origin main", policy.RuleCommandProtectedPush},
+		{"git push origin HEAD:refs/heads/main", policy.RuleCommandProtectedPush},
+		{"git push origin HEAD:refs/heads/gitpulse/other", policy.RuleCommandProtectedPush},
+		{"git push --force origin HEAD:refs/heads/gitpulse/fix-42", policy.RuleCommandForcePush},
+		{"git push -f origin HEAD:refs/heads/gitpulse/fix-42", policy.RuleCommandForcePush},
+		{"git push --force-with-lease origin HEAD:refs/heads/gitpulse/fix-42", policy.RuleCommandForcePush},
+		{"git push origin +HEAD:refs/heads/gitpulse/fix-42", policy.RuleCommandForcePush},
+		{"git push origin :refs/heads/gitpulse/fix-42", policy.RuleCommandForcePush},
+		{"echo ok && git push origin HEAD:refs/heads/main", policy.RuleCommandProtectedPush},
+	}
+
+	for _, posture := range []struct {
+		name string
+		opts Options
+	}{
+		{name: "host", opts: hostOpts()},
+		{name: "devcouncil", opts: Options{Posture: PostureDevCouncil, HardRules: true}},
+	} {
+		for _, cmd := range allowed {
+			d := decodeDecision(t, roundTrip(t, posture.opts, commandCheckWith(t, CommandCheckParams{
+				Command:           cmd,
+				AllowedPushBranch: branch,
+				AllowedCommands:   []string{"git push *", "git --no-pager push *"},
+				Scope:             &HostScope{TaskID: "task-1", AllowedCommands: []string{"git push *", "git --no-pager push *"}},
+			}))[0])
+			if d.Action != policy.Allow {
+				t.Errorf("%s allow %q: got action=%q severity=%q rule=%q reason=%q, want allow", posture.name, cmd, d.Action, d.Severity, d.Rule, d.Reason)
+			}
+		}
+		for _, tc := range blocked {
+			d := decodeDecision(t, roundTrip(t, posture.opts, commandCheckWith(t, CommandCheckParams{
+				Command:           tc.cmd,
+				AllowedPushBranch: branch,
+				AllowedCommands:   []string{"git push *"},
+				Scope:             &HostScope{TaskID: "task-1", AllowedCommands: []string{"git push *", "echo *"}},
+			}))[0])
+			if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != tc.rule {
+				t.Errorf("%s block %q: got action=%q severity=%q rule=%q, want Hard deny %q", posture.name, tc.cmd, d.Action, d.Severity, d.Rule, tc.rule)
+			}
+		}
 	}
 }
 
