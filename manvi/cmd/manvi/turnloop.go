@@ -357,7 +357,9 @@ func buildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, pre
 		if prevDynamic != nil && prevDynamic.IsDynamic() {
 			sub.CopyModeFrom(prevDynamic)
 		} else {
-			sub.EnableDynamic()
+			// Keeps whatever a resumed session replayed onto the base and adds
+			// the bootstrap set; EnableDynamic would drop the replayed tools.
+			sub.SyncToolProfile(tools.ProfileMinimal)
 		}
 		return turnSurface{tools: sub, dynamic: true}
 	}

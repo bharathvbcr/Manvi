@@ -588,7 +588,7 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		}
 		// The tool profile is provider-independent: the default stays dynamic on
 		// anthropic, and the activation made on local stays in force.
-		if !s.pipeline.IsDynamic() {
+		if !turnRegistry(s).IsDynamic() {
 			t.Fatal("turn 3: expected dynamic mode to stay on for anthropic")
 		}
 		anthReqs := anthProv.Requests()
@@ -602,7 +602,7 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 			t.Fatalf("turn 3: anthropic lost the previously activated tool %q", extTool)
 		}
 
-		// Turn 4: switch back to local -> dynamic mode re-enables with a fresh turn registry.
+		// Turn 4: switch back to local -> dynamic mode never left, so the prior artifact activation is intact.
 		localModels := llm.NewRegistry()
 		if err := localModels.Register(localProv); err != nil {
 			t.Fatal(err)
@@ -615,15 +615,15 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		if !turnRegistry(s).IsDynamic() {
 			t.Fatal("turn 4: expected dynamic mode re-enabled on local")
 		}
-		if slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupArtifact) {
-			t.Fatalf("turn 4: expected %q not to survive the provider switch, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
+		if !slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 4: expected %q active after switching back to local, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
 		}
 		localReqs := localProv.Requests()
 		if len(localReqs) != 3 {
 			t.Fatalf("turn 4: got %d local requests, want 3", len(localReqs))
 		}
-		if hasToolSchema(localReqs[2].Tools, extTool) {
-			t.Fatalf("turn 4: previously activated tool %q leaked into the fresh dynamic turn", extTool)
+		if !hasToolSchema(localReqs[2].Tools, extTool) {
+			t.Fatalf("turn 4: expected previously activated tool %q in offered schemas", extTool)
 		}
 		if len(localReqs[2].Tools) >= allCount {
 			t.Fatalf("turn 4: expected narrowed dynamic schemas (< %d), got %d", allCount, len(localReqs[2].Tools))

@@ -200,15 +200,16 @@ func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 		model:    "claude-sonnet-4-6",
 	}
 
-	// Turn 1 prepareTurn initializes minimal profile.
+	// Turn 1 prepareTurn projects a dynamic turn registry on the minimal profile;
+	// the base pipeline stays the static template (see turnRegistry).
 	if _, _, _, _, err := host.prepareTurn(context.Background(), s, "S1", at); err != nil {
 		t.Fatalf("turn 1 prepareTurn: %v", err)
 	}
 	if _, err := s.log.Append(session.TurnStart, nil); err != nil {
 		t.Fatal(err)
 	}
-	s.pipeline.SetTurn(s.log.Turn())
-	if _, err := s.pipeline.Activate(tools.GroupGit); err != nil {
+	turnRegistry(s).SetTurn(s.log.Turn())
+	if _, err := turnRegistry(s).Activate(tools.GroupGit); err != nil {
 		t.Fatalf("Activate(git): %v", err)
 	}
 	if _, err := s.log.Append(session.TurnEnd, nil); err != nil {
@@ -220,7 +221,7 @@ func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 		t.Fatalf("turn 2 prepareTurn: %v", err)
 	}
 	var names []string
-	for _, sc := range s.pipeline.ActiveSchemas() {
+	for _, sc := range turnRegistry(s).ActiveSchemas() {
 		names = append(names, sc.Name)
 	}
 	if !slices.Contains(names, "devcouncil_git_status") {
@@ -234,11 +235,11 @@ func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 	if _, _, _, _, err := host.prepareTurn(context.Background(), s, "S1", at); err != nil {
 		t.Fatalf("full profile prepareTurn: %v", err)
 	}
-	if s.pipeline.IsDynamic() {
+	if turnRegistry(s).IsDynamic() {
 		t.Fatal("switching to full profile mid-session left dynamic mode on")
 	}
 	names = nil
-	for _, sc := range s.pipeline.ActiveSchemas() {
+	for _, sc := range turnRegistry(s).ActiveSchemas() {
 		names = append(names, sc.Name)
 	}
 	if slices.Contains(names, tools.SearchToolName) || slices.Contains(names, tools.ActivateToolName) {

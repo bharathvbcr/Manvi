@@ -1315,15 +1315,16 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := &Registry{
-		tools:            make(map[string]Tool, len(r.tools)),
-		active:           make(map[string]bool, len(r.active)),
-		dynamicMode:      r.dynamicMode,
-		profile:          r.profile,
-		currentTurn:      r.currentTurn,
-		groupLastUsed:    make(map[string]int, len(r.groupLastUsed)),
-		bus:              r.bus,
-		outputCapEnabled: r.outputCapEnabled,
-		scrub:            r.scrub,
+		tools:              make(map[string]Tool, len(r.tools)),
+		active:             make(map[string]bool, len(r.active)),
+		dynamicMode:        r.dynamicMode,
+		profile:            r.profile,
+		currentTurn:        r.currentTurn,
+		groupLastUsed:      make(map[string]int, len(r.groupLastUsed)),
+		onActivationChange: r.onActivationChange,
+		bus:                r.bus,
+		outputCapEnabled:   r.outputCapEnabled,
+		scrub:              r.scrub,
 	}
 	for name, t := range r.tools {
 		if keep(t) {

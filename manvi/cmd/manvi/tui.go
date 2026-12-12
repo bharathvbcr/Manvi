@@ -1468,11 +1468,13 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 // core tools.
 func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *harness.PostTurnPolicy, *tools.Registry, bool, error) {
 	coreOnly := coreToolsOnly(h.reg, at.provider.Name())
-	prepareSessionTools(h.reg, s.log, s.pipeline, at.provider.Name())
 	subRunner, caps := harnessFor(s.pipeline)
 	surface := buildTurnSurface(s.pipeline, coreOnly, dynamicToolsEnabled(h.reg, at.provider.Name()), s.dynamicTools)
 	turnTools := surface.tools
 	dynamic := surface.dynamic
+	if dynamic {
+		prepareSessionTools(h.reg, s.log, turnTools, at.provider.Name())
+	}
 	promptOpts := PromptOptions{
 		Provider:             at.provider.Name(),
 		TaskToolsOffered:     taskToolsOffered(turnTools, coreOnly),
