@@ -145,11 +145,15 @@ func TestCompactionAimsPastTheThresholdSoItFiresRarely(t *testing.T) {
 }
 
 func TestCompactionReportsWhenItCannotFit(t *testing.T) {
-	// A protected tail alone that dwarfs the window: nothing eligible can save
-	// enough, and the shortfall must be stated rather than swallowed.
+	// Non-tool messages alone that dwarf the window: neither Pass 1 nor Pass 2
+	// may compact non-tool messages, so the shortfall must be stated rather than
+	// swallowed.
 	var msgs []llm.Message
 	for i := 0; i < ProtectedTail; i++ {
-		msgs = append(msgs, toolResultMsg(llm.CallID(fmt.Sprintf("keep_%d", i)), bigOutput(400, "k")))
+		msgs = append(msgs, llm.Message{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: bigOutput(400, "k")}},
+		})
 	}
 	msgs = append([]llm.Message{toolResultMsg("old", bigOutput(10, "o"))}, msgs...)
 

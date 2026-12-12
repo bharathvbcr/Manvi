@@ -99,6 +99,42 @@ func BenchmarkLogAppendChunk(b *testing.B) {
 	}
 }
 
+// BenchmarkStripStaleAndWire measures steady-state StepStart followed by
+// StripStale and Wire on a compacted log (the per-step Anthropic hot path).
+func BenchmarkStripStaleAndWire(b *testing.B) {
+	for _, tc := range []struct{ msgs, images int }{{1000, 0}, {1000, 10}} {
+		b.Run(fmt.Sprintf("msgs=%d/images=%d", tc.msgs, tc.images), func(b *testing.B) {
+			log := NewLog()
+			benchAppend(b, log, WireFrame, FrameData{System: "sys", Why: WhyOpened})
+			benchHistory(b, log, tc.msgs/3, 2048, tc.images)
+			benchAppend(b, log, ToolResultCompacted, CompactionData{
+				ToolCallID: "call-0",
+				Text:       "[compacted]",
+			})
+			msgs, err := log.DeriveMessages()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, _, err := log.StripStale(msgs); err != nil {
+				b.Fatal(err)
+			}
+			_ = log.Wire()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := log.Append(StepStart, nil); err != nil {
+					b.Fatal(err)
+				}
+				if _, _, err := log.StripStale(msgs); err != nil {
+					b.Fatal(err)
+				}
+				_ = log.Wire()
+			}
+		})
+	}
+}
+
 // BenchmarkStoreSave is one turn's save of a 5000-event log: every save writes
 // the whole session as the next generation.
 func BenchmarkStoreSave(b *testing.B) {

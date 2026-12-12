@@ -255,6 +255,9 @@ type Config struct {
 	Provider llm.Provider
 	Registry *llm.Registry
 	Model    string
+	// MaxMalformedRetries bounds consecutive steps that emit only malformed
+	// tool calls (no valid tool calls). Zero uses DefaultMaxMalformedRetries.
+	MaxMalformedRetries int
 	// Effort is the reasoning tier a turn *starts* at. It is not necessarily
 	// the tier every request carries: see EffortCeiling.
 	Effort string
@@ -443,6 +446,17 @@ type Loop struct {
 	sessionID   string
 	repoPath    string
 	currentTurn int
+	// pendingShown holds Result.OnShown callbacks from tool results recorded in
+	// the preceding step that have not yet been shown to the model. Compaction
+	// drops any entry whose result it shortens before the model sees it; step
+	// commits the rest once the request containing them has been sent.
+	pendingShown []pendingShown
+}
+
+type pendingShown struct {
+	callID llm.CallID
+	seq    int
+	fn     func()
 }
 
 // NewLoop builds a driver.
@@ -458,6 +472,12 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	}
 	if cfg.MaxSteps <= 0 {
 		return nil, errors.New("agent: MaxSteps must be positive; an unbounded turn is not a turn")
+	}
+	if cfg.MaxMalformedRetries < 0 {
+		return nil, errors.New("agent: MaxMalformedRetries must not be negative")
+	}
+	if cfg.MaxMalformedRetries == 0 {
+		cfg.MaxMalformedRetries = DefaultMaxMalformedRetries
 	}
 	if !serialLookupModes[cfg.SerialLookups] {
 		return nil, fmt.Errorf("agent: SerialLookups %q is not off, note or refuse", cfg.SerialLookups)
@@ -504,6 +524,10 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	// for why that is load-bearing rather than tidy.
 	if b != nil {
 		if _, err := bus.OnWaterfall(b, func(e PreStep, next bus.Next[PreStep]) PreStep {
+			if e.Ctx != nil && e.Ctx.Err() != nil {
+				e.Reject = e.Ctx.Err()
+				return next(e)
+			}
 			messages, err := l.compact(e.Messages)
 			if err != nil {
 				e.Reject = err
@@ -660,7 +684,8 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 		return nil, err
 	}
 
-	plan := PlanCompactionCalibrated(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, &l.calib, done...)
+	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
+	plan := PlanCompactionFor(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, &l.calib, target, done...)
 	if plan.Empty() {
 		if plan.Insufficient {
 			if err := l.reportOverflow(plan); err != nil {
@@ -676,6 +701,9 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	// not survive the turn boundary the log does.
 	if err := plan.Apply(l.log); err != nil {
 		return nil, err
+	}
+	if len(l.pendingShown) > 0 {
+		l.dropCompactedShown(plan)
 	}
 	if plan.Insufficient {
 		if err := l.reportOverflow(plan); err != nil {
@@ -714,6 +742,57 @@ func (l *Loop) projectForWire(messages []llm.Message) ([]llm.Message, error) {
 	return prepared, nil
 }
 
+// dropCompactedShown removes pending OnShown callbacks for any tool result
+// shortened by plan before the model ever saw it.
+func (l *Loop) dropCompactedShown(plan CompactionPlan) {
+	var keys []llm.ResultKey
+	byCallID := make(map[llm.CallID]struct{})
+	for _, step := range plan.Steps {
+		if step.Occurrence > 0 {
+			keys = append(keys, llm.ResultKey{ID: step.ToolCallID, Occurrence: step.Occurrence})
+		} else {
+			byCallID[step.ToolCallID] = struct{}{}
+		}
+	}
+	bySeq := make(map[int]struct{}, len(keys))
+	if len(keys) > 0 {
+		seqs, err := l.log.ResultSeqs(keys)
+		if err != nil {
+			// Fail closed: if we cannot confirm which results were compacted,
+			// do not commit any pending read marks.
+			l.pendingShown = nil
+			return
+		}
+		for _, seq := range seqs {
+			bySeq[seq] = struct{}{}
+		}
+	}
+	kept := l.pendingShown[:0]
+	for _, p := range l.pendingShown {
+		if _, dropped := bySeq[p.seq]; dropped {
+			continue
+		}
+		if _, dropped := byCallID[p.callID]; dropped {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	l.pendingShown = kept
+}
+
+// commitPendingShown invokes deferred OnShown callbacks for tool results that
+// reached the model uncompacted and clears the pending list.
+func (l *Loop) commitPendingShown() {
+	if len(l.pendingShown) == 0 {
+		return
+	}
+	pending := l.pendingShown
+	l.pendingShown = nil
+	for _, p := range pending {
+		p.fn()
+	}
+}
+
 // reportServerSideOverflow records the overflow the server cannot fix. The
 // server clears old tool results at its trigger, so the history can only stay
 // over budget when what remains after clearing all but the most recent tool uses
@@ -726,10 +805,11 @@ func (l *Loop) reportServerSideOverflow(messages []llm.Message, schemas []llm.To
 		return err
 	}
 	budget := l.Budget()
-	if CountRequestTokens(l.cfg.SystemPrompt, schemas, projected) <= budget.Threshold() {
+	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
+	if CountRequestTokensFor(l.cfg.SystemPrompt, schemas, projected, target) <= budget.Threshold() {
 		return nil
 	}
-	after := EstimateAfterServerClearing(l.cfg.SystemPrompt, schemas, projected)
+	after := EstimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, projected, target)
 	if after <= budget.Threshold() {
 		return nil
 	}
@@ -833,8 +913,9 @@ func (l *Loop) effectiveMaxTokens() int {
 	return 0
 }
 
-// recordMalformedEvents appends a session.MalformedToolCall event for each
-// tool call the adapter could not reconstruct, without injecting a retry prompt.
+// recordMalformedEvents appends MalformedToolCall evidence entries without
+// injecting a retry prompt. Used both by reportMalformed and by the exhausted
+// exit path so the final unrecoverable step still leaves evidence in the log.
 func (l *Loop) recordMalformedEvents(response llm.Response) error {
 	for _, m := range response.Malformed {
 		if _, err := l.log.Append(session.MalformedToolCall, session.MalformedCallData{
@@ -1013,6 +1094,9 @@ type Outcome struct {
 	Panicked int
 	// Malformed counts tool calls the adapter could not reconstruct.
 	Malformed int
+	// MalformedExhausted is true when consecutive malformed-only steps reached
+	// maxMalformedRetries and ended the turn early.
+	MalformedExhausted bool
 	// Decoding reports compensations the adapter made across the turn, so a
 	// misconfigured server is visible in the outcome rather than only in a log.
 	Decoding llm.DecodingReport
@@ -1098,11 +1182,14 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// across the turn, for the same reason: a provider that keeps pausing is not
 	// a condition more requests will fix.
 	pauses := 0
-	// malformedRetries counts responses whose tool calls the adapter could not
-	// reconstruct, across the turn: a model that keeps emitting unreadable calls
-	// will not recover by burning the entire step budget.
-	malformedRetries := 0
+	// malformedStreak counts consecutive steps whose only tool calls were
+	// malformed. Reset as soon as a step dispatches a valid tool call or
+	// completes without malformed calls.
+	malformedStreak := 0
 	for step := 1; ; step++ {
+		if err := ctx.Err(); err != nil {
+			return l.endedByError(ctx, &out, err)
+		}
 		// The budget, not the step number. They are the same for a turn that
 		// keeps getting somewhere, and the ceiling still cannot be exceeded
 		// either way, because the cheapest step costs 1.
@@ -1137,6 +1224,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 
 		response, err := l.step(ctx, messages)
 		if err != nil {
+			if hasUsage(response.Usage) {
+				l.recordUsage(&out, step, response.Usage)
+			}
 			return l.endedByError(ctx, &out, err)
 		}
 		if err := l.absorbResponse(&out, step, response); err != nil {
@@ -1178,9 +1268,20 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		}
 		tally, err := l.dispatchCalls(ctx, &out, calls)
 		if err != nil {
+			if tally.ran > 0 {
+				l.chargeStep(&out, len(calls), len(response.Malformed), tally)
+			}
 			return l.endedByError(ctx, &out, err)
 		}
-		l.chargeStep(&out, len(calls), tally)
+		if len(calls) == 0 && len(response.Malformed) > 0 {
+			malformedStreak++
+			if malformedStreak >= 2 {
+				tally.circling = true
+			}
+		} else {
+			malformedStreak = 0
+		}
+		l.chargeStep(&out, len(calls), len(response.Malformed), tally)
 
 		// A call the adapter could not reconstruct is told to the model rather
 		// than ending the turn. The step is not wasted: the model learns that
@@ -1189,19 +1290,30 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		// discarded every completed step of the turn with it.
 		if len(response.Malformed) > 0 {
 			out.Malformed += len(response.Malformed)
-			if malformedRetries < maxMalformedRetries {
-				malformedRetries++
-				if err := l.reportMalformed(response); err != nil {
+			if len(calls) == 0 && malformedStreak >= l.cfg.MaxMalformedRetries {
+				out.MalformedExhausted = true
+				if err := l.recordMalformedEvents(response); err != nil {
 					return out, err
 				}
 				if err := l.endStep(); err != nil {
 					return out, err
 				}
-				continue
+				ran, err := l.finalCheck(ctx, &out, currentTurn)
+				if err != nil {
+					return out, err
+				}
+				if !ran {
+					l.markCheckpointMissed(&out)
+				}
+				break
 			}
-			if err := l.recordMalformedEvents(response); err != nil {
+			if err := l.reportMalformed(response); err != nil {
 				return out, err
 			}
+			if err := l.endStep(); err != nil {
+				return out, err
+			}
+			continue
 		}
 
 		if err := l.endStep(); err != nil {
@@ -1336,6 +1448,7 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	l.serialLookups = 0
 	l.overflowed = false
 	l.openCalls = nil
+	l.pendingShown = nil
 	turnEvent, err := l.log.Append(session.TurnStart, nil)
 	if err != nil {
 		return 0, err
@@ -1379,6 +1492,9 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 // waterfall over it — which is where compaction, and the overflow record when
 // compaction cannot make history fit, happen. It opens the step in the log.
 func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := CheckSpendBreaker(l.cfg.SpendConfigDir, l.sessionID); err != nil {
 		return nil, err
 	}
@@ -1396,6 +1512,9 @@ func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, er
 	}
 	if pre.Reject != nil {
 		return nil, fmt.Errorf("agent: step %d rejected: %w", step, pre.Reject)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	messages = pre.Messages
 
@@ -1452,26 +1571,33 @@ func boundField(s string) string {
 	return string(runes[:maxMalformedField]) + "… (truncated)"
 }
 
-// absorbResponse folds one step's response into the outcome: its usage, its
-// message, the decoding compensations it needed and whether it hit the output
-// cap.
-func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) error {
-	out.Steps = step
-	out.StopReason = response.StopReason
-	out.Usage.InputTokens += response.Usage.InputTokens
-	out.Usage.OutputTokens += response.Usage.OutputTokens
-	out.Usage.ReasoningTokens += response.Usage.ReasoningTokens
-	out.Usage.CacheReadTokens += response.Usage.CacheReadTokens
-	out.Usage.CacheWriteTokens += response.Usage.CacheWriteTokens
-	out.Usage.WebSearchRequests += response.Usage.WebSearchRequests
-	charge, priced := l.price(out, response.Usage)
+// hasUsage reports whether any billable or countable usage was observed.
+func hasUsage(u llm.Usage) bool {
+	return u.InputTokens > 0 ||
+		u.OutputTokens > 0 ||
+		u.CacheReadTokens > 0 ||
+		u.CacheWriteTokens > 0 ||
+		u.ReasoningTokens > 0 ||
+		u.WebSearchRequests > 0
+}
+
+// recordUsage folds one step's usage and charge into the outcome and stashes
+// it on the loop for the step's closing StepEnd record, clearing NoResponse.
+func (l *Loop) recordUsage(out *Outcome, step int, usage llm.Usage) {
+	out.Usage.InputTokens += usage.InputTokens
+	out.Usage.OutputTokens += usage.OutputTokens
+	out.Usage.ReasoningTokens += usage.ReasoningTokens
+	out.Usage.CacheReadTokens += usage.CacheReadTokens
+	out.Usage.CacheWriteTokens += usage.CacheWriteTokens
+	out.Usage.WebSearchRequests += usage.WebSearchRequests
+	charge, priced := l.price(out, usage)
 	if priced && charge > 0 {
 		_ = RecordSpendStep(
 			l.cfg.SpendConfigDir,
 			l.sessionID,
 			l.repoPath,
 			l.cfg.Model,
-			response.Usage,
+			usage,
 			charge,
 			l.currentTurn,
 			step,
@@ -1481,7 +1607,7 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 	// has no NaN or Inf: one such value from a server would fail the append and
 	// with it an answered, paid step. The record carries a rate only when it is
 	// a usable one.
-	recorded := response.Usage
+	recorded := usage
 	recorded.OutputTokensPerSecond = finiteRate(recorded.OutputTokensPerSecond)
 	recorded.PromptTokensPerSecond = finiteRate(recorded.PromptTokensPerSecond)
 	l.spent = session.StepEndData{
@@ -1494,12 +1620,21 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 	}
 	// Throughput is a rate, not a total: the last step's is what an
 	// operator wants to see, and summing them would be meaningless.
-	if response.Usage.OutputTokensPerSecond > 0 {
-		out.Usage.OutputTokensPerSecond = response.Usage.OutputTokensPerSecond
+	if usage.OutputTokensPerSecond > 0 {
+		out.Usage.OutputTokensPerSecond = usage.OutputTokensPerSecond
 	}
-	if response.Usage.PromptTokensPerSecond > 0 {
-		out.Usage.PromptTokensPerSecond = response.Usage.PromptTokensPerSecond
+	if usage.PromptTokensPerSecond > 0 {
+		out.Usage.PromptTokensPerSecond = usage.PromptTokensPerSecond
 	}
+}
+
+// absorbResponse folds one step's response into the outcome: its usage, its
+// message, the decoding compensations it needed and whether it hit the output
+// cap.
+func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) error {
+	out.Steps = step
+	out.StopReason = response.StopReason
+	l.recordUsage(out, step, response.Usage)
 	out.Final = response.Message
 
 	if !response.Decoding.Clean() {
@@ -1572,6 +1707,9 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		l.serialLookups = 0
 	}
 	for _, call := range calls {
+		if err := ctx.Err(); err != nil {
+			return tally, err
+		}
 		if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		}); err != nil {
@@ -1590,6 +1728,9 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		out.ToolCalls++
 
 		if err := l.recordCall(out, call, result); err != nil {
+			return tally, err
+		}
+		if err := ctx.Err(); err != nil {
 			return tally, err
 		}
 	}
@@ -1705,12 +1846,9 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 
 	default:
 		callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
-		result = l.tools.Run(callCtx, tools.Call{
+		result = l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
-		if !result.IsError && result.OnShown != nil {
-			result.OnShown()
-		}
 		l.account(out, tally, call.Name, result)
 	}
 	return result
@@ -1812,10 +1950,18 @@ func (l *Loop) recordCall(out *Outcome, call llm.ToolCallBlock, result tools.Res
 		return err
 	}
 
-	if _, err := l.log.Append(session.ToolResult, session.ToolResultData{
+	ev, err := l.log.Append(session.ToolResult, session.ToolResultData{
 		ToolCallID: call.ID, Text: result.Text, Content: result.Content, IsError: result.IsError,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
+	}
+	if !result.IsError && result.OnShown != nil {
+		l.pendingShown = append(l.pendingShown, pendingShown{
+			callID: call.ID,
+			seq:    ev.Seq,
+			fn:     result.OnShown,
+		})
 	}
 	l.answered(call.ID)
 	return nil
@@ -1917,7 +2063,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 
 // chargeStep spends the step's cost from the turn's budget, and raises the
 // reasoning tier when the step showed the turn going in circles.
-func (l *Loop) chargeStep(out *Outcome, calls int, tally stepTally) {
+func (l *Loop) chargeStep(out *Outcome, calls, malformed int, tally stepTally) {
 	// The step is charged here, before any path that leaves the iteration,
 	// so no route through the loop can take a step without paying for it.
 	if tally.serialRefused && tally.ran == 0 {
@@ -1925,7 +2071,7 @@ func (l *Loop) chargeStep(out *Outcome, calls int, tally stepTally) {
 		// the step is charged like a text-only one, not as waste.
 		calls = 0
 	}
-	cost, noProgress := l.progress.endStep(calls, tally.ran, tally.progressed)
+	cost, noProgress := l.progress.endStep(calls, tally.ran, malformed, tally.progressed)
 	out.BudgetSpent += cost
 	if noProgress {
 		out.NoProgressSteps++
@@ -1975,9 +2121,9 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// another model call on work nobody is waiting for. Checked before
 	// the listeners run rather than after, so a sensor that shells out
 	// is not started either.
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
 		l.markCheckpointMissed(out)
-		return true, nil
+		return true, err
 	}
 	checkpoint := &TurnStopping{
 		Turn: turn, Steps: out.Steps, Response: response,
@@ -2002,8 +2148,8 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// sensor that shells out is exactly the place a turn gets
 	// cancelled, and honouring an inject decided before the cancel
 	// would spend the model call the cancel was meant to stop.
-	if ctx.Err() != nil {
-		return true, nil
+	if err := ctx.Err(); err != nil {
+		return true, err
 	}
 	if out.Bounces >= MaxCheckpointBounces {
 		// Still asking, out of budget. The turn ends, and the outcome
@@ -2195,10 +2341,14 @@ const maxNullRetries = 3
 // that paused. Past it the turn ends on llm.StopPause and says so, unfinished.
 const maxPauses = 4
 
-// maxMalformedRetries bounds how many times a turn asks the model to resend
-// unreadable tool calls. Past it the final malformed events are recorded and
-// the step falls through to closeOrBounce.
-const maxMalformedRetries = 3
+// maxMalformedRetries bounds how many consecutive malformed-only steps a turn
+// will retry before stopping early.
+const maxMalformedRetries = DefaultMaxMalformedRetries
+
+// DefaultMaxMalformedRetries is how many consecutive malformed-only steps a
+// turn tolerates before terminating with Outcome.MalformedExhausted; it is what
+// Config.MaxMalformedRetries means when left at zero.
+const DefaultMaxMalformedRetries = 3
 
 // isNullResponse reports a response the server completed having generated
 // nothing: no text, no tool call (valid or malformed), and no output tokens.
@@ -2210,22 +2360,17 @@ const maxMalformedRetries = 3
 // keeps a deliberate empty answer, if a model ever gives one, from being retried
 // forever: a model that generated tokens said something, whatever it was.
 func isNullResponse(r llm.Response) bool {
-	// Any content block at all — including a reasoning block — or any malformed
-	// tool call means the model produced something. Reasoning is not an *answer*,
-	// which is why FinalEmpty discounts it, but it is work: it was generated and
-	// it was billed, and asking again would throw it away and pay for the
-	// replacement. The two questions are genuinely different and were briefly
-	// conflated here, which turned "the model thought and had nothing to say" —
-	// a real state the turn's terminal checkpoint exists to handle — into a
-	// retry. Likewise, a malformed tool call must reach reportMalformed rather
-	// than being retried as empty when a server omits usage counts.
+	// Any content block at all — including a reasoning block — means the model
+	// produced something. Reasoning is not an *answer*, which is why FinalEmpty
+	// discounts it, but it is work: it was generated and it was billed, and
+	// asking again would throw it away and pay for the replacement. The two
+	// questions are genuinely different and were briefly conflated here, which
+	// turned "the model thought and had nothing to say" — a real state the
+	// turn's terminal checkpoint exists to handle — into a retry.
+	//
+	// Malformed tool calls also mean the server emitted something that belongs
+	// in malformed-call handling, even if the server reported zero output tokens.
 	if len(r.Message.Content) > 0 || len(r.Malformed) > 0 {
-		return false
-	}
-	// A response carrying malformed tool calls is handled by the malformed
-	// retry path, not the null-response retry path, even when the server
-	// reported zero output tokens.
-	if len(r.Malformed) > 0 {
 		return false
 	}
 	// And no tokens of any kind. This is the shape the live endpoint sends:
@@ -2240,7 +2385,13 @@ func (l *Loop) step(ctx context.Context, messages []llm.Message) (llm.Response, 
 	if err != nil {
 		return llm.Response{}, err
 	}
-	return l.streamResponse(ctx, request)
+	resp, err := l.streamResponse(ctx, request)
+	if err != nil {
+		// The partial usage a failed stream reported travels with the error.
+		return resp, err
+	}
+	l.commitPendingShown()
+	return resp, nil
 }
 
 // assembleRequest builds the request one step sends, shaped by the llm/request
@@ -2361,9 +2512,22 @@ func (l *Loop) Draft(user llm.Message) llm.Request {
 	return request
 }
 
+// partialResponse reads any usage the stream already observed before failing.
+func partialResponse(stream llm.Stream) llm.Response {
+	reporter, ok := stream.(llm.UsageReporter)
+	if !ok {
+		return llm.Response{}
+	}
+	partial, ok := reporter.UsageSoFar()
+	if !ok {
+		return llm.Response{}
+	}
+	return llm.Response{Usage: partial}
+}
+
 // streamResponse sends the request, records every chunk as it arrives and
 // then the assistant message the stream assembled.
-func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Response, error) {
+func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp llm.Response, retErr error) {
 	// Held so the server's own prompt_tokens can be compared against it below.
 	// The estimate is over the request as finally shaped, after every waterfall
 	// — comparing against anything else would be measuring a prompt that was
@@ -2374,7 +2538,11 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Res
 	if err != nil {
 		return llm.Response{}, err
 	}
-	defer func() { _ = stream.Close() }()
+	defer func() {
+		if closeErr := stream.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, closeErr)
+		}
+	}()
 
 	for {
 		chunk, err := stream.Next()
@@ -2382,16 +2550,19 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Res
 			break
 		}
 		if err != nil {
-			return llm.Response{}, err
+			return partialResponse(stream), err
 		}
 		if _, err := l.log.Append(session.AssistantChunk, chunk); err != nil {
-			return llm.Response{}, err
+			return partialResponse(stream), err
 		}
 	}
 
 	response, err := stream.Response()
 	if err != nil {
-		return llm.Response{}, err
+		if hasUsage(response.Usage) {
+			return llm.Response{Usage: response.Usage}, err
+		}
+		return partialResponse(stream), err
 	}
 	// The server counted the prompt with the real tokenizer. Feeding that back
 	// is what moves the budget off a byte heuristic and onto the truth.
@@ -2399,7 +2570,7 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Res
 
 	if _, err := l.log.Append(session.AssistantMessage,
 		session.MessageData{Message: response.Message}); err != nil {
-		return llm.Response{}, err
+		return response, err
 	}
 	l.openCalls = l.openCalls[:0]
 	for _, call := range response.Message.ToolCalls() {

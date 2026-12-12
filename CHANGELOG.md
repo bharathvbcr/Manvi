@@ -137,6 +137,32 @@ under **Unreleased** in the same commit as the code.
   namespace. Added `EgressPolicy.Validate()` to reject unenforceable
   `DenyRawIPs` / `EgressAllowlist` configurations while preserving wire
   compatibility with Waylode's `protocols/isolation/v1.schema.json`.
+- TUI session persistence: `harnessHost.persist` now enqueues turn saves onto a
+  per-session asynchronous coalescing worker instead of blocking interactive
+  turn completion on disk `fsync`. Rapid consecutive turns coalesce into at most
+  one follow-up `Store.Save`, clean TUI exit, tab close, and panic recovery
+  flush queued saves synchronously via `harnessHost.Flush()`, and background
+  save errors surface on the session sink as `ui.KindNotice` events.
+  `session.Store` now uses per-session locks so concurrent TUI tabs persist in
+  parallel. Headless `manvi run` continues to save synchronously on exit.
+- Compaction token counting (`agent.CountRequestTokensFor`, `agent.PlanCompactionFor`,
+  `agent.EstimateAfterServerClearingFor`) is now replayability-aware via
+  `llm.MessageReasoningReplayable`: reasoning blocks that `llm.PrepareHistoryFor`
+  strips for the target provider/model (such as `local` and `xai`), along with
+  the 4-token per-message scaffolding of reasoning-only assistant messages
+  dropped by that strip, are skipped in place without cloning message slices.
+  This prevents premature tool-result compaction, KV cache invalidation, and
+  false `ContextOverflow` events on non-replayable reasoning sessions.
+- Compaction (`PlanCompactionCalibrated`): added a two-pass tail-breach fallback
+  so oversized tool results inside `ProtectedTail` (such as a 256 KiB read on
+  step 1 against a 32K local context window) are shortened using a wider tail
+  floor ladder (`tailCompactFloors`: 16000, 8000, 4000, 1200, 400, 120) only
+  when Pass 1 still exceeds `Budget.Threshold()`. Normal turns and turns where
+  Pass 1 suffices leave `ProtectedTail` untouched, and full raw tool outputs
+  remain durable in `session.ToolResult`. Deferred `Result.OnShown` commits in
+  `agent.Loop` so a `devcouncil_read_file` result compacted before the model
+  sees it is not marked as read in full for `devcouncil_write_file`'s overwrite
+  guard.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

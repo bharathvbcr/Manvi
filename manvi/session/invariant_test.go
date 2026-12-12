@@ -204,3 +204,114 @@ func TestAssertModelVisibleAllowsAnOmittedMessageButStillCatchesInjection(t *tes
 		t.Fatal("a reordered history was accepted")
 	}
 }
+
+func TestAssertModelVisibleAllowsCoalescedContiguousUserTurns(t *testing.T) {
+	log := NewLog()
+	appendUser := func(text string) {
+		t.Helper()
+		if _, err := log.Append(UserMessage, MessageData{
+			Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: text}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appendUser("first")
+	// An empty assistant message is skipped by projection, leaving adjacent user messages.
+	if _, err := log.Append(AssistantMessage, MessageData{
+		Message: llm.Message{Role: llm.RoleAssistant},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	appendUser("second")
+	// A reasoning-only assistant message stays in projection but is omitted by PrepareHistoryFor.
+	if _, err := log.Append(AssistantMessage, MessageData{
+		Message: llm.Message{
+			Role:       llm.RoleAssistant,
+			Provenance: &llm.AssistantProvenance{Provider: "local", Model: "qwen3"},
+			Content:    []llm.ContentBlock{llm.ReasoningBlock{Text: "thought"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	appendUser("third")
+
+	// Coalesced contiguous run of all three logged user turns must pass.
+	coalesced := []llm.Message{
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "first"},
+				llm.TextBlock{Text: "second"},
+				llm.TextBlock{Text: "third"},
+			},
+		},
+	}
+	if err := AssertModelVisible(log, coalesced); err != nil {
+		t.Fatalf("coalesced contiguous user turns failed invariant: %v", err)
+	}
+
+	// Injecting an extra block into a coalesced message must fail.
+	injected := []llm.Message{
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "first"},
+				llm.TextBlock{Text: "second"},
+				llm.TextBlock{Text: "injected"},
+			},
+		},
+	}
+	if err := AssertModelVisible(log, injected); err == nil {
+		t.Fatal("expected InvariantError for injected block in coalesced message")
+	}
+
+	// Reordering blocks in a coalesced message must fail.
+	reordered := []llm.Message{
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "second"},
+				llm.TextBlock{Text: "first"},
+			},
+		},
+	}
+	if err := AssertModelVisible(log, reordered); err == nil {
+		t.Fatal("expected InvariantError for reordered blocks in coalesced message")
+	}
+
+	// Skipping a middle user message in a coalesced run must fail.
+	skipped := []llm.Message{
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "first"},
+				llm.TextBlock{Text: "third"},
+			},
+		},
+	}
+	if err := AssertModelVisible(log, skipped); err == nil {
+		t.Fatal("expected InvariantError when coalescing skipped a middle user turn")
+	}
+
+	// Coalescing across a visible assistant reply must fail.
+	if _, err := log.Append(AssistantMessage, MessageData{
+		Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "visible reply"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	appendUser("fourth")
+
+	acrossAssistant := []llm.Message{
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "third"},
+				llm.TextBlock{Text: "fourth"},
+			},
+		},
+	}
+	if err := AssertModelVisible(log, acrossAssistant); err == nil {
+		t.Fatal("expected InvariantError when coalescing across a visible assistant turn")
+	}
+}

@@ -25,32 +25,23 @@ func TestRepeatedMalformedToolCallsStopAfterRetryCap(t *testing.T) {
 		c.MaxSteps = 12
 	})
 
-	var checkRan bool
-	if _, err := OnCheck(h.bus, func(_ context.Context, ev *TurnStopping) error {
-		checkRan = true
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	out, err := h.loop.Run(context.Background(), userMsg("go"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if out.Steps != maxMalformedRetries+1 {
-		t.Errorf("Steps = %d, want %d (3 retries + 1 final exhausted step)", out.Steps, maxMalformedRetries+1)
+	// The turn stops on the maxMalformedRetries-th consecutive malformed-only
+	// step: the earlier ones are retried, the last is recorded and ends the turn.
+	if out.Steps != maxMalformedRetries {
+		t.Errorf("Steps = %d, want %d", out.Steps, maxMalformedRetries)
 	}
-	if out.Malformed != maxMalformedRetries+1 {
-		t.Errorf("Malformed = %d, want %d", out.Malformed, maxMalformedRetries+1)
+	if out.Malformed != maxMalformedRetries {
+		t.Errorf("Malformed = %d, want %d", out.Malformed, maxMalformedRetries)
 	}
 	if out.TruncatedBySteps {
 		t.Error("TruncatedBySteps = true, want false")
 	}
-	if !out.FinalTruncated && !out.FinalEmpty {
-		t.Error("expected FinalTruncated or FinalEmpty on exhausted malformed turn")
-	}
-	if !checkRan {
-		t.Error("end-of-turn check did not execute on malformed retry exhaustion")
+	if !out.MalformedExhausted {
+		t.Error("MalformedExhausted = false, want true")
 	}
 
 	var malformedEvents, retryMsgs, stepStarts, stepEnds int
@@ -72,11 +63,11 @@ func TestRepeatedMalformedToolCallsStopAfterRetryCap(t *testing.T) {
 			stepEnds++
 		}
 	}
-	if malformedEvents != maxMalformedRetries+1 {
-		t.Errorf("MalformedToolCall events = %d, want %d", malformedEvents, maxMalformedRetries+1)
+	if malformedEvents != maxMalformedRetries {
+		t.Errorf("MalformedToolCall events = %d, want %d", malformedEvents, maxMalformedRetries)
 	}
-	if retryMsgs != maxMalformedRetries {
-		t.Errorf("malformed retry UserMessage count = %d, want %d", retryMsgs, maxMalformedRetries)
+	if retryMsgs != maxMalformedRetries-1 {
+		t.Errorf("malformed retry UserMessage count = %d, want %d (no retry prompt on the exhausted step)", retryMsgs, maxMalformedRetries-1)
 	}
 	if stepStarts != stepEnds {
 		t.Errorf("unbalanced steps: StepStart=%d StepEnd=%d", stepStarts, stepEnds)
@@ -125,7 +116,7 @@ func TestReportMalformedSetsOriginHarness(t *testing.T) {
 
 // TestZeroTokenMalformedResponseBypassesNullRetry verifies that a malformed-only
 // response with zero output and reasoning tokens is not intercepted by
-// isNullResponse/retryNullResponse and counts directly against malformedRetries.
+// isNullResponse/retryNullResponse and counts directly against the malformed streak.
 func TestZeroTokenMalformedResponseBypassesNullRetry(t *testing.T) {
 	zeroTokenMalformed := llm.Response{
 		Message:    llm.Message{Role: llm.RoleAssistant},
@@ -155,14 +146,14 @@ func TestZeroTokenMalformedResponseBypassesNullRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if out.Steps != maxMalformedRetries+1 {
-		t.Errorf("Steps = %d, want %d", out.Steps, maxMalformedRetries+1)
+	if out.Steps != maxMalformedRetries {
+		t.Errorf("Steps = %d, want %d", out.Steps, maxMalformedRetries)
 	}
-	if out.Malformed != maxMalformedRetries+1 {
-		t.Errorf("Malformed = %d, want %d", out.Malformed, maxMalformedRetries+1)
+	if out.Malformed != maxMalformedRetries {
+		t.Errorf("Malformed = %d, want %d", out.Malformed, maxMalformedRetries)
 	}
-	if !out.FinalEmpty {
-		t.Error("FinalEmpty = false, want true")
+	if !out.MalformedExhausted {
+		t.Error("MalformedExhausted = false, want true")
 	}
 	if out.TruncatedBySteps {
 		t.Error("TruncatedBySteps = true, want false")

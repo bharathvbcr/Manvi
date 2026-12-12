@@ -97,9 +97,7 @@ type UnbilledRejector interface {
 // UsageReporter is implemented by a stream that can report the usage it has
 // seen so far. For a stream cut short, the prompt side of that usage is
 // final, which bounds the charge far more tightly than the reservation did.
-type UsageReporter interface {
-	UsageSoFar() (llm.Usage, bool)
-}
+type UsageReporter = llm.UsageReporter
 
 // Bound is an upper bound on what an attempt can have cost when its prompt
 // usage is known and its output is not: the known prompt, plus every output

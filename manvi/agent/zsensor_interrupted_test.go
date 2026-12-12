@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -113,7 +114,7 @@ func (s cancelingStream) Response() (llm.Response, error) {
 }
 
 // Cancelled after the last response and before the checkpoint: the cancel branch
-// in closeOrBounce, which ends the turn with no error.
+// in closeOrBounce, which ends the turn with context.Canceled.
 func TestACancelBeforeTheCheckpointIsNotTheNoCheckVerdict(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -131,8 +132,8 @@ func TestACancelBeforeTheCheckpointIsNotTheNoCheckVerdict(t *testing.T) {
 	}
 
 	out, err := h.loop.Run(ctx, userMsg("go"))
-	if err != nil {
-		t.Fatalf("run: %v", err)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("run err = %v, want context.Canceled", err)
 	}
 	if asked != 0 {
 		t.Fatalf("the checkpoint ran %d times despite the cancel", asked)

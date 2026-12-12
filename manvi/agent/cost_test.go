@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -267,5 +268,254 @@ func TestDraftIsTheFirstRequestTheTurnWouldSend(t *testing.T) {
 	}
 	if n := h.log.Len(); n != 0 {
 		t.Errorf("drafting recorded %d events; it must record nothing", n)
+	}
+}
+
+type stubStream struct {
+	chunks      []llm.Chunk
+	nextIdx     int
+	nextErr     error
+	response    llm.Response
+	responseErr error
+	closeErr    error
+	partial     llm.Usage
+	hasPartial  bool
+}
+
+func (s *stubStream) Next() (llm.Chunk, error) {
+	if s.nextIdx < len(s.chunks) {
+		c := s.chunks[s.nextIdx]
+		s.nextIdx++
+		return c, nil
+	}
+	if s.nextErr != nil {
+		return llm.Chunk{}, s.nextErr
+	}
+	return llm.Chunk{}, io.EOF
+}
+
+func (s *stubStream) Response() (llm.Response, error) {
+	return s.response, s.responseErr
+}
+
+func (s *stubStream) Close() error {
+	return s.closeErr
+}
+
+func (s *stubStream) UsageSoFar() (llm.Usage, bool) {
+	return s.partial, s.hasPartial
+}
+
+type stubStreamProvider struct {
+	stream llm.Stream
+}
+
+func (*stubStreamProvider) Name() string { return "stub" }
+
+func (*stubStreamProvider) Capability(string) (llm.Capability, bool) {
+	return llm.Capability{ContextWindow: 100_000, MaxOutputTokens: 1024}, true
+}
+
+func (p *stubStreamProvider) Stream(context.Context, llm.Request) (llm.Stream, error) {
+	return p.stream, nil
+}
+
+// TestPartialUsageRecordedWhenStreamFailsAfterPromptTokens verifies that a
+// stream failing after reporting prompt tokens records non-zero usage and cost
+// in Outcome and session.StepEnd without setting Outcome.Final.
+func TestPartialUsageRecordedWhenStreamFailsAfterPromptTokens(t *testing.T) {
+	partial := llm.Usage{InputTokens: 250, CacheReadTokens: 100}
+	price := func(u llm.Usage) (int64, error) {
+		return int64(u.InputTokens)*10 + int64(u.OutputTokens)*20, nil
+	}
+
+	for _, tc := range []struct {
+		name   string
+		stream *stubStream
+	}{
+		{
+			name: "Next fails after prompt tokens",
+			stream: &stubStream{
+				chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "half"}},
+				nextErr:    errors.New("stream reset"),
+				partial:    partial,
+				hasPartial: true,
+			},
+		},
+		{
+			name: "Response fails after prompt tokens",
+			stream: &stubStream{
+				responseErr: errors.New("truncated stream"),
+				partial:     partial,
+				hasPartial:  true,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := build(t, nil, func(c *Config) {
+				c.Provider = &stubStreamProvider{stream: tc.stream}
+				c.Price = price
+			})
+			out, err := h.loop.Run(context.Background(), userMsg("go"))
+			if err == nil {
+				t.Fatal("expected stream error, got nil")
+			}
+			if out.Usage != partial {
+				t.Errorf("out.Usage = %+v, want %+v", out.Usage, partial)
+			}
+			if wantCost := int64(2500); out.CostNanoUSD != wantCost || out.UnpricedSteps != 0 {
+				t.Errorf("out.CostNanoUSD = %d (unpriced=%d), want %d (unpriced=0)", out.CostNanoUSD, out.UnpricedSteps, wantCost)
+			}
+			if len(out.Final.Content) != 0 {
+				t.Errorf("out.Final = %+v, want empty on failed stream", out.Final)
+			}
+			ends := stepEnds(t, h)
+			if len(ends) != 1 {
+				t.Fatalf("got %d step/end events, want 1", len(ends))
+			}
+			// Provider, Model and the request estimate are the calibration fields every
+			// StepEnd carries; the estimate depends on the prompt size, so it is read back.
+			wantEnd := session.StepEndData{Usage: partial, CostNanoUSD: 2500, Priced: true, NoResponse: false,
+				EstimatedInputTokens: ends[0].EstimatedInputTokens, Provider: "stub", Model: "test-model"}
+			if ends[0] != wantEnd {
+				t.Errorf("step/end = %+v, want %+v", ends[0], wantEnd)
+			}
+		})
+	}
+}
+
+// TestSettledUsagePreservedWhenAssistantMessageAppendFails verifies that a
+// failure appending session.AssistantMessage still folds the settled usage and
+// cost into Outcome and session.StepEnd.
+func TestSettledUsagePreservedWhenAssistantMessageAppendFails(t *testing.T) {
+	settled := llm.Usage{InputTokens: 150, OutputTokens: 40}
+	price := func(u llm.Usage) (int64, error) {
+		return int64(u.InputTokens)*10 + int64(u.OutputTokens)*20, nil
+	}
+	// Malformed json.RawMessage causes json.Marshal inside log.Append(AssistantMessage)
+	// to fail while leaving the log able to record the closing StepEnd event.
+	stream := &stubStream{
+		response: llm.Response{
+			Message: llm.Message{
+				Role: llm.RoleAssistant,
+				Content: []llm.ContentBlock{
+					llm.ToolCallBlock{ID: "c1", Name: "read", Arguments: json.RawMessage("{invalid")},
+				},
+			},
+			StopReason: llm.StopToolUse,
+			Usage:      settled,
+		},
+	}
+	h := build(t, nil, func(c *Config) {
+		c.Provider = &stubStreamProvider{stream: stream}
+		c.Price = price
+	})
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err == nil {
+		t.Fatal("expected assistant message append error, got nil")
+	}
+	if out.Usage != settled {
+		t.Errorf("out.Usage = %+v, want %+v", out.Usage, settled)
+	}
+	const wantCost = 150*10 + 40*20
+	if out.CostNanoUSD != wantCost || out.UnpricedSteps != 0 {
+		t.Errorf("out.CostNanoUSD = %d (unpriced=%d), want %d (unpriced=0)", out.CostNanoUSD, out.UnpricedSteps, wantCost)
+	}
+	ends := stepEnds(t, h)
+	if len(ends) != 1 {
+		t.Fatalf("got %d step/end events, want 1", len(ends))
+	}
+	wantEnd := session.StepEndData{Usage: settled, CostNanoUSD: wantCost, Priced: true, NoResponse: false,
+		EstimatedInputTokens: ends[0].EstimatedInputTokens, Provider: "stub", Model: "test-model"}
+	if ends[0] != wantEnd {
+		t.Errorf("step/end = %+v, want %+v", ends[0], wantEnd)
+	}
+}
+
+// TestStreamCloseErrorIsJoinedOnSuccessAndFailure verifies that stream.Close()
+// errors propagate from Loop.Run on both success and failure paths without
+// losing usage accounting.
+func TestStreamCloseErrorIsJoinedOnSuccessAndFailure(t *testing.T) {
+	price := func(u llm.Usage) (int64, error) { return int64(u.InputTokens + u.OutputTokens), nil }
+	closeErr := errors.New("budget ledger lock timeout")
+
+	t.Run("on success", func(t *testing.T) {
+		settled := llm.Usage{InputTokens: 80, OutputTokens: 20}
+		stream := &stubStream{
+			response: llm.Response{
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "done"}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      settled,
+			},
+			closeErr: closeErr,
+		}
+		h := build(t, nil, func(c *Config) {
+			c.Provider = &stubStreamProvider{stream: stream}
+			c.Price = price
+		})
+		out, err := h.loop.Run(context.Background(), userMsg("go"))
+		if !errors.Is(err, closeErr) {
+			t.Fatalf("Run error = %v, want joined %v", err, closeErr)
+		}
+		if out.Usage != settled || out.CostNanoUSD != 100 {
+			t.Errorf("out usage/cost = %+v / %d, want %+v / 100", out.Usage, out.CostNanoUSD, settled)
+		}
+		ends := stepEnds(t, h)
+		if len(ends) != 1 || ends[0] != (session.StepEndData{Usage: settled, CostNanoUSD: 100, Priced: true,
+			EstimatedInputTokens: ends[0].EstimatedInputTokens, Provider: "stub", Model: "test-model"}) {
+			t.Errorf("step/end = %+v, want settled usage and cost", ends)
+		}
+	})
+
+	t.Run("on failure", func(t *testing.T) {
+		streamErr := errors.New("connection reset")
+		partial := llm.Usage{InputTokens: 60}
+		stream := &stubStream{
+			nextErr:    streamErr,
+			closeErr:   closeErr,
+			partial:    partial,
+			hasPartial: true,
+		}
+		h := build(t, nil, func(c *Config) {
+			c.Provider = &stubStreamProvider{stream: stream}
+			c.Price = price
+		})
+		out, err := h.loop.Run(context.Background(), userMsg("go"))
+		if !errors.Is(err, streamErr) || !errors.Is(err, closeErr) {
+			t.Fatalf("Run error = %v, want both %v and %v", err, streamErr, closeErr)
+		}
+		if out.Usage != partial || out.CostNanoUSD != 60 {
+			t.Errorf("out usage/cost = %+v / %d, want %+v / 60", out.Usage, out.CostNanoUSD, partial)
+		}
+		ends := stepEnds(t, h)
+		if len(ends) != 1 || ends[0] != (session.StepEndData{Usage: partial, CostNanoUSD: 60, Priced: true,
+			EstimatedInputTokens: ends[0].EstimatedInputTokens, Provider: "stub", Model: "test-model"}) {
+			t.Errorf("step/end = %+v, want partial usage and cost", ends)
+		}
+	})
+}
+
+// TestStreamFailingBeforePromptTokensStillWritesNoResponse confirms that a
+// stream failing before any provider reports usage preserves StepEndData{NoResponse: true}.
+func TestStreamFailingBeforePromptTokensStillWritesNoResponse(t *testing.T) {
+	streamErr := errors.New("eof before message_start")
+	stream := &stubStream{
+		nextErr:    streamErr,
+		hasPartial: false,
+	}
+	h := build(t, nil, func(c *Config) {
+		c.Provider = &stubStreamProvider{stream: stream}
+		c.Price = func(llm.Usage) (int64, error) { return 5, nil }
+	})
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if !errors.Is(err, streamErr) {
+		t.Fatalf("Run error = %v, want %v", err, streamErr)
+	}
+	if out.Usage != (llm.Usage{}) || out.CostNanoUSD != 0 || out.UnpricedSteps != 0 {
+		t.Errorf("out = %+v, want zero usage, zero cost, zero unpriced steps", out)
+	}
+	ends := stepEnds(t, h)
+	if len(ends) != 1 || ends[0] != (session.StepEndData{NoResponse: true}) {
+		t.Errorf("step/end = %+v, want single StepEndData{NoResponse: true}", ends)
 	}
 }

@@ -79,6 +79,7 @@ type batchSlot struct {
 	refusal string
 	filter  *regexp.Regexp
 	limit   int
+	ran     bool
 	result  tools.Result
 }
 
@@ -125,6 +126,10 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		if slot.refusal != "" {
 			continue
 		}
+		if ctx.Err() != nil {
+			slot.result = tools.Errorf("not run: %v", ctx.Err())
+			continue
+		}
 		wg.Add(1)
 		go func(slot *batchSlot) {
 			defer wg.Done()
@@ -135,6 +140,11 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 				return
 			}
 			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				slot.result = tools.Errorf("not run: %v", ctx.Err())
+				return
+			}
+			slot.ran = true
 			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil, DeferCap: true}
 			slot.result = l.tools.Run(tools.WithView(ctx, view),
 				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
@@ -147,16 +157,19 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	var text strings.Builder
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
 	remaining := min(maxBatchBytes, l.toolResultCapBytes())
+	var shown []func()
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
 			fmt.Fprintf(&text, " — refused, not run\n%s\n", slot.refusal)
 			continue
 		}
-		out.ToolCalls++
-		l.account(out, tally, slot.item.Tool, slot.result)
-		if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
-			return tools.Errorf("recording batch call %d: %v", i+1, err)
+		if slot.ran {
+			out.ToolCalls++
+			l.account(out, tally, slot.item.Tool, slot.result)
+			if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
+				return tools.Errorf("recording batch call %d: %v", i+1, err)
+			}
 		}
 		if slot.result.IsError {
 			text.WriteString(" — error")
@@ -165,13 +178,22 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		kept, whole := batchKeep(slot, batchCallBudget(remaining))
 		text.WriteString(kept)
 		remaining -= len(kept)
-		// Committed only for an answer the model was shown in full: a file
-		// the fold cut is not a file read, whatever the handler hoped.
-		if whole && !slot.result.IsError && slot.result.OnShown != nil {
-			slot.result.OnShown()
+		// Collected only for an answer the fold kept whole, and deferred onto
+		// the batch result's OnShown so the loop commits it only once the
+		// model actually receives the batch result uncompacted.
+		if ctx.Err() == nil && whole && !slot.result.IsError && slot.result.OnShown != nil {
+			shown = append(shown, slot.result.OnShown)
 		}
 	}
-	return tools.Result{Text: text.String()}
+	res := tools.Result{Text: text.String()}
+	if len(shown) > 0 {
+		res.OnShown = func() {
+			for _, fn := range shown {
+				fn()
+			}
+		}
+	}
+	return res
 }
 
 // SerialLookups is what the loop does about consecutive steps that each made a
