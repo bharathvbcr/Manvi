@@ -46,7 +46,7 @@ func TestBatchStrictDecoding(t *testing.T) {
 			if !res.IsError {
 				t.Fatalf("expected IsError=true for %s, got: %s", tc.name, toolResults(t, h)["b1"])
 			}
-			if !strings.Contains(toolResults(t, h)["b1"], "bad arguments") {
+			if got := toolResults(t, h)["b1"]; !strings.Contains(got, "bad arguments") && !strings.Contains(got, "invalid arguments") {
 				t.Errorf("expected bad arguments error, got: %s", toolResults(t, h)["b1"])
 			}
 		})
@@ -92,7 +92,7 @@ func TestScriptStrictDecoding(t *testing.T) {
 			if !res.IsError {
 				t.Fatalf("expected IsError=true for %s, got: %s", tc.name, toolResults(t, h)["s1"])
 			}
-			if !strings.Contains(toolResults(t, h)["s1"], "bad arguments") {
+			if got := toolResults(t, h)["s1"]; !strings.Contains(got, "bad arguments") && !strings.Contains(got, "invalid arguments") {
 				t.Errorf("expected bad arguments error, got: %s", toolResults(t, h)["s1"])
 			}
 		})

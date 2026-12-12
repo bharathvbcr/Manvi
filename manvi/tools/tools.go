@@ -1154,7 +1154,7 @@ func BatchTool(batchable ...string) Tool {
 				"use each other's results; anything that writes, runs a command or activates tools is refused " +
 				"inside a batch. Per call: match keeps only lines matching a regular expression, max_lines " +
 				"caps the lines kept (default 200).",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"tool":{"type":"string"},"args":{"type":"object"},"match":{"type":"string","description":"RE2 regular expression; keep only matching lines"},"max_lines":{"type":"integer","minimum":1,"maximum":2000}},"required":["tool"],"additionalProperties":false}}},"required":["calls"],"additionalProperties":false}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"tool":{"type":"string"},"args":{"description":"the tool's arguments as a JSON object; a JSON-encoded object string is unwrapped once"},"match":{"type":"string","description":"RE2 regular expression; keep only matching lines"},"max_lines":{"type":"integer","minimum":1,"maximum":2000}},"required":["tool"],"additionalProperties":false}}},"required":["calls"],"additionalProperties":false}`),
 		},
 		Group:    GroupCore,
 		ReadOnly: true,
