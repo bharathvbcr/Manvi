@@ -325,8 +325,8 @@ func TestToolStartRemainsNonFoldableWhenExpected(t *testing.T) {
 		s := NewScrollback()
 		s.Append(ui.Event{
 			Kind:      ui.KindToolStart,
-			Tool:      "devcouncil_delete_file",
-			Arguments: []byte(`{"path":"old.go"}`),
+			Tool:      "devcouncil_exec_command",
+			Arguments: []byte(`{"path":"old.go","command":"rm old.go"}`),
 		})
 		s.Append(ui.Event{
 			Kind:     ui.KindPolicy,
@@ -338,8 +338,11 @@ func TestToolStartRemainsNonFoldableWhenExpected(t *testing.T) {
 			Kind: ui.KindToolResult,
 			Text: "deleted old.go",
 		})
+		// delete_file is itself a diffable edit since the unified diff contract
+		// (it folds and shows a D-badged diff), so the non-edit example is a
+		// command, which has no diff to reveal.
 		if s.entries[0].Foldable {
-			t.Fatal("delete_file KindToolStart (non-diffable) must remain non-foldable")
+			t.Fatal("exec_command KindToolStart (non-diffable) must remain non-foldable")
 		}
 	})
 
