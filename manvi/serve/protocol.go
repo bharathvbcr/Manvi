@@ -52,13 +52,6 @@ const (
 	ProtocolVersion    = MaxProtocolVersion
 )
 
-// MinProtocolVersion and MaxProtocolVersion bound the inclusive protocol
-// version range this harness can negotiate during `hello`.
-const (
-	MinProtocolVersion = ProtocolVersion
-	MaxProtocolVersion = ProtocolVersion
-)
-
 // maxTokenCount bounds every token count a host may state.
 //
 // The published windows of the largest models are single-digit millions, so
