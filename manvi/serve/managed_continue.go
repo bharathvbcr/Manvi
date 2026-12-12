@@ -93,6 +93,10 @@ var (
 	// provider write. It is under the op's own deadline, so a slow delivery is
 	// answered by this budget and not by the lane.
 	continueSendBudget = 30 * time.Second
+	// maxRetainedRefusalReceipts caps how many refused or cancelled queued
+	// follow-up receipts a single run retains in memory. Delivered, pending, and
+	// unresolved receipts are bounded by max_continuations and never evicted.
+	maxRetainedRefusalReceipts = 64
 )
 
 // maxContinueBody bounds a request: a message of MaxContinueMessageBytes escapes
@@ -136,6 +140,12 @@ type ManagedContinueResult struct {
 	MaxTurns int `json:"max_turns"`
 	// IdleDeadline is when a parked run ends if nothing arrives, in Unix seconds.
 	IdleDeadline int64 `json:"idle_deadline,omitempty"`
+	// QueuedCount is how many follow-ups are currently queued waiting for the
+	// in-flight turn to complete.
+	QueuedCount int `json:"queued_count,omitempty"`
+	// QueuedRequestIDs lists the request_id values of queued follow-ups in FIFO
+	// delivery order.
+	QueuedRequestIDs []string `json:"queued_request_ids,omitempty"`
 	// Stalled reports that Manvi's progress-aware supervisor halted the session
 	// after consecutive no-progress steps or repeated identical calls.
 	Stalled bool `json:"stalled,omitempty"`
@@ -197,8 +207,13 @@ type continuation struct {
 	last       time.Time
 	idleUntil  time.Time
 	// receipts is the answer to every request id the run has accepted and not
-	// rolled back. At most max entries: each holds a turn.
+	// rolled back. Delivered, pending, and unresolved receipts are bounded by
+	// max; retained queued refusal/cancellation receipts are bounded by
+	// maxRetainedRefusalReceipts.
 	receipts map[string]*continueReceipt
+	// refusedReceiptIDs records retained queued refusal/cancellation receipt IDs
+	// in FIFO order so oldest entries can be evicted at maxRetainedRefusalReceipts.
+	refusedReceiptIDs []string
 	// queued holds follow-ups admitted with queue_if_busy=true while a turn is
 	// in flight, delivered FIFO as soon as the current turn completes.
 	queued []*continueRequest
@@ -241,7 +256,10 @@ type continueRequest struct {
 	// prevLast is the run's rate mark before this claim moved it, given back if
 	// the follow-up is refused having written nothing.
 	prevLast time.Time
-	receipt  *continueReceipt
+	// fromQueue is true when this request was admitted via queue_if_busy while a
+	// turn was in flight (no caller is waiting synchronously in awaitReceipt).
+	fromQueue bool
+	receipt   *continueReceipt
 }
 
 func (j *managedJob) startedFirstTurn() {
@@ -373,6 +391,14 @@ func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
 	default:
 		res.State = "running"
 	}
+	if len(c.queued) > 0 {
+		res.QueuedCount = len(c.queued)
+		ids := make([]string, len(c.queued))
+		for i, q := range c.queued {
+			ids[i] = q.id
+		}
+		res.QueuedRequestIDs = ids
+	}
 	j.applyTelemetry(&res)
 	return res, nil
 }
@@ -448,7 +474,7 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 		plannedTurn := effectiveTurns + len(c.queued) + 1
 		rc := &continueReceipt{digest: digest, turn: plannedTurn, queued: true, done: make(chan struct{})}
 		c.receipts[requestID] = rc
-		c.queued = append(c.queued, &continueRequest{id: requestID, message: message, receipt: rc})
+		c.queued = append(c.queued, &continueRequest{id: requestID, message: message, fromQueue: true, receipt: rc})
 		maxTurns := 1 + c.max
 		job.mu.Unlock()
 		return ManagedContinueResult{State: "queued", RequestID: requestID, Turn: plannedTurn, MaxTurns: maxTurns}, nil
@@ -537,6 +563,7 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 	for {
 		var req *continueRequest
 		job.mu.Lock()
+		c.idleUntil = idleDeadline
 		if len(c.queued) > 0 && !c.unresolved && !c.ended && c.turns < 1+c.max {
 			req = c.queued[0]
 			c.queued = c.queued[1:]
@@ -547,7 +574,7 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 			c.last = time.Now()
 			c.parked = false
 		} else {
-			c.parked, c.idleUntil = true, idleDeadline
+			c.parked = true
 		}
 		job.mu.Unlock()
 		if req == nil {
@@ -654,8 +681,27 @@ func (r *ManagedRunner) deliver(job *managedJob, c *continuation, req *continueR
 	return continueUnresolved, fmt.Errorf("follow-up %d delivery is unresolved: %w", n, err)
 }
 
+// retainRefusalReceiptLocked records id as a retained queued refusal or
+// cancellation receipt and evicts the oldest such entries if the cap is
+// exceeded. Caller must hold job.mu.
+func (c *continuation) retainRefusalReceiptLocked(id string) {
+	c.refusedReceiptIDs = append(c.refusedReceiptIDs, id)
+	limit := max(maxRetainedRefusalReceipts, 0)
+	for len(c.refusedReceiptIDs) > limit {
+		evictID := c.refusedReceiptIDs[0]
+		c.refusedReceiptIDs = c.refusedReceiptIDs[1:]
+		delete(c.receipts, evictID)
+	}
+}
+
 // refuseFollowUp gives the slot back after a follow-up that wrote nothing, so
 // the host may offer it again, or ends the run when it cannot take another.
+//
+// For synchronous parked follow-ups, the receipt is deleted so the host can
+// retry the same request_id once the cause clears. For queued follow-ups, no
+// caller is blocked in awaitReceipt, so the refusal receipt is retained in
+// c.receipts and any remaining queued follow-ups are drained and cancelled in
+// FIFO order so later turns never execute out of order.
 //
 // The refusal is a value, not a pointer, so that every caller hands over a
 // refusal that cannot be nil.
@@ -671,14 +717,36 @@ func (r *ManagedRunner) refuseFollowUp(job *managedJob, c *continuation, req *co
 	if e.Retryable {
 		c.last = req.prevLast
 	}
-	delete(c.receipts, req.id)
+	if req.fromQueue {
+		req.receipt.finish(&e)
+		c.retainRefusalReceiptLocked(req.id)
+		for _, q := range c.queued {
+			q.receipt.queued = false
+			var cancelErr *Error
+			if ends {
+				cancelErr = runEnded("queued follow-up %q was cancelled because earlier queued follow-up %q ended the run (%s: %s); nothing was sent", q.id, req.id, e.Code, e.Message)
+			} else {
+				cancelErr = &Error{
+					Code:    ErrCancelled,
+					Message: fmt.Sprintf("queued follow-up %q was cancelled because earlier queued follow-up %q was refused (%s: %s); nothing was sent", q.id, req.id, e.Code, e.Message),
+				}
+			}
+			q.receipt.finish(cancelErr)
+			c.retainRefusalReceiptLocked(q.id)
+		}
+		c.queued = nil
+	} else {
+		delete(c.receipts, req.id)
+	}
 	if ends {
 		c.parked, c.ended = false, true
 	} else {
 		c.parked = true
 	}
 	job.mu.Unlock()
-	req.receipt.finish(&e)
+	if !req.fromQueue {
+		req.receipt.finish(&e)
+	}
 	if ends {
 		return continueEnded
 	}

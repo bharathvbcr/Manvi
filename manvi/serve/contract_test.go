@@ -691,6 +691,8 @@ func TestServeContractDeclaresManagedContinueAdditively(t *testing.T) {
 		{"ManagedContinueResult", "turn", true},
 		{"ManagedContinueResult", "max_turns", true},
 		{"ManagedContinueResult", "idle_deadline", false},
+		{"ManagedContinueResult", "queued_count", false},
+		{"ManagedContinueResult", "queued_request_ids", false},
 	} {
 		typ := committed.Types[c.typ]
 		if typ == nil || typ.Fields[c.field] == nil {
