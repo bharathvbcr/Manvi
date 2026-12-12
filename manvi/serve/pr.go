@@ -356,6 +356,9 @@ func (m PRModule) verifyDecisionApproval(ctx context.Context, decisionID, planHa
 	if err := json.Unmarshal(raw, &dec); err != nil {
 		return "", "decision_decode_failed", fmt.Sprintf("Refused: malformed decision record for %q", decisionID)
 	}
+	if dec.ID != "" && dec.ID != decisionID {
+		return "", "decision_id_mismatch", fmt.Sprintf("Refused: decision record id %q does not match requested %q", dec.ID, decisionID)
+	}
 	if dec.Decision != "allow_once" && dec.Decision != "allow_always" && dec.Decision != "approved" {
 		return "", "decision_not_approved", fmt.Sprintf("Refused: decision %q is not approved (status=%q, decision=%q)", decisionID, dec.Status, dec.Decision)
 	}

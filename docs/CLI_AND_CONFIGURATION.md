@@ -231,6 +231,7 @@ there and these programs run outside the gate. Otherwise the program is reported
 | `MANVI_DEVCOUNCIL_MCP_BINARY` | `devcouncil` | managed runs in `manvi serve`: when it (or, when unset, `devcouncil` on `PATH`) resolves to an absolute executable file, every non-`inspect` managed `codex`, `agy`, and `claude` session is given `<that path> mcp` as an MCP server named `devcouncil` with `DEVCOUNCIL_PROJECT_ROOT` set to the session checkout root. Point at a non-executable path to opt out. |
 | `MANVI_CODEX_BINARY` | `codex` | managed Codex coding-agent runs in `manvi serve`; should be the native executable, not a wrapper or node launcher (not enforced) |
 | `MANVI_DEVCOUNCIL_BINARY` | DevCouncil inspect CLI | `devcouncil_dev_inspect`: explicit binary override. Unset, `devcouncil_dev_inspect` resolves Go `devcouncil` on `PATH` (never bare `dev`) after verifying `--json --version`, and runs `doctor --json` / `tool call` / `doctor --json --mcp`. |
+| `MANVI_WAYLODE_WORKTREE_BINARY` | `waylode-worktree` | `pr.*` serve operations and `devcouncil_pr_*` native tools: explicit binary override for the `waylode-worktree` CLI. Unset, `waylode-worktree` is resolved on `PATH`. |
 
 **Sub-agent worktrees, skills, and MCP scoping.**
 
