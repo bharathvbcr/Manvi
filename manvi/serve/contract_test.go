@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -97,13 +96,15 @@ var contractTypes = map[string]reflect.Type{
 	"HarnessResolveResult": reflect.TypeFor[HarnessResolveResult](),
 	// The ops of a socket-served server (`manvi serve --listen`): serve.status,
 	// serve.stop_all and serve.takeover, plus inline serve.cancel.
-	"ServeStatusResult":   reflect.TypeFor[ServeStatusResult](),
-	"ServeJob":            reflect.TypeFor[ServeJob](),
-	"ServeStopAllParams":  reflect.TypeFor[ServeStopAllParams](),
-	"ServeStopAllResult":  reflect.TypeFor[ServeStopAllResult](),
-	"ServeTakeoverResult": reflect.TypeFor[ServeTakeoverResult](),
-	"ServeCancelParams":   reflect.TypeFor[ServeCancelParams](),
-	"ServeCancelResult":   reflect.TypeFor[ServeCancelResult](),
+	"ServeStatusResult":    reflect.TypeFor[ServeStatusResult](),
+	"ServeJob":             reflect.TypeFor[ServeJob](),
+	"ServeArmedFollow":     reflect.TypeFor[ServeArmedFollow](),
+	"ServeBlockedCheckout": reflect.TypeFor[ServeBlockedCheckout](),
+	"ServeStopAllParams":   reflect.TypeFor[ServeStopAllParams](),
+	"ServeStopAllResult":   reflect.TypeFor[ServeStopAllResult](),
+	"ServeTakeoverResult":  reflect.TypeFor[ServeTakeoverResult](),
+	"ServeCancelParams":    reflect.TypeFor[ServeCancelParams](),
+	"ServeCancelResult":    reflect.TypeFor[ServeCancelResult](),
 	// The host-only one-shot completion: work.assist.complete.
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
@@ -139,9 +140,10 @@ type contractOpSpec struct {
 	Passthrough string `json:"passthrough,omitempty"`
 }
 
-// contractOperations maps every Go-owned operation (all 10 always ops and all 30
-// Go-owned optional ops) to its parameter and result types. The remaining 58
-// passthrough work.* ops are added dynamically from store.WorkbenchMethods().
+// contractOperations maps every served operation in the default contract (all
+// always ops and all Go-owned optional ops) to its parameter and result types.
+// Legacy dc-store work.<crud> passthrough ops are gated behind
+// --legacy-workbench-crud and excluded from the default contract.
 var contractOperations = map[string]contractOpSpec{
 	// Always ops (10).
 	OpHello:                      {Params: "HelloParams", Result: "HelloResult"},
@@ -241,13 +243,16 @@ type fieldKey struct {
 // contractFieldEnums records closed string enum domains for plain string fields
 // whose Go type is not a distinct named enum type.
 var contractFieldEnums = map[fieldKey][]string{
-	{reflect.TypeFor[HelloResult](), "posture"}:         {string(PostureDevCouncil), string(PostureHost)},
-	{reflect.TypeFor[FileCheckParams](), "op"}:          {"create", "modify", "delete", "write"},
-	{reflect.TypeFor[WireMessage](), "role"}:            {"user", "assistant", "tool"},
-	{reflect.TypeFor[HarnessSpecRef](), "kind"}:         {"repo", "named", "inline"},
-	{reflect.TypeFor[ManagedContinueResult](), "state"}: {"delivered", "queued", "parked", "running", "unresolved", "ended"},
-	{reflect.TypeFor[ScanView](), "state"}:              {scanRunning, scanDone, scanDeadline, scanCancelled, scanFailed},
-	{reflect.TypeFor[RefineGround](), "status"}:         {"grounded", "unavailable", "no_symbols"},
+	{reflect.TypeFor[HelloResult](), "posture"}:                {string(PostureDevCouncil), string(PostureHost)},
+	{reflect.TypeFor[FileCheckParams](), "op"}:                 {"create", "modify", "delete", "write"},
+	{reflect.TypeFor[WireMessage](), "role"}:                   {"user", "assistant", "tool"},
+	{reflect.TypeFor[HarnessSpecRef](), "kind"}:                {"repo", "named", "inline"},
+	{reflect.TypeFor[ManagedContinueParams](), "queue_action"}: {"resume", "clear"},
+	{reflect.TypeFor[ManagedContinueResult](), "state"}:        {"delivered", "queued", "parked", "running", "unresolved", "ended"},
+	{reflect.TypeFor[ScanView](), "state"}:                     {scanRunning, scanDone, scanDeadline, scanCancelled, scanFailed},
+	{reflect.TypeFor[RefineGround](), "status"}:                {"grounded", "unavailable", "no_symbols"},
+	{reflect.TypeFor[ServeArmedFollow](), "state"}:             {"ready", "launching"},
+	{reflect.TypeFor[ServeBlockedCheckout](), "kind"}:          {"hold", "restore_failed"},
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -485,7 +490,7 @@ func currentContract(t *testing.T) serveContract {
 	}
 	t.Cleanup(func() { _ = scan.Close() })
 	full := opsOf(t, Options{Modules: []Module{
-		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}},
+		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}, LegacyCRUDProxy: false},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
 		PRModule{Workbench: client},
@@ -499,13 +504,6 @@ func currentContract(t *testing.T) serveContract {
 	opsMap := make(map[string]contractOpSpec, len(full))
 	for op, spec := range contractOperations {
 		opsMap[op] = spec
-	}
-	for _, method := range store.WorkbenchMethods() {
-		op := "work." + method
-		if _, exists := opsMap[op]; exists {
-			t.Fatalf("passthrough op %q collides with Go-owned contractOperations entry", op)
-		}
-		opsMap[op] = contractOpSpec{Passthrough: "dc-store"}
 	}
 	errs := slices.Clone(contractErrorCodes)
 	slices.Sort(errs)
@@ -537,7 +535,7 @@ func currentContract(t *testing.T) serveContract {
 	for _, op := range full {
 		spec, ok := c.Operations[op]
 		if !ok {
-			t.Errorf("served op %q has no entry in contractOperations or store.WorkbenchMethods()", op)
+			t.Errorf("served op %q has no entry in contractOperations", op)
 			continue
 		}
 		if spec.Passthrough == "" && spec.Result == "" {
@@ -691,10 +689,15 @@ func TestServeContractDeclaresManagedContinueAdditively(t *testing.T) {
 		{"ManagedContinueParams", "id", true},
 		{"ManagedContinueParams", "request_id", false},
 		{"ManagedContinueParams", "message", false},
+		{"ManagedContinueParams", "queue_action", false},
 		{"ManagedContinueResult", "state", true},
 		{"ManagedContinueResult", "turn", true},
 		{"ManagedContinueResult", "max_turns", true},
 		{"ManagedContinueResult", "idle_deadline", false},
+		{"ManagedContinueResult", "queued_count", false},
+		{"ManagedContinueResult", "queued_request_ids", false},
+		{"ManagedContinueResult", "queue_paused", false},
+		{"ManagedContinueResult", "last_refusal", false},
 	} {
 		typ := committed.Types[c.typ]
 		if typ == nil || typ.Fields[c.field] == nil {
@@ -746,7 +749,22 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 		{"ServeStatusResult", "controller_state", true},
 		{"ServeStatusResult", "waiting_clients", true},
 		{"ServeStatusResult", "jobs", true},
+		{"ServeStatusResult", "armed_follows", false},
+		{"ServeStatusResult", "blocked_checkouts", false},
 		{"ServeStatusResult", "idle_exit_ms", true},
+		{"ServeArmedFollow", "run_id", true},
+		{"ServeArmedFollow", "thread_id", true},
+		{"ServeArmedFollow", "provider", false},
+		{"ServeArmedFollow", "cwd", false},
+		{"ServeArmedFollow", "mode", false},
+		{"ServeArmedFollow", "state", true},
+		{"ServeArmedFollow", "armed_at", false},
+		{"ServeBlockedCheckout", "root", false},
+		{"ServeBlockedCheckout", "kind", true},
+		{"ServeBlockedCheckout", "run_id", false},
+		{"ServeBlockedCheckout", "since", false},
+		{"ServeBlockedCheckout", "gave_up", false},
+		{"ServeBlockedCheckout", "reason", false},
 		{"ServeJob", "id", true},
 		{"ServeJob", "owner_id", true},
 		{"ServeJob", "session_id", true},
@@ -1194,8 +1212,8 @@ func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
 			t.Errorf("optional op %q references undeclared params type %q", op, spec.Params)
 		}
 	}
-	if want := len(store.WorkbenchMethods()); passthroughCount != want {
-		t.Errorf("dc-store passthrough count = %d, want %d", passthroughCount, want)
+	if passthroughCount != 0 {
+		t.Errorf("dc-store passthrough count = %d, want 0 (legacy CRUD proxies must not appear in default contract)", passthroughCount)
 	}
 
 	// Every E_* constant declared in non-test manvi/serve/*.go files must be

@@ -54,12 +54,17 @@ state directory or modify .gitignore in the directory it is spawned in. Hosts
 that may spawn older manvi binaries can still set MANVI_HARNESS_INIT_ENABLED=false
 as defense in depth.
 
---workbench-db explicitly enables work.* repository groups and task storage in
-a profile database. Its parent directory must already exist. Use a separate
-profile file from repository execution/lease databases. No worker is started
-until the host sends its first work.* request. work.enhancements.generate starts
-the explicitly selected provider/model asynchronously after a durable claim;
-board reads and cancellation remain responsive. No model call starts on CRUD.
+--workbench-db explicitly enables Go-owned work.* enhancement, scan, verify,
+and managed-run operations against a profile database. Its parent directory
+must already exist. Use a separate profile file from repository execution/lease
+databases. No worker is started until the host sends its first work.* request.
+work.enhancements.generate starts the explicitly selected provider/model
+asynchronously after a durable claim; board reads and cancellation remain
+responsive.
+
+--legacy-workbench-crud (DEPRECATED, scheduled for removal) temporarily
+restores the frozen 58 work.<crud> passthrough operations when --workbench-db
+is set. Board CRUD should use the dcstore CLI or in-process dc-store instead.
 
 Closing stdin shuts the server and its store processes down cleanly.
 
@@ -92,6 +97,7 @@ func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
 func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string) error {
 	posture := serve.PostureHost
 	workbenchDB := ""
+	legacyWorkbenchCRUD := false
 	// The socket flags are taken out first, so the loop below reads exactly the
 	// arguments it always has.
 	listenPath, attachPath, idleExit, args, err := takeSocketFlags(args)
@@ -142,6 +148,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 				return fmt.Errorf("--workbench-db needs an absolute profile database path")
 			}
 			workbenchDB = filepath.Clean(args[i])
+		case "--legacy-workbench-crud":
+			legacyWorkbenchCRUD = true
 		default:
 			return fmt.Errorf("unknown argument %q\n\n%s", args[i], serveUsage)
 		}
@@ -173,6 +181,12 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		_, _ = fmt.Fprintf(notes,
 			"manvi serve: WEAKENED — hard rules are off (%s). Credential paths, restricted "+
 				"paths, the repository boundary and git safety are not enforced.\n", hardOrigin)
+	}
+	if legacyWorkbenchCRUD {
+		_, _ = fmt.Fprintf(notes,
+			"manvi serve: DEPRECATED — --legacy-workbench-crud exposes the frozen work.<crud> "+
+				"passthrough operations and is scheduled for removal; migrate to the dcstore CLI "+
+				"or in-process dc-store.\n")
 	}
 
 	// SIGINT and SIGTERM end the server as cleanly as a closed stdin. Without
@@ -336,7 +350,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err != nil {
 			return err
 		}
-		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Devmap: forRoot, Scan: scan, Verify: verify})
+		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Devmap: forRoot, Scan: scan, Verify: verify, LegacyCRUDProxy: legacyWorkbenchCRUD})
 	} else if listenPath != "" {
 		scrubber := newArmedScrubber(nil)
 		managed, err = serve.NewMaviManagedRunner(managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })

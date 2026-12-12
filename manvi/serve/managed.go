@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -80,7 +81,12 @@ type ManagedRunner struct {
 	// two polls cannot launch two processes; a failure before that factory
 	// leaves the record so the host can retry.
 	follows map[string]*armedFollow
-	closed  bool
+	// history retains compact post-run receipts (bounded LRU + TTL) once jobs
+	// finish or are swept from r.jobs, without keeping job.output, callbacks,
+	// or provider references. Guarded by mu.
+	history      map[string]*runHistoryEntry
+	historyOrder *list.List
+	closed       bool
 	// harness resolves the harness an attempt names; nil until SetHarness.
 	harness *HarnessResolver
 	// checkoutMu makes the conflict check on a checkout and the attempt's
@@ -208,6 +214,7 @@ type managedJob struct {
 	// attempt continues, and turnText is that message.
 	followSet     bool
 	followMessage string
+	followUnkept  bool
 	providerName  string
 	cwd, mode     string
 	parentID      string
@@ -477,7 +484,7 @@ func (r *ManagedRunner) enterCheckout(job *managedJob, run managedRun) error {
 		}
 	}
 	note, err := recoverPendingHarness(resolved)
-	r.settleBlocked(info, resolved, err)
+	r.settleBlocked(info, resolved, "", err)
 	if err != nil {
 		return err
 	}
@@ -984,7 +991,7 @@ func NewManagedRunner(client *store.Client, factory ManagedFactory, failureText 
 	if client == nil || factory == nil || failureText == nil {
 		return nil, errors.New("managed runner requires a store, provider factory and error scrubber")
 	}
-	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow), pool: NewBudgetPool(), maviSessions: make(map[string]*maviSessionEntry)}, nil
+	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow), history: make(map[string]*runHistoryEntry), historyOrder: list.New(), pool: NewBudgetPool(), maviSessions: make(map[string]*maviSessionEntry)}, nil
 }
 func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.RawMessage, error) {
 	input, err := json.Marshal(struct {
@@ -1058,6 +1065,12 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	if e != nil {
 		return ManagedPrepared{}, e
 	}
+	var swept []*managedJob
+	defer func() {
+		for _, j := range swept {
+			r.recordHistoryIfAbsent(j)
+		}
+	}()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -1072,6 +1085,9 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		// finds the attempt prepared.
 		select {
 		case <-job.done:
+			if r.history[request.ID] == nil {
+				swept = append(swept, job)
+			}
 			delete(r.jobs, request.ID)
 			job = nil
 		default:
@@ -1082,6 +1098,9 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		for id, j := range r.jobs {
 			select {
 			case <-j.done:
+				if r.history[id] == nil {
+					swept = append(swept, j)
+				}
 				delete(r.jobs, id)
 			default:
 				active++
@@ -1232,8 +1251,15 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	}
 	// The slot was taken so a second poll cannot start a second process. A
 	// factory that never started one gives the slot back; the host can retry.
-	if job.parentID != "" && resume != "" && err != nil && codingagent.NoProcessStarted(err) {
-		r.releaseFollow(job.parentID, resume)
+	// Once the factory has succeeded or failed ambiguously, the entry is deleted
+	// immediately so its up-to-128 KiB message buffer is freed and follow status
+	// does not linger in "launching".
+	if job.parentID != "" && resume != "" {
+		if err != nil && codingagent.NoProcessStarted(err) {
+			r.releaseFollow(job.parentID, resume)
+		} else {
+			r.consumeFollow(job.parentID, resume)
+		}
 	}
 	// A failing factory owns its startup cleanup. Its error may contain a typed
 	// nil session; never dereference an error result or infer that no process ran.
@@ -1275,9 +1301,6 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	}
 	job.mu.Unlock()
 	if err != nil {
-		if job.parentID != "" && resume != "" && !codingagent.NoProcessStarted(err) {
-			r.consumeFollow(job.parentID, resume)
-		}
 		if provider != nil {
 			_, closeErr := provider.Close()
 			err = errors.Join(err, closeErr)
@@ -1297,6 +1320,8 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			// where this goroutine's caller reads the run's end from.
 			_ = r.finish(job, outcome, nil, err, providerState, nil)
 		}
+		job.endContinuation()
+		r.recordHistory(job)
 		job.cancel()
 		close(job.done)
 		return
@@ -1319,12 +1344,11 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		}
 		job.mu.Unlock()
 		if !activated {
-			if job.parentID != "" && resume != "" {
-				r.consumeFollow(job.parentID, resume)
-			}
 			exit, closeErr := provider.Close()
 			// The store error, if any, is kept on the job by finish.
 			_ = r.finish(job, "unresolved", nil, errors.Join(errors.New("managed preparation ended before activation"), closeErr), "interrupted", unconfirmedSession(provider, exit))
+			job.endContinuation()
+			r.recordHistory(job)
 			job.cancel()
 			close(job.done)
 		}
@@ -1372,12 +1396,6 @@ func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json
 	launched := false
 	defer func() {
 		if !launched {
-			job.mu.Lock()
-			followThread := job.followThread
-			job.mu.Unlock()
-			if job.parentID != "" && followThread != "" {
-				r.consumeFollow(job.parentID, followThread)
-			}
 			job.cancel()
 			go r.abandon(job, errors.New("managed activation did not produce a confirmed running receipt"))
 		}
@@ -1416,12 +1434,8 @@ func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json
 	job.activation = append(json.RawMessage(nil), result...)
 	job.phase = "running"
 	turnText := job.turnText
-	followThread := job.followThread
 	job.mu.Unlock()
 	launched = true
-	if job.parentID != "" && followThread != "" {
-		r.consumeFollow(job.parentID, followThread)
-	}
 	// A follow-up's session already has the task. Sending the brief again would
 	// repeat the first turn. The queued message is the one turn this process gets.
 	brief := managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue)
@@ -1549,6 +1563,8 @@ func (r *ManagedRunner) abandon(job *managedJob, cause error) {
 	exit, err := job.provider.Close()
 	// The store error, if any, is kept on the job by finish.
 	_ = r.finish(job, "unresolved", nil, errors.Join(cause, err), "interrupted", unconfirmedSession(job.provider, exit))
+	job.endContinuation()
+	r.recordHistory(job)
 	close(job.done)
 }
 
@@ -1641,9 +1657,13 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	defer job.notifyStream()
 	defer r.budgetPool().DetachRun(job.budgetGroup, job.id)
 	defer job.cancel()
-	// Runs before done closes: no follow-up is taken once this loop is gone, and
-	// one that was claimed in the same instant is answered rather than left.
-	defer job.endContinuation()
+	// Runs before done closes: no follow-up is taken once this loop is gone,
+	// one that was claimed in the same instant is answered rather than left,
+	// and a compact post-run receipt is archived in r.history.
+	defer func() {
+		job.endContinuation()
+		r.recordHistory(job)
+	}()
 	initSignaled := false
 	signalInit := func() {
 		if !initSignaled {
@@ -1913,6 +1933,9 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	} else {
 		job.mu.Lock()
 		job.settled = true
+		if job.followSet {
+			job.followUnkept = true
+		}
 		job.mu.Unlock()
 	}
 }
@@ -2113,6 +2136,7 @@ const maxFollowMessage = 128 * 1024
 type armedFollow struct {
 	threadID, message, provider, cwd, mode string
 	taken                                  bool
+	armedAt                                time.Time
 }
 
 type followResult struct {
@@ -2164,8 +2188,10 @@ func followParent(raw json.RawMessage) (string, error) {
 }
 
 func (r *ManagedRunner) followAvailable(id string) error {
+	now := r.nowTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneFollowsLocked(now)
 	f := r.follows[id]
 	if f == nil {
 		return errors.New("no follow-up is armed for that run")
@@ -2177,8 +2203,10 @@ func (r *ManagedRunner) followAvailable(id string) error {
 }
 
 func (r *ManagedRunner) followMessage(id, provider, cwd, mode string) (string, error) {
+	now := r.nowTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneFollowsLocked(now)
 	f := r.follows[id]
 	if f == nil {
 		return "", errors.New("no follow-up is armed for that run")
@@ -2193,8 +2221,10 @@ func (r *ManagedRunner) followMessage(id, provider, cwd, mode string) (string, e
 }
 
 func (r *ManagedRunner) takeFollow(id string) (string, bool) {
+	now := r.nowTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneFollowsLocked(now)
 	f := r.follows[id]
 	if f == nil || f.taken || !managedID(f.threadID) {
 		return "", false
@@ -2226,19 +2256,30 @@ func (r *ManagedRunner) armFollow(job *managedJob, thread string) {
 	set, message := job.followSet, job.followMessage
 	provider, cwd, mode := job.providerName, job.cwd, job.mode
 	job.settled = true
+	canArm := set && strings.TrimSpace(message) != "" && managedID(thread)
+	if set && !canArm {
+		job.followUnkept = true
+	}
 	job.mu.Unlock()
-	if !set || strings.TrimSpace(message) == "" || !managedID(thread) {
+	if !canArm {
 		return
 	}
+	now := r.nowTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.follows == nil {
 		r.follows = make(map[string]*armedFollow)
 	}
+	r.pruneFollowsLocked(now)
 	if r.follows[job.id] != nil {
 		return
 	}
-	r.follows[job.id] = &armedFollow{threadID: thread, message: message, provider: provider, cwd: cwd, mode: mode}
+	for maxArmedFollows > 0 && len(r.follows) >= maxArmedFollows {
+		if !r.evictOldestUntakenFollowLocked() {
+			break
+		}
+	}
+	r.follows[job.id] = &armedFollow{threadID: thread, message: message, provider: provider, cwd: cwd, mode: mode, armedAt: now}
 }
 
 // Follow queues one message on a live run, or reports that queue. A second
@@ -2350,7 +2391,9 @@ func (r *ManagedRunner) followStream(id string, afterSeq int64, waitMS int) (fol
 }
 
 func (r *ManagedRunner) queueFollow(id, message string) (followResult, error) {
+	now := r.nowTime()
 	r.mu.Lock()
+	r.pruneFollowsLocked(now)
 	closed := r.closed
 	job := r.jobs[id]
 	armed := r.follows[id]
@@ -2383,9 +2426,15 @@ func (r *ManagedRunner) queueFollow(id, message string) (followResult, error) {
 }
 
 func (r *ManagedRunner) followStatus(id string) (followResult, error) {
+	now := r.nowTime()
 	r.mu.Lock()
+	r.pruneFollowsLocked(now)
 	f := r.follows[id]
 	job := r.jobs[id]
+	var hist *runHistoryEntry
+	if f == nil && job == nil {
+		hist = r.lookupHistoryLocked(id, now)
+	}
 	r.mu.Unlock()
 	if f != nil {
 		state := "ready"
@@ -2396,14 +2445,17 @@ func (r *ManagedRunner) followStatus(id string) (followResult, error) {
 	}
 	if job != nil {
 		job.mu.Lock()
-		set, settled, message := job.followSet, job.settled, job.followMessage
+		set, settled, unkept, message := job.followSet, job.settled, job.followUnkept, job.followMessage
 		job.mu.Unlock()
 		if set && !settled {
 			return followResult{State: "queued", Message: message}, nil
 		}
-		if set && settled {
+		if unkept {
 			return followResult{}, errors.New("the follow-up was not kept; this run did not end in a way that can resume")
 		}
+	}
+	if hist != nil && hist.followUnkept {
+		return followResult{}, errors.New("the follow-up was not kept; this run did not end in a way that can resume")
 	}
 	return followResult{}, errors.New("no follow-up is queued for this run")
 }
@@ -2597,7 +2649,7 @@ func (r *ManagedRunner) finish(job *managedJob, outcome string, code *int, cause
 		job.mu.Lock()
 		info, root := job.checkoutInfo, job.checkout
 		job.mu.Unlock()
-		r.settleBlocked(info, root, fmt.Errorf("run %s: %w", job.id, restoreErr))
+		r.settleBlocked(info, root, job.id, fmt.Errorf("run %s: %w", job.id, restoreErr))
 	}
 	_, storeErr := r.recordRun(job, outcome, code, cause, providerState)
 	job.mu.Lock()
@@ -2689,7 +2741,12 @@ func (r *ManagedRunner) Stop(raw json.RawMessage) error {
 	job := r.jobs[in.ID]
 	r.mu.Unlock()
 	if job == nil {
-		return errors.New("this host does not own the managed run")
+		return runEnded("this host does not own the managed run")
+	}
+	select {
+	case <-job.done:
+		return runEnded("the managed run has already ended")
+	default:
 	}
 	job.cancel()
 	return nil
