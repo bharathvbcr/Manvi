@@ -122,6 +122,13 @@ under **Unreleased** in the same commit as the code.
   `harness.script_tool` (default `off`, operator scope) and marked `Extended: true`
   so default turns and core-only profiles omit its schema; `harness.batch_tool=off`
   continues to withhold it even when `harness.script_tool=on`.
+- MCP tool-name and server-name validation is now unified in `manvi/mcp` via
+  `ValidateServerName` and `ValidateToolName`. Slash-namespaced MCP and Open
+  Plugin tool names (such as `user-profile/update` and `org/repo/create_issue`,
+  matching SEP-986 and MCP 2025-11-25) are now accepted consistently across
+  `tools/list` discovery, Open Plugin manifest parsing, and `mcp_call_tool`
+  invocation, while empty slash segments, `..` path-traversal segments, control
+  characters, shell metacharacters, and `/` in server names remain rejected.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
@@ -1106,6 +1113,9 @@ under **Unreleased** in the same commit as the code.
 - **Go 1.27.4 → 1.27.5, for GO-2026-7052, GO-2026-7051, GO-2026-7049, and
   GO-2026-7038.** `govulncheck` found four reachable standard-library
   vulnerabilities under go1.27.4 (three in `net/http` / HTTP/2 and one in
+- **Go 1.27.4 → 1.27.5, for GO-2026-7052, GO-2026-7051, GO-2026-7049, and
+  GO-2026-7038.** `govulncheck` found four reachable standard-library
+  vulnerabilities under go1.27.4 (`net/http/internal/http2`, `net/http`, and
   `encoding/json`), all fixed in go1.27.5. The `go` line in `manvi/go.mod` now
   names 1.27.5, and so do the docs and gate comments that quote it. CI and the
   release workflow follow `go.mod`.

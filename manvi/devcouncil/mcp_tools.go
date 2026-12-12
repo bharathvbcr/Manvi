@@ -102,7 +102,7 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 
 	mgr := r.getMCPManager()
 	if args.ServerName != "" {
-		if err := checkMCPName("server_name", args.ServerName); err != nil {
+		if err := mcp.ValidateServerName(args.ServerName); err != nil {
 			return tools.Errorf("%v", err)
 		}
 		// Asked before the gate, as the other MCP tools do: a missing manager is
@@ -255,31 +255,6 @@ func mcpToolTarget(server, tool string) string {
 	return fmt.Sprintf("mcp_call_tool %s/%s", server, tool)
 }
 
-// checkMCPName rejects a server or tool name that could not be rendered into
-// the gate's target unambiguously.
-//
-// Both names are attacker-influenced: the server name comes from a declaration
-// file in the checked-out tree, and the tool name from the server's own
-// listing. A name carrying shell metacharacters would be split by the gate's
-// command-chain splitter into parts that were never one command, so the thing
-// judged would not be the thing invoked. Refusing the name is the fix; sanitising
-// it would leave two spellings of the same call.
-func checkMCPName(kind, name string) error {
-	if len(name) > 256 {
-		return fmt.Errorf("%s is %d bytes, past the 256-byte limit", kind, len(name))
-	}
-	for _, r := range name {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '_' || r == '-' || r == '.' || r == ':':
-		default:
-			return fmt.Errorf("%s %q contains %q; MCP names are limited to letters, digits, "+
-				"and the characters _-.:", kind, name, r)
-		}
-	}
-	return nil
-}
-
 // mcpListResourcesTarget and mcpReadResourceTarget are what the command gate is
 // asked about for the two resource tools.
 //
@@ -391,13 +366,10 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	if strings.TrimSpace(args.ToolName) == "" {
 		return tools.Errorf("tool_name is required")
 	}
-	if args.Arguments == nil {
-		return tools.Errorf("arguments is required")
-	}
-	if err := checkMCPName("server_name", args.ServerName); err != nil {
+	if err := mcp.ValidateServerName(args.ServerName); err != nil {
 		return tools.Errorf("%v", err)
 	}
-	if err := checkMCPName("tool_name", args.ToolName); err != nil {
+	if err := mcp.ValidateToolName(args.ToolName); err != nil {
 		return tools.Errorf("%v", err)
 	}
 
@@ -709,7 +681,7 @@ func (r *Registry) mcpListResources(ctx context.Context, call tools.Call) tools.
 		return tools.Errorf("server_name is required")
 	}
 
-	if err := checkMCPName("server_name", args.ServerName); err != nil {
+	if err := mcp.ValidateServerName(args.ServerName); err != nil {
 		return tools.Errorf("%v", err)
 	}
 
@@ -756,7 +728,7 @@ func (r *Registry) mcpReadResource(ctx context.Context, call tools.Call) tools.R
 		return tools.Errorf("uri is required")
 	}
 
-	if err := checkMCPName("server_name", args.ServerName); err != nil {
+	if err := mcp.ValidateServerName(args.ServerName); err != nil {
 		return tools.Errorf("%v", err)
 	}
 	if err := checkMCPResourceURI(args.URI); err != nil {

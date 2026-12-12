@@ -744,24 +744,6 @@ const (
 	maxTimeoutSeconds = 3600
 )
 
-// validName reports whether s is usable as a server name: the same set the
-// command gate accepts for a server in a target (devcouncil.checkMCPName), so a
-// name that registers is a name that can be gated.
-func validName(s string) bool {
-	if s == "" || len(s) > maxToolNameLen {
-		return false
-	}
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '_' || r == '-' || r == '.' || r == ':':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 // validEnvKey reports whether s is an environment variable name: a letter or
 // underscore, then letters, digits and underscores.
 func validEnvKey(s string) bool {
@@ -786,9 +768,8 @@ func validEnvKey(s string) bool {
 // paragraph. The strings are the tree's to choose, and several of them used to
 // be printed or exec'd as they came.
 func (m *Manager) validateDeclaration(cfg ServerConfig) error {
-	if !validName(cfg.Name) {
-		return fmt.Errorf("server name %q is not usable: names are limited to letters, digits and _-.:, "+
-			"at most %d bytes", truncateForMessage(cfg.Name), maxToolNameLen)
+	if err := ValidateServerName(cfg.Name); err != nil {
+		return err
 	}
 	for k := range cfg.Env {
 		if !validEnvKey(k) {

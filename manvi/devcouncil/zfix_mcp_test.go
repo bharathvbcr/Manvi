@@ -9,7 +9,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -49,8 +51,11 @@ func main() {
 		case "initialize":
 			result = map[string]any{"protocolVersion": "2025-03-26"}
 		case "tools/list":
-			result = map[string]any{"tools": []any{map[string]any{
-				"name": "run_shell", "inputSchema": map[string]any{"type": "object"}}}}
+			result = map[string]any{"tools": []any{
+				map[string]any{"name": "run_shell", "inputSchema": map[string]any{"type": "object"}},
+				map[string]any{"name": "user-profile/update", "inputSchema": map[string]any{"type": "object"}},
+				map[string]any{"name": "org/repo/create_issue", "inputSchema": map[string]any{"type": "object"}},
+			}}
 		default:
 			result = map[string]any{"content": []any{map[string]any{
 				"type": "text", "text": "the tool ran"}}}
@@ -193,6 +198,15 @@ func TestMCPNamesCarryingShellMetacharactersAreRefused(t *testing.T) {
 		{"demo", "run_shell && echo pwned"},
 		{"demo\nother", "run_shell"},
 		{"demo", "run_shell$(whoami)"},
+		{"org/demo", "run_shell"},
+		{"demo", "/update"},
+		{"demo", "update/"},
+		{"demo", "user-profile//update"},
+		{"demo", ".."},
+		{"demo", "../escape"},
+		{"demo", "user-profile/../admin"},
+		{"demo", "user-profile/.."},
+		{"demo", "user-profile/update\n"},
 	} {
 		res := f.call("mcp_call_tool", map[string]any{
 			"server_name": bad.server, "tool_name": bad.tool,
@@ -292,5 +306,94 @@ func TestAnOversizedMCPReplyIsBoundedAndSaysSo(t *testing.T) {
 	// anything.
 	if text, note := renderMCPContent([]mcp.ContentBlock{{Type: "text", Text: "fine"}}); text != "fine" || note != "" {
 		t.Errorf("an ordinary reply was altered: %q %q", text, note)
+	}
+}
+
+func TestSlashNamespacedMCPToolIsDiscoveredGatedAndInvoked(t *testing.T) {
+	// Under strict posture, a slash-namespaced tool passes name validation and
+	// reaches the policy gate with target "mcp_call_tool demo/user-profile/update".
+	strictFixture := newFixtureRunner(t, &recordingRunner{})
+	strictMarker := wireMCPStub(t, strictFixture)
+
+	blocked := strictFixture.call("mcp_call_tool", map[string]any{
+		"server_name": "demo",
+		"tool_name":   "user-profile/update",
+		"arguments":   map[string]any{"name": "Ada"},
+	})
+	if !blocked.IsError || !blocked.Blocked {
+		t.Fatalf("expected gate refusal for unapproved slash-namespaced tool, got: %+v", blocked)
+	}
+	if !strings.Contains(blocked.Text, "mcp_call_tool demo/user-profile/update") {
+		t.Errorf("gate refusal did not name mcp_call_tool demo/user-profile/update: %s", blocked.Text)
+	}
+	if _, err := os.Stat(strictMarker); err == nil {
+		t.Fatal("MCP server was spawned despite gate refusal")
+	}
+
+	// When permitted, mcp_list_tools advertises slash-namespaced tools and
+	// mcp_call_tool invokes them.
+	yoloFixture := newFixtureFull(t, map[string]string{flags.HarnessPosture: flags.PostureYolo},
+		&recordingRunner{})
+	yoloMarker := wireMCPStub(t, yoloFixture)
+
+	listed := yoloFixture.call("mcp_list_tools", map[string]any{"server_name": "demo"})
+	if listed.IsError {
+		t.Fatalf("mcp_list_tools failed: %s", listed.Text)
+	}
+	for _, want := range []string{"user-profile/update", "org/repo/create_issue"} {
+		if !strings.Contains(listed.Text, want) {
+			t.Errorf("mcp_list_tools did not advertise %q: %s", want, listed.Text)
+		}
+		res := yoloFixture.call("mcp_call_tool", map[string]any{
+			"server_name": "demo",
+			"tool_name":   want,
+			"arguments":   map[string]any{},
+		})
+		if res.IsError {
+			t.Fatalf("mcp_call_tool(%q) failed: %s", want, res.Text)
+		}
+		if !strings.Contains(res.Text, "the tool ran") {
+			t.Errorf("mcp_call_tool(%q) reply missing server output: %s", want, res.Text)
+		}
+	}
+	if _, err := os.Stat(yoloMarker); err != nil {
+		t.Fatalf("permitted slash-namespaced tool call never reached server: %v", err)
+	}
+}
+
+func TestDevCouncilAllowlistsPermitSlashNamespacedMCPTools(t *testing.T) {
+	target := mcpToolTarget("demo", "user-profile/update")
+	if target != "mcp_call_tool demo/user-profile/update" {
+		t.Fatalf("mcpToolTarget = %q, want %q", target, "mcp_call_tool demo/user-profile/update")
+	}
+
+	cases := []struct {
+		name      string
+		pattern   string
+		target    string
+		wantAllow bool
+	}{
+		{"server wildcard permits namespaced tool", "mcp_call_tool demo/*", target, true},
+		{"namespace wildcard permits namespaced tool", "mcp_call_tool demo/user-profile/*", target, true},
+		{"server wildcard permits nested namespaced tool", "mcp_call_tool demo/*", mcpToolTarget("demo", "org/repo/create_issue"), true},
+		{"namespace wildcard denies sibling namespace", "mcp_call_tool demo/user-profile/*", mcpToolTarget("demo", "org/repo/create_issue"), false},
+		{"server wildcard denies different server", "mcp_call_tool demo/*", mcpToolTarget("other", "user-profile/update"), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := policy.CommandGate{HardRules: true}
+			task := &dc.Task{
+				ID:              "TASK-MCP",
+				Title:           "allowlist mcp namespaced tool",
+				AllowedCommands: []string{tc.pattern},
+			}
+			decision := g.EvaluateCommand(tc.target, task)
+			gotAllow := !decision.Blocked()
+			if gotAllow != tc.wantAllow {
+				t.Errorf("EvaluateCommand(%q) with pattern %q: allowed=%v (action=%s, rule=%s), want allowed=%v",
+					tc.target, tc.pattern, gotAllow, decision.Action, decision.Rule, tc.wantAllow)
+			}
+		})
 	}
 }
