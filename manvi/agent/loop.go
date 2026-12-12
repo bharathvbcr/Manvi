@@ -1996,22 +1996,25 @@ const maxNullRetries = 3
 const maxPauses = 4
 
 // isNullResponse reports a response the server completed having generated
-// nothing: no text, no tool call, and no output tokens.
+// nothing: no text, no tool call (valid or malformed), and no output tokens.
 //
-// All three are required. Reasoning alone does not make a response non-null —
-// it is stripped before the caller sees it — and a response with tool calls is
-// work even with no prose. The output-token check is what keeps a deliberate
-// empty answer, if a model ever gives one, from being retried forever: a model
-// that generated tokens said something, whatever it was.
+// All of these are required. Reasoning alone does not make a response non-null —
+// it is stripped before the caller sees it — and a response with tool calls
+// (including malformed tool calls that failed reconstruction) counts as model
+// output even with no prose or usage counts. The output-token check is what
+// keeps a deliberate empty answer, if a model ever gives one, from being retried
+// forever: a model that generated tokens said something, whatever it was.
 func isNullResponse(r llm.Response) bool {
-	// Any content block at all — including a reasoning block — means the model
-	// produced something. Reasoning is not an *answer*, which is why FinalEmpty
-	// discounts it, but it is work: it was generated and it was billed, and
-	// asking again would throw it away and pay for the replacement. The two
-	// questions are genuinely different and were briefly conflated here, which
-	// turned "the model thought and had nothing to say" — a real state the
-	// turn's terminal checkpoint exists to handle — into a retry.
-	if len(r.Message.Content) > 0 {
+	// Any content block at all — including a reasoning block — or any malformed
+	// tool call means the model produced something. Reasoning is not an *answer*,
+	// which is why FinalEmpty discounts it, but it is work: it was generated and
+	// it was billed, and asking again would throw it away and pay for the
+	// replacement. The two questions are genuinely different and were briefly
+	// conflated here, which turned "the model thought and had nothing to say" —
+	// a real state the turn's terminal checkpoint exists to handle — into a
+	// retry. Likewise, a malformed tool call must reach reportMalformed rather
+	// than being retried as empty when a server omits usage counts.
+	if len(r.Message.Content) > 0 || len(r.Malformed) > 0 {
 		return false
 	}
 	// And no tokens of any kind. This is the shape the live endpoint sends:

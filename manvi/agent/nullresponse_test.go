@@ -180,6 +180,32 @@ func TestAResponseThatSaidSomethingIsNeverRetried(t *testing.T) {
 	}
 }
 
+// TestMalformedToolCallWithZeroUsageIsNeverRetried verifies that a malformed
+// tool call is treated as model output even when a server omits usage counts,
+// so the loop routes it to malformed-call recovery instead of retrying it as
+// a null response.
+func TestMalformedToolCallWithZeroUsageIsNeverRetried(t *testing.T) {
+	loop, log := loopOver(t, []replay.Turn{
+		{
+			Message:    llm.Message{Role: llm.RoleAssistant},
+			StopReason: llm.StopMaxTokens,
+			Usage:      llm.Usage{InputTokens: 90, OutputTokens: 0},
+			Malformed:  []llm.MalformedCall{{ID: "call_1", Name: "write_file", Reason: "truncated arguments"}},
+		},
+		answerTurn("recovered"),
+	})
+	out := run(t, loop)
+
+	for _, e := range log.Events() {
+		if e.Type == session.NullResponseRetried {
+			t.Errorf("a malformed tool call with zero usage was retried as a null response")
+		}
+	}
+	if out.Steps != 2 {
+		t.Errorf("Steps = %d, want 2", out.Steps)
+	}
+}
+
 // TestNullResponseRetryLeavesBalancedSteps pins the durable-log invariant the
 // retry branch used to break: it continued to the next step without closing
 // the current one, so every retried step left a dangling step/start in the
