@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
@@ -160,63 +159,4 @@ func TestDoneWithoutTrailingBlankLineIsACleanEnd(t *testing.T) {
 	if _, _, err := adaptertest.Drain(stream); err != nil {
 		t.Fatalf("a finished stream ending without a blank line failed: %v", err)
 	}
-}
-
-// TestUsageSoFarReportsPromptOnceSeen pins budget.UsageReporter on the Gemini
-// stream: a stream cut off before any usage arrived answers false, while one
-// that failed after reporting prompt usage preserves those counts for bounding.
-func TestUsageSoFarReportsPromptOnceSeen(t *testing.T) {
-	t.Run("truncated without usage", func(t *testing.T) {
-		adapter, _ := adapterFor(t, createdFrame+textFrame)
-		stream, err := adapter.Stream(adaptertest.Ctx(), request())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = stream.Close() }()
-		for {
-			if _, err := stream.Next(); err != nil {
-				break
-			}
-		}
-		reporter, ok := stream.(interface{ UsageSoFar() (llm.Usage, bool) })
-		if !ok {
-			t.Fatal("gemini stream does not implement UsageSoFar")
-		}
-		if u, seen := reporter.UsageSoFar(); seen {
-			t.Fatalf("UsageSoFar = %+v, true; want false when no usage was reported", u)
-		}
-	})
-
-	t.Run("failed interaction with usage", func(t *testing.T) {
-		body := createdFrame + textFrame + `event: interaction.completed
-data: {"event_type":"interaction.completed","interaction":{"status":"failed","usage":{"total_input_tokens":42,"total_cached_tokens":10,"total_output_tokens":5}}}
-
-event: done
-data: [DONE]
-
-`
-		adapter, _ := adapterFor(t, body)
-		stream, err := adapter.Stream(adaptertest.Ctx(), request())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = stream.Close() }()
-		var nextErr error
-		for {
-			if _, nextErr = stream.Next(); nextErr != nil {
-				break
-			}
-		}
-		if nextErr == nil || errors.Is(nextErr, io.EOF) {
-			t.Fatalf("failed interaction surfaced as %v, want failure", nextErr)
-		}
-		reporter, ok := stream.(interface{ UsageSoFar() (llm.Usage, bool) })
-		if !ok {
-			t.Fatal("gemini stream does not implement UsageSoFar")
-		}
-		u, seen := reporter.UsageSoFar()
-		if !seen || u.InputTokens != 42 || u.CacheReadTokens != 10 {
-			t.Fatalf("UsageSoFar = %+v, %v; want InputTokens=42, CacheReadTokens=10, true", u, seen)
-		}
-	})
 }

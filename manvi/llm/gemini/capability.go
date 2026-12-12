@@ -13,7 +13,6 @@ package gemini
 
 import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 )
 
 // Name is the adapter's stable identifier.
@@ -249,46 +248,6 @@ var thinkingLevels = []string{"low", "medium", "high"}
 // Capability returns the descriptor for a model, or false when this adapter
 // does not serve it.
 func Capability(model string) (llm.Capability, bool) { return catalogue.Lookup(model) }
-
-// prices are first-party Paid Tier Standard API rates in nano-USD per token
-// ($1/MTok = 1000), transcribed from Google AI Studio's model pages on
-// 2026-12-10:
-//
-//   - gemini-4-hydrogen (aistudio.google.com/docs/models/gemini-4-hydrogen):
-//     $1.50/MTok input, $7.50/MTok output (including thinking), $0.075/MTok
-//     cached input (implicit caching only).
-//   - gemini-3.8-flash (aistudio.google.com/docs/models/gemini-3.8-flash):
-//     $0.75/MTok input, $3.75/MTok output (including thinking), $0.075/MTok
-//     cached input through 2026-12-31 ($1.50 / $7.50 / $0.15 starting
-//     2027-01-01).
-//
-// Only models whose context and output limits have been verified are priced:
-// budget.Provider requires both limits and a price, so leaving the remaining
-// models unpriced fails closed before sending. Gemini implicit caching has no
-// separate cache-write token surcharge (CacheWrite equals Input), and the
-// Interactions API reports total_thought_tokens separately from
-// total_output_tokens (ReasoningInOutput is false).
-var prices = map[string]budget.Prices{
-	"gemini-4-hydrogen": flat(1_500, 7_500, 75),
-	"gemini-3.8-flash":  flat(750, 3_750, 75),
-}
-
-func flat(input, output, cacheRead int64) budget.Prices {
-	return budget.Prices{
-		Rates: budget.Rates{
-			Input:      input,
-			Output:     output,
-			CacheWrite: input,
-			CacheRead:  cacheRead,
-		},
-	}
-}
-
-// PriceOf returns what a model costs, for budget metering.
-func PriceOf(model string) (budget.Prices, bool) {
-	p, ok := prices[model]
-	return p, ok
-}
 
 // Models lists every model this adapter serves.
 func Models() []string { return catalogue.Models() }

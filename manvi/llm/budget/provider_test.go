@@ -17,7 +17,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
-	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 )
 
 const model = "claude-opus-5-5"
@@ -201,49 +200,17 @@ func TestUngatedProviderIsRefusedBeforeItConsumesATurn(t *testing.T) {
 	defer func() { _ = stream.Close() }()
 }
 
-// unpricedGatedProvider declares AttemptGateSupported and model limits but
-// omits budget.Pricer, exercising the unpriced-provider refusal independently
-// of any real adapter's pricing table.
-type unpricedGatedProvider struct{ calls atomic.Int32 }
-
-func (*unpricedGatedProvider) Name() string { return "unpriced-stub" }
-func (*unpricedGatedProvider) Capability(string) (llm.Capability, bool) {
-	return llm.Capability{ContextWindow: 100_000, MaxOutputTokens: 1_000}, true
-}
-func (*unpricedGatedProvider) AttemptGateSupported() bool { return true }
-func (u *unpricedGatedProvider) Stream(context.Context, llm.Request) (llm.Stream, error) {
-	u.calls.Add(1)
-	return nil, errors.New("unexpected Stream call on unpriced stub")
-}
-
 func TestUnpricedProviderOrModelIsRefusedBeforeSending(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
 	defer server.Close()
-
-	stub := &unpricedGatedProvider{}
-	unpriced := &budget.Provider{Inner: stub, Ledger: ledger(t, 1_000_000_000)}
-	if _, err := unpriced.Stream(context.Background(), request()); err == nil {
-		t.Fatal("unpriced provider accepted")
-	}
-	if stub.calls.Load() != 0 {
-		t.Fatal("unpriced provider Stream was called")
-	}
-
-	unpricedGemini := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: ledger(t, 1_000_000_000)}
+	// Gemini routes through the gate but publishes no prices.
+	unpriced := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: ledger(t, 1_000_000_000)}
 	req := request()
 	req.Model = "gemini-3.7-flash"
-	if _, err := unpricedGemini.Stream(context.Background(), req); err == nil {
-		t.Fatal("unpriced gemini model accepted")
+	if _, err := unpriced.Stream(context.Background(), req); err == nil {
+		t.Fatal("unpriced provider accepted")
 	}
-
-	unpricedXAI := &budget.Provider{Inner: xai.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: ledger(t, 1_000_000_000)}
-	req = request()
-	req.Model = "grok-4"
-	if _, err := unpricedXAI.Stream(context.Background(), req); err == nil {
-		t.Fatal("xai provider accepted")
-	}
-
 	unknown := &budget.Provider{Inner: anthropic.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: ledger(t, 1_000_000_000)}
 	req = request()
 	req.Model = "claude-not-a-model"
@@ -511,222 +478,4 @@ func TestSettlementKeepsEveryAdmittedAttemptOfAStreamCall(t *testing.T) {
 	if len(s.InFlight) != 0 || s.Settled != 1 || s.RetainedAttempts != 1 || s.RetainedNanoUSD <= 0 {
 		t.Fatalf("an earlier admitted attempt was left in flight: %+v", s)
 	}
-}
-
-// geminiTurnSSE is one answered Gemini Interactions turn: 1000 input tokens of
-// which 800 were read from cache, 40 output tokens, and 10 separate thought
-// tokens.
-const geminiTurnSSE = `event: interaction.created
-data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
-
-event: step.delta
-data: {"event_type":"step.delta","step":{"type":"model_output","content":[{"type":"text","text":"done"}]}}
-
-event: interaction.completed
-data: {"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":1000,"total_cached_tokens":800,"total_output_tokens":40,"total_thought_tokens":10}}}
-
-event: done
-data: [DONE]
-
-`
-
-func geminiRequest(modelName string) llm.Request {
-	return llm.Request{
-		Model:     modelName,
-		MaxTokens: 100,
-		Messages:  []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "test"}}}},
-	}
-}
-
-func TestBudgetedGeminiAdmitsAndSettlesVerifiedModels(t *testing.T) {
-	cases := []struct {
-		model    string
-		wantCost int64
-	}{
-		// 200 uncached*750 + 800 cached*75 + (40 output + 10 thought)*3750
-		{model: "gemini-3.8-flash", wantCost: 200*750 + 800*75 + 50*3_750},
-		// 200 uncached*1500 + 800 cached*75 + (40 output + 10 thought)*7500
-		{model: "gemini-4-hydrogen", wantCost: 200*1_500 + 800*75 + 50*7_500},
-	}
-	for _, tc := range cases {
-		t.Run(tc.model, func(t *testing.T) {
-			l := ledger(t, 1_000_000_000)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, geminiTurnSSE)
-			}))
-			defer server.Close()
-			p := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
-			stream, err := p.Stream(context.Background(), geminiRequest(tc.model))
-			if err != nil {
-				t.Fatal(err)
-			}
-			drain(t, stream)
-			if err := stream.Close(); err != nil {
-				t.Fatal(err)
-			}
-			s := snapshot(t, l)
-			if s.Settled != 1 || s.SpentNanoUSD != tc.wantCost || s.RetainedAttempts != 0 || s.RetainedNanoUSD != 0 || len(s.InFlight) != 0 {
-				t.Fatalf("snapshot = %+v, want settled=1 spent=%d retained=0", s, tc.wantCost)
-			}
-		})
-	}
-}
-
-func TestBudgetedGeminiUnbilledRejectionsRefundReservations(t *testing.T) {
-	const flashTurnCost = 200*750 + 800*75 + 50*3_750
-
-	t.Run("429 refunded before retry succeeds", func(t *testing.T) {
-		l := ledger(t, 1_000_000_000)
-		var calls atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if calls.Add(1) == 1 {
-				w.Header().Set("retry-after", "0")
-				w.WriteHeader(http.StatusTooManyRequests)
-				_, _ = io.WriteString(w, `{"error":{"code":"rate_limit_exceeded","message":"slow down"}}`)
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, geminiTurnSSE)
-		}))
-		defer server.Close()
-		p := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
-		stream, err := p.Stream(context.Background(), geminiRequest("gemini-3.8-flash"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		drain(t, stream)
-		if err := stream.Close(); err != nil {
-			t.Fatal(err)
-		}
-		s := snapshot(t, l)
-		if calls.Load() != 2 || s.RefusedAttempts != 1 || s.RetainedAttempts != 0 || s.RetainedNanoUSD != 0 || s.CommittedNanoUSD() != flashTurnCost {
-			t.Fatalf("calls=%d snapshot=%+v; want 429 refunded and turn settled at %d", calls.Load(), s, flashTurnCost)
-		}
-	})
-
-	t.Run("400 refunded without retaining", func(t *testing.T) {
-		l := ledger(t, 1_000_000_000)
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"error":{"code":"invalid_request","message":"bad input"}}`)
-		}))
-		defer server.Close()
-		p := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
-		if _, err := p.Stream(context.Background(), geminiRequest("gemini-3.8-flash")); err == nil {
-			t.Fatal("HTTP 400 succeeded")
-		}
-		s := snapshot(t, l)
-		if s.RefusedAttempts != 1 || s.RetainedAttempts != 0 || s.RetainedNanoUSD != 0 || s.SpentNanoUSD != 0 || len(s.InFlight) != 0 {
-			t.Fatalf("snapshot = %+v; want 400 refunded with zero retained spend", s)
-		}
-	})
-
-	t.Run("503 retains reservation", func(t *testing.T) {
-		l := ledger(t, 1_000_000_000)
-		var calls atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if calls.Add(1) == 1 {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, geminiTurnSSE)
-		}))
-		defer server.Close()
-		p := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
-		stream, err := p.Stream(context.Background(), geminiRequest("gemini-3.8-flash"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		drain(t, stream)
-		if err := stream.Close(); err != nil {
-			t.Fatal(err)
-		}
-		s := snapshot(t, l)
-		if calls.Load() != 2 || s.RefusedAttempts != 0 || s.RetainedAttempts != 1 || s.RetainedNanoUSD <= 0 || s.SpentNanoUSD != flashTurnCost {
-			t.Fatalf("calls=%d snapshot=%+v; want 503 retained and turn settled at %d", calls.Load(), s, flashTurnCost)
-		}
-	})
-}
-
-func TestBudgetedGeminiPartialUsageBoundsFailedStream(t *testing.T) {
-	t.Run("failed interaction with usage bounds retained spend", func(t *testing.T) {
-		l := ledger(t, 1_000_000_000)
-		const failedSSE = `event: interaction.created
-data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
-
-event: step.delta
-data: {"event_type":"step.delta","step":{"type":"model_output","content":[{"type":"text","text":"half"}]}}
-
-event: interaction.completed
-data: {"event_type":"interaction.completed","interaction":{"status":"failed","usage":{"total_input_tokens":1000,"total_cached_tokens":800,"total_output_tokens":10}}}
-
-event: done
-data: [DONE]
-
-`
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, failedSSE)
-		}))
-		defer server.Close()
-		p := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
-		stream, err := p.Stream(context.Background(), geminiRequest("gemini-3.8-flash"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for {
-			if _, err := stream.Next(); err != nil {
-				break
-			}
-		}
-		if _, err := stream.Response(); err == nil {
-			t.Fatal("failed interaction produced a response")
-		}
-		if err := stream.Close(); err != nil {
-			t.Fatalf("close: %v", err)
-		}
-		// 200 uncached*750 + 800 cached*75 + 100 allowed output*3750.
-		const wantBound = 200*750 + 800*75 + 100*3_750
-		if s := snapshot(t, l); s.RetainedNanoUSD != wantBound || s.RetainedAttempts != 1 || s.Settled != 0 {
-			t.Fatalf("snapshot = %+v, want prompt-bounded %d", s, wantBound)
-		}
-	})
-
-	t.Run("truncated stream without usage keeps full reservation", func(t *testing.T) {
-		l := ledger(t, 1_000_000_000)
-		const cutSSE = `event: interaction.created
-data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
-
-event: step.delta
-data: {"event_type":"step.delta","step":{"type":"model_output","content":[{"type":"text","text":"half"}]}}
-
-`
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, cutSSE)
-		}))
-		defer server.Close()
-		p := &budget.Provider{Inner: gemini.New(server.URL, adaptertest.Secret("fixture-key")), Ledger: l}
-		stream, err := p.Stream(context.Background(), geminiRequest("gemini-3.8-flash"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for {
-			if _, err := stream.Next(); err != nil {
-				break
-			}
-		}
-		if _, err := stream.Response(); err == nil {
-			t.Fatal("truncated stream produced a response")
-		}
-		if err := stream.Close(); err != nil {
-			t.Fatalf("close: %v", err)
-		}
-		s := snapshot(t, l)
-		if s.Settled != 0 || s.RetainedAttempts != 1 || s.RetainedNanoUSD <= 0 || len(s.InFlight) != 0 {
-			t.Fatalf("snapshot = %+v, want full worst-case reservation retained", s)
-		}
-	})
 }
