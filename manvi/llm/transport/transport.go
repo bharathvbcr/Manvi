@@ -635,6 +635,50 @@ func (c *Client) Post(ctx context.Context, path string, body any) (*http.Respons
 	return c.do(ctx, http.MethodPost, path, payload)
 }
 
+// RetryInfo describes a retryable failure right before the client sleeps for
+// backoff. It carries no request body, credentials, or query parameters.
+type RetryInfo struct {
+	Provider    string
+	Method      string
+	Path        string
+	Attempt     int
+	MaxAttempts int
+	Status      int
+	Delay       time.Duration
+}
+
+// RetryObserver is notified before the client sleeps between retry attempts.
+type RetryObserver func(context.Context, RetryInfo)
+
+type retryObserverKey struct{}
+
+// WithRetryObserver attaches a per-request retry observer to ctx without
+// mutating a shared Client. A nil observer explicitly disables an inherited
+// observer.
+func WithRetryObserver(ctx context.Context, obs RetryObserver) context.Context {
+	return context.WithValue(ctx, retryObserverKey{}, obs)
+}
+
+func (c *Client) notifyRetry(ctx context.Context, method, path string, attempt, maxAttempts int, failure *Error, delay time.Duration) {
+	obs, _ := ctx.Value(retryObserverKey{}).(RetryObserver)
+	if obs == nil {
+		return
+	}
+	status := 0
+	if failure != nil {
+		status = failure.Status
+	}
+	obs(ctx, RetryInfo{
+		Provider:    c.Provider,
+		Method:      method,
+		Path:        strings.SplitN(path, "?", 2)[0],
+		Attempt:     attempt,
+		MaxAttempts: maxAttempts,
+		Status:      status,
+		Delay:       delay,
+	})
+}
+
 // Get retrieves a resource, with the same retry policy, credential refresh and
 // error typing as Post.
 //
@@ -702,6 +746,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (*
 		// bought nothing — nothing needs a reproducible jitter sequence — so
 		// the state it raced on is simply gone rather than wrapped in a mutex.
 		delay := c.Retry.delayFor(attempt, retryAfter(failure), rand.Float64)
+		c.notifyRetry(ctx, method, path, attempt+1, attempts, failure, delay)
 		select {
 		case <-ctx.Done():
 			return nil, &Error{Provider: c.Provider, Attempts: attempt, Err: ctx.Err(), cancelled: true}
@@ -1800,6 +1845,7 @@ func (c *Client) PostStream(
 			break
 		}
 		delay := c.Retry.delayFor(attempt, retryAfter(failure), rand.Float64)
+		c.notifyRetry(ctx, http.MethodPost, path, attempt+1, attempts, failure, delay)
 		select {
 		case <-ctx.Done():
 			return nil, &Error{Provider: c.Provider, Attempts: attempt, Err: ctx.Err(), cancelled: true}

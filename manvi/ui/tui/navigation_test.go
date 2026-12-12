@@ -309,6 +309,28 @@ func TestHelpOverlayListsTheBindingsItClaimsTo(t *testing.T) {
 	}
 }
 
+func TestHelpOverlayListsInspectorBindings(t *testing.T) {
+	ov := HelpOverlay()
+	var sawHeader bool
+	details := map[string]bool{}
+	for _, it := range ov.items {
+		if it.Header && strings.Contains(it.Label, ctxName(CtxInspector)) {
+			sawHeader = true
+		}
+		if it.Detail != "" {
+			details[it.Detail] = true
+		}
+	}
+	if !sawHeader {
+		t.Fatalf("HelpOverlay omitted %q section header", ctxName(CtxInspector))
+	}
+	for _, b := range allBindings() {
+		if b.Ctx == CtxInspector && b.Label != "" && !details[b.Label] {
+			t.Errorf("HelpOverlay missing inspector binding %q (%v)", b.Label, b.Keys)
+		}
+	}
+}
+
 // TestAnAppWithNoSessionsStillDraws. The empty state is reached on startup
 // before the first session exists and after the last one closes, and a panic
 // there takes the terminal down with the raw mode still set.

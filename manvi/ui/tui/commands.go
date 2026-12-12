@@ -19,6 +19,7 @@ var uiCommands = []CommandSpec{
 	{Name: "stack", Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first)"},
 	{Name: "edit", Summary: "compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4)"},
 	{Name: "multiline", Summary: "toggle multiline composer mode (Alt+M)"},
+	{Name: "queue", Args: "[send | edit | clear]", Summary: "manage queued follow-up prompts"},
 	{Name: "copy", Summary: "open the smart copy menu for replies, code blocks, diffs, and thinking"},
 	{Name: "theme", Summary: "choose a colour palette (dark, light, terminal, plain)"},
 	{Name: "help", Summary: "show keyboard shortcuts and help"},
@@ -302,6 +303,8 @@ func (a *App) runCommand(name, args string) []Effect {
 	case "multiline":
 		a.toggleMultiline()
 		return nil
+	case "queue":
+		return a.runQueueCommand(v, args)
 	case "copy":
 		if ov := CopyOverlay(v); ov != nil {
 			a.overlay = ov
@@ -322,6 +325,79 @@ func (a *App) runCommand(name, args string) []Effect {
 		return nil
 	}
 	return []Effect{EffectCommand{SessionID: v.ID, Name: name, Args: args}}
+}
+
+func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
+	sub := strings.ToLower(strings.TrimSpace(args))
+	switch sub {
+	case "clear":
+		n := v.ClearQueue()
+		if n == 0 {
+			a.setNotice("queue is already empty", StatusInfo)
+			return nil
+		}
+		unit := "prompts"
+		if n == 1 {
+			unit = "prompt"
+		}
+		a.setNotice("cleared "+itoa(n)+" queued "+unit, StatusInfo)
+		return nil
+
+	case "edit":
+		if !v.Prompt.Empty() {
+			a.setNotice("/queue edit — the composer has a draft, so it was not replaced; clear it with esc and try again", StatusWarn)
+			return nil
+		}
+		next, ok := v.PopNextQueued()
+		if !ok {
+			a.setNotice("queue is empty", StatusInfo)
+			return nil
+		}
+		v.Focus = CtxPrompt
+		v.Prompt.SetValue(next)
+		a.setNotice("loaded next queued prompt into composer", StatusInfo)
+		return nil
+
+	case "send":
+		if len(v.queued) == 0 {
+			v.SetQueuePaused(false)
+			a.setNotice("queue is empty", StatusInfo)
+			return nil
+		}
+		v.SetQueuePaused(false)
+		if v.Status.Busy {
+			a.setNotice("queue resumed — sends when this turn ends", StatusInfo)
+			return nil
+		}
+		next, ok := v.Dequeue()
+		if !ok {
+			return nil
+		}
+		return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+
+	case "":
+		if len(v.queued) == 0 {
+			a.setNotice("queue is empty", StatusInfo)
+			return nil
+		}
+		if v.QueuePaused() && !v.Status.Busy {
+			v.SetQueuePaused(false)
+			if next, ok := v.Dequeue(); ok {
+				return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+			}
+			return nil
+		}
+		if v.QueuePaused() {
+			a.setNotice("queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusInfo)
+			return nil
+		}
+		a.setNotice(itoa(len(v.queued))+" queued — /queue send, /queue edit, or /queue clear", StatusInfo)
+		return nil
+
+	default:
+		a.setNotice("usage: /queue [send | edit | clear]", StatusWarn)
+		return nil
+	}
 }
 
 func (a *App) openPalette() {
@@ -353,6 +429,9 @@ func (a *App) refreshCompletion() {
 		return
 	}
 	if v.Approval() != nil || v.Focus != CtxPrompt {
+		if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+			a.overlay = nil
+		}
 		return
 	}
 	trigger := v.Prompt.ActiveTrigger()

@@ -991,12 +991,18 @@ func (l *Loop) declarableSchemas() []llm.ToolSchema {
 	switch {
 	case l.cfg.ReadOnly && l.cfg.CoreToolsOnly:
 		return l.tools.CoreReadOnlySchemas()
-	case l.cfg.ReadOnly:
+	case l.cfg.ReadOnly && l.tools.IsDynamic():
+		// Inactive tools are declared too: activation widens the offered set.
 		return l.tools.ReadOnlySchemas()
+	case l.cfg.ReadOnly:
+		return l.tools.ActiveReadOnlySchemas()
 	case l.cfg.CoreToolsOnly:
 		return l.tools.CoreSchemas()
-	default:
+	case l.tools.IsDynamic():
 		return l.tools.Schemas()
+	default:
+		// Without dynamic mode the discovery-only tools are never offered.
+		return l.tools.ActiveSchemas()
 	}
 }
 

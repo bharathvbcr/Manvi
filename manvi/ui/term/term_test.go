@@ -132,3 +132,31 @@ func TestStartRefusesANonTerminal(t *testing.T) {
 		t.Fatalf("Stop on an unstarted terminal returned %v", err)
 	}
 }
+
+func TestDetectLightBackgroundParsesColorFGBG(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+		want bool
+	}{
+		{"unset", "", false},
+		{"black on bright white", "0;15", true},
+		{"black on white", "0;7", true},
+		{"rxvt three-part light", "0;default;15", true},
+		{"white on black", "15;0", false},
+		{"light gray on dark gray", "7;8", false},
+		{"rxvt three-part dark", "15;default;0", false},
+		{"whitespace trimmed", " 0 ; 15 ", true},
+		{"single field", "15", false},
+		{"non-numeric bg", "0;default", false},
+		{"out of range", "0;255", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("COLORFGBG", tc.val)
+			if got := DetectLightBackground(); got != tc.want {
+				t.Fatalf("COLORFGBG=%q -> DetectLightBackground() = %v, want %v", tc.val, got, tc.want)
+			}
+		})
+	}
+}

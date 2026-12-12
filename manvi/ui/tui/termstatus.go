@@ -54,6 +54,7 @@ type turnOutcome int
 const (
 	outcomeNone turnOutcome = iota
 	outcomeDone
+	outcomeCanceled
 	outcomeFailed
 )
 
@@ -68,6 +69,7 @@ type tabState int
 const (
 	tabIdle tabState = iota
 	tabDone
+	tabCanceled
 	tabRunning
 	tabStalled
 	tabFailed
@@ -80,6 +82,9 @@ func (v *AgentView) tabState(now time.Time) (tabState, string) {
 	case v.Approval() != nil:
 		return tabApproval, "needs approval"
 	case v.Status.Busy:
+		if v.expectedWaitActive(now) {
+			return tabRunning, v.waitTabPhase()
+		}
 		if !v.lastActivity.IsZero() && now.Sub(v.lastActivity) >= stallWarnSecs*time.Second {
 			// No count of seconds: it would be a new title every second.
 			return tabStalled, "no response"
@@ -90,6 +95,8 @@ func (v *AgentView) tabState(now time.Time) (tabState, string) {
 		return tabRunning, phaseWorking
 	case v.outcome == outcomeFailed:
 		return tabFailed, "failed"
+	case v.outcome == outcomeCanceled:
+		return tabCanceled, "cancelled"
 	case v.outcome == outcomeDone:
 		return tabDone, "done"
 	}

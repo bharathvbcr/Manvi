@@ -418,6 +418,17 @@ func simpleProvider(providerName string, turns int) *replay.Provider {
 	})
 }
 
+// turnRegistry is the registry the last turn ran with: the session's projected
+// dynamic registry while dynamic mode is on (it carries activations between
+// turns), otherwise the base pipeline. The base pipeline itself is never
+// mutated by a turn.
+func turnRegistry(s *tuiSession) *tools.Registry {
+	if s.dynamicTools != nil {
+		return s.dynamicTools
+	}
+	return s.pipeline
+}
+
 func hasToolSchema(schemas []llm.ToolSchema, name string) bool {
 	return slices.ContainsFunc(schemas, func(s llm.ToolSchema) bool {
 		return s.Name == name
@@ -426,7 +437,7 @@ func hasToolSchema(schemas []llm.ToolSchema, name string) bool {
 
 // TestTUIDynamicToolModeAcrossMultiTurnSessions verifies that prepareTurn syncs
 // dynamic mode with SetDynamicMode: first turn activates core tools on local,
-// subsequent turns preserve extended groups activated earlier, disabling
+// consecutive dynamic turns preserve extended groups activated earlier, disabling
 // llm.local.dynamic_tools or switching to a non-local provider turns dynamic
 // mode off and restores all schemas, and switching back to local re-enables
 // dynamic mode with prior activations intact.
@@ -436,20 +447,22 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		p := simpleProvider("local", 4)
 		h := tuiTurnHost(t, p, nil)
 		s := h.sessions["S1"]
-		allCount := len(s.pipeline.Schemas())
+		// The base pipeline is not dynamic, so ActiveSchemas is every tool a static
+		// turn offers: the discovery-only tools are never part of it.
+		allCount := len(s.pipeline.ActiveSchemas())
 
 		// Turn 1: local with dynamic tools enabled activates core tools only.
 		if err := h.Submit(ctx, "S1", "turn 1"); err != nil {
 			t.Fatalf("turn 1 Submit: %v", err)
 		}
-		if !s.pipeline.IsDynamic() {
+		if !turnRegistry(s).IsDynamic() {
 			t.Fatal("turn 1: expected dynamic mode to be enabled on local")
 		}
-		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupCore) {
-			t.Fatalf("turn 1: expected %q in ActiveGroups, got %v", tools.GroupCore, s.pipeline.ActiveGroups())
+		if !slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupCore) {
+			t.Fatalf("turn 1: expected %q in ActiveGroups, got %v", tools.GroupCore, turnRegistry(s).ActiveGroups())
 		}
-		if slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
-			t.Fatalf("turn 1: expected %q not yet active, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		if slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 1: expected %q not yet active, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
 		}
 		reqs := p.Requests()
 		if len(reqs) != 1 {
@@ -460,7 +473,7 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		}
 
 		// Activate an extended group during Turn 1.
-		activated, err := s.pipeline.Activate(tools.GroupArtifact)
+		activated, err := turnRegistry(s).Activate(tools.GroupArtifact)
 		if err != nil {
 			t.Fatalf("Activate(%q): %v", tools.GroupArtifact, err)
 		}
@@ -473,11 +486,11 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		if err := h.Submit(ctx, "S1", "turn 2"); err != nil {
 			t.Fatalf("turn 2 Submit: %v", err)
 		}
-		if !s.pipeline.IsDynamic() {
+		if !turnRegistry(s).IsDynamic() {
 			t.Fatal("turn 2: expected dynamic mode to remain enabled")
 		}
-		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
-			t.Fatalf("turn 2: expected %q to stay active, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		if !slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 2: expected %q to stay active, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
 		}
 		reqs = p.Requests()
 		if !hasToolSchema(reqs[1].Tools, extTool) {
@@ -499,22 +512,24 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 			t.Fatalf("turn 3: offered %d tools, want all %d schemas", got, allCount)
 		}
 
-		// Turn 4: re-enabling llm.local.dynamic_tools restores dynamic mode with prior activations intact.
+		// Turn 4: re-enabling llm.local.dynamic_tools re-enables dynamic mode with a fresh turn registry (the earlier activations are dropped).
 		if err := h.reg.Set(flags.Human, flags.LLMLocalDynamicTools, "true"); err != nil {
 			t.Fatalf("Set(%q=true): %v", flags.LLMLocalDynamicTools, err)
 		}
 		if err := h.Submit(ctx, "S1", "turn 4"); err != nil {
 			t.Fatalf("turn 4 Submit: %v", err)
 		}
-		if !s.pipeline.IsDynamic() {
+		if !turnRegistry(s).IsDynamic() {
 			t.Fatal("turn 4: expected dynamic mode to be re-enabled")
 		}
-		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
-			t.Fatalf("turn 4: expected %q to remain active after re-enable, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		// Leaving dynamic mode drops the projected registry, so re-entering it
+		// starts fresh rather than leaking the earlier activations.
+		if slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 4: expected %q not to survive a dynamic-off turn, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
 		}
 		reqs = p.Requests()
-		if !hasToolSchema(reqs[3].Tools, extTool) {
-			t.Fatalf("turn 4: expected previously activated tool %q in offered schemas", extTool)
+		if hasToolSchema(reqs[3].Tools, extTool) {
+			t.Fatalf("turn 4: previously activated tool %q leaked into the fresh dynamic turn", extTool)
 		}
 		if len(reqs[3].Tools) >= allCount {
 			t.Fatalf("turn 4: expected narrowed dynamic schemas (< %d), got %d", allCount, len(reqs[3].Tools))
@@ -526,21 +541,23 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		localProv := simpleProvider("local", 3)
 		h := tuiTurnHost(t, localProv, nil)
 		s := h.sessions["S1"]
-		allCount := len(s.pipeline.Schemas())
+		// The base pipeline is not dynamic, so ActiveSchemas is every tool a static
+		// turn offers: the discovery-only tools are never part of it.
+		allCount := len(s.pipeline.ActiveSchemas())
 
 		// Turn 1 on local activates core tools.
 		if err := h.Submit(ctx, "S1", "turn 1"); err != nil {
 			t.Fatalf("turn 1 Submit: %v", err)
 		}
-		if !s.pipeline.IsDynamic() {
+		if !turnRegistry(s).IsDynamic() {
 			t.Fatal("turn 1: expected dynamic mode enabled on local")
 		}
-		if slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
-			t.Fatalf("turn 1: expected %q not yet active, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		if slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 1: expected %q not yet active, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
 		}
 
 		// Activate extended artifact group.
-		activated, err := s.pipeline.Activate(tools.GroupArtifact)
+		activated, err := turnRegistry(s).Activate(tools.GroupArtifact)
 		if err != nil {
 			t.Fatalf("Activate(%q): %v", tools.GroupArtifact, err)
 		}
@@ -553,11 +570,11 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		if err := h.Submit(ctx, "S1", "turn 2"); err != nil {
 			t.Fatalf("turn 2 Submit: %v", err)
 		}
-		if !s.pipeline.IsDynamic() {
+		if !turnRegistry(s).IsDynamic() {
 			t.Fatal("turn 2: expected dynamic mode enabled on local")
 		}
-		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
-			t.Fatalf("turn 2: expected %q to stay active, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		if !slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 2: expected %q to stay active, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
 		}
 		if !hasToolSchema(localProv.Requests()[1].Tools, extTool) {
 			t.Fatalf("turn 2: expected %q in offered schemas", extTool)
@@ -585,7 +602,7 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 			t.Fatalf("turn 3: anthropic offered %d tools, want all %d schemas", got, allCount)
 		}
 
-		// Turn 4: switch back to local -> dynamic mode re-enables with prior artifact activation intact.
+		// Turn 4: switch back to local -> dynamic mode re-enables with a fresh turn registry.
 		localModels := llm.NewRegistry()
 		if err := localModels.Register(localProv); err != nil {
 			t.Fatal(err)
@@ -595,18 +612,18 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		if err := h.Submit(ctx, "S1", "turn 4"); err != nil {
 			t.Fatalf("turn 4 Submit: %v", err)
 		}
-		if !s.pipeline.IsDynamic() {
+		if !turnRegistry(s).IsDynamic() {
 			t.Fatal("turn 4: expected dynamic mode re-enabled on local")
 		}
-		if !slices.Contains(s.pipeline.ActiveGroups(), tools.GroupArtifact) {
-			t.Fatalf("turn 4: expected %q active after switching back to local, got %v", tools.GroupArtifact, s.pipeline.ActiveGroups())
+		if slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupArtifact) {
+			t.Fatalf("turn 4: expected %q not to survive the provider switch, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
 		}
 		localReqs := localProv.Requests()
 		if len(localReqs) != 3 {
 			t.Fatalf("turn 4: got %d local requests, want 3", len(localReqs))
 		}
-		if !hasToolSchema(localReqs[2].Tools, extTool) {
-			t.Fatalf("turn 4: expected previously activated tool %q in offered schemas", extTool)
+		if hasToolSchema(localReqs[2].Tools, extTool) {
+			t.Fatalf("turn 4: previously activated tool %q leaked into the fresh dynamic turn", extTool)
 		}
 		if len(localReqs[2].Tools) >= allCount {
 			t.Fatalf("turn 4: expected narrowed dynamic schemas (< %d), got %d", allCount, len(localReqs[2].Tools))

@@ -121,6 +121,13 @@ type Event struct {
     // Data is that record's own payload.
     Type string          `json:"type,omitempty"`
     Data json.RawMessage `json:"data,omitempty"`
+
+    // Live status fields for KindStatus (retry backoff, context compaction).
+    Phase       string `json:"phase,omitempty"`
+    Attempt     int    `json:"attempt,omitempty"`
+    MaxAttempts int    `json:"max_attempts,omitempty"`
+    HTTPStatus  int    `json:"http_status,omitempty"`
+    WaitMillis  int64  `json:"wait_ms,omitempty"`
 }
 
 type ModelUsage struct {

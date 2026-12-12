@@ -379,3 +379,110 @@ func TestCancelIsNotGated(t *testing.T) {
 		t.Fatalf("ctrl+c produced %T, want EffectCancel", effects[0])
 	}
 }
+
+// An incoming approval card on the active session must immediately dismiss an
+// open OverlayComplete, preserve the 400 ms quiet gate, and prevent Enter from
+// executing a stale slash command.
+func TestApprovalDismissesCompletionOverlayAndPreservesQuietGate(t *testing.T) {
+	a, _ := newTestApp()
+	clk := newFakeClock(a)
+	typeText(a, "/doc")
+	if a.overlay == nil || a.overlay.Kind != OverlayComplete {
+		t.Fatalf("expected OverlayComplete after typing /doc, got %+v", a.overlay)
+	}
+
+	reply := raiseApprovalCold(a, true)
+	if a.overlay != nil {
+		t.Fatalf("expected OverlayComplete to be dismissed on approval, got %+v", a.overlay)
+	}
+	if got := a.Context(); got != CtxApproval {
+		t.Fatalf("Context() = %v, want CtxApproval", got)
+	}
+
+	drawAt(a, 100, 30)
+	clk.advance(10 * time.Millisecond)
+	if effects := key(a, "enter"); len(effects) != 0 {
+		t.Fatalf("enter inside quiet period produced %#v, want none", effects)
+	}
+	if _, ok := answered(reply); ok {
+		t.Fatal("approval was answered inside the quiet period")
+	}
+
+	clk.advance(approvalQuiet)
+	effects := key(a, "enter")
+	if len(effects) != 1 {
+		t.Fatalf("deliberate enter after quiet period produced %#v, want 1 EffectDecide", effects)
+	}
+	if _, ok := effects[0].(EffectDecide); !ok {
+		t.Fatalf("deliberate enter produced %T, want EffectDecide", effects[0])
+	}
+}
+
+// An approval arriving for a background session must not dismiss an open
+// OverlayComplete in the active session, but switching to the blocked session
+// must clear OverlayComplete so the approval card owns focus cleanly.
+func TestBackgroundApprovalKeepsCompletionUntilSessionSwitch(t *testing.T) {
+	a, _ := newTestApp()
+	a.AddSession("S2", "session two")
+	a.showSession(0) // back to S1
+
+	typeText(a, "/doc")
+	if a.overlay == nil || a.overlay.Kind != OverlayComplete {
+		t.Fatalf("expected OverlayComplete on S1, got %+v", a.overlay)
+	}
+
+	reply := make(chan ui.Decision, 1)
+	a.Dispatch(ActionApprovalRequest{SessionID: "S2", Request: blockedRequest(true), Reply: reply})
+	if a.overlay == nil || a.overlay.Kind != OverlayComplete {
+		t.Fatalf("background session approval dismissed active OverlayComplete: %+v", a.overlay)
+	}
+
+	a.showSession(1) // switch to blocked S2
+	if a.overlay != nil {
+		t.Fatalf("switching to blocked session kept stale OverlayComplete: %+v", a.overlay)
+	}
+	if got := a.Context(); got != CtxApproval {
+		t.Fatalf("Context() after switching to blocked session = %v, want CtxApproval", got)
+	}
+}
+
+// Even if a stale OverlayComplete exists alongside an active approval card,
+// Context stays in CtxApproval, approvalInert gates Enter, accept refuses to
+// run a slash command, and refreshCompletion clears the stale overlay.
+func TestStaleCompletionOverlayCannotBypassApprovalGateOrRunCommand(t *testing.T) {
+	a, _ := newTestApp()
+	clk := newFakeClock(a)
+	typeText(a, "/doctor")
+	if a.overlay == nil || a.overlay.Kind != OverlayComplete {
+		t.Fatalf("expected OverlayComplete after typing /doctor, got %+v", a.overlay)
+	}
+	stale := a.overlay
+
+	raiseApprovalCold(a, true)
+	a.overlay = stale // simulate stale completion surviving
+	if got := a.Context(); got != CtxApproval {
+		t.Fatalf("Context() with stale OverlayComplete = %v, want CtxApproval", got)
+	}
+
+	drawAt(a, 100, 30)
+	clk.advance(10 * time.Millisecond)
+	if effects := key(a, "enter"); len(effects) != 0 {
+		t.Fatalf("enter with stale OverlayComplete bypassed quiet gate: %#v", effects)
+	}
+
+	// Direct accept() guard must clear stale OverlayComplete without submitting.
+	a.overlay = stale
+	if effects := a.accept(); len(effects) != 0 {
+		t.Fatalf("accept() with stale OverlayComplete and active approval produced %#v, want nil", effects)
+	}
+	if a.overlay != nil {
+		t.Fatalf("accept() did not clear stale OverlayComplete: %+v", a.overlay)
+	}
+
+	// refreshCompletion() must also clear stale OverlayComplete while blocked.
+	a.overlay = stale
+	a.refreshCompletion()
+	if a.overlay != nil {
+		t.Fatalf("refreshCompletion() did not clear stale OverlayComplete: %+v", a.overlay)
+	}
+}

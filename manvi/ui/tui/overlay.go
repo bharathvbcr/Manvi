@@ -45,6 +45,9 @@ const (
 type Item struct {
 	Label  string
 	Detail string
+	// DetailParts, when non-empty, is joined with the active theme's bullet
+	// glyph at draw time so overlays respect ASCII-only terminals.
+	DetailParts []string
 	// Value is what is inserted or acted on when the item is chosen.
 	Value  string
 	Status StatusKind
@@ -436,7 +439,11 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		field := render.Rect{X: inner.X + 1, Y: inner.Y, W: inner.W - 2, H: 1}
 		b.Fill(field, ' ', render.Style{Fg: th.Fg, Bg: th.BgInset})
 		caret = o.query.Draw(b, field, th, true)
-		inner = inner.Pad(2, 0, 0, 0)
+		padTop := 2
+		if inner.H <= 4 {
+			padTop = 1
+		}
+		inner = inner.Pad(padTop, 0, 0, 0)
 	}
 
 	// The note strip takes the bottom of the box when there is room for it
@@ -473,34 +480,46 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		}
 		selected := top+i == o.sel
 		hovered := top+i == o.hover
+		g := th.Glyphs()
 
 		labelStyle := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
 		detailStyle := render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}
 		if it.Status != StatusNeutral {
-			labelStyle.Fg = th.Status(it.Status).Fg
+			st := th.Status(it.Status)
+			labelStyle.Fg = st.Fg
+			labelStyle.Attrs |= st.Attrs
 		}
 		if selected {
-			labelStyle.Bg, detailStyle.Bg = th.Selection, th.Selection
-			labelStyle.Attrs |= render.Bold
+			labelStyle = th.SelectionStyle(labelStyle).With(render.Bold)
+			detailStyle = th.SelectionStyle(detailStyle)
 		} else if hovered {
-			labelStyle.Bg, detailStyle.Bg = th.BgInset, th.BgInset
+			labelStyle = th.HoverStyle(labelStyle)
+			detailStyle = th.HoverStyle(detailStyle)
 		}
 
 		row := render.Rect{X: inner.X, Y: y, W: inner.W, H: 1}
 		if selected {
-			b.Fill(row, ' ', render.Style{Bg: th.Selection})
+			b.Fill(row, ' ', th.SelectionStyle(render.Style{Bg: th.BgOverlay}))
 		} else if hovered {
-			b.Fill(row, ' ', render.Style{Bg: th.BgInset})
+			b.Fill(row, ' ', th.HoverStyle(render.Style{Bg: th.BgOverlay}))
 		}
-		line := render.Styled("  ", labelStyle).Append(it.Label, labelStyle)
-		if it.Detail != "" {
+		prefix := "  "
+		if selected {
+			prefix = g.Prompt + " "
+		}
+		line := render.Styled(prefix, labelStyle).Append(it.Label, labelStyle)
+		detail := it.Detail
+		if len(it.DetailParts) > 0 {
+			detail = strings.Join(it.DetailParts, " "+g.Bullet+" ")
+		}
+		if detail != "" {
 			// Padded to the column only while a detail still has room beside
 			// it: on a narrow box the label keeps its width and the detail is
 			// what gets cut.
 			if pad := min(o.Align, inner.W/2) + 2; line.Width() < pad {
 				line = line.Pad(pad, labelStyle)
 			}
-			line = line.Append("  "+it.Detail, detailStyle)
+			line = line.Append("  "+detail, detailStyle)
 		}
 		line.Truncate(inner.W).Draw(b, inner.X, y)
 	}
@@ -513,11 +532,8 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 func (o *Overlay) drawNote(b *render.Buffer, r render.Rect, th Theme) {
 	quiet := render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}
 	text := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
-	rule := "-"
-	if th.Unicode {
-		rule = "─"
-	}
-	render.Styled(strings.Repeat(rule, r.W), quiet).Draw(b, r.X, r.Y)
+	g := th.Glyphs()
+	render.Styled(strings.Repeat(g.HBar, r.W), quiet).Draw(b, r.X, r.Y)
 	// Where the highlight is, set into the rule's right end: a list cut off
 	// at the box's edge otherwise gives no sign of how much is below it, and
 	// a filter none of how much it kept.
@@ -544,10 +560,7 @@ func (o *Overlay) drawNote(b *render.Buffer, r render.Rect, th Theme) {
 		rows = append(rows, render.WrapText(para, max(r.W-2, 8), s)...)
 	}
 	if len(rows) > noteRows {
-		more := "..."
-		if th.Unicode {
-			more = "…"
-		}
+		more := g.Ellipsis
 		rows = rows[:noteRows]
 		last := rows[noteRows-1]
 		if last.Width()+render.StringWidth(more) <= r.W-2 {
@@ -636,25 +649,26 @@ func SessionsOverlay(views []*AgentView, active int) *Overlay {
 			status = StatusInfo
 			chip = "working: " + v.Status.BusyLabel
 		}
-		detail := chip
+		parts := []string{chip}
 		if v.Status.Model != "" {
-			detail += " • " + v.Status.Model
+			parts = append(parts, v.Status.Model)
 		}
 		if v.Status.TaskID != "" {
-			detail += " • task: " + v.Status.TaskID
+			parts = append(parts, "task: "+v.Status.TaskID)
 		}
 		if !v.Activity().IsZero() {
-			detail += " • " + shortDuration(now.Sub(v.Activity())) + " ago"
+			parts = append(parts, shortDuration(now.Sub(v.Activity()))+" ago")
 		}
 		marker := ""
 		if i == active {
 			marker = " (active)"
 		}
 		items = append(items, Item{
-			Label:  fmt.Sprintf("[%d] %s%s", i+1, v.Title, marker),
-			Detail: detail,
-			Value:  v.ID,
-			Status: status,
+			Label:       fmt.Sprintf("[%d] %s%s", i+1, v.Title, marker),
+			Detail:      strings.Join(parts, " "),
+			DetailParts: parts,
+			Value:       v.ID,
+			Status:      status,
 		})
 	}
 	return NewOverlay(OverlaySessions, "switch session", items, true)

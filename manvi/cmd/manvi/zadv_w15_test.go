@@ -121,6 +121,7 @@ func TestAdvW15IsolatedWorktreeChildHoldsNoBoardTool(t *testing.T) {
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
+	pipeline.SetDynamicMode(true)
 	requireWorkSurface(t, "the parent", pipeline)
 	wt := filepath.Join(t.TempDir(), "wt")
 	git := func(args ...string) {
