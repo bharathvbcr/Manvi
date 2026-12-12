@@ -10,9 +10,9 @@ use atspi::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err, now_ms, revalidate_visual,
-    same_target, validate_state,
+    MAX_NODES, MAX_TEXT_BYTES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget,
+    Result, Screenshot, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err,
+    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -1079,12 +1079,16 @@ async fn keyboard_text(
     }
     Ok(())
 }
-fn act_visual(
+#[allow(clippy::too_many_arguments)]
+async fn act_visual(
     display: &Display,
+    connection: &AccessibilityConnection,
     window: &Window,
     visual: &VisualMatch,
     anchor: &VisualAnchor,
     action: &Action,
+    expected_state: &str,
+    expected_nodes: &[Node],
 ) -> Result<Receipt> {
     let fresh = display.window(u32::try_from(window.window_id).map_err(native)?)?;
     if fresh.process_identity != window.process_identity
@@ -1096,6 +1100,20 @@ fn act_visual(
             "Visual window identity or geometry changed",
         ));
     }
+    if !fresh.foreground {
+        return Err(err(
+            "foreground_mismatch",
+            "Visual action requires the foreground window",
+        ));
+    }
+    let (nodes, _, complete) = tree(display, connection, &fresh).await?;
+    if !complete {
+        return Err(err(
+            "tree_incomplete",
+            "Visual action requires a complete observation",
+        ));
+    }
+    validate_state(expected_nodes, &nodes, expected_state)?;
     let capture = display.capture(&fresh)?;
     let (x, y) = revalidate_visual(&fresh, &capture, anchor, visual, action)?;
     let mut derived = action.clone();
@@ -1166,7 +1184,7 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
             let expected = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            let window = display.window(u32::try_from(expected.window_id).map_err(native)?)?;
+            let mut window = display.window(u32::try_from(expected.window_id).map_err(native)?)?;
             if window.process_identity != expected.process_identity {
                 return Err(err(
                     "process_changed",
@@ -1175,14 +1193,31 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
             }
             let tree_at_ms = now_ms();
             let (nodes, _, complete) = tree(&display, &connection, &window).await?;
+            tokio::time::sleep(Duration::from_millis(OBSERVE_SETTLE_MS)).await;
             let screenshot = display.capture(&window)?;
             let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
-            if !after.bounds.near(window.bounds, 1.0) {
+            if after.process_identity != window.process_identity
+                || !after.bounds.near(window.bounds, 0.0)
+                || after.scale != window.scale
+            {
                 return Err(err(
                     "observation_inconsistent",
-                    "Window moved during capture",
+                    "Window geometry changed between accessibility and image capture",
                 ));
             }
+            let (stable_nodes, _, stable_complete) = tree(&display, &connection, &window).await?;
+            if complete != stable_complete
+                || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
+            {
+                return Err(err(
+                    "observation_inconsistent",
+                    format!(
+                        "Accessibility state changed between two scoped captures: {}",
+                        state_difference(&nodes, &stable_nodes)
+                    ),
+                ));
+            }
+            window.foreground = after.foreground;
             serde_json::to_value(Observation {
                 input_stamp: None,
                 // No hardware admission guard on this platform.
@@ -1232,15 +1267,21 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                     )
                     .await?
                 }
-                ResolvedTarget::Visual { visual } => act_visual(
-                    &display,
-                    &window,
-                    &visual,
-                    &request
-                        .visual_anchor
-                        .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
-                    &action,
-                )?,
+                ResolvedTarget::Visual { visual } => {
+                    act_visual(
+                        &display,
+                        &connection,
+                        &window,
+                        &visual,
+                        &request
+                            .visual_anchor
+                            .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
+                        &action,
+                        &expected_state,
+                        &expected_nodes,
+                    )
+                    .await?
+                }
             };
             serde_json::to_value(receipt).map_err(native)
         }
