@@ -19,6 +19,30 @@ import (
 // definitions in.
 const PromptOverheadTokens = 4096
 
+// PricingSourceManviBudget identifies a usage charge settled authoritatively
+// by Manvi's budget ledger via Prices.Charge.
+const PricingSourceManviBudget = "manvi_budget"
+
+type taskIDContextKey struct{}
+
+// WithTaskID attaches an optional task identifier to ctx so budget.Provider
+// can stamp it on settled usage events without altering llm.Request.
+func WithTaskID(ctx context.Context, taskID string) context.Context {
+	if ctx == nil || taskID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, taskIDContextKey{}, taskID)
+}
+
+// TaskIDFromContext returns the task identifier attached by WithTaskID, if any.
+func TaskIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(taskIDContextKey{}).(string)
+	return id
+}
+
 // MaxTokensReporter is implemented by a provider that fills in an output bound
 // a request left unset. Without it the model's full output ceiling is reserved.
 type MaxTokensReporter interface {
@@ -37,6 +61,9 @@ type SearchBounder interface {
 type Provider struct {
 	Inner  llm.Provider
 	Ledger *Ledger
+	// TaskID optionally attributes settled turns to a task identifier when the
+	// request context does not supply one via WithTaskID.
+	TaskID string
 }
 
 func (p *Provider) Name() string                                   { return p.Inner.Name() }
@@ -117,7 +144,11 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 			return nil, errors.Join(err, stream.Close(), p.Ledger.retain(ctx, id))
 		}
 	}
-	return &budgetStream{ctx: ctx, inner: stream, prices: limits.prices, outputBound: limits.output, searches: limits.searches, ledger: p.Ledger, id: id}, nil
+	taskID := TaskIDFromContext(ctx)
+	if taskID == "" {
+		taskID = p.TaskID
+	}
+	return &budgetStream{ctx: ctx, inner: stream, prices: limits.prices, outputBound: limits.output, searches: limits.searches, ledger: p.Ledger, id: id, taskID: taskID}, nil
 }
 
 // retainAll keeps the reservation of every attempt in ids, and reports every
@@ -229,6 +260,7 @@ type budgetStream struct {
 	searches    int
 	ledger      *Ledger
 	id          uint64
+	taskID      string
 
 	once sync.Once
 	err  error
@@ -260,6 +292,13 @@ func (s *budgetStream) resolve(usage *llm.Usage) error {
 			return
 		}
 		s.err = s.ledger.settle(s.ctx, s.id, charge)
+		if s.err == nil {
+			usage.SettledCostNanoUSD = charge
+			usage.PricingSource = PricingSourceManviBudget
+			if s.taskID != "" && usage.TaskID == "" {
+				usage.TaskID = s.taskID
+			}
+		}
 	})
 	return s.err
 }

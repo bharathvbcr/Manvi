@@ -51,6 +51,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.TaskID = clean(e.TaskID)
 	e.Posture = clean(e.Posture)
 	e.Model = clean(e.Model)
+	e.PricingSource = clean(e.PricingSource)
 	// Set by holeLine, which scrubs it there too — but the rule for this
 	// function is that every string on Event is unsafe on all three faces or
 	// none, and a field cleaned only at its one current writer is a field the

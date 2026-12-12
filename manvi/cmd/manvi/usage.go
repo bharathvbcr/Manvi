@@ -42,16 +42,27 @@ func usageEvent(own devcouncil.SubAgentUsage, delegated []devcouncil.SubAgentUsa
 	e := ui.Event{
 		Kind: ui.KindUsage, At: time.Now().UTC(),
 		InputTokens: total.InputTokens, OutputTokens: total.OutputTokens,
-		CostNanoUSD: total.CostNanoUSD, UnpricedSteps: total.UnpricedSteps,
-		Text: usageText(total, rows),
+		WebSearchRequests:  total.WebSearchRequests,
+		CostNanoUSD:        total.CostNanoUSD,
+		SettledCostNanoUSD: total.SettledCostNanoUSD,
+		PricingSource:      total.PricingSource,
+		TaskID:             total.TaskID,
+		UnpricedSteps:      total.UnpricedSteps,
+		Text:               usageText(total, rows),
 	}
 	for _, row := range rows {
 		e.ByModel = append(e.ByModel, ui.ModelUsage{
-			Model:       row.Model,
-			InputTokens: row.InputTokens, OutputTokens: row.OutputTokens,
-			ReasoningTokens: row.ReasoningTokens,
-			CacheReadTokens: row.CacheReadTokens, CacheWriteTokens: row.CacheWriteTokens,
-			CostNanoUSD: row.CostNanoUSD, UnpricedSteps: row.UnpricedSteps,
+			Model:              row.Model,
+			InputTokens:        row.InputTokens,
+			OutputTokens:       row.OutputTokens,
+			ReasoningTokens:    row.ReasoningTokens,
+			CacheReadTokens:    row.CacheReadTokens,
+			CacheWriteTokens:   row.CacheWriteTokens,
+			WebSearchRequests:  row.WebSearchRequests,
+			CostNanoUSD:        row.CostNanoUSD,
+			SettledCostNanoUSD: row.SettledCostNanoUSD,
+			PricingSource:      row.PricingSource,
+			UnpricedSteps:      row.UnpricedSteps,
 		})
 	}
 	return e

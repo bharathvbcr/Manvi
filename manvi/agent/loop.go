@@ -328,6 +328,8 @@ type Config struct {
 	// switch rates on the size of a single request's prompt: two short requests
 	// priced as their sum would be charged at the long-prompt rate.
 	Price func(llm.Usage) (int64, error)
+	// TaskID optionally attributes this turn's emitted usage events to a task.
+	TaskID string
 }
 
 // RepeatLimit is the maximum number of times an identical tool call may run
@@ -783,6 +785,14 @@ type Outcome struct {
 	Final      llm.Message
 	// CostNanoUSD is what the turn's priced steps cost, from Config.Price.
 	CostNanoUSD int64
+	// SettledCostNanoUSD is the authoritative charge settled by budget.Provider
+	// across the turn's settled steps.
+	SettledCostNanoUSD int64
+	// PricingSource identifies the authoritative pricer when steps were settled
+	// by budget.Provider (for example "manvi_budget").
+	PricingSource string
+	// TaskID optionally attributes the turn's usage to a task identifier.
+	TaskID string
 	// UnpricedSteps counts steps whose usage could not be priced. When it is
 	// not zero, CostNanoUSD is a lower bound rather than the bill.
 	UnpricedSteps int
@@ -1254,6 +1264,19 @@ func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, er
 // the step's own log record carries: the outcome and the record are fed by this
 // one call, so they cannot disagree.
 func (l *Loop) price(out *Outcome, usage llm.Usage) (int64, bool) {
+	if usage.PricingSource != "" && usage.SettledCostNanoUSD >= 0 {
+		charge := usage.SettledCostNanoUSD
+		if out.CostNanoUSD > math.MaxInt64-charge || out.SettledCostNanoUSD > math.MaxInt64-charge {
+			out.UnpricedSteps++
+			return 0, false
+		}
+		out.CostNanoUSD += charge
+		out.SettledCostNanoUSD += charge
+		if out.PricingSource == "" {
+			out.PricingSource = usage.PricingSource
+		}
+		return charge, true
+	}
 	if l.cfg.Price == nil {
 		out.UnpricedSteps++
 		return 0, false
@@ -1311,7 +1334,25 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 	recorded := response.Usage
 	recorded.OutputTokensPerSecond = finiteRate(recorded.OutputTokensPerSecond)
 	recorded.PromptTokensPerSecond = finiteRate(recorded.PromptTokensPerSecond)
-	l.spent = session.StepEndData{Usage: recorded, CostNanoUSD: charge, Priced: priced}
+	taskID := recorded.TaskID
+	if taskID == "" {
+		taskID = l.cfg.TaskID
+		if taskID != "" {
+			recorded.TaskID = taskID
+		}
+	}
+	if taskID != "" && out.TaskID == "" {
+		out.TaskID = taskID
+	}
+	l.spent = session.StepEndData{
+		Usage:              recorded,
+		CostNanoUSD:        charge,
+		SettledCostNanoUSD: recorded.SettledCostNanoUSD,
+		PricingSource:      recorded.PricingSource,
+		WebSearchRequests:  recorded.WebSearchRequests,
+		TaskID:             taskID,
+		Priced:             priced,
+	}
 	// Throughput is a rate, not a total: the last step's is what an
 	// operator wants to see, and summing them would be meaningless.
 	if response.Usage.OutputTokensPerSecond > 0 {

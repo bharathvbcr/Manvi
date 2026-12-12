@@ -479,3 +479,73 @@ func TestSettlementKeepsEveryAdmittedAttemptOfAStreamCall(t *testing.T) {
 		t.Fatalf("an earlier admitted attempt was left in flight: %+v", s)
 	}
 }
+
+func TestSettledTurnAttachesAuthoritativeChargeAndMetadata(t *testing.T) {
+	// Haiku 5.5 long prompt (>100k tokens): 120,000 total input (80,000 uncached +
+	// 30,000 cache read + 10,000 cache write), 4,000 output, 2 web search requests.
+	const haikuLongSearchSSE = `event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":80000,"cache_read_input_tokens":30000,"cache_creation_input_tokens":10000}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4000,"server_tool_use":{"web_search_requests":2}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	// LongRates for claude-haiku-5-5: input 500, output 2500, cache_write 625, cache_read 50, search 10_000_000.
+	const wantCharge int64 = 80_000*500 + 10_000*625 + 30_000*50 + 4_000*2_500 + 2*10_000_000
+
+	l := ledger(t, 1_000_000_000)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, haikuLongSearchSSE)
+	}))
+	defer server.Close()
+
+	p := &budget.Provider{
+		Inner:  anthropic.New(server.URL, adaptertest.Secret("fixture-key")),
+		Ledger: l,
+		TaskID: "task-provider-fallback",
+	}
+	req := llm.Request{
+		Model:     "claude-haiku-5-5",
+		MaxTokens: 4096,
+		Messages:  []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "search"}}}},
+	}
+	ctx := budget.WithTaskID(context.Background(), "task-haiku-long-search")
+	stream, err := p.Stream(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := drain(t, stream)
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := snapshot(t, l)
+	if s.SpentNanoUSD != wantCharge {
+		t.Fatalf("ledger SpentNanoUSD = %d, want %d", s.SpentNanoUSD, wantCharge)
+	}
+	if resp.Usage.SettledCostNanoUSD != s.SpentNanoUSD {
+		t.Fatalf("SettledCostNanoUSD = %d, want ledger SpentNanoUSD %d", resp.Usage.SettledCostNanoUSD, s.SpentNanoUSD)
+	}
+	if resp.Usage.PricingSource != budget.PricingSourceManviBudget {
+		t.Fatalf("PricingSource = %q, want %q", resp.Usage.PricingSource, budget.PricingSourceManviBudget)
+	}
+	if resp.Usage.WebSearchRequests != 2 {
+		t.Fatalf("WebSearchRequests = %d, want 2", resp.Usage.WebSearchRequests)
+	}
+	if resp.Usage.TaskID != "task-haiku-long-search" {
+		t.Fatalf("TaskID = %q, want %q", resp.Usage.TaskID, "task-haiku-long-search")
+	}
+}

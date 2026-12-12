@@ -223,6 +223,14 @@ type Usage struct {
 	// WebSearchRequests is the number of provider-hosted web searches this
 	// call was billed for, a charge in addition to its tokens.
 	WebSearchRequests int `json:"web_search_requests,omitempty"`
+	// SettledCostNanoUSD is the authoritative charge in nano-USD computed and
+	// settled by budget.Provider via budget.Prices.Charge.
+	SettledCostNanoUSD int64 `json:"settled_cost_nano_usd,omitempty"`
+	// PricingSource identifies the authoritative pricer that populated
+	// SettledCostNanoUSD (for example "manvi_budget").
+	PricingSource string `json:"pricing_source,omitempty"`
+	// TaskID optionally attributes this call's usage to a task identifier.
+	TaskID string `json:"task_id,omitempty"`
 	// Throughput, when the server reports it. Zero means it did not.
 	//
 	// These are the operational signals for a locally served model, where the
