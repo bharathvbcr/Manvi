@@ -71,6 +71,13 @@ const (
 	// verifyMaxActive bounds concurrent verification jobs. Each holds a critic
 	// turn and a verification command, so the bound is on cost, not on memory.
 	verifyMaxActive = 4
+	// verifyMaxAutoPerTask bounds automatic ("auto-*") verification runs per
+	// task, mirroring GitPulse's desktop admission gate. Manual verifications
+	// ("manual-*") are not subject to this cap.
+	verifyMaxAutoPerTask = 3
+	// autoVerifyRequestPrefix identifies unattended automatic verification
+	// requests started by the background verification driver.
+	autoVerifyRequestPrefix = "auto-"
 
 	// maxVerifyChanged bounds how many changed paths one verification collects.
 	// Past it the change set is reported as capped and the verdict degrades;
@@ -143,6 +150,9 @@ type VerifyDeps struct {
 	NewVerifier func(root, verifierBinary, coverageFile string) (devcouncil.PathChecker, error)
 	// Timeout bounds one job. Zero means DefaultVerifyTimeout.
 	Timeout time.Duration
+	// MaxAutoPerTask bounds unattended "auto-*" verifications per task.
+	// Zero means verifyMaxAutoPerTask. Manual requests are never capped.
+	MaxAutoPerTask int
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -162,6 +172,7 @@ type VerifyRunner struct {
 }
 
 type verifyJob struct {
+	itemID string
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -178,6 +189,9 @@ func NewVerifyRunner(deps VerifyDeps) (*VerifyRunner, error) {
 	}
 	if deps.Timeout <= 0 {
 		deps.Timeout = DefaultVerifyTimeout
+	}
+	if deps.MaxAutoPerTask <= 0 {
+		deps.MaxAutoPerTask = verifyMaxAutoPerTask
 	}
 	if deps.Now == nil {
 		deps.Now = time.Now
@@ -386,6 +400,21 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	if len(r.jobs) >= verifyMaxActive {
 		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "too many verifications are running"}
 	}
+	if strings.HasPrefix(params.RequestID, autoVerifyRequestPrefix) {
+		count, err := r.countAutoAttemptsLocked(ctx, params.ItemID)
+		if err != nil {
+			return VerifyResult{}, err
+		}
+		if count >= r.deps.MaxAutoPerTask {
+			return VerifyResult{}, &store.WorkbenchError{
+				Code: "budget_exceeded",
+				Message: fmt.Sprintf(
+					"auto-verification cap reached for task %s (%d/%d); use manual Verify to run another check",
+					params.ItemID, count, r.deps.MaxAutoPerTask,
+				),
+			}
+		}
+	}
 
 	item, err := r.item(ctx, params.ItemID)
 	if err != nil {
@@ -408,7 +437,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.deps.Timeout)
-	job := &verifyJob{cancel: cancel, done: make(chan struct{})}
+	job := &verifyJob{itemID: params.ItemID, cancel: cancel, done: make(chan struct{})}
 	r.jobs[params.RequestID] = job
 	r.wg.Add(1)
 	handedOver = true
@@ -564,6 +593,46 @@ func (r *VerifyRunner) lookupLocked(ctx context.Context, itemID, requestID strin
 			Message: "the item's evidence history is too long to establish whether this request was already verified"}
 	}
 	return nil, nil
+}
+
+// countAutoAttemptsLocked counts distinct auto-verification requests already
+// started or settled for itemID (both persisted in evidence rows and active in
+// r.jobs). Host-written could_not_run rows are excluded so budget holds do not
+// masquerade as completed critic runs.
+func (r *VerifyRunner) countAutoAttemptsLocked(ctx context.Context, itemID string) (int, error) {
+	rows, truncated, err := r.deps.Client.EvidenceList(ctx, itemID)
+	if err != nil {
+		return 0, err
+	}
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		if row.Type != verifyEvidenceType {
+			continue
+		}
+		record, _, err := decodeStoredVerify(row.DataJSON)
+		if err != nil {
+			continue
+		}
+		if !strings.HasPrefix(record.RequestID, autoVerifyRequestPrefix) {
+			continue
+		}
+		if record.State != verifyRunning && record.State != verifySettled {
+			continue
+		}
+		seen[record.RequestID] = struct{}{}
+	}
+	for reqID, job := range r.jobs {
+		if job.itemID == itemID && strings.HasPrefix(reqID, autoVerifyRequestPrefix) {
+			seen[reqID] = struct{}{}
+		}
+	}
+	if truncated && len(seen) < r.deps.MaxAutoPerTask {
+		return 0, &store.WorkbenchError{
+			Code:    "budget_exceeded",
+			Message: fmt.Sprintf("auto-verification history for task %s is too long to verify remaining budget; use manual Verify to run another check", itemID),
+		}
+	}
+	return len(seen), nil
 }
 
 // persist records one state of a verification: the run row (an upsert) and then
