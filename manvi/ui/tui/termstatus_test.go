@@ -166,9 +166,9 @@ func TestStallShowsOnceAndClearsOnActivity(t *testing.T) {
 	wantTab(t, a, "thinking · session one", term.ProgressBusy)
 
 	a.now = func() time.Time { return started.Add(31 * time.Second) }
-	wantTab(t, a, "no progress · session one", term.ProgressPaused)
+	wantTab(t, a, "no response · session one", term.ProgressPaused)
 	a.now = func() time.Time { return started.Add(95 * time.Second) }
-	wantTab(t, a, "no progress · session one", term.ProgressPaused)
+	wantTab(t, a, "no response · session one", term.ProgressPaused)
 
 	a.now = time.Now
 	event(a, "S1", ui.Event{Kind: ui.KindText, Text: "back"})

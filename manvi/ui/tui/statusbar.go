@@ -233,8 +233,11 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 	if label == "" {
 		label = "working"
 	}
-	if st.StallSecs >= 15 {
-		label = label + " (no progress " + itoa(st.StallSecs) + "s)"
+	switch {
+	case st.StallSecs >= stallWarnSecs:
+		label = label + " (no response " + itoa(st.StallSecs) + "s)"
+	case st.StallSecs >= 15:
+		label = label + " (waiting on provider " + itoa(st.StallSecs) + "s)"
 	}
 	// A turn that has gone quiet for half a minute is said in bold, not in a
 	// colour: it may be a slow step, and only the count beside it says how slow.

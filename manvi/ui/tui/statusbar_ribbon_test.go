@@ -211,7 +211,11 @@ func TestStalledRibbonGoesBoldAndDoesNotMove(t *testing.T) {
 		if got := ribbonAt(row); got != at {
 			t.Fatalf("stalled %ds: the mark starts at column %d, %d when healthy: %q", stall, got, at, rowText(row))
 		}
-		if !strings.Contains(rowText(row), "▞▚▞▚ run_command (no progress") {
+		wantPrefix := "▞▚▞▚ run_command (waiting on provider"
+		if stall >= stallWarnSecs {
+			wantPrefix = "▞▚▞▚ run_command (no response"
+		}
+		if !strings.Contains(rowText(row), wantPrefix) {
 			t.Fatalf("stalled %ds: %q", stall, rowText(row))
 		}
 		bolded := 0
