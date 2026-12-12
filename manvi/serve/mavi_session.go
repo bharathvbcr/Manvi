@@ -161,7 +161,7 @@ func (r *ManagedRunner) maviSessionsMap() map[string]*maviSessionEntry {
 // MaviStart opens a local Mavi session behind Manvi's progress-aware supervisor.
 func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (MaviStartResult, *Error) {
 	var in MaviStartParams
-	if e := strictParams(raw, OpMaviStart, &in); e != nil {
+	if e := decodeParams(raw, OpMaviStart, &in); e != nil {
 		return MaviStartResult{}, e
 	}
 	if !managedID(in.SessionID) {
@@ -367,7 +367,7 @@ func (r *ManagedRunner) MaviSend(ctx context.Context, raw json.RawMessage) (stru
 	OK bool `json:"ok"`
 }, *Error) {
 	var in MaviSendParams
-	if e := strictParams(raw, OpMaviSend, &in); e != nil {
+	if e := decodeParams(raw, OpMaviSend, &in); e != nil {
 		return struct {
 			OK bool `json:"ok"`
 		}{}, e
@@ -426,7 +426,7 @@ func (r *ManagedRunner) MaviSend(ctx context.Context, raw json.RawMessage) (stru
 // wait_ms (capped at 100ms) for new events when the queue is empty.
 func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (MaviPollResult, *Error) {
 	var in MaviPollParams
-	if e := strictParams(raw, OpMaviPoll, &in); e != nil {
+	if e := decodeParams(raw, OpMaviPoll, &in); e != nil {
 		return MaviPollResult{}, e
 	}
 	entry, e := r.getMaviSession(in.SessionID)
@@ -482,7 +482,7 @@ func (r *ManagedRunner) MaviAnswer(ctx context.Context, raw json.RawMessage) (st
 	OK bool `json:"ok"`
 }, *Error) {
 	var in MaviAnswerParams
-	if e := strictParams(raw, OpMaviAnswer, &in); e != nil {
+	if e := decodeParams(raw, OpMaviAnswer, &in); e != nil {
 		return struct {
 			OK bool `json:"ok"`
 		}{}, e
@@ -525,7 +525,7 @@ func (r *ManagedRunner) MaviStop(raw json.RawMessage) (struct {
 	OK bool `json:"ok"`
 }, *Error) {
 	var in MaviControlParams
-	if e := strictParams(raw, OpMaviStop, &in); e != nil {
+	if e := decodeParams(raw, OpMaviStop, &in); e != nil {
 		return struct {
 			OK bool `json:"ok"`
 		}{}, e
@@ -548,7 +548,7 @@ func (r *ManagedRunner) MaviInterrupt(raw json.RawMessage) (struct {
 	OK bool `json:"ok"`
 }, *Error) {
 	var in MaviControlParams
-	if e := strictParams(raw, OpMaviInterrupt, &in); e != nil {
+	if e := decodeParams(raw, OpMaviInterrupt, &in); e != nil {
 		return struct {
 			OK bool `json:"ok"`
 		}{}, e

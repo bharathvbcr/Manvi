@@ -287,7 +287,7 @@ func drainCancels(g *budgetGroup) []context.CancelFunc {
 
 func (r *ManagedRunner) BudgetRegister(raw json.RawMessage) (BudgetGroupStatus, *Error) {
 	var in BudgetRegisterParams
-	if e := strictParams(raw, OpBudgetRegister, &in); e != nil {
+	if e := decodeParams(raw, OpBudgetRegister, &in); e != nil {
 		return BudgetGroupStatus{}, e
 	}
 	return r.budgetPool().Register(in.GroupID, in.MaxBudgetUSD)
@@ -295,7 +295,7 @@ func (r *ManagedRunner) BudgetRegister(raw json.RawMessage) (BudgetGroupStatus, 
 
 func (r *ManagedRunner) BudgetStatus(raw json.RawMessage) (BudgetGroupStatus, *Error) {
 	var in BudgetStatusParams
-	if e := strictParams(raw, OpBudgetStatus, &in); e != nil {
+	if e := decodeParams(raw, OpBudgetStatus, &in); e != nil {
 		return BudgetGroupStatus{}, e
 	}
 	return r.budgetPool().Status(in.GroupID)
@@ -303,7 +303,7 @@ func (r *ManagedRunner) BudgetStatus(raw json.RawMessage) (BudgetGroupStatus, *E
 
 func (r *ManagedRunner) BudgetRecord(raw json.RawMessage) (BudgetGroupStatus, *Error) {
 	var in BudgetRecordParams
-	if e := strictParams(raw, OpBudgetRecord, &in); e != nil {
+	if e := decodeParams(raw, OpBudgetRecord, &in); e != nil {
 		return BudgetGroupStatus{}, e
 	}
 	st, _, err := r.budgetPool().RecordSpend(in.GroupID, in.RunID, in.CostUSD)
@@ -312,7 +312,7 @@ func (r *ManagedRunner) BudgetRecord(raw json.RawMessage) (BudgetGroupStatus, *E
 
 func (r *ManagedRunner) BudgetRelease(raw json.RawMessage) *Error {
 	var in BudgetReleaseParams
-	if e := strictParams(raw, OpBudgetRelease, &in); e != nil {
+	if e := decodeParams(raw, OpBudgetRelease, &in); e != nil {
 		return e
 	}
 	return r.budgetPool().Release(in.GroupID)
