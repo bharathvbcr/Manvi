@@ -396,6 +396,9 @@ func TestDevCouncilAllowlistsPermitSlashNamespacedMCPTools(t *testing.T) {
 					tc.target, tc.pattern, gotAllow, decision.Action, decision.Rule, tc.wantAllow)
 			}
 		})
+	}
+}
+
 func TestCheckMCPServerNameAndToolName(t *testing.T) {
 	validServers := []string{
 		"demo",
