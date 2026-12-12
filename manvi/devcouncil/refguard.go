@@ -148,24 +148,7 @@ type refSnapshot struct {
 }
 
 func (r *Registry) snapshotRefs(ctx context.Context) (*refSnapshot, error) {
-	snap, _, err := r.snapshotRefsInternal(ctx, false)
-	return snap, err
-}
-
-func (r *Registry) snapshotRefsWithFP(ctx context.Context) (*refSnapshot, *refFingerprint, error) {
-	return r.snapshotRefsInternal(ctx, true)
-}
-
-func (r *Registry) snapshotRefsInternal(ctx context.Context, useCache bool) (*refSnapshot, *refFingerprint, error) {
-	var (
-		dirs gitDirs
-		derr error
-	)
-	if useCache {
-		dirs, derr = r.adminDirsCached(ctx)
-	} else {
-		dirs, derr = r.adminDirs(ctx)
-	}
+	dirs, derr := r.adminDirs(ctx)
 	if derr != nil {
 		// Whether this is a repository is not read from git's message, which is
 		// translated by locale (and by the fake or wrapper a PATH may supply). It
@@ -175,11 +158,10 @@ func (r *Registry) snapshotRefsInternal(ctx context.Context, useCache bool) (*re
 		// failure, including one inside a repository, is an error: the command
 		// is not run.
 		if !insideRepository(r.deps.Root) {
-			return nil, nil, nil
+			return nil, nil
 		}
-		return nil, nil, derr
+		return nil, derr
 	}
-	fpBefore := r.captureFingerprint(dirs)
 	args := []string{"for-each-ref", "--format=%(objectname) %(refname) %(symref)"}
 	if dirs.reftable {
 		// A reftable repository keeps its root refs (ORIG_HEAD and any name a command
@@ -189,12 +171,12 @@ func (r *Registry) snapshotRefsInternal(ctx context.Context, useCache bool) (*re
 	}
 	out, err := runGit(ctx, r.deps.Root, args...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listing refs: %w", err)
+		return nil, fmt.Errorf("listing refs: %w", err)
 	}
 	snap := &refSnapshot{refs: map[string]string{}, scanned: map[string]bool{}, skipped: map[string]string{},
 		files: map[string][]string{}, raw: map[string][]byte{}, viaLink: map[string]bool{}}
 	if err := addRefRecords(snap, "", out); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	// Every worktree has a HEAD of its own, and a detached one is a ref that
 	// for-each-ref does not list. A symbolic HEAD is its branch, already listed.
@@ -202,7 +184,7 @@ func (r *Registry) snapshotRefsInternal(ctx context.Context, useCache bool) (*re
 	// here either, so each is read through its administrative directory.
 	list, err := runGit(ctx, r.deps.Root, "worktree", "list", "--porcelain")
 	if err != nil {
-		return nil, nil, fmt.Errorf("listing worktrees: %w", err)
+		return nil, fmt.Errorf("listing worktrees: %w", err)
 	}
 	entries := parseWorktrees(list)
 	admins, mainGit := dirs.admins, dirs.mainGit()
@@ -252,10 +234,10 @@ func (r *Registry) snapshotRefsInternal(ctx context.Context, useCache bool) (*re
 	if mainGit != "" {
 		own, err := r.listPerWorktreeRefs(ctx, mainGit, dirs.reftable)
 		if err != nil {
-			return nil, nil, fmt.Errorf("listing the main worktree's own refs in %s: %w", mainGit, err)
+			return nil, fmt.Errorf("listing the main worktree's own refs in %s: %w", mainGit, err)
 		}
 		if err := addRefRecords(snap, mainGit, own); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		snap.scanned[mainGit] = true
 	}
@@ -266,10 +248,10 @@ func (r *Registry) snapshotRefsInternal(ctx context.Context, useCache bool) (*re
 				snap.skipped[admin] = why
 				continue
 			}
-			return nil, nil, fmt.Errorf("listing the refs of the linked worktree administered in %s: %w", admin, err)
+			return nil, fmt.Errorf("listing the refs of the linked worktree administered in %s: %w", admin, err)
 		}
 		if err := addRefRecords(snap, admin, own); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		snap.scanned[admin] = true
 	}
@@ -288,20 +270,14 @@ func (r *Registry) snapshotRefsInternal(ctx context.Context, useCache bool) (*re
 	for _, dir := range scan {
 		files, err := walkRootFiles(dir, dirs.hashLen)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		addRootFiles(snap, files)
 	}
 	if err := r.markAbsent(ctx, snap, dirs.common); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	var fp *refFingerprint
-	if useCache && snapshotCacheable(snap) && fpBefore != nil {
-		if fpAfter := r.captureFingerprint(dirs); fpBefore.equal(fpAfter) {
-			fp = fpAfter
-		}
-	}
-	return snap, fp, nil
+	return snap, nil
 }
 
 // listPerWorktreeRefs lists the refs a git directory keeps for its worktree:
@@ -357,53 +333,6 @@ func (d gitDirs) mainGit() string {
 	return ""
 }
 
-func (r *Registry) adminDirsCached(ctx context.Context) (gitDirs, error) {
-	r.guard.dirMu.Lock()
-	cached := r.guard.dirCache
-	r.guard.dirMu.Unlock()
-
-	if cached != nil {
-		curHeader, ok := captureRepoHeader(r.deps.Root, cached.dirs, time.Now())
-		if ok && curHeader.baseEqual(cached.header) {
-			dirs := gitDirs{
-				common:   cached.dirs.common,
-				own:      cached.dirs.own,
-				hashLen:  cached.dirs.hashLen,
-				reftable: cached.dirs.reftable,
-			}
-			if err := scanWorktreeAdmins(&dirs); err != nil {
-				r.guard.dirMu.Lock()
-				r.guard.dirCache = nil
-				r.guard.dirMu.Unlock()
-				return gitDirs{}, err
-			}
-			if !curHeader.equal(cached.header) {
-				r.guard.dirMu.Lock()
-				r.guard.dirCache = &adminDirCache{dirs: cloneGitDirs(dirs), header: curHeader}
-				r.guard.dirMu.Unlock()
-			}
-			return dirs, nil
-		}
-	}
-
-	dirs, err := r.adminDirs(ctx)
-	if err != nil {
-		r.guard.dirMu.Lock()
-		r.guard.dirCache = nil
-		r.guard.dirMu.Unlock()
-		return gitDirs{}, err
-	}
-	header, ok := captureRepoHeader(r.deps.Root, dirs, time.Now())
-	r.guard.dirMu.Lock()
-	if ok {
-		r.guard.dirCache = &adminDirCache{dirs: cloneGitDirs(dirs), header: header}
-	} else {
-		r.guard.dirCache = nil
-	}
-	r.guard.dirMu.Unlock()
-	return dirs, nil
-}
-
 func (r *Registry) adminDirs(ctx context.Context) (gitDirs, error) {
 	dirs := gitDirs{hashLen: 40}
 	out, err := runGit(ctx, r.deps.Root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--show-object-format", "--show-ref-format")
@@ -436,21 +365,14 @@ func (r *Registry) adminDirs(ctx context.Context) (gitDirs, error) {
 			return gitDirs{}, fmt.Errorf("git named a ref format this guard does not know: %q", lines[3])
 		}
 	}
-	if err := scanWorktreeAdmins(&dirs); err != nil {
-		return gitDirs{}, err
-	}
-	return dirs, nil
-}
-
-func scanWorktreeAdmins(dirs *gitDirs) error {
 	ownReal := realPath(dirs.own)
 	dir := filepath.Join(dirs.common, "worktrees")
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return dirs, nil
 	}
 	if err != nil {
-		return fmt.Errorf("listing %s: %w", dir, err)
+		return gitDirs{}, fmt.Errorf("listing %s: %w", dir, err)
 	}
 	// When the root is itself a linked worktree, the root listing already shows
 	// that worktree's own refs under their plain names, so its admin directory
@@ -464,12 +386,12 @@ func scanWorktreeAdmins(dirs *gitDirs) error {
 			}
 			// A symbolic link, or on Windows a junction (reported as irregular since Go
 			// 1.23): git resolves worktrees/<id>/... through it as through a directory.
-			return fmt.Errorf("the administrative directory %s is a link or other non-directory entry; the refs reached through it are not read", a)
+			return gitDirs{}, fmt.Errorf("the administrative directory %s is a link or other non-directory entry; the refs reached through it are not read", a)
 		}
 		// The root's own admin directory is checked too: git resolves
 		// worktrees/<own-id>/refs/heads/y through it by that literal path.
 		if err := checkAdminDir(a); err != nil {
-			return err
+			return gitDirs{}, err
 		}
 		if realPath(a) == ownReal {
 			continue
@@ -477,7 +399,7 @@ func scanWorktreeAdmins(dirs *gitDirs) error {
 		dirs.admins = append(dirs.admins, a)
 	}
 	sort.Strings(dirs.admins)
-	return nil
+	return dirs, nil
 }
 
 // maxAdminEntries bounds what checkAdminDir looks at in one admin directory.
@@ -776,34 +698,24 @@ type refViolation struct {
 // or every new commit is clean, and the refs as they stand once any rollback is
 // done (nil when they could not be read), which is the next call's baseline.
 func (r *Registry) verifyRefs(ctx context.Context, before *refSnapshot, command string) (*refViolation, *refSnapshot) {
-	v, after, _ := r.verifyRefsInternal(ctx, before, command, false)
-	return v, after
-}
-
-func (r *Registry) verifyRefsWithFP(ctx context.Context, before *refSnapshot, command string) (*refViolation, *refSnapshot, *refFingerprint) {
-	return r.verifyRefsInternal(ctx, before, command, true)
-}
-
-func (r *Registry) verifyRefsInternal(ctx context.Context, before *refSnapshot, command string, useCache bool) (*refViolation, *refSnapshot, *refFingerprint) {
 	if before == nil {
-		return nil, nil, nil
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*gitTimeout)
 	defer cancel()
 
-	after, afterFP, err := r.snapshotRefsInternal(ctx, useCache)
+	after, err := r.snapshotRefs(ctx)
 	if err != nil || after == nil {
 		return &refViolation{manual: true, notes: []string{
 			fmt.Sprintf("the refs could not be read after the command (%v); whether it committed a secret is unknown", err),
 			"recorded refs before the command: " + describeRefs(before.refs),
-		}}, nil, nil
+		}}, nil
 	}
 	v := r.judgeMoves(ctx, before, after, true)
 	if v != nil {
 		v.notes = append(v.notes, r.pushNotes(v.refs, command)...)
-		afterFP = nil
 	}
-	return v, after, afterFP
+	return v, after
 }
 
 // moveVerdict is what scanning the commits a ref gained came to. It depends on
@@ -1344,25 +1256,20 @@ const guardTimeout = time.Minute
 // alone says so, as a note, rather than comparing against a baseline that two
 // writers share.
 type refGuard struct {
-	mu         sync.Mutex
-	active     map[*guardRun]bool
-	baseline   *refSnapshot
-	baselineFP *refFingerprint
-	note       string
+	mu       sync.Mutex
+	active   map[*guardRun]bool
+	baseline *refSnapshot
+	note     string
 	// stuck is each leak a call's rollback detected and could not put back, by
 	// snapshot key, with the object id it holds. Until the key no longer holds it
 	// no call runs: the next snapshot would otherwise take the leak as part of
 	// its own starting refs, and a push of it would deliver (see guardBegin).
 	stuck map[string]string
-
-	dirMu    sync.Mutex
-	dirCache *adminDirCache
 }
 
 // guardRun is one exec_command call's guard state.
 type guardRun struct {
 	before     *refSnapshot
-	beforeFP   *refFingerprint
 	between    *refViolation
 	notes      []string
 	overlapped bool
@@ -1376,27 +1283,12 @@ func (r *Registry) guardBegin(ctx context.Context) (*guardRun, error) {
 	g := &r.guard
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	var (
-		snap    *refSnapshot
-		snapFP  *refFingerprint
-		fastHit bool
-	)
-	if g.baseline != nil && g.baselineFP != nil && len(g.stuck) == 0 {
-		if curFP := r.captureFingerprint(g.baselineFP.dirs); curFP != nil && curFP.equal(g.baselineFP) {
-			snap = g.baseline
-			snapFP = g.baselineFP
-			fastHit = true
-		}
+	snap, err := r.snapshotRefs(snapCtx)
+	if err != nil {
+		return nil, err
 	}
-	if !fastHit {
-		var err error
-		snap, snapFP, err = r.snapshotRefsWithFP(snapCtx)
-		if err != nil {
-			return nil, err
-		}
-		if snap == nil {
-			return &guardRun{}, nil
-		}
+	if snap == nil {
+		return &guardRun{}, nil
 	}
 	var still []string
 	for key, oid := range g.stuck {
@@ -1411,7 +1303,7 @@ func (r *Registry) guardBegin(ctx context.Context) (*guardRun, error) {
 		return nil, fmt.Errorf("a leaking commit that an earlier command left, and that could not be put back, is still reachable from %s: "+
 			"no command runs until it is removed (MANUAL INTERVENTION NEEDED)", strings.Join(still, ", "))
 	}
-	run := &guardRun{before: snap, beforeFP: snapFP}
+	run := &guardRun{before: snap}
 	for _, path := range sortedKeys(snap.skipped) {
 		run.notes = append(run.notes, fmt.Sprintf("the linked worktree administered in %s was not scanned for its own refs: %s", path, snap.skipped[path]))
 	}
@@ -1428,7 +1320,7 @@ func (r *Registry) guardBegin(ctx context.Context) (*guardRun, error) {
 			run.notes = append(run.notes, g.note)
 			g.note = ""
 		}
-		if g.baseline != nil && !fastHit {
+		if g.baseline != nil {
 			run.between = r.judgeMoves(snapCtx, g.baseline, snap, false)
 		}
 	}
@@ -1442,20 +1334,7 @@ func (r *Registry) guardFinish(ctx context.Context, run *guardRun, command strin
 	if run.before == nil {
 		return nil, nil
 	}
-	var (
-		v       *refViolation
-		final   *refSnapshot
-		finalFP *refFingerprint
-	)
-	if run.beforeFP != nil {
-		if afterFP := r.captureFingerprint(run.beforeFP.dirs); afterFP != nil && afterFP.equal(run.beforeFP) {
-			final = run.before
-			finalFP = run.beforeFP
-		}
-	}
-	if final == nil {
-		v, final, finalFP = r.verifyRefsWithFP(ctx, run.before, command)
-	}
+	v, final := r.verifyRefs(ctx, run.before, command)
 	g := &r.guard
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1473,16 +1352,13 @@ func (r *Registry) guardFinish(ctx context.Context, run *guardRun, command strin
 	switch {
 	case run.overlapped:
 		g.baseline = nil
-		g.baselineFP = nil
 		g.note = "exec_command calls overlapped, so refs that changed between calls were not compared with a baseline"
 	case len(g.active) > 0:
 	case final == nil:
 		g.baseline = nil
-		g.baselineFP = nil
 		g.note = "the refs could not be read after the previous call, so refs that changed between calls were not compared"
 	default:
 		g.baseline = final
-		g.baselineFP = finalFP
 	}
 	return v, run.between
 }

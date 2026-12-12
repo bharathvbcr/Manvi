@@ -1010,53 +1010,12 @@ func (a *workAPI) checkRepositoryCaps(ctx context.Context, repo string) *tools.R
 	return nil
 }
 
-// countProposed counts the repository's live tasks carrying the agent-proposed
-// label. It uses items.list's server-side label (and optional updated_since)
-// filter with limit=1 and reads the exact server-computed total in a single IPC
-// call. For legacy dcstore binaries that reject the label or updated_since
-// fields, it falls back to client-side pagination (countProposedPaginated).
+// countProposed pages the repository's live tasks and counts those carrying the
+// agent-proposed label. items.list has no label filter, so the filter is
+// client-side. With a status it reads that status; with a cutoff it reads by
+// recent update and stops at the first task older than the cutoff. complete is
+// false when the page bound ran out first.
 func (a *workAPI) countProposed(ctx context.Context, repo, status string, cutoff int64) (int, bool, error) {
-	req := map[string]any{
-		"repository_id": repo,
-		"deleted":       false,
-		"label":         agentProposedLabel,
-		"limit":         1,
-	}
-	if status != "" {
-		req["status"] = status
-	}
-	if cutoff > 0 {
-		req["updated_since"] = cutoff
-	}
-	raw, err := a.call(ctx, "items.list", req)
-	if err == nil {
-		var reply struct {
-			Total *int `json:"total"`
-		}
-		if err := json.Unmarshal(raw, &reply); err != nil {
-			return 0, false, err
-		}
-		if reply.Total != nil && *reply.Total >= 0 {
-			return *reply.Total, true, nil
-		}
-	} else if !isUnsupportedListFilterError(err) {
-		return 0, false, err
-	}
-	return a.countProposedPaginated(ctx, repo, status, cutoff)
-}
-
-func isUnsupportedListFilterError(err error) bool {
-	var refusal *store.WorkbenchError
-	if !errors.As(err, &refusal) || refusal.Code != "invalid_input" {
-		return false
-	}
-	return strings.Contains(refusal.Message, "unknown field label") ||
-		strings.Contains(refusal.Message, "unknown field updated_since")
-}
-
-// countProposedPaginated is the legacy fallback when dcstore does not support
-// server-side label/updated_since filtering on items.list.
-func (a *workAPI) countProposedPaginated(ctx context.Context, repo, status string, cutoff int64) (int, bool, error) {
 	count := 0
 	var cursor json.RawMessage
 	for page := 0; page < a.caps.countPages; page++ {
