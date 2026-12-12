@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -60,8 +61,53 @@ type AgentView struct {
 	lastActivity  time.Time
 	// busySince is when the running turn started, for the working row's clock.
 	busySince time.Time
+	// waitPhase, waitUntil, waitAttempt, and waitMaxAttempts track an expected
+	// wait (retry backoff or context compaction) so stall warnings stay quiet
+	// until the wait window expires.
+	waitPhase       string
+	waitUntil       time.Time
+	waitAttempt     int
+	waitMaxAttempts int
+	// now supplies the current time; nil defaults to time.Now.
+	now func() time.Time
 	// err is the last turn error, shown until the next turn starts.
 	err string
+}
+
+// compactionWaitGrace suppresses stall warnings during local KV cache
+// re-prefill after context compaction.
+const compactionWaitGrace = 120 * time.Second
+
+func (v *AgentView) clock() time.Time {
+	if v != nil && v.now != nil {
+		return v.now()
+	}
+	return time.Now()
+}
+
+func (v *AgentView) clearWait() {
+	v.waitPhase = ""
+	v.waitUntil = time.Time{}
+	v.waitAttempt = 0
+	v.waitMaxAttempts = 0
+}
+
+func (v *AgentView) expectedWaitActive(now time.Time) bool {
+	return v.waitPhase != "" && !v.waitUntil.IsZero() && now.Before(v.waitUntil)
+}
+
+func (v *AgentView) waitTabPhase() string {
+	switch v.waitPhase {
+	case "compacting":
+		return "compacting context"
+	case "retrying":
+		return "retrying"
+	default:
+		if v.phase != "" {
+			return v.phase
+		}
+		return phaseWorking
+	}
 }
 
 // NewAgentView builds an empty session view.
@@ -93,8 +139,40 @@ func (v *AgentView) Apply(ev ui.Event) {
 		}
 		return
 	}
+	now := v.clock()
+	if ev.Kind == ui.KindStatus {
+		v.lastActivity = now
+		if v.firstActivity.IsZero() {
+			v.firstActivity = now
+		}
+		switch ev.Phase {
+		case "retrying":
+			v.waitPhase = "retrying"
+			v.waitAttempt = ev.Attempt
+			v.waitMaxAttempts = ev.MaxAttempts
+			if waitDur := time.Duration(ev.WaitMillis) * time.Millisecond; waitDur > 0 {
+				v.waitUntil = now.Add(waitDur)
+			} else {
+				v.waitUntil = time.Time{}
+			}
+			v.phase = "retrying"
+		case "compacting":
+			v.waitPhase = "compacting"
+			v.waitAttempt = 0
+			v.waitMaxAttempts = 0
+			waitDur := time.Duration(ev.WaitMillis) * time.Millisecond
+			if waitDur <= 0 {
+				waitDur = compactionWaitGrace
+			}
+			v.waitUntil = now.Add(waitDur)
+			v.phase = "compacting context"
+		default:
+			v.clearWait()
+		}
+		return
+	}
 	v.Scroll.Append(ev)
-	v.lastActivity = time.Now()
+	v.lastActivity = now
 	if v.firstActivity.IsZero() {
 		v.firstActivity = v.lastActivity
 	}
@@ -127,12 +205,18 @@ func (v *AgentView) Apply(ev ui.Event) {
 			v.Status.TaskID = ev.TaskID
 		}
 	case ui.KindError:
+		v.clearWait()
 		v.err = ev.Text
+	case ui.KindTurnEnd:
+		v.clearWait()
 	case ui.KindReasoning:
+		v.clearWait()
 		v.phase = phaseThinking
 	case ui.KindText:
+		v.clearWait()
 		v.phase = phaseWriting
 	case ui.KindToolStart:
+		v.clearWait()
 		// The tool's name and nothing else. Its arguments are where a path or
 		// a command line would be, and this ends up on a tab.
 		v.phase = phaseWorking
@@ -140,6 +224,7 @@ func (v *AgentView) Apply(ev ui.Event) {
 			v.phase = "running " + ev.Tool
 		}
 	case ui.KindToolResult:
+		v.clearWait()
 		v.phase = phaseWorking
 	}
 
@@ -171,18 +256,20 @@ func (v *AgentView) SetBusy(busy bool, label string) {
 	if v == nil {
 		return
 	}
+	now := v.clock()
 	if busy && !v.Status.Busy {
-		v.busySince = time.Now()
+		v.busySince = now
 	}
 	v.Status.Busy = busy
 	v.Status.BusyLabel = label
 	v.phase = phaseWorking
+	v.clearWait()
 	if busy {
 		// A turn starting is activity. Without this a stall is measured from
 		// the last event of the turn before, and a turn begun on a session that
 		// had sat idle for a minute would open already "stalled", on the status
 		// bar and on the tab, until its first event arrived.
-		v.lastActivity = time.Now()
+		v.lastActivity = now
 		v.err = ""
 	}
 }
@@ -412,15 +499,32 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		v.Prompt.Placeholder = Tip(tick / 50)
 	}
 
-	// Calculate stall duration during busy turns
-	if v.Status.Busy && !v.lastActivity.IsZero() {
-		v.Status.StallSecs = int(time.Since(v.lastActivity).Seconds())
-	} else {
+	// Calculate stall duration and active wait state during busy turns
+	now := v.clock()
+	if v.Status.Busy && v.expectedWaitActive(now) {
+		rem := int(math.Ceil(v.waitUntil.Sub(now).Seconds()))
+		if rem < 1 {
+			rem = 1
+		}
+		v.Status.WaitPhase = v.waitPhase
+		v.Status.WaitSecs = rem
+		v.Status.WaitAttempt = v.waitAttempt
+		v.Status.WaitMaxAttempts = v.waitMaxAttempts
 		v.Status.StallSecs = 0
+	} else {
+		v.Status.WaitPhase = ""
+		v.Status.WaitSecs = 0
+		v.Status.WaitAttempt = 0
+		v.Status.WaitMaxAttempts = 0
+		if v.Status.Busy && !v.lastActivity.IsZero() {
+			v.Status.StallSecs = int(now.Sub(v.lastActivity).Seconds())
+		} else {
+			v.Status.StallSecs = 0
+		}
 	}
 	v.Status.BusySecs = 0
 	if v.Status.Busy && !v.busySince.IsZero() {
-		v.Status.BusySecs = int(time.Since(v.busySince).Seconds())
+		v.Status.BusySecs = int(now.Sub(v.busySince).Seconds())
 	}
 
 	// Nothing is pinned to the top: the transcript has the screen down to the

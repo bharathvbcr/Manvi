@@ -43,6 +43,13 @@ type Status struct {
 	Sessions  int
 	// Multiline reports whether the composer is in multiline mode (Enter inserts a newline).
 	Multiline bool
+	// WaitPhase, WaitSecs, WaitAttempt, and WaitMaxAttempts describe an
+	// expected wait window (retry backoff or context compaction) so the
+	// working row shows the wait phase/countdown and suppresses stall warnings.
+	WaitPhase       string
+	WaitSecs        int
+	WaitAttempt     int
+	WaitMaxAttempts int
 }
 
 // StrictSummary reports whether this session's results can be described as
@@ -221,22 +228,33 @@ func DrawActivity(b *render.Buffer, r render.Rect, th Theme, st Status, tick int
 	g := th.Glyphs()
 	b.Fill(r, ' ', th.Base())
 
+	expectedWait := st.WaitPhase != "" && st.WaitSecs > 0
 	label := st.BusyLabel
-	if label == "" {
+	switch {
+	case st.WaitPhase == "retrying" && st.WaitSecs > 0:
+		label = "retrying in " + itoa(st.WaitSecs) + "s"
+		if st.WaitAttempt > 0 && st.WaitMaxAttempts > 0 {
+			label += " (attempt " + itoa(st.WaitAttempt) + "/" + itoa(st.WaitMaxAttempts) + ")"
+		}
+	case st.WaitPhase == "compacting" && st.WaitSecs > 0:
+		label = "compacting context"
+	case label == "":
 		label = "working"
 	}
-	switch {
-	case st.StallSecs >= stallWarnSecs:
-		label = label + " (no response " + itoa(st.StallSecs) + "s)"
-	case st.StallSecs >= 15:
-		label = label + " (waiting on provider " + itoa(st.StallSecs) + "s)"
+	if !expectedWait {
+		switch {
+		case st.StallSecs >= stallWarnSecs:
+			label = label + " (no response " + itoa(st.StallSecs) + "s)"
+		case st.StallSecs >= 15:
+			label = label + " (waiting on provider " + itoa(st.StallSecs) + "s)"
+		}
 	}
 	// A turn that has gone quiet for half a minute is said in bold, not in a
 	// colour: it may be a slow step, and only the count beside it says how slow.
 	fg := th.Accent
 	labelFg := th.Fg
 	var labelAttrs render.Attr
-	if st.StallSecs >= stallWarnSecs {
+	if !expectedWait && st.StallSecs >= stallWarnSecs {
 		labelAttrs = render.Bold
 	}
 	meta := "ctrl+c to interrupt"

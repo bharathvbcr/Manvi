@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -361,7 +362,20 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		return err
 	}
 
-	outcome, err := loop.Run(ctx, llm.Message{
+	runCtx := transport.WithRetryObserver(ctx, func(_ context.Context, info transport.RetryInfo) {
+		sink.Emit(ui.Event{
+			Kind:        ui.KindStatus,
+			At:          time.Now().UTC(),
+			Phase:       "retrying",
+			Attempt:     info.Attempt,
+			MaxAttempts: info.MaxAttempts,
+			HTTPStatus:  info.Status,
+			WaitMillis:  info.Delay.Milliseconds(),
+			Text:        fmt.Sprintf("retrying (attempt %d/%d)", info.Attempt, info.MaxAttempts),
+		})
+	})
+
+	outcome, err := loop.Run(runCtx, llm.Message{
 		Role:    llm.RoleUser,
 		Content: userContent(opts.prompt, opts.images),
 	})

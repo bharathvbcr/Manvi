@@ -559,7 +559,7 @@ func forwardChildEvents(sink ui.Sink, label string) func(session.Event) {
 			// second time. verify.report and diagnostic are evidence, not
 			// totals, and are forwarded with the agent's label.
 			if out.Kind == ui.KindTurnStart || out.Kind == ui.KindTurnEnd ||
-				out.Kind == ui.KindStepUsage {
+				out.Kind == ui.KindStepUsage || out.Kind == ui.KindStatus {
 				continue
 			}
 			out.Agent = label
