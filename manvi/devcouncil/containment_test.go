@@ -554,3 +554,77 @@ func TestWorkspaceContainmentRunsLive(t *testing.T) {
 		t.Fatalf("worktree write failed under workspace containment: %s", res.Text)
 	}
 }
+
+func TestFindSecretDenialsSymlinkedSecretDirs(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(base, "repo")
+	outsideSecrets := filepath.Join(base, "outside-secrets")
+	outsideCreds := filepath.Join(base, "outside-creds")
+	for _, d := range []string{repo, outsideSecrets, outsideCreds} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outsidePlain := filepath.Join(base, "plain.txt")
+	if err := os.WriteFile(outsidePlain, []byte("plain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	link := func(target, dst string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, dst); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+
+	// Root and nested symlinked secret directories pointing outside repo.
+	link(outsideSecrets, filepath.Join(repo, "secrets"))
+	link(outsideCreds, filepath.Join(repo, "pkg", "credentials"))
+
+	// Dangling symlink and symlink loop matching secret directory patterns.
+	danglingLink := filepath.Join(repo, "dangling", "secrets")
+	link(filepath.Join(base, "missing-target"), danglingLink)
+	loopLink := filepath.Join(repo, "loop", "credentials")
+	link("credentials", loopLink)
+
+	// Symlink named secrets pointing to a regular file must not deny the target file.
+	link(outsidePlain, filepath.Join(repo, "filelink", "secrets"))
+
+	denials, err := findSecretDenials(context.Background(), repo, nil)
+	if err != nil {
+		t.Fatalf("findSecretDenials: %v", err)
+	}
+
+	wantSubpaths := []string{outsideCreds, outsideSecrets}
+	if !reflect.DeepEqual(denials.subpaths, wantSubpaths) {
+		t.Errorf("denials.subpaths = %v, want %v", denials.subpaths, wantSubpaths)
+	}
+	wantLiterals := []string{danglingLink, loopLink}
+	if !reflect.DeepEqual(denials.literals, wantLiterals) {
+		t.Errorf("denials.literals = %v, want %v", denials.literals, wantLiterals)
+	}
+
+	profile, err := seatbeltProfile(denials)
+	if err != nil {
+		t.Fatalf("seatbeltProfile: %v", err)
+	}
+	readBlock := readDenyBlock(t, profile)
+	for _, wantDir := range wantSubpaths {
+		quoted, qErr := sbplString(wantDir)
+		if qErr != nil {
+			t.Fatal(qErr)
+		}
+		if !strings.Contains(readBlock, "(subpath "+quoted+")") {
+			t.Errorf("seatbelt read deny missing (subpath %s):\n%s", quoted, readBlock)
+		}
+	}
+	if strings.Contains(profile, outsidePlain) {
+		t.Errorf("seatbelt profile must not deny regular file target %q:\n%s", outsidePlain, profile)
+	}
+}
