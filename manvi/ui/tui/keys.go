@@ -489,6 +489,9 @@ func (a *App) key(binding string) []Effect {
 		}
 		return nil
 	case CmdPasteClipboard:
+		if a.textTarget() == nil {
+			return nil
+		}
 		return []Effect{EffectPasteClipboard{}}
 	case CmdExternalEditor:
 		if ctx != CtxPrompt {
@@ -549,6 +552,11 @@ func (a *App) key(binding string) []Effect {
 		}
 		if p := a.textTarget(); p != nil {
 			p.Insert('\n')
+			if a.overlay != nil && a.overlay.Searchable {
+				a.overlay.Refilter()
+			} else {
+				a.refreshCompletion()
+			}
 		}
 		return nil
 	case CmdMultiline:
