@@ -5013,6 +5013,16 @@
               "required": true,
               "nullable": true,
               "fields": {
+                "access_provenance_checked": {
+                  "type": "boolean",
+                  "required": false,
+                  "omitempty": true
+                },
+                "access_provenance_unavailable": {
+                  "type": "boolean",
+                  "required": false,
+                  "omitempty": true
+                },
                 "candidates": {
                   "type": "array",
                   "required": true,
@@ -5030,9 +5040,19 @@
                   "type": "boolean",
                   "required": true
                 },
+                "mutating_targets": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
                 "queried": {
                   "type": "boolean",
                   "required": true
+                },
+                "read_only_targets": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
                 },
                 "total": {
                   "type": "integer",
@@ -5041,6 +5061,11 @@
                 "truncated": {
                   "type": "boolean",
                   "required": true
+                },
+                "unrecorded_write_sites": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
                 },
                 "walk_incomplete": {
                   "type": "string",

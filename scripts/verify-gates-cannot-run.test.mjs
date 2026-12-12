@@ -95,7 +95,7 @@ case "$1" in
         exit 0 ;;
       *TestParityCounts*)
         [ "\${GO_DOCS:-ok}" = 127 ] && exit 127
-        n=8; [ "\${GO_DOCS:-ok}" = few ] && n=3
+        n=9; [ "\${GO_DOCS:-ok}" = few ] && n=3
         for i in $(seq 1 $n); do echo "--- PASS: TestDoc$i"; done
         [ "\${GO_DOCS:-ok}" = fail ] && { echo "--- FAIL: TestDocX"; exit 1; }
         exit 0 ;;
@@ -180,6 +180,8 @@ function runGate(segments, tools, env = {}) {
   const base = mkdtempSync(path.join(tmpdir(), "gate-e2e-"));
   const root = path.join(base, "Manvi");
   mkdirSync(path.join(root, "manvi"), { recursive: true });
+  mkdirSync(path.join(root, "docs"), { recursive: true });
+  writeFileSync(path.join(root, "docs", "SERVE_HOST_PLANE.md"), "");
   mkdirSync(path.join(root, "crates"), { recursive: true });
   mkdirSync(path.join(root, "native"), { recursive: true });
   mkdirSync(path.join(root, "bench", "paper"), { recursive: true });
