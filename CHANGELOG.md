@@ -23,6 +23,12 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- Isolated-worktree sub-agents no longer share the parent's artifact store or
+  MCP manager: both are re-rooted at the worktree (a refused state directory
+  fails the artifact tools closed), the MCP manager is closed with the child,
+  and parent-registered native tools (such as `devcouncil_load_skill` when the
+  worktree has no skills) are no longer merged back into the child's registry.
+
 - The rigor verifier client refuses planned paths containing a line break
   (they would be split into two patterns), no longer echoes the verifier's raw
   stdout on a parse failure (byte count only), caps the stderr it does echo at
