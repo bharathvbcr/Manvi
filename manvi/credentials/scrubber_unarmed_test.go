@@ -41,7 +41,7 @@ func assertWithheld(t *testing.T, text string) {
 func TestTheScrubbersOwnAllocationFailingUnarmsIt(t *testing.T) {
 	secret := NewSecret(probe, "ANTHROPIC_API_KEY")
 	s := NewScrubber()
-	failProbeOnCall(t, 2) // the first probe is the Open, the second the copy
+	failProbeOnCall(t, 1) // RevealBytes reads the frozen buffer directly; the first probe is the scrubber's copy
 	s.Watch(secret)
 	if s.Count() != 0 {
 		t.Fatalf("watching %d values after the allocation failed", s.Count())

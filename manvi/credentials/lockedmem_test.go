@@ -93,7 +93,8 @@ func TestSealingFailsClosedWithoutLockedMemory(t *testing.T) {
 // lockedMemChild runs one phase and exits; it never returns to the test
 // framework, so its own result is only what it prints.
 func lockedMemChild(phase string) {
-	r := resolverWith(map[string]string{"ANTHROPIC_API_KEY": fakeLockedMemKey})
+	env := map[string]string{"ANTHROPIC_API_KEY": fakeLockedMemKey}
+	r := resolverWith(env)
 	var sealed Secret
 	if phase != "cold" {
 		var err error
@@ -111,12 +112,19 @@ func lockedMemChild(phase string) {
 		os.Exit(0)
 	}
 	switch phase {
+	case "warm":
+		// Rotate the environment value so Resolve misses its cache and must
+		// allocate a fresh locked buffer through guarded, failing closed.
+		env["ANTHROPIC_API_KEY"] = fakeLockedMemKey + "-rotated"
 	case "reveal":
-		if _, err := sealed.Reveal(); err != nil {
+		// An uncached NewSecret allocation must fail closed when locked memory
+		// is unavailable, and Reveal must report that error rather than "".
+		uncached := NewSecret(fakeLockedMemKey, "ANTHROPIC_API_KEY")
+		if _, err := uncached.Reveal(); err != nil {
 			fmt.Println(markerFailedClosed+":", err)
 			os.Exit(0)
 		}
-		fmt.Println("LOCKED-MEM: opened without locked memory")
+		fmt.Println("LOCKED-MEM: revealed uncached secret without locked memory")
 		os.Exit(1)
 	case "watch":
 		// Watch has no error to return; refusing to arm is what failing
