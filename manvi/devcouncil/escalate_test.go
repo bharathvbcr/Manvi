@@ -400,10 +400,9 @@ func TestDeleteFileRefusesDirectorySwapDuringEscalation(t *testing.T) {
 
 // TestExecCommandBlocksChainedDeleteAfterCommandGrant verifies that in strict
 // posture, `rm src/app.go && printf unallowed-ran` (where src/app.go is
-// modify-only) first escalates command.not_allowed, and after that grant is
-// issued, the post-escalation EvaluateRedirectsOpsInRoot check detects
-// dc.OpDelete on src/app.go and refuses with scope.operation instead of
-// running the command.
+// modify-only) escalates once, and that grant does not clear the write half:
+// the post-escalation EvaluateRedirectsOpsInRoot check detects dc.OpDelete on
+// src/app.go and refuses with scope.operation instead of running the command.
 func TestExecCommandBlocksChainedDeleteAfterCommandGrant(t *testing.T) {
 	approver := &recordingApprover{decision: ui.Decision{
 		Allow: true, Reason: "approved command", By: "human",
@@ -429,8 +428,11 @@ func TestExecCommandBlocksChainedDeleteAfterCommandGrant(t *testing.T) {
 	if len(approver.asked) != 1 {
 		t.Fatalf("approver asked %d times, want 1: %#v", len(approver.asked), approver.asked)
 	}
-	if approver.asked[0].Rule != string(policy.RuleCommandNotAllowed) {
-		t.Fatalf("approver asked about %q, want %q", approver.asked[0].Rule, policy.RuleCommandNotAllowed)
+	// The pinned Gate.EvaluateCommand judges redirect/argument write targets
+	// even when the command itself is soft-refused, so the one question the
+	// human is asked already names the write half (scope.operation).
+	if approver.asked[0].Rule != string(policy.RuleOperation) {
+		t.Fatalf("approver asked about %q, want %q", approver.asked[0].Rule, policy.RuleOperation)
 	}
 	if res.Rule != string(policy.RuleOperation) {
 		t.Fatalf("post-escalation refusal rule = %q, want %q (text: %s)", res.Rule, policy.RuleOperation, res.Text)
