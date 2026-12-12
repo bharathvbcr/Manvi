@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -139,9 +138,10 @@ type contractOpSpec struct {
 	Passthrough string `json:"passthrough,omitempty"`
 }
 
-// contractOperations maps every Go-owned operation (all 10 always ops and all 30
-// Go-owned optional ops) to its parameter and result types. The remaining 58
-// passthrough work.* ops are added dynamically from store.WorkbenchMethods().
+// contractOperations maps every served operation in the default contract (all
+// always ops and all Go-owned optional ops) to its parameter and result types.
+// Legacy dc-store work.<crud> passthrough ops are gated behind
+// --legacy-workbench-crud and excluded from the default contract.
 var contractOperations = map[string]contractOpSpec{
 	// Always ops (10).
 	OpHello:                      {Params: "HelloParams", Result: "HelloResult"},
@@ -487,7 +487,7 @@ func currentContract(t *testing.T) serveContract {
 	}
 	t.Cleanup(func() { _ = scan.Close() })
 	full := opsOf(t, Options{Modules: []Module{
-		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}},
+		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}, LegacyCRUDProxy: false},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
 		PRModule{Workbench: client},
@@ -501,13 +501,6 @@ func currentContract(t *testing.T) serveContract {
 	opsMap := make(map[string]contractOpSpec, len(full))
 	for op, spec := range contractOperations {
 		opsMap[op] = spec
-	}
-	for _, method := range store.WorkbenchMethods() {
-		op := "work." + method
-		if _, exists := opsMap[op]; exists {
-			t.Fatalf("passthrough op %q collides with Go-owned contractOperations entry", op)
-		}
-		opsMap[op] = contractOpSpec{Passthrough: "dc-store"}
 	}
 	errs := slices.Clone(contractErrorCodes)
 	slices.Sort(errs)
@@ -539,7 +532,7 @@ func currentContract(t *testing.T) serveContract {
 	for _, op := range full {
 		spec, ok := c.Operations[op]
 		if !ok {
-			t.Errorf("served op %q has no entry in contractOperations or store.WorkbenchMethods()", op)
+			t.Errorf("served op %q has no entry in contractOperations", op)
 			continue
 		}
 		if spec.Passthrough == "" && spec.Result == "" {
@@ -1215,8 +1208,8 @@ func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
 			t.Errorf("optional op %q references undeclared params type %q", op, spec.Params)
 		}
 	}
-	if want := len(store.WorkbenchMethods()); passthroughCount != want {
-		t.Errorf("dc-store passthrough count = %d, want %d", passthroughCount, want)
+	if passthroughCount != 0 {
+		t.Errorf("dc-store passthrough count = %d, want 0 (legacy CRUD proxies must not appear in default contract)", passthroughCount)
 	}
 
 	// Every E_* constant declared in non-test manvi/serve/*.go files must be
