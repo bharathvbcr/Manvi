@@ -1,12 +1,16 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -352,9 +356,9 @@ func (r *Registry) gateMCPAccess(ctx context.Context, verb, target string) (poli
 
 func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		ServerName string         `json:"server_name"`
-		ToolName   string         `json:"tool_name"`
-		Arguments  map[string]any `json:"arguments"`
+		ServerName string          `json:"server_name"`
+		ToolName   string          `json:"tool_name"`
+		Arguments  json.RawMessage `json:"arguments"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -372,12 +376,38 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		return tools.Errorf("%v", err)
 	}
 
+	rawArgs := bytes.TrimSpace(args.Arguments)
+	if len(rawArgs) == 0 {
+		return tools.Errorf("arguments is required and must be a JSON object")
+	}
+	if bytes.Equal(rawArgs, []byte("null")) {
+		return tools.Errorf("arguments must be a JSON object, not null")
+	}
+	if rawArgs[0] != '{' {
+		return tools.Errorf("arguments must be a JSON object")
+	}
+	var toolArgs map[string]any
+	if err := json.Unmarshal(rawArgs, &toolArgs); err != nil {
+		return tools.Errorf("bad arguments: %v", err)
+	}
+	if toolArgs == nil {
+		return tools.Errorf("arguments must be a JSON object")
+	}
+
 	mgr := r.getMCPManager()
 	// Asked before the gate so that a surface with no manager keeps reporting
 	// the configuration fault it has, rather than a policy refusal for a call
 	// that was never going to reach a server.
 	if err := mgr.Unavailable(); err != nil {
 		return tools.Errorf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
+	}
+
+	// Validate against cached InputSchema before policy gating so invalid calls
+	// fail locally without triggering approval prompts.
+	if tool, ok := mgr.CachedTool(args.ServerName, args.ToolName); ok && len(tool.InputSchema) > 0 {
+		if err := mcp.ValidateToolArguments(tool.InputSchema, toolArgs); err != nil {
+			return tools.Errorf("invalid arguments for %s/%s: %v", args.ServerName, args.ToolName, err)
+		}
 	}
 
 	task, refusal := r.authorisingTask(ctx, "calling an MCP tool")
@@ -407,7 +437,7 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		decision = escalated
 	}
 
-	res, err := mgr.CallTool(ctx, args.ServerName, args.ToolName, args.Arguments)
+	res, err := mgr.CallTool(ctx, args.ServerName, args.ToolName, toolArgs)
 	if err != nil {
 		return annotate(tools.Result{
 			Text:    fmt.Sprintf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err),
@@ -415,9 +445,13 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		}, decision)
 	}
 
-	outText, truncated := renderMCPContent(res.Content)
-	if outText == "" && !res.IsError {
-		outText = fmt.Sprintf("tool %s/%s completed successfully", args.ServerName, args.ToolName)
+	outText, truncated := renderMCPResult(res)
+	if outText == "" {
+		if res.IsError {
+			outText = fmt.Sprintf("tool %s/%s returned an error with no content", args.ServerName, args.ToolName)
+		} else {
+			outText = fmt.Sprintf("tool %s/%s completed successfully", args.ServerName, args.ToolName)
+		}
 	}
 	if truncated != "" {
 		// Said out loud, and inside the text the model reads. A capped sample
@@ -432,9 +466,22 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	}, decision)
 }
 
-// renderMCPContent flattens a tool reply into text, bounded, saying so when it
-// had to cut.
+const maxMCPMetaPreview = 200
+
+// renderMCPContent flattens content blocks into text, bounded, saying so when
+// it had to cut.
 func renderMCPContent(blocks []mcp.ContentBlock) (text string, truncated string) {
+	return renderMCPResult(&mcp.CallToolResult{Content: blocks})
+}
+
+// renderMCPResult flattens an MCP 2025-11-25 CallToolResult (content blocks and
+// structuredContent) into bounded, hygiene-escaped text, truncating on a valid
+// UTF-8 rune boundary and reporting any cuts or skipped unknown block types.
+func renderMCPResult(res *mcp.CallToolResult) (text string, truncated string) {
+	if res == nil {
+		return "", ""
+	}
+	blocks := res.Content
 	notes := make([]string, 0, 2)
 	if len(blocks) > maxMCPContentParts {
 		notes = append(notes, fmt.Sprintf("the server returned %d content blocks; only the first %d are shown",
@@ -444,33 +491,186 @@ func renderMCPContent(blocks []mcp.ContentBlock) (text string, truncated string)
 
 	var b strings.Builder
 	cut := false
-	for _, block := range blocks {
-		var part string
-		switch {
-		case block.Text != "":
-			part = block.Text
-		case block.Data != "":
-			part = fmt.Sprintf("[%s data: %d bytes]", block.MIMEType, len(block.Data))
-		default:
-			continue
+	appendPart := func(part string) bool {
+		if part == "" {
+			return true
 		}
 		if b.Len() > 0 {
+			if b.Len() >= maxMCPResultBytes {
+				cut = true
+				return false
+			}
 			b.WriteByte('\n')
 		}
 		if remaining := maxMCPResultBytes - b.Len(); len(part) > remaining {
 			if remaining > 0 {
-				b.WriteString(part[:remaining])
+				b.WriteString(truncateUTF8Bytes(part, remaining))
 			}
 			cut = true
-			break
+			return false
 		}
 		b.WriteString(part)
+		return true
 	}
+
+	for _, block := range blocks {
+		part := renderMCPBlock(block)
+		if part == "" {
+			continue
+		}
+		if !appendPart(part) {
+			break
+		}
+	}
+
+	if !cut {
+		if structured := renderMCPStructuredContent(res.StructuredContent); structured != "" {
+			appendPart(structured)
+		}
+	}
+
 	if cut {
 		notes = append(notes, fmt.Sprintf("the reply was cut at %d bytes; this is not the whole of what "+
 			"the server returned", maxMCPResultBytes))
 	}
 	return b.String(), strings.Join(notes, "; ")
+}
+
+func renderMCPBlock(block mcp.ContentBlock) string {
+	switch block.Type {
+	case "text":
+		if block.Text == "" {
+			return ""
+		}
+		return hygiene.Escape(block.Text)
+	case "image", "audio":
+		if block.Data != "" {
+			mime := escapeMCPMeta(block.MIMEType)
+			if mime == "" {
+				mime = block.Type
+			}
+			return fmt.Sprintf("[%s data: %d bytes]", mime, len(block.Data))
+		}
+		return fmt.Sprintf("[%s content: empty]", escapeMCPMeta(block.Type))
+	case "resource":
+		return renderMCPEmbeddedResource(block.Resource)
+	case "resource_link":
+		return renderMCPResourceLink(block)
+	case "":
+		switch {
+		case block.Text != "":
+			return hygiene.Escape(block.Text)
+		case block.Data != "":
+			return fmt.Sprintf("[%s data: %d bytes]", escapeMCPMeta(block.MIMEType), len(block.Data))
+		case block.Resource != nil:
+			return renderMCPEmbeddedResource(block.Resource)
+		case block.URI != "":
+			return renderMCPResourceLink(block)
+		default:
+			return "[skipped unsupported content block type: (empty)]"
+		}
+	default:
+		return fmt.Sprintf("[skipped unsupported content block type: %s]", escapeMCPMeta(block.Type))
+	}
+}
+
+func renderMCPEmbeddedResource(res *mcp.ResourceContent) string {
+	if res == nil {
+		return "[resource: empty]"
+	}
+	uri := escapeMCPMeta(res.URI)
+	mime := escapeMCPMeta(res.MIMEType)
+	var header string
+	switch {
+	case uri != "" && mime != "":
+		header = fmt.Sprintf("[resource %s (%s)]", uri, mime)
+	case uri != "":
+		header = fmt.Sprintf("[resource %s]", uri)
+	case mime != "":
+		header = fmt.Sprintf("[resource (%s)]", mime)
+	default:
+		header = "[resource]"
+	}
+	switch {
+	case res.Text != "":
+		return header + "\n" + hygiene.Escape(res.Text)
+	case res.Blob != "":
+		return fmt.Sprintf("%s [blob: %d bytes]", header, len(res.Blob))
+	default:
+		return header + " [empty]"
+	}
+}
+
+func renderMCPResourceLink(block mcp.ContentBlock) string {
+	fields := make([]string, 0, 5)
+	if uri := escapeMCPMeta(block.URI); uri != "" {
+		fields = append(fields, uri)
+	}
+	if name := escapeMCPMeta(block.Name); name != "" {
+		fields = append(fields, "name="+name)
+	}
+	if title := escapeMCPMeta(block.Title); title != "" {
+		fields = append(fields, "title="+title)
+	}
+	if mime := escapeMCPMeta(block.MIMEType); mime != "" {
+		fields = append(fields, "mimeType="+mime)
+	}
+	if block.Size != nil {
+		fields = append(fields, fmt.Sprintf("size=%d bytes", *block.Size))
+	}
+	desc := escapeMCPMeta(block.Description)
+	if len(fields) == 0 && desc == "" {
+		return "[resource_link]"
+	}
+	var b strings.Builder
+	b.WriteString("[resource_link")
+	if len(fields) > 0 {
+		b.WriteByte(' ')
+		b.WriteString(strings.Join(fields, " "))
+	}
+	if desc != "" {
+		b.WriteString(" — ")
+		b.WriteString(desc)
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func renderMCPStructuredContent(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var indented bytes.Buffer
+	if json.Indent(&indented, trimmed, "", "  ") == nil {
+		return "structuredContent:\n" + hygiene.EscapeJSON(indented.String())
+	}
+	return "structuredContent:\n" + hygiene.Escape(string(trimmed))
+}
+
+func escapeMCPMeta(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) > maxMCPMetaPreview {
+		trimmed = truncateUTF8Bytes(trimmed, maxMCPMetaPreview) + "…"
+	}
+	return hygiene.EscapeLine(trimmed)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := s[:maxBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut
 }
 
 func (r *Registry) mcpListResources(ctx context.Context, call tools.Call) tools.Result {

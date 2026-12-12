@@ -1713,6 +1713,18 @@ func (m *Manager) Diagnostics(name string) []string {
 	return client.Diagnostics()
 }
 
+// CachedTool returns cached Tool metadata for serverName/toolName from a live
+// connection's most recent ListTools call, without starting a server.
+func (m *Manager) CachedTool(serverName, toolName string) (Tool, bool) {
+	m.mu.RLock()
+	client := m.clients[serverName]
+	m.mu.RUnlock()
+	if client == nil || !client.Alive() {
+		return Tool{}, false
+	}
+	return client.CachedTool(toolName)
+}
+
 // CallTool routes a tool execution to the appropriate MCP server.
 func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, arguments map[string]any) (*CallToolResult, error) {
 	client, err := m.Client(ctx, serverName)
