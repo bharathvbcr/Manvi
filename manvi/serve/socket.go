@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -749,6 +750,10 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 	_ = c.conn.SetReadDeadline(time.Time{})
 	var grace *time.Timer
 	var mu sync.Mutex
+	// aborted is set once the response stream has failed and the connection has
+	// been closed, so the read side ending as a result does not start a grace
+	// period for a client that is already gone.
+	var aborted atomic.Bool
 	// Read here, not where the stream ends: that is a goroutine Attach does not
 	// wait for, and the knob is a variable only so that a test can shorten it.
 	wait := disconnectGrace
@@ -766,9 +771,24 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 		s.mu.Unlock()
 		mu.Lock()
 		defer mu.Unlock()
+		if aborted.Load() {
+			return
+		}
 		grace = time.AfterFunc(wait, c.cancel)
 	}}
-	if err := s.server.Attach(c.ctx, watched, stallWriter{c.conn}); err != nil && c.ctx.Err() == nil {
+	// A response stream that fails evicts the controller now: the connection is
+	// closed, so the exclusive slot is freed when Attach returns rather than
+	// after a client that cannot read it finishes timing out.
+	abort := func() {
+		aborted.Store(true)
+		mu.Lock()
+		if grace != nil {
+			grace.Stop()
+		}
+		mu.Unlock()
+		_ = c.conn.Close()
+	}
+	if err := s.server.attach(c.ctx, watched, stallWriter{c.conn}, abort); err != nil && c.ctx.Err() == nil {
 		s.logf("the controlling client's stream failed: %v", err)
 	}
 	mu.Lock()
@@ -1052,7 +1072,14 @@ func (s *SocketServer) reply(conn net.Conn, resp Response) bool {
 func (s *SocketServer) replyResult(conn net.Conn, id string, result any) bool {
 	encoded, err := json.Marshal(result)
 	if err != nil {
-		return s.reply(conn, Response{ID: id, Error: &Error{Code: ErrInternal, Message: fmt.Sprintf("encoding the answer: %v", err)}})
+		// The reason stays in the log: the wire message names the defect without
+		// carrying whatever the encoder quoted from the value (server.go does
+		// the same for a lane's result).
+		s.logf("encoding the answer to %s: %v", id, err)
+		return s.reply(conn, Response{ID: id, Error: &Error{
+			Code:    ErrInternal,
+			Message: "the harness failed to encode the response; this is a defect in manvi, not in the request",
+		}})
 	}
 	return s.reply(conn, Response{ID: id, OK: true, Result: encoded})
 }
@@ -1076,9 +1103,17 @@ func (e *endWatch) Read(p []byte) (int, error) {
 // stopped reading ends the connection instead of holding it.
 type stallWriter struct{ conn net.Conn }
 
+// A failed write closes the connection: the peer missed part of a line, so
+// nothing further written to it could be told apart from a corrupt stream, and
+// a client that stalled past the deadline is not coming back.
 func (w stallWriter) Write(p []byte) (int, error) {
 	if err := w.conn.SetWriteDeadline(time.Now().Add(socketWriteStall)); err != nil {
+		_ = w.conn.Close()
 		return 0, err
 	}
-	return w.conn.Write(p)
+	n, err := w.conn.Write(p)
+	if err != nil {
+		_ = w.conn.Close()
+	}
+	return n, err
 }

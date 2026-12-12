@@ -461,15 +461,7 @@ func (a *App) key(binding string) []Effect {
 		}
 		return nil
 	case CmdToggleInspector:
-		if v := a.Current(); v != nil && v.Inspector != nil {
-			v.Inspector.Toggle()
-			if !v.Inspector.Open && v.Focus == CtxInspector {
-				v.Focus = CtxPrompt
-			}
-			if a.width > 0 && a.width < inspectorMinWidth {
-				a.setNotice("Inspector requires at least "+itoa(inspectorMinWidth)+" columns", StatusInfo)
-			}
-		}
+		a.toggleInspector()
 		return nil
 	case CmdToggleVerbose:
 		a.toggleStackWork()
@@ -816,7 +808,7 @@ func (a *App) history(delta int) []Effect {
 
 func (a *App) toggleFocus() []Effect {
 	v := a.Current()
-	if v == nil || a.mode != ModeSession {
+	if v == nil || a.mode != ModeSession || a.inspectorModalOpen() {
 		return nil
 	}
 	drawerVisible := v.Inspector != nil && v.Inspector.Open && !v.Inspector.rect.Empty()

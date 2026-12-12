@@ -15,6 +15,10 @@ func (a *App) scroll(t ActionScroll) []Effect {
 		a.overlay.Move(sign(t.Delta))
 		return nil
 	}
+	if a.inspectorModalOpen() {
+		a.Current().Inspector.ScrollBy(t.Delta)
+		return nil
+	}
 	if a.mode == ModeDashboard {
 		a.dashboard.Move(sign(t.Delta), len(a.views))
 		return nil
@@ -105,6 +109,29 @@ func (a *App) click(t ActionClick) []Effect {
 			return a.accept()
 		}
 		o.MoveTo(idx)
+		return nil
+	}
+
+	if a.inspectorModalOpen() {
+		// The modal Inspector is topmost: a click inside it belongs to it, a
+		// left click outside dismisses it, and nothing reaches the session
+		// underneath.
+		v := a.Current()
+		if !a.overlayRect.Contains(t.X, t.Y) {
+			if t.Button == 1 {
+				v.Inspector.Open = false
+				if v.Focus == CtxInspector {
+					v.Focus = CtxPrompt
+				}
+			}
+			return nil
+		}
+		if t.Button == 1 && v.Inspector.Contains(t.X, t.Y) {
+			if label, text := v.Inspector.Click(t.X, t.Y, v); text != "" {
+				a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
+				return []Effect{EffectCopy{Text: text}}
+			}
+		}
 		return nil
 	}
 
