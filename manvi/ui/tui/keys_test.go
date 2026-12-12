@@ -134,6 +134,10 @@ func TestNoUnintendedGlobalShadowing(t *testing.T) {
 		{CtxOverlay, "ctrl+n"}: "next item in modal overlay",
 		{CtxOverlay, "ctrl+p"}: "prev item in modal overlay",
 		{CtxOverlay, "tab"}:    "complete highlighted overlay item",
+		// An open overlay is closed by Ctrl+C rather than cancelling the turn
+		// behind it (TestCtrlCDismissesOverlayWithoutClearingDraft in
+		// session_lifecycle_test.go).
+		{CtxOverlay, "ctrl+c"}: "dismisses the overlay instead of cancelling the running turn",
 	}
 
 	checked := map[Context]bool{
@@ -426,4 +430,3 @@ func TestHelpOverlayHasTextEditingSection(t *testing.T) {
 		t.Fatal("HelpOverlay missing ctrl+v paste binding")
 	}
 }
-
