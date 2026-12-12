@@ -1432,3 +1432,105 @@ func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
 		t.Fatalf("takeover when closing mid-wait = %+v, want non-retryable %s", e, ErrControllerBusy)
 	}
 }
+
+// A controller that stops reading must be closed and evicted after either
+// socketWriteStall or response queue saturation, without waiting for
+// disconnectGrace, without running post-stall mutations, and freeing the slot
+// for a waiting client without E_CONTROLLER_BUSY.
+func TestSocketEvictsStalledControllerAndFreesSlot(t *testing.T) {
+	cases := []struct {
+		name           string
+		writeStall     time.Duration
+		queueCap       int
+		enqueueTimeout time.Duration
+		wantLog        string
+	}{
+		{
+			name:           "write_stall",
+			writeStall:     150 * time.Millisecond,
+			queueCap:       64,
+			enqueueTimeout: 5 * time.Second,
+			wantLog:        "the controlling client's stream failed",
+		},
+		{
+			name:           "queue_saturation",
+			writeStall:     5 * time.Second,
+			queueCap:       2,
+			enqueueTimeout: 100 * time.Millisecond,
+			wantLog:        "response queue saturated",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setForTest(t, &disconnectGrace, 5*time.Second)
+			setForTest(t, &socketWriteStall, tc.writeStall)
+			setForTest(t, &responseQueueCap, tc.queueCap)
+			setForTest(t, &responseEnqueueTimeout, tc.enqueueTimeout)
+
+			blob := strings.Repeat("A", 64<<10)
+			var mutations atomic.Int32
+			mod := &funcModule{handlers: map[string]Handler{
+				"work.items.update": func(_ context.Context, _ json.RawMessage) (any, *Error) {
+					mutations.Add(1)
+					return map[string]string{"blob": blob}, nil
+				},
+			}}
+
+			h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
+			stalled := h.dial()
+			if !stalled.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+				t.Fatal("stalled client did not become controller")
+			}
+
+			// Verify a second client sees E_CONTROLLER_BUSY while stalled holds the slot.
+			waiting := h.dial()
+			wantResponseCode(t, waiting.call(OpHello, HelloParams{Protocol: ProtocolVersion}), ErrControllerBusy)
+
+			// Flood the stalled controller with large lane responses without reading
+			// from stalled.conn, filling the socket send buffer and/or response queue.
+			const totalRequests = 40
+			start := time.Now()
+			for range totalRequests {
+				line, _ := json.Marshal(Request{ID: fmt.Sprintf("m%d", stalled.n+1), Op: "work.items.update"})
+				stalled.n++
+				if _, err := stalled.conn.Write(append(line, '\n')); err != nil {
+					break
+				}
+			}
+
+			// Eviction must happen well before disconnectGrace (5s): the queued
+			// client is promoted by FIFO handover the moment the slot frees, and
+			// until then it is told the slot is busy.
+			var promoted bool
+			for !promoted {
+				resp := waiting.call(OpHello, HelloParams{Protocol: ProtocolVersion})
+				switch {
+				case resp.OK:
+					promoted = true
+				case resp.Error != nil && resp.Error.Code == ErrControllerBusy:
+					if time.Since(start) >= 3*time.Second {
+						t.Fatalf("the queued client was still refused after %v; the stalled controller was not evicted", time.Since(start))
+					}
+					time.Sleep(20 * time.Millisecond)
+				default:
+					t.Fatalf("queued client failed after eviction: %+v", resp.Error)
+				}
+			}
+
+			// Zero post-stall mutations should run once the controller is evicted.
+			afterEviction := mutations.Load()
+			time.Sleep(100 * time.Millisecond)
+			if later := mutations.Load(); later != afterEviction {
+				t.Fatalf("mutations grew after eviction: %d -> %d", afterEviction, later)
+			}
+			if afterEviction >= totalRequests {
+				t.Fatalf("all %d mutations ran before eviction; expected stalled queue to drop trailing work", afterEviction)
+			}
+
+			waitFor(t, "eviction reason to be logged", func() bool {
+				return strings.Contains(h.log.String(), tc.wantLog)
+			})
+		})
+	}
+}

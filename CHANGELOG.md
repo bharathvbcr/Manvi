@@ -23,6 +23,14 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- `manvi serve` no longer ignores response write failures. Responses go through
+  one bounded queue (frames and bytes) with a single writer goroutine, so no lock
+  is held across a blocking write; the first write error, or a client that stops
+  reading, aborts the session, cancels its in-flight requests, stops lanes from
+  running queued mutations nobody could be told about, and (on the socket)
+  closes the connection and frees the controller slot at once instead of
+  after the disconnect grace.
+
 - `devcouncil_code` no longer withholds every `skeleton` signature: the skeleton
   report's `file` now names the path its items are judged by (an object that
   names no path inherits its enclosing object's, evidence objects excepted, and
