@@ -139,6 +139,9 @@
     padding: 0 24px 100px;
     -webkit-font-smoothing: antialiased;
   }
+  @media (max-width: 480px) {
+    body { padding: 0 16px 100px; }
+  }
 
   a {
     color: var(--link);
@@ -271,7 +274,7 @@
   /* Dual Plane Architecture Grid */
   .plane-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
     gap: 20px;
     margin: 24px 0 40px;
   }
@@ -284,6 +287,7 @@
     box-shadow: var(--shadow);
     position: relative;
     overflow: hidden;
+    min-width: 0;
   }
   .plane-card.go-card { border-top: 4px solid var(--go); }
   .plane-card.rust-card { border-top: 4px solid var(--rust); }
@@ -314,6 +318,8 @@
     border-radius: 4px;
     margin-bottom: 8px;
     display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
     justify-content: space-between;
   }
   .component-list li span.pkg { font-weight: 600; }
@@ -361,6 +367,7 @@
     padding: 16px 0;
     border-bottom: 1px solid var(--rule-soft);
   }
+  .ladder-step > * { min-width: 0; }
   .ladder-step:last-child { border-bottom: none; }
 
   .step-num {
@@ -385,6 +392,7 @@
     padding: 3px 8px;
     border-radius: 3px;
     background: var(--sunken);
+    overflow-wrap: anywhere;
   }
   .rule-pill.hard { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
   .rule-pill.soft { background: var(--amber-soft); color: var(--amber); }
@@ -399,7 +407,7 @@
   }
   .sim-controls {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
     gap: 16px;
     margin-bottom: 20px;
   }
@@ -477,6 +485,7 @@
     background: var(--sunken);
     padding: 2px 6px;
     border-radius: 3px;
+    overflow-wrap: anywhere;
   }
 
   /* ---- Added: descriptive panels, explorer, trace, tables ---- */
@@ -510,6 +519,7 @@
   .callout.ok { background: var(--ok-soft); border-left-color: var(--ok); }
   .callout strong { color: var(--ink); }
   .scroll-x { overflow-x: auto; margin: 0 0 24px; }
+  .scroll-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .scroll-x table.matrix { margin: 0; min-width: 620px; }
   table.matrix td code { white-space: nowrap; }
 
@@ -529,7 +539,7 @@
   .comp-btn:hover { background: var(--surface-2); }
   .comp-btn[aria-pressed="true"] { background: var(--surface-2); border-color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--ink-3); }
   .comp-btn[aria-pressed="true"]:focus-visible { box-shadow: inset 0 0 0 1px var(--ink-3), 0 0 0 2px var(--paper); }
-  .detail-panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 22px 24px; box-shadow: var(--shadow); }
+  .detail-panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 22px 24px; box-shadow: var(--shadow); min-width: 0; }
   .detail-panel h3 { margin: 0 0 4px; font-family: var(--mono); font-size: 18px; }
   .detail-panel .lang { font-family: var(--mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 12px; }
   .detail-panel dl { margin: 0; }
@@ -537,7 +547,7 @@
   .detail-panel dd { margin: 4px 0 0; font-size: 14.5px; color: var(--ink-2); }
 
   /* Cards */
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin: 16px 0 32px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; margin: 16px 0 32px; }
   .card { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 20px; }
   .card h4 { margin: 0 0 6px; font-size: 15px; }
   .card p { margin: 0; font-size: 14px; color: var(--ink-2); }
@@ -570,6 +580,7 @@
   details.more p, details.more li { font-size: 14px; color: var(--ink-2); }
 
   pre.code { background: var(--sunken); padding: 14px 16px; border-radius: 6px; font-family: var(--mono); font-size: 13px; overflow-x: auto; margin: 0 0 20px; }
+  pre.code:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   .steps { counter-reset: s; list-style: none; padding: 0; margin: 12px 0 24px; }
   .steps li { counter-increment: s; position: relative; padding: 0 0 14px 44px; font-size: 14.5px; color: var(--ink-2); }
@@ -807,7 +818,7 @@
     <h2>4. Outcome States &amp; Postures</h2>
     <p class="lead">Every operation ends in one of five states. The state, not just allow/deny, is what appears in the transcript and the run report.</p>
 
-    <div class="scroll-x">
+    <div class="scroll-x" tabindex="0" role="region" aria-label="Policy outcome states">
     <table class="matrix">
       <caption>Policy decision outcome states and metadata</caption>
       <thead><tr><th scope="col">Outcome</th><th scope="col">Meaning</th><th scope="col">Metadata carried</th></tr></thead>
@@ -821,7 +832,7 @@
     </table>
     </div>
 
-    <div class="scroll-x">
+    <div class="scroll-x" tabindex="0" role="region" aria-label="Harness posture comparison">
     <table class="matrix">
       <caption>Harness posture behaviour matrix</caption>
       <thead><tr><th scope="col">Behaviour</th><th scope="col"><code>strict</code></th><th scope="col"><code>dev</code> (default)</th><th scope="col"><code>yolo</code></th></tr></thead>
@@ -902,7 +913,7 @@
       The agent loop in <code>manvi/agent</code> terminates on tangible evidence, not on the model declaring victory. History is always projected fresh from the append-only session log on disk.
     </p>
 
-    <div class="scroll-x">
+    <div class="scroll-x" tabindex="0" role="region" aria-label="Turn lifecycle stages">
     <table class="matrix">
       <caption>Turn lifecycle stages, components, and invariants</caption>
       <thead><tr><th scope="col">Stage</th><th scope="col">Component</th><th scope="col">Guarantee &amp; invariant</th></tr></thead>
@@ -934,7 +945,7 @@
     <p class="lead">
       Multi-agent safety is enforced by the database, not by Go. Two agents can never both hold an active lease on a task, because SQLite refuses the second row.
     </p>
-    <pre class="code">CREATE UNIQUE INDEX ux_task_leases_active ON task_leases (task_id) WHERE status = 'active';</pre>
+    <pre class="code" tabindex="0" role="region" aria-label="SQLite active task lease unique index">CREATE UNIQUE INDEX ux_task_leases_active ON task_leases (task_id) WHERE status = 'active';</pre>
     <ol class="steps">
       <li><strong>Acquire.</strong> <code>dcstore</code> opens <code>BEGIN IMMEDIATE</code> and inserts a lease row. A unique-index violation comes back as <code>{"ok":false,"error":"task held by ..."}</code>.</li>
       <li><strong>Renew and release.</strong> Leases carry a token and expiry; heartbeats extend them and release frees them.</li>
@@ -955,7 +966,7 @@
     </div>
 
     <h3 class="sec">What happens when a component is missing</h3>
-    <div class="scroll-x">
+    <div class="scroll-x" tabindex="0" role="region" aria-label="Missing component consequences">
     <table class="matrix">
       <caption>Consequences of missing Rust components</caption>
       <thead><tr><th scope="col">Missing binary</th><th scope="col">Consequence</th></tr></thead>
