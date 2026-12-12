@@ -73,7 +73,7 @@ func (r *Registry) codeTool() tools.Tool {
 				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
 				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
 				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`+
-				`},"required":["kind"]}`),
+				`},"required":["kind"],"additionalProperties":false}`),
 		ReadOnly: true,
 		// Core whenever a navigator is attached: the graph is the first thing
 		// an agent should ask, so it is not something to discover and activate.

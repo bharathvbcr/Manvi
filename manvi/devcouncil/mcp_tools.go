@@ -20,7 +20,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_list_tools",
 				"List available tools from configured Model Context Protocol (MCP 2.0) servers and Open Plugins.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"}},"required":[]}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"}},"required":[],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,
@@ -30,7 +30,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_call_tool",
 				"Call a tool on an external MCP 2.0 server or Open Plugin over stateless JSON-RPC.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":"object","description":"tool arguments object"}},"required":["server_name","tool_name","arguments"]}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":"object","description":"tool arguments object"}},"required":["server_name","tool_name","arguments"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			Handler:    r.mcpCallTool,
@@ -39,7 +39,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_list_resources",
 				"List resources exposed by a target MCP server.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"}},"required":["server_name"]}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"}},"required":["server_name"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,
@@ -49,7 +49,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_read_resource",
 				"Read the contents of a resource from a target MCP server by URI.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"uri":{"type":"string","description":"resource URI"}},"required":["server_name","uri"]}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"uri":{"type":"string","description":"resource URI"}},"required":["server_name","uri"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,

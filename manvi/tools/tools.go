@@ -269,6 +269,14 @@ type Tool struct {
 	// all three are marked ReadOnly. A tool added later is therefore outside
 	// every batch until someone decides it belongs.
 	Batchable bool
+	// OnValidationError, when non-nil, formats a schema validation failure
+	// before it is returned to the caller. Used by tools that enforce a
+	// structured security refusal contract (e.g. work_* forbidden_field JSON,
+	// devcouncil_define_subagent write_exceptions refusal). Schema compilation
+	// and validation still run before the handler is ever invoked.
+	OnValidationError func(ctx context.Context, call Call, err Result) Result
+
+	compiled *compiledSchema
 }
 
 // PreExecute is the waterfall event for the pre-execute stage. A listener may
@@ -399,6 +407,11 @@ func (r *Registry) Register(t Tool) error {
 	if t.Handler == nil {
 		return fmt.Errorf("tools: %q has no handler", t.Schema.Name)
 	}
+	compiled, err := compileInputSchema(t.Schema.Name, t.Schema.InputSchema)
+	if err != nil {
+		return err
+	}
+	t.compiled = compiled
 	r.tools[t.Schema.Name] = t
 	if r.dynamicMode && (!t.Extended || t.Group == GroupCore) {
 		r.active[t.Schema.Name] = true
@@ -1005,6 +1018,19 @@ func (r *Registry) postExecute(ctx context.Context, call Call, in Result) (out R
 	return post.Result, nil, nil
 }
 
+// ValidateCall validates raw JSON arguments against the named tool's compiled
+// InputSchema. Returns nil when valid (or when the tool is not registered or
+// has no compiled schema). Leaves Result.Blocked false and Result.Rule empty.
+func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
+	r.mu.RLock()
+	tool, ok := r.tools[name]
+	r.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	return validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
+}
+
 func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 	if err := ctx.Err(); err != nil {
 		return Errorf("tool cancelled before dispatch: %v", err)
@@ -1021,6 +1047,9 @@ func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 	}
 	if !isActive {
 		return Errorf("%s", inactiveMessage(tool))
+	}
+	if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
+		return *invalid
 	}
 	return tool.Handler(withDispatcher(ctx, r), call)
 }
@@ -1077,7 +1106,7 @@ func BatchTool(batchable ...string) Tool {
 				"use each other's results; anything that writes, runs a command or activates tools is refused " +
 				"inside a batch. Per call: match keeps only lines matching a regular expression, max_lines " +
 				"caps the lines kept (default 200).",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"tool":{"type":"string"},"args":{"type":"object"},"match":{"type":"string","description":"RE2 regular expression; keep only matching lines"},"max_lines":{"type":"integer","minimum":1,"maximum":2000}},"required":["tool"]}}},"required":["calls"]}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"tool":{"type":"string"},"args":{"type":"object"},"match":{"type":"string","description":"RE2 regular expression; keep only matching lines"},"max_lines":{"type":"integer","minimum":1,"maximum":2000}},"required":["tool"],"additionalProperties":false}}},"required":["calls"],"additionalProperties":false}`),
 		},
 		Group:    GroupCore,
 		ReadOnly: true,
@@ -1126,10 +1155,30 @@ func ScriptTool(callable ...string) Tool {
 				"Bounds: max_calls (default 16, at most 32), 1e6 interpreter steps, 30 s, 128 KiB of output; a breach " +
 				"ends the script and keeps its output so far. A file read inside a script is never counted as read in " +
 				"full, so read it on its own before writing it.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"script":{"type":"string","maxLength":16384},"max_calls":{"type":"integer","minimum":1,"maximum":32}},"required":["script"]}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"script":{"type":"string","maxLength":16384},"max_calls":{"type":"integer","minimum":1,"maximum":32}},"required":["script"],"additionalProperties":false}`),
 		},
 		Group:    GroupCore,
 		ReadOnly: true,
+		OnValidationError: func(_ context.Context, call Call, errRes Result) Result {
+			if _, strictErr := decodeStrictArguments(call.Arguments); strictErr != nil {
+				return errRes
+			}
+			var args struct {
+				Script   string `json:"script"`
+				MaxCalls *int   `json:"max_calls"`
+			}
+			dec := json.NewDecoder(strings.NewReader(string(call.Arguments)))
+			dec.DisallowUnknownFields()
+			if decErr := dec.Decode(&args); decErr == nil {
+				if len(args.Script) > MaxScriptBytes {
+					return Errorf("the script is %d bytes; the limit is %d", len(args.Script), MaxScriptBytes)
+				}
+				if args.MaxCalls != nil && (*args.MaxCalls < 1 || *args.MaxCalls > MaxScriptCalls) {
+					return Errorf("max_calls must be in 1..%d, got %d", MaxScriptCalls, *args.MaxCalls)
+				}
+			}
+			return errRes
+		},
 		Handler: func(context.Context, Call) Result {
 			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran; call the tools one at a time", ScriptToolName)
 		},

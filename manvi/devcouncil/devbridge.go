@@ -63,7 +63,7 @@ func (r *Registry) devTools() []tools.Tool {
 					"status (`doctor --json`), gaps (`tool call` gaps query), or check "+
 					"(`doctor --json --mcp`) JSON. Prefer native tools when sufficient: "+devInspectNativeRoutes+
 					". Read-only; needs no lease.",
-				`{"type":"object","properties":{"section":{"type":"string","enum":["status","gaps","check"],"description":"which project view to query (default: status)"},"task_id":{"type":"string","description":"with section=gaps, scope the gaps to one task"}}}`),
+				`{"type":"object","properties":{"section":{"type":"string","enum":["status","gaps","check"],"description":"which project view to query (default: status)"},"task_id":{"type":"string","description":"with section=gaps, scope the gaps to one task"}},"additionalProperties":false}`),
 			ReadOnly: true,
 			Group:    tools.GroupCore,
 			Extended: true,

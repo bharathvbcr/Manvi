@@ -94,6 +94,9 @@ func decodeStrictArgs(raw []byte, dst any) error {
 }
 
 func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+	if invalid := l.tools.ValidateCall(tools.BatchToolName, []byte(call.Arguments)); invalid != nil {
+		return *invalid
+	}
 	var args struct {
 		Calls []batchItem `json:"calls"`
 	}
