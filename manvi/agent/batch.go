@@ -94,7 +94,7 @@ func decodeStrictArgs(raw []byte, dst any) error {
 	return json.Unmarshal(trimmed, dst, json.RejectUnknownMembers(true))
 }
 
-func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call tools.Call) tools.Result {
 	if invalid := l.tools.ValidateCall(tools.BatchToolName, []byte(call.Arguments)); invalid != nil {
 		return *invalid
 	}
@@ -119,7 +119,9 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	}
 
 	// Run what was admitted, bounded. Only the handlers run concurrently;
-	// nothing here touches loop state.
+	// nothing here touches loop state. Strip ContainerRunner so inner lookups
+	// cannot re-enter container execution.
+	innerBaseCtx := tools.WithoutContainerRunner(ctx)
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, batchConcurrency)
 	for _, slot := range slots {
@@ -146,7 +148,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			}
 			slot.ran = true
 			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil, DeferCap: true}
-			slot.result = l.tools.Run(tools.WithView(ctx, view),
+			slot.result = l.tools.Run(tools.WithView(innerBaseCtx, view),
 				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
 		}(slot)
 	}

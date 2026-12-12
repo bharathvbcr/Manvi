@@ -1798,9 +1798,24 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 	return tally, nil
 }
 
+type loopContainerRunner struct {
+	loop  *Loop
+	out   *Outcome
+	tally *stepTally
+}
+
+func (r *loopContainerRunner) RunBatch(ctx context.Context, call tools.Call) tools.Result {
+	return r.loop.runBatch(ctx, r.out, r.tally, call)
+}
+
 // runCall runs one tool call, or refuses it because the turn is going in
 // circles, and returns the result the model will be shown.
 func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
+	if ctx.Err() != nil && l.tools != nil {
+		return l.tools.Run(ctx, tools.Call{
+			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
+		})
+	}
 	var result tools.Result
 	repeat := l.repeats.seen(call.Name, call.Arguments)
 	switch {
@@ -1894,18 +1909,23 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 				NoProgressLimit, call.Name),
 		}
 
-	case call.Name == tools.BatchToolName:
-		// Expanded here, not in a handler: every inner call has to pass the
-		// same offered-set, repeat and accounting path as a top-level one,
-		// and those live on the loop. See batch.go.
-		result = l.runBatch(ctx, out, tally, call)
-
 	default:
-		callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
-		result = l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
+		view := tools.View{
+			MaxBytes: l.toolResultCapBytes(),
+			DeferCap: call.Name == tools.BatchToolName,
+		}
+		callCtx := tools.WithDeferredShown(tools.WithView(ctx, view))
+		callCtx = tools.WithContainerRunner(callCtx, &loopContainerRunner{
+			loop:  l,
+			out:   out,
+			tally: tally,
+		})
+		result = l.tools.Run(callCtx, tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		})
-		l.account(out, tally, call.Name, result)
+		if call.Name != tools.BatchToolName {
+			l.account(out, tally, call.Name, result)
+		}
 	}
 	return result
 }

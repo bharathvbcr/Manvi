@@ -1719,9 +1719,40 @@ func Dispatcher(ctx context.Context) *Registry {
 	return r
 }
 
+// ContainerRunner executes container tools on behalf of an agent loop while
+// keeping the outer call on Registry.Run's full pipeline (argument snapshotting,
+// cancellation, PreExecute, Execute, PostExecute, panic recovery, and scrubbing).
+type ContainerRunner interface {
+	RunBatch(ctx context.Context, call Call) Result
+}
+
+type containerRunnerKey struct{}
+
+// WithContainerRunner attaches a step-scoped ContainerRunner to ctx so
+// container tool handlers (such as BatchTool) can delegate execution back to
+// the owning agent loop while still running through Registry.Run.
+func WithContainerRunner(ctx context.Context, runner ContainerRunner) context.Context {
+	return context.WithValue(ctx, containerRunnerKey{}, runner)
+}
+
+// WithoutContainerRunner removes any ContainerRunner attached to ctx so inner
+// calls dispatched from inside a container cannot re-enter container execution.
+func WithoutContainerRunner(ctx context.Context) context.Context {
+	return context.WithValue(ctx, containerRunnerKey{}, nil)
+}
+
+func containerRunnerFrom(ctx context.Context) ContainerRunner {
+	if ctx == nil {
+		return nil
+	}
+	runner, _ := ctx.Value(containerRunnerKey{}).(ContainerRunner)
+	return runner
+}
+
 // BatchToolName is the tool that runs several independent lookups in one step.
-// The agent loop runs it itself (see agent/batch.go); the registered handler
-// only refuses, for a caller that reaches it without a loop.
+// When invoked through an agent loop, Registry.Run dispatches to the
+// context-bound ContainerRunner (see agent/batch.go); without one, the
+// registered handler fails closed.
 const BatchToolName = "devcouncil_batch"
 
 // MaxBatchCalls is the most calls one batch may carry.
@@ -1757,7 +1788,10 @@ func BatchTool(batchable ...string) Tool {
 		},
 		Group:    GroupCore,
 		ReadOnly: true,
-		Handler: func(context.Context, Call) Result {
+		Handler: func(ctx context.Context, call Call) Result {
+			if runner := containerRunnerFrom(ctx); runner != nil {
+				return runner.RunBatch(ctx, call)
+			}
 			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran; call the tools one at a time", BatchToolName)
 		},
 	}
