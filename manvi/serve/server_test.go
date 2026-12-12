@@ -1097,3 +1097,132 @@ func TestGovernanceStatusResolvesRootGrantsAndDegradedChecks(t *testing.T) {
 		t.Fatalf("with root /repo/a: got %+v, want non-strict with 3 overrides", g2)
 	}
 }
+
+func TestHelloProtocolMismatchLatchesAndRefusesSubsequentOps(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+		_ = outR.Close()
+	})
+
+	srv := New(outW, hostOpts())
+	serveErr := make(chan error, 1)
+	go func() {
+		err := srv.Serve(context.Background(), inR)
+		_ = outW.Close()
+		serveErr <- err
+	}()
+
+	reader := bufio.NewReader(outR)
+	sendAndRead := func(label string, req Request) Response {
+		t.Helper()
+		encoded, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("%s: marshal request: %v", label, err)
+		}
+		if _, err := inW.Write(append(encoded, '\n')); err != nil {
+			t.Fatalf("%s: write request: %v", label, err)
+		}
+		type readResult struct {
+			line string
+			err  error
+		}
+		ch := make(chan readResult, 1)
+		go func() {
+			line, err := reader.ReadString('\n')
+			ch <- readResult{line: line, err: err}
+		}()
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				t.Fatalf("%s: read response: %v", label, res.err)
+			}
+			var resp Response
+			if err := json.Unmarshal([]byte(res.line), &resp); err != nil {
+				t.Fatalf("%s: decode response %q: %v", label, res.line, err)
+			}
+			return resp
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: timed out waiting for flushed response before EOF", label)
+			return Response{}
+		}
+	}
+
+	root := t.TempDir()
+	mismatch := sendAndRead("mismatched hello", Request{
+		ID:     "h1",
+		Op:     OpHello,
+		Params: json.RawMessage(`{"protocol":999,"host":"future-host"}`),
+	})
+	if mismatch.OK || mismatch.ID != "h1" || mismatch.Error == nil || mismatch.Error.Code != ErrBadRequest {
+		t.Fatalf("mismatched hello = %+v, want %s", mismatch, ErrBadRequest)
+	}
+
+	refused := sendAndRead("policy.check.file after mismatch", fileCheck(t, "f1", root, "src/main.go"))
+	if refused.OK || refused.ID != "f1" || refused.Error == nil || refused.Error.Code != ErrBadRequest {
+		t.Fatalf("policy.check.file after mismatch = %+v, want %s", refused, ErrBadRequest)
+	}
+
+	// A subsequent compatible hello clears the latch and allows operations again.
+	recovered := sendAndRead("valid hello", Request{
+		ID:     "h2",
+		Op:     OpHello,
+		Params: json.RawMessage(`{"protocol":2,"host":"gitpulse"}`),
+	})
+	if !recovered.OK || recovered.ID != "h2" {
+		t.Fatalf("valid hello after mismatch = %+v, want ok", recovered)
+	}
+
+	allowed := sendAndRead("policy.check.file after valid hello", fileCheck(t, "f2", root, "src/main.go"))
+	if !allowed.OK || allowed.ID != "f2" {
+		t.Fatalf("policy.check.file after valid hello = %+v, want ok", allowed)
+	}
+
+	if err := inW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveErr; err != nil {
+		t.Fatalf("Serve returned %v, want nil", err)
+	}
+}
+
+func TestPolicyCheckFileSucceedsWithoutPriorHello(t *testing.T) {
+	root := t.TempDir()
+	resp := roundTrip(t, hostOpts(), fileCheck(t, "no-hello", root, "src/main.go"))[0]
+	if !resp.OK || resp.ID != "no-hello" {
+		t.Fatalf("policy.check.file without prior hello = %+v, want ok", resp)
+	}
+}
+
+func TestHelloLogsHostToDiagnostics(t *testing.T) {
+	var diag bytes.Buffer
+	opts := hostOpts()
+	opts.Diagnostics = &diag
+
+	var out bytes.Buffer
+	srv := New(&out, opts)
+	req, err := json.Marshal(Request{
+		ID:     "h1",
+		Op:     OpHello,
+		Params: json.RawMessage(`{"protocol":2,"host":"gitpulse"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Serve(context.Background(), bytes.NewReader(append(req, '\n'))); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	var resp Response
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("decode hello response: %v", err)
+	}
+	if !resp.OK || resp.ID != "h1" {
+		t.Fatalf("hello response = %+v, want ok", resp)
+	}
+	if !strings.Contains(diag.String(), `host="gitpulse"`) {
+		t.Fatalf("diagnostics did not log hello host:\n%s", diag.String())
+	}
+}

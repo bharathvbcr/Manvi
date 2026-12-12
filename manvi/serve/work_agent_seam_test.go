@@ -52,6 +52,9 @@ func TestStatusOnlySaveWakesNothingAndATextSaveStillDoes(t *testing.T) {
 	if !strings.Contains(string(edited), `"automatic_enhancement_queued":true`) {
 		t.Fatalf("control failed: a text save did not queue an enhancement, so the wake path is not what this test exercises: %s", edited)
 	}
+	if state := runner.AutomaticStatus().State; state != "not_started" {
+		t.Fatalf("in-process items.put must not implicitly wake the automatic worker (state %q)", state)
+	}
 	responses := roundTrip(t, Options{Modules: []Module{module}}, Request{ID: "wake", Op: "work.enhancements.wake", Params: json.RawMessage(`{}`)})
 	if len(responses) != 1 || !responses[0].OK {
 		t.Fatalf("work.enhancements.wake failed: %+v", responses)

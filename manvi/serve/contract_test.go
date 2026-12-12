@@ -98,29 +98,33 @@ var contractTypes = map[string]reflect.Type{
 	"HarnessResolveResult": reflect.TypeFor[HarnessResolveResult](),
 	// The ops of a socket-served server (`manvi serve --listen`): serve.status,
 	// serve.stop_all and serve.takeover, plus inline serve.cancel.
-	"ServeStatusResult":   reflect.TypeFor[ServeStatusResult](),
-	"ServeJob":            reflect.TypeFor[ServeJob](),
-	"ServeStopAllParams":  reflect.TypeFor[ServeStopAllParams](),
-	"ServeStopAllResult":  reflect.TypeFor[ServeStopAllResult](),
-	"ServeTakeoverResult": reflect.TypeFor[ServeTakeoverResult](),
-	"ServeCancelParams":   reflect.TypeFor[ServeCancelParams](),
-	"ServeCancelResult":   reflect.TypeFor[ServeCancelResult](),
+	"ServeStatusResult":    reflect.TypeFor[ServeStatusResult](),
+	"ServeJob":             reflect.TypeFor[ServeJob](),
+	"ServeArmedFollow":     reflect.TypeFor[ServeArmedFollow](),
+	"ServeBlockedCheckout": reflect.TypeFor[ServeBlockedCheckout](),
+	"ServeStopAllParams":   reflect.TypeFor[ServeStopAllParams](),
+	"ServeStopAllResult":   reflect.TypeFor[ServeStopAllResult](),
+	"ServeTakeoverResult":  reflect.TypeFor[ServeTakeoverResult](),
+	"ServeCancelParams":    reflect.TypeFor[ServeCancelParams](),
+	"ServeCancelResult":    reflect.TypeFor[ServeCancelResult](),
 	// The host-only one-shot completion: work.assist.complete.
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
 	// Shared budget pool and Mavi session ops.
-	"BudgetRegisterParams": reflect.TypeFor[BudgetRegisterParams](),
-	"BudgetStatusParams":   reflect.TypeFor[BudgetStatusParams](),
-	"BudgetRecordParams":   reflect.TypeFor[BudgetRecordParams](),
-	"BudgetReleaseParams":  reflect.TypeFor[BudgetReleaseParams](),
-	"BudgetGroupStatus":    reflect.TypeFor[BudgetGroupStatus](),
-	"MaviStartParams":      reflect.TypeFor[MaviStartParams](),
-	"MaviStartResult":      reflect.TypeFor[MaviStartResult](),
-	"MaviSendParams":       reflect.TypeFor[MaviSendParams](),
-	"MaviPollParams":       reflect.TypeFor[MaviPollParams](),
-	"MaviPollResult":       reflect.TypeFor[MaviPollResult](),
-	"MaviAnswerParams":     reflect.TypeFor[MaviAnswerParams](),
-	"MaviControlParams":    reflect.TypeFor[MaviControlParams](),
+	"BudgetRegisterParams":  reflect.TypeFor[BudgetRegisterParams](),
+	"BudgetStatusParams":    reflect.TypeFor[BudgetStatusParams](),
+	"BudgetRecordParams":    reflect.TypeFor[BudgetRecordParams](),
+	"BudgetReleaseParams":   reflect.TypeFor[BudgetReleaseParams](),
+	"BudgetGroupStatus":     reflect.TypeFor[BudgetGroupStatus](),
+	"MaviStartParams":       reflect.TypeFor[MaviStartParams](),
+	"MaviStartResult":       reflect.TypeFor[MaviStartResult](),
+	"MaviSendParams":        reflect.TypeFor[MaviSendParams](),
+	"MaviPollParams":        reflect.TypeFor[MaviPollParams](),
+	"MaviPollResult":        reflect.TypeFor[MaviPollResult](),
+	"MaviAnswerParams":      reflect.TypeFor[MaviAnswerParams](),
+	"MaviControlParams":     reflect.TypeFor[MaviControlParams](),
+	"MaviFingerprintParams": reflect.TypeFor[MaviFingerprintParams](),
+	"MaviFingerprintResult": reflect.TypeFor[MaviFingerprintResult](),
 	// The PR orchestration plane: pr.sync, pr.cluster, pr.plan, pr.execute.
 	"PRSyncParams":    reflect.TypeFor[PRSyncParams](),
 	"PRClusterParams": reflect.TypeFor[PRClusterParams](),
@@ -163,6 +167,7 @@ var contractOperations = map[string]contractOpSpec{
 	OpMaviAnswer:                      {Params: "MaviAnswerParams", Result: "OKResult"},
 	OpMaviInterrupt:                   {Params: "MaviControlParams", Result: "OKResult"},
 	OpMaviStop:                        {Params: "MaviControlParams", Result: "OKResult"},
+	OpMaviFingerprint:                 {Params: "MaviFingerprintParams", Result: "MaviFingerprintResult"},
 	OpHarnessResolve:                  {Params: "HarnessResolveParams", Result: "HarnessResolveResult"},
 	OpServeStatus:                     {Params: "EmptyParams", Result: "ServeStatusResult"},
 	OpServeStopAll:                    {Params: "ServeStopAllParams", Result: "ServeStopAllResult"},
@@ -237,13 +242,16 @@ type fieldKey struct {
 // contractFieldEnums records closed string enum domains for plain string fields
 // whose Go type is not a distinct named enum type.
 var contractFieldEnums = map[fieldKey][]string{
-	{reflect.TypeFor[HelloResult](), "posture"}:         {string(PostureDevCouncil), string(PostureHost)},
-	{reflect.TypeFor[FileCheckParams](), "op"}:          {"create", "modify", "delete", "write"},
-	{reflect.TypeFor[WireMessage](), "role"}:            {"user", "assistant", "tool"},
-	{reflect.TypeFor[HarnessSpecRef](), "kind"}:         {"repo", "named", "inline"},
-	{reflect.TypeFor[ManagedContinueResult](), "state"}: {"delivered", "queued", "parked", "running", "unresolved", "ended"},
-	{reflect.TypeFor[ScanView](), "state"}:              {scanRunning, scanDone, scanDeadline, scanCancelled, scanFailed},
-	{reflect.TypeFor[RefineGround](), "status"}:         {"grounded", "unavailable", "no_symbols"},
+	{reflect.TypeFor[HelloResult](), "posture"}:                {string(PostureDevCouncil), string(PostureHost)},
+	{reflect.TypeFor[FileCheckParams](), "op"}:                 {"create", "modify", "delete", "write"},
+	{reflect.TypeFor[WireMessage](), "role"}:                   {"user", "assistant", "tool"},
+	{reflect.TypeFor[HarnessSpecRef](), "kind"}:                {"repo", "named", "inline"},
+	{reflect.TypeFor[ManagedContinueParams](), "queue_action"}: {"resume", "clear"},
+	{reflect.TypeFor[ManagedContinueResult](), "state"}:        {"delivered", "queued", "parked", "running", "unresolved", "ended"},
+	{reflect.TypeFor[ScanView](), "state"}:                     {scanRunning, scanDone, scanDeadline, scanCancelled, scanFailed},
+	{reflect.TypeFor[RefineGround](), "status"}:                {"grounded", "unavailable", "no_symbols"},
+	{reflect.TypeFor[ServeArmedFollow](), "state"}:             {"ready", "launching"},
+	{reflect.TypeFor[ServeBlockedCheckout](), "kind"}:          {"hold", "restore_failed"},
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -575,6 +583,7 @@ func TestServeContractMatchesGoTypes(t *testing.T) {
 		if err := os.WriteFile(contractPath, want, 0o644); err != nil {
 			t.Fatal(err)
 		}
+		updateServeHostPlaneDoc(t)
 		return
 	}
 	got, err := os.ReadFile(contractPath)
@@ -683,10 +692,15 @@ func TestServeContractDeclaresManagedContinueAdditively(t *testing.T) {
 		{"ManagedContinueParams", "id", true},
 		{"ManagedContinueParams", "request_id", false},
 		{"ManagedContinueParams", "message", false},
+		{"ManagedContinueParams", "queue_action", false},
 		{"ManagedContinueResult", "state", true},
 		{"ManagedContinueResult", "turn", true},
 		{"ManagedContinueResult", "max_turns", true},
 		{"ManagedContinueResult", "idle_deadline", false},
+		{"ManagedContinueResult", "queued_count", false},
+		{"ManagedContinueResult", "queued_request_ids", false},
+		{"ManagedContinueResult", "queue_paused", false},
+		{"ManagedContinueResult", "last_refusal", false},
 	} {
 		typ := committed.Types[c.typ]
 		if typ == nil || typ.Fields[c.field] == nil {
@@ -738,7 +752,22 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 		{"ServeStatusResult", "controller_state", true},
 		{"ServeStatusResult", "waiting_clients", true},
 		{"ServeStatusResult", "jobs", true},
+		{"ServeStatusResult", "armed_follows", false},
+		{"ServeStatusResult", "blocked_checkouts", false},
 		{"ServeStatusResult", "idle_exit_ms", true},
+		{"ServeArmedFollow", "run_id", true},
+		{"ServeArmedFollow", "thread_id", true},
+		{"ServeArmedFollow", "provider", false},
+		{"ServeArmedFollow", "cwd", false},
+		{"ServeArmedFollow", "mode", false},
+		{"ServeArmedFollow", "state", true},
+		{"ServeArmedFollow", "armed_at", false},
+		{"ServeBlockedCheckout", "root", false},
+		{"ServeBlockedCheckout", "kind", true},
+		{"ServeBlockedCheckout", "run_id", false},
+		{"ServeBlockedCheckout", "since", false},
+		{"ServeBlockedCheckout", "gave_up", false},
+		{"ServeBlockedCheckout", "reason", false},
 		{"ServeJob", "id", true},
 		{"ServeJob", "owner_id", true},
 		{"ServeJob", "session_id", true},
@@ -773,7 +802,7 @@ func TestServeContractDeclaresSupervisorAndBudgetPoolAdditively(t *testing.T) {
 	}
 	for _, op := range []string{
 		OpBudgetRegister, OpBudgetStatus, OpBudgetRecord, OpBudgetRelease,
-		OpMaviStart, OpMaviSend, OpMaviPoll, OpMaviAnswer, OpMaviInterrupt, OpMaviStop,
+		OpMaviStart, OpMaviSend, OpMaviPoll, OpMaviAnswer, OpMaviInterrupt, OpMaviStop, OpMaviFingerprint,
 	} {
 		if !slices.Contains(committed.Ops.Optional, op) || slices.Contains(committed.Ops.Always, op) {
 			t.Errorf("%s must be under ops.optional and not ops.always in the committed contract", op)

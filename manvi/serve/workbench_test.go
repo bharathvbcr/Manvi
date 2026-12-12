@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -127,6 +131,50 @@ func TestWorkbenchHostProtocolReachesTheRealPersistentStore(t *testing.T) {
 	if responses[2].OK || responses[2].Error == nil || responses[2].Error.Code != ErrBadRequest {
 		t.Fatalf("untyped CRUD proxy work.items.list was not rejected with E_BAD_REQUEST: %+v", responses[2])
 	}
+}
+
+func TestWorkbenchDefaultOmitsLegacyCRUDProxies(t *testing.T) {
+	client := storeguard.NewClient(t, filepath.Join(t.TempDir(), "missing-store"), filepath.Join(t.TempDir(), "profile.sqlite"))
+	t.Cleanup(client.Close)
+	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)},
+		Request{ID: "list", Op: "work.items.list", Params: json.RawMessage(`{}`)},
+		Request{ID: "put", Op: "work.items.put", Params: json.RawMessage(`{}`)},
+	)
+	if !responses[0].OK {
+		t.Fatalf("hello failed: %+v", responses[0])
+	}
+	var hello HelloResult
+	if err := json.Unmarshal(responses[0].Result, &hello); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range store.WorkbenchMethods() {
+		if slices.Contains(hello.Ops, "work."+method) {
+			t.Fatalf("WorkbenchModule advertised untyped CRUD proxy work.%s", method)
+		}
+	}
+	for _, r := range responses[1:] {
+		if r.OK || r.Error == nil || r.Error.Code != ErrBadRequest || !strings.Contains(r.Error.Message, "unknown op") {
+			t.Fatalf("WorkbenchModule did not refuse %s as unknown op: %+v", r.ID, r)
+		}
+	}
+}
+
+func TestWorkbenchRegistrationIsDecoupledFromStoreWorkbenchMethods(t *testing.T) {
+	// Verify structurally that workbench.go does not call store.WorkbenchMethods(),
+	// so adding a method to DevCouncil's store.WorkbenchMethods() can never alter
+	// hello.ops under protocol v2.
+	file, err := parser.ParseFile(token.NewFileSet(), "workbench.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if ok && sel.Sel.Name == "WorkbenchMethods" {
+			t.Errorf("workbench.go must not reference WorkbenchMethods(); protocol v2 serves only explicitly typed operations")
+		}
+		return true
+	})
 }
 
 func TestWorkbenchRequiresAnExplicitHostModule(t *testing.T) {

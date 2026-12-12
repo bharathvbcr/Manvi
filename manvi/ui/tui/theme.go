@@ -183,6 +183,13 @@ func NoColorTheme() Theme {
 
 // PickTheme resolves the theme from the environment and the colour profile.
 func PickTheme(profile render.Profile, unicode bool) Theme {
+	return PickThemeFor(profile, unicode, term.DetectLightBackground())
+}
+
+// PickThemeFor is PickTheme with the background polarity supplied by the
+// caller, which is how a polarity the terminal itself reported (OSC 11) takes
+// the place of the environment's guess. An explicit MANVI_TUI_THEME still wins.
+func PickThemeFor(profile render.Profile, unicode, light bool) Theme {
 	envTheme := os.Getenv("MANVI_TUI_THEME")
 	if t, ok := PickThemeByName(envTheme, profile, unicode); ok {
 		return t
@@ -190,7 +197,7 @@ func PickTheme(profile render.Profile, unicode bool) Theme {
 	if profile == render.NoColor {
 		return PickThemeByNameUnchecked("plain", profile, unicode)
 	}
-	if term.DetectLightBackground() {
+	if light {
 		return PickThemeByNameUnchecked("light", profile, unicode)
 	}
 	return PickThemeByNameUnchecked("dark", profile, unicode)

@@ -346,3 +346,68 @@ func TestJoinedRefusedAndErrNotExistFailsClosed(t *testing.T) {
 		t.Fatalf("Get(missing sidecar) = %+v, %v; want revision 0 and nil error", art, err)
 	}
 }
+
+func TestStoreUpdateAndWriteContainedRefuseSymlinksAndNonRegularFiles(t *testing.T) {
+	s := storeWith(t, "a.md", "b.md")
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace a.md with a symlink to an outside file.
+	aPath := filepath.Join(s.dir, "a.md")
+	if err := os.Remove(aPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, aPath); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+
+	// Store.Update on symlink must return treefile.ErrRefused, not plain not-found.
+	if _, err := s.Update("a.md", "new", nil); err == nil || !errors.Is(err, treefile.ErrRefused) || strings.Contains(err.Error(), "not found") {
+		t.Fatalf("Update(symlink) = %v; want treefile.ErrRefused", err)
+	}
+
+	// writeContained on symlink must return treefile.ErrRefused (both replace and exclusive).
+	if err := s.writeContained(aPath, []byte("new"), 0o644, false); err == nil || !errors.Is(err, treefile.ErrRefused) {
+		t.Fatalf("writeContained(symlink, replace) = %v; want treefile.ErrRefused", err)
+	}
+	if err := s.writeContained(aPath, []byte("new"), 0o644, true); err == nil || !errors.Is(err, treefile.ErrRefused) {
+		t.Fatalf("writeContained(symlink, exclusive) = %v; want treefile.ErrRefused", err)
+	}
+
+	// Replace b.md with a directory (non-regular file).
+	bPath := filepath.Join(s.dir, "b.md")
+	if err := os.Remove(bPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(bPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store.Update on non-regular file must return treefile.ErrRefused.
+	if _, err := s.Update("b.md", "new", nil); err == nil || !errors.Is(err, treefile.ErrRefused) || strings.Contains(err.Error(), "not found") {
+		t.Fatalf("Update(dir) = %v; want treefile.ErrRefused", err)
+	}
+
+	// writeContained on non-regular file must return treefile.ErrRefused.
+	if err := s.writeContained(bPath, []byte("new"), 0o644, false); err == nil || !errors.Is(err, treefile.ErrRefused) {
+		t.Fatalf("writeContained(dir, replace) = %v; want treefile.ErrRefused", err)
+	}
+
+	// Store.Update on dual-wrapped ErrRefused+ErrNotExist must return treefile.ErrRefused.
+	savedCheck := checkTree
+	t.Cleanup(func() { checkTree = savedCheck })
+	checkTree = func(*os.Root, string, treefile.ReadOptions) error {
+		return errors.Join(treefile.ErrRefused, fs.ErrNotExist)
+	}
+	if _, err := s.Update("missing.md", "new", nil); err == nil || !errors.Is(err, treefile.ErrRefused) || strings.Contains(err.Error(), "not found") {
+		t.Fatalf("Update(dual-wrapped) = %v; want treefile.ErrRefused", err)
+	}
+
+	// Genuine missing artifact in Store.Update still returns plain not-found error.
+	checkTree = savedCheck
+	if _, err := s.Update("genuinely-missing.md", "new", nil); err == nil || errors.Is(err, treefile.ErrRefused) || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("Update(genuinely-missing) = %v; want not-found error without ErrRefused", err)
+	}
+}

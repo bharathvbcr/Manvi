@@ -135,6 +135,9 @@ func TestHostTextSaveWakesAutomaticallyButMovesDoNotRepeatInference(t *testing.T
 	if !strings.Contains(string(receipt), `"automatic_enhancement_queued":true`) {
 		t.Fatalf("save did not queue automatic enhancement: %s", receipt)
 	}
+	if state := runner.AutomaticStatus().State; state != "not_started" {
+		t.Fatalf("in-process items.put must not wake the worker implicitly (state %q)", state)
+	}
 	if resp := automaticRequest(t, client, runner, "wake", "{}", "test-model"); !resp.OK {
 		t.Fatalf("wake failed: %+v", resp)
 	}
