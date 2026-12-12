@@ -23,6 +23,8 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- `manvi serve` daemon reliability (`manvi/serve`): consumed armed follow-ups are now deleted immediately after `r.factory` succeeds or fails ambiguously (preventing 128 KiB leaks and lingering `"launching"` state), untaken `r.follows` entries now record `armedAt` and enforce bounded TTL and oldest-first cap eviction, finished jobs now archive compact post-run receipts into a bounded LRU+TTL `r.history` map so `work.runs.managed.continue` retries (including `E_CONTINUE_UNRESOLVED`) and unkept follow-up diagnostics survive unrelated `work.runs.managed.prepare` sweeps without retaining `job.output`, `callbacks`, or `provider` references or blocking `watchIdle`, `work.runs.managed.stop` now consistently returns typed `E_RUN_ENDED` for ended and unknown runs, and `serve.status` additively exposes optional `armed_follows` (omitting message bodies) and `blocked_checkouts` summaries within protocol version 1 (`contracts/serve.ops.schema.json`).
+
 - `serve` assist and enhancement results no longer trust a raw `stop` at the
   output cap: an answer that used its whole output bound is flagged truncated
   (and refused where truncation is not allowed), the same rule the OpenAI-
@@ -103,6 +105,8 @@ under **Unreleased** in the same commit as the code.
   compaction, KV prefix cache invalidation, and false context-overflow events.
 
 ### Added
+
+- Dedicated approval retry and cumulative intervention budgets in `manvi/workflow` and `manvi/computer`: added optional `Limits.MaxApprovalRetries` (`max_approval_retries,omitempty`, defaulting to `Limits.ObservationAttempts`, validated within `1..5`, narrowable-only by overlays) and `State.ApprovalAttempts` (`approval_attempts,omitempty`). `approval_changed` now increments `ApprovalAttempts` and `Actions`, fails with `action_limit` above `Limits.MaxActions`, pauses and fences the broker with `state_changed` at the approval retry cap while permitting operator `resume` after reconciliation, and `computer.Run` enforces `Limits.InterventionSeconds` cumulatively across repeated `AwaitingApproval`/`Paused` entries on the same step until `StepIndex` advances.
 
 - PR orchestration plane (`pr.sync`, `pr.cluster`, `pr.plan`, `pr.execute`) in `manvi serve` and matching native tools (`devcouncil_pr_sync`, `devcouncil_pr_cluster`, `devcouncil_pr_plan`, `devcouncil_pr_execute`). Read-only and dry-run operations delegate locally to `waylode-worktree pr --json`; `pr.execute` / `devcouncil_pr_execute` fail closed unless a verified `plan_hash` and either an explicit `approval_receipt` or an approved `work.decisions` `decision_id` are supplied.
 - `docs/04-visual-architecture-guide.html`: added WCAG 2.2 Level AAA (>= 7:1) high-contrast light and dark theme layers driven by `@media (prefers-contrast: more)` and a persistent header contrast toggle (`toggleContrast()` with `aria-pressed` and `localStorage` fallback), explicit accessible inline link styling, `@media (forced-colors: active)` support for Windows High Contrast Mode, and baseline Level AA contrast token fixes across default light and dark themes.

@@ -421,16 +421,24 @@ func TestAProbeAsksTheNearestExistingDirectoryAndCreatesNothing(t *testing.T) {
 }
 
 // What blocks the way to the store is never answered for, and never said to be
-// an ancestor that was probed: a file where a directory should be, a directory
-// that cannot be entered, a link below the anchor (which the store would not
-// walk through, wherever it points), and a path that climbs out of the anchor.
+// an ancestor that was probed: a file where a directory should be, a link below
+// the anchor (which the store would not walk through, wherever it points), and
+// a path that climbs out of the anchor return ErrRefused without wrapping
+// ErrFileSystemUnknown; a directory that cannot be entered or an anchor under a
+// file remains undetermined (ErrFileSystemUnknown).
 func TestAProbeNeverAnswersThroughWhatTheStoreWouldRefuse(t *testing.T) {
 	base := t.TempDir()
 	var typed *UnsupportedFileSystemError
+	refused := func(what string, probe FileSystemProbe, err error) {
+		t.Helper()
+		if err == nil || !errors.Is(err, ErrRefused) || errors.Is(err, ErrFileSystemUnknown) || errors.As(err, &typed) || probe.Ancestor {
+			t.Fatalf("%s: %+v, %v; want ErrRefused without ErrFileSystemUnknown or Ancestor", what, probe, err)
+		}
+	}
 	undetermined := func(what string, probe FileSystemProbe, err error) {
 		t.Helper()
-		if err == nil || !errors.Is(err, ErrFileSystemUnknown) || errors.As(err, &typed) || probe.Ancestor {
-			t.Fatalf("%s: %+v, %v; want could-not-determine, not an ancestor's answer", what, probe, err)
+		if err == nil || !errors.Is(err, ErrFileSystemUnknown) || errors.Is(err, ErrRefused) || errors.As(err, &typed) || probe.Ancestor {
+			t.Fatalf("%s: %+v, %v; want could-not-determine, not a refusal or an ancestor's answer", what, probe, err)
 		}
 	}
 
@@ -438,7 +446,7 @@ func TestAProbeNeverAnswersThroughWhatTheStoreWouldRefuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	probe, err := ProbeSingleLinkFileSystemUnder(base, filepath.Join("file", "artifacts"))
-	undetermined("through a file", probe, err)
+	refused("through a file", probe, err)
 	probe, err = ProbeSingleLinkFileSystemUnder(filepath.Join(base, "file", "anchor"), "artifacts")
 	undetermined("an anchor under a file", probe, err)
 
@@ -450,18 +458,15 @@ func TestAProbeNeverAnswersThroughWhatTheStoreWouldRefuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	probe, err = ProbeSingleLinkFileSystemUnder(base, filepath.Join("state", "artifacts"))
-	undetermined("through a link", probe, err)
-	if !errors.Is(err, ErrRefused) {
-		t.Fatalf("through a link: %v; want the link refused", err)
-	}
+	refused("through a link", probe, err)
 	if err := os.Symlink(filepath.Join(elsewhere, "artifacts"), filepath.Join(base, "artifacts")); err != nil {
 		t.Fatal(err)
 	}
 	probe, err = ProbeSingleLinkFileSystemUnder(base, "artifacts")
-	undetermined("a store that is a link", probe, err)
+	refused("a store that is a link", probe, err)
 
 	probe, err = ProbeSingleLinkFileSystemUnder(base, filepath.Join("..", "artifacts"))
-	undetermined("climbing out of the anchor", probe, err)
+	refused("climbing out of the anchor", probe, err)
 
 	if os.Geteuid() != 0 {
 		locked := filepath.Join(base, "locked")
@@ -471,6 +476,34 @@ func TestAProbeNeverAnswersThroughWhatTheStoreWouldRefuse(t *testing.T) {
 		}
 		probe, err = ProbeSingleLinkFileSystemUnder(base, filepath.Join("locked", "artifacts"))
 		undetermined("through a directory that cannot be entered", probe, err)
+	}
+}
+
+func TestSingleLinkFileSystemAndPublishNormalizeUnsupportedToCannotConfirm(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "doc.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	saved := fileSystemOf
+	t.Cleanup(func() { fileSystemOf = saved })
+	fileSystemOf = func(*os.File) (string, error) {
+		return "", syscall.ENOSYS
+	}
+
+	_, err = ReadFile(root, "doc.txt", ReadOptions{Limit: 64, SingleLink: true})
+	if !errors.Is(err, ErrCannotConfirmSingleLink) || !errors.Is(err, ErrFileSystemUnknown) || errors.Is(err, ErrRefused) {
+		t.Fatalf("ReadFile with unsupported fileSystemOf = %v; want ErrCannotConfirmSingleLink and ErrFileSystemUnknown without ErrRefused", err)
+	}
+
+	err = Publish(root, "new.txt", []byte("data"), PublishOptions{SingleLink: true})
+	if !errors.Is(err, ErrCannotConfirmSingleLink) || !errors.Is(err, ErrFileSystemUnknown) || errors.Is(err, ErrRefused) {
+		t.Fatalf("Publish with unsupported fileSystemOf = %v; want ErrCannotConfirmSingleLink and ErrFileSystemUnknown without ErrRefused", err)
 	}
 }
 

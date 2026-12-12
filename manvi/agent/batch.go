@@ -94,8 +94,8 @@ func decodeStrictArgs(raw []byte, dst any) error {
 	return json.Unmarshal(trimmed, dst, json.RejectUnknownMembers(true))
 }
 
-func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
-	if invalid := l.tools.ValidateCall(tools.BatchToolName, []byte(call.Arguments)); invalid != nil {
+func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call tools.Call) tools.Result {
+	if invalid := l.tools.ValidateCall(tools.BatchToolName, call.Arguments); invalid != nil {
 		return *invalid
 	}
 	var args struct {

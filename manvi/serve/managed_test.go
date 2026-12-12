@@ -929,29 +929,55 @@ func TestManagedFollowEntryDeletedAfterLaunchAndAbandon(t *testing.T) {
 		return m
 	}
 
-	t.Run("deleted after successful activation", func(t *testing.T) {
-		m := armParent(t, nil)
+	t.Run("deleted after factory succeeds", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var m *managedLifecycle
+		m = armParent(t, func(ctx context.Context, o codingagent.Options) (*managedTestSession, error) {
+			close(entered)
+			<-release
+			s := m.fixtureSession(ctx, o)
+			s.withRequest = false
+			s.leaveOpen = false
+			s.config.Thread.ID = o.Resume
+			return s, nil
+		})
 		next := strings.ReplaceAll(strings.ReplaceAll(m.prepare, `"id":"run"`, `"id":"run2"`), `"request_id":"prep"`, `"request_id":"prep2"`)
 		enhancementCall(t, m.client, "runs.prepare", next)
-		prepared, err := m.runner.Prepare(t.Context(), json.RawMessage(`{"id":"run2","request_id":"launch2","expected_revision":1,"parent_run_id":"run"}`))
-		if err != nil {
-			t.Fatal(err)
+		type prepOut struct {
+			prepared ManagedPrepared
+			err      error
+		}
+		prepDone := make(chan prepOut, 1)
+		go func() {
+			p, err := m.runner.Prepare(t.Context(), json.RawMessage(`{"id":"run2","request_id":"launch2","expected_revision":1,"parent_run_id":"run"}`))
+			prepDone <- prepOut{p, err}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("follow-up factory was never reached")
 		}
 		launching, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`))
 		if err != nil || launching.State != "launching" {
-			t.Fatalf("expected state=launching before Activate, got %+v %v", launching, err)
+			t.Fatalf("expected state=launching while factory runs, got %+v %v", launching, err)
 		}
-		if _, err := m.runner.Activate(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":"run2","owner_id":%q,"session_id":%q,"process_id":123,"process_start":"fixture-native-observation"}`, prepared.Owner, prepared.Session))); err != nil {
-			t.Fatal(err)
+		close(release)
+		out := <-prepDone
+		if out.err != nil {
+			t.Fatal(out.err)
 		}
 		m.runner.mu.Lock()
 		_, stillPresent := m.runner.follows["run"]
 		m.runner.mu.Unlock()
 		if stillPresent {
-			t.Fatal("r.follows[\"run\"] was not deleted after successful follow-up activation")
+			t.Fatal("r.follows[\"run\"] was not deleted after factory succeeded")
 		}
 		if status, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`)); err == nil {
-			t.Fatalf("Follow status after launch = %+v, want error instead of lingering state", status)
+			t.Fatalf("Follow status after factory launch = %+v, want error instead of lingering state", status)
+		}
+		if _, err := m.runner.Activate(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":"run2","owner_id":%q,"session_id":%q,"process_id":123,"process_start":"fixture-native-observation"}`, out.prepared.Owner, out.prepared.Session))); err != nil {
+			t.Fatal(err)
 		}
 	})
 

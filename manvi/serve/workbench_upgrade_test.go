@@ -84,7 +84,7 @@ func agedProfile(t *testing.T) (db string, client *store.Client) {
 // an older GitPulse, MCP server or sidecar that still shares the file.
 func TestServeReadOfAnOlderProfileIsATypedRefusalAndLeavesTheProfileUntouched(t *testing.T) {
 	db, client := agedProfile(t)
-	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}},
+	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client, LegacyCRUDProxy: true}}},
 		Request{ID: "list", Op: "work.items.list", Params: json.RawMessage(`{}`)},
 		Request{ID: "get", Op: "work.items.get", Params: json.RawMessage(`{"id":"t"}`)},
 	)
@@ -114,7 +114,7 @@ func TestServeWriteAndTheExplicitOpUpgradeAnOlderProfileAfterABackup(t *testing.
 			} else {
 				request = Request{ID: "upgrade", Op: "work.store.upgrade", Params: json.RawMessage(`{}`)}
 			}
-			responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}}, request)
+			responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client, LegacyCRUDProxy: true}}}, request)
 			if !responses[0].OK {
 				t.Fatalf("%s: %+v", via, responses[0])
 			}

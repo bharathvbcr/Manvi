@@ -152,6 +152,11 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		if valErr != nil {
 			return tools.Errorf("%v", valErr)
 		}
+		if (q.Kind == devmapext.QuerySkeleton || q.Kind == devmapext.QueryPreview) && q.File != "" {
+			if rule := r.readRefusal(q.File); rule != "" {
+				return tools.Errorf("refusing %s on %s: it is withheld by %s%s", q.Kind, q.File, rule, withheldRemedy(rule))
+			}
+		}
 		res, err = runExtendedCodeCLI(ctx, client, q)
 		if err != nil {
 			return unavailable("code graph "+args.Kind, err)
@@ -398,7 +403,7 @@ func runExtendedCodeCLI(ctx context.Context, client *devmap.Client, q devmapext.
 // source), so it is content: an unresolved_namesakes site names its file in
 // source_file. evidence.source shares a name with source and is provenance;
 // resolutionSources below lets it through.
-var sourceKeys = []string{"source", "source_span", "source_indent", "signature", "value", "receiver"}
+var sourceKeys = []string{"source", "source_span", "source_indent", "signature", "value", "receiver", "was"}
 
 // resolutionSources are the values of devmap's ResolutionSource
 // (devmap-resolve model.rs), which an edge's evidence object carries under
