@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -59,9 +60,29 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		if task != nil {
 			taskID = task.ID
 		}
-		refused, err := gate.EvaluateRedirects(args.Command, taskID, task != nil,
-			func(target string) (policy.Decision, error) {
-				return r.deps.Gate.EvaluateWrite(target, task, dc.OpWrite)
+		refused, err := gate.EvaluateRedirectsOpsInRoot(args.Command, r.deps.Root, taskID, task != nil,
+			func(target string, op dc.Operation) (policy.Decision, error) {
+				return r.deps.Gate.EvaluateWrite(target, task, op)
+			},
+			func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
+				hardRules, _, err := flags.EffectiveHardRules(r.deps.Gate.Flags)
+				if err != nil {
+					return policy.Decision{}, err
+				}
+				d := policy.FileGate{
+					Root:       siblingRoot,
+					Subsystems: r.deps.Gate.Subsystems,
+					HardRules:  hardRules,
+					Matcher:    r.deps.Gate.Matcher,
+				}.EvaluateFileChange(target, nil, op, false)
+				if d.Blocked() && d.Severity == policy.Hard {
+					return d, nil
+				}
+				return policy.Decision{
+					Action: policy.Allow,
+					Reason: "Sibling worktree write passed hard rules.",
+					Target: target,
+				}, nil
 			})
 		if err != nil {
 			return unavailable("redirect target policy decision", err)
