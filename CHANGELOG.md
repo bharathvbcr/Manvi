@@ -23,6 +23,79 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- `manvi serve` daemon reliability (`manvi/serve`): consumed armed follow-ups are now deleted immediately after `r.factory` succeeds or fails ambiguously (preventing 128 KiB leaks and lingering `"launching"` state), untaken `r.follows` entries now record `armedAt` and enforce bounded TTL and oldest-first cap eviction, finished jobs now archive compact post-run receipts into a bounded LRU+TTL `r.history` map so `work.runs.managed.continue` retries (including `E_CONTINUE_UNRESOLVED`) and unkept follow-up diagnostics survive unrelated `work.runs.managed.prepare` sweeps without retaining `job.output`, `callbacks`, or `provider` references or blocking `watchIdle`, `work.runs.managed.stop` now consistently returns typed `E_RUN_ENDED` for ended and unknown runs, and `serve.status` additively exposes optional `armed_follows` (omitting message bodies) and `blocked_checkouts` summaries within protocol version 1 (`contracts/serve.ops.schema.json`).
+
+- `serve` assist and enhancement results no longer trust a raw `stop` at the
+  output cap: an answer that used its whole output bound is flagged truncated
+  (and refused where truncation is not allowed), the same rule the OpenAI-
+  compatible stream uses, now shared as `llm.HitOutputCap`.
+
+- A cancelled request no longer keeps serving a stream it already buffered. The
+  transport rechecks the context after the accept callback (so a cancelled
+  attempt is not recorded as accepted), `transport.SSE` can be bound to a
+  context, and the Anthropic, OpenAI-compatible and Gemini decoders report the
+  context's error from `Next` and `Response` instead of draining buffered
+  frames.
+
+- A Gemini interaction that ends `failed` or `cancelled` now keeps the usage
+  it reported, and the stream answers `UsageSoFar`, so a spend-capped run
+  charges what the interaction consumed instead of the worst-case reservation.
+
+- A cold stale-span scan of a session log no longer decodes image payloads:
+  it reads only the call id of each tool result and skips user messages after
+  checking they parse, so a computer-use session's first refresh after an edit
+  stops allocating megabytes of image data.
+- The socket transport no longer puts a JSON encoder's raw error text into the
+  wire message when it cannot serialise an answer; the reason goes to the log
+  and the client gets the same generic E_INTERNAL message the stdio path sends.
+
+- `manvi serve` no longer ignores response write failures. Responses go through
+  one bounded queue (frames and bytes) with a single writer goroutine, so no lock
+  is held across a blocking write; the first write error, or a client that stops
+  reading, aborts the session, cancels its in-flight requests, stops lanes from
+  running queued mutations nobody could be told about, and (on the socket)
+  closes the connection and frees the controller slot at once instead of
+  after the disconnect grace.
+
+- `devcouncil_code` no longer withholds every `skeleton` signature: the skeleton
+  report's `file` now names the path its items are judged by (an object that
+  names no path inherits its enclosing object's, evidence objects excepted, and
+  a pathless payload still fails closed). The extended-kind devmap queries also
+  refuse an index that is not ready, a disabled capability, or a snapshot
+  (database or generation) that changed while the query ran.
+
+- Isolated-worktree sub-agents no longer share the parent's artifact store or
+  MCP manager: both are re-rooted at the worktree (a refused state directory
+  fails the artifact tools closed), the MCP manager is closed with the child,
+  and parent-registered native tools (such as `devcouncil_load_skill` when the
+  worktree has no skills) are no longer merged back into the child's registry.
+
+- The rigor verifier client refuses planned paths containing a line break
+  (they would be split into two patterns), no longer echoes the verifier's raw
+  stdout on a parse failure (byte count only), caps the stderr it does echo at
+  512 bytes on a UTF-8 boundary, and the degradation line names every gate the
+  client owns (`assert_free_test`, `skipped_test` and `substance` were missing).
+
+- The write-impact summary after `devcouncil_write_file`/`patch_file` now carries
+  the index's completeness caveats (`walk_incomplete`, unresolved namesake
+  candidates, index coverage gaps) with or without callers, so a call-blind
+  zero-caller result no longer reads like a clean one.
+
+- TUI background polarity: a light terminal that does not export `COLORFGBG`
+  (Ghostty, Kitty, WezTerm, iTerm2, anything over ssh) was painted with the dark
+  theme. `Terminal.Start` now asks the terminal for its background with an OSC 11
+  query, bounded to 75 ms and sent only when both ends are a tty, colour is on,
+  and neither `MANVI_TUI_THEME` nor `COLORFGBG` already answers; a silent
+  terminal costs that wait and nothing else. A reply that arrives late is
+  discarded by the input decoder instead of reaching the composer as typed
+  text. Salvaged from closed PR #197.
+- TUI Inspector below 116 columns: Ctrl+B and `/inspector` used to report
+  "inspector open" while nothing was drawn. From 28 to 115 columns the
+  Inspector now opens as a centered modal overlay (keys, wheel, click and
+  click-away routed to it, Esc or Ctrl+B closes it), below 28 columns the
+  command refuses with a warning notice, and a resize across 116 columns keeps
+  the tab and scroll and never leaves focus on a drawer that is not drawn.
+  Salvaged from closed PR #189.
 - Compaction planning and server-side overflow checks now project history
   through the same read-only wire filters as request assembly (stripping
   non-replayable reasoning blocks, stale reasoning, and uncarried
@@ -32,6 +105,8 @@ under **Unreleased** in the same commit as the code.
   compaction, KV prefix cache invalidation, and false context-overflow events.
 
 ### Added
+
+- Dedicated approval retry and cumulative intervention budgets in `manvi/workflow` and `manvi/computer`: added optional `Limits.MaxApprovalRetries` (`max_approval_retries,omitempty`, defaulting to `Limits.ObservationAttempts`, validated within `1..5`, narrowable-only by overlays) and `State.ApprovalAttempts` (`approval_attempts,omitempty`). `approval_changed` now increments `ApprovalAttempts` and `Actions`, fails with `action_limit` above `Limits.MaxActions`, pauses and fences the broker with `state_changed` at the approval retry cap while permitting operator `resume` after reconciliation, and `computer.Run` enforces `Limits.InterventionSeconds` cumulatively across repeated `AwaitingApproval`/`Paused` entries on the same step until `StepIndex` advances.
 
 - PR orchestration plane (`pr.sync`, `pr.cluster`, `pr.plan`, `pr.execute`) in `manvi serve` and matching native tools (`devcouncil_pr_sync`, `devcouncil_pr_cluster`, `devcouncil_pr_plan`, `devcouncil_pr_execute`). Read-only and dry-run operations delegate locally to `waylode-worktree pr --json`; `pr.execute` / `devcouncil_pr_execute` fail closed unless a verified `plan_hash` and either an explicit `approval_receipt` or an approved `work.decisions` `decision_id` are supplied.
 - `docs/04-visual-architecture-guide.html`: added WCAG 2.2 Level AAA (>= 7:1) high-contrast light and dark theme layers driven by `@media (prefers-contrast: more)` and a persistent header contrast toggle (`toggleContrast()` with `aria-pressed` and `localStorage` fallback), explicit accessible inline link styling, `@media (forced-colors: active)` support for Windows High Contrast Mode, and baseline Level AA contrast token fixes across default light and dark themes.

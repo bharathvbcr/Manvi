@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,6 +117,23 @@ func TestWorkbenchHostProtocolReachesTheRealPersistentStore(t *testing.T) {
 			t.Fatalf("removed CRUD proxy work.%s was not refused with %s: %+v", method, ErrBadRequest, r)
 		}
 	}
+}
+
+func TestWorkbenchRegistrationIsDecoupledFromStoreWorkbenchMethods(t *testing.T) {
+	// Verify structurally that workbench.go does not call store.WorkbenchMethods(),
+	// so adding a method to DevCouncil's store.WorkbenchMethods() can never alter
+	// hello.ops.
+	file, err := parser.ParseFile(token.NewFileSet(), "workbench.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if ok && sel.Sel.Name == "WorkbenchMethods" {
+			t.Errorf("workbench.go must not reference WorkbenchMethods(); board CRUD does not cross manvi serve")
+		}
+		return true
+	})
 }
 
 func TestWorkbenchRequiresAnExplicitHostModule(t *testing.T) {

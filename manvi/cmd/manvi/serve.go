@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -30,6 +31,7 @@ const serveUsage = `manvi serve — expose the harness's planes to a host proces
 Usage:
   manvi serve [--posture host|devcouncil] [--workbench-db /absolute/profile.sqlite]
   manvi serve --listen /absolute/dir/serve.sock [--idle-exit 5m] [--posture ...] [--workbench-db ...]
+  manvi serve --attach /absolute/dir/serve.sock
 
 Speaks NDJSON on stdin/stdout: one JSON request object per line in, one
 response object per line out, correlated by the caller's "id". Diagnostics go
@@ -94,9 +96,23 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	workbenchDB := ""
 	// The socket flags are taken out first, so the loop below reads exactly the
 	// arguments it always has.
-	listenPath, idleExit, args, err := takeSocketFlags(args)
+	listenPath, attachPath, idleExit, args, err := takeSocketFlags(args)
 	if err != nil {
 		return err
+	}
+	if attachPath != "" {
+		if len(args) > 0 {
+			for _, arg := range args {
+				if arg == "-h" || arg == "--help" || arg == "help" {
+					_, _ = fmt.Fprint(out, serveUsage)
+					return nil
+				}
+			}
+			return fmt.Errorf("--attach cannot be combined with %q", args[0])
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return attachToSocket(ctx, notes, attachPath, os.Stdin, out)
 	}
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -203,6 +219,54 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
 	var verify *serve.VerifyRunner
+	managedFactory := func(ctx context.Context, options codingagent.Options) (serve.ManagedSession, error) {
+		// Routed on the stored run's provider. Returning a typed-nil
+		// session on error would let the runner dereference it, so each
+		// branch returns an untyped nil explicitly.
+		switch options.Provider {
+		case "codex":
+			options.Program = toolBinary("MANVI_CODEX_BINARY", "codex")
+			if len(options.McpServers) == 0 {
+				options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
+			}
+			session, err := codingagent.StartCodex(ctx, options)
+			if err != nil {
+				return nil, err
+			}
+			return session, nil
+		case "claude":
+			options.Program = managedAgentBinary("MANVI_CLAUDE_BINARY", "claude")
+			if len(options.McpServers) == 0 {
+				options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
+			}
+			// Started without this process's provider keys, budget or no
+			// budget: it runs on the CLI's own login. See childenv.
+			session, err := codingagent.StartClaude(ctx, options)
+			if err != nil {
+				return nil, err
+			}
+			return session, nil
+		case "agy":
+			options.Program = managedAgentBinary("MANVI_AGY_BINARY", "agy")
+			if len(options.McpServers) == 0 {
+				options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
+			}
+			session, err := codingagent.StartAgy(ctx, options)
+			if err != nil {
+				return nil, err
+			}
+			return session, nil
+		case "manvi":
+			options.Program = toolBinary("MANVI_BIN", "manvi")
+			session, err := codingagent.StartManvi(ctx, options)
+			if err != nil {
+				return nil, err
+			}
+			return session, nil
+		default:
+			return nil, fmt.Errorf("no managed adapter for provider %q", options.Provider)
+		}
+	}
 	if workbenchDB != "" {
 		client = store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
 		defer client.Close()
@@ -240,47 +304,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err != nil {
 			return err
 		}
-		managed, err = serve.NewManagedRunner(client, func(ctx context.Context, options codingagent.Options) (serve.ManagedSession, error) {
-			// Routed on the stored run's provider. Returning a typed-nil
-			// session on error would let the runner dereference it, so each
-			// branch returns an untyped nil explicitly.
-			switch options.Provider {
-			case "codex":
-				options.Program = toolBinary("MANVI_CODEX_BINARY", "codex")
-				if len(options.McpServers) == 0 {
-					options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
-				}
-				session, err := codingagent.StartCodex(ctx, options)
-				if err != nil {
-					return nil, err
-				}
-				return session, nil
-			case "claude":
-				options.Program = managedAgentBinary("MANVI_CLAUDE_BINARY", "claude")
-				if len(options.McpServers) == 0 {
-					options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
-				}
-				// Started without this process's provider keys, budget or no
-				// budget: it runs on the CLI's own login. See childenv.
-				session, err := codingagent.StartClaude(ctx, options)
-				if err != nil {
-					return nil, err
-				}
-				return session, nil
-			case "agy":
-				options.Program = managedAgentBinary("MANVI_AGY_BINARY", "agy")
-				if len(options.McpServers) == 0 {
-					options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
-				}
-				session, err := codingagent.StartAgy(ctx, options)
-				if err != nil {
-					return nil, err
-				}
-				return session, nil
-			default:
-				return nil, fmt.Errorf("no managed adapter for provider %q", options.Provider)
-			}
-		}, func(err error) string { return scrubber.Clean(err.Error()) })
+		managed, err = serve.NewManagedRunner(client, managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })
 		if err != nil {
 			return err
 		}
@@ -315,6 +339,13 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			return err
 		}
 		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Devmap: forRoot, Scan: scan, Verify: verify})
+	} else if listenPath != "" {
+		scrubber := newArmedScrubber(nil)
+		managed, err = serve.NewMaviManagedRunner(managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })
+		if err != nil {
+			return err
+		}
+		modules = append(modules, serve.MaviModule{Managed: managed})
 	}
 	options := serve.Options{
 		HardRules:       hardRules,
@@ -378,11 +409,9 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	return err
 }
 
-// takeSocketFlags removes --listen and --idle-exit, with their values, from args
-// and returns them with the arguments that are left. An empty path means stdio.
-// The idle period is the default unless given; giving it without --listen is
-// refused, since a stdio server ends when its host closes stdin.
-func takeSocketFlags(args []string) (path string, idle time.Duration, rest []string, err error) {
+// takeSocketFlags removes --listen, --attach, and --idle-exit, with their
+// values, from args and returns them with the arguments that are left.
+func takeSocketFlags(args []string) (listenPath, attachPath string, idle time.Duration, rest []string, err error) {
 	idle = defaultServeIdleExit
 	idleSet := false
 	rest = make([]string, 0, len(args))
@@ -394,7 +423,7 @@ func takeSocketFlags(args []string) (path string, idle time.Duration, rest []str
 		}
 		var value string
 		switch arg {
-		case "--listen", "--idle-exit":
+		case "--listen", "--attach", "--idle-exit":
 			if i+1 < len(args) {
 				value = args[i+1]
 			}
@@ -404,28 +433,89 @@ func takeSocketFlags(args []string) (path string, idle time.Duration, rest []str
 		}
 		skip = true
 		if arg == "--listen" {
-			if path != "" {
-				return "", 0, nil, fmt.Errorf("--listen must be supplied only once")
+			if listenPath != "" {
+				return "", "", 0, nil, fmt.Errorf("--listen must be supplied only once")
 			}
 			if !filepath.IsAbs(value) || strings.ContainsRune(value, '\x00') {
-				return "", 0, nil, fmt.Errorf("--listen needs an absolute socket path")
+				return "", "", 0, nil, fmt.Errorf("--listen needs an absolute socket path")
 			}
-			path = filepath.Clean(value)
+			listenPath = filepath.Clean(value)
+			continue
+		}
+		if arg == "--attach" {
+			if attachPath != "" {
+				return "", "", 0, nil, fmt.Errorf("--attach must be supplied only once")
+			}
+			if !filepath.IsAbs(value) || strings.ContainsRune(value, '\x00') {
+				return "", "", 0, nil, fmt.Errorf("--attach needs an absolute socket path")
+			}
+			attachPath = filepath.Clean(value)
 			continue
 		}
 		if idleSet {
-			return "", 0, nil, fmt.Errorf("--idle-exit must be supplied only once")
+			return "", "", 0, nil, fmt.Errorf("--idle-exit must be supplied only once")
 		}
 		d, parseErr := time.ParseDuration(value)
 		if parseErr != nil || d <= 0 || d > serve.MaxIdleExit {
-			return "", 0, nil, fmt.Errorf("--idle-exit needs a duration between 1ns and %s such as 90s or 5m, not %q", serve.MaxIdleExit, value)
+			return "", "", 0, nil, fmt.Errorf("--idle-exit needs a duration between 1ns and %s such as 90s or 5m, not %q", serve.MaxIdleExit, value)
 		}
 		idle, idleSet = d, true
 	}
-	if idleSet && path == "" {
-		return "", 0, nil, fmt.Errorf("--idle-exit applies to --listen: a stdio server ends when its host closes stdin")
+	if listenPath != "" && attachPath != "" {
+		return "", "", 0, nil, fmt.Errorf("--listen and --attach cannot be used together")
 	}
-	return path, idle, rest, nil
+	if idleSet && listenPath == "" {
+		return "", "", 0, nil, fmt.Errorf("--idle-exit applies to --listen: a stdio server ends when its host closes stdin")
+	}
+	return listenPath, attachPath, idle, rest, nil
+}
+
+// attachToSocket bridges stdin/stdout NDJSON to an existing `manvi serve --listen`
+// Unix socket. Used as a stdio-to-socket fallback when SSH stream-local
+// forwarding (`ssh -L`) is disabled on the host.
+func attachToSocket(ctx context.Context, notes io.Writer, path string, in io.Reader, out io.Writer) error {
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	rawConn, err := dialer.DialContext(ctx, "unix", path)
+	if err != nil {
+		return fmt.Errorf("attach to %s: %w", path, err)
+	}
+	conn, ok := rawConn.(*net.UnixConn)
+	if !ok {
+		_ = rawConn.Close()
+		return fmt.Errorf("attach to %s: expected unix socket connection", path)
+	}
+	defer func() { _ = conn.Close() }()
+
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+	defer close(done)
+
+	inDone := make(chan error, 1)
+	go func() {
+		_, copyErr := io.Copy(conn, in)
+		_ = conn.CloseWrite()
+		inDone <- copyErr
+	}()
+
+	_, outErr := io.Copy(out, conn)
+	if outErr != nil && ctx.Err() == nil && !errors.Is(outErr, net.ErrClosed) {
+		_, _ = fmt.Fprintf(notes, "manvi serve --attach: read error: %v\n", outErr)
+		return outErr
+	}
+	select {
+	case inErr := <-inDone:
+		if inErr != nil && ctx.Err() == nil && !errors.Is(inErr, net.ErrClosed) {
+			return inErr
+		}
+	case <-time.After(2 * time.Second):
+	}
+	return nil
 }
 
 // defaultServeIdleExit is how long a socket-served process with no client and no

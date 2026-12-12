@@ -280,8 +280,15 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 			SourceFile   string `json:"source_file"`
 			SourceSymbol string `json:"source_symbol"`
 		} `json:"items"`
-		Truncated  bool           `json:"truncated"`
-		Resolution jsontext.Value `json:"resolution"`
+		Truncated           bool           `json:"truncated"`
+		Resolution          jsontext.Value `json:"resolution"`
+		WalkIncomplete      string         `json:"walk_incomplete"`
+		UnresolvedNamesakes *struct {
+			Sites           []jsontext.Value `json:"sites"`
+			SitesOmitted    int              `json:"sites_omitted"`
+			NamesNotChecked int              `json:"names_not_checked"`
+			Truncated       bool             `json:"truncated"`
+		} `json:"unresolved_namesakes"`
 	}
 	if err := json.Unmarshal(res.Data, &answer); err != nil {
 		return fmt.Sprintf("impact check did not run: the answer was unreadable (%s). Callers of %s are unknown.",
@@ -291,6 +298,34 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 		return fmt.Sprintf("impact (index generation %d): %s is not in the index yet, so its callers are unknown.%s",
 			generation, target, stale), generation
 	}
+	var caveats []string
+	if answer.WalkIncomplete != "" {
+		caveats = append(caveats, "walk incomplete: "+clipLine(answer.WalkIncomplete, 140))
+	}
+	if ns := answer.UnresolvedNamesakes; ns != nil {
+		totalSites := len(ns.Sites) + ns.SitesOmitted
+		if totalSites > 0 || ns.NamesNotChecked > 0 || ns.Truncated {
+			msg := fmt.Sprintf("%d unresolved namesake candidate(s)", totalSites)
+			if ns.NamesNotChecked > 0 || ns.Truncated {
+				msg += " (partial)"
+			}
+			caveats = append(caveats, msg)
+		}
+	}
+	if len(res.Index.CoverageGaps) > 0 {
+		keys := make([]string, 0, len(res.Index.CoverageGaps))
+		for k := range res.Index.CoverageGaps {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		caveats = append(caveats, "index coverage gaps: "+strings.Join(keys, ", "))
+	}
+	caveatSuffix := ""
+	if len(caveats) > 0 {
+		caveatSuffix = " Caveats: " + strings.Join(caveats, "; ") + "."
+	}
+	tail := stale + caveatSuffix
+
 	seen := map[string]bool{}
 	var callers []string
 	for _, item := range answer.Items {
@@ -302,8 +337,9 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 	}
 	sort.Strings(callers)
 	if len(callers) == 0 {
-		return fmt.Sprintf("impact (index generation %d): no callers of %s outside it in the index%s.%s",
-			generation, target, truncatedNote(answer.Truncated), stale), generation
+		line := fmt.Sprintf("impact (index generation %d): no callers of %s outside it in the index%s.",
+			generation, target, truncatedNote(answer.Truncated))
+		return clipLine(line+tail, writeImpactMaxBytes), generation
 	}
 	shown := callers
 	if len(shown) > writeImpactCallers {
@@ -314,7 +350,11 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 	if len(shown) < len(callers) {
 		line += fmt.Sprintf(" and %d more", len(callers)-len(shown))
 	}
-	return clipLine(line, writeImpactMaxBytes-len(stale)) + "." + stale, generation
+	budget := writeImpactMaxBytes - len(tail)
+	if budget < 80 {
+		return clipLine(line+"."+tail, writeImpactMaxBytes), generation
+	}
+	return clipLine(line, budget) + "." + tail, generation
 }
 
 func truncatedNote(truncated bool) string {

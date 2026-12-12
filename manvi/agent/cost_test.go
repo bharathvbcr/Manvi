@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -517,5 +518,129 @@ func TestStreamFailingBeforePromptTokensStillWritesNoResponse(t *testing.T) {
 	ends := stepEnds(t, h)
 	if len(ends) != 1 || ends[0] != (session.StepEndData{NoResponse: true}) {
 		t.Errorf("step/end = %+v, want single StepEndData{NoResponse: true}", ends)
+	}
+}
+
+// TestSettledUsageRecordedWhenDeepNestedAssistantMessageRejected verifies that
+// a settled response whose session.AssistantMessage append is rejected by the
+// privacy nesting limit (depth > 128) still records accurate Outcome totals and
+// a StepEnd with NoResponse: false across priced, unpriced, and zero-usage
+// steps, without appending orphan ToolResult events.
+func TestSettledUsageRecordedWhenDeepNestedAssistantMessageRejected(t *testing.T) {
+	const depth = 130
+	deepArgs := json.RawMessage(strings.Repeat(`{"a":`, depth) + `1` + strings.Repeat(`}`, depth))
+	settled := llm.Usage{InputTokens: 180, OutputTokens: 35, CacheReadTokens: 25, CacheWriteTokens: 10}
+	priceOK := func(u llm.Usage) (int64, error) {
+		return int64(u.InputTokens)*10 + int64(u.OutputTokens)*20, nil
+	}
+	priceErr := func(llm.Usage) (int64, error) {
+		return 0, errors.New("model not in price table")
+	}
+
+	tests := []struct {
+		name         string
+		usage        llm.Usage
+		price        func(llm.Usage) (int64, error)
+		wantCost     int64
+		wantUnpriced int
+		wantPriced   bool
+	}{
+		{
+			name:         "priced step",
+			usage:        settled,
+			price:        priceOK,
+			wantCost:     180*10 + 35*20,
+			wantUnpriced: 0,
+			wantPriced:   true,
+		},
+		{
+			name:         "unpriced step without price table",
+			usage:        settled,
+			price:        nil,
+			wantCost:     0,
+			wantUnpriced: 1,
+			wantPriced:   false,
+		},
+		{
+			name:         "unpriced step when pricer fails",
+			usage:        settled,
+			price:        priceErr,
+			wantCost:     0,
+			wantUnpriced: 1,
+			wantPriced:   false,
+		},
+		{
+			name:         "zero-usage settled step without price table",
+			usage:        llm.Usage{},
+			price:        nil,
+			wantCost:     0,
+			wantUnpriced: 1,
+			wantPriced:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := &stubStream{
+				response: llm.Response{
+					Message: llm.Message{
+						Role: llm.RoleAssistant,
+						Content: []llm.ContentBlock{
+							llm.ToolCallBlock{ID: "c1", Name: "read", Arguments: deepArgs},
+						},
+					},
+					StopReason: llm.StopToolUse,
+					Usage:      tc.usage,
+				},
+			}
+			h := build(t, nil, func(c *Config) {
+				c.Provider = &stubStreamProvider{stream: stream}
+				c.Price = tc.price
+			})
+			out, err := h.loop.Run(context.Background(), userMsg("go"))
+			if err == nil {
+				t.Fatal("expected deep JSON nesting append error, got nil")
+			}
+			if !strings.Contains(err.Error(), "payload nesting exceeds 128") {
+				t.Fatalf("Run error = %v, want payload nesting limit error", err)
+			}
+			if out.Usage != tc.usage {
+				t.Errorf("out.Usage = %+v, want %+v", out.Usage, tc.usage)
+			}
+			if out.CostNanoUSD != tc.wantCost || out.UnpricedSteps != tc.wantUnpriced {
+				t.Errorf("out.CostNanoUSD = %d (unpriced=%d), want %d (unpriced=%d)",
+					out.CostNanoUSD, out.UnpricedSteps, tc.wantCost, tc.wantUnpriced)
+			}
+			if out.Steps != 0 || len(out.Final.Content) != 0 {
+				t.Errorf("out.Steps = %d, out.Final = %+v; want 0 and empty when AssistantMessage append fails",
+					out.Steps, out.Final)
+			}
+
+			for _, ev := range h.log.Events() {
+				if ev.Type == session.AssistantMessage {
+					t.Errorf("unexpected AssistantMessage event %d in log after rejected append", ev.Seq)
+				}
+				if ev.Type == session.ToolResult {
+					t.Errorf("unexpected orphan ToolResult event %d in log after rejected AssistantMessage append", ev.Seq)
+				}
+			}
+
+			ends := stepEnds(t, h)
+			if len(ends) != 1 {
+				t.Fatalf("got %d step/end events, want 1", len(ends))
+			}
+			wantEnd := session.StepEndData{
+				Usage:                tc.usage,
+				CostNanoUSD:          tc.wantCost,
+				Priced:               tc.wantPriced,
+				NoResponse:           false,
+				EstimatedInputTokens: ends[0].EstimatedInputTokens,
+				Provider:             "stub",
+				Model:                "test-model",
+			}
+			if ends[0] != wantEnd {
+				t.Errorf("step/end = %+v, want %+v", ends[0], wantEnd)
+			}
+		})
 	}
 }

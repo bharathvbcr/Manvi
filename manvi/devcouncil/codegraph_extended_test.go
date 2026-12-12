@@ -114,3 +114,74 @@ func TestExtendedCodeArgsValidatesAndBuildsAll9ExtendedKinds(t *testing.T) {
 		})
 	}
 }
+
+func TestWithholdGraphSourcesSkeletonInheritance(t *testing.T) {
+	t.Run("readable parent file preserves child signatures", func(t *testing.T) {
+		raw := []byte(`{"file":"src/auth.go","presence":"Indexed","items":[{"qualified_name":"auth.Login","kind":"Function","start_line":1,"end_line":10,"signature":"func Login(user string) error"}],"shown":1,"total":1,"truncated":false}`)
+		out, withheld, err := withholdGraphSources(raw, refuseSecretsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withheld.total() != 0 {
+			t.Errorf("withheld = %+v, want 0: %s", withheld, out)
+		}
+		if !strings.Contains(string(out), `"signature":"func Login(user string) error"`) {
+			t.Errorf("readable skeleton signature was stripped: %s", out)
+		}
+	})
+
+	t.Run("refused parent file withholds child signatures", func(t *testing.T) {
+		raw := []byte(`{"file":"secrets/auth.go","presence":"Indexed","items":[{"qualified_name":"auth.Secret","kind":"Function","start_line":1,"end_line":10,"signature":"func Secret() string"}],"shown":1,"total":1,"truncated":false}`)
+		out, withheld, err := withholdGraphSources(raw, refuseSecretsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withheld.excerpts != 1 {
+			t.Errorf("withheld.excerpts = %d, want 1: %s", withheld.excerpts, out)
+		}
+		if strings.Contains(string(out), "func Secret()") {
+			t.Errorf("refused skeleton signature leaked: %s", out)
+		}
+		if !strings.Contains(string(out), `"withheld":"path.secret_read"`) {
+			t.Errorf("expected refusal marker in output: %s", out)
+		}
+	})
+
+	t.Run("pathless skeleton fails closed", func(t *testing.T) {
+		raw := []byte(`{"presence":"Indexed","items":[{"qualified_name":"auth.Unknown","signature":"func Unknown()"}]}`)
+		out, withheld, err := withholdGraphSources(raw, refuseSecretsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withheld.excerpts != 1 {
+			t.Errorf("withheld.excerpts = %d, want 1: %s", withheld.excerpts, out)
+		}
+		if strings.Contains(string(out), "func Unknown()") {
+			t.Errorf("pathless signature leaked: %s", out)
+		}
+		if !strings.Contains(string(out), `"withheld":"source not attributable to a file"`) {
+			t.Errorf("expected unattributable marker in output: %s", out)
+		}
+	})
+
+	t.Run("child path overrides readable parent path for itself and descendants", func(t *testing.T) {
+		raw := []byte(`{"file":"src/public.go","items":[` +
+			`{"qualified_name":"pub.OK","signature":"func OK()"},` +
+			`{"file_path":"secrets/vault.go","signature":"func Vault()","nested":{"signature":"func NestedSecret()"}}` +
+			`]}`)
+		out, withheld, err := withholdGraphSources(raw, refuseSecretsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withheld.excerpts != 2 {
+			t.Errorf("withheld.excerpts = %d, want 2: %s", withheld.excerpts, out)
+		}
+		text := string(out)
+		if !strings.Contains(text, `"signature":"func OK()"`) {
+			t.Errorf("readable sibling signature was stripped: %s", text)
+		}
+		if strings.Contains(text, "func Vault()") || strings.Contains(text, "func NestedSecret()") {
+			t.Errorf("refused child or descendant signature leaked: %s", text)
+		}
+	})
+}

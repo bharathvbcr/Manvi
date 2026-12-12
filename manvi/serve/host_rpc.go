@@ -150,15 +150,10 @@ func (s *Server) writeHostRequest(req Request) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, err := s.out.Write(encoded); err != nil {
-		return err
+	if !s.writeFrame(encoded) {
+		return errStreamClosed
 	}
-	if err := s.out.WriteByte('\n'); err != nil {
-		return err
-	}
-	return s.out.Flush()
+	return nil
 }
 
 func (s *Server) deliverHostResponse(resp Response) {

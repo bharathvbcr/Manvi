@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 func TestCapabilityAndValidation(t *testing.T) {
@@ -114,5 +117,204 @@ func TestStreamWithSigV4AndEventStream(t *testing.T) {
 	}
 	if resp.Usage.InputTokens != 12 || resp.Usage.OutputTokens != 4 {
 		t.Fatalf("unexpected usage: %+v", resp.Usage)
+	}
+}
+
+func TestAdapterSatisfiesAttemptGatedAndPricer(t *testing.T) {
+	adapter := New(Config{Region: "us-east-1"}, nil)
+
+	var gated transport.AttemptGatedProvider = adapter
+	if !gated.AttemptGateSupported() {
+		t.Fatal("AttemptGateSupported() = false, want true")
+	}
+
+	var pricer budget.Pricer = adapter
+	for _, model := range []string{
+		"anthropic.claude-3-7-sonnet-20250219-v1:0",
+		"us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+		"eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
+		"apac.anthropic.claude-3-7-sonnet-20250219-v1:0",
+		"anthropic.claude-3-5-sonnet-20241022-v2:0",
+		"us.anthropic.claude-3-5-haiku-20241022-v1:0",
+	} {
+		p, ok := pricer.PriceOf(model)
+		if !ok {
+			t.Fatalf("PriceOf(%q) = false, want true", model)
+		}
+		if p.Rates.Input <= 0 || p.Rates.Output <= 0 {
+			t.Fatalf("PriceOf(%q) returned non-positive rates: %+v", model, p)
+		}
+	}
+
+	// Unknown Bedrock models must fail closed (return false).
+	if _, ok := pricer.PriceOf("anthropic.claude-unknown-99-v1:0"); ok {
+		t.Fatal("PriceOf(unknown) = true, want false (fail closed)")
+	}
+	if _, ok := pricer.PriceOf("us.meta.llama3-70b-instruct-v1:0"); ok {
+		t.Fatal("PriceOf(unpriced non-Claude model) = true, want false (fail closed)")
+	}
+}
+
+func TestEventStreamCacheTokensAndWholePrompt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		events := []string{
+			`{"type":"message_start","message":{"usage":{"input_tokens":50,"cache_read_input_tokens":900,"cache_creation_input_tokens":150,"output_tokens":0}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cached"}}`,
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+			`{"type":"message_stop"}`,
+		}
+		for _, ev := range events {
+			env, _ := json.Marshal(map[string]string{
+				"bytes": base64.StdEncoding.EncodeToString([]byte(ev)),
+			})
+			_, _ = w.Write(encodeEventStreamFrame(env))
+		}
+	}))
+	defer srv.Close()
+
+	adapter := New(Config{
+		Region:          "us-east-1",
+		Endpoint:        srv.URL,
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "secret-example-key",
+		HTTPClient:      srv.Client(),
+	}, nil)
+
+	stream, err := adapter.Stream(context.Background(), llm.Request{
+		Model: "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		if _, err := stream.Next(); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("Response failed: %v", err)
+	}
+	// Whole prompt = 50 uncached + 900 cache read + 150 cache write = 1100.
+	if resp.Usage.InputTokens != 1100 || resp.Usage.CacheReadTokens != 900 || resp.Usage.CacheWriteTokens != 150 || resp.Usage.OutputTokens != 20 {
+		t.Fatalf("unexpected usage: %+v", resp.Usage)
+	}
+	p, ok := adapter.PriceOf("us.anthropic.claude-3-7-sonnet-20250219-v1:0")
+	if !ok {
+		t.Fatal("missing price")
+	}
+	charge, err := p.Charge(resp.Usage)
+	if err != nil {
+		t.Fatalf("Charge failed: %v", err)
+	}
+	// 50*3000 + 900*300 + 150*3750 + 20*15000 = 150000 + 270000 + 562500 + 300000 = 1282500
+	if charge != 1_282_500 {
+		t.Fatalf("Charge = %d, want 1282500", charge)
+	}
+}
+
+func TestStreamAttemptGateAndSigV4ResignOnRetry(t *testing.T) {
+	var attempts atomic.Int32
+	var seenDates []string
+	var seenAuths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		seenDates = append(seenDates, r.Header.Get("X-Amz-Date"))
+		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"message":"transient overload"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		events := []string{
+			`{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
+			`{"type":"message_stop"}`,
+		}
+		for _, ev := range events {
+			env, _ := json.Marshal(map[string]string{
+				"bytes": base64.StdEncoding.EncodeToString([]byte(ev)),
+			})
+			_, _ = w.Write(encodeEventStreamFrame(env))
+		}
+	}))
+	defer srv.Close()
+
+	var clockTick atomic.Int32
+	baseTime := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	adapter := New(Config{
+		Region:          "us-east-1",
+		Endpoint:        srv.URL,
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "secret-example-key",
+		HTTPClient:      srv.Client(),
+		Now: func() time.Time {
+			step := clockTick.Add(1)
+			return baseTime.Add(time.Duration(step) * time.Minute)
+		},
+	}, nil)
+	adapter.client.Retry = transport.RetryPolicy{
+		MaxAttempts: 2,
+		BaseDelay:   time.Millisecond,
+		MaxDelay:    time.Millisecond,
+	}
+
+	var gatedAttempts []int
+	ctx := transport.WithAttemptGate(context.Background(), func(_ context.Context, info transport.AttemptInfo) (func(transport.AttemptResult) error, error) {
+		gatedAttempts = append(gatedAttempts, info.Number)
+		return func(transport.AttemptResult) error { return nil }, nil
+	})
+
+	stream, err := adapter.Stream(ctx, llm.Request{
+		Model: DefaultModel,
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "retry me"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	_ = stream.Close()
+
+	if len(gatedAttempts) != 2 || gatedAttempts[0] != 1 || gatedAttempts[1] != 2 {
+		t.Fatalf("gatedAttempts = %v, want [1 2]", gatedAttempts)
+	}
+	if len(seenDates) != 2 || seenDates[0] == seenDates[1] {
+		t.Fatalf("expected fresh X-Amz-Date on retry, got %v", seenDates)
+	}
+	if len(seenAuths) != 2 || seenAuths[0] == seenAuths[1] {
+		t.Fatalf("expected fresh SigV4 Authorization on retry, got %v", seenAuths)
+	}
+}
+
+func TestBedrockBudgetProviderFailClosedUnknownModel(t *testing.T) {
+	adapter := New(Config{
+		Region:          "us-east-1",
+		Endpoint:        "http://127.0.0.1:1",
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "secret-example-key",
+	}, nil)
+	ledger, err := budget.Open(context.Background(), t.TempDir()+"/ledger.json", 5_000_000_000)
+	if err != nil {
+		t.Fatalf("budget.Open: %v", err)
+	}
+	metered := &budget.Provider{Inner: adapter, Ledger: ledger}
+	_, err = metered.Stream(context.Background(), llm.Request{
+		Model: "anthropic.claude-unpriced-99-v1:0",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "no price") {
+		t.Fatalf("expected fail-closed no price error, got %v", err)
 	}
 }

@@ -254,6 +254,11 @@ type Client struct {
 	// so a credential can be refreshed between attempts rather than captured
 	// once at construction.
 	Header func() (http.Header, error)
+	// SignRequest, when set, runs on every HTTP attempt (including retries)
+	// after Header is applied and before the request is sent. Providers that
+	// sign the full request per attempt (such as AWS SigV4) use this so retries
+	// never reuse expired signatures.
+	SignRequest func(req *http.Request, payload []byte) error
 	// RequestIDHeader names the response header carrying the provider's trace
 	// id, so failures are reportable to that provider's support.
 	RequestIDHeader string
@@ -799,6 +804,16 @@ func (c *Client) attempt(ctx context.Context, method, path string, payload []byt
 			req.Header.Add(key, value)
 		}
 	}
+	if c.SignRequest != nil {
+		if err := c.SignRequest(req, payload); err != nil {
+			return nil, &Error{
+				Provider:  c.Provider,
+				permanent: true,
+				notSent:   true,
+				Err:       fmt.Errorf("signing request: %w", err),
+			}
+		}
+	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, &Error{Provider: c.Provider, Err: err, cancelled: true, notSent: true}
@@ -879,6 +894,9 @@ type Event struct {
 // and put the type inside the JSON, and some terminate with a literal
 // "[DONE]" sentinel while others just close the stream.
 type SSE struct {
+	// ctx, when bound with WithContext, ends the stream the moment it is done,
+	// even while complete events are still buffered.
+	ctx    context.Context
 	reader *bufio.Reader
 	closer io.Closer
 	// Done is the sentinel payload that terminates the stream, e.g. "[DONE]".
@@ -1325,6 +1343,14 @@ func NewSSE(body io.ReadCloser, done string) *SSE {
 	return s
 }
 
+// WithContext binds ctx to the stream: once it is done, Next reports its error
+// instead of draining what was already buffered. A nil ctx leaves the stream
+// unbound. Call it before the first Next.
+func (s *SSE) WithContext(ctx context.Context) *SSE {
+	s.ctx = ctx
+	return s
+}
+
 // sseReaderSize is the read buffer behind every stream. See NewSSE.
 const sseReaderSize = 1 << 20
 
@@ -1512,6 +1538,13 @@ func (s *SSE) isDone(data []byte) bool {
 func (s *SSE) Next() (Event, error) {
 	if s.err != nil {
 		return Event{}, s.err
+	}
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			s.err = err
+			s.release()
+			return Event{}, err
+		}
 	}
 	event, err := s.next()
 	if s.err != nil {
@@ -1822,6 +1855,22 @@ func (c *Client) PostStream(
 			}
 			accepted, rejected := accept(resp)
 			if rejected == nil {
+				// The caller may have given up while accept read the response.
+				// Handing back a stream for a context that is already done would
+				// record the attempt as accepted and leave the cancellation to
+				// the first read.
+				if err := ctx.Err(); err != nil {
+					if accepted.Body != nil {
+						_ = accepted.Body.Close()
+					} else {
+						_ = resp.Body.Close()
+					}
+					failure = &Error{Provider: c.Provider, Attempts: attempt, Err: err, cancelled: true}
+					if accErr := c.finishAttempt(finish, resp, failure, attempt); accErr != nil {
+						return nil, accErr
+					}
+					return nil, failure
+				}
 				if err := c.finishAttempt(finish, resp, nil, attempt); err != nil {
 					if accepted.Body != nil {
 						_ = accepted.Body.Close()

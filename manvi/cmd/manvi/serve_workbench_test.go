@@ -511,3 +511,21 @@ func TestServeAutomaticEnhancementNeedsAnExplicitModel(t *testing.T) {
 		})
 	}
 }
+
+func TestServeWorkbenchOmitsRemovedCRUDProxies(t *testing.T) {
+	host := startServeHost(t)
+	helloRaw := host.request(serve.OpHello, `{"protocol":1}`)
+	if strings.Contains(string(helloRaw), `"work.items.list"`) || strings.Contains(string(helloRaw), `"work.items.put"`) {
+		t.Fatalf("manvi serve --workbench-db advertised removed CRUD ops: %s", helloRaw)
+	}
+	refused := host.call("work.items.list", `{}`)
+	if refused.OK || refused.Error == nil || refused.Error.Code != serve.ErrBadRequest {
+		t.Fatalf("manvi serve did not refuse work.items.list: %+v", refused)
+	}
+	if err := host.stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := host.wait(); err != nil {
+		t.Fatalf("CLI shutdown: %v; stderr: %s", err, host.stderr.String())
+	}
+}

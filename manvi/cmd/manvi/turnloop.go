@@ -49,6 +49,7 @@ type turnDeps struct {
 	systemPrompt    string
 	coreToolsOnly   bool
 	assertInvariant bool
+	sessionID       string
 	log             *session.Log
 	tools           *tools.Registry
 	inbox           <-chan string
@@ -82,6 +83,7 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 		EndOfTurnCheck:  face.check != nil,
 		CoreToolsOnly:   deps.coreToolsOnly,
 		AssertInvariant: deps.assertInvariant,
+		SessionID:       deps.sessionID,
 		Price:           stepPrice(deps.provider, deps.model),
 	}, loopBus, deps.log, deps.tools)
 	if err != nil {
