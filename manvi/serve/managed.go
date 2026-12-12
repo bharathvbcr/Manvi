@@ -66,6 +66,8 @@ type managedStore interface {
 	Workbench(ctx context.Context, method string, input json.RawMessage) (json.RawMessage, error)
 	CreateDecision(ctx context.Context, request store.DecisionRequest) (json.RawMessage, error)
 	ClaimDecision(ctx context.Context, request store.DecisionRequest, requestID string, revision int64) (json.RawMessage, error)
+	RecordContinueReceipt(ctx context.Context, receipt store.ContinueReceipt) error
+	GetContinueReceipt(ctx context.Context, runID, requestID string) (store.ContinueReceipt, bool, error)
 }
 
 type ManagedRunner struct {
@@ -80,7 +82,12 @@ type ManagedRunner struct {
 	// two polls cannot launch two processes; a failure before that factory
 	// leaves the record so the host can retry.
 	follows map[string]*armedFollow
-	closed  bool
+	// unkeptFollows is a small bounded ring buffer of run ids whose queued
+	// follow-up was not kept when the run settled, so followStatus stays
+	// deterministic after r.jobs sweeps finished entries; guarded by mu.
+	unkeptFollows   []string
+	unkeptFollowPos int
+	closed          bool
 	// harness resolves the harness an attempt names; nil until SetHarness.
 	harness *HarnessResolver
 	// checkoutMu makes the conflict check on a checkout and the attempt's
@@ -997,6 +1004,7 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		r.mu.Unlock()
 		return ManagedPrepared{}, errors.New("managed runner is closed")
 	}
+	r.pruneExpiredFollowsLocked(r.currentTime())
 	job := r.jobs[request.ID]
 	if job != nil {
 		// A finished job is history, not a claim on the id. One that failed
@@ -1816,8 +1824,12 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 		r.armFollow(job, thread)
 	} else {
 		job.mu.Lock()
+		set := job.followSet
 		job.settled = true
 		job.mu.Unlock()
+		if set {
+			r.recordUnkeptFollow(job.id)
+		}
 	}
 }
 
@@ -2011,12 +2023,62 @@ func (r *ManagedRunner) Wake(raw json.RawMessage) error {
 // leaves room for the JSON around that message.
 const maxFollowMessage = 128 * 1024
 
+// maxUnkeptFollows bounds the ring buffer remembering runs whose queued
+// follow-up was not kept after r.jobs sweeps finished entries.
+const maxUnkeptFollows = 64
+
+// armedFollowTTL bounds how long an untaken armed follow-up stays in memory
+// before it is expired. A variable so tests can shorten it.
+var armedFollowTTL = 30 * time.Minute
+
 // armedFollow is one queued message waiting for a new process. It is keyed by
 // the run that queued it. The sidecar is the only copy: when that process
 // exits, a message that was not launched is gone.
 type armedFollow struct {
 	threadID, message, provider, cwd, mode string
 	taken                                  bool
+	armedAt                                time.Time
+}
+
+func (r *ManagedRunner) currentTime() time.Time {
+	if r != nil && r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// pruneExpiredFollowsLocked removes untaken armed follow-ups whose TTL has
+// elapsed. Caller holds r.mu.
+func (r *ManagedRunner) pruneExpiredFollowsLocked(now time.Time) {
+	if len(r.follows) == 0 || armedFollowTTL <= 0 {
+		return
+	}
+	for id, f := range r.follows {
+		if f == nil || (!f.taken && !f.armedAt.IsZero() && now.Sub(f.armedAt) >= armedFollowTTL) {
+			delete(r.follows, id)
+		}
+	}
+}
+
+func (r *ManagedRunner) recordUnkeptFollow(id string) {
+	if id == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.isUnkeptFollowLocked(id) {
+		return
+	}
+	if len(r.unkeptFollows) < maxUnkeptFollows {
+		r.unkeptFollows = append(r.unkeptFollows, id)
+		return
+	}
+	r.unkeptFollows[r.unkeptFollowPos] = id
+	r.unkeptFollowPos = (r.unkeptFollowPos + 1) % maxUnkeptFollows
+}
+
+func (r *ManagedRunner) isUnkeptFollowLocked(id string) bool {
+	return slices.Contains(r.unkeptFollows, id)
 }
 
 type followResult struct {
@@ -2065,6 +2127,7 @@ func followParent(raw json.RawMessage) (string, error) {
 func (r *ManagedRunner) followAvailable(id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneExpiredFollowsLocked(r.currentTime())
 	f := r.follows[id]
 	if f == nil {
 		return errors.New("no follow-up is armed for that run")
@@ -2078,6 +2141,7 @@ func (r *ManagedRunner) followAvailable(id string) error {
 func (r *ManagedRunner) followMessage(id, provider, cwd, mode string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneExpiredFollowsLocked(r.currentTime())
 	f := r.follows[id]
 	if f == nil {
 		return "", errors.New("no follow-up is armed for that run")
@@ -2094,6 +2158,7 @@ func (r *ManagedRunner) followMessage(id, provider, cwd, mode string) (string, e
 func (r *ManagedRunner) takeFollow(id string) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneExpiredFollowsLocked(r.currentTime())
 	f := r.follows[id]
 	if f == nil || f.taken || !managedID(f.threadID) {
 		return "", false
@@ -2126,18 +2191,24 @@ func (r *ManagedRunner) armFollow(job *managedJob, thread string) {
 	provider, cwd, mode := job.providerName, job.cwd, job.mode
 	job.settled = true
 	job.mu.Unlock()
-	if !set || strings.TrimSpace(message) == "" || !managedID(thread) {
+	if !set {
 		return
 	}
+	if strings.TrimSpace(message) == "" || !managedID(thread) {
+		r.recordUnkeptFollow(job.id)
+		return
+	}
+	now := r.currentTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneExpiredFollowsLocked(now)
 	if r.follows == nil {
 		r.follows = make(map[string]*armedFollow)
 	}
 	if r.follows[job.id] != nil {
 		return
 	}
-	r.follows[job.id] = &armedFollow{threadID: thread, message: message, provider: provider, cwd: cwd, mode: mode}
+	r.follows[job.id] = &armedFollow{threadID: thread, message: message, provider: provider, cwd: cwd, mode: mode, armedAt: now}
 }
 
 // Follow queues one message on a live run, or reports that queue. A second
@@ -2172,6 +2243,7 @@ func (r *ManagedRunner) Follow(raw json.RawMessage) (followResult, error) {
 
 func (r *ManagedRunner) queueFollow(id, message string) (followResult, error) {
 	r.mu.Lock()
+	r.pruneExpiredFollowsLocked(r.currentTime())
 	closed := r.closed
 	job := r.jobs[id]
 	armed := r.follows[id]
@@ -2205,8 +2277,10 @@ func (r *ManagedRunner) queueFollow(id, message string) (followResult, error) {
 
 func (r *ManagedRunner) followStatus(id string) (followResult, error) {
 	r.mu.Lock()
+	r.pruneExpiredFollowsLocked(r.currentTime())
 	f := r.follows[id]
 	job := r.jobs[id]
+	unkept := f == nil && job == nil && r.isUnkeptFollowLocked(id)
 	r.mu.Unlock()
 	if f != nil {
 		state := "ready"
@@ -2225,6 +2299,9 @@ func (r *ManagedRunner) followStatus(id string) (followResult, error) {
 		if set && settled {
 			return followResult{}, errors.New("the follow-up was not kept; this run did not end in a way that can resume")
 		}
+	}
+	if unkept {
+		return followResult{}, errors.New("the follow-up was not kept; this run did not end in a way that can resume")
 	}
 	return followResult{}, errors.New("no follow-up is queued for this run")
 }
@@ -2510,7 +2587,12 @@ func (r *ManagedRunner) Stop(raw json.RawMessage) error {
 	job := r.jobs[in.ID]
 	r.mu.Unlock()
 	if job == nil {
-		return errors.New("this host does not own the managed run")
+		return runEnded("this host does not own the managed run")
+	}
+	select {
+	case <-job.done:
+		return runEnded("the managed run has already ended")
+	default:
 	}
 	job.cancel()
 	return nil

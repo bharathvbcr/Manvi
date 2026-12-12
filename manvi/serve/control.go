@@ -31,11 +31,13 @@ const defaultStopAllWait = 5 * time.Second
 type ServerControl interface {
 	// Status reports the server's identity and its live jobs.
 	Status() ServeStatusResult
+	// State reports detailed armed follow-ups and blocked/held checkouts.
+	State() ServeStateResult
 	// StopAll cancels every live managed job and waits, up to wait, for them to end.
 	StopAll(ctx context.Context, wait time.Duration) ServeStopAllResult
 }
 
-// ControlModule registers serve.status, serve.stop_all and serve.takeover.
+// ControlModule registers serve.status, serve.state, serve.stop_all and serve.takeover.
 type ControlModule struct {
 	Control ServerControl
 }
@@ -99,6 +101,47 @@ type ServeStatusResult struct {
 	// IdleExitMS is how long the server waits with no client and no job before it
 	// exits, in milliseconds.
 	IdleExitMS int64 `json:"idle_exit_ms"`
+	// ArmedFollowCount is the number of armed follow-ups currently held in memory.
+	ArmedFollowCount int `json:"armed_follow_count,omitempty"`
+	// BlockedCheckoutCount is the number of checkouts currently blocked or held in memory.
+	BlockedCheckoutCount int `json:"blocked_checkout_count,omitempty"`
+}
+
+// ServeArmedFollow describes one armed follow-up held in memory by the managed
+// runner. The follow-up message body is intentionally omitted.
+type ServeArmedFollow struct {
+	RunID        string `json:"run_id"`
+	ThreadID     string `json:"thread_id"`
+	Provider     string `json:"provider,omitempty"`
+	Cwd          string `json:"cwd,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	Taken        bool   `json:"taken"`
+	MessageBytes int    `json:"message_bytes"`
+	ArmedAt      int64  `json:"armed_at,omitempty"`
+	ExpiresAt    int64  `json:"expires_at,omitempty"`
+}
+
+// ServeBlockedCheckout describes one checkout currently blocked by a failed
+// harness restore or held for an unconfirmed provider process exit.
+type ServeBlockedCheckout struct {
+	Kind      string `json:"kind"`
+	RunID     string `json:"run_id,omitempty"`
+	Root      string `json:"root,omitempty"`
+	Reason    string `json:"reason"`
+	HasBlock  bool   `json:"has_block,omitempty"`
+	File      string `json:"file,omitempty"`
+	Nonce     string `json:"nonce,omitempty"`
+	Since     int64  `json:"since,omitempty"`
+	GaveUp    bool   `json:"gave_up,omitempty"`
+	Attempts  int    `json:"attempts,omitempty"`
+	Rechecks  int    `json:"rechecks,omitempty"`
+	LastClose string `json:"last_close,omitempty"`
+}
+
+// ServeStateResult is serve.state's answer.
+type ServeStateResult struct {
+	ArmedFollows     []ServeArmedFollow     `json:"armed_follows"`
+	BlockedCheckouts []ServeBlockedCheckout `json:"blocked_checkouts"`
 }
 
 // ServeStopAllParams is serve.stop_all's request.
@@ -133,6 +176,11 @@ func (m ControlModule) Configure(r *Router) error {
 	}
 	if err := r.Register(OpServeStatus, func(context.Context, json.RawMessage) (any, *Error) {
 		return m.Control.Status(), nil
+	}); err != nil {
+		return err
+	}
+	if err := r.Register(OpServeState, func(context.Context, json.RawMessage) (any, *Error) {
+		return m.Control.State(), nil
 	}); err != nil {
 		return err
 	}

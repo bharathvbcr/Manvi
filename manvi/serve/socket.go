@@ -405,17 +405,25 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 	}
 	waiting := len(s.queue)
 	s.mu.Unlock()
+	armedFollows, blockedCheckouts := s.cfg.Managed.StateCounts()
 	return ServeStatusResult{
-		Protocol:        ProtocolVersion,
-		OwnerID:         s.owner,
-		ProcessID:       s.pid,
-		Controller:      controller,
-		HasController:   hasCtrl,
-		ControllerState: state,
-		WaitingClients:  waiting,
-		Jobs:            s.cfg.Managed.Jobs(),
-		IdleExitMS:      s.cfg.IdleExit.Milliseconds(),
+		Protocol:             ProtocolVersion,
+		OwnerID:              s.owner,
+		ProcessID:            s.pid,
+		Controller:           controller,
+		HasController:        hasCtrl,
+		ControllerState:      state,
+		WaitingClients:       waiting,
+		Jobs:                 s.cfg.Managed.Jobs(),
+		IdleExitMS:           s.cfg.IdleExit.Milliseconds(),
+		ArmedFollowCount:     armedFollows,
+		BlockedCheckoutCount: blockedCheckouts,
 	}
+}
+
+// State implements ServerControl.
+func (s *SocketServer) State() ServeStateResult {
+	return s.cfg.Managed.State()
 }
 
 // StopAll implements ServerControl.
@@ -868,6 +876,10 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 		switch req.Op {
 		case OpServeStatus:
 			if !s.replyResult(conn, req.ID, s.status(false)) {
+				return nil, nil
+			}
+		case OpServeState:
+			if !s.replyResult(conn, req.ID, s.State()) {
 				return nil, nil
 			}
 		case OpServeTakeover:

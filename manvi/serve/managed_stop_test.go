@@ -260,8 +260,8 @@ func TestManagedStopWhileRunningEndsANonProcessSession(t *testing.T) {
 	}
 }
 
-// Stop is idempotent: a second stop, and a stop after the job ended, are
-// answered and change nothing.
+// Stop is idempotent while running, and returns E_RUN_ENDED consistently once
+// the job has ended or is not owned by this host.
 func TestManagedStopTwiceAndAfterDone(t *testing.T) {
 	var sessions []*ctxOnlySession
 	var mu sync.Mutex
@@ -280,12 +280,8 @@ func TestManagedStopTwiceAndAfterDone(t *testing.T) {
 		}
 	}
 	requireStopped(t, runner, job, "interrupted")
-	if err := runner.Stop(stopRequest()); err != nil {
-		t.Fatalf("stop after done: %v", err)
-	}
-	if err := runner.Stop(json.RawMessage(`{"id":"nobody"}`)); err == nil {
-		t.Fatal("stopping a run this host does not own was accepted")
-	}
+	wantContinueCode(t, runner.Stop(stopRequest()), ErrRunEnded)
+	wantContinueCode(t, runner.Stop(json.RawMessage(`{"id":"nobody"}`)), ErrRunEnded)
 }
 
 // Stop races activation: whichever wins, the job ends, nothing deadlocks and

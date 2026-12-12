@@ -96,14 +96,17 @@ var contractTypes = map[string]reflect.Type{
 	"HarnessResolveParams": reflect.TypeFor[HarnessResolveParams](),
 	"HarnessResolveResult": reflect.TypeFor[HarnessResolveResult](),
 	// The ops of a socket-served server (`manvi serve --listen`): serve.status,
-	// serve.stop_all and serve.takeover, plus inline serve.cancel.
-	"ServeStatusResult":   reflect.TypeFor[ServeStatusResult](),
-	"ServeJob":            reflect.TypeFor[ServeJob](),
-	"ServeStopAllParams":  reflect.TypeFor[ServeStopAllParams](),
-	"ServeStopAllResult":  reflect.TypeFor[ServeStopAllResult](),
-	"ServeTakeoverResult": reflect.TypeFor[ServeTakeoverResult](),
-	"ServeCancelParams":   reflect.TypeFor[ServeCancelParams](),
-	"ServeCancelResult":   reflect.TypeFor[ServeCancelResult](),
+	// serve.state, serve.stop_all and serve.takeover, plus inline serve.cancel.
+	"ServeStatusResult":    reflect.TypeFor[ServeStatusResult](),
+	"ServeStateResult":     reflect.TypeFor[ServeStateResult](),
+	"ServeArmedFollow":     reflect.TypeFor[ServeArmedFollow](),
+	"ServeBlockedCheckout": reflect.TypeFor[ServeBlockedCheckout](),
+	"ServeJob":             reflect.TypeFor[ServeJob](),
+	"ServeStopAllParams":   reflect.TypeFor[ServeStopAllParams](),
+	"ServeStopAllResult":   reflect.TypeFor[ServeStopAllResult](),
+	"ServeTakeoverResult":  reflect.TypeFor[ServeTakeoverResult](),
+	"ServeCancelParams":    reflect.TypeFor[ServeCancelParams](),
+	"ServeCancelResult":    reflect.TypeFor[ServeCancelResult](),
 	// The host-only one-shot completion: work.assist.complete.
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
@@ -166,6 +169,7 @@ var contractOperations = map[string]contractOpSpec{
 	OpMaviStop:                        {Params: "MaviControlParams", Result: "OKResult"},
 	OpHarnessResolve:                  {Params: "HarnessResolveParams", Result: "HarnessResolveResult"},
 	OpServeStatus:                     {Result: "ServeStatusResult"},
+	OpServeState:                      {Result: "ServeStateResult"},
 	OpServeStopAll:                    {Params: "ServeStopAllParams", Result: "ServeStopAllResult"},
 	OpServeTakeover:                   {Result: "ServeTakeoverResult"},
 	OpWorkAssistComplete:              {Params: "AssistCompleteParams", Result: "AssistCompleteResult"},
@@ -245,6 +249,7 @@ var contractFieldEnums = map[fieldKey][]string{
 	{reflect.TypeFor[ManagedContinueResult](), "state"}: {"delivered", "queued", "parked", "running", "unresolved", "ended"},
 	{reflect.TypeFor[ScanView](), "state"}:              {scanRunning, scanDone, scanDeadline, scanCancelled, scanFailed},
 	{reflect.TypeFor[RefineGround](), "status"}:         {"grounded", "unavailable", "no_symbols"},
+	{reflect.TypeFor[ServeBlockedCheckout](), "kind"}:   {"hold", "restore_failed"},
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -252,6 +257,7 @@ var contractFieldEnums = map[fieldKey][]string{
 type noServerControl struct{}
 
 func (noServerControl) Status() ServeStatusResult { return ServeStatusResult{} }
+func (noServerControl) State() ServeStateResult   { return ServeStateResult{} }
 func (noServerControl) StopAll(context.Context, time.Duration) ServeStopAllResult {
 	return ServeStopAllResult{}
 }
@@ -286,6 +292,7 @@ var opsIgnoringUnknownRequestFields = map[string]bool{
 	OpChatSettle:         true,
 	OpChatForget:         true,
 	OpServeStatus:        true,
+	OpServeState:         true,
 	OpServeTakeover:      true,
 	opManagedWake:        true,
 }
@@ -722,7 +729,7 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 	if err := json.Unmarshal(raw, &committed); err != nil {
 		t.Fatal(err)
 	}
-	for _, op := range []string{OpServeStatus, OpServeStopAll, OpServeTakeover} {
+	for _, op := range []string{OpServeStatus, OpServeState, OpServeStopAll, OpServeTakeover} {
 		if !slices.Contains(committed.Ops.Optional, op) || slices.Contains(committed.Ops.Always, op) {
 			t.Errorf("%s must be under ops.optional and not ops.always in the committed contract", op)
 		}
@@ -743,6 +750,16 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 		{"ServeStatusResult", "waiting_clients", true},
 		{"ServeStatusResult", "jobs", true},
 		{"ServeStatusResult", "idle_exit_ms", true},
+		{"ServeStatusResult", "armed_follow_count", false},
+		{"ServeStatusResult", "blocked_checkout_count", false},
+		{"ServeStateResult", "armed_follows", true},
+		{"ServeStateResult", "blocked_checkouts", true},
+		{"ServeArmedFollow", "run_id", true},
+		{"ServeArmedFollow", "thread_id", true},
+		{"ServeArmedFollow", "taken", true},
+		{"ServeArmedFollow", "message_bytes", true},
+		{"ServeBlockedCheckout", "kind", true},
+		{"ServeBlockedCheckout", "reason", true},
 		{"ServeJob", "id", true},
 		{"ServeJob", "owner_id", true},
 		{"ServeJob", "session_id", true},

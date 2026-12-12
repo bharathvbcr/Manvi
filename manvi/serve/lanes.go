@@ -49,7 +49,7 @@ const laneQueue = 32
 func laneFor(op string) string {
 	switch op {
 	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpGovernanceStatus, OpPolicyBundleVerifyAndApply, OpChatPrepare, OpChatSettle, OpChatForget,
-		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover,
+		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeState, OpServeTakeover,
 		OpServeCancel, OpVerifyCancel, OpScanGet, OpScanCancel,
 		OpBudgetRegister, OpBudgetStatus, OpBudgetRecord, OpBudgetRelease,
 		OpMaviStop, OpMaviInterrupt:

@@ -21,6 +21,7 @@
       "pr.execute",
       "pr.plan",
       "pr.sync",
+      "serve.state",
       "serve.status",
       "serve.stop_all",
       "serve.takeover",
@@ -178,6 +179,9 @@
     "serve.cancel": {
       "params": "ServeCancelParams",
       "result": "ServeCancelResult"
+    },
+    "serve.state": {
+      "result": "ServeStateResult"
     },
     "serve.status": {
       "result": "ServeStatusResult"
@@ -524,6 +528,7 @@
     "pr.plan": "reject",
     "pr.sync": "reject",
     "serve.cancel": "reject",
+    "serve.state": "ignore",
     "serve.status": "ignore",
     "serve.stop_all": "reject",
     "serve.takeover": "ignore",
@@ -3814,6 +3819,121 @@
         }
       }
     },
+    "ServeArmedFollow": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "armed_at": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "cwd": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "expires_at": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "message_bytes": {
+          "type": "integer",
+          "required": true
+        },
+        "mode": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "provider": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "run_id": {
+          "type": "string",
+          "required": true
+        },
+        "taken": {
+          "type": "boolean",
+          "required": true
+        },
+        "thread_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "ServeBlockedCheckout": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "attempts": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "file": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "gave_up": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "has_block": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "kind": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "hold",
+            "restore_failed"
+          ]
+        },
+        "last_close": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "nonce": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "reason": {
+          "type": "string",
+          "required": true
+        },
+        "rechecks": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "root": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "run_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "since": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
     "ServeCancelParams": {
       "type": "object",
       "required": false,
@@ -3941,10 +4061,151 @@
         }
       }
     },
+    "ServeStateResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "armed_follows": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "armed_at": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "cwd": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "expires_at": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "message_bytes": {
+                "type": "integer",
+                "required": true
+              },
+              "mode": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "provider": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "run_id": {
+                "type": "string",
+                "required": true
+              },
+              "taken": {
+                "type": "boolean",
+                "required": true
+              },
+              "thread_id": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        },
+        "blocked_checkouts": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "attempts": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "file": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "gave_up": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "has_block": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "kind": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "hold",
+                  "restore_failed"
+                ]
+              },
+              "last_close": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "nonce": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "reason": {
+                "type": "string",
+                "required": true
+              },
+              "rechecks": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "root": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "run_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "since": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        }
+      }
+    },
     "ServeStatusResult": {
       "type": "object",
       "required": false,
       "fields": {
+        "armed_follow_count": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "blocked_checkout_count": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
         "controller": {
           "type": "boolean",
           "required": true

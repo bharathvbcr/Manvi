@@ -41,6 +41,7 @@ func (r *ManagedRunner) ActiveCount() int {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneExpiredFollowsLocked(r.currentTime())
 	n := 0
 	for _, j := range r.jobs {
 		select {
@@ -60,6 +61,112 @@ func (r *ManagedRunner) ActiveCount() int {
 		}
 	}
 	return n
+}
+
+// StateCounts returns the current counts of armed follow-ups and blocked or
+// held checkouts in memory without blocking on provider I/O.
+func (r *ManagedRunner) StateCounts() (armedFollows, blockedCheckouts int) {
+	if r == nil {
+		return 0, 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneExpiredFollowsLocked(r.currentTime())
+	for _, f := range r.follows {
+		if f != nil {
+			armedFollows++
+		}
+	}
+	for _, b := range r.blocked {
+		if b != nil {
+			blockedCheckouts++
+		}
+	}
+	return armedFollows, blockedCheckouts
+}
+
+// State snapshots the runner's armed follow-ups (without message bodies) and
+// blocked or held checkouts without blocking on provider I/O.
+func (r *ManagedRunner) State() ServeStateResult {
+	out := ServeStateResult{
+		ArmedFollows:     []ServeArmedFollow{},
+		BlockedCheckouts: []ServeBlockedCheckout{},
+	}
+	if r == nil {
+		return out
+	}
+	r.mu.Lock()
+	now := r.currentTime()
+	r.pruneExpiredFollowsLocked(now)
+	for runID, f := range r.follows {
+		if f == nil {
+			continue
+		}
+		item := ServeArmedFollow{
+			RunID:        runID,
+			ThreadID:     f.threadID,
+			Provider:     f.provider,
+			Cwd:          f.cwd,
+			Mode:         f.mode,
+			Taken:        f.taken,
+			MessageBytes: len(f.message),
+		}
+		if !f.armedAt.IsZero() {
+			item.ArmedAt = f.armedAt.Unix()
+			if !f.taken && armedFollowTTL > 0 {
+				item.ExpiresAt = f.armedAt.Add(armedFollowTTL).Unix()
+			}
+		}
+		out.ArmedFollows = append(out.ArmedFollows, item)
+	}
+	for _, b := range r.blocked {
+		if b == nil {
+			continue
+		}
+		if b.session != nil {
+			item := ServeBlockedCheckout{
+				Kind:      "hold",
+				RunID:     b.runID,
+				Root:      b.root,
+				Reason:    b.holdMessage(),
+				HasBlock:  b.block,
+				File:      b.file,
+				Nonce:     b.nonce,
+				GaveUp:    b.gaveUp,
+				Attempts:  b.attempts,
+				Rechecks:  b.rechecks,
+				LastClose: b.lastClose,
+			}
+			if !b.since.IsZero() {
+				item.Since = b.since.Unix()
+			}
+			out.BlockedCheckouts = append(out.BlockedCheckouts, item)
+			continue
+		}
+		out.BlockedCheckouts = append(out.BlockedCheckouts, ServeBlockedCheckout{
+			Kind:   "restore_failed",
+			Root:   b.root,
+			Reason: b.reason,
+		})
+	}
+	r.mu.Unlock()
+	sort.Slice(out.ArmedFollows, func(i, j int) bool {
+		return out.ArmedFollows[i].RunID < out.ArmedFollows[j].RunID
+	})
+	sort.Slice(out.BlockedCheckouts, func(i, j int) bool {
+		a, b := out.BlockedCheckouts[i], out.BlockedCheckouts[j]
+		if a.Root != b.Root {
+			return a.Root < b.Root
+		}
+		if a.RunID != b.RunID {
+			return a.RunID < b.RunID
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		return a.Reason < b.Reason
+	})
+	return out
 }
 
 // Jobs describes the managed jobs that have not ended. It reads and changes

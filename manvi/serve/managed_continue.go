@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
@@ -320,7 +321,18 @@ func (r *ManagedRunner) Continue(ctx context.Context, raw json.RawMessage) (Mana
 		return ManagedContinueResult{}, runEnded("the managed runner is closed")
 	}
 	if job == nil {
-		return ManagedContinueResult{}, runEnded("this host does not own that managed run")
+		if in.Message == nil {
+			return ManagedContinueResult{}, runEnded("this host does not own that managed run")
+		}
+		message := *in.Message
+		switch {
+		case !managedID(in.RequestID):
+			return ManagedContinueResult{}, badRequest("a follow-up names its request_id")
+		case strings.TrimSpace(message) == "" || len(message) > codingagent.MaxContinueMessageBytes || strings.ContainsRune(message, 0):
+			return ManagedContinueResult{}, badRequest("a follow-up is one nonblank message of at most %d bytes", codingagent.MaxContinueMessageBytes)
+		}
+		digest := sha256.Sum256([]byte(message))
+		return r.lookupPersistedContinueReceipt(ctx, in.ID, in.RequestID, hex.EncodeToString(digest[:]))
 	}
 	if in.Message == nil {
 		return job.continueStatus()
@@ -637,6 +649,14 @@ func (r *ManagedRunner) deliver(job *managedJob, c *continuation, req *continueR
 	err := job.provider.ContinueTurn(ctx, req.message)
 	switch {
 	case err == nil:
+		r.persistContinueReceipt(store.ContinueReceipt{
+			RunID:     job.id,
+			RequestID: req.id,
+			Digest:    req.receipt.digest,
+			Turn:      req.receipt.turn,
+			MaxTurns:  1 + c.max,
+			State:     "delivered",
+		})
 		req.receipt.finish(nil)
 		return continueDelivered, nil
 	case codingagent.ContinueRefused(err):
@@ -650,8 +670,57 @@ func (r *ManagedRunner) deliver(job *managedJob, c *continuation, req *continueR
 	job.mu.Lock()
 	c.unresolved, c.parked = true, false
 	job.mu.Unlock()
-	req.receipt.finish(&Error{Code: ErrContinueUnresolved, Message: fmt.Sprintf("follow-up %q may or may not have been delivered and will not be sent again; the run ends unresolved", req.id)})
+	unresolvedErr := &Error{Code: ErrContinueUnresolved, Message: fmt.Sprintf("follow-up %q may or may not have been delivered and will not be sent again; the run ends unresolved", req.id)}
+	r.persistContinueReceipt(store.ContinueReceipt{
+		RunID:        job.id,
+		RequestID:    req.id,
+		Digest:       req.receipt.digest,
+		Turn:         req.receipt.turn,
+		MaxTurns:     1 + c.max,
+		State:        "unresolved",
+		ErrorCode:    ErrContinueUnresolved,
+		ErrorMessage: unresolvedErr.Message,
+	})
+	req.receipt.finish(unresolvedErr)
 	return continueUnresolved, fmt.Errorf("follow-up %d delivery is unresolved: %w", n, err)
+}
+
+func (r *ManagedRunner) persistContinueReceipt(receipt store.ContinueReceipt) {
+	if r.client == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = r.client.RecordContinueReceipt(ctx, receipt)
+}
+
+func (r *ManagedRunner) lookupPersistedContinueReceipt(ctx context.Context, runID, requestID, digest string) (ManagedContinueResult, error) {
+	if r.client == nil {
+		return ManagedContinueResult{}, runEnded("this host does not own that managed run")
+	}
+	receipt, found, err := r.client.GetContinueReceipt(ctx, runID, requestID)
+	if err != nil {
+		return ManagedContinueResult{}, dependencyError("the managed run store", err)
+	}
+	if !found {
+		return ManagedContinueResult{}, runEnded("this host does not own that managed run")
+	}
+	if receipt.Digest != digest {
+		return ManagedContinueResult{}, badRequest("request_id %q already carried a different follow-up", requestID)
+	}
+	if receipt.ErrorCode != "" {
+		msg := receipt.ErrorMessage
+		if msg == "" {
+			msg = fmt.Sprintf("follow-up %q ended with %s", requestID, receipt.ErrorCode)
+		}
+		return ManagedContinueResult{}, &Error{Code: receipt.ErrorCode, Message: msg}
+	}
+	return ManagedContinueResult{
+		State:     "delivered",
+		RequestID: requestID,
+		Turn:      receipt.Turn,
+		MaxTurns:  receipt.MaxTurns,
+	}, nil
 }
 
 // refuseFollowUp gives the slot back after a follow-up that wrote nothing, so

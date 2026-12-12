@@ -202,6 +202,7 @@ const (
 	// running, an explicit stop of every managed job, and the one rule by which a
 	// second client replaces the first. See control.go and socket.go.
 	OpServeStatus   = "serve.status"
+	OpServeState    = "serve.state"
 	OpServeStopAll  = "serve.stop_all"
 	OpServeTakeover = "serve.takeover"
 	// OpServeCancel cancels an in-flight or queued lane request by its wire id.

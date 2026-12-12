@@ -1094,6 +1094,7 @@ func TestSocketRefusesAConfigurationThatCannotServeBeforeBinding(t *testing.T) {
 func TestStdioServerDoesNotServeTheSocketOps(t *testing.T) {
 	socketOps := map[string]bool{
 		OpServeStatus:   true,
+		OpServeState:    true,
 		OpServeStopAll:  true,
 		OpServeTakeover: true,
 	}
