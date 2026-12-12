@@ -564,6 +564,15 @@ func mcpToolTarget(server, tool string) string {
 	return fmt.Sprintf("mcp_call_tool %s/%s", server, tool)
 }
 
+// checkMCPServerName and checkMCPToolName keep the devcouncil-side spellings of the
+// canonical MCP name validators (mcp.ValidateServerName, mcp.ValidateToolName), which
+// own the rules: slash-free server names, slash-namespaced tool names (SEP-986), and
+// refusal of control characters, shell metacharacters, empty slash segments and
+// ".." segments, so the gate target "mcp_call_tool <server>/<tool>" splits unambiguously.
+func checkMCPServerName(name string) error { return mcp.ValidateServerName(name) }
+
+func checkMCPToolName(name string) error { return mcp.ValidateToolName(name) }
+
 // mcpListResourcesTarget and mcpReadResourceTarget are what the command gate is
 // asked about for the two resource tools.
 //
