@@ -344,8 +344,8 @@
     margin-bottom: 8px;
     display: flex;
     flex-wrap: wrap;
-    gap: 4px 12px;
     justify-content: space-between;
+    gap: 4px 12px;
   }
   .component-list li span.pkg { font-weight: 600; }
   .component-list li span.role { color: var(--ink-3); font-size: 11.5px; }
@@ -624,6 +624,73 @@
     white-space: nowrap;
     border: 0;
   }
+
+  @media (max-width: 640px) {
+    body { padding: 0 16px 100px; }
+    .scroll-x { overflow-x: visible; }
+    .scroll-x table.matrix { min-width: 0; }
+    table.matrix {
+      display: block;
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      overflow: visible;
+    }
+    table.matrix thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+    table.matrix tbody {
+      display: block;
+    }
+    table.matrix tr {
+      display: block;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    table.matrix tr:last-child {
+      margin-bottom: 0;
+    }
+    table.matrix td {
+      display: block;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--rule-soft);
+      overflow-wrap: anywhere;
+    }
+    table.matrix td:first-child {
+      padding-top: 0;
+    }
+    table.matrix td:last-child {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+    table.matrix td::before {
+      content: attr(data-label);
+      display: block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      margin-bottom: 3px;
+    }
+    table.matrix td code {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
 </style>
 </head>
 <body>
@@ -848,11 +915,11 @@
       <caption>Policy decision outcome states and metadata</caption>
       <thead><tr><th scope="col">Outcome</th><th scope="col">Meaning</th><th scope="col">Metadata carried</th></tr></thead>
       <tbody>
-        <tr><td><span class="chip passed">Passed</span></td><td>All rules evaluated and satisfied. The only state that counts as clean.</td><td>None</td></tr>
-        <tr><td><span class="chip blocked">Blocked</span></td><td>A hard rule fired, or a soft rule fired with no grant and no relaxing posture.</td><td>Rule, reason, severity</td></tr>
-        <tr><td><span class="chip granted">Granted</span></td><td>Allowed because an explicit override was recorded.</td><td>Rule, grant ID, grantor, reason, expiry</td></tr>
-        <tr><td><span class="chip demoted">Demoted</span></td><td>Allowed because posture (<code>dev</code>/<code>yolo</code>) relaxed a soft rule.</td><td>Demoting posture, shadowed rule</td></tr>
-        <tr><td><span class="chip degraded">Degraded</span></td><td>The check ran without an optional dependency, or a hard rule was switched off. It did <em>not</em> run in full.</td><td>Degraded subsystem name</td></tr>
+        <tr><td data-label="Outcome"><span class="chip passed">Passed</span></td><td data-label="Meaning">All rules evaluated and satisfied. The only state that counts as clean.</td><td data-label="Metadata carried">None</td></tr>
+        <tr><td data-label="Outcome"><span class="chip blocked">Blocked</span></td><td data-label="Meaning">A hard rule fired, or a soft rule fired with no grant and no relaxing posture.</td><td data-label="Metadata carried">Rule, reason, severity</td></tr>
+        <tr><td data-label="Outcome"><span class="chip granted">Granted</span></td><td data-label="Meaning">Allowed because an explicit override was recorded.</td><td data-label="Metadata carried">Rule, grant ID, grantor, reason, expiry</td></tr>
+        <tr><td data-label="Outcome"><span class="chip demoted">Demoted</span></td><td data-label="Meaning">Allowed because posture (<code>dev</code>/<code>yolo</code>) relaxed a soft rule.</td><td data-label="Metadata carried">Demoting posture, shadowed rule</td></tr>
+        <tr><td data-label="Outcome"><span class="chip degraded">Degraded</span></td><td data-label="Meaning">The check ran without an optional dependency, or a hard rule was switched off. It did <em>not</em> run in full.</td><td data-label="Metadata carried">Degraded subsystem name</td></tr>
       </tbody>
     </table>
     </div>
@@ -862,12 +929,12 @@
       <caption>Harness posture behaviour matrix</caption>
       <thead><tr><th scope="col">Behaviour</th><th scope="col"><code>strict</code></th><th scope="col"><code>dev</code> (default)</th><th scope="col"><code>yolo</code></th></tr></thead>
       <tbody>
-        <tr><td>Root containment</td><td>Enforced</td><td>Enforced</td><td>Off (recorded as degraded)</td></tr>
-        <tr><td>Credential &amp; git hard rules</td><td>Enforced</td><td>Enforced</td><td>Off (recorded as degraded)</td></tr>
-        <tr><td>Task-scope soft rules</td><td>Enforced</td><td>Advisory (demoted)</td><td>Off</td></tr>
-        <tr><td>Operator escalation (TUI)</td><td>Prompts a modal</td><td>No prompts</td><td>No prompts</td></tr>
-        <tr><td>Run classification</td><td>Strict</td><td>Weakened</td><td>Weakened</td></tr>
-        <tr><td>Who may grant</td><td>Human / agent</td><td>Human / agent</td><td>Human only</td></tr>
+        <tr><td data-label="Behaviour">Root containment</td><td data-label="strict">Enforced</td><td data-label="dev (default)">Enforced</td><td data-label="yolo">Off (recorded as degraded)</td></tr>
+        <tr><td data-label="Behaviour">Credential &amp; git hard rules</td><td data-label="strict">Enforced</td><td data-label="dev (default)">Enforced</td><td data-label="yolo">Off (recorded as degraded)</td></tr>
+        <tr><td data-label="Behaviour">Task-scope soft rules</td><td data-label="strict">Enforced</td><td data-label="dev (default)">Advisory (demoted)</td><td data-label="yolo">Off</td></tr>
+        <tr><td data-label="Behaviour">Operator escalation (TUI)</td><td data-label="strict">Prompts a modal</td><td data-label="dev (default)">No prompts</td><td data-label="yolo">No prompts</td></tr>
+        <tr><td data-label="Behaviour">Run classification</td><td data-label="strict">Strict</td><td data-label="dev (default)">Weakened</td><td data-label="yolo">Weakened</td></tr>
+        <tr><td data-label="Behaviour">Who may grant</td><td data-label="strict">Human / agent</td><td data-label="dev (default)">Human / agent</td><td data-label="yolo">Human only</td></tr>
       </tbody>
     </table>
     </div>
@@ -943,11 +1010,11 @@
       <caption>Turn lifecycle stages, components, and invariants</caption>
       <thead><tr><th scope="col">Stage</th><th scope="col">Component</th><th scope="col">Guarantee &amp; invariant</th></tr></thead>
       <tbody>
-        <tr><td><strong>1. History projection</strong></td><td><code>session.Project()</code></td><td>Messages are projected from the log each step. <code>AssertModelVisible</code> aborts the turn if anything the model sees lacks a log record, so in-memory drift cannot occur.</td></tr>
-        <tr><td><strong>2. Pre-step waterfall</strong></td><td><code>bus.PreStep</code></td><td>Lets listeners compact context (appending <code>ToolResultCompacted</code> events, never rewriting history) or reject the step before any tokens are spent.</td></tr>
-        <tr><td><strong>3. Streaming provider</strong></td><td><code>llm.Stream()</code></td><td>Separates reasoning from text and tool calls; records each delta, token usage and the provider's replay state for deterministic resume.</td></tr>
-        <tr><td><strong>4. Tool execution</strong></td><td><code>tools.Execute()</code></td><td>Pre-execute waterfall, then the policy gate, then the tool body, then post-execute. The result carries its qualification (grant ID, demotion, degraded checks) back to the model and the log.</td></tr>
-        <tr><td><strong>5. Termination evidence</strong></td><td><code>agent.TurnStopping</code></td><td>When the model emits no tool calls, a serial checkpoint judges what the turn actually did before the loop is allowed to end.</td></tr>
+        <tr><td data-label="Stage"><strong>1. History projection</strong></td><td data-label="Component"><code>session.Project()</code></td><td data-label="Guarantee &amp; invariant">Messages are projected from the log each step. <code>AssertModelVisible</code> aborts the turn if anything the model sees lacks a log record, so in-memory drift cannot occur.</td></tr>
+        <tr><td data-label="Stage"><strong>2. Pre-step waterfall</strong></td><td data-label="Component"><code>bus.PreStep</code></td><td data-label="Guarantee &amp; invariant">Lets listeners compact context (appending <code>ToolResultCompacted</code> events, never rewriting history) or reject the step before any tokens are spent.</td></tr>
+        <tr><td data-label="Stage"><strong>3. Streaming provider</strong></td><td data-label="Component"><code>llm.Stream()</code></td><td data-label="Guarantee &amp; invariant">Separates reasoning from text and tool calls; records each delta, token usage and the provider's replay state for deterministic resume.</td></tr>
+        <tr><td data-label="Stage"><strong>4. Tool execution</strong></td><td data-label="Component"><code>tools.Execute()</code></td><td data-label="Guarantee &amp; invariant">Pre-execute waterfall, then the policy gate, then the tool body, then post-execute. The result carries its qualification (grant ID, demotion, degraded checks) back to the model and the log.</td></tr>
+        <tr><td data-label="Stage"><strong>5. Termination evidence</strong></td><td data-label="Component"><code>agent.TurnStopping</code></td><td data-label="Guarantee &amp; invariant">When the model emits no tool calls, a serial checkpoint judges what the turn actually did before the loop is allowed to end.</td></tr>
       </tbody>
     </table>
     </div>
@@ -996,9 +1063,9 @@
       <caption>Consequences of missing Rust components</caption>
       <thead><tr><th scope="col">Missing binary</th><th scope="col">Consequence</th></tr></thead>
       <tbody>
-        <tr><td><code>dcverify</code></td><td>Secret scanning, stub detection and diff coverage report as <em>did not run</em> in the decision's degraded list; they are never counted as passing.</td></tr>
-        <tr><td><code>dcstore</code></td><td>Store-backed tools fail hard: no leases, no tasks, no mutual exclusion. Under <code>dev</code> a Go-only build still drives turns, with writes landing as <span class="chip demoted">demoted</span>.</td></tr>
-        <tr><td><code>dcgrep</code></td><td><code>devcouncil_grep</code> refuses and names the build command and <code>MANVI_GREP_BINARY</code>. There is no Go fallback, because a second search implementation would answer differently, and a missing searcher reporting zero matches is worse than being unavailable.</td></tr>
+        <tr><td data-label="Missing binary"><code>dcverify</code></td><td data-label="Consequence">Secret scanning, stub detection and diff coverage report as <em>did not run</em> in the decision's degraded list; they are never counted as passing.</td></tr>
+        <tr><td data-label="Missing binary"><code>dcstore</code></td><td data-label="Consequence">Store-backed tools fail hard: no leases, no tasks, no mutual exclusion. Under <code>dev</code> a Go-only build still drives turns, with writes landing as <span class="chip demoted">demoted</span>.</td></tr>
+        <tr><td data-label="Missing binary"><code>dcgrep</code></td><td data-label="Consequence"><code>devcouncil_grep</code> refuses and names the build command and <code>MANVI_GREP_BINARY</code>. There is no Go fallback, because a second search implementation would answer differently, and a missing searcher reporting zero matches is worse than being unavailable.</td></tr>
       </tbody>
     </table>
     </div>
