@@ -176,6 +176,8 @@ type Registry struct {
 	// (devcouncil_get_gaps, devcouncil_get_next_actions); see verify.go.
 	verifyCache      verifyReportCache
 	verifyReportRuns atomic.Int64
+	// mcpIndex caches MCP tool metadata from completed server listings; see mcp_tools.go.
+	mcpIndex mcpToolIndex
 }
 
 // New builds the tool surface.
@@ -911,6 +913,9 @@ func (r *Registry) searchTools(ctx context.Context, call tools.Call) tools.Resul
 		return unavailable("tool search", errors.New("tool registry not attached"))
 	}
 	summaries := reg.Search(args.Query)
+	if mcpSummaries := r.searchMCPTools(reg, args.Query); len(mcpSummaries) > 0 {
+		summaries = append(summaries, mcpSummaries...)
+	}
 	return ok(map[string]any{
 		"results": summaries,
 		"count":   len(summaries),
