@@ -215,11 +215,18 @@ func stateDir() string {
 // default and any relative value are anchored at the project root, where a
 // repository's committed links are exactly what must not be followed.
 func stateDirParts() (anchor, rel string) {
+	return stateDirPartsFor(projectRoot())
+}
+
+// stateDirPartsFor splits the state directory anchored at root when
+// MANVI_STATE_DIR is unset or relative, or uses an absolute MANVI_STATE_DIR
+// directly.
+func stateDirPartsFor(root string) (anchor, rel string) {
 	raw := env("MANVI_STATE_DIR", ".devcouncil")
 	if filepath.IsAbs(raw) {
 		return filepath.Clean(raw), "."
 	}
-	return projectRoot(), raw
+	return root, raw
 }
 
 // errStateDirOutside is what start-up answers when the state directory leaves
@@ -273,7 +280,13 @@ func checkStateDirBelow(root, rel string) error {
 // newArtifactStore is the artifact store over the state directory, built so that
 // a link anywhere below its anchor is refused rather than written through.
 func newArtifactStore() (*artifacts.Store, error) {
-	anchor, rel := stateDirParts()
+	return newArtifactStoreFor(projectRoot())
+}
+
+// newArtifactStoreFor builds an artifact store anchored at root (or at an
+// absolute MANVI_STATE_DIR when configured).
+func newArtifactStoreFor(root string) (*artifacts.Store, error) {
+	anchor, rel := stateDirPartsFor(root)
 	return artifacts.NewStoreUnder(anchor, filepath.Join(rel, "artifacts"))
 }
 

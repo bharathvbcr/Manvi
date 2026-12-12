@@ -661,8 +661,11 @@ func (s *Server) settle(raw json.RawMessage) (any, *Error) {
 
 	// The server's word, cross-checked against its own numbers where the host
 	// supplied them. Same rule as the streaming path's hitOutputCap.
-	truncated := p.FinishReason == "length" ||
-		(p.MaxTokensApplied > 0 && p.OutputTokens >= p.MaxTokensApplied)
+	stop := llm.StopEndTurn
+	if p.FinishReason == "length" {
+		stop = llm.StopMaxTokens
+	}
+	truncated := llm.HitOutputCap(stop, p.OutputTokens, p.MaxTokensApplied)
 
 	// Wire evidence beats the declaration, exactly as it does in the streaming
 	// filter. Passing the resolved value keeps one rule in one place: the

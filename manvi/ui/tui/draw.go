@@ -44,6 +44,9 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		a.drawEmpty(b, full)
 	}
 
+	if a.inspectorModalOpen() {
+		a.drawInspectorModal(b, full)
+	}
 	if a.notice != "" {
 		a.drawNotice(b, full)
 	}
@@ -96,6 +99,39 @@ func (a *App) drawEmpty(b *render.Buffer, r render.Rect) {
 	hint := render.Styled(hintText, th.Subtle())
 	if y := top + used + 1; y < r.Bottom() && hintText != "" {
 		hint.Truncate(r.W).Draw(b, r.X+(r.W-hint.Width())/2, y)
+	}
+}
+
+// drawInspectorModal paints the Inspector as a centered, framed overlay for
+// terminals too narrow for the side-by-side drawer. The frame is recorded in
+// overlayRect so clicks outside it can dismiss the modal.
+func (a *App) drawInspectorModal(b *render.Buffer, r render.Rect) {
+	v := a.Current()
+	if v == nil || v.Inspector == nil || r.W < inspectorModalMinWidth || r.H < 5 {
+		return
+	}
+	w := min(max(r.W*4/5, 26), r.W-2)
+	if r.W*4/5 < 50 {
+		w = r.W - 2
+	}
+	h := min(r.H*4/5, r.H-2)
+	if h < 12 {
+		h = max(r.H-2, 5)
+	}
+	modal := render.Rect{X: r.X + (r.W-w)/2, Y: r.Y + (r.H-h)/2, W: w, H: h}
+	a.overlayRect = modal
+
+	th := a.Theme
+	fill := th.Base()
+	box := render.Box{
+		Border:   borderFor(th),
+		Style:    render.Style{Fg: th.Accent, Bg: th.Bg},
+		Title:    render.Styled(" Inspector ", render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold}),
+		Subtitle: render.Styled(" Esc close ", th.Subtle()),
+		Fill:     &fill,
+	}
+	if inner := box.Draw(b, modal); !inner.Empty() {
+		v.Inspector.Draw(b, inner, th, v, true)
 	}
 }
 
