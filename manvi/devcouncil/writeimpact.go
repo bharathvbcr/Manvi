@@ -320,11 +320,13 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 		sort.Strings(keys)
 		caveats = append(caveats, "index coverage gaps: "+strings.Join(keys, ", "))
 	}
+	writerSuffix, writerCaveats := writeImpactWriters(ctx, client, res.Index, target)
+	caveats = append(caveats, writerCaveats...)
 	caveatSuffix := ""
 	if len(caveats) > 0 {
 		caveatSuffix = " Caveats: " + strings.Join(caveats, "; ") + "."
 	}
-	tail := stale + caveatSuffix
+	tail := stale + writerSuffix + caveatSuffix
 
 	seen := map[string]bool{}
 	var callers []string
@@ -362,6 +364,84 @@ func truncatedNote(truncated bool) string {
 		return " (the walk was cut short, so this is a lower bound)"
 	}
 	return ""
+}
+
+// writeImpactWriters queries DevMap's additive `writers` capability when
+// advertised by index, returning a concise writer-context suffix and any
+// unrecorded-site or truncation caveats. On older binaries without `writers`,
+// it returns empty strings so existing callers degrade gracefully without
+// falsely claiming read-only access.
+func writeImpactWriters(ctx context.Context, client *devmap.Client, index *devmap.Status, target string) (string, []string) {
+	if client == nil || index == nil {
+		return "", nil
+	}
+	supported, _ := index.Capabilities[string(devmap.QueryWriters)].(bool)
+	if !supported {
+		return "", nil
+	}
+	wRes, err := client.Advanced(ctx, devmap.AdvancedQuery{
+		Kind:   devmap.QueryWriters,
+		Query:  target,
+		Depth:  1,
+		Budget: writeImpactBudget,
+	})
+	if err != nil {
+		return "", []string{"writers check failed: " + clipLine(err.Error(), 100)}
+	}
+	env, err := devmap.DecodeAccessEnvelope(wRes.Data)
+	if err != nil {
+		return "", []string{"writers answer unreadable: " + clipLine(err.Error(), 100)}
+	}
+	var caveats []string
+	if env.UnrecordedSites > 0 {
+		caveats = append(caveats, fmt.Sprintf("%d unrecorded write site(s) (unverified, not read-only)", env.UnrecordedSites))
+	}
+	if env.Truncated {
+		caveats = append(caveats, "writers walk truncated")
+	}
+	if env.WalkIncomplete != "" {
+		caveats = append(caveats, "writers walk incomplete: "+clipLine(env.WalkIncomplete, 100))
+	}
+	seen := map[string]bool{}
+	var writers []string
+	hasUnrecordedItem := false
+	for _, item := range env.Items {
+		if item.AccessKind == devmap.AccessUnrecorded || item.AccessKind == "" {
+			hasUnrecordedItem = true
+			continue
+		}
+		if !item.AccessKind.IsMutating() {
+			continue
+		}
+		sym := item.SourceSymbol
+		if sym == "" {
+			sym = item.SymbolName
+		}
+		if sym == "" || seen[sym] {
+			continue
+		}
+		seen[sym] = true
+		writers = append(writers, sym)
+	}
+	if hasUnrecordedItem && env.UnrecordedSites == 0 {
+		caveats = append(caveats, "unrecorded writer site(s) present (unverified, not read-only)")
+	}
+	sort.Strings(writers)
+	if len(writers) == 0 {
+		if env.UnrecordedSites == 0 && !hasUnrecordedItem && !env.Truncated && env.WalkIncomplete == "" {
+			return " Writers: none verified.", caveats
+		}
+		return "", caveats
+	}
+	shown := writers
+	if len(shown) > writeImpactCallers {
+		shown = shown[:writeImpactCallers]
+	}
+	suffix := fmt.Sprintf(" Writers (%d): %s", len(writers), strings.Join(shown, ", "))
+	if len(shown) < len(writers) {
+		suffix += fmt.Sprintf(" and %d more", len(writers)-len(shown))
+	}
+	return suffix + ".", caveats
 }
 
 // clipLine folds untrusted text onto one line (see oneLine) of at most max

@@ -39,14 +39,15 @@ const (
 func (r *Registry) codeTool() tools.Tool {
 	return tools.Tool{
 		Schema: schema("devcouncil_code",
-			"Ask the code graph (5 core devmap operations): "+
-				"explore (definitions+source+callers+callees+blast), impact (inbound callers), "+
-				"trace (how query reaches to), affected (tests reachable from targets), "+
-				"and ask_evidence (ranked files+edges+tests for a behavior question). "+
-				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes). "+
-				"Source can be older than the file; when they disagree, the file wins.",
+			"Ask the code graph (7 devmap ops): "+
+				"explore (defs+source+callers+callees+blast), impact (callers), "+
+				"trace (query->to), affected (reachable tests), "+
+				"ask_evidence (files+edges+tests for a behavior), "+
+				"access (read/write access+unrecorded sites), and writers (state writers). "+
+				"Answers report truncated, walk_incomplete, and unrecorded_sites (unrecorded != read-only). "+
+				"When index disagrees with the file, the file wins.",
 			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["explore","impact","trace","affected","ask_evidence"]},`+
+				`"kind":{"type":"string","enum":["explore","impact","trace","affected","ask_evidence","access","writers"]},`+
 				`"query":{"type":"string","description":"symbol, file, or behavior question"},`+
 				`"to":{"type":"string","description":"trace destination"},`+
 				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (affected)"},`+
@@ -340,10 +341,10 @@ func codeQueryFor(kind, query, to string, targets []string, depth, budget int) (
 	q := devmap.AdvancedQuery{Kind: devmap.QueryKind(kind), Query: strings.TrimSpace(query), To: strings.TrimSpace(to),
 		Targets: targets, Depth: depth, Budget: budget}
 	switch q.Kind {
-	case devmap.QueryExplore, devmap.QueryImpact, devmap.QueryTrace, devmap.QueryAffected, devmap.QueryAskEvidence:
+	case devmap.QueryExplore, devmap.QueryImpact, devmap.QueryTrace, devmap.QueryAffected, devmap.QueryAskEvidence, devmap.QueryAccess, devmap.QueryWriters:
 	default:
 		return devmap.AdvancedQuery{}, fmt.Errorf(
-			"kind must be one of explore, impact, trace, affected, ask_evidence, blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, or preview; got %q", kind)
+			"kind must be one of explore, impact, trace, affected, ask_evidence, access, writers, blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, or preview; got %q", kind)
 	}
 	if err := devmap.ValidateAdvancedQuery(q); err != nil {
 		return devmap.AdvancedQuery{}, err

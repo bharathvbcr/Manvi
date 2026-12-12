@@ -268,6 +268,14 @@ type VerifyTests struct {
 	IndexFresh     bool   `json:"index_fresh"`
 	Generation     int    `json:"generation"`
 	Queried        bool   `json:"queried"`
+	// Access-provenance fields populated when the devmap binary advertises the
+	// additive `access` capability. On older binaries AccessProvenanceUnavailable
+	// is true and ReadOnlyTargets remains 0 (unrecorded is never read-only).
+	AccessProvenanceChecked     bool `json:"access_provenance_checked,omitempty"`
+	AccessProvenanceUnavailable bool `json:"access_provenance_unavailable,omitempty"`
+	MutatingTargets             int  `json:"mutating_targets,omitempty"`
+	ReadOnlyTargets             int  `json:"read_only_targets,omitempty"`
+	UnrecordedWriteSites        int  `json:"unrecorded_write_sites,omitempty"`
 }
 
 // VerifyCriterion is one acceptance criterion's finding.

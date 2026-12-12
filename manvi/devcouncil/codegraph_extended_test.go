@@ -30,7 +30,7 @@ func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
 	if err := json.Unmarshal(coreSchema.Properties["kind"], &coreKind); err != nil {
 		t.Fatalf("unmarshal core kind enum: %v", err)
 	}
-	wantCore := []string{"explore", "impact", "trace", "affected", "ask_evidence"}
+	wantCore := []string{"explore", "impact", "trace", "affected", "ask_evidence", "access", "writers"}
 	for _, k := range wantCore {
 		if !slices.Contains(coreKind.Enum, k) {
 			t.Errorf("devcouncil_code schema missing kind %q (got %v)", k, coreKind.Enum)
@@ -72,10 +72,16 @@ func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
 		t.Errorf("devcouncil_code_extended enum has %d kinds, want %d: %v", len(extSchema.Properties.Kind.Enum), len(wantExt), extSchema.Properties.Kind.Enum)
 	}
 
-	// ask_evidence validates cleanly through codeQueryFor.
+	// ask_evidence, access, and writers validate cleanly through codeQueryFor.
 	q, err := codeQueryFor("ask_evidence", "how does auth work", "", nil, 0, 0)
 	if err != nil || q.Kind != devmap.QueryAskEvidence {
 		t.Fatalf("codeQueryFor(ask_evidence) = (%+v, %v)", q, err)
+	}
+	if qAcc, err := codeQueryFor("access", "pkg/a.go::Update", "", nil, 2, 0); err != nil || qAcc.Kind != devmap.QueryAccess {
+		t.Fatalf("codeQueryFor(access) = (%+v, %v)", qAcc, err)
+	}
+	if qWrt, err := codeQueryFor("writers", "pkg/state.go::State.count", "", nil, 2, 0); err != nil || qWrt.Kind != devmap.QueryWriters {
+		t.Fatalf("codeQueryFor(writers) = (%+v, %v)", qWrt, err)
 	}
 }
 

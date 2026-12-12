@@ -297,6 +297,7 @@ func (r *VerifyRunner) runAffectedTests(ctx context.Context, rec *VerifyRecord, 
 	}
 	if len(targets) > maxDevmapAffectedBatch {
 		r.affectedInBatches(ctx, rec, client, targets, degrade)
+		r.checkAccessProvenance(ctx, rec, client, status, targets, degrade)
 		return
 	}
 	query := mapclient.AdvancedQuery{Kind: mapclient.QueryAffected, Targets: targets, Depth: 6, Budget: 20000}
@@ -347,6 +348,78 @@ func (r *VerifyRunner) runAffectedTests(ctx context.Context, rec *VerifyRecord, 
 	}
 	if envelope.BlastRadius.Layers.Truncated {
 		degrade("affected tests: the blast radius was truncated, so candidates may be missing")
+	}
+	r.checkAccessProvenance(ctx, rec, client, status, targets, degrade)
+}
+
+const maxVerifyAccessTargets = 16
+
+// checkAccessProvenance queries DevMap's additive `access` capability through
+// the unchanged DevmapClient interface to separate mutating targets from
+// verified read-only targets and record unrecorded-site or truncation caveats.
+// On older devmap binaries that do not advertise `access`, it marks
+// AccessProvenanceUnavailable=true without crashing or misclassifying targets
+// as read-only.
+func (r *VerifyRunner) checkAccessProvenance(ctx context.Context, rec *VerifyRecord, client DevmapClient, status *mapclient.Status, targets []string, degrade func(string, ...any)) {
+	if rec.Tests == nil || status == nil {
+		return
+	}
+	supported, _ := status.Capabilities[string(mapclient.QueryAccess)].(bool)
+	if !supported {
+		rec.Tests.AccessProvenanceUnavailable = true
+		return
+	}
+	rec.Tests.AccessProvenanceChecked = true
+	limit := len(targets)
+	if limit > maxVerifyAccessTargets {
+		limit = maxVerifyAccessTargets
+		degrade("access provenance checked only the first %d of %d changed paths", maxVerifyAccessTargets, len(targets))
+	}
+	for i := 0; i < limit; i++ {
+		target := targets[i]
+		res, err := client.Advanced(ctx, mapclient.AdvancedQuery{
+			Kind:   mapclient.QueryAccess,
+			Query:  target,
+			Depth:  2,
+			Budget: 4000,
+		})
+		if err == nil {
+			err = mapclient.ValidateAdvancedResult(mapclient.QueryAccess, res)
+		}
+		if err != nil {
+			degrade("access provenance could not be computed for %s (%v)", target, err)
+			continue
+		}
+		env, decErr := mapclient.DecodeAccessEnvelope(res.Data)
+		if decErr != nil {
+			degrade("access provenance answer is unreadable for %s (%v)", target, decErr)
+			continue
+		}
+		rec.Tests.UnrecordedWriteSites += env.UnrecordedSites
+		if env.UnrecordedSites > 0 {
+			degrade("access provenance for %s reported %d unrecorded write site(s); unrecorded access is not read-only", target, env.UnrecordedSites)
+		}
+		if env.Truncated {
+			degrade("access provenance for %s was truncated (%d of %d shown); mutation coverage is incomplete", target, env.Shown, env.Total)
+		}
+		if env.WalkIncomplete != "" {
+			degrade("access provenance for %s had walk_incomplete: %s", target, env.WalkIncomplete)
+		}
+		mutating := false
+		unrecorded := env.UnrecordedSites > 0
+		for _, item := range env.Items {
+			if item.AccessKind.IsMutating() {
+				mutating = true
+			} else if !item.AccessKind.IsVerifiedReadOnly() {
+				unrecorded = true
+			}
+		}
+		switch {
+		case mutating:
+			rec.Tests.MutatingTargets++
+		case !unrecorded && !env.Truncated && env.WalkIncomplete == "":
+			rec.Tests.ReadOnlyTargets++
+		}
 	}
 }
 
