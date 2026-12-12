@@ -188,6 +188,10 @@ var (
 	ErrNestedSandbox = errors.New("sandbox: refusing to nest OS sandbox over provider-owned sandbox")
 	// ErrUnsupportedOS is returned on platforms without local OS workspace sandboxing.
 	ErrUnsupportedOS = errors.New("sandbox: local OS containment is unsupported on this OS")
+	// ErrAllowlistUnenforced is returned on Linux when a caller requires enforced
+	// allowlist egress (such as a Labs credit guardrail) without verified host
+	// nftables and VPC endpoint confinement.
+	ErrAllowlistUnenforced = errors.New("sandbox: Linux bubblewrap cannot enforce allowlist egress without verified host nftables and VPC confinement; launch a managed Labs VM")
 )
 
 // CanSpawnChild enforces monotonic containment: a contained parent cannot spawn
@@ -360,6 +364,13 @@ type WorkspaceSpec struct {
 	DenyNetwork bool
 	// ProxyPort, when > 0 on Seatbelt, limits outbound TCP to localhost:<ProxyPort>.
 	ProxyPort int
+	// RequireEnforcedAllowlist fails closed on Linux bubblewrap when EgressMode is
+	// EgressAllowlist and host-level nftables/VPC confinement (VMConfined) is absent.
+	RequireEnforcedAllowlist bool
+	// VMConfined indicates verified host-level nftables and VPC endpoint confinement
+	// (e.g. a managed Labs cloud VM where outbound traffic from the agent UID is
+	// restricted by nftables to the local sidecar port).
+	VMConfined bool
 }
 
 // PrepareWorkspaceSpec resolves symlinks, git boundary paths (including
@@ -656,6 +667,11 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		}
 	}
 
+	if spec.EgressMode == EgressAllowlist && spec.RequireEnforcedAllowlist {
+		if !spec.VMConfined || spec.ProxyPort <= 0 {
+			return nil, ErrAllowlistUnenforced
+		}
+	}
 	if spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0)) {
 		args = append(args, "--unshare-net")
 	}

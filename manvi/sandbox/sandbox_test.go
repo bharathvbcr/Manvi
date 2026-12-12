@@ -713,3 +713,63 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 		t.Errorf("non-proxy localhost port connect succeeded under EgressAllowlist: err=%v out=%q", oErr, out)
 	}
 }
+
+func TestBuildBwrapArgs_LabsEnforcedAllowlistFailClosedAndVMConfined(t *testing.T) {
+	// Unmanaged local Linux desktop requesting enforced allowlist MUST fail closed.
+	_, err := BuildBwrapArgs(WorkspaceSpec{
+		WorktreeRoot:             "/tmp/work",
+		EgressMode:               EgressAllowlist,
+		ProxyPort:                18443,
+		RequireEnforcedAllowlist: true,
+		VMConfined:               false,
+	})
+	if !errors.Is(err, ErrAllowlistUnenforced) {
+		t.Fatalf("expected ErrAllowlistUnenforced on unmanaged Linux desktop, got %v", err)
+	}
+
+	// Verified VM-confined host with missing sidecar port MUST still fail closed.
+	_, err = BuildBwrapArgs(WorkspaceSpec{
+		WorktreeRoot:             "/tmp/work",
+		EgressMode:               EgressAllowlist,
+		ProxyPort:                0,
+		RequireEnforcedAllowlist: true,
+		VMConfined:               true,
+	})
+	if !errors.Is(err, ErrAllowlistUnenforced) {
+		t.Fatalf("expected ErrAllowlistUnenforced when VMConfined has no ProxyPort, got %v", err)
+	}
+
+	// Verified VM-confined host with sidecar port succeeds without --unshare-net
+	// so loopback reaches the host Bedrock sidecar while host nftables blocks all else.
+	args, err := BuildBwrapArgs(WorkspaceSpec{
+		WorktreeRoot:             "/tmp/work",
+		EgressMode:               EgressAllowlist,
+		ProxyPort:                18443,
+		RequireEnforcedAllowlist: true,
+		VMConfined:               true,
+	})
+	if err != nil {
+		t.Fatalf("expected VM-confined allowlist to succeed, got %v", err)
+	}
+	for _, a := range args {
+		if a == "--unshare-net" {
+			t.Fatalf("VM-confined sidecar mode should not pass --unshare-net: %v", args)
+		}
+	}
+
+	// Unmanaged desktop without RequireEnforcedAllowlist keeps existing behavior.
+	args, err = BuildBwrapArgs(WorkspaceSpec{
+		WorktreeRoot:             "/tmp/work",
+		EgressMode:               EgressAllowlist,
+		ProxyPort:                18443,
+		RequireEnforcedAllowlist: false,
+		VMConfined:               false,
+	})
+	if err != nil {
+		t.Fatalf("expected non-Labs local Linux desktop to succeed without sudo/nftables, got %v", err)
+	}
+	if len(args) == 0 {
+		t.Fatal("expected non-empty bwrap args")
+	}
+}
+
