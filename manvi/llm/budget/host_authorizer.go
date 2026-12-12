@@ -56,13 +56,14 @@ type wireTokenUsage struct {
 }
 
 type wireReserveParams struct {
-	Provider      string `json:"provider"`
-	Model         string `json:"model"`
-	PromptTokens  int    `json:"prompt_tokens"`
-	OutputTokens  int    `json:"output_tokens"`
-	MaxSearches   int    `json:"max_searches,omitempty"`
-	AmountNanoUSD int64  `json:"amount_nano_usd,omitempty"`
-	SessionID     string `json:"session_id,omitempty"`
+	Provider      string          `json:"provider"`
+	Model         string          `json:"model"`
+	ServiceTier   llm.ServiceTier `json:"service_tier,omitempty"`
+	PromptTokens  int             `json:"prompt_tokens"`
+	OutputTokens  int             `json:"output_tokens"`
+	MaxSearches   int             `json:"max_searches,omitempty"`
+	AmountNanoUSD int64           `json:"amount_nano_usd,omitempty"`
+	SessionID     string          `json:"session_id,omitempty"`
 }
 
 type wireReserveResult struct {
@@ -78,12 +79,13 @@ type wireTransportResultParams struct {
 }
 
 type wireSettleParams struct {
-	AttemptID     uint64         `json:"attempt_id"`
-	Provider      string         `json:"provider"`
-	Model         string         `json:"model"`
-	Usage         wireTokenUsage `json:"usage"`
-	ChargeNanoUSD int64          `json:"charge_nano_usd"`
-	SessionID     string         `json:"session_id,omitempty"`
+	AttemptID     uint64          `json:"attempt_id"`
+	Provider      string          `json:"provider"`
+	Model         string          `json:"model"`
+	ServiceTier   llm.ServiceTier `json:"service_tier,omitempty"`
+	Usage         wireTokenUsage  `json:"usage"`
+	ChargeNanoUSD int64           `json:"charge_nano_usd"`
+	SessionID     string          `json:"session_id,omitempty"`
 }
 
 type wireSettleResult struct {
@@ -94,6 +96,7 @@ type wireRetainParams struct {
 	AttemptID    uint64          `json:"attempt_id"`
 	Provider     string          `json:"provider"`
 	Model        string          `json:"model"`
+	ServiceTier  llm.ServiceTier `json:"service_tier,omitempty"`
 	BoundNanoUSD int64           `json:"bound_nano_usd"`
 	PartialUsage *wireTokenUsage `json:"partial_usage,omitempty"`
 	OutputTokens int             `json:"output_tokens,omitempty"`
@@ -106,13 +109,14 @@ type wireRetainResult struct {
 }
 
 type settledCostKey struct {
-	model  string
-	input  int
-	output int
-	cacheR int
-	cacheW int
-	reason int
-	search int
+	model       string
+	serviceTier llm.ServiceTier
+	input       int
+	output      int
+	cacheR      int
+	cacheW      int
+	reason      int
+	search      int
 }
 
 // HostAuthorizer enforces budgets via GitPulse's local pre-flight RPC
@@ -178,6 +182,7 @@ func (h *HostAuthorizer) Reserve(ctx context.Context, req ReserveRequest) (uint6
 	err := h.call(callCtx, OpBudgetReserve, wireReserveParams{
 		Provider:      req.Provider,
 		Model:         req.Model,
+		ServiceTier:   req.ServiceTier,
 		PromptTokens:  req.PromptTokens,
 		OutputTokens:  req.OutputTokens,
 		MaxSearches:   req.MaxSearches,
@@ -219,10 +224,15 @@ func (h *HostAuthorizer) Settle(ctx context.Context, req SettleRequest) (int64, 
 	callCtx, cancel := h.withResolveTimeout(ctx)
 	defer cancel()
 	var res wireSettleResult
+	serviceTier := req.ServiceTier
+	if serviceTier == llm.ServiceTierDefault {
+		serviceTier = req.Usage.ServiceTier
+	}
 	err := h.call(callCtx, OpBudgetSettle, wireSettleParams{
 		AttemptID:     req.AttemptID,
 		Provider:      req.Provider,
 		Model:         req.Model,
+		ServiceTier:   serviceTier,
 		Usage:         toWireTokenUsage(req.Provider, req.Usage),
 		ChargeNanoUSD: req.ChargeNanoUSD,
 		SessionID:     req.SessionID,
@@ -255,6 +265,7 @@ func (h *HostAuthorizer) Retain(ctx context.Context, req RetainRequest) error {
 		AttemptID:    req.AttemptID,
 		Provider:     req.Provider,
 		Model:        req.Model,
+		ServiceTier:  req.ServiceTier,
 		BoundNanoUSD: req.BoundNanoUSD,
 		PartialUsage: partial,
 		OutputTokens: req.OutputTokens,
@@ -287,13 +298,14 @@ func (h *HostAuthorizer) SettledCost(model string, u llm.Usage) (int64, bool) {
 
 func makeSettledCostKey(model string, u llm.Usage) settledCostKey {
 	return settledCostKey{
-		model:  model,
-		input:  u.InputTokens,
-		output: u.OutputTokens,
-		cacheR: u.CacheReadTokens,
-		cacheW: u.CacheWriteTokens,
-		reason: u.ReasoningTokens,
-		search: u.WebSearchRequests,
+		model:       model,
+		serviceTier: u.ServiceTier,
+		input:       u.InputTokens,
+		output:      u.OutputTokens,
+		cacheR:      u.CacheReadTokens,
+		cacheW:      u.CacheWriteTokens,
+		reason:      u.ReasoningTokens,
+		search:      u.WebSearchRequests,
 	}
 }
 

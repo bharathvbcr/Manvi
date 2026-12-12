@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -104,7 +105,7 @@ func TestAMeteredProviderStillPublishesItsPrices(t *testing.T) {
 	}
 	got, ok := pricer.PriceOf(model)
 	want, _ := inner.PriceOf(model)
-	if !ok || got != want {
+	if !ok || !reflect.DeepEqual(got, want) {
 		t.Errorf("PriceOf(%s) = %+v, %v; want the inner table %+v", model, got, ok, want)
 	}
 }

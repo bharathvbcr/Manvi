@@ -123,3 +123,73 @@ func TestReserveRefusesBoundsOutsideRange(t *testing.T) {
 		}
 	}
 }
+
+func TestTierRatesReserveChargeAndFailClosed(t *testing.T) {
+	p := Prices{
+		Rates: Rates{Input: 3000, Output: 15000, CacheWrite: 3750, CacheWrite1h: 6000, CacheRead: 300},
+		TierRates: map[llm.ServiceTier]Rates{
+			llm.ServiceTierFlex:  {Input: 2250, Output: 11250, CacheWrite: 2813, CacheWrite1h: 4500, CacheRead: 225},
+			llm.ServiceTierBatch: {Input: 1500, Output: 7500, CacheWrite: 1875, CacheWrite1h: 3000, CacheRead: 150},
+		},
+		ReasoningInOutput: true,
+	}
+
+	// Default (unset) falls back to standard rates.
+	stdRes, err := p.Reserve(100, 50)
+	if err != nil || stdRes != 100*3750+50*15000 {
+		t.Fatalf("Reserve(default) = (%d, %v), want (%d, nil)", stdRes, err, 100*3750+50*15000)
+	}
+	// Flex tier applies Flex rates.
+	flexRes, err := p.Reserve(100, 50, llm.ServiceTierFlex)
+	if err != nil || flexRes != 100*2813+50*11250 {
+		t.Fatalf("Reserve(flex) = (%d, %v), want (%d, nil)", flexRes, err, 100*2813+50*11250)
+	}
+	// Batch tier applies Batch rates.
+	batchRes, err := p.Reserve(100, 50, llm.ServiceTierBatch)
+	if err != nil || batchRes != 100*1875+50*7500 {
+		t.Fatalf("Reserve(batch) = (%d, %v), want (%d, nil)", batchRes, err, 100*1875+50*7500)
+	}
+	// Unpriced tier fails closed.
+	if _, err := p.Reserve(100, 50, llm.ServiceTier("priority")); err == nil {
+		t.Fatal("Reserve(unpriced tier) succeeded, want fail-closed error")
+	}
+
+	// Charge selects rates by Usage.ServiceTier.
+	u := llm.Usage{InputTokens: 100, OutputTokens: 20}
+	if got, err := p.Charge(u); err != nil || got != 100*3000+20*15000 {
+		t.Fatalf("Charge(default) = (%d, %v)", got, err)
+	}
+	u.ServiceTier = llm.ServiceTierFlex
+	if got, err := p.Charge(u); err != nil || got != 100*2250+20*11250 {
+		t.Fatalf("Charge(flex) = (%d, %v)", got, err)
+	}
+	u.ServiceTier = llm.ServiceTierBatch
+	if got, err := p.Charge(u); err != nil || got != 100*1500+20*7500 {
+		t.Fatalf("Charge(batch) = (%d, %v)", got, err)
+	}
+	u.ServiceTier = llm.ServiceTier("priority")
+	if _, err := p.Charge(u); err == nil {
+		t.Fatal("Charge(unpriced tier) succeeded, want fail-closed error")
+	}
+
+	// Verify all six Bedrock entries in embedded pricing_catalog.json have flex and batch rates.
+	cat, err := DefaultCatalog()
+	if err != nil {
+		t.Fatalf("DefaultCatalog: %v", err)
+	}
+	bedrockPrices := cat.PricesForProvider("bedrock", nil)
+	if len(bedrockPrices) != 6 {
+		t.Fatalf("expected 6 bedrock catalog entries, got %d", len(bedrockPrices))
+	}
+	for id, bp := range bedrockPrices {
+		flex, hasFlex := bp.TierRates[llm.ServiceTierFlex]
+		batch, hasBatch := bp.TierRates[llm.ServiceTierBatch]
+		if !hasFlex || !hasBatch {
+			t.Fatalf("bedrock model %q missing flex/batch tier_rates: %+v", id, bp.TierRates)
+		}
+		if flex.Input >= bp.Rates.Input || batch.Input >= flex.Input {
+			t.Fatalf("bedrock model %q tier rates not discounted: std=%d flex=%d batch=%d",
+				id, bp.Rates.Input, flex.Input, batch.Input)
+		}
+	}
+}

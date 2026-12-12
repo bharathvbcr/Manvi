@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -536,7 +537,7 @@ func TestRecordForwardsOptionalProviderAndStreamContracts(t *testing.T) {
 	}
 
 	gotPrices, ok := rec.PriceOf("mock-model")
-	if !ok || gotPrices != prices {
+	if !ok || !reflect.DeepEqual(gotPrices, prices) {
 		t.Errorf("PriceOf(mock-model) = (%+v, %v), want (%+v, true)", gotPrices, ok, prices)
 	}
 	if _, ok := rec.PriceOf("unknown"); ok {
@@ -782,7 +783,7 @@ func TestRecordWorksWithBudgetProviderInBothOrders(t *testing.T) {
 		bp := &budget.Provider{Inner: live, Ledger: ledger}
 		rec := NewRecord(bp)
 
-		if gotPrices, ok := rec.PriceOf("mock-model"); !ok || gotPrices != prices {
+		if gotPrices, ok := rec.PriceOf("mock-model"); !ok || !reflect.DeepEqual(gotPrices, prices) {
 			t.Fatalf("Record(budget.Provider).PriceOf = (%+v, %v), want (%+v, true)", gotPrices, ok, prices)
 		}
 		if !rec.ReplayableOn("mock-model", "mock-model-sibling") {

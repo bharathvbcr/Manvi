@@ -21,6 +21,91 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 )
 
+func TestHostAuthorizerForwardsServiceTier(t *testing.T) {
+	var reserveTier, settleTier string
+	auth := budget.NewHostAuthorizer(func(ctx context.Context, op string, params any, result any) error {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		switch op {
+		case budget.OpBudgetReserve:
+			reserveTier, _ = m["service_tier"].(string)
+			return json.Unmarshal([]byte(`{"attempt_id":11,"reserved_nano_usd":1000}`), result)
+		case budget.OpBudgetSettle:
+			settleTier, _ = m["service_tier"].(string)
+			return json.Unmarshal([]byte(`{"cost_nano_usd":500}`), result)
+		default:
+			return nil
+		}
+	}, time.Second)
+
+	id, err := auth.Reserve(context.Background(), budget.ReserveRequest{
+		Provider:     "bedrock",
+		Model:        "anthropic.claude-3-7-sonnet-20250219-v1:0",
+		ServiceTier:  llm.ServiceTierFlex,
+		PromptTokens: 100,
+		OutputTokens: 50,
+	})
+	if err != nil || id != 11 {
+		t.Fatalf("Reserve = (%d, %v), want (11, nil)", id, err)
+	}
+	u := llm.Usage{InputTokens: 100, OutputTokens: 50, ServiceTier: llm.ServiceTierFlex}
+	cost, err := auth.Settle(context.Background(), budget.SettleRequest{
+		AttemptID:     id,
+		Provider:      "bedrock",
+		Model:         "anthropic.claude-3-7-sonnet-20250219-v1:0",
+		ServiceTier:   llm.ServiceTierFlex,
+		Usage:         u,
+		ChargeNanoUSD: 500,
+	})
+	if err != nil || cost != 500 {
+		t.Fatalf("Settle = (%d, %v), want (500, nil)", cost, err)
+	}
+	if reserveTier != "flex" || settleTier != "flex" {
+		t.Fatalf("forwarded tiers = (%q, %q), want (\"flex\", \"flex\")", reserveTier, settleTier)
+	}
+	if got, ok := auth.SettledCost("anthropic.claude-3-7-sonnet-20250219-v1:0", u); !ok || got != 500 {
+		t.Fatalf("SettledCost(flex) = (%d, %v), want (500, true)", got, ok)
+	}
+	// Different tier must not collide in SettledCost cache.
+	if _, ok := auth.SettledCost("anthropic.claude-3-7-sonnet-20250219-v1:0", llm.Usage{InputTokens: 100, OutputTokens: 50}); ok {
+		t.Fatal("SettledCost(default) collided with flex tier")
+	}
+}
+
+func TestBudgetProviderFailsClosedOnUnpricedServiceTier(t *testing.T) {
+	var httpCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	l, err := budget.Open(context.Background(), t.TempDir()+"/ledger.json", 1_000_000_000)
+	if err != nil {
+		t.Fatalf("budget.Open: %v", err)
+	}
+	// Anthropic models in pricing_catalog.json have no flex tier_rates, so requesting flex must fail closed before HTTP.
+	p := &budget.Provider{
+		Inner:  anthropic.New(server.URL, adaptertest.Secret("sk-ant-test")),
+		Ledger: l,
+	}
+	_, err = p.Stream(context.Background(), llm.Request{
+		Model:       "claude-haiku-5-5",
+		ServiceTier: llm.ServiceTierFlex,
+		Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+	})
+	if err == nil {
+		t.Fatal("expected fail-closed error for unpriced service tier, got nil")
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("httpCalls = %d, want 0 (must fail closed before HTTP)", httpCalls.Load())
+	}
+}
+
 func TestLedgerImplementsAuthorizer(t *testing.T) {
 	var _ budget.Authorizer = (*budget.Ledger)(nil)
 	var _ budget.Authorizer = (*budget.HostAuthorizer)(nil)

@@ -7,6 +7,18 @@ import (
 	"slices"
 )
 
+// ServiceTier selects a provider execution and pricing tier.
+type ServiceTier string
+
+const (
+	// ServiceTierDefault uses the provider's standard on-demand tier.
+	ServiceTierDefault ServiceTier = ""
+	// ServiceTierFlex requests the discounted Flex execution tier (e.g. Bedrock Flex).
+	ServiceTierFlex ServiceTier = "flex"
+	// ServiceTierBatch requests asynchronous Batch inference pricing and execution.
+	ServiceTierBatch ServiceTier = "batch"
+)
+
 // ToolSchema is a tool offered to the model.
 type ToolSchema struct {
 	Name        string          `json:"name"`
@@ -27,6 +39,8 @@ type Request struct {
 	MaxTokens int `json:"max_tokens,omitempty"`
 	// Effort selects a reasoning tier when the model supports one.
 	Effort string `json:"effort,omitempty"`
+	// ServiceTier selects a provider execution and pricing tier (default, flex, batch).
+	ServiceTier ServiceTier `json:"service_tier,omitempty"`
 	// Temperature is a pointer so "unset" is distinguishable from zero.
 	Temperature *float64 `json:"temperature,omitempty"`
 	// TopP bounds nucleus sampling probability mass.
@@ -234,6 +248,8 @@ type Usage struct {
 	// PricingSource identifies the authoritative pricer that populated
 	// SettledCostNanoUSD (for example "manvi_budget").
 	PricingSource string `json:"pricing_source,omitempty"`
+	// ServiceTier records the execution and pricing tier applied to this call.
+	ServiceTier ServiceTier `json:"service_tier,omitempty"`
 	// TaskID optionally attributes this call's usage to a task identifier.
 	TaskID string `json:"task_id,omitempty"`
 	// Throughput, when the server reports it. Zero means it did not.
@@ -362,6 +378,48 @@ type Provider interface {
 	Capability(model string) (Capability, bool)
 	// Stream begins a model call.
 	Stream(ctx context.Context, req Request) (Stream, error)
+}
+
+// BatchItem pairs a caller-supplied record identifier with a neutral Request
+// for asynchronous batch execution.
+type BatchItem struct {
+	RecordID string  `json:"record_id"`
+	Request  Request `json:"request"`
+}
+
+// BatchJobStatus reports the lifecycle state of a submitted batch job.
+type BatchJobStatus string
+
+const (
+	BatchJobSubmitted  BatchJobStatus = "submitted"
+	BatchJobInProgress BatchJobStatus = "in_progress"
+	BatchJobCompleted  BatchJobStatus = "completed"
+	BatchJobFailed     BatchJobStatus = "failed"
+	BatchJobStopped    BatchJobStatus = "stopped"
+)
+
+// BatchJobInfo describes the current status of an asynchronous batch job.
+type BatchJobInfo struct {
+	JobID          string         `json:"job_id"`
+	Status         BatchJobStatus `json:"status"`
+	Model          string         `json:"model,omitempty"`
+	OutputLocation string         `json:"output_location,omitempty"`
+	FailureMessage string         `json:"failure_message,omitempty"`
+}
+
+// BatchResult pairs a record identifier with its settled Response or error.
+type BatchResult struct {
+	RecordID string   `json:"record_id"`
+	Response Response `json:"response,omitempty"`
+	Error    string   `json:"error,omitempty"`
+}
+
+// BatchProvider is optionally implemented by providers that support
+// asynchronous batch inference without altering synchronous Provider callers.
+type BatchProvider interface {
+	SubmitBatch(ctx context.Context, items []BatchItem) (BatchJobInfo, error)
+	GetBatchJob(ctx context.Context, jobID string) (BatchJobInfo, error)
+	ReadBatchResults(ctx context.Context, job BatchJobInfo) ([]BatchResult, error)
 }
 
 // Registry resolves providers by name. It is the cx.llm service.

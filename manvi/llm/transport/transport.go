@@ -695,6 +695,12 @@ func (c *Client) Get(ctx context.Context, path string) (*http.Response, error) {
 	return c.do(ctx, http.MethodGet, path, nil)
 }
 
+// Put uploads raw payload bytes to path under the same retry policy,
+// credential refresh, SignRequest hook, and admission gate as Post and Get.
+func (c *Client) Put(ctx context.Context, path string, payload []byte) (*http.Response, error) {
+	return c.do(ctx, http.MethodPut, path, payload)
+}
+
 // do runs one request under the retry policy. A nil payload sends no body,
 // which is what distinguishes a GET from a POST here; everything else about
 // the two is deliberately identical.
@@ -795,7 +801,7 @@ func (c *Client) attempt(ctx context.Context, method, path string, payload []byt
 	if err != nil {
 		return nil, &Error{Provider: c.Provider, Err: err, permanent: true, notSent: true}
 	}
-	if payload != nil {
+	if payload != nil && extra.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 

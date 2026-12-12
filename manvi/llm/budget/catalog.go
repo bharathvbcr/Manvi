@@ -4,7 +4,10 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sync"
+
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
 //go:embed pricing_catalog.json
@@ -15,21 +18,27 @@ const CatalogSchemaVersion = 1
 
 // CatalogModel is one model entry in the shared pricing catalog.
 type CatalogModel struct {
-	ModelID           string `json:"model_id"`
-	Provider          string `json:"provider"`
-	Rates             Rates  `json:"rates"`
-	LongPromptAbove   int    `json:"long_prompt_above,omitempty"`
-	LongRates         Rates  `json:"long_rates,omitempty"`
-	ReasoningInOutput bool   `json:"reasoning_in_output,omitempty"`
-	SearchRequest     int64  `json:"search_request,omitempty"`
+	ModelID           string                    `json:"model_id"`
+	Provider          string                    `json:"provider"`
+	Rates             Rates                     `json:"rates"`
+	LongPromptAbove   int                       `json:"long_prompt_above,omitempty"`
+	LongRates         Rates                     `json:"long_rates,omitempty"`
+	TierRates         map[llm.ServiceTier]Rates `json:"tier_rates,omitempty"`
+	ReasoningInOutput bool                      `json:"reasoning_in_output,omitempty"`
+	SearchRequest     int64                     `json:"search_request,omitempty"`
 }
 
 // Prices converts a catalog entry into the budget package's Prices struct.
 func (m CatalogModel) Prices() Prices {
+	var tierRates map[llm.ServiceTier]Rates
+	if len(m.TierRates) > 0 {
+		tierRates = maps.Clone(m.TierRates)
+	}
 	return Prices{
 		Rates:             m.Rates,
 		LongPromptAbove:   m.LongPromptAbove,
 		LongRates:         m.LongRates,
+		TierRates:         tierRates,
 		ReasoningInOutput: m.ReasoningInOutput,
 		SearchRequest:     m.SearchRequest,
 	}

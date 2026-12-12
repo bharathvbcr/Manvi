@@ -26,6 +26,10 @@ type Prices struct {
 	// request whose prompt exceeds it. A model priced flat leaves it zero.
 	LongPromptAbove int   `json:"long_prompt_above,omitempty"`
 	LongRates       Rates `json:"long_rates,omitempty"`
+	// TierRates optionally maps non-default service tiers (e.g. "flex", "batch")
+	// to their discounted token rates. Requesting a non-default tier that is
+	// absent from TierRates fails closed.
+	TierRates map[llm.ServiceTier]Rates `json:"tier_rates,omitempty"`
 	// ReasoningInOutput says the provider's output count already includes
 	// reasoning tokens. Providers disagree on this, and adding reasoning on top
 	// of an output count that contains it bills thinking twice.
@@ -74,7 +78,17 @@ func (p Prices) Validate() error {
 		return errors.New("budget: negative long-prompt threshold")
 	}
 	if p.LongPromptAbove > 0 {
-		return p.LongRates.validate()
+		if err := p.LongRates.validate(); err != nil {
+			return err
+		}
+	}
+	for tier, rates := range p.TierRates {
+		if tier == llm.ServiceTierDefault {
+			return errors.New("budget: empty service tier key in tier_rates")
+		}
+		if err := rates.validate(); err != nil {
+			return fmt.Errorf("budget: service tier %q: %w", tier, err)
+		}
 	}
 	return nil
 }
@@ -84,6 +98,17 @@ func (p Prices) tier(promptTokens int) Rates {
 		return p.LongRates
 	}
 	return p.Rates
+}
+
+func (p Prices) ratesFor(promptTokens int, serviceTier llm.ServiceTier) (Rates, error) {
+	if serviceTier == llm.ServiceTierDefault {
+		return p.tier(promptTokens), nil
+	}
+	r, ok := p.TierRates[serviceTier]
+	if !ok {
+		return Rates{}, fmt.Errorf("budget: no price for service tier %q", serviceTier)
+	}
+	return r, nil
 }
 
 // UnbilledRejector is implemented by a provider that can say an HTTP status
@@ -112,15 +137,26 @@ func (p Prices) Bound(prompt llm.Usage, outputBound int) (int64, error) {
 
 // Reserve bounds what one attempt can cost before it is sent: every prompt
 // token priced at the dearer of a fresh read and a cache write, and every
-// output token the request allows.
-func (p Prices) Reserve(promptBound, outputBound int) (int64, error) {
+// output token the request allows. An optional serviceTier selects rates from
+// TierRates and fails closed when that tier has no configured rates.
+func (p Prices) Reserve(promptBound, outputBound int, tier ...llm.ServiceTier) (int64, error) {
 	if err := p.Validate(); err != nil {
 		return 0, err
 	}
 	if promptBound <= 0 || promptBound > maxTokens || outputBound <= 0 || outputBound > maxTokens {
 		return 0, fmt.Errorf("budget: token bounds %d/%d outside (0, %d]", promptBound, outputBound, maxTokens)
 	}
-	r := p.tier(promptBound)
+	var serviceTier llm.ServiceTier
+	if len(tier) > 1 {
+		return 0, fmt.Errorf("budget: expected at most one service tier, got %d", len(tier))
+	}
+	if len(tier) == 1 {
+		serviceTier = tier[0]
+	}
+	r, err := p.ratesFor(promptBound, serviceTier)
+	if err != nil {
+		return 0, err
+	}
 	in := max(r.Input, r.CacheWrite)
 	return int64(promptBound)*in + int64(outputBound)*r.Output, nil
 }
@@ -143,7 +179,10 @@ func (p Prices) Charge(u llm.Usage) (int64, error) {
 		return 0, fmt.Errorf("budget: cached tokens (%d read, %d written) exceed the %d-token prompt",
 			u.CacheReadTokens, u.CacheWriteTokens, u.InputTokens)
 	}
-	r := p.tier(u.InputTokens)
+	r, err := p.ratesFor(u.InputTokens, u.ServiceTier)
+	if err != nil {
+		return 0, err
+	}
 	write5m := u.CacheWriteTokens - u.CacheWrite1hTokens
 	write1hRate := r.CacheWrite1h
 	if write1hRate <= 0 {

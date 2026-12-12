@@ -61,6 +61,7 @@ type SearchBounder interface {
 type ReserveRequest struct {
 	Provider      string
 	Model         string
+	ServiceTier   llm.ServiceTier
 	AmountNanoUSD int64
 	PromptTokens  int
 	OutputTokens  int
@@ -75,6 +76,7 @@ type SettleRequest struct {
 	AttemptID     uint64
 	Provider      string
 	Model         string
+	ServiceTier   llm.ServiceTier
 	Usage         llm.Usage
 	ChargeNanoUSD int64
 	SessionID     string
@@ -87,6 +89,7 @@ type RetainRequest struct {
 	AttemptID    uint64
 	Provider     string
 	Model        string
+	ServiceTier  llm.ServiceTier
 	BoundNanoUSD int64
 	PartialUsage *llm.Usage
 	OutputTokens int
@@ -118,6 +121,17 @@ type Provider struct {
 	// TaskID optionally attributes settled turns to a task identifier when the
 	// request context does not supply one via WithTaskID.
 	TaskID string
+
+	batchMu   sync.Mutex
+	batchJobs map[string]batchReservation
+}
+
+type batchReservation struct {
+	model     string
+	prices    Prices
+	hasPrices bool
+	records   map[string]uint64
+	order     []uint64
 }
 
 func (p *Provider) authorizer() Authorizer {
@@ -187,6 +201,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 		id, err := auth.Reserve(ctx, ReserveRequest{
 			Provider:      p.Inner.Name(),
 			Model:         req.Model,
+			ServiceTier:   req.ServiceTier,
 			AmountNanoUSD: amount,
 			PromptTokens:  promptBound,
 			OutputTokens:  limits.output,
@@ -214,7 +229,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 		// Every attempt the server accepted before the adapter gave up was
 		// still sent; each keeps its reservation. One that was already
 		// resolved is left alone.
-		return nil, errors.Join(err, p.retainAll(ctx, auth, req.Model, ids()))
+		return nil, errors.Join(err, p.retainAll(ctx, auth, req.Model, req.ServiceTier, ids()))
 	}
 	// The attempt that answered is the last one admitted; it settles from the
 	// stream's usage. An earlier attempt the inner provider made before it
@@ -225,11 +240,12 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 	var id uint64
 	if n := len(all); n > 0 {
 		id = all[n-1]
-		if err := p.retainAll(ctx, auth, req.Model, all[:n-1]); err != nil {
+		if err := p.retainAll(ctx, auth, req.Model, req.ServiceTier, all[:n-1]); err != nil {
 			return nil, errors.Join(err, stream.Close(), auth.Retain(ctx, RetainRequest{
 				AttemptID:    id,
 				Provider:     p.Inner.Name(),
 				Model:        req.Model,
+				ServiceTier:  req.ServiceTier,
 				BoundNanoUSD: -1,
 			}))
 		}
@@ -243,6 +259,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 		inner:       stream,
 		provider:    p.Inner.Name(),
 		model:       req.Model,
+		serviceTier: req.ServiceTier,
 		prices:      limits.prices,
 		hasPrices:   limits.hasPrices,
 		outputBound: limits.output,
@@ -255,13 +272,14 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 
 // retainAll keeps the reservation of every attempt in ids, and reports every
 // failure to do so.
-func (p *Provider) retainAll(ctx context.Context, auth Authorizer, model string, ids []uint64) error {
+func (p *Provider) retainAll(ctx context.Context, auth Authorizer, model string, tier llm.ServiceTier, ids []uint64) error {
 	var err error
 	for _, id := range ids {
 		err = errors.Join(err, auth.Retain(ctx, RetainRequest{
 			AttemptID:    id,
 			Provider:     p.Inner.Name(),
 			Model:        model,
+			ServiceTier:  tier,
 			BoundNanoUSD: -1,
 		}))
 	}
@@ -270,11 +288,12 @@ func (p *Provider) retainAll(ctx context.Context, auth Authorizer, model string,
 
 // requestLimits is what a request to one model is priced at and bounded by.
 type requestLimits struct {
-	prices    Prices
-	hasPrices bool
-	window    int
-	output    int
-	searches  int
+	prices      Prices
+	hasPrices   bool
+	serviceTier llm.ServiceTier
+	window      int
+	output      int
+	searches    int
 }
 
 // limits resolves the price and bounds of req, refusing a request that could
@@ -315,21 +334,27 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 	if !capOK || capability.ContextWindow <= 0 || outputBound <= 0 {
 		return requestLimits{}, fmt.Errorf("budget: %s model %q has no known limits to bound a reservation", p.Inner.Name(), req.Model)
 	}
+	if hasPrices && req.ServiceTier != llm.ServiceTierDefault {
+		if _, ok := prices.TierRates[req.ServiceTier]; !ok {
+			return requestLimits{}, fmt.Errorf("budget: no price for %s model %q service tier %q; it cannot be metered", p.Inner.Name(), req.Model, req.ServiceTier)
+		}
+	}
 	if hasPrices && searches > 0 && prices.SearchRequest <= 0 {
 		return requestLimits{}, fmt.Errorf("budget: %s model %q is sent a web search tool but has no search price; it cannot be metered", p.Inner.Name(), req.Model)
 	}
 	return requestLimits{
-		prices:    prices,
-		hasPrices: hasPrices,
-		window:    capability.ContextWindow,
-		output:    outputBound,
-		searches:  searches,
+		prices:      prices,
+		hasPrices:   hasPrices,
+		serviceTier: req.ServiceTier,
+		window:      capability.ContextWindow,
+		output:      outputBound,
+		searches:    searches,
 	}, nil
 }
 
 // reserve is what one attempt whose body is requestBytes long reserves.
 func (r requestLimits) reserve(requestBytes int) (int64, error) {
-	amount, err := r.prices.Reserve(min(requestBytes+PromptOverheadTokens, r.window), r.output)
+	amount, err := r.prices.Reserve(min(requestBytes+PromptOverheadTokens, r.window), r.output, r.serviceTier)
 	if err != nil {
 		return 0, err
 	}
@@ -378,11 +403,243 @@ func (p *Provider) PriceOf(model string) (Prices, bool) {
 	return pricer.PriceOf(model)
 }
 
+// SubmitBatch reserves batch-tier spend for every item before delegating to an
+// inner llm.BatchProvider. Fails closed if the model or batch tier is unpriced.
+func (p *Provider) SubmitBatch(ctx context.Context, items []llm.BatchItem) (llm.BatchJobInfo, error) {
+	if ctx == nil {
+		return llm.BatchJobInfo{}, errors.New("provider context required")
+	}
+	if err := ctx.Err(); err != nil {
+		return llm.BatchJobInfo{}, err
+	}
+	if p.Inner == nil {
+		return llm.BatchJobInfo{}, errors.New("inner provider required")
+	}
+	bp, ok := p.Inner.(llm.BatchProvider)
+	if !ok {
+		return llm.BatchJobInfo{}, fmt.Errorf("budget: provider %s does not support batch execution", p.Inner.Name())
+	}
+	auth := p.authorizer()
+	if auth == nil {
+		return llm.BatchJobInfo{}, errors.New("budget ledger required")
+	}
+	if len(items) == 0 {
+		return llm.BatchJobInfo{}, errors.New("budget: batch requires at least one item")
+	}
+
+	normalized := make([]llm.BatchItem, len(items))
+	recordIDs := make(map[string]uint64, len(items))
+	reservedIDs := make([]uint64, 0, len(items))
+	var batchModel string
+	var batchPrices Prices
+	var hasPrices bool
+
+	releaseAll := func(err error) error {
+		for _, id := range reservedIDs {
+			err = errors.Join(err, auth.TransportResult(ctx, id, transport.AttemptResult{State: transport.AttemptNotSent}, true))
+		}
+		return err
+	}
+
+	for i, item := range items {
+		req := item.Request
+		req.ServiceTier = llm.ServiceTierBatch
+		limits, err := p.limits(req)
+		if err != nil {
+			return llm.BatchJobInfo{}, releaseAll(err)
+		}
+		if batchModel == "" {
+			batchModel = req.Model
+			batchPrices = limits.prices
+			hasPrices = limits.hasPrices
+		}
+		body, err := json.Marshal(req)
+		if err != nil {
+			return llm.BatchJobInfo{}, releaseAll(fmt.Errorf("budget: sizing batch item %d: %w", i, err))
+		}
+		promptBound := min(len(body)+PromptOverheadTokens, limits.window)
+		var amount int64
+		if limits.hasPrices {
+			amount, err = limits.reserve(len(body))
+			if err != nil {
+				return llm.BatchJobInfo{}, releaseAll(err)
+			}
+		}
+		id, err := auth.Reserve(ctx, ReserveRequest{
+			Provider:      p.Inner.Name(),
+			Model:         req.Model,
+			ServiceTier:   llm.ServiceTierBatch,
+			AmountNanoUSD: amount,
+			PromptTokens:  promptBound,
+			OutputTokens:  limits.output,
+			MaxSearches:   limits.searches,
+		})
+		if err != nil {
+			return llm.BatchJobInfo{}, releaseAll(err)
+		}
+		recID := item.RecordID
+		if recID == "" {
+			recID = fmt.Sprintf("record-%06d", i)
+		}
+		item.RecordID = recID
+		item.Request = req
+		normalized[i] = item
+		recordIDs[recID] = id
+		reservedIDs = append(reservedIDs, id)
+	}
+
+	job, err := bp.SubmitBatch(ctx, normalized)
+	if err != nil {
+		return llm.BatchJobInfo{}, errors.Join(err, p.retainAll(ctx, auth, batchModel, llm.ServiceTierBatch, reservedIDs))
+	}
+	for _, id := range reservedIDs {
+		if terr := auth.TransportResult(ctx, id, transport.AttemptResult{State: transport.AttemptAccepted}, false); terr != nil {
+			return llm.BatchJobInfo{}, errors.Join(terr, p.retainAll(ctx, auth, batchModel, llm.ServiceTierBatch, reservedIDs))
+		}
+	}
+
+	p.batchMu.Lock()
+	if p.batchJobs == nil {
+		p.batchJobs = make(map[string]batchReservation)
+	}
+	p.batchJobs[job.JobID] = batchReservation{
+		model:     batchModel,
+		prices:    batchPrices,
+		hasPrices: hasPrices,
+		records:   recordIDs,
+		order:     reservedIDs,
+	}
+	p.batchMu.Unlock()
+	return job, nil
+}
+
+// GetBatchJob forwards batch job polling to the inner llm.BatchProvider.
+func (p *Provider) GetBatchJob(ctx context.Context, jobID string) (llm.BatchJobInfo, error) {
+	if p.Inner == nil {
+		return llm.BatchJobInfo{}, errors.New("inner provider required")
+	}
+	bp, ok := p.Inner.(llm.BatchProvider)
+	if !ok {
+		return llm.BatchJobInfo{}, fmt.Errorf("budget: provider %s does not support batch execution", p.Inner.Name())
+	}
+	return bp.GetBatchJob(ctx, jobID)
+}
+
+// ReadBatchResults fetches completed batch outputs from the inner
+// llm.BatchProvider and settles each record's batch-tier usage against the
+// Authorizer/Ledger.
+func (p *Provider) ReadBatchResults(ctx context.Context, job llm.BatchJobInfo) ([]llm.BatchResult, error) {
+	if p.Inner == nil {
+		return nil, errors.New("inner provider required")
+	}
+	bp, ok := p.Inner.(llm.BatchProvider)
+	if !ok {
+		return nil, fmt.Errorf("budget: provider %s does not support batch execution", p.Inner.Name())
+	}
+	auth := p.authorizer()
+	if auth == nil {
+		return nil, errors.New("budget ledger required")
+	}
+	results, err := bp.ReadBatchResults(ctx, job)
+	if err != nil {
+		return nil, err
+	}
+
+	p.batchMu.Lock()
+	res, hasRes := p.batchJobs[job.JobID]
+	if hasRes {
+		delete(p.batchJobs, job.JobID)
+	}
+	p.batchMu.Unlock()
+
+	if !hasRes {
+		return results, nil
+	}
+
+	taskID := TaskIDFromContext(ctx)
+	if taskID == "" {
+		taskID = p.TaskID
+	}
+
+	settledIDs := make(map[uint64]bool, len(results))
+	var settleErr error
+	for i := range results {
+		r := &results[i]
+		attemptID, found := res.records[r.RecordID]
+		if !found {
+			continue
+		}
+		if r.Error != "" {
+			settleErr = errors.Join(settleErr, auth.Retain(ctx, RetainRequest{
+				AttemptID:    attemptID,
+				Provider:     p.Inner.Name(),
+				Model:        res.model,
+				ServiceTier:  llm.ServiceTierBatch,
+				BoundNanoUSD: -1,
+			}))
+			settledIDs[attemptID] = true
+			continue
+		}
+		if r.Response.Usage.ServiceTier == llm.ServiceTierDefault {
+			r.Response.Usage.ServiceTier = llm.ServiceTierBatch
+		}
+		charge := int64(-1)
+		if res.hasPrices {
+			var cerr error
+			charge, cerr = res.prices.Charge(r.Response.Usage)
+			if cerr != nil {
+				settleErr = errors.Join(settleErr, fmt.Errorf("budget: batch record %q: %w", r.RecordID, cerr),
+					auth.Retain(ctx, RetainRequest{
+						AttemptID:    attemptID,
+						Provider:     p.Inner.Name(),
+						Model:        res.model,
+						ServiceTier:  llm.ServiceTierBatch,
+						BoundNanoUSD: -1,
+					}))
+				settledIDs[attemptID] = true
+				continue
+			}
+		}
+		settled, serr := auth.Settle(ctx, SettleRequest{
+			AttemptID:     attemptID,
+			Provider:      p.Inner.Name(),
+			Model:         res.model,
+			ServiceTier:   r.Response.Usage.ServiceTier,
+			Usage:         r.Response.Usage,
+			ChargeNanoUSD: charge,
+		})
+		if serr != nil {
+			settleErr = errors.Join(settleErr, serr)
+		} else {
+			r.Response.Usage.SettledCostNanoUSD = settled
+			r.Response.Usage.PricingSource = PricingSourceManviBudget
+			if taskID != "" && r.Response.Usage.TaskID == "" {
+				r.Response.Usage.TaskID = taskID
+			}
+		}
+		settledIDs[attemptID] = true
+	}
+
+	for _, id := range res.order {
+		if !settledIDs[id] {
+			settleErr = errors.Join(settleErr, auth.Retain(ctx, RetainRequest{
+				AttemptID:    id,
+				Provider:     p.Inner.Name(),
+				Model:        res.model,
+				ServiceTier:  llm.ServiceTierBatch,
+				BoundNanoUSD: -1,
+			}))
+		}
+	}
+	return results, settleErr
+}
+
 type budgetStream struct {
 	ctx         context.Context
 	inner       llm.Stream
 	provider    string
 	model       string
+	serviceTier llm.ServiceTier
 	prices      Prices
 	hasPrices   bool
 	outputBound int
@@ -437,12 +694,16 @@ func (s *budgetStream) resolve(usage *llm.Usage) error {
 				AttemptID:    s.id,
 				Provider:     s.provider,
 				Model:        s.model,
+				ServiceTier:  s.serviceTier,
 				BoundNanoUSD: bound,
 				PartialUsage: partial,
 				OutputTokens: s.outputBound,
 				MaxSearches:  s.searches,
 			})
 			return
+		}
+		if s.serviceTier != llm.ServiceTierDefault && usage.ServiceTier == llm.ServiceTierDefault {
+			usage.ServiceTier = s.serviceTier
 		}
 		charge := int64(-1)
 		if s.hasLocalPrices() {
@@ -455,6 +716,7 @@ func (s *budgetStream) resolve(usage *llm.Usage) error {
 						AttemptID:    s.id,
 						Provider:     s.provider,
 						Model:        s.model,
+						ServiceTier:  s.serviceTier,
 						BoundNanoUSD: -1,
 					}),
 				)
@@ -465,6 +727,7 @@ func (s *budgetStream) resolve(usage *llm.Usage) error {
 			AttemptID:     s.id,
 			Provider:      s.provider,
 			Model:         s.model,
+			ServiceTier:   usage.ServiceTier,
 			Usage:         *usage,
 			ChargeNanoUSD: charge,
 		})
@@ -498,6 +761,9 @@ func (s *budgetStream) partialBound() (int64, *llm.Usage) {
 	u, ok := s.UsageSoFar()
 	if !ok {
 		return -1, nil
+	}
+	if s.serviceTier != llm.ServiceTierDefault && u.ServiceTier == llm.ServiceTierDefault {
+		u.ServiceTier = s.serviceTier
 	}
 	if !s.hasLocalPrices() {
 		return -1, &u
