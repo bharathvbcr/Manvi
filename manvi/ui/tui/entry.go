@@ -38,9 +38,11 @@ type Entry struct {
 	// settle does not undo an entry opened on purpose.
 	foldSet bool
 
-	// call is the tool call a result answers, when the result came straight
-	// after it. The result's row then names the call, and the call's own row
-	// is not drawn again above it.
+	// call is the tool call a result answers. When under is false (the result
+	// came straight after the call), the result's row names the call and the
+	// call's own row is absorbed. When under is true, the call keeps its own
+	// row above the intervening decision entries while the result retains the
+	// link for diff rendering and slash-command detection.
 	call *Entry
 	// absorbed marks an entry that draws no rows because another row says what
 	// it would: a call whose result took its row, or a result that only
@@ -575,6 +577,13 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			add(failedCall(callLine(ev, th, callFailed), th, body, ""))
 		default:
 			add(callLine(ev, th, callDone).Truncate(body))
+			if e.Foldable && !e.Folded {
+				if ed, ok := extractFileEdit(ev, 0); ok {
+					for _, l := range renderEditDiff(ed, th, body, 0) {
+						add(l)
+					}
+				}
+			}
 		}
 
 	case ui.KindToolResult:
@@ -639,10 +648,10 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			if len(head) > 0 {
 				add(head.Truncate(body))
 			}
-			// When unfolding a successful file edit whose raw tool text is only
-			// a confirmation line ("patched a.go (N bytes)"), render the
-			// synthesized unified/side-by-side diff alongside what the tool said.
-			if !ev.IsError && e.call != nil && confirms(e.call.Event, text) {
+			// When unfolding a successful file edit, render the synthesized
+			// unified/side-by-side diff above what the tool said (including any
+			// appended navigator impact notes or reuse notes).
+			if !ev.IsError && e.call != nil {
 				if ed, ok := extractFileEdit(e.call.Event, 0); ok {
 					for _, l := range renderEditDiff(ed, th, inner, 0) {
 						add(quote(l))
@@ -828,8 +837,8 @@ func beyondPosture(posture string, weak []string) []string {
 // what came back, and one that failed keeps the head of what it printed.
 func (e *Entry) summarized() bool {
 	switch e.Event.Kind {
-	case ui.KindToolResult, ui.KindNotice, ui.KindReport:
-		// A notice or report folds its detail alone; see build.
+	case ui.KindToolStart, ui.KindToolResult, ui.KindNotice, ui.KindReport:
+		// A notice, report, or foldable tool call folds its detail alone; see build.
 		return false
 	}
 	return e.Folded
@@ -879,10 +888,10 @@ func (e *Entry) resultHead(th Theme) render.Line {
 		state = callFailed
 	}
 	switch {
-	case e.call != nil:
-		return callLine(e.call.Event, th, state)
 	case e.under:
 		return nil
+	case e.call != nil:
+		return callLine(e.call.Event, th, state)
 	case e.Event.Tool != "":
 		return callLine(ui.Event{Tool: e.Event.Tool}, th, state)
 	}
@@ -940,7 +949,7 @@ func (e *Entry) outcomeRow(head render.Line, text string, th Theme, body int, pl
 		return render.Styled(expandTabs(first), plain).Append(more, th.Subtle())
 	}
 
-	if e.call != nil && confirms(e.call.Event, text) {
+	if !e.under && e.call != nil && confirms(e.call.Event, text) {
 		// "Edited a.go" followed by the tool saying it patched a.go is the
 		// same thing twice. The line is still there when the row is opened.
 		return head.Truncate(body)
