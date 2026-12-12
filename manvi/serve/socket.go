@@ -385,6 +385,13 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 		IdleExitMS:      s.cfg.IdleExit.Milliseconds(),
 		HardRules:       s.opts.HardRules,
 		Posture:         string(posture),
+	return ServeStatusResult{
+		Protocol:   ProtocolVersion,
+		OwnerID:    s.owner,
+		ProcessID:  s.pid,
+		Controller: controller,
+		Jobs:       s.cfg.Managed.Jobs(),
+		IdleExitMS: s.cfg.IdleExit.Milliseconds(),
 	}
 }
 

@@ -48,13 +48,10 @@ func TestServeGatesRedirectTargetsUnderTheDevCouncilPosture(t *testing.T) {
 		{"echo x >> .devcouncil/harness-grants.json", policy.RuleRestrictedPath},
 	} {
 		d := decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, CommandCheckParams{
-			Command: tc.command,
-			Root:    root,
-			Scope: &HostScope{
-				TaskID:          "task-redirect",
-				AllowedCommands: []string{"git diff *", "echo *"},
-			},
-			EnforceAllowlist: boolPtr(true),
+			Command:          tc.command,
+			Root:             root,
+			AllowedCommands:  []string{"git diff *", "echo *"},
+			EnforceAllowlist: true,
 		}))[0])
 		if d.Action != policy.Deny {
 			t.Errorf("%q: action = %q rule = %q demoted = %q, want deny/%q",
@@ -147,13 +144,13 @@ func TestServeCommandsWithoutARedirectAreUnchanged(t *testing.T) {
 		action  policy.Action
 		rule    policy.RuleID
 	}{
-		{"ls -la", policy.Allow, policy.RuleCommandNoLease},
+		{"ls -la", policy.Allow, policy.RuleCommandNotAllowed},
 		{"git status", policy.Allow, policy.RuleNone},
 		{"git push --force origin main", policy.Deny, policy.RuleCommandForcePush},
 		// Skipping the repository's hooks is allowed (owner decision,
-		// 2026-10-24): with no scope or allowlist, the host posture demotes
-		// command.no_lease. Skipping signing is still a hard refusal.
-		{"git commit --no-verify -m x", policy.Allow, policy.RuleCommandNoLease},
+		// 2026-10-24): the command is in no allowlist, which the host posture
+		// demotes. Skipping signing is still a hard refusal.
+		{"git commit --no-verify -m x", policy.Allow, policy.RuleCommandNotAllowed},
 		{"git commit --no-gpg-sign -m x", policy.Deny, policy.RuleCommandBypassFlag},
 		// A read-only git command whose arguments do more than read is refused
 		// under its own rule. It used to be reported as command.bypass_flag, so
@@ -162,18 +159,18 @@ func TestServeCommandsWithoutARedirectAreUnchanged(t *testing.T) {
 		{`git log -1 --format=%s "$(pick)"`, policy.Deny, gitReadArgument},
 		// An unbound variable is judged by its spelling (owner decision,
 		// 2026-10-24); a git log of it reads nothing beyond the repository.
-		{`git log -1 --format=%s "$b"`, policy.Allow, policy.RuleCommandNoLease},
+		{`git log -1 --format=%s "$b"`, policy.Allow, policy.RuleCommandNotAllowed},
 		{"git show HEAD:.env", policy.Deny, gitReadArgument},
 		{"git diff --output=x", policy.Deny, gitReadArgument},
 		{"git -c core.pager=sh log", policy.Deny, gitReadArgument},
 		{"", policy.Deny, policy.RuleCommandEmpty},
-		// The substituted command is judged as itself: `date` has no lease, so
-		// the line is refused under `date`'s own soft command.no_lease — which
-		// the host posture demotes, exactly as it demotes `ls -la` above. It
-		// used to be re-issued as a hard command.substitution, making the same
-		// refusal negotiable or not by where the command was written
-		// (DevCouncil 92569677).
-		{"echo $(date)", policy.Allow, policy.RuleCommandNoLease},
+		// The substituted command is judged as itself: `date` is in no
+		// allowlist, so the line is refused under `date`'s own soft
+		// command.not_allowed — which the host posture demotes, exactly as it
+		// demotes `ls -la` above. It used to be re-issued as a hard
+		// command.substitution, making the same refusal negotiable or not by
+		// where the command was written (DevCouncil 92569677).
+		{"echo $(date)", policy.Allow, policy.RuleCommandNotAllowed},
 		// What must stay hard inside a substitution, and ahead of an earlier
 		// clause: neither position may launder git safety.
 		{"echo $(git push --force origin main)", policy.Deny, policy.RuleCommandForcePush},
@@ -210,7 +207,7 @@ func TestServeRefusesAnUnmodelledProgramHandedAnUnverifiableOperand(t *testing.T
 				Command:          command,
 				Root:             root,
 				AllowedCommands:  []string{"go build *", "sqlite3 *"},
-				EnforceAllowlist: boolPtr(true),
+				EnforceAllowlist: true,
 			}))[0])
 			if d.Action != policy.Deny || d.Rule != operandUnverifiable {
 				t.Errorf("%q under %q: action = %q rule = %q demoted = %q, want deny/%s",

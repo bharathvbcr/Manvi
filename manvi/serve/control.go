@@ -99,11 +99,6 @@ type ServeStatusResult struct {
 	// IdleExitMS is how long the server waits with no client and no job before it
 	// exits, in milliseconds.
 	IdleExitMS int64 `json:"idle_exit_ms"`
-	// HardRules reports whether repository hard rules are active on this server,
-	// so a non-controller socket client can inspect gate posture before taking over.
-	HardRules bool `json:"hard_rules"`
-	// Posture mirrors the server's policy posture ("host" or "devcouncil").
-	Posture string `json:"posture"`
 }
 
 // ServeStopAllParams is serve.stop_all's request.

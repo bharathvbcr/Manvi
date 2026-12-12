@@ -248,13 +248,9 @@ type CommandCheckParams struct {
 	// reset, --no-gpg-sign — which nothing in a typical host checks and which
 	// destroy the evidence other gates reason about.
 	//
-	// When omitted (nil), it defaults to `Scope != nil`: scoped requests
-	// enforce `command.not_allowed` by default (matching `policy.check.file`
-	// enforcing `scope.planned_files`), while unscoped `PostureHost` requests
-	// keep demoting soft denials. A scoped host that only tracks file scope and
-	// wants advisory command allowlists passes `enforce_allowlist: false`
-	// explicitly to opt into demotion.
-	EnforceAllowlist *bool `json:"enforce_allowlist,omitempty"`
+	// A host that wants the full ladder sets this true and supplies a real
+	// allowlist. That is a tightening, so it is opt-in rather than default.
+	EnforceAllowlist bool `json:"enforce_allowlist,omitempty"`
 }
 
 // errCommandRootMissing is what the redirect rung's write evaluator reports
@@ -508,56 +504,47 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	// which no absolute path is treated as this tree's own dev CLI.
 	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
 
-	// Under PostureDevCouncil, a missing scope passes a nil task to the gate so
-	// non-bootstrap commands deny with RuleCommandNoLease (matching
-	// policy.check.file denying with RuleNoTask). Under PostureHost with no
-	// scope, construct the synthetic host-scope task only when the caller
-	// supplied top-level AllowedCommands; otherwise pass nil so PostureHost
-	// demotes RuleCommandNoLease honestly.
-	//
-	// A declared task contributes its own allowlist and its id, so a command
-	// the task authorises is judged as authorised and the decision names the
-	// task it was measured against.
-	var task *dc.Task
-	id := hostScopeID
+	// Under PostureDevCouncil a missing scope means no task lease, so pass nil
+	// to EvaluateCommand and let the ladder deny non-bootstrap commands with
+	// RuleCommandNoLease — matching policy.check.file's RuleNoTask behavior.
+	// Under PostureHost, carry the host's declared scope as a synthesised task
+	// so hosts without a DevCouncil task model can still supply allowlists or
+	// opt into enforce_allowlist without hitting RuleCommandNoLease.
+	var scope *dc.Task
+	var id string
 	if p.Scope != nil {
 		allowed := append(append([]string(nil), p.AllowedCommands...), p.Scope.AllowedCommands...)
-		if p.Scope.TaskID != "" {
-			id = p.Scope.TaskID
+		id = p.Scope.TaskID
+		if id == "" {
+			id = hostScopeID
 		}
-		task = &dc.Task{
+		scope = &dc.Task{
 			ID:              id,
 			Title:           "embedding host scope",
 			AllowedCommands: allowed,
 		}
-	} else if s.posture == PostureHost && len(p.AllowedCommands) > 0 {
-		task = &dc.Task{
-			ID:              hostScopeID,
+	} else if s.posture != PostureDevCouncil {
+		id = hostScopeID
+		scope = &dc.Task{
+			ID:              id,
 			Title:           "embedding host scope",
 			AllowedCommands: p.AllowedCommands,
 		}
 	}
-	d := cmdGate.EvaluateCommand(p.Command, task)
+	d := cmdGate.EvaluateCommand(p.Command, scope)
 
-	// The files this command line redirects into are judged after any
-	// demotion below, for the same reason the harness gate judges them after
-	// settle: a refusal that is about to be relaxed must not carry an
+	// The files this command line redirects into are judged before the
+	// demotion below, for the same reason the harness gate judges them before
+	// its own: a refusal that is about to be relaxed must not carry an
 	// unexamined write through with it. Under PostureHost every Soft denial is
-	// demoted when allowlist enforcement is off, so without the redirect rung
-	// below a host asking about `nope > .env` would be told "allowed".
+	// demoted, so without this a host asking about `nope > .env` would be told
+	// "allowed" — the allowlist refusal demoted, the write to .env never
+	// looked at.
 	// An empty command has nothing to run and nothing to grant; it is Hard, so
 	// it never reaches this demotion. Stated here because it is the one command
 	// outcome a host might expect to be demoted and must not be.
-	enforceAllowlist := p.Scope != nil
-	if p.EnforceAllowlist != nil {
-		enforceAllowlist = *p.EnforceAllowlist
-	}
-	if !enforceAllowlist {
-		reason := "serve.posture=host: allowlist not enforced (enforce_allowlist=false)"
-		if p.Scope != nil {
-			reason = "serve.posture=host: caller requested allowlist demotion (enforce_allowlist=false)"
-		}
-		d = s.posture.demote(d, reason)
+	if !p.EnforceAllowlist {
+		d = s.posture.demote(d, "serve.posture=host: allowlist not enforced (enforce_allowlist=false)")
 	}
 	// A hard refusal for an unreadable construct — `cd`, a heredoc, a
 	// substitution — says the gate could not read the line, not that it forbids
