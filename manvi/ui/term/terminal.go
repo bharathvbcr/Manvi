@@ -47,6 +47,10 @@ type Terminal struct {
 
 	profile render.Profile
 	unicode bool
+	// bgLight and bgKnown are the polarity the host terminal reported for its
+	// background when Start asked (OSC 11). bgKnown is false when it was not
+	// asked or did not answer in time.
+	bgLight, bgKnown bool
 	// mouse, motion, paste, focus, and kitty record what was enabled, so
 	// teardown disables exactly what setup turned on.
 	mouse  bool
@@ -102,6 +106,19 @@ func (t *Terminal) Profile() render.Profile { return t.profile }
 
 // Unicode reports whether box-drawing and block glyphs are safe to use.
 func (t *Terminal) Unicode() bool { return t.unicode }
+
+// MeasuredLightBackground reports whether the host terminal said its
+// background is light, and whether it said anything at all. It is only known
+// after Start has asked, and only when the environment had not already
+// answered; callers fall back to DetectLightBackground otherwise.
+func (t *Terminal) MeasuredLightBackground() (light, known bool) {
+	if t == nil {
+		return false, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.bgLight, t.bgKnown
+}
 
 // Border returns the border set appropriate to this terminal.
 func (t *Terminal) Border() render.Border {
@@ -186,6 +203,18 @@ func (t *Terminal) Start(opts Options) error {
 	}
 	t.saved = saved
 	t.started = true
+
+	// Ask the host for its background while the terminal is raw and before the
+	// input reader or any reporting mode exists, so the reply cannot be
+	// mistaken for a keystroke. A reply that arrives after the deadline is
+	// discarded by the input decoder.
+	t.bgLight, t.bgKnown = false, false
+	// Start has already required both ends to be a tty.
+	if shouldProbeBackground(t.profile) {
+		if bg, ok := probeBackground(t.in, t.out, probeTimeout); ok {
+			t.bgLight, t.bgKnown = isLightColor(bg)
+		}
+	}
 
 	var b strings.Builder
 	if opts.AltScreen {
