@@ -357,10 +357,6 @@ func (s *SocketServer) OwnerID() string { return s.owner }
 func (s *SocketServer) Status() ServeStatusResult { return s.status(true) }
 
 func (s *SocketServer) status(controller bool) ServeStatusResult {
-	posture := s.opts.Posture
-	if posture == "" {
-		posture = PostureHost
-	}
 	s.mu.Lock()
 	hasCtrl := s.ctrl != nil
 	state := ControllerStateNone
@@ -383,15 +379,6 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 		WaitingClients:  waiting,
 		Jobs:            s.cfg.Managed.Jobs(),
 		IdleExitMS:      s.cfg.IdleExit.Milliseconds(),
-		HardRules:       s.opts.HardRules,
-		Posture:         string(posture),
-	return ServeStatusResult{
-		Protocol:   ProtocolVersion,
-		OwnerID:    s.owner,
-		ProcessID:  s.pid,
-		Controller: controller,
-		Jobs:       s.cfg.Managed.Jobs(),
-		IdleExitMS: s.cfg.IdleExit.Milliseconds(),
 	}
 }
 
