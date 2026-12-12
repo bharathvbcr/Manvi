@@ -228,22 +228,25 @@ func (d *droppedCalls) has(acc *callAccumulator) bool {
 // steps returns the steps to replay, less any call in dropped.
 func (c *continuation) steps(dropped *droppedCalls) ([]json.RawMessage, error) {
 	if len(c.complete) > 0 {
-		if dropped == nil {
-			return c.complete, nil
-		}
 		kept := make([]json.RawMessage, 0, len(c.complete))
 		seen := map[callKey]int{}
 		for _, raw := range c.complete {
-			var step struct{ Type, ID, Name string }
-			if json.Unmarshal(raw, &step) == nil && step.Type == TypeFunctionCall {
-				key := callKey{step.ID, step.Name}
-				n := seen[key]
-				seen[key]++
-				if _, cut := dropped.ordinals[key][n]; cut {
-					continue
+			if dropped != nil {
+				var step struct{ Type, ID, Name string }
+				if json.Unmarshal(raw, &step) == nil && step.Type == TypeFunctionCall {
+					key := callKey{step.ID, step.Name}
+					n := seen[key]
+					seen[key]++
+					if _, cut := dropped.ordinals[key][n]; cut {
+						continue
+					}
 				}
 			}
-			kept = append(kept, raw)
+			cleaned, err := stripThoughtSummary(raw)
+			if err != nil {
+				return nil, err
+			}
+			kept = append(kept, cleaned)
 		}
 		return kept, nil
 	}
@@ -267,26 +270,30 @@ func (c *continuation) steps(dropped *droppedCalls) ([]json.RawMessage, error) {
 				}
 				fields["arguments"] = json.RawMessage(args)
 			}
-			for _, part := range []struct{ field, text string }{{"content", s.text.String()}, {"summary", s.thought.String()}} {
-				if part.text == "" {
-					continue
-				}
+			if text := s.text.String(); text != "" {
 				var content []json.RawMessage
-				if len(fields[part.field]) > 0 {
-					if err := json.Unmarshal(fields[part.field], &content); err != nil {
+				if len(fields["content"]) > 0 {
+					if err := json.Unmarshal(fields["content"], &content); err != nil {
 						return nil, err
 					}
 				}
-				block, err := json.Marshal(wireContent{Type: DeltaText, Text: part.text})
+				block, err := json.Marshal(wireContent{Type: DeltaText, Text: text})
 				if err != nil {
 					return nil, err
 				}
 				content = append(content, block)
-				fields[part.field], err = json.Marshal(content)
+				fields["content"], err = json.Marshal(content)
 				if err != nil {
 					return nil, err
 				}
 			}
+		}
+		// Human-readable thought summaries live only in the neutral
+		// llm.ReasoningBlock so the session privacy scrubber can redact them.
+		// Opaque replay state retains the thought signature and any unknown
+		// provider fields without duplicating readable summary text.
+		if s.kind == StepThought || isThoughtStep(fields) {
+			deleteThoughtSummaryFields(fields)
 		}
 		raw, err := json.Marshal(fields)
 		if err != nil {
@@ -297,16 +304,66 @@ func (c *continuation) steps(dropped *droppedCalls) ([]json.RawMessage, error) {
 	return out, nil
 }
 
-// Replaying opaque fields must not override a caller's changed tool arguments
-// or prose. That would send a request different from the neutral journal.
+// stripThoughtSummary removes any human-readable summary field from a
+// StepThought snapshot while preserving type, signature, and unknown opaque
+// fields. Non-thought steps and thought steps without a summary are returned
+// unchanged.
+func stripThoughtSummary(raw json.RawMessage) (json.RawMessage, error) {
+	var step struct{ Type string }
+	if json.Unmarshal(raw, &step) != nil || step.Type != StepThought {
+		return raw, nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return raw, nil
+	}
+	if !deleteThoughtSummaryFields(fields) {
+		return raw, nil
+	}
+	return json.Marshal(fields)
+}
+
+func deleteThoughtSummaryFields(fields map[string]json.RawMessage) bool {
+	deleted := false
+	for k := range fields {
+		if strings.EqualFold(k, "summary") {
+			delete(fields, k)
+			deleted = true
+		}
+	}
+	return deleted
+}
+
+func isThoughtStep(fields map[string]json.RawMessage) bool {
+	if raw, ok := fields["type"]; ok {
+		var t string
+		return json.Unmarshal(raw, &t) == nil && t == StepThought
+	}
+	for k, raw := range fields {
+		if strings.EqualFold(k, "type") {
+			var t string
+			if json.Unmarshal(raw, &t) == nil && t == StepThought {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Replaying opaque fields must not override a caller's changed tool arguments,
+// prose, or (in legacy journals) retained thought summaries. That would send a
+// request different from the neutral journal.
 func validateContinuation(msg llm.Message, steps []json.RawMessage) error {
 	var calls []llm.ToolCallBlock
 	var text strings.Builder
+	var thoughtSummary strings.Builder
+	hasThoughtSummary := false
 	for _, raw := range steps {
 		var step struct {
 			Type, ID, Name string
 			Arguments      json.RawMessage
 			Content        []wireContent
+			Summary        []wireContent
 		}
 		if err := json.Unmarshal(raw, &step); err != nil {
 			return fmt.Errorf("gemini: invalid continuation step: %w", err)
@@ -324,16 +381,26 @@ func validateContinuation(msg llm.Message, steps []json.RawMessage) error {
 		if step.Type == TypeFunctionCall {
 			calls = append(calls, llm.ToolCallBlock{ID: llm.CallID(step.ID), Name: step.Name, Arguments: step.Arguments})
 		}
+		if step.Type == StepThought && len(step.Summary) > 0 {
+			hasThoughtSummary = true
+			for _, block := range step.Summary {
+				if block.Type != DeltaText {
+					return fmt.Errorf("gemini: continuation thought step holds unsupported summary block type %q; this adapter cannot verify it against the journaled message, so the turn is refused rather than replayed", llm.TruncateForMessage(block.Type))
+				}
+				thoughtSummary.WriteString(block.Text)
+			}
+		}
 		if step.Type == InputModelOutput {
 			for _, block := range step.Content {
-				if block.Type == DeltaText {
-					text.WriteString(block.Text)
+				if block.Type != DeltaText {
+					return fmt.Errorf("gemini: continuation model_output step holds unsupported content block type %q; this adapter cannot verify it against the journaled message, so the turn is refused rather than replayed", llm.TruncateForMessage(block.Type))
 				}
+				text.WriteString(block.Text)
 			}
 		}
 	}
 	expected := msg.ToolCalls()
-	if len(calls) != len(expected) || text.String() != msg.Text() {
+	if len(calls) != len(expected) || text.String() != msg.Text() || (hasThoughtSummary && thoughtSummary.String() != reasoningText(msg)) {
 		return errors.New("gemini: private continuation differs from journaled assistant content; use parameter references for sensitive data or start a new history")
 	}
 	for i, call := range calls {
@@ -342,6 +409,16 @@ func validateContinuation(msg llm.Message, steps []json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+func reasoningText(msg llm.Message) string {
+	var b strings.Builder
+	for _, block := range msg.Content {
+		if r, ok := block.(llm.ReasoningBlock); ok {
+			b.WriteString(r.Text)
+		}
+	}
+	return b.String()
 }
 
 // knownStepType reports whether a model step is one the adapter reads: the
