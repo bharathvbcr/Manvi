@@ -71,6 +71,12 @@ type Server struct {
 	// activeLanes is the live lane pool while Serve is running, used by
 	// serve.cancel to cancel queued or in-flight lane requests.
 	activeLanes *lanes
+	// protocolMismatch latches true for the current connection after hello
+	// refuses an incompatible protocol version, blocking non-hello ops until a
+	// compatible hello succeeds or a new connection attaches.
+	protocolMismatch bool
+	// host records the calling program name reported by hello for diagnostics.
+	host string
 
 	// chat holds per-conversation compaction ledgers and calibrators. It is
 	// what makes compaction one-way rather than recomputed each step.
@@ -277,6 +283,8 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 	s.mu.Lock()
 	s.out = bufio.NewWriter(w)
 	s.laneErr = nil
+	s.protocolMismatch = false
+	s.host = ""
 	s.mu.Unlock()
 
 	if s.hostRPC != nil {
@@ -306,6 +314,8 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 			err = s.laneErr
 		}
 		s.laneErr = nil
+		s.protocolMismatch = false
+		s.host = ""
 		s.out = bufio.NewWriter(io.Discard)
 		s.mu.Unlock()
 	}()
@@ -420,6 +430,20 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 			}
 			continue
 		}
+		s.mu.Lock()
+		mismatched := s.protocolMismatch
+		s.mu.Unlock()
+		if mismatched && req.Op != OpHello {
+			s.writeResponse(Response{
+				ID:    req.ID,
+				OK:    false,
+				Error: badRequest("protocol mismatch latched from failed hello; refusing %q", req.Op),
+			})
+			if flushErr := s.flush(); flushErr != nil {
+				return flushErr
+			}
+			continue
+		}
 
 		// Cheap operations are answered here; anything that can block goes to
 		// its lane (lanes.go), so a slow call never holds the read loop.
@@ -488,13 +512,17 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 	s.dispatchLane(ctx, req, nil)
 }
 
+func (s *Server) diagnosticsWriter() io.Writer {
+	if s.diagnostics != nil {
+		return s.diagnostics
+	}
+	return os.Stderr
+}
+
 // dispatchLane runs one request and writes exactly one response, normalizing
 // errors from a serve.cancel-cancelled request to E_CANCELLED.
 func (s *Server) dispatchLane(ctx context.Context, req Request, cancelEntry *laneCancelEntry) {
-	diagnostics := s.diagnostics
-	if diagnostics == nil {
-		diagnostics = os.Stderr
-	}
+	diagnostics := s.diagnosticsWriter()
 	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
 		if cancelEntry != nil && cancelEntry.cancelled.Load() {
@@ -577,6 +605,9 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	low := max(hostMin, MinProtocolVersion)
 	high := min(hostMax, MaxProtocolVersion)
 	if low > high {
+		s.mu.Lock()
+		s.protocolMismatch = true
+		s.mu.Unlock()
 		return nil, &Error{
 			Code: ErrBadRequest,
 			Message: fmt.Sprintf(
@@ -585,6 +616,14 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 					"so the mismatch is refused here instead of surfacing as a wrong policy decision",
 				p.Protocol, hostMin, hostMax, ProtocolVersion, MinProtocolVersion, MaxProtocolVersion),
 		}
+	}
+	s.mu.Lock()
+	s.protocolMismatch = false
+	s.host = strings.TrimSpace(p.Host)
+	host := s.host
+	s.mu.Unlock()
+	if host != "" {
+		_, _ = fmt.Fprintf(s.diagnosticsWriter(), "manvi serve: hello host=%q protocol=%d\n", host, high)
 	}
 	if p.BudgetAuthority && s.hostRPC != nil {
 		s.hostRPC.EnableBudgetAuthority()
