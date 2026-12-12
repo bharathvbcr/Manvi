@@ -19,16 +19,17 @@ import (
 // there) and are the in-process agent's, not this host connection's. These tests
 // pin the two ways this package could quietly take part in them.
 
-// Criterion: Status moves. The wake in workbench.go stays conditional on
-// automatic_enhancement_queued: a save that changes neither title nor
-// description, which is every move an agent's own-task update makes, wakes
-// nothing, and a save that does change text still wakes. The control is what
-// lets the first half fail.
+// Criterion: Status moves and legacy CRUD saves. The dead items.put wake hook
+// in workbench.go was removed unconditionally because hosts wake automatic
+// enhancements explicitly via work.enhancements.wake. Under LegacyCRUDProxy,
+// neither a status-only save nor a text save wakes the worker implicitly, while
+// dc-store still records automatic_enhancement_queued accurately and explicit
+// work.enhancements.wake still wakes the worker.
 func TestStatusOnlySaveWakesNothingAndATextSaveStillDoes(t *testing.T) {
 	client := enhancementFixture(t)
 	var calls atomic.Int32
 	runner := enhancementTestRunner(t, client, automaticProvider(&calls))
-	module := WorkbenchModule{Client: client, Runner: runner, Configuration: &EnhancementConfiguration{OK: true, Provider: "local", Model: "test-model", Providers: []string{"local"}}}
+	module := WorkbenchModule{Client: client, Runner: runner, Configuration: &EnhancementConfiguration{OK: true, Provider: "local", Model: "test-model", Providers: []string{"local"}}, LegacyCRUDProxy: true}
 
 	put := func(requestID string, revision int, title, status string) Response {
 		t.Helper()
@@ -55,10 +56,18 @@ func TestStatusOnlySaveWakesNothingAndATextSaveStillDoes(t *testing.T) {
 
 	edited := put("text-edit", 2, "fix E42 again", "in_progress")
 	if !strings.Contains(string(edited.Result), `"automatic_enhancement_queued":true`) {
-		t.Fatalf("control failed: a text save did not queue an enhancement, so the wake path is not what this test exercises: %s", edited.Result)
+		t.Fatalf("control failed: a text save did not queue an enhancement: %s", edited.Result)
+	}
+	if state := runner.AutomaticStatus().State; state != "not_started" {
+		t.Fatalf("legacy work.items.put must not implicitly wake the automatic worker (state %q)", state)
+	}
+
+	woke := roundTrip(t, Options{Modules: []Module{module}}, Request{ID: "wake", Op: "work.enhancements.wake", Params: json.RawMessage(`{}`)})
+	if len(woke) != 1 || !woke[0].OK {
+		t.Fatalf("explicit work.enhancements.wake failed: %+v", woke)
 	}
 	if state := runner.AutomaticStatus().State; state == "not_started" {
-		t.Fatal("a text save that queued an enhancement did not wake the worker")
+		t.Fatal("explicit work.enhancements.wake did not wake the worker")
 	}
 }
 
