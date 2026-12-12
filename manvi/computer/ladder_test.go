@@ -3,6 +3,7 @@ package computer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -344,8 +345,10 @@ func TestRepeatedRecoveryPopulatesDistinctRecoveryScopes(t *testing.T) {
 	wantScopes := []string{"dismiss_overlay:1", "dismiss_overlay:2", ""}
 	wantTargets := []string{"dismiss", "dismiss", "search"}
 	for i, a := range dispatched {
-		if a.ActionID != "run:search" {
-			t.Fatalf("action[%d].ActionID=%q, want %q", i, a.ActionID, "run:search")
+		// Each dispatch is its own :dispatch:N action over the step's base ID; the
+		// RecoveryScope still names which recovery (if any) the action belongs to.
+		if want := fmt.Sprintf("run:search:dispatch:%d", i+1); a.ActionID != want {
+			t.Fatalf("action[%d].ActionID=%q, want %q", i, a.ActionID, want)
 		}
 		if a.RecoveryScope != wantScopes[i] {
 			t.Fatalf("action[%d].RecoveryScope=%q, want %q", i, a.RecoveryScope, wantScopes[i])
