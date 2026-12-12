@@ -104,11 +104,11 @@ func TestRetryCountdownAndStallSuppression(t *testing.T) {
 	buf3 := render.NewBuffer(100, 20)
 	v.Draw(buf3, buf3.Bounds(), Dark(), 0, nil, false)
 	frame3 := renderBufferText(buf3)
-	if !strings.Contains(frame3, "(no progress 35s)") {
+	if !strings.Contains(frame3, "(no response 35s)") {
 		t.Fatalf("stall warning did not resume after retry wait expired:\n%s", frame3)
 	}
-	if state, words := v.tabState(now); state != tabStalled || words != "no progress" {
-		t.Errorf("tabState after expiry = (%v, %q), want (tabStalled, %q)", state, words, "no progress")
+	if state, words := v.tabState(now); state != tabStalled || words != "no response" {
+		t.Errorf("tabState after expiry = (%v, %q), want (tabStalled, %q)", state, words, "no response")
 	}
 }
 
