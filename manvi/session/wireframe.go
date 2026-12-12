@@ -134,9 +134,7 @@ type wireState struct {
 func (w *wireState) fold(seq int, t Type, raw json.RawMessage) error {
 	switch t {
 	case UserMessage, ToolResult:
-		if w.awaiting != nil {
-			w.WireState, w.awaiting = *w.awaiting, nil
-		}
+		w.foldUser()
 	case AssistantMessage:
 		if w.awaiting == nil {
 			return nil
@@ -145,42 +143,63 @@ func (w *wireState) fold(seq int, t Type, raw json.RawMessage) error {
 		if err := json.Unmarshal(raw, &data); err != nil {
 			return fmt.Errorf("session: decoding %s: %w", t, err)
 		}
-		if data.Message.HasSendableContent() && (!w.stale[seq] || !emptiedByStrip(data.Message)) {
-			w.awaiting = nil
-		}
+		w.foldAssistant(data.Message.HasSendableContent(), w.stale[seq] && emptiedByStrip(data.Message))
 	case WireFrame:
 		var data FrameData
 		if err := json.Unmarshal(raw, &data); err != nil {
 			return fmt.Errorf("session: decoding %s: %w", t, err)
 		}
-		if data.Why == WhyToolsAdded {
-			w.boundaries++
-		}
-		if data.Why == WhyCarried {
-			w.through = max(w.through, data.Through)
-		}
-		if w.Frame == nil {
-			w.Delivered = data.System
-		}
-		w.Frame = &data
+		w.foldFrame(data)
 	case WireNotice:
 		var data NoticeData
 		if err := json.Unmarshal(raw, &data); err != nil {
 			return fmt.Errorf("session: decoding %s: %w", t, err)
 		}
-		if w.awaiting == nil {
-			before := w.WireState
-			before.Told = slices.Clone(before.Told)
-			w.awaiting = &before
-		}
-		if data.Prompt != "" {
-			w.Delivered = data.Prompt
-		}
-		if len(data.Offered) > 0 {
-			w.Told = slices.Clone(data.Offered)
-		}
+		w.foldNotice(data)
 	}
 	return nil
+}
+
+func (w *wireState) foldUser() {
+	if w.awaiting != nil {
+		w.WireState, w.awaiting = *w.awaiting, nil
+	}
+}
+
+func (w *wireState) foldAssistant(sendable, staleEmptied bool) {
+	if w.awaiting != nil && sendable && !staleEmptied {
+		w.awaiting = nil
+	}
+}
+
+func (w *wireState) foldFrame(data FrameData) {
+	if data.Why == WhyToolsAdded {
+		w.boundaries++
+	}
+	if data.Why == WhyCarried {
+		w.through = max(w.through, data.Through)
+	}
+	if w.Frame == nil {
+		w.Delivered = data.System
+	}
+	frame := data
+	frame.Tools = slices.Clone(frame.Tools)
+	frame.Added = slices.Clone(frame.Added)
+	w.Frame = &frame
+}
+
+func (w *wireState) foldNotice(data NoticeData) {
+	if w.awaiting == nil {
+		before := w.WireState
+		before.Told = slices.Clone(before.Told)
+		w.awaiting = &before
+	}
+	if data.Prompt != "" {
+		w.Delivered = data.Prompt
+	}
+	if len(data.Offered) > 0 {
+		w.Told = slices.Clone(data.Offered)
+	}
 }
 
 // wireCarry is the frame to write at the front of a file whose events before it
@@ -247,6 +266,7 @@ func (l *Log) assumeTrimmedThrough(droppedTurns int) {
 	}
 	if droppedTurns > 0 || l.events[0].Seq > 1 {
 		l.wire.through = l.events[len(l.events)-1].Seq
+		l.proj.valid = false
 	}
 }
 
@@ -285,48 +305,23 @@ func (l *Log) Wire() WireState {
 
 // strippedWire is the wire state of a log that has been edited, read the way
 // the request is: a notice whose only answer is a reply StripStale empties is
-// not delivered, because StripStale drops it from the request. The same
-// staleSpans decides which replies those are, so the state and the request
-// cannot disagree. The replay costs a pass over the log, which StripStale
-// already pays on an edited log, and is kept until the next event. ok is false
-// for a log that was never edited, whose incremental state is already right.
+// not delivered, because StripStale drops it from the request. It is maintained
+// incrementally inside the warm projection alongside the stale-span boundaries
+// so steady-state Wire calls do not rescan or re-unmarshal l.events. ok is
+// false for a log that was never edited, whose incremental state is already
+// right.
 func (l *Log) strippedWire() (WireState, bool) {
-	edited, floor := false, 0
+	var out WireState
+	edited := false
 	if err := l.withProjection(func(p *projection) {
-		floor = l.wire.through
-		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || floor > 0
+		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || l.wire.through > 0
+		if edited {
+			out = cloneWire(p.strippedWire.WireState)
+		}
 	}); err != nil || !edited {
 		return WireState{}, false
 	}
-	l.mu.RLock()
-	if l.strippedAt == l.seq && l.stripped != nil {
-		out := cloneWire(*l.stripped)
-		l.mu.RUnlock()
-		return out, true
-	}
-	events, seq := append([]Event(nil), l.events...), l.seq
-	l.mu.RUnlock()
-
-	sp, err := staleSpans(events, floor)
-	if err != nil {
-		return WireState{}, false
-	}
-	w := wireState{stale: make(map[int]bool, len(sp.seqs))}
-	for i, seqNo := range sp.seqs {
-		if sp.stale[i] {
-			w.stale[seqNo] = true
-		}
-	}
-	for _, e := range events {
-		if err := w.fold(e.Seq, e.Type, e.Data); err != nil {
-			return WireState{}, false
-		}
-	}
-	l.mu.Lock()
-	state := w.WireState
-	l.stripped, l.strippedAt = &state, seq
-	l.mu.Unlock()
-	return cloneWire(w.WireState), true
+	return out, true
 }
 
 // cloneWire copies the parts of a WireState a caller could otherwise alias.
