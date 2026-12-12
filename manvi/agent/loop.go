@@ -2069,11 +2069,8 @@ func (l *Loop) assembleRequest(ctx context.Context, messages []llm.Message) (llm
 	// Provider-private state that this target cannot replay is stripped here,
 	// and the removal is logged. Cross-provider handoff is explicitly lossy.
 	prepared, drops := llm.PrepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
-	if len(drops) > 0 {
-		if _, err := l.log.Append(session.ProvenanceDropped,
-			session.DropData{Drops: drops}); err != nil {
-			return llm.Request{}, err
-		}
+	if err := l.log.RecordProvenanceDrops(drops); err != nil {
+		return llm.Request{}, err
 	}
 
 	request := l.newRequest(prepared, schemas, l.effort)
