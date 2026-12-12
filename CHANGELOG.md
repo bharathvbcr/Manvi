@@ -23,6 +23,10 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- A Gemini interaction that ends `failed` or `cancelled` now keeps the usage
+  it reported, and the stream answers `UsageSoFar`, so a spend-capped run
+  charges what the interaction consumed instead of the worst-case reservation.
+
 - A cold stale-span scan of a session log no longer decodes image payloads:
   it reads only the call id of each tool result and skips user messages after
   checking they parse, so a computer-use session's first refresh after an edit
