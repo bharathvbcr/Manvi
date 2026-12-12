@@ -290,9 +290,10 @@ var (
 	afterRead       = func() {}
 )
 
-// lookupName is confirmNamed's look at the name: root's lstat of it, not
-// following a final link. A variable so a test can stand in for a lookup that
-// found the name before an unlink and read the file's attributes after it.
+// lookupName is openRegular's and confirmNamed's look at the name: root's lstat
+// of it, not following a final link. A variable so a test can stand in for a
+// lookup that failed or found the name before an unlink and read the file's
+// attributes after it.
 var lookupName = func(root *os.Root, name string) (fs.FileInfo, error) {
 	return root.Lstat(filepath.FromSlash(name))
 }
@@ -368,7 +369,7 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 			if !errors.Is(err, fs.ErrNotExist) {
 				return nil, openFailure(name, err)
 			}
-			info, lerr := root.Lstat(filepath.FromSlash(name))
+			info, lerr := lookupName(root, name)
 			switch {
 			case errors.Is(lerr, fs.ErrNotExist):
 				return nil, err
@@ -383,7 +384,7 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 			case lerr == nil:
 				return nil, refusal(name, "is not a regular file or a link it can follow: "+err.Error())
 			}
-			return nil, openFailure(name, errors.Join(err, lerr))
+			return nil, openFailure(name, lerr)
 		}
 		info, err := f.Stat()
 		if err != nil {
