@@ -272,6 +272,11 @@ func (l *lanes) run(q chan laneJob) {
 func (l *lanes) runJob(job laneJob) {
 	defer l.removeCancel(job.req.ID, job.entry)
 	defer job.cancel()
+	// The stream is dead, so this request could not be answered. Running it
+	// anyway would let a mutating operation take effect with no one told.
+	if l.s.streamFailed() {
+		return
+	}
 	if job.entry.cancelled.Load() {
 		l.s.writeResponse(Response{ID: job.req.ID, OK: false, Error: cancelledError()})
 		return

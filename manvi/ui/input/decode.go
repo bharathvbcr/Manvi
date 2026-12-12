@@ -142,6 +142,8 @@ func decodeEscape(buf []byte, flush bool, scan *pasteScan) (Event, int) {
 	switch buf[1] {
 	case '[':
 		return decodeCSI(buf, flush, scan)
+	case ']':
+		return decodeOSC(buf, flush)
 	case 'O':
 		return decodeSS3(buf, flush)
 	case 0x1b:
@@ -165,6 +167,66 @@ func decodeEscape(buf []byte, flush bool, scan *pasteScan) (Event, int) {
 	}
 	key.Mod |= ModAlt
 	return key, n + 1
+}
+
+// decodeOSC consumes and discards Operating System Command replies (such as a
+// late OSC 11 background colour response arriving after startup probing timed
+// out) so response bytes never leak into the composer as typed text.
+// A bare ESC ] flushed on timeout still decodes as Alt+].
+func decodeOSC(buf []byte, flush bool) (Event, int) {
+	if len(buf) == 2 {
+		if flush {
+			return Key{Type: KeyRunes, Runes: []rune{']'}, Mod: ModAlt}, 2
+		}
+		return nil, 0
+	}
+	// OSC sequences carry a numeric command code (e.g. "11;rgb:..."). If the
+	// third byte is not an ASCII digit, treat ESC ] as Alt+].
+	if buf[2] < '0' || buf[2] > '9' {
+		return Key{Type: KeyRunes, Runes: []rune{']'}, Mod: ModAlt}, 2
+	}
+
+	const maxOSCBytes = 256
+	limit := len(buf)
+	if limit > maxOSCBytes {
+		limit = maxOSCBytes
+	}
+	for i := 2; i < limit; i++ {
+		c := buf[i]
+		if c == 0x07 {
+			return nil, i + 1
+		}
+		if c == 0x1b {
+			if i+1 < len(buf) {
+				if buf[i+1] == '\\' {
+					return nil, i + 2
+				}
+				// Unexpected ESC inside OSC: discard up to it so the next
+				// sequence decodes cleanly.
+				return nil, i
+			}
+			if flush {
+				return nil, len(buf)
+			}
+			return nil, 0
+		}
+		if c < 0x20 || c == 0x7f {
+			return Key{Type: KeyRunes, Runes: []rune{']'}, Mod: ModAlt}, 2
+		}
+	}
+	if len(buf) >= maxOSCBytes {
+		return nil, maxOSCBytes
+	}
+	if flush {
+		// Incomplete OSC reply after escape grace: discard if it already has
+		// a parameter separator (e.g. truncated "\x1b]11;rgb:...") rather than
+		// leaking response fragments into the prompt.
+		if bytes.IndexByte(buf[2:], ';') >= 0 {
+			return nil, len(buf)
+		}
+		return Key{Type: KeyRunes, Runes: []rune{']'}, Mod: ModAlt}, 2
+	}
+	return nil, 0
 }
 
 // pasteStart and pasteEnd bracket a paste.

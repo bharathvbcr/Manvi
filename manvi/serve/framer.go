@@ -62,7 +62,8 @@ const (
 // socket, and controlling socket connections. Every response written through
 // connFramer is flushed immediately under the write lock.
 type connFramer struct {
-	r *bufio.Reader
+	r    *bufio.Reader
+	logf func(string, ...any)
 
 	mu       sync.Mutex
 	out      *bufio.Writer
@@ -70,12 +71,17 @@ type connFramer struct {
 }
 
 func newConnFramer(r *bufio.Reader, w io.Writer) *connFramer {
+	return newConnFramerWithLog(r, w, nil)
+}
+
+func newConnFramerWithLog(r *bufio.Reader, w io.Writer, logf func(string, ...any)) *connFramer {
 	if w == nil {
 		w = io.Discard
 	}
 	return &connFramer{
-		r:   r,
-		out: bufio.NewWriter(w),
+		r:    r,
+		logf: logf,
+		out:  bufio.NewWriter(w),
 	}
 }
 
@@ -109,16 +115,19 @@ func (f *connFramer) writeResponse(resp Response) error {
 }
 
 // writeResult marshals result and writes an OK response, or E_INTERNAL if
-// encoding fails.
+// encoding fails. The encoder error is logged rather than placed on the wire.
 func (f *connFramer) writeResult(id string, result any) error {
 	encoded, err := json.Marshal(result)
 	if err != nil {
+		if f.logf != nil {
+			f.logf("encoding the answer to %s: %v", id, err)
+		}
 		return f.writeResponse(Response{
 			ID: id,
 			OK: false,
 			Error: &Error{
 				Code:      ErrInternal,
-				Message:   fmt.Sprintf("the harness failed to encode the response: %v", err),
+				Message:   "the harness failed to encode the response; this is a defect in manvi, not in the request",
 				Retryable: false,
 			},
 		})
@@ -149,21 +158,27 @@ func (f *connFramer) writeHostRequest(req Request) error {
 	return nil
 }
 
-// writeOversizedError writes the canonical E_TOO_LARGE refusal for an oversized
+// oversizedResponse builds the canonical E_TOO_LARGE refusal for an oversized
 // line, recovering the correlation ID from the retained head where possible.
-func (f *connFramer) writeOversizedError(oversized errLineTooLarge) error {
+func oversizedResponse(oversized errLineTooLarge) Response {
 	msg := fmt.Sprintf("request line exceeds %d bytes", oversized.max)
 	if oversized.max == maxLineBytes {
 		msg = fmt.Sprintf("request line exceeds %d bytes; send fewer messages or compact first", oversized.max)
 	}
-	return f.writeResponse(Response{
+	return Response{
 		ID: recoverID(oversized.head),
 		OK: false,
 		Error: &Error{
 			Code:    ErrTooLarge,
 			Message: msg,
 		},
-	})
+	}
+}
+
+// writeOversizedError writes the canonical E_TOO_LARGE refusal for an oversized
+// line, recovering the correlation ID from the retained head where possible.
+func (f *connFramer) writeOversizedError(oversized errLineTooLarge) error {
+	return f.writeResponse(oversizedResponse(oversized))
 }
 
 func (f *connFramer) flush() error {

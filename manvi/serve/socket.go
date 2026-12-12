@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -765,6 +766,10 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 	}
 	var grace *time.Timer
 	var mu sync.Mutex
+	// aborted is set once the response stream has failed and the connection has
+	// been closed, so the read side ending as a result does not start a grace
+	// period for a client that is already gone.
+	var aborted atomic.Bool
 	// Read here, not where the stream ends: that is a goroutine Attach does not
 	// wait for, and the knob is a variable only so that a test can shorten it.
 	wait := disconnectGrace
@@ -782,10 +787,25 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 		s.mu.Unlock()
 		mu.Lock()
 		defer mu.Unlock()
+		if aborted.Load() {
+			return
+		}
 		grace = time.AfterFunc(wait, c.cancel)
 	}}
+	// A response stream that fails evicts the controller now: the connection is
+	// closed, so the exclusive slot is freed when Attach returns rather than
+	// after a client that cannot read it finishes timing out.
+	abort := func() {
+		aborted.Store(true)
+		mu.Lock()
+		if grace != nil {
+			grace.Stop()
+		}
+		mu.Unlock()
+		_ = c.conn.Close()
+	}
 	onHost := func(host string) { s.setControllerHost(c, host) }
-	if err := s.server.attachSession(c.ctx, watched, stallWriter{c.conn}, session, onHost); err != nil && c.ctx.Err() == nil {
+	if err := s.server.attachSession(c.ctx, watched, stallWriter{c.conn}, session, abort, onHost); err != nil && c.ctx.Err() == nil {
 		s.logf("the controlling client's stream failed: %v", err)
 	}
 	mu.Lock()
@@ -811,7 +831,7 @@ func (s *SocketServer) promoteSession(c *controller, session *connSession) {
 // and mandatory hello negotiation match stdio and controlling connections.
 func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufio.Reader, session *connSession) (*controller, io.Reader) {
 	conn := w.conn
-	framer := newConnFramer(reader, stallWriter{conn})
+	framer := newConnFramerWithLog(reader, stallWriter{conn}, s.logf)
 	for {
 		s.mu.Lock()
 		if w.ctrl != nil {
@@ -1084,6 +1104,10 @@ func (s *SocketServer) lostHandoverError() *Error {
 	return &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
 }
 
+func (s *SocketServer) replyResult(conn net.Conn, id string, result any) bool {
+	return newConnFramerWithLog(nil, stallWriter{conn}, s.logf).writeResult(id, result) == nil
+}
+
 // endWatch tells its owner when the stream under it has ended or failed.
 type endWatch struct {
 	r     io.Reader
@@ -1103,9 +1127,17 @@ func (e *endWatch) Read(p []byte) (int, error) {
 // stopped reading ends the connection instead of holding it.
 type stallWriter struct{ conn net.Conn }
 
+// A failed write closes the connection: the peer missed part of a line, so
+// nothing further written to it could be told apart from a corrupt stream, and
+// a client that stalled past the deadline is not coming back.
 func (w stallWriter) Write(p []byte) (int, error) {
 	if err := w.conn.SetWriteDeadline(time.Now().Add(socketWriteStall)); err != nil {
+		_ = w.conn.Close()
 		return 0, err
 	}
-	return w.conn.Write(p)
+	n, err := w.conn.Write(p)
+	if err != nil {
+		_ = w.conn.Close()
+	}
+	return n, err
 }

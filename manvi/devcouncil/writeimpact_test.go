@@ -379,3 +379,77 @@ func TestWrittenSetBoundsAndSaysWhatItDropped(t *testing.T) {
 		t.Fatalf("a fresh index left %d paths and %d dropped", len(paths), dropped)
 	}
 }
+
+func TestWriteImpactSurfacesCaveatsOnZeroCallers(t *testing.T) {
+	f := newFixture(t)
+	checkedOut(t, f)
+	s := newStubIndex(t, f, 6, true)
+	s.set(t, "status", `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
+		`"generation_id":6,"node_count":10,"edge_count":20,"is_fresh":true,`+
+		`"coverage_gaps":{"call_blind":{"count":1},"parse_failed":{"count":2}},`+
+		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`)
+	s.set(t, "impact", `{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false,`+
+		`"walk_incomplete":"main.tf has no call extractor",`+
+		`"unresolved_namesakes":{"generation_id":6,"names":["Add"],"sites":[{"source_file":"x.go","source_symbol":"x.go::Run","callee_name":"Add","classification":"dynamic"}],"sites_omitted":2,"truncated":false}}`)
+
+	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
+	if res.IsError {
+		t.Fatalf("write refused: %s", res.Text)
+	}
+	f.reg.impact.wait()
+	entry, ok := f.reg.impact.cached("src/calc.go")
+	if !ok {
+		t.Fatal("background impact lookup did not populate cache")
+	}
+	for _, want := range []string{
+		"no callers of src/calc.go",
+		"walk incomplete: main.tf has no call extractor",
+		"3 unresolved namesake candidate(s)",
+		"index coverage gaps: call_blind, parse_failed",
+	} {
+		if !strings.Contains(entry.line, want) {
+			t.Errorf("zero-caller write line lacks %q:\n%s", want, entry.line)
+		}
+	}
+}
+
+func TestWriteImpactSurfacesCaveatsWithCallersAndRespectsBudget(t *testing.T) {
+	f := newFixture(t)
+	checkedOut(t, f)
+	s := newStubIndex(t, f, 6, true)
+	s.set(t, "status", `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
+		`"generation_id":6,"node_count":10,"edge_count":20,"is_fresh":true,`+
+		`"coverage_gaps":{"parse_failed":{"count":1}},`+
+		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`)
+	s.set(t, "impact", `{"hidden":0,"items":[`+
+		`{"edge_kind":"Calls","source_file":"b/b.go","source_symbol":"b/b.go::Bar","target_file":"src/calc.go","target_symbol":"src/calc.go::Add"}],`+
+		`"resolution":"Available","shown":1,"total":1,"tokens_used":25,"truncated":false,`+
+		`"walk_incomplete":"partial analysis",`+
+		`"unresolved_namesakes":{"generation_id":6,"names":["Add"],"sites":[],"sites_omitted":0,"names_not_checked":1,"truncated":true}}`)
+
+	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
+	if res.IsError {
+		t.Fatalf("write refused: %s", res.Text)
+	}
+	f.reg.impact.wait()
+	entry, ok := f.reg.impact.cached("src/calc.go")
+	if !ok {
+		t.Fatal("background impact lookup did not populate cache")
+	}
+	for _, want := range []string{
+		"1 caller(s) of src/calc.go",
+		"b/b.go::Bar",
+		"walk incomplete: partial analysis",
+		"0 unresolved namesake candidate(s) (partial)",
+		"index coverage gaps: parse_failed",
+	} {
+		if !strings.Contains(entry.line, want) {
+			t.Errorf("caller write line lacks %q:\n%s", want, entry.line)
+		}
+	}
+	if len(entry.line) > writeImpactMaxBytes+8 {
+		t.Errorf("the summary is %d bytes, past the %d bound", len(entry.line), writeImpactMaxBytes)
+	}
+}

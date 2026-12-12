@@ -284,6 +284,26 @@ func TestSixteenColourMarkHasNoGlint(t *testing.T) {
 // The plain theme is the fallback that makes the status distinctions survive
 // NO_COLOR, and the mark must not draw a solid tile of the terminal's own
 // foreground into it.
+// A polarity the terminal itself reported replaces the environment's guess,
+// and an explicit theme still outranks both.
+func TestPickThemeForUsesMeasuredPolarity(t *testing.T) {
+	t.Setenv("MANVI_TUI_THEME", "")
+	t.Setenv("COLORFGBG", "15;0") // the environment says dark
+	if th := PickThemeFor(render.TrueColor, true, true); th.Name != "light" {
+		t.Fatalf("measured light picked %q, want light", th.Name)
+	}
+	if th := PickThemeFor(render.TrueColor, true, false); th.Name != "dark" {
+		t.Fatalf("measured dark picked %q, want dark", th.Name)
+	}
+	if th := PickThemeFor(render.NoColor, true, true); th.Name != "plain" {
+		t.Fatalf("NoColor picked %q, want plain", th.Name)
+	}
+	t.Setenv("MANVI_TUI_THEME", "dark")
+	if th := PickThemeFor(render.TrueColor, true, true); th.Name != "dark" {
+		t.Fatalf("explicit theme lost to measured polarity: %q", th.Name)
+	}
+}
+
 func TestPlainThemeDrawsNoTile(t *testing.T) {
 	if NoColorTheme().LogoBlocks() {
 		t.Fatal("the plain theme reports that it can draw the block mark")

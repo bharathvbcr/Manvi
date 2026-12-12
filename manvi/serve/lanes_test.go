@@ -1,13 +1,16 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -586,5 +589,441 @@ func TestScanControlsAndBoardCRUDDoNotQueueBehindScansOrAnalytics(t *testing.T) 
 	}
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
 		t.Fatalf("scan controls and board CRUD waited %v behind blocked scan/organize", elapsed)
+	}
+}
+
+type failOnceWriter struct {
+	mu     sync.Mutex
+	err    error
+	failOn int
+	writes int
+	failed chan struct{}
+	buf    bytes.Buffer
+}
+
+func (w *failOnceWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writes++
+	target := w.failOn
+	if target <= 0 {
+		target = 1
+	}
+	if w.writes == target {
+		close(w.failed)
+		return 0, w.err
+	}
+	return w.buf.Write(p)
+}
+
+func (w *failOnceWriter) writeCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.writes
+}
+
+type pausableWriter struct {
+	mu      sync.Mutex
+	started chan struct{}
+	once    sync.Once
+	unblock chan struct{}
+	aborted atomic.Bool
+	buf     bytes.Buffer
+}
+
+func newPausableWriter() *pausableWriter {
+	return &pausableWriter{
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+}
+
+func (w *pausableWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.started) })
+	<-w.unblock
+	if w.aborted.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *pausableWriter) release() {
+	select {
+	case <-w.unblock:
+	default:
+		close(w.unblock)
+	}
+}
+
+func (w *pausableWriter) abort() {
+	w.aborted.Store(true)
+	w.release()
+}
+
+func (w *pausableWriter) output() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+type slowWriter struct {
+	delay time.Duration
+	mu    sync.Mutex
+	buf   bytes.Buffer
+}
+
+func (w *slowWriter) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *slowWriter) output() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+type funcModule struct {
+	handlers map[string]Handler
+}
+
+func (m *funcModule) Configure(r *Router) error {
+	for op, h := range m.handlers {
+		if err := r.Register(op, h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A single transient lane write error must abort Serve, return the error, and
+// stop follow-up mutating lane operations from executing.
+func TestTransientLaneWriteErrorAbortsServeAndSkipsMutations(t *testing.T) {
+	wantErr := errors.New("transient lane write error")
+	fw := &failOnceWriter{err: wantErr, failOn: 2, failed: make(chan struct{})}
+
+	holdStarted := make(chan struct{})
+	var postErrorMutations atomic.Int32
+	mod := &funcModule{handlers: map[string]Handler{
+		"work.runs.managed.prepare": func(_ context.Context, _ json.RawMessage) (any, *Error) {
+			return map[string]bool{"prepared": true}, nil
+		},
+		"work.items.update": func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+			var p struct {
+				Hold bool `json:"hold"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			if p.Hold {
+				close(holdStarted)
+				<-ctx.Done()
+				return nil, &Error{Code: ErrDependency, Message: ctx.Err().Error(), Retryable: true}
+			}
+			postErrorMutations.Add(1)
+			return map[string]bool{"updated": true}, nil
+		},
+	}}
+
+	inR, inW := io.Pipe()
+	srv := New(fw, Options{Modules: []Module{mod}})
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(context.Background(), inR)
+	}()
+
+	writeReq := func(id, op, params string) {
+		t.Helper()
+		req := Request{ID: id, Op: op}
+		if params != "" {
+			req.Params = json.RawMessage(params)
+		}
+		line, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inW.Write(append(line, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Complete the mandatory hello handshake first (write #1).
+	writeReq("h0", OpHello, `{"protocol":1}`)
+
+	// Occupy the work lane with a held request and queue follow-up mutations behind it.
+	writeReq("hold", "work.items.update", `{"hold":true}`)
+	select {
+	case <-holdStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("held work op did not start")
+	}
+	for i := range 5 {
+		writeReq("mut-"+strconv.Itoa(i), "work.items.update", `{}`)
+	}
+
+	// Trigger a response on another lane that hits the transient write error.
+	writeReq("prep", "work.runs.managed.prepare", `{}`)
+	select {
+	case <-fw.failed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not hit the transient error")
+	}
+
+	select {
+	case err := <-serveDone:
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Serve returned %v, want %v", err, wantErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not abort after transient lane write error")
+	}
+	_ = inW.Close()
+
+	if got := postErrorMutations.Load(); got != 0 {
+		t.Fatalf("%d follow-up mutating lane operations ran after write error, want 0", got)
+	}
+	if got := fw.writeCount(); got != 2 {
+		t.Fatalf("writer attempted %d writes after error, want 2 (hello + failed lane frame)", got)
+	}
+}
+
+// Pausing the output writer below socketWriteStall must not block inline
+// work.runs.managed.stop while the bounded response queue absorbs lane frames.
+func TestInlineStopRespondsWhileWriterPaused(t *testing.T) {
+	pw := newPausableWriter()
+	stopRan := make(chan struct{})
+	laneDone := make(chan struct{}, 8)
+	mod := &funcModule{handlers: map[string]Handler{
+		"work.items.update": func(_ context.Context, raw json.RawMessage) (any, *Error) {
+			laneDone <- struct{}{}
+			return map[string]bool{"ok": true}, nil
+		},
+		opManagedStop: func(_ context.Context, _ json.RawMessage) (any, *Error) {
+			close(stopRan)
+			return map[string]bool{"stopped": true}, nil
+		},
+	}}
+
+	inR, inW := io.Pipe()
+	srv := New(pw, Options{Modules: []Module{mod}})
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(context.Background(), inR)
+	}()
+
+	writeReq := func(id, op string) {
+		t.Helper()
+		line, err := json.Marshal(Request{ID: id, Op: op})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inW.Write(append(line, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Complete the mandatory hello handshake first, then send a burst of lane requests.
+	helloLine, err := json.Marshal(Request{ID: "h0", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inW.Write(append(helloLine, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	const burst = 4
+	for i := range burst {
+		writeReq("u"+strconv.Itoa(i), "work.items.update")
+	}
+	select {
+	case <-pw.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not pause on first lane frame")
+	}
+	for range burst {
+		select {
+		case <-laneDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("lane burst did not complete into bounded queue")
+		}
+	}
+
+	// While the writer is still paused, inline work.runs.managed.stop must run
+	// and enqueue its response without waiting for the writer.
+	start := time.Now()
+	writeReq("stop", opManagedStop)
+	select {
+	case <-stopRan:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("inline work.runs.managed.stop blocked behind paused writer")
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("inline stop took %v while writer was paused", elapsed)
+	}
+
+	// Resume the writer and close stdin cleanly; all frames must flush.
+	pw.release()
+	_ = inW.Close()
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("Serve returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not finish after writer resumed")
+	}
+
+	var responses []Response
+	for _, line := range strings.Split(strings.TrimSpace(pw.output()), "\n") {
+		if line == "" {
+			continue
+		}
+		var r Response
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("decode %q: %v", line, err)
+		}
+		responses = append(responses, r)
+	}
+	wantIDs := []string{"h0", "u0", "u1", "u2", "u3", "stop"}
+	for _, r := range byID(t, responses, wantIDs...) {
+		if !r.OK {
+			t.Fatalf("%s failed: %+v", r.ID, r.Error)
+		}
+	}
+}
+
+// Saturating the bounded response queue (by count or by byte cap) must abort
+// the session cleanly without deadlocking lane workers or leaking goroutines.
+func TestResponseQueueBackpressureAbortsCleanly(t *testing.T) {
+	cases := []struct {
+		name     string
+		maxCount int
+		maxBytes int
+		payload  string
+	}{
+		{name: "count_cap", maxCount: 2, maxBytes: 8 << 20, payload: "ok"},
+		{name: "byte_cap", maxCount: 64, maxBytes: 256, payload: strings.Repeat("x", 200)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setForTest(t, &responseQueueCap, tc.maxCount)
+			setForTest(t, &responseQueueBytes, tc.maxBytes)
+			setForTest(t, &responseEnqueueTimeout, 50*time.Millisecond)
+
+			pw := newPausableWriter()
+			var abortCalled atomic.Bool
+			mod := &funcModule{handlers: map[string]Handler{
+				"work.items.update": func(_ context.Context, _ json.RawMessage) (any, *Error) {
+					return map[string]string{"data": tc.payload}, nil
+				},
+			}}
+
+			before := runtime.NumGoroutine()
+			inR, inW := io.Pipe()
+			srv := New(pw, Options{Modules: []Module{mod}})
+			serveDone := make(chan error, 1)
+			go func() {
+				serveDone <- srv.attach(context.Background(), inR, pw, func() {
+					abortCalled.Store(true)
+					pw.abort()
+					_ = inR.Close()
+				})
+			}()
+
+			// Feed hello and enough requests to pause the writer and overflow the bounded queue.
+			go func() {
+				helloLine, _ := json.Marshal(Request{ID: "h0", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
+				if _, err := inW.Write(append(helloLine, '\n')); err != nil {
+					return
+				}
+				for i := range 16 {
+					line, _ := json.Marshal(Request{ID: "r" + strconv.Itoa(i), Op: "work.items.update"})
+					if _, err := inW.Write(append(line, '\n')); err != nil {
+						return
+					}
+				}
+			}()
+
+			select {
+			case err := <-serveDone:
+				if !errors.Is(err, errResponseBackpressure) {
+					t.Fatalf("Serve returned %v, want %v", err, errResponseBackpressure)
+				}
+			case <-time.After(3 * time.Second):
+				pw.abort()
+				t.Fatal("Serve deadlocked on response queue saturation")
+			}
+			_ = inW.Close()
+
+			if !abortCalled.Load() {
+				t.Fatal("onAbort hook was not invoked on backpressure abort")
+			}
+
+			// Verify writer and lane goroutines exited cleanly without leaking.
+			deadline := time.Now().Add(time.Second)
+			for runtime.NumGoroutine() > before+2 && time.Now().Before(deadline) {
+				runtime.Gosched()
+				time.Sleep(10 * time.Millisecond)
+			}
+			if grown := runtime.NumGoroutine() - before; grown > 2 {
+				t.Fatalf("goroutines grew by %d after backpressure abort (before=%d, now=%d)", grown, before, runtime.NumGoroutine())
+			}
+		})
+	}
+}
+
+// On clean io.EOF with queued lane responses still pending flush, Serve must
+// drain lanes and flush every response before returning nil.
+func TestCleanEOFFlushesAllQueuedLaneResponses(t *testing.T) {
+	sw := &slowWriter{delay: 2 * time.Millisecond}
+	mod := &funcModule{handlers: map[string]Handler{
+		"work.items.update": func(_ context.Context, raw json.RawMessage) (any, *Error) {
+			return map[string]bool{"updated": true}, nil
+		},
+		"test.block": func(_ context.Context, _ json.RawMessage) (any, *Error) {
+			return map[string]bool{"done": true}, nil
+		},
+	}}
+
+	var in strings.Builder
+	var ids []string
+	ids = append(ids, "h0")
+	helloLine, _ := json.Marshal(Request{ID: "h0", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
+	in.Write(append(helloLine, '\n'))
+	for i := range 20 {
+		id := "w" + strconv.Itoa(i)
+		ids = append(ids, id)
+		line, _ := json.Marshal(Request{ID: id, Op: "work.items.update"})
+		in.Write(append(line, '\n'))
+	}
+	for i := range 10 {
+		id := "b" + strconv.Itoa(i)
+		ids = append(ids, id)
+		line, _ := json.Marshal(Request{ID: id, Op: "test.block"})
+		in.Write(append(line, '\n'))
+	}
+
+	srv := New(sw, Options{Modules: []Module{mod}})
+	if err := srv.Serve(context.Background(), strings.NewReader(in.String())); err != nil {
+		t.Fatalf("Serve returned %v, want nil", err)
+	}
+
+	var responses []Response
+	for _, line := range strings.Split(strings.TrimSpace(sw.output()), "\n") {
+		if line == "" {
+			continue
+		}
+		var r Response
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("decode %q: %v", line, err)
+		}
+		responses = append(responses, r)
+	}
+	for _, r := range byID(t, responses, ids...) {
+		if !r.OK {
+			t.Fatalf("%s failed: %+v", r.ID, r.Error)
+		}
 	}
 }

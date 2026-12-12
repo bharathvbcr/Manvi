@@ -123,11 +123,12 @@ func TestResponsiveLiveThoughtFallbackAndInspectorToggle(t *testing.T) {
 		t.Fatal("100 cols: AgentView.Draw must keep v.Inspector.Open unchanged")
 	}
 
-	// Pressing ctrl+b at 100 columns must show a status notice about the
-	// 116-column minimum width and must not silence live reasoning.
+	// Pressing ctrl+b at 100 columns with the Inspector open closes it, says
+	// so, and must not silence live reasoning. (It used to claim a 116-column
+	// minimum while toggling, which described a drawer that was never drawn.)
 	key(a, "ctrl+b")
-	if !strings.Contains(a.notice, "116") {
-		t.Fatalf("ctrl+b at 100 cols: notice = %q, want mention of 116 columns", a.notice)
+	if v.Inspector.Open || a.notice != "inspector closed" {
+		t.Fatalf("ctrl+b at 100 cols: open=%v notice=%q, want closed with \"inspector closed\"", v.Inspector.Open, a.notice)
 	}
 	buf = drawAt(a, 100, 24)
 	frame = bufferString(buf)

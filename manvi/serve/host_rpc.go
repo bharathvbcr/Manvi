@@ -146,13 +146,14 @@ func (s *Server) CallHost(ctx context.Context, op string, params any, out any) e
 }
 
 func (s *Server) writeHostRequest(req Request) error {
-	s.mu.Lock()
-	f := s.framer
-	s.mu.Unlock()
-	if f == nil {
-		return ErrHostUnavailable
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return err
 	}
-	return f.writeHostRequest(req)
+	if !s.writeFrame(encoded) {
+		return errStreamClosed
+	}
+	return nil
 }
 
 func (s *Server) deliverHostResponse(resp Response) {

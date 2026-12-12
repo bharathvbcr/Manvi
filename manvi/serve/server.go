@@ -60,9 +60,13 @@ type Server struct {
 	// defaultOut is the writer passed to New, used by Serve for stdio mode.
 	defaultOut io.Writer
 
-	// mu guards framer and activeLanes.
-	mu     sync.Mutex
-	framer *connFramer
+	// mu guards writer and activeLanes. It is never held across a write.
+	mu sync.Mutex
+	// writer is the attached session's response queue. The read loop and every
+	// lane enqueue to it (see lanes.go), and one goroutine owns the stream, so
+	// two goroutines can never interleave partial lines and a client that has
+	// stopped reading stalls only that goroutine. Nil between sessions.
+	writer *responseWriter
 	// activeLanes is the live lane pool while Serve is running, used by
 	// serve.cancel to cancel queued or in-flight lane requests.
 	activeLanes *lanes
@@ -177,7 +181,6 @@ func New(w io.Writer, opts Options) *Server {
 		activeGrants:     opts.ActiveGrants,
 		subsystems:       opts.Subsystems,
 		defaultOut:       w,
-		framer:           newConnFramer(nil, w),
 		diagnostics:      opts.Diagnostics,
 		hostRPC:          opts.HostRPC,
 	}
@@ -258,7 +261,16 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) error {
 // and resets connection-scoped write state so no response or error from this
 // session can leak onto the next connection.
 func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) error {
-	return s.attachSession(ctx, r, w, &connSession{state: sessionAwaitingHello}, nil)
+	return s.attach(ctx, r, w, nil)
+}
+
+// attach is Attach with a hook for the transport. onAbort runs once if the
+// response stream fails (a write error, or a client that stopped reading): the
+// session context is cancelled so in-flight and queued requests stop, and
+// onAbort lets the transport release what it holds, such as closing the
+// connection.
+func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort func()) error {
+	return s.attachSession(ctx, r, w, &connSession{state: sessionAwaitingHello}, onAbort, nil)
 }
 
 func (s *Server) attachSession(
@@ -266,6 +278,7 @@ func (s *Server) attachSession(
 	r io.Reader,
 	w io.Writer,
 	session *connSession,
+	onAbort func(),
 	onControllerHost func(string),
 ) (err error) {
 	if s.configErr != nil {
@@ -279,11 +292,21 @@ func (s *Server) attachSession(
 	if session == nil {
 		session = &connSession{state: sessionAwaitingHello}
 	}
-	reader := bufio.NewReaderSize(r, 64<<10)
-	framer := newConnFramer(reader, w)
-
+	if w == nil {
+		w = io.Discard
+	}
+	// A failed stream cancels everything this attachment started: a request that
+	// can no longer be answered must not go on to change state.
+	attachCtx, cancelAttach := context.WithCancel(ctx)
+	defer cancelAttach()
+	rw := newResponseWriter(w, func() {
+		cancelAttach()
+		if onAbort != nil {
+			onAbort()
+		}
+	})
 	s.mu.Lock()
-	s.framer = framer
+	s.writer = rw
 	s.mu.Unlock()
 
 	if s.hostRPC != nil {
@@ -308,16 +331,18 @@ func (s *Server) attachSession(
 			s.activeLanes = nil
 		}
 		s.mu.Unlock()
-		if flushErr := framer.flush(); err == nil {
-			err = flushErr
-		}
-		if err == nil {
-			err = framer.err()
-		}
+		// Close the queue and let the writer flush every response the lanes
+		// owed, then detach it so nothing from this session can reach the next.
+		rw.close()
+		rw.wait()
 		s.mu.Lock()
-		s.framer = newConnFramer(nil, io.Discard)
+		s.writer = nil
 		s.mu.Unlock()
+		if streamErr := rw.streamErr(); streamErr != nil {
+			err = streamErr
+		}
 	}()
+	reader := bufio.NewReaderSize(r, 64<<10)
 
 	type readResult struct {
 		line []byte
@@ -331,13 +356,13 @@ func (s *Server) attachSession(
 			var limit int
 			select {
 			case limit = <-nextMax:
-			case <-ctx.Done():
+			case <-attachCtx.Done():
 				return
 			}
 			line, _, readErr := readFrameLine(reader, limit)
 			select {
 			case lines <- readResult{line, readErr}:
-			case <-ctx.Done():
+			case <-attachCtx.Done():
 				return
 			}
 			if readErr != nil {
@@ -354,33 +379,35 @@ func (s *Server) attachSession(
 
 	for {
 		select {
-		case <-ctx.Done():
-			return framer.flush()
+		case <-attachCtx.Done():
+			return nil
 		case nextMax <- session.maxLineBytes():
 		}
 
 		var line []byte
 		var readErr error
 		select {
-		case <-ctx.Done():
-			return framer.flush()
+		case <-attachCtx.Done():
+			return nil
 		case rr, ok := <-lines:
 			if !ok {
-				return framer.flush()
+				return nil
 			}
 			line, readErr = rr.line, rr.err
 		}
+		// The stream failed while this line was read: its error is returned by
+		// the deferred drain, and nothing more can be answered.
+		if rw.hasFailed() {
+			return nil
+		}
 		if errors.Is(readErr, io.EOF) {
-			return framer.flush()
+			return nil
 		}
 		if readErr != nil {
 			if oversized := (errLineTooLarge{}); errors.As(readErr, &oversized) {
-				if writeErr := framer.writeOversizedError(oversized); writeErr != nil {
-					return writeErr
-				}
+				s.writeResponse(oversizedResponse(oversized))
 				continue
 			}
-			_ = framer.flush()
 			return readErr
 		}
 
@@ -389,9 +416,7 @@ func (s *Server) attachSession(
 		case frameEmpty:
 			continue
 		case frameBadRequest:
-			if writeErr := framer.writeResponse(Response{OK: false, Error: badErr}); writeErr != nil {
-				return writeErr
-			}
+			s.writeResponse(Response{OK: false, Error: badErr})
 			continue
 		case frameHostResponse:
 			s.deliverHostResponse(hostResp)
@@ -400,15 +425,11 @@ func (s *Server) attachSession(
 
 		switch session.state {
 		case sessionFailed:
-			if writeErr := framer.writeResponse(Response{ID: req.ID, OK: false, Error: handshakeFailedError()}); writeErr != nil {
-				return writeErr
-			}
+			s.writeResponse(Response{ID: req.ID, OK: false, Error: handshakeFailedError()})
 			continue
 		case sessionAwaitingHello:
 			if req.Op != OpHello {
-				if writeErr := framer.writeResponse(Response{ID: req.ID, OK: false, Error: handshakeRequiredError(req.Op)}); writeErr != nil {
-					return writeErr
-				}
+				s.writeResponse(Response{ID: req.ID, OK: false, Error: handshakeRequiredError(req.Op)})
 				continue
 			}
 			res, meta, opErr := s.evalHello(req.Params)
@@ -416,9 +437,7 @@ func (s *Server) attachSession(
 				session.state = sessionFailed
 			}
 			if opErr != nil {
-				if writeErr := framer.writeResponse(Response{ID: req.ID, OK: false, Error: opErr}); writeErr != nil {
-					return writeErr
-				}
+				s.writeResponse(Response{ID: req.ID, OK: false, Error: opErr})
 				continue
 			}
 			session.host = meta.host
@@ -430,9 +449,7 @@ func (s *Server) attachSession(
 			if onControllerHost != nil {
 				onControllerHost(meta.host)
 			}
-			if writeErr := framer.writeResult(req.ID, res); writeErr != nil {
-				return writeErr
-			}
+			s.writeResult(req.ID, req.Op, res)
 			continue
 		case sessionControlling:
 			if req.Op == OpHello {
@@ -441,9 +458,7 @@ func (s *Server) attachSession(
 					session.state = sessionFailed
 				}
 				if opErr != nil {
-					if writeErr := framer.writeResponse(Response{ID: req.ID, OK: false, Error: opErr}); writeErr != nil {
-						return writeErr
-					}
+					s.writeResponse(Response{ID: req.ID, OK: false, Error: opErr})
 					continue
 				}
 				session.host = meta.host
@@ -454,9 +469,7 @@ func (s *Server) attachSession(
 				if onControllerHost != nil {
 					onControllerHost(meta.host)
 				}
-				if writeErr := framer.writeResult(req.ID, res); writeErr != nil {
-					return writeErr
-				}
+				s.writeResult(req.ID, req.Op, res)
 				continue
 			}
 		}
@@ -467,16 +480,11 @@ func (s *Server) attachSession(
 		// a lane it could be overtaken by a later request and wait behind a
 		// slow one, for an answer that needs no work at all.
 		if lane := s.laneOf(req.Op); lane != "" {
-			if !pool.submit(ctx, lane, req) {
-				if writeErr := framer.writeResponse(busy(req, lane)); writeErr != nil {
-					return writeErr
-				}
+			if !pool.submit(attachCtx, lane, req) {
+				s.writeResponse(busy(req, lane))
 			}
-			continue
-		}
-		s.dispatch(ctx, req)
-		if writeErr := framer.err(); writeErr != nil {
-			return writeErr
+		} else {
+			s.dispatch(attachCtx, req)
 		}
 	}
 }
@@ -686,24 +694,59 @@ func (s *Server) opLimits() map[string]OpLimit {
 	return limits
 }
 
-// writeResponse writes one terminal line for a request and flushes immediately.
-func (s *Server) writeResponse(resp Response) {
-	s.mu.Lock()
-	f := s.framer
-	s.mu.Unlock()
-	if f != nil {
-		_ = f.writeResponse(resp)
+// writeResult marshals result and queues an OK response, or logs and queues a
+// sanitized E_INTERNAL response if encoding fails.
+func (s *Server) writeResult(id, op string, result any) {
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		diagnostics := s.diagnostics
+		if diagnostics == nil {
+			diagnostics = os.Stderr
+		}
+		_, _ = fmt.Fprintf(diagnostics, "manvi serve: encoding %s result: %v\n", op, err)
+		s.writeResponse(Response{
+			ID: id, OK: false,
+			Error: &Error{
+				Code:      ErrInternal,
+				Message:   "the harness failed to encode the response; this is a defect in manvi, not in the request",
+				Retryable: false,
+			},
+		})
+		return
 	}
+	s.writeResponse(Response{ID: id, OK: true, Result: encoded})
 }
 
-func (s *Server) flush() error {
-	s.mu.Lock()
-	f := s.framer
-	s.mu.Unlock()
-	if f == nil {
-		return nil
+// writeResponse queues one terminal line for a request. A stream that has
+// failed or ended drops it: the session reports the failure when it ends, and
+// there is no one left to tell.
+func (s *Server) writeResponse(resp Response) {
+	encoded, err := json.Marshal(resp)
+	if err != nil {
+		return
 	}
-	return f.flush()
+	s.writeFrame(encoded)
+}
+
+// writeFrame queues one marshalled line on the attached session's stream and
+// reports whether it was accepted. It never holds s.mu while it waits.
+func (s *Server) writeFrame(frame []byte) bool {
+	s.mu.Lock()
+	rw := s.writer
+	s.mu.Unlock()
+	if rw == nil {
+		return false
+	}
+	return rw.enqueue(frame)
+}
+
+// streamFailed reports whether the attached session's response stream has
+// failed, so that its answers can no longer be delivered.
+func (s *Server) streamFailed() bool {
+	s.mu.Lock()
+	rw := s.writer
+	s.mu.Unlock()
+	return rw != nil && rw.hasFailed()
 }
 
 // errLineTooLarge reports a request line past the cap.

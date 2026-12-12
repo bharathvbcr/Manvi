@@ -216,7 +216,7 @@ func TestRunRigorDegradationNamesEveryOwnedGate(t *testing.T) {
 	if len(degraded) != 1 {
 		t.Fatalf("want one degradation, got %v", degraded)
 	}
-	for _, gate := range []string{"secret_scan", "stub_detection", "diff_coverage", "runner_hijack", "lean_tcb"} {
+	for _, gate := range []string{"secret_scan", "stub_detection", "assert_free_test", "skipped_test", "diff_coverage", "runner_hijack", "lean_tcb", "substance"} {
 		if !strings.Contains(degraded[0], gate) {
 			t.Errorf("degradation %q omits gate %s", degraded[0], gate)
 		}
