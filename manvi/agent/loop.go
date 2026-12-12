@@ -576,6 +576,11 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 		return nil, err
 	}
 
+	planned, err = l.projectForWire(planned)
+	if err != nil {
+		return nil, err
+	}
+
 	plan := PlanCompactionCalibrated(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, &l.calib, done...)
 	if plan.Empty() {
 		if plan.Insufficient {
@@ -605,6 +610,31 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	return l.log.DeriveMessagesView()
 }
 
+// projectForWire applies the read-only history filters that assembleRequest
+// runs before sending a request on the wire: stripping stale reasoning (without
+// recording stale drops), removing mid-conversation system notices when the
+// target does not freeze frames, and stripping non-replayable reasoning blocks
+// (without appending ProvenanceDropped).
+//
+// Compaction planning and server-side overflow detection run over this
+// projection so tokens the wire will never carry do not trigger premature
+// compaction or false overflow events. assembleRequest remains the single owner
+// of recording drop and stale-reasoning events to the log.
+func (l *Loop) projectForWire(messages []llm.Message) ([]llm.Message, error) {
+	if ServerSideEditing(l.cfg.Provider) {
+		stripped, _, err := l.log.StripStale(messages)
+		if err != nil {
+			return nil, err
+		}
+		messages = stripped
+	}
+	if !l.freezes() {
+		messages = withoutSystemMessages(messages)
+	}
+	prepared, _ := llm.PrepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
+	return prepared, nil
+}
+
 // reportServerSideOverflow records the overflow the server cannot fix. The
 // server clears old tool results at its trigger, so the history can only stay
 // over budget when what remains after clearing all but the most recent tool uses
@@ -612,11 +642,15 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 // client-side planner reports as Insufficient, and it is recorded and flagged
 // the same way.
 func (l *Loop) reportServerSideOverflow(messages []llm.Message, schemas []llm.ToolSchema) error {
+	projected, err := l.projectForWire(messages)
+	if err != nil {
+		return err
+	}
 	budget := l.Budget()
-	if CountRequestTokens(l.cfg.SystemPrompt, schemas, messages) <= budget.Threshold() {
+	if CountRequestTokens(l.cfg.SystemPrompt, schemas, projected) <= budget.Threshold() {
 		return nil
 	}
-	after := EstimateAfterServerClearing(l.cfg.SystemPrompt, schemas, messages)
+	after := EstimateAfterServerClearing(l.cfg.SystemPrompt, schemas, projected)
 	if after <= budget.Threshold() {
 		return nil
 	}
