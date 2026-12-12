@@ -59,7 +59,38 @@ func (r *ManagedRunner) ActiveCount() int {
 			n++
 		}
 	}
+	for _, m := range r.maviSessions {
+		if m != nil {
+			select {
+			case <-m.done:
+			default:
+				n++
+			}
+		}
+	}
 	return n
+}
+
+// liveMaviSessions snapshots live Mavi interactive sessions, in id order.
+func (r *ManagedRunner) liveMaviSessions() []*maviSessionEntry {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	sessions := make([]*maviSessionEntry, 0, len(r.maviSessions))
+	for _, m := range r.maviSessions {
+		if m == nil {
+			continue
+		}
+		select {
+		case <-m.done:
+		default:
+			sessions = append(sessions, m)
+		}
+	}
+	r.mu.Unlock()
+	sort.Slice(sessions, func(a, b int) bool { return sessions[a].id < sessions[b].id })
+	return sessions
 }
 
 // Jobs describes the managed jobs that have not ended. It reads and changes
@@ -67,10 +98,26 @@ func (r *ManagedRunner) ActiveCount() int {
 // whether it owns what it finds.
 func (r *ManagedRunner) Jobs() []ServeJob {
 	live := r.liveJobs()
-	out := make([]ServeJob, 0, len(live))
+	mavi := r.liveMaviSessions()
+	out := make([]ServeJob, 0, len(live)+len(mavi))
 	for _, j := range live {
 		out = append(out, j.describe())
 	}
+	for _, m := range mavi {
+		pid := 0
+		if m.provider != nil {
+			pid = m.provider.PID()
+		}
+		out = append(out, ServeJob{
+			ID:        m.id,
+			SessionID: m.id,
+			ProcessID: pid,
+			Phase:     "running",
+			Provider:  m.providerName,
+			Activated: true,
+		})
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
 	return out
 }
 
@@ -103,8 +150,12 @@ func (j *managedJob) describe() ServeJob {
 func (r *ManagedRunner) StopAll(ctx context.Context, wait time.Duration) (stopped, pending []string) {
 	stopped, pending = []string{}, []string{}
 	live := r.liveJobs()
+	mavi := r.liveMaviSessions()
 	for _, j := range live {
 		j.cancel()
+	}
+	for _, m := range mavi {
+		m.cancel()
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -125,6 +176,23 @@ func (r *ManagedRunner) StopAll(ctx context.Context, wait time.Duration) (stoppe
 			stopped = append(stopped, j.id)
 		default:
 			pending = append(pending, j.id)
+		}
+	}
+	for _, m := range mavi {
+		if !expired {
+			select {
+			case <-m.done:
+			case <-timer.C:
+				expired = true
+			case <-ctx.Done():
+				expired = true
+			}
+		}
+		select {
+		case <-m.done:
+			stopped = append(stopped, m.id)
+		default:
+			pending = append(pending, m.id)
 		}
 	}
 	return stopped, pending
