@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -315,5 +316,114 @@ func TestParseTUIArgsAndLeadingFlags(t *testing.T) {
 	}
 	if isLeadingTUIFlag("doctor") || isLeadingTUIFlag("acp") {
 		t.Fatal("subcommands must not be treated as leading TUI flags")
+	}
+}
+
+func TestACPSinkEmitsUsageNotifications(t *testing.T) {
+	var out bytes.Buffer
+	srv := newACPServer(strings.NewReader(""), &out, io.Discard, nil, acpOptions{stdio: true})
+	sink := &acpSink{server: srv, sessionID: "sess-usage-1"}
+
+	// NoResponse step usage must be skipped.
+	sink.Emit(ui.Event{Kind: ui.KindStepUsage, NoResponse: true})
+
+	// Live step usage notification.
+	sink.Emit(ui.Event{
+		Kind:               ui.KindStepUsage,
+		InputTokens:        1000,
+		OutputTokens:       200,
+		CacheReadTokens:    600,
+		CacheWriteTokens:   100,
+		ReasoningTokens:    50,
+		CostNanoUSD:        4_500_000,
+		SettledCostNanoUSD: 4_500_000,
+		PricingSource:      "manvi_budget",
+		UnpricedSteps:      0,
+		Model:              "bedrock/us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+	})
+
+	// Turn usage summary (with cache tokens carried in ByModel as usageEvent builds it).
+	sink.Emit(ui.Event{
+		Kind:               ui.KindUsage,
+		InputTokens:        2000,
+		OutputTokens:       400,
+		CostNanoUSD:        9_000_000,
+		SettledCostNanoUSD: 9_000_000,
+		UnpricedSteps:      0,
+		ByModel: []ui.ModelUsage{
+			{
+				Model:            "bedrock/us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+				InputTokens:      2000,
+				OutputTokens:     400,
+				CacheReadTokens:  1200,
+				CacheWriteTokens: 200,
+				CostNanoUSD:      9_000_000,
+			},
+		},
+	})
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 session/update notifications, got %d: %s", len(lines), out.String())
+	}
+
+	var stepFrame, turnFrame map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &stepFrame); err != nil {
+		t.Fatalf("unmarshal step frame: %v", err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &turnFrame); err != nil {
+		t.Fatalf("unmarshal turn frame: %v", err)
+	}
+
+	if stepFrame["method"] != "session/update" {
+		t.Fatalf("step method = %v, want session/update", stepFrame["method"])
+	}
+	stepUpd := stepFrame["params"].(map[string]any)["update"].(map[string]any)
+	if stepUpd["sessionUpdate"] != "usage_update" || stepUpd["scope"] != "step" {
+		t.Fatalf("unexpected step update: %+v", stepUpd)
+	}
+	if int(stepUpd["cacheReadTokens"].(float64)) != 600 || int(stepUpd["cacheWriteTokens"].(float64)) != 100 {
+		t.Fatalf("unexpected step cache tokens: %+v", stepUpd)
+	}
+	if int64(stepUpd["costNanoUsd"].(float64)) != 4_500_000 || int64(stepUpd["settledCostNanoUsd"].(float64)) != 4_500_000 {
+		t.Fatalf("unexpected step cost fields: %+v", stepUpd)
+	}
+
+	turnUpd := turnFrame["params"].(map[string]any)["update"].(map[string]any)
+	if turnUpd["sessionUpdate"] != "usage_update" || turnUpd["scope"] != "turn" {
+		t.Fatalf("unexpected turn update: %+v", turnUpd)
+	}
+	if int(turnUpd["cacheReadTokens"].(float64)) != 1200 || int(turnUpd["cacheWriteTokens"].(float64)) != 200 {
+		t.Fatalf("unexpected turn cache tokens: %+v", turnUpd)
+	}
+	if int64(turnUpd["costNanoUsd"].(float64)) != 9_000_000 {
+		t.Fatalf("unexpected turn costNanoUsd: %+v", turnUpd)
+	}
+}
+
+func TestACPBuildTurnUsageIncludesCostAndCacheFields(t *testing.T) {
+	u := buildACPTurnUsage("bedrock", "us.anthropic.claude-3-7-sonnet-20250219-v1:0", devcouncil.SubAgentUsage{
+		InputTokens:        1500,
+		OutputTokens:       300,
+		CacheReadTokens:    800,
+		CacheWriteTokens:   200,
+		CostNanoUSD:        6_990_000,
+		SettledCostNanoUSD: 6_990_000,
+		UnpricedSteps:      0,
+	})
+	if u["inputTokens"] != 1500 || u["outputTokens"] != 300 {
+		t.Fatalf("unexpected token counts: %+v", u)
+	}
+	if u["cacheReadTokens"] != 800 || u["cacheWriteTokens"] != 200 {
+		t.Fatalf("unexpected cache counts: %+v", u)
+	}
+	if u["costNanoUsd"] != int64(6_990_000) || u["settledCostNanoUsd"] != int64(6_990_000) {
+		t.Fatalf("unexpected cost fields: %+v", u)
+	}
+	if u["unpricedSteps"] != 0 {
+		t.Fatalf("unpricedSteps = %v, want 0", u["unpricedSteps"])
+	}
+	if u["model"] != "us.anthropic.claude-3-7-sonnet-20250219-v1:0" || u["provider"] != "bedrock" {
+		t.Fatalf("unexpected model/provider: %+v", u)
 	}
 }

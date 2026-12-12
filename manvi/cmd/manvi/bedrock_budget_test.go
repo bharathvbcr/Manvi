@@ -13,9 +13,9 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 )
 
-// The Bedrock adapter does not route its HTTP attempts through the transport
-// admission gate, so under a spend cap it must be refused rather than run
-// outside the ledger.
+// Bedrock routes every HTTP attempt through the transport admission gate and
+// publishes catalog pricing for known Claude models, while failing closed when
+// a model ID has no catalog entry under a spend cap.
 func TestBedrockIsMeteredAndRefusedUnderASpendCap(t *testing.T) {
 	t.Setenv(envBudgetLedger, filepath.Join(t.TempDir(), "ledger.json"))
 	t.Setenv(envBudgetDaily, "25")
@@ -26,16 +26,24 @@ func TestBedrockIsMeteredAndRefusedUnderASpendCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := p.(*budget.Provider); !ok {
+	bp, ok := p.(*budget.Provider)
+	if !ok {
 		t.Fatalf("bedrock provider = %T, want *budget.Provider so a spend cap applies", p)
 	}
+	pricer, ok := bp.Inner.(budget.Pricer)
+	if !ok {
+		t.Fatalf("bedrock inner = %T, want budget.Pricer", bp.Inner)
+	}
+	if _, ok := pricer.PriceOf(bedrock.DefaultModel); !ok {
+		t.Fatalf("expected catalog price for %q", bedrock.DefaultModel)
+	}
 	_, err = p.Stream(context.Background(), llm.Request{
-		Model:     bedrock.DefaultModel,
+		Model:     "anthropic.claude-unpriced-99-v1:0",
 		MaxTokens: 10,
 		Messages:  []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
 	})
-	if err == nil || !strings.Contains(err.Error(), "admission gate") {
-		t.Fatalf("Stream under a spend cap = %v, want a refusal naming the admission gate", err)
+	if err == nil || !strings.Contains(err.Error(), "no price") {
+		t.Fatalf("Stream for unpriced model under a spend cap = %v, want a fail-closed no-price refusal", err)
 	}
 }
 

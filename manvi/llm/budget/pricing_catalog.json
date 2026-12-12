@@ -326,6 +326,78 @@
         "cache_read": 38
       },
       "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-3-7-sonnet-20250219-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-3-5-haiku-20241022-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 800,
+        "output": 4000,
+        "cache_write": 1000,
+        "cache_write_1h": 1600,
+        "cache_read": 80
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-sonnet-4-20250514-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-opus-4-20250514-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 15000,
+        "output": 75000,
+        "cache_write": 18750,
+        "cache_write_1h": 30000,
+        "cache_read": 1500
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-haiku-4-5-20251001-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 1000,
+        "output": 5000,
+        "cache_write": 1250,
+        "cache_write_1h": 2000,
+        "cache_read": 100
+      },
+      "reasoning_in_output": true
     }
   ]
 }
