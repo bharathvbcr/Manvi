@@ -25,9 +25,9 @@ func TestRegistryContainmentReusesSecretCacheAndProfile(t *testing.T) {
 	var lastSpec sandbox.WorkspaceSpec
 	oldWrap := workspaceWrapCommand
 	t.Cleanup(func() { workspaceWrapCommand = oldWrap })
-	workspaceWrapCommand = func(_ context.Context, spec sandbox.WorkspaceSpec, argv []string) ([]string, error) {
+	workspaceWrapCommand = func(_ context.Context, spec sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
 		lastSpec = spec
-		return append([]string{"/usr/bin/bwrap", "--"}, argv...), nil
+		return &sandbox.WrappedCommand{Argv: append([]string{"/usr/bin/bwrap", "--"}, argv...)}, nil
 	}
 
 	f := newFixture(t)
@@ -54,10 +54,11 @@ func TestRegistryContainmentReusesSecretCacheAndProfile(t *testing.T) {
 	f.reg.deps.ExecContainment = ContainmentSecrets
 
 	ctx := context.Background()
-	argv1, err := f.reg.containedShellArgv(ctx, "echo one")
+	wargv1, err := f.reg.containedShellArgv(ctx, "echo one")
 	if err != nil {
 		t.Fatalf("first containedShellArgv (secrets): %v", err)
 	}
+	argv1 := wargv1.Argv
 	st1 := f.reg.secretCache.Stats()
 	if st1.FullWalks != 1 {
 		t.Fatalf("expected 1 full walk on first call, got %d", st1.FullWalks)
@@ -76,10 +77,11 @@ func TestRegistryContainmentReusesSecretCacheAndProfile(t *testing.T) {
 	}
 
 	// Second call in secrets mode: zero full walks, zero dir rescans, zero match calls, cached profile reused.
-	argv2, err := f.reg.containedShellArgv(ctx, "echo two")
+	wargv2, err := f.reg.containedShellArgv(ctx, "echo two")
 	if err != nil {
 		t.Fatalf("second containedShellArgv (secrets): %v", err)
 	}
+	argv2 := wargv2.Argv
 	st2 := f.reg.secretCache.Stats()
 	if st2.FullWalks != 1 || st2.DirScans != st1.DirScans || st2.MatchCalls != st1.MatchCalls {
 		t.Fatalf("expected zero rescans on unchanged tree: before=%+v after=%+v", st1, st2)
@@ -130,10 +132,11 @@ func TestRegistryContainmentReusesSecretCacheAndProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = time.Now().Add(3 * time.Hour)
-	argv5, err := f.reg.containedShellArgv(ctx, "echo five")
+	wargv5, err := f.reg.containedShellArgv(ctx, "echo five")
 	if err != nil {
 		t.Fatalf("containedShellArgv after adding secret: %v", err)
 	}
+	argv5 := wargv5.Argv
 	st5 := f.reg.secretCache.Stats()
 	if st5.DirScans-st4.DirScans != 1 {
 		t.Fatalf("expected exactly 1 dir rescan for pkgA, got %d", st5.DirScans-st4.DirScans)
