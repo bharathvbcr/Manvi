@@ -1141,17 +1141,19 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 
 // Activate is host-only. process_start must be a fresh native OS observation of
 // this exact prepared PID; the renderer is never allowed to supply that evidence.
+type managedActivateParams struct {
+	ID      string `json:"id"`
+	Owner   string `json:"owner_id"`
+	Session string `json:"session_id"`
+	PID     int    `json:"process_id"`
+	Birth   string `json:"process_start"`
+}
+
 func (r *ManagedRunner) Activate(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	if _, err := enhancementObject(raw, 4096, "id", "owner_id", "session_id", "process_id", "process_start"); err != nil {
 		return nil, err
 	}
-	var in struct {
-		ID      string `json:"id"`
-		Owner   string `json:"owner_id"`
-		Session string `json:"session_id"`
-		PID     int    `json:"process_id"`
-		Birth   string `json:"process_start"`
-	}
+	var in managedActivateParams
 	if json.Unmarshal(raw, &in) != nil || in.ID == "" || strings.TrimSpace(in.Birth) == "" || len(in.Birth) > 256 {
 		return nil, errors.New("activation requires native process identity evidence")
 	}
@@ -1854,10 +1856,12 @@ func nudge(job *managedJob) {
 // ended run is a no-op, and an empty id wakes every live job: a decision
 // payload names the callback, not the run. It never fails the decision that
 // triggered it.
+type managedWakeParams struct {
+	ID string `json:"id,omitempty"`
+}
+
 func (r *ManagedRunner) Wake(raw json.RawMessage) error {
-	var in struct {
-		ID string `json:"id"`
-	}
+	var in managedWakeParams
 	if len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &in) != nil {
 		return errors.New("wake requires a managed run identity")
 	}
@@ -2010,16 +2014,18 @@ func (r *ManagedRunner) armFollow(job *managedJob, thread string) {
 // message while one is pending is refused. An empty message is a status read.
 // The message is not sent on the process that is closing; the next attempt's
 // StartTurn receives it after this run has released the checkout.
+type managedFollowParams struct {
+	ID      string  `json:"id"`
+	Message *string `json:"message,omitempty"`
+}
+
 func (r *ManagedRunner) Follow(raw json.RawMessage) (followResult, error) {
 	if len(raw) > maxFollowMessage+1024 || !utf8.Valid(raw) {
 		return followResult{}, errors.New("a follow-up accepts one bounded, nonblank message")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var in struct {
-		ID      string  `json:"id"`
-		Message *string `json:"message"`
-	}
+	var in managedFollowParams
 	if err := dec.Decode(&in); err != nil || !managedID(in.ID) {
 		return followResult{}, errors.New("follow-up requires a managed run identity")
 	}
@@ -2357,13 +2363,16 @@ func (r *ManagedRunner) recordRun(job *managedJob, outcome string, code *int, ca
 	}
 	return true, nil
 }
+
+type managedStopParams struct {
+	ID string `json:"id"`
+}
+
 func (r *ManagedRunner) Stop(raw json.RawMessage) error {
 	if _, err := enhancementObject(raw, 1024, "id"); err != nil {
 		return err
 	}
-	var in struct {
-		ID string `json:"id"`
-	}
+	var in managedStopParams
 	if json.Unmarshal(raw, &in) != nil || in.ID == "" {
 		return errors.New("stop requires a managed run identity")
 	}

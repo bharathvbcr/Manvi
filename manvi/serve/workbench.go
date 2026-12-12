@@ -46,6 +46,10 @@ type EnhancementConfiguration struct {
 	Providers   []string `json:"providers"`
 }
 
+type okResult struct {
+	OK bool `json:"ok"`
+}
+
 func (m WorkbenchModule) Configure(r *Router) error {
 	if m.Client == nil {
 		return errors.New("workbench module has no client")
@@ -112,9 +116,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			if err := m.Managed.Stop(raw); err != nil {
 				return nil, workbenchHostError("managed stop", err)
 			}
-			return struct {
-				OK bool `json:"ok"`
-			}{true}, nil
+			return okResult{OK: true}, nil
 		}); err != nil {
 			return err
 		}
@@ -122,9 +124,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			if err := m.Managed.Wake(raw); err != nil {
 				return nil, workbenchHostError("managed wake", err)
 			}
-			return struct {
-				OK bool `json:"ok"`
-			}{true}, nil
+			return okResult{OK: true}, nil
 		}); err != nil {
 			return err
 		}

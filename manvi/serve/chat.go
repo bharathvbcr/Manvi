@@ -728,6 +728,11 @@ type ForgetParams struct {
 	SessionID string `json:"session_id"`
 }
 
+// ForgetResult is chat.forget's answer.
+type ForgetResult struct {
+	Forgotten bool `json:"forgotten"`
+}
+
 // forget answers OpChatForget, for a host starting a new conversation.
 //
 // It exists because the alternative is a table that only grows: a long-running
@@ -742,7 +747,7 @@ func (s *Server) forget(raw json.RawMessage) (any, *Error) {
 		return nil, badRequest("chat.forget requires a session_id")
 	}
 	s.chat.drop(p.SessionID)
-	return map[string]bool{"forgotten": true}, nil
+	return ForgetResult{Forgotten: true}, nil
 }
 
 // toNeutralMessages converts the wire shape to what the planner reads,
