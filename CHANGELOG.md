@@ -110,6 +110,16 @@ under **Unreleased** in the same commit as the code.
   unidentified and LM Studio servers. Multi-model `Survey` now issues 1 request
   for vLLM, 3 for llama.cpp, M + 2 for Ollama, and 5 for MLX or generic
   servers, while keeping `probeMLX` uncached across separate `Dimensions` calls.
+- `manvi serve --listen`: `SocketServer` now constructs one persistent `Server`
+  instance and attaches each controller via `Server.Attach`, preserving chat
+  compaction ledgers, token calibrators, `capability.probe` caches, and
+  `graphCache` entries across reconnects and takeovers. Waiting connections
+  enter a bounded FIFO handover queue that auto-promotes in arrival order once
+  draining completes (and holds a first request briefly during
+  `disconnectGrace`), `serve.status` adds `has_controller`, `controller_state`
+  (`none`, `active`, `draining`), and `waiting_clients`, and a timed-out
+  `serve.takeover` returns an explicit draining error while preserving
+  front-of-queue handover priority.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

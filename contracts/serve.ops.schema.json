@@ -1707,7 +1707,15 @@
           "type": "boolean",
           "required": true
         },
+        "controller_state": {
+          "type": "string",
+          "required": true
+        },
         "hard_rules": {
+          "type": "boolean",
+          "required": true
+        },
+        "has_controller": {
           "type": "boolean",
           "required": true
         },
@@ -1793,6 +1801,10 @@
           "required": true
         },
         "protocol": {
+          "type": "integer",
+          "required": true
+        },
+        "waiting_clients": {
           "type": "integer",
           "required": true
         }

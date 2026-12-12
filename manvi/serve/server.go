@@ -46,13 +46,19 @@ type Server struct {
 	// diagnostics is Options.Diagnostics; nil means os.Stderr.
 	diagnostics io.Writer
 
+	// attachMu enforces single-session attachment: two connections may never
+	// attach to the same Server concurrently.
+	attachMu sync.Mutex
+	// defaultOut is the writer passed to New, used by Serve for stdio mode.
+	defaultOut io.Writer
+
 	// out serializes writes. The read loop and every lane write to it (see
 	// lanes.go), and two goroutines interleaving partial lines would corrupt
 	// the stream in a way neither side could resynchronise.
 	mu  sync.Mutex
 	out *bufio.Writer
 	// laneErr is the first write failure a lane hit. A lane cannot return it
-	// to anyone, so Serve reports it when it ends.
+	// to anyone, so Attach reports it when the session ends.
 	laneErr error
 	// activeLanes is the live lane pool while Serve is running, used by
 	// serve.cancel to cancel queued or in-flight lane requests.
@@ -116,6 +122,9 @@ func New(w io.Writer, opts Options) *Server {
 	if posture == "" {
 		posture = PostureHost
 	}
+	if w == nil {
+		w = io.Discard
+	}
 	s := &Server{
 		hardRules:       opts.HardRules,
 		hardRulesOrigin: opts.HardRulesOrigin,
@@ -125,6 +134,14 @@ func New(w io.Writer, opts Options) *Server {
 		subsystems:      opts.Subsystems,
 		out:             bufio.NewWriter(w),
 		diagnostics:     opts.Diagnostics,
+		hardRules:      opts.HardRules,
+		allowNeighbors: opts.AllowNeighbors,
+		allowSameDir:   opts.AllowSameDir,
+		posture:        posture,
+		subsystems:     opts.Subsystems,
+		defaultOut:     w,
+		out:            bufio.NewWriter(w),
+		diagnostics:    opts.Diagnostics,
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{
@@ -185,10 +202,36 @@ var ops = []string{
 // producer may end up parked on a read of a stdin nobody will ever close; it
 // exits when cancellation fires, which is exactly the case where it matters,
 // and dies with the process otherwise.
-func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
+func (s *Server) Serve(ctx context.Context, r io.Reader) error {
+	return s.Attach(ctx, r, s.defaultOut)
+}
+
+// Attach serves one connection's transport pair (r, w) on this Server until r
+// is exhausted, ctx is cancelled, or the stream fails. Long-lived state (chat
+// sessions, capability probe cache, subsystem graph cache, router) persists
+// across sequential Attach calls. Two connections may never attach
+// concurrently.
+//
+// Before returning, Attach drains every in-flight lane response, flushes w,
+// and resets connection-scoped write state so no response or error from this
+// session can leak onto the next connection.
+func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
+	if !s.attachMu.TryLock() {
+		return errors.New("server already has an attached session")
+	}
+	defer s.attachMu.Unlock()
+
+	if w == nil {
+		w = io.Discard
+	}
+	s.mu.Lock()
+	s.out = bufio.NewWriter(w)
+	s.laneErr = nil
+	s.mu.Unlock()
+
 	pool := newLanes(s)
 	s.mu.Lock()
 	s.activeLanes = pool
@@ -209,6 +252,8 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) (err error) {
 		if err == nil {
 			err = s.laneErr
 		}
+		s.laneErr = nil
+		s.out = bufio.NewWriter(io.Discard)
 		s.mu.Unlock()
 	}()
 	reader := bufio.NewReaderSize(r, 64<<10)
