@@ -247,8 +247,8 @@ func TestTUISwitchFromDynamicToCoreOnlyResetsPipelineAndEmitsNotice(t *testing.T
 	if err := h.Submit(context.Background(), "S1", "first"); err != nil {
 		t.Fatalf("turn 1 Submit: %v", err)
 	}
-	if !s.pipeline.IsDynamic() {
-		t.Fatal("expected s.pipeline.IsDynamic()=true after dynamic turn")
+	if !turnRegistry(s).IsDynamic() {
+		t.Fatal("expected turnRegistry(s).IsDynamic()=true after dynamic turn")
 	}
 
 	// Turn 2: switch to core_tools_only=true (and explicit dynamic_tools=true) on the reused session.
@@ -260,7 +260,7 @@ func TestTUISwitchFromDynamicToCoreOnlyResetsPipelineAndEmitsNotice(t *testing.T
 		t.Fatalf("turn 2 Submit: %v", err)
 	}
 	if s.pipeline.IsDynamic() {
-		t.Fatal("expected prepareTurn to call SetDynamicMode(false) on reused s.pipeline under core_tools_only")
+		t.Fatal("expected the core_tools_only turn to run without dynamic mode")
 	}
 
 	reqs := localReplay.Requests()

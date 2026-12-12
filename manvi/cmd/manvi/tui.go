@@ -226,7 +226,9 @@ type tuiSession struct {
 	pipeline *tools.Registry
 	// dynamicTools holds the last dynamic turn's projected registry so
 	// consecutive dynamic turns preserve activated tools/groups without ever
-	// mutating the base s.pipeline. Cleared whenever a turn leaves dynamic mode.
+	// mutating the base s.pipeline. A turn that runs without dynamic mode leaves
+	// it in place, so switching dynamic mode off and back on, or changing
+	// provider and back, keeps the activations made before.
 	dynamicTools *tools.Registry
 	// turn keeps what the per-turn skills and harness-spec resolution carries
 	// between turns: the faults of the last turn, so a standing condition is
@@ -1343,8 +1345,6 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	}
 	if surface.dynamic {
 		s.dynamicTools = turnTools
-	} else {
-		s.dynamicTools = nil
 	}
 
 	// Re-attached on every submission rather than once at session start: the
