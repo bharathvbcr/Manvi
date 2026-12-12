@@ -1726,6 +1726,12 @@
       "type": "object",
       "required": false,
       "fields": {
+        "after_seq": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true,
+          "nullable": true
+        },
         "id": {
           "type": "string",
           "required": true
@@ -1735,6 +1741,11 @@
           "required": false,
           "omitempty": true,
           "nullable": true
+        },
+        "wait_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
         }
       }
     },
@@ -1742,10 +1753,180 @@
       "type": "object",
       "required": false,
       "fields": {
+        "checkout_lease": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "cwd": {
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "ended": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "events": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "cancelled_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "cost_usd": {
+                "type": "number",
+                "required": false,
+                "omitempty": true
+              },
+              "request": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "decision_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "digest": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "id": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "kind": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "payload": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "questions": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "object",
+                      "required": false,
+                      "fields": {
+                        "header": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "id": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "isSecret": {
+                          "type": "boolean",
+                          "required": true
+                        },
+                        "question": {
+                          "type": "string",
+                          "required": true
+                        }
+                      }
+                    }
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "turn_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              },
+              "resolved_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "seq": {
+                "type": "integer",
+                "required": true
+              },
+              "status": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "text": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "tools": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "object",
+                  "required": false,
+                  "fields": {
+                    "id": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "input": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "name": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "output": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "parent_id": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "status": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    }
+                  }
+                }
+              },
+              "truncated_by_steps": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "turn_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
         },
         "message": {
           "type": "string",
@@ -1753,6 +1934,16 @@
           "omitempty": true
         },
         "mode": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "next_seq": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "phase": {
           "type": "string",
           "required": false,
           "omitempty": true

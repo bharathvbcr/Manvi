@@ -254,6 +254,13 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 				return nil, err
 			}
 			return session, nil
+		case "manvi":
+			options.Program = toolBinary("MANVI_BIN", "manvi")
+			session, err := codingagent.StartManvi(ctx, options)
+			if err != nil {
+				return nil, err
+			}
+			return session, nil
 		default:
 			return nil, fmt.Errorf("no managed adapter for provider %q", options.Provider)
 		}
