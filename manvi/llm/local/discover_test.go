@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
 // ollamaServer mimics the endpoints Ollama actually exposes, including the
