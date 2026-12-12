@@ -391,3 +391,32 @@ func TestProjectCarriesCallIDAndOmitsWhenEmpty(t *testing.T) {
 		t.Fatalf("marshaled JSON %s unexpectedly contains call_id when empty", raw)
 	}
 }
+
+func TestStepEndProjectsSettledChargeAndAttribution(t *testing.T) {
+	got := Project(record(t, session.StepEnd, session.StepEndData{
+		Usage: llm.Usage{
+			InputTokens:        120_000,
+			OutputTokens:       4_000,
+			CacheReadTokens:    30_000,
+			CacheWriteTokens:   10_000,
+			WebSearchRequests:  2,
+			SettledCostNanoUSD: 77_750_000,
+			PricingSource:      "manvi_budget",
+			TaskID:             "task-42",
+		},
+		CostNanoUSD:        77_750_000,
+		SettledCostNanoUSD: 77_750_000,
+		PricingSource:      "manvi_budget",
+		WebSearchRequests:  2,
+		TaskID:             "task-42",
+		Priced:             true,
+	}))
+	if len(got) != 1 || got[0].Kind != KindStepUsage {
+		t.Fatalf("got %#v", got)
+	}
+	ev := got[0]
+	if ev.SettledCostNanoUSD != 77_750_000 || ev.PricingSource != "manvi_budget" ||
+		ev.WebSearchRequests != 2 || ev.TaskID != "task-42" || ev.UnpricedSteps != 0 {
+		t.Fatalf("projected step usage = %+v, want settled=77750000 source=manvi_budget searches=2 task=task-42", ev)
+	}
+}

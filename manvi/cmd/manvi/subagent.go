@@ -854,14 +854,18 @@ func (ledgerBudget) Render(amount int64) string { return budget.USD(amount) }
 // token counts, where it ran, and what its priced steps cost.
 func turnUsage(provider llm.Provider, model string, outcome agent.Outcome) devcouncil.SubAgentUsage {
 	return devcouncil.SubAgentUsage{
-		Model:            provider.Name() + "/" + model,
-		InputTokens:      outcome.Usage.InputTokens,
-		OutputTokens:     outcome.Usage.OutputTokens,
-		ReasoningTokens:  outcome.Usage.ReasoningTokens,
-		CacheReadTokens:  outcome.Usage.CacheReadTokens,
-		CacheWriteTokens: outcome.Usage.CacheWriteTokens,
-		CostNanoUSD:      outcome.CostNanoUSD,
-		UnpricedSteps:    outcome.UnpricedSteps,
+		Model:              provider.Name() + "/" + model,
+		InputTokens:        outcome.Usage.InputTokens,
+		OutputTokens:       outcome.Usage.OutputTokens,
+		ReasoningTokens:    outcome.Usage.ReasoningTokens,
+		CacheReadTokens:    outcome.Usage.CacheReadTokens,
+		CacheWriteTokens:   outcome.Usage.CacheWriteTokens,
+		WebSearchRequests:  outcome.Usage.WebSearchRequests,
+		CostNanoUSD:        outcome.CostNanoUSD,
+		SettledCostNanoUSD: outcome.SettledCostNanoUSD,
+		PricingSource:      outcome.PricingSource,
+		TaskID:             outcome.TaskID,
+		UnpricedSteps:      outcome.UnpricedSteps,
 	}
 }
 
