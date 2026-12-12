@@ -6,10 +6,18 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -315,5 +323,123 @@ func TestParseTUIArgsAndLeadingFlags(t *testing.T) {
 	}
 	if isLeadingTUIFlag("doctor") || isLeadingTUIFlag("acp") {
 		t.Fatal("subcommands must not be treated as leading TUI flags")
+	}
+}
+
+func TestACPTurnUsageFields(t *testing.T) {
+	outcome := agent.Outcome{
+		Usage: llm.Usage{
+			InputTokens:      1500,
+			OutputTokens:     250,
+			CacheReadTokens:  1000,
+			CacheWriteTokens: 200,
+		},
+		CostNanoUSD:        4_500_000,
+		SettledCostNanoUSD: 4_250_000,
+		UnpricedSteps:      1,
+	}
+	got := acpTurnUsage(outcome, "bedrock", "us.anthropic.claude-3-7-sonnet-20250219-v1:0")
+	want := map[string]any{
+		"inputTokens":        1500,
+		"outputTokens":       250,
+		"cacheReadTokens":    1000,
+		"cacheWriteTokens":   200,
+		"costNanoUsd":        int64(4_500_000),
+		"settledCostNanoUsd": int64(4_250_000),
+		"unpricedSteps":      1,
+		"model":              "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+		"provider":           "bedrock",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("acpTurnUsage len = %d, want %d: %+v", len(got), len(want), got)
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Fatalf("acpTurnUsage[%q] = %#v (%T), want %#v (%T)", k, got[k], got[k], w, w)
+		}
+	}
+}
+
+func TestACPExecuteTurnReturnsExpandedUsageAndForwardsSessionID(t *testing.T) {
+	spendDir := t.TempDir()
+	t.Setenv("WAYLODE_TOOL_CONFIG", filepath.Join(spendDir, "tool-config.json"))
+	t.Setenv("MANVI_BUDGET_DAILY_USD", "")
+	t.Setenv("MANVI_BUDGET_RUN_USD", "")
+	t.Setenv("MANVI_ANTHROPIC_BUDGET_USD", "")
+	t.Chdir(t.TempDir())
+
+	const sseBody = "" +
+		"event: message_start\n" +
+		"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":100}}}\n\n" +
+		"event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello acp\"}}\n\n" +
+		"event: content_block_stop\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n" +
+		"event: message_stop\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseBody)
+	}))
+	defer apiSrv.Close()
+
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test-acp")
+	t.Setenv("ANTHROPIC_BASE_URL", apiSrv.URL)
+	t.Setenv("MANVI_PROVIDER", "anthropic")
+	t.Setenv("MANVI_MODEL", "claude-sonnet-5")
+
+	reg := mustRegistryWithoutUserConfig(t)
+	if err := reg.Set(flags.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newACPServer(strings.NewReader(""), io.Discard, io.Discard, reg, acpOptions{stdio: true, model: "claude-sonnet-5"})
+	sess := &acpSession{
+		id:  "acp-sess-cost-1",
+		log: session.NewLog(),
+	}
+	res, err := srv.executeTurn(context.Background(), sess, "ping", ui.SinkFunc(func(ui.Event) {}), nil)
+	if err != nil {
+		t.Fatalf("executeTurn: %v", err)
+	}
+	if res.StopReason != "end_turn" {
+		t.Fatalf("StopReason = %q, want end_turn", res.StopReason)
+	}
+	// Whole-prompt InputTokens = 100 + 800 + 100 = 1000.
+	if res.Usage["inputTokens"] != 1000 || res.Usage["outputTokens"] != 50 ||
+		res.Usage["cacheReadTokens"] != 800 || res.Usage["cacheWriteTokens"] != 100 {
+		t.Fatalf("unexpected token usage: %+v", res.Usage)
+	}
+	if res.Usage["provider"] != "anthropic" || res.Usage["model"] != "claude-sonnet-5" {
+		t.Fatalf("unexpected provider/model: %+v", res.Usage)
+	}
+	cost, ok := res.Usage["costNanoUsd"].(int64)
+	if !ok || cost <= 0 {
+		t.Fatalf("costNanoUsd = %#v, want positive int64", res.Usage["costNanoUsd"])
+	}
+	if _, ok := res.Usage["settledCostNanoUsd"].(int64); !ok {
+		t.Fatalf("settledCostNanoUsd missing or wrong type: %#v", res.Usage["settledCostNanoUsd"])
+	}
+	if res.Usage["unpricedSteps"] != 0 {
+		t.Fatalf("unpricedSteps = %#v, want 0", res.Usage["unpricedSteps"])
+	}
+
+	raw, err := os.ReadFile(filepath.Join(spendDir, "spend-live.jsonl"))
+	if err != nil {
+		t.Fatalf("expected spend-live.jsonl to be written: %v", err)
+	}
+	var rec struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &rec); err != nil {
+		t.Fatalf("parse spend-live.jsonl: %v", err)
+	}
+	if rec.SessionID != "acp-sess-cost-1" {
+		t.Fatalf("ACP spend-live.jsonl session_id = %q, want %q", rec.SessionID, "acp-sess-cost-1")
 	}
 }

@@ -345,6 +345,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	if runner := subRunner; runner != nil {
 		cfg := env.subAgentConfig(reg, turnTools, native, meter, coreOnly)
 		cfg.systemPrompt = systemPrompt
+		cfg.sessionID = sessionID
 		cfg.sink = sink
 		runner.attach(cfg)
 	}
@@ -361,6 +362,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		provider: provider, models: registry, model: model,
 		effort: effort, effortCeiling: effortCeiling,
 		systemPrompt:    systemPrompt,
+		sessionID:       sessionID,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(reg),
 		log:             log, tools: turnTools,

@@ -566,6 +566,12 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	return l, nil
 }
 
+// SessionID returns the session identifier used for spend breaker enforcement
+// and live spend attribution on this loop.
+func (l *Loop) SessionID() string {
+	return l.sessionID
+}
+
 // Budget reports what this loop has to fit inside.
 //
 // A capability that does not state a context window is a gap in what the

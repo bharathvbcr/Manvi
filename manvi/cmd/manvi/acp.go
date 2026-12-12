@@ -738,6 +738,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	if subRunner != nil {
 		cfg := env.subAgentConfig(s.reg, pipeline, native, meter, coreOnly)
 		cfg.systemPrompt = systemPrompt
+		cfg.sessionID = sess.id
 		cfg.sink = sink
 		subRunner.attach(cfg)
 	}
@@ -757,6 +758,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		provider: env.provider, models: env.models, model: env.model,
 		effort: env.effort, effortCeiling: env.effortCeiling,
 		systemPrompt:    systemPrompt,
+		sessionID:       sess.id,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(s.reg),
 		log:             sess.log, tools: pipeline,
@@ -775,11 +777,22 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 
 	return acpTurnResult{
 		StopReason: acpStopReason(outcome),
-		Usage: map[string]any{
-			"inputTokens":  outcome.Usage.InputTokens,
-			"outputTokens": outcome.Usage.OutputTokens,
-		},
+		Usage:      acpTurnUsage(outcome, env.provider.Name(), env.model),
 	}, nil
+}
+
+func acpTurnUsage(outcome agent.Outcome, provider, model string) map[string]any {
+	return map[string]any{
+		"inputTokens":        outcome.Usage.InputTokens,
+		"outputTokens":       outcome.Usage.OutputTokens,
+		"cacheReadTokens":    outcome.Usage.CacheReadTokens,
+		"cacheWriteTokens":   outcome.Usage.CacheWriteTokens,
+		"costNanoUsd":        outcome.CostNanoUSD,
+		"settledCostNanoUsd": outcome.SettledCostNanoUSD,
+		"unpricedSteps":      outcome.UnpricedSteps,
+		"model":              model,
+		"provider":           provider,
+	}
 }
 
 func acpStopReason(outcome agent.Outcome) string {

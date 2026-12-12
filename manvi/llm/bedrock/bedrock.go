@@ -609,8 +609,10 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 		Index   int    `json:"index"`
 		Message struct {
 			Usage struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
+				InputTokens              int `json:"input_tokens"`
+				OutputTokens             int `json:"output_tokens"`
+				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 			} `json:"usage"`
 		} `json:"message"`
 		ContentBlock struct {
@@ -626,8 +628,10 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 			StopReason  string `json:"stop_reason"`
 		} `json:"delta"`
 		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens              int `json:"input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &ev); err != nil {
@@ -638,6 +642,8 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 	case "message_start":
 		s.usage.InputTokens += ev.Message.Usage.InputTokens
 		s.usage.OutputTokens += ev.Message.Usage.OutputTokens
+		s.usage.CacheReadTokens += ev.Message.Usage.CacheReadInputTokens
+		s.usage.CacheWriteTokens += ev.Message.Usage.CacheCreationInputTokens
 	case "content_block_start":
 		if ev.ContentBlock.Type == "tool_use" {
 			tc := &pendingToolCall{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
@@ -671,8 +677,17 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 			}
 		}
 	case "message_delta":
+		if ev.Usage.InputTokens > 0 {
+			s.usage.InputTokens = ev.Usage.InputTokens
+		}
 		if ev.Usage.OutputTokens > 0 {
 			s.usage.OutputTokens = ev.Usage.OutputTokens
+		}
+		if ev.Usage.CacheReadInputTokens > 0 {
+			s.usage.CacheReadTokens = ev.Usage.CacheReadInputTokens
+		}
+		if ev.Usage.CacheCreationInputTokens > 0 {
+			s.usage.CacheWriteTokens = ev.Usage.CacheCreationInputTokens
 		}
 		if ev.Delta.StopReason != "" {
 			s.stopReason = mapStopReason(ev.Delta.StopReason)
@@ -729,6 +744,11 @@ func (s *eventStream) Response() (llm.Response, error) {
 			reason = llm.StopEndTurn
 		}
 	}
+	usage := s.usage
+	// Anthropic's input_tokens on Bedrock counts only the uncached part of the
+	// prompt, whereas llm.Usage.InputTokens is the whole prompt (matching the
+	// Anthropic, OpenAI, and Gemini adapters and budget.Prices.Charge).
+	usage.InputTokens += usage.CacheReadTokens + usage.CacheWriteTokens
 	return llm.Response{
 		Message: llm.Message{
 			Role:    llm.RoleAssistant,
@@ -739,7 +759,7 @@ func (s *eventStream) Response() (llm.Response, error) {
 			},
 		},
 		StopReason:       reason,
-		Usage:            s.usage,
+		Usage:            usage,
 		MaxTokensApplied: s.maxTokensApplied,
 	}, nil
 }

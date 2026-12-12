@@ -2,8 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,10 +16,13 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -629,4 +637,299 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 			t.Fatalf("turn 4: expected narrowed dynamic schemas (< %d), got %d", allCount, len(localReqs[2].Tools))
 		}
 	})
+}
+
+type pricedReplayProvider struct {
+	*replay.Provider
+	prices budget.Prices
+}
+
+func (p *pricedReplayProvider) PriceOf(string) (budget.Prices, bool) {
+	return p.prices, true
+}
+
+func TestNewTurnLoopForwardsSessionIDAndEnforcesSessionCap(t *testing.T) {
+	spendDir := t.TempDir()
+	t.Setenv("WAYLODE_TOOL_CONFIG", filepath.Join(spendDir, "tool-config.json"))
+	// Arm a $0.05 per-session breaker so turn 1 ($0.03) + sub-agent ($0.03)
+	// trip the breaker before turn 2 when they share one session ID.
+	if err := os.WriteFile(filepath.Join(spendDir, "spend-breakers.json"),
+		[]byte(`{"enabled":true,"daily_cap_usd":25.0,"session_cap_usd":0.05}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	makePriced := func() *pricedReplayProvider {
+		return &pricedReplayProvider{
+			Provider: replay.New(replay.Fixture{
+				Provider: "anthropic",
+				Capabilities: []llm.Capability{{
+					Provider: "anthropic", Model: "claude-sonnet-5", ContextWindow: 200000,
+					MaxOutputTokens: 8192, SupportsTools: true, SupportsStreaming: true,
+				}},
+				Turns: []replay.Turn{
+					{
+						Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "ok"}},
+						Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "ok"}}},
+						StopReason: llm.StopEndTurn,
+						// 10_000 in * 2000 + 1_000 out * 10000 = 30_000_000 nano-USD ($0.03).
+						Usage: llm.Usage{InputTokens: 10_000, OutputTokens: 1_000},
+					},
+				},
+			}),
+			prices: budget.Prices{
+				Rates:             budget.Rates{Input: 2_000, Output: 10_000, CacheWrite: 2_500, CacheRead: 200},
+				ReasoningInOutput: true,
+			},
+		}
+	}
+
+	const sid = "sess-shared-cap-test"
+
+	// 1. Direct newTurnLoop forwards sessionID into agent.Config.SessionID.
+	prov1 := makePriced()
+	models1 := llm.NewRegistry()
+	if err := models1.Register(prov1); err != nil {
+		t.Fatal(err)
+	}
+	log := session.NewLog()
+	loop1, err := newTurnLoop(turnFace{maxSteps: 4, chatOnly: true}, turnDeps{
+		provider:  prov1,
+		models:    models1,
+		model:     "claude-sonnet-5",
+		sessionID: sid,
+		log:       log,
+		tools:     tools.NewRegistry(bus.New()),
+	})
+	if err != nil {
+		t.Fatalf("newTurnLoop(turn 1): %v", err)
+	}
+	if got := loop1.SessionID(); got != sid {
+		t.Fatalf("loop1.SessionID() = %q, want %q", got, sid)
+	}
+	if _, err := loop1.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "turn 1"}},
+	}); err != nil {
+		t.Fatalf("turn 1 Run: %v", err)
+	}
+
+	// 2. Sub-agent inherits the parent's sessionID through subAgentConfig.
+	provChild := makePriced()
+	modelsChild := llm.NewRegistry()
+	if err := modelsChild.Register(provChild); err != nil {
+		t.Fatal(err)
+	}
+	runner := &subAgentRunner{}
+	runner.attach(subAgentConfig{
+		provider:  provChild,
+		models:    modelsChild,
+		model:     "claude-sonnet-5",
+		sessionID: sid,
+		registry:  tools.NewRegistry(bus.New()),
+	})
+	child, err := runner.prepare(runner.cfg, devcouncil.SubAgentRequest{
+		Label:  "scout",
+		Prompt: "inspect",
+	})
+	if err != nil {
+		t.Fatalf("subAgentRunner.prepare: %v", err)
+	}
+	if child.cleanup != nil {
+		defer child.cleanup()
+	}
+	if got := child.loop.SessionID(); got != sid {
+		t.Fatalf("child.loop.SessionID() = %q, want %q", got, sid)
+	}
+	if _, err := child.loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "child turn"}},
+	}); err != nil {
+		t.Fatalf("child Run: %v", err)
+	}
+
+	// 3. Cumulative spend is now $0.06 > $0.05 session cap; turn 2 with the same
+	// session ID must trip ErrSpendBreakerTripped before calling the provider.
+	prov2 := makePriced()
+	models2 := llm.NewRegistry()
+	if err := models2.Register(prov2); err != nil {
+		t.Fatal(err)
+	}
+	loop2, err := newTurnLoop(turnFace{maxSteps: 4, chatOnly: true}, turnDeps{
+		provider:  prov2,
+		models:    models2,
+		model:     "claude-sonnet-5",
+		sessionID: sid,
+		log:       log,
+		tools:     tools.NewRegistry(bus.New()),
+	})
+	if err != nil {
+		t.Fatalf("newTurnLoop(turn 2): %v", err)
+	}
+	_, err = loop2.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "turn 2"}},
+	})
+	if !errors.Is(err, agent.ErrSpendBreakerTripped) {
+		t.Fatalf("turn 2 Run error = %v, want agent.ErrSpendBreakerTripped", err)
+	}
+
+	// 4. Verify spend-live.jsonl records both parent and child under the same session_id.
+	raw, err := os.ReadFile(filepath.Join(spendDir, "spend-live.jsonl"))
+	if err != nil {
+		t.Fatalf("read spend-live.jsonl: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("spend-live.jsonl has %d records, want 2: %s", len(lines), string(raw))
+	}
+	for i, line := range lines {
+		var rec struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("parse line %d: %v", i, err)
+		}
+		if rec.SessionID != sid {
+			t.Fatalf("line %d session_id = %q, want %q", i, rec.SessionID, sid)
+		}
+	}
+}
+
+func TestTUISubmitAndPrepareTurnForwardSessionID(t *testing.T) {
+	spendDir := t.TempDir()
+	t.Setenv("WAYLODE_TOOL_CONFIG", filepath.Join(spendDir, "tool-config.json"))
+
+	prov := &pricedReplayProvider{
+		Provider: replay.New(replay.Fixture{
+			Provider: "anthropic",
+			Capabilities: []llm.Capability{{
+				Provider: "anthropic", Model: "claude-sonnet-5", ContextWindow: 200000,
+				MaxOutputTokens: 8192, SupportsTools: true, SupportsStreaming: true,
+			}},
+			Turns: []replay.Turn{{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "tui ok"}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "tui ok"}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: 1_000, OutputTokens: 100},
+			}},
+		}),
+		prices: budget.Prices{
+			Rates:             budget.Rates{Input: 2_000, Output: 10_000, CacheWrite: 2_500, CacheRead: 200},
+			ReasoningInOutput: true,
+		},
+	}
+	h := tuiTurnHost(t, prov.Provider, nil)
+	s := h.sessions["S1"]
+	models := llm.NewRegistry()
+	if err := models.Register(prov); err != nil {
+		t.Fatal(err)
+	}
+	s.provider = prov
+	s.registry = models
+	s.model = "claude-sonnet-5"
+
+	if err := h.Submit(context.Background(), "S1", "hello"); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	// Verify subRunner attached by prepareTurn received the TUI session ID.
+	if runner, _ := harnessFor(s.pipeline); runner != nil {
+		runner.mu.RLock()
+		gotSubSID := ""
+		if runner.cfg != nil {
+			gotSubSID = runner.cfg.sessionID
+		}
+		runner.mu.RUnlock()
+		if gotSubSID != "S1" {
+			t.Fatalf("subRunner sessionID = %q, want %q", gotSubSID, "S1")
+		}
+	}
+
+	raw, err := os.ReadFile(filepath.Join(spendDir, "spend-live.jsonl"))
+	if err != nil {
+		t.Fatalf("read spend-live.jsonl: %v", err)
+	}
+	var rec struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &rec); err != nil {
+		t.Fatalf("parse spend-live.jsonl: %v", err)
+	}
+	if rec.SessionID != "S1" {
+		t.Fatalf("TUI spend-live.jsonl session_id = %q, want %q", rec.SessionID, "S1")
+	}
+}
+
+func TestRunHeadlessForwardsSessionID(t *testing.T) {
+	spendDir := t.TempDir()
+	t.Setenv("WAYLODE_TOOL_CONFIG", filepath.Join(spendDir, "tool-config.json"))
+	t.Setenv("MANVI_BUDGET_DAILY_USD", "")
+	t.Setenv("MANVI_BUDGET_RUN_USD", "")
+	t.Setenv("MANVI_ANTHROPIC_BUDGET_USD", "")
+	t.Setenv("MANVI_SESSIONS_DIR", t.TempDir())
+	t.Chdir(t.TempDir())
+
+	const sseBody = "" +
+		"event: message_start\n" +
+		"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cli\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":500}}}\n\n" +
+		"event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cli ok\"}}\n\n" +
+		"event: content_block_stop\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n" +
+		"event: message_stop\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseBody)
+	}))
+	defer apiSrv.Close()
+
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test-cli")
+	t.Setenv("ANTHROPIC_BASE_URL", apiSrv.URL)
+	t.Setenv("MANVI_MODEL", "claude-sonnet-5")
+
+	reg := mustRegistryWithoutUserConfig(t)
+	if err := reg.Set(flags.Human, flags.LLMDefaultProvider, "anthropic"); err != nil {
+		t.Fatal(err)
+	}
+
+	var out strings.Builder
+	if err := runHeadless(&out, io.Discard, reg, []string{"--json", "--chat-only", "hello"}); err != nil {
+		t.Fatalf("runHeadless: %v", err)
+	}
+
+	// Extract the session ID emitted by session.start on the NDJSON stream.
+	var emittedSessionID string
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var ev struct {
+			Kind      string `json:"kind"`
+			SessionID string `json:"session_id"`
+		}
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.SessionID != "" {
+			emittedSessionID = ev.SessionID
+			break
+		}
+	}
+	if emittedSessionID == "" {
+		t.Fatalf("could not find session_id in runHeadless --json output: %s", out.String())
+	}
+
+	raw, err := os.ReadFile(filepath.Join(spendDir, "spend-live.jsonl"))
+	if err != nil {
+		t.Fatalf("read spend-live.jsonl: %v", err)
+	}
+	var rec struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &rec); err != nil {
+		t.Fatalf("parse spend-live.jsonl: %v", err)
+	}
+	if rec.SessionID != emittedSessionID {
+		t.Fatalf("CLI spend-live.jsonl session_id = %q, want %q", rec.SessionID, emittedSessionID)
+	}
 }

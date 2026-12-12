@@ -319,11 +319,15 @@ func toWireTokenUsage(provider string, u llm.Usage) wireTokenUsage {
 }
 
 // FallbackPriceOf returns baseline per-model prices for hosted providers whose
-// adapters do not embed a local Pricer (Gemini and xAI). Used by stepPrice as
-// a fallback when a turn was not settled through a host-RPC Authorizer.
+// adapters do not embed a local Pricer (Bedrock, Gemini, and xAI). Used by
+// stepPrice as a fallback when a turn was not settled through a host-RPC
+// Authorizer.
 func FallbackPriceOf(provider, model string) (Prices, bool) {
 	lower := strings.ToLower(strings.TrimSpace(model))
 	prov := strings.ToLower(strings.TrimSpace(provider))
+	if prov == "bedrock" || strings.Contains(lower, "anthropic.claude-") {
+		return bedrockClaudeFallbackPrice(lower)
+	}
 	switch {
 	case strings.HasPrefix(lower, "gemini-3.5-flash-lite"), strings.HasPrefix(lower, "gemini-2.5-flash-lite"):
 		return Prices{Rates: Rates{Input: 75, Output: 300, CacheWrite: 75, CacheRead: 19}}, true
@@ -337,6 +341,67 @@ func FallbackPriceOf(provider, model string) (Prices, bool) {
 		return Prices{Rates: Rates{Input: 2_000, Output: 10_000, CacheWrite: 2_000, CacheRead: 500}}, true
 	case strings.HasPrefix(lower, "grok-4"), strings.Contains(lower, "grok"), prov == "xai":
 		return Prices{Rates: Rates{Input: 3_000, Output: 15_000, CacheWrite: 3_000, CacheRead: 750}}, true
+	default:
+		return Prices{}, false
+	}
+}
+
+func bedrockClaudeFallbackPrice(lower string) (Prices, bool) {
+	if idx := strings.Index(lower, "anthropic.claude-"); idx >= 0 {
+		lower = lower[idx+len("anthropic."):]
+	}
+	if !strings.HasPrefix(lower, "claude-") {
+		return Prices{}, false
+	}
+	switch {
+	case strings.HasPrefix(lower, "claude-opus-5-5"):
+		return Prices{
+			Rates:             Rates{Input: 4_000, Output: 20_000, CacheWrite: 5_000, CacheWrite1h: 8_000, CacheRead: 200},
+			ReasoningInOutput: true,
+		}, true
+	case strings.HasPrefix(lower, "claude-opus-5"), strings.HasPrefix(lower, "claude-opus-4-8"):
+		return Prices{
+			Rates:             Rates{Input: 5_000, Output: 25_000, CacheWrite: 6_250, CacheWrite1h: 10_000, CacheRead: 500},
+			ReasoningInOutput: true,
+		}, true
+	case strings.HasPrefix(lower, "claude-opus-4"), strings.HasPrefix(lower, "claude-3-opus"), strings.Contains(lower, "opus"):
+		return Prices{
+			Rates:             Rates{Input: 15_000, Output: 75_000, CacheWrite: 18_750, CacheWrite1h: 30_000, CacheRead: 1_500},
+			ReasoningInOutput: true,
+		}, true
+	case strings.HasPrefix(lower, "claude-sonnet-5-5"):
+		return Prices{
+			Rates:             Rates{Input: 2_000, Output: 10_000, CacheWrite: 2_500, CacheWrite1h: 4_000, CacheRead: 100},
+			ReasoningInOutput: true,
+		}, true
+	case strings.HasPrefix(lower, "claude-sonnet-5"):
+		return Prices{
+			Rates:             Rates{Input: 2_000, Output: 10_000, CacheWrite: 2_500, CacheWrite1h: 4_000, CacheRead: 200},
+			ReasoningInOutput: true,
+		}, true
+	case strings.HasPrefix(lower, "claude-sonnet-4"), strings.HasPrefix(lower, "claude-3-7-sonnet"),
+		strings.HasPrefix(lower, "claude-3-5-sonnet"), strings.Contains(lower, "sonnet"):
+		return Prices{
+			Rates:             Rates{Input: 3_000, Output: 15_000, CacheWrite: 3_750, CacheWrite1h: 6_000, CacheRead: 300},
+			ReasoningInOutput: true,
+		}, true
+	case strings.HasPrefix(lower, "claude-haiku-5-5"):
+		return Prices{
+			Rates:             Rates{Input: 100, Output: 500, CacheWrite: 125, CacheWrite1h: 200, CacheRead: 10},
+			LongPromptAbove:   100_000,
+			LongRates:         Rates{Input: 500, Output: 2_500, CacheWrite: 625, CacheWrite1h: 1_000, CacheRead: 50},
+			ReasoningInOutput: true,
+		}, true
+	case strings.HasPrefix(lower, "claude-haiku-4-5"):
+		return Prices{
+			Rates:             Rates{Input: 1_000, Output: 5_000, CacheWrite: 1_250, CacheWrite1h: 2_000, CacheRead: 100},
+			ReasoningInOutput: true,
+		}, true
+	case strings.HasPrefix(lower, "claude-3-5-haiku"), strings.Contains(lower, "haiku"):
+		return Prices{
+			Rates:             Rates{Input: 800, Output: 4_000, CacheWrite: 1_000, CacheWrite1h: 1_600, CacheRead: 80},
+			ReasoningInOutput: true,
+		}, true
 	default:
 		return Prices{}, false
 	}

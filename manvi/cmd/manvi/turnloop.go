@@ -47,6 +47,7 @@ type turnDeps struct {
 	effort          string
 	effortCeiling   string
 	systemPrompt    string
+	sessionID       string
 	coreToolsOnly   bool
 	assertInvariant bool
 	log             *session.Log
@@ -82,6 +83,7 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 		EndOfTurnCheck:  face.check != nil,
 		CoreToolsOnly:   deps.coreToolsOnly,
 		AssertInvariant: deps.assertInvariant,
+		SessionID:       deps.sessionID,
 		Price:           stepPrice(deps.provider, deps.model),
 	}, loopBus, deps.log, deps.tools)
 	if err != nil {
@@ -136,7 +138,7 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 
 // stepPrice prices one response's usage from the host-RPC Authorizer's settled
 // cost when available, falling back to the provider's published table or the
-// local fallback catalog for hosted providers (Anthropic, Gemini, xAI). It
+// local fallback catalog for hosted providers (Anthropic, Bedrock, Gemini, xAI). It
 // returns nil for providers with no pricing (such as local servers), so the
 // loop counts those steps as unpriced rather than as free.
 //

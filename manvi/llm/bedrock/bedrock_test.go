@@ -116,3 +116,103 @@ func TestStreamWithSigV4AndEventStream(t *testing.T) {
 		t.Fatalf("unexpected usage: %+v", resp.Usage)
 	}
 }
+
+func TestApplyAnthropicEventParsesCacheTokens(t *testing.T) {
+	s := &eventStream{
+		model:     DefaultModel,
+		toolCalls: make(map[int]*pendingToolCall),
+	}
+	s.applyAnthropicEvent([]byte(`{
+		"type": "message_start",
+		"message": {
+			"usage": {
+				"input_tokens": 50,
+				"output_tokens": 0,
+				"cache_read_input_tokens": 900,
+				"cache_creation_input_tokens": 150
+			}
+		}
+	}`))
+	if s.usage.CacheReadTokens != 900 || s.usage.CacheWriteTokens != 150 {
+		t.Fatalf("after message_start: usage = %+v, want CacheRead=900 CacheWrite=150", s.usage)
+	}
+
+	s.applyAnthropicEvent([]byte(`{
+		"type": "message_delta",
+		"delta": {"stop_reason": "end_turn"},
+		"usage": {
+			"output_tokens": 25,
+			"cache_read_input_tokens": 950,
+			"cache_creation_input_tokens": 175
+		}
+	}`))
+	if s.usage.OutputTokens != 25 || s.usage.CacheReadTokens != 950 || s.usage.CacheWriteTokens != 175 {
+		t.Fatalf("after message_delta: usage = %+v, want Output=25 CacheRead=950 CacheWrite=175", s.usage)
+	}
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response failed: %v", err)
+	}
+	// Whole-prompt InputTokens = uncached (50) + cache read (950) + cache write (175) = 1175.
+	if resp.Usage.InputTokens != 1175 || resp.Usage.OutputTokens != 25 ||
+		resp.Usage.CacheReadTokens != 950 || resp.Usage.CacheWriteTokens != 175 {
+		t.Fatalf("Response().Usage = %+v, want Input=1175 Output=25 CacheRead=950 CacheWrite=175", resp.Usage)
+	}
+}
+
+func TestStreamWithCacheTokens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		events := []string{
+			`{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":2000,"cache_creation_input_tokens":400}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cached"}}`,
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30}}`,
+			`{"type":"message_stop"}`,
+		}
+		for _, ev := range events {
+			env, _ := json.Marshal(map[string]string{
+				"bytes": base64.StdEncoding.EncodeToString([]byte(ev)),
+			})
+			_, _ = w.Write(encodeEventStreamFrame(env))
+		}
+	}))
+	defer srv.Close()
+
+	adapter := New(Config{
+		Region:          "us-east-1",
+		Endpoint:        srv.URL,
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "secret-example-key",
+		HTTPClient:      srv.Client(),
+	}, nil)
+
+	stream, err := adapter.Stream(context.Background(), llm.Request{
+		Model: DefaultModel,
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	for {
+		_, err := stream.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("Response failed: %v", err)
+	}
+	if resp.Usage.InputTokens != 2500 || resp.Usage.OutputTokens != 30 ||
+		resp.Usage.CacheReadTokens != 2000 || resp.Usage.CacheWriteTokens != 400 {
+		t.Fatalf("unexpected usage: %+v", resp.Usage)
+	}
+}

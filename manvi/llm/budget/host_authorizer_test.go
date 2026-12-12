@@ -231,3 +231,65 @@ func TestHostAuthorizerRetainsOnEarlyClose(t *testing.T) {
 		t.Fatal("expected budget.retain RPC on early stream close")
 	}
 }
+
+func TestFallbackPriceOfBedrockClaudeModels(t *testing.T) {
+	cases := []struct {
+		model     string
+		wantInput int64
+		wantOut   int64
+		wantRead  int64
+		wantWrite int64
+	}{
+		{"anthropic.claude-3-7-sonnet-20250219-v1:0", 3_000, 15_000, 300, 3_750},
+		{"anthropic.claude-3-5-sonnet-20241022-v2:0", 3_000, 15_000, 300, 3_750},
+		{"anthropic.claude-3-5-haiku-20241022-v1:0", 800, 4_000, 80, 1_000},
+		{"us.anthropic.claude-3-7-sonnet-20250219-v1:0", 3_000, 15_000, 300, 3_750},
+		{"eu.anthropic.claude-3-7-sonnet-20250219-v1:0", 3_000, 15_000, 300, 3_750},
+		{"apac.anthropic.claude-3-5-sonnet-20241022-v2:0", 3_000, 15_000, 300, 3_750},
+		{"global.anthropic.claude-sonnet-4-6-20250929-v1:0", 3_000, 15_000, 300, 3_750},
+		{"us.anthropic.claude-opus-4-6-20250929-v1:0", 15_000, 75_000, 1_500, 18_750},
+		{"us.anthropic.claude-haiku-4-5-20251001-v1:0", 1_000, 5_000, 100, 1_250},
+		{"global.anthropic.claude-sonnet-5-5-v1:0", 2_000, 10_000, 100, 2_500},
+		{"global.anthropic.claude-opus-5-5-v1:0", 4_000, 20_000, 200, 5_000},
+	}
+
+	usage := llm.Usage{
+		InputTokens:      2500,
+		OutputTokens:     200,
+		CacheReadTokens:  2000,
+		CacheWriteTokens: 400,
+	}
+	for _, tc := range cases {
+		t.Run(tc.model, func(t *testing.T) {
+			prices, ok := budget.FallbackPriceOf("bedrock", tc.model)
+			if !ok {
+				t.Fatalf("FallbackPriceOf(bedrock, %q) = false, want true", tc.model)
+			}
+			if prices.Input != tc.wantInput || prices.Output != tc.wantOut ||
+				prices.CacheRead != tc.wantRead || prices.CacheWrite != tc.wantWrite {
+				t.Fatalf("FallbackPriceOf(bedrock, %q) = %+v, want in=%d out=%d read=%d write=%d",
+					tc.model, prices.Rates, tc.wantInput, tc.wantOut, tc.wantRead, tc.wantWrite)
+			}
+			if !prices.ReasoningInOutput {
+				t.Fatalf("FallbackPriceOf(bedrock, %q).ReasoningInOutput = false, want true", tc.model)
+			}
+			if err := prices.Validate(); err != nil {
+				t.Fatalf("prices.Validate() = %v", err)
+			}
+			cost, err := prices.Charge(usage)
+			if err != nil {
+				t.Fatalf("prices.Charge() = %v", err)
+			}
+			wantCost := int64(100)*tc.wantInput + int64(200)*tc.wantOut + int64(2000)*tc.wantRead + int64(400)*tc.wantWrite
+			if cost != wantCost {
+				t.Fatalf("prices.Charge() = %d, want %d", cost, wantCost)
+			}
+		})
+	}
+
+	for _, bad := range []string{"", "amazon.titan-text-express-v1", "meta.llama3-70b-instruct-v1:0"} {
+		if _, ok := budget.FallbackPriceOf("bedrock", bad); ok {
+			t.Fatalf("FallbackPriceOf(bedrock, %q) = true, want false for non-Claude model", bad)
+		}
+	}
+}
