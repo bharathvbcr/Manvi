@@ -713,3 +713,78 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 		t.Errorf("non-proxy localhost port connect succeeded under EgressAllowlist: err=%v out=%q", oErr, out)
 	}
 }
+
+func TestBwrapAllowlistUnsharesNetAndFailsClosedWithoutNetHelper(t *testing.T) {
+	base := t.TempDir()
+	worktree := filepath.Join(base, "wt")
+	if err := os.MkdirAll(worktree, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(base, "session-ca.crt")
+	if err := os.WriteFile(caPath, []byte("-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressAllowlist,
+		ProxyPort:    49876,
+		CACertPath:   caPath,
+	}
+
+	// 1. Fails closed when slirp4netns/pasta helper is missing.
+	if _, err := WrapWithBwrapAndNetHelper(
+		spec,
+		[]string{"sh", "-c", "true"},
+		func() (string, error) { return BwrapPath, nil },
+		func() (string, error) { return "", errors.New("slirp4netns missing") },
+	); err == nil || !strings.Contains(err.Error(), "fail-closed") {
+		t.Fatalf("expected fail-closed error when net helper is missing, got: %v", err)
+	}
+
+	// 2. Fails closed when ProxyPort <= 0 under EgressAllowlist.
+	noPortSpec := spec
+	noPortSpec.ProxyPort = 0
+	if _, err := BuildBwrapArgs(noPortSpec); err == nil || !strings.Contains(err.Error(), "fail-closed") {
+		t.Fatalf("expected fail-closed error when ProxyPort is missing under allowlist, got: %v", err)
+	}
+
+	// 3. Emits --unshare-net and --ro-bind for the mounted session CA when helper is present.
+	wrapped, err := WrapWithBwrapAndNetHelper(
+		spec,
+		[]string{"sh", "-c", "true"},
+		func() (string, error) { return BwrapPath, nil },
+		func() (string, error) { return Slirp4netnsPath, nil },
+	)
+	if err != nil {
+		t.Fatalf("WrapWithBwrapAndNetHelper failed: %v", err)
+	}
+	joined := strings.Join(wrapped, " ")
+	if !strings.Contains(joined, "--unshare-net") {
+		t.Fatalf("allowlist bwrap argv missing --unshare-net: %s", joined)
+	}
+	wantCA := "--ro-bind " + caPath + " " + SandboxCACertPath
+	if !strings.Contains(joined, wantCA) {
+		t.Fatalf("allowlist bwrap argv missing %q: %s", wantCA, joined)
+	}
+
+	// 4. slirp4netns and pasta args disable host loopback and direct DNS.
+	slirpArgs, err := BuildSlirp4netnsArgs(12345, 49876)
+	if err != nil {
+		t.Fatalf("BuildSlirp4netnsArgs: %v", err)
+	}
+	for _, want := range []string{"--configure", "--disable-host-loopback", "--disable-dns", "12345", "tap0"} {
+		if !slices.Contains(slirpArgs, want) {
+			t.Errorf("slirp4netns args missing %q: %v", want, slirpArgs)
+		}
+	}
+	pastaArgs, err := BuildPastaArgs(49876)
+	if err != nil {
+		t.Fatalf("BuildPastaArgs: %v", err)
+	}
+	for _, want := range []string{"--config-net", "--no-map-gw", "--no-dns", "-T", "49876"} {
+		if !slices.Contains(pastaArgs, want) {
+			t.Errorf("pasta args missing %q: %v", want, pastaArgs)
+		}
+	}
+}

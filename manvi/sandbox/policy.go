@@ -175,6 +175,12 @@ const (
 	SandboxExecPath = "/usr/bin/sandbox-exec"
 	// BwrapPath is the fixed Linux bubblewrap path (never resolved via PATH).
 	BwrapPath = "/usr/bin/bwrap"
+	// Slirp4netnsPath is the fixed Linux slirp4netns path (never resolved via PATH).
+	Slirp4netnsPath = "/usr/bin/slirp4netns"
+	// PastaPath is the fixed Linux pasta path (never resolved via PATH).
+	PastaPath = "/usr/bin/pasta"
+	// SandboxCACertPath is the read-only mount target for the ephemeral session CA inside Linux bwrap.
+	SandboxCACertPath = "/tmp/waylode-session-ca.crt"
 
 	maxContainmentWalk = 2_000_000
 	maxProfileBytes    = 256 * 1024
@@ -358,8 +364,12 @@ type WorkspaceSpec struct {
 	// DenyNetwork disables outbound networking (on Seatbelt via (deny network*),
 	// blocking Unix sockets as well; on Linux bwrap via --unshare-net).
 	DenyNetwork bool
-	// ProxyPort, when > 0 on Seatbelt, limits outbound TCP to localhost:<ProxyPort>.
+	// ProxyPort, when > 0, limits outbound TCP to the session egress proxy port
+	// (on Seatbelt via localhost:<ProxyPort>; on Linux bwrap via --unshare-net + slirp4netns/pasta).
 	ProxyPort int
+	// CACertPath is the host path to an ephemeral session CA public certificate PEM
+	// mounted read-only inside the sandbox when set.
+	CACertPath string
 }
 
 // PrepareWorkspaceSpec resolves symlinks, git boundary paths (including
@@ -464,9 +474,70 @@ func WrapWithSeatbelt(spec WorkspaceSpec, argv []string, lookup func() (string, 
 	return out, nil
 }
 
+// BuildSlirp4netnsArgs builds rootless slirp4netns arguments for attaching a
+// restricted virtual interface to a bwrap child's unshared network namespace.
+// Host loopback and direct DNS are disabled so traffic cannot bypass the proxy.
+func BuildSlirp4netnsArgs(pid int, proxyPort int) ([]string, error) {
+	if pid <= 0 {
+		return nil, fmt.Errorf("sandbox: invalid target pid %d for slirp4netns", pid)
+	}
+	if proxyPort <= 0 || proxyPort > 65535 {
+		return nil, fmt.Errorf("sandbox: invalid proxy port %d for slirp4netns", proxyPort)
+	}
+	return []string{
+		"--configure",
+		"--mtu=65520",
+		"--disable-host-loopback",
+		"--disable-dns",
+		"--enable-sandbox",
+		"--enable-seccomp",
+		strconv.Itoa(pid),
+		"tap0",
+	}, nil
+}
+
+// BuildPastaArgs builds rootless pasta arguments that block host gateway/loopback
+// mapping and forward only the session egress proxy port into the namespace.
+func BuildPastaArgs(proxyPort int) ([]string, error) {
+	if proxyPort <= 0 || proxyPort > 65535 {
+		return nil, fmt.Errorf("sandbox: invalid proxy port %d for pasta", proxyPort)
+	}
+	return []string{
+		"--config-net",
+		"--no-map-gw",
+		"--no-dns",
+		"-t", "none",
+		"-u", "none",
+		"-T", strconv.Itoa(proxyPort),
+		"--",
+	}, nil
+}
+
+// needsLinuxNetHelper reports whether spec requires a rootless slirp4netns/pasta
+// helper alongside --unshare-net (allowlist egress with a session proxy port).
+func needsLinuxNetHelper(spec WorkspaceSpec) bool {
+	if spec.EgressMode == EgressAllowlist {
+		return true
+	}
+	return spec.EgressMode == "" && spec.ProxyPort > 0
+}
+
 // WrapWithBwrap builds bubblewrap arguments and prepends the fixed
-// /usr/bin/bwrap invocation.
+// /usr/bin/bwrap invocation. Under EgressAllowlist it also verifies that a
+// rootless network helper (slirp4netns or pasta) is available, failing closed
+// if absent.
 func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, error)) ([]string, error) {
+	return WrapWithBwrapAndNetHelper(spec, argv, lookup, defaultLinuxNetHelperLookup)
+}
+
+// WrapWithBwrapAndNetHelper is WrapWithBwrap with an injectable rootless
+// network helper lookup (slirp4netns or pasta) for unit testing.
+func WrapWithBwrapAndNetHelper(
+	spec WorkspaceSpec,
+	argv []string,
+	lookup func() (string, error),
+	netHelperLookup func() (string, error),
+) ([]string, error) {
 	if ProviderHasNativeSandbox(spec.Provider) {
 		return nil, fmt.Errorf("%w: provider %q manages its own sandbox", ErrNestedSandbox, spec.Provider)
 	}
@@ -476,6 +547,14 @@ func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, err
 	launcher, err := lookup()
 	if err != nil {
 		return nil, err
+	}
+	if needsLinuxNetHelper(spec) {
+		if netHelperLookup == nil {
+			return nil, errors.New("sandbox: fail-closed: missing slirp4netns/pasta lookup for allowlist egress")
+		}
+		if _, err := netHelperLookup(); err != nil {
+			return nil, fmt.Errorf("sandbox: fail-closed: %w", err)
+		}
 	}
 	bwrapArgs, err := BuildBwrapArgs(spec)
 	if err != nil {
@@ -487,6 +566,17 @@ func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, err
 	out = append(out, "--")
 	out = append(out, argv...)
 	return out, nil
+}
+
+// defaultLinuxNetHelperLookup checks fixed /usr/bin/slirp4netns then /usr/bin/pasta.
+var defaultLinuxNetHelperLookup = func() (string, error) {
+	for _, candidate := range []string{Slirp4netnsPath, PastaPath} {
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("required Linux rootless network helper (%s or %s) is missing", Slirp4netnsPath, PastaPath)
 }
 
 // BuildSeatbeltProfile renders a macOS SBPL profile that:
@@ -656,7 +746,18 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		}
 	}
 
-	if spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0)) {
+	if spec.CACertPath != "" {
+		if info, err := os.Stat(spec.CACertPath); err == nil && !info.IsDir() {
+			args = append(args, "--ro-bind", spec.CACertPath, SandboxCACertPath)
+		}
+	}
+
+	if spec.EgressMode == EgressAllowlist && spec.ProxyPort <= 0 {
+		return nil, errors.New("sandbox: fail-closed: allowlist egress requires a valid ProxyPort")
+	}
+	if spec.EgressMode == EgressDenyAll ||
+		spec.EgressMode == EgressAllowlist ||
+		(spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort > 0 || spec.ProxyPort <= 0)) {
 		args = append(args, "--unshare-net")
 	}
 	args = append(args, "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent")

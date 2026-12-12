@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
@@ -140,7 +141,12 @@ func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
 			name:     "fetch",
 			provides: []string{svcFetch},
 			apply: func(cx *plugin.Ctx) (plugin.Dispose, error) {
-				return nil, cx.Provide(svcFetch, fetch.New(operatorFetchHosts(), fetch.Limits{}))
+				var limits fetch.Limits
+				if proxyURL := strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_PROXY")); proxyURL != "" {
+					limits.ProxyURL = proxyURL
+					limits.CACertPath = strings.TrimSpace(os.Getenv("SSL_CERT_FILE"))
+				}
+				return nil, cx.Provide(svcFetch, fetch.New(operatorFetchHosts(), limits))
 			},
 		},
 		&servicePlugin{

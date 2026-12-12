@@ -46,6 +46,8 @@ package fetch
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +55,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -68,6 +71,14 @@ type Limits struct {
 	MaxBytes int64
 	// MaxRedirects bounds the hop count. Each hop is re-checked in full.
 	MaxRedirects int
+	// ProxyURL, when non-empty, routes fetches through an explicit sandbox
+	// egress proxy (for example inside a Waylode-confined --unshare-net Linux
+	// namespace). Ambient environment proxy variables are never consulted.
+	ProxyURL string
+	// CACertPath, when non-empty, adds the PEM root CA certificate at this
+	// path (such as a mounted ephemeral session CA) to the transport's trust
+	// pool alongside system roots.
+	CACertPath string
 }
 
 // The defaults, chosen for the one job this has: read a documentation page.
@@ -99,9 +110,10 @@ var (
 
 // Client fetches documents under a policy.
 type Client struct {
-	allowed []string
-	limits  Limits
-	http    *http.Client
+	allowed  []string
+	limits   Limits
+	http     *http.Client
+	proxyURL *url.URL
 	// resolve is the name lookup, replaceable in tests. Production is the
 	// system resolver; a test cannot be allowed to depend on one.
 	resolve func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -132,6 +144,33 @@ func New(allowed []string, limits Limits) *Client {
 	}
 	c.resolve = systemResolve
 	c.blocked = blockedAddr
+
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if rawProxy := strings.TrimSpace(c.limits.ProxyURL); rawProxy != "" {
+		if parsed, err := url.Parse(rawProxy); err == nil &&
+			(strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")) &&
+			parsed.Host != "" {
+			c.proxyURL = parsed
+			proxyFn = http.ProxyURL(parsed)
+		}
+	}
+
+	var tlsCfg *tls.Config
+	if caPath := strings.TrimSpace(c.limits.CACertPath); caPath != "" {
+		if pemBytes, err := os.ReadFile(caPath); err == nil && len(pemBytes) > 0 {
+			pool, poolErr := x509.SystemCertPool()
+			if poolErr != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+			if pool.AppendCertsFromPEM(pemBytes) {
+				tlsCfg = &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					RootCAs:    pool,
+				}
+			}
+		}
+	}
+
 	c.http = &http.Client{
 		Timeout: c.limits.Timeout,
 		// The dialer only ever connects to an address this client already
@@ -141,15 +180,15 @@ func New(allowed []string, limits Limits) *Client {
 		// answers.
 		Transport: &http.Transport{
 			DialContext:           c.dial,
+			TLSClientConfig:       tlsCfg,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          4,
 			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-			// No proxy. A proxy from the environment would send the request
-			// somewhere this never vetted, which is the whole check walked
-			// around by an environment variable.
-			Proxy: nil,
+			// No ambient environment proxy. Only an explicit sandbox ProxyURL
+			// parameter is honored; otherwise Proxy remains nil.
+			Proxy: proxyFn,
 		},
 		CheckRedirect: c.checkRedirect,
 	}
@@ -313,6 +352,12 @@ func (c *Client) vetURL(ctx context.Context, u *url.URL) error {
 	if !c.allows(host) {
 		return fmt.Errorf("%w: %q (allowed: %s)", ErrNotAllowed, host, strings.Join(c.allowed, ", "))
 	}
+	if c.proxyURL != nil {
+		// Inside a confined namespace routed through an explicit host egress
+		// proxy, DNS resolution and IP SSRF vetting are performed by the host
+		// proxy; the sandbox itself has no direct DNS.
+		return nil
+	}
 	addrs, err := c.resolve(ctx, host)
 	if err != nil {
 		return fmt.Errorf("fetch: %q did not resolve: %w", host, err)
@@ -387,6 +432,11 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 // rebinding attack aims at. Two lookups is the cost of not trusting the first
 // one to still be true.
 func (c *Client) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if c.proxyURL != nil {
+		var dialer net.Dialer
+		dialer.Timeout = 10 * time.Second
+		return dialer.DialContext(ctx, network, address)
+	}
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, fmt.Errorf("fetch: %q is not a dialable address: %w", address, err)

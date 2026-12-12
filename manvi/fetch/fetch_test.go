@@ -1,13 +1,25 @@
 package fetch
 
 import (
+	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -378,5 +390,119 @@ func TestAClientFromNewCarriesTheRealChecks(t *testing.T) {
 	addrs, err := c.resolve(context.Background(), "93.184.216.34")
 	if err != nil || len(addrs) != 1 || addrs[0].String() != "93.184.216.34" {
 		t.Fatalf("resolve of a literal = %v, %v; want the address itself", addrs, err)
+	}
+}
+
+// Explicit sandbox ProxyURL + mounted session CA lets fetch work inside an
+// --unshare-net Linux namespace while keeping default Proxy == nil.
+func TestExplicitSandboxProxyAndMountedSessionCA(t *testing.T) {
+	// Default client must keep Transport.Proxy == nil even if HTTPS_PROXY is set.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	defaultClient := New([]string{"docs.example"}, Limits{})
+	if tr, ok := defaultClient.http.Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatalf("default fetch client must leave Transport.Proxy nil")
+	}
+
+	// Mint an ephemeral self-signed CA + leaf cert for docs.example.
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Waylode Test Ephemeral CA"},
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caFile := filepath.Join(t.TempDir(), "session-ca.crt")
+	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "docs.example"},
+		DNSNames:     []string{"docs.example"},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caTmpl, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTLSCert := tls.Certificate{
+		Certificate: [][]byte{leafDER, caDER},
+		PrivateKey:  leafKey,
+	}
+
+	// Start a minimal local CONNECT proxy that terminates TLS with the ephemeral leaf cert.
+	proxyLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proxyLn.Close() }()
+
+	var sawConnect atomic.Bool
+	go func() {
+		conn, aErr := proxyLn.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		br := bufio.NewReader(conn)
+		req, rErr := http.ReadRequest(br)
+		if rErr != nil || req.Method != http.MethodConnect {
+			return
+		}
+		sawConnect.Store(true)
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		tlsConn := tls.Server(conn, &tls.Config{
+			Certificates: []tls.Certificate{leafTLSCert},
+			MinVersion:   tls.VersionTLS12,
+		})
+		if hErr := tlsConn.Handshake(); hErr != nil {
+			return
+		}
+		defer func() { _ = tlsConn.Close() }()
+		tbr := bufio.NewReader(tlsConn)
+		if _, rErr := http.ReadRequest(tbr); rErr != nil {
+			return
+		}
+		body := "<html><title>Proxy Docs</title><body>hello via ephemeral CA</body></html>"
+		_, _ = fmt.Fprintf(tlsConn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+	}()
+
+	c := New([]string{"docs.example"}, Limits{
+		ProxyURL:   "http://" + proxyLn.Addr().String(),
+		CACertPath: caFile,
+	})
+	doc, err := c.Fetch(context.Background(), "https://docs.example/guide")
+	if err != nil {
+		t.Fatalf("Fetch via explicit sandbox proxy + session CA failed: %v", err)
+	}
+	if !sawConnect.Load() {
+		t.Fatal("expected request to traverse the explicit sandbox CONNECT proxy")
+	}
+	if !strings.Contains(doc.Text, "hello via ephemeral CA") {
+		t.Fatalf("unexpected document text: %q", doc.Text)
+	}
+
+	// Unlisted hosts are still refused even when ProxyURL is configured.
+	if _, err := c.Fetch(context.Background(), "https://evil.example/steal"); !errors.Is(err, ErrNotAllowed) {
+		t.Fatalf("unlisted host via proxy = %v, want ErrNotAllowed", err)
 	}
 }
