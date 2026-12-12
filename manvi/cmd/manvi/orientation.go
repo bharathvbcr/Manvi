@@ -93,11 +93,13 @@ func codeMapAvailable(caps harnessCapability, pipeline *tools.Registry, dynamic,
 	if pipeline == nil {
 		return false
 	}
-	if dynamic {
+	if dynamic && !coreOnly {
 		// The group is Extended, so it is not offered at the start of a
 		// dynamic turn — but the model has search_tools and activate_tools and
 		// can fetch it, and tool-discovery tells it so. The capability is real;
-		// only its immediacy is not.
+		// only its immediacy is not. Under core_tools_only, dynamic loading is
+		// disabled and extended navigation tools cannot be activated, so fall
+		// through to checking CoreSchemas().
 		return true
 	}
 	// The profile the model is actually handed, not the registry behind it.
