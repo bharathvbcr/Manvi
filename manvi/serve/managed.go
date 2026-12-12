@@ -225,6 +225,71 @@ type managedJob struct {
 	stallLimit   int
 	budgetGroup  string
 	supervisor   *supervisedSession
+	// streamEvents holds a bounded ring of live turn events for cursor-based
+	// work.runs.managed.follow streaming; guarded by mu.
+	streamSeq    int64
+	streamEvents []ManagedStreamEvent
+	streamNotify chan struct{}
+}
+
+const (
+	maxManagedStreamEvents = 512
+	defaultFollowWaitMS    = 25
+	maxFollowWaitMS        = 250
+)
+
+// ManagedStreamRequest is a wire-safe projection of a pending codingagent.Request
+// emitted over cursor-based work.runs.managed.follow streaming.
+type ManagedStreamRequest struct {
+	ID         string                 `json:"id"`
+	DecisionID string                 `json:"decision_id,omitempty"`
+	ThreadID   string                 `json:"thread_id,omitempty"`
+	TurnID     string                 `json:"turn_id,omitempty"`
+	Kind       string                 `json:"kind"`
+	Payload    string                 `json:"payload"`
+	Digest     string                 `json:"digest,omitempty"`
+	Questions  []codingagent.Question `json:"questions,omitempty"`
+}
+
+// ManagedStreamEvent is one live delta or lifecycle event from a managed run,
+// delivered additively by work.runs.managed.follow when after_seq is supplied.
+type ManagedStreamEvent struct {
+	Seq              int64                 `json:"seq"`
+	TurnID           string                `json:"turn_id,omitempty"`
+	Text             string                `json:"text,omitempty"`
+	Status           string                `json:"status,omitempty"`
+	ResolvedID       string                `json:"resolved_id,omitempty"`
+	CancelledID      string                `json:"cancelled_id,omitempty"`
+	Tools            []codingagent.Tool    `json:"tools,omitempty"`
+	Request          *ManagedStreamRequest `json:"request,omitempty"`
+	CostUSD          float64               `json:"cost_usd,omitempty"`
+	TruncatedBySteps bool                  `json:"truncated_by_steps,omitempty"`
+}
+
+func (j *managedJob) pushStreamEvent(ev ManagedStreamEvent) {
+	j.mu.Lock()
+	j.streamSeq++
+	ev.Seq = j.streamSeq
+	j.streamEvents = append(j.streamEvents, ev)
+	if len(j.streamEvents) > maxManagedStreamEvents {
+		j.streamEvents = j.streamEvents[len(j.streamEvents)-maxManagedStreamEvents:]
+	}
+	ch := j.streamNotify
+	j.streamNotify = make(chan struct{})
+	j.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func (j *managedJob) notifyStream() {
+	j.mu.Lock()
+	ch := j.streamNotify
+	j.streamNotify = make(chan struct{})
+	j.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
 }
 type managedCallback struct {
 	request  codingagent.Request
@@ -1572,6 +1637,7 @@ func marshalProtocol(job *managedJob, revision int64, id, thread string, turn *s
 }
 func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	defer close(job.done)
+	defer job.notifyStream()
 	defer r.budgetPool().DetachRun(job.budgetGroup, job.id)
 	defer job.cancel()
 	// Runs before done closes: no follow-up is taken once this loop is gone, and
@@ -1714,6 +1780,35 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 			if err = r.decisions(ctx, job); err != nil {
 				break
 			}
+		}
+		if e.Text != "" || len(e.Tools) > 0 || e.Request != nil || e.ResolvedID != "" || e.CancelledID != "" || e.Status != "" || e.TurnID != "" {
+			se := ManagedStreamEvent{
+				TurnID:           e.TurnID,
+				Text:             e.Text,
+				Status:           e.Status,
+				ResolvedID:       e.ResolvedID,
+				CancelledID:      e.CancelledID,
+				Tools:            append([]codingagent.Tool(nil), e.Tools...),
+				CostUSD:          e.CostUSD,
+				TruncatedBySteps: e.TruncatedBySteps,
+			}
+			if e.Request != nil {
+				decID := ""
+				if cb := job.callbacks[e.Request.ID]; cb != nil {
+					decID = cb.captured.ID
+				}
+				se.Request = &ManagedStreamRequest{
+					ID:         e.Request.ID,
+					DecisionID: decID,
+					ThreadID:   e.Request.ThreadID,
+					TurnID:     e.Request.TurnID,
+					Kind:       e.Request.Kind,
+					Payload:    e.Request.Payload,
+					Digest:     e.Request.Digest,
+					Questions:  append([]codingagent.Question(nil), e.Request.Questions...),
+				}
+			}
+			job.pushStreamEvent(se)
 		}
 		if e.ResolvedID != "" {
 			callback := job.callbacks[e.ResolvedID]
@@ -2020,12 +2115,17 @@ type armedFollow struct {
 }
 
 type followResult struct {
-	State    string `json:"state"`
-	ThreadID string `json:"thread_id,omitempty"`
-	Message  string `json:"message,omitempty"`
-	Provider string `json:"provider,omitempty"`
-	Cwd      string `json:"cwd,omitempty"`
-	Mode     string `json:"mode,omitempty"`
+	State         string               `json:"state"`
+	ThreadID      string               `json:"thread_id,omitempty"`
+	Message       string               `json:"message,omitempty"`
+	Provider      string               `json:"provider,omitempty"`
+	Cwd           string               `json:"cwd,omitempty"`
+	Mode          string               `json:"mode,omitempty"`
+	Events        []ManagedStreamEvent `json:"events,omitempty"`
+	NextSeq       int64                `json:"next_seq,omitempty"`
+	Ended         bool                 `json:"ended,omitempty"`
+	Phase         string               `json:"phase,omitempty"`
+	CheckoutLease string               `json:"checkout_lease,omitempty"`
 }
 
 // followTerminal reports whether a queued follow-up may be armed. A timeout is
@@ -2145,22 +2245,24 @@ func (r *ManagedRunner) armFollow(job *managedJob, thread string) {
 // The message is not sent on the process that is closing; the next attempt's
 // StartTurn receives it after this run has released the checkout.
 type managedFollowParams struct {
-	ID      string  `json:"id"`
-	Message *string `json:"message,omitempty"`
+	ID       string  `json:"id"`
+	Message  *string `json:"message,omitempty"`
+	AfterSeq *int64  `json:"after_seq,omitempty"`
+	WaitMS   int     `json:"wait_ms,omitempty"`
 }
 
 func (r *ManagedRunner) Follow(raw json.RawMessage) (followResult, error) {
 	if len(raw) > maxFollowMessage+1024 || !utf8.Valid(raw) {
 		return followResult{}, errors.New("a follow-up accepts one bounded, nonblank message")
 	}
-	var in struct {
-		ID      string  `json:"id"`
-		Message *string `json:"message"`
-	}
+	var in managedFollowParams
 	if err := decodeWireParams(raw, &in); err != nil || !managedID(in.ID) {
 		return followResult{}, errors.New("follow-up requires a managed run identity")
 	}
 	if in.Message == nil {
+		if in.AfterSeq != nil {
+			return r.followStream(in.ID, *in.AfterSeq, in.WaitMS)
+		}
 		return r.followStatus(in.ID)
 	}
 	message := *in.Message
@@ -2168,6 +2270,82 @@ func (r *ManagedRunner) Follow(raw json.RawMessage) (followResult, error) {
 		return followResult{}, errors.New("a follow-up accepts one bounded, nonblank message")
 	}
 	return r.queueFollow(in.ID, message)
+}
+
+func (r *ManagedRunner) followStream(id string, afterSeq int64, waitMS int) (followResult, error) {
+	if afterSeq < 0 {
+		return followResult{}, errors.New("after_seq must be non-negative")
+	}
+	if waitMS <= 0 {
+		waitMS = defaultFollowWaitMS
+	}
+	if waitMS > maxFollowWaitMS {
+		waitMS = maxFollowWaitMS
+	}
+	r.mu.Lock()
+	job := r.jobs[id]
+	r.mu.Unlock()
+	if job == nil {
+		return followResult{
+			State:         "ended",
+			Ended:         true,
+			NextSeq:       afterSeq,
+			CheckoutLease: "released",
+		}, nil
+	}
+
+	collect := func() ([]ManagedStreamEvent, int64, bool, string, string, string, string, string, chan struct{}) {
+		job.mu.Lock()
+		defer job.mu.Unlock()
+		if job.streamNotify == nil {
+			job.streamNotify = make(chan struct{})
+		}
+		var out []ManagedStreamEvent
+		for _, ev := range job.streamEvents {
+			if ev.Seq > afterSeq {
+				out = append(out, ev)
+			}
+		}
+		ended := false
+		select {
+		case <-job.done:
+			ended = true
+		default:
+		}
+		lease := "active"
+		if ended || job.settled {
+			lease = "released"
+		}
+		return out, job.streamSeq, ended, job.phase, lease, job.providerName, job.cwd, job.mode, job.streamNotify
+	}
+
+	events, nextSeq, ended, phase, lease, provider, cwd, mode, notify := collect()
+	if len(events) == 0 && !ended {
+		timer := time.NewTimer(time.Duration(waitMS) * time.Millisecond)
+		select {
+		case <-notify:
+		case <-job.done:
+		case <-timer.C:
+		}
+		timer.Stop()
+		events, nextSeq, ended, phase, lease, provider, cwd, mode, _ = collect()
+	}
+
+	state := "streaming"
+	if ended {
+		state = "ended"
+	}
+	return followResult{
+		State:         state,
+		Provider:      provider,
+		Cwd:           cwd,
+		Mode:          mode,
+		Events:        events,
+		NextSeq:       nextSeq,
+		Ended:         ended,
+		Phase:         phase,
+		CheckoutLease: lease,
+	}, nil
 }
 
 func (r *ManagedRunner) queueFollow(id, message string) (followResult, error) {
