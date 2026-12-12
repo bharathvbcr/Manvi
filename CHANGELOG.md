@@ -91,6 +91,13 @@ under **Unreleased** in the same commit as the code.
   unrecognized non-text blocks inside `model_output` `content` or `thought`
   `summary`.
 - Native desktop broker & computer runner: extended the `Action` wire contract with an optional `recovery_scope` field (formatted as `<recovery_id>:<count>` by the Go runner from `workflow.Command.RecoveryID` and `RecoveryCount`) and keyed broker action deduplication by `(action_id, recovery_scope)` instead of `action_id` alone. Declared recoveries (single or repeated) and their parent step action now coexist cleanly without triggering `action_id_conflict` while keeping `workflow.State.ActionID` unchanged and preserving same-namespace conflict rejection.
+- `workflow` / `computer`: `workflow.Compile` and `workflow.DecodeOverlay` now
+  reject target `Strategies` ladders that mix semantic and visual rungs, and
+  `workflow.Compile` inspects every rung of `Ladder()` to reject visual targets
+  in `Recoveries`, non-click steps, and read-effect steps. In `computer`,
+  `resolveLadder` enforces `validateVisualPrivacy` before every visual rung and
+  post-approval revalidation now resolves via `resolveLadder` so purely semantic
+  multi-rung fallback ladders succeed after approval.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
@@ -1066,6 +1073,12 @@ under **Unreleased** in the same commit as the code.
   `inToolCall` mode and ignored closing think tags, swallowing the closing tag,
   visible answer, and any fallback tool calls into reasoning. Tool-call payload
   protection outside think blocks is unchanged.
+- **Go 1.27.4 → 1.27.5, for GO-2026-7052, GO-2026-7051, GO-2026-7049, and
+  GO-2026-7038.** `govulncheck` found four reachable standard-library
+  vulnerabilities under go1.27.4 (three in `net/http` / HTTP/2 and one in
+  `encoding/json`), all fixed in go1.27.5. The `go` line in `manvi/go.mod` now
+  names 1.27.5, and so do the docs and gate comments that quote it. CI and the
+  release workflow follow `go.mod`.
 - Security (Windows): `manvi check /etc/passwd` (and `\x`, `C:foo`) was judged
   inside the project and allowed, because `filepath.IsAbs` is false for a path
   that is rooted but names no drive, so the CLI resolved it under the working
