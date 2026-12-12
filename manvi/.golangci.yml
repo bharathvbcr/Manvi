@@ -10,7 +10,7 @@
 # gocritic is enabled for exactly one checker: ruleguard, which loads this
 # repository's own invariants from gorules/rules.go. Its DSL import is one
 # requirement among the few go.mod carries (memguard, x/sys, DevCouncil's
-# go_orchestrator, starlark, gusset), but gorules/rules.go is excluded from every
+# go_orchestrator, gusset), but gorules/rules.go is excluded from every
 # build by the `ruleguard` tag, so the DSL is absent from the build graph.
 # verify.sh's "Go — dependency surface" step asserts rather than assumes that:
 # it lists the graph with `go list -deps ./...` and refuses any external package

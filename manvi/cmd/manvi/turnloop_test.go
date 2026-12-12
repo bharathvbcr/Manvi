@@ -343,17 +343,15 @@ func scriptedTurns(calls [][2]string) *replay.Provider {
 	})
 }
 
-// End to end through a face: a file read inside devcouncil_script does not
-// satisfy the overwrite guard, and the same file read by a top-level
-// devcouncil_read_file does (the control that shows the write can pass).
-func TestAScriptReadDoesNotSatisfyTheOverwriteGuard(t *testing.T) {
+// End to end through a face: a file read by a top-level devcouncil_read_file
+// satisfies the overwrite guard so a subsequent write can pass.
+func TestATopLevelReadSatisfiesTheOverwriteGuard(t *testing.T) {
 	const write = `{"path":"x.go","content":"package x"}`
 	for _, c := range []struct {
 		name    string
 		read    [2]string
 		refused bool
 	}{
-		{"script read", [2]string{"devcouncil_script", `{"script":"r = devcouncil_read_file(path=\"x.go\")\nprint(r.text)"}`}, true},
 		{"top-level read", [2]string{"devcouncil_read_file", `{"path":"x.go"}`}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -382,9 +380,6 @@ func TestAScriptReadDoesNotSatisfyTheOverwriteGuard(t *testing.T) {
 			}
 			if len(results) < 2 {
 				t.Fatalf("want two tool results, got %d: %q", len(results), results)
-			}
-			if c.name == "script read" && !strings.Contains(results[0], "Keep") {
-				t.Fatalf("the script did not read the file: %q", results[0])
 			}
 			got := strings.Contains(results[1], "not been read in full")
 			if got != c.refused {

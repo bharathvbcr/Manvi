@@ -147,6 +147,9 @@ under **Unreleased** in the same commit as the code.
   the output buffer to fill or stdin to close. On Unix sockets, waiting
   connections now answer oversized lines with `E_TOO_LARGE` (recovering any
   request `id` from the line head) and ignore empty lines.
+### Removed
+
+- `devcouncil_script` and the embedded Starlark script runtime (`go.starlark.net`), shrinking core tool schemas, simplifying `Loop.runCall` and `admitInner`, and removing the 10 ms process-wide heap-polling goroutine. Use `devcouncil_batch` for parallel read-only lookups or standard sequential tool calls for multi-hop chains.
 
 
 **The 2026-11-23 land** (one entry per landed lane)

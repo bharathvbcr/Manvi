@@ -1698,11 +1698,6 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		// and those live on the loop. See batch.go.
 		result = l.runBatch(ctx, out, tally, call)
 
-	case call.Name == tools.ScriptToolName:
-		// Expanded here for the same reason as the batch: every call the
-		// script makes passes the loop's own admission and accounting.
-		result = l.runScript(ctx, out, tally, call)
-
 	default:
 		callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
 		result = l.tools.Run(callCtx, tools.Call{

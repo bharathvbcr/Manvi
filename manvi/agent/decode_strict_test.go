@@ -65,52 +65,6 @@ func TestBatchStrictDecoding(t *testing.T) {
 	})
 }
 
-func TestScriptStrictDecoding(t *testing.T) {
-	cases := []struct {
-		name string
-		raw  string
-	}{
-		{"null payload", `null`},
-		{"empty payload", ``},
-		{"array payload", `[]`},
-		{"unknown top-level key", `{"script":"print(1)","code":"print(2)"}`},
-		{"duplicate top-level key", `{"script":"print(1)","script":"print(2)"}`},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h := build(t, []replay.Turn{
-				toolTurn("s1", tools.ScriptToolName, tc.raw),
-				textTurn("done"),
-			}, nil)
-			withScript(t, h)
-
-			if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
-				t.Fatal(err)
-			}
-			res := toolResultBlock(t, h, "s1")
-			if !res.IsError {
-				t.Fatalf("expected IsError=true for %s, got: %s", tc.name, toolResults(t, h)["s1"])
-			}
-			if !strings.Contains(toolResults(t, h)["s1"], "bad arguments") {
-				t.Errorf("expected bad arguments error, got: %s", toolResults(t, h)["s1"])
-			}
-		})
-	}
-
-	t.Run("trailing token rejected directly", func(t *testing.T) {
-		h := build(t, []replay.Turn{textTurn("done")}, nil)
-		res := h.loop.runScript(context.Background(), &Outcome{}, &stepTally{}, llm.ToolCallBlock{
-			ID:        "s1",
-			Name:      tools.ScriptToolName,
-			Arguments: []byte(`{"script":"print(1)"} {}`),
-		})
-		if !res.IsError || res.Blocked {
-			t.Fatalf("expected IsError=true, Blocked=false; got IsError=%v Blocked=%v text=%q", res.IsError, res.Blocked, res.Text)
-		}
-	})
-}
-
 func toolResultBlock(t *testing.T, h *harness, id llm.CallID) llm.ToolResultBlock {
 	t.Helper()
 	msgs, err := h.log.DeriveMessages()

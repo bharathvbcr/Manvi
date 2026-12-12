@@ -303,28 +303,17 @@ func (l *Loop) admitBatchItem(slot *batchSlot) string {
 	return ""
 }
 
-// innerKind names a container tool the way a refusal does.
-func innerKind(name string) string {
-	if name == tools.ScriptToolName {
-		return "a script"
-	}
-	return "a batch"
-}
-
-// admitInner is the admission every call made on a container tool's behalf
-// passes, a batch item or a script's call alike: a tool the registry has,
-// offered this step, a read-only lookup, not a container itself, and within the
-// repeat ledger a top-level call is counted in. One function, so the two
-// containers cannot drift apart about what may run inside them. where names the
-// container in the refusal ("a batch", "a script"). It returns the arguments to
-// run with (an absent object becomes {}) and the refusal, "" when the call may
-// run.
+// admitInner is the admission every call made inside a batch passes: a tool the
+// registry has, offered this step, a read-only lookup, not a batch itself, and
+// within the repeat ledger a top-level call is counted in. where names the
+// container in the refusal ("a batch"). It returns the arguments to run with
+// (an absent object becomes {}) and the refusal, "" when the call may run.
 func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Value, string) {
 	switch {
 	case name == "":
 		return args, "a call needs a tool name"
-	case name == tools.BatchToolName || name == tools.ScriptToolName:
-		return args, fmt.Sprintf("%s cannot contain %s", where, innerKind(name))
+	case name == tools.BatchToolName:
+		return args, fmt.Sprintf("%s cannot contain a batch", where)
 	case !l.tools.Has(name):
 		// A model that read a short name somewhere sends it here; saying "not
 		// batchable" sent it off to make every lookup on its own.
