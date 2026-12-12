@@ -860,6 +860,10 @@ const (
 	grepMaxSubsearches = 512
 	// grepRefusalWorkers bounds the pool that judges candidate files.
 	grepRefusalWorkers = 8
+	// grepSubsearchWorkers bounds how many partitioned dcgrep child processes
+	// one search runs at once. Even with batchConcurrency = 4 concurrent
+	// devcouncil_grep calls, peak child processes stay bounded at 32.
+	grepSubsearchWorkers = 8
 )
 
 // grepOutcome is a search's answer once every part of the tree the read gate
@@ -1199,12 +1203,13 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 		// Every sub-search echoes the same rule setting, but the engine's
 		// report is kept rather than recomputed: true only if all agree.
 		out.ignoreRules = listing.IgnoreRulesApplied
-		for _, target := range targets {
-			sub := req
-			sub.Path, sub.MaxResults = target, limit
-			res, searchErr := r.deps.Grep.Search(ctx, sub)
-			if searchErr != nil {
-				return nil, nil, nil, searchErr
+		results, searchErr := r.runPartitionedSubsearches(ctx, req, targets, limit)
+		if searchErr != nil {
+			return nil, nil, nil, searchErr
+		}
+		for _, res := range results {
+			if res == nil {
+				continue
 			}
 			out.matches = append(out.matches, keep.keep(res.Matches)...)
 			out.truncated = out.truncated || res.Truncated
@@ -1244,6 +1249,77 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 // errTreeMovedDuringSearch is searchAttempt's report that the engine walked
 // more files than the listing held; searchUnrefused runs the attempt again.
 var errTreeMovedDuringSearch = errors.New("the engine walked a file the listing did not hold")
+
+// runPartitionedSubsearches executes independent dcgrep subsearches across
+// targets using a bounded worker pool. Each worker writes only its own result
+// slot so callers can fold results deterministically in target order. The first
+// error (or parent context cancellation) cancels all queued and in-flight
+// subsearches, and the call waits for every worker and child process to exit
+// before returning. Remaining targets are never short-circuited when matches
+// reach limit because the walked-file check requires complete counts across
+// every target.
+func (r *Registry) runPartitionedSubsearches(
+	ctx context.Context,
+	req dcgrep.Request,
+	targets []string,
+	limit int,
+) ([]*dcgrep.Result, error) {
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	subCtx, cancelSub := context.WithCancel(ctx)
+	defer cancelSub()
+
+	results := make([]*dcgrep.Result, len(targets))
+	next := make(chan int)
+	var errOnce sync.Once
+	var firstErr error
+	var wg sync.WaitGroup
+
+	workers := min(grepSubsearchWorkers, len(targets))
+	for range workers {
+		wg.Go(func() {
+			for i := range next {
+				if subCtx.Err() != nil {
+					return
+				}
+				sub := req
+				sub.Path, sub.MaxResults = targets[i], limit
+				res, searchErr := r.deps.Grep.Search(subCtx, sub)
+				if searchErr != nil {
+					errOnce.Do(func() {
+						firstErr = searchErr
+						cancelSub()
+					})
+					return
+				}
+				results[i] = res
+			}
+		})
+	}
+
+feed:
+	for i := range targets {
+		if subCtx.Err() != nil {
+			break feed
+		}
+		select {
+		case next <- i:
+		case <-subCtx.Done():
+			break feed
+		}
+	}
+	close(next)
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
 
 func addSkipped(dst *dcgrep.Skipped, add dcgrep.Skipped) {
 	dst.TooLarge += add.TooLarge
