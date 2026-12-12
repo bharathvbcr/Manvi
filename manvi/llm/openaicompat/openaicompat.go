@@ -78,6 +78,10 @@ type Options struct {
 	// reject the whole request — so it is opt-in per provider rather than sent
 	// whenever a caller happens to set Effort.
 	SendReasoningEffort bool
+	// SendOllamaNumCtx permits the Ollama-specific options.num_ctx field when
+	// Request.NumCtx is positive. Off by default so hosted providers (xAI) and
+	// non-Ollama servers never receive Ollama-specific keys.
+	SendOllamaNumCtx bool
 	// StallTimeout abandons a stream that stops producing bytes without
 	// ending. It bounds the gap between tokens, not the length of the stream,
 	// which is the only bound that works for a local model whose legitimate
@@ -226,6 +230,14 @@ type wireRequest struct {
 	// KeepAlive is an Ollama field. omitempty drops it for every other server
 	// when the caller did not set one.
 	KeepAlive string `json:"keep_alive,omitempty"`
+	// Options carries Ollama-specific runtime parameters (such as num_ctx).
+	// Populated only when Options.SendOllamaNumCtx is enabled and Request.NumCtx
+	// is positive, so non-Ollama servers never see the key.
+	Options *ollamaOptions `json:"options,omitempty"`
+}
+
+type ollamaOptions struct {
+	NumCtx int `json:"num_ctx,omitempty"`
 }
 
 type streamOpts struct {
@@ -347,6 +359,9 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 		Seed:                req.Seed,
 		Stop:                req.Stop,
 		KeepAlive:           req.KeepAlive,
+	}
+	if a.opts.SendOllamaNumCtx && req.NumCtx > 0 {
+		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
 	if req.System != "" {
 		out.Messages = append(out.Messages, wireMessage{Role: "system", Content: req.System})

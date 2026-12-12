@@ -110,6 +110,7 @@ under **Unreleased** in the same commit as the code.
   unidentified and LM Studio servers. Multi-model `Survey` now issues 1 request
   for vLLM, 3 for llama.cpp, M + 2 for Ollama, and 5 for MLX or generic
   servers, while keeping `probeMLX` uncached across separate `Dimensions` calls.
+- `llm/local`: Ollama context discovery now reads the runtime window from `/api/ps` (`context_length`) and `/api/show` `parameters` (`num_ctx`) rather than trusting `model_info.<arch>.context_length` (the GGUF training maximum) as a runtime budget. Outgoing Ollama chat requests send `options.num_ctx` matching the resolved window (clamped to the model's training maximum), while non-Ollama servers (vLLM, llama.cpp, MLX, xAI) never receive Ollama-specific `options` or `num_ctx` fields.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
