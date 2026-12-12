@@ -185,3 +185,80 @@ func TestWithholdGraphSourcesSkeletonInheritance(t *testing.T) {
 		}
 	})
 }
+
+func TestWithholdGraphSourcesRedactsPreviewWas(t *testing.T) {
+	raw := []byte(`{"file_path":"secrets/vault.go","symbols":[` +
+		`{"file_path":"secrets/vault.go","symbol_name":"Open","qualified_name":"secrets/vault.go::Open","kind":"Function","change":"SignatureChanged","was":"func Open(secret string)","now":"func Open(next string)"},` +
+		`{"file_path":"src/public.go","symbol_name":"Pub","qualified_name":"src/public.go::Pub","kind":"Function","change":"SignatureChanged","was":"func Pub(a int)","now":"func Pub(b int)"}` +
+		`]}`)
+	out, withheld, err := withholdGraphSources(raw, refuseSecretsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withheld.excerpts != 1 {
+		t.Fatalf("withheld.excerpts = %d, want 1: %s", withheld.excerpts, out)
+	}
+	text := string(out)
+	if strings.Contains(text, "func Open(secret string)") {
+		t.Errorf("refused preview `was` leaked: %s", text)
+	}
+	if !strings.Contains(text, `"withheld":"path.secret_read"`) {
+		t.Errorf("expected refusal marker in preview output: %s", text)
+	}
+	if !strings.Contains(text, `"was":"func Pub(a int)"`) {
+		t.Errorf("allowed preview `was` was stripped: %s", text)
+	}
+}
+
+func TestCodeQueryLoadsStatusKeyContractAndFallsBack(t *testing.T) {
+	t.Run("status-published keys gate future fields automatically", func(t *testing.T) {
+		f := newFixture(t)
+		s := newStubIndex(t, f, 4, true)
+		s.set(t, "status", `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["source","future_snippet"],"path_keys":["custom_path"]}`)
+		s.set(t, "explore", `{"query":"S","limit":20,"definitions":{"items":[{"custom_path":".env","future_snippet":"TOP_SECRET_VALUE","symbol_name":"S"}],"shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"resolution":"Available"},"blast_radius":{"layers":{"items":[],"shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0,"resolution":"Available"}}}`)
+
+		res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "S"})
+		if res.IsError {
+			t.Fatalf("explore failed: %s", res.Text)
+		}
+		if strings.Contains(res.Text, "TOP_SECRET_VALUE") {
+			t.Fatalf("status-published content key leaked secret: %s", res.Text)
+		}
+		if !strings.Contains(res.Text, "path.secret_read") {
+			t.Fatalf("expected refusal rule on status-published key: %s", res.Text)
+		}
+	})
+
+	t.Run("older status without key lists falls back to defaults including was and file", func(t *testing.T) {
+		f := newFixture(t)
+		s := newStubIndex(t, f, 4, true)
+		_ = s
+		keys := f.reg.graphKeyContract(t.Context(), f.reg.deps.Map)
+		if !slices.Contains(keys.sourceKeys, "was") {
+			t.Errorf("fallback sourceKeys %v missing \"was\"", keys.sourceKeys)
+		}
+		if !slices.Contains(keys.pathKeys, "file") {
+			t.Errorf("fallback pathKeys %v missing \"file\"", keys.pathKeys)
+		}
+	})
+}
+
+func TestCodeQueryPreChecksReadRefusalOnSkeletonAndPreview(t *testing.T) {
+	f := newFixture(t)
+	newStubIndex(t, f, 4, true)
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"skeleton secret", map[string]any{"kind": "skeleton", "file": ".env"}},
+		{"preview secret", map[string]any{"kind": "preview", "file": ".env", "content": "TOKEN=1\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := f.call("devcouncil_code_extended", tc.args)
+			if !res.IsError || !res.Blocked || res.Rule != "path.secret_read" {
+				t.Fatalf("expected blocked path.secret_read refusal, got %+v", res)
+			}
+		})
+	}
+}

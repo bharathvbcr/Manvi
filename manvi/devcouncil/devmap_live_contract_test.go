@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +132,14 @@ func TestComputeAnswer(t *testing.T) {
 
 func LoadSecretToken() string {
 	return "` + liveDevmapSecretToken + `"
+}
+`,
+		"pkg/calc.rs": `pub fn compute_base(x: i32) -> i32 {
+    x * 2
+}
+`,
+		"pkg/secret_cfg.rs": `pub fn load_secret_token(secret_key: &str) -> &str {
+    secret_key
 }
 `,
 		"README.md": "# Live Fixture\n\nCalls `ComputeAnswer` and `DeprecatedRemovedHelper`.\n",
@@ -273,7 +282,7 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 		// 9 extended subcommands
 		{"ext_blast", map[string]any{"kind": "blast", "since": "HEAD~1", "depth": 2}},
 		{"ext_suspects", map[string]any{"kind": "suspects", "query": "ComputeAnswer", "since": "HEAD~1", "depth": 2}},
-		{"ext_skeleton", map[string]any{"kind": "skeleton", "file": "pkg/calc.go", "budget": 2000}},
+		{"ext_skeleton", map[string]any{"kind": "skeleton", "file": "pkg/calc.rs", "budget": 2000}},
 		{"ext_literals", map[string]any{"kind": "literals", "query": liveDevmapLiteralSentinel, "exact": true, "budget": 2000}},
 		{"ext_doc_drift", map[string]any{"kind": "doc_drift", "targets": []string{"README.md"}, "budget": 2000}},
 		{"ext_routes", map[string]any{"kind": "routes", "filter": "/api/v1"}},
@@ -281,8 +290,8 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 		{"ext_cypher", map[string]any{"kind": "cypher", "query": "MATCH (a)-[:calls]->(b) RETURN a, b", "limit": 10}},
 		{"ext_preview", map[string]any{
 			"kind":           "preview",
-			"file":           "pkg/calc.go",
-			"content":        "package pkg\n\nconst SentinelLabel = \"" + liveDevmapLiteralSentinel + "\"\n\nfunc ComputeBase(x int) int { return x * 3 }\n\nfunc ComputeAnswer(x int) int { return ComputeBase(x) }\n",
+			"file":           "pkg/calc.rs",
+			"content":        "pub fn compute_base(x: i32, y: i32) -> i32 {\n    x * 3 + y\n}\n",
 			"budget":         2000,
 			"min_confidence": 0.5,
 		}},
@@ -311,6 +320,58 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 			if _, ok := envelope["answer"]; !ok {
 				t.Fatalf("devcouncil_code %s missing answer field: %s", tc.name, res.Text)
 			}
+			switch tc.name {
+			case "ext_skeleton":
+				if partial, _ := envelope["answer_is_partial"].(bool); partial {
+					t.Fatalf("allowed skeleton unexpectedly marked answer_is_partial=true: %s", res.Text)
+				}
+				ans, _ := envelope["answer"].(map[string]any)
+				items, _ := ans["items"].([]any)
+				if len(items) == 0 {
+					t.Fatalf("expected non-empty skeleton items: %s", res.Text)
+				}
+				foundSig := false
+				for _, rawItem := range items {
+					item, _ := rawItem.(map[string]any)
+					if item["file_path"] != "pkg/calc.rs" {
+						t.Errorf("skeleton item missing local file_path=pkg/calc.rs: %v", item)
+					}
+					if _, hasWithheld := item["withheld"]; hasWithheld {
+						t.Errorf("allowed skeleton item unexpectedly withheld: %v", item)
+					}
+					if sig, _ := item["signature"].(string); strings.Contains(sig, "pub fn compute_base(x: i32) -> i32") {
+						foundSig = true
+					}
+				}
+				if !foundSig {
+					t.Fatalf("allowed skeleton missing intact compute_base signature: %s", res.Text)
+				}
+			case "ext_preview":
+				if partial, _ := envelope["answer_is_partial"].(bool); partial {
+					t.Fatalf("allowed preview unexpectedly marked answer_is_partial=true: %s", res.Text)
+				}
+				ans, _ := envelope["answer"].(map[string]any)
+				symbols, _ := ans["symbols"].([]any)
+				if len(symbols) == 0 {
+					t.Fatalf("expected non-empty preview symbols: %s", res.Text)
+				}
+				foundWas := false
+				for _, rawSym := range symbols {
+					sym, _ := rawSym.(map[string]any)
+					if sym["file_path"] != "pkg/calc.rs" {
+						t.Errorf("preview symbol missing local file_path=pkg/calc.rs: %v", sym)
+					}
+					if _, hasWithheld := sym["withheld"]; hasWithheld {
+						t.Errorf("allowed preview symbol unexpectedly withheld: %v", sym)
+					}
+					if was, _ := sym["was"].(string); strings.Contains(was, "pub fn compute_base(x: i32) -> i32") {
+						foundWas = true
+					}
+				}
+				if !foundWas {
+					t.Fatalf("allowed preview missing intact `was` declaration: %s", res.Text)
+				}
+			}
 		})
 	}
 }
@@ -322,8 +383,20 @@ func TestLiveDevmapWithholdGraphSourcesRedactsRestrictedResponses(t *testing.T) 
 	defer cancel()
 
 	client := devmap.New(devmapBin, root)
+	reg := &Registry{
+		session: &Session{},
+		deps:    Deps{Root: root, Map: client},
+	}
+	keys := reg.graphKeyContract(ctx, client)
+	if !slices.Contains(keys.sourceKeys, "was") {
+		t.Fatalf("status-derived sourceKeys %v missing \"was\"", keys.sourceKeys)
+	}
+	if !slices.Contains(keys.pathKeys, "file_path") {
+		t.Fatalf("status-derived pathKeys %v missing \"file_path\"", keys.pathKeys)
+	}
 	refuseSecret := func(path string) string {
-		if strings.HasSuffix(filepath.ToSlash(path), "pkg/secret_cfg.go") {
+		slashed := filepath.ToSlash(path)
+		if strings.HasSuffix(slashed, "pkg/secret_cfg.go") || strings.HasSuffix(slashed, "pkg/secret_cfg.rs") {
 			return "policy.read.deny:secret_cfg"
 		}
 		return ""
@@ -409,5 +482,84 @@ func TestLiveDevmapWithholdGraphSourcesRedactsRestrictedResponses(t *testing.T) 
 	}
 	if !strings.Contains(string(kept), "ComputeBase") {
 		t.Fatalf("allowed source unexpectedly stripped: %s", kept)
+	}
+
+	// 4. Restricted skeleton: raw devmap response carries local file_path and
+	// signature, and status-derived key gating strips signature.
+	skelQuery, err := extendedCodeQuery(codeQueryArgs{
+		Kind:   "skeleton",
+		File:   "pkg/secret_cfg.rs",
+		Budget: 2000,
+	})
+	if err != nil {
+		t.Fatalf("extendedCodeQuery(skeleton): %v", err)
+	}
+	skelRes, err := runExtendedCodeCLI(ctx, client, skelQuery)
+	if err != nil {
+		t.Fatalf("runExtendedCodeCLI(skeleton): %v", err)
+	}
+	if !strings.Contains(string(skelRes.Data), "pub fn load_secret_token(secret_key: &str) -> &str") {
+		t.Fatalf("expected raw skeleton JSON to contain signature before redaction: %s", skelRes.Data)
+	}
+	redactedSkel, withheldSkel, err := withholdGraphSourcesWithKeys(skelRes.Data, refuseSecret, keys)
+	if err != nil {
+		t.Fatalf("withholdGraphSourcesWithKeys(skeleton): %v", err)
+	}
+	if withheldSkel.excerpts == 0 {
+		t.Fatalf("expected withheldSkel.excerpts > 0 for restricted skeleton: %s", skelRes.Data)
+	}
+	if strings.Contains(string(redactedSkel), "pub fn load_secret_token(secret_key: &str) -> &str") {
+		t.Fatalf("restricted skeleton signature leaked: %s", redactedSkel)
+	}
+	if !strings.Contains(string(redactedSkel), "policy.read.deny:secret_cfg") {
+		t.Fatalf("restricted skeleton missing refusal rule: %s", redactedSkel)
+	}
+
+	// 5. Restricted preview: raw devmap response carries local file_path and
+	// on-disk `was`, and status-derived key gating strips `was`.
+	prevQuery, err := extendedCodeQuery(codeQueryArgs{
+		Kind:    "preview",
+		File:    "pkg/secret_cfg.rs",
+		Content: "pub fn load_secret_token(renamed: &str, extra: usize) -> &str {\n    renamed\n}\n",
+		Budget:  2000,
+	})
+	if err != nil {
+		t.Fatalf("extendedCodeQuery(preview): %v", err)
+	}
+	prevRes, err := runExtendedCodeCLI(ctx, client, prevQuery)
+	if err != nil {
+		t.Fatalf("runExtendedCodeCLI(preview): %v", err)
+	}
+	if !strings.Contains(string(prevRes.Data), "pub fn load_secret_token(secret_key: &str) -> &str") {
+		t.Fatalf("expected raw preview JSON to contain on-disk `was` before redaction: %s", prevRes.Data)
+	}
+	redactedPrev, withheldPrev, err := withholdGraphSourcesWithKeys(prevRes.Data, refuseSecret, keys)
+	if err != nil {
+		t.Fatalf("withholdGraphSourcesWithKeys(preview): %v", err)
+	}
+	if withheldPrev.excerpts == 0 {
+		t.Fatalf("expected withheldPrev.excerpts > 0 for restricted preview: %s", prevRes.Data)
+	}
+	if strings.Contains(string(redactedPrev), "pub fn load_secret_token(secret_key: &str) -> &str") {
+		t.Fatalf("restricted preview `was` leaked: %s", redactedPrev)
+	}
+	if !strings.Contains(string(redactedPrev), "policy.read.deny:secret_cfg") {
+		t.Fatalf("restricted preview missing refusal rule: %s", redactedPrev)
+	}
+
+	// 6. Secret-path pre-check in codeQuery refuses skeleton and preview before
+	// invoking devmap.
+	for _, args := range []map[string]any{
+		{"kind": "skeleton", "file": ".env"},
+		{"kind": "preview", "file": ".env", "content": "SECRET=1\n"},
+	} {
+		rawArgs, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("marshal args: %v", err)
+		}
+		res := reg.codeQuery(ctx, tools.Call{Name: "devcouncil_code_extended", Arguments: rawArgs})
+		if !res.IsError || !res.Blocked || res.Rule != "path.secret_read" {
+			t.Fatalf("expected blocked secret refusal for %v, got %+v", args, res)
+		}
 	}
 }
