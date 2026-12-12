@@ -94,6 +94,17 @@ func TestStateRoundTripsThroughJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRoundTrip(t, "cancelled", cancelled)
+
+	// Zero ApprovalAttempts must be omitted in JSON, and non-zero must round-trip.
+	if raw, err := json.Marshal(started); err != nil || strings.Contains(string(raw), `"approval_attempts"`) {
+		t.Fatalf("expected approval_attempts omitted when zero: %s (%v)", raw, err)
+	}
+	withApprovalAttempts := started.Clone()
+	withApprovalAttempts.ApprovalAttempts = 2
+	if raw, err := json.Marshal(withApprovalAttempts); err != nil || !strings.Contains(string(raw), `"approval_attempts":2`) {
+		t.Fatalf("expected approval_attempts encoded when non-zero: %s (%v)", raw, err)
+	}
+	assertRoundTrip(t, "withApprovalAttempts", withApprovalAttempts)
 }
 
 // TestRecoveryStateRoundTripsThroughJSON covers the populated RecoveryCounts

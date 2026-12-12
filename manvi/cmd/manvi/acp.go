@@ -16,6 +16,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -607,6 +608,14 @@ func (k *acpSink) Emit(ev ui.Event) {
 		if ev.Kind == ui.KindUsage {
 			scope = "turn"
 		}
+		cacheRead := ev.CacheReadTokens
+		cacheWrite := ev.CacheWriteTokens
+		if ev.Kind == ui.KindUsage && cacheRead == 0 && cacheWrite == 0 && len(ev.ByModel) > 0 {
+			for _, m := range ev.ByModel {
+				cacheRead += m.CacheReadTokens
+				cacheWrite += m.CacheWriteTokens
+			}
+		}
 		settledNano := ev.SettledCostNanoUSD
 		if settledNano == 0 && ev.CostNanoUSD > 0 {
 			settledNano = ev.CostNanoUSD
@@ -621,8 +630,8 @@ func (k *acpSink) Emit(ev ui.Event) {
 			"inputTokens":        ev.InputTokens,
 			"outputTokens":       ev.OutputTokens,
 			"reasoningTokens":    ev.ReasoningTokens,
-			"cacheReadTokens":    ev.CacheReadTokens,
-			"cacheWriteTokens":   ev.CacheWriteTokens,
+			"cacheReadTokens":    cacheRead,
+			"cacheWriteTokens":   cacheWrite,
 			"webSearchRequests":  ev.WebSearchRequests,
 			"costNanoUsd":        ev.CostNanoUSD,
 			"settledCostNanoUsd": settledNano,
@@ -630,6 +639,12 @@ func (k *acpSink) Emit(ev ui.Event) {
 		}
 		if ev.PricingSource != "" {
 			update["pricingSource"] = ev.PricingSource
+		}
+		if ev.Agent != "" {
+			update["agent"] = ev.Agent
+		}
+		if len(ev.ByModel) > 0 {
+			update["byModel"] = ev.ByModel
 		}
 		if budget := acpSessionBudgetPayload(spendDir, envelopeID); budget != nil {
 			update["sessionBudget"] = budget
@@ -878,31 +893,25 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		return acpTurnResult{}, fmt.Errorf("%s", env.scrubber.Clean(err.Error()))
 	}
 
-	settledNano := outcome.Usage.SettledCostNanoUSD
-	if settledNano == 0 && outcome.CostNanoUSD > 0 {
-		settledNano = outcome.CostNanoUSD
-	}
-	usagePayload := map[string]any{
-		"schemaVersion":      acpUsageSchemaVersion,
-		"provider":           env.provider.Name(),
-		"model":              env.model,
-		"sessionId":          envelopeSessionID,
-		"inputTokens":        outcome.Usage.InputTokens,
-		"outputTokens":       outcome.Usage.OutputTokens,
-		"reasoningTokens":    outcome.Usage.ReasoningTokens,
-		"cacheReadTokens":    outcome.Usage.CacheReadTokens,
-		"cacheWriteTokens":   outcome.Usage.CacheWriteTokens,
-		"webSearchRequests":  outcome.Usage.WebSearchRequests,
-		"costNanoUsd":        outcome.CostNanoUSD,
-		"settledCostNanoUsd": settledNano,
-		"unpricedSteps":      outcome.UnpricedSteps,
+	own := turnUsage(env.provider, env.model, outcome)
+	sink.Emit(usageEvent(own, meter.ByModel()))
+	total := own
+	total.Add(meter.Total())
+
+	usagePayload := buildACPTurnUsage(env.provider.Name(), env.model, total)
+	usagePayload["schemaVersion"] = acpUsageSchemaVersion
+	usagePayload["sessionId"] = envelopeSessionID
+	usagePayload["reasoningTokens"] = outcome.Usage.ReasoningTokens
+	usagePayload["webSearchRequests"] = outcome.Usage.WebSearchRequests
+	if settledNano, ok := usagePayload["settledCostNanoUsd"].(int64); ok && settledNano == 0 && total.CostNanoUSD > 0 {
+		usagePayload["settledCostNanoUsd"] = total.CostNanoUSD
 	}
 	if budget := acpSessionBudgetPayload("", envelopeSessionID); budget != nil {
 		usagePayload["sessionBudget"] = budget
 	}
 	var totalCostUSD *float64
-	if outcome.CostNanoUSD > 0 || (outcome.UnpricedSteps == 0 && outcome.Steps > 0) {
-		v := float64(outcome.CostNanoUSD) / 1_000_000_000.0
+	if total.CostNanoUSD > 0 || (total.UnpricedSteps == 0 && outcome.Steps > 0) {
+		v := float64(total.CostNanoUSD) / 1_000_000_000.0
 		totalCostUSD = &v
 	}
 	return acpTurnResult{
@@ -910,6 +919,20 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		Usage:        usagePayload,
 		TotalCostUSD: totalCostUSD,
 	}, nil
+}
+
+func buildACPTurnUsage(provider, model string, total devcouncil.SubAgentUsage) map[string]any {
+	return map[string]any{
+		"inputTokens":        total.InputTokens,
+		"outputTokens":       total.OutputTokens,
+		"cacheReadTokens":    total.CacheReadTokens,
+		"cacheWriteTokens":   total.CacheWriteTokens,
+		"costNanoUsd":        total.CostNanoUSD,
+		"settledCostNanoUsd": total.SettledCostNanoUSD,
+		"unpricedSteps":      total.UnpricedSteps,
+		"model":              model,
+		"provider":           provider,
+	}
 }
 
 func acpStopReason(outcome agent.Outcome) string {

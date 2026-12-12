@@ -60,17 +60,22 @@ type Server struct {
 	// defaultOut is the writer passed to New, used by Serve for stdio mode.
 	defaultOut io.Writer
 
-	// out serializes writes. The read loop and every lane write to it (see
-	// lanes.go), and two goroutines interleaving partial lines would corrupt
-	// the stream in a way neither side could resynchronise.
-	mu  sync.Mutex
-	out *bufio.Writer
-	// laneErr is the first write failure a lane hit. A lane cannot return it
-	// to anyone, so Attach reports it when the session ends.
-	laneErr error
+	// mu guards writer and activeLanes. It is never held across a write.
+	mu sync.Mutex
+	// writer is the attached session's response queue. The read loop and every
+	// lane enqueue to it (see lanes.go), and one goroutine owns the stream, so
+	// two goroutines can never interleave partial lines and a client that has
+	// stopped reading stalls only that goroutine. Nil between sessions.
+	writer *responseWriter
 	// activeLanes is the live lane pool while Serve is running, used by
 	// serve.cancel to cancel queued or in-flight lane requests.
 	activeLanes *lanes
+	// protocolMismatch latches true for the current connection after hello
+	// refuses an incompatible protocol version, blocking non-hello ops until a
+	// compatible hello succeeds or a new connection attaches.
+	protocolMismatch bool
+	// host records the calling program name reported by hello for diagnostics.
+	host string
 
 	// chat holds per-conversation compaction ledgers and calibrators. It is
 	// what makes compaction one-way rather than recomputed each step.
@@ -182,7 +187,6 @@ func New(w io.Writer, opts Options) *Server {
 		activeGrants:     opts.ActiveGrants,
 		subsystems:       opts.Subsystems,
 		defaultOut:       w,
-		out:              bufio.NewWriter(w),
 		diagnostics:      opts.Diagnostics,
 		hostRPC:          opts.HostRPC,
 	}
@@ -262,7 +266,16 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) error {
 // Before returning, Attach drains every in-flight lane response, flushes w,
 // and resets connection-scoped write state so no response or error from this
 // session can leak onto the next connection.
-func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err error) {
+func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) error {
+	return s.attach(ctx, r, w, nil)
+}
+
+// attach is Attach with a hook for the transport. onAbort runs once if the
+// response stream fails (a write error, or a client that stopped reading): the
+// session context is cancelled so in-flight and queued requests stop, and
+// onAbort lets the transport release what it holds, such as closing the
+// connection.
+func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort func()) (err error) {
 	if s.configErr != nil {
 		return fmt.Errorf("configure host plane: %w", s.configErr)
 	}
@@ -274,9 +287,20 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 	if w == nil {
 		w = io.Discard
 	}
+	// A failed stream cancels everything this attachment started: a request that
+	// can no longer be answered must not go on to change state.
+	attachCtx, cancelAttach := context.WithCancel(ctx)
+	defer cancelAttach()
+	rw := newResponseWriter(w, func() {
+		cancelAttach()
+		if onAbort != nil {
+			onAbort()
+		}
+	})
 	s.mu.Lock()
-	s.out = bufio.NewWriter(w)
-	s.laneErr = nil
+	s.writer = rw
+	s.protocolMismatch = false
+	s.host = ""
 	s.mu.Unlock()
 
 	if s.hostRPC != nil {
@@ -298,16 +322,18 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 			s.activeLanes = nil
 		}
 		s.mu.Unlock()
-		if flushErr := s.flush(); err == nil {
-			err = flushErr
-		}
+		// Close the queue and let the writer flush every response the lanes
+		// owed, then detach it so nothing from this session can reach the next.
+		rw.close()
+		rw.wait()
 		s.mu.Lock()
-		if err == nil {
-			err = s.laneErr
-		}
-		s.laneErr = nil
-		s.out = bufio.NewWriter(io.Discard)
+		s.writer = nil
+		s.protocolMismatch = false
+		s.host = ""
 		s.mu.Unlock()
+		if streamErr := rw.streamErr(); streamErr != nil {
+			err = streamErr
+		}
 	}()
 	reader := bufio.NewReaderSize(r, 64<<10)
 
@@ -322,7 +348,7 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 			line, _, err := readLine(reader, maxLineBytes)
 			select {
 			case lines <- readResult{line, err}:
-			case <-ctx.Done():
+			case <-attachCtx.Done():
 				return
 			}
 			if err != nil {
@@ -341,16 +367,21 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 		var line []byte
 		var readErr error
 		select {
-		case <-ctx.Done():
-			return s.flush()
+		case <-attachCtx.Done():
+			return nil
 		case rr, ok := <-lines:
 			if !ok {
-				return s.flush()
+				return nil
 			}
 			line, readErr = rr.line, rr.err
 		}
+		// The stream failed while this line was read: its error is returned by
+		// the deferred drain, and nothing more can be answered.
+		if rw.hasFailed() {
+			return nil
+		}
 		if errors.Is(readErr, io.EOF) {
-			return s.flush()
+			return nil
 		}
 		if readErr != nil {
 			if oversized := (errLineTooLarge{}); errors.As(readErr, &oversized) {
@@ -368,12 +399,8 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 						Message: fmt.Sprintf("request line exceeds %d bytes; send fewer messages or compact first", maxLineBytes),
 					},
 				})
-				if flushErr := s.flush(); flushErr != nil {
-					return flushErr
-				}
 				continue
 			}
-			_ = s.flush()
 			return readErr
 		}
 		if len(line) == 0 {
@@ -395,9 +422,6 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 				OK:    false,
 				Error: badRequest("malformed request line: %v", jsonErr),
 			})
-			if flushErr := s.flush(); flushErr != nil {
-				return flushErr
-			}
 			continue
 		}
 		if frame.Op == "" && frame.OK != nil && frame.ID != "" {
@@ -415,9 +439,17 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 				OK:    false,
 				Error: badRequest("request is missing an id; a response the host cannot route is indistinguishable from a hang"),
 			})
-			if flushErr := s.flush(); flushErr != nil {
-				return flushErr
-			}
+			continue
+		}
+		s.mu.Lock()
+		mismatched := s.protocolMismatch
+		s.mu.Unlock()
+		if mismatched && req.Op != OpHello {
+			s.writeResponse(Response{
+				ID:    req.ID,
+				OK:    false,
+				Error: badRequest("protocol mismatch latched from failed hello; refusing %q", req.Op),
+			})
 			continue
 		}
 
@@ -427,16 +459,11 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 		// a lane it could be overtaken by a later request and wait behind a
 		// slow one, for an answer that needs no work at all.
 		if lane := s.laneOf(req.Op); lane != "" {
-			if !pool.submit(ctx, lane, req) {
+			if !pool.submit(attachCtx, lane, req) {
 				s.writeResponse(busy(req, lane))
-			} else {
-				continue
 			}
 		} else {
-			s.dispatch(ctx, req)
-		}
-		if err := s.flush(); err != nil {
-			return err
+			s.dispatch(attachCtx, req)
 		}
 	}
 }
@@ -488,13 +515,17 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 	s.dispatchLane(ctx, req, nil)
 }
 
+func (s *Server) diagnosticsWriter() io.Writer {
+	if s.diagnostics != nil {
+		return s.diagnostics
+	}
+	return os.Stderr
+}
+
 // dispatchLane runs one request and writes exactly one response, normalizing
 // errors from a serve.cancel-cancelled request to E_CANCELLED.
 func (s *Server) dispatchLane(ctx context.Context, req Request, cancelEntry *laneCancelEntry) {
-	diagnostics := s.diagnostics
-	if diagnostics == nil {
-		diagnostics = os.Stderr
-	}
+	diagnostics := s.diagnosticsWriter()
 	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
 		if cancelEntry != nil && cancelEntry.cancelled.Load() {
@@ -577,6 +608,9 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	low := max(hostMin, MinProtocolVersion)
 	high := min(hostMax, MaxProtocolVersion)
 	if low > high {
+		s.mu.Lock()
+		s.protocolMismatch = true
+		s.mu.Unlock()
 		return nil, &Error{
 			Code: ErrBadRequest,
 			Message: fmt.Sprintf(
@@ -585,6 +619,14 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 					"so the mismatch is refused here instead of surfacing as a wrong policy decision",
 				p.Protocol, hostMin, hostMax, ProtocolVersion, MinProtocolVersion, MaxProtocolVersion),
 		}
+	}
+	s.mu.Lock()
+	s.protocolMismatch = false
+	s.host = strings.TrimSpace(p.Host)
+	host := s.host
+	s.mu.Unlock()
+	if host != "" {
+		_, _ = fmt.Fprintf(s.diagnosticsWriter(), "manvi serve: hello host=%q protocol=%d\n", host, high)
 	}
 	if p.BudgetAuthority && s.hostRPC != nil {
 		s.hostRPC.EnableBudgetAuthority()
@@ -632,32 +674,36 @@ func (s *Server) opLimits() map[string]OpLimit {
 	return limits
 }
 
-// writeResponse writes one terminal line for a request.
+// writeResponse queues one terminal line for a request. A stream that has
+// failed or ended drops it: the session reports the failure when it ends, and
+// there is no one left to tell.
 func (s *Server) writeResponse(resp Response) {
 	encoded, err := json.Marshal(resp)
 	if err != nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.out.Write(encoded)
-	_ = s.out.WriteByte('\n')
+	s.writeFrame(encoded)
 }
 
-func (s *Server) flush() error {
+// writeFrame queues one marshalled line on the attached session's stream and
+// reports whether it was accepted. It never holds s.mu while it waits.
+func (s *Server) writeFrame(frame []byte) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.out.Flush()
-}
-
-// flushLane flushes after a lane's response and keeps the first failure for
-// Serve to report.
-func (s *Server) flushLane() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.out.Flush(); err != nil && s.laneErr == nil {
-		s.laneErr = err
+	rw := s.writer
+	s.mu.Unlock()
+	if rw == nil {
+		return false
 	}
+	return rw.enqueue(frame)
+}
+
+// streamFailed reports whether the attached session's response stream has
+// failed, so that its answers can no longer be delivered.
+func (s *Server) streamFailed() bool {
+	s.mu.Lock()
+	rw := s.writer
+	s.mu.Unlock()
+	return rw != nil && rw.hasFailed()
 }
 
 // errLineTooLarge reports a request line past the cap.

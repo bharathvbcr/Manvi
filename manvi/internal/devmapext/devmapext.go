@@ -323,6 +323,53 @@ func Args(root string, q Query) []string {
 	}
 }
 
+// qualifyStatus reads the index status the way dc/devmap.Client.Advanced does
+// and refuses one that cannot qualify an answer: see ValidateStatus.
+func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*devmap.Status, error) {
+	status, err := client.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if status == nil || status.HostContractVersion <= 0 {
+		// Warm MCP devmap_status omits host_contract_version; qualify against
+		// the CLI status endpoint the same way dc/devmap.Client.Advanced does.
+		cliStatus, cliErr := devmap.New(client.Binary, client.Root).Status(ctx)
+		if cliErr != nil {
+			return nil, cliErr
+		}
+		status = cliStatus
+	}
+	if err := ValidateStatus(status, kind); err != nil {
+		return nil, err
+	}
+	return status, nil
+}
+
+// ValidateStatus refuses a status that cannot qualify an answer of this kind: a
+// missing or contract-less one, an index whose reader or query side is not
+// ready, one that names no concrete snapshot (database path and generation),
+// or one that explicitly disables the kind's capability. A capability key that
+// is absent is not a refusal: older devmaps do not advertise the extended kinds.
+func ValidateStatus(status *devmap.Status, kind string) error {
+	if status == nil || status.HostContractVersion <= 0 {
+		return errors.New("devmap returned no usable index status")
+	}
+	if !status.ReaderReady || !status.QueryReady {
+		return fmt.Errorf("devmap query is not ready (schema_relation=%q reader_ready=%t query_ready=%t)",
+			status.SchemaRelation, status.ReaderReady, status.QueryReady)
+	}
+	if strings.TrimSpace(status.DBPath) == "" || status.GenerationID <= 0 {
+		return fmt.Errorf("devmap status lacks a concrete snapshot identity (db_path=%q generation_id=%d)",
+			status.DBPath, status.GenerationID)
+	}
+	if raw, exists := status.Capabilities[kind]; exists {
+		if available, ok := raw.(bool); !ok || !available {
+			return fmt.Errorf("devmap capability %q is disabled; this operation is unavailable", kind)
+		}
+	}
+	return nil
+}
+
 // Run executes a validated extended DevMap CLI query with bounded stdout/stderr
 // buffers and process-group timeout enforcement, qualified against the current
 // index status.
@@ -330,21 +377,9 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 	if client == nil {
 		return devmap.AdvancedResult{}, errors.New("devmap client is nil")
 	}
-	status, err := client.Status(devmap.WithCall(ctx))
+	status, err := qualifyStatus(devmap.WithCall(ctx), client, string(q.Kind))
 	if err != nil {
 		return devmap.AdvancedResult{}, err
-	}
-	if status == nil || status.HostContractVersion <= 0 {
-		// Warm MCP devmap_status omits host_contract_version; qualify against
-		// the CLI status endpoint the same way dc/devmap.Client.Advanced does.
-		cliStatus, cliErr := devmap.New(client.Binary, client.Root).Status(devmap.WithCall(ctx))
-		if cliErr != nil {
-			return devmap.AdvancedResult{}, cliErr
-		}
-		status = cliStatus
-	}
-	if status == nil || status.HostContractVersion <= 0 {
-		return devmap.AdvancedResult{}, errors.New("devmap returned no usable index status")
 	}
 	args := Args(client.Root, q)
 	if len(args) == 0 {
@@ -403,6 +438,18 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 	raw := bytes.TrimSpace(stdout.Bytes())
 	if len(raw) == 0 || !json.Valid(raw) {
 		return devmap.AdvancedResult{}, fmt.Errorf("devmap %s returned non-JSON output", q.Kind)
+	}
+	// The status above qualifies the answer only if the index it described is the
+	// one the query read. Read it again, outside the call memo that served the
+	// first read, and refuse an answer whose snapshot moved underneath it.
+	after, err := qualifyStatus(ctx, client, string(q.Kind))
+	if err != nil {
+		return devmap.AdvancedResult{}, fmt.Errorf("qualify %s result with index status: %w", q.Kind, err)
+	}
+	if after.DBPath != status.DBPath || after.GenerationID != status.GenerationID {
+		return devmap.AdvancedResult{}, fmt.Errorf(
+			"devmap index changed during %s (before db=%q generation=%d; after db=%q generation=%d); the answer cannot be qualified atomically",
+			q.Kind, status.DBPath, status.GenerationID, after.DBPath, after.GenerationID)
 	}
 	return devmap.AdvancedResult{
 		Data:  json.RawMessage(append([]byte(nil), raw...)),

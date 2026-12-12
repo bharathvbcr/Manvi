@@ -285,7 +285,7 @@ func (a *Adapter) PriceOf(model string) (budget.Prices, bool) {
 }
 
 // AttemptGateSupported declares that every Bedrock Runtime HTTP attempt,
-// retries included, runs through transport.Client and its admission gate.
+// including retries, runs through transport.Client and its admission gate.
 func (*Adapter) AttemptGateSupported() bool { return true }
 
 // AppliedMaxTokens reports the output token ceiling Bedrock will send for req.
@@ -311,7 +311,6 @@ func (*Adapter) RejectionUnbilled(status int) bool {
 	}
 	return false
 }
-
 // Stream begins a streaming Bedrock Runtime invocation for req.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
 	cap, ok := a.Capability(req.Model)
@@ -686,11 +685,21 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 
 	switch ev.Type {
 	case "message_start":
-		s.usage.InputTokens += ev.Message.Usage.InputTokens
-		s.usage.OutputTokens += ev.Message.Usage.OutputTokens
-		s.usage.CacheReadTokens += ev.Message.Usage.CacheReadInputTokens
-		s.usage.CacheWriteTokens += ev.Message.Usage.CacheCreationInputTokens
-		s.usage.CacheWrite1hTokens += ev.Message.Usage.CacheCreation.Ephemeral1hInputTokens
+		if ev.Message.Usage.InputTokens > 0 {
+			s.usage.InputTokens = ev.Message.Usage.InputTokens
+		}
+		if ev.Message.Usage.OutputTokens > 0 {
+			s.usage.OutputTokens = ev.Message.Usage.OutputTokens
+		}
+		if ev.Message.Usage.CacheReadInputTokens > 0 {
+			s.usage.CacheReadTokens = ev.Message.Usage.CacheReadInputTokens
+		}
+		if ev.Message.Usage.CacheCreationInputTokens > 0 {
+			s.usage.CacheWriteTokens = ev.Message.Usage.CacheCreationInputTokens
+		}
+		if ev.Message.Usage.CacheCreation.Ephemeral1hInputTokens > 0 {
+			s.usage.CacheWrite1hTokens = ev.Message.Usage.CacheCreation.Ephemeral1hInputTokens
+		}
 	case "content_block_start":
 		if ev.ContentBlock.Type == "tool_use" {
 			tc := &pendingToolCall{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}

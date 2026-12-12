@@ -134,3 +134,23 @@ func TestBoundKindKeepsEmptyDistinctAndNamesDistinctPastTheCut(t *testing.T) {
 		t.Fatal("not sanitised or cut mid-rune")
 	}
 }
+
+func TestHitOutputCap(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		stop         StopReason
+		out, applied int
+		want         bool
+	}{
+		{"wire says max_tokens", StopMaxTokens, 0, 0, true},
+		{"normal stop at the bound", StopEndTurn, 100, 100, true},
+		{"normal stop above the bound", StopEndTurn, 101, 100, true},
+		{"normal stop under the bound", StopEndTurn, 99, 100, false},
+		{"no bound known", StopEndTurn, 1 << 20, 0, false},
+		{"negative bound", StopEndTurn, 5, -1, false},
+	} {
+		if got := HitOutputCap(tc.stop, tc.out, tc.applied); got != tc.want {
+			t.Errorf("%s: HitOutputCap(%v, %d, %d) = %v, want %v", tc.name, tc.stop, tc.out, tc.applied, got, tc.want)
+		}
+	}
+}

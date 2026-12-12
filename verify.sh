@@ -1398,10 +1398,21 @@ grep -q '^--- PASS' <<<"$gen_out" || { printf '%s\n' "$gen_out" >&2; fail "the g
 printf '    %s\n' "$(grep -o '[0-9]* generated command lines: .*' <<<"$gen_out" | head -1)"
 
 step "Docs — every stated count is the measured count"
-docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestParityCountsInProseMatchTheFixtures|TestMermaidDiagramsAreWellFormed|TestPolicyLadderRungCountIsConsistent|TestOutcomeStateCountIsConsistent|TestEveryRelativeDocLinkResolves|TestEveryCLISubcommandIsDocumented|TestDocumentedEventFieldsMatchTheStruct|TestDocumentedExitCodesMatchTheDispatch')" \
+docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestParityCountsInProseMatchTheFixtures|TestMermaidDiagramsAreWellFormed|TestPolicyLadderRungCountIsConsistent|TestOutcomeStateCountIsConsistent|TestEveryRelativeDocLinkResolves|TestEveryCLISubcommandIsDocumented|TestDocumentedEventFieldsMatchTheStruct|TestDocumentedExitCodesMatchTheDispatch|TestServeHostPlaneExamplesMatchSchema')" \
   || fail "the documentation contract failed or did not run"
-(( docs_ran == 8 )) || fail "the documentation contract ran only ${docs_ran} of 8 checks"
-printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire and the exit codes all agree with the code\n'
+(( docs_ran == 9 )) || fail "the documentation contract ran only ${docs_ran} of 9 checks"
+printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire, exit codes and host-plane serve wire examples all agree with the code\n'
+
+step "Docs — SERVE_HOST_PLANE.md generated sections match the contract"
+serve_doc_tmp="$(mktemp)"
+(cd manvi && MANVI_SERVE_DOCS_OUT="$serve_doc_tmp" go test -count=1 ./serve -run '^TestServeHostPlaneDocMatchesGenerator$') \
+  || { rm -f "$serve_doc_tmp"; fail "generating docs/SERVE_HOST_PLANE.md failed"; }
+if ! diff -u docs/SERVE_HOST_PLANE.md "$serve_doc_tmp"; then
+  rm -f "$serve_doc_tmp"
+  fail "docs/SERVE_HOST_PLANE.md differs from the schema/fixture generator — regenerate with: (cd manvi && MANVI_UPDATE_SERVE_DOCS=1 go test ./serve -run '^TestServeHostPlaneDocMatchesGenerator$')"
+fi
+rm -f "$serve_doc_tmp"
+printf '    covered: docs/SERVE_HOST_PLANE.md generated sections are byte-identical to the generator\n'
 
 # The Go suite's mermaid check is structural: it knows the edge operators and
 # nothing else. Two diagrams shipped broken straight past it — a participant
