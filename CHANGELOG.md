@@ -988,6 +988,12 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- `openaicompat` (`tagFilter`): `<tool_call>` now suspends think-tag filtering
+  only outside think blocks (`!inThink`). Previously, an unclosed `<tool_call>`
+  mention inside `<think>…</think>` or `<thought>…</thought>` entered
+  `inToolCall` mode and ignored closing think tags, swallowing the closing tag,
+  visible answer, and any fallback tool calls into reasoning. Tool-call payload
+  protection outside think blocks is unchanged.
 - Security (Windows): `manvi check /etc/passwd` (and `\x`, `C:foo`) was judged
   inside the project and allowed, because `filepath.IsAbs` is false for a path
   that is rooted but names no drive, so the CLI resolved it under the working
