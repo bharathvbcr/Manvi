@@ -161,6 +161,27 @@ func (ins *Inspector) StepThought(delta int, total int) {
 	ins.scroll = 0
 }
 
+// StepDiff moves between edited files in TabDiffs.
+func (ins *Inspector) StepDiff(delta int, total int) {
+	if total <= 0 {
+		return
+	}
+	cur := ins.diffIdx
+	if cur < 0 || cur >= total {
+		cur = total - 1
+	}
+	cur += delta
+	if cur < 0 {
+		cur = 0
+	}
+	if cur >= total-1 {
+		ins.diffIdx = -1 // back to following latest
+	} else {
+		ins.diffIdx = cur
+	}
+	ins.scroll = 0
+}
+
 // thoughtsOf collects every reasoning entry from the transcript.
 func thoughtsOf(entries []*Entry) []*Entry {
 	var out []*Entry
@@ -170,6 +191,75 @@ func thoughtsOf(entries []*Entry) []*Entry {
 		}
 	}
 	return out
+}
+
+func cleanEditPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	return filepath.Clean(path)
+}
+
+func entryPath(fields map[string]any) string {
+	path, _ := fields["path"].(string)
+	if path == "" {
+		path, _ = fields["file_path"].(string)
+	}
+	return path
+}
+
+// priorFileContent walks backward from beforeIdx in entries to find the latest
+// full-file read_file result or write_file content for targetPath.
+func priorFileContent(entries []*Entry, beforeIdx int, targetPath string) (string, bool) {
+	want := cleanEditPath(targetPath)
+	if want == "" {
+		return "", false
+	}
+	for j := beforeIdx - 1; j >= 0; j-- {
+		e := entries[j]
+		if e.Event.Kind != ui.KindToolStart || e.result == nil || e.result.Event.IsError {
+			continue
+		}
+		name := strings.TrimPrefix(e.Event.Tool, toolPrefix)
+		if name != "read_file" && name != "write_file" && name != "delete_file" {
+			continue
+		}
+		fields := callArgs(e.Event)
+		if cleanEditPath(entryPath(fields)) != want {
+			continue
+		}
+		switch name {
+		case "write_file":
+			if content, ok := fields["content"].(string); ok {
+				return content, true
+			}
+		case "read_file":
+			if intField(fields, "offset") == 0 && intField(fields, "limit") == 0 {
+				return e.result.text(), true
+			}
+		case "delete_file":
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func enrichFileEdit(ed fileEdit, entries []*Entry, entryIdx int) fileEdit {
+	switch ed.Tool {
+	case "write_file":
+		if prior, ok := priorFileContent(entries, entryIdx, ed.Path); ok {
+			ed.Before = prior
+			ed.HasBaseline = true
+			ed.Added, ed.Removed = opsLineCounts(computeLineDiff(ed.Before, ed.After))
+		}
+	case "delete_file":
+		if prior, ok := priorFileContent(entries, entryIdx, ed.Path); ok {
+			ed.Before = prior
+			ed.HasBaseline = true
+			ed.Removed = countLines(prior)
+		}
+	}
+	return ed
 }
 
 // editsOf collects every succeeded file edit from the transcript.
@@ -182,7 +272,7 @@ func editsOf(entries []*Entry) []fileEdit {
 			continue
 		}
 		if ed, ok := extractFileEdit(e.Event, i); ok {
-			out = append(out, ed)
+			out = append(out, enrichFileEdit(ed, entries, i))
 		}
 	}
 	return out
@@ -201,6 +291,7 @@ func inspectorEditsOf(entries []*Entry) []inspectorEdit {
 		if !ok {
 			continue
 		}
+		ed = enrichFileEdit(ed, entries, i)
 		ie := inspectorEdit{edit: ed}
 		if e.result == nil {
 			ie.pending = true
@@ -740,10 +831,20 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		cleanPath := sanitizeHeaderPath(ed.Path)
 		linkURL := fileLinkURL(ed.Path)
 		pathStyle := render.Style{Fg: th.Info, Bg: bg}
+		badge := "M"
+		badgeStyle := render.Style{Fg: th.Accent, Bg: bg}
+		if ed.Tool == "delete_file" {
+			badge = "D"
+			badgeStyle = render.Style{Fg: th.Danger, Bg: bg}
+		}
 		switch {
 		case ie.pending:
 			warnSt := th.Status(StatusWarn).With(render.Bold).Background(bg)
-			line = render.Styled(caret+g.Tool+" ", warnSt).
+			lead := caret + g.Tool + " "
+			if ed.Tool == "delete_file" {
+				lead = caret + g.Tool + " D "
+			}
+			line = render.Styled(lead, warnSt).
 				AppendLink(cleanPath, linkURL, pathStyle).
 				Append(" (pending)", warnSt)
 		case ie.status == StatusGranted || ie.status == StatusDegraded || ie.status == StatusWarn:
@@ -759,11 +860,11 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 				glyph = g.Warn
 				tag = " [warn]"
 			}
-			line = render.Styled(caret+glyph+" M ", st).
+			line = render.Styled(caret+glyph+" "+badge+" ", st).
 				AppendLink(cleanPath, linkURL, pathStyle).
 				Append(tag, st)
 		default:
-			line = render.Styled(caret+"M ", render.Style{Fg: th.Accent, Bg: bg}).
+			line = render.Styled(caret+badge+" ", badgeStyle).
 				AppendLink(cleanPath, linkURL, pathStyle)
 		}
 		if ed.Added > 0 {
@@ -771,6 +872,9 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		}
 		if ed.Removed > 0 {
 			line = line.Append(" -"+groupDigits(ed.Removed), render.Style{Fg: th.Danger, Bg: bg})
+		}
+		if ed.AllowMultiple && (ed.Added > 0 || ed.Removed > 0) {
+			line = line.Append(" /match", render.Style{Fg: th.Subtle().Fg, Bg: bg})
 		}
 		line.Truncate(r.W).Draw(b, r.X, y)
 		ins.fileRects = append(ins.fileRects, inspectorItemRect{
@@ -784,11 +888,27 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		return
 	}
 	// Copy diff button row.
-	if edits[idx].edit.Tool == "patch_file" {
-		render.Styled("snippet lines", th.Subtle()).Draw(b, r.X, y)
-	}
 	copyLbl := "[y] copy diff"
 	cw := render.StringWidth(copyLbl)
+	leftLbl := ""
+	selEdit := edits[idx].edit
+	switch {
+	case selEdit.Tool == "patch_file":
+		leftLbl = "snippet lines"
+		if selEdit.AllowMultiple {
+			leftLbl = "snippet lines · per match"
+		}
+	case selEdit.Tool == "write_file" && !selEdit.HasBaseline:
+		leftLbl = "full-file write"
+	case selEdit.Tool == "delete_file":
+		leftLbl = "file deleted"
+	}
+	if leftLbl != "" {
+		avail := r.W - cw - 1
+		if avail > 0 {
+			render.Styled(leftLbl, th.Subtle()).Truncate(avail).Draw(b, r.X, y)
+		}
+	}
 	if r.W > cw {
 		render.Styled(copyLbl, th.Subtle()).Draw(b, r.Right()-cw, y)
 		ins.copyBtn = render.Rect{X: r.Right() - cw, Y: y, W: cw, H: 1}
@@ -810,6 +930,9 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, idx int, th Theme, width
 	var lines []render.Line
 	if ie.pending {
 		lines = append(lines, render.Styled("Pending approval — proposed diff (not yet applied)", th.Status(StatusWarn)))
+	}
+	if ed.Tool == "write_file" && !ed.HasBaseline {
+		lines = append(lines, render.WrapText("Full-file write — no prior baseline in transcript", max(1, width), th.Subtle())...)
 	}
 	lines = append(lines, renderEditDiff(ed, th, width, 0)...)
 	c.diffIdx = idx
