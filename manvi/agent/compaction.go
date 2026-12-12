@@ -119,11 +119,31 @@ const serverKeepToolUses = 3
 // Its exact wording is not documented; a short one is the honest estimate.
 const clearedPlaceholder = "[tool result cleared]"
 
+// CompactionTarget identifies the provider and model a request is being
+// budgeted for, so token counting can skip reasoning blocks that
+// llm.PrepareHistoryFor will strip before sending. A zero CompactionTarget
+// (nil Provider) preserves legacy behavior and counts all reasoning blocks.
+//
+// Scope limitation: CompactionTarget accounts only for llm.PrepareHistoryFor
+// reasoning drops (and the resulting omission of emptied reasoning-only
+// assistant messages). It does not mirror other Loop.assembleRequest filters
+// such as withoutSystemMessages or log.StripStale.
+type CompactionTarget struct {
+	Provider llm.Provider
+	Model    string
+}
+
 // EstimateAfterServerClearing estimates the request once the server has cleared
 // every tool result but the most recent serverKeepToolUses, which is the most
 // clearing can do. What is left is what only a smaller history or a bigger
 // window can fix.
 func EstimateAfterServerClearing(systemPrompt string, tools []llm.ToolSchema, messages []llm.Message) int {
+	return EstimateAfterServerClearingFor(systemPrompt, tools, messages, CompactionTarget{})
+}
+
+// EstimateAfterServerClearingFor is EstimateAfterServerClearing with
+// replayability-aware token counting for target.
+func EstimateAfterServerClearingFor(systemPrompt string, tools []llm.ToolSchema, messages []llm.Message, target CompactionTarget) int {
 	results := 0
 	for _, m := range messages {
 		for _, b := range m.Content {
@@ -150,7 +170,7 @@ func EstimateAfterServerClearing(systemPrompt string, tools []llm.ToolSchema, me
 		}
 		out[i].Content = content
 	}
-	return CountRequestTokens(systemPrompt, tools, out)
+	return CountRequestTokensFor(systemPrompt, tools, out, target)
 }
 
 const (
@@ -283,10 +303,29 @@ func PlanCompactionCalibrated(
 	cal *Calibrator,
 	done ...llm.ResultKey,
 ) CompactionPlan {
+	return PlanCompactionFor(messages, systemPrompt, tools, budget, already, cal, CompactionTarget{}, done...)
+}
+
+// PlanCompactionFor is PlanCompactionCalibrated with replayability-aware token
+// counting for target. When target.Provider is nil, all reasoning blocks are
+// counted (matching PlanCompactionCalibrated).
+//
+// Counting runs in place without cloning or mutating messages, so ProtectedTail
+// continues to count the last ProtectedTail logged messages.
+func PlanCompactionFor(
+	messages []llm.Message,
+	systemPrompt string,
+	tools []llm.ToolSchema,
+	budget Budget,
+	already map[llm.CallID]struct{},
+	cal *Calibrator,
+	target CompactionTarget,
+	done ...llm.ResultKey,
+) CompactionPlan {
 	scale := cal.Ratio()
 	estimate := func(text string) int { return int(float64(prompt.EstimateTokens(text)) * scale) }
 
-	before := cal.Calibrated(CountRequestTokens(systemPrompt, tools, messages))
+	before := cal.Calibrated(CountRequestTokensFor(systemPrompt, tools, messages, target))
 	plan := CompactionPlan{Before: before, After: before}
 	if before <= budget.Threshold() {
 		return plan
@@ -511,10 +550,18 @@ func CompactToolResultText(text string, maxChars int) string {
 // measures 1,755 tokens against a real Qwen tokenizer, so leaving them out
 // understated every budget by that much in the direction that overflows.
 func CountRequestTokens(systemPrompt string, tools []llm.ToolSchema, messages []llm.Message) int {
+	return CountRequestTokensFor(systemPrompt, tools, messages, CompactionTarget{})
+}
+
+// CountRequestTokensFor estimates everything that goes out in one request to
+// target, skipping llm.ReasoningBlock tokens that llm.PrepareHistoryFor will
+// strip (and the per-message scaffolding of assistant messages emptied by that
+// strip). When target.Provider is nil, all reasoning blocks are counted.
+func CountRequestTokensFor(systemPrompt string, tools []llm.ToolSchema, messages []llm.Message, target CompactionTarget) int {
 	total := prompt.EstimateTokens(systemPrompt)
 	total += CountToolTokens(tools)
 	for _, msg := range messages {
-		total += countMessageBlocks(msg)
+		total += countMessageBlocks(msg, target)
 	}
 	return total
 }
@@ -571,9 +618,15 @@ func ImageTokens(b llm.ImageBlock) int {
 	return min(w*h, maxImageTokens)
 }
 
-func countMessageBlocks(msg llm.Message) int {
+func countMessageBlocks(msg llm.Message, target CompactionTarget) int {
+	replayable := llm.MessageReasoningReplayable(msg, target.Provider, target.Model)
 	total := 0
+	keptBlocks := 0
 	for _, b := range msg.Content {
+		if !replayable && b.Kind() == llm.KindReasoning {
+			continue
+		}
+		keptBlocks++
 		switch block := b.(type) {
 		case llm.TextBlock:
 			total += prompt.EstimateTokens(block.Text)
@@ -596,6 +649,12 @@ func countMessageBlocks(msg llm.Message) int {
 			total += prompt.EstimateTokens(string(block.Arguments))
 			total += 12
 		}
+	}
+	if !replayable && keptBlocks == 0 {
+		// llm.PrepareHistoryFor drops assistant messages that become empty
+		// after stripping non-replayable reasoning blocks, so they carry no
+		// per-message scaffolding on the wire.
+		return 0
 	}
 	// Per-message chat-template scaffolding: role marker and delimiters.
 	return total + 4

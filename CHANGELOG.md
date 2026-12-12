@@ -118,6 +118,14 @@ under **Unreleased** in the same commit as the code.
   save errors surface on the session sink as `ui.KindNotice` events.
   `session.Store` now uses per-session locks so concurrent TUI tabs persist in
   parallel. Headless `manvi run` continues to save synchronously on exit.
+- Compaction token counting (`agent.CountRequestTokensFor`, `agent.PlanCompactionFor`,
+  `agent.EstimateAfterServerClearingFor`) is now replayability-aware via
+  `llm.MessageReasoningReplayable`: reasoning blocks that `llm.PrepareHistoryFor`
+  strips for the target provider/model (such as `local` and `xai`), along with
+  the 4-token per-message scaffolding of reasoning-only assistant messages
+  dropped by that strip, are skipped in place without cloning message slices.
+  This prevents premature tool-result compaction, KV cache invalidation, and
+  false `ContextOverflow` events on non-replayable reasoning sessions.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

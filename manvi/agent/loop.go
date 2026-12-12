@@ -673,7 +673,8 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 		return nil, err
 	}
 
-	plan := PlanCompactionCalibrated(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, &l.calib, done...)
+	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
+	plan := PlanCompactionFor(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, &l.calib, target, done...)
 	if plan.Empty() {
 		if plan.Insufficient {
 			if err := l.reportOverflow(plan); err != nil {
@@ -739,10 +740,11 @@ func (l *Loop) reportServerSideOverflow(messages []llm.Message, schemas []llm.To
 		return err
 	}
 	budget := l.Budget()
-	if CountRequestTokens(l.cfg.SystemPrompt, schemas, projected) <= budget.Threshold() {
+	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
+	if CountRequestTokensFor(l.cfg.SystemPrompt, schemas, projected, target) <= budget.Threshold() {
 		return nil
 	}
-	after := EstimateAfterServerClearing(l.cfg.SystemPrompt, schemas, projected)
+	after := EstimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, projected, target)
 	if after <= budget.Threshold() {
 		return nil
 	}
