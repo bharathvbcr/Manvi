@@ -1492,7 +1492,28 @@ func stagePanic(stage string, panicked any) Result {
 }
 
 // Run executes one call through the full pipeline.
-func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
+func (r *Registry) Run(ctx context.Context, call Call) Result {
+	return r.run(ctx, call, nil)
+}
+
+// RunWith executes one call through the full pipeline (argument snapshotting,
+// cancellation checks, PreExecute, Execute, PostExecute, panic recovery,
+// registration and active-state checks, schema validation, third-party
+// escaping, and credential scrubbing), invoking handler in place of the
+// registered tool.Handler at dispatch.
+//
+// RunWith is a loop-owned container dispatch hook (used by the agent loop to
+// run devcouncil_batch through the registry pipeline while retaining loop
+// state for inner calls). Callers must not use it to substitute unrelated
+// tool handlers. A nil handler is rejected with an error result.
+func (r *Registry) RunWith(ctx context.Context, call Call, handler Handler) Result {
+	if handler == nil {
+		return Errorf("tools: RunWith requires a non-nil handler")
+	}
+	return r.run(ctx, call, handler)
+}
+
+func (r *Registry) run(ctx context.Context, call Call, override Handler) (result Result) {
 	// Approval must examine a snapshot, not caller-owned mutable JSON bytes.
 	call.Arguments = append(json.RawMessage(nil), call.Arguments...)
 	defer func() {
@@ -1586,7 +1607,7 @@ func (r *Registry) Run(ctx context.Context, call Call) (result Result) {
 			result.Blocked = true
 		}
 	} else {
-		execResult, panicked, err := r.execute(ctx, call)
+		execResult, panicked, err := r.execute(ctx, call, override)
 		if err != nil {
 			return Errorf("tool pipeline: %v", err)
 		}
@@ -1620,7 +1641,7 @@ func (r *Registry) preExecute(ctx context.Context, call Call) (ev PreExecute, er
 
 // execute runs the around-dispatch waterfall and, if no listener wrapped it,
 // the tool body.
-func (r *Registry) execute(ctx context.Context, call Call) (result Result, panicked any, err error) {
+func (r *Registry) execute(ctx context.Context, call Call, override Handler) (result Result, panicked any, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			panicked = p
@@ -1629,10 +1650,13 @@ func (r *Registry) execute(ctx context.Context, call Call) (result Result, panic
 		}
 	}()
 	ran := false
+	dispatchFn := func(ctx context.Context, call Call) Result {
+		return r.dispatch(ctx, call, override)
+	}
 	exec, err := bus.Waterfall(r.bus, Execute{
 		Ctx:      ctx,
 		Call:     call,
-		dispatch: r.dispatch,
+		dispatch: dispatchFn,
 		ran:      &ran,
 	})
 	if err != nil {
@@ -1643,7 +1667,7 @@ func (r *Registry) execute(ctx context.Context, call Call) (result Result, panic
 	// whether the result looks empty — is what keeps a tool from executing
 	// twice.
 	if !ran {
-		exec.Result = r.dispatch(ctx, call)
+		exec.Result = dispatchFn(ctx, call)
 	}
 	return exec.Result, nil, nil
 }
@@ -1678,7 +1702,7 @@ func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
 	return validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
 }
 
-func (r *Registry) dispatch(ctx context.Context, call Call) Result {
+func (r *Registry) dispatch(ctx context.Context, call Call, override Handler) Result {
 	if err := ctx.Err(); err != nil {
 		return Errorf("tool cancelled before dispatch: %v", err)
 	}
@@ -1703,7 +1727,14 @@ func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 	if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
 		return *invalid
 	}
-	return tool.Handler(withDispatcher(ctx, r), call)
+	fn := tool.Handler
+	if override != nil {
+		fn = override
+	}
+	if fn == nil {
+		return Errorf("tool %q has no handler", call.Name)
+	}
+	return fn(withDispatcher(ctx, r), call)
 }
 
 type dispatcherKey struct{}
