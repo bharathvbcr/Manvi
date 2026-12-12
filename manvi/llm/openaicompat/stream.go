@@ -1,6 +1,7 @@
 package openaicompat
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,10 @@ import (
 )
 
 type stream struct {
+	// ctx is the request's context, bound by Stream through bindContext. Once
+	// it is done, Next and Response report its error rather than serving what
+	// is already buffered as though the caller were still waiting.
+	ctx   context.Context
 	sse   *transport.SSE
 	model string
 	name  string
@@ -229,8 +234,21 @@ func (e *wireError) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// bindContext ties the stream to the request's context.
+func (s *stream) bindContext(ctx context.Context) *stream {
+	s.ctx = ctx
+	s.sse.WithContext(ctx)
+	return s
+}
+
 func (s *stream) Next() (llm.Chunk, error) {
 	for {
+		if s.ctx != nil {
+			if err := s.ctx.Err(); err != nil {
+				s.failure = err
+				return llm.Chunk{}, err
+			}
+		}
 		if len(s.pending) > 0 {
 			chunk := s.pending[0]
 			if len(s.pending) == 1 {
@@ -626,6 +644,11 @@ func (s *stream) effectiveStopReason() llm.StopReason {
 }
 
 func (s *stream) Response() (llm.Response, error) {
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			return llm.Response{}, err
+		}
+	}
 	if s.failure != nil {
 		return llm.Response{}, s.failure
 	}

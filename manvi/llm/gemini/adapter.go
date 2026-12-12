@@ -174,6 +174,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	}
 	s := newStream(stream, req.Model, req.MaxTokens)
 	s.ctx = ctx
+	s.sse.WithContext(ctx)
 	return s, nil
 }
 

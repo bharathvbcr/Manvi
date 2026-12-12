@@ -23,6 +23,13 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- A cancelled request no longer keeps serving a stream it already buffered. The
+  transport rechecks the context after the accept callback (so a cancelled
+  attempt is not recorded as accepted), `transport.SSE` can be bound to a
+  context, and the Anthropic, OpenAI-compatible and Gemini decoders report the
+  context's error from `Next` and `Response` instead of draining buffered
+  frames.
+
 - A Gemini interaction that ends `failed` or `cancelled` now keeps the usage
   it reported, and the stream answers `UsageSoFar`, so a spend-capped run
   charges what the interaction consumed instead of the worst-case reservation.
