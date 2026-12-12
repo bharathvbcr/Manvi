@@ -25,7 +25,7 @@ func newWritersStubClient(t *testing.T, statusJSON, impactJSON, writersJSON stri
 		"  *) echo '{}'; exit 1;;\n" +
 		"esac\n"
 	bin := filepath.Join(dir, "devmap")
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- a stand-in devmap the test execs must be executable
 		t.Fatal(err)
 	}
 	return devmap.New(bin, dir)
