@@ -457,7 +457,6 @@
     align-items: center;
   }
 
-  .theme-toggle,
   .contrast-toggle {
     font-family: var(--mono);
     font-size: 12px;
@@ -468,12 +467,57 @@
     color: var(--ink-2);
     cursor: pointer;
   }
-  .theme-toggle:hover,
+
+  fieldset.theme-picker {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .theme-picker-group {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface-2);
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .theme-picker input[type="radio"] {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    pointer-events: none;
+  }
+  .theme-picker label {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.2;
+    padding: 5px 10px;
+    border-radius: 4px;
+    color: var(--ink-2);
+    cursor: pointer;
+    user-select: none;
+  }
+  .theme-picker label:hover { color: var(--ink); }
+  .theme-picker input[type="radio"]:checked + label {
+    background: var(--surface);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+  }
+  .theme-picker input[type="radio"]:focus-visible + label {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .contrast-toggle:hover {
     border-color: var(--accent);
     color: var(--ink);
   }
-  .theme-toggle:focus-visible,
   .contrast-toggle:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -675,6 +719,31 @@
     font-family: var(--mono);
     font-size: 13px;
   }
+  .sim-field select:focus-visible, .sim-field input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .sim-actions {
+    display: flex;
+    justify-content: flex-start;
+    margin-bottom: 16px;
+  }
+  .sim-submit {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    background: var(--ink);
+    color: var(--paper);
+    border: 1px solid var(--ink);
+    border-radius: 4px;
+    padding: 8px 16px;
+    cursor: pointer;
+  }
+  .sim-submit:hover { opacity: 0.88; }
+  .sim-submit:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 
   .sim-output {
     background: var(--paper);
@@ -809,7 +878,7 @@
   .chip.degraded { background: var(--sunken); color: var(--ink-2); }
 
   /* Simulator trace */
-  .sim-result { border: 1px solid var(--rule); border-radius: 6px; padding: 16px; background: var(--paper); }
+  .sim-result { display: block; border: 1px solid var(--rule); border-radius: 6px; padding: 16px; background: var(--paper); }
   .sim-headline { font-family: var(--mono); font-size: 15px; font-weight: 700; margin-bottom: 4px; }
   .sim-why { font-size: 14px; color: var(--ink-2); margin: 0 0 14px; }
   .trace { list-style: none; margin: 0; padding: 0; font-family: var(--mono); font-size: 12.5px; }
@@ -817,9 +886,12 @@
   .trace .mark { font-weight: 700; text-align: center; }
   .trace .m-pass { color: var(--ok); } .trace .m-stop { color: var(--crit); } .trace .m-fire { color: var(--amber); } .trace .m-skip { color: var(--ink-3); }
   .trace .t-name { color: var(--ink); } .trace .t-detail { color: var(--ink-3); display: block; font-size: 12px; }
-  .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  fieldset.presets { border: 1px solid var(--rule); border-radius: 6px; padding: 10px 14px 12px; margin: 0 0 16px; min-width: 0; }
+  fieldset.presets legend { font-family: var(--mono); font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); padding: 0 6px; }
+  .presets-list { display: flex; flex-wrap: wrap; gap: 8px; }
   .presets button { font-family: var(--mono); font-size: 12px; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 4px; padding: 5px 10px; color: var(--ink-2); cursor: pointer; }
   .presets button:hover { border-color: var(--accent); color: var(--accent); }
+  .presets button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   details.more { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 10px 16px; margin: 0 0 12px; }
   details.more summary { cursor: pointer; font-weight: 600; font-size: 15px; }
@@ -934,7 +1006,7 @@
     .rule-pill,
     .chip,
     .step-num,
-    .theme-toggle,
+    .theme-picker-group,
     .contrast-toggle,
     .nav-link,
     .comp-btn,
@@ -988,10 +1060,19 @@
       </div>
     </div>
     <div class="header-controls">
-      <button type="button" class="theme-toggle" onclick="toggleTheme()">Theme: Auto</button>
+      <fieldset class="theme-picker">
+        <legend class="sr-only">Theme</legend>
+        <div class="theme-picker-group">
+          <input type="radio" name="theme" id="themeAuto" value="auto" checked>
+          <label for="themeAuto">Auto</label>
+          <input type="radio" name="theme" id="themeDark" value="dark">
+          <label for="themeDark">Dark</label>
+          <input type="radio" name="theme" id="themeLight" value="light">
+          <label for="themeLight">Light</label>
+        </div>
+      </fieldset>
       <button type="button" class="contrast-toggle" id="contrastToggle" aria-pressed="false" onclick="toggleContrast()">Contrast: Standard</button>
     </div>
-    <span id="themeStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
   </header>
 
   <nav class="nav-bar" aria-label="Sections">
@@ -1215,57 +1296,65 @@
     <h2>5. Interactive Policy &amp; Posture Simulator</h2>
     <p class="lead">Try a file write against the ladder. The trace shows which rung decided and which were never reached. This is an illustrative model of the documented ladder, not the real gate; the real one lives in <code>DevCouncil/backend/go_orchestrator/gate</code> and <code>policy</code> (imported by <code>manvi/go.mod</code>).</p>
 
-    <div class="presets" role="group" aria-label="Presets">
-      <button type="button" onclick="preset('src/main.go','dev','src/main.go,src/util.go','unrelated','none','tui')">In-plan write</button>
-      <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','tui')">Unplanned, strict</button>
-      <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','ci')">Unplanned, strict, CI</button>
-      <button type="button" onclick="preset('.env','dev','src/main.go','unrelated','human','tui')">Write .env with a grant</button>
-      <button type="button" onclick="preset('../outside.txt','yolo','src/main.go','unrelated','none','tui')">Escape the repo</button>
-    </div>
+    <fieldset class="presets">
+      <legend>Presets</legend>
+      <div class="presets-list">
+        <button type="button" onclick="preset('src/main.go','dev','src/main.go,src/util.go','unrelated','none','tui')">In-plan write</button>
+        <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','tui')">Unplanned, strict</button>
+        <button type="button" onclick="preset('src/helper.go','strict','src/main.go,src/util.go','unrelated','none','ci')">Unplanned, strict, CI</button>
+        <button type="button" onclick="preset('.env','dev','src/main.go','unrelated','human','tui')">Write .env with a grant</button>
+        <button type="button" onclick="preset('../outside.txt','yolo','src/main.go','unrelated','none','tui')">Escape the repo</button>
+      </div>
+    </fieldset>
 
     <div class="sim-container">
-      <div class="sim-controls">
-        <div class="sim-field">
-          <label for="simPath">Target file path</label>
-          <input type="text" id="simPath" value="src/helper.go" oninput="scheduleSim()">
+      <form id="simForm">
+        <div class="sim-controls">
+          <div class="sim-field">
+            <label for="simPath">Target file path</label>
+            <input type="text" id="simPath" value="src/helper.go">
+          </div>
+          <div class="sim-field">
+            <label for="simPosture">Harness posture</label>
+            <select id="simPosture">
+              <option value="dev">dev (shipped default)</option>
+              <option value="strict">strict (enforce all)</option>
+              <option value="yolo">yolo (gates off)</option>
+            </select>
+          </div>
+          <div class="sim-field">
+            <label for="simPlanned">Task planned files</label>
+            <input type="text" id="simPlanned" value="src/main.go,src/util.go">
+          </div>
+          <div class="sim-field">
+            <label for="simGraph">Relation to planned files</label>
+            <select id="simGraph">
+              <option value="unrelated">Unrelated subsystem</option>
+              <option value="neighbour">Declared neighbour / same subsystem</option>
+            </select>
+          </div>
+          <div class="sim-field">
+            <label for="simGrant">Active grant</label>
+            <select id="simGrant">
+              <option value="none">No grant</option>
+              <option value="human">Human grant (G-101)</option>
+              <option value="agent">Agent grant (15 min TTL)</option>
+            </select>
+          </div>
+          <div class="sim-field">
+            <label for="simSession">Session (matters under strict)</label>
+            <select id="simSession">
+              <option value="tui">Attended TUI</option>
+              <option value="ci">Unattended / CI</option>
+            </select>
+          </div>
         </div>
-        <div class="sim-field">
-          <label for="simPosture">Harness posture</label>
-          <select id="simPosture" onchange="runSim({ announce: true })">
-            <option value="dev">dev (shipped default)</option>
-            <option value="strict">strict (enforce all)</option>
-            <option value="yolo">yolo (gates off)</option>
-          </select>
+        <div class="sim-actions">
+          <button type="submit" class="sim-submit">Evaluate policy</button>
         </div>
-        <div class="sim-field">
-          <label for="simPlanned">Task planned files</label>
-          <input type="text" id="simPlanned" value="src/main.go,src/util.go" oninput="scheduleSim()">
-        </div>
-        <div class="sim-field">
-          <label for="simGraph">Relation to planned files</label>
-          <select id="simGraph" onchange="runSim({ announce: true })">
-            <option value="unrelated">Unrelated subsystem</option>
-            <option value="neighbour">Declared neighbour / same subsystem</option>
-          </select>
-        </div>
-        <div class="sim-field">
-          <label for="simGrant">Active grant</label>
-          <select id="simGrant" onchange="runSim({ announce: true })">
-            <option value="none">No grant</option>
-            <option value="human">Human grant (G-101)</option>
-            <option value="agent">Agent grant (15 min TTL)</option>
-          </select>
-        </div>
-        <div class="sim-field">
-          <label for="simSession">Session (matters under strict)</label>
-          <select id="simSession" onchange="runSim({ announce: true })">
-            <option value="tui">Attended TUI</option>
-            <option value="ci">Unattended / CI</option>
-          </select>
-        </div>
-      </div>
+        <output class="sim-result" id="simResult" for="simPath simPosture simPlanned simGraph simGrant simSession">Evaluating...</output>
+      </form>
       <div id="simStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
-      <div class="sim-result" id="simResult">Evaluating...</div>
     </div>
   </section>
 
@@ -1349,20 +1438,22 @@
 </div>
 
 <script>
-function toggleTheme() {
+function applyTheme(value) {
   const root = document.documentElement;
-  const current = root.getAttribute('data-theme');
-  const next = current === 'dark' ? 'light' : current === 'light' ? 'auto' : 'dark';
-  const label = next === 'auto' ? 'Auto' : next.charAt(0).toUpperCase() + next.slice(1);
-  if (next === 'auto') {
-    root.removeAttribute('data-theme');
+  if (value === 'dark' || value === 'light') {
+    root.setAttribute('data-theme', value);
   } else {
-    root.setAttribute('data-theme', next);
+    root.removeAttribute('data-theme');
   }
-  document.querySelector('.theme-toggle').textContent = 'Theme: ' + label;
-  const status = document.getElementById('themeStatus');
-  if (status) status.textContent = 'Theme set to ' + label;
 }
+
+document.querySelectorAll('input[name="theme"]').forEach(radio => {
+  radio.addEventListener('change', (e) => {
+    if (e.target.checked) applyTheme(e.target.value);
+  });
+});
+const initialTheme = document.querySelector('input[name="theme"]:checked');
+if (initialTheme) applyTheme(initialTheme.value);
 
 const CONTRAST_KEY = 'manvi-contrast';
 
@@ -1607,7 +1698,7 @@ function runSim({ announce = false } = {}) {
       '<p class="sim-why">' + why + '</p>' +
       '<ol class="trace">' + trace.map(t => {
         const m = marks[t.state];
-        return '<li><span class="mark ' + m[1] + '" aria-hidden="true">' + m[0] + '</span><span><span class="sr-only">' + m[2] + '</span><span class="t-name">' + esc(t.name) + '</span><span class="t-detail">' + esc(t.detail) + '</span></span></li>';
+        return '<li><span class="mark ' + m[1] + '" aria-hidden="true">' + m[0] + '</span><span><span class="sr-only">' + esc(m[2]) + '</span><span class="t-name">' + esc(t.name) + '</span><span class="t-detail">' + esc(t.detail) + '</span></span></li>';
       }).join('') + '</ol>';
     if (announce) announceSimStatus(rule ? label + ': ' + rule : label);
   };
@@ -1697,6 +1788,18 @@ function runSim({ announce = false } = {}) {
   set(5, 'stop', 'No approver attached (CI or unattended).');
   finish('blocked', 'Blocked (soft rule, no approver)', 'scope.unplanned', 'Under <code>strict</code> with no human to ask, the soft rule blocks the write outright. Add the file to the task plan or issue a grant to proceed.');
 }
+
+const simForm = document.getElementById('simForm');
+simForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  runSim({ announce: true });
+});
+simForm.querySelectorAll('input[type="text"]').forEach(inp => {
+  inp.addEventListener('input', scheduleSim);
+});
+simForm.querySelectorAll('select').forEach(sel => {
+  sel.addEventListener('change', () => runSim({ announce: true }));
+});
 
 renderExplorer();
 runSim({ announce: false });
