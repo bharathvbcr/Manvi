@@ -2,6 +2,9 @@ package serve
 
 import (
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -175,5 +178,62 @@ func TestCommandCheckDoesNotRefuseOrdinaryRedirects(t *testing.T) {
 			t.Errorf("%q: refused (%s: %s); nothing here touches a protected path",
 				command, d.Rule, d.Reason)
 		}
+	}
+}
+
+// Server.checkCommand must pass p.Root and a sibling hard-rule evaluator into
+// gate.EvaluateRedirectsOpsInRoot so mutating a registered sibling git worktree
+// is refused in host posture rather than silently allowed.
+func TestHostPostureRefusesSiblingWorktreeMutations(t *testing.T) {
+	base := t.TempDir()
+	mainRoot := filepath.Join(base, "main")
+	siblingRoot := filepath.Join(base, "wt-sibling")
+	if err := os.MkdirAll(mainRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git -C %s %v failed: %v\n%s", dir, args, err, out)
+		}
+	}
+
+	runGit(mainRoot, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(mainRoot, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(mainRoot, "add", "README.md")
+	runGit(mainRoot, "commit", "-m", "init")
+	runGit(mainRoot, "worktree", "add", "-b", "feat", siblingRoot)
+
+	siblingArg := filepath.ToSlash(siblingRoot)
+	for _, tc := range []struct {
+		cmd  string
+		rule policy.RuleID
+	}{
+		{"git -C " + siblingArg + " reset --hard HEAD~1", policy.RuleCommandSubstitution},
+		{"git -C ../wt-sibling reset --hard HEAD~1", policy.RuleCommandSubstitution},
+		{"git -C ../wt-sibling checkout -- .env", policy.RuleSecretPath},
+	} {
+		resp := roundTrip(t, hostOpts(), commandCheckIn(t, "1", mainRoot, tc.cmd))[0]
+		d := decodeDecision(t, resp)
+		if !d.Blocked() || d.Severity != policy.Hard || d.Rule != tc.rule {
+			t.Errorf("%q = %s/%s/%s (%s); want hard %s",
+				tc.cmd, d.Action, d.Rule, d.Severity, d.Reason, tc.rule)
+		}
+	}
+
+	// Read-only inspection of the sibling worktree stays allowed.
+	resp := roundTrip(t, hostOpts(), commandCheckIn(t, "1", mainRoot, "git -C "+siblingArg+" status"))[0]
+	if d := decodeDecision(t, resp); d.Blocked() {
+		t.Errorf("read-only sibling git status was refused: %s/%s (%s)", d.Action, d.Rule, d.Reason)
 	}
 }

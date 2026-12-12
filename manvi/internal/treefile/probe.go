@@ -31,8 +31,9 @@ type FileSystemProbe struct {
 // single-link read (ReadOptions.SingleLink), and so a SingleLink publish, can be
 // confirmed on the file system that holds the directory rel below anchor, with
 // the same decision a read takes. nil is supported; an
-// *UnsupportedFileSystemError is refused; any other error is could not be
-// determined, which is not supported.
+// *UnsupportedFileSystemError is an unsupported file system refusal; ErrRefused
+// is a containment refusal (path escape, symlink, or non-directory component);
+// any other error is could not be determined, which is not supported.
 //
 // It reaches the directory the way a store over (anchor, rel) does (OpenDir):
 // anchor is opened as given, which the caller vouches for, and every component
@@ -49,7 +50,7 @@ func ProbeSingleLinkFileSystemUnder(anchor, rel string) (FileSystemProbe, error)
 	rel = filepath.Clean(rel)
 	probe := FileSystemProbe{Dir: filepath.Join(anchor, rel), Probed: anchor}
 	if rel != "." && !filepath.IsLocal(rel) {
-		return probe, fmt.Errorf("%w: %w", ErrFileSystemUnknown, refusal(rel, "leaves the directory it is resolved under"))
+		return probe, refusal(rel, "leaves the directory it is resolved under")
 	}
 	root, err := Open(anchor)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -75,8 +76,11 @@ func ProbeSingleLinkFileSystemUnder(anchor, rel string) (FileSystemProbe, error)
 	defer func() { _ = current.Close() }()
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
 		next, err := Child(current, part, 0)
-		if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, ErrRefused) {
+		if IsNotExist(err) {
 			return answer(probe, current, true)
+		}
+		if errors.Is(err, ErrRefused) {
+			return probe, fmt.Errorf("opening %s: %w", filepath.Join(probe.Probed, part), err)
 		}
 		if err != nil {
 			return probe, fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, filepath.Join(probe.Probed, part), err)

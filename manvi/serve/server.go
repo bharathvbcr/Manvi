@@ -545,13 +545,17 @@ func (s *Server) dispatch(ctx context.Context, req Request) {
 	s.dispatchLane(ctx, req, nil)
 }
 
+func (s *Server) diagnosticsWriter() io.Writer {
+	if s.diagnostics != nil {
+		return s.diagnostics
+	}
+	return os.Stderr
+}
+
 // dispatchLane runs one request and writes exactly one response, normalizing
 // errors from a serve.cancel-cancelled request to E_CANCELLED.
 func (s *Server) dispatchLane(ctx context.Context, req Request, cancelEntry *laneCancelEntry) {
-	diagnostics := s.diagnostics
-	if diagnostics == nil {
-		diagnostics = os.Stderr
-	}
+	diagnostics := s.diagnosticsWriter()
 	result, opErr := recoveredTo(diagnostics, func() (any, *Error) { return s.handle(ctx, req) })
 	if opErr != nil {
 		if cancelEntry != nil && cancelEntry.cancelled.Load() {
@@ -648,13 +652,12 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	}
 	s.mu.Lock()
 	s.handshake = handshakeOK
-	s.host = p.Host
+	s.host = strings.TrimSpace(p.Host)
+	host := s.host
 	s.mu.Unlock()
-	diagnostics := s.diagnostics
-	if diagnostics == nil {
-		diagnostics = os.Stderr
+	if host != "" {
+		_, _ = fmt.Fprintf(s.diagnosticsWriter(), "manvi serve: hello host=%q protocol=%d\n", host, high)
 	}
-	_, _ = fmt.Fprintf(diagnostics, "manvi serve: hello host=%q protocol=%d\n", p.Host, high)
 	if p.BudgetAuthority && s.hostRPC != nil {
 		s.hostRPC.EnableBudgetAuthority()
 	}

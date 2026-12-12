@@ -29,7 +29,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 | Operation (`op`) | Description |
 |---|---|
-| `hello` | Handshake reporting supported operations, server version, and capabilities. |
+| `hello` | Handshake negotiating protocol version and reporting posture, supported operations, governance summary, op limits, and capabilities. |
 | `policy.check.file` | Evaluates a proposed file write or deletion against hard/soft policy rules without modifying the filesystem. |
 | `policy.check.command` | Evaluates a proposed shell command against the command gate and safety allowlists. |
 | `capability.probe` | Live-probes local endpoints to inspect tool calling, token budget, and context limits. A successful answer the server gave is reused by a repeat probe with identical parameters for up to the local adapter's discovery TTL (60 s, the freshness the harness itself accepts); a changed base URL or any other changed parameter probes afresh, and failures and declared-window fallbacks are never reused, so a retry after starting a server or pulling a model asks the server again. |
@@ -40,7 +40,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `harness.resolve` (optional) | Resolves a harness spec (`repo`, `named` or `inline`) into sections, roles, a bounded skills listing and a digest for the host to compose into its own `System`. Listed in `hello.ops` only when served; a host that does not see it runs with no harness. See [Host harness](#host-harness). |
 | `serve.status` / `serve.stop_all` / `serve.takeover` (optional, socket mode only) | Registered only by `manvi serve --listen`, so a stdio server's `hello.ops` is unchanged. `serve.status` reports the server's `owner_id` (`manvi-{pid}-{nanos}-{token}`), its pid, whether the asking connection is the controller, the live managed jobs and the idle period; `serve.stop_all {wait_ms?}` cancels every live managed job and says which ended and which are still ending; `serve.takeover` replaces the controlling client. See [Socket-served mode](#socket-served-mode-manvi-serve---listen). |
 | `work.scan.gaps` / `work.scan.get` / `work.scan.cancel` (with `work.*`) | `work.scan.gaps {repo_root, since?, max_proposals?}` claims a no-model repository gap scan and answers at once with a `scan_id`; `work.scan.get {scan_id}` reads its `coverage`, `complete` flag and `proposals` (each with a `fingerprint`, a `new`/`known`/`attached` status and, for dead code, both signals); `work.scan.cancel` stops it. `repo_root` must be absolute, free of symlinks and the top of a git work tree, else `E_BAD_ROOT`; an unbuilt or degraded DevMap index is refused with `E_DEPENDENCY` naming `devmap status`. The scan never writes the board: the host files a proposal with its `scan:<fp>` label and the `manvi-scan:` description line. Later scans dedupe on the label alone, because item cards omit descriptions; the description line is a trace for people and is not read back. Only open cards hold a finding (`archived:false` and not Done), so a finished or archived card does not silence a gap that has come back. `work.scan.cancel` frees the root at once: a `work.scan.gaps` for it afterwards starts a new scan, while the cancelled one, if still unwinding, keeps counting against the limit of two concurrent scans (`E_BUSY`, retryable). The claim is in-process (it does not survive a sidecar restart). |
-| `work.*` (opt-in, 77 ops) | Persistent profile workspaces, repositories, task CRUD, scoped boards, decisions, attention tracking, task organization/suggestions, editable enhancement proposals and acceptance/refine/undo, notifications, durable automatic settings/queue/preparation, store compact/upgrade, revisions and events; enabled by `--workbench-db`. The configured CLI host provides asynchronous `work.enhancements.generate`, coalesced `work.enhancements.wake`, cached coordinator status through `work.enhancements.worker`, and selection metadata through `work.enhancements.configuration`. The host-only one-shot completion `work.assist.complete` (own `assist` lane, at most two in flight, no shared enhancement slot) serves the host's AI features on the same selection; see [Workbench](WORKBENCH.md#assist-completion). Model resolution uses `resolveModelFor` matching `run`; enhancement ops check only the main tier, omit sampling parameters when rejected by the model (`RejectsSampling`), and automatic enhancements never spend on default-origin models without an explicit operator choice (pausing with `model_source: "default"`). `work.verify.task` claims and answers at once, then verifies a board item on a job context of its own (changed paths from git with `--no-textconv --no-ext-diff`, the operator's verification command and rigor gates, DevMap-affected tests, and a read-only critic on the `advisor` tier through `agents.Route` scoring each stored acceptance criterion; degrading gracefully if the advisor tier profile is unrunnable) and records a `passed`/`failed`/`degraded` verdict as dc-store evidence; `work.verify.get` reads it. A retry with the same `request_id` replays the record and never re-runs the critic; the request carries no command and no path list. Committed text saves wake automatic work; data/configuration reads do not start inference. Managed agents (Codex, Claude, Antigravity ACP) use host-only `work.runs.managed.prepare`, `activate`, `continue`, `follow`, `stop`, and `wake` operations; preparation returns protocol version 2 without initializing a thread, and activation records native process identity before the handshake and task turn. See [Workbench](WORKBENCH.md) and `contracts/serve.ops.schema.json`. |
+| `work.*` (opt-in via `--workbench-db`) | Go-owned profile host operations enabled by `--workbench-db`: task organization/suggestions (`work.tasks.suggest`, `work.tasks.organize`), asynchronous enhancement generation/refinement/worker control (`work.enhancements.generate`, `work.enhancements.refine`, `work.enhancements.wake`, `work.enhancements.worker`, `work.enhancements.configuration`), one-shot AI assist (`work.assist.complete`, own `assist` lane, at most two in flight, no shared enhancement slot; see [Workbench](WORKBENCH.md#assist-completion)), gap scanning (`work.scan.gaps`, `work.scan.get`, `work.scan.cancel`), verification (`work.verify.task`, `work.verify.get`, `work.verify.cancel`), managed agent runs (`work.runs.managed.prepare`, `activate`, `continue`, `follow`, `stop`, `wake`), shared budget pool (`work.budget.*`), and Mavi sessions (`work.mavi.*`). Model resolution uses `resolveModelFor` matching `run`; enhancement ops check only the main tier, omit sampling parameters when rejected by the model (`RejectsSampling`), and automatic enhancements never spend on default-origin models without an explicit operator choice (pausing with `model_source: "default"`). `work.verify.task` claims and answers at once, then verifies a board item on a job context of its own (changed paths from git with `--no-textconv --no-ext-diff`, the operator's verification command and rigor gates, DevMap-affected tests, and a read-only critic on the `advisor` tier through `agents.Route` scoring each stored acceptance criterion; degrading gracefully if the advisor tier profile is unrunnable) and records a `passed`/`failed`/`degraded` verdict as dc-store evidence; `work.verify.get` reads it. A retry with the same `request_id` replays the record and never re-runs the critic; the request carries no command and no path list. Board CRUD does not cross the `manvi serve` seam by default (hosts run board CRUD in-process via `dc-store` or via the `dcstore` CLI). **Deprecated**: `--legacy-workbench-crud` temporarily restores the frozen 58 `work.<crud>` passthrough operations (without the removed `items.put`/`automation.put` wake hook), emits a deprecation warning on `stderr`, and is scheduled for removal. See [Workbench](WORKBENCH.md) and `contracts/serve.ops.schema.json`. |
 
 ---
 
@@ -48,32 +48,164 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 ### 1. `hello` (Handshake)
 
+<!-- BEGIN GENERATED: hello -->
 **Request:**
 ```json
-{"id": "req-1", "op": "hello"}
+{
+  "id": "req-1",
+  "op": "hello",
+  "params": {
+    "host": "example-host",
+    "protocol": 1
+  }
+}
 ```
 
-**Response:**
+**Response (stock `manvi serve` defaults):**
 ```json
 {
   "id": "req-1",
   "ok": true,
   "result": {
-    "protocol": 1,
-    "posture": "host",
+    "allow_neighbors": false,
+    "allow_same_dir": false,
+    "command_allowlist_default": "demote",
+    "governance": {
+      "active_grant_count": 0,
+      "degraded_checks": [],
+      "non_strict_reasons": [
+        "dev posture demotes scope rules"
+      ],
+      "posture_tier": "dev",
+      "serve_posture": "host",
+      "strict_run": false,
+      "weakened_flags": []
+    },
+    "hard_rules": true,
+    "hard_rules_origin": "default",
+    "max_protocol": 1,
+    "min_protocol": 1,
+    "op_limits": {
+      "capability.probe": {
+        "deadline_ms": 630000,
+        "lane": "local"
+      },
+      "chat.forget": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "chat.prepare": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "chat.settle": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "governance.status": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "harness.resolve": {
+        "deadline_ms": 120000,
+        "lane": "module"
+      },
+      "hello": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "local.scan": {
+        "deadline_ms": 45000,
+        "lane": "local"
+      },
+      "policy.bundle.verify_and_apply": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "policy.check.command": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "policy.check.file": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "serve.cancel": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      }
+    },
     "ops": [
       "capability.probe",
       "chat.forget",
       "chat.prepare",
       "chat.settle",
+      "governance.status",
+      "harness.resolve",
       "hello",
       "local.scan",
+      "policy.bundle.verify_and_apply",
       "policy.check.command",
-      "policy.check.file"
-    ]
+      "policy.check.file",
+      "serve.cancel"
+    ],
+    "posture": "host",
+    "protocol": 1,
+    "withheld_provider_env": [
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_API_KEY_FALLBACK",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_WORKSPACE_ID",
+      "ANTHROPIC_WORKSPACE_ID_FALLBACK",
+      "AWS_BEARER_TOKEN_BEDROCK",
+      "AWS_PROFILE",
+      "AWS_SECRET_ACCESS_KEY",
+      "GEMINI_API_KEY",
+      "GOOGLE_API_KEY",
+      "GROK_API_KEY",
+      "LOCAL_API_KEY",
+      "MANVI_LABS_SESSION_TOKEN",
+      "OPENAI_API_KEY",
+      "XAI_API_KEY"
+    ],
+    "withholds_provider_credentials": true
   }
 }
 ```
+
+**`HelloParams` schema** (from `contracts/serve.ops.schema.json`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `budget_authority` | `boolean` | no | omitempty |
+| `host` | `string` | no | omitempty |
+| `max_protocol` | `integer` | no | omitempty |
+| `min_protocol` | `integer` | no | omitempty |
+| `protocol` | `integer` | yes | — |
+
+**`HelloResult` schema** (from `contracts/serve.ops.schema.json`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `allow_neighbors` | `boolean` | yes | — |
+| `allow_same_dir` | `boolean` | yes | — |
+| `assist_caller_classes` | `string[]` | no | omitempty; nullable |
+| `budget_rpc` | `boolean` | no | omitempty |
+| `command_allowlist_default` | `string` | yes | — |
+| `governance` | `object` | no | omitempty; nullable |
+| `hard_rules` | `boolean` | yes | — |
+| `hard_rules_origin` | `string` | yes | — |
+| `managed_capabilities` | `string[]` | no | omitempty; nullable |
+| `managed_providers` | `string[]` | no | omitempty; nullable |
+| `max_protocol` | `integer` | no | omitempty |
+| `min_protocol` | `integer` | no | omitempty |
+| `op_limits` | `map<string, object>` | no | omitempty; nullable |
+| `ops` | `string[]` | yes | nullable |
+| `posture` | `string` | yes | enum: `devcouncil`, `host` |
+| `protocol` | `integer` | yes | — |
+| `withheld_provider_env` | `string[]` | yes | nullable |
+| `withholds_provider_credentials` | `boolean` | yes | — |
+<!-- END GENERATED: hello -->
 
 ### Embedding and customization
 
@@ -84,18 +216,28 @@ input is read. `Register` adds a new operation; `Replace` must name an existing
 one, which prevents a misspelling from creating a parallel path. The `hello`
 operation is reserved and cannot be replaced.
 
+<!-- BEGIN GENERATED: go-embedding -->
 ```go
-devmapPool := serve.NewWarmDevmapPool(binary)
-defer func() { _ = devmapPool.Close() }()
+type hostPingModule struct{}
 
-srv := serve.New(stdout, serve.Options{
-    HardRules: true,
-    Modules: []serve.Module{
-        hostModule,
-    },
+func (hostPingModule) Configure(r *serve.Router) error {
+	return r.Register("host.ping", func(_ context.Context, _ json.RawMessage) (any, *serve.Error) {
+		return map[string]bool{"pong": true}, nil
+	})
+}
+
+srv := serve.New(&stdout, serve.Options{
+	HardRules: true,
+	Posture:   serve.PostureHost,
+	Modules: []serve.Module{
+		hostPingModule{},
+	},
 })
-err := srv.Serve(ctx, stdin)
+if err := srv.Serve(ctx, stdin); err != nil {
+	panic(err)
+}
 ```
+<!-- END GENERATED: go-embedding -->
 
 Replacing `policy.check.file` or `policy.check.command` changes the host's
 security boundary. Manvi never replaces them by default; an embedding host
@@ -108,17 +250,20 @@ weakened setting on stderr.
 
 ### 2. `policy.check.file` (File Write Gate)
 
+<!-- BEGIN GENERATED: policy-check-file -->
 **Request:**
 ```json
 {
   "id": "req-2",
   "op": "policy.check.file",
   "params": {
-    "root": "/abs/repo",
     "path": "src/helper.go",
+    "root": "/abs/repo",
     "scope": {
-      "task_id": "TASK-001",
-      "planned_files": ["src/helper.go"]
+      "planned_files": [
+        "src/helper.go"
+      ],
+      "task_id": "TASK-001"
     }
   }
 }
@@ -131,14 +276,51 @@ weakened setting on stderr.
   "ok": true,
   "result": {
     "action": "allow",
+    "reason": "File change is allowed.",
     "rule": "",
     "severity": "none",
-    "reason": "File change is allowed.",
     "target": "src/helper.go",
     "task_id": "TASK-001"
   }
 }
 ```
+
+**`FileCheckParams` schema** (from `contracts/serve.ops.schema.json`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `internal` | `boolean` | no | omitempty |
+| `op` | `string` | no | enum: `create`, `modify`, `delete`, `write`; omitempty |
+| `path` | `string` | yes | — |
+| `root` | `string` | yes | — |
+| `scope` | `object` | no | omitempty; nullable |
+
+**`HostScope` schema** (from `contracts/serve.ops.schema.json`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `allowed_commands` | `string[]` | no | omitempty; nullable |
+| `forbidden_changes` | `string[]` | no | omitempty; nullable |
+| `planned_files` | `string[]` | no | omitempty; nullable |
+| `task_id` | `string` | yes | — |
+| `worktree` | `string` | no | omitempty |
+
+**`PolicyDecision` (`policy.Decision`) schema** (from `contracts/serve.ops.schema.json`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `action` | `string` | yes | enum: `allow`, `warn`, `deny` |
+| `degraded` | `string[]` | no | omitempty; nullable |
+| `demoted` | `string` | no | omitempty |
+| `grant_id` | `string` | no | omitempty |
+| `granted_by` | `string` | no | omitempty |
+| `reason` | `string` | yes | — |
+| `rule` | `string` | yes | — |
+| `severity` | `string` | yes | enum: `hard`, `soft`, `warn`, `none` |
+| `target` | `string` | yes | — |
+| `task_id` | `string` | no | omitempty |
+| `widened` | `string` | no | omitempty |
+<!-- END GENERATED: policy-check-file -->
 
 `root` and `path` are required (`E_BAD_REQUEST` if either is missing). `scope`
 is optional: under the default `host` posture (`PostureHost`), omitting `scope`
@@ -151,14 +333,15 @@ demotion.
 
 ### 3. `policy.check.command` (Command Gate)
 
+<!-- BEGIN GENERATED: policy-check-command -->
 **Request:**
 ```json
 {
   "id": "req-3",
   "op": "policy.check.command",
   "params": {
-    "root": "/abs/repo",
     "command": "git push --force origin main",
+    "root": "/abs/repo",
     "scope": {
       "task_id": "TASK-001"
     }
@@ -173,14 +356,28 @@ demotion.
   "ok": true,
   "result": {
     "action": "deny",
+    "reason": "Force pushes are not allowed.",
     "rule": "command.force_push",
     "severity": "hard",
-    "reason": "Force pushes are not allowed.",
     "target": "git push --force origin main",
     "task_id": "TASK-001"
   }
 }
 ```
+
+**`CommandCheckParams` schema** (from `contracts/serve.ops.schema.json`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `allowed_commands` | `string[]` | no | omitempty; nullable |
+| `command` | `string` | yes | — |
+| `enforce_allowlist` | `boolean` | no | omitempty |
+| `root` | `string` | no | omitempty |
+| `scope` | `object` | no | omitempty; nullable |
+| `secret_gate` | `object` | no | omitempty; nullable |
+
+Returns `PolicyDecision` (see schema table under `policy.check.file`).
+<!-- END GENERATED: policy-check-command -->
 
 `root` is optional for plain commands and required only when the command
 contains a file redirection (omitting `root` on a redirecting command returns

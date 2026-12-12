@@ -53,7 +53,7 @@ func singleLinkFileSystem(root *os.Root, f *os.File, name string) error {
 func singleLinkFileSystemNamed(root *os.Root, f *os.File, name string) (string, error) {
 	fileSystem, err := fileSystemOf(f)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
+		return "", fmt.Errorf("%w: %w", ErrFileSystemUnknown, cannotConfirm(err))
 	}
 	if !singleLinkFileSystemAllowed(runtime.GOOS, fileSystem) {
 		return fileSystem, &UnsupportedFileSystemError{

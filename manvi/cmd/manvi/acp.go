@@ -16,6 +16,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -539,6 +540,68 @@ func (k *acpSink) Emit(ev ui.Event) {
 			"sessionId": k.sessionID,
 			"update":    update,
 		})
+	case ui.KindStepUsage:
+		if ev.NoResponse {
+			return
+		}
+		update := map[string]any{
+			"sessionUpdate":      "usage_update",
+			"scope":              "step",
+			"inputTokens":        ev.InputTokens,
+			"outputTokens":       ev.OutputTokens,
+			"cacheReadTokens":    ev.CacheReadTokens,
+			"cacheWriteTokens":   ev.CacheWriteTokens,
+			"reasoningTokens":    ev.ReasoningTokens,
+			"costNanoUsd":        ev.CostNanoUSD,
+			"settledCostNanoUsd": ev.SettledCostNanoUSD,
+			"unpricedSteps":      ev.UnpricedSteps,
+		}
+		if ev.PricingSource != "" {
+			update["pricingSource"] = ev.PricingSource
+		}
+		if ev.Model != "" {
+			update["model"] = ev.Model
+		}
+		if ev.Agent != "" {
+			update["agent"] = ev.Agent
+		}
+		_ = k.server.sendNotification("session/update", map[string]any{
+			"sessionId": k.sessionID,
+			"update":    update,
+		})
+	case ui.KindUsage:
+		cacheRead := ev.CacheReadTokens
+		cacheWrite := ev.CacheWriteTokens
+		if cacheRead == 0 && cacheWrite == 0 && len(ev.ByModel) > 0 {
+			for _, m := range ev.ByModel {
+				cacheRead += m.CacheReadTokens
+				cacheWrite += m.CacheWriteTokens
+			}
+		}
+		update := map[string]any{
+			"sessionUpdate":      "usage_update",
+			"scope":              "turn",
+			"inputTokens":        ev.InputTokens,
+			"outputTokens":       ev.OutputTokens,
+			"cacheReadTokens":    cacheRead,
+			"cacheWriteTokens":   cacheWrite,
+			"costNanoUsd":        ev.CostNanoUSD,
+			"settledCostNanoUsd": ev.SettledCostNanoUSD,
+			"unpricedSteps":      ev.UnpricedSteps,
+		}
+		if ev.PricingSource != "" {
+			update["pricingSource"] = ev.PricingSource
+		}
+		if ev.Model != "" {
+			update["model"] = ev.Model
+		}
+		if len(ev.ByModel) > 0 {
+			update["byModel"] = ev.ByModel
+		}
+		_ = k.server.sendNotification("session/update", map[string]any{
+			"sessionId": k.sessionID,
+			"update":    update,
+		})
 	}
 }
 
@@ -739,6 +802,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		cfg := env.subAgentConfig(s.reg, pipeline, native, meter, coreOnly)
 		cfg.systemPrompt = systemPrompt
 		cfg.sink = sink
+		cfg.sessionID = sess.id
 		subRunner.attach(cfg)
 	}
 
@@ -759,6 +823,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(s.reg),
+		sessionID:       sess.id,
 		log:             sess.log, tools: pipeline,
 	})
 	if err != nil {
@@ -773,13 +838,29 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		return acpTurnResult{}, fmt.Errorf("%s", env.scrubber.Clean(err.Error()))
 	}
 
+	own := turnUsage(env.provider, env.model, outcome)
+	sink.Emit(usageEvent(own, meter.ByModel()))
+	total := own
+	total.Add(meter.Total())
+
 	return acpTurnResult{
 		StopReason: acpStopReason(outcome),
-		Usage: map[string]any{
-			"inputTokens":  outcome.Usage.InputTokens,
-			"outputTokens": outcome.Usage.OutputTokens,
-		},
+		Usage:      buildACPTurnUsage(env.provider.Name(), env.model, total),
 	}, nil
+}
+
+func buildACPTurnUsage(provider, model string, total devcouncil.SubAgentUsage) map[string]any {
+	return map[string]any{
+		"inputTokens":        total.InputTokens,
+		"outputTokens":       total.OutputTokens,
+		"cacheReadTokens":    total.CacheReadTokens,
+		"cacheWriteTokens":   total.CacheWriteTokens,
+		"costNanoUsd":        total.CostNanoUSD,
+		"settledCostNanoUsd": total.SettledCostNanoUSD,
+		"unpricedSteps":      total.UnpricedSteps,
+		"model":              model,
+		"provider":           provider,
+	}
 }
 
 func acpStopReason(outcome agent.Outcome) string {

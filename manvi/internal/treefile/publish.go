@@ -157,7 +157,7 @@ func Publish(dir *os.Root, name string, data []byte, o PublishOptions) (result e
 				published.OnWrite = true
 				err = &published
 			} else {
-				err = fmt.Errorf("treefile: could not tell whether %s could be read back as a single-link file: %w", name, err)
+				err = fmt.Errorf("treefile: could not tell whether %s could be read back as a single-link file: %w", name, cannotConfirm(err))
 			}
 			return errors.Join(err, f.Close())
 		}
