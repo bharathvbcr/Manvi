@@ -58,7 +58,7 @@ func TestNativeToolSchemasRequireAdditionalPropertiesFalse(t *testing.T) {
 	}
 
 	openObjectsChecked := map[string]bool{
-		"mcp_call_tool.properties.arguments":                       false,
+		"mcp_call_tool.properties.arguments":                      false,
 		"devcouncil_batch.properties.calls.items.properties.args": false,
 	}
 

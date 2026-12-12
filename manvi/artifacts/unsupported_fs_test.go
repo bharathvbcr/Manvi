@@ -346,4 +346,3 @@ func TestJoinedRefusedAndErrNotExistFailsClosed(t *testing.T) {
 		t.Fatalf("Get(missing sidecar) = %+v, %v; want revision 0 and nil error", art, err)
 	}
 }
-

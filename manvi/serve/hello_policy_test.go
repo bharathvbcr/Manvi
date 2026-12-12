@@ -16,14 +16,14 @@ import (
 
 func TestHelloExposesPolicyFlags(t *testing.T) {
 	cases := []struct {
-		name            string
-		opts            Options
-		wantPosture     string
-		wantHardRules   bool
-		wantOrigin      string
-		wantNeighbors   bool
-		wantSameDir     bool
-		wantCmdDefault  string
+		name           string
+		opts           Options
+		wantPosture    string
+		wantHardRules  bool
+		wantOrigin     string
+		wantNeighbors  bool
+		wantSameDir    bool
+		wantCmdDefault string
 	}{
 		{
 			name: "host posture defaults",

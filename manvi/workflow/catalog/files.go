@@ -84,6 +84,7 @@ func readRegular(root *os.Root, name string) ([]byte, error) {
 // readTree is treefile.ReadFile, a variable so a test can inject refused read
 // errors without relying on platform-specific filesystem races.
 var readTree = treefile.ReadFile
+
 func directoryEntries(root *os.Root) ([]os.DirEntry, error) {
 	f, err := root.Open(".")
 	if err != nil {

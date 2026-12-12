@@ -99,7 +99,9 @@ type serverSideReplay struct {
 	window int
 }
 
-func (s serverSideReplay) Name() string { return anthropic.New("http://unused", adaptertest.Secret("k")).Name() }
+func (s serverSideReplay) Name() string {
+	return anthropic.New("http://unused", adaptertest.Secret("k")).Name()
+}
 
 func (s serverSideReplay) Capability(model string) (llm.Capability, bool) {
 	return llm.Capability{

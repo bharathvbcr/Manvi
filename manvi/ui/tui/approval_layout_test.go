@@ -285,8 +285,8 @@ func TestShortPaneRendersCompactPendingApprovalStrip(t *testing.T) {
 // the promoted card paints and completes approvalQuiet.
 func TestPopApprovalGuardsPromotedCardAgainstStrayEsc(t *testing.T) {
 	cases := []struct {
-		name      string
-		retireFn  func(a *App)
+		name     string
+		retireFn func(a *App)
 	}{
 		{
 			name: "dismiss_via_esc",

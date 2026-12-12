@@ -27,11 +27,11 @@ func (r *recordingSubAgentRunner) RunSubAgent(_ context.Context, req SubAgentReq
 }
 
 // TestStructuredDebateSkillLoadsAndExecutesMultiTierReview verifies that:
-// 1. devcouncil_debate is no longer registered in the tool surface,
-// 2. the shipped structured-debate skill is discoverable and loadable on demand
-//    via devcouncil_load_skill (skill_tools.go), and
-// 3. composing devcouncil_invoke_subagent across distinct read-only tiers
-//    executes a multi-tier review and judge verdict cleanly.
+//  1. devcouncil_debate is no longer registered in the tool surface,
+//  2. the shipped structured-debate skill is discoverable and loadable on demand
+//     via devcouncil_load_skill (skill_tools.go), and
+//  3. composing devcouncil_invoke_subagent across distinct read-only tiers
+//     executes a multi-tier review and judge verdict cleanly.
 func TestStructuredDebateSkillLoadsAndExecutesMultiTierReview(t *testing.T) {
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {

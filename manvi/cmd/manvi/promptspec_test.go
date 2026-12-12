@@ -299,8 +299,8 @@ func TestSpecPostTurnPolicyRespectsBoundsAndCannotWidenWritePermissions(t *testi
 		},
 	}
 	files := repoFiles{
-		harness.SpecsDir + "/reviewed.json": string(validSpec.Canonical()),
-		harness.SpecsDir + "/wide-post.json": `{"name":"wide-post","roles":[{"name":"auditor","description":"d","write_exceptions":["write_file"]}],"post_turn":{"max_bounces":1,"review_skill":"structured-debate"}}`,
+		harness.SpecsDir + "/reviewed.json":    string(validSpec.Canonical()),
+		harness.SpecsDir + "/wide-post.json":   `{"name":"wide-post","roles":[{"name":"auditor","description":"d","write_exceptions":["write_file"]}],"post_turn":{"max_bounces":1,"review_skill":"structured-debate"}}`,
 		harness.SpecsDir + "/high-bounce.json": `{"name":"high-bounce","post_turn":{"max_bounces":5}}`,
 	}
 
