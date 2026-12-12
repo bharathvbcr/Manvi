@@ -131,16 +131,8 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 	// bar has to be able to tell the two apart without reading.
 	// It is a word, not a block of colour behind one: a filled chip was the
 	// brightest thing on the screen and said one word.
-	postureStyle := name
-	switch {
-	case st.Posture == "":
-		postureStyle = render.Style{Fg: th.FgSubtle, Bg: bg}
-	case st.Posture == flags.PostureYolo:
-		postureStyle = render.Style{Fg: th.Danger, Bg: bg, Attrs: render.Bold}
-	case flags.DescribePosture(st.Posture).Relaxed:
-		postureStyle = strong
-	}
-	put(0, false, render.Styled(orDash(st.Posture), postureStyle))
+	postureStyle := th.PostureStyle(st.Posture)
+	put(0, false, render.Styled(g.OrDash(st.Posture), postureStyle))
 
 	if st.TaskID != "" {
 		put(2, false, render.Styled(st.TaskID, render.Style{Fg: th.Info, Bg: bg, Attrs: render.Bold}))
@@ -154,7 +146,7 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 		put(10, true, render.Sparkline(spark, render.Style{Fg: th.AccentDim, Bg: bg}))
 	}
 	if st.InputTokens > 0 || st.OutputTokens > 0 {
-		put(5, true, render.Styled(compactCount(st.InputTokens)+"↓ "+compactCount(st.OutputTokens)+"↑", base))
+		put(5, true, render.Styled(compactCount(st.InputTokens)+g.ArrowDown+" "+compactCount(st.OutputTokens)+g.ArrowUp, base))
 	}
 	if st.Grants > 0 {
 		put(1, true, render.Styled(g.Granted+" "+itoa(st.Grants)+" granted",
@@ -383,7 +375,7 @@ func DrawFooter(b *render.Buffer, r render.Rect, th Theme, st Status, ctx Contex
 	if r.Empty() {
 		return
 	}
-	posture := 1 + render.StringWidth(orDash(st.Posture)) + 2
+	posture := 1 + render.StringWidth(th.Glyphs().OrDash(st.Posture)) + 2
 	// The keys leave room for the posture and the model. With the transcript
 	// focused there are eight of them, and given the whole row they left the
 	// status its posture alone, so the model came and went with the focus.
@@ -556,7 +548,7 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 			badge = g.Warn + " "
 			badgeStyle = render.Style{Fg: th.Fg, Bg: tabBg, Attrs: render.Bold}
 		} else if v.Error() != "" {
-			badge = "✕ "
+			badge = g.Block + " "
 			badgeStyle = render.Style{Fg: th.Danger, Bg: tabBg, Attrs: render.Bold}
 		} else if v.Status.Busy {
 			badge = render.Spinner(g.Spinner, tick) + " "
