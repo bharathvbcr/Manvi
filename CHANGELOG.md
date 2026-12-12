@@ -23,6 +23,13 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- `devcouncil_code` no longer withholds every `skeleton` signature: the skeleton
+  report's `file` now names the path its items are judged by (an object that
+  names no path inherits its enclosing object's, evidence objects excepted, and
+  a pathless payload still fails closed). The extended-kind devmap queries also
+  refuse an index that is not ready, a disabled capability, or a snapshot
+  (database or generation) that changed while the query ran.
+
 - Isolated-worktree sub-agents no longer share the parent's artifact store or
   MCP manager: both are re-rooted at the worktree (a refused state directory
   fails the artifact tools closed), the MCP manager is closed with the child,
