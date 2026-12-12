@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -110,7 +111,7 @@ func (c *serveCritic) Judge(ctx context.Context, worktree, prompt string, criter
 	// The role's own placement, prompt and surface, read-only whatever the role
 	// says: the same policy the checkpoint critic runs under.
 	devcouncil.ApplyRole(&req, runtime.def, true)
-	req.SystemPrompt = strings.TrimRight(runtime.def.SystemPrompt, "\n") + "\n\n" + devcouncil.CriterionVerdictInstruction(criteria)
+	req.SystemPrompt, _ = assembleVerifyCriticPrompt(runtime.def.SystemPrompt, criteria)
 	// A verdict goes to the advisor tier. Without a tier the child inherits the
 	// session's model, which is the tier profile bypassed.
 	req.Tier = agents.Route(runtime.def, true, true, 1)
@@ -150,4 +151,19 @@ func buildCriticRuntime(ctx context.Context, reg *flags.Registry) (*criticRuntim
 	}
 	runner.attach(env.subAgentConfig(reg, pipeline, native, &subAgentMeter{}, coreToolsOnly(reg, env.provider.Name())))
 	return &criticRuntime{runner: runner, def: def}, nil
+}
+
+// assembleVerifyCriticPrompt builds the verification critic's system prompt
+// through prompt.Assembler so the role prompt and per-criterion verdict
+// contract are tracked as named, ordered sections rather than concatenated.
+func assembleVerifyCriticPrompt(rolePrompt string, criteria int) (string, prompt.Report) {
+	var sources []prompt.Source
+	if strings.TrimSpace(rolePrompt) != "" {
+		sources = append(sources, prompt.Static("role-prompt", 10, true, rolePrompt))
+	}
+	if instr := devcouncil.CriterionVerdictInstruction(criteria); strings.TrimSpace(instr) != "" {
+		sources = append(sources, prompt.Static("criterion-verdict", 20, true, instr))
+	}
+	text, report, _ := assembleSections(sources, 0)
+	return text, report
 }
