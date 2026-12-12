@@ -736,45 +736,47 @@ func TestFindSecretPathsParityWithOddAndUnicodeNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seed := map[string]string{
-		"README.md":                     "ok",
-		"src/main.go":                   "package main",
-		".git/objects/ab/cdef":          "blob",
-		".git/objects/.env":             "pruned inside .git/objects",
-		".env":                          "secret",
-		".ENV.LOCAL":                    "secret",
-		"sub/.envrc":                    "secret",
-		"app/.aws/credentials":          "secret",
-		"secrets/a.txt":                 "secret",
-		"nested/Credentials/tok.txt":    "secret",
-		"nested/id_r\u017fa":            "unicode long-s orbit -> id_rsa",
-		"\u017fecrets/vault.txt":        "unicode long-s orbit -> secrets/",
-		"certs/cert.\u212aey":           "unicode kelvin orbit -> .key",
-		"odd/we\"ird.key":               "secret",
-		"odd/back\\slash.pem":           "secret",
-		"odd/ключ-ünï.key":              "secret",
-		"odd/tab\there.key":             "secret",
-		"odd/new\nline.pem":             "secret",
-		"ordinary/notes.txt":            "ok",
-		"target_file.txt":               "ok",
-		"target_dir/inside.txt":         "ok",
-		"dir_with_secret_name_as_file":  "ok",
-		"sub/credentials":               "ordinary file named credentials outside .aws",
-		"deep/nested/server.p12":        "secret",
-		"deep/nested/ID_ED25519":        "secret",
-		"deep/nested/.git-credentials":  "secret",
-		"deep/nested/.npmrc":            "secret",
-		"deep/nested/.pypirc":           "secret",
-		"deep/nested/.netrc":            "secret",
-		"deep/nested/ordinary_file.txt": "ok",
+	seedPaths := []string{
+		"README.md",
+		"src/main.go",
+		".git/objects/ab/cdef",
+		".git/objects/.env",
+		".env",
+		".ENV.LOCAL",
+		"sub/.envrc",
+		"app/.aws/credentials",
+		"secrets/a.txt",
+		"nested/Credentials/tok.txt",
+		"nested/id_r\u017fa",     // unicode long-s orbit -> id_rsa
+		"\u017fecrets/vault.txt", // unicode long-s orbit -> secrets/
+		"certs/cert.\u212aey",    // unicode kelvin orbit -> .key
+		"odd/we\"ird.key",
+		"odd/back\\slash.pem",
+		"odd/ключ-ünï.key",
+		"odd/tab\there.key",
+		"odd/new\nline.pem",
+		"ordinary/notes.txt",
+		"target_file.txt",
+		"target_dir/inside.txt",
+		"dir_with_secret_name_as_file",
+		"sub/credentials", // ordinary file named credentials outside .aws
+		"deep/nested/server.p12",
+		"deep/nested/ID_ED25519",
+		"deep/nested/.git-credentials",
+		"deep/nested/.npmrc",
+		"deep/nested/.pypirc",
+		"deep/nested/.netrc",
+		"deep/nested/ordinary_file.txt",
 	}
-	for name := range seed {
+	seed := make(map[string]string, len(seedPaths))
+	for _, name := range seedPaths {
 		// Windows filesystems forbid quotes, backslashes, control characters, and
 		// wildcard/separator characters in filenames; keep the rest of the parity
 		// tree (including Unicode case-fold orbits) active on Windows.
 		if runtime.GOOS == "windows" && strings.ContainsAny(name, "\"\\\t\n*<>|?:") {
-			delete(seed, name)
+			continue
 		}
+		seed[name] = "fixture"
 	}
 	writeTestFiles(t, root, seed)
 
@@ -809,18 +811,19 @@ func TestFindSecretPathsParityWithOddAndUnicodeNames(t *testing.T) {
 				return nil
 			}
 			target, lErr := filepath.EvalSymlinks(path)
-			if lErr != nil {
-				wantFiles[path] = true
-				return nil
-			}
-			info, sErr := os.Stat(target)
-			if sErr != nil {
-				return sErr
-			}
-			if info.IsDir() {
-				wantDirs[target] = true
+			if lErr == nil {
+				info, sErr := os.Stat(target)
+				if sErr != nil {
+					return sErr
+				}
+				if info.IsDir() {
+					wantDirs[target] = true
+				} else {
+					wantFiles[target] = true
+				}
 			} else {
-				wantFiles[target] = true
+				// Dangling symlinks are denied by their own path.
+				wantFiles[path] = true
 			}
 		case d.IsDir():
 			if rel == ".git/objects" {
