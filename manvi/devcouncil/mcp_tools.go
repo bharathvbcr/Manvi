@@ -749,7 +749,7 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		return tools.Errorf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
 	}
 	if cached, ok := r.lookupMCPTool(args.ServerName, args.ToolName); ok {
-		if err := validateMCPArguments(cached.InputSchema, args.Arguments); err != nil {
+		if err := validateMCPArguments(cached.InputSchema, toolArgs); err != nil {
 			return tools.Errorf("invalid arguments for MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
 		}
 	}
