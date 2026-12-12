@@ -813,7 +813,8 @@
   button:focus-visible,
   input:focus-visible,
   select:focus-visible,
-  summary:focus-visible {
+  summary:focus-visible,
+  [tabindex]:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
     box-shadow: 0 0 0 2px var(--paper);
@@ -865,7 +866,7 @@
   /* Cards */
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; margin: 16px 0 32px; }
   .card { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 18px 20px; }
-  .card h4 { margin: 0 0 6px; font-size: 15px; }
+  .card h3, .card h4 { margin: 0 0 6px; font-size: 15px; }
   .card p { margin: 0; font-size: 14px; color: var(--ink-2); }
   .card .tag { font-family: var(--mono); font-size: 11px; color: var(--ink-3); display: block; margin-bottom: 6px; letter-spacing: .08em; text-transform: uppercase; }
 
@@ -1036,6 +1037,7 @@
 <a class="skip-link" href="#main-content">Skip to main content</a>
 
 <div class="wrap">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header class="mast">
     <div class="brand-title">
       <div class="logo-box">
@@ -1411,9 +1413,9 @@
 
     <h3 class="sec">Dependency surfaces</h3>
     <div class="cards">
-      <div class="card"><span class="tag">Go module</span><h4>Small, audited surface</h4><p><code>memguard</code> seals credentials at rest, and the ruleguard DSL is lint-only and excluded from every build. Everything else is the standard library, plus the pinned DevCouncil and Gusset modules.</p></div>
-      <div class="card"><span class="tag">Rust crates</span><h4>Two external families</h4><p><code>rusqlite</code> (bundled) for the store, and ripgrep's engine crates for <code>dc-grep</code>. <code>dc-glob</code> and <code>dc-verify</code> have no external dependencies, and <code>cargo audit</code> runs on every gate.</p></div>
-      <div class="card"><span class="tag">Docs tooling</span><h4>Dev-time only</h4><p>Mermaid diagrams are parsed with the real grammar on node, provisioned by bun from <code>bun.lock</code>, and <code>bun audit</code> checks the lockfile. Nothing here reaches the <code>manvi</code> binary.</p></div>
+      <div class="card"><span class="tag">Go module</span><h3>Small, audited surface</h3><p><code>memguard</code> seals credentials at rest, and the ruleguard DSL is lint-only and excluded from every build. Everything else is the standard library, plus the pinned DevCouncil and Gusset modules.</p></div>
+      <div class="card"><span class="tag">Rust crates</span><h3>Two external families</h3><p><code>rusqlite</code> (bundled) for the store, and ripgrep's engine crates for <code>dc-grep</code>. <code>dc-glob</code> and <code>dc-verify</code> have no external dependencies, and <code>cargo audit</code> runs on every gate.</p></div>
+      <div class="card"><span class="tag">Docs tooling</span><h3>Dev-time only</h3><p>Mermaid diagrams are parsed with the real grammar on node, provisioned by bun from <code>bun.lock</code>, and <code>bun audit</code> checks the lockfile. Nothing here reaches the <code>manvi</code> binary.</p></div>
     </div>
 
     <h3 class="sec">What happens when a component is missing</h3>
