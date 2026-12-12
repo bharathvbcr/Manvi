@@ -748,27 +748,33 @@
         "secret_gate": {
           "type": "object",
           "required": false,
+          "omitempty": true,
           "nullable": true,
           "fields": {
             "engine": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "gate": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "hits_total": {
               "type": "integer",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "reason": {
               "type": "string",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "skipped_total": {
               "type": "integer",
-              "required": false
+              "required": false,
+              "omitempty": true
             },
             "status": {
               "type": "string",
