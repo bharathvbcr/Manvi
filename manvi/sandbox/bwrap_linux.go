@@ -20,3 +20,7 @@ var bwrapLookup = func() (string, error) {
 func wrapWorkspace(spec WorkspaceSpec, argv []string) ([]string, error) {
 	return WrapWithBwrap(spec, argv, bwrapLookup)
 }
+
+func wrapWorkspaceExec(spec WorkspaceSpec, argv []string) (*WrappedCommand, error) {
+	return WrapWithBwrapExec(spec, argv, bwrapLookup)
+}
