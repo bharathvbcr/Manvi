@@ -131,11 +131,7 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 				return *refused
 			}
 		}
-		client, err := survey.Client(ctx, args.ServerName, gated)
-		if err != nil {
-			return annotate(tools.Errorf("accessing MCP server %q: %v", args.ServerName, err), decision)
-		}
-		tList, err := client.ListTools(ctx)
+		tList, err := survey.ListServerTools(ctx, args.ServerName, gated)
 		if err != nil {
 			return annotate(tools.Errorf("listing tools from %q: %v", args.ServerName, err), decision)
 		}
@@ -730,14 +726,10 @@ func (r *Registry) mcpListResources(ctx context.Context, call tools.Call) tools.
 		return *refused
 	}
 
-	// Only now: Client spawns the server process, which is itself the effect
-	// the gate is there to decide about.
-	client, err := mgr.Client(ctx, args.ServerName)
-	if err != nil {
-		return annotate(tools.Errorf("accessing server %s: %v", args.ServerName, err), decision)
-	}
-
-	res, err := client.ListResources(ctx)
+	// Only now: ListResources connects lazily, which spawns the server process
+	// — the effect the gate is there to decide about — and bounds the listing
+	// under the server's configured timeout budget.
+	res, err := mgr.ListResources(ctx, args.ServerName)
 	if err != nil {
 		return annotate(tools.Errorf("listing resources on %s: %v", args.ServerName, err), decision)
 	}
