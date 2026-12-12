@@ -19,6 +19,30 @@ import (
 // definitions in.
 const PromptOverheadTokens = 4096
 
+// PricingSourceManviBudget identifies a usage charge settled authoritatively
+// by Manvi's budget ledger via Prices.Charge.
+const PricingSourceManviBudget = "manvi_budget"
+
+type taskIDContextKey struct{}
+
+// WithTaskID attaches an optional task identifier to ctx so budget.Provider
+// can stamp it on settled usage events without altering llm.Request.
+func WithTaskID(ctx context.Context, taskID string) context.Context {
+	if ctx == nil || taskID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, taskIDContextKey{}, taskID)
+}
+
+// TaskIDFromContext returns the task identifier attached by WithTaskID, if any.
+func TaskIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(taskIDContextKey{}).(string)
+	return id
+}
+
 // MaxTokensReporter is implemented by a provider that fills in an output bound
 // a request left unset. Without it the model's full output ceiling is reserved.
 type MaxTokensReporter interface {
@@ -91,6 +115,9 @@ type Provider struct {
 	Inner      llm.Provider
 	Ledger     *Ledger
 	Authorizer Authorizer
+	// TaskID optionally attributes settled turns to a task identifier when the
+	// request context does not supply one via WithTaskID.
+	TaskID string
 }
 
 func (p *Provider) authorizer() Authorizer {
@@ -207,6 +234,10 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 			}))
 		}
 	}
+	taskID := TaskIDFromContext(ctx)
+	if taskID == "" {
+		taskID = p.TaskID
+	}
 	return &budgetStream{
 		ctx:         ctx,
 		inner:       stream,
@@ -218,6 +249,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 		searches:    limits.searches,
 		auth:        auth,
 		id:          id,
+		taskID:      taskID,
 	}, nil
 }
 
@@ -358,6 +390,7 @@ type budgetStream struct {
 	ledger      *Ledger
 	auth        Authorizer
 	id          uint64
+	taskID      string
 
 	once sync.Once
 	err  error
@@ -428,13 +461,21 @@ func (s *budgetStream) resolve(usage *llm.Usage) error {
 				return
 			}
 		}
-		_, s.err = auth.Settle(s.ctx, SettleRequest{
+		settled, err := auth.Settle(s.ctx, SettleRequest{
 			AttemptID:     s.id,
 			Provider:      s.provider,
 			Model:         s.model,
 			Usage:         *usage,
 			ChargeNanoUSD: charge,
 		})
+		s.err = err
+		if err == nil {
+			usage.SettledCostNanoUSD = settled
+			usage.PricingSource = PricingSourceManviBudget
+			if s.taskID != "" && usage.TaskID == "" {
+				usage.TaskID = s.taskID
+			}
+		}
 	})
 	return s.err
 }

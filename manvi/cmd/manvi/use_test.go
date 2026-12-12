@@ -269,7 +269,9 @@ func TestUseJSONShapeIsTheHostContract(t *testing.T) {
 	want := `{"mode":"cloud","provider":"anthropic","provider_from":"config","user_config":"<CONFIG>","shadowed_by":[],` +
 		`"model":"claude-opus-5-5","model_from":"config",` +
 		`"local":{"base_url":"http://127.0.0.1:8000/v1","base_url_from":"default","model":"","model_from":"default"},` +
-		`"cloud":{"model":"claude-opus-5-5","model_from":"config"},"warnings":[]}` + "\n"
+		`"cloud":{"model":"claude-opus-5-5","model_from":"config"},` +
+		`"bedrock":{"region":"us-east-1","region_from":"default","model":"anthropic.claude-3-7-sonnet-20250219-v1:0","model_from":"default"},` +
+		`"warnings":[]}` + "\n"
 	if got != want {
 		t.Fatalf("--json =\n%s\nwant\n%s", got, want)
 	}
@@ -281,6 +283,20 @@ func TestUseJSONShapeIsTheHostContract(t *testing.T) {
 	}
 	if !strings.Contains(empty, `"mode":"cloud"`) || !strings.Contains(empty, `"provider_from":"default"`) || fresh.read(t) != "" {
 		t.Fatalf("bare status = %s (config %q)", empty, fresh.read(t))
+	}
+}
+
+func TestUseBedrockWritesProviderRegionAndModel(t *testing.T) {
+	h := newUseHarness(t)
+	status := h.status(t, "bedrock", "--region", "us-west-2", "--model", "anthropic.claude-3-7-sonnet-20250219-v1:0")
+	if status.Mode != modeBedrock || status.Provider != "bedrock" {
+		t.Fatalf("mode=%q provider=%q", status.Mode, status.Provider)
+	}
+	if status.Bedrock.Region != "us-west-2" || status.Bedrock.Model != "anthropic.claude-3-7-sonnet-20250219-v1:0" {
+		t.Fatalf("bedrock=%+v", status.Bedrock)
+	}
+	if status.Model != "anthropic.claude-3-7-sonnet-20250219-v1:0" {
+		t.Fatalf("model=%q", status.Model)
 	}
 }
 

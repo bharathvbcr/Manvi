@@ -232,6 +232,26 @@ func Project(e session.Event) []Event {
 		base.CacheReadTokens = data.Usage.CacheReadTokens
 		base.CacheWriteTokens = data.Usage.CacheWriteTokens
 		base.CostNanoUSD = data.CostNanoUSD
+		if data.SettledCostNanoUSD > 0 {
+			base.SettledCostNanoUSD = data.SettledCostNanoUSD
+		} else if data.Usage.SettledCostNanoUSD > 0 {
+			base.SettledCostNanoUSD = data.Usage.SettledCostNanoUSD
+		}
+		if data.PricingSource != "" {
+			base.PricingSource = data.PricingSource
+		} else if data.Usage.PricingSource != "" {
+			base.PricingSource = data.Usage.PricingSource
+		}
+		if data.WebSearchRequests > 0 {
+			base.WebSearchRequests = data.WebSearchRequests
+		} else if data.Usage.WebSearchRequests > 0 {
+			base.WebSearchRequests = data.Usage.WebSearchRequests
+		}
+		if data.TaskID != "" {
+			base.TaskID = data.TaskID
+		} else if data.Usage.TaskID != "" {
+			base.TaskID = data.Usage.TaskID
+		}
 		// The same convention turn.usage uses, so a consumer that knows how to
 		// read one reads the other: a step no table covered is counted, never
 		// folded into a zero charge.

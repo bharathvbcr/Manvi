@@ -252,6 +252,16 @@ type (
 		// CostNanoUSD is the step's charge in billionths of a dollar. It is
 		// meaningful only when Priced is true; an unpriced step is not a free one.
 		CostNanoUSD int64 `json:"cost_nano_usd,omitempty"`
+		// SettledCostNanoUSD is the authoritative charge in nano-USD settled by
+		// Manvi's budget ledger via budget.Prices.Charge.
+		SettledCostNanoUSD int64 `json:"settled_cost_nano_usd,omitempty"`
+		// PricingSource identifies the authoritative pricer ("manvi_budget").
+		PricingSource string `json:"pricing_source,omitempty"`
+		// WebSearchRequests is the number of provider-hosted web searches billed
+		// on this step.
+		WebSearchRequests int `json:"web_search_requests,omitempty"`
+		// TaskID optionally attributes this step's usage to a task identifier.
+		TaskID string `json:"task_id,omitempty"`
 		// Priced says a price table covered this step's usage.
 		Priced bool `json:"priced,omitempty"`
 		// NoResponse says the step ended without a response — an early exit

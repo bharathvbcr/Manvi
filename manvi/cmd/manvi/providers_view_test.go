@@ -46,7 +46,7 @@ func TestProvidersIsATableWithTheRemedyBeneath(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
-	if lines[0] != "providers  1 of 5 ready" {
+	if lines[0] != "providers  1 of 6 ready" {
 		t.Errorf("header = %q, want the count of usable providers", lines[0])
 	}
 	row := func(name string) (int, string) {
@@ -133,7 +133,7 @@ func TestTheFallbackKeyIsReportedOnTheAnthropicRow(t *testing.T) {
 	if strings.Contains(text, key) || strings.Contains(text, fallback) {
 		t.Fatalf("the report disclosed a key:\n%s", text)
 	}
-	if strings.Contains(text, credentials.AnthropicFallback+" ") || !strings.HasPrefix(text, "providers  1 of 5 ready") {
+	if strings.Contains(text, credentials.AnthropicFallback+" ") || !strings.HasPrefix(text, "providers  1 of 6 ready") {
 		t.Fatalf("the fallback was reported as a provider of its own:\n%s", text)
 	}
 	want := "ANTHROPIC_API_KEY · " + plural(len(key), "char") + " · fallback from ANTHROPIC_API_KEY_FALLBACK (" +
@@ -255,7 +255,7 @@ func TestProvidersReportsEmptyModelLocalServerAndActiveDefault(t *testing.T) {
 	}
 	text := out.String()
 	for _, want := range []string{
-		"providers  0 of 5 ready",
+		"providers  0 of 6 ready",
 		"answered but serves no models; pull or load a model",
 		"default provider: anthropic · claude-opus-5-5",
 		"anthropic-account exec",

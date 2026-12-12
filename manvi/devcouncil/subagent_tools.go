@@ -1118,6 +1118,15 @@ type SubAgentUsage struct {
 	// CostNanoUSD is what the child's priced steps cost, each step priced from
 	// its model's own table (budget.Prices) as its response arrived.
 	CostNanoUSD int64 `json:"cost_nano_usd,omitempty"`
+	// SettledCostNanoUSD is the authoritative charge settled by Manvi's budget
+	// ledger via budget.Prices.Charge.
+	SettledCostNanoUSD int64 `json:"settled_cost_nano_usd,omitempty"`
+	// PricingSource identifies the authoritative pricer ("manvi_budget").
+	PricingSource string `json:"pricing_source,omitempty"`
+	// WebSearchRequests is the number of provider-hosted web searches billed.
+	WebSearchRequests int `json:"web_search_requests,omitempty"`
+	// TaskID optionally attributes this usage to a task identifier.
+	TaskID string `json:"task_id,omitempty"`
 	// UnpricedSteps counts the child's steps that could not be priced — a
 	// model with no price table, or usage the table refused. When it is not
 	// zero, CostNanoUSD is a lower bound and must not be read as the bill.
@@ -1133,7 +1142,15 @@ func (u *SubAgentUsage) Add(o SubAgentUsage) {
 	u.ReasoningTokens += o.ReasoningTokens
 	u.CacheReadTokens += o.CacheReadTokens
 	u.CacheWriteTokens += o.CacheWriteTokens
+	u.WebSearchRequests += o.WebSearchRequests
 	u.CostNanoUSD += o.CostNanoUSD
+	u.SettledCostNanoUSD += o.SettledCostNanoUSD
+	if u.PricingSource == "" {
+		u.PricingSource = o.PricingSource
+	}
+	if u.TaskID == "" {
+		u.TaskID = o.TaskID
+	}
 	u.UnpricedSteps += o.UnpricedSteps
 }
 
@@ -1141,7 +1158,7 @@ func (u *SubAgentUsage) Add(o SubAgentUsage) {
 // about its children's cost says nothing rather than reporting zero.
 func (u SubAgentUsage) Any() bool {
 	return u.InputTokens > 0 || u.OutputTokens > 0 || u.ReasoningTokens > 0 || u.CacheReadTokens > 0 ||
-		u.CacheWriteTokens > 0 || u.CostNanoUSD > 0 || u.UnpricedSteps > 0
+		u.CacheWriteTokens > 0 || u.WebSearchRequests > 0 || u.CostNanoUSD > 0 || u.SettledCostNanoUSD > 0 || u.UnpricedSteps > 0
 }
 
 // SubAgentRunner runs one sub-agent turn to completion.

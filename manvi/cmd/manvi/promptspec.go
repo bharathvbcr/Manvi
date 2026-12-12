@@ -96,8 +96,19 @@ func harnessFlagDefs() []flags.Def {
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
 		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set and drops the " +
 			"prompt's line about it. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: bedrockRegionKey, Kind: flags.KindString, Default: "us-east-1", Mutable: flags.HumanOnly,
+		Description: "AWS region for Amazon Bedrock Runtime requests (for example us-east-1 or us-west-2).",
+	}, {
+		Key: bedrockModelKey, Kind: flags.KindString, Default: "anthropic.claude-3-7-sonnet-20250219-v1:0", Mutable: flags.HumanOnly,
+		Description: "Amazon Bedrock model ID or inference profile ID to invoke when llm.provider.default is bedrock.",
 	}}...)
 }
+
+const (
+	bedrockRegionKey = "llm.bedrock.region"
+	bedrockModelKey  = "llm.bedrock.model"
+)
 
 // execContainmentKey names the switch for OS containment of shell and verify
 // commands; see devcouncil.Deps.ExecContainment.
