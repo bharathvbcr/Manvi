@@ -586,7 +586,18 @@ func (r *Registry) listDir(ctx context.Context, call tools.Call) tools.Result {
 	const maxEntries = 500
 
 	if !args.Recursive {
-		dirEntries, err := os.ReadDir(full)
+		rel, contained := containedRelOf(r.deps.Root, full)
+		if !contained {
+			return tools.Errorf("path %q is outside the repository and this tool reads only inside it — "+
+				"this is not an empty result, no listing ran", targetPath)
+		}
+		repoRoot, err := os.OpenRoot(r.deps.Root)
+		if err != nil {
+			return tools.Errorf("reading directory %s: %v", targetPath, err)
+		}
+		defer func() { _ = repoRoot.Close() }()
+
+		dirEntries, err := fs.ReadDir(repoRoot.FS(), rel)
 		if err != nil {
 			return tools.Errorf("reading directory %s: %v", targetPath, err)
 		}
