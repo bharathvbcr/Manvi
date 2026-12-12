@@ -171,9 +171,7 @@ const (
 	// did not parse, and truncation.
 	OpChatSettle = "chat.settle"
 	// OpChatForget drops a conversation's chat state.
-	OpChatForget   = "chat.forget"
-	OpDevmapStatus = "devmap.status"
-	OpDevmapQuery  = "devmap.query"
+	OpChatForget = "chat.forget"
 	// OpScanGaps claims a repository gap scan and answers at once; OpScanGet
 	// reads its proposals and coverage; OpScanCancel stops it.
 	OpScanGaps   = "work.scan.gaps"

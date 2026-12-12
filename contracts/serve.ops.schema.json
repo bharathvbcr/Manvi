@@ -14,8 +14,6 @@
       "serve.cancel"
     ],
     "optional": [
-      "devmap.query",
-      "devmap.status",
       "harness.resolve",
       "pr.cluster",
       "pr.execute",
@@ -243,94 +241,6 @@
               "required": false
             }
           }
-        }
-      }
-    },
-    "DevmapQueryParams": {
-      "type": "object",
-      "required": false,
-      "fields": {
-        "at": {
-          "type": "string",
-          "required": false
-        },
-        "budget": {
-          "type": "integer",
-          "required": false
-        },
-        "content": {
-          "type": "string",
-          "required": false
-        },
-        "depth": {
-          "type": "integer",
-          "required": true
-        },
-        "exact": {
-          "type": "boolean",
-          "required": false
-        },
-        "file": {
-          "type": "string",
-          "required": false
-        },
-        "filter": {
-          "type": "string",
-          "required": false
-        },
-        "kind": {
-          "type": "string",
-          "required": true
-        },
-        "limit": {
-          "type": "integer",
-          "required": false
-        },
-        "min_confidence": {
-          "type": "number",
-          "required": false
-        },
-        "min_rung": {
-          "type": "string",
-          "required": false
-        },
-        "query": {
-          "type": "string",
-          "required": false
-        },
-        "root": {
-          "type": "string",
-          "required": true
-        },
-        "route": {
-          "type": "string",
-          "required": false
-        },
-        "since": {
-          "type": "string",
-          "required": false
-        },
-        "targets": {
-          "type": "array",
-          "required": false,
-          "items": {
-            "type": "string",
-            "required": false
-          }
-        },
-        "to": {
-          "type": "string",
-          "required": false
-        }
-      }
-    },
-    "DevmapStatusParams": {
-      "type": "object",
-      "required": false,
-      "fields": {
-        "root": {
-          "type": "string",
-          "required": true
         }
       }
     },

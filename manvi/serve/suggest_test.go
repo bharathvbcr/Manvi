@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ const suggestTestNow = int64(1_800_000_000)
 
 // suggestFakeStore serves items.list by status, items.get, and evidence.
 type suggestFakeStore struct {
+	mu          sync.Mutex
 	items       []map[string]any // as items.list returns them
 	withLinks   bool             // list cards carry links
 	pageSize    int              // 0 means one page
@@ -29,6 +31,8 @@ type suggestFakeStore struct {
 }
 
 func (f *suggestFakeStore) Workbench(_ context.Context, method string, input json.RawMessage) (json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var in struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
