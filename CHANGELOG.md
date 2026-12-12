@@ -104,6 +104,12 @@ under **Unreleased** in the same commit as the code.
   `MANVI_HARNESS_INIT_ENABLED` is unset). `preparesRepository` now uses
   `helpRequested(args[1:])` so non-leading `-h`/`--help` flags before `--` never
   trigger repository scaffolding on any command.
+- `llm/local`: reuse runtime identity and llama.cpp `/props` probe results
+  across `Adapter.identify`, `Adapter.Survey`, and `Adapter.probeDimensions`,
+  and share a single `GET /health` read across models during `Survey` for
+  unidentified and LM Studio servers. Multi-model `Survey` now issues 1 request
+  for vLLM, 3 for llama.cpp, M + 2 for Ollama, and 5 for MLX or generic
+  servers, while keeping `probeMLX` uncached across separate `Dimensions` calls.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

@@ -171,6 +171,63 @@ const maxProbeBytes = 4 << 20
 // server-specific, so a 404 is the expected answer from the two thirds of
 // servers that are not the one being probed. What must never be silent is the
 // *result*, which carries its own provenance.
+func (a *Adapter) cacheRuntime(rt Runtime, llamaDims Dimensions, hasLlamaDims bool) {
+	a.dimMu.Lock()
+	a.runtime = rt
+	a.llamaDims = llamaDims
+	a.hasLlamaDims = hasLlamaDims
+	a.runtimeAt = a.now()
+	a.dimMu.Unlock()
+}
+
+func (a *Adapter) cachedRuntime() (Runtime, Dimensions, bool, bool) {
+	a.dimMu.Lock()
+	defer a.dimMu.Unlock()
+	if a.runtime == "" || a.now().Sub(a.runtimeAt) >= a.cfg.DiscoveryTTL {
+		return "", Dimensions{}, false, false
+	}
+	return a.runtime, a.llamaDims, a.hasLlamaDims, true
+}
+
+func (a *Adapter) probeDimensionsForRuntime(ctx context.Context, model string, rt Runtime, llamaDims Dimensions, hasLlamaDims bool) Dimensions {
+	declared := a.declaredDimensions()
+	if a.cfg.TrustDeclaredContext || a.cfg.AssumeModelServed {
+		return declared
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, a.cfg.DiscoveryTimeout)
+	defer cancel()
+	log := &probeLog{}
+	ctx = context.WithValue(ctx, probeLogKey{}, log)
+
+	switch rt {
+	case RuntimeVLLM:
+		if d, ok := a.probeVLLM(ctx, model); ok {
+			return believable(d, declared)
+		}
+	case RuntimeLlamaCPP:
+		if hasLlamaDims {
+			return believable(llamaDims, declared)
+		}
+		if d, ok := a.probeLlamaCPP(ctx); ok {
+			a.cacheRuntime(RuntimeLlamaCPP, d, true)
+			return believable(d, declared)
+		}
+	case RuntimeOllama:
+		if d, ok := a.probeOllama(ctx, model); ok {
+			return believable(d, declared)
+		}
+	case RuntimeLMStudio, RuntimeUnidentified:
+		if d, ok := a.probeMLX(ctx, model); ok {
+			return believable(d, declared)
+		}
+	}
+	if log.failed.Load() {
+		declared.ProbeFailed = true
+	}
+	return declared
+}
+
 func (a *Adapter) probeDimensions(ctx context.Context, model string) Dimensions {
 	declared := a.declaredDimensions()
 
@@ -179,6 +236,10 @@ func (a *Adapter) probeDimensions(ctx context.Context, model string) Dimensions 
 	// trusting the declaration here too.
 	if a.cfg.TrustDeclaredContext || a.cfg.AssumeModelServed {
 		return declared
+	}
+
+	if rt, llamaDims, hasLlamaDims, ok := a.cachedRuntime(); ok {
+		return a.probeDimensionsForRuntime(ctx, model, rt, llamaDims, hasLlamaDims)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.DiscoveryTimeout)
@@ -191,14 +252,22 @@ func (a *Adapter) probeDimensions(ctx context.Context, model string) Dimensions 
 	// server's expense, so the run ends there and says so. The first probe reads
 	// the model listing, whose failure may be a cached one from an earlier call
 	// and says nothing about the native endpoints, so it does not end the run.
-	probes := []func() (Dimensions, bool){
-		func() (Dimensions, bool) { return a.probeVLLM(ctx, model) },
-		func() (Dimensions, bool) { return a.probeOllama(ctx, model) },
-		func() (Dimensions, bool) { return a.probeLlamaCPP(ctx) },
-		func() (Dimensions, bool) { return a.probeMLX(ctx, model) },
+	probes := []struct {
+		rt    Runtime
+		probe func() (Dimensions, bool)
+	}{
+		{RuntimeVLLM, func() (Dimensions, bool) { return a.probeVLLM(ctx, model) }},
+		{RuntimeOllama, func() (Dimensions, bool) { return a.probeOllama(ctx, model) }},
+		{RuntimeLlamaCPP, func() (Dimensions, bool) { return a.probeLlamaCPP(ctx) }},
+		{RuntimeUnidentified, func() (Dimensions, bool) { return a.probeMLX(ctx, model) }},
 	}
-	for i, probe := range probes {
-		if d, ok := probe(); ok {
+	for i, p := range probes {
+		if d, ok := p.probe(); ok {
+			if p.rt == RuntimeLlamaCPP {
+				a.cacheRuntime(RuntimeLlamaCPP, d, true)
+			} else {
+				a.cacheRuntime(p.rt, Dimensions{}, false)
+			}
 			return believable(d, declared)
 		}
 		if i > 0 && log.failed.Load() {
@@ -457,19 +526,23 @@ type mlxHealth struct {
 // model resident at the moment it is asked, and this server swaps models on
 // demand — a cached answer would go stale exactly when it matters. The request
 // is a localhost GET against a server the harness is already talking to.
-func (a *Adapter) probeMLX(ctx context.Context, model string) (Dimensions, bool) {
+func (a *Adapter) fetchMLXHealth(ctx context.Context) (mlxHealth, bool) {
 	base, ok := a.nativeRoot()
 	if !ok {
-		return Dimensions{}, false
+		return mlxHealth{}, false
 	}
 	body, err := a.getBoundedAbsolute(ctx, base+"/health")
 	if err != nil {
-		return Dimensions{}, false
+		return mlxHealth{}, false
 	}
 	var health mlxHealth
 	if json.Unmarshal(body, &health) != nil {
-		return Dimensions{}, false
+		return mlxHealth{}, false
 	}
+	return health, true
+}
+
+func mlxDimensionsFromHealth(health mlxHealth, model string) (Dimensions, bool) {
 	if health.LoadedModel == "" || health.LoadedModel != model {
 		return Dimensions{}, false
 	}
@@ -481,6 +554,14 @@ func (a *Adapter) probeMLX(ctx context.Context, model string) (Dimensions, bool)
 		return Dimensions{}, false
 	}
 	return Dimensions{ContextWindow: window, Source: SourceMLX}, true
+}
+
+func (a *Adapter) probeMLX(ctx context.Context, model string) (Dimensions, bool) {
+	health, ok := a.fetchMLXHealth(ctx)
+	if !ok {
+		return Dimensions{}, false
+	}
+	return mlxDimensionsFromHealth(health, model)
 }
 
 // nativeRoot strips the OpenAI-compatible suffix to reach a server's own API.
