@@ -110,6 +110,14 @@ under **Unreleased** in the same commit as the code.
   unidentified and LM Studio servers. Multi-model `Survey` now issues 1 request
   for vLLM, 3 for llama.cpp, M + 2 for Ollama, and 5 for MLX or generic
   servers, while keeping `probeMLX` uncached across separate `Dimensions` calls.
+- TUI session persistence: `harnessHost.persist` now enqueues turn saves onto a
+  per-session asynchronous coalescing worker instead of blocking interactive
+  turn completion on disk `fsync`. Rapid consecutive turns coalesce into at most
+  one follow-up `Store.Save`, clean TUI exit, tab close, and panic recovery
+  flush queued saves synchronously via `harnessHost.Flush()`, and background
+  save errors surface on the session sink as `ui.KindNotice` events.
+  `session.Store` now uses per-session locks so concurrent TUI tabs persist in
+  parallel. Headless `manvi run` continues to save synchronously on exit.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

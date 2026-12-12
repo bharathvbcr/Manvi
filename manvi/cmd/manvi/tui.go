@@ -88,6 +88,10 @@ func runTUI(reg *flags.Registry, args []string) error {
 
 	runErr := runner.Run(ctx)
 
+	// Drain all queued and in-flight session saves before releasing leases and
+	// exiting so clean shutdown never drops the latest turn.
+	host.Flush()
+
 	// Sessions hold leases. A lease that outlives the process is a task no
 	// other builder can take until its TTL lapses, so releasing is not
 	// best-effort cleanup — it is the last required step, and it runs on a
@@ -262,15 +266,147 @@ type tuiSession struct {
 	fallbacks map[agents.Tier]agents.TierSpec
 }
 
-// persist writes a session's log to the same store the headless face resumes
-// from.
+type saveRequest struct {
+	sessionID string
+	storeID   string
+	log       *session.Log
+	store     *session.Store
+}
+
+// sessionSaver serialises and coalesces background saves for one TUI session.
 //
-// Called at the end of every turn rather than at shutdown, because a face whose
-// durability depends on exiting cleanly is not durable: the case that loses the
-// work is the crash, the kill and the closed laptop, and none of them run a
-// shutdown hook. Writing per turn also matches what the store is built for —
-// checksummed generations, an atomic link, and the oldest whole turns dropped
-// at the size bound.
+// It holds a bounded single-slot pending request: if one or more turns finish
+// while a previous Store.Save is still in flight, they coalesce into one
+// follow-up Store.Save that persists the latest log state after the in-flight
+// save completes. The worker goroutine exits once the queue drains so idle
+// sessions do not retain goroutines.
+type sessionSaver struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	pending *saveRequest
+	running bool
+	active  bool
+}
+
+func (w *sessionSaver) enqueue(h *harnessHost, req saveRequest) {
+	w.mu.Lock()
+	w.pending = &req
+	if !w.active {
+		w.active = true
+		go w.run(h)
+	}
+	w.mu.Unlock()
+}
+
+func (w *sessionSaver) run(h *harnessHost) {
+	for {
+		w.mu.Lock()
+		if w.pending == nil {
+			w.active = false
+			w.running = false
+			if w.cond != nil {
+				w.cond.Broadcast()
+			}
+			w.mu.Unlock()
+			return
+		}
+		req := *w.pending
+		w.pending = nil
+		w.running = true
+		w.mu.Unlock()
+
+		// Runs outside w.mu, h.saveMu, and h.mu so interactive turns and other
+		// sessions never block on disk fsync.
+		if err := h.execSave(req); err != nil {
+			h.reportPersistError(req.sessionID, err)
+		}
+	}
+}
+
+func (w *sessionSaver) flush() {
+	w.mu.Lock()
+	if w.cond == nil {
+		w.cond = sync.NewCond(&w.mu)
+	}
+	for w.active || w.pending != nil || w.running {
+		w.cond.Wait()
+	}
+	w.mu.Unlock()
+}
+
+func (h *harnessHost) sessionSaver(storeID string) *sessionSaver {
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	if h.saves == nil {
+		h.saves = map[string]*sessionSaver{}
+	}
+	w := h.saves[storeID]
+	if w == nil {
+		w = &sessionSaver{}
+		h.saves[storeID] = w
+	}
+	return w
+}
+
+func (h *harnessHost) execSave(req saveRequest) error {
+	if h.saveSession != nil {
+		_, err := h.saveSession(req.store, req.storeID, req.log)
+		return err
+	}
+	_, err := req.store.Save(req.storeID, req.log)
+	return err
+}
+
+func (h *harnessHost) reportPersistError(sessionID string, err error) {
+	if err == nil {
+		return
+	}
+	// Reported, never silent. A session that is not being written to disk
+	// looks exactly like one that is, right up to the moment someone needs
+	// it back.
+	h.sinkFor(sessionID).Emit(ui.Event{
+		Kind: ui.KindNotice, At: time.Now().UTC(),
+		Text: "this session is not being saved: " + err.Error(),
+	})
+}
+
+// Flush blocks until every in-flight and queued background session save has
+// finished. Called on clean TUI shutdown and during panic recovery so queued
+// turns are durable before exit.
+func (h *harnessHost) Flush() {
+	h.saveMu.Lock()
+	savers := make([]*sessionSaver, 0, len(h.saves))
+	for _, w := range h.saves {
+		savers = append(savers, w)
+	}
+	h.saveMu.Unlock()
+	for _, w := range savers {
+		w.flush()
+	}
+}
+
+func (h *harnessHost) flushSession(s *tuiSession) {
+	if s == nil || s.storeID == "" {
+		return
+	}
+	h.saveMu.Lock()
+	w := h.saves[s.storeID]
+	h.saveMu.Unlock()
+	if w != nil {
+		w.flush()
+	}
+}
+
+// persist schedules a session's log to be written to the same store the
+// headless face resumes from.
+//
+// Called at the end of every turn, it hands the save to the session's
+// background coalescing worker rather than blocking the interactive prompt on
+// disk fsync. Rapid consecutive turns coalesce into at most one follow-up save
+// behind an in-flight write, and clean TUI shutdown and panic recovery call
+// Flush to drain all queued writes synchronously. A hard kill (SIGKILL) or
+// sudden power loss before the background worker finishes writeNew can lose
+// the most recent turn.
 func (h *harnessHost) persist(s *tuiSession) error {
 	if s == nil || s.log == nil {
 		return nil
@@ -281,9 +417,13 @@ func (h *harnessHost) persist(s *tuiSession) error {
 		// being replaced.
 		return errors.New("this session has no durable identifier")
 	}
-	if _, err := h.sessionStore().Save(s.storeID, s.log); err != nil {
-		return err
-	}
+	store := h.sessionStore()
+	h.sessionSaver(s.storeID).enqueue(h, saveRequest{
+		sessionID: s.id,
+		storeID:   s.storeID,
+		log:       s.log,
+		store:     store,
+	})
 	return nil
 }
 
@@ -367,6 +507,15 @@ type harnessHost struct {
 	storeMu  sync.Mutex
 	store    *session.Store
 	storeDir string
+
+	// saves coordinates per-session asynchronous coalesced persistence, keyed
+	// by tuiSession.storeID. saveMu guards only map lookup/creation and is
+	// never held while calling Store.Save or waiting in Flush.
+	saveMu sync.Mutex
+	saves  map[string]*sessionSaver
+	// saveSession is injected in tests to observe or gate background saves;
+	// nil calls store.Save directly.
+	saveSession func(store *session.Store, storeID string, log *session.Log) (session.SaveReport, error)
 }
 
 // sessionStore returns this process's session store for the current state
@@ -570,7 +719,7 @@ func (h *harnessHost) describeModel(provider string) (label, unresolved string) 
 	return model, ""
 }
 
-// CloseSession releases whatever the session held.
+// CloseSession flushes any pending save and releases whatever the session held.
 func (h *harnessHost) CloseSession(ctx context.Context, id string) error {
 	h.mu.Lock()
 	s := h.sessions[id]
@@ -579,6 +728,7 @@ func (h *harnessHost) CloseSession(ctx context.Context, id string) error {
 	if s == nil {
 		return nil
 	}
+	h.flushSession(s)
 	return s.release(ctx)
 }
 
@@ -1196,11 +1346,12 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	}
 	// A panic in the turn is recovered by the runner and reported as an error,
 	// which leaves the terminal intact; it must not also lose the log. The log
-	// is persisted here on the way past and the panic carried on to that
-	// recover.
+	// is enqueued and flushed synchronously here on the way past and the panic
+	// carried on to that recover.
 	defer func() {
 		if rec := recover(); rec != nil {
 			_ = h.persist(s)
+			h.Flush()
 			panic(rec)
 		}
 	}()
