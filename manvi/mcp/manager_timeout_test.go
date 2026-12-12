@@ -344,28 +344,68 @@ func TestManagerShorterParentDeadlineCancelsBeforeServerTimeout(t *testing.T) {
 	}
 }
 
-func TestDirectClientCallHonorsExplicitLongerDeadline(t *testing.T) {
+// TestLongerCallerDeadlineIsCappedByServerTimeout pins the per-call ceiling:
+// a caller deadline longer than the server's Timeout never extends a call. A
+// direct Client.CallTool is cut off at the ceiling, and Manager.CallTool (the
+// path PR #134 budgets) does the same and says the server timed out rather than
+// blaming the caller's context.
+func TestLongerCallerDeadlineIsCappedByServerTimeout(t *testing.T) {
 	stub := buildTimeoutStub(t)
-	client, err := NewClient(ServerConfig{
+	cfg := ServerConfig{
 		Name:    "delayed",
 		Command: stub,
 		Args:    []string{"delayed"},
 		Timeout: 50 * time.Millisecond,
+	}
+
+	// The server takes 150ms (> 50ms cfg.Timeout); the caller allows 2s.
+	t.Run("direct client", func(t *testing.T) {
+		client, err := NewClient(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		_, err = client.CallTool(ctx, "slow_op", map[string]any{})
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("direct Client.CallTool err = %v, want context.DeadlineExceeded from the 50ms ceiling", err)
+		}
+		if elapsed >= 1500*time.Millisecond {
+			t.Errorf("direct Client.CallTool took %s; the 50ms ceiling must cap the 2s caller deadline", elapsed)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
 
-	// Server takes 150ms (> 50ms cfg.Timeout), but direct caller sets a 2s deadline.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	t.Run("manager", func(t *testing.T) {
+		m := NewManager(t.TempDir())
+		if err := m.RegisterServer(cfg); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.CloseAll)
 
-	res, err := client.CallTool(ctx, "slow_op", map[string]any{})
-	if err != nil {
-		t.Fatalf("direct Client.CallTool with explicit 2s deadline failed: %v", err)
-	}
-	if len(res.Content) == 0 || res.Content[0].Text != "completed" {
-		t.Errorf("unexpected tool result: %+v", res)
-	}
+		// Connect first so cold startup does not count against the budget.
+		if _, err := m.Client(context.Background(), "delayed"); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		_, err := m.CallTool(ctx, "delayed", "slow_op", map[string]any{})
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Manager.CallTool err = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "timed out after 50ms") {
+			t.Errorf("expected server timeout annotation in error, got %q", err.Error())
+		}
+		if elapsed >= 1500*time.Millisecond {
+			t.Errorf("Manager.CallTool took %s; the 50ms budget must cap the 2s caller deadline", elapsed)
+		}
+	})
 }
