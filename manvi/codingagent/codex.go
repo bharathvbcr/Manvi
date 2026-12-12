@@ -211,6 +211,12 @@ type Event struct {
 	// awaiting a person.
 	CancelledID string
 	Tools       []Tool
+	// CostUSD carries the provider-reported cumulative turn cost in US dollars
+	// when reported on a completion frame (e.g. Claude Code's total_cost_usd).
+	CostUSD float64
+	// TruncatedBySteps reports that the provider terminated the turn because it
+	// hit its step/turn ceiling (e.g. Claude Code's error_max_turns).
+	TruncatedBySteps bool
 }
 
 // ErrCallbackWithdrawn is returned for an answer to a callback the provider

@@ -113,6 +113,19 @@ var contractTypes = map[string]reflect.Type{
 	// The host-only one-shot completion: work.assist.complete.
 	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
 	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
+	// Shared budget pool and Mavi session ops.
+	"BudgetRegisterParams": reflect.TypeFor[BudgetRegisterParams](),
+	"BudgetStatusParams":   reflect.TypeFor[BudgetStatusParams](),
+	"BudgetRecordParams":   reflect.TypeFor[BudgetRecordParams](),
+	"BudgetReleaseParams":  reflect.TypeFor[BudgetReleaseParams](),
+	"BudgetGroupStatus":    reflect.TypeFor[BudgetGroupStatus](),
+	"MaviStartParams":      reflect.TypeFor[MaviStartParams](),
+	"MaviStartResult":      reflect.TypeFor[MaviStartResult](),
+	"MaviSendParams":       reflect.TypeFor[MaviSendParams](),
+	"MaviPollParams":       reflect.TypeFor[MaviPollParams](),
+	"MaviPollResult":       reflect.TypeFor[MaviPollResult](),
+	"MaviAnswerParams":     reflect.TypeFor[MaviAnswerParams](),
+	"MaviControlParams":    reflect.TypeFor[MaviControlParams](),
 	// The PR orchestration plane: pr.sync, pr.cluster, pr.plan, pr.execute.
 	"PRSyncParams":    reflect.TypeFor[PRSyncParams](),
 	"PRClusterParams": reflect.TypeFor[PRClusterParams](),
@@ -147,6 +160,16 @@ var contractOperations = map[string]contractOpSpec{
 	OpGovernanceStatus:           {Params: "GovernanceStatusParams", Result: "GovernanceSummary"},
 	OpPolicyBundleVerifyAndApply: {Params: "PolicyBundleVerifyAndApplyParams", Result: "PolicyBundleApplyResult"},
 	// Go-owned optional ops (30).
+	OpBudgetRegister:                  {Params: "BudgetRegisterParams", Result: "BudgetGroupStatus"},
+	OpBudgetStatus:                    {Params: "BudgetStatusParams", Result: "BudgetGroupStatus"},
+	OpBudgetRecord:                    {Params: "BudgetRecordParams", Result: "BudgetGroupStatus"},
+	OpBudgetRelease:                   {Params: "BudgetReleaseParams", Result: "OKResult"},
+	OpMaviStart:                       {Params: "MaviStartParams", Result: "MaviStartResult"},
+	OpMaviSend:                        {Params: "MaviSendParams", Result: "OKResult"},
+	OpMaviPoll:                        {Params: "MaviPollParams", Result: "MaviPollResult"},
+	OpMaviAnswer:                      {Params: "MaviAnswerParams", Result: "OKResult"},
+	OpMaviInterrupt:                   {Params: "MaviControlParams", Result: "OKResult"},
+	OpMaviStop:                        {Params: "MaviControlParams", Result: "OKResult"},
 	OpDevmapStatus:                    {Params: "DevmapStatusParams", Result: "DevmapStatusResult"},
 	OpDevmapQuery:                     {Params: "DevmapQueryParams", Result: "DevmapQueryResult"},
 	OpHarnessResolve:                  {Params: "HarnessResolveParams", Result: "HarnessResolveResult"},
@@ -758,6 +781,55 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 		{"ServeStopAllResult", "pending", true},
 		{"ServeTakeoverResult", "controller", true},
 		{"ServeTakeoverResult", "took_over", true},
+	} {
+		typ := committed.Types[c.typ]
+		if typ == nil || typ.Fields[c.field] == nil {
+			t.Errorf("%s.%s is not in the committed contract", c.typ, c.field)
+		} else if typ.Fields[c.field].Required != c.required {
+			t.Errorf("%s.%s required = %t, want %t", c.typ, c.field, typ.Fields[c.field].Required, c.required)
+		}
+	}
+}
+
+func TestServeContractDeclaresSupervisorAndBudgetPoolAdditively(t *testing.T) {
+	raw, err := os.ReadFile(contractPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed serveContract
+	if err := json.Unmarshal(raw, &committed); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{
+		OpBudgetRegister, OpBudgetStatus, OpBudgetRecord, OpBudgetRelease,
+		OpMaviStart, OpMaviSend, OpMaviPoll, OpMaviAnswer, OpMaviInterrupt, OpMaviStop,
+	} {
+		if !slices.Contains(committed.Ops.Optional, op) || slices.Contains(committed.Ops.Always, op) {
+			t.Errorf("%s must be under ops.optional and not ops.always in the committed contract", op)
+		}
+	}
+	for _, c := range []struct {
+		typ, field string
+		required   bool
+	}{
+		{"HelloResult", "managed_capabilities", false},
+		{"ManagedPrepareParams", "max_turns", false},
+		{"ManagedPrepareParams", "max_budget_usd", false},
+		{"ManagedPrepareParams", "stall_limit", false},
+		{"ManagedPrepareParams", "budget_group", false},
+		{"ManagedContinueResult", "stalled", false},
+		{"ManagedContinueResult", "no_progress_steps", false},
+		{"ManagedContinueResult", "repeated", false},
+		{"ManagedContinueResult", "truncated_by_steps", false},
+		{"ManagedContinueResult", "cost_usd", false},
+		{"ManagedContinueResult", "budget_exceeded", false},
+		{"BudgetRegisterParams", "group_id", true},
+		{"BudgetRegisterParams", "max_budget_usd", true},
+		{"BudgetGroupStatus", "group_id", true},
+		{"BudgetGroupStatus", "max_budget_usd", true},
+		{"BudgetGroupStatus", "spent_usd", true},
+		{"BudgetGroupStatus", "remaining_usd", true},
+		{"BudgetGroupStatus", "exhausted", true},
 	} {
 		typ := committed.Types[c.typ]
 		if typ == nil || typ.Fields[c.field] == nil {

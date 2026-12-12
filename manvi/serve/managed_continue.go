@@ -136,6 +136,21 @@ type ManagedContinueResult struct {
 	MaxTurns int `json:"max_turns"`
 	// IdleDeadline is when a parked run ends if nothing arrives, in Unix seconds.
 	IdleDeadline int64 `json:"idle_deadline,omitempty"`
+	// Stalled reports that Manvi's progress-aware supervisor halted the session
+	// after consecutive no-progress steps or repeated identical calls.
+	Stalled bool `json:"stalled,omitempty"`
+	// NoProgressSteps is the number of tool-running steps that produced no
+	// observable progress during the run.
+	NoProgressSteps int `json:"no_progress_steps,omitempty"`
+	// Repeated reports that Manvi's repeat tracker tripped on identical calls.
+	Repeated bool `json:"repeated,omitempty"`
+	// TruncatedBySteps reports that the run hit its configured max_turns ceiling.
+	TruncatedBySteps bool `json:"truncated_by_steps,omitempty"`
+	// CostUSD is the cumulative provider-reported dollar spend for this run.
+	CostUSD float64 `json:"cost_usd,omitempty"`
+	// BudgetExceeded reports that the run or its shared budget group reached
+	// its configured max_budget_usd ceiling.
+	BudgetExceeded bool `json:"budget_exceeded,omitempty"`
 }
 
 func continueUnsupported(format string, args ...any) *Error {
@@ -321,6 +336,19 @@ func (r *ManagedRunner) Continue(ctx context.Context, raw json.RawMessage) (Mana
 	return r.claimContinuation(ctx, job, in.RequestID, message, hex.EncodeToString(digest[:]), in.QueueIfBusy)
 }
 
+func (j *managedJob) applyTelemetry(res *ManagedContinueResult) {
+	if j == nil || j.supervisor == nil || res == nil {
+		return
+	}
+	snap := j.supervisor.Snapshot()
+	res.Stalled = snap.Stalled
+	res.NoProgressSteps = snap.NoProgressSteps
+	res.Repeated = snap.Repeated
+	res.TruncatedBySteps = snap.TruncatedBySteps
+	res.CostUSD = snap.CostUSD
+	res.BudgetExceeded = snap.BudgetExceeded
+}
+
 func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -345,6 +373,7 @@ func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
 	default:
 		res.State = "running"
 	}
+	j.applyTelemetry(&res)
 	return res, nil
 }
 
@@ -387,19 +416,29 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 		effectiveTurns = 1
 	}
 	var refusal *Error
-	switch {
-	case c.unresolved:
-		refusal = &Error{Code: ErrContinueUnresolved, Message: "an earlier follow-up's delivery is unresolved, so no further follow-up is sent"}
-	case c.ended:
-		refusal = runEnded("the managed run no longer takes follow-ups")
-	case effectiveTurns+len(c.queued) >= 1+c.max:
-		// Before the in-flight check: a run on its last turn (or whose queued
-		// follow-ups already fill every remaining slot) has no turn left.
-		refusal = &Error{Code: ErrContinueLimit, Message: fmt.Sprintf("the run took all %d turns it was prepared for and ends when the last one completes", 1+c.max)}
-	case !c.parked && !queueIfBusy:
-		refusal = &Error{Code: ErrTurnInFlight, Message: "a turn is still in flight; read the run's state and send the follow-up when it is parked", Retryable: true}
-	case c.parked && !c.last.IsZero() && now.Sub(c.last) < continueMinInterval:
-		refusal = &Error{Code: ErrContinueRate, Message: fmt.Sprintf("follow-ups of one run are at least %s apart", continueMinInterval), Retryable: true}
+	if job.budgetGroup != "" {
+		if berr := r.budgetPool().CheckAdmission(job.budgetGroup); berr != nil {
+			refusal = berr
+		}
+	}
+	if refusal == nil && job.supervisor != nil && job.supervisor.Snapshot().BudgetExceeded {
+		refusal = budgetExceeded("the managed run exceeded its configured dollar budget")
+	}
+	if refusal == nil {
+		switch {
+		case c.unresolved:
+			refusal = &Error{Code: ErrContinueUnresolved, Message: "an earlier follow-up's delivery is unresolved, so no further follow-up is sent"}
+		case c.ended:
+			refusal = runEnded("the managed run no longer takes follow-ups")
+		case effectiveTurns+len(c.queued) >= 1+c.max:
+			// Before the in-flight check: a run on its last turn (or whose queued
+			// follow-ups already fill every remaining slot) has no turn left.
+			refusal = &Error{Code: ErrContinueLimit, Message: fmt.Sprintf("the run took all %d turns it was prepared for and ends when the last one completes", 1+c.max)}
+		case !c.parked && !queueIfBusy:
+			refusal = &Error{Code: ErrTurnInFlight, Message: "a turn is still in flight; read the run's state and send the follow-up when it is parked", Retryable: true}
+		case c.parked && !c.last.IsZero() && now.Sub(c.last) < continueMinInterval:
+			refusal = &Error{Code: ErrContinueRate, Message: fmt.Sprintf("follow-ups of one run are at least %s apart", continueMinInterval), Retryable: true}
+		}
 	}
 	if refusal != nil {
 		job.mu.Unlock()
@@ -434,7 +473,9 @@ func (j *managedJob) awaitReceipt(ctx context.Context, requestID string, rc *con
 		}
 		j.mu.Lock()
 		defer j.mu.Unlock()
-		return ManagedContinueResult{State: "delivered", RequestID: requestID, Turn: rc.turn, MaxTurns: 1 + j.cont.max}, nil
+		res := ManagedContinueResult{State: "delivered", RequestID: requestID, Turn: rc.turn, MaxTurns: 1 + j.cont.max}
+		j.applyTelemetry(&res)
+		return res, nil
 	case <-ctx.Done():
 		return ManagedContinueResult{}, &Error{Code: ErrContinuePending, Retryable: true,
 			Message: fmt.Sprintf("the outcome of follow-up %q is not known yet; ask again with the same request_id, which never sends it twice", requestID)}
