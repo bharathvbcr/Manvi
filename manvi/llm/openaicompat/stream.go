@@ -637,7 +637,7 @@ func (s *stream) hasExplicitIndex(acc *callAccumulator) bool {
 // JSON repair and classify truncated tool calls as cut by the output limit
 // while preserving the wire's raw stopReason on Response.StopReason.
 func (s *stream) effectiveStopReason() llm.StopReason {
-	if s.stopReason == llm.StopMaxTokens || (s.maxTokensApplied > 0 && s.usage.OutputTokens >= s.maxTokensApplied) {
+	if llm.HitOutputCap(s.stopReason, s.usage.OutputTokens, s.maxTokensApplied) {
 		return llm.StopMaxTokens
 	}
 	return s.stopReason

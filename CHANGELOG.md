@@ -23,6 +23,11 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- `serve` assist and enhancement results no longer trust a raw `stop` at the
+  output cap: an answer that used its whole output bound is flagged truncated
+  (and refused where truncation is not allowed), the same rule the OpenAI-
+  compatible stream uses, now shared as `llm.HitOutputCap`.
+
 - A cancelled request no longer keeps serving a stream it already buffered. The
   transport rechecks the context after the accept callback (so a cancelled
   attempt is not recorded as accepted), `transport.SSE` can be bound to a

@@ -200,7 +200,7 @@ func slicesContains(items []string, want string) bool {
 }
 
 func TestEnhancementInferenceRejectsIncompleteAndUnboundedStreams(t *testing.T) {
-	for _, name := range []string{"valid", "unknown model", "wrong provider", "small context", "oversize source", "provider failure", "not served", "nil stream", "tool call", "byte flood", "event flood", "truncated", "missing bound", "excessive bound", "close failure", "malformed JSON"} {
+	for _, name := range []string{"valid", "unknown model", "wrong provider", "small context", "oversize source", "provider failure", "not served", "nil stream", "tool call", "byte flood", "event flood", "truncated", "capped under a normal stop", "missing bound", "excessive bound", "close failure", "malformed JSON"} {
 		t.Run(name, func(t *testing.T) {
 			record := enhancementSource(t, "fix E42", "keep details", "title")
 			stream := &enhancementTestStream{response: llm.Response{StopReason: llm.StopEndTurn, MaxTokensApplied: 8192,
@@ -245,6 +245,8 @@ func TestEnhancementInferenceRejectsIncompleteAndUnboundedStreams(t *testing.T) 
 				stream.next = func() (llm.Chunk, error) { return llm.Chunk{Kind: llm.ChunkReasoning}, nil }
 			case "truncated":
 				stream.response.StopReason = llm.StopMaxTokens
+			case "capped under a normal stop":
+				stream.response.Usage.OutputTokens = 8192
 			case "missing bound":
 				stream.response.MaxTokensApplied = 0
 			case "excessive bound":
