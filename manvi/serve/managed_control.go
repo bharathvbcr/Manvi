@@ -39,8 +39,10 @@ func (r *ManagedRunner) ActiveCount() int {
 	if r == nil {
 		return 0
 	}
+	now := r.currentTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.sweepFollowsLocked(now)
 	n := 0
 	for _, j := range r.jobs {
 		select {
@@ -60,6 +62,65 @@ func (r *ManagedRunner) ActiveCount() int {
 		}
 	}
 	return n
+}
+
+// ArmedFollowIDs returns the run IDs with an active armed follow-up, in sorted
+// order. Returns nil when none are armed.
+func (r *ManagedRunner) ArmedFollowIDs() []string {
+	if r == nil {
+		return nil
+	}
+	now := r.currentTime()
+	r.mu.Lock()
+	r.sweepFollowsLocked(now)
+	if len(r.follows) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	ids := make([]string, 0, len(r.follows))
+	for id, f := range r.follows {
+		if f != nil {
+			ids = append(ids, id)
+		}
+	}
+	r.mu.Unlock()
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// BlockedCheckoutRoots returns the distinct non-empty checkout roots currently
+// blocked (held for an unconfirmed exit or awaiting harness block recovery), in
+// sorted order. Returns nil when none are blocked.
+func (r *ManagedRunner) BlockedCheckoutRoots() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if len(r.blocked) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	seen := make(map[string]struct{}, len(r.blocked))
+	roots := make([]string, 0, len(r.blocked))
+	for _, b := range r.blocked {
+		if b == nil || b.root == "" {
+			continue
+		}
+		if _, dup := seen[b.root]; dup {
+			continue
+		}
+		seen[b.root] = struct{}{}
+		roots = append(roots, b.root)
+	}
+	r.mu.Unlock()
+	if len(roots) == 0 {
+		return nil
+	}
+	sort.Strings(roots)
+	return roots
 }
 
 // Jobs describes the managed jobs that have not ended. It reads and changes

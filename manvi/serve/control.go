@@ -96,6 +96,13 @@ type ServeStatusResult struct {
 	// Jobs are the managed jobs that have not ended, in id order. At most
 	// MaxManagedSessions.
 	Jobs []ServeJob `json:"jobs"`
+	// ArmedFollowIDs are the run IDs with an armed follow-up queued in memory,
+	// in sorted order. Absent when none are armed.
+	ArmedFollowIDs []string `json:"armed_follow_ids,omitempty"`
+	// BlockedCheckoutRoots are the checkout roots currently blocked (held for an
+	// unconfirmed exit or awaiting harness block recovery), in sorted order.
+	// Absent when no checkouts are blocked.
+	BlockedCheckoutRoots []string `json:"blocked_checkout_roots,omitempty"`
 	// IdleExitMS is how long the server waits with no client and no job before it
 	// exits, in milliseconds.
 	IdleExitMS int64 `json:"idle_exit_ms"`

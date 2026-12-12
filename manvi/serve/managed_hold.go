@@ -97,14 +97,14 @@ func (b *blockedCheckout) holdMessage() string {
 
 // setBlocked remembers why the block on a checkout could not be taken out,
 // replacing what was remembered for that directory.
-func (r *ManagedRunner) setBlocked(info os.FileInfo, reason string) {
+func (r *ManagedRunner) setBlocked(info os.FileInfo, root, reason string) {
 	if info == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.dropBlocked(info)
-	r.blocked = append(r.blocked, &blockedCheckout{info: info, reason: reason})
+	r.blocked = append(r.blocked, &blockedCheckout{info: info, root: root, reason: reason})
 }
 
 func (r *ManagedRunner) clearBlocked(info os.FileInfo) {
@@ -358,5 +358,5 @@ func (r *ManagedRunner) settleBlocked(info os.FileInfo, root string, err error) 
 		r.clearBlocked(info)
 		return
 	}
-	r.setBlocked(info, err.Error())
+	r.setBlocked(info, root, err.Error())
 }

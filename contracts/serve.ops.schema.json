@@ -3945,6 +3945,26 @@
       "type": "object",
       "required": false,
       "fields": {
+        "armed_follow_ids": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "blocked_checkout_roots": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
         "controller": {
           "type": "boolean",
           "required": true

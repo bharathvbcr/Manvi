@@ -59,6 +59,17 @@ type ManagedFactory func(context.Context, codingagent.Options) (ManagedSession, 
 // the host had both already accepted.
 const MaxManagedSessions = 64
 
+// armedFollowTTL bounds how long an untaken armed follow-up stays in memory
+// before being swept. endedJobRetentionTTL bounds how long a finished job's
+// lightweight receipt shell stays in r.jobs for continuation retries, and
+// maxRetainedJobs caps the total size of r.jobs. All three are vars so tests
+// can exercise expiry and eviction deterministically.
+var (
+	armedFollowTTL       = 15 * time.Minute
+	endedJobRetentionTTL = 5 * time.Minute
+	maxRetainedJobs      = 256
+)
+
 // managedStore is the part of the task store a managed run speaks to. It is
 // *store.Client in production; a test wraps it to hold one call, so it can show
 // what is and is not blocked behind that call.
@@ -110,6 +121,83 @@ type ManagedRunner struct {
 	// maviSessions tracks local interactive Mavi sessions hosted behind the
 	// same progress-aware supervisor; guarded by mu.
 	maviSessions map[string]*maviSessionEntry
+}
+
+func (r *ManagedRunner) currentTime() time.Time {
+	if r != nil && r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// markJobEnded records endedAt, releases heavy per-turn buffers so a retained
+// job shell holds only receipts and metadata, and closes job.done.
+func (r *ManagedRunner) markJobEnded(job *managedJob) {
+	now := r.currentTime()
+	job.mu.Lock()
+	if job.endedAt.IsZero() {
+		job.endedAt = now
+	}
+	job.output.Reset()
+	job.tools = nil
+	job.callbacks = nil
+	job.followMessage = ""
+	job.mu.Unlock()
+	close(job.done)
+}
+
+// sweepFollowsLocked removes expired untaken armed follow-ups; r.mu is held.
+func (r *ManagedRunner) sweepFollowsLocked(now time.Time) {
+	for id, f := range r.follows {
+		if f == nil || (!f.taken && !f.armedAt.IsZero() && now.Sub(f.armedAt) >= armedFollowTTL) {
+			delete(r.follows, id)
+		}
+	}
+}
+
+// sweepEndedJobsLocked counts live jobs, removes finished jobs past
+// endedJobRetentionTTL, and if len(r.jobs) reaches maxRetainedJobs evicts the
+// oldest finished entries first; r.mu is held.
+func (r *ManagedRunner) sweepEndedJobsLocked(now time.Time) int {
+	type endedEntry struct {
+		id      string
+		endedAt time.Time
+	}
+	active := 0
+	var retained []endedEntry
+	for id, j := range r.jobs {
+		select {
+		case <-j.done:
+			j.mu.Lock()
+			endedAt := j.endedAt
+			j.mu.Unlock()
+			if !endedAt.IsZero() && now.Sub(endedAt) >= endedJobRetentionTTL {
+				delete(r.jobs, id)
+				continue
+			}
+			retained = append(retained, endedEntry{id: id, endedAt: endedAt})
+		default:
+			active++
+		}
+	}
+	if maxRetainedJobs > 0 && len(r.jobs) >= maxRetainedJobs && len(retained) > 0 {
+		slices.SortFunc(retained, func(a, b endedEntry) int {
+			if a.endedAt.Before(b.endedAt) {
+				return -1
+			}
+			if a.endedAt.After(b.endedAt) {
+				return 1
+			}
+			return strings.Compare(a.id, b.id)
+		})
+		for _, entry := range retained {
+			if len(r.jobs) < maxRetainedJobs {
+				break
+			}
+			delete(r.jobs, entry.id)
+		}
+	}
+	return active
 }
 
 func (r *ManagedRunner) budgetPool() *BudgetPool {
@@ -182,6 +270,7 @@ type managedJob struct {
 	cancel          context.CancelFunc
 	ready, done     chan struct{}
 	initDone        chan struct{}
+	endedAt         time.Time
 	provider        ManagedSession
 	configuration   string
 	phase           string
@@ -992,11 +1081,13 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	if e != nil {
 		return ManagedPrepared{}, e
 	}
+	now := r.currentTime()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return ManagedPrepared{}, errors.New("managed runner is closed")
 	}
+	r.sweepFollowsLocked(now)
 	job := r.jobs[request.ID]
 	if job != nil {
 		// A finished job is history, not a claim on the id. One that failed
@@ -1012,15 +1103,7 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		}
 	}
 	if job == nil {
-		active := 0
-		for id, j := range r.jobs {
-			select {
-			case <-j.done:
-				delete(r.jobs, id)
-			default:
-				active++
-			}
-		}
+		active := r.sweepEndedJobsLocked(now)
 		if active >= MaxManagedSessions {
 			r.mu.Unlock()
 			return ManagedPrepared{}, fmt.Errorf("%d managed sessions are already active, the most one machine supervises; finish or stop one first", MaxManagedSessions)
@@ -1232,7 +1315,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			_ = r.finish(job, outcome, nil, err, providerState, nil)
 		}
 		job.cancel()
-		close(job.done)
+		r.markJobEnded(job)
 		return
 	}
 	// An abandoned preparation cannot keep a helper alive indefinitely. The
@@ -1260,7 +1343,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			// The store error, if any, is kept on the job by finish.
 			_ = r.finish(job, "unresolved", nil, errors.Join(errors.New("managed preparation ended before activation"), closeErr), "interrupted", unconfirmedSession(provider, exit))
 			job.cancel()
-			close(job.done)
+			r.markJobEnded(job)
 		}
 	}()
 }
@@ -1483,7 +1566,7 @@ func (r *ManagedRunner) abandon(job *managedJob, cause error) {
 	exit, err := job.provider.Close()
 	// The store error, if any, is kept on the job by finish.
 	_ = r.finish(job, "unresolved", nil, errors.Join(cause, err), "interrupted", unconfirmedSession(job.provider, exit))
-	close(job.done)
+	r.markJobEnded(job)
 }
 
 // The effective configuration is written once and never revised.
@@ -1571,7 +1654,7 @@ func marshalProtocol(job *managedJob, revision int64, id, thread string, turn *s
 	}{job.id, id, revision, job.owner, job.session, thread, turn, state, job.configuration, output, truncated})
 }
 func (r *ManagedRunner) drive(job *managedJob, brief string) {
-	defer close(job.done)
+	defer r.markJobEnded(job)
 	defer r.budgetPool().DetachRun(job.budgetGroup, job.id)
 	defer job.cancel()
 	// Runs before done closes: no follow-up is taken once this loop is gone, and
@@ -2017,6 +2100,7 @@ const maxFollowMessage = 128 * 1024
 type armedFollow struct {
 	threadID, message, provider, cwd, mode string
 	taken                                  bool
+	armedAt                                time.Time
 }
 
 type followResult struct {
@@ -2063,8 +2147,10 @@ func followParent(raw json.RawMessage) (string, error) {
 }
 
 func (r *ManagedRunner) followAvailable(id string) error {
+	now := r.currentTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.sweepFollowsLocked(now)
 	f := r.follows[id]
 	if f == nil {
 		return errors.New("no follow-up is armed for that run")
@@ -2076,8 +2162,10 @@ func (r *ManagedRunner) followAvailable(id string) error {
 }
 
 func (r *ManagedRunner) followMessage(id, provider, cwd, mode string) (string, error) {
+	now := r.currentTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.sweepFollowsLocked(now)
 	f := r.follows[id]
 	if f == nil {
 		return "", errors.New("no follow-up is armed for that run")
@@ -2092,8 +2180,10 @@ func (r *ManagedRunner) followMessage(id, provider, cwd, mode string) (string, e
 }
 
 func (r *ManagedRunner) takeFollow(id string) (string, bool) {
+	now := r.currentTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.sweepFollowsLocked(now)
 	f := r.follows[id]
 	if f == nil || f.taken || !managedID(f.threadID) {
 		return "", false
@@ -2137,7 +2227,7 @@ func (r *ManagedRunner) armFollow(job *managedJob, thread string) {
 	if r.follows[job.id] != nil {
 		return
 	}
-	r.follows[job.id] = &armedFollow{threadID: thread, message: message, provider: provider, cwd: cwd, mode: mode}
+	r.follows[job.id] = &armedFollow{threadID: thread, message: message, provider: provider, cwd: cwd, mode: mode, armedAt: r.currentTime()}
 }
 
 // Follow queues one message on a live run, or reports that queue. A second
@@ -2171,7 +2261,9 @@ func (r *ManagedRunner) Follow(raw json.RawMessage) (followResult, error) {
 }
 
 func (r *ManagedRunner) queueFollow(id, message string) (followResult, error) {
+	now := r.currentTime()
 	r.mu.Lock()
+	r.sweepFollowsLocked(now)
 	closed := r.closed
 	job := r.jobs[id]
 	armed := r.follows[id]
@@ -2204,7 +2296,9 @@ func (r *ManagedRunner) queueFollow(id, message string) (followResult, error) {
 }
 
 func (r *ManagedRunner) followStatus(id string) (followResult, error) {
+	now := r.currentTime()
 	r.mu.Lock()
+	r.sweepFollowsLocked(now)
 	f := r.follows[id]
 	job := r.jobs[id]
 	r.mu.Unlock()
@@ -2510,7 +2604,12 @@ func (r *ManagedRunner) Stop(raw json.RawMessage) error {
 	job := r.jobs[in.ID]
 	r.mu.Unlock()
 	if job == nil {
-		return errors.New("this host does not own the managed run")
+		return runEnded("this host does not own the managed run")
+	}
+	select {
+	case <-job.done:
+		return runEnded("the managed run has already ended")
+	default:
 	}
 	job.cancel()
 	return nil
