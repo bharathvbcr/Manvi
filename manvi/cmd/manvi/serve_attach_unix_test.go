@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,7 +31,12 @@ func TestTakeSocketFlagsAttachValidation(t *testing.T) {
 }
 
 func TestAttachToSocketBridgesNDJSON(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "s", "serve.sock")
+	sockDir, err := os.MkdirTemp("", "mvs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "s", "serve.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
