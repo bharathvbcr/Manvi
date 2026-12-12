@@ -528,7 +528,7 @@ const firstLine = (/** @type {unknown} */ err) => (err instanceof Error ? err.me
  * CHECKSUMS like any other, and are held to the Go types by a test in
  * manvi/serve rather than to an upstream copy.
  */
-const MANVI_OWNED_CONTRACTS = new Set(["serve.ops.schema.json"]);
+const MANVI_OWNED_CONTRACTS = new Set(["serve.ops.schema.json", "approval.safety.schema.json"]);
 
 /**
  * Manvi vendors DevCouncil's `backend/contracts/` as `contracts/`. The
