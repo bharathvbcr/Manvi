@@ -312,18 +312,26 @@ func (r *ManagedRunner) Continue(ctx context.Context, raw json.RawMessage) (Mana
 	if !managedID(in.ID) {
 		return ManagedContinueResult{}, badRequest("managed continue requires a managed run identity")
 	}
+	now := r.nowTime()
 	r.mu.Lock()
 	closed := r.closed
 	job := r.jobs[in.ID]
+	var hist *runHistoryEntry
+	if !closed && job == nil {
+		hist = r.lookupHistoryLocked(in.ID, now)
+	}
 	r.mu.Unlock()
 	if closed {
 		return ManagedContinueResult{}, runEnded("the managed runner is closed")
 	}
-	if job == nil {
+	if job == nil && hist == nil {
 		return ManagedContinueResult{}, runEnded("this host does not own that managed run")
 	}
 	if in.Message == nil {
-		return job.continueStatus()
+		if job != nil {
+			return job.continueStatus()
+		}
+		return hist.continueStatus()
 	}
 	message := *in.Message
 	switch {
@@ -333,7 +341,11 @@ func (r *ManagedRunner) Continue(ctx context.Context, raw json.RawMessage) (Mana
 		return ManagedContinueResult{}, badRequest("a follow-up is one nonblank message of at most %d bytes", codingagent.MaxContinueMessageBytes)
 	}
 	digest := sha256.Sum256([]byte(message))
-	return r.claimContinuation(ctx, job, in.RequestID, message, hex.EncodeToString(digest[:]), in.QueueIfBusy)
+	digestHex := hex.EncodeToString(digest[:])
+	if job == nil {
+		return hist.continueSend(in.RequestID, digestHex)
+	}
+	return r.claimContinuation(ctx, job, in.RequestID, message, digestHex, in.QueueIfBusy)
 }
 
 func (j *managedJob) applyTelemetry(res *ManagedContinueResult) {
