@@ -553,6 +553,10 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	}
 	capability := childenv.Advertised()
 	governance := s.governanceSummary("")
+	var assistCallerClasses []string
+	if _, ok := s.router.handlers[OpWorkAssistComplete]; ok {
+		assistCallerClasses = []string{AssistCallerInteractive, AssistCallerBackground}
+	}
 	return HelloResult{
 		Protocol:                     high,
 		MinProtocol:                  MinProtocolVersion,
@@ -570,6 +574,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		OpLimits:                     s.opLimits(),
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
+		AssistCallerClasses:          assistCallerClasses,
 	}, nil
 }
 

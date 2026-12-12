@@ -306,6 +306,10 @@ type HelloResult struct {
 	// which does not withhold them.
 	WithholdsProviderCredentials bool     `json:"withholds_provider_credentials"`
 	WithheldProviderEnv          []string `json:"withheld_provider_env"`
+	// AssistCallerClasses lists the caller_class values work.assist.complete
+	// accepts (e.g. "interactive", "background"). Absent means a build that
+	// predates caller_class and rejects unknown fields on work.assist.complete.
+	AssistCallerClasses []string `json:"assist_caller_classes,omitempty"`
 }
 
 // OpLimit is one op's lane and server-side deadline.
