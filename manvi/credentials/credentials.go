@@ -498,6 +498,12 @@ func DefaultRequirements() []Requirement {
 				"Bedrock proxy Unix domain socket; access is gated by socket group permissions",
 			Optional: true,
 		},
+		{
+			Provider: "bedrock",
+			EnvVars:  []string{"AWS_BEARER_TOKEN_BEDROCK", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"},
+			Doc:      "AWS credentials (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, AWS_BEARER_TOKEN_BEDROCK, or AWS_PROFILE) for Amazon Bedrock Runtime",
+			Optional: true,
+		},
 	}
 }
 

@@ -301,7 +301,7 @@ func TestWorkBindingIsReachedOnlyFromRunAndTUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string][]string{
-		"agentTools":          {"cmd/manvi/harness.go", "cmd/manvi/run.go", "cmd/manvi/tui.go"},
+		"agentTools":          {"cmd/manvi/acp.go", "cmd/manvi/harness.go", "cmd/manvi/run.go", "cmd/manvi/tui.go"},
 		"buildNativeTools":    {"cmd/manvi/harness.go", "cmd/manvi/harness.go"},
 		"WorkBindingFor":      {"cmd/manvi/harness.go"},
 		"Deps.Work":           {"cmd/manvi/harness.go"},

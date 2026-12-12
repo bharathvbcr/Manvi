@@ -215,7 +215,7 @@ func isEndpointKey(key string) bool { return slices.Contains(endpointKeys, key) 
 // endpoint, so it is safe in a file only the operator writes; 'manvi use local
 // --model' saves it there.
 func isUserConfigKey(key string) bool {
-	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || key == flags.LLMLocalModel
+	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || key == flags.LLMLocalModel || key == bedrockRegionKey || key == bedrockModelKey
 }
 
 // splitConfiguredKeys partitions reg.ConfiguredKeys() into keys supplied by the
