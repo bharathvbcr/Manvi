@@ -36,12 +36,14 @@ type criticRuntime struct {
 // The runtime it holds is the provider, model, role and a base tool surface built
 // once from the sidecar's project root. Per Judge, the sub-agent runner rebuilds
 // through Registry.ForWorktree the native tools that read the worktree: the file,
-// git, code-graph (devmap) and grep clients, rooted at the verification's
-// worktree. That is all that is per-worktree. Still taken from the sidecar's root
-// and shared with the base: the policy gate's rules (the copy shares the Flags,
+// git, code-graph (devmap), grep, artifact-store and MCP-manager clients, rooted
+// at the verification's worktree. That is all that is per-worktree. The base's
+// non-native host tools are carried over by MergeMissingFromExcluding, which
+// skips every native tool name so a parent-rooted one is never pulled back in.
+// Still taken from the sidecar's root and shared with the base: the policy gate's rules (the copy shares the Flags,
 // Ledger, Subsystems and Matcher pointers; only the command allowlist slice is
-// copied and Root replaced), the MCP and plugin tools the base registry carries
-// (MergeMissingFrom), and Deps.Subsystems, the repository map the navigation and
+// copied and Root replaced), the plugin tools the base registry carries
+// (MergeMissingFromExcluding), and Deps.Subsystems, the repository map the navigation and
 // reuse tools consult (navigate.go, reuse.go). Re-rooting those is not done here.
 type serveCritic struct {
 	mu      sync.Mutex

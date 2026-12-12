@@ -43,6 +43,41 @@ under **Unreleased** in the same commit as the code.
   it reads only the call id of each tool result and skips user messages after
   checking they parse, so a computer-use session's first refresh after an edit
   stops allocating megabytes of image data.
+- The socket transport no longer puts a JSON encoder's raw error text into the
+  wire message when it cannot serialise an answer; the reason goes to the log
+  and the client gets the same generic E_INTERNAL message the stdio path sends.
+
+- `manvi serve` no longer ignores response write failures. Responses go through
+  one bounded queue (frames and bytes) with a single writer goroutine, so no lock
+  is held across a blocking write; the first write error, or a client that stops
+  reading, aborts the session, cancels its in-flight requests, stops lanes from
+  running queued mutations nobody could be told about, and (on the socket)
+  closes the connection and frees the controller slot at once instead of
+  after the disconnect grace.
+
+- `devcouncil_code` no longer withholds every `skeleton` signature: the skeleton
+  report's `file` now names the path its items are judged by (an object that
+  names no path inherits its enclosing object's, evidence objects excepted, and
+  a pathless payload still fails closed). The extended-kind devmap queries also
+  refuse an index that is not ready, a disabled capability, or a snapshot
+  (database or generation) that changed while the query ran.
+
+- Isolated-worktree sub-agents no longer share the parent's artifact store or
+  MCP manager: both are re-rooted at the worktree (a refused state directory
+  fails the artifact tools closed), the MCP manager is closed with the child,
+  and parent-registered native tools (such as `devcouncil_load_skill` when the
+  worktree has no skills) are no longer merged back into the child's registry.
+
+- The rigor verifier client refuses planned paths containing a line break
+  (they would be split into two patterns), no longer echoes the verifier's raw
+  stdout on a parse failure (byte count only), caps the stderr it does echo at
+  512 bytes on a UTF-8 boundary, and the degradation line names every gate the
+  client owns (`assert_free_test`, `skipped_test` and `substance` were missing).
+
+- The write-impact summary after `devcouncil_write_file`/`patch_file` now carries
+  the index's completeness caveats (`walk_incomplete`, unresolved namesake
+  candidates, index coverage gaps) with or without callers, so a call-blind
+  zero-caller result no longer reads like a clean one.
 
 - Compaction planning and server-side overflow checks now project history
   through the same read-only wire filters as request assembly (stripping
