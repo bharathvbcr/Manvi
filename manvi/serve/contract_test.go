@@ -35,11 +35,12 @@ const contractPath = "../../contracts/serve.ops.schema.json"
 // field sets are read from the Go types themselves.
 var contractTypes = map[string]reflect.Type{
 	// Wire envelopes.
-	"Request":  reflect.TypeFor[Request](),
-	"Response": reflect.TypeFor[Response](),
-	"Error":    reflect.TypeFor[Error](),
-	"RawJSON":  reflect.TypeFor[json.RawMessage](),
-	"OKResult": reflect.TypeFor[okResult](),
+	"Request":     reflect.TypeFor[Request](),
+	"Response":    reflect.TypeFor[Response](),
+	"Error":       reflect.TypeFor[Error](),
+	"RawJSON":     reflect.TypeFor[json.RawMessage](),
+	"EmptyParams": reflect.TypeFor[struct{}](),
+	"OKResult":    reflect.TypeFor[okResult](),
 	// Always-served core plane.
 	"HelloParams":        reflect.TypeFor[HelloParams](),
 	"HelloResult":        reflect.TypeFor[HelloResult](),
@@ -129,19 +130,17 @@ var contractTypes = map[string]reflect.Type{
 }
 
 // contractOpSpec binds a served operation to its parameter and result type
-// names in contractTypes, or marks it as an opaque passthrough to a downstream
-// service (such as dc-store).
+// names in contractTypes. Protocol v2 rejects untyped pass-through proxies:
+// every served operation must declare both Params and Result types.
 type contractOpSpec struct {
-	Params      string `json:"params,omitempty"`
-	Result      string `json:"result,omitempty"`
-	Passthrough string `json:"passthrough,omitempty"`
+	Params string `json:"params"`
+	Result string `json:"result"`
 }
 
-// contractOperations maps every Go-owned operation (all 10 always ops and all 30
-// Go-owned optional ops) to its parameter and result types. The remaining 58
-// passthrough work.* ops are added dynamically from store.WorkbenchMethods().
+// contractOperations maps every served operation (always and optional) to its
+// parameter and result types in contractTypes.
 var contractOperations = map[string]contractOpSpec{
-	// Always ops (10).
+	// Always ops.
 	OpHello:                      {Params: "HelloParams", Result: "HelloResult"},
 	OpPolicyCheckFile:            {Params: "FileCheckParams", Result: "PolicyDecision"},
 	OpPolicyCheckCommand:         {Params: "CommandCheckParams", Result: "PolicyDecision"},
@@ -153,7 +152,7 @@ var contractOperations = map[string]contractOpSpec{
 	OpServeCancel:                {Params: "ServeCancelParams", Result: "ServeCancelResult"},
 	OpGovernanceStatus:           {Params: "GovernanceStatusParams", Result: "GovernanceSummary"},
 	OpPolicyBundleVerifyAndApply: {Params: "PolicyBundleVerifyAndApplyParams", Result: "PolicyBundleApplyResult"},
-	// Go-owned optional ops (30).
+	// Optional ops.
 	OpBudgetRegister:                  {Params: "BudgetRegisterParams", Result: "BudgetGroupStatus"},
 	OpBudgetStatus:                    {Params: "BudgetStatusParams", Result: "BudgetGroupStatus"},
 	OpBudgetRecord:                    {Params: "BudgetRecordParams", Result: "BudgetGroupStatus"},
@@ -165,15 +164,15 @@ var contractOperations = map[string]contractOpSpec{
 	OpMaviInterrupt:                   {Params: "MaviControlParams", Result: "OKResult"},
 	OpMaviStop:                        {Params: "MaviControlParams", Result: "OKResult"},
 	OpHarnessResolve:                  {Params: "HarnessResolveParams", Result: "HarnessResolveResult"},
-	OpServeStatus:                     {Result: "ServeStatusResult"},
+	OpServeStatus:                     {Params: "EmptyParams", Result: "ServeStatusResult"},
 	OpServeStopAll:                    {Params: "ServeStopAllParams", Result: "ServeStopAllResult"},
-	OpServeTakeover:                   {Result: "ServeTakeoverResult"},
+	OpServeTakeover:                   {Params: "EmptyParams", Result: "ServeTakeoverResult"},
 	OpWorkAssistComplete:              {Params: "AssistCompleteParams", Result: "AssistCompleteResult"},
-	"work.enhancements.configuration": {Result: "EnhancementConfiguration"},
+	"work.enhancements.configuration": {Params: "EmptyParams", Result: "EnhancementConfiguration"},
 	"work.enhancements.generate":      {Params: "EnhancementGenerateParams", Result: "RawJSON"},
 	OpWorkRefine:                      {Params: "RefineParams", Result: "RefineResult"},
-	"work.enhancements.wake":          {Result: "AutomaticStatus"},
-	"work.enhancements.worker":        {Result: "AutomaticStatus"},
+	"work.enhancements.wake":          {Params: "EmptyParams", Result: "AutomaticStatus"},
+	"work.enhancements.worker":        {Params: "EmptyParams", Result: "AutomaticStatus"},
 	"work.runs.managed.activate":      {Params: "ManagedActivateParams", Result: "RawJSON"},
 	opManagedContinue:                 {Params: "ManagedContinueParams", Result: "ManagedContinueResult"},
 	opManagedFollow:                   {Params: "ManagedFollowParams", Result: "ManagedFollowResult"},
@@ -431,7 +430,7 @@ func applyContractTag(f reflect.StructField, child *contractField) {
 // opsOf reports the ops a server advertises in hello.
 func opsOf(t *testing.T, opts Options) []string {
 	t.Helper()
-	resp := roundTrip(t, opts, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+	resp := roundTrip(t, opts, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}
@@ -497,13 +496,6 @@ func currentContract(t *testing.T) serveContract {
 	for op, spec := range contractOperations {
 		opsMap[op] = spec
 	}
-	for _, method := range store.WorkbenchMethods() {
-		op := "work." + method
-		if _, exists := opsMap[op]; exists {
-			t.Fatalf("passthrough op %q collides with Go-owned contractOperations entry", op)
-		}
-		opsMap[op] = contractOpSpec{Passthrough: "dc-store"}
-	}
 	errs := slices.Clone(contractErrorCodes)
 	slices.Sort(errs)
 
@@ -529,27 +521,31 @@ func currentContract(t *testing.T) serveContract {
 	for name, typ := range contractTypes {
 		c.Types[name] = describeType(typ)
 	}
-	// Verify 100% coverage: every served op has an operations entry, no stale
-	// op exists, and every referenced params/result type is declared in Types.
+	// Verify 100% typed-only coverage: every served op has an operations entry
+	// with declared params and result types in contractTypes, no stale op
+	// exists, and no untyped pass-through proxy from store.WorkbenchMethods()
+	// is advertised.
 	for _, op := range full {
 		spec, ok := c.Operations[op]
 		if !ok {
-			t.Errorf("served op %q has no entry in contractOperations or store.WorkbenchMethods()", op)
+			t.Errorf("served op %q has no entry in contractOperations (untyped pass-through proxies are forbidden)", op)
 			continue
 		}
-		if spec.Passthrough == "" && spec.Result == "" {
-			t.Errorf("op %q declares neither result type nor passthrough", op)
+		if spec.Params == "" || c.Types[spec.Params] == nil {
+			t.Errorf("op %q lacks declared params type %q in contractTypes", op, spec.Params)
 		}
-		if spec.Params != "" && c.Types[spec.Params] == nil {
-			t.Errorf("op %q references undeclared params type %q", op, spec.Params)
-		}
-		if spec.Result != "" && c.Types[spec.Result] == nil {
-			t.Errorf("op %q references undeclared result type %q", op, spec.Result)
+		if spec.Result == "" || c.Types[spec.Result] == nil {
+			t.Errorf("op %q lacks declared result type %q in contractTypes", op, spec.Result)
 		}
 	}
 	for op := range c.Operations {
 		if !slices.Contains(full, op) {
 			t.Errorf("operations entry %q is not advertised by any serve module", op)
+		}
+	}
+	for _, method := range store.WorkbenchMethods() {
+		if slices.Contains(full, "work."+method) {
+			t.Errorf("untyped dc-store proxy %q must not be advertised by manvi serve", "work."+method)
 		}
 	}
 	return c
@@ -611,8 +607,8 @@ func TestServeContractDeclaresTheHarnessPlaneAdditively(t *testing.T) {
 	if slices.Contains(committed.Ops.Always, OpHarnessResolve) {
 		t.Fatalf("%s is under ops.always: an op added within protocol 1 is optional, so a host without it degrades to no harness", OpHarnessResolve)
 	}
-	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
-		t.Fatalf("protocol = %d: this change is additive and does not move it", committed.Protocol)
+	if committed.Protocol != ProtocolVersion || ProtocolVersion != 2 {
+		t.Fatalf("protocol = %d (ProtocolVersion = %d), want 2", committed.Protocol, ProtocolVersion)
 	}
 	for _, c := range []struct{ typ, field string }{
 		{"PrepareParams", "harness_digest"},
@@ -676,8 +672,8 @@ func TestServeContractDeclaresManagedContinueAdditively(t *testing.T) {
 	if !slices.Contains(committed.Ops.Optional, opManagedContinue) || slices.Contains(committed.Ops.Always, opManagedContinue) {
 		t.Fatalf("%s must be under ops.optional and not ops.always in the committed contract", opManagedContinue)
 	}
-	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
-		t.Fatalf("protocol = %d: this change is additive and does not move it", committed.Protocol)
+	if committed.Protocol != ProtocolVersion || ProtocolVersion != 2 {
+		t.Fatalf("protocol = %d (ProtocolVersion = %d), want 2", committed.Protocol, ProtocolVersion)
 	}
 	for _, c := range []struct {
 		typ, field string
@@ -727,8 +723,8 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 			t.Errorf("%s must be under ops.optional and not ops.always in the committed contract", op)
 		}
 	}
-	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
-		t.Fatalf("protocol = %d: this change is additive and does not move it", committed.Protocol)
+	if committed.Protocol != ProtocolVersion || ProtocolVersion != 2 {
+		t.Fatalf("protocol = %d (ProtocolVersion = %d), want 2", committed.Protocol, ProtocolVersion)
 	}
 	for _, c := range []struct {
 		typ, field string
@@ -1170,28 +1166,39 @@ func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
 		}
 	}
 
-	// Every optional op is either Go-owned (with declared result type) or
-	// explicitly marked as an opaque dc-store passthrough.
-	var passthroughCount int
+	// Every optional op must be explicitly typed (both Params and Result declared
+	// in contractTypes); untyped pass-through proxies are rejected.
 	for _, op := range committed.Ops.Optional {
 		spec, ok := committed.Operations[op]
 		if !ok {
 			t.Errorf("optional op %q missing from operations map", op)
 			continue
 		}
-		if spec.Passthrough == "dc-store" {
-			passthroughCount++
-			continue
+		if spec.Params == "" || committed.Types[spec.Params] == nil {
+			t.Errorf("optional op %q missing params type %q", op, spec.Params)
 		}
 		if spec.Result == "" || committed.Types[spec.Result] == nil {
 			t.Errorf("optional op %q missing result type %q", op, spec.Result)
 		}
-		if spec.Params != "" && committed.Types[spec.Params] == nil {
-			t.Errorf("optional op %q references undeclared params type %q", op, spec.Params)
+	}
+	// Verify no raw JSON passthrough key exists in the committed contract and
+	// no store.WorkbenchMethods() proxy is advertised.
+	var rawContract struct {
+		Operations map[string]map[string]any `json:"operations"`
+	}
+	if err := json.Unmarshal(raw, &rawContract); err != nil {
+		t.Fatal(err)
+	}
+	for op, fields := range rawContract.Operations {
+		if _, hasPassthrough := fields["passthrough"]; hasPassthrough {
+			t.Errorf("operation %q declares forbidden untyped passthrough proxy", op)
 		}
 	}
-	if want := len(store.WorkbenchMethods()); passthroughCount != want {
-		t.Errorf("dc-store passthrough count = %d, want %d", passthroughCount, want)
+	for _, method := range store.WorkbenchMethods() {
+		proxy := "work." + method
+		if slices.Contains(committed.Ops.Always, proxy) || slices.Contains(committed.Ops.Optional, proxy) {
+			t.Errorf("untyped dc-store proxy %q must not appear in serve.ops.schema.json", proxy)
+		}
 	}
 
 	// Every E_* constant declared in non-test manvi/serve/*.go files must be

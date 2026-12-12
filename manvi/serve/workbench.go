@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -62,31 +61,6 @@ func (m WorkbenchModule) Configure(r *Router) error {
 	}
 	if m.Verify != nil && m.Verify.deps.Client != m.Client {
 		return errors.New("verify runner and host module must share the same profile client")
-	}
-	for _, method := range store.WorkbenchMethods() {
-		if err := r.Register("work."+method, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-			result, err := m.Client.Workbench(ctx, method, raw)
-			if err != nil {
-				return nil, workbenchHostError("workbench", err)
-			}
-			if m.Runner != nil && m.Configuration != nil && (method == "items.put" || method == "automation.put") {
-				var receipt struct {
-					Queued bool `json:"automatic_enhancement_queued"`
-				}
-				if decodeErr := json.Unmarshal(result, &receipt); decodeErr != nil {
-					log.Printf("workbench save wake unavailable: %s", m.Runner.errorText(decodeErr))
-				} else if receipt.Queued || method == "automation.put" {
-					// Persistence already succeeded. Wake-up is a coalesced hint; a
-					// stopped coordinator must never turn that receipt into failure.
-					if _, wakeErr := m.Runner.Wake(context.WithoutCancel(ctx), json.RawMessage(`{}`), *m.Configuration); wakeErr != nil {
-						log.Printf("workbench save wake unavailable: %s", m.Runner.errorText(wakeErr))
-					}
-				}
-			}
-			return result, nil
-		}); err != nil {
-			return err
-		}
 	}
 	if m.Managed != nil {
 		// Published at `hello` so a host can refuse a provider this build has

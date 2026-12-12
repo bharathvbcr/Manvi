@@ -2,6 +2,7 @@ package serve
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,14 +85,24 @@ func agedProfile(t *testing.T) (db string, client *store.Client) {
 // an older GitPulse, MCP server or sidecar that still shares the file.
 func TestServeReadOfAnOlderProfileIsATypedRefusalAndLeavesTheProfileUntouched(t *testing.T) {
 	db, client := agedProfile(t)
-	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}},
-		Request{ID: "list", Op: "work.items.list", Params: json.RawMessage(`{}`)},
-		Request{ID: "get", Op: "work.items.get", Params: json.RawMessage(`{"id":"t"}`)},
-	)
-	for _, r := range responses {
-		if r.OK || r.Error == nil || r.Error.Code != "schema_upgrade_required" {
-			t.Fatalf("%s: the read of an older profile was not the typed refusal: %+v", r.ID, r)
+	for _, call := range []struct {
+		method string
+		params string
+	}{
+		{"items.list", `{}`},
+		{"items.get", `{"id":"t"}`},
+	} {
+		_, err := client.Workbench(t.Context(), call.method, json.RawMessage(call.params))
+		var refusal *store.WorkbenchError
+		if !errors.As(err, &refusal) || refusal.Code != "schema_upgrade_required" {
+			t.Fatalf("%s: the read of an older profile was not the typed refusal: %v", call.method, err)
 		}
+	}
+	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}},
+		Request{ID: "suggest", Op: OpTasksSuggest, Params: json.RawMessage(`{}`)},
+	)
+	if responses[0].OK || responses[0].Error == nil || responses[0].Error.Code != "schema_upgrade_required" {
+		t.Fatalf("suggest: the serve read of an older profile was not the typed refusal: %+v", responses[0])
 	}
 	if got := schemaOf(t, db); got != 11 {
 		t.Fatalf("a read moved the profile to schema %d", got)
@@ -108,15 +119,16 @@ func TestServeWriteAndTheExplicitOpUpgradeAnOlderProfileAfterABackup(t *testing.
 	for _, via := range []string{"write", "explicit"} {
 		t.Run(via, func(t *testing.T) {
 			db, client := agedProfile(t)
-			var request Request
+			var method, params string
 			if via == "write" {
-				request = Request{ID: "edit", Op: "work.items.put", Params: json.RawMessage(`{"request_id":"e","id":"t","expected_revision":1,"title":"edited","repository_ids":["r"],"primary_repository_id":"r"}`)}
+				method = "items.put"
+				params = `{"request_id":"e","id":"t","expected_revision":1,"title":"edited","repository_ids":["r"],"primary_repository_id":"r"}`
 			} else {
-				request = Request{ID: "upgrade", Op: "work.store.upgrade", Params: json.RawMessage(`{}`)}
+				method = "store.upgrade"
+				params = `{}`
 			}
-			responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}}, request)
-			if !responses[0].OK {
-				t.Fatalf("%s: %+v", via, responses[0])
+			if _, err := client.Workbench(t.Context(), method, json.RawMessage(params)); err != nil {
+				t.Fatalf("%s: %v", via, err)
 			}
 			if got := schemaOf(t, db); got != currentWorkbenchSchema(t) {
 				t.Fatalf("schema after %s = %d", via, got)

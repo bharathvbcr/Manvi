@@ -170,7 +170,7 @@ func TestStopIsAnsweredWhilePrepareHoldsItsLane(t *testing.T) {
 		op     string
 		params string
 	}{
-		{OpHello, `{"protocol":1}`},
+		{OpHello, `{"protocol":2}`},
 		{OpPolicyCheckCommand, `{"command":"true","root":"/tmp"}`},
 	} {
 		s.send(tc.op, tc.op, tc.params)
@@ -321,7 +321,7 @@ func TestEndOfInputDrainsEveryLane(t *testing.T) {
 		ids = append(ids, id)
 		params := json.RawMessage(`{"tag":"` + id + `"}`)
 		if op == OpHello {
-			params = json.RawMessage(`{"protocol":1,"tag":"` + id + `"}`)
+			params = json.RawMessage(`{"protocol":2,"tag":"` + id + `"}`)
 		}
 		line, _ := json.Marshal(Request{ID: id, Op: op, Params: params})
 		in.Write(append(line, '\n'))
@@ -358,7 +358,7 @@ func TestAnUnknownOpIsRefusedWithoutWaitingOnALane(t *testing.T) {
 // from the server's deadline.
 func TestHelloAdvertisesEachOpsLaneAndDeadline(t *testing.T) {
 	m := newBlockingModule()
-	resp := roundTrip(t, Options{Modules: []Module{m}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+	resp := roundTrip(t, Options{Modules: []Module{m}}, Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)})[0]
 	var hello HelloResult
 	if err := json.Unmarshal(resp.Result, &hello); err != nil {
 		t.Fatal(err)
@@ -395,8 +395,8 @@ func TestHelloAdvertisesEachOpsLaneAndDeadline(t *testing.T) {
 // finish first.
 func TestSessionAwaitKeepsResponsesForLaterAwaits(t *testing.T) {
 	s := startSession(t, t.Context(), Options{})
-	s.send("a", OpHello, `{"protocol":1}`)
-	s.send("b", OpHello, `{"protocol":1}`)
+	s.send("a", OpHello, `{"protocol":2}`)
+	s.send("b", OpHello, `{"protocol":2}`)
 	// Hello is answered inline, in arrival order, so "a" is read first here.
 	if r := s.await("b", 5*time.Second); r.ID != "b" || !r.OK {
 		t.Fatalf("b = %+v", r)
@@ -405,9 +405,9 @@ func TestSessionAwaitKeepsResponsesForLaterAwaits(t *testing.T) {
 		t.Fatalf("a = %+v", r)
 	}
 	// A reused id keeps both answers: neither overwrites the other while held.
-	s.send("c", OpHello, `{"protocol":1}`)
-	s.send("c", OpHello, `{"protocol":1}`)
-	s.send("d", OpHello, `{"protocol":1}`)
+	s.send("c", OpHello, `{"protocol":2}`)
+	s.send("c", OpHello, `{"protocol":2}`)
+	s.send("d", OpHello, `{"protocol":2}`)
 	if r := s.await("d", 5*time.Second); r.ID != "d" || !r.OK {
 		t.Fatalf("d = %+v", r)
 	}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
+	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -122,7 +123,10 @@ func TestServeRecordsARefusedProviderCallbackAsTheRunsVisibleReason(t *testing.T
 			t.Cleanup(cancel)
 			// #nosec G204 -- binary is the one e2eBinary built into its own temp
 			// directory; the remaining arguments are literals and a temp path.
-			cmd := exec.CommandContext(ctx, binary, "serve", "--posture", "host", "--workbench-db", filepath.Join(t.TempDir(), "profile.sqlite"))
+			dbPath := filepath.Join(t.TempDir(), "profile.sqlite")
+			storeClient := storeguard.NewClient(t, storeBinary, dbPath)
+			t.Cleanup(storeClient.Close)
+			cmd := exec.CommandContext(ctx, binary, "serve", "--posture", "host", "--workbench-db", dbPath)
 			cmd.Dir = repo
 			cmd.Env = append(os.Environ(), "MANVI_HARNESS_INIT_ENABLED=false", "DEVCOUNCIL_ROOT="+repo,
 				"MANVI_STORE_BINARY="+storeBinary, "MANVI_CLAUDE_BINARY="+fixture, "MANVI_CODEX_BINARY="+fixture, "MANVI_AGY_BINARY="+fixture)
@@ -165,9 +169,17 @@ func TestServeRecordsARefusedProviderCallbackAsTheRunsVisibleReason(t *testing.T
 				}
 				return response.Result
 			}
-			request("work.repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+gitDir))
-			request("work.items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
-			request("work.runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":%q,"permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, tc.provider, repo, gitDir, gitDir))
+			workbench := func(method, params string) json.RawMessage {
+				t.Helper()
+				res, err := storeClient.Workbench(ctx, method, json.RawMessage(params))
+				if err != nil {
+					t.Fatalf("store.Workbench(%s) failed: %v", method, err)
+				}
+				return res
+			}
+			workbench("repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+gitDir))
+			workbench("items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
+			workbench("runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":%q,"permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, tc.provider, repo, gitDir, gitDir))
 			var prepared serve.ManagedPrepared
 			if err := json.Unmarshal(request("work.runs.managed.prepare", `{"id":"run","request_id":"launch","expected_revision":1}`), &prepared); err != nil {
 				t.Fatal(err)
@@ -188,7 +200,7 @@ func TestServeRecordsARefusedProviderCallbackAsTheRunsVisibleReason(t *testing.T
 			ticker := time.NewTicker(50 * time.Millisecond)
 			defer ticker.Stop()
 			for {
-				raw = request("work.runs.get", `{"id":"run"}`)
+				raw = workbench("runs.get", `{"id":"run"}`)
 				if err := json.Unmarshal(raw, &run); err != nil {
 					t.Fatal(err)
 				}
@@ -212,7 +224,7 @@ func TestServeRecordsARefusedProviderCallbackAsTheRunsVisibleReason(t *testing.T
 			}
 			// The callback was refused, never captured: nothing may be left in
 			// the person's decision queue for a question nobody can deliver.
-			decisions := request("work.decisions.list", `{"run_id":"run","limit":32}`)
+			decisions := workbench("decisions.list", `{"run_id":"run","limit":32}`)
 			var page struct {
 				Items []json.RawMessage `json:"items"`
 			}

@@ -726,7 +726,7 @@ func TestScanOpsAreServedOnTheirOwnLaneAndRefuseBadRoots(t *testing.T) {
 	t.Cleanup(client.Close)
 	module := WorkbenchModule{Client: client, Scan: h.runner}
 	responses := roundTrip(t, Options{Modules: []Module{module}},
-		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)},
 		Request{ID: "rel", Op: OpScanGaps, Params: json.RawMessage(`{"repo_root":"relative/path"}`)},
 		Request{ID: "get", Op: OpScanGet, Params: json.RawMessage(`{"scan_id":"nope"}`)},
 		Request{ID: "cancel", Op: OpScanCancel, Params: json.RawMessage(`{"scan_id":"nope"}`)},

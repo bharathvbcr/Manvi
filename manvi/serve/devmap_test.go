@@ -32,7 +32,7 @@ func devmapRoot(t *testing.T) string {
 
 func TestHelloDoesNotAdvertiseRemovedDevmapOps(t *testing.T) {
 	responses := roundTrip(t, Options{HardRules: true},
-		Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+		Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)},
 		Request{ID: "s", Op: "devmap.status", Params: json.RawMessage(`{}`)},
 		Request{ID: "q", Op: "devmap.query", Params: json.RawMessage(`{}`)})
 	responses = byID(t, responses, "h", "s", "q")

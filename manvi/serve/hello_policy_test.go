@@ -61,7 +61,7 @@ func TestHelloExposesPolicyFlags(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := roundTrip(t, tc.opts, Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+			resp := roundTrip(t, tc.opts, Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)})[0]
 			if !resp.OK {
 				t.Fatalf("hello failed: %+v", resp.Error)
 			}
@@ -151,7 +151,7 @@ func TestHelloExposesPolicyFlagsOverSocket(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	if _, err := conn.Write([]byte(`{"id":"1","op":"hello","params":{"protocol":1}}` + "\n")); err != nil {
+	if _, err := conn.Write([]byte(`{"id":"1","op":"hello","params":{"protocol":2}}` + "\n")); err != nil {
 		t.Fatalf("write hello: %v", err)
 	}
 	line, err := bufio.NewReader(conn).ReadBytes('\n')

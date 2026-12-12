@@ -1,6 +1,6 @@
 {
   "$comment": "Generated from the Go types in manvi/serve by TestServeContractMatchesGoTypes; regenerate with MANVI_UPDATE_CONTRACT=1. Hosts mirror it and fail when they send a field or name an op this file does not declare. Additive-only within a protocol version.",
-  "protocol": 1,
+  "protocol": 2,
   "ops": {
     "always": [
       "capability.probe",
@@ -25,93 +25,35 @@
       "serve.stop_all",
       "serve.takeover",
       "work.assist.complete",
-      "work.attention.get",
-      "work.attention.list",
-      "work.attention.update",
-      "work.automation.get",
-      "work.automation.list",
-      "work.automation.prepare",
-      "work.automation.put",
       "work.budget.record",
       "work.budget.register",
       "work.budget.release",
       "work.budget.status",
-      "work.decisions.claim",
-      "work.decisions.create",
-      "work.decisions.decide",
-      "work.decisions.get",
-      "work.decisions.list",
-      "work.decisions.resolve",
-      "work.enhancements.accept",
-      "work.enhancements.claim",
-      "work.enhancements.complete",
       "work.enhancements.configuration",
-      "work.enhancements.create",
-      "work.enhancements.dismiss",
       "work.enhancements.generate",
-      "work.enhancements.get",
-      "work.enhancements.list",
-      "work.enhancements.recover",
       "work.enhancements.refine",
-      "work.enhancements.revise",
-      "work.enhancements.undo",
       "work.enhancements.wake",
       "work.enhancements.worker",
-      "work.events.list",
-      "work.items.brief.get",
-      "work.items.delete",
-      "work.items.get",
-      "work.items.history",
-      "work.items.list",
-      "work.items.put",
-      "work.items.restore",
       "work.mavi.answer",
       "work.mavi.interrupt",
       "work.mavi.poll",
       "work.mavi.send",
       "work.mavi.start",
       "work.mavi.stop",
-      "work.notifications.ack",
-      "work.notifications.activate",
-      "work.notifications.activations.list",
-      "work.notifications.claim",
-      "work.notifications.delivery.get",
-      "work.notifications.finish",
-      "work.notifications.pending.list",
-      "work.notifications.settings.get",
-      "work.notifications.settings.put",
-      "work.repositories.get",
-      "work.repositories.list",
-      "work.repositories.put",
-      "work.repositories.relink",
-      "work.runs.cancel",
-      "work.runs.claim",
-      "work.runs.finish",
-      "work.runs.get",
-      "work.runs.list",
       "work.runs.managed.activate",
       "work.runs.managed.continue",
       "work.runs.managed.follow",
       "work.runs.managed.prepare",
       "work.runs.managed.stop",
       "work.runs.managed.wake",
-      "work.runs.prepare",
-      "work.runs.protocol",
-      "work.runs.started",
       "work.scan.cancel",
       "work.scan.gaps",
       "work.scan.get",
-      "work.store.compact",
-      "work.store.upgrade",
       "work.tasks.organize",
       "work.tasks.suggest",
       "work.verify.cancel",
       "work.verify.get",
-      "work.verify.task",
-      "work.workspaces.delete",
-      "work.workspaces.get",
-      "work.workspaces.list",
-      "work.workspaces.put"
+      "work.verify.task"
     ]
   },
   "operations": {
@@ -180,6 +122,7 @@
       "result": "ServeCancelResult"
     },
     "serve.status": {
+      "params": "EmptyParams",
       "result": "ServeStatusResult"
     },
     "serve.stop_all": {
@@ -187,32 +130,12 @@
       "result": "ServeStopAllResult"
     },
     "serve.takeover": {
+      "params": "EmptyParams",
       "result": "ServeTakeoverResult"
     },
     "work.assist.complete": {
       "params": "AssistCompleteParams",
       "result": "AssistCompleteResult"
-    },
-    "work.attention.get": {
-      "passthrough": "dc-store"
-    },
-    "work.attention.list": {
-      "passthrough": "dc-store"
-    },
-    "work.attention.update": {
-      "passthrough": "dc-store"
-    },
-    "work.automation.get": {
-      "passthrough": "dc-store"
-    },
-    "work.automation.list": {
-      "passthrough": "dc-store"
-    },
-    "work.automation.prepare": {
-      "passthrough": "dc-store"
-    },
-    "work.automation.put": {
-      "passthrough": "dc-store"
     },
     "work.budget.record": {
       "params": "BudgetRecordParams",
@@ -230,94 +153,25 @@
       "params": "BudgetStatusParams",
       "result": "BudgetGroupStatus"
     },
-    "work.decisions.claim": {
-      "passthrough": "dc-store"
-    },
-    "work.decisions.create": {
-      "passthrough": "dc-store"
-    },
-    "work.decisions.decide": {
-      "passthrough": "dc-store"
-    },
-    "work.decisions.get": {
-      "passthrough": "dc-store"
-    },
-    "work.decisions.list": {
-      "passthrough": "dc-store"
-    },
-    "work.decisions.resolve": {
-      "passthrough": "dc-store"
-    },
-    "work.enhancements.accept": {
-      "passthrough": "dc-store"
-    },
-    "work.enhancements.claim": {
-      "passthrough": "dc-store"
-    },
-    "work.enhancements.complete": {
-      "passthrough": "dc-store"
-    },
     "work.enhancements.configuration": {
+      "params": "EmptyParams",
       "result": "EnhancementConfiguration"
-    },
-    "work.enhancements.create": {
-      "passthrough": "dc-store"
-    },
-    "work.enhancements.dismiss": {
-      "passthrough": "dc-store"
     },
     "work.enhancements.generate": {
       "params": "EnhancementGenerateParams",
       "result": "RawJSON"
     },
-    "work.enhancements.get": {
-      "passthrough": "dc-store"
-    },
-    "work.enhancements.list": {
-      "passthrough": "dc-store"
-    },
-    "work.enhancements.recover": {
-      "passthrough": "dc-store"
-    },
     "work.enhancements.refine": {
       "params": "RefineParams",
       "result": "RefineResult"
     },
-    "work.enhancements.revise": {
-      "passthrough": "dc-store"
-    },
-    "work.enhancements.undo": {
-      "passthrough": "dc-store"
-    },
     "work.enhancements.wake": {
+      "params": "EmptyParams",
       "result": "AutomaticStatus"
     },
     "work.enhancements.worker": {
+      "params": "EmptyParams",
       "result": "AutomaticStatus"
-    },
-    "work.events.list": {
-      "passthrough": "dc-store"
-    },
-    "work.items.brief.get": {
-      "passthrough": "dc-store"
-    },
-    "work.items.delete": {
-      "passthrough": "dc-store"
-    },
-    "work.items.get": {
-      "passthrough": "dc-store"
-    },
-    "work.items.history": {
-      "passthrough": "dc-store"
-    },
-    "work.items.list": {
-      "passthrough": "dc-store"
-    },
-    "work.items.put": {
-      "passthrough": "dc-store"
-    },
-    "work.items.restore": {
-      "passthrough": "dc-store"
     },
     "work.mavi.answer": {
       "params": "MaviAnswerParams",
@@ -343,60 +197,6 @@
       "params": "MaviControlParams",
       "result": "OKResult"
     },
-    "work.notifications.ack": {
-      "passthrough": "dc-store"
-    },
-    "work.notifications.activate": {
-      "passthrough": "dc-store"
-    },
-    "work.notifications.activations.list": {
-      "passthrough": "dc-store"
-    },
-    "work.notifications.claim": {
-      "passthrough": "dc-store"
-    },
-    "work.notifications.delivery.get": {
-      "passthrough": "dc-store"
-    },
-    "work.notifications.finish": {
-      "passthrough": "dc-store"
-    },
-    "work.notifications.pending.list": {
-      "passthrough": "dc-store"
-    },
-    "work.notifications.settings.get": {
-      "passthrough": "dc-store"
-    },
-    "work.notifications.settings.put": {
-      "passthrough": "dc-store"
-    },
-    "work.repositories.get": {
-      "passthrough": "dc-store"
-    },
-    "work.repositories.list": {
-      "passthrough": "dc-store"
-    },
-    "work.repositories.put": {
-      "passthrough": "dc-store"
-    },
-    "work.repositories.relink": {
-      "passthrough": "dc-store"
-    },
-    "work.runs.cancel": {
-      "passthrough": "dc-store"
-    },
-    "work.runs.claim": {
-      "passthrough": "dc-store"
-    },
-    "work.runs.finish": {
-      "passthrough": "dc-store"
-    },
-    "work.runs.get": {
-      "passthrough": "dc-store"
-    },
-    "work.runs.list": {
-      "passthrough": "dc-store"
-    },
     "work.runs.managed.activate": {
       "params": "ManagedActivateParams",
       "result": "RawJSON"
@@ -421,15 +221,6 @@
       "params": "ManagedWakeParams",
       "result": "OKResult"
     },
-    "work.runs.prepare": {
-      "passthrough": "dc-store"
-    },
-    "work.runs.protocol": {
-      "passthrough": "dc-store"
-    },
-    "work.runs.started": {
-      "passthrough": "dc-store"
-    },
     "work.scan.cancel": {
       "params": "GapScanReadParams",
       "result": "ScanView"
@@ -441,12 +232,6 @@
     "work.scan.get": {
       "params": "GapScanReadParams",
       "result": "ScanView"
-    },
-    "work.store.compact": {
-      "passthrough": "dc-store"
-    },
-    "work.store.upgrade": {
-      "passthrough": "dc-store"
     },
     "work.tasks.organize": {
       "params": "OrganizeParams",
@@ -467,18 +252,6 @@
     "work.verify.task": {
       "params": "VerifyTaskParams",
       "result": "VerifyResult"
-    },
-    "work.workspaces.delete": {
-      "passthrough": "dc-store"
-    },
-    "work.workspaces.get": {
-      "passthrough": "dc-store"
-    },
-    "work.workspaces.list": {
-      "passthrough": "dc-store"
-    },
-    "work.workspaces.put": {
-      "passthrough": "dc-store"
     }
   },
   "errors": [
@@ -528,93 +301,35 @@
     "serve.stop_all": "reject",
     "serve.takeover": "ignore",
     "work.assist.complete": "reject",
-    "work.attention.get": "reject",
-    "work.attention.list": "reject",
-    "work.attention.update": "reject",
-    "work.automation.get": "reject",
-    "work.automation.list": "reject",
-    "work.automation.prepare": "reject",
-    "work.automation.put": "reject",
     "work.budget.record": "reject",
     "work.budget.register": "reject",
     "work.budget.release": "reject",
     "work.budget.status": "reject",
-    "work.decisions.claim": "reject",
-    "work.decisions.create": "reject",
-    "work.decisions.decide": "reject",
-    "work.decisions.get": "reject",
-    "work.decisions.list": "reject",
-    "work.decisions.resolve": "reject",
-    "work.enhancements.accept": "reject",
-    "work.enhancements.claim": "reject",
-    "work.enhancements.complete": "reject",
     "work.enhancements.configuration": "reject",
-    "work.enhancements.create": "reject",
-    "work.enhancements.dismiss": "reject",
     "work.enhancements.generate": "reject",
-    "work.enhancements.get": "reject",
-    "work.enhancements.list": "reject",
-    "work.enhancements.recover": "reject",
     "work.enhancements.refine": "reject",
-    "work.enhancements.revise": "reject",
-    "work.enhancements.undo": "reject",
     "work.enhancements.wake": "reject",
     "work.enhancements.worker": "reject",
-    "work.events.list": "reject",
-    "work.items.brief.get": "reject",
-    "work.items.delete": "reject",
-    "work.items.get": "reject",
-    "work.items.history": "reject",
-    "work.items.list": "reject",
-    "work.items.put": "reject",
-    "work.items.restore": "reject",
     "work.mavi.answer": "reject",
     "work.mavi.interrupt": "reject",
     "work.mavi.poll": "reject",
     "work.mavi.send": "reject",
     "work.mavi.start": "reject",
     "work.mavi.stop": "reject",
-    "work.notifications.ack": "reject",
-    "work.notifications.activate": "reject",
-    "work.notifications.activations.list": "reject",
-    "work.notifications.claim": "reject",
-    "work.notifications.delivery.get": "reject",
-    "work.notifications.finish": "reject",
-    "work.notifications.pending.list": "reject",
-    "work.notifications.settings.get": "reject",
-    "work.notifications.settings.put": "reject",
-    "work.repositories.get": "reject",
-    "work.repositories.list": "reject",
-    "work.repositories.put": "reject",
-    "work.repositories.relink": "reject",
-    "work.runs.cancel": "reject",
-    "work.runs.claim": "reject",
-    "work.runs.finish": "reject",
-    "work.runs.get": "reject",
-    "work.runs.list": "reject",
     "work.runs.managed.activate": "reject",
     "work.runs.managed.continue": "reject",
     "work.runs.managed.follow": "reject",
     "work.runs.managed.prepare": "reject",
     "work.runs.managed.stop": "reject",
     "work.runs.managed.wake": "ignore",
-    "work.runs.prepare": "reject",
-    "work.runs.protocol": "reject",
-    "work.runs.started": "reject",
     "work.scan.cancel": "reject",
     "work.scan.gaps": "reject",
     "work.scan.get": "reject",
-    "work.store.compact": "reject",
-    "work.store.upgrade": "reject",
     "work.tasks.organize": "reject",
     "work.tasks.suggest": "reject",
     "work.verify.cancel": "reject",
     "work.verify.get": "reject",
-    "work.verify.task": "reject",
-    "work.workspaces.delete": "reject",
-    "work.workspaces.get": "reject",
-    "work.workspaces.list": "reject",
-    "work.workspaces.put": "reject"
+    "work.verify.task": "reject"
   },
   "types": {
     "AssistCompleteParams": {
@@ -927,6 +642,10 @@
           }
         }
       }
+    },
+    "EmptyParams": {
+      "type": "object",
+      "required": false
     },
     "EnhancementConfiguration": {
       "type": "object",

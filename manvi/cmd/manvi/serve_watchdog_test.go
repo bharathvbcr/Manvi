@@ -85,7 +85,7 @@ func TestWriteWatchdogCancelsStdioServerOnBlockedPipe(t *testing.T) {
 	// Send enough hello requests without draining pipeR so pipeW fills its
 	// kernel pipe buffer and blocks on Write.
 	go func() {
-		line := []byte(`{"id":"1","op":"hello","params":{"protocol":1}}` + "\n")
+		line := []byte(`{"id":"1","op":"hello","params":{"protocol":2}}` + "\n")
 		for {
 			select {
 			case <-ctx.Done():

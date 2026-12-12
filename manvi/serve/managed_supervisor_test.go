@@ -331,7 +331,7 @@ func TestHelloAdvertisesManagedCapabilities(t *testing.T) {
 
 	resp := roundTrip(t, Options{
 		Modules: []Module{WorkbenchModule{Client: client, Managed: managed}},
-	}, Request{ID: "h1", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+	}, Request{ID: "h1", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}

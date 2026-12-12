@@ -93,7 +93,7 @@ func TestEnhancementGenerationIsAsyncDurableAndDoesNotRepeatModelCalls(t *testin
 	runner := enhancementTestRunner(t, client, provider)
 	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner}}},
 		Request{ID: "start", Op: "work.enhancements.generate", Params: json.RawMessage(`{"id":"e","request_id":"start","expected_revision":1}`)},
-		Request{ID: "board", Op: "work.items.list"}, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
+		Request{ID: "board", Op: OpTasksSuggest, Params: json.RawMessage(`{}`)}, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)})
 	if len(responses) == 3 {
 		responses = byID(t, responses, "start", "board", "hello")
 	}

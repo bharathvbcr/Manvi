@@ -326,7 +326,7 @@ func TestBadRequestLinesFlushBeforeEOF(t *testing.T) {
 		t.Fatalf("empty id response = %+v, want %s", missingID, ErrBadRequest)
 	}
 
-	if _, err := io.WriteString(inW, `{"id":"live","op":"hello","params":{"protocol":1}}`+"\n"); err != nil {
+	if _, err := io.WriteString(inW, `{"id":"live","op":"hello","params":{"protocol":2}}`+"\n"); err != nil {
 		t.Fatal(err)
 	}
 	okResp := readLineWithTimeout("valid hello after bad lines")
@@ -461,10 +461,11 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		{"empty object", json.RawMessage(`{}`)},
 		{"zero protocol", json.RawMessage(`{"protocol":0}`)},
 		{"negative protocol", json.RawMessage(`{"protocol":-1}`)},
-		{"inverted range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":1}`)},
-		{"protocol outside range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":3}`)},
-		{"disjoint range", json.RawMessage(`{"protocol":2,"min_protocol":2,"max_protocol":3}`)},
-		{"negative min_protocol", json.RawMessage(`{"protocol":1,"min_protocol":-1}`)},
+		{"inverted range", json.RawMessage(`{"protocol":2,"min_protocol":3,"max_protocol":2}`)},
+		{"protocol outside range", json.RawMessage(`{"protocol":2,"min_protocol":3,"max_protocol":4}`)},
+		{"disjoint range", json.RawMessage(`{"protocol":3,"min_protocol":3,"max_protocol":4}`)},
+		{"legacy v1 rejected", json.RawMessage(`{"protocol":1,"host":"gitpulse"}`)},
+		{"negative min_protocol", json.RawMessage(`{"protocol":2,"min_protocol":-1}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := roundTrip(t, hostOpts(), Request{ID: "bad", Op: OpHello, Params: tc.params})[0]
@@ -474,9 +475,9 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		})
 	}
 
-	// Legacy Protocol 1 hosts sending {"protocol": 1, "host": "gitpulse"} keep
-	// working and receive min_protocol and max_protocol bounds.
-	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":1,"host":"gitpulse"}`)})[0]
+	// Protocol 2 hosts sending {"protocol": 2, "host": "gitpulse"} negotiate
+	// cleanly and receive min_protocol and max_protocol bounds.
+	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":2,"host":"gitpulse"}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}
@@ -498,11 +499,11 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 	}
 
 	// A newer host advertising an overlapping min_protocol..max_protocol range
-	// negotiates Protocol 1 cleanly, and unknown request fields are ignored.
+	// negotiates Protocol 2 cleanly, and unknown request fields are ignored.
 	resp = roundTrip(t, hostOpts(), Request{
 		ID:     "neg",
 		Op:     OpHello,
-		Params: json.RawMessage(`{"protocol":2,"min_protocol":1,"max_protocol":2,"host":"gitpulse","future_flag":true}`),
+		Params: json.RawMessage(`{"protocol":3,"min_protocol":2,"max_protocol":3,"host":"gitpulse","future_flag":true}`),
 	})[0]
 	if !resp.OK {
 		t.Fatalf("overlapping range negotiation failed: %+v", resp.Error)
@@ -511,8 +512,8 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 	if err := json.Unmarshal(resp.Result, &negotiated); err != nil {
 		t.Fatal(err)
 	}
-	if negotiated.Protocol != 1 || negotiated.MinProtocol != MinProtocolVersion || negotiated.MaxProtocol != MaxProtocolVersion {
-		t.Errorf("negotiated = %+v, want protocol=1 range=[%d,%d]", negotiated, MinProtocolVersion, MaxProtocolVersion)
+	if negotiated.Protocol != 2 || negotiated.MinProtocol != MinProtocolVersion || negotiated.MaxProtocol != MaxProtocolVersion {
+		t.Errorf("negotiated = %+v, want protocol=2 range=[%d,%d]", negotiated, MinProtocolVersion, MaxProtocolVersion)
 	}
 }
 
@@ -712,7 +713,7 @@ func TestCancellationEndsServeWhileStdinStaysOpen(t *testing.T) {
 	go func() { done <- srv.Serve(ctx, pr) }()
 
 	// One full round trip proves the server was live on the blocking read.
-	req, err := json.Marshal(Request{ID: "live", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
+	req, err := json.Marshal(Request{ID: "live", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -896,7 +897,7 @@ func TestServerAttachReusesStateAndResetsWriteError(t *testing.T) {
 
 	// Second attachment with a healthy writer must not inherit the stale laneErr.
 	var out bytes.Buffer
-	if err := srv.Attach(context.Background(), strings.NewReader(`{"id":"2","op":"hello","params":{"protocol":1}}`+"\n"), &out); err != nil {
+	if err := srv.Attach(context.Background(), strings.NewReader(`{"id":"2","op":"hello","params":{"protocol":2}}`+"\n"), &out); err != nil {
 		t.Fatalf("second Attach inherited stale error: %v", err)
 	}
 	var resp Response
@@ -1005,7 +1006,7 @@ func TestGovernanceSummaryMatchesTUIStrictSummary(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			responses := roundTrip(t, tc.opts,
-				Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+				Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)},
 				Request{ID: "g", Op: OpGovernanceStatus},
 			)
 			if len(responses) != 2 || !responses[0].OK || !responses[1].OK {

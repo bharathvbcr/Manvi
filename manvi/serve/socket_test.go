@@ -835,7 +835,7 @@ func TestSocketTwoTakeoversAtOnceLeaveExactlyOneController(t *testing.T) {
 	}
 	working := 0
 	for _, client := range []*socketClient{b, c} {
-		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"hello","params":{"protocol":1}}` + "\n"))
+		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"hello","params":{"protocol":2}}` + "\n"))
 		if resp, err := client.read(3 * time.Second); err == nil && resp.ID == "probe" && resp.OK {
 			working++
 		}

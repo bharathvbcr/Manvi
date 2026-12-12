@@ -64,7 +64,7 @@ func TestHostRPCBidirectionalRoundTrip(t *testing.T) {
 	helloLine, _ := json.Marshal(Request{
 		ID:     "1",
 		Op:     OpHello,
-		Params: json.RawMessage(`{"protocol":1,"host":"gitpulse","budget_authority":true}`),
+		Params: json.RawMessage(`{"protocol":2,"host":"gitpulse","budget_authority":true}`),
 	})
 	if _, err := hostToSrvW.Write(append(helloLine, '\n')); err != nil {
 		t.Fatal(err)

@@ -564,7 +564,7 @@ func TestRefineIsAHostOperationOnItsOwnLane(t *testing.T) {
 	module := WorkbenchModule{Client: env.client, Runner: env.runner, Configuration: &refineConfig, Devmap: func(string) DevmapClient { return env.devmap }}
 	root := devmapRoot(t)
 	responses := roundTrip(t, Options{Modules: []Module{module}},
-		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)},
 		Request{ID: "refine", Op: OpWorkRefine, Params: json.RawMessage(`{"id":"t","request_id":"w","expected_revision":2,"repo_root":` + quote(root) + `}`)})
 	responses = byID(t, responses, "hello", "refine")
 	if !strings.Contains(string(responses[0].Result), `"`+OpWorkRefine+`"`) {

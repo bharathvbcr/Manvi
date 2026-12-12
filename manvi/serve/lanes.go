@@ -26,9 +26,9 @@ import (
 //
 // Lanes keep the two properties serial dispatch had for free:
 //
-//   - Order within a family. Two workbench writes a host pipelines still run in
-//     the order it sent them, so nothing that relied on serial execution of
-//     store operations can observe a reordering.
+//   - Order within a family. Two operations in the same family a host pipelines
+//     still run in the order it sent them, so nothing that relied on serial
+//     execution of typed workbench operations can observe a reordering.
 //   - A bound. The number of goroutines is the number of lanes, fixed at
 //     build time, and each lane queues at most laneQueue requests. A request
 //     that finds its lane's queue full is answered E_BUSY at once rather than
@@ -67,7 +67,7 @@ func laneFor(op string) string {
 	switch {
 	case op == OpWorkRefine:
 		// One model call that outlives the work lane's minute: on its own lane it
-		// cannot hold the board reads and writes queued behind it.
+		// cannot hold other typed workbench operations queued behind it.
 		return "refine"
 	case op == OpWorkAssistComplete:
 		// A model call of the host's own, independent of the refine and
@@ -81,11 +81,11 @@ func laneFor(op string) string {
 		return "managed-continue"
 	case strings.HasPrefix(op, "work.scan."):
 		// Its own lane: a scan claim checks the index and must not queue
-		// behind, or hold up, board reads and writes.
+		// behind, or hold up, other typed workbench operations.
 		return "scan"
 	case op == OpTasksOrganize || op == OpTasksSuggest:
 		// Board-wide read analytics hydrate many items and must not hold up
-		// board CRUD writes (such as work.items.put) on the work lane.
+		// other typed workbench operations on the work lane.
 		return "work-read"
 	case strings.HasPrefix(op, "work.mavi."):
 		return "mavi"

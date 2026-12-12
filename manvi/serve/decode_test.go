@@ -55,14 +55,14 @@ func TestHelloEnforcesRequiredProtocolAndNegotiatesVersionRanges(t *testing.T) {
 		"empty object":       json.RawMessage(`{}`),
 		"zero protocol":      json.RawMessage(`{"protocol":0}`),
 		"negative protocol":  json.RawMessage(`{"protocol":-1}`),
-		"negative min":       json.RawMessage(`{"protocol":1,"min_protocol":-1}`),
-		"negative max":       json.RawMessage(`{"protocol":1,"max_protocol":-1}`),
-		"inverted range":     json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":1}`),
-		"protocol outside":   json.RawMessage(`{"protocol":3,"min_protocol":1,"max_protocol":2}`),
-		"non-overlapping":    json.RawMessage(`{"protocol":2,"min_protocol":2,"max_protocol":3}`),
-		"single mismatch":    json.RawMessage(`{"protocol":2,"host":"gitpulse"}`),
+		"negative min":       json.RawMessage(`{"protocol":2,"min_protocol":-1}`),
+		"negative max":       json.RawMessage(`{"protocol":2,"max_protocol":-1}`),
+		"inverted range":     json.RawMessage(`{"protocol":2,"min_protocol":3,"max_protocol":2}`),
+		"protocol outside":   json.RawMessage(`{"protocol":4,"min_protocol":2,"max_protocol":3}`),
+		"non-overlapping":    json.RawMessage(`{"protocol":3,"min_protocol":3,"max_protocol":4}`),
+		"legacy v1 mismatch": json.RawMessage(`{"protocol":1,"host":"gitpulse"}`),
 		"non-object params":  json.RawMessage(`[1]`),
-		"duplicate protocol": json.RawMessage(`{"protocol":1,"protocol":1}`),
+		"duplicate protocol": json.RawMessage(`{"protocol":2,"protocol":2}`),
 	}
 	for name, params := range invalid {
 		t.Run("reject/"+name, func(t *testing.T) {
@@ -73,19 +73,19 @@ func TestHelloEnforcesRequiredProtocolAndNegotiatesVersionRanges(t *testing.T) {
 		})
 	}
 	// Trailing token directly on hello raw params is rejected with E_BAD_REQUEST.
-	if _, e := New(&strings.Builder{}, hostOpts()).hello(json.RawMessage(`{"protocol":1} {}`)); e == nil || e.Code != ErrBadRequest {
+	if _, e := New(&strings.Builder{}, hostOpts()).hello(json.RawMessage(`{"protocol":2} {}`)); e == nil || e.Code != ErrBadRequest {
 		t.Fatalf("hello(trailing token) = %+v, want E_BAD_REQUEST", e)
 	}
 
-	// Valid hello requests (including legacy Protocol 1 host, range negotiation,
-	// and unknown additive fields) succeed and negotiate Protocol 1.
+	// Valid hello requests (including Protocol 2 host, range negotiation,
+	// and unknown additive fields) succeed and negotiate Protocol 2.
 	valid := map[string]json.RawMessage{
-		"legacy gitpulse":     json.RawMessage(`{"protocol":1,"host":"gitpulse"}`),
-		"exact range":         json.RawMessage(`{"protocol":1,"min_protocol":1,"max_protocol":1}`),
-		"newer host overlap":  json.RawMessage(`{"protocol":2,"min_protocol":1,"max_protocol":2,"host":"gitpulse"}`),
-		"min only overlap":    json.RawMessage(`{"protocol":2,"min_protocol":1}`),
-		"max only overlap":    json.RawMessage(`{"protocol":1,"max_protocol":2}`),
-		"unknown extra field": json.RawMessage(`{"protocol":1,"host":"gitpulse","future_capability":true}`),
+		"gitpulse v2":         json.RawMessage(`{"protocol":2,"host":"gitpulse"}`),
+		"exact range":         json.RawMessage(`{"protocol":2,"min_protocol":2,"max_protocol":2}`),
+		"newer host overlap":  json.RawMessage(`{"protocol":3,"min_protocol":2,"max_protocol":3,"host":"gitpulse"}`),
+		"min only overlap":    json.RawMessage(`{"protocol":3,"min_protocol":2}`),
+		"max only overlap":    json.RawMessage(`{"protocol":2,"max_protocol":3}`),
+		"unknown extra field": json.RawMessage(`{"protocol":2,"host":"gitpulse","future_capability":true}`),
 	}
 	for name, params := range valid {
 		t.Run("accept/"+name, func(t *testing.T) {
@@ -119,7 +119,7 @@ func TestAllWireOperationsIgnoreUnknownFields(t *testing.T) {
 	}
 
 	requests := []Request{
-		{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1,"host":"gitpulse","unknown_additive":true}`)},
+		{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":2,"host":"gitpulse","unknown_additive":true}`)},
 		{ID: "policy_file", Op: OpPolicyCheckFile, Params: json.RawMessage(`{"root":` + quote(root) + `,"path":"a.go","op":"write","unknown_additive":true}`)},
 		{ID: "policy_cmd", Op: OpPolicyCheckCommand, Params: json.RawMessage(`{"root":` + quote(root) + `,"command":"go test ./...","unknown_additive":true}`)},
 		{ID: "chat_forget", Op: OpChatForget, Params: json.RawMessage(`{"session_id":"s1","unknown_additive":true}`)},

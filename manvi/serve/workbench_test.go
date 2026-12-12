@@ -34,7 +34,7 @@ func TestEnhancementConfigurationIsNegotiatedWithoutOpeningStorageOrProviders(t 
 	})
 	configuration := &EnhancementConfiguration{OK: true, Provider: "local", Model: "chosen-model", ModelSource: "llm.local.model", Providers: []string{"local", "anthropic"}}
 	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner, Configuration: configuration}}},
-		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)},
 		Request{ID: "configuration", Op: "work.enhancements.configuration"},
 		Request{ID: "empty", Op: "work.enhancements.configuration", Params: json.RawMessage(`{}`)},
 		Request{ID: "unknown", Op: "work.enhancements.configuration", Params: json.RawMessage(`{"provider":"other"}`)},
@@ -66,44 +66,73 @@ func TestEnhancementConfigurationIsNegotiatedWithoutOpeningStorageOrProviders(t 
 func TestWorkbenchHostProtocolReachesTheRealPersistentStore(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	t.Cleanup(client.Close)
-	options := Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}}
-	responses := roundTrip(t, options,
-		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
-		Request{ID: "repo", Op: "work.repositories.put", Params: json.RawMessage(`{"request_id":"r","id":"repo","expected_revision":0,"name":"Manvi","identity_key":"clone:r"}`)},
-		Request{ID: "workspace", Op: "work.workspaces.put", Params: json.RawMessage(`{"request_id":"w","id":"ws","expected_revision":0,"name":"Devtools","repository_ids":["repo"]}`)},
-		Request{ID: "task", Op: "work.items.put", Params: json.RawMessage(`{"request_id":"t","id":"task","expected_revision":0,"title":"Fix startup lag","repository_ids":["repo"],"primary_repository_id":"repo"}`)},
-		Request{ID: "bad", Op: "work.items.put", Params: json.RawMessage(`{"request_id":"stale","id":"task","expected_revision":0,"title":"Overwrite","repository_ids":["repo"],"primary_repository_id":"repo"}`)},
-		Request{ID: "board", Op: "work.items.list", Params: json.RawMessage(`{"workspace_id":"ws"}`)})
-	for _, r := range responses {
-		if r.ID == "bad" {
-			if r.OK || r.Error == nil || r.Error.Code != "revision_conflict" {
-				t.Fatalf("typed conflict lost: %+v", r)
-			}
-		} else if !r.OK {
-			t.Fatalf("host request failed: %+v", r)
+	// Board CRUD runs directly via store.Client.Workbench, not over manvi serve.
+	for _, call := range []struct {
+		method string
+		params string
+	}{
+		{"repositories.put", `{"request_id":"r","id":"repo","expected_revision":0,"name":"Manvi","identity_key":"clone:r"}`},
+		{"workspaces.put", `{"request_id":"w","id":"ws","expected_revision":0,"name":"Devtools","repository_ids":["repo"]}`},
+		{"items.put", `{"request_id":"t","id":"task","expected_revision":0,"title":"Fix startup lag","repository_ids":["repo"],"primary_repository_id":"repo"}`},
+	} {
+		if _, err := client.Workbench(t.Context(), call.method, json.RawMessage(call.params)); err != nil {
+			t.Fatalf("seed %s failed: %v", call.method, err)
 		}
 	}
-	for _, method := range store.WorkbenchMethods() {
-		if !strings.Contains(string(responses[0].Result), `"work.`+method+`"`) {
-			t.Fatalf("hello did not negotiate %s", method)
+	if _, err := client.Workbench(t.Context(), "items.put", json.RawMessage(`{"request_id":"stale","id":"task","expected_revision":0,"title":"Overwrite","repository_ids":["repo"],"primary_repository_id":"repo"}`)); err == nil {
+		t.Fatal("stale items.put unexpectedly succeeded")
+	} else {
+		var refusal *store.WorkbenchError
+		if !errors.As(err, &refusal) || refusal.Code != "revision_conflict" {
+			t.Fatalf("typed conflict lost: %v", err)
 		}
+	}
+	boardRaw, err := client.Workbench(t.Context(), "items.list", json.RawMessage(`{"workspace_id":"ws"}`))
+	if err != nil {
+		t.Fatalf("items.list failed: %v", err)
 	}
 	var board struct {
 		Total int `json:"total"`
 		Shown int `json:"shown"`
 	}
-	if err := json.Unmarshal(responses[5].Result, &board); err != nil {
+	if err := json.Unmarshal(boardRaw, &board); err != nil {
 		t.Fatal(err)
 	}
 	if board.Total != 1 || board.Shown != 1 {
-		t.Fatalf("board = %s", responses[5].Result)
+		t.Fatalf("board = %s", boardRaw)
+	}
+
+	// Over the v2 wire, WorkbenchModule advertises only typed Go-owned ops
+	// (never the 58 untyped dc-store CRUD proxies) and reaches the same store.
+	options := Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}}
+	responses := byID(t, roundTrip(t, options,
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)},
+		Request{ID: "suggest", Op: OpTasksSuggest, Params: json.RawMessage(`{}`)},
+		Request{ID: "crud", Op: "work.items.list", Params: json.RawMessage(`{"workspace_id":"ws"}`)},
+	), "hello", "suggest", "crud")
+	if !responses[0].OK {
+		t.Fatalf("hello failed: %+v", responses[0])
+	}
+	for _, method := range store.WorkbenchMethods() {
+		if strings.Contains(string(responses[0].Result), `"work.`+method+`"`) {
+			t.Fatalf("hello advertised untyped proxy work.%s under protocol v2", method)
+		}
+	}
+	if !strings.Contains(string(responses[0].Result), `"`+OpTasksSuggest+`"`) {
+		t.Fatalf("hello did not advertise %s: %s", OpTasksSuggest, responses[0].Result)
+	}
+	if !responses[1].OK {
+		t.Fatalf("typed workbench op %s failed: %+v", OpTasksSuggest, responses[1])
+	}
+	if responses[2].OK || responses[2].Error == nil || responses[2].Error.Code != ErrBadRequest {
+		t.Fatalf("untyped CRUD proxy work.items.list was not rejected with E_BAD_REQUEST: %+v", responses[2])
 	}
 }
 
 func TestWorkbenchRequiresAnExplicitHostModule(t *testing.T) {
-	responses := roundTrip(t, Options{}, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)}, Request{ID: "work", Op: "work.items.list"})
-	if strings.Contains(string(responses[0].Result), `"work.items.list"`) || responses[1].OK {
-		t.Fatal("default server implicitly enabled profile mutations")
+	responses := roundTrip(t, Options{}, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":2}`)}, Request{ID: "work", Op: OpTasksSuggest})
+	if strings.Contains(string(responses[0].Result), `"`+OpTasksSuggest+`"`) || responses[1].OK {
+		t.Fatal("default server implicitly enabled workbench operations")
 	}
 	if err := New(&strings.Builder{}, Options{Modules: []Module{WorkbenchModule{}}}).Serve(t.Context(), strings.NewReader("")); err == nil {
 		t.Fatal("nil workbench client was accepted")
@@ -113,28 +142,32 @@ func TestWorkbenchRequiresAnExplicitHostModule(t *testing.T) {
 func TestEnhancementLifecycleUsesTheHostBoundaryAndPreservesTaskEvidence(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	t.Cleanup(client.Close)
-	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}},
-		Request{ID: "repo", Op: "work.repositories.put", Params: json.RawMessage(`{"request_id":"r","id":"r","expected_revision":0,"name":"Manvi","identity_key":"local:r"}`)},
-		Request{ID: "task", Op: "work.items.put", Params: json.RawMessage(`{"request_id":"t","id":"t","expected_revision":0,"title":"fix bug","description":"Exact error E42","repository_ids":["r"],"primary_repository_id":"r"}`)},
-		Request{ID: "prepare", Op: "work.enhancements.create", Params: json.RawMessage(`{"request_id":"create","id":"e","expected_revision":0,"task_id":"t","source_revision":1,"fields":["title"],"provider":"local","model":"test-model"}`)},
-		Request{ID: "ready", Op: "work.enhancements.complete", Params: json.RawMessage(`{"request_id":"complete","id":"e","expected_revision":1,"title":"Resolve the E42 failure"}`)},
-		Request{ID: "accept", Op: "work.enhancements.accept", Params: json.RawMessage(`{"request_id":"accept","id":"e","expected_revision":2,"expected_task_revision":1,"fields":["title"]}`)},
-		Request{ID: "replay", Op: "work.enhancements.accept", Params: json.RawMessage(`{"request_id":"accept","id":"e","expected_revision":2,"expected_task_revision":1,"fields":["title"]}`)},
-		Request{ID: "task-after", Op: "work.items.get", Params: json.RawMessage(`{"id":"t"}`)},
-		Request{ID: "undo-stale", Op: "work.enhancements.undo", Params: json.RawMessage(`{"request_id":"undo-stale","id":"e","expected_revision":3,"expected_task_revision":1}`)},
-		Request{ID: "undo", Op: "work.enhancements.undo", Params: json.RawMessage(`{"request_id":"undo","id":"e","expected_revision":3,"expected_task_revision":2}`)},
-		Request{ID: "list", Op: "work.enhancements.list", Params: json.RawMessage(`{"task_id":"t","limit":1}`)},
-	)
-	for _, response := range responses {
-		if response.ID == "undo-stale" {
-			if response.OK || response.Error == nil || response.Error.Code != "revision_conflict" {
-				t.Fatalf("lost stale-undo refusal: %+v", response)
-			}
-		} else if !response.OK {
-			t.Fatalf("enhancement request failed: %+v", response)
+	call := func(method, params string) json.RawMessage {
+		t.Helper()
+		res, err := client.Workbench(t.Context(), method, json.RawMessage(params))
+		if err != nil {
+			t.Fatalf("%s failed: %v", method, err)
+		}
+		return res
+	}
+	call("repositories.put", `{"request_id":"r","id":"r","expected_revision":0,"name":"Manvi","identity_key":"local:r"}`)
+	call("items.put", `{"request_id":"t","id":"t","expected_revision":0,"title":"fix bug","description":"Exact error E42","repository_ids":["r"],"primary_repository_id":"r"}`)
+	call("enhancements.create", `{"request_id":"create","id":"e","expected_revision":0,"task_id":"t","source_revision":1,"fields":["title"],"provider":"local","model":"test-model"}`)
+	call("enhancements.complete", `{"request_id":"complete","id":"e","expected_revision":1,"title":"Resolve the E42 failure"}`)
+	accept1 := call("enhancements.accept", `{"request_id":"accept","id":"e","expected_revision":2,"expected_task_revision":1,"fields":["title"]}`)
+	accept2 := call("enhancements.accept", `{"request_id":"accept","id":"e","expected_revision":2,"expected_task_revision":1,"fields":["title"]}`)
+	taskAfter := call("items.get", `{"id":"t"}`)
+	if _, err := client.Workbench(t.Context(), "enhancements.undo", json.RawMessage(`{"request_id":"undo-stale","id":"e","expected_revision":3,"expected_task_revision":1}`)); err == nil {
+		t.Fatal("stale undo unexpectedly succeeded")
+	} else {
+		var refusal *store.WorkbenchError
+		if !errors.As(err, &refusal) || refusal.Code != "revision_conflict" {
+			t.Fatalf("lost stale-undo refusal: %v", err)
 		}
 	}
-	if string(responses[4].Result) != string(responses[5].Result) {
+	call("enhancements.undo", `{"request_id":"undo","id":"e","expected_revision":3,"expected_task_revision":2}`)
+	listRaw := call("enhancements.list", `{"task_id":"t","limit":1}`)
+	if string(accept1) != string(accept2) {
 		t.Fatal("uncertain retry changed the receipt")
 	}
 	var task struct {
@@ -144,7 +177,7 @@ func TestEnhancementLifecycleUsesTheHostBoundaryAndPreservesTaskEvidence(t *test
 			Revision    int    `json:"revision"`
 		} `json:"item"`
 	}
-	if err := json.Unmarshal(responses[6].Result, &task); err != nil {
+	if err := json.Unmarshal(taskAfter, &task); err != nil {
 		t.Fatal(err)
 	}
 	if task.Item.Title != "Resolve the E42 failure" || task.Item.Description != "Exact error E42" || task.Item.Revision != 2 {
@@ -156,7 +189,7 @@ func TestEnhancementLifecycleUsesTheHostBoundaryAndPreservesTaskEvidence(t *test
 			State string `json:"state"`
 		} `json:"items"`
 	}
-	if err := json.Unmarshal(responses[9].Result, &listing); err != nil {
+	if err := json.Unmarshal(listRaw, &listing); err != nil {
 		t.Fatal(err)
 	}
 	if listing.Total != 1 || len(listing.Items) != 1 || listing.Items[0].State != "undone" {
