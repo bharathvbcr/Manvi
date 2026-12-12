@@ -1,9 +1,12 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -12,18 +15,21 @@ import (
 )
 
 const (
-	OpMaviStart     = "work.mavi.start"
-	OpMaviSend      = "work.mavi.send"
-	OpMaviPoll      = "work.mavi.poll"
-	OpMaviAnswer    = "work.mavi.answer"
-	OpMaviInterrupt = "work.mavi.interrupt"
-	OpMaviStop      = "work.mavi.stop"
+	OpMaviStart       = "work.mavi.start"
+	OpMaviSend        = "work.mavi.send"
+	OpMaviPoll        = "work.mavi.poll"
+	OpMaviAnswer      = "work.mavi.answer"
+	OpMaviInterrupt   = "work.mavi.interrupt"
+	OpMaviStop        = "work.mavi.stop"
+	OpMaviFingerprint = "work.mavi.fingerprint"
 )
 
 const (
-	maxMaviSessions   = 32
-	maxMaviPollWaitMS = 100
-	defaultMaviWaitMS = 25
+	maxMaviSessions         = 32
+	maxMaviPollWaitMS       = 100
+	defaultMaviWaitMS       = 25
+	maxMaviFingerprintBytes = 4 * 1024 * 1024
+	maxMaviFingerprintItems = 5000
 )
 
 // MaviStartParams starts a local Mavi interactive session behind Manvi's
@@ -87,15 +93,37 @@ type MaviApprovalRequest struct {
 
 // MaviPollResult returns buffered events, liveness, and supervisor telemetry.
 type MaviPollResult struct {
-	Events           []MaviEvent `json:"events"`
-	Ended            bool        `json:"ended"`
-	ExitError        string      `json:"exit_error,omitempty"`
-	Stalled          bool        `json:"stalled,omitempty"`
-	NoProgressSteps  int         `json:"no_progress_steps,omitempty"`
-	Repeated         bool        `json:"repeated,omitempty"`
-	TruncatedBySteps bool        `json:"truncated_by_steps,omitempty"`
-	CostUSD          float64     `json:"cost_usd,omitempty"`
-	BudgetExceeded   bool        `json:"budget_exceeded,omitempty"`
+	Events           []MaviEvent           `json:"events"`
+	Pending          []MaviApprovalRequest `json:"pending,omitempty"`
+	Ended            bool                  `json:"ended"`
+	ExitError        string                `json:"exit_error,omitempty"`
+	Stalled          bool                  `json:"stalled,omitempty"`
+	NoProgressSteps  int                   `json:"no_progress_steps,omitempty"`
+	Repeated         bool                  `json:"repeated,omitempty"`
+	TruncatedBySteps bool                  `json:"truncated_by_steps,omitempty"`
+	CostUSD          float64               `json:"cost_usd,omitempty"`
+	BudgetExceeded   bool                  `json:"budget_exceeded,omitempty"`
+}
+
+// MaviFingerprintParams requests a read-only worktree fingerprint for dir.
+type MaviFingerprintParams struct {
+	Dir string `json:"dir"`
+}
+
+// MaviFingerprintEntry is one changed path's porcelain code and lstat metadata.
+type MaviFingerprintEntry struct {
+	Path    string `json:"path"`
+	Code    string `json:"code"`
+	Len     *int64 `json:"len,omitempty"`
+	MtimeNS *int64 `json:"mtime_ns,omitempty"`
+}
+
+// MaviFingerprintResult is work.mavi.fingerprint's answer.
+type MaviFingerprintResult struct {
+	InRepo  bool                   `json:"in_repo"`
+	Root    string                 `json:"root,omitempty"`
+	Partial bool                   `json:"partial,omitempty"`
+	Entries []MaviFingerprintEntry `json:"entries,omitempty"`
 }
 
 // MaviAnswerParams answers an inline permission prompt on a supervised Mavi session.
@@ -112,11 +140,12 @@ type MaviControlParams struct {
 }
 
 type maviSessionEntry struct {
-	id          string
-	budgetGroup string
-	ctx         context.Context
-	cancel      context.CancelFunc
-	provider    *supervisedSession
+	id           string
+	providerName string
+	budgetGroup  string
+	ctx          context.Context
+	cancel       context.CancelFunc
+	provider     *supervisedSession
 
 	mu       sync.Mutex
 	started  bool
@@ -253,14 +282,15 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 	}
 
 	entry := &maviSessionEntry{
-		id:          in.SessionID,
-		budgetGroup: in.BudgetGroup,
-		ctx:         sessCtx,
-		cancel:      cancel,
-		provider:    sup,
-		pending:     make(map[string]codingagent.Request),
-		notifyCh:    make(chan struct{}),
-		done:        make(chan struct{}),
+		id:           in.SessionID,
+		providerName: in.Provider,
+		budgetGroup:  in.BudgetGroup,
+		ctx:          sessCtx,
+		cancel:       cancel,
+		provider:     sup,
+		pending:      make(map[string]codingagent.Request),
+		notifyCh:     make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 
 	r.mu.Lock()
@@ -458,6 +488,20 @@ func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (Mavi
 	entry.queue = nil
 	ended := entry.ended
 	exitErr := entry.exitErr
+	var pending []MaviApprovalRequest
+	if len(entry.pending) > 0 {
+		pending = make([]MaviApprovalRequest, 0, len(entry.pending))
+		for _, req := range entry.pending {
+			pending = append(pending, MaviApprovalRequest{
+				ID:       req.ID,
+				ThreadID: req.ThreadID,
+				TurnID:   req.TurnID,
+				Kind:     req.Kind,
+				Payload:  req.Payload,
+				Digest:   req.Digest,
+			})
+		}
+	}
 	entry.mu.Unlock()
 
 	if events == nil {
@@ -466,6 +510,7 @@ func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (Mavi
 	snap := entry.provider.Snapshot()
 	return MaviPollResult{
 		Events:           events,
+		Pending:          pending,
 		Ended:            ended,
 		ExitError:        exitErr,
 		Stalled:          snap.Stalled,
@@ -577,6 +622,176 @@ func (r *ManagedRunner) closeMaviSessions() {
 		entry.cancel()
 		r.budgetPool().DetachRun(entry.budgetGroup, entry.id)
 	}
+}
+
+// NewMaviManagedRunner builds a standalone ManagedRunner for interactive Mavi
+// sessions (work.mavi.*) without requiring a workbench store.
+func NewMaviManagedRunner(factory ManagedFactory, failureText func(error) string) (*ManagedRunner, error) {
+	if factory == nil || failureText == nil {
+		return nil, errors.New("mavi managed runner requires a provider factory and error scrubber")
+	}
+	return &ManagedRunner{
+		factory:      factory,
+		failureText:  failureText,
+		jobs:         make(map[string]*managedJob),
+		follows:      make(map[string]*armedFollow),
+		pool:         NewBudgetPool(),
+		maviSessions: make(map[string]*maviSessionEntry),
+	}, nil
+}
+
+// MaviModule registers the interactive Mavi session and worktree fingerprint
+// operations for a socket-served daemon running without --workbench-db.
+type MaviModule struct {
+	Managed *ManagedRunner
+}
+
+// Configure implements Module.
+func (m MaviModule) Configure(r *Router) error {
+	if m.Managed == nil {
+		return errors.New("mavi module has no managed runner")
+	}
+	r.managedProviders = append([]string(nil), codingagent.ManagedProviders...)
+	r.managedCapabilities = []string{
+		"progress_supervisor",
+		"budget_pool",
+		"stall_telemetry",
+		"turn_and_budget_caps",
+		"mavi_session",
+		"mavi_fingerprint",
+	}
+	return registerMaviOps(r, m.Managed)
+}
+
+func registerMaviOps(r *Router, managed *ManagedRunner) error {
+	if err := r.Register(OpMaviStart, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.MaviStart(ctx, raw)
+	}); err != nil {
+		return err
+	}
+	if err := r.Register(OpMaviSend, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.MaviSend(ctx, raw)
+	}); err != nil {
+		return err
+	}
+	if err := r.Register(OpMaviPoll, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.MaviPoll(ctx, raw)
+	}); err != nil {
+		return err
+	}
+	if err := r.Register(OpMaviAnswer, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.MaviAnswer(ctx, raw)
+	}); err != nil {
+		return err
+	}
+	if err := r.Register(OpMaviInterrupt, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.MaviInterrupt(raw)
+	}); err != nil {
+		return err
+	}
+	if err := r.Register(OpMaviStop, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.MaviStop(raw)
+	}); err != nil {
+		return err
+	}
+	return r.Register(OpMaviFingerprint, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return MaviFingerprint(ctx, raw)
+	})
+}
+
+// MaviFingerprint reads the Git worktree porcelain status and lstat metadata
+// for dir without mutating the repository or spawning a new SSH session.
+func MaviFingerprint(ctx context.Context, raw json.RawMessage) (MaviFingerprintResult, *Error) {
+	var in MaviFingerprintParams
+	if e := decodeParams(raw, OpMaviFingerprint, &in); e != nil {
+		return MaviFingerprintResult{}, e
+	}
+	dir := strings.TrimSpace(in.Dir)
+	if dir == "" || strings.ContainsAny(dir, "\x00\n\r") {
+		return MaviFingerprintResult{}, badRequest("work.mavi.fingerprint requires a valid dir")
+	}
+	if dir == "~" || strings.HasPrefix(dir, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return MaviFingerprintResult{}, badRequest("cannot resolve home directory")
+		}
+		if dir == "~" {
+			dir = home
+		} else {
+			dir = filepath.Join(home, strings.TrimPrefix(dir, "~/"))
+		}
+	}
+	if !filepath.IsAbs(dir) {
+		return MaviFingerprintResult{}, badRequest("work.mavi.fingerprint requires an absolute or ~/ dir")
+	}
+	dir = filepath.Clean(dir)
+	info, statErr := os.Stat(dir)
+	if statErr != nil || !info.IsDir() {
+		return MaviFingerprintResult{}, badRequest("directory %q does not exist", dir)
+	}
+
+	topRaw, _, err := runGit(ctx, dir, 64*1024, "rev-parse", "--show-toplevel")
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "not a git repository") {
+			return MaviFingerprintResult{InRepo: false}, nil
+		}
+		return MaviFingerprintResult{}, workbenchHostError("worktree fingerprint", err)
+	}
+	top := strings.TrimSpace(string(topRaw))
+	if top == "" || !filepath.IsAbs(top) {
+		return MaviFingerprintResult{}, workbenchHostError("worktree fingerprint", errors.New("git rev-parse returned empty root"))
+	}
+
+	porcelain, truncated, err := runGit(
+		ctx,
+		top,
+		maxMaviFingerprintBytes,
+		"--no-optional-locks",
+		"status",
+		"--porcelain=v1",
+		"-z",
+		"--untracked-files=all",
+		"--ignore-submodules=dirty",
+	)
+	if err != nil {
+		return MaviFingerprintResult{}, workbenchHostError("worktree fingerprint", err)
+	}
+
+	res := MaviFingerprintResult{
+		InRepo:  true,
+		Root:    top,
+		Partial: truncated,
+		Entries: []MaviFingerprintEntry{},
+	}
+	fields := bytes.Split(porcelain, []byte{0})
+	for i := 0; i < len(fields); i++ {
+		field := fields[i]
+		if len(field) < 4 {
+			continue
+		}
+		code := string(field[:2])
+		relPath := string(field[3:])
+		if len(code) > 0 && (code[0] == 'R' || code[0] == 'C') {
+			i++
+		}
+		if len(res.Entries) >= maxMaviFingerprintItems {
+			res.Partial = true
+			break
+		}
+		entry := MaviFingerprintEntry{
+			Path: relPath,
+			Code: code,
+		}
+		if st, lerr := os.Lstat(filepath.Join(top, filepath.FromSlash(relPath))); lerr == nil {
+			sz := st.Size()
+			mt := st.ModTime().UnixNano()
+			entry.Len = &sz
+			entry.MtimeNS = &mt
+		}
+		res.Entries = append(res.Entries, entry)
+	}
+	return res, nil
 }
 
 const (

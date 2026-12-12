@@ -1014,12 +1014,29 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	// runs it after settle: the demotion is one of the ways a command that the
 	// ladder refused ends up permitted, and a rung placed before it never sees
 	// those.
-	refusal, err := gate.EvaluateRedirects(p.Command, id, p.Scope != nil, func(target string) (policy.Decision, error) {
-		if p.Root == "" {
-			return policy.Decision{}, errCommandRootMissing
-		}
-		return s.evaluateHostWrite(p.Root, target, dc.OpWrite, false, p.Scope), nil
-	})
+	refusal, err := gate.EvaluateRedirectsOpsInRoot(p.Command, p.Root, id, p.Scope != nil,
+		func(target string, op dc.Operation) (policy.Decision, error) {
+			if p.Root == "" {
+				return policy.Decision{}, errCommandRootMissing
+			}
+			return s.evaluateHostWrite(p.Root, target, op, false, p.Scope), nil
+		},
+		func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
+			d := policy.FileGate{
+				Root:       siblingRoot,
+				Subsystems: s.subsystemsFor(siblingRoot),
+				HardRules:  s.hardRules,
+			}.EvaluateFileChange(target, nil, op, false)
+			s.recordDegraded(d.Degraded)
+			if d.Blocked() && d.Severity == policy.Hard {
+				return d, nil
+			}
+			return policy.Decision{
+				Action: policy.Allow,
+				Reason: "Sibling worktree write passed hard rules.",
+				Target: target,
+			}, nil
+		})
 	if err != nil {
 		if unreadable {
 			// The line was already refused; a redirect that could not be judged

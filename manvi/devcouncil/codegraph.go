@@ -158,10 +158,10 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		if valErr != nil {
 			return tools.Errorf("%v", valErr)
 		}
-		if q.Kind == devmapext.QuerySkeleton || q.Kind == devmapext.QueryPreview {
+		if (q.Kind == devmapext.QuerySkeleton || q.Kind == devmapext.QueryPreview) && q.File != "" {
 			if rule := r.readRefusal(q.File); rule != "" {
 				return tools.Result{
-					Text:    fmt.Sprintf("code graph %s refused for %s: %s%s", q.Kind, q.File, rule, withheldRemedy(rule)),
+					Text:    fmt.Sprintf("code graph %s refused for %s: it is withheld by %s%s", q.Kind, q.File, rule, withheldRemedy(rule)),
 					IsError: true,
 					Blocked: true,
 					Rule:    rule,

@@ -46,6 +46,11 @@ type Options struct {
 	// ExtraEnv appends or overrides environment variables on the spawned managed
 	// provider process (e.g. attenuated WAYLODE_BUDGET_ENVELOPE).
 	ExtraEnv []string
+	// Model and BaseURL optionally pin the local LLM model/endpoint for the
+	// native "manvi" managed provider; when empty, StartManvi discovers a
+	// runnable local server via local.Scan and capability probing.
+	Model   string
+	BaseURL string
 }
 
 // McpEnvVar is a single environment variable passed to an explicit ACP MCP server.
@@ -65,7 +70,7 @@ type McpServer struct {
 // ManagedProviders are the providers with a managed adapter in this package.
 // The workbench gates on this list; a provider absent from it has a terminal
 // lane and no managed one.
-var ManagedProviders = []string{"codex", "claude", "agy"}
+var ManagedProviders = []string{"codex", "claude", "agy", "manvi"}
 
 // IsManagedProvider reports whether a stored run's provider has an adapter.
 func IsManagedProvider(provider string) bool {

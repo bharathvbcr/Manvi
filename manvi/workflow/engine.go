@@ -159,6 +159,10 @@ type State struct {
 	// ActionAttempt advances only after explicit recoverable not_sent input.
 	// It stays monotonic across pauses so a native deduplication ID is never reused.
 	ActionAttempt int `json:"action_attempt,omitempty"`
+	// ApprovalAttempts counts approval-revalidation state changes on the current
+	// step. It is tracked separately from ActionAttempt so operators can
+	// reconcile a drifting form and resume within Limits.MaxActions.
+	ApprovalAttempts int `json:"approval_attempts,omitempty"`
 	// DispatchSeq increments monotonically every time Reduce emits an act
 	// command (normal step actions, approved actions, and recoveries) and is
 	// never reset across steps or pauses so every native action ID is unique.
@@ -343,6 +347,9 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 	if previous.ActionAttempt < 0 || previous.ActionAttempt > p.spec.Limits.ObservationAttempts {
 		return previous, nil, errors.New("invalid action attempt state")
 	}
+	if previous.ApprovalAttempts < 0 || previous.ApprovalAttempts > effectiveMaxApprovalRetries(p) {
+		return previous, nil, errors.New("invalid approval attempt state")
+	}
 	if previous.DispatchSeq < 0 {
 		return previous, nil, errors.New("invalid dispatch sequence state")
 	}
@@ -451,6 +458,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		}
 		s.ResumePhase = ""
 		s.Attempts = 0
+		s.ApprovalAttempts = 0
 		s.settle("", "")
 		return s, []Command{command(kind)}, nil
 	case "observe_failed":
@@ -644,10 +652,26 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if s.Phase != Acting || event.ActionID != s.ActionID(p) || step.Effect != "change" {
 			return previous, nil, errors.New("approval revalidation does not match pending action")
 		}
-		s.Phase = Observing
+		s.ApprovalAttempts++
+		s.Actions++
 		s.Observation = Observation{}
-		s.settle("", event.Reason)
-		return s, []Command{command("observe")}, nil
+		s.Attempts = 0
+		s.ActiveRecovery = ""
+		if s.Actions > p.spec.Limits.MaxActions {
+			return fail(s, FailureActionLimit, "action limit exceeded")
+		}
+		if s.ApprovalAttempts >= effectiveMaxApprovalRetries(p) {
+			s.Phase = Paused
+			s.ResumePhase = Observing
+			s.settle(FailureStateChanged, "approval retry budget exhausted: "+event.Reason)
+			return s, nil, nil
+		}
+		s.Phase = Observing
+		s.settle(FailureStateChanged, event.Reason)
+		cmd := command("observe")
+		cmd.DelayMillis = 200
+		cmd.Refocus = true
+		return s, []Command{cmd}, nil
 	case "external_interaction":
 		if s.Phase != Observing && s.Phase != PostAction {
 			return previous, nil, errors.New("external interaction observation does not match active capture")
@@ -675,6 +699,10 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 	default:
 		return previous, nil, fmt.Errorf("unsupported event %q", event.Kind)
 	}
+}
+
+func effectiveMaxApprovalRetries(p *Program) int {
+	return effectiveApprovalRetries(p.spec.Limits)
 }
 
 func fail(s State, cause FailureCode, reason string) (State, []Command, error) {
@@ -739,6 +767,7 @@ func finishConclude(p *Program, s State, step Step) (State, []Command, error) {
 	s.Observation = Observation{}
 	s.Attempts = 0
 	s.ActionAttempt = 0
+	s.ApprovalAttempts = 0
 	s.settle("", "")
 	kind := "success"
 	for _, o := range p.spec.Outcomes {
@@ -870,6 +899,7 @@ func advance(p *Program, s State, next, observed string) (State, []Command, erro
 	s.Reuse = ""
 	s.Attempts = 0
 	s.ActionAttempt = 0
+	s.ApprovalAttempts = 0
 	s.settle("", "")
 	if i == len(p.spec.Steps) {
 		s.Phase = Completed
