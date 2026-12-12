@@ -47,6 +47,10 @@ type Terminal struct {
 
 	profile render.Profile
 	unicode bool
+	// bgLight and bgKnown are the polarity the host terminal reported for its
+	// background when Start asked (OSC 11). bgKnown is false when it was not
+	// asked or did not answer in time.
+	bgLight, bgKnown bool
 	// mouse, motion, paste, focus, and kitty record what was enabled, so
 	// teardown disables exactly what setup turned on.
 	mouse  bool
@@ -102,6 +106,19 @@ func (t *Terminal) Profile() render.Profile { return t.profile }
 
 // Unicode reports whether box-drawing and block glyphs are safe to use.
 func (t *Terminal) Unicode() bool { return t.unicode }
+
+// MeasuredLightBackground reports whether the host terminal said its
+// background is light, and whether it said anything at all. It is only known
+// after Start has asked, and only when the environment had not already
+// answered; callers fall back to DetectLightBackground otherwise.
+func (t *Terminal) MeasuredLightBackground() (light, known bool) {
+	if t == nil {
+		return false, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.bgLight, t.bgKnown
+}
 
 // Border returns the border set appropriate to this terminal.
 func (t *Terminal) Border() render.Border {
@@ -186,6 +203,18 @@ func (t *Terminal) Start(opts Options) error {
 	}
 	t.saved = saved
 	t.started = true
+
+	// Ask the host for its background while the terminal is raw and before the
+	// input reader or any reporting mode exists, so the reply cannot be
+	// mistaken for a keystroke. A reply that arrives after the deadline is
+	// discarded by the input decoder.
+	t.bgLight, t.bgKnown = false, false
+	// Start has already required both ends to be a tty.
+	if shouldProbeBackground(t.profile) {
+		if bg, ok := probeBackground(t.in, t.out, probeTimeout); ok {
+			t.bgLight, t.bgKnown = isLightColor(bg)
+		}
+	}
 
 	var b strings.Builder
 	if opts.AltScreen {
@@ -624,3 +653,41 @@ func DetectProfile(out *os.File) render.Profile { return detectProfile(out) }
 
 // DetectUnicode reports whether block elements are safe, for the same reason.
 func DetectUnicode() bool { return detectUnicode() }
+
+// DetectLightBackground reports whether COLORFGBG indicates a light terminal
+// background. It inspects only the environment with zero terminal I/O and
+// defaults to false (dark) when COLORFGBG is unset or unparseable.
+func DetectLightBackground() bool {
+	return parseColorFGBGLight(os.Getenv("COLORFGBG"))
+}
+
+// parseColorFGBGLight parses the background slot (the final semicolon-separated
+// field) of COLORFGBG (e.g. "0;15", "0;7", "0;default;15"). Standard ANSI
+// light background slots are 7 (light gray/white) and 9..15 (bright colors,
+// including 15 for bright white).
+func parseColorFGBGLight(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return false
+	}
+	parts := strings.Split(v, ";")
+	if len(parts) < 2 {
+		return false
+	}
+	bgStr := strings.TrimSpace(parts[len(parts)-1])
+	if bgStr == "" {
+		return false
+	}
+	bg := 0
+	for i := 0; i < len(bgStr); i++ {
+		c := bgStr[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		bg = bg*10 + int(c-'0')
+		if bg > 15 {
+			return false
+		}
+	}
+	return bg == 7 || (bg >= 9 && bg <= 15)
+}

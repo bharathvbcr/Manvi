@@ -287,3 +287,41 @@ func TestPublicVisualMatchBindsDisplayedSanitizedPixels(t *testing.T) {
 		t.Fatal("public match leaks private hash or does not bind displayed pixels")
 	}
 }
+
+func TestResolveLadderValidatesVisualPrivacyOnEveryRung(t *testing.T) {
+	raw := paintedObservation(t, observationFixture(t))
+	a, err := CreateVisualAnchor(raw, PrivacyPolicy{PID: 1, WindowID: 2}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelRect{X: 60, Y: 40, Width: 8, Height: 8}, PixelPoint{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expand search to overlap the protected Member ID control.
+	a.Search = PixelRect{Width: 100, Height: 80}
+	secret := "private"
+	bounds := Bounds{10, 10, 20, 10}
+	raw.Nodes = append(raw.Nodes, Node{ID: "private", Role: "text_field", Name: "Member ID", Value: &secret, Bounds: &bounds})
+	policy := PrivacyPolicy{PID: 1, WindowID: 2, SensitiveTargets: []Selector{{Name: "Member ID"}}}
+
+	d := &visualDesktop{testDesktop: &testDesktop{observation: raw}}
+	session := Session{ID: "session", RunID: "run", Epoch: 1, Window: raw.Window}
+
+	// Simulate an uncompiled mixed selector reaching resolveLadder directly:
+	// rung 0 is a missing semantic selector, rung 1 is a visual anchor overlapping protected pixels.
+	uncompiled := workflow.Selector{
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "Missing"},
+			{Visual: &a},
+		},
+		Rationale: "uncompiled mixed",
+		Stability: "semantic",
+	}
+	_, _, err = resolveLadder(safetyContext(t), d, session, raw, policy, uncompiled)
+	if err == nil || !strings.Contains(err.Error(), "protected pixels") {
+		t.Fatalf("expected protected pixels error on rung 1, got: %v", err)
+	}
+	d.mu.Lock()
+	resolutions := d.resolutions
+	d.mu.Unlock()
+	if resolutions != 0 {
+		t.Fatalf("native visual resolver was called %d times despite protected pixel overlap", resolutions)
+	}
+}

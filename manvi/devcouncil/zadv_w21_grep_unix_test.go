@@ -106,11 +106,13 @@ func w21Fixture(t *testing.T, files map[string]string, w w21Writer) *fixture {
 		*c = `( : ; ` + *c + ` ) || touch "` + failed + `"`
 	}
 	counter := filepath.Join(dir, "lists")
+	lockDir := filepath.Join(dir, "hook.lock")
 	wrapper := filepath.Join(dir, "w")
 	script := fmt.Sprintf(`#!/bin/sh
 REAL=%q
 ROOT=%q
 COUNT=%q
+LOCK=%q
 if [ "$1" = search ]; then
   BODY=$(cat)
   LINK=0
@@ -119,12 +121,16 @@ if [ "$1" = search ]; then
     *'"path":"'*) LINK=1 ;;
   esac
   if [ $LINK = 1 ]; then
+    while ! mkdir "$LOCK" 2>/dev/null; do sleep 0.01; done
+    trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 %s
   fi
   printf '%%s' "$BODY" | "$REAL" "$@"
   RC=$?
   if [ $LINK = 1 ]; then
 %s
+    rmdir "$LOCK" 2>/dev/null
+    trap - EXIT INT TERM
   fi
   exit $RC
 fi
@@ -141,7 +147,7 @@ if [ "$1" = files ]; then
   fi
 fi
 exec "$REAL" "$@"
-`, real, f.root, counter, w.searchPre, w.searchPost, w.relistPre, w.relistPost)
+`, real, f.root, counter, lockDir, w.searchPre, w.searchPost, w.relistPre, w.relistPost)
 	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // an executable wrapper script in a test temp dir
 		t.Fatal(err)
 	}

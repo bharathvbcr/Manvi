@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -54,11 +55,11 @@ const Redacted = "[redacted]"
 
 // Secret holds a credential. The zero value is "not present".
 //
-// The value is sealed in a memguard Enclave rather than held as a string: it
-// is encrypted at rest, and the plaintext exists only inside an mlocked buffer
-// for the duration of a Reveal, which wipes it on the way out. What that buys
-// is narrow and worth stating exactly, because a protection nobody can
-// describe is a protection nobody can rely on:
+// The value is held in a frozen, read-only memguard LockedBuffer rather than as
+// a Go string: it lives in mlocked, guard-paged memory outside the Go heap and
+// is read directly on Reveal and RevealBytes without entering guarded or
+// acquiring memguardSlot. What that buys is narrow and worth stating exactly,
+// because a protection nobody can describe is a protection nobody can rely on:
 //
 //   - A Go string cannot be wiped. It lives on the heap until the collector
 //     takes it, it can be paged to swap, and it appears in a core dump. That
@@ -68,37 +69,50 @@ const Redacted = "[redacted]"
 //   - What this does NOT fix: keys arrive from os.LookupEnv, so the plaintext
 //     is already in this process's environment block before Secret exists —
 //     readable from /proc/<pid>/environ, from `ps e`, and in the same core
-//     dump. Sealing the harness's copy does not reach the origin, and nothing
+//     dump. Locking the harness's copy does not reach the origin, and nothing
 //     inside this package can. An operator who needs that closed has to stop
 //     passing keys through the environment, which is a deployment decision
 //     rather than a code one.
 //
-// Enclave is a pointer, so a Secret stays copyable and its zero value stays
-// "absent".
+// LockedBuffer is a pointer, so a Secret stays copyable and its zero value
+// stays "absent".
+// lockedHandle owns a frozen LockedBuffer so value copies of a Secret share one
+// lifetime. When the last Secret referencing a handle becomes unreachable,
+// runtime.AddCleanup destroys the buffer and returns its mlocked pages to the
+// OS, without ever destroying a buffer while a concurrent Reveal or RevealBytes
+// call is reading it.
+type lockedHandle struct {
+	buf *memguard.LockedBuffer
+}
+
 type Secret struct {
-	sealed *memguard.Enclave
+	handle *lockedHandle
 	// source names where it came from, for diagnostics. Safe to print.
 	source string
-	// length is cached because reporting it must not require an Open. It is
-	// the one fact about a credential this package prints.
+	// length is cached because reporting it must not require reading the buffer.
+	// It is the one fact about a credential this package prints.
 	length int
-	// err is why a supplied value could not be sealed. Such a secret is
+	// err is why a supplied value could not be locked. Such a secret is
 	// present — a credential was given — but every Reveal returns err, so the
 	// failure surfaces where the key is used rather than as a missing key.
 	err error
 }
 
-// NewSecret seals a value read from source.
+// errSecretWiped is returned when a Secret's locked buffer has been destroyed
+// (for example, by a memguard Purge) rather than silently returning "".
+var errSecretWiped = errors.New("credentials: the locked credential buffer was wiped")
+
+// NewSecret locks a value read from source in a frozen memguard LockedBuffer.
 //
 // The caller hands in a string it cannot wipe, which is unavoidable at this
-// boundary — os.LookupEnv has no other shape. That copy is the last unsealed
-// one; everything downstream holds the enclave.
+// boundary — os.LookupEnv has no other shape. That copy is the last unlocked
+// one; everything downstream holds the frozen locked buffer.
 //
-// Sealing can fail when the process cannot get locked memory (ErrLockedMemory).
-// NewSecret has no error to return, so the failure is carried in the Secret and
-// returned by Reveal and RevealBytes, which every caller already checks. The
-// value is not kept anywhere in that case. Resolve reports the same failure
-// directly.
+// Allocation can fail when the process cannot get locked memory
+// (ErrLockedMemory). NewSecret has no error to return, so the failure is
+// carried in the Secret and returned by Reveal and RevealBytes, which every
+// caller already checks. The value is not kept anywhere in that case. Resolve
+// reports the same failure directly.
 func NewSecret(value, source string) Secret {
 	s, err := seal(value, source)
 	if err != nil {
@@ -107,51 +121,61 @@ func NewSecret(value, source string) Secret {
 	return s
 }
 
-// seal is NewSecret with the failure returned.
+// seal is NewSecret with the failure returned. Cold buffer allocation runs
+// through guarded so ErrLockedMemory protection remains active.
 func seal(value, source string) (Secret, error) {
 	if value == "" {
 		return Secret{source: source}, nil
 	}
-	enclave, err := guarded(enclavePages, func() *memguard.Enclave {
-		return memguard.NewEnclave([]byte(value))
-	}, nil)
+	buf, err := guarded(pagesFor(len(value)), func() *memguard.LockedBuffer {
+		return memguard.NewBuffer(len(value))
+	}, func(late *memguard.LockedBuffer) {
+		if late != nil {
+			late.Destroy()
+		}
+	})
 	if err != nil {
 		return Secret{}, fmt.Errorf("credentials: sealing the credential from %s: %w", source, err)
 	}
-	return Secret{sealed: enclave, source: source, length: len(value)}, nil
+	buf.Move([]byte(value))
+	buf.Freeze()
+	h := &lockedHandle{buf: buf}
+	runtime.AddCleanup(h, func(b *memguard.LockedBuffer) {
+		b.Destroy()
+	}, buf)
+	return Secret{handle: h, source: source, length: len(value)}, nil
 }
 
-// opened is the result of Enclave.Open, carried through guarded.
-type opened struct {
-	buf *memguard.LockedBuffer
-	err error
-}
-
-// open decrypts the enclave into guarded memory. The caller destroys the
-// buffer.
-func (s Secret) open() (*memguard.LockedBuffer, error) {
+// bytes returns the credential slice inside the frozen locked buffer without
+// entering guarded or acquiring memguardSlot. Callers must keep s.handle alive
+// for as long as the returned slice is read.
+func (s Secret) bytes() ([]byte, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
-	res, err := guarded(pagesFor(s.length)+enclavePages, func() opened {
-		buf, err := s.sealed.Open()
-		return opened{buf: buf, err: err}
-	}, func(late opened) {
-		if late.buf != nil {
-			late.buf.Destroy()
-		}
-	})
-	if err == nil {
-		err = res.err
+	if s.handle == nil || s.handle.buf == nil || !s.handle.buf.IsAlive() {
+		return nil, fmt.Errorf("credentials: reading the credential from %s: %w", s.source, errSecretWiped)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("credentials: opening the sealed credential from %s: %w", s.source, err)
+	raw := s.handle.buf.Bytes()
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("credentials: reading the credential from %s: %w", s.source, errSecretWiped)
 	}
-	return res.buf, nil
+	return raw, nil
+}
+
+// matches reports whether s holds a live locked buffer from source whose bytes
+// equal value.
+func (s Secret) matches(source string, value []byte) bool {
+	if s.source != source || s.handle == nil || s.handle.buf == nil {
+		return false
+	}
+	ok := s.handle.buf.IsAlive() && s.handle.buf.EqualTo(value)
+	runtime.KeepAlive(s.handle)
+	return ok
 }
 
 // Present reports whether a credential was found.
-func (s Secret) Present() bool { return s.sealed != nil || s.err != nil }
+func (s Secret) Present() bool { return s.handle != nil || s.err != nil }
 
 // Source names where the credential came from — an environment variable name,
 // never its contents.
@@ -163,46 +187,43 @@ func (s Secret) Source() string { return s.source }
 // each should hand the result straight to the thing that consumes it. Assigning
 // it to a variable that later reaches a formatted string undoes the type.
 //
-// It returns an error rather than an empty string on failure. Opening a sealed
-// enclave can fail — a wiped or tampered container is exactly the case worth
-// hearing about — and an empty key produces a 401 that reads like a bad
-// credential, which sends whoever is holding the pager to the wrong place.
-// Every call site is already inside a function that returns an error.
+// It returns an error rather than an empty string on failure. Reading a locked
+// buffer can fail if allocation failed or the buffer was wiped — and an empty
+// key produces a 401 that reads like a bad credential, which sends whoever is
+// holding the pager to the wrong place. Every call site is already inside a
+// function that returns an error.
 func (s Secret) Reveal() (string, error) {
 	if !s.Present() {
 		return "", nil
 	}
-	buf, err := s.open()
+	raw, err := s.bytes()
 	if err != nil {
 		return "", err
 	}
-	defer buf.Destroy()
-	// string(buf.Bytes()) copies. LockedBuffer.String is a zero-copy view into
-	// the guarded page, and Destroy unmaps that page — returning the view
-	// hands the caller a string over freed memory, which faults on the next
-	// read rather than at the mistake. The copy is the unavoidable cost of a
-	// signature that returns a string, and it is why RevealBytes exists.
-	return string(buf.Bytes()), nil
+	// string(raw) copies out of the guarded page so the caller receives an
+	// ordinary Go string independent of the buffer's lifetime.
+	out := string(raw)
+	runtime.KeepAlive(s.handle)
+	return out, nil
 }
 
-// RevealBytes runs fn with the credential in guarded memory, and wipes it
-// afterwards whatever fn does.
+// RevealBytes runs fn with the credential in frozen guarded memory.
 //
 // This is the form to prefer. Reveal has to materialise a Go string, which
-// cannot be wiped and outlives the call; the bytes handed to fn live in an
-// mlocked buffer that is destroyed on return. fn must not retain the slice —
-// it is unmapped before this returns. Reveal remains for the callers that hand
-// the value to an API taking a string, which is what http.Header.Set is.
+// cannot be wiped and outlives the call; the bytes handed to fn live directly
+// in the read-only mlocked buffer. fn must not retain or write to the slice.
+// Reveal remains for the callers that hand the value to an API taking a string,
+// which is what http.Header.Set is.
 func (s Secret) RevealBytes(fn func([]byte) error) error {
 	if !s.Present() {
 		return fn(nil)
 	}
-	buf, err := s.open()
+	raw, err := s.bytes()
 	if err != nil {
 		return err
 	}
-	defer buf.Destroy()
-	return fn(buf.Bytes())
+	defer runtime.KeepAlive(s.handle)
+	return fn(raw)
 }
 
 // Len returns the credential's length, which is safe to report and is often
@@ -384,6 +405,12 @@ type Resolver struct {
 	// overrides hold credentials supplied in-process, which is how a test or an
 	// embedding program provides one without touching the environment.
 	overrides map[string]Secret
+	// envCache caches resolved environment credentials per provider so
+	// steady-state lookups reuse the existing frozen LockedBuffer without
+	// entering guarded. Replaced entries are dropped from the map without
+	// calling Destroy so concurrent Reveal/RevealBytes callers holding a
+	// previously returned Secret can finish reading safely.
+	envCache map[string]Secret
 	// fallback is the source installed by SetFallback when this resolver was
 	// made, or nil.
 	fallback Fallback
@@ -395,7 +422,12 @@ func NewResolver() *Resolver {
 	fb := defaultFallback
 	fallbackMu.RUnlock()
 	// The credential fd, when the host handed one, outranks every other source.
-	r := &Resolver{requirements: map[string]Requirement{}, overrides: fdSource(), fallback: fb}
+	r := &Resolver{
+		requirements: map[string]Requirement{},
+		overrides:    fdSource(),
+		envCache:     map[string]Secret{},
+		fallback:     fb,
+	}
 	for _, req := range DefaultRequirements() {
 		r.requirements[req.Provider] = req
 	}
@@ -460,20 +492,17 @@ func DefaultRequirements() []Requirement {
 			// must be added to that check too.
 		},
 		{
-			Provider: "bedrock",
-			EnvVars:  []string{"AWS_BEARER_TOKEN_BEDROCK"},
-			Doc:      "AWS Bedrock credentials via AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, ~/.aws/credentials, or AWS_BEARER_TOKEN_BEDROCK",
-			// AWS SigV4 credentials may come from ~/.aws/credentials or AWS_* env vars,
-			// so a bearer token env var is optional here.
+			Provider: "labs-vm",
+			EnvVars:  []string{"MANVI_LABS_SESSION_TOKEN"},
+			Doc: "available only inside a Waylode sandboxed Labs VM through the isolated " +
+				"Bedrock proxy Unix domain socket; access is gated by socket group permissions",
 			Optional: true,
-			Related: []string{
-				"AWS_ACCESS_KEY_ID",
-				"AWS_SECRET_ACCESS_KEY",
-				"AWS_SESSION_TOKEN",
-				"AWS_PROFILE",
-				"AWS_REGION",
-				"AWS_DEFAULT_REGION",
-			},
+		},
+		{
+			Provider: "bedrock",
+			EnvVars:  []string{"AWS_BEARER_TOKEN_BEDROCK", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"},
+			Doc:      "AWS credentials (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, AWS_BEARER_TOKEN_BEDROCK, or AWS_PROFILE) for Amazon Bedrock Runtime",
+			Optional: true,
 		},
 	}
 }
@@ -483,6 +512,7 @@ func (r *Resolver) Require(req Requirement) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.requirements[req.Provider] = req
+	delete(r.envCache, req.Provider)
 }
 
 // Set supplies a credential in-process, bypassing the environment.
@@ -490,6 +520,7 @@ func (r *Resolver) Set(provider string, secret Secret) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.overrides[provider] = secret
+	delete(r.envCache, provider)
 }
 
 // Resolve returns the credential for a provider, or *ErrMissing naming every
@@ -505,6 +536,7 @@ func (r *Resolver) resolve(provider string, useFallback bool) (Secret, error) {
 	r.mu.RLock()
 	req, known := r.requirements[provider]
 	override, hasOverride := r.overrides[provider]
+	cached, hasCached := r.envCache[provider]
 	lookup := r.lookup
 	r.mu.RUnlock()
 
@@ -528,10 +560,14 @@ func (r *Resolver) resolve(provider string, useFallback bool) (Secret, error) {
 			// A variable that is set but empty is a misconfiguration, not a
 			// credential. Treating it as present produces a 401 that looks like
 			// a bad key rather than a missing one.
-			if strings.TrimSpace(value) == "" {
+			trimmed := strings.TrimSpace(value)
+			if trimmed == "" {
 				continue
 			}
-			return seal(strings.TrimSpace(value), name)
+			if hasCached && cached.matches(name, []byte(trimmed)) {
+				return cached, nil
+			}
+			return r.sealAndCache(provider, trimmed, name)
 		}
 	}
 	if useFallback && r.fallback != nil {
@@ -554,6 +590,27 @@ func (r *Resolver) resolve(provider string, useFallback bool) (Secret, error) {
 		return NewSecret("", "not required"), nil
 	}
 	return Secret{}, &ErrMissing{Provider: provider, EnvVars: req.EnvVars, Doc: req.Doc}
+}
+
+// sealAndCache seals an environment credential and caches it under r.mu.
+// Double-checked locking prevents concurrent cold lookups from allocating
+// duplicate locked buffers, and replacing an entry never destroys the previous
+// buffer while concurrent Reveal or RevealBytes calls may still be reading it.
+func (r *Resolver) sealAndCache(provider, value, source string) (Secret, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cached, ok := r.envCache[provider]; ok && cached.matches(source, []byte(value)) {
+		return cached, nil
+	}
+	secret, err := seal(value, source)
+	if err != nil {
+		return Secret{}, err
+	}
+	if r.envCache == nil {
+		r.envCache = map[string]Secret{}
+	}
+	r.envCache[provider] = secret
+	return secret, nil
 }
 
 // Status is what a provider's credential looks like from the outside: enough to

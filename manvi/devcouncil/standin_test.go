@@ -1,11 +1,14 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +34,8 @@ const standinSidecar = "devcouncil-standin.json"
 
 // standinSpec is the sidecar's content.
 type standinSpec struct {
-	// Mode is "devmap-failing-deps", "dcverify-slow" or "git-listing".
+	// Mode is "devmap-failing-deps", "dcverify-slow", "dcverify-reply",
+	// "git-listing", or "dcgrep-concurrency".
 	Mode string `json:"mode"`
 	// FailFile is the path whose deps query devmap-failing-deps fails.
 	FailFile string `json:"fail_file,omitempty"`
@@ -42,6 +46,24 @@ type standinSpec struct {
 	// Stdout and Stderr, then kills itself when Kill is set and otherwise
 	// exits with Exit.
 	Listing *standinListing `json:"listing,omitempty"`
+	// RealGrep is the dcgrep binary a dcgrep-concurrency stand-in delegates to.
+	RealGrep string `json:"real_grep,omitempty"`
+	// CoordinatorURL is the local test server URL that dcgrep-concurrency
+	// contacts on partitioned subsearches.
+	CoordinatorURL string `json:"coordinator_url,omitempty"`
+	// FailTarget, if non-empty, makes dcgrep-concurrency exit non-zero when
+	// searching that exact target path.
+	FailTarget string `json:"fail_target,omitempty"`
+	// Reply is what a dcverify-reply stand-in writes before exiting or killing itself.
+	Reply *standinReply `json:"reply,omitempty"`
+}
+
+type standinReply struct {
+	Stdout     string `json:"stdout,omitempty"`
+	Stderr     string `json:"stderr,omitempty"`
+	Exit       int    `json:"exit,omitempty"`
+	Kill       bool   `json:"kill,omitempty"`
+	MarkerPath string `json:"marker_path,omitempty"`
 }
 
 type standinListing struct {
@@ -116,10 +138,14 @@ func runStandinIfAsked() (int, bool) {
 		// Never answers within any bound the tests set.
 		time.Sleep(30 * time.Second)
 		return 0, true
+	case "dcverify-reply":
+		return dcverifyReply(spec.Reply), true
 	case "devmap-failing-deps":
 		return devmapFailingDeps(os.Args[1:], spec.FailFile), true
 	case "git-listing":
 		return gitListing(os.Args[1:], spec), true
+	case "dcgrep-concurrency":
+		return dcgrepConcurrency(os.Args[1:], spec), true
 	default:
 		fmt.Fprintf(os.Stderr, "stand-in mode %q unknown\n", spec.Mode)
 		return 2, true
@@ -195,4 +221,76 @@ func gitListing(args []string, spec standinSpec) int {
 		return 137
 	}
 	return l.Exit
+}
+
+// dcgrepConcurrency wraps the real dcgrep binary so tests can observe
+// concurrent partitioned subsearches and simulate a failing target across
+// platforms without shell scripts.
+func dcgrepConcurrency(args []string, spec standinSpec) int {
+	body, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "dcgrep stand-in: reading stdin: %v\n", err)
+		return 2
+	}
+	if len(args) > 0 && args[0] == "search" {
+		var req struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal(body, &req) == nil && req.Path != "" && req.Path != "." {
+			if spec.CoordinatorURL != "" {
+				endpoint := spec.CoordinatorURL + "/enter?target=" + url.QueryEscape(req.Path)
+				httpReq, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, nil)
+				if reqErr != nil {
+					fmt.Fprintf(os.Stderr, "dcgrep stand-in: building coordinator request %s: %v\n", endpoint, reqErr)
+					return 2
+				}
+				resp, reqErr := http.DefaultClient.Do(httpReq) // #nosec G107 G704 -- test stand-in talking to local httptest server
+				if reqErr != nil {
+					fmt.Fprintf(os.Stderr, "dcgrep stand-in: coordinator %s: %v\n", endpoint, reqErr)
+					return 2
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+			if spec.FailTarget != "" && req.Path == spec.FailTarget {
+				fmt.Fprintf(os.Stderr, "simulated subsearch failure on %s\n", req.Path)
+				return 2
+			}
+		}
+	}
+	cmd := exec.CommandContext(context.Background(), spec.RealGrep, args...) // #nosec G204 G702 -- real dcgrep binary from test fixture
+	cmd.Stdin = bytes.NewReader(body)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	runErr := cmd.Run()
+	var exit *exec.ExitError
+	switch {
+	case runErr == nil:
+		return 0
+	case errors.As(runErr, &exit) && exit.ExitCode() > 0:
+		return exit.ExitCode()
+	default:
+		fmt.Fprintf(os.Stderr, "dcgrep stand-in: running %s: %v\n", spec.RealGrep, runErr)
+		return 128
+	}
+}
+
+// dcverifyReply drains stdin, optionally records a marker file proving the
+// child was spawned, emits configured stdout/stderr, and exits or kills itself.
+func dcverifyReply(r *standinReply) int {
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	if r == nil {
+		return 0
+	}
+	if r.MarkerPath != "" {
+		_ = os.WriteFile(r.MarkerPath, []byte("ran"), 0o600)
+	}
+	_, _ = os.Stdout.WriteString(r.Stdout)
+	_, _ = os.Stderr.WriteString(r.Stderr)
+	if r.Kill {
+		if self, err := os.FindProcess(os.Getpid()); err == nil {
+			_ = self.Kill()
+		}
+		return 137
+	}
+	return r.Exit
 }

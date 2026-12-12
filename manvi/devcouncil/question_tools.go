@@ -127,7 +127,7 @@ func (r *Registry) askQuestionTools() []tools.Tool {
 					"available — no question was put to anyone, and the defaults the run proceeded on are under "+
 					"`assumed_defaults`, which are assumptions and not answers. Never describe an assumed default as a "+
 					"decision the user made; say what you assumed.",
-				`{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"is_multi_select":{"type":"boolean"}},"required":["question","options"]}}},"required":["questions"]}`),
+				`{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"is_multi_select":{"type":"boolean"}},"required":["question","options"],"additionalProperties":false}}},"required":["questions"],"additionalProperties":false}`),
 			Group:    tools.GroupQuestion,
 			Handler:  r.askQuestion,
 			Extended: true,

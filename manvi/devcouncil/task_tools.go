@@ -67,6 +67,9 @@ func (r *Registry) getTask(ctx context.Context, call tools.Call) tools.Result {
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return tools.Errorf("task_id is required")
+	}
 	task, err := r.deps.Store.Task(ctx, args.TaskID)
 	if err != nil {
 		return unavailable("task", err)
@@ -123,6 +126,9 @@ func (r *Registry) checkout(ctx context.Context, call tools.Call) tools.Result {
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return tools.Errorf("task_id is required")
 	}
 	sess := r.sessionFor(ctx)
 	// The identity this agent is known by to the policy ledger comes from the
@@ -200,6 +206,7 @@ func (r *Registry) checkout(ctx context.Context, call tools.Call) tools.Result {
 	// was told about, and a child that took one and then died is exactly the
 	// case that has nobody left to tell it.
 	sess.adopt(lease.TaskID, lease.Token, identity)
+	r.invalidateVerifyCache()
 
 	// The token is deliberately absent from the payload: it is a credential,
 	// and the model does not need it to work. The harness holds it.
@@ -249,6 +256,7 @@ func (r *Registry) release(ctx context.Context, call tools.Call) tools.Result {
 		return unavailable("lease release", err)
 	}
 	sess.clear()
+	r.invalidateVerifyCache()
 	return ok(map[string]any{"released": released})
 }
 
@@ -265,12 +273,10 @@ func refuseInherited(state SessionState, verb string) *tools.Result {
 	if !state.Inherited {
 		return nil
 	}
-	res := tools.Errorf(
+	res := tools.Refuse("lease.not_owned", "hard",
 		"this sub-agent did not check %s out — it inherited that lease from the agent that dispatched it, "+
 			"and cannot %s a lease it does not own. Report what you found and let the dispatching agent "+
 			"decide; or check out a task of your own if this work belongs to a different one",
 		state.TaskID, verb)
-	res.Rule = "lease.not_owned"
-	res.Severity = "hard"
 	return &res
 }

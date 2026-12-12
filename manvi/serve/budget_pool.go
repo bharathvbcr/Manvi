@@ -1,0 +1,319 @@
+package serve
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sync"
+)
+
+const (
+	// OpBudgetRegister registers or updates a shared spend budget group.
+	OpBudgetRegister = "work.budget.register"
+	// OpBudgetStatus reads the current spend and exhaustion status of a budget group.
+	OpBudgetStatus = "work.budget.status"
+	// OpBudgetRecord records spend against a budget group and cancels all active
+	// lanes in that group when aggregate spend reaches max_budget_usd.
+	OpBudgetRecord = "work.budget.record"
+	// OpBudgetRelease removes a budget group once its orchestrator has finished.
+	OpBudgetRelease = "work.budget.release"
+
+	// ErrBudgetExceeded is returned when a run or budget group has reached its
+	// configured dollar ceiling. Not retryable without raising the cap.
+	ErrBudgetExceeded = "E_BUDGET_EXCEEDED"
+)
+
+const maxBudgetUSD = 1_000_000.0
+
+// BudgetRegisterParams is work.budget.register's request.
+type BudgetRegisterParams struct {
+	GroupID      string  `json:"group_id"`
+	MaxBudgetUSD float64 `json:"max_budget_usd"`
+}
+
+// BudgetStatusParams is work.budget.status's request.
+type BudgetStatusParams struct {
+	GroupID string `json:"group_id"`
+}
+
+// BudgetRecordParams is work.budget.record's request.
+type BudgetRecordParams struct {
+	GroupID string  `json:"group_id"`
+	RunID   string  `json:"run_id,omitempty"`
+	CostUSD float64 `json:"cost_usd"`
+}
+
+// BudgetReleaseParams is work.budget.release's request.
+type BudgetReleaseParams struct {
+	GroupID string `json:"group_id"`
+}
+
+// BudgetGroupStatus is the answer to work.budget.register, .status, and .record.
+type BudgetGroupStatus struct {
+	GroupID      string  `json:"group_id"`
+	MaxBudgetUSD float64 `json:"max_budget_usd"`
+	SpentUSD     float64 `json:"spent_usd"`
+	RemainingUSD float64 `json:"remaining_usd"`
+	ActiveRuns   int     `json:"active_runs"`
+	Exhausted    bool    `json:"exhausted"`
+}
+
+func budgetExceeded(format string, args ...any) *Error {
+	return &Error{Code: ErrBudgetExceeded, Message: fmt.Sprintf(format, args...)}
+}
+
+func validateBudgetAmount(field string, v float64, allowZero bool) *Error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return badRequest("%s must be a finite dollar amount", field)
+	}
+	if allowZero {
+		if v < 0 {
+			return badRequest("%s must be non-negative", field)
+		}
+	} else if v <= 0 {
+		return badRequest("%s must be greater than zero", field)
+	}
+	if v > maxBudgetUSD {
+		return badRequest("%s exceeds the %.2f USD ceiling", field, maxBudgetUSD)
+	}
+	return nil
+}
+
+type budgetGroup struct {
+	id           string
+	maxBudgetUSD float64
+	spentUSD     float64
+	exhausted    bool
+	lanes        map[string]context.CancelFunc
+}
+
+func (g *budgetGroup) status() BudgetGroupStatus {
+	rem := g.maxBudgetUSD - g.spentUSD
+	if rem < 0 {
+		rem = 0
+	}
+	return BudgetGroupStatus{
+		GroupID:      g.id,
+		MaxBudgetUSD: g.maxBudgetUSD,
+		SpentUSD:     g.spentUSD,
+		RemainingUSD: rem,
+		ActiveRuns:   len(g.lanes),
+		Exhausted:    g.exhausted,
+	}
+}
+
+// BudgetPool tracks aggregate USD spend across grouped managed and Mavi runs
+// (waves, campaigns, Best-of-N races). When combined spend across child runs
+// reaches max_budget_usd, the pool marks the group exhausted, cancels every
+// active lane in the group, and refuses further launches or continuations.
+type BudgetPool struct {
+	mu     sync.Mutex
+	groups map[string]*budgetGroup
+}
+
+// NewBudgetPool constructs an empty BudgetPool.
+func NewBudgetPool() *BudgetPool {
+	return &BudgetPool{groups: make(map[string]*budgetGroup)}
+}
+
+// Register creates or updates a budget group with the given dollar cap.
+func (p *BudgetPool) Register(groupID string, maxUSD float64) (BudgetGroupStatus, *Error) {
+	if !managedID(groupID) {
+		return BudgetGroupStatus{}, badRequest("budget group_id must be a valid identifier")
+	}
+	if err := validateBudgetAmount("max_budget_usd", maxUSD, false); err != nil {
+		return BudgetGroupStatus{}, err
+	}
+	p.mu.Lock()
+	g := p.groups[groupID]
+	if g == nil {
+		g = &budgetGroup{
+			id:           groupID,
+			maxBudgetUSD: maxUSD,
+			lanes:        make(map[string]context.CancelFunc),
+		}
+		p.groups[groupID] = g
+	} else {
+		g.maxBudgetUSD = maxUSD
+		g.exhausted = g.spentUSD >= g.maxBudgetUSD
+	}
+	var toCancel []context.CancelFunc
+	if g.exhausted {
+		toCancel = drainCancels(g)
+	}
+	st := g.status()
+	p.mu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
+	return st, nil
+}
+
+// Status returns the current status of groupID.
+func (p *BudgetPool) Status(groupID string) (BudgetGroupStatus, *Error) {
+	if !managedID(groupID) {
+		return BudgetGroupStatus{}, badRequest("budget group_id must be a valid identifier")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g := p.groups[groupID]
+	if g == nil {
+		return BudgetGroupStatus{}, badRequest("unknown budget group %q", groupID)
+	}
+	return g.status(), nil
+}
+
+// Release removes a budget group and cancels any lanes still registered on it.
+func (p *BudgetPool) Release(groupID string) *Error {
+	if !managedID(groupID) {
+		return badRequest("budget group_id must be a valid identifier")
+	}
+	p.mu.Lock()
+	g := p.groups[groupID]
+	var toCancel []context.CancelFunc
+	if g != nil {
+		toCancel = drainCancels(g)
+		delete(p.groups, groupID)
+	}
+	p.mu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
+	return nil
+}
+
+// CheckAdmission refuses a launch or continuation when groupID is exhausted.
+// An unregistered groupID is also refused so callers never silently run
+// unbounded under a misspelled group name.
+func (p *BudgetPool) CheckAdmission(groupID string) *Error {
+	if p == nil || groupID == "" {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g := p.groups[groupID]
+	if g == nil {
+		return badRequest("budget group %q is not registered; call %s first", groupID, OpBudgetRegister)
+	}
+	if g.exhausted || g.spentUSD >= g.maxBudgetUSD {
+		g.exhausted = true
+		return budgetExceeded("budget group %q reached its $%.4f ceiling (spent $%.4f)", groupID, g.maxBudgetUSD, g.spentUSD)
+	}
+	return nil
+}
+
+// AttachRun registers a live lane's cancel func under groupID. If the group is
+// already exhausted, it returns ErrBudgetExceeded without attaching.
+func (p *BudgetPool) AttachRun(groupID, runID string, cancel context.CancelFunc) *Error {
+	if p == nil || groupID == "" {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	g := p.groups[groupID]
+	if g == nil {
+		return badRequest("budget group %q is not registered; call %s first", groupID, OpBudgetRegister)
+	}
+	if g.exhausted || g.spentUSD >= g.maxBudgetUSD {
+		g.exhausted = true
+		return budgetExceeded("budget group %q reached its $%.4f ceiling (spent $%.4f)", groupID, g.maxBudgetUSD, g.spentUSD)
+	}
+	if cancel != nil {
+		g.lanes[runID] = cancel
+	}
+	return nil
+}
+
+// DetachRun removes a finished lane from groupID.
+func (p *BudgetPool) DetachRun(groupID, runID string) {
+	if p == nil || groupID == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if g := p.groups[groupID]; g != nil {
+		delete(g.lanes, runID)
+	}
+}
+
+// RecordSpend adds deltaUSD to groupID. If aggregate spend reaches or exceeds
+// max_budget_usd, the group is marked exhausted and every attached lane's
+// cancel func is invoked outside the pool lock.
+func (p *BudgetPool) RecordSpend(groupID, _ string, deltaUSD float64) (BudgetGroupStatus, bool, *Error) {
+	if p == nil || groupID == "" {
+		return BudgetGroupStatus{}, false, nil
+	}
+	if err := validateBudgetAmount("cost_usd", deltaUSD, true); err != nil {
+		return BudgetGroupStatus{}, false, err
+	}
+	p.mu.Lock()
+	g := p.groups[groupID]
+	if g == nil {
+		p.mu.Unlock()
+		return BudgetGroupStatus{}, false, badRequest("unknown budget group %q", groupID)
+	}
+	g.spentUSD += deltaUSD
+	tripped := false
+	var toCancel []context.CancelFunc
+	if g.spentUSD >= g.maxBudgetUSD {
+		g.exhausted = true
+		tripped = true
+		toCancel = drainCancels(g)
+	}
+	st := g.status()
+	p.mu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
+	return st, tripped, nil
+}
+
+func drainCancels(g *budgetGroup) []context.CancelFunc {
+	if len(g.lanes) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(g.lanes))
+	for id, fn := range g.lanes {
+		if fn != nil {
+			cancels = append(cancels, fn)
+		}
+		delete(g.lanes, id)
+	}
+	return cancels
+}
+
+// Wire handlers on ManagedRunner so WorkbenchModule can register them cleanly.
+
+func (r *ManagedRunner) BudgetRegister(raw json.RawMessage) (BudgetGroupStatus, *Error) {
+	var in BudgetRegisterParams
+	if e := decodeParams(raw, OpBudgetRegister, &in); e != nil {
+		return BudgetGroupStatus{}, e
+	}
+	return r.budgetPool().Register(in.GroupID, in.MaxBudgetUSD)
+}
+
+func (r *ManagedRunner) BudgetStatus(raw json.RawMessage) (BudgetGroupStatus, *Error) {
+	var in BudgetStatusParams
+	if e := decodeParams(raw, OpBudgetStatus, &in); e != nil {
+		return BudgetGroupStatus{}, e
+	}
+	return r.budgetPool().Status(in.GroupID)
+}
+
+func (r *ManagedRunner) BudgetRecord(raw json.RawMessage) (BudgetGroupStatus, *Error) {
+	var in BudgetRecordParams
+	if e := decodeParams(raw, OpBudgetRecord, &in); e != nil {
+		return BudgetGroupStatus{}, e
+	}
+	st, _, err := r.budgetPool().RecordSpend(in.GroupID, in.RunID, in.CostUSD)
+	return st, err
+}
+
+func (r *ManagedRunner) BudgetRelease(raw json.RawMessage) *Error {
+	var in BudgetReleaseParams
+	if e := decodeParams(raw, OpBudgetRelease, &in); e != nil {
+		return e
+	}
+	return r.budgetPool().Release(in.GroupID)
+}

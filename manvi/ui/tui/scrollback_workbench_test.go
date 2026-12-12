@@ -30,11 +30,17 @@ func TestSelectDeltaCollapsedCapsuleStopsAtHeaderAndPinned(t *testing.T) {
 
 	// Walk upward from bottom with k (SelectDelta(-1)):
 	// Expect stops: 7 (reply) -> 6 (pinned policy) -> 5 (pinned error) -> 1 (capsule header) -> 0 (turn start).
-	wantUp := []int{7, 6, 5, 1, 0}
+	wantUp := []selectStop{
+		{entry: 7, header: false},
+		{entry: 6, header: false},
+		{entry: 5, header: false},
+		{entry: 1, header: true},
+		{entry: 0, header: false},
+	}
 	for step, want := range wantUp {
 		s.SelectDelta(-1, th)
-		if s.selected != want {
-			t.Fatalf("up step %d: selected=%d, want %d", step, s.selected, want)
+		if s.selected != want.entry || s.selectedHeader != want.header {
+			t.Fatalf("up step %d: selected=(%d, header=%v), want (%d, header=%v)", step, s.selected, s.selectedHeader, want.entry, want.header)
 		}
 		if s.expandedCapsules[1] {
 			t.Fatalf("up step %d: SelectDelta must not auto-expand collapsed capsule", step)
@@ -43,19 +49,26 @@ func TestSelectDeltaCollapsedCapsuleStopsAtHeaderAndPinned(t *testing.T) {
 
 	// Walk downward with j (SelectDelta(+1)):
 	// Expect stops: 1 (capsule header) -> 5 (pinned error) -> 6 (pinned policy) -> 7 (reply).
-	wantDown := []int{1, 5, 6, 7}
+	wantDown := []selectStop{
+		{entry: 1, header: true},
+		{entry: 5, header: false},
+		{entry: 6, header: false},
+		{entry: 7, header: false},
+	}
 	for step, want := range wantDown {
 		s.SelectDelta(1, th)
-		if s.selected != want {
-			t.Fatalf("down step %d: selected=%d, want %d", step, s.selected, want)
+		if s.selected != want.entry || s.selectedHeader != want.header {
+			t.Fatalf("down step %d: selected=(%d, header=%v), want (%d, header=%v)", step, s.selected, s.selectedHeader, want.entry, want.header)
 		}
 		if s.expandedCapsules[1] {
 			t.Fatalf("down step %d: SelectDelta must not auto-expand collapsed capsule", step)
 		}
 	}
 
-	// Pressing Enter (ToggleFold) on the capsule header expands it so interior entry 3 becomes reachable.
+	// Pressing Enter (ToggleFold) on the capsule header expands it so entry 1
+	// and interior entry 3 become reachable as distinct stops.
 	s.selected = 1
+	s.selectedHeader = true
 	if !s.ToggleFold() {
 		t.Fatal("ToggleFold on capsule header returned false")
 	}
@@ -63,8 +76,302 @@ func TestSelectDeltaCollapsedCapsuleStopsAtHeaderAndPinned(t *testing.T) {
 		t.Fatal("ToggleFold on capsule header did not expand capsule")
 	}
 	s.SelectDelta(1, th)
-	if s.selected != 3 {
-		t.Fatalf("after expanding capsule, SelectDelta(+1) from header landed on %d, want 3", s.selected)
+	if s.selected != 1 || s.selectedHeader {
+		t.Fatalf("after expanding capsule, SelectDelta(+1) from header landed on (%d, header=%v), want (1, header=false)", s.selected, s.selectedHeader)
+	}
+	s.SelectDelta(1, th)
+	if s.selected != 3 || s.selectedHeader {
+		t.Fatalf("after entry 1, SelectDelta(+1) landed on (%d, header=%v), want (3, header=false)", s.selected, s.selectedHeader)
+	}
+	s.SelectDelta(-1, th)
+	if s.selected != 1 || s.selectedHeader {
+		t.Fatalf("SelectDelta(-1) from entry 3 landed on (%d, header=%v), want (1, header=false)", s.selected, s.selectedHeader)
+	}
+	s.SelectDelta(-1, th)
+	if s.selected != 1 || !s.selectedHeader {
+		t.Fatalf("SelectDelta(-1) from entry 1 landed on (%d, header=%v), want (1, header=true)", s.selected, s.selectedHeader)
+	}
+}
+
+func TestExpandedCapsuleFirstEntryUnfoldAndSingleRowHighlight(t *testing.T) {
+	th := Dark()
+	s := buildCapsuleTestScrollback()
+	if !s.ToggleCapsule(1) {
+		t.Fatal("ToggleCapsule(1) failed")
+	}
+	// Find screen rows of the capsule header and entry 1.
+	findHeaderAndFirst := func(buf *render.Buffer) (hdrY, firstY int) {
+		s.Draw(buf, render.Rect{X: 0, Y: 0, W: 90, H: 20}, th, true)
+		hdrY, firstY = -1, -1
+		for i, r := range s.layout {
+			if r.gap {
+				continue
+			}
+			y := s.pad + i
+			if r.entry == 1 && r.capsuleStart == 1 {
+				hdrY = y
+			}
+			if r.entry == 1 && r.capsuleStart < 0 && r.first {
+				firstY = y
+			}
+		}
+		if hdrY < 0 || firstY < 0 {
+			t.Fatalf("missing header (%d) or first entry (%d) row in expanded capsule", hdrY, firstY)
+		}
+		return hdrY, firstY
+	}
+
+	caret := th.Glyphs().Caret
+	caretAt := func(buf *render.Buffer, y int) bool {
+		return string(buf.Cell(0, y).R) == caret
+	}
+
+	// Selecting the capsule header highlights only the header row.
+	s.selected = 1
+	s.selectedHeader = true
+	buf := render.NewBuffer(90, 20)
+	hdrY, firstY := findHeaderAndFirst(buf)
+	if !caretAt(buf, hdrY) {
+		t.Fatalf("expected caret on capsule header row y=%d", hdrY)
+	}
+	if caretAt(buf, firstY) {
+		t.Fatalf("entry 1 row y=%d must not get caret when capsule header is selected", firstY)
+	}
+	if buf.Cell(10, firstY).Style.Bg != th.Bg {
+		t.Fatalf("entry 1 row y=%d was tinted when capsule header was selected", firstY)
+	}
+
+	// Stepping to entry 1 highlights only entry 1's row, not the header.
+	s.SelectDelta(1, th)
+	if s.selected != 1 || s.selectedHeader {
+		t.Fatalf("selected=(%d, header=%v), want (1, header=false)", s.selected, s.selectedHeader)
+	}
+	buf = render.NewBuffer(90, 20)
+	hdrY, firstY = findHeaderAndFirst(buf)
+	if caretAt(buf, hdrY) {
+		t.Fatalf("capsule header row y=%d must not get caret when entry 1 is selected", hdrY)
+	}
+	if buf.Cell(10, hdrY).Style.Bg != th.Bg {
+		t.Fatalf("capsule header row y=%d was tinted when entry 1 was selected", hdrY)
+	}
+	if !caretAt(buf, firstY) {
+		t.Fatalf("expected caret on entry 1 row y=%d", firstY)
+	}
+
+	// Pressing e / Enter (ToggleFold) on entry 1 unfolds entry 1 without collapsing the capsule.
+	if !s.entries[1].Folded {
+		t.Fatal("expected settled reasoning entry 1 to start folded")
+	}
+	if !s.ToggleFold() {
+		t.Fatal("ToggleFold on entry 1 returned false")
+	}
+	if !s.expandedCapsules[1] {
+		t.Fatal("ToggleFold on entry 1 wrongly collapsed capsule 1")
+	}
+	if s.entries[1].Folded {
+		t.Fatal("ToggleFold on entry 1 did not unfold entry 1")
+	}
+
+	// Stepping back to the header and pressing Enter collapses the capsule.
+	s.SelectDelta(-1, th)
+	if !s.ToggleFold() {
+		t.Fatal("ToggleFold on capsule header returned false")
+	}
+	if s.expandedCapsules[1] {
+		t.Fatal("ToggleFold on capsule header did not collapse capsule 1")
+	}
+}
+
+func TestExpandedCapsuleFirstEntryDoubleClickUnfolds(t *testing.T) {
+	a, _ := newTestApp()
+	v := a.Current()
+	v.Scroll.StackWork = true
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindTurnStart, Text: "inspect"}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindReasoning, Text: "line1\nline2\nline3"}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindToolStart, Tool: "read_file", Arguments: []byte(`{"path":"a.go"}`)}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindToolResult, Tool: "read_file", Text: "ok\n"}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "done"}})
+
+	drawAt(a, 90, 20)
+	sb := v.Scroll
+
+	// Single-click the capsule header to expand it.
+	hdrY := -1
+	for i, r := range sb.layout {
+		if r.capsuleStart == 1 {
+			hdrY = sb.view.Y + sb.pad + i - sb.scroll
+			break
+		}
+	}
+	if hdrY < 0 {
+		t.Fatal("capsule header row not found")
+	}
+	a.Dispatch(ActionClick{X: sb.view.X + 2, Y: hdrY, Button: 1})
+	if !sb.expandedCapsules[1] {
+		t.Fatal("single click on capsule header did not expand capsule")
+	}
+	drawAt(a, 90, 20)
+
+	// Locate entry 1's own row beneath the header and double-click it.
+	firstY := -1
+	for i, r := range sb.layout {
+		if r.entry == 1 && r.capsuleStart < 0 && r.first {
+			firstY = sb.view.Y + sb.pad + i - sb.scroll
+			break
+		}
+	}
+	if firstY < 0 {
+		t.Fatal("entry 1 row not found after expanding capsule")
+	}
+	if !sb.entries[1].Folded {
+		t.Fatal("expected entry 1 to start folded")
+	}
+	a.Dispatch(ActionClick{X: sb.view.X + 2, Y: firstY, Button: 1})
+	a.Dispatch(ActionClick{X: sb.view.X + 2, Y: firstY, Button: 1})
+
+	if !sb.expandedCapsules[1] {
+		t.Fatal("double-click on entry 1 wrongly collapsed the capsule")
+	}
+	if sb.entries[1].Folded {
+		t.Fatal("double-click on entry 1 did not unfold entry 1")
+	}
+	if sb.selected != 1 || sb.selectedHeader {
+		t.Fatalf("after double-click on entry 1, selected=(%d, header=%v), want (1, header=false)", sb.selected, sb.selectedHeader)
+	}
+}
+
+func TestCollapsedCapsulePinsApprovalDoneDecisions(t *testing.T) {
+	th := Dark()
+	s := NewScrollback()
+	s.StackWork = true
+	s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "deploy"})                                          // 0
+	s.Append(ui.Event{Kind: ui.KindReasoning, Text: "checking deploy plan"})                            // 1 (capsule start)
+	s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "read_file", Arguments: []byte(`{"path":"a.go"}`)}) // 2 (absorbed)
+	s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "read_file", Text: "package main\n"})              // 3 (hidden)
+	s.Append(ui.Event{Kind: ui.KindApproval, Rule: "exec.write", Text: "allow deploy?"})                // 4 (pinned)
+	s.Append(ui.Event{Kind: ui.KindApprovalDone, Text: "allowed: operator approved"})                   // 5 (pinned!)
+	s.Append(ui.Event{Kind: ui.KindApproval, Text: "which environment?"})                               // 6 (pinned)
+	s.Append(ui.Event{Kind: ui.KindApprovalDone, Text: "answered: staging"})                            // 7 (pinned!)
+	s.Append(ui.Event{Kind: ui.KindText, Text: "deployed to staging"})                                  // 8
+
+	// Entry.Status must keep StatusNeutral for KindApprovalDone so answered
+	// questions are never miscoloured as grants.
+	for _, idx := range []int{5, 7} {
+		if got := s.entries[idx].Status(); got != StatusNeutral {
+			t.Fatalf("entry %d KindApprovalDone Status() = %v, want StatusNeutral", idx, got)
+		}
+	}
+
+	s.SetFoldAll(true)
+	rows := s.rows(th, 100)
+	var rendered strings.Builder
+	for _, r := range rows {
+		rendered.WriteString(r.line.Text())
+		rendered.WriteByte('\n')
+	}
+	out := rendered.String()
+	for _, want := range []string{"allow deploy?", "allowed: operator approved", "which environment?", "answered: staging"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("collapsed capsule hid approval/decision %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Read a.go") {
+		t.Fatalf("collapsed capsule should still hide routine read:\n%s", out)
+	}
+
+	// Keyboard navigation stops at header and every pinned approval + decision.
+	wantUp := []selectStop{
+		{entry: 8, header: false},
+		{entry: 7, header: false},
+		{entry: 6, header: false},
+		{entry: 5, header: false},
+		{entry: 4, header: false},
+		{entry: 1, header: true},
+		{entry: 0, header: false},
+	}
+	for step, want := range wantUp {
+		s.SelectDelta(-1, th)
+		if s.selected != want.entry || s.selectedHeader != want.header {
+			t.Fatalf("up step %d: selected=(%d, header=%v), want (%d, header=%v)", step, s.selected, s.selectedHeader, want.entry, want.header)
+		}
+	}
+}
+
+func TestCapsuleStartAbsorbedAndPinnedEdgeCases(t *testing.T) {
+	th := Dark()
+
+	// Case 1: First entry of capsule is absorbed (ToolStart absorbed by ToolResult).
+	s1 := NewScrollback()
+	s1.StackWork = true
+	s1.Append(ui.Event{Kind: ui.KindTurnStart, Text: "read"})                                            // 0
+	s1.Append(ui.Event{Kind: ui.KindToolStart, Tool: "read_file", Arguments: []byte(`{"path":"a.go"}`)}) // 1 (absorbed, capsule start)
+	s1.Append(ui.Event{Kind: ui.KindToolResult, Tool: "read_file", Text: "hello\n"})                     // 2
+	s1.Append(ui.Event{Kind: ui.KindReasoning, Text: "done reading"})                                    // 3
+	s1.Append(ui.Event{Kind: ui.KindText, Text: "answer"})                                               // 4
+
+	if !s1.entries[1].absorbed {
+		t.Fatal("expected entry 1 to be absorbed")
+	}
+	if !s1.ToggleCapsule(1) {
+		t.Fatal("ToggleCapsule(1) failed")
+	}
+	s1.selected = 1
+	s1.selectedHeader = true
+	// Stepping down from header must skip absorbed entry 1 and land on entry 2.
+	s1.SelectDelta(1, th)
+	if s1.selected != 2 || s1.selectedHeader {
+		t.Fatalf("absorbed start: SelectDelta(+1) from header landed on (%d, header=%v), want (2, header=false)", s1.selected, s1.selectedHeader)
+	}
+	// Stepping back up from entry 2 must land on header (1, true), skipping absorbed (1, false).
+	s1.SelectDelta(-1, th)
+	if s1.selected != 1 || !s1.selectedHeader {
+		t.Fatalf("absorbed start: SelectDelta(-1) from entry 2 landed on (%d, header=%v), want (1, header=true)", s1.selected, s1.selectedHeader)
+	}
+	// Turning StackWork off while on absorbed header must clear selectedHeader and snap off absorbed entry 1.
+	s1.ToggleStackWork()
+	if s1.selectedHeader {
+		t.Fatal("ToggleStackWork(false) left selectedHeader=true")
+	}
+	if s1.selected != 2 {
+		t.Fatalf("ToggleStackWork(false) from absorbed header landed on %d, want 2", s1.selected)
+	}
+
+	// Case 2: First entry of collapsed capsule is itself pinned.
+	s2 := NewScrollback()
+	s2.StackWork = true
+	s2.Append(ui.Event{Kind: ui.KindTurnStart, Text: "check"})          // 0
+	s2.Append(ui.Event{Kind: ui.KindApproval, Text: "approve run?"})    // 1 (pinned capsule start)
+	s2.Append(ui.Event{Kind: ui.KindApprovalDone, Text: "allowed: ok"}) // 2 (pinned)
+	s2.Append(ui.Event{Kind: ui.KindReasoning, Text: "hidden thought"}) // 3 (hidden)
+	s2.Append(ui.Event{Kind: ui.KindText, Text: "done"})                // 4
+
+	// Walking down from 0 must stop at header (1, true), then pinned entry (1, false), then pinned decision (2, false).
+	s2.selected = 0
+	s2.selectedHeader = false
+	wantDown := []selectStop{
+		{entry: 1, header: true},
+		{entry: 1, header: false},
+		{entry: 2, header: false},
+		{entry: 4, header: false},
+	}
+	for step, want := range wantDown {
+		s2.SelectDelta(1, th)
+		if s2.selected != want.entry || s2.selectedHeader != want.header {
+			t.Fatalf("pinned start down step %d: selected=(%d, header=%v), want (%d, header=%v)", step, s2.selected, s2.selectedHeader, want.entry, want.header)
+		}
+	}
+	// ToggleFold on pinned start entry (1, false) must NOT expand the capsule.
+	s2.selected = 1
+	s2.selectedHeader = false
+	s2.ToggleFold()
+	if s2.expandedCapsules[1] {
+		t.Fatal("ToggleFold on pinned start entry wrongly expanded capsule")
+	}
+	// ToggleFold on header (1, true) DOES expand the capsule.
+	s2.selected = 1
+	s2.selectedHeader = true
+	if !s2.ToggleFold() || !s2.expandedCapsules[1] {
+		t.Fatal("ToggleFold on capsule header failed to expand capsule")
 	}
 }
 

@@ -337,7 +337,7 @@ func probeEndpoint(ctx context.Context, ep Endpoint, timeout time.Duration, opts
 		// models, so it can be told from an address nobody answered.
 		if opts.IncludeIdle && errors.Is(err, ErrNoModelsListed) {
 			idle := &Server{BaseURL: ep.BaseURL}
-			idle.Runtime, idle.Version = a.identify(ctx)
+			idle.Runtime, idle.Version, _, _ = a.identify(ctx)
 			return idle
 		}
 		return nil
@@ -371,14 +371,77 @@ func (a *Adapter) Survey(ctx context.Context, withCapabilities bool) (Server, er
 	for i, id := range ids {
 		srv.Models[i] = ServedModel{ID: id}
 	}
-	srv.Runtime, srv.Version = a.identify(ctx)
+	runtime, version, llamaDims, hasLlamaDims := a.identify(ctx)
+	srv.Runtime, srv.Version = runtime, version
 
 	if withCapabilities {
+		a.fillSurveyDimensions(ctx, &srv, llamaDims, hasLlamaDims)
+	}
+	return srv, nil
+}
+
+// fillSurveyDimensions populates per-model dimensions using the runtime
+// identity and server-wide probe results already established by Survey.
+func (a *Adapter) fillSurveyDimensions(ctx context.Context, srv *Server, llamaDims Dimensions, hasLlamaDims bool) {
+	declared := a.declaredDimensions()
+	if a.cfg.TrustDeclaredContext || a.cfg.AssumeModelServed {
+		for i := range srv.Models {
+			srv.Models[i].Dimensions = declared
+		}
+		return
+	}
+
+	switch srv.Runtime {
+	case RuntimeVLLM:
+		a.dimMu.Lock()
+		for i := range srv.Models {
+			id := srv.Models[i].ID
+			d := declared
+			if window := a.listedWindows[id]; window > 0 {
+				d = believable(Dimensions{ContextWindow: window, Source: SourceVLLM}, declared)
+			}
+			srv.Models[i].Dimensions = d
+			a.rememberDimensionsLocked(id, d)
+		}
+		a.dimMu.Unlock()
+	case RuntimeLlamaCPP:
+		d := declared
+		if hasLlamaDims {
+			d = believable(llamaDims, declared)
+		}
+		a.dimMu.Lock()
+		for i := range srv.Models {
+			srv.Models[i].Dimensions = d
+			a.rememberDimensionsLocked(srv.Models[i].ID, d)
+		}
+		a.dimMu.Unlock()
+	case RuntimeOllama:
 		forEachBounded(ctx, len(srv.Models), SurveyConcurrency, func(i int) {
 			srv.Models[i].Dimensions = a.Dimensions(ctx, srv.Models[i].ID)
 		})
+	default:
+		if len(srv.Models) == 0 {
+			return
+		}
+		hctx, cancel := context.WithTimeout(ctx, a.cfg.DiscoveryTimeout)
+		defer cancel()
+		log := &probeLog{}
+		hctx = context.WithValue(hctx, probeLogKey{}, log)
+
+		health, ok := a.fetchMLXHealth(hctx)
+		if !ok && log.failed.Load() {
+			declared.ProbeFailed = true
+		}
+		for i := range srv.Models {
+			if ok {
+				if d, matched := mlxDimensionsFromHealth(health, srv.Models[i].ID); matched {
+					srv.Models[i].Dimensions = believable(d, declared)
+					continue
+				}
+			}
+			srv.Models[i].Dimensions = declared
+		}
 	}
-	return srv, nil
 }
 
 // credential resolves this endpoint's credential, if there is one.
@@ -425,37 +488,47 @@ type ollamaVersion struct {
 // Ordered cheapest-first: the vLLM marker was already read off the model
 // listing this adapter fetched, so it costs nothing, and each remaining probe
 // is one request that most runtimes answer with 404.
-func (a *Adapter) identify(ctx context.Context) (Runtime, string) {
+func (a *Adapter) identify(ctx context.Context) (Runtime, string, Dimensions, bool) {
 	a.dimMu.Lock()
 	listedWindows := len(a.listedWindows)
 	a.dimMu.Unlock()
 	if listedWindows > 0 {
-		return RuntimeVLLM, ""
+		a.cacheRuntime(RuntimeVLLM, Dimensions{}, false)
+		return RuntimeVLLM, "", Dimensions{}, false
 	}
 
 	base, ok := a.nativeRoot()
 	if !ok {
-		return RuntimeUnidentified, ""
+		return RuntimeUnidentified, "", Dimensions{}, false
 	}
 
-	if body, err := a.getBoundedAbsolute(ctx, base+"/api/version"); err == nil {
+	log := &probeLog{}
+	pctx := context.WithValue(ctx, probeLogKey{}, log)
+
+	if body, err := a.getBoundedAbsolute(pctx, base+"/api/version"); err == nil {
 		var v ollamaVersion
 		if json.Unmarshal(body, &v) == nil && v.Version != "" {
-			return RuntimeOllama, listenerString(v.Version)
+			a.cacheRuntime(RuntimeOllama, Dimensions{}, false)
+			return RuntimeOllama, listenerString(v.Version), Dimensions{}, false
 		}
 	}
-	if _, ok := a.probeLlamaCPP(ctx); ok {
-		return RuntimeLlamaCPP, ""
+	if d, ok := a.probeLlamaCPP(pctx); ok {
+		a.cacheRuntime(RuntimeLlamaCPP, d, true)
+		return RuntimeLlamaCPP, "", d, true
 	}
 	// LM Studio's native surface is asked for existence only. Its documented
 	// shape has changed across releases — /api/v0/models became /api/v1/models
 	// in 0.4.0 — and identifying a server by a field this harness has never
 	// seen from a live instance would be transcription passed off as
 	// observation. That the endpoint answers at all is enough to name it.
-	if _, err := a.getBoundedAbsolute(ctx, base+"/api/v1/models"); err == nil {
-		return RuntimeLMStudio, ""
+	if _, err := a.getBoundedAbsolute(pctx, base+"/api/v1/models"); err == nil {
+		a.cacheRuntime(RuntimeLMStudio, Dimensions{}, false)
+		return RuntimeLMStudio, "", Dimensions{}, false
 	}
-	return RuntimeUnidentified, ""
+	if !log.failed.Load() {
+		a.cacheRuntime(RuntimeUnidentified, Dimensions{}, false)
+	}
+	return RuntimeUnidentified, "", Dimensions{}, false
 }
 
 // Resolution is the outcome of deciding which local server to talk to.

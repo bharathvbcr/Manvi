@@ -15,6 +15,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
@@ -61,6 +62,20 @@ func (a *Adapter) Name() string { return Name }
 
 // Capability describes a model this adapter serves.
 func (a *Adapter) Capability(model string) (llm.Capability, bool) { return Capability(model) }
+
+// PriceOf answers budget.Pricer.
+func (a *Adapter) PriceOf(model string) (budget.Prices, bool) { return PriceOf(model) }
+
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. 500 and 504
+// are excluded because they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 429, 503:
+		return true
+	}
+	return false
+}
 
 type wireRequest struct {
 	Model             string       `json:"model"`
@@ -159,6 +174,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	}
 	s := newStream(stream, req.Model, req.MaxTokens)
 	s.ctx = ctx
+	s.sse.WithContext(ctx)
 	return s, nil
 }
 
@@ -867,14 +883,16 @@ func (s *stream) apply(kind string, ev wireEvent) (llm.Chunk, bool, error) {
 	case EventInteractionCompleted:
 		s.completed = true
 		if ev.Interaction != nil {
-			if err := failedStatus(ev.Interaction.Status); err != nil {
-				return llm.Chunk{}, false, err
-			}
+			// Usage first: a failed or cancelled interaction was still billed,
+			// and UsageSoFar must report what it consumed.
 			if u := ev.Interaction.Usage; u != nil {
 				s.usage.InputTokens = u.TotalInputTokens
 				s.usage.OutputTokens = u.TotalOutputTokens
 				s.usage.ReasoningTokens = u.ThoughtTokens
 				s.usage.CacheReadTokens = u.TotalCachedTokens
+			}
+			if err := failedStatus(ev.Interaction.Status); err != nil {
+				return llm.Chunk{}, false, err
 			}
 			s.stopReason = mapStatus(ev.Interaction.Status)
 		}
@@ -1425,6 +1443,14 @@ func (s *stream) Close() error {
 	s.closed = true
 	s.pending = nil
 	return s.sse.Close()
+}
+
+// UsageSoFar reports the usage the stream had seen, answering
+// budget.UsageReporter. A prompt count is only trustworthy once the server has
+// sent one, so a stream that reported none answers false and the caller keeps
+// the worst-case reservation.
+func (s *stream) UsageSoFar() (llm.Usage, bool) {
+	return s.usage, s.usage.InputTokens > 0
 }
 
 var errStreamClosed = errors.New("gemini: stream is closed")

@@ -44,6 +44,9 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		a.drawEmpty(b, full)
 	}
 
+	if a.inspectorModalOpen() {
+		a.drawInspectorModal(b, full)
+	}
 	if a.notice != "" {
 		a.drawNotice(b, full)
 	}
@@ -99,6 +102,39 @@ func (a *App) drawEmpty(b *render.Buffer, r render.Rect) {
 	}
 }
 
+// drawInspectorModal paints the Inspector as a centered, framed overlay for
+// terminals too narrow for the side-by-side drawer. The frame is recorded in
+// overlayRect so clicks outside it can dismiss the modal.
+func (a *App) drawInspectorModal(b *render.Buffer, r render.Rect) {
+	v := a.Current()
+	if v == nil || v.Inspector == nil || r.W < inspectorModalMinWidth || r.H < 5 {
+		return
+	}
+	w := min(max(r.W*4/5, 26), r.W-2)
+	if r.W*4/5 < 50 {
+		w = r.W - 2
+	}
+	h := min(r.H*4/5, r.H-2)
+	if h < 12 {
+		h = max(r.H-2, 5)
+	}
+	modal := render.Rect{X: r.X + (r.W-w)/2, Y: r.Y + (r.H-h)/2, W: w, H: h}
+	a.overlayRect = modal
+
+	th := a.Theme
+	fill := th.Base()
+	box := render.Box{
+		Border:   borderFor(th),
+		Style:    render.Style{Fg: th.Accent, Bg: th.Bg},
+		Title:    render.Styled(" Inspector ", render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold}),
+		Subtitle: render.Styled(" Esc close ", th.Subtle()),
+		Fill:     &fill,
+	}
+	if inner := box.Draw(b, modal); !inner.Empty() {
+		v.Inspector.Draw(b, inner, th, v, true)
+	}
+}
+
 func (a *App) drawNotice(b *render.Buffer, r render.Rect) {
 	th := a.Theme
 	style := th.Status(a.noticeKind)
@@ -138,24 +174,51 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 	// against the frame the operator is looking at rather than recomputing it.
 	switch o.Kind {
 	case OverlayComplete:
-		// Anchored just above the composer, where the text being completed is.
-		h := o.Height(10)
+		// Anchored just above the drawn composer frame, where the text being
+		// completed is, and capped so it never paints over the composer.
 		w := r.W / 2
 		if w < 40 {
 			w = r.W - 4
 		}
-		v := a.Current()
-		promptH := 3
-		if v != nil {
-			promptH = v.promptHeight(r.W) + 2
+		if w > r.W-4 {
+			w = r.W - 4
 		}
-		y := r.Bottom() - 1 - promptH - h
+		if w < 1 {
+			w = r.W
+		}
+		composerTop := r.Bottom() - 4
+		if v := a.Current(); v != nil && !v.promptRect.Empty() {
+			composerTop = v.promptRect.Y - 1
+		}
+		avail := composerTop - r.Y
+		if avail < 0 {
+			avail = 0
+		}
+		h := o.Height(min(10, avail))
+		if h > avail {
+			h = avail
+		}
+		y := composerTop - h
 		if y < r.Y {
 			y = r.Y
 		}
 		a.overlayRect = render.Rect{X: r.X + 2, Y: y, W: w, H: h}
 	default:
-		h := o.Height(r.H - 6)
+		vMargin := 6
+		switch {
+		case r.H <= 10:
+			vMargin = 0
+		case r.H <= 14:
+			vMargin = 2
+		}
+		maxH := r.H - vMargin
+		if maxH < 3 {
+			maxH = r.H
+		}
+		h := o.Height(maxH)
+		if h > r.H {
+			h = r.H
+		}
 		w := r.W * 2 / 3
 		if o.Kind == OverlaySettings {
 			// Four columns and a note strip: at two-thirds of a hundred
@@ -169,8 +232,17 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 		if w > r.W-4 {
 			w = r.W - 4
 		}
+		if w < 1 {
+			w = r.W
+		}
 		x := r.X + (r.W-w)/2
 		y := r.Y + (r.H-h)/3
+		if y+h > r.Bottom() {
+			y = r.Bottom() - h
+		}
+		if y < r.Y {
+			y = r.Y
+		}
 		a.overlayRect = render.Rect{X: x, Y: y, W: w, H: h}
 	}
 	return o.Draw(b, a.overlayRect, a.Theme)

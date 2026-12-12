@@ -62,17 +62,6 @@ func tierFallbackKey(t agents.Tier) string { return tierModelKey(t) + ".fallback
 // environment and 'manvi flags set'. See agents.ParseRoster for the grammar.
 const rosterKey = tierPrefix + "roster"
 
-// bedrockRegionKey and bedrockModelKey configure Amazon Bedrock routing in
-// operator scope (user config, environment, or flags set).
-const (
-	bedrockRegionKey = "llm.bedrock.region"
-	bedrockModelKey  = "llm.bedrock.model"
-)
-
-func isBedrockKey(key string) bool {
-	return key == bedrockRegionKey || key == bedrockModelKey
-}
-
 // isTierKey reports whether a config key belongs to the tier namespace. The
 // bare "llm.tier" counts: a scalar there is a typo for one of the keys under it,
 // and refusing it as a tier key says which rule it broke.
@@ -106,23 +95,13 @@ func tierFlagDefs() []flags.Def {
 			},
 		)
 	}
-	defs = append(defs,
-		flags.Def{
-			Key: rosterKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
-			Description: "The team a dispatching model may choose from by name: comma-separated " +
-				"name=tier:provider/model[@effort] entries, for example " +
-				"fable=advisor:anthropic/claude-fable-5-2,scout=basic:gemini/gemini-4-hydrogen. " +
-				"A member is admitted only at or below a role's ceiling, by its own tier. Operator scope, as a tier is.",
-		},
-		flags.Def{
-			Key: bedrockRegionKey, Kind: flags.KindString, Default: "us-east-1", Mutable: flags.HumanOnly,
-			Description: "AWS region for Amazon Bedrock Runtime requests (e.g. us-east-1). Operator scope.",
-		},
-		flags.Def{
-			Key: bedrockModelKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
-			Description: "Amazon Bedrock model or inference profile ID (e.g. us.anthropic.claude-sonnet-4-6-v1). Operator scope.",
-		},
-	)
+	defs = append(defs, flags.Def{
+		Key: rosterKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
+		Description: "The team a dispatching model may choose from by name: comma-separated " +
+			"name=tier:provider/model[@effort] entries, for example " +
+			"fable=advisor:anthropic/claude-fable-5-2,scout=basic:gemini/gemini-4-hydrogen. " +
+			"A member is admitted only at or below a role's ceiling, by its own tier. Operator scope, as a tier is.",
+	})
 	return defs
 }
 
@@ -236,7 +215,7 @@ func isEndpointKey(key string) bool { return slices.Contains(endpointKeys, key) 
 // endpoint, so it is safe in a file only the operator writes; 'manvi use local
 // --model' saves it there.
 func isUserConfigKey(key string) bool {
-	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || isBedrockKey(key) || key == flags.LLMLocalModel
+	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || key == flags.LLMLocalModel || key == bedrockRegionKey || key == bedrockModelKey
 }
 
 // splitConfiguredKeys partitions reg.ConfiguredKeys() into keys supplied by the
@@ -285,21 +264,12 @@ var operatorScopeRules = []operatorScopeRule{
 		},
 	},
 	{
-		matches: func(key string) bool { return key == serialLookupsKey },
+		matches: isExecContainmentKey,
 		refusal: func(path string, keys []string) error {
-			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether the agent loop enforces "+
-				"batching, and this file ships with a clone and can be written by an agent under a relaxed posture. "+
-				"Remove that line; set it with %s or 'manvi flags set %s MODE'",
-				path, serialLookupsKey, flags.EnvKey(serialLookupsKey), serialLookupsKey)
-		},
-	},
-	{
-		matches: func(key string) bool { return key == execContainmentKey },
-		refusal: func(path string, keys []string) error {
-			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether agent-authored shell commands "+
-				"are denied the repository's secret files, and this file ships with a clone and can be written by an "+
-				"agent under a relaxed posture. Remove that line; set it with %s or 'manvi flags set %s MODE'",
-				path, execContainmentKey, flags.EnvKey(execContainmentKey), execContainmentKey)
+			return fmt.Errorf("%s sets %s, which is operator scope: it controls OS containment of shell and verify "+
+				"commands over the repository's secret files, and this file ships with a clone and can be written by an "+
+				"agent under a relaxed posture. Remove those lines; set %s with %s or 'manvi flags set %s VALUE'",
+				path, strings.Join(keys, ", "), keys[0], flags.EnvKey(keys[0]), keys[0])
 		},
 	},
 	{
@@ -326,7 +296,8 @@ var operatorScopeRules = []operatorScopeRule{
 
 // isToolOfferingKey matches the settings that choose which tools a turn offers.
 func isToolOfferingKey(key string) bool {
-	return key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey
+	return key == toolProfileKey || key == toolIdleTurnsKey ||
+		key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey
 }
 
 // refuseEndpointKeys is the refusal for endpoint keys set in the repository file.
@@ -841,7 +812,7 @@ func planTiers(table tierTable, cat tierCatalogue, capped bool, ceiling string) 
 				// the built provider before any child runs.
 				continue
 			}
-			rowCat, rowCapped = shipped, capped && r.Provider == anthropic.Name
+			rowCat, rowCapped = shipped, capped
 		}
 		capability, ok := rowCat.Capability(r.Model)
 		if !ok {
@@ -850,9 +821,8 @@ func planTiers(table tierTable, cat tierCatalogue, capped bool, ceiling string) 
 			continue
 		}
 		if _, priced := rowCat.PriceOf(r.Model); rowCapped && !priced {
-			errs = append(errs, fmt.Errorf("tier %s: %s=%q (%s) has no price, and %s caps spend: "+
-				"a request a capped run cannot price is refused", r.Tier, r.ModelKey, r.Model, r.ModelFrom,
-				envAnthropicBudget))
+			errs = append(errs, fmt.Errorf("tier %s: %s=%q (%s) has no price, and a budget cap is active: "+
+				"a request a capped run cannot price is refused", r.Tier, r.ModelKey, r.Model, r.ModelFrom))
 		}
 		plan, err := agent.PlanTierEffort(capability, r.Effort, ceiling)
 		if err != nil {
@@ -903,9 +873,9 @@ func planRoster(roster agents.Roster, capped bool, ceiling string) []error {
 				rosterKey, m.Name, m.Spec.Model, m.Spec.Provider))
 			continue
 		}
-		if _, priced := cat.PriceOf(m.Spec.Model); capped && m.Spec.Provider == anthropic.Name && !priced {
-			errs = append(errs, fmt.Errorf("%s: member %q runs %q, which has no price, and %s caps spend",
-				rosterKey, m.Name, m.Spec.Model, envAnthropicBudget))
+		if _, priced := cat.PriceOf(m.Spec.Model); capped && !priced {
+			errs = append(errs, fmt.Errorf("%s: member %q runs %q, which has no price, and a budget cap is active",
+				rosterKey, m.Name, m.Spec.Model))
 		}
 		if _, err := agent.PlanTierEffort(capability, m.Spec.Effort, ceiling); err != nil {
 			errs = append(errs, fmt.Errorf("%s: member %q effort %q on %s: %w",
@@ -922,26 +892,30 @@ func shippedCatalogue(provider string) (tierCatalogue, bool) {
 	case anthropic.Name:
 		return anthropicTiers{}, true
 	case gemini.Name:
-		return staticCatalogue{capability: gemini.Capability}, true
+		return staticCatalogue{capability: gemini.Capability, priceOf: gemini.PriceOf}, true
 	case xai.Name:
-		return staticCatalogue{capability: xai.Capability}, true
+		return staticCatalogue{capability: xai.Capability, priceOf: xai.PriceOf}, true
 	default:
 		return nil, false
 	}
 }
 
-// staticCatalogue is a shipped catalogue with no price table. A model in it is
-// served; none of them is priced, so a cap could not meter one — and no cap
-// meters these providers.
+// staticCatalogue wraps a provider's shipped capability and price functions.
 type staticCatalogue struct {
 	capability func(string) (llm.Capability, bool)
+	priceOf    func(string) (budget.Prices, bool)
 }
 
 func (s staticCatalogue) Capability(model string) (llm.Capability, bool) { return s.capability(model) }
-func (staticCatalogue) PriceOf(string) (budget.Prices, bool)             { return budget.Prices{}, false }
+func (s staticCatalogue) PriceOf(model string) (budget.Prices, bool) {
+	if s.priceOf == nil {
+		return budget.Prices{}, false
+	}
+	return s.priceOf(model)
+}
 
 // checkTiers resolves and checks the profile a session on provider will run,
-// against the shipped catalogue, the spend cap meterAnthropic reads, and the
+// against the shipped catalogue, the spend cap meterProvider reads, and the
 // session's effort ceiling. A session refuses to start on its error.
 func checkTiers(reg *flags.Registry, provider string) (tierTable, error) {
 	table, err := resolveTiers(reg, provider)
@@ -956,10 +930,9 @@ func checkTiers(reg *flags.Registry, provider string) (tierTable, error) {
 }
 
 // planAnthropicTiers checks a table against the shipped catalogue and the spend
-// cap meterAnthropic reads.
+// cap meterProvider reads.
 func planAnthropicTiers(table tierTable, ceiling string) (tierTable, error) {
-	capped := strings.TrimSpace(os.Getenv(envAnthropicBudget)) != ""
-	return planTiers(table, anthropicTiers{}, capped, ceiling)
+	return planTiers(table, anthropicTiers{}, budgetConfigured(), ceiling)
 }
 
 // checkMainTierFor refuses a main tier the catalogue does not hold, or the spend

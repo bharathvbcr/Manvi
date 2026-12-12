@@ -56,6 +56,10 @@ type Request struct {
 	// the OpenAI-compatible wire body emits it. The local adapter fills it
 	// from MANVI_LLM_LOCAL_KEEP_ALIVE when the caller left it empty.
 	KeepAlive string `json:"-"`
+	// NumCtx is the runtime context window to enforce on an Ollama server via
+	// options.num_ctx. Like KeepAlive, it is excluded from neutral JSON so
+	// session logs and non-Ollama adapters never serialize it.
+	NumCtx int `json:"-"`
 	// NoToolCalls forbids the model from calling a tool in this request while
 	// leaving Tools exactly as they are. It is how a conversation whose tool
 	// set is frozen offers nothing for a turn: removing the tools would edit
@@ -215,14 +219,23 @@ const (
 
 // Usage is token accounting, recorded per call.
 type Usage struct {
-	InputTokens      int `json:"input_tokens"`
-	OutputTokens     int `json:"output_tokens"`
-	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
-	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
+	InputTokens        int `json:"input_tokens"`
+	OutputTokens       int `json:"output_tokens"`
+	CacheReadTokens    int `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens   int `json:"cache_write_tokens,omitempty"`
+	CacheWrite1hTokens int `json:"cache_write_1h_tokens,omitempty"`
+	ReasoningTokens    int `json:"reasoning_tokens,omitempty"`
 	// WebSearchRequests is the number of provider-hosted web searches this
 	// call was billed for, a charge in addition to its tokens.
 	WebSearchRequests int `json:"web_search_requests,omitempty"`
+	// SettledCostNanoUSD is the authoritative charge in nano-USD computed and
+	// settled by budget.Provider via budget.Prices.Charge.
+	SettledCostNanoUSD int64 `json:"settled_cost_nano_usd,omitempty"`
+	// PricingSource identifies the authoritative pricer that populated
+	// SettledCostNanoUSD (for example "manvi_budget").
+	PricingSource string `json:"pricing_source,omitempty"`
+	// TaskID optionally attributes this call's usage to a task identifier.
+	TaskID string `json:"task_id,omitempty"`
 	// Throughput, when the server reports it. Zero means it did not.
 	//
 	// These are the operational signals for a locally served model, where the
@@ -328,6 +341,13 @@ type Stream interface {
 	Response() (Response, error)
 	// Close releases the stream. Safe to call more than once.
 	Close() error
+}
+
+// UsageReporter is optionally implemented by a Stream that can report the usage
+// it has seen so far before the stream settles. For a stream cut short, the
+// prompt side of that usage is final once the provider has sent it.
+type UsageReporter interface {
+	UsageSoFar() (Usage, bool)
 }
 
 // Provider is one model backend behind the seam.

@@ -709,7 +709,8 @@ func TestMidFlightFailureSettlesTheStream(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher := w.(http.Flusher)
-		_, _ = fmt.Fprint(w, "event: interaction.created\ndata: {\"event_type\":\"interaction.created\"}\n\n")
+		_, _ = fmt.Fprint(w, "event: interaction.created\ndata: {\"event_type\":\"interaction.created\"}\n\n"+
+			"event: content.delta\ndata: {\"event_type\":\"content.delta\",\"delta\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n")
 		flusher.Flush()
 		panic(http.ErrAbortHandler)
 	}))

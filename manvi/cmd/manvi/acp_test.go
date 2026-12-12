@@ -1,0 +1,319 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+)
+
+func readJSONLine(t *testing.T, r *bufio.Reader) map[string]any {
+	t.Helper()
+	line, err := r.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read JSON line: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(line), &obj); err != nil {
+		t.Fatalf("unmarshal %q: %v", line, err)
+	}
+	return obj
+}
+
+func TestACPInitializeNewSessionPromptAndStreaming(t *testing.T) {
+	clientToSrvR, clientToSrvW := io.Pipe()
+	srvToClientR, srvToClientW := io.Pipe()
+
+	srv := newACPServer(clientToSrvR, srvToClientW, io.Discard, nil, acpOptions{stdio: true})
+	srv.runTurn = func(ctx context.Context, sess *acpSession, prompt string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error) {
+		sink.Emit(ui.Event{Kind: ui.KindReasoning, Text: "thinking..."})
+		sink.Emit(ui.Event{Kind: ui.KindToolStart, Tool: "read_file", Arguments: json.RawMessage(`{"path":"README.md"}`)})
+		sink.Emit(ui.Event{Kind: ui.KindToolResult, Tool: "read_file", Text: "ok"})
+		sink.Emit(ui.Event{Kind: ui.KindText, Text: "Hello from Manvi ACP: " + prompt})
+		return acpTurnResult{
+			StopReason: "end_turn",
+			Usage:      map[string]any{"inputTokens": 12, "outputTokens": 7},
+		}, nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(context.Background())
+		_ = srvToClientW.Close()
+	}()
+
+	reader := bufio.NewReader(srvToClientR)
+	writeReq := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = clientToSrvW.Write(append(b, '\n'))
+	}
+
+	// 1. initialize
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion":    1,
+			"clientCapabilities": map[string]any{},
+			"clientInfo":         map[string]any{"name": "waylode", "version": "0.1.0"},
+		},
+	})
+	initResp := readJSONLine(t, reader)
+	res := initResp["result"].(map[string]any)
+	if int(res["protocolVersion"].(float64)) != 1 {
+		t.Fatalf("protocolVersion = %v, want 1", res["protocolVersion"])
+	}
+
+	// 2. session/new
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/new",
+		"params":  map[string]any{"cwd": "/tmp"},
+	})
+	newResp := readJSONLine(t, reader)
+	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
+	if sessionID == "" {
+		t.Fatal("empty sessionId")
+	}
+
+	// 3. session/prompt
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "ping"}},
+		},
+	})
+
+	var seenUpdates []string
+	var finalResp map[string]any
+	for i := 0; i < 10; i++ {
+		frame := readJSONLine(t, reader)
+		if method, _ := frame["method"].(string); method == "session/update" {
+			params := frame["params"].(map[string]any)
+			upd := params["update"].(map[string]any)
+			seenUpdates = append(seenUpdates, upd["sessionUpdate"].(string))
+			continue
+		}
+		if idVal, ok := frame["id"].(float64); ok && int(idVal) == 3 {
+			finalResp = frame
+			break
+		}
+	}
+
+	if finalResp == nil {
+		t.Fatal("did not receive final session/prompt response")
+	}
+	if finalResp["result"].(map[string]any)["stopReason"] != "end_turn" {
+		t.Fatalf("stopReason = %v, want end_turn", finalResp["result"])
+	}
+	wantUpdates := []string{"agent_thought_chunk", "tool_call", "tool_call_update", "agent_message_chunk"}
+	if strings.Join(seenUpdates, ",") != strings.Join(wantUpdates, ",") {
+		t.Fatalf("updates = %v, want %v", seenUpdates, wantUpdates)
+	}
+
+	_ = clientToSrvW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+func TestACPPermissionFailClosedAndHardDeny(t *testing.T) {
+	clientToSrvR, clientToSrvW := io.Pipe()
+	srvToClientR, srvToClientW := io.Pipe()
+
+	srv := newACPServer(clientToSrvR, srvToClientW, io.Discard, nil, acpOptions{stdio: true})
+	var hardDec, softAllowDec, softDenyDec ui.Decision
+	srv.runTurn = func(ctx context.Context, sess *acpSession, prompt string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error) {
+		var err error
+		// Hard deny must NOT send session/request_permission and must return Allow=false.
+		hardDec, err = approver.Approve(ctx, ui.Request{
+			ID: "hard-1", Rule: "secret_file", Path: ".env", Grantable: false,
+		})
+		if err != nil {
+			return acpTurnResult{}, err
+		}
+		// Soft block #1 -> client selects allow-once
+		softAllowDec, err = approver.Approve(ctx, ui.Request{
+			ID: "soft-1", Rule: "outside_scope", Path: "foo.go", Grantable: true,
+		})
+		if err != nil {
+			return acpTurnResult{}, err
+		}
+		// Soft block #2 -> client cancels (fail-closed)
+		softDenyDec, err = approver.Approve(ctx, ui.Request{
+			ID: "soft-2", Rule: "outside_scope", Path: "bar.go", Grantable: true,
+		})
+		if err != nil {
+			return acpTurnResult{}, err
+		}
+		return acpTurnResult{StopReason: "end_turn"}, nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(context.Background())
+		_ = srvToClientW.Close()
+	}()
+
+	reader := bufio.NewReader(srvToClientR)
+	writeReq := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = clientToSrvW.Write(append(b, '\n'))
+	}
+
+	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp"}})
+	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "test perms"}},
+		},
+	})
+
+	// First permission request must be soft-1 (hard-1 was rejected locally).
+	perm1 := readJSONLine(t, reader)
+	if perm1["method"] != "session/request_permission" {
+		t.Fatalf("expected session/request_permission, got %v", perm1)
+	}
+	tc1 := perm1["params"].(map[string]any)["toolCall"].(map[string]any)
+	if tc1["toolCallId"] != "soft-1" {
+		t.Fatalf("expected soft-1 (hard-1 must not be prompted), got %v", tc1["toolCallId"])
+	}
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      perm1["id"],
+		"result":  map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "allow-once"}},
+	})
+
+	// Second permission request: soft-2 -> cancelled
+	perm2 := readJSONLine(t, reader)
+	if perm2["method"] != "session/request_permission" {
+		t.Fatalf("expected second session/request_permission, got %v", perm2)
+	}
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      perm2["id"],
+		"result":  map[string]any{"outcome": map[string]any{"outcome": "cancelled"}},
+	})
+
+	// Prompt completes.
+	promptResp := readJSONLine(t, reader)
+	if promptResp["result"].(map[string]any)["stopReason"] != "end_turn" {
+		t.Fatalf("unexpected prompt response: %v", promptResp)
+	}
+
+	if hardDec.Allow {
+		t.Fatal("hard deny rule was allowed!")
+	}
+	if !softAllowDec.Allow {
+		t.Fatal("soft-1 should have been allowed")
+	}
+	if softDenyDec.Allow {
+		t.Fatal("soft-2 cancelled should have failed closed")
+	}
+
+	_ = clientToSrvW.Close()
+	<-done
+}
+
+func TestACPSessionCancel(t *testing.T) {
+	clientToSrvR, clientToSrvW := io.Pipe()
+	srvToClientR, srvToClientW := io.Pipe()
+
+	started := make(chan struct{})
+	srv := newACPServer(clientToSrvR, srvToClientW, io.Discard, nil, acpOptions{stdio: true})
+	srv.runTurn = func(ctx context.Context, sess *acpSession, prompt string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error) {
+		close(started)
+		<-ctx.Done()
+		return acpTurnResult{}, ctx.Err()
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(context.Background())
+		_ = srvToClientW.Close()
+	}()
+
+	reader := bufio.NewReader(srvToClientR)
+	writeReq := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = clientToSrvW.Write(append(b, '\n'))
+	}
+
+	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp"}})
+	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "long turn"}},
+		},
+	})
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn did not start")
+	}
+
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/cancel",
+		"params":  map[string]any{"sessionId": sessionID},
+	})
+
+	resp := readJSONLine(t, reader)
+	if resp["result"].(map[string]any)["stopReason"] != "cancelled" {
+		t.Fatalf("stopReason = %v, want cancelled", resp["result"])
+	}
+
+	_ = clientToSrvW.Close()
+	<-done
+}
+
+func TestACPHelpAndBadArgs(t *testing.T) {
+	var out bytes.Buffer
+	if err := acpCommand(strings.NewReader(""), &out, io.Discard, nil, []string{"--help"}); err != nil {
+		t.Fatalf("--help error: %v", err)
+	}
+	if !strings.Contains(out.String(), "manvi acp") {
+		t.Fatalf("expected usage text, got %q", out.String())
+	}
+	if err := acpCommand(strings.NewReader(""), &out, io.Discard, nil, []string{"--stdio=false"}); err == nil {
+		t.Fatal("expected error for --stdio=false")
+	}
+}
+
+func TestParseTUIArgsAndLeadingFlags(t *testing.T) {
+	opts, err := parseTUIArgs([]string{"--prompt", "fix the bug", "--resume", "abc123", "--permission-mode", "auto"})
+	if err != nil {
+		t.Fatalf("parseTUIArgs: %v", err)
+	}
+	if opts.prompt != "fix the bug" || opts.resume != "abc123" || opts.permissionMode != "auto" {
+		t.Fatalf("unexpected opts: %+v", opts)
+	}
+	if !isLeadingTUIFlag("--prompt") || !isLeadingTUIFlag("--resume=abc") || !isLeadingTUIFlag("--permission-mode") {
+		t.Fatal("expected leading TUI flags to be recognized")
+	}
+	if isLeadingTUIFlag("doctor") || isLeadingTUIFlag("acp") {
+		t.Fatal("subcommands must not be treated as leading TUI flags")
+	}
+}

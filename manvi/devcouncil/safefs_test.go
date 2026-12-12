@@ -264,3 +264,125 @@ func TestPinRefusesTraversal(t *testing.T) {
 		}
 	}
 }
+
+// TestRemoveRefusesAfterDirectorySwap: a directory swapped to a symlink
+// pointing at another directory between pin and Remove must refuse and leave
+// the target directory's file intact.
+func TestRemoveRefusesAfterDirectorySwap(t *testing.T) {
+	root := t.TempDir()
+	protected := filepath.Join(root, ".devcouncil")
+	if err := os.MkdirAll(protected, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	canary := filepath.Join(protected, "canary.txt")
+	if err := os.WriteFile(canary, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "canary.txt"), []byte("drop\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pinned, err := pinForOp(root, "sub/canary.txt", "remove")
+	if err != nil {
+		t.Fatalf("pin failed: %v", err)
+	}
+
+	swapDirWithSymlink(t, root, "sub", ".devcouncil")
+
+	err = pinned.Remove()
+	if err == nil {
+		t.Fatal("removed through a swapped directory")
+	}
+	if !strings.Contains(err.Error(), "identity") && !strings.Contains(err.Error(), "symbolic") {
+		t.Fatalf("refused for the wrong reason: %v", err)
+	}
+	after, readErr := os.ReadFile(canary)
+	if readErr != nil || string(after) != "keep\n" {
+		t.Fatalf("protected file was touched: %q (%v)", after, readErr)
+	}
+}
+
+// TestRemoveRefusesWhenTargetAppearedAfterPin: if the file did not exist when
+// pinForOp ran, (*pinnedTarget).Remove must refuse rather than unlinking a
+// file created during the approval window.
+func TestRemoveRefusesWhenTargetAppearedAfterPin(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	pinned, err := pinForOp(root, "sub/late.txt", "remove")
+	if err != nil {
+		t.Fatalf("pin failed: %v", err)
+	}
+
+	late := filepath.Join(root, "sub", "late.txt")
+	if err := os.WriteFile(late, []byte("created later\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pinned.Remove(); err == nil {
+		t.Fatal("removed a file that did not exist at pin time")
+	}
+	after, readErr := os.ReadFile(late)
+	if readErr != nil || string(after) != "created later\n" {
+		t.Fatalf("late file was deleted: %q (%v)", after, readErr)
+	}
+}
+
+// TestRemoveRefusesWhenLeafSwappedAfterPin: replacing the pinned leaf with
+// either another regular file or a symlink before Remove must be refused.
+func TestRemoveRefusesWhenLeafSwappedAfterPin(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target.txt")
+	if err := os.WriteFile(target, []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pinned, err := pinForOp(root, "target.txt", "remove")
+	if err != nil {
+		t.Fatalf("pin failed: %v", err)
+	}
+
+	// Replace with a brand-new file (created before replacing so the filesystem
+	// cannot reuse the unlinked inode).
+	replacement := filepath.Join(root, "replacement.txt")
+	if err := os.WriteFile(replacement, []byte("v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := pinned.Remove(); err == nil {
+		t.Fatal("removed a leaf whose identity changed after pin")
+	}
+	after, readErr := os.ReadFile(target)
+	if readErr != nil || string(after) != "v2\n" {
+		t.Fatalf("replacement leaf was deleted: %q (%v)", after, readErr)
+	}
+
+	// Replace with a symlink.
+	other := filepath.Join(root, "other.txt")
+	if err := os.WriteFile(other, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other.txt", target); err != nil {
+		t.Fatal(err)
+	}
+	if err := pinned.Remove(); err == nil {
+		t.Fatal("removed a leaf replaced by a symlink after pin")
+	}
+	if _, err := os.Lstat(target); err != nil {
+		t.Fatalf("symlink leaf was removed anyway: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("symlink target was removed: %v", err)
+	}
+}

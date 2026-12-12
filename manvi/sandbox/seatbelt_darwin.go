@@ -21,3 +21,11 @@ var seatbeltLookup = func() (string, error) {
 func wrapWorkspace(spec WorkspaceSpec, argv []string) ([]string, error) {
 	return WrapWithSeatbelt(spec, argv, seatbeltLookup)
 }
+
+func wrapWorkspaceExec(spec WorkspaceSpec, argv []string) (*WrappedCommand, error) {
+	wrapped, err := WrapWithSeatbelt(spec, argv, seatbeltLookup)
+	if err != nil {
+		return nil, err
+	}
+	return &WrappedCommand{Argv: wrapped}, nil
+}

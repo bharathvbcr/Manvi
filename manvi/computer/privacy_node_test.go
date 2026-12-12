@@ -60,14 +60,19 @@ func TestSensitiveInputTargetsNamesTheWrittenControlOnly(t *testing.T) {
 			t.Fatalf("rung %d: got %+v, want %+v", i, got[i], want[i])
 		}
 	}
-	// A purely visual rung has no node to name and must not become an empty
+	// A purely visual target has no node to name and must not become an empty
 	// selector, which would match (and mask) every node.
 	c := compileSensitiveEntry(t).Capability()
-	c.Targets["card"] = workflow.Selector{Strategies: []workflow.Selector{{Visual: &workflow.VisualAnchor{}}, {Role: "text_field", Name: "Card"}}}
-	if n := sensitiveInputTargets(c); len(n) != 1 || n[0] != (Selector{Role: "text_field", Name: "Card"}) {
-		t.Fatalf("visual rung handling: %+v", n)
+	c.Targets["card"] = workflow.Selector{
+		Strategies: []workflow.Selector{{Visual: &workflow.VisualAnchor{}}},
+		Rationale:  "visual anchor",
+		Stability:  "visual",
+	}
+	if n := sensitiveInputTargets(c); len(n) != 0 {
+		t.Fatalf("visual target handling: %+v", n)
 	}
 	// A non-sensitive parameter names nothing.
+	c = compileSensitiveEntry(t).Capability()
 	c.Parameters[0].Sensitive = false
 	if n := sensitiveInputTargets(c); len(n) != 0 {
 		t.Fatalf("non-sensitive input produced targets %+v", n)

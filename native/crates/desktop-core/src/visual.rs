@@ -27,6 +27,23 @@ impl PixelRect {
             && self.x.checked_add(self.width).is_some_and(|v| v <= width)
             && self.y.checked_add(self.height).is_some_and(|v| v <= height)
     }
+
+    fn inside_rect(self, outer: Self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.x >= outer.x
+            && self.y >= outer.y
+            && self
+                .x
+                .checked_add(self.width)
+                .zip(outer.x.checked_add(outer.width))
+                .is_some_and(|(inner_end, outer_end)| inner_end <= outer_end)
+            && self
+                .y
+                .checked_add(self.height)
+                .zip(outer.y.checked_add(outer.height))
+                .is_some_and(|(inner_end, outer_end)| inner_end <= outer_end)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -168,11 +185,11 @@ fn decode_png(
     Ok((bytes, image))
 }
 
-fn matched_frame(
+fn validate_frame_geometry(
     window: &Window,
     capture: &Screenshot,
     anchor: &VisualAnchor,
-) -> Result<(PixelRect, String)> {
+) -> Result<()> {
     anchor.validate()?;
     if !window.bounds.valid()
         || capture.mime_type != "image/png"
@@ -187,6 +204,26 @@ fn matched_frame(
             "Visual anchor frame, window dimensions, or scale changed",
         ));
     }
+    Ok(())
+}
+
+fn decode_and_hash_frame(capture: &Screenshot) -> Result<(RgbaImage, String)> {
+    let (_, frame) = decode_png(
+        &capture.base64,
+        capture.width,
+        capture.height,
+        12 * 1024 * 1024,
+    )?;
+    let frame_hash = sha256_hex(frame.as_raw());
+    Ok((frame, frame_hash))
+}
+
+fn matched_frame(
+    window: &Window,
+    capture: &Screenshot,
+    anchor: &VisualAnchor,
+) -> Result<(PixelRect, String)> {
+    validate_frame_geometry(window, capture, anchor)?;
     let (template_bytes, template) = decode_png(
         &anchor.png_base64,
         anchor.width,
@@ -206,13 +243,7 @@ fn matched_frame(
             "A visual anchor must be opaque and nonuniform",
         ));
     }
-    let (_, frame) = decode_png(
-        &capture.base64,
-        capture.width,
-        capture.height,
-        12 * 1024 * 1024,
-    )?;
-    let frame_hash = sha256_hex(frame.as_raw());
+    let (frame, frame_hash) = decode_and_hash_frame(capture)?;
     let mut found = None;
     let mut compared = 0u64;
     for y in anchor.search.y..=anchor.search.y + anchor.search.height - anchor.height {
@@ -319,11 +350,21 @@ pub fn revalidate_visual(
             "Visual targets accept only their bound click offset",
         ));
     }
-    let (matched, frame_hash) = matched_frame(window, capture, anchor)?;
-    if matched != expected.matched
+    validate_frame_geometry(window, capture, anchor)?;
+    let matched = expected.matched;
+    if expected.frame_sha256.is_empty()
+        || matched.width != anchor.width
+        || matched.height != anchor.height
+        || !matched.inside_rect(anchor.search)
         || !screen_bounds(window, anchor, matched).near(expected.screen_bounds, 0.0)
-        || frame_hash != expected.frame_sha256
     {
+        return Err(failure(
+            "visual_state_changed",
+            "Scoped pixels or anchor position changed after approval; observe and approve again",
+        ));
+    }
+    let (_, frame_hash) = decode_and_hash_frame(capture)?;
+    if frame_hash != expected.frame_sha256 {
         return Err(failure(
             "visual_state_changed",
             "Scoped pixels or anchor position changed after approval; observe and approve again",
@@ -355,7 +396,8 @@ pub fn revalidate_visual(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_COMPARISONS, PixelPoint, PixelRect, VisualAnchor, resolve_visual, revalidate_visual,
+        MAX_COMPARISONS, PixelPoint, PixelRect, VisualAnchor, VisualMatch, resolve_visual,
+        revalidate_visual, screen_bounds,
     };
     use crate::{Action, ActionKind, Bounds, Effect, Screenshot, Selector, Window, sha256_hex};
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -427,6 +469,7 @@ mod tests {
             scroll_y: None,
             effect: Effect::Read,
             approval_id: Some("grant".into()),
+            recovery_scope: None,
         }
     }
 
@@ -637,5 +680,202 @@ mod tests {
                 .code,
             "visual_search_limit"
         );
+    }
+
+    #[test]
+    fn changed_pixels_inside_anchor_invalidate_reviewed_visual_state() {
+        let (window, mut capture, anchor, mut frame, _) = fixture();
+        let matched = resolve_visual(&window, &capture, &anchor, "o").unwrap();
+        // Mutate a pixel inside the matched anchor at (10, 12)..(18, 20).
+        frame.put_pixel(13, 16, Rgba([0, 255, 0, 255]));
+        capture.base64 = STANDARD.encode(png(&frame));
+        assert_eq!(
+            revalidate_visual(
+                &window,
+                &capture,
+                &anchor,
+                &matched,
+                &action(matched.target_id.clone())
+            )
+            .unwrap_err()
+            .code,
+            "visual_state_changed"
+        );
+    }
+
+    #[test]
+    fn revalidate_rejects_tampered_match_bounds_and_empty_digest() {
+        let (mut window, capture, anchor, _, _) = fixture();
+        let matched = resolve_visual(&window, &capture, &anchor, "o").unwrap();
+        let act = action(matched.target_id.clone());
+
+        // Wrong matched dimensions
+        let mut bad_dims = matched.clone();
+        bad_dims.matched.width = 9;
+        assert_eq!(
+            revalidate_visual(&window, &capture, &anchor, &bad_dims, &act)
+                .unwrap_err()
+                .code,
+            "visual_state_changed"
+        );
+
+        // Matched rect outside anchor.search
+        let mut narrow_anchor = anchor.clone();
+        narrow_anchor.search = PixelRect {
+            x: 10,
+            y: 12,
+            width: 8,
+            height: 8,
+        };
+        let mut outside_search = matched.clone();
+        outside_search.matched.x = 0;
+        outside_search.screen_bounds =
+            screen_bounds(&window, &narrow_anchor, outside_search.matched);
+        assert_eq!(
+            revalidate_visual(&window, &capture, &narrow_anchor, &outside_search, &act)
+                .unwrap_err()
+                .code,
+            "visual_state_changed"
+        );
+
+        // Overflowing matched rect coordinates
+        let mut overflow_rect = matched.clone();
+        overflow_rect.matched.x = u32::MAX;
+        assert_eq!(
+            revalidate_visual(&window, &capture, &anchor, &overflow_rect, &act)
+                .unwrap_err()
+                .code,
+            "visual_state_changed"
+        );
+
+        // Tampered screen_bounds
+        let mut bad_bounds = matched.clone();
+        bad_bounds.screen_bounds.x += 1.0;
+        assert_eq!(
+            revalidate_visual(&window, &capture, &anchor, &bad_bounds, &act)
+                .unwrap_err()
+                .code,
+            "visual_state_changed"
+        );
+
+        // Empty frame_sha256
+        let mut empty_digest = matched.clone();
+        empty_digest.frame_sha256.clear();
+        assert_eq!(
+            revalidate_visual(&window, &capture, &anchor, &empty_digest, &act)
+                .unwrap_err()
+                .code,
+            "visual_state_changed"
+        );
+
+        // Window moved on screen without changing size
+        window.bounds.x += 5.0;
+        assert_eq!(
+            revalidate_visual(&window, &capture, &anchor, &matched, &act)
+                .unwrap_err()
+                .code,
+            "visual_state_changed"
+        );
+    }
+
+    #[test]
+    fn revalidate_rejects_geometry_mismatches() {
+        let (window, capture, anchor, _, _) = fixture();
+        let matched = resolve_visual(&window, &capture, &anchor, "o").unwrap();
+        let act = action(matched.target_id.clone());
+
+        let mut bad_scale = window.clone();
+        bad_scale.scale = 1.0;
+        assert_eq!(
+            revalidate_visual(&bad_scale, &capture, &anchor, &matched, &act)
+                .unwrap_err()
+                .code,
+            "visual_geometry_changed"
+        );
+
+        let mut bad_window = window.clone();
+        bad_window.bounds.width = 64.0;
+        assert_eq!(
+            revalidate_visual(&bad_window, &capture, &anchor, &matched, &act)
+                .unwrap_err()
+                .code,
+            "visual_geometry_changed"
+        );
+
+        let mut bad_capture = capture.clone();
+        bad_capture.mime_type = "image/jpeg".into();
+        assert_eq!(
+            revalidate_visual(&window, &bad_capture, &anchor, &matched, &act)
+                .unwrap_err()
+                .code,
+            "visual_geometry_changed"
+        );
+
+        let mut bad_frame_dims = capture.clone();
+        bad_frame_dims.width = 63;
+        assert_eq!(
+            revalidate_visual(&window, &bad_frame_dims, &anchor, &matched, &act)
+                .unwrap_err()
+                .code,
+            "visual_geometry_changed"
+        );
+    }
+
+    #[test]
+    fn revalidate_short_circuits_large_search_region_without_scanning_pixels() {
+        let (mut window, mut capture, mut anchor, _, _) = fixture();
+        let mut template = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 0, 255]));
+        template.put_pixel(127, 127, Rgba([1, 0, 0, 255]));
+        let mut frame = RgbaImage::from_pixel(256, 256, Rgba([0, 0, 0, 255]));
+        image::imageops::replace(&mut frame, &template, 16, 24);
+        let bytes = png(&template);
+        anchor.png_base64 = STANDARD.encode(&bytes);
+        anchor.sha256 = sha256_hex(&bytes);
+        anchor.width = 128;
+        anchor.height = 128;
+        anchor.frame_width = 256;
+        anchor.frame_height = 256;
+        anchor.window_width = 128.;
+        anchor.window_height = 128.;
+        anchor.search = PixelRect {
+            x: 0,
+            y: 0,
+            width: 256,
+            height: 256,
+        };
+        anchor.click = PixelPoint { x: 64, y: 64 };
+        window.bounds = Bounds {
+            x: 10.,
+            y: 20.,
+            width: 128.,
+            height: 128.,
+        };
+        capture.width = 256;
+        capture.height = 256;
+        capture.base64 = STANDARD.encode(png(&frame));
+
+        let worst_case = u64::from(anchor.search.width - anchor.width + 1)
+            * u64::from(anchor.search.height - anchor.height + 1)
+            * u64::from(anchor.width)
+            * u64::from(anchor.height);
+        assert!(worst_case > MAX_COMPARISONS);
+
+        let matched_rect = PixelRect {
+            x: 16,
+            y: 24,
+            width: 128,
+            height: 128,
+        };
+        let expected = VisualMatch {
+            target_id: "visual-large-search-test".into(),
+            anchor_sha256: anchor.sha256.clone(),
+            frame_sha256: sha256_hex(frame.as_raw()),
+            matched: matched_rect,
+            screen_bounds: screen_bounds(&window, &anchor, matched_rect),
+        };
+        let act = action(expected.target_id.clone());
+
+        let (x, y) = revalidate_visual(&window, &capture, &anchor, &expected, &act).unwrap();
+        assert_eq!((x, y), (50., 64.));
     }
 }

@@ -29,6 +29,7 @@ const (
 	CmdFocusToggle
 	CmdCancel
 	CmdSubmit
+	CmdForceSubmit
 	CmdNewline
 	CmdMultiline
 	CmdHistoryPrev
@@ -75,6 +76,7 @@ const (
 	CmdDeleteToStart
 	CmdDeleteToEnd
 	CmdClearDraft
+	CmdClearQueue
 	CmdExpandPaste
 	CmdYank
 	CmdUndo
@@ -103,6 +105,7 @@ const (
 	CtxOverlay Context = iota
 	CtxApproval
 	CtxPrompt
+	CtxTextEdit
 	CtxScrollback
 	CtxInspector
 	CtxDashboard
@@ -127,24 +130,13 @@ type Binding struct {
 // and implements it in another documents keys it does not have.
 var bindings = []Binding{
 	// Overlays first.
-	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxOverlay, Label: "close", Hint: true},
+	{Keys: []string{"esc", "ctrl+c"}, Cmd: CmdDismiss, Ctx: CtxOverlay, Label: "close", Hint: true},
 	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxOverlay, Label: "select", Hint: true},
 	{Keys: []string{"down", "ctrl+n"}, Cmd: CmdNextItem, Ctx: CtxOverlay, Label: "next"},
 	{Keys: []string{"up", "ctrl+p"}, Cmd: CmdPrevItem, Ctx: CtxOverlay, Label: "prev"},
 	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxOverlay, Label: "page down"},
 	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxOverlay, Label: "page up"},
 	{Keys: []string{"tab"}, Cmd: CmdComplete, Ctx: CtxOverlay, Label: "complete", Hint: true},
-	{Keys: []string{"left"}, Cmd: CmdCursorLeft, Ctx: CtxOverlay},
-	{Keys: []string{"right"}, Cmd: CmdCursorRight, Ctx: CtxOverlay},
-	{Keys: []string{"alt+left", "alt+b"}, Cmd: CmdWordLeft, Ctx: CtxOverlay},
-	{Keys: []string{"alt+right", "alt+f"}, Cmd: CmdWordRight, Ctx: CtxOverlay},
-	{Keys: []string{"home", "ctrl+a"}, Cmd: CmdLineStart, Ctx: CtxOverlay},
-	{Keys: []string{"end", "ctrl+e"}, Cmd: CmdLineEnd, Ctx: CtxOverlay},
-	{Keys: []string{"backspace"}, Cmd: CmdBackspace, Ctx: CtxOverlay},
-	{Keys: []string{"delete", "ctrl+d"}, Cmd: CmdDelete, Ctx: CtxOverlay},
-	{Keys: []string{"ctrl+w", "alt+backspace"}, Cmd: CmdDeleteWord, Ctx: CtxOverlay},
-	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxOverlay},
-	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxOverlay},
 
 	// An approval card is modal on purpose: it is a human-in-the-loop control,
 	// and letting the keys behind it through is how one gets answered by
@@ -152,52 +144,45 @@ var bindings = []Binding{
 	{Keys: []string{"down", "j"}, Cmd: CmdNextItem, Ctx: CtxApproval, Label: "next option"},
 	{Keys: []string{"up", "k"}, Cmd: CmdPrevItem, Ctx: CtxApproval, Label: "prev option"},
 	{Keys: []string{"space"}, Cmd: CmdToggleSelect, Ctx: CtxApproval, Label: "tick option"},
-	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxApproval, Label: "scroll command up"},
-	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxApproval, Label: "scroll command down"},
+	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxApproval, Label: "scroll card up"},
+	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxApproval, Label: "scroll card down"},
 	{Keys: []string{"v"}, Cmd: CmdToggleApprovalDiff, Ctx: CtxApproval, Label: "expand diff"},
 	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxApproval, Label: "confirm", Hint: true},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxApproval, Label: "deny", Hint: true},
-	{Keys: []string{"left"}, Cmd: CmdCursorLeft, Ctx: CtxApproval},
-	{Keys: []string{"right"}, Cmd: CmdCursorRight, Ctx: CtxApproval},
-	{Keys: []string{"alt+left", "alt+b"}, Cmd: CmdWordLeft, Ctx: CtxApproval},
-	{Keys: []string{"alt+right", "alt+f"}, Cmd: CmdWordRight, Ctx: CtxApproval},
-	{Keys: []string{"home", "ctrl+a"}, Cmd: CmdLineStart, Ctx: CtxApproval},
-	{Keys: []string{"end", "ctrl+e"}, Cmd: CmdLineEnd, Ctx: CtxApproval},
-	{Keys: []string{"backspace"}, Cmd: CmdBackspace, Ctx: CtxApproval},
-	{Keys: []string{"delete", "ctrl+d"}, Cmd: CmdDelete, Ctx: CtxApproval},
-	{Keys: []string{"ctrl+w", "alt+backspace"}, Cmd: CmdDeleteWord, Ctx: CtxApproval},
-	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxApproval},
-	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxApproval},
 
 	// Prompt.
 	{Keys: []string{"enter"}, Cmd: CmdSubmit, Ctx: CtxPrompt, Label: "send"},
-	{Keys: []string{"shift+enter", "alt+enter"}, Cmd: CmdNewline, Ctx: CtxPrompt, Label: "newline"},
-	{Keys: []string{"ctrl+m"}, Cmd: CmdMultiline, Ctx: CtxPrompt, Label: "multiline"},
+	{Keys: []string{"shift+enter", "alt+enter"}, Cmd: CmdNewline, Ctx: CtxPrompt, Label: "newline (send in multiline)"},
+	{Keys: []string{"ctrl+j"}, Cmd: CmdForceSubmit, Ctx: CtxPrompt, Label: "send (multiline)"},
+	{Keys: []string{"alt+m"}, Cmd: CmdMultiline, Ctx: CtxPrompt, Label: "multiline"},
 	{Keys: []string{"up"}, Cmd: CmdHistoryPrev, Ctx: CtxPrompt, Label: "history"},
 	{Keys: []string{"down"}, Cmd: CmdHistoryNext, Ctx: CtxPrompt, Label: "history"},
-	{Keys: []string{"left"}, Cmd: CmdCursorLeft, Ctx: CtxPrompt},
-	{Keys: []string{"right"}, Cmd: CmdCursorRight, Ctx: CtxPrompt},
-	{Keys: []string{"alt+left", "alt+b"}, Cmd: CmdWordLeft, Ctx: CtxPrompt},
-	{Keys: []string{"alt+right", "alt+f"}, Cmd: CmdWordRight, Ctx: CtxPrompt},
-	{Keys: []string{"home", "ctrl+a"}, Cmd: CmdLineStart, Ctx: CtxPrompt},
-	{Keys: []string{"end", "ctrl+e"}, Cmd: CmdLineEnd, Ctx: CtxPrompt},
-	{Keys: []string{"backspace"}, Cmd: CmdBackspace, Ctx: CtxPrompt},
-	{Keys: []string{"delete", "ctrl+d"}, Cmd: CmdDelete, Ctx: CtxPrompt},
-	{Keys: []string{"ctrl+w", "alt+backspace"}, Cmd: CmdDeleteWord, Ctx: CtxPrompt},
-	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxPrompt},
-	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxPrompt},
-	{Keys: []string{"ctrl+y"}, Cmd: CmdYank, Ctx: CtxPrompt, Label: "yank"},
-	{Keys: []string{"ctrl+z", "ctrl+_"}, Cmd: CmdUndo, Ctx: CtxPrompt, Label: "undo"},
+	{Keys: []string{"alt+y"}, Cmd: CmdYank, Ctx: CtxPrompt, Label: "yank"},
+	{Keys: []string{"ctrl+_", "alt+u"}, Cmd: CmdUndo, Ctx: CtxPrompt, Label: "undo"},
 	{Keys: []string{"ctrl+o"}, Cmd: CmdExpandPaste, Ctx: CtxPrompt, Label: "expand paste"},
 	{Keys: []string{"ctrl+r"}, Cmd: CmdHistorySearch, Ctx: CtxPrompt, Label: "history search"},
-	{Keys: []string{"ctrl+v"}, Cmd: CmdPasteClipboard, Ctx: CtxPrompt, Label: "paste"},
 	{Keys: []string{"alt+e", "f4"}, Cmd: CmdExternalEditor, Ctx: CtxPrompt, Label: "external editor"},
 	{Keys: []string{"esc"}, Cmd: CmdClearDraft, Ctx: CtxPrompt, Label: "clear"},
+
+	// Shared text editing layer — active whenever textTarget() is non-nil
+	// (composer, searchable overlays, and approval reason prompts).
+	{Keys: []string{"left"}, Cmd: CmdCursorLeft, Ctx: CtxTextEdit, Label: "cursor left"},
+	{Keys: []string{"right"}, Cmd: CmdCursorRight, Ctx: CtxTextEdit, Label: "cursor right"},
+	{Keys: []string{"alt+left", "alt+b"}, Cmd: CmdWordLeft, Ctx: CtxTextEdit, Label: "word left"},
+	{Keys: []string{"alt+right", "alt+f"}, Cmd: CmdWordRight, Ctx: CtxTextEdit, Label: "word right"},
+	{Keys: []string{"home", "ctrl+a"}, Cmd: CmdLineStart, Ctx: CtxTextEdit, Label: "line start"},
+	{Keys: []string{"end", "ctrl+e"}, Cmd: CmdLineEnd, Ctx: CtxTextEdit, Label: "line end"},
+	{Keys: []string{"backspace"}, Cmd: CmdBackspace, Ctx: CtxTextEdit, Label: "backspace"},
+	{Keys: []string{"delete", "ctrl+d"}, Cmd: CmdDelete, Ctx: CtxTextEdit, Label: "delete char"},
+	{Keys: []string{"ctrl+w", "alt+backspace"}, Cmd: CmdDeleteWord, Ctx: CtxTextEdit, Label: "delete word"},
+	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxTextEdit, Label: "delete to start"},
+	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxTextEdit, Label: "delete to end"},
+	{Keys: []string{"ctrl+v"}, Cmd: CmdPasteClipboard, Ctx: CtxTextEdit, Label: "paste"},
 
 	// Scrollback.
 	{Keys: []string{"up", "k"}, Cmd: CmdSelectPrev, Ctx: CtxScrollback, Label: "prev entry", Hint: true},
 	{Keys: []string{"down", "j"}, Cmd: CmdSelectNext, Ctx: CtxScrollback, Label: "next entry", Hint: true},
-	{Keys: []string{"ctrl+f", "/"}, Cmd: CmdSearch, Ctx: CtxScrollback, Label: "search", Hint: true},
+	{Keys: []string{"/"}, Cmd: CmdSearch, Ctx: CtxScrollback, Label: "search", Hint: true},
 	{Keys: []string{"n"}, Cmd: CmdFindNext, Ctx: CtxScrollback, Label: "next match"},
 	{Keys: []string{"N"}, Cmd: CmdFindPrev, Ctx: CtxScrollback, Label: "prev match"},
 	{Keys: []string{"ctrl+k"}, Cmd: CmdScrollUp, Ctx: CtxScrollback},
@@ -225,6 +210,7 @@ var bindings = []Binding{
 	{Keys: []string{"["}, Cmd: CmdInspectorPrevTab, Ctx: CtxInspector, Label: "prev tab"},
 	{Keys: []string{"left", "h"}, Cmd: CmdInspectorStepPrev, Ctx: CtxInspector, Label: "prev step"},
 	{Keys: []string{"right", "l"}, Cmd: CmdInspectorStepNext, Ctx: CtxInspector, Label: "next step"},
+	{Keys: []string{"e", "enter"}, Cmd: CmdToggleFold, Ctx: CtxInspector, Label: "fold", Hint: true},
 	{Keys: []string{"y"}, Cmd: CmdCopy, Ctx: CtxInspector, Label: "copy", Hint: true},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxInspector, Label: "back to prompt", Hint: true},
 
@@ -245,11 +231,13 @@ var bindings = []Binding{
 	// to interrupt a turn, and a harness that exits on it loses the transcript
 	// of whatever the operator was trying to stop.
 	{Keys: []string{"ctrl+c"}, Cmd: CmdCancel, Ctx: CtxGlobal, Label: "cancel turn"},
+	{Keys: []string{"alt+k"}, Cmd: CmdClearQueue, Ctx: CtxGlobal, Label: "clear queue"},
 	{Keys: []string{"tab"}, Cmd: CmdFocusToggle, Ctx: CtxGlobal, Label: "focus", Hint: true},
 	{Keys: []string{"ctrl+p"}, Cmd: CmdPalette, Ctx: CtxGlobal, Label: "commands", Hint: true},
 	{Keys: []string{"f1", "ctrl+x"}, Cmd: CmdHelp, Ctx: CtxGlobal, Label: "keys"},
-	{Keys: []string{"ctrl+q", "ctrl+d"}, Cmd: CmdQuit, Ctx: CtxGlobal, Label: "quit"},
+	{Keys: []string{"ctrl+q"}, Cmd: CmdQuit, Ctx: CtxGlobal, Label: "quit"},
 	{Keys: []string{"ctrl+n"}, Cmd: CmdNewSession, Ctx: CtxGlobal, Label: "new session"},
+	{Keys: []string{"ctrl+f"}, Cmd: CmdSearch, Ctx: CtxGlobal, Label: "search"},
 	{Keys: []string{"ctrl+g"}, Cmd: CmdDashboard, Ctx: CtxGlobal, Label: "dashboard"},
 	{Keys: []string{"ctrl+t"}, Cmd: CmdNextSession, Ctx: CtxGlobal, Label: "next session"},
 	// Shift+Tab is the one "previous" chord every terminal encodes (CSI Z);
@@ -265,13 +253,29 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+l"}, Cmd: CmdRedraw, Ctx: CtxGlobal, Label: "redraw"},
 }
 
-// resolve looks a key up in the given context, falling back to global.
+// resolve looks a key up across an ordered chain of contexts, falling back to
+// CtxGlobal last if it was not already checked.
 //
-// The fallback is one level and deliberate: a key bound in the active context
-// wins, and anything unbound there falls through to the global table. Without
-// the fallback every context would have to redeclare Ctrl+C; with a deeper
-// chain, a context could shadow a binding it never mentions.
-func resolve(key string, ctx Context) Cmd {
+// The chain is deliberate: the active surface wins, editable surfaces insert
+// CtxTextEdit before falling through to CtxGlobal, and CtxGlobal answers
+// anything unbound above it.
+func resolve(key string, ctxs ...Context) Cmd {
+	checkedGlobal := false
+	for _, ctx := range ctxs {
+		if ctx == CtxGlobal {
+			checkedGlobal = true
+		}
+		if cmd := resolveIn(key, ctx); cmd != CmdNone {
+			return cmd
+		}
+	}
+	if checkedGlobal {
+		return CmdNone
+	}
+	return resolveIn(key, CtxGlobal)
+}
+
+func resolveIn(key string, ctx Context) Cmd {
 	for _, b := range bindings {
 		if b.Ctx != ctx {
 			continue
@@ -282,15 +286,30 @@ func resolve(key string, ctx Context) Cmd {
 			}
 		}
 	}
-	if ctx == CtxGlobal {
-		return CmdNone
+	return CmdNone
+}
+
+// resolveChain returns the ordered context chain for the current focus state:
+// active context, optional CtxTextEdit when textTarget() is non-nil, then CtxGlobal.
+func (a *App) resolveChain() []Context {
+	ctx := a.Context()
+	if a.textTarget() != nil {
+		return []Context{ctx, CtxTextEdit, CtxGlobal}
 	}
-	return resolve(key, CtxGlobal)
+	return []Context{ctx, CtxGlobal}
 }
 
 // hintsFor returns the shortcut-bar entries for a context, global ones last.
-func hintsFor(ctx Context) []Binding {
+// When ctx is CtxPrompt and multiline is active, it dynamically surfaces the
+// active newline and send chords so the operator always sees how to submit.
+func hintsFor(ctx Context, multiline bool) []Binding {
 	var out []Binding
+	if ctx == CtxPrompt && multiline {
+		out = append(out,
+			Binding{Keys: []string{"enter"}, Cmd: CmdNewline, Ctx: CtxPrompt, Label: "newline", Hint: true},
+			Binding{Keys: []string{"alt+enter / ctrl+j"}, Cmd: CmdForceSubmit, Ctx: CtxPrompt, Label: "send", Hint: true},
+		)
+	}
 	for _, b := range bindings {
 		if b.Ctx == ctx && b.Hint {
 			out = append(out, b)
@@ -318,6 +337,8 @@ func ctxName(c Context) string {
 		return "approval"
 	case CtxPrompt:
 		return "prompt"
+	case CtxTextEdit:
+		return "text editing"
 	case CtxScrollback:
 		return "transcript"
 	case CtxInspector:
@@ -362,6 +383,10 @@ func (a *App) key(binding string) []Effect {
 	if ctx == CtxApproval && len(binding) == 1 && binding[0] >= '1' && binding[0] <= '9' {
 		if v := a.Current(); v != nil && v.Approval() != nil {
 			card := v.Approval()
+			if card.ControlsClipped() {
+				a.setNotice(approvalClippedNotice, StatusWarn)
+				return nil
+			}
 			idx := int(binding[0] - '1')
 			if idx < len(card.options()) {
 				card.option = idx
@@ -377,7 +402,8 @@ func (a *App) key(binding string) []Effect {
 		}
 	}
 
-	switch resolve(binding, ctx) {
+	cmd := resolve(binding, a.resolveChain()...)
+	switch cmd {
 	case CmdQuit:
 		return a.requestQuit()
 	case CmdRedraw:
@@ -435,12 +461,7 @@ func (a *App) key(binding string) []Effect {
 		}
 		return nil
 	case CmdToggleInspector:
-		if v := a.Current(); v != nil && v.Inspector != nil {
-			v.Inspector.Toggle()
-			if !v.Inspector.Open && v.Focus == CtxInspector {
-				v.Focus = CtxPrompt
-			}
-		}
+		a.toggleInspector()
 		return nil
 	case CmdToggleVerbose:
 		a.toggleStackWork()
@@ -464,6 +485,9 @@ func (a *App) key(binding string) []Effect {
 		}
 		return nil
 	case CmdPasteClipboard:
+		if a.textTarget() == nil {
+			return nil
+		}
 		return []Effect{EffectPasteClipboard{}}
 	case CmdExternalEditor:
 		if ctx != CtxPrompt {
@@ -482,59 +506,63 @@ func (a *App) key(binding string) []Effect {
 		return nil
 	case CmdInspectorStepPrev:
 		if v := a.Current(); v != nil && v.Inspector != nil {
+			entries := v.Scroll.Entries()
 			switch v.Inspector.Tab {
 			case TabThink:
-				v.Inspector.StepThought(-1, len(thoughtsOf(v.Scroll.Entries())))
+				v.Inspector.StepThought(-1, len(thoughtsOf(entries)))
+			case TabSteps:
+				v.Inspector.StepAgent(-1, len(stepSubagentsOf(entries)))
 			case TabDiffs:
-				eds := editsOf(v.Scroll.Entries())
-				if len(eds) > 0 {
-					idx := v.Inspector.diffIdx
-					if idx < 0 || idx >= len(eds) {
-						idx = len(eds) - 1
-					}
-					if idx > 0 {
-						v.Inspector.diffIdx = idx - 1
-						v.Inspector.scroll = 0
-					}
-				}
+				v.Inspector.StepDiff(-1, len(inspectorEditsOf(entries)))
 			}
 		}
 		return nil
 	case CmdInspectorStepNext:
 		if v := a.Current(); v != nil && v.Inspector != nil {
+			entries := v.Scroll.Entries()
 			switch v.Inspector.Tab {
 			case TabThink:
-				v.Inspector.StepThought(1, len(thoughtsOf(v.Scroll.Entries())))
+				v.Inspector.StepThought(1, len(thoughtsOf(entries)))
+			case TabSteps:
+				v.Inspector.StepAgent(1, len(stepSubagentsOf(entries)))
 			case TabDiffs:
-				eds := editsOf(v.Scroll.Entries())
-				if len(eds) > 0 {
-					idx := v.Inspector.diffIdx
-					if idx < 0 || idx >= len(eds) {
-						idx = len(eds) - 1
-					}
-					if idx+1 < len(eds) {
-						v.Inspector.diffIdx = idx + 1
-						v.Inspector.scroll = 0
-					}
-				}
+				v.Inspector.StepDiff(1, len(inspectorEditsOf(entries)))
 			}
 		}
+		return nil
+	case CmdSearch:
+		if a.mode != ModeSession {
+			return nil
+		}
+		v := a.Current()
+		if v == nil {
+			return nil
+		}
+		a.overlay = SearchOverlay(v.Scroll.SearchQuery())
 		return nil
 	case CmdCancel:
 		return a.cancel()
 	case CmdSubmit:
 		return a.submit()
+	case CmdForceSubmit:
+		return a.forceSubmit()
 	case CmdNewline:
+		if ctx == CtxPrompt {
+			if v := a.Current(); v != nil && v.Prompt.Multiline {
+				return a.forceSubmit()
+			}
+		}
 		if p := a.textTarget(); p != nil {
 			p.Insert('\n')
+			if a.overlay != nil && a.overlay.Searchable {
+				a.overlay.Refilter()
+			} else {
+				a.refreshCompletion()
+			}
 		}
 		return nil
 	case CmdMultiline:
-		if v := a.Current(); v != nil {
-			v.Prompt.Multiline = !v.Prompt.Multiline
-			a.setNotice("multiline "+ui.OnOff(v.Prompt.Multiline)+" — enter "+
-				map[bool]string{true: "inserts a newline", false: "sends"}[v.Prompt.Multiline], StatusInfo)
-		}
+		a.toggleMultiline()
 		return nil
 	case CmdAccept:
 		return a.accept()
@@ -550,6 +578,8 @@ func (a *App) key(binding string) []Effect {
 		return nil
 	case CmdClearDraft:
 		return a.clearDraft()
+	case CmdClearQueue:
+		return a.clearQueue()
 	case CmdCopy:
 		if v := a.Current(); v != nil {
 			if ctx == CtxInspector && v.Inspector != nil {
@@ -580,7 +610,8 @@ func (a *App) key(binding string) []Effect {
 		}
 		if ctx == CtxApproval {
 			if v := a.Current(); v != nil && v.Approval() != nil {
-				v.Approval().ScrollSubject(-subjectRowBudget)
+				card := v.Approval()
+				card.ScrollBody(-card.BodyPageSize())
 			}
 			return nil
 		}
@@ -595,7 +626,8 @@ func (a *App) key(binding string) []Effect {
 		}
 		if ctx == CtxApproval {
 			if v := a.Current(); v != nil && v.Approval() != nil {
-				v.Approval().ScrollSubject(subjectRowBudget)
+				card := v.Approval()
+				card.ScrollBody(card.BodyPageSize())
 			}
 			return nil
 		}
@@ -634,13 +666,18 @@ func (a *App) key(binding string) []Effect {
 			case CmdPageDown:
 				v.Inspector.ScrollBy(10)
 				return nil
+			case CmdToggleFold:
+				if v.Inspector.Tab == TabSteps {
+					v.Inspector.ToggleFocusedAgent(v.Scroll.Entries())
+				}
+				return nil
 			}
 		}
 		if handled := a.scrollbackKey(v, binding, ctx); handled {
 			return nil
 		}
 	}
-	if p := a.textTarget(); p != nil && a.promptKey(p, binding, ctx) {
+	if p := a.textTarget(); p != nil && a.promptKey(p, cmd) {
 		if a.overlay != nil && a.overlay.Searchable {
 			a.overlay.Refilter()
 		} else {
@@ -687,12 +724,6 @@ func (a *App) scrollbackKey(v *AgentView, binding string, ctx Context) bool {
 		sb.SetFoldAll(true)
 	case CmdExpandAll:
 		sb.SetFoldAll(false)
-	case CmdSearch:
-		query := ""
-		if sb.SearchQuery() != "" {
-			query = sb.SearchQuery()
-		}
-		a.overlay = SearchOverlay(query)
 	case CmdFindNext:
 		if sb.NextMatch(a.Theme) {
 			a.setNotice(sb.SearchStatus(), StatusInfo)
@@ -715,11 +746,7 @@ func (a *App) scrollbackKey(v *AgentView, binding string, ctx Context) bool {
 	return true
 }
 
-func (a *App) promptKey(p *Prompt, binding string, ctx Context) bool {
-	cmd := resolve(binding, ctx)
-	if cmd == CmdNone {
-		cmd = resolve(binding, CtxPrompt)
-	}
+func (a *App) promptKey(p *Prompt, cmd Cmd) bool {
 	switch cmd {
 	case CmdCursorLeft:
 		p.MoveLeft()
@@ -781,7 +808,7 @@ func (a *App) history(delta int) []Effect {
 
 func (a *App) toggleFocus() []Effect {
 	v := a.Current()
-	if v == nil || a.mode != ModeSession {
+	if v == nil || a.mode != ModeSession || a.inspectorModalOpen() {
 		return nil
 	}
 	drawerVisible := v.Inspector != nil && v.Inspector.Open && !v.Inspector.rect.Empty()
@@ -845,6 +872,19 @@ func (a *App) complete() []Effect {
 		return nil
 	}
 	return a.acceptOverlay()
+}
+
+func (a *App) toggleMultiline() {
+	v := a.Current()
+	if v == nil {
+		return
+	}
+	v.Prompt.Multiline = !v.Prompt.Multiline
+	if v.Prompt.Multiline {
+		a.setNotice("multiline "+ui.OnOff(true)+" — enter inserts a newline, alt+enter / ctrl+j sends", StatusInfo)
+	} else {
+		a.setNotice("multiline "+ui.OnOff(false)+" — enter sends, alt+enter inserts a newline", StatusInfo)
+	}
 }
 
 func (a *App) toggleStackWork() {

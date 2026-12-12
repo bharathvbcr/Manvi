@@ -54,6 +54,7 @@ type Event struct {
     Detail string `json:"detail,omitempty"`
 
     // Tool fields.
+    CallID    string          `json:"call_id,omitempty"`
     Tool      string          `json:"tool,omitempty"`
     Arguments json.RawMessage `json:"arguments,omitempty"`
     IsError   bool            `json:"is_error,omitempty"`
@@ -92,8 +93,11 @@ type Event struct {
     OutputTokens int `json:"output_tokens,omitempty"`
     // What the priced part cost, in billionths of a dollar, and how many steps
     // no price table covered (non-zero makes the cost a lower bound).
-    CostNanoUSD   int64 `json:"cost_nano_usd,omitempty"`
-    UnpricedSteps int   `json:"unpriced_steps,omitempty"`
+    CostNanoUSD        int64  `json:"cost_nano_usd,omitempty"`
+    SettledCostNanoUSD int64  `json:"settled_cost_nano_usd,omitempty"`
+    PricingSource      string `json:"pricing_source,omitempty"`
+    WebSearchRequests  int    `json:"web_search_requests,omitempty"`
+    UnpricedSteps      int    `json:"unpriced_steps,omitempty"`
     // The same usage split by the model that spent it.
     ByModel []ModelUsage `json:"by_model,omitempty"`
     // A step.usage event also carries the rest of the step's usage. Its
@@ -121,17 +125,27 @@ type Event struct {
     // Data is that record's own payload.
     Type string          `json:"type,omitempty"`
     Data json.RawMessage `json:"data,omitempty"`
+
+    // Live status fields for KindStatus (retry backoff, context compaction).
+    Phase       string `json:"phase,omitempty"`
+    Attempt     int    `json:"attempt,omitempty"`
+    MaxAttempts int    `json:"max_attempts,omitempty"`
+    HTTPStatus  int    `json:"http_status,omitempty"`
+    WaitMillis  int64  `json:"wait_ms,omitempty"`
 }
 
 type ModelUsage struct {
-    Model            string `json:"model"` // "provider/model"
-    InputTokens      int    `json:"input_tokens"`
-    OutputTokens     int    `json:"output_tokens"`
-    ReasoningTokens  int    `json:"reasoning_tokens,omitempty"`
-    CacheReadTokens  int    `json:"cache_read_tokens,omitempty"`
-    CacheWriteTokens int    `json:"cache_write_tokens,omitempty"`
-    CostNanoUSD      int64  `json:"cost_nano_usd,omitempty"`
-    UnpricedSteps    int    `json:"unpriced_steps,omitempty"`
+    Model              string `json:"model"` // "provider/model"
+    InputTokens        int    `json:"input_tokens"`
+    OutputTokens       int    `json:"output_tokens"`
+    ReasoningTokens    int    `json:"reasoning_tokens,omitempty"`
+    CacheReadTokens    int    `json:"cache_read_tokens,omitempty"`
+    CacheWriteTokens   int    `json:"cache_write_tokens,omitempty"`
+    WebSearchRequests  int    `json:"web_search_requests,omitempty"`
+    CostNanoUSD        int64  `json:"cost_nano_usd,omitempty"`
+    SettledCostNanoUSD int64  `json:"settled_cost_nano_usd,omitempty"`
+    PricingSource      string `json:"pricing_source,omitempty"`
+    UnpricedSteps      int    `json:"unpriced_steps,omitempty"`
 }
 ```
 
@@ -180,6 +194,12 @@ and with a single model it is one line under the token count, for example
 - In the TUI the figures are per turn: the session's meter accumulates across
   turns, and each line reports only what changed since the turn began.
 
+`settled_cost_nano_usd` is the charge Manvi's budget ledger settled for the usage (the same
+integer arithmetic as `budget.Prices.Charge`, long-prompt tiers and web-search surcharge included),
+`pricing_source` names the pricer (`manvi_budget`) and `web_search_requests` the billed searches;
+a consumer should read the settled figure rather than recompute spend from token counts. A
+`task_id` set through the loop's `TaskID` attributes the usage to a task.
+
 On the NDJSON stream the same numbers are `cost_nano_usd`, `unpriced_steps` and
 `by_model[]`; `cost_nano_usd / 1e9` is dollars. Each child's own figures, with
 its `model`, `cache_write_tokens`, `cost_nano_usd` and `unpriced_steps`, also
@@ -195,7 +215,7 @@ twice.
 
 | Kind | From | Carries |
 | --- | --- | --- |
-| `step.usage` | `step/end` | One step's `input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_read_tokens`, `cache_write_tokens` and `cost_nano_usd`. `unpriced_steps` is `1` when no price table covered the step, and then the cost is not a charge. A step that ended without a response (an early exit) has `no_response: true`, zero usage and `unpriced_steps` 0. Throughput is carried only when finite. |
+| `step.usage` | `step/end` | One step's `input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_read_tokens`, `cache_write_tokens` and `cost_nano_usd`, plus `settled_cost_nano_usd`, `pricing_source`, `web_search_requests` and `task_id` when the step was settled by the budget ledger. `unpriced_steps` is `1` when no price table covered the step, and then the cost is not a charge. A step that ended without a response (an early exit) has `no_response: true`, zero usage and `unpriced_steps` 0. Throughput is carried only when finite. |
 | `verify.report` | `verify/report` | `verdict`, `source`, `paths`, `findings`, `degraded` and `bounce`, for every verdict including `passed`; plus `test_selection` (the tests the code index reaches from the changed files, as "selected, not run" with index generation and staleness, or that the selection did not run) and `selected_tests` (capped at 20 names; the total is in the `test_selection` text). Nothing named there was executed. |
 | `diagnostic` | `system/prompt_assembled`, `context/tool_result_compacted`, `context/overflow`, `tool/malformed`, `llm/decoding_compensated` | `type`, the session record's name, and `data`, its payload. For the prompt it holds the included and dropped sections, the token count, the budget and a SHA-256 `digest` of the exact prompt text: a digest that changes between turns means the provider's prompt-cache prefix went cold. A compaction's `data` carries sizes, not the shortened text. A payload over 16 KiB is replaced by `{"truncated_bytes":N}` and the event's `text` says so. |
 
@@ -293,7 +313,7 @@ flowchart TB
    - **Safety-Pinned Invariant**: Collapsing a capsule never hides a non-routine outcome. Any entry with `StatusBlock`, `StatusGranted`, `StatusDegraded`, or `StatusWarn` — covering hard/soft policy rules, approvals, `IsError` tool failures, `Weakened` checks, and `Demoted` rules — stays pinned visibly beneath the collapsed capsule row.
    - `Enter` or `e` (or double-clicking the header) expands or collapses an individual capsule; `Ctrl+O` (when no paste chips are present in the composer) or `/stack` (alias `/compact`) toggles between stacked capsules and the full verbose stream.
 12. **Toggleable Inspector Drawer (`Ctrl+B` / `/inspector`)**:
-   - Right-hand Adaptive Workbench drawer (`manvi/ui/tui/inspector.go`) split side-by-side when terminal width is at least `116` columns (below `116` columns the drawer stays hidden so the transcript never cramps; auto-opens on new sessions at width `>= 132` columns).
+   - Right-hand Adaptive Workbench drawer (`manvi/ui/tui/inspector.go`) split side-by-side when terminal width is at least `116` columns (from `28` to `115` columns Ctrl+B and `/inspector` open it as a centered modal overlay with its own key and mouse routing, and below `28` columns they refuse with a warning notice, so the transcript never cramps; auto-opens on new sessions at width `>= 132` columns).
    - Four tabs (`]` / `[` or click): **Think** (live regenerating reasoning trace with `h`/`l` or `←`/`→` step selection), **Steps** (turn steps and nested sub-agent activity), **Diffs** (synthesized unified diffs of edited files with `h`/`l` or file-list selection), and **Info** (posture, model, task, and session token/cost summary).
    - Press `y` or click the copy button to copy the active tab's content, `Tab` to cycle focus into the drawer, and `Esc` to return to the composer.
 13. **Cell Drag-to-Select, Smart Copy Menu (`Y` / `/copy`) & Clipboard Output**:

@@ -14,7 +14,9 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -184,7 +186,25 @@ func TestZadv_w24vb_MergedParentToolsAreNotWorktreeRootedReaders(t *testing.T) {
 	cfg := runtime.runner.cfg
 	parentGate := cfg.native.Gate()
 	wtGate := &gate.Gate{Flags: parentGate.Flags, Ledger: parentGate.Ledger, Root: repo, Subsystems: parentGate.Subsystems, Matcher: parentGate.Matcher}
-	wtNative, err := cfg.native.ForWorktree(repo, wtGate, warmMapClient(repo), grepClient(repo))
+	wtArtifacts, wtArtifactsErr := newArtifactStoreFor(repo)
+	if wtArtifactsErr != nil {
+		wtArtifacts = nil
+	}
+	wtMCP := mcp.NewDisabledManager(repo, "test")
+	wtMap := warmMapClient(repo)
+	t.Cleanup(func() {
+		wtMCP.CloseAll()
+		_ = wtMap.Close()
+	})
+	wtNative, err := cfg.native.ForWorktree(devcouncil.WorktreeDeps{
+		Root:         repo,
+		Gate:         wtGate,
+		Map:          wtMap,
+		Grep:         grepClient(repo),
+		Artifacts:    wtArtifacts,
+		ArtifactsErr: wtArtifactsErr,
+		MCP:          wtMCP,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

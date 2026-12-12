@@ -28,7 +28,7 @@ func BenchmarkProbeRepeated(b *testing.B) {
 	})
 	mux.HandleFunc("/api/show", func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		_, _ = fmt.Fprint(w, `{"model_info":{"qwen3.context_length":40960},"capabilities":["tools","completion"]}`)
+		_, _ = fmt.Fprint(w, `{"model_info":{"qwen3.context_length":40960},"parameters":"num_ctx 40960","capabilities":["tools","completion"]}`)
 	})
 	stub := httptest.NewServer(mux)
 	b.Cleanup(stub.Close)
@@ -76,7 +76,7 @@ func newCountingStub(t *testing.T, model string) *countingStub {
 			http.NotFound(w, r)
 			return
 		}
-		_, _ = fmt.Fprint(w, `{"model_info":{"qwen3.context_length":40960},"capabilities":["tools","completion"]}`)
+		_, _ = fmt.Fprint(w, `{"model_info":{"qwen3.context_length":40960},"parameters":"num_ctx 40960","capabilities":["tools","completion"]}`)
 	})
 	c.Server = httptest.NewServer(mux)
 	t.Cleanup(c.Close)

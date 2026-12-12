@@ -39,9 +39,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `chat.forget` | Explicitly drops a conversation's compaction and calibration ledger. |
 | `harness.resolve` (optional) | Resolves a harness spec (`repo`, `named` or `inline`) into sections, roles, a bounded skills listing and a digest for the host to compose into its own `System`. Listed in `hello.ops` only when served; a host that does not see it runs with no harness. See [Host harness](#host-harness). |
 | `serve.status` / `serve.stop_all` / `serve.takeover` (optional, socket mode only) | Registered only by `manvi serve --listen`, so a stdio server's `hello.ops` is unchanged. `serve.status` reports the server's `owner_id` (`manvi-{pid}-{nanos}-{token}`), its pid, whether the asking connection is the controller, the live managed jobs and the idle period; `serve.stop_all {wait_ms?}` cancels every live managed job and says which ended and which are still ending; `serve.takeover` replaces the controlling client. See [Socket-served mode](#socket-served-mode-manvi-serve---listen). |
-| `devmap.status` | Reports devmap host-contract, schema, readiness, freshness, coverage gaps, and command capabilities. |
-| `devmap.query` | Runs a bounded `explore`, `impact`, `trace`, or `affected` query and preserves the producer's completeness envelope. |
-| `work.scan.gaps` / `work.scan.get` / `work.scan.cancel` (with `work.*`) | `work.scan.gaps {repo_root, since?, max_proposals?}` claims a no-model repository gap scan and answers at once with a `scan_id`; `work.scan.get {scan_id}` reads its `coverage`, `complete` flag and `proposals` (each with a `fingerprint`, a `new`/`known`/`attached` status and, for dead code, both signals); `work.scan.cancel` stops it. `repo_root` must be absolute, free of symlinks and the top of a git work tree, else `E_BAD_REQUEST`; an unbuilt or degraded DevMap index is refused with `E_DEPENDENCY` naming `devmap status`. The scan never writes the board: the host files a proposal with its `scan:<fp>` label and the `manvi-scan:` description line. Later scans dedupe on the label alone, because item cards omit descriptions; the description line is a trace for people and is not read back. Only open cards hold a finding (`archived:false` and not Done), so a finished or archived card does not silence a gap that has come back. `work.scan.cancel` frees the root at once: a `work.scan.gaps` for it afterwards starts a new scan, while the cancelled one, if still unwinding, keeps counting against the limit of two concurrent scans (`E_BUSY`, retryable). The claim is in-process (it does not survive a sidecar restart). |
+| `work.scan.gaps` / `work.scan.get` / `work.scan.cancel` (with `work.*`) | `work.scan.gaps {repo_root, since?, max_proposals?}` claims a no-model repository gap scan and answers at once with a `scan_id`; `work.scan.get {scan_id}` reads its `coverage`, `complete` flag and `proposals` (each with a `fingerprint`, a `new`/`known`/`attached` status and, for dead code, both signals); `work.scan.cancel` stops it. `repo_root` must be absolute, free of symlinks and the top of a git work tree, else `E_BAD_ROOT`; an unbuilt or degraded DevMap index is refused with `E_DEPENDENCY` naming `devmap status`. The scan never writes the board: the host files a proposal with its `scan:<fp>` label and the `manvi-scan:` description line. Later scans dedupe on the label alone, because item cards omit descriptions; the description line is a trace for people and is not read back. Only open cards hold a finding (`archived:false` and not Done), so a finished or archived card does not silence a gap that has come back. `work.scan.cancel` frees the root at once: a `work.scan.gaps` for it afterwards starts a new scan, while the cancelled one, if still unwinding, keeps counting against the limit of two concurrent scans (`E_BUSY`, retryable). The claim is in-process (it does not survive a sidecar restart). |
 | `work.*` (opt-in, 77 ops) | Persistent profile workspaces, repositories, task CRUD, scoped boards, decisions, attention tracking, task organization/suggestions, editable enhancement proposals and acceptance/refine/undo, notifications, durable automatic settings/queue/preparation, store compact/upgrade, revisions and events; enabled by `--workbench-db`. The configured CLI host provides asynchronous `work.enhancements.generate`, coalesced `work.enhancements.wake`, cached coordinator status through `work.enhancements.worker`, and selection metadata through `work.enhancements.configuration`. The host-only one-shot completion `work.assist.complete` (own `assist` lane, at most two in flight, no shared enhancement slot) serves the host's AI features on the same selection; see [Workbench](WORKBENCH.md#assist-completion). Model resolution uses `resolveModelFor` matching `run`; enhancement ops check only the main tier, omit sampling parameters when rejected by the model (`RejectsSampling`), and automatic enhancements never spend on default-origin models without an explicit operator choice (pausing with `model_source: "default"`). `work.verify.task` claims and answers at once, then verifies a board item on a job context of its own (changed paths from git with `--no-textconv --no-ext-diff`, the operator's verification command and rigor gates, DevMap-affected tests, and a read-only critic on the `advisor` tier through `agents.Route` scoring each stored acceptance criterion; degrading gracefully if the advisor tier profile is unrunnable) and records a `passed`/`failed`/`degraded` verdict as dc-store evidence; `work.verify.get` reads it. A retry with the same `request_id` replays the record and never re-runs the critic; the request carries no command and no path list. Committed text saves wake automatic work; data/configuration reads do not start inference. Managed agents (Codex, Claude, Antigravity ACP) use host-only `work.runs.managed.prepare`, `activate`, `continue`, `follow`, `stop`, and `wake` operations; preparation returns protocol version 2 without initializing a thread, and activation records native process identity before the handshake and task turn. See [Workbench](WORKBENCH.md) and `contracts/serve.ops.schema.json`. |
 
 ---
@@ -68,8 +66,6 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
       "chat.forget",
       "chat.prepare",
       "chat.settle",
-      "devmap.query",
-      "devmap.status",
       "hello",
       "local.scan",
       "policy.check.command",
@@ -78,42 +74,6 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
   }
 }
 ```
-
-### Deep devmap queries
-
-The stock `manvi serve` command installs the devmap module with the repository
-root discovered by Manvi and the binary selected by `MANVI_MAP_BINARY` (or
-`devmap` on `PATH`). The process boundary enforces its own timeout and output
-cap because devmap has no timeout flag. Kernel `budget`, `depth`, target-count,
-confidence, and rung bounds are validated before the process starts.
-
-```json
-{"id":"map-1","op":"devmap.status","params":{}}
-{"id":"map-2","op":"devmap.query","params":{"kind":"impact","query":"Router","depth":3,"budget":2000,"min_rung":"high"}}
-```
-
-`devmap.query` returns `data`, the producer's JSON object unchanged, and
-`index`, the status observed immediately after it. Manvi also reads status
-before the query and refuses the result if the database path or generation
-changed between observations. This detects ordinary concurrent rebuilds; it
-does not claim a database transaction spans the three subprocess calls.
-Consumers must read `shown`, `total`, `hidden`, `truncated`, `tokens_used`,
-`resolution`, and `walk_incomplete` where present; a capped or incomplete walk
-is not complete coverage. Manvi verifies that `shown` equals the number of
-returned items, `shown + hidden == total`, and `truncated == (hidden > 0)`.
-It also refuses a query unless `host_contract_version` is `1`, both
-`reader_ready` and `query_ready` are true, the requested capability is
-advertised, and status supplies a non-empty database path and positive
-generation. Schema numbers and `schema_relation` remain diagnostics: the
-versioned readiness contract decides compatibility, so an additive compatible
-schema can remain usable without changing this host.
-
-| `kind` | Required fields | Optional bounded fields |
-|---|---|---|
-| `explore` | `query`, `depth` | `budget`, `min_confidence` |
-| `impact` | `query`, `depth` | `budget`, `min_rung` |
-| `trace` | `query` (from), `to`, `depth` | `budget`, `min_rung` |
-| `affected` | `targets` (1–128), `depth` | `budget`, `min_confidence` |
 
 ### Embedding and customization
 
@@ -125,10 +85,12 @@ one, which prevents a misspelling from creating a parallel path. The `hello`
 operation is reserved and cannot be replaced.
 
 ```go
+devmapPool := serve.NewWarmDevmapPool(binary)
+defer func() { _ = devmapPool.Close() }()
+
 srv := serve.New(stdout, serve.Options{
     HardRules: true,
     Modules: []serve.Module{
-        serve.DevmapModule{Client: devmap.New(binary, repositoryRoot)},
         hostModule,
     },
 })
@@ -152,8 +114,12 @@ weakened setting on stderr.
   "id": "req-2",
   "op": "policy.check.file",
   "params": {
+    "root": "/abs/repo",
     "path": "src/helper.go",
-    "task_id": "TASK-001"
+    "scope": {
+      "task_id": "TASK-001",
+      "planned_files": ["src/helper.go"]
+    }
   }
 }
 ```
@@ -164,13 +130,22 @@ weakened setting on stderr.
   "id": "req-2",
   "ok": true,
   "result": {
-    "decision": "allow",
-    "outcome": "Passed",
+    "action": "allow",
     "rule": "",
-    "reason": ""
+    "severity": "none",
+    "reason": "File change is allowed.",
+    "target": "src/helper.go",
+    "task_id": "TASK-001"
   }
 }
 ```
+
+`root` and `path` are required (`E_BAD_REQUEST` if either is missing). `scope`
+is optional: under the default `host` posture (`PostureHost`), omitting `scope`
+demotes taskless soft denials (`task.absent`) to `action: "allow"` with
+`demoted` set while still enforcing hard rules; supplying `scope` evaluates
+scope rules (`scope.unplanned`, `task.forbidden_change`, etc.) without
+demotion.
 
 ---
 
@@ -182,8 +157,11 @@ weakened setting on stderr.
   "id": "req-3",
   "op": "policy.check.command",
   "params": {
-    "command": "rm -rf /",
-    "task_id": "TASK-001"
+    "root": "/abs/repo",
+    "command": "git push --force origin main",
+    "scope": {
+      "task_id": "TASK-001"
+    }
   }
 }
 ```
@@ -194,13 +172,22 @@ weakened setting on stderr.
   "id": "req-3",
   "ok": true,
   "result": {
-    "decision": "block",
-    "outcome": "Blocked",
-    "rule": "command.destructive",
-    "reason": "command violates destructive command safety filter"
+    "action": "deny",
+    "rule": "command.force_push",
+    "severity": "hard",
+    "reason": "Force pushes are not allowed.",
+    "target": "git push --force origin main",
+    "task_id": "TASK-001"
   }
 }
 ```
+
+`root` is optional for plain commands and required only when the command
+contains a file redirection (omitting `root` on a redirecting command returns
+`E_BAD_REQUEST`). Under the default `host` posture (`PostureHost`), soft
+allowlist denials (`command.not_allowed`) are demoted to `action: "allow"` with
+`demoted` set unless `enforce_allowlist: true`, while hard command rules and
+redirection checks against a declared `scope` are enforced without demotion.
 
 ---
 
@@ -575,14 +562,15 @@ are never two writers.
 | Situation | What happens |
 |---|---|
 | The slot is free | The connection controls at once. No handshake is needed; a stdio host's bytes work unchanged. |
-| A controller is attached | The new connection is a *waiting* connection. Every request except `serve.status` and `serve.takeover` is answered `E_CONTROLLER_BUSY` (retryable) and never reaches an op. `serve.status` works and says `controller: false`. |
-| The controller disconnects (closes, or its process dies and the kernel closes the socket) | **Handover.** The next client to connect controls. The slot is free only once the previous controller's connection has been fully served out: requests it left in flight get 5 s to answer a half-closed peer and are then cancelled, so a new client never runs beside a request the old one left behind. |
-| `serve.takeover` on a waiting connection | The current controller is cancelled and its connection closed; the server waits (10 s) for its requests to end; only then does the caller control, and the answer says `took_over: true`. If they do not end in time the takeover is refused `E_CONTROLLER_BUSY` (retryable, "nothing changed hands") — failing closed beats two writers. Two takeovers at once leave exactly one able to write; a takeover replaces whoever controls, including one that took over a moment before. |
+| A controller is attached | The new connection enters a bounded FIFO handover queue as a *waiting* connection. `serve.status` answers immediately with `controller: false`, `has_controller: true`, `controller_state` (`"active"` or `"draining"`), and `waiting_clients`. When the controller is `"active"`, every request except `serve.status` and `serve.takeover` is answered `E_CONTROLLER_BUSY` (retryable) and never reaches an op. When the controller is `"draining"` from a disconnect and this connection is at the head of the queue, a first request is held briefly until draining finishes and then answered on the persistent server without polling. |
+| The controller disconnects (closes, or its process dies and the kernel closes the socket) | **Handover.** The slot is marked `"draining"` while in-flight requests get up to 5 s (`disconnectGrace`) to finish before being cancelled. Once draining completes, the head of the FIFO handover queue promotes automatically to the persistent `Server` (preserving chat compaction ledgers, token calibrators, capability probe caches, and subsystem graph caches). |
+| `serve.takeover` on a waiting connection | The current controller is marked `"draining"`, cancelled, and its connection closed, and the caller is moved to the front of the handover queue. The server waits (10 s) for draining to finish; only then does the caller control, and the answer says `took_over: true`. If draining does not finish in time, the takeover returns a retryable `E_CONTROLLER_BUSY` error stating that the previous controller was closed and is still draining, while preserving the caller's front-of-queue priority so it promotes automatically as soon as draining completes. Two takeovers at once leave exactly one able to write; a takeover replaces whoever controls, including one that took over a moment before. |
 | `serve.takeover` with the slot free, or by the controller | Claims the slot / reports that it already has it (`took_over: false`). |
 
 A client that wants to adopt what is running connects, sends `serve.status`, and
-decides: if it is the controller it has what it needs; if not, it waits and retries or
-takes over on purpose.
+decides: if it is the controller it has what it needs; if another controller is draining it
+will promote automatically in FIFO order; if another controller is active it may wait in
+the handover queue or take over on purpose.
 
 ### Adopting running jobs
 

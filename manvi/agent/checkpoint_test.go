@@ -259,8 +259,8 @@ func TestCheckpointDoesNotBounceACancelledTurn(t *testing.T) {
 	}
 
 	out, err := h.loop.Run(ctx, userMsg("go"))
-	if err != nil {
-		t.Fatalf("run: %v", err)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("run err = %v, want context.Canceled", err)
 	}
 	if out.Bounces != 0 {
 		t.Fatalf("bounces = %d on a cancelled turn, want 0", out.Bounces)

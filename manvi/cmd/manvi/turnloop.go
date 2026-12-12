@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -48,7 +49,6 @@ type turnDeps struct {
 	systemPrompt    string
 	coreToolsOnly   bool
 	assertInvariant bool
-	serialLookups   agent.SerialLookups
 	log             *session.Log
 	tools           *tools.Registry
 	inbox           <-chan string
@@ -82,7 +82,6 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 		EndOfTurnCheck:  face.check != nil,
 		CoreToolsOnly:   deps.coreToolsOnly,
 		AssertInvariant: deps.assertInvariant,
-		SerialLookups:   deps.serialLookups,
 		Price:           stepPrice(deps.provider, deps.model),
 	}, loopBus, deps.log, deps.tools)
 	if err != nil {
@@ -120,7 +119,7 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 						return e
 					}
 				}
-				updated, err := deps.log.DeriveMessages()
+				updated, err := deps.log.DeriveMessagesView()
 				if err != nil {
 					e.Reject = err
 					return e
@@ -135,23 +134,47 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 	return loop, nil
 }
 
-// stepPrice prices one response's usage from the table the provider publishes
-// for model, or is nil when it publishes none — a local server, or a model the
-// table does not list — so the loop counts those steps as unpriced rather than
-// as free.
+// stepPrice prices one response's usage from the host-RPC Authorizer's settled
+// cost when available, falling back to the provider's published table or the
+// local fallback catalog for hosted providers (Anthropic, Gemini, xAI). It
+// returns nil for providers with no pricing (such as local servers), so the
+// loop counts those steps as unpriced rather than as free.
 //
 // Every face builds its loop here, so the parent's turn and every child's are
-// priced by the same function from the same table the spend cap uses.
+// priced by the same function from the same authority the spend cap uses.
 func stepPrice(provider llm.Provider, model string) func(llm.Usage) (int64, error) {
-	pricer, ok := provider.(budget.Pricer)
-	if !ok {
+	if provider == nil {
 		return nil
 	}
-	prices, ok := pricer.PriceOf(model)
-	if !ok {
+	reporter, hasReporter := provider.(budget.CostReporter)
+	var fallback budget.Prices
+	var hasFallback bool
+	if pricer, ok := provider.(budget.Pricer); ok {
+		if prices, ok := pricer.PriceOf(model); ok {
+			fallback = prices
+			hasFallback = true
+		}
+	}
+	if !hasFallback {
+		if prices, ok := budget.FallbackPriceOf(provider.Name(), model); ok {
+			fallback = prices
+			hasFallback = true
+		}
+	}
+	if !hasReporter && !hasFallback {
 		return nil
 	}
-	return prices.Charge
+	return func(u llm.Usage) (int64, error) {
+		if hasReporter {
+			if cost, ok := reporter.SettledCost(model, u); ok {
+				return cost, nil
+			}
+		}
+		if hasFallback {
+			return fallback.Charge(u)
+		}
+		return 0, fmt.Errorf("budget: no price for %s model %q", provider.Name(), model)
+	}
 }
 
 // maxSteps bounds a turn. A ceiling in code, not a prompt instruction.
@@ -260,6 +283,20 @@ func batchToolOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return toolOffered(pipeline, coreOnly, tools.BatchToolName)
 }
 
+// createArtifactTool is the artifact store's write entry point, and the tool
+// whose presence decides whether the prompt may mention creating artifacts.
+const createArtifactTool = "devcouncil_create_artifact"
+
+// artifactToolsOffered reports whether the profile offers artifact tools.
+func artifactToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
+	return toolOffered(pipeline, coreOnly, createArtifactTool)
+}
+
+// subagentToolsOffered reports whether the profile offers subagent dispatch.
+func subagentToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
+	return toolOffered(pipeline, coreOnly, spawnSubagentsTool)
+}
+
 // toolOffered reports whether name is in the schemas the profile offers: the
 // whole registry, or its core when core_tools_only narrows it.
 func toolOffered(pipeline *tools.Registry, coreOnly bool, name string) bool {
@@ -283,17 +320,207 @@ func assertInvariant(reg *flags.Registry) bool {
 	return err == nil && on
 }
 
-// dynamicToolsEnabled reports whether tools load on demand. The operator's
-// harness.dynamic_tools asks for it on any provider; llm.local.dynamic_tools
-// (default on) asks for it on the local provider alone.
-func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
-	if harnessBool(reg, dynamicToolsKey) {
-		return true
+// turnSurface is the projected tool registry and effective dynamic mode for a
+// single turn.
+type turnSurface struct {
+	tools   *tools.Registry
+	dynamic bool
+}
+
+// buildTurnSurface projects a turn-scoped tool registry from base via
+// Registry.Subset so each turn owns its offered surface without mutating the
+// shared session registry.
+//
+// When coreOnly is true, the subset structurally excludes all Extended tools
+// and the discovery tools (devcouncil_search_tools, devcouncil_activate_tools),
+// leaves dynamic mode disabled, and rebuilds devcouncil_batch and
+// description from the remaining batchable tools.
+//
+// When coreOnly is false and dynamicRequested is true, dynamic mode is enabled
+// on the projected copy; if prevDynamic is non-nil and dynamic, its active
+// tools are copied forward so consecutive dynamic turns preserve activations.
+func buildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, prevDynamic *tools.Registry) turnSurface {
+	if base == nil {
+		return turnSurface{}
 	}
-	if provider != local.Name {
+	if coreOnly {
+		sub := base.Subset(func(t tools.Tool) bool {
+			return !t.Extended &&
+				t.Schema.Name != tools.SearchToolName &&
+				t.Schema.Name != tools.ActivateToolName
+		})
+		sub.SetDynamicMode(false)
+		return turnSurface{tools: sub, dynamic: false}
+	}
+	sub := base.Subset(func(tools.Tool) bool { return true })
+	if dynamicRequested {
+		if prevDynamic != nil && prevDynamic.IsDynamic() {
+			sub.CopyModeFrom(prevDynamic)
+		} else {
+			// Keeps whatever a resumed session replayed onto the base and adds
+			// the bootstrap set; EnableDynamic would drop the replayed tools.
+			sub.SyncToolProfile(tools.ProfileMinimal)
+		}
+		return turnSurface{tools: sub, dynamic: true}
+	}
+	sub.SetDynamicMode(false)
+	return turnSurface{tools: sub, dynamic: false}
+}
+
+// resolveToolProfile resolves the effective tool profile for provider.
+//
+// Precedence:
+//  1. Explicit harness.tool_profile (minimal, standard, full).
+//  2. Explicit harness.dynamic_tools alias (true -> minimal, false -> full).
+//  3. For the local provider, explicit llm.local.dynamic_tools alias.
+//  4. Default: minimal (dynamic) for all providers.
+func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
+	if mode, origin, err := reg.String(toolProfileKey); err == nil && origin != flags.OriginDefault {
+		switch tools.Profile(mode) {
+		case tools.ProfileMinimal, tools.ProfileStandard, tools.ProfileFull:
+			return tools.Profile(mode)
+		}
+	}
+	if on, origin, err := reg.Bool(dynamicToolsKey); err == nil && origin != flags.OriginDefault {
+		if on {
+			return tools.ProfileMinimal
+		}
+		return tools.ProfileFull
+	}
+	if provider == local.Name {
+		if on, origin, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil && origin != flags.OriginDefault {
+			if on {
+				return tools.ProfileMinimal
+			}
+			return tools.ProfileFull
+		}
+	}
+	if mode, _, err := reg.String(toolProfileKey); err == nil {
+		switch tools.Profile(mode) {
+		case tools.ProfileMinimal, tools.ProfileStandard, tools.ProfileFull:
+			return tools.Profile(mode)
+		}
+	}
+	return tools.ProfileMinimal
+}
+
+// toolIdleTurns returns the configured idle-turn eviction window. Zero or
+// negative values disable idle eviction.
+func toolIdleTurns(reg *flags.Registry) int {
+	n, _, err := reg.Int(toolIdleTurnsKey)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// dynamicToolsEnabled reports whether tools load on demand under the resolved
+// tool profile. core_tools_only takes strict precedence: when it is enabled,
+// dynamic loading is disabled so discovery and activation tools are never
+// offered.
+func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
+	if coreToolsOnly(reg, provider) {
 		return false
 	}
-	return harnessBool(reg, flags.LLMLocalDynamicTools)
+	return resolveToolProfile(reg, provider).IsDynamic()
+}
+
+// replayToolActivations replays recorded tool activation, deactivation, and
+// extended-tool-use events from log onto pipeline. Existing session logs that
+// contain no tool-activation events are a clean no-op and fall back to the
+// bootstrap set.
+func replayToolActivations(log *session.Log, pipeline *tools.Registry) {
+	if log == nil || pipeline == nil {
+		return
+	}
+	for _, ev := range log.Events() {
+		switch ev.Type {
+		case session.ToolActivated:
+			var data session.ToolActivationData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && len(data.Tools) > 0 {
+				pipeline.ReplayActivation(data.Tools, ev.Turn)
+			}
+		case session.ToolDeactivated:
+			var data session.ToolDeactivationData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && len(data.Tools) > 0 {
+				pipeline.ReplayDeactivation(data.Tools)
+			}
+		case session.ToolCall:
+			var data session.ToolCallData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && data.Name != "" {
+				pipeline.ReplayToolUse(data.Name, ev.Turn)
+			}
+		}
+	}
+	pipeline.SetTurn(log.Turn())
+}
+
+// attachToolActivationLogger records dynamic tool activations and
+// deactivations into log so resumed sessions restore the active working set.
+func attachToolActivationLogger(log *session.Log, pipeline *tools.Registry) {
+	if log == nil || pipeline == nil {
+		return
+	}
+	pipeline.OnActivationChange(func(ev tools.ActivationEvent) {
+		if len(ev.Tools) == 0 {
+			return
+		}
+		if ev.Activated {
+			_, _ = log.Append(session.ToolActivated, session.ToolActivationData{
+				Tools:  ev.Tools,
+				Groups: ev.Groups,
+				Reason: ev.Reason,
+			})
+		} else {
+			_, _ = log.Append(session.ToolDeactivated, session.ToolDeactivationData{
+				Tools:  ev.Tools,
+				Groups: ev.Groups,
+				Reason: ev.Reason,
+			})
+		}
+	})
+}
+
+// prepareSessionTools synchronizes pipeline to the active profile for provider
+// and evicts extended groups that have gone unused past the idle turn window
+// before the next user turn starts.
+func prepareSessionTools(reg *flags.Registry, log *session.Log, pipeline *tools.Registry, provider string) bool {
+	profile := resolveToolProfile(reg, provider)
+	nextTurn := 1
+	if log != nil {
+		nextTurn = log.Turn() + 1
+	}
+	pipeline.SetTurn(nextTurn)
+	pipeline.SyncToolProfile(profile)
+	pipeline.EvictIdle(nextTurn, toolIdleTurns(reg))
+	return profile.IsDynamic()
+}
+
+// explicitBool reports whether key is set to true from a non-default origin.
+func explicitBool(reg *flags.Registry, key string) bool {
+	if reg == nil {
+		return false
+	}
+	on, origin, err := reg.Bool(key)
+	return err == nil && on && origin != flags.OriginDefault
+}
+
+// coreOnlyOverridesDynamicNotice returns an operator-facing notice when both
+// core_tools_only and dynamic_tools were explicitly set to true for provider,
+// or "" when there is no explicit conflict (for example when
+// llm.local.dynamic_tools is merely at its shipped default).
+func coreOnlyOverridesDynamicNotice(reg *flags.Registry, provider string) string {
+	coreExplicit := explicitBool(reg, coreToolsOnlyKey) ||
+		(provider == local.Name && explicitBool(reg, flags.LLMLocalCoreToolsOnly))
+	if !coreExplicit {
+		return ""
+	}
+	dynamicExplicit := explicitBool(reg, dynamicToolsKey) ||
+		(provider == local.Name && explicitBool(reg, flags.LLMLocalDynamicTools))
+	if !dynamicExplicit {
+		return ""
+	}
+	return "core_tools_only and dynamic_tools are both explicitly enabled; core_tools_only takes precedence and dynamic tool loading is disabled"
 }
 
 func guidanceRouterEnabled(reg *flags.Registry, provider string) bool {

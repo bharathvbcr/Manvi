@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
@@ -34,6 +37,10 @@ type rigorClient struct {
 type Finding struct {
 	Gate     string `json:"gate"`
 	Severity string `json:"severity"`
+	// Strength is how the gate knows ("proven", "observed", or "derived").
+	// A pre-strength v1 verifier leaves it empty, which validateRigorResult
+	// refuses with an explicit capability-mismatch error.
+	Strength string `json:"strength"`
 	Path     string `json:"path"`
 	Line     int    `json:"line"`
 	// Evidence identifies what triggered the finding. For a secret finding it
@@ -51,17 +58,63 @@ type CoverageGap struct {
 	UncoveredLines []int  `json:"uncovered_lines"`
 }
 
+// FileSubstance is one file's share of the substance measurement.
+type FileSubstance struct {
+	Path             string `json:"path"`
+	AddedLines       int    `json:"added_lines"`
+	SubstantiveLines int    `json:"substantive_lines"`
+}
+
+// Substance is how much of the diff is new work.
+type Substance struct {
+	AddedLines       int             `json:"added_lines"`
+	SubstantiveLines int             `json:"substantive_lines"`
+	Trivial          int             `json:"trivial"`
+	Moved            int             `json:"moved"`
+	Repeated         int             `json:"repeated"`
+	Generated        int             `json:"generated"`
+	Judged           bool            `json:"judged"`
+	Low              bool            `json:"low"`
+	Files            []FileSubstance `json:"files"`
+}
+
 // rigorResult is what the verifier returns.
 type rigorResult struct {
-	OK                 bool          `json:"ok"`
-	Error              string        `json:"error"`
-	Files              int           `json:"files"`
-	InScope            []string      `json:"in_scope"`
-	Orphans            []string      `json:"orphans"`
-	UntouchedPlanned   []string      `json:"untouched_planned"`
-	Findings           []Finding     `json:"findings"`
-	CoverageUnmeasured []string      `json:"coverage_unmeasured"`
-	CoverageGaps       []CoverageGap `json:"coverage_gaps"`
+	OK                    bool          `json:"ok"`
+	Error                 string        `json:"error"`
+	SchemaVersion         *int          `json:"schema_version,omitempty"`
+	Files                 int           `json:"files"`
+	StubASTParsedFiles    int           `json:"stub_ast_parsed_files"`
+	RunnerHijackChecked   bool          `json:"runner_hijack_checked"`
+	LeanTCBChecked        bool          `json:"lean_tcb_checked"`
+	InScope               []string      `json:"in_scope"`
+	Orphans               []string      `json:"orphans"`
+	UntouchedPlanned      []string      `json:"untouched_planned"`
+	Findings              []Finding     `json:"findings"`
+	CoverageUnmeasured    []string      `json:"coverage_unmeasured"`
+	CoverageGaps          []CoverageGap `json:"coverage_gaps"`
+	CoverageSkippedByType []string      `json:"coverage_skipped_by_type"`
+	Substance             *Substance    `json:"substance"`
+	StubASTDegraded       []string      `json:"stub_ast_degraded"`
+}
+
+// BinaryScanSkippedMarker is what dcverify writes between a path and its
+// reason when the secret scan could not read a binary file. It mirrors
+// rust/dc-verify/src/bin/dcverify.rs (BINARY_SCAN_SKIPPED).
+const BinaryScanSkippedMarker = ": secret scan skipped ("
+
+// SplitDegraded separates StubASTDegraded into the files the stub checks read
+// with the weaker line checks and the binary files the secret scan could not
+// read.
+func SplitDegraded(entries []string) (stub, binaryScan []string) {
+	for _, entry := range entries {
+		if strings.Contains(entry, BinaryScanSkippedMarker) {
+			binaryScan = append(binaryScan, entry)
+		} else {
+			stub = append(stub, entry)
+		}
+	}
+	return stub, binaryScan
 }
 
 // maxRigorOutput bounds the reply. Findings are one per added line at worst, so
@@ -73,6 +126,8 @@ const (
 	maxRigorHealthOutput = 64 << 10
 	// maxRigorStderr bounds diagnostics, which travel on an error string.
 	maxRigorStderr = 64 << 10
+	// rigorStderrEchoLimit bounds how much of the verifier's stderr an error carries.
+	rigorStderrEchoLimit = 512
 	// maxPatchReadBytes bounds how large a file patchFile will pull into
 	// memory for a read-modify-write.
 	maxPatchReadBytes = 64 << 20
@@ -232,10 +287,14 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 	if c.Binary == "" {
 		return nil, errors.New("no dcverify binary configured")
 	}
+	encodedPlanned, err := encodePlanned(planned)
+	if err != nil {
+		return nil, err
+	}
 	timeout, lean := c.deadline(diff)
 	// Planned paths are newline-separated so one containing a comma or a space
 	// survives the boundary intact.
-	args := []string{"check", "--planned", strings.Join(planned, "\n")}
+	args := []string{"check", "--planned", encodedPlanned}
 	if coverage != "" {
 		args = append(args, "--coverage", coverage)
 	}
@@ -262,10 +321,15 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 
 	var out rigorResult
 	if err := json.Unmarshal(bytes.TrimSpace(res.stdout), &out); err != nil {
+		// Neither stream is echoed whole. The verifier reads a diff that may
+		// hold a credential, and what it printed instead of JSON is not known
+		// to be free of it; the error reaches the agent and the JSON report.
+		// A bounded head of stderr stays, because that is where the verifier's
+		// own diagnostics (a panic message) go, and the sizes say the rest.
 		if runErr != nil {
-			return nil, fmt.Errorf("verifier failed: %w (stderr: %s)", runErr, bytes.TrimSpace(res.stderr))
+			return nil, fmt.Errorf("verifier failed: %w (stderr, %d bytes: %s)", runErr, len(res.stderr), boundedHead(res.stderr, rigorStderrEchoLimit))
 		}
-		return nil, fmt.Errorf("verifier returned unparseable output: %w (%q)", err, res.stdout)
+		return nil, fmt.Errorf("verifier returned unparseable output: %w (%d bytes on stdout)", err, len(res.stdout))
 	}
 	if !out.OK {
 		reason := out.Error
@@ -274,7 +338,195 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 		}
 		return nil, errors.New(reason)
 	}
+	if out.SchemaVersion != nil && *out.SchemaVersion != rigorSchemaVersion {
+		return nil, fmt.Errorf("%s check reply speaks schema %d, this harness speaks %d",
+			c.Binary, *out.SchemaVersion, rigorSchemaVersion)
+	}
+	if out.Substance == nil {
+		return nil, fmt.Errorf(
+			"the verifier at %s returned no substance measurement (missing v1 capability %q); "+
+				"it predates the substance gate. Rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) "+
+				"or point MANVI_VERIFY_BINARY at a newer binary",
+			c.Binary, "substance")
+	}
+	if err := validateRigorResult(&out, coverage != ""); err != nil {
+		return nil, err
+	}
 	return &out, nil
+}
+
+// encodePlanned renders the planned paths for the `--planned` flag, which
+// separates them by newline.
+//
+// A path containing a line break cannot be represented: dcverify splits
+// `--planned` with `value.lines()`, which would silently split one path into
+// two patterns and misclassify planned files as orphans.
+func encodePlanned(planned []string) (string, error) {
+	for _, path := range planned {
+		if strings.ContainsAny(path, "\n\r") {
+			return "", fmt.Errorf(
+				"planned path %q contains a line break, which the verifier's path list cannot carry",
+				path)
+		}
+	}
+	return strings.Join(planned, "\n"), nil
+}
+
+// boundedHead is the first limit bytes of b, trimmed and cut on a rune
+// boundary, marked when it was cut.
+func boundedHead(b []byte, limit int) string {
+	b = bytes.TrimSpace(b)
+	if len(b) <= limit {
+		return string(b)
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return string(b[:cut]) + "…"
+}
+
+// validateRigorResult refuses a reply that said ok but violates wire invariants.
+func validateRigorResult(out *rigorResult, coverageMeasured bool) error {
+	for _, finding := range out.Findings {
+		switch finding.Gate {
+		case "stub_detection", "secret_scan", "assert_free_test", "skipped_test", "runner_hijack", "lean_tcb", "stub_allowed":
+		default:
+			return fmt.Errorf(
+				"verifier reported a finding from gate %q, which this client cannot map to a gap",
+				finding.Gate)
+		}
+		switch finding.Severity {
+		case "blocking", "advisory":
+		default:
+			return fmt.Errorf("finding from %s carries severity %q, which is neither %q nor %q",
+				finding.Gate, finding.Severity, "blocking", "advisory")
+		}
+		switch finding.Strength {
+		case "proven", "observed", "derived":
+		default:
+			if finding.Strength == "" {
+				return fmt.Errorf(
+					"finding from %s carries no strength (missing v1 capability %q); "+
+						"the verifier predates finding strength — rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) "+
+						"or point MANVI_VERIFY_BINARY at a newer binary",
+					finding.Gate, "strength")
+			}
+			return fmt.Errorf(
+				"finding from %s carries strength %q, which is none of %q, %q, %q",
+				finding.Gate, finding.Strength, "proven", "observed", "derived")
+		}
+		if err := safefile.ValidRepoPath(finding.Path); err != nil {
+			return fmt.Errorf("finding path: %w", err)
+		}
+		if finding.Line < 1 {
+			return fmt.Errorf("finding in %s carries line number %d, which names no line",
+				finding.Path, finding.Line)
+		}
+	}
+
+	if out.Files < 0 {
+		return fmt.Errorf("verifier reported %d files, which is not a count", out.Files)
+	}
+	if out.StubASTParsedFiles < 0 || out.StubASTParsedFiles > out.Files {
+		return fmt.Errorf("verifier reported %d parsed files for a diff of %d files",
+			out.StubASTParsedFiles, out.Files)
+	}
+
+	if out.Substance == nil {
+		return fmt.Errorf("verifier returned no substance measurement (missing v1 capability %q)", "substance")
+	}
+	s := *out.Substance
+	if s.AddedLines < 0 || s.SubstantiveLines < 0 {
+		return fmt.Errorf("substance reports %d added and %d substantive lines, which are not counts",
+			s.AddedLines, s.SubstantiveLines)
+	}
+	if sum := s.SubstantiveLines + s.Trivial + s.Moved + s.Repeated + s.Generated; sum != s.AddedLines {
+		return fmt.Errorf(
+			"substance classes sum to %d but the diff added %d lines "+
+				"(substantive %d, trivial %d, moved %d, repeated %d, generated %d); "+
+				"every added line must fall in exactly one class or the ratio means nothing",
+			sum, s.AddedLines, s.SubstantiveLines, s.Trivial, s.Moved, s.Repeated, s.Generated)
+	}
+	if s.Low && !s.Judged {
+		return fmt.Errorf(
+			"substance reports low on an unjudged diff; a diff too small to judge " +
+				"has no ratio to be under a threshold")
+	}
+	for _, f := range s.Files {
+		if err := safefile.ValidRepoPath(f.Path); err != nil {
+			return fmt.Errorf("substance path: %w", err)
+		}
+		if f.SubstantiveLines > f.AddedLines {
+			return fmt.Errorf("substance reports %d substantive of %d added lines in %s",
+				f.SubstantiveLines, f.AddedLines, f.Path)
+		}
+	}
+	if total := len(out.InScope) + len(out.Orphans); total != out.Files {
+		return fmt.Errorf(
+			"verifier counted %d files but classified %d (%d in scope, %d orphaned); "+
+				"every changed file belongs to exactly one of the two",
+			out.Files, total, len(out.InScope), len(out.Orphans))
+	}
+	for label, paths := range map[string][]string{
+		"in-scope":          out.InScope,
+		"orphan":            out.Orphans,
+		"unmeasured":        out.CoverageUnmeasured,
+		"type-skipped":      out.CoverageSkippedByType,
+		"untouched planned": out.UntouchedPlanned,
+	} {
+		for _, path := range paths {
+			if err := safefile.ValidRepoPath(path); err != nil {
+				return fmt.Errorf("%s path: %w", label, err)
+			}
+		}
+	}
+
+	if !coverageMeasured && len(out.CoverageGaps) > 0 {
+		return fmt.Errorf(
+			"verifier reported %d coverage gaps without a coverage profile; nothing was "+
+				"measured, so nothing could be found uncovered", len(out.CoverageGaps))
+	}
+	for _, gap := range out.CoverageGaps {
+		if err := safefile.ValidRepoPath(gap.Path); err != nil {
+			return fmt.Errorf("coverage gap path: %w", err)
+		}
+		if gap.AddedLines < 1 {
+			return fmt.Errorf("coverage gap in %s reports %d added lines, so there was nothing to cover",
+				gap.Path, gap.AddedLines)
+		}
+		if len(gap.UncoveredLines) == 0 {
+			return fmt.Errorf("coverage gap in %s lists no uncovered line, so it is not a gap", gap.Path)
+		}
+		if len(gap.UncoveredLines) > gap.AddedLines {
+			return fmt.Errorf(
+				"coverage gap in %s reports %d uncovered lines out of %d added; a covered "+
+					"proportion above one is not a measurement",
+				gap.Path, len(gap.UncoveredLines), gap.AddedLines)
+		}
+		for _, line := range gap.UncoveredLines {
+			if line < 1 {
+				return fmt.Errorf("coverage gap in %s names line %d, which names no line", gap.Path, line)
+			}
+		}
+	}
+	return nil
+}
+
+// requiredRigorV1Capabilities are the additive v1 capabilities required when
+// `dcverify health` advertises its capabilities array.
+var requiredRigorV1Capabilities = []string{"strength", "substance"}
+
+type rigorHealthReply struct {
+	OK                     bool     `json:"ok"`
+	Error                  string   `json:"error,omitempty"`
+	ID                     string   `json:"id,omitempty"`
+	Component              string   `json:"component,omitempty"`
+	Version                string   `json:"version,omitempty"`
+	Verifier               string   `json:"verifier"`
+	SchemaVersion          *int     `json:"schema_version"`
+	EvidenceSchemaVersions []int    `json:"evidence_schema_versions,omitempty"`
+	Capabilities           []string `json:"capabilities,omitempty"`
 }
 
 // available reports whether the verifier can be reached, by asking it to
@@ -296,20 +548,34 @@ func (c rigorClient) available(ctx context.Context) error {
 		return fmt.Errorf("%s health replied with more than %d bytes", c.Binary, maxRigorHealthOutput)
 	}
 	out := res.stdout
-	var health struct {
-		OK            bool   `json:"ok"`
-		Verifier      string `json:"verifier"`
-		SchemaVersion int    `json:"schema_version"`
-	}
+	var health rigorHealthReply
 	if err := json.Unmarshal(bytes.TrimSpace(out), &health); err != nil {
 		return fmt.Errorf("unparseable health reply: %w", err)
 	}
 	if !health.OK || health.Verifier != "dc-verify" {
 		return fmt.Errorf("%s identified itself as %q, not %q", c.Binary, health.Verifier, "dc-verify")
 	}
-	if health.SchemaVersion != rigorSchemaVersion {
+	if health.SchemaVersion == nil {
+		return fmt.Errorf("%s reported no schema_version, so this harness cannot tell whether it speaks schema %d",
+			c.Binary, rigorSchemaVersion)
+	}
+	if *health.SchemaVersion != rigorSchemaVersion {
 		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
-			c.Binary, health.SchemaVersion, rigorSchemaVersion)
+			c.Binary, *health.SchemaVersion, rigorSchemaVersion)
+	}
+	if health.Capabilities != nil {
+		var missing []string
+		for _, req := range requiredRigorV1Capabilities {
+			if !slices.Contains(health.Capabilities, req) {
+				missing = append(missing, req)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf(
+				"%s speaks schema %d but is missing required v1 capabilities %v; "+
+					"rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) or point MANVI_VERIFY_BINARY at a newer binary",
+				c.Binary, rigorSchemaVersion, missing)
+		}
 	}
 	return nil
 }
@@ -412,6 +678,28 @@ func gapsFrom(taskID string, result *rigorResult) ([]Gap, []NextAction) {
 		actions = append(actions, NextAction{
 			GapID: gap.ID, Category: "diff_coverage", File: g.Path, Blocking: false,
 			Action: fmt.Sprintf("Stress-test and harden: Add adversarial tests exercising uncovered lines %v of %s.", g.UncoveredLines, g.Path),
+		})
+	}
+
+	if s := result.Substance; s != nil && s.Judged && s.Low {
+		gap := Gap{
+			ID:       fmt.Sprintf("GAP-%s-SUBSTANCE", taskID),
+			Type:     "low_substance",
+			Severity: "low",
+			Blocking: false,
+			Detail: fmt.Sprintf(
+				"%d of %d added lines are new work (trivial %d, moved %d, repeated %d, generated %d); "+
+					"the rest is structure, relocation, repetition or generated output",
+				s.SubstantiveLines, s.AddedLines, s.Trivial, s.Moved, s.Repeated, s.Generated),
+		}
+		gaps = append(gaps, gap)
+		actions = append(actions, NextAction{
+			GapID:    gap.ID,
+			Category: dc.CategoryForGapType("low_substance"),
+			Blocking: false,
+			Action: "Check that the change does what the task asked. This is the expected shape " +
+				"for a refactor, a file move or a dependency refresh — if that is what this is, " +
+				"the measurement is describing it correctly and there is nothing to fix.",
 		})
 	}
 

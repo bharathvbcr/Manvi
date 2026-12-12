@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -459,5 +460,91 @@ func TestTheDeclaredPrefillReachesTheFilter(t *testing.T) {
 				t.Errorf("the answer was lost: %q", got)
 			}
 		})
+	}
+}
+
+// TestHeaderTimeoutDerivationAppliesToLoopbackAndRemoteHosts verifies that
+// local.New derives ResponseHeaderTimeout from StallTimeout (or honours an
+// explicit HeaderTimeout override) identically for non-loopback LAN servers and
+// loopback servers, and opts out of retrying ErrHeaderTimeout.
+func TestHeaderTimeoutDerivationAppliesToLoopbackAndRemoteHosts(t *testing.T) {
+	hosts := []struct {
+		name    string
+		baseURL string
+	}{
+		{"non-loopback", "http://192.168.1.50:11434/v1"},
+		{"loopback", "http://127.0.0.1:11434/v1"},
+	}
+	cases := []struct {
+		name          string
+		stallTimeout  time.Duration
+		headerTimeout time.Duration
+		want          time.Duration
+	}{
+		{"default stall uses first-token budget", 0, 0, transport.DefaultFirstTokenTimeout},
+		{"short stall keeps first-token floor", 5 * time.Minute, 0, transport.DefaultFirstTokenTimeout},
+		{"long stall raises header timeout", 20 * time.Minute, 0, 20 * time.Minute},
+		{"negative stall disables header timeout", -1, 0, 0},
+		{"explicit positive header timeout overrides default", 0, 3 * time.Minute, 3 * time.Minute},
+		{"explicit positive header timeout overrides negative stall", -1, 3 * time.Minute, 3 * time.Minute},
+		{"explicit negative header timeout disables despite positive stall", 20 * time.Minute, -1, 0},
+	}
+
+	for _, host := range hosts {
+		for _, tc := range cases {
+			t.Run(host.name+"/"+tc.name, func(t *testing.T) {
+				a := New(Config{
+					BaseURL:       host.baseURL,
+					StallTimeout:  tc.stallTimeout,
+					HeaderTimeout: tc.headerTimeout,
+				}, noCredential)
+				if got := a.Client().ResponseHeaderTimeout; got != tc.want {
+					t.Errorf("ResponseHeaderTimeout = %s, want %s", got, tc.want)
+				}
+				if !a.Client().NoRetryHeaderTimeout {
+					t.Error("NoRetryHeaderTimeout = false, want true for local.Adapter")
+				}
+			})
+		}
+	}
+}
+
+// TestLocalAdapterDoesNotRetryHeaderTimeout ensures a timed-out prefill fails
+// after a single attempt rather than replaying the slow prompt across retries.
+func TestLocalAdapterDoesNotRetryHeaderTimeout(t *testing.T) {
+	var hits atomic.Int32
+	release := make(chan struct{})
+	srv := optionServer(t, "qwen-27b", func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	t.Cleanup(func() { close(release) })
+
+	a := New(Config{
+		BaseURL:           srv.URL + "/v1",
+		SupportsTools:     true,
+		AssumeModelServed: true,
+		HeaderTimeout:     40 * time.Millisecond,
+	}, noCredential)
+	a.Client().Retry = transport.RetryPolicy{MaxAttempts: 4, BaseDelay: time.Millisecond}
+
+	_, err := a.Stream(context.Background(), llm.Request{Model: "qwen-27b"})
+	if err == nil {
+		t.Fatal("a mute server answered")
+	}
+	var timeout *transport.ErrHeaderTimeout
+	if !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatalf("err = %v, want a typed header timeout", err)
+	}
+	var te *transport.Error
+	if !errors.As(err, &te) || te.Retryable() || te.Attempts != 1 {
+		t.Fatalf("err = %#v, want a non-retryable failure after 1 attempt", err)
+	}
+	if n := hits.Load(); n > 1 {
+		t.Fatalf("server saw %d attempts, want at most 1", n)
 	}
 }

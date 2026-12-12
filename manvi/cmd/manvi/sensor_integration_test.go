@@ -9,6 +9,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -85,8 +86,48 @@ func registerFakeWrite(t *testing.T, registry *tools.Registry) {
 	}
 }
 
-// A failing check bounces the turn, the model gets the findings as a harness
-// message, and the verdict reaches the outcome — where the run summary reads it.
+// By default (no TurnStoppingPolicy attached), a failing check reports
+// findings in session.VerifyReport and ends the turn without bouncing.
+func TestSensorEndToEndDefaultReportsWithoutBouncing(t *testing.T) {
+	loop, b, log, registry := replayLoop(t, []replay.Turn{
+		replayToolCall("c1", "write", `{"path":"a.go"}`),
+		replayText("done"),
+	})
+	registerFakeWrite(t, registry)
+
+	verifier := &fakeVerifier{
+		report: devcouncil.PathReport{
+			Verdict:  devcouncil.VerdictFailed,
+			Findings: []string{"a.go: the error is discarded"},
+			Examined: []string{"a.go"},
+		},
+	}
+	if err := attachSensor(b, &sensor{native: verifier, log: log}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "fix a.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Sensor != agent.SensorFailed {
+		t.Fatalf("Outcome.Sensor = %q, want failed", out.Sensor)
+	}
+	if out.Bounces != 0 {
+		t.Fatalf("default sensor bounced %d time(s), want 0", out.Bounces)
+	}
+	got := reports(t, log)
+	if len(got) != 1 || got[0].Verdict != "failed" || len(got[0].Findings) != 1 {
+		t.Fatalf("reports = %+v", got)
+	}
+}
+
+// With an operator-configured post_turn policy, a failing check bounces the
+// turn, the model gets the findings as a harness message, and the verdict
+// reaches the outcome — where the run summary reads it.
 func TestSensorEndToEndBouncesAndReportsThroughTheLoop(t *testing.T) {
 	loop, b, log, registry := replayLoop(t, []replay.Turn{
 		replayToolCall("c1", "write", `{"path":"a.go"}`),
@@ -108,7 +149,11 @@ func TestSensorEndToEndBouncesAndReportsThroughTheLoop(t *testing.T) {
 			{Verdict: devcouncil.VerdictPassed, Examined: []string{"a.go"}},
 		},
 	}
-	if err := attachSensor(b, &sensor{native: verifier, log: log}); err != nil {
+	if err := attachSensor(b, &sensor{
+		native: verifier,
+		log:    log,
+		policy: postTurnPolicyFromSpec(&harness.PostTurnPolicy{MaxBounces: agent.MaxCheckpointBounces}, nil),
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -243,7 +288,8 @@ func TestSensorEndToEndStopsAtTheBounceCap(t *testing.T) {
 		native: &fakeVerifier{report: devcouncil.PathReport{
 			Verdict: devcouncil.VerdictFailed, Findings: []string{"still broken"},
 		}},
-		log: log,
+		log:    log,
+		policy: postTurnPolicyFromSpec(&harness.PostTurnPolicy{MaxBounces: agent.MaxCheckpointBounces}, nil),
 	}); err != nil {
 		t.Fatal(err)
 	}

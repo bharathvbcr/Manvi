@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,7 +23,9 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -30,54 +33,42 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
-// tuiOptions holds the CLI flags accepted by `manvi` / `manvi tui`.
 type tuiOptions struct {
-	prompt string
-	resume string
+	prompt         string
+	resume         string
+	permissionMode string
 }
 
-// parseTUIArgs parses `--prompt` (`-p`) and `--resume` flags for the interactive TUI.
 func parseTUIArgs(args []string) (tuiOptions, error) {
-	var opts tuiOptions
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		next := func(name string) (string, error) {
-			if i+1 >= len(args) {
-				return "", fmt.Errorf("manvi tui: %s requires a value", name)
-			}
-			i++
-			return args[i], nil
-		}
-		switch {
-		case arg == "-p" || arg == "--prompt":
-			v, err := next(arg)
-			if err != nil {
-				return tuiOptions{}, err
-			}
-			opts.prompt = v
-		case strings.HasPrefix(arg, "--prompt="):
-			opts.prompt = strings.TrimPrefix(arg, "--prompt=")
-		case strings.HasPrefix(arg, "-p="):
-			opts.prompt = strings.TrimPrefix(arg, "-p=")
-		case arg == "--resume":
-			v, err := next(arg)
-			if err != nil {
-				return tuiOptions{}, err
-			}
-			opts.resume = strings.TrimSpace(v)
-			if opts.resume == "" {
-				return tuiOptions{}, errors.New("manvi tui: --resume requires a session id or unique prefix")
-			}
-		case strings.HasPrefix(arg, "--resume="):
-			opts.resume = strings.TrimSpace(strings.TrimPrefix(arg, "--resume="))
-			if opts.resume == "" {
-				return tuiOptions{}, errors.New("manvi tui: --resume requires a session id or unique prefix")
-			}
-		default:
-			return tuiOptions{}, fmt.Errorf("manvi tui: unknown argument %q (supported: --prompt TEXT, --resume ID, --yolo)", arg)
-		}
+	if len(args) == 0 {
+		return tuiOptions{}, nil
 	}
-	return opts, nil
+	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	prompt := fs.String("prompt", "", "initial prompt to submit once the TUI opens")
+	promptShort := fs.String("p", "", "short alias for --prompt")
+	resume := fs.String("resume", "", "resume a saved session by id or unique prefix")
+	permMode := fs.String("permission-mode", "", "permission mode hint (plan, ask, auto, full-access)")
+	mode := fs.String("mode", "", "alias for --permission-mode")
+	if err := fs.Parse(args); err != nil {
+		return tuiOptions{}, fmt.Errorf("manvi tui: %w", err)
+	}
+	p := strings.TrimSpace(*prompt)
+	if p == "" {
+		p = strings.TrimSpace(*promptShort)
+	}
+	if p == "" && fs.NArg() > 0 {
+		p = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	}
+	pm := strings.TrimSpace(*permMode)
+	if pm == "" {
+		pm = strings.TrimSpace(*mode)
+	}
+	return tuiOptions{
+		prompt:         p,
+		resume:         strings.TrimSpace(*resume),
+		permissionMode: pm,
+	}, nil
 }
 
 // runTUI starts the full-screen face.
@@ -87,10 +78,10 @@ func runTUI(reg *flags.Registry, args []string) error {
 		return err
 	}
 	host := &harnessHost{
-		reg:             reg,
-		sessions:        map[string]*tuiSession{},
-		firstSession:    make(chan string, 1),
-		resumeSessionID: opts.resume,
+		reg:          reg,
+		sessions:     map[string]*tuiSession{},
+		firstSession: make(chan string, 1),
+		initialOpts:  opts,
 	}
 
 	// The credential backstop, armed before the first frame. `manvi run`,
@@ -101,11 +92,10 @@ func runTUI(reg *flags.Registry, args []string) error {
 	_, scrubber := host.creds()
 
 	runner, err := tui.New(tui.Config{
-		Host:          host,
-		Title:         "manvi",
-		FirstSession:  true,
-		InitialPrompt: opts.prompt,
-		Scrubber:      scrubber,
+		Host:         host,
+		Title:        "manvi",
+		FirstSession: true,
+		Scrubber:     scrubber,
 	})
 	if errors.Is(err, term.ErrNotATerminal) {
 		// Named rather than generic. "not a terminal" sends an operator looking
@@ -142,7 +132,26 @@ func runTUI(reg *flags.Registry, args []string) error {
 		host.refreshIndexInBackground(ctx)
 	}()
 
+	if opts.prompt != "" {
+		go func() {
+			select {
+			case sid := <-host.firstSession:
+				// Re-buffer for any other listener (e.g. background index refresh).
+				select {
+				case host.firstSession <- sid:
+				default:
+				}
+				_ = host.Submit(ctx, sid, opts.prompt)
+			case <-ctx.Done():
+			}
+		}()
+	}
+
 	runErr := runner.Run(ctx)
+
+	// Drain all queued and in-flight session saves before releasing leases and
+	// exiting so clean shutdown never drops the latest turn.
+	host.Flush()
 
 	// Sessions hold leases. A lease that outlives the process is a task no
 	// other builder can take until its TTL lapses, so releasing is not
@@ -279,6 +288,11 @@ type tuiSession struct {
 	gate     *gate.Gate
 	native   *devcouncil.Registry
 	pipeline *tools.Registry
+	// dynamicTools holds the last dynamic turn's projected registry so
+	// consecutive dynamic turns preserve activated tools/groups without ever
+	// mutating the base s.pipeline. Cleared whenever a turn leaves dynamic mode,
+	// so re-entering it starts without the earlier activations.
+	dynamicTools *tools.Registry
 	// turn keeps what the per-turn skills and harness-spec resolution carries
 	// between turns: the faults of the last turn, so a standing condition is
 	// reported once and not on every turn of the session, and the roles a spec
@@ -318,15 +332,147 @@ type tuiSession struct {
 	fallbacks map[agents.Tier]agents.TierSpec
 }
 
-// persist writes a session's log to the same store the headless face resumes
-// from.
+type saveRequest struct {
+	sessionID string
+	storeID   string
+	log       *session.Log
+	store     *session.Store
+}
+
+// sessionSaver serialises and coalesces background saves for one TUI session.
 //
-// Called at the end of every turn rather than at shutdown, because a face whose
-// durability depends on exiting cleanly is not durable: the case that loses the
-// work is the crash, the kill and the closed laptop, and none of them run a
-// shutdown hook. Writing per turn also matches what the store is built for —
-// checksummed generations, an atomic link, and the oldest whole turns dropped
-// at the size bound.
+// It holds a bounded single-slot pending request: if one or more turns finish
+// while a previous Store.Save is still in flight, they coalesce into one
+// follow-up Store.Save that persists the latest log state after the in-flight
+// save completes. The worker goroutine exits once the queue drains so idle
+// sessions do not retain goroutines.
+type sessionSaver struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	pending *saveRequest
+	running bool
+	active  bool
+}
+
+func (w *sessionSaver) enqueue(h *harnessHost, req saveRequest) {
+	w.mu.Lock()
+	w.pending = &req
+	if !w.active {
+		w.active = true
+		go w.run(h)
+	}
+	w.mu.Unlock()
+}
+
+func (w *sessionSaver) run(h *harnessHost) {
+	for {
+		w.mu.Lock()
+		if w.pending == nil {
+			w.active = false
+			w.running = false
+			if w.cond != nil {
+				w.cond.Broadcast()
+			}
+			w.mu.Unlock()
+			return
+		}
+		req := *w.pending
+		w.pending = nil
+		w.running = true
+		w.mu.Unlock()
+
+		// Runs outside w.mu, h.saveMu, and h.mu so interactive turns and other
+		// sessions never block on disk fsync.
+		if err := h.execSave(req); err != nil {
+			h.reportPersistError(req.sessionID, err)
+		}
+	}
+}
+
+func (w *sessionSaver) flush() {
+	w.mu.Lock()
+	if w.cond == nil {
+		w.cond = sync.NewCond(&w.mu)
+	}
+	for w.active || w.pending != nil || w.running {
+		w.cond.Wait()
+	}
+	w.mu.Unlock()
+}
+
+func (h *harnessHost) sessionSaver(storeID string) *sessionSaver {
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	if h.saves == nil {
+		h.saves = map[string]*sessionSaver{}
+	}
+	w := h.saves[storeID]
+	if w == nil {
+		w = &sessionSaver{}
+		h.saves[storeID] = w
+	}
+	return w
+}
+
+func (h *harnessHost) execSave(req saveRequest) error {
+	if h.saveSession != nil {
+		_, err := h.saveSession(req.store, req.storeID, req.log)
+		return err
+	}
+	_, err := req.store.Save(req.storeID, req.log)
+	return err
+}
+
+func (h *harnessHost) reportPersistError(sessionID string, err error) {
+	if err == nil {
+		return
+	}
+	// Reported, never silent. A session that is not being written to disk
+	// looks exactly like one that is, right up to the moment someone needs
+	// it back.
+	h.sinkFor(sessionID).Emit(ui.Event{
+		Kind: ui.KindNotice, At: time.Now().UTC(),
+		Text: "this session is not being saved: " + err.Error(),
+	})
+}
+
+// Flush blocks until every in-flight and queued background session save has
+// finished. Called on clean TUI shutdown and during panic recovery so queued
+// turns are durable before exit.
+func (h *harnessHost) Flush() {
+	h.saveMu.Lock()
+	savers := make([]*sessionSaver, 0, len(h.saves))
+	for _, w := range h.saves {
+		savers = append(savers, w)
+	}
+	h.saveMu.Unlock()
+	for _, w := range savers {
+		w.flush()
+	}
+}
+
+func (h *harnessHost) flushSession(s *tuiSession) {
+	if s == nil || s.storeID == "" {
+		return
+	}
+	h.saveMu.Lock()
+	w := h.saves[s.storeID]
+	h.saveMu.Unlock()
+	if w != nil {
+		w.flush()
+	}
+}
+
+// persist schedules a session's log to be written to the same store the
+// headless face resumes from.
+//
+// Called at the end of every turn, it hands the save to the session's
+// background coalescing worker rather than blocking the interactive prompt on
+// disk fsync. Rapid consecutive turns coalesce into at most one follow-up save
+// behind an in-flight write, and clean TUI shutdown and panic recovery call
+// Flush to drain all queued writes synchronously. A hard kill (SIGKILL) or
+// sudden power loss before the background worker finishes writeNew can lose
+// the most recent turn.
 func (h *harnessHost) persist(s *tuiSession) error {
 	if s == nil || s.log == nil {
 		return nil
@@ -337,9 +483,13 @@ func (h *harnessHost) persist(s *tuiSession) error {
 		// being replaced.
 		return errors.New("this session has no durable identifier")
 	}
-	if _, err := h.sessionStore().Save(s.storeID, s.log); err != nil {
-		return err
-	}
+	store := h.sessionStore()
+	h.sessionSaver(s.storeID).enqueue(h, saveRequest{
+		sessionID: s.id,
+		storeID:   s.storeID,
+		log:       s.log,
+		store:     store,
+	})
 	return nil
 }
 
@@ -410,9 +560,8 @@ type harnessHost struct {
 	// do with. Buffered, and sent to once, so the send never blocks the UI.
 	firstSession chan string
 	announceOnce sync.Once
-	// resumeSessionID, when non-empty, is consumed by the first NewSession call
-	// so `manvi --resume ID` / `manvi tui --resume ID` resumes that saved session.
-	resumeSessionID string
+	initialOpts  tuiOptions
+	resumedOnce  sync.Once
 
 	mu       sync.Mutex
 	sessions map[string]*tuiSession
@@ -426,6 +575,15 @@ type harnessHost struct {
 	storeMu  sync.Mutex
 	store    *session.Store
 	storeDir string
+
+	// saves coordinates per-session asynchronous coalesced persistence, keyed
+	// by tuiSession.storeID. saveMu guards only map lookup/creation and is
+	// never held while calling Store.Save or waiting in Flush.
+	saveMu sync.Mutex
+	saves  map[string]*sessionSaver
+	// saveSession is injected in tests to observe or gate background saves;
+	// nil calls store.Save directly.
+	saveSession func(store *session.Store, storeID string, log *session.Log) (session.SaveReport, error)
 }
 
 // sessionStore returns this process's session store for the current state
@@ -452,8 +610,8 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 		{Name: "agents", Summary: "sub-agent roles, the tier each runs on, and that tier's model"},
 		{Name: "budget", Args: "[reconcile]", Summary: "Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD"},
 		{Name: "local", Args: "[--resolve] [--timeout DURATION]", Summary: "find local model servers and what they serve"},
-		{Name: "use", Args: "[cloud|bedrock|local] [--model ID] [--region REGION] [--base-url URL]", Summary: "run on the cloud, AWS Bedrock, or a local model server, for this and every new manvi", Mutating: true},
-		{Name: "global", Args: "[cloud|bedrock|local] [--model ID] [--region REGION] [--base-url URL]", Summary: "alias for /use — the same cloud/bedrock/local switch", Mutating: true},
+		{Name: "use", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "run on the cloud or on a local model server, for this and every new manvi", Mutating: true},
+		{Name: "global", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "alias for /use — the same cloud/local switch", Mutating: true},
 		{Name: "tiers", Summary: "which model each agent tier runs, and where each value came from"},
 		{Name: "version", Summary: "which build this is"},
 		{Name: "pull", Summary: "fast-forward the current branch; refuses a dirty tree", Mutating: true},
@@ -486,6 +644,12 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 // Two gates are two ledgers and two navigation indexes, and nothing in the
 // running system ever prints which of them answered.
 func newSessionState(reg *flags.Registry, id, storeID string, approver ui.Approver) (*tuiSession, error) {
+	return newSessionStateWithLog(reg, id, storeID, newSessionLog(), approver)
+}
+
+// newSessionStateWithLog builds one session's harness state backed by log,
+// replaying any recorded tool activations when resuming an existing session.
+func newSessionStateWithLog(reg *flags.Registry, id, storeID string, log *session.Log, approver ui.Approver) (*tuiSession, error) {
 	// The session's own approval seam is attached to its tools, so a blocked
 	// write escalates to this session's card rather than to whichever one
 	// happens to be on screen. The surface is the agent's: it carries the
@@ -494,9 +658,16 @@ func newSessionState(reg *flags.Registry, id, storeID string, approver ui.Approv
 	if err != nil {
 		return nil, err
 	}
+	if log == nil {
+		log = newSessionLog()
+	}
+	if log.Len() > 0 {
+		replayToolActivations(log, pipeline)
+	}
+	attachToolActivationLogger(log, pipeline)
 	return &tuiSession{
 		id: id, title: "session " + id, storeID: storeID,
-		log:    newSessionLog(),
+		log:    log,
 		gate:   native.Gate(),
 		native: native, pipeline: pipeline,
 		subMeter: &subAgentMeter{},
@@ -554,24 +725,33 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	h.mu.Lock()
 	h.seq++
 	id := fmt.Sprintf("S%d", h.seq)
-	resumeRef := h.resumeSessionID
-	h.resumeSessionID = ""
 	h.mu.Unlock()
 
+	// Minted here rather than derived from the tab label, which is not a valid
+	// identifier and is reused by the next run's first tab. It is minted before
+	// the tool surface because the surface names its board audit trail by it.
 	var (
 		storeID    string
 		resumedLog *session.Log
 		err        error
 	)
+	var resumeRef string
+	h.resumedOnce.Do(func() {
+		resumeRef = h.initialOpts.resume
+	})
 	if resumeRef != "" {
-		storeID, resumedLog, err = openSession(io.Discard, h.sessionStore(), runOptions{resume: resumeRef})
-		if err != nil {
-			return "", "", fmt.Errorf("resuming session %q: %w", resumeRef, err)
+		st := h.sessionStore()
+		resolvedID, loadErr := st.Resolve(resumeRef)
+		if loadErr != nil {
+			return "", "", fmt.Errorf("--resume %q: %w", resumeRef, loadErr)
 		}
+		loaded, _, loadErr := st.Load(resolvedID)
+		if loadErr != nil {
+			return "", "", fmt.Errorf("--resume %q: %w", resumeRef, loadErr)
+		}
+		storeID = resolvedID
+		resumedLog = loaded
 	} else {
-		// Minted here rather than derived from the tab label, which is not a valid
-		// identifier and is reused by the next run's first tab. It is minted before
-		// the tool surface because the surface names its board audit trail by it.
 		storeID, err = session.NewID()
 		if err != nil {
 			return "", "", fmt.Errorf("this session could not be given a durable identifier: %w", err)
@@ -646,7 +826,7 @@ func (h *harnessHost) describeModel(provider string) (label, unresolved string) 
 	return model, ""
 }
 
-// CloseSession releases whatever the session held.
+// CloseSession flushes any pending save and releases whatever the session held.
 func (h *harnessHost) CloseSession(ctx context.Context, id string) error {
 	h.mu.Lock()
 	s := h.sessions[id]
@@ -655,6 +835,7 @@ func (h *harnessHost) CloseSession(ctx context.Context, id string) error {
 	if s == nil {
 		return nil
 	}
+	h.flushSession(s)
 	return s.release(ctx)
 }
 
@@ -1272,11 +1453,12 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	}
 	// A panic in the turn is recovered by the runner and reported as an error,
 	// which leaves the terminal intact; it must not also lose the log. The log
-	// is persisted here on the way past and the panic carried on to that
-	// recover.
+	// is enqueued and flushed synchronously here on the way past and the panic
+	// carried on to that recover.
 	defer func() {
 		if rec := recover(); rec != nil {
 			_ = h.persist(s)
+			h.Flush()
 			panic(rec)
 		}
 	}()
@@ -1289,7 +1471,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		return errors.New("no model provider is attached to this session")
 	}
 
-	systemPrompt, subRunner, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
+	systemPrompt, postTurn, turnTools, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
 	if err != nil {
 		return err
 	}
@@ -1302,9 +1484,10 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		maxTokens: tuiMaxTokens(h.reg),
 		maxSteps:  maxSteps(h.reg),
 		check: &sensor{
-			native: s.native, log: s.log, flags: h.reg,
-			runner:  subRunner,
-			roles:   s.native.Roles(),
+			native:  s.native,
+			log:     s.log,
+			flags:   h.reg,
+			policy:  postTurnPolicyFromSpec(postTurn, h.reg),
 			command: operatorVerifyCommand(),
 		},
 	}, turnDeps{
@@ -1313,14 +1496,27 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(h.reg),
-		serialLookups:   serialLookupMode(h.reg),
-		log:             s.log, tools: s.pipeline,
+		log:             s.log, tools: turnTools,
 	})
 	if err != nil {
 		return err
 	}
 
-	outcome, err := loop.Run(ctx, llm.Message{
+	sink := h.sinkFor(sessionID)
+	runCtx := transport.WithRetryObserver(ctx, func(_ context.Context, info transport.RetryInfo) {
+		sink.Emit(ui.Event{
+			Kind:        ui.KindStatus,
+			At:          time.Now().UTC(),
+			Phase:       "retrying",
+			Attempt:     info.Attempt,
+			MaxAttempts: info.MaxAttempts,
+			HTTPStatus:  info.Status,
+			WaitMillis:  info.Delay.Milliseconds(),
+			Text:        fmt.Sprintf("retrying (attempt %d/%d)", info.Attempt, info.MaxAttempts),
+		})
+	})
+
+	outcome, err := loop.Run(runCtx, llm.Message{
 		Role:    llm.RoleUser,
 		Content: []llm.ContentBlock{llm.TextBlock{Text: text}},
 	})
@@ -1335,7 +1531,6 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	// resume that the CLI advertises had no counterpart here.
 	persistErr := h.persist(s)
 
-	sink := h.sinkFor(sessionID)
 	if persistErr != nil {
 		// Reported, never silent. A session that is not being written to disk
 		// looks exactly like one that is, right up to the moment someone needs
@@ -1353,35 +1548,46 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 }
 
 // prepareTurn assembles what one submission's turn runs with — the system
-// prompt, recorded with any fault in its assembly, and the sub-agent runner
-// re-attached to the session's current provider, model and effort — and
-// returns the prompt, the runner and whether the turn is narrowed to the core
-// tools.
-func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, bool, error) {
+// prompt, recorded with any fault in its assembly, the projected turn-scoped
+// tool registry, and the sub-agent runner re-attached to the session's current
+// provider, model and effort — and returns the prompt, any spec-configured
+// post-turn policy, the turn registry and whether the turn is narrowed to the
+// core tools.
+func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *harness.PostTurnPolicy, *tools.Registry, bool, error) {
 	coreOnly := coreToolsOnly(h.reg, at.provider.Name())
-	dynamic := dynamicToolsEnabled(h.reg, at.provider.Name())
-	if dynamic {
-		s.pipeline.EnableDynamic()
-	}
 	subRunner, caps := harnessFor(s.pipeline)
+	surface := buildTurnSurface(s.pipeline, coreOnly, dynamicToolsEnabled(h.reg, at.provider.Name()), s.dynamicTools)
+	turnTools := surface.tools
+	dynamic := surface.dynamic
+	if dynamic {
+		prepareSessionTools(h.reg, s.log, turnTools, at.provider.Name())
+	}
 	promptOpts := PromptOptions{
-		Provider:           at.provider.Name(),
-		TaskToolsOffered:   taskToolsOffered(s.pipeline, coreOnly),
-		BatchOffered:       batchToolOffered(s.pipeline, coreOnly),
-		DynamicTools:       dynamic,
-		ActiveGroups:       s.pipeline.ActiveGroups(),
-		CodeMapAvailable:   codeMapAvailable(caps, s.pipeline, dynamic, coreOnly),
-		DocLookupAvailable: caps.DocLookup,
-		Areas:              caps.Areas,
+		Provider:             at.provider.Name(),
+		TaskToolsOffered:     taskToolsOffered(turnTools, coreOnly),
+		BatchOffered:         batchToolOffered(turnTools, coreOnly),
+		ArtifactToolsOffered: artifactToolsOffered(turnTools, coreOnly),
+		SubagentToolsOffered: subagentToolsOffered(turnTools, coreOnly),
+		DynamicTools:         dynamic,
+		ActiveGroups:         turnTools.ActiveGroups(),
+		CodeMapAvailable:     codeMapAvailable(caps, turnTools, dynamic, coreOnly),
+		DocLookupAvailable:   caps.DocLookup,
+		Areas:                caps.Areas,
 	}
 	spec := resolveTurnInputs(ctx, h.reg, turnInputs{
-		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: s.pipeline,
+		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: turnTools,
 	}, &s.turn, &promptOpts)
 	systemPrompt, promptReport, promptFaults := assemblePromptReported(h.reg, promptOpts)
 	// Surfaced in the transcript rather than on stderr. Under the alternate
 	// screen stderr goes nowhere a person can read, which is how a prompt
 	// missing four of its sections came to look identical to a whole one.
 	promptSink := h.sinkFor(sessionID)
+	if notice := coreOnlyOverridesDynamicNotice(h.reg, at.provider.Name()); notice != "" {
+		promptSink.Emit(ui.Event{
+			Kind: ui.KindNotice, At: time.Now().UTC(),
+			Text: notice,
+		})
+	}
 	for _, fault := range promptFaults {
 		promptSink.Emit(ui.Event{
 			Kind: ui.KindNotice, At: time.Now().UTC(),
@@ -1390,7 +1596,12 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	}
 	if err := recordPromptAssembly(s.log, promptReport, systemPrompt,
 		promptTokenBudget(h.reg, at.provider.Name()), spec); err != nil {
-		return "", nil, false, err
+		return "", nil, nil, false, err
+	}
+	if surface.dynamic {
+		s.dynamicTools = turnTools
+	} else {
+		s.dynamicTools = nil
 	}
 
 	// Re-attached on every submission rather than once at session start: the
@@ -1407,12 +1618,11 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			tiers:           at.tiers,
 			roster:          at.roster,
 			fallbacks:       at.fallbacks,
-			registry:        s.pipeline,
+			registry:        turnTools,
 			native:          s.native,
 			meter:           s.subMeter,
 			coreToolsOnly:   coreOnly,
 			assertInvariant: assertInvariant(h.reg),
-			serialLookups:   serialLookupMode(h.reg),
 			systemPrompt:    systemPrompt,
 			// The same sink this session's own events go to, so a child's gate
 			// refusals appear in the transcript that is meant to account for
@@ -1420,7 +1630,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			sink: h.sinkFor(sessionID),
 		})
 	}
-	return systemPrompt, subRunner, coreOnly, nil
+	return systemPrompt, spec.PostTurn, turnTools, coreOnly, nil
 }
 
 // reportTurn puts a finished turn's spend and outcome in front of the

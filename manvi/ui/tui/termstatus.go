@@ -41,9 +41,10 @@ func (a *App) titleMark() string {
 // What a running turn was last seen doing. "running <tool>" is built where the
 // tool's name arrives.
 const (
-	phaseWorking  = "working"
-	phaseThinking = "thinking"
-	phaseWriting  = "writing"
+	phaseWorking    = "working"
+	phaseThinking   = "thinking"
+	phaseWriting    = "writing"
+	phaseCompacting = "compacting context"
 )
 
 // turnOutcome is how a session's last turn ended, kept until the operator has
@@ -53,6 +54,7 @@ type turnOutcome int
 const (
 	outcomeNone turnOutcome = iota
 	outcomeDone
+	outcomeCanceled
 	outcomeFailed
 )
 
@@ -67,6 +69,7 @@ type tabState int
 const (
 	tabIdle tabState = iota
 	tabDone
+	tabCanceled
 	tabRunning
 	tabStalled
 	tabFailed
@@ -79,9 +82,12 @@ func (v *AgentView) tabState(now time.Time) (tabState, string) {
 	case v.Approval() != nil:
 		return tabApproval, "needs approval"
 	case v.Status.Busy:
+		if v.expectedWaitActive(now) {
+			return tabRunning, v.waitTabPhase()
+		}
 		if !v.lastActivity.IsZero() && now.Sub(v.lastActivity) >= stallWarnSecs*time.Second {
 			// No count of seconds: it would be a new title every second.
-			return tabStalled, "no progress"
+			return tabStalled, "no response"
 		}
 		if v.phase != "" {
 			return tabRunning, v.phase
@@ -89,6 +95,8 @@ func (v *AgentView) tabState(now time.Time) (tabState, string) {
 		return tabRunning, phaseWorking
 	case v.outcome == outcomeFailed:
 		return tabFailed, "failed"
+	case v.outcome == outcomeCanceled:
+		return tabCanceled, "cancelled"
 	case v.outcome == outcomeDone:
 		return tabDone, "done"
 	}

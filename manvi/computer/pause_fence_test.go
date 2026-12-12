@@ -252,3 +252,137 @@ func TestResumeRacingSecondPauseCannotWedgeRun(t *testing.T) {
 		}
 	}
 }
+
+type resumeObserveGateDesktop struct {
+	*fenceProbeDesktop
+
+	gateMu           sync.Mutex
+	blockNextObserve bool
+	resumeCalls      int
+	observeEntered   chan struct{}
+	observeCancelled chan struct{}
+}
+
+func (d *resumeObserveGateDesktop) Observe(ctx context.Context, s Session) (Observation, error) {
+	d.gateMu.Lock()
+	block := d.blockNextObserve
+	if block {
+		d.blockNextObserve = false
+	}
+	d.gateMu.Unlock()
+	if block {
+		select {
+		case d.observeEntered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case d.observeCancelled <- struct{}{}:
+		default:
+		}
+		return Observation{}, ctx.Err()
+	}
+	return d.fenceProbeDesktop.Observe(ctx, s)
+}
+
+func (d *resumeObserveGateDesktop) Resume(ctx context.Context, s Session, obsID string) (Session, error) {
+	d.gateMu.Lock()
+	d.resumeCalls++
+	d.gateMu.Unlock()
+	return d.fenceProbeDesktop.Resume(ctx, s, obsID)
+}
+
+func (d *resumeObserveGateDesktop) resumes() int {
+	d.gateMu.Lock()
+	defer d.gateMu.Unlock()
+	return d.resumeCalls
+}
+
+// A pause or takeover admitted while a resume's Observe is in flight must fence
+// the broker, cancel the in-flight Observe, advance the epoch, and prevent the
+// superseded resume from calling Desktop.Resume.
+func TestPauseOrTakeoverDuringResumeObserveFencesAndCancelsResume(t *testing.T) {
+	for _, kind := range []string{"pause", "takeover"} {
+		t.Run(kind, func(t *testing.T) {
+			opts, base := runFixture(t, false)
+			probe := newFenceProbe(base)
+			d := &resumeObserveGateDesktop{
+				fenceProbeDesktop: probe,
+				observeEntered:    make(chan struct{}, 1),
+				observeCancelled:  make(chan struct{}, 1),
+			}
+			ctx := safetyContext(t)
+			opts.Desktop = d
+			run, err := StartRun(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe.run = run
+			close(probe.runReady)
+
+			s := waitPhase(t, ctx, run, workflow.Paused)
+			fencesBefore := len(probe.duringFence())
+
+			d.gateMu.Lock()
+			d.blockNextObserve = true
+			d.gateMu.Unlock()
+
+			if err := run.Send(ctx, Control{Kind: "resume", Epoch: s.Epoch}); err != nil {
+				t.Fatalf("resume send failed: %v", err)
+			}
+			select {
+			case <-d.observeEntered:
+			case <-ctx.Done():
+				t.Fatalf("resume Observe did not start: %v", ctx.Err())
+			}
+
+			if err := run.Send(ctx, Control{Kind: kind, Epoch: s.Epoch}); err != nil {
+				t.Fatalf("%s send failed: %v", kind, err)
+			}
+			select {
+			case <-d.observeCancelled:
+			case <-ctx.Done():
+				t.Fatalf("%s did not cancel in-flight resume Observe: %v", kind, ctx.Err())
+			}
+
+			var fenced workflow.State
+			for {
+				fenced = run.Snapshot()
+				if fenced.Epoch > s.Epoch {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("%s did not advance epoch past %d: %+v", kind, s.Epoch, fenced)
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+			if fenced.Phase != workflow.Paused {
+				t.Fatalf("expected Paused after %s fence, got %+v", kind, fenced)
+			}
+			if got := len(probe.duringFence()); got <= fencesBefore {
+				t.Fatalf("expected broker pause fence count > %d, got %d", fencesBefore, got)
+			}
+			if got := d.resumes(); got != 0 {
+				t.Fatalf("superseded resume called Desktop.Resume %d times", got)
+			}
+			if got := run.Controller(); got != ControllerHuman {
+				t.Fatalf("controller=%s, want %s", got, ControllerHuman)
+			}
+
+			if err := run.Send(ctx, Control{Kind: "resume", Epoch: fenced.Epoch}); err != nil {
+				t.Fatalf("resume at fenced epoch failed: %v", err)
+			}
+			result, err := run.Wait(ctx)
+			if err != nil || result.State.Phase != workflow.Completed {
+				t.Fatalf("%+v %v", result.State, err)
+			}
+			if got := d.resumes(); got != 1 {
+				t.Fatalf("resume calls=%d, want 1", got)
+			}
+			if got := run.Controller(); got != ControllerAutomation {
+				t.Fatalf("controller=%s after resume commit, want %s", got, ControllerAutomation)
+			}
+		})
+	}
+}

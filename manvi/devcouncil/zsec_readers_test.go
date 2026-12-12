@@ -180,11 +180,14 @@ func TestEveryContentReaderAppliesTheReadGate(t *testing.T) {
 	}
 	// graph_query returns source spans from the index, which needs the DevMap
 	// binary; its gate is asserted at the source below.
-	sourceGated := map[string]string{"devcouncil_graph_query": "navigate.go", "devcouncil_code": "codegraph.go"}
+	sourceGated := map[string]string{
+		"devcouncil_graph_query":   "navigate.go",
+		"devcouncil_code":          "codegraph.go",
+		"devcouncil_code_extended": "codegraph.go",
+	}
 	noContent := map[string]string{
 		"devcouncil_activate_tools":     "tool catalogue",
 		"devcouncil_batch":              "runs only Batchable tools, each classified here; adds no bytes of its own",
-		"devcouncil_script":             "runs only Batchable tools, each classified here; adds no bytes of its own",
 		"devcouncil_code_dead":          "symbol names and paths, no source",
 		"devcouncil_dev_inspect":        "devbridge runs a fixed read of the DevCouncil store, not the tree",
 		"devcouncil_find_files":         "names only",
@@ -198,6 +201,9 @@ func TestEveryContentReaderAppliesTheReadGate(t *testing.T) {
 		"devcouncil_list_artifacts":     "artifact store, not the tree",
 		"devcouncil_list_dir":           "names only",
 		"devcouncil_next_task":          "task store",
+		"devcouncil_pr_cluster":         "pull request numbers and patch ids from the waylode-worktree CLI; no file bytes",
+		"devcouncil_pr_plan":            "merge ordering, conflict and hash metadata from the waylode-worktree CLI; no file bytes",
+		"devcouncil_pr_sync":            "ref names and counts from the waylode-worktree CLI; no file bytes",
 		"devcouncil_policy_check_write": "a decision, no bytes",
 		"devcouncil_search_tools":       "tool catalogue",
 		"devcouncil_verify_task":        "verifier report; evidence is redacted by the verifier",

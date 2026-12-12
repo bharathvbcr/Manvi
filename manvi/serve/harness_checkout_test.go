@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 )
 
@@ -203,9 +202,9 @@ func TestVerifyRefusesWhileAHarnessBlockIsLive(t *testing.T) {
 	t.Cleanup(func() { _ = runner.Close() })
 	raw, _ := json.Marshal(VerifyTaskParams{RequestID: "r", ItemID: "i", Worktree: root, Base: "HEAD", Head: "HEAD"})
 	_, err = runner.Start(context.Background(), raw)
-	var refusal *store.WorkbenchError
-	if !errors.As(err, &refusal) || refusal.Code != ErrHarnessBusy {
-		t.Fatalf("Start = %v, want a %s refusal that never reached the store", err, ErrHarnessBusy)
+	var refusal *Error
+	if !errors.As(err, &refusal) || refusal.Code != ErrHarnessBusy || !refusal.Retryable {
+		t.Fatalf("Start = %v, want a retryable %s refusal that never reached the store", err, ErrHarnessBusy)
 	}
 }
 

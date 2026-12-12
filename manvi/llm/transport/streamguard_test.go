@@ -126,6 +126,61 @@ func TestAMuteServerIsBoundedByTheResponseHeaderTimeout(t *testing.T) {
 	}
 }
 
+// TestNoRetryHeaderTimeoutFailsOnFirstAttempt: when a client opts out of
+// retrying header timeouts, both Post and PostStream stop after one attempt
+// and classify the failure as non-retryable.
+func TestNoRetryHeaderTimeoutFailsOnFirstAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*Client) error
+	}{
+		{
+			name: "Post",
+			call: func(c *Client) error {
+				resp, err := c.Post(context.Background(), "/x", map[string]string{"a": "b"})
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				return err
+			},
+		},
+		{
+			name: "PostStream",
+			call: func(c *Client) error {
+				body, err := c.PostStream(context.Background(), "/x", map[string]string{"a": "b"}, nil)
+				if body != nil {
+					_ = body.Close()
+				}
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, hits := muteServer(t)
+			c := New("p", s.URL, nil)
+			c.ResponseHeaderTimeout = 40 * time.Millisecond
+			c.NoRetryHeaderTimeout = true
+			c.Retry = RetryPolicy{MaxAttempts: 4, BaseDelay: time.Millisecond}
+
+			err := tc.call(c)
+			if err == nil {
+				t.Fatal("a mute server answered")
+			}
+			var timeout *ErrHeaderTimeout
+			if !errors.As(err, &timeout) || !timeout.Timeout() {
+				t.Fatalf("err = %v, want a typed header timeout", err)
+			}
+			var te *Error
+			if !errors.As(err, &te) || te.Retryable() || te.Attempts != 1 {
+				t.Fatalf("err = %#v, want a non-retryable failure after 1 attempt", err)
+			}
+			if n := hits.Load(); n > 1 {
+				t.Fatalf("server saw %d attempts, want at most 1", n)
+			}
+		})
+	}
+}
+
 // TestTheHeaderTimeoutDoesNotCutOffAHealthyStream: it is a time-to-first-byte
 // bound, so a body that keeps flowing for many times the limit is read whole.
 func TestTheHeaderTimeoutDoesNotCutOffAHealthyStream(t *testing.T) {
@@ -263,5 +318,270 @@ func TestPreflightStreamIsBoundedWhenTheServerGoesMute(t *testing.T) {
 	var stalled *ErrStalled
 	if !errors.As(failure, &stalled) || time.Since(start) > 5*time.Second {
 		t.Fatalf("failure = %v after %s", failure, time.Since(start))
+	}
+}
+
+func testPreambleJudge(frame string) (bool, *Error) {
+	name, _ := FrameFields(frame)
+	switch name {
+	case "ping":
+		return true, nil
+	case "error":
+		return false, StreamFailure("p", "boom", 0, true)
+	}
+	return false, nil
+}
+
+// TestPostStreamRetriesOnImmediatePreflightEOF verifies that a 200 OK stream
+// closing cleanly before any content frame is rejected as a retryable
+// TruncatedStream and retried by PostStream.
+func TestPostStreamRetriesOnImmediatePreflightEOF(t *testing.T) {
+	var hits atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if hits.Add(1) == 1 {
+			return // immediate 200 OK io.EOF
+		}
+		_, _ = io.WriteString(w, "event: text\ndata: ok\n\n")
+	}))
+	defer s.Close()
+
+	c := New("p", s.URL, nil)
+	c.Retry = RetryPolicy{MaxAttempts: 2, BaseDelay: time.Millisecond}
+	body, err := c.PostStream(context.Background(), "/x", map[string]string{"a": "b"},
+		func(resp *http.Response) (StreamAccepted, *Error) {
+			return PreflightStream(resp, "p", time.Second, testPreambleJudge)
+		})
+	if err != nil {
+		t.Fatalf("PostStream failed: %v", err)
+	}
+	defer func() { _ = body.Close() }()
+	got, err := io.ReadAll(io.LimitReader(body, 1<<20))
+	if err != nil || string(got) != "event: text\ndata: ok\n\n" || hits.Load() != 2 {
+		t.Fatalf("body=%q err=%v hits=%d, want retried content on attempt 2", got, err, hits.Load())
+	}
+}
+
+// TestPostStreamRetriesOnHijackedChunkedUnexpectedEOF verifies that a dropped
+// chunked connection before the first content frame is rejected as retryable
+// and retried by PostStream.
+func TestPostStreamRetriesOnHijackedChunkedUnexpectedEOF(t *testing.T) {
+	var hits atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if hits.Add(1) == 1 {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("response writer does not support hijacking")
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack failed: %v", err)
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" +
+				"19\r\nevent: ping\ndata: {}\n\n\r\n")
+			_ = rw.Flush()
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: text\ndata: recovered\n\n")
+	}))
+	defer s.Close()
+
+	c := New("p", s.URL, nil)
+	c.Retry = RetryPolicy{MaxAttempts: 2, BaseDelay: time.Millisecond}
+	body, err := c.PostStream(context.Background(), "/x", map[string]string{"a": "b"},
+		func(resp *http.Response) (StreamAccepted, *Error) {
+			return PreflightStream(resp, "p", time.Second, testPreambleJudge)
+		})
+	if err != nil {
+		t.Fatalf("PostStream failed: %v", err)
+	}
+	defer func() { _ = body.Close() }()
+	got, err := io.ReadAll(io.LimitReader(body, 1<<20))
+	if err != nil || string(got) != "event: text\ndata: recovered\n\n" || hits.Load() != 2 {
+		t.Fatalf("body=%q err=%v hits=%d, want retried content on attempt 2", got, err, hits.Load())
+	}
+}
+
+// TestPostStreamDoesNotRetryCallerCancellationDuringPreflight verifies that
+// cancelling the caller's context while PreflightStream is waiting for the
+// first content frame fails in a single attempt with a non-retryable error.
+func TestPostStreamDoesNotRetryCallerCancellationDuringPreflight(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{}, 1)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			_, _ = io.WriteString(w, "event: ping\ndata: {}\n\n")
+			f.Flush()
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer s.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	c := New("p", s.URL, nil)
+	c.Retry = RetryPolicy{MaxAttempts: 3, BaseDelay: time.Millisecond}
+	body, err := c.PostStream(ctx, "/x", map[string]string{"a": "b"},
+		func(resp *http.Response) (StreamAccepted, *Error) {
+			return PreflightStream(resp, "p", time.Minute, testPreambleJudge)
+		})
+	if err == nil {
+		_ = body.Close()
+		t.Fatal("expected cancellation error")
+	}
+	var te *Error
+	if !errors.As(err, &te) || te.Retryable() || !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%#v, want non-retryable context.Canceled", err)
+	}
+	if hits.Load() != 1 || te.Attempts != 1 {
+		t.Fatalf("hits=%d attempts=%d, want 1", hits.Load(), te.Attempts)
+	}
+}
+
+// TestPreflightStreamAcceptsByteCapExhaustion verifies that a stream whose
+// opening preamble reaches preflightLimit without closing is accepted and
+// replayed whole rather than treated as an early EOF.
+func TestPreflightStreamAcceptsByteCapExhaustion(t *testing.T) {
+	padding := ":" + strings.Repeat("a", preflightLimit+1024) + "\n\nevent: text\ndata: tail\n\n"
+	resp := &http.Response{Body: io.NopCloser(strings.NewReader(padding))}
+	defer func() { _ = resp.Body.Close() }()
+
+	accepted, failure := PreflightStream(resp, "p", time.Second, testPreambleJudge)
+	if failure != nil {
+		t.Fatalf("byte-cap preamble was rejected: %v", failure)
+	}
+	defer func() { _ = accepted.Body.Close() }()
+	got, err := io.ReadAll(accepted.Body)
+	if err != nil || string(got) != padding {
+		t.Fatalf("replayed len=%d err=%v, want exact %d bytes", len(got), err, len(padding))
+	}
+}
+
+// TestPreflightStreamAcceptsFrameCapExhaustion verifies that a stream whose
+// opening preamble reaches preflightFrames without closing is accepted and
+// replayed whole.
+func TestPreflightStreamAcceptsFrameCapExhaustion(t *testing.T) {
+	pr, pw := io.Pipe()
+	preamble := strings.Repeat("event: ping\ndata: {}\n\n", preflightFrames)
+	tail := "event: text\ndata: after-cap\n\n"
+	go func() {
+		_, _ = io.WriteString(pw, preamble)
+		_, _ = io.WriteString(pw, tail)
+		_ = pw.Close()
+	}()
+
+	resp := &http.Response{Body: pr}
+	accepted, failure := PreflightStream(resp, "p", time.Second, testPreambleJudge)
+	if failure != nil {
+		_ = pr.Close()
+		t.Fatalf("frame-cap preamble was rejected: %v", failure)
+	}
+	defer func() { _ = accepted.Body.Close() }()
+	got, err := io.ReadAll(accepted.Body)
+	if err != nil || string(got) != preamble+tail {
+		t.Fatalf("replayed=%q err=%v, want full stream", got, err)
+	}
+}
+
+type closeTrackingBody struct {
+	r      io.Reader
+	closed atomic.Bool
+}
+
+func (b *closeTrackingBody) Read(p []byte) (int, error) {
+	if b.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	return b.r.Read(p)
+}
+
+func (b *closeTrackingBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+// TestPreflightLateTimerDoesNotCloseAcceptedBody uses heldClock to run the
+// preflight timer callback after PreflightStream has already accepted the
+// stream, verifying the settled guard prevents closing the accepted body.
+func TestPreflightLateTimerDoesNotCloseAcceptedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stopWins bool
+	}{
+		{name: "callback already started", stopWins: false},
+		{name: "callback still queued", stopWins: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &heldClock{stopWins: tc.stopWins}
+			payload := "event: text\ndata: hello\n\n" + strings.Repeat("event: text\ndata: more\n\n", 4)
+			body := &closeTrackingBody{r: strings.NewReader(payload)}
+			resp := &http.Response{Body: body}
+
+			accepted, failure := preflightStreamWithClock(resp, "p", time.Minute, clock, testPreambleJudge)
+			if failure != nil {
+				t.Fatalf("unexpected failure: %v", failure)
+			}
+			defer func() { _ = accepted.Body.Close() }()
+			if n := clock.armed(); n != 1 {
+				t.Fatalf("armed %d timers, want 1", n)
+			}
+
+			// Late callback fires after acceptance.
+			clock.fire()
+			if body.closed.Load() {
+				t.Fatal("late preflight timer callback closed an accepted body")
+			}
+
+			got, err := io.ReadAll(accepted.Body)
+			if err != nil || string(got) != payload {
+				t.Fatalf("body=%q err=%v, want intact accepted body", got, err)
+			}
+		})
+	}
+}
+
+// TestPreflightWinningTimerReturnsStalledInsteadOfDeadBody verifies that if
+// the timer callback fires before settle() claims the body, PreflightStream
+// returns ErrStalled even if a content frame was just read.
+func TestPreflightWinningTimerReturnsStalledInsteadOfDeadBody(t *testing.T) {
+	clock := &heldClock{}
+	body := &closeTrackingBody{r: strings.NewReader("event: text\ndata: hello\n\n")}
+	resp := &http.Response{Body: body}
+
+	accepted, failure := preflightStreamWithClock(resp, "p", time.Minute, clock, func(frame string) (bool, *Error) {
+		// Timer wins right before preflight accepts the content frame.
+		clock.fire()
+		return false, nil
+	})
+	if accepted.Body != nil {
+		_ = accepted.Body.Close()
+		t.Fatal("expected rejection when timer won before settle")
+	}
+	var stalled *ErrStalled
+	if failure == nil || !errors.As(failure, &stalled) || !stalled.BeforeFirstToken {
+		t.Fatalf("failure=%v, want ErrStalled{BeforeFirstToken: true}", failure)
+	}
+	if !body.closed.Load() {
+		t.Fatal("winning timer callback did not close resp.Body")
 	}
 }

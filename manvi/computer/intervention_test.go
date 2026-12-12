@@ -2,6 +2,8 @@ package computer
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -86,5 +88,223 @@ func TestStuckReasonCodeComesFromTheCauseNotTheText(t *testing.T) {
 		if got := StuckReasonCode(tc.state); got != tc.want {
 			t.Errorf("%s: StuckReasonCode = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+type interventionResumeDesktop struct {
+	*testDesktop
+
+	gateMu           sync.Mutex
+	blockNextObserve bool
+	ignoreCancel     bool
+	resumeErr        error
+	resumeCalls      int
+	observeEntered   chan struct{}
+	releaseObserve   chan struct{}
+	observeReturned  chan struct{}
+}
+
+func (d *interventionResumeDesktop) Observe(ctx context.Context, s Session) (Observation, error) {
+	d.gateMu.Lock()
+	block := d.blockNextObserve
+	ignoreCancel := d.ignoreCancel
+	if block {
+		d.blockNextObserve = false
+	}
+	d.gateMu.Unlock()
+	if block {
+		select {
+		case d.observeEntered <- struct{}{}:
+		default:
+		}
+		if ignoreCancel {
+			<-d.releaseObserve
+			obs, err := d.testDesktop.Observe(context.Background(), s)
+			select {
+			case d.observeReturned <- struct{}{}:
+			default:
+			}
+			return obs, err
+		}
+		select {
+		case <-d.releaseObserve:
+		case <-ctx.Done():
+			return Observation{}, ctx.Err()
+		}
+	}
+	return d.testDesktop.Observe(ctx, s)
+}
+
+func (d *interventionResumeDesktop) Resume(ctx context.Context, s Session, obsID string) (Session, error) {
+	d.gateMu.Lock()
+	d.resumeCalls++
+	err := d.resumeErr
+	d.gateMu.Unlock()
+	if err != nil {
+		return s, err
+	}
+	return d.testDesktop.Resume(ctx, s, obsID)
+}
+
+// Even if a superseded resume's Observe ignores cancellation and returns a
+// valid observation, takeover must retain ControllerHuman and keep the
+// intervention open instead of returning ownership from the worker goroutine.
+func TestTakeoverDuringResumeObserveRetainsHumanController(t *testing.T) {
+	opts, base := runFixture(t, false)
+	savedNodes := append([]Node(nil), base.observation.Nodes...)
+	base.observation.Nodes = []Node{} // force resolve failure -> pause
+	d := &interventionResumeDesktop{
+		testDesktop:     base,
+		observeEntered:  make(chan struct{}, 1),
+		releaseObserve:  make(chan struct{}),
+		observeReturned: make(chan struct{}, 1),
+	}
+	opts.Desktop = d
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := waitPhase(t, ctx, run, workflow.Paused)
+	if err := run.Send(ctx, Control{Kind: "takeover", Epoch: s.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	for run.Controller() != ControllerHuman {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("controller=%s: %v", run.Controller(), ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	base.mu.Lock()
+	base.observation.Nodes = savedNodes
+	base.mu.Unlock()
+	d.gateMu.Lock()
+	d.blockNextObserve = true
+	d.ignoreCancel = true
+	d.gateMu.Unlock()
+
+	if err := run.Send(ctx, Control{Kind: "handback", Epoch: s.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-d.observeEntered:
+	case <-ctx.Done():
+		t.Fatalf("handback Observe did not start: %v", ctx.Err())
+	}
+
+	if err := run.Send(ctx, Control{Kind: "takeover", Epoch: s.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	var fenced workflow.State
+	for {
+		fenced = run.Snapshot()
+		if fenced.Epoch > s.Epoch {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("takeover did not advance epoch past %d: %+v", s.Epoch, fenced)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	// Let the superseded Observe finish with a nil error; it must not flip
+	// ControllerHuman back to ControllerAutomation or finish the intervention.
+	close(d.releaseObserve)
+	select {
+	case <-d.observeReturned:
+	case <-ctx.Done():
+		t.Fatalf("Observe did not return: %v", ctx.Err())
+	}
+	// Send a second takeover at the fenced epoch to synchronize with the main
+	// loop after the stale worker result has been queued/processed.
+	if err := run.Send(ctx, Control{Kind: "takeover", Epoch: fenced.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := run.Controller(); got != ControllerHuman {
+		t.Fatalf("controller=%s after superseded Observe returned, want %s", got, ControllerHuman)
+	}
+	interventions := run.Interventions()
+	if len(interventions) == 0 || interventions[len(interventions)-1].Status != InterventionRequested || interventions[len(interventions)-1].Controller != ControllerHuman {
+		t.Fatalf("interventions=%+v, want active InterventionRequested with ControllerHuman", interventions)
+	}
+	d.gateMu.Lock()
+	resumeCalls := d.resumeCalls
+	d.gateMu.Unlock()
+	if resumeCalls != 0 {
+		t.Fatalf("superseded handback called Desktop.Resume %d times", resumeCalls)
+	}
+
+	// A fresh resume at the current epoch should now commit and return control.
+	if err := run.Send(ctx, Control{Kind: "resume", Epoch: fenced.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.State.Phase != workflow.Completed {
+		t.Fatalf("%+v %v", result.State, err)
+	}
+	if got := run.Controller(); got != ControllerAutomation {
+		t.Fatalf("controller=%s after resume commit, want %s", got, ControllerAutomation)
+	}
+	interventions = run.Interventions()
+	if len(interventions) == 0 || interventions[len(interventions)-1].Status != InterventionReturned {
+		t.Fatalf("interventions=%+v, want InterventionReturned", interventions)
+	}
+}
+
+// If Observe succeeds during resume/handback but Desktop.Resume fails, the run
+// must retain ControllerHuman and abandon the intervention instead of marking
+// it returned.
+func TestFailedResumeRetainsHumanControllerAndAbandonsIntervention(t *testing.T) {
+	opts, base := runFixture(t, false)
+	base.observation.Nodes = []Node{} // force resolve failure -> pause
+	resumeErr := errors.New("broker resume failed")
+	d := &interventionResumeDesktop{
+		testDesktop: base,
+		resumeErr:   resumeErr,
+	}
+	opts.Desktop = d
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := waitPhase(t, ctx, run, workflow.Paused)
+	if err := run.Send(ctx, Control{Kind: "takeover", Epoch: s.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	for run.Controller() != ControllerHuman {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("controller=%s: %v", run.Controller(), ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	if err := run.Send(ctx, Control{Kind: "resume", Epoch: s.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if !errors.Is(err, resumeErr) {
+		t.Fatalf("Wait error = %v, want %v (state=%+v)", err, resumeErr, result.State)
+	}
+	if result.State.Phase != workflow.Failed {
+		t.Fatalf("phase=%s, want Failed", result.State.Phase)
+	}
+	if got := run.Controller(); got != ControllerHuman {
+		t.Fatalf("controller=%s after failed Desktop.Resume, want %s", got, ControllerHuman)
+	}
+	interventions := run.Interventions()
+	if len(interventions) != 1 {
+		t.Fatalf("interventions=%+v, want 1 intervention", interventions)
+	}
+	if interventions[0].Status != InterventionAbandoned {
+		t.Fatalf("intervention status=%s, want %s", interventions[0].Status, InterventionAbandoned)
+	}
+	if interventions[0].Controller != ControllerHuman {
+		t.Fatalf("intervention controller=%s, want %s", interventions[0].Controller, ControllerHuman)
 	}
 }

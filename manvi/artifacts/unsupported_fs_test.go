@@ -3,6 +3,7 @@ package artifacts
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -262,5 +263,86 @@ func TestAnEntryThatCouldNotBeReadIsNotCalledUnverified(t *testing.T) {
 		if !errors.Is(err, cause) || !strings.Contains(err.Error(), "could not verify that") || strings.Contains(err.Error(), "could not read") {
 			t.Errorf("Get with %v = %v; want could-not-verify, keeping the cause", cause, err)
 		}
+	}
+}
+
+// An error matching both treefile.ErrRefused and fs.ErrNotExist must always
+// fail closed in notFoundOr, readArtifact (sidecar), Store.Get, and Store.List,
+// while ordinary missing files still return ErrNotFound / revision 0.
+func TestJoinedRefusedAndErrNotExistFailsClosed(t *testing.T) {
+	s := storeWith(t, "a.md", "b.md")
+	joined := errors.Join(treefile.ErrRefused, fs.ErrNotExist)
+
+	// notFoundOr must not convert a refusal into ErrNotFound.
+	if err := notFoundOr("a.md", joined); errors.Is(err, ErrNotFound) || !errors.Is(err, treefile.ErrRefused) {
+		t.Fatalf("notFoundOr(joined) = %v; want ErrRefused, not ErrNotFound", err)
+	}
+
+	savedRead, savedCheck := readTree, checkTree
+	t.Cleanup(func() { readTree, checkTree = savedRead, savedCheck })
+
+	// Get with refused content fails closed with ErrRefused, never ErrNotFound.
+	readTree = func(root *os.Root, rel string, o treefile.ReadOptions) ([]byte, error) {
+		if rel == "a.md" {
+			return nil, joined
+		}
+		return savedRead(root, rel, o)
+	}
+	if _, err := s.Get("a.md"); !errors.Is(err, treefile.ErrRefused) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get(refused content) = %v; want ErrRefused, not ErrNotFound", err)
+	}
+
+	// Get with refused sidecar fails closed with unreadable metadata, never revision 0.
+	readTree = func(root *os.Root, rel string, o treefile.ReadOptions) ([]byte, error) {
+		if rel == "a.md"+metaSuffix {
+			return nil, joined
+		}
+		return savedRead(root, rel, o)
+	}
+	if art, err := s.Get("a.md"); err == nil || !errors.Is(err, treefile.ErrRefused) || !strings.Contains(err.Error(), "metadata") {
+		t.Fatalf("Get(refused sidecar) = %+v, %v; want unreadable metadata with ErrRefused", art, err)
+	}
+
+	// List with refused content records the entry in *PartialListError instead of dropping it.
+	readTree = savedRead
+	checkTree = func(root *os.Root, rel string, o treefile.ReadOptions) error {
+		if rel == "a.md" {
+			return joined
+		}
+		return savedCheck(root, rel, o)
+	}
+	arts, err := s.List()
+	var partial *PartialListError
+	if len(arts) != 1 || arts[0].Name != "b.md" || !errors.As(err, &partial) ||
+		len(partial.Skipped) != 1 || partial.Skipped[0].Name != "a.md" || !errors.Is(partial.Skipped[0].Err, treefile.ErrRefused) {
+		t.Fatalf("List(refused content) = %v, %v; want b.md and a.md skipped with ErrRefused", arts, err)
+	}
+
+	// List with refused sidecar also records the entry in *PartialListError.
+	checkTree = savedCheck
+	readTree = func(root *os.Root, rel string, o treefile.ReadOptions) ([]byte, error) {
+		if rel == "a.md"+metaSuffix {
+			return nil, joined
+		}
+		return savedRead(root, rel, o)
+	}
+	arts, err = s.List()
+	partial = nil
+	if len(arts) != 1 || arts[0].Name != "b.md" || !errors.As(err, &partial) ||
+		len(partial.Skipped) != 1 || partial.Skipped[0].Name != "a.md" || !errors.Is(partial.Skipped[0].Err, treefile.ErrRefused) {
+		t.Fatalf("List(refused sidecar) = %v, %v; want b.md and a.md skipped with ErrRefused", arts, err)
+	}
+
+	// Ordinary missing files still return ErrNotFound and missing sidecars still yield revision 0.
+	readTree, checkTree = savedRead, savedCheck
+	if _, err := s.Get("missing.md"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get(missing.md) = %v; want ErrNotFound", err)
+	}
+	if err := os.Remove(filepath.Join(s.dir, "b.md"+metaSuffix)); err != nil {
+		t.Fatal(err)
+	}
+	art, err := s.Get("b.md")
+	if err != nil || art.Revision != 0 {
+		t.Fatalf("Get(missing sidecar) = %+v, %v; want revision 0 and nil error", art, err)
 	}
 }

@@ -39,15 +39,15 @@ func TestParseTUIArgs(t *testing.T) {
 	}
 }
 
-func TestIsTUIFlag(t *testing.T) {
-	for _, flag := range []string{"--prompt", "-p", "--resume", "--prompt=hi", "-p=hi", "--resume=abc"} {
-		if !isTUIFlag(flag) {
-			t.Errorf("expected isTUIFlag(%q) to be true", flag)
+func TestIsLeadingTUIFlag(t *testing.T) {
+	for _, flag := range []string{"--prompt", "-p", "--resume", "--prompt=hi", "-p=hi", "--resume=abc", "--permission-mode", "--mode=plan"} {
+		if !isLeadingTUIFlag(flag) {
+			t.Errorf("expected isLeadingTUIFlag(%q) to be true", flag)
 		}
 	}
 	for _, nonFlag := range []string{"tui", "run", "use", "--help", "--version"} {
-		if isTUIFlag(nonFlag) {
-			t.Errorf("expected isTUIFlag(%q) to be false", nonFlag)
+		if isLeadingTUIFlag(nonFlag) {
+			t.Errorf("expected isLeadingTUIFlag(%q) to be false", nonFlag)
 		}
 	}
 }
@@ -74,9 +74,6 @@ func TestUseBedrockWritesConfigAndReportsJSON(t *testing.T) {
 	}
 	if status.Provider != bedrock.Name {
 		t.Fatalf("expected provider %q, got %q", bedrock.Name, status.Provider)
-	}
-	if status.Bedrock == nil {
-		t.Fatalf("expected Bedrock status block in JSON, got nil")
 	}
 	if status.Bedrock.Region != "us-west-2" {
 		t.Fatalf("expected region us-west-2, got %q", status.Bedrock.Region)

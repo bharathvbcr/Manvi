@@ -62,6 +62,12 @@ const (
 	// descendant may keep the stdout pipe open after the process is gone.
 	claudeProbeTimeout   = 10 * time.Second
 	claudeProbeWaitDelay = 2 * time.Second
+
+	// Safe defaults and hard upper bounds for managed Claude CLI execution caps.
+	DefaultClaudeMaxTurns     = 50
+	MaxClaudeTurnsBound       = 200
+	DefaultClaudeMaxBudgetUSD = 10.0
+	MaxClaudeBudgetUSDBound   = 100.0
 )
 
 type claudePending struct {
@@ -241,7 +247,11 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	if err != nil {
 		return nil, beforeStart(err)
 	}
-	args := argv(mode, session)
+	maxTurns, maxBudgetUSD, err := resolveClaudeCaps(options.MaxTurns, options.MaxBudgetUSD)
+	if err != nil {
+		return nil, beforeStart(err)
+	}
+	args := applyClaudeCapArgs(argv(mode, session), maxTurns, maxBudgetUSD)
 	if opaque(options.Resume) {
 		// argv is claudeArgs for a real launch. Swap its session flag here so
 		// claudeArgs itself stays the new-session line every other test pins.
@@ -256,6 +266,12 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 			return nil, beforeStart(mcpErr)
 		}
 		args = append(args, "--mcp-config", mcpConfig)
+	}
+	if options.MaxTurns > 0 {
+		args = append(args, "--max-turns", strconv.Itoa(options.MaxTurns))
+	}
+	if options.MaxBudgetUSD > 0 {
+		args = append(args, "--max-budget-usd", strconv.FormatFloat(options.MaxBudgetUSD, 'f', -1, 64))
 	}
 	// Only the servers Manvi attached, always (owner decision, 2026-11-19).
 	// --setting-sources user keeps the operator's user settings, and with them
@@ -273,7 +289,7 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	if isoErr != nil {
 		return nil, beforeStart(isoErr)
 	}
-	wire, err := startConnectionOverrides(ctx, program, args, cwd, childenv.Inherit(), seatOverrides, validateClaudeFrame)
+	wire, err := startConnectionOverrides(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), options.ExtraEnv), seatOverrides, validateClaudeFrame)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +330,82 @@ func claudeArgs(mode, session string) []string {
 		"--permission-prompt-tool", "stdio",
 		"--setting-sources", "user",
 		"--session-id", session,
+		"--max-turns", strconv.Itoa(DefaultClaudeMaxTurns),
+		"--max-budget-usd", fmt.Sprintf("%.2f", DefaultClaudeMaxBudgetUSD),
 	}
+}
+
+// resolveClaudeCaps validates user-provided turn and dollar overrides against
+// hard upper bounds, substituting safe defaults when an override is zero.
+func resolveClaudeCaps(maxTurns int, maxBudgetUSD float64) (int, float64, error) {
+	turns := maxTurns
+	if turns == 0 {
+		turns = DefaultClaudeMaxTurns
+	}
+	if turns < 0 || turns > MaxClaudeTurnsBound {
+		return 0, 0, fmt.Errorf("managed Claude max_turns %d out of bounds (1..=%d)", maxTurns, MaxClaudeTurnsBound)
+	}
+	budget := maxBudgetUSD
+	if budget == 0 {
+		budget = DefaultClaudeMaxBudgetUSD
+	}
+	if math.IsNaN(budget) || math.IsInf(budget, 0) || budget < 0 || budget > MaxClaudeBudgetUSDBound {
+		return 0, 0, fmt.Errorf("managed Claude max_budget_usd %v out of bounds (0..=%.2f]", maxBudgetUSD, MaxClaudeBudgetUSDBound)
+	}
+	return turns, budget, nil
+}
+
+// applyClaudeCapArgs ensures --max-turns and --max-budget-usd are present in
+// args, replacing existing flag values in place when already present or
+// inserting them before any `--` separator otherwise.
+func applyClaudeCapArgs(args []string, maxTurns int, maxBudgetUSD float64) []string {
+	turnsVal := strconv.Itoa(maxTurns)
+	budgetVal := fmt.Sprintf("%.2f", maxBudgetUSD)
+	out := append([]string(nil), args...)
+
+	hasTurns := false
+	hasBudget := false
+	for i := 0; i < len(out)-1; i++ {
+		switch out[i] {
+		case "--max-turns":
+			out[i+1] = turnsVal
+			hasTurns = true
+			i++
+		case "--max-budget-usd":
+			out[i+1] = budgetVal
+			hasBudget = true
+			i++
+		}
+	}
+
+	var extra []string
+	if !hasTurns {
+		extra = append(extra, "--max-turns", turnsVal)
+	}
+	if !hasBudget {
+		extra = append(extra, "--max-budget-usd", budgetVal)
+	}
+	if len(extra) == 0 {
+		return out
+	}
+	if sep := slices.Index(out, "--"); sep >= 0 {
+		inserted := make([]string, 0, len(out)+len(extra))
+		inserted = append(inserted, out[:sep]...)
+		inserted = append(inserted, extra...)
+		inserted = append(inserted, out[sep:]...)
+		return inserted
+	}
+	return append(out, extra...)
+}
+
+// claudeArgsWithCaps builds the managed Claude CLI args with validated turn
+// and budget caps.
+func claudeArgsWithCaps(mode, session string, maxTurns int, maxBudgetUSD float64) ([]string, error) {
+	turns, budget, err := resolveClaudeCaps(maxTurns, maxBudgetUSD)
+	if err != nil {
+		return nil, err
+	}
+	return applyClaudeCapArgs(claudeArgs(mode, session), turns, budget), nil
 }
 
 func claudeMcpConfigJSON(servers []McpServer) (string, error) {
@@ -409,22 +500,25 @@ func (s *Claude) Close() (Exit, error) {
 // claudeFrame is the envelope plus the fields this adapter reads. Bodies that
 // vary per type (`message`, `request`) stay raw and are decoded where used.
 type claudeFrame struct {
-	Type      string          `json:"type"`
-	Subtype   string          `json:"subtype"`
-	SessionID string          `json:"session_id"`
-	UUID      string          `json:"uuid"`
-	Cwd       string          `json:"cwd"`
-	Model     string          `json:"model"`
-	Mode      string          `json:"permissionMode"`
-	ToolName  string          `json:"tool_name"`
-	Version   string          `json:"claude_code_version"`
-	Message   json.RawMessage `json:"message"`
-	RequestID string          `json:"request_id"`
-	Request   json.RawMessage `json:"request"`
-	Response  json.RawMessage `json:"response"`
-	IsError   bool            `json:"is_error"`
-	Result    string          `json:"result"`
-	Terminal  string          `json:"terminal_reason"`
+	Type         string          `json:"type"`
+	Subtype      string          `json:"subtype"`
+	SessionID    string          `json:"session_id"`
+	UUID         string          `json:"uuid"`
+	Cwd          string          `json:"cwd"`
+	Model        string          `json:"model"`
+	Mode         string          `json:"permissionMode"`
+	ToolName     string          `json:"tool_name"`
+	Version      string          `json:"claude_code_version"`
+	Message      json.RawMessage `json:"message"`
+	RequestID    string          `json:"request_id"`
+	Request      json.RawMessage `json:"request"`
+	Response     json.RawMessage `json:"response"`
+	IsError      bool            `json:"is_error"`
+	Result       string          `json:"result"`
+	Terminal     string          `json:"terminal_reason"`
+	TotalCostUSD float64         `json:"total_cost_usd"`
+	CostUSD      float64         `json:"cost_usd"`
+	NumTurns     int             `json:"num_turns"`
 }
 
 func decodeClaude(raw []byte) (claudeFrame, error) {
@@ -930,7 +1024,17 @@ func (s *Claude) result(f claudeFrame) (Event, bool, error) {
 	if status != "completed" || !s.sawText {
 		text = f.Result
 	}
-	return leadWith(&s.deferred, append(s.withdrawPending(), Event{Status: status, Text: text})), true, nil
+	costUSD := f.TotalCostUSD
+	if costUSD <= 0 && f.CostUSD > 0 {
+		costUSD = f.CostUSD
+	}
+	truncatedBySteps := f.Subtype == "error_max_turns" || f.Terminal == "max_turns"
+	return leadWith(&s.deferred, append(s.withdrawPending(), Event{
+		Status:           status,
+		Text:             text,
+		CostUSD:          costUSD,
+		TruncatedBySteps: truncatedBySteps,
+	})), true, nil
 }
 
 // withdrawPending forgets every unanswered permission and returns one

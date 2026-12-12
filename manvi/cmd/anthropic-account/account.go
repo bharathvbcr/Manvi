@@ -113,6 +113,12 @@ var nonAnthropicProviderEnvAllowlist = []string{
 	"GROK_API_KEY",
 	"LOCAL_API_KEY",
 	"OPENAI_API_KEY",
+	"MANVI_LABS_SESSION_TOKEN",
+	"AWS_BEARER_TOKEN_BEDROCK",
+	"AWS_ACCESS_KEY_ID",
+	"AWS_SECRET_ACCESS_KEY",
+	"AWS_SESSION_TOKEN",
+	"AWS_PROFILE",
 }
 
 // execBaseEnv returns base with any set non-Anthropic provider credentials from

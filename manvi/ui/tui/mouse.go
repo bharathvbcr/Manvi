@@ -15,6 +15,10 @@ func (a *App) scroll(t ActionScroll) []Effect {
 		a.overlay.Move(sign(t.Delta))
 		return nil
 	}
+	if a.inspectorModalOpen() {
+		a.Current().Inspector.ScrollBy(t.Delta)
+		return nil
+	}
 	if a.mode == ModeDashboard {
 		a.dashboard.Move(sign(t.Delta), len(a.views))
 		return nil
@@ -25,12 +29,16 @@ func (a *App) scroll(t ActionScroll) []Effect {
 	}
 	if card := v.Approval(); card != nil {
 		// The card is modal for the wheel exactly as it is for keys and
-		// clicks: a notch moves the highlight between options, and the
-		// transcript behind an unanswered question does not scroll. A notch
-		// is input like any other, so until the card is ready for one it is
-		// dropped and restarts the quiet period; it never opens the gate.
+		// clicks: a notch over an overflowing body scrolls the card body, and
+		// otherwise moves the highlight between options. A notch is input like
+		// any other, so until the card is ready for one it is dropped and
+		// restarts the quiet period; it never opens the gate.
 		if card.wheel() {
-			card.Next(sign(t.Delta))
+			if card.bodyRect.Contains(t.X, t.Y) && card.bodyTotal > card.bodyViewH {
+				card.ScrollBody(t.Delta)
+			} else {
+				card.Next(sign(t.Delta))
+			}
 		}
 		return nil
 	}
@@ -101,6 +109,29 @@ func (a *App) click(t ActionClick) []Effect {
 			return a.accept()
 		}
 		o.MoveTo(idx)
+		return nil
+	}
+
+	if a.inspectorModalOpen() {
+		// The modal Inspector is topmost: a click inside it belongs to it, a
+		// left click outside dismisses it, and nothing reaches the session
+		// underneath.
+		v := a.Current()
+		if !a.overlayRect.Contains(t.X, t.Y) {
+			if t.Button == 1 {
+				v.Inspector.Open = false
+				if v.Focus == CtxInspector {
+					v.Focus = CtxPrompt
+				}
+			}
+			return nil
+		}
+		if t.Button == 1 && v.Inspector.Contains(t.X, t.Y) {
+			if label, text := v.Inspector.Click(t.X, t.Y, v); text != "" {
+				a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
+				return []Effect{EffectCopy{Text: text}}
+			}
+		}
 		return nil
 	}
 

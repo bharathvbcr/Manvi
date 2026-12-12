@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -190,7 +191,8 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 			// when the session it would resume from was never written. It was
 			// added as a status without being wired in here.
 			if err == nil || errors.Is(err, errTruncated) ||
-				errors.Is(err, errOutputCap) || errors.Is(err, errNoAnswer) {
+				errors.Is(err, errOutputCap) || errors.Is(err, errNoAnswer) ||
+				errors.Is(err, errMalformedExhausted) {
 				err = saveErr
 			}
 		}
@@ -282,20 +284,33 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	}()
 
 	coreOnly := coreToolsOnly(reg, provider.Name())
-	dynamic := dynamicToolsEnabled(reg, provider.Name())
-	if dynamic {
-		pipeline.EnableDynamic()
+	if notice := coreOnlyOverridesDynamicNotice(reg, provider.Name()); notice != "" {
+		_, _ = fmt.Fprintf(notes, "manvi: %s\n", notice)
 	}
+	// The base pipeline stays the static template: it only carries what a
+	// resumed session activated before and the activation logger every turn
+	// registry projected from it inherits.
+	replayToolActivations(log, pipeline)
+	attachToolActivationLogger(log, pipeline)
 	// Read once, under the lock, before either the prompt or the runner needs
-	// it. Two lookups would be two chances to see different state.
+	// it. Two lookups would be two chances to see different state. Looked up on
+	// the base pipeline, which is the key rememberHarness recorded.
 	subRunner, caps := harnessFor(pipeline)
+	surface := buildTurnSurface(pipeline, coreOnly, dynamicToolsEnabled(reg, provider.Name()), nil)
+	turnTools := surface.tools
+	dynamic := surface.dynamic
+	if dynamic {
+		prepareSessionTools(reg, log, turnTools, provider.Name())
+	}
 	promptOpts := PromptOptions{
-		Provider:         provider.Name(),
-		TaskToolsOffered: taskToolsOffered(pipeline, coreOnly),
-		BatchOffered:     batchToolOffered(pipeline, coreOnly),
-		DynamicTools:     dynamic,
-		ActiveGroups:     pipeline.ActiveGroups(),
-		CodeMapAvailable: codeMapAvailable(caps, pipeline, dynamic, coreOnly),
+		Provider:             provider.Name(),
+		TaskToolsOffered:     taskToolsOffered(turnTools, coreOnly),
+		BatchOffered:         batchToolOffered(turnTools, coreOnly),
+		ArtifactToolsOffered: artifactToolsOffered(turnTools, coreOnly),
+		SubagentToolsOffered: subagentToolsOffered(turnTools, coreOnly),
+		DynamicTools:         dynamic,
+		ActiveGroups:         turnTools.ActiveGroups(),
+		CodeMapAvailable:     codeMapAvailable(caps, turnTools, dynamic, coreOnly),
 		// No first-party fetch exists here, so this is false on any harness
 		// without an MCP server attached — and the prompt then says nothing
 		// about checking documentation rather than instructing work whose only
@@ -306,7 +321,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	}
 	var turn turnState
 	spec := resolveTurnInputs(ctx, reg, turnInputs{
-		skills: native, repoRead: native.RepoReader, root: native.Root(), roles: native.Roles(), pipeline: pipeline,
+		skills: native, repoRead: native.RepoReader, root: native.Root(), roles: native.Roles(), pipeline: turnTools,
 	}, &turn, &promptOpts)
 	systemPrompt, promptReport, promptFaults := assemblePromptReported(reg, promptOpts)
 	for _, fault := range promptFaults {
@@ -328,7 +343,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// wide; see the floor predicate in subagent.go.
 	meter := &subAgentMeter{}
 	if runner := subRunner; runner != nil {
-		cfg := env.subAgentConfig(reg, pipeline, native, meter, coreOnly)
+		cfg := env.subAgentConfig(reg, turnTools, native, meter, coreOnly)
 		cfg.systemPrompt = systemPrompt
 		cfg.sink = sink
 		runner.attach(cfg)
@@ -339,8 +354,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		chatOnly: opts.chatOnly,
 		check: &sensor{
 			native: native, log: log, flags: reg,
-			runner:  subRunner,
-			roles:   native.Roles(),
+			policy:  postTurnPolicyFromSpec(spec.PostTurn, reg),
 			command: operatorVerifyCommand(),
 		},
 	}, turnDeps{
@@ -349,14 +363,26 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(reg),
-		serialLookups:   serialLookupMode(reg),
-		log:             log, tools: pipeline,
+		log:             log, tools: turnTools,
 	})
 	if err != nil {
 		return err
 	}
 
-	outcome, err := loop.Run(ctx, llm.Message{
+	runCtx := transport.WithRetryObserver(ctx, func(_ context.Context, info transport.RetryInfo) {
+		sink.Emit(ui.Event{
+			Kind:        ui.KindStatus,
+			At:          time.Now().UTC(),
+			Phase:       "retrying",
+			Attempt:     info.Attempt,
+			MaxAttempts: info.MaxAttempts,
+			HTTPStatus:  info.Status,
+			WaitMillis:  info.Delay.Milliseconds(),
+			Text:        fmt.Sprintf("retrying (attempt %d/%d)", info.Attempt, info.MaxAttempts),
+		})
+	})
+
+	outcome, err := loop.Run(runCtx, llm.Message{
 		Role:    llm.RoleUser,
 		Content: userContent(opts.prompt, opts.images),
 	})
@@ -491,6 +517,9 @@ func outcomeStatus(outcome agent.Outcome) error {
 	if outcome.TruncatedBySteps {
 		return errTruncated
 	}
+	if outcome.MalformedExhausted {
+		return errMalformedExhausted
+	}
 	// Last of the three, because the other two say something more specific
 	// about the same failure. On its own it means the turn simply stopped
 	// having anything to say, which a caller must not read as success.
@@ -563,6 +592,10 @@ var errNoAnswer = errors.New("the turn ended without an answer")
 // usually right for a dropped connection and usually wrong for a refusal, and
 // the notice on stderr names which of the two it was.
 var errUnfinished = errors.New("the turn ended without finishing")
+
+// errMalformedExhausted is the sentinel returned when the turn stopped after
+// hitting the consecutive malformed tool-call retry limit.
+var errMalformedExhausted = errors.New("the turn stopped after repeated malformed tool calls")
 
 // openSession returns the id and the log this run appends to.
 //

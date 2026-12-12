@@ -68,6 +68,18 @@ type CallEvidence struct {
 	Stop StopReason
 }
 
+// HitOutputCap reports whether a response ran to the end of its output budget:
+// the wire said so with StopMaxTokens, or the output token count reached the
+// bound the request carried. The second test is for servers that report a normal
+// stop at the cap (local OpenAI-compatible servers do). A zero or negative
+// maxTokensApplied means no bound is known, so the stop reason stands alone.
+func HitOutputCap(stop StopReason, outputTokens, maxTokensApplied int) bool {
+	if stop == StopMaxTokens {
+		return true
+	}
+	return maxTokensApplied > 0 && outputTokens >= maxTokensApplied
+}
+
 // CallSettlement is the verdict and what to do with it.
 type CallSettlement struct {
 	Verdict CallVerdict
@@ -188,16 +200,16 @@ func TruncateForMessage(s string) string {
 }
 
 // RefuseDuplicateIDs is the response-level half of the rule. Two calls in one
-// response that would both dispatch under the same non-empty id leave the
-// results answering them ambiguous, and the next request is rejected; neither
-// dispatches, and both become CallUnusable so both are reported. ids and
-// settled are parallel, one entry per call in stream order. Calls that were
-// not going to dispatch anyway (cut, unusable) do not count: a whole call and
-// a cut call may legitimately share an id.
+// response that share the same non-empty id leave the results answering them
+// ambiguous, and the next request is rejected; every CallComplete call sharing
+// a non-empty id with any other call in the same response becomes CallUnusable
+// so it is reported rather than dispatched. ids and settled are parallel, one
+// entry per call in stream order. Existing CallUnusable or CallCutByLimit
+// verdicts and reasons on sibling calls are preserved.
 func RefuseDuplicateIDs(ids []CallID, settled []CallSettlement) {
 	count := make(map[CallID]int, len(ids))
-	for i, id := range ids {
-		if id != "" && settled[i].Verdict == CallComplete {
+	for _, id := range ids {
+		if id != "" {
 			count[id]++
 		}
 	}

@@ -39,10 +39,10 @@ import (
 const useUsage = `usage:
   manvi use                      Show which one Manvi runs on, and what each mode would use
   manvi use cloud [--model ID]   Run on Claude through the Anthropic API; --model sets the main tier
-  manvi use bedrock [--model ID] [--region REGION]
-                                 Run on Claude through Amazon Bedrock Runtime
   manvi use local [--base-url URL] [--model ID]
                                  Run on a local model server ('manvi local' finds them)
+  manvi use bedrock [--region REGION] [--model ID]
+                                 Run on Amazon Bedrock Runtime
   manvi use --json               The same status as JSON, for a host
 
   ('manvi global' is an alias for 'manvi use')`
@@ -82,12 +82,12 @@ type useStatus struct {
 	// Model is the model this mode runs, and ModelFrom the layer that supplied
 	// it: default, config, env or flag. An empty local Model is not an error:
 	// the run asks the server what it serves.
-	Model     string      `json:"model"`
-	ModelFrom string      `json:"model_from"`
-	Local     useLocal    `json:"local"`
-	Cloud     useCloud    `json:"cloud"`
-	Bedrock   *useBedrock `json:"bedrock,omitempty"`
-	Warnings  []string    `json:"warnings"`
+	Model     string     `json:"model"`
+	ModelFrom string     `json:"model_from"`
+	Local     useLocal   `json:"local"`
+	Cloud     useCloud   `json:"cloud"`
+	Bedrock   useBedrock `json:"bedrock"`
+	Warnings  []string   `json:"warnings"`
 }
 
 type useLocal struct {
@@ -134,9 +134,9 @@ func applyUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() 
 	fs := flag.NewFlagSet("use", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "print the status as JSON")
-	model := fs.String("model", "", "the model: the main tier for cloud, llm.bedrock.model for bedrock, llm.local.model for local")
+	model := fs.String("model", "", "the model: the main tier for cloud, llm.local.model for local, llm.bedrock.model for bedrock")
 	baseURL := fs.String("base-url", "", "the local server's base URL (local only)")
-	region := fs.String("region", "", "the AWS region for Amazon Bedrock (bedrock only)")
+	region := fs.String("region", "", "the AWS region (bedrock only)")
 	// The mode may come before or after the flags.
 	var mode string
 	rest := args
@@ -164,10 +164,10 @@ func applyUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() 
 		return nil, err
 	}
 	if mode != "" && mode != modeCloud && mode != modeLocal && mode != modeBedrock {
-		return nil, fmt.Errorf("manvi use: %q is not a mode; use 'cloud', 'bedrock' or 'local'\n\n%s", mode, useUsage)
+		return nil, fmt.Errorf("manvi use: %q is not a mode; use 'cloud', 'local', or 'bedrock'\n\n%s", mode, useUsage)
 	}
 	if (given["model"] || given["base-url"] || given["region"]) && mode == "" {
-		return nil, fmt.Errorf("manvi use: --model, --base-url and --region go with 'cloud', 'bedrock' or 'local'\n\n%s", useUsage)
+		return nil, fmt.Errorf("manvi use: --model, --base-url, and --region go with 'cloud', 'local', or 'bedrock'\n\n%s", useUsage)
 	}
 	if given["base-url"] && mode != modeLocal {
 		return nil, fmt.Errorf("manvi use: --base-url goes with 'manvi use local'\n\n%s", useUsage)
@@ -232,7 +232,7 @@ func useChange(mode, model, baseURL, region string, given map[string]bool) ([]co
 			pairs = append(pairs, configPair{tierModelKey(agents.TierMain), model})
 		case modeBedrock:
 			if err := checkLocalModelID(model); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("bedrock model id: %w", err)
 			}
 			pairs = append(pairs, configPair{bedrockModelKey, model})
 		default:
@@ -250,7 +250,7 @@ func useChange(mode, model, baseURL, region string, given map[string]bool) ([]co
 	}
 	if given["region"] {
 		region = strings.TrimSpace(region)
-		if err := checkAWSRegion(region); err != nil {
+		if err := checkBedrockRegion(region); err != nil {
 			return nil, err
 		}
 		pairs = append(pairs, configPair{bedrockRegionKey, region})
@@ -258,14 +258,13 @@ func useChange(mode, model, baseURL, region string, given map[string]bool) ([]co
 	return pairs, nil
 }
 
-// checkAWSRegion validates an AWS region identifier like "us-east-1".
-func checkAWSRegion(region string) error {
+func checkBedrockRegion(region string) error {
 	if region == "" || len(region) > 64 {
-		return fmt.Errorf("AWS region must be 1 to 64 characters")
+		return fmt.Errorf("the AWS region must be 1 to 64 bytes")
 	}
 	for _, r := range region {
 		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
-			return fmt.Errorf("AWS region %q must contain only lowercase letters, digits, and hyphens", region)
+			return fmt.Errorf("the AWS region %q contains an invalid character", region)
 		}
 	}
 	return nil
@@ -326,27 +325,16 @@ func useStatusFor(reg *flags.Registry) useStatus {
 
 	bedrockRegion, bedrockRegionOrigin, _ := reg.String(bedrockRegionKey)
 	bedrockModel, bedrockModelOrigin, _ := reg.String(bedrockModelKey)
-	bedrockStatus := useBedrock{
+	s.Bedrock = useBedrock{
 		Region:     strings.TrimSpace(bedrockRegion),
 		RegionFrom: originName(bedrockRegionOrigin),
 		Model:      strings.TrimSpace(bedrockModel),
 		ModelFrom:  originName(bedrockModelOrigin),
 	}
-	if s.Mode == modeBedrock || bedrockRegionOrigin != flags.OriginDefault || bedrockModelOrigin != flags.OriginDefault {
-		s.Bedrock = &bedrockStatus
-	}
 
 	switch s.Mode {
 	case modeCloud:
 		s.Model, s.ModelFrom = s.Cloud.Model, s.Cloud.ModelFrom
-	case modeBedrock:
-		s.Model, s.ModelFrom = bedrockStatus.Model, bedrockStatus.ModelFrom
-		if s.Model == "" {
-			s.Model = bedrock.DefaultModel
-		}
-		if envModel != "" {
-			s.Model, s.ModelFrom = envModel, originName(flags.OriginEnv)
-		}
 	case modeLocal:
 		s.Model, s.ModelFrom = s.Local.Model, s.Local.ModelFrom
 		if envModel != "" {
@@ -354,6 +342,11 @@ func useStatusFor(reg *flags.Registry) useStatus {
 		}
 		if !transport.IsLoopbackURL(base) {
 			s.Warnings = append(s.Warnings, "the local base URL is not on this machine, so the local adapter will not send a request without a key for it (LOCAL_API_KEY)")
+		}
+	case modeBedrock:
+		s.Model, s.ModelFrom = s.Bedrock.Model, s.Bedrock.ModelFrom
+		if envModel != "" {
+			s.Model, s.ModelFrom = envModel, originName(flags.OriginEnv)
 		}
 	default:
 		s.ModelFrom = originName(flags.OriginDefault)
@@ -374,12 +367,12 @@ func useStatusFor(reg *flags.Registry) useStatus {
 	switch s.Mode {
 	case modeCloud:
 		shadow(tierModelKey(agents.TierMain), tierOrigin)
-	case modeBedrock:
-		shadow(bedrockRegionKey, bedrockRegionOrigin)
-		shadow(bedrockModelKey, bedrockModelOrigin)
 	case modeLocal:
 		shadow(flags.LLMLocalBaseURL, baseOrigin)
 		shadow(flags.LLMLocalModel, localOrigin)
+	case modeBedrock:
+		shadow(bedrockRegionKey, bedrockRegionOrigin)
+		shadow(bedrockModelKey, bedrockModelOrigin)
 	}
 	return s
 }
@@ -412,24 +405,16 @@ func printUseStatus(out io.Writer, s useStatus) error {
 	cloudFrom := humanConfigOrigin(s.Cloud.ModelFrom, tierModelKey(agents.TierMain), fromUser)
 	localBaseFrom := humanConfigOrigin(s.Local.BaseURLFrom, flags.LLMLocalBaseURL, fromUser)
 	localModelFrom := humanConfigOrigin(s.Local.ModelFrom, flags.LLMLocalModel, fromUser)
-	bedrockRegion := bedrock.DefaultRegion
-	bedrockRegionFrom := string(flags.OriginDefault)
-	bedrockModel := ""
-	bedrockModelFrom := string(flags.OriginDefault)
-	if s.Bedrock != nil {
-		bedrockRegion = s.Bedrock.Region
-		bedrockRegionFrom = humanConfigOrigin(s.Bedrock.RegionFrom, bedrockRegionKey, fromUser)
-		bedrockModel = s.Bedrock.Model
-		bedrockModelFrom = humanConfigOrigin(s.Bedrock.ModelFrom, bedrockModelKey, fromUser)
-	}
+	bedrockRegionFrom := humanConfigOrigin(s.Bedrock.RegionFrom, bedrockRegionKey, fromUser)
+	bedrockModelFrom := humanConfigOrigin(s.Bedrock.ModelFrom, bedrockModelKey, fromUser)
 	modelFrom := s.ModelFrom
 	switch s.Mode {
 	case modeCloud:
 		modelFrom = cloudFrom
-	case modeBedrock:
-		modelFrom = bedrockModelFrom
 	case modeLocal:
 		modelFrom = localModelFrom
+	case modeBedrock:
+		modelFrom = bedrockModelFrom
 	}
 
 	var b strings.Builder
@@ -444,21 +429,18 @@ func printUseStatus(out io.Writer, s useStatus) error {
 	if s.Model != "" {
 		fmt.Fprintf(&b, "model  %s (from %s)\n", s.Model, modelFrom)
 	}
-	fmt.Fprintf(&b, "cloud    main tier %s (from %s)\n", s.Cloud.Model, cloudFrom)
-	if bedrockModel == "" {
-		bedrockModel = bedrock.DefaultModel
-	}
-	fmt.Fprintf(&b, "bedrock  %s (from %s) · model %s (from %s)\n", bedrockRegion, bedrockRegionFrom, bedrockModel, bedrockModelFrom)
+	fmt.Fprintf(&b, "cloud  main tier %s (from %s)\n", s.Cloud.Model, cloudFrom)
 	local := s.Local.Model
 	if local == "" {
 		local = "whatever the server serves"
 	}
-	fmt.Fprintf(&b, "local    %s (from %s) · model %s (from %s)\n", s.Local.BaseURL, localBaseFrom, local, localModelFrom)
+	fmt.Fprintf(&b, "local  %s (from %s) · model %s (from %s)\n", s.Local.BaseURL, localBaseFrom, local, localModelFrom)
+	fmt.Fprintf(&b, "bedrock  %s (from %s) · model %s (from %s)\n", s.Bedrock.Region, bedrockRegionFrom, s.Bedrock.Model, bedrockModelFrom)
 	for _, w := range s.Warnings {
 		fmt.Fprintf(&b, "warning: %s\n", w)
 	}
 	if s.UserConfig != "" {
-		fmt.Fprintf(&b, "saved in %s; 'manvi use cloud', 'manvi use bedrock' or 'manvi use local' switches every app that runs manvi\n", s.UserConfig)
+		fmt.Fprintf(&b, "saved in %s; 'manvi use cloud', 'manvi use local', or 'manvi use bedrock' switches every app that runs manvi\n", s.UserConfig)
 	}
 	_, err := io.WriteString(out, b.String())
 	return err

@@ -3,6 +3,7 @@ package tui
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -42,5 +43,55 @@ func TestTheTranscriptDropsWireOnlyKinds(t *testing.T) {
 	s.Append(ui.Event{Kind: ui.KindNotice, Text: "hello"})
 	if s.Len() != 1 {
 		t.Errorf("a notice produced %d entries, want 1", s.Len())
+	}
+}
+
+func TestCompactionDiagnosticsUpdatePhaseAndActivityWithoutTranscriptLine(t *testing.T) {
+	for _, evType := range []string{"context/tool_result_compacted", "context/overflow"} {
+		t.Run(evType, func(t *testing.T) {
+			v := NewAgentView("t", "s")
+			v.SetBusy(true, "working")
+			stale := v.lastActivity.Add(-25 * time.Second)
+			v.lastActivity = stale
+
+			v.Apply(ui.Event{
+				Kind: ui.KindDiagnostic,
+				Type: evType,
+				Data: json.RawMessage(`{}`),
+			})
+
+			if v.Scroll.Len() != 0 {
+				t.Errorf("scrollback len = %d, want 0 for wire-only diagnostic", v.Scroll.Len())
+			}
+			if v.phase != phaseCompacting {
+				t.Errorf("phase = %q, want %q", v.phase, phaseCompacting)
+			}
+			if !v.lastActivity.After(stale) {
+				t.Errorf("lastActivity = %v, want refreshed after %v", v.lastActivity, stale)
+			}
+			if got := v.activity(); got != phaseCompacting {
+				t.Errorf("activity() = %q, want %q", got, phaseCompacting)
+			}
+		})
+	}
+
+	// Non-compaction diagnostics remain completely ignored.
+	v := NewAgentView("t", "s")
+	v.SetBusy(true, "working")
+	stale := v.lastActivity.Add(-25 * time.Second)
+	v.lastActivity = stale
+	v.Apply(ui.Event{
+		Kind: ui.KindDiagnostic,
+		Type: "system/prompt_assembled",
+		Data: json.RawMessage(`{}`),
+	})
+	if v.Scroll.Len() != 0 {
+		t.Errorf("scrollback len = %d, want 0", v.Scroll.Len())
+	}
+	if v.phase != phaseWorking {
+		t.Errorf("phase = %q, want %q", v.phase, phaseWorking)
+	}
+	if !v.lastActivity.Equal(stale) {
+		t.Errorf("lastActivity changed on non-compaction diagnostic: got %v, want %v", v.lastActivity, stale)
 	}
 }

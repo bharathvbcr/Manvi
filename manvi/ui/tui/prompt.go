@@ -41,7 +41,7 @@ type Prompt struct {
 
 	// killRing holds text removed by delete-word / delete-line operations.
 	killRing []string
-	// undoStack holds previous buffer snapshots for Ctrl+Z / undo.
+	// undoStack holds previous buffer snapshots for undo.
 	undoStack []undoSnapshot
 	// pastes tracks the collapsed paste chips of the text being composed, and
 	// their original text. It lives for one composition: Clear (and so Submit)
@@ -776,6 +776,9 @@ type Trigger struct {
 // slash is a path separator, and popping a command menu in the middle of
 // "src/main.go" is the behaviour that makes completion feel hostile.
 func (p *Prompt) ActiveTrigger() Trigger {
+	if p.cursor <= 0 || p.cursor > len(p.runes) {
+		return Trigger{}
+	}
 	if len(p.runes) > 0 && p.runes[0] == '/' {
 		upto := string(p.runes[1:p.cursor])
 		if !strings.ContainsAny(upto, " \n") {

@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -51,10 +52,11 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 	if !knownProvider(name) {
 		return nil, fmt.Errorf("unknown provider %q (%s)", name, strings.Join(providerNames(), ", "))
 	}
-	if _, err := resolver.Resolve(name); err != nil {
+	secret, err := resolver.Resolve(name)
+	if err != nil {
 		return nil, err
 	}
-	resolve := func() (credentials.Secret, error) { return resolver.Resolve(name) }
+	resolve := func() (credentials.Secret, error) { return secret, nil }
 
 	switch name {
 	case anthropic.Name:
@@ -68,19 +70,19 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		if err := applyWebSearch(adapter, reg); err != nil {
 			return nil, err
 		}
-		return meterAnthropic(ctx, adapter)
+		return meterHostedProvider(ctx, adapter)
 	case xai.Name:
 		base, _, err := reg.String(flags.LLMXAIBaseURL)
 		if err != nil {
 			return nil, err
 		}
-		return xai.New(base, resolve), nil
+		return meterHostedProvider(ctx, xai.New(base, resolve))
 	case gemini.Name:
 		base, _, err := reg.String(flags.LLMGeminiBaseURL)
 		if err != nil {
 			return nil, err
 		}
-		return gemini.New(base, resolve), nil
+		return meterHostedProvider(ctx, gemini.New(base, resolve))
 	case local.Name:
 		cfg, err := localConfig(reg)
 		if err != nil {
@@ -88,13 +90,23 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		}
 		var adapterCredential func() (credentials.Secret, error)
 		cfg.BaseURL, adapterCredential = resolveLocalEndpoint(ctx, reg, cfg.BaseURL, resolve, notes, preferredModel)
+		// Local models are explicitly zero-cost so USD caps never block them.
 		return local.New(cfg, adapterCredential), nil
+	case labs.Name:
+		socketPath := env(labs.SocketEnvVar, labs.DefaultSocketPath)
+		return labs.New(socketPath, resolve)
 	case bedrock.Name:
 		region, _, err := reg.String(bedrockRegionKey)
-		if err != nil {
-			return nil, err
+		if err != nil || strings.TrimSpace(region) == "" {
+			region = bedrock.DefaultRegion
 		}
-		return bedrock.New(bedrock.Config{Region: strings.TrimSpace(region)}, resolve), nil
+		// Metered like every hosted provider. The Bedrock adapter does not route its
+		// attempts through the transport admission gate, so under a spend cap or the
+		// host budget Authorizer budget.Provider refuses it (fail closed) instead of
+		// letting Bedrock spend bypass the ledger.
+		return meterHostedProvider(ctx, bedrock.New(bedrock.Config{
+			Region: strings.TrimSpace(region),
+		}, resolve))
 	default:
 		return nil, fmt.Errorf("unknown provider %q (%s)", name, strings.Join(providerNames(), ", "))
 	}
@@ -129,20 +141,6 @@ func buildTeamRegistry(ctx context.Context, reg *flags.Registry, resolver *crede
 		}
 		if err := registry.Register(p); err != nil {
 			return nil, err
-		}
-	}
-	if strings.TrimSpace(os.Getenv(envAnthropicBudget)) != "" {
-		var unmetered []string
-		for _, name := range registry.Names() {
-			if name != anthropic.Name {
-				unmetered = append(unmetered, name)
-			}
-		}
-		if len(unmetered) > 0 && notes != nil {
-			if _, err := fmt.Fprintf(notes, "manvi: %s caps anthropic spend only; children on %s are not metered by it\n",
-				envAnthropicBudget, strings.Join(unmetered, ", ")); err != nil {
-				return nil, err
-			}
 		}
 	}
 	var errs []error
@@ -192,7 +190,7 @@ func armAnthropicFallback(adapter *anthropic.Adapter, resolver *credentials.Reso
 	}
 	err = adapter.SetFallback(anthropic.Fallback{
 		Workspace: anthropicWorkspace(credentials.AnthropicFallback),
-		Resolve:   func() (credentials.Secret, error) { return resolver.Resolve(credentials.AnthropicFallback) },
+		Resolve:   func() (credentials.Secret, error) { return secret, nil },
 		OnFailover: func() {
 			if notes != nil {
 				_, _ = fmt.Fprintf(notes, "anthropic: the primary key's organisation is out of credit; "+
@@ -446,7 +444,7 @@ func knownProvider(name string) bool {
 
 // providerNames lists every provider this binary can construct.
 func providerNames() []string {
-	return []string{anthropic.Name, bedrock.Name, gemini.Name, local.Name, xai.Name}
+	return []string{anthropic.Name, bedrock.Name, gemini.Name, labs.Name, local.Name, xai.Name}
 }
 
 // probeModel names a model to send `manvi probe` at when the operator did not
@@ -459,10 +457,14 @@ func probeModel(name string) string {
 	switch name {
 	case anthropic.Name:
 		return "claude-haiku-5-5"
+	case bedrock.Name:
+		return bedrock.DefaultModel
 	case xai.Name:
 		return "grok-4.6"
 	case gemini.Name:
 		return "gemini-3.5-flash-lite"
+	case labs.Name:
+		return labs.ProbeModel
 	default:
 		return ""
 	}
@@ -481,8 +483,6 @@ const (
 	SourceEnv ModelSource = "MANVI_MODEL"
 	// SourceSetting is the provider's own standing configuration.
 	SourceSetting ModelSource = "llm.local.model"
-	// SourceBedrockSetting is llm.bedrock.model.
-	SourceBedrockSetting ModelSource = "llm.bedrock.model"
 	// SourceTierMain is the main tier of the operator's tier profile, which is
 	// the standing answer on anthropic.
 	SourceTierMain ModelSource = "llm.tier.main"
@@ -515,11 +515,14 @@ func resolveModelFor(ctx context.Context, name string, provider llm.Provider, re
 			return model, SourceTierMain, nil
 		}
 	}
+	if name == labs.Name {
+		return labs.DefaultModel, SourceSetting, nil
+	}
 	if name == bedrock.Name {
 		if m, _, err := reg.String(bedrockModelKey); err == nil && strings.TrimSpace(m) != "" {
-			return strings.TrimSpace(m), SourceBedrockSetting, nil
+			return strings.TrimSpace(m), ModelSource(bedrockModelKey), nil
 		}
-		return bedrock.DefaultModel, SourceBedrockSetting, nil
+		return bedrock.DefaultModel, ModelSource(bedrockModelKey), nil
 	}
 	if name == local.Name {
 		if m, _, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
@@ -580,6 +583,8 @@ func modelsFor(ctx context.Context, name string, provider llm.Provider) []string
 		models = xai.Models()
 	case gemini.Name:
 		models = gemini.Models()
+	case labs.Name:
+		models = labs.Models()
 	case local.Name:
 		if adapter, ok := provider.(*local.Adapter); ok {
 			served, err := adapter.Models(ctx)
@@ -854,6 +859,8 @@ func describeActiveModel(reg *flags.Registry, provider string) (model, origin st
 		if def, ok := agents.DefaultTierProfile()[agents.TierMain]; ok && def.Model != "" {
 			return def.Model, string(flags.OriginDefault)
 		}
+	case labs.Name:
+		return labs.DefaultModel, string(flags.OriginDefault)
 	case local.Name:
 		if m, orig, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
 			return strings.TrimSpace(m), string(orig)
@@ -931,6 +938,9 @@ func providerRows(reg *flags.Registry) []providerRow {
 		}
 		row := providerRow{name: status.Provider}
 		switch {
+		case status.Provider == labs.Name:
+			r := labsReadiness()
+			row.state, row.facts = r.State, []string{r.Detail}
 		case status.Provider == local.Name:
 			// The local provider's readiness is not a credential question. Its
 			// servers are on loopback and ignore authorisation, so a credential
@@ -1213,4 +1223,19 @@ func localReadinessOf(servers []local.Server, declared string, origin flags.Orig
 		return readiness{stateUnavailable, fmt.Sprintf("%d servers answered but none listed models (no models loaded, or a credential is needed); run 'manvi local'", len(servers))}
 	}
 	return readiness{stateReady, fmt.Sprintf("%d servers found, %d serving models; run 'manvi local'", len(servers), serving)}
+}
+
+// labsReadiness reports whether the VM-local metered Bedrock proxy Unix socket
+// is present and reachable. On a local laptop the socket is absent and labs-vm
+// reports as not set (sandboxed VM only).
+func labsReadiness() readiness {
+	raw := env(labs.SocketEnvVar, labs.DefaultSocketPath)
+	clean, err := labs.ValidateSocketPath(raw)
+	if err != nil {
+		return readiness{stateMisconfigured, err.Error()}
+	}
+	if err := labs.CheckSocketAvailable(clean); err != nil {
+		return readiness{stateNotSet, "sandboxed Labs VM only (" + clean + " absent)"}
+	}
+	return readiness{stateReady, "metered Bedrock proxy socket " + clean}
 }

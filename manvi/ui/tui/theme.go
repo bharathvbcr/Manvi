@@ -24,9 +24,11 @@ import (
 	"os"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui/brand"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/Manvi/manvi/ui/term"
 )
 
 // Theme is the semantic palette. Views name roles, never colours, so a
@@ -181,6 +183,13 @@ func NoColorTheme() Theme {
 
 // PickTheme resolves the theme from the environment and the colour profile.
 func PickTheme(profile render.Profile, unicode bool) Theme {
+	return PickThemeFor(profile, unicode, term.DetectLightBackground())
+}
+
+// PickThemeFor is PickTheme with the background polarity supplied by the
+// caller, which is how a polarity the terminal itself reported (OSC 11) takes
+// the place of the environment's guess. An explicit MANVI_TUI_THEME still wins.
+func PickThemeFor(profile render.Profile, unicode, light bool) Theme {
 	envTheme := os.Getenv("MANVI_TUI_THEME")
 	if t, ok := PickThemeByName(envTheme, profile, unicode); ok {
 		return t
@@ -188,14 +197,27 @@ func PickTheme(profile render.Profile, unicode bool) Theme {
 	if profile == render.NoColor {
 		return PickThemeByNameUnchecked("plain", profile, unicode)
 	}
+	if light {
+		return PickThemeByNameUnchecked("light", profile, unicode)
+	}
 	return PickThemeByNameUnchecked("dark", profile, unicode)
 }
 
 // TerminalTheme uses the host terminal's own background colour (render.Default)
 // so Manvi blends natively into Ghostty, Kitty, WezTerm, or iTerm2 themes while
-// keeping Manvi's Fold M crimson accent and full status separability.
+// adapting its foreground and raised/overlay surfaces to the detected light or
+// dark polarity so primary text never renders light-on-light.
 func TerminalTheme() Theme {
-	t := Dark()
+	return terminalThemeForPolarity(term.DetectLightBackground())
+}
+
+func terminalThemeForPolarity(light bool) Theme {
+	var t Theme
+	if light {
+		t = Light()
+	} else {
+		t = Dark()
+	}
 	t.Name = "terminal"
 	t.Bg = render.Default
 	t.BgInset = render.Default
@@ -334,6 +356,106 @@ func (t Theme) On(fill render.Color) render.Style {
 	return render.Style{Fg: t.FgOn, Bg: fill, Attrs: render.Bold}
 }
 
+// SelectionStyle adapts a base style for a keyboard-selected row. Under colour
+// profiles it applies the theme's Selection fill; under monochrome/NO_COLOR it
+// adds Reverse so the selected row stays unmistakable without colour.
+func (t Theme) SelectionStyle(base render.Style) render.Style {
+	base.Bg = t.Selection
+	if t.monochrome() {
+		base.Attrs |= render.Reverse
+	}
+	return base
+}
+
+// HoverStyle adapts a base style for a pointer-hovered row. Under colour
+// profiles it applies BgInset; under monochrome/NO_COLOR it adds Underline.
+func (t Theme) HoverStyle(base render.Style) render.Style {
+	base.Bg = t.BgInset
+	if t.monochrome() {
+		base.Attrs |= render.Underline
+	}
+	return base
+}
+
+// HighlightSearchMatch highlights a non-selected search match band in a buffer.
+// Under colour profiles it blends toward Selection; under monochrome it adds
+// Underline so matches remain visible when BlendBackground cannot tint Default.
+func (t Theme) HighlightSearchMatch(b *render.Buffer, r render.Rect) {
+	if t.monochrome() {
+		applyRectAttrs(b, r, render.Underline)
+		return
+	}
+	b.BlendBackground(r, t.Selection, 0.3)
+}
+
+// HighlightSelectedBand highlights the selected entry band in a buffer. Under
+// colour profiles it blends toward Selection; under monochrome it adds Reverse.
+func (t Theme) HighlightSelectedBand(b *render.Buffer, r render.Rect) {
+	if t.monochrome() {
+		applyRectAttrs(b, r, render.Reverse)
+		return
+	}
+	b.BlendBackground(r, t.Selection, 0.65)
+}
+
+// HighlightHoverBand highlights a hovered interactive row in a buffer. Under
+// colour profiles it blends toward Selection; under monochrome it adds Underline.
+func (t Theme) HighlightHoverBand(b *render.Buffer, r render.Rect) {
+	if t.monochrome() {
+		applyRectAttrs(b, r, render.Underline)
+		return
+	}
+	b.BlendBackground(r, t.Selection, 0.25)
+}
+
+// HighlightDragSpan highlights a pointer drag selection span in a buffer. Under
+// colour profiles it blends toward Info; under monochrome it adds Reverse and
+// Underline so it stays distinct from both plain rows and selected bands.
+func (t Theme) HighlightDragSpan(b *render.Buffer, r render.Rect) {
+	if t.monochrome() {
+		applyRectAttrs(b, r, render.Reverse|render.Underline)
+		return
+	}
+	b.BlendBackground(r, t.Info, 0.45)
+}
+
+func applyRectAttrs(b *render.Buffer, r render.Rect, attrs render.Attr) {
+	for y := r.Y; y < r.Bottom(); y++ {
+		if y < 0 || y >= b.H {
+			continue
+		}
+		for x := r.X; x < r.Right(); x++ {
+			if x < 0 || x >= b.W {
+				continue
+			}
+			c := b.Cell(x, y)
+			c.Style.Attrs |= attrs
+			b.SetCell(x, y, c)
+		}
+	}
+}
+
+// PostureStyle maps a harness posture to its status-bar style. Strict/normal
+// postures use muted text; relaxed postures use bold text; PostureYolo uses
+// Danger + Bold and adds Reverse under reduced palettes (ANSI16 / NoColor),
+// matching StatusBlock so yolo never looks like relaxed dev posture.
+func (t Theme) PostureStyle(posture string) render.Style {
+	switch {
+	case posture == "":
+		return render.Style{Fg: t.FgSubtle, Bg: t.Bg}
+	case posture == flags.PostureYolo:
+		s := render.Style{Fg: t.Danger, Bg: t.Bg, Attrs: render.Bold}
+		if t.reducedPalette() {
+			s.Attrs |= render.Reverse
+		}
+		return s
+	case flags.DescribePosture(posture).Relaxed:
+		return render.Style{Fg: t.Fg, Bg: t.Bg, Attrs: render.Bold}
+	default:
+		return render.Style{Fg: t.FgMuted, Bg: t.Bg}
+	}
+}
+
 // Status maps an outcome to its style.
 //
 // Only a refusal has a colour of its own. The others are the text colour, told
@@ -401,11 +523,58 @@ type Glyphs struct {
 	Tool, Lease, Bullet, Arrow           string
 	Collapsed, Expanded                  string
 	Spinner                              []string
-	VBar, Caret                          string
+	VBar, HBar, Caret                    string
+	BoxTopLeft, BoxBottomLeft            string
+	ArrowDown, ArrowUp                   string
+	Prev, Next, Close                    string
+	Ellipsis, Dash                       string
 	// Prompt marks what the operator typed, in the transcript and in the
 	// composer. Thought marks the model's thinking. Dot separates the items of
 	// a status row.
 	Prompt, Thought, Dot string
+}
+
+// OrDash returns s when non-empty, or the theme's ASCII-safe dash glyph.
+func (g Glyphs) OrDash(s string) string {
+	if s == "" {
+		return g.Dash
+	}
+	return s
+}
+
+// TruncateLine cuts l to w columns using this theme's ellipsis glyph ("…" in
+// Unicode mode, "..." in ASCII mode) so truncated lines stay pure ASCII when
+// Unicode is disabled.
+func (t Theme) TruncateLine(l render.Line, w int) render.Line {
+	if w <= 0 || len(l) == 0 {
+		return nil
+	}
+	if l.Width() <= w {
+		return l
+	}
+	ell := t.Glyphs().Ellipsis
+	ew := render.StringWidth(ell)
+	if ew >= w {
+		return render.Styled(render.TruncateWidth(ell, w, ""), l[0].Style)
+	}
+	budget := w - ew
+	out := make(render.Line, 0, len(l))
+	used := 0
+	for _, span := range l {
+		sw := render.StringWidth(span.Text)
+		if used+sw <= budget {
+			out = append(out, span)
+			used += sw
+			continue
+		}
+		cut := render.TruncateWidth(span.Text, budget-used, "")
+		if cut != "" {
+			out = append(out, render.Span{Text: cut, Style: span.Style, Link: span.Link})
+		}
+		out = append(out, render.Span{Text: ell, Style: span.Style, Link: span.Link})
+		return out
+	}
+	return out
 }
 
 // Glyphs returns the symbol set for this theme.
@@ -415,7 +584,11 @@ func (t Theme) Glyphs() Glyphs {
 			Pass: "ok", Block: "XX", Warn: "!!", Granted: "G>", Degraded: "??",
 			Tool: ">>", Lease: "#", Bullet: "*", Arrow: "->",
 			Collapsed: "+", Expanded: "-",
-			Spinner: render.SpinnerASCII, VBar: "|", Caret: "_",
+			Spinner: render.SpinnerASCII, VBar: "|", HBar: "-", Caret: "_",
+			BoxTopLeft: "+", BoxBottomLeft: "+",
+			ArrowDown: "v", ArrowUp: "^",
+			Prev: "<", Next: ">", Close: "x",
+			Ellipsis: "...", Dash: "-",
 			Prompt: ">", Thought: "~", Dot: "-",
 		}
 	}
@@ -423,7 +596,11 @@ func (t Theme) Glyphs() Glyphs {
 		Pass: "✓", Block: "✕", Warn: "⚠", Granted: "◈", Degraded: "◐",
 		Tool: "⚙", Lease: "⌁", Bullet: "•", Arrow: "→",
 		Collapsed: "▸", Expanded: "▾",
-		Spinner: render.SpinnerDots, VBar: "│", Caret: "▏",
+		Spinner: render.SpinnerDots, VBar: "│", HBar: "─", Caret: "▏",
+		BoxTopLeft: "┌", BoxBottomLeft: "└",
+		ArrowDown: "↓", ArrowUp: "↑",
+		Prev: "◀", Next: "▶", Close: "×",
+		Ellipsis: "…", Dash: "—",
 		Prompt: "›", Thought: "✻", Dot: "·",
 	}
 }

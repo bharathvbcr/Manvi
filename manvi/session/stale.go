@@ -102,29 +102,33 @@ type StaleDrop struct {
 // record what was removed and why in the same shape the log keeps for other
 // reasoning drops (DropData).
 func (l *Log) StripStale(msgs []llm.Message) ([]llm.Message, []StaleDrop, error) {
-	edited, floor := false, 0
+	var (
+		edited      bool
+		projLen     int
+		prefix      int
+		trimmed     int
+		suffixStart int
+	)
 	if err := l.withProjection(func(p *projection) {
-		floor = l.wire.through
-		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || floor > 0
+		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || l.wire.through > 0
+		if edited {
+			projLen, prefix, trimmed, suffixStart = p.staleWindow()
+		}
 	}); err != nil {
 		return nil, nil, err
 	}
 	if !edited {
 		return msgs, nil, nil
 	}
-	spans, err := staleSpans(l.snapshot(), floor)
-	if err != nil {
-		return nil, nil, err
-	}
-	stale, trimmed := spans.stale, spans.trimmed
-	aligned := len(stale) == len(msgs)
+	aligned := projLen == len(msgs)
 
 	out := make([]llm.Message, len(msgs))
 	var drops []StaleDrop
 	emptied := false
 	for i, msg := range msgs {
 		out[i] = msg
-		if msg.Role != llm.RoleAssistant || (aligned && !stale[i]) {
+		stale := !aligned || i < prefix || (suffixStart >= 0 && i >= suffixStart)
+		if msg.Role != llm.RoleAssistant || !stale {
 			continue
 		}
 		stripped, n := llm.DropSignedReasoning(msg)
@@ -137,7 +141,7 @@ func (l *Log) StripStale(msgs []llm.Message) ([]llm.Message, []StaleDrop, error)
 		if aligned && i < trimmed {
 			reason = DropReasonRetentionTrim
 		}
-		drops = append(drops, StaleDrop{MessageIndex: i, Blocks: n, Reason: reason, Suffix: aligned && i >= spans.prefix})
+		drops = append(drops, StaleDrop{MessageIndex: i, Blocks: n, Reason: reason, Suffix: aligned && i >= prefix})
 	}
 	if emptied {
 		out = withoutNoticesLeftUnanswered(out)
@@ -353,19 +357,32 @@ func staleSpans(events []Event, floor int) (spans, error) {
 	}
 	for _, event := range events {
 		switch event.Type {
-		case UserMessage, AssistantMessage:
+		case UserMessage:
+			// Only its position matters, so the payload is checked for
+			// well-formedness and otherwise skipped: a user message can carry
+			// images, and decoding them here is the cost of a cold refresh.
+			var skip struct{}
+			if err := json.Unmarshal(event.Data, &skip); err != nil {
+				return spans{}, fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			flush()
+			push(projected{seq: event.Seq}, true)
+		case AssistantMessage:
 			var data MessageData
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return spans{}, fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}
-			if event.Type == AssistantMessage && len(data.Message.Content) == 0 {
+			if len(data.Message.Content) == 0 {
 				continue
 			}
 			flush()
-			push(projected{seq: event.Seq, hollow: event.Type == AssistantMessage && !data.Message.HasSendableContent()},
-				event.Type == UserMessage)
+			push(projected{seq: event.Seq, hollow: !data.Message.HasSendableContent()}, false)
 		case ToolResult:
-			var data ToolResultData
+			// Only the call id is needed; the result's own content, which may
+			// hold images, is skipped rather than decoded.
+			var data struct {
+				ToolCallID llm.CallID `json:"tool_call_id"`
+			}
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return spans{}, fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}

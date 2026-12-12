@@ -56,6 +56,8 @@ const (
 	OpVerifyTask = "work.verify.task"
 	// OpVerifyGet reads a verification record.
 	OpVerifyGet = "work.verify.get"
+	// OpVerifyCancel cancels a running verification job and releases its lease.
+	OpVerifyCancel = "work.verify.cancel"
 
 	// verifyEvidenceType is the dc-store evidence type a record is stored under.
 	// Evidence rows are append-only; the newest row for a request_id is its
@@ -69,6 +71,13 @@ const (
 	// verifyMaxActive bounds concurrent verification jobs. Each holds a critic
 	// turn and a verification command, so the bound is on cost, not on memory.
 	verifyMaxActive = 4
+	// verifyMaxAutoPerTask bounds automatic ("auto-*") verification runs per
+	// task, mirroring GitPulse's desktop admission gate. Manual verifications
+	// ("manual-*") are not subject to this cap.
+	verifyMaxAutoPerTask = 3
+	// autoVerifyRequestPrefix identifies unattended automatic verification
+	// requests started by the background verification driver.
+	autoVerifyRequestPrefix = "auto-"
 
 	// maxVerifyChanged bounds how many changed paths one verification collects.
 	// Past it the change set is reported as capped and the verdict degrades;
@@ -141,8 +150,17 @@ type VerifyDeps struct {
 	NewVerifier func(root, verifierBinary, coverageFile string) (devcouncil.PathChecker, error)
 	// Timeout bounds one job. Zero means DefaultVerifyTimeout.
 	Timeout time.Duration
+	// MaxAutoPerTask bounds unattended "auto-*" verifications per task.
+	// Zero means verifyMaxAutoPerTask. Manual requests are never capped.
+	MaxAutoPerTask int
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// BudgetKey, when set, verifies work.verify.task budget_envelope tokens and
+	// requires a valid envelope on every new verification.
+	BudgetKey *[32]byte
+	// RequireBudgetEnvelope forces verification requests to supply a valid
+	// signed budget_envelope even when BudgetKey is resolved from WAYLODE_BUDGET_KEY_PATH.
+	RequireBudgetEnvelope bool
 }
 
 // VerifyRunner owns verification jobs. Storage claims make a request replay
@@ -160,6 +178,7 @@ type VerifyRunner struct {
 }
 
 type verifyJob struct {
+	itemID string
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -177,6 +196,9 @@ func NewVerifyRunner(deps VerifyDeps) (*VerifyRunner, error) {
 	if deps.Timeout <= 0 {
 		deps.Timeout = DefaultVerifyTimeout
 	}
+	if deps.MaxAutoPerTask <= 0 {
+		deps.MaxAutoPerTask = verifyMaxAutoPerTask
+	}
 	if deps.Now == nil {
 		deps.Now = time.Now
 	}
@@ -187,17 +209,29 @@ func NewVerifyRunner(deps VerifyDeps) (*VerifyRunner, error) {
 // path list and no criteria: the changed paths come from git and the criteria
 // from the stored board item.
 type VerifyTaskParams struct {
-	RequestID string `json:"request_id"`
-	ItemID    string `json:"item_id"`
-	Worktree  string `json:"worktree"`
-	Base      string `json:"base"`
-	Head      string `json:"head"`
+	RequestID      string `json:"request_id"`
+	ItemID         string `json:"item_id"`
+	Worktree       string `json:"worktree"`
+	Base           string `json:"base"`
+	Head           string `json:"head"`
+	BudgetEnvelope string `json:"budget_envelope,omitempty"`
 }
 
 // VerifyGetParams is the work.verify.get request.
 type VerifyGetParams struct {
 	ItemID    string `json:"item_id"`
 	RequestID string `json:"request_id,omitempty"`
+}
+
+// VerifyCancelParams is the work.verify.cancel request.
+type VerifyCancelParams struct {
+	RequestID string `json:"request_id"`
+}
+
+// VerifyCancelResult is the work.verify.cancel answer.
+type VerifyCancelResult struct {
+	RequestID string `json:"request_id"`
+	Cancelled bool   `json:"cancelled"`
 }
 
 // VerifyChanges describes the change set the verdict is about.
@@ -305,15 +339,7 @@ func decodeStrict(raw json.RawMessage, into any) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(into); err != nil {
-		return err
-	}
-	if decoder.More() {
-		return errors.New("trailing data after the request object")
-	}
-	return nil
+	return decodeWireParams(raw, into)
 }
 
 // Start validates and durably claims one verification, then runs it on a job
@@ -331,7 +357,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	// top of a git work tree; nothing falls back to the process's directory.
 	root, e := canonicalRepoRoot(ctx, "worktree", params.Worktree)
 	if e != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
+		return VerifyResult{}, e
 	}
 	// What is verified is the agent's diff. While a managed harness block is in
 	// the worktree the diff is not, so the check refuses and does not judge it;
@@ -343,7 +369,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	if lease := r.deps.Lease; lease != nil {
 		held, e := lease(root)
 		if e != nil {
-			return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
+			return VerifyResult{}, e
 		}
 		release = held
 	}
@@ -359,7 +385,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "the verification worker is closed"}
+		return VerifyResult{}, &store.WorkbenchError{Code: "closed", Message: "the verification worker is closed"}
 	}
 	if known, err := r.lookupLocked(ctx, params.ItemID, params.RequestID); err != nil {
 		return VerifyResult{}, err
@@ -372,6 +398,24 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 	if len(r.jobs) >= verifyMaxActive {
 		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "too many verifications are running"}
+	}
+	if strings.HasPrefix(params.RequestID, autoVerifyRequestPrefix) {
+		count, err := r.countAutoAttemptsLocked(ctx, params.ItemID)
+		if err != nil {
+			return VerifyResult{}, err
+		}
+		if count >= r.deps.MaxAutoPerTask {
+			return VerifyResult{}, &store.WorkbenchError{
+				Code: "budget_exceeded",
+				Message: fmt.Sprintf(
+					"auto-verification cap reached for task %s (%d/%d); use manual Verify to run another check",
+					params.ItemID, count, r.deps.MaxAutoPerTask,
+				),
+			}
+		}
+	}
+	if err := r.authorizeVerifyBudget(ctx, params); err != nil {
+		return VerifyResult{}, err
 	}
 
 	item, err := r.item(ctx, params.ItemID)
@@ -395,7 +439,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	}
 
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.deps.Timeout)
-	job := &verifyJob{cancel: cancel, done: make(chan struct{})}
+	job := &verifyJob{itemID: params.ItemID, cancel: cancel, done: make(chan struct{})}
 	r.jobs[params.RequestID] = job
 	r.wg.Add(1)
 	handedOver = true
@@ -553,6 +597,46 @@ func (r *VerifyRunner) lookupLocked(ctx context.Context, itemID, requestID strin
 	return nil, nil
 }
 
+// countAutoAttemptsLocked counts distinct auto-verification requests already
+// started or settled for itemID (both persisted in evidence rows and active in
+// r.jobs). Host-written could_not_run rows are excluded so budget holds do not
+// masquerade as completed critic runs.
+func (r *VerifyRunner) countAutoAttemptsLocked(ctx context.Context, itemID string) (int, error) {
+	rows, truncated, err := r.deps.Client.EvidenceList(ctx, itemID)
+	if err != nil {
+		return 0, err
+	}
+	seen := map[string]struct{}{}
+	for _, row := range rows {
+		if row.Type != verifyEvidenceType {
+			continue
+		}
+		record, _, err := decodeStoredVerify(row.DataJSON)
+		if err != nil {
+			continue
+		}
+		if !strings.HasPrefix(record.RequestID, autoVerifyRequestPrefix) {
+			continue
+		}
+		if record.State != verifyRunning && record.State != verifySettled {
+			continue
+		}
+		seen[record.RequestID] = struct{}{}
+	}
+	for reqID, job := range r.jobs {
+		if job.itemID == itemID && strings.HasPrefix(reqID, autoVerifyRequestPrefix) {
+			seen[reqID] = struct{}{}
+		}
+	}
+	if truncated && len(seen) < r.deps.MaxAutoPerTask {
+		return 0, &store.WorkbenchError{
+			Code:    "budget_exceeded",
+			Message: fmt.Sprintf("auto-verification history for task %s is too long to verify remaining budget; use manual Verify to run another check", itemID),
+		}
+	}
+	return len(seen), nil
+}
+
 // persist records one state of a verification: the run row (an upsert) and then
 // the evidence row carrying the record. The evidence row is what a request is
 // matched against, so it is written last — a failure between the two leaves a
@@ -660,6 +744,37 @@ type verifyItem struct {
 	Title          string
 	Criteria       []string
 	CriteriaCapped bool
+}
+
+// Cancel cancels a running verification job by request_id. It never blocks on
+// storage or on the job's goroutine so it is safe to dispatch inline; the job
+// settles and releases its worktree lease within verifyStopGrace.
+func (r *VerifyRunner) Cancel(raw json.RawMessage) (VerifyCancelResult, error) {
+	var params VerifyCancelParams
+	if err := decodeStrict(raw, &params); err != nil {
+		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
+	}
+	if strings.TrimSpace(params.RequestID) == "" || len(params.RequestID) > 128 || !utf8.ValidString(params.RequestID) || strings.ContainsAny(params.RequestID, "\x00\n\r") {
+		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: "request_id is required"}
+	}
+	r.mu.Lock()
+	job := r.jobs[params.RequestID]
+	r.mu.Unlock()
+	if job == nil {
+		return VerifyCancelResult{RequestID: params.RequestID, Cancelled: false}, nil
+	}
+	job.cancel()
+	return VerifyCancelResult{RequestID: params.RequestID, Cancelled: true}, nil
+}
+
+// ActiveCount is how many verification jobs are currently running.
+func (r *VerifyRunner) ActiveCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.jobs)
 }
 
 // Close cancels running jobs and waits, bounded, for them to settle. A job

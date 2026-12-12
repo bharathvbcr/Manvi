@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ const suggestTestNow = int64(1_800_000_000)
 
 // suggestFakeStore serves items.list by status, items.get, and evidence.
 type suggestFakeStore struct {
+	mu          sync.Mutex
 	items       []map[string]any // as items.list returns them
 	withLinks   bool             // list cards carry links
 	pageSize    int              // 0 means one page
@@ -29,6 +31,8 @@ type suggestFakeStore struct {
 }
 
 func (f *suggestFakeStore) Workbench(_ context.Context, method string, input json.RawMessage) (json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var in struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
@@ -279,7 +283,10 @@ func TestSuggestFiltersAndLimit(t *testing.T) {
 
 func TestSuggestRejectsBadParams(t *testing.T) {
 	f := &suggestFakeStore{withLinks: true}
-	for _, p := range []string{`{"limit":21}`, `{"limit":-1}`, `{"max_priority":4}`, `{"max_priority":-1}`, `{"bogus":1}`, `{`, `{"request_id":"` + strings.Repeat("x", 129) + `"}`} {
+	if _, err := Suggest(context.Background(), f, json.RawMessage(`{"bogus":1}`)); err != nil {
+		t.Errorf("unknown field was refused: %v", err)
+	}
+	for _, p := range []string{`{"limit":21}`, `{"limit":-1}`, `{"max_priority":4}`, `{"max_priority":-1}`, `{`, `{"request_id":"` + strings.Repeat("x", 129) + `"}`} {
 		if _, err := Suggest(context.Background(), f, json.RawMessage(p)); err == nil {
 			t.Errorf("%s was accepted", p)
 		}
@@ -381,8 +388,8 @@ func (c *cancelStore) Workbench(ctx context.Context, m string, in json.RawMessag
 }
 
 func TestSuggestIsServedAsAHostOp(t *testing.T) {
-	if laneFor(OpTasksSuggest) != "work" {
-		t.Fatalf("lane = %q", laneFor(OpTasksSuggest))
+	if laneFor(OpTasksSuggest) != "work-read" {
+		t.Fatalf("lane = %q, want work-read", laneFor(OpTasksSuggest))
 	}
 }
 

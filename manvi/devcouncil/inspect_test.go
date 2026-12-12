@@ -21,7 +21,7 @@ const codeToolName = "devcouncil_code"
 // against themselves.
 var batchableTools = map[string]struct{}{
 	"devcouncil_read_file": {}, "devcouncil_grep": {}, "devcouncil_find_files": {}, "devcouncil_list_dir": {},
-	codeToolName: {}, "devcouncil_graph_query": {}, "devcouncil_graph_context": {}, "devcouncil_code_dead": {},
+	codeToolName: {}, "devcouncil_code_extended": {}, "devcouncil_graph_query": {}, "devcouncil_graph_context": {}, "devcouncil_code_dead": {},
 	"devcouncil_git_status": {}, "devcouncil_git_log": {}, "devcouncil_git_show": {},
 	"devcouncil_git_branches": {}, "devcouncil_get_diff": {},
 }
@@ -357,6 +357,7 @@ func TestEveryBatchableToolToleratesConcurrentCalls(t *testing.T) {
 		"devcouncil_find_files":    {"pattern": "*.go"},
 		"devcouncil_list_dir":      {"path": "."},
 		codeToolName:               {"kind": "explore", "query": "Needle"},
+		"devcouncil_code_extended": {"kind": "skeleton", "file": "a.go"},
 		"devcouncil_graph_query":   {"query": "Needle"},
 		"devcouncil_graph_context": {"files": []string{"a.go"}},
 		"devcouncil_code_dead":     {},

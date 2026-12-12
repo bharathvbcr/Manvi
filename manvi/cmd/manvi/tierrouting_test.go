@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -88,15 +87,13 @@ func (p *tierProvider) requests() []llm.Request {
 
 var reasoningLevels = []string{"low", "medium", "high"}
 
-// D2. The checkpoint critic was dispatched with a label, a prompt and a verdict
-// marker and nothing else, so it held the parent's whole write surface and ran
-// on the parent's model. It must run as the read-only critic role, on the
-// advisor tier.
+// The critic role must run read-only on the advisor tier, without write or MCP
+// tools.
 //
 // The write tool's absence is proved from the registry, not the offered
 // schemas: the child names fake_write anyway, and Registry.Run dispatches by
 // name whether or not the schema was offered.
-func TestTheCheckpointCriticIsAReadOnlyAdvisor(t *testing.T) {
+func TestTheCriticRoleIsAReadOnlyAdvisor(t *testing.T) {
 	p := &tierProvider{
 		name:    "anthropic",
 		reasons: map[string][]string{"parent-model": reasoningLevels, "advisor-model": reasoningLevels},
@@ -117,12 +114,19 @@ func TestTheCheckpointCriticIsAReadOnlyAdvisor(t *testing.T) {
 		systemPrompt: "PARENT PROMPT",
 	})
 
-	s, _ := newSensor(t, &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"still broken"},
-	}})
-	s.runner = r
-	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
-	if err := s.check(context.Background(), e); err != nil {
+	def, ok := agents.NewRegistry().Get("critic")
+	if !ok {
+		t.Fatal("critic role is not registered")
+	}
+	req := devcouncil.SubAgentRequest{
+		Label:   "critic",
+		Prompt:  "Review a.go",
+		Verdict: devcouncil.VerdictMarker,
+	}
+	devcouncil.ApplyRole(&req, def, false)
+	req.Tier = agents.Route(def, true, true, 1)
+	res, err := r.RunSubAgent(context.Background(), req)
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -156,8 +160,8 @@ func TestTheCheckpointCriticIsAReadOnlyAdvisor(t *testing.T) {
 	if !strings.Contains(seen[0].System, "critic") {
 		t.Errorf("the critic ran without the critic role's prompt: %q", seen[0].System)
 	}
-	if !strings.Contains(e.Inject, "the lock is never released") {
-		t.Errorf("the critic's verdict did not reach the parent: %q", e.Inject)
+	if !res.Verdict.Judged || res.Verdict.Passed || len(res.Verdict.Findings) == 0 || !strings.Contains(res.Verdict.Findings[0], "the lock is never released") {
+		t.Errorf("the critic's verdict did not carry the finding: %+v", res.Verdict)
 	}
 }
 
@@ -362,10 +366,9 @@ func TestShowAgentsReadsTheConfiguredTierProfile(t *testing.T) {
 }
 
 // The critic's role narrows the real native surface — read-only and without
-// the MCP group — and that narrowing must not strand a tool, or every
-// escalation would be refused before the critic ran. The fakes above cannot
-// show that; this runs it over the surface a session actually has.
-func TestTheCheckpointCriticRunsOverTheNativeSurface(t *testing.T) {
+// the MCP group — and that narrowing must not strand a tool. The fakes above
+// cannot show that; this runs it over the surface a session actually has.
+func TestTheCriticRoleRunsOverTheNativeSurface(t *testing.T) {
 	flagReg, err := flags.NewHarnessRegistry("")
 	if err != nil {
 		t.Fatal(err)
@@ -393,16 +396,19 @@ func TestTheCheckpointCriticRunsOverTheNativeSurface(t *testing.T) {
 		registry: pipeline, systemPrompt: "PARENT PROMPT",
 	})
 
-	s, _ := newSensor(t, &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"still broken"},
-	}})
-	s.runner, s.roles = runner, native.Roles()
-	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
-	if err := s.check(context.Background(), e); err != nil {
-		t.Fatal(err)
+	def, ok := native.Roles().Get("critic")
+	if !ok {
+		t.Fatal("critic role is not registered on native roles")
 	}
-	if strings.Contains(e.Inject, "could not complete") {
-		t.Fatalf("the critic could not run over the native surface: %q", e.Inject)
+	req := devcouncil.SubAgentRequest{
+		Label:   "critic",
+		Prompt:  "Review a.go",
+		Verdict: devcouncil.VerdictMarker,
+	}
+	devcouncil.ApplyRole(&req, def, false)
+	req.Tier = agents.Route(def, true, true, 1)
+	if _, err := runner.RunSubAgent(context.Background(), req); err != nil {
+		t.Fatalf("the critic could not run over the native surface: %v", err)
 	}
 	seen := p.requests()
 	if len(seen) == 0 || seen[0].Model != "advisor-model" {

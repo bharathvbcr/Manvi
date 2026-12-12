@@ -59,7 +59,7 @@ func TestTheFaceOffersUseTiersAndVersion(t *testing.T) {
 			t.Errorf("Commands() has no %q", name)
 		}
 	}
-	if got := specs["use"]; got != "[cloud|bedrock|local] [--model ID] [--region REGION] [--base-url URL]" || !mutating["use"] {
+	if got := specs["use"]; got != "[cloud|local] [--model ID] [--base-url URL]" || !mutating["use"] {
 		t.Errorf("use spec = %q mutating=%v", got, mutating["use"])
 	}
 	if got := specs["lease"]; got != "[list|acquire|release]" {

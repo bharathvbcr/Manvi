@@ -243,6 +243,12 @@ func TestEveryOutcomeFieldIsClassified(t *testing.T) {
 			"WroteTruncated, which has a notice of its own",
 		"CostNanoUSD": "rendered on the same usage event as Usage, as the cost and its split by model; " +
 			"see usageEvent",
+		"SettledCostNanoUSD": "rendered on the usage event next to CostNanoUSD, and carried by usageEvent " +
+			"into the usage event's settled_cost_nano_usd; a number, not a signal",
+		"PricingSource": "rendered on the usage event (pricing_source) as the attribution of " +
+			"SettledCostNanoUSD; it names a pricer rather than reporting a condition",
+		"TaskID": "attribution carried on the usage event (task_id); an identifier, not a condition " +
+			"an operator needs a notice for",
 		"UnpricedSteps": "rendered on the usage event, where it turns the cost into a lower bound " +
 			"(\"at least $X\") or into \"unpriced\" rather than $0.00; see costText",
 	}
@@ -336,5 +342,15 @@ func TestAnInterruptLogFailureIsReportedAsDegraded(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("no degraded notice carries the log failure: %+v", ns)
+	}
+}
+
+func TestMalformedExhaustedIsReportedAsDegraded(t *testing.T) {
+	ns := outcomeNotices(agent.Outcome{Malformed: 3, MalformedExhausted: true, Steps: 3}, 500)
+	if len(ns) != 1 || len(ns[0].Degraded) == 0 {
+		t.Fatalf("notices = %+v, want one degraded notice", ns)
+	}
+	if !strings.Contains(ns[0].Text, "retry cap") {
+		t.Fatalf("notice does not mention retry cap: %q", ns[0].Text)
 	}
 }

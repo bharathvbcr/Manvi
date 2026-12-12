@@ -15,6 +15,8 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -62,7 +64,6 @@ type subAgentConfig struct {
 	registry        *tools.Registry
 	coreToolsOnly   bool
 	assertInvariant bool
-	serialLookups   agent.SerialLookups
 	systemPrompt    string
 	// native is the devcouncil surface this run's tools are bound to. It is
 	// held so a child can be given its own lease session derived from the
@@ -558,7 +559,7 @@ func forwardChildEvents(sink ui.Sink, label string) func(session.Event) {
 			// second time. verify.report and diagnostic are evidence, not
 			// totals, and are forwarded with the agent's label.
 			if out.Kind == ui.KindTurnStart || out.Kind == ui.KindTurnEnd ||
-				out.Kind == ui.KindStepUsage {
+				out.Kind == ui.KindStepUsage || out.Kind == ui.KindStatus {
 				continue
 			}
 			out.Agent = label
@@ -639,21 +640,55 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 			OnIssue:               parentGate.OnIssue,
 			OnChange:              parentGate.OnChange,
 		}
+		// The artifact store and the MCP manager are rooted at the worktree too:
+		// inheriting the parent's would let a child write artifacts into, and
+		// start servers from, the parent checkout it was isolated from. A store
+		// the worktree's state directory refuses is carried as the refusal, so
+		// the child's artifact tools fail closed rather than falling back.
+		wtArtifacts, wtArtifactsErr := newArtifactStoreFor(wtRoot)
+		if wtArtifactsErr != nil {
+			wtArtifacts = nil
+		}
+		var wtMCP *mcp.Manager
+		if parentGate != nil && parentGate.Flags != nil {
+			var err error
+			wtMCP, err = buildMCP(parentGate.Flags, wtRoot)
+			if err != nil {
+				return childTurn{}, fmt.Errorf("sub-agent %q could not configure isolated worktree MCP: %w", req.Label, err)
+			}
+		} else {
+			wtMCP = mcp.NewDisabledManager(wtRoot, "no flag registry attached to worktree sub-agent")
+		}
 		wtMap := warmMapClient(wtRoot)
-		wtNative, err := cfg.native.ForWorktree(wtRoot, wtGate, wtMap, grepClient(wtRoot))
-		if err != nil {
+		closeWT := func() {
+			wtMCP.CloseAll()
 			_ = wtMap.Close()
+		}
+		wtNative, err := cfg.native.ForWorktree(devcouncil.WorktreeDeps{
+			Root:         wtRoot,
+			Gate:         wtGate,
+			Map:          wtMap,
+			Grep:         grepClient(wtRoot),
+			Artifacts:    wtArtifacts,
+			ArtifactsErr: wtArtifactsErr,
+			MCP:          wtMCP,
+		})
+		if err != nil {
+			closeWT()
 			return childTurn{}, fmt.Errorf("sub-agent %q could not build isolated worktree surface: %w", req.Label, err)
 		}
 		reRooted := cfg.registry.CloneEmpty()
 		if err := wtNative.Register(reRooted); err != nil {
-			_ = wtMap.Close()
+			closeWT()
 			return childTurn{}, fmt.Errorf("sub-agent %q could not register isolated worktree tools: %w", req.Label, err)
 		}
-		reRooted.MergeMissingFrom(cfg.registry)
+		reRooted.MergeMissingFromExcluding(cfg.registry, nativeToolNames(cfg.native))
+		reRooted = reRooted.Subset(func(t tools.Tool) bool {
+			return cfg.registry.Has(t.Schema.Name)
+		})
 		reRooted.CopyModeFrom(cfg.registry)
 		baseRegistry = reRooted
-		cleanup = func() { _ = wtMap.Close() }
+		cleanup = closeWT
 	}
 
 	registry := baseRegistry.Subset(floor)
@@ -699,13 +734,6 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		return childTurn{}, err
 	}
 
-	// A role's own prompt replaces the parent's. Empty means the role had none
-	// — the "self" role, or an untyped fan-out — and the child inherits, which
-	// is what those cases want.
-	systemPrompt := cfg.systemPrompt
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		systemPrompt = req.SystemPrompt
-	}
 	// A child asked for a judgement is told, in its own prompt, the exact shape
 	// the judgement has to arrive in. The instruction and the reader are
 	// written together in verdict.go for the reason every parse-the-prose
@@ -715,13 +743,22 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 	// this file and in every document the child may quote back, and a line of
 	// quoted file text that starts with it was a verdict.
 	verdictMarker := ""
+	verdictInstruction := ""
 	if strings.TrimSpace(req.Verdict) != "" {
 		nonce := cfg.verdictNonce
 		if nonce == nil {
 			nonce = newVerdictNonce
 		}
 		verdictMarker = devcouncil.DispatchVerdictMarker(req.Verdict, nonce())
-		systemPrompt = strings.TrimRight(systemPrompt, "\n") + "\n\n" + devcouncil.VerdictInstruction(verdictMarker)
+		verdictInstruction = devcouncil.VerdictInstruction(verdictMarker)
+	}
+
+	systemPrompt, promptReport := assembleSubAgentPrompt(cfg.systemPrompt, req.SystemPrompt, verdictInstruction)
+	if err := recordPromptAssembly(log, promptReport, systemPrompt, 0, specIdentity{}); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return childTurn{}, fmt.Errorf("sub-agent %q could not record prompt assembly: %w", req.Label, err)
 	}
 
 	var inbox <-chan string
@@ -762,7 +799,6 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   cfg.coreToolsOnly,
 		assertInvariant: cfg.assertInvariant,
-		serialLookups:   cfg.serialLookups,
 		log:             log,
 		tools:           registry,
 		inbox:           inbox,
@@ -850,14 +886,18 @@ func (ledgerBudget) Render(amount int64) string { return budget.USD(amount) }
 // token counts, where it ran, and what its priced steps cost.
 func turnUsage(provider llm.Provider, model string, outcome agent.Outcome) devcouncil.SubAgentUsage {
 	return devcouncil.SubAgentUsage{
-		Model:            provider.Name() + "/" + model,
-		InputTokens:      outcome.Usage.InputTokens,
-		OutputTokens:     outcome.Usage.OutputTokens,
-		ReasoningTokens:  outcome.Usage.ReasoningTokens,
-		CacheReadTokens:  outcome.Usage.CacheReadTokens,
-		CacheWriteTokens: outcome.Usage.CacheWriteTokens,
-		CostNanoUSD:      outcome.CostNanoUSD,
-		UnpricedSteps:    outcome.UnpricedSteps,
+		Model:              provider.Name() + "/" + model,
+		InputTokens:        outcome.Usage.InputTokens,
+		OutputTokens:       outcome.Usage.OutputTokens,
+		ReasoningTokens:    outcome.Usage.ReasoningTokens,
+		CacheReadTokens:    outcome.Usage.CacheReadTokens,
+		CacheWriteTokens:   outcome.Usage.CacheWriteTokens,
+		WebSearchRequests:  outcome.Usage.WebSearchRequests,
+		CostNanoUSD:        outcome.CostNanoUSD,
+		SettledCostNanoUSD: outcome.SettledCostNanoUSD,
+		PricingSource:      outcome.PricingSource,
+		TaskID:             outcome.TaskID,
+		UnpricedSteps:      outcome.UnpricedSteps,
 	}
 }
 
@@ -980,4 +1020,37 @@ func (m *subAgentMeter) Since(before []devcouncil.SubAgentUsage) []devcouncil.Su
 		}
 	}
 	return out
+}
+
+// assembleSubAgentPrompt builds a child agent's system prompt through
+// prompt.Assembler so the base role/parent prompt and optional verdict
+// contract are tracked as named, ordered sections rather than concatenated.
+func assembleSubAgentPrompt(parentPrompt, rolePrompt, verdictInstruction string) (string, prompt.Report) {
+	var sources []prompt.Source
+	if strings.TrimSpace(rolePrompt) != "" {
+		sources = append(sources, prompt.Static("role-prompt", 10, true, rolePrompt))
+	} else if strings.TrimSpace(parentPrompt) != "" {
+		sources = append(sources, prompt.Static("parent-prompt", 10, true, parentPrompt))
+	}
+	if strings.TrimSpace(verdictInstruction) != "" {
+		sources = append(sources, prompt.Static("verdict-contract", 20, true, verdictInstruction))
+	}
+	text, report, _ := assembleSections(sources, 0)
+	return text, report
+}
+
+// nativeToolNames returns the full set of tool names in native's catalogue,
+// including conditionally registered tools like devcouncil_load_skill, so a
+// worktree child's filtered merge never pulls a parent-rooted native tool back
+// into the child registry.
+func nativeToolNames(native *devcouncil.Registry) map[string]bool {
+	if native == nil {
+		return nil
+	}
+	catalogue := native.Tools()
+	names := make(map[string]bool, len(catalogue))
+	for _, t := range catalogue {
+		names[t.Schema.Name] = true
+	}
+	return names
 }

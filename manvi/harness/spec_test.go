@@ -395,6 +395,56 @@ func TestFilterSkillsSelectsAndNamesWhatIsMissing(t *testing.T) {
 	}
 }
 
+func TestPostTurnPolicyValidationAndSecurityBoundaries(t *testing.T) {
+	// Valid post_turn policy decodes, validates, clones, and canonicalizes cleanly.
+	raw := []byte(`{"name":"strict","post_turn":{"max_bounces":2,"review_skill":"structured-debate"}}`)
+	s, err := DecodeSpec(raw)
+	if err != nil {
+		t.Fatalf("DecodeSpec valid post_turn: %v", err)
+	}
+	if p := s.Validate(cloud()); len(p) != 0 {
+		t.Fatalf("valid post_turn failed validation: %s", problemFields(p))
+	}
+	cloned := s.Clone()
+	cloned.PostTurn.MaxBounces = 0
+	if s.PostTurn.MaxBounces != 2 {
+		t.Fatal("Clone shared PostTurn pointer with original")
+	}
+	again, err := DecodeSpec(s.Canonical())
+	if err != nil || again.Digest() != s.Digest() {
+		t.Fatalf("canonical round-trip failed: %v", err)
+	}
+
+	// Out-of-range max_bounces and invalid review_skill are rejected.
+	bad := Spec{
+		Name:     "bad-pt",
+		PostTurn: &PostTurnPolicy{MaxBounces: MaxPostTurnBounces + 1, ReviewSkill: "../escape"},
+	}
+	problems := bad.Validate(cloud())
+	if len(problems) != 2 {
+		t.Fatalf("expected 2 problems, got %d:\n%s", len(problems), problemFields(problems))
+	}
+	neg := Spec{Name: "neg-pt", PostTurn: &PostTurnPolicy{MaxBounces: -1}}
+	if len(neg.Validate(cloud())) == 0 {
+		t.Fatal("negative max_bounces must fail validation")
+	}
+
+	// Forbidden keys inside post_turn (such as write_exceptions, enable_write_tools,
+	// verify_command, tier, model, hooks, scripts) are refused by name.
+	for _, key := range []string{"write_exceptions", "enable_write_tools", "verify_command", "tier", "model", "hooks", "scripts"} {
+		doc := fmt.Sprintf(`{"name":"x","post_turn":{"max_bounces":1,"%s":"v"}}`, key)
+		_, err := DecodeSpec([]byte(doc))
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), key) || !strings.Contains(err.Error(), "not allowed") {
+			t.Errorf("post_turn.%s must be refused by name, got: %v", key, err)
+		}
+	}
+
+	// Inexact casing inside post_turn is refused.
+	if _, err := DecodeSpec([]byte(`{"name":"x","post_turn":{"MAX_BOUNCES":1}}`)); err == nil {
+		t.Error("inexact key MAX_BOUNCES inside post_turn was accepted")
+	}
+}
+
 func FuzzDecodeSpec(f *testing.F) {
 	f.Add(goodSpec().Canonical())
 	f.Add([]byte(`{"name":"x","roles":[{"name":"r","description":"d","write_exceptions":["a"]}]}`))

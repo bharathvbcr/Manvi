@@ -151,6 +151,7 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "Done."}})
 
 	// Toggle inspector open with Ctrl+B and draw wide enough for split pane.
+	a.Dispatch(ActionResize{W: 160, H: 30})
 	key(a, "ctrl+b")
 	if !a.Current().Inspector.Open {
 		t.Fatal("ctrl+b did not open inspector")
@@ -168,10 +169,18 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 		t.Fatalf("Diffs tab did not render synthesized edit diff:\n%s", diffFrame)
 	}
 
-	// On narrow terminals (< inspectorMinWidth), drawer stays hidden so transcript is not cramped.
+	// On narrow terminals (28..115 cols) the Inspector renders as a centered
+	// modal overlay instead of splitting the transcript.
+	a.Dispatch(ActionResize{W: 80, H: 24})
 	narrow := drawAt(a, 80, 24)
+	if a.overlayRect.Empty() || a.Current().Inspector.rect.Empty() {
+		t.Fatalf("inspector should render as modal overlay on 80-col terminal, overlay=%+v rect=%+v", a.overlayRect, a.Current().Inspector.rect)
+	}
+	// Below 28 columns it cannot fit even as a modal overlay.
+	a.Dispatch(ActionResize{W: 24, H: 24})
+	_ = drawAt(a, 24, 24)
 	if !a.Current().Inspector.rect.Empty() {
-		t.Fatalf("inspector should not split on narrow 80-col terminal, rect=%+v", a.Current().Inspector.rect)
+		t.Fatalf("inspector should stay hidden below 28 cols, rect=%+v", a.Current().Inspector.rect)
 	}
 	_ = narrow
 }
@@ -576,5 +585,207 @@ func TestWideDashboardShowsSplitLivePreviewPaneAndFallsBackNarrow(t *testing.T) 
 	narrowFrame := bufferString(drawAt(a, 100, 30))
 	if strings.Contains(narrowFrame, "Recent Transcript") || strings.Contains(narrowFrame, "Pending Approval") {
 		t.Fatalf("narrow dashboard (<116) should not render split preview pane:\n%s", narrowFrame)
+	}
+}
+
+func TestInspectorKeyboardDiffSteppingVisitsPendingEdits(t *testing.T) {
+	a, _ := newTestApp()
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolStart, Tool: "patch_file",
+		Arguments: []byte(`{"path":"applied.go","target_content":"oldA","replacement_content":"newA"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Tool: "patch_file", Text: "patched applied.go",
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolStart, Tool: "patch_file",
+		Arguments: []byte(`{"path":"pending.go","target_content":"oldP","replacement_content":"newP"}`),
+	}})
+
+	ins := a.Current().Inspector
+	ins.Toggle()
+	ins.SetTab(TabDiffs)
+	drawAt(a, 160, 32)
+	a.Current().Focus = CtxInspector
+
+	// Initially at latest edit (pending.go).
+	frame := rectString(drawAt(a, 160, 32), ins.rect)
+	if !strings.Contains(frame, "Pending approval") || !strings.Contains(frame, "newP") {
+		t.Fatalf("expected initial diff to show pending.go:\n%s", frame)
+	}
+
+	// Step left to applied.go.
+	key(a, "left")
+	frame = rectString(drawAt(a, 160, 32), ins.rect)
+	if strings.Contains(frame, "Pending approval") || !strings.Contains(frame, "newA") {
+		t.Fatalf("left did not step to applied.go:\n%s", frame)
+	}
+
+	// Step right back to pending.go (previously skipped by editsOf).
+	key(a, "right")
+	frame = rectString(drawAt(a, 160, 32), ins.rect)
+	if !strings.Contains(frame, "Pending approval") || !strings.Contains(frame, "newP") {
+		t.Fatalf("right did not step back to pending.go:\n%s", frame)
+	}
+
+	// Complete the pending edit: diff header must immediately drop the pending banner.
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Tool: "patch_file", Text: "patched pending.go",
+	}})
+	frame = rectString(drawAt(a, 160, 32), ins.rect)
+	if strings.Contains(frame, "Pending approval") {
+		t.Fatalf("completed edit still showed stale pending banner:\n%s", frame)
+	}
+	if !strings.Contains(frame, "newP") {
+		t.Fatalf("completed edit lost diff body:\n%s", frame)
+	}
+}
+
+func TestInspectorStepsKeyboardNavigationAndFolding(t *testing.T) {
+	a, _ := newTestApp()
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindTurnStart, Text: "subagent turn"}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolStart, Agent: "reader", Tool: "read_file",
+		Arguments: []byte(`{"path":"alpha.go"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Agent: "reader", Tool: "read_file", Text: "alpha-ok",
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolStart, Agent: "reader", Tool: "read_file",
+		Arguments: []byte(`{"path":"missing.go"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Agent: "reader", Tool: "read_file", IsError: true, Text: "not found",
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolStart, Agent: "builder", Tool: "write_file",
+		Arguments: []byte(`{"path":"beta.go","content":"ok\n"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Agent: "builder", Tool: "write_file", Text: "wrote beta.go",
+	}})
+
+	ins := a.Current().Inspector
+	ins.Toggle()
+	ins.SetTab(TabSteps)
+	drawAt(a, 160, 32)
+	a.Current().Focus = CtxInspector
+
+	// Fold focused sub-agent ([reader]) with 'e': routine row hides, failed row stays pinned.
+	key(a, "e")
+	frame := rectString(drawAt(a, 160, 32), ins.rect)
+	if strings.Contains(frame, "alpha-ok") {
+		t.Fatalf("'e' did not collapse focused [reader] routine row:\n%s", frame)
+	}
+	if !strings.Contains(frame, "not found") {
+		t.Fatalf("collapsing [reader] via keyboard hid pinned failure:\n%s", frame)
+	}
+	if !strings.Contains(frame, "wrote beta.go") {
+		t.Fatalf("collapsing [reader] affected [builder]:\n%s", frame)
+	}
+
+	// Move to [builder] with 'l' and fold with 'enter'.
+	key(a, "l")
+	if ins.agentIdx != 1 {
+		t.Fatalf("agentIdx after 'l' = %d, want 1", ins.agentIdx)
+	}
+	key(a, "enter")
+	frame = rectString(drawAt(a, 160, 32), ins.rect)
+	if strings.Contains(frame, "wrote beta.go") {
+		t.Fatalf("'enter' did not collapse focused [builder]:\n%s", frame)
+	}
+
+	// Move back to [reader] with 'h' and re-expand with 'enter'.
+	key(a, "h")
+	if ins.agentIdx != 0 {
+		t.Fatalf("agentIdx after 'h' = %d, want 0", ins.agentIdx)
+	}
+	key(a, "enter")
+	frame = rectString(drawAt(a, 160, 32), ins.rect)
+	if !strings.Contains(frame, "alpha-ok") {
+		t.Fatalf("'enter' did not re-expand [reader]:\n%s", frame)
+	}
+
+	// Start a new turn with zero sub-agents: agentIdx clamps safely and fold is a no-op.
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindTurnStart, Text: "empty turn"}})
+	key(a, "l")
+	key(a, "e")
+	key(a, "enter")
+	drawAt(a, 160, 32)
+	if ins.agentIdx != 0 {
+		t.Fatalf("agentIdx on turn with zero sub-agents = %d, want 0", ins.agentIdx)
+	}
+}
+
+func TestInspectorLiveThinkScrollPausesAndResumesFollow(t *testing.T) {
+	a, _ := newTestApp()
+	var sb strings.Builder
+	for i := 1; i <= 40; i++ {
+		sb.WriteString("thought-line-" + itoa(i) + "\n")
+	}
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindReasoning, Text: sb.String(),
+	}})
+
+	ins := a.Current().Inspector
+	ins.Toggle()
+	ins.SetTab(TabThink)
+	frame := rectString(drawAt(a, 160, 20), ins.rect)
+	a.Current().Focus = CtxInspector
+
+	if !ins.followThink {
+		t.Fatal("followThink should default to true")
+	}
+	if !strings.Contains(frame, "thought-line-40") {
+		t.Fatalf("live thinking did not auto-scroll to bottom:\n%s", frame)
+	}
+
+	// Scroll up: followThink pauses and view moves up from the bottom.
+	key(a, "pgup")
+	if ins.followThink {
+		t.Fatal("scrolling up in live TabThink did not pause followThink")
+	}
+	scrolledPos := ins.scroll
+	// Stream more live lines: scroll position must stay put.
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindReasoning, Text: "thought-line-41\nthought-line-42\n",
+	}})
+	frame = rectString(drawAt(a, 160, 20), ins.rect)
+	if ins.scroll != scrolledPos {
+		t.Fatalf("live delta overwrote manual scroll: got %d, want %d", ins.scroll, scrolledPos)
+	}
+	if strings.Contains(frame, "thought-line-42") {
+		t.Fatalf("live delta yanked scrolled-up view to bottom:\n%s", frame)
+	}
+
+	// Scroll back down to bottom: followThink re-enables.
+	for i := 0; i < 5; i++ {
+		key(a, "pgdn")
+	}
+	if !ins.followThink {
+		t.Fatal("scrolling back to bottom did not re-enable followThink")
+	}
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindReasoning, Text: "thought-line-43\n",
+	}})
+	frame = rectString(drawAt(a, 160, 20), ins.rect)
+	if !strings.Contains(frame, "thought-line-43") {
+		t.Fatalf("re-enabled followThink did not follow new live delta:\n%s", frame)
+	}
+
+	// SetTab and StepThought also restore followThink.
+	key(a, "up")
+	if ins.followThink {
+		t.Fatal("up should disable followThink")
+	}
+	ins.SetTab(TabThink)
+	if !ins.followThink {
+		t.Fatal("SetTab should re-enable followThink")
+	}
+	key(a, "up")
+	ins.StepThought(0, 1)
+	if !ins.followThink {
+		t.Fatal("StepThought should re-enable followThink")
 	}
 }

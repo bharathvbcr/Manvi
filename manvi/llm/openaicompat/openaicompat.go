@@ -78,6 +78,10 @@ type Options struct {
 	// reject the whole request — so it is opt-in per provider rather than sent
 	// whenever a caller happens to set Effort.
 	SendReasoningEffort bool
+	// SendOllamaNumCtx permits the Ollama-specific options.num_ctx field when
+	// Request.NumCtx is positive. Off by default so hosted providers (xAI) and
+	// non-Ollama servers never receive Ollama-specific keys.
+	SendOllamaNumCtx bool
 	// StallTimeout abandons a stream that stops producing bytes without
 	// ending. It bounds the gap between tokens, not the length of the stream,
 	// which is the only bound that works for a local model whose legitimate
@@ -100,9 +104,10 @@ type Options struct {
 	// Response.Decoding.FallbackFormat.
 	TextToolFallback bool
 	// HeaderTimeout bounds the wait for response headers: zero keeps the
-	// transport's default for the endpoint (see transport.Client), negative
-	// disables the bound. It is a time-to-first-byte limit and never cuts off a
-	// stream that is already flowing.
+	// transport's default for the endpoint (see transport.Client) unless
+	// StallTimeout is negative (which disables both), and negative disables
+	// the bound. It is a time-to-first-byte limit and never cuts off a stream
+	// that is already flowing.
 	HeaderTimeout time.Duration
 
 	// stallClock drives the stall watchdog. Unexported because production has
@@ -179,7 +184,7 @@ func New(opts Options) *Adapter {
 	switch {
 	case opts.HeaderTimeout > 0:
 		client.ResponseHeaderTimeout = opts.HeaderTimeout
-	case opts.HeaderTimeout < 0:
+	case opts.HeaderTimeout < 0, opts.HeaderTimeout == 0 && opts.StallTimeout < 0:
 		client.ResponseHeaderTimeout = 0
 	}
 	return &Adapter{opts: opts, client: client}
@@ -225,6 +230,14 @@ type wireRequest struct {
 	// KeepAlive is an Ollama field. omitempty drops it for every other server
 	// when the caller did not set one.
 	KeepAlive string `json:"keep_alive,omitempty"`
+	// Options carries Ollama-specific runtime parameters (such as num_ctx).
+	// Populated only when Options.SendOllamaNumCtx is enabled and Request.NumCtx
+	// is positive, so non-Ollama servers never see the key.
+	Options *ollamaOptions `json:"options,omitempty"`
+}
+
+type ollamaOptions struct {
+	NumCtx int `json:"num_ctx,omitempty"`
 }
 
 type streamOpts struct {
@@ -269,7 +282,7 @@ func (m wireMessage) MarshalJSON() ([]byte, error) {
 }
 
 type wireToolCall struct {
-	Index    int          `json:"index,omitempty"`
+	Index    *int         `json:"index,omitempty"`
 	ID       string       `json:"id,omitempty"`
 	Type     string       `json:"type,omitempty"`
 	Function wireCallFunc `json:"function"`
@@ -299,8 +312,18 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)), nil
+	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).bindContext(ctx), nil
 }
+
+// AttemptGateSupported declares that every chat-completions HTTP attempt,
+// retries included, goes through the shared transport admission gate: Stream's
+// only HTTP call is PostStream on a.client, which admits each attempt before
+// sending it.
+func (*Adapter) AttemptGateSupported() bool { return true }
+
+// AppliedMaxTokens answers budget.MaxTokensReporter: the output cap this
+// adapter will actually send on the wire.
+func (a *Adapter) AppliedMaxTokens(req llm.Request) int { return a.appliedMaxTokens(req) }
 
 // appliedMaxTokens is the bound this adapter will actually send. One owner, so
 // the number on the wire and the number reported back cannot drift.
@@ -337,6 +360,9 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 		Stop:                req.Stop,
 		KeepAlive:           req.KeepAlive,
 	}
+	if a.opts.SendOllamaNumCtx && req.NumCtx > 0 {
+		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
+	}
 	if req.System != "" {
 		out.Messages = append(out.Messages, wireMessage{Role: "system", Content: req.System})
 	}
@@ -345,7 +371,13 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: message %d: %w", a.opts.Name, i, err)
 		}
-		out.Messages = append(out.Messages, converted...)
+		for _, wm := range converted {
+			if wm.Role == "user" && len(out.Messages) > 0 && out.Messages[len(out.Messages)-1].Role == "user" {
+				out.Messages[len(out.Messages)-1].Content += "\n\n" + wm.Content
+				continue
+			}
+			out.Messages = append(out.Messages, wm)
+		}
 	}
 	for _, tool := range req.Tools {
 		params := tool.InputSchema

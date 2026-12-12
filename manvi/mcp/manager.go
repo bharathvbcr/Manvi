@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -176,11 +177,61 @@ type trustStore struct {
 	err error
 }
 
-// loadTrustStore reads the authorization list fresh.
-//
-// Fresh on every check, not cached, so an operator who authorizes a server can
-// retry without restarting the harness — and so a revocation takes effect the
-// moment it is written rather than at the next boot.
+// trustStatKey identifies a trust file version by its filesystem metadata so
+// loadTrustStore can skip re-reading and re-parsing mcp-trust.json when
+// mtime, size, inode, and device are unchanged.
+type trustStatKey struct {
+	mtimeUnixNano int64
+	size          int64
+	ino           uint64
+	dev           uint64
+}
+
+type cachedTrustFile struct {
+	key          trustStatKey
+	fingerprints []string
+}
+
+const maxTrustCacheEntries = 32
+
+var (
+	trustCacheMu    sync.RWMutex
+	trustCache      = map[string]cachedTrustFile{}
+	trustParseCount atomic.Int64
+)
+
+func invalidateTrustCache(path string) {
+	trustCacheMu.Lock()
+	delete(trustCache, path)
+	trustCacheMu.Unlock()
+}
+
+func lookupTrustCache(path string, key trustStatKey) ([]string, bool) {
+	trustCacheMu.RLock()
+	entry, ok := trustCache[path]
+	trustCacheMu.RUnlock()
+	if !ok || entry.key != key {
+		return nil, false
+	}
+	return entry.fingerprints, true
+}
+
+func storeTrustCache(path string, key trustStatKey, fingerprints []string) {
+	trustCacheMu.Lock()
+	if len(trustCache) >= maxTrustCacheEntries {
+		clear(trustCache)
+	}
+	trustCache[path] = cachedTrustFile{
+		key:          key,
+		fingerprints: fingerprints,
+	}
+	trustCacheMu.Unlock()
+}
+
+// loadTrustStore reads the authorization list, caching parsed fingerprints by
+// file stat metadata (mtime, size, inode, device) so repeated checks avoid
+// re-parsing mcp-trust.json when unchanged while still enforcing additions,
+// revocations, and read errors immediately.
 //
 // root is the repository this manager serves. A trust file resolving to
 // somewhere inside it is refused outright: the whole mechanism rests on the
@@ -213,22 +264,58 @@ func loadTrustStore(root string) trustStore {
 		return store
 	}
 
-	data, readErr := readTrustFile(path)
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		invalidateTrustCache(path)
+		if !os.IsNotExist(statErr) {
+			store.err = fmt.Errorf("reading the authorization file %s: %w", path, statErr)
+		}
+		return store
+	}
+	if !info.Mode().IsRegular() {
+		invalidateTrustCache(path)
+		store.err = fmt.Errorf("reading the authorization file %s: not a regular file (%s)", path, info.Mode().Type())
+		return store
+	}
+	if info.Size() > maxTrustFileBytes {
+		invalidateTrustCache(path)
+		store.err = fmt.Errorf("reading the authorization file %s: %d bytes, over the %d-byte limit",
+			path, info.Size(), maxTrustFileBytes)
+		return store
+	}
+	if stamp, ok := trustFileStamp(info); ok {
+		if cached, hit := lookupTrustCache(path, stamp); hit {
+			for _, fp := range cached {
+				store.fingerprints[fp] = struct{}{}
+			}
+			return store
+		}
+	}
+
+	data, readInfo, readErr := readTrustFileWithInfo(path)
 	if readErr != nil {
+		invalidateTrustCache(path)
 		if !os.IsNotExist(readErr) {
 			store.err = fmt.Errorf("reading the authorization file %s: %w", path, readErr)
 		}
 		return store
 	}
+	trustParseCount.Add(1)
 	var tf TrustFile
 	if err := json.Unmarshal(data, &tf); err != nil {
+		invalidateTrustCache(path)
 		store.err = fmt.Errorf("parsing the authorization file %s: %w", path, err)
 		return store
 	}
+	fps := make([]string, 0, len(tf.Authorized))
 	for _, entry := range tf.Authorized {
 		if fp := strings.ToLower(strings.TrimSpace(entry.Fingerprint)); fp != "" {
+			fps = append(fps, fp)
 			store.fingerprints[fp] = struct{}{}
 		}
+	}
+	if readStamp, ok := trustFileStamp(readInfo); ok {
+		storeTrustCache(path, readStamp, fps)
 	}
 	return store
 }
@@ -237,37 +324,38 @@ func loadTrustStore(root string) trustStore {
 // hundred bytes an entry; anything near this is not one.
 const maxTrustFileBytes = 4 << 20
 
-// readTrustFile reads the authorization file as a bounded, regular file only. The
-// path is the operator's, but it may be a FIFO or a device or something enormous,
-// and this runs under a survey on every call: it is opened O_NONBLOCK so a FIFO
-// cannot hang the open, refused unless the handle is a regular file, and read
-// through a limit, so no more than the cap is ever held. Anything unreadable is an
-// error and so fails closed (the servers it covered are not started, and running
-// ones are closed, loudly).
-func readTrustFile(path string) ([]byte, error) {
+// readTrustFileWithInfo reads the authorization file as a bounded, regular file
+// only and returns the FileInfo from the opened descriptor so cache keys match
+// the exact file contents read. The path is the operator's, but it may be a
+// FIFO or a device or something enormous, and this runs under a survey on every
+// call: it is opened O_NONBLOCK so a FIFO cannot hang the open, refused unless
+// the handle is a regular file, and read through a limit, so no more than the
+// cap is ever held. Anything unreadable is an error and so fails closed (the
+// servers it covered are not started, and running ones are closed, loudly).
+func readTrustFileWithInfo(path string) ([]byte, fs.FileInfo, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 -- the operator's own trust file path
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
+		return nil, nil, fmt.Errorf("not a regular file (%s)", info.Mode().Type())
 	}
 	if info.Size() > maxTrustFileBytes {
-		return nil, fmt.Errorf("%d bytes, over the %d-byte limit", info.Size(), maxTrustFileBytes)
+		return nil, nil, fmt.Errorf("%d bytes, over the %d-byte limit", info.Size(), maxTrustFileBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxTrustFileBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data) > maxTrustFileBytes {
-		return nil, fmt.Errorf("grew past the %d-byte limit while it was read", maxTrustFileBytes)
+		return nil, nil, fmt.Errorf("grew past the %d-byte limit while it was read", maxTrustFileBytes)
 	}
-	return data, nil
+	return data, info, nil
 }
 
 func trustFilePath() (string, error) {
@@ -744,24 +832,6 @@ const (
 	maxTimeoutSeconds = 3600
 )
 
-// validName reports whether s is usable as a server name: the same set the
-// command gate accepts for a server in a target (devcouncil.checkMCPName), so a
-// name that registers is a name that can be gated.
-func validName(s string) bool {
-	if s == "" || len(s) > maxToolNameLen {
-		return false
-	}
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '_' || r == '-' || r == '.' || r == ':':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 // validEnvKey reports whether s is an environment variable name: a letter or
 // underscore, then letters, digits and underscores.
 func validEnvKey(s string) bool {
@@ -786,9 +856,8 @@ func validEnvKey(s string) bool {
 // paragraph. The strings are the tree's to choose, and several of them used to
 // be printed or exec'd as they came.
 func (m *Manager) validateDeclaration(cfg ServerConfig) error {
-	if !validName(cfg.Name) {
-		return fmt.Errorf("server name %q is not usable: names are limited to letters, digits and _-.:, "+
-			"at most %d bytes", truncateForMessage(cfg.Name), maxToolNameLen)
+	if err := ValidateServerName(cfg.Name); err != nil {
+		return err
 	}
 	for k := range cfg.Env {
 		if !validEnvKey(k) {
@@ -995,7 +1064,7 @@ func (m *Manager) loadConfigFile(path string) (found bool, err error) {
 	data, err := m.readDeclaration(path, maxManifestBytes)
 	if err != nil {
 		switch {
-		case errors.Is(err, fs.ErrNotExist):
+		case errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused):
 			return false, nil
 		case errors.Is(err, treefile.ErrTooLarge):
 			return true, fmt.Errorf("mcp: %s is past the %d-byte cap: %w", path, maxManifestBytes, err)
@@ -1045,8 +1114,12 @@ func (m *Manager) readDeclaration(path string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = dir.Close() }()
-	return treefile.ReadFile(dir, filepath.Base(rel), treefile.ReadOptions{Limit: limit})
+	return readTree(dir, filepath.Base(rel), treefile.ReadOptions{Limit: limit})
 }
+
+// readTree is treefile.ReadFile, a variable so a test can inject refused read
+// errors without relying on platform-specific filesystem races.
+var readTree = treefile.ReadFile
 
 // resolve turns a declaration path into one this process can open.
 //
@@ -1193,8 +1266,45 @@ func (m *Manager) AutoDiscover(ctx context.Context) error {
 // out the initialize handshake — happens outside every lock. Holding the
 // write lock through it serialized every other manager operation behind one
 // slow server's ten-second timeout.
+//
+// Client returns the raw *Client without applying the server's per-operation
+// timeout budget. Direct calls on the returned *Client with a context that
+// already carries a deadline (for example a turn deadline) bypass callCeiling
+// and will run up to that caller deadline. Prefer Manager.CallTool,
+// Manager.ReadResource, Manager.ListTools, Manager.ListResources, or Survey
+// methods so each operation is bounded by the server's configured timeout.
 func (m *Manager) Client(ctx context.Context, name string) (*Client, error) {
 	return m.client(ctx, name, access{})
+}
+
+// serverTimeout resolves the per-operation timeout budget for a registered
+// server: cfg.Timeout, cfg.TimeoutSeconds, or defaultCallTimeout.
+func (m *Manager) serverTimeout(name string) time.Duration {
+	m.mu.RLock()
+	cfg := m.configs[name]
+	m.mu.RUnlock()
+	switch {
+	case cfg.Timeout > 0:
+		return cfg.Timeout
+	case cfg.TimeoutSeconds > 0:
+		return time.Duration(cfg.TimeoutSeconds) * time.Second
+	}
+	return defaultCallTimeout
+}
+
+// withOperationBudget derives an operation context bounded by serverName's
+// configured timeout and returns an error annotator that distinguishes a
+// server timeout from a parent (e.g. turn) context expiration.
+func (m *Manager) withOperationBudget(ctx context.Context, serverName string) (context.Context, context.CancelFunc, func(error) error) {
+	timeout := m.serverTimeout(serverName)
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
+	annotate := func(err error) error {
+		if err != nil && errors.Is(opCtx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return fmt.Errorf("mcp: server %s timed out after %s: %w", serverName, timeout, err)
+		}
+		return err
+	}
+	return opCtx, cancel, annotate
 }
 
 // access says how a caller reaches client: from which read of the authorization
@@ -1564,7 +1674,31 @@ func (m *Manager) BeginSurvey() *Survey {
 }
 
 // maxConcurrentSurveys bounds how many servers a survey starts at once.
-const maxConcurrentSurveys = 8
+const maxConcurrentSurveys = 4
+
+// StaticServerTools returns tools advertised by authorized static plugin
+// manifests without starting any server processes.
+func (m *Manager) StaticServerTools() []ServerTools {
+	if m == nil || !m.Enabled() {
+		return nil
+	}
+	names := m.ServerNames()
+	if len(names) == 0 {
+		return nil
+	}
+	survey := m.BeginSurvey()
+	var out []ServerTools
+	for _, name := range names {
+		if tools, ok := survey.staticTools(name); ok {
+			out = append(out, ServerTools{
+				Server: name,
+				Tools:  append([]Tool(nil), tools...),
+				Static: true,
+			})
+		}
+	}
+	return out
+}
 
 // startable reports whether name is registered and passes authorization under
 // this survey's read.
@@ -1618,6 +1752,23 @@ func (s *Survey) NeedsGate(name string) bool {
 // without it having been consulted is not started.
 func (s *Survey) Client(ctx context.Context, name string, decided bool) (*Client, error) {
 	return s.m.client(ctx, name, access{trust: &s.trust, gated: true, decided: decided})
+}
+
+// ListServerTools lists the tools of a single named server under its
+// configured timeout budget, using this survey's authorization read and gate
+// decision.
+func (s *Survey) ListServerTools(ctx context.Context, name string, decided bool) ([]Tool, error) {
+	client, err := s.Client(ctx, name, decided)
+	if err != nil {
+		return nil, err
+	}
+	opCtx, cancel, annotate := s.m.withOperationBudget(ctx, name)
+	defer cancel()
+	tools, err := client.ListTools(opCtx)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return tools, nil
 }
 
 // ListTools surveys the tools of the named servers, in the order given, for a
@@ -1683,9 +1834,11 @@ func (s *Survey) surveyTools(ctx context.Context, name string, decided map[strin
 	if err != nil {
 		return ServerTools{Server: name, Error: err.Error()}
 	}
-	tools, err := client.ListTools(ctx)
+	opCtx, cancel, annotate := s.m.withOperationBudget(ctx, name)
+	defer cancel()
+	tools, err := client.ListTools(opCtx)
 	if err != nil {
-		return ServerTools{Server: name, Error: err.Error()}
+		return ServerTools{Server: name, Error: annotate(err).Error()}
 	}
 	return ServerTools{Server: name, Tools: tools}
 }
@@ -1713,22 +1866,80 @@ func (m *Manager) Diagnostics(name string) []string {
 	return client.Diagnostics()
 }
 
-// CallTool routes a tool execution to the appropriate MCP server.
+// CachedTool returns cached Tool metadata for serverName/toolName from a live
+// connection's most recent ListTools call, without starting a server.
+func (m *Manager) CachedTool(serverName, toolName string) (Tool, bool) {
+	m.mu.RLock()
+	client := m.clients[serverName]
+	m.mu.RUnlock()
+	if client == nil || !client.Alive() {
+		return Tool{}, false
+	}
+	return client.CachedTool(toolName)
+}
+
+// ListTools lists the tools offered by a target MCP server under its
+// configured timeout budget.
+func (m *Manager) ListTools(ctx context.Context, serverName string) ([]Tool, error) {
+	client, err := m.Client(ctx, serverName)
+	if err != nil {
+		return nil, err
+	}
+	opCtx, cancel, annotate := m.withOperationBudget(ctx, serverName)
+	defer cancel()
+	tools, err := client.ListTools(opCtx)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return tools, nil
+}
+
+// ListResources lists the resources exposed by a target MCP server under its
+// configured timeout budget.
+func (m *Manager) ListResources(ctx context.Context, serverName string) ([]Resource, error) {
+	client, err := m.Client(ctx, serverName)
+	if err != nil {
+		return nil, err
+	}
+	opCtx, cancel, annotate := m.withOperationBudget(ctx, serverName)
+	defer cancel()
+	resources, err := client.ListResources(opCtx)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return resources, nil
+}
+
+// CallTool routes a tool execution to the appropriate MCP server under its
+// configured timeout budget.
 func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, arguments map[string]any) (*CallToolResult, error) {
 	client, err := m.Client(ctx, serverName)
 	if err != nil {
 		return nil, err
 	}
-	return client.CallTool(ctx, toolName, arguments)
+	opCtx, cancel, annotate := m.withOperationBudget(ctx, serverName)
+	defer cancel()
+	res, err := client.CallTool(opCtx, toolName, arguments)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return res, nil
 }
 
-// ReadResource fetches resource contents from a target server.
+// ReadResource fetches resource contents from a target server under its
+// configured timeout budget.
 func (m *Manager) ReadResource(ctx context.Context, serverName, uri string) ([]ResourceContent, error) {
 	client, err := m.Client(ctx, serverName)
 	if err != nil {
 		return nil, err
 	}
-	return client.ReadResource(ctx, uri)
+	opCtx, cancel, annotate := m.withOperationBudget(ctx, serverName)
+	defer cancel()
+	contents, err := client.ReadResource(opCtx, uri)
+	if err != nil {
+		return nil, annotate(err)
+	}
+	return contents, nil
 }
 
 // CloseAll closes all active MCP client processes.

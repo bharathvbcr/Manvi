@@ -564,7 +564,7 @@ func TestManagedContinueBoundsTheMessageTheRateAndThePreparation(t *testing.T) {
 	}
 	for name, params := range map[string]string{
 		"no request id": `{"id":"run","message":"x"}`,
-		"unknown field": `{"id":"run","request_id":"r","message":"x","resume":true}`,
+		"duplicate key": `{"id":"run","id":"run","request_id":"r","message":"x"}`,
 		"no run":        `{"request_id":"r","message":"x"}`,
 		"not json":      `[1]`,
 	} {
@@ -907,4 +907,134 @@ func TestManagedActivateSurfacesProviderThreadID(t *testing.T) {
 	if receipt.Item.ProviderThreadID != "thread" {
 		t.Fatalf("Activate receipt provider_thread_id = %q, want %q (raw=%s)", receipt.Item.ProviderThreadID, "thread", raw)
 	}
+}
+
+func TestManagedContinueTurn2SucceedsAfterFullTurn1Output(t *testing.T) {
+	m := continuable(t, func(s *managedTestSession) {
+		s.leaveOpen = true
+		s.continueOpen = true
+	})
+	m.startContinuable(2)
+	// Wait for Turn 1 to start, then emit more than maxManagedOutput (128 KiB)
+	// including neutralised escapes and multi-byte UTF-8 runes.
+	for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("Turn 1 never began: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	chunk := strings.Repeat(`a\x1b日本語`, (maxManagedOutput/len(`a\x1b日本語`))+64)
+	m.session.events <- codingagent.Event{TurnID: "turn", Text: chunk, Status: "completed"}
+	m.awaitState("parked")
+
+	// Turn 2 must succeed rather than failing with ErrContinueLimit.
+	res2, err := m.send("full-turn-c1", "Continue after huge turn 1")
+	if err != nil || res2.State != "delivered" || res2.Turn != 2 {
+		t.Fatalf("Turn 2 follow-up after full Turn 1 = %+v, %v", res2, err)
+	}
+	// Emit another full buffer during Turn 2, then send Turn 3.
+	m.session.events <- codingagent.Event{Text: chunk, Status: "completed"}
+	m.awaitState("parked")
+	res3, err := m.send("full-turn-c2", "Continue after huge turn 2")
+	if err != nil || res3.State != "delivered" || res3.Turn != 3 {
+		t.Fatalf("Turn 3 follow-up = %+v, %v", res3, err)
+	}
+	m.session.events <- codingagent.Event{Text: "final answer", Status: "completed"}
+	run, raw := m.finished()
+	if run.State != "exited" || run.ProviderState != "completed" {
+		t.Fatalf("run ended as %s/%s: %s", run.State, run.ProviderState, raw)
+	}
+	var row struct {
+		Item struct {
+			Output    string `json:"output"`
+			Truncated bool   `json:"output_truncated"`
+		} `json:"item"`
+	}
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatalf("unmarshal finished run: %v", err)
+	}
+	if !row.Item.Truncated {
+		t.Fatalf("expected output_truncated=true after >128 KiB output")
+	}
+	if len(row.Item.Output) > maxManagedOutput {
+		t.Fatalf("saved output len = %d > maxManagedOutput %d", len(row.Item.Output), maxManagedOutput)
+	}
+	if !wellFormedNeutralised(row.Item.Output) {
+		t.Fatal("saved output is not well-formed neutralised UTF-8")
+	}
+	for _, want := range []string{`[follow-up 1 claimed: request "full-turn-c1"`, `[follow-up 2 claimed: request "full-turn-c2"`} {
+		if !strings.Contains(row.Item.Output, want) {
+			t.Fatalf("saved output missing durable claim %q", want)
+		}
+	}
+}
+
+func TestCompactOutputForClaimPreservesPriorClaimsAndNeutralisedBoundaries(t *testing.T) {
+	c := newContinuation(3)
+	job := &managedJob{maxContinue: 3, cont: c}
+	claim1 := "\n[follow-up 1 claimed: request \"c1\", 5 bytes, sha256 " + strings.Repeat("a", 64) + "]\n"
+	turn1 := strings.Repeat(`\u{202E}`, 8000)
+	job.output.WriteString(turn1)
+	c1Start := job.output.Len()
+	job.output.WriteString(claim1)
+	c.claimSpans = append(c.claimSpans, outputSpan{start: c1Start, end: job.output.Len()})
+	// Fill the rest of job.output up to exact maxManagedOutput with neutralised escapes.
+	rem := maxManagedOutput - job.output.Len()
+	job.output.WriteString(strings.Repeat(`\x1b`, rem/4))
+	if pad := maxManagedOutput - job.output.Len(); pad > 0 {
+		job.output.WriteString(strings.Repeat("z", pad))
+	}
+	if job.output.Len() != maxManagedOutput {
+		t.Fatalf("setup len = %d, want %d", job.output.Len(), maxManagedOutput)
+	}
+
+	claim2 := "\n[follow-up 2 claimed: request \"c2\", 9 bytes, sha256 " + strings.Repeat("b", 64) + "]\n"
+	if !compactOutputForClaim(job, c, len(claim2)) {
+		t.Fatal("compactOutputForClaim returned false")
+	}
+	if !job.truncated {
+		t.Fatal("expected job.truncated = true after compaction")
+	}
+	if job.output.Len()+len(claim2) > maxManagedOutput {
+		t.Fatalf("compacted len %d + claim %d > maxManagedOutput %d", job.output.Len(), len(claim2), maxManagedOutput)
+	}
+	job.output.WriteString(claim2)
+	out := job.output.String()
+	if !strings.Contains(out, claim1) {
+		t.Fatal("compaction dropped prior durable claim1")
+	}
+	if !strings.Contains(out, claim2) {
+		t.Fatal("new claim2 missing after compaction")
+	}
+	if !wellFormedNeutralised(out) {
+		t.Fatal("compacted output broke a neutralised escape or UTF-8 rune")
+	}
+}
+
+func TestManagedContinueIdleDeadlineDoesNotDriftAfterRefusal(t *testing.T) {
+	wasIdle := managedIdleBudget
+	managedIdleBudget = 10 * time.Second
+	t.Cleanup(func() { managedIdleBudget = wasIdle })
+
+	m := continuable(t, func(s *managedTestSession) {
+		s.continueErr = func(int) error { return codingagent.RefuseContinue(codingagent.ErrProviderRejected) }
+	})
+	m.startContinuable(2)
+	parkedBefore := m.awaitState("parked")
+	if parkedBefore.IdleDeadline == 0 {
+		t.Fatalf("expected non-zero IdleDeadline when parked: %+v", parkedBefore)
+	}
+	// Advance wall clock past at least one whole second so any re-computation of
+	// time.Now().Add(managedIdleBudget) would change IdleDeadline.
+	time.Sleep(1100 * time.Millisecond)
+
+	_, err := m.send("refused-1", "this will be refused")
+	wantContinueCode(t, err, ErrDependency)
+
+	parkedAfter := m.awaitState("parked")
+	if parkedAfter.IdleDeadline != parkedBefore.IdleDeadline {
+		t.Fatalf("IdleDeadline drifted after refused follow-up: before=%d after=%d", parkedBefore.IdleDeadline, parkedAfter.IdleDeadline)
+	}
+	m.stop()
+	m.finished()
 }

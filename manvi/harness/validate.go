@@ -34,6 +34,9 @@ const (
 	// MaxRoleDescriptionRunes and MaxRolePromptRunes bound one role's text.
 	MaxRoleDescriptionRunes = 512
 	MaxRolePromptRunes      = 8192
+	// MaxPostTurnBounces bounds how many end-of-turn bounces a spec's post_turn
+	// policy may configure, matching agent.MaxCheckpointBounces.
+	MaxPostTurnBounces = 2
 )
 
 var toolName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
@@ -207,6 +210,14 @@ func (s Spec) Validate(env Env) Problems {
 
 	if s.Lessons != "" && !ValidName(s.Lessons) {
 		add("lessons", "%s is not a lessons library name: %s", QuoteName(s.Lessons), nameRule)
+	}
+	if s.PostTurn != nil {
+		if s.PostTurn.MaxBounces < 0 || s.PostTurn.MaxBounces > MaxPostTurnBounces {
+			add("post_turn.max_bounces", "max_bounces %d is outside 0..%d", s.PostTurn.MaxBounces, MaxPostTurnBounces)
+		}
+		if s.PostTurn.ReviewSkill != "" && !ValidSkillName(s.PostTurn.ReviewSkill) {
+			add("post_turn.review_skill", "%s is not a skill name: %s", QuoteName(s.PostTurn.ReviewSkill), nameRule)
+		}
 	}
 	return out
 }

@@ -22,6 +22,10 @@ func TestScrubDecodedStringsWithoutChangingOpaqueContinuation(t *testing.T) {
 	if _, err := l.DeriveMessages(); err != nil {
 		t.Fatal(err)
 	}
+	// An unchanged assistant message keeps opaque replay_state byte-for-byte
+	// intact, even when replay_state contains a string the scrubber watches.
+	mustAppend(t, l, AssistantMessage, MessageData{Message: llm.Message{Role: llm.RoleAssistant, Provenance: &llm.AssistantProvenance{Provider: "gemini", Model: "model", ReplayState: opaque}, Content: []llm.ContentBlock{llm.TextBlock{Text: "clean"}}}})
+	// A rewritten assistant message drops replay_state whole and marks it redacted.
 	mustAppend(t, l, AssistantMessage, MessageData{Message: llm.Message{Role: llm.RoleAssistant, Provenance: &llm.AssistantProvenance{Provider: "gemini", Model: "model", ReplayState: opaque}, Content: []llm.ContentBlock{llm.TextBlock{Text: secret}}}})
 	mustAppend(t, l, ToolResult, ToolResultData{ToolCallID: "call", Text: secret})
 	for _, log := range []*Log{l, func() *Log {
@@ -35,14 +39,17 @@ func TestScrubDecodedStringsWithoutChangingOpaqueContinuation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		text, ok := messages[1].Content[0].(llm.TextBlock)
+		if string(messages[1].Provenance.ReplayState) != string(opaque) {
+			t.Errorf("unchanged assistant message opaque continuation was modified: %s", messages[1].Provenance.ReplayState)
+		}
+		text, ok := messages[2].Content[0].(llm.TextBlock)
 		if !ok || text.Text != "[redacted]" {
 			t.Errorf("escaped secret was not scrubbed")
 		}
-		if string(messages[1].Provenance.ReplayState) != string(opaque) {
-			t.Errorf("opaque continuation was modified")
+		if len(messages[2].Provenance.ReplayState) != 0 {
+			t.Errorf("rewritten assistant message kept opaque continuation: %s", messages[2].Provenance.ReplayState)
 		}
-		result, ok := messages[2].Content[0].(llm.ToolResultBlock)
+		result, ok := messages[3].Content[0].(llm.ToolResultBlock)
 		if !ok {
 			t.Fatal("missing result")
 		}
@@ -343,6 +350,12 @@ func TestStructuralKeysSurviveEveryScrubberState(t *testing.T) {
 				// dropped whole, which is its own rule, not a rename.
 				delete(want, "/message/content[]/signature")
 				delete(got, "/message/content[]/signature")
+				if name == "unarmed" && e.Type == AssistantMessage {
+					// Rewriting an assistant message evicts replay_state and
+					// marks replay_state_redacted, which is its own rule.
+					delete(want, "/message/provenance/replay_state")
+					delete(got, "/replay_state_redacted")
+				}
 				for path := range want {
 					if !got[path] {
 						t.Errorf("%s: key %s was renamed or lost: %s", e.Type, path, out)
@@ -426,7 +439,7 @@ func TestSchemaKeysCoverTheRecordsTheAgentEmits(t *testing.T) {
 // the call or result with no error, so the schema's keys keep their names and
 // the value the scrubber was told about is still removed where it is data.
 func TestSchemaKeyNamedLikeASecretIsNotRenamed(t *testing.T) {
-	for _, name := range []string{"kind", "role", "content", "message", "arguments", "provenance", "tool_call_id", "media_type", "reasoning_redacted", "is_error", "replay_state"} {
+	for _, name := range []string{"kind", "role", "content", "message", "arguments", "provenance", "tool_call_id", "media_type", "reasoning_redacted", "replay_state_redacted", "is_error", "replay_state"} {
 		t.Run(name, func(t *testing.T) {
 			scrub := func(s string) string { return strings.ReplaceAll(s, name, "[redacted]") }
 			plain, scrubbed := NewLog(), NewLog()
