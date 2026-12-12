@@ -25,12 +25,16 @@ func (a *App) scroll(t ActionScroll) []Effect {
 	}
 	if card := v.Approval(); card != nil {
 		// The card is modal for the wheel exactly as it is for keys and
-		// clicks: a notch moves the highlight between options, and the
-		// transcript behind an unanswered question does not scroll. A notch
-		// is input like any other, so until the card is ready for one it is
-		// dropped and restarts the quiet period; it never opens the gate.
+		// clicks: a notch over an overflowing body scrolls the card body, and
+		// otherwise moves the highlight between options. A notch is input like
+		// any other, so until the card is ready for one it is dropped and
+		// restarts the quiet period; it never opens the gate.
 		if card.wheel() {
-			card.Next(sign(t.Delta))
+			if card.bodyRect.Contains(t.X, t.Y) && card.bodyTotal > card.bodyViewH {
+				card.ScrollBody(t.Delta)
+			} else {
+				card.Next(sign(t.Delta))
+			}
 		}
 		return nil
 	}

@@ -113,12 +113,13 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 			Root:         root,
 			DevmapBinary: toolBinary("MANVI_MAP_BINARY", "devmap"),
 		},
-		ExtraSkillDirs:    harness.ConfiguredExtraSkillDirs(),
-		WithholdBatch:     batchToolWithheld(reg),
-		ExecContainment:   execContainmentMode(reg),
-		KnownSecret:       knownSecretIn(toolScrubber, toolResolver),
-		KnownSecretMaxLen: knownSecretMaxLenIn(toolScrubber, toolResolver),
-		Work:              work,
+		ExtraSkillDirs:            harness.ConfiguredExtraSkillDirs(),
+		WithholdBatch:             batchToolWithheld(reg),
+		ExecContainment:           execContainmentMode(reg),
+		ExecContainmentAllowPaths: execContainmentAllowPaths(reg),
+		KnownSecret:               knownSecretIn(toolScrubber, toolResolver),
+		KnownSecretMaxLen:         knownSecretMaxLenIn(toolScrubber, toolResolver),
+		Work:                      work,
 	})
 	if err != nil {
 		_ = mc.Close()
@@ -147,6 +148,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// instead of outliving it. CloseAll existed and was tested, but nothing
 	// ever called it until this teardown was registered.
 	onProcessExit(func() {
+		native.Close()
 		_ = mc.Close()
 		_ = core.plugins.Close()
 	})

@@ -331,3 +331,68 @@ func containsString(haystack []string, want string) bool {
 	}
 	return false
 }
+
+// callbackApprover runs a hook during Approve so a test can deterministically
+// simulate a concurrent filesystem swap inside the approval window.
+type callbackApprover struct {
+	approve func(ctx context.Context, req ui.Request) (ui.Decision, error)
+}
+
+func (a *callbackApprover) Approve(ctx context.Context, req ui.Request) (ui.Decision, error) {
+	return a.approve(ctx, req)
+}
+
+// TestDeleteFileRefusesDirectorySwapDuringEscalation verifies that
+// devcouncil_delete_file pins its target before policy evaluation and
+// escalation. Swapping a parent directory to a symlink pointing at a protected
+// directory (.devcouncil) while the approval prompt is open must be refused,
+// leaving the protected file intact.
+func TestDeleteFileRefusesDirectorySwapDuringEscalation(t *testing.T) {
+	f := newFixture(t)
+	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
+
+	canary := filepath.Join(f.root, ".devcouncil", "canary.txt")
+	if err := os.MkdirAll(filepath.Dir(canary), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(canary, []byte("protected\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	subDir := filepath.Join(f.root, "sub")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "canary.txt"), []byte("disposable\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	swapped := false
+	f.withApprover(&callbackApprover{
+		approve: func(ctx context.Context, req ui.Request) (ui.Decision, error) {
+			if err := os.RemoveAll(subDir); err != nil {
+				return ui.Decision{}, err
+			}
+			if err := os.Symlink(".devcouncil", subDir); err != nil {
+				return ui.Decision{}, err
+			}
+			swapped = true
+			return ui.Decision{Allow: true, Reason: "approved", By: "human"}, nil
+		},
+	})
+
+	res := f.call("devcouncil_delete_file", map[string]string{"path": "sub/canary.txt"})
+	if !swapped {
+		t.Fatal("approver was not invoked; the escalation window was not exercised")
+	}
+	if !res.IsError {
+		t.Fatalf("deleteFile unlinked through a directory swapped during escalation: %+v", res)
+	}
+	if !strings.Contains(res.Text, "identity") && !strings.Contains(res.Text, "symbolic") {
+		t.Fatalf("refused for the wrong reason: %q", res.Text)
+	}
+	after, err := os.ReadFile(canary)
+	if err != nil || string(after) != "protected\n" {
+		t.Fatalf(".devcouncil/canary.txt was damaged or deleted: %q (%v)", after, err)
+	}
+}

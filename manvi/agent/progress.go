@@ -188,11 +188,17 @@ func (p *progressTracker) mutated(name string, result tools.Result) bool {
 
 // endStep folds a finished step into the streak. It returns what the step costs
 // against the budget, and whether it was a step that ran work and got nowhere.
-func (p *progressTracker) endStep(calls, ran int, progressed bool) (cost int, noProgress bool) {
+func (p *progressTracker) endStep(calls, ran, malformed int, progressed bool) (cost int, noProgress bool) {
 	if p == nil {
 		return 1, false
 	}
 	switch {
+	case calls == 0 && malformed > 0:
+		// Malformed-only step: the model tried to invoke a tool and nothing
+		// could be parsed or dispatched. Charge it as a stall and advance the
+		// no-progress streak rather than treating it as benign prose.
+		p.streak++
+		return StallCost, true
 	case calls == 0:
 		// Text only. Whether prose advanced the task is not something this loop
 		// can judge, and guessing in either direction would be inventing an
@@ -210,6 +216,80 @@ func (p *progressTracker) endStep(calls, ran int, progressed bool) (cost int, no
 		p.streak++
 		return StallCost, true
 	}
+}
+
+// ProgressTracker is the exported handle to progressTracker so execution
+// supervisors outside package agent (such as serve's managed session
+// middleware) share the exact same stall-detection implementation.
+type ProgressTracker = progressTracker
+
+// NewProgressTracker constructs a ProgressTracker with an explicit set of
+// mutating tool names (nil or empty means all tools are evaluated by result
+// digest unless named as mutating).
+func NewProgressTracker(mutating map[string]bool) *ProgressTracker {
+	m := make(map[string]bool, len(mutating))
+	for k, v := range mutating {
+		if v {
+			m[k] = true
+		}
+	}
+	return &progressTracker{
+		mutating: m,
+		seen:     map[[32]byte]struct{}{},
+	}
+}
+
+// Stalled reports whether the tracker has reached NoProgressLimit consecutive
+// no-progress steps.
+func (p *progressTracker) Stalled() bool {
+	return p.stalled()
+}
+
+// StalledAt reports whether the tracker has reached limit consecutive
+// no-progress steps (defaulting to NoProgressLimit when limit <= 0).
+func (p *progressTracker) StalledAt(limit int) bool {
+	if p == nil {
+		return false
+	}
+	if limit <= 0 {
+		limit = NoProgressLimit
+	}
+	return p.streak >= limit
+}
+
+// Streak returns the current consecutive no-progress step count.
+func (p *progressTracker) Streak() int {
+	if p == nil {
+		return 0
+	}
+	return p.streak
+}
+
+// Interrupted resets the consecutive no-progress streak.
+func (p *progressTracker) Interrupted() {
+	p.interrupted()
+}
+
+// Reset clears both the seen-result digest set and the streak for a new turn.
+func (p *progressTracker) Reset() {
+	if p == nil {
+		return
+	}
+	clear(p.seen)
+	p.streak = 0
+}
+
+// Observe records one dispatched tool call outcome and reports whether it
+// constituted observable progress.
+func (p *progressTracker) Observe(name string, result tools.Result) bool {
+	return p.observe(name, result)
+}
+
+// EndStep folds a finished step into the streak and returns its step cost and
+// whether it produced no observable progress. malformed counts the step's
+// calls whose arguments could not be decoded.
+func (p *progressTracker) EndStep(calls, ran, malformed int, progressed bool) (cost int, noProgress bool) {
+	return p.endStep(calls, ran, malformed, progressed)
 }
 
 // resultDigest keys a result by what came back, never by what was asked for.

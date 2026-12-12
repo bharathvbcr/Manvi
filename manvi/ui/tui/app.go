@@ -198,6 +198,9 @@ func (a *App) Current() *AgentView {
 // time it spends there is not time the operator spent reading it.
 func (a *App) setActive(idx int) {
 	a.leaveCurrent()
+	if a.overlay != nil && a.overlay.Kind == OverlayComplete {
+		a.overlay = nil
+	}
 	a.active = idx
 }
 
@@ -290,11 +293,14 @@ func (a *App) syncCounts() {
 
 // Context is where keys are currently being resolved.
 func (a *App) Context() Context {
-	if a.overlay != nil {
+	if a.overlay != nil && a.overlay.Kind != OverlayComplete {
 		return CtxOverlay
 	}
 	if v := a.Current(); v != nil && v.activeCard() != nil && a.mode == ModeSession {
 		return CtxApproval
+	}
+	if a.overlay != nil {
+		return CtxOverlay
 	}
 	if a.mode == ModeDashboard {
 		return CtxDashboard
@@ -434,6 +440,7 @@ func (a *App) Dispatch(act Action) []Effect {
 	case ActionTurnStarted:
 		if v := a.viewByID(t.SessionID); v != nil {
 			v.SetBusy(true, "working")
+			v.SetQueuePaused(false)
 		}
 		return nil
 
@@ -490,12 +497,22 @@ func (a *App) Dispatch(act Action) []Effect {
 
 	case ActionRune:
 		if a.approvalInert() {
+			if len(t.Runes) == 1 && t.Runes[0] >= '1' && t.Runes[0] <= '9' {
+				if v := a.Current(); v != nil && v.Approval() != nil && v.Approval().ControlsClipped() {
+					a.setNotice(approvalClippedNotice, StatusWarn)
+				}
+			}
 			return nil
 		}
 		return a.rune(t)
 
 	case ActionKey:
 		if !a.keyIsLive(t.Binding) && a.approvalInert() {
+			if t.Binding == "enter" {
+				if v := a.Current(); v != nil && v.Approval() != nil && v.Approval().ControlsClipped() {
+					a.setNotice(approvalClippedNotice, StatusWarn)
+				}
+			}
 			return nil
 		}
 		return a.key(t.Binding)
@@ -608,7 +625,7 @@ func approvalAlwaysLive(binding string) bool {
 // card: without this, Esc to close the palette followed by Enter would land on
 // a card nobody has looked at, and an already armed card would take it.
 func (a *App) noteOverlayInput() {
-	if a.overlay == nil {
+	if a.overlay == nil || a.overlay.Kind == OverlayComplete {
 		return
 	}
 	if v := a.Current(); v != nil {
@@ -623,17 +640,34 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	if v == nil {
 		return nil
 	}
-	v.SetBusy(false, "")
-	v.outcome = outcomeDone
-	if t.Err != nil {
+	closing := v.Status.BusyLabel == "closing"
+	if !closing {
+		v.SetBusy(false, "")
+	}
+	switch {
+	case t.Err != nil:
 		v.outcome = outcomeFailed
 		v.Apply(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: t.Err.Error()})
+	case t.Canceled:
+		v.outcome = outcomeCanceled
+		v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: "turn cancelled"})
+	default:
+		v.outcome = outcomeDone
+		v.SetQueuePaused(false)
+		// A follow-up typed during the turn goes now. It is sent rather than
+		// silently dropped, and it is sent one at a time so a queue of three does
+		// not start three concurrent turns on one session.
+		if next, ok := v.Dequeue(); ok && !closing {
+			return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+		}
+		return nil
 	}
-	// A follow-up typed during the turn goes now. It is sent rather than
-	// silently dropped, and it is sent one at a time so a queue of three does
-	// not start three concurrent turns on one session.
-	if next, ok := v.Dequeue(); ok {
-		return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+	if closing {
+		return nil
+	}
+	if len(v.queued) > 0 {
+		v.SetQueuePaused(true)
+		a.setNotice("queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusWarn)
 	}
 	return nil
 }
@@ -649,6 +683,9 @@ func (a *App) approvalRequested(t ActionApprovalRequest) []Effect {
 	card.done = t.Done
 	card.clock = func() time.Time { return a.now() }
 	v.PushApproval(card)
+	if a.overlay != nil && a.overlay.Kind == OverlayComplete && a.Current() == v {
+		a.overlay = nil
+	}
 	v.Apply(ui.Event{
 		Kind: ui.KindApproval, At: time.Now().UTC(),
 		Text: t.Request.Reason, Rule: t.Request.Rule, Severity: t.Request.Severity,
@@ -678,6 +715,10 @@ func denyEffect(reply chan ui.Decision, why string) Effect {
 func (a *App) accept() []Effect {
 	if a.overlay != nil {
 		if a.overlay.Kind == OverlayComplete {
+			if v := a.Current(); v != nil && v.Approval() != nil {
+				a.overlay = nil
+				return nil
+			}
 			o := a.overlay
 			item, ok := o.Selected()
 			if o.Trigger.Kind == '/' {
@@ -700,7 +741,7 @@ func (a *App) accept() []Effect {
 						return nil
 					}
 					a.overlay = nil
-					return a.submit()
+					return a.forceSubmit()
 				}
 			}
 			if ok {
@@ -723,7 +764,7 @@ func (a *App) accept() []Effect {
 				a.setNotice("/"+item.Value+" "+spec.Args+" — enter sends it", StatusInfo)
 				return nil
 			}
-			return a.submit()
+			return a.forceSubmit()
 		}
 		return a.acceptOverlay()
 	}
@@ -777,17 +818,68 @@ func (a *App) dismiss() []Effect {
 	return a.cancel()
 }
 
-// cancel stops a running turn, or clears the draft when nothing runs.
+// targetView returns the dashboard-highlighted session when in dashboard mode,
+// or the currently active session otherwise.
+func (a *App) targetView() *AgentView {
+	if a.mode == ModeDashboard && len(a.views) > 0 {
+		idx := a.dashboard.Selected()
+		if idx >= 0 && idx < len(a.views) {
+			return a.views[idx]
+		}
+		return nil
+	}
+	return a.Current()
+}
+
+// cancel stops a running turn, escalates a stalled cancellation to force-stop,
+// or clears the draft when nothing runs in session mode.
 func (a *App) cancel() []Effect {
-	v := a.Current()
+	v := a.targetView()
 	if v == nil {
 		return nil
 	}
 	if v.Status.Busy {
-		a.setNotice("cancelling — the draft is kept", StatusWarn)
+		if v.Status.BusyLabel == "closing" {
+			a.setNotice("session is already closing", StatusInfo)
+			return nil
+		}
+		if v.Status.BusyLabel == "cancelling" {
+			v.SetBusy(false, "")
+			v.outcome = outcomeNone
+			v.Apply(ui.Event{
+				Kind: ui.KindNotice,
+				At:   time.Now().UTC(),
+				Text: "turn force-stopped after cancellation stalled",
+			})
+			a.setNotice("turn force-stopped — session is now idle", StatusWarn)
+			return []Effect{EffectForceStop{SessionID: v.ID}}
+		}
+		v.Status.BusyLabel = "cancelling"
+		a.setNotice("cancelling — press ctrl+c again to force-stop (draft kept)", StatusWarn)
 		return []Effect{EffectCancel{SessionID: v.ID}}
 	}
+	if a.mode == ModeDashboard {
+		return nil
+	}
 	return a.clearDraft()
+}
+
+func (a *App) clearQueue() []Effect {
+	v := a.targetView()
+	if v == nil {
+		return nil
+	}
+	n := v.ClearQueue()
+	if n == 0 {
+		a.setNotice("no queued prompts to clear", StatusInfo)
+		return nil
+	}
+	unit := "prompt"
+	if n != 1 {
+		unit = "prompts"
+	}
+	a.setNotice("cleared "+itoa(n)+" queued "+unit, StatusInfo)
+	return nil
 }
 
 func (a *App) clearDraft() []Effect {
@@ -844,6 +936,12 @@ func (a *App) closeSelected() []Effect {
 		return nil
 	}
 	v := a.views[a.dashboard.Selected()]
+	if v.Status.BusyLabel == "closing" {
+		a.setNotice("session is already closing", StatusInfo)
+		return nil
+	}
+	v.SetBusy(true, "closing")
+	a.setNotice("closing session "+v.Title+"…", StatusWarn)
 	return []Effect{EffectCloseSession{SessionID: v.ID}}
 }
 
@@ -884,6 +982,14 @@ func (a *App) submit() []Effect {
 		v.Prompt.Insert('\n')
 		return nil
 	}
+	return a.forceSubmit()
+}
+
+func (a *App) forceSubmit() []Effect {
+	v := a.Current()
+	if v == nil {
+		return nil
+	}
 	if draft := strings.TrimSpace(v.Prompt.Value()); a.Host != nil && strings.HasPrefix(draft, "/") {
 		// A name that runs nothing stays in the composer to be corrected: the
 		// refusal is a hint that fades, and clearing the text with it left
@@ -900,6 +1006,10 @@ func (a *App) submit() []Effect {
 	if strings.HasPrefix(text, "/") {
 		name, args, _ := strings.Cut(strings.TrimPrefix(text, "/"), " ")
 		return a.runCommand(name, args)
+	}
+	if v.Status.BusyLabel == "closing" {
+		a.setNotice("session is closing", StatusWarn)
+		return nil
 	}
 	if v.Status.Busy {
 		// Queued rather than started. Two concurrent turns on one session would

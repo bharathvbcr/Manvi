@@ -129,6 +129,17 @@ const (
 	// looked exactly like one that carried them, and the evidence trail could
 	// not explain the difference in behaviour.
 	PromptAssembled Type = "system/prompt_assembled"
+	// ToolActivated records that dynamic tools were activated into the offered
+	// set, so a resumed session can restore the active working set without
+	// forcing re-discovery.
+	ToolActivated Type = "tool/activated"
+	// ToolDeactivated records that dynamic tools were removed from the offered
+	// set (explicitly or by turn-boundary idle eviction).
+	ToolDeactivated Type = "tool/deactivated"
+	// SerialLookupObserved records passive telemetry when a step makes a single
+	// read-only lookup, tracking consecutive run length without refusing or
+	// altering tool results.
+	SerialLookupObserved Type = "telemetry/serial_lookup"
 )
 
 // Event is one durable record.
@@ -185,6 +196,13 @@ type (
 		// check, 1 for the one after an inject, and so on.
 		Bounce int `json:"bounce"`
 	}
+	// SerialLookupData is passive telemetry for a step that made a single
+	// batchable read-only lookup.
+	SerialLookupData struct {
+		Tool         string `json:"tool"`
+		Consecutive  int    `json:"consecutive"`
+		BatchOffered bool   `json:"batch_offered"`
+	}
 	// PromptAssembledData is the account of one system prompt's assembly.
 	PromptAssembledData struct {
 		Included []string `json:"included,omitempty"`
@@ -210,6 +228,18 @@ type (
 		SpecName   string `json:"spec_name,omitempty"`
 		SpecDigest string `json:"spec_digest,omitempty"`
 	}
+	// ToolActivationData records tools activated into the dynamic working set.
+	ToolActivationData struct {
+		Tools  []string `json:"tools,omitempty"`
+		Groups []string `json:"groups,omitempty"`
+		Reason string   `json:"reason,omitempty"`
+	}
+	// ToolDeactivationData records tools deactivated from the dynamic working set.
+	ToolDeactivationData struct {
+		Tools  []string `json:"tools,omitempty"`
+		Groups []string `json:"groups,omitempty"`
+		Reason string   `json:"reason,omitempty"`
+	}
 	// StepEndData is what one step spent. It is the step's own figure, not a
 	// running total: the turn's sum is the sum of these.
 	//
@@ -228,6 +258,15 @@ type (
 		// closed it — so its zero usage and absent price are not an unpriced
 		// step's. A step that was answered never carries it.
 		NoResponse bool `json:"no_response,omitempty"`
+		// EstimatedInputTokens is the harness's pre-request heuristic token
+		// estimate for this step, paired with Usage.InputTokens to calibrate
+		// the estimator across turn boundaries and resumed sessions.
+		EstimatedInputTokens int `json:"estimated_input_tokens,omitempty"`
+		// Provider and Model identify the tokenizer that produced Usage.
+		// Calibration only replays contiguous samples from the active
+		// (provider, model) run.
+		Provider string `json:"provider,omitempty"`
+		Model    string `json:"model,omitempty"`
 	}
 	// MessageData carries a whole message.
 	MessageData struct {
@@ -252,6 +291,13 @@ type (
 		// blocks are as recorded. Zero for every message the scrubber left
 		// whole, which is every message written before the field existed.
 		ReasoningRedacted int `json:"reasoning_redacted,omitempty"`
+		// ReplayStateRedacted reports that the scrubber dropped
+		// message.provenance.replay_state because it rewrote this message (or,
+		// during a sensitive restore, an earlier history-shaping event).
+		// Provider-private continuation cannot be edited in place and may echo
+		// scrubbed text, so it is dropped whole and later turns fall back to
+		// neutral-message encoding.
+		ReplayStateRedacted bool `json:"replay_state_redacted,omitempty"`
 	}
 	// ToolCallData is a tool invocation as the model asked for it.
 	ToolCallData struct {
@@ -360,10 +406,6 @@ type Log struct {
 	// sequence number that restarted at 1 would make two different events in
 	// one session's history carry the same id.
 	seq int
-	// stripped is the wire state recomputed for an edited log (Log.Wire), as of
-	// the event strippedAt.
-	stripped   *WireState
-	strippedAt int
 	// observers are notified after each append. They exist so a live face — a
 	// terminal, an editor plugin — can render a turn as it happens without
 	// keeping its own copy of the conversation.
@@ -404,6 +446,10 @@ type Log struct {
 	// needed, and always for a chunk, which is never saved. It can be shorter
 	// than events, and is only ever extended.
 	enc []json.RawMessage
+
+	// dropCache caches already-recorded provenance drop keys for the current
+	// post-trim history (see provenance.go). Guarded by mu.
+	dropCache provenanceDropCache
 }
 
 // projection is DeriveMessages' answer, kept warm across appends. Guarded by
@@ -429,7 +475,37 @@ type projection struct {
 	// records, and back.
 	results  []resultRef
 	messages []llm.Message
-	pending  []llm.ContentBlock
+	// meta mirrors messages in lockstep, recording each projected message's
+	// event sequence number and classification flags so StripStale and Wire do
+	// not have to replay and re-unmarshal l.events.
+	meta    []msgMeta
+	pending []llm.ContentBlock
+	// pendingSeq is the sequence number of the newest ToolResult in pending.
+	pendingSeq int
+	// toolsPrefix is the leading stale message count set by WhyToolsAdded frames.
+	toolsPrefix int
+	// through is the retention trim floor folded into this projection.
+	through int
+	// trimmed is the count of leading entries in meta with seq <= through.
+	trimmed int
+	// suffixStart is the earliest projected message index made stale by a
+	// ToolResultCompacted edit, or -1 when no compaction edits a held result.
+	suffixStart int
+	// extraFlushes counts WhyToolsAdded frames that arrived between consecutive
+	// ToolResult events, matching staleSpans' eager flush on WhyToolsAdded.
+	extraFlushes      int
+	toolsSplitPending bool
+	// strippedWire is the wire state evaluated against the stale regions,
+	// updated incrementally in extendProjection and rebuilt in rebuildProjection.
+	strippedWire wireState
+}
+
+// msgMeta records per-message metadata kept in lockstep with projection.messages.
+type msgMeta struct {
+	seq     int
+	notice  bool
+	hollow  bool
+	emptied bool
 }
 
 // keyedCompaction is a compaction that names its result: the call id it was
@@ -503,7 +579,7 @@ func RestoreLog(events []Event) (*Log, error) {
 	// that cannot be projected is not a session that resumes with a shorter
 	// history; it is a session that cannot be resumed, and the difference has
 	// to be visible at the point the operator can still choose another one.
-	if _, err := l.DeriveMessages(); err != nil {
+	if _, err := l.projected(); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -539,6 +615,16 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		// full replay.
 		l.proj.valid = false
 		return
+	case WireFrame:
+		data, ok := payload.(FrameData)
+		if !ok || data.Why == WhyToolsAdded || data.Through > 0 {
+			l.proj.valid = false
+			return
+		}
+		if !l.proj.valid {
+			return
+		}
+		l.proj.strippedWire.foldFrame(data)
 	case UserMessage, AssistantMessage:
 		data, ok := payload.(MessageData)
 		if !ok {
@@ -554,8 +640,19 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		if !l.proj.valid {
 			return
 		}
-		l.proj.flushPending(&l.proj.messages)
-		appendMessage(&l.proj.messages, data.Message)
+		l.proj.flushPending()
+		if t == UserMessage {
+			l.proj.appendMessage(data.Message, msgMeta{seq: seq})
+			l.proj.strippedWire.foldUser()
+			return
+		}
+		sendable := data.Message.HasSendableContent()
+		emptied := emptiedByStrip(data.Message)
+		idx := len(l.proj.meta)
+		l.proj.appendMessage(data.Message, msgMeta{seq: seq, hollow: !sendable, emptied: emptied})
+		prefix := max(l.proj.toolsPrefix, l.proj.trimmed)
+		isStale := idx < prefix || (l.proj.suffixStart >= 0 && idx >= l.proj.suffixStart)
+		l.proj.strippedWire.foldAssistant(sendable, isStale && emptied)
 	case WireNotice:
 		data, ok := payload.(NoticeData)
 		if !ok {
@@ -565,8 +662,9 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		if !l.proj.valid {
 			return
 		}
-		l.proj.flushPending(&l.proj.messages)
-		l.proj.messages = append(l.proj.messages, NoticeMessage(data))
+		l.proj.flushPending()
+		l.proj.appendMessage(NoticeMessage(data), msgMeta{seq: seq, notice: true})
+		l.proj.strippedWire.foldNotice(data)
 	case ToolResult:
 		data, ok := payload.(ToolResultData)
 		if !ok {
@@ -583,47 +681,103 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		if short, ok := l.proj.shortened(seq, data.ToolCallID); ok {
 			content = llm.Content{llm.TextBlock{Text: short}}
 		}
+		if l.proj.toolsSplitPending {
+			l.proj.extraFlushes++
+			l.proj.toolsSplitPending = false
+		}
 		l.proj.results = append(l.proj.results, resultRef{seq: seq, id: data.ToolCallID})
 		l.proj.pending = append(l.proj.pending, llm.ToolResultBlock{
 			ToolCallID: data.ToolCallID,
 			Content:    content,
 			IsError:    data.IsError,
 		})
+		l.proj.pendingSeq = seq
+		l.proj.strippedWire.foldUser()
 	default:
 		// No effect on model-visible history.
 	}
 }
 
 // flushPending groups accumulated tool results into one user message.
-func (p *projection) flushPending(out *[]llm.Message) {
-	if len(p.pending) == 0 {
+func (p *projection) flushPending() {
+	n := len(p.pending)
+	if n == 0 {
 		return
 	}
-	appendMessage(out, llm.Message{Role: llm.RoleUser, Content: p.pending})
+	p.appendMessage(llm.Message{Role: llm.RoleUser, Content: p.pending[:n:n]}, msgMeta{seq: p.pendingSeq})
 	p.pending = nil
+	p.pendingSeq = 0
+	p.toolsSplitPending = false
 }
 
-// appendMessage adds msg to a projected history. A mid-conversation system
-// message that no assistant message answered before the next user-role message
-// is dropped when that message arrives: its request failed, nothing was acted on
-// it, and the provider refuses a system message followed by a user message
-// (shared/prompt-caching.md, "Mid-conversation system messages": the last entry
-// or followed by an assistant turn). Dropping it edits no signed block, which
-// binds the messages before it and not the ones after, and a notice no assistant
-// turn followed has no later block to invalidate. wireState.fold counts it as
-// never delivered, so what it said is said again.
+// appendMessage adds msg and its metadata in lockstep to a projected history. A
+// mid-conversation system message that no assistant message answered before the
+// next user-role message is dropped when that message arrives: its request
+// failed, nothing was acted on it, and the provider refuses a system message
+// followed by a user message (shared/prompt-caching.md, "Mid-conversation
+// system messages": the last entry or followed by an assistant turn). Dropping
+// it edits no signed block, which binds the messages before it and not the ones
+// after, and a notice no assistant turn followed has no later block to
+// invalidate. wireState.fold counts it as never delivered, so what it said is
+// said again.
 //
 // "Answered" means by an assistant message that survives encoding
 // (llm.Message.HasSendableContent). A reply with nothing the encoder can send
 // (whitespace text, thinking cut off before its signature) is omitted from the
 // wire, so the notice would be followed by the user message anyway.
-func appendMessage(out *[]llm.Message, msg llm.Message) {
+func (p *projection) appendMessage(msg llm.Message, m msgMeta) {
 	if msg.Role == llm.RoleUser {
-		*out = withoutUnansweredNotices(*out,
-			func(m llm.Message) bool { return m.Role == llm.RoleSystem },
-			func(m llm.Message) bool { return m.Role == llm.RoleAssistant && !m.HasSendableContent() })
+		start := len(p.meta)
+		for start > 0 && (p.meta[start-1].notice || p.meta[start-1].hollow) {
+			start--
+		}
+		if start < len(p.meta) {
+			for _, item := range p.meta[start:] {
+				if item.notice && item.seq <= p.through {
+					p.trimmed--
+				}
+			}
+			p.messages = withoutUnansweredNotices(p.messages,
+				func(msg llm.Message) bool { return msg.Role == llm.RoleSystem },
+				func(msg llm.Message) bool { return msg.Role == llm.RoleAssistant && !msg.HasSendableContent() })
+			p.meta = withoutUnansweredNotices(p.meta,
+				func(meta msgMeta) bool { return meta.notice },
+				func(meta msgMeta) bool { return meta.hollow })
+		}
 	}
-	*out = append(*out, msg)
+	p.messages = append(p.messages, msg)
+	p.meta = append(p.meta, m)
+	if p.trimmed == len(p.meta)-1 && m.seq <= p.through {
+		p.trimmed++
+	}
+}
+
+// staleWindow returns the effective projected message count, stale prefix end,
+// retention-trimmed count, and compaction suffix start, accounting for any
+// unflushed pending tool results without mutating p.
+func (p *projection) staleWindow() (projLen, prefix, trimmed, suffixStart int) {
+	projLen = len(p.meta)
+	trimmed = p.trimmed
+	if len(p.pending) > 0 {
+		dropped, droppedBeforeThrough := 0, 0
+		for i := len(p.meta) - 1; i >= 0 && (p.meta[i].notice || p.meta[i].hollow); i-- {
+			if p.meta[i].notice {
+				dropped++
+				if p.meta[i].seq <= p.through {
+					droppedBeforeThrough++
+				}
+			}
+		}
+		baseLen := len(p.meta) - dropped
+		trimmed -= droppedBeforeThrough
+		if trimmed == baseLen && p.pendingSeq <= p.through {
+			trimmed++
+		}
+		projLen = baseLen + 1
+	}
+	projLen += p.extraFlushes
+	prefix = max(p.toolsPrefix, trimmed)
+	return projLen, prefix, trimmed, p.suffixStart
 }
 
 // withoutUnansweredNotices removes the notices from the trailing run of items
@@ -645,13 +799,41 @@ func withoutUnansweredNotices[T any](items []T, notice, hollow func(T) bool) []T
 	return out
 }
 
-// rebuildProjection reproduces DeriveMessages' original full replay exactly;
-// it runs only on the cold path (first derive, after a compaction, or after a
-// load).
+// rebuildProjection reproduces DeriveMessages' original full replay along with
+// stale-span metadata and stripped wire state in a single pass; it runs only on
+// the cold path (first derive, after a compaction, WhyToolsAdded, restore, or
+// assumeTrimmedThrough).
 func (l *Log) rebuildProjection() error {
 	events := l.events
 
-	proj := projection{valid: true, compacted: make(map[llm.CallID]string), bySeq: make(map[int]keyedCompaction)}
+	type compaction struct {
+		seq int
+		ref CompactionData
+	}
+	type wireEventKind uint8
+	const (
+		wireEventUser wireEventKind = iota
+		wireEventAssistant
+		wireEventFrame
+		wireEventNotice
+	)
+	type wireEvent struct {
+		kind     wireEventKind
+		seq      int
+		sendable bool
+		emptied  bool
+		frame    FrameData
+		notice   NoticeData
+	}
+
+	proj := projection{
+		valid:       true,
+		compacted:   make(map[llm.CallID]string),
+		bySeq:       make(map[int]keyedCompaction),
+		through:     l.wire.through,
+		suffixStart: -1,
+	}
+	var edits []compaction
 	for _, event := range events {
 		if event.Type != ToolResultCompacted {
 			continue
@@ -660,11 +842,30 @@ func (l *Log) rebuildProjection() error {
 		if err := json.Unmarshal(event.Data, &data); err != nil {
 			return fmt.Errorf("session: event %d: %w", event.Seq, err)
 		}
+		edits = append(edits, compaction{seq: event.Seq, ref: data})
 		if data.ResultSeq > 0 {
 			proj.bySeq[data.ResultSeq] = keyedCompaction{id: data.ToolCallID, text: data.Text}
 		} else {
 			proj.compacted[data.ToolCallID] = data.Text
 		}
+	}
+
+	var (
+		resultAt    = map[int]int{}
+		resultsBy   = map[llm.CallID][]int{}
+		pendingSeqs []int
+		wireEvents  []wireEvent
+	)
+	flushWithResults := func() {
+		if len(proj.pending) == 0 {
+			return
+		}
+		proj.flushPending()
+		idx := len(proj.meta) - 1 + proj.extraFlushes
+		for _, s := range pendingSeqs {
+			resultAt[s] = idx
+		}
+		pendingSeqs = nil
 	}
 
 	for _, event := range events {
@@ -677,16 +878,54 @@ func (l *Log) rebuildProjection() error {
 			if event.Type == AssistantMessage && len(data.Message.Content) == 0 {
 				continue
 			}
-			proj.flushPending(&proj.messages)
-			appendMessage(&proj.messages, data.Message)
+			flushWithResults()
+			if event.Type == UserMessage {
+				proj.appendMessage(data.Message, msgMeta{seq: event.Seq})
+				wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
+			} else {
+				sendable := data.Message.HasSendableContent()
+				emptied := emptiedByStrip(data.Message)
+				proj.appendMessage(data.Message, msgMeta{seq: event.Seq, hollow: !sendable, emptied: emptied})
+				wireEvents = append(wireEvents, wireEvent{
+					kind:     wireEventAssistant,
+					seq:      event.Seq,
+					sendable: sendable,
+					emptied:  emptied,
+				})
+			}
 
 		case WireNotice:
 			var data NoticeData
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}
-			proj.flushPending(&proj.messages)
-			proj.messages = append(proj.messages, NoticeMessage(data))
+			flushWithResults()
+			proj.appendMessage(NoticeMessage(data), msgMeta{seq: event.Seq, notice: true})
+			wireEvents = append(wireEvents, wireEvent{kind: wireEventNotice, notice: data})
+
+		case WireFrame:
+			var data FrameData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			if data.Why == WhyToolsAdded {
+				if len(proj.pending) > 0 {
+					dropped := 0
+					for i := len(proj.meta) - 1; i >= 0 && (proj.meta[i].notice || proj.meta[i].hollow); i-- {
+						if proj.meta[i].notice {
+							dropped++
+						}
+					}
+					proj.toolsPrefix = len(proj.meta) - dropped + 1 + proj.extraFlushes
+					proj.toolsSplitPending = true
+				} else {
+					proj.toolsPrefix = len(proj.meta) + proj.extraFlushes
+				}
+			}
+			if data.Through > proj.through {
+				proj.through = data.Through
+			}
+			wireEvents = append(wireEvents, wireEvent{kind: wireEventFrame, frame: data})
 
 		case ToolResult:
 			var data ToolResultData
@@ -695,6 +934,10 @@ func (l *Log) rebuildProjection() error {
 			}
 			if err := validateToolContent(data); err != nil {
 				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			if proj.toolsSplitPending {
+				proj.extraFlushes++
+				proj.toolsSplitPending = false
 			}
 			content := data.Content
 			if len(content) == 0 {
@@ -709,8 +952,73 @@ func (l *Log) rebuildProjection() error {
 				Content:    content,
 				IsError:    data.IsError,
 			})
+			proj.pendingSeq = event.Seq
+			pendingSeqs = append(pendingSeqs, event.Seq)
+			resultsBy[data.ToolCallID] = append(resultsBy[data.ToolCallID], event.Seq)
+			wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
 		}
 	}
+
+	proj.trimmed = 0
+	for proj.trimmed < len(proj.meta) && proj.meta[proj.trimmed].seq <= proj.through {
+		proj.trimmed++
+	}
+	if len(pendingSeqs) > 0 {
+		dropped := 0
+		for i := len(proj.meta) - 1; i >= 0 && (proj.meta[i].notice || proj.meta[i].hollow); i-- {
+			if proj.meta[i].notice {
+				dropped++
+			}
+		}
+		virtualIdx := len(proj.meta) - dropped + proj.extraFlushes
+		for _, s := range pendingSeqs {
+			resultAt[s] = virtualIdx
+		}
+	}
+	for _, edit := range edits {
+		var edited []int
+		if edit.ref.ResultSeq > 0 {
+			edited = []int{edit.ref.ResultSeq}
+		} else {
+			edited = resultsBy[edit.ref.ToolCallID]
+		}
+		first := -1
+		for _, seq := range edited {
+			if seq >= edit.seq {
+				continue
+			}
+			if at, ok := resultAt[seq]; ok && (first < 0 || at < first) {
+				first = at
+			}
+		}
+		if first >= 0 && (proj.suffixStart < 0 || first+1 < proj.suffixStart) {
+			proj.suffixStart = first + 1
+		}
+	}
+
+	_, prefix, _, suffixStart := proj.staleWindow()
+	var staleEmptied map[int]bool
+	for i, m := range proj.meta {
+		if m.emptied && (i < prefix || (suffixStart >= 0 && i >= suffixStart)) {
+			if staleEmptied == nil {
+				staleEmptied = make(map[int]bool)
+			}
+			staleEmptied[m.seq] = true
+		}
+	}
+	for _, ev := range wireEvents {
+		switch ev.kind {
+		case wireEventUser:
+			proj.strippedWire.foldUser()
+		case wireEventAssistant:
+			proj.strippedWire.foldAssistant(ev.sendable, staleEmptied[ev.seq])
+		case wireEventFrame:
+			proj.strippedWire.foldFrame(ev.frame)
+		case wireEventNotice:
+			proj.strippedWire.foldNotice(ev.notice)
+		}
+	}
+
 	held := make(map[int]llm.CallID, len(proj.results))
 	for _, r := range proj.results {
 		held[r.seq] = r.id
@@ -792,6 +1100,9 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 		var probe wireState
 		if err := probe.fold(0, t, raw); err != nil {
 			return Event{}, err
+		}
+		if probe.Frame != nil {
+			projected = *probe.Frame
 		}
 	case ToolResult:
 		var data ToolResultData
@@ -889,13 +1200,18 @@ func validateToolContent(data ToolResultData) error {
 
 // SetScrubber installs a backstop for decoded JSON string values, including
 // escaped text. The callback takes plain text and must return plain text.
-// Provider-private message.provenance.replay_state is preserved byte-for-byte;
-// redacting it corrupts signed continuation. Signed reasoning is the other half
-// of that rule: a signed block the scrubber would change is dropped whole, with
-// the rest of its message's signed run, and the message records the count in
-// reasoning_redacted. PublicEvents and Observe omit the replay state.
-// Applications must retain Events/Store privately and avoid sending sensitive
-// literals as model-generated signed tool arguments (use parameter references).
+// Provider-private message.provenance.replay_state is preserved byte-for-byte
+// when the scrubber leaves an assistant message unchanged; when the scrubber
+// edits any string inside an assistant message, replay_state is dropped whole
+// from the persisted event and replay_state_redacted is set, so scrubbed
+// secrets cannot persist inside opaque continuation and later turns fall back
+// to neutral-message encoding. Signed reasoning is the other half of that
+// rule: a signed block the scrubber would change is dropped whole, with the
+// rest of its message's signed run, and the message records the count in
+// reasoning_redacted. PublicEvents and Observe omit the replay state on all
+// events. Applications must retain Events/Store privately and avoid sending
+// sensitive literals as model-generated signed tool arguments (use parameter
+// references).
 func (l *Log) SetScrubber(scrub func(string) string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -914,7 +1230,10 @@ func (l *Log) SetSensitiveScrubber(scrub func(string) string) {
 }
 
 // RestoreSensitiveLog sanitizes imported events before their first projection.
-// Signed continuation remains private and unchanged, as in SetSensitiveScrubber.
+// Private continuation follows the same rules as SetSensitiveScrubber:
+// message.provenance.replay_state is preserved byte-for-byte on unchanged
+// assistant messages, and dropped whole (setting replay_state_redacted) when
+// the scrubber edits an assistant message or an earlier history-shaping event.
 //
 // It is the restore a consumer that treats a resumed file as untrusted needs
 // (Jarvis resumes discovery sessions through it): RestoreLog then
@@ -928,13 +1247,14 @@ func (l *Log) SetSensitiveScrubber(scrub func(string) string) {
 // records the conversation that produced it ... every message before the
 // block"; "One edit to an earlier turn invalidates every thinking block after
 // it"). So once the scrub has rewritten any string in a message that shapes the
-// history, the signed reasoning of every assistant message after it is stale and
-// is dropped, each recording its count in reasoning_redacted. A message's own
-// reasoning is dropped only when its own reasoning text changed (handled where
-// the scrub runs); a rewrite elsewhere in the same message does not touch it,
-// because the block comes before the text that changed. A live append needs none
-// of this: the scrub runs before the next request is built, so every later
-// block is minted against the scrubbed history.
+// history, the signed reasoning and opaque replay_state of every assistant
+// message after it are stale and are dropped, recording reasoning_redacted and
+// replay_state_redacted respectively. A message's own signed reasoning is
+// dropped only when its own reasoning text changed (handled where the scrub
+// runs), whereas its replay_state is dropped whenever any string in the
+// assistant message is rewritten by the scrubber. A live append needs no
+// retroactive pass: the scrub runs before the next request is built, so every
+// later turn is minted against the scrubbed history.
 func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error) {
 	if scrub == nil {
 		return nil, errors.New("session: sensitive restore requires scrubber")
@@ -957,6 +1277,9 @@ func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error
 			if data, err = dropPrefixInvalidatedReasoning(data); err != nil {
 				return nil, fmt.Errorf("session: sanitizing restored event: %w", err)
 			}
+			if data, err = dropReplayState(data); err != nil {
+				return nil, fmt.Errorf("session: sanitizing restored event: %w", err)
+			}
 		}
 		raw, rewrote, err := scrubPayload(clean[i].Type, data, scrub)
 		if err != nil {
@@ -976,11 +1299,11 @@ func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error
 }
 
 // shapesHistory reports whether an event of this type is part of the history a
-// request replays: a message, a tool result, or the text a compaction puts in
-// the place of one.
+// request replays: a message, a tool result, the text a compaction puts in the
+// place of one, a wire frame, a wire notice, or a system prompt.
 func shapesHistory(t Type) bool {
 	switch t {
-	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted:
+	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted, WireFrame, WireNotice, SystemPrompt:
 		return true
 	default:
 		return false
@@ -992,6 +1315,13 @@ func (l *Log) Events() []Event {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return cloneEvents(l.events)
+}
+
+// Turn returns the current turn number of the log (0 before the first turn).
+func (l *Log) Turn() int {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.turn
 }
 
 // snapshot is Events without the copy, for a caller in this package that only
@@ -1131,6 +1461,62 @@ func (l *Log) CompactedCalls() (map[llm.CallID]struct{}, error) {
 	return out, nil
 }
 
+// CalibrationSample is one (estimated, actual) input-token pair from an
+// answered step, used to hydrate the token budget calibrator across turns and
+// resumed sessions.
+type CalibrationSample struct {
+	Estimated int
+	Actual    int
+}
+
+// CalibrationSamples returns the (Estimated, Actual) input-token observations
+// from the trailing contiguous run of answered step/end events matching
+// (provider, model).
+//
+// Intervening answered steps from a different provider or model reset the run
+// so a new tokenizer starts uncalibrated. Steps marked NoResponse are ignored
+// so a failed request does not discard earlier calibration. Records without
+// positive estimated and actual counts (including legacy step/end events) are
+// skipped.
+func (l *Log) CalibrationSamples(provider, model string) ([]CalibrationSample, error) {
+	if l == nil {
+		return nil, nil
+	}
+	l.mu.RLock()
+	events := append([]Event(nil), l.events...)
+	l.mu.RUnlock()
+
+	var samples []CalibrationSample
+	for _, event := range events {
+		if event.Type != StepEnd {
+			continue
+		}
+		if len(event.Data) == 0 {
+			samples = samples[:0]
+			continue
+		}
+		var data StepEndData
+		if err := json.Unmarshal(event.Data, &data); err != nil {
+			return nil, fmt.Errorf("session: event %d: %w", event.Seq, err)
+		}
+		if data.NoResponse {
+			continue
+		}
+		if data.Provider != provider || data.Model != model {
+			samples = samples[:0]
+			continue
+		}
+		if data.EstimatedInputTokens <= 0 || data.Usage.InputTokens <= 0 {
+			continue
+		}
+		samples = append(samples, CalibrationSample{
+			Estimated: data.EstimatedInputTokens,
+			Actual:    data.Usage.InputTokens,
+		})
+	}
+	return samples, nil
+}
+
 // withProjection runs read against the projection once it is warm, building it
 // first when a compaction or a restore left it cold. read runs under the read
 // lock and must not keep what it is handed.
@@ -1263,12 +1649,24 @@ func (l *Log) DeriveMessages() ([]llm.Message, error) {
 	return llm.CloneMessages(shared)
 }
 
+// DeriveMessagesView projects the log into the message history without
+// deep-cloning its content blocks.
+//
+// The returned top-level slice is fresh, but its ContentBlock slices,
+// ImageBlock.Data, and json.RawMessage buffers are shared read-only snapshots
+// of the log's projection. Callers must treat them as read-only and
+// copy-on-write before editing, or call DeriveMessages for an owned deep copy.
+func (l *Log) DeriveMessagesView() ([]llm.Message, error) {
+	return l.projected()
+}
+
 // projected is DeriveMessages without the copy: the returned messages share
-// their blocks with the projection, so it is only for a caller in this package
-// that reads them and lets go. That is sound because the projection never
+// their blocks with the projection, so it is only for callers that treat the
+// returned blocks as read-only. That is sound because the projection never
 // mutates a message once it is visible — appends add messages, a flush hands
-// pending over and starts a fresh slice, and a compaction replaces the whole
-// projection rather than editing it.
+// pending over and starts a fresh slice, pending is clipped to its length so
+// future ToolResult appends cannot alias caller-visible capacity, and a
+// compaction replaces the whole projection rather than editing it.
 func (l *Log) projected() ([]llm.Message, error) {
 	// Fast path: the warm projection is extended by every Append, so a
 	// steady-state step copies the slice of message headers — the blocks are
@@ -1279,8 +1677,8 @@ func (l *Log) projected() ([]llm.Message, error) {
 	if l.proj.valid {
 		out = make([]llm.Message, 0, len(l.proj.messages)+1)
 		out = append(out, l.proj.messages...)
-		if len(l.proj.pending) > 0 {
-			out = append(out, llm.Message{Role: llm.RoleUser, Content: l.proj.pending})
+		if n := len(l.proj.pending); n > 0 {
+			out = append(out, llm.Message{Role: llm.RoleUser, Content: l.proj.pending[:n:n]})
 		}
 	}
 	l.mu.RUnlock()
@@ -1309,8 +1707,8 @@ func (l *Log) projected() ([]llm.Message, error) {
 	defer l.mu.RUnlock()
 	result := make([]llm.Message, 0, len(l.proj.messages)+1)
 	result = append(result, l.proj.messages...)
-	if len(l.proj.pending) > 0 {
-		result = append(result, llm.Message{Role: llm.RoleUser, Content: l.proj.pending})
+	if n := len(l.proj.pending); n > 0 {
+		result = append(result, llm.Message{Role: llm.RoleUser, Content: l.proj.pending[:n:n]})
 	}
 	return result, nil
 }

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -45,11 +47,10 @@ Postures:
   devcouncil  The harness's own posture: a task is required and its absence is
               a denial.
 
-The host should set MANVI_HARNESS_INIT_ENABLED=false before spawning this.
-Every manvi command otherwise prepares the repository it stands in — creating
-the state directory and adding managed .gitignore rules — which is right for a
-command an operator ran and wrong for a sidecar that happens to have been
-spawned inside someone else's project.
+'manvi serve' leaves its working directory untouched — it does not create a
+state directory or modify .gitignore in the directory it is spawned in. Hosts
+that may spawn older manvi binaries can still set MANVI_HARNESS_INIT_ENABLED=false
+as defense in depth.
 
 --workbench-db explicitly enables work.* repository groups and task storage in
 a profile database. Its parent directory must already exist. Use a separate
@@ -146,6 +147,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if err != nil {
 		return err
 	}
+	harnessPosture, _, _ := reg.String(flags.HarnessPosture)
+	weakened := weakenedNames(reg)
 
 	// Announced on stderr, never stdout. A gate that was turned off must not be
 	// silent about it, and a host reading protocol on stdout must not have to
@@ -162,6 +165,28 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var hostRPC *serve.HostRPC
+	if posture == serve.PostureHost {
+		hostRPC = serve.NewHostRPC(hostBudgetRPCEnvEnabled())
+		hostAuth := budget.NewHostAuthorizer(func(callCtx context.Context, op string, params any, result any) error {
+			err := hostRPC.Call(callCtx, op, params, result)
+			if err == nil {
+				return nil
+			}
+			var se *serve.Error
+			if errors.As(err, &se) {
+				return &budget.HostRPCError{Code: se.Code, Message: se.Message}
+			}
+			return err
+		}, 0)
+		defer setHostBudgetAuthorizer(func() budget.Authorizer {
+			if hostRPC.BudgetAuthorityEnabled() {
+				return hostAuth
+			}
+			return nil
+		})()
+	}
+
 	// Every devmap client is built for a root the request named and the server
 	// validated, never for this process's working directory: Waylode launches
 	// the sidecar in a scratch directory. WarmDevmapPool reuses one bounded
@@ -170,13 +195,14 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	defer func() { _ = devmapPool.Close() }()
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
-	modules := []serve.Module{serve.DevmapModule{ForRoot: forRoot}, serve.HarnessModule{Resolver: resolver}}
+	modules := []serve.Module{serve.HarnessModule{Resolver: resolver}}
+	var client *store.Client
 	var runner *serve.EnhancementRunner
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
 	var verify *serve.VerifyRunner
 	if workbenchDB != "" {
-		client := store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
+		client = store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
 		defer client.Close()
 		scrubber := newArmedScrubber(nil)
 		runner, err = serve.NewEnhancementRunner(client, func(ctx context.Context, name, model string) (llm.Provider, error) {
@@ -289,32 +315,58 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Devmap: forRoot, Scan: scan, Verify: verify})
 	}
 	options := serve.Options{
-		HardRules:      hardRules,
-		AllowNeighbors: neighbors,
-		AllowSameDir:   sameDir,
-		Posture:        posture,
-		Subsystems:     devmapPool.SubsystemsForRoot,
-		Modules:        modules,
-		Diagnostics:    notes,
+		HardRules:       hardRules,
+		HardRulesOrigin: string(hardOrigin),
+		AllowNeighbors:  neighbors,
+		AllowSameDir:    sameDir,
+		Posture:         posture,
+		PostureTier:     harnessPosture,
+		WeakenedFlags:   weakened,
+		Subsystems:      devmapPool.SubsystemsForRoot,
+		Modules:         modules,
+		Diagnostics:     notes,
+		HostRPC:         hostRPC,
+	}
+	var closeOnce sync.Once
+	var runnersClosed bool
+	closeRunners := func() error {
+		var closeErr error
+		closeOnce.Do(func() {
+			runnersClosed = true
+			if managed != nil {
+				closeErr = errors.Join(closeErr, managed.Close())
+			}
+			if runner != nil {
+				closeErr = errors.Join(closeErr, runner.Close())
+			}
+			if scan != nil {
+				closeErr = errors.Join(closeErr, scan.Close())
+			}
+			if verify != nil {
+				closeErr = errors.Join(closeErr, verify.Close())
+			}
+			closeErr = errors.Join(closeErr, devmapPool.Close())
+			if client != nil {
+				client.Close()
+			}
+		})
+		return closeErr
 	}
 	if listenPath != "" {
-		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed)
+		activity := serve.CombineBackgroundActivity(managed, verify, scan, runner)
+		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed, activity, closeRunners)
 	} else {
-		err = serve.New(os.Stdout, options).Serve(ctx, os.Stdin)
+		stdioCtx, stdioCancel := context.WithCancel(ctx)
+		defer stdioCancel()
+		outWriter := newWriteWatchdog(os.Stdout, defaultStdioWriteTimeout, func() {
+			_, _ = fmt.Fprintf(notes, "manvi serve: stdout write stalled for %s; cancelling server\n", defaultStdioWriteTimeout)
+			stdioCancel()
+		})
+		err = serve.New(outWriter, options).Serve(stdioCtx, os.Stdin)
 	}
-	if managed != nil {
-		err = errors.Join(err, managed.Close())
+	if !runnersClosed {
+		err = errors.Join(err, closeRunners())
 	}
-	if runner != nil {
-		err = errors.Join(err, runner.Close())
-	}
-	if scan != nil {
-		err = errors.Join(err, scan.Close())
-	}
-	if verify != nil {
-		err = errors.Join(err, verify.Close())
-	}
-	err = errors.Join(err, devmapPool.Close())
 	// The policy plane's engine handle, if this build links one. Bounded: a
 	// stuck engine is reported as a shutdown error and left to process exit,
 	// never joined without a limit.
@@ -378,10 +430,35 @@ func takeSocketFlags(args []string) (path string, idle time.Duration, rest []str
 // live managed run waits before it exits.
 const defaultServeIdleExit = 5 * time.Minute
 
+// defaultStdioWriteTimeout bounds one stdout Write call in stdio mode. If the
+// host stops draining stdout past this window, the watchdog cancels the server
+// context so the sidecar terminates instead of hanging forever.
+const defaultStdioWriteTimeout = 30 * time.Second
+
+// writeWatchdog wraps an io.Writer and invokes onStall if any single Write call
+// does not finish within timeout.
+type writeWatchdog struct {
+	w       io.Writer
+	timeout time.Duration
+	onStall func()
+}
+
+func newWriteWatchdog(w io.Writer, timeout time.Duration, onStall func()) *writeWatchdog {
+	return &writeWatchdog{w: w, timeout: timeout, onStall: onStall}
+}
+
+func (ww *writeWatchdog) Write(p []byte) (int, error) {
+	if ww.timeout <= 0 || ww.onStall == nil {
+		return ww.w.Write(p)
+	}
+	timer := time.AfterFunc(ww.timeout, ww.onStall)
+	defer timer.Stop()
+	return ww.w.Write(p)
+}
+
 // serveOnSocket runs the host plane on a unix socket until ctx ends or the
-// server has been idle for idleExit. It returns once the socket is gone; the
-// caller then closes the runners, which is what ends any managed run still going
-// when the process is signalled.
+// server has been idle for idleExit. It invokes onShutdown (closing runners and
+// the store) before unlinking the socket and releasing the sibling lockfile.
 //
 // The process is meant to outlive the program that started it, which stdio never
 // had to cope with. A closed terminal sends SIGHUP and a closed stderr pipe makes
@@ -392,11 +469,19 @@ const defaultServeIdleExit = 5 * time.Minute
 // Caught rather than signal.Ignore'd: an ignored signal cannot be given back, and
 // a Notify is undone by Stop. Nothing reads the channel; the runtime never blocks
 // on a full one.
-func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner) error {
+func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner, activity func() int, onShutdown func() error) error {
 	detached := make(chan os.Signal, 1)
 	signal.Notify(detached, syscall.SIGHUP, syscall.SIGPIPE)
 	defer signal.Stop(detached)
-	server, err := serve.ListenSocket(ctx, serve.SocketConfig{Path: path, Options: options, Managed: managed, IdleExit: idleExit, Log: notes})
+	server, err := serve.ListenSocket(ctx, serve.SocketConfig{
+		Path:               path,
+		Options:            options,
+		Managed:            managed,
+		BackgroundActivity: activity,
+		OnShutdown:         onShutdown,
+		IdleExit:           idleExit,
+		Log:                notes,
+	})
 	if err != nil {
 		return err
 	}

@@ -3,10 +3,13 @@ package catalog
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 )
 
 func approved(t *testing.T, s Store, id, revision string) Entry {
@@ -165,5 +168,73 @@ func TestAnUnconfirmedDirectorySyncIsReportedAsPublishedNotFailed(t *testing.T) 
 	}
 	if got, err := s.Get("b", "1"); err != nil || got.Status != StatusRevoked {
 		t.Fatalf("the revocation did not take effect: %+v, %v", got, err)
+	}
+}
+
+// An error matching both treefile.ErrRefused and fs.ErrNotExist must fail
+// closed in readPointer, Store.Get, and updateCurrent rather than being treated
+// as an absent pointer or missing revision.
+func TestJoinedRefusedAndErrNotExistFailsClosed(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	e := approved(t, s, "b", "1")
+	joined := errors.Join(treefile.ErrRefused, fs.ErrNotExist)
+
+	saved := readTree
+	t.Cleanup(func() { readTree = saved })
+
+	// readPointer must not report has=false when current.json is refused.
+	root, err := s.open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	dir, err := openChild(root, "b", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dir.Close() }()
+
+	readTree = func(r *os.Root, name string, o treefile.ReadOptions) ([]byte, error) {
+		if name == "current.json" {
+			return nil, joined
+		}
+		return saved(r, name, o)
+	}
+	if _, has, err := readPointer(dir, "b"); err == nil || has || !errors.Is(err, treefile.ErrRefused) {
+		t.Fatalf("readPointer(refused) = has:%v, err:%v; want ErrRefused", has, err)
+	}
+
+	// updateCurrent (via Approve with create=true) must fail closed and leave current.json untouched.
+	pointerPath := filepath.Join(s.Root, "b", "current.json")
+	before, err := os.ReadFile(pointerPath) // #nosec G304 -- path inside t.TempDir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Approve("b", "1", e.SHA256); err == nil || !errors.Is(err, treefile.ErrRefused) {
+		t.Fatalf("Approve(refused current.json) = %v; want ErrRefused", err)
+	}
+	after, err := os.ReadFile(pointerPath) // #nosec G304 -- path inside t.TempDir
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("current.json changed on refused updateCurrent: %q vs %q, err=%v", after, before, err)
+	}
+
+	// Store.Get must not turn a refused revision read into "unknown catalog revision".
+	readTree = func(r *os.Root, name string, o treefile.ReadOptions) ([]byte, error) {
+		if name == "1.json" {
+			return nil, joined
+		}
+		return saved(r, name, o)
+	}
+	if _, err := s.Get("b", "1"); err == nil || !errors.Is(err, treefile.ErrRefused) || strings.Contains(err.Error(), "unknown catalog revision") {
+		t.Fatalf("Get(refused revision) = %v; want ErrRefused, not unknown catalog revision", err)
+	}
+
+	// Ordinary absent current.json still returns has=false, err=nil from readPointer.
+	readTree = saved
+	if err := os.Remove(pointerPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, has, err := readPointer(dir, "b"); err != nil || has {
+		t.Fatalf("readPointer(absent) = has:%v, err:%v; want has=false, err=nil", has, err)
 	}
 }

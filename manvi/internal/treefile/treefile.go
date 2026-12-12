@@ -58,10 +58,12 @@ var (
 // (C:\Users\x reads as "C:\Users\x", not "C:\\Users\\x", which names no path
 // a Windows user would recognise). That form is used only when nothing but the
 // separators would need escaping, which Windows' own rules for names make the
-// ordinary case; any other path falls back to strconv.Quote, so the quoted form
-// never reads two ways. A name inside the tree is quoted with %q instead, as
-// every message here does: it is slash-separated and chosen by whoever named
-// the entry.
+// ordinary case; any other path falls back to "escaped:" + strconv.Quote(p),
+// where the escaped: prefix separates fallback outputs from raw-backslash
+// outputs (which always start with ") and prevents collisions between literal
+// backslashes and strconv.Quote escape sequences. A name inside the tree is
+// quoted with %q instead, as every message here does: it is slash-separated
+// and chosen by whoever named the entry.
 func QuotePath(p string) string { return quotePath(p, filepath.Separator) }
 
 // quotePath is QuotePath for a platform whose separator is sep.
@@ -73,7 +75,7 @@ func quotePath(p string, sep rune) string {
 	if quoted := strconv.Quote(slashed); quoted[1:len(quoted)-1] == slashed {
 		return `"` + p + `"`
 	}
-	return strconv.Quote(p)
+	return "escaped:" + strconv.Quote(p)
 }
 
 func refusal(name, why string) error {
@@ -288,9 +290,10 @@ var (
 	afterRead       = func() {}
 )
 
-// lookupName is confirmNamed's look at the name: root's lstat of it, not
-// following a final link. A variable so a test can stand in for a lookup that
-// found the name before an unlink and read the file's attributes after it.
+// lookupName is openRegular's and confirmNamed's look at the name: root's lstat
+// of it, not following a final link. A variable so a test can stand in for a
+// lookup that failed or found the name before an unlink and read the file's
+// attributes after it.
 var lookupName = func(root *os.Root, name string) (fs.FileInfo, error) {
 	return root.Lstat(filepath.FromSlash(name))
 }
@@ -366,7 +369,7 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 			if !errors.Is(err, fs.ErrNotExist) {
 				return nil, openFailure(name, err)
 			}
-			info, lerr := root.Lstat(filepath.FromSlash(name))
+			info, lerr := lookupName(root, name)
 			switch {
 			case errors.Is(lerr, fs.ErrNotExist):
 				return nil, err
@@ -381,7 +384,7 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 			case lerr == nil:
 				return nil, refusal(name, "is not a regular file or a link it can follow: "+err.Error())
 			}
-			return nil, openFailure(name, errors.Join(err, lerr))
+			return nil, openFailure(name, lerr)
 		}
 		info, err := f.Stat()
 		if err != nil {
@@ -576,7 +579,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	// handleStillNamed). The entry the handle was opened through, once unlinked,
 	// is never the name again, so asking about it settles what the count could
 	// not.
-	still, err := handleStillNamed(root, f, name)
+	still, err := checkHandleStillNamed(root, f, name)
 	if err != nil {
 		return 0, fmt.Errorf("treefile: confirming %q is still the file that was opened: %w", name, cannotConfirm(err))
 	}
@@ -587,7 +590,7 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 	if err != nil {
 		return 0, fmt.Errorf("treefile: inspecting %q after counting its links: %w", name, err)
 	}
-	same, err := unchangedAcross(before, named, after)
+	same, err := checkUnchangedAcross(before, named, after)
 	if err != nil {
 		return 0, fmt.Errorf("treefile: confirming %q: %w", name, cannotConfirm(err))
 	}
@@ -601,6 +604,13 @@ func confirmNamed(root *os.Root, f *os.File, info fs.FileInfo, name string) (nam
 // taken in one observation with that lookup; known is false where the platform
 // cannot take one. A variable so a test can stand in for such a platform.
 var nameLinkCount = countNameLinks
+
+// checkHandleStillNamed and checkUnchangedAcross are the other confirmation
+// steps in confirmNamed; variables so tests can inject errors through ReadFile.
+var (
+	checkHandleStillNamed = handleStillNamed
+	checkUnchangedAcross  = unchangedAcross
+)
 
 // Check opens name as ReadFile would and applies every refusal, without reading
 // the body.

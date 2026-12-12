@@ -102,29 +102,33 @@ type StaleDrop struct {
 // record what was removed and why in the same shape the log keeps for other
 // reasoning drops (DropData).
 func (l *Log) StripStale(msgs []llm.Message) ([]llm.Message, []StaleDrop, error) {
-	edited, floor := false, 0
+	var (
+		edited      bool
+		projLen     int
+		prefix      int
+		trimmed     int
+		suffixStart int
+	)
 	if err := l.withProjection(func(p *projection) {
-		floor = l.wire.through
-		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || floor > 0
+		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || l.wire.through > 0
+		if edited {
+			projLen, prefix, trimmed, suffixStart = p.staleWindow()
+		}
 	}); err != nil {
 		return nil, nil, err
 	}
 	if !edited {
 		return msgs, nil, nil
 	}
-	spans, err := staleSpans(l.snapshot(), floor)
-	if err != nil {
-		return nil, nil, err
-	}
-	stale, trimmed := spans.stale, spans.trimmed
-	aligned := len(stale) == len(msgs)
+	aligned := projLen == len(msgs)
 
 	out := make([]llm.Message, len(msgs))
 	var drops []StaleDrop
 	emptied := false
 	for i, msg := range msgs {
 		out[i] = msg
-		if msg.Role != llm.RoleAssistant || (aligned && !stale[i]) {
+		stale := !aligned || i < prefix || (suffixStart >= 0 && i >= suffixStart)
+		if msg.Role != llm.RoleAssistant || !stale {
 			continue
 		}
 		stripped, n := llm.DropSignedReasoning(msg)
@@ -137,7 +141,7 @@ func (l *Log) StripStale(msgs []llm.Message) ([]llm.Message, []StaleDrop, error)
 		if aligned && i < trimmed {
 			reason = DropReasonRetentionTrim
 		}
-		drops = append(drops, StaleDrop{MessageIndex: i, Blocks: n, Reason: reason, Suffix: aligned && i >= spans.prefix})
+		drops = append(drops, StaleDrop{MessageIndex: i, Blocks: n, Reason: reason, Suffix: aligned && i >= prefix})
 	}
 	if emptied {
 		out = withoutNoticesLeftUnanswered(out)

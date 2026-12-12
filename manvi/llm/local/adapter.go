@@ -49,6 +49,13 @@ type Adapter struct {
 	// listedWindows holds max_model_len values seen on the model listing, so
 	// the vLLM answer costs no extra request.
 	listedWindows map[string]int
+	// runtime, llamaDims, hasLlamaDims, and runtimeAt cache the server identity
+	// and llama.cpp /props dimensions established by identify or a successful
+	// probe, scoped to DiscoveryTTL.
+	runtime      Runtime
+	llamaDims    Dimensions
+	hasLlamaDims bool
+	runtimeAt    time.Time
 }
 
 // New builds an adapter for the configured server.
@@ -60,6 +67,18 @@ type Adapter struct {
 // with a proxy that does check.
 func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 	cfg = cfg.withDefaults()
+	headerTimeout := cfg.HeaderTimeout
+	if headerTimeout == 0 {
+		if cfg.StallTimeout < 0 {
+			headerTimeout = -1
+		} else {
+			effectiveStall := cfg.StallTimeout
+			if effectiveStall == 0 {
+				effectiveStall = openaicompat.DefaultStallTimeout
+			}
+			headerTimeout = transport.FirstTokenBudget(effectiveStall)
+		}
+	}
 	a := &Adapter{cfg: cfg, now: time.Now}
 	a.Adapter = openaicompat.New(openaicompat.Options{
 		Name:             Name,
@@ -72,7 +91,9 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		// server declared not to support reasoning, so by the time a request is
 		// built this flag and the catalogue agree.
 		SendReasoningEffort:    cfg.SupportsReasoning,
+		SendOllamaNumCtx:       true,
 		StallTimeout:           cfg.StallTimeout,
+		HeaderTimeout:          headerTimeout,
 		AssumeReasoningPrefill: cfg.AssumeReasoningPrefill,
 		// A local server is the one place a tool call can be left in the text:
 		// it is only as good as the tool-call parser it was launched with. A
@@ -102,6 +123,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 			return h, nil
 		},
 	})
+	a.Adapter.Client().NoRetryHeaderTimeout = true
 	return a
 }
 
@@ -194,7 +216,9 @@ func (a *Adapter) capabilityFor(ctx context.Context, model string) llm.Capabilit
 	}
 	if dims.CapabilitiesKnown {
 		cap.SupportsTools = cap.SupportsTools && dims.SupportsTools
-		cap.SupportsImages = dims.SupportsVision
+		// openaicompat.toWireMessages does not encode ImageBlock, so leave
+		// cap.SupportsImages false to reject image requests during
+		// Capability.Validate. dims.SupportsVision still carries server metadata.
 		if !a.cfg.SupportsReasoning && dims.SupportsReasoning {
 			// Discovering that a server understands thinking does not mean it
 			// accepts the reasoning_effort field, which is a separate wire
@@ -271,6 +295,8 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err := a.validate(req); err != nil {
 		return nil, err
 	}
+	dims := a.dimensionsFor(ctx, req.Model)
+	cap := a.capabilityFor(ctx, req.Model)
 	if req.MaxTokens <= 0 {
 		// openaicompat.Options.DefaultMaxTokens is fixed when the adapter is
 		// constructed, from the declared cap, and discovery happens later — so
@@ -278,9 +304,24 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		// server started with an 8192-token window for the whole life of the
 		// process. The bound has to be applied here, where the discovered
 		// window is known, rather than left to a value frozen before it was.
-		if cap := a.capabilityFor(ctx, req.Model); cap.MaxOutputTokens > 0 {
+		if cap.MaxOutputTokens > 0 {
 			req.MaxTokens = cap.MaxOutputTokens
 		}
+	}
+	if dims.IsOllama {
+		if req.NumCtx <= 0 {
+			req.NumCtx = cap.ContextWindow
+		}
+		if dims.TrainingContextWindow > 0 && req.NumCtx > dims.TrainingContextWindow {
+			req.NumCtx = dims.TrainingContextWindow
+		}
+		if req.NumCtx > maxPlausibleContextWindow {
+			req.NumCtx = maxPlausibleContextWindow
+		}
+	} else {
+		// Never emit Ollama-specific options.num_ctx to non-Ollama servers
+		// (vLLM, llama.cpp, MLX, or unprobed endpoints).
+		req.NumCtx = 0
 	}
 	applyLocalKeepAlive(&req)
 	return a.Adapter.Stream(ctx, req)

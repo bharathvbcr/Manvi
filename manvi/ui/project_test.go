@@ -212,13 +212,22 @@ func TestProjectCoversTheRecordsHeadlessCallersNeverSaw(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := Project(record(t, tc.typ, tc.payload))
-			if len(got) != 1 {
-				t.Fatalf("projected %d events, want 1: %#v", len(got), got)
+			wantLen := 1
+			if tc.typ == session.ToolResultCompacted || tc.typ == session.ContextOverflow {
+				wantLen = 2
+			}
+			if len(got) != wantLen {
+				t.Fatalf("projected %d events, want %d: %#v", len(got), wantLen, got)
 			}
 			if got[0].Kind != tc.kind {
 				t.Fatalf("kind = %q, want %q", got[0].Kind, tc.kind)
 			}
 			tc.check(t, got[0])
+			if wantLen == 2 {
+				if got[1].Kind != KindStatus || got[1].Phase != "compacting" {
+					t.Errorf("second projected event = %+v, want KindStatus phase=compacting", got[1])
+				}
+			}
 		})
 	}
 }
@@ -238,6 +247,7 @@ func wantData(t *testing.T, e Event, typ, contains string) {
 func TestMalformedObservabilityRecordsProjectToAnError(t *testing.T) {
 	for _, typ := range []session.Type{
 		session.StepEnd, session.VerifyReport, session.PromptAssembled,
+		session.ToolActivated, session.ToolDeactivated,
 		session.ToolResultCompacted, session.ContextOverflow,
 		session.MalformedToolCall, session.DecodingCompensated,
 	} {
@@ -314,5 +324,70 @@ func TestLogObserverRendersWhatTheModelSaw(t *testing.T) {
 	}
 	if seen[0].Kind != KindTurnStart || seen[1].Kind != KindText {
 		t.Fatalf("got %#v", seen)
+	}
+}
+
+func TestProjectCarriesCallIDAndOmitsWhenEmpty(t *testing.T) {
+	cases := []struct {
+		name    string
+		typ     session.Type
+		payload any
+		wantID  string
+	}{
+		{
+			name:    "tool call",
+			typ:     session.ToolCall,
+			payload: session.ToolCallData{ID: "call-1", Name: "devcouncil_read_file"},
+			wantID:  "call-1",
+		},
+		{
+			name:    "tool result",
+			typ:     session.ToolResult,
+			payload: session.ToolResultData{ToolCallID: "call-1", Text: "ok"},
+			wantID:  "call-1",
+		},
+		{
+			name:    "policy denied",
+			typ:     session.PolicyDenied,
+			payload: session.DenialData{ToolCallID: "call-2", Tool: "devcouncil_write_file", Rule: "secret.path", Severity: "hard", Reason: "blocked"},
+			wantID:  "call-2",
+		},
+		{
+			name:    "policy qualified",
+			typ:     session.PolicyQualified,
+			payload: session.QualificationData{ToolCallID: "call-3", Tool: "devcouncil_write_file", Rule: "scope.unplanned", Severity: "soft", Reason: "allowed", Demoted: "posture=relaxed"},
+			wantID:  "call-3",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Project(record(t, tc.typ, tc.payload))
+			if len(got) != 1 {
+				t.Fatalf("got %d events, want 1", len(got))
+			}
+			if got[0].CallID != tc.wantID {
+				t.Fatalf("CallID = %q, want %q", got[0].CallID, tc.wantID)
+			}
+			raw, err := json.Marshal(got[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), `"call_id":"`+tc.wantID+`"`) {
+				t.Fatalf("marshaled JSON %s missing call_id", raw)
+			}
+		})
+	}
+
+	// Empty CallID must be omitted from JSON for backwards compatibility.
+	empty := Project(record(t, session.ToolCall, session.ToolCallData{Name: "devcouncil_read_file"}))
+	if len(empty) != 1 || empty[0].CallID != "" {
+		t.Fatalf("got %#v", empty)
+	}
+	raw, err := json.Marshal(empty[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "call_id") {
+		t.Fatalf("marshaled JSON %s unexpectedly contains call_id when empty", raw)
 	}
 }

@@ -128,3 +128,24 @@ func TestATurnThatFailsStillClearsItsSlot(t *testing.T) {
 	}
 	t.Fatal("a failed turn left its session marked busy for ever")
 }
+
+func TestCancelledTurnPostsCanceledActionWithNilErr(t *testing.T) {
+	r := newLoopless()
+	r.startTurn(context.Background(), "S1", func(context.Context) error {
+		return context.Canceled
+	})
+
+	var ended *ActionTurnEnded
+	for _, act := range drain(r) {
+		if e, ok := act.(ActionTurnEnded); ok {
+			ev := e
+			ended = &ev
+		}
+	}
+	if ended == nil {
+		t.Fatal("expected ActionTurnEnded to be posted")
+	}
+	if ended.SessionID != "S1" || !ended.Canceled || ended.Err != nil {
+		t.Fatalf("got %+v, want ActionTurnEnded{SessionID: \"S1\", Canceled: true, Err: nil}", *ended)
+	}
+}

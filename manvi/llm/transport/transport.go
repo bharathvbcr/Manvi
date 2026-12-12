@@ -266,8 +266,14 @@ type Client struct {
 	// New sets DefaultHostedHeaderTimeout for a hosted endpoint and
 	// DefaultFirstTokenTimeout for a loopback one, whose server may send no
 	// headers until prefill is done. A timeout is reported as ErrHeaderTimeout
-	// and is retryable like any other transport fault.
+	// and is retryable like any other transport fault unless
+	// NoRetryHeaderTimeout is set.
 	ResponseHeaderTimeout time.Duration
+	// NoRetryHeaderTimeout marks ErrHeaderTimeout as permanent so Post and
+	// PostStream do not replay a request whose headers timed out. Local
+	// inference adapters set this because retrying a timed-out prefill wastes
+	// GPU compute on the same slow prompt.
+	NoRetryHeaderTimeout bool
 
 	// clock arms the response-header timer. Unexported because production has
 	// one clock and nil is it; the seam lets a test hold the timer's callback
@@ -607,6 +613,12 @@ func (c *Client) transportFailure(err error) *Error {
 	if errors.As(err, &loop) {
 		return &Error{Provider: c.Provider, Err: loop, permanent: true}
 	}
+	if c.NoRetryHeaderTimeout {
+		var timeout *ErrHeaderTimeout
+		if errors.As(err, &timeout) {
+			return &Error{Provider: c.Provider, Err: timeout, permanent: true}
+		}
+	}
 	return &Error{Provider: c.Provider, Err: err}
 }
 
@@ -621,6 +633,50 @@ func (c *Client) Post(ctx context.Context, path string, body any) (*http.Respons
 		return nil, &Error{Provider: c.Provider, Err: fmt.Errorf("encoding request: %w", err)}
 	}
 	return c.do(ctx, http.MethodPost, path, payload)
+}
+
+// RetryInfo describes a retryable failure right before the client sleeps for
+// backoff. It carries no request body, credentials, or query parameters.
+type RetryInfo struct {
+	Provider    string
+	Method      string
+	Path        string
+	Attempt     int
+	MaxAttempts int
+	Status      int
+	Delay       time.Duration
+}
+
+// RetryObserver is notified before the client sleeps between retry attempts.
+type RetryObserver func(context.Context, RetryInfo)
+
+type retryObserverKey struct{}
+
+// WithRetryObserver attaches a per-request retry observer to ctx without
+// mutating a shared Client. A nil observer explicitly disables an inherited
+// observer.
+func WithRetryObserver(ctx context.Context, obs RetryObserver) context.Context {
+	return context.WithValue(ctx, retryObserverKey{}, obs)
+}
+
+func (c *Client) notifyRetry(ctx context.Context, method, path string, attempt, maxAttempts int, failure *Error, delay time.Duration) {
+	obs, _ := ctx.Value(retryObserverKey{}).(RetryObserver)
+	if obs == nil {
+		return
+	}
+	status := 0
+	if failure != nil {
+		status = failure.Status
+	}
+	obs(ctx, RetryInfo{
+		Provider:    c.Provider,
+		Method:      method,
+		Path:        strings.SplitN(path, "?", 2)[0],
+		Attempt:     attempt,
+		MaxAttempts: maxAttempts,
+		Status:      status,
+		Delay:       delay,
+	})
 }
 
 // Get retrieves a resource, with the same retry policy, credential refresh and
@@ -644,6 +700,8 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (*
 	}
 
 	var last *Error
+	var extra http.Header
+	var headersResolved bool
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, &Error{Provider: c.Provider, Attempts: attempt - 1, Err: err, cancelled: true}
@@ -653,7 +711,19 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (*
 		if denied != nil {
 			return nil, denied
 		}
-		resp, failure := c.attempt(ctx, method, path, payload)
+		var resp *http.Response
+		var failure *Error
+		if err := ctx.Err(); err != nil {
+			failure = &Error{Provider: c.Provider, Err: err, cancelled: true, notSent: true}
+		} else if !headersResolved {
+			extra, failure = c.resolveHeaders()
+			if failure == nil {
+				headersResolved = true
+			}
+		}
+		if failure == nil {
+			resp, failure = c.attempt(ctx, method, path, payload, extra)
+		}
 		if err := c.finishAttempt(finish, resp, failure, attempt); err != nil {
 			return nil, err
 		}
@@ -676,6 +746,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (*
 		// bought nothing — nothing needs a reproducible jitter sequence — so
 		// the state it raced on is simply gone rather than wrapped in a mutex.
 		delay := c.Retry.delayFor(attempt, retryAfter(failure), rand.Float64)
+		c.notifyRetry(ctx, method, path, attempt+1, attempts, failure, delay)
 		select {
 		case <-ctx.Done():
 			return nil, &Error{Provider: c.Provider, Attempts: attempt, Err: ctx.Err(), cancelled: true}
@@ -685,7 +756,25 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) (*
 	return nil, last
 }
 
-func (c *Client) attempt(ctx context.Context, method, path string, payload []byte) (*http.Response, *Error) {
+// resolveHeaders invokes c.Header once per logical request so retries reuse the
+// same headers without re-opening sealed credentials on every attempt.
+func (c *Client) resolveHeaders() (http.Header, *Error) {
+	if c.Header == nil {
+		return nil, nil
+	}
+	extra, err := c.Header()
+	if err != nil {
+		// A credential that cannot be resolved is not a transient failure —
+		// retrying it just delays the same error. Marked permanent so the
+		// retry loop honours that rather than treating it as the Status-0
+		// dial failure it superficially resembles.
+		return nil, &Error{Provider: c.Provider, permanent: true, notSent: true,
+			Err: fmt.Errorf("resolving credentials: %w", err)}
+	}
+	return extra, nil
+}
+
+func (c *Client) attempt(ctx context.Context, method, path string, payload []byte, extra http.Header) (*http.Response, *Error) {
 	if err := ctx.Err(); err != nil {
 		return nil, &Error{Provider: c.Provider, Err: err, cancelled: true, notSent: true}
 	}
@@ -705,20 +794,9 @@ func (c *Client) attempt(ctx context.Context, method, path string, payload []byt
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	if c.Header != nil {
-		extra, err := c.Header()
-		if err != nil {
-			// A credential that cannot be resolved is not a transient failure —
-			// retrying it just delays the same error. Marked permanent so the
-			// retry loop honours that rather than treating it as the Status-0
-			// dial failure it superficially resembles.
-			return nil, &Error{Provider: c.Provider, permanent: true, notSent: true,
-				Err: fmt.Errorf("resolving credentials: %w", err)}
-		}
-		for key, values := range extra {
-			for _, value := range values {
-				req.Header.Add(key, value)
-			}
+	for key, values := range extra {
+		for _, value := range values {
+			req.Header.Add(key, value)
 		}
 	}
 
@@ -1711,6 +1789,8 @@ func (c *Client) PostStream(
 	}
 
 	var last *Error
+	var extra http.Header
+	var headersResolved bool
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, &Error{Provider: c.Provider, Attempts: attempt - 1, Err: err, cancelled: true}
@@ -1720,7 +1800,19 @@ func (c *Client) PostStream(
 		if denied != nil {
 			return nil, denied
 		}
-		resp, failure := c.attempt(ctx, http.MethodPost, path, payload)
+		var resp *http.Response
+		var failure *Error
+		if err := ctx.Err(); err != nil {
+			failure = &Error{Provider: c.Provider, Err: err, cancelled: true, notSent: true}
+		} else if !headersResolved {
+			extra, failure = c.resolveHeaders()
+			if failure == nil {
+				headersResolved = true
+			}
+		}
+		if failure == nil {
+			resp, failure = c.attempt(ctx, http.MethodPost, path, payload, extra)
+		}
 		if failure == nil {
 			if accept == nil {
 				if err := c.finishAttempt(finish, resp, nil, attempt); err != nil {
@@ -1753,6 +1845,7 @@ func (c *Client) PostStream(
 			break
 		}
 		delay := c.Retry.delayFor(attempt, retryAfter(failure), rand.Float64)
+		c.notifyRetry(ctx, http.MethodPost, path, attempt+1, attempts, failure, delay)
 		select {
 		case <-ctx.Done():
 			return nil, &Error{Provider: c.Provider, Attempts: attempt, Err: ctx.Err(), cancelled: true}

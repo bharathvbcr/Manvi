@@ -36,7 +36,7 @@ var readFileSchema = []llm.ToolSchema{{
 }}
 
 func TestQwenNestedXMLToolCallIsRecovered(t *testing.T) {
-	text, calls, format := extractFallbackToolCalls(qwenXMLCall, readFileSchema)
+	text, calls, _, format := extractFallbackToolCalls(qwenXMLCall, readFileSchema)
 
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 recovered call, got %d", len(calls))
@@ -93,7 +93,7 @@ true
 			"mode":{"type":"string"},"version":{"type":"string"},"name":{"type":"string"},
 			"enabled":{"type":"boolean"},"opts":{"type":"object"}}}`),
 	}}
-	_, calls, _ := extractFallbackToolCalls(payload, schema)
+	_, calls, _, _ := extractFallbackToolCalls(payload, schema)
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 call, got %d", len(calls))
 	}
@@ -144,7 +144,7 @@ src
 </tool_call>`
 
 	offered := []llm.ToolSchema{{Name: "devcouncil_grep"}, {Name: "devcouncil_list_dir"}}
-	_, calls, _ := extractFallbackToolCalls(payload, offered)
+	_, calls, _, _ := extractFallbackToolCalls(payload, offered)
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 calls, got %d", len(calls))
 	}
@@ -158,19 +158,27 @@ src
 
 func TestUnterminatedToolCallIsNotInvented(t *testing.T) {
 	// A response truncated mid-call. Recovering a call from half a payload
-	// would run a tool the model never finished asking for.
+	// would run a tool the model never finished asking for. Instead it is
+	// reported as malformed and stripped from visible text so the loop can
+	// prompt the model to retry.
 	payload := "Let me read it.\n<tool_call>\n<function=devcouncil_read_file>\n<parameter=path>\nsrc/ma"
 	// The tool IS offered, so truncation is the only reason nothing may be
 	// recovered. Passing no tools would make this pass for the wrong reason.
-	text, calls, format := extractFallbackToolCalls(payload, []llm.ToolSchema{{Name: "devcouncil_read_file"}})
+	text, calls, malformed, format := extractFallbackToolCalls(payload, []llm.ToolSchema{{Name: "devcouncil_read_file"}})
 	if len(calls) != 0 {
 		t.Fatalf("recovered %d call(s) from a truncated payload", len(calls))
+	}
+	if len(malformed) != 1 {
+		t.Fatalf("expected 1 malformed call, got %d: %+v", len(malformed), malformed)
+	}
+	if malformed[0].Name != "devcouncil_read_file" {
+		t.Errorf("malformed name = %q, want %q", malformed[0].Name, "devcouncil_read_file")
 	}
 	if format != FallbackNone {
 		t.Fatalf("format = %q", format)
 	}
-	if text != payload {
-		t.Error("the text was altered even though nothing was recovered")
+	if text != "Let me read it." {
+		t.Errorf("text = %q, want %q", text, "Let me read it.")
 	}
 }
 
@@ -182,7 +190,7 @@ func TestFencedFallbackAcceptsAnyOfferedToolName(t *testing.T) {
 	// the name is irrelevant and an unoffered name is refused in both.
 	offered := []llm.ToolSchema{{Name: "some_other_tool"}}
 	payload := "Calling it:\n```json\n{\"name\": \"some_other_tool\", \"arguments\": {\"a\": 1}}\n```"
-	_, calls, format := extractFallbackToolCalls(payload, offered)
+	_, calls, _, format := extractFallbackToolCalls(payload, offered)
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 call, got %d", len(calls))
 	}
@@ -194,9 +202,12 @@ func TestFencedFallbackAcceptsAnyOfferedToolName(t *testing.T) {
 	}
 
 	// The same payload against a request that did not offer it stays prose.
-	text, calls, format := extractFallbackToolCalls(payload, []llm.ToolSchema{{Name: "something_else"}})
+	text, calls, malformed, format := extractFallbackToolCalls(payload, []llm.ToolSchema{{Name: "something_else"}})
 	if len(calls) != 0 {
 		t.Fatalf("recovered %d call(s) to a tool that was not offered", len(calls))
+	}
+	if len(malformed) != 0 {
+		t.Fatalf("fenced prose emitted %d malformed call(s): %+v", len(malformed), malformed)
 	}
 	if format != FallbackNone {
 		t.Fatalf("format = %q, want none", format)
@@ -208,10 +219,13 @@ func TestFencedFallbackAcceptsAnyOfferedToolName(t *testing.T) {
 
 func TestServerParsedCallsNeverEnterTheFallback(t *testing.T) {
 	// Prose that merely mentions the markup must not become a call.
-	text, calls, format := extractFallbackToolCalls(
+	text, calls, malformed, format := extractFallbackToolCalls(
 		"The template requires a <tool_call> block, which I will not emit here.", nil)
 	if len(calls) != 0 {
 		t.Fatalf("recovered %d call(s) from prose", len(calls))
+	}
+	if len(malformed) != 0 {
+		t.Fatalf("chat-only prose emitted %d malformed call(s): %+v", len(malformed), malformed)
 	}
 	if format != FallbackNone {
 		t.Fatalf("format = %q", format)
@@ -347,8 +361,8 @@ func TestParallelToolCallStartsAreAllSurfaced(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	// One delta opening two calls, which vLLM and llama.cpp both emit.
 	s.applyToolCalls([]wireToolCall{
-		{Index: 0, ID: "a", Function: wireCallFunc{Name: "devcouncil_read_file", Arguments: `{"path":`}},
-		{Index: 1, ID: "b", Function: wireCallFunc{Name: "devcouncil_grep", Arguments: `{"pattern":`}},
+		{Index: wireIndex(0), ID: "a", Function: wireCallFunc{Name: "devcouncil_read_file", Arguments: `{"path":`}},
+		{Index: wireIndex(1), ID: "b", Function: wireCallFunc{Name: "devcouncil_grep", Arguments: `{"pattern":`}},
 	})
 
 	seen := map[string]bool{}
@@ -368,12 +382,12 @@ func TestParallelToolCallStartsAreAllSurfaced(t *testing.T) {
 func TestInterleavedArgumentFragmentsStayWithTheirOwnCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{
-		{Index: 0, ID: "a", Function: wireCallFunc{Name: "tool_a", Arguments: `{"x":`}},
-		{Index: 1, ID: "b", Function: wireCallFunc{Name: "tool_b", Arguments: `{"y":`}},
+		{Index: wireIndex(0), ID: "a", Function: wireCallFunc{Name: "tool_a", Arguments: `{"x":`}},
+		{Index: wireIndex(1), ID: "b", Function: wireCallFunc{Name: "tool_b", Arguments: `{"y":`}},
 	})
 	// Fragments arrive out of order, keyed only by index.
-	s.applyToolCalls([]wireToolCall{{Index: 1, Function: wireCallFunc{Arguments: `2}`}}})
-	s.applyToolCalls([]wireToolCall{{Index: 0, Function: wireCallFunc{Arguments: `1}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), Function: wireCallFunc{Arguments: `2}`}}})
+	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Arguments: `1}`}}})
 
 	if got := s.calls[0].args.String(); got != `{"x":1}` {
 		t.Errorf("call 0 args = %q", got)
@@ -586,7 +600,7 @@ func TestSynthesizedCallIDsAreUniqueAcrossResponses(t *testing.T) {
 	for step := 0; step < 10; step++ {
 		s := &stream{calls: map[int]*callAccumulator{}}
 		s.applyToolCalls([]wireToolCall{{
-			Index:    0,
+			Index:    wireIndex(0),
 			Function: wireCallFunc{Name: "read_file", Arguments: `{"path":"a.go"}`},
 		}})
 		for _, acc := range s.calls {
@@ -602,7 +616,7 @@ func TestSynthesizedCallIDsAreUniqueAcrossResponses(t *testing.T) {
 	payload := "<tool_call><function=devcouncil_grep><parameter=pattern>x</parameter></function></tool_call>"
 	fallback := map[llm.CallID]int{}
 	for step := 0; step < 10; step++ {
-		_, calls, _ := extractFallbackToolCalls(payload, offered)
+		_, calls, _, _ := extractFallbackToolCalls(payload, offered)
 		if len(calls) != 1 {
 			t.Fatalf("step %d recovered %d calls", step, len(calls))
 		}

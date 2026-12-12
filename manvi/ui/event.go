@@ -62,6 +62,10 @@ const (
 	// assembled, what was compacted, which compensations an adapter made. Type
 	// names the session record it came from and Data carries its fields.
 	KindDiagnostic Kind = "diagnostic"
+	// KindStatus is an ephemeral live phase update (retry backoff, context
+	// compaction) rendered in the working row rather than appended to the
+	// scrollback transcript.
+	KindStatus Kind = "status"
 )
 
 // WireOnly reports whether a kind exists for the NDJSON face and not the
@@ -106,6 +110,7 @@ type Event struct {
 	Detail string `json:"detail,omitempty"`
 
 	// Tool fields.
+	CallID    string          `json:"call_id,omitempty"`
 	Tool      string          `json:"tool,omitempty"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 	IsError   bool            `json:"is_error,omitempty"`
@@ -195,6 +200,13 @@ type Event struct {
 	// wire carries exactly what the log holds and cannot drift from it.
 	Type string          `json:"type,omitempty"`
 	Data json.RawMessage `json:"data,omitempty"`
+
+	// Live status fields for KindStatus (retry backoff, context compaction).
+	Phase       string `json:"phase,omitempty"`
+	Attempt     int    `json:"attempt,omitempty"`
+	MaxAttempts int    `json:"max_attempts,omitempty"`
+	HTTPStatus  int    `json:"http_status,omitempty"`
+	WaitMillis  int64  `json:"wait_ms,omitempty"`
 }
 
 // ModelUsage is one model's share of a usage event.

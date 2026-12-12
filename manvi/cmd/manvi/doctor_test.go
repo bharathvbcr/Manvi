@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 // TestDoctorSplitsRepoAndUserConfig verifies that user-config keys
@@ -132,5 +134,73 @@ func TestDoctorAnthropicAccountsHint(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "anthropic-account exec") {
 		t.Errorf("doctor missing anthropic-account hint when ~/.anthropic-accounts exists:\n%s", out.String())
+	}
+}
+
+func TestDoctorReportsContainmentModeOriginAndLauncherReadiness(t *testing.T) {
+	isolatedUserConfig(t)
+	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+
+	oldOS := containmentDoctorOS
+	oldProbe := probeContainmentLauncher
+	t.Cleanup(func() {
+		containmentDoctorOS = oldOS
+		probeContainmentLauncher = oldProbe
+	})
+
+	// 1. Strict posture on Linux with /usr/bin/bwrap ready and an allow path.
+	containmentDoctorOS = func() string { return "linux" }
+	probeContainmentLauncher = func(path string) error {
+		if path != sandbox.BwrapPath {
+			t.Errorf("probed %q on linux, want %q", path, sandbox.BwrapPath)
+		}
+		return nil
+	}
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureStrict); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Set(flags.Human, execContainmentAllowPathsKey, "testdata/.env"); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"containment     workspace (harness.posture=strict/override)",
+		"allow paths: testdata/.env",
+		"launcher ready: " + sandbox.BwrapPath,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("doctor output missing %q:\n%s", want, text)
+		}
+	}
+
+	// 2. Strict posture on darwin with /usr/bin/sandbox-exec unavailable.
+	containmentDoctorOS = func() string { return "darwin" }
+	probeContainmentLauncher = func(path string) error {
+		if path != sandbox.SandboxExecPath {
+			t.Errorf("probed %q on darwin, want %q", path, sandbox.SandboxExecPath)
+		}
+		return errors.New("/usr/bin/sandbox-exec is missing")
+	}
+	out.Reset()
+	if err := doctor(&out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text = out.String()
+	for _, want := range []string{
+		"containment     secrets (harness.posture=strict/override)",
+		"UNAVAILABLE: /usr/bin/sandbox-exec is missing",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("doctor output missing %q:\n%s", want, text)
+		}
 	}
 }

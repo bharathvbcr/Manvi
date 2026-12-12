@@ -136,6 +136,11 @@ type Config struct {
 	// StallTimeout bounds the gap between streamed bytes. Zero means the
 	// package default; negative disables the watchdog.
 	StallTimeout time.Duration
+	// HeaderTimeout bounds the wait for response headers. Zero derives the
+	// bound from StallTimeout (via transport.FirstTokenBudget, or disabled when
+	// StallTimeout is negative); a positive value overrides it, and a negative
+	// value disables it.
+	HeaderTimeout time.Duration
 	// AssumeReasoningPrefill declares that the chat template opens a thinking
 	// tag in the prompt, so generation starts inside it.
 	AssumeReasoningPrefill bool

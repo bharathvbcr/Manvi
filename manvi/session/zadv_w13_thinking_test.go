@@ -96,6 +96,117 @@ func TestAdvRestoreSensitiveLogScrubsFrameAndNotice(t *testing.T) {
 	}
 }
 
+// Signed-reasoning variant of TestAdvRestoreSensitiveLogScrubsFrameAndNotice:
+// scrubbing a secret from a WireFrame or WireNotice invalidates the signed
+// reasoning of every assistant turn after it, while preserving earlier valid
+// signatures and remaining a fixed point on a second restore.
+func TestAdvRestoreSensitiveLogScrubsFrameAndNoticeDropsSignedReasoning(t *testing.T) {
+	t.Run("scrubbed wire frame invalidates all subsequent signed reasoning", func(t *testing.T) {
+		plain := NewLog()
+		mustAppend(t, plain, TurnStart, nil)
+		mustAppend(t, plain, WireFrame, FrameData{
+			System: "instructions " + advMarker,
+			Tools: []llm.ToolSchema{{
+				Name: "echo", Description: "echoes " + advMarker, InputSchema: json.RawMessage(`{"type":"object","description":"` + advMarker + `"}`),
+			}},
+			Why: WhyOpened,
+		})
+		mustAppend(t, plain, UserMessage, MessageData{Message: user("hello")})
+		mustAppend(t, plain, AssistantMessage, signedTurn("first thought", "hi", "SIG-1"))
+		mustAppend(t, plain, TurnEnd, nil)
+		mustAppend(t, plain, TurnStart, nil)
+		mustAppend(t, plain, UserMessage, MessageData{Message: user("again")})
+		mustAppend(t, plain, WireNotice, NoticeData{
+			Text:   "The instructions have been updated. " + advMarker,
+			Prompt: "instructions v2 " + advMarker, Offered: []string{"echo"},
+		})
+		mustAppend(t, plain, AssistantMessage, signedTurn("second thought", "ok", "SIG-2"))
+		mustAppend(t, plain, TurnEnd, nil)
+
+		restored, err := RestoreSensitiveLog(plain.Events(), advScrub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, _ := json.Marshal(restored.Events())
+		if strings.Contains(string(encoded), advMarker) {
+			t.Errorf("a credential survived a sensitive restore:\n%s", encoded)
+		}
+		if got := restored.Wire().Delivered; got != "instructions v2 [redacted]" {
+			t.Errorf("Delivered = %q after a sensitive restore", got)
+		}
+		msgs, err := restored.DeriveMessages()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := signedAt(msgs); len(got) != 2 || got[0] != "" || got[1] != "" {
+			t.Fatalf("signatures per assistant turn = %q, want both dropped", got)
+		}
+		var marks []float64
+		for _, ev := range restored.Events() {
+			if ev.Type == AssistantMessage {
+				marks = append(marks, redactedMark(t, ev))
+			}
+		}
+		if len(marks) != 2 || marks[0] != 1 || marks[1] != 1 {
+			t.Fatalf("reasoning_redacted per assistant event = %v, want [1 1]", marks)
+		}
+		again, err := RestoreSensitiveLog(restored.Events(), advScrub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, b := restored.Events(), again.Events()
+		for i := range a {
+			if string(a[i].Data) != string(b[i].Data) {
+				t.Errorf("event %d changed on second restore:\n%s\n%s", i, a[i].Data, b[i].Data)
+			}
+		}
+	})
+
+	t.Run("scrubbed wire notice keeps earlier signatures and drops later ones", func(t *testing.T) {
+		plain := NewLog()
+		mustAppend(t, plain, TurnStart, nil)
+		mustAppend(t, plain, WireFrame, FrameData{
+			System: "clean instructions",
+			Tools: []llm.ToolSchema{{
+				Name: "echo", Description: "echoes", InputSchema: json.RawMessage(`{"type":"object"}`),
+			}},
+			Why: WhyOpened,
+		})
+		mustAppend(t, plain, UserMessage, MessageData{Message: user("hello")})
+		mustAppend(t, plain, AssistantMessage, signedTurn("first thought", "hi", "SIG-1"))
+		mustAppend(t, plain, TurnEnd, nil)
+		mustAppend(t, plain, TurnStart, nil)
+		mustAppend(t, plain, UserMessage, MessageData{Message: user("again")})
+		mustAppend(t, plain, WireNotice, NoticeData{
+			Text:   "The instructions have been updated. " + advMarker,
+			Prompt: "instructions v2 " + advMarker, Offered: []string{"echo"},
+		})
+		mustAppend(t, plain, AssistantMessage, signedTurn("second thought", "ok", "SIG-2"))
+		mustAppend(t, plain, TurnEnd, nil)
+
+		restored, err := RestoreSensitiveLog(plain.Events(), advScrub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgs, err := restored.DeriveMessages()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := signedAt(msgs); len(got) != 2 || got[0] != "SIG-1" || got[1] != "" {
+			t.Fatalf("signatures per assistant turn = %q, want turn 1 kept and turn 2 dropped", got)
+		}
+		var marks []float64
+		for _, ev := range restored.Events() {
+			if ev.Type == AssistantMessage {
+				marks = append(marks, redactedMark(t, ev))
+			}
+		}
+		if len(marks) != 2 || marks[0] != 0 || marks[1] != 1 {
+			t.Fatalf("reasoning_redacted per assistant event = %v, want [0 1]", marks)
+		}
+	})
+}
+
 // Retention. Store.Save trims a session to its byte budget by dropping whole
 // OLD turns (trimEncoded). The wire frame is appended inside the first turn, so
 // a trimmed file loses the frame that the surviving, still-signed blocks were

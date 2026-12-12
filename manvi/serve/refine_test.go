@@ -530,7 +530,7 @@ func TestRefineRefusesStaleRevisionsAndMissingSelections(t *testing.T) {
 		"no id":      `{"request_id":"x","expected_revision":2}`,
 		"no request": `{"id":"t","expected_revision":2}`,
 		"no rev":     `{"id":"t","request_id":"x"}`,
-		"extra":      `{"id":"t","request_id":"x","expected_revision":2,"fields":["title"]}`,
+		"duplicate":  `{"id":"t","id":"t","request_id":"x","expected_revision":2}`,
 	} {
 		if _, err := env.runner.Refine(t.Context(), json.RawMessage(raw), refineConfig, env.devmap); err == nil {
 			t.Errorf("%s accepted", name)
@@ -564,7 +564,7 @@ func TestRefineIsAHostOperationOnItsOwnLane(t *testing.T) {
 	module := WorkbenchModule{Client: env.client, Runner: env.runner, Configuration: &refineConfig, Devmap: func(string) DevmapClient { return env.devmap }}
 	root := devmapRoot(t)
 	responses := roundTrip(t, Options{Modules: []Module{module}},
-		Request{ID: "hello", Op: OpHello},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
 		Request{ID: "refine", Op: OpWorkRefine, Params: json.RawMessage(`{"id":"t","request_id":"w","expected_revision":2,"repo_root":` + quote(root) + `}`)})
 	responses = byID(t, responses, "hello", "refine")
 	if !strings.Contains(string(responses[0].Result), `"`+OpWorkRefine+`"`) {

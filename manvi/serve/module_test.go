@@ -48,7 +48,7 @@ func TestHostModuleIsNegotiatedAndDispatched(t *testing.T) {
 		return in, nil
 	}}
 	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{module}},
-		Request{ID: "hello", Op: OpHello},
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
 		Request{ID: "echo", Op: "host.echo", Params: json.RawMessage(`{"value":"ok"}`)})
 	if !strings.Contains(string(responses[0].Result), `"host.echo"`) {
 		t.Fatalf("hello did not negotiate module operation: %v", responses[0])

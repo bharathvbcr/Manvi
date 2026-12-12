@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -254,6 +255,63 @@ func TestRecoveryMaxBoundPreventsLoops(t *testing.T) {
 	}
 	if s.Phase != Paused {
 		t.Fatalf("expected pause after recovery max + retries, got %+v", s)
+	}
+}
+
+func TestRepeatedRecoveryIncrementsCommandRecoveryCount(t *testing.T) {
+	c := schemaBase(t)
+	c.Recoveries = []Recovery{{
+		ID:     "dismiss_overlay",
+		When:   RecoveryWhen{Target: "search", Predicate: Predicate{Op: "equals", Expected: Ref{Source: "literal", Literal: Value{Type: "string", Text: "blocked"}}}},
+		Action: RecoveryAction{Kind: "press", Target: "dismiss"},
+		Max:    2,
+	}}
+	c.Steps = []Step{
+		{ID: "search", Kind: "press", Target: "search", Effect: "read"},
+		{ID: "ok", Kind: "conclude", Outcome: "success"},
+	}
+	c.Outputs = nil
+	c.Outcomes = []OutcomeDef{{ID: "success", Kind: "success", Description: "ok", Outputs: []string{}}}
+	p := mustCompile(t, c)
+	s := start(t, p)
+	baseActionID := s.ActionID(p)
+
+	for wantCount := 1; wantCount <= 2; wantCount++ {
+		e := observed(s)
+		e.Observation = Observation{
+			ID: "obs", TargetID: "node", Target: "search", Matches: 0, Complete: true,
+			Value: Value{Type: "string", Text: "blocked"},
+		}
+		var cmds []Command
+		var err error
+		s, cmds, err = Reduce(p, s, e, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cmds) != 1 || cmds[0].RecoveryID != "dismiss_overlay" || cmds[0].RecoveryCount != wantCount {
+			t.Fatalf("recovery %d command mismatch: %+v", wantCount, cmds)
+		}
+		// Every dispatch carries its own :dispatch:N suffix over the step's base ID
+		// (DispatchSeq), so a recovery act never reuses the step's ActionID.
+		if want := fmt.Sprintf("%s:dispatch:%d", baseActionID, wantCount); cmds[0].ActionID != want {
+			t.Fatalf("recovery %d ActionID: got %q want %q", wantCount, cmds[0].ActionID, want)
+		}
+		receipt := inputEvent(s, "receipt")
+		receipt.Delivery = "sent"
+		s, cmds, err = Reduce(p, s, receipt, nil)
+		if err != nil || s.Phase != Observing || len(cmds) != 1 || cmds[0].Kind != "observe" {
+			t.Fatalf("recovery %d receipt transition failed: %+v %+v %v", wantCount, s, cmds, err)
+		}
+	}
+	// After both recoveries complete, the step's own act is the third dispatch of the same base ActionID, with empty RecoveryID/RecoveryCount.
+	e := observed(s)
+	e.Observation = Observation{ID: "obs-ready", TargetID: "search", Target: "search", Matches: 1, Complete: true, Actionable: true}
+	_, cmds, err := Reduce(p, s, e, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cmds) != 1 || cmds[0].Kind != "act" || cmds[0].ActionID != baseActionID+":dispatch:3" || cmds[0].RecoveryID != "" || cmds[0].RecoveryCount != 0 {
+		t.Fatalf("step act command mismatch after recoveries: %+v", cmds)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/harness"
 )
 
 // The selection rides on the report the verifier already returns and is
@@ -66,6 +67,7 @@ func TestSensorBounceTextCarriesTheSelectionAndCaveatsForUnlistedChanges(t *test
 	}}
 	s, log := newSensor(t, v)
 	s.command = "make check"
+	s.policy = postTurnPolicyFromSpec(&harness.PostTurnPolicy{MaxBounces: 1}, nil)
 
 	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"pkg/a.go"}, UnenumeratedEffects: true}
 	if err := s.check(context.Background(), e); err != nil {

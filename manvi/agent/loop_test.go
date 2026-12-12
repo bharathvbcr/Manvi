@@ -613,6 +613,59 @@ func TestTheModelIsToldWhyItsCallWasUnreadable(t *testing.T) {
 	}
 }
 
+// Local OpenAI-compatible servers may omit chunk.Usage when a tool call is
+// truncated, leaving OutputTokens and ReasoningTokens at 0. The malformed call
+// must still be reported on step 1 so the model can recover on step 2.
+func TestZeroUsageMalformedToolCallRecoversWithoutNullRetry(t *testing.T) {
+	zeroUsageMalformed := replay.Turn{
+		Message:    llm.Message{Role: llm.RoleAssistant},
+		StopReason: llm.StopMaxTokens,
+		Usage:      llm.Usage{InputTokens: 20, OutputTokens: 0},
+		Malformed:  []llm.MalformedCall{{ID: "call_x", Name: "devcouncil_write_file", Reason: "the arguments were cut off mid-value"}},
+	}
+	h := build(t, []replay.Turn{
+		zeroUsageMalformed,
+		textTurn("recovered"),
+	}, nil)
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Malformed != 1 {
+		t.Errorf("Malformed = %d, want 1", out.Malformed)
+	}
+	if out.Steps != 2 {
+		t.Errorf("Steps = %d, want 2", out.Steps)
+	}
+	if got := out.Final.Text(); got != "recovered" {
+		t.Errorf("final = %q, want %q", got, "recovered")
+	}
+
+	var recorded, told bool
+	for _, e := range h.log.Events() {
+		switch e.Type {
+		case session.NullResponseRetried:
+			t.Error("zero-usage malformed tool call was retried as a null response")
+		case session.MalformedToolCall:
+			recorded = true
+		case session.UserMessage:
+			var data session.MessageData
+			if json.Unmarshal(e.Data, &data) == nil &&
+				strings.Contains(data.Message.Text(), "could not read") &&
+				strings.Contains(data.Message.Text(), "devcouncil_write_file") {
+				told = true
+			}
+		}
+	}
+	if !recorded {
+		t.Error("step 1 did not log session.MalformedToolCall")
+	}
+	if !told {
+		t.Error("step 1 did not send the reportMalformed user message for step 2")
+	}
+}
+
 func TestAdapterCompensationIsRecordedAndReported(t *testing.T) {
 	turn := textTurn("done")
 	turn.Decoding = llm.DecodingReport{FallbackFormat: "qwen-xml", ReasoningReclassified: true}

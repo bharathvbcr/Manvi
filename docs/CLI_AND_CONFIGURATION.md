@@ -25,13 +25,13 @@ This document provides a complete reference for MANVI's command-line interface, 
 | **Task Lease Release** | `manvi lease release TASK TOKEN` | Atomically relinquish a held task lease using its cryptographic token. |
 | **Policy Pre-Check** | `manvi check PATH [--task ID]` | Probe write gate policy for a file path without touching the filesystem; outputs decision, fired rules, and explanation. |
 | **Human Override** | `manvi allow PATH --reason TEXT` | Record an audited human grant in the ledger to unblock a soft policy denial. |
-| **Native Tools List** | `manvi tools [--json]` | List all 55 native tools (54 in a repository with no skills) with a read/write class and a one-sentence description. `--json` prints the same list as one JSON array of `{"name": string, "class": "read"\|"write", "description": string}` objects, in the table's order, and exits 0. Any other argument is refused with exit 1. |
+| **Native Tools List** | `manvi tools [--json]` | List all 58 native tools (57 in a repository with no skills) with a read/write class and a one-sentence description. `--json` prints the same list as one JSON array of `{"name": string, "class": "read"\|"write", "description": string}` objects, in the table's order, and exits 0. Any other argument is refused with exit 1. |
 | **Direct Tool Execution** | `manvi tool NAME [--json ARGS]` | Execute a native tool directly over the same dispatch path an agent takes. |
 | **Cloud or Local** | `manvi use [cloud\|local] [--model ID] [--base-url URL] [--json]` (alias `manvi global`) | Make Manvi's own user config the one cloud/local switch for every app that runs manvi (a shell, Waylode, a script). Bare, report which is in force, where that came from (`default`, `config`, `env`, `flag`), the model each mode would use, any environment variable that shadows the saved choice, and the user config path; `--json` prints the same as a host contract (fields are added, never renamed). `use cloud` saves `llm.provider.default: anthropic`, and with `--model` the main tier `llm.tier.main` (checked against the Anthropic catalogue). `use local` saves `llm.provider.default: local` and optionally `llm.local.base_url` (an http(s) URL with a host, no credentials, query or fragment) and `llm.local.model`. The write goes to the user config (refused when that path is inside the repository), is atomic (temporary file and rename, `0600`), keeps every other line, and is read back through the real loader so the status printed is what the next run sees. It touches no credential: the key is whatever the host already supplies, and the status carries no credential state. |
 | **Provider Detection** | `manvi providers` | List supported LLM providers and detect present API keys/credentials in environment. |
 | **Sub-agent Roles** | `manvi agents` | Show each sub-agent role, the tier it runs on, and the model that tier resolves to for the default provider (role → tier → model). |
 | **Tier Profile** | `manvi tiers` | Print the model and effort each tier runs at — `advisor`, `main`, `heavy`, `lite`, `basic` — the setting and layer each value came from, and the effort ceiling each tier inherits. Runs the same check a session runs at startup, prints the table either way, and exits 1 on a profile a session would refuse. See [Tier profile](#tier-profile). |
-| **Anthropic Spend** | `manvi budget` | Show Anthropic spend (settled, retained, in flight, remaining) against `MANVI_ANTHROPIC_BUDGET_USD`. With that variable set, every Anthropic request from any project or session draws on one ledger, and a request whose worst-case cost would pass the limit is refused before it is sent. The ledger defaults to `<user config dir>/manvi/budget/anthropic.json`; set `MANVI_ANTHROPIC_BUDGET_LEDGER` to an absolute path to move it. Managed Claude agents started by `manvi serve` never inherit `ANTHROPIC_API_KEY`, cap or no cap (see [Child processes](#child-processes)), so spend they could make on it never bypasses the ledger. `manvi budget reconcile` moves attempts left in flight by an exited process into retained spend (still counted against the limit); every reservation does the same before it is admitted. |
+| **Hosted Spend** | `manvi budget` | Show hosted provider spend (settled, retained, in flight, daily, per-run, and per-provider totals) against `MANVI_BUDGET_DAILY_USD`, `MANVI_BUDGET_RUN_USD`, and `MANVI_ANTHROPIC_BUDGET_USD`. With any spend cap set, every hosted request (`anthropic`, `gemini`, `xai`) from any project or session draws on one shared ledger, local models remain explicitly zero-cost, and a request whose worst-case cost would pass an active cap is refused before it is sent. The ledger defaults to `<user config dir>/manvi/budget/anthropic.json`; set `MANVI_BUDGET_LEDGER` (or legacy `MANVI_ANTHROPIC_BUDGET_LEDGER`) to an absolute path to move it. Managed Claude agents started by `manvi serve` never inherit `ANTHROPIC_API_KEY`, cap or no cap (see [Child processes](#child-processes)), so spend they could make on it never bypasses the ledger. `manvi budget reconcile` moves attempts left in flight by an exited process into retained spend (still counted against the limit); every reservation does the same before it is admitted. |
 | **Event Wire Watcher** | `manvi watch [--json]` | Stream the typed `ui.Event` wire to terminal or emit raw NDJSON lines for CI pipelines. |
 | **Session Reflection** | `manvi reflect --session ID [--library NAME]` | Build an evidence packet from one session log (verify reports, prompt assembly and dropped sections, per-step usage, outcome counters; never message text or the checkpoint critic verdict) and run the read-only `reflector` role on it. The answer is read strictly: `<edits>` rows each attributed `helped`, `hurt`, `no observed effect` or `confounded`, then one `<experience>` (cue, lesson, evidence, confidence) or the line `NO_ENTRY`. An accepted lesson is stored as Markdown under `.devcouncil/artifacts/lessons/<library>/`; `NO_ENTRY` stores nothing; anything unreadable is refused, nothing is stored, the reason is printed and the status is 1. Lessons are never injected into a prompt: a person promotes them. |
 | **Code Graph Build** | `manvi map build` | Index repository symbols and AST relationships into `.devcouncil/code_graph.json`. |
@@ -152,7 +152,7 @@ Safety-critical and `startup` are separate properties. Most safety flags — `ha
 
 ## Operator-scope settings
 
-Four values are read from the process environment and from nowhere else. All four are
+Seven values are read from the process environment and from nowhere else. All seven are
 deliberately absent from the settings table below, because settings load from
 `.devcouncil/config.yaml` — a file inside the repository, protected by a rung
 that a relaxed posture switches off. A value the agent can write into the
@@ -162,8 +162,12 @@ repository is not a value that can authorise anything.
 |---|---|
 | `MANVI_VERIFY_COMMAND` | The command the end-of-turn check runs over a mutating turn's changes. Unset means the built-in path-scoped gates run alone, and no test runs. Either way, when the code index is available the check also *selects* the tests the changed files reach and reports them as "selected, not run" (up to 20 names plus the total, with the index generation and whether it is stale); if the index cannot answer, the report says the selection did not run. Selection never executes a test and never changes the verdict. |
 | `MANVI_FETCH_HOSTS` | Comma- or space-separated hosts `devcouncil_fetch_url` may reach. **Unset means no outbound network access, and the tool is not offered at all.** |
-| `MANVI_ANTHROPIC_BUDGET_USD` | Account-wide Anthropic spend cap in dollars (`200`, `49.50`). Unset means unmetered. A value that is set but unusable stops the Anthropic provider from starting. |
-| `MANVI_ANTHROPIC_BUDGET_LEDGER` | Absolute path of the shared ledger. Unset means `<user config dir>/manvi/budget/anthropic.json`. The ledger is per machine: attempts whose process has exited are reclaimed by pid. |
+| `MANVI_BUDGET_DAILY_USD` | Shared UTC-daily spend cap in dollars (`25`, `49.50`) across all hosted providers (`anthropic`, `gemini`, `xai`). Unset means no daily cap. A value that is set but unusable stops hosted providers from starting. |
+| `MANVI_BUDGET_RUN_USD` | Per-run (process) spend cap in dollars (`5`, `12.50`) across all hosted providers (`anthropic`, `gemini`, `xai`). Unset means no per-run cap. A value that is set but unusable stops hosted providers from starting. |
+| `MANVI_BUDGET_LEDGER` | Absolute path of the shared multi-provider spend ledger. Takes precedence over `MANVI_ANTHROPIC_BUDGET_LEDGER`. Unset means `<user config dir>/manvi/budget/anthropic.json`. The ledger is per machine: attempts whose process has exited are reclaimed by pid. |
+| `MANVI_ANTHROPIC_BUDGET_USD` | Backward-compatible alias for an account-wide cumulative lifetime spend cap in dollars (`200`, `49.50`) across all hosted providers (`anthropic`, `gemini`, `xai`). Unset means no lifetime cap. A value that is set but unusable stops hosted providers from starting. |
+| `MANVI_ANTHROPIC_BUDGET_LEDGER` | Backward-compatible alias for `MANVI_BUDGET_LEDGER` when `MANVI_BUDGET_LEDGER` is unset. Must be an absolute path. |
+| `MANVI_HOST_BUDGET_RPC` | `1`, `true` or `yes` lets `manvi serve --posture host` route hosted-provider budget checks (reserve, transport result, settle, retain) over the host RPC channel to the embedding host instead of the local file-backed ledger. The `hello` result reports whether this build supports it as `budget_rpc`. Unset or any other value keeps the standalone ledger. |
 
 ```bash
 MANVI_VERIFY_COMMAND="go test ./..." \
@@ -192,6 +196,7 @@ held in the harness's credential store ahead of the environment outranks all of 
 | `XAI_API_KEY`, `GROK_API_KEY` | `xai` | In that order. |
 | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `gemini` | In that order. A Google Cloud console API key; the same `x-goog-api-key` header either way. |
 | `LOCAL_API_KEY`, `OPENAI_API_KEY` | `local` | Optional: a local server that checks no key needs none. `OPENAI_API_KEY` is honoured only for a base URL on this machine, so a key set for another vendor's service is never sent to an arbitrary host. |
+| `MANVI_LABS_SESSION_TOKEN` | `labs-vm` | Optional ephemeral session token forwarded as `X-Waylode-Labs-Token` over the local Waylode sandboxed Labs VM Bedrock proxy Unix domain socket. Access is still gated by socket group permissions even when unset. |
 | `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` | none | Never sent anywhere by the harness. They are read so the output scrubber of the quick-action commands can redact their values from what a command prints. |
 
 **Logging.** Read by `manvi serve` and `manvi logs`; see [Logs](#logs).
@@ -210,6 +215,7 @@ held in the harness's credential store ahead of the environment outranks all of 
 | `ANTHROPIC_WORKSPACE_ID` | Workspace an `anthropic` API key that is not scoped to one acts in (`wrkspc_...`), sent as the `anthropic-workspace-id` header. Unset or blank sends no header. A value that is not letters, digits, `_` and `-`, or is too long, refuses to build the provider, naming the variable, and `manvi providers` reports the key as misconfigured. |
 | `ANTHROPIC_API_KEY_FALLBACK` | A second `anthropic` key, from a different Console organisation. Credit belongs to an organisation and cannot be pooled, so this is how a second funded organisation is used. When the primary key's request is refused with a 400 `invalid_request_error` saying the credit balance is too low, that same request is sent once on this key, and every later request in the process goes straight to it. Nothing else fails over: not a rate limit (429), a spend limit you set (also a 400, with a different message), a 402, a 404 workspace or a 5xx, and never an error that arrives inside a stream the API already accepted, so no tool call or partial response is ever replayed. `manvi run` and `manvi probe` print a line naming the variable when the switch happens; the TUI and `manvi serve` do not surface it yet. `manvi providers` and `manvi doctor` report the key's source and length beneath the `anthropic` row, never its value. Unset means no failover. |
 | `ANTHROPIC_WORKSPACE_ID_FALLBACK` | Workspace the fallback key acts in, under the same rules as `ANTHROPIC_WORKSPACE_ID`. It is the fallback's own: the primary's workspace belongs to the primary's organisation and is a 404 `Workspace not found` under any other key. Set without `ANTHROPIC_API_KEY_FALLBACK`, it is reported as misconfigured. |
+| `MANVI_LABS_PROXY_SOCKET` | Absolute local Unix domain socket path for the `labs-vm` metered Bedrock proxy (`waylode-bedrock-proxy`). Unset defaults to `/run/waylode-bedrock-proxy/proxy.sock`. Network URLs, relative paths, and non-socket paths are refused so `labs-vm` only runs inside a sandboxed Waylode Labs VM. |
 
 **Binaries.** Each names a path and is used as given when set; it is never second-guessed.
 Unset, a release-stamped binary looks next to its own executable, then on `PATH`; a
@@ -223,6 +229,7 @@ there and these programs run outside the gate. Otherwise the program is reported
 | `MANVI_STORE_BINARY` | `dcstore` | task and lease store, workbench store |
 | `MANVI_VERIFY_BINARY` | `dcverify` | the end-of-turn check, `manvi serve` verification, `manvi doctor` |
 | `MANVI_GREP_BINARY` | `dcgrep` | repository search |
+| `MANVI_WAYLODE_WORKTREE_BINARY` | `waylode-worktree` | the `devcouncil_pr_*` tools and the `pr.*` serve operations (`waylode-worktree pr ... --json`); the resolved path must be absolute, so a relative value or `PATH` entry is refused rather than run from the repository |
 | `MANVI_CLAUDE_BINARY` | `claude` | managed Claude coding-agent runs in `manvi serve`; must be the CLI (native, or a node/bun/deno launcher), not a shell wrapper. Unset, the first launchable `claude` on `PATH` is used, then the highest version under `$XDG_DATA_HOME/claude/versions` or `~/.local/share/claude/versions`; a wrapper is skipped. A release build takes a candidate only from outside the project root and working directory, like every other tool binary |
 | `MANVI_AGY_BINARY` | `agy` | managed Antigravity (`agy acp`, Agent Client Protocol over stdio) coding-agent runs in `manvi serve`; must be the CLI itself (native image or a node/bun/deno launcher), not a shell wrapper. Unset, a launchable `agy` on `PATH` or in a native install directory (`~/.local/bin`, `~/.antigravity/antigravity/bin`) is used; a wrapper is skipped |
 | `MANVI_WAYLODE_MCP_BINARY` | `waylode-mcp` | managed runs in `manvi serve`: when it (or, when unset, `MANVI_GITPULSE_MCP_BINARY` / `gitpulse-mcp`) resolves to an absolute path of an executable file, every managed `codex`, `agy`, and `claude` session is given it as an MCP server named `waylode`, with no arguments, in every mode except `inspect`, which gets only the read-only `devmap` server (owner decision, 2026-11-19). When `devmap` is also attached, Manvi passes `WAYLODE_MCP_NO_DEVMAP=1` to `waylode` so `devmap_*` tools are never registered twice. Unresolved, no MCP server is passed and nothing is reported. This widens what a managed session can reach: Manvi passes the server and does not filter its tools, and Waylode's MCP surface includes task-board and worktree write tools, terminal spawn and send, agent messaging and `browser_open` as well as reads. Whether the agent asks for permission before an MCP tool call depends on the agent's own mode and is not verified here (`bypass` asks for nothing). To opt out, point this variable at a path that is not an executable file (setting `MANVI_WAYLODE_MCP_BINARY` blocks fallback to `MANVI_GITPULSE_MCP_BINARY` / `gitpulse-mcp`). A managed `claude` session is started with `--strict-mcp-config`, so the operator's own user-level and plugin MCP servers do not load there (agy already runs with `--include-default-customizations=false`) |
@@ -272,6 +279,16 @@ is still honoured, because naming a root is a deliberate act.
 | `WAYLODE_ALLOWED_DOMAINS` | A comma-separated list of domains the generated Claude sandbox settings allow network access to. Read only when the sandbox is turned on as above. |
 | `CLAUDE_CONFIG_DIR` | Claude Code's own configuration directory. When it is set explicitly (for the run or in the environment), Manvi reads `settings.json` there only to report whether Claude's sandbox is enabled. It is never written, and the default `~/.claude` is not read. |
 
+**Waylode spend breakers.** Read by `manvi/agent` to record priced step spend into Waylode's live spend journal (`spend-live.jsonl`) and enforce fail-closed daily and per-session AI spend circuit breakers (`spend-breakers.json`, `spend-snapshot.json`) before turns and steps.
+
+| Variable | Effect |
+|---|---|
+| `WAYLODE_TOOL_CONFIG` | Path to Waylode's tool configuration file; its parent directory is used as the Waylode config directory for `spend-breakers.json`, `spend-snapshot.json`, and `spend-live.jsonl` when `Config.SpendConfigDir` is unset. |
+| `GITPULSE_TOOL_CONFIG` | Legacy fallback for `WAYLODE_TOOL_CONFIG` when `WAYLODE_TOOL_CONFIG` is unset. |
+| `WAYLODE_BUDGET_KEY_PATH` | Path to the budget-envelope signing key `manvi serve` verifies host budget envelopes with. When set, envelope enforcement is on and a missing or malformed key is an error; unset, the key is looked up under the user config directory at `waylode/` and enforcement stays off when none is found. |
+| `WAYLODE_SESSION_ID` | Session identifier attributed to live spend journal entries and checked against the per-session spend cap when `Config.SessionID` is unset. |
+| `MANVI_SESSION_ID` | Fallback session identifier for spend-breaker accounting when `Config.SessionID` and `WAYLODE_SESSION_ID` are unset. |
+
 **Terminal and display.** Conventions of the terminal, not of this harness, except
 `MANVI_FX`, `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS`.
 
@@ -282,15 +299,16 @@ is still honoured, because naming a root is a deliberate act.
 | `MANVI_TERM_PROGRESS` | `on` sends the terminal's progress indicator (OSC 9;4) to any terminal, `off` to none. Unset, it is sent only to terminals known to draw it: Windows Terminal (`WT_SESSION` set), ConEmu (`ConEmuANSI=ON`) and Ghostty 1.2.0 or later (`TERM_PROGRAM=ghostty` with `TERM_PROGRAM_VERSION`), and never inside tmux (`TMUX` set) or GNU screen. Other terminals draw it too; some read the same sequence as "post a notification", which is why they are not on by default. The indicator is indeterminate while a turn runs, paused while one waits for approval or has made no progress for 30 seconds, an error after a failed turn, and cleared otherwise. It is never a percentage. |
 | `NO_COLOR` | Any value, set at all, turns colour off. It outranks every capability check. |
 | `TERM` | `dumb` or empty turns colour off; a name containing `256`, `truecolor` or `direct` selects the colour depth. |
+| `COLORFGBG` | The `fg;bg` colour pair some terminals export (for example `0;15`). Its last field decides whether the terminal background counts as light, which picks the light palette. Unset or unparseable means dark; no terminal query is made. |
 | `COLORTERM` | `truecolor` or `24bit` selects 24-bit colour. |
 | `COLUMNS`, `LINES` | Fallback terminal size when the terminal cannot report one, and the width `manvi logo` draws at (default 80 by 24). |
 | `LC_ALL`, `LC_CTYPE`, `LANG` | The first of these that is non-empty decides whether box-drawing and block characters are used: a value naming UTF-8 turns them on. |
 
-**Platform conventions.** `HOME`, `TMPDIR`, `USER` and `PATH` are read for names the
+**Platform conventions.** `HOME`, `TMPDIR`, `USER`, `PATH`, `APPDATA`, and `XDG_CONFIG_HOME` are read for names the
 operating system defines, and carry no harness meaning: `HOME` and `TMPDIR` are two of
 the directories the project-root search stops at instead of adopting (a stray
 `.devcouncil` or `.git` there is debris, not a project), `USER` is the operator name
-recorded on a grant issued from the CLI, and `PATH` is program lookup (on Windows `PATHEXT` lists the extensions that make a file a program, read the way the OS resolver reads it).
+recorded on a grant issued from the CLI, `PATH` is program lookup (on Windows `PATHEXT` lists the extensions that make a file a program, read the way the OS resolver reads it), and `APPDATA` (Windows) / `XDG_CONFIG_HOME` (Unix) locate the default platform configuration directory when checking Waylode spend breakers.
 
 <a id="child-processes"></a>**Child processes.** No child of this process inherits a
 provider credential. The names are every variable in the credential catalogue —
@@ -344,10 +362,9 @@ developing the Gemini adapter and is not part of the shipped binary.
 | `harness.posture` | `MANVI_HARNESS_POSTURE` | `dev` | **Yes** | `human` | Security posture: `dev` (advisory scope), `strict` (enforce all), `yolo` (all gates off). |
 | `harness.init.enabled` | `MANVI_HARNESS_INIT_ENABLED` | `true` | No | `startup` | Auto-create the state directory and its `.gitignore` rules before commands that keep state. |
 | `harness.spec` | `MANVI_HARNESS_SPEC` | `""` | No | `human` | Name of the harness spec the session runs with: extra prompt sections (never Essential, ordered after the fixed ones), a skills selection, a lessons library name and sub-agent roles no wider than the session, from a spec the process registered or `.devcouncil/harness/<name>.json`. Empty runs none. A spec cannot set flags, tiers, posture, the verify command, fetch hosts or MCP servers, and `write_exceptions` in one is refused. Operator scope: a `.devcouncil/config.yaml` that sets it is refused at startup (a case-variant spelling of the key, such as `HARNESS.SPEC`, is ignored by the shared flags loader rather than refused, so it selects nothing). An unknown or invalid name is a prompt fault and the turn runs without the spec; `prompt/assembled` records `spec_name` and `spec_digest`. |
-| `harness.serial_lookups` | `MANVI_HARNESS_SERIAL_LOOKUPS` | `refuse` | No | `human` | What the agent loop does when consecutive steps each make a single read-only lookup while `devcouncil_batch` is offered (a one-call batch counts as one). `refuse` appends a note to the third and refuses the fifth once without running it; the same call sent again runs, so lookups that depend on each other cost one extra step per five. The refusal does not enter the repeat ledger and is charged as one step, not a stall. `note` only notes every third; `off` does neither. Operator scope: a `.devcouncil/config.yaml` that sets it is refused at startup, so set it from the environment or with `manvi flags set`. |
 | `harness.core_tools_only` | `MANVI_HARNESS_CORE_TOOLS_ONLY` | `false` | No | `human` | Offer only the core tool set on any provider (about 25 of 46 tools, roughly 4.1k of 7.6k schema tokens per request); task lifecycle, sub-agent and artifact tools are left out. `llm.local.core_tools_only` does the same for the local provider only; either turns it on. Operator scope: a repository `config.yaml` that sets it is refused at startup. |
 | `harness.dynamic_tools` | `MANVI_HARNESS_DYNAMIC_TOOLS` | `false` | No | `human` | Start any provider from the core set and let the model load the rest with `devcouncil_search_tools` / `devcouncil_activate_tools`. `llm.local.dynamic_tools` does the same for the local provider only (default `true` there); either turns it on. Operator scope: refused in a repository `config.yaml`. |
-| `harness.batch_tool` | `MANVI_HARNESS_BATCH_TOOL` | `on` | No | `human` | `off` withholds `devcouncil_batch` and `devcouncil_script` (its chaining companion) from every tool set, drops the prompt's batch line, and with it the batching rule `harness.serial_lookups` enforces (the rule fires only while a batch tool is offered). Operator scope: refused in a repository `config.yaml`. |
+| `harness.batch_tool` | `MANVI_HARNESS_BATCH_TOOL` | `on` | No | `human` | `off` withholds `devcouncil_batch` from every tool set, and drops the prompt's batch line. Operator scope: refused in a repository `config.yaml`. |
 | `harness.exec_containment` | `MANVI_HARNESS_EXEC_CONTAINMENT` | `off` | No | `human` | `secrets` runs `devcouncil_exec_command` under macOS `sandbox-exec` with a seatbelt profile that denies reading the repository's secret files (DevCouncil's `policy.SecretPathPatterns`, enumerated at each call, symlinks resolved), so `grep -r`, `rg` or a program the agent builds cannot read what a command naming the path would be refused. Secret directories are denied as subtrees. The same profile denies writing, hard-linking, cloning (`clonefile`) and deleting each secret file, and renaming or cloning any directory above one (up to the repository root and its parents), so `mv .env y`, `mv cfg cfg2`, `ln .env y` and `cp -c -R cfg cfgc` fail with EPERM; ordinary files elsewhere stay writable. Deleting or moving a directory tree that contains a secret-named file (`node_modules` holding a `*.pem`) fails while it is on. Not contained: a secret-named file created outside a secret directory while the command runs (its name is not in the profile), the verify command, and any macOS release that drops the deprecated `sandbox-exec`. Tooling that legitimately reads a matching file (`.env` loaders, TLS test keys) fails with EPERM while it is on. Where `sandbox-exec` is unavailable (non-macOS, missing, or this process already sandboxed) the command is refused, never run uncontained. The verify command is not contained. Operator scope: refused in a repository `config.yaml`. |
 | `llm.anthropic.web_search` | `MANVI_LLM_ANTHROPIC_WEB_SEARCH` | `off` | No | `human` | Lets Anthropic-served agents use Anthropic's hosted web search tool (`web_search_20250305`). **Off by default; operator scope.** `on` sends the query text the model writes to Anthropic and its search backend, outside this machine, so a query can carry repository content to a third party; results come back as untrusted text the harness cannot frame (the system prompt says so). Billed at $10 per 1,000 searches on top of tokens and metered against the budget ledger. Rides only on requests that offer tools; a model not listed as supporting it is refused, not silently sent without. A `.devcouncil/config.yaml` that sets it is refused at startup. |
 | `llm.anthropic.web_search_max_uses` | `MANVI_LLM_ANTHROPIC_WEB_SEARCH_MAX_USES` | `3` | No | `human` | Most searches one request may make when `llm.anthropic.web_search` is `on`, 1 to 20 (out of range is refused, not clamped). Sent as the tool's `max_uses`; a request reserves that many searches against the budget ledger. A turn the provider pauses inside a search is continued at most 4 times, then ends marked unfinished. Operator scope. |
@@ -369,7 +386,7 @@ developing the Gemini adapter and is not part of the shipped binary.
 | `llm.effort` | `MANVI_LLM_EFFORT` | `""` | No | `human` | Reasoning effort level passed to provider (`low`, `medium`, `high`). On `anthropic`, when empty, the main tier's effort (`llm.tier.main.effort`) applies instead. |
 | `llm.local.base_url` | `MANVI_LLM_LOCAL_BASE_URL` | `http://127.0.0.1:8000/v1` | No | `human` | Local OpenAI-compatible server URL. |
 | `llm.local.model` | `MANVI_LLM_LOCAL_MODEL` | `""` | No | `human` | Local model ID. If empty, falls back to `MANVI_MODEL`. |
-| `llm.local.context_window` | `MANVI_LLM_LOCAL_CONTEXT_WINDOW` | `32768` | No | `human` | Fallback token budget when server publishes no window. |
+| `llm.local.context_window` | `MANVI_LLM_LOCAL_CONTEXT_WINDOW` | `32768` | No | `human` | Fallback token budget when server publishes no runtime window. On Ollama, enforced via `options.num_ctx` (clamped to the model's GGUF training maximum); changing `num_ctx` reloads the model and reallocates KV-cache VRAM, which can OOM if larger than GPU memory. |
 | `llm.local.max_output_tokens` | `MANVI_LLM_LOCAL_MAX_OUTPUT_TOKENS`| `16384` | No | `human` | Output token ceiling per request to prevent truncation. |
 | `llm.local.temperature` | `MANVI_LLM_LOCAL_TEMPERATURE` | `0.7` | No | `human` | Sampling temperature for local model completions, 0 to 2. Deliberately below the `1.0` Qwen3's `generation_config.json` recommends, and above the `0.1` this once shipped: near-greedy decoding is a documented cause of repetition loops. Empty omits the field. |
 | `llm.local.top_p` | `MANVI_LLM_LOCAL_TOP_P` | `0.95` | No | `human` | Nucleus sampling probability threshold. |
@@ -492,7 +509,8 @@ TUI session refuses its first prompt when it attaches the provider, naming the
 tier and the setting to change, when any tier:
 
 - names a model the provider's catalogue does not serve;
-- names a model with no price while `MANVI_ANTHROPIC_BUDGET_USD` caps spend,
+- names a model with no price while a spend cap (`MANVI_BUDGET_DAILY_USD`,
+  `MANVI_BUDGET_RUN_USD`, or `MANVI_ANTHROPIC_BUDGET_USD`) is active,
   since the metered provider refuses a request it cannot price;
 - sets an effort its model cannot honour: an effort on a model that does not
   reason, or one outside the model's effort ladder.
@@ -538,10 +556,11 @@ not outages and never fail over. The re-run is reported on the child's result,
 both attempts' usage is counted, and it neither escalates nor fails over again.
 A role an operator pinned to a model does not fail over.
 
-**Spend cap.** `MANVI_ANTHROPIC_BUDGET_USD` meters anthropic only, including an
-anthropic provider a tier or member names. Children on `gemini`, `xai` or
-`local` are not metered by it, and `manvi run` says so at startup when the cap
-is set and the session builds one of them.
+**Spend cap.** Any active spend cap (`MANVI_BUDGET_DAILY_USD`,
+`MANVI_BUDGET_RUN_USD`, or `MANVI_ANTHROPIC_BUDGET_USD`) meters every hosted
+provider (`anthropic`, `gemini`, and `xai`), including hosted providers a tier
+or team member names, against the same shared ledger. Children on `local` are
+explicitly zero-cost and remain unblocked under active USD caps.
 
 **Team.** `llm.tier.roster` (`MANVI_LLM_TIER_ROSTER`, default empty) names the
 operator's team: comma-separated `name=tier:provider/model[@effort]` entries.
@@ -662,9 +681,9 @@ or by listing it in MANVI_MCP_TRUST. Read the command above before you do: autho
 
 ## Repository Auto-Preparation Lifecycle
 
-Commands that keep state prepare the repository in which they run, so there is no separate init step: the bare `manvi` face, `tui`, `run`, `reflect`, `serve`, `watch`, `doctor`, `tool`, `allow`, `lease list|acquire|release`, and `map build|rebuild`.
+Commands that keep state prepare the repository in which they run, so there is no separate init step: the bare `manvi` face, `tui`, `run`, `reflect`, `watch`, `tool`, `allow`, `lease list|acquire|release`, and `map build|rebuild`.
 
-Every other command leaves the working tree exactly as it found it: `help`, `version`, `flags`, `logo`, `logs`, `providers`, `tools`, `local`, `probe`, `check`, `map status`, `pull`/`push`/`issues`, `gusset-check`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
+Every other command leaves the working tree exactly as it found it: `help`, `version`, `serve`, `doctor`, `flags`, `logo`, `logs`, `providers`, `tools`, `local`, `probe`, `check`, `map status`, `pull`/`push`/`issues`, `gusset-check`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
 
 | Step | Behavior |
 |---|---|

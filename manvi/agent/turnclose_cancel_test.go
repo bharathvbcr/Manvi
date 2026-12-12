@@ -2,12 +2,17 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -43,10 +48,8 @@ func TestACancelDuringToolDispatchLeavesTheLogBalancedAndReusable(t *testing.T) 
 	}()
 	select {
 	case err := <-done:
-		if err == nil || !errors.Is(err, context.Canceled) {
-			// A tool that reports its own interruption may let the turn end
-			// without an error; what must hold either way is the balance below.
-			t.Logf("Run returned %v", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run must return context.Canceled, got %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after the cancel")
@@ -141,4 +144,310 @@ func TestAFailedTurnProjectsEqualTurnStartAndEndCounts(t *testing.T) {
 	if starts != 2 || ends != 2 {
 		t.Fatalf("projected turn.start/turn.end = %d/%d, want 2/2", starts, ends)
 	}
+}
+
+type countingProvider struct {
+	llm.Provider
+	streams atomic.Int32
+}
+
+func (p *countingProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	p.streams.Add(1)
+	return p.Provider.Stream(ctx, req)
+}
+
+func TestCancelDuringFirstOfTwoToolCallsSkipsSecondCompactionAndPhantomStep(t *testing.T) {
+	twoCallTurn := replay.Turn{
+		Chunks: []llm.Chunk{
+			{Kind: llm.ChunkToolCallStart, ToolCallID: "call-1", ToolName: "first"},
+			{Kind: llm.ChunkToolCallStart, ToolCallID: "call-2", ToolName: "second"},
+		},
+		Message: llm.Message{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "call-1", Name: "first", Arguments: json.RawMessage(`{}`)},
+				llm.ToolCallBlock{ID: "call-2", Name: "second", Arguments: json.RawMessage(`{}`)},
+			},
+		},
+		StopReason: llm.StopToolUse,
+		Usage:      llm.Usage{InputTokens: 20, OutputTokens: 10},
+	}
+
+	smallCap := llm.Capability{
+		Provider: "replay", Model: "test-model",
+		ContextWindow: 4096, MaxOutputTokens: 512,
+		SupportsTools: true, SupportsStreaming: true,
+	}
+	var cp *countingProvider
+	h := buildOn(t, smallCap, []replay.Turn{
+		twoCallTurn,
+		textTurn("second turn works"),
+	}, func(c *Config) {
+		c.MaxTokens = 512
+		cp = &countingProvider{Provider: c.Provider}
+		c.Provider = cp
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var secondRan atomic.Int32
+	// Large output pushes history past the small context window so a phantom
+	// step 2 would otherwise trigger compaction or overflow.
+	largeOutput := strings.Repeat("x", 16000)
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "first", Description: "first"},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			cancel()
+			return tools.Result{Text: largeOutput}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "second", Description: "second"},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			secondRan.Add(1)
+			return tools.Result{Text: "should not run"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(ctx, userMsg("go"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", err)
+	}
+	if secondRan.Load() != 0 {
+		t.Fatalf("second tool ran %d times after cancel, want 0", secondRan.Load())
+	}
+	if out.ToolCalls != 1 {
+		t.Fatalf("out.ToolCalls = %d, want 1", out.ToolCalls)
+	}
+	if got := cp.streams.Load(); got != 1 {
+		t.Fatalf("Provider.Stream calls = %d, want 1", got)
+	}
+
+	var stepStarts, stepEnds, compacted, overflows, toolCalls, toolResults int
+	var gotReal, gotUnwound bool
+	for _, ev := range h.log.Events() {
+		switch ev.Type {
+		case session.StepStart:
+			stepStarts++
+		case session.StepEnd:
+			stepEnds++
+		case session.ToolResultCompacted:
+			compacted++
+		case session.ContextOverflow:
+			overflows++
+		case session.ToolCall:
+			toolCalls++
+		case session.ToolResult:
+			toolResults++
+			var d session.ToolResultData
+			if err := json.Unmarshal(ev.Data, &d); err != nil {
+				t.Fatalf("decode tool result: %v", err)
+			}
+			if d.ToolCallID == "call-1" && strings.HasPrefix(d.Text, largeOutput[:1024]) && !d.IsError {
+				gotReal = true
+			}
+			if d.ToolCallID == "call-2" && d.Text == unwoundCallText && d.IsError {
+				gotUnwound = true
+			}
+		}
+	}
+	if stepStarts != 1 || stepEnds != 1 {
+		t.Fatalf("step start/end = %d/%d, want 1/1", stepStarts, stepEnds)
+	}
+	if compacted != 0 || overflows != 0 {
+		t.Fatalf("compacted=%d overflows=%d, want 0/0", compacted, overflows)
+	}
+	if toolCalls != 1 || toolResults != 2 {
+		t.Fatalf("toolCalls=%d toolResults=%d, want 1/2", toolCalls, toolResults)
+	}
+	if !gotReal || !gotUnwound {
+		t.Fatalf("tool results gotReal=%v gotUnwound=%v, want both true", gotReal, gotUnwound)
+	}
+	requireBalanced(t, h.log)
+
+	// A subsequent turn on the same log must succeed and stay balanced.
+	if _, err := h.loop.Run(context.Background(), userMsg("next turn")); err != nil {
+		t.Fatalf("subsequent Run failed: %v", err)
+	}
+	requireBalanced(t, h.log)
+}
+
+func TestCancelOnFinalBudgetedStepReturnsCanceledInsteadOfTruncatedBySteps(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h := build(t, []replay.Turn{
+		toolTurn("call-1", "write", `{"path":"a.go"}`),
+		textTurn("never reached"),
+	}, func(c *Config) {
+		c.MaxSteps = 1
+		c.EndOfTurnCheck = true
+	})
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "write", Description: "write"},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			cancel()
+			return tools.Result{Text: "wrote", Wrote: []string{"a.go"}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(ctx, userMsg("go"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", err)
+	}
+	if out.TruncatedBySteps {
+		t.Fatal("out.TruncatedBySteps = true, want false on cancellation")
+	}
+	if !out.Mutated || out.Sensor != SensorDegraded {
+		t.Fatalf("mutated=%v sensor=%q, want mutated=true sensor=%q", out.Mutated, out.Sensor, SensorDegraded)
+	}
+	requireBalanced(t, h.log)
+}
+
+func TestCancelDuringCloseOrBounceAndPreStepReturnsCanceled(t *testing.T) {
+	t.Run("closeOrBounce", func(t *testing.T) {
+		h := build(t, []replay.Turn{textTurn("done"), textTurn("bounce")}, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
+			cancel()
+			e.Inject = "please continue"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.loop.Run(ctx, userMsg("go"))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run err = %v, want context.Canceled", err)
+		}
+		if out.Steps != 1 || out.Bounces != 0 {
+			t.Fatalf("steps=%d bounces=%d, want 1/0", out.Steps, out.Bounces)
+		}
+		for _, ev := range h.log.Events() {
+			if ev.Type == session.ToolResultCompacted {
+				t.Fatal("unexpected ToolResultCompacted event on cancelled turn")
+			}
+		}
+		requireBalanced(t, h.log)
+	})
+
+	t.Run("PreStep listener cancels context", func(t *testing.T) {
+		h := build(t, []replay.Turn{textTurn("never reached")}, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		if _, err := bus.OnWaterfall(h.bus, func(e PreStep, next bus.Next[PreStep]) PreStep {
+			cancel()
+			return next(e)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := h.loop.Run(ctx, userMsg("go"))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run err = %v, want context.Canceled", err)
+		}
+		ts, te, ss, se := boundaryCounts(h.log)
+		if ts != 1 || te != 1 || ss != 0 || se != 0 {
+			t.Fatalf("boundaries turn=%d/%d step=%d/%d, want 1/1 and 0/0", ts, te, ss, se)
+		}
+		for _, ev := range h.log.Events() {
+			if ev.Type == session.ToolResultCompacted {
+				t.Fatal("unexpected ToolResultCompacted event on cancelled PreStep")
+			}
+		}
+		requireBalanced(t, h.log)
+	})
+
+	t.Run("PreStep compaction listener skips compact on cancelled context", func(t *testing.T) {
+		smallCap := llm.Capability{
+			Provider: "replay", Model: "test-model",
+			ContextWindow: 4096, MaxOutputTokens: 512,
+			SupportsTools: true, SupportsStreaming: true,
+		}
+		h := buildOn(t, smallCap, []replay.Turn{textTurn("never")}, func(c *Config) {
+			c.MaxTokens = 512
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		pre, err := bus.Waterfall(h.bus, PreStep{
+			Ctx:      ctx,
+			Turn:     1,
+			Step:     1,
+			Messages: history(20, 40),
+		})
+		if err != nil {
+			t.Fatalf("waterfall: %v", err)
+		}
+		if !errors.Is(pre.Reject, context.Canceled) {
+			t.Fatalf("pre.Reject = %v, want context.Canceled", pre.Reject)
+		}
+		for _, ev := range h.log.Events() {
+			if ev.Type == session.ToolResultCompacted || ev.Type == session.ContextOverflow {
+				t.Fatalf("unexpected %s event on cancelled PreStep", ev.Type)
+			}
+		}
+	})
+}
+
+func TestCancelDuringBatchSkipsUnstartedSlotsAndOnShown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Six calls exceed batchConcurrency (4) so at least two slots wait on sem
+	// or have not been spawned yet when the first slot cancels ctx.
+	h := build(t, []replay.Turn{
+		toolTurn("b1", tools.BatchToolName, `{"calls":[
+			{"tool":"canceler"},
+			{"tool":"probe","args":{"n":1}},
+			{"tool":"probe","args":{"n":2}},
+			{"tool":"probe","args":{"n":3}},
+			{"tool":"probe","args":{"n":4}},
+			{"tool":"probe","args":{"n":5}}
+		]}`),
+		textTurn("never reached"),
+	}, nil)
+	withBatch(t, h)
+
+	var onShownCalled atomic.Int32
+	registerBatchable(t, h, "canceler", func(context.Context, tools.Call) tools.Result {
+		cancel()
+		return tools.Result{
+			Text:    "cancelled",
+			OnShown: func() { onShownCalled.Add(1) },
+		}
+	})
+	var probeRan atomic.Int32
+	registerBatchable(t, h, "probe", func(c context.Context, _ tools.Call) tools.Result {
+		probeRan.Add(1)
+		return tools.Result{
+			Text:    "ok",
+			OnShown: func() { onShownCalled.Add(1) },
+		}
+	})
+
+	out, err := h.loop.Run(ctx, userMsg("go"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", err)
+	}
+	if onShownCalled.Load() != 0 {
+		t.Fatalf("OnShown called %d times on cancelled batch, want 0", onShownCalled.Load())
+	}
+	// out.ToolCalls counts the outer batch call (1) plus only inner slots that ran.
+	wantToolCalls := 1 + 1 + int(probeRan.Load())
+	if out.ToolCalls != wantToolCalls {
+		t.Fatalf("out.ToolCalls = %d, want %d (1 batch + 1 canceler + %d probes that ran)",
+			out.ToolCalls, wantToolCalls, probeRan.Load())
+	}
+	requireBalanced(t, h.log)
 }

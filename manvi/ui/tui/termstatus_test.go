@@ -166,9 +166,9 @@ func TestStallShowsOnceAndClearsOnActivity(t *testing.T) {
 	wantTab(t, a, "thinking · session one", term.ProgressBusy)
 
 	a.now = func() time.Time { return started.Add(31 * time.Second) }
-	wantTab(t, a, "no progress · session one", term.ProgressPaused)
+	wantTab(t, a, "no response · session one", term.ProgressPaused)
 	a.now = func() time.Time { return started.Add(95 * time.Second) }
-	wantTab(t, a, "no progress · session one", term.ProgressPaused)
+	wantTab(t, a, "no response · session one", term.ProgressPaused)
 
 	a.now = time.Now
 	event(a, "S1", ui.Event{Kind: ui.KindText, Text: "back"})
@@ -270,4 +270,25 @@ func TestTabWithNoSessionAndWithAnUntitledOne(t *testing.T) {
 
 	_ = a.AddSession("S9", "")
 	wantTab(t, a, "S9", term.ProgressNone)
+}
+
+func TestCancelledTurnShowsCancelledUntilInputOrNextTurn(t *testing.T) {
+	a := newTabApp()
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+	wantTab(t, a, "cancelled · session one", term.ProgressNone)
+
+	for range 20 {
+		a.Dispatch(ActionTick{})
+	}
+	wantTab(t, a, "cancelled · session one", term.ProgressNone)
+
+	a.Dispatch(ActionKey{Binding: "down"})
+	wantTab(t, a, "session one", term.ProgressNone)
+
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+	wantTab(t, a, "cancelled · session one", term.ProgressNone)
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	wantTab(t, a, "working · session one", term.ProgressBusy)
 }

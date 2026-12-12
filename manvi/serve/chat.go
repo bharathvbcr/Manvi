@@ -694,9 +694,10 @@ func (s *Server) settle(raw json.RawMessage) (any, *Error) {
 		PrefillDisproved: prefillDisproved,
 	}
 
-	// A cap that landed inside call markup: the opening tag is still in the
-	// text because the parser refused to close it, and no call came out.
-	if truncated && len(recovery.Calls) == 0 && looksLikeUnterminatedCall(recovery.Text) {
+	// A cap that landed inside call markup: either the fallback parser reported
+	// a malformed <tool_call> block (and stripped it from recovery.Text), or an
+	// unclosed tag remains in recovery.Text.
+	if truncated && len(recovery.Calls) == 0 && (len(recovery.Malformed) > 0 || looksLikeUnterminatedCall(recovery.Text)) {
 		out.TruncatedMidCall = true
 		out.RetryMessage = "Your previous message hit the output limit partway through a tool " +
 			"call, so it was not run. Nothing was executed and no work was lost. Reissue just " +
@@ -727,6 +728,11 @@ type ForgetParams struct {
 	SessionID string `json:"session_id"`
 }
 
+// ForgetResult is chat.forget's answer.
+type ForgetResult struct {
+	Forgotten bool `json:"forgotten"`
+}
+
 // forget answers OpChatForget, for a host starting a new conversation.
 //
 // It exists because the alternative is a table that only grows: a long-running
@@ -741,7 +747,7 @@ func (s *Server) forget(raw json.RawMessage) (any, *Error) {
 		return nil, badRequest("chat.forget requires a session_id")
 	}
 	s.chat.drop(p.SessionID)
-	return map[string]bool{"forgotten": true}, nil
+	return ForgetResult{Forgotten: true}, nil
 }
 
 // toNeutralMessages converts the wire shape to what the planner reads,

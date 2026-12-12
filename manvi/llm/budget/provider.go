@@ -33,10 +33,83 @@ type SearchBounder interface {
 	MaxSearches(req llm.Request) int
 }
 
-// Provider meters an inner provider against a Ledger.
+// ReserveRequest carries the sizing inputs for one HTTP attempt reservation.
+type ReserveRequest struct {
+	Provider      string
+	Model         string
+	AmountNanoUSD int64
+	PromptTokens  int
+	OutputTokens  int
+	MaxSearches   int
+	SessionID     string
+}
+
+// SettleRequest carries the authoritative usage and optional locally computed
+// charge for a completed attempt. ChargeNanoUSD < 0 indicates the authorizer
+// computes the charge from Usage.
+type SettleRequest struct {
+	AttemptID     uint64
+	Provider      string
+	Model         string
+	Usage         llm.Usage
+	ChargeNanoUSD int64
+	SessionID     string
+}
+
+// RetainRequest carries the partial usage or tighter upper bound for an
+// unsettled attempt. BoundNanoUSD < 0 retains the full reservation (or
+// computes a partial bound from PartialUsage when provided).
+type RetainRequest struct {
+	AttemptID    uint64
+	Provider     string
+	Model        string
+	BoundNanoUSD int64
+	PartialUsage *llm.Usage
+	OutputTokens int
+	MaxSearches  int
+	SessionID    string
+}
+
+// Authorizer admits and settles metered LLM HTTP attempts.
+// The file-backed Ledger implements this interface for standalone CLI runs,
+// and HostAuthorizer implements it when manvi serve runs under GitPulse.
+type Authorizer interface {
+	Reserve(ctx context.Context, req ReserveRequest) (uint64, error)
+	TransportResult(ctx context.Context, id uint64, r transport.AttemptResult, refund bool) error
+	Settle(ctx context.Context, req SettleRequest) (int64, error)
+	Retain(ctx context.Context, req RetainRequest) error
+}
+
+// CostReporter is optionally implemented by an Authorizer or Provider that can
+// report the exact settled nano-USD cost of a completed response.
+type CostReporter interface {
+	SettledCost(model string, u llm.Usage) (int64, bool)
+}
+
+// Provider meters an inner provider against an Authorizer (or a file-backed Ledger).
 type Provider struct {
-	Inner  llm.Provider
-	Ledger *Ledger
+	Inner      llm.Provider
+	Ledger     *Ledger
+	Authorizer Authorizer
+}
+
+func (p *Provider) authorizer() Authorizer {
+	if p.Authorizer != nil {
+		return p.Authorizer
+	}
+	if p.Ledger != nil {
+		return p.Ledger
+	}
+	return nil
+}
+
+// SettledCost reports the settled nano-USD cost from the backing Authorizer
+// when it implements CostReporter.
+func (p *Provider) SettledCost(model string, u llm.Usage) (int64, bool) {
+	if reporter, ok := p.authorizer().(CostReporter); ok {
+		return reporter.SettledCost(model, u)
+	}
+	return 0, false
 }
 
 func (p *Provider) Name() string                                   { return p.Inner.Name() }
@@ -63,7 +136,8 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 	if p.Inner == nil {
 		return nil, errors.New("inner provider required")
 	}
-	if p.Ledger == nil {
+	auth := p.authorizer()
+	if auth == nil {
 		return nil, errors.New("budget ledger required")
 	}
 	limits, err := p.limits(req)
@@ -75,21 +149,32 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 	var mu sync.Mutex
 	var admitted []uint64
 	gate := func(ctx context.Context, info transport.AttemptInfo) (func(transport.AttemptResult) error, error) {
-		amount, err := limits.reserve(info.RequestBytes)
-		if err != nil {
-			return nil, err
+		promptBound := min(info.RequestBytes+PromptOverheadTokens, limits.window)
+		var amount int64
+		if limits.hasPrices {
+			amount, err = limits.reserve(info.RequestBytes)
+			if err != nil {
+				return nil, err
+			}
 		}
-		id, err := p.Ledger.reserve(ctx, req.Model, amount)
+		id, err := auth.Reserve(ctx, ReserveRequest{
+			Provider:      p.Inner.Name(),
+			Model:         req.Model,
+			AmountNanoUSD: amount,
+			PromptTokens:  promptBound,
+			OutputTokens:  limits.output,
+			MaxSearches:   limits.searches,
+		})
 		if err != nil {
 			return nil, err
 		}
 		mu.Lock()
 		admitted = append(admitted, id)
 		mu.Unlock()
-		// The ledger keeps ctx's values but not its cancellation when it records
-		// the result: see resolveContext.
+		// The authorizer keeps ctx's values but not its cancellation when it
+		// records the result: see resolveContext.
 		return func(r transport.AttemptResult) error {
-			return p.Ledger.transportResult(ctx, id, r, r.State == transport.AttemptRejected && rejector != nil && rejector.RejectionUnbilled(r.Status))
+			return auth.TransportResult(ctx, id, r, r.State == transport.AttemptRejected && rejector != nil && rejector.RejectionUnbilled(r.Status))
 		}, nil
 	}
 	ids := func() []uint64 { mu.Lock(); defer mu.Unlock(); return slices.Clone(admitted) }
@@ -102,7 +187,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 		// Every attempt the server accepted before the adapter gave up was
 		// still sent; each keeps its reservation. One that was already
 		// resolved is left alone.
-		return nil, errors.Join(err, p.retainAll(ctx, ids()))
+		return nil, errors.Join(err, p.retainAll(ctx, auth, req.Model, ids()))
 	}
 	// The attempt that answered is the last one admitted; it settles from the
 	// stream's usage. An earlier attempt the inner provider made before it
@@ -113,29 +198,51 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 	var id uint64
 	if n := len(all); n > 0 {
 		id = all[n-1]
-		if err := p.retainAll(ctx, all[:n-1]); err != nil {
-			return nil, errors.Join(err, stream.Close(), p.Ledger.retain(ctx, id))
+		if err := p.retainAll(ctx, auth, req.Model, all[:n-1]); err != nil {
+			return nil, errors.Join(err, stream.Close(), auth.Retain(ctx, RetainRequest{
+				AttemptID:    id,
+				Provider:     p.Inner.Name(),
+				Model:        req.Model,
+				BoundNanoUSD: -1,
+			}))
 		}
 	}
-	return &budgetStream{ctx: ctx, inner: stream, prices: limits.prices, outputBound: limits.output, searches: limits.searches, ledger: p.Ledger, id: id}, nil
+	return &budgetStream{
+		ctx:         ctx,
+		inner:       stream,
+		provider:    p.Inner.Name(),
+		model:       req.Model,
+		prices:      limits.prices,
+		hasPrices:   limits.hasPrices,
+		outputBound: limits.output,
+		searches:    limits.searches,
+		auth:        auth,
+		id:          id,
+	}, nil
 }
 
 // retainAll keeps the reservation of every attempt in ids, and reports every
 // failure to do so.
-func (p *Provider) retainAll(ctx context.Context, ids []uint64) error {
+func (p *Provider) retainAll(ctx context.Context, auth Authorizer, model string, ids []uint64) error {
 	var err error
 	for _, id := range ids {
-		err = errors.Join(err, p.Ledger.retain(ctx, id))
+		err = errors.Join(err, auth.Retain(ctx, RetainRequest{
+			AttemptID:    id,
+			Provider:     p.Inner.Name(),
+			Model:        model,
+			BoundNanoUSD: -1,
+		}))
 	}
 	return err
 }
 
 // requestLimits is what a request to one model is priced at and bounded by.
 type requestLimits struct {
-	prices   Prices
-	window   int
-	output   int
-	searches int
+	prices    Prices
+	hasPrices bool
+	window    int
+	output    int
+	searches  int
 }
 
 // limits resolves the price and bounds of req, refusing a request that could
@@ -145,32 +252,47 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 	if !ok || !gated.AttemptGateSupported() {
 		return requestLimits{}, fmt.Errorf("budget: provider %s does not route every attempt through the admission gate", p.Inner.Name())
 	}
-	pricer, ok := p.Inner.(Pricer)
-	if !ok {
-		return requestLimits{}, fmt.Errorf("budget: provider %s publishes no prices", p.Inner.Name())
-	}
-	prices, ok := pricer.PriceOf(req.Model)
-	if !ok {
-		return requestLimits{}, fmt.Errorf("budget: no price for %s model %q; it cannot be metered", p.Inner.Name(), req.Model)
-	}
-	capability, ok := p.Inner.Capability(req.Model)
-	if !ok || capability.ContextWindow <= 0 || capability.MaxOutputTokens <= 0 {
-		return requestLimits{}, fmt.Errorf("budget: %s model %q has no known limits to bound a reservation", p.Inner.Name(), req.Model)
-	}
+	capability, capOK := p.Inner.Capability(req.Model)
 	outputBound := capability.MaxOutputTokens
 	if reporter, ok := p.Inner.(MaxTokensReporter); ok {
 		outputBound = reporter.AppliedMaxTokens(req)
 	} else if req.MaxTokens > 0 {
 		outputBound = req.MaxTokens
 	}
+	if outputBound <= 0 {
+		return requestLimits{}, fmt.Errorf("budget: %s model %q has no known limits to bound a reservation", p.Inner.Name(), req.Model)
+	}
 	searches := 0
 	if bounder, ok := p.Inner.(SearchBounder); ok {
 		searches = bounder.MaxSearches(req)
 	}
-	if searches > 0 && prices.SearchRequest <= 0 {
+
+	var prices Prices
+	var hasPrices bool
+	if pricer, ok := p.Inner.(Pricer); ok {
+		if pr, found := pricer.PriceOf(req.Model); found {
+			prices = pr
+			hasPrices = true
+		} else if p.Authorizer == nil {
+			return requestLimits{}, fmt.Errorf("budget: no price for %s model %q; it cannot be metered", p.Inner.Name(), req.Model)
+		}
+	} else if p.Authorizer == nil {
+		return requestLimits{}, fmt.Errorf("budget: provider %s publishes no prices", p.Inner.Name())
+	}
+
+	if !capOK || capability.ContextWindow <= 0 || outputBound <= 0 {
+		return requestLimits{}, fmt.Errorf("budget: %s model %q has no known limits to bound a reservation", p.Inner.Name(), req.Model)
+	}
+	if hasPrices && searches > 0 && prices.SearchRequest <= 0 {
 		return requestLimits{}, fmt.Errorf("budget: %s model %q is sent a web search tool but has no search price; it cannot be metered", p.Inner.Name(), req.Model)
 	}
-	return requestLimits{prices: prices, window: capability.ContextWindow, output: outputBound, searches: searches}, nil
+	return requestLimits{
+		prices:    prices,
+		hasPrices: hasPrices,
+		window:    capability.ContextWindow,
+		output:    outputBound,
+		searches:  searches,
+	}, nil
 }
 
 // reserve is what one attempt whose body is requestBytes long reserves.
@@ -204,6 +326,9 @@ func (p *Provider) Estimate(req llm.Request) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if !limits.hasPrices {
+		return 0, fmt.Errorf("budget: provider %s has no local price table for offline estimate", p.Inner.Name())
+	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return 0, fmt.Errorf("budget: sizing the request: %w", err)
@@ -224,14 +349,32 @@ func (p *Provider) PriceOf(model string) (Prices, bool) {
 type budgetStream struct {
 	ctx         context.Context
 	inner       llm.Stream
+	provider    string
+	model       string
 	prices      Prices
+	hasPrices   bool
 	outputBound int
 	searches    int
 	ledger      *Ledger
+	auth        Authorizer
 	id          uint64
 
 	once sync.Once
 	err  error
+}
+
+func (s *budgetStream) authorizer() Authorizer {
+	if s.auth != nil {
+		return s.auth
+	}
+	if s.ledger != nil {
+		return s.ledger
+	}
+	return nil
+}
+
+func (s *budgetStream) hasLocalPrices() bool {
+	return s.hasPrices || s.prices.Input > 0
 }
 
 func (s *budgetStream) Next() (llm.Chunk, error) {
@@ -250,42 +393,84 @@ func (s *budgetStream) Next() (llm.Chunk, error) {
 // reaches it first.
 func (s *budgetStream) resolve(usage *llm.Usage) error {
 	s.once.Do(func() {
+		auth := s.authorizer()
+		if auth == nil {
+			s.err = errors.New("budget ledger required")
+			return
+		}
 		if usage == nil {
-			s.err = s.ledger.retainAt(s.ctx, s.id, s.partialBound())
+			bound, partial := s.partialBound()
+			s.err = auth.Retain(s.ctx, RetainRequest{
+				AttemptID:    s.id,
+				Provider:     s.provider,
+				Model:        s.model,
+				BoundNanoUSD: bound,
+				PartialUsage: partial,
+				OutputTokens: s.outputBound,
+				MaxSearches:  s.searches,
+			})
 			return
 		}
-		charge, err := s.prices.Charge(*usage)
-		if err != nil {
-			s.err = errors.Join(fmt.Errorf("%w; its reservation is kept", err), s.ledger.retain(s.ctx, s.id))
-			return
+		charge := int64(-1)
+		if s.hasLocalPrices() {
+			var err error
+			charge, err = s.prices.Charge(*usage)
+			if err != nil {
+				s.err = errors.Join(
+					fmt.Errorf("%w; its reservation is kept", err),
+					auth.Retain(s.ctx, RetainRequest{
+						AttemptID:    s.id,
+						Provider:     s.provider,
+						Model:        s.model,
+						BoundNanoUSD: -1,
+					}),
+				)
+				return
+			}
 		}
-		s.err = s.ledger.settle(s.ctx, s.id, charge)
+		_, s.err = auth.Settle(s.ctx, SettleRequest{
+			AttemptID:     s.id,
+			Provider:      s.provider,
+			Model:         s.model,
+			Usage:         *usage,
+			ChargeNanoUSD: charge,
+		})
 	})
 	return s.err
 }
 
-// partialBound bounds an unsettled attempt by the prompt usage its stream
-// reported before it ended, or returns -1 to keep the full reservation when
-// the stream reported none.
-func (s *budgetStream) partialBound() int64 {
+// UsageSoFar forwards the inner stream's observed usage when it implements
+// UsageReporter, so metering a provider never hides partial usage from callers
+// inspecting a cut-short stream.
+func (s *budgetStream) UsageSoFar() (llm.Usage, bool) {
 	reporter, ok := s.inner.(UsageReporter)
 	if !ok {
-		return -1
+		return llm.Usage{}, false
 	}
-	u, ok := reporter.UsageSoFar()
+	return reporter.UsageSoFar()
+}
+
+// partialBound bounds an unsettled attempt by the prompt usage its stream
+// reported before it ended, or returns (-1, nil) to keep the full reservation
+// when the stream reported none.
+func (s *budgetStream) partialBound() (int64, *llm.Usage) {
+	u, ok := s.UsageSoFar()
 	if !ok {
-		return -1
+		return -1, nil
+	}
+	if !s.hasLocalPrices() {
+		return -1, &u
 	}
 	bound, err := s.prices.Bound(u, s.outputBound)
 	if err != nil {
-		return -1
+		return -1, &u
 	}
 	// Searches billed before the stream ended are not in the usage seen so far.
 	extra, err := s.prices.SearchSurcharge(s.searches)
 	if err != nil {
-		return -1
+		return -1, &u
 	}
-	return bound + extra
+	return bound + extra, &u
 }
 
 func (s *budgetStream) Response() (llm.Response, error) {

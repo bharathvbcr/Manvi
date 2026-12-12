@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 // an unread count. It records every method. items.put and evidence are failures
 // the proposal must never reach.
 type organizeFakeStore struct {
+	mu        sync.Mutex
 	items     []map[string]any
 	withLinks bool
 	omitTotal bool
@@ -37,6 +39,8 @@ type organizeFakeStore struct {
 }
 
 func (f *organizeFakeStore) Workbench(_ context.Context, method string, input json.RawMessage) (json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.methods = append(f.methods, method)
 	if method == "items.put" {
 		f.puts++
@@ -502,12 +506,12 @@ func TestOrganizeRepositoryFilterDoesNotHideBlockers(t *testing.T) {
 	}
 }
 
-func TestOrganizeRefusesUnknownFieldsAndLongIDs(t *testing.T) {
+func TestOrganizeIgnoresUnknownFieldsAndRefusesLongIDs(t *testing.T) {
 	f := &organizeFakeStore{withLinks: true}
 	suggestNow = func() time.Time { return time.Unix(suggestTestNow, 0) }
 	t.Cleanup(func() { suggestNow = time.Now })
-	if _, err := Organize(context.Background(), f, json.RawMessage(`{"limit":1}`)); err == nil {
-		t.Fatal("unknown field accepted")
+	if _, err := Organize(context.Background(), f, json.RawMessage(`{"limit":1}`)); err != nil {
+		t.Fatalf("unknown field refused: %v", err)
 	}
 	long := strings.Repeat("x", 129)
 	if _, err := Organize(context.Background(), f, json.RawMessage(`{"request_id":"`+long+`"}`)); err == nil {
@@ -534,8 +538,8 @@ func bytesContain(raw []byte, part string) bool {
 }
 
 func TestOrganizeLaneIsWork(t *testing.T) {
-	if laneFor(OpTasksOrganize) != "work" {
-		t.Fatalf("lane = %q", laneFor(OpTasksOrganize))
+	if laneFor(OpTasksOrganize) != "work-read" {
+		t.Fatalf("lane = %q, want work-read", laneFor(OpTasksOrganize))
 	}
 }
 

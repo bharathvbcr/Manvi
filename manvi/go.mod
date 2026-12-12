@@ -1,14 +1,15 @@
 module github.com/bharathvbcr/Manvi/manvi
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/awnumar/memguard v0.23.0
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0
 	github.com/bharathvbcr/gusset v0.0.0
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
-	go.starlark.net v0.0.0-20261021141710-4f4267fb140d
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	golang.org/x/sys v0.50.0
+	golang.org/x/text v0.44.0
 )
 
 require (

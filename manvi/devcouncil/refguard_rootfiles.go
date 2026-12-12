@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 )
 
 // Ref sources that are plain files in a git directory.
@@ -449,19 +451,29 @@ func restoreRootFile(before, after *refSnapshot, key string, g *guardedRef, v *r
 	}
 }
 
-// writeRootFile replaces a file's content with the same mode, through a rename.
+// writeRootFile replaces a file's content with the same mode, through an
+// exclusive no-follow temporary sibling inside a pinned parent directory.
 func writeRootFile(path string, content []byte) error {
+	parent, base := filepath.Dir(path), filepath.Base(path)
+	dir, err := os.OpenRoot(parent)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+
 	mode := fs.FileMode(0o644)
-	if fi, err := os.Stat(path); err == nil {
+	if fi, err := dir.Lstat(base); err == nil {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", base)
+		}
 		mode = fi.Mode().Perm()
-	}
-	tmp := path + ".guard-tmp"
-	if err := os.WriteFile(tmp, content, mode); err != nil { // #nosec G703 -- a file below a git directory.
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+
+	return treefile.Publish(dir, base, content, treefile.PublishOptions{
+		Perm:      mode,
+		ExactPerm: true,
+		Replace:   true,
+	})
 }
