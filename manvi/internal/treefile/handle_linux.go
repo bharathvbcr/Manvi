@@ -4,12 +4,18 @@ package treefile
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
+
+// readFDLink resolves the path of an open file descriptor via /proc/self/fd;
+// a variable so a test can simulate a missing procfs or an I/O error.
+var readFDLink = os.Readlink
 
 // handleStillNamed reports whether the directory entry f was opened through is
 // still name below root, once any unlink, link or rename in flight in name's
@@ -30,8 +36,14 @@ import (
 // flight when the count was read.
 func handleStillNamed(root *os.Root, f *os.File, name string) (bool, error) {
 	local := filepath.FromSlash(name)
-	d, err := root.Open(filepath.Dir(local))
+	dir := filepath.Dir(local)
+	d, err := root.Open(dir)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// Not wrapped: the directory's absence is a failed confirmation, and
+			// wrapping it would let it read as fs.ErrNotExist for the file.
+			return false, fmt.Errorf("opening directory %s: %s", QuotePath(dir), err.Error())
+		}
 		return false, err
 	}
 	_, readErr := d.ReadDir(1)
@@ -49,11 +61,16 @@ func handleStillNamed(root *os.Root, f *os.File, name string) (bool, error) {
 	var path string
 	var linkErr error
 	if err := raw.Control(func(fd uintptr) {
-		path, linkErr = os.Readlink("/proc/self/fd/" + strconv.FormatUint(uint64(fd), 10))
+		path, linkErr = readFDLink("/proc/self/fd/" + strconv.FormatUint(uint64(fd), 10))
 	}); err != nil {
 		return false, err
 	}
 	if linkErr != nil {
+		if errors.Is(linkErr, fs.ErrNotExist) {
+			// Not wrapped: a missing /proc/self/fd entry (e.g. procfs not mounted)
+			// means the single link cannot be confirmed, not that the file is absent.
+			return false, fmt.Errorf("%w: reading /proc/self/fd: %s", ErrCannotConfirmSingleLink, linkErr.Error())
+		}
 		return false, linkErr
 	}
 	// An unlinked entry reads as "<path> (deleted)"; a renamed one reads as its
