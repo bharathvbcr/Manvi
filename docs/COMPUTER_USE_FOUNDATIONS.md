@@ -171,7 +171,13 @@ Approval binds epoch, action and reviewed observation. After explicit approval,
 the runner focuses the attached window, captures it again and compares private
 semantic form state, including protected values. Focus, timestamp, observation
 IDs and geometry are excluded; the native broker rechecks actionability and
-geometry. A change requests a new approval without granting or sending input.
+geometry. A change requests a new approval without granting or sending input:
+each approval revalidation retry advances `State.ActionAttempt`, uses a distinct
+`:attempt:N` action ID, refocuses and re-observes after a 200 ms delay, and
+consumes both the step's observation-attempt limit and the overall action limit.
+Exhausting the observation-attempt limit pauses and fences the run with
+`state_changed` and blocks `resume`, matching pre-dispatch `not_sent` retries;
+exceeding the overall action limit fails the run with `action_limit`.
 Equivalent state receives one native grant bound to the new observation. The
 private semantic digest stays in memory and is never exported. Extracted values
 come from the sanitized tree, including numeric outputs.

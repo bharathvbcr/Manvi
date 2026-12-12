@@ -687,43 +687,36 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			if result.err != nil {
 				var changed *approvalChanged
 				if errors.As(result.err, &changed) {
-					commands, err := apply(workflow.Event{Kind: "approval_changed", ActionID: s.ActionID(opts.Program), Reason: "application state changed during approval; review the fresh observation"})
-					if err != nil {
-						executionErr = err
-						continue
+					result.event = workflow.Event{Kind: "approval_changed", ActionID: s.ActionID(opts.Program), Reason: "application state changed during approval; review the fresh observation"}
+				} else {
+					result.event = workflow.Event{Kind: "error", Reason: result.err.Error()}
+					var captureError *BrokerError
+					observing := result.command.Kind == "observe" || result.command.Kind == "observe_after"
+					if transient, ok := TransientObservation(result.err); observing && ok {
+						result.event = workflow.Event{Kind: "observe_failed", ActionID: result.command.ActionID, FailureCode: transient.Code, Reason: transient.Error()}
 					}
-					for _, cmd := range commands {
-						launch(cmd)
+					if observing && errors.As(result.err, &captureError) && captureError.Delivery == "not_sent" && captureError.Code == "external_interaction" {
+						result.event = workflow.Event{Kind: "external_interaction", ActionID: result.command.ActionID, FailureCode: captureError.Code, Reason: captureError.Error()}
 					}
-					continue
-				}
-				result.event = workflow.Event{Kind: "error", Reason: result.err.Error()}
-				var captureError *BrokerError
-				observing := result.command.Kind == "observe" || result.command.Kind == "observe_after"
-				if transient, ok := TransientObservation(result.err); observing && ok {
-					result.event = workflow.Event{Kind: "observe_failed", ActionID: result.command.ActionID, FailureCode: transient.Code, Reason: transient.Error()}
-				}
-				if observing && errors.As(result.err, &captureError) && captureError.Delivery == "not_sent" && captureError.Code == "external_interaction" {
-					result.event = workflow.Event{Kind: "external_interaction", ActionID: result.command.ActionID, FailureCode: captureError.Code, Reason: captureError.Error()}
-				}
-				if s.Phase == workflow.Acting {
-					delivery := "unknown"
-					if result.receipt == nil {
-						delivery = "not_sent"
-					}
-					var e *BrokerError
-					if errors.As(result.err, &e) {
-						delivery = e.Delivery
-					}
-					// A returned receipt indicating possible delivery outranks an
-					// inconsistent error. Never let not_sent turn a delivered input
-					// into an automatic retry.
-					if result.receipt != nil && (result.receipt.Delivery == "sent" || result.receipt.Delivery == "unknown") {
-						delivery = "unknown"
-					}
-					result.event = workflow.Event{Kind: "receipt", ActionID: s.ActionID(opts.Program), Delivery: delivery, Reason: result.err.Error()}
-					if e != nil {
-						result.event.FailureCode = e.Code
+					if s.Phase == workflow.Acting {
+						delivery := "unknown"
+						if result.receipt == nil {
+							delivery = "not_sent"
+						}
+						var e *BrokerError
+						if errors.As(result.err, &e) {
+							delivery = e.Delivery
+						}
+						// A returned receipt indicating possible delivery outranks an
+						// inconsistent error. Never let not_sent turn a delivered input
+						// into an automatic retry.
+						if result.receipt != nil && (result.receipt.Delivery == "sent" || result.receipt.Delivery == "unknown") {
+							delivery = "unknown"
+						}
+						result.event = workflow.Event{Kind: "receipt", ActionID: s.ActionID(opts.Program), Delivery: delivery, Reason: result.err.Error()}
+						if e != nil {
+							result.event.FailureCode = e.Code
+						}
 					}
 				}
 			}

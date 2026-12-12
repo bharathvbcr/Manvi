@@ -23,6 +23,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- Approval revalidation retries (`approval_changed` in `manvi/workflow` and `manvi/computer`) now share the pre-dispatch retry accounting with `not_sent` `window_changed`/`state_changed` retries: each retry increments `State.ActionAttempt` and `State.Actions`, advances `ActionID` to `:attempt:N`, refocuses and re-observes with a 200 ms delay, pauses and fences the broker on `Limits.ObservationAttempts` exhaustion (blocking `resume`), and fails with `action_limit` when `Limits.MaxActions` is exceeded.
 - Compaction planning and server-side overflow checks now project history
   through the same read-only wire filters as request assembly (stripping
   non-replayable reasoning blocks, stale reasoning, and uncarried

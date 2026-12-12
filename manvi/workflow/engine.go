@@ -156,8 +156,9 @@ type State struct {
 	StepIndex   int   `json:"step_index"`
 	Actions     int   `json:"actions"`
 	Attempts    int   `json:"attempts"`
-	// ActionAttempt advances only after explicit recoverable not_sent input.
-	// It stays monotonic across pauses so a native deduplication ID is never reused.
+	// ActionAttempt advances only after explicit recoverable pre-dispatch not_sent
+	// or approval_changed retries. It stays monotonic across pauses so a native
+	// deduplication ID is never reused.
 	ActionAttempt int `json:"action_attempt,omitempty"`
 	// DispatchSeq increments monotonically every time Reduce emits an act
 	// command (normal step actions, approved actions, and recoveries) and is
@@ -644,10 +645,29 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if s.Phase != Acting || event.ActionID != s.ActionID(p) || step.Effect != "change" {
 			return previous, nil, errors.New("approval revalidation does not match pending action")
 		}
-		s.Phase = Observing
+		s.ActionAttempt++
 		s.Observation = Observation{}
-		s.settle("", event.Reason)
-		return s, []Command{command("observe")}, nil
+		s.Attempts = 0
+		s.ActiveRecovery = ""
+		s.settle(FailureStateChanged, event.Reason)
+		if s.ActionAttempt >= p.spec.Limits.ObservationAttempts {
+			s.Phase = Paused
+			s.ResumePhase = Observing
+			reason := "approval revalidation attempt budget exhausted"
+			if event.Reason != "" {
+				reason += ": " + event.Reason
+			}
+			s.settle(FailureStateChanged, reason)
+			return s, nil, nil
+		}
+		s.Actions++
+		if s.Actions > p.spec.Limits.MaxActions {
+			return fail(s, FailureActionLimit, "action limit exceeded")
+		}
+		s.Phase = Observing
+		cmd := command("observe")
+		cmd.DelayMillis = 200
+		return s, []Command{cmd}, nil
 	case "external_interaction":
 		if s.Phase != Observing && s.Phase != PostAction {
 			return previous, nil, errors.New("external interaction observation does not match active capture")
