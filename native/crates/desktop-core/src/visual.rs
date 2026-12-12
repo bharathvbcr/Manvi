@@ -469,6 +469,7 @@ mod tests {
             scroll_y: None,
             effect: Effect::Read,
             approval_id: Some("grant".into()),
+            recovery_scope: None,
         }
     }
 

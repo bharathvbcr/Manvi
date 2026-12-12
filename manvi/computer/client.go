@@ -119,6 +119,7 @@ type Action struct {
 	ScrollY       *int32   `json:"scroll_y,omitempty"`
 	Effect        string   `json:"effect"`
 	ApprovalID    string   `json:"approval_id,omitempty"`
+	RecoveryScope string   `json:"recovery_scope,omitempty"`
 }
 type Receipt struct {
 	ActionID           string `json:"action_id"`
