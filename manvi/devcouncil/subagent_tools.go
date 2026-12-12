@@ -1300,6 +1300,7 @@ func (r *Registry) spawnSubagents(ctx context.Context, call tools.Call) tools.Re
 	}
 
 	roles := r.getSubagentRegistry()
+	mgr := r.getSubagentManager()
 
 	// Where the children will actually run decides how many may run at once.
 	// The bound above came from the session's default provider, which is the
@@ -1336,7 +1337,7 @@ func (r *Registry) spawnSubagents(ctx context.Context, call tools.Call) tools.Re
 		runner:     runner,
 		requests:   requests,
 		task: func(i int, req SubAgentRequest) agents.Task {
-			return r.spawnTask(args.Tasks[i], req, rolesOf[i], workspaceModes[i], runner)
+			return r.spawnTask(args.Tasks[i], req, rolesOf[i], workspaceModes[i], mgr, runner)
 		},
 		payload:    func(payload map[string]any) { reportUnknownRoles(payload, unknownTypes) },
 		runFailure: "subagent fan-out failed",
@@ -1367,15 +1368,29 @@ func spawnChildRequest(t spawnRequest, role resolvedRole, width int) SubAgentReq
 	return req
 }
 
-// spawnTask is one devcouncil_spawn_subagents child: it holds a lease on the
-// task it names, if it names one, and runs req under the role it was resolved to.
-func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedRole, workspaceMode string, runner SubAgentRunner) agents.Task {
+// spawnTask is one devcouncil_spawn_subagents child: a tracked instance the
+// control plane can list, message, and terminate, holding a lease on the task
+// it names, if it names one, and running req under the role it was resolved to.
+func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedRole, workspaceMode string, mgr *agents.InstanceManager, runner SubAgentRunner) agents.Task {
+	convID := fmt.Sprintf("subagent-%d-%d", time.Now().UnixMilli(), conversationCounter.Add(1))
+
 	return agents.Task{
 		Label: t.Label,
 		Run: func(childCtx context.Context, holder *agents.Holder) (any, error) {
+			childCtx, cancel := context.WithCancel(childCtx)
+			defer cancel()
+
+			inst, err := agents.NewInstance(convID, t.Type, t.Label, cancel)
+			if err != nil {
+				return nil, fmt.Errorf("sub-agent %q could not be tracked: %w", t.Label, err)
+			}
+			if err := mgr.Register(inst); err != nil {
+				return nil, fmt.Errorf("sub-agent %q could not be registered: %w", t.Label, err)
+			}
+
 			wt, err := r.provisionChildWorktree(childCtx, workspaceMode, t.Label)
 			if err != nil {
-				return nil, err
+				return nil, recordFailure(inst, err)
 			}
 			if wt.lease != nil {
 				defer wt.ensureReleased(childCtx, r.deps.Workspaces)
@@ -1397,10 +1412,10 @@ func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedR
 				}
 				lease, err := r.deps.Store.Acquire(childCtx, acquire)
 				if err != nil {
-					return nil, fmt.Errorf("acquiring task %s: %w", t.TaskID, err)
+					return nil, recordFailure(inst, fmt.Errorf("acquiring task %s: %w", t.TaskID, err))
 				}
 				if lease == nil {
-					return nil, fmt.Errorf("task %s is already held by another agent", t.TaskID)
+					return nil, recordFailure(inst, fmt.Errorf("task %s is already held by another agent", t.TaskID))
 				}
 				// Registered before the child does any work with it, so a
 				// cancellation always finds it. See agents.Holder.
@@ -1411,6 +1426,9 @@ func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedR
 			// cleanup that releases one the dispatch named.
 			req := req
 			req.Leases = leaseSinkFor(holder)
+			req.ConsumeInbox = func() (<-chan string, func()) {
+				return inst.AttachInbox(), inst.DetachInbox
+			}
 			if wt.lease != nil {
 				req.WorktreePath = wt.lease.Path
 			}
@@ -1418,10 +1436,14 @@ func (r *Registry) spawnTask(t spawnRequest, req SubAgentRequest, role resolvedR
 			out, err := runner.RunSubAgent(childCtx, req)
 			wt.settle(childCtx, r.deps.Workspaces, &out)
 			if err != nil {
-				return wt.attachLeftBehind(leftBehind(out)), fmt.Errorf("sub-agent %s: %w", t.Label, err)
+				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, fmt.Errorf("sub-agent %s: %w", t.Label, err))
 			}
 			if err := requireSummary(t.Label, out.Summary); err != nil {
-				return wt.attachLeftBehind(leftBehind(out)), err
+				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, err)
+			}
+			if err := inst.SetState(agents.StateCompleted, "done"); err != nil {
+				return wt.attachLeftBehind(leftBehind(out)), recordFailure(inst, fmt.Errorf(
+					"sub-agent %q was terminated before it could report its work: %w", t.Label, err))
 			}
 			child := completedOutcome(out)
 			wt.annotate(child)

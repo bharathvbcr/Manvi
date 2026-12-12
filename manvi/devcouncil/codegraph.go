@@ -39,33 +39,17 @@ const (
 func (r *Registry) codeTool() tools.Tool {
 	return tools.Tool{
 		Schema: schema("devcouncil_code",
-			"Ask the code graph. Supports all 14 devmap operations: "+
+			"Ask the code graph (5 core devmap operations): "+
 				"explore (definitions+source+callers+callees+blast), impact (inbound callers), "+
 				"trace (how query reaches to), affected (tests reachable from targets), "+
-				"ask_evidence (ranked files+edges+tests for a behavior question), "+
-				"blast (downstream symbols/tests from --since or --at), "+
-				"suspects (commits since --since that could cause symptom query), "+
-				"skeleton (signatures+spans for file), literals (string constant sites), "+
-				"doc_drift (stale markdown refs), routes (HTTP routes+callers), "+
-				"api_impact (callers+risk for route), cypher (bounded openCypher query), "+
-				"and preview (unsaved edit impact for file+content). "+
-				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes): "+
-				"an empty list on a truncated answer is not 'nothing exists'. The source in an answer can "+
-				"be older than the file; when they disagree, the file wins.",
+				"and ask_evidence (ranked files+edges+tests for a behavior question). "+
+				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes). "+
+				"Source can be older than the file; when they disagree, the file wins.",
 			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["explore","impact","trace","affected","ask_evidence","blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview"]},`+
-				`"query":{"type":"string","description":"symbol, file, question, symptom, literal, or Cypher query"},`+
+				`"kind":{"type":"string","enum":["explore","impact","trace","affected","ask_evidence"]},`+
+				`"query":{"type":"string","description":"symbol, file, or behavior question"},`+
 				`"to":{"type":"string","description":"trace destination"},`+
-				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (affected, doc_drift)"},`+
-				`"since":{"type":"string","description":"base revision for blast or suspects"},`+
-				`"at":{"type":"string","description":"path:line or path:start-end for blast"},`+
-				`"file":{"type":"string","description":"repo-relative file path (skeleton, preview)"},`+
-				`"content":{"type":"string","description":"candidate unsaved file content (preview)"},`+
-				`"route":{"type":"string","description":"HTTP route path or VERB /path (api_impact)"},`+
-				`"filter":{"type":"string","description":"optional route filter (routes)"},`+
-				`"exact":{"type":"boolean","description":"exact match flag (literals)"},`+
-				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher)"},`+
-				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
+				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (affected)"},`+
 				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
 				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`+
 				`},"required":["kind"],"additionalProperties":false}`),
@@ -83,6 +67,53 @@ func (r *Registry) codeTool() tools.Tool {
 		// definition says so.
 		Batchable: true,
 	}
+}
+
+func (r *Registry) codeExtendedTool() tools.Tool {
+	return tools.Tool{
+		Schema: schema("devcouncil_code_extended",
+			"Run specialized CLI-backed devmap code-graph operations: "+
+				"blast (downstream symbols/tests from --since or --at), "+
+				"suspects (commits since --since that could cause symptom query), "+
+				"skeleton (signatures+spans for file), literals (string constant sites), "+
+				"doc_drift (stale markdown refs), routes (HTTP routes+callers), "+
+				"api_impact (callers+risk for route), cypher (bounded openCypher query), "+
+				"and preview (unsaved edit impact for file+content). "+
+				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes): "+
+				"an empty list on a truncated answer is not 'nothing exists'.",
+			`{"type":"object","properties":{`+
+				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview"]},`+
+				`"query":{"type":"string","description":"symptom, file, literal, route, or Cypher query"},`+
+				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (doc_drift)"},`+
+				`"since":{"type":"string","description":"base revision for blast or suspects"},`+
+				`"at":{"type":"string","description":"path:line or path:start-end for blast"},`+
+				`"file":{"type":"string","description":"repo-relative file path (skeleton, preview)"},`+
+				`"content":{"type":"string","description":"candidate unsaved file content (preview)"},`+
+				`"route":{"type":"string","description":"HTTP route path or VERB /path (api_impact)"},`+
+				`"filter":{"type":"string","description":"optional route filter (routes)"},`+
+				`"exact":{"type":"boolean","description":"exact match flag (literals)"},`+
+				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher)"},`+
+				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
+				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
+				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`+
+				`},"required":["kind"]}`),
+		ReadOnly:  true,
+		Extended:  true,
+		Group:     tools.GroupNav,
+		Handler:   r.codeExtendedQuery,
+		Batchable: true,
+	}
+}
+
+func (r *Registry) codeExtendedQuery(ctx context.Context, call tools.Call) tools.Result {
+	var args codeQueryArgs
+	if err := decode(call, &args); err != nil {
+		return tools.Errorf("bad arguments: %v", err)
+	}
+	if !isExtendedCodeKind(args.Kind) {
+		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, or preview; got %q", args.Kind)
+	}
+	return r.codeQuery(ctx, call)
 }
 
 type codeQueryArgs struct {

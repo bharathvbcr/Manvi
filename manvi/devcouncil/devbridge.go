@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -72,6 +74,54 @@ func (r *Registry) devTools() []tools.Tool {
 	}
 }
 
+type devCLIProbeKey struct {
+	envBinary    string
+	resolvedPath string
+	size         int64
+	modTimeUnix  int64
+}
+
+var (
+	devCLIProbeMu    sync.Mutex
+	devCLIProbeCache = map[devCLIProbeKey]bool{}
+)
+
+const devCLIProbeCacheMax = 64
+
+func cachedIsGoDevCouncilBinary(ctx context.Context, envBinary, resolved string) bool {
+	absPath := resolved
+	if abs, err := filepath.Abs(resolved); err == nil {
+		absPath = abs
+	}
+	info, statErr := os.Stat(resolved)
+	var key devCLIProbeKey
+	if statErr == nil {
+		key = devCLIProbeKey{
+			envBinary:    envBinary,
+			resolvedPath: absPath,
+			size:         info.Size(),
+			modTimeUnix:  info.ModTime().UnixNano(),
+		}
+		devCLIProbeMu.Lock()
+		cached, ok := devCLIProbeCache[key]
+		devCLIProbeMu.Unlock()
+		if ok {
+			return cached
+		}
+	}
+
+	goBinary := isGoDevCouncilBinary(ctx, resolved)
+	if statErr == nil && ctx.Err() == nil {
+		devCLIProbeMu.Lock()
+		if len(devCLIProbeCache) >= devCLIProbeCacheMax {
+			clear(devCLIProbeCache)
+		}
+		devCLIProbeCache[key] = goBinary
+		devCLIProbeMu.Unlock()
+	}
+	return goBinary
+}
+
 // resolveDevCLI locates the DevCouncil CLI and reports whether it speaks the
 // Go `devcouncil` subcommand surface (`doctor`, `tool call`).
 //
@@ -85,7 +135,7 @@ func resolveDevCLI(ctx context.Context) (bin string, goBinary bool, err error) {
 		if lookErr != nil {
 			return "", false, fmt.Errorf("%s=%q is not executable: %w", devInspectEnvBinary, pinned, lookErr)
 		}
-		return pinned, isGoDevCouncilBinary(ctx, resolved), nil
+		return pinned, cachedIsGoDevCouncilBinary(ctx, pinned, resolved), nil
 	}
 	resolved, lookErr := exec.LookPath("devcouncil")
 	if lookErr != nil {
@@ -93,7 +143,7 @@ func resolveDevCLI(ctx context.Context) (bin string, goBinary bool, err error) {
 			"no Go `devcouncil` on PATH; use native tools (%s) or set %s to a devcouncil binary",
 			devInspectNativeRoutes, devInspectEnvBinary)
 	}
-	if !isGoDevCouncilBinary(ctx, resolved) {
+	if !cachedIsGoDevCouncilBinary(ctx, "", resolved) {
 		return "", false, fmt.Errorf(
 			"`devcouncil` on PATH (%s) did not identify itself as Go DevCouncil on `--json --version`; "+
 				"use native tools (%s) or set %s to a binary you own",

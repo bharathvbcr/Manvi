@@ -47,6 +47,7 @@ const (
 	GroupTask     = "task"
 	GroupGit      = "git"
 	GroupDev      = "dev"
+	GroupWork     = "work"
 	GroupNav      = "nav"
 	GroupSubagent = "subagent"
 	GroupMCP      = "mcp"
