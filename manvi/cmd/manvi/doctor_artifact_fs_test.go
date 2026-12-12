@@ -79,20 +79,22 @@ func TestDoctorSaysANearestDirectoryWasProbedOnlyWhenItWas(t *testing.T) {
 }
 
 // With the real probe: a file where a directory of the store's path should be
-// is UNDETERMINED, and is not said to be a store not made yet.
+// is REFUSED, and is not said to be a store not made yet.
 func TestDoctorDoesNotCallAStoreBlockedByAFileNotMadeYet(t *testing.T) {
 	dir := t.TempDir()
 	blocked := filepath.Join(dir, "file")
 	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if text := reportFor(t, dir, filepath.Join("file", "artifacts")); strings.Contains(text, "does not exist yet") || !strings.Contains(text, "UNDETERMINED") {
-		t.Fatalf("a file blocking the store's path read as a store not made yet:\n%s", text)
+	if text := reportFor(t, dir, filepath.Join("file", "artifacts")); strings.Contains(text, "does not exist yet") ||
+		!strings.Contains(text, "artifact fs     REFUSED: ") || strings.Contains(text, "UNDETERMINED") {
+		t.Fatalf("a file blocking the store's path read unexpectedly:\n%s", text)
 	}
 }
 
 // A store reached through a link below its anchor is never reported for the
-// directory the link points at: the store will not write through it.
+// directory the link points at: the store will not write through it, and doctor
+// reports it as REFUSED rather than UNDETERMINED.
 func TestDoctorNeverReportsAStoreThroughALinkAsSupported(t *testing.T) {
 	base := t.TempDir()
 	elsewhere := t.TempDir()
@@ -103,8 +105,22 @@ func TestDoctorNeverReportsAStoreThroughALinkAsSupported(t *testing.T) {
 		t.Skipf("cannot make a link here: %v", err)
 	}
 	text := reportFor(t, base, filepath.Join(".devcouncil", "artifacts"))
-	if strings.Contains(text, "supported:") || !strings.Contains(text, "UNDETERMINED") || strings.Contains(text, "does not exist yet") {
+	if strings.Contains(text, "supported:") || strings.Contains(text, "UNDETERMINED") ||
+		!strings.Contains(text, "artifact fs     REFUSED: ") || strings.Contains(text, "does not exist yet") {
 		t.Fatalf("a store through a link:\n%s", text)
+	}
+}
+
+// A containment refusal (treefile.ErrRefused) is reported as REFUSED with its
+// message, never as UNDETERMINED or supported.
+func TestDoctorReportsContainmentRefusalAsRefused(t *testing.T) {
+	dir := t.TempDir()
+	stubArtifactProbe(t, treefile.FileSystemProbe{Dir: dir, Probed: dir},
+		errors.Join(treefile.ErrRefused, errors.New("symlink detected")))
+	text := reportFor(t, dir, ".")
+	if !strings.Contains(text, "artifact fs     REFUSED: ") || !strings.Contains(text, "symlink detected") ||
+		!strings.Contains(text, "will be refused there") || strings.Contains(text, "supported:") || strings.Contains(text, "UNDETERMINED") {
+		t.Fatalf("doctor on a containment refusal:\n%s", text)
 	}
 }
 

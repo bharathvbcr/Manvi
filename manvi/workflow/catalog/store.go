@@ -320,7 +320,7 @@ func (s Store) Get(id, revision string) (Entry, error) {
 	}
 	unknown := errors.New("unknown catalog revision")
 	root, err := s.open(false)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 		return Entry{}, unknown
 	}
 	if err != nil {
@@ -328,7 +328,7 @@ func (s Store) Get(id, revision string) (Entry, error) {
 	}
 	defer root.Close()
 	dir, err := openChild(root, id, false)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 		return Entry{}, unknown
 	}
 	if err != nil {

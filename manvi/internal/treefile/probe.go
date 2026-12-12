@@ -49,7 +49,7 @@ func ProbeSingleLinkFileSystemUnder(anchor, rel string) (FileSystemProbe, error)
 	rel = filepath.Clean(rel)
 	probe := FileSystemProbe{Dir: filepath.Join(anchor, rel), Probed: anchor}
 	if rel != "." && !filepath.IsLocal(rel) {
-		return probe, fmt.Errorf("%w: %w", ErrFileSystemUnknown, refusal(rel, "leaves the directory it is resolved under"))
+		return probe, refusal(rel, "leaves the directory it is resolved under")
 	}
 	root, err := Open(anchor)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -79,6 +79,9 @@ func ProbeSingleLinkFileSystemUnder(anchor, rel string) (FileSystemProbe, error)
 			return answer(probe, current, true)
 		}
 		if err != nil {
+			if errors.Is(err, ErrRefused) {
+				return probe, err
+			}
 			return probe, fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, filepath.Join(probe.Probed, part), err)
 		}
 		_ = current.Close()

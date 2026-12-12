@@ -298,6 +298,10 @@ var lookupName = func(root *os.Root, name string) (fs.FileInfo, error) {
 	return root.Lstat(filepath.FromSlash(name))
 }
 
+// linkCount is safefile.LinkCount, a variable so a test can inject an
+// unsupported link-count error.
+var linkCount = safefile.LinkCount
+
 // ErrUnstable marks a name that kept being replaced while it was being opened,
 // so no handle that was the name's current file could be taken. It is neither a
 // refusal of what the entry is nor an absence: a caller may try again.
@@ -395,9 +399,9 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 		}
 		if o.SingleLink {
 			beforeLinkCount()
-			n, err := safefile.LinkCount(f)
+			n, err := linkCount(f)
 			if err != nil {
-				return nil, errors.Join(fmt.Errorf("treefile: counting the links of %q: %w", name, err), f.Close())
+				return nil, errors.Join(fmt.Errorf("treefile: counting the links of %q: %w", name, cannotConfirm(err)), f.Close())
 			}
 			afterLinkCount()
 			if n > 1 {

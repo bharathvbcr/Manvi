@@ -427,10 +427,16 @@ func TestAProbeAsksTheNearestExistingDirectoryAndCreatesNothing(t *testing.T) {
 func TestAProbeNeverAnswersThroughWhatTheStoreWouldRefuse(t *testing.T) {
 	base := t.TempDir()
 	var typed *UnsupportedFileSystemError
+	refused := func(what string, probe FileSystemProbe, err error) {
+		t.Helper()
+		if err == nil || !errors.Is(err, ErrRefused) || errors.Is(err, ErrFileSystemUnknown) || errors.As(err, &typed) || probe.Ancestor {
+			t.Fatalf("%s: %+v, %v; want ErrRefused without ErrFileSystemUnknown, not an ancestor's answer", what, probe, err)
+		}
+	}
 	undetermined := func(what string, probe FileSystemProbe, err error) {
 		t.Helper()
-		if err == nil || !errors.Is(err, ErrFileSystemUnknown) || errors.As(err, &typed) || probe.Ancestor {
-			t.Fatalf("%s: %+v, %v; want could-not-determine, not an ancestor's answer", what, probe, err)
+		if err == nil || !errors.Is(err, ErrFileSystemUnknown) || errors.Is(err, ErrRefused) || errors.As(err, &typed) || probe.Ancestor {
+			t.Fatalf("%s: %+v, %v; want could-not-determine without ErrRefused, not an ancestor's answer", what, probe, err)
 		}
 	}
 
@@ -438,7 +444,7 @@ func TestAProbeNeverAnswersThroughWhatTheStoreWouldRefuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	probe, err := ProbeSingleLinkFileSystemUnder(base, filepath.Join("file", "artifacts"))
-	undetermined("through a file", probe, err)
+	refused("through a file", probe, err)
 	probe, err = ProbeSingleLinkFileSystemUnder(filepath.Join(base, "file", "anchor"), "artifacts")
 	undetermined("an anchor under a file", probe, err)
 
@@ -450,18 +456,15 @@ func TestAProbeNeverAnswersThroughWhatTheStoreWouldRefuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	probe, err = ProbeSingleLinkFileSystemUnder(base, filepath.Join("state", "artifacts"))
-	undetermined("through a link", probe, err)
-	if !errors.Is(err, ErrRefused) {
-		t.Fatalf("through a link: %v; want the link refused", err)
-	}
+	refused("through a link", probe, err)
 	if err := os.Symlink(filepath.Join(elsewhere, "artifacts"), filepath.Join(base, "artifacts")); err != nil {
 		t.Fatal(err)
 	}
 	probe, err = ProbeSingleLinkFileSystemUnder(base, "artifacts")
-	undetermined("a store that is a link", probe, err)
+	refused("a store that is a link", probe, err)
 
 	probe, err = ProbeSingleLinkFileSystemUnder(base, filepath.Join("..", "artifacts"))
-	undetermined("climbing out of the anchor", probe, err)
+	refused("climbing out of the anchor", probe, err)
 
 	if os.Geteuid() != 0 {
 		locked := filepath.Join(base, "locked")
@@ -543,4 +546,62 @@ func TestUnixCausesThatCannotConfirmASingleLinkSaySo(t *testing.T) {
 	if err := cannotConfirm(syscall.EIO); errors.Is(err, ErrCannotConfirmSingleLink) {
 		t.Fatalf("cannotConfirm(EIO) = %v; an I/O error is not a step the platform lacks", err)
 	}
+}
+
+// Unsupported errors from safefile.LinkCount and fileSystemOf normalize to
+// ErrCannotConfirmSingleLink, while non-unsupported host errors do not.
+func TestSingleLinkUnsupportedErrorsNormalizeToCannotConfirm(t *testing.T) {
+	base := t.TempDir()
+	if err := os.WriteFile(filepath.Join(base, "entry"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := Open(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	t.Run("linkCount unsupported", func(t *testing.T) {
+		saved := linkCount
+		t.Cleanup(func() { linkCount = saved })
+		linkCount = func(*os.File) (uint64, error) { return 0, syscall.ENOTSUP }
+		_, err := ReadFile(root, "entry", ReadOptions{Limit: 16, SingleLink: true})
+		if !errors.Is(err, ErrCannotConfirmSingleLink) || !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, ErrRefused) {
+			t.Fatalf("ReadFile with ENOTSUP linkCount = %v; want ErrCannotConfirmSingleLink", err)
+		}
+	})
+
+	t.Run("linkCount EIO", func(t *testing.T) {
+		saved := linkCount
+		t.Cleanup(func() { linkCount = saved })
+		linkCount = func(*os.File) (uint64, error) { return 0, syscall.EIO }
+		_, err := ReadFile(root, "entry", ReadOptions{Limit: 16, SingleLink: true})
+		if !errors.Is(err, syscall.EIO) || errors.Is(err, ErrCannotConfirmSingleLink) {
+			t.Fatalf("ReadFile with EIO linkCount = %v; want EIO without ErrCannotConfirmSingleLink", err)
+		}
+	})
+
+	t.Run("fileSystemOf unsupported", func(t *testing.T) {
+		saved := fileSystemOf
+		t.Cleanup(func() { fileSystemOf = saved })
+		fileSystemOf = func(*os.File) (string, error) { return "", syscall.ENOSYS }
+		_, err := ReadFile(root, "entry", ReadOptions{Limit: 16, SingleLink: true})
+		if !errors.Is(err, ErrFileSystemUnknown) || !errors.Is(err, ErrCannotConfirmSingleLink) || !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("ReadFile with ENOSYS fileSystemOf = %v; want ErrFileSystemUnknown and ErrCannotConfirmSingleLink", err)
+		}
+		_, err = ProbeSingleLinkFileSystemUnder(base, ".")
+		if !errors.Is(err, ErrFileSystemUnknown) || !errors.Is(err, ErrCannotConfirmSingleLink) || !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("ProbeSingleLinkFileSystemUnder with ENOSYS fileSystemOf = %v; want ErrFileSystemUnknown and ErrCannotConfirmSingleLink", err)
+		}
+	})
+
+	t.Run("fileSystemOf EIO", func(t *testing.T) {
+		saved := fileSystemOf
+		t.Cleanup(func() { fileSystemOf = saved })
+		fileSystemOf = func(*os.File) (string, error) { return "", syscall.EIO }
+		_, err := ReadFile(root, "entry", ReadOptions{Limit: 16, SingleLink: true})
+		if !errors.Is(err, ErrFileSystemUnknown) || !errors.Is(err, syscall.EIO) || errors.Is(err, ErrCannotConfirmSingleLink) {
+			t.Fatalf("ReadFile with EIO fileSystemOf = %v; want ErrFileSystemUnknown and EIO without ErrCannotConfirmSingleLink", err)
+		}
+	})
 }

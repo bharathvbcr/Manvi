@@ -476,7 +476,7 @@ func (s *Store) update(name, content string, meta *Metadata, expected int) (*Art
 	}
 	root, err := s.openRoot(false)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 			return nil, fmt.Errorf("artifacts: artifact %q not found; use Create to make it", clean)
 		}
 		return nil, err
@@ -499,8 +499,16 @@ func (s *Store) update(name, content string, meta *Metadata, expected int) (*Art
 	// never invents a history for one whose record it cannot read. Resetting
 	// to revision 1 over a damaged sidecar would be a silent loss of the real
 	// revision count and created_at.
-	if info, err := root.Lstat(filepath.FromSlash(clean)); err != nil || !info.Mode().IsRegular() {
+	info, err := root.Lstat(filepath.FromSlash(clean))
+	switch {
+	case err != nil && errors.Is(err, fs.ErrNotExist):
 		return nil, notFound
+	case err != nil:
+		return nil, fmt.Errorf("artifacts: inspecting %q: %w", clean, err)
+	case info.Mode()&os.ModeSymlink != 0:
+		return nil, fmt.Errorf("artifacts: refusing %q: that name is a symbolic link: %w", clean, treefile.ErrRefused)
+	case !info.Mode().IsRegular():
+		return nil, fmt.Errorf("artifacts: refusing %q: not a regular file: %w", clean, treefile.ErrRefused)
 	}
 	metaData, err := readContained(root, clean+metaSuffix, maxSidecarBytes, true)
 	var nameErr error
@@ -576,7 +584,7 @@ func (s *Store) Get(name string) (*Artifact, error) {
 
 	root, err := s.openRoot(false)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 			return nil, fmt.Errorf("artifacts: artifact %q %w", clean, ErrNotFound)
 		}
 		return nil, err
@@ -830,7 +838,7 @@ func (s *Store) List() ([]*Artifact, error) {
 
 	root, err := s.openRoot(false)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 			return nil, nil
 		}
 		return nil, err
@@ -935,7 +943,7 @@ func (s *Store) openRoot(create bool) (*os.Root, error) {
 	}
 	root, err := treefile.OpenDir(s.anchor, s.rel, mode)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("artifacts: opening store dir %s: %w", s.dir, err)
@@ -1062,13 +1070,13 @@ func (s *Store) writeContained(full string, data []byte, perm os.FileMode, exclu
 	defer func() { _ = dir.Close() }()
 	if info, err := dir.Lstat(base); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("artifacts: refusing %q: that name is a symbolic link", base)
+			return fmt.Errorf("artifacts: refusing %q: that name is a symbolic link: %w", base, treefile.ErrRefused)
 		}
 		if exclusive {
 			return fmt.Errorf("artifacts: artifact %q %w; use Update to modify", base, ErrExists)
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("artifacts: refusing to write %s: not a regular file", base)
+			return fmt.Errorf("artifacts: refusing to write %s: not a regular file: %w", base, treefile.ErrRefused)
 		}
 	}
 	opts := treefile.PublishOptions{
