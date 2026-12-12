@@ -136,6 +136,11 @@ type ManagedContinueResult struct {
 	MaxTurns int `json:"max_turns"`
 	// IdleDeadline is when a parked run ends if nothing arrives, in Unix seconds.
 	IdleDeadline int64 `json:"idle_deadline,omitempty"`
+	// QueuedCount is how many follow-ups are waiting in the queue for the
+	// current turn to complete.
+	QueuedCount int `json:"queued_count,omitempty"`
+	// QueuedRequestIDs are the request_ids of queued follow-ups in FIFO order.
+	QueuedRequestIDs []string `json:"queued_request_ids,omitempty"`
 	// Stalled reports that Manvi's progress-aware supervisor halted the session
 	// after consecutive no-progress steps or repeated identical calls.
 	Stalled bool `json:"stalled,omitempty"`
@@ -241,7 +246,11 @@ type continueRequest struct {
 	// prevLast is the run's rate mark before this claim moved it, given back if
 	// the follow-up is refused having written nothing.
 	prevLast time.Time
-	receipt  *continueReceipt
+	// fromQueue reports that this request was admitted via queue_if_busy while
+	// a turn was in flight, so a refusal retains its terminal error receipt for
+	// callers retrying after E_CONTINUE_PENDING.
+	fromQueue bool
+	receipt   *continueReceipt
 }
 
 func (j *managedJob) startedFirstTurn() {
@@ -373,6 +382,13 @@ func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
 	default:
 		res.State = "running"
 	}
+	if len(c.queued) > 0 {
+		res.QueuedCount = len(c.queued)
+		res.QueuedRequestIDs = make([]string, len(c.queued))
+		for i, req := range c.queued {
+			res.QueuedRequestIDs[i] = req.id
+		}
+	}
 	j.applyTelemetry(&res)
 	return res, nil
 }
@@ -389,19 +405,9 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 		return ManagedContinueResult{}, continueUnsupported("this run was prepared without max_continuations")
 	}
 	if rc := c.receipts[requestID]; rc != nil {
-		isQueued := rc.queued
-		turn := rc.turn
-		maxTurns := 1 + c.max
 		job.mu.Unlock()
 		if rc.digest != digest {
 			return ManagedContinueResult{}, badRequest("request_id %q already carried a different follow-up", requestID)
-		}
-		if isQueued {
-			select {
-			case <-rc.done:
-			default:
-				return ManagedContinueResult{State: "queued", RequestID: requestID, Turn: turn, MaxTurns: maxTurns}, nil
-			}
 		}
 		return job.awaitReceipt(ctx, requestID, rc)
 	}
@@ -448,10 +454,9 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 		plannedTurn := effectiveTurns + len(c.queued) + 1
 		rc := &continueReceipt{digest: digest, turn: plannedTurn, queued: true, done: make(chan struct{})}
 		c.receipts[requestID] = rc
-		c.queued = append(c.queued, &continueRequest{id: requestID, message: message, receipt: rc})
-		maxTurns := 1 + c.max
+		c.queued = append(c.queued, &continueRequest{id: requestID, message: message, fromQueue: true, receipt: rc})
 		job.mu.Unlock()
-		return ManagedContinueResult{State: "queued", RequestID: requestID, Turn: plannedTurn, MaxTurns: maxTurns}, nil
+		return job.awaitReceipt(ctx, requestID, rc)
 	}
 	rc := &continueReceipt{digest: digest, turn: c.turns + 1, done: make(chan struct{})}
 	prevLast := c.last
@@ -530,6 +535,9 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 	idleDeadline := time.Now().Add(managedIdleBudget)
 	idle := time.NewTimer(managedIdleBudget)
 	defer idle.Stop()
+	job.mu.Lock()
+	c.idleUntil = idleDeadline
+	job.mu.Unlock()
 	// Nothing reads the provider while the run waits for a message, so its exit is
 	// seen here and nowhere else. A nil channel (a session with no process of its
 	// own) never fires.
@@ -671,7 +679,14 @@ func (r *ManagedRunner) refuseFollowUp(job *managedJob, c *continuation, req *co
 	if e.Retryable {
 		c.last = req.prevLast
 	}
-	delete(c.receipts, req.id)
+	if !req.fromQueue {
+		delete(c.receipts, req.id)
+	}
+	cancelled := c.queued
+	c.queued = nil
+	for _, q := range cancelled {
+		q.receipt.queued = false
+	}
 	if ends {
 		c.parked, c.ended = false, true
 	} else {
@@ -679,6 +694,14 @@ func (r *ManagedRunner) refuseFollowUp(job *managedJob, c *continuation, req *co
 	}
 	job.mu.Unlock()
 	req.receipt.finish(&e)
+	for _, q := range cancelled {
+		ce := Error{
+			Code:      e.Code,
+			Message:   fmt.Sprintf("queued follow-up %q was cancelled because preceding follow-up %q was refused: %s", q.id, req.id, e.Message),
+			Retryable: e.Retryable,
+		}
+		q.receipt.finish(&ce)
+	}
 	if ends {
 		return continueEnded
 	}

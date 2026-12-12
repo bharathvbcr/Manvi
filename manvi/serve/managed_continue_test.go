@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -540,7 +542,7 @@ func TestManagedContinueReplayReturnsTheFirstAnswerAndSendsNothing(t *testing.T)
 		t.Fatal(err)
 	}
 	again, err := m.send("c1", "Once only")
-	if err != nil || again != first {
+	if err != nil || !reflect.DeepEqual(again, first) {
 		t.Fatalf("replay: %+v %v, first %+v", again, err, first)
 	}
 	_, err = m.send("c1", "A different message")
@@ -815,7 +817,7 @@ func TestManagedContinueQueuesWhileBusyAndDeliversOnTurnFinish(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	sendQueued := func(reqID, msg string) (ManagedContinueResult, error) {
+	sendQueuedCtx := func(ctx context.Context, reqID, msg string) (ManagedContinueResult, error) {
 		raw, err := json.Marshal(map[string]any{
 			"id":            "run",
 			"request_id":    reqID,
@@ -825,25 +827,55 @@ func TestManagedContinueQueuesWhileBusyAndDeliversOnTurnFinish(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return m.runner.Continue(t.Context(), raw)
+		return m.runner.Continue(ctx, raw)
 	}
 
-	// Queue two peer follow-ups while Turn 1 is still in flight.
-	r1, err := sendQueued("q1", "Peer update 1")
-	if err != nil || r1.State != "queued" || r1.Turn != 2 || r1.MaxTurns != 3 {
-		t.Fatalf("first queued = %+v, %v", r1, err)
+	type callOutcome struct {
+		res ManagedContinueResult
+		err error
 	}
-	// Duplicate request_id with identical text is idempotent while queued.
-	r1Again, err := sendQueued("q1", "Peer update 1")
-	if err != nil || r1Again.State != "queued" || r1Again.Turn != 2 {
-		t.Fatalf("duplicate queued = %+v, %v", r1Again, err)
+	awaitQueueIDs := func(want ...string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			st := m.state()
+			if st.QueuedCount == len(want) && slices.Equal(st.QueuedRequestIDs, want) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("queue never reached %v; last state=%+v", want, st)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
-	r2, err := sendQueued("q2", "Peer update 2")
-	if err != nil || r2.State != "queued" || r2.Turn != 3 || r2.MaxTurns != 3 {
-		t.Fatalf("second queued = %+v, %v", r2, err)
+
+	// Queue two peer follow-ups concurrently while Turn 1 is still in flight;
+	// each caller blocks until its own delivery completes.
+	q1Ch := make(chan callOutcome, 1)
+	go func() {
+		res, err := sendQueuedCtx(t.Context(), "q1", "Peer update 1")
+		q1Ch <- callOutcome{res: res, err: err}
+	}()
+	awaitQueueIDs("q1")
+
+	// Duplicate request_id with identical text also blocks on awaitReceipt and
+	// returns E_CONTINUE_PENDING when its context expires before delivery.
+	dupCtx, dupCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer dupCancel()
+	if _, err := sendQueuedCtx(dupCtx, "q1", "Peer update 1"); err == nil {
+		t.Fatal("expected E_CONTINUE_PENDING for timed-out duplicate queued call")
+	} else if e := continueErrorOf(t, err, ErrContinuePending); !e.Retryable {
+		t.Fatalf("E_CONTINUE_PENDING must be retryable: %+v", e)
 	}
-	// A third queued message exceeds max_continuations=2.
-	if _, err := sendQueued("q3", "Too many"); err == nil {
+
+	q2Ch := make(chan callOutcome, 1)
+	go func() {
+		res, err := sendQueuedCtx(t.Context(), "q2", "Peer update 2")
+		q2Ch <- callOutcome{res: res, err: err}
+	}()
+	awaitQueueIDs("q1", "q2")
+
+	// A third queued message exceeds max_continuations=2 and fails immediately.
+	if _, err := sendQueuedCtx(t.Context(), "q3", "Too many"); err == nil {
 		t.Fatal("expected ErrContinueLimit when queue fills all remaining turns")
 	} else {
 		wantContinueCode(t, err, ErrContinueLimit)
@@ -852,27 +884,23 @@ func TestManagedContinueQueuesWhileBusyAndDeliversOnTurnFinish(t *testing.T) {
 		t.Fatalf("queued messages must wait until turn finishes: %q", m.session.offered())
 	}
 
-	// Finish Turn 1 -> q1 is delivered automatically without waiting for another caller.
+	// Finish Turn 1 -> q1 is delivered automatically and its blocked caller returns delivered.
 	m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
-	for deadline := time.Now().Add(10 * time.Second); len(m.session.offered()) < 1; {
-		if time.Now().After(deadline) {
-			t.Fatalf("q1 was not auto-delivered after Turn 1 completed (state=%+v)", m.state())
-		}
-		time.Sleep(10 * time.Millisecond)
+	q1Out := <-q1Ch
+	if q1Out.err != nil || q1Out.res.State != "delivered" || q1Out.res.RequestID != "q1" || q1Out.res.Turn != 2 || q1Out.res.MaxTurns != 3 {
+		t.Fatalf("q1 outcome = %+v, %v", q1Out.res, q1Out.err)
 	}
-	if got := m.session.offered(); got[0] != "Peer update 1" {
-		t.Fatalf("offered[0] = %q, want Peer update 1", got[0])
+	if got := m.session.offered(); len(got) != 1 || got[0] != "Peer update 1" {
+		t.Fatalf("offered = %q, want [Peer update 1]", got)
 	}
-	// Finish Turn 2 -> q2 is delivered automatically as the final turn.
+	// Finish Turn 2 -> q2 is delivered automatically as the final turn and its caller returns delivered.
 	m.session.events <- codingagent.Event{Text: "Turn 2 done", Status: "completed"}
-	for deadline := time.Now().Add(10 * time.Second); len(m.session.offered()) < 2; {
-		if time.Now().After(deadline) {
-			t.Fatalf("q2 was not auto-delivered after Turn 2 completed (state=%+v)", m.state())
-		}
-		time.Sleep(10 * time.Millisecond)
+	q2Out := <-q2Ch
+	if q2Out.err != nil || q2Out.res.State != "delivered" || q2Out.res.RequestID != "q2" || q2Out.res.Turn != 3 || q2Out.res.MaxTurns != 3 {
+		t.Fatalf("q2 outcome = %+v, %v", q2Out.res, q2Out.err)
 	}
-	if got := m.session.offered(); got[1] != "Peer update 2" {
-		t.Fatalf("offered[1] = %q, want Peer update 2", got[1])
+	if got := m.session.offered(); len(got) != 2 || got[1] != "Peer update 2" {
+		t.Fatalf("offered = %q, want second Peer update 2", got)
 	}
 	// Finish Turn 3 -> run ends cleanly.
 	m.session.events <- codingagent.Event{Text: "Turn 3 done", Status: "completed"}
@@ -880,6 +908,301 @@ func TestManagedContinueQueuesWhileBusyAndDeliversOnTurnFinish(t *testing.T) {
 	if run.State != "exited" || run.ProviderState != "completed" {
 		t.Fatalf("run ended as %s/%s", run.State, run.ProviderState)
 	}
+}
+
+func TestManagedContinueQueuedCallerReceivesRefusalDirectly(t *testing.T) {
+	m := continuable(t, func(s *managedTestSession) {
+		s.leaveOpen = true
+		s.continueErr = func(int) error {
+			return codingagent.RefuseContinue(codingagent.ErrProviderRejected)
+		}
+	})
+	m.startContinuable(2)
+	for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("first turn never began: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"id":            "run",
+		"request_id":    "q-refuse",
+		"message":       "Will be refused",
+		"queue_if_busy": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, callErr := m.runner.Continue(t.Context(), raw)
+		errCh <- callErr
+	}()
+	for deadline := time.Now().Add(10 * time.Second); m.state().QueuedCount != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("follow-up was never queued: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Finish Turn 1 -> delivery runs, provider refuses, and the blocked caller receives the exact error.
+	m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
+	gotErr := <-errCh
+	e := continueErrorOf(t, gotErr, ErrDependency)
+	if e.Retryable || !strings.Contains(e.Message, "nothing was sent") {
+		t.Fatalf("unexpected refusal error: %+v", e)
+	}
+	if st := m.awaitState("parked"); st.Turn != 1 || st.QueuedCount != 0 || len(st.QueuedRequestIDs) != 0 {
+		t.Fatalf("expected parked on turn 1 with empty queue, got %+v", st)
+	}
+}
+
+func TestManagedContinueQueuedCallerTimeoutReceivesStoredRefusalOnRetry(t *testing.T) {
+	m := continuable(t, func(s *managedTestSession) {
+		s.leaveOpen = true
+		s.continueErr = func(int) error {
+			return codingagent.RefuseContinue(codingagent.ErrProviderRejected)
+		}
+	})
+	m.startContinuable(2)
+	for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("first turn never began: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"id":            "run",
+		"request_id":    "q-timeout",
+		"message":       "Will time out then refuse",
+		"queue_if_busy": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err = m.runner.Continue(ctx, raw)
+	if e := continueErrorOf(t, err, ErrContinuePending); !e.Retryable {
+		t.Fatalf("expected retryable E_CONTINUE_PENDING, got %+v", e)
+	}
+
+	// Finish Turn 1 -> queued follow-up is attempted once and refused.
+	m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
+	m.awaitState("parked")
+	if got := m.session.offered(); len(got) != 1 {
+		t.Fatalf("expected 1 delivery attempt before retry, got %d: %q", len(got), got)
+	}
+
+	// Retrying with the same request_id returns the stored refusal error without re-submitting.
+	_, err = m.runner.Continue(t.Context(), raw)
+	e := continueErrorOf(t, err, ErrDependency)
+	if e.Retryable || !strings.Contains(e.Message, "nothing was sent") {
+		t.Fatalf("expected stored refusal error on retry, got %+v", e)
+	}
+	if got := m.session.offered(); len(got) != 1 {
+		t.Fatalf("retry re-submitted refused queued follow-up: %q", got)
+	}
+}
+
+func TestManagedContinueHeadRefusalCancelsRemainingQueuedFollowUps(t *testing.T) {
+	m := continuable(t, func(s *managedTestSession) {
+		s.leaveOpen = true
+		s.continueErr = func(n int) error {
+			if n == 1 {
+				return codingagent.RefuseContinue(codingagent.ErrProviderRejected)
+			}
+			return nil
+		}
+	})
+	m.startContinuable(3)
+	for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("first turn never began: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	enqueue := func(reqID, msg string) chan error {
+		raw, err := json.Marshal(map[string]any{
+			"id":            "run",
+			"request_id":    reqID,
+			"message":       msg,
+			"queue_if_busy": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch := make(chan error, 1)
+		go func() {
+			_, callErr := m.runner.Continue(t.Context(), raw)
+			ch <- callErr
+		}()
+		return ch
+	}
+
+	q1Err := enqueue("q1", "First queued")
+	for deadline := time.Now().Add(10 * time.Second); m.state().QueuedCount != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("q1 was not queued: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	q2Err := enqueue("q2", "Second queued")
+	for deadline := time.Now().Add(10 * time.Second); m.state().QueuedCount != 2; {
+		if time.Now().After(deadline) {
+			t.Fatalf("q2 was not queued: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Finish Turn 1 -> q1 is refused and q2 is cancelled rather than running out of order.
+	m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
+	e1 := continueErrorOf(t, <-q1Err, ErrDependency)
+	e2 := continueErrorOf(t, <-q2Err, ErrDependency)
+	if !strings.Contains(e2.Message, "q2") || !strings.Contains(e2.Message, "q1") {
+		t.Fatalf("expected cancellation message naming q2 and q1, got %+v (head=%+v)", e2, e1)
+	}
+	if st := m.awaitState("parked"); st.Turn != 1 || st.QueuedCount != 0 || len(st.QueuedRequestIDs) != 0 {
+		t.Fatalf("expected parked with empty queue after head refusal, got %+v", st)
+	}
+	if got := m.session.offered(); len(got) != 1 || got[0] != "First queued" {
+		t.Fatalf("second queued item must never be offered after head refusal: %q", got)
+	}
+
+	// Retrying q2 with the same request_id returns its retained cancellation error and sends nothing.
+	rawQ2, _ := json.Marshal(map[string]any{"id": "run", "request_id": "q2", "message": "Second queued", "queue_if_busy": true})
+	_, err := m.runner.Continue(t.Context(), rawQ2)
+	continueErrorOf(t, err, ErrDependency)
+	if got := m.session.offered(); len(got) != 1 {
+		t.Fatalf("retry of cancelled q2 sent to provider: %q", got)
+	}
+}
+
+func TestManagedContinueIdleDeadlinePinnedAcrossRefusals(t *testing.T) {
+	was := managedIdleBudget
+	managedIdleBudget = 400 * time.Millisecond
+	t.Cleanup(func() { managedIdleBudget = was })
+
+	m := continuable(t, func(s *managedTestSession) {
+		s.continueErr = func(int) error {
+			return codingagent.RefuseContinue(codingagent.ErrTurnInFlight)
+		}
+	})
+	m.startContinuable(3)
+	initial := m.awaitState("parked")
+	if initial.IdleDeadline == 0 {
+		t.Fatalf("expected non-zero idle_deadline: %+v", initial)
+	}
+
+	// Repeated refusals while parked must not shift idle_deadline past the original timer.
+	time.Sleep(100 * time.Millisecond)
+	_, err := m.send("r1", "Refused 1")
+	wantContinueCode(t, err, ErrTurnInFlight)
+	afterFirst := m.awaitState("parked")
+	if afterFirst.IdleDeadline != initial.IdleDeadline {
+		t.Fatalf("idle_deadline drifted after first refusal: got %d, want %d", afterFirst.IdleDeadline, initial.IdleDeadline)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	_, err = m.send("r2", "Refused 2")
+	wantContinueCode(t, err, ErrTurnInFlight)
+	afterSecond := m.awaitState("parked")
+	if afterSecond.IdleDeadline != initial.IdleDeadline {
+		t.Fatalf("idle_deadline drifted after second refusal: got %d, want %d", afterSecond.IdleDeadline, initial.IdleDeadline)
+	}
+
+	// The run must expire promptly on the original 400ms timer, not 400ms after r2.
+	startWait := time.Now()
+	run, _ := m.finished()
+	if elapsed := time.Since(startWait); elapsed > 350*time.Millisecond {
+		t.Fatalf("run did not expire on the original idle deadline (waited %s after 200ms elapsed)", elapsed)
+	}
+	if run.State != "exited" || run.ProviderState != "completed" {
+		t.Fatalf("expected clean idle completion, got %s/%s", run.State, run.ProviderState)
+	}
+}
+
+func TestManagedContinueStatusAndServeStatusExposeQueueState(t *testing.T) {
+	m := continuable(t, func(s *managedTestSession) {
+		s.leaveOpen = true
+		s.continueOpen = true
+	})
+	m.startContinuable(2)
+	for deadline := time.Now().Add(10 * time.Second); m.state().Turn != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("first turn never began: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Initially no queued follow-ups.
+	if st := m.state(); st.QueuedCount != 0 || len(st.QueuedRequestIDs) != 0 {
+		t.Fatalf("expected empty queue initially: %+v", st)
+	}
+
+	enqueue := func(reqID, msg string) chan error {
+		raw, err := json.Marshal(map[string]any{
+			"id":            "run",
+			"request_id":    reqID,
+			"message":       msg,
+			"queue_if_busy": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch := make(chan error, 1)
+		go func() {
+			_, callErr := m.runner.Continue(t.Context(), raw)
+			ch <- callErr
+		}()
+		return ch
+	}
+
+	q1Done := enqueue("q-alpha", "First")
+	for deadline := time.Now().Add(10 * time.Second); m.state().QueuedCount != 1; {
+		if time.Now().After(deadline) {
+			t.Fatalf("q-alpha not queued: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	q2Done := enqueue("q-beta", "Second")
+	for deadline := time.Now().Add(10 * time.Second); m.state().QueuedCount != 2; {
+		if time.Now().After(deadline) {
+			t.Fatalf("q-beta not queued: %+v", m.state())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Verify continueStatus reports both queued items in FIFO order.
+	st := m.state()
+	if st.QueuedCount != 2 || !slices.Equal(st.QueuedRequestIDs, []string{"q-alpha", "q-beta"}) {
+		t.Fatalf("continueStatus queue state = count:%d ids:%v, want 2 [q-alpha q-beta]", st.QueuedCount, st.QueuedRequestIDs)
+	}
+
+	// Verify serve.status (via ManagedRunner.Jobs -> managedJob.describe) exposes the same queue state.
+	jobs := m.runner.Jobs()
+	if len(jobs) != 1 || jobs[0].Continue == nil {
+		t.Fatalf("expected 1 live job with Continue status, got %+v", jobs)
+	}
+	if jobs[0].Continue.QueuedCount != 2 || !slices.Equal(jobs[0].Continue.QueuedRequestIDs, []string{"q-alpha", "q-beta"}) {
+		t.Fatalf("serve.status queue state = count:%d ids:%v, want 2 [q-alpha q-beta]",
+			jobs[0].Continue.QueuedCount, jobs[0].Continue.QueuedRequestIDs)
+	}
+
+	// Drain all turns cleanly.
+	m.session.events <- codingagent.Event{Text: "Turn 1 done", Status: "completed"}
+	if err := <-q1Done; err != nil {
+		t.Fatalf("q-alpha failed: %v", err)
+	}
+	m.session.events <- codingagent.Event{Text: "Turn 2 done", Status: "completed"}
+	if err := <-q2Done; err != nil {
+		t.Fatalf("q-beta failed: %v", err)
+	}
+	m.session.events <- codingagent.Event{Text: "Turn 3 done", Status: "completed"}
+	m.finished()
 }
 
 func TestManagedActivateSurfacesProviderThreadID(t *testing.T) {
