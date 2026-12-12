@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -342,22 +343,133 @@ func buildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, pre
 	return turnSurface{tools: sub, dynamic: false}
 }
 
-// dynamicToolsEnabled reports whether tools load on demand. The operator's
-// harness.dynamic_tools asks for it on any provider; llm.local.dynamic_tools
-// (default on) asks for it on the local provider alone. core_tools_only takes
-// strict precedence: when core-only mode is enabled, dynamic loading is
-// disabled so discovery and activation tools are never offered.
+// resolveToolProfile resolves the effective tool profile for provider.
+//
+// Precedence:
+//  1. Explicit harness.tool_profile (minimal, standard, full).
+//  2. Explicit harness.dynamic_tools alias (true -> minimal, false -> full).
+//  3. For the local provider, explicit llm.local.dynamic_tools alias.
+//  4. Default: minimal (dynamic) for all providers.
+func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
+	if mode, origin, err := reg.String(toolProfileKey); err == nil && origin != flags.OriginDefault {
+		switch tools.Profile(mode) {
+		case tools.ProfileMinimal, tools.ProfileStandard, tools.ProfileFull:
+			return tools.Profile(mode)
+		}
+	}
+	if on, origin, err := reg.Bool(dynamicToolsKey); err == nil && origin != flags.OriginDefault {
+		if on {
+			return tools.ProfileMinimal
+		}
+		return tools.ProfileFull
+	}
+	if provider == local.Name {
+		if on, origin, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil && origin != flags.OriginDefault {
+			if on {
+				return tools.ProfileMinimal
+			}
+			return tools.ProfileFull
+		}
+	}
+	if mode, _, err := reg.String(toolProfileKey); err == nil {
+		switch tools.Profile(mode) {
+		case tools.ProfileMinimal, tools.ProfileStandard, tools.ProfileFull:
+			return tools.Profile(mode)
+		}
+	}
+	return tools.ProfileMinimal
+}
+
+// toolIdleTurns returns the configured idle-turn eviction window. Zero or
+// negative values disable idle eviction.
+func toolIdleTurns(reg *flags.Registry) int {
+	n, _, err := reg.Int(toolIdleTurnsKey)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// dynamicToolsEnabled reports whether tools load on demand under the resolved
+// tool profile. core_tools_only takes strict precedence: when it is enabled,
+// dynamic loading is disabled so discovery and activation tools are never
+// offered.
 func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
 	if coreToolsOnly(reg, provider) {
 		return false
 	}
-	if harnessBool(reg, dynamicToolsKey) {
-		return true
+	return resolveToolProfile(reg, provider).IsDynamic()
+}
+
+// replayToolActivations replays recorded tool activation, deactivation, and
+// extended-tool-use events from log onto pipeline. Existing session logs that
+// contain no tool-activation events are a clean no-op and fall back to the
+// bootstrap set.
+func replayToolActivations(log *session.Log, pipeline *tools.Registry) {
+	if log == nil || pipeline == nil {
+		return
 	}
-	if provider != local.Name {
-		return false
+	for _, ev := range log.Events() {
+		switch ev.Type {
+		case session.ToolActivated:
+			var data session.ToolActivationData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && len(data.Tools) > 0 {
+				pipeline.ReplayActivation(data.Tools, ev.Turn)
+			}
+		case session.ToolDeactivated:
+			var data session.ToolDeactivationData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && len(data.Tools) > 0 {
+				pipeline.ReplayDeactivation(data.Tools)
+			}
+		case session.ToolCall:
+			var data session.ToolCallData
+			if err := json.Unmarshal(ev.Data, &data); err == nil && data.Name != "" {
+				pipeline.ReplayToolUse(data.Name, ev.Turn)
+			}
+		}
 	}
-	return harnessBool(reg, flags.LLMLocalDynamicTools)
+	pipeline.SetTurn(log.Turn())
+}
+
+// attachToolActivationLogger records dynamic tool activations and
+// deactivations into log so resumed sessions restore the active working set.
+func attachToolActivationLogger(log *session.Log, pipeline *tools.Registry) {
+	if log == nil || pipeline == nil {
+		return
+	}
+	pipeline.OnActivationChange(func(ev tools.ActivationEvent) {
+		if len(ev.Tools) == 0 {
+			return
+		}
+		if ev.Activated {
+			_, _ = log.Append(session.ToolActivated, session.ToolActivationData{
+				Tools:  ev.Tools,
+				Groups: ev.Groups,
+				Reason: ev.Reason,
+			})
+		} else {
+			_, _ = log.Append(session.ToolDeactivated, session.ToolDeactivationData{
+				Tools:  ev.Tools,
+				Groups: ev.Groups,
+				Reason: ev.Reason,
+			})
+		}
+	})
+}
+
+// prepareSessionTools synchronizes pipeline to the active profile for provider
+// and evicts extended groups that have gone unused past the idle turn window
+// before the next user turn starts.
+func prepareSessionTools(reg *flags.Registry, log *session.Log, pipeline *tools.Registry, provider string) bool {
+	profile := resolveToolProfile(reg, provider)
+	nextTurn := 1
+	if log != nil {
+		nextTurn = log.Turn() + 1
+	}
+	pipeline.SetTurn(nextTurn)
+	pipeline.SyncToolProfile(profile)
+	pipeline.EvictIdle(nextTurn, toolIdleTurns(reg))
+	return profile.IsDynamic()
 }
 
 // explicitBool reports whether key is set to true from a non-default origin.

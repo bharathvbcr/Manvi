@@ -45,6 +45,9 @@ import (
 const (
 	GroupCore     = "core"
 	GroupTask     = "task"
+	GroupGit      = "git"
+	GroupDev      = "dev"
+	GroupWork     = "work"
 	GroupNav      = "nav"
 	GroupSubagent = "subagent"
 	GroupMCP      = "mcp"
@@ -57,9 +60,42 @@ const (
 	GroupWeb = "web"
 )
 
+// Profile selects how many tool schemas a session exposes up front.
+type Profile string
+
+const (
+	// ProfileMinimal starts dynamic mode with only bootstrap (!Extended) tools
+	// and discovery tools active.
+	ProfileMinimal Profile = "minimal"
+	// ProfileStandard starts dynamic mode with bootstrap tools plus common
+	// everyday extended groups (git, nav) active.
+	ProfileStandard Profile = "standard"
+	// ProfileFull disables dynamic mode, exposes every registered tool, and
+	// omits discovery tools (devcouncil_search_tools, devcouncil_activate_tools).
+	ProfileFull Profile = "full"
+)
+
+// IsDynamic reports whether the profile uses dynamic tool activation.
+func (p Profile) IsDynamic() bool {
+	return p == ProfileMinimal || p == ProfileStandard
+}
+
+// standardProfileGroups are the extended groups activated up front under
+// ProfileStandard.
+var standardProfileGroups = []string{GroupGit, GroupNav}
+
+// ActivationEvent describes a change to the active dynamic tool set.
+type ActivationEvent struct {
+	Activated bool
+	Tools     []string
+	Groups    []string
+	Reason    string
+}
+
 // ToolSummary is a compact descriptive summary of a registered tool for discovery.
 type ToolSummary struct {
 	Name        string `json:"name"`
+	Server      string `json:"server,omitempty"`
 	Group       string `json:"group,omitempty"`
 	Description string `json:"description"`
 	Active      bool   `json:"active"`
@@ -325,6 +361,10 @@ type Tool struct {
 	DynamicOnly bool
 
 	compiled *compiledSchema
+	// Discovery marks a tool that searches or activates other tools under
+	// dynamic mode (devcouncil_search_tools, devcouncil_activate_tools).
+	// Discovery tools are omitted from offered schemas under ProfileFull.
+	Discovery bool
 }
 
 // PreExecute is the waterfall event for the pre-execute stage. A listener may
@@ -371,12 +411,17 @@ type PostExecute struct {
 
 // Registry holds tools and runs the pipeline.
 type Registry struct {
-	mu               sync.RWMutex
-	tools            map[string]Tool
-	active           map[string]bool
-	dynamicMode      bool
-	bus              *bus.Bus
-	outputCapEnabled bool
+	mu                 sync.RWMutex
+	tools              map[string]Tool
+	active             map[string]bool
+	dynamicMode        bool
+	profile            Profile
+	activationOrder    []string
+	currentTurn        int
+	groupLastUsed      map[string]int
+	onActivationChange func(ActivationEvent)
+	bus                *bus.Bus
+	outputCapEnabled   bool
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -433,9 +478,10 @@ func (r *Registry) scrubText(text string) string {
 // NewRegistry returns a registry bound to an event bus.
 func NewRegistry(b *bus.Bus) *Registry {
 	r := &Registry{
-		tools:  map[string]Tool{},
-		active: map[string]bool{},
-		bus:    b,
+		tools:         map[string]Tool{},
+		active:        map[string]bool{},
+		groupLastUsed: map[string]int{},
+		bus:           b,
 	}
 	_ = r.EnableOutputCap()
 	return r
@@ -461,34 +507,122 @@ func (r *Registry) Register(t Tool) error {
 	}
 	t.compiled = compiled
 	r.tools[t.Schema.Name] = t
-	if r.dynamicMode && (!t.Extended || t.Group == GroupCore) {
+	if r.dynamicMode && bootstrapActive(t) {
 		r.active[t.Schema.Name] = true
 	}
 	return nil
 }
 
+// bootstrapActive reports whether dynamic mode keeps t active from the start.
+// Every non-Extended tool is; so is the script tool, which is Extended only so
+// that core-only profiles drop it, and which exists in a registry solely
+// because the operator opted in (harness.script_tool=on), so there is nothing
+// left for the model to discover.
+func bootstrapActive(t Tool) bool {
+	return !t.Extended || t.Schema.Name == ScriptToolName
+}
+
 // EnableDynamic turns on dynamic tool activation mode and activates the initial set of tools.
-// If initial is empty, defaults to activating all non-extended (or GroupCore) tools.
+// If initial is empty, defaults to activating all non-extended (bootstrap) tools.
 func (r *Registry) EnableDynamic(initial ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.dynamicMode = true
+	r.profile = ProfileMinimal
 	r.active = make(map[string]bool)
+	r.activationOrder = nil
+	r.groupLastUsed = make(map[string]int)
 
 	if len(initial) == 0 {
 		for name, t := range r.tools {
-			if !t.Extended || t.Group == GroupCore {
+			if bootstrapActive(t) {
 				r.active[name] = true
 			}
 		}
 	} else {
+		var ext []string
 		for _, name := range initial {
-			if _, ok := r.tools[name]; ok {
+			if t, ok := r.tools[name]; ok {
 				r.active[name] = true
+				if t.Extended {
+					ext = append(ext, name)
+				}
 			}
+		}
+		sort.Strings(ext)
+		for _, name := range ext {
+			r.appendActivationOrderLocked(name)
+			r.touchGroupLocked(r.tools[name], r.currentTurn)
 		}
 	}
 	r.resolveDependenciesLocked()
+}
+
+// SyncToolProfile idempotently synchronizes the registry to the requested tool
+// profile. Calling it repeatedly on the same profile (e.g. every turn) preserves
+// all dynamically activated tools, their activation order, and their last-used
+// turn numbers. Switching to ProfileFull disables dynamic mode and omits
+// discovery tools from offered schemas; switching back to a dynamic profile
+// re-enables dynamic mode and restores bootstrap tools without wiping
+// previously activated tools.
+func (r *Registry) SyncToolProfile(profile Profile) {
+	switch profile {
+	case ProfileMinimal, ProfileStandard, ProfileFull:
+	default:
+		profile = ProfileMinimal
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.groupLastUsed == nil {
+		r.groupLastUsed = make(map[string]int)
+	}
+
+	if profile == ProfileFull {
+		r.profile = ProfileFull
+		r.dynamicMode = false
+		return
+	}
+
+	r.profile = profile
+	r.dynamicMode = true
+
+	// Always ensure bootstrap (!Extended) tools are active.
+	for name, t := range r.tools {
+		if bootstrapActive(t) {
+			r.active[name] = true
+		}
+	}
+
+	// Under ProfileStandard, ensure the standard extended groups are active.
+	if profile == ProfileStandard {
+		var added []string
+		for _, group := range standardProfileGroups {
+			for name, t := range r.tools {
+				if strings.EqualFold(t.Group, group) && !r.active[name] {
+					r.active[name] = true
+					if t.Extended {
+						added = append(added, name)
+					}
+				}
+			}
+		}
+		sort.Strings(added)
+		for _, name := range added {
+			r.appendActivationOrderLocked(name)
+			r.touchGroupLocked(r.tools[name], r.currentTurn)
+		}
+	}
+
+	r.resolveDependenciesLocked()
+}
+
+// Profile returns the currently synchronized tool profile, or empty if
+// SyncToolProfile/EnableDynamic has not been called.
+func (r *Registry) Profile() Profile {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.profile
 }
 
 // IsDynamic reports whether dynamic tool activation is enabled.
@@ -505,7 +639,7 @@ func (r *Registry) SetDynamicMode(enabled bool) {
 	r.dynamicMode = enabled
 	if enabled && len(r.active) == 0 {
 		for name, t := range r.tools {
-			if !t.Extended || t.Group == GroupCore {
+			if !t.Extended {
 				r.active[name] = true
 			}
 		}
@@ -513,11 +647,31 @@ func (r *Registry) SetDynamicMode(enabled bool) {
 	}
 }
 
+// SetTurn sets the current user turn number used for stamping tool activations
+// and extended group usage.
+func (r *Registry) SetTurn(turn int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if turn > 0 {
+		r.currentTurn = turn
+	}
+}
+
+// OnActivationChange registers a callback invoked (outside the registry lock)
+// whenever tools are activated or deactivated.
+func (r *Registry) OnActivationChange(fn func(ActivationEvent)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onActivationChange = fn
+}
+
 // Activate marks named tools or entire tool groups as active in the offered set.
 // It also transitively activates any prerequisite tools declared in Requires.
 func (r *Registry) Activate(namesOrGroups ...string) ([]string, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.groupLastUsed == nil {
+		r.groupLastUsed = make(map[string]int)
+	}
 
 	var newlyActivated []string
 	for _, target := range namesOrGroups {
@@ -529,6 +683,8 @@ func (r *Registry) Activate(namesOrGroups ...string) ([]string, error) {
 				if !r.active[name] {
 					r.active[name] = true
 					newlyActivated = append(newlyActivated, name)
+				} else if t.Extended {
+					r.touchGroupLocked(t, r.currentTurn)
 				}
 			}
 		}
@@ -538,22 +694,45 @@ func (r *Registry) Activate(namesOrGroups ...string) ([]string, error) {
 			if !r.active[t.Schema.Name] {
 				r.active[t.Schema.Name] = true
 				newlyActivated = append(newlyActivated, t.Schema.Name)
+			} else if t.Extended {
+				r.touchGroupLocked(t, r.currentTurn)
 			}
 		}
 		if !matched {
+			r.mu.Unlock()
 			return nil, fmt.Errorf("tools: unknown tool or group %q", target)
 		}
 	}
 
-	r.resolveDependenciesLocked()
 	sort.Strings(newlyActivated)
+	for _, name := range newlyActivated {
+		if t, ok := r.tools[name]; ok && t.Extended {
+			r.appendActivationOrderLocked(name)
+			r.touchGroupLocked(t, r.currentTurn)
+		}
+	}
+
+	depActivated := r.resolveDependenciesLocked()
+	allActivated := append(slices.Clone(newlyActivated), depActivated...)
+	sort.Strings(allActivated)
+	groups := r.groupsForToolsLocked(allActivated)
+	cb := r.onActivationChange
+	r.mu.Unlock()
+
+	if cb != nil && len(allActivated) > 0 {
+		cb(ActivationEvent{
+			Activated: true,
+			Tools:     slices.Clone(allActivated),
+			Groups:    groups,
+			Reason:    "activate",
+		})
+	}
 	return newlyActivated, nil
 }
 
 // Deactivate deactivates the specified tools or groups from the offered set.
 func (r *Registry) Deactivate(namesOrGroups ...string) []string {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	var deactivated []string
 	for _, target := range namesOrGroups {
@@ -567,14 +746,252 @@ func (r *Registry) Deactivate(namesOrGroups ...string) []string {
 		}
 	}
 	sort.Strings(deactivated)
+	if len(deactivated) > 0 {
+		r.pruneActivationOrderLocked()
+		r.pruneUnusedGroupTrackingLocked()
+	}
+	groups := r.groupsForToolsLocked(deactivated)
+	cb := r.onActivationChange
+	r.mu.Unlock()
+
+	if cb != nil && len(deactivated) > 0 {
+		cb(ActivationEvent{
+			Activated: false,
+			Tools:     slices.Clone(deactivated),
+			Groups:    groups,
+			Reason:    "deactivate",
+		})
+	}
 	return deactivated
 }
 
-// resolveDependenciesLocked transitively activates prerequisites in Requires for all active tools.
-func (r *Registry) resolveDependenciesLocked() {
+// EvictIdle deactivates any extended tool groups whose last activation or tool
+// use was more than idleWindow turns before currentTurn. It must only be called
+// at turn boundaries, never mid-turn. Bootstrap (!Extended) tools are never
+// evicted. When idleWindow <= 0 or dynamic mode is off, EvictIdle is a no-op.
+func (r *Registry) EvictIdle(currentTurn int, idleWindow int) []string {
+	r.mu.Lock()
+	if currentTurn > 0 {
+		r.currentTurn = currentTurn
+	}
+	if !r.dynamicMode || idleWindow <= 0 {
+		r.mu.Unlock()
+		return nil
+	}
+
+	// Collect all active extended groups and determine which are idle.
+	idleGroups := map[string]bool{}
+	for name, active := range r.active {
+		if !active {
+			continue
+		}
+		t, ok := r.tools[name]
+		if !ok || !t.Extended || t.Group == "" {
+			continue
+		}
+		g := strings.ToLower(t.Group)
+		lastUsed := r.groupLastUsed[g]
+		if currentTurn-lastUsed > idleWindow {
+			idleGroups[g] = true
+		}
+	}
+	if len(idleGroups) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+
+	// Determine candidate tools to evict, while preserving any tool required by
+	// a tool that will remain active.
+	evictSet := map[string]bool{}
+	for name, active := range r.active {
+		if !active {
+			continue
+		}
+		t, ok := r.tools[name]
+		if !ok || !t.Extended || t.Group == "" {
+			continue
+		}
+		if idleGroups[strings.ToLower(t.Group)] {
+			evictSet[name] = true
+		}
+	}
+	// Transitively protect prerequisites of tools that remain active.
 	changed := true
 	for changed {
 		changed = false
+		for name, active := range r.active {
+			if !active || evictSet[name] {
+				continue
+			}
+			t, ok := r.tools[name]
+			if !ok {
+				continue
+			}
+			for _, req := range t.Requires {
+				if evictSet[req] {
+					delete(evictSet, req)
+					changed = true
+				}
+			}
+		}
+	}
+	if len(evictSet) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+
+	evicted := make([]string, 0, len(evictSet))
+	for name := range evictSet {
+		delete(r.active, name)
+		evicted = append(evicted, name)
+	}
+	sort.Strings(evicted)
+	r.pruneActivationOrderLocked()
+	r.pruneUnusedGroupTrackingLocked()
+	groups := r.groupsForToolsLocked(evicted)
+	cb := r.onActivationChange
+	r.mu.Unlock()
+
+	if cb != nil && len(evicted) > 0 {
+		cb(ActivationEvent{
+			Activated: false,
+			Tools:     slices.Clone(evicted),
+			Groups:    groups,
+			Reason:    "idle",
+		})
+	}
+	return evicted
+}
+
+// ReplayActivation silently restores previously activated tools from a session
+// log without invoking OnActivationChange. Unknown tool names are skipped so
+// resuming a session after a plugin or MCP server change never fails.
+func (r *Registry) ReplayActivation(names []string, turn int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.groupLastUsed == nil {
+		r.groupLastUsed = make(map[string]int)
+	}
+	for _, name := range names {
+		t, ok := r.tools[name]
+		if !ok {
+			continue
+		}
+		if !r.active[name] {
+			r.active[name] = true
+			if t.Extended {
+				r.appendActivationOrderLocked(name)
+			}
+		}
+		if t.Extended {
+			r.touchGroupLocked(t, turn)
+		}
+	}
+	r.resolveDependenciesLocked()
+}
+
+// ReplayDeactivation silently removes previously deactivated tools from a
+// session log without invoking OnActivationChange.
+func (r *Registry) ReplayDeactivation(names []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := false
+	for _, name := range names {
+		if r.active[name] {
+			delete(r.active, name)
+			changed = true
+		}
+	}
+	if changed {
+		r.pruneActivationOrderLocked()
+		r.pruneUnusedGroupTrackingLocked()
+	}
+}
+
+// ReplayToolUse updates the last-used turn of an active extended tool's group
+// during session replay.
+func (r *Registry) ReplayToolUse(name string, turn int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tools[name]
+	if !ok || !t.Extended || !r.active[name] {
+		return
+	}
+	r.touchGroupLocked(t, turn)
+}
+
+func (r *Registry) appendActivationOrderLocked(name string) {
+	if slices.Contains(r.activationOrder, name) {
+		return
+	}
+	r.activationOrder = append(r.activationOrder, name)
+}
+
+func (r *Registry) pruneActivationOrderLocked() {
+	kept := r.activationOrder[:0]
+	for _, name := range r.activationOrder {
+		if r.active[name] {
+			kept = append(kept, name)
+		}
+	}
+	r.activationOrder = kept
+}
+
+func (r *Registry) touchGroupLocked(t Tool, turn int) {
+	if !t.Extended || t.Group == "" {
+		return
+	}
+	if r.groupLastUsed == nil {
+		r.groupLastUsed = make(map[string]int)
+	}
+	g := strings.ToLower(t.Group)
+	if turn >= r.groupLastUsed[g] {
+		r.groupLastUsed[g] = turn
+	}
+}
+
+func (r *Registry) pruneUnusedGroupTrackingLocked() {
+	if len(r.groupLastUsed) == 0 {
+		return
+	}
+	stillActive := map[string]bool{}
+	for name, active := range r.active {
+		if !active {
+			continue
+		}
+		if t, ok := r.tools[name]; ok && t.Extended && t.Group != "" {
+			stillActive[strings.ToLower(t.Group)] = true
+		}
+	}
+	for g := range r.groupLastUsed {
+		if !stillActive[g] {
+			delete(r.groupLastUsed, g)
+		}
+	}
+}
+
+func (r *Registry) groupsForToolsLocked(names []string) []string {
+	seen := map[string]bool{}
+	for _, name := range names {
+		if t, ok := r.tools[name]; ok && t.Group != "" {
+			seen[t.Group] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for g := range seen {
+		out = append(out, g)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// resolveDependenciesLocked transitively activates prerequisites in Requires for all active tools.
+func (r *Registry) resolveDependenciesLocked() []string {
+	var depActivated []string
+	changed := true
+	for changed {
+		changed = false
+		var wave []string
 		for name, active := range r.active {
 			if !active {
 				continue
@@ -586,11 +1003,21 @@ func (r *Registry) resolveDependenciesLocked() {
 			for _, req := range t.Requires {
 				if _, exists := r.tools[req]; exists && !r.active[req] {
 					r.active[req] = true
+					wave = append(wave, req)
 					changed = true
 				}
 			}
 		}
+		sort.Strings(wave)
+		for _, req := range wave {
+			if t, ok := r.tools[req]; ok && t.Extended {
+				r.appendActivationOrderLocked(req)
+				r.touchGroupLocked(t, r.currentTurn)
+			}
+			depActivated = append(depActivated, req)
+		}
 	}
+	return depActivated
 }
 
 // Schemas returns the tool schemas to offer a model, sorted by name so a
@@ -617,16 +1044,17 @@ func (r *Registry) CoreReadOnlySchemas() []llm.ToolSchema {
 	return r.coreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly && t.ReadOnly })
 }
 
-// ActiveSchemas returns schemas of all active tools when dynamic mode is on,
-// or all non-DynamicOnly schemas when dynamic mode is off, sorted
-// deterministically by name.
+// ActiveSchemas returns schemas of all active tools when dynamic mode is on
+// (bootstrap tools first in sorted order, followed by dynamically activated
+// tools in activation order for prompt-cache prefix stability), or all offered
+// (non-DynamicOnly) schemas, sorted by name, when dynamic mode is off.
 func (r *Registry) ActiveSchemas() []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if !r.dynamicMode {
 		return r.schemasLocked(func(t Tool) bool { return !t.DynamicOnly })
 	}
-	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] })
+	return r.activeSchemasLocked(func(t Tool) bool { return true })
 }
 
 // ActiveCoreSchemas returns core active schemas, omitting DynamicOnly tools and
@@ -637,7 +1065,7 @@ func (r *Registry) ActiveCoreSchemas() []llm.ToolSchema {
 	if !r.dynamicMode {
 		return r.coreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly })
 	}
-	return r.coreSchemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended && !t.DynamicOnly })
+	return r.activeCoreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly })
 }
 
 // ActiveReadOnlySchemas returns read-only active schemas.
@@ -647,7 +1075,7 @@ func (r *Registry) ActiveReadOnlySchemas() []llm.ToolSchema {
 	if !r.dynamicMode {
 		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly && !t.DynamicOnly })
 	}
-	return r.schemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && t.ReadOnly })
+	return r.activeSchemasLocked(func(t Tool) bool { return t.ReadOnly })
 }
 
 // ActiveCoreReadOnlySchemas returns core read-only active schemas, omitting
@@ -659,13 +1087,20 @@ func (r *Registry) ActiveCoreReadOnlySchemas() []llm.ToolSchema {
 	if !r.dynamicMode {
 		return r.coreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly && t.ReadOnly })
 	}
-	return r.coreSchemasLocked(func(t Tool) bool { return r.active[t.Schema.Name] && !t.Extended && !t.DynamicOnly && t.ReadOnly })
+	return r.activeCoreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly && t.ReadOnly })
+}
+
+func (r *Registry) allowInProfileLocked(t Tool) bool {
+	if r.profile == ProfileFull && t.Discovery {
+		return false
+	}
+	return true
 }
 
 func (r *Registry) schemasLocked(filter func(Tool) bool) []llm.ToolSchema {
 	out := make([]llm.ToolSchema, 0, len(r.tools))
 	for _, t := range r.tools {
-		if filter(t) {
+		if r.allowInProfileLocked(t) && filter(t) {
 			out = append(out, t.Schema)
 		}
 	}
@@ -678,11 +1113,24 @@ func (r *Registry) schemasLocked(filter func(Tool) bool) []llm.ToolSchema {
 // the batchable tools that pass filter (omitting Extended lookups that
 // CoreToolsOnly hides and refuses).
 func (r *Registry) coreSchemasLocked(filter func(Tool) bool) []llm.ToolSchema {
-	out := r.schemasLocked(filter)
+	return r.projectContainersLocked(r.schemasLocked(filter), filter)
+}
+
+// activeCoreSchemasLocked is the dynamic-mode counterpart of coreSchemasLocked:
+// only active tools that pass filter are emitted (in activeSchemasLocked order)
+// and the container descriptions list only those batchable tools.
+func (r *Registry) activeCoreSchemasLocked(filter func(Tool) bool) []llm.ToolSchema {
+	active := func(t Tool) bool { return r.active[t.Schema.Name] && filter(t) }
+	return r.projectContainersLocked(r.activeSchemasLocked(filter), active)
+}
+
+// projectContainersLocked rewrites the devcouncil_batch and devcouncil_script
+// descriptions in out so they advertise only the batchable tools that pass filter.
+func (r *Registry) projectContainersLocked(out []llm.ToolSchema, filter func(Tool) bool) []llm.ToolSchema {
 	var batchable []string
 	hasContainer := false
 	for _, t := range r.tools {
-		if !filter(t) {
+		if !filter(t) || !r.allowInProfileLocked(t) {
 			continue
 		}
 		if t.Batchable {
@@ -702,6 +1150,62 @@ func (r *Registry) coreSchemasLocked(filter func(Tool) bool) []llm.ToolSchema {
 		case ScriptToolName:
 			out[i].Description = scriptToolDescription(batchable...)
 		}
+	}
+	return out
+}
+
+// activeSchemasLocked emits bootstrap (!Extended) active tools first in sorted
+// order, followed by dynamically activated extended tools in activation order,
+// so activating a new tool appends to the schema list rather than reshuffling
+// earlier definitions.
+func (r *Registry) activeSchemasLocked(filter func(Tool) bool) []llm.ToolSchema {
+	var bootstrap []llm.ToolSchema
+	for name, active := range r.active {
+		if !active {
+			continue
+		}
+		t, ok := r.tools[name]
+		if !ok || t.Extended || !r.allowInProfileLocked(t) || !filter(t) {
+			continue
+		}
+		bootstrap = append(bootstrap, t.Schema)
+	}
+	sort.Slice(bootstrap, func(i, j int) bool { return bootstrap[i].Name < bootstrap[j].Name })
+
+	out := make([]llm.ToolSchema, 0, len(bootstrap)+len(r.activationOrder))
+	out = append(out, bootstrap...)
+
+	emitted := make(map[string]bool, len(bootstrap)+len(r.activationOrder))
+	for _, s := range bootstrap {
+		emitted[s.Name] = true
+	}
+	for _, name := range r.activationOrder {
+		if !r.active[name] || emitted[name] {
+			continue
+		}
+		t, ok := r.tools[name]
+		if !ok || !r.allowInProfileLocked(t) || !filter(t) {
+			continue
+		}
+		out = append(out, t.Schema)
+		emitted[name] = true
+	}
+
+	// Defensive fallback for any active extended tool not recorded in activationOrder.
+	var rest []llm.ToolSchema
+	for name, active := range r.active {
+		if !active || emitted[name] {
+			continue
+		}
+		t, ok := r.tools[name]
+		if !ok || !r.allowInProfileLocked(t) || !filter(t) {
+			continue
+		}
+		rest = append(rest, t.Schema)
+	}
+	if len(rest) > 0 {
+		sort.Slice(rest, func(i, j int) bool { return rest[i].Name < rest[j].Name })
+		out = append(out, rest...)
 	}
 	return out
 }
@@ -754,7 +1258,7 @@ func (r *Registry) ActiveGroups() []string {
 
 	seen := map[string]bool{}
 	for name, t := range r.tools {
-		if t.Group == "" {
+		if t.Group == "" || !r.allowInProfileLocked(t) {
 			continue
 		}
 		if r.dynamicMode && !r.active[name] {
@@ -820,6 +1324,9 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 		tools:            make(map[string]Tool, len(r.tools)),
 		active:           make(map[string]bool, len(r.active)),
 		dynamicMode:      r.dynamicMode,
+		profile:          r.profile,
+		currentTurn:      r.currentTurn,
+		groupLastUsed:    make(map[string]int, len(r.groupLastUsed)),
 		bus:              r.bus,
 		outputCapEnabled: r.outputCapEnabled,
 		scrub:            r.scrub,
@@ -833,6 +1340,14 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 		}
 	}
 	out.rebuildContainersLocked()
+	for _, name := range r.activationOrder {
+		if _, ok := out.tools[name]; ok && out.active[name] {
+			out.activationOrder = append(out.activationOrder, name)
+		}
+	}
+	for g, turn := range r.groupLastUsed {
+		out.groupLastUsed[g] = turn
+	}
 	return out
 }
 
@@ -872,6 +1387,7 @@ func (r *Registry) CloneEmpty() *Registry {
 	return &Registry{
 		tools:            make(map[string]Tool, len(r.tools)),
 		active:           make(map[string]bool, len(r.active)),
+		groupLastUsed:    make(map[string]int),
 		bus:              r.bus,
 		outputCapEnabled: r.outputCapEnabled,
 		scrub:            r.scrub,
@@ -907,22 +1423,38 @@ func (r *Registry) CopyModeFrom(src *Registry) {
 	}
 	src.mu.RLock()
 	dyn := src.dynamicMode
+	profile := src.profile
+	turn := src.currentTurn
 	active := make(map[string]bool, len(src.active))
 	for k, v := range src.active {
 		if v {
 			active[k] = true
 		}
 	}
+	order := slices.Clone(src.activationOrder)
+	lastUsed := make(map[string]int, len(src.groupLastUsed))
+	for g, u := range src.groupLastUsed {
+		lastUsed[g] = u
+	}
 	src.mu.RUnlock()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.dynamicMode = dyn
+	r.profile = profile
+	r.currentTurn = turn
+	r.groupLastUsed = lastUsed
 	if dyn {
 		r.active = make(map[string]bool, len(active))
 		for k := range active {
 			if _, ok := r.tools[k]; ok {
 				r.active[k] = true
+			}
+		}
+		r.activationOrder = nil
+		for _, k := range order {
+			if r.active[k] {
+				r.activationOrder = append(r.activationOrder, k)
 			}
 		}
 		r.resolveDependenciesLocked()
@@ -1168,6 +1700,11 @@ func (r *Registry) dispatch(ctx context.Context, call Call) Result {
 	if !isActive {
 		return Errorf("%s", inactiveMessage(tool))
 	}
+	if tool.Extended && tool.Group != "" {
+		r.mu.Lock()
+		r.touchGroupLocked(tool, r.currentTurn)
+		r.mu.Unlock()
+	}
 	if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
 		return *invalid
 	}
@@ -1307,6 +1844,7 @@ func ScriptTool(callable ...string) Tool {
 			}
 			return errRes
 		},
+		Extended: true,
 		Handler: func(context.Context, Call) Result {
 			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran; call the tools one at a time", ScriptToolName)
 		},
@@ -1372,12 +1910,13 @@ func (r *Registry) Batchable(name string) bool {
 	return ok && t.Batchable
 }
 
-// SearchToolName is the tool a model calls to search registered tools in dynamic mode.
-const SearchToolName = "devcouncil_search_tools"
-
-// ActivateToolName is the tool a model calls to activate others in dynamic mode.
-// The inactive-tool message names it, so the name has one owner here.
-const ActivateToolName = "devcouncil_activate_tools"
+// SearchToolName and ActivateToolName are the discovery tools a model calls to
+// search and activate extended tools in dynamic mode. The inactive-tool message
+// names ActivateToolName, so the names have one owner here.
+const (
+	SearchToolName   = "devcouncil_search_tools"
+	ActivateToolName = "devcouncil_activate_tools"
+)
 
 func inactiveMessage(tool Tool) string {
 	return fmt.Sprintf("tool %q (group %q) is registered but not currently active in context; call %s with {\"tools\": [%q]} to activate it",

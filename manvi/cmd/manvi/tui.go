@@ -582,6 +582,12 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 // Two gates are two ledgers and two navigation indexes, and nothing in the
 // running system ever prints which of them answered.
 func newSessionState(reg *flags.Registry, id, storeID string, approver ui.Approver) (*tuiSession, error) {
+	return newSessionStateWithLog(reg, id, storeID, newSessionLog(), approver)
+}
+
+// newSessionStateWithLog builds one session's harness state backed by log,
+// replaying any recorded tool activations when resuming an existing session.
+func newSessionStateWithLog(reg *flags.Registry, id, storeID string, log *session.Log, approver ui.Approver) (*tuiSession, error) {
 	// The session's own approval seam is attached to its tools, so a blocked
 	// write escalates to this session's card rather than to whichever one
 	// happens to be on screen. The surface is the agent's: it carries the
@@ -590,9 +596,16 @@ func newSessionState(reg *flags.Registry, id, storeID string, approver ui.Approv
 	if err != nil {
 		return nil, err
 	}
+	if log == nil {
+		log = newSessionLog()
+	}
+	if log.Len() > 0 {
+		replayToolActivations(log, pipeline)
+	}
+	attachToolActivationLogger(log, pipeline)
 	return &tuiSession{
 		id: id, title: "session " + id, storeID: storeID,
-		log:    newSessionLog(),
+		log:    log,
 		gate:   native.Gate(),
 		native: native, pipeline: pipeline,
 		subMeter: &subAgentMeter{},
@@ -1453,6 +1466,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 // registry and whether the turn is narrowed to the core tools.
 func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID string, at attached) (string, *subAgentRunner, *tools.Registry, bool, error) {
 	coreOnly := coreToolsOnly(h.reg, at.provider.Name())
+	prepareSessionTools(h.reg, s.log, s.pipeline, at.provider.Name())
 	subRunner, caps := harnessFor(s.pipeline)
 	surface := buildTurnSurface(s.pipeline, coreOnly, dynamicToolsEnabled(h.reg, at.provider.Name()), s.dynamicTools)
 	turnTools := surface.tools

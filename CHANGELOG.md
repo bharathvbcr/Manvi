@@ -37,6 +37,14 @@ under **Unreleased** in the same commit as the code.
 - `docs/04-visual-architecture-guide.html`: added WCAG 2.2 Level AAA (>= 7:1) high-contrast light and dark theme layers driven by `@media (prefers-contrast: more)` and a persistent header contrast toggle (`toggleContrast()` with `aria-pressed` and `localStorage` fallback), explicit accessible inline link styling, `@media (forced-colors: active)` support for Windows High Contrast Mode, and baseline Level AA contrast token fixes across default light and dark themes.
 - Sandbox network isolation (`manvi/sandbox`): unified egress mode resolution so zero-value `WorkspaceSpec` defaults fail-closed to `EgressDenyAll` on both macOS Seatbelt and Linux bubblewrap (requiring explicit `EgressOpen` for unrestricted networking), kept `--unshare-net` enabled for Linux `EgressAllowlist`, added host credential-broker Unix socket masking (`/run/user/<uid>`, `/run/dbus`, `/var/run/docker.sock`, `/run/docker.sock`), added an unprivileged Linux network-namespace loopback TCP-to-Unix proxy bridge (`WrapArgvWithNetnsBridge`, `StartLoopbackBridge`), and added an in-process Go HTTP/CONNECT egress proxy (`StartEgressProxy`) enforcing `AllowedDomains`, `DenyRawIPs`, DNS-before-dial SSRF/cloud-metadata checks, header/concurrency/timeout guardrails, and leak-free session cleanup.
 - `ui.Event.CallID` (`call_id,omitempty`): `ui.Project` now carries tool call IDs from `ToolCall`, `ToolResult`, `PolicyDenied`, and `PolicyQualified` session records so the TUI and NDJSON consumers can correlate interleaved parent and subagent tool calls deterministically by `(Agent, CallID)` while falling back to same-agent positional pairing when `call_id` is absent.
+- Provider-adaptive tool profiles with prompt-cache stability: added operator-scoped `harness.tool_profile` (`minimal`, `standard`, `full`, defaulting to `minimal` for all providers; `harness.dynamic_tools` and `llm.local.dynamic_tools` remain backward-compatible aliases) and `harness.tool_idle_turns` (default `6`, `0` disables eviction). `tools.Registry.SyncToolProfile` preserves active tools across turns and mid-session switches, omits `devcouncil_search_tools` and `devcouncil_activate_tools` under `full`, emits `ActiveSchemas()` with sorted bootstrap tools followed by dynamically activated tools in activation order for KV-cache prefix stability, persists and replays `tool/activated` and `tool/deactivated` events in session logs, and evicts idle extended tool groups at turn boundaries. Classified `devcouncil_git_*` (`git` group) and `devcouncil_dev_inspect` (`dev` group) as extended tools and fixed the initial active predicate to `!t.Extended`.
+- `devcouncil_code_extended` Extended tool in `tools.GroupNav` carrying the 9 specialized CLI-backed devmap operations (`blast`, `suspects`, `skeleton`, `literals`, `doc_drift`, `routes`, `api_impact`, `cypher`, `preview`), shrinking core `devcouncil_code` to the 5 `devmap.Client.Advanced` kinds and 6 parameters.
+- `tools.GroupWork` (`"work"`) tool group decoupling the 6 `work_*` board tools from `tools.GroupTask`.
+- Short-lived verification report cache in `manvi/devcouncil` (keyed by active lease token, git revision, and working-tree diff digest, invalidated immediately on mutating calls and lease changes) so `devcouncil_get_gaps` and `devcouncil_get_next_actions` reuse `devcouncil_verify_task` reports.
+- Probe caching for `devcouncil_dev_inspect` (`resolveDevCLI` / `isGoDevCouncilBinary`) keyed by `MANVI_DEVCOUNCIL_BINARY`, resolved path, file size, and modification time, and moved `devcouncil_dev_inspect` from `tools.GroupCore` to `tools.GroupTask`.
+- Unified `agents.InstanceManager` tracking, cancellation, and inbox messaging for `devcouncil_spawn_subagents` children alongside `devcouncil_invoke_subagent`.
+- Legacy guidance in `devcouncil_search_tools` descriptions for `devcouncil_spawn_subagents`, `devcouncil_graph_query`, `devcouncil_code_dead`, `devcouncil_graph_context`, `devcouncil_get_gaps`, and `devcouncil_get_next_actions`.
+
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
 
 ### Changed
@@ -164,6 +172,24 @@ under **Unreleased** in the same commit as the code.
   `agent.Loop` so a `devcouncil_read_file` result compacted before the model
   sees it is not marked as read in full for `devcouncil_write_file`'s overwrite
   guard.
+- `devcouncil_script` is now gated behind the opt-in operator switch
+  `harness.script_tool` (default `off`, operator scope) and marked `Extended: true`
+  so default turns and core-only profiles omit its schema; `harness.batch_tool=off`
+  continues to withhold it even when `harness.script_tool=on`.
+- MCP tool-name and server-name validation is now unified in `manvi/mcp` via
+  `ValidateServerName` and `ValidateToolName`. Slash-namespaced MCP and Open
+  Plugin tool names (such as `user-profile/update` and `org/repo/create_issue`,
+  matching SEP-986 and MCP 2025-11-25) are now accepted consistently across
+  `tools/list` discovery, Open Plugin manifest parsing, and `mcp_call_tool`
+  invocation, while empty slash segments, `..` path-traversal segments, control
+  characters, shell metacharacters, and `/` in server names remain rejected.
+- `mcp_call_tool`: split server-name and tool-name validation (`checkMCPServerName`
+  and `checkMCPToolName`) so slash-namespaced MCP and Open Plugin tool names
+  (such as `user-profile/update` and `org/repo/create_issue`) can be invoked and
+  evaluated against DevCouncil allowlist patterns (such as `mcp_call_tool srv/*`
+  or `mcp_call_tool srv/ns/*`), while continuing to reject `/` in `server_name`
+  and empty slash segments, `..` path-traversal segments, control characters,
+  and shell metacharacters in `tool_name`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
@@ -1148,6 +1174,9 @@ under **Unreleased** in the same commit as the code.
 - **Go 1.27.4 → 1.27.5, for GO-2026-7052, GO-2026-7051, GO-2026-7049, and
   GO-2026-7038.** `govulncheck` found four reachable standard-library
   vulnerabilities under go1.27.4 (three in `net/http` / HTTP/2 and one in
+- **Go 1.27.4 → 1.27.5, for GO-2026-7052, GO-2026-7051, GO-2026-7049, and
+  GO-2026-7038.** `govulncheck` found four reachable standard-library
+  vulnerabilities under go1.27.4 (`net/http/internal/http2`, `net/http`, and
   `encoding/json`), all fixed in go1.27.5. The `go` line in `manvi/go.mod` now
   names 1.27.5, and so do the docs and gate comments that quote it. CI and the
   release workflow follow `go.mod`.

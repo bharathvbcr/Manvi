@@ -287,6 +287,11 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	if notice := coreOnlyOverridesDynamicNotice(reg, provider.Name()); notice != "" {
 		_, _ = fmt.Fprintf(notes, "manvi: %s\n", notice)
 	}
+	profile := resolveToolProfile(reg, provider.Name())
+	pipeline.SyncToolProfile(profile)
+	replayToolActivations(log, pipeline)
+	attachToolActivationLogger(log, pipeline)
+	prepareSessionTools(reg, log, pipeline, provider.Name())
 	// Read once, under the lock, before either the prompt or the runner needs
 	// it. Two lookups would be two chances to see different state. Looked up on
 	// the base pipeline, which is the key rememberHarness recorded.

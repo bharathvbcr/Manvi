@@ -206,6 +206,7 @@ func (r *Registry) checkout(ctx context.Context, call tools.Call) tools.Result {
 	// was told about, and a child that took one and then died is exactly the
 	// case that has nobody left to tell it.
 	sess.adopt(lease.TaskID, lease.Token, identity)
+	r.invalidateVerifyCache()
 
 	// The token is deliberately absent from the payload: it is a credential,
 	// and the model does not need it to work. The harness holds it.
@@ -255,6 +256,7 @@ func (r *Registry) release(ctx context.Context, call tools.Call) tools.Result {
 		return unavailable("lease release", err)
 	}
 	sess.clear()
+	r.invalidateVerifyCache()
 	return ok(map[string]any{"released": released})
 }
 

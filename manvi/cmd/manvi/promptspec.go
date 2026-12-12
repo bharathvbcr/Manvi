@@ -71,6 +71,19 @@ func harnessFlagDefs() []flags.Def {
 			"secret-file denials under harness.exec_containment (for example a test fixture .env file). " +
 			"Paths outside the repository root are rejected. Operator scope: never read from the repository's config.yaml.",
 	}, {
+		Key: toolProfileKey, Kind: flags.KindEnum, Default: string(tools.ProfileMinimal),
+		Values:  []string{string(tools.ProfileMinimal), string(tools.ProfileStandard), string(tools.ProfileFull)},
+		Mutable: flags.HumanOnly,
+		Description: "Tool schema exposure profile for every provider: minimal starts in dynamic mode with " +
+			"bootstrap and discovery tools only; standard adds common everyday groups (git, nav) while " +
+			"keeping the rest on demand; full disables dynamic mode, exposes every tool up front, and " +
+			"omits discovery tools. Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: toolIdleTurnsKey, Kind: flags.KindInt, Default: "6", Mutable: flags.HumanOnly,
+		Description: "Number of consecutive user turns an activated extended tool group may go unused before " +
+			"being evicted at the next turn boundary (0 disables idle eviction). Operator scope: never read " +
+			"from the repository's config.yaml.",
+	}, {
 		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
 		Description: "Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, " +
 			"artifact and other extended tools are left out of every request. Takes precedence over " +
@@ -80,17 +93,22 @@ func harnessFlagDefs() []flags.Def {
 			"repository's config.yaml.",
 	}, {
 		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
-		Description: "Start every provider from the core tool set and let the model load the rest on demand with " +
-			"devcouncil_search_tools and devcouncil_activate_tools, instead of sending every schema each request. " +
-			"harness.core_tools_only (and llm.local.core_tools_only on the local provider) takes precedence " +
-			"over this setting and disables dynamic loading when enabled. " +
-			"llm.local.dynamic_tools does the same for the local provider alone (and defaults on there); either " +
-			"one turns it on. Operator scope: never read from the repository's config.yaml.",
+		Description: "Backward-compatible alias for harness.tool_profile: when harness.tool_profile is unset, " +
+			"true selects minimal (dynamic) and false selects full. llm.local.dynamic_tools acts as the " +
+			"local-provider alias. harness.core_tools_only (and llm.local.core_tools_only on the local provider) " +
+			"takes precedence over this setting and disables dynamic loading when enabled. " +
+			"Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
 		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set, drops the " +
 			"prompt's line about it, and with it the batching rule that harness.serial_lookups enforces. " +
+			"Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: scriptToolKey, Kind: flags.KindEnum, Default: scriptToolOff,
+		Values: []string{scriptToolOn, scriptToolOff}, Mutable: flags.HumanOnly,
+		Description: "Whether devcouncil_script is offered. Off by default; on registers the Starlark chaining " +
+			"tool when devcouncil_batch is not withheld (harness.batch_tool=off still withholds it). " +
 			"Operator scope: never read from the repository's config.yaml.",
 	}}...)
 }
@@ -182,17 +200,22 @@ const serialLookupsKey = "harness.serial_lookups"
 
 // The operator's switches over which tool schemas a turn offers. They apply to
 // every provider; the llm.local.* pair they sit beside names the local provider
-// only. All three change what the agent can reach, so they are operator scope.
+// only. All four change what the agent can reach, so they are operator scope.
 const (
+	toolProfileKey   = "harness.tool_profile"
+	toolIdleTurnsKey = "harness.tool_idle_turns"
 	coreToolsOnlyKey = "harness.core_tools_only"
 	dynamicToolsKey  = "harness.dynamic_tools"
 	batchToolKey     = "harness.batch_tool"
+	scriptToolKey    = "harness.script_tool"
 )
 
-// Values of batchToolKey.
+// Values of batchToolKey and scriptToolKey.
 const (
-	batchToolOn  = "on"
-	batchToolOff = "off"
+	batchToolOn   = "on"
+	batchToolOff  = "off"
+	scriptToolOn  = "on"
+	scriptToolOff = "off"
 )
 
 // batchToolWithheld reports whether the operator withheld devcouncil_batch. A
@@ -201,6 +224,13 @@ const (
 func batchToolWithheld(reg *flags.Registry) bool {
 	mode, _, err := reg.String(batchToolKey)
 	return err == nil && mode == batchToolOff
+}
+
+// scriptToolEnabled reports whether the operator opted in to devcouncil_script.
+// A registry that cannot answer, or one at the default, leaves it off.
+func scriptToolEnabled(reg *flags.Registry) bool {
+	mode, _, err := reg.String(scriptToolKey)
+	return err == nil && mode == scriptToolOn
 }
 
 // harnessBool reads one of the boolean switches above; an unreadable key is off.
@@ -454,7 +484,7 @@ func reservedPromptNames(reg *flags.Registry, opts PromptOptions) []string {
 	full.TaskToolsOffered, full.DynamicTools = true, true
 	full.ArtifactToolsOffered, full.SubagentToolsOffered = true, true
 	full.CodeMapAvailable, full.DocLookupAvailable = true, true
-	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupNav, tools.GroupSubagent,
+	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupWork, tools.GroupNav, tools.GroupSubagent,
 		tools.GroupMCP, tools.GroupArtifact, tools.GroupQuestion, tools.GroupWeb}
 	full.Areas = []repomap.AreaSummary{{Name: "area", Files: 1}}
 	full.Skills = prompt.Static(skillsSourceName, skillsSectionOrder, false, "x")

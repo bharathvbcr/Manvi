@@ -247,6 +247,7 @@ func wantData(t *testing.T, e Event, typ, contains string) {
 func TestMalformedObservabilityRecordsProjectToAnError(t *testing.T) {
 	for _, typ := range []session.Type{
 		session.StepEnd, session.VerifyReport, session.PromptAssembled,
+		session.ToolActivated, session.ToolDeactivated,
 		session.ToolResultCompacted, session.ContextOverflow,
 		session.MalformedToolCall, session.DecodingCompensated,
 	} {
