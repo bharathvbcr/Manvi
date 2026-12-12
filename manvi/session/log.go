@@ -990,11 +990,11 @@ func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error
 }
 
 // shapesHistory reports whether an event of this type is part of the history a
-// request replays: a message, a tool result, or the text a compaction puts in
-// the place of one.
+// request replays: a message, a tool result, the text a compaction puts in the
+// place of one, a wire frame, a wire notice, or a system prompt.
 func shapesHistory(t Type) bool {
 	switch t {
-	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted:
+	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted, WireFrame, WireNotice, SystemPrompt:
 		return true
 	default:
 		return false
