@@ -704,8 +704,8 @@ func TestSurveyRequestCountsByRuntime(t *testing.T) {
 		{
 			name:        "ollama",
 			wantRuntime: RuntimeOllama,
-			wantTotal:   modelCount + 2,
-			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/api/show": modelCount},
+			wantTotal:   2*modelCount + 2,
+			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/api/show": modelCount, "/api/ps": modelCount},
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/models":
@@ -727,8 +727,8 @@ func TestSurveyRequestCountsByRuntime(t *testing.T) {
 			},
 			check: func(t *testing.T, srv Server) {
 				for _, m := range srv.Models {
-					if m.ContextWindow != 262144 || m.Source != SourceOllama || !m.CapabilitiesKnown || !m.SupportsTools {
-						t.Errorf("model %s: dims = %+v, want 262144 from Ollama with tools", m.ID, m.Dimensions)
+					if !m.IsOllama || m.TrainingContextWindow != 262144 || m.ContextWindow != 32768 || m.Source != SourceDeclared || !m.CapabilitiesKnown || !m.SupportsTools {
+						t.Errorf("model %s: dims = %+v, want Ollama (training 262144, declared 32768) with tools", m.ID, m.Dimensions)
 					}
 				}
 			},
@@ -1102,8 +1102,8 @@ func TestOllamaModelWithEmptyCapabilitiesRemainsUsable(t *testing.T) {
 			if usable[0].CapabilitiesKnown {
 				t.Error("CapabilitiesKnown = true, want false when Ollama omits capabilities")
 			}
-			if usable[0].ContextWindow != 262144 || usable[0].Source != SourceOllama {
-				t.Errorf("dims = %+v, want discovered ContextWindow 262144 from %q", usable[0].Dimensions, SourceOllama)
+			if !usable[0].IsOllama || usable[0].TrainingContextWindow != 262144 || usable[0].ContextWindow != 32768 {
+				t.Errorf("dims = %+v, want Ollama with training window 262144 and declared runtime window 32768", usable[0].Dimensions)
 			}
 			if usable[0].Embedding() {
 				t.Error("Embedding() = true, want false when capabilities are unknown")

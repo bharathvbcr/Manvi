@@ -68,8 +68,11 @@ func TestContextWindowIsDiscoveredFromOllama(t *testing.T) {
 	if cap.ContextWindow != 32768 {
 		t.Fatalf("capability window = %d, want 32768", cap.ContextWindow)
 	}
-	if !cap.SupportsImages {
-		t.Error("the server declared vision and the capability does not")
+	if !dims.SupportsVision {
+		t.Error("the server declared vision and the dimensions do not")
+	}
+	if cap.SupportsImages {
+		t.Error("cap.SupportsImages = true; openaicompat does not encode images, so the capability stays false")
 	}
 
 	// When /api/show parameters declares num_ctx, that runtime window IS discovered.
@@ -738,8 +741,8 @@ func TestCachedRuntimeExpiresAfterDiscoveryTTL(t *testing.T) {
 	now = now.Add(time.Minute + time.Second)
 
 	d2 := a.Dimensions(context.Background(), "m2")
-	if d2.ContextWindow != 262144 || d2.Source != SourceOllama {
-		t.Fatalf("d2 = %+v, want 262144 from Ollama after DiscoveryTTL expiry", d2)
+	if !d2.IsOllama || d2.TrainingContextWindow != 262144 || d2.ContextWindow != 32768 || d2.Source != SourceDeclared {
+		t.Fatalf("d2 = %+v, want Ollama (training 262144, declared 32768 runtime) after DiscoveryTTL expiry", d2)
 	}
 }
 
@@ -760,8 +763,8 @@ func TestEmptyOllamaCapabilitiesPreserveToolsAndContextWindow(t *testing.T) {
 
 			a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
 			dims := a.Dimensions(context.Background(), model)
-			if dims.ContextWindow != 262144 || dims.Source != SourceOllama {
-				t.Fatalf("dims = %+v, want ContextWindow 262144 from %q", dims, SourceOllama)
+			if !dims.IsOllama || dims.TrainingContextWindow != 262144 || dims.ContextWindow != 32768 || dims.Source != SourceDeclared {
+				t.Fatalf("dims = %+v, want Ollama with training window 262144 and declared runtime window 32768", dims)
 			}
 			if dims.CapabilitiesKnown {
 				t.Fatalf("CapabilitiesKnown = true for %s capabilities; unknown metadata must not be treated as known", tc.name)
