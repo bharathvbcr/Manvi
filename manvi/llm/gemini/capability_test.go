@@ -149,6 +149,34 @@ func TestReplayabilityIsClaimedOnlyForTheSameModel(t *testing.T) {
 	}
 }
 
+func TestEveryModelHasValidPricesAndUnbilledRejections(t *testing.T) {
+	adapter := New("", nil)
+	if !adapter.AttemptGateSupported() {
+		t.Fatal("gemini.Adapter must support the transport attempt gate")
+	}
+	for _, model := range Models() {
+		p, ok := adapter.PriceOf(model)
+		if !ok {
+			t.Errorf("%s has no price entry", model)
+			continue
+		}
+		if err := p.Validate(); err != nil {
+			t.Errorf("%s has invalid prices: %v", model, err)
+		}
+	}
+	if _, ok := adapter.PriceOf("gemini-unknown"); ok {
+		t.Error("unknown model must not be priced")
+	}
+	for status, want := range map[int]bool{
+		400: true, 401: true, 402: true, 403: true, 404: true, 413: true, 429: true, 503: true,
+		500: false, 504: false,
+	} {
+		if got := adapter.RejectionUnbilled(status); got != want {
+			t.Errorf("RejectionUnbilled(%d) = %v, want %v", status, got, want)
+		}
+	}
+}
+
 // gemini-4-hydrogen is the model Vani triages with. Like 3.8-flash it must
 // carry its stated limits, or budget.Provider cannot bound a reservation.
 func TestGemini4HydrogenIsServedWithItsStatedLimits(t *testing.T) {

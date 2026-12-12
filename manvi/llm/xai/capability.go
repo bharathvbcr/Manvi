@@ -11,6 +11,7 @@ package xai
 
 import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 )
 
 // Name is the adapter's stable identifier, and therefore the provenance value
@@ -85,6 +86,28 @@ var catalogue = llm.Catalogue{
 		ContextWindow: 256_000,
 		SupportsTools: true, SupportsStreaming: true,
 	},
+}
+
+// prices are first-party xAI API rates in nano-USD per token ($1/MTok = 1000).
+var prices = map[string]budget.Prices{
+	"grok-4.6":                     flatPrice(3_000, 15_000, 750),
+	"grok-4.5":                     flatPrice(3_000, 15_000, 750),
+	"grok-4.3":                     flatPrice(3_000, 15_000, 750),
+	"grok-4.20-0309-reasoning":     flatPrice(3_000, 15_000, 750),
+	"grok-4.20-0309-non-reasoning": flatPrice(3_000, 15_000, 750),
+	"grok-build-0.1":               flatPrice(2_000, 10_000, 500),
+}
+
+func flatPrice(input, output, cacheRead int64) budget.Prices {
+	return budget.Prices{
+		Rates: budget.Rates{Input: input, Output: output, CacheWrite: input, CacheRead: cacheRead},
+	}
+}
+
+// PriceOf returns what an xAI model costs, for budget metering.
+func PriceOf(model string) (budget.Prices, bool) {
+	p, ok := prices[model]
+	return p, ok
 }
 
 // Capability returns the descriptor for a model, or false when this adapter

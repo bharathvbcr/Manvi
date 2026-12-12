@@ -63,6 +63,20 @@ func (a *Adapter) Name() string { return Name }
 // Capability describes a model this adapter serves.
 func (a *Adapter) Capability(model string) (llm.Capability, bool) { return Capability(model) }
 
+// PriceOf answers budget.Pricer.
+func (a *Adapter) PriceOf(model string) (budget.Prices, bool) { return PriceOf(model) }
+
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. 500 and 504
+// are excluded because they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 429, 503:
+		return true
+	}
+	return false
+}
+
 type wireRequest struct {
 	Model             string       `json:"model"`
 	Input             []wireInput  `json:"input"`

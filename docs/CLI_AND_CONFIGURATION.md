@@ -31,7 +31,7 @@ This document provides a complete reference for MANVI's command-line interface, 
 | **Provider Detection** | `manvi providers` | List supported LLM providers and detect present API keys/credentials in environment. |
 | **Sub-agent Roles** | `manvi agents` | Show each sub-agent role, the tier it runs on, and the model that tier resolves to for the default provider (role → tier → model). |
 | **Tier Profile** | `manvi tiers` | Print the model and effort each tier runs at — `advisor`, `main`, `heavy`, `lite`, `basic` — the setting and layer each value came from, and the effort ceiling each tier inherits. Runs the same check a session runs at startup, prints the table either way, and exits 1 on a profile a session would refuse. See [Tier profile](#tier-profile). |
-| **Anthropic Spend** | `manvi budget` | Show Anthropic spend (settled, retained, in flight, remaining) against `MANVI_ANTHROPIC_BUDGET_USD`. With that variable set, every Anthropic request from any project or session draws on one ledger, and a request whose worst-case cost would pass the limit is refused before it is sent. The ledger defaults to `<user config dir>/manvi/budget/anthropic.json`; set `MANVI_ANTHROPIC_BUDGET_LEDGER` to an absolute path to move it. Managed Claude agents started by `manvi serve` never inherit `ANTHROPIC_API_KEY`, cap or no cap (see [Child processes](#child-processes)), so spend they could make on it never bypasses the ledger. `manvi budget reconcile` moves attempts left in flight by an exited process into retained spend (still counted against the limit); every reservation does the same before it is admitted. |
+| **Hosted Spend** | `manvi budget` | Show hosted provider spend (settled, retained, in flight, daily, per-run, and per-provider totals) against `MANVI_BUDGET_DAILY_USD`, `MANVI_BUDGET_RUN_USD`, and `MANVI_ANTHROPIC_BUDGET_USD`. With any spend cap set, every hosted request (`anthropic`, `gemini`, `xai`) from any project or session draws on one shared ledger, local models remain explicitly zero-cost, and a request whose worst-case cost would pass an active cap is refused before it is sent. The ledger defaults to `<user config dir>/manvi/budget/anthropic.json`; set `MANVI_BUDGET_LEDGER` (or legacy `MANVI_ANTHROPIC_BUDGET_LEDGER`) to an absolute path to move it. Managed Claude agents started by `manvi serve` never inherit `ANTHROPIC_API_KEY`, cap or no cap (see [Child processes](#child-processes)), so spend they could make on it never bypasses the ledger. `manvi budget reconcile` moves attempts left in flight by an exited process into retained spend (still counted against the limit); every reservation does the same before it is admitted. |
 | **Event Wire Watcher** | `manvi watch [--json]` | Stream the typed `ui.Event` wire to terminal or emit raw NDJSON lines for CI pipelines. |
 | **Session Reflection** | `manvi reflect --session ID [--library NAME]` | Build an evidence packet from one session log (verify reports, prompt assembly and dropped sections, per-step usage, outcome counters; never message text or the checkpoint critic verdict) and run the read-only `reflector` role on it. The answer is read strictly: `<edits>` rows each attributed `helped`, `hurt`, `no observed effect` or `confounded`, then one `<experience>` (cue, lesson, evidence, confidence) or the line `NO_ENTRY`. An accepted lesson is stored as Markdown under `.devcouncil/artifacts/lessons/<library>/`; `NO_ENTRY` stores nothing; anything unreadable is refused, nothing is stored, the reason is printed and the status is 1. Lessons are never injected into a prompt: a person promotes them. |
 | **Code Graph Build** | `manvi map build` | Index repository symbols and AST relationships into `.devcouncil/code_graph.json`. |
@@ -152,7 +152,7 @@ Safety-critical and `startup` are separate properties. Most safety flags — `ha
 
 ## Operator-scope settings
 
-Four values are read from the process environment and from nowhere else. All four are
+Seven values are read from the process environment and from nowhere else. All seven are
 deliberately absent from the settings table below, because settings load from
 `.devcouncil/config.yaml` — a file inside the repository, protected by a rung
 that a relaxed posture switches off. A value the agent can write into the
@@ -162,8 +162,11 @@ repository is not a value that can authorise anything.
 |---|---|
 | `MANVI_VERIFY_COMMAND` | The command the end-of-turn check runs over a mutating turn's changes. Unset means the built-in path-scoped gates run alone, and no test runs. Either way, when the code index is available the check also *selects* the tests the changed files reach and reports them as "selected, not run" (up to 20 names plus the total, with the index generation and whether it is stale); if the index cannot answer, the report says the selection did not run. Selection never executes a test and never changes the verdict. |
 | `MANVI_FETCH_HOSTS` | Comma- or space-separated hosts `devcouncil_fetch_url` may reach. **Unset means no outbound network access, and the tool is not offered at all.** |
-| `MANVI_ANTHROPIC_BUDGET_USD` | Account-wide Anthropic spend cap in dollars (`200`, `49.50`). Unset means unmetered. A value that is set but unusable stops the Anthropic provider from starting. |
-| `MANVI_ANTHROPIC_BUDGET_LEDGER` | Absolute path of the shared ledger. Unset means `<user config dir>/manvi/budget/anthropic.json`. The ledger is per machine: attempts whose process has exited are reclaimed by pid. |
+| `MANVI_BUDGET_DAILY_USD` | Shared UTC-daily spend cap in dollars (`25`, `49.50`) across all hosted providers (`anthropic`, `gemini`, `xai`). Unset means no daily cap. A value that is set but unusable stops hosted providers from starting. |
+| `MANVI_BUDGET_RUN_USD` | Per-run (process) spend cap in dollars (`5`, `12.50`) across all hosted providers (`anthropic`, `gemini`, `xai`). Unset means no per-run cap. A value that is set but unusable stops hosted providers from starting. |
+| `MANVI_BUDGET_LEDGER` | Absolute path of the shared multi-provider spend ledger. Takes precedence over `MANVI_ANTHROPIC_BUDGET_LEDGER`. Unset means `<user config dir>/manvi/budget/anthropic.json`. The ledger is per machine: attempts whose process has exited are reclaimed by pid. |
+| `MANVI_ANTHROPIC_BUDGET_USD` | Backward-compatible alias for an account-wide cumulative lifetime spend cap in dollars (`200`, `49.50`) across all hosted providers (`anthropic`, `gemini`, `xai`). Unset means no lifetime cap. A value that is set but unusable stops hosted providers from starting. |
+| `MANVI_ANTHROPIC_BUDGET_LEDGER` | Backward-compatible alias for `MANVI_BUDGET_LEDGER` when `MANVI_BUDGET_LEDGER` is unset. Must be an absolute path. |
 
 ```bash
 MANVI_VERIFY_COMMAND="go test ./..." \
@@ -501,7 +504,8 @@ TUI session refuses its first prompt when it attaches the provider, naming the
 tier and the setting to change, when any tier:
 
 - names a model the provider's catalogue does not serve;
-- names a model with no price while `MANVI_ANTHROPIC_BUDGET_USD` caps spend,
+- names a model with no price while a spend cap (`MANVI_BUDGET_DAILY_USD`,
+  `MANVI_BUDGET_RUN_USD`, or `MANVI_ANTHROPIC_BUDGET_USD`) is active,
   since the metered provider refuses a request it cannot price;
 - sets an effort its model cannot honour: an effort on a model that does not
   reason, or one outside the model's effort ladder.
@@ -547,10 +551,11 @@ not outages and never fail over. The re-run is reported on the child's result,
 both attempts' usage is counted, and it neither escalates nor fails over again.
 A role an operator pinned to a model does not fail over.
 
-**Spend cap.** `MANVI_ANTHROPIC_BUDGET_USD` meters anthropic only, including an
-anthropic provider a tier or member names. Children on `gemini`, `xai` or
-`local` are not metered by it, and `manvi run` says so at startup when the cap
-is set and the session builds one of them.
+**Spend cap.** Any active spend cap (`MANVI_BUDGET_DAILY_USD`,
+`MANVI_BUDGET_RUN_USD`, or `MANVI_ANTHROPIC_BUDGET_USD`) meters every hosted
+provider (`anthropic`, `gemini`, and `xai`), including hosted providers a tier
+or team member names, against the same shared ledger. Children on `local` are
+explicitly zero-cost and remain unblocked under active USD caps.
 
 **Team.** `llm.tier.roster` (`MANVI_LLM_TIER_ROSTER`, default empty) names the
 operator's team: comma-separated `name=tier:provider/model[@effort]` entries.

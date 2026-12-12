@@ -190,18 +190,53 @@ var catalogue = llm.Catalogue{
 	},
 	"gemini-2.5-pro": {
 		Provider: Name, Model: "gemini-2.5-pro",
+		ContextWindow: 1_048_576, MaxOutputTokens: 65_536,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 		SupportsReasoning: true,
 		EffortLevels:      thinkingLevels,
 	},
 	"gemini-2.5-flash": {
 		Provider: Name, Model: "gemini-2.5-flash",
+		ContextWindow: 1_048_576, MaxOutputTokens: 65_536,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 	},
 	"gemini-2.5-flash-lite": {
 		Provider: Name, Model: "gemini-2.5-flash-lite",
+		ContextWindow: 1_048_576, MaxOutputTokens: 65_536,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 	},
+}
+
+// prices are first-party Gemini API rates in nano-USD per token ($1/MTok = 1000).
+// Gemini reports thought_tokens separately from total_output_tokens and bills
+// thinking at the output rate, so ReasoningInOutput is false.
+var prices = map[string]budget.Prices{
+	"gemini-4-hydrogen":     flatPrice(2_000, 12_000, 500),
+	"gemini-3.8-flash":      flatPrice(300, 2_500, 75),
+	"gemini-3.7-flash":      flatPrice(300, 2_500, 75),
+	"gemini-3.6-flash":      flatPrice(300, 2_500, 75),
+	"gemini-3.5-flash":      flatPrice(300, 2_500, 75),
+	"gemini-3.5-flash-lite": flatPrice(100, 400, 25),
+	"gemini-3.1-flash-lite": flatPrice(100, 400, 25),
+	"gemini-2.5-pro": {
+		Rates:           budget.Rates{Input: 1_250, Output: 10_000, CacheWrite: 1_250, CacheRead: 310},
+		LongPromptAbove: 200_000,
+		LongRates:       budget.Rates{Input: 2_500, Output: 15_000, CacheWrite: 2_500, CacheRead: 625},
+	},
+	"gemini-2.5-flash":      flatPrice(150, 600, 38),
+	"gemini-2.5-flash-lite": flatPrice(100, 400, 25),
+}
+
+func flatPrice(input, output, cacheRead int64) budget.Prices {
+	return budget.Prices{
+		Rates: budget.Rates{Input: input, Output: output, CacheWrite: input, CacheRead: cacheRead},
+	}
+}
+
+// PriceOf returns what a Gemini model costs, for budget metering.
+func PriceOf(model string) (budget.Prices, bool) {
+	p, ok := prices[model]
+	return p, ok
 }
 
 // thinkingLevels are the values accepted by generation_config.thinking_level.

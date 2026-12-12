@@ -303,6 +303,16 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)), nil
 }
 
+// AttemptGateSupported declares that every chat-completions HTTP attempt,
+// retries included, goes through the shared transport admission gate: Stream's
+// only HTTP call is PostStream on a.client, which admits each attempt before
+// sending it.
+func (*Adapter) AttemptGateSupported() bool { return true }
+
+// AppliedMaxTokens answers budget.MaxTokensReporter: the output cap this
+// adapter will actually send on the wire.
+func (a *Adapter) AppliedMaxTokens(req llm.Request) int { return a.appliedMaxTokens(req) }
+
 // appliedMaxTokens is the bound this adapter will actually send. One owner, so
 // the number on the wire and the number reported back cannot drift.
 func (a *Adapter) appliedMaxTokens(req llm.Request) int {
