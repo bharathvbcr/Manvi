@@ -652,6 +652,9 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 			return childTurn{}, fmt.Errorf("sub-agent %q could not register isolated worktree tools: %w", req.Label, err)
 		}
 		reRooted.MergeMissingFrom(cfg.registry)
+		reRooted = reRooted.Subset(func(t tools.Tool) bool {
+			return cfg.registry.Has(t.Schema.Name)
+		})
 		reRooted.CopyModeFrom(cfg.registry)
 		baseRegistry = reRooted
 		cleanup = func() { _ = wtMap.Close() }

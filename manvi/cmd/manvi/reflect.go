@@ -297,7 +297,9 @@ func runReflector(ctx context.Context, notes io.Writer, reg *flags.Registry,
 		return "", nil, errors.New("reflect: this build has no sub-agent runner to run the reflector on")
 	}
 	meter := &subAgentMeter{}
-	cfg := env.subAgentConfig(reg, pipeline, native, meter, coreToolsOnly(reg, env.provider.Name()))
+	coreOnly := coreToolsOnly(reg, env.provider.Name())
+	surface := buildTurnSurface(pipeline, coreOnly, false, nil)
+	cfg := env.subAgentConfig(reg, surface.tools, native, meter, coreOnly)
 	cfg.sink = ui.SinkFunc(func(ui.Event) {})
 	runner.attach(cfg)
 

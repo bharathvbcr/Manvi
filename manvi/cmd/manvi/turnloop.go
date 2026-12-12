@@ -297,6 +297,51 @@ func assertInvariant(reg *flags.Registry) bool {
 	return err == nil && on
 }
 
+// turnSurface is the projected tool registry and effective dynamic mode for a
+// single turn.
+type turnSurface struct {
+	tools   *tools.Registry
+	dynamic bool
+}
+
+// buildTurnSurface projects a turn-scoped tool registry from base via
+// Registry.Subset so each turn owns its offered surface without mutating the
+// shared session registry.
+//
+// When coreOnly is true, the subset structurally excludes all Extended tools
+// and the discovery tools (devcouncil_search_tools, devcouncil_activate_tools),
+// leaves dynamic mode disabled, and rebuilds devcouncil_batch and
+// devcouncil_script descriptions from the remaining batchable tools.
+//
+// When coreOnly is false and dynamicRequested is true, dynamic mode is enabled
+// on the projected copy; if prevDynamic is non-nil and dynamic, its active
+// tools are copied forward so consecutive dynamic turns preserve activations.
+func buildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, prevDynamic *tools.Registry) turnSurface {
+	if base == nil {
+		return turnSurface{}
+	}
+	if coreOnly {
+		sub := base.Subset(func(t tools.Tool) bool {
+			return !t.Extended &&
+				t.Schema.Name != tools.SearchToolName &&
+				t.Schema.Name != tools.ActivateToolName
+		})
+		sub.SetDynamicMode(false)
+		return turnSurface{tools: sub, dynamic: false}
+	}
+	sub := base.Subset(func(tools.Tool) bool { return true })
+	if dynamicRequested {
+		if prevDynamic != nil && prevDynamic.IsDynamic() {
+			sub.CopyModeFrom(prevDynamic)
+		} else {
+			sub.EnableDynamic()
+		}
+		return turnSurface{tools: sub, dynamic: true}
+	}
+	sub.SetDynamicMode(false)
+	return turnSurface{tools: sub, dynamic: false}
+}
+
 // dynamicToolsEnabled reports whether tools load on demand. The operator's
 // harness.dynamic_tools asks for it on any provider; llm.local.dynamic_tools
 // (default on) asks for it on the local provider alone. core_tools_only takes

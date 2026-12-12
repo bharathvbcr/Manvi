@@ -96,11 +96,8 @@ func codeMapAvailable(caps harnessCapability, pipeline *tools.Registry, dynamic,
 	if dynamic && !coreOnly {
 		// The group is Extended, so it is not offered at the start of a
 		// dynamic turn — but the model has search_tools and activate_tools and
-		// can fetch it, and tool-discovery tells it so. The capability is real;
-		// only its immediacy is not. Under core_tools_only, dynamic loading is
-		// disabled and extended navigation tools cannot be activated, so fall
-		// through to checking CoreSchemas().
-		return true
+		// can fetch it when it is present in this turn's registry.
+		return pipeline.Has(graphQueryTool)
 	}
 	// The profile the model is actually handed, not the registry behind it.
 	// core_tools_only narrows the offered schemas without touching the group
