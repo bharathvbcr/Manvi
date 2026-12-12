@@ -201,6 +201,7 @@ var contractErrorCodes = []string{
 	ErrNotServed,
 	ErrProviderAuth,
 	ErrRunEnded,
+	ErrSignatureInvalid,
 	ErrTooLarge,
 	ErrTurnInFlight,
 	ErrUnreachable,
