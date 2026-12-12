@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // IsolationPosture names the three ordered isolation tiers.
@@ -822,7 +821,7 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 	if m == nil {
 		m = policy.GoMatcher
 	}
-	realRoot, err := safefile.EvalSymlinks(root)
+	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolving %s: %w", root, err)
 	}
@@ -854,12 +853,8 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 			return rErr
 		}
 		rel = filepath.ToSlash(rel)
-		isLink, linkErr := safefile.IsDirEntryLinkOrReparsePoint(d)
-		if linkErr != nil {
-			return fmt.Errorf("inspecting %s: %w", path, linkErr)
-		}
 		switch {
-		case isLink:
+		case d.Type()&fs.ModeSymlink != 0:
 			fileHit, mErr := matches(rel)
 			if mErr != nil {
 				return mErr
@@ -872,17 +867,11 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 				}
 			}
 			if !fileHit && !dirHit {
-				if d.IsDir() {
-					return fs.SkipDir
-				}
 				return nil
 			}
-			target, lErr := safefile.EvalSymlinks(path)
+			target, lErr := filepath.EvalSymlinks(path)
 			if lErr != nil {
-				deny(path, d.IsDir() || dirHit)
-				if d.IsDir() {
-					return fs.SkipDir
-				}
+				deny(path, false)
 				return nil //nolint:nilerr // dangling link is denied by name
 			}
 			info, sErr := os.Stat(target)
@@ -893,9 +882,6 @@ func FindSecretPaths(ctx context.Context, root string, m policy.Matcher) (files,
 				return nil
 			}
 			deny(target, info.IsDir())
-			if d.IsDir() {
-				return fs.SkipDir
-			}
 		case d.IsDir():
 			if rel == ".git/objects" {
 				return fs.SkipDir
