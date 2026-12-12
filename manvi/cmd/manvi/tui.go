@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -30,12 +31,55 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
+type tuiOptions struct {
+	prompt         string
+	resume         string
+	permissionMode string
+}
+
+func parseTUIArgs(args []string) (tuiOptions, error) {
+	if len(args) == 0 {
+		return tuiOptions{}, nil
+	}
+	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	prompt := fs.String("prompt", "", "initial prompt to submit once the TUI opens")
+	promptShort := fs.String("p", "", "short alias for --prompt")
+	resume := fs.String("resume", "", "resume a saved session by id or unique prefix")
+	permMode := fs.String("permission-mode", "", "permission mode hint (plan, ask, auto, full-access)")
+	mode := fs.String("mode", "", "alias for --permission-mode")
+	if err := fs.Parse(args); err != nil {
+		return tuiOptions{}, fmt.Errorf("manvi tui: %w", err)
+	}
+	p := strings.TrimSpace(*prompt)
+	if p == "" {
+		p = strings.TrimSpace(*promptShort)
+	}
+	if p == "" && fs.NArg() > 0 {
+		p = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	}
+	pm := strings.TrimSpace(*permMode)
+	if pm == "" {
+		pm = strings.TrimSpace(*mode)
+	}
+	return tuiOptions{
+		prompt:         p,
+		resume:         strings.TrimSpace(*resume),
+		permissionMode: pm,
+	}, nil
+}
+
 // runTUI starts the full-screen face.
 func runTUI(reg *flags.Registry, args []string) error {
+	opts, err := parseTUIArgs(args)
+	if err != nil {
+		return err
+	}
 	host := &harnessHost{
 		reg:          reg,
 		sessions:     map[string]*tuiSession{},
 		firstSession: make(chan string, 1),
+		initialOpts:  opts,
 	}
 
 	// The credential backstop, armed before the first frame. `manvi run`,
@@ -85,6 +129,21 @@ func runTUI(reg *flags.Registry, args []string) error {
 		defer close(refreshDone)
 		host.refreshIndexInBackground(ctx)
 	}()
+
+	if opts.prompt != "" {
+		go func() {
+			select {
+			case sid := <-host.firstSession:
+				// Re-buffer for any other listener (e.g. background index refresh).
+				select {
+				case host.firstSession <- sid:
+				default:
+				}
+				_ = host.Submit(ctx, sid, opts.prompt)
+			case <-ctx.Done():
+			}
+		}()
+	}
 
 	runErr := runner.Run(ctx)
 
@@ -354,6 +413,8 @@ type harnessHost struct {
 	// do with. Buffered, and sent to once, so the send never blocks the UI.
 	firstSession chan string
 	announceOnce sync.Once
+	initialOpts  tuiOptions
+	resumedOnce  sync.Once
 
 	mu       sync.Mutex
 	sessions map[string]*tuiSession
@@ -500,13 +561,39 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	// Minted here rather than derived from the tab label, which is not a valid
 	// identifier and is reused by the next run's first tab. It is minted before
 	// the tool surface because the surface names its board audit trail by it.
-	storeID, err := session.NewID()
-	if err != nil {
-		return "", "", fmt.Errorf("this session could not be given a durable identifier: %w", err)
+	var (
+		storeID    string
+		resumedLog *session.Log
+		err        error
+	)
+	var resumeRef string
+	h.resumedOnce.Do(func() {
+		resumeRef = h.initialOpts.resume
+	})
+	if resumeRef != "" {
+		st := h.sessionStore()
+		resolvedID, loadErr := st.Resolve(resumeRef)
+		if loadErr != nil {
+			return "", "", fmt.Errorf("--resume %q: %w", resumeRef, loadErr)
+		}
+		loaded, _, loadErr := st.Load(resolvedID)
+		if loadErr != nil {
+			return "", "", fmt.Errorf("--resume %q: %w", resumeRef, loadErr)
+		}
+		storeID = resolvedID
+		resumedLog = loaded
+	} else {
+		storeID, err = session.NewID()
+		if err != nil {
+			return "", "", fmt.Errorf("this session could not be given a durable identifier: %w", err)
+		}
 	}
 	s, err := newSessionState(h.reg, id, storeID, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	if err != nil {
 		return "", "", err
+	}
+	if resumedLog != nil {
+		s.log = resumedLog
 	}
 
 	sink := h.sinkFor(id)

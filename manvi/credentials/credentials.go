@@ -459,6 +459,12 @@ func DefaultRequirements() []Requirement {
 			// going. A variable added here that names someone else's service
 			// must be added to that check too.
 		},
+		{
+			Provider: "bedrock",
+			EnvVars:  []string{"AWS_BEARER_TOKEN_BEDROCK", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"},
+			Doc:      "AWS credentials (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, AWS_BEARER_TOKEN_BEDROCK, or AWS_PROFILE) for Amazon Bedrock Runtime",
+			Optional: true,
+		},
 	}
 }
 

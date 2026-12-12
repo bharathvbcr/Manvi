@@ -62,6 +62,7 @@ Usage:
   manvi map rebuild                 Discard the index and rebuild it, when its analysis is in doubt
   manvi map status                  Report index freshness, areas, and how permissive the rule is
   manvi probe PROVIDER              Make one real request and check the live wire contract
+  manvi acp [--stdio]               Serve Manvi over the Open Agent Client Protocol (ACP v1)
   manvi serve [--posture P]         Serve the policy and local-LLM planes to a host over stdio
   manvi logo [--svg]                Print the mark, or emit it as SVG
   manvi logs [--path] [--tail N] [--json]  Where 'manvi serve' keeps its durable, redacted, 7-day log; print it
@@ -364,7 +365,7 @@ func run(out, notes io.Writer, args []string) error {
 	// answered here, before any of them runs, from their lines in the usage text.
 	if len(args) > 1 && helpRequested(args[1:]) {
 		switch args[0] {
-		case "run", "reflect", "serve", "use", "global", "flags":
+		case "run", "reflect", "serve", "acp", "use", "global", "flags":
 		case "tools":
 			// Its stdout is parsed by hosts, so anything but --json is refused
 			// with nothing written (TestAdvB25ToolsRefusesLookAlikeAndFormVariants);
@@ -505,8 +506,8 @@ func run(out, notes io.Writer, args []string) error {
 		}
 	}
 
-	if len(args) == 0 {
-		return runTUI(reg, nil)
+	if len(args) == 0 || isLeadingTUIFlag(args[0]) {
+		return runTUI(reg, args)
 	}
 
 	switch args[0] {
@@ -558,6 +559,8 @@ func run(out, notes io.Writer, args []string) error {
 		return mapCommand(out, reg, args[1:])
 	case "probe":
 		return probe(context.Background(), out, reg, args[1:])
+	case "acp":
+		return acpCommand(os.Stdin, out, notes, reg, args[1:])
 	case "serve":
 		return serveCommandNotes(out, notes, reg, args[1:])
 	case "logo":
@@ -613,14 +616,14 @@ func grepClient(root string) *dcgrep.Client {
 // until it is listed here, which fails toward a store that says it cannot open
 // rather than toward a file nobody asked to have changed.
 func preparesRepository(args []string) bool {
-	if len(args) == 0 {
-		return true // the bare command is the full-screen face
+	if len(args) == 0 || isLeadingTUIFlag(args[0]) {
+		return true // the bare command (or TUI flags) is the full-screen face
 	}
 	if len(args) > 1 && (args[1] == "-h" || args[1] == "--help") {
 		return false
 	}
 	switch args[0] {
-	case "tui", "run", "serve", "watch", "reflect":
+	case "tui", "run", "serve", "acp", "watch", "reflect":
 		return true
 	case "tool", "allow":
 		// Each needs an argument to do anything; without one it is a usage
@@ -705,11 +708,24 @@ var subcommandHelp = map[string]string{
 	"push":         "usage: manvi push\n\nPush the current branch to its configured upstream.",
 	"issues":       "usage: manvi issues\n\nReport open GitHub issues via gh, newest activity first.",
 	"watch":        "usage: manvi watch [--json]\n\nRender the event stream as a terminal face or NDJSON for CI.",
-	"tui":          "usage: manvi tui\n\nLaunch the full-screen interactive terminal face (same as running bare 'manvi').",
+	"tui":          "usage: manvi tui [--prompt TEXT] [--resume ID] [--permission-mode MODE]\n\nLaunch the full-screen interactive terminal face (same as running bare 'manvi').",
+	"acp":          "usage: manvi acp [--stdio] [--mode MODE] [--model ID]\n\nServe Manvi over the Open Agent Client Protocol (ACP v1) over stdio.",
 	"map":          "usage: manvi map status | build | rebuild\n\nInspect, build, or rebuild the repository code graph index.",
 	"probe":        "usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n\nMake one real live request to verify a provider's wire contract (anthropic, gemini, local, xai).",
 	"logo":         "usage: manvi logo [--svg]\n\nPrint the Fold M mark in the terminal, or emit it as SVG.",
 	"version":      "usage: manvi version [--json] [--check [--prerelease]]\n\nPrint build identity (version, revision, toolchain), or check GitHub releases for updates.",
+}
+
+// isLeadingTUIFlag reports whether the first argument is a TUI launch flag
+// (for example `manvi --prompt "..."` or `manvi --resume <id>`), so bare
+// invocations from Waylode terminals dispatch into the interactive TUI.
+func isLeadingTUIFlag(arg string) bool {
+	for _, prefix := range []string{"--prompt", "-p", "--resume", "--permission-mode", "--mode"} {
+		if arg == prefix || strings.HasPrefix(arg, prefix+"=") {
+			return true
+		}
+	}
+	return false
 }
 
 // takeYolo removes every --yolo from args and reports whether one was there.

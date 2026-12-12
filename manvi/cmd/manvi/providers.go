@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
@@ -88,6 +89,14 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		var adapterCredential func() (credentials.Secret, error)
 		cfg.BaseURL, adapterCredential = resolveLocalEndpoint(ctx, reg, cfg.BaseURL, resolve, notes, preferredModel)
 		return local.New(cfg, adapterCredential), nil
+	case bedrock.Name:
+		region, _, err := reg.String(bedrockRegionKey)
+		if err != nil || strings.TrimSpace(region) == "" {
+			region = bedrock.DefaultRegion
+		}
+		return bedrock.New(bedrock.Config{
+			Region: strings.TrimSpace(region),
+		}, resolve), nil
 	default:
 		return nil, fmt.Errorf("unknown provider %q (%s)", name, strings.Join(providerNames(), ", "))
 	}
@@ -439,7 +448,7 @@ func knownProvider(name string) bool {
 
 // providerNames lists every provider this binary can construct.
 func providerNames() []string {
-	return []string{anthropic.Name, gemini.Name, local.Name, xai.Name}
+	return []string{anthropic.Name, bedrock.Name, gemini.Name, local.Name, xai.Name}
 }
 
 // probeModel names a model to send `manvi probe` at when the operator did not
@@ -452,6 +461,8 @@ func probeModel(name string) string {
 	switch name {
 	case anthropic.Name:
 		return "claude-haiku-5-5"
+	case bedrock.Name:
+		return bedrock.DefaultModel
 	case xai.Name:
 		return "grok-4.6"
 	case gemini.Name:
@@ -506,6 +517,12 @@ func resolveModelFor(ctx context.Context, name string, provider llm.Provider, re
 			return model, SourceTierMain, nil
 		}
 	}
+	if name == bedrock.Name {
+		if m, _, err := reg.String(bedrockModelKey); err == nil && strings.TrimSpace(m) != "" {
+			return strings.TrimSpace(m), ModelSource(bedrockModelKey), nil
+		}
+		return bedrock.DefaultModel, ModelSource(bedrockModelKey), nil
+	}
 	if name == local.Name {
 		if m, _, err := reg.String(flags.LLMLocalModel); err == nil && strings.TrimSpace(m) != "" {
 			return strings.TrimSpace(m), SourceSetting, nil
@@ -559,6 +576,8 @@ func modelsFor(ctx context.Context, name string, provider llm.Provider) []string
 	switch name {
 	case anthropic.Name:
 		models = anthropic.Models()
+	case bedrock.Name:
+		models = bedrock.Models()
 	case xai.Name:
 		models = xai.Models()
 	case gemini.Name:
