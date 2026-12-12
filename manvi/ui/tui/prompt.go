@@ -41,7 +41,7 @@ type Prompt struct {
 
 	// killRing holds text removed by delete-word / delete-line operations.
 	killRing []string
-	// undoStack holds previous buffer snapshots for Ctrl+Z / undo.
+	// undoStack holds previous buffer snapshots for undo.
 	undoStack []undoSnapshot
 	// pastes tracks the collapsed paste chips of the text being composed, and
 	// their original text. It lives for one composition: Clear (and so Submit)
