@@ -147,6 +147,10 @@
       "params": "ScanParams",
       "result": "ScanResult"
     },
+    "policy.bundle.verify_and_apply": {
+      "params": "PolicyBundleVerifyAndApplyParams",
+      "result": "PolicyBundleApplyResult"
+    },
     "policy.check.command": {
       "params": "CommandCheckParams",
       "result": "PolicyDecision"
@@ -472,6 +476,7 @@
     "harness.resolve": "reject",
     "hello": "ignore",
     "local.scan": "ignore",
+    "policy.bundle.verify_and_apply": "reject",
     "policy.check.command": "ignore",
     "policy.check.file": "ignore",
     "pr.cluster": "reject",
@@ -2445,6 +2450,94 @@
         }
       }
     },
+    "PolicyBundleApplyResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allowed_commands_count": {
+          "type": "integer",
+          "required": true
+        },
+        "applied": {
+          "type": "boolean",
+          "required": true
+        },
+        "bundle_id": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_name": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_version": {
+          "type": "string",
+          "required": true
+        },
+        "forbidden_changes_count": {
+          "type": "integer",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleVerifyAndApplyParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "bundle_json": {
+          "type": "string",
+          "required": true
+        },
+        "pinned_public_key_b64": {
+          "type": "string",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "signature_b64": {
+          "type": "string",
+          "required": true
+        },
+        "signed_payload": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
     "PolicyDecision": {
       "type": "object",
       "required": false,
@@ -2514,90 +2607,6 @@
           "type": "string",
           "required": false,
           "omitempty": true
-        }
-      }
-    },
-    "PolicyBundleApplyResult": {
-      "type": "object",
-      "required": false,
-      "fields": {
-        "allowed_commands_count": {
-          "type": "integer",
-          "required": true
-        },
-        "applied": {
-          "type": "boolean",
-          "required": true
-        },
-        "bundle_id": {
-          "type": "string",
-          "required": true
-        },
-        "bundle_name": {
-          "type": "string",
-          "required": true
-        },
-        "bundle_version": {
-          "type": "string",
-          "required": true
-        },
-        "forbidden_changes_count": {
-          "type": "integer",
-          "required": true
-        },
-        "sha256": {
-          "type": "string",
-          "required": true
-        },
-        "signer_device_id": {
-          "type": "string",
-          "required": false
-        },
-        "space_id": {
-          "type": "string",
-          "required": true
-        },
-        "version": {
-          "type": "integer",
-          "required": true
-        }
-      }
-    },
-    "PolicyBundleVerifyAndApplyParams": {
-      "type": "object",
-      "required": false,
-      "fields": {
-        "bundle_json": {
-          "type": "string",
-          "required": true
-        },
-        "pinned_public_key_b64": {
-          "type": "string",
-          "required": true
-        },
-        "sha256": {
-          "type": "string",
-          "required": false
-        },
-        "signature_b64": {
-          "type": "string",
-          "required": true
-        },
-        "signed_payload": {
-          "type": "string",
-          "required": false
-        },
-        "signer_device_id": {
-          "type": "string",
-          "required": false
-        },
-        "space_id": {
-          "type": "string",
-          "required": true
-        },
-        "version": {
-          "type": "integer",
-          "required": true
         }
       }
     },
