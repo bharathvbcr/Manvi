@@ -1403,6 +1403,12 @@ docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestP
 (( docs_ran == 8 )) || fail "the documentation contract ran only ${docs_ran} of 8 checks"
 printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire and the exit codes all agree with the code\n'
 
+step "Docs — host-plane wire examples and Go snippets match serve.Server"
+serve_docs_ran="$(gate_count_passes manvi '^--- PASS' ./serve/ -run 'TestServeHostPlaneDocWireExamplesReplayAndMatch|TestServeHostPlaneDocGoSnippetsCompile|TestServeHostPlaneDocHelloOpsMatchDefaultServer')" \
+  || fail "the host-plane documentation contract failed or did not run"
+(( serve_docs_ran == 3 )) || fail "the host-plane documentation contract ran only ${serve_docs_ran} of 3 checks"
+printf '    covered: SERVE_HOST_PLANE.md wire requests/responses replay against serve.Server, Go snippets compile, and hello.ops matches default serve\n'
+
 # The Go suite's mermaid check is structural: it knows the edge operators and
 # nothing else. Two diagrams shipped broken straight past it — a participant
 # named `Loop`, which Mermaid's lexer reads as its reserved `loop` keyword

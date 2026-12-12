@@ -99,6 +99,12 @@ case "$1" in
         for i in $(seq 1 $n); do echo "--- PASS: TestDoc$i"; done
         [ "\${GO_DOCS:-ok}" = fail ] && { echo "--- FAIL: TestDocX"; exit 1; }
         exit 0 ;;
+      *TestServeHostPlaneDoc*)
+        [ "\${GO_SERVE_DOCS:-ok}" = 127 ] && exit 127
+        n=3; [ "\${GO_SERVE_DOCS:-ok}" = few ] && n=1
+        for i in $(seq 1 $n); do echo "--- PASS: TestServeDoc$i"; done
+        [ "\${GO_SERVE_DOCS:-ok}" = fail ] && { echo "--- FAIL: TestServeDocX"; exit 1; }
+        exit 0 ;;
     esac
     exit 0 ;;
 esac

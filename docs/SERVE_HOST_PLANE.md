@@ -29,7 +29,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 | Operation (`op`) | Description |
 |---|---|
-| `hello` | Handshake reporting supported operations, server version, and capabilities. |
+| `hello` | Handshake negotiating the wire protocol version (`HelloParams`) and reporting supported operations, posture, policy flags, governance summary, per-op lane limits, and credential-withholding capabilities. |
 | `policy.check.file` | Evaluates a proposed file write or deletion against hard/soft policy rules without modifying the filesystem. |
 | `policy.check.command` | Evaluates a proposed shell command against the command gate and safety allowlists. |
 | `capability.probe` | Live-probes local endpoints to inspect tool calling, token budget, and context limits. A successful answer the server gave is reused by a repeat probe with identical parameters for up to the local adapter's discovery TTL (60 s, the freshness the harness itself accepts); a changed base URL or any other changed parameter probes afresh, and failures and declared-window fallbacks are never reused, so a retry after starting a server or pulling a model asks the server again. |
@@ -50,7 +50,14 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 **Request:**
 ```json
-{"id": "req-1", "op": "hello"}
+{
+  "id": "req-1",
+  "op": "hello",
+  "params": {
+    "protocol": 1,
+    "host": "my-host"
+  }
+}
 ```
 
 **Response:**
@@ -60,20 +67,121 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
   "ok": true,
   "result": {
     "protocol": 1,
-    "posture": "host",
+    "min_protocol": 1,
+    "max_protocol": 1,
     "ops": [
       "capability.probe",
       "chat.forget",
       "chat.prepare",
       "chat.settle",
+      "governance.status",
+      "harness.resolve",
       "hello",
       "local.scan",
+      "policy.bundle.verify_and_apply",
       "policy.check.command",
-      "policy.check.file"
+      "policy.check.file",
+      "serve.cancel"
+    ],
+    "posture": "host",
+    "hard_rules": true,
+    "hard_rules_origin": "default",
+    "allow_neighbors": false,
+    "allow_same_dir": false,
+    "command_allowlist_default": "demote",
+    "governance": {
+      "posture_tier": "dev",
+      "serve_posture": "host",
+      "strict_run": false,
+      "non_strict_reasons": [
+        "dev posture demotes scope rules"
+      ],
+      "weakened_flags": [],
+      "degraded_checks": [],
+      "active_grant_count": 0
+    },
+    "op_limits": {
+      "capability.probe": {
+        "lane": "local",
+        "deadline_ms": 630000
+      },
+      "chat.forget": {
+        "lane": "inline",
+        "deadline_ms": 0
+      },
+      "chat.prepare": {
+        "lane": "inline",
+        "deadline_ms": 0
+      },
+      "chat.settle": {
+        "lane": "inline",
+        "deadline_ms": 0
+      },
+      "governance.status": {
+        "lane": "inline",
+        "deadline_ms": 0
+      },
+      "harness.resolve": {
+        "lane": "module",
+        "deadline_ms": 120000
+      },
+      "hello": {
+        "lane": "inline",
+        "deadline_ms": 0
+      },
+      "local.scan": {
+        "lane": "local",
+        "deadline_ms": 45000
+      },
+      "policy.bundle.verify_and_apply": {
+        "lane": "inline",
+        "deadline_ms": 0
+      },
+      "policy.check.command": {
+        "lane": "inline",
+        "deadline_ms": 0
+      },
+      "policy.check.file": {
+        "lane": "inline",
+        "deadline_ms": 0
+      },
+      "serve.cancel": {
+        "lane": "inline",
+        "deadline_ms": 0
+      }
+    },
+    "withholds_provider_credentials": true,
+    "withheld_provider_env": [
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_API_KEY_FALLBACK",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_WORKSPACE_ID",
+      "ANTHROPIC_WORKSPACE_ID_FALLBACK",
+      "AWS_BEARER_TOKEN_BEDROCK",
+      "AWS_PROFILE",
+      "AWS_SECRET_ACCESS_KEY",
+      "GEMINI_API_KEY",
+      "GOOGLE_API_KEY",
+      "GROK_API_KEY",
+      "LOCAL_API_KEY",
+      "MANVI_LABS_SESSION_TOKEN",
+      "OPENAI_API_KEY",
+      "XAI_API_KEY"
     ]
   }
 }
 ```
+
+`params` (`HelloParams`) is required: `protocol` must be a positive integer
+compatible with the server's supported range (`min_protocol`..`max_protocol`);
+optional fields are `min_protocol`, `max_protocol`, `host` (diagnostic caller
+name), and `budget_authority`. In `result` (`HelloResult`), `op_limits` reports
+each served op's execution lane and server-side deadline (`deadline_ms: 0` for
+inline ops), and `withholds_provider_credentials` / `withheld_provider_env`
+advertise which provider credentials child processes never inherit. When
+optional modules are configured (such as `--workbench-db` or host budget RPC),
+`HelloResult` may also include `managed_providers`, `managed_capabilities`,
+`budget_rpc`, and `assist_caller_classes`.
 
 ### Embedding and customization
 
@@ -82,17 +190,20 @@ module. A module registers handlers through `Configure(*serve.Router)`.
 Registration is per server, collision checked, and frozen before any protocol
 input is read. `Register` adds a new operation; `Replace` must name an existing
 one, which prevents a misspelling from creating a parallel path. The `hello`
-operation is reserved and cannot be replaced.
+operation is reserved and cannot be replaced. Stock `manvi serve` binds no
+startup root: repository-scoped operations require an explicit canonical git
+worktree `root` (absolute, free of symlinks, returning `E_BAD_ROOT` otherwise).
 
 ```go
 devmapPool := serve.NewWarmDevmapPool(binary)
 defer func() { _ = devmapPool.Close() }()
 
 srv := serve.New(stdout, serve.Options{
-    HardRules: true,
-    Modules: []serve.Module{
-        hostModule,
-    },
+	HardRules:  true,
+	Subsystems: devmapPool.SubsystemsForRoot,
+	Modules: []serve.Module{
+		hostModule,
+	},
 })
 err := srv.Serve(ctx, stdin)
 ```
@@ -140,12 +251,17 @@ weakened setting on stderr.
 }
 ```
 
-`root` and `path` are required (`E_BAD_REQUEST` if either is missing). `scope`
-is optional: under the default `host` posture (`PostureHost`), omitting `scope`
-demotes taskless soft denials (`task.absent`) to `action: "allow"` with
-`demoted` set while still enforcing hard rules; supplying `scope` evaluates
-scope rules (`scope.unplanned`, `task.forbidden_change`, etc.) without
-demotion.
+`root` and `path` are required (`E_BAD_REQUEST` if either is missing); optional
+request fields are `op` (`create`, `modify`, `delete`, or `write`), `internal`,
+and `scope` (`HostScope`: `task_id`, `planned_files`, `forbidden_changes`,
+`worktree`, `allowed_commands`). Under the default `host` posture
+(`PostureHost`), omitting `scope` demotes taskless soft denials (`task.absent`)
+to `action: "allow"` with `demoted` set while still enforcing hard rules;
+supplying `scope` evaluates scope rules (`scope.unplanned`,
+`task.forbidden_change`, etc.) without demotion. Responses serialize
+`policy.Decision` wire fields: `action` (`allow`/`warn`/`deny`), `rule`,
+`severity` (`none`/`soft`/`warn`/`hard`), `reason`, `target`, and optional
+`task_id`, `degraded`, `demoted`, `grant_id`, `granted_by`, and `widened`.
 
 ---
 
@@ -182,12 +298,16 @@ demotion.
 }
 ```
 
-`root` is optional for plain commands and required only when the command
-contains a file redirection (omitting `root` on a redirecting command returns
-`E_BAD_REQUEST`). Under the default `host` posture (`PostureHost`), soft
-allowlist denials (`command.not_allowed`) are demoted to `action: "allow"` with
-`demoted` set unless `enforce_allowlist: true`, while hard command rules and
-redirection checks against a declared `scope` are enforced without demotion.
+`command` is required; optional request fields are `root`, `allowed_commands`
+(host allowlist in fnmatch form, combined with `scope.allowed_commands`),
+`scope` (`HostScope`), `enforce_allowlist`, and `secret_gate`. `root` is
+optional for plain commands and required when the command contains a file
+redirection (omitting `root` on a redirecting command returns `E_BAD_REQUEST`).
+Under the default `host` posture (`PostureHost`), soft allowlist denials
+(`command.not_allowed`) are demoted to `action: "allow"` with `demoted` set
+unless `enforce_allowlist: true`, while hard command rules and redirection
+checks against a declared `scope` are enforced without demotion. Responses use
+the same `policy.Decision` wire fields as `policy.check.file`.
 
 ---
 
