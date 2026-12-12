@@ -548,7 +548,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(body2, req.Model, a.AppliedMaxTokens(req)), nil
+	return newStream(body2, req.Model, a.AppliedMaxTokens(req)).bindContext(ctx), nil
 }
 
 // SetResponseHeaderTimeout sets how long a request may wait for response
@@ -782,6 +782,10 @@ const maxDecodedResponseBytes = transport.MaxDecodedResponseBytes
 
 // stream decodes the SSE event sequence into neutral chunks.
 type stream struct {
+	// ctx is the request's context, bound by Stream through bindContext. Once
+	// it is done, Next and Response report its error rather than serving what
+	// is already buffered as though the caller were still waiting.
+	ctx   context.Context
 	sse   *transport.SSE
 	model string
 	// maxTokensApplied is the output bound this request carried, carried back
@@ -888,8 +892,21 @@ type wireUsage struct {
 	} `json:"server_tool_use"`
 }
 
+// bindContext ties the stream to the request's context.
+func (s *stream) bindContext(ctx context.Context) *stream {
+	s.ctx = ctx
+	s.sse.WithContext(ctx)
+	return s
+}
+
 func (s *stream) Next() (llm.Chunk, error) {
 	for {
+		if s.ctx != nil {
+			if err := s.ctx.Err(); err != nil {
+				s.failure = err
+				return llm.Chunk{}, err
+			}
+		}
 		if s.failure != nil {
 			return llm.Chunk{}, s.failure
 		}
@@ -1105,6 +1122,11 @@ func (s *stream) apply(ev wireEvent) (llm.Chunk, bool, error) {
 
 // Response assembles the settled message.
 func (s *stream) Response() (llm.Response, error) {
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			return llm.Response{}, err
+		}
+	}
 	if s.failure != nil {
 		return llm.Response{}, s.failure
 	}

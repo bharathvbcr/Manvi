@@ -35,14 +35,15 @@ func (r *ManagedRunner) LiveJobCount() int { return len(r.liveJobs()) }
 
 // ActiveCount is the count of live managed jobs, active background process-group
 // reapers, and armed follow-up queues that have not yet been launched.
+// Finished receipts in r.history are never counted so they do not delay idle exit.
 func (r *ManagedRunner) ActiveCount() int {
 	if r == nil {
 		return 0
 	}
-	now := r.currentTime()
+	now := r.nowTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sweepFollowsLocked(now)
+	r.pruneFollowsLocked(now)
 	n := 0
 	for _, j := range r.jobs {
 		select {
@@ -61,40 +62,67 @@ func (r *ManagedRunner) ActiveCount() int {
 			n++
 		}
 	}
+	for _, m := range r.maviSessions {
+		if m != nil {
+			select {
+			case <-m.done:
+			default:
+				n++
+			}
+		}
+	}
 	return n
 }
 
-// ArmedFollowIDs returns the run IDs with an active armed follow-up, in sorted
-// order. Returns nil when none are armed.
-func (r *ManagedRunner) ArmedFollowIDs() []string {
+// ArmedFollows returns compact summaries of armed follow-ups currently held by
+// the runner, omitting message bodies. It acquires only r.mu and never blocks
+// on provider I/O or checkoutMu.
+func (r *ManagedRunner) ArmedFollows() []ServeArmedFollow {
 	if r == nil {
 		return nil
 	}
-	now := r.currentTime()
+	now := r.nowTime()
 	r.mu.Lock()
-	r.sweepFollowsLocked(now)
+	r.pruneFollowsLocked(now)
 	if len(r.follows) == 0 {
 		r.mu.Unlock()
 		return nil
 	}
-	ids := make([]string, 0, len(r.follows))
-	for id, f := range r.follows {
-		if f != nil {
-			ids = append(ids, id)
+	out := make([]ServeArmedFollow, 0, len(r.follows))
+	for runID, f := range r.follows {
+		if f == nil {
+			continue
 		}
+		state := "ready"
+		if f.taken {
+			state = "launching"
+		}
+		var armedAt int64
+		if !f.armedAt.IsZero() {
+			armedAt = f.armedAt.Unix()
+		}
+		out = append(out, ServeArmedFollow{
+			RunID:    runID,
+			ThreadID: f.threadID,
+			Provider: f.provider,
+			Cwd:      f.cwd,
+			Mode:     f.mode,
+			State:    state,
+			ArmedAt:  armedAt,
+		})
 	}
 	r.mu.Unlock()
-	if len(ids) == 0 {
+	if len(out) == 0 {
 		return nil
 	}
-	sort.Strings(ids)
-	return ids
+	sort.Slice(out, func(a, b int) bool { return out[a].RunID < out[b].RunID })
+	return out
 }
 
-// BlockedCheckoutRoots returns the distinct non-empty checkout roots currently
-// blocked (held for an unconfirmed exit or awaiting harness block recovery), in
-// sorted order. Returns nil when none are blocked.
-func (r *ManagedRunner) BlockedCheckoutRoots() []string {
+// BlockedCheckouts returns snapshots of checkouts currently held for an
+// unconfirmed exit or blocked by a failed harness restore. It acquires only
+// r.mu and never blocks on provider I/O or checkoutMu.
+func (r *ManagedRunner) BlockedCheckouts() []ServeBlockedCheckout {
 	if r == nil {
 		return nil
 	}
@@ -103,24 +131,42 @@ func (r *ManagedRunner) BlockedCheckoutRoots() []string {
 		r.mu.Unlock()
 		return nil
 	}
-	seen := make(map[string]struct{}, len(r.blocked))
-	roots := make([]string, 0, len(r.blocked))
+	out := make([]ServeBlockedCheckout, 0, len(r.blocked))
 	for _, b := range r.blocked {
-		if b == nil || b.root == "" {
+		if b == nil {
 			continue
 		}
-		if _, dup := seen[b.root]; dup {
-			continue
+		entry := ServeBlockedCheckout{
+			Root:  b.root,
+			RunID: b.runID,
 		}
-		seen[b.root] = struct{}{}
-		roots = append(roots, b.root)
+		if !b.since.IsZero() {
+			entry.Since = b.since.Unix()
+		}
+		if b.session != nil {
+			entry.Kind = "hold"
+			entry.GaveUp = b.gaveUp
+			entry.Reason = b.holdMessage()
+		} else {
+			entry.Kind = "restore_failed"
+			entry.Reason = b.reason
+		}
+		out = append(out, entry)
 	}
 	r.mu.Unlock()
-	if len(roots) == 0 {
+	if len(out) == 0 {
 		return nil
 	}
-	sort.Strings(roots)
-	return roots
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].Root != out[b].Root {
+			return out[a].Root < out[b].Root
+		}
+		if out[a].RunID != out[b].RunID {
+			return out[a].RunID < out[b].RunID
+		}
+		return out[a].Kind < out[b].Kind
+	})
+	return out
 }
 
 // Jobs describes the managed jobs that have not ended. It reads and changes
@@ -128,10 +174,26 @@ func (r *ManagedRunner) BlockedCheckoutRoots() []string {
 // whether it owns what it finds.
 func (r *ManagedRunner) Jobs() []ServeJob {
 	live := r.liveJobs()
-	out := make([]ServeJob, 0, len(live))
+	mavi := r.liveMaviSessions()
+	out := make([]ServeJob, 0, len(live)+len(mavi))
 	for _, j := range live {
 		out = append(out, j.describe())
 	}
+	for _, m := range mavi {
+		pid := 0
+		if m.provider != nil {
+			pid = m.provider.PID()
+		}
+		out = append(out, ServeJob{
+			ID:        m.id,
+			SessionID: m.id,
+			ProcessID: pid,
+			Phase:     "running",
+			Provider:  m.providerName,
+			Activated: true,
+		})
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
 	return out
 }
 
@@ -164,8 +226,12 @@ func (j *managedJob) describe() ServeJob {
 func (r *ManagedRunner) StopAll(ctx context.Context, wait time.Duration) (stopped, pending []string) {
 	stopped, pending = []string{}, []string{}
 	live := r.liveJobs()
+	mavi := r.liveMaviSessions()
 	for _, j := range live {
 		j.cancel()
+	}
+	for _, m := range mavi {
+		m.cancel()
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -188,5 +254,44 @@ func (r *ManagedRunner) StopAll(ctx context.Context, wait time.Duration) (stoppe
 			pending = append(pending, j.id)
 		}
 	}
+	for _, m := range mavi {
+		if !expired {
+			select {
+			case <-m.done:
+			case <-timer.C:
+				expired = true
+			case <-ctx.Done():
+				expired = true
+			}
+		}
+		select {
+		case <-m.done:
+			stopped = append(stopped, m.id)
+		default:
+			pending = append(pending, m.id)
+		}
+	}
 	return stopped, pending
+}
+
+// liveMaviSessions snapshots live Mavi interactive sessions, in id order.
+func (r *ManagedRunner) liveMaviSessions() []*maviSessionEntry {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	sessions := make([]*maviSessionEntry, 0, len(r.maviSessions))
+	for _, m := range r.maviSessions {
+		if m == nil {
+			continue
+		}
+		select {
+		case <-m.done:
+		default:
+			sessions = append(sessions, m)
+		}
+	}
+	r.mu.Unlock()
+	sort.Slice(sessions, func(a, b int) bool { return sessions[a].id < sessions[b].id })
+	return sessions
 }

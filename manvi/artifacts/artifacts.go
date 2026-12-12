@@ -476,7 +476,7 @@ func (s *Store) update(name, content string, meta *Metadata, expected int) (*Art
 	}
 	root, err := s.openRoot(false)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if treefile.IsNotExist(err) {
 			return nil, fmt.Errorf("artifacts: artifact %q not found; use Create to make it", clean)
 		}
 		return nil, err
@@ -499,8 +499,11 @@ func (s *Store) update(name, content string, meta *Metadata, expected int) (*Art
 	// never invents a history for one whose record it cannot read. Resetting
 	// to revision 1 over a damaged sidecar would be a silent loss of the real
 	// revision count and created_at.
-	if info, err := root.Lstat(filepath.FromSlash(clean)); err != nil || !info.Mode().IsRegular() {
-		return nil, notFound
+	if _, err := readContained(root, clean, maxArtifactBytes, false); err != nil {
+		if treefile.IsNotExist(err) {
+			return nil, notFound
+		}
+		return nil, err
 	}
 	metaData, err := readContained(root, clean+metaSuffix, maxSidecarBytes, true)
 	var nameErr error
@@ -576,7 +579,7 @@ func (s *Store) Get(name string) (*Artifact, error) {
 
 	root, err := s.openRoot(false)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if treefile.IsNotExist(err) {
 			return nil, fmt.Errorf("artifacts: artifact %q %w", clean, ErrNotFound)
 		}
 		return nil, err
@@ -596,7 +599,7 @@ func (s *Store) Get(name string) (*Artifact, error) {
 // notFoundOr words a missing artifact as ErrNotFound and passes every other
 // error through unchanged.
 func notFoundOr(clean string, err error) error {
-	if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
+	if treefile.IsNotExist(err) {
 		return fmt.Errorf("artifacts: artifact %q %w", clean, ErrNotFound)
 	}
 	return err
@@ -724,7 +727,7 @@ func readArtifact(root *os.Root, clean, fullPath string, withContent bool) (*Art
 		art.Revision = sidecar.Revision
 	case errors.Is(err, ErrUnsupportedFileSystem):
 		return nil, err
-	case errors.Is(err, treefile.ErrRefused) || !errors.Is(err, fs.ErrNotExist):
+	case !treefile.IsNotExist(err):
 		return nil, fmt.Errorf("artifacts: the metadata of %q is unreadable: %w", clean, err)
 	}
 	art.Name = clean
@@ -759,7 +762,7 @@ func readContained(root *os.Root, rel string, limit int64, load bool) ([]byte, e
 		// Not a refusal of this file: its single link cannot be confirmed on the
 		// store's file system, and the error says so, where, and what to do.
 		return nil, fmt.Errorf("artifacts: %w", err)
-	case errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused):
+	case treefile.IsNotExist(err):
 		return nil, err
 	case errors.Is(err, treefile.ErrRefused):
 		// Something was found wrong with the entry: a link, a second hard link,
@@ -830,7 +833,7 @@ func (s *Store) List() ([]*Artifact, error) {
 
 	root, err := s.openRoot(false)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if treefile.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
@@ -858,7 +861,7 @@ func (s *Store) List() ([]*Artifact, error) {
 
 		art, err := readArtifact(root, name, s.contentPath(name), false)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) && !errors.Is(err, treefile.ErrRefused) {
+			if treefile.IsNotExist(err) {
 				return nil // removed while the walk was running
 			}
 			skipped = append(skipped, EntryError{Name: name, Reason: err.Error(), Err: err})
@@ -935,7 +938,7 @@ func (s *Store) openRoot(create bool) (*os.Root, error) {
 	}
 	root, err := treefile.OpenDir(s.anchor, s.rel, mode)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if treefile.IsNotExist(err) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("artifacts: opening store dir %s: %w", s.dir, err)
@@ -1062,13 +1065,13 @@ func (s *Store) writeContained(full string, data []byte, perm os.FileMode, exclu
 	defer func() { _ = dir.Close() }()
 	if info, err := dir.Lstat(base); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("artifacts: refusing %q: that name is a symbolic link", base)
+			return fmt.Errorf("artifacts: refusing %q: %w: that name is a symbolic link", base, treefile.ErrRefused)
 		}
 		if exclusive {
 			return fmt.Errorf("artifacts: artifact %q %w; use Update to modify", base, ErrExists)
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("artifacts: refusing to write %s: not a regular file", base)
+			return fmt.Errorf("artifacts: refusing to write %s: %w: not a regular file", base, treefile.ErrRefused)
 		}
 	}
 	opts := treefile.PublishOptions{

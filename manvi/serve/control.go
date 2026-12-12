@@ -73,6 +73,29 @@ const (
 	ControllerStateDraining = "draining"
 )
 
+// ServeArmedFollow summarizes one armed follow-up waiting on the runner.
+// It omits the message body (up to 128 KiB) so serve.status stays compact.
+type ServeArmedFollow struct {
+	RunID    string `json:"run_id"`
+	ThreadID string `json:"thread_id"`
+	Provider string `json:"provider,omitempty"`
+	Cwd      string `json:"cwd,omitempty"`
+	Mode     string `json:"mode,omitempty"`
+	State    string `json:"state"`
+	ArmedAt  int64  `json:"armed_at,omitempty"`
+}
+
+// ServeBlockedCheckout describes a checkout currently held for an unconfirmed
+// process exit ("hold") or blocked by a failed harness restore ("restore_failed").
+type ServeBlockedCheckout struct {
+	Root   string `json:"root,omitempty"`
+	Kind   string `json:"kind"`
+	RunID  string `json:"run_id,omitempty"`
+	Since  int64  `json:"since,omitempty"`
+	GaveUp bool   `json:"gave_up,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // ServeStatusResult is serve.status's answer.
 type ServeStatusResult struct {
 	Protocol int `json:"protocol"`
@@ -96,13 +119,12 @@ type ServeStatusResult struct {
 	// Jobs are the managed jobs that have not ended, in id order. At most
 	// MaxManagedSessions.
 	Jobs []ServeJob `json:"jobs"`
-	// ArmedFollowIDs are the run IDs with an armed follow-up queued in memory,
-	// in sorted order. Absent when none are armed.
-	ArmedFollowIDs []string `json:"armed_follow_ids,omitempty"`
-	// BlockedCheckoutRoots are the checkout roots currently blocked (held for an
-	// unconfirmed exit or awaiting harness block recovery), in sorted order.
-	// Absent when no checkouts are blocked.
-	BlockedCheckoutRoots []string `json:"blocked_checkout_roots,omitempty"`
+	// ArmedFollows summarizes armed follow-up messages waiting on the runner,
+	// in run_id order. Message bodies are omitted.
+	ArmedFollows []ServeArmedFollow `json:"armed_follows,omitempty"`
+	// BlockedCheckouts lists checkouts held for an unconfirmed process exit or
+	// blocked by a failed harness restore.
+	BlockedCheckouts []ServeBlockedCheckout `json:"blocked_checkouts,omitempty"`
 	// IdleExitMS is how long the server waits with no client and no job before it
 	// exits, in milliseconds.
 	IdleExitMS int64 `json:"idle_exit_ms"`

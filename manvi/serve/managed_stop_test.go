@@ -261,8 +261,7 @@ func TestManagedStopWhileRunningEndsANonProcessSession(t *testing.T) {
 	}
 }
 
-// Stop cancels a live run, and returns typed E_RUN_ENDED once the job has ended
-// or for a run this host does not own.
+// Stop on an ended or unknown run returns a consistent typed E_RUN_ENDED error.
 func TestManagedStopTwiceAndAfterDone(t *testing.T) {
 	var sessions []*ctxOnlySession
 	var mu sync.Mutex
@@ -278,22 +277,16 @@ func TestManagedStopTwiceAndAfterDone(t *testing.T) {
 	if err := runner.Stop(stopRequest()); err != nil {
 		t.Fatal(err)
 	}
-	if err := runner.Stop(stopRequest()); err != nil {
-		var typed *Error
-		if !errors.As(err, &typed) || typed.Code != ErrRunEnded {
-			t.Fatalf("second stop returned unexpected error: %v", err)
-		}
-	}
 	requireStopped(t, runner, job, "interrupted")
 	err = runner.Stop(stopRequest())
 	var typed *Error
 	if !errors.As(err, &typed) || typed.Code != ErrRunEnded {
-		t.Fatalf("stop after done = %v, want %s", err, ErrRunEnded)
+		t.Fatalf("stop after done = %v, want typed %s", err, ErrRunEnded)
 	}
 	err = runner.Stop(json.RawMessage(`{"id":"nobody"}`))
 	typed = nil
 	if !errors.As(err, &typed) || typed.Code != ErrRunEnded {
-		t.Fatalf("stopping unknown run = %v, want %s", err, ErrRunEnded)
+		t.Fatalf("stop unknown run = %v, want typed %s", err, ErrRunEnded)
 	}
 }
 

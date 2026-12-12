@@ -130,11 +130,17 @@ func TestHostTextSaveWakesAutomaticallyButMovesDoNotRepeatInference(t *testing.T
 	client := automaticFixture(t)
 	var calls atomic.Int32
 	runner := enhancementTestRunner(t, client, automaticProvider(&calls))
-	options := Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner, Configuration: &EnhancementConfiguration{OK: true, Provider: "local", Model: "test-model"}}}}
+	options := Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner, Configuration: &EnhancementConfiguration{OK: true, Provider: "local", Model: "test-model"}, LegacyCRUDProxy: true}}}
 	input := `{"id":"t","request_id":"new-text","expected_revision":2,"title":"Investigate E42","description":"Keep the original task evidence.","locked_fields":["description"],"repository_ids":["r"],"primary_repository_id":"r"}`
 	response := roundTrip(t, options, Request{ID: "save", Op: "work.items.put", Params: json.RawMessage(input)})
 	if len(response) != 1 || !response[0].OK {
 		t.Fatalf("save failed: %+v", response)
+	}
+	if state := runner.AutomaticStatus().State; state != "not_started" {
+		t.Fatalf("legacy work.items.put must not wake the worker implicitly (state %q)", state)
+	}
+	if wakeResp := roundTrip(t, options, Request{ID: "wake", Op: "work.enhancements.wake", Params: json.RawMessage(`{}`)}); len(wakeResp) != 1 || !wakeResp[0].OK {
+		t.Fatalf("wake failed: %+v", wakeResp)
 	}
 	automaticState(t, client, runner, "idle")
 	if calls.Load() != 1 {

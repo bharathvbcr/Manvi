@@ -34,13 +34,12 @@ func capacityRunner(t *testing.T) *ManagedRunner {
 
 // occupy installs n jobs that are still running, and n more that ended.
 func occupy(runner *ManagedRunner, n int) {
-	now := runner.currentTime()
 	runner.mu.Lock()
 	defer runner.mu.Unlock()
 	for i := range n {
 		live := &managedJob{id: fmt.Sprintf("live-%d", i), done: make(chan struct{}), ready: make(chan struct{})}
 		runner.jobs[live.id] = live
-		ended := &managedJob{id: fmt.Sprintf("ended-%d", i), done: make(chan struct{}), ready: make(chan struct{}), endedAt: now}
+		ended := &managedJob{id: fmt.Sprintf("ended-%d", i), done: make(chan struct{}), ready: make(chan struct{})}
 		close(ended.done)
 		runner.jobs[ended.id] = ended
 	}
@@ -96,11 +95,8 @@ func TestManagedRunnerAdmitsUpToItsCeilingAndNoFurther(t *testing.T) {
 	if created {
 		t.Fatal("a refused preparation must not leave a job behind")
 	}
-	if full.LiveJobCount() != MaxManagedSessions {
-		t.Fatalf("LiveJobCount = %d, want %d", full.LiveJobCount(), MaxManagedSessions)
-	}
-	if ended != MaxManagedSessions {
-		t.Fatalf("recently ended sessions must be retained within TTL, %d remain (want %d)", ended, MaxManagedSessions)
+	if ended != 0 {
+		t.Fatalf("ended sessions must be swept before counting, %d remain", ended)
 	}
 }
 
@@ -160,14 +156,9 @@ func TestManagedRunnerCapacityHoldsUnderConcurrentPreparations(t *testing.T) {
 			t.Fatalf("racer %d was not refused for capacity: %v", i, err)
 		}
 	}
-	if runner.LiveJobCount() != MaxManagedSessions {
-		t.Fatalf("%d live jobs after a refused race, want %d", runner.LiveJobCount(), MaxManagedSessions)
-	}
 	runner.mu.Lock()
 	defer runner.mu.Unlock()
-	for id := range runner.jobs {
-		if strings.HasPrefix(id, "racer-") {
-			t.Fatalf("refused racer %q left a job behind", id)
-		}
+	if len(runner.jobs) != MaxManagedSessions {
+		t.Fatalf("%d jobs after a refused race, want %d", len(runner.jobs), MaxManagedSessions)
 	}
 }

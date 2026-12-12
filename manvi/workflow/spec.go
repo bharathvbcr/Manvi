@@ -164,9 +164,12 @@ type Limits struct {
 	ActiveSeconds       int `json:"active_seconds"`
 	ObservationAttempts int `json:"observation_attempts"`
 	InterventionSeconds int `json:"intervention_seconds"`
+	MaxApprovalRetries  int `json:"max_approval_retries,omitempty"`
 }
 
-func DefaultLimits() Limits { return Limits{40, 300, 3, 600} }
+func DefaultLimits() Limits {
+	return Limits{MaxActions: 40, ActiveSeconds: 300, ObservationAttempts: 3, InterventionSeconds: 600}
+}
 
 type Capability struct {
 	SchemaVersion int                 `json:"schema_version"`

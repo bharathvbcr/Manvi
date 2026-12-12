@@ -97,14 +97,15 @@ func (b *blockedCheckout) holdMessage() string {
 
 // setBlocked remembers why the block on a checkout could not be taken out,
 // replacing what was remembered for that directory.
-func (r *ManagedRunner) setBlocked(info os.FileInfo, root, reason string) {
+func (r *ManagedRunner) setBlocked(info os.FileInfo, root, runID, reason string) {
 	if info == nil {
 		return
 	}
+	now := r.nowTime()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.dropBlocked(info)
-	r.blocked = append(r.blocked, &blockedCheckout{info: info, root: root, reason: reason})
+	r.blocked = append(r.blocked, &blockedCheckout{info: info, root: root, runID: runID, since: now, reason: reason})
 }
 
 func (r *ManagedRunner) clearBlocked(info os.FileInfo) {
@@ -239,7 +240,7 @@ func (r *ManagedRunner) releaseHold(b *blockedCheckout) bool {
 	if err != nil {
 		err = fmt.Errorf("run %s, whose agent process has since exited: %w", b.runID, err)
 	}
-	r.settleBlocked(b.info, b.root, err)
+	r.settleBlocked(b.info, b.root, b.runID, err)
 	return true
 }
 
@@ -353,10 +354,10 @@ func unconfirmedSession(session ManagedSession, exit codingagent.Exit) ManagedSe
 // settleBlocked is what an attempt to take a block out came to: err is its
 // error. A record still on disk means the block may still be in the file, and
 // why is remembered; with none there is nothing left to say.
-func (r *ManagedRunner) settleBlocked(info os.FileInfo, root string, err error) {
+func (r *ManagedRunner) settleBlocked(info os.FileInfo, root, runID string, err error) {
 	if err == nil || !harnessRecordPending(root) {
 		r.clearBlocked(info)
 		return
 	}
-	r.setBlocked(info, root, err.Error())
+	r.setBlocked(info, root, runID, err.Error())
 }
