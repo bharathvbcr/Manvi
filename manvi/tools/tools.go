@@ -501,10 +501,19 @@ func (r *Registry) Register(t Tool) error {
 	}
 	t.compiled = compiled
 	r.tools[t.Schema.Name] = t
-	if r.dynamicMode && !t.Extended {
+	if r.dynamicMode && bootstrapActive(t) {
 		r.active[t.Schema.Name] = true
 	}
 	return nil
+}
+
+// bootstrapActive reports whether dynamic mode keeps t active from the start.
+// Every non-Extended tool is; so is the script tool, which is Extended only so
+// that core-only profiles drop it, and which exists in a registry solely
+// because the operator opted in (harness.script_tool=on), so there is nothing
+// left for the model to discover.
+func bootstrapActive(t Tool) bool {
+	return !t.Extended || t.Schema.Name == ScriptToolName
 }
 
 // EnableDynamic turns on dynamic tool activation mode and activates the initial set of tools.
@@ -520,7 +529,7 @@ func (r *Registry) EnableDynamic(initial ...string) {
 
 	if len(initial) == 0 {
 		for name, t := range r.tools {
-			if !t.Extended {
+			if bootstrapActive(t) {
 				r.active[name] = true
 			}
 		}
@@ -574,7 +583,7 @@ func (r *Registry) SyncToolProfile(profile Profile) {
 
 	// Always ensure bootstrap (!Extended) tools are active.
 	for name, t := range r.tools {
-		if !t.Extended {
+		if bootstrapActive(t) {
 			r.active[name] = true
 		}
 	}

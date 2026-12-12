@@ -416,6 +416,18 @@ func simpleProvider(providerName string, turns int) *replay.Provider {
 	})
 }
 
+// discoveryToolCount is how many registered tools exist only to discover other
+// tools; the full profile leaves them out.
+func discoveryToolCount(r *tools.Registry) int {
+	n := 0
+	for _, s := range r.Schemas() {
+		if s.Name == tools.SearchToolName || s.Name == tools.ActivateToolName {
+			n++
+		}
+	}
+	return n
+}
+
 func hasToolSchema(schemas []llm.ToolSchema, name string) bool {
 	return slices.ContainsFunc(schemas, func(s llm.ToolSchema) bool {
 		return s.Name == name
@@ -435,6 +447,7 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		h := tuiTurnHost(t, p, nil)
 		s := h.sessions["S1"]
 		allCount := len(s.pipeline.Schemas())
+		discoveryCount := discoveryToolCount(s.pipeline)
 
 		// Turn 1: local with dynamic tools enabled activates core tools only.
 		if err := h.Submit(ctx, "S1", "turn 1"); err != nil {
@@ -493,8 +506,10 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 			t.Fatal("turn 3: expected dynamic mode to be disabled when llm.local.dynamic_tools=false")
 		}
 		reqs = p.Requests()
-		if got := len(reqs[2].Tools); got != allCount {
-			t.Fatalf("turn 3: offered %d tools, want all %d schemas", got, allCount)
+		// The full profile offers every tool except the two discovery tools,
+		// which exist only to fetch what a narrowed set omits.
+		if got, want := len(reqs[2].Tools), allCount-discoveryCount; got != want {
+			t.Fatalf("turn 3: offered %d tools, want all %d non-discovery schemas", got, want)
 		}
 
 		// Turn 4: re-enabling llm.local.dynamic_tools restores dynamic mode with prior activations intact.
@@ -572,15 +587,20 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		if err := h.Submit(ctx, "S1", "turn 3"); err != nil {
 			t.Fatalf("turn 3 Submit: %v", err)
 		}
-		if s.pipeline.IsDynamic() {
-			t.Fatal("turn 3: expected dynamic mode disabled on anthropic")
+		// The tool profile is provider-independent: the default stays dynamic on
+		// anthropic, and the activation made on local stays in force.
+		if !s.pipeline.IsDynamic() {
+			t.Fatal("turn 3: expected dynamic mode to stay on for anthropic")
 		}
 		anthReqs := anthProv.Requests()
 		if len(anthReqs) != 1 {
 			t.Fatalf("turn 3: got %d anthropic requests, want 1", len(anthReqs))
 		}
-		if got := len(anthReqs[0].Tools); got != allCount {
-			t.Fatalf("turn 3: anthropic offered %d tools, want all %d schemas", got, allCount)
+		if got := len(anthReqs[0].Tools); got >= allCount {
+			t.Fatalf("turn 3: anthropic offered %d tools, want a narrowed set (< %d)", got, allCount)
+		}
+		if !hasToolSchema(anthReqs[0].Tools, extTool) {
+			t.Fatalf("turn 3: anthropic lost the previously activated tool %q", extTool)
 		}
 
 		// Turn 4: switch back to local -> dynamic mode re-enables with prior artifact activation intact.
