@@ -190,6 +190,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"serve/verify_checks.go":        "LookPath of the configured VerifierBinary",
 		"cmd/anthropic-account/main.go": "lookPath injection for the account tool",
 		"internal/contract/env.go":      "comment",
+		"sandbox/netns_bridge.go":       "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",
 		"ui/tui/trustedtool.go":         "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
 	}
 	var found []string

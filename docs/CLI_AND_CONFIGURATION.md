@@ -285,6 +285,7 @@ is still honoured, because naming a root is a deliberate act.
 |---|---|
 | `WAYLODE_TOOL_CONFIG` | Path to Waylode's tool configuration file; its parent directory is used as the Waylode config directory for `spend-breakers.json`, `spend-snapshot.json`, and `spend-live.jsonl` when `Config.SpendConfigDir` is unset. |
 | `GITPULSE_TOOL_CONFIG` | Legacy fallback for `WAYLODE_TOOL_CONFIG` when `WAYLODE_TOOL_CONFIG` is unset. |
+| `WAYLODE_BUDGET_KEY_PATH` | Path to the budget-envelope signing key `manvi serve` verifies host budget envelopes with. When set, envelope enforcement is on and a missing or malformed key is an error; unset, the key is looked up under the user config directory at `waylode/` and enforcement stays off when none is found. |
 | `WAYLODE_SESSION_ID` | Session identifier attributed to live spend journal entries and checked against the per-session spend cap when `Config.SessionID` is unset. |
 | `MANVI_SESSION_ID` | Fallback session identifier for spend-breaker accounting when `Config.SessionID` and `WAYLODE_SESSION_ID` are unset. |
 
@@ -298,6 +299,7 @@ is still honoured, because naming a root is a deliberate act.
 | `MANVI_TERM_PROGRESS` | `on` sends the terminal's progress indicator (OSC 9;4) to any terminal, `off` to none. Unset, it is sent only to terminals known to draw it: Windows Terminal (`WT_SESSION` set), ConEmu (`ConEmuANSI=ON`) and Ghostty 1.2.0 or later (`TERM_PROGRAM=ghostty` with `TERM_PROGRAM_VERSION`), and never inside tmux (`TMUX` set) or GNU screen. Other terminals draw it too; some read the same sequence as "post a notification", which is why they are not on by default. The indicator is indeterminate while a turn runs, paused while one waits for approval or has made no progress for 30 seconds, an error after a failed turn, and cleared otherwise. It is never a percentage. |
 | `NO_COLOR` | Any value, set at all, turns colour off. It outranks every capability check. |
 | `TERM` | `dumb` or empty turns colour off; a name containing `256`, `truecolor` or `direct` selects the colour depth. |
+| `COLORFGBG` | The `fg;bg` colour pair some terminals export (for example `0;15`). Its last field decides whether the terminal background counts as light, which picks the light palette. Unset or unparseable means dark; no terminal query is made. |
 | `COLORTERM` | `truecolor` or `24bit` selects 24-bit colour. |
 | `COLUMNS`, `LINES` | Fallback terminal size when the terminal cannot report one, and the width `manvi logo` draws at (default 80 by 24). |
 | `LC_ALL`, `LC_CTYPE`, `LANG` | The first of these that is non-empty decides whether box-drawing and block characters are used: a value naming UTF-8 turns them on. |

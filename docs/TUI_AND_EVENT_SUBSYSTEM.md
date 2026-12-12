@@ -54,6 +54,7 @@ type Event struct {
     Detail string `json:"detail,omitempty"`
 
     // Tool fields.
+    CallID    string          `json:"call_id,omitempty"`
     Tool      string          `json:"tool,omitempty"`
     Arguments json.RawMessage `json:"arguments,omitempty"`
     IsError   bool            `json:"is_error,omitempty"`
