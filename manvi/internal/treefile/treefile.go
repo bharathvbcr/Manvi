@@ -51,6 +51,17 @@ var (
 	ErrPublishedUnsynced = errors.New("published, durability unconfirmed")
 )
 
+// IsNotExist reports whether err represents a genuine absence rather than a
+// containment refusal or an unsupported/unknown file system failure. It returns
+// true only when err matches fs.ErrNotExist and does not match ErrRefused,
+// ErrUnsupportedFileSystem, or ErrFileSystemUnknown.
+func IsNotExist(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) &&
+		!errors.Is(err, ErrRefused) &&
+		!errors.Is(err, ErrUnsupportedFileSystem) &&
+		!errors.Is(err, ErrFileSystemUnknown)
+}
+
 // QuotePath quotes the operating-system path p for a message a person reads:
 // as strconv.Quote does, so a control character or an invisible rune in it is
 // shown escaped and the path cannot forge text around it, except that on a
@@ -298,6 +309,10 @@ var lookupName = func(root *os.Root, name string) (fs.FileInfo, error) {
 	return root.Lstat(filepath.FromSlash(name))
 }
 
+// handleLinkCount is openRegular's link-count check on the opened handle. A
+// variable so a test can inject an unsupported-platform error through ReadFile.
+var handleLinkCount = safefile.LinkCount
+
 // ErrUnstable marks a name that kept being replaced while it was being opened,
 // so no handle that was the name's current file could be taken. It is neither a
 // refusal of what the entry is nor an absence: a caller may try again.
@@ -384,7 +399,7 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 			case lerr == nil:
 				return nil, refusal(name, "is not a regular file or a link it can follow: "+err.Error())
 			}
-			return nil, openFailure(name, lerr)
+			return nil, fmt.Errorf("%w (after open: %s)", openFailure(name, lerr), err.Error())
 		}
 		info, err := f.Stat()
 		if err != nil {
@@ -395,9 +410,9 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 		}
 		if o.SingleLink {
 			beforeLinkCount()
-			n, err := safefile.LinkCount(f)
+			n, err := handleLinkCount(f)
 			if err != nil {
-				return nil, errors.Join(fmt.Errorf("treefile: counting the links of %q: %w", name, err), f.Close())
+				return nil, errors.Join(fmt.Errorf("treefile: counting the links of %q: %w", name, cannotConfirm(err)), f.Close())
 			}
 			afterLinkCount()
 			if n > 1 {
