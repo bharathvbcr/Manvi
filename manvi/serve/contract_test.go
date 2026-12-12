@@ -70,6 +70,8 @@ var contractTypes = map[string]reflect.Type{
 	"AutomaticStatus":           reflect.TypeFor[AutomaticStatus](),
 	"RefineParams":              reflect.TypeFor[refineRequest](),
 	"RefineResult":              reflect.TypeFor[RefineResult](),
+	"GovernanceStatusParams":    reflect.TypeFor[GovernanceStatusParams](),
+	"GovernanceSummary":         reflect.TypeFor[GovernanceSummary](),
 	"ManagedPrepareParams":      reflect.TypeFor[ManagedPrepareParams](),
 	"ManagedPrepared":           reflect.TypeFor[ManagedPrepared](),
 	"ManagedRun":                reflect.TypeFor[managedRun](),
@@ -140,6 +142,7 @@ var contractOperations = map[string]contractOpSpec{
 	OpChatSettle:         {Params: "SettleParams", Result: "SettleResult"},
 	OpChatForget:         {Params: "ForgetParams", Result: "ForgetResult"},
 	OpServeCancel:        {Params: "ServeCancelParams", Result: "ServeCancelResult"},
+	OpGovernanceStatus:   {Params: "GovernanceStatusParams", Result: "GovernanceSummary"},
 	// Go-owned optional ops (30).
 	OpDevmapStatus:                    {Params: "DevmapStatusParams", Result: "DevmapStatusResult"},
 	OpDevmapQuery:                     {Params: "DevmapQueryParams", Result: "DevmapQueryResult"},

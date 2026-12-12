@@ -169,6 +169,9 @@ const (
 	OpPolicyCheckFile = "policy.check.file"
 	// OpPolicyCheckCommand evaluates one shell command against the command gate.
 	OpPolicyCheckCommand = "policy.check.command"
+	// OpGovernanceStatus reports the server's authoritative governance summary
+	// (posture tier, strictness, weakened flags, degraded checks, active grants).
+	OpGovernanceStatus = "governance.status"
 	// OpCapabilityProbe reports a model's discovered dimensions and their
 	// provenance.
 	OpCapabilityProbe = "capability.probe"
@@ -256,6 +259,10 @@ type HelloResult struct {
 	// commands when enforce_allowlist is not set: "demote" under PostureHost and
 	// "enforce" under PostureDevCouncil.
 	CommandAllowlistDefault string `json:"command_allowlist_default"`
+	// Governance is the authoritative cross-surface governance summary matching
+	// tui.Status.StrictSummary, emitted so graphical and terminal surfaces
+	// report identical posture tiers, non-strict warnings, and grant counts.
+	Governance *GovernanceSummary `json:"governance,omitempty"`
 	// ManagedProviders names the coding agents this build has a managed
 	// adapter for. Ops alone cannot answer that: `work.runs.managed.prepare`
 	// is registered whenever a ManagedRunner exists, so a codex-only build and
@@ -292,4 +299,32 @@ type HelloResult struct {
 type OpLimit struct {
 	Lane       string `json:"lane"`
 	DeadlineMS int64  `json:"deadline_ms"`
+}
+
+// GovernanceStatusParams configures a read-only governance.status query.
+type GovernanceStatusParams struct {
+	// Root optionally names the repository root to query active grants for.
+	Root string `json:"root,omitempty"`
+}
+
+// GovernanceSummary is the authoritative cross-surface governance contract
+// emitted by `manvi serve` (in both `hello` and `governance.status`) and
+// matching `tui.Status.StrictSummary`.
+type GovernanceSummary struct {
+	// PostureTier is the canonical enforcement tier: "strict", "dev", or "yolo".
+	PostureTier string `json:"posture_tier"`
+	// ServePosture is the serve-plane posture: "host" or "devcouncil".
+	ServePosture string `json:"serve_posture"`
+	// StrictRun is true only when no posture relaxation, weakened flag,
+	// degraded check, or active override grant applies.
+	StrictRun bool `json:"strict_run"`
+	// NonStrictReasons lists the canonical human-readable clauses explaining
+	// why StrictRun is false, matching tui.Status.StrictSummary verbatim.
+	NonStrictReasons []string `json:"non_strict_reasons"`
+	// WeakenedFlags lists safety flags sitting off their safest defaults.
+	WeakenedFlags []string `json:"weakened_flags"`
+	// DegradedChecks lists checks that could not run in this session.
+	DegradedChecks []string `json:"degraded_checks"`
+	// ActiveGrantCount is the number of active override grants.
+	ActiveGrantCount int `json:"active_grant_count"`
 }

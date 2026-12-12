@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
@@ -56,6 +58,123 @@ const (
 	// rules passed".
 	PostureHost Posture = "host"
 )
+
+// ResolvePostureTier maps the serve-plane posture (`host` or `devcouncil`),
+// operator harness posture (`strict`, `dev`, or `yolo`), and effective hard-rule
+// enforcement onto the canonical three-tier enforcement matrix.
+//
+//   - Hard rules off or harness posture `yolo` -> `yolo`
+//   - Harness posture `dev` or serve posture `host` (demotes taskless soft rules) -> `dev`
+//   - Otherwise (`devcouncil` with hard rules enforced and `strict` posture) -> `strict`
+func ResolvePostureTier(servePosture Posture, harnessPosture string, hardRules bool) string {
+	norm := strings.ToLower(strings.TrimSpace(harnessPosture))
+	if !hardRules || norm == flags.PostureYolo {
+		return flags.PostureYolo
+	}
+	if norm == flags.PostureDev || servePosture == PostureHost {
+		return flags.PostureDev
+	}
+	return flags.PostureStrict
+}
+
+// beyondPosture mirrors tui.beyondPosture: drops the weakened entry for the
+// posture currently in force when that posture is relaxed, so the posture
+// reason and the weakened-flag count never double-report the same setting.
+func beyondPosture(posture string, weak []string) []string {
+	if !flags.DescribePosture(posture).Relaxed {
+		return weak
+	}
+	current := flags.HarnessPosture + "=" + posture
+	out := make([]string, 0, len(weak))
+	for _, w := range weak {
+		if w == current || strings.HasPrefix(w, current+" ") {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+// BuildGovernanceSummary computes the authoritative cross-surface governance
+// summary matching tui.Status.StrictSummary verbatim.
+func BuildGovernanceSummary(
+	postureTier string,
+	servePosture Posture,
+	weakenedFlags []string,
+	degradedChecks []string,
+	activeGrantCount int,
+) GovernanceSummary {
+	reasons := make([]string, 0, 4)
+	if effect := flags.DescribePosture(postureTier); effect.Relaxed {
+		reasons = append(reasons, effect.Short)
+	}
+	if weak := beyondPosture(postureTier, weakenedFlags); len(weak) > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d safety flag(s) off default", len(weak)))
+	}
+	if len(degradedChecks) > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d check(s) could not run", len(degradedChecks)))
+	}
+	if activeGrantCount > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d override(s) applied", activeGrantCount))
+	}
+
+	weakCopy := make([]string, len(weakenedFlags))
+	copy(weakCopy, weakenedFlags)
+	degradedCopy := make([]string, len(degradedChecks))
+	copy(degradedCopy, degradedChecks)
+
+	return GovernanceSummary{
+		PostureTier:      postureTier,
+		ServePosture:     string(servePosture),
+		StrictRun:        len(reasons) == 0,
+		NonStrictReasons: reasons,
+		WeakenedFlags:    weakCopy,
+		DegradedChecks:   degradedCopy,
+		ActiveGrantCount: activeGrantCount,
+	}
+}
+
+// recordDegraded remembers any degraded checks reported on a policy decision so
+// governance.status surfaces them persistently across the session.
+func (s *Server) recordDegraded(degraded []string) {
+	if len(degraded) == 0 {
+		return
+	}
+	s.degradedMu.Lock()
+	defer s.degradedMu.Unlock()
+	for _, name := range degraded {
+		if name == "" || slices.Contains(s.degradedChecks, name) {
+			continue
+		}
+		s.degradedChecks = append(s.degradedChecks, name)
+	}
+}
+
+// governanceSummary constructs the current read-only GovernanceSummary for the
+// server, optionally querying active grants for root.
+func (s *Server) governanceSummary(root string) GovernanceSummary {
+	s.degradedMu.Lock()
+	degraded := make([]string, len(s.degradedChecks))
+	copy(degraded, s.degradedChecks)
+	s.degradedMu.Unlock()
+
+	grants := s.activeGrantCount
+	if root != "" && s.activeGrants != nil {
+		grants = s.activeGrants(root)
+	}
+	return BuildGovernanceSummary(s.postureTier, s.posture, s.weakenedFlags, degraded, grants)
+}
+
+// governanceStatus answers the read-only governance.status op.
+func (s *Server) governanceStatus(raw json.RawMessage) (any, *Error) {
+	var p GovernanceStatusParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, badRequest("governance.status params: %v", err)
+		}
+	}
+	return s.governanceSummary(p.Root), nil
+}
 
 // demote resolves a decision under the posture.
 //
@@ -312,6 +431,7 @@ func (s *Server) evaluateHostWrite(
 		HardRules:    s.hardRules,
 	}
 	d := fileGate.EvaluateFileChange(path, task, op, internal)
+	s.recordDegraded(d.Degraded)
 	if task != nil {
 		// The host declared a task model, so the demotion's own justification —
 		// "no task model in the embedding host" — is no longer true, and
@@ -532,6 +652,7 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 		}
 	}
 	d := cmdGate.EvaluateCommand(p.Command, scope)
+	s.recordDegraded(d.Degraded)
 
 	// The files this command line redirects into are judged before the
 	// demotion below, for the same reason the harness gate judges them before
