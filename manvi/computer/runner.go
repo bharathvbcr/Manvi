@@ -386,6 +386,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	var apply func(workflow.Event) ([]workflow.Command, error)
 	lastClock := time.Now()
 	interventionStart := time.Time{}
+	var interventionElapsed time.Duration
 	var elapsed time.Duration
 	reduce := opts.reduce
 	if reduce == nil {
@@ -484,14 +485,21 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		if err := record(Record{Kind: "event", ActionID: event.ActionID, Actor: "automation", Epoch: s.Epoch, Event: &safe}); err != nil {
 			return nil, err
 		}
+		stepAdvanced := next.StepIndex != s.StepIndex
 		s = next
 		events = append(events, safe)
+		if stepAdvanced {
+			interventionElapsed = 0
+		}
 		if s.Phase == workflow.Paused || s.Phase == workflow.AwaitingApproval {
 			if interventionStart.IsZero() {
 				interventionStart = time.Now()
 			}
 			r.emitStuckIntervention(opts.Program, s)
-		} else {
+		} else if !interventionStart.IsZero() {
+			if !stepAdvanced {
+				interventionElapsed += time.Since(interventionStart)
+			}
 			interventionStart = time.Time{}
 		}
 		return commands, nil
@@ -582,7 +590,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				_, err := apply(interruption("cancel", "active deadline"))
 				executionErr = errors.Join(errors.New("active execution deadline exceeded"), err)
 			}
-			if !interventionStart.IsZero() && time.Since(interventionStart) > time.Duration(opts.Program.Capability().Limits.InterventionSeconds)*time.Second {
+			if !interventionStart.IsZero() && interventionElapsed+time.Since(interventionStart) > time.Duration(opts.Program.Capability().Limits.InterventionSeconds)*time.Second {
 				_, err := apply(interruption("cancel", "intervention deadline"))
 				executionErr = errors.Join(errors.New("intervention deadline exceeded"), err)
 			}
@@ -687,43 +695,36 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			if result.err != nil {
 				var changed *approvalChanged
 				if errors.As(result.err, &changed) {
-					commands, err := apply(workflow.Event{Kind: "approval_changed", ActionID: s.ActionID(opts.Program), Reason: "application state changed during approval; review the fresh observation"})
-					if err != nil {
-						executionErr = err
-						continue
+					result.event = workflow.Event{Kind: "approval_changed", ActionID: s.ActionID(opts.Program), Reason: "application state changed during approval; review the fresh observation"}
+				} else {
+					result.event = workflow.Event{Kind: "error", Reason: result.err.Error()}
+					var captureError *BrokerError
+					observing := result.command.Kind == "observe" || result.command.Kind == "observe_after"
+					if transient, ok := TransientObservation(result.err); observing && ok {
+						result.event = workflow.Event{Kind: "observe_failed", ActionID: result.command.ActionID, FailureCode: transient.Code, Reason: transient.Error()}
 					}
-					for _, cmd := range commands {
-						launch(cmd)
+					if observing && errors.As(result.err, &captureError) && captureError.Delivery == "not_sent" && captureError.Code == "external_interaction" {
+						result.event = workflow.Event{Kind: "external_interaction", ActionID: result.command.ActionID, FailureCode: captureError.Code, Reason: captureError.Error()}
 					}
-					continue
-				}
-				result.event = workflow.Event{Kind: "error", Reason: result.err.Error()}
-				var captureError *BrokerError
-				observing := result.command.Kind == "observe" || result.command.Kind == "observe_after"
-				if transient, ok := TransientObservation(result.err); observing && ok {
-					result.event = workflow.Event{Kind: "observe_failed", ActionID: result.command.ActionID, FailureCode: transient.Code, Reason: transient.Error()}
-				}
-				if observing && errors.As(result.err, &captureError) && captureError.Delivery == "not_sent" && captureError.Code == "external_interaction" {
-					result.event = workflow.Event{Kind: "external_interaction", ActionID: result.command.ActionID, FailureCode: captureError.Code, Reason: captureError.Error()}
-				}
-				if s.Phase == workflow.Acting {
-					delivery := "unknown"
-					if result.receipt == nil {
-						delivery = "not_sent"
-					}
-					var e *BrokerError
-					if errors.As(result.err, &e) {
-						delivery = e.Delivery
-					}
-					// A returned receipt indicating possible delivery outranks an
-					// inconsistent error. Never let not_sent turn a delivered input
-					// into an automatic retry.
-					if result.receipt != nil && (result.receipt.Delivery == "sent" || result.receipt.Delivery == "unknown") {
-						delivery = "unknown"
-					}
-					result.event = workflow.Event{Kind: "receipt", ActionID: s.ActionID(opts.Program), Delivery: delivery, Reason: result.err.Error()}
-					if e != nil {
-						result.event.FailureCode = e.Code
+					if s.Phase == workflow.Acting {
+						delivery := "unknown"
+						if result.receipt == nil {
+							delivery = "not_sent"
+						}
+						var e *BrokerError
+						if errors.As(result.err, &e) {
+							delivery = e.Delivery
+						}
+						// A returned receipt indicating possible delivery outranks an
+						// inconsistent error. Never let not_sent turn a delivered input
+						// into an automatic retry.
+						if result.receipt != nil && (result.receipt.Delivery == "sent" || result.receipt.Delivery == "unknown") {
+							delivery = "unknown"
+						}
+						result.event = workflow.Event{Kind: "receipt", ActionID: s.ActionID(opts.Program), Delivery: delivery, Reason: result.err.Error()}
+						if e != nil {
+							result.event.FailureCode = e.Code
+						}
 					}
 				}
 			}

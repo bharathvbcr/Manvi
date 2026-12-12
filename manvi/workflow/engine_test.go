@@ -385,3 +385,111 @@ func TestReplayRejectsMismatchedActionID(t *testing.T) {
 		t.Fatal("replay accepted mismatched action_id")
 	}
 }
+
+func TestApprovalChangedDedicatedBudgetResumeAndActionLimit(t *testing.T) {
+	c := Capability{
+		SchemaVersion: 1, ID: "approval.budget", Revision: "1", Application: "bank",
+		Targets: map[string]Selector{
+			"submit":  {Role: "button", Name: "Submit"},
+			"balance": {Role: "text_field", Name: "Balance"},
+		},
+		Limits: Limits{
+			MaxActions:          5,
+			ActiveSeconds:       300,
+			ObservationAttempts: 4,
+			InterventionSeconds: 600,
+			MaxApprovalRetries:  2,
+		},
+		Steps: []Step{
+			{ID: "submit", Kind: "press", Target: "submit", Effect: "change"},
+			{ID: "balance", Kind: "extract", Target: "balance", Effect: "read", Output: "balance", OutputType: "money", Currency: "USD"},
+		},
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := start(t, p) // Actions=1
+
+	// Helper to drive Observing -> AwaitingApproval -> Acting -> approval_changed.
+	triggerDrift := func(cur State) (State, []Command) {
+		t.Helper()
+		obs := Event{Sequence: cur.Sequence + 1, RunID: cur.RunID, SessionID: cur.SessionID, Epoch: cur.Epoch, Kind: "observed", ActionID: cur.ActionID(p), Observation: Observation{ID: fmt.Sprintf("obs-%d", cur.Sequence), TargetID: "n-submit", Matches: 1, Complete: true, Actionable: true}}
+		cur = mustReduce(t, p, cur, obs)
+		if cur.Phase != AwaitingApproval {
+			t.Fatalf("expected AwaitingApproval, got %+v", cur)
+		}
+		approve := Event{Sequence: cur.Sequence + 1, RunID: cur.RunID, SessionID: cur.SessionID, Epoch: cur.Epoch, Kind: "approve", ActionID: cur.ActionID(p), Observation: cur.Observation}
+		cur = mustReduce(t, p, cur, approve)
+		changed := Event{Sequence: cur.Sequence + 1, RunID: cur.RunID, SessionID: cur.SessionID, Epoch: cur.Epoch, Kind: "approval_changed", ActionID: cur.ActionID(p), Reason: "form drifted"}
+		next, cmds, err := Reduce(p, cur, changed, nil)
+		if err != nil {
+			t.Fatalf("approval_changed failed: %v", err)
+		}
+		return next, cmds
+	}
+
+	// Drift 1: ApprovalAttempts=1 (<2), Actions=2, reobserves with DelayMillis=200 and Refocus=true.
+	var cmds []Command
+	s, cmds = triggerDrift(s)
+	if s.Phase != Observing || s.ApprovalAttempts != 1 || s.Actions != 2 || s.ActionAttempt != 0 || s.Cause != FailureStateChanged || s.Observation.ID != "" {
+		t.Fatalf("unexpected state after drift 1: %+v", s)
+	}
+	if len(cmds) != 1 || cmds[0].Kind != "observe" || cmds[0].DelayMillis != 200 || !cmds[0].Refocus {
+		t.Fatalf("unexpected command after drift 1: %+v", cmds)
+	}
+
+	// Drift 2: hits MaxApprovalRetries=2 -> Paused with ResumePhase=Observing, Cause=FailureStateChanged, ActionAttempt still 0.
+	s, cmds = triggerDrift(s)
+	if s.Phase != Paused || s.ResumePhase != Observing || s.ApprovalAttempts != 2 || s.Actions != 3 || s.ActionAttempt != 0 || s.Cause != FailureStateChanged || len(cmds) != 0 {
+		t.Fatalf("expected pause at approval retry cap, got state=%+v cmds=%+v", s, cmds)
+	}
+
+	// ValidateResume allows resume because ActionAttempt was not incremented.
+	if err := s.ValidateResume(p); err != nil {
+		t.Fatalf("ValidateResume rejected approval-drift pause: %v", err)
+	}
+	// Out-of-bounds ApprovalAttempts is rejected by Reduce.
+	bad := s.Clone()
+	bad.ApprovalAttempts = 3
+	if _, _, err := Reduce(p, bad, Event{Sequence: bad.Sequence + 1, RunID: bad.RunID, SessionID: bad.SessionID, Epoch: bad.Epoch, Kind: "cancel"}, nil); err == nil {
+		t.Fatal("Reduce accepted out-of-bounds ApprovalAttempts")
+	}
+
+	// Resume resets ApprovalAttempts to 0 while keeping Actions=3.
+	s, cmds, err = Reduce(p, s, Event{Sequence: s.Sequence + 1, RunID: s.RunID, SessionID: s.SessionID, Epoch: s.Epoch, NextEpoch: s.Epoch + 1, Kind: "resume"}, nil)
+	if err != nil || s.Phase != Observing || s.ApprovalAttempts != 0 || s.Actions != 3 || len(cmds) != 1 || cmds[0].Kind != "observe" {
+		t.Fatalf("unexpected state after resume: %+v %+v %v", s, cmds, err)
+	}
+
+	// Branch 1: Operator reconciled form -> approval succeeds and advance resets ApprovalAttempts.
+	reconciled := s.Clone()
+	reconciled, _ = triggerDrift(reconciled) // ApprovalAttempts=1, Actions=4
+	obsOK := Event{Sequence: reconciled.Sequence + 1, RunID: reconciled.RunID, SessionID: reconciled.SessionID, Epoch: reconciled.Epoch, Kind: "observed", ActionID: reconciled.ActionID(p), Observation: Observation{ID: "obs-ok", TargetID: "n-submit", Matches: 1, Complete: true, Actionable: true}}
+	reconciled = mustReduce(t, p, reconciled, obsOK)
+	approveOK := Event{Sequence: reconciled.Sequence + 1, RunID: reconciled.RunID, SessionID: reconciled.SessionID, Epoch: reconciled.Epoch, Kind: "approve", ActionID: reconciled.ActionID(p), Observation: reconciled.Observation}
+	reconciled = mustReduce(t, p, reconciled, approveOK)
+	sentOK := Event{Sequence: reconciled.Sequence + 1, RunID: reconciled.RunID, SessionID: reconciled.SessionID, Epoch: reconciled.Epoch, Kind: "receipt", ActionID: reconciled.ActionID(p), Delivery: "sent"}
+	reconciled = mustReduce(t, p, reconciled, sentOK)
+	postOK := Event{Sequence: reconciled.Sequence + 1, RunID: reconciled.RunID, SessionID: reconciled.SessionID, Epoch: reconciled.Epoch, Kind: "observed", ActionID: reconciled.ActionID(p), Observation: Observation{ID: "post-ok", Complete: true}}
+	reconciled = mustReduce(t, p, reconciled, postOK)
+	if reconciled.StepIndex != 1 || reconciled.ApprovalAttempts != 0 {
+		t.Fatalf("advance did not reset ApprovalAttempts: %+v", reconciled)
+	}
+
+	// Branch 2: Drift continues across resumes -> Actions exceeds MaxActions=5 and fails with FailureActionLimit.
+	s, _ = triggerDrift(s) // ApprovalAttempts=1, Actions=4
+	s, _ = triggerDrift(s) // ApprovalAttempts=2, Actions=5 -> Paused
+	if s.Phase != Paused || s.Actions != 5 {
+		t.Fatalf("expected Paused at Actions=5, got %+v", s)
+	}
+	s = mustReduce(t, p, s, Event{Sequence: s.Sequence + 1, RunID: s.RunID, SessionID: s.SessionID, Epoch: s.Epoch, NextEpoch: s.Epoch + 1, Kind: "resume"})
+	s, cmds = triggerDrift(s) // Actions=6 > MaxActions=5 -> Failed with FailureActionLimit
+	if s.Phase != Failed || s.Cause != FailureActionLimit || len(cmds) != 0 {
+		t.Fatalf("expected Failed(FailureActionLimit), got state=%+v cmds=%+v", s, cmds)
+	}
+}
