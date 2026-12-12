@@ -208,6 +208,9 @@ type HelloParams struct {
 	Protocol int `json:"protocol"`
 	// Host names the calling program, for diagnostics only.
 	Host string `json:"host,omitempty"`
+	// BudgetAuthority declares that the host serves budget.* reverse RPCs on
+	// this channel for pre-flight spend authorization and settlement.
+	BudgetAuthority bool `json:"budget_authority,omitempty"`
 }
 
 // HelloResult is what the harness declares back.
@@ -235,6 +238,9 @@ type HelloResult struct {
 	// commands when enforce_allowlist is not set: "demote" under PostureHost and
 	// "enforce" under PostureDevCouncil.
 	CommandAllowlistDefault string `json:"command_allowlist_default"`
+	// BudgetRPC reports whether this serve process supports routing hosted
+	// provider budget checks over the host RPC channel.
+	BudgetRPC bool `json:"budget_rpc,omitempty"`
 	// ManagedProviders names the coding agents this build has a managed
 	// adapter for. Ops alone cannot answer that: `work.runs.managed.prepare`
 	// is registered whenever a ManagedRunner exists, so a codex-only build and

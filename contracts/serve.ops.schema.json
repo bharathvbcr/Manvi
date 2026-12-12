@@ -483,6 +483,10 @@
       "type": "object",
       "required": false,
       "fields": {
+        "budget_authority": {
+          "type": "boolean",
+          "required": false
+        },
         "host": {
           "type": "string",
           "required": false
@@ -504,6 +508,10 @@
         "allow_same_dir": {
           "type": "boolean",
           "required": true
+        },
+        "budget_rpc": {
+          "type": "boolean",
+          "required": false
         },
         "command_allowlist_default": {
           "type": "string",

@@ -817,6 +817,29 @@ func (l *Ledger) retainAt(ctx context.Context, id uint64, bound int64) error {
 	})
 }
 
+// Reserve implements Authorizer against the local file-backed ledger.
+func (l *Ledger) Reserve(ctx context.Context, req ReserveRequest) (uint64, error) {
+	return l.reserveFor(ctx, req.Provider, req.Model, req.AmountNanoUSD)
+}
+
+// TransportResult implements Authorizer against the local file-backed ledger.
+func (l *Ledger) TransportResult(ctx context.Context, id uint64, r transport.AttemptResult, refund bool) error {
+	return l.transportResult(ctx, id, r, refund)
+}
+
+// Settle implements Authorizer against the local file-backed ledger.
+func (l *Ledger) Settle(ctx context.Context, req SettleRequest) (int64, error) {
+	if err := l.settle(ctx, req.AttemptID, req.ChargeNanoUSD); err != nil {
+		return 0, err
+	}
+	return req.ChargeNanoUSD, nil
+}
+
+// Retain implements Authorizer against the local file-backed ledger.
+func (l *Ledger) Retain(ctx context.Context, req RetainRequest) error {
+	return l.retainAt(ctx, req.AttemptID, req.BoundNanoUSD)
+}
+
 // USD renders nano-USD as dollars.
 func USD(nano int64) string {
 	sign := ""

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -31,7 +32,54 @@ const (
 	envBudgetLedger    = "MANVI_BUDGET_LEDGER"
 	envAnthropicBudget = "MANVI_ANTHROPIC_BUDGET_USD"
 	envAnthropicLedger = "MANVI_ANTHROPIC_BUDGET_LEDGER"
+	envHostBudgetRPC   = "MANVI_HOST_BUDGET_RPC"
 )
+
+var (
+	hostBudgetMu     sync.RWMutex
+	hostBudgetLookup func() budget.Authorizer
+)
+
+// setHostBudgetAuthorizer installs a lookup returning the active host-RPC
+// budget authorizer (used during `manvi serve --posture host`) and returns a
+// restore function for cleanup.
+func setHostBudgetAuthorizer(lookup func() budget.Authorizer) func() {
+	hostBudgetMu.Lock()
+	prev := hostBudgetLookup
+	hostBudgetLookup = lookup
+	hostBudgetMu.Unlock()
+	return func() {
+		hostBudgetMu.Lock()
+		hostBudgetLookup = prev
+		hostBudgetMu.Unlock()
+	}
+}
+
+func activeHostBudgetAuthorizer() budget.Authorizer {
+	hostBudgetMu.RLock()
+	lookup := hostBudgetLookup
+	hostBudgetMu.RUnlock()
+	if lookup == nil {
+		return nil
+	}
+	return lookup()
+}
+
+func hostBudgetRPCEnvEnabled() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(envHostBudgetRPC)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+// meterHostedProvider wraps a hosted provider (anthropic, gemini, xai) in
+// budget.Provider backed by the GitPulse host-RPC Authorizer when running
+// under `manvi serve --posture host`. Outside hosted mode the provider keeps
+// the standalone file-backed Ledger metering of meterProvider.
+func meterHostedProvider(ctx context.Context, p llm.Provider) (llm.Provider, error) {
+	if auth := activeHostBudgetAuthorizer(); auth != nil {
+		return &budget.Provider{Inner: p, Authorizer: auth}, nil
+	}
+	return meterProvider(ctx, p)
+}
 
 // usdPattern is a plain dollar amount. Exponents, signs and the float
 // spellings ParseFloat would accept ("1e2", "Inf") are refused: a cap is the
