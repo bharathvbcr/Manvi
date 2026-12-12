@@ -2062,6 +2062,11 @@
       "type": "object",
       "required": false,
       "fields": {
+        "budget_envelope": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "budget_group": {
           "type": "string",
           "required": false,
@@ -5030,7 +5035,8 @@
         },
         "budget_envelope": {
           "type": "string",
-          "required": false
+          "required": false,
+          "omitempty": true
         },
         "head": {
           "type": "string",
