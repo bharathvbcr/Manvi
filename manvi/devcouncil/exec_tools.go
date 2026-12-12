@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -29,46 +27,33 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		return *refusal
 	}
 
-	decision, err := r.deps.Gate.EvaluateCommand(args.Command, task)
-	if err != nil {
-		return unavailable("command policy decision", err)
-	}
-
-	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, args.Command)
+	// Re-evaluate through Gate.EvaluateCommand after each escalation grant so
+	// every soft refusal (command allowlist and any redirect/argument write
+	// target rules) is approved individually, while hard refusals stop
+	// immediately. Bounded so a non-matching grant can never loop forever.
+	const maxEscalationRounds = 8
+	var decision policy.Decision
+	for round := 0; ; round++ {
+		var err error
+		decision, err = r.deps.Gate.EvaluateCommand(args.Command, task)
+		if err != nil {
+			return unavailable("command policy decision", err)
+		}
+		if !decision.Blocked() {
+			break
+		}
+		if round >= maxEscalationRounds {
+			return r.refusal(decision)
+		}
+		subject := decision.Target
+		if policy.IsCommandRule(decision.Rule) {
+			subject = args.Command
+		}
+		escalated, ok := r.escalate(ctx, decision, subject)
 		if !ok {
 			return r.refusal(decision)
 		}
 		decision = escalated
-
-		// Clearing the command is not clearing the write.
-		//
-		// The gate runs its redirect rung only on a command it is about to
-		// permit, so a command denied when EvaluateCommand ran had its
-		// redirect targets skipped -- and an escalation issues the grant
-		// afterwards. That left the write half judged by nobody: a human
-		// cleared `cat seed.txt > unplanned.txt` and the write landed on a
-		// path a direct write_file would have refused as scope.unplanned. The
-		// human was asked once, about the command.
-		//
-		// Only the redirect rung is re-run, not the whole ladder. Re-running
-		// EvaluateCommand would re-litigate the command half against its
-		// normalized target, which the just-issued grant deliberately does not
-		// match -- the grant is keyed to the raw command the human was shown.
-		taskID := ""
-		if task != nil {
-			taskID = task.ID
-		}
-		refused, err := gate.EvaluateRedirects(args.Command, taskID, task != nil,
-			func(target string) (policy.Decision, error) {
-				return r.deps.Gate.EvaluateWrite(target, task, dc.OpWrite)
-			})
-		if err != nil {
-			return unavailable("redirect target policy decision", err)
-		}
-		if refused.Refused {
-			return r.refusal(refused.Decision)
-		}
 	}
 
 	// The refs as they stand before the shell runs; see refguard.go. A command

@@ -117,17 +117,15 @@ func TestZfixtoolsApprovalCardCarriesTheCommandThatWillRun(t *testing.T) {
 
 // Clearing the command is not clearing the write.
 //
-// The gate evaluates redirect targets only for a command it is about to permit,
-// so a command denied at EvaluateCommand had its targets skipped — and an
-// escalation issues the grant afterwards. That left the write half judged by
-// nobody: a human cleared the command and the redirect landed on a path a
-// direct devcouncil_write_file would have refused as scope.unplanned. The
-// operator was asked once, about the command.
-//
-// Found by integrating two independently-correct fixes, neither of which could
-// see the seam between them.
+// With unified command evaluation and bounded re-evaluation, clearing the
+// command's soft command.not_allowed denial re-evaluates the command and
+// surfaces the redirect target's scope.unplanned refusal as a separate
+// approval prompt. Approving only the command never bypasses the write gate:
+// denying the file prompt refuses the command and creates no file.
 func TestZfixtoolsApprovedCommandStillGatesItsRedirectTarget(t *testing.T) {
-	approver := &zfixtoolsApprover{}
+	approver := &zfixtoolsRuleApprover{
+		allowRules: map[string]bool{string(policy.RuleCommandNotAllowed): true},
+	}
 	f := newFixture(t)
 	f.reg.deps.Approver = approver
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
@@ -137,19 +135,39 @@ func TestZfixtoolsApprovedCommandStillGatesItsRedirectTarget(t *testing.T) {
 		map[string]string{"command": "cat seed.txt > " + unplanned})
 
 	if !result.IsError {
-		t.Fatalf("BYPASS: the human cleared the command and the write to an "+
+		t.Fatalf("BYPASS: the human cleared only the command and the write to an "+
 			"unplanned path went unjudged: %s", result.Text)
 	}
 	if !strings.Contains(result.Text, "scope.unplanned") {
 		t.Fatalf("refused, but not by the write gate: %s", result.Text)
 	}
-	if len(approver.asked) != 1 {
-		t.Fatalf("the approver was asked %d times, want exactly 1 (the command)",
-			len(approver.asked))
+	if len(approver.asked) != 2 {
+		t.Fatalf("the approver was asked %d times, want 2 (command then redirect target): %+v",
+			len(approver.asked), approver.asked)
+	}
+	if approver.asked[0].Rule != string(policy.RuleCommandNotAllowed) {
+		t.Fatalf("first prompt rule = %q, want %q", approver.asked[0].Rule, policy.RuleCommandNotAllowed)
+	}
+	if approver.asked[1].Rule != string(policy.RuleUnplannedScope) || approver.asked[1].Path != unplanned {
+		t.Fatalf("second prompt = rule=%q path=%q, want %q on %q",
+			approver.asked[1].Rule, approver.asked[1].Path, policy.RuleUnplannedScope, unplanned)
 	}
 	if zfixtoolsExists(filepath.Join(f.root, unplanned)) {
 		t.Fatal("the refused redirect still created its target")
 	}
+}
+
+type zfixtoolsRuleApprover struct {
+	allowRules map[string]bool
+	asked      []ui.Request
+}
+
+func (a *zfixtoolsRuleApprover) Approve(_ context.Context, req ui.Request) (ui.Decision, error) {
+	a.asked = append(a.asked, req)
+	if a.allowRules[req.Rule] {
+		return ui.Decision{Allow: true, Reason: "cleared for the test", By: "human"}, nil
+	}
+	return ui.Decision{Allow: false, Reason: "denied for the test", By: "human"}, nil
 }
 
 // TestZfixtoolsEscalationRefusesAnUnnamedSubject: consent to an operation

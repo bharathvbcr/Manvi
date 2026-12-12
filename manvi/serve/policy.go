@@ -1014,12 +1014,22 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	// runs it after settle: the demotion is one of the ways a command that the
 	// ladder refused ends up permitted, and a rung placed before it never sees
 	// those.
-	refusal, err := gate.EvaluateRedirects(p.Command, id, p.Scope != nil, func(target string) (policy.Decision, error) {
-		if p.Root == "" {
-			return policy.Decision{}, errCommandRootMissing
-		}
-		return s.evaluateHostWrite(p.Root, target, dc.OpWrite, false, p.Scope), nil
-	})
+	refusal, err := gate.EvaluateRedirectsOpsInRoot(p.Command, p.Root, id, p.Scope != nil,
+		func(target string, op dc.Operation) (policy.Decision, error) {
+			if p.Root == "" {
+				return policy.Decision{}, errCommandRootMissing
+			}
+			return s.evaluateHostWrite(p.Root, target, op, false, p.Scope), nil
+		},
+		func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
+			if p.Root == "" {
+				return policy.Decision{}, errCommandRootMissing
+			}
+			sd := gate.EvaluateSiblingHardRules(siblingRoot, target, op, s.hardRules, s.subsystemsFor(siblingRoot), nil)
+			s.recordDegraded(sd.Degraded)
+			return sd, nil
+		},
+	)
 	if err != nil {
 		if unreadable {
 			// The line was already refused; a redirect that could not be judged
