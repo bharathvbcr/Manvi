@@ -48,9 +48,11 @@ const laneQueue = 32
 // laneFor names the lane op runs on, or "" for inline.
 func laneFor(op string) string {
 	switch op {
-	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpChatPrepare, OpChatSettle, OpChatForget,
+	case OpHello, OpPolicyCheckFile, OpPolicyCheckCommand, OpGovernanceStatus, OpPolicyBundleVerifyAndApply, OpChatPrepare, OpChatSettle, OpChatForget,
 		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover,
-		OpServeCancel, OpVerifyCancel, OpScanGet, OpScanCancel:
+		OpServeCancel, OpVerifyCancel, OpScanGet, OpScanCancel,
+		OpBudgetRegister, OpBudgetStatus, OpBudgetRecord, OpBudgetRelease,
+		OpMaviStop, OpMaviInterrupt:
 		// serve.status only reads, serve.takeover on a controlling connection
 		// only says it already controls, and cancel/status ops for in-flight
 		// work must never queue behind a slow lane.
@@ -85,6 +87,8 @@ func laneFor(op string) string {
 		// Board-wide read analytics hydrate many items and must not hold up
 		// board CRUD writes (such as work.items.put) on the work lane.
 		return "work-read"
+	case strings.HasPrefix(op, "work.mavi."):
+		return "mavi"
 	case strings.HasPrefix(op, "work.runs.managed."):
 		return "managed"
 	case strings.HasPrefix(op, "work."):

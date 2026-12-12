@@ -499,7 +499,7 @@ func TestSocketReplacesAStaleSocketButNeverALiveOne(t *testing.T) {
 	}
 	live := startSocketServer(t, SocketConfig{Path: path, Options: hostOpts()})
 	c := live.dial()
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the server on the replaced socket does not answer")
 	}
 
@@ -508,7 +508,7 @@ func TestSocketReplacesAStaleSocketButNeverALiveOne(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already being served") {
 		t.Fatalf("a live socket was taken over: %v", err)
 	}
-	if !c.call(OpHello, nil).OK {
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the first server stopped answering after the refused second")
 	}
 }
@@ -570,7 +570,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	mod := newHoldModule()
 	h := startSocketServer(t, SocketConfig{Options: Options{HardRules: true, Modules: []Module{mod}}})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the first client does not control")
 	}
 
@@ -619,7 +619,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 	if !socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)).Controller {
 		t.Fatal("the new controller does not control")
 	}
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the new controller cannot send ops")
 	}
 	if !strings.Contains(h.log.String(), "took over") {
@@ -630,7 +630,7 @@ func TestSocketSecondClientIsRefusedWhileOneControlsAndMayOnlyAskOrTakeOver(t *t
 func TestSocketWaitingClientHandlesOversizedAndEmptyLines(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the first client does not control")
 	}
 
@@ -687,13 +687,13 @@ func TestSocketWaitingClientHandlesOversizedAndEmptyLines(t *testing.T) {
 func TestSocketNewClientAfterTheControllerDisconnectedIsServedWithoutATakeover(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("no first controller")
 	}
 	a.close()
 	h.awaitNoController()
 	b := h.dial()
-	if !b.call(OpHello, nil).OK {
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("the next client after a disconnect was not served")
 	}
 	// A takeover that finds the slot free claims it and says nobody was replaced.
@@ -708,7 +708,8 @@ func TestSocketNewClientAfterTheControllerDisconnectedIsServedWithoutATakeover(t
 
 // The slot is not free while the previous controller's connection is still being
 // served out, so a new client never runs beside a request the old one left in
-// flight. Those requests are given the grace and then cancelled.
+// flight. Those requests are given the grace and then cancelled, and a waiting
+// client promotes automatically once draining finishes.
 func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) {
 	setForTest(t, &disconnectGrace, 200*time.Millisecond)
 	mod := newHoldModule()
@@ -719,15 +720,26 @@ func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) 
 	a.close()
 
 	b := h.dial()
-	wantResponseCode(t, b.call(OpHello, nil), ErrControllerBusy)
+	// While A is draining in disconnectGrace, B can inspect status immediately
+	// and sees the controller draining without cancelling A early.
+	status := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if status.Controller || !status.HasController || status.ControllerState != ControllerStateDraining || status.WaitingClients != 1 {
+		t.Fatalf("status during disconnectGrace: %+v", status)
+	}
 	if mod.cancelled.Load() {
 		t.Fatal("the request was cancelled at once, not after the grace")
 	}
-	waitFor(t, "the abandoned request to be cancelled", mod.cancelled.Load)
-	h.awaitNoController()
-	c := h.dial()
-	if !c.call(OpHello, nil).OK {
-		t.Fatal("no client was served after the old controller's requests ended")
+	// Sending a normal request holds briefly until A drains, then auto-promotes
+	// B without redialing or calling serve.takeover.
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+		t.Fatal("the queued client did not promote after the old controller drained")
+	}
+	if !mod.cancelled.Load() {
+		t.Fatal("B was served before the abandoned request was cancelled")
+	}
+	promoted := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if !promoted.Controller || !promoted.HasController || promoted.ControllerState != ControllerStateActive || promoted.WaitingClients != 0 {
+		t.Fatalf("status after auto-promotion: %+v", promoted)
 	}
 }
 
@@ -760,31 +772,38 @@ func TestSocketTakeoverIsRefusedRetryablyWhenTheOldControllerWillNotEnd(t *testi
 
 	b := h.dial()
 	e := wantResponseCode(t, b.call(OpServeTakeover, nil), ErrControllerBusy)
-	if !e.Retryable || !strings.Contains(e.Message, "nothing changed hands") {
+	if !e.Retryable || !strings.Contains(e.Message, "draining") || strings.Contains(e.Message, "nothing changed hands") {
 		t.Fatalf("%+v", e)
 	}
-	// Fail closed: the old controller has not been replaced, and B still cannot write.
+	// Fail closed: the old controller is draining, and B still cannot write.
 	if !h.srv.hasController() {
 		t.Fatal("the slot was freed with the old controller's request still running")
 	}
-	wantResponseCode(t, b.call(OpHello, nil), ErrControllerBusy)
+	draining := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if draining.Controller || !draining.HasController || draining.ControllerState != ControllerStateDraining || draining.WaitingClients != 1 {
+		t.Fatalf("status during stubborn drain: %+v", draining)
+	}
+	wantResponseCode(t, b.call(OpHello, HelloParams{Protocol: ProtocolVersion}), ErrControllerBusy)
 	a.expectClosed()
 
+	// Once the stubborn request finishes, B promotes automatically without redialing.
 	close(mod.release)
-	h.awaitNoController()
+	waitFor(t, "B to promote automatically", func() bool {
+		return socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)).Controller
+	})
 	took := socketResult[ServeTakeoverResult](t, b.call(OpServeTakeover, nil))
 	if !took.Controller || took.TookOver {
-		t.Fatalf("the retry after the old request ended: %+v", took)
+		t.Fatalf("takeover after automatic promotion: %+v", took)
 	}
-	if !b.call(OpHello, nil).OK {
-		t.Fatal("the controller after the retry cannot send ops")
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+		t.Fatal("the promoted controller cannot send ops")
 	}
 }
 
 func TestSocketTwoTakeoversAtOnceLeaveExactlyOneController(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	a := h.dial()
-	if !a.call(OpHello, nil).OK {
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
 		t.Fatal("no first controller")
 	}
 	b, c := h.dial(), h.dial()
@@ -816,7 +835,7 @@ func TestSocketTwoTakeoversAtOnceLeaveExactlyOneController(t *testing.T) {
 	}
 	working := 0
 	for _, client := range []*socketClient{b, c} {
-		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"hello"}` + "\n"))
+		_, _ = client.conn.Write([]byte(`{"id":"probe","op":"hello","params":{"protocol":1}}` + "\n"))
 		if resp, err := client.read(3 * time.Second); err == nil && resp.ID == "probe" && resp.OK {
 			working++
 		}
@@ -951,11 +970,9 @@ func TestSocketStopAllEndsEveryJobAndSaysWhichEnded(t *testing.T) {
 	c := h.dial()
 
 	for name, params := range map[string]any{
-		"negative wait":   map[string]int{"wait_ms": -1},
-		"wait too long":   map[string]int{"wait_ms": int(maxStopAllWait.Milliseconds()) + 1},
-		"unknown member":  map[string]bool{"everything": true},
-		"not an object":   []int{1},
-		"trailing member": map[string]any{"wait_ms": 10, "x": nil},
+		"negative wait": map[string]int{"wait_ms": -1},
+		"wait too long": map[string]int{"wait_ms": int(maxStopAllWait.Milliseconds()) + 1},
+		"not an object": []int{1},
 	} {
 		if resp := c.call(OpServeStopAll, params); resp.OK || resp.Error.Code != ErrBadRequest {
 			t.Fatalf("%s was accepted: %+v", name, resp)
@@ -965,7 +982,8 @@ func TestSocketStopAllEndsEveryJobAndSaysWhichEnded(t *testing.T) {
 		t.Fatal("a refused stop_all stopped something")
 	}
 
-	res := socketResult[ServeStopAllResult](t, c.call(OpServeStopAll, map[string]int{"wait_ms": 5000}))
+	// Unknown additive fields are ignored per protocol.go.
+	res := socketResult[ServeStopAllResult](t, c.call(OpServeStopAll, map[string]any{"wait_ms": 5000, "extra_future_flag": true}))
 	if len(res.Stopped) != 1 || res.Stopped[0] != "run" || len(res.Pending) != 0 {
 		t.Fatalf("stop_all: %+v", res)
 	}
@@ -1094,5 +1112,323 @@ func TestStdioServerDoesNotServeTheSocketOps(t *testing.T) {
 	}
 	if deadlineFor(OpServeStopAll) <= maxStopAllWait {
 		t.Fatalf("serve.stop_all's deadline %s does not outlast its longest wait %s", deadlineFor(OpServeStopAll), maxStopAllWait)
+	}
+}
+
+func TestSocketPersistentStateSurvivesDisconnectAndTakeover(t *testing.T) {
+	stub := newCountingStub(t, "qwen3:8b")
+	repoDir := t.TempDir()
+	graphDir := filepath.Join(repoDir, ".devcouncil", "graph")
+	if err := os.MkdirAll(graphDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	graphJSON := `{
+		"schema_version": 2,
+		"nodes": [
+			{"id": "a", "path": "pkg/a/planned.go", "area": "pkg/a", "kind": "function"},
+			{"id": "b", "path": "pkg/b/neighbor.go", "area": "pkg/b", "kind": "function"}
+		],
+		"edges": [
+			{"source": "a", "target": "b", "kind": "calls", "confidence": "extracted"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(graphDir, "code_graph.json"), []byte(graphJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := hostOpts()
+	opts.AllowNeighbors = true
+	h := startSocketServer(t, SocketConfig{Options: opts})
+	persistent := h.srv.server
+	if persistent == nil {
+		t.Fatal("ListenSocket did not construct a persistent Server")
+	}
+
+	// Client A warms chat compaction ledger + calibrator, capability.probe cache, and graphCache.
+	a := h.dial()
+	bigResult := strings.Repeat("line of verbose tool output\n", 1000)
+	prepParams := PrepareParams{
+		SessionID:     "conv-1",
+		ContextWindow: 8000,
+		Messages: []WireMessage{
+			{Role: "user", Text: "inspect"},
+			{Role: "assistant", ToolCalls: []WireToolCall{{ID: "call-1", Name: "read_file"}}},
+			{Role: "tool", ToolCallID: "call-1", Text: bigResult},
+			{Role: "user", Text: "step 2"},
+			{Role: "assistant", Text: "working on step 2"},
+			{Role: "user", Text: "step 3"},
+			{Role: "assistant", Text: "working on step 3"},
+			{Role: "user", Text: "step 4"},
+			{Role: "assistant", Text: "working on step 4"},
+			{Role: "user", Text: "step 5"},
+			{Role: "assistant", Text: "working on step 5"},
+		},
+	}
+	firstPrep := socketResult[PrepareResult](t, a.call(OpChatPrepare, prepParams))
+	if len(firstPrep.Steps) == 0 {
+		t.Fatalf("expected initial chat.prepare to compact tool result: %+v", firstPrep)
+	}
+	probeParams := ProbeParams{BaseURL: stub.URL + "/v1", Model: "qwen3:8b"}
+	firstProbe := socketResult[ProbeResult](t, a.call(OpCapabilityProbe, probeParams))
+	if !firstProbe.Discovered {
+		t.Fatalf("expected discovered probe: %+v", firstProbe)
+	}
+	hitsAfterFirst := stub.hits.Load()
+	if hitsAfterFirst == 0 {
+		t.Fatal("expected first probe to hit stub")
+	}
+	if !a.call(OpPolicyCheckFile, FileCheckParams{
+		Root:  repoDir,
+		Path:  "a.go",
+		Scope: &HostScope{TaskID: "t1", PlannedFiles: []string{"b.go"}},
+	}).OK {
+		t.Fatal("policy.check.file failed")
+	}
+
+	// Disconnect A cleanly, then connect B and verify all caches & chat ledger survived.
+	a.close()
+	h.awaitNoController()
+	b := h.dial()
+	if h.srv.server != persistent {
+		t.Fatal("SocketServer replaced its Server instance across disconnect")
+	}
+	// Apply the compacted tool output and pass ObservedPromptTokens so the
+	// calibrator updates against the preserved lastEstimate while the ledger
+	// remembers call-1 is already compacted.
+	prepParams.Messages[2].Text = firstPrep.Steps[0].Text
+	prepParams.ObservedPromptTokens = firstPrep.After * 2
+	secondPrep := socketResult[PrepareResult](t, b.call(OpChatPrepare, prepParams))
+	if len(secondPrep.Steps) != 0 {
+		t.Fatalf("expected compacted ledger to persist across disconnect (no re-compaction), got %+v", secondPrep)
+	}
+	if secondPrep.CalibrationSamples != 1 || secondPrep.CalibrationRatio <= 1 {
+		t.Fatalf("expected calibrator to learn from preserved lastEstimate: %+v", secondPrep)
+	}
+	secondProbe := socketResult[ProbeResult](t, b.call(OpCapabilityProbe, probeParams))
+	if !secondProbe.Discovered || stub.hits.Load() != hitsAfterFirst {
+		t.Fatalf("expected capability.probe cache hit across disconnect: hits %d -> %d", hitsAfterFirst, stub.hits.Load())
+	}
+
+	// Now C takes over from B and verifies state still survives takeover.
+	c := h.dial()
+	took := socketResult[ServeTakeoverResult](t, c.call(OpServeTakeover, nil))
+	if !took.Controller || !took.TookOver {
+		t.Fatalf("takeover: %+v", took)
+	}
+	b.expectClosed()
+	if h.srv.server != persistent {
+		t.Fatal("SocketServer replaced its Server instance across takeover")
+	}
+	prepParams.ObservedPromptTokens = 0
+	thirdPrep := socketResult[PrepareResult](t, c.call(OpChatPrepare, prepParams))
+	if len(thirdPrep.Steps) != 0 || thirdPrep.CalibrationSamples != 1 || thirdPrep.CalibrationRatio != secondPrep.CalibrationRatio {
+		t.Fatalf("chat ledger/calibrator lost across takeover: second=%+v third=%+v", secondPrep, thirdPrep)
+	}
+	thirdProbe := socketResult[ProbeResult](t, c.call(OpCapabilityProbe, probeParams))
+	if !thirdProbe.Discovered || stub.hits.Load() != hitsAfterFirst {
+		t.Fatalf("capability.probe cache lost across takeover: hits %d -> %d", hitsAfterFirst, stub.hits.Load())
+	}
+	h.srv.server.graphCache.mu.Lock()
+	graphEntries := len(h.srv.server.graphCache.entries)
+	h.srv.server.graphCache.mu.Unlock()
+	if graphEntries == 0 {
+		t.Fatal("graphCache entry did not persist across reconnect and takeover")
+	}
+}
+
+func TestSocketHandoverQueuePromotesInFIFOOrder(t *testing.T) {
+	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
+
+	// Idle state reports controller_state="none", has_controller=false, waiting_clients=0.
+	idle := h.srv.status(false)
+	if idle.HasController || idle.ControllerState != ControllerStateNone || idle.WaitingClients != 0 {
+		t.Fatalf("idle status: %+v", idle)
+	}
+
+	a := h.dial()
+	stA := socketResult[ServeStatusResult](t, a.call(OpServeStatus, nil))
+	if !stA.Controller || !stA.HasController || stA.ControllerState != ControllerStateActive || stA.WaitingClients != 0 {
+		t.Fatalf("active status: %+v", stA)
+	}
+
+	// Queue B first, then C.
+	b := h.dial()
+	stB := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if stB.Controller || !stB.HasController || stB.ControllerState != ControllerStateActive || stB.WaitingClients != 1 {
+		t.Fatalf("B queued status: %+v", stB)
+	}
+	c := h.dial()
+	stC := socketResult[ServeStatusResult](t, c.call(OpServeStatus, nil))
+	if stC.Controller || !stC.HasController || stC.ControllerState != ControllerStateActive || stC.WaitingClients != 2 {
+		t.Fatalf("C queued status: %+v", stC)
+	}
+
+	// A disconnects -> B promotes automatically; C remains queued.
+	a.close()
+	waitFor(t, "B to promote", func() bool {
+		return socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)).Controller
+	})
+	stBAfter := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	if !stBAfter.Controller || stBAfter.ControllerState != ControllerStateActive || stBAfter.WaitingClients != 1 {
+		t.Fatalf("B promoted status: %+v", stBAfter)
+	}
+	stCAfterA := socketResult[ServeStatusResult](t, c.call(OpServeStatus, nil))
+	if stCAfterA.Controller || stCAfterA.WaitingClients != 1 {
+		t.Fatalf("C should still be queued behind B: %+v", stCAfterA)
+	}
+	wantResponseCode(t, c.call(OpHello, HelloParams{Protocol: ProtocolVersion}), ErrControllerBusy)
+
+	// B disconnects -> C promotes automatically.
+	b.close()
+	waitFor(t, "C to promote", func() bool {
+		return socketResult[ServeStatusResult](t, c.call(OpServeStatus, nil)).Controller
+	})
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+		t.Fatal("promoted C cannot send ops")
+	}
+	stCPromoted := socketResult[ServeStatusResult](t, c.call(OpServeStatus, nil))
+	if !stCPromoted.Controller || stCPromoted.WaitingClients != 0 {
+		t.Fatalf("C promoted status: %+v", stCPromoted)
+	}
+
+	// C disconnects -> back to idle.
+	c.close()
+	h.awaitNoController()
+	idleAgain := h.srv.status(false)
+	if idleAgain.HasController || idleAgain.ControllerState != ControllerStateNone || idleAgain.WaitingClients != 0 {
+		t.Fatalf("idle status after all clients left: %+v", idleAgain)
+	}
+}
+
+func TestSocketTakeoverTimeoutPreservesFrontOfQueuePriority(t *testing.T) {
+	setForTest(t, &takeoverWait, 150*time.Millisecond)
+	mod := newHoldModule()
+	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
+
+	a := h.dial()
+	a.send("test.stubborn", nil)
+	mod.awaitEntered(t)
+
+	// B queues first, then C queues second and initiates serve.takeover.
+	b := h.dial()
+	if st := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)); st.WaitingClients != 1 {
+		t.Fatalf("B status: %+v", st)
+	}
+	c := h.dial()
+	if st := socketResult[ServeStatusResult](t, c.call(OpServeStatus, nil)); st.WaitingClients != 2 {
+		t.Fatalf("C status: %+v", st)
+	}
+
+	e := wantResponseCode(t, c.call(OpServeTakeover, nil), ErrControllerBusy)
+	if !e.Retryable || !strings.Contains(e.Message, "draining") {
+		t.Fatalf("expected explicit draining error, got %+v", e)
+	}
+	a.expectClosed()
+
+	// Release A's stubborn request: C must promote ahead of B because C took over.
+	close(mod.release)
+	waitFor(t, "C to promote with takeover priority", func() bool {
+		return socketResult[ServeStatusResult](t, c.call(OpServeStatus, nil)).Controller
+	})
+	if !c.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+		t.Fatal("C cannot send ops after priority promotion")
+	}
+	if stB := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)); stB.Controller || stB.WaitingClients != 1 {
+		t.Fatalf("B should remain queued behind C: %+v", stB)
+	}
+
+	// Once C disconnects, B promotes next.
+	c.close()
+	waitFor(t, "B to promote after C leaves", func() bool {
+		return socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil)).Controller
+	})
+	if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+		t.Fatal("B cannot send ops after promoting")
+	}
+}
+
+func TestSocketWaitingIdleClosesIdleQueuedConnection(t *testing.T) {
+	setForTest(t, &waitingIdle, 120*time.Millisecond)
+	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
+	a := h.dial()
+	if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+		t.Fatal("A does not control")
+	}
+
+	b := h.dial()
+	waitFor(t, "B to enter waiting queue", func() bool {
+		return socketResult[ServeStatusResult](t, a.call(OpServeStatus, nil)).WaitingClients == 1
+	})
+	// B sends nothing; waitingIdle closes it and removes it from the queue.
+	b.expectClosed()
+	waitFor(t, "waiting_clients to return to 0", func() bool {
+		return socketResult[ServeStatusResult](t, a.call(OpServeStatus, nil)).WaitingClients == 0
+	})
+}
+
+func TestSocketZeroCrossConnectionResponseLeakage(t *testing.T) {
+	setForTest(t, &disconnectGrace, 150*time.Millisecond)
+	mod := newHoldModule()
+	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
+
+	a := h.dial()
+	a.send("test.hold", nil)
+	mod.awaitEntered(t)
+	a.close()
+
+	b := h.dial()
+	// B sends hello during disconnectGrace and promotes after A's lane drains.
+	resp := b.call(OpHello, HelloParams{Protocol: ProtocolVersion})
+	if !resp.OK {
+		t.Fatalf("B hello failed: %+v", resp.Error)
+	}
+	// No stray response from A's cancelled test.hold may appear on B's socket.
+	b.expectSilence(120 * time.Millisecond)
+}
+
+func TestSocketTakeoverShutdownRefusalsAreNotRetryable(t *testing.T) {
+	// Case 1: server is already closing before takeover acquires the slot.
+	s := &SocketServer{closing: true}
+	_, _, e := s.takeover(context.Background(), &waiter{promoted: make(chan struct{})})
+	if e == nil || e.Code != ErrControllerBusy || e.Retryable {
+		t.Fatalf("takeover while closing = %+v, want non-retryable %s", e, ErrControllerBusy)
+	}
+
+	// Case 2: context is cancelled while waiting for the previous controller to drain.
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s2 := &SocketServer{
+		ctrl: &controller{
+			conn:   a,
+			cancel: func() {},
+			done:   make(chan struct{}),
+		},
+	}
+	_, _, e = s2.takeover(ctx, &waiter{promoted: make(chan struct{})})
+	if e == nil || e.Code != ErrControllerBusy || e.Retryable {
+		t.Fatalf("takeover on cancelled ctx = %+v, want non-retryable %s", e, ErrControllerBusy)
+	}
+
+	// Case 3: server enters closing while waiting for the previous controller to drain.
+	done := make(chan struct{})
+	close(done)
+	c, d := net.Pipe()
+	defer c.Close()
+	defer d.Close()
+	var s3 *SocketServer
+	s3 = &SocketServer{
+		cfg: SocketConfig{Log: io.Discard},
+		ctrl: &controller{
+			conn:   c,
+			cancel: func() { s3.closing = true },
+			done:   done,
+		},
+	}
+	_, _, e = s3.takeover(context.Background(), &waiter{promoted: make(chan struct{})})
+	if e == nil || e.Code != ErrControllerBusy || e.Retryable {
+		t.Fatalf("takeover when closing mid-wait = %+v, want non-retryable %s", e, ErrControllerBusy)
 	}
 }

@@ -1287,10 +1287,11 @@
         <tr><td data-label="Behaviour">Operator escalation (TUI)</td><td data-label="strict">Prompts a modal</td><td data-label="dev (default)">No prompts</td><td data-label="yolo">No prompts</td></tr>
         <tr><td data-label="Behaviour">Run classification</td><td data-label="strict">Strict</td><td data-label="dev (default)">Weakened</td><td data-label="yolo">Weakened</td></tr>
         <tr><td data-label="Behaviour">Who may grant</td><td data-label="strict">Human / agent</td><td data-label="dev (default)">Human / agent</td><td data-label="yolo">Human only</td></tr>
+        <tr><td data-label="Behaviour"><code>manvi serve --posture</code></td><td data-label="strict"><code>devcouncil</code> (hard rules on)</td><td data-label="dev (default)"><code>host</code> (demotes taskless soft rules)</td><td data-label="yolo"><code>host</code> / <code>devcouncil</code> with hard rules off</td></tr>
       </tbody>
     </table>
     </div>
-    <p class="note">Posture constrains <em>writing</em>, never <em>looking</em>: <code>devcouncil_read_file</code>, <code>devcouncil_list_dir</code>, <code>devcouncil_grep</code> and <code>devcouncil_find_files</code> are limited by root containment alone and never enter the policy gate. A <code>dev</code> run that denied nothing is not evidence that nothing would have been denied, which is why a demoted run is never reported as strictly clean.</p>
+    <p class="note">Posture constrains <em>writing</em>, never <em>looking</em>: <code>devcouncil_read_file</code>, <code>devcouncil_list_dir</code>, <code>devcouncil_grep</code> and <code>devcouncil_find_files</code> are limited by root containment alone and never enter the policy gate. A <code>dev</code> run that denied nothing is not evidence that nothing would have been denied, which is why a demoted run is never reported as strictly clean. Over the sidecar plane, <code>manvi serve</code> maps <code>devcouncil</code> onto <code>strict</code> (when hard rules and flags are intact), <code>host</code> onto <code>dev</code>, and disabled hard rules onto <code>yolo</code>, emitting the same canonical <code>posture_tier</code> and non-strict reasons as the TUI.</p>
   </section>
 
   <section id="simulator">

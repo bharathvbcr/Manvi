@@ -192,6 +192,16 @@ under **Unreleased** in the same commit as the code.
   and empty slash segments, `..` path-traversal segments, control characters,
   and shell metacharacters in `tool_name`.
 - `llm/local`: Ollama context discovery now reads the runtime window from `/api/ps` (`context_length`) and `/api/show` `parameters` (`num_ctx`) rather than trusting `model_info.<arch>.context_length` (the GGUF training maximum) as a runtime budget. Outgoing Ollama chat requests send `options.num_ctx` matching the resolved window (clamped to the model's training maximum), while non-Ollama servers (vLLM, llama.cpp, MLX, xAI) never receive Ollama-specific `options` or `num_ctx` fields.
+- `manvi serve --listen`: `SocketServer` now constructs one persistent `Server`
+  instance and attaches each controller via `Server.Attach`, preserving chat
+  compaction ledgers, token calibrators, `capability.probe` caches, and
+  `graphCache` entries across reconnects and takeovers. Waiting connections
+  enter a bounded FIFO handover queue that auto-promotes in arrival order once
+  draining completes (and holds a first request briefly during
+  `disconnectGrace`), `serve.status` adds `has_controller`, `controller_state`
+  (`none`, `active`, `draining`), and `waiting_clients`, and a timed-out
+  `serve.takeover` returns an explicit draining error while preserving
+  front-of-queue handover priority.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context

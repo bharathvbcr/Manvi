@@ -8,8 +8,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 )
 
 // A verification or scan reads the worktree's diff, and a managed harness
@@ -109,9 +107,9 @@ func TestAVerificationIsRefusedWhileAHarnessPrepareHoldsTheWorktree(t *testing.T
 		t.Fatal(err)
 	}
 	_, err := h.runner.Start(context.Background(), h.params("t", "req-1"))
-	var refusal *store.WorkbenchError
-	if !errors.As(err, &refusal) || refusal.Code != ErrHarnessBusy {
-		t.Fatalf("Start = %v, want %s: the prepare's block is about to be in the diff", err, ErrHarnessBusy)
+	var refusal *Error
+	if !errors.As(err, &refusal) || refusal.Code != ErrHarnessBusy || !refusal.Retryable {
+		t.Fatalf("Start = %v, want retryable %s: the prepare's block is about to be in the diff", err, ErrHarnessBusy)
 	}
 }
 

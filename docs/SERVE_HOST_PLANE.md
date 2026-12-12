@@ -562,14 +562,15 @@ are never two writers.
 | Situation | What happens |
 |---|---|
 | The slot is free | The connection controls at once. No handshake is needed; a stdio host's bytes work unchanged. |
-| A controller is attached | The new connection is a *waiting* connection. Every request except `serve.status` and `serve.takeover` is answered `E_CONTROLLER_BUSY` (retryable) and never reaches an op. `serve.status` works and says `controller: false`. |
-| The controller disconnects (closes, or its process dies and the kernel closes the socket) | **Handover.** The next client to connect controls. The slot is free only once the previous controller's connection has been fully served out: requests it left in flight get 5 s to answer a half-closed peer and are then cancelled, so a new client never runs beside a request the old one left behind. |
-| `serve.takeover` on a waiting connection | The current controller is cancelled and its connection closed; the server waits (10 s) for its requests to end; only then does the caller control, and the answer says `took_over: true`. If they do not end in time the takeover is refused `E_CONTROLLER_BUSY` (retryable, "nothing changed hands") — failing closed beats two writers. Two takeovers at once leave exactly one able to write; a takeover replaces whoever controls, including one that took over a moment before. |
+| A controller is attached | The new connection enters a bounded FIFO handover queue as a *waiting* connection. `serve.status` answers immediately with `controller: false`, `has_controller: true`, `controller_state` (`"active"` or `"draining"`), and `waiting_clients`. When the controller is `"active"`, every request except `serve.status` and `serve.takeover` is answered `E_CONTROLLER_BUSY` (retryable) and never reaches an op. When the controller is `"draining"` from a disconnect and this connection is at the head of the queue, a first request is held briefly until draining finishes and then answered on the persistent server without polling. |
+| The controller disconnects (closes, or its process dies and the kernel closes the socket) | **Handover.** The slot is marked `"draining"` while in-flight requests get up to 5 s (`disconnectGrace`) to finish before being cancelled. Once draining completes, the head of the FIFO handover queue promotes automatically to the persistent `Server` (preserving chat compaction ledgers, token calibrators, capability probe caches, and subsystem graph caches). |
+| `serve.takeover` on a waiting connection | The current controller is marked `"draining"`, cancelled, and its connection closed, and the caller is moved to the front of the handover queue. The server waits (10 s) for draining to finish; only then does the caller control, and the answer says `took_over: true`. If draining does not finish in time, the takeover returns a retryable `E_CONTROLLER_BUSY` error stating that the previous controller was closed and is still draining, while preserving the caller's front-of-queue priority so it promotes automatically as soon as draining completes. Two takeovers at once leave exactly one able to write; a takeover replaces whoever controls, including one that took over a moment before. |
 | `serve.takeover` with the slot free, or by the controller | Claims the slot / reports that it already has it (`took_over: false`). |
 
 A client that wants to adopt what is running connects, sends `serve.status`, and
-decides: if it is the controller it has what it needs; if not, it waits and retries or
-takes over on purpose.
+decides: if it is the controller it has what it needs; if another controller is draining it
+will promote automatically in FIFO order; if another controller is active it may wait in
+the handover queue or take over on purpose.
 
 ### Adopting running jobs
 

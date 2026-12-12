@@ -2,11 +2,11 @@ package serve
 
 import (
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
@@ -33,6 +33,18 @@ const OpWorkAssistComplete = "work.assist.complete"
 // the runner's redacted provider text.
 const ErrProviderAuth = "E_PROVIDER_AUTH"
 
+// ErrBudgetExceeded (declared in budget_pool.go) also answers a background
+// cloud assist call refused because the server's sliding-window call limit or
+// daily token budget was reached. Interactive callers and local providers are
+// unaffected.
+
+// Assist caller classes distinguish interactive user actions from background
+// automation. Omitted caller_class defaults to AssistCallerInteractive.
+const (
+	AssistCallerInteractive = "interactive"
+	AssistCallerBackground  = "background"
+)
+
 // The per-call limits. A request over any of them is refused whole, never
 // truncated, so the host never sees an answer to a prompt it did not send.
 const (
@@ -46,6 +58,11 @@ const (
 	// than the bound, so a request over the bound reaches the handler and is
 	// refused immediately instead of waiting in the lane's queue for a slot.
 	assistLaneWidth = maxAssistInFlight + 1
+
+	// Default rate and daily token budgets for background cloud assist calls.
+	defaultBackgroundAssistWindow      = time.Hour
+	defaultBackgroundAssistMaxCalls    = 20
+	defaultBackgroundAssistDailyTokens = 200_000
 )
 
 // AssistParams is the request. System and User may be absent only in a dry run.
@@ -57,6 +74,39 @@ type AssistParams struct {
 	MaxOutputTokens int `json:"max_output_tokens"`
 	// DryRun makes no model call and returns the model's capability only.
 	DryRun bool `json:"dry_run,omitempty"`
+	// CallerClass distinguishes interactive user actions ("interactive", default)
+	// from background loops ("background"). Background cloud calls are bounded by
+	// the server's sliding-window rate limit and daily token budget.
+	CallerClass string `json:"caller_class,omitempty"`
+}
+
+// AssistBudget configures the sliding-window rate limit and daily token budget
+// enforced on background cloud assist calls. Zero fields fall back to defaults.
+type AssistBudget struct {
+	Window         time.Duration
+	MaxCalls       int
+	MaxDailyTokens int
+}
+
+func (b AssistBudget) effective() AssistBudget {
+	out := b
+	if out.Window <= 0 {
+		out.Window = defaultBackgroundAssistWindow
+	}
+	if out.MaxCalls <= 0 {
+		out.MaxCalls = defaultBackgroundAssistMaxCalls
+	}
+	if out.MaxDailyTokens <= 0 {
+		out.MaxDailyTokens = defaultBackgroundAssistDailyTokens
+	}
+	return out
+}
+
+func effectiveCallerClass(raw string) string {
+	if raw == "" {
+		return AssistCallerInteractive
+	}
+	return raw
 }
 
 // AssistResult is the completion. Reasoning is the model's own, kept apart and
@@ -83,20 +133,24 @@ type AssistResult struct {
 	Redactions int `json:"redactions"`
 }
 
-// decodeAssistParams reads and validates the request. It is stricter than the
-// decoder every other op uses: an unknown or case-variant member, a duplicate
-// member, invalid UTF-8 (a raw byte or a lone surrogate escape) and trailing
-// content are all refused, because a prompt that was silently repaired is not
-// the prompt the host sent.
+// decodeAssistParams reads and validates the request. Unknown keys are ignored
+// per the wire protocol, while structural validation (case-sensitive matching,
+// duplicate member rejection, valid UTF-8 without lone surrogates, and no
+// trailing content) is enforced by decodeWireParams.
 func decodeAssistParams(raw []byte) (AssistParams, *Error) {
 	var params AssistParams
 	if len(raw) == 0 {
 		return params, badRequest("assist params are required")
 	}
-	if err := json.Unmarshal(raw, &params, json.RejectUnknownMembers(true)); err != nil {
+	if err := decodeWireParams(raw, &params); err != nil {
 		return params, badRequest("assist params: %v", err)
 	}
+	if params.CallerClass == "" {
+		params.CallerClass = AssistCallerInteractive
+	}
 	switch {
+	case params.CallerClass != AssistCallerInteractive && params.CallerClass != AssistCallerBackground:
+		return params, badRequest("assist caller_class must be %q or %q, not %q", AssistCallerInteractive, AssistCallerBackground, params.CallerClass)
 	case len(params.System) > maxAssistSystemBytes:
 		return params, badRequest("assist system prompt is %d bytes; the limit is %d", len(params.System), maxAssistSystemBytes)
 	case len(params.User) > maxAssistUserBytes:
@@ -115,9 +169,29 @@ func decodeAssistParams(raw []byte) (AssistParams, *Error) {
 // ready. It is separate from the enhancement slot (EnhancementRunner.active) on
 // purpose.
 type assistState struct {
-	mu       sync.Mutex
-	next     int
-	inflight map[int]context.CancelFunc
+	mu               sync.Mutex
+	next             int
+	inflight         map[int]context.CancelFunc
+	budget           AssistBudget
+	now              func() time.Time
+	bgCallTimestamps []time.Time
+	bgTokenDay       string
+	bgDailyTokens    int
+}
+
+func (s *assistState) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// SetAssistBudget configures the sliding-window rate limit and daily token
+// budget enforced on background cloud assist calls.
+func (r *EnhancementRunner) SetAssistBudget(budget AssistBudget) {
+	r.assist.mu.Lock()
+	r.assist.budget = budget
+	r.assist.mu.Unlock()
 }
 
 // assistFailure carries a provider's error as the runner's redacted text while
@@ -134,10 +208,12 @@ func (r *EnhancementRunner) assistError(err error) error {
 	return &assistFailure{text: r.errorText(err), cause: err}
 }
 
-// begin admits one model call, or refuses it: the runner is closed, or
-// maxAssistInFlight calls are already running. The closed check and the
-// registration are one step, so Close cannot miss a call it should cancel.
-func (s *assistState) begin(r *EnhancementRunner, cancel context.CancelFunc) (int, error) {
+// begin admits one model call, or refuses it: the runner is closed,
+// maxAssistInFlight calls are already running, or (when enforceBudget is true)
+// the background cloud call rate or daily token budget has been reached. The
+// closed check and the registration are one step, so Close cannot miss a call
+// it should cancel.
+func (s *assistState) begin(r *EnhancementRunner, cancel context.CancelFunc, enforceBudget bool) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -149,12 +225,59 @@ func (s *assistState) begin(r *EnhancementRunner, cancel context.CancelFunc) (in
 		return 0, &Error{Code: ErrBusy, Retryable: true,
 			Message: fmt.Sprintf("%d assist calls are already in flight; retry when one finishes", maxAssistInFlight)}
 	}
+	if enforceBudget {
+		budget := s.budget.effective()
+		now := s.currentTime().UTC()
+		cutoff := now.Add(-budget.Window)
+		kept := s.bgCallTimestamps[:0]
+		for _, ts := range s.bgCallTimestamps {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		s.bgCallTimestamps = kept
+
+		day := now.Format("2006-01-02")
+		if s.bgTokenDay != day {
+			s.bgTokenDay = day
+			s.bgDailyTokens = 0
+		}
+		if len(s.bgCallTimestamps) >= budget.MaxCalls {
+			return 0, &Error{
+				Code:      ErrBudgetExceeded,
+				Retryable: true,
+				Message:   fmt.Sprintf("background assist rate limit reached (%d calls per %s)", budget.MaxCalls, budget.Window),
+			}
+		}
+		if s.bgDailyTokens >= budget.MaxDailyTokens {
+			return 0, &Error{
+				Code:      ErrBudgetExceeded,
+				Retryable: true,
+				Message:   fmt.Sprintf("background assist daily token budget reached (%d/%d tokens)", s.bgDailyTokens, budget.MaxDailyTokens),
+			}
+		}
+		s.bgCallTimestamps = append(s.bgCallTimestamps, now)
+	}
 	if s.inflight == nil {
 		s.inflight = map[int]context.CancelFunc{}
 	}
 	s.next++
 	s.inflight[s.next] = cancel
 	return s.next, nil
+}
+
+func (s *assistState) recordTokens(tokens int) {
+	if tokens <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	day := s.currentTime().UTC().Format("2006-01-02")
+	if s.bgTokenDay != day {
+		s.bgTokenDay = day
+		s.bgDailyTokens = 0
+	}
+	s.bgDailyTokens += tokens
 }
 
 func (s *assistState) end(id int) {
@@ -183,9 +306,10 @@ func (r *EnhancementRunner) Assist(ctx context.Context, params AssistParams, sel
 	if params.DryRun {
 		return r.assistDryRun(ctx, params, selection)
 	}
+	enforceBudget := selection.Provider == anthropic.Name && effectiveCallerClass(params.CallerClass) == AssistCallerBackground
 	jobCtx, cancel := context.WithTimeout(ctx, enhancementJobTimeout)
 	defer cancel()
-	id, err := r.assist.begin(r, cancel)
+	id, err := r.assist.begin(r, cancel, enforceBudget)
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +325,9 @@ func (r *EnhancementRunner) Assist(ctx context.Context, params AssistParams, sel
 			return nil, &Error{Code: ErrProviderAuth, Message: r.errorText(err)}
 		}
 		return nil, r.assistError(err)
+	}
+	if enforceBudget {
+		r.assist.recordTokens(done.Usage.InputTokens + done.Usage.OutputTokens)
 	}
 	return &AssistResult{
 		OK: true, Provider: selection.Provider, Model: selection.Model,

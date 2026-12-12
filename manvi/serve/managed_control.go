@@ -33,6 +33,35 @@ func (r *ManagedRunner) liveJobs() []*managedJob {
 // LiveJobCount is how many managed jobs have not ended.
 func (r *ManagedRunner) LiveJobCount() int { return len(r.liveJobs()) }
 
+// ActiveCount is the count of live managed jobs, active background process-group
+// reapers, and armed follow-up queues that have not yet been launched.
+func (r *ManagedRunner) ActiveCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, j := range r.jobs {
+		select {
+		case <-j.done:
+		default:
+			n++
+		}
+	}
+	for _, b := range r.blocked {
+		if b != nil && b.session != nil && !b.gaveUp {
+			n++
+		}
+	}
+	for _, f := range r.follows {
+		if f != nil && !f.taken {
+			n++
+		}
+	}
+	return n
+}
+
 // Jobs describes the managed jobs that have not ended. It reads and changes
 // nothing, so a host may ask at any time, including before it has decided
 // whether it owns what it finds.

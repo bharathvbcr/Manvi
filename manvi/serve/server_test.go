@@ -2,20 +2,25 @@ package serve
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
 // roundTrip drives the server over one in-memory stdio pair and returns the
@@ -321,7 +326,7 @@ func TestBadRequestLinesFlushBeforeEOF(t *testing.T) {
 		t.Fatalf("empty id response = %+v, want %s", missingID, ErrBadRequest)
 	}
 
-	if _, err := io.WriteString(inW, `{"id":"live","op":"hello"}`+"\n"); err != nil {
+	if _, err := io.WriteString(inW, `{"id":"live","op":"hello","params":{"protocol":1}}`+"\n"); err != nil {
 		t.Fatal(err)
 	}
 	okResp := readLineWithTimeout("valid hello after bad lines")
@@ -441,12 +446,37 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp := roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: params})[0]
-	if resp.OK {
-		t.Fatal("a protocol mismatch was accepted")
+	if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+		t.Fatalf("a protocol mismatch was accepted or returned wrong code: %+v", resp)
 	}
 
-	// And the matching version is accepted, reporting what it serves.
-	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello})[0]
+	// Omitted params, null params, empty object, protocol: 0, and negative
+	// protocol are all refused with E_BAD_REQUEST.
+	for _, tc := range []struct {
+		name   string
+		params json.RawMessage
+	}{
+		{"omitted params", nil},
+		{"null params", json.RawMessage(`null`)},
+		{"empty object", json.RawMessage(`{}`)},
+		{"zero protocol", json.RawMessage(`{"protocol":0}`)},
+		{"negative protocol", json.RawMessage(`{"protocol":-1}`)},
+		{"inverted range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":1}`)},
+		{"protocol outside range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":3}`)},
+		{"disjoint range", json.RawMessage(`{"protocol":2,"min_protocol":2,"max_protocol":3}`)},
+		{"negative min_protocol", json.RawMessage(`{"protocol":1,"min_protocol":-1}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := roundTrip(t, hostOpts(), Request{ID: "bad", Op: OpHello, Params: tc.params})[0]
+			if r.OK || r.Error == nil || r.Error.Code != ErrBadRequest {
+				t.Fatalf("%s: got %+v, want E_BAD_REQUEST", tc.name, r)
+			}
+		})
+	}
+
+	// Legacy Protocol 1 hosts sending {"protocol": 1, "host": "gitpulse"} keep
+	// working and receive min_protocol and max_protocol bounds.
+	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":1,"host":"gitpulse"}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}
@@ -457,11 +487,32 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 	if hello.Protocol != ProtocolVersion {
 		t.Errorf("Protocol = %d, want %d", hello.Protocol, ProtocolVersion)
 	}
+	if hello.MinProtocol != MinProtocolVersion || hello.MaxProtocol != MaxProtocolVersion {
+		t.Errorf("negotiated range = [%d, %d], want [%d, %d]", hello.MinProtocol, hello.MaxProtocol, MinProtocolVersion, MaxProtocolVersion)
+	}
 	if len(hello.Ops) == 0 {
 		t.Error("hello listed no ops, so a host cannot tell what this build serves")
 	}
 	if hello.Posture != string(PostureHost) {
 		t.Errorf("Posture = %q, want %q", hello.Posture, PostureHost)
+	}
+
+	// A newer host advertising an overlapping min_protocol..max_protocol range
+	// negotiates Protocol 1 cleanly, and unknown request fields are ignored.
+	resp = roundTrip(t, hostOpts(), Request{
+		ID:     "neg",
+		Op:     OpHello,
+		Params: json.RawMessage(`{"protocol":2,"min_protocol":1,"max_protocol":2,"host":"gitpulse","future_flag":true}`),
+	})[0]
+	if !resp.OK {
+		t.Fatalf("overlapping range negotiation failed: %+v", resp.Error)
+	}
+	var negotiated HelloResult
+	if err := json.Unmarshal(resp.Result, &negotiated); err != nil {
+		t.Fatal(err)
+	}
+	if negotiated.Protocol != 1 || negotiated.MinProtocol != MinProtocolVersion || negotiated.MaxProtocol != MaxProtocolVersion {
+		t.Errorf("negotiated = %+v, want protocol=1 range=[%d,%d]", negotiated, MinProtocolVersion, MaxProtocolVersion)
 	}
 }
 
@@ -661,7 +712,7 @@ func TestCancellationEndsServeWhileStdinStaysOpen(t *testing.T) {
 	go func() { done <- srv.Serve(ctx, pr) }()
 
 	// One full round trip proves the server was live on the blocking read.
-	req, err := json.Marshal(Request{ID: "live", Op: OpHello})
+	req, err := json.Marshal(Request{ID: "live", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -824,5 +875,224 @@ func TestProbeRefusesATimeoutThatWouldWedgeTheDispatcher(t *testing.T) {
 					responses[0].Error.Code, ErrBadRequest, responses[0].Error.Code)
 			}
 		})
+	}
+}
+
+type failWriter struct{ err error }
+
+func (f failWriter) Write([]byte) (int, error) { return 0, f.err }
+
+func TestServerAttachReusesStateAndResetsWriteError(t *testing.T) {
+	mod := newHoldModule()
+	srv := New(io.Discard, Options{HardRules: true, Modules: []Module{mod}})
+
+	// First attachment hits a write error on a lane op so laneErr is recorded.
+	writeErr := errors.New("broken pipe")
+	close(mod.release)
+	err := srv.Attach(context.Background(), strings.NewReader(`{"id":"1","op":"test.hold"}`+"\n"), failWriter{err: writeErr})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("first Attach err = %v, want %v", err, writeErr)
+	}
+
+	// Second attachment with a healthy writer must not inherit the stale laneErr.
+	var out bytes.Buffer
+	if err := srv.Attach(context.Background(), strings.NewReader(`{"id":"2","op":"hello","params":{"protocol":1}}`+"\n"), &out); err != nil {
+		t.Fatalf("second Attach inherited stale error: %v", err)
+	}
+	var resp Response
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("decode second Attach response %q: %v", out.String(), err)
+	}
+	if !resp.OK || resp.ID != "2" {
+		t.Fatalf("second Attach response: %+v", resp)
+	}
+}
+
+func TestServerAttachRejectsConcurrentAttachment(t *testing.T) {
+	srv := New(io.Discard, hostOpts())
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close(); _ = pr.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Attach(ctx, pr, io.Discard)
+	}()
+
+	// Wait until the first Attach holds attachMu.
+	waitFor(t, "first Attach to acquire attachMu", func() bool {
+		if srv.attachMu.TryLock() {
+			srv.attachMu.Unlock()
+			return false
+		}
+		return true
+	})
+
+	if err := srv.Attach(context.Background(), strings.NewReader(`{"id":"x","op":"hello"}`+"\n"), io.Discard); err == nil {
+		t.Fatal("concurrent Attach succeeded; expected single-writer rejection")
+	}
+
+	cancel()
+	_ = pw.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("first Attach returned %v", err)
+	}
+}
+
+func TestGovernanceSummaryMatchesTUIStrictSummary(t *testing.T) {
+	cases := []struct {
+		name           string
+		opts           Options
+		wantTier       string
+		wantServe      string
+		wantStrict     bool
+		wantReasons    []string
+		wantGrantCount int
+	}{
+		{
+			name:       "strict devcouncil with hard rules",
+			opts:       Options{HardRules: true, Posture: PostureDevCouncil, PostureTier: flags.PostureStrict},
+			wantTier:   flags.PostureStrict,
+			wantServe:  string(PostureDevCouncil),
+			wantStrict: true,
+		},
+		{
+			name:        "host posture maps to dev tier",
+			opts:        Options{HardRules: true, Posture: PostureHost},
+			wantTier:    flags.PostureDev,
+			wantServe:   string(PostureHost),
+			wantStrict:  false,
+			wantReasons: []string{flags.DescribePosture(flags.PostureDev).Short},
+		},
+		{
+			name: "dev posture does not double count its own weakened flag",
+			opts: Options{
+				HardRules:     true,
+				Posture:       PostureHost,
+				PostureTier:   flags.PostureDev,
+				WeakenedFlags: []string{"harness.posture=dev (default)"},
+			},
+			wantTier:    flags.PostureDev,
+			wantServe:   string(PostureHost),
+			wantStrict:  false,
+			wantReasons: []string{flags.DescribePosture(flags.PostureDev).Short},
+		},
+		{
+			name: "yolo with extra weakened flag, degraded checks, and active grants",
+			opts: Options{
+				HardRules:        false,
+				Posture:          PostureHost,
+				PostureTier:      flags.PostureYolo,
+				WeakenedFlags:    []string{"harness.posture=yolo (cli)", "policy.file.mode=advisory (override)"},
+				DegradedChecks:   []string{"repomap"},
+				ActiveGrantCount: 2,
+			},
+			wantTier:   flags.PostureYolo,
+			wantServe:  string(PostureHost),
+			wantStrict: false,
+			wantReasons: []string{
+				flags.DescribePosture(flags.PostureYolo).Short,
+				"1 safety flag(s) off default",
+				"1 check(s) could not run",
+				"2 override(s) applied",
+			},
+			wantGrantCount: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			responses := roundTrip(t, tc.opts,
+				Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+				Request{ID: "g", Op: OpGovernanceStatus},
+			)
+			if len(responses) != 2 || !responses[0].OK || !responses[1].OK {
+				t.Fatalf("unexpected responses: %+v", responses)
+			}
+			var hello HelloResult
+			if err := json.Unmarshal(responses[0].Result, &hello); err != nil {
+				t.Fatal(err)
+			}
+			if hello.Protocol != ProtocolVersion {
+				t.Fatalf("protocol = %d, want %d", hello.Protocol, ProtocolVersion)
+			}
+			if !slices.Contains(hello.Ops, OpGovernanceStatus) {
+				t.Fatalf("hello ops missing %q: %v", OpGovernanceStatus, hello.Ops)
+			}
+			if hello.Governance == nil {
+				t.Fatal("hello.governance is nil")
+			}
+
+			var gov GovernanceSummary
+			if err := json.Unmarshal(responses[1].Result, &gov); err != nil {
+				t.Fatal(err)
+			}
+			if gov.PostureTier != tc.wantTier || hello.Governance.PostureTier != tc.wantTier {
+				t.Fatalf("posture_tier = %q (hello %q), want %q", gov.PostureTier, hello.Governance.PostureTier, tc.wantTier)
+			}
+			if gov.ServePosture != tc.wantServe {
+				t.Fatalf("serve_posture = %q, want %q", gov.ServePosture, tc.wantServe)
+			}
+			if gov.StrictRun != tc.wantStrict {
+				t.Fatalf("strict_run = %v, want %v", gov.StrictRun, tc.wantStrict)
+			}
+			if gov.ActiveGrantCount != tc.wantGrantCount {
+				t.Fatalf("active_grant_count = %d, want %d", gov.ActiveGrantCount, tc.wantGrantCount)
+			}
+			if !slices.Equal(gov.NonStrictReasons, tc.wantReasons) && (len(gov.NonStrictReasons) != 0 || len(tc.wantReasons) != 0) {
+				t.Fatalf("non_strict_reasons = %v, want %v", gov.NonStrictReasons, tc.wantReasons)
+			}
+
+			// Cross-surface parity: verify exact match with tui.Status.StrictSummary.
+			tuiStrict, tuiWhy := tui.Status{
+				Posture:  gov.PostureTier,
+				Weakened: gov.WeakenedFlags,
+				Degraded: gov.DegradedChecks,
+				Grants:   gov.ActiveGrantCount,
+			}.StrictSummary()
+			if tuiStrict != gov.StrictRun {
+				t.Fatalf("TUI StrictSummary strict = %v, serve strict_run = %v", tuiStrict, gov.StrictRun)
+			}
+			if gotWhy := strings.Join(gov.NonStrictReasons, "; "); gotWhy != tuiWhy {
+				t.Fatalf("serve non_strict_reasons = %q, TUI StrictSummary = %q", gotWhy, tuiWhy)
+			}
+		})
+	}
+}
+
+func TestGovernanceStatusResolvesRootGrantsAndDegradedChecks(t *testing.T) {
+	opts := Options{
+		HardRules:   true,
+		Posture:     PostureDevCouncil,
+		PostureTier: flags.PostureStrict,
+		ActiveGrants: func(root string) int {
+			if root == "/repo/a" {
+				return 3
+			}
+			return 0
+		},
+	}
+	params, err := json.Marshal(GovernanceStatusParams{Root: "/repo/a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses := roundTrip(t, opts,
+		Request{ID: "g1", Op: OpGovernanceStatus},
+		Request{ID: "g2", Op: OpGovernanceStatus, Params: params},
+	)
+	var g1, g2 GovernanceSummary
+	if err := json.Unmarshal(responses[0].Result, &g1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(responses[1].Result, &g2); err != nil {
+		t.Fatal(err)
+	}
+	if !g1.StrictRun || g1.ActiveGrantCount != 0 {
+		t.Fatalf("without root: got %+v, want strict with 0 grants", g1)
+	}
+	if g2.StrictRun || g2.ActiveGrantCount != 3 || len(g2.NonStrictReasons) != 1 || g2.NonStrictReasons[0] != "3 override(s) applied" {
+		t.Fatalf("with root /repo/a: got %+v, want non-strict with 3 overrides", g2)
 	}
 }

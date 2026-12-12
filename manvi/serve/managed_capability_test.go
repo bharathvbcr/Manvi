@@ -36,7 +36,7 @@ func TestHelloPublishesTheManagedAdapterSetSoAHostNeedNotGuess(t *testing.T) {
 	t.Cleanup(func() { _ = runner.Close() })
 
 	resp := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client, Managed: runner}}},
-		Request{ID: "hello", Op: OpHello})[0]
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}
@@ -70,7 +70,7 @@ func TestHelloPublishesTheManagedAdapterSetSoAHostNeedNotGuess(t *testing.T) {
 	if len(hello.ManagedProviders) > 0 {
 		hello.ManagedProviders[0] = "tampered"
 		second := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client, Managed: runner}}},
-			Request{ID: "hello", Op: OpHello})[0]
+			Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 		var again HelloResult
 		if err := json.Unmarshal(second.Result, &again); err != nil {
 			t.Fatal(err)
@@ -90,7 +90,7 @@ func TestHelloOmitsTheAdapterSetEntirelyWhenNoManagedLaneExists(t *testing.T) {
 	t.Cleanup(client.Close)
 
 	resp := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: client}}},
-		Request{ID: "hello", Op: OpHello})[0]
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
 	}

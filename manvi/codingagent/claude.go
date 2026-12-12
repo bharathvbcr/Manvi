@@ -267,6 +267,12 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 		}
 		args = append(args, "--mcp-config", mcpConfig)
 	}
+	if options.MaxTurns > 0 {
+		args = append(args, "--max-turns", strconv.Itoa(options.MaxTurns))
+	}
+	if options.MaxBudgetUSD > 0 {
+		args = append(args, "--max-budget-usd", strconv.FormatFloat(options.MaxBudgetUSD, 'f', -1, 64))
+	}
 	// Only the servers Manvi attached, always (owner decision, 2026-11-19).
 	// --setting-sources user keeps the operator's user settings, and with them
 	// their user-level MCP servers and plugins; those loaded beside Manvi's, so
@@ -283,7 +289,7 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	if isoErr != nil {
 		return nil, beforeStart(isoErr)
 	}
-	wire, err := startConnectionOverrides(ctx, program, args, cwd, childenv.Inherit(), seatOverrides, validateClaudeFrame)
+	wire, err := startConnectionOverrides(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), options.ExtraEnv), seatOverrides, validateClaudeFrame)
 	if err != nil {
 		return nil, err
 	}
@@ -494,22 +500,25 @@ func (s *Claude) Close() (Exit, error) {
 // claudeFrame is the envelope plus the fields this adapter reads. Bodies that
 // vary per type (`message`, `request`) stay raw and are decoded where used.
 type claudeFrame struct {
-	Type      string          `json:"type"`
-	Subtype   string          `json:"subtype"`
-	SessionID string          `json:"session_id"`
-	UUID      string          `json:"uuid"`
-	Cwd       string          `json:"cwd"`
-	Model     string          `json:"model"`
-	Mode      string          `json:"permissionMode"`
-	ToolName  string          `json:"tool_name"`
-	Version   string          `json:"claude_code_version"`
-	Message   json.RawMessage `json:"message"`
-	RequestID string          `json:"request_id"`
-	Request   json.RawMessage `json:"request"`
-	Response  json.RawMessage `json:"response"`
-	IsError   bool            `json:"is_error"`
-	Result    string          `json:"result"`
-	Terminal  string          `json:"terminal_reason"`
+	Type         string          `json:"type"`
+	Subtype      string          `json:"subtype"`
+	SessionID    string          `json:"session_id"`
+	UUID         string          `json:"uuid"`
+	Cwd          string          `json:"cwd"`
+	Model        string          `json:"model"`
+	Mode         string          `json:"permissionMode"`
+	ToolName     string          `json:"tool_name"`
+	Version      string          `json:"claude_code_version"`
+	Message      json.RawMessage `json:"message"`
+	RequestID    string          `json:"request_id"`
+	Request      json.RawMessage `json:"request"`
+	Response     json.RawMessage `json:"response"`
+	IsError      bool            `json:"is_error"`
+	Result       string          `json:"result"`
+	Terminal     string          `json:"terminal_reason"`
+	TotalCostUSD float64         `json:"total_cost_usd"`
+	CostUSD      float64         `json:"cost_usd"`
+	NumTurns     int             `json:"num_turns"`
 }
 
 func decodeClaude(raw []byte) (claudeFrame, error) {
@@ -1015,7 +1024,17 @@ func (s *Claude) result(f claudeFrame) (Event, bool, error) {
 	if status != "completed" || !s.sawText {
 		text = f.Result
 	}
-	return leadWith(&s.deferred, append(s.withdrawPending(), Event{Status: status, Text: text})), true, nil
+	costUSD := f.TotalCostUSD
+	if costUSD <= 0 && f.CostUSD > 0 {
+		costUSD = f.CostUSD
+	}
+	truncatedBySteps := f.Subtype == "error_max_turns" || f.Terminal == "max_turns"
+	return leadWith(&s.deferred, append(s.withdrawPending(), Event{
+		Status:           status,
+		Text:             text,
+		CostUSD:          costUSD,
+		TruncatedBySteps: truncatedBySteps,
+	})), true, nil
 }
 
 // withdrawPending forgets every unanswered permission and returns one

@@ -155,6 +155,12 @@ type VerifyDeps struct {
 	MaxAutoPerTask int
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// BudgetKey, when set, verifies work.verify.task budget_envelope tokens and
+	// requires a valid envelope on every new verification.
+	BudgetKey *[32]byte
+	// RequireBudgetEnvelope forces verification requests to supply a valid
+	// signed budget_envelope even when BudgetKey is resolved from WAYLODE_BUDGET_KEY_PATH.
+	RequireBudgetEnvelope bool
 }
 
 // VerifyRunner owns verification jobs. Storage claims make a request replay
@@ -203,11 +209,12 @@ func NewVerifyRunner(deps VerifyDeps) (*VerifyRunner, error) {
 // path list and no criteria: the changed paths come from git and the criteria
 // from the stored board item.
 type VerifyTaskParams struct {
-	RequestID string `json:"request_id"`
-	ItemID    string `json:"item_id"`
-	Worktree  string `json:"worktree"`
-	Base      string `json:"base"`
-	Head      string `json:"head"`
+	RequestID      string `json:"request_id"`
+	ItemID         string `json:"item_id"`
+	Worktree       string `json:"worktree"`
+	Base           string `json:"base"`
+	Head           string `json:"head"`
+	BudgetEnvelope string `json:"budget_envelope,omitempty"`
 }
 
 // VerifyGetParams is the work.verify.get request.
@@ -332,15 +339,7 @@ func decodeStrict(raw json.RawMessage, into any) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(into); err != nil {
-		return err
-	}
-	if decoder.More() {
-		return errors.New("trailing data after the request object")
-	}
-	return nil
+	return decodeWireParams(raw, into)
 }
 
 // Start validates and durably claims one verification, then runs it on a job
@@ -358,7 +357,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	// top of a git work tree; nothing falls back to the process's directory.
 	root, e := canonicalRepoRoot(ctx, "worktree", params.Worktree)
 	if e != nil {
-		return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
+		return VerifyResult{}, e
 	}
 	// What is verified is the agent's diff. While a managed harness block is in
 	// the worktree the diff is not, so the check refuses and does not judge it;
@@ -370,7 +369,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	if lease := r.deps.Lease; lease != nil {
 		held, e := lease(root)
 		if e != nil {
-			return VerifyResult{}, &store.WorkbenchError{Code: e.Code, Message: e.Message}
+			return VerifyResult{}, e
 		}
 		release = held
 	}
@@ -386,7 +385,7 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "the verification worker is closed"}
+		return VerifyResult{}, &store.WorkbenchError{Code: "closed", Message: "the verification worker is closed"}
 	}
 	if known, err := r.lookupLocked(ctx, params.ItemID, params.RequestID); err != nil {
 		return VerifyResult{}, err
@@ -414,6 +413,9 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 				),
 			}
 		}
+	}
+	if err := r.authorizeVerifyBudget(ctx, params); err != nil {
+		return VerifyResult{}, err
 	}
 
 	item, err := r.item(ctx, params.ItemID)
@@ -763,6 +765,16 @@ func (r *VerifyRunner) Cancel(raw json.RawMessage) (VerifyCancelResult, error) {
 	}
 	job.cancel()
 	return VerifyCancelResult{RequestID: params.RequestID, Cancelled: true}, nil
+}
+
+// ActiveCount is how many verification jobs are currently running.
+func (r *VerifyRunner) ActiveCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.jobs)
 }
 
 // Close cancels running jobs and waits, bounded, for them to settle. A job

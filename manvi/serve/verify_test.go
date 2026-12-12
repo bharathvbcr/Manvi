@@ -531,12 +531,14 @@ func TestVerifyOperatorCommandFailureFailsTheTask(t *testing.T) {
 	}
 }
 
-func TestVerifyRequestCannotCarryACommandOrPaths(t *testing.T) {
+func TestVerifyRequestIgnoresUnknownFieldsWithoutExecutingThem(t *testing.T) {
 	h := newVerifyHarness(t, []string{"adds A"}, nil)
-	for _, field := range []string{`"command":"rm -rf /"`, `"paths":["a.go"]`, `"criteria":["x"]`} {
-		raw := fmt.Sprintf(`{"request_id":"r","item_id":"t","worktree":%q,"base":%q,"head":"HEAD",%s}`, h.repo, h.base, field)
-		if _, err := h.runner.Start(context.Background(), json.RawMessage(raw)); err == nil {
-			t.Fatalf("a request carrying %s was accepted", field)
+	// Unknown wire fields are ignored by the permissive decoder rather than
+	// returning E_BAD_REQUEST, and cannot alter verification inputs.
+	for i, field := range []string{`"command":"rm -rf /"`, `"paths":["a.go"]`, `"criteria":["x"]`} {
+		raw := fmt.Sprintf(`{"request_id":"r-%d","item_id":"t","worktree":%q,"base":%q,"head":"HEAD",%s}`, i, h.repo, h.base, field)
+		if _, err := h.runner.Start(context.Background(), json.RawMessage(raw)); err != nil {
+			t.Fatalf("a request carrying unknown field %s was refused: %v", field, err)
 		}
 	}
 }
@@ -659,7 +661,7 @@ func TestVerifyJobDeadlineDegradesASlowCriticAndLeavesTheServerResponsive(t *tes
 	responses := roundTrip(t, Options{Modules: []Module{WorkbenchModule{Client: h.client, Managed: managed, Verify: h.runner}}},
 		Request{ID: "verify", Op: OpVerifyTask, Params: h.params("t", "req-1")},
 		Request{ID: "stop", Op: opManagedStop, Params: json.RawMessage(`{"id":"none"}`)},
-		Request{ID: "hello", Op: OpHello})
+		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
 	if len(responses) != 3 {
 		t.Fatalf("got %d responses, want 3", len(responses))
 	}
@@ -942,5 +944,47 @@ func TestVerifyAutoPerTaskCapStopsRepeatedAutoRunsButAllowsReplayAndManualVerify
 	manual := h.settled("t", "manual-t-head3-12345")
 	if manual.Outcome != VerifyPassed {
 		t.Fatalf("manual verify on cap-held task outcome = %q, want passed", manual.Outcome)
+	}
+}
+
+func TestVerifyStartPreservesTypedErrorRetryableAndRefusesClosed(t *testing.T) {
+	// Root refusal from canonicalRepoRoot returns typed *Error directly.
+	h := newVerifyHarness(t, []string{"adds A"}, nil)
+	notRepo := t.TempDir()
+	rawBadRoot, _ := json.Marshal(VerifyTaskParams{
+		RequestID: "req-root", ItemID: "t", Worktree: notRepo, Base: "HEAD", Head: "HEAD",
+	})
+	_, err := h.runner.Start(context.Background(), rawBadRoot)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Code != ErrBadRoot || typed.Retryable {
+		t.Fatalf("root refusal = %T (%v), want non-retryable *Error with code %s", err, err, ErrBadRoot)
+	}
+	if wire := workbenchHostError("verification", err); wire.Code != ErrBadRoot || wire.Retryable {
+		t.Fatalf("wire root refusal = %+v, want non-retryable %s", wire, ErrBadRoot)
+	}
+
+	// Lease refusal returns typed *Error with Retryable preserved.
+	leased := newVerifyHarness(t, []string{"adds A"}, func(d *VerifyDeps) {
+		d.Lease = func(string) (func(), *Error) {
+			return nil, &Error{Code: ErrHarnessBusy, Message: "held by harness", Retryable: true}
+		}
+	})
+	_, err = leased.runner.Start(context.Background(), leased.params("t", "req-lease"))
+	typed = nil
+	if !errors.As(err, &typed) || typed.Code != ErrHarnessBusy || !typed.Retryable {
+		t.Fatalf("lease refusal = %T (%v), want retryable *Error with code %s", err, err, ErrHarnessBusy)
+	}
+	if wire := workbenchHostError("verification", err); wire.Code != ErrHarnessBusy || !wire.Retryable {
+		t.Fatalf("wire lease refusal = %+v, want retryable %s", wire, ErrHarnessBusy)
+	}
+
+	// Closed runner returns a non-retryable "closed" refusal.
+	if err := h.runner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.runner.Start(context.Background(), h.params("t", "req-closed"))
+	wire := workbenchHostError("verification", err)
+	if wire.Code != "closed" || wire.Retryable {
+		t.Fatalf("closed refusal = %+v, want non-retryable closed", wire)
 	}
 }

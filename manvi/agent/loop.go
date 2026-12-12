@@ -355,6 +355,30 @@ func newRepeatTracker() *repeatTracker {
 	return &repeatTracker{counts: make(map[string]int)}
 }
 
+// RepeatTracker is the exported handle to repeatTracker so execution
+// supervisors outside package agent share the exact same repeat-detection
+// implementation.
+type RepeatTracker = repeatTracker
+
+// NewRepeatTracker constructs a fresh RepeatTracker for a turn.
+func NewRepeatTracker() *RepeatTracker {
+	return newRepeatTracker()
+}
+
+// Seen records a tool invocation and returns how many times this exact
+// (name, args) pair has been observed in the current turn.
+func (r *repeatTracker) Seen(name string, args []byte) int {
+	return r.seen(name, args)
+}
+
+// Reset clears the repeat ledger for a new turn.
+func (r *repeatTracker) Reset() {
+	if r == nil {
+		return
+	}
+	clear(r.counts)
+}
+
 func (r *repeatTracker) seen(name string, args []byte) int {
 	if r == nil {
 		return 1

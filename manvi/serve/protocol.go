@@ -27,9 +27,11 @@
 //   - Errors are values, not stream terminations. A failed request is a line
 //     with ok:false, and the connection stays up. A sidecar that exited on a
 //     bad request would take every other in-flight call down with it.
-//   - Unknown fields are ignored rather than refused, in both directions. The
-//     host and the harness are versioned and shipped separately, so a newer
-//     harness must not break an older host by adding a result field.
+//   - Responses always ignore unknown fields. The host and the harness are
+//     versioned and shipped separately, so a newer harness must not break an
+//     older host by adding a result field. Request strictness is per operation
+//     (either ignore or reject unknown request fields) and is published in
+//     contracts/serve.ops.schema.json.
 package serve
 
 import "encoding/json"
@@ -37,11 +39,18 @@ import "encoding/json"
 // ProtocolVersion is the wire contract's version.
 //
 // It is major-only on purpose: additive changes (a new op, a new result field)
-// do not move it, because the ignore-unknown-fields rule above already makes
-// those compatible. It moves when an existing field changes meaning, which is
-// the only case a host cannot absorb silently — and the case where continuing
-// to talk is worse than refusing to.
-const ProtocolVersion = 1
+// do not move it, because hosts ignore unknown response fields. It moves when
+// an existing field changes meaning, which is the only case a host cannot
+// absorb silently — and the case where continuing to talk is worse than
+// refusing to.
+//
+// MinProtocolVersion and MaxProtocolVersion bound the inclusive range of
+// protocol versions this harness can negotiate during hello.
+const (
+	MinProtocolVersion = 1
+	MaxProtocolVersion = 1
+	ProtocolVersion    = MaxProtocolVersion
+)
 
 // maxTokenCount bounds every token count a host may state.
 //
@@ -147,6 +156,10 @@ const (
 	// ErrCancelled means the host cancelled this request with serve.cancel
 	// before it finished.
 	ErrCancelled = "E_CANCELLED"
+	// ErrSignatureInvalid means cryptographic verification (such as an org
+	// policy bundle Ed25519 signature or SHA-256 digest) failed. Never retryable
+	// with the same bytes; enforcement fails closed.
+	ErrSignatureInvalid = "E_SIGNATURE_INVALID"
 )
 
 // Operations.
@@ -160,6 +173,13 @@ const (
 	OpPolicyCheckFile = "policy.check.file"
 	// OpPolicyCheckCommand evaluates one shell command against the command gate.
 	OpPolicyCheckCommand = "policy.check.command"
+	// OpGovernanceStatus reports the server's authoritative governance summary
+	// (posture tier, strictness, weakened flags, degraded checks, active grants).
+	OpGovernanceStatus = "governance.status"
+	// OpPolicyBundleVerifyAndApply verifies an org-signed policy bundle against
+	// a host-supplied pinned Ed25519 verifying key and applies its rules in
+	// memory for this serve session (GAP-LABS-BUNDLE-01).
+	OpPolicyBundleVerifyAndApply = "policy.bundle.verify_and_apply"
 	// OpCapabilityProbe reports a model's discovered dimensions and their
 	// provenance.
 	OpCapabilityProbe = "capability.probe"
@@ -204,8 +224,13 @@ type ServeCancelResult struct {
 
 // HelloParams is what the host declares about itself.
 type HelloParams struct {
-	// Protocol is the version the host was built against.
+	// Protocol is the version the host was built against. Required and positive.
 	Protocol int `json:"protocol"`
+	// MinProtocol and MaxProtocol optionally declare the inclusive protocol
+	// version range the host supports for version negotiation. When omitted,
+	// only Protocol is negotiated.
+	MinProtocol int `json:"min_protocol,omitempty"`
+	MaxProtocol int `json:"max_protocol,omitempty"`
 	// Host names the calling program, for diagnostics only.
 	Host string `json:"host,omitempty"`
 	// BudgetAuthority declares that the host serves budget.* reverse RPCs on
@@ -216,6 +241,11 @@ type HelloParams struct {
 // HelloResult is what the harness declares back.
 type HelloResult struct {
 	Protocol int `json:"protocol"`
+	// MinProtocol and MaxProtocol advertise the inclusive protocol version
+	// range this harness supports. Optional so hosts built before negotiation
+	// ignore them and newer hosts can detect older builds that omit them.
+	MinProtocol int `json:"min_protocol,omitempty"`
+	MaxProtocol int `json:"max_protocol,omitempty"`
 	// Ops lists the operations this build serves, so a host can degrade
 	// gracefully rather than discovering an unimplemented op mid-turn.
 	Ops []string `json:"ops"`
@@ -241,6 +271,10 @@ type HelloResult struct {
 	// BudgetRPC reports whether this serve process supports routing hosted
 	// provider budget checks over the host RPC channel.
 	BudgetRPC bool `json:"budget_rpc,omitempty"`
+	// Governance is the authoritative cross-surface governance summary matching
+	// tui.Status.StrictSummary, emitted so graphical and terminal surfaces
+	// report identical posture tiers, non-strict warnings, and grant counts.
+	Governance *GovernanceSummary `json:"governance,omitempty"`
 	// ManagedProviders names the coding agents this build has a managed
 	// adapter for. Ops alone cannot answer that: `work.runs.managed.prepare`
 	// is registered whenever a ManagedRunner exists, so a codex-only build and
@@ -256,6 +290,11 @@ type HelloResult struct {
 	// exists at all, and `ManagedProviders` is never an empty slice, so absent
 	// and "said none" do not collide in practice.
 	ManagedProviders []string `json:"managed_providers,omitempty"`
+	// ManagedCapabilities lists optional supervisor and budget-pool capabilities
+	// supported by this build's managed runner (e.g. "progress_supervisor",
+	// "budget_pool", "stall_telemetry", "turn_and_budget_caps", "mavi_session").
+	// Absent on older builds that predate unified supervision.
+	ManagedCapabilities []string `json:"managed_capabilities,omitempty"`
 	// OpLimits says, per served op, which lane runs it and how long the server
 	// lets one request take, so a host sizes its client timeouts from the
 	// server instead of a table of its own that drifts. A host's timeout should
@@ -271,10 +310,42 @@ type HelloResult struct {
 	// which does not withhold them.
 	WithholdsProviderCredentials bool     `json:"withholds_provider_credentials"`
 	WithheldProviderEnv          []string `json:"withheld_provider_env"`
+	// AssistCallerClasses lists the caller_class values work.assist.complete
+	// accepts (e.g. "interactive", "background"). Absent means a build that
+	// predates caller_class and rejects unknown fields on work.assist.complete.
+	AssistCallerClasses []string `json:"assist_caller_classes,omitempty"`
 }
 
 // OpLimit is one op's lane and server-side deadline.
 type OpLimit struct {
 	Lane       string `json:"lane"`
 	DeadlineMS int64  `json:"deadline_ms"`
+}
+
+// GovernanceStatusParams configures a read-only governance.status query.
+type GovernanceStatusParams struct {
+	// Root optionally names the repository root to query active grants for.
+	Root string `json:"root,omitempty"`
+}
+
+// GovernanceSummary is the authoritative cross-surface governance contract
+// emitted by `manvi serve` (in both `hello` and `governance.status`) and
+// matching `tui.Status.StrictSummary`.
+type GovernanceSummary struct {
+	// PostureTier is the canonical enforcement tier: "strict", "dev", or "yolo".
+	PostureTier string `json:"posture_tier"`
+	// ServePosture is the serve-plane posture: "host" or "devcouncil".
+	ServePosture string `json:"serve_posture"`
+	// StrictRun is true only when no posture relaxation, weakened flag,
+	// degraded check, or active override grant applies.
+	StrictRun bool `json:"strict_run"`
+	// NonStrictReasons lists the canonical human-readable clauses explaining
+	// why StrictRun is false, matching tui.Status.StrictSummary verbatim.
+	NonStrictReasons []string `json:"non_strict_reasons"`
+	// WeakenedFlags lists safety flags sitting off their safest defaults.
+	WeakenedFlags []string `json:"weakened_flags"`
+	// DegradedChecks lists checks that could not run in this session.
+	DegradedChecks []string `json:"degraded_checks"`
+	// ActiveGrantCount is the number of active override grants.
+	ActiveGrantCount int `json:"active_grant_count"`
 }

@@ -64,7 +64,8 @@ type Router struct {
 	// managedProviders is the adapter set a configured managed lane owns, kept
 	// here because the router is what `hello` already reads to describe this
 	// build. Nil means no managed lane was configured; see HelloResult.
-	managedProviders []string
+	managedProviders    []string
+	managedCapabilities []string
 }
 
 // Register adds an operation and refuses accidental collisions.
@@ -125,6 +126,13 @@ func (r *Router) managed() []string {
 		return nil
 	}
 	return append([]string(nil), r.managedProviders...)
+}
+
+func (r *Router) managedCaps() []string {
+	if r.managedCapabilities == nil {
+		return nil
+	}
+	return append([]string(nil), r.managedCapabilities...)
 }
 
 func validOperationName(name string) error {

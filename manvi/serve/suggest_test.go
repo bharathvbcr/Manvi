@@ -283,7 +283,10 @@ func TestSuggestFiltersAndLimit(t *testing.T) {
 
 func TestSuggestRejectsBadParams(t *testing.T) {
 	f := &suggestFakeStore{withLinks: true}
-	for _, p := range []string{`{"limit":21}`, `{"limit":-1}`, `{"max_priority":4}`, `{"max_priority":-1}`, `{"bogus":1}`, `{`, `{"request_id":"` + strings.Repeat("x", 129) + `"}`} {
+	if _, err := Suggest(context.Background(), f, json.RawMessage(`{"bogus":1}`)); err != nil {
+		t.Errorf("unknown field was refused: %v", err)
+	}
+	for _, p := range []string{`{"limit":21}`, `{"limit":-1}`, `{"max_priority":4}`, `{"max_priority":-1}`, `{`, `{"request_id":"` + strings.Repeat("x", 129) + `"}`} {
 		if _, err := Suggest(context.Background(), f, json.RawMessage(p)); err == nil {
 			t.Errorf("%s was accepted", p)
 		}
