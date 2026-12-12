@@ -768,20 +768,20 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 		var req Request
 		if json.Unmarshal(line, &req) != nil || req.ID == "" {
 			if !s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")}) {
-				return nil
+				return nil, nil
 			}
 			continue
 		}
 		switch req.Op {
 		case OpServeStatus:
 			if !s.replyResult(conn, req.ID, s.status(false)) {
-				return nil
+				return nil, nil
 			}
 		case OpServeTakeover:
 			c, tookOver, e := s.takeover(ctx, w)
 			if e != nil {
 				if !s.reply(conn, Response{ID: req.ID, Error: e}) {
-					return nil
+					return nil, nil
 				}
 				continue
 			}
@@ -800,7 +800,7 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 				Message: "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover +
 					" to replace it; " + OpServeStatus + " says who and what is running",
 			}}) {
-				return nil
+				return nil, nil
 			}
 		}
 	}

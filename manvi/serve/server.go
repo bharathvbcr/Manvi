@@ -132,16 +132,9 @@ func New(w io.Writer, opts Options) *Server {
 		allowSameDir:    opts.AllowSameDir,
 		posture:         posture,
 		subsystems:      opts.Subsystems,
+		defaultOut:      w,
 		out:             bufio.NewWriter(w),
 		diagnostics:     opts.Diagnostics,
-		hardRules:      opts.HardRules,
-		allowNeighbors: opts.AllowNeighbors,
-		allowSameDir:   opts.AllowSameDir,
-		posture:        posture,
-		subsystems:     opts.Subsystems,
-		defaultOut:     w,
-		out:            bufio.NewWriter(w),
-		diagnostics:    opts.Diagnostics,
 	}
 	router := &Router{handlers: map[string]Handler{}}
 	builtins := map[string]Handler{

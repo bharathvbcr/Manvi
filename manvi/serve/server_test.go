@@ -228,7 +228,7 @@ func TestEnforceAllowlistRestoresTheAllowlistRung(t *testing.T) {
 	}
 }
 
-func TestHelloExposesPolicyFlags(t *testing.T) {
+func TestHelloReportsPolicyFlagsFromOptions(t *testing.T) {
 	opts := Options{
 		HardRules:       false,
 		HardRulesOrigin: "env",
