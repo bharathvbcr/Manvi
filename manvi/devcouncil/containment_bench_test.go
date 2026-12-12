@@ -69,7 +69,7 @@ func BenchmarkExecContainmentOverhead(b *testing.B) {
 					profCache = &seatbeltProfileCache{}
 				}
 				wrap := func() ([]string, error) {
-					return containArgvWithCache(ctx, root, nil, base, secretCache, profCache)
+					return containArgvWithCache(ctx, root, nil, nil, base, secretCache, profCache)
 				}
 				if _, err := wrap(); err != nil {
 					b.Skipf("containment benchmark did not run: %v (launcher %s)", err, launcher)
@@ -143,13 +143,13 @@ func BenchmarkExecContainmentPreparation(b *testing.B) {
 					secretCache.Now = func() time.Time { return time.Now().Add(time.Hour) }
 					profCache = &seatbeltProfileCache{}
 					// Warm cache once before measuring repeated commands.
-					if _, err := containArgvWithCache(ctx, root, nil, base, secretCache, profCache); err != nil {
+					if _, err := containArgvWithCache(ctx, root, nil, nil, base, secretCache, profCache); err != nil {
 						b.Fatal(err)
 					}
 				}
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					if _, err := containArgvWithCache(ctx, root, nil, base, secretCache, profCache); err != nil {
+					if _, err := containArgvWithCache(ctx, root, nil, nil, base, secretCache, profCache); err != nil {
 						b.Fatal(err)
 					}
 				}
