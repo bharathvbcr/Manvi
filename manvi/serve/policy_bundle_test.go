@@ -82,6 +82,9 @@ func TestPolicyBundleVerifyAndApply_EnforcesRulesAndRejectsInvalidSignature(t *t
 		in.WriteByte('\n')
 	}
 
+	// 0. Handshake first.
+	writeReq("0", OpHello, HelloParams{Protocol: ProtocolVersion})
+
 	// 1. Invalid Ed25519 signature MUST fail closed.
 	writeReq("1", OpPolicyBundleVerifyAndApply, PolicyBundleVerifyAndApplyParams{
 		SpaceID:            "sp_acme",
@@ -153,8 +156,8 @@ func TestPolicyBundleVerifyAndApply_EnforcesRulesAndRejectsInvalidSignature(t *t
 	}
 
 	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
-	if len(lines) != 8 {
-		t.Fatalf("expected 8 responses, got %d:\n%s", len(lines), outBuf.String())
+	if len(lines) != 9 {
+		t.Fatalf("expected 9 responses, got %d:\n%s", len(lines), outBuf.String())
 	}
 
 	decode := func(line string) Response {
@@ -164,6 +167,11 @@ func TestPolicyBundleVerifyAndApply_EnforcesRulesAndRejectsInvalidSignature(t *t
 		}
 		return r
 	}
+
+	if r0 := decode(lines[0]); !r0.OK || r0.ID != "0" {
+		t.Fatalf("hello failed: %+v", r0)
+	}
+	lines = lines[1:]
 
 	// 1. Invalid signature rejected
 	r1 := decode(lines[0])

@@ -785,6 +785,7 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 // serve.takeover, or (nil, nil) when the connection is to be closed.
 func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufio.Reader) (*controller, io.Reader) {
 	conn := w.conn
+	framer := newNDJSONFramer(reader, maxWaitingLine)
 	for {
 		s.mu.Lock()
 		if w.ctrl != nil {
@@ -800,7 +801,7 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 		}
 		s.mu.Unlock()
 
-		line, partial, err := readWaitingLine(reader, maxWaitingLine)
+		line, partial, err := framer.next()
 		if err != nil {
 			if c := s.promotedCtrl(w); c != nil {
 				// Promotion interrupted our read via a past deadline. Clear the
@@ -854,9 +855,6 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 		// to Server.Attach so the first request succeeds without E_CONTROLLER_BUSY.
 		if c := s.promotedCtrl(w); c != nil {
 			return c, replayLine(line, reader)
-		}
-		if len(line) == 0 {
-			continue
 		}
 		var req Request
 		if json.Unmarshal(line, &req) != nil || req.ID == "" {
@@ -1006,38 +1004,6 @@ func (s *SocketServer) lostHandoverError() *Error {
 		return &Error{Code: ErrControllerBusy, Message: "the server is shutting down", Retryable: false}
 	}
 	return &Error{Code: ErrControllerBusy, Retryable: true, Message: "another client took the slot first"}
-}
-
-// readWaitingLine reads one newline-terminated line up to max bytes. If reading
-// fails after partial bytes were already consumed from r (for example because
-// promotion set a past read deadline), those bytes are returned in partial so
-// the promoted connection can replay them into Server.Attach.
-func readWaitingLine(r *bufio.Reader, max int) (line, partial []byte, err error) {
-	var buf []byte
-	for {
-		chunk, readErr := r.ReadSlice('\n')
-		if len(buf)+len(chunk) > max {
-			if errors.Is(readErr, bufio.ErrBufferFull) {
-				_ = discardTo(r, '\n')
-			}
-			head := append(append([]byte(nil), buf...), chunk...)
-			if len(head) > idHeadBytes {
-				head = head[:idHeadBytes]
-			}
-			return nil, nil, errLineTooLarge{max: max, head: head}
-		}
-		buf = append(buf, chunk...)
-		if errors.Is(readErr, bufio.ErrBufferFull) {
-			continue
-		}
-		if readErr != nil {
-			if readErr == io.EOF && len(buf) > 0 {
-				return trimNewline(buf), nil, nil
-			}
-			return nil, buf, readErr
-		}
-		return trimNewline(buf), nil, nil
-	}
 }
 
 func (s *SocketServer) reply(conn net.Conn, resp Response) bool {

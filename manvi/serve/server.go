@@ -34,6 +34,15 @@ const maxLineBytes = 8 << 20
 // line costs at most this much memory rather than the whole 8 MiB.
 const idHeadBytes = 4 << 10
 
+// handshakeState tracks a single attached connection's hello negotiation.
+type handshakeState uint8
+
+const (
+	handshakePending handshakeState = iota
+	handshakeOK
+	handshakeFailed
+)
+
 // Server serves the harness's planes over one stdio pair.
 type Server struct {
 	// hardRules and allowNeighbors mirror the policy flags. They are fixed for
@@ -44,6 +53,7 @@ type Server struct {
 	hardRulesOrigin  string
 	allowNeighbors   bool
 	allowSameDir     bool
+	allowPreHelloOps bool
 	posture          Posture
 	postureTier      string
 	weakenedFlags    []string
@@ -65,6 +75,11 @@ type Server struct {
 	// the stream in a way neither side could resynchronise.
 	mu  sync.Mutex
 	out *bufio.Writer
+	// handshake and host track the currently attached connection's hello
+	// state. Both are reset on every Attach/detach so sequential socket
+	// controllers negotiate independently.
+	handshake handshakeState
+	host      string
 	// laneErr is the first write failure a lane hit. A lane cannot return it
 	// to anyone, so Attach reports it when the session ends.
 	laneErr error
@@ -153,6 +168,11 @@ type Options struct {
 	// components (such as the host budget authorizer) can issue reverse RPCs
 	// back to the host over the same NDJSON channel.
 	HostRPC *HostRPC
+	// AllowPreHelloOps, when true, permits domain operations on a connection
+	// before hello has completed. Defaults to false; exists only as an opt-in
+	// migration bridge for internal embedders. A latched protocol mismatch from
+	// a failed hello is still enforced even when this flag is true.
+	AllowPreHelloOps bool
 }
 
 // New builds a Server.
@@ -174,6 +194,7 @@ func New(w io.Writer, opts Options) *Server {
 		hardRulesOrigin:  opts.HardRulesOrigin,
 		allowNeighbors:   opts.AllowNeighbors,
 		allowSameDir:     opts.AllowSameDir,
+		allowPreHelloOps: opts.AllowPreHelloOps,
 		posture:          posture,
 		postureTier:      postureTier,
 		weakenedFlags:    weakened,
@@ -277,6 +298,8 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 	s.mu.Lock()
 	s.out = bufio.NewWriter(w)
 	s.laneErr = nil
+	s.handshake = handshakePending
+	s.host = ""
 	s.mu.Unlock()
 
 	if s.hostRPC != nil {
@@ -306,10 +329,12 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 			err = s.laneErr
 		}
 		s.laneErr = nil
+		s.handshake = handshakePending
+		s.host = ""
 		s.out = bufio.NewWriter(io.Discard)
 		s.mu.Unlock()
 	}()
-	reader := bufio.NewReaderSize(r, 64<<10)
+	framer := newNDJSONFramer(bufio.NewReaderSize(r, 64<<10), maxLineBytes)
 
 	type readResult struct {
 		line []byte
@@ -319,7 +344,7 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 	go func() {
 		defer close(lines)
 		for {
-			line, _, err := readLine(reader, maxLineBytes)
+			line, _, err := framer.next()
 			select {
 			case lines <- readResult{line, err}:
 			case <-ctx.Done():
@@ -360,24 +385,20 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 				// take every other in-flight call down with it — the exact
 				// outcome the protocol refuses to accept for a bad request —
 				// and the host would read it as "the sidecar exited".
-				s.writeResponse(Response{
+				if flushErr := s.writeAndFlush(Response{
 					ID: recoverID(oversized.head),
 					OK: false,
 					Error: &Error{
 						Code:    ErrTooLarge,
 						Message: fmt.Sprintf("request line exceeds %d bytes; send fewer messages or compact first", maxLineBytes),
 					},
-				})
-				if flushErr := s.flush(); flushErr != nil {
+				}); flushErr != nil {
 					return flushErr
 				}
 				continue
 			}
 			_ = s.flush()
 			return readErr
-		}
-		if len(line) == 0 {
-			continue
 		}
 		var frame struct {
 			ID     string          `json:"id"`
@@ -391,11 +412,10 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 			// No id to correlate against — the line did not parse — so the
 			// error goes out with an empty id. A host cannot route it to a
 			// waiting call, but it can log it, which beats silence.
-			s.writeResponse(Response{
+			if flushErr := s.writeAndFlush(Response{
 				OK:    false,
 				Error: badRequest("malformed request line: %v", jsonErr),
-			})
-			if flushErr := s.flush(); flushErr != nil {
+			}); flushErr != nil {
 				return flushErr
 			}
 			continue
@@ -411,11 +431,20 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 		}
 		req := Request{ID: frame.ID, Op: frame.Op, Params: frame.Params}
 		if req.ID == "" {
-			s.writeResponse(Response{
+			if flushErr := s.writeAndFlush(Response{
 				OK:    false,
 				Error: badRequest("request is missing an id; a response the host cannot route is indistinguishable from a hang"),
-			})
-			if flushErr := s.flush(); flushErr != nil {
+			}); flushErr != nil {
+				return flushErr
+			}
+			continue
+		}
+		if gateErr := s.checkHandshake(req.Op); gateErr != nil {
+			if flushErr := s.writeAndFlush(Response{
+				ID:    req.ID,
+				OK:    false,
+				Error: gateErr,
+			}); flushErr != nil {
 				return flushErr
 			}
 			continue
@@ -428,17 +457,38 @@ func (s *Server) Attach(ctx context.Context, r io.Reader, w io.Writer) (err erro
 		// slow one, for an answer that needs no work at all.
 		if lane := s.laneOf(req.Op); lane != "" {
 			if !pool.submit(ctx, lane, req) {
-				s.writeResponse(busy(req, lane))
-			} else {
-				continue
+				if err := s.writeAndFlush(busy(req, lane)); err != nil {
+					return err
+				}
 			}
-		} else {
-			s.dispatch(ctx, req)
+			continue
 		}
+		s.dispatch(ctx, req)
 		if err := s.flush(); err != nil {
 			return err
 		}
 	}
+}
+
+func (s *Server) checkHandshake(op string) *Error {
+	s.mu.Lock()
+	state := s.handshake
+	s.mu.Unlock()
+	switch state {
+	case handshakeFailed:
+		return badRequest("protocol handshake failed on this connection; reconnect with a compatible protocol version")
+	case handshakePending:
+		if s.allowPreHelloOps || isPreHelloExempt(op) {
+			return nil
+		}
+		return badRequest("operation %q requires a hello handshake first", op)
+	default:
+		return nil
+	}
+}
+
+func isPreHelloExempt(op string) bool {
+	return op == OpHello || op == OpServeStatus || op == OpServeTakeover
 }
 
 // recovered runs one operation, converting a panic into an E_INTERNAL error.
@@ -577,6 +627,9 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	low := max(hostMin, MinProtocolVersion)
 	high := min(hostMax, MaxProtocolVersion)
 	if low > high {
+		s.mu.Lock()
+		s.handshake = handshakeFailed
+		s.mu.Unlock()
 		return nil, &Error{
 			Code: ErrBadRequest,
 			Message: fmt.Sprintf(
@@ -586,6 +639,15 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 				p.Protocol, hostMin, hostMax, ProtocolVersion, MinProtocolVersion, MaxProtocolVersion),
 		}
 	}
+	s.mu.Lock()
+	s.handshake = handshakeOK
+	s.host = p.Host
+	s.mu.Unlock()
+	diagnostics := s.diagnostics
+	if diagnostics == nil {
+		diagnostics = os.Stderr
+	}
+	_, _ = fmt.Fprintf(diagnostics, "manvi serve: hello host=%q protocol=%d\n", p.Host, high)
 	if p.BudgetAuthority && s.hostRPC != nil {
 		s.hostRPC.EnableBudgetAuthority()
 	}
@@ -644,6 +706,24 @@ func (s *Server) writeResponse(resp Response) {
 	_ = s.out.WriteByte('\n')
 }
 
+// writeAndFlush writes one terminal response line and flushes s.out under s.mu
+// so synchronous errors never stay buffered on live pipes or sockets.
+func (s *Server) writeAndFlush(resp Response) error {
+	encoded, err := json.Marshal(resp)
+	if err != nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.out.Write(encoded); err != nil {
+		return err
+	}
+	if err := s.out.WriteByte('\n'); err != nil {
+		return err
+	}
+	return s.out.Flush()
+}
+
 func (s *Server) flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -658,275 +738,6 @@ func (s *Server) flushLane() {
 	if err := s.out.Flush(); err != nil && s.laneErr == nil {
 		s.laneErr = err
 	}
-}
-
-// errLineTooLarge reports a request line past the cap.
-//
-// head holds the first idHeadBytes of the offending line so the caller can
-// still correlate a refusal with the request that caused it. The rest was
-// never retained: keeping 8 MiB per hostile line would let a host turn one
-// refused write into unbounded memory here.
-type errLineTooLarge struct {
-	max  int
-	head []byte
-}
-
-func (e errLineTooLarge) Error() string {
-	return fmt.Sprintf("request line exceeds %d bytes", e.max)
-}
-
-// recoverID pulls the correlation id out of an oversized line's head.
-//
-// It walks the head as the request *envelope* it is, and accepts an id only
-// where the decoder would have found one: a top-level member of the outermost
-// object, whose value is a string that ends inside the retained head. The
-// token itself is decoded by encoding/json, so an escaped id correlates as the
-// host spelled it rather than as its raw bytes. Anything else — an id past the
-// head, a non-string id, a fragment that stops before the value closes —
-// degrades to an empty id, i.e. a visible but unroutable refusal, which is
-// still strictly better than the session death it replaces.
-//
-// The earlier version scanned for the first `"id"` anywhere in the head,
-// params included, and that is the case this anchoring exists to remove. A
-// request carrying a nested "id" in its params had its E_TOO_LARGE stamped
-// with that nested value: the host failed an unrelated in-flight call while
-// the request that was actually refused went unanswered forever — the exact
-// hang the whole refusal path exists to prevent. A wrong id is worse than no
-// id, because it answers a question nobody asked.
-//
-// Taking the *last* top-level id rather than the first is the same reason:
-// encoding/json resolves a duplicate key to the last one, so a line that is
-// merely one byte too long is now read the same way on both paths.
-func recoverID(head []byte) string {
-	i := skipJSONSpace(head, 0)
-	if i >= len(head) || head[i] != '{' {
-		// A request is an object. A fragment that does not start as one has no
-		// top-level member to anchor to, and guessing inside it is what this
-		// function no longer does.
-		return ""
-	}
-	i++
-
-	found := ""
-	for {
-		i = skipJSONSpace(head, i)
-		if i >= len(head) || head[i] != '"' {
-			return found
-		}
-		rawKey, next, ok := scanJSONString(head, i)
-		if !ok {
-			return found
-		}
-		i = skipJSONSpace(head, next)
-		if i >= len(head) || head[i] != ':' {
-			return found
-		}
-		i = skipJSONSpace(head, i+1)
-		if i >= len(head) {
-			return found
-		}
-
-		key, ok := decodeJSONString(rawKey)
-		if !ok {
-			return found
-		}
-		// Matched the way encoding/json matches it, not the way it is spelled.
-		// The decoder prefers an exact hit and otherwise folds case, and when
-		// several keys land on one field the last assignment is the one that
-		// survives — so `{"id":"0","iD":""}` decodes to an empty id while an
-		// exact-match recovery reported "0". A refusal then went out under an
-		// id the host never sent, which fails a call nobody made and leaves the
-		// real one waiting forever: the hang this whole protocol is written to
-		// prevent. Taking the last fold-equal key is what makes the two paths
-		// agree. Found by FuzzRecoverIDNeverAnswersUnderSomeoneElsesID.
-		if strings.EqualFold(key, "id") {
-			if head[i] != '"' {
-				// A non-string id fails the decoder on the ordinary path too.
-				// Refusing to guess keeps the two paths agreeing.
-				return ""
-			}
-			rawID, next, ok := scanJSONString(head, i)
-			if !ok {
-				// The value ran past the retained head.
-				return ""
-			}
-			id, ok := decodeJSONString(rawID)
-			if !ok {
-				return ""
-			}
-			found, i = id, next
-		} else {
-			i, ok = skipJSONValue(head, i)
-			if !ok {
-				return found
-			}
-		}
-
-		i = skipJSONSpace(head, i)
-		if i >= len(head) || head[i] != ',' {
-			return found
-		}
-		i++
-	}
-}
-
-func skipJSONSpace(b []byte, i int) int {
-	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
-		i++
-	}
-	return i
-}
-
-// scanJSONString returns the raw string token starting at i, quotes included,
-// and the index just past it. ok is false when the token does not close inside
-// b, which on a retained head means the value was truncated away.
-func scanJSONString(b []byte, i int) ([]byte, int, bool) {
-	if i >= len(b) || b[i] != '"' {
-		return nil, i, false
-	}
-	for j := i + 1; j < len(b); {
-		switch b[j] {
-		case '\\':
-			j += 2
-		case '"':
-			return b[i : j+1], j + 1, true
-		default:
-			j++
-		}
-	}
-	return nil, len(b), false
-}
-
-// decodeJSONString turns a raw string token into its value, using the same
-// decoder the ordinary path uses so that escapes mean the same thing on both.
-func decodeJSONString(raw []byte) (string, bool) {
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", false
-	}
-	return s, true
-}
-
-// skipJSONValue advances past one value beginning at i.
-//
-// It does not validate the value: the head is a fragment by construction, and
-// all this needs is where the next top-level member begins. ok is false once
-// the fragment ends mid-value, which ends the walk.
-func skipJSONValue(b []byte, i int) (int, bool) {
-	if i >= len(b) {
-		return i, false
-	}
-	switch b[i] {
-	case '"':
-		_, next, ok := scanJSONString(b, i)
-		return next, ok
-	case '{', '[':
-		depth := 0
-		for i < len(b) {
-			switch b[i] {
-			case '"':
-				// Skipped as a unit: a brace inside a string is text, and
-				// counting it would misplace every member after it.
-				_, next, ok := scanJSONString(b, i)
-				if !ok {
-					return len(b), false
-				}
-				i = next
-				continue
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-				if depth == 0 {
-					return i + 1, true
-				}
-			}
-			i++
-		}
-		return i, false
-	default:
-		// A number, true, false or null: it ends at the next structural byte.
-		for i < len(b) && b[i] != ',' && b[i] != '}' && b[i] != ']' {
-			i++
-		}
-		return i, i < len(b)
-	}
-}
-
-// readLine reads one newline-terminated line, refusing one longer than max.
-//
-// It returns the line without its terminator, and io.EOF only when no bytes
-// were read — a final line without a trailing newline is returned as a line,
-// because a host that writes one and waits for the answer would otherwise wait
-// forever. A line longer than max returns an errLineTooLarge whose head
-// carries the first idHeadBytes of the line; the remainder is drained so the
-// next read starts at a real line boundary rather than parsing the tail as
-// requests the host never sent.
-func readLine(r *bufio.Reader, max int) ([]byte, []byte, error) {
-	var buf []byte
-	var head []byte
-	for {
-		chunk, err := r.ReadSlice('\n')
-		if len(buf)+len(chunk) > max {
-			// Drain to the terminator so the *next* read starts at a real line
-			// boundary. Without this the oversized line's tail is parsed as
-			// requests, and a host gets a burst of malformed-line errors it
-			// never sent anything to cause.
-			if errors.Is(err, bufio.ErrBufferFull) {
-				_ = discardTo(r, '\n')
-			}
-			// Every earlier chunk is already mirrored into head; only this one
-			// can still contribute bytes toward the retained prefix.
-			if len(head) < idHeadBytes {
-				take := len(chunk)
-				if take > idHeadBytes-len(head) {
-					take = idHeadBytes - len(head)
-				}
-				head = append(head, chunk[:take]...)
-			}
-			return nil, head, errLineTooLarge{max: max, head: head}
-		}
-		buf = append(buf, chunk...)
-		if len(head) < idHeadBytes {
-			take := len(chunk)
-			if take > idHeadBytes-len(head) {
-				take = idHeadBytes - len(head)
-			}
-			head = append(head, chunk[:take]...)
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if err != nil {
-			if err == io.EOF && len(buf) > 0 {
-				return trimNewline(buf), head, nil
-			}
-			return nil, head, err
-		}
-		return trimNewline(buf), head, nil
-	}
-}
-
-func discardTo(r *bufio.Reader, delim byte) error {
-	for {
-		_, err := r.ReadSlice(delim)
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		return err
-	}
-}
-
-func trimNewline(b []byte) []byte {
-	b = trimSuffixByte(b, '\n')
-	return trimSuffixByte(b, '\r')
-}
-
-func trimSuffixByte(b []byte, c byte) []byte {
-	if len(b) > 0 && b[len(b)-1] == c {
-		return b[:len(b)-1]
-	}
-	return b
 }
 
 func badRequest(format string, args ...any) *Error {

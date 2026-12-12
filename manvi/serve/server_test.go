@@ -23,11 +23,27 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
+const syntheticHelloID = "__test_hello__"
+
 // roundTrip drives the server over one in-memory stdio pair and returns the
 // lines it wrote, which is the same path the host takes.
 func roundTrip(t *testing.T, opts Options, requests ...Request) []Response {
 	t.Helper()
 	var in strings.Builder
+	injectedHello := false
+	if len(requests) > 0 && requests[0].Op != OpHello && !opts.AllowPreHelloOps {
+		helloReq := Request{
+			ID:     syntheticHelloID,
+			Op:     OpHello,
+			Params: json.RawMessage(`{"protocol":1}`),
+		}
+		encoded, err := json.Marshal(helloReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.WriteString(string(encoded) + "\n")
+		injectedHello = true
+	}
 	for _, req := range requests {
 		encoded, err := json.Marshal(req)
 		if err != nil {
@@ -35,7 +51,21 @@ func roundTrip(t *testing.T, opts Options, requests ...Request) []Response {
 		}
 		in.WriteString(string(encoded) + "\n")
 	}
-	return runLines(t, opts, in.String())
+	responses := runLines(t, opts, in.String())
+	if !injectedHello {
+		return responses
+	}
+	filtered := make([]Response, 0, len(responses))
+	for _, resp := range responses {
+		if resp.ID == syntheticHelloID {
+			if !resp.OK {
+				t.Fatalf("synthetic hello failed: %+v", resp.Error)
+			}
+			continue
+		}
+		filtered = append(filtered, resp)
+	}
+	return filtered
 }
 
 func runLines(t *testing.T, opts Options, stdin string) []Response {
@@ -238,15 +268,19 @@ func TestABadLineIsAnswered_AndTheStreamSurvivesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	responses := runLines(t, hostOpts(),
-		"{not json at all\n"+
+		`{"id":"0","op":"hello","params":{"protocol":1}}`+"\n"+
+			"{not json at all\n"+
 			`{"id":"","op":"hello"}`+"\n"+
 			`{"id":"3","op":"no.such.op"}`+"\n"+
 			string(good)+"\n")
 
-	if len(responses) != 4 {
-		t.Fatalf("got %d responses, want 4 — the stream did not survive", len(responses))
+	if len(responses) != 5 {
+		t.Fatalf("got %d responses, want 5 — the stream did not survive", len(responses))
 	}
-	for i, resp := range responses[:3] {
+	if !responses[0].OK || responses[0].ID != "0" {
+		t.Fatalf("initial hello failed: %+v", responses[0])
+	}
+	for i, resp := range responses[1:4] {
 		if resp.OK {
 			t.Errorf("response %d: OK = true, want a failure", i)
 		}
@@ -257,8 +291,8 @@ func TestABadLineIsAnswered_AndTheStreamSurvivesIt(t *testing.T) {
 			t.Errorf("response %d: a malformed request is not retryable", i)
 		}
 	}
-	if !responses[3].OK || responses[3].ID != "2" {
-		t.Fatalf("the request after three bad lines did not succeed: %+v", responses[3])
+	if !responses[4].OK || responses[4].ID != "2" {
+		t.Fatalf("the request after three bad lines did not succeed: %+v", responses[4])
 	}
 }
 
@@ -359,7 +393,8 @@ func TestAnOversizedLineIsRefusedWithoutKillingTheSession(t *testing.T) {
 
 	var out strings.Builder
 	srv := New(&out, hostOpts())
-	err = srv.Serve(context.Background(), strings.NewReader(huge+string(good)+"\n"))
+	hello := `{"id":"0","op":"hello","params":{"protocol":1}}` + "\n"
+	err = srv.Serve(context.Background(), strings.NewReader(hello+huge+string(good)+"\n"))
 	if err != nil {
 		t.Fatalf("Serve returned %v; an oversized line must be refused, not fatal", err)
 	}
@@ -372,11 +407,14 @@ func TestAnOversizedLineIsRefusedWithoutKillingTheSession(t *testing.T) {
 		}
 		responses = append(responses, resp)
 	}
-	if len(responses) != 2 {
-		t.Fatalf("got %d response(s), want 2 (refusal + the good request): %+v", len(responses), responses)
+	if len(responses) != 3 {
+		t.Fatalf("got %d response(s), want 3 (hello + refusal + the good request): %+v", len(responses), responses)
+	}
+	if !responses[0].OK || responses[0].ID != "0" {
+		t.Fatalf("initial hello failed: %+v", responses[0])
 	}
 
-	refusal := responses[0]
+	refusal := responses[1]
 	if refusal.ID != "big" {
 		t.Fatalf("refusal id = %q, want the oversized request's id recovered from its head", refusal.ID)
 	}
@@ -389,8 +427,8 @@ func TestAnOversizedLineIsRefusedWithoutKillingTheSession(t *testing.T) {
 
 	// The session survived: the ordinary request behind the oversized one was
 	// served normally.
-	if !responses[1].OK {
-		t.Fatalf("the request after an oversized line failed: %+v", responses[1].Error)
+	if !responses[2].OK {
+		t.Fatalf("the request after an oversized line failed: %+v", responses[2].Error)
 	}
 }
 
@@ -419,6 +457,7 @@ func TestRepeatedOversizedLinesNeverEndTheSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	var in strings.Builder
+	in.WriteString(`{"id":"h0","op":"hello","params":{"protocol":1}}` + "\n")
 	for i := 0; i < 3; i++ {
 		in.WriteString(`{"id":"big` + fmt.Sprint(i) + `","op":"hello","params":{"pad":"` +
 			strings.Repeat("y", maxLineBytes) + `"}}` + "\n")
@@ -427,16 +466,19 @@ func TestRepeatedOversizedLinesNeverEndTheSession(t *testing.T) {
 	in.WriteString("\n")
 
 	responses := runLines(t, hostOpts(), in.String())
-	if len(responses) != 4 {
-		t.Fatalf("got %d response(s), want 4: %+v", len(responses), responses)
+	if len(responses) != 5 {
+		t.Fatalf("got %d response(s), want 5: %+v", len(responses), responses)
 	}
-	for i, resp := range responses[:3] {
+	if !responses[0].OK || responses[0].ID != "h0" {
+		t.Fatalf("initial hello failed: %+v", responses[0])
+	}
+	for i, resp := range responses[1:4] {
 		if resp.OK || resp.Error == nil || resp.Error.Code != ErrTooLarge {
 			t.Fatalf("response %d = %+v, want an E_TOO_LARGE refusal", i, resp)
 		}
 	}
-	if !responses[3].OK {
-		t.Fatalf("the request after three oversized lines failed: %+v", responses[3].Error)
+	if !responses[4].OK {
+		t.Fatalf("the request after three oversized lines failed: %+v", responses[4].Error)
 	}
 }
 
@@ -884,7 +926,7 @@ func (f failWriter) Write([]byte) (int, error) { return 0, f.err }
 
 func TestServerAttachReusesStateAndResetsWriteError(t *testing.T) {
 	mod := newHoldModule()
-	srv := New(io.Discard, Options{HardRules: true, Modules: []Module{mod}})
+	srv := New(io.Discard, Options{HardRules: true, AllowPreHelloOps: true, Modules: []Module{mod}})
 
 	// First attachment hits a write error on a lane op so laneErr is recorded.
 	writeErr := errors.New("broken pipe")

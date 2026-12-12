@@ -226,6 +226,13 @@ func (c *socketClient) call(op string, params any) Response {
 	return resp
 }
 
+func (c *socketClient) mustHello() {
+	c.t.Helper()
+	if resp := c.call(OpHello, HelloParams{Protocol: ProtocolVersion}); !resp.OK {
+		c.t.Fatalf("hello failed: %+v", resp.Error)
+	}
+}
+
 // expectClosed fails unless the server ends the connection.
 func (c *socketClient) expectClosed() {
 	c.t.Helper()
@@ -715,6 +722,7 @@ func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) 
 	mod := newHoldModule()
 	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
 	a := h.dial()
+	a.mustHello()
 	a.send("test.hold", nil)
 	mod.awaitEntered(t)
 	a.close()
@@ -749,6 +757,7 @@ func TestSocketTakeoverWaitsForTheOldControllersRequestsToEnd(t *testing.T) {
 	mod := newHoldModule()
 	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
 	a := h.dial()
+	a.mustHello()
 	a.send("test.hold", nil)
 	mod.awaitEntered(t)
 	b := h.dial()
@@ -767,6 +776,7 @@ func TestSocketTakeoverIsRefusedRetryablyWhenTheOldControllerWillNotEnd(t *testi
 	mod := newHoldModule()
 	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
 	a := h.dial()
+	a.mustHello()
 	a.send("test.stubborn", nil) // ignores its context
 	mod.awaitEntered(t)
 
@@ -932,6 +942,7 @@ func TestSocketJobRunsOnWhileNoClientIsConnectedAndTheNextClientAdoptsIt(t *test
 	if got := after.Jobs[0].Continue; got == nil || got.State != "parked" || got.Turn != 1 {
 		t.Fatalf("the job the client adopts is not parked on turn 1: %+v", got)
 	}
+	b.mustHello()
 	res := socketResult[ManagedContinueResult](t, b.call(opManagedContinue, map[string]string{"id": "run", "request_id": "adopted", "message": "Carry on from where you stopped"}))
 	if res.State != "delivered" || res.Turn != 2 {
 		t.Fatalf("the follow-up from the adopting client: %+v", res)
@@ -968,6 +979,7 @@ func TestSocketStopAllEndsEveryJobAndSaysWhichEnded(t *testing.T) {
 	m.awaitTurn(1)
 	h := socketForLifecycle(t, m, nil)
 	c := h.dial()
+	c.mustHello()
 
 	for name, params := range map[string]any{
 		"negative wait": map[string]int{"wait_ms": -1},
@@ -1017,6 +1029,7 @@ func TestSocketStopAllReportsAJobThatHasNotEndedAsPending(t *testing.T) {
 	m.awaitTurn(1)
 	h := socketForLifecycle(t, m, nil)
 	c := h.dial()
+	c.mustHello()
 	res := socketResult[ServeStopAllResult](t, c.call(OpServeStopAll, map[string]int{"wait_ms": 50}))
 	if len(res.Pending) != 1 || res.Pending[0] != "run" || len(res.Stopped) != 0 {
 		t.Fatalf("a job still closing was reported as stopped: %+v", res)
@@ -1146,6 +1159,7 @@ func TestSocketPersistentStateSurvivesDisconnectAndTakeover(t *testing.T) {
 
 	// Client A warms chat compaction ledger + calibrator, capability.probe cache, and graphCache.
 	a := h.dial()
+	a.mustHello()
 	bigResult := strings.Repeat("line of verbose tool output\n", 1000)
 	prepParams := PrepareParams{
 		SessionID:     "conv-1",
@@ -1189,6 +1203,7 @@ func TestSocketPersistentStateSurvivesDisconnectAndTakeover(t *testing.T) {
 	a.close()
 	h.awaitNoController()
 	b := h.dial()
+	b.mustHello()
 	if h.srv.server != persistent {
 		t.Fatal("SocketServer replaced its Server instance across disconnect")
 	}
@@ -1219,6 +1234,7 @@ func TestSocketPersistentStateSurvivesDisconnectAndTakeover(t *testing.T) {
 	if h.srv.server != persistent {
 		t.Fatal("SocketServer replaced its Server instance across takeover")
 	}
+	c.mustHello()
 	prepParams.ObservedPromptTokens = 0
 	thirdPrep := socketResult[PrepareResult](t, c.call(OpChatPrepare, prepParams))
 	if len(thirdPrep.Steps) != 0 || thirdPrep.CalibrationSamples != 1 || thirdPrep.CalibrationRatio != secondPrep.CalibrationRatio {
@@ -1306,6 +1322,7 @@ func TestSocketTakeoverTimeoutPreservesFrontOfQueuePriority(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
 
 	a := h.dial()
+	a.mustHello()
 	a.send("test.stubborn", nil)
 	mod.awaitEntered(t)
 
@@ -1372,6 +1389,7 @@ func TestSocketZeroCrossConnectionResponseLeakage(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
 
 	a := h.dial()
+	a.mustHello()
 	a.send("test.hold", nil)
 	mod.awaitEntered(t)
 	a.close()

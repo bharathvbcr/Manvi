@@ -88,6 +88,12 @@ func startSession(t *testing.T, ctx context.Context, opts Options) *session {
 			s.got <- r
 		}
 	}()
+	if !opts.AllowPreHelloOps {
+		s.send(syntheticHelloID, OpHello, `{"protocol":1}`)
+		if resp := s.await(syntheticHelloID, 5*time.Second); !resp.OK {
+			t.Fatalf("session hello failed: %+v", resp.Error)
+		}
+	}
 	return s
 }
 
@@ -315,6 +321,8 @@ func TestEndOfInputDrainsEveryLane(t *testing.T) {
 	m := newBlockingModule()
 	close(m.release)
 	var in strings.Builder
+	helloLine, _ := json.Marshal(Request{ID: syntheticHelloID, Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})
+	in.Write(append(helloLine, '\n'))
 	ids := []string{}
 	for i, op := range []string{"test.block", "work.items.update", "work.runs.managed.prepare", OpHello, "test.block"} {
 		id := "r" + strconv.Itoa(i)

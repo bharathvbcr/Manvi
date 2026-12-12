@@ -23,6 +23,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- `manvi serve`: extracted a shared NDJSON line framer (`ndjsonFramer`) used by both `Server.Attach` and `SocketServer.serveWaiting` so stdio pipes, controlling sockets, and waiting sockets skip empty lines identically and return `E_TOO_LARGE` with recovered `id` on oversized lines (preserving the 4 KiB `maxWaitingLine` cap). Routed all synchronous error replies in `Server.Attach` through a single `writeAndFlush` helper and enforced a per-connection `hello` handshake gate (exempting `hello`, `serve.status`, and `serve.takeover`; latching protocol mismatches; recording `HelloParams.Host` in diagnostics only; and offering opt-in `Options.AllowPreHelloOps`, default `false`).
 - Compaction planning and server-side overflow checks now project history
   through the same read-only wire filters as request assembly (stripping
   non-replayable reasoning blocks, stale reasoning, and uncarried
