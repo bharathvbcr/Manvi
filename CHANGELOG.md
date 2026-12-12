@@ -110,6 +110,14 @@ under **Unreleased** in the same commit as the code.
   unidentified and LM Studio servers. Multi-model `Survey` now issues 1 request
   for vLLM, 3 for llama.cpp, M + 2 for Ollama, and 5 for MLX or generic
   servers, while keeping `probeMLX` uncached across separate `Dimensions` calls.
+- `sandbox.FindSecretPaths`: replaced the single-threaded `filepath.WalkDir`
+  loop with a bounded concurrent directory walker and a compiled
+  `policy.SecretPathPatterns` pre-filter that rejects non-matching basenames
+  and path segments before calling `m.MatchAnyFold`, while preserving exact
+  case-folding, Unicode, fail-closed bounds, and deterministic sorted output.
+  Added `FindSecretPathsWithOptions`, `SecretWalkOptions`, and
+  `DefaultPruneDirs` for opt-in pruning of dependency and build directories
+  (`node_modules`, `vendor`, `target`; off by default).
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
