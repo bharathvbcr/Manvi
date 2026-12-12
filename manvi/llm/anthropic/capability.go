@@ -162,6 +162,16 @@ func PriceOf(model string) (budget.Prices, bool) {
 	return p, ok
 }
 
+// AllPrices returns a copy of the canonical first-party pricing table for
+// exporting the shared versioned pricing contract.
+func AllPrices() map[string]budget.Prices {
+	out := make(map[string]budget.Prices, len(prices))
+	for k, v := range prices {
+		out[k] = v
+	}
+	return out
+}
+
 // ThinkingMode is how a request configures reasoning.
 type ThinkingMode string
 
