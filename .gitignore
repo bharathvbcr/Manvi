@@ -8,6 +8,8 @@
 .agents/*
 !/.agents/
 !.agents/skills/
+.agents/skills/*
+!.agents/skills/structured-debate/
 .codex/
 .aider*
 .gemini/
