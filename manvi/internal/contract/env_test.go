@@ -19,11 +19,13 @@ const envDoc = docRoot + "/docs/CLI_AND_CONFIGURATION.md"
 // PATHEXT is the Windows list of extensions that make a file a program; the
 // tool-binary search reads it the way the OS resolver does.
 var envExempt = map[string]bool{
-	"HOME":    true,
-	"TMPDIR":  true,
-	"USER":    true,
-	"PATH":    true,
-	"PATHEXT": true,
+	"HOME":            true,
+	"TMPDIR":          true,
+	"USER":            true,
+	"PATH":            true,
+	"PATHEXT":         true,
+	"APPDATA":         true, // Windows roaming application data directory (default Waylode config root)
+	"XDG_CONFIG_HOME": true, // XDG Base Directory config root on Unix (default Waylode config root)
 	// llm/adaptertest is test support compiled as production code; TEST_KEY is
 	// a placeholder credential name no operator ever sets.
 	"TEST_KEY": true,

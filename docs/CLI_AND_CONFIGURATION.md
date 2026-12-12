@@ -272,6 +272,15 @@ is still honoured, because naming a root is a deliberate act.
 | `WAYLODE_ALLOWED_DOMAINS` | A comma-separated list of domains the generated Claude sandbox settings allow network access to. Read only when the sandbox is turned on as above. |
 | `CLAUDE_CONFIG_DIR` | Claude Code's own configuration directory. When it is set explicitly (for the run or in the environment), Manvi reads `settings.json` there only to report whether Claude's sandbox is enabled. It is never written, and the default `~/.claude` is not read. |
 
+**Waylode spend breakers.** Read by `manvi/agent` to record priced step spend into Waylode's live spend journal (`spend-live.jsonl`) and enforce fail-closed daily and per-session AI spend circuit breakers (`spend-breakers.json`, `spend-snapshot.json`) before turns and steps.
+
+| Variable | Effect |
+|---|---|
+| `WAYLODE_TOOL_CONFIG` | Path to Waylode's tool configuration file; its parent directory is used as the Waylode config directory for `spend-breakers.json`, `spend-snapshot.json`, and `spend-live.jsonl` when `Config.SpendConfigDir` is unset. |
+| `GITPULSE_TOOL_CONFIG` | Legacy fallback for `WAYLODE_TOOL_CONFIG` when `WAYLODE_TOOL_CONFIG` is unset. |
+| `WAYLODE_SESSION_ID` | Session identifier attributed to live spend journal entries and checked against the per-session spend cap when `Config.SessionID` is unset. |
+| `MANVI_SESSION_ID` | Fallback session identifier for spend-breaker accounting when `Config.SessionID` and `WAYLODE_SESSION_ID` are unset. |
+
 **Terminal and display.** Conventions of the terminal, not of this harness, except
 `MANVI_FX`, `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS`.
 
@@ -286,11 +295,11 @@ is still honoured, because naming a root is a deliberate act.
 | `COLUMNS`, `LINES` | Fallback terminal size when the terminal cannot report one, and the width `manvi logo` draws at (default 80 by 24). |
 | `LC_ALL`, `LC_CTYPE`, `LANG` | The first of these that is non-empty decides whether box-drawing and block characters are used: a value naming UTF-8 turns them on. |
 
-**Platform conventions.** `HOME`, `TMPDIR`, `USER` and `PATH` are read for names the
+**Platform conventions.** `HOME`, `TMPDIR`, `USER`, `PATH`, `APPDATA`, and `XDG_CONFIG_HOME` are read for names the
 operating system defines, and carry no harness meaning: `HOME` and `TMPDIR` are two of
 the directories the project-root search stops at instead of adopting (a stray
 `.devcouncil` or `.git` there is debris, not a project), `USER` is the operator name
-recorded on a grant issued from the CLI, and `PATH` is program lookup (on Windows `PATHEXT` lists the extensions that make a file a program, read the way the OS resolver reads it).
+recorded on a grant issued from the CLI, `PATH` is program lookup (on Windows `PATHEXT` lists the extensions that make a file a program, read the way the OS resolver reads it), and `APPDATA` (Windows) / `XDG_CONFIG_HOME` (Unix) locate the default platform configuration directory when checking Waylode spend breakers.
 
 <a id="child-processes"></a>**Child processes.** No child of this process inherits a
 provider credential. The names are every variable in the credential catalogue —
