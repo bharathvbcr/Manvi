@@ -878,6 +878,7 @@ func TestProtocolWriteFitsTheStoreCapForEveryJSONExpandingByte(t *testing.T) {
 	}
 }
 
+<<<<<<< HEAD
 func TestManagedFollowEntryDeletedAfterLaunchAndAbandon(t *testing.T) {
 	armParent := func(t *testing.T, onFollow func(context.Context, codingagent.Options) (*managedTestSession, error)) *managedLifecycle {
 		t.Helper()
@@ -1025,4 +1026,11 @@ func TestManagedFollowEntryDeletedAfterLaunchAndAbandon(t *testing.T) {
 			t.Fatalf("Follow status after abandoned activation = %+v, want error", status)
 		}
 	})
+=======
+func TestHarnessBusySetsRetryableTrue(t *testing.T) {
+	e := harnessBusy("checkout %s is held", "wt")
+	if e.Code != ErrHarnessBusy || !e.Retryable || e.Message != "checkout wt is held" {
+		t.Fatalf("harnessBusy = %+v, want retryable %s", e, ErrHarnessBusy)
+	}
+>>>>>>> refs/remotes/pr/173
 }

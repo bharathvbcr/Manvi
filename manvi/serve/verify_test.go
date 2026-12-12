@@ -946,3 +946,45 @@ func TestVerifyAutoPerTaskCapStopsRepeatedAutoRunsButAllowsReplayAndManualVerify
 		t.Fatalf("manual verify on cap-held task outcome = %q, want passed", manual.Outcome)
 	}
 }
+
+func TestVerifyStartPreservesTypedErrorRetryableAndRefusesClosed(t *testing.T) {
+	// Root refusal from canonicalRepoRoot returns typed *Error directly.
+	h := newVerifyHarness(t, []string{"adds A"}, nil)
+	notRepo := t.TempDir()
+	rawBadRoot, _ := json.Marshal(VerifyTaskParams{
+		RequestID: "req-root", ItemID: "t", Worktree: notRepo, Base: "HEAD", Head: "HEAD",
+	})
+	_, err := h.runner.Start(context.Background(), rawBadRoot)
+	var typed *Error
+	if !errors.As(err, &typed) || typed.Code != ErrBadRoot || typed.Retryable {
+		t.Fatalf("root refusal = %T (%v), want non-retryable *Error with code %s", err, err, ErrBadRoot)
+	}
+	if wire := workbenchHostError("verification", err); wire.Code != ErrBadRoot || wire.Retryable {
+		t.Fatalf("wire root refusal = %+v, want non-retryable %s", wire, ErrBadRoot)
+	}
+
+	// Lease refusal returns typed *Error with Retryable preserved.
+	leased := newVerifyHarness(t, []string{"adds A"}, func(d *VerifyDeps) {
+		d.Lease = func(string) (func(), *Error) {
+			return nil, &Error{Code: ErrHarnessBusy, Message: "held by harness", Retryable: true}
+		}
+	})
+	_, err = leased.runner.Start(context.Background(), leased.params("t", "req-lease"))
+	typed = nil
+	if !errors.As(err, &typed) || typed.Code != ErrHarnessBusy || !typed.Retryable {
+		t.Fatalf("lease refusal = %T (%v), want retryable *Error with code %s", err, err, ErrHarnessBusy)
+	}
+	if wire := workbenchHostError("verification", err); wire.Code != ErrHarnessBusy || !wire.Retryable {
+		t.Fatalf("wire lease refusal = %+v, want retryable %s", wire, ErrHarnessBusy)
+	}
+
+	// Closed runner returns a non-retryable "closed" refusal.
+	if err := h.runner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.runner.Start(context.Background(), h.params("t", "req-closed"))
+	wire := workbenchHostError("verification", err)
+	if wire.Code != "closed" || wire.Retryable {
+		t.Fatalf("closed refusal = %+v, want non-retryable closed", wire)
+	}
+}

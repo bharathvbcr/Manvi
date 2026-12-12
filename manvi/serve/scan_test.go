@@ -750,3 +750,15 @@ func TestScanOpsAreServedOnTheirOwnLaneAndRefuseBadRoots(t *testing.T) {
 		t.Fatalf("scan lanes = gaps:%q get:%q cancel:%q, want scan/inline/inline", laneFor(OpScanGaps), laneFor(OpScanGet), laneFor(OpScanCancel))
 	}
 }
+
+func TestScanShutdownRefusalIsNotRetryable(t *testing.T) {
+	root := scanRepo(t, map[string]string{"a.go": "package a\n"})
+	h := newScanHarness(t, 0)
+	if err := h.runner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, e := h.runner.Start(context.Background(), json.RawMessage(fmt.Sprintf(`{"repo_root":%q}`, root)))
+	if e == nil || e.Code != ErrBusy || e.Retryable {
+		t.Fatalf("closed scan Start = %+v, want non-retryable %s", e, ErrBusy)
+	}
+}
