@@ -65,35 +65,37 @@ var contractTypes = map[string]reflect.Type{
 	"DevmapQueryParams":  reflect.TypeFor[devmapQueryParams](),
 	"DevmapQueryResult":  reflect.TypeFor[mapclient.AdvancedResult](),
 	// Workbench Go-owned ops.
-	"EnhancementConfiguration":  reflect.TypeFor[EnhancementConfiguration](),
-	"EnhancementGenerateParams": reflect.TypeFor[generationRequest](),
-	"AutomaticStatus":           reflect.TypeFor[AutomaticStatus](),
-	"RefineParams":              reflect.TypeFor[refineRequest](),
-	"RefineResult":              reflect.TypeFor[RefineResult](),
-	"GovernanceStatusParams":    reflect.TypeFor[GovernanceStatusParams](),
-	"GovernanceSummary":         reflect.TypeFor[GovernanceSummary](),
-	"ManagedPrepareParams":      reflect.TypeFor[ManagedPrepareParams](),
-	"ManagedPrepared":           reflect.TypeFor[ManagedPrepared](),
-	"ManagedRun":                reflect.TypeFor[managedRun](),
-	"ManagedActivateParams":     reflect.TypeFor[managedActivateParams](),
-	"ManagedStopParams":         reflect.TypeFor[managedStopParams](),
-	"ManagedWakeParams":         reflect.TypeFor[managedWakeParams](),
-	"ManagedFollowParams":       reflect.TypeFor[managedFollowParams](),
-	"ManagedFollowResult":       reflect.TypeFor[followResult](),
-	"ManagedContinueParams":     reflect.TypeFor[ManagedContinueParams](),
-	"ManagedContinueResult":     reflect.TypeFor[ManagedContinueResult](),
-	"GapScanParams":             reflect.TypeFor[GapScanParams](),
-	"GapScanReadParams":         reflect.TypeFor[GapScanReadParams](),
-	"ScanView":                  reflect.TypeFor[ScanView](),
-	"VerifyTaskParams":          reflect.TypeFor[VerifyTaskParams](),
-	"VerifyGetParams":           reflect.TypeFor[VerifyGetParams](),
-	"VerifyCancelParams":        reflect.TypeFor[VerifyCancelParams](),
-	"VerifyCancelResult":        reflect.TypeFor[VerifyCancelResult](),
-	"VerifyResult":              reflect.TypeFor[VerifyResult](),
-	"SuggestParams":             reflect.TypeFor[SuggestParams](),
-	"SuggestResult":             reflect.TypeFor[SuggestResult](),
-	"OrganizeParams":            reflect.TypeFor[OrganizeParams](),
-	"OrganizeResult":            reflect.TypeFor[OrganizeResult](),
+	"EnhancementConfiguration":         reflect.TypeFor[EnhancementConfiguration](),
+	"EnhancementGenerateParams":        reflect.TypeFor[generationRequest](),
+	"AutomaticStatus":                  reflect.TypeFor[AutomaticStatus](),
+	"RefineParams":                     reflect.TypeFor[refineRequest](),
+	"RefineResult":                     reflect.TypeFor[RefineResult](),
+	"GovernanceStatusParams":           reflect.TypeFor[GovernanceStatusParams](),
+	"GovernanceSummary":                reflect.TypeFor[GovernanceSummary](),
+	"ManagedPrepareParams":             reflect.TypeFor[ManagedPrepareParams](),
+	"ManagedPrepared":                  reflect.TypeFor[ManagedPrepared](),
+	"ManagedRun":                       reflect.TypeFor[managedRun](),
+	"ManagedActivateParams":            reflect.TypeFor[managedActivateParams](),
+	"ManagedStopParams":                reflect.TypeFor[managedStopParams](),
+	"ManagedWakeParams":                reflect.TypeFor[managedWakeParams](),
+	"ManagedFollowParams":              reflect.TypeFor[managedFollowParams](),
+	"ManagedFollowResult":              reflect.TypeFor[followResult](),
+	"ManagedContinueParams":            reflect.TypeFor[ManagedContinueParams](),
+	"ManagedContinueResult":            reflect.TypeFor[ManagedContinueResult](),
+	"GapScanParams":                    reflect.TypeFor[GapScanParams](),
+	"GapScanReadParams":                reflect.TypeFor[GapScanReadParams](),
+	"ScanView":                         reflect.TypeFor[ScanView](),
+	"VerifyTaskParams":                 reflect.TypeFor[VerifyTaskParams](),
+	"VerifyGetParams":                  reflect.TypeFor[VerifyGetParams](),
+	"VerifyCancelParams":               reflect.TypeFor[VerifyCancelParams](),
+	"VerifyCancelResult":               reflect.TypeFor[VerifyCancelResult](),
+	"VerifyResult":                     reflect.TypeFor[VerifyResult](),
+	"SuggestParams":                    reflect.TypeFor[SuggestParams](),
+	"SuggestResult":                    reflect.TypeFor[SuggestResult](),
+	"OrganizeParams":                   reflect.TypeFor[OrganizeParams](),
+	"OrganizeResult":                   reflect.TypeFor[OrganizeResult](),
+	"PolicyBundleVerifyAndApplyParams": reflect.TypeFor[PolicyBundleVerifyAndApplyParams](),
+	"PolicyBundleApplyResult":          reflect.TypeFor[PolicyBundleApplyResult](),
 	// The harness plane. PrepareParams and PrepareResult are the chat plane's
 	// existing shapes, declared here for the first time so that the optional
 	// harness_digest and prefix_moved fields are part of what a host mirrors.
@@ -133,16 +135,17 @@ type contractOpSpec struct {
 // passthrough work.* ops are added dynamically from store.WorkbenchMethods().
 var contractOperations = map[string]contractOpSpec{
 	// Always ops (10).
-	OpHello:              {Params: "HelloParams", Result: "HelloResult"},
-	OpPolicyCheckFile:    {Params: "FileCheckParams", Result: "PolicyDecision"},
-	OpPolicyCheckCommand: {Params: "CommandCheckParams", Result: "PolicyDecision"},
-	OpCapabilityProbe:    {Params: "ProbeParams", Result: "ProbeResult"},
-	OpLocalScan:          {Params: "ScanParams", Result: "ScanResult"},
-	OpChatPrepare:        {Params: "PrepareParams", Result: "PrepareResult"},
-	OpChatSettle:         {Params: "SettleParams", Result: "SettleResult"},
-	OpChatForget:         {Params: "ForgetParams", Result: "ForgetResult"},
-	OpServeCancel:        {Params: "ServeCancelParams", Result: "ServeCancelResult"},
-	OpGovernanceStatus:   {Params: "GovernanceStatusParams", Result: "GovernanceSummary"},
+	OpHello:                      {Params: "HelloParams", Result: "HelloResult"},
+	OpPolicyCheckFile:            {Params: "FileCheckParams", Result: "PolicyDecision"},
+	OpPolicyCheckCommand:         {Params: "CommandCheckParams", Result: "PolicyDecision"},
+	OpCapabilityProbe:            {Params: "ProbeParams", Result: "ProbeResult"},
+	OpLocalScan:                  {Params: "ScanParams", Result: "ScanResult"},
+	OpChatPrepare:                {Params: "PrepareParams", Result: "PrepareResult"},
+	OpChatSettle:                 {Params: "SettleParams", Result: "SettleResult"},
+	OpChatForget:                 {Params: "ForgetParams", Result: "ForgetResult"},
+	OpServeCancel:                {Params: "ServeCancelParams", Result: "ServeCancelResult"},
+	OpGovernanceStatus:           {Params: "GovernanceStatusParams", Result: "GovernanceSummary"},
+	OpPolicyBundleVerifyAndApply: {Params: "PolicyBundleVerifyAndApplyParams", Result: "PolicyBundleApplyResult"},
 	// Go-owned optional ops (30).
 	OpDevmapStatus:                    {Params: "DevmapStatusParams", Result: "DevmapStatusResult"},
 	OpDevmapQuery:                     {Params: "DevmapQueryParams", Result: "DevmapQueryResult"},
@@ -1129,8 +1132,8 @@ func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
 	}
 
 	// All 10 always ops must have non-passthrough schemas.
-	if len(committed.Ops.Always) != 10 {
-		t.Errorf("ops.always count = %d, want 10: %v", len(committed.Ops.Always), committed.Ops.Always)
+	if len(committed.Ops.Always) != len(ops) {
+		t.Errorf("ops.always count = %d, want %d: %v", len(committed.Ops.Always), len(ops), committed.Ops.Always)
 	}
 	for _, op := range committed.Ops.Always {
 		spec, ok := committed.Operations[op]

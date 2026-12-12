@@ -156,6 +156,10 @@ const (
 	// ErrCancelled means the host cancelled this request with serve.cancel
 	// before it finished.
 	ErrCancelled = "E_CANCELLED"
+	// ErrSignatureInvalid means cryptographic verification (such as an org
+	// policy bundle Ed25519 signature or SHA-256 digest) failed. Never retryable
+	// with the same bytes; enforcement fails closed.
+	ErrSignatureInvalid = "E_SIGNATURE_INVALID"
 )
 
 // Operations.
@@ -172,6 +176,10 @@ const (
 	// OpGovernanceStatus reports the server's authoritative governance summary
 	// (posture tier, strictness, weakened flags, degraded checks, active grants).
 	OpGovernanceStatus = "governance.status"
+	// OpPolicyBundleVerifyAndApply verifies an org-signed policy bundle against
+	// a host-supplied pinned Ed25519 verifying key and applies its rules in
+	// memory for this serve session (GAP-LABS-BUNDLE-01).
+	OpPolicyBundleVerifyAndApply = "policy.bundle.verify_and_apply"
 	// OpCapabilityProbe reports a model's discovered dimensions and their
 	// provenance.
 	OpCapabilityProbe = "capability.probe"
