@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
@@ -125,6 +126,8 @@ const (
 	maxRigorHealthOutput = 64 << 10
 	// maxRigorStderr bounds diagnostics, which travel on an error string.
 	maxRigorStderr = 64 << 10
+	// rigorStderrEchoLimit bounds how much of the verifier's stderr an error carries.
+	rigorStderrEchoLimit = 512
 	// maxPatchReadBytes bounds how large a file patchFile will pull into
 	// memory for a read-modify-write.
 	maxPatchReadBytes = 64 << 20
@@ -284,10 +287,14 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 	if c.Binary == "" {
 		return nil, errors.New("no dcverify binary configured")
 	}
+	encodedPlanned, err := encodePlanned(planned)
+	if err != nil {
+		return nil, err
+	}
 	timeout, lean := c.deadline(diff)
 	// Planned paths are newline-separated so one containing a comma or a space
 	// survives the boundary intact.
-	args := []string{"check", "--planned", strings.Join(planned, "\n")}
+	args := []string{"check", "--planned", encodedPlanned}
 	if coverage != "" {
 		args = append(args, "--coverage", coverage)
 	}
@@ -314,10 +321,15 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 
 	var out rigorResult
 	if err := json.Unmarshal(bytes.TrimSpace(res.stdout), &out); err != nil {
+		// Neither stream is echoed whole. The verifier reads a diff that may
+		// hold a credential, and what it printed instead of JSON is not known
+		// to be free of it; the error reaches the agent and the JSON report.
+		// A bounded head of stderr stays, because that is where the verifier's
+		// own diagnostics (a panic message) go, and the sizes say the rest.
 		if runErr != nil {
-			return nil, fmt.Errorf("verifier failed: %w (stderr: %s)", runErr, bytes.TrimSpace(res.stderr))
+			return nil, fmt.Errorf("verifier failed: %w (stderr, %d bytes: %s)", runErr, len(res.stderr), boundedHead(res.stderr, rigorStderrEchoLimit))
 		}
-		return nil, fmt.Errorf("verifier returned unparseable output: %w (%q)", err, res.stdout)
+		return nil, fmt.Errorf("verifier returned unparseable output: %w (%d bytes on stdout)", err, len(res.stdout))
 	}
 	if !out.OK {
 		reason := out.Error
@@ -341,6 +353,37 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 		return nil, err
 	}
 	return &out, nil
+}
+
+// encodePlanned renders the planned paths for the `--planned` flag, which
+// separates them by newline.
+//
+// A path containing a line break cannot be represented: dcverify splits
+// `--planned` with `value.lines()`, which would silently split one path into
+// two patterns and misclassify planned files as orphans.
+func encodePlanned(planned []string) (string, error) {
+	for _, path := range planned {
+		if strings.ContainsAny(path, "\n\r") {
+			return "", fmt.Errorf(
+				"planned path %q contains a line break, which the verifier's path list cannot carry",
+				path)
+		}
+	}
+	return strings.Join(planned, "\n"), nil
+}
+
+// boundedHead is the first limit bytes of b, trimmed and cut on a rune
+// boundary, marked when it was cut.
+func boundedHead(b []byte, limit int) string {
+	b = bytes.TrimSpace(b)
+	if len(b) <= limit {
+		return string(b)
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return string(b[:cut]) + "…"
 }
 
 // validateRigorResult refuses a reply that said ok but violates wire invariants.

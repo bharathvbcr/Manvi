@@ -36,8 +36,19 @@ func newDriver(t *testing.T) *driver {
 func (d *driver) call(req Request) Response {
 	d.t.Helper()
 	before := d.out.Len()
+	// dispatch answers through the attached session's response queue, so give
+	// it one for this call and wait for it to flush before reading the output.
+	rw := newResponseWriter(d.out, nil)
+	d.srv.mu.Lock()
+	d.srv.writer = rw
+	d.srv.mu.Unlock()
 	d.srv.dispatch(context.Background(), req)
-	if err := d.srv.flush(); err != nil {
+	rw.close()
+	rw.wait()
+	d.srv.mu.Lock()
+	d.srv.writer = nil
+	d.srv.mu.Unlock()
+	if err := rw.streamErr(); err != nil {
 		d.t.Fatalf("flush: %v", err)
 	}
 	line := strings.TrimSpace(d.out.String()[before:])

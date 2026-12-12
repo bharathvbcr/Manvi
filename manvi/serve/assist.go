@@ -10,7 +10,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 )
 
@@ -333,7 +332,7 @@ func (r *EnhancementRunner) Assist(ctx context.Context, params AssistParams, sel
 		OK: true, Provider: selection.Provider, Model: selection.Model,
 		ContextWindow: done.Capability.ContextWindow, MaxOutputTokens: done.MaxTokens,
 		Text: done.Text, Reasoning: done.Reasoning, StopReason: string(done.Stop),
-		Truncated:   done.Stop == llm.StopMaxTokens,
+		Truncated:   done.Truncated,
 		InputTokens: done.Usage.InputTokens, OutputTokens: done.Usage.OutputTokens,
 	}, nil
 }

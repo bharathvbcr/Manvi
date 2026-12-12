@@ -68,6 +68,18 @@ type CallEvidence struct {
 	Stop StopReason
 }
 
+// HitOutputCap reports whether a response ran to the end of its output budget:
+// the wire said so with StopMaxTokens, or the output token count reached the
+// bound the request carried. The second test is for servers that report a normal
+// stop at the cap (local OpenAI-compatible servers do). A zero or negative
+// maxTokensApplied means no bound is known, so the stop reason stands alone.
+func HitOutputCap(stop StopReason, outputTokens, maxTokensApplied int) bool {
+	if stop == StopMaxTokens {
+		return true
+	}
+	return maxTokensApplied > 0 && outputTokens >= maxTokensApplied
+}
+
 // CallSettlement is the verdict and what to do with it.
 type CallSettlement struct {
 	Verdict CallVerdict
