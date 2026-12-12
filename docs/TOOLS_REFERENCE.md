@@ -28,7 +28,7 @@ it is registered only when an operator sets `MANVI_FETCH_HOSTS`, so an
 unconfigured harness offers the counted set and a configured one offers exactly
 one more. See [Documentation lookup](#documentation-lookup).
 
-The fourteen rows above sum to the 59 tools `manvi tools` reports when the repository has skills: the 58 core tools, plus `devcouncil_load_skill`.
+The fourteen rows above sum to the 57 tools `manvi tools` reports when the repository has skills: the 56 core tools, plus `devcouncil_load_skill`.
 
 `devcouncil_load_skill` is the one tool counted above that is **registered only
 when the repository has skills**. It is decided once, when a session opens: the
