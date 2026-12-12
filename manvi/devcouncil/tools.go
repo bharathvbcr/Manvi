@@ -569,6 +569,8 @@ func (r *Registry) Tools() []tools.Tool {
 	set = append(set, r.gitTools()...)
 	// Bridge to the external DevCouncil CLI's project-level views.
 	set = append(set, r.devTools()...)
+	// Pull request orchestration tools delegating to `waylode-worktree pr --json`.
+	set = append(set, r.prTools()...)
 	// Documentation lookup. Contributes nothing unless an operator configured
 	// a host allowlist, so an unconfigured harness offers no network tool at
 	// all rather than one that always refuses.
