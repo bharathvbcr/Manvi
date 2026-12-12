@@ -223,7 +223,8 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager) tools.
 		if !decision.Clean() {
 			// One result, several judgements: it carries the first that was not
 			// a plain allow, so a qualified allow still travels to the run report.
-			return annotate(result, decision)
+			result = annotate(result, decision)
+			break
 		}
 	}
 	return result
