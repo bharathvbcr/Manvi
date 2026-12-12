@@ -238,13 +238,14 @@ type fieldKey struct {
 // contractFieldEnums records closed string enum domains for plain string fields
 // whose Go type is not a distinct named enum type.
 var contractFieldEnums = map[fieldKey][]string{
-	{reflect.TypeFor[HelloResult](), "posture"}:         {string(PostureDevCouncil), string(PostureHost)},
-	{reflect.TypeFor[FileCheckParams](), "op"}:          {"create", "modify", "delete", "write"},
-	{reflect.TypeFor[WireMessage](), "role"}:            {"user", "assistant", "tool"},
-	{reflect.TypeFor[HarnessSpecRef](), "kind"}:         {"repo", "named", "inline"},
-	{reflect.TypeFor[ManagedContinueResult](), "state"}: {"delivered", "queued", "parked", "running", "unresolved", "ended"},
-	{reflect.TypeFor[ScanView](), "state"}:              {scanRunning, scanDone, scanDeadline, scanCancelled, scanFailed},
-	{reflect.TypeFor[RefineGround](), "status"}:         {"grounded", "unavailable", "no_symbols"},
+	{reflect.TypeFor[HelloResult](), "posture"}:                {string(PostureDevCouncil), string(PostureHost)},
+	{reflect.TypeFor[FileCheckParams](), "op"}:                 {"create", "modify", "delete", "write"},
+	{reflect.TypeFor[WireMessage](), "role"}:                   {"user", "assistant", "tool"},
+	{reflect.TypeFor[HarnessSpecRef](), "kind"}:                {"repo", "named", "inline"},
+	{reflect.TypeFor[ManagedContinueParams](), "queue_action"}: {"resume", "clear"},
+	{reflect.TypeFor[ManagedContinueResult](), "state"}:        {"delivered", "queued", "parked", "running", "unresolved", "ended"},
+	{reflect.TypeFor[ScanView](), "state"}:                     {scanRunning, scanDone, scanDeadline, scanCancelled, scanFailed},
+	{reflect.TypeFor[RefineGround](), "status"}:                {"grounded", "unavailable", "no_symbols"},
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -687,10 +688,15 @@ func TestServeContractDeclaresManagedContinueAdditively(t *testing.T) {
 		{"ManagedContinueParams", "id", true},
 		{"ManagedContinueParams", "request_id", false},
 		{"ManagedContinueParams", "message", false},
+		{"ManagedContinueParams", "queue_action", false},
 		{"ManagedContinueResult", "state", true},
 		{"ManagedContinueResult", "turn", true},
 		{"ManagedContinueResult", "max_turns", true},
 		{"ManagedContinueResult", "idle_deadline", false},
+		{"ManagedContinueResult", "queued_count", false},
+		{"ManagedContinueResult", "queued_request_ids", false},
+		{"ManagedContinueResult", "queue_paused", false},
+		{"ManagedContinueResult", "last_refusal", false},
 	} {
 		typ := committed.Types[c.typ]
 		if typ == nil || typ.Fields[c.field] == nil {
