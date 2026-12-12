@@ -1939,3 +1939,315 @@ func BenchmarkFindSecretPaths(b *testing.B) {
 		})
 	}
 }
+
+func TestFailClosedZeroValueDefaults(t *testing.T) {
+	worktree := t.TempDir()
+	zeroSpec := WorkspaceSpec{WorktreeRoot: worktree}
+
+	prepared, err := PrepareWorkspaceSpec(context.Background(), zeroSpec, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec(zeroSpec): %v", err)
+	}
+	if prepared.EgressMode != EgressDenyAll {
+		t.Fatalf("PrepareWorkspaceSpec resolved EgressMode = %q, want %q", prepared.EgressMode, EgressDenyAll)
+	}
+
+	profile, err := BuildSeatbeltProfile(WorkspaceSpec{WorktreeRoot: "/tmp/work"})
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile(zeroSpec): %v", err)
+	}
+	if !strings.Contains(profile, "(deny network*)") {
+		t.Fatalf("zero-value Seatbelt profile missing (deny network*):\n%s", profile)
+	}
+	if strings.Contains(profile, "(allow network-outbound") {
+		t.Fatalf("zero-value Seatbelt profile must not emit (allow network-outbound ...):\n%s", profile)
+	}
+
+	bwrapArgs, err := BuildBwrapArgs(WorkspaceSpec{WorktreeRoot: "/tmp/work"})
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(zeroSpec): %v", err)
+	}
+	if !slices.Contains(bwrapArgs, "--unshare-net") {
+		t.Fatalf("zero-value bwrap args missing --unshare-net: %v", bwrapArgs)
+	}
+}
+
+func TestExplicitOpenEgressAndDenyNetworkConflict(t *testing.T) {
+	worktree := t.TempDir()
+	openSpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressOpen,
+	}
+
+	prepared, err := PrepareWorkspaceSpec(context.Background(), openSpec, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec(EgressOpen): %v", err)
+	}
+	if prepared.EgressMode != EgressOpen {
+		t.Fatalf("PrepareWorkspaceSpec resolved EgressMode = %q, want %q", prepared.EgressMode, EgressOpen)
+	}
+
+	profile, err := BuildSeatbeltProfile(openSpec)
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile(EgressOpen): %v", err)
+	}
+	if strings.Contains(profile, "(deny network*)") {
+		t.Fatalf("EgressOpen Seatbelt profile should not emit (deny network*):\n%s", profile)
+	}
+
+	bwrapArgs, err := BuildBwrapArgs(openSpec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(EgressOpen): %v", err)
+	}
+	if slices.Contains(bwrapArgs, "--unshare-net") {
+		t.Fatalf("EgressOpen bwrap args should not include --unshare-net: %v", bwrapArgs)
+	}
+
+	conflictSpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressOpen,
+		DenyNetwork:  true,
+	}
+	if _, err := PrepareWorkspaceSpec(context.Background(), conflictSpec, nil); err == nil {
+		t.Fatal("expected PrepareWorkspaceSpec to reject EgressOpen with DenyNetwork=true")
+	}
+	if _, err := BuildSeatbeltProfile(conflictSpec); err == nil {
+		t.Fatal("expected BuildSeatbeltProfile to reject EgressOpen with DenyNetwork=true")
+	}
+	if _, err := BuildBwrapArgs(conflictSpec); err == nil {
+		t.Fatal("expected BuildBwrapArgs to reject EgressOpen with DenyNetwork=true")
+	}
+}
+
+func TestInvalidEgressModeAndProxyPortRejected(t *testing.T) {
+	worktree := t.TempDir()
+	cases := []struct {
+		name string
+		spec WorkspaceSpec
+	}{
+		{
+			name: "unknown egress mode",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, EgressMode: EgressMode("bogus")},
+		},
+		{
+			name: "negative proxy port",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, ProxyPort: -1},
+		},
+		{
+			name: "proxy port above 65535",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, ProxyPort: 65536},
+		},
+		{
+			name: "allowlist with zero proxy port",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, EgressMode: EgressAllowlist, ProxyPort: 0},
+		},
+		{
+			name: "allowlist with negative proxy port",
+			spec: WorkspaceSpec{WorktreeRoot: worktree, EgressMode: EgressAllowlist, ProxyPort: -10},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := PrepareWorkspaceSpec(context.Background(), tc.spec, nil); err == nil {
+				t.Errorf("PrepareWorkspaceSpec(%s) succeeded, want error", tc.name)
+			}
+			if _, err := BuildSeatbeltProfile(tc.spec); err == nil {
+				t.Errorf("BuildSeatbeltProfile(%s) succeeded, want error", tc.name)
+			}
+			if _, err := BuildBwrapArgs(tc.spec); err == nil {
+				t.Errorf("BuildBwrapArgs(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestBwrapRejectsUnsupportedLinuxAllowlist(t *testing.T) {
+	cases := []struct {
+		name string
+		spec WorkspaceSpec
+	}{
+		{
+			name: "explicit allowlist with proxy port",
+			spec: WorkspaceSpec{
+				WorktreeRoot: "/tmp/work",
+				EgressMode:   EgressAllowlist,
+				ProxyPort:    18080,
+			},
+		},
+		{
+			name: "empty mode with proxy port implies allowlist",
+			spec: WorkspaceSpec{
+				WorktreeRoot: "/tmp/work",
+				ProxyPort:    18080,
+			},
+		},
+		{
+			name: "explicit allowlist with zero proxy port",
+			spec: WorkspaceSpec{
+				WorktreeRoot: "/tmp/work",
+				EgressMode:   EgressAllowlist,
+				ProxyPort:    0,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := BuildBwrapArgs(tc.spec)
+			if !errors.Is(err, ErrUnsupportedLinuxAllowlist) {
+				t.Fatalf("BuildBwrapArgs(%s) = (%v, %v), want ErrUnsupportedLinuxAllowlist", tc.name, args, err)
+			}
+		})
+	}
+}
+
+func TestEgressPolicyValidateAndWorkspaceSpecEnforcement(t *testing.T) {
+	validCases := []struct {
+		name   string
+		policy EgressPolicy
+	}{
+		{
+			name:   "deny_all with deny_raw_ips true",
+			policy: EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		},
+		{
+			name:   "deny_all with deny_raw_ips false",
+			policy: EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: false},
+		},
+		{
+			name:   "open with deny_raw_ips false",
+			policy: EgressPolicy{Mode: EgressOpen, DenyRawIPs: false},
+		},
+		{
+			name: "allowlist with domains deny_raw_ips and enforcing proxy",
+			policy: EgressPolicy{
+				Mode:            EgressAllowlist,
+				AllowedDomains:  []string{"api.anthropic.com"},
+				DenyRawIPs:      true,
+				EnforcedByProxy: true,
+			},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			if err := tc.policy.Validate(); err != nil {
+				t.Fatalf("EgressPolicy.Validate() unexpected error: %v", err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name   string
+		policy EgressPolicy
+	}{
+		{
+			name:   "empty mode",
+			policy: EgressPolicy{},
+		},
+		{
+			name:   "unknown mode",
+			policy: EgressPolicy{Mode: EgressMode("custom")},
+		},
+		{
+			name:   "open with deny_raw_ips true",
+			policy: EgressPolicy{Mode: EgressOpen, DenyRawIPs: true},
+		},
+		{
+			name:   "open with deny_raw_ips true even with EnforcedByProxy",
+			policy: EgressPolicy{Mode: EgressOpen, DenyRawIPs: true, EnforcedByProxy: true},
+		},
+		{
+			name:   "allowlist without domains",
+			policy: EgressPolicy{Mode: EgressAllowlist, EnforcedByProxy: true},
+		},
+		{
+			name:   "allowlist with only blank domains",
+			policy: EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"", "   "}, EnforcedByProxy: true},
+		},
+		{
+			name:   "allowlist without EnforcedByProxy",
+			policy: EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"api.openai.com"}},
+		},
+		{
+			name:   "allowlist with deny_raw_ips true without EnforcedByProxy",
+			policy: EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"api.openai.com"}, DenyRawIPs: true},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if err := tc.policy.Validate(); err == nil {
+				t.Fatalf("EgressPolicy.Validate() succeeded for %+v, want error", tc.policy)
+			}
+		})
+	}
+
+	// Verify JSON wire compatibility: EnforcedByProxy must not be serialized.
+	raw, err := json.Marshal(EgressPolicy{
+		Mode:            EgressAllowlist,
+		AllowedDomains:  []string{"api.openai.com"},
+		DenyRawIPs:      true,
+		EnforcedByProxy: true,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(EgressPolicy): %v", err)
+	}
+	if strings.Contains(string(raw), "EnforcedByProxy") || strings.Contains(string(raw), "enforced_by_proxy") {
+		t.Fatalf("EgressPolicy JSON leaked non-wire field: %s", raw)
+	}
+
+	// Verify WorkspaceSpec enforces EgressPolicy fail-closed.
+	worktree := t.TempDir()
+	openWithDenyRawIPs := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressOpen,
+		EgressPolicy: &EgressPolicy{Mode: EgressOpen, DenyRawIPs: true},
+	}
+	if _, err := PrepareWorkspaceSpec(context.Background(), openWithDenyRawIPs, nil); err == nil {
+		t.Fatal("expected PrepareWorkspaceSpec to reject EgressOpen with DenyRawIPs=true")
+	}
+	if _, err := BuildSeatbeltProfile(openWithDenyRawIPs); err == nil {
+		t.Fatal("expected BuildSeatbeltProfile to reject EgressOpen with DenyRawIPs=true")
+	}
+	if _, err := BuildBwrapArgs(openWithDenyRawIPs); err == nil {
+		t.Fatal("expected BuildBwrapArgs to reject EgressOpen with DenyRawIPs=true")
+	}
+
+	unverifiedProxySpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressAllowlist,
+		ProxyPort:    18080,
+		EgressPolicy: &EgressPolicy{
+			Mode:           EgressAllowlist,
+			AllowedDomains: []string{"api.openai.com"},
+			DenyRawIPs:     true,
+		},
+	}
+	if _, err := BuildSeatbeltProfile(unverifiedProxySpec); err == nil {
+		t.Fatal("expected BuildSeatbeltProfile to reject allowlist EgressPolicy without EnforcedByProxy")
+	}
+
+	verifiedProxySpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressAllowlist,
+		ProxyPort:    18080,
+		EgressPolicy: &EgressPolicy{
+			Mode:            EgressAllowlist,
+			AllowedDomains:  []string{"api.openai.com"},
+			DenyRawIPs:      true,
+			EnforcedByProxy: true,
+		},
+	}
+	if _, err := BuildSeatbeltProfile(verifiedProxySpec); err != nil {
+		t.Fatalf("BuildSeatbeltProfile(verifiedProxySpec) unexpected error: %v", err)
+	}
+
+	conflictModeSpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		EgressMode:   EgressDenyAll,
+		EgressPolicy: &EgressPolicy{Mode: EgressOpen, DenyRawIPs: false},
+	}
+	if _, err := PrepareWorkspaceSpec(context.Background(), conflictModeSpec, nil); err == nil {
+		t.Fatal("expected PrepareWorkspaceSpec to reject conflicting EgressMode and EgressPolicy.Mode")
+	}
+}

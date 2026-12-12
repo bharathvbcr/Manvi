@@ -118,6 +118,17 @@ under **Unreleased** in the same commit as the code.
   Added `FindSecretPathsWithOptions`, `SecretWalkOptions`, and
   `DefaultPruneDirs` for opt-in pruning of dependency and build directories
   (`node_modules`, `vendor`, `target`; off by default).
+- `manvi/sandbox`: fail closed on unset egress configuration across both macOS
+  Seatbelt and Linux bubblewrap. Zero-value `WorkspaceSpec` values now default
+  to `EgressDenyAll` (`(deny network*)` on macOS, `--unshare-net` on Linux)
+  unless `EgressOpen` is explicitly set (and `DenyNetwork: true` alongside
+  `EgressOpen` is rejected). Unknown `EgressMode` values, out-of-range
+  `ProxyPort` values, and `EgressAllowlist` with `ProxyPort <= 0` are rejected.
+  `BuildBwrapArgs` now returns `ErrUnsupportedLinuxAllowlist` whenever
+  `EgressAllowlist` is requested on Linux instead of sharing the host network
+  namespace. Added `EgressPolicy.Validate()` to reject unenforceable
+  `DenyRawIPs` / `EgressAllowlist` configurations while preserving wire
+  compatibility with Waylode's `protocols/isolation/v1.schema.json`.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
