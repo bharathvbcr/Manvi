@@ -105,7 +105,7 @@ func (r *Registry) gitTools() []tools.Tool {
 				"Stage named paths for the next commit. Passes the command policy gate — the same "+
 					"ladder as devcouncil_exec_command — and refuses outright to stage credential and "+
 					"secret paths under any posture.",
-				`{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"repository-relative paths to stage (as devcouncil_git_status reports them)"}},"required":["paths"],"additionalProperties":false}`),
+				`{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"repository-relative paths to stage (as reported by git status)"}},"required":["paths"],"additionalProperties":false}`),
 			Group:    tools.GroupGit,
 			Extended: true,
 			Handler:  r.gitStage,
