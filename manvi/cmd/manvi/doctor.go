@@ -583,6 +583,9 @@ func reportArtifactFileSystem(out io.Writer, store *artifacts.Store) {
 	case errors.As(err, &refused):
 		_, _ = fmt.Fprintf(out, "  artifact fs     REFUSED: %s\n", hygiene.EscapeLine(err.Error()))
 		_, _ = fmt.Fprintln(out, "                  every artifact read and write (plans, notes, lessons) will be refused there")
+	case errors.Is(err, treefile.ErrRefused):
+		_, _ = fmt.Fprintf(out, "  artifact fs     REFUSED: %s\n", hygiene.EscapeLine(err.Error()))
+		_, _ = fmt.Fprintln(out, "                  every artifact read and write (plans, notes, lessons) will be refused there")
 	default:
 		_, _ = fmt.Fprintf(out, "  artifact fs     UNDETERMINED (not a pass): %s\n", hygiene.EscapeLine(err.Error()))
 		_, _ = fmt.Fprintln(out, "                  whether artifacts can be read and written single-link there is unknown;")

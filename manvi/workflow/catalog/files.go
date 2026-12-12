@@ -194,7 +194,7 @@ func (s Store) updateCurrent(dir *os.Root, id string, create, shrink bool, fn fu
 		if decoded != nil {
 			fields = decoded
 		}
-	case errors.Is(err, treefile.ErrRefused) || !errors.Is(err, os.ErrNotExist) || !create:
+	case !treefile.IsNotExist(err) || !create:
 		return nil, err
 	}
 	if err := fn(prior, exists, fields); err != nil {
