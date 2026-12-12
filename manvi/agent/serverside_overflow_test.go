@@ -38,6 +38,7 @@ func serverSideOverflowLoop(t *testing.T, n, lines int) (*Loop, *session.Log, []
 	provider := windowed{Provider: anthropic.New("http://unused", adaptertest.Secret("k")), window: 8192}
 	loop, err := NewLoop(Config{
 		Provider: provider, Model: "claude-opus-5-5", SystemPrompt: "p", MaxSteps: 4, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)

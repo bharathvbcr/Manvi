@@ -40,6 +40,7 @@ func replayLoop(t *testing.T, turns []replay.Turn) (*agent.Loop, *bus.Bus, *sess
 		Provider: provider, Model: "m",
 		SystemPrompt: "you are a builder", MaxSteps: 12, MaxTokens: 1024,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b, log, registry)
 	if err != nil {
 		t.Fatal(err)

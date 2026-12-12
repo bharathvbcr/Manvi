@@ -330,6 +330,7 @@ func TestOpenAICompatMalformedRecoveryCoalescesUserTurnsAndPreservesInvariant(t 
 	loop, err := NewLoop(Config{
 		Provider: provider, Registry: models, Model: "mistral",
 		SystemPrompt: "you are helpful", MaxSteps: 10,
+		SessionID: "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)

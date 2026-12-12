@@ -59,6 +59,7 @@ func runResultThroughLoop(t *testing.T, toolName string, res tools.Result) (agen
 	loop, err := agent.NewLoop(agent.Config{
 		Provider: provider, Model: "test-model", SystemPrompt: "builder",
 		MaxSteps: 8, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatalf("agent.NewLoop: %v", err)

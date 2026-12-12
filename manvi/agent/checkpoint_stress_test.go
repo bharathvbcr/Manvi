@@ -232,6 +232,7 @@ func buildConcurrent(t *testing.T, turns []replay.Turn) *harness {
 		Provider: provider, Model: "test-model",
 		SystemPrompt: "you are a builder", MaxSteps: 8, MaxTokens: 1024,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b, log, registry)
 	if err != nil {
 		t.Error(err)

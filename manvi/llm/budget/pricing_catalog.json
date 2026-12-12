@@ -306,24 +306,313 @@
       "reasoning_in_output": true
     },
     {
+      "model_id": "gemini-4-hydrogen",
+      "provider": "gemini",
+      "rates": {
+        "input": 2000,
+        "output": 12000,
+        "cache_write": 2000,
+        "cache_read": 500
+      }
+    },
+    {
+      "model_id": "gemini-3.8-flash",
+      "provider": "gemini",
+      "rates": {
+        "input": 300,
+        "output": 2500,
+        "cache_write": 300,
+        "cache_read": 75
+      }
+    },
+    {
+      "model_id": "gemini-3.7-flash",
+      "provider": "gemini",
+      "rates": {
+        "input": 300,
+        "output": 2500,
+        "cache_write": 300,
+        "cache_read": 75
+      }
+    },
+    {
+      "model_id": "gemini-3.6-flash",
+      "provider": "gemini",
+      "rates": {
+        "input": 300,
+        "output": 2500,
+        "cache_write": 300,
+        "cache_read": 75
+      }
+    },
+    {
+      "model_id": "gemini-3.5-flash",
+      "provider": "gemini",
+      "rates": {
+        "input": 300,
+        "output": 2500,
+        "cache_write": 300,
+        "cache_read": 75
+      }
+    },
+    {
+      "model_id": "gemini-3.5-flash-lite",
+      "provider": "gemini",
+      "rates": {
+        "input": 100,
+        "output": 400,
+        "cache_write": 100,
+        "cache_read": 25
+      }
+    },
+    {
+      "model_id": "gemini-3.1-flash-lite",
+      "provider": "gemini",
+      "rates": {
+        "input": 100,
+        "output": 400,
+        "cache_write": 100,
+        "cache_read": 25
+      }
+    },
+    {
       "model_id": "gemini-2.5-pro",
-      "provider": "google",
+      "provider": "gemini",
       "rates": {
         "input": 1250,
         "output": 10000,
         "cache_write": 1250,
         "cache_read": 310
       },
-      "reasoning_in_output": true
+      "long_prompt_above": 200000,
+      "long_rates": {
+        "input": 2500,
+        "output": 15000,
+        "cache_write": 2500,
+        "cache_read": 625
+      }
     },
     {
       "model_id": "gemini-2.5-flash",
-      "provider": "google",
+      "provider": "gemini",
       "rates": {
         "input": 150,
         "output": 600,
         "cache_write": 150,
         "cache_read": 38
+      }
+    },
+    {
+      "model_id": "gemini-2.5-flash-lite",
+      "provider": "gemini",
+      "rates": {
+        "input": 100,
+        "output": 400,
+        "cache_write": 100,
+        "cache_read": 25
+      }
+    },
+    {
+      "model_id": "grok-4.6",
+      "provider": "xai",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3000,
+        "cache_read": 750
+      }
+    },
+    {
+      "model_id": "grok-4.5",
+      "provider": "xai",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3000,
+        "cache_read": 750
+      }
+    },
+    {
+      "model_id": "grok-4.3",
+      "provider": "xai",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3000,
+        "cache_read": 750
+      }
+    },
+    {
+      "model_id": "grok-4.20-0309-reasoning",
+      "provider": "xai",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3000,
+        "cache_read": 750
+      }
+    },
+    {
+      "model_id": "grok-4.20-0309-non-reasoning",
+      "provider": "xai",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3000,
+        "cache_read": 750
+      }
+    },
+    {
+      "model_id": "grok-build-0.1",
+      "provider": "xai",
+      "rates": {
+        "input": 2000,
+        "output": 10000,
+        "cache_write": 2000,
+        "cache_read": 500
+      }
+    },
+    {
+      "model_id": "anthropic.claude-3-7-sonnet-20250219-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-3-5-haiku-20241022-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 800,
+        "output": 4000,
+        "cache_write": 1000,
+        "cache_write_1h": 1600,
+        "cache_read": 80
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "us.anthropic.claude-3-5-haiku-20241022-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 800,
+        "output": 4000,
+        "cache_write": 1000,
+        "cache_write_1h": 1600,
+        "cache_read": 80
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "eu.anthropic.claude-3-5-sonnet-20241022-v2:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "eu.anthropic.claude-3-5-haiku-20241022-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 800,
+        "output": 4000,
+        "cache_write": 1000,
+        "cache_write_1h": 1600,
+        "cache_read": 80
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "apac.anthropic.claude-3-7-sonnet-20250219-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "apac.anthropic.claude-3-5-sonnet-20241022-v2:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3000,
+        "output": 15000,
+        "cache_write": 3750,
+        "cache_write_1h": 6000,
+        "cache_read": 300
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "apac.anthropic.claude-3-5-haiku-20241022-v1:0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 800,
+        "output": 4000,
+        "cache_write": 1000,
+        "cache_write_1h": 1600,
+        "cache_read": 80
       },
       "reasoning_in_output": true
     }

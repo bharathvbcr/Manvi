@@ -124,6 +124,7 @@ func TestReproPhantomReasoningCompaction(t *testing.T) {
 		MaxSteps:        10,
 		MaxTokens:       1024,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +199,7 @@ func TestXAINonReplayableReasoningDoesNotTriggerPrematureCompaction(t *testing.T
 		MaxSteps:        10,
 		MaxTokens:       1024,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)
@@ -274,6 +276,7 @@ func TestReplayableReasoningStillCountsTowardCompactionBudget(t *testing.T) {
 		MaxSteps:        10,
 		MaxTokens:       1024,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)
@@ -389,6 +392,7 @@ func TestEmptiedReasoningOnlyAssistantMessageCompactsCorrectResult(t *testing.T)
 		MaxSteps:        4,
 		MaxTokens:       1024,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)
@@ -446,6 +450,7 @@ func TestReportServerSideOverflowIgnoresNonReplayableForeignReasoning(t *testing
 		SystemPrompt: "p",
 		MaxSteps:     4,
 		MaxTokens:    1024,
+		SessionID:    "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)

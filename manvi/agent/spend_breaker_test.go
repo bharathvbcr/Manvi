@@ -10,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -160,5 +162,49 @@ func TestSpendBreakerFailsClosedOnCorruptFiles(t *testing.T) {
 	writeSpendBreakersJSON(t, cfgDir, false, 25.0, 5.0)
 	if err := CheckSpendBreaker(cfgDir, "s1"); err != nil {
 		t.Fatalf("disabled breaker should allow even with corrupt snapshot, got %v", err)
+	}
+}
+
+func TestNewLoopRequiresSessionID(t *testing.T) {
+	b := bus.New()
+	log := session.NewLog()
+	reg := tools.NewRegistry(b)
+	prov := replay.New(replay.Fixture{Provider: "mock"})
+
+	for _, bad := range []string{"", "   ", "\t\n"} {
+		_, err := NewLoop(Config{
+			Provider:  prov,
+			Model:     "m",
+			MaxSteps:  4,
+			SessionID: bad,
+		}, b, log, reg)
+		if err == nil {
+			t.Fatalf("NewLoop(SessionID=%q) = nil error, want validation error", bad)
+		}
+	}
+
+	if err := RecordSpendStep(t.TempDir(), "", "/tmp/repo", "m", llm.Usage{InputTokens: 1}, 100, 1, 1); err == nil {
+		t.Fatal("RecordSpendStep with empty sessionID = nil, want error")
+	}
+}
+
+func TestInspectSpendBreakerReportsHeadroom(t *testing.T) {
+	cfgDir := t.TempDir()
+	writeSpendBreakersJSON(t, cfgDir, true, 10.0, 2.5)
+	if err := RecordSpendStep(cfgDir, "sess-acp-1", "/tmp/repo", "claude-sonnet-5", llm.Usage{InputTokens: 100}, 750_000_000, 1, 1); err != nil {
+		t.Fatalf("RecordSpendStep: %v", err)
+	}
+	status, err := InspectSpendBreaker(cfgDir, "sess-acp-1")
+	if err != nil {
+		t.Fatalf("InspectSpendBreaker: %v", err)
+	}
+	if !status.Armed {
+		t.Fatal("expected Armed=true")
+	}
+	if status.DailyRemainingUSD == nil || *status.DailyRemainingUSD < 9.24 || *status.DailyRemainingUSD > 9.26 {
+		t.Fatalf("unexpected DailyRemainingUSD: %v", status.DailyRemainingUSD)
+	}
+	if status.SessionRemainingUSD == nil || *status.SessionRemainingUSD < 1.74 || *status.SessionRemainingUSD > 1.76 {
+		t.Fatalf("unexpected SessionRemainingUSD: %v", status.SessionRemainingUSD)
 	}
 }

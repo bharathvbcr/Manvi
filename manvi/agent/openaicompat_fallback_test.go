@@ -72,6 +72,7 @@ func driveOpenAICompatFallback(
 		MaxSteps:        5,
 		MaxTokens:       2048,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatalf("NewLoop: %v", err)

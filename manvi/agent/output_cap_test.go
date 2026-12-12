@@ -144,6 +144,7 @@ func TestServerSideClearingTurnCapsOversizedToolResultWithoutOverflow(t *testing
 		Provider: provider, Model: "claude-opus-5-5",
 		SystemPrompt: "you are a builder", MaxSteps: 4, MaxTokens: 4096,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)

@@ -132,6 +132,66 @@
       "reasoning": 0,
       "web_search_requests": 0,
       "expected_nano_usd": 4600000
+    },
+    {
+      "name": "bedrock claude-3-7-sonnet with cache read and write",
+      "model": "anthropic.claude-3-7-sonnet-20250219-v1:0",
+      "uncached_input": 1000,
+      "output": 500,
+      "cache_read": 2000,
+      "cache_write_5m": 400,
+      "cache_write_1h": 0,
+      "reasoning": 100,
+      "web_search_requests": 0,
+      "expected_nano_usd": 12600000
+    },
+    {
+      "name": "bedrock us regional profile claude-3-5-haiku",
+      "model": "us.anthropic.claude-3-5-haiku-20241022-v1:0",
+      "uncached_input": 1000,
+      "output": 500,
+      "cache_read": 1000,
+      "cache_write_5m": 200,
+      "cache_write_1h": 0,
+      "reasoning": 0,
+      "web_search_requests": 0,
+      "expected_nano_usd": 3080000
+    },
+    {
+      "name": "bedrock eu regional profile claude-3-7-sonnet",
+      "model": "eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
+      "uncached_input": 500,
+      "output": 200,
+      "cache_read": 1000,
+      "cache_write_5m": 0,
+      "cache_write_1h": 100,
+      "reasoning": 0,
+      "web_search_requests": 0,
+      "expected_nano_usd": 5400000
+    },
+    {
+      "name": "gemini-2.5-pro short tier with separate reasoning",
+      "model": "gemini-2.5-pro",
+      "uncached_input": 1000,
+      "output": 500,
+      "cache_read": 1000,
+      "cache_write_5m": 0,
+      "cache_write_1h": 0,
+      "reasoning": 200,
+      "web_search_requests": 0,
+      "expected_nano_usd": 8560000
+    },
+    {
+      "name": "grok-4.6 flat with cache read",
+      "model": "grok-4.6",
+      "uncached_input": 1000,
+      "output": 400,
+      "cache_read": 2000,
+      "cache_write_5m": 0,
+      "cache_write_1h": 0,
+      "reasoning": 0,
+      "web_search_requests": 0,
+      "expected_nano_usd": 10500000
     }
   ]
 }

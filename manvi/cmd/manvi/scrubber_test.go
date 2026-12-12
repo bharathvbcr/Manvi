@@ -79,7 +79,7 @@ func TestMCPPassthroughSecretIsScrubbedFromToolResultAndSessionLog(t *testing.T)
 						},
 					},
 				}),
-				Model: "m", SystemPrompt: "s", MaxSteps: 6, MaxTokens: 1024,
+				Model: "m", SystemPrompt: "s", MaxSteps: 6, MaxTokens: 1024, SessionID: "test-session",
 			}, b, log, pipeline)
 			if err != nil {
 				t.Fatal(err)

@@ -23,6 +23,7 @@ func (c *convo) loopOver(system string) *Loop {
 		Provider: anthropic.New(c.url, adaptertest.Secret("sk-FIXTURE-not-a-real-key")),
 		Model:    "claude-opus-5-5", SystemPrompt: system,
 		MaxSteps: 16, MaxTokens: 1024, AssertInvariant: true,
+		SessionID: "test-session",
 	}, b, c.log, c.reg)
 	if err != nil {
 		c.t.Fatal(err)

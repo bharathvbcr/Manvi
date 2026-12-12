@@ -46,6 +46,7 @@ func runWriteThroughLoop(t *testing.T, f *fixture, path string) (agent.Outcome, 
 	loop, err := agent.NewLoop(agent.Config{
 		Provider: provider, Model: "test-model", SystemPrompt: "builder",
 		MaxSteps: 8, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, b, session.NewLog(), f.pipe)
 	if err != nil {
 		t.Fatal(err)

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -32,16 +31,17 @@ const (
 // be read while armed (fail closed).
 var ErrSpendBreakerTripped = errors.New("spend_breaker_tripped")
 
-var spendSessionSeq atomic.Uint64
-
-func nextManviSessionID() string {
-	for _, envKey := range []string{"WAYLODE_SESSION_ID", "MANVI_SESSION_ID"} {
-		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
-			return v
-		}
-	}
-	seq := spendSessionSeq.Add(1)
-	return fmt.Sprintf("manvi-%d-%d", os.Getpid(), seq)
+// SpendBreakerStatus reports the current armed spend-breaker state and
+// remaining headroom for one session.
+type SpendBreakerStatus struct {
+	Armed               bool     `json:"armed"`
+	SessionID           string   `json:"sessionId,omitempty"`
+	DailyCapUSD         *float64 `json:"dailyCapUsd,omitempty"`
+	DailySpentUSD       float64  `json:"dailySpentUsd"`
+	DailyRemainingUSD   *float64 `json:"dailyRemainingUsd,omitempty"`
+	SessionCapUSD       *float64 `json:"sessionCapUsd,omitempty"`
+	SessionSpentUSD     float64  `json:"sessionSpentUsd"`
+	SessionRemainingUSD *float64 `json:"sessionRemainingUsd,omitempty"`
 }
 
 // spendBreakerConfig mirrors GitPulse's SpendBreakerConfig JSON schema.
@@ -162,19 +162,19 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-// CheckSpendBreaker evaluates the Waylode solo AI spend circuit breakers for
-// sessionID. When breakers are armed (enabled == true), any unreadable or
-// corrupt breaker config, snapshot, or live spend journal fails CLOSED.
-// Disabling the breaker (`enabled: false`) takes effect immediately.
-func CheckSpendBreaker(configDirOverride, sessionID string) error {
+// InspectSpendBreaker reads the current Waylode spend-breaker configuration,
+// snapshot, and live journal delta to report daily and per-session spend plus
+// remaining cap headroom. It returns an error when armed breaker state cannot
+// be read or parsed (fail closed).
+func InspectSpendBreaker(configDirOverride, sessionID string) (SpendBreakerStatus, error) {
 	dir, explicit, err := resolveSpendConfigDir(configDirOverride)
 	if err != nil {
 		if explicit {
-			return err
+			return SpendBreakerStatus{}, err
 		}
 		// Default platform dir could not be resolved; fail closed so a broken
 		// environment cannot silently waive armed breakers.
-		return fmt.Errorf("%w: could not resolve Waylode config directory: %v", ErrSpendBreakerTripped, err)
+		return SpendBreakerStatus{}, fmt.Errorf("%w: could not resolve Waylode config directory: %v", ErrSpendBreakerTripped, err)
 	}
 
 	breakersPath := filepath.Join(dir, spendBreakersFile)
@@ -185,36 +185,36 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 				// If Waylode config dir does not exist at all on a standalone
 				// host, there are no armed user breakers or spend files yet.
 				if _, derr := os.Stat(dir); errors.Is(derr, os.ErrNotExist) {
-					return nil
+					return SpendBreakerStatus{Armed: false, SessionID: strings.TrimSpace(sessionID)}, nil
 				}
 			}
 		} else {
-			return fmt.Errorf(
+			return SpendBreakerStatus{}, fmt.Errorf(
 				"%w: could not read %s (%v); failing closed. Disable the breaker in Waylode Settings to resume",
 				ErrSpendBreakerTripped, spendBreakersFile, rerr,
 			)
 		}
 	} else {
 		if uerr := json.Unmarshal(raw, &cfg); uerr != nil {
-			return fmt.Errorf(
+			return SpendBreakerStatus{}, fmt.Errorf(
 				"%w: could not parse %s (%v); failing closed. Fix or disable the breaker in Waylode Settings to resume",
 				ErrSpendBreakerTripped, spendBreakersFile, uerr,
 			)
 		}
 		if verr := validateSpendBreakerConfig(cfg); verr != nil {
-			return fmt.Errorf(
+			return SpendBreakerStatus{}, fmt.Errorf(
 				"%w: invalid %s (%v); failing closed",
 				ErrSpendBreakerTripped, spendBreakersFile, verr,
 			)
 		}
 	}
 
+	sid := strings.TrimSpace(sessionID)
 	if !cfg.Enabled {
-		return nil
+		return SpendBreakerStatus{Armed: false, SessionID: sid}, nil
 	}
 
 	todayUTC := time.Now().UTC().Format("2006-01-02")
-	sid := strings.TrimSpace(sessionID)
 
 	var todayNano uint64
 	var sessionNano uint64
@@ -223,7 +223,7 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 	snapPath := filepath.Join(dir, spendSnapshotFile)
 	if raw, serr := readBoundedFile(snapPath, maxSpendSnapBytes); serr != nil {
 		if !errors.Is(serr, os.ErrNotExist) {
-			return fmt.Errorf(
+			return SpendBreakerStatus{}, fmt.Errorf(
 				"%w: could not read %s (%v); failing closed",
 				ErrSpendBreakerTripped, spendSnapshotFile, serr,
 			)
@@ -231,7 +231,7 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 	} else {
 		var snap spendSnapshot
 		if uerr := json.Unmarshal(raw, &snap); uerr != nil {
-			return fmt.Errorf(
+			return SpendBreakerStatus{}, fmt.Errorf(
 				"%w: could not parse %s (%v); failing closed",
 				ErrSpendBreakerTripped, spendSnapshotFile, uerr,
 			)
@@ -248,7 +248,7 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 	journalPath := filepath.Join(dir, spendLiveJournalFile)
 	if f, oerr := os.Open(journalPath); oerr != nil {
 		if !errors.Is(oerr, os.ErrNotExist) {
-			return fmt.Errorf(
+			return SpendBreakerStatus{}, fmt.Errorf(
 				"%w: could not open %s (%v); failing closed",
 				ErrSpendBreakerTripped, spendLiveJournalFile, oerr,
 			)
@@ -257,7 +257,7 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 		defer f.Close()
 		info, stErr := f.Stat()
 		if stErr != nil {
-			return fmt.Errorf(
+			return SpendBreakerStatus{}, fmt.Errorf(
 				"%w: could not stat %s (%v); failing closed",
 				ErrSpendBreakerTripped, spendLiveJournalFile, stErr,
 			)
@@ -267,7 +267,7 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 		}
 		if journalOffset > 0 {
 			if _, seekErr := f.Seek(int64(journalOffset), io.SeekStart); seekErr != nil {
-				return fmt.Errorf(
+				return SpendBreakerStatus{}, fmt.Errorf(
 					"%w: could not seek %s (%v); failing closed",
 					ErrSpendBreakerTripped, spendLiveJournalFile, seekErr,
 				)
@@ -283,7 +283,7 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 			}
 			var ev liveSpendEvent
 			if uerr := json.Unmarshal([]byte(line), &ev); uerr != nil {
-				return fmt.Errorf(
+				return SpendBreakerStatus{}, fmt.Errorf(
 					"%w: corrupt entry in %s (%v); failing closed",
 					ErrSpendBreakerTripped, spendLiveJournalFile, uerr,
 				)
@@ -300,7 +300,7 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 			}
 		}
 		if serr := scanner.Err(); serr != nil {
-			return fmt.Errorf(
+			return SpendBreakerStatus{}, fmt.Errorf(
 				"%w: error reading %s (%v); failing closed",
 				ErrSpendBreakerTripped, spendLiveJournalFile, serr,
 			)
@@ -308,23 +308,50 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 	}
 
 	todayUSD := float64(todayNano) / nanoPerUSD
-	if cfg.DailyCapUSD != nil && *cfg.DailyCapUSD > 0 && todayUSD >= *cfg.DailyCapUSD {
+	sessionUSD := float64(sessionNano) / nanoPerUSD
+	status := SpendBreakerStatus{
+		Armed:           true,
+		SessionID:       sid,
+		DailyCapUSD:     cfg.DailyCapUSD,
+		DailySpentUSD:   todayUSD,
+		SessionCapUSD:   cfg.SessionCapUSD,
+		SessionSpentUSD: sessionUSD,
+	}
+	if cfg.DailyCapUSD != nil && *cfg.DailyCapUSD > 0 {
+		rem := math.Max(*cfg.DailyCapUSD-todayUSD, 0)
+		status.DailyRemainingUSD = &rem
+	}
+	if sid != "" && cfg.SessionCapUSD != nil && *cfg.SessionCapUSD > 0 {
+		rem := math.Max(*cfg.SessionCapUSD-sessionUSD, 0)
+		status.SessionRemainingUSD = &rem
+	}
+	return status, nil
+}
+
+// CheckSpendBreaker evaluates the Waylode solo AI spend circuit breakers for
+// sessionID. When breakers are armed (enabled == true), any unreadable or
+// corrupt breaker config, snapshot, or live spend journal fails CLOSED.
+// Disabling the breaker (`enabled: false`) takes effect immediately.
+func CheckSpendBreaker(configDirOverride, sessionID string) error {
+	status, err := InspectSpendBreaker(configDirOverride, sessionID)
+	if err != nil {
+		return err
+	}
+	if !status.Armed {
+		return nil
+	}
+	if status.DailyCapUSD != nil && *status.DailyCapUSD > 0 && status.DailySpentUSD >= *status.DailyCapUSD {
 		return fmt.Errorf(
 			"%w: Daily AI spend cap reached ($%.2f / $%.2f). Adjust or disable the cap in Waylode Settings to resume",
-			ErrSpendBreakerTripped, todayUSD, *cfg.DailyCapUSD,
+			ErrSpendBreakerTripped, status.DailySpentUSD, *status.DailyCapUSD,
 		)
 	}
-
-	if sid != "" && cfg.SessionCapUSD != nil && *cfg.SessionCapUSD > 0 {
-		sessionUSD := float64(sessionNano) / nanoPerUSD
-		if sessionUSD >= *cfg.SessionCapUSD {
-			return fmt.Errorf(
-				"%w: Session %s reached the $%.2f per-session runaway cap ($%.2f). Adjust or disable the cap in Waylode Settings to resume",
-				ErrSpendBreakerTripped, sid, *cfg.SessionCapUSD, sessionUSD,
-			)
-		}
+	if status.SessionID != "" && status.SessionCapUSD != nil && *status.SessionCapUSD > 0 && status.SessionSpentUSD >= *status.SessionCapUSD {
+		return fmt.Errorf(
+			"%w: Session %s reached the $%.2f per-session runaway cap ($%.2f). Adjust or disable the cap in Waylode Settings to resume",
+			ErrSpendBreakerTripped, status.SessionID, *status.SessionCapUSD, status.SessionSpentUSD,
+		)
 	}
-
 	return nil
 }
 
@@ -361,7 +388,7 @@ func RecordSpendStep(
 	now := time.Now().UTC()
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
-		sid = nextManviSessionID()
+		return errors.New("agent: sessionID is required for spend recording")
 	}
 	ev := liveSpendEvent{
 		EventKey:            fmt.Sprintf("manvi:%s:t%d:s%d:%d", sid, turn, step, now.UnixNano()),

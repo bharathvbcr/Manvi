@@ -77,6 +77,7 @@ func buildOn(t *testing.T, capability llm.Capability, turns []replay.Turn, cfg f
 		Provider: provider, Model: "test-model",
 		SystemPrompt: "you are a builder", MaxSteps: 8, MaxTokens: 1024,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}
 	if cfg != nil {
 		cfg(&c)
@@ -258,7 +259,7 @@ func TestStepCeilingIsReportedNotSilent(t *testing.T) {
 func TestUnboundedTurnIsRefusedAtConstruction(t *testing.T) {
 	b := bus.New()
 	_, err := NewLoop(Config{
-		Provider: replay.New(replay.Fixture{}), Model: "m", MaxSteps: 0,
+		Provider: replay.New(replay.Fixture{}), Model: "m", MaxSteps: 0, SessionID: "test-session",
 	}, b, session.NewLog(), tools.NewRegistry(b))
 	if err == nil {
 		t.Fatal("MaxSteps of 0 must be refused")
@@ -305,6 +306,7 @@ func TestCapabilityViolationFailsAtAssembly(t *testing.T) {
 
 	loop, err := NewLoop(Config{
 		Provider: provider, Registry: registry, Model: "test-model", MaxSteps: 4,
+		SessionID: "test-session",
 	}, b, session.NewLog(), toolRegistry)
 	if err != nil {
 		t.Fatal(err)

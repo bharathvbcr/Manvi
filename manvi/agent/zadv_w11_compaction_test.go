@@ -151,6 +151,7 @@ func chatOnlyOverToolHistory(t *testing.T, endWithUserText bool) (*Loop, *sessio
 	loop, err := NewLoop(Config{
 		Provider: provider, Model: "claude-opus-5-5", SystemPrompt: "p",
 		MaxSteps: 4, MaxTokens: 1024, ChatOnly: true,
+		SessionID: "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)

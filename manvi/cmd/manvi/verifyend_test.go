@@ -134,6 +134,7 @@ func checkedReplayLoopWith(t *testing.T, turns []replay.Turn, maxSteps int, v *f
 		Provider: provider, Model: "m",
 		SystemPrompt: "you are a builder", MaxSteps: maxSteps, MaxTokens: 1024,
 		AssertInvariant: true, EndOfTurnCheck: true,
+		SessionID: "test-session",
 	}, b, log, registry)
 	if err != nil {
 		t.Fatal(err)
@@ -217,6 +218,7 @@ func TestNewTurnLoopArmsTheLoopOnlyWhenACheckIsAttached(t *testing.T) {
 					},
 				}),
 				model: "m", systemPrompt: "you are a builder", log: log, tools: registry,
+				sessionID: "test-session",
 			})
 			if err != nil {
 				t.Fatal(err)

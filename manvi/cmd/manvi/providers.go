@@ -100,10 +100,9 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		if err != nil || strings.TrimSpace(region) == "" {
 			region = bedrock.DefaultRegion
 		}
-		// Metered like every hosted provider. The Bedrock adapter does not route its
-		// attempts through the transport admission gate, so under a spend cap or the
-		// host budget Authorizer budget.Provider refuses it (fail closed) instead of
-		// letting Bedrock spend bypass the ledger.
+		// Metered like every hosted provider: bedrock.Adapter routes every
+		// attempt through transport.Client's admission gate and publishes
+		// rates from the shared pricing_catalog.json.
 		return meterHostedProvider(ctx, bedrock.New(bedrock.Config{
 			Region: strings.TrimSpace(region),
 		}, resolve))

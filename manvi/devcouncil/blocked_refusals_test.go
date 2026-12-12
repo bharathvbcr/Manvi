@@ -50,6 +50,7 @@ func runSingleToolThroughLoop(t *testing.T, ctx context.Context, pipe *tools.Reg
 	loop, err := agent.NewLoop(agent.Config{
 		Provider: provider, Model: "test-model", SystemPrompt: "builder",
 		MaxSteps: 8, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, bus.New(), log, pipe)
 	if err != nil {
 		t.Fatal(err)

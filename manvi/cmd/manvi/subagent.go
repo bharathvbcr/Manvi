@@ -64,6 +64,7 @@ type subAgentConfig struct {
 	coreToolsOnly   bool
 	assertInvariant bool
 	systemPrompt    string
+	sessionID       string
 	// native is the devcouncil surface this run's tools are bound to. It is
 	// held so a child can be given its own lease session derived from the
 	// dispatching agent's, rather than writing through the one every agent in
@@ -765,6 +766,7 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		effort:          placed.effort,
 		effortCeiling:   placed.effortCeiling,
 		systemPrompt:    systemPrompt,
+		sessionID:       resolveSessionEnvelope(cfg.sessionID),
 		coreToolsOnly:   cfg.coreToolsOnly,
 		assertInvariant: cfg.assertInvariant,
 		log:             log,

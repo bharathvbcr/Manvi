@@ -227,6 +227,7 @@ func TestNegativeMaxMalformedRetriesIsRejected(t *testing.T) {
 		Model:               "test-model",
 		MaxSteps:            10,
 		MaxMalformedRetries: -1,
+		SessionID:           "test-session",
 	}, b, session.NewLog(), tools.NewRegistry(b))
 	if err == nil {
 		t.Fatal("expected NewLoop to reject negative MaxMalformedRetries")

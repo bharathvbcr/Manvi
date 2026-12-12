@@ -377,9 +377,10 @@ func TestCompactionSurvivesTheTurnBoundary(t *testing.T) {
 	turn := func() []llm.Message {
 		t.Helper()
 		loop, err := NewLoop(Config{
-			Provider: fixedCapProvider{window: 32768, maxOut: 4096},
-			Model:    "m",
-			MaxSteps: 8,
+			Provider:  fixedCapProvider{window: 32768, maxOut: 4096},
+			Model:     "m",
+			MaxSteps:  8,
+			SessionID: "test-session",
 		}, bus.New(), log, tools.NewRegistry(bus.New()))
 		if err != nil {
 			t.Fatal(err)

@@ -222,6 +222,7 @@ func TestCalibrationPersistsAcrossTurnsAndPreventsPrematureCompaction(t *testing
 		Provider: p1, Model: modelName,
 		SystemPrompt: "you are a builder", MaxSteps: 10, MaxTokens: 2048,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b1, log, reg1)
 	if err != nil {
 		t.Fatalf("NewLoop turn 1: %v", err)
@@ -274,6 +275,7 @@ func TestCalibrationPersistsAcrossTurnsAndPreventsPrematureCompaction(t *testing
 		Provider: p2, Model: modelName,
 		SystemPrompt: "you are a builder", MaxSteps: 10, MaxTokens: 2048,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b2, log, reg2)
 	if err != nil {
 		t.Fatalf("NewLoop turn 2: %v", err)
@@ -318,6 +320,7 @@ func TestCalibrationSurvivesStoreSaveAndLoad(t *testing.T) {
 	loop1, err := NewLoop(Config{
 		Provider: p1, Model: modelName,
 		SystemPrompt: "sys", MaxSteps: 4, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, b1, log, tools.NewRegistry(b1))
 	if err != nil {
 		t.Fatalf("NewLoop turn 1: %v", err)
@@ -353,6 +356,7 @@ func TestCalibrationSurvivesStoreSaveAndLoad(t *testing.T) {
 	loop2, err := NewLoop(Config{
 		Provider: p2, Model: modelName,
 		SystemPrompt: "sys", MaxSteps: 4, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, b2, restored, tools.NewRegistry(b2))
 	if err != nil {
 		t.Fatalf("NewLoop resumed: %v", err)
@@ -400,6 +404,7 @@ func TestCalibrationResetsOnModelOrProviderSwitch(t *testing.T) {
 			loop, err := NewLoop(Config{
 				Provider: p, Model: tc.model,
 				SystemPrompt: "sys", MaxSteps: 4, MaxTokens: 1024,
+				SessionID: "test-session",
 			}, b, log, tools.NewRegistry(b))
 			if err != nil {
 				t.Fatalf("NewLoop: %v", err)
@@ -453,6 +458,7 @@ func TestCalibrationLegacyLogAndGuardrails(t *testing.T) {
 	loopLegacy, err := NewLoop(Config{
 		Provider: p, Model: "test-model",
 		SystemPrompt: "sys", MaxSteps: 4, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, b, loadedLegacy, tools.NewRegistry(b))
 	if err != nil {
 		t.Fatalf("NewLoop on legacy log: %v", err)
@@ -489,6 +495,7 @@ func TestCalibrationLegacyLogAndGuardrails(t *testing.T) {
 	loopGuarded, err := NewLoop(Config{
 		Provider: p, Model: "test-model",
 		SystemPrompt: "sys", MaxSteps: 4, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, bus.New(), guarded, tools.NewRegistry(bus.New()))
 	if err != nil {
 		t.Fatalf("NewLoop on guarded log: %v", err)
@@ -504,6 +511,7 @@ func TestCalibrationLegacyLogAndGuardrails(t *testing.T) {
 	loopNil, err := NewLoop(Config{
 		Provider: p, Model: "test-model",
 		SystemPrompt: "sys", MaxSteps: 4, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, bus.New(), nil, tools.NewRegistry(bus.New()))
 	if err != nil {
 		t.Fatalf("NewLoop with nil log: %v", err)

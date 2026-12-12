@@ -317,27 +317,3 @@ func toWireTokenUsage(provider string, u llm.Usage) wireTokenUsage {
 		WebSearchRequests: int64(u.WebSearchRequests),
 	}
 }
-
-// FallbackPriceOf returns baseline per-model prices for hosted providers whose
-// adapters do not embed a local Pricer (Gemini and xAI). Used by stepPrice as
-// a fallback when a turn was not settled through a host-RPC Authorizer.
-func FallbackPriceOf(provider, model string) (Prices, bool) {
-	lower := strings.ToLower(strings.TrimSpace(model))
-	prov := strings.ToLower(strings.TrimSpace(provider))
-	switch {
-	case strings.HasPrefix(lower, "gemini-3.5-flash-lite"), strings.HasPrefix(lower, "gemini-2.5-flash-lite"):
-		return Prices{Rates: Rates{Input: 75, Output: 300, CacheWrite: 75, CacheRead: 19}}, true
-	case strings.HasPrefix(lower, "gemini-3.5-flash"), strings.HasPrefix(lower, "gemini-2.5-flash"),
-		(strings.Contains(lower, "gemini") && strings.Contains(lower, "flash")):
-		return Prices{Rates: Rates{Input: 150, Output: 600, CacheWrite: 150, CacheRead: 38}}, true
-	case strings.HasPrefix(lower, "gemini-3.5-pro"), strings.HasPrefix(lower, "gemini-2.5-pro"),
-		strings.Contains(lower, "gemini"), prov == "gemini":
-		return Prices{Rates: Rates{Input: 1_250, Output: 10_000, CacheWrite: 1_250, CacheRead: 310}}, true
-	case strings.HasPrefix(lower, "grok-build"):
-		return Prices{Rates: Rates{Input: 2_000, Output: 10_000, CacheWrite: 2_000, CacheRead: 500}}, true
-	case strings.HasPrefix(lower, "grok-4"), strings.Contains(lower, "grok"), prov == "xai":
-		return Prices{Rates: Rates{Input: 3_000, Output: 15_000, CacheWrite: 3_000, CacheRead: 750}}, true
-	default:
-		return Prices{}, false
-	}
-}

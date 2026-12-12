@@ -301,6 +301,7 @@ func TestReproPhantomReasoningCompactionReplayability(t *testing.T) {
 				MaxSteps:        10,
 				MaxTokens:       1024,
 				AssertInvariant: true,
+				SessionID:       "test-session",
 			}, b, log, reg)
 			if err != nil {
 				t.Fatalf("NewLoop: %v", err)

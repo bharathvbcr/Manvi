@@ -110,6 +110,7 @@ func driveWire(t *testing.T, newProvider func(url string) llm.Provider, model st
 	loop, err := NewLoop(Config{
 		Provider: newProvider(srv.URL),
 		Model:    model, SystemPrompt: "p", MaxSteps: 8, MaxTokens: 1024, AssertInvariant: true,
+		SessionID: "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)

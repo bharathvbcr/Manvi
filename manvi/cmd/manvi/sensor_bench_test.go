@@ -98,6 +98,7 @@ func newTimedLoop(tb testing.TB, provider *timingProvider, b *bus.Bus, log *sess
 	loop, err := agent.NewLoop(agent.Config{
 		Provider: provider, Model: "m", SystemPrompt: "you are a builder",
 		MaxSteps: 8, MaxTokens: 1024,
+		SessionID: "test-session",
 	}, b, log, registry)
 	if err != nil {
 		tb.Fatal(err)

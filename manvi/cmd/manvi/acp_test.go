@@ -6,10 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -315,5 +319,167 @@ func TestParseTUIArgsAndLeadingFlags(t *testing.T) {
 	}
 	if isLeadingTUIFlag("doctor") || isLeadingTUIFlag("acp") {
 		t.Fatal("subcommands must not be treated as leading TUI flags")
+	}
+}
+
+func TestACPUsageUpdateNotificationsAndPromptResultMetadata(t *testing.T) {
+	cfgDir := t.TempDir()
+	breakersJSON := `{"enabled":true,"daily_cap_usd":10.0,"session_cap_usd":2.0}`
+	if err := os.WriteFile(filepath.Join(cfgDir, "spend-breakers.json"), []byte(breakersJSON), 0o600); err != nil {
+		t.Fatalf("write spend-breakers.json: %v", err)
+	}
+	envelopeID := "waylode-acp-test-session"
+	if err := agent.RecordSpendStep(
+		cfgDir,
+		envelopeID,
+		"/tmp",
+		"us.anthropic.claude-sonnet-4-6-v1:0",
+		llm.Usage{InputTokens: 1200, OutputTokens: 300, CacheReadTokens: 800, CacheWriteTokens: 200},
+		500_000_000, // $0.50 spent
+		1,
+		1,
+	); err != nil {
+		t.Fatalf("RecordSpendStep: %v", err)
+	}
+
+	clientToSrvR, clientToSrvW := io.Pipe()
+	srvToClientR, srvToClientW := io.Pipe()
+
+	srv := newACPServer(clientToSrvR, srvToClientW, io.Discard, nil, acpOptions{stdio: true})
+	srv.runTurn = func(ctx context.Context, sess *acpSession, prompt string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error) {
+		if acpS, ok := sink.(*acpSink); ok {
+			acpS.setTelemetryContext("bedrock", "us.anthropic.claude-sonnet-4-6-v1:0", envelopeID, cfgDir)
+		}
+		sink.Emit(ui.Event{
+			Kind:               ui.KindStepUsage,
+			Model:              "us.anthropic.claude-sonnet-4-6-v1:0",
+			InputTokens:        1200,
+			OutputTokens:       300,
+			CacheReadTokens:    800,
+			CacheWriteTokens:   200,
+			CostNanoUSD:        250_000_000,
+			SettledCostNanoUSD: 250_000_000,
+			PricingSource:      "catalog",
+		})
+		sink.Emit(ui.Event{
+			Kind:               ui.KindUsage,
+			Model:              "us.anthropic.claude-sonnet-4-6-v1:0",
+			InputTokens:        1200,
+			OutputTokens:       300,
+			CacheReadTokens:    800,
+			CacheWriteTokens:   200,
+			CostNanoUSD:        500_000_000,
+			SettledCostNanoUSD: 500_000_000,
+		})
+		totalCost := 0.5
+		return acpTurnResult{
+			StopReason:   "end_turn",
+			TotalCostUSD: &totalCost,
+			Usage: map[string]any{
+				"schemaVersion":      acpUsageSchemaVersion,
+				"provider":           "bedrock",
+				"model":              "us.anthropic.claude-sonnet-4-6-v1:0",
+				"sessionId":          envelopeID,
+				"inputTokens":        1200,
+				"outputTokens":       300,
+				"cacheReadTokens":    800,
+				"cacheWriteTokens":   200,
+				"costNanoUsd":        500_000_000,
+				"settledCostNanoUsd": 500_000_000,
+				"sessionBudget":      acpSessionBudgetPayload(cfgDir, envelopeID),
+			},
+		}, nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(context.Background())
+		_ = srvToClientW.Close()
+	}()
+
+	reader := bufio.NewReader(srvToClientR)
+	writeReq := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = clientToSrvW.Write(append(b, '\n'))
+	}
+
+	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp"}})
+	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "meter me"}},
+		},
+	})
+
+	var usageUpdates []map[string]any
+	var finalResp map[string]any
+	for i := 0; i < 10; i++ {
+		frame := readJSONLine(t, reader)
+		if method, _ := frame["method"].(string); method == "session/update" {
+			upd := frame["params"].(map[string]any)["update"].(map[string]any)
+			if upd["sessionUpdate"] == "usage_update" {
+				usageUpdates = append(usageUpdates, upd)
+			}
+			continue
+		}
+		if idVal, ok := frame["id"].(float64); ok && int(idVal) == 2 {
+			finalResp = frame
+			break
+		}
+	}
+
+	if len(usageUpdates) != 2 {
+		t.Fatalf("got %d usage_update notifications, want 2: %v", len(usageUpdates), usageUpdates)
+	}
+	stepUpd := usageUpdates[0]
+	if int(stepUpd["schemaVersion"].(float64)) != acpUsageSchemaVersion {
+		t.Fatalf("step schemaVersion = %v, want %d", stepUpd["schemaVersion"], acpUsageSchemaVersion)
+	}
+	if stepUpd["scope"] != "step" || stepUpd["provider"] != "bedrock" || stepUpd["sessionId"] != envelopeID {
+		t.Fatalf("unexpected step usage_update identity: %v", stepUpd)
+	}
+	if int(stepUpd["cacheReadTokens"].(float64)) != 800 || int(stepUpd["cacheWriteTokens"].(float64)) != 200 {
+		t.Fatalf("unexpected cache tokens in step usage_update: %v", stepUpd)
+	}
+	if int(stepUpd["costNanoUsd"].(float64)) != 250_000_000 || int(stepUpd["settledCostNanoUsd"].(float64)) != 250_000_000 {
+		t.Fatalf("unexpected cost in step usage_update: %v", stepUpd)
+	}
+	budget, ok := stepUpd["sessionBudget"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing sessionBudget in usage_update: %v", stepUpd)
+	}
+	if budget["sessionCapUsd"].(float64) != 2.0 || budget["sessionRemainingUsd"].(float64) != 1.5 {
+		t.Fatalf("unexpected sessionBudget headroom: %v", budget)
+	}
+	if budget["dailyCapUsd"].(float64) != 10.0 || budget["dailyRemainingUsd"].(float64) != 9.5 {
+		t.Fatalf("unexpected dailyBudget headroom: %v", budget)
+	}
+	if usageUpdates[1]["scope"] != "turn" {
+		t.Fatalf("second usage_update scope = %v, want turn", usageUpdates[1]["scope"])
+	}
+
+	if finalResp == nil {
+		t.Fatal("did not receive final session/prompt response")
+	}
+	result := finalResp["result"].(map[string]any)
+	if result["totalCostUsd"].(float64) != 0.5 {
+		t.Fatalf("totalCostUsd = %v, want 0.5", result["totalCostUsd"])
+	}
+	usage := result["usage"].(map[string]any)
+	if int(usage["schemaVersion"].(float64)) != acpUsageSchemaVersion {
+		t.Fatalf("result.usage.schemaVersion = %v, want %d", usage["schemaVersion"], acpUsageSchemaVersion)
+	}
+	if usage["provider"] != "bedrock" || usage["sessionId"] != envelopeID {
+		t.Fatalf("unexpected result.usage metadata: %v", usage)
+	}
+
+	_ = clientToSrvW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve error: %v", err)
 	}
 }

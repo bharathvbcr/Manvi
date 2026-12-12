@@ -509,7 +509,7 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 
 	sid := strings.TrimSpace(cfg.SessionID)
 	if sid == "" {
-		sid = nextManviSessionID()
+		return nil, errors.New("agent: SessionID is required")
 	}
 	repoPath := strings.TrimSpace(cfg.RepoPath)
 	if repoPath == "" {

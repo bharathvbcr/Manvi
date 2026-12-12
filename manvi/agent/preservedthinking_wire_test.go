@@ -168,6 +168,7 @@ func drivePreservedWith(t *testing.T, chatOnly bool, window int, name string, sc
 	loop, err := NewLoop(Config{
 		Provider: provider, Model: "claude-opus-5-5", SystemPrompt: "p",
 		MaxSteps: 16, MaxTokens: 1024, AssertInvariant: true, ChatOnly: chatOnly,
+		SessionID: "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatal(err)

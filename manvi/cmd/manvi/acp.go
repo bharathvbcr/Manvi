@@ -24,6 +24,10 @@ import (
 
 const acpProtocolVersion = 1
 
+// acpUsageSchemaVersion versions the streaming session/update usage_update
+// payload and the session/prompt result.usage metadata object.
+const acpUsageSchemaVersion = 1
+
 const maxACPLineBytes = 4 * 1024 * 1024
 
 const acpUsage = `manvi acp — serve Manvi over the Open Agent Client Protocol (ACP v1)
@@ -154,8 +158,9 @@ type acpPermReply struct {
 }
 
 type acpTurnResult struct {
-	StopReason string
-	Usage      map[string]any
+	StopReason   string
+	Usage        map[string]any
+	TotalCostUSD *float64
 }
 
 type acpTurnRunner func(ctx context.Context, sess *acpSession, prompt string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error)
@@ -447,6 +452,9 @@ func (s *acpServer) handleSessionPrompt(parentCtx context.Context, id json.RawMe
 		if res.Usage != nil {
 			payload["usage"] = res.Usage
 		}
+		if res.TotalCostUSD != nil {
+			payload["totalCostUsd"] = *res.TotalCostUSD
+		}
 		_ = s.sendResult(id, payload)
 	}()
 }
@@ -454,11 +462,56 @@ func (s *acpServer) handleSessionPrompt(parentCtx context.Context, id json.RawMe
 // --- ui.Sink -> ACP session/update bridge ---
 
 type acpSink struct {
-	server    *acpServer
-	sessionID string
-	mu        sync.Mutex
-	toolSeq   uint64
-	activeID  string
+	server            *acpServer
+	sessionID         string
+	mu                sync.Mutex
+	toolSeq           uint64
+	activeID          string
+	provider          string
+	model             string
+	sessionEnvelopeID string
+	spendConfigDir    string
+}
+
+func (k *acpSink) setTelemetryContext(provider, model, sessionEnvelopeID, spendConfigDir string) {
+	k.mu.Lock()
+	k.provider = provider
+	k.model = model
+	k.sessionEnvelopeID = sessionEnvelopeID
+	k.spendConfigDir = spendConfigDir
+	k.mu.Unlock()
+}
+
+func (k *acpSink) telemetryContext() (provider, model, sessionEnvelopeID, spendConfigDir string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.provider, k.model, k.sessionEnvelopeID, k.spendConfigDir
+}
+
+func acpSessionBudgetPayload(spendConfigDir, sessionEnvelopeID string) map[string]any {
+	status, err := agent.InspectSpendBreaker(spendConfigDir, sessionEnvelopeID)
+	if err != nil || !status.Armed {
+		return nil
+	}
+	budget := map[string]any{
+		"armed":           true,
+		"sessionId":       status.SessionID,
+		"dailySpentUsd":   status.DailySpentUSD,
+		"sessionSpentUsd": status.SessionSpentUSD,
+	}
+	if status.DailyCapUSD != nil {
+		budget["dailyCapUsd"] = *status.DailyCapUSD
+	}
+	if status.DailyRemainingUSD != nil {
+		budget["dailyRemainingUsd"] = *status.DailyRemainingUSD
+	}
+	if status.SessionCapUSD != nil {
+		budget["sessionCapUsd"] = *status.SessionCapUSD
+	}
+	if status.SessionRemainingUSD != nil {
+		budget["sessionRemainingUsd"] = *status.SessionRemainingUSD
+	}
+	return budget
 }
 
 func (k *acpSink) Emit(ev ui.Event) {
@@ -534,6 +587,52 @@ func (k *acpSink) Emit(ev ui.Event) {
 		}
 		if ev.Text != "" {
 			update["rawOutput"] = ev.Text
+		}
+		_ = k.server.sendNotification("session/update", map[string]any{
+			"sessionId": k.sessionID,
+			"update":    update,
+		})
+	case ui.KindStepUsage, ui.KindUsage:
+		if ev.NoResponse {
+			return
+		}
+		provider, model, envelopeID, spendDir := k.telemetryContext()
+		if ev.Model != "" {
+			model = ev.Model
+		}
+		if envelopeID == "" {
+			envelopeID = resolveSessionEnvelope(k.sessionID)
+		}
+		scope := "step"
+		if ev.Kind == ui.KindUsage {
+			scope = "turn"
+		}
+		settledNano := ev.SettledCostNanoUSD
+		if settledNano == 0 && ev.CostNanoUSD > 0 {
+			settledNano = ev.CostNanoUSD
+		}
+		update := map[string]any{
+			"sessionUpdate":      "usage_update",
+			"schemaVersion":      acpUsageSchemaVersion,
+			"scope":              scope,
+			"provider":           provider,
+			"model":              model,
+			"sessionId":          envelopeID,
+			"inputTokens":        ev.InputTokens,
+			"outputTokens":       ev.OutputTokens,
+			"reasoningTokens":    ev.ReasoningTokens,
+			"cacheReadTokens":    ev.CacheReadTokens,
+			"cacheWriteTokens":   ev.CacheWriteTokens,
+			"webSearchRequests":  ev.WebSearchRequests,
+			"costNanoUsd":        ev.CostNanoUSD,
+			"settledCostNanoUsd": settledNano,
+			"unpricedSteps":      ev.UnpricedSteps,
+		}
+		if ev.PricingSource != "" {
+			update["pricingSource"] = ev.PricingSource
+		}
+		if budget := acpSessionBudgetPayload(spendDir, envelopeID); budget != nil {
+			update["sessionBudget"] = budget
 		}
 		_ = k.server.sendNotification("session/update", map[string]any{
 			"sessionId": k.sessionID,
@@ -710,6 +809,10 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		})
 	}()
 
+	envelopeSessionID := resolveSessionEnvelope(sess.id)
+	if acpS, ok := sink.(*acpSink); ok {
+		acpS.setTelemetryContext(env.provider.Name(), env.model, envelopeSessionID, "")
+	}
 	sess.log.Observe(ui.ProjectSink(sink))
 
 	coreOnly := coreToolsOnly(s.reg, env.provider.Name())
@@ -738,6 +841,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	if subRunner != nil {
 		cfg := env.subAgentConfig(s.reg, pipeline, native, meter, coreOnly)
 		cfg.systemPrompt = systemPrompt
+		cfg.sessionID = envelopeSessionID
 		cfg.sink = sink
 		subRunner.attach(cfg)
 	}
@@ -757,6 +861,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		provider: env.provider, models: env.models, model: env.model,
 		effort: env.effort, effortCeiling: env.effortCeiling,
 		systemPrompt:    systemPrompt,
+		sessionID:       envelopeSessionID,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(s.reg),
 		log:             sess.log, tools: pipeline,
@@ -773,12 +878,37 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		return acpTurnResult{}, fmt.Errorf("%s", env.scrubber.Clean(err.Error()))
 	}
 
+	settledNano := outcome.Usage.SettledCostNanoUSD
+	if settledNano == 0 && outcome.CostNanoUSD > 0 {
+		settledNano = outcome.CostNanoUSD
+	}
+	usagePayload := map[string]any{
+		"schemaVersion":      acpUsageSchemaVersion,
+		"provider":           env.provider.Name(),
+		"model":              env.model,
+		"sessionId":          envelopeSessionID,
+		"inputTokens":        outcome.Usage.InputTokens,
+		"outputTokens":       outcome.Usage.OutputTokens,
+		"reasoningTokens":    outcome.Usage.ReasoningTokens,
+		"cacheReadTokens":    outcome.Usage.CacheReadTokens,
+		"cacheWriteTokens":   outcome.Usage.CacheWriteTokens,
+		"webSearchRequests":  outcome.Usage.WebSearchRequests,
+		"costNanoUsd":        outcome.CostNanoUSD,
+		"settledCostNanoUsd": settledNano,
+		"unpricedSteps":      outcome.UnpricedSteps,
+	}
+	if budget := acpSessionBudgetPayload("", envelopeSessionID); budget != nil {
+		usagePayload["sessionBudget"] = budget
+	}
+	var totalCostUSD *float64
+	if outcome.CostNanoUSD > 0 || (outcome.UnpricedSteps == 0 && outcome.Steps > 0) {
+		v := float64(outcome.CostNanoUSD) / 1_000_000_000.0
+		totalCostUSD = &v
+	}
 	return acpTurnResult{
-		StopReason: acpStopReason(outcome),
-		Usage: map[string]any{
-			"inputTokens":  outcome.Usage.InputTokens,
-			"outputTokens": outcome.Usage.OutputTokens,
-		},
+		StopReason:   acpStopReason(outcome),
+		Usage:        usagePayload,
+		TotalCostUSD: totalCostUSD,
 	}, nil
 }
 

@@ -88,20 +88,22 @@ var catalogue = llm.Catalogue{
 	},
 }
 
-// prices are first-party xAI API rates in nano-USD per token ($1/MTok = 1000).
-var prices = map[string]budget.Prices{
-	"grok-4.6":                     flatPrice(3_000, 15_000, 750),
-	"grok-4.5":                     flatPrice(3_000, 15_000, 750),
-	"grok-4.3":                     flatPrice(3_000, 15_000, 750),
-	"grok-4.20-0309-reasoning":     flatPrice(3_000, 15_000, 750),
-	"grok-4.20-0309-non-reasoning": flatPrice(3_000, 15_000, 750),
-	"grok-build-0.1":               flatPrice(2_000, 10_000, 500),
-}
+// prices are loaded at init from the shared versioned JSON pricing catalog
+// embedded in package budget (manvi/llm/budget/pricing_catalog.json), filtered
+// to the models served by this adapter's catalogue. Rates are in nano-USD per
+// token ($1/MTok = 1000).
+var prices = loadXAIPrices()
 
-func flatPrice(input, output, cacheRead int64) budget.Prices {
-	return budget.Prices{
-		Rates: budget.Rates{Input: input, Output: output, CacheWrite: input, CacheRead: cacheRead},
+func loadXAIPrices() map[string]budget.Prices {
+	cat, err := budget.DefaultCatalog()
+	if err != nil {
+		panic("xai: load shared pricing catalog: " + err.Error())
 	}
+	served := make(map[string]bool, len(catalogue))
+	for model := range catalogue {
+		served[model] = true
+	}
+	return cat.PricesForProvider(Name, served)
 }
 
 // PriceOf returns what an xAI model costs, for budget metering.

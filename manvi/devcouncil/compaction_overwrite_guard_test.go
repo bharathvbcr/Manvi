@@ -77,6 +77,7 @@ func TestCompactedReadFilePreventsOverwrite(t *testing.T) {
 		loop, err := agent.NewLoop(agent.Config{
 			Provider: provider, Model: "local-32k", SystemPrompt: "builder",
 			MaxSteps: 8, MaxTokens: 8192,
+			SessionID: "test-session",
 		}, bus.New(), log, f.pipe)
 		if err != nil {
 			t.Fatal(err)

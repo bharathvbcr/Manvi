@@ -254,6 +254,7 @@ func TestAdvW17DraftMatchesTheRequestSent(t *testing.T) {
 		loop, err := NewLoop(Config{
 			Provider: anthropic.New(c.url, adaptertest.Secret("sk-FIXTURE-not-a-real-key")),
 			Model:    "claude-opus-5-5", SystemPrompt: "p", MaxSteps: 4, MaxTokens: 1024, ChatOnly: true,
+			SessionID: "test-session",
 		}, b, c.log, c.reg)
 		if err != nil {
 			t.Fatal(err)

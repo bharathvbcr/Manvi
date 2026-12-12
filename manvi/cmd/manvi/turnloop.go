@@ -47,11 +47,48 @@ type turnDeps struct {
 	effort          string
 	effortCeiling   string
 	systemPrompt    string
+	sessionID       string
 	coreToolsOnly   bool
 	assertInvariant bool
 	log             *session.Log
 	tools           *tools.Registry
 	inbox           <-chan string
+}
+
+var (
+	processSessionOnce sync.Once
+	processSessionID   string
+)
+
+// standaloneProcessSessionID mints one stable session ID per standalone Manvi
+// process when no host (e.g. GitPulse) injected MANVI_SESSION_ID.
+func standaloneProcessSessionID() string {
+	processSessionOnce.Do(func() {
+		id, err := session.NewID()
+		if err != nil || strings.TrimSpace(id) == "" {
+			id = fmt.Sprintf("manvi-standalone-%d", os.Getpid())
+		}
+		processSessionID = id
+	})
+	return processSessionID
+}
+
+// resolveSessionEnvelope returns the immutable session ID for spend-breaker
+// and ledger accounting. A host-injected MANVI_SESSION_ID (or legacy
+// WAYLODE_SESSION_ID) always takes precedence so every turn and sub-agent in
+// a GitPulse-launched process shares one workspace session envelope. Outside a
+// host, faceSessionID (e.g. CLI/TUI/ACP session ID) is used, falling back to
+// the single process-start session ID.
+func resolveSessionEnvelope(faceSessionID string) string {
+	for _, envKey := range []string{"MANVI_SESSION_ID", "WAYLODE_SESSION_ID"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			return v
+		}
+	}
+	if v := strings.TrimSpace(faceSessionID); v != "" {
+		return v
+	}
+	return standaloneProcessSessionID()
 }
 
 // newTurnLoop builds the agent loop for one turn of any face.
@@ -75,6 +112,7 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 		Effort:          deps.effort,
 		EffortCeiling:   deps.effortCeiling,
 		SystemPrompt:    deps.systemPrompt,
+		SessionID:       deps.sessionID,
 		MaxSteps:        face.maxSteps,
 		MaxTokens:       face.maxTokens,
 		ReadOnly:        face.readOnly,
@@ -135,10 +173,10 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 }
 
 // stepPrice prices one response's usage from the host-RPC Authorizer's settled
-// cost when available, falling back to the provider's published table or the
-// local fallback catalog for hosted providers (Anthropic, Gemini, xAI). It
-// returns nil for providers with no pricing (such as local servers), so the
-// loop counts those steps as unpriced rather than as free.
+// cost when available, falling back to the provider's budget.Pricer table
+// loaded from pricing_catalog.json. It returns nil for providers with no
+// pricing (such as local servers), so the loop counts those steps as unpriced
+// rather than as free.
 //
 // Every face builds its loop here, so the parent's turn and every child's are
 // priced by the same function from the same authority the spend cap uses.
@@ -151,12 +189,6 @@ func stepPrice(provider llm.Provider, model string) func(llm.Usage) (int64, erro
 	var hasFallback bool
 	if pricer, ok := provider.(budget.Pricer); ok {
 		if prices, ok := pricer.PriceOf(model); ok {
-			fallback = prices
-			hasFallback = true
-		}
-	}
-	if !hasFallback {
-		if prices, ok := budget.FallbackPriceOf(provider.Name(), model); ok {
 			fallback = prices
 			hasFallback = true
 		}

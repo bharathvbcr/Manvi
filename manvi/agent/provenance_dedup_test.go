@@ -96,6 +96,7 @@ func TestProvenanceDedup40StepLocalReasoningRun(t *testing.T) {
 		MaxSteps:        totalSteps,
 		MaxTokens:       1024,
 		AssertInvariant: true,
+		SessionID:       "test-session",
 	}, b, log, reg)
 	if err != nil {
 		t.Fatalf("NewLoop: %v", err)

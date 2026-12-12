@@ -254,6 +254,11 @@ type Client struct {
 	// so a credential can be refreshed between attempts rather than captured
 	// once at construction.
 	Header func() (http.Header, error)
+	// SignRequest, when non-nil, signs or authorizes req on every HTTP attempt
+	// right before it is sent (after Content-Type and Header values are set).
+	// Errors returned by SignRequest are treated as permanent, non-retryable
+	// credential failures that never leave the process.
+	SignRequest func(req *http.Request, payload []byte) error
 	// RequestIDHeader names the response header carrying the provider's trace
 	// id, so failures are reportable to that provider's support.
 	RequestIDHeader string
@@ -797,6 +802,13 @@ func (c *Client) attempt(ctx context.Context, method, path string, payload []byt
 	for key, values := range extra {
 		for _, value := range values {
 			req.Header.Add(key, value)
+		}
+	}
+
+	if c.SignRequest != nil {
+		if err := c.SignRequest(req, payload); err != nil {
+			return nil, &Error{Provider: c.Provider, permanent: true, notSent: true,
+				Err: fmt.Errorf("signing request: %w", err)}
 		}
 	}
 

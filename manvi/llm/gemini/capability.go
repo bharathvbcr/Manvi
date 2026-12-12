@@ -207,30 +207,22 @@ var catalogue = llm.Catalogue{
 	},
 }
 
-// prices are first-party Gemini API rates in nano-USD per token ($1/MTok = 1000).
-// Gemini reports thought_tokens separately from total_output_tokens and bills
-// thinking at the output rate, so ReasoningInOutput is false.
-var prices = map[string]budget.Prices{
-	"gemini-4-hydrogen":     flatPrice(2_000, 12_000, 500),
-	"gemini-3.8-flash":      flatPrice(300, 2_500, 75),
-	"gemini-3.7-flash":      flatPrice(300, 2_500, 75),
-	"gemini-3.6-flash":      flatPrice(300, 2_500, 75),
-	"gemini-3.5-flash":      flatPrice(300, 2_500, 75),
-	"gemini-3.5-flash-lite": flatPrice(100, 400, 25),
-	"gemini-3.1-flash-lite": flatPrice(100, 400, 25),
-	"gemini-2.5-pro": {
-		Rates:           budget.Rates{Input: 1_250, Output: 10_000, CacheWrite: 1_250, CacheRead: 310},
-		LongPromptAbove: 200_000,
-		LongRates:       budget.Rates{Input: 2_500, Output: 15_000, CacheWrite: 2_500, CacheRead: 625},
-	},
-	"gemini-2.5-flash":      flatPrice(150, 600, 38),
-	"gemini-2.5-flash-lite": flatPrice(100, 400, 25),
-}
+// prices are loaded at init from the shared versioned JSON pricing catalog
+// embedded in package budget (manvi/llm/budget/pricing_catalog.json), filtered
+// to the models served by this adapter's catalogue. Rates are in nano-USD per
+// token ($1/MTok = 1000).
+var prices = loadGeminiPrices()
 
-func flatPrice(input, output, cacheRead int64) budget.Prices {
-	return budget.Prices{
-		Rates: budget.Rates{Input: input, Output: output, CacheWrite: input, CacheRead: cacheRead},
+func loadGeminiPrices() map[string]budget.Prices {
+	cat, err := budget.DefaultCatalog()
+	if err != nil {
+		panic("gemini: load shared pricing catalog: " + err.Error())
 	}
+	served := make(map[string]bool, len(catalogue))
+	for model := range catalogue {
+		served[model] = true
+	}
+	return cat.PricesForProvider(Name, served)
 }
 
 // PriceOf returns what a Gemini model costs, for budget metering.

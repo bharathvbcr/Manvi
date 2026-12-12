@@ -341,10 +341,12 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// one tool that dispatched. devcouncil_invoke_subagent reaches this same
 	// runner, so excluding only the spawn tool left the depth bound one name
 	// wide; see the floor predicate in subagent.go.
+	envelopeSessionID := resolveSessionEnvelope(sessionID)
 	meter := &subAgentMeter{}
 	if runner := subRunner; runner != nil {
 		cfg := env.subAgentConfig(reg, turnTools, native, meter, coreOnly)
 		cfg.systemPrompt = systemPrompt
+		cfg.sessionID = envelopeSessionID
 		cfg.sink = sink
 		runner.attach(cfg)
 	}
@@ -361,6 +363,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		provider: provider, models: registry, model: model,
 		effort: effort, effortCeiling: effortCeiling,
 		systemPrompt:    systemPrompt,
+		sessionID:       envelopeSessionID,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(reg),
 		log:             log, tools: turnTools,

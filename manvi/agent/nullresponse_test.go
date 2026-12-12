@@ -59,6 +59,7 @@ func loopOver(t *testing.T, turns []replay.Turn) (*Loop, *session.Log) {
 	loop, err := NewLoop(Config{
 		Provider: provider, Registry: models, Model: "m",
 		SystemPrompt: "p", MaxSteps: 20,
+		SessionID: "test-session",
 	}, bus.New(), log, tools.NewRegistry(bus.New()))
 	if err != nil {
 		t.Fatal(err)

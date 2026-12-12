@@ -31,6 +31,7 @@ func TestServerSideClearingStartsWhereTheLoopWouldHaveCompacted(t *testing.T) {
 		provider := windowed{Provider: anthropic.New("http://unused", adaptertest.Secret("k")), window: tc.window}
 		loop, err := NewLoop(Config{
 			Provider: provider, Model: tc.model, MaxSteps: 4, MaxTokens: tc.maxTokens,
+			SessionID: "test-session",
 		}, bus.New(), session.NewLog(), tools.NewRegistry(bus.New()))
 		if err != nil {
 			t.Fatal(err)

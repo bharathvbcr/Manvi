@@ -301,6 +301,7 @@ func TestALoopWithAnUncheckableCeilingIsRefused(t *testing.T) {
 	_, err := NewLoop(Config{
 		Provider: provider, Model: "a-model-the-fixture-does-not-describe",
 		Effort: "low", EffortCeiling: "high", MaxSteps: 8,
+		SessionID: "test-session",
 	}, bus.New(), session.NewLog(), nil)
 	if err == nil {
 		t.Fatal("a ceiling was accepted for a model the provider cannot describe")
