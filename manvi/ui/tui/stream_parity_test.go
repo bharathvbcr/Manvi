@@ -70,6 +70,9 @@ var (
 		// selector, as in a flag emoji), which is three invalid bytes of one
 		// column each until its last byte arrives.
 		rs(0xE0067), rs(0xE0100), rs(0x1F3F4, 0xE0067, 0xE0062, 0xE0065, 0xE007F), rs(0x1D400),
+		// Non-link brackets: JSON arrays and bracketed log tags must stay on the
+		// incremental open-line cache path.
+		`["a","b"]`, `{"tags":["a","b"],"v":1.5},`, "[INFO] ", "[warn] ", "[label]",
 	}
 	// openOtherBlanks are blanks that are not ' ' or '\t' but that Wrap's
 	// TrimSpace calls blank. A line holding one is laid out whole, so they are
@@ -77,6 +80,7 @@ var (
 	openOtherBlanks  = []string{rs(0xa0), rs(0x3000), rs(0x2003), rs(0x85), rs(0x2028), "\r", "\v"}
 	openMarkupPieces = []string{
 		"`", "``", "```", "`code`", "`unclosed ", "**", "**bold**", "*", "\n", "\n\n", "\r\n",
+		"[doc](https://example.com)", "[label](url)",
 		"```go\n", " - ", "- item\n", "* item\n", "# head\n", "+added\n", "-removed\n", "@@ -1 +1 @@\n", "> quote ",
 		// A diff fence, a numbered item and a rule: what a line is then depends
 		// on the fence it is in, which a delta boundary must not change.
@@ -330,6 +334,8 @@ func TestLateMarkerDropsTheOpenLineCache(t *testing.T) {
 		{"bold in one delta", []string{"**"}},
 		{"bold split across deltas", []string{"*", "*"}},
 		{"code span", []string{" see `code` here"}},
+		{"link in one delta", []string{" see [label](https://example.com) here"}},
+		{"link split across deltas", []string{" see [label]", "(https://example.com) here"}},
 		{"break", []string{"\n"}},
 		{"break then fence", []string{"\n```go\nx := 1"}},
 	} {
@@ -386,6 +392,48 @@ func TestOpenLineKeepsItsRows(t *testing.T) {
 	}
 	if tail := e.Body.Len() - len(sl.src) - len(sl.open.prefix); tail > 6*w {
 		t.Fatalf("a frame wraps %d bytes of an unbroken line; it should wrap a few rows", tail)
+	}
+}
+
+// Minified JSON containing array brackets (the benchmark's "json" shape) must
+// stay on the incremental open-line cache path rather than falling back to a
+// full-line layout on every frame.
+func TestOpenLineKeepsItsRowsForJSON(t *testing.T) {
+	th := Dark()
+	e := &Entry{Event: ui.Event{Kind: ui.KindText}}
+	const w = 80
+	const chunk = 20
+	payload := openLinePayload("json", (3000+50)*chunk)
+	pos := 0
+	for i := 0; i < 3000; i++ {
+		e.Body.WriteString(payload[pos : pos+chunk])
+		pos += chunk
+		e.Invalidate()
+		e.Lines(th, w)
+	}
+	sl := &e.stream[e.streamLast]
+	kept := len(sl.open.rows)
+	if kept < 700 {
+		t.Fatalf("a %d-byte json line holds %d finished rows; expected nearly all of its %d", e.Body.Len(), kept, e.Body.Len()/(w-gutter))
+	}
+	first := &sl.open.rows[0][0]
+	for i := 0; i < 50; i++ {
+		e.Body.WriteString(payload[pos : pos+chunk])
+		pos += chunk
+		e.Invalidate()
+		got := e.Lines(th, w)
+		if i == 49 {
+			want := wholeLines(e, th, w)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("final json rows differ from a whole render (%d vs %d rows)", len(got), len(want))
+			}
+		}
+	}
+	if &sl.open.rows[0][0] != first {
+		t.Fatal("a json delta rebuilt rows that were already final")
+	}
+	if tail := e.Body.Len() - len(sl.src) - len(sl.open.prefix); tail > 6*w {
+		t.Fatalf("a frame wraps %d bytes of a json line; it should wrap a few rows", tail)
 	}
 }
 

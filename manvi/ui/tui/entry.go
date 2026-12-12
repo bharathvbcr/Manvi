@@ -1491,7 +1491,7 @@ var codeKeywords = map[string]bool{
 // without any is one span in the base style, and is the only kind whose rows an
 // open-line cache may keep (see settled).
 func hasInlineMarkup(line string) bool {
-	return strings.ContainsAny(line, "`*~[")
+	return strings.ContainsAny(line, "`*~") || strings.Contains(line, "](")
 }
 
 func parseInlineSpans(line string, th Theme, baseStyle render.Style) render.Line {
