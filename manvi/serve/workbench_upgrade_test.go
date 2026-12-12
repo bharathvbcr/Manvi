@@ -85,8 +85,8 @@ func agedProfile(t *testing.T) (db string, client *store.Client) {
 func TestServeReadOfAnOlderProfileIsATypedRefusalAndLeavesTheProfileUntouched(t *testing.T) {
 	db, client := agedProfile(t)
 	responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}},
-		Request{ID: "list", Op: "work.items.list", Params: json.RawMessage(`{}`)},
-		Request{ID: "get", Op: "work.items.get", Params: json.RawMessage(`{"id":"t"}`)},
+		Request{ID: "suggest", Op: OpTasksSuggest, Params: json.RawMessage(`{}`)},
+		Request{ID: "organize", Op: OpTasksOrganize, Params: json.RawMessage(`{}`)},
 	)
 	for _, r := range responses {
 		if r.OK || r.Error == nil || r.Error.Code != "schema_upgrade_required" {
@@ -103,20 +103,19 @@ func TestServeReadOfAnOlderProfileIsATypedRefusalAndLeavesTheProfileUntouched(t 
 }
 
 // A write needs the current schema, so it upgrades — after an online backup —
-// and the explicit op does the same without writing a task.
-func TestServeWriteAndTheExplicitOpUpgradeAnOlderProfileAfterABackup(t *testing.T) {
+// and the explicit store.upgrade method does the same without writing a task.
+func TestStoreWriteAndTheExplicitOpUpgradeAnOlderProfileAfterABackup(t *testing.T) {
 	for _, via := range []string{"write", "explicit"} {
 		t.Run(via, func(t *testing.T) {
 			db, client := agedProfile(t)
-			var request Request
+			var err error
 			if via == "write" {
-				request = Request{ID: "edit", Op: "work.items.put", Params: json.RawMessage(`{"request_id":"e","id":"t","expected_revision":1,"title":"edited","repository_ids":["r"],"primary_repository_id":"r"}`)}
+				_, err = client.Workbench(t.Context(), "items.put", json.RawMessage(`{"request_id":"e","id":"t","expected_revision":1,"title":"edited","repository_ids":["r"],"primary_repository_id":"r"}`))
 			} else {
-				request = Request{ID: "upgrade", Op: "work.store.upgrade", Params: json.RawMessage(`{}`)}
+				_, err = client.Workbench(t.Context(), "store.upgrade", json.RawMessage(`{}`))
 			}
-			responses := roundTrip(t, Options{HardRules: true, Modules: []Module{WorkbenchModule{Client: client}}}, request)
-			if !responses[0].OK {
-				t.Fatalf("%s: %+v", via, responses[0])
+			if err != nil {
+				t.Fatalf("%s: %v", via, err)
 			}
 			if got := schemaOf(t, db); got != currentWorkbenchSchema(t) {
 				t.Fatalf("schema after %s = %d", via, got)

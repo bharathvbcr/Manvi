@@ -16,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
@@ -193,9 +195,9 @@ func TestServeGeneratesThroughConfiguredLocalHTTPProvider(t *testing.T) {
 	t.Cleanup(model.Close)
 	host := startServeHost(t, "MANVI_LLM_LOCAL_BASE_URL="+model.URL+"/v1", "LOCAL_API_KEY=workbench-fixture-credential")
 	ctx, stdin, request := host.ctx, host.stdin, host.request
-	request("work.repositories.put", `{"request_id":"r","id":"r","expected_revision":0,"name":"repo","identity_key":"r"}`)
-	request("work.items.put", `{"request_id":"t","id":"t","expected_revision":0,"title":"fix E42","repository_ids":["r"],"primary_repository_id":"r"}`)
-	request("work.enhancements.create", `{"request_id":"e","id":"e","expected_revision":0,"task_id":"t","source_revision":1,"fields":["title"],"provider":"local","model":"workbench-model"}`)
+	host.storeCall("repositories.put", `{"request_id":"r","id":"r","expected_revision":0,"name":"repo","identity_key":"r"}`)
+	host.storeCall("items.put", `{"request_id":"t","id":"t","expected_revision":0,"title":"fix E42","repository_ids":["r"],"primary_repository_id":"r"}`)
+	host.storeCall("enhancements.create", `{"request_id":"e","id":"e","expected_revision":0,"task_id":"t","source_revision":1,"fields":["title"],"provider":"local","model":"workbench-model"}`)
 	if calls.Load() != 0 {
 		t.Fatal("CRUD started model inference")
 	}
@@ -206,7 +208,8 @@ func TestServeGeneratesThroughConfiguredLocalHTTPProvider(t *testing.T) {
 		t.Fatal("configured model endpoint was never called")
 	}
 	// The actual CLI must answer while its HTTP provider is still blocked.
-	task := request("work.items.get", `{"id":"t"}`)
+	_ = request(serve.OpTasksSuggest, `{}`)
+	task := host.storeCall("items.get", `{"id":"t"}`)
 	if !strings.Contains(string(task), `"title":"fix E42"`) {
 		t.Fatalf("generation changed the task: %s", task)
 	}
@@ -215,7 +218,7 @@ func TestServeGeneratesThroughConfiguredLocalHTTPProvider(t *testing.T) {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		result := request("work.enhancements.get", `{"id":"e"}`)
+		result := host.storeCall("enhancements.get", `{"id":"e"}`)
 		var proposal struct {
 			Item struct {
 				State string `json:"state"`
@@ -257,8 +260,20 @@ type serveHost struct {
 	ctx    context.Context
 	stdin  io.WriteCloser
 	stderr *bytes.Buffer
+	store  *store.Client
 	call   func(op, params string) serve.Response
 	wait   func() error
+}
+
+// storeCall executes a dc-store workbench method directly against the host's
+// profile database, mirroring how hosts perform board CRUD in-process.
+func (h *serveHost) storeCall(method, params string) json.RawMessage {
+	h.t.Helper()
+	result, err := h.store.Workbench(h.ctx, method, json.RawMessage(params))
+	if err != nil {
+		h.t.Fatalf("store %s failed: %v", method, err)
+	}
+	return result
 }
 
 // request is a call the host must answer ok, and returns its result.
@@ -280,9 +295,12 @@ func startServeHost(t *testing.T, extraEnv ...string) *serveHost {
 	repo := e2eRepo(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
+	profileDB := filepath.Join(t.TempDir(), "profile.sqlite")
+	storeClient := storeguard.NewClient(t, storeBinary, profileDB)
+	t.Cleanup(storeClient.Close)
 	// #nosec G204 -- the binary is the one this package built into its own temp
 	// directory; every argument is a literal except the temp profile path.
-	cmd := exec.CommandContext(ctx, binary, "serve", "--workbench-db", filepath.Join(t.TempDir(), "profile.sqlite"))
+	cmd := exec.CommandContext(ctx, binary, "serve", "--workbench-db", profileDB)
 	cmd.Dir = repo
 	cmd.Env = append(append(os.Environ(), "MANVI_HARNESS_INIT_ENABLED=false", "DEVCOUNCIL_ROOT="+repo, "MANVI_STORE_BINARY="+storeBinary), extraEnv...)
 	cmd.WaitDelay = 3 * time.Second
@@ -292,7 +310,7 @@ func startServeHost(t *testing.T, extraEnv ...string) *serveHost {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := &serveHost{t: t, repo: resolved, ctx: ctx, stderr: &bytes.Buffer{}}
+	host := &serveHost{t: t, repo: resolved, ctx: ctx, stderr: &bytes.Buffer{}, store: storeClient}
 	cmd.Stderr = host.stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -396,8 +414,8 @@ func TestServeRefusesOnlyTheTierAnOpUses(t *testing.T) {
 			if !strings.Contains(string(configuration), wantModel) || !strings.Contains(string(configuration), wantSource) {
 				t.Fatalf("serve did not offer the main tier (%s): %s", wantModel, configuration)
 			}
-			host.request("work.repositories.put", `{"request_id":"r","id":"r","expected_revision":0,"name":"repo","identity_key":"r"}`)
-			host.request("work.items.put", `{"request_id":"t","id":"t","expected_revision":0,"title":"fix E42","repository_ids":["r"],"primary_repository_id":"r"}`)
+			host.storeCall("repositories.put", `{"request_id":"r","id":"r","expected_revision":0,"name":"repo","identity_key":"r"}`)
+			host.storeCall("items.put", `{"request_id":"t","id":"t","expected_revision":0,"title":"fix E42","repository_ids":["r"],"primary_repository_id":"r"}`)
 			refined := host.call("work.enhancements.refine", `{"id":"t","request_id":"w","expected_revision":1,"repo_root":`+strconv.Quote(host.repo)+`}`)
 			if tc.refused {
 				named := refined.Error != nil && strings.Contains(refined.Error.Message, "tier main") && strings.Contains(refined.Error.Message, "llm.tier.main")
@@ -450,8 +468,8 @@ func TestServeAutomaticEnhancementNeedsAnExplicitModel(t *testing.T) {
 				"ANTHROPIC_BASE_URL=" + provider.URL, "MANVI_USER_CONFIG=" + filepath.Join(t.TempDir(), "absent.yaml")}, tc.env...)
 			host := startServeHost(t, env...)
 			configuration := host.request("work.enhancements.configuration", `{}`)
-			host.request("work.repositories.put", `{"request_id":"r","id":"r","expected_revision":0,"name":"repo","identity_key":"r"}`)
-			host.request("work.items.put", `{"request_id":"t","id":"t","expected_revision":0,"title":"fix E42","repository_ids":["r"],"primary_repository_id":"r"}`)
+			host.storeCall("repositories.put", `{"request_id":"r","id":"r","expected_revision":0,"name":"repo","identity_key":"r"}`)
+			host.storeCall("items.put", `{"request_id":"t","id":"t","expected_revision":0,"title":"fix E42","repository_ids":["r"],"primary_repository_id":"r"}`)
 			var status struct {
 				State  string `json:"state"`
 				Reason string `json:"reason"`

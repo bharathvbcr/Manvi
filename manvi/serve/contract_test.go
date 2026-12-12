@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -137,11 +136,10 @@ type contractOpSpec struct {
 	Passthrough string `json:"passthrough,omitempty"`
 }
 
-// contractOperations maps every Go-owned operation (all 10 always ops and all 30
-// Go-owned optional ops) to its parameter and result types. The remaining 58
-// passthrough work.* ops are added dynamically from store.WorkbenchMethods().
+// contractOperations maps every Go-owned operation (all always ops and all
+// optional ops) to its parameter and result types.
 var contractOperations = map[string]contractOpSpec{
-	// Always ops (10).
+	// Always ops.
 	OpHello:                      {Params: "HelloParams", Result: "HelloResult"},
 	OpPolicyCheckFile:            {Params: "FileCheckParams", Result: "PolicyDecision"},
 	OpPolicyCheckCommand:         {Params: "CommandCheckParams", Result: "PolicyDecision"},
@@ -497,13 +495,6 @@ func currentContract(t *testing.T) serveContract {
 	for op, spec := range contractOperations {
 		opsMap[op] = spec
 	}
-	for _, method := range store.WorkbenchMethods() {
-		op := "work." + method
-		if _, exists := opsMap[op]; exists {
-			t.Fatalf("passthrough op %q collides with Go-owned contractOperations entry", op)
-		}
-		opsMap[op] = contractOpSpec{Passthrough: "dc-store"}
-	}
 	errs := slices.Clone(contractErrorCodes)
 	slices.Sort(errs)
 
@@ -534,7 +525,7 @@ func currentContract(t *testing.T) serveContract {
 	for _, op := range full {
 		spec, ok := c.Operations[op]
 		if !ok {
-			t.Errorf("served op %q has no entry in contractOperations or store.WorkbenchMethods()", op)
+			t.Errorf("served op %q has no entry in contractOperations", op)
 			continue
 		}
 		if spec.Passthrough == "" && spec.Result == "" {
@@ -1170,17 +1161,16 @@ func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
 		}
 	}
 
-	// Every optional op is either Go-owned (with declared result type) or
-	// explicitly marked as an opaque dc-store passthrough.
-	var passthroughCount int
+	// Every optional op is Go-owned with a declared result type; no opaque
+	// dc-store CRUD passthrough ops remain on the serve seam.
 	for _, op := range committed.Ops.Optional {
 		spec, ok := committed.Operations[op]
 		if !ok {
 			t.Errorf("optional op %q missing from operations map", op)
 			continue
 		}
-		if spec.Passthrough == "dc-store" {
-			passthroughCount++
+		if spec.Passthrough != "" {
+			t.Errorf("optional op %q unexpectedly declares passthrough %q", op, spec.Passthrough)
 			continue
 		}
 		if spec.Result == "" || committed.Types[spec.Result] == nil {
@@ -1189,9 +1179,6 @@ func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
 		if spec.Params != "" && committed.Types[spec.Params] == nil {
 			t.Errorf("optional op %q references undeclared params type %q", op, spec.Params)
 		}
-	}
-	if want := len(store.WorkbenchMethods()); passthroughCount != want {
-		t.Errorf("dc-store passthrough count = %d, want %d", passthroughCount, want)
 	}
 
 	// Every E_* constant declared in non-test manvi/serve/*.go files must be

@@ -132,18 +132,22 @@ func TestHostTextSaveWakesAutomaticallyButMovesDoNotRepeatInference(t *testing.T
 	runner := enhancementTestRunner(t, client, automaticProvider(&calls))
 	options := Options{Modules: []Module{WorkbenchModule{Client: client, Runner: runner, Configuration: &EnhancementConfiguration{OK: true, Provider: "local", Model: "test-model"}}}}
 	input := `{"id":"t","request_id":"new-text","expected_revision":2,"title":"Investigate E42","description":"Keep the original task evidence.","locked_fields":["description"],"repository_ids":["r"],"primary_repository_id":"r"}`
-	response := roundTrip(t, options, Request{ID: "save", Op: "work.items.put", Params: json.RawMessage(input)})
+	saved := enhancementCall(t, client, "items.put", input)
+	if !strings.Contains(string(saved), `"automatic_enhancement_queued":true`) {
+		t.Fatalf("text save did not queue automatic enhancement: %s", saved)
+	}
+	response := roundTrip(t, options, Request{ID: "wake", Op: "work.enhancements.wake", Params: json.RawMessage(`{}`)})
 	if len(response) != 1 || !response[0].OK {
-		t.Fatalf("save failed: %+v", response)
+		t.Fatalf("wake failed: %+v", response)
 	}
 	automaticState(t, client, runner, "idle")
 	if calls.Load() != 1 {
 		t.Fatalf("saved text did not produce one suggestion: %d", calls.Load())
 	}
 	move := strings.ReplaceAll(strings.ReplaceAll(input, `"new-text"`, `"move"`), `"expected_revision":2`, `"expected_revision":3,"status":"review"`)
-	response = roundTrip(t, options, Request{ID: "move", Op: "work.items.put", Params: json.RawMessage(move)})
-	if len(response) != 1 || !response[0].OK || !strings.Contains(string(response[0].Result), `"automatic_enhancement_queued":false`) {
-		t.Fatalf("move failed or queued generation: %+v", response)
+	moved := enhancementCall(t, client, "items.put", move)
+	if !strings.Contains(string(moved), `"automatic_enhancement_queued":false`) {
+		t.Fatalf("move queued generation: %s", moved)
 	}
 	if calls.Load() != 1 {
 		t.Fatal("a move repeated inference")
@@ -153,10 +157,7 @@ func TestHostTextSaveWakesAutomaticallyButMovesDoNotRepeatInference(t *testing.T
 	}
 	last := strings.ReplaceAll(strings.ReplaceAll(input, `"new-text"`, `"after-close"`), `"expected_revision":2`, `"expected_revision":4`)
 	last = strings.ReplaceAll(last, "Investigate E42", "Investigate E42 after restart")
-	response = roundTrip(t, options, Request{ID: "closed", Op: "work.items.put", Params: json.RawMessage(last)})
-	if len(response) != 1 || !response[0].OK {
-		t.Fatalf("worker shutdown turned a committed save into a failure: %+v", response)
-	}
+	enhancementCall(t, client, "items.put", last)
 	if queued := enhancementCall(t, client, "automation.list", `{"task_id":"t"}`); !strings.Contains(string(queued), `"total":1`) {
 		t.Fatal("shutdown lost durable saved work")
 	}

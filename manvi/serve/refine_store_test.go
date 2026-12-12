@@ -67,13 +67,9 @@ func TestRefineStoresItsProposalAndAcceptApplies(t *testing.T) {
 	if task := enhancementCall(t, env.client, "items.get", `{"id":"t"}`); !strings.Contains(string(task), `"revision":2`) {
 		t.Fatalf("refine modified the task: %s", task)
 	}
-	// The ordinary accept op applies it: criteria, a duplicate link and new tasks.
-	module := WorkbenchModule{Client: env.client, Runner: env.runner, Configuration: &refineConfig, Devmap: func(string) DevmapClient { return env.devmap }}
+	// The ordinary store accept method applies it: criteria, a duplicate link and new tasks.
 	accept := `{"id":"` + id + `","request_id":"acc","expected_revision":2,"expected_task_revision":2,"fields":["acceptance_criteria","split_into","duplicate_of"],"split_ids":["sa","sb"]}`
-	responses := roundTrip(t, Options{Modules: []Module{module}}, Request{ID: "a", Op: "work.enhancements.accept", Params: json.RawMessage(accept)})
-	if !responses[0].OK {
-		t.Fatalf("accept over the host boundary: %+v", responses[0])
-	}
+	enhancementCall(t, env.client, "enhancements.accept", accept)
 	task := string(enhancementCall(t, env.client, "items.get", `{"id":"t"}`))
 	for _, want := range []string{`"revision":3`, "E42 no longer fails EnhancementRunner", `"duplicate_of"`} {
 		if !strings.Contains(task, want) {

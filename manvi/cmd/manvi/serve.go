@@ -52,12 +52,14 @@ state directory or modify .gitignore in the directory it is spawned in. Hosts
 that may spawn older manvi binaries can still set MANVI_HARNESS_INIT_ENABLED=false
 as defense in depth.
 
---workbench-db explicitly enables work.* repository groups and task storage in
-a profile database. Its parent directory must already exist. Use a separate
-profile file from repository execution/lease databases. No worker is started
-until the host sends its first work.* request. work.enhancements.generate starts
-the explicitly selected provider/model asynchronously after a durable claim;
-board reads and cancellation remain responsive. No model call starts on CRUD.
+--workbench-db explicitly enables work.* orchestration operations (managed
+runs, enhancements, assist, task organization/suggestions, gap scans, and
+verification) backed by a profile database; board CRUD stays in-process with
+dc-store. Its parent directory must already exist. Use a separate profile file
+from repository execution/lease databases. No worker is started until the host
+sends its first work.* request. work.enhancements.generate starts the
+explicitly selected provider/model asynchronously after a durable claim;
+cancellation and status checks remain responsive.
 
 Closing stdin shuts the server and its store processes down cleanly.
 

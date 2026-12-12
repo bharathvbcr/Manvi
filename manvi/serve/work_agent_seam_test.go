@@ -19,46 +19,51 @@ import (
 // there) and are the in-process agent's, not this host connection's. These tests
 // pin the two ways this package could quietly take part in them.
 
-// Criterion: Status moves. The wake in workbench.go stays conditional on
-// automatic_enhancement_queued: a save that changes neither title nor
-// description, which is every move an agent's own-task update makes, wakes
-// nothing, and a save that does change text still wakes. The control is what
-// lets the first half fail.
+// Criterion: Status moves. Board CRUD goes directly to dc-store (not via
+// manvi serve): a save that changes neither title nor description, which is
+// every move an agent's own-task update makes, sets
+// automatic_enhancement_queued=false, and a save that does change text sets
+// automatic_enhancement_queued=true so the host wakes the worker explicitly via
+// work.enhancements.wake.
 func TestStatusOnlySaveWakesNothingAndATextSaveStillDoes(t *testing.T) {
 	client := enhancementFixture(t)
 	var calls atomic.Int32
 	runner := enhancementTestRunner(t, client, automaticProvider(&calls))
 	module := WorkbenchModule{Client: client, Runner: runner, Configuration: &EnhancementConfiguration{OK: true, Provider: "local", Model: "test-model", Providers: []string{"local"}}}
 
-	put := func(requestID string, revision int, title, status string) Response {
+	put := func(requestID string, revision int, title, status string) json.RawMessage {
 		t.Helper()
 		params := `{"id":"t","request_id":"` + requestID + `","expected_revision":` + strconv.Itoa(revision) +
 			`,"title":` + strconv.Quote(title) + `,"description":"Keep the original task evidence.","status":"` + status +
 			`","repository_ids":["r"],"primary_repository_id":"r"}`
-		responses := roundTrip(t, Options{Modules: []Module{module}}, Request{ID: requestID, Op: "work.items.put", Params: json.RawMessage(params)})
-		if len(responses) != 1 || !responses[0].OK {
-			t.Fatalf("items.put %s failed: %+v", requestID, responses)
+		result, err := client.Workbench(t.Context(), "items.put", json.RawMessage(params))
+		if err != nil {
+			t.Fatalf("items.put %s failed: %v", requestID, err)
 		}
-		return responses[0]
+		return result
 	}
 
 	if state := runner.AutomaticStatus().State; state != "not_started" {
 		t.Fatalf("the worker is %q before any host save; the test needs it not started", state)
 	}
 	moved := put("status-move", 1, "fix E42", "in_progress")
-	if strings.Contains(string(moved.Result), `"automatic_enhancement_queued":true`) {
-		t.Fatalf("a status-only save queued an enhancement: %s", moved.Result)
+	if strings.Contains(string(moved), `"automatic_enhancement_queued":true`) {
+		t.Fatalf("a status-only save queued an enhancement: %s", moved)
 	}
 	if state := runner.AutomaticStatus().State; state != "not_started" {
 		t.Fatalf("a status-only save woke the automatic worker (state %q)", state)
 	}
 
 	edited := put("text-edit", 2, "fix E42 again", "in_progress")
-	if !strings.Contains(string(edited.Result), `"automatic_enhancement_queued":true`) {
-		t.Fatalf("control failed: a text save did not queue an enhancement, so the wake path is not what this test exercises: %s", edited.Result)
+	if !strings.Contains(string(edited), `"automatic_enhancement_queued":true`) {
+		t.Fatalf("control failed: a text save did not queue an enhancement: %s", edited)
+	}
+	responses := roundTrip(t, Options{Modules: []Module{module}}, Request{ID: "wake", Op: "work.enhancements.wake", Params: json.RawMessage(`{}`)})
+	if len(responses) != 1 || !responses[0].OK {
+		t.Fatalf("work.enhancements.wake failed: %+v", responses)
 	}
 	if state := runner.AutomaticStatus().State; state == "not_started" {
-		t.Fatal("a text save that queued an enhancement did not wake the worker")
+		t.Fatal("explicit wake after a text save did not start the worker")
 	}
 }
 
