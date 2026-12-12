@@ -1904,8 +1904,14 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 	case call.Name == tools.BatchToolName:
 		// Expanded here, not in a handler: every inner call has to pass the
 		// same offered-set, repeat and accounting path as a top-level one,
-		// and those live on the loop. See batch.go.
-		result = l.runBatch(ctx, out, tally, call)
+		// and those live on the loop. Run through the registry pipeline via
+		// RunWith so admission, PreExecute, Execute, PostExecute, panic
+		// recovery, and scrubbing apply to the outer batch call. See batch.go.
+		result = l.tools.RunWith(ctx, tools.Call{
+			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
+		}, func(ctx context.Context, call tools.Call) tools.Result {
+			return l.runBatch(ctx, out, tally, call)
+		})
 
 	default:
 		callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
