@@ -29,7 +29,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 | Operation (`op`) | Description |
 |---|---|
-| `hello` | Handshake reporting supported operations, server version, and capabilities. |
+| `hello` | Protocol handshake negotiating wire version and reporting supported operations (`ops`), posture, hard-rule enforcement, and server capabilities. |
 | `policy.check.file` | Evaluates a proposed file write or deletion against hard/soft policy rules without modifying the filesystem. |
 | `policy.check.command` | Evaluates a proposed shell command against the command gate and safety allowlists. |
 | `capability.probe` | Live-probes local endpoints to inspect tool calling, token budget, and context limits. A successful answer the server gave is reused by a repeat probe with identical parameters for up to the local adapter's discovery TTL (60 s, the freshness the harness itself accepts); a changed base URL or any other changed parameter probes afresh, and failures and declared-window fallbacks are never reused, so a retry after starting a server or pulling a model asks the server again. |
@@ -50,7 +50,14 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 **Request:**
 ```json
-{"id": "req-1", "op": "hello"}
+{
+  "id": "req-1",
+  "op": "hello",
+  "params": {
+    "protocol": 1,
+    "host": "my-editor"
+  }
+}
 ```
 
 **Response:**
@@ -60,16 +67,32 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
   "ok": true,
   "result": {
     "protocol": 1,
-    "posture": "host",
+    "min_protocol": 1,
+    "max_protocol": 1,
     "ops": [
       "capability.probe",
       "chat.forget",
       "chat.prepare",
       "chat.settle",
+      "governance.status",
+      "harness.resolve",
       "hello",
       "local.scan",
+      "policy.bundle.verify_and_apply",
       "policy.check.command",
-      "policy.check.file"
+      "policy.check.file",
+      "serve.cancel"
+    ],
+    "posture": "host",
+    "hard_rules": true,
+    "hard_rules_origin": "default",
+    "allow_neighbors": false,
+    "allow_same_dir": false,
+    "command_allowlist_default": "demote",
+    "withholds_provider_credentials": true,
+    "withheld_provider_env": [
+      "ANTHROPIC_API_KEY",
+      "OPENAI_API_KEY"
     ]
   }
 }
