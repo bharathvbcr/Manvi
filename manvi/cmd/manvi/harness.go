@@ -115,7 +115,6 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 		},
 		ExtraSkillDirs:            harness.ConfiguredExtraSkillDirs(),
 		WithholdBatch:             batchToolWithheld(reg),
-		EnableScript:              scriptToolEnabled(reg),
 		ExecContainment:           execContainmentMode(reg),
 		ExecContainmentAllowPaths: execContainmentAllowPaths(reg),
 		KnownSecret:               knownSecretIn(toolScrubber, toolResolver),

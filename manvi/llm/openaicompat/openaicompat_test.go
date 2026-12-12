@@ -329,6 +329,60 @@ func TestKeepAliveIsOmittedUnlessSet(t *testing.T) {
 	}
 }
 
+func TestOllamaNumCtxIsGatedByOption(t *testing.T) {
+	// Default SendOllamaNumCtx is false (xAI and standard OpenAI-compatible
+	// adapters): options.num_ctx must never be emitted even if req.NumCtx > 0.
+	plain := New(Options{
+		Name:     "xai",
+		BaseURL:  "https://api.x.ai/v1",
+		Validate: func(req llm.Request) error { return nil },
+		Header:   func() (http.Header, error) { return http.Header{}, nil },
+	})
+	wire, err := plain.buildRequest(llm.Request{Model: "grok", NumCtx: 32768})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"options"`) || strings.Contains(string(raw), "num_ctx") {
+		t.Fatalf("non-Ollama adapter emitted options/num_ctx: %s", raw)
+	}
+
+	// With SendOllamaNumCtx enabled, options.num_ctx is omitted when NumCtx <= 0
+	// and emitted when NumCtx > 0.
+	ollama := New(Options{
+		Name:             "local",
+		BaseURL:          "http://127.0.0.1:11434/v1",
+		SendOllamaNumCtx: true,
+		Validate:         func(req llm.Request) error { return nil },
+		Header:           func() (http.Header, error) { return http.Header{}, nil },
+	})
+	unset, err := ollama.buildRequest(llm.Request{Model: "qwen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = json.Marshal(unset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"options"`) || strings.Contains(string(raw), "num_ctx") {
+		t.Fatalf("zero NumCtx emitted options/num_ctx: %s", raw)
+	}
+	set, err := ollama.buildRequest(llm.Request{Model: "qwen", NumCtx: 32768})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = json.Marshal(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"options":{"num_ctx":32768}`) {
+		t.Fatalf("options.num_ctx missing from %s", raw)
+	}
+}
+
 func TestOpenAICompatFragmentedThinkTagStreaming(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

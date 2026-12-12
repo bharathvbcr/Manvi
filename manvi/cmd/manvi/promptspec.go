@@ -12,7 +12,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
-	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
@@ -44,17 +43,11 @@ func harnessFlagDefs() []flags.Def {
 	return append(webSearchFlagDefs(), []flags.Def{{
 		Key: harnessSpecKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
 		Description: "Name of the harness spec this session runs with: extra prompt sections, a skills " +
-			"selection, a lessons library and sub-agent roles, from a spec the process registered or " +
+			"selection, a lessons library, sub-agent roles, and an optional post-turn verification policy " +
+			"(bounce limits and declarative review skill), from a spec the process registered or " +
 			".devcouncil/harness/<name>.json. Empty runs none. A spec cannot set flags, tiers, posture, " +
 			"the verify command, fetch hosts or MCP servers, and cannot widen a role. Operator scope: " +
 			"never read from the repository's config.yaml.",
-	}, {
-		Key: serialLookupsKey, Kind: flags.KindEnum, Default: string(agent.SerialLookupsRefuse),
-		Values:  []string{string(agent.SerialLookupsOff), string(agent.SerialLookupsNote), string(agent.SerialLookupsRefuse)},
-		Mutable: flags.HumanOnly,
-		Description: "What the agent loop does when consecutive steps each make a single read-only lookup while " +
-			"devcouncil_batch is offered: refuse notes the third and refuses the fifth once (sent again, it runs), " +
-			"note only notes every third, off does neither.",
 	}, {
 		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
 		Values: []string{execContainmentOff, execContainmentSecrets, execContainmentWorkspace}, Mutable: flags.HumanOnly,
@@ -101,15 +94,8 @@ func harnessFlagDefs() []flags.Def {
 	}, {
 		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
 		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set, drops the " +
-			"prompt's line about it, and with it the batching rule that harness.serial_lookups enforces. " +
-			"Operator scope: never read from the repository's config.yaml.",
-	}, {
-		Key: scriptToolKey, Kind: flags.KindEnum, Default: scriptToolOff,
-		Values: []string{scriptToolOn, scriptToolOff}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_script is offered. Off by default; on registers the Starlark chaining " +
-			"tool when devcouncil_batch is not withheld (harness.batch_tool=off still withholds it). " +
-			"Operator scope: never read from the repository's config.yaml.",
+		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set and drops the " +
+			"prompt's line about it. Operator scope: never read from the repository's config.yaml.",
 	}}...)
 }
 
@@ -195,9 +181,6 @@ func execContainmentAllowPaths(reg *flags.Registry) []string {
 	return out
 }
 
-// serialLookupsKey names the batching rule's mode; see agent.SerialLookups.
-const serialLookupsKey = "harness.serial_lookups"
-
 // The operator's switches over which tool schemas a turn offers. They apply to
 // every provider; the llm.local.* pair they sit beside names the local provider
 // only. All four change what the agent can reach, so they are operator scope.
@@ -207,15 +190,12 @@ const (
 	coreToolsOnlyKey = "harness.core_tools_only"
 	dynamicToolsKey  = "harness.dynamic_tools"
 	batchToolKey     = "harness.batch_tool"
-	scriptToolKey    = "harness.script_tool"
 )
 
-// Values of batchToolKey and scriptToolKey.
+// Values of batchToolKey.
 const (
-	batchToolOn   = "on"
-	batchToolOff  = "off"
-	scriptToolOn  = "on"
-	scriptToolOff = "off"
+	batchToolOn  = "on"
+	batchToolOff = "off"
 )
 
 // batchToolWithheld reports whether the operator withheld devcouncil_batch. A
@@ -226,35 +206,18 @@ func batchToolWithheld(reg *flags.Registry) bool {
 	return err == nil && mode == batchToolOff
 }
 
-// scriptToolEnabled reports whether the operator opted in to devcouncil_script.
-// A registry that cannot answer, or one at the default, leaves it off.
-func scriptToolEnabled(reg *flags.Registry) bool {
-	mode, _, err := reg.String(scriptToolKey)
-	return err == nil && mode == scriptToolOn
-}
-
 // harnessBool reads one of the boolean switches above; an unreadable key is off.
 func harnessBool(reg *flags.Registry, key string) bool {
 	on, _, err := reg.Bool(key)
 	return err == nil && on
 }
 
-// serialLookupMode is the configured mode. A registry that cannot answer, which
-// only a registry built without harnessFlagDefs can be, gets the default and
-// strictest mode rather than none.
-func serialLookupMode(reg *flags.Registry) agent.SerialLookups {
-	mode, _, err := reg.String(serialLookupsKey)
-	if err != nil {
-		return agent.SerialLookupsRefuse
-	}
-	return agent.SerialLookups(mode)
-}
-
-// specIdentity is what the log records about the spec a prompt carried. Both
-// fields are empty when none was applied, including when one was named and
-// refused: the log describes the prompt that was sent.
+// specIdentity is what the log records about the spec a prompt carried, plus
+// any declarative post-turn verification policy it attached. All fields are
+// empty when none was applied, including when one was named and refused.
 type specIdentity struct {
 	Name, Digest string
+	PostTurn     *harness.PostTurnPolicy
 }
 
 // turnInputs is what the faces hand the per-turn resolution: where repository
@@ -320,7 +283,7 @@ func resolveTurnInputs(ctx context.Context, reg *flags.Registry, in turnInputs, 
 	var id specIdentity
 	var only []string
 	if spec != nil {
-		id = specIdentity{Name: spec.Name, Digest: spec.Digest()}
+		id = specIdentity{Name: spec.Name, Digest: spec.Digest(), PostTurn: spec.PostTurn}
 		opts.SpecSources = spec.Sources()
 		only = spec.Skills
 	}

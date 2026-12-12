@@ -136,6 +136,10 @@ const (
 	// ToolDeactivated records that dynamic tools were removed from the offered
 	// set (explicitly or by turn-boundary idle eviction).
 	ToolDeactivated Type = "tool/deactivated"
+	// SerialLookupObserved records passive telemetry when a step makes a single
+	// read-only lookup, tracking consecutive run length without refusing or
+	// altering tool results.
+	SerialLookupObserved Type = "telemetry/serial_lookup"
 )
 
 // Event is one durable record.
@@ -191,6 +195,13 @@ type (
 		// Bounce is which attempt this was within the turn: 0 for the first
 		// check, 1 for the one after an inject, and so on.
 		Bounce int `json:"bounce"`
+	}
+	// SerialLookupData is passive telemetry for a step that made a single
+	// batchable read-only lookup.
+	SerialLookupData struct {
+		Tool         string `json:"tool"`
+		Consecutive  int    `json:"consecutive"`
+		BatchOffered bool   `json:"batch_offered"`
 	}
 	// PromptAssembledData is the account of one system prompt's assembly.
 	PromptAssembledData struct {
@@ -280,6 +291,13 @@ type (
 		// blocks are as recorded. Zero for every message the scrubber left
 		// whole, which is every message written before the field existed.
 		ReasoningRedacted int `json:"reasoning_redacted,omitempty"`
+		// ReplayStateRedacted reports that the scrubber dropped
+		// message.provenance.replay_state because it rewrote this message (or,
+		// during a sensitive restore, an earlier history-shaping event).
+		// Provider-private continuation cannot be edited in place and may echo
+		// scrubbed text, so it is dropped whole and later turns fall back to
+		// neutral-message encoding.
+		ReplayStateRedacted bool `json:"replay_state_redacted,omitempty"`
 	}
 	// ToolCallData is a tool invocation as the model asked for it.
 	ToolCallData struct {
@@ -1182,13 +1200,18 @@ func validateToolContent(data ToolResultData) error {
 
 // SetScrubber installs a backstop for decoded JSON string values, including
 // escaped text. The callback takes plain text and must return plain text.
-// Provider-private message.provenance.replay_state is preserved byte-for-byte;
-// redacting it corrupts signed continuation. Signed reasoning is the other half
-// of that rule: a signed block the scrubber would change is dropped whole, with
-// the rest of its message's signed run, and the message records the count in
-// reasoning_redacted. PublicEvents and Observe omit the replay state.
-// Applications must retain Events/Store privately and avoid sending sensitive
-// literals as model-generated signed tool arguments (use parameter references).
+// Provider-private message.provenance.replay_state is preserved byte-for-byte
+// when the scrubber leaves an assistant message unchanged; when the scrubber
+// edits any string inside an assistant message, replay_state is dropped whole
+// from the persisted event and replay_state_redacted is set, so scrubbed
+// secrets cannot persist inside opaque continuation and later turns fall back
+// to neutral-message encoding. Signed reasoning is the other half of that
+// rule: a signed block the scrubber would change is dropped whole, with the
+// rest of its message's signed run, and the message records the count in
+// reasoning_redacted. PublicEvents and Observe omit the replay state on all
+// events. Applications must retain Events/Store privately and avoid sending
+// sensitive literals as model-generated signed tool arguments (use parameter
+// references).
 func (l *Log) SetScrubber(scrub func(string) string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1207,7 +1230,10 @@ func (l *Log) SetSensitiveScrubber(scrub func(string) string) {
 }
 
 // RestoreSensitiveLog sanitizes imported events before their first projection.
-// Signed continuation remains private and unchanged, as in SetSensitiveScrubber.
+// Private continuation follows the same rules as SetSensitiveScrubber:
+// message.provenance.replay_state is preserved byte-for-byte on unchanged
+// assistant messages, and dropped whole (setting replay_state_redacted) when
+// the scrubber edits an assistant message or an earlier history-shaping event.
 //
 // It is the restore a consumer that treats a resumed file as untrusted needs
 // (Jarvis resumes discovery sessions through it): RestoreLog then
@@ -1221,13 +1247,14 @@ func (l *Log) SetSensitiveScrubber(scrub func(string) string) {
 // records the conversation that produced it ... every message before the
 // block"; "One edit to an earlier turn invalidates every thinking block after
 // it"). So once the scrub has rewritten any string in a message that shapes the
-// history, the signed reasoning of every assistant message after it is stale and
-// is dropped, each recording its count in reasoning_redacted. A message's own
-// reasoning is dropped only when its own reasoning text changed (handled where
-// the scrub runs); a rewrite elsewhere in the same message does not touch it,
-// because the block comes before the text that changed. A live append needs none
-// of this: the scrub runs before the next request is built, so every later
-// block is minted against the scrubbed history.
+// history, the signed reasoning and opaque replay_state of every assistant
+// message after it are stale and are dropped, recording reasoning_redacted and
+// replay_state_redacted respectively. A message's own signed reasoning is
+// dropped only when its own reasoning text changed (handled where the scrub
+// runs), whereas its replay_state is dropped whenever any string in the
+// assistant message is rewritten by the scrubber. A live append needs no
+// retroactive pass: the scrub runs before the next request is built, so every
+// later turn is minted against the scrubbed history.
 func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error) {
 	if scrub == nil {
 		return nil, errors.New("session: sensitive restore requires scrubber")
@@ -1248,6 +1275,9 @@ func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error
 			// would leave bytes a second restore would encode differently.
 			var err error
 			if data, err = dropPrefixInvalidatedReasoning(data); err != nil {
+				return nil, fmt.Errorf("session: sanitizing restored event: %w", err)
+			}
+			if data, err = dropReplayState(data); err != nil {
 				return nil, fmt.Errorf("session: sanitizing restored event: %w", err)
 			}
 		}

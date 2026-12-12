@@ -219,10 +219,13 @@ func TestAChildCannotReachAnySubAgentDispatchTool(t *testing.T) {
 
 	offered := offeredTools(t, p)
 	for _, dispatch := range []string{invokeTool, spawnSubagentsTool,
-		"devcouncil_define_subagent", "devcouncil_send_message", "devcouncil_manage_subagents", "devcouncil_debate"} {
+		"devcouncil_define_subagent", "devcouncil_send_message", "devcouncil_manage_subagents"} {
 		if offered[dispatch] {
 			t.Errorf("a child was offered %s", dispatch)
 		}
+	}
+	if pipeline.Has("devcouncil_debate") {
+		t.Error("devcouncil_debate must not be registered in the tool surface")
 	}
 	// Absence, not a hidden schema: the child named the tool anyway.
 	if got := toolResultText(t, p); !strings.Contains(got, "was not offered") {

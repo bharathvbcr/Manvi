@@ -54,7 +54,6 @@ func TestSubsetRebuildsBatchAndScriptDescriptions(t *testing.T) {
 			Handler:   noop,
 		},
 		BatchTool("devcouncil_grep", "devcouncil_read_file", "devcouncil_graph_query", "devcouncil_map_overview"),
-		ScriptTool("devcouncil_grep", "devcouncil_read_file", "devcouncil_graph_query", "devcouncil_map_overview"),
 	} {
 		if err := reg.Register(tl); err != nil {
 			t.Fatalf("Register(%s): %v", tl.Schema.Name, err)
@@ -72,7 +71,7 @@ func TestSubsetRebuildsBatchAndScriptDescriptions(t *testing.T) {
 	}
 
 	subSchemas := schemaByName(sub)
-	for _, container := range []string{BatchToolName, ScriptToolName} {
+	for _, container := range []string{BatchToolName} {
 		desc := subSchemas[container].Description
 		for _, want := range []string{"devcouncil_grep", "devcouncil_read_file"} {
 			if !strings.Contains(desc, want) {
@@ -88,7 +87,7 @@ func TestSubsetRebuildsBatchAndScriptDescriptions(t *testing.T) {
 
 	// Base registry container descriptions remain unchanged.
 	baseSchemas := schemaByName(reg)
-	for _, container := range []string{BatchToolName, ScriptToolName} {
+	for _, container := range []string{BatchToolName} {
 		desc := baseSchemas[container].Description
 		if !strings.Contains(desc, "devcouncil_graph_query") || !strings.Contains(desc, "devcouncil_map_overview") {
 			t.Errorf("base registry %s description was mutated: %s", container, desc)
@@ -102,18 +101,18 @@ func TestSubsetRebuildsBatchAndScriptDescriptions(t *testing.T) {
 
 	// Excluding containers does not re-add them.
 	noContainers := reg.Subset(func(tl Tool) bool {
-		return tl.Schema.Name != BatchToolName && tl.Schema.Name != ScriptToolName
+		return tl.Schema.Name != BatchToolName
 	})
-	if noContainers.Has(BatchToolName) || noContainers.Has(ScriptToolName) {
+	if noContainers.Has(BatchToolName) {
 		t.Errorf("subset unexpectedly re-added excluded container tools")
 	}
 
 	// Subset with containers but zero batchable tools falls back cleanly.
 	containersOnly := reg.Subset(func(tl Tool) bool {
-		return tl.Schema.Name == BatchToolName || tl.Schema.Name == ScriptToolName
+		return tl.Schema.Name == BatchToolName
 	})
 	coSchemas := schemaByName(containersOnly)
-	for _, container := range []string{BatchToolName, ScriptToolName} {
+	for _, container := range []string{BatchToolName} {
 		desc := coSchemas[container].Description
 		if !strings.Contains(desc, "the read-only lookups of this tool list") {
 			t.Errorf("%s with no batchable tools did not use fallback wording: %s", container, desc)

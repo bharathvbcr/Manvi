@@ -56,6 +56,10 @@ type Request struct {
 	// the OpenAI-compatible wire body emits it. The local adapter fills it
 	// from MANVI_LLM_LOCAL_KEEP_ALIVE when the caller left it empty.
 	KeepAlive string `json:"-"`
+	// NumCtx is the runtime context window to enforce on an Ollama server via
+	// options.num_ctx. Like KeepAlive, it is excluded from neutral JSON so
+	// session logs and non-Ollama adapters never serialize it.
+	NumCtx int `json:"-"`
 	// NoToolCalls forbids the model from calling a tool in this request while
 	// leaving Tools exactly as they are. It is how a conversation whose tool
 	// set is frozen offers nothing for a turn: removing the tools would edit

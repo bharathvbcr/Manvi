@@ -351,8 +351,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		chatOnly: opts.chatOnly,
 		check: &sensor{
 			native: native, log: log, flags: reg,
-			runner:  subRunner,
-			roles:   native.Roles(),
+			policy:  postTurnPolicyFromSpec(spec.PostTurn, reg),
 			command: operatorVerifyCommand(),
 		},
 	}, turnDeps{
@@ -361,7 +360,6 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		systemPrompt:    systemPrompt,
 		coreToolsOnly:   coreOnly,
 		assertInvariant: assertInvariant(reg),
-		serialLookups:   serialLookupMode(reg),
 		log:             log, tools: turnTools,
 	})
 	if err != nil {

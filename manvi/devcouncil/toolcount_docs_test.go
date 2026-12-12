@@ -228,14 +228,12 @@ func TestToolsReferenceSpecifiesEveryTool(t *testing.T) {
 	// The converse. A row for a tool that no longer exists documents a surface
 	// the harness does not offer, which is the same lie pointing the other way.
 	//
-	// devcouncil_fetch_url and devcouncil_script are the two exceptions, and
-	// both are real ones rather than allowances: devcouncil_fetch_url is
-	// registered only when an operator sets MANVI_FETCH_HOSTS, and
-	// devcouncil_script is registered only when an operator sets
-	// harness.script_tool=on, so both are absent from the default registry by
-	// construction while being tools a configured harness genuinely offers.
+	// devcouncil_fetch_url is the one exception, and a real one rather than an
+	// allowance: it is registered only when an operator sets MANVI_FETCH_HOSTS,
+	// so it is absent from the default registry by construction while being a
+	// tool a configured harness genuinely offers.
 	for name := range specified {
-		if name == "devcouncil_fetch_url" || name == "devcouncil_script" {
+		if name == "devcouncil_fetch_url" {
 			continue
 		}
 		if !live[name] {

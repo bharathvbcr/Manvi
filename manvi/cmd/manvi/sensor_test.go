@@ -3,12 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -74,18 +74,16 @@ func contains(hay []string, needle string) bool {
 	return false
 }
 
-// fakeRunner is a sub-agent runner whose answer the test controls.
-type fakeRunner struct {
-	result devcouncil.SubAgentResult
-	err    error
+type stubTurnStoppingPolicy struct {
 	calls  int
-	gotReq devcouncil.SubAgentRequest
+	inject string
+	got    devcouncil.PathReport
 }
 
-func (f *fakeRunner) RunSubAgent(_ context.Context, req devcouncil.SubAgentRequest) (devcouncil.SubAgentResult, error) {
-	f.calls++
-	f.gotReq = req
-	return f.result, f.err
+func (p *stubTurnStoppingPolicy) OnTurnStopping(_ context.Context, _ *agent.TurnStopping, report devcouncil.PathReport) string {
+	p.calls++
+	p.got = report
+	return p.inject
 }
 
 func newSensor(t *testing.T, v pathVerifier) (*sensor, *session.Log) {
@@ -178,18 +176,16 @@ func TestSensorUsesTheOperatorCommandWhenNoPathsAreKnown(t *testing.T) {
 	}
 }
 
-// A failure bounces once with the findings, and does not reach for a critic on
-// the first look: telling the model what is wrong is usually enough, and a
-// second opinion nobody needed is a full child turn spent.
-func TestSensorBouncesWithFindingsBeforeEscalating(t *testing.T) {
+// By default (no TurnStoppingPolicy attached), the sensor reports VerifyPaths
+// findings in session.VerifyReport without bouncing the turn or auto-spawning
+// a critic sub-agent.
+func TestSensorDefaultReportsFindingsWithoutBouncingOrCritic(t *testing.T) {
 	v := &fakeVerifier{report: devcouncil.PathReport{
 		Verdict:  devcouncil.VerdictFailed,
 		Findings: []string{"a.go: the error is discarded"},
 		Examined: []string{"a.go"},
 	}}
-	runner := &fakeRunner{}
 	s, log := newSensor(t, v)
-	s.runner = runner
 
 	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}}
 	if err := s.check(context.Background(), e); err != nil {
@@ -198,146 +194,83 @@ func TestSensorBouncesWithFindingsBeforeEscalating(t *testing.T) {
 	if e.Verdict != agent.SensorFailed {
 		t.Fatalf("verdict = %q, want failed", e.Verdict)
 	}
-	if !strings.Contains(e.Inject, "the error is discarded") {
-		t.Fatalf("the inject did not carry the finding: %q", e.Inject)
+	if e.Inject != "" {
+		t.Fatalf("default sensor bounced the turn: %q", e.Inject)
 	}
-	if !strings.Contains(e.Inject, "harness") {
-		t.Fatal("the inject must say it is the harness speaking, not the operator")
+	got := reports(t, log)
+	if len(got) != 1 || got[0].Verdict != "failed" || len(got[0].Findings) != 1 || got[0].Findings[0] != "a.go: the error is discarded" {
+		t.Fatalf("reports = %+v", got)
 	}
-	if runner.calls != 0 {
-		t.Fatal("a critic was dispatched on the first failure; the ladder starts cheap")
+}
+
+// A pluggable TurnStoppingPolicy receives the structured PathReport and decides
+// whether to inject a bounce message.
+func TestSensorPluggableTurnStoppingPolicy(t *testing.T) {
+	v := &fakeVerifier{report: devcouncil.PathReport{
+		Verdict:  devcouncil.VerdictFailed,
+		Findings: []string{"a.go: missing check"},
+		Examined: []string{"a.go"},
+	}}
+	policy := &stubTurnStoppingPolicy{inject: "custom policy bounce"}
+	s, log := newSensor(t, v)
+	s.policy = policy
+
+	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}}
+	if err := s.check(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if policy.calls != 1 {
+		t.Fatalf("policy calls = %d, want 1", policy.calls)
+	}
+	if len(policy.got.Findings) != 1 || policy.got.Findings[0] != "a.go: missing check" {
+		t.Fatalf("policy received report %+v", policy.got)
+	}
+	if e.Inject != "custom policy bounce" {
+		t.Fatalf("e.Inject = %q, want custom policy bounce", e.Inject)
 	}
 	if got := reports(t, log); len(got) != 1 || got[0].Verdict != "failed" {
 		t.Fatalf("reports = %+v", got)
 	}
 }
 
-// Second failure on the same turn: now the evidence says telling it is not
-// working, and a critic earns its cost.
-func TestSensorEscalatesOnTheSecondFailure(t *testing.T) {
+// An operator-selected harness.spec post_turn policy enforces its bounce limit,
+// names the declarative review skill on demand, and respects agents.ResolveBounds.
+func TestSpecPostTurnPolicyRespectsBounceLimitSkillAndBounds(t *testing.T) {
 	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"still broken"},
+		Verdict:  devcouncil.VerdictFailed,
+		Findings: []string{"a.go: the error is discarded"},
+		Examined: []string{"a.go"},
 	}}
-	runner := &fakeRunner{result: devcouncil.SubAgentResult{
-		Summary: "reviewed\n" + devcouncil.VerdictMarker + " FAIL\n- the lock is never released",
-		Verdict: devcouncil.SubAgentVerdict{
-			Judged: true, Passed: false, Findings: []string{"the lock is never released"},
-		},
-	}}
+	reg := registryWith(t, map[string]string{"agents.max_spawn_depth": "0"})
 	s, _ := newSensor(t, v)
-	s.runner = runner
+	s.policy = postTurnPolicyFromSpec(&harness.PostTurnPolicy{
+		MaxBounces:  1,
+		ReviewSkill: "structured-debate",
+	}, reg)
 
-	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
+	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 0}
 	if err := s.check(context.Background(), e); err != nil {
 		t.Fatal(err)
 	}
-	if runner.calls != 1 {
-		t.Fatalf("critic dispatched %d times, want 1", runner.calls)
-	}
-	if runner.gotReq.Verdict != devcouncil.VerdictMarker {
-		t.Fatalf("the critic was not asked for a structured verdict: %+v", runner.gotReq)
-	}
-	if !strings.Contains(e.Inject, "the lock is never released") {
-		t.Fatalf("the critic's finding did not reach the model: %q", e.Inject)
-	}
-}
-
-// Circling is the loop's own evidence that a turn is stuck, and it escalates on
-// the first look rather than waiting for a second.
-func TestSensorEscalatesOnCirclingWithoutWaiting(t *testing.T) {
-	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"broken"},
-	}}
-	runner := &fakeRunner{result: devcouncil.SubAgentResult{Summary: "notes"}}
-	s, _ := newSensor(t, v)
-	s.runner = runner
-
-	e := &agent.TurnStopping{
-		Turn: 1, Mutated: true, Wrote: []string{"a.go"},
-		Circling: agent.NoProgressLimit,
-	}
-	if err := s.check(context.Background(), e); err != nil {
-		t.Fatal(err)
-	}
-	if runner.calls != 1 {
-		t.Fatalf("critic dispatched %d times on a circling turn, want 1", runner.calls)
-	}
-}
-
-// One critic per turn. A second would be asked the same question about the same
-// tree and would cost another child turn to produce the answer already in hand.
-func TestSensorDispatchesOneCriticPerTurn(t *testing.T) {
-	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"broken"},
-	}}
-	runner := &fakeRunner{result: devcouncil.SubAgentResult{Summary: "notes"}}
-	s, _ := newSensor(t, v)
-	s.runner = runner
-
-	for bounce := 1; bounce <= 2; bounce++ {
-		e := &agent.TurnStopping{
-			Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: bounce,
-		}
-		if err := s.check(context.Background(), e); err != nil {
-			t.Fatal(err)
+	for _, want := range []string{
+		"the error is discarded",
+		"harness",
+		`"structured-debate"`,
+		"devcouncil_load_skill",
+		"agents.max_spawn_depth=0",
+	} {
+		if !strings.Contains(e.Inject, want) {
+			t.Errorf("bounce inject missing %q:\n%s", want, e.Inject)
 		}
 	}
-	if runner.calls != 1 {
-		t.Fatalf("critic dispatched %d times within one turn, want 1", runner.calls)
-	}
 
-	// A new turn gets a fresh budget: the counter belongs to the turn, not to
-	// however long whoever owns the bus decides to keep this listener.
-	e := &agent.TurnStopping{Turn: 2, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
-	if err := s.check(context.Background(), e); err != nil {
+	// At the configured bounce limit, the policy stops injecting.
+	e2 := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
+	if err := s.check(context.Background(), e2); err != nil {
 		t.Fatal(err)
 	}
-	if runner.calls != 2 {
-		t.Fatalf("critic dispatched %d times across two turns, want 2 — the counter did not reset",
-			runner.calls)
-	}
-}
-
-// A critic that could not run is a check that did not happen. The model is told
-// so rather than left to read the silence as approval.
-func TestSensorNamesACriticThatCouldNotRun(t *testing.T) {
-	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"broken"},
-	}}
-	runner := &fakeRunner{err: errors.New("no model attached")}
-	s, _ := newSensor(t, v)
-	s.runner = runner
-
-	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
-	if err := s.check(context.Background(), e); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(e.Inject, "could not complete") {
-		t.Fatalf("a failed critic dispatch was not reported to the model: %q", e.Inject)
-	}
-}
-
-// A critic that finishes without reaching a verdict has not approved anything,
-// and the inject must not read as though it had.
-func TestSensorTreatsAnUnjudgedCriticAsNoApproval(t *testing.T) {
-	v := &fakeVerifier{report: devcouncil.PathReport{
-		Verdict: devcouncil.VerdictFailed, Findings: []string{"broken"},
-	}}
-	runner := &fakeRunner{result: devcouncil.SubAgentResult{
-		Summary: "I looked at it and it seems fine to me.",
-	}}
-	s, _ := newSensor(t, v)
-	s.runner = runner
-
-	e := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 1}
-	if err := s.check(context.Background(), e); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(e.Inject, "did not reach a verdict") {
-		t.Fatalf("an unjudged critic was not reported as such: %q", e.Inject)
-	}
-	if strings.Contains(e.Inject, "found nothing blocking") {
-		t.Fatal("prose was read as approval")
+	if e2.Inject != "" {
+		t.Fatalf("policy injected past max_bounces=1: %q", e2.Inject)
 	}
 }
 

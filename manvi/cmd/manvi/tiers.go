@@ -264,15 +264,6 @@ var operatorScopeRules = []operatorScopeRule{
 		},
 	},
 	{
-		matches: func(key string) bool { return key == serialLookupsKey },
-		refusal: func(path string, keys []string) error {
-			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether the agent loop enforces "+
-				"batching, and this file ships with a clone and can be written by an agent under a relaxed posture. "+
-				"Remove that line; set it with %s or 'manvi flags set %s MODE'",
-				path, serialLookupsKey, flags.EnvKey(serialLookupsKey), serialLookupsKey)
-		},
-	},
-	{
 		matches: isExecContainmentKey,
 		refusal: func(path string, keys []string) error {
 			return fmt.Errorf("%s sets %s, which is operator scope: it controls OS containment of shell and verify "+
@@ -306,7 +297,7 @@ var operatorScopeRules = []operatorScopeRule{
 // isToolOfferingKey matches the settings that choose which tools a turn offers.
 func isToolOfferingKey(key string) bool {
 	return key == toolProfileKey || key == toolIdleTurnsKey ||
-		key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey || key == scriptToolKey
+		key == coreToolsOnlyKey || key == dynamicToolsKey || key == batchToolKey
 }
 
 // refuseEndpointKeys is the refusal for endpoint keys set in the repository file.

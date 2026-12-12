@@ -49,13 +49,8 @@ type Deps struct {
 	// WithholdBatch leaves devcouncil_batch out of the surface. The operator's
 	// harness.batch_tool=off sets it; everything that names the batch tool —
 	// the prompt line, the loop's serial-lookup rule — reads the offered set,
-	// so withholding it here withholds them too. devcouncil_script, which
-	// chains lookups the way the batch runs them side by side, is also withheld
-	// whenever WithholdBatch is true.
+	// so withholding it here withholds them too.
 	WithholdBatch bool
-	// EnableScript opts into registering devcouncil_script (harness.script_tool=on).
-	// Off by default; WithholdBatch still withholds it even when EnableScript is true.
-	EnableScript bool
 	// ExecContainment is the operator's harness.exec_containment: "" or "off"
 	// runs shell and verify commands uncontained, "secrets" runs them under a
 	// macOS seatbelt profile denying reads of the repository's secret files,
@@ -628,9 +623,6 @@ func (r *Registry) Tools() []tools.Tool {
 			}
 		}
 		set = append(set, tools.BatchTool(batchable...))
-		if r.deps.EnableScript {
-			set = append(set, tools.ScriptTool(batchable...))
-		}
 	}
 	return set
 }

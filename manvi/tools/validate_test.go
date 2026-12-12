@@ -273,12 +273,9 @@ func TestRegisterAndEnforceComplexJSONSchemaKeywords(t *testing.T) {
 	}
 }
 
-func TestValidateCallBatchAndScript(t *testing.T) {
+func TestValidateCallBatch(t *testing.T) {
 	reg := NewRegistry(bus.New())
 	if err := reg.Register(BatchTool("devcouncil_read_file")); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.Register(ScriptTool("devcouncil_read_file")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -292,13 +289,5 @@ func TestValidateCallBatchAndScript(t *testing.T) {
 	}
 	if res := reg.ValidateCall(BatchToolName, json.RawMessage(`{"calls":[{"tool":"devcouncil_read_file","pattern":"x"}]}`)); res == nil || !res.IsError {
 		t.Fatalf("invalid batch item key: got %+v", res)
-	}
-	// Invalid script: aliased key "code".
-	if res := reg.ValidateCall(ScriptToolName, json.RawMessage(`{"code":"print(1)"}`)); res == nil || !res.IsError || res.Blocked || res.Rule != "" {
-		t.Fatalf("invalid script key: got %+v", res)
-	}
-	// Valid script.
-	if res := reg.ValidateCall(ScriptToolName, json.RawMessage(`{"script":"print(1)","max_calls":4}`)); res != nil {
-		t.Fatalf("valid script failed ValidateCall: %s", res.Text)
 	}
 }

@@ -74,7 +74,7 @@ func TestBuildTurnSurfaceCoreOnlyExcludesExtendedAndDiscoveryAndRebuildsContaine
 	for _, s := range surface.tools.Schemas() {
 		schemas[s.Name] = s
 	}
-	for _, container := range []string{tools.BatchToolName, tools.ScriptToolName} {
+	for _, container := range []string{tools.BatchToolName} {
 		sc, ok := schemas[container]
 		if !ok {
 			t.Fatalf("core-only subset dropped core container tool %q", container)
@@ -97,7 +97,7 @@ func TestBuildTurnSurfaceCoreOnlyExcludesExtendedAndDiscoveryAndRebuildsContaine
 
 	// Base pipeline still retains full container descriptions.
 	for _, s := range pipeline.Schemas() {
-		if s.Name == tools.BatchToolName || s.Name == tools.ScriptToolName {
+		if s.Name == tools.BatchToolName {
 			if !strings.Contains(s.Description, "devcouncil_graph_query") {
 				t.Errorf("base pipeline %s description lost extended batchable tool", s.Name)
 			}
@@ -348,7 +348,7 @@ func TestSubAgentInheritsCoreOnlyTurnSurfaceCeiling(t *testing.T) {
 		if sc.Name == "devcouncil_graph_query" || strings.HasPrefix(sc.Name, "devcouncil_mcp_") {
 			t.Errorf("core-only child was offered extended tool %q", sc.Name)
 		}
-		if sc.Name == tools.BatchToolName || sc.Name == tools.ScriptToolName {
+		if sc.Name == tools.BatchToolName {
 			if strings.Contains(sc.Description, "devcouncil_graph_query") {
 				t.Errorf("core-only child %s description leaked extended tool: %s", sc.Name, sc.Description)
 			}

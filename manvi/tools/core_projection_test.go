@@ -69,7 +69,7 @@ func TestDynamicOnlyToolsExcludedWhenDynamicOffOrCoreOnly(t *testing.T) {
 	}
 }
 
-func TestCoreSchemasProjectBatchAndScriptDescriptionsDeterministically(t *testing.T) {
+func TestCoreSchemasProjectBatchDescriptionDeterministically(t *testing.T) {
 	r := NewRegistry(bus.New())
 	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
 	for _, tl := range []Tool{
@@ -79,7 +79,6 @@ func TestCoreSchemasProjectBatchAndScriptDescriptionsDeterministically(t *testin
 		{Schema: llm.ToolSchema{Name: "devcouncil_code_dead"}, Group: GroupNav, ReadOnly: true, Extended: true, Batchable: true, Handler: noop},
 		{Schema: llm.ToolSchema{Name: "devcouncil_graph_context"}, Group: GroupNav, ReadOnly: true, Extended: true, Batchable: true, Handler: noop},
 		BatchTool("devcouncil_read_file", "devcouncil_grep", "devcouncil_graph_query", "devcouncil_code_dead", "devcouncil_graph_context"),
-		ScriptTool("devcouncil_read_file", "devcouncil_grep", "devcouncil_graph_query", "devcouncil_code_dead", "devcouncil_graph_context"),
 	} {
 		if err := r.Register(tl); err != nil {
 			t.Fatal(err)
@@ -98,28 +97,21 @@ func TestCoreSchemasProjectBatchAndScriptDescriptionsDeterministically(t *testin
 
 	core := r.CoreSchemas()
 	batchCore := findDesc(core, BatchToolName)
-	scriptCore := findDesc(core, ScriptToolName)
 
 	// Sorted, core-only lookups must appear; Extended lookups must not.
 	const wantSorted = "devcouncil_grep, devcouncil_read_file"
 	if !strings.Contains(batchCore, wantSorted) {
 		t.Errorf("core batch description did not contain sorted core lookups %q:\n%s", wantSorted, batchCore)
 	}
-	if !strings.Contains(scriptCore, wantSorted) {
-		t.Errorf("core script description did not contain sorted core lookups %q:\n%s", wantSorted, scriptCore)
-	}
 	for _, ext := range []string{"devcouncil_graph_query", "devcouncil_code_dead", "devcouncil_graph_context"} {
 		if strings.Contains(batchCore, ext) {
 			t.Errorf("core batch description still advertised Extended tool %q:\n%s", ext, batchCore)
-		}
-		if strings.Contains(scriptCore, ext) {
-			t.Errorf("core script description still advertised Extended tool %q:\n%s", ext, scriptCore)
 		}
 	}
 
 	// Deterministic across repeated calls.
 	core2 := r.CoreSchemas()
-	if findDesc(core2, BatchToolName) != batchCore || findDesc(core2, ScriptToolName) != scriptCore {
+	if findDesc(core2, BatchToolName) != batchCore {
 		t.Error("core container schema projection was not deterministic across calls")
 	}
 
@@ -127,8 +119,5 @@ func TestCoreSchemasProjectBatchAndScriptDescriptionsDeterministically(t *testin
 	full := r.Schemas()
 	if !strings.Contains(findDesc(full, BatchToolName), "devcouncil_graph_query") {
 		t.Error("CoreSchemas mutated the registered BatchTool description")
-	}
-	if !strings.Contains(findDesc(full, ScriptToolName), "devcouncil_graph_query") {
-		t.Error("CoreSchemas mutated the registered ScriptTool description")
 	}
 }

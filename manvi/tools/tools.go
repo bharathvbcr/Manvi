@@ -513,13 +513,10 @@ func (r *Registry) Register(t Tool) error {
 	return nil
 }
 
-// bootstrapActive reports whether dynamic mode keeps t active from the start.
-// Every non-Extended tool is; so is the script tool, which is Extended only so
-// that core-only profiles drop it, and which exists in a registry solely
-// because the operator opted in (harness.script_tool=on), so there is nothing
-// left for the model to discover.
+// bootstrapActive reports whether dynamic mode keeps t active from the start:
+// every non-Extended tool is.
 func bootstrapActive(t Tool) bool {
-	return !t.Extended || t.Schema.Name == ScriptToolName
+	return !t.Extended
 }
 
 // EnableDynamic turns on dynamic tool activation mode and activates the initial set of tools.
@@ -1109,7 +1106,7 @@ func (r *Registry) schemasLocked(filter func(Tool) bool) []llm.ToolSchema {
 }
 
 // coreSchemasLocked filters schemas like schemasLocked and projects
-// devcouncil_batch and devcouncil_script descriptions so they advertise only
+// the devcouncil_batch description so it advertises only
 // the batchable tools that pass filter (omitting Extended lookups that
 // CoreToolsOnly hides and refuses).
 func (r *Registry) coreSchemasLocked(filter func(Tool) bool) []llm.ToolSchema {
@@ -1124,8 +1121,8 @@ func (r *Registry) activeCoreSchemasLocked(filter func(Tool) bool) []llm.ToolSch
 	return r.projectContainersLocked(r.activeSchemasLocked(filter), active)
 }
 
-// projectContainersLocked rewrites the devcouncil_batch and devcouncil_script
-// descriptions in out so they advertise only the batchable tools that pass filter.
+// projectContainersLocked rewrites the devcouncil_batch description in out so
+// it advertises only the batchable tools that pass filter.
 func (r *Registry) projectContainersLocked(out []llm.ToolSchema, filter func(Tool) bool) []llm.ToolSchema {
 	var batchable []string
 	hasContainer := false
@@ -1136,7 +1133,7 @@ func (r *Registry) projectContainersLocked(out []llm.ToolSchema, filter func(Too
 		if t.Batchable {
 			batchable = append(batchable, t.Schema.Name)
 		}
-		if t.Schema.Name == BatchToolName || t.Schema.Name == ScriptToolName {
+		if t.Schema.Name == BatchToolName {
 			hasContainer = true
 		}
 	}
@@ -1144,11 +1141,8 @@ func (r *Registry) projectContainersLocked(out []llm.ToolSchema, filter func(Too
 		return out
 	}
 	for i := range out {
-		switch out[i].Name {
-		case BatchToolName:
+		if out[i].Name == BatchToolName {
 			out[i].Description = batchToolDescription(batchable...)
-		case ScriptToolName:
-			out[i].Description = scriptToolDescription(batchable...)
 		}
 	}
 	return out
@@ -1351,13 +1345,11 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 	return out
 }
 
-// rebuildContainersLocked regenerates devcouncil_batch and devcouncil_script
-// descriptions from the Batchable tools currently registered on r, so a
-// projected subset never advertises excluded tools inside container schemas.
+// rebuildContainersLocked regenerates the devcouncil_batch description from
+// the Batchable tools currently registered on r, so a projected subset never
+// advertises excluded tools inside the container schema.
 func (r *Registry) rebuildContainersLocked() {
-	_, hasBatch := r.tools[BatchToolName]
-	_, hasScript := r.tools[ScriptToolName]
-	if !hasBatch && !hasScript {
+	if _, hasBatch := r.tools[BatchToolName]; !hasBatch {
 		return
 	}
 	var batchable []string
@@ -1366,16 +1358,9 @@ func (r *Registry) rebuildContainersLocked() {
 			batchable = append(batchable, t.Schema.Name)
 		}
 	}
-	if hasBatch {
-		t := r.tools[BatchToolName]
-		t.Schema.Description = BatchTool(batchable...).Schema.Description
-		r.tools[BatchToolName] = t
-	}
-	if hasScript {
-		t := r.tools[ScriptToolName]
-		t.Schema.Description = ScriptTool(batchable...).Schema.Description
-		r.tools[ScriptToolName] = t
-	}
+	t := r.tools[BatchToolName]
+	t.Schema.Description = BatchTool(batchable...).Schema.Description
+	r.tools[BatchToolName] = t
 }
 
 // CloneEmpty returns an empty registry sharing this registry's event bus and
@@ -1777,80 +1762,6 @@ func BatchTool(batchable ...string) Tool {
 	}
 }
 
-// ScriptToolName is the tool that runs a short Starlark script whose calls are
-// the read-only lookups, so one step can chain them: the second call's arguments
-// may come from the first call's answer. The agent loop runs it itself (see
-// agent/script.go); the registered handler only refuses.
-const ScriptToolName = "devcouncil_script"
-
-const (
-	// DefaultScriptCalls is how many tool calls a script may make when it names
-	// no max_calls.
-	DefaultScriptCalls = 16
-	// MaxScriptCalls is the most max_calls may ask for.
-	MaxScriptCalls = 32
-	// MaxScriptBytes bounds the script's source.
-	MaxScriptBytes = 16 << 10
-)
-
-func scriptToolDescription(callable ...string) string {
-	names := slices.Clone(callable)
-	slices.Sort(names)
-	names = slices.Compact(names)
-	lookups := "the read-only lookups of this tool list"
-	if len(names) > 0 {
-		lookups = strings.Join(names, ", ")
-	}
-	return "Chain read-only lookups in one step with a short Starlark script (Python-like; no imports, " +
-		"files or network). Use it when a lookup needs the answer of the one before it; independent lookups " +
-		"belong in devcouncil_batch. Callable, by full name with keyword arguments only: " + lookups + ". " +
-		"Each call returns a struct with .text (the answer, cut at 32 KiB), .error (true when the call failed or " +
-		"was refused) and .truncated; json.decode parses a JSON answer. Output is what print() writes. " +
-		"Example: r = devcouncil_grep(pattern=\"func Run\"); print(r.text). " +
-		"Bounds: max_calls (default 16, at most 32), 1e6 interpreter steps, 30 s, 128 KiB of output; a breach " +
-		"ends the script and keeps its output so far. A file read inside a script is never counted as read in " +
-		"full, so read it on its own before writing it."
-}
-
-// ScriptTool is the script tool's registration, with its schema owned here
-// beside the name the loop dispatches on. callable is the full names of the
-// lookups the surface marks Batchable; the description names exactly those.
-func ScriptTool(callable ...string) Tool {
-	return Tool{
-		Schema: llm.ToolSchema{
-			Name:        ScriptToolName,
-			Description: scriptToolDescription(callable...),
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"script":{"type":"string","maxLength":16384},"max_calls":{"type":"integer","minimum":1,"maximum":32}},"required":["script"],"additionalProperties":false}`),
-		},
-		Group:    GroupCore,
-		ReadOnly: true,
-		OnValidationError: func(_ context.Context, call Call, errRes Result) Result {
-			if _, strictErr := decodeStrictArguments(call.Arguments); strictErr != nil {
-				return errRes
-			}
-			var args struct {
-				Script   string `json:"script"`
-				MaxCalls *int   `json:"max_calls"`
-			}
-			dec := json.NewDecoder(strings.NewReader(string(call.Arguments)))
-			dec.DisallowUnknownFields()
-			if decErr := dec.Decode(&args); decErr == nil {
-				if len(args.Script) > MaxScriptBytes {
-					return Errorf("the script is %d bytes; the limit is %d", len(args.Script), MaxScriptBytes)
-				}
-				if args.MaxCalls != nil && (*args.MaxCalls < 1 || *args.MaxCalls > MaxScriptCalls) {
-					return Errorf("max_calls must be in 1..%d, got %d", MaxScriptCalls, *args.MaxCalls)
-				}
-			}
-			return errRes
-		},
-		Extended: true,
-		Handler: func(context.Context, Call) Result {
-			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran; call the tools one at a time", ScriptToolName)
-		},
-	}
-}
-
 type viewKey struct{}
 
 // View is how much of a tool's answer may reach the model: a batch keeps only
@@ -1866,7 +1777,7 @@ type View struct {
 	// Filtered is set when only lines matching a pattern are kept, so even a
 	// short answer may not arrive whole.
 	Filtered bool
-	// DeferCap is set by container tools (devcouncil_batch, devcouncil_script)
+	// DeferCap is set by container tools (devcouncil_batch)
 	// that filter and bound the handler's raw output themselves after Run
 	// returns, so PostExecute leaves the result untouched for the container's
 	// own fold.

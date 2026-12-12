@@ -171,7 +171,7 @@ func TestHeadlessLocalCoreOnlyDisablesDynamicAndFiltersContainers(t *testing.T) 
 			t.Errorf("core-only headless request unexpectedly offered %q", forbidden)
 		}
 	}
-	for _, container := range []string{tools.BatchToolName, tools.ScriptToolName} {
+	for _, container := range []string{tools.BatchToolName} {
 		desc, ok := offered[container]
 		if !ok {
 			t.Fatalf("core-only headless request omitted %q", container)
@@ -290,7 +290,7 @@ func TestTUISwitchFromDynamicToCoreOnlyResetsPipelineAndEmitsNotice(t *testing.T
 
 	// Container tool descriptions on turn 2 must omit Extended batchable tools.
 	for _, s := range turn2.Tools {
-		if s.Name != tools.BatchToolName && s.Name != tools.ScriptToolName {
+		if s.Name != tools.BatchToolName {
 			continue
 		}
 		for _, ext := range []string{"devcouncil_graph_query", "devcouncil_code_dead", "devcouncil_graph_context"} {

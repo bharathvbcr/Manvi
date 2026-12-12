@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -33,8 +32,6 @@ var contractTypes = map[string]reflect.Type{
 	"HelloParams":        reflect.TypeFor[HelloParams](),
 	"HelloResult":        reflect.TypeFor[HelloResult](),
 	"OpLimit":            reflect.TypeFor[OpLimit](),
-	"DevmapStatusParams": reflect.TypeFor[devmapStatusParams](),
-	"DevmapQueryParams":  reflect.TypeFor[devmapQueryParams](),
 	"RefineParams":       reflect.TypeFor[refineRequest](),
 	"FileCheckParams":    reflect.TypeFor[FileCheckParams](),
 	"CommandCheckParams": reflect.TypeFor[CommandCheckParams](),
@@ -214,7 +211,6 @@ func currentContract(t *testing.T) serveContract {
 	t.Cleanup(func() { _ = scan.Close() })
 	full := opsOf(t, Options{Modules: []Module{
 		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}},
-		DevmapModule{ForRoot: func(string) DevmapClient { return &fakeDevmap{} }},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
 		PRModule{Workbench: client},
@@ -571,33 +567,6 @@ func TestServeHostPlaneDocExamplesMatchRuntimeSchemas(t *testing.T) {
 				}
 				cmdParamsByID[frame.ID] = p
 				seenReq[frame.Op]++
-			case OpDevmapStatus:
-				var p devmapStatusParams
-				if err := decodeStrictJSON(frame.Params, &p); err != nil {
-					t.Errorf("%s request %q params failed strict decode into devmapStatusParams: %v", frame.Op, frame.ID, err)
-					continue
-				}
-				if p.Root == "" {
-					t.Errorf("%s request %q must include non-empty root", frame.Op, frame.ID)
-				}
-				seenReq[frame.Op]++
-			case OpDevmapQuery:
-				var p devmapQueryParams
-				if err := decodeStrictJSON(frame.Params, &p); err != nil {
-					t.Errorf("%s request %q params failed strict decode into devmapQueryParams: %v", frame.Op, frame.ID, err)
-					continue
-				}
-				if p.Root == "" {
-					t.Errorf("%s request %q must include non-empty root", frame.Op, frame.ID)
-				}
-				q := mapclient.AdvancedQuery{
-					Kind: p.Kind, Query: p.Query, To: p.To, Targets: p.Targets,
-					Depth: p.Depth, Budget: p.Budget, MinConfidence: p.MinConfidence, MinRung: p.MinRung,
-				}
-				if err := mapclient.ValidateAdvancedQuery(q); err != nil {
-					t.Errorf("%s request %q invalid query: %v", frame.Op, frame.ID, err)
-				}
-				seenReq[frame.Op]++
 			}
 			continue
 		}
@@ -656,7 +625,7 @@ func TestServeHostPlaneDocExamplesMatchRuntimeSchemas(t *testing.T) {
 		}
 	}
 
-	for _, op := range []string{OpPolicyCheckFile, OpPolicyCheckCommand, OpDevmapStatus, OpDevmapQuery} {
+	for _, op := range []string{OpPolicyCheckFile, OpPolicyCheckCommand} {
 		if seenReq[op] == 0 {
 			t.Errorf("%s has no request example checked in %s", op, serveHostPlaneDocPath)
 		}

@@ -77,8 +77,6 @@ func laneFor(op string) string {
 		// continueSendBudget. Behind a prepare's handshake (up to three minutes) it
 		// would not be answered inside its own deadline, so it has its own lane.
 		return "managed-continue"
-	case strings.HasPrefix(op, "devmap."):
-		return "devmap"
 	case strings.HasPrefix(op, "work.scan."):
 		// Its own lane: a scan claim checks the index and must not queue
 		// behind, or hold up, board reads and writes.
@@ -154,7 +152,7 @@ func opDeadline(op string) time.Duration {
 	case op == OpServeStopAll:
 		// The longest wait the op accepts (maxStopAllWait) plus the cancels around it.
 		return maxStopAllWait + 30*time.Second
-	case strings.HasPrefix(op, "devmap."), strings.HasPrefix(op, "work."):
+	case strings.HasPrefix(op, "work."):
 		return time.Minute
 	default:
 		return 2 * time.Minute

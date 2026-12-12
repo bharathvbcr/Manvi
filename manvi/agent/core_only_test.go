@@ -35,7 +35,6 @@ func TestCoreOnlyLoopSchemasOmitDiscoveryExtendedAndFilterContainers(t *testing.
 			{Schema: llm.ToolSchema{Name: "mcp_list_resources"}, Group: tools.GroupMCP, ReadOnly: true, Extended: true, Handler: noop},
 			{Schema: llm.ToolSchema{Name: "mcp_read_resource"}, Group: tools.GroupMCP, ReadOnly: true, Extended: true, Handler: noop},
 			tools.BatchTool(batchable...),
-			tools.ScriptTool(batchable...),
 		} {
 			if err := h.tools.Register(tl); err != nil {
 				t.Fatal(err)
@@ -101,14 +100,10 @@ func TestCoreOnlyLoopSchemasOmitDiscoveryExtendedAndFilterContainers(t *testing.
 				}
 			}
 
-			// Every lookup listed in devcouncil_batch and devcouncil_script must be non-extended and pass admitInner.
+			// Every lookup listed in devcouncil_batch must be non-extended and pass admitInner.
 			batchSchema, ok := byName[tools.BatchToolName]
 			if !ok {
 				t.Fatalf("core-only Loop.schemas() omitted %s", tools.BatchToolName)
-			}
-			scriptSchema, ok := byName[tools.ScriptToolName]
-			if !ok {
-				t.Fatalf("core-only Loop.schemas() omitted %s", tools.ScriptToolName)
 			}
 
 			for _, tc := range []struct {
@@ -117,7 +112,6 @@ func TestCoreOnlyLoopSchemasOmitDiscoveryExtendedAndFilterContainers(t *testing.
 				marker string
 			}{
 				{"a batch", batchSchema.Description, "may carry: "},
-				{"a script", scriptSchema.Description, "keyword arguments only: "},
 			} {
 				listed := extractListed(t, tc.desc, tc.marker)
 				if len(listed) == 0 {

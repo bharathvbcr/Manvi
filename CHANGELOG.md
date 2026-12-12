@@ -45,6 +45,7 @@ under **Unreleased** in the same commit as the code.
 - Unified `agents.InstanceManager` tracking, cancellation, and inbox messaging for `devcouncil_spawn_subagents` children alongside `devcouncil_invoke_subagent`.
 - Legacy guidance in `devcouncil_search_tools` descriptions for `devcouncil_spawn_subagents`, `devcouncil_graph_query`, `devcouncil_code_dead`, `devcouncil_graph_context`, `devcouncil_get_gaps`, and `devcouncil_get_next_actions`.
 
+- Native desktop broker read-only `cancel` operation: `manvi-desktop` now accepts a `cancel` request targeting an in-flight read-only helper (`probe`, `observe`, or visual `resolve_target`), bypassing the `MAX_HELPERS` gate, terminating the orphaned worker, clearing `session.pending`, and succeeding idempotently for already-completed requests without advancing `session.epoch` or altering cached session state (mutative ops remain uncancellable). `computer.Client.awaitReply` now sends a bounded `cancel` handshake using `context.WithoutCancel(ctx)` when a written read-only worker call is cancelled or times out, and fails closed by retiring the broker if `cancel` fails or times out.
 - Credential fd v1: a host can hand Manvi a provider credential without putting it in Manvi's environment, where other local processes of the same user can read it. It writes one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, closes the write end, and passes the read end as an inherited descriptor numbered in `MANVI_CREDENTIAL_FD`. Manvi reads it once at process start, closes it, removes the variable, and keeps the value in memory as the highest-precedence source; it is never put in the environment, so no child inherits it. Any malformed payload exits non-zero without echoing it. `manvi version --json` reports `"accepts_credential_fd": 1`. `anthropic-account exec --no-fallback --credential-fd -- manvi ...` delivers the key this way and leaves `ANTHROPIC_API_KEY` out of the environment.
 
 ### Changed
@@ -190,6 +191,7 @@ under **Unreleased** in the same commit as the code.
   or `mcp_call_tool srv/ns/*`), while continuing to reject `/` in `server_name`
   and empty slash segments, `..` path-traversal segments, control characters,
   and shell metacharacters in `tool_name`.
+- `llm/local`: Ollama context discovery now reads the runtime window from `/api/ps` (`context_length`) and `/api/show` `parameters` (`num_ctx`) rather than trusting `model_info.<arch>.context_length` (the GGUF training maximum) as a runtime budget. Outgoing Ollama chat requests send `options.num_ctx` matching the resolved window (clamped to the model's training maximum), while non-Ollama servers (vLLM, llama.cpp, MLX, xAI) never receive Ollama-specific `options` or `num_ctx` fields.
 - TUI status bar, dashboard and inspector: removed the segments no session could
   ever show (model provider suffix, task lease countdown, git branch chip,
   context gauge, step counter) and the Info tab's Provider, Branch and Context
@@ -226,6 +228,9 @@ under **Unreleased** in the same commit as the code.
   the output buffer to fill or stdin to close. On Unix sockets, waiting
   connections now answer oversized lines with `E_TOO_LARGE` (recovering any
   request `id` from the line head) and ignore empty lines.
+### Removed
+
+- `devcouncil_script` and the embedded Starlark script runtime (`go.starlark.net`), shrinking core tool schemas, simplifying `Loop.runCall` and `admitInner`, and removing the 10 ms process-wide heap-polling goroutine. Use `devcouncil_batch` for parallel read-only lookups or standard sequential tool calls for multi-hop chains.
 
 
 **The 2026-11-23 land** (one entry per landed lane)

@@ -704,8 +704,8 @@ func TestSurveyRequestCountsByRuntime(t *testing.T) {
 		{
 			name:        "ollama",
 			wantRuntime: RuntimeOllama,
-			wantTotal:   modelCount + 2,
-			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/api/show": modelCount},
+			wantTotal:   2*modelCount + 2,
+			wantPaths:   map[string]int64{"/v1/models": 1, "/api/version": 1, "/api/show": modelCount, "/api/ps": modelCount},
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/models":
@@ -727,8 +727,8 @@ func TestSurveyRequestCountsByRuntime(t *testing.T) {
 			},
 			check: func(t *testing.T, srv Server) {
 				for _, m := range srv.Models {
-					if m.ContextWindow != 262144 || m.Source != SourceOllama || !m.CapabilitiesKnown || !m.SupportsTools {
-						t.Errorf("model %s: dims = %+v, want 262144 from Ollama with tools", m.ID, m.Dimensions)
+					if !m.IsOllama || m.TrainingContextWindow != 262144 || m.ContextWindow != 32768 || m.Source != SourceDeclared || !m.CapabilitiesKnown || !m.SupportsTools {
+						t.Errorf("model %s: dims = %+v, want Ollama (training 262144, declared 32768) with tools", m.ID, m.Dimensions)
 					}
 				}
 			},
@@ -1064,6 +1064,57 @@ func BenchmarkSurveyMultiModel(b *testing.B) {
 				if _, err := a.Survey(context.Background(), true); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func TestOllamaModelWithEmptyCapabilitiesRemainsUsable(t *testing.T) {
+	cases := []struct {
+		name string
+		caps []string
+	}{
+		{name: "nil", caps: nil},
+		{name: "empty", caps: []string{}},
+		{name: "blank-only", caps: []string{"", "  ", "\t"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := ollamaFleet(t, "0.5.0", map[string][]string{
+				"legacy-chat:7b":          tc.caps,
+				"nomic-embed-text:latest": {"embedding"},
+			})
+
+			servers := Scan(context.Background(), ScanOptions{
+				Endpoints:    endpointsOf(srv.URL),
+				Capabilities: true,
+				Timeout:      10 * time.Second,
+			})
+			if len(servers) != 1 {
+				t.Fatalf("found %d servers, want 1", len(servers))
+			}
+
+			usable := servers[0].Usable()
+			if len(usable) != 1 || usable[0].ID != "legacy-chat:7b" {
+				t.Fatalf("usable = %+v, want only legacy-chat:7b", usable)
+			}
+			if usable[0].CapabilitiesKnown {
+				t.Error("CapabilitiesKnown = true, want false when Ollama omits capabilities")
+			}
+			if !usable[0].IsOllama || usable[0].TrainingContextWindow != 262144 || usable[0].ContextWindow != 32768 {
+				t.Errorf("dims = %+v, want Ollama with training window 262144 and declared runtime window 32768", usable[0].Dimensions)
+			}
+			if usable[0].Embedding() {
+				t.Error("Embedding() = true, want false when capabilities are unknown")
+			}
+			if usable[0].Why() != "" {
+				t.Errorf("Why() = %q, want empty string for usable model", usable[0].Why())
+			}
+
+			model, why := SoleUsableModel(servers[0])
+			if model != "legacy-chat:7b" || why != "" {
+				t.Fatalf("SoleUsableModel = (%q, %q), want (%q, %q)", model, why, "legacy-chat:7b", "")
 			}
 		})
 	}
