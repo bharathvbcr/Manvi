@@ -910,23 +910,37 @@ func TestReasonEditorIsDrawnWhenTheAllowStageIsReached(t *testing.T) {
 }
 
 func TestATruncatedCardSaysSoRatherThanHidingAnOption(t *testing.T) {
-	// A terminal too short for the card must not answer by quietly dropping
-	// rows off the bottom.
+	// With a pinned action footer, 90x8 keeps both options visible and scrolls
+	// the body; a height too small for the pinned footer (90x5) reports
+	// truncation and disarms rather than clipping options silently.
 	a, _ := newTestApp()
 	raiseApproval(a, true)
 	card := a.Current().Approval()
 
 	b := render.NewBuffer(90, 8)
 	card.Draw(b, render.Rect{X: 0, Y: 0, W: 90, H: 8}, a.Theme, 0, false)
-	var frame strings.Builder
+	var frame8 strings.Builder
 	for y := 0; y < 8; y++ {
 		for x := 0; x < 90; x++ {
-			frame.WriteRune(b.Cell(x, y).R)
+			frame8.WriteRune(b.Cell(x, y).R)
 		}
-		frame.WriteString("\n")
+		frame8.WriteString("\n")
 	}
-	if !strings.Contains(frame.String(), "truncated") {
-		t.Fatalf("a clipped card did not report itself:\n%s", frame.String())
+	if !strings.Contains(frame8.String(), "1. deny") || !strings.Contains(frame8.String(), "2. allow once") {
+		t.Fatalf("pinned footer options missing at 90x8:\n%s", frame8.String())
+	}
+
+	b5 := render.NewBuffer(90, 5)
+	card.Draw(b5, render.Rect{X: 0, Y: 0, W: 90, H: 5}, a.Theme, 0, false)
+	var frame5 strings.Builder
+	for y := 0; y < 5; y++ {
+		for x := 0; x < 90; x++ {
+			frame5.WriteRune(b5.Cell(x, y).R)
+		}
+		frame5.WriteString("\n")
+	}
+	if !strings.Contains(frame5.String(), "truncated") {
+		t.Fatalf("a card too small for its footer did not report itself:\n%s", frame5.String())
 	}
 }
 
