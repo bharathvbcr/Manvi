@@ -97,11 +97,26 @@ var (
 	ErrDisabled = errors.New("fetch: no host allowlist is configured")
 )
 
+// BrokerConfig configures an explicit host-managed Unix domain socket broker
+// for isolated Linux network namespaces where direct DNS/TCP egress is blocked.
+// Untrusted ambient proxy environment variables remain ignored (Proxy: nil).
+type BrokerConfig struct {
+	// SocketPath is the absolute path to the mounted host AF_UNIX broker socket
+	// (for example, "/run/waylode-egress/proxy.sock").
+	SocketPath string
+	// ReverseProxyPrefix is the path prefix expected by the host TLS reverse proxy.
+	// Defaults to "/_waylode_tls" when empty.
+	ReverseProxyPrefix string
+}
+
+const defaultBrokerReverseProxyPrefix = "/_waylode_tls"
+
 // Client fetches documents under a policy.
 type Client struct {
 	allowed []string
 	limits  Limits
 	http    *http.Client
+	broker  *BrokerConfig
 	// resolve is the name lookup, replaceable in tests. Production is the
 	// system resolver; a test cannot be allowed to depend on one.
 	resolve func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -154,6 +169,78 @@ func New(allowed []string, limits Limits) *Client {
 		CheckRedirect: c.checkRedirect,
 	}
 	return c
+}
+
+// NewWithBroker builds a client that routes vetted HTTPS requests through an
+// explicit host-managed Unix domain socket broker instead of dialing the
+// network directly. Ambient HTTP_PROXY / HTTPS_PROXY environment variables are
+// still ignored (Proxy: nil).
+func NewWithBroker(allowed []string, limits Limits, broker BrokerConfig) (*Client, error) {
+	sock := strings.TrimSpace(broker.SocketPath)
+	if sock == "" {
+		return nil, errors.New("fetch: broker socket path is required")
+	}
+	if !strings.HasPrefix(sock, "/") {
+		return nil, fmt.Errorf("fetch: broker socket path %q must be absolute", sock)
+	}
+	prefix := strings.TrimSpace(broker.ReverseProxyPrefix)
+	if prefix == "" {
+		prefix = defaultBrokerReverseProxyPrefix
+	}
+	if !strings.HasPrefix(prefix, "/") {
+		prefix = "/" + prefix
+	}
+	prefix = strings.TrimRight(prefix, "/")
+
+	c := New(allowed, limits)
+	cfg := BrokerConfig{
+		SocketPath:         sock,
+		ReverseProxyPrefix: prefix,
+	}
+	c.broker = &cfg
+	c.http = &http.Client{
+		Timeout: c.limits.Timeout,
+		Transport: &http.Transport{
+			DialContext:           c.dialBroker,
+			ForceAttemptHTTP2:     false,
+			MaxIdleConns:          4,
+			IdleConnTimeout:       30 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			// Keep Proxy: nil so ambient HTTP_PROXY/HTTPS_PROXY environment
+			// variables are never consulted even when a host broker is configured.
+			Proxy: nil,
+		},
+		CheckRedirect: c.checkRedirect,
+	}
+	return c, nil
+}
+
+func (c *Client) dialBroker(ctx context.Context, _ string, _ string) (net.Conn, error) {
+	if c.broker == nil || c.broker.SocketPath == "" {
+		return nil, errors.New("fetch: host broker socket is not configured")
+	}
+	var dialer net.Dialer
+	dialer.Timeout = 10 * time.Second
+	return dialer.DialContext(ctx, "unix", c.broker.SocketPath)
+}
+
+func (c *Client) brokerRequestURL(target *url.URL) (*url.URL, string) {
+	host := strings.ToLower(target.Hostname())
+	authority := host
+	if port := target.Port(); port != "" && port != "443" {
+		authority = net.JoinHostPort(host, port)
+	}
+	path := target.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	rewritten := &url.URL{
+		Scheme:   "http",
+		Host:     "waylode-broker",
+		Path:     c.broker.ReverseProxyPrefix + "/" + authority + path,
+		RawQuery: target.RawQuery,
+	}
+	return rewritten, authority
 }
 
 func normalize(l Limits) Limits {
@@ -215,9 +302,20 @@ func (c *Client) Fetch(ctx context.Context, raw string) (*Document, error) {
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	reqURL := target.String()
+	hostHeader := ""
+	if c.broker != nil {
+		rewritten, authority := c.brokerRequestURL(target)
+		reqURL = rewritten.String()
+		hostHeader = authority
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("fetch: %w", err)
+	}
+	if hostHeader != "" {
+		req.Host = hostHeader
 	}
 	// Named honestly. A harness that disguises itself as a browser is a harness
 	// whose traffic an operator cannot identify in their own logs.
@@ -313,6 +411,18 @@ func (c *Client) vetURL(ctx context.Context, u *url.URL) error {
 	if !c.allows(host) {
 		return fmt.Errorf("%w: %q (allowed: %s)", ErrNotAllowed, host, strings.Join(c.allowed, ", "))
 	}
+	if c.broker != nil {
+		// In an isolated network namespace with a host broker socket, in-sandbox
+		// DNS is unavailable by design; literal IPs are still checked locally, and
+		// the host broker performs DNS resolution + SSRF IP validation before
+		// opening a verified TLS connection upstream.
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if reason, blocked := c.blocked(addr); blocked {
+				return fmt.Errorf("%w: %q resolves to %s (%s)", ErrBlockedAddress, host, addr, reason)
+			}
+		}
+		return nil
+	}
 	addrs, err := c.resolve(ctx, host)
 	if err != nil {
 		return fmt.Errorf("fetch: %q did not resolve: %w", host, err)
@@ -377,7 +487,15 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= c.limits.MaxRedirects {
 		return fmt.Errorf("fetch: more than %d redirects", c.limits.MaxRedirects)
 	}
-	return c.vetURL(req.Context(), req.URL)
+	if err := c.vetURL(req.Context(), req.URL); err != nil {
+		return err
+	}
+	if c.broker != nil {
+		rewritten, authority := c.brokerRequestURL(req.URL)
+		req.URL = rewritten
+		req.Host = authority
+	}
+	return nil
 }
 
 // dial connects only to an address this client vetted.

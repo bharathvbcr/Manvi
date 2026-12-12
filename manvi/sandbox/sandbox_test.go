@@ -713,3 +713,54 @@ func TestSeatbeltAllowlistBlocksUnixSocketLive(t *testing.T) {
 		t.Errorf("non-proxy localhost port connect succeeded under EgressAllowlist: err=%v out=%q", oErr, out)
 	}
 }
+
+func TestBuildBwrapArgsAllowlistEnforcesUnshareNetAndMountsBrokerSocket(t *testing.T) {
+	base := t.TempDir()
+	worktree := filepath.Join(base, "wt")
+	tmpDir := filepath.Join(base, "tmp")
+	homeDir := filepath.Join(base, "home")
+	for _, d := range []string{worktree, tmpDir, homeDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Allowlist mode MUST pass --unshare-net even when ProxyPort > 0 and DenyNetwork is false.
+	sockPath := filepath.Join(base, "proxy.sock")
+	spec := WorkspaceSpec{
+		WorktreeRoot:    worktree,
+		TmpDir:          tmpDir,
+		HomeDir:         homeDir,
+		EgressMode:      EgressAllowlist,
+		DenyNetwork:     false,
+		ProxyPort:       45555,
+		ProxySocketPath: sockPath,
+	}
+	args, err := BuildBwrapArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(Allowlist): %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--unshare-net") {
+		t.Fatalf("expected --unshare-net for EgressAllowlist, got: %s", joined)
+	}
+	wantSockMount := "--dir /run/waylode-egress --bind " + sockPath + " /run/waylode-egress/proxy.sock"
+	if !strings.Contains(joined, wantSockMount) {
+		t.Fatalf("expected socket bind mount %q, got: %s", wantSockMount, joined)
+	}
+
+	// Open mode must NOT pass --unshare-net.
+	openSpec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		EgressMode:   EgressOpen,
+	}
+	openArgs, err := BuildBwrapArgs(openSpec)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(Open): %v", err)
+	}
+	if strings.Contains(strings.Join(openArgs, " "), "--unshare-net") {
+		t.Fatalf("did not expect --unshare-net for EgressOpen, got: %v", openArgs)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -378,5 +379,72 @@ func TestAClientFromNewCarriesTheRealChecks(t *testing.T) {
 	addrs, err := c.resolve(context.Background(), "93.184.216.34")
 	if err != nil || len(addrs) != 1 || addrs[0].String() != "93.184.216.34" {
 		t.Fatalf("resolve of a literal = %v, %v; want the address itself", addrs, err)
+	}
+}
+
+func TestNewWithBrokerRoutesOverUnixSocketAndIgnoresAmbientProxy(t *testing.T) {
+	// Reject invalid broker socket configs fail-closed.
+	if _, err := NewWithBroker([]string{"docs.example"}, Limits{}, BrokerConfig{}); err == nil {
+		t.Fatal("expected error for empty broker socket path")
+	}
+	if _, err := NewWithBroker([]string{"docs.example"}, Limits{}, BrokerConfig{SocketPath: "relative/proxy.sock"}); err == nil {
+		t.Fatal("expected error for relative broker socket path")
+	}
+
+	sockPath := filepath.Join(t.TempDir(), "proxy.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	var gotPath string
+	var gotHost string
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.RequestURI()
+			gotHost = r.Host
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("broker-ok"))
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	// Set hostile ambient proxy env vars; transport MUST keep Proxy: nil and ignore them.
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
+
+	c, err := NewWithBroker([]string{"docs.example"}, Limits{}, BrokerConfig{SocketPath: sockPath})
+	if err != nil {
+		t.Fatalf("NewWithBroker: %v", err)
+	}
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Fatalf("expected http.Transport with Proxy == nil")
+	}
+
+	doc, err := c.Fetch(context.Background(), "https://docs.example/guide?v=1")
+	if err != nil {
+		t.Fatalf("Fetch via broker: %v", err)
+	}
+	if doc.Text != "broker-ok" {
+		t.Fatalf("doc.Text = %q, want %q", doc.Text, "broker-ok")
+	}
+	if gotPath != "/_waylode_tls/docs.example/guide?v=1" {
+		t.Fatalf("broker received path = %q, want %q", gotPath, "/_waylode_tls/docs.example/guide?v=1")
+	}
+	if gotHost != "docs.example" {
+		t.Fatalf("broker received Host = %q, want %q", gotHost, "docs.example")
+	}
+
+	// Non-allowlisted host is still refused locally before dialing the broker.
+	if _, err := c.Fetch(context.Background(), "https://evil.example/steal"); !errors.Is(err, ErrNotAllowed) {
+		t.Fatalf("expected ErrNotAllowed for unlisted host, got %v", err)
+	}
+	// Non-HTTPS scheme is still refused locally.
+	if _, err := c.Fetch(context.Background(), "http://docs.example/plain"); !errors.Is(err, ErrScheme) {
+		t.Fatalf("expected ErrScheme for http://, got %v", err)
 	}
 }

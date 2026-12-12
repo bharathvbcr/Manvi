@@ -360,6 +360,10 @@ type WorkspaceSpec struct {
 	DenyNetwork bool
 	// ProxyPort, when > 0 on Seatbelt, limits outbound TCP to localhost:<ProxyPort>.
 	ProxyPort int
+	// ProxySocketPath, when non-empty on Linux, bind-mounts ONLY this host
+	// AF_UNIX egress broker socket into /run/waylode-egress/proxy.sock inside
+	// the network-isolated bwrap namespace.
+	ProxySocketPath string
 }
 
 // PrepareWorkspaceSpec resolves symlinks, git boundary paths (including
@@ -656,8 +660,13 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 		}
 	}
 
-	if spec.EgressMode == EgressDenyAll || (spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0)) {
+	if spec.EgressMode == EgressDenyAll ||
+		spec.EgressMode == EgressAllowlist ||
+		(spec.EgressMode != EgressOpen && (spec.DenyNetwork || spec.ProxyPort <= 0 || spec.ProxySocketPath != "")) {
 		args = append(args, "--unshare-net")
+	}
+	if sock := strings.TrimSpace(spec.ProxySocketPath); sock != "" {
+		args = append(args, "--dir", "/run/waylode-egress", "--bind", sock, "/run/waylode-egress/proxy.sock")
 	}
 	args = append(args, "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent")
 	return args, nil
