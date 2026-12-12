@@ -39,6 +39,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/fetch"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -168,6 +169,12 @@ type Registry struct {
 	written writtenSet
 	// impact runs bounded asynchronous write-impact lookups; see writeimpact.go.
 	impact writeImpactWorker
+	// secretCache caches per-directory secret path discovery across contained
+	// shell commands; shared by both secrets and workspace containment modes.
+	secretCache sandbox.SecretPathCache
+	// seatbeltCache caches the rendered Seatbelt profile keyed by secretCache
+	// revision so unchanged secret sets skip profile rendering.
+	seatbeltCache seatbeltProfileCache
 }
 
 // New builds the tool surface.

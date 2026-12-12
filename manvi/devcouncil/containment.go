@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -55,20 +57,68 @@ type secretDenials struct {
 	literals, subpaths []string
 }
 
+// seatbeltProfileCache caches the rendered Seatbelt SBPL profile keyed by the
+// SecretPathCache revision so repeated commands with an unchanged secret set
+// skip re-rendering the profile string.
+type seatbeltProfileCache struct {
+	mu      sync.Mutex
+	rev     uint64
+	profile string
+	builds  atomic.Uint64
+}
+
+func (p *seatbeltProfileCache) render(rev uint64, denials secretDenials) (string, error) {
+	if p == nil || rev == 0 {
+		return seatbeltProfile(denials)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rev == rev && p.profile != "" {
+		return p.profile, nil
+	}
+	rendered, err := seatbeltProfile(denials)
+	if err != nil {
+		return "", err
+	}
+	p.rev = rev
+	p.profile = rendered
+	p.builds.Add(1)
+	return rendered, nil
+}
+
 // containArgv wraps argv so it runs under a seatbelt profile that denies
 // reading the repository's secret files, or says why it cannot. It never
 // returns an uncontained argv alongside a nil error: a caller that gets an
 // error must not run the command.
 func containArgv(ctx context.Context, root string, m policy.Matcher, argv []string) ([]string, error) {
+	return containArgvWithCache(ctx, root, m, argv, nil, nil)
+}
+
+func containArgvWithCache(
+	ctx context.Context,
+	root string,
+	m policy.Matcher,
+	argv []string,
+	cache *sandbox.SecretPathCache,
+	profCache *seatbeltProfileCache,
+) ([]string, error) {
 	launcher, err := containmentLookup()
 	if err != nil {
 		return nil, err
 	}
-	denials, err := findSecretDenials(ctx, root, m)
+	var (
+		files, dirs []string
+		rev         uint64
+	)
+	if cache != nil {
+		files, dirs, rev, err = cache.FindSecretPathsWithRevision(ctx, root, m)
+	} else {
+		files, dirs, err = sandbox.FindSecretPaths(ctx, root, m)
+	}
 	if err != nil {
 		return nil, err
 	}
-	profile, err := seatbeltProfile(denials)
+	profile, err := profCache.render(rev, secretDenials{literals: files, subpaths: dirs})
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +245,25 @@ func sbplString(s string) (string, error) {
 var workspaceWrapCommand = sandbox.WrapExecCommand
 
 func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, argv []string) (*sandbox.WrappedCommand, error) {
-	files, dirs, err := sandbox.FindSecretPaths(ctx, root, m)
+	return workspaceContainArgvWithCache(ctx, root, m, argv, nil)
+}
+
+func workspaceContainArgvWithCache(
+	ctx context.Context,
+	root string,
+	m policy.Matcher,
+	argv []string,
+	cache *sandbox.SecretPathCache,
+) (*sandbox.WrappedCommand, error) {
+	var (
+		files, dirs []string
+		err         error
+	)
+	if cache != nil {
+		files, dirs, err = cache.FindSecretPaths(ctx, root, m)
+	} else {
+		files, dirs, err = sandbox.FindSecretPaths(ctx, root, m)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -220,14 +288,14 @@ func (r *Registry) containedShellArgv(ctx context.Context, command string) (*san
 	case "", ContainmentOff:
 		return &sandbox.WrappedCommand{Argv: argv}, nil
 	case ContainmentSecrets:
-		wrapped, err := containArgv(ctx, r.deps.Root, r.matcher(), argv)
+		wrapped, err := containArgvWithCache(ctx, r.deps.Root, r.matcher(), argv, &r.secretCache, &r.seatbeltCache)
 		if err != nil {
 			return nil, fmt.Errorf("secret-file containment is on (harness.exec_containment=secrets) but unavailable: %w; "+
 				"the command was not run", err)
 		}
 		return &sandbox.WrappedCommand{Argv: wrapped}, nil
 	case ContainmentWorkspace:
-		wrapped, err := workspaceContainArgv(ctx, r.deps.Root, r.matcher(), argv)
+		wrapped, err := workspaceContainArgvWithCache(ctx, r.deps.Root, r.matcher(), argv, &r.secretCache)
 		if err != nil {
 			return nil, fmt.Errorf("workspace containment is on (harness.exec_containment=workspace) but unavailable: %w; "+
 				"the command was not run", err)
