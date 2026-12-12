@@ -576,6 +576,95 @@ func TestSeatbeltFailClosedWhenMissing(t *testing.T) {
 	}
 }
 
+func TestBuildSeatbeltProfileDeniesAllProtectedGitAncestors(t *testing.T) {
+	base := t.TempDir()
+	mainRepo := filepath.Join(base, "main-repo")
+	commonGit := filepath.Join(mainRepo, ".git")
+	worktreeAdmin := filepath.Join(commonGit, "worktrees", "lane-1")
+	worktree := filepath.Join(base, "wt-lane-1")
+	hooksPath := filepath.Join(worktree, "tooling", "git", "custom", "hooks")
+
+	for _, d := range []string{worktreeAdmin, hooksPath} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configWorktree := filepath.Join(worktreeAdmin, "config.worktree")
+	if err := os.WriteFile(configWorktree, []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	profile, err := BuildSeatbeltProfile(WorkspaceSpec{
+		WorktreeRoot:   worktree,
+		GitRepoRoot:    worktree,
+		GitDir:         worktreeAdmin,
+		GitCommonDir:   commonGit,
+		HooksPath:      hooksPath,
+		GitPointerFile: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile: %v", err)
+	}
+
+	const ruleHeader = "(deny file-write-unlink file-clone\n"
+	start := strings.Index(profile, ruleHeader)
+	if start < 0 {
+		t.Fatalf("profile missing %q:\n%s", ruleHeader, profile)
+	}
+	end := strings.Index(profile[start:], "))\n")
+	if end < 0 {
+		t.Fatalf("unterminated %q rule in profile:\n%s", ruleHeader, profile)
+	}
+	ancestorBlock := profile[start : start+end+3]
+
+	// Every ancestor of the multi-level HooksPath and .git/worktrees/<name>/config.worktree
+	// must be denied for file-write-unlink and file-clone via (literal ...).
+	wantAncestors := []string{
+		filepath.Join(worktree, "tooling", "git", "custom"),
+		filepath.Join(worktree, "tooling", "git"),
+		filepath.Join(worktree, "tooling"),
+		worktree,
+		filepath.Join(commonGit, "worktrees", "lane-1"),
+		filepath.Join(commonGit, "worktrees"),
+		commonGit,
+		mainRepo,
+		base,
+	}
+	for _, target := range []string{hooksPath, configWorktree} {
+		for dir := filepath.Dir(target); dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+			if !slices.Contains(wantAncestors, dir) {
+				wantAncestors = append(wantAncestors, dir)
+			}
+		}
+	}
+	for _, dir := range wantAncestors {
+		q, qErr := sbplString(dir)
+		if qErr != nil {
+			t.Fatalf("sbplString(%q): %v", dir, qErr)
+		}
+		wantLiteral := "(literal " + q + ")"
+		if !strings.Contains(ancestorBlock, wantLiteral) {
+			t.Errorf("git ancestor deny rule missing %s:\n%s", wantLiteral, ancestorBlock)
+		}
+	}
+
+	// Ancestor directories inside the writable worktree must NOT be denied by subpath
+	// so sibling files inside them remain editable.
+	for _, dir := range []string{
+		filepath.Join(worktree, "tooling"),
+		filepath.Join(worktree, "tooling", "git"),
+		filepath.Join(worktree, "tooling", "git", "custom"),
+	} {
+		q, qErr := sbplString(dir)
+		if qErr != nil {
+			t.Fatalf("sbplString(%q): %v", dir, qErr)
+		}
+		if strings.Contains(profile, "(subpath "+q+")") {
+			t.Errorf("ancestor directory %s must not have a (subpath ...) rule:\n%s", dir, profile)
+		}
+	}
+}
+
 func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skipf("live seatbelt test skipped on non-darwin OS %s", runtime.GOOS)
@@ -753,6 +842,32 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	tmpWrite := filepath.Join(tmpDir, "scratch.txt")
 	if out, okErr := run(spec, "cat README.md && echo work_ok > "+wtWrite+" && echo tmp_ok > "+tmpWrite); okErr != nil || !strings.Contains(out, "ORDINARY_OK") {
 		t.Errorf("ordinary work inside worktree/tmpdir failed: err=%v out=%q", okErr, out)
+	}
+
+	// 9. Multi-level core.hooksPath inside the writable worktree protects every
+	// upper ancestor directory from rename/unlink while allowing sibling edits.
+	worktreeHooksUpper := filepath.Join(worktree, "tooling")
+	worktreeHooksMid := filepath.Join(worktreeHooksUpper, "git")
+	worktreeHooks := filepath.Join(worktreeHooksMid, "hooks")
+	if err := os.MkdirAll(worktreeHooks, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hooksAncestorSpec := spec
+	hooksAncestorSpec.GitRepoRoot = worktree
+	hooksAncestorSpec.GitDir = worktreeAdmin
+	hooksAncestorSpec.GitCommonDir = commonGit
+	hooksAncestorSpec.GitPointerFile = true
+	hooksAncestorSpec.HooksPath = worktreeHooks
+	if _, rErr := run(hooksAncestorSpec, "mv "+worktreeHooksUpper+" "+worktreeHooksUpper+".bak"); rErr == nil {
+		t.Errorf("renaming upper core.hooksPath ancestor %s succeeded under seatbelt", worktreeHooksUpper)
+	}
+	if _, rErr := run(hooksAncestorSpec, "mv "+worktreeHooksMid+" "+worktreeHooksMid+".bak"); rErr == nil {
+		t.Errorf("renaming intermediate core.hooksPath ancestor %s succeeded under seatbelt", worktreeHooksMid)
+	}
+	upperSibling := filepath.Join(worktreeHooksUpper, "sibling.txt")
+	midSibling := filepath.Join(worktreeHooksMid, "sibling.txt")
+	if out, sErr := run(hooksAncestorSpec, "echo upper_ok > "+upperSibling+" && echo mid_ok > "+midSibling+" && cat "+upperSibling+" "+midSibling); sErr != nil || !strings.Contains(out, "upper_ok") || !strings.Contains(out, "mid_ok") {
+		t.Errorf("sibling file edit inside protected core.hooksPath ancestor failed: err=%v out=%q", sErr, out)
 	}
 }
 

@@ -632,16 +632,18 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 	}
 
 	// Deny writes/unlinks/links/clones on git administrative dirs, config files,
-	// core.hooksPath, modules, commondir, and .git pointer files.
-	gitProtectedDirs, gitProtectedFiles, gitProtectedParents := protectedGitPaths(spec)
+	// core.hooksPath, modules, commondir, and .git pointer files, plus unlink/clone
+	// on all ancestor directories.
+	gitProtectedDirs, gitProtectedFiles := protectedGitPaths(spec)
 	if len(gitProtectedDirs)+len(gitProtectedFiles) > 0 {
 		if err := writeSBPLRule(&b, "file-write* file-write-unlink file-link file-clone", gitProtectedFiles, gitProtectedDirs); err != nil {
 			return "", err
 		}
-	}
-	if len(gitProtectedParents) > 0 {
-		if err := writeSBPLRule(&b, "file-write-unlink file-clone", gitProtectedParents, nil); err != nil {
-			return "", err
+		gitAncestors := ancestorDirs(gitProtectedFiles, gitProtectedDirs)
+		if len(gitAncestors) > 0 {
+			if err := writeSBPLRule(&b, "file-write-unlink file-clone", gitAncestors, nil); err != nil {
+				return "", err
+			}
 		}
 	}
 
@@ -764,7 +766,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	}
 
 	// Overlay existing git hooks, modules, core.hooksPath, config files, and .git pointer file.
-	gitProtectedDirs, gitProtectedFiles, _ := protectedGitPaths(spec)
+	gitProtectedDirs, gitProtectedFiles := protectedGitPaths(spec)
 	repoDotGit := ""
 	if repoRoot := gitRepoRootOf(spec); repoRoot != "" {
 		repoDotGit = filepath.Join(repoRoot, ".git")
@@ -1125,7 +1127,7 @@ func gitRepoRootOf(spec WorkspaceSpec) string {
 	return spec.WorktreeRoot
 }
 
-func protectedGitPaths(spec WorkspaceSpec) (dirs, files, parents []string) {
+func protectedGitPaths(spec WorkspaceSpec) (dirs, files []string) {
 	addGitRoot := func(dir string) {
 		if dir == "" {
 			return
@@ -1139,7 +1141,6 @@ func protectedGitPaths(spec WorkspaceSpec) (dirs, files, parents []string) {
 			filepath.Join(dir, "commondir"),
 			filepath.Join(dir, "config.worktree"),
 		)
-		parents = append(parents, dir)
 		if entries, err := os.ReadDir(filepath.Join(dir, "worktrees")); err == nil {
 			for _, ent := range entries {
 				if ent.IsDir() {
@@ -1167,9 +1168,8 @@ func protectedGitPaths(spec WorkspaceSpec) (dirs, files, parents []string) {
 	}
 	if spec.HooksPath != "" {
 		dirs = append(dirs, spec.HooksPath)
-		parents = append(parents, filepath.Dir(spec.HooksPath))
 	}
-	return dedupeSorted(dirs), dedupeSorted(files), dedupeSorted(parents)
+	return dedupeSorted(dirs), dedupeSorted(files)
 }
 
 func ancestorDirs(files, dirs []string) []string {
