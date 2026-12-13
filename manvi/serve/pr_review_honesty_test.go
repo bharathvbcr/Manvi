@@ -1,0 +1,148 @@
+package serve
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
+)
+
+func moduleAnswering(t *testing.T, stop func(int) string, reply func(int) string) *PRReviewModule {
+	t.Helper()
+	srv, _ := startFakeBedrockStopping(t, stop, func(idx int, _ recordedBedrockCall) string { return reply(idx) })
+	return &PRReviewModule{Deps: PRReviewDeps{
+		NewBedrock: func() llm.Provider {
+			return bedrock.New(bedrock.Config{
+				Region: "us-east-1", Endpoint: srv.URL,
+				AccessKeyID: "AKIAIOSFODNN7EXAMPLE", SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+				HTTPClient: srv.Client(),
+			}, nil)
+		},
+	}, noGateRigor: true}
+}
+
+// reviewOutcome runs a review and returns its result whether or not it is OK.
+func reviewOutcome(t *testing.T, mod *PRReviewModule, params PRReviewParams) PRReviewResult {
+	t.Helper()
+	params.BudgetEnvelope = PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "r", Op: OpWorkReviewPR, Params: raw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func reviewerStatuses(res PRReviewResult) []dc.ReviewerStatus {
+	out := make([]dc.ReviewerStatus, 0, len(res.ReviewRecord.Reviewers))
+	for _, r := range res.ReviewRecord.Reviewers {
+		out = append(out, r.Status)
+	}
+	return out
+}
+
+// A reviewer whose answer could not be read examined nothing anybody can use,
+// and it used to be counted as completed with zero findings: two unreadable
+// answers made an OK review that found nothing.
+func TestPRReviewUnreadableAnswerIsAFailedReviewerNotACleanOne(t *testing.T) {
+	root, base, head, _ := makeTestGitRepo(t)
+	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+		if idx == 0 {
+			return "I looked at the diff and it seems fine overall."
+		}
+		return `{"summary":"ok","findings":[]}`
+	})
+	res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+	st := reviewerStatuses(res)
+	if len(st) != 2 || st[0] != dc.ReviewerFailed || st[1] != dc.ReviewerCompleted {
+		t.Fatalf("statuses = %v, want [failed completed]", st)
+	}
+	if res.OK {
+		t.Fatal("a review with one readable reviewer of the two required reported OK")
+	}
+	if !strings.Contains(res.ReviewRecord.Reviewers[0].Error, "not the JSON") {
+		t.Fatalf("failed reviewer carries no reason: %+v", res.ReviewRecord.Reviewers[0])
+	}
+}
+
+// A reply cut off at max_tokens is a partial list of findings. It parsed when
+// the cut happened to land after a closing brace, and was then reported as a
+// complete review.
+func TestPRReviewAnswerCutOffAtMaxTokensIsAFailedReviewer(t *testing.T) {
+	root, base, head, _ := makeTestGitRepo(t)
+	mod := moduleAnswering(t, func(idx int) string {
+		if idx == 1 {
+			return "max_tokens"
+		}
+		return "end_turn"
+	}, func(int) string { return `{"summary":"ok","findings":[]}` })
+	res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+	st := reviewerStatuses(res)
+	if len(st) != 2 || st[1] != dc.ReviewerFailed {
+		t.Fatalf("statuses = %v, want the second reviewer failed", st)
+	}
+	if res.OK {
+		t.Fatal("a review whose reviewer was cut off reported OK")
+	}
+	if !strings.Contains(res.ReviewRecord.Reviewers[1].Error, "max_tokens") {
+		t.Fatalf("failed reviewer does not name the cut-off: %+v", res.ReviewRecord.Reviewers[1])
+	}
+}
+
+// With no dcverify configured, nothing checked the patch, so it must not be
+// reported as verified.
+func TestPRReviewAutoFixWithoutAVerifierIsNotVerified(t *testing.T) {
+	root, base, head, _ := makeTestGitRepo(t)
+	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+		if idx < 2 {
+			return `{"summary":"Found bug","findings":[{"id":"bug-1","severity":"major","path":"a.go","line":3,"summary":"Return 42 instead of 10"}]}`
+		}
+		return "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package main\n \n-func A() int { return 10 }\n+func A() int { return 42 }\n"
+	})
+	res := reviewOutcome(t, mod, PRReviewParams{
+		CheckoutPath: root, BaseSHA: base, HeadSHA: head,
+		AutoFix: &PRReviewAutoFixConfig{Enabled: true},
+	})
+	if res.AutoFix == nil {
+		t.Fatal("auto-fix result missing")
+	}
+	if res.AutoFix.Verified {
+		t.Fatalf("an unchecked patch was reported verified: %+v", res.AutoFix)
+	}
+	if !strings.Contains(res.AutoFix.SkippedReason, "dcverify") {
+		t.Fatalf("skip reason does not say no verifier ran: %q", res.AutoFix.SkippedReason)
+	}
+}
+
+// The isolation probe used to check the request it had built two lines
+// earlier, so it could not fail. It now checks what reached the provider.
+func TestPRReviewIsolationProbeJudgesWhatReachedTheProvider(t *testing.T) {
+	clean := []llm.Request{
+		{Messages: make([]llm.Message, 1), NoToolCalls: true},
+		{Messages: make([]llm.Message, 1), NoToolCalls: true},
+	}
+	if ok, why := isolationHeld(clean, 2); !ok {
+		t.Fatalf("clean requests failed isolation: %s", why)
+	}
+	cases := map[string][]llm.Request{
+		"shared history": {clean[0], {Messages: make([]llm.Message, 3), NoToolCalls: true}},
+		"tools offered":  {clean[0], {Messages: make([]llm.Message, 1), Tools: make([]llm.ToolSchema, 1), NoToolCalls: true}},
+		"tool calls on":  {clean[0], {Messages: make([]llm.Message, 1)}},
+		"call missing":   {clean[0]},
+	}
+	for name, reqs := range cases {
+		if ok, _ := isolationHeld(reqs, 2); ok {
+			t.Errorf("%s: isolation reported held", name)
+		}
+	}
+}

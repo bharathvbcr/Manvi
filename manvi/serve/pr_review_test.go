@@ -122,6 +122,13 @@ type recordedBedrockCall struct {
 
 func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
 	t.Helper()
+	return startFakeBedrockStopping(t, func(int) string { return "end_turn" }, responder)
+}
+
+// startFakeBedrockStopping is startFakeBedrock with the stop reason of each
+// call chosen by the test, so a reply cut off at max_tokens can be served.
+func startFakeBedrockStopping(t *testing.T, stop func(callIdx int) string, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
+	t.Helper()
 	var mu sync.Mutex
 	var calls []recordedBedrockCall
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -142,7 +149,7 @@ func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBed
 		frames := [][]byte{
 			encodeConverseFrame(t, "messageStart", []byte(`{"role":"assistant"}`)),
 			encodeConverseFrame(t, "contentBlockDelta", textDelta),
-			encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"end_turn"}`)),
+			encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"`+stop(idx)+`"}`)),
 			encodeConverseFrame(t, "metadata", []byte(`{"usage":{"inputTokens":150,"outputTokens":60},"serviceTier":{"type":"flex"}}`)),
 		}
 		for _, f := range frames {
