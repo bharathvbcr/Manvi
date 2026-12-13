@@ -96,6 +96,15 @@ type Scrollback struct {
 	StackWork bool
 	// expandedCapsules records capsule start indices opened by the operator.
 	expandedCapsules map[int]bool
+	// capsules caches stateful workCapsule aggregates keyed by work-run start
+	// index so Append/settleLast update them in O(1) instead of rescanning.
+	capsules map[int]*workCapsule
+	// activeCapsule points to the open work capsule at the tail of entries,
+	// or nil when the newest entry is not a workEntry.
+	activeCapsule *workCapsule
+	// capsuleLen tracks len(entries) at the last capsule update so tests that
+	// mutate s.entries directly fall back cleanly without stale state.
+	capsuleLen int
 	// sel holds an active cell-level mouse drag selection in layout-row space.
 	sel TextSelection
 	// hoverEntry is the entry currently under the mouse pointer, or -1.
@@ -244,7 +253,17 @@ func (s *Scrollback) Append(ev ui.Event) {
 				last.Foldable = strings.Contains(ev.Text, "\n") || last.Body.Len() > 200
 			}
 			last.Invalidate()
-			s.changed(len(s.entries) - 1)
+			skipChanged := false
+			if ev.Kind == ui.KindReasoning && s.capsuleLen == len(s.entries) && s.activeCapsule != nil {
+				s.activeCapsule.updateTimestamp(last, ev.At)
+				if s.StackWork && last.live && !isEntryPinned(last) &&
+					s.activeCapsule.visible >= 2 && !s.expandedCapsules[s.activeCapsule.start] {
+					skipChanged = true
+				}
+			}
+			if !skipChanged {
+				s.changed(len(s.entries) - 1)
+			}
 			s.enforceBounds()
 			return
 		}
@@ -258,6 +277,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 	}
 	e.Foldable = foldable(ev)
 	e.operator = ev.Kind == ui.KindToolStart && strings.HasPrefix(ev.Tool, "/")
+	pairedAt := -1
 	switch ev.Kind {
 	case ui.KindNotice, ui.KindReport:
 		// A notice opens with its evidence folded: four rows of generation
@@ -281,6 +301,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 		n := len(s.entries)
 		at := s.matchCall(ev)
 		if at >= 0 {
+			pairedAt = at
 			call := s.entries[at]
 			call.result = e
 			e.call = call
@@ -323,6 +344,21 @@ func (s *Scrollback) Append(ev ui.Event) {
 	s.entries = append(s.entries, e)
 	if ev.Kind == ui.KindToolStart {
 		s.trackOpenCall(idx, ev)
+	}
+	if s.capsuleLen != idx {
+		s.rebuildCapsules()
+	} else {
+		if pairedAt >= 0 {
+			if callCap := s.capsuleContaining(pairedAt); callCap != nil {
+				callCap.onToolResult(s.entries, pairedAt, e)
+			}
+		}
+		if workEntry(e) {
+			s.appendCapsuleEntry(idx, e)
+		} else {
+			s.activeCapsule = nil
+		}
+		s.capsuleLen = len(s.entries)
 	}
 	s.bytes += entryBytes(e)
 	s.enforceBounds()
@@ -416,6 +452,32 @@ func (s *Scrollback) enforceBounds() {
 		}
 		s.expandedCapsules = shifted
 	}
+	if len(s.capsules) > 0 {
+		shifted := make(map[int]*workCapsule, len(s.capsules))
+		var nextActive *workCapsule
+		for _, cap := range s.capsules {
+			if cap.end <= drop {
+				continue
+			}
+			if cap.start < drop {
+				rebuilt := buildWorkCapsule(s.entries, 0, cap.end-drop)
+				rc := &rebuilt
+				shifted[0] = rc
+				if s.activeCapsule == cap {
+					nextActive = rc
+				}
+				continue
+			}
+			cap.shift(drop)
+			shifted[cap.start] = cap
+			if s.activeCapsule == cap {
+				nextActive = cap
+			}
+		}
+		s.capsules = shifted
+		s.activeCapsule = nextActive
+	}
+	s.capsuleLen = len(s.entries)
 	if len(s.matches) > 0 {
 		kept := s.matches[:0]
 		pruned := 0
@@ -471,8 +533,75 @@ func (s *Scrollback) enforceBounds() {
 // changed how it is drawn.
 func (s *Scrollback) settleLast() {
 	if n := len(s.entries); n > 0 && s.entries[n-1].settle() {
+		if s.capsuleLen == n && s.activeCapsule != nil {
+			s.activeCapsule.onSettle(s.entries, n-1)
+		}
 		s.changed(n - 1)
 	}
+}
+
+func (s *Scrollback) appendCapsuleEntry(idx int, e *Entry) {
+	if s.capsules == nil {
+		s.capsules = map[int]*workCapsule{}
+	}
+	if s.activeCapsule == nil {
+		c := newWorkCapsule(idx)
+		s.capsules[idx] = c
+		s.activeCapsule = c
+	}
+	s.activeCapsule.addEntry(idx, e)
+}
+
+func (s *Scrollback) capsuleContaining(idx int) *workCapsule {
+	if idx < 0 || idx >= len(s.entries) || !workEntry(s.entries[idx]) {
+		return nil
+	}
+	if s.activeCapsule != nil && idx >= s.activeCapsule.start && idx < s.activeCapsule.end {
+		return s.activeCapsule
+	}
+	start := idx
+	for start > 0 && workEntry(s.entries[start-1]) {
+		start--
+	}
+	return s.capsules[start]
+}
+
+func (s *Scrollback) rebuildCapsules() {
+	s.capsules = nil
+	s.activeCapsule = nil
+	for i := 0; i < len(s.entries); i++ {
+		if !workEntry(s.entries[i]) {
+			continue
+		}
+		end := i + 1
+		for end < len(s.entries) && workEntry(s.entries[end]) {
+			end++
+		}
+		if s.capsules == nil {
+			s.capsules = map[int]*workCapsule{}
+		}
+		rebuilt := buildWorkCapsule(s.entries, i, end)
+		c := &rebuilt
+		s.capsules[i] = c
+		if end == len(s.entries) {
+			s.activeCapsule = c
+		}
+		i = end - 1
+	}
+	s.capsuleLen = len(s.entries)
+}
+
+func (s *Scrollback) capsuleAt(start int) (workCapsule, int) {
+	if s.capsuleLen == len(s.entries) {
+		if c, ok := s.capsules[start]; ok && c != nil && c.start == start && c.end > start && c.end <= len(s.entries) {
+			return *c, c.end
+		}
+	}
+	end := start + 1
+	for end < len(s.entries) && workEntry(s.entries[end]) {
+		end++
+	}
+	return buildWorkCapsule(s.entries, start, end), end
 }
 
 func (s *Scrollback) trackOpenCall(idx int, ev ui.Event) {
@@ -717,12 +846,8 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 		}
 		for i := slot.valid; i < len(s.entries); i++ {
 			if s.StackWork && workEntry(s.entries[i]) {
-				end := i + 1
-				for end < len(s.entries) && workEntry(s.entries[end]) {
-					end++
-				}
-				cap := buildWorkCapsule(s.entries, i, end)
-				if cap.visibleCount(s.entries) >= 2 {
+				cap, end := s.capsuleAt(i)
+				if cap.visible >= 2 {
 					if above >= 0 && gapBefore(s.entries[above], s.entries[i]) && !blankTail(out) {
 						out = append(out, rowRef{entry: i, gap: true, capsuleStart: -1})
 					}

@@ -38,6 +38,14 @@ type workCapsule struct {
 	// pinned holds indices of entries whose status must remain visible even
 	// when the capsule is collapsed (blocks, failures, grants, degraded, warns).
 	pinned []int
+
+	// Incremental bookkeeping maintained by Scrollback so updates cost O(1)
+	// per event instead of rescanning the entire run.
+	visible     int
+	firstAt     time.Time
+	lastAt      time.Time
+	subSeen     map[string]bool
+	openRunning []int
 }
 
 func isSafetyPinnedStatus(st StatusKind) bool {
@@ -95,61 +103,183 @@ func isSlashCommand(e *Entry) bool {
 // buildWorkCapsule inspects entries[start:end] and computes its summary stats
 // and safety-pinned rows.
 func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
-	cap := workCapsule{start: start, end: end}
-	var firstAt, lastAt time.Time
-	subSeen := map[string]bool{}
-
+	cap := newWorkCapsule(start)
 	for i := start; i < end; i++ {
-		e := entries[i]
-		ev := e.Event
-		if !ev.At.IsZero() {
-			if firstAt.IsZero() || ev.At.Before(firstAt) {
-				firstAt = ev.At
-			}
-			t := e.until
-			if t.IsZero() {
-				t = ev.At
-			}
-			if t.After(lastAt) {
-				lastAt = t
-			}
-		}
-		if ev.Agent != "" && !subSeen[ev.Agent] {
-			subSeen[ev.Agent] = true
-			cap.subagents = append(cap.subagents, ev.Agent)
-		}
+		cap.addEntry(i, entries[i])
+	}
+	return *cap
+}
 
-		// Pin any entry with a non-routine safety/error outcome or resolved
-		// approval decision so collapsing can never hide a block, failure,
-		// grant, demotion, unrun check, or approval verdict.
-		if isEntryPinned(e) {
-			cap.pinned = append(cap.pinned, i)
-		}
+func newWorkCapsule(start int) *workCapsule {
+	return &workCapsule{
+		start: start,
+		end:   start,
+	}
+}
 
-		switch ev.Kind {
-		case ui.KindReasoning:
-			cap.thoughts++
-			if e.live {
-				cap.running = true
-				cap.runningLabel = "Thinking"
-			}
-		case ui.KindToolStart:
-			if e.result == nil {
-				cap.running = true
-				cap.runningLabel = doingPhrase(ev)
-			}
-			cap.countTool(ev, e.result != nil && !e.result.Event.IsError)
-		case ui.KindToolResult:
-			// Unpaired tool result (no paired ToolStart).
-			if e.call == nil && !e.under {
-				cap.other++
-			}
+func (c *workCapsule) addEntry(idx int, e *Entry) {
+	if idx >= c.end {
+		c.end = idx + 1
+	}
+	ev := e.Event
+	if !e.absorbed {
+		c.visible++
+	}
+	c.recordTimestamps(e)
+	if ev.Agent != "" {
+		if c.subSeen == nil {
+			c.subSeen = map[string]bool{}
+		}
+		if !c.subSeen[ev.Agent] {
+			c.subSeen[ev.Agent] = true
+			c.subagents = append(c.subagents, ev.Agent)
 		}
 	}
-	if !firstAt.IsZero() && lastAt.After(firstAt) {
-		cap.duration = lastAt.Sub(firstAt)
+
+	// Pin any entry with a non-routine safety/error outcome or resolved
+	// approval decision so collapsing can never hide a block, failure,
+	// grant, demotion, unrun check, or approval verdict.
+	if isEntryPinned(e) {
+		c.pinned = append(c.pinned, idx)
 	}
-	return cap
+
+	switch ev.Kind {
+	case ui.KindReasoning:
+		c.thoughts++
+		if e.live {
+			c.openRunning = append(c.openRunning, idx)
+			c.running = true
+			c.runningLabel = "Thinking"
+		}
+	case ui.KindToolStart:
+		if e.result == nil {
+			c.openRunning = append(c.openRunning, idx)
+			c.running = true
+			c.runningLabel = doingPhrase(ev)
+		}
+		c.countTool(ev, e.result != nil && !e.result.Event.IsError)
+	case ui.KindToolResult:
+		// Unpaired tool result (no paired ToolStart).
+		if e.call == nil && !e.under {
+			c.other++
+		}
+	}
+}
+
+func (c *workCapsule) recordTimestamps(e *Entry) {
+	ev := e.Event
+	if ev.At.IsZero() {
+		return
+	}
+	if c.firstAt.IsZero() || ev.At.Before(c.firstAt) {
+		c.firstAt = ev.At
+	}
+	t := e.until
+	if t.IsZero() {
+		t = ev.At
+	}
+	if t.After(c.lastAt) {
+		c.lastAt = t
+	}
+	if !c.firstAt.IsZero() && c.lastAt.After(c.firstAt) {
+		c.duration = c.lastAt.Sub(c.firstAt)
+	}
+}
+
+func (c *workCapsule) updateTimestamp(e *Entry, at time.Time) {
+	if e == nil || e.Event.At.IsZero() || at.IsZero() {
+		return
+	}
+	if at.After(c.lastAt) {
+		c.lastAt = at
+		if !c.firstAt.IsZero() && c.lastAt.After(c.firstAt) {
+			c.duration = c.lastAt.Sub(c.firstAt)
+		}
+	}
+}
+
+func (c *workCapsule) onToolResult(entries []*Entry, callIdx int, res *Entry) {
+	if callIdx < c.start || callIdx >= c.end || callIdx >= len(entries) {
+		return
+	}
+	call := entries[callIdx]
+	if res != nil && !res.Event.IsError {
+		c.addEditSize(call.Event)
+	}
+	c.removeRunning(entries, callIdx)
+	if call.absorbed {
+		c.visible--
+		c.removePinned(callIdx)
+	}
+}
+
+func (c *workCapsule) onSettle(entries []*Entry, idx int) {
+	c.removeRunning(entries, idx)
+}
+
+func (c *workCapsule) removeRunning(entries []*Entry, idx int) {
+	removed := false
+	for i := len(c.openRunning) - 1; i >= 0; i-- {
+		if c.openRunning[i] == idx {
+			c.openRunning = append(c.openRunning[:i], c.openRunning[i+1:]...)
+			removed = true
+			break
+		}
+	}
+	if !removed {
+		return
+	}
+	if len(c.openRunning) == 0 {
+		c.running = false
+		c.runningLabel = ""
+		return
+	}
+	last := entries[c.openRunning[len(c.openRunning)-1]]
+	c.running = true
+	if last.Event.Kind == ui.KindReasoning {
+		c.runningLabel = "Thinking"
+	} else {
+		c.runningLabel = doingPhrase(last.Event)
+	}
+}
+
+func (c *workCapsule) removePinned(idx int) {
+	for i := len(c.pinned) - 1; i >= 0; i-- {
+		if c.pinned[i] == idx {
+			c.pinned = append(c.pinned[:i], c.pinned[i+1:]...)
+			return
+		}
+	}
+}
+
+func (c *workCapsule) shift(drop int) {
+	c.start -= drop
+	c.end -= drop
+	for i := range c.pinned {
+		c.pinned[i] -= drop
+	}
+	for i := range c.openRunning {
+		c.openRunning[i] -= drop
+	}
+}
+
+func (c *workCapsule) addEditSize(ev ui.Event) {
+	name := strings.TrimPrefix(ev.Tool, toolPrefix)
+	if name != "patch_file" && name != "write_file" {
+		return
+	}
+	fields := callArgs(ev)
+	switch name {
+	case "patch_file":
+		if a, r, ok := editSize(fields); ok {
+			c.added += a
+			c.removed += r
+		}
+	case "write_file":
+		if content, _ := fields["content"].(string); content != "" {
+			c.added += strings.Count(strings.TrimRight(content, "\n"), "\n") + 1
+		}
+	}
 }
 
 func (c *workCapsule) countTool(ev ui.Event, succeeded bool) {
@@ -160,18 +290,7 @@ func (c *workCapsule) countTool(ev ui.Event, succeeded bool) {
 	case "patch_file", "write_file", "delete_file":
 		c.edits++
 		if succeeded {
-			fields := callArgs(ev)
-			switch name {
-			case "patch_file":
-				if a, r, ok := editSize(fields); ok {
-					c.added += a
-					c.removed += r
-				}
-			case "write_file":
-				if content, _ := fields["content"].(string); content != "" {
-					c.added += strings.Count(strings.TrimRight(content, "\n"), "\n") + 1
-				}
-			}
+			c.addEditSize(ev)
 		}
 	case "exec_command":
 		c.runs++
