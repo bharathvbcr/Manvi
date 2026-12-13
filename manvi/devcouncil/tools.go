@@ -504,6 +504,7 @@ func (r *Registry) Tools() []tools.Tool {
 			DynamicOnly: true,
 			Handler:     r.activateTools,
 		},
+		tools.CallTool(),
 		{
 			Schema: schema("devcouncil_spawn_subagents",
 				"Legacy: prefer "+canonicalInvokeSubagentTool+" for role-based subagent dispatch. "+
@@ -949,6 +950,7 @@ func (r *Registry) activateTools(ctx context.Context, call tools.Call) tools.Res
 	}
 	return ok(map[string]any{
 		"activated":    activated,
+		"schemas":      reg.SchemasFor(activated),
 		"active_count": len(reg.ActiveSchemas()),
 		"status":       "tools successfully loaded into active context",
 	})

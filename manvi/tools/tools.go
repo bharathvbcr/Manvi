@@ -1041,6 +1041,60 @@ func (r *Registry) CoreReadOnlySchemas() []llm.ToolSchema {
 	return r.coreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly && t.ReadOnly })
 }
 
+// BootstrapSchemas returns active non-extended (bootstrap) schemas in sorted
+// name order. On local dynamic sessions, freezing request.Tools to this set
+// keeps the wire tool prefix byte-identical even as extended tools are
+// activated mid-session.
+func (r *Registry) BootstrapSchemas() []llm.ToolSchema {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.dynamicMode {
+		return r.schemasLocked(func(t Tool) bool { return !t.DynamicOnly })
+	}
+	return r.bootstrapSchemasLocked(func(Tool) bool { return true })
+}
+
+// BootstrapReadOnlySchemas returns active read-only non-extended schemas in
+// sorted name order.
+func (r *Registry) BootstrapReadOnlySchemas() []llm.ToolSchema {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.dynamicMode {
+		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly && !t.DynamicOnly })
+	}
+	return r.bootstrapSchemasLocked(func(t Tool) bool { return t.ReadOnly })
+}
+
+func (r *Registry) bootstrapSchemasLocked(filter func(Tool) bool) []llm.ToolSchema {
+	var bootstrap []llm.ToolSchema
+	for name, active := range r.active {
+		if !active {
+			continue
+		}
+		t, ok := r.tools[name]
+		if !ok || t.Extended || !r.allowInProfileLocked(t) || !filter(t) {
+			continue
+		}
+		bootstrap = append(bootstrap, t.Schema)
+	}
+	sort.Slice(bootstrap, func(i, j int) bool { return bootstrap[i].Name < bootstrap[j].Name })
+	return bootstrap
+}
+
+// SchemasFor returns the registered ToolSchema for each name in names,
+// preserving the caller's order and skipping unknown names.
+func (r *Registry) SchemasFor(names []string) []llm.ToolSchema {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]llm.ToolSchema, 0, len(names))
+	for _, name := range names {
+		if t, ok := r.tools[name]; ok {
+			out = append(out, t.Schema)
+		}
+	}
+	return out
+}
+
 // ActiveSchemas returns schemas of all active tools when dynamic mode is on
 // (bootstrap tools first in sorted order, followed by dynamically activated
 // tools in activation order for prompt-cache prefix stability), or all offered
@@ -1862,13 +1916,39 @@ func (r *Registry) Batchable(name string) bool {
 	return ok && t.Batchable
 }
 
-// SearchToolName and ActivateToolName are the discovery tools a model calls to
-// search and activate extended tools in dynamic mode. The inactive-tool message
-// names ActivateToolName, so the names have one owner here.
+// SearchToolName, ActivateToolName, and CallToolName are the dynamic-mode tools
+// a model calls to discover, activate, and invoke extended tools without
+// mutating the top-level tool prefix. The inactive-tool message names
+// ActivateToolName, so the names have one owner here.
 const (
 	SearchToolName   = "devcouncil_search_tools"
 	ActivateToolName = "devcouncil_activate_tools"
+	CallToolName     = "devcouncil_call_tool"
 )
+
+// CallTool is the core proxy tool's registration. In dynamic mode on local
+// models, activated tool schemas are returned in devcouncil_activate_tools's
+// append-only tool result and invoked through devcouncil_call_tool so the wire
+// request.Tools slice stays byte-identical for the whole session. The agent
+// loop runs it itself (see agent/proxy.go); the registered handler only refuses
+// if reached without a loop.
+func CallTool() Tool {
+	return Tool{
+		Schema: llm.ToolSchema{
+			Name: CallToolName,
+			Description: "Invoke an active tool by exact name with its JSON arguments object. " +
+				"Use this to call tools activated via " + ActivateToolName + ".",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","description":"exact name of the active tool to invoke"},"arguments":{"description":"the tool's arguments as a JSON object; a JSON-encoded object string is unwrapped once"}},"required":["name"],"additionalProperties":false}`),
+		},
+		Group:       GroupCore,
+		ReadOnly:    true,
+		Discovery:   true,
+		DynamicOnly: true,
+		Handler: func(context.Context, Call) Result {
+			return Errorf("%s is run by the agent loop and was reached without one, so nothing ran", CallToolName)
+		},
+	}
+}
 
 func inactiveMessage(tool Tool) string {
 	return fmt.Sprintf("tool %q (group %q) is registered but not currently active in context; call %s with {\"tools\": [%q]} to activate it",

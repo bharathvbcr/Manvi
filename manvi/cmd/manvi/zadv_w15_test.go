@@ -379,12 +379,13 @@ func TestAdvW15ManviToolsCountMatchesTheDocs(t *testing.T) {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
 	text := out.String()
-	// 57 after devcouncil_script was removed and devcouncil_debate moved to the on-demand
-	// structured-debate skill, with the four devcouncil_pr_* tools and devcouncil_code_extended
-	// in (58 with devcouncil_load_skill); docs/TOOLS_REFERENCE.md says the same, and
+	// 58 after devcouncil_script was removed, devcouncil_debate moved to the on-demand
+	// structured-debate skill, devcouncil_pr_* and devcouncil_code_extended were added,
+	// and devcouncil_call_tool was added (59 with devcouncil_load_skill);
+	// docs/TOOLS_REFERENCE.md says the same, and
 	// TestToolsReferenceCategoryTableSumsToRegistry holds the two together.
-	if !strings.Contains(text, "\n57 tools, all native") {
-		t.Errorf("manvi tools in a skill-less repository does not end with 57 tools:\n%s", text[max(0, len(text)-200):])
+	if !strings.Contains(text, "\n58 tools, all native") {
+		t.Errorf("manvi tools in a skill-less repository does not end with 58 tools:\n%s", text[max(0, len(text)-200):])
 	}
 	board := 0
 	for _, line := range strings.Split(text, "\n") {

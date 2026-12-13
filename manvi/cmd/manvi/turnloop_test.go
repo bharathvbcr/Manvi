@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -416,7 +417,7 @@ func turnRegistry(s *tuiSession) *tools.Registry {
 func discoveryToolCount(r *tools.Registry) int {
 	n := 0
 	for _, s := range r.Schemas() {
-		if s.Name == tools.SearchToolName || s.Name == tools.ActivateToolName {
+		if s.Name == tools.SearchToolName || s.Name == tools.ActivateToolName || s.Name == tools.CallToolName {
 			n++
 		}
 	}
@@ -486,8 +487,25 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 			t.Fatalf("turn 2: expected %q to stay active, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
 		}
 		reqs = p.Requests()
-		if !hasToolSchema(reqs[1].Tools, extTool) {
-			t.Fatalf("turn 2: expected activated tool %q in offered schemas", extTool)
+		if !hasToolSchema(turnRegistry(s).ActiveSchemas(), extTool) {
+			t.Fatalf("turn 2: expected activated tool %q to stay active in turn registry", extTool)
+		}
+		if hasToolSchema(reqs[1].Tools, extTool) {
+			t.Fatalf("turn 2: local wire request.Tools mutated to include extended tool %q", extTool)
+		}
+		if !hasToolSchema(reqs[1].Tools, tools.CallToolName) {
+			t.Fatalf("turn 2: local wire request.Tools missing proxy tool %q", tools.CallToolName)
+		}
+		turn1Tools, err := json.Marshal(reqs[0].Tools)
+		if err != nil {
+			t.Fatalf("marshal turn 1 tools: %v", err)
+		}
+		turn2Tools, err := json.Marshal(reqs[1].Tools)
+		if err != nil {
+			t.Fatalf("marshal turn 2 tools: %v", err)
+		}
+		if string(turn1Tools) != string(turn2Tools) {
+			t.Fatalf("turn 2: local wire request.Tools changed across turns")
 		}
 
 		// Turn 3: disabling llm.local.dynamic_tools turns dynamic mode off and restores all schemas.
@@ -571,8 +589,11 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		if !slices.Contains(turnRegistry(s).ActiveGroups(), tools.GroupArtifact) {
 			t.Fatalf("turn 2: expected %q to stay active, got %v", tools.GroupArtifact, turnRegistry(s).ActiveGroups())
 		}
-		if !hasToolSchema(localProv.Requests()[1].Tools, extTool) {
-			t.Fatalf("turn 2: expected %q in offered schemas", extTool)
+		if !hasToolSchema(turnRegistry(s).ActiveSchemas(), extTool) {
+			t.Fatalf("turn 2: expected %q to stay active in turn registry", extTool)
+		}
+		if hasToolSchema(localProv.Requests()[1].Tools, extTool) {
+			t.Fatalf("turn 2: local wire request.Tools mutated to include %q", extTool)
 		}
 
 		// Turn 3: switch provider to anthropic -> dynamic mode turns off and all schemas are offered.
@@ -622,8 +643,11 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 		if len(localReqs) != 3 {
 			t.Fatalf("turn 4: got %d local requests, want 3", len(localReqs))
 		}
-		if !hasToolSchema(localReqs[2].Tools, extTool) {
-			t.Fatalf("turn 4: expected previously activated tool %q in offered schemas", extTool)
+		if !hasToolSchema(turnRegistry(s).ActiveSchemas(), extTool) {
+			t.Fatalf("turn 4: expected previously activated tool %q to stay active in turn registry", extTool)
+		}
+		if hasToolSchema(localReqs[2].Tools, extTool) {
+			t.Fatalf("turn 4: local wire request.Tools mutated to include %q", extTool)
 		}
 		if len(localReqs[2].Tools) >= allCount {
 			t.Fatalf("turn 4: expected narrowed dynamic schemas (< %d), got %d", allCount, len(localReqs[2].Tools))

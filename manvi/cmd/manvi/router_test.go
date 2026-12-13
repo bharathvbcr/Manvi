@@ -230,7 +230,7 @@ func TestDynamicToolsPromptTellsTheModelHowToLoadMore(t *testing.T) {
 	if len(faults) != 0 {
 		t.Fatalf("%v", faults)
 	}
-	for _, want := range []string{"devcouncil_search_tools", "devcouncil_activate_tools", "working set"} {
+	for _, want := range []string{"devcouncil_search_tools", "devcouncil_activate_tools", "devcouncil_call_tool", "working set"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("dynamic prompt does not mention %q", want)
 		}

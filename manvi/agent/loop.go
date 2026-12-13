@@ -32,6 +32,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -463,6 +464,9 @@ type Loop struct {
 	// wire is the conversation's wire frame as the turn settled it, empty on a
 	// provider whose thinking is not bound to the history. See wireframe.go.
 	wire session.WireState
+	// localWireTools caches the immutable bootstrap tools sent on the wire for
+	// local dynamic sessions so request.Tools never mutates mid-turn.
+	localWireTools []llm.ToolSchema
 	// sessionID and repoPath attribute live spend records and scope per-session
 	// circuit breakers.
 	sessionID   string
@@ -997,6 +1001,27 @@ func (l *Loop) schemas() []llm.ToolSchema {
 		}
 	}
 	return l.declarableSchemas()
+}
+
+// wireTools returns the tool schemas to place on request.Tools. On local
+// dynamic sessions with the proxy tool registered, this stays frozen to the
+// immutable bootstrap working set so activating extended tools never mutates
+// the wire tools prefix or invalidates the server KV cache.
+func (l *Loop) wireTools() []llm.ToolSchema {
+	if !l.freezesLocalDynamicTools() {
+		return l.schemas()
+	}
+	if l.localWireTools != nil {
+		return slices.Clone(l.localWireTools)
+	}
+	var frozen []llm.ToolSchema
+	if l.cfg.ReadOnly {
+		frozen = l.tools.BootstrapReadOnlySchemas()
+	} else {
+		frozen = l.tools.BootstrapSchemas()
+	}
+	l.localWireTools = frozen
+	return slices.Clone(frozen)
 }
 
 // declarableSchemas returns every tool schema this loop's filters permit,
@@ -1913,6 +1938,16 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 			return l.runBatch(ctx, out, tally, call)
 		})
 
+	case call.Name == tools.CallToolName:
+		// Dispatched here, not in a handler, for the same reason as batch:
+		// the target tool must pass Loop.allows, repeat tracking, accounting,
+		// and policy audit recording identically to a direct call. See proxy.go.
+		result = l.tools.RunWith(ctx, tools.Call{
+			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
+		}, func(ctx context.Context, call tools.Call) tools.Result {
+			return l.runProxy(ctx, out, tally, call)
+		})
+
 	default:
 		callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
 		result = l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
@@ -2461,7 +2496,7 @@ func (l *Loop) step(ctx context.Context, messages []llm.Message) (llm.Response, 
 // assembleRequest builds the request one step sends, shaped by the llm/request
 // waterfall and checked before anything goes on the wire.
 func (l *Loop) assembleRequest(ctx context.Context, messages []llm.Message) (llm.Request, error) {
-	schemas := l.schemas()
+	schemas := l.wireTools()
 	if l.wire.Frame == nil {
 		// A request assembled outside a turn (Run settles the frame first).
 		if err := l.settleFrame(); err != nil {
@@ -2569,7 +2604,7 @@ func (l *Loop) openingEffort() string { return l.cfg.Effort }
 // prompt and tool set would size a request nobody sends. It does not predict the
 // mid-conversation notice a differing prompt appends.
 func (l *Loop) Draft(user llm.Message) llm.Request {
-	request := l.newRequest([]llm.Message{user}, l.schemas(), l.openingEffort())
+	request := l.newRequest([]llm.Message{user}, l.wireTools(), l.openingEffort())
 	if system, tools, ok := l.draftFrame(); ok {
 		request.System, request.Tools = system, tools
 	}

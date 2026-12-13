@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // The wire frame: what a conversation sends as `system` and `tools`.
@@ -215,13 +217,29 @@ func (l *Loop) frozenFrame() *session.FrameData {
 	return l.wire.Frame
 }
 
+// freezesLocalDynamicTools reports whether this Loop keeps the wire `tools`
+// array frozen to the immutable bootstrap working set on local dynamic
+// sessions. Mutating request.Tools mid-session invalidates a local server's
+// KV cache; instead, devcouncil_activate_tools returns newly activated schemas
+// in append-only tool results and the model invokes them through
+// devcouncil_call_tool.
+func (l *Loop) freezesLocalDynamicTools() bool {
+	if l.freezes() || l.cfg.ChatOnly || l.cfg.CoreToolsOnly || l.tools == nil || !l.tools.IsDynamic() {
+		return false
+	}
+	if l.cfg.Provider == nil || l.cfg.Provider.Name() != local.Name {
+		return false
+	}
+	return l.tools.Has(tools.CallToolName)
+}
+
 // wireSchemas is the tool set the request will carry, which is what server-side
 // clearing and the size estimate must be asked about.
 func (l *Loop) wireSchemas() []llm.ToolSchema {
 	if f := l.frozenFrame(); f != nil {
 		return f.Tools
 	}
-	return l.schemas()
+	return l.wireTools()
 }
 
 // declares reports whether name is in the conversation's declared tool set. A

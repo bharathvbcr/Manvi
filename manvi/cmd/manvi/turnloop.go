@@ -349,7 +349,8 @@ func buildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, pre
 		sub := base.Subset(func(t tools.Tool) bool {
 			return !t.Extended &&
 				t.Schema.Name != tools.SearchToolName &&
-				t.Schema.Name != tools.ActivateToolName
+				t.Schema.Name != tools.ActivateToolName &&
+				t.Schema.Name != tools.CallToolName
 		})
 		sub.SetDynamicMode(false)
 		return turnSurface{tools: sub, dynamic: false}

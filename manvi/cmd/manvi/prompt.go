@@ -385,8 +385,9 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 		// the registry whenever this is on, and a model that does not know the
 		// rest can be fetched reaches for the nearest listed tool instead of
 		// the right one.
+		useProxy := opts.Provider == local.Name
 		r.Vary("tool-discovery", 46, true, func(prompt.RouterConfig) string {
-			return toolDiscoverySection()
+			return toolDiscoverySection(useProxy)
 		})
 	}
 	r.Vary("working-method", 50, false,
@@ -674,13 +675,20 @@ func toolContractSection(dynamic, codeMap bool) string {
 // It is the other half of dynamic loading. Narrowing the set without it does
 // not make a model ask for what is missing; it makes it answer with what is
 // present, which is how "which task next?" gets answered by list_dir.
-func toolDiscoverySection() string {
+func toolDiscoverySection(useProxy bool) string {
+	activate := "  - devcouncil_activate_tools loads them by name or by group — git, task, nav, subagent,\n" +
+		"    artifact, mcp — and they are callable from the next step onward.\n"
+	if useProxy {
+		activate = "  - devcouncil_activate_tools loads them by name or by group — git, task, nav, subagent,\n" +
+			"    artifact, mcp — and returns their full JSON parameter schemas in the tool result.\n" +
+			"  - Invoke activated tools through " + tools.CallToolName + " with {\"name\": \"<tool>\", \"arguments\": {...}}.\n" +
+			"    Call core listed tools directly without " + tools.CallToolName + ".\n"
+	}
 	return "Loading more tools:\n" +
 		"  - The listed tools are a working set. Task lifecycle, code-graph navigation,\n" +
 		"    sub-agents, artifacts and MCP tools exist but are not loaded yet.\n" +
 		"  - devcouncil_search_tools finds them by keyword or group and costs no context.\n" +
-		"  - devcouncil_activate_tools loads them by name or by group — git, task, nav, subagent,\n" +
-		"    artifact, mcp — and they are callable from the next step onward.\n" +
+		activate +
 		"  - When no listed tool does what the step needs, search and activate. Do not\n" +
 		"    substitute the closest listed tool, and do not report the work impossible."
 }

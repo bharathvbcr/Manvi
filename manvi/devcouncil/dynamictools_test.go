@@ -19,9 +19,9 @@ func TestActivatingAGroupGrowsTheOfferedSet(t *testing.T) {
 		t.Fatalf("dynamic mode offered %d of %d tools; it is not narrowing anything", before, all)
 	}
 
-	// The discovery pair must survive the narrowing, or nothing below is
-	// reachable in a real turn.
-	for _, name := range []string{"devcouncil_search_tools", "devcouncil_activate_tools"} {
+	// The discovery + proxy tools must survive the narrowing, or nothing below
+	// is reachable in a real turn.
+	for _, name := range []string{"devcouncil_search_tools", "devcouncil_activate_tools", "devcouncil_call_tool"} {
 		found := false
 		for _, s := range f.pipe.ActiveSchemas() {
 			if s.Name == name {
@@ -61,10 +61,29 @@ func TestActivatingAGroupGrowsTheOfferedSet(t *testing.T) {
 		t.Fatal("every matched tool was already active; this proves nothing about activation")
 	}
 
-	// Activating by group must make them callable.
+	// Activating by group must make them callable and return their full schemas.
 	res = f.call("devcouncil_activate_tools", map[string]any{"tools": []string{"subagent"}})
 	if res.IsError {
 		t.Fatalf("activate_tools failed: %s", res.Text)
+	}
+	var actPayload struct {
+		Activated []string `json:"activated"`
+		Schemas   []struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			InputSchema json.RawMessage `json:"input_schema"`
+		} `json:"schemas"`
+	}
+	if err := json.Unmarshal([]byte(res.Text), &actPayload); err != nil {
+		t.Fatalf("decoding activate_tools result: %v (%s)", err, res.Text)
+	}
+	if len(actPayload.Activated) == 0 || len(actPayload.Schemas) != len(actPayload.Activated) {
+		t.Fatalf("activate_tools schemas count = %d, activated = %d", len(actPayload.Schemas), len(actPayload.Activated))
+	}
+	for i, sc := range actPayload.Schemas {
+		if sc.Name != actPayload.Activated[i] || sc.Description == "" || len(sc.InputSchema) == 0 {
+			t.Fatalf("schema[%d] incomplete: %+v", i, sc)
+		}
 	}
 	after := len(f.pipe.ActiveSchemas())
 	if after <= before {

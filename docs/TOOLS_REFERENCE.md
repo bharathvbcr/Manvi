@@ -1,6 +1,6 @@
 # DevCouncil Native Tool Suite Reference
 
-MANVI implements the DevCouncil development tool suite natively in Go and Rust â€” **57 core tools**, as reported by `manvi tools` in a repository with no skills: 47 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (58 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), PR orchestration (`devcouncil_pr_*` delegating to `waylode-worktree pr --json`), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
+MANVI implements the DevCouncil development tool suite natively in Go and Rust â€” **58 core tools**, as reported by `manvi tools` in a repository with no skills: 48 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (59 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), PR orchestration (`devcouncil_pr_*` delegating to `waylode-worktree pr --json`), and the dynamically activated surface (search/activation/proxy, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
 
 ---
 
@@ -16,7 +16,7 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust â
 | **Code Graph & Navigation** | 5 | Explore definitions, impact, traces and affected tests; run specialized CLI code-graph queries; query AST symbol definitions, detect dead code, and analyze blast radii. |
 | **Git Integration** | 6 | Structured version-control reads (status, log, branches, show) plus gate-arbitrated staging and committing. |
 | **External CLI Bridge & PR Orchestration** | 5 | Optional pin (`MANVI_DEVCOUNCIL_BINARY`) for a status/gaps/check inspect binary plus local-first PR orchestration (`devcouncil_pr_sync`, `devcouncil_pr_cluster`, `devcouncil_pr_plan`, `devcouncil_pr_execute`) delegating to `waylode-worktree pr --json`. |
-| **Tool Discovery & Activation** | 2 | Search the registry by capability and pull tools or whole groups into the model's active context. |
+| **Tool Discovery & Activation** | 3 | Search the registry by capability, pull tools or whole groups into the model's active context, and invoke activated tools through a stable core proxy. |
 | **Sub-Agent Management** | 4 | Define, invoke, message, and terminate specialized sub-agents by conversation ID. |
 | **Artifacts** | 3 | Create, list, and revise persistent structured artifacts under `.devcouncil/artifacts/`. |
 | **Interactive Questions** | 1 | Ask the operator to resolve underspecified requirements or pick between options. |
@@ -25,7 +25,7 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust â
 
 One further tool is **conditional and not counted above**: `devcouncil_fetch_url` is registered only when an operator sets `MANVI_FETCH_HOSTS`, so an unconfigured harness offers the counted set and a configured one offers one more. See [Documentation lookup](#documentation-lookup).
 
-The fourteen rows above sum to the 58 tools `manvi tools` reports when the repository has skills: the 57 core tools, plus `devcouncil_load_skill`.
+The fourteen rows above sum to the 59 tools `manvi tools` reports when the repository has skills: the 58 core tools, plus `devcouncil_load_skill`.
 
 `devcouncil_load_skill` is the one tool counted above that is **registered only
 when the repository has skills**. It is decided once, when a session opens: the
@@ -155,7 +155,8 @@ naming the exact `devcouncil_activate_tools` call that would admit it.
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
 | `devcouncil_search_tools` | Read-only | `query` (string, optional) | Searches the registry by keyword against names, groups, and descriptions, returning name, group, description, and active state per hit plus a count â€” without loading full schemas into context. An unattached registry reports *unavailable* rather than an empty result set, so "found nothing" and "could not look" stay distinguishable. |
-| `devcouncil_activate_tools` | Read-only | `tools` (array of strings, required) | Activates tools by name or whole groups by name (`task`, `nav`, `subagent`, `artifact`, `mcp`). Prerequisites declared in a tool's `requires` are resolved and activated with it. Returns the activated names and the new active count. An empty array is an error, not a no-op. |
+| `devcouncil_activate_tools` | Read-only | `tools` (array of strings, required) | Activates tools by name or whole groups by name (`task`, `nav`, `subagent`, `artifact`, `mcp`). Prerequisites declared in a tool's `requires` are resolved and activated with it. Returns the activated names, their full JSON tool schemas, and the new active count. An empty array is an error, not a no-op. |
+| `devcouncil_call_tool` | Read-only | `name` (string, required), `arguments` (object, optional) | Core proxy tool for dynamic mode: invokes any currently active tool by exact name with its JSON arguments object through the same `Loop.allows`, policy gates, accounting, and session log recording as a direct call, allowing local models to keep `request.Tools` byte-identical across activations. Rejects inactive tools, read-only/core-only violations, recursive self-calls, and `devcouncil_batch`. |
 
 ---
 
