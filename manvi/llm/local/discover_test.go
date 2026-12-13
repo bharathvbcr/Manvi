@@ -858,3 +858,138 @@ func TestOllamaVisionModelRejectsImagesDuringValidation(t *testing.T) {
 		t.Fatalf("/v1/chat/completions was called %d times; image request must be rejected before wire encoding", chatCalls)
 	}
 }
+
+func TestOllamaOmittedCapabilitiesKeyPreservesDiscoveredWindow(t *testing.T) {
+	const model = "legacy-gguf:latest"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": model, "object": "model"}},
+			})
+		case "/api/show":
+			// Deliberately omit the "capabilities" JSON key altogether, matching
+			// older Ollama releases and custom GGUF imports.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info": map[string]any{"llama.context_length": 131072},
+				"parameters": "num_ctx 65536\n",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.CapabilitiesKnown {
+		t.Fatal("CapabilitiesKnown = true, want false when /api/show omits capabilities")
+	}
+	if dims.Embedding() {
+		t.Fatal("Embedding() = true, want false when /api/show omits capabilities")
+	}
+	if dims.ContextWindow != 65536 || dims.Source != SourceOllamaParameters || !dims.Discovered() {
+		t.Fatalf("dims = %+v, want discovered 65536 from %q", dims, SourceOllamaParameters)
+	}
+	if dims.TrainingContextWindow != 131072 || !dims.IsOllama {
+		t.Fatalf("dims = %+v, want TrainingContextWindow=131072 and IsOllama=true", dims)
+	}
+
+	cap, ok := a.Capability(model)
+	if !ok {
+		t.Fatal("the model was not served")
+	}
+	if !cap.SupportsTools {
+		t.Fatal("cap.SupportsTools = false, want true from Config.SupportsTools")
+	}
+}
+
+func TestOllamaCapabilityToolMerging(t *testing.T) {
+	const model = "test-model:latest"
+
+	t.Run("completion-only preserves tools when text tool fallback is enabled", func(t *testing.T) {
+		srv := ollamaServer(t, model, 131072, []string{"completion"})
+
+		a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+		dims := a.Dimensions(context.Background(), model)
+		if !dims.CapabilitiesKnown || !dims.SupportsCompletion || dims.SupportsTools || dims.Embedding() {
+			t.Fatalf("dims = %+v, want CapabilitiesKnown=true, SupportsCompletion=true, SupportsTools=false, Embedding=false", dims)
+		}
+		cap, ok := a.Capability(model)
+		if !ok {
+			t.Fatal("the model was not served")
+		}
+		if !cap.SupportsTools {
+			t.Fatal("cap.SupportsTools = false, want true when TextToolFallback is active for a non-embedding model")
+		}
+
+		// Operator-disabled tools must remain false.
+		disabled := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: false}, noCredential)
+		capDisabled, ok := disabled.Capability(model)
+		if !ok {
+			t.Fatal("the model was not served")
+		}
+		if capDisabled.SupportsTools {
+			t.Fatal("cap.SupportsTools = true, want false when Config.SupportsTools is false")
+		}
+
+		// When TextToolFallback is disabled, missing "tools" clears cap.SupportsTools.
+		noFallback := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+		noFallback.textToolFallback = false
+		capNoFallback, ok := noFallback.Capability(model)
+		if !ok {
+			t.Fatal("the model was not served")
+		}
+		if capNoFallback.SupportsTools {
+			t.Fatal("cap.SupportsTools = true, want false when TextToolFallback is disabled and Ollama omits tools")
+		}
+	})
+
+	t.Run("confirmed embedding model clears tools", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			caps []string
+		}{
+			{name: "embedding-only", caps: []string{"embedding"}},
+			{name: "embedding-with-tools", caps: []string{"embedding", "tools"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := ollamaServer(t, model, 8192, tc.caps)
+				a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+				dims := a.Dimensions(context.Background(), model)
+				if !dims.CapabilitiesKnown || !dims.Embedding() {
+					t.Fatalf("dims = %+v, want CapabilitiesKnown=true and Embedding()=true", dims)
+				}
+				cap, ok := a.Capability(model)
+				if !ok {
+					t.Fatal("the model was not served")
+				}
+				if cap.SupportsTools {
+					t.Fatal("cap.SupportsTools = true, want false for a confirmed embedding model")
+				}
+			})
+		}
+	})
+
+	t.Run("non-empty unrecognized capabilities mark capabilities known and clear tools", func(t *testing.T) {
+		srv := ollamaServer(t, model, 8192, []string{"custom_experimental"})
+		a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+		dims := a.Dimensions(context.Background(), model)
+		if !dims.CapabilitiesKnown {
+			t.Fatal("CapabilitiesKnown = false, want true for non-empty capability list")
+		}
+		if dims.SupportsCompletion || dims.SupportsTools {
+			t.Fatalf("dims = %+v, want SupportsCompletion=false and SupportsTools=false", dims)
+		}
+		if !dims.Embedding() {
+			t.Fatal("Embedding() = false, want true when CapabilitiesKnown=true and SupportsCompletion=false")
+		}
+		cap, ok := a.Capability(model)
+		if !ok {
+			t.Fatal("the model was not served")
+		}
+		if cap.SupportsTools {
+			t.Fatal("cap.SupportsTools = true, want false when model does not advertise completion")
+		}
+	})
+}

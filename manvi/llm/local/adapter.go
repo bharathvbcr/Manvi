@@ -23,7 +23,8 @@ import (
 // Adapter drives an OpenAI-compatible server on the operator's machine.
 type Adapter struct {
 	*openaicompat.Adapter
-	cfg Config
+	cfg              Config
+	textToolFallback bool
 
 	// mu guards the discovery cache. Capability is reached from the agent loop
 	// and from every fan-out sub-agent, so this is genuinely concurrent rather
@@ -79,7 +80,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 			headerTimeout = transport.FirstTokenBudget(effectiveStall)
 		}
 	}
-	a := &Adapter{cfg: cfg, now: time.Now}
+	a := &Adapter{cfg: cfg, textToolFallback: true, now: time.Now}
 	a.Adapter = openaicompat.New(openaicompat.Options{
 		Name:             Name,
 		BaseURL:          cfg.BaseURL,
@@ -98,7 +99,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		// A local server is the one place a tool call can be left in the text:
 		// it is only as good as the tool-call parser it was launched with. A
 		// hosted provider (xai) leaves this off.
-		TextToolFallback: true,
+		TextToolFallback: a.textToolFallback,
 		Header: func() (http.Header, error) {
 			h := http.Header{}
 			secret, present, err := credential(resolve)
@@ -215,7 +216,11 @@ func (a *Adapter) capabilityFor(ctx context.Context, model string) llm.Capabilit
 		cap.MaxOutputTokens = outputCapFor(a.cfg.MaxOutputTokens, dims.ContextWindow)
 	}
 	if dims.CapabilitiesKnown {
-		cap.SupportsTools = cap.SupportsTools && dims.SupportsTools
+		if dims.Embedding() {
+			cap.SupportsTools = false
+		} else if !a.textToolFallback {
+			cap.SupportsTools = cap.SupportsTools && dims.SupportsTools
+		}
 		// openaicompat.toWireMessages does not encode ImageBlock, so leave
 		// cap.SupportsImages false to reject image requests during
 		// Capability.Validate. dims.SupportsVision still carries server metadata.

@@ -1119,3 +1119,69 @@ func TestOllamaModelWithEmptyCapabilitiesRemainsUsable(t *testing.T) {
 		})
 	}
 }
+
+func TestOllamaOmittedCapabilitiesKeyAndUnrecognizedCapabilitiesInScan(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"id": "legacy-omitted:7b", "object": "model"},
+					{"id": "unknown-cap:7b", "object": "model"},
+					{"id": "textonly:7b", "object": "model"},
+				},
+			})
+		case "/api/version":
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": "0.5.0"})
+		case "/api/show":
+			var req struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch req.Model {
+			case "legacy-omitted:7b":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model_info": map[string]any{"llama.context_length": 131072},
+					"parameters": "num_ctx 65536",
+				})
+			case "unknown-cap:7b":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model_info":   map[string]any{"llama.context_length": 8192},
+					"capabilities": []string{"custom_only"},
+				})
+			case "textonly:7b":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model_info":   map[string]any{"llama.context_length": 32768},
+					"capabilities": []string{"completion"},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	servers := Scan(context.Background(), ScanOptions{
+		Endpoints:    endpointsOf(srv.URL),
+		Capabilities: true,
+		Timeout:      10 * time.Second,
+	})
+	if len(servers) != 1 {
+		t.Fatalf("found %d servers, want 1", len(servers))
+	}
+
+	usable := servers[0].Usable()
+	if len(usable) != 1 || usable[0].ID != "legacy-omitted:7b" {
+		t.Fatalf("usable = %+v, want only legacy-omitted:7b", usable)
+	}
+	if usable[0].CapabilitiesKnown || usable[0].Embedding() || usable[0].ContextWindow != 65536 {
+		t.Fatalf("usable[0] = %+v, want CapabilitiesKnown=false, Embedding=false, ContextWindow=65536", usable[0])
+	}
+
+	model, why := SoleUsableModel(servers[0])
+	if model != "legacy-omitted:7b" || why != "" {
+		t.Fatalf("SoleUsableModel = (%q, %q), want (%q, %q)", model, why, "legacy-omitted:7b", "")
+	}
+}
