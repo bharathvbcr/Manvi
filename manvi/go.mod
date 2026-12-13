@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/awnumar/memguard v0.23.0
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0
+	github.com/bharathvbcr/DevCouncil/backend/llm v0.0.0
 	github.com/bharathvbcr/gusset v0.0.0
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
@@ -18,5 +19,7 @@ require (
 )
 
 replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator
+
+replace github.com/bharathvbcr/DevCouncil/backend/llm => ../../DevCouncil/backend/llm
 
 replace github.com/bharathvbcr/gusset => ../../gusset
