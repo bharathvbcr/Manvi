@@ -17,6 +17,16 @@ type Rates struct {
 	CacheRead    int64 `json:"cache_read"`
 }
 
+// TierRates holds optional service-tier-specific rate tables for a model.
+// Kept as a value struct rather than a map so Prices remains comparable.
+type TierRates struct {
+	Flex  Rates `json:"flex,omitempty"`
+	Batch Rates `json:"batch,omitempty"`
+}
+
+// IsZero reports whether r has no configured rates.
+func (r Rates) IsZero() bool { return r == (Rates{}) }
+
 // Prices is what one model costs. The provider owns the figures; this package
 // owns the arithmetic, so a charge is computed one way whichever provider
 // supplied the table.
@@ -33,6 +43,9 @@ type Prices struct {
 	// SearchRequest is what one provider-hosted web search costs, in nano-USD,
 	// charged on top of tokens. Zero for a model with no such tool.
 	SearchRequest int64 `json:"search_request,omitempty"`
+	// TierRates optionally holds service-tier-specific rate tables ("flex" and
+	// "batch").
+	TierRates TierRates `json:"tier_rates,omitempty"`
 }
 
 // Pricer is implemented by a provider that publishes per-model prices. A
@@ -40,6 +53,12 @@ type Prices struct {
 // request cannot enforce anything.
 type Pricer interface {
 	PriceOf(model string) (Prices, bool)
+}
+
+// TieredPricer is optionally implemented by a provider that publishes
+// service-tier-specific price tables (such as Bedrock "flex" or "batch").
+type TieredPricer interface {
+	PriceOfTier(model, tier string) (Prices, bool)
 }
 
 const (
@@ -74,9 +93,48 @@ func (p Prices) Validate() error {
 		return errors.New("budget: negative long-prompt threshold")
 	}
 	if p.LongPromptAbove > 0 {
-		return p.LongRates.validate()
+		if err := p.LongRates.validate(); err != nil {
+			return err
+		}
+	}
+	if !p.TierRates.Flex.IsZero() {
+		if err := p.TierRates.Flex.validate(); err != nil {
+			return fmt.Errorf("budget: tier %q: %w", llm.ServiceTierFlex, err)
+		}
+	}
+	if !p.TierRates.Batch.IsZero() {
+		if err := p.TierRates.Batch.validate(); err != nil {
+			return fmt.Errorf("budget: tier %q: %w", "batch", err)
+		}
 	}
 	return nil
+}
+
+// ForTier returns a Prices view priced at the named service tier. Empty or
+// "standard" returns p unchanged; any other tier must be explicitly present in
+// TierRates or ForTier returns false so callers fail closed.
+func (p Prices) ForTier(tier string) (Prices, bool) {
+	if tier == "" || tier == llm.ServiceTierStandard {
+		return p, true
+	}
+	var r Rates
+	switch tier {
+	case llm.ServiceTierFlex:
+		r = p.TierRates.Flex
+	case "batch":
+		r = p.TierRates.Batch
+	default:
+		return Prices{}, false
+	}
+	if r.IsZero() {
+		return Prices{}, false
+	}
+	out := p
+	out.Rates = r
+	out.LongPromptAbove = 0
+	out.LongRates = Rates{}
+	out.TierRates = TierRates{}
+	return out, true
 }
 
 func (p Prices) tier(promptTokens int) Rates {

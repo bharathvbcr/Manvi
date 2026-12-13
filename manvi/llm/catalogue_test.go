@@ -57,3 +57,33 @@ func TestACatalogueRefusesInTheSameWordsEveryTime(t *testing.T) {
 		}
 	}
 }
+
+func TestCapabilityValidatesServiceTier(t *testing.T) {
+	tiered := llm.Capability{
+		Provider:     "bedrock",
+		Model:        "claude",
+		ServiceTiers: []string{llm.ServiceTierStandard, llm.ServiceTierFlex, llm.ServiceTierPriority},
+	}
+	for _, tier := range []string{"", llm.ServiceTierStandard, llm.ServiceTierFlex, llm.ServiceTierPriority} {
+		if err := tiered.Validate(llm.Request{Model: "claude", ServiceTier: tier}); err != nil {
+			t.Errorf("tiered.Validate(tier=%q) = %v, want nil", tier, err)
+		}
+	}
+	for _, bad := range []string{"batch", "unknown"} {
+		if err := tiered.Validate(llm.Request{Model: "claude", ServiceTier: bad}); err == nil {
+			t.Errorf("tiered.Validate(tier=%q) = nil, want error", bad)
+		}
+	}
+
+	plain := llm.Capability{Provider: "anthropic", Model: "claude"}
+	for _, tier := range []string{"", llm.ServiceTierStandard} {
+		if err := plain.Validate(llm.Request{Model: "claude", ServiceTier: tier}); err != nil {
+			t.Errorf("plain.Validate(tier=%q) = %v, want nil", tier, err)
+		}
+	}
+	for _, bad := range []string{llm.ServiceTierFlex, llm.ServiceTierPriority, "batch"} {
+		if err := plain.Validate(llm.Request{Model: "claude", ServiceTier: bad}); err == nil {
+			t.Errorf("plain.Validate(tier=%q) = nil, want error", bad)
+		}
+	}
+}

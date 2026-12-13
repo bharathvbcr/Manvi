@@ -301,7 +301,29 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 
 	var prices Prices
 	var hasPrices bool
-	if pricer, ok := p.Inner.(Pricer); ok {
+	if req.ServiceTier != "" && req.ServiceTier != llm.ServiceTierStandard {
+		if tiered, ok := p.Inner.(TieredPricer); ok {
+			if pr, found := tiered.PriceOfTier(req.Model, req.ServiceTier); found {
+				prices = pr
+				hasPrices = true
+			} else if p.Authorizer == nil {
+				return requestLimits{}, fmt.Errorf("budget: no %q tier price for %s model %q; it cannot be metered", req.ServiceTier, p.Inner.Name(), req.Model)
+			}
+		} else if pricer, ok := p.Inner.(Pricer); ok {
+			if pr, found := pricer.PriceOf(req.Model); found {
+				if tp, tierFound := pr.ForTier(req.ServiceTier); tierFound {
+					prices = tp
+					hasPrices = true
+				} else if p.Authorizer == nil {
+					return requestLimits{}, fmt.Errorf("budget: no %q tier price for %s model %q; it cannot be metered", req.ServiceTier, p.Inner.Name(), req.Model)
+				}
+			} else if p.Authorizer == nil {
+				return requestLimits{}, fmt.Errorf("budget: no price for %s model %q; it cannot be metered", p.Inner.Name(), req.Model)
+			}
+		} else if p.Authorizer == nil {
+			return requestLimits{}, fmt.Errorf("budget: provider %s publishes no prices", p.Inner.Name())
+		}
+	} else if pricer, ok := p.Inner.(Pricer); ok {
 		if pr, found := pricer.PriceOf(req.Model); found {
 			prices = pr
 			hasPrices = true
@@ -376,6 +398,18 @@ func (p *Provider) PriceOf(model string) (Prices, bool) {
 		return Prices{}, false
 	}
 	return pricer.PriceOf(model)
+}
+
+// PriceOfTier forwards the inner provider's tiered price lookup when
+// implemented, or falls back to PriceOf + ForTier.
+func (p *Provider) PriceOfTier(model, tier string) (Prices, bool) {
+	if tp, ok := p.Inner.(TieredPricer); ok {
+		return tp.PriceOfTier(model, tier)
+	}
+	if pr, ok := p.PriceOf(model); ok {
+		return pr.ForTier(tier)
+	}
+	return Prices{}, false
 }
 
 type budgetStream struct {

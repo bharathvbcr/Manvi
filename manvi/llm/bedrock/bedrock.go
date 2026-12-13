@@ -9,11 +9,8 @@ package bedrock
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,12 +19,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awssigv4"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
@@ -58,6 +55,14 @@ type Config struct {
 	Now             func() time.Time
 }
 
+// supportedServiceTiers lists the synchronous service tiers supported by
+// Bedrock Runtime InvokeModelWithResponseStream.
+var supportedServiceTiers = []string{
+	llm.ServiceTierStandard,
+	llm.ServiceTierFlex,
+	llm.ServiceTierPriority,
+}
+
 // catalogue lists well-known Bedrock Claude model IDs with their capabilities.
 var catalogue = llm.Catalogue{
 	"anthropic.claude-3-7-sonnet-20250219-v1:0": {
@@ -70,6 +75,7 @@ var catalogue = llm.Catalogue{
 		SupportsImages:    true,
 		SupportsReasoning: true,
 		EffortLevels:      []string{"low", "medium", "high"},
+		ServiceTiers:      supportedServiceTiers,
 	},
 	"anthropic.claude-3-5-sonnet-20241022-v2:0": {
 		Provider:          Name,
@@ -80,6 +86,7 @@ var catalogue = llm.Catalogue{
 		SupportsStreaming: true,
 		SupportsImages:    true,
 		SupportsReasoning: false,
+		ServiceTiers:      supportedServiceTiers,
 	},
 	"anthropic.claude-3-5-haiku-20241022-v1:0": {
 		Provider:          Name,
@@ -90,6 +97,7 @@ var catalogue = llm.Catalogue{
 		SupportsStreaming: true,
 		SupportsImages:    false,
 		SupportsReasoning: false,
+		ServiceTiers:      supportedServiceTiers,
 	},
 	"us.anthropic.claude-3-7-sonnet-20250219-v1:0": {
 		Provider:          Name,
@@ -101,6 +109,7 @@ var catalogue = llm.Catalogue{
 		SupportsImages:    true,
 		SupportsReasoning: true,
 		EffortLevels:      []string{"low", "medium", "high"},
+		ServiceTiers:      supportedServiceTiers,
 	},
 	"us.anthropic.claude-3-5-sonnet-20241022-v2:0": {
 		Provider:          Name,
@@ -111,6 +120,7 @@ var catalogue = llm.Catalogue{
 		SupportsStreaming: true,
 		SupportsImages:    true,
 		SupportsReasoning: false,
+		ServiceTiers:      supportedServiceTiers,
 	},
 	"us.anthropic.claude-3-5-haiku-20241022-v1:0": {
 		Provider:          Name,
@@ -121,6 +131,7 @@ var catalogue = llm.Catalogue{
 		SupportsStreaming: true,
 		SupportsImages:    false,
 		SupportsReasoning: false,
+		ServiceTiers:      supportedServiceTiers,
 	},
 }
 
@@ -147,6 +158,7 @@ func Capability(model string) (llm.Capability, bool) {
 		SupportsStreaming: true,
 		SupportsImages:    true,
 		SupportsReasoning: strings.Contains(model, "3-7") || strings.Contains(model, "sonnet-4") || strings.Contains(model, "opus-4"),
+		ServiceTiers:      supportedServiceTiers,
 	}, true
 }
 
@@ -220,6 +232,18 @@ func PriceOf(model string) (budget.Prices, bool) {
 	return budget.Prices{}, false
 }
 
+// PriceOfTier returns what a Bedrock model costs at a specific service tier
+// (for example "flex" or "batch"). Regional inference profile prefixes are
+// normalized before lookup. Unknown models or missing tier tables return false
+// so active budget caps fail closed.
+func PriceOfTier(model, tier string) (budget.Prices, bool) {
+	p, ok := PriceOf(model)
+	if !ok {
+		return budget.Prices{}, false
+	}
+	return p.ForTier(tier)
+}
+
 // Adapter implements llm.Provider for AWS Bedrock Runtime.
 type Adapter struct {
 	region   string
@@ -287,9 +311,33 @@ func (a *Adapter) PriceOf(model string) (budget.Prices, bool) {
 	return PriceOf(model)
 }
 
+// PriceOfTier answers budget.TieredPricer.
+func (a *Adapter) PriceOfTier(model, tier string) (budget.Prices, bool) {
+	return PriceOfTier(model, tier)
+}
+
+// RejectionUnbilled answers budget.UnbilledRejector: returns true for HTTP
+// refusal statuses that prove Bedrock rejected the request before any billable
+// model execution began. HTTP 500 and 504 are excluded because processing may
+// have started before failure.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 403, 404, 413, 429, 529:
+		return true
+	}
+	return false
+}
+
 // AttemptGateSupported declares that every Bedrock Runtime HTTP attempt,
 // including retries, passes through transport.Client's admission gate.
 func (*Adapter) AttemptGateSupported() bool { return true }
+
+var (
+	_ budget.Pricer           = (*Adapter)(nil)
+	_ budget.TieredPricer     = (*Adapter)(nil)
+	_ budget.UnbilledRejector = (*Adapter)(nil)
+	_ llm.UsageReporter       = (*eventStream)(nil)
+)
 
 // AppliedMaxTokens answers budget.MaxTokensReporter with the exact max_tokens
 // bound Stream sends for req.
@@ -310,6 +358,9 @@ func (a *Adapter) AppliedMaxTokens(req llm.Request) int {
 
 // Stream begins a streaming Bedrock Runtime invocation for req.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	if strings.EqualFold(strings.TrimSpace(req.ServiceTier), "batch") {
+		return nil, fmt.Errorf("bedrock: service tier %q is not supported by synchronous Stream; use package bedrockbatch for asynchronous batch jobs", req.ServiceTier)
+	}
 	cap, ok := a.Capability(req.Model)
 	if !ok {
 		return nil, fmt.Errorf("bedrock: unknown or invalid model %q (built-in: %v)", req.Model, Models())
@@ -379,117 +430,37 @@ func (a *Adapter) authorizeRequest(req *http.Request, payload []byte) error {
 	if accessKey == "" || secretKey == "" {
 		return errors.New("bedrock: missing AWS credentials (set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or AWS_BEARER_TOKEN_BEDROCK)")
 	}
-	signSigV4(req, payload, accessKey, secretKey, sessionToken, a.region, "bedrock", a.now())
+	awssigv4.Sign(req, payload, awssigv4.Credentials{
+		AccessKeyID:     accessKey,
+		SecretAccessKey: secretKey,
+		SessionToken:    sessionToken,
+	}, a.region, "bedrock", a.now())
 	return nil
-}
-
-// signSigV4 signs req in place using AWS Signature Version 4.
-func signSigV4(req *http.Request, payload []byte, accessKey, secretKey, sessionToken, region, service string, now time.Time) {
-	amzDate := now.UTC().Format("20060102T150405Z")
-	dateStamp := now.UTC().Format("20060102")
-
-	payloadHash := sha256Hex(payload)
-	req.Header.Set("X-Amz-Date", amzDate)
-	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	if sessionToken != "" {
-		req.Header.Set("X-Amz-Security-Token", sessionToken)
-	}
-	if req.Header.Get("Host") == "" {
-		req.Header.Set("Host", req.URL.Host)
-	}
-
-	canonicalHeaders, signedHeaders := buildCanonicalHeaders(req)
-	canonicalURI := req.URL.EscapedPath()
-	if canonicalURI == "" {
-		canonicalURI = "/"
-	}
-	// AWS SigV4 requires double-encoding path segments for non-S3 services.
-	canonicalURI = doubleEncodePath(canonicalURI)
-
-	canonicalRequest := strings.Join([]string{
-		req.Method,
-		canonicalURI,
-		req.URL.RawQuery,
-		canonicalHeaders,
-		signedHeaders,
-		payloadHash,
-	}, "\n")
-
-	credentialScope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
-	stringToSign := strings.Join([]string{
-		"AWS4-HMAC-SHA256",
-		amzDate,
-		credentialScope,
-		sha256Hex([]byte(canonicalRequest)),
-	}, "\n")
-
-	kDate := hmacSHA256([]byte("AWS4"+secretKey), dateStamp)
-	kRegion := hmacSHA256(kDate, region)
-	kService := hmacSHA256(kRegion, service)
-	kSigning := hmacSHA256(kService, "aws4_request")
-	signature := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
-
-	authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		accessKey, credentialScope, signedHeaders, signature)
-	req.Header.Set("Authorization", authHeader)
-}
-
-func buildCanonicalHeaders(req *http.Request) (string, string) {
-	keys := make([]string, 0, len(req.Header)+1)
-	vals := make(map[string]string, len(req.Header)+1)
-	vals["host"] = req.URL.Host
-	keys = append(keys, "host")
-	for k, v := range req.Header {
-		lk := strings.ToLower(k)
-		if lk == "authorization" || lk == "host" {
-			continue
-		}
-		joined := make([]string, len(v))
-		for i, item := range v {
-			joined[i] = strings.Join(strings.Fields(strings.TrimSpace(item)), " ")
-		}
-		vals[lk] = strings.Join(joined, ",")
-		keys = append(keys, lk)
-	}
-	sort.Strings(keys)
-	var canonical strings.Builder
-	for _, k := range keys {
-		canonical.WriteString(k)
-		canonical.WriteByte(':')
-		canonical.WriteString(vals[k])
-		canonical.WriteByte('\n')
-	}
-	return canonical.String(), strings.Join(keys, ";")
-}
-
-func doubleEncodePath(escapedPath string) string {
-	// Percent signs in already-escaped path segments become %25 for SigV4.
-	return strings.ReplaceAll(escapedPath, "%", "%25")
-}
-
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-func hmacSHA256(key []byte, data string) []byte {
-	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write([]byte(data))
-	return mac.Sum(nil)
 }
 
 // --- Anthropic-on-Bedrock request encoding ---
 
+type bedrockCacheControl struct {
+	Type string `json:"type"`
+}
+
+type bedrockSystemBlock struct {
+	Type         string               `json:"type"`
+	Text         string               `json:"text"`
+	CacheControl *bedrockCacheControl `json:"cache_control,omitempty"`
+}
+
 type bedrockBody struct {
-	AnthropicVersion string           `json:"anthropic_version"`
-	MaxTokens        int              `json:"max_tokens"`
-	System           string           `json:"system,omitempty"`
-	Messages         []bedrockMessage `json:"messages"`
-	Tools            []bedrockTool    `json:"tools,omitempty"`
-	Temperature      *float64         `json:"temperature,omitempty"`
-	TopP             *float64         `json:"top_p,omitempty"`
-	TopK             *int             `json:"top_k,omitempty"`
-	StopSequences    []string         `json:"stop_sequences,omitempty"`
+	AnthropicVersion string               `json:"anthropic_version"`
+	MaxTokens        int                  `json:"max_tokens"`
+	System           []bedrockSystemBlock `json:"system,omitempty"`
+	Messages         []bedrockMessage     `json:"messages"`
+	Tools            []bedrockTool        `json:"tools,omitempty"`
+	Temperature      *float64             `json:"temperature,omitempty"`
+	TopP             *float64             `json:"top_p,omitempty"`
+	TopK             *int                 `json:"top_k,omitempty"`
+	StopSequences    []string             `json:"stop_sequences,omitempty"`
+	ServiceTier      string               `json:"serviceTier,omitempty"`
 }
 
 type bedrockMessage struct {
@@ -498,9 +469,29 @@ type bedrockMessage struct {
 }
 
 type bedrockTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string               `json:"name"`
+	Description  string               `json:"description,omitempty"`
+	InputSchema  json.RawMessage      `json:"input_schema"`
+	CacheControl *bedrockCacheControl `json:"cache_control,omitempty"`
+}
+
+// EncodeAnthropicBody encodes req as an Anthropic-on-Bedrock JSON payload with
+// ephemeral prompt caching breakpoints on system, tools, and rolling message
+// prefix. It is shared between synchronous Bedrock Runtime invocations and
+// asynchronous bedrockbatch JSONL records.
+func EncodeAnthropicBody(req llm.Request, maxTokens int) ([]byte, error) {
+	return encodeAnthropicBedrockBody(req, maxTokens)
+}
+
+func attachBlockCacheControl(msg *bedrockMessage) {
+	if msg == nil || len(msg.Content) == 0 {
+		return
+	}
+	last, ok := msg.Content[len(msg.Content)-1].(map[string]any)
+	if !ok {
+		return
+	}
+	last["cache_control"] = map[string]string{"type": "ephemeral"}
 }
 
 func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) {
@@ -556,6 +547,28 @@ func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) 
 		msgs = append(msgs, bedrockMessage{Role: role, Content: blocks})
 	}
 
+	// Rolling message prefix cache breakpoints: mark the final message and,
+	// when a multi-turn history exists, the preceding user message as well
+	// (at most 2 message breakpoints + 1 system + 1 tool <= 4 breakpoint cap).
+	if len(msgs) > 0 {
+		attachBlockCacheControl(&msgs[len(msgs)-1])
+		for i := len(msgs) - 2; i >= 0; i-- {
+			if msgs[i].Role == string(llm.RoleUser) {
+				attachBlockCacheControl(&msgs[i])
+				break
+			}
+		}
+	}
+
+	var systemBlocks []bedrockSystemBlock
+	if req.System != "" {
+		systemBlocks = []bedrockSystemBlock{{
+			Type:         "text",
+			Text:         req.System,
+			CacheControl: &bedrockCacheControl{Type: "ephemeral"},
+		}}
+	}
+
 	var tools []bedrockTool
 	if !req.NoToolCalls {
 		for _, t := range req.Tools {
@@ -569,18 +582,28 @@ func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) 
 				InputSchema: schema,
 			})
 		}
+		if len(tools) > 0 {
+			tools[len(tools)-1].CacheControl = &bedrockCacheControl{Type: "ephemeral"}
+		}
+	}
+
+	var serviceTier string
+	switch req.ServiceTier {
+	case llm.ServiceTierFlex, llm.ServiceTierPriority:
+		serviceTier = req.ServiceTier
 	}
 
 	body := bedrockBody{
 		AnthropicVersion: AnthropicBedrockVersion,
 		MaxTokens:        maxTokens,
-		System:           req.System,
+		System:           systemBlocks,
 		Messages:         msgs,
 		Tools:            tools,
 		Temperature:      req.Temperature,
 		TopP:             req.TopP,
 		TopK:             req.TopK,
 		StopSequences:    req.Stop,
+		ServiceTier:      serviceTier,
 	}
 	return json.Marshal(body)
 }
@@ -603,6 +626,7 @@ type eventStream struct {
 	toolCalls    map[int]*pendingToolCall
 	toolOrder    []int
 	usage        llm.Usage
+	promptSeen   bool
 	stopReason   llm.StopReason
 	done         bool
 	err          error
@@ -687,6 +711,7 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 
 	switch ev.Type {
 	case "message_start":
+		s.promptSeen = true
 		if ev.Message.Usage.InputTokens > 0 {
 			s.usage.InputTokens = ev.Message.Usage.InputTokens
 		}
@@ -799,10 +824,7 @@ func (s *eventStream) Response() (llm.Response, error) {
 			reason = llm.StopEndTurn
 		}
 	}
-	// Anthropic's wire input_tokens counts only uncached input tokens, while
-	// llm.Usage.InputTokens is the whole prompt (matching anthropic.wholePrompt).
-	usage := s.usage
-	usage.InputTokens += usage.CacheReadTokens + usage.CacheWriteTokens
+	usage := s.wholePromptUsage()
 	return llm.Response{
 		Message: llm.Message{
 			Role:    llm.RoleAssistant,
@@ -816,6 +838,21 @@ func (s *eventStream) Response() (llm.Response, error) {
 		Usage:            usage,
 		MaxTokensApplied: s.maxTokensApplied,
 	}, nil
+}
+
+func (s *eventStream) wholePromptUsage() llm.Usage {
+	// Anthropic's wire input_tokens counts only uncached input tokens, while
+	// llm.Usage.InputTokens is the whole prompt (matching anthropic.wholePrompt).
+	usage := s.usage
+	usage.InputTokens += usage.CacheReadTokens + usage.CacheWriteTokens
+	return usage
+}
+
+// UsageSoFar reports the usage seen so far, answering budget.UsageReporter.
+// The prompt counts are final once message_start has arrived; the output count
+// is whatever the stream reached so far.
+func (s *eventStream) UsageSoFar() (llm.Usage, bool) {
+	return s.wholePromptUsage(), s.promptSeen
 }
 
 func (s *eventStream) Close() error {

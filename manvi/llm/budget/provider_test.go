@@ -661,3 +661,110 @@ data: {"type":"message_stop"}
 		t.Fatalf("TaskID = %q, want %q", resp.Usage.TaskID, "task-haiku-long-search")
 	}
 }
+
+type tieredProbe struct {
+	client *transport.Client
+	prices budget.Prices
+	stream func() llm.Stream
+}
+
+func (*tieredProbe) Name() string { return "tiered-probe" }
+func (*tieredProbe) Capability(m string) (llm.Capability, bool) {
+	return llm.Capability{
+		Provider:        "tiered-probe",
+		Model:           m,
+		ContextWindow:   100_000,
+		MaxOutputTokens: 1_000,
+		ServiceTiers:    []string{llm.ServiceTierStandard, llm.ServiceTierFlex, llm.ServiceTierPriority},
+	}, true
+}
+func (*tieredProbe) AttemptGateSupported() bool { return true }
+func (p *tieredProbe) PriceOf(string) (budget.Prices, bool) {
+	return p.prices, true
+}
+func (p *tieredProbe) PriceOfTier(_ string, tier string) (budget.Prices, bool) {
+	return p.prices.ForTier(tier)
+}
+func (p *tieredProbe) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	resp, err := p.client.Post(ctx, "/invoke", map[string]string{"tier": req.ServiceTier})
+	if err != nil {
+		return nil, err
+	}
+	_ = resp.Body.Close()
+	return p.stream(), nil
+}
+
+type staticUsageStream struct {
+	usage llm.Usage
+	done  bool
+}
+
+func (s *staticUsageStream) Next() (llm.Chunk, error) {
+	if s.done {
+		return llm.Chunk{}, io.EOF
+	}
+	s.done = true
+	return llm.Chunk{Kind: llm.ChunkDone}, nil
+}
+func (s *staticUsageStream) Response() (llm.Response, error) {
+	return llm.Response{StopReason: llm.StopEndTurn, Usage: s.usage}, nil
+}
+func (s *staticUsageStream) Close() error { return nil }
+
+func TestTieredPricerReservesSettlesAndFailsClosedOnMissingTier(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := transport.New("tiered-probe", srv.URL, func() (http.Header, error) { return http.Header{}, nil })
+	client.HTTP = srv.Client()
+
+	inner := &tieredProbe{
+		client: client,
+		prices: budget.Prices{
+			Rates: budget.Rates{Input: 3000, Output: 15000, CacheWrite: 3750, CacheRead: 300},
+			TierRates: budget.TierRates{
+				Flex: budget.Rates{Input: 2400, Output: 12000, CacheWrite: 3000, CacheRead: 240},
+			},
+		},
+		stream: func() llm.Stream {
+			return &staticUsageStream{usage: llm.Usage{InputTokens: 100, OutputTokens: 20}}
+		},
+	}
+
+	l := ledger(t, 1_000_000_000)
+	p := &budget.Provider{Inner: inner, Ledger: l}
+
+	// 1. Missing tier ("priority") must fail closed at admission.
+	_, err := p.Stream(context.Background(), llm.Request{
+		Model:       "tiered-model",
+		ServiceTier: llm.ServiceTierPriority,
+		MaxTokens:   100,
+	})
+	if err == nil {
+		t.Fatal("expected fail-closed refusal for tier without rates")
+	}
+
+	// 2. Flex tier reserves and settles at discounted flex rates.
+	stream, err := p.Stream(context.Background(), llm.Request{
+		Model:       "tiered-model",
+		ServiceTier: llm.ServiceTierFlex,
+		MaxTokens:   100,
+	})
+	if err != nil {
+		t.Fatalf("Stream flex: %v", err)
+	}
+	resp := drain(t, stream)
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 100*2400 + 20*12000 = 240000 + 240000 = 480000.
+	const wantFlex int64 = 480_000
+	if resp.Usage.SettledCostNanoUSD != wantFlex {
+		t.Fatalf("SettledCostNanoUSD = %d, want %d", resp.Usage.SettledCostNanoUSD, wantFlex)
+	}
+	if s := snapshot(t, l); s.SpentNanoUSD != wantFlex || s.Settled != 1 {
+		t.Fatalf("snapshot = %+v, want SpentNanoUSD=%d Settled=1", s, wantFlex)
+	}
+}

@@ -21,6 +21,14 @@ under **Unreleased** in the same commit as the code.
 
 ## [Unreleased]
 
+### Added
+
+- AWS Bedrock prompt caching, service tiers, budget refund/partial-bound hooks, and asynchronous batch inference (`manvi/llm`, `manvi/llm/bedrock`, `manvi/llm/bedrock/awssigv4`, `manvi/llm/bedrockbatch`, `manvi/llm/budget`):
+  - Added `ServiceTier` (`standard`, `flex`, `priority`) to `llm.Request` and validation in `llm.Capability`.
+  - Updated `bedrock.Adapter` to emit Anthropic `cache_control` breakpoints (system, last tool, rolling message prefix) and `serviceTier`, reject `batch` synchronously with a pointer to `bedrockbatch`, refund unbilled HTTP refusals via `RejectionUnbilled`, and report `UsageSoFar` after `message_start` so cancelled streams tighten `budgetStream.partialBound`.
+  - Extended `budget.Prices`, `budget.CatalogModel`, `pricing_catalog.json`, and `budget.Provider` with optional `flex`/`batch` `TierRates` and `TieredPricer` (failing closed when a requested tier has no rate table).
+  - Extracted pure-Go SigV4 signing into `manvi/llm/bedrock/awssigv4` (double-encoded URIs for `bedrock`, single-encoded URIs for `s3`) and added zero-SDK `manvi/llm/bedrockbatch.JobClient` for S3 JSONL upload, Bedrock batch job lifecycle, output decoding, and `batch`-tier budget settlement.
+
 ### Fixed
 
 - `manvi serve` daemon reliability (`manvi/serve`): consumed armed follow-ups are now deleted immediately after `r.factory` succeeds or fails ambiguously (preventing 128 KiB leaks and lingering `"launching"` state), untaken `r.follows` entries now record `armedAt` and enforce bounded TTL and oldest-first cap eviction, finished jobs now archive compact post-run receipts into a bounded LRU+TTL `r.history` map so `work.runs.managed.continue` retries (including `E_CONTINUE_UNRESOLVED`) and unkept follow-up diagnostics survive unrelated `work.runs.managed.prepare` sweeps without retaining `job.output`, `callbacks`, or `provider` references or blocking `watchIdle`, `work.runs.managed.stop` now consistently returns typed `E_RUN_ENDED` for ended and unknown runs, and `serve.status` additively exposes optional `armed_follows` (omitting message bodies) and `blocked_checkouts` summaries within protocol version 1 (`contracts/serve.ops.schema.json`).

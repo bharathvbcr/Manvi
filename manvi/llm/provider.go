@@ -7,6 +7,13 @@ import (
 	"slices"
 )
 
+// Service tier identifiers for providers that offer tiered latency/cost SLAs.
+const (
+	ServiceTierStandard = "standard"
+	ServiceTierFlex     = "flex"
+	ServiceTierPriority = "priority"
+)
+
 // ToolSchema is a tool offered to the model.
 type ToolSchema struct {
 	Name        string          `json:"name"`
@@ -67,6 +74,9 @@ type Request struct {
 	// control ignores it; the loop refuses a call outside the offered set
 	// either way.
 	NoToolCalls bool `json:"no_tool_calls,omitempty"`
+	// ServiceTier optionally selects a provider service tier (empty default,
+	// "standard", "flex", or "priority").
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 // Capability describes what a model can actually do, so an impossible request
@@ -101,6 +111,10 @@ type Capability struct {
 	// thinking for a turn that had already been shown to need more. Every
 	// adapter's list is checked against that in llm's own tests.
 	EffortLevels []string `json:"effort_levels,omitempty"`
+	// ServiceTiers are the non-empty service tiers this model accepts (e.g.
+	// "standard", "flex", "priority"). Empty means only the default/standard
+	// tier is accepted.
+	ServiceTiers []string `json:"service_tiers,omitempty"`
 }
 
 // Validate reports why a request cannot be served by this model. A nil error
@@ -117,6 +131,21 @@ func (c Capability) Validate(req Request) error {
 		if len(c.EffortLevels) > 0 && !slices.Contains(c.EffortLevels, req.Effort) {
 			return fmt.Errorf("model %s/%s supports effort %v, not %q",
 				c.Provider, c.Model, c.EffortLevels, req.Effort)
+		}
+	}
+	if req.ServiceTier != "" {
+		switch req.ServiceTier {
+		case ServiceTierStandard, ServiceTierFlex, ServiceTierPriority:
+		default:
+			return fmt.Errorf("model %s/%s does not support service tier %q", c.Provider, c.Model, req.ServiceTier)
+		}
+		if len(c.ServiceTiers) > 0 {
+			if !slices.Contains(c.ServiceTiers, req.ServiceTier) {
+				return fmt.Errorf("model %s/%s supports service tiers %v, not %q",
+					c.Provider, c.Model, c.ServiceTiers, req.ServiceTier)
+			}
+		} else if req.ServiceTier != ServiceTierStandard {
+			return fmt.Errorf("model %s/%s does not support service tier %q", c.Provider, c.Model, req.ServiceTier)
 		}
 	}
 	if c.MaxOutputTokens > 0 && req.MaxTokens > c.MaxOutputTokens {

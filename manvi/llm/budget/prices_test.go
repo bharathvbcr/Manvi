@@ -123,3 +123,45 @@ func TestReserveRefusesBoundsOutsideRange(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogDefinesFlexAndBatchTiersForAllBedrockModels(t *testing.T) {
+	cat, err := DefaultCatalog()
+	if err != nil {
+		t.Fatalf("DefaultCatalog: %v", err)
+	}
+	bedrockPrices := cat.PricesForProvider("bedrock", nil)
+	if len(bedrockPrices) != 6 {
+		t.Fatalf("expected 6 bedrock models in pricing catalog, got %d", len(bedrockPrices))
+	}
+	for modelID, p := range bedrockPrices {
+		for _, tier := range []string{llm.ServiceTierFlex, "batch"} {
+			tp, ok := p.ForTier(tier)
+			if !ok {
+				t.Errorf("bedrock model %q missing %q tier rates", modelID, tier)
+				continue
+			}
+			if err := tp.Validate(); err != nil {
+				t.Errorf("bedrock model %q tier %q invalid: %v", modelID, tier, err)
+			}
+			if tp.Rates.Input >= p.Rates.Input || tp.Rates.Output >= p.Rates.Output {
+				t.Errorf("bedrock model %q tier %q rates (%+v) should be discounted below standard (%+v)",
+					modelID, tier, tp.Rates, p.Rates)
+			}
+		}
+		if _, ok := p.ForTier("unknown_tier"); ok {
+			t.Errorf("bedrock model %q unexpectedly accepted unknown_tier", modelID)
+		}
+	}
+}
+
+func TestValidateRejectsInvalidTierRates(t *testing.T) {
+	base := Rates{Input: 100, Output: 500, CacheWrite: 125, CacheRead: 10}
+	for _, p := range []Prices{
+		{Rates: base, TierRates: TierRates{Flex: Rates{Input: 0, Output: 1, CacheWrite: 1, CacheRead: 1}}},
+		{Rates: base, TierRates: TierRates{Batch: Rates{Input: 1, Output: -5, CacheWrite: 1, CacheRead: 1}}},
+	} {
+		if err := p.Validate(); err == nil {
+			t.Errorf("accepted invalid TierRates: %+v", p)
+		}
+	}
+}
