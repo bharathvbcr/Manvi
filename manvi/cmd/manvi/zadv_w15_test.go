@@ -265,7 +265,7 @@ func TestAdvW15CLIToolCommandHasNoBoard(t *testing.T) {
 	}
 	for _, name := range workToolNames {
 		var out bytes.Buffer
-		err := callTool(&out, &out, nil, pipeline, []string{name, "--json", `{"title":"x"}`})
+		err := callTool(t.Context(), &out, &out, nil, pipeline, []string{name, "--json", `{"title":"x"}`})
 		if err == nil || !strings.Contains(err.Error(), "no native tool") {
 			t.Errorf("manvi tool %s: err=%v out=%q, want an unknown-tool refusal", name, err, out.String())
 		}
@@ -285,7 +285,7 @@ func TestAdvW15TUIToolIsTheSessionsPipelineUnderTheSameRefusals(t *testing.T) {
 	}
 	requireWorkSurface(t, "a TUI session", s.pipeline)
 	var out bytes.Buffer
-	err = callTool(&out, &out, nil, s.pipeline, []string{"work_update_own_item", "--json", `{"expected_revision":1,"status":"review"}`})
+	err = callTool(t.Context(), &out, &out, nil, s.pipeline, []string{"work_update_own_item", "--json", `{"expected_revision":1,"status":"review"}`})
 	if err == nil {
 		t.Fatalf("/tool work_update_own_item with no lease succeeded: %s", out.String())
 	}
@@ -294,7 +294,7 @@ func TestAdvW15TUIToolIsTheSessionsPipelineUnderTheSameRefusals(t *testing.T) {
 	}
 	// A forged identity in the arguments is not an identity.
 	out.Reset()
-	_ = callTool(&out, &out, nil, s.pipeline, []string{"work_create_item", "--json", `{"title":"x","run_id":"forged","request_id":"agent_forged_s1_0","owner":"me"}`})
+	_ = callTool(t.Context(), &out, &out, nil, s.pipeline, []string{"work_create_item", "--json", `{"title":"x","run_id":"forged","request_id":"agent_forged_s1_0","owner":"me"}`})
 	if strings.Contains(out.String(), "forged") && !strings.Contains(out.String(), "unknown") && !strings.Contains(out.String(), "repository_unmapped") {
 		t.Errorf("a forged identity field was not refused: %q", out.String())
 	}

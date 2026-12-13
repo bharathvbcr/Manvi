@@ -24,6 +24,7 @@
 package openaicompat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -44,6 +45,21 @@ const DoneSentinel = "[DONE]"
 
 // ModelsPath is the OpenAI-compatible model listing endpoint.
 const ModelsPath = "/models"
+
+// ToolMode selects how tool definitions are delivered to an OpenAI-compatible
+// server for a request.
+type ToolMode string
+
+const (
+	// ToolModeNative sends tool schemas in the wire "tools" array. When
+	// Options.TextToolFallback is true, text recovery remains active as a
+	// safety net if the server returns no structured tool_calls.
+	ToolModeNative ToolMode = "native"
+	// ToolModeTextFallback omits the wire "tools" array, appends deterministic
+	// tool instructions and schemas to the system prompt, and relies on
+	// TextToolFallback to recover tool calls from assistant text.
+	ToolModeTextFallback ToolMode = "text_fallback"
+)
 
 // Options configure one provider's use of this wire.
 //
@@ -103,6 +119,11 @@ type Options struct {
 	// running it executes prose. Every recovery is reported in
 	// Response.Decoding.FallbackFormat.
 	TextToolFallback bool
+	// ResolveToolMode selects whether a request sends native wire tools or uses
+	// text-fallback-only prompt injection. Nil defaults to ToolModeNative.
+	// ToolModeTextFallback is only honored when TextToolFallback is true, so
+	// hosted providers with TextToolFallback: false always send native wire tools.
+	ResolveToolMode func(ctx context.Context, req llm.Request) ToolMode
 	// HeaderTimeout bounds the wait for response headers: zero keeps the
 	// transport's default for the endpoint (see transport.Client) unless
 	// StallTimeout is negative (which disables both), and negative disables
@@ -298,7 +319,8 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err := a.opts.Validate(req); err != nil {
 		return nil, err
 	}
-	body, err := a.buildRequest(req)
+	mode := a.resolveToolMode(ctx, req)
+	body, err := a.buildRequestWithMode(req, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -313,6 +335,16 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		return nil, err
 	}
 	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).bindContext(ctx), nil
+}
+
+func (a *Adapter) resolveToolMode(ctx context.Context, req llm.Request) ToolMode {
+	if !a.opts.TextToolFallback || a.opts.ResolveToolMode == nil {
+		return ToolModeNative
+	}
+	if a.opts.ResolveToolMode(ctx, req) == ToolModeTextFallback {
+		return ToolModeTextFallback
+	}
+	return ToolModeNative
 }
 
 // AttemptGateSupported declares that every chat-completions HTTP attempt,
@@ -335,6 +367,10 @@ func (a *Adapter) appliedMaxTokens(req llm.Request) int {
 }
 
 func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
+	return a.buildRequestWithMode(req, a.resolveToolMode(context.Background(), req))
+}
+
+func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireRequest, error) {
 	maxTokens := a.appliedMaxTokens(req)
 	effort := req.Effort
 	if !a.opts.SendReasoningEffort {
@@ -363,8 +399,17 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 	if a.opts.SendOllamaNumCtx && req.NumCtx > 0 {
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
-	if req.System != "" {
-		out.Messages = append(out.Messages, wireMessage{Role: "system", Content: req.System})
+	system := req.System
+	if mode == ToolModeTextFallback && len(req.Tools) > 0 {
+		toolPrompt := formatFallbackToolsPrompt(req.Tools)
+		if system != "" {
+			system += "\n\n" + toolPrompt
+		} else {
+			system = toolPrompt
+		}
+	}
+	if system != "" {
+		out.Messages = append(out.Messages, wireMessage{Role: "system", Content: system})
 	}
 	for i, msg := range req.Messages {
 		converted, err := toWireMessages(msg, a.opts.Name)
@@ -379,17 +424,52 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 			out.Messages = append(out.Messages, wm)
 		}
 	}
-	for _, tool := range req.Tools {
-		params := tool.InputSchema
-		if len(params) == 0 {
-			params = json.RawMessage(`{"type":"object","properties":{}}`)
+	if mode != ToolModeTextFallback {
+		for _, tool := range req.Tools {
+			params := tool.InputSchema
+			if len(params) == 0 {
+				params = json.RawMessage(`{"type":"object","properties":{}}`)
+			}
+			out.Tools = append(out.Tools, wireTool{
+				Type:     "function",
+				Function: wireFunction{Name: tool.Name, Description: tool.Description, Parameters: params},
+			})
 		}
-		out.Tools = append(out.Tools, wireTool{
-			Type:     "function",
-			Function: wireFunction{Name: tool.Name, Description: tool.Description, Parameters: params},
-		})
 	}
 	return out, nil
+}
+
+// formatFallbackToolsPrompt renders compact, deterministic tool-calling
+// instructions for models running in ToolModeTextFallback. Determinism keeps
+// prompt prefix caching stable across turns on local engines.
+func formatFallbackToolsPrompt(tools []llm.ToolSchema) string {
+	var b strings.Builder
+	b.WriteString("You may call tools by emitting one or more blocks in this exact format:\n")
+	b.WriteString("<tool_call>\n")
+	b.WriteString(`{"name": "<tool_name>", "arguments": {<json_arguments>}}`)
+	b.WriteString("\n</tool_call>\n\nAvailable tools:")
+	for _, tool := range tools {
+		b.WriteString("\n- ")
+		b.WriteString(tool.Name)
+		if desc := strings.TrimSpace(tool.Description); desc != "" {
+			b.WriteString(": ")
+			b.WriteString(desc)
+		}
+		b.WriteString("\n  parameters: ")
+		b.WriteString(compactSchemaJSON(tool.InputSchema))
+	}
+	return b.String()
+}
+
+func compactSchemaJSON(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return `{"type":"object","properties":{}}`
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err == nil {
+		return buf.String()
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 // toWireMessages converts one neutral message, which may become several.

@@ -161,6 +161,9 @@ type VerifyDeps struct {
 	// RequireBudgetEnvelope forces verification requests to supply a valid
 	// signed budget_envelope even when BudgetKey is resolved from WAYLODE_BUDGET_KEY_PATH.
 	RequireBudgetEnvelope bool
+	// CreditAuthorizer, when set, authorizes metered verification spend
+	// fail-closed against `gitpulse-relay`.
+	CreditAuthorizer RelayCreditAuthorizer
 }
 
 // VerifyRunner owns verification jobs. Storage claims make a request replay
@@ -209,12 +212,13 @@ func NewVerifyRunner(deps VerifyDeps) (*VerifyRunner, error) {
 // path list and no criteria: the changed paths come from git and the criteria
 // from the stored board item.
 type VerifyTaskParams struct {
-	RequestID      string `json:"request_id"`
-	ItemID         string `json:"item_id"`
-	Worktree       string `json:"worktree"`
-	Base           string `json:"base"`
-	Head           string `json:"head"`
-	BudgetEnvelope string `json:"budget_envelope,omitempty"`
+	RequestID         string `json:"request_id"`
+	ItemID            string `json:"item_id"`
+	Worktree          string `json:"worktree"`
+	Base              string `json:"base"`
+	Head              string `json:"head"`
+	BudgetEnvelope    string `json:"budget_envelope,omitempty"`
+	EstimatedCostNano uint64 `json:"estimated_cost_nano,omitempty"`
 }
 
 // VerifyGetParams is the work.verify.get request.

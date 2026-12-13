@@ -1066,8 +1066,8 @@ func TestServeHostPlaneExamplesMatchSchema(t *testing.T) {
 		if !strings.Contains(joined, `missing required "params" object`) {
 			t.Errorf("expected missing required params error, got: %v", got)
 		}
-		if !strings.Contains(joined, `missing required field "hard_rules"`) {
-			t.Errorf("expected missing required field \"hard_rules\", got: %v", got)
+		if !strings.Contains(joined, `missing required field "withholds_provider_credentials"`) {
+			t.Errorf("expected missing required field \"withholds_provider_credentials\", got: %v", got)
 		}
 		if !strings.Contains(joined, `missing always-served op "policy.check.file"`) {
 			t.Errorf("expected missing always-served op error, got: %v", got)

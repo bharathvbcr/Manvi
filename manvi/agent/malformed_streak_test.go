@@ -104,7 +104,9 @@ func TestRepeatedMalformedResponsesStopAtCap(t *testing.T) {
 func TestRepeatedMalformedResponsesEscalateAdaptiveEffort(t *testing.T) {
 	var turns []replay.Turn
 	for i := 0; i < 6; i++ {
-		turns = append(turns, malformedTurn("write_file", "truncated arguments"))
+		// Syntax failure (not output-cap truncation): Stage 2 raises effort
+		// only when hitOutputCap is false.
+		turns = append(turns, malformedSyntaxTurn("write_file", "invalid json syntax"))
 	}
 	h := buildOn(t, localLadder(), turns, func(c *Config) {
 		c.Effort = "low"

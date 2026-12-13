@@ -130,7 +130,8 @@ func Models() []string { return catalogue.Models() }
 // Capability returns the capability for a Bedrock model ID. Built-in catalogue
 // entries return their exact capability; other valid Bedrock Anthropic model or
 // inference-profile IDs (e.g. eu.anthropic.claude-*, apac.anthropic.claude-*,
-// anthropic.claude-*) are also accepted with standard Claude capabilities.
+// global.anthropic.claude-*, anthropic.claude-*) are also accepted with
+// standard Claude capabilities.
 func Capability(model string) (llm.Capability, bool) {
 	if cap, ok := catalogue.Lookup(model); ok {
 		return cap, true
@@ -138,15 +139,29 @@ func Capability(model string) (llm.Capability, bool) {
 	if !IsValidModelID(model) {
 		return llm.Capability{}, false
 	}
+	if norm := normalizeModelID(model); norm != model {
+		if cap, ok := catalogue.Lookup(norm); ok {
+			cap.Model = model
+			return cap, true
+		}
+	}
+	reasoning := strings.Contains(model, "3-7") || strings.Contains(model, "sonnet-4") || strings.Contains(model, "opus-4")
+	maxOut := 8192
+	var effortLevels []string
+	if reasoning {
+		maxOut = 64000
+		effortLevels = []string{"low", "medium", "high"}
+	}
 	return llm.Capability{
 		Provider:          Name,
 		Model:             model,
 		ContextWindow:     200000,
-		MaxOutputTokens:   8192,
+		MaxOutputTokens:   maxOut,
 		SupportsTools:     true,
 		SupportsStreaming: true,
 		SupportsImages:    true,
-		SupportsReasoning: strings.Contains(model, "3-7") || strings.Contains(model, "sonnet-4") || strings.Contains(model, "opus-4"),
+		SupportsReasoning: reasoning,
+		EffortLevels:      effortLevels,
 	}, true
 }
 
@@ -195,7 +210,7 @@ func loadBedrockPrices() map[string]budget.Prices {
 
 func normalizeModelID(model string) string {
 	m := strings.TrimSpace(model)
-	for _, prefix := range []string{"us.", "eu.", "apac."} {
+	for _, prefix := range []string{"us.", "eu.", "apac.", "global."} {
 		if strings.HasPrefix(m, prefix) {
 			return strings.TrimPrefix(m, prefix)
 		}
@@ -204,8 +219,9 @@ func normalizeModelID(model string) string {
 }
 
 // PriceOf returns what a Bedrock model costs, for budget metering. Regional
-// inference profile prefixes (us., eu., apac.) are normalized before lookup.
-// Unknown models return false so active budget caps fail closed.
+// and global inference profile prefixes (us., eu., apac., global.) are
+// normalized before lookup. Unknown models return false so active budget caps
+// fail closed.
 func PriceOf(model string) (budget.Prices, bool) {
 	m := strings.TrimSpace(model)
 	if p, ok := prices[m]; ok {
@@ -291,6 +307,17 @@ func (a *Adapter) PriceOf(model string) (budget.Prices, bool) {
 // including retries, passes through transport.Client's admission gate.
 func (*Adapter) AttemptGateSupported() bool { return true }
 
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. 500 and 504
+// are excluded because they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 429, 503:
+		return true
+	}
+	return false
+}
+
 // AppliedMaxTokens answers budget.MaxTokensReporter with the exact max_tokens
 // bound Stream sends for req.
 func (a *Adapter) AppliedMaxTokens(req llm.Request) int {
@@ -309,6 +336,10 @@ func (a *Adapter) AppliedMaxTokens(req llm.Request) int {
 }
 
 // Stream begins a streaming Bedrock Runtime invocation for req.
+// Requests with ServiceTier "flex" use the Bedrock ConverseStream API with
+// serviceTier: {"type": "flex"}; standard/default requests use
+// InvokeModelWithResponseStream. Asynchronous "batch" requests are refused
+// here and must use package batch/bedrock instead.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
 	cap, ok := a.Capability(req.Model)
 	if !ok {
@@ -318,9 +349,21 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		return nil, err
 	}
 
+	tier := strings.ToLower(strings.TrimSpace(req.ServiceTier))
+	switch tier {
+	case "", llm.ServiceTierDefault:
+		// Standard on-demand streaming via InvokeModelWithResponseStream.
+	case llm.ServiceTierFlex:
+		return a.streamConverse(ctx, req, tier)
+	case llm.ServiceTierBatch:
+		return nil, errors.New("bedrock: batch service tier is asynchronous; use package batch/bedrock instead of synchronous Stream")
+	default:
+		return nil, fmt.Errorf("bedrock: unsupported service tier %q", req.ServiceTier)
+	}
+
 	maxTokens := a.AppliedMaxTokens(req)
 
-	bodyBytes, err := encodeAnthropicBedrockBody(req, maxTokens)
+	bodyBytes, err := EncodeAnthropicBedrockBody(req, maxTokens)
 	if err != nil {
 		return nil, fmt.Errorf("bedrock: encode request: %w", err)
 	}
@@ -336,6 +379,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	return &eventStream{
 		body:             resp.Body,
 		model:            req.Model,
+		serviceTier:      tier,
 		maxTokensApplied: maxTokens,
 		toolCalls:        map[int]*pendingToolCall{},
 	}, nil
@@ -480,16 +524,49 @@ func hmacSHA256(key []byte, data string) []byte {
 
 // --- Anthropic-on-Bedrock request encoding ---
 
+type bedrockThinking struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
+}
+
 type bedrockBody struct {
 	AnthropicVersion string           `json:"anthropic_version"`
 	MaxTokens        int              `json:"max_tokens"`
 	System           string           `json:"system,omitempty"`
 	Messages         []bedrockMessage `json:"messages"`
 	Tools            []bedrockTool    `json:"tools,omitempty"`
+	Thinking         *bedrockThinking `json:"thinking,omitempty"`
 	Temperature      *float64         `json:"temperature,omitempty"`
 	TopP             *float64         `json:"top_p,omitempty"`
 	TopK             *int             `json:"top_k,omitempty"`
 	StopSequences    []string         `json:"stop_sequences,omitempty"`
+}
+
+func thinkingConfigForEffort(effort string, maxTokens int) *bedrockThinking {
+	var budget int
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "":
+		return nil
+	case "low":
+		budget = 1024
+	case "medium":
+		budget = 4096
+	case "high":
+		budget = 16384
+	case "max":
+		budget = 32768
+	default:
+		budget = 4096
+	}
+	if maxTokens > 1024 && budget >= maxTokens {
+		budget = maxTokens - 1
+	} else if maxTokens > 1 && maxTokens <= 1024 && budget >= maxTokens {
+		budget = maxTokens / 2
+	}
+	return &bedrockThinking{
+		Type:         "enabled",
+		BudgetTokens: budget,
+	}
 }
 
 type bedrockMessage struct {
@@ -501,6 +578,12 @@ type bedrockTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+// EncodeAnthropicBedrockBody encodes req into the Anthropic-on-Bedrock JSON
+// request body used by InvokeModelWithResponseStream and Bedrock Batch jobs.
+func EncodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) {
+	return encodeAnthropicBedrockBody(req, maxTokens)
 }
 
 func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) {
@@ -577,6 +660,7 @@ func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) 
 		System:           req.System,
 		Messages:         msgs,
 		Tools:            tools,
+		Thinking:         thinkingConfigForEffort(req.Effort, maxTokens),
 		Temperature:      req.Temperature,
 		TopP:             req.TopP,
 		TopK:             req.TopK,
@@ -596,6 +680,7 @@ type pendingToolCall struct {
 type eventStream struct {
 	body             io.ReadCloser
 	model            string
+	serviceTier      string
 	maxTokensApplied int
 
 	textBuf      strings.Builder
@@ -603,6 +688,7 @@ type eventStream struct {
 	toolCalls    map[int]*pendingToolCall
 	toolOrder    []int
 	usage        llm.Usage
+	promptSeen   bool
 	stopReason   llm.StopReason
 	done         bool
 	err          error
@@ -613,7 +699,7 @@ func (s *eventStream) Next() (llm.Chunk, error) {
 		return llm.Chunk{}, io.EOF
 	}
 	for {
-		payload, err := readEventStreamFrame(s.body)
+		msg, err := readEventStreamMessage(s.body)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				s.done = true
@@ -623,6 +709,16 @@ func (s *eventStream) Next() (llm.Chunk, error) {
 			s.done = true
 			return llm.Chunk{}, err
 		}
+		if msg.Headers[":message-type"] == "exception" {
+			exType := msg.Headers[":exception-type"]
+			if exType == "" {
+				exType = "unknownException"
+			}
+			s.err = fmt.Errorf("bedrock: eventstream exception %s: %s", exType, strings.TrimSpace(string(msg.Payload)))
+			s.done = true
+			return llm.Chunk{}, s.err
+		}
+		payload := msg.Payload
 		if len(payload) == 0 {
 			continue
 		}
@@ -699,6 +795,7 @@ func (s *eventStream) applyAnthropicEvent(raw []byte) (llm.Chunk, bool, bool) {
 		if ev.Message.Usage.CacheCreationInputTokens > 0 {
 			s.usage.CacheWriteTokens = ev.Message.Usage.CacheCreationInputTokens
 		}
+		s.promptSeen = s.usage.InputTokens+s.usage.CacheReadTokens+s.usage.CacheWriteTokens > 0
 	case "content_block_start":
 		if ev.ContentBlock.Type == "tool_use" {
 			tc := &pendingToolCall{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
@@ -799,10 +896,10 @@ func (s *eventStream) Response() (llm.Response, error) {
 			reason = llm.StopEndTurn
 		}
 	}
-	// Anthropic's wire input_tokens counts only uncached input tokens, while
-	// llm.Usage.InputTokens is the whole prompt (matching anthropic.wholePrompt).
-	usage := s.usage
-	usage.InputTokens += usage.CacheReadTokens + usage.CacheWriteTokens
+	usage := wholePrompt(s.usage)
+	if usage.ServiceTier == "" && s.serviceTier != "" {
+		usage.ServiceTier = s.serviceTier
+	}
 	return llm.Response{
 		Message: llm.Message{
 			Role:    llm.RoleAssistant,
@@ -818,33 +915,64 @@ func (s *eventStream) Response() (llm.Response, error) {
 	}, nil
 }
 
+// UsageSoFar reports the usage seen so far, answering budget.UsageReporter.
+// The prompt counts are final once message_start has arrived; the output
+// count is whatever the stream reached, and a caller bounding a cut-short
+// attempt must not treat it as final.
+func (s *eventStream) UsageSoFar() (llm.Usage, bool) {
+	return wholePrompt(s.usage), s.promptSeen
+}
+
+// wholePrompt restates usage in llm.Usage's terms. Anthropic's wire
+// input_tokens counts only uncached input tokens, while llm.Usage.InputTokens
+// is the whole prompt (matching anthropic.wholePrompt).
+func wholePrompt(u llm.Usage) llm.Usage {
+	u.InputTokens += u.CacheReadTokens + u.CacheWriteTokens
+	return u
+}
+
 func (s *eventStream) Close() error {
 	return s.body.Close()
 }
 
+type eventStreamMessage struct {
+	Headers map[string]string
+	Payload []byte
+}
+
 // readEventStreamFrame reads one AWS EventStream binary message and returns its
-// payload bytes. Frame layout:
+// payload bytes.
+func readEventStreamFrame(r io.Reader) ([]byte, error) {
+	msg, err := readEventStreamMessage(r)
+	if err != nil {
+		return nil, err
+	}
+	return msg.Payload, nil
+}
+
+// readEventStreamMessage reads one AWS EventStream binary message and returns
+// both its parsed headers and payload bytes. Frame layout:
 //
 //	[total_len: 4][headers_len: 4][prelude_crc: 4][headers: headers_len][payload: ...][msg_crc: 4]
-func readEventStreamFrame(r io.Reader) ([]byte, error) {
+func readEventStreamMessage(r io.Reader) (eventStreamMessage, error) {
 	var prelude [12]byte
 	if _, err := io.ReadFull(r, prelude[:]); err != nil {
-		return nil, err
+		return eventStreamMessage{}, err
 	}
 	totalLen := binary.BigEndian.Uint32(prelude[0:4])
 	headersLen := binary.BigEndian.Uint32(prelude[4:8])
 	preludeCRC := binary.BigEndian.Uint32(prelude[8:12])
 	if crc32.ChecksumIEEE(prelude[0:8]) != preludeCRC {
-		return nil, errors.New("bedrock: eventstream prelude CRC mismatch")
+		return eventStreamMessage{}, errors.New("bedrock: eventstream prelude CRC mismatch")
 	}
 	const minFrameLen = 16
 	const maxFrameLen = 16 << 20
 	if totalLen < minFrameLen || totalLen > maxFrameLen || 12+headersLen+4 > totalLen {
-		return nil, fmt.Errorf("bedrock: invalid eventstream frame length %d (headers %d)", totalLen, headersLen)
+		return eventStreamMessage{}, fmt.Errorf("bedrock: invalid eventstream frame length %d (headers %d)", totalLen, headersLen)
 	}
 	rest := make([]byte, totalLen-12)
 	if _, err := io.ReadFull(r, rest); err != nil {
-		return nil, err
+		return eventStreamMessage{}, err
 	}
 	payloadEnd := len(rest) - 4
 	msgCRC := binary.BigEndian.Uint32(rest[payloadEnd:])
@@ -852,20 +980,123 @@ func readEventStreamFrame(r io.Reader) ([]byte, error) {
 	_, _ = h.Write(prelude[:])
 	_, _ = h.Write(rest[:payloadEnd])
 	if h.Sum32() != msgCRC {
-		return nil, errors.New("bedrock: eventstream message CRC mismatch")
+		return eventStreamMessage{}, errors.New("bedrock: eventstream message CRC mismatch")
 	}
-	return rest[headersLen:payloadEnd], nil
+	headers, err := parseEventStreamHeaders(rest[:headersLen])
+	if err != nil {
+		return eventStreamMessage{}, err
+	}
+	return eventStreamMessage{
+		Headers: headers,
+		Payload: rest[headersLen:payloadEnd],
+	}, nil
+}
+
+// parseEventStreamHeaders decodes AWS EventStream binary header blocks.
+// String-valued headers (type 7) are returned in the map; other typed headers
+// are validated and skipped according to the AWS EventStream specification.
+func parseEventStreamHeaders(raw []byte) (map[string]string, error) {
+	headers := make(map[string]string)
+	pos := 0
+	for pos < len(raw) {
+		nameLen := int(raw[pos])
+		pos++
+		if pos+nameLen+1 > len(raw) {
+			return nil, errors.New("bedrock: truncated eventstream header name")
+		}
+		name := string(raw[pos : pos+nameLen])
+		pos += nameLen
+		valType := raw[pos]
+		pos++
+		switch valType {
+		case 0, 1: // bool true / false (0 bytes)
+		case 2: // byte (1 byte)
+			if pos+1 > len(raw) {
+				return nil, errors.New("bedrock: truncated eventstream byte header")
+			}
+			pos++
+		case 3: // short (2 bytes)
+			if pos+2 > len(raw) {
+				return nil, errors.New("bedrock: truncated eventstream short header")
+			}
+			pos += 2
+		case 4: // int (4 bytes)
+			if pos+4 > len(raw) {
+				return nil, errors.New("bedrock: truncated eventstream int header")
+			}
+			pos += 4
+		case 5, 8: // long / timestamp (8 bytes)
+			if pos+8 > len(raw) {
+				return nil, errors.New("bedrock: truncated eventstream long header")
+			}
+			pos += 8
+		case 6: // bytes (2-byte length + data)
+			if pos+2 > len(raw) {
+				return nil, errors.New("bedrock: truncated eventstream bytes header length")
+			}
+			vlen := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+			pos += 2
+			if pos+vlen > len(raw) {
+				return nil, errors.New("bedrock: truncated eventstream bytes header value")
+			}
+			pos += vlen
+		case 7: // string (2-byte length + UTF-8 string)
+			if pos+2 > len(raw) {
+				return nil, errors.New("bedrock: truncated eventstream string header length")
+			}
+			vlen := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+			pos += 2
+			if pos+vlen > len(raw) {
+				return nil, errors.New("bedrock: truncated eventstream string header value")
+			}
+			headers[name] = string(raw[pos : pos+vlen])
+			pos += vlen
+		case 9: // uuid (16 bytes)
+			if pos+16 > len(raw) {
+				return nil, errors.New("bedrock: truncated eventstream uuid header")
+			}
+			pos += 16
+		default:
+			return nil, fmt.Errorf("bedrock: unknown eventstream header value type %d", valType)
+		}
+	}
+	return headers, nil
 }
 
 // encodeEventStreamFrame encodes a payload into a valid AWS EventStream binary
-// frame (used by tests).
+// frame with no headers (used by tests).
 func encodeEventStreamFrame(payload []byte) []byte {
-	totalLen := uint32(12 + len(payload) + 4)
+	return encodeEventStreamFrameWithHeaders(nil, payload)
+}
+
+// encodeEventStreamFrameWithHeaders encodes string headers and a payload into
+// a valid AWS EventStream binary frame (used by tests).
+func encodeEventStreamFrameWithHeaders(headers map[string]string, payload []byte) []byte {
+	var hdrBuf []byte
+	if len(headers) > 0 {
+		keys := make([]string, 0, len(headers))
+		for k := range headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := headers[k]
+			hdrBuf = append(hdrBuf, byte(len(k)))
+			hdrBuf = append(hdrBuf, k...)
+			hdrBuf = append(hdrBuf, 7) // string type
+			var vlen [2]byte
+			binary.BigEndian.PutUint16(vlen[:], uint16(len(v)))
+			hdrBuf = append(hdrBuf, vlen[:]...)
+			hdrBuf = append(hdrBuf, v...)
+		}
+	}
+	totalLen := uint32(12 + len(hdrBuf) + len(payload) + 4)
 	buf := make([]byte, totalLen)
 	binary.BigEndian.PutUint32(buf[0:4], totalLen)
-	binary.BigEndian.PutUint32(buf[4:8], 0)
+	binary.BigEndian.PutUint32(buf[4:8], uint32(len(hdrBuf)))
 	binary.BigEndian.PutUint32(buf[8:12], crc32.ChecksumIEEE(buf[0:8]))
-	copy(buf[12:12+len(payload)], payload)
-	binary.BigEndian.PutUint32(buf[12+len(payload):], crc32.ChecksumIEEE(buf[:12+len(payload)]))
+	copy(buf[12:12+len(hdrBuf)], hdrBuf)
+	copy(buf[12+len(hdrBuf):12+len(hdrBuf)+len(payload)], payload)
+	binary.BigEndian.PutUint32(buf[12+len(hdrBuf)+len(payload):], crc32.ChecksumIEEE(buf[:12+len(hdrBuf)+len(payload)]))
 	return buf
 }

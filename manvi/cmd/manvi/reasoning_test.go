@@ -20,7 +20,7 @@ func doctorText(t *testing.T, set map[string]string) string {
 		}
 	}
 	var out bytes.Buffer
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	return strings.Join(strings.Fields(out.String()), " ")

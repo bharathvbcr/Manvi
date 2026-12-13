@@ -12,8 +12,8 @@ import (
 // the part with a rule in it.
 func newLoopless() *Runner {
 	return &Runner{
-		actions: make(chan Action, 16),
-		cancels: map[string]context.CancelFunc{},
+		actions:  make(chan Action, 16),
+		sessions: map[string]*sessionCoordinator{},
 	}
 }
 

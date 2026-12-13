@@ -255,19 +255,25 @@ type HelloResult struct {
 	// restricted paths, repository boundary, git safety) are enforced by this
 	// server process. Detached socket clients cannot see the startup stderr
 	// warning when hard rules are disabled, so hello states it on the wire.
-	HardRules bool `json:"hard_rules"`
+	// Pointer with omitempty keeps explicit false on the wire while remaining
+	// optional in protocol 1.
+	HardRules *bool `json:"hard_rules,omitempty"`
 	// HardRulesOrigin records where HardRules came from (for example "default",
 	// "env", or a yolo posture origin from flags.EffectiveHardRules). Empty when
 	// an in-process embedder did not supply an origin.
-	HardRulesOrigin string `json:"hard_rules_origin"`
+	HardRulesOrigin string `json:"hard_rules_origin,omitempty"`
 	// AllowNeighbors reports whether policy.scope.allow_neighbors is enabled.
-	AllowNeighbors bool `json:"allow_neighbors"`
+	// Pointer with omitempty keeps explicit false on the wire while remaining
+	// optional in protocol 1.
+	AllowNeighbors *bool `json:"allow_neighbors,omitempty"`
 	// AllowSameDir reports whether policy.scope.allow_same_dir is enabled.
-	AllowSameDir bool `json:"allow_same_dir"`
+	// Pointer with omitempty keeps explicit false on the wire while remaining
+	// optional in protocol 1.
+	AllowSameDir *bool `json:"allow_same_dir,omitempty"`
 	// CommandAllowlistDefault reports how policy.check.command handles unlisted
 	// commands when enforce_allowlist is not set: "demote" under PostureHost and
 	// "enforce" under PostureDevCouncil.
-	CommandAllowlistDefault string `json:"command_allowlist_default"`
+	CommandAllowlistDefault string `json:"command_allowlist_default,omitempty"`
 	// BudgetRPC reports whether this serve process supports routing hosted
 	// provider budget checks over the host RPC channel.
 	BudgetRPC bool `json:"budget_rpc,omitempty"`

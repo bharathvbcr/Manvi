@@ -1724,8 +1724,15 @@ func (r *Registry) dispatch(ctx context.Context, call Call, override Handler) Re
 		r.touchGroupLocked(tool, r.currentTurn)
 		r.mu.Unlock()
 	}
-	if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
-		return *invalid
+	// BatchTool's InputSchema advertises strict per-item rules (including
+	// additionalProperties:false) to models and ValidateCall, but when the
+	// agent loop executes it via RunWith, runBatch validates the outer
+	// envelope and each item individually so one malformed item is refused
+	// without aborting valid sibling lookups.
+	if !(call.Name == BatchToolName && override != nil) {
+		if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
+			return *invalid
+		}
 	}
 	fn := tool.Handler
 	if override != nil {
@@ -1896,4 +1903,20 @@ func (r *Registry) Has(name string) bool {
 	defer r.mu.RUnlock()
 	_, ok := r.tools[name]
 	return ok
+}
+
+// Schema returns a read-only copy of the registered schema for name, or false
+// if no tool with that name is registered.
+func (r *Registry) Schema(name string) (llm.ToolSchema, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.tools[name]
+	if !ok {
+		return llm.ToolSchema{}, false
+	}
+	s := t.Schema
+	if len(s.InputSchema) > 0 {
+		s.InputSchema = slices.Clone(s.InputSchema)
+	}
+	return s, true
 }

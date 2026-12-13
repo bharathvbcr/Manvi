@@ -11,11 +11,22 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
+// SessionLifecycle tracks whether a session is active or draining toward teardown.
+type SessionLifecycle int
+
+// Session lifecycle states.
+const (
+	SessionActive SessionLifecycle = iota
+	SessionClosing
+)
+
 // AgentView is one session: a transcript, a composer, the approvals waiting on
 // an operator, and the status that describes the run.
 type AgentView struct {
 	ID    string
 	Title string
+
+	lifecycle SessionLifecycle
 
 	Scroll    *Scrollback
 	Prompt    *Prompt
@@ -367,6 +378,59 @@ func (v *AgentView) PushApproval(c *ApprovalCard) {
 	v.pending = append(v.pending, c)
 }
 
+// Lifecycle returns the session's current lifecycle state.
+func (v *AgentView) Lifecycle() SessionLifecycle {
+	if v == nil {
+		return SessionActive
+	}
+	return v.lifecycle
+}
+
+// Closing reports whether the session is currently draining toward teardown.
+func (v *AgentView) Closing() bool {
+	return v != nil && v.lifecycle == SessionClosing
+}
+
+// SetLifecycle updates the session's lifecycle state.
+func (v *AgentView) SetLifecycle(state SessionLifecycle) {
+	if v == nil {
+		return
+	}
+	v.lifecycle = state
+}
+
+// DenyAllApprovals denies and drains the active approval card and every queued
+// approval card behind it, returning the refusal effects to dispatch.
+func (v *AgentView) DenyAllApprovals(reason string) []Effect {
+	if v == nil {
+		return nil
+	}
+	var effects []Effect
+	denyCard := func(c *ApprovalCard) {
+		if c == nil {
+			return
+		}
+		decision := ui.Decision{Allow: false, Reason: reason}
+		v.Apply(ui.Event{
+			Kind: ui.KindApprovalDone, At: time.Now().UTC(),
+			ApprovalID: c.Request.ID, Rule: c.Request.Rule,
+			Path: c.Request.Path, Subject: c.Request.Subject,
+			Text: decisionText(decision),
+		})
+		effects = append(effects, denyEffect(c.Reply, reason))
+	}
+	if v.approval != nil {
+		denyCard(v.approval)
+		v.approval = nil
+	}
+	for _, c := range v.pending {
+		denyCard(c)
+	}
+	v.pending = nil
+	v.retiredSincePaint = false
+	return effects
+}
+
 // PopApproval retires the active card and promotes the next.
 func (v *AgentView) PopApproval() {
 	v.approval = nil
@@ -490,6 +554,7 @@ func (v *AgentView) SetTitle(title string) {
 func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, spark []float64, fxOn bool) render.Rect {
 	if r.Empty() {
 		v.promptRect = render.Rect{}
+		v.Prompt.ResetViewport()
 		return render.Rect{}
 	}
 	b.Fill(r, ' ', th.Base())
@@ -554,7 +619,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	if m := sessionMargin(area.W); m > 0 {
 		area = area.Pad(0, m, 0, m)
 	}
-	if drawerRect.Empty() && v.Focus == CtxInspector {
+	if drawerRect.Empty() && v.Focus == CtxInspector && (v.Inspector == nil || !v.Inspector.modal || area.W < inspectorModalMinWidth) {
 		v.Focus = CtxPrompt
 	}
 
@@ -685,6 +750,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		} else if !promptRect.Empty() {
 			v.drawCompactApprovalStrip(b, render.Rect{X: promptRect.X, Y: promptRect.Y, W: promptRect.W, H: 1}, th)
 			v.promptRect = render.Rect{}
+			v.Prompt.ResetViewport()
 			shortApprovalInPrompt = true
 		}
 	}

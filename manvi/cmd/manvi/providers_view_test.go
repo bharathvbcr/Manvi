@@ -34,7 +34,7 @@ func TestProvidersIsATableWithTheRemedyBeneath(t *testing.T) {
 	providersEnv(t, key, "  wrkspc_fixture01  ")
 
 	var out bytes.Buffer
-	if err := showProviders(&out, pinnedTo(t, "http://127.0.0.1:1/v1")); err != nil {
+	if err := showProviders(t.Context(), &out, pinnedTo(t, "http://127.0.0.1:1/v1")); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
@@ -104,7 +104,7 @@ func TestABadWorkspaceIsShownAndRefused(t *testing.T) {
 	reg := pinnedTo(t, "http://127.0.0.1:1/v1")
 
 	var out bytes.Buffer
-	if err := showProviders(&out, reg); err != nil {
+	if err := showProviders(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "anthropic  misconfigured  ANTHROPIC_API_KEY · ANTHROPIC_WORKSPACE_ID: workspace id contains ' '") {
@@ -126,7 +126,7 @@ func TestTheFallbackKeyIsReportedOnTheAnthropicRow(t *testing.T) {
 	t.Setenv(credentials.AnthropicFallbackWorkspaceEnv, " wrkspc_fallback01 ")
 
 	var out bytes.Buffer
-	if err := showProviders(&out, pinnedTo(t, "http://127.0.0.1:1/v1")); err != nil {
+	if err := showProviders(t.Context(), &out, pinnedTo(t, "http://127.0.0.1:1/v1")); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
@@ -174,7 +174,7 @@ func TestABadFallbackWorkspaceIsShownAndRefused(t *testing.T) {
 			reg := pinnedTo(t, "http://127.0.0.1:1/v1")
 
 			var out bytes.Buffer
-			if err := showProviders(&out, reg); err != nil {
+			if err := showProviders(t.Context(), &out, reg); err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(out.String(), "anthropic  misconfigured") || !strings.Contains(out.String(), tc.want) {
@@ -250,7 +250,7 @@ func TestProvidersReportsEmptyModelLocalServerAndActiveDefault(t *testing.T) {
 	reg := pinnedTo(t, emptyOllama.URL+"/v1")
 
 	var out bytes.Buffer
-	if err := showProviders(&out, reg); err != nil {
+	if err := showProviders(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()

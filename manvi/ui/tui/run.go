@@ -41,6 +41,15 @@ type Config struct {
 	Scrubber *credentials.Scrubber
 }
 
+// sessionCoordinator serializes turn execution, cancellation, and close
+// teardown for a single session.
+type sessionCoordinator struct {
+	state         SessionLifecycle
+	cancel        context.CancelFunc
+	turnDone      chan struct{}
+	closeInFlight bool
+}
+
 // Runner owns the terminal, the painter, and the loop.
 type Runner struct {
 	cfg     Config
@@ -62,8 +71,7 @@ type Runner struct {
 	editors sync.WaitGroup
 
 	mu       sync.Mutex
-	cancels  map[string]context.CancelFunc
-	turnDone map[string]chan struct{}
+	sessions map[string]*sessionCoordinator
 	// closeDrainTimeout overrides turnDrainTimeout for EffectCloseSession when
 	// set (used by tests).
 	closeDrainTimeout time.Duration
@@ -106,8 +114,7 @@ func New(cfg Config) (*Runner, error) {
 		term:     t,
 		app:      newAppFor(th, cfg.Host, t),
 		actions:  make(chan Action, 512),
-		cancels:  map[string]context.CancelFunc{},
-		turnDone: map[string]chan struct{}{},
+		sessions: map[string]*sessionCoordinator{},
 		done:     make(chan struct{}),
 		focused:  true,
 	}, nil
@@ -186,16 +193,37 @@ func (r *Runner) drainLocal(ctx context.Context) {
 // finish saving their logs.
 const turnDrainTimeout = 15 * time.Second
 
+func (r *Runner) coordinatorLocked(sessionID string) *sessionCoordinator {
+	if r.sessions == nil {
+		r.sessions = map[string]*sessionCoordinator{}
+	}
+	sc := r.sessions[sessionID]
+	if sc == nil {
+		sc = &sessionCoordinator{state: SessionActive}
+		r.sessions[sessionID] = sc
+	}
+	return sc
+}
+
+func (r *Runner) pruneCoordinatorLocked(sessionID string) {
+	sc := r.sessions[sessionID]
+	if sc != nil && sc.state == SessionActive && sc.cancel == nil && sc.turnDone == nil && !sc.closeInFlight {
+		delete(r.sessions, sessionID)
+	}
+}
+
 // shutdownTurns cancels every running turn and waits, up to d, for their
 // goroutines. A turn's own tail persists its session, so waiting is what
 // gets the cancelled turn's log onto disk before the caller releases the
 // session's lease. A turn that outlives d is reported, not waited on forever.
 func (r *Runner) shutdownTurns(d time.Duration) error {
 	r.mu.Lock()
-	ids := make([]string, 0, len(r.cancels))
-	for id, cancel := range r.cancels {
-		ids = append(ids, id)
-		cancel()
+	ids := make([]string, 0, len(r.sessions))
+	for id, sc := range r.sessions {
+		if sc.cancel != nil {
+			ids = append(ids, id)
+			sc.cancel()
+		}
 	}
 	r.mu.Unlock()
 	sort.Strings(ids)
@@ -204,7 +232,12 @@ func (r *Runner) shutdownTurns(d time.Duration) error {
 	}
 	if !r.waitTurns(d) {
 		r.mu.Lock()
-		n := len(r.cancels)
+		n := 0
+		for _, sc := range r.sessions {
+			if sc.cancel != nil {
+				n++
+			}
+		}
 		r.mu.Unlock()
 		return fmt.Errorf("tui: %d turn(s) still running %s after quit; their logs may not be saved", n, d)
 	}
@@ -239,8 +272,8 @@ func (r *Runner) Busy(exclude string) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var out []string
-	for id := range r.cancels {
-		if id != exclude {
+	for id, sc := range r.sessions {
+		if id != exclude && sc.cancel != nil {
 			out = append(out, id)
 		}
 	}
@@ -625,6 +658,10 @@ func cleanAction(act Action, clean func(string) string) Action {
 	case ActionTurnEnded:
 		t.Err = cleanError(t.Err, clean)
 		return t
+
+	case actionSessionCloseFailed:
+		t.Err = cleanError(t.Err, clean)
+		return t
 	}
 	return act
 }
@@ -853,7 +890,10 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 
 	case EffectCancel:
 		r.mu.Lock()
-		cancel := r.cancels[t.SessionID]
+		var cancel context.CancelFunc
+		if sc := r.sessions[t.SessionID]; sc != nil {
+			cancel = sc.cancel
+		}
 		r.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -862,9 +902,13 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 
 	case EffectForceStop:
 		r.mu.Lock()
-		cancel := r.cancels[t.SessionID]
-		delete(r.cancels, t.SessionID)
-		delete(r.turnDone, t.SessionID)
+		var cancel context.CancelFunc
+		if sc := r.sessions[t.SessionID]; sc != nil {
+			cancel = sc.cancel
+			sc.cancel = nil
+			sc.turnDone = nil
+			r.pruneCoordinatorLocked(t.SessionID)
+		}
 		r.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -889,30 +933,67 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 		}()
 
 	case EffectCloseSession:
-		go func() {
-			r.mu.Lock()
-			cancel := r.cancels[t.SessionID]
-			done := r.turnDone[t.SessionID]
+		r.mu.Lock()
+		sc := r.coordinatorLocked(t.SessionID)
+		if sc.closeInFlight {
 			r.mu.Unlock()
+			return
+		}
+		sc.state = SessionClosing
+		sc.closeInFlight = true
+		cancel := sc.cancel
+		done := sc.turnDone
+		r.mu.Unlock()
+
+		go func() {
 			if cancel != nil {
 				cancel()
-				r.cfg.Host.Cancel(t.SessionID)
 			}
+			r.cfg.Host.Cancel(t.SessionID)
 			if done != nil {
 				timeout := r.closeDrainTimeout
 				if timeout <= 0 {
 					timeout = turnDrainTimeout
 				}
 				timer := time.NewTimer(timeout)
+				drained := false
 				select {
+				case <-r.done:
+					// The loop is gone: nobody remains to see the removal, and
+					// waiting out the drain timeout would only keep this
+					// goroutine alive past shutdown.
+					timer.Stop()
+					r.mu.Lock()
+					if cur := r.sessions[t.SessionID]; cur == sc {
+						cur.state = SessionActive
+						cur.closeInFlight = false
+						r.pruneCoordinatorLocked(t.SessionID)
+					}
+					r.mu.Unlock()
+					return
 				case <-done:
 					timer.Stop()
+					drained = true
 				case <-timer.C:
-					r.post(ActionNotice{
+					select {
+					case <-done:
+						drained = true
+					default:
+					}
+				}
+				if !drained {
+					r.mu.Lock()
+					if cur := r.sessions[t.SessionID]; cur == sc {
+						cur.state = SessionActive
+						cur.closeInFlight = false
+						r.pruneCoordinatorLocked(t.SessionID)
+					}
+					r.mu.Unlock()
+					r.post(actionSessionCloseFailed{
 						SessionID: t.SessionID,
-						Text:      "closing session timed out waiting for running turn to stop",
-						Status:    StatusWarn,
+						Err:       fmt.Errorf("could not close session: turn is still running after %s; lease remains held", timeout),
 					})
+					return
 				}
 			}
 			// A session's teardown runs on a fresh context. Cancelling the work
@@ -928,6 +1009,13 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 					Status:    StatusBlock,
 				})
 			}
+			r.mu.Lock()
+			if cur := r.sessions[t.SessionID]; cur == sc {
+				cur.state = SessionActive
+				cur.closeInFlight = false
+				r.pruneCoordinatorLocked(t.SessionID)
+			}
+			r.mu.Unlock()
 			r.post(actionRemoveSession{ID: t.SessionID})
 		}()
 
@@ -1006,18 +1094,32 @@ type actionRemoveSession struct{ ID string }
 
 func (actionRemoveSession) action() {}
 
+// actionSessionCloseFailed reports that closing a session could not complete
+// before the turn drain timeout, so the view stays visible and its lease stays held.
+type actionSessionCloseFailed struct {
+	SessionID string
+	Err       error
+}
+
+func (actionSessionCloseFailed) action() {}
+
 // startTurn runs work for a session, reporting start and end as actions.
 func (r *Runner) startTurn(parent context.Context, sessionID string, work func(context.Context) error) {
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	r.mu.Lock()
-	if r.cancels == nil {
-		r.cancels = map[string]context.CancelFunc{}
+	sc := r.coordinatorLocked(sessionID)
+	if sc.state == SessionClosing || sc.closeInFlight {
+		r.mu.Unlock()
+		cancel()
+		r.loopPost(ActionNotice{
+			SessionID: sessionID,
+			Text:      "session is closing",
+			Status:    StatusWarn,
+		})
+		return
 	}
-	if r.turnDone == nil {
-		r.turnDone = map[string]chan struct{}{}
-	}
-	if prev := r.cancels[sessionID]; prev != nil {
+	if sc.cancel != nil {
 		// One turn per session. Two would interleave their writes into one
 		// session log, and that log is the only thing the model's history is
 		// projected from.
@@ -1035,8 +1137,8 @@ func (r *Runner) startTurn(parent context.Context, sessionID string, work func(c
 		})
 		return
 	}
-	r.cancels[sessionID] = cancel
-	r.turnDone[sessionID] = done
+	sc.cancel = cancel
+	sc.turnDone = done
 	r.mu.Unlock()
 
 	r.loopPost(ActionTurnStarted{SessionID: sessionID})
@@ -1046,9 +1148,10 @@ func (r *Runner) startTurn(parent context.Context, sessionID string, work func(c
 		defer close(done)
 		defer func() {
 			r.mu.Lock()
-			if r.turnDone[sessionID] == done {
-				delete(r.cancels, sessionID)
-				delete(r.turnDone, sessionID)
+			if cur := r.sessions[sessionID]; cur == sc && cur.turnDone == done {
+				cur.cancel = nil
+				cur.turnDone = nil
+				r.pruneCoordinatorLocked(sessionID)
 			}
 			r.mu.Unlock()
 			cancel()
@@ -1062,7 +1165,7 @@ func (r *Runner) startTurn(parent context.Context, sessionID string, work func(c
 			canceled = true
 		}
 		r.mu.Lock()
-		active := r.turnDone[sessionID] == done
+		active := r.sessions[sessionID] == sc && sc.turnDone == done
 		r.mu.Unlock()
 		if active {
 			r.post(ActionTurnEnded{SessionID: sessionID, Err: err, Canceled: canceled})

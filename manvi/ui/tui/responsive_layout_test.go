@@ -112,10 +112,14 @@ func TestResponsiveLiveThoughtFallbackAndInspectorToggle(t *testing.T) {
 		Event:     ui.Event{Kind: ui.KindReasoning, Text: "evaluating narrow layout fallback"},
 	})
 
-	// At 100 columns (< inspectorMinWidth=116), drawerRect is empty so the
-	// compact liveThoughtPreview strip must appear, while Inspector.Open stays true.
+	// At 100 columns (< inspectorMinWidth=116), drawerRect is empty and modal
+	// is NOT auto-opened, so the compact liveThoughtPreview strip must appear
+	// unobstructed while Inspector.Open stays true.
 	buf := drawAt(a, 100, 24)
 	frame := bufferString(buf)
+	if !a.overlayRect.Empty() || !v.Inspector.rect.Empty() {
+		t.Fatalf("100 cols: must not auto-open modal on narrow draw, overlay=%+v ins=%+v", a.overlayRect, v.Inspector.rect)
+	}
 	if !strings.Contains(frame, "evaluating narrow layout fallback") {
 		t.Fatalf("100 cols: expected liveThoughtPreview strip when drawer is hidden:\n%s", frame)
 	}
@@ -123,12 +127,15 @@ func TestResponsiveLiveThoughtFallbackAndInspectorToggle(t *testing.T) {
 		t.Fatal("100 cols: AgentView.Draw must keep v.Inspector.Open unchanged")
 	}
 
-	// Pressing ctrl+b at 100 columns with the Inspector open closes it, says
-	// so, and must not silence live reasoning. (It used to claim a 116-column
-	// minimum while toggling, which described a drawer that was never drawn.)
+	// Pressing ctrl+b at 100 columns explicitly opens the modal overlay; a
+	// second ctrl+b closes it and keeps live reasoning visible.
 	key(a, "ctrl+b")
-	if v.Inspector.Open || a.notice != "inspector closed" {
-		t.Fatalf("ctrl+b at 100 cols: open=%v notice=%q, want closed with \"inspector closed\"", v.Inspector.Open, a.notice)
+	if !v.Inspector.Open || !v.Inspector.modal || !strings.Contains(a.notice, "modal") {
+		t.Fatalf("first ctrl+b at 100 cols: open=%v modal=%v notice=%q, want modal open", v.Inspector.Open, v.Inspector.modal, a.notice)
+	}
+	key(a, "ctrl+b")
+	if v.Inspector.Open || v.Inspector.modal || a.notice != "inspector closed" {
+		t.Fatalf("second ctrl+b at 100 cols: open=%v modal=%v notice=%q, want closed with \"inspector closed\"", v.Inspector.Open, v.Inspector.modal, a.notice)
 	}
 	buf = drawAt(a, 100, 24)
 	frame = bufferString(buf)
@@ -175,14 +182,15 @@ func TestResponsiveOverlayShortViewports(t *testing.T) {
 			buf := drawAt(a, 80, tc.height)
 			frame := bufferString(buf)
 
-			if ov.listRect.H < tc.minListItems {
-				t.Fatalf("H=%d: listRect.H = %d, want >= %d (overlayRect=%+v)", tc.height, ov.listRect.H, tc.minListItems, a.overlayRect)
+			listRect := ov.list.Rect()
+			if listRect.H < tc.minListItems {
+				t.Fatalf("H=%d: listRect.H = %d, want >= %d (overlayRect=%+v)", tc.height, listRect.H, tc.minListItems, a.overlayRect)
 			}
 			for i := 0; i < tc.minListItems; i++ {
 				if !strings.Contains(frame, items[i].Label) {
 					t.Fatalf("H=%d: expected item %q in frame:\n%s", tc.height, items[i].Label, frame)
 				}
-				if got := ov.ItemAt(ov.listRect.X+2, ov.listRect.Y+i); got != i {
+				if got := ov.ItemAt(listRect.X+2, listRect.Y+i); got != i {
 					t.Fatalf("H=%d: ItemAt row %d = %d, want %d", tc.height, i, got, i)
 				}
 			}

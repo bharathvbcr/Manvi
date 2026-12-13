@@ -90,10 +90,20 @@ const (
 	// own refusal says more than a pre-emptive one — but a request that is
 	// going to be truncated must not be indistinguishable from one that fits.
 	ContextOverflow Type = "context/overflow"
+	// HistoryEvicted records that older complete exchanges were omitted from
+	// the model-visible history to fit the context window. The original events
+	// remain in the log for audit and evidence; the projection skips messages
+	// in [FromSeq, ThroughSeq] and inserts a single harness notice in their
+	// place.
+	HistoryEvicted Type = "context/history_evicted"
 	// MalformedToolCall records a tool call the adapter could not reconstruct.
 	// It is not a policy denial and not a tool result: nothing ran, and the
 	// evidence trail must not imply that something did.
 	MalformedToolCall Type = "tool/malformed"
+	// MalformedRecovery records an adaptive recovery action taken by the
+	// malformed-call controller (such as narrowing the offered tool surface to
+	// core tools mid-turn or exhausting the malformed retry budget).
+	MalformedRecovery Type = "tool/malformed_recovery"
 	// DecodingCompensated records that an adapter had to work around how a
 	// server framed its response — recovering a tool call from plain text, or
 	// correcting a prefilled reasoning tag. Both mean the server is not
@@ -389,6 +399,15 @@ type (
 		Tool       string     `json:"tool,omitempty"`
 		Reason     string     `json:"reason"`
 	}
+	// MalformedRecoveryData records a malformed-controller recovery transition.
+	MalformedRecoveryData struct {
+		Action      string `json:"action"`
+		Reason      string `json:"reason,omitempty"`
+		Consecutive int    `json:"consecutive"`
+		Total       int    `json:"total"`
+		BeforeTools int    `json:"before_tools,omitempty"`
+		AfterTools  int    `json:"after_tools,omitempty"`
+	}
 	// DecodingData records adapter-level compensation for a server's framing.
 	DecodingData struct {
 		FallbackFormat        string `json:"fallback_format,omitempty"`
@@ -401,6 +420,19 @@ type (
 		EstimatedTokens int `json:"estimated_tokens"`
 		Threshold       int `json:"threshold"`
 		ContextWindow   int `json:"context_window"`
+	}
+	// EvictionData records a contiguous range of evicted history events and the
+	// explicit harness notice shown to the model in their place.
+	EvictionData struct {
+		// FromSeq and ThroughSeq are the inclusive sequence-number bounds of
+		// the evicted events in this log.
+		FromSeq    int `json:"from_seq"`
+		ThroughSeq int `json:"through_seq"`
+		// OmittedMessages is how many projected messages were omitted.
+		OmittedMessages int `json:"omitted_messages"`
+		// Notice is the explicit harness message inserted in place of the
+		// evicted exchanges so the model knows earlier history was omitted.
+		Notice string `json:"notice"`
 	}
 )
 
@@ -490,8 +522,13 @@ type projection struct {
 	// not have to replay and re-unmarshal l.events.
 	meta    []msgMeta
 	pending []llm.ContentBlock
-	// pendingSeq is the sequence number of the newest ToolResult in pending.
-	pendingSeq int
+	// pendingFirstSeq and pendingSeq are the inclusive sequence-number bounds
+	// of the ToolResult events currently buffered in pending.
+	pendingFirstSeq int
+	pendingSeq      int
+	// evicted reports whether any HistoryEvicted event was folded into this
+	// projection.
+	evicted bool
 	// toolsPrefix is the leading stale message count set by WhyToolsAdded frames.
 	toolsPrefix int
 	// through is the retention trim floor folded into this projection.
@@ -512,10 +549,28 @@ type projection struct {
 
 // msgMeta records per-message metadata kept in lockstep with projection.messages.
 type msgMeta struct {
-	seq     int
-	notice  bool
-	hollow  bool
-	emptied bool
+	fromSeq  int
+	seq      int
+	notice   bool
+	hollow   bool
+	emptied  bool
+	eviction *EvictionData
+}
+
+// MessageSpan describes one projected message and the inclusive event sequence
+// range in the log that produced it.
+type MessageSpan struct {
+	Message llm.Message
+	FromSeq int
+	ToSeq   int
+	// IsEvictionNotice is true when this message is a synthetic harness notice
+	// produced by a prior HistoryEvicted event.
+	IsEvictionNotice bool
+	// EvictedFromSeq, EvictedThroughSeq, and EvictedCount carry the prior
+	// eviction's bounds and omitted-message count when IsEvictionNotice is true.
+	EvictedFromSeq    int
+	EvictedThroughSeq int
+	EvictedCount      int
 }
 
 // keyedCompaction is a compaction that names its result: the call id it was
@@ -618,11 +673,10 @@ func (l *Log) Observe(fn func(Event)) {
 // long streaming session quadratic in its own token count.
 func (l *Log) extendProjection(t Type, seq int, payload any) {
 	switch t {
-	case ToolResultCompacted:
-		// A compaction changes how an EARLIER tool result replays, so no
+	case ToolResultCompacted, HistoryEvicted:
+		// A compaction or eviction changes how EARLIER events replay, so no
 		// incremental extension is sound. Invalidate wholesale; compactions
-		// are rare (once per window overflow), so the next derive pays one
-		// full replay.
+		// and evictions are rare, so the next derive pays one full replay.
 		l.proj.valid = false
 		return
 	case WireFrame:
@@ -652,14 +706,14 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		}
 		l.proj.flushPending()
 		if t == UserMessage {
-			l.proj.appendMessage(data.Message, msgMeta{seq: seq})
+			l.proj.appendMessage(data.Message, msgMeta{fromSeq: seq, seq: seq})
 			l.proj.strippedWire.foldUser()
 			return
 		}
 		sendable := data.Message.HasSendableContent()
 		emptied := emptiedByStrip(data.Message)
 		idx := len(l.proj.meta)
-		l.proj.appendMessage(data.Message, msgMeta{seq: seq, hollow: !sendable, emptied: emptied})
+		l.proj.appendMessage(data.Message, msgMeta{fromSeq: seq, seq: seq, hollow: !sendable, emptied: emptied})
 		prefix := max(l.proj.toolsPrefix, l.proj.trimmed)
 		isStale := idx < prefix || (l.proj.suffixStart >= 0 && idx >= l.proj.suffixStart)
 		l.proj.strippedWire.foldAssistant(sendable, isStale && emptied)
@@ -673,7 +727,7 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 			return
 		}
 		l.proj.flushPending()
-		l.proj.appendMessage(NoticeMessage(data), msgMeta{seq: seq, notice: true})
+		l.proj.appendMessage(NoticeMessage(data), msgMeta{fromSeq: seq, seq: seq, notice: true})
 		l.proj.strippedWire.foldNotice(data)
 	case ToolResult:
 		data, ok := payload.(ToolResultData)
@@ -696,6 +750,9 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 			l.proj.toolsSplitPending = false
 		}
 		l.proj.results = append(l.proj.results, resultRef{seq: seq, id: data.ToolCallID})
+		if len(l.proj.pending) == 0 {
+			l.proj.pendingFirstSeq = seq
+		}
 		l.proj.pending = append(l.proj.pending, llm.ToolResultBlock{
 			ToolCallID: data.ToolCallID,
 			Content:    content,
@@ -714,8 +771,9 @@ func (p *projection) flushPending() {
 	if n == 0 {
 		return
 	}
-	p.appendMessage(llm.Message{Role: llm.RoleUser, Content: p.pending[:n:n]}, msgMeta{seq: p.pendingSeq})
+	p.appendMessage(llm.Message{Role: llm.RoleUser, Content: p.pending[:n:n]}, msgMeta{fromSeq: p.pendingFirstSeq, seq: p.pendingSeq})
 	p.pending = nil
+	p.pendingFirstSeq = 0
 	p.pendingSeq = 0
 	p.toolsSplitPending = false
 }
@@ -844,22 +902,41 @@ func (l *Log) rebuildProjection() error {
 		suffixStart: -1,
 	}
 	var edits []compaction
+	var rawEvictions []EvictionData
 	for _, event := range events {
-		if event.Type != ToolResultCompacted {
-			continue
-		}
-		var data CompactionData
-		if err := json.Unmarshal(event.Data, &data); err != nil {
-			return fmt.Errorf("session: event %d: %w", event.Seq, err)
-		}
-		edits = append(edits, compaction{seq: event.Seq, ref: data})
-		if data.ResultSeq > 0 {
-			proj.bySeq[data.ResultSeq] = keyedCompaction{id: data.ToolCallID, text: data.Text}
-		} else {
-			proj.compacted[data.ToolCallID] = data.Text
+		switch event.Type {
+		case ToolResultCompacted:
+			var data CompactionData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			edits = append(edits, compaction{seq: event.Seq, ref: data})
+			if data.ResultSeq > 0 {
+				proj.bySeq[data.ResultSeq] = keyedCompaction{id: data.ToolCallID, text: data.Text}
+			} else {
+				proj.compacted[data.ToolCallID] = data.Text
+			}
+		case HistoryEvicted:
+			var data EvictionData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			if err := validateEviction(data); err != nil {
+				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			rawEvictions = append(rawEvictions, data)
 		}
 	}
-
+	evictions := normalizeEvictions(rawEvictions)
+	emittedEviction := make([]bool, len(evictions))
+	evictionFor := func(seq int) int {
+		for i, ev := range evictions {
+			if seq >= ev.FromSeq && seq <= ev.ThroughSeq {
+				return i
+			}
+		}
+		return -1
+	}
 	var (
 		resultAt    = map[int]int{}
 		resultsBy   = map[llm.CallID][]int{}
@@ -877,6 +954,30 @@ func (l *Log) rebuildProjection() error {
 		}
 		pendingSeqs = nil
 	}
+	emitEvictionNotice := func(idx int) {
+		if emittedEviction[idx] {
+			return
+		}
+		emittedEviction[idx] = true
+		flushWithResults()
+		ev := evictions[idx]
+		evCopy := ev
+		noticeMsg := llm.Message{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: ev.Notice}},
+		}
+		proj.appendMessage(noticeMsg, msgMeta{
+			fromSeq:  ev.FromSeq,
+			seq:      ev.ThroughSeq,
+			eviction: &evCopy,
+		})
+		wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
+		proj.evicted = true
+		pos := len(proj.meta) - 1
+		if proj.suffixStart < 0 || pos < proj.suffixStart {
+			proj.suffixStart = pos
+		}
+	}
 
 	for _, event := range events {
 		switch event.Type {
@@ -885,17 +986,21 @@ func (l *Log) rebuildProjection() error {
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}
+			if evIdx := evictionFor(event.Seq); evIdx >= 0 {
+				emitEvictionNotice(evIdx)
+				continue
+			}
 			if event.Type == AssistantMessage && len(data.Message.Content) == 0 {
 				continue
 			}
 			flushWithResults()
 			if event.Type == UserMessage {
-				proj.appendMessage(data.Message, msgMeta{seq: event.Seq})
+				proj.appendMessage(data.Message, msgMeta{fromSeq: event.Seq, seq: event.Seq})
 				wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
 			} else {
 				sendable := data.Message.HasSendableContent()
 				emptied := emptiedByStrip(data.Message)
-				proj.appendMessage(data.Message, msgMeta{seq: event.Seq, hollow: !sendable, emptied: emptied})
+				proj.appendMessage(data.Message, msgMeta{fromSeq: event.Seq, seq: event.Seq, hollow: !sendable, emptied: emptied})
 				wireEvents = append(wireEvents, wireEvent{
 					kind:     wireEventAssistant,
 					seq:      event.Seq,
@@ -909,8 +1014,12 @@ func (l *Log) rebuildProjection() error {
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}
+			if evIdx := evictionFor(event.Seq); evIdx >= 0 {
+				emitEvictionNotice(evIdx)
+				continue
+			}
 			flushWithResults()
-			proj.appendMessage(NoticeMessage(data), msgMeta{seq: event.Seq, notice: true})
+			proj.appendMessage(NoticeMessage(data), msgMeta{fromSeq: event.Seq, seq: event.Seq, notice: true})
 			wireEvents = append(wireEvents, wireEvent{kind: wireEventNotice, notice: data})
 
 		case WireFrame:
@@ -945,6 +1054,10 @@ func (l *Log) rebuildProjection() error {
 			if err := validateToolContent(data); err != nil {
 				return fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}
+			if evIdx := evictionFor(event.Seq); evIdx >= 0 {
+				emitEvictionNotice(evIdx)
+				continue
+			}
 			if proj.toolsSplitPending {
 				proj.extraFlushes++
 				proj.toolsSplitPending = false
@@ -957,6 +1070,9 @@ func (l *Log) rebuildProjection() error {
 				content = llm.Content{llm.TextBlock{Text: short}}
 			}
 			proj.results = append(proj.results, resultRef{seq: event.Seq, id: data.ToolCallID})
+			if len(proj.pending) == 0 {
+				proj.pendingFirstSeq = event.Seq
+			}
 			proj.pending = append(proj.pending, llm.ToolResultBlock{
 				ToolCallID: data.ToolCallID,
 				Content:    content,
@@ -1091,6 +1207,14 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 		if err := json.Unmarshal(raw, &compaction); err != nil {
 			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
 		}
+	case HistoryEvicted:
+		var data EvictionData
+		if err := json.Unmarshal(raw, &data); err != nil {
+			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+		}
+		if err := validateEviction(data); err != nil {
+			return Event{}, err
+		}
 	case UserMessage, AssistantMessage:
 		var data MessageData
 		if err := json.Unmarshal(raw, &data); err != nil {
@@ -1192,6 +1316,55 @@ func (l *Log) checkCompactionLocked(c CompactionData) error {
 		return fmt.Errorf("session: compaction of call %q names result seq %d, which answers call %q", c.ToolCallID, c.ResultSeq, result.ToolCallID)
 	}
 	return nil
+}
+
+func validateEviction(data EvictionData) error {
+	if data.FromSeq <= 0 || data.ThroughSeq < data.FromSeq {
+		return fmt.Errorf("session: eviction range [%d,%d] is invalid", data.FromSeq, data.ThroughSeq)
+	}
+	if data.OmittedMessages <= 0 {
+		return errors.New("session: eviction must omit at least one message")
+	}
+	if data.Notice == "" {
+		return errors.New("session: eviction has no notice")
+	}
+	return nil
+}
+
+// normalizeEvictions resolves a chronological list of HistoryEvicted records
+// into disjoint, sequence-ordered intervals. A later eviction whose range
+// covers an earlier one supersedes it; overlapping ranges merge and adopt the
+// later notice.
+func normalizeEvictions(raw []EvictionData) []EvictionData {
+	if len(raw) == 0 {
+		return nil
+	}
+	active := make([]EvictionData, 0, len(raw))
+	for _, next := range raw {
+		merged := next
+		kept := active[:0]
+		for _, prev := range active {
+			// Disjoint: keep prev as-is.
+			if merged.ThroughSeq < prev.FromSeq || merged.FromSeq > prev.ThroughSeq {
+				kept = append(kept, prev)
+				continue
+			}
+			// Overlapping or contained: merge into merged (which keeps the
+			// newer notice). If merged does not already cover prev, widen the
+			// bounds.
+			if prev.FromSeq < merged.FromSeq {
+				merged.FromSeq = prev.FromSeq
+			}
+			if prev.ThroughSeq > merged.ThroughSeq {
+				merged.ThroughSeq = prev.ThroughSeq
+			}
+		}
+		active = append(kept, merged)
+	}
+	sort.Slice(active, func(i, j int) bool {
+		return active[i].FromSeq < active[j].FromSeq
+	})
+	return active
 }
 
 func validateToolContent(data ToolResultData) error {
@@ -1313,7 +1486,7 @@ func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error
 // place of one, a wire frame, a wire notice, or a system prompt.
 func shapesHistory(t Type) bool {
 	switch t {
-	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted, WireFrame, WireNotice, SystemPrompt:
+	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted, HistoryEvicted, WireFrame, WireNotice, SystemPrompt:
 		return true
 	default:
 		return false
@@ -1668,6 +1841,39 @@ func (l *Log) DeriveMessages() ([]llm.Message, error) {
 // copy-on-write before editing, or call DeriveMessages for an owned deep copy.
 func (l *Log) DeriveMessagesView() ([]llm.Message, error) {
 	return l.projected()
+}
+
+// DeriveMessageSpans returns the projected messages alongside the inclusive
+// log sequence range that produced each message. Callers must treat the
+// returned message blocks as read-only, matching DeriveMessagesView.
+func (l *Log) DeriveMessageSpans() ([]MessageSpan, error) {
+	var spans []MessageSpan
+	err := l.withProjection(func(p *projection) {
+		spans = make([]MessageSpan, 0, len(p.messages)+1)
+		for i, msg := range p.messages {
+			m := p.meta[i]
+			span := MessageSpan{
+				Message: msg,
+				FromSeq: m.fromSeq,
+				ToSeq:   m.seq,
+			}
+			if m.eviction != nil {
+				span.IsEvictionNotice = true
+				span.EvictedFromSeq = m.eviction.FromSeq
+				span.EvictedThroughSeq = m.eviction.ThroughSeq
+				span.EvictedCount = m.eviction.OmittedMessages
+			}
+			spans = append(spans, span)
+		}
+		if n := len(p.pending); n > 0 {
+			spans = append(spans, MessageSpan{
+				Message: llm.Message{Role: llm.RoleUser, Content: p.pending[:n:n]},
+				FromSeq: p.pendingFirstSeq,
+				ToSeq:   p.pendingSeq,
+			})
+		}
+	})
+	return spans, err
 }
 
 // projected is DeriveMessages without the copy: the returned messages share

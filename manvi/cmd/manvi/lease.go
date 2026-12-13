@@ -12,13 +12,13 @@ import (
 
 // --- lease ---
 
-func lease(out io.Writer, args []string) error {
+func lease(ctx context.Context, out io.Writer, args []string) error {
 	if len(args) == 0 {
 		return errors.New("lease needs a subcommand: list, acquire, release")
 	}
 	client := storeClient()
 	defer client.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	switch args[0] {

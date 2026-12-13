@@ -225,7 +225,15 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	defer func() { _ = devmapPool.Close() }()
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
-	modules := []serve.Module{serve.HarnessModule{Resolver: resolver}}
+	modules := []serve.Module{
+		serve.HarnessModule{Resolver: resolver},
+		&serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+				Devmap:         forRoot,
+			},
+		},
+	}
 	var client *store.Client
 	var runner *serve.EnhancementRunner
 	var managed *serve.ManagedRunner

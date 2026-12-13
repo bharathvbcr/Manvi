@@ -110,7 +110,7 @@ func (l *Log) StripStale(msgs []llm.Message) ([]llm.Message, []StaleDrop, error)
 		suffixStart int
 	)
 	if err := l.withProjection(func(p *projection) {
-		edited = len(p.compacted)+len(p.bySeq) > 0 || l.wire.boundaries > 0 || l.wire.through > 0
+		edited = len(p.compacted)+len(p.bySeq) > 0 || p.evicted || l.wire.boundaries > 0 || l.wire.through > 0
 		if edited {
 			projLen, prefix, trimmed, suffixStart = p.staleWindow()
 		}

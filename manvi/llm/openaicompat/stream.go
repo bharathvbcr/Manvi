@@ -2,12 +2,15 @@ package openaicompat
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -305,6 +308,9 @@ func (s *stream) Next() (llm.Chunk, error) {
 				s.failure = transport.TruncatedStream(s.name, "finish_reason or [DONE]")
 				return llm.Chunk{}, s.failure
 			}
+			if s.flushUnstartedToolCalls() {
+				continue
+			}
 			return llm.Chunk{}, err
 		}
 
@@ -441,14 +447,27 @@ func (s *stream) decodedBytes() int {
 //
 // The sequence is process-wide rather than per-stream because a turn spans many
 // streams and a session spans many turns — per-stream uniqueness is precisely
-// the scope that was already wrong. Ids only have to be unique within one
-// session log, and the log stores whatever is minted here, so a replay of that
-// log reproduces them exactly.
-var syntheticCallSeq atomic.Uint64
+// the scope that was already wrong. A process-wide random hex nonce is mixed in
+// so a resumed session (`manvi run --resume`) running in a fresh process never
+// collides with synthetic ids persisted by an earlier process.
+var (
+	syntheticCallSeq   atomic.Uint64
+	syntheticNonceOnce sync.Once
+	syntheticNonce     string
+)
+
+func processSyntheticNonce() string {
+	syntheticNonceOnce.Do(func() {
+		var b [8]byte
+		_, _ = rand.Read(b[:]) // crypto/rand.Read does not return an error since Go 1.24
+		syntheticNonce = hex.EncodeToString(b[:])
+	})
+	return syntheticNonce
+}
 
 // synthesizeCallID mints an id for a call the server did not identify.
 func synthesizeCallID(kind string) string {
-	return fmt.Sprintf("call_%s_%d", kind, syntheticCallSeq.Add(1))
+	return fmt.Sprintf("call_%s_%s_%d", kind, processSyntheticNonce(), syntheticCallSeq.Add(1))
 }
 
 // applyToolCalls folds a delta's tool-call fragments into the accumulators and
@@ -475,23 +494,28 @@ func (s *stream) applyToolCalls(deltas []wireToolCall) {
 			s.callBytes += len(acc.id)
 		}
 		if delta.Function.Name != "" {
-			s.callBytes += len(delta.Function.Name) - len(acc.name)
-			acc.name = delta.Function.Name
+			acc.name += delta.Function.Name
+			s.callBytes += len(delta.Function.Name)
 		}
 		if delta.Function.Arguments != "" {
 			acc.args.WriteString(delta.Function.Arguments)
 			s.argBytes += len(delta.Function.Arguments)
 		}
 
+		// Defer ChunkToolCallStart until the first non-empty argument delta
+		// arrives (or stream EOF for zero-argument calls) so chunked
+		// function.name fragments finish assembling before start is emitted.
+		// Arguments arriving before any name stay buffered in acc.args so
+		// ChunkToolCallDelta never emits an empty ToolName.
 		switch {
-		case !acc.started && acc.name != "":
+		case !acc.started && acc.name != "" && delta.Function.Arguments != "":
 			acc.started = true
 			s.pending = append(s.pending, llm.Chunk{
 				Kind: llm.ChunkToolCallStart, BlockIndex: acc.block,
 				ToolCallID: llm.CallID(acc.id), ToolName: acc.name,
-				ArgumentsRaw: delta.Function.Arguments,
+				ArgumentsRaw: acc.args.String(),
 			})
-		case delta.Function.Arguments != "":
+		case acc.started && delta.Function.Arguments != "":
 			s.pending = append(s.pending, llm.Chunk{
 				Kind: llm.ChunkToolCallDelta, BlockIndex: acc.block,
 				ToolCallID: llm.CallID(acc.id), ToolName: acc.name,
@@ -499,6 +523,34 @@ func (s *stream) applyToolCalls(deltas []wireToolCall) {
 			})
 		}
 	}
+}
+
+// flushUnstartedToolCalls queues ChunkToolCallStart for any accumulated tool
+// calls that have a name but never emitted a start chunk before EOF (for
+// example zero-argument calls or calls whose name arrived after their final
+// argument fragment).
+func (s *stream) flushUnstartedToolCalls() bool {
+	if len(s.callOrder) == 0 {
+		return false
+	}
+	sort.Ints(s.callOrder)
+	flushed := false
+	for _, slot := range s.callOrder {
+		acc := s.calls[slot]
+		if acc == nil || acc.started || acc.name == "" {
+			continue
+		}
+		acc.started = true
+		s.pending = append(s.pending, llm.Chunk{
+			Kind:         llm.ChunkToolCallStart,
+			BlockIndex:   acc.block,
+			ToolCallID:   llm.CallID(acc.id),
+			ToolName:     acc.name,
+			ArgumentsRaw: acc.args.String(),
+		})
+		flushed = true
+	}
+	return flushed
 }
 
 // resolveAccumulator decides which call a tool-call fragment belongs to.
@@ -567,10 +619,16 @@ func canContinue(acc *callAccumulator, delta wireToolCall) bool {
 	if acc == nil {
 		return false
 	}
-	if delta.Function.Name != "" && acc.name != "" {
+	if delta.ID != "" && acc.idFromWire && acc.id != delta.ID {
 		return false
 	}
-	if delta.ID != "" && acc.idFromWire && acc.id != delta.ID {
+	if delta.Index == nil {
+		if acc.args.Len() > 0 && (delta.Function.Name != "" || delta.ID != "") {
+			return false
+		}
+		return true
+	}
+	if delta.Function.Name != "" && acc.name != "" && acc.started {
 		return false
 	}
 	return true

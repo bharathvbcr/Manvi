@@ -7,6 +7,14 @@ import (
 	"slices"
 )
 
+// ServiceTier constants name standard provider inference service tiers.
+const (
+	ServiceTierDefault  = "default"
+	ServiceTierFlex     = "flex"
+	ServiceTierPriority = "priority"
+	ServiceTierBatch    = "batch"
+)
+
 // ToolSchema is a tool offered to the model.
 type ToolSchema struct {
 	Name        string          `json:"name"`
@@ -27,6 +35,9 @@ type Request struct {
 	MaxTokens int `json:"max_tokens,omitempty"`
 	// Effort selects a reasoning tier when the model supports one.
 	Effort string `json:"effort,omitempty"`
+	// ServiceTier selects the provider inference tier (for example "default",
+	// "flex", "priority", or "batch"). Empty means the provider's default tier.
+	ServiceTier string `json:"service_tier,omitempty"`
 	// Temperature is a pointer so "unset" is distinguishable from zero.
 	Temperature *float64 `json:"temperature,omitempty"`
 	// TopP bounds nucleus sampling probability mass.
@@ -236,6 +247,9 @@ type Usage struct {
 	PricingSource string `json:"pricing_source,omitempty"`
 	// TaskID optionally attributes this call's usage to a task identifier.
 	TaskID string `json:"task_id,omitempty"`
+	// ServiceTier records the provider inference tier at which this call was
+	// executed and priced (for example "flex" or "batch"). Empty means default.
+	ServiceTier string `json:"service_tier,omitempty"`
 	// Throughput, when the server reports it. Zero means it did not.
 	//
 	// These are the operational signals for a locally served model, where the

@@ -69,6 +69,24 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	return out, truncated, nil
 }
 
+// applyGitPatch applies an untrusted unified diff, given on stdin, to the
+// worktree at wtDir. It carries the same two pins as runGit (core.hooksPath at
+// the null device, core.fsmonitor=false) and the built, allowlisted
+// environment, because the worktree is one the agent can write.
+func applyGitPatch(ctx context.Context, wtDir, patchDiff string) error {
+	// #nosec G204 -- the binary is the literal "git"; the patch is stdin data.
+	cmd := exec.CommandContext(ctx, "git", "--no-pager", "-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "apply", "--whitespace=nowarn", "-")
+	cmd.Dir = wtDir
+	cmd.Env = childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd.Stdin = strings.NewReader(patchDiff)
+	var stderr bytes.Buffer
+	cmd.Stderr = &limitedWriter{w: &stderr, left: 4096}
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("git apply: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
 // limitedWriter keeps at most left bytes of what is written to it and
 // discards the rest, reporting every write as complete so a chatty process
 // is never failed by its own stderr. Errors from the underlying writer are

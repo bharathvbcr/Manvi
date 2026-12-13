@@ -702,6 +702,83 @@ func TestProbeReportsAnEmbeddingOnlyModel(t *testing.T) {
 	if !got.Embedding {
 		t.Error("an embedding-only model was not reported as one")
 	}
+	if got.ToolFallbackAvailable || got.ToolFallbackOnly {
+		t.Errorf("embedding model reported fallback available=%v only=%v, want both false",
+			got.ToolFallbackAvailable, got.ToolFallbackOnly)
+	}
+}
+
+func TestProbeDistinguishesNativeToolsFallbackToolsAndEmptyCapabilities(t *testing.T) {
+	cases := []struct {
+		name              string
+		caps              []string
+		wantKnown         bool
+		wantTools         bool
+		wantFallbackAvail bool
+		wantFallbackOnly  bool
+		wantEmbedding     bool
+	}{
+		{
+			name:              "empty capabilities",
+			caps:              []string{},
+			wantKnown:         false,
+			wantTools:         false,
+			wantFallbackAvail: true,
+			wantFallbackOnly:  false,
+			wantEmbedding:     false,
+		},
+		{
+			name:              "completion only",
+			caps:              []string{"completion"},
+			wantKnown:         true,
+			wantTools:         false,
+			wantFallbackAvail: true,
+			wantFallbackOnly:  true,
+			wantEmbedding:     false,
+		},
+		{
+			name:              "native tools",
+			caps:              []string{"completion", "tools"},
+			wantKnown:         true,
+			wantTools:         true,
+			wantFallbackAvail: true,
+			wantFallbackOnly:  false,
+			wantEmbedding:     false,
+		},
+		{
+			name:              "embedding only",
+			caps:              []string{"embedding"},
+			wantKnown:         true,
+			wantTools:         false,
+			wantFallbackAvail: false,
+			wantFallbackOnly:  false,
+			wantEmbedding:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := ollamaStub(t, "test-model", 32768, tc.caps)
+			resp := roundTrip(t, hostOpts(), probeRequest(t, "1", ProbeParams{
+				BaseURL: stub.URL + "/v1", Model: "test-model",
+			}))[0]
+			if !resp.OK {
+				t.Fatalf("probe failed: %+v", resp.Error)
+			}
+			var got ProbeResult
+			if err := json.Unmarshal(resp.Result, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.CapabilitiesKnown != tc.wantKnown ||
+				got.SupportsTools != tc.wantTools ||
+				got.ToolFallbackAvailable != tc.wantFallbackAvail ||
+				got.ToolFallbackOnly != tc.wantFallbackOnly ||
+				got.Embedding != tc.wantEmbedding {
+				t.Fatalf("ProbeResult = %+v, want known=%v tools=%v fallbackAvail=%v fallbackOnly=%v embedding=%v",
+					got, tc.wantKnown, tc.wantTools, tc.wantFallbackAvail, tc.wantFallbackOnly, tc.wantEmbedding)
+			}
+		})
+	}
 }
 
 // TestCancellationEndsServeWhileStdinStaysOpen pins the shutdown contract:

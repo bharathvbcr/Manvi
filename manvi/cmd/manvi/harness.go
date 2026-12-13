@@ -430,7 +430,7 @@ func payloadPreview(s string) string {
 //
 // The scrubber is passed in for the same reason: a session's is armed from the
 // credentials that session resolved.
-func callTool(out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, pipeline *tools.Registry, args []string) error {
+func callTool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, pipeline *tools.Registry, args []string) error {
 	if len(args) == 0 {
 		return errors.New(toolUsage)
 	}
@@ -446,7 +446,7 @@ func callTool(out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, pi
 		return err
 	}
 
-	result := pipeline.Run(context.Background(), tools.Call{
+	result := pipeline.Run(ctx, tools.Call{
 		ID: "cli", Name: args[0], Arguments: json.RawMessage(payload),
 	})
 

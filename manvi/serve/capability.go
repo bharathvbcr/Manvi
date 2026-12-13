@@ -77,14 +77,22 @@ type ProbeResult struct {
 	// stated.
 	MaxOutputTokens int `json:"max_output_tokens"`
 
-	// CapabilitiesKnown reports whether the three flags below mean anything.
-	// False is not "no capabilities" — it is "the server published none", and
-	// a host that treats the two the same will refuse a tool-capable model
-	// served by a server that simply does not advertise.
+	// CapabilitiesKnown reports whether the capability flags below mean
+	// anything. False is not "no capabilities" — it is "the server published
+	// none", and a host that treats the two the same will refuse a tool-capable
+	// model served by a server that simply does not advertise.
 	CapabilitiesKnown bool `json:"capabilities_known"`
 	SupportsTools     bool `json:"supports_tools"`
 	SupportsVision    bool `json:"supports_vision"`
 	SupportsReasoning bool `json:"supports_reasoning"`
+	// ToolFallbackAvailable reports whether text-based tool-call fallback can
+	// run on this model (true for completion-capable models and models whose
+	// capabilities are unpublished; false for non-completion/embedding models).
+	ToolFallbackAvailable bool `json:"tool_fallback_available,omitempty"`
+	// ToolFallbackOnly reports whether tool calls must use prompt-injected tool
+	// schemas and text-based recovery instead of the wire tools array (true
+	// when the server published completion without native tools).
+	ToolFallbackOnly bool `json:"tool_fallback_only,omitempty"`
 	// Embedding reports a model the server described as embedding-only. Such a
 	// model answers a listing beside every chat model and fails at /api/chat,
 	// so a host that offers it wastes an operator on a failure whose cause is
@@ -210,17 +218,19 @@ func probeWith(ctx context.Context, adapter *local.Adapter, cfg local.Config, p 
 	fellBack := dims.Source == local.SourceDeclared && !p.TrustDeclared && !p.AssumeModelServed
 
 	return ProbeResult{
-		Model:             p.Model,
-		ContextWindow:     dims.ContextWindow,
-		Source:            string(dims.Source),
-		Discovered:        dims.Discovered(),
-		Describe:          dims.Describe(),
-		MaxOutputTokens:   cap.MaxOutputTokens,
-		CapabilitiesKnown: dims.CapabilitiesKnown,
-		SupportsTools:     dims.SupportsTools,
-		SupportsVision:    dims.SupportsVision,
-		SupportsReasoning: dims.SupportsReasoning,
-		Embedding:         dims.Embedding(),
+		Model:                 p.Model,
+		ContextWindow:         dims.ContextWindow,
+		Source:                string(dims.Source),
+		Discovered:            dims.Discovered(),
+		Describe:              dims.Describe(),
+		MaxOutputTokens:       cap.MaxOutputTokens,
+		CapabilitiesKnown:     dims.CapabilitiesKnown,
+		SupportsTools:         dims.SupportsTools,
+		SupportsVision:        dims.SupportsVision,
+		SupportsReasoning:     dims.SupportsReasoning,
+		ToolFallbackAvailable: !dims.CapabilitiesKnown || dims.SupportsCompletion,
+		ToolFallbackOnly:      dims.TextToolFallbackOnly(),
+		Embedding:             dims.Embedding(),
 	}, nil, !fellBack
 }
 

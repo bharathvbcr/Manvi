@@ -187,14 +187,14 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `allow_neighbors` | `boolean` | yes | — |
-| `allow_same_dir` | `boolean` | yes | — |
+| `allow_neighbors` | `boolean` | no | omitempty; nullable |
+| `allow_same_dir` | `boolean` | no | omitempty; nullable |
 | `assist_caller_classes` | `string[]` | no | omitempty; nullable |
 | `budget_rpc` | `boolean` | no | omitempty |
-| `command_allowlist_default` | `string` | yes | — |
+| `command_allowlist_default` | `string` | no | omitempty |
 | `governance` | `object` | no | omitempty; nullable |
-| `hard_rules` | `boolean` | yes | — |
-| `hard_rules_origin` | `string` | yes | — |
+| `hard_rules` | `boolean` | no | omitempty; nullable |
+| `hard_rules_origin` | `string` | no | omitempty |
 | `managed_capabilities` | `string[]` | no | omitempty; nullable |
 | `managed_providers` | `string[]` | no | omitempty; nullable |
 | `max_protocol` | `integer` | no | omitempty |
@@ -370,6 +370,7 @@ demotion.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `allowed_commands` | `string[]` | no | omitempty; nullable |
+| `allowed_push_branch` | `string` | no | omitempty |
 | `command` | `string` | yes | — |
 | `enforce_allowlist` | `boolean` | no | omitempty |
 | `root` | `string` | no | omitempty |

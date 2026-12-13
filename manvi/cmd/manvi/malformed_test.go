@@ -56,4 +56,15 @@ func TestMalformedExhaustedCLIStatusNoticeAndEscalation(t *testing.T) {
 	if !strings.Contains(evEmpty, "malformed") {
 		t.Errorf("escalationEvidence with empty summary = %q, want malformed reason", evEmpty)
 	}
+
+	evTotalNarrowed := escalationEvidence(agent.Outcome{
+		Steps:                    8,
+		Malformed:                6,
+		MalformedExhausted:       true,
+		MalformedExhaustedReason: "total",
+		ToolSurfaceNarrowed:      true,
+	}, "summary", 500)
+	if !strings.Contains(evTotalNarrowed, "per-turn total") || !strings.Contains(evTotalNarrowed, "core tools") {
+		t.Errorf("escalationEvidence(total+narrowed) = %q, want mention of per-turn total and core tools", evTotalNarrowed)
+	}
 }

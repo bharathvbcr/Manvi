@@ -330,6 +330,55 @@ type tuiSession struct {
 	roster agents.Roster
 	// fallbacks are the tiers' fallbacks, resolved at attach with the tiers.
 	fallbacks map[agents.Tier]agents.TierSpec
+
+	// lifeMu serializes turn execution against CloseSession so no Submit or
+	// Command starts once closing begins and devcouncil_release_task never
+	// runs concurrently with an active turn.
+	lifeMu      sync.Mutex
+	closing     bool
+	activeTurns int
+	turnsIdle   chan struct{}
+}
+
+func (s *tuiSession) beginTurn() error {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.closing {
+		return fmt.Errorf("session %s is closing", s.id)
+	}
+	if s.activeTurns == 0 {
+		s.turnsIdle = make(chan struct{})
+	}
+	s.activeTurns++
+	return nil
+}
+
+func (s *tuiSession) endTurn() {
+	s.lifeMu.Lock()
+	if s.activeTurns > 0 {
+		s.activeTurns--
+		if s.activeTurns == 0 && s.turnsIdle != nil {
+			close(s.turnsIdle)
+			s.turnsIdle = nil
+		}
+	}
+	s.lifeMu.Unlock()
+}
+
+func (s *tuiSession) beginClose(ctx context.Context) error {
+	s.lifeMu.Lock()
+	s.closing = true
+	waitCh := s.turnsIdle
+	s.lifeMu.Unlock()
+	if waitCh == nil {
+		return nil
+	}
+	select {
+	case <-waitCh:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("session %s still has an active turn: %w", s.id, ctx.Err())
+	}
 }
 
 type saveRequest struct {
@@ -830,9 +879,20 @@ func (h *harnessHost) describeModel(provider string) (label, unresolved string) 
 func (h *harnessHost) CloseSession(ctx context.Context, id string) error {
 	h.mu.Lock()
 	s := h.sessions[id]
-	delete(h.sessions, id)
 	h.mu.Unlock()
 	if s == nil {
+		return nil
+	}
+	if err := s.beginClose(ctx); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	owned := h.sessions[id] == s
+	if owned {
+		delete(h.sessions, id)
+	}
+	h.mu.Unlock()
+	if !owned {
 		return nil
 	}
 	h.flushSession(s)
@@ -845,7 +905,7 @@ func (h *harnessHost) CloseSession(ctx context.Context, id string) error {
 // store, so shutdown exercises the same path — including its policy checks —
 // that a release during a turn does.
 func (s *tuiSession) release(ctx context.Context) error {
-	if s.native.Session().TaskID == "" {
+	if s.native == nil || s.native.Session().TaskID == "" {
 		return nil
 	}
 	result := s.pipeline.Run(ctx, tools.Call{
@@ -868,6 +928,10 @@ func (h *harnessHost) releaseAll(ctx context.Context) error {
 
 	var failures []string
 	for _, s := range sessions {
+		if err := s.beginClose(ctx); err != nil {
+			failures = append(failures, s.id+": "+err.Error())
+			continue
+		}
 		if err := s.release(ctx); err != nil {
 			failures = append(failures, s.id+": "+err.Error())
 		}
@@ -939,6 +1003,10 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 	if err != nil {
 		return err
 	}
+	if err := s.beginTurn(); err != nil {
+		return err
+	}
+	defer s.endTurn()
 	sink := h.sinkFor(sessionID)
 	sink.Emit(ui.Event{
 		Kind: ui.KindToolStart, At: time.Now().UTC(),
@@ -1005,14 +1073,14 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 	}
 	switch name {
 	case "doctor":
-		return "", doctor(out, h.reg)
+		return "", doctor(ctx, out, h.reg)
 	case "flags":
 		if err := h.refuseFlagMoveDuringATurn(sessionID, fields); err != nil {
 			return "", err
 		}
 		return flagsCommand(out, h.reg, fields, surfaceSession)
 	case "providers":
-		return "", showProviders(out, h.reg)
+		return "", showProviders(ctx, out, h.reg)
 	case "agents":
 		return "", showAgents(out, h.reg)
 	case "budget":
@@ -1039,12 +1107,12 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 	case "tools":
 		return "", toolsCommand(out, h.reg, fields) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	case "leases":
-		return "", lease(out, append([]string{"list"}, fields...))
+		return "", lease(ctx, out, append([]string{"list"}, fields...))
 	case "lease":
 		if len(fields) == 0 {
-			return "", lease(out, []string{"list"})
+			return "", lease(ctx, out, []string{"list"})
 		}
-		return "", lease(out, fields)
+		return "", lease(ctx, out, fields)
 	case "check":
 		// The session's own gate, so what this reports is what will
 		// actually decide the session's next write.
@@ -1065,9 +1133,9 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 		// its approval seam, so a blocked write raises a card here rather
 		// than being refused by a registry nobody is watching.
 		_, scrubber := h.creds()
-		return "", callTool(out, out, scrubber, s.pipeline, fields)
+		return "", callTool(ctx, out, out, scrubber, s.pipeline, fields)
 	case "map":
-		return "", mapCommand(out, h.reg, fields)
+		return "", mapCommand(ctx, out, h.reg, fields)
 	case "probe":
 		return "", probe(ctx, out, h.reg, fields)
 	case "reflect":
@@ -1442,6 +1510,10 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	if err != nil {
 		return err
 	}
+	if err := s.beginTurn(); err != nil {
+		return err
+	}
+	defer s.endTurn()
 	if s.attachment().provider == nil {
 		if err := h.attachProvider(ctx, s); err != nil {
 			// Returned rather than swallowed. A harness that accepts a prompt
@@ -1481,7 +1553,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	before := s.subMeter.ByModel()
 
 	loop, err := newTurnLoop(turnFace{
-		maxTokens: tuiMaxTokens(h.reg),
+		maxTokens: tuiMaxTokens(at.provider.Name()),
 		maxSteps:  maxSteps(h.reg),
 		check: &sensor{
 			native:  s.native,
@@ -1661,17 +1733,18 @@ func (h *harnessHost) reportTurn(sink ui.Sink, own devcouncil.SubAgentUsage, del
 	}
 }
 
-// tuiMaxTokens is the output bound the TUI names for a turn: the operator's
-// local cap when the local provider is selected, and 8192 otherwise.
+// tuiMaxTokens is the output bound the TUI names for a turn: 0 for the local
+// provider so local.Adapter applies its discovered and clamped output cap, and
+// 8192 for hosted providers.
 //
-// Unlike `manvi run`, which leaves the bound to the adapter, this face names
-// one. The difference predates the shared constructor and is kept as it was;
-// it is stated here so that it is a decision rather than a drift.
-func tuiMaxTokens(reg *flags.Registry) int {
-	if name, _, err := reg.String(flags.LLMDefaultProvider); err == nil && name == "local" {
-		if capTokens, _, err := reg.Int(flags.LLMLocalMaxOutputTokens); err == nil && capTokens > 0 {
-			return capTokens
-		}
+// Unlike `manvi run`, which leaves the bound to every adapter, this face names
+// 8192 for hosted providers. For local servers the adapter discovers the
+// context window and clamps llm.local.max_output_tokens against it, so leaving
+// maxTokens at 0 matches `manvi run` and avoids sending an unclamped flag value
+// above a smaller server's window.
+func tuiMaxTokens(provider string) int {
+	if provider == "local" {
+		return 0
 	}
 	return 8192
 }

@@ -99,6 +99,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		// it is only as good as the tool-call parser it was launched with. A
 		// hosted provider (xai) leaves this off.
 		TextToolFallback: true,
+		ResolveToolMode:  a.toolModeFor,
 		Header: func() (http.Header, error) {
 			h := http.Header{}
 			secret, present, err := credential(resolve)
@@ -215,7 +216,15 @@ func (a *Adapter) capabilityFor(ctx context.Context, model string) llm.Capabilit
 		cap.MaxOutputTokens = outputCapFor(a.cfg.MaxOutputTokens, dims.ContextWindow)
 	}
 	if dims.CapabilitiesKnown {
-		cap.SupportsTools = cap.SupportsTools && dims.SupportsTools
+		if !dims.SupportsCompletion {
+			// Non-completion models (such as embedding-only models) cannot run
+			// either native tools or text-fallback tool calls.
+			cap.SupportsTools = false
+		}
+		// For completion-capable models, cap.SupportsTools stays governed by
+		// Config.SupportsTools: models with native dims.SupportsTools send wire
+		// tools, while completion-only models run via ToolModeTextFallback.
+		//
 		// openaicompat.toWireMessages does not encode ImageBlock, so leave
 		// cap.SupportsImages false to reject image requests during
 		// Capability.Validate. dims.SupportsVision still carries server metadata.
@@ -227,6 +236,17 @@ func (a *Adapter) capabilityFor(ctx context.Context, model string) llm.Capabilit
 		}
 	}
 	return cap
+}
+
+// toolModeFor selects native wire tools vs text-fallback-only mode for a model.
+func (a *Adapter) toolModeFor(ctx context.Context, req llm.Request) openaicompat.ToolMode {
+	if !a.cfg.SupportsTools {
+		return openaicompat.ToolModeNative
+	}
+	if a.dimensionsFor(ctx, req.Model).TextToolFallbackOnly() {
+		return openaicompat.ToolModeTextFallback
+	}
+	return openaicompat.ToolModeNative
 }
 
 // BaseURL is the address this adapter actually talks to.

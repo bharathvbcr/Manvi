@@ -210,16 +210,16 @@ func TestServeCommandSocketHelloReportsWeakenedHardRulesAndPreservesWarning(t *t
 	if hello.Posture != string(serve.PostureDevCouncil) {
 		t.Errorf("Posture = %q, want %q", hello.Posture, serve.PostureDevCouncil)
 	}
-	if hello.HardRules {
+	if hello.HardRules == nil || *hello.HardRules {
 		t.Error("HardRules = true, want false")
 	}
 	if hello.HardRulesOrigin != string(wantOrigin) {
 		t.Errorf("HardRulesOrigin = %q, want %q", hello.HardRulesOrigin, wantOrigin)
 	}
-	if hello.AllowNeighbors {
+	if hello.AllowNeighbors == nil || *hello.AllowNeighbors {
 		t.Error("AllowNeighbors = true, want false")
 	}
-	if !hello.AllowSameDir {
+	if hello.AllowSameDir == nil || !*hello.AllowSameDir {
 		t.Error("AllowSameDir = false, want true")
 	}
 	if hello.CommandAllowlistDefault != "enforce" {

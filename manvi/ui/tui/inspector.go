@@ -44,6 +44,11 @@ type Inspector struct {
 	Open bool
 	Tab  InspectorTab
 
+	// modal is true only when the operator explicitly opened the Inspector on a
+	// terminal narrower than inspectorMinWidth. It is never set automatically
+	// on resize, and clears when widening to >= inspectorMinWidth.
+	modal bool
+
 	// thoughtIdx selects which reasoning step to display in TabThink; -1 means
 	// follow the latest thought automatically (regenerating in place).
 	thoughtIdx int
@@ -102,11 +107,17 @@ type inspectorCache struct {
 	thoughts    []*Entry
 	edits       []inspectorEdit
 
-	thinkEntry *Entry
-	thinkLen   int
-	thinkWidth int
-	thinkTheme string
-	thinkLines []render.Line
+	thinkEntry   *Entry
+	thinkLen     int
+	thinkWidth   int
+	thinkTheme   string
+	thinkUnicode bool
+	// thinkPrefix is the newline-terminated head of the reasoning text whose
+	// wrapped rows are already in thinkLines[:thinkPrefixCount], so a streamed
+	// delta only re-wraps the unterminated tail.
+	thinkPrefix      string
+	thinkPrefixCount int
+	thinkLines       []render.Line
 
 	diffEntry   int
 	diffDropped int
@@ -131,6 +142,9 @@ func NewInspector() *Inspector {
 // Toggle opens or closes the drawer.
 func (ins *Inspector) Toggle() {
 	ins.Open = !ins.Open
+	if !ins.Open {
+		ins.modal = false
+	}
 	ins.scroll = 0
 	ins.followThink = true
 }
@@ -156,6 +170,9 @@ func (ins *Inspector) NextTab(delta int) {
 // ScrollBy scrolls the drawer body by delta rows.
 func (ins *Inspector) ScrollBy(delta int) {
 	if ins.Tab == TabThink && delta < 0 && ins.followThink {
+		if ins.scroll > ins.thinkMaxScroll {
+			ins.scroll = ins.thinkMaxScroll
+		}
 		ins.followThink = false
 	}
 	ins.scroll += delta
@@ -163,6 +180,7 @@ func (ins *Inspector) ScrollBy(delta int) {
 		ins.scroll = 0
 	}
 	if ins.Tab == TabThink && delta > 0 && ins.scroll >= ins.thinkMaxScroll {
+		ins.scroll = ins.thinkMaxScroll
 		ins.followThink = true
 	}
 }
@@ -191,7 +209,7 @@ func (ins *Inspector) StepThought(delta int, total int) {
 		ins.thoughtIdx = cur
 	}
 	ins.scroll = 0
-	ins.followThink = true
+	ins.followThink = ins.thoughtIdx < 0
 }
 
 // StepDiff moves between file edits in TabDiffs.
@@ -428,10 +446,25 @@ func (ins *Inspector) cachedData(v *AgentView, entries []*Entry) ([]*Entry, []in
 		c.entryCount == len(entries) &&
 		c.dropped == dropped &&
 		c.lastEntry == last &&
-		c.lastTextLen == lastTextLen &&
 		c.lastLive == lastLive &&
 		c.lastResult == lastResult {
-		return c.thoughts, c.edits
+		if c.lastTextLen == lastTextLen {
+			return c.thoughts, c.edits
+		}
+		// Growing a tail KindReasoning entry never alters edits and can only
+		// append the entry to thoughts once it gains its first non-whitespace
+		// rune; skip rescanning the full transcript and re-parsing prior edits.
+		if last != nil && last.Event.Kind == ui.KindReasoning {
+			if len(c.thoughts) > 0 && c.thoughts[len(c.thoughts)-1] == last {
+				c.lastTextLen = lastTextLen
+				return c.thoughts, c.edits
+			}
+			if strings.TrimSpace(last.text()) != "" {
+				c.thoughts = append(c.thoughts, last)
+			}
+			c.lastTextLen = lastTextLen
+			return c.thoughts, c.edits
+		}
 	}
 	c.view = v
 	c.entryCount = len(entries)
@@ -514,6 +547,7 @@ func (ins *Inspector) Click(x, y int, v *AgentView) (copiedLabel, copiedText str
 	}
 	if !ins.closeBtn.Empty() && ins.closeBtn.Contains(x, y) {
 		ins.Open = false
+		ins.modal = false
 		return "", ""
 	}
 	for t := InspectorTab(0); t < inspectorTabCount; t++ {
@@ -649,6 +683,7 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 
 func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, thoughts []*Entry) {
 	if len(thoughts) == 0 {
+		ins.thinkMaxScroll = 0
 		render.Styled("No thinking trace in this session yet.", th.Subtle()).
 			Truncate(r.W).Draw(b, r.X, r.Y+1)
 		render.Styled("Reasoning streams here automatically as turns run.", th.Subtle()).
@@ -717,11 +752,36 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render.Line {
 	c := &ins.cache
 	textLen := len(cur.text())
-	if c.thinkEntry == cur && c.thinkLen == textLen && c.thinkWidth == width && c.thinkTheme == th.Name && c.thinkLines != nil {
+	if c.thinkEntry == cur &&
+		c.thinkLen == textLen &&
+		c.thinkWidth == width &&
+		c.thinkTheme == th.Name &&
+		c.thinkUnicode == th.Unicode &&
+		c.thinkLines != nil {
 		return c.thinkLines
 	}
 	shown, rest := capRendered(cur.text())
-	lines := render.WrapText(shown, width, th.Muted().With(render.Italic))
+	committed, tail := "", shown
+	if nl := strings.LastIndexByte(shown, '\n'); nl >= 0 {
+		committed, tail = shown[:nl+1], shown[nl+1:]
+	}
+	if c.thinkEntry != cur ||
+		c.thinkWidth != width ||
+		c.thinkTheme != th.Name ||
+		c.thinkUnicode != th.Unicode ||
+		!strings.HasPrefix(committed, c.thinkPrefix) {
+		c.thinkPrefix = ""
+		c.thinkPrefixCount = 0
+		c.thinkLines = nil
+	}
+	textStyle := th.Muted().With(render.Italic)
+	if len(committed) > len(c.thinkPrefix) {
+		delta := committed[len(c.thinkPrefix) : len(committed)-1]
+		c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], render.WrapText(delta, width, textStyle)...)
+		c.thinkPrefix = committed
+		c.thinkPrefixCount = len(c.thinkLines)
+	}
+	lines := append(c.thinkLines[:c.thinkPrefixCount], render.WrapText(tail, width, textStyle)...)
 	if rest != "" {
 		lines = append(lines, render.WrapText(omittedMarker(rest), width, th.Subtle())...)
 	}
@@ -729,6 +789,7 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 	c.thinkLen = textLen
 	c.thinkWidth = width
 	c.thinkTheme = th.Name
+	c.thinkUnicode = th.Unicode
 	c.thinkLines = lines
 	return lines
 }
@@ -1083,7 +1144,7 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 	if ed.Tool == "write_file" && !ed.HasBaseline {
 		lines = append(lines, render.WrapText("Full-file write — no prior baseline in transcript", max(1, width), th.Subtle())...)
 	}
-	lines = append(lines, renderEditDiff(ed, th, width, 0)...)
+	lines = append(lines, renderEditDiff(ed, th, width, renderedMaxLines)...)
 	c.diffEntry = ie.edit.Entry
 	c.diffDropped = c.dropped
 	c.diffPending = ie.pending

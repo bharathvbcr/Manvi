@@ -31,6 +31,8 @@ func TestValidateAndArgsAll9Kinds(t *testing.T) {
 		{"api_impact", Query{Kind: QueryAPIImpact, Query: "GET /v1"}, Bounds{}, "api-impact", "GET /v1"},
 		{"cypher", Query{Kind: QueryCypher, Query: "MATCH (a) RETURN a", Limit: 5}, Bounds{}, "cypher", "--limit 5"},
 		{"preview", Query{Kind: QueryPreview, File: "a.go", Content: "package a\n", MinConfidence: 0.7}, Bounds{}, "preview", "--min-confidence 0.7"},
+		{"access", Query{Kind: QueryAccess, Query: "pkg/a.go::Counter", Depth: 2, Budget: 2000}, Bounds{MaxDepth: 8}, "access", "--depth 2 --budget 2000 pkg/a.go::Counter"},
+		{"writers", Query{Kind: QueryWriters, Query: "pkg/a.go::Counter", Limit: 25}, Bounds{}, "writers", "--limit 25 pkg/a.go::Counter"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,6 +68,10 @@ func TestValidateRejectsInvalidInputs(t *testing.T) {
 		{Kind: QueryCypher},
 		{Kind: QueryPreview, File: "a.go"},
 		{Kind: QueryPreview, File: "a.go", Content: "bad\x00nul"},
+		{Kind: QueryAccess},
+		{Kind: QueryAccess, Query: "--evil"},
+		{Kind: QueryWriters},
+		{Kind: QueryWriters, Query: "--evil"},
 		{Kind: "unknown"},
 	}
 	for _, q := range bad {
@@ -266,6 +272,79 @@ func TestRunQualifiesAgainstReadinessAndSnapshot(t *testing.T) {
 		res, err := Run(context.Background(), c, Query{Kind: QueryRoutes})
 		if err != nil || res.Index == nil || res.Index.GenerationID != 4 {
 			t.Fatalf("Run = (%+v, %v), want generation 4", res, err)
+		}
+	})
+}
+
+func TestRunAccessAndWritersFallbackAndVerbatimUnrecordedSites(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`
+
+	t.Run("older binary lacks access and writers subcommands", func(t *testing.T) {
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "devmap-old")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then\n" +
+			"  printf '%s\\n' '" + statusJSON + "'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"echo \"error: unrecognized subcommand '$1'\" >&2\n" +
+			"exit 2\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		c := devmap.New(bin, dir)
+		for _, kind := range []devmap.QueryKind{QueryAccess, QueryWriters} {
+			_, err := Run(context.Background(), c, Query{Kind: kind, Query: "pkg/a.go::Counter"})
+			if !errors.Is(err, ErrSubcommandUnsupported) {
+				t.Fatalf("Run(%s) err = %v, want ErrSubcommandUnsupported", kind, err)
+			}
+		}
+	})
+
+	t.Run("supported binary preserves truncated and unrecorded_sites verbatim", func(t *testing.T) {
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "devmap-new")
+		accessPayload := `{"symbol":"pkg/a.go::Counter","reads":[{"file_path":"pkg/r.go","line":5}],"writes":[],"truncated":true,"unrecorded_sites":[{"file_path":"pkg/u.go","line":12}]}`
+		writersPayload := `{"symbol":"pkg/a.go::Counter","writers":[{"file_path":"pkg/w.go","line":9}],"truncated":false,"unrecorded_sites":2}`
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then\n" +
+			"  printf '%s\\n' '" + statusJSON + "'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"if [ \"$2\" = \"--help\" ]; then\n" +
+			"  echo \"Usage: devmap $1 <SYMBOL>\"\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"if [ \"$1\" = \"access\" ]; then printf '%s\\n' '" + accessPayload + "'; exit 0; fi\n" +
+			"if [ \"$1\" = \"writers\" ]; then printf '%s\\n' '" + writersPayload + "'; exit 0; fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		c := devmap.New(bin, dir)
+
+		accRes, err := Run(context.Background(), c, Query{Kind: QueryAccess, Query: "pkg/a.go::Counter"})
+		if err != nil {
+			t.Fatalf("Run(access) failed: %v", err)
+		}
+		if string(accRes.Data) != accessPayload {
+			t.Fatalf("access data mutated: got %s, want %s", accRes.Data, accessPayload)
+		}
+		if strings.Contains(string(accRes.Data), `"read_only":true`) {
+			t.Fatalf("unrecorded sites must never collapse into read_only: %s", accRes.Data)
+		}
+
+		wrRes, err := Run(context.Background(), c, Query{Kind: QueryWriters, Query: "pkg/a.go::Counter"})
+		if err != nil {
+			t.Fatalf("Run(writers) failed: %v", err)
+		}
+		if string(wrRes.Data) != writersPayload {
+			t.Fatalf("writers data mutated: got %s, want %s", wrRes.Data, writersPayload)
 		}
 	})
 }

@@ -26,6 +26,7 @@ func TestEveryDegradedOutcomeCarriesANonZeroStatus(t *testing.T) {
 	}{
 		{"cut off by the output cap", agent.Outcome{FinalTruncated: true}, errOutputCap},
 		{"ended by the step ceiling", agent.Outcome{TruncatedBySteps: true}, errTruncated},
+		{"malformed retry cap exhausted", agent.Outcome{Malformed: 3, MalformedExhausted: true}, errMalformedExhausted},
 		{"no answer at all", agent.Outcome{FinalEmpty: true}, errNoAnswer},
 		{"stream ended on an unmapped stop", agent.Outcome{StopReason: llm.StopOther}, errUnfinished},
 		{"the model refused", agent.Outcome{StopReason: llm.StopRefusal}, errUnfinished},
@@ -64,6 +65,7 @@ func TestTheStatusAndTheNoticeAgree(t *testing.T) {
 	}{
 		{"output cap", agent.Outcome{FinalTruncated: true}},
 		{"step ceiling", agent.Outcome{TruncatedBySteps: true}},
+		{"malformed retry cap", agent.Outcome{Malformed: 3, MalformedExhausted: true}},
 		{"no answer", agent.Outcome{FinalEmpty: true}},
 		{"unmapped stop", agent.Outcome{StopReason: llm.StopOther}},
 		{"refusal", agent.Outcome{StopReason: llm.StopRefusal}},

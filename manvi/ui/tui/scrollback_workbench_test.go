@@ -677,3 +677,101 @@ func TestShortActionPasteSanitizesControlsAndCRLF(t *testing.T) {
 		t.Fatalf("short ActionPaste value = %q, want %q", got, "hello[31m\nworld!")
 	}
 }
+
+func TestInspectorTabDiffsUnifiedSteppingCompletedAndPending(t *testing.T) {
+	a, _ := newTestApp()
+	v := a.Current()
+
+	// Two completed edits followed by one pending edit (no ToolResult yet).
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind:      ui.KindToolStart,
+		Tool:      "patch_file",
+		Arguments: []byte(`{"path":"alpha.go","target_content":"a := 1","replacement_content":"a := 2"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Tool: "patch_file", Text: "patched alpha.go",
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind:      ui.KindToolStart,
+		Tool:      "write_file",
+		Arguments: []byte(`{"path":"beta.go","content":"package beta\n"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Tool: "write_file", Text: "wrote beta.go",
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind:      ui.KindToolStart,
+		Tool:      "patch_file",
+		Arguments: []byte(`{"path":"gamma.go","target_content":"g := 1","replacement_content":"g := 2"}`),
+	}})
+
+	// CopyOverlay must continue to use editsOf (only completed edits).
+	ov := CopyOverlay(v)
+	if ov == nil {
+		t.Fatal("CopyOverlay returned nil")
+	}
+	var lastEditDetail string
+	for _, it := range ov.items {
+		if it.Label == "Last edit diff" {
+			lastEditDetail = it.Detail
+		}
+	}
+	if !strings.Contains(lastEditDetail, "beta.go") || strings.Contains(lastEditDetail, "gamma.go") {
+		t.Fatalf("CopyOverlay Last edit diff = %q, want beta.go (pending gamma.go excluded)", lastEditDetail)
+	}
+
+	verifyStepCycle := func(mode string, w, h int) {
+		t.Helper()
+		v.Inspector.SetTab(TabDiffs)
+		v.Inspector.diffIdx = -1 // latest = gamma.go (index 2, pending)
+
+		lbl, _ := v.Inspector.CopyContent(v)
+		if !strings.Contains(lbl, "gamma.go") {
+			t.Fatalf("%s: initial latest diff = %q, want gamma.go", mode, lbl)
+		}
+		// Step left/h -> beta.go (index 1).
+		key(a, "left")
+		lbl, _ = v.Inspector.CopyContent(v)
+		if v.Inspector.diffIdx != 1 || !strings.Contains(lbl, "beta.go") {
+			t.Fatalf("%s: after left, diffIdx=%d label=%q, want 1/beta.go", mode, v.Inspector.diffIdx, lbl)
+		}
+		// Step h -> alpha.go (index 0).
+		a.Dispatch(ActionRune{Runes: []rune{'h'}})
+		lbl, _ = v.Inspector.CopyContent(v)
+		if v.Inspector.diffIdx != 0 || !strings.Contains(lbl, "alpha.go") {
+			t.Fatalf("%s: after h, diffIdx=%d label=%q, want 0/alpha.go", mode, v.Inspector.diffIdx, lbl)
+		}
+		// Step right -> beta.go (index 1).
+		key(a, "right")
+		lbl, _ = v.Inspector.CopyContent(v)
+		if v.Inspector.diffIdx != 1 || !strings.Contains(lbl, "beta.go") {
+			t.Fatalf("%s: after right, diffIdx=%d label=%q, want 1/beta.go", mode, v.Inspector.diffIdx, lbl)
+		}
+		// Step l -> gamma.go (index 2 / -1 pending).
+		a.Dispatch(ActionRune{Runes: []rune{'l'}})
+		lbl, _ = v.Inspector.CopyContent(v)
+		if v.Inspector.diffIdx != -1 || !strings.Contains(lbl, "gamma.go") {
+			t.Fatalf("%s: after l, diffIdx=%d label=%q, want -1/gamma.go", mode, v.Inspector.diffIdx, lbl)
+		}
+		frame := bufferString(drawAt(a, w, h))
+		if !strings.Contains(frame, "gamma.go") || !strings.Contains(frame, "(pending)") {
+			t.Fatalf("%s: rendered TabDiffs missing pending gamma.go:\n%s", mode, frame)
+		}
+	}
+
+	// Wide-drawer layout (160 cols).
+	a.Dispatch(ActionResize{W: 160, H: 24})
+	key(a, "ctrl+b")
+	v.Focus = CtxInspector
+	_ = drawAt(a, 160, 24)
+	verifyStepCycle("wide-drawer", 160, 24)
+
+	// Narrow-modal layout (80 cols).
+	a.Dispatch(ActionResize{W: 80, H: 24})
+	key(a, "ctrl+b")
+	if !v.Inspector.modal || v.Focus != CtxInspector {
+		t.Fatalf("narrow-modal setup failed: modal=%v focus=%v", v.Inspector.modal, v.Focus)
+	}
+	_ = drawAt(a, 80, 24)
+	verifyStepCycle("narrow-modal", 80, 24)
+}

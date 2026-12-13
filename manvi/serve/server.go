@@ -637,16 +637,19 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	if _, ok := s.router.handlers[OpWorkAssistComplete]; ok {
 		assistCallerClasses = []string{AssistCallerInteractive, AssistCallerBackground}
 	}
+	hardRules := s.hardRules
+	allowNeighbors := s.allowNeighbors
+	allowSameDir := s.allowSameDir
 	return HelloResult{
 		Protocol:                     high,
 		MinProtocol:                  MinProtocolVersion,
 		MaxProtocol:                  MaxProtocolVersion,
 		Ops:                          s.router.operations(),
 		Posture:                      string(s.posture),
-		HardRules:                    s.hardRules,
+		HardRules:                    &hardRules,
 		HardRulesOrigin:              s.hardRulesOrigin,
-		AllowNeighbors:               s.allowNeighbors,
-		AllowSameDir:                 s.allowSameDir,
+		AllowNeighbors:               &allowNeighbors,
+		AllowSameDir:                 &allowSameDir,
 		CommandAllowlistDefault:      s.posture.commandAllowlistDefault(),
 		BudgetRPC:                    s.hostRPC != nil,
 		Governance:                   &governance,

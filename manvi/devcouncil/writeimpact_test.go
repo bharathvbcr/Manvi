@@ -453,3 +453,40 @@ func TestWriteImpactSurfacesCaveatsWithCallersAndRespectsBudget(t *testing.T) {
 		t.Errorf("the summary is %d bytes, past the %d bound", len(entry.line), writeImpactMaxBytes)
 	}
 }
+
+func TestWriteImpactAppendsAdvisoryWritersCaveatWhenSupported(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	f := newFixture(t)
+	checkedOut(t, f)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "devmap-writers")
+	statusJSON := statusDoc(7, true)
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
+		"if [ \"$2\" = \"--help\" ]; then echo \"Usage: devmap $1 <SYM>\"; exit 0; fi\n" +
+		"if [ \"$1\" = \"--json\" ] && [ \"$2\" = \"impact\" ]; then printf '%s\\n' '" + impactTwoCallers + "'; exit 0; fi\n" +
+		"if [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[{\"file_path\":\"b/b.go\",\"line\":4},{\"file_path\":\"c/c.go\",\"line\":8}],\"truncated\":false,\"unrecorded_sites\":1}\\n'; exit 0; fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	f.reg.deps.Map = devmap.New(bin, f.root)
+	f.reopenSession()
+
+	res := f.call("devcouncil_write_file", map[string]string{"path": "src/calc.go", "content": "package calc\n"})
+	if res.IsError {
+		t.Fatalf("write refused: %s", res.Text)
+	}
+	f.reg.impact.wait()
+	entry, ok := f.reg.impact.cached("src/calc.go")
+	if !ok {
+		t.Fatal("background impact lookup did not populate cache")
+	}
+	for _, want := range []string{"2 caller(s) of src/calc.go", "2 writer(s)", "1 unrecorded write site(s)"} {
+		if !strings.Contains(entry.line, want) {
+			t.Errorf("write impact summary missing %q:\n%s", want, entry.line)
+		}
+	}
+}

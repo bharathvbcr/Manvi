@@ -431,15 +431,12 @@ func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Lin
 	}
 
 	// Unified diff with compact old/new line numbers and soft-wrapped continuation rows.
-	limit := len(ops)
-	clipped := 0
-	if maxLines > 0 && limit > maxLines {
-		clipped = limit - maxLines
-		limit = maxLines
+	scanLimit := len(ops)
+	if maxLines > 0 && scanLimit > maxLines {
+		scanLimit = maxLines
 	}
-
 	maxLineNum := 0
-	for _, op := range ops[:limit] {
+	for _, op := range ops[:scanLimit] {
 		if op.oldN > 0 && op.oldN+lineOffset > maxLineNum {
 			maxLineNum = op.oldN + lineOffset
 		}
@@ -461,7 +458,13 @@ func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Lin
 		codeW = 1
 	}
 
-	for _, op := range ops[:limit] {
+	rendered := 0
+	omittedRows := 0
+	for i, op := range ops {
+		if maxLines > 0 && rendered >= maxLines {
+			omittedRows += len(ops) - i
+			break
+		}
 		st := th.Muted()
 		sign := "  "
 		switch op.kind {
@@ -473,38 +476,71 @@ func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Lin
 			sign = "- "
 		}
 		oldStr := blankNum
-		if op.kind == ' ' || op.kind == '-' {
+		if (op.kind == ' ' || op.kind == '-') && op.oldN > 0 {
 			oldStr = fmt.Sprintf("%*d", numW, op.oldN+lineOffset)
 		}
 		newStr := blankNum
-		if op.kind == ' ' || op.kind == '+' {
+		if (op.kind == ' ' || op.kind == '+') && op.newN > 0 {
 			newStr = fmt.Sprintf("%*d", numW, op.newN+lineOffset)
 		}
 		firstPrefix := rule.Append(oldStr+" "+newStr+" ", gutterSt).Append(sign, st)
 		txt := expandTabs(op.text)
-		wrapped := render.WrapText(txt, codeW, st)
+		wrapped := render.Styled(txt, st).Wrap(codeW)
 		if len(wrapped) == 0 {
-			out = append(out, firstPrefix)
-			continue
+			wrapped = []render.Line{nil}
 		}
-		out = append(out, firstPrefix.Concat(wrapped[0]))
-		for _, cont := range wrapped[1:] {
-			out = append(out, contPrefix.Concat(cont))
+		for j, seg := range wrapped {
+			if maxLines > 0 && rendered >= maxLines {
+				omittedRows += (len(wrapped) - j) + (len(ops) - i - 1)
+				break
+			}
+			if j == 0 {
+				out = append(out, firstPrefix.Concat(seg).Truncate(width))
+			} else {
+				out = append(out, contPrefix.Concat(seg).Truncate(width))
+			}
+			rendered++
+		}
+		if omittedRows > 0 {
+			break
 		}
 	}
-	if clipped > 0 {
-		out = append(out, rule.Append(fmt.Sprintf("… +%d more diff lines", clipped), th.Subtle()))
+	if omittedRows > 0 {
+		out = append(out, rule.Append(fmt.Sprintf("%s +%d more diff rows", g.Ellipsis, omittedRows), th.Subtle()).Truncate(width))
 	}
 	return out
 }
 
+// wrapSideCell formats and soft-wraps a single side-by-side diff cell so
+// continuation rows carry a blank gutter matching the line-number and sign prefix.
+func wrapSideCell(lineNum int, sign byte, text string, st, gutterSt render.Style, numW, codeW, colW int) []render.Line {
+	numStr := strings.Repeat(" ", numW)
+	if lineNum > 0 {
+		numStr = fmt.Sprintf("%*d", numW, lineNum)
+	}
+	firstPrefix := render.Styled(numStr+" ", gutterSt).Append(string(sign)+" ", st)
+	contPrefix := render.Styled(strings.Repeat(" ", numW+3), gutterSt)
+	wrapped := render.Styled(expandTabs(text), st).Wrap(codeW)
+	if len(wrapped) == 0 {
+		return []render.Line{firstPrefix.Truncate(colW)}
+	}
+	rows := make([]render.Line, len(wrapped))
+	rows[0] = firstPrefix.Concat(wrapped[0]).Truncate(colW)
+	for j := 1; j < len(wrapped); j++ {
+		rows[j] = contPrefix.Concat(wrapped[j]).Truncate(colW)
+	}
+	return rows
+}
+
 // renderSideBySide pairs deleted and added runs side by side for wide terminals.
 func renderSideBySide(ops []diffOp, lineOffset int, th Theme, width int, maxLines int) []render.Line {
+	g := th.Glyphs()
 	sep := " │ "
 	if !th.Unicode {
 		sep = " | "
 	}
-	colW := (width - len(sep)) / 2
+	sepW := render.StringWidth(sep)
+	colW := (width - sepW) / 2
 	if colW < 20 {
 		colW = 20
 	}
@@ -512,18 +548,42 @@ func renderSideBySide(ops []diffOp, lineOffset int, th Theme, width int, maxLine
 	delStyle := render.Style{Fg: th.Danger, Bg: th.Bg}
 	addStyle := render.Style{Fg: th.Success, Bg: th.Bg}
 	ctxStyle := th.Muted()
+	gutterSt := th.Subtle()
 
-	type pair struct {
-		left, right render.Line
+	type sideCell struct {
+		present bool
+		lineNum int
+		sign    byte
+		text    string
+		st      render.Style
 	}
+	type pair struct {
+		left, right sideCell
+	}
+
+	maxLineNum := 0
 	pairs := make([]pair, 0, len(ops))
 	i := 0
 	for i < len(ops) {
 		if ops[i].kind == ' ' {
-			txt := expandTabs(ops[i].text)
-			l := render.Styled(fmt.Sprintf("%3d   %s", ops[i].oldN+lineOffset, txt), ctxStyle)
-			r := render.Styled(fmt.Sprintf("%3d   %s", ops[i].newN+lineOffset, txt), ctxStyle)
-			pairs = append(pairs, pair{left: l, right: r})
+			ln := 0
+			if ops[i].oldN > 0 {
+				ln = ops[i].oldN + lineOffset
+				if ln > maxLineNum {
+					maxLineNum = ln
+				}
+			}
+			rn := 0
+			if ops[i].newN > 0 {
+				rn = ops[i].newN + lineOffset
+				if rn > maxLineNum {
+					maxLineNum = rn
+				}
+			}
+			pairs = append(pairs, pair{
+				left:  sideCell{present: true, lineNum: ln, sign: ' ', text: ops[i].text, st: ctxStyle},
+				right: sideCell{present: true, lineNum: rn, sign: ' ', text: ops[i].text, st: ctxStyle},
+			})
 			i++
 			continue
 		}
@@ -541,37 +601,95 @@ func renderSideBySide(ops []diffOp, lineOffset int, th Theme, width int, maxLine
 			n = len(adds)
 		}
 		for k := 0; k < n; k++ {
-			var l, r render.Line
+			var p pair
 			if k < len(dels) {
-				l = render.Styled(fmt.Sprintf("%3d - %s", dels[k].oldN+lineOffset, expandTabs(dels[k].text)), delStyle)
+				ln := 0
+				if dels[k].oldN > 0 {
+					ln = dels[k].oldN + lineOffset
+					if ln > maxLineNum {
+						maxLineNum = ln
+					}
+				}
+				p.left = sideCell{present: true, lineNum: ln, sign: '-', text: dels[k].text, st: delStyle}
 			}
 			if k < len(adds) {
-				r = render.Styled(fmt.Sprintf("%3d + %s", adds[k].newN+lineOffset, expandTabs(adds[k].text)), addStyle)
+				rn := 0
+				if adds[k].newN > 0 {
+					rn = adds[k].newN + lineOffset
+					if rn > maxLineNum {
+						maxLineNum = rn
+					}
+				}
+				p.right = sideCell{present: true, lineNum: rn, sign: '+', text: adds[k].text, st: addStyle}
 			}
-			pairs = append(pairs, pair{left: l, right: r})
+			pairs = append(pairs, p)
 		}
 	}
 
-	out := make([]render.Line, 0, len(pairs)+2)
+	numW := 3
+	for n := maxLineNum; n >= 1000; n /= 10 {
+		numW++
+	}
+	codeW := colW - (numW + 3)
+	if codeW < 1 {
+		codeW = 1
+	}
+
+	capOut := len(pairs)
+	if maxLines > 0 && capOut > maxLines {
+		capOut = maxLines
+	}
+	out := make([]render.Line, 0, capOut+2)
 	out = append(out,
 		render.Styled("BEFORE", th.Subtle()).Pad(colW, th.Base()).
 			Concat(sepStyled).
 			Append("AFTER", th.Subtle()).Truncate(width))
 
-	limit := len(pairs)
-	clipped := 0
-	if maxLines > 0 && limit > maxLines {
-		clipped = limit - maxLines
-		limit = maxLines
+	rendered := 0
+	omittedRows := 0
+	for idx, p := range pairs {
+		if maxLines > 0 && rendered >= maxLines {
+			omittedRows += len(pairs) - idx
+			break
+		}
+		var leftRows, rightRows []render.Line
+		if p.left.present {
+			leftRows = wrapSideCell(p.left.lineNum, p.left.sign, p.left.text, p.left.st, gutterSt, numW, codeW, colW)
+		}
+		if p.right.present {
+			rightRows = wrapSideCell(p.right.lineNum, p.right.sign, p.right.text, p.right.st, gutterSt, numW, codeW, colW)
+		}
+		h := len(leftRows)
+		if len(rightRows) > h {
+			h = len(rightRows)
+		}
+		if h == 0 {
+			h = 1
+		}
+		for r := 0; r < h; r++ {
+			if maxLines > 0 && rendered >= maxLines {
+				omittedRows += (h - r) + (len(pairs) - idx - 1)
+				break
+			}
+			var l, ri render.Line
+			if r < len(leftRows) {
+				l = leftRows[r]
+			}
+			if r < len(rightRows) {
+				ri = rightRows[r]
+			}
+			row := l.Truncate(colW).Pad(colW, th.Base()).
+				Concat(sepStyled).
+				Concat(ri.Truncate(colW))
+			out = append(out, row.Truncate(width))
+			rendered++
+		}
+		if omittedRows > 0 {
+			break
+		}
 	}
-	for _, p := range pairs[:limit] {
-		row := p.left.Truncate(colW).Pad(colW, th.Base()).
-			Concat(sepStyled).
-			Concat(p.right.Truncate(colW))
-		out = append(out, row.Truncate(width))
-	}
-	if clipped > 0 {
-		out = append(out, render.Styled(fmt.Sprintf("… +%d more diff rows", clipped), th.Subtle()))
+	if omittedRows > 0 {
+		out = append(out, render.Styled(fmt.Sprintf("%s +%d more diff rows", g.Ellipsis, omittedRows), th.Subtle()).Truncate(width))
 	}
 	return out
 }

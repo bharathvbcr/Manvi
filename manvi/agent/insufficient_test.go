@@ -40,16 +40,20 @@ func TestAnOverBudgetHistoryWithNothingEligibleIsStillInsufficient(t *testing.T)
 		}
 	})
 
-	t.Run("all tool results already compacted", func(t *testing.T) {
-		huge := strings.Repeat("src/pkg/file.go:1: a matching line of source code\n", 400)
+	t.Run("all tool results already compacted at tight floor", func(t *testing.T) {
+		// Tool results already at compactFloorTight (~120 chars) cannot be
+		// shortened further by Tier 1 or Tier 2; when non-tool overhead pushes
+		// the request over threshold, Insufficient must be reported.
+		stub := CompactToolResultText(strings.Repeat("src/pkg/file.go:1: a matching line of source code\n", 40), compactFloorTight)
+		hugePrompt := strings.Repeat("please review this very long user specification line.\n", 650)
 		messages := []llm.Message{
-			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "fix the build"}}},
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: hugePrompt}}},
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
 				llm.ToolCallBlock{ID: "c1", Name: "Grep", Arguments: []byte(`{}`)},
 			}},
 			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultBlock{
 				ToolCallID: "c1",
-				Content:    []llm.ContentBlock{llm.TextBlock{Text: huge}},
+				Content:    []llm.ContentBlock{llm.TextBlock{Text: stub}},
 			}}},
 			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "looking"}}},
 		}
@@ -61,10 +65,49 @@ func TestAnOverBudgetHistoryWithNothingEligibleIsStillInsufficient(t *testing.T)
 				plan.Before, budget.Threshold())
 		}
 		if len(plan.Steps) != 0 {
-			t.Fatalf("already-compacted tool result must not be compacted again, got %d steps", len(plan.Steps))
+			t.Fatalf("at-floor tool result must not be compacted again, got %d steps", len(plan.Steps))
 		}
 		if !plan.Insufficient {
-			t.Errorf("over budget (%d > %d) with all tool results already compacted, but Insufficient is false",
+			t.Errorf("over budget (%d > %d) with all tool results at tight floor, but Insufficient is false",
+				plan.After, budget.Threshold())
+		}
+	})
+
+	t.Run("already-compacted wide result is re-compacted down to tight floor by Tier 2", func(t *testing.T) {
+		wide := CompactToolResultText(strings.Repeat("src/pkg/file.go:1: a matching line of source code\n", 400), compactFloorWide)
+		// Several wide already-compacted results that together exceed the threshold.
+		messages := []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "fix the build"}}},
+		}
+		already := map[llm.CallID]struct{}{}
+		for i := 0; i < 20; i++ {
+			id := llm.CallID("c" + string(rune('a'+i)))
+			already[id] = struct{}{}
+			messages = append(messages,
+				llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+					llm.ToolCallBlock{ID: id, Name: "Grep", Arguments: []byte(`{}`)},
+				}},
+				llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultBlock{
+					ToolCallID: id,
+					Content:    []llm.ContentBlock{llm.TextBlock{Text: wide}},
+				}}},
+			)
+		}
+
+		plan := PlanCompactionCalibrated(messages, "you are a coding assistant", nil, budget, already, nil)
+		if plan.Before <= budget.Threshold() {
+			t.Fatalf("fixture is not over budget: before=%d threshold=%d",
+				plan.Before, budget.Threshold())
+		}
+		if len(plan.Steps) == 0 {
+			t.Fatal("expected Tier 2 to re-compact wide already-compacted results down to tight floor")
+		}
+		if plan.After > budget.Threshold() {
+			t.Fatalf("Tier 2 re-compaction left history over threshold: after=%d threshold=%d",
+				plan.After, budget.Threshold())
+		}
+		if plan.Insufficient {
+			t.Fatalf("expected Insufficient=false after Tier 2 re-compaction (after=%d threshold=%d)",
 				plan.After, budget.Threshold())
 		}
 	})

@@ -753,13 +753,17 @@ func scanIsTestPath(p string) bool {
 
 type scanAffected struct {
 	BlastRadius struct {
-		Unmatched      []string `json:"unmatched_targets"`
-		WalkIncomplete *string  `json:"walk_incomplete"`
+		Unmatched []string `json:"unmatched_targets"`
+		Layers    struct {
+			Truncated      bool            `json:"truncated"`
+			WalkIncomplete json.RawMessage `json:"walk_incomplete"`
+		} `json:"layers"`
 	} `json:"blast_radius"`
 	Tests struct {
 		Items          []json.RawMessage `json:"items"`
 		Total          int               `json:"total"`
-		WalkIncomplete *string           `json:"walk_incomplete"`
+		Truncated      bool              `json:"truncated"`
+		WalkIncomplete json.RawMessage   `json:"walk_incomplete"`
 	} `json:"tests"`
 }
 
@@ -785,7 +789,7 @@ func (r *ScanRunner) scanUntested(ctx context.Context, st *scanState, dm ScanDev
 		hidden = len(files) - scanMaxChangedFiles
 		files = files[:scanMaxChangedFiles]
 	}
-	var unindexed, incomplete []string
+	var unindexed, incomplete, truncated []string
 	untested := 0
 	for _, file := range files {
 		if ctx.Err() != nil {
@@ -793,6 +797,9 @@ func (r *ScanRunner) scanUntested(ctx context.Context, st *scanState, dm ScanDev
 			return
 		}
 		res, err := dm.Advanced(ctx, mapclient.AdvancedQuery{Kind: mapclient.QueryAffected, Targets: []string{file}, Depth: 3})
+		if err == nil {
+			err = mapclient.ValidateAdvancedResult(mapclient.QueryAffected, res)
+		}
 		if err != nil {
 			st.note(scanUntested, "unavailable", "devmap affected failed for "+file+": "+err.Error(), 0)
 			return
@@ -805,8 +812,10 @@ func (r *ScanRunner) scanUntested(ctx context.Context, st *scanState, dm ScanDev
 		switch {
 		case len(data.BlastRadius.Unmatched) > 0:
 			unindexed = append(unindexed, file)
-		case data.BlastRadius.WalkIncomplete != nil || data.Tests.WalkIncomplete != nil:
+		case walkNote(data.BlastRadius.Layers.WalkIncomplete) != "" || walkNote(data.Tests.WalkIncomplete) != "":
 			incomplete = append(incomplete, file)
+		case data.BlastRadius.Layers.Truncated || data.Tests.Truncated:
+			truncated = append(truncated, file)
 		case data.Tests.Total == 0 && len(data.Tests.Items) == 0:
 			untested++
 			st.findings = append(st.findings, scanFinding{
@@ -823,6 +832,8 @@ func (r *ScanRunner) scanUntested(ctx context.Context, st *scanState, dm ScanDev
 	switch {
 	case len(incomplete) > 0:
 		st.note(scanUntested, "walk_incomplete", fmt.Sprintf("devmap's walk was capped for %d file(s) (%s); they were not judged", len(incomplete), strings.Join(incomplete, ", ")), 0)
+	case len(truncated) > 0:
+		st.note(scanUntested, "truncated", fmt.Sprintf("devmap's answer was truncated for %d file(s) (%s); they were not judged", len(truncated), strings.Join(truncated, ", ")), hidden)
 	case len(unindexed) > 0:
 		st.note(scanUntested, "degraded", fmt.Sprintf("%d changed file(s) are not in the index and were not judged (%s)", len(unindexed), strings.Join(unindexed, ", ")), 0)
 	case hidden > 0:

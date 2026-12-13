@@ -173,7 +173,7 @@ func TestManviToolRefusesMalformedArgumentsInsteadOfRunningWithNone(t *testing.T
 	} {
 		var ran []string
 		var out, notes bytes.Buffer
-		err := callTool(&out, &notes, nil, recordingPipeline(t, &ran), args)
+		err := callTool(t.Context(), &out, &notes, nil, recordingPipeline(t, &ran), args)
 		if err == nil || !strings.Contains(err.Error(), "usage: manvi tool NAME") {
 			t.Errorf("manvi tool %q: error = %v, want the usage", args, err)
 		}
@@ -197,7 +197,7 @@ func TestManviToolStillRunsWithWellFormedArguments(t *testing.T) {
 	} {
 		var ran []string
 		var out, notes bytes.Buffer
-		if err := callTool(&out, &notes, nil, recordingPipeline(t, &ran), tc.args); err != nil {
+		if err := callTool(t.Context(), &out, &notes, nil, recordingPipeline(t, &ran), tc.args); err != nil {
 			t.Fatalf("manvi tool %q: %v", tc.args, err)
 		}
 		if len(ran) != 1 || ran[0] != tc.want {

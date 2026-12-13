@@ -419,16 +419,15 @@ func (a *App) key(binding string) []Effect {
 	case CmdDashboard:
 		return a.toggleDashboard()
 	case CmdRenameSession:
-		current := ""
-		if a.mode == ModeDashboard && len(a.views) > 0 {
-			idx := a.dashboard.Selected()
-			if idx >= 0 && idx < len(a.views) {
-				current = a.views[idx].Title
-			}
-		} else if v := a.Current(); v != nil {
-			current = v.Title
+		v := a.targetView()
+		if v == nil {
+			return nil
 		}
-		a.overlay = RenameOverlay(current)
+		if v.Closing() {
+			a.setNotice("session is closing", StatusInfo)
+			return nil
+		}
+		a.overlay = RenameOverlay(v.Title)
 		return nil
 	case CmdNewSession:
 		return []Effect{EffectNewSession{}}
@@ -848,7 +847,14 @@ func (a *App) cycleSession(delta int) []Effect {
 	if len(a.views) == 0 {
 		return nil
 	}
-	a.showSession((a.active + delta + len(a.views)) % len(a.views))
+	n := len(a.views)
+	for step := 1; step <= n; step++ {
+		idx := (a.active + delta*step + n*step) % n
+		if !a.views[idx].Closing() {
+			a.showSession(idx)
+			return nil
+		}
+	}
 	return nil
 }
 

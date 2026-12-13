@@ -186,6 +186,8 @@ type Registry struct {
 	verifyReportRuns atomic.Int64
 	// mcpIndex caches MCP tool metadata from completed server listings; see mcp_tools.go.
 	mcpIndex mcpToolIndex
+	// graphKeys caches content-bearing and path key lists probed from devmap status; see codegraph.go.
+	graphKeys graphKeyCache
 }
 
 // New builds the tool surface.

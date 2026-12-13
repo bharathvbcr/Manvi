@@ -214,9 +214,13 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 		})
 	}
 	if o.MalformedExhausted {
+		scope := "consecutive"
+		if o.MalformedExhaustedReason == "total" {
+			scope = "per-turn total"
+		}
 		out = append(out, outcomeNotice{
 			Text: fmt.Sprintf("the turn stopped after %d malformed tool call(s) could not be read "+
-				"and consecutive retries were exhausted (malformed-call retry cap reached)", o.Malformed),
+				"and %s retries were exhausted (malformed-call retry cap reached)", o.Malformed, scope),
 			Degraded: []string{"repeated malformed tool calls exhausted retries"},
 		})
 	} else if o.Malformed > 0 {
@@ -224,6 +228,11 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 			Text: fmt.Sprintf("%d tool call(s) could not be read as sent and were asked for again",
 				o.Malformed),
 			Degraded: []string{"tool calls arrived malformed"},
+		})
+	}
+	if o.ToolSurfaceNarrowed {
+		out = append(out, outcomeNotice{
+			Text: "the tool surface was narrowed to core tools mid-turn after repeated malformed tool calls",
 		})
 	}
 	// A server that had to be compensated for is misconfigured for the model it

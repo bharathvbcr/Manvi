@@ -36,7 +36,7 @@ func TestDoctorSplitsRepoAndUserConfig(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
@@ -70,7 +70,7 @@ func TestDoctorReportsActiveProviderModelAndCloudReasoning(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
@@ -92,7 +92,7 @@ func TestDoctorReportsActiveProviderModelAndCloudReasoning(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), `reasoning       requested at effort "high"`) {
@@ -102,7 +102,7 @@ func TestDoctorReportsActiveProviderModelAndCloudReasoning(t *testing.T) {
 	// Model without reasoning capability (claude-haiku-4-5) should report unsupported.
 	t.Setenv("MANVI_MODEL", "claude-haiku-4-5")
 	out.Reset()
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "reasoning       unsupported by claude-haiku-4-5") {
@@ -129,7 +129,7 @@ func TestDoctorAnthropicAccountsHint(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "anthropic-account exec") {
@@ -168,7 +168,7 @@ func TestDoctorReportsContainmentModeOriginAndLauncherReadiness(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
@@ -191,7 +191,7 @@ func TestDoctorReportsContainmentModeOriginAndLauncherReadiness(t *testing.T) {
 		return errors.New("/usr/bin/sandbox-exec is missing")
 	}
 	out.Reset()
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	text = out.String()

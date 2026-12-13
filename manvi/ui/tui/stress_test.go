@@ -243,9 +243,9 @@ func checkNavInvariants(t *testing.T, a *App, seed int64, step int) {
 			t.Fatalf("seed %d step %d: dashboard selection %d outside %d sessions", seed, step, sel, len(a.views))
 		}
 	}
-	if len(a.dashboard.rows) > len(a.views) {
+	if a.dashboard.view.Visible() > len(a.views) {
 		t.Fatalf("seed %d step %d: the dashboard recorded %d rows for %d sessions",
-			seed, step, len(a.dashboard.rows), len(a.views))
+			seed, step, a.dashboard.view.Visible(), len(a.views))
 	}
 }
 

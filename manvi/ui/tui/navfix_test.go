@@ -50,7 +50,7 @@ func TestANonLeftClickConfirmsNothing(t *testing.T) {
 		// Row 0 is already highlighted, so one press there is the
 		// confirming press — for the left button. For any other it must be
 		// inert: no accept, no highlight move, no dismissal.
-		effects := a.Dispatch(ActionClick{X: a.overlay.listRect.X + 2, Y: a.overlay.listRect.Y, Button: button})
+		effects := a.Dispatch(ActionClick{X: a.overlay.list.Rect().X + 2, Y: a.overlay.list.Rect().Y, Button: button})
 		if len(effects) != 0 {
 			t.Fatalf("button %d on the highlighted row produced %#v", button, effects)
 		}
@@ -72,14 +72,15 @@ func TestTheThemePickerIgnoresANonLeftClick(t *testing.T) {
 	a, _ := newTestApp()
 	a.runCommand("theme", "")
 	drawAt(a, 100, 30)
-	row := a.overlay.listRect.Y + 1 // light
-	a.Dispatch(ActionClick{X: a.overlay.listRect.X + 2, Y: row, Button: 1})
-	effects := a.Dispatch(ActionClick{X: a.overlay.listRect.X + 2, Y: row, Button: 3})
+	listRect := a.overlay.list.Rect()
+	row := listRect.Y + 1 // light
+	a.Dispatch(ActionClick{X: listRect.X + 2, Y: row, Button: 1})
+	effects := a.Dispatch(ActionClick{X: listRect.X + 2, Y: row, Button: 3})
 	if len(effects) != 0 || a.Theme.Name != "dark" {
 		t.Fatalf("a right-click confirm switched the theme to %q (%#v)", a.Theme.Name, effects)
 	}
 	// The first click still counts: the left button confirms from here.
-	a.Dispatch(ActionClick{X: a.overlay.listRect.X + 2, Y: row, Button: 1})
+	a.Dispatch(ActionClick{X: listRect.X + 2, Y: row, Button: 1})
 	if a.Theme.Name != "light" {
 		t.Fatalf("the left-click confirm left the theme at %q", a.Theme.Name)
 	}
@@ -183,10 +184,13 @@ func TestTheDashboardHitTestReadsTheFrameItDrew(t *testing.T) {
 	}
 
 	// And a click on a drawn row still selects it.
-	if len(a.dashboard.rows) < 2 {
+	if a.dashboard.view.Visible() < 2 {
 		t.Fatal("the frame recorded no rows")
 	}
-	row := a.dashboard.rows[1]
+	row, ok := a.dashboard.view.RowRect(1)
+	if !ok {
+		t.Fatal("the frame recorded no rect for row 1")
+	}
 	a.Dispatch(ActionClick{X: row.X + 1, Y: row.Y, Button: 1})
 	if a.dashboard.Selected() != 1 {
 		t.Fatalf("a click on the second drawn row selected %d", a.dashboard.Selected())
@@ -320,7 +324,10 @@ func TestTheDashboardFollowsThePointerOnHover(t *testing.T) {
 	key(a, "ctrl+g")
 	drawAt(a, 100, 30)
 
-	row := a.dashboard.rows[0]
+	row, ok := a.dashboard.view.RowRect(0)
+	if !ok {
+		t.Fatal("the frame recorded no rect for row 0")
+	}
 	if !a.dashboard.HoverAt(row.X+1, row.Y) {
 		t.Fatal("the first hover over a session row reported no change")
 	}
@@ -349,7 +356,10 @@ func TestANonLeftClickOnTheDashboardSelectsNothing(t *testing.T) {
 	a.dashboard.Select(0)
 	drawAt(a, 100, 30)
 
-	row := a.dashboard.rows[1]
+	row, ok := a.dashboard.view.RowRect(1)
+	if !ok {
+		t.Fatal("the frame recorded no rect for row 1")
+	}
 	a.Dispatch(ActionClick{X: row.X + 1, Y: row.Y, Button: 3})
 	if a.dashboard.Selected() != 0 {
 		t.Fatalf("a right-click selected %d", a.dashboard.Selected())
@@ -385,19 +395,19 @@ func TestResizingAwayAndBackKeepsTheDashboardRowsHonest(t *testing.T) {
 	}
 	key(a, "ctrl+g")
 	drawAt(a, 100, 30)
-	drawn := len(a.dashboard.rows)
+	drawn := a.dashboard.view.Visible()
 
 	// Shrink to nothing and come back.
 	a.Dispatch(ActionResize{W: 100, H: 1})
 	a.Draw(render.NewBuffer(100, 1))
-	if len(a.dashboard.rows) != 0 {
-		t.Fatalf("a 1-row dashboard kept %d row rects", len(a.dashboard.rows))
+	if a.dashboard.view.Visible() != 0 {
+		t.Fatalf("a 1-row dashboard kept %d row rects", a.dashboard.view.Visible())
 	}
 	a.Dispatch(ActionResize{W: 100, H: 30})
 	drawAt(a, 100, 30)
-	if len(a.dashboard.rows) != drawn {
+	if a.dashboard.view.Visible() != drawn {
 		t.Fatalf("after a resize round-trip the dashboard records %d rows, want %d",
-			len(a.dashboard.rows), drawn)
+			a.dashboard.view.Visible(), drawn)
 	}
 }
 
@@ -414,10 +424,13 @@ func TestARemovedSessionLeavesNoClickableGhost(t *testing.T) {
 	a.AddSession("S2", "session two")
 	key(a, "ctrl+g")
 	drawAt(a, 100, 30)
-	ghost := a.dashboard.rows[1] // session two's row as drawn
+	ghost, ok := a.dashboard.view.RowRect(1) // session two's row as drawn
+	if !ok {
+		t.Fatal("the frame recorded no rect for session two")
+	}
 
 	a.RemoveSession("S2")
-	if len(a.dashboard.rows) != 0 {
+	if a.dashboard.view.Visible() != 0 {
 		t.Fatal("removing a session kept the dashboard's row record")
 	}
 	// A click on the ghost's cells answers nothing rather than indexing a

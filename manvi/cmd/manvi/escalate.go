@@ -41,7 +41,14 @@ func escalationEvidence(o agent.Outcome, summary string, maxSteps int) string {
 	case o.TruncatedBySteps:
 		return fmt.Sprintf("the step ceiling (%d) was reached before the turn finished", maxSteps)
 	case o.MalformedExhausted:
-		return fmt.Sprintf("the model emitted %d malformed tool call(s) and exhausted consecutive retries", o.Malformed)
+		scope := "consecutive"
+		if o.MalformedExhaustedReason == "total" {
+			scope = "per-turn total"
+		}
+		if o.ToolSurfaceNarrowed {
+			return fmt.Sprintf("the model emitted %d malformed tool call(s) and exhausted %s retries even after narrowing to core tools", o.Malformed, scope)
+		}
+		return fmt.Sprintf("the model emitted %d malformed tool call(s) and exhausted %s retries", o.Malformed, scope)
 	case summary == "":
 		return fmt.Sprintf("an empty summary after %d step(s)", o.Steps)
 	case o.Sensor == agent.SensorFailed && o.BouncesExhausted:

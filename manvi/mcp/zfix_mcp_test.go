@@ -109,6 +109,22 @@ func main() {
 					"code": -32022, "message": "unsupported protocol revision",
 					"data": map[string]any{"supported": []string{"2026-07-28"}, "requested": params["protocolVersion"]}}})
 				fmt.Fprintln(os.Stdout, string(payload))
+			case "unsupported_downgrade":
+				asked, _ := params["protocolVersion"].(string)
+				if aux != "" {
+					if f, err := os.OpenFile(aux, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+						fmt.Fprintln(f, asked)
+						f.Close()
+					}
+				}
+				if asked != "2025-06-18" {
+					payload, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{
+						"code": -32022, "message": "unsupported protocol revision",
+						"data": map[string]any{"supported": []string{"2024-11-05", "2025-06-18"}, "requested": asked}}})
+					fmt.Fprintln(os.Stdout, string(payload))
+				} else {
+					reply(id, map[string]any{"protocolVersion": "2025-06-18"})
+				}
 			default:
 				reply(id, map[string]any{"protocolVersion": "2025-03-26"})
 			}
@@ -960,6 +976,60 @@ func TestAnUnsupportedRevisionIsReportedAsTheTypedError(t *testing.T) {
 	}
 	if !strings.Contains(string(rpc.Data), "2026-07-28") {
 		t.Fatalf("the supported revisions were dropped: %s", rpc.Data)
+	}
+}
+
+// -32022 carrying a shared older revision negotiates the newest common
+// revision, retries initialize once, and establishes a working session.
+func TestInitializeDowngradesOnUnsupportedProtocolWithSharedRevision(t *testing.T) {
+	askedLog := filepath.Join(t.TempDir(), "asked.log")
+	c, err := NewClient(stubConfig(t, "downgrade32022", "unsupported_downgrade", askedLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	res, err := c.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("expected -32022 with shared revision to downgrade cleanly, got: %v", err)
+	}
+	if res.ProtocolVersion != "2025-06-18" {
+		t.Fatalf("negotiated %q, want 2025-06-18", res.ProtocolVersion)
+	}
+	if _, err := c.ListTools(ctx); err != nil {
+		t.Fatalf("session was not usable after -32022 downgrade: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Clean(askedLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 || lines[0] != ProtocolVersionLatest || lines[1] != "2025-06-18" {
+		t.Fatalf("initialize attempts = %v, want [%s 2025-06-18]", lines, ProtocolVersionLatest)
+	}
+}
+
+func TestNegotiateRevision(t *testing.T) {
+	cases := []struct {
+		name      string
+		supported []string
+		want      string
+		wantOK    bool
+	}{
+		{name: "empty", supported: nil, want: "", wantOK: false},
+		{name: "no overlap", supported: []string{"2026-07-28", "1999-01-01"}, want: "", wantOK: false},
+		{name: "single overlap", supported: []string{"2025-03-26"}, want: "2025-03-26", wantOK: true},
+		{name: "picks newest overlap", supported: []string{"2024-11-05", "2026-07-28", "2025-06-18", "2025-03-26"}, want: "2025-06-18", wantOK: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := negotiateRevision(tc.supported)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("negotiateRevision(%v) = (%q, %v), want (%q, %v)", tc.supported, got, ok, tc.want, tc.wantOK)
+			}
+		})
 	}
 }
 
