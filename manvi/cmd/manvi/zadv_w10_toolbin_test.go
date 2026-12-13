@@ -183,6 +183,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"codingagent/claude.go":         "LookPath of toolBinary output, requires absolute",
 		"codingagent/codex.go":          "LookPath of toolBinary output",
 		"codingagent/agy.go":            "LookPath of toolBinary output, requires absolute",
+		"codingagent/acp.go":            "LookPath of host-configured ACP program, requires absolute before exec",
 		"devcouncil/workspace.go":       "LookPath of the configured DevmapBinary",
 		"devcouncil/devbridge.go":       "operator-pinned env only",
 		"devcouncil/pr_tools.go":        "LookPath of MANVI_WAYLODE_WORKTREE_BINARY or waylode-worktree; the result must be absolute before exec, so cmd.Dir (the agent-writable root) cannot redirect it",
