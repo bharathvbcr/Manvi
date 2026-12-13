@@ -218,6 +218,11 @@ func (p Posture) commandAllowlistDefault() string {
 	return "demote"
 }
 
+// RuleCommandBranchPush is the Hard policy rule fired when a branch-pinned
+// auto-fix lane attempts to push to a non-pinned branch or without an explicit
+// refspec targeting `refs/heads/<AllowedPushBranch>`.
+const RuleCommandBranchPush policy.RuleID = "command.branch_push_pinned"
+
 // isRemotePRMutationCommand reports whether any shell clause (or command
 // substitution inside it) invokes `gh pr merge` or `gh pr close`.
 func isRemotePRMutationCommand(command string) bool {
@@ -232,6 +237,159 @@ func isRemotePRMutationCommand(command string) bool {
 		}
 	}
 	return false
+}
+
+// normalizePushBranch strips an optional `refs/heads/` prefix and rejects
+// empty or malformed branch names.
+func normalizePushBranch(raw string) string {
+	branch := strings.TrimSpace(raw)
+	branch = strings.TrimPrefix(branch, "refs/heads/")
+	if branch == "" || strings.ContainsAny(branch, " \t\r\n:*?\\~^") || strings.Contains(branch, "..") {
+		return ""
+	}
+	return branch
+}
+
+// evaluateBranchPinnedPush enforces Hard branch-pinned `git push` policy when
+// `allowedBranch` is configured for a local auto-fix lane:
+//   - `gh pr merge` and `gh pr close` are always denied as `policy.Hard`.
+//   - Any `git push` using force flags (`-f`, `--force`, `--force-with-lease`,
+//     `--force-if-includes`, or `+` refspec prefix) is denied as `policy.Hard`.
+//   - Any `git push` deleting refs or pushing `--all`/`--mirror`/`--tags`/
+//     `--prune`, omitting an explicit refspec, or targeting any destination
+//     other than `refs/heads/<allowedBranch>` is denied as `policy.Hard`.
+func evaluateBranchPinnedPush(command, allowedBranch, taskID string) (policy.Decision, bool) {
+	branch := normalizePushBranch(allowedBranch)
+	if branch == "" {
+		return policy.Decision{}, false
+	}
+	if isRemotePRMutationCommand(command) {
+		return policy.Decision{
+			Action:   policy.Deny,
+			Rule:     policy.RuleCommandNotAllowed,
+			Severity: policy.Hard,
+			Reason:   "autonomous PR merge/close commands (gh pr merge / gh pr close) are forbidden on branch-pinned auto-fix lanes",
+			Target:   command,
+			TaskID:   taskID,
+		}, true
+	}
+	if rule, reason, blocked := checkPushClauses(command, branch); blocked {
+		return policy.Decision{
+			Action:   policy.Deny,
+			Rule:     rule,
+			Severity: policy.Hard,
+			Reason:   reason,
+			Target:   command,
+			TaskID:   taskID,
+		}, true
+	}
+	return policy.Decision{}, false
+}
+
+func checkPushClauses(command, allowedBranch string) (policy.RuleID, string, bool) {
+	for _, clause := range splitShellClauses(command) {
+		if rule, reason, blocked := checkGitPushClause(clause, allowedBranch); blocked {
+			return rule, reason, true
+		}
+	}
+	for _, sub := range extractCommandSubstitutions(command) {
+		if rule, reason, blocked := checkPushClauses(sub, allowedBranch); blocked {
+			return rule, reason, true
+		}
+	}
+	return "", "", false
+}
+
+func checkGitPushClause(tokens []string, allowedBranch string) (policy.RuleID, string, bool) {
+	i := 0
+	for i < len(tokens) {
+		t := tokens[i]
+		if isEnvAssignment(t) {
+			i++
+			continue
+		}
+		base := commandBasename(t)
+		if base == "env" {
+			i++
+			for i < len(tokens) && (strings.HasPrefix(tokens[i], "-") || isEnvAssignment(tokens[i])) {
+				i++
+			}
+			continue
+		}
+		if base == "command" {
+			i++
+			for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if i >= len(tokens) {
+		return "", "", false
+	}
+	prog := commandBasename(tokens[i])
+	if prog != "git" && prog != "git.exe" {
+		return "", "", false
+	}
+	i++
+	// Skip global git options before the subcommand.
+	for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+		opt := tokens[i]
+		i++
+		if (opt == "-C" || opt == "-c" || opt == "--git-dir" || opt == "--work-tree" || opt == "--namespace" || opt == "--config-env") && i < len(tokens) {
+			i++
+		}
+	}
+	if i >= len(tokens) || tokens[i] != "push" {
+		return "", "", false
+	}
+	args := tokens[i+1:]
+	var positionals []string
+	afterDoubleDash := false
+	for j := 0; j < len(args); j++ {
+		arg := args[j]
+		if !afterDoubleDash && arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			if arg == "-f" || arg == "--force" || arg == "--force-with-lease" ||
+				strings.HasPrefix(arg, "--force-with-lease=") || arg == "--force-if-includes" ||
+				(len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.ContainsRune(arg[1:], 'f')) {
+				return policy.RuleCommandForcePush, "force push flags are forbidden on branch-pinned auto-fix lanes", true
+			}
+			if arg == "-d" || arg == "--delete" || arg == "--mirror" || arg == "--all" || arg == "--tags" || arg == "--prune" {
+				return RuleCommandBranchPush, fmt.Sprintf("git push flag %q is forbidden on branch-pinned auto-fix lanes (only refs/heads/%s may be pushed)", arg, allowedBranch), true
+			}
+			if (arg == "--repo" || arg == "--receive-pack" || arg == "--exec" || arg == "-o" || arg == "--push-option") && j+1 < len(args) {
+				j++
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+	if len(positionals) < 2 {
+		return RuleCommandBranchPush, fmt.Sprintf("branch-pinned git push requires an explicit remote and refspec targeting refs/heads/%s", allowedBranch), true
+	}
+	refspecs := positionals[1:]
+	wantFull := "refs/heads/" + allowedBranch
+	for _, spec := range refspecs {
+		if strings.HasPrefix(spec, "+") {
+			return policy.RuleCommandForcePush, "force refspec '+' is forbidden on branch-pinned auto-fix lanes", true
+		}
+		dst := spec
+		if src, rhs, hasColon := strings.Cut(spec, ":"); hasColon {
+			if strings.TrimSpace(src) == "" {
+				return RuleCommandBranchPush, fmt.Sprintf("remote branch deletion refspec %q is forbidden on branch-pinned auto-fix lanes", spec), true
+			}
+			dst = rhs
+		}
+		if dst != allowedBranch && dst != wantFull {
+			return RuleCommandBranchPush, fmt.Sprintf("git push target %q is not permitted; pushes are pinned to %s", dst, wantFull), true
+		}
+	}
+	return "", "", false
 }
 
 // extractCommandSubstitutions returns the inner text of unquoted or
@@ -552,6 +710,10 @@ type HostScope struct {
 	// the top-level list it is a statement of intent: the hard rules run before
 	// any allowlist, so naming a command here never admits one they refuse.
 	AllowedCommands []string `json:"allowed_commands,omitempty"`
+	// AllowedPushBranch, when set, pins all `git push` commands in this scope
+	// to `refs/heads/<AllowedPushBranch>` without force flags and blocks
+	// `gh pr merge` / `gh pr close` as Hard denials.
+	AllowedPushBranch string `json:"allowed_push_branch,omitempty"`
 }
 
 // task renders the declared scope as the task the gate measures against.
@@ -616,6 +778,10 @@ type CommandCheckParams struct {
 	Root string `json:"root,omitempty"`
 	// AllowedCommands is the host's own allowlist, in fnmatch form.
 	AllowedCommands []string `json:"allowed_commands,omitempty"`
+	// AllowedPushBranch, when set, pins all `git push` commands to
+	// `refs/heads/<AllowedPushBranch>` without force flags and blocks
+	// `gh pr merge` / `gh pr close` as policy.Hard denials.
+	AllowedPushBranch string `json:"allowed_push_branch,omitempty"`
 	// Scope is the task this command belongs to, as the host declares it.
 	//
 	// Carried so that a command line's *redirection targets* are judged against
@@ -974,6 +1140,15 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	}
 	if p.SecretGate != nil {
 		if refusal, blocked := secretGateRefusal(p.Command, id, p.SecretGate); blocked {
+			return refusal, nil
+		}
+	}
+	allowedPushBranch := strings.TrimSpace(p.AllowedPushBranch)
+	if allowedPushBranch == "" && p.Scope != nil {
+		allowedPushBranch = strings.TrimSpace(p.Scope.AllowedPushBranch)
+	}
+	if allowedPushBranch != "" {
+		if refusal, blocked := evaluateBranchPinnedPush(p.Command, allowedPushBranch, id); blocked {
 			return refusal, nil
 		}
 	}

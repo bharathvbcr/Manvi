@@ -544,6 +544,11 @@
             "required": false
           }
         },
+        "allowed_push_branch": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "command": {
           "type": "string",
           "required": true
@@ -573,6 +578,11 @@
                 "type": "string",
                 "required": false
               }
+            },
+            "allowed_push_branch": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
             },
             "forbidden_changes": {
               "type": "array",
@@ -755,6 +765,11 @@
                 "type": "string",
                 "required": false
               }
+            },
+            "allowed_push_branch": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
             },
             "forbidden_changes": {
               "type": "array",
@@ -1282,6 +1297,11 @@
             "type": "string",
             "required": false
           }
+        },
+        "allowed_push_branch": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
         },
         "forbidden_changes": {
           "type": "array",

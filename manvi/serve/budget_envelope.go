@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,6 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,6 +60,7 @@ type budgetConsumptionRecord struct {
 	Kind         string `json:"kind"`
 	RequestID    string `json:"request_id"`
 	Delta        uint32 `json:"delta"`
+	SpendNano    uint64 `json:"spend_nano,omitempty"`
 	RecordedAtMs uint64 `json:"recorded_at_ms"`
 }
 
@@ -63,8 +68,78 @@ type budgetConsumptionRecord struct {
 type ConsumedBudget struct {
 	Spawns             uint32
 	Verifications      uint32
+	SpendNano          uint64
 	SeenSpawnRequests  map[string]struct{}
 	SeenVerifyRequests map[string]struct{}
+	SeenSpendRequests  map[string]struct{}
+}
+
+// BudgetSettlementRequest reports actual metered USD spend for a finished
+// budget-enveloped run to the relay settlement hook.
+type BudgetSettlementRequest struct {
+	RootTaskID      string `json:"root_task_id"`
+	RequestID       string `json:"request_id"`
+	RunID           string `json:"run_id,omitempty"`
+	ActualSpendNano uint64 `json:"actual_spend_nano"`
+	USDCeilingNano  uint64 `json:"usd_ceiling_nano"`
+	BudgetExceeded  bool   `json:"budget_exceeded,omitempty"`
+}
+
+// BudgetSettler settles actual metered spend against `gitpulse-relay` (or an
+// injected test double) when a budget-enveloped run completes.
+type BudgetSettler interface {
+	SettleBudget(ctx context.Context, req BudgetSettlementRequest) error
+}
+
+// HTTPRelayBudgetSettler posts budget settlement payloads to `gitpulse-relay`
+// over HTTPS (or loopback HTTP in tests).
+type HTTPRelayBudgetSettler struct {
+	BaseURL      string
+	EndpointPath string
+	AuthToken    string
+	HTTPClient   *http.Client
+}
+
+// SettleBudget posts req to the relay settlement endpoint.
+func (s *HTTPRelayBudgetSettler) SettleBudget(ctx context.Context, req BudgetSettlementRequest) error {
+	base := strings.TrimRight(strings.TrimSpace(s.BaseURL), "/")
+	if base == "" {
+		return errors.New("relay budget settlement URL is not configured")
+	}
+	path := strings.TrimSpace(s.EndpointPath)
+	if path == "" {
+		path = "/v1/credits/settle"
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("marshal budget settlement: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	if tok := strings.TrimSpace(s.AuthToken); tok != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+tok)
+	}
+	client := s.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("relay budget settlement request: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("relay budget settlement failed (HTTP %d)", resp.StatusCode)
+	}
+	return nil
 }
 
 type budgetEvidenceStore interface {
@@ -154,8 +229,15 @@ func VerifyBudgetEnvelopeAt(token string, key [32]byte, nowMs uint64) (BudgetEnv
 }
 
 // AttenuateBudgetEnvelopeAt verifies parentToken, decrements depth by 1 and spawns by consumeSpawns,
-// and returns the strictly attenuated child claims and signed child token.
+// validates non-zero remaining USD budget, and returns the strictly attenuated child claims and signed child token.
 func AttenuateBudgetEnvelopeAt(parentToken string, consumeSpawns uint32, key [32]byte, nowMs uint64) (BudgetEnvelopeClaims, string, error) {
+	return AttenuateBudgetEnvelopeWithSpendAt(parentToken, consumeSpawns, 0, key, nowMs)
+}
+
+// AttenuateBudgetEnvelopeWithSpendAt verifies parentToken, decrements depth by 1,
+// spawns by consumeSpawns, and deducts consumedSpendNano from USDCeilingNano,
+// failing closed if depth, spawns, or USD budget is exhausted.
+func AttenuateBudgetEnvelopeWithSpendAt(parentToken string, consumeSpawns uint32, consumedSpendNano uint64, key [32]byte, nowMs uint64) (BudgetEnvelopeClaims, string, error) {
 	parent, err := VerifyBudgetEnvelopeAt(parentToken, key, nowMs)
 	if err != nil {
 		return BudgetEnvelopeClaims{}, "", err
@@ -166,13 +248,19 @@ func AttenuateBudgetEnvelopeAt(parentToken string, consumeSpawns uint32, key [32
 	if parent.RemainingSpawns < consumeSpawns {
 		return BudgetEnvelopeClaims{}, "", fmt.Errorf("budget envelope spawn ceiling exhausted (remaining_spawns = %d, requested = %d)", parent.RemainingSpawns, consumeSpawns)
 	}
+	if parent.USDCeilingNano == 0 {
+		return BudgetEnvelopeClaims{}, "", errors.New("budget envelope USD ceiling exhausted (usd_ceiling_nano = 0)")
+	}
+	if consumedSpendNano >= parent.USDCeilingNano {
+		return BudgetEnvelopeClaims{}, "", fmt.Errorf("budget envelope USD ceiling exhausted (spend_nano = %d, ceiling_nano = %d)", consumedSpendNano, parent.USDCeilingNano)
+	}
 	child := BudgetEnvelopeClaims{
 		V:                      budgetEnvelopeVersion,
 		RootTaskID:             parent.RootTaskID,
 		RemainingDepth:         parent.RemainingDepth - 1,
 		RemainingSpawns:        parent.RemainingSpawns - consumeSpawns,
 		RemainingVerifications: parent.RemainingVerifications,
-		USDCeilingNano:         parent.USDCeilingNano,
+		USDCeilingNano:         parent.USDCeilingNano - consumedSpendNano,
 		ExpiresAtMs:            parent.ExpiresAtMs,
 		Issuer:                 "attenuated",
 	}
@@ -260,6 +348,7 @@ func ReadConsumedBudget(ctx context.Context, client budgetEvidenceStore, rootTas
 	totals := ConsumedBudget{
 		SeenSpawnRequests:  make(map[string]struct{}),
 		SeenVerifyRequests: make(map[string]struct{}),
+		SeenSpendRequests:  make(map[string]struct{}),
 	}
 	if client == nil {
 		return totals, nil
@@ -294,6 +383,15 @@ func ReadConsumedBudget(ctx context.Context, client budgetEvidenceStore, rootTas
 				totals.SeenVerifyRequests[rec.RequestID] = struct{}{}
 				totals.Verifications += delta
 			}
+		case "spend":
+			if _, seen := totals.SeenSpendRequests[rec.RequestID]; !seen {
+				totals.SeenSpendRequests[rec.RequestID] = struct{}{}
+				if math.MaxUint64-totals.SpendNano < rec.SpendNano {
+					totals.SpendNano = math.MaxUint64
+				} else {
+					totals.SpendNano += rec.SpendNano
+				}
+			}
 		}
 	}
 	return totals, nil
@@ -322,7 +420,87 @@ func RecordBudgetConsumption(ctx context.Context, client budgetEvidenceStore, ro
 	return nil
 }
 
-func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, rawEnvelope string) (string, error) {
+// RecordSpendConsumption appends one durable USD spend record (in nanodollars)
+// for rootTaskID to dc-store, deduplicated by requestID on read.
+func RecordSpendConsumption(ctx context.Context, client budgetEvidenceStore, rootTaskID, requestID string, spendNano uint64, now time.Time) error {
+	if client == nil || spendNano == 0 {
+		return nil
+	}
+	rec := budgetConsumptionRecord{
+		V:            budgetEnvelopeVersion,
+		RootTaskID:   rootTaskID,
+		Kind:         "spend",
+		RequestID:    requestID,
+		SpendNano:    spendNano,
+		RecordedAtMs: uint64(max(0, now.UnixMilli())),
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("encode budget spend record: %w", err)
+	}
+	if _, err := client.EvidenceAppend(ctx, BudgetConsumptionEvidenceType, rootTaskID, "", "", raw); err != nil {
+		return fmt.Errorf("persist budget spend in dc-store: %w", err)
+	}
+	return nil
+}
+
+func usdToNano(costUSD float64) uint64 {
+	if costUSD <= 0 || math.IsNaN(costUSD) || math.IsInf(costUSD, 0) {
+		return 0
+	}
+	scaled := math.Round(costUSD * 1e9)
+	if scaled <= 0 {
+		return 0
+	}
+	if scaled >= float64(math.MaxUint64) {
+		return math.MaxUint64
+	}
+	return uint64(scaled)
+}
+
+func (r *ManagedRunner) settleJobBudget(job *managedJob, costUSD float64, budgetExceeded bool) {
+	if job == nil {
+		return
+	}
+	job.mu.Lock()
+	if job.budgetRootTaskID == "" || job.budgetSettled {
+		job.mu.Unlock()
+		return
+	}
+	job.budgetSettled = true
+	rootTaskID := job.budgetRootTaskID
+	ceilingNano := job.budgetUSDCeilingNano
+	reqID := job.preparation.RequestID
+	runID := job.id
+	job.mu.Unlock()
+
+	spendNano := usdToNano(costUSD)
+	now := r.nowTime()
+	settleCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if spendNano > 0 {
+		if evStore, ok := r.client.(budgetEvidenceStore); ok {
+			_ = RecordSpendConsumption(settleCtx, evStore, rootTaskID, reqID, spendNano, now)
+		}
+	}
+
+	r.mu.Lock()
+	settler := r.budgetSettler
+	r.mu.Unlock()
+	if settler != nil {
+		_ = settler.SettleBudget(settleCtx, BudgetSettlementRequest{
+			RootTaskID:      rootTaskID,
+			RequestID:       reqID,
+			RunID:           runID,
+			ActualSpendNano: spendNano,
+			USDCeilingNano:  ceilingNano,
+			BudgetExceeded:  budgetExceeded,
+		})
+	}
+}
+
+func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, rawEnvelope string) (string, BudgetEnvelopeClaims, uint64, error) {
 	r.mu.Lock()
 	keyOverride := r.budgetKey
 	requireBudget := r.requireBudget
@@ -335,44 +513,59 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 	key, configured, keyErr := resolveBudgetKey(keyOverride)
 	mustEnforce := rawEnvelope != "" || requireBudget || configured
 	if !mustEnforce {
-		return "", nil
+		return "", BudgetEnvelopeClaims{}, 0, nil
 	}
 	if keyErr != nil {
-		return "", fmt.Errorf("budget envelope signing key unavailable: %w", keyErr)
+		return "", BudgetEnvelopeClaims{}, 0, fmt.Errorf("budget envelope signing key unavailable: %w", keyErr)
 	}
 	if !configured && key == ([32]byte{}) {
-		return "", errors.New("budget envelope signing key is not configured")
+		return "", BudgetEnvelopeClaims{}, 0, errors.New("budget envelope signing key is not configured")
 	}
 	if rawEnvelope == "" {
-		return "", errors.New("managed run requires a signed capability budget envelope")
+		return "", BudgetEnvelopeClaims{}, 0, errors.New("managed run requires a signed capability budget envelope")
 	}
 
 	now := nowFn()
 	nowMs := uint64(max(0, now.UnixMilli()))
 	claims, err := VerifyBudgetEnvelopeAt(rawEnvelope, key, nowMs)
 	if err != nil {
-		return "", err
+		return "", BudgetEnvelopeClaims{}, 0, err
 	}
-	_, childToken, err := AttenuateBudgetEnvelopeAt(rawEnvelope, 1, key, nowMs)
-	if err != nil {
-		return "", err
+	if claims.USDCeilingNano == 0 {
+		return "", BudgetEnvelopeClaims{}, 0, errors.New("budget envelope USD ceiling exhausted (usd_ceiling_nano = 0)")
 	}
+
+	var consumedSpendNano uint64
 	if evStore, ok := r.client.(budgetEvidenceStore); ok {
 		consumed, err := ReadConsumedBudget(ctx, evStore, claims.RootTaskID)
 		if err != nil {
-			return "", err
+			return "", BudgetEnvelopeClaims{}, 0, err
 		}
+		if consumed.SpendNano >= claims.USDCeilingNano {
+			return "", BudgetEnvelopeClaims{}, 0, fmt.Errorf("budget envelope USD ceiling reached for task %q (%d of %d nano-USD spent)", claims.RootTaskID, consumed.SpendNano, claims.USDCeilingNano)
+		}
+		consumedSpendNano = consumed.SpendNano
 		_, already := consumed.SeenSpawnRequests[requestID]
 		if (!already && consumed.Spawns >= claims.RemainingSpawns) || (already && consumed.Spawns > claims.RemainingSpawns) {
-			return "", fmt.Errorf("budget envelope spawn ceiling reached for task %q (%d of %d spawns consumed)", claims.RootTaskID, consumed.Spawns, claims.RemainingSpawns)
+			return "", BudgetEnvelopeClaims{}, 0, fmt.Errorf("budget envelope spawn ceiling reached for task %q (%d of %d spawns consumed)", claims.RootTaskID, consumed.Spawns, claims.RemainingSpawns)
+		}
+		childClaims, childToken, err := AttenuateBudgetEnvelopeWithSpendAt(rawEnvelope, 1, consumedSpendNano, key, nowMs)
+		if err != nil {
+			return "", BudgetEnvelopeClaims{}, 0, err
 		}
 		if !already {
 			if err := RecordBudgetConsumption(ctx, evStore, claims.RootTaskID, "spawn", requestID, now); err != nil {
-				return "", err
+				return "", BudgetEnvelopeClaims{}, 0, err
 			}
 		}
+		return childToken, claims, childClaims.USDCeilingNano, nil
 	}
-	return childToken, nil
+
+	childClaims, childToken, err := AttenuateBudgetEnvelopeWithSpendAt(rawEnvelope, 1, consumedSpendNano, key, nowMs)
+	if err != nil {
+		return "", BudgetEnvelopeClaims{}, 0, err
+	}
+	return childToken, claims, childClaims.USDCeilingNano, nil
 }
 
 func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyTaskParams) error {
@@ -403,9 +596,18 @@ func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyT
 	if claims.RemainingVerifications == 0 {
 		return &store.WorkbenchError{Code: "budget_refused", Message: "budget envelope verification ceiling exhausted"}
 	}
+	if claims.USDCeilingNano == 0 {
+		return &store.WorkbenchError{Code: "budget_refused", Message: "budget envelope USD ceiling exhausted"}
+	}
 	consumed, err := ReadConsumedBudget(ctx, r.deps.Client, claims.RootTaskID)
 	if err != nil {
 		return &store.WorkbenchError{Code: "store_error", Message: err.Error()}
+	}
+	if consumed.SpendNano >= claims.USDCeilingNano {
+		return &store.WorkbenchError{
+			Code:    "budget_refused",
+			Message: fmt.Sprintf("budget envelope USD ceiling reached for task %q (%d of %d nano-USD spent)", claims.RootTaskID, consumed.SpendNano, claims.USDCeilingNano),
+		}
 	}
 	_, already := consumed.SeenVerifyRequests[params.RequestID]
 	if (!already && consumed.Verifications >= claims.RemainingVerifications) || (already && consumed.Verifications > claims.RemainingVerifications) {

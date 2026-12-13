@@ -326,3 +326,140 @@ func TestVerifyRunnerEnforcesBudgetCeilingAcrossRestarts(t *testing.T) {
 		}
 	}
 }
+
+type fakeBudgetSettler struct {
+	calls []BudgetSettlementRequest
+}
+
+func (f *fakeBudgetSettler) SettleBudget(_ context.Context, req BudgetSettlementRequest) error {
+	f.calls = append(f.calls, req)
+	return nil
+}
+
+func TestBudgetEnvelopeUSDCeilingEnforcementAndSettlement(t *testing.T) {
+	key := budgetTestKey()
+	fixedNow := time.UnixMilli(1_900_000_000_000)
+
+	// Zero USD ceiling must fail attenuation immediately.
+	zeroEnv, err := SignBudgetEnvelope(BudgetEnvelopeClaims{
+		V: 1, RootTaskID: "task-usd-zero", RemainingDepth: 2, RemainingSpawns: 4, RemainingVerifications: 4,
+		USDCeilingNano: 0, ExpiresAtMs: 2_000_000_000_000, Issuer: "desktop",
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := AttenuateBudgetEnvelopeAt(zeroEnv, 1, key, 1_900_000_000_000); err == nil {
+		t.Fatal("expected zero USDCeilingNano to fail attenuation")
+	}
+
+	// Attenuating with consumed spend deducts remaining USD ceiling and rejects when exhausted.
+	env, err := SignBudgetEnvelope(BudgetEnvelopeClaims{
+		V: 1, RootTaskID: "task-usd-1", RemainingDepth: 2, RemainingSpawns: 4, RemainingVerifications: 4,
+		USDCeilingNano: 1_000_000_000, // $1.00
+		ExpiresAtMs:    2_000_000_000_000,
+		Issuer:         "desktop",
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, _, err := AttenuateBudgetEnvelopeWithSpendAt(env, 1, 400_000_000, key, 1_900_000_000_000)
+	if err != nil {
+		t.Fatalf("AttenuateBudgetEnvelopeWithSpendAt: %v", err)
+	}
+	if child.USDCeilingNano != 600_000_000 {
+		t.Fatalf("expected remaining ceiling 600_000_000, got %d", child.USDCeilingNano)
+	}
+	if _, _, err := AttenuateBudgetEnvelopeWithSpendAt(env, 1, 1_000_000_000, key, 1_900_000_000_000); err == nil {
+		t.Fatal("expected exhausted USD spend to fail attenuation")
+	}
+
+	// Durable SpendNano tracking in dc-store + VerifyRunner & ManagedRunner enforcement.
+	h := newVerifyHarness(t, []string{"pkg/a.go compiles"}, func(deps *VerifyDeps) {
+		deps.BudgetKey = &key
+		deps.RequireBudgetEnvelope = true
+		deps.Now = func() time.Time { return fixedNow }
+	})
+
+	taskEnv, err := SignBudgetEnvelope(BudgetEnvelopeClaims{
+		V: 1, RootTaskID: "t", RemainingDepth: 2, RemainingSpawns: 4, RemainingVerifications: 4,
+		USDCeilingNano: 500_000_000, // $0.50
+		ExpiresAtMs:    2_000_000_000_000,
+		Issuer:         "desktop",
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Record $0.30 spend twice with same request ID (must deduplicate to $0.30).
+	if err := RecordSpendConsumption(context.Background(), h.runner.deps.Client, "t", "spend-req-1", 300_000_000, fixedNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordSpendConsumption(context.Background(), h.runner.deps.Client, "t", "spend-req-1", 300_000_000, fixedNow); err != nil {
+		t.Fatal(err)
+	}
+	consumed, err := ReadConsumedBudget(context.Background(), h.runner.deps.Client, "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if consumed.SpendNano != 300_000_000 {
+		t.Fatalf("expected deduplicated SpendNano=300_000_000, got %d", consumed.SpendNano)
+	}
+
+	// Record another $0.25 spend -> cumulative $0.55 >= $0.50 ceiling.
+	if err := RecordSpendConsumption(context.Background(), h.runner.deps.Client, "t", "spend-req-2", 250_000_000, fixedNow); err != nil {
+		t.Fatal(err)
+	}
+
+	// VerifyRunner must refuse with budget_refused once SpendNano >= USDCeilingNano.
+	rawVerify, err := json.Marshal(VerifyTaskParams{
+		RequestID:      "v-usd-over",
+		ItemID:         "t",
+		Worktree:       h.repo,
+		Base:           h.base,
+		Head:           h.base,
+		BudgetEnvelope: taskEnv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.runner.Start(context.Background(), rawVerify); err == nil {
+		t.Fatal("expected VerifyRunner to refuse when SpendNano exceeds USDCeilingNano")
+	} else {
+		var wbErr *store.WorkbenchError
+		if !errors.As(err, &wbErr) || wbErr.Code != "budget_refused" {
+			t.Fatalf("expected budget_refused WorkbenchError, got %v", err)
+		}
+	}
+
+	// ManagedRunner must refuse when SpendNano >= USDCeilingNano and invoke settler on settleJobBudget.
+	settler := &fakeBudgetSettler{}
+	mr := &ManagedRunner{
+		client:        h.runner.deps.Client,
+		budgetKey:     &key,
+		requireBudget: true,
+		now:           func() time.Time { return fixedNow },
+	}
+	mr.SetBudgetSettler(settler)
+	if _, _, _, err := mr.authorizeBudgetEnvelope(context.Background(), "m-usd-over", taskEnv); err == nil {
+		t.Fatal("expected ManagedRunner.authorizeBudgetEnvelope to refuse when SpendNano >= USDCeilingNano")
+	}
+
+	job := &managedJob{
+		id:                   "run-settle-1",
+		preparation:          generationRequest{RequestID: "req-settle-1"},
+		budgetRootTaskID:     "t",
+		budgetUSDCeilingNano: 500_000_000,
+	}
+	mr.settleJobBudget(job, 0.125, false)
+	if len(settler.calls) != 1 {
+		t.Fatalf("expected 1 settlement call, got %d", len(settler.calls))
+	}
+	if settler.calls[0].ActualSpendNano != 125_000_000 || settler.calls[0].USDCeilingNano != 500_000_000 {
+		t.Fatalf("unexpected settlement payload: %+v", settler.calls[0])
+	}
+	// Idempotent: second call for same job is a no-op.
+	mr.settleJobBudget(job, 0.125, false)
+	if len(settler.calls) != 1 {
+		t.Fatalf("expected idempotent settlement, got %d calls", len(settler.calls))
+	}
+}

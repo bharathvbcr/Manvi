@@ -110,6 +110,7 @@ type ManagedRunner struct {
 	// is configured, Prepare fails closed on missing/invalid/exhausted envelopes.
 	budgetKey     *[32]byte
 	requireBudget bool
+	budgetSettler BudgetSettler
 	now           func() time.Time
 	// pool enforces aggregate dollar budgets across grouped managed and Mavi runs.
 	pool *BudgetPool
@@ -165,8 +166,11 @@ type managedJob struct {
 	materialised  *harnessMaterialisation
 	// budgetEnvelope is the caller's verified envelope token and childEnvelope
 	// is the strictly attenuated child envelope injected into the provider env.
-	budgetEnvelope string
-	childEnvelope  string
+	budgetEnvelope       string
+	childEnvelope        string
+	budgetRootTaskID     string
+	budgetUSDCeilingNano uint64
+	budgetSettled        bool
 	// revisableHold is set by the finish of a run that ended through the run's own
 	// Close, so that a hold it takes may later revise the run (see reviseHeldRun).
 	// A run abandoned before it was active is recorded unresolved whatever Close
@@ -883,6 +887,14 @@ func (r *ManagedRunner) SetBudgetKey(key [32]byte) {
 	r.requireBudget = true
 }
 
+// SetBudgetSettler configures the optional relay settlement hook invoked when
+// a budget-enveloped managed run finishes.
+func (r *ManagedRunner) SetBudgetSettler(settler BudgetSettler) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.budgetSettler = settler
+}
+
 // SetHarness gives the runner the means to resolve a harness. Without it an
 // attempt that names one is refused, never run without it.
 func (r *ManagedRunner) SetHarness(h *HarnessResolver) error {
@@ -1045,9 +1057,15 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		}
 		rawEnvelope = strings.TrimSpace(rawEnvelope)
 	}
-	childEnvelope, err := r.authorizeBudgetEnvelope(ctx, request.RequestID, rawEnvelope)
+	childEnvelope, budgetClaims, remainingUSDNano, err := r.authorizeBudgetEnvelope(ctx, request.RequestID, rawEnvelope)
 	if err != nil {
 		return ManagedPrepared{}, err
+	}
+	if budgetClaims.RootTaskID != "" && remainingUSDNano > 0 {
+		envelopeBudgetUSD := float64(remainingUSDNano) / 1e9
+		if maxBudgetUSD <= 0 || envelopeBudgetUSD < maxBudgetUSD {
+			maxBudgetUSD = envelopeBudgetUSD
+		}
 	}
 	parentID, err := followParent(fields["parent_run_id"])
 	if err != nil {
@@ -1123,7 +1141,7 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		// The job outlives the request that prepared it, so it keeps the request's
 		// values and drops its cancellation.
 		jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Hour)
-		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), maxTurns: maxTurns, maxBudgetUSD: maxBudgetUSD, stallLimit: stallLimit, budgetGroup: budgetGroup, budgetEnvelope: rawEnvelope, childEnvelope: childEnvelope}
+		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), maxTurns: maxTurns, maxBudgetUSD: maxBudgetUSD, stallLimit: stallLimit, budgetGroup: budgetGroup, budgetEnvelope: rawEnvelope, childEnvelope: childEnvelope, budgetRootTaskID: budgetClaims.RootTaskID, budgetUSDCeilingNano: budgetClaims.USDCeilingNano}
 		r.jobs[request.ID] = job
 		go r.prepare(jobCtx, job)
 	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue || job.maxTurns != maxTurns || job.maxBudgetUSD != maxBudgetUSD || job.stallLimit != stallLimit || job.budgetGroup != budgetGroup {

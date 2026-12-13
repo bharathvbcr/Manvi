@@ -154,6 +154,7 @@ func (r *ManagedRunner) recordHistory(job *managedJob) {
 	if entry == nil {
 		return
 	}
+	r.settleJobBudget(job, entry.costUSD, entry.budgetExceeded)
 	now := r.nowTime()
 	r.mu.Lock()
 	r.putHistoryLocked(entry, now)
@@ -177,6 +178,7 @@ func (r *ManagedRunner) recordHistoryIfAbsent(job *managedJob) {
 	if entry == nil {
 		return
 	}
+	r.settleJobBudget(job, entry.costUSD, entry.budgetExceeded)
 	now := r.nowTime()
 	r.mu.Lock()
 	if _, exists := r.history[job.id]; !exists {

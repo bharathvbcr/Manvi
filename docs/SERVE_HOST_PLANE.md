@@ -300,6 +300,7 @@ weakened setting on stderr.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `allowed_commands` | `string[]` | no | omitempty; nullable |
+| `allowed_push_branch` | `string` | no | omitempty |
 | `forbidden_changes` | `string[]` | no | omitempty; nullable |
 | `planned_files` | `string[]` | no | omitempty; nullable |
 | `task_id` | `string` | yes | — |
@@ -370,6 +371,7 @@ demotion.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `allowed_commands` | `string[]` | no | omitempty; nullable |
+| `allowed_push_branch` | `string` | no | omitempty |
 | `command` | `string` | yes | — |
 | `enforce_allowlist` | `boolean` | no | omitempty |
 | `root` | `string` | no | omitempty |
