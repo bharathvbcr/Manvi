@@ -61,10 +61,11 @@ type Entry struct {
 	// not intermediate agent work to summarise.
 	operator bool
 
-	cacheWidth  int
-	cacheFolded bool
-	cacheTheme  string
-	cacheLines  []render.Line
+	cacheWidth       int
+	cacheFolded      bool
+	cacheTheme       string
+	cacheDiffScrollX int
+	cacheLines       []render.Line
 
 	// stream keeps a growing reply's finished rows, so a delta re-renders the
 	// line it extended rather than the whole reply. Two slots, because a frame
@@ -333,16 +334,38 @@ func firstLine(s string) string {
 // theme leaves the stale lines on screen, and the bug looks like a rendering
 // glitch rather than a cache miss.
 func (e *Entry) Lines(th Theme, width int) []render.Line {
+	return e.linesWithDiffScroll(th, width, 0)
+}
+
+func (e *Entry) hasRenderedDiff() bool {
+	if e.Folded {
+		return false
+	}
+	switch e.Event.Kind {
+	case ui.KindToolStart:
+		return e.Foldable && e.result != nil && !e.result.Event.IsError
+	case ui.KindToolResult:
+		return !e.Event.IsError && e.call != nil && strings.TrimSpace(e.text()) != ""
+	}
+	return false
+}
+
+func (e *Entry) linesWithDiffScroll(th Theme, width, diffScrollX int) []render.Line {
 	if width <= 0 || e.absorbed {
 		// An absorbed call has no rows of its own: its result's row names it.
 		return []render.Line{}
 	}
+	effScrollX := 0
+	if diffScrollX > 0 && e.hasRenderedDiff() {
+		effScrollX = diffScrollX
+	}
 	if e.cacheLines != nil && e.cacheWidth == width &&
-		e.cacheFolded == e.Folded && e.cacheTheme == th.Name {
+		e.cacheFolded == e.Folded && e.cacheTheme == th.Name &&
+		e.cacheDiffScrollX == effScrollX {
 		return e.cacheLines
 	}
-	lines := e.build(th, width)
-	e.cacheLines, e.cacheWidth, e.cacheFolded, e.cacheTheme = lines, width, e.Folded, th.Name
+	lines := e.build(th, width, effScrollX)
+	e.cacheLines, e.cacheWidth, e.cacheFolded, e.cacheTheme, e.cacheDiffScrollX = lines, width, e.Folded, th.Name, effScrollX
 	return lines
 }
 
@@ -354,10 +377,11 @@ func (e *Entry) linesAt(th Theme, width int) []render.Line {
 		return []render.Line{}
 	}
 	if e.cacheLines != nil && e.cacheWidth == width &&
-		e.cacheFolded == e.Folded && e.cacheTheme == th.Name {
+		e.cacheFolded == e.Folded && e.cacheTheme == th.Name &&
+		e.cacheDiffScrollX == 0 {
 		return e.cacheLines
 	}
-	return e.build(th, width)
+	return e.build(th, width, 0)
 }
 
 // Invalidate drops the cached rendering, for an entry whose body grew.
@@ -413,7 +437,7 @@ const gutter = 3
 // gutterPad indents a continuation row under the marker.
 var gutterPad = strings.Repeat(" ", gutter)
 
-func (e *Entry) build(th Theme, width int) []render.Line {
+func (e *Entry) build(th Theme, width, diffScrollX int) []render.Line {
 	g := th.Glyphs()
 	ev := e.Event
 	body := width - gutter
@@ -595,7 +619,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			add(callLine(ev, th, callDone).Truncate(body))
 			if e.Foldable && !e.Folded {
 				if ed, ok := extractFileEdit(ev, 0); ok {
-					for _, l := range renderEditDiff(ed, th, body, 0) {
+					for _, l := range renderEditDiff(ed, th, body, renderedMaxLines, diffScrollX) {
 						add(l)
 					}
 				}
@@ -669,7 +693,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			// appended navigator impact notes or reuse notes).
 			if !ev.IsError && e.call != nil {
 				if ed, ok := extractFileEdit(e.call.Event, 0); ok {
-					for _, l := range renderEditDiff(ed, th, inner, 0) {
+					for _, l := range renderEditDiff(ed, th, inner, renderedMaxLines, diffScrollX) {
 						add(quote(l))
 					}
 				}

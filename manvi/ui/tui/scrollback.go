@@ -23,6 +23,8 @@ type Scrollback struct {
 	// scroll is the first visible row, counted from the top of the rendered
 	// transcript.
 	scroll int
+	// diffScrollX is the horizontal code-column offset for unfolded diffs.
+	diffScrollX int
 	// follow keeps the viewport pinned to the newest row as events arrive. Any
 	// manual scroll clears it; scrolling back to the bottom restores it. Without
 	// this an operator who scrolls up to read something is dragged away from it
@@ -136,10 +138,11 @@ type rowRef struct {
 // entry, and rebuilding every row of a long transcript for it — once per frame
 // for the length of a turn — was the bulk of what a frame cost.
 type layoutSlot struct {
-	rows      []rowRef
-	width     int
-	theme     string
-	stackWork bool
+	rows        []rowRef
+	width       int
+	theme       string
+	stackWork   bool
+	diffScrollX int
 	// valid is how many leading entries rows still describes correctly. Every
 	// change to an entry's rendering lowers it to that entry's index; a layout
 	// pass re-renders from there to the end and leaves the prefix alone.
@@ -736,7 +739,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 					if !expanded {
 						// Safety invariant: always show pinned blocks/failures/grants/degraded/warns.
 						for _, pi := range cap.pinned {
-							for j, l := range s.entries[pi].Lines(th, width) {
+							for j, l := range s.entries[pi].linesWithDiffScroll(th, width, s.diffScrollX) {
 								out = append(out, rowRef{entry: pi, line: l, first: j == 0, capsuleStart: -1})
 							}
 						}
@@ -745,7 +748,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 							if s.entries[k].absorbed {
 								continue
 							}
-							for j, l := range s.entries[k].Lines(th, width) {
+							for j, l := range s.entries[k].linesWithDiffScroll(th, width, s.diffScrollX) {
 								out = append(out, rowRef{entry: k, line: l, first: j == 0, capsuleStart: -1})
 							}
 						}
@@ -771,7 +774,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 			if above >= 0 && gapBefore(s.entries[above], s.entries[i]) && !blankTail(out) {
 				out = append(out, rowRef{entry: i, gap: true, capsuleStart: -1})
 			}
-			for j, l := range s.entries[i].Lines(th, width) {
+			for j, l := range s.entries[i].linesWithDiffScroll(th, width, s.diffScrollX) {
 				out = append(out, rowRef{entry: i, line: l, first: j == 0, capsuleStart: -1})
 			}
 			above = i
@@ -805,7 +808,8 @@ func (s *Scrollback) slotFor(theme string, width int) *layoutSlot {
 	s.useTick++
 	pick := -1
 	for i := range s.slots {
-		if s.slots[i].used && s.slots[i].width == width && s.slots[i].theme == theme && s.slots[i].stackWork == s.StackWork {
+		if s.slots[i].used && s.slots[i].width == width && s.slots[i].theme == theme &&
+			s.slots[i].stackWork == s.StackWork && s.slots[i].diffScrollX == s.diffScrollX {
 			pick = i
 			break
 		}
@@ -817,7 +821,14 @@ func (s *Scrollback) slotFor(theme string, width int) *layoutSlot {
 		}
 		// The row slice is reused rather than reallocated; a slot changes
 		// width on a resize, and the rows it held are all replaced.
-		s.slots[pick] = layoutSlot{rows: s.slots[pick].rows[:0], width: width, theme: theme, stackWork: s.StackWork, used: true}
+		s.slots[pick] = layoutSlot{
+			rows:        s.slots[pick].rows[:0],
+			width:       width,
+			theme:       theme,
+			stackWork:   s.StackWork,
+			diffScrollX: s.diffScrollX,
+			used:        true,
+		}
 	}
 	s.slotUse[pick] = s.useTick
 	return &s.slots[pick]
@@ -829,10 +840,34 @@ func (s *Scrollback) slotFor(theme string, width int) *layoutSlot {
 func (s *Scrollback) retain(theme string, w1, w2 int) {
 	for i := range s.slots {
 		sl := &s.slots[i]
-		if sl.used && (sl.theme != theme || sl.stackWork != s.StackWork || (sl.width != w1 && sl.width != w2)) {
+		if sl.used && (sl.theme != theme || sl.stackWork != s.StackWork || sl.diffScrollX != s.diffScrollX || (sl.width != w1 && sl.width != w2)) {
 			s.slots[i] = layoutSlot{}
 		}
 	}
+}
+
+// ScrollDiffX shifts the horizontal diff viewport offset by delta columns.
+func (s *Scrollback) ScrollDiffX(delta int) {
+	next := s.diffScrollX + delta
+	if next < 0 {
+		next = 0
+	}
+	if next == s.diffScrollX {
+		return
+	}
+	s.diffScrollX = next
+	s.changed(0)
+}
+
+// DiffScrollX returns the current horizontal diff scroll offset.
+func (s *Scrollback) DiffScrollX() int { return s.diffScrollX }
+
+func (s *Scrollback) resetDiffScrollX() {
+	if s.diffScrollX == 0 {
+		return
+	}
+	s.diffScrollX = 0
+	s.changed(0)
 }
 
 // changed marks entry i, and every entry after it, as needing to be laid out
@@ -1065,6 +1100,7 @@ func (s *Scrollback) SelectDelta(n int, th Theme) {
 	if len(s.entries) == 0 {
 		return
 	}
+	prevSelected, prevHeader := s.selected, s.selectedHeader
 	if s.selected < 0 {
 		// Entering selection from the bottom selects the newest selectable
 		// stop, which is what the operator was already looking at.
@@ -1072,12 +1108,14 @@ func (s *Scrollback) SelectDelta(n int, th Theme) {
 			if s.stopSelectable(i, false) {
 				s.selected = i
 				s.selectedHeader = false
+				s.resetDiffScrollX()
 				s.revealSelected(th)
 				return
 			}
 			if s.stopSelectable(i, true) {
 				s.selected = i
 				s.selectedHeader = true
+				s.resetDiffScrollX()
 				s.revealSelected(th)
 				return
 			}
@@ -1091,6 +1129,9 @@ func (s *Scrollback) SelectDelta(n int, th Theme) {
 	if n == 0 {
 		if !s.stopSelectable(s.selected, s.selectedHeader) {
 			s.snapSelected(-1)
+		}
+		if s.selected != prevSelected || s.selectedHeader != prevHeader {
+			s.resetDiffScrollX()
 		}
 		if s.selected >= 0 {
 			s.revealSelected(th)
@@ -1119,6 +1160,9 @@ func (s *Scrollback) SelectDelta(n int, th Theme) {
 	if !s.stopSelectable(s.selected, s.selectedHeader) {
 		s.snapSelected(dir)
 	}
+	if s.selected != prevSelected || s.selectedHeader != prevHeader {
+		s.resetDiffScrollX()
+	}
 	if s.selected >= 0 {
 		s.revealSelected(th)
 	}
@@ -1128,6 +1172,7 @@ func (s *Scrollback) SelectDelta(n int, th Theme) {
 func (s *Scrollback) SelectNone() {
 	s.selected = -1
 	s.selectedHeader = false
+	s.resetDiffScrollX()
 }
 
 // RowAt maps a screen Y coordinate to a layout row index, returning false if
@@ -1168,8 +1213,13 @@ func (s *Scrollback) SelectAt(y int) bool {
 	if !ok {
 		return false
 	}
-	s.selected = s.layout[idx].entry
-	s.selectedHeader = s.layout[idx].capsuleStart >= 0
+	nextEntry := s.layout[idx].entry
+	nextHeader := s.layout[idx].capsuleStart >= 0
+	if nextEntry != s.selected || nextHeader != s.selectedHeader {
+		s.resetDiffScrollX()
+	}
+	s.selected = nextEntry
+	s.selectedHeader = nextHeader
 	return true
 }
 
@@ -1480,6 +1530,9 @@ func (s *Scrollback) SetSearch(query string, th Theme) bool {
 func (s *Scrollback) revealMatch(idx int, th Theme) {
 	if idx < 0 || idx >= len(s.entries) {
 		return
+	}
+	if idx != s.selected || s.selectedHeader {
+		s.resetDiffScrollX()
 	}
 	s.selected = idx
 	s.selectedHeader = false

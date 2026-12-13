@@ -113,6 +113,62 @@ func (l Line) Truncate(w int) Line {
 	return out
 }
 
+// SliceCols returns the styled portion of l occupying display columns
+// [offset, offset+width), preserving span styles and links. Double-width runes
+// that straddle the left or right boundary are replaced with a single space in
+// the rune's style so cell widths remain exact without half-width gaps.
+func (l Line) SliceCols(offset, width int) Line {
+	if width <= 0 {
+		return nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	end := offset + width
+	var out Line
+	col := 0
+	emittedBase := false
+
+	for _, span := range l {
+		if col >= end {
+			break
+		}
+		var b strings.Builder
+		for _, r := range span.Text {
+			rw := RuneWidth(r)
+			if rw == 0 {
+				if emittedBase && col <= end {
+					b.WriteRune(r)
+				}
+				continue
+			}
+			nextCol := col + rw
+			switch {
+			case nextCol <= offset:
+				emittedBase = false
+			case col >= end:
+				emittedBase = false
+				col = nextCol
+				goto doneSpan
+			case col >= offset && nextCol <= end:
+				b.WriteRune(r)
+				emittedBase = true
+			default:
+				// Double-width rune straddles the left or right boundary.
+				// Emit a single space to preserve exact column alignment.
+				b.WriteByte(' ')
+				emittedBase = false
+			}
+			col = nextCol
+		}
+	doneSpan:
+		if b.Len() > 0 {
+			out = append(out, Span{Text: b.String(), Style: span.Style, Link: span.Link})
+		}
+	}
+	return out
+}
+
 // Draw paints the line into a buffer at x,y and returns the columns consumed.
 func (l Line) Draw(b *Buffer, x, y int) int {
 	used := 0

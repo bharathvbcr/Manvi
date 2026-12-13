@@ -40,6 +40,8 @@ const (
 	// Scrollback.
 	CmdScrollUp
 	CmdScrollDown
+	CmdScrollLeft
+	CmdScrollRight
 	CmdPageUp
 	CmdPageDown
 	CmdHalfPageUp
@@ -111,6 +113,8 @@ const (
 	CtxDashboard
 	CtxGlobal
 )
+
+const diffPanStep = 8
 
 // Binding maps keys to a command in a context.
 type Binding struct {
@@ -187,6 +191,8 @@ var bindings = []Binding{
 	{Keys: []string{"N"}, Cmd: CmdFindPrev, Ctx: CtxScrollback, Label: "prev match"},
 	{Keys: []string{"ctrl+k"}, Cmd: CmdScrollUp, Ctx: CtxScrollback},
 	{Keys: []string{"ctrl+j"}, Cmd: CmdScrollDown, Ctx: CtxScrollback},
+	{Keys: []string{"shift+left", "H"}, Cmd: CmdScrollLeft, Ctx: CtxScrollback, Label: "pan left"},
+	{Keys: []string{"shift+right", "L"}, Cmd: CmdScrollRight, Ctx: CtxScrollback, Label: "pan right"},
 	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxScrollback},
 	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxScrollback},
 	{Keys: []string{"ctrl+u"}, Cmd: CmdHalfPageUp, Ctx: CtxScrollback},
@@ -210,6 +216,8 @@ var bindings = []Binding{
 	{Keys: []string{"["}, Cmd: CmdInspectorPrevTab, Ctx: CtxInspector, Label: "prev tab"},
 	{Keys: []string{"left", "h"}, Cmd: CmdInspectorStepPrev, Ctx: CtxInspector, Label: "prev step"},
 	{Keys: []string{"right", "l"}, Cmd: CmdInspectorStepNext, Ctx: CtxInspector, Label: "next step"},
+	{Keys: []string{"shift+left", "H"}, Cmd: CmdScrollLeft, Ctx: CtxInspector, Label: "pan left"},
+	{Keys: []string{"shift+right", "L"}, Cmd: CmdScrollRight, Ctx: CtxInspector, Label: "pan right"},
 	{Keys: []string{"e", "enter"}, Cmd: CmdToggleFold, Ctx: CtxInspector, Label: "fold", Hint: true},
 	{Keys: []string{"y"}, Cmd: CmdCopy, Ctx: CtxInspector, Label: "copy", Hint: true},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxInspector, Label: "back to prompt", Hint: true},
@@ -660,6 +668,12 @@ func (a *App) key(binding string) []Effect {
 			case CmdScrollDown:
 				v.Inspector.ScrollBy(1)
 				return nil
+			case CmdScrollLeft:
+				v.Inspector.ScrollDiffX(-diffPanStep)
+				return nil
+			case CmdScrollRight:
+				v.Inspector.ScrollDiffX(diffPanStep)
+				return nil
 			case CmdPageUp:
 				v.Inspector.ScrollBy(-10)
 				return nil
@@ -702,6 +716,10 @@ func (a *App) scrollbackKey(v *AgentView, binding string, ctx Context) bool {
 		sb.ScrollBy(-1)
 	case CmdScrollDown:
 		sb.ScrollBy(1)
+	case CmdScrollLeft:
+		sb.ScrollDiffX(-diffPanStep)
+	case CmdScrollRight:
+		sb.ScrollDiffX(diffPanStep)
 	case CmdPageUp:
 		sb.ScrollBy(-page)
 	case CmdPageDown:

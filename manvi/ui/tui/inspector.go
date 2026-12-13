@@ -53,6 +53,8 @@ type Inspector struct {
 	agentIdx int
 	// scroll is the vertical row scroll offset inside the active tab body.
 	scroll int
+	// diffScrollX is the horizontal code-column offset in TabDiffs.
+	diffScrollX int
 	// followThink pins TabThink to the bottom while a live thought streams;
 	// scrolling up disables it until the operator scrolls back to the bottom
 	// or changes thought/tab.
@@ -115,6 +117,7 @@ type inspectorCache struct {
 	diffWidth   int
 	diffTheme   string
 	diffUnicode bool
+	diffScrollX int
 	diffLines   []render.Line
 }
 
@@ -132,6 +135,7 @@ func NewInspector() *Inspector {
 func (ins *Inspector) Toggle() {
 	ins.Open = !ins.Open
 	ins.scroll = 0
+	ins.diffScrollX = 0
 	ins.followThink = true
 }
 
@@ -142,6 +146,7 @@ func (ins *Inspector) SetTab(tab InspectorTab) {
 	}
 	ins.Tab = tab
 	ins.scroll = 0
+	ins.diffScrollX = 0
 	ins.followThink = true
 }
 
@@ -150,8 +155,23 @@ func (ins *Inspector) NextTab(delta int) {
 	n := int(inspectorTabCount)
 	ins.Tab = InspectorTab((int(ins.Tab) + delta + n) % n)
 	ins.scroll = 0
+	ins.diffScrollX = 0
 	ins.followThink = true
 }
+
+// ScrollDiffX shifts the horizontal diff viewport offset by delta columns.
+func (ins *Inspector) ScrollDiffX(delta int) {
+	if ins.Tab != TabDiffs {
+		return
+	}
+	ins.diffScrollX += delta
+	if ins.diffScrollX < 0 {
+		ins.diffScrollX = 0
+	}
+}
+
+// DiffScrollX returns the current horizontal diff scroll offset.
+func (ins *Inspector) DiffScrollX() int { return ins.diffScrollX }
 
 // ScrollBy scrolls the drawer body by delta rows.
 func (ins *Inspector) ScrollBy(delta int) {
@@ -212,6 +232,7 @@ func (ins *Inspector) StepDiff(delta int, total int) {
 	}
 	if next != cur {
 		ins.scroll = 0
+		ins.diffScrollX = 0
 	}
 	if next >= total-1 {
 		ins.diffIdx = -1
@@ -537,6 +558,7 @@ func (ins *Inspector) Click(x, y int, v *AgentView) (copiedLabel, copiedText str
 		if fr.rect.Contains(x, y) {
 			ins.diffIdx = fr.idx
 			ins.scroll = 0
+			ins.diffScrollX = 0
 			return "", ""
 		}
 	}
@@ -1064,6 +1086,9 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 
 func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []render.Line {
 	c := &ins.cache
+	if c.diffLines != nil && (c.diffEntry != ie.edit.Entry || c.diffDropped != c.dropped) {
+		ins.diffScrollX = 0
+	}
 	if c.diffEntry == ie.edit.Entry &&
 		c.diffDropped == c.dropped &&
 		c.diffPending == ie.pending &&
@@ -1071,6 +1096,7 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 		c.diffWidth == width &&
 		c.diffTheme == th.Name &&
 		c.diffUnicode == th.Unicode &&
+		c.diffScrollX == ins.diffScrollX &&
 		c.diffLines != nil {
 		return c.diffLines
 	}
@@ -1083,7 +1109,7 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 	if ed.Tool == "write_file" && !ed.HasBaseline {
 		lines = append(lines, render.WrapText("Full-file write — no prior baseline in transcript", max(1, width), th.Subtle())...)
 	}
-	lines = append(lines, renderEditDiff(ed, th, width, 0)...)
+	lines = append(lines, renderEditDiff(ed, th, width, renderedMaxLines, ins.diffScrollX)...)
 	c.diffEntry = ie.edit.Entry
 	c.diffDropped = c.dropped
 	c.diffPending = ie.pending
@@ -1091,6 +1117,7 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 	c.diffWidth = width
 	c.diffTheme = th.Name
 	c.diffUnicode = th.Unicode
+	c.diffScrollX = ins.diffScrollX
 	c.diffLines = lines
 	return lines
 }

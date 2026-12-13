@@ -189,7 +189,7 @@ func TestDiffContractUnifiedFormatHeadersAndApplyCheck(t *testing.T) {
 	}
 }
 
-func TestDiffContractRenderUnifiedWrapsWithLineNumbers(t *testing.T) {
+func TestDiffContractRenderUnifiedSingleLineWithPinnedLineNumbersAndPanning(t *testing.T) {
 	th := unicodeDark()
 	longToken := "superLongIdentifierNameThatCannotBeTruncatedInNarrowDrawerColumns1234567890"
 	ed := fileEdit{
@@ -203,33 +203,57 @@ func TestDiffContractRenderUnifiedWrapsWithLineNumbers(t *testing.T) {
 	}
 
 	for _, width := range []int{40, 68} {
-		lines := renderEditDiff(ed, th, width, 0)
-		if len(lines) < 5 {
-			t.Fatalf("width %d: expected wrapped diff rows, got %d", width, len(lines))
+		lines0 := renderEditDiff(ed, th, width, 0, 0)
+		// Header + 4 ops (ctx1, -old, +new, ctx2) -> strictly 1 row per op.
+		if len(lines0) != 5 {
+			t.Fatalf("width %d: expected 5 single-line diff rows (header + 4 ops), got %d", width, len(lines0))
 		}
-		var body []string
-		for _, l := range lines {
+		var body0 []string
+		for _, l := range lines0 {
 			if w := l.Width(); w > width {
 				t.Fatalf("width %d: rendered line overflows width (%d > %d): %q", width, w, width, l.Text())
 			}
-			body = append(body, l.Text())
+			body0 = append(body0, l.Text())
 		}
-		joined := strings.Join(body, "\n")
+		joined0 := strings.Join(body0, "\n")
 		// Line numbers offset by start_line=15 (15, 16, 17) must appear.
 		for _, num := range []string{"15", "16", "17"} {
-			if !strings.Contains(joined, num) {
-				t.Fatalf("width %d: missing line number %s in:\n%s", width, num, joined)
+			if !strings.Contains(joined0, num) {
+				t.Fatalf("width %d: missing line number %s in:\n%s", width, num, joined0)
 			}
 		}
-		// Zero clipped characters: the tail of longToken must appear across continuation rows.
-		reconstructed := ""
-		for _, l := range lines[1:] {
-			txt := l.Text()
-			// Strip leading vertical rule and gutter spaces to check full token continuity.
-			reconstructed += strings.TrimSpace(strings.TrimPrefix(txt, th.Glyphs().VBar))
+		// Right overflow indicator should appear on the long added line at scrollX=0.
+		if !strings.Contains(lines0[3].Text(), "›") {
+			t.Fatalf("width %d: expected right overflow indicator on long line: %q", width, lines0[3].Text())
 		}
-		if !strings.Contains(reconstructed, longToken) {
-			t.Fatalf("width %d: long token was clipped or lost:\n%s", width, joined)
+
+		// Panning right reveals the tail of longToken while keeping line numbers pinned.
+		tail := "1234567890"
+		foundTail := false
+		for scrollX := 8; scrollX <= 120; scrollX += 8 {
+			panned := renderEditDiff(ed, th, width, 0, scrollX)
+			if len(panned) != 5 {
+				t.Fatalf("width %d scrollX %d: row count changed to %d", width, scrollX, len(panned))
+			}
+			for _, l := range panned {
+				if w := l.Width(); w > width {
+					t.Fatalf("width %d scrollX %d: line overflows (%d > %d): %q", width, scrollX, w, width, l.Text())
+				}
+			}
+			addedRow := panned[3].Text()
+			if !strings.Contains(addedRow, "16") {
+				t.Fatalf("width %d scrollX %d: line number 16 not pinned: %q", width, scrollX, addedRow)
+			}
+			if !strings.Contains(addedRow, "‹") {
+				t.Fatalf("width %d scrollX %d: missing left overflow indicator: %q", width, scrollX, addedRow)
+			}
+			if strings.Contains(addedRow, tail) {
+				foundTail = true
+				break
+			}
+		}
+		if !foundTail {
+			t.Fatalf("width %d: panning never revealed tail %q", width, tail)
 		}
 	}
 }
