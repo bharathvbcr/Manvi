@@ -463,7 +463,7 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		{"negative protocol", json.RawMessage(`{"protocol":-1}`)},
 		{"inverted range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":1}`)},
 		{"protocol outside range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":3}`)},
-		{"disjoint range", json.RawMessage(`{"protocol":2,"min_protocol":2,"max_protocol":3}`)},
+		{"disjoint range", json.RawMessage(`{"protocol":3,"min_protocol":3,"max_protocol":4}`)},
 		{"negative min_protocol", json.RawMessage(`{"protocol":1,"min_protocol":-1}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -475,7 +475,8 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 	}
 
 	// Legacy Protocol 1 hosts sending {"protocol": 1, "host": "gitpulse"} keep
-	// working and receive min_protocol and max_protocol bounds.
+	// working during the deprecation window and receive min_protocol and
+	// max_protocol bounds.
 	resp = roundTrip(t, hostOpts(), Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":1,"host":"gitpulse"}`)})[0]
 	if !resp.OK {
 		t.Fatalf("hello failed: %+v", resp.Error)
@@ -484,8 +485,8 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 	if err := json.Unmarshal(resp.Result, &hello); err != nil {
 		t.Fatal(err)
 	}
-	if hello.Protocol != ProtocolVersion {
-		t.Errorf("Protocol = %d, want %d", hello.Protocol, ProtocolVersion)
+	if hello.Protocol != 1 {
+		t.Errorf("Protocol = %d, want 1", hello.Protocol)
 	}
 	if hello.MinProtocol != MinProtocolVersion || hello.MaxProtocol != MaxProtocolVersion {
 		t.Errorf("negotiated range = [%d, %d], want [%d, %d]", hello.MinProtocol, hello.MaxProtocol, MinProtocolVersion, MaxProtocolVersion)
@@ -497,8 +498,21 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		t.Errorf("Posture = %q, want %q", hello.Posture, PostureHost)
 	}
 
+	// A Protocol 2 host negotiates Protocol 2 directly.
+	resp = roundTrip(t, hostOpts(), Request{ID: "v2", Op: OpHello, Params: json.RawMessage(`{"protocol":2,"host":"gitpulse"}`)})[0]
+	if !resp.OK {
+		t.Fatalf("protocol 2 hello failed: %+v", resp.Error)
+	}
+	var helloV2 HelloResult
+	if err := json.Unmarshal(resp.Result, &helloV2); err != nil {
+		t.Fatal(err)
+	}
+	if helloV2.Protocol != 2 || helloV2.MinProtocol != MinProtocolVersion || helloV2.MaxProtocol != MaxProtocolVersion {
+		t.Errorf("v2 hello = %+v, want protocol=2 range=[%d,%d]", helloV2, MinProtocolVersion, MaxProtocolVersion)
+	}
+
 	// A newer host advertising an overlapping min_protocol..max_protocol range
-	// negotiates Protocol 1 cleanly, and unknown request fields are ignored.
+	// negotiates the highest shared protocol (2), and unknown request fields are ignored.
 	resp = roundTrip(t, hostOpts(), Request{
 		ID:     "neg",
 		Op:     OpHello,
@@ -511,8 +525,8 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 	if err := json.Unmarshal(resp.Result, &negotiated); err != nil {
 		t.Fatal(err)
 	}
-	if negotiated.Protocol != 1 || negotiated.MinProtocol != MinProtocolVersion || negotiated.MaxProtocol != MaxProtocolVersion {
-		t.Errorf("negotiated = %+v, want protocol=1 range=[%d,%d]", negotiated, MinProtocolVersion, MaxProtocolVersion)
+	if negotiated.Protocol != 2 || negotiated.MinProtocol != MinProtocolVersion || negotiated.MaxProtocol != MaxProtocolVersion {
+		t.Errorf("negotiated = %+v, want protocol=2 range=[%d,%d]", negotiated, MinProtocolVersion, MaxProtocolVersion)
 	}
 }
 
@@ -1005,7 +1019,7 @@ func TestGovernanceSummaryMatchesTUIStrictSummary(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			responses := roundTrip(t, tc.opts,
-				Request{ID: "h", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+				Request{ID: "h", Op: OpHello, Params: json.RawMessage(fmt.Sprintf(`{"protocol":%d}`, ProtocolVersion))},
 				Request{ID: "g", Op: OpGovernanceStatus},
 			)
 			if len(responses) != 2 || !responses[0].OK || !responses[1].OK {

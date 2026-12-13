@@ -59,8 +59,8 @@ func TestHelloEnforcesRequiredProtocolAndNegotiatesVersionRanges(t *testing.T) {
 		"negative max":       json.RawMessage(`{"protocol":1,"max_protocol":-1}`),
 		"inverted range":     json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":1}`),
 		"protocol outside":   json.RawMessage(`{"protocol":3,"min_protocol":1,"max_protocol":2}`),
-		"non-overlapping":    json.RawMessage(`{"protocol":2,"min_protocol":2,"max_protocol":3}`),
-		"single mismatch":    json.RawMessage(`{"protocol":2,"host":"gitpulse"}`),
+		"non-overlapping":    json.RawMessage(`{"protocol":3,"min_protocol":3,"max_protocol":4}`),
+		"single mismatch":    json.RawMessage(`{"protocol":3,"host":"gitpulse"}`),
 		"non-object params":  json.RawMessage(`[1]`),
 		"duplicate protocol": json.RawMessage(`{"protocol":1,"protocol":1}`),
 	}
@@ -77,28 +77,35 @@ func TestHelloEnforcesRequiredProtocolAndNegotiatesVersionRanges(t *testing.T) {
 		t.Fatalf("hello(trailing token) = %+v, want E_BAD_REQUEST", e)
 	}
 
-	// Valid hello requests (including legacy Protocol 1 host, range negotiation,
-	// and unknown additive fields) succeed and negotiate Protocol 1.
-	valid := map[string]json.RawMessage{
-		"legacy gitpulse":     json.RawMessage(`{"protocol":1,"host":"gitpulse"}`),
-		"exact range":         json.RawMessage(`{"protocol":1,"min_protocol":1,"max_protocol":1}`),
-		"newer host overlap":  json.RawMessage(`{"protocol":2,"min_protocol":1,"max_protocol":2,"host":"gitpulse"}`),
-		"min only overlap":    json.RawMessage(`{"protocol":2,"min_protocol":1}`),
-		"max only overlap":    json.RawMessage(`{"protocol":1,"max_protocol":2}`),
-		"unknown extra field": json.RawMessage(`{"protocol":1,"host":"gitpulse","future_capability":true}`),
+	// Valid hello requests (including legacy Protocol 1 host, Protocol 2 host,
+	// range negotiation, and unknown additive fields) succeed and negotiate
+	// the highest shared protocol in [MinProtocolVersion, MaxProtocolVersion].
+	valid := []struct {
+		name         string
+		params       json.RawMessage
+		wantProtocol int
+	}{
+		{"legacy gitpulse", json.RawMessage(`{"protocol":1,"host":"gitpulse"}`), 1},
+		{"exact v1 range", json.RawMessage(`{"protocol":1,"min_protocol":1,"max_protocol":1}`), 1},
+		{"protocol 2 host", json.RawMessage(`{"protocol":2,"host":"gitpulse"}`), 2},
+		{"newer host overlap", json.RawMessage(`{"protocol":2,"min_protocol":1,"max_protocol":2,"host":"gitpulse"}`), 2},
+		{"future host overlap", json.RawMessage(`{"protocol":3,"min_protocol":2,"max_protocol":3,"host":"gitpulse"}`), 2},
+		{"min only overlap", json.RawMessage(`{"protocol":2,"min_protocol":1}`), 2},
+		{"max only overlap", json.RawMessage(`{"protocol":1,"max_protocol":2}`), 2},
+		{"unknown extra field", json.RawMessage(`{"protocol":1,"host":"gitpulse","future_capability":true}`), 1},
 	}
-	for name, params := range valid {
-		t.Run("accept/"+name, func(t *testing.T) {
-			resp := roundTrip(t, hostOpts(), Request{ID: "h", Op: OpHello, Params: params})[0]
+	for _, tc := range valid {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			resp := roundTrip(t, hostOpts(), Request{ID: "h", Op: OpHello, Params: tc.params})[0]
 			if !resp.OK {
-				t.Fatalf("hello(%s) failed: %+v", name, resp.Error)
+				t.Fatalf("hello(%s) failed: %+v", tc.name, resp.Error)
 			}
 			var got HelloResult
 			if err := json.Unmarshal(resp.Result, &got); err != nil {
 				t.Fatalf("unmarshal hello result: %v", err)
 			}
-			if got.Protocol != ProtocolVersion || got.MinProtocol != MinProtocolVersion || got.MaxProtocol != MaxProtocolVersion {
-				t.Fatalf("negotiated = %+v, want protocol=%d min=%d max=%d", got, ProtocolVersion, MinProtocolVersion, MaxProtocolVersion)
+			if got.Protocol != tc.wantProtocol || got.MinProtocol != MinProtocolVersion || got.MaxProtocol != MaxProtocolVersion {
+				t.Fatalf("negotiated = %+v, want protocol=%d min=%d max=%d", got, tc.wantProtocol, MinProtocolVersion, MaxProtocolVersion)
 			}
 		})
 	}

@@ -1,6 +1,6 @@
 {
   "$comment": "Generated from the Go types in manvi/serve by TestServeContractMatchesGoTypes; regenerate with MANVI_UPDATE_CONTRACT=1. Hosts mirror it and fail when they send a field or name an op this file does not declare. Additive-only within a protocol version.",
-  "protocol": 1,
+  "protocol": 2,
   "ops": {
     "always": [
       "capability.probe",

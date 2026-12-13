@@ -56,7 +56,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
   "op": "hello",
   "params": {
     "host": "example-host",
-    "protocol": 1
+    "protocol": 2
   }
 }
 ```
@@ -83,7 +83,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     },
     "hard_rules": true,
     "hard_rules_origin": "default",
-    "max_protocol": 1,
+    "max_protocol": 2,
     "min_protocol": 1,
     "op_limits": {
       "capability.probe": {
@@ -150,7 +150,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
       "serve.cancel"
     ],
     "posture": "host",
-    "protocol": 1,
+    "protocol": 2,
     "withheld_provider_env": [
       "ANTHROPIC_API_KEY",
       "ANTHROPIC_API_KEY_FALLBACK",

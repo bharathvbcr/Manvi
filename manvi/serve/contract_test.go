@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -613,8 +614,8 @@ func TestServeContractDeclaresTheHarnessPlaneAdditively(t *testing.T) {
 	if slices.Contains(committed.Ops.Always, OpHarnessResolve) {
 		t.Fatalf("%s is under ops.always: an op added within protocol 1 is optional, so a host without it degrades to no harness", OpHarnessResolve)
 	}
-	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
-		t.Fatalf("protocol = %d: this change is additive and does not move it", committed.Protocol)
+	if committed.Protocol != ProtocolVersion {
+		t.Fatalf("protocol = %d, want %d", committed.Protocol, ProtocolVersion)
 	}
 	for _, c := range []struct{ typ, field string }{
 		{"PrepareParams", "harness_digest"},
@@ -678,8 +679,8 @@ func TestServeContractDeclaresManagedContinueAdditively(t *testing.T) {
 	if !slices.Contains(committed.Ops.Optional, opManagedContinue) || slices.Contains(committed.Ops.Always, opManagedContinue) {
 		t.Fatalf("%s must be under ops.optional and not ops.always in the committed contract", opManagedContinue)
 	}
-	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
-		t.Fatalf("protocol = %d: this change is additive and does not move it", committed.Protocol)
+	if committed.Protocol != ProtocolVersion {
+		t.Fatalf("protocol = %d, want %d", committed.Protocol, ProtocolVersion)
 	}
 	for _, c := range []struct {
 		typ, field string
@@ -734,8 +735,8 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 			t.Errorf("%s must be under ops.optional and not ops.always in the committed contract", op)
 		}
 	}
-	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
-		t.Fatalf("protocol = %d: this change is additive and does not move it", committed.Protocol)
+	if committed.Protocol != ProtocolVersion {
+		t.Fatalf("protocol = %d, want %d", committed.Protocol, ProtocolVersion)
 	}
 	for _, c := range []struct {
 		typ, field string
@@ -1299,4 +1300,288 @@ func TestServeContractDeclaresHelloNegotiationAdditively(t *testing.T) {
 			t.Errorf("%s.%s required = %t, want %t", c.typ, c.field, typ.Fields[c.field].Required, c.required)
 		}
 	}
+}
+
+func contractBaselinePath(protocol int) string {
+	return fmt.Sprintf("../../contracts/serve.ops.v%d.baseline.json", protocol)
+}
+
+// checkContractCompatibility enforces that within the same ProtocolVersion,
+// changes to the serve contract are strictly additive:
+//   - No op may be removed from ops.always or ops.optional.
+//   - No op may be moved from ops.always to ops.optional.
+//   - No declared type or field may be removed or change wire type.
+//   - No newly added field may be marked required: true, and no existing
+//     optional field may become required: true.
+//
+// Raising ProtocolVersion above baseline.Protocol explicitly authorizes
+// breaking changes.
+func checkContractCompatibility(baseline, current serveContract) []string {
+	if current.Protocol > baseline.Protocol {
+		return nil
+	}
+	if current.Protocol < baseline.Protocol {
+		return []string{fmt.Sprintf(
+			"protocol version regressed from %d to %d",
+			baseline.Protocol, current.Protocol,
+		)}
+	}
+
+	var violations []string
+
+	curAlways := make(map[string]bool, len(current.Ops.Always))
+	for _, op := range current.Ops.Always {
+		curAlways[op] = true
+	}
+	curOptional := make(map[string]bool, len(current.Ops.Optional))
+	for _, op := range current.Ops.Optional {
+		curOptional[op] = true
+	}
+
+	for _, op := range baseline.Ops.Always {
+		if curAlways[op] {
+			continue
+		}
+		if curOptional[op] {
+			violations = append(violations, fmt.Sprintf(
+				"op %q moved from ops.always to ops.optional within protocol %d; keep it in ops.always or bump MaxProtocolVersion",
+				op, current.Protocol,
+			))
+		} else {
+			violations = append(violations, fmt.Sprintf(
+				"op %q removed from ops.always within protocol %d; keep the op or bump MaxProtocolVersion",
+				op, current.Protocol,
+			))
+		}
+	}
+	for _, op := range baseline.Ops.Optional {
+		if !curOptional[op] && !curAlways[op] {
+			violations = append(violations, fmt.Sprintf(
+				"op %q removed from ops.optional within protocol %d; keep the op or bump MaxProtocolVersion",
+				op, current.Protocol,
+			))
+		}
+	}
+
+	for typeName, baseType := range baseline.Types {
+		curType := current.Types[typeName]
+		if curType == nil {
+			violations = append(violations, fmt.Sprintf(
+				"type %q removed within protocol %d; keep the type or bump MaxProtocolVersion",
+				typeName, current.Protocol,
+			))
+			continue
+		}
+		violations = append(violations, checkFieldCompatibility(typeName, baseType, curType, current.Protocol)...)
+	}
+
+	slices.Sort(violations)
+	return violations
+}
+
+func checkFieldCompatibility(path string, base, cur *contractField, protocol int) []string {
+	if base == nil || cur == nil {
+		return nil
+	}
+	var violations []string
+	if base.Type != cur.Type {
+		violations = append(violations, fmt.Sprintf(
+			"%s changed type from %q to %q within protocol %d; keep the type or bump MaxProtocolVersion",
+			path, base.Type, cur.Type, protocol,
+		))
+		return violations
+	}
+	for fname, bfield := range base.Fields {
+		cfield, ok := cur.Fields[fname]
+		if !ok || cfield == nil {
+			violations = append(violations, fmt.Sprintf(
+				"field %s.%s removed within protocol %d; keep the field or bump MaxProtocolVersion",
+				path, fname, protocol,
+			))
+			continue
+		}
+		if !bfield.Required && cfield.Required {
+			violations = append(violations, fmt.Sprintf(
+				"field %s.%s changed from optional to required: true within protocol %d; keep it optional or bump MaxProtocolVersion",
+				path, fname, protocol,
+			))
+		}
+		violations = append(violations, checkFieldCompatibility(path+"."+fname, bfield, cfield, protocol)...)
+	}
+	for fname, cfield := range cur.Fields {
+		if cfield == nil {
+			continue
+		}
+		if _, existed := base.Fields[fname]; !existed && cfield.Required {
+			violations = append(violations, fmt.Sprintf(
+				"new field %s.%s marked required: true within protocol %d; make it optional (omitempty or contract:\"optional\") or bump MaxProtocolVersion",
+				path, fname, protocol,
+			))
+		}
+	}
+	if base.Items != nil {
+		if cur.Items == nil {
+			violations = append(violations, fmt.Sprintf(
+				"%s[] items schema removed within protocol %d; keep it or bump MaxProtocolVersion",
+				path, protocol,
+			))
+		} else {
+			violations = append(violations, checkFieldCompatibility(path+"[]", base.Items, cur.Items, protocol)...)
+		}
+	}
+	return violations
+}
+
+// TestServeContractAdditiveCompatibility compares the live serve contract
+// against the committed baseline snapshot for the active ProtocolVersion so
+// breaking removals or new required fields cannot land without bumping
+// MaxProtocolVersion.
+func TestServeContractAdditiveCompatibility(t *testing.T) {
+	baselinePath := contractBaselinePath(ProtocolVersion)
+	raw, err := os.ReadFile(baselinePath)
+	if err != nil {
+		t.Fatalf("read %s: %v (commit a baseline snapshot when raising MaxProtocolVersion to %d)", baselinePath, err, ProtocolVersion)
+	}
+	var baseline serveContract
+	if err := json.Unmarshal(raw, &baseline); err != nil {
+		t.Fatalf("parse %s: %v", baselinePath, err)
+	}
+	if baseline.Protocol != ProtocolVersion {
+		t.Fatalf("%s has protocol = %d, want %d", baselinePath, baseline.Protocol, ProtocolVersion)
+	}
+	current := currentContract(t)
+	if violations := checkContractCompatibility(baseline, current); len(violations) > 0 {
+		t.Fatalf("serve contract breaks compatibility with %s (protocol %d):\n  - %s\nMake the change additive or bump MaxProtocolVersion in manvi/serve/protocol.go.",
+			baselinePath, ProtocolVersion, strings.Join(violations, "\n  - "))
+	}
+}
+
+func TestCheckContractCompatibility(t *testing.T) {
+	makeBase := func() serveContract {
+		return serveContract{
+			Protocol: 2,
+			Ops: contractOps{
+				Always:   []string{"hello", "policy.check.file"},
+				Optional: []string{"serve.status", "work.verify.task"},
+			},
+			Types: map[string]*contractField{
+				"HelloResult": {
+					Type: "object",
+					Fields: map[string]*contractField{
+						"protocol": {Type: "integer", Required: true},
+						"posture":  {Type: "string", Required: false},
+						"nested": {
+							Type: "object",
+							Fields: map[string]*contractField{
+								"label": {Type: "string", Required: true},
+							},
+						},
+					},
+				},
+				"VerifyTaskParams": {
+					Type: "object",
+					Fields: map[string]*contractField{
+						"item_id": {Type: "string", Required: true},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("identical passes", func(t *testing.T) {
+		if got := checkContractCompatibility(makeBase(), makeBase()); len(got) != 0 {
+			t.Fatalf("unexpected violations: %v", got)
+		}
+	})
+
+	t.Run("additive changes pass", func(t *testing.T) {
+		cur := makeBase()
+		cur.Ops.Always = append(cur.Ops.Always, "serve.status") // optional -> always is additive
+		cur.Ops.Optional = []string{"work.verify.task", "work.new.op"}
+		cur.Types["HelloResult"].Fields["new_opt"] = &contractField{Type: "string", Required: false}
+		cur.Types["NewType"] = &contractField{
+			Type: "object",
+			Fields: map[string]*contractField{
+				"id": {Type: "string", Required: true},
+			},
+		}
+		if got := checkContractCompatibility(makeBase(), cur); len(got) != 0 {
+			t.Fatalf("additive changes rejected: %v", got)
+		}
+	})
+
+	t.Run("removing always op fails", func(t *testing.T) {
+		cur := makeBase()
+		cur.Ops.Always = []string{"hello"}
+		got := checkContractCompatibility(makeBase(), cur)
+		if len(got) != 1 || !strings.Contains(got[0], `op "policy.check.file" removed from ops.always`) {
+			t.Fatalf("got violations %v, want removal of policy.check.file", got)
+		}
+	})
+
+	t.Run("removing optional op fails", func(t *testing.T) {
+		cur := makeBase()
+		cur.Ops.Optional = []string{"serve.status"}
+		got := checkContractCompatibility(makeBase(), cur)
+		if len(got) != 1 || !strings.Contains(got[0], `op "work.verify.task" removed from ops.optional`) {
+			t.Fatalf("got violations %v, want removal of work.verify.task", got)
+		}
+	})
+
+	t.Run("moving always op to optional fails", func(t *testing.T) {
+		cur := makeBase()
+		cur.Ops.Always = []string{"hello"}
+		cur.Ops.Optional = append(cur.Ops.Optional, "policy.check.file")
+		got := checkContractCompatibility(makeBase(), cur)
+		if len(got) != 1 || !strings.Contains(got[0], `op "policy.check.file" moved from ops.always to ops.optional`) {
+			t.Fatalf("got violations %v, want move violation for policy.check.file", got)
+		}
+	})
+
+	t.Run("removing declared type fails", func(t *testing.T) {
+		cur := makeBase()
+		delete(cur.Types, "VerifyTaskParams")
+		got := checkContractCompatibility(makeBase(), cur)
+		if len(got) != 1 || !strings.Contains(got[0], `type "VerifyTaskParams" removed`) {
+			t.Fatalf("got violations %v, want type removal violation", got)
+		}
+	})
+
+	t.Run("removing field fails", func(t *testing.T) {
+		cur := makeBase()
+		delete(cur.Types["HelloResult"].Fields["nested"].Fields, "label")
+		got := checkContractCompatibility(makeBase(), cur)
+		if len(got) != 1 || !strings.Contains(got[0], `field HelloResult.nested.label removed`) {
+			t.Fatalf("got violations %v, want nested field removal violation", got)
+		}
+	})
+
+	t.Run("adding required field fails", func(t *testing.T) {
+		cur := makeBase()
+		cur.Types["HelloResult"].Fields["breaking_required"] = &contractField{Type: "boolean", Required: true}
+		got := checkContractCompatibility(makeBase(), cur)
+		if len(got) != 1 || !strings.Contains(got[0], `new field HelloResult.breaking_required marked required: true`) {
+			t.Fatalf("got violations %v, want new required field violation", got)
+		}
+	})
+
+	t.Run("making existing optional field required fails", func(t *testing.T) {
+		cur := makeBase()
+		cur.Types["HelloResult"].Fields["posture"].Required = true
+		got := checkContractCompatibility(makeBase(), cur)
+		if len(got) != 1 || !strings.Contains(got[0], `field HelloResult.posture changed from optional to required: true`) {
+			t.Fatalf("got violations %v, want optional->required violation", got)
+		}
+	})
+
+	t.Run("bumping protocol version permits breaking changes", func(t *testing.T) {
+		cur := makeBase()
+		cur.Protocol = 3
+		cur.Ops.Optional = nil
+		delete(cur.Types, "VerifyTaskParams")
+		cur.Types["HelloResult"].Fields["breaking_required"] = &contractField{Type: "boolean", Required: true}
+		if got := checkContractCompatibility(makeBase(), cur); len(got) != 0 {
+			t.Fatalf("protocol bump rejected breaking changes: %v", got)
+		}
+	})
 }

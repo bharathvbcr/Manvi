@@ -61,7 +61,11 @@ func TestHelloExposesPolicyFlags(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := roundTrip(t, tc.opts, Request{ID: "1", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+			params, err := json.Marshal(HelloParams{Protocol: ProtocolVersion})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := roundTrip(t, tc.opts, Request{ID: "1", Op: OpHello, Params: params})[0]
 			if !resp.OK {
 				t.Fatalf("hello failed: %+v", resp.Error)
 			}

@@ -48,7 +48,7 @@ import "encoding/json"
 // protocol versions this harness can negotiate during hello.
 const (
 	MinProtocolVersion = 1
-	MaxProtocolVersion = 1
+	MaxProtocolVersion = 2
 	ProtocolVersion    = MaxProtocolVersion
 )
 
