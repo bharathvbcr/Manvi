@@ -278,6 +278,18 @@ func (c rigorClient) deadline(diff string) (time.Duration, *leanBound) {
 	return min(want, limit), &leanBound{files: files, importsPerFile: leanKernelMaxStaged}
 }
 
+// RigorLeanDeadline is the dcverify deadline Manvi allows for one diff when
+// the Lean kernel is on, and false when it is off. A caller that hands
+// DevCouncil's dcverify client to DevCouncil code (the PR gate's
+// verify.RunRange) sets the client's Timeout to it: left at zero, that client
+// budgets one Lean step plus 60s, and a check of several Lean files is killed
+// mid-sequence. With the kernel off the client's own default stands; Manvi's
+// shorter one is sized for a task's diff, not a pull request's.
+func RigorLeanDeadline(diff string) (time.Duration, bool) {
+	d, lean := rigorClient{}.deadline(diff)
+	return d, lean != nil
+}
+
 // run feeds a diff to the verifier and returns its findings.
 //
 // An unparseable diff is an error rather than an empty result, and the caller
