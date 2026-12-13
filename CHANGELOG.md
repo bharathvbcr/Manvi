@@ -21,6 +21,23 @@ under **Unreleased** in the same commit as the code.
 
 ## [Unreleased]
 
+### Added
+
+- Rolling LLM-assisted summarization checkpoints on context-window overflow
+  (`manvi/session`, `manvi/agent`, `manvi/ui`): defines durable
+  `session.HistorySummary` (`context/history_summary`) events storing the
+  covered sequence watermark, summary text, summarization prompt, and token
+  usage; updates `session.Log.DeriveMessages` (and `RestoreLog`) to project
+  the summary followed by events after the watermark; invokes a rolling
+  summarizer from `Loop.compact` when tool-result compaction (including
+  protected-tail Pass 2) still exceeds `budget.Threshold()`, splitting only at
+  clean exchange boundaries that never separate `ToolCallBlock` from
+  `ToolResultBlock`, with optional `SummaryProvider`/`SummaryModel`, strict
+  `SummaryMaxTokens` and `SummaryTimeout` bounds, and deterministic truncation
+  fallback; adds bounded emergency retry in `Loop.Run` on HTTP 400
+  context-length errors; and propagates `out.ContextOverflowed = l.overflowed`
+  in `Loop.endedByError`.
+
 ### Fixed
 
 - `manvi serve` daemon reliability (`manvi/serve`): consumed armed follow-ups are now deleted immediately after `r.factory` succeeds or fails ambiguously (preventing 128 KiB leaks and lingering `"launching"` state), untaken `r.follows` entries now record `armedAt` and enforce bounded TTL and oldest-first cap eviction, finished jobs now archive compact post-run receipts into a bounded LRU+TTL `r.history` map so `work.runs.managed.continue` retries (including `E_CONTINUE_UNRESOLVED`) and unkept follow-up diagnostics survive unrelated `work.runs.managed.prepare` sweeps without retaining `job.output`, `callbacks`, or `provider` references or blocking `watchIdle`, `work.runs.managed.stop` now consistently returns typed `E_RUN_ENDED` for ended and unknown runs, and `serve.status` additively exposes optional `armed_follows` (omitting message bodies) and `blocked_checkouts` summaries within protocol version 1 (`contracts/serve.ops.schema.json`).

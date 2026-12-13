@@ -33,6 +33,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -343,6 +344,18 @@ type Config struct {
 	SpendConfigDir string
 	// TaskID optionally attributes this turn's emitted usage events to a task.
 	TaskID string
+	// SummaryProvider optionally overrides Provider when generating rolling
+	// history summarization checkpoints on context overflow. Nil uses Provider.
+	SummaryProvider llm.Provider
+	// SummaryModel optionally overrides Model when generating rolling history
+	// summarization checkpoints. Empty uses Model.
+	SummaryModel string
+	// SummaryMaxTokens caps the output tokens generated for a rolling summary
+	// checkpoint. Zero uses DefaultSummaryMaxTokens.
+	SummaryMaxTokens int
+	// SummaryTimeout bounds a single rolling summarization call. Zero uses
+	// DefaultSummaryTimeout.
+	SummaryTimeout time.Duration
 }
 
 // RepeatLimit is the maximum number of times an identical tool call may run
@@ -473,6 +486,10 @@ type Loop struct {
 	// drops any entry whose result it shortens before the model sees it; step
 	// commits the rest once the request containing them has been sent.
 	pendingShown []pendingShown
+	// pendingSummaryUsage buffers token usage from rolling summarization calls
+	// performed during PreStep compaction so Loop.Run folds them into turn
+	// Outcome.Usage and pricing.
+	pendingSummaryUsage []llm.Usage
 }
 
 type pendingShown struct {
@@ -547,7 +564,7 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 				e.Reject = e.Ctx.Err()
 				return next(e)
 			}
-			messages, err := l.compact(e.Messages)
+			messages, err := l.compactContext(e.Ctx, e.Messages)
 			if err != nil {
 				e.Reject = err
 				return next(e)
@@ -660,6 +677,10 @@ func (l *Loop) toolResultCapBytes() int {
 // the last message is a tool result. The edit is then followed by the strip in
 // assembleRequest.
 func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
+	return l.compactContext(context.Background(), messages)
+}
+
+func (l *Loop) compactContext(ctx context.Context, messages []llm.Message) ([]llm.Message, error) {
 	schemas := l.wireSchemas()
 	if ServerSideClearing(l.cfg.Provider, schemas) {
 		return messages, l.reportServerSideOverflow(messages, schemas)
@@ -703,37 +724,55 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 		return nil, err
 	}
 
+	budget := l.Budget()
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	plan := PlanCompactionFor(planned, l.cfg.SystemPrompt, schemas, l.Budget(), already, &l.calib, target, done...)
-	if plan.Empty() {
-		if plan.Insufficient {
-			if err := l.reportOverflow(plan); err != nil {
-				return nil, err
-			}
+	plan := PlanCompactionFor(planned, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
+	if !plan.Empty() {
+		// Apply writes a ToolResultCompacted event per step, which *is* the
+		// ledger: the next call reads it back through CompactedCalls. There is
+		// deliberately no second copy held on the Loop — that copy was the bug,
+		// because it did not survive the turn boundary the log does.
+		if err := plan.Apply(l.log); err != nil {
+			return nil, err
 		}
-		return messages, nil
-	}
-
-	// Apply writes a ToolResultCompacted event per step, which *is* the ledger:
-	// the next call reads it back through CompactedCalls. There is deliberately
-	// no second copy held on the Loop — that copy was the bug, because it did
-	// not survive the turn boundary the log does.
-	if err := plan.Apply(l.log); err != nil {
-		return nil, err
-	}
-	if len(l.pendingShown) > 0 {
-		l.dropCompactedShown(plan)
-	}
-	if plan.Insufficient {
-		if err := l.reportOverflow(plan); err != nil {
+		if len(l.pendingShown) > 0 {
+			l.dropCompactedShown(plan)
+		}
+		messages, err = l.log.DeriveMessagesView()
+		if err != nil {
 			return nil, err
 		}
 	}
 
-	// Re-derive rather than patching in place. The projection is the only
-	// thing that decides what a compaction means, and reading it back here is
-	// what guarantees the request and the log cannot disagree.
-	return l.log.DeriveMessagesView()
+	if !plan.Insufficient {
+		return messages, nil
+	}
+
+	// Tool-result compaction (including Pass 2 inside ProtectedTail) still left
+	// history over budget.Threshold(). Condense older exchanges into a durable
+	// rolling HistorySummary checkpoint before reporting overflow.
+	summarized, summarizedMsgs, err := l.summarizeHistory(ctx, schemas, budget, false)
+	if err != nil {
+		return nil, err
+	}
+	if summarized {
+		projected, err := l.projectForWire(summarizedMsgs)
+		if err != nil {
+			return nil, err
+		}
+		after := l.calib.Calibrated(CountRequestTokensFor(l.cfg.SystemPrompt, schemas, projected, target))
+		if after > budget.Threshold() {
+			if err := l.reportOverflow(CompactionPlan{Before: plan.Before, After: after, Insufficient: true}); err != nil {
+				return nil, err
+			}
+		}
+		return summarizedMsgs, nil
+	}
+
+	if err := l.reportOverflow(plan); err != nil {
+		return nil, err
+	}
+	return messages, nil
 }
 
 // projectForWire applies the read-only history filters that assembleRequest
@@ -1221,6 +1260,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// malformed. Reset as soon as a step dispatches a valid tool call or
 	// completes without malformed calls.
 	malformedStreak := 0
+	// overflowRetries bounds emergency HTTP 400 context-length recovery passes
+	// across the turn so recovery can never loop indefinitely.
+	overflowRetries := 0
 	for step := 1; ; step++ {
 		if err := ctx.Err(); err != nil {
 			return l.endedByError(ctx, &out, err)
@@ -1253,12 +1295,40 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		out.FinalTruncated, out.FinalEmpty = false, false
 
 		messages, err := l.enterStep(ctx, currentTurn, step)
+		l.absorbSummaryUsage(&out)
 		if err != nil {
 			return l.endedByError(ctx, &out, err)
 		}
 
 		response, err := l.step(ctx, messages)
+		if err != nil && isContextLengthError(err) && overflowRetries < maxOverflowRetriesPerTurn {
+			if hasUsage(response.Usage) {
+				l.recordUsage(&out, step, response.Usage)
+			}
+			for attempt := 0; attempt < maxOverflowRetriesPerStep && overflowRetries < maxOverflowRetriesPerTurn; attempt++ {
+				recovered, retryMsgs, recErr := l.emergencyCompact(ctx, messages)
+				l.absorbSummaryUsage(&out)
+				if recErr != nil {
+					return l.endedByError(ctx, &out, recErr)
+				}
+				if !recovered {
+					break
+				}
+				overflowRetries++
+				messages = retryMsgs
+				response, err = l.step(ctx, messages)
+				if err == nil || !isContextLengthError(err) {
+					break
+				}
+			}
+		}
 		if err != nil {
+			if isContextLengthError(err) {
+				schemas := l.wireSchemas()
+				target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
+				est := l.calib.Calibrated(CountRequestTokensFor(l.cfg.SystemPrompt, schemas, messages, target))
+				_ = l.reportOverflow(CompactionPlan{Before: est, After: est, Insufficient: true})
+			}
 			if hasUsage(response.Usage) {
 				l.recordUsage(&out, step, response.Usage)
 			}
@@ -1488,6 +1558,7 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	l.overflowed = false
 	l.openCalls = nil
 	l.pendingShown = nil
+	l.pendingSummaryUsage = nil
 	turnEvent, err := l.log.Append(session.TurnStart, nil)
 	if err != nil {
 		return 0, err
@@ -2285,10 +2356,31 @@ func (l *Loop) markCheckpointMissed(out *Outcome) {
 	}
 }
 
+// absorbSummaryUsage folds any token usage from rolling summarization calls
+// into the turn Outcome and clears the buffer.
+func (l *Loop) absorbSummaryUsage(out *Outcome) {
+	if len(l.pendingSummaryUsage) == 0 {
+		return
+	}
+	pending := l.pendingSummaryUsage
+	l.pendingSummaryUsage = nil
+	for _, usage := range pending {
+		out.Usage.InputTokens += usage.InputTokens
+		out.Usage.OutputTokens += usage.OutputTokens
+		out.Usage.ReasoningTokens += usage.ReasoningTokens
+		out.Usage.CacheReadTokens += usage.CacheReadTokens
+		out.Usage.CacheWriteTokens += usage.CacheWriteTokens
+		out.Usage.WebSearchRequests += usage.WebSearchRequests
+		_, _ = l.price(out, usage)
+	}
+}
+
 // endedByError is how a step's failure leaves Run. A turn that was cancelled
 // before its checkpoint, having changed something, is marked interrupted like
 // one that hit the step ceiling; the error it returns is untouched.
 func (l *Loop) endedByError(ctx context.Context, out *Outcome, err error) (Outcome, error) {
+	l.absorbSummaryUsage(out)
+	out.ContextOverflowed = l.overflowed
 	if ctx.Err() != nil {
 		l.markCheckpointMissed(out)
 	}

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -90,6 +91,11 @@ const (
 	// own refusal says more than a pre-emptive one — but a request that is
 	// going to be truncated must not be indistinguishable from one that fits.
 	ContextOverflow Type = "context/overflow"
+	// HistorySummary records a rolling summarization checkpoint that condenses
+	// older conversation history up to CoveredSeq into a single summary message.
+	// DeriveMessages projects the summary followed by events after CoveredSeq,
+	// while the original events remain in the log for auditability.
+	HistorySummary Type = "context/history_summary"
 	// MalformedToolCall records a tool call the adapter could not reconstruct.
 	// It is not a policy denial and not a tool result: nothing ran, and the
 	// evidence trail must not imply that something did.
@@ -402,6 +408,34 @@ type (
 		Threshold       int `json:"threshold"`
 		ContextWindow   int `json:"context_window"`
 	}
+	// HistorySummaryData records a durable rolling summarization checkpoint.
+	//
+	// Original events up to CoveredSeq stay in the log for auditability, while
+	// DeriveMessages projects Summary followed by events with Seq > CoveredSeq.
+	HistorySummaryData struct {
+		// CoveredSeq is the inclusive sequence watermark of the older history
+		// span condensed into Summary.
+		CoveredSeq int `json:"covered_seq"`
+		// Summary is the condensed checkpoint text projected to the model.
+		Summary string `json:"summary"`
+		// Prompt is the summarization prompt sent to the summary model, logged
+		// to preserve MODEL-VISIBLE MEANS LOGGED.
+		Prompt string `json:"prompt,omitempty"`
+		// Usage is the token usage reported by the summarization model call.
+		Usage llm.Usage `json:"usage,omitempty"`
+		// Provider and Model identify the provider and model that produced Summary.
+		Provider string `json:"provider,omitempty"`
+		Model    string `json:"model,omitempty"`
+		// Fallback is true when Summary was produced by deterministic truncation
+		// rather than an LLM call.
+		Fallback bool `json:"fallback,omitempty"`
+		// CoveredMessages is how many projected messages were condensed.
+		CoveredMessages int `json:"covered_messages,omitempty"`
+		// BeforeTokens and AfterTokens record estimated request token counts
+		// before and after applying this checkpoint.
+		BeforeTokens int `json:"before_tokens,omitempty"`
+		AfterTokens  int `json:"after_tokens,omitempty"`
+	}
 )
 
 // Log is an append-only event log.
@@ -494,6 +528,15 @@ type projection struct {
 	pendingSeq int
 	// toolsPrefix is the leading stale message count set by WhyToolsAdded frames.
 	toolsPrefix int
+	// summaryCoveredSeq is the inclusive sequence watermark of the latest
+	// HistorySummary checkpoint folded into this projection, or 0 when none.
+	summaryCoveredSeq int
+	// summaryEventSeq is the event sequence number of the latest HistorySummary
+	// event folded into this projection, or 0 when none.
+	summaryEventSeq int
+	// summaryPrefix is the count of leading projected messages recorded before
+	// summaryEventSeq, made stale by the history rewrite.
+	summaryPrefix int
 	// through is the retention trim floor folded into this projection.
 	through int
 	// trimmed is the count of leading entries in meta with seq <= through.
@@ -618,11 +661,10 @@ func (l *Log) Observe(fn func(Event)) {
 // long streaming session quadratic in its own token count.
 func (l *Log) extendProjection(t Type, seq int, payload any) {
 	switch t {
-	case ToolResultCompacted:
-		// A compaction changes how an EARLIER tool result replays, so no
-		// incremental extension is sound. Invalidate wholesale; compactions
-		// are rare (once per window overflow), so the next derive pays one
-		// full replay.
+	case ToolResultCompacted, HistorySummary:
+		// A compaction or rolling summary changes how earlier history replays,
+		// so no incremental extension is sound. Invalidate wholesale; both are
+		// rare, so the next derive pays one full replay.
 		l.proj.valid = false
 		return
 	case WireFrame:
@@ -660,7 +702,7 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		emptied := emptiedByStrip(data.Message)
 		idx := len(l.proj.meta)
 		l.proj.appendMessage(data.Message, msgMeta{seq: seq, hollow: !sendable, emptied: emptied})
-		prefix := max(l.proj.toolsPrefix, l.proj.trimmed)
+		prefix := max(l.proj.toolsPrefix, l.proj.trimmed, l.proj.summaryPrefix)
 		isStale := idx < prefix || (l.proj.suffixStart >= 0 && idx >= l.proj.suffixStart)
 		l.proj.strippedWire.foldAssistant(sendable, isStale && emptied)
 	case WireNotice:
@@ -786,7 +828,7 @@ func (p *projection) staleWindow() (projLen, prefix, trimmed, suffixStart int) {
 		projLen = baseLen + 1
 	}
 	projLen += p.extraFlushes
-	prefix = max(p.toolsPrefix, trimmed)
+	prefix = max(p.toolsPrefix, trimmed, p.summaryPrefix)
 	return projLen, prefix, trimmed, p.suffixStart
 }
 
@@ -843,29 +885,55 @@ func (l *Log) rebuildProjection() error {
 		through:     l.wire.through,
 		suffixStart: -1,
 	}
-	var edits []compaction
+	var (
+		edits           []compaction
+		summaryEventSeq int
+		summaryCovered  int
+		summaryText     string
+	)
 	for _, event := range events {
-		if event.Type != ToolResultCompacted {
-			continue
-		}
-		var data CompactionData
-		if err := json.Unmarshal(event.Data, &data); err != nil {
-			return fmt.Errorf("session: event %d: %w", event.Seq, err)
-		}
-		edits = append(edits, compaction{seq: event.Seq, ref: data})
-		if data.ResultSeq > 0 {
-			proj.bySeq[data.ResultSeq] = keyedCompaction{id: data.ToolCallID, text: data.Text}
-		} else {
-			proj.compacted[data.ToolCallID] = data.Text
+		switch event.Type {
+		case ToolResultCompacted:
+			var data CompactionData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			edits = append(edits, compaction{seq: event.Seq, ref: data})
+			if data.ResultSeq > 0 {
+				proj.bySeq[data.ResultSeq] = keyedCompaction{id: data.ToolCallID, text: data.Text}
+			} else {
+				proj.compacted[data.ToolCallID] = data.Text
+			}
+		case HistorySummary:
+			var data HistorySummaryData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			}
+			if data.CoveredSeq <= 0 || strings.TrimSpace(data.Summary) == "" {
+				return fmt.Errorf("session: event %d: invalid history summary checkpoint", event.Seq)
+			}
+			if data.CoveredSeq >= summaryCovered {
+				summaryEventSeq = event.Seq
+				summaryCovered = data.CoveredSeq
+				summaryText = data.Summary
+			}
 		}
 	}
-
 	var (
 		resultAt    = map[int]int{}
 		resultsBy   = map[llm.CallID][]int{}
 		pendingSeqs []int
 		wireEvents  []wireEvent
 	)
+	proj.summaryCoveredSeq = summaryCovered
+	proj.summaryEventSeq = summaryEventSeq
+	if summaryEventSeq > 0 {
+		proj.appendMessage(llm.Message{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: summaryText}},
+		}, msgMeta{seq: summaryCovered})
+		wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
+	}
 	flushWithResults := func() {
 		if len(proj.pending) == 0 {
 			return
@@ -879,6 +947,19 @@ func (l *Log) rebuildProjection() error {
 	}
 
 	for _, event := range events {
+		if summaryEventSeq > 0 && event.Seq <= summaryCovered {
+			if event.Type == WireFrame {
+				var data FrameData
+				if err := json.Unmarshal(event.Data, &data); err != nil {
+					return fmt.Errorf("session: event %d: %w", event.Seq, err)
+				}
+				if data.Through > proj.through {
+					proj.through = data.Through
+				}
+				wireEvents = append(wireEvents, wireEvent{kind: wireEventFrame, frame: data})
+			}
+			continue
+		}
 		switch event.Type {
 		case UserMessage, AssistantMessage:
 			var data MessageData
@@ -973,6 +1054,11 @@ func (l *Log) rebuildProjection() error {
 	for proj.trimmed < len(proj.meta) && proj.meta[proj.trimmed].seq <= proj.through {
 		proj.trimmed++
 	}
+	if summaryEventSeq > 0 {
+		for proj.summaryPrefix < len(proj.meta) && proj.meta[proj.summaryPrefix].seq < summaryEventSeq {
+			proj.summaryPrefix++
+		}
+	}
 	if len(pendingSeqs) > 0 {
 		dropped := 0
 		for i := len(proj.meta) - 1; i >= 0 && (proj.meta[i].notice || proj.meta[i].hollow); i-- {
@@ -1034,6 +1120,9 @@ func (l *Log) rebuildProjection() error {
 		held[r.seq] = r.id
 	}
 	for seq, c := range proj.bySeq {
+		if summaryEventSeq > 0 && seq <= summaryCovered {
+			continue
+		}
 		if id, ok := held[seq]; !ok || id != c.id {
 			proj.ignored++
 		}
@@ -1090,6 +1179,17 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 	case ToolResultCompacted:
 		if err := json.Unmarshal(raw, &compaction); err != nil {
 			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+		}
+	case HistorySummary:
+		var data HistorySummaryData
+		if err := json.Unmarshal(raw, &data); err != nil {
+			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+		}
+		if data.CoveredSeq <= 0 {
+			return Event{}, fmt.Errorf("session: %s requires positive covered_seq", t)
+		}
+		if strings.TrimSpace(data.Summary) == "" {
+			return Event{}, fmt.Errorf("session: %s has no summary text", t)
 		}
 	case UserMessage, AssistantMessage:
 		var data MessageData
@@ -1313,7 +1413,7 @@ func RestoreSensitiveLog(events []Event, scrub func(string) string) (*Log, error
 // place of one, a wire frame, a wire notice, or a system prompt.
 func shapesHistory(t Type) bool {
 	switch t {
-	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted, WireFrame, WireNotice, SystemPrompt:
+	case UserMessage, AssistantMessage, ToolResult, ToolResultCompacted, HistorySummary, WireFrame, WireNotice, SystemPrompt:
 		return true
 	default:
 		return false
@@ -1668,6 +1768,40 @@ func (l *Log) DeriveMessages() ([]llm.Message, error) {
 // copy-on-write before editing, or call DeriveMessages for an owned deep copy.
 func (l *Log) DeriveMessagesView() ([]llm.Message, error) {
 	return l.projected()
+}
+
+// DeriveMessagesWithSeqs returns the read-only message projection alongside
+// each projected message's event sequence watermark in lockstep order.
+//
+// For a flushed tool-result group, the sequence number is the newest ToolResult
+// event in that group, so CoveredSeq = seqs[k-1] covers the entire prefix
+// msgs[:k] and leaves msgs[k:] starting strictly after CoveredSeq.
+func (l *Log) DeriveMessagesWithSeqs() ([]llm.Message, []int, error) {
+	var (
+		msgs []llm.Message
+		seqs []int
+	)
+	err := l.withProjection(func(p *projection) {
+		n := len(p.messages)
+		extra := 0
+		if len(p.pending) > 0 {
+			extra = 1
+		}
+		msgs = make([]llm.Message, 0, n+extra)
+		seqs = make([]int, 0, n+extra)
+		msgs = append(msgs, p.messages...)
+		for _, m := range p.meta {
+			seqs = append(seqs, m.seq)
+		}
+		if pn := len(p.pending); pn > 0 {
+			msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: p.pending[:pn:pn]})
+			seqs = append(seqs, p.pendingSeq)
+		}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return msgs, seqs, nil
 }
 
 // projected is DeriveMessages without the copy: the returned messages share

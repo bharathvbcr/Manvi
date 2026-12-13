@@ -202,6 +202,15 @@ func TestProjectCoversTheRecordsHeadlessCallersNeverSaw(t *testing.T) {
 		{"overflow", session.ContextOverflow, session.OverflowData{
 			EstimatedTokens: 5000, Threshold: 4000, ContextWindow: 4096,
 		}, KindDiagnostic, func(t *testing.T, e Event) { wantData(t, e, "context/overflow", "5000") }},
+		{"history summary", session.HistorySummary, session.HistorySummaryData{
+			CoveredSeq: 12, Summary: "SECRET-BODY", Prompt: "SECRET-PROMPT",
+			CoveredMessages: 10, BeforeTokens: 11903, AfterTokens: 3200,
+		}, KindDiagnostic, func(t *testing.T, e Event) {
+			wantData(t, e, "context/history_summary", "11903")
+			if strings.Contains(string(e.Data), "SECRET-BODY") || strings.Contains(string(e.Data), "SECRET-PROMPT") {
+				t.Errorf("history summary diagnostic repeats prompt/summary text: %s", e.Data)
+			}
+		}},
 		{"malformed call", session.MalformedToolCall, session.MalformedCallData{
 			ToolCallID: "c1", Tool: "write", Reason: "cut off",
 		}, KindDiagnostic, func(t *testing.T, e Event) { wantData(t, e, "tool/malformed", "cut off") }},
@@ -213,7 +222,7 @@ func TestProjectCoversTheRecordsHeadlessCallersNeverSaw(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := Project(record(t, tc.typ, tc.payload))
 			wantLen := 1
-			if tc.typ == session.ToolResultCompacted || tc.typ == session.ContextOverflow {
+			if tc.typ == session.ToolResultCompacted || tc.typ == session.ContextOverflow || tc.typ == session.HistorySummary {
 				wantLen = 2
 			}
 			if len(got) != wantLen {
@@ -248,7 +257,7 @@ func TestMalformedObservabilityRecordsProjectToAnError(t *testing.T) {
 	for _, typ := range []session.Type{
 		session.StepEnd, session.VerifyReport, session.PromptAssembled,
 		session.ToolActivated, session.ToolDeactivated,
-		session.ToolResultCompacted, session.ContextOverflow,
+		session.ToolResultCompacted, session.ContextOverflow, session.HistorySummary,
 		session.MalformedToolCall, session.DecodingCompensated,
 	} {
 		got := Project(session.Event{Seq: 3, Type: typ, Data: json.RawMessage(`{"nope":`)})

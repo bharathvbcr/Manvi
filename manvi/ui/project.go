@@ -331,6 +331,22 @@ func Project(e session.Event) []Event {
 			Text:  "compacting context",
 		})
 
+	case session.HistorySummary:
+		var data session.HistorySummaryData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		// Omit large prompt/summary bodies from diagnostic wire frames, matching
+		// ToolResultCompacted; metadata and token usage are what the diagnostic carries.
+		data.Prompt = ""
+		data.Summary = ""
+		return append(diagnostic(e, base, data), Event{
+			Kind:  KindStatus,
+			At:    e.At,
+			Phase: "compacting",
+			Text:  "summarizing context",
+		})
+
 	case session.MalformedToolCall:
 		var data session.MalformedCallData
 		if err := json.Unmarshal(e.Data, &data); err != nil {

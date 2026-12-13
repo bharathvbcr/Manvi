@@ -122,7 +122,7 @@ func BuildPacket(sessionID string, events []session.Event) (string, error) {
 			malformed++
 		case session.ContextOverflow:
 			overflows++
-		case session.ToolResultCompacted:
+		case session.ToolResultCompacted, session.HistorySummary:
 			compactions++
 		case session.NullResponseRetried:
 			nullRetries++

@@ -266,9 +266,19 @@ func TestReplayableReasoningStillCountsTowardCompactionBudget(t *testing.T) {
 		Provider:   raw,
 		replayable: func(_, _ string) bool { return true },
 	}
+	summaryProvider := replay.New(replay.Fixture{
+		Provider: providerName,
+		Capabilities: []llm.Capability{{
+			Provider: providerName, Model: modelName,
+			ContextWindow: 9000, MaxOutputTokens: 1024,
+			SupportsTools: true, SupportsStreaming: true,
+		}},
+		Turns: []replay.Turn{textTurn("Summary of earlier inspection steps.")},
+	})
 
 	loop, err := NewLoop(Config{
 		Provider:        provider,
+		SummaryProvider: summaryProvider,
 		Model:           modelName,
 		SystemPrompt:    "you are a careful coding assistant",
 		MaxSteps:        10,
