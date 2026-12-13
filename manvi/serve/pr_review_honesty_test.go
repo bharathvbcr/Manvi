@@ -105,7 +105,7 @@ func TestPRReviewAutoFixWithoutAVerifierIsNotVerified(t *testing.T) {
 	root, base, head, _ := makeTestGitRepo(t)
 	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
 		if idx < 2 {
-			return `{"summary":"Found bug","findings":[{"id":"bug-1","severity":"major","path":"a.go","line":3,"summary":"Return 42 instead of 10"}]}`
+			return `{"summary":"Found bug","findings":[{"id":"bug-1","severity":"major","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Return 42 instead of 10"}]}`
 		}
 		return "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package main\n \n-func A() int { return 10 }\n+func A() int { return 42 }\n"
 	})

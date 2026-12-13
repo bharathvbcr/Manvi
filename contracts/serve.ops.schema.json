@@ -3612,6 +3612,12 @@
               "required": false,
               "omitempty": true
             },
+            "review_nano_usd": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
             "settled_calls": {
               "type": "integer",
               "required": true

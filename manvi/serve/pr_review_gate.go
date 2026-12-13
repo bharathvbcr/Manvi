@@ -194,7 +194,10 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 // prVerdict combines the gate, the reviewers and the review's own coverage.
 // The deterministic facts set a floor that no reviewer can lift: a check that
 // did not run counts against the pull request, never for it.
-func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int) PRReviewVerdict {
+// unanchored names the findings that could not be tied to a shown line: they
+// stay in the record, but a claim nobody could locate asks for a person and
+// never on its own requires changes.
+func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string) PRReviewVerdict {
 	rank := map[string]int{PRVerdictNoConcerns: 0, PRVerdictNeedsReview: 1, PRVerdictChangesRequired: 2}
 	v := PRReviewVerdict{Recommendation: PRVerdictNoConcerns, DecidedBy: []string{}}
 	raise := func(to, why string) {
@@ -237,8 +240,14 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 	if filesOmitted > 0 {
 		raise(PRVerdictNeedsReview, fmt.Sprintf("%d changed file(s) were not shown to the reviewers", filesOmitted))
 	}
-	var blockers, majors int
+	var blockers, majors, loose int
 	for _, f := range findings {
+		if slices.Contains(unanchored, f.ID) {
+			if f.Severity == dc.SeverityBlocker || f.Severity == dc.SeverityMajor {
+				loose++
+			}
+			continue
+		}
 		switch f.Severity {
 		case dc.SeverityBlocker:
 			blockers++
@@ -251,6 +260,9 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 	}
 	if majors > 0 {
 		raise(PRVerdictNeedsReview, fmt.Sprintf("%d major finding(s) from the reviewers", majors))
+	}
+	if loose > 0 {
+		raise(PRVerdictNeedsReview, fmt.Sprintf("%d blocker or major finding(s) could not be tied to a shown line", loose))
 	}
 	return v
 }

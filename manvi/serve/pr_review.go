@@ -38,10 +38,17 @@ const (
 	defaultPRReviewRubricPath = ".devcouncil/pr_review_rubric.md"
 	defaultPRReviewRubricBody = "Evaluate correctness, security, blast radius, error handling, and adherence to repository invariants."
 	defaultPRReviewMaxTokens  = 2048
-	maxPRReviewDiffBytes      = 64 << 10
-	maxPRReviewPatchBytes     = 64 << 10
-	maxPRReviewPersonas       = 8
-	defaultPRReviewTimeout    = 3 * time.Minute
+	// maxPRReviewDiffBytes bounds the diff each reviewer reads. 256 KiB is
+	// roughly 65k–85k tokens, inside the 200k window of the default model and
+	// the other Claude models, with room for the rubric, the DevMap sections
+	// and the answer; a persona naming a smaller-window model can still
+	// overflow it. 64 KiB cut a 46-file pull request to 8 files. Input cost
+	// grows with it, per persona, and stays inside the caller's budget
+	// envelope.
+	maxPRReviewDiffBytes   = 256 << 10
+	maxPRReviewPatchBytes  = 64 << 10
+	maxPRReviewPersonas    = 8
+	defaultPRReviewTimeout = 3 * time.Minute
 )
 
 // PRDevMapSlice carries one DevMap call-graph slice for a changed or impacted file.
@@ -114,8 +121,14 @@ type PRInlineComment struct {
 
 // PRReviewBudgetSummary reports authoritative budget ledger settlement for the run.
 type PRReviewBudgetSummary struct {
-	CeilingNanoUSD  int64  `json:"ceiling_nano_usd"`
+	CeilingNanoUSD int64 `json:"ceiling_nano_usd"`
+	// SettledNanoUSD is the ledger's running total, which includes every
+	// earlier review that shared ledger_path; ReviewNanoUSD is this review's
+	// own calls, priced from the usage each reply reported, the same way the
+	// ledger settles them. It is absent when a reply's usage could not be
+	// priced, never reported as zero.
 	SettledNanoUSD  int64  `json:"settled_nano_usd"`
+	ReviewNanoUSD   *int64 `json:"review_nano_usd,omitempty"`
 	RetainedNanoUSD int64  `json:"retained_nano_usd,omitempty"`
 	SettledCalls    int64  `json:"settled_calls"`
 	InputTokens     int    `json:"input_tokens"`
@@ -424,22 +437,49 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		outputTokens int
 		budgetHit    bool
 	}
+	// The diff is cut, before any reviewer runs, to what every reviewer's
+	// reservation fits within its share of the ceiling: a review the ceiling
+	// cannot cover in full reviews part of the change and names the rest,
+	// rather than being refused after the first reservation fails.
+	diffScope, prContext, fitErr := m.fitPRReviewToBudget(runCtx, ledger, meteredProvider, params.BudgetEnvelope.MaxSpendNanoUSD,
+		personas, rubric, params, diffScope, gate, prContext, prIntent, root)
+	if fitErr != nil {
+		return nil, fitErr
+	}
+
 	outcomes := make([]personaOutcome, len(personas))
 	// The isolation claim in the signed record is judged from what reached
 	// the provider, not from the request this loop builds.
 	probe := &isolationRecorder{Provider: meteredProvider}
-	for i, persona := range personas {
-		userPrompt := buildIsolatedPersonaPrompt(persona, rubric, params, diffScope, gate, prContext, prIntent)
-		req := llm.Request{
-			Model:       persona.Model,
-			System:      persona.SystemPrompt,
-			Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}}},
-			Tools:       nil,
-			MaxTokens:   persona.MaxTokens,
-			NoToolCalls: true,
-			ServiceTier: persona.InferenceTier,
+	// reviewCost is what this review's reviewer calls cost, priced from the
+	// usage each reply reported; it stays unknown when any call that may
+	// have been billed has no usage to price.
+	var reviewCost int64
+	reviewCostKnown := true
+	charge := func(model string, usage llm.Usage) {
+		prices, ok := meteredProvider.PriceOf(model)
+		if !ok {
+			reviewCostKnown = false
+			return
 		}
+		n, err := prices.Charge(usage)
+		if err != nil {
+			reviewCostKnown = false
+			return
+		}
+		reviewCost += n
+	}
+	for i, persona := range personas {
+		req := prReviewRequest(persona, buildIsolatedPersonaPrompt(persona, rubric, params, diffScope, gate, prContext, prIntent))
 		text, usage, stop, callErr := invokeMeteredReview(runCtx, probe, req)
+		switch {
+		case callErr == nil:
+			charge(persona.Model, usage)
+		case errors.Is(callErr, budget.ErrExhausted):
+			// Refused before anything was sent: nothing was billed.
+		default:
+			reviewCostKnown = false
+		}
 		if callErr != nil {
 			status := dc.ReviewerFailed
 			if errors.Is(callErr, context.Canceled) {
@@ -527,6 +567,12 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			}
 			seenFindingKey[key] = true
 			fid := fmt.Sprintf("f-%d", len(recordFindings)+1)
+			// The quote, not the reviewer's count, decides the line: the record
+			// and the inline comment both name where the quoted code is.
+			located, anchored := anchors.locate(f.Path, f.Line, f.Quote)
+			if anchored {
+				f.Line = located
+			}
 			loc := f.Path
 			if f.Path != "" && f.Line > 0 {
 				loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
@@ -538,7 +584,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 				Location:   loc,
 				Resolution: dc.ResolutionOpen,
 			})
-			if !anchors.holds(f.Path, f.Line, f.Quote) || checkPRReviewRepoPath(f.Path) != nil {
+			if !anchored || checkPRReviewRepoPath(f.Path) != nil {
 				unanchored = append(unanchored, fid)
 			} else {
 				inlineComments = append(inlineComments, PRInlineComment{
@@ -596,7 +642,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("validate review record: %v", err)}
 	}
 
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted))
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored)
 	gateDigest, err := prGateDigest(gate)
 	if err != nil {
 		return nil, &Error{Code: ErrInternal, Message: err.Error()}
@@ -661,6 +707,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		Budget: PRReviewBudgetSummary{
 			CeilingNanoUSD:  params.BudgetEnvelope.MaxSpendNanoUSD,
 			SettledNanoUSD:  snap.SpentNanoUSD,
+			ReviewNanoUSD:   knownCost(reviewCost, reviewCostKnown),
 			RetainedNanoUSD: snap.RetainedNanoUSD,
 			SettledCalls:    snap.Settled,
 			InputTokens:     totalInTok,
@@ -680,6 +727,19 @@ type prDiffScope struct {
 	Slices             []PRDevMapSlice
 	// Impact is DevMap's blast analysis from the revision the diff starts at.
 	Impact prImpactView
+
+	// What the diff was packed from, so it can be packed again to a smaller
+	// budget without asking git a second time.
+	packSections [][]prDiffFile
+	packHeadings []string
+	packWeights  map[string]int
+}
+
+// repacked is the scope with its diff packed to budget bytes.
+func (s prDiffScope) repacked(budget int) prDiffScope {
+	p := packPRDiff(s.packSections, s.packHeadings, s.packWeights, budget)
+	s.FilesReviewed, s.FilesOmitted, s.DiffText = p.shown, p.omissions, p.text
+	return s
 }
 
 func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedSHA string, slicesIn []PRDevMapSlice, impact prImpactRunner) (prDiffScope, error) {
@@ -798,18 +858,16 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 	}
 	// Whole files fill the budget, those holding the most changed symbols
 	// first; what does not fit is named, never cut silently mid-file.
-	pack := packPRDiff([][]prDiffFile{deltaFilesDiff, widenedFilesDiff}, []string{"", prWidenedDiffHeading},
-		prSeedWeights(impactView), maxPRReviewDiffBytes)
-
-	return prDiffScope{
+	scope := prDiffScope{
 		IncrementalFromSHA: incrementalFrom,
-		FilesReviewed:      pack.shown,
-		FilesOmitted:       pack.omissions,
 		FilesSkipped:       skipped,
-		DiffText:           pack.text,
 		Slices:             filteredSlices,
 		Impact:             impactView,
-	}, nil
+		packSections:       [][]prDiffFile{deltaFilesDiff, widenedFilesDiff},
+		packHeadings:       []string{"", prWidenedDiffHeading},
+		packWeights:        prSeedWeights(impactView),
+	}
+	return scope.repacked(maxPRReviewDiffBytes), nil
 }
 
 // prSeedWeights counts, per file, the changed symbols DevMap found in it.

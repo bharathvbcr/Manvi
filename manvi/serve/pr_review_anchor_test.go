@@ -2,6 +2,7 @@ package serve
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -26,7 +27,7 @@ func TestPRDiffAnchorsHoldOnlyShownNewSideLines(t *testing.T) {
 		quote string
 		ok    bool
 	}{
-		{"a.go", 11, "", true},
+		{"a.go", 11, "", false}, // the prompt asks for the quote; none is no proof
 		{"a.go", 11, "  new ", true},
 		{"a.go", 11, "old", false},    // quotes the removed line
 		{"a.go", 10, "con", false},    // too short to identify a line
@@ -38,6 +39,105 @@ func TestPRDiffAnchorsHoldOnlyShownNewSideLines(t *testing.T) {
 	for _, c := range cases {
 		if got := a.holds(c.path, c.line, c.quote); got != c.ok {
 			t.Errorf("holds(%s, %d, %q) = %v, want %v", c.path, c.line, c.quote, got, c.ok)
+		}
+	}
+}
+
+// The diff shows reviewers no line numbers, so they count from the hunk header
+// and miss by a few. The quote is the evidence: when it names exactly one shown
+// line of the file, the finding moves there. A quote that could be several lines
+// is settled only by a strictly nearest one, and otherwise proves nothing.
+func TestPRDiffAnchorsLocateAMisnumberedFindingByItsQuote(t *testing.T) {
+	diff := "diff --git a/k.rs b/k.rs\nnew file mode 100644\n--- /dev/null\n+++ b/k.rs\n" +
+		"@@ -0,0 +1,9 @@\n" +
+		"+fn walk() {\n" + // 1
+		"+    let mut steps = 0usize;\n" + // 2
+		"+    loop {\n" + // 3
+		"+        steps += 1;\n" + // 4
+		"+        if steps.is_multiple_of(512) { break; }\n" + // 5
+		"+    }\n" + // 6
+		"+    let total = steps + 1;\n" + // 7
+		"+    let total = steps + 1;\n" + // 8
+		"+}\n" // 9
+	a := prDiffAnchors(diff)
+	cases := []struct {
+		name  string
+		line  int
+		quote string
+		want  int
+		ok    bool
+	}{
+		{"exact line kept", 4, "steps += 1;", 4, true},
+		{"off by two, unique quote", 2, "if steps.is_multiple_of(512)", 5, true},
+		{"cites a blank or missing line", 40, "let mut steps = 0usize;", 2, true},
+		{"cites line zero", 0, "steps.is_multiple_of(512) { break; }", 5, true},
+		{"repeated quote, nearest below", 9, "let total = steps + 1;", 8, true},
+		{"repeated quote, nearest above", 0, "let total = steps + 1;", 7, true},
+		{"too short to identify", 1, "steps", 0, false},
+		{"quote not on any shown line", 3, "let removed = 1;", 0, false},
+		{"empty quote", 4, "", 0, false},
+	}
+	for _, c := range cases {
+		got, ok := a.locate("k.rs", c.line, c.quote)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("%s: locate(%d, %q) = %d, %v; want %d, %v", c.name, c.line, c.quote, got, ok, c.want, c.ok)
+		}
+	}
+	if _, ok := a.locate("other.rs", 2, "let mut steps = 0usize;"); ok {
+		t.Error("a quote is only looked for in the file the finding names")
+	}
+	// Reviewers quote blocks as often as lines. A block holds where its lines
+	// run consecutively on shown lines, and the finding keeps its cited line
+	// when that lies inside the block, else moves to the block's first line.
+	blocks := []struct {
+		name  string
+		line  int
+		quote string
+		want  int
+		ok    bool
+	}{
+		{"block containing the cited line", 4, "    loop {\n        steps += 1;\n        if steps.is_multiple_of(512) { break; }", 4, true},
+		{"block away from the cited line", 30, "    loop {\n        steps += 1;", 3, true},
+		{"block with blank lines and CRLF", 1, "\r\n    loop {\r\n\r\n        steps += 1;\r\n", 3, true},
+		{"block partial at its ends", 9, "is_multiple_of(512) { break; }\n    }\n    let total = steps", 5, true},
+		{"block out of order", 3, "        steps += 1;\n    loop {", 0, false},
+		{"block with a line not shown", 3, "    loop {\n        steps += 2;", 0, false},
+		{"block of braces only", 6, "    }\n}", 0, false},
+		{"block running past the hunk", 8, "    let total = steps + 1;\n}\nfn after() {}", 0, false},
+	}
+	for _, c := range blocks {
+		got, ok := a.locate("k.rs", c.line, c.quote)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("%s: locate(%d) = %d, %v; want %d, %v", c.name, c.line, got, ok, c.want, c.ok)
+		}
+	}
+	// A genuine tie: the same text two lines either side of the cited line.
+	tie := prDiffAnchors("diff --git a/t.go b/t.go\n--- a/t.go\n+++ b/t.go\n@@ -0,0 +1,5 @@\n" +
+		"+return errSomethingBad\n+a\n+b\n+c\n+return errSomethingBad\n")
+	if got, ok := tie.locate("t.go", 3, "return errSomethingBad"); ok {
+		t.Errorf("an equidistant tie chose line %d; it must prove nothing", got)
+	}
+}
+
+// A caller's persona prompt may spell out its own finding format, and a format
+// without `quote` was measured to get no quote back from any reviewer, which
+// leaves every finding unanchored. The quote is this op's own contract, so the
+// request states it whatever the persona says, and states it last.
+func TestPRReviewRequestAlwaysAsksForTheQuote(t *testing.T) {
+	custom := PRReviewPersona{
+		ID: "c", Persona: "custom", Model: "m", MaxTokens: 10,
+		SystemPrompt: `Return ONLY JSON {"findings":[{"path":"...","line":1,"summary":"..."}]}.`,
+	}
+	req := prReviewRequest(custom, "diff")
+	if !strings.HasPrefix(req.System, custom.SystemPrompt) {
+		t.Fatalf("the persona's own prompt must lead: %q", req.System)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(req.System), prQuoteRequirement) || !strings.Contains(prQuoteRequirement, `"quote"`) {
+		t.Fatalf("system prompt does not end with the quote requirement: %q", req.System)
+	}
+	for _, p := range defaultPRReviewPersonas() {
+		if n := strings.Count(prReviewRequest(p, "diff").System, prQuoteRequirement); n != 1 {
+			t.Fatalf("persona %s: requirement appears %d times", p.ID, n)
 		}
 	}
 }

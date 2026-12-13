@@ -330,9 +330,11 @@ func prHunkNewStart(header string) int {
 // quote of `}` or `return` is in half the lines of a file and proves nothing.
 const minPRQuoteRunes = 12
 
-// holds reports whether a finding points at a shown new-side line and, when
-// it quotes that line, quotes it as shown (whitespace at the ends ignored):
-// the whole line, or a part of it long enough to identify it.
+// holds reports whether a finding points at a shown new-side line and quotes
+// it as shown (whitespace at the ends ignored): the whole line, or a part of it
+// long enough to identify it. The prompt asks every finding for its quote, so
+// one without a quote has given no evidence it read the line it names; a line
+// number alone is a guess that happens to land on the diff.
 func (a prAnchors) holds(path string, line int, quote string) bool {
 	text, ok := a[path][line]
 	if !ok || line <= 0 {
@@ -341,11 +343,132 @@ func (a prAnchors) holds(path string, line int, quote string) bool {
 	q := strings.TrimSpace(quote)
 	t := strings.TrimSpace(text)
 	switch {
-	case q == "" || q == t:
+	case q == "":
+		return false
+	case q == t:
 		return true
 	case utf8.RuneCountInString(q) < minPRQuoteRunes:
 		return false
 	default:
 		return strings.Contains(t, q)
 	}
+}
+
+// locate is where a finding's quote puts it: the line it cites when the quote
+// holds there, otherwise the shown line of the same file the quote holds on,
+// with ok false when no line, or no single line, does.
+//
+// Reviewers are shown a unified diff without line numbers and count from the
+// hunk header, so a cited line is routinely a few lines out; measured on a live
+// review, every finding in a new 638-line file missed. The quote is the
+// evidence and the number a hint: a quote held by exactly one shown line names
+// it, and one held by several is settled only by a line strictly nearer the
+// cited number than every other. A tie, or a quote no shown line holds, proves
+// nothing, and the finding stays unanchored rather than land on a guess.
+//
+// Reviewers quote blocks as often as single lines. A block holds where its
+// non-blank lines run on consecutive shown lines, blank shown lines between
+// them skipped: the first may be the tail of its line and the last the head of
+// its line, every other must be its whole line, and together they must be long
+// enough to identify anything. The finding keeps its cited line when the
+// block spans it, and otherwise moves to the block's first line.
+func (a prAnchors) locate(path string, line int, quote string) (int, bool) {
+	q := prQuoteLines(quote)
+	switch {
+	case len(q) == 0, len(q) > maxPRQuoteLines:
+		return 0, false
+	case len(q) == 1:
+		if a.holds(path, line, q[0]) {
+			return line, true
+		}
+	default:
+		runes := 0
+		for _, l := range q {
+			runes += utf8.RuneCountInString(l)
+		}
+		if runes < minPRQuoteRunes {
+			return 0, false
+		}
+	}
+	best, bestDist, tied := 0, -1, false
+	for n := range a[path] {
+		end := n
+		if len(q) == 1 {
+			if !a.holds(path, n, q[0]) {
+				continue
+			}
+		} else if end = a.blockAt(path, n, q); end == 0 {
+			continue
+		}
+		at, d := n, 0
+		switch {
+		case line >= n && line <= end:
+			at = line
+		case line < n:
+			d = n - line
+		default:
+			d = line - end
+		}
+		switch {
+		case bestDist < 0 || d < bestDist:
+			best, bestDist, tied = at, d, false
+		case d == bestDist && at != best:
+			tied = true
+		}
+	}
+	if bestDist < 0 || tied {
+		return 0, false
+	}
+	return best, true
+}
+
+// maxPRQuoteLines bounds the block a quote may be; past it a quote is a paste
+// of the diff, not a pointer into it.
+const maxPRQuoteLines = 60
+
+// prQuoteLines is a quote's non-blank lines, each trimmed, line endings of
+// either kind.
+func prQuoteLines(quote string) []string {
+	var out []string
+	for _, l := range strings.Split(strings.ReplaceAll(quote, "\r\n", "\n"), "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// blockAt is the last shown line of the block q starting at shown line n, or 0
+// when q does not run from there. See locate for what a block must match.
+func (a prAnchors) blockAt(path string, n int, q []string) int {
+	lines := a[path]
+	cur := n
+	for i, want := range q {
+		if i > 0 {
+			cur++
+			for {
+				t, ok := lines[cur]
+				if !ok {
+					return 0
+				}
+				if strings.TrimSpace(t) != "" {
+					break
+				}
+				cur++
+			}
+		}
+		text, ok := lines[cur]
+		if !ok {
+			return 0
+		}
+		t := strings.TrimSpace(text)
+		switch {
+		case t == want:
+		case i == 0 && strings.HasSuffix(t, want):
+		case i == len(q)-1 && strings.HasPrefix(t, want):
+		default:
+			return 0
+		}
+	}
+	return cur
 }

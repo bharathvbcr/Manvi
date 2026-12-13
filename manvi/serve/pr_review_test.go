@@ -196,9 +196,9 @@ func TestPRReviewMultiPersonaSignedAndMetered(t *testing.T) {
 
 	srv, calls := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
 		if idx == 0 {
-			return `{"summary":"Security OK","findings":[{"id":"sec-1","severity":"major","path":"a.go","line":3,"summary":"Validate return value bounds"}]}`
+			return `{"summary":"Security OK","findings":[{"id":"sec-1","severity":"major","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Validate return value bounds"}]}`
 		}
-		return `{"summary":"Correctness note","findings":[{"id":"cor-1","severity":"nit","path":"a.go","line":3,"summary":"Document magic constant 10"}]}`
+		return `{"summary":"Correctness note","findings":[{"id":"cor-1","severity":"nit","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Document magic constant 10"}]}`
 	})
 
 	mod := &PRReviewModule{
@@ -388,7 +388,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}
 	srv, _ := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
 		if idx < 2 {
-			return `{"summary":"Found bug","findings":[{"id":"bug-1","severity":"major","path":"a.go","line":3,"summary":"Return 42 instead of 10"}]}`
+			return `{"summary":"Found bug","findings":[{"id":"bug-1","severity":"major","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Return 42 instead of 10"}]}`
 		}
 		return "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package main\n \n-func A() int { return 10 }\n+func A() int { return 42 }\n"
 	})
