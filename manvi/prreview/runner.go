@@ -132,11 +132,12 @@ func (r *Runner) RunReview(ctx context.Context, req prgateapp.ReviewRequest) (pr
 	defer cancel()
 
 	// Enforce hard per-PR and daily spend ceilings via Manvi's budget ledger.
+	// Key RunID by pull request (not head SHA) so repeated pushes share the per-PR cap.
 	perPRCap := r.cfg.PerPRLimitNanoUSD
 	if req.Entitlement.MaxSpendNanoUSD > 0 && req.Entitlement.MaxSpendNanoUSD < perPRCap {
 		perPRCap = req.Entitlement.MaxSpendNanoUSD
 	}
-	runID := fmt.Sprintf("%s/%s#%d@%s", req.Owner, req.Repo, req.PullNumber, req.HeadSHA)
+	runID := fmt.Sprintf("%s/%s#%d", req.Owner, req.Repo, req.PullNumber)
 	ledger, err := budget.OpenWithLimits(runCtx, r.cfg.LedgerPath, budget.Limits{
 		LifetimeNanoUSD: r.cfg.LifetimeLimitNanoUSD,
 		DailyNanoUSD:    r.cfg.DailyLimitNanoUSD,
@@ -325,9 +326,6 @@ func (r *Runner) RunReview(ctx context.Context, req prgateapp.ReviewRequest) (pr
 		}
 	}
 
-	// Record reviewed head SHA for future incremental re-push diffing.
-	r.reviewedSHAs.Set(req.Owner, req.Repo, req.PullNumber, req.HeadSHA)
-
 	// Read authoritative settled spend from the budget ledger.
 	snap, err := ledger.Snapshot(runCtx)
 	if err != nil {
@@ -356,6 +354,9 @@ func (r *Runner) RunReview(ctx context.Context, req prgateapp.ReviewRequest) (pr
 	if err != nil {
 		return prgateapp.ReviewResult{}, fmt.Errorf("prreview: redact review summary: %w", err)
 	}
+
+	// Record reviewed head SHA only after the review succeeds end-to-end.
+	r.reviewedSHAs.Set(req.Owner, req.Repo, req.PullNumber, req.HeadSHA)
 
 	event := "COMMENT"
 	if hasBlocker {

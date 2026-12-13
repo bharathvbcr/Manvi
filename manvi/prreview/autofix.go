@@ -1,14 +1,12 @@
 package prreview
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -16,7 +14,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -35,44 +32,22 @@ func (v *DefaultPatchVerifier) VerifyWorktree(ctx context.Context, worktreeDir, 
 	if dcverifyBin == "" || devmapBin == "" {
 		return errors.New("autofix verification requires both dcverify and devmap binaries")
 	}
-	if err := ensurePathOutside(worktreeDir, dcverifyBin); err != nil {
-		return err
-	}
-	if err := ensurePathOutside(worktreeDir, devmapBin); err != nil {
-		return err
-	}
 
 	// 1. Run `dcverify` against the patched worktree.
-	verifyCmd := exec.CommandContext(ctx, dcverifyBin, "--repo", worktreeDir, "--base", baseSHA, "--head", headSHA)
-	proc.ConfigureGroup(verifyCmd)
-	verifyCmd.WaitDelay = subprocessWaitDelay
-	verifyCmd.Dir = worktreeDir
-	verifyCmd.Env = env
-	if err, timedOut := proc.RunBounded(ctx, verifyCmd.Run); timedOut || err != nil {
+	if _, err := runTrustedBinary(ctx, worktreeDir, dcverifyBin, env, "--repo", worktreeDir, "--base", baseSHA, "--head", headSHA); err != nil {
 		return fmt.Errorf("dcverify rejected auto-fix patch: %w", err)
 	}
 
 	// 2. Run `devmap build` and `devmap blast --since <baseSHA> --json`.
-	buildCmd := exec.CommandContext(ctx, devmapBin, "build", "--repo", worktreeDir)
-	proc.ConfigureGroup(buildCmd)
-	buildCmd.WaitDelay = subprocessWaitDelay
-	buildCmd.Dir = worktreeDir
-	buildCmd.Env = env
-	if err, timedOut := proc.RunBounded(ctx, buildCmd.Run); timedOut || err != nil {
+	if _, err := runTrustedBinary(ctx, worktreeDir, devmapBin, env, "build", "--repo", worktreeDir); err != nil {
 		return fmt.Errorf("devmap build rejected auto-fix patch: %w", err)
 	}
 
-	blastCmd := exec.CommandContext(ctx, devmapBin, "blast", "--repo", worktreeDir, "--since", baseSHA, "--json")
-	proc.ConfigureGroup(blastCmd)
-	blastCmd.WaitDelay = subprocessWaitDelay
-	blastCmd.Dir = worktreeDir
-	blastCmd.Env = env
-	var stdout bytes.Buffer
-	blastCmd.Stdout = &stdout
-	if err, timedOut := proc.RunBounded(ctx, blastCmd.Run); timedOut || err != nil {
+	stdout, err := runTrustedBinary(ctx, worktreeDir, devmapBin, env, "blast", "--repo", worktreeDir, "--since", baseSHA, "--json")
+	if err != nil {
 		return fmt.Errorf("devmap blast rejected auto-fix patch: %w", err)
 	}
-	if _, err := devmap.DecodeBlast(stdout.Bytes()); err != nil {
+	if _, err := devmap.DecodeBlast(stdout); err != nil {
 		return fmt.Errorf("devmap blast decode failed: %w", err)
 	}
 	return nil
@@ -155,7 +130,8 @@ func (r *Runner) runOptInAutoFix(
 		return "", errors.New("autofix: candidate patch modified zero files")
 	}
 
-	// Scrub commit message fail-closed before creating any commit.
+	// Scrub commit message and every generated file fail-closed before applying,
+	// verifying, or pushing any commit.
 	commitMsg, err := req.Scrubber.Scrub(ctx, strings.TrimSpace(cand.CommitMessage))
 	if err != nil {
 		return "", fmt.Errorf("autofix: scrub commit message: %w", err)
@@ -163,8 +139,23 @@ func (r *Runner) runOptInAutoFix(
 	if commitMsg == "" {
 		commitMsg = fmt.Sprintf("fix: apply verified review patch for PR #%d", req.PullNumber)
 	}
+	scrubbedFiles := make([]prgateapp.BranchCommitFile, 0, len(cand.Files))
+	for _, f := range cand.Files {
+		if err := gitrev.CheckRepoPath(f.Path); err != nil {
+			return "", fmt.Errorf("autofix: invalid path %q: %w", f.Path, err)
+		}
+		scrubbedContent, err := req.Scrubber.Scrub(ctx, f.Content)
+		if err != nil {
+			return "", fmt.Errorf("autofix: scrub file %q: %w", f.Path, err)
+		}
+		scrubbedFiles = append(scrubbedFiles, prgateapp.BranchCommitFile{
+			Path:    f.Path,
+			Content: scrubbedContent,
+		})
+	}
 
-	// 2. Apply candidate files in a fresh isolated git worktree.
+	// 2. Apply scrubbed candidate files in a fresh isolated git worktree without
+	// following symlinks.
 	wtDir := filepath.Join(checkout.workDir, "autofix-worktree")
 	if _, err := runHardenedGit(ctx, checkout.repoDir, checkout.gitEnv, "worktree", "add", "--detach", wtDir, req.HeadSHA); err != nil {
 		return "", fmt.Errorf("autofix: create isolated worktree: %w", err)
@@ -174,16 +165,9 @@ func (r *Runner) runOptInAutoFix(
 		_ = os.RemoveAll(wtDir)
 	}()
 
-	for _, f := range cand.Files {
-		if err := gitrev.CheckRepoPath(f.Path); err != nil {
-			return "", fmt.Errorf("autofix: invalid path %q: %w", f.Path, err)
-		}
-		target := filepath.Join(wtDir, filepath.FromSlash(f.Path))
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(target, []byte(f.Content), 0o600); err != nil {
-			return "", err
+	for _, f := range scrubbedFiles {
+		if err := writeWorktreeFileNoFollow(wtDir, f.Path, []byte(f.Content)); err != nil {
+			return "", fmt.Errorf("autofix: write %q: %w", f.Path, err)
 		}
 	}
 
@@ -219,7 +203,7 @@ func (r *Runner) runOptInAutoFix(
 	commitResp, err := req.GitHub.CreateBranchCommit(ctx, writeToken, req.Owner, req.Repo, req.HeadRef, prgateapp.BranchCommitRequest{
 		ParentSHA: req.HeadSHA,
 		Message:   commitMsg,
-		Files:     cand.Files,
+		Files:     scrubbedFiles,
 	})
 	// Discard token immediately regardless of outcome.
 	writeToken = ""
@@ -227,6 +211,60 @@ func (r *Runner) runOptInAutoFix(
 		return "", fmt.Errorf("autofix: push verified commit: %w", err)
 	}
 	return commitResp.SHA, nil
+}
+
+func writeWorktreeFileNoFollow(wtDir, relSlashPath string, data []byte) error {
+	if err := gitrev.CheckRepoPath(relSlashPath); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(wtDir)
+	if err != nil {
+		return fmt.Errorf("open worktree root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	parts := strings.Split(relSlashPath, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		dirRel := filepath.Join(parts[:i+1]...)
+		info, lerr := root.Lstat(dirRel)
+		if lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing symlink directory component %q", dirRel)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("path component %q is not a directory", dirRel)
+			}
+			continue
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return lerr
+		}
+		if err := root.Mkdir(dirRel, 0o700); err != nil {
+			return err
+		}
+	}
+
+	fileRel := filepath.FromSlash(relSlashPath)
+	if info, lerr := root.Lstat(fileRel); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %q", relSlashPath)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("refusing to overwrite directory %q", relSlashPath)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return lerr
+	}
+
+	f, err := root.OpenFile(fileRel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func parseAutoFixCandidate(raw string) (autoFixCandidate, error) {

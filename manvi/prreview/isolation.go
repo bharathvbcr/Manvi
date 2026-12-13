@@ -51,23 +51,70 @@ func isAllowedCloneURL(raw string) bool {
 		host == "[::1]" || strings.HasPrefix(host, "[::1]:")
 }
 
-func ensurePathOutside(root, candidate string) error {
+func resolveTrustedBinary(root, candidate string) (string, error) {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" {
+		return "", errors.New("empty binary path")
+	}
+	var resolved string
+	var err error
+	if !strings.ContainsAny(candidate, `/\`) {
+		resolved, err = exec.LookPath(candidate)
+		if err != nil {
+			return "", fmt.Errorf("resolve binary %q on PATH: %w", candidate, err)
+		}
+	} else {
+		resolved, err = filepath.Abs(candidate)
+		if err != nil {
+			return "", fmt.Errorf("resolve absolute binary path %q: %w", candidate, err)
+		}
+	}
+	resolvedBin, err := filepath.EvalSymlinks(resolved)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize binary path %q: %w", candidate, err)
+	}
+	info, err := os.Stat(resolvedBin)
+	if err != nil {
+		return "", fmt.Errorf("stat binary %q: %w", candidate, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("binary path %q is a directory", candidate)
+	}
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		resolvedRoot = filepath.Clean(root)
+		return "", fmt.Errorf("canonicalize repository root %q: %w", root, err)
 	}
-	resolvedCand, err := filepath.EvalSymlinks(candidate)
+	rel, err := filepath.Rel(resolvedRoot, resolvedBin)
 	if err != nil {
-		resolvedCand = filepath.Clean(candidate)
-	}
-	rel, err := filepath.Rel(resolvedRoot, resolvedCand)
-	if err != nil {
-		return nil
+		return "", fmt.Errorf("verify binary %q is outside repository checkout: %w", candidate, err)
 	}
 	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
-		return fmt.Errorf("refusing binary %q inside untrusted repository checkout", candidate)
+		return "", fmt.Errorf("refusing binary %q inside untrusted repository checkout", candidate)
 	}
-	return nil
+	return resolvedBin, nil
+}
+
+func runTrustedBinary(ctx context.Context, repoDir, rawBin string, env []string, args ...string) ([]byte, error) {
+	bin, err := resolveTrustedBinary(repoDir, rawBin)
+	if err != nil {
+		return nil, err
+	}
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command
+	cmd := exec.CommandContext(ctx, bin, args...) // #nosec G204 -- bin is canonicalized by resolveTrustedBinary as an operator-configured executable outside the untrusted checkout
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Dir = repoDir
+	cmd.Env = env
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
+	if timedOut {
+		return nil, fmt.Errorf("%s timed out", filepath.Base(bin))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return stdout.Bytes(), nil
 }
 
 func runHardenedGit(ctx context.Context, repoDir string, env []string, args ...string) (string, error) {

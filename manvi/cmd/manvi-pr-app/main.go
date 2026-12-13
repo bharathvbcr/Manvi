@@ -14,8 +14,10 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -67,7 +69,17 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	if keyFile == "" {
 		return nil, errors.New("--private-key-file (or DEVCOUNCIL_APP_PRIVATE_KEY_FILE) is required")
 	}
-	pemBytes, err := os.ReadFile(keyFile)
+	keyInfo, err := os.Stat(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("stat GitHub App private key file: %w", err)
+	}
+	if keyInfo.IsDir() {
+		return nil, errors.New("GitHub App private key path must be a regular file, not a directory")
+	}
+	if runtime.GOOS != "windows" && keyInfo.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("GitHub App private key file %q has insecure permissions %04o (must not be group- or world-accessible)", keyFile, keyInfo.Mode().Perm())
+	}
+	pemBytes, err := os.ReadFile(keyFile) // #nosec G304 -- operator-configured GitHub App private key file validated above
 	if err != nil {
 		return nil, fmt.Errorf("read GitHub App private key file: %w", err)
 	}
@@ -76,10 +88,17 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		return nil, err
 	}
 
+	apiBase := strings.TrimSpace(cfg.githubAPIBase)
+	if apiBase != "" {
+		if err := validateHTTPSOrLoopbackURL(apiBase); err != nil {
+			return nil, fmt.Errorf("invalid --github-api-base: %w", err)
+		}
+	}
+
 	ghClient := &prgateapp.HTTPGitHubClient{
 		AppID:      cfg.appID,
 		PrivateKey: privKey,
-		APIBase:    cfg.githubAPIBase,
+		APIBase:    apiBase,
 	}
 
 	var entChecker prgateapp.EntitlementChecker
@@ -236,6 +255,28 @@ func run(args []string) int {
 			return 1
 		}
 		return 0
+	}
+}
+
+func validateHTTPSOrLoopbackURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		if u.Host == "" {
+			return errors.New("missing host")
+		}
+		return nil
+	case "http":
+		h := strings.ToLower(u.Hostname())
+		if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+			return nil
+		}
+		return fmt.Errorf("refusing non-loopback cleartext HTTP URL %q", raw)
+	default:
+		return fmt.Errorf("unsupported URL scheme %q (must be https)", u.Scheme)
 	}
 }
 

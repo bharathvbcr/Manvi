@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -326,11 +327,18 @@ func TestServiceTierFlexAndBatchRouting(t *testing.T) {
 
 	for _, tier := range []string{TierFlex, TierBatch} {
 		t.Run(tier, func(t *testing.T) {
-			var gotHeader string
-			var gotBody map[string]any
+			var (
+				mu        sync.Mutex
+				gotHeader string
+				gotBody   map[string]any
+			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
 				gotHeader = r.Header.Get("X-Amzn-Bedrock-Service-Tier")
-				_ = json.NewDecoder(r.Body).Decode(&gotBody)
+				gotBody = body
+				mu.Unlock()
 				w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
 				ev := `{"type":"message_stop"}`
 				env, _ := json.Marshal(map[string]string{
@@ -362,12 +370,17 @@ func TestServiceTierFlexAndBatchRouting(t *testing.T) {
 			}
 			_ = stream.Close()
 
-			if gotHeader != tier {
-				t.Fatalf("X-Amzn-Bedrock-Service-Tier = %q, want %q", gotHeader, tier)
+			mu.Lock()
+			hdr := gotHeader
+			body := gotBody
+			mu.Unlock()
+
+			if hdr != tier {
+				t.Fatalf("X-Amzn-Bedrock-Service-Tier = %q, want %q", hdr, tier)
 			}
-			st, ok := gotBody["service_tier"].(map[string]any)
+			st, ok := body["service_tier"].(map[string]any)
 			if !ok || st["type"] != tier {
-				t.Fatalf("service_tier body = %#v, want type=%q", gotBody["service_tier"], tier)
+				t.Fatalf("service_tier body = %#v, want type=%q", body["service_tier"], tier)
 			}
 		})
 	}

@@ -98,3 +98,27 @@ func TestBuildServerRejectsNonCostTieredBedrock(t *testing.T) {
 		t.Fatal("expected priority Bedrock tier to be rejected")
 	}
 }
+
+func TestBuildServerRejectsInsecureKeyPermsAndNonHTTPSAPIBase(t *testing.T) {
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_unified_test_secret_123456")
+
+	keyPath := writeTempRSAKey(t)
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatalf("chmod key: %v", err)
+	}
+	if _, err := buildServerFromEnv(appConfig{
+		appID:          "12345",
+		privateKeyFile: keyPath,
+	}); err == nil {
+		t.Fatal("expected world-readable private key file to be rejected")
+	}
+
+	secureKey := writeTempRSAKey(t)
+	if _, err := buildServerFromEnv(appConfig{
+		appID:          "12345",
+		privateKeyFile: secureKey,
+		githubAPIBase:  "http://api.github.com",
+	}); err == nil {
+		t.Fatal("expected non-loopback HTTP githubAPIBase to be rejected")
+	}
+}

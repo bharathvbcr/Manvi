@@ -359,7 +359,10 @@ func TestMeteredMultiPersonaBedrockFlexReviewSignsRecordAndSettlesBudget(t *test
 	if callCount.Load() != 2 {
 		t.Fatalf("expected 2 independent Bedrock persona calls, got %d", callCount.Load())
 	}
-	for _, tier := range tiers {
+	mu.Lock()
+	tiersSnap := append([]string(nil), tiers...)
+	mu.Unlock()
+	for _, tier := range tiersSnap {
 		if tier != bedrock.TierFlex {
 			t.Fatalf("expected Bedrock flex tier, got %q", tier)
 		}
@@ -550,5 +553,67 @@ func TestOptInAutoFixVerifiesBeforePushAndRefusesForks(t *testing.T) {
 	}
 	if len(gh.commits) != 1 || gh.commitBranches[0] != "feat/non-fork" {
 		t.Fatalf("expected 1 branch commit to feat/non-fork, got %d (%v)", len(gh.commits), gh.commitBranches)
+	}
+}
+
+func TestWriteWorktreeFileNoFollowRejectsSymlinkEscape(t *testing.T) {
+	outsideDir := t.TempDir()
+	hostFile := filepath.Join(outsideDir, "host.txt")
+	if err := os.WriteFile(hostFile, []byte("original-host-content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wtDir := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(wtDir, "linkdir")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(hostFile, filepath.Join(wtDir, "linkfile.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	if err := writeWorktreeFileNoFollow(wtDir, "linkdir/host.txt", []byte("pwned")); err == nil {
+		t.Fatal("expected symlink directory write to fail")
+	}
+	if err := writeWorktreeFileNoFollow(wtDir, "linkfile.txt", []byte("pwned")); err == nil {
+		t.Fatal("expected symlink file overwrite to fail")
+	}
+	got, err := os.ReadFile(hostFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "original-host-content" {
+		t.Fatalf("host file was modified through symlink: %q", string(got))
+	}
+
+	// Normal nested file inside worktree must succeed.
+	if err := writeWorktreeFileNoFollow(wtDir, "sub/dir/safe.go", []byte("package safe\n")); err != nil {
+		t.Fatalf("expected normal file write to succeed, got %v", err)
+	}
+}
+
+func TestResolveTrustedBinaryRejectsInsideCheckoutAndMissing(t *testing.T) {
+	repoDir := t.TempDir()
+	insideBin := filepath.Join(repoDir, "devmap")
+	if err := os.WriteFile(insideBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveTrustedBinary(repoDir, insideBin); err == nil {
+		t.Fatal("expected binary inside untrusted checkout to be rejected")
+	}
+	if _, err := resolveTrustedBinary(repoDir, "./nonexistent-relative-bin"); err == nil {
+		t.Fatal("expected nonexistent relative binary to fail closed")
+	}
+
+	outsideDir := t.TempDir()
+	outsideBin := filepath.Join(outsideDir, "devmap")
+	if err := os.WriteFile(outsideBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolveTrustedBinary(repoDir, outsideBin)
+	if err != nil {
+		t.Fatalf("expected outside binary to be accepted, got %v", err)
+	}
+	if !filepath.IsAbs(resolved) {
+		t.Fatalf("expected absolute canonical path, got %q", resolved)
 	}
 }

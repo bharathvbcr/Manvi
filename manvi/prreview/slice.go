@@ -1,11 +1,9 @@
 package prreview
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -14,7 +12,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 const maxTrackedPRs = 4096
@@ -138,7 +135,7 @@ func BuildReviewSlice(
 
 	// Optional DevMap call-graph blast slicing to focus reviewer personas on
 	// changed seed symbols and direct impacted callers rather than full files.
-	if bin := strings.TrimSpace(devMapBin); bin != "" && ensurePathOutside(repoDir, bin) == nil {
+	if bin := strings.TrimSpace(devMapBin); bin != "" {
 		if blast := runDevMapBlastIsolated(ctx, bin, repoDir, fromSHA, baseEnv); blast != nil {
 			applyDevMapBlast(&slice, repoDir, blast, maxBytes/3)
 		}
@@ -162,25 +159,13 @@ func BuildReviewSlice(
 
 func runDevMapBlastIsolated(ctx context.Context, devMapBin, repoDir, sinceSHA string, baseEnv []string) *devmap.Blast {
 	// Best-effort `devmap build` then `devmap blast --since <sinceSHA> --json`.
-	buildCmd := exec.CommandContext(ctx, devMapBin, "build", "--repo", repoDir)
-	proc.ConfigureGroup(buildCmd)
-	buildCmd.WaitDelay = subprocessWaitDelay
-	buildCmd.Dir = repoDir
-	buildCmd.Env = baseEnv
-	_, _ = proc.RunBounded(ctx, buildCmd.Run)
+	_, _ = runTrustedBinary(ctx, repoDir, devMapBin, baseEnv, "build", "--repo", repoDir)
 
-	blastCmd := exec.CommandContext(ctx, devMapBin, "blast", "--repo", repoDir, "--since", sinceSHA, "--json")
-	proc.ConfigureGroup(blastCmd)
-	blastCmd.WaitDelay = subprocessWaitDelay
-	blastCmd.Dir = repoDir
-	blastCmd.Env = baseEnv
-	var stdout bytes.Buffer
-	blastCmd.Stdout = &stdout
-	err, timedOut := proc.RunBounded(ctx, blastCmd.Run)
-	if timedOut || err != nil {
+	stdout, err := runTrustedBinary(ctx, repoDir, devMapBin, baseEnv, "blast", "--repo", repoDir, "--since", sinceSHA, "--json")
+	if err != nil {
 		return nil
 	}
-	blast, err := devmap.DecodeBlast(stdout.Bytes())
+	blast, err := devmap.DecodeBlast(stdout)
 	if err != nil {
 		return nil
 	}
