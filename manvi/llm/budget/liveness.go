@@ -70,6 +70,12 @@ var ownStartUnix = sync.OnceValue(func() int64 {
 // process that had the same pid, and is gone. A record without a token keeps the
 // pid rule: it is this process's if the pid is.
 func ownerGone(a Attempt) bool {
+	// Durable remote-job attempts (e.g. AWS Bedrock Batch jobs) intentionally
+	// outlive the submitting CLI process and are settled out-of-band by a
+	// worker; PID-based liveness reclamation must never retire them.
+	if a.Durable || a.RemoteJobID != "" {
+		return false
+	}
 	self := os.Getpid()
 	switch {
 	case a.Owner != "" && a.Owner == ownerToken:

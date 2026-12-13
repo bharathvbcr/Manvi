@@ -140,7 +140,7 @@ func TestDoctorNamesTheLogDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = doctor(&out, reg)
+	_ = doctor(t.Context(), &out, reg)
 	if !strings.Contains(out.String(), "  log             "+dir+" (manvi serve") {
 		t.Errorf("doctor does not name the log directory:\n%s", out.String())
 	}
@@ -149,7 +149,7 @@ func TestDoctorNamesTheLogDirectory(t *testing.T) {
 	}
 	t.Setenv(logDisableEnv, "0")
 	out.Reset()
-	_ = doctor(&out, reg)
+	_ = doctor(t.Context(), &out, reg)
 	if !strings.Contains(out.String(), "log             off (MANVI_FILE_LOG)") {
 		t.Errorf("doctor does not say file logging is off:\n%s", out.String())
 	}

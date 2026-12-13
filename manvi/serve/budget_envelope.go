@@ -56,6 +56,7 @@ type budgetConsumptionRecord struct {
 	Kind         string `json:"kind"`
 	RequestID    string `json:"request_id"`
 	Delta        uint32 `json:"delta"`
+	SpendNano    uint64 `json:"spend_nano,omitempty"`
 	RecordedAtMs uint64 `json:"recorded_at_ms"`
 }
 
@@ -63,8 +64,35 @@ type budgetConsumptionRecord struct {
 type ConsumedBudget struct {
 	Spawns             uint32
 	Verifications      uint32
+	SpendNano          uint64
 	SeenSpawnRequests  map[string]struct{}
 	SeenVerifyRequests map[string]struct{}
+	SeenSpendRequests  map[string]struct{}
+}
+
+// RelayCreditAuthRequest describes a spend authorization check forwarded to a
+// configured fail-closed relay credit authorizer.
+type RelayCreditAuthRequest struct {
+	RootTaskID        string
+	Kind              string // "spawn" | "verification"
+	RequestID         string
+	ConsumedSpendNano uint64
+	EstimatedCostNano uint64
+	USDCeilingNano    uint64
+}
+
+// RelayCreditAuthResult is the fail-closed decision from a RelayCreditAuthorizer.
+type RelayCreditAuthResult struct {
+	Allowed                  bool
+	AuthorizedUSDCeilingNano uint64
+	ReasonCode               string
+	Message                  string
+}
+
+// RelayCreditAuthorizer verifies metered credit availability with `gitpulse-relay`
+// (or a test double) before authorizing a budgeted spawn or verification.
+type RelayCreditAuthorizer interface {
+	AuthorizeSpend(ctx context.Context, req RelayCreditAuthRequest) (RelayCreditAuthResult, error)
 }
 
 type budgetEvidenceStore interface {
@@ -156,6 +184,13 @@ func VerifyBudgetEnvelopeAt(token string, key [32]byte, nowMs uint64) (BudgetEnv
 // AttenuateBudgetEnvelopeAt verifies parentToken, decrements depth by 1 and spawns by consumeSpawns,
 // and returns the strictly attenuated child claims and signed child token.
 func AttenuateBudgetEnvelopeAt(parentToken string, consumeSpawns uint32, key [32]byte, nowMs uint64) (BudgetEnvelopeClaims, string, error) {
+	return AttenuateBudgetEnvelopeWithSpendAt(parentToken, consumeSpawns, 0, key, nowMs)
+}
+
+// AttenuateBudgetEnvelopeWithSpendAt verifies parentToken, decrements depth by 1,
+// spawns by consumeSpawns, and USDCeilingNano by consumeSpendNano (when a USD ceiling
+// is set), returning the strictly attenuated child claims and signed child token.
+func AttenuateBudgetEnvelopeWithSpendAt(parentToken string, consumeSpawns uint32, consumeSpendNano uint64, key [32]byte, nowMs uint64) (BudgetEnvelopeClaims, string, error) {
 	parent, err := VerifyBudgetEnvelopeAt(parentToken, key, nowMs)
 	if err != nil {
 		return BudgetEnvelopeClaims{}, "", err
@@ -166,13 +201,20 @@ func AttenuateBudgetEnvelopeAt(parentToken string, consumeSpawns uint32, key [32
 	if parent.RemainingSpawns < consumeSpawns {
 		return BudgetEnvelopeClaims{}, "", fmt.Errorf("budget envelope spawn ceiling exhausted (remaining_spawns = %d, requested = %d)", parent.RemainingSpawns, consumeSpawns)
 	}
+	remainingUSD := parent.USDCeilingNano
+	if parent.USDCeilingNano > 0 {
+		if consumeSpendNano > parent.USDCeilingNano {
+			return BudgetEnvelopeClaims{}, "", fmt.Errorf("budget envelope USD ceiling exhausted (usd_ceiling_nano = %d, requested = %d)", parent.USDCeilingNano, consumeSpendNano)
+		}
+		remainingUSD = parent.USDCeilingNano - consumeSpendNano
+	}
 	child := BudgetEnvelopeClaims{
 		V:                      budgetEnvelopeVersion,
 		RootTaskID:             parent.RootTaskID,
 		RemainingDepth:         parent.RemainingDepth - 1,
 		RemainingSpawns:        parent.RemainingSpawns - consumeSpawns,
 		RemainingVerifications: parent.RemainingVerifications,
-		USDCeilingNano:         parent.USDCeilingNano,
+		USDCeilingNano:         remainingUSD,
 		ExpiresAtMs:            parent.ExpiresAtMs,
 		Issuer:                 "attenuated",
 	}
@@ -254,12 +296,13 @@ func ScrubBudgetEnvelopes(input string) string {
 	return out.String()
 }
 
-// ReadConsumedBudget reads durable consumption counts for rootTaskID from dc-store,
-// deduplicating by (kind, request_id).
+// ReadConsumedBudget reads durable consumption counts and SpendNano totals for
+// rootTaskID from dc-store, deduplicating by (kind, request_id).
 func ReadConsumedBudget(ctx context.Context, client budgetEvidenceStore, rootTaskID string) (ConsumedBudget, error) {
 	totals := ConsumedBudget{
 		SeenSpawnRequests:  make(map[string]struct{}),
 		SeenVerifyRequests: make(map[string]struct{}),
+		SeenSpendRequests:  make(map[string]struct{}),
 	}
 	if client == nil {
 		return totals, nil
@@ -288,19 +331,51 @@ func ReadConsumedBudget(ctx context.Context, client budgetEvidenceStore, rootTas
 			if _, seen := totals.SeenSpawnRequests[rec.RequestID]; !seen {
 				totals.SeenSpawnRequests[rec.RequestID] = struct{}{}
 				totals.Spawns += delta
+				totals.SpendNano = saturatingAddUint64(totals.SpendNano, rec.SpendNano)
 			}
 		case "verification":
 			if _, seen := totals.SeenVerifyRequests[rec.RequestID]; !seen {
 				totals.SeenVerifyRequests[rec.RequestID] = struct{}{}
 				totals.Verifications += delta
+				totals.SpendNano = saturatingAddUint64(totals.SpendNano, rec.SpendNano)
+			}
+		case "spend":
+			if _, seen := totals.SeenSpendRequests[rec.RequestID]; !seen {
+				totals.SeenSpendRequests[rec.RequestID] = struct{}{}
+				totals.SpendNano = saturatingAddUint64(totals.SpendNano, rec.SpendNano)
 			}
 		}
 	}
 	return totals, nil
 }
 
+func saturatingAddUint64(a, b uint64) uint64 {
+	if ^uint64(0)-a < b {
+		return ^uint64(0)
+	}
+	return a + b
+}
+
+func exceedsUSDCeiling(consumed, estimated, ceiling uint64) bool {
+	if ceiling == 0 {
+		return false
+	}
+	if consumed > ceiling {
+		return true
+	}
+	if estimated > ceiling-consumed {
+		return true
+	}
+	return false
+}
+
 // RecordBudgetConsumption appends one durable consumption record to dc-store.
 func RecordBudgetConsumption(ctx context.Context, client budgetEvidenceStore, rootTaskID, kind, requestID string, now time.Time) error {
+	return RecordBudgetSpend(ctx, client, rootTaskID, kind, requestID, 0, now)
+}
+
+// RecordBudgetSpend appends one durable consumption and SpendNano record to dc-store.
+func RecordBudgetSpend(ctx context.Context, client budgetEvidenceStore, rootTaskID, kind, requestID string, spendNano uint64, now time.Time) error {
 	if client == nil {
 		return nil
 	}
@@ -310,6 +385,7 @@ func RecordBudgetConsumption(ctx context.Context, client budgetEvidenceStore, ro
 		Kind:         kind,
 		RequestID:    requestID,
 		Delta:        1,
+		SpendNano:    spendNano,
 		RecordedAtMs: uint64(max(0, now.UnixMilli())),
 	}
 	raw, err := json.Marshal(rec)
@@ -322,11 +398,12 @@ func RecordBudgetConsumption(ctx context.Context, client budgetEvidenceStore, ro
 	return nil
 }
 
-func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, rawEnvelope string) (string, error) {
+func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, rawEnvelope string, estimatedCostNano uint64) (string, error) {
 	r.mu.Lock()
 	keyOverride := r.budgetKey
 	requireBudget := r.requireBudget
 	nowFn := r.now
+	creditAuth := r.creditAuthorizer
 	r.mu.Unlock()
 	if nowFn == nil {
 		nowFn = time.Now
@@ -353,23 +430,62 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 	if err != nil {
 		return "", err
 	}
-	_, childToken, err := AttenuateBudgetEnvelopeAt(rawEnvelope, 1, key, nowMs)
-	if err != nil {
-		return "", err
-	}
-	if evStore, ok := r.client.(budgetEvidenceStore); ok {
-		consumed, err := ReadConsumedBudget(ctx, evStore, claims.RootTaskID)
+
+	var consumed ConsumedBudget
+	var already bool
+	evStore, hasStore := r.client.(budgetEvidenceStore)
+	if hasStore {
+		consumed, err = ReadConsumedBudget(ctx, evStore, claims.RootTaskID)
 		if err != nil {
 			return "", err
 		}
-		_, already := consumed.SeenSpawnRequests[requestID]
+		_, already = consumed.SeenSpawnRequests[requestID]
 		if (!already && consumed.Spawns >= claims.RemainingSpawns) || (already && consumed.Spawns > claims.RemainingSpawns) {
 			return "", fmt.Errorf("budget envelope spawn ceiling reached for task %q (%d of %d spawns consumed)", claims.RootTaskID, consumed.Spawns, claims.RemainingSpawns)
 		}
-		if !already {
-			if err := RecordBudgetConsumption(ctx, evStore, claims.RootTaskID, "spawn", requestID, now); err != nil {
-				return "", err
-			}
+	}
+
+	// Enforce USDCeilingNano fail-closed against durable SpendNano + estimated cost.
+	effectiveEstimated := estimatedCostNano
+	if already {
+		effectiveEstimated = 0
+	}
+	if claims.USDCeilingNano > 0 {
+		if (!already && consumed.SpendNano >= claims.USDCeilingNano) || exceedsUSDCeiling(consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano) {
+			return "", fmt.Errorf("budget envelope USD ceiling exceeded for task %q (consumed=%d, estimated=%d, ceiling=%d nano)", claims.RootTaskID, consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano)
+		}
+	}
+
+	// Fail-closed relay credit authorizer hook when configured.
+	if creditAuth != nil && !already {
+		authRes, authErr := creditAuth.AuthorizeSpend(ctx, RelayCreditAuthRequest{
+			RootTaskID:        claims.RootTaskID,
+			Kind:              "spawn",
+			RequestID:         requestID,
+			ConsumedSpendNano: consumed.SpendNano,
+			EstimatedCostNano: estimatedCostNano,
+			USDCeilingNano:    claims.USDCeilingNano,
+		})
+		if authErr != nil {
+			return "", fmt.Errorf("relay credit authorization failed: %w", authErr)
+		}
+		if !authRes.Allowed {
+			return "", fmt.Errorf("relay credit authorization denied (%s): %s", authRes.ReasonCode, authRes.Message)
+		}
+		if authRes.AuthorizedUSDCeilingNano > 0 && exceedsUSDCeiling(consumed.SpendNano, estimatedCostNano, authRes.AuthorizedUSDCeilingNano) {
+			return "", fmt.Errorf("relay authorized USD ceiling exceeded (consumed=%d, estimated=%d, authorized=%d nano)", consumed.SpendNano, estimatedCostNano, authRes.AuthorizedUSDCeilingNano)
+		}
+	}
+
+	spentForChild := saturatingAddUint64(consumed.SpendNano, effectiveEstimated)
+	_, childToken, err := AttenuateBudgetEnvelopeWithSpendAt(rawEnvelope, 1, spentForChild, key, nowMs)
+	if err != nil {
+		return "", err
+	}
+
+	if hasStore && !already {
+		if err := RecordBudgetSpend(ctx, evStore, claims.RootTaskID, "spawn", requestID, estimatedCostNano, now); err != nil {
+			return "", err
 		}
 	}
 	return childToken, nil
@@ -414,8 +530,48 @@ func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyT
 			Message: fmt.Sprintf("budget envelope verification ceiling reached for task %q (%d of %d verifications consumed)", claims.RootTaskID, consumed.Verifications, claims.RemainingVerifications),
 		}
 	}
+	effectiveEstimated := params.EstimatedCostNano
+	if already {
+		effectiveEstimated = 0
+	}
+	if claims.USDCeilingNano > 0 {
+		if (!already && consumed.SpendNano >= claims.USDCeilingNano) || exceedsUSDCeiling(consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano) {
+			return &store.WorkbenchError{
+				Code:    "budget_refused",
+				Message: fmt.Sprintf("budget envelope USD ceiling exceeded for task %q (consumed=%d, estimated=%d, ceiling=%d nano)", claims.RootTaskID, consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano),
+			}
+		}
+	}
+	if r.deps.CreditAuthorizer != nil && !already {
+		authRes, authErr := r.deps.CreditAuthorizer.AuthorizeSpend(ctx, RelayCreditAuthRequest{
+			RootTaskID:        claims.RootTaskID,
+			Kind:              "verification",
+			RequestID:         params.RequestID,
+			ConsumedSpendNano: consumed.SpendNano,
+			EstimatedCostNano: params.EstimatedCostNano,
+			USDCeilingNano:    claims.USDCeilingNano,
+		})
+		if authErr != nil {
+			return &store.WorkbenchError{
+				Code:    "budget_refused",
+				Message: fmt.Sprintf("relay credit authorization failed: %v", authErr),
+			}
+		}
+		if !authRes.Allowed {
+			return &store.WorkbenchError{
+				Code:    "budget_refused",
+				Message: fmt.Sprintf("relay credit authorization denied (%s): %s", authRes.ReasonCode, authRes.Message),
+			}
+		}
+		if authRes.AuthorizedUSDCeilingNano > 0 && exceedsUSDCeiling(consumed.SpendNano, params.EstimatedCostNano, authRes.AuthorizedUSDCeilingNano) {
+			return &store.WorkbenchError{
+				Code:    "budget_refused",
+				Message: fmt.Sprintf("relay authorized USD ceiling exceeded (consumed=%d, estimated=%d, authorized=%d nano)", consumed.SpendNano, params.EstimatedCostNano, authRes.AuthorizedUSDCeilingNano),
+			}
+		}
+	}
 	if !already {
-		if err := RecordBudgetConsumption(ctx, r.deps.Client, claims.RootTaskID, "verification", params.RequestID, now); err != nil {
+		if err := RecordBudgetSpend(ctx, r.deps.Client, claims.RootTaskID, "verification", params.RequestID, params.EstimatedCostNano, now); err != nil {
 			return &store.WorkbenchError{Code: "store_error", Message: err.Error()}
 		}
 	}

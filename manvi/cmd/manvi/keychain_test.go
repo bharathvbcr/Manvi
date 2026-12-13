@@ -167,10 +167,10 @@ func TestReportsNameTheKeychainAccountWithoutReadingTheKey(t *testing.T) {
 	_, f, _ := withKeychain(t, "main\nalt\n")
 	reg := newTestRegistry(t)
 	var prov, doc bytes.Buffer
-	if err := showProviders(&prov, reg); err != nil {
+	if err := showProviders(t.Context(), &prov, reg); err != nil {
 		t.Fatal(err)
 	}
-	if err := doctor(&doc, reg); err != nil {
+	if err := doctor(t.Context(), &doc, reg); err != nil {
 		t.Fatal(err)
 	}
 	for name, out := range map[string]string{"providers": prov.String(), "doctor": doc.String()} {

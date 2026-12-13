@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -300,4 +301,76 @@ func TestSetDynamicModeLifecycle(t *testing.T) {
 	if got := len(r.ActiveSchemas()); got != 3 {
 		t.Fatalf("ActiveSchemas count after re-enabling dynamic mode = %d, want 3", got)
 	}
+}
+
+func TestRegistrySchemaConcurrentReads(t *testing.T) {
+	r := NewRegistry(bus.New())
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+	rawSchema := `{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}`
+	if err := r.Register(Tool{
+		Schema: llm.ToolSchema{
+			Name:        "devcouncil_read_file",
+			Description: "read a file",
+			InputSchema: json.RawMessage(rawSchema),
+		},
+		ReadOnly:  true,
+		Batchable: true,
+		Handler:   noop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := r.Schema("does_not_exist"); ok {
+		t.Fatal("Schema(does_not_exist) returned ok=true, want false")
+	}
+
+	got, ok := r.Schema("devcouncil_read_file")
+	if !ok {
+		t.Fatal("Schema(devcouncil_read_file) returned ok=false, want true")
+	}
+	if got.Name != "devcouncil_read_file" || string(got.InputSchema) != rawSchema {
+		t.Fatalf("Schema(devcouncil_read_file) = %+v, want schema %s", got, rawSchema)
+	}
+
+	// Mutating the returned InputSchema slice must not affect the registry's copy.
+	got.InputSchema[0] = 'X'
+	again, ok := r.Schema("devcouncil_read_file")
+	if !ok || string(again.InputSchema) != rawSchema {
+		t.Fatalf("registry schema mutated through returned slice: got %q", string(again.InputSchema))
+	}
+
+	// Concurrent reads alongside concurrent registrations must be race-free.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 100 {
+				s, found := r.Schema("devcouncil_read_file")
+				if !found || string(s.InputSchema) != rawSchema {
+					t.Errorf("goroutine %d: unexpected schema %+v (found=%v)", id, s, found)
+					return
+				}
+				if _, missing := r.Schema("missing_tool"); missing {
+					t.Errorf("goroutine %d: missing_tool unexpectedly found", id)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			_ = r.Register(Tool{
+				Schema: llm.ToolSchema{
+					Name:        "extra_" + string(rune('a'+i)),
+					Description: "extra",
+					InputSchema: json.RawMessage(`{"type":"object"}`),
+				},
+				Handler: noop,
+			})
+		}
+	}()
+	wg.Wait()
 }

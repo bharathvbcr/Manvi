@@ -110,12 +110,12 @@ type ServeStatusResult struct {
 	Controller bool `json:"controller"`
 	// HasController reports whether any connection currently occupies the
 	// controller slot (whether active or draining).
-	HasController bool `json:"has_controller"`
+	HasController bool `json:"has_controller,omitempty"`
 	// ControllerState is "none", "active", or "draining".
-	ControllerState string `json:"controller_state"`
+	ControllerState string `json:"controller_state,omitempty"`
 	// WaitingClients is the number of non-controlling connections currently
 	// queued for handover.
-	WaitingClients int `json:"waiting_clients"`
+	WaitingClients int `json:"waiting_clients,omitempty"`
 	// Jobs are the managed jobs that have not ended, in id order. At most
 	// MaxManagedSessions.
 	Jobs []ServeJob `json:"jobs"`

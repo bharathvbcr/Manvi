@@ -16,6 +16,8 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 func startUnixTestProxy(t *testing.T, handler http.Handler) string {
@@ -176,7 +178,9 @@ func TestStreamReturnsCreditExhaustedOnHTTP402WithoutRetry(t *testing.T) {
 }
 
 func TestStreamFailsClosedWhenLedgerUnavailable(t *testing.T) {
+	var hits atomic.Int32
 	sock := startUnixTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"ledger_unavailable","message":"central ledger unreachable"}}`)
@@ -196,6 +200,9 @@ func TestStreamFailsClosedWhenLedgerUnavailable(t *testing.T) {
 	}
 	if unavail.Retryable() {
 		t.Fatal("LedgerUnavailableError must not be retryable")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("proxy hit count = %d, want 1 (no retries on 503 ledger_unavailable)", hits.Load())
 	}
 }
 
@@ -232,5 +239,236 @@ func TestRefusesRemoteURLAndMissingSocketOnLocalLaptop(t *testing.T) {
 	}
 	if err := CheckSocketAvailable(regularFile); err == nil || !strings.Contains(err.Error(), "not a Unix domain socket") {
 		t.Fatalf("CheckSocketAvailable(regularFile) = %v", err)
+	}
+}
+
+func TestAdapterSatisfiesMeteringInterfaces(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "p.sock")
+	adapter, err := New(sock, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var gated transport.AttemptGatedProvider = adapter
+	if !gated.AttemptGateSupported() {
+		t.Fatal("AttemptGateSupported() = false, want true")
+	}
+	var rejector budget.UnbilledRejector = adapter
+	for _, status := range []int{400, 401, 402, 403, 404, 413, 429, 503} {
+		if !rejector.RejectionUnbilled(status) {
+			t.Errorf("RejectionUnbilled(%d) = false, want true", status)
+		}
+	}
+	for _, status := range []int{500, 502, 504} {
+		if rejector.RejectionUnbilled(status) {
+			t.Errorf("RejectionUnbilled(%d) = true, want false", status)
+		}
+	}
+}
+
+func TestBudgetProviderRefundsUnbilledRejectionsAndRetains500(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		status           int
+		body             string
+		wantRefused      int64
+		wantRetainedAtts int64
+	}{
+		{"402_credit_exhausted", http.StatusPaymentRequired, `{"type":"error","error":{"type":"credit_exhausted","message":"cap reached"}}`, 1, 0},
+		{"429_rate_limited", http.StatusTooManyRequests, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`, 1, 0},
+		{"503_ledger_unavailable", http.StatusServiceUnavailable, `{"type":"error","error":{"type":"ledger_unavailable","message":"down"}}`, 1, 0},
+		{"500_internal_error", http.StatusInternalServerError, `{"type":"error","error":{"type":"api_error","message":"boom"}}`, 0, 1},
+		{"504_gateway_timeout", http.StatusGatewayTimeout, `{"type":"error","error":{"type":"timeout","message":"timeout"}}`, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := startUnixTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			adapter, err := New(sock, nil)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			ledger, err := budget.Open(context.Background(), t.TempDir()+"/ledger.json", 5_000_000_000)
+			if err != nil {
+				t.Fatalf("budget.Open: %v", err)
+			}
+			metered := &budget.Provider{Inner: adapter, Ledger: ledger}
+			_, err = metered.Stream(context.Background(), llm.Request{
+				Model:     DefaultModel,
+				MaxTokens: 128,
+				Messages:  []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+			})
+			if err == nil {
+				t.Fatal("expected Stream to fail")
+			}
+			snap, err := ledger.Snapshot(context.Background())
+			if err != nil {
+				t.Fatalf("Snapshot: %v", err)
+			}
+			if snap.RefusedAttempts != tc.wantRefused {
+				t.Fatalf("RefusedAttempts = %d, want %d", snap.RefusedAttempts, tc.wantRefused)
+			}
+			if snap.RetainedAttempts != tc.wantRetainedAtts {
+				t.Fatalf("RetainedAttempts = %d, want %d", snap.RetainedAttempts, tc.wantRetainedAtts)
+			}
+		})
+	}
+}
+
+func TestCachedPromptNormalizationAndBudgetSettlement(t *testing.T) {
+	sock := startUnixTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":50,"cache_read_input_tokens":900,"cache_creation_input_tokens":150,"output_tokens":0}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cached"}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+			``,
+		}, "\n"))
+	}))
+
+	adapter, err := New(sock, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ledger, err := budget.Open(context.Background(), t.TempDir()+"/ledger.json", 5_000_000_000)
+	if err != nil {
+		t.Fatalf("budget.Open: %v", err)
+	}
+	metered := &budget.Provider{Inner: adapter, Ledger: ledger}
+
+	stream, err := metered.Stream(context.Background(), llm.Request{
+		Model:     DefaultModel,
+		MaxTokens: 100,
+		Messages:  []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		if _, err := stream.Next(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	// Whole prompt = 50 uncached + 900 cache read + 150 cache write = 1100.
+	if resp.Usage.InputTokens != 1100 || resp.Usage.CacheReadTokens != 900 || resp.Usage.CacheWriteTokens != 150 || resp.Usage.OutputTokens != 20 {
+		t.Fatalf("usage = %+v, want InputTokens=1100 CacheRead=900 CacheWrite=150 Output=20", resp.Usage)
+	}
+	p, ok := adapter.PriceOf(DefaultModel)
+	if !ok {
+		t.Fatal("missing price")
+	}
+	wantCharge, err := p.Charge(resp.Usage)
+	if err != nil {
+		t.Fatalf("Prices.Charge: %v", err)
+	}
+	snap, err := ledger.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.Settled != 1 || snap.SpentNanoUSD != wantCharge {
+		t.Fatalf("Snapshot = (settled=%d, spent=%d), want (1, %d)", snap.Settled, snap.SpentNanoUSD, wantCharge)
+	}
+}
+
+func TestSSEStreamUsageSoFarAndMidStreamPartialBound(t *testing.T) {
+	// Before message_start arrives, UsageSoFar must report ok=false.
+	unstarted := newSSEStream(io.NopCloser(strings.NewReader("")), DefaultModel, 100)
+	if _, ok := unstarted.UsageSoFar(); ok {
+		t.Fatal("UsageSoFar before message_start = true, want false")
+	}
+
+	sock := startUnixTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":50,"cache_read_input_tokens":900,"cache_creation_input_tokens":150,"output_tokens":0}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			``,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`,
+			``,
+			``,
+		}, "\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+
+	adapter, err := New(sock, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ledger, err := budget.Open(context.Background(), t.TempDir()+"/ledger.json", 5_000_000_000)
+	if err != nil {
+		t.Fatalf("budget.Open: %v", err)
+	}
+	metered := &budget.Provider{Inner: adapter, Ledger: ledger}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const maxTokens = 100
+	stream, err := metered.Stream(ctx, llm.Request{
+		Model:     DefaultModel,
+		MaxTokens: maxTokens,
+		Messages:  []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	ch, err := stream.Next()
+	if err != nil || ch.Kind != llm.ChunkText || ch.Text != "partial" {
+		t.Fatalf("Next = (%+v, %v), want text chunk 'partial'", ch, err)
+	}
+
+	reporter, ok := stream.(budget.UsageReporter)
+	if !ok {
+		t.Fatalf("stream %T does not implement budget.UsageReporter", stream)
+	}
+	partial, ok := reporter.UsageSoFar()
+	if !ok {
+		t.Fatal("UsageSoFar after message_start = false, want true")
+	}
+	if partial.InputTokens != 1100 || partial.CacheReadTokens != 900 || partial.CacheWriteTokens != 150 {
+		t.Fatalf("UsageSoFar = %+v, want InputTokens=1100 CacheRead=900 CacheWrite=150", partial)
+	}
+
+	cancel()
+	_ = stream.Close()
+
+	p, _ := adapter.PriceOf(DefaultModel)
+	wantBound, err := p.Bound(partial, maxTokens)
+	if err != nil {
+		t.Fatalf("Prices.Bound: %v", err)
+	}
+	snap, err := ledger.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.RetainedAttempts != 1 || snap.RetainedNanoUSD != wantBound {
+		t.Fatalf("Retained = (%d attempts, %d nanoUSD), want (1, %d)", snap.RetainedAttempts, snap.RetainedNanoUSD, wantBound)
 	}
 }

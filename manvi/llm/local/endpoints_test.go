@@ -117,12 +117,13 @@ func TestAnEmbeddingModelIsNotOfferedAsSomethingToRun(t *testing.T) {
 	}
 }
 
-// TestAModelServedWithoutToolsIsRejectedWithItsReason keeps the two ways a
-// model can be unusable distinct. Both end a coding turn; they send the
-// operator to different places.
-func TestAModelServedWithoutToolsIsRejectedWithItsReason(t *testing.T) {
+// TestACompletionOnlyModelIsUsableWithTextFallback verifies that a chat model
+// reporting ["completion"] without native "tools" remains usable via text-tool
+// fallback, while non-completion models stay rejected with their reason.
+func TestACompletionOnlyModelIsUsableWithTextFallback(t *testing.T) {
 	srv := ollamaFleet(t, "0.32.13", map[string][]string{
 		"textonly:7b": {"completion"},
+		"rerank:1b":   {"rerank"},
 	})
 	servers := Scan(context.Background(), ScanOptions{
 		Endpoints: endpointsOf(srv.URL), Capabilities: true, Timeout: 10 * time.Second,
@@ -130,12 +131,33 @@ func TestAModelServedWithoutToolsIsRejectedWithItsReason(t *testing.T) {
 	if len(servers) != 1 {
 		t.Fatalf("found %d servers, want 1", len(servers))
 	}
-	if len(servers[0].Usable()) != 0 {
-		t.Fatal("a model served without tool support was offered for a coding turn")
+	usable := servers[0].Usable()
+	if len(usable) != 1 || usable[0].ID != "textonly:7b" {
+		t.Fatalf("usable = %+v, want only textonly:7b", usable)
 	}
-	_, why := SoleUsableModel(servers[0])
-	if !strings.Contains(why, "tool") {
-		t.Errorf("why = %q, want it to name tool support", why)
+	if !usable[0].TextToolFallbackOnly() {
+		t.Fatalf("TextToolFallbackOnly() = false for completion-only model: %+v", usable[0].Dimensions)
+	}
+	if usable[0].Why() != "" {
+		t.Errorf("Why() = %q, want empty for usable completion-only model", usable[0].Why())
+	}
+	model, why := SoleUsableModel(servers[0])
+	if model != "textonly:7b" || why != "" {
+		t.Fatalf("SoleUsableModel = %q (%q), want textonly:7b", model, why)
+	}
+	for _, m := range servers[0].Models {
+		if m.ID != "rerank:1b" {
+			continue
+		}
+		if m.Usable() {
+			t.Error("rerank:1b reported Usable() = true")
+		}
+		if m.Embedding() {
+			t.Error("rerank:1b reported Embedding() = true despite not declaring embedding")
+		}
+		if !strings.Contains(m.Why(), "completion") {
+			t.Errorf("Why() = %q, want non-completion reason", m.Why())
+		}
 	}
 }
 
@@ -444,7 +466,7 @@ func TestSoleUsableModelSaysWhenThereIsNothingToRun(t *testing.T) {
 
 	embeddingOnly := Server{BaseURL: "http://x/v1", Models: []ServedModel{{
 		ID:         "nomic-embed-text",
-		Dimensions: Dimensions{CapabilitiesKnown: true},
+		Dimensions: Dimensions{CapabilitiesKnown: true, SupportsEmbedding: true},
 	}}}
 	_, why := SoleUsableModel(embeddingOnly)
 	if !strings.Contains(why, "embedding") {

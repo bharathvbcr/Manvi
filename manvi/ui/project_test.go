@@ -249,7 +249,7 @@ func TestMalformedObservabilityRecordsProjectToAnError(t *testing.T) {
 		session.StepEnd, session.VerifyReport, session.PromptAssembled,
 		session.ToolActivated, session.ToolDeactivated,
 		session.ToolResultCompacted, session.ContextOverflow,
-		session.MalformedToolCall, session.DecodingCompensated,
+		session.MalformedToolCall, session.MalformedRecovery, session.DecodingCompensated,
 	} {
 		got := Project(session.Event{Seq: 3, Type: typ, Data: json.RawMessage(`{"nope":`)})
 		if len(got) != 1 || got[0].Kind != KindError {
@@ -418,5 +418,30 @@ func TestStepEndProjectsSettledChargeAndAttribution(t *testing.T) {
 	if ev.SettledCostNanoUSD != 77_750_000 || ev.PricingSource != "manvi_budget" ||
 		ev.WebSearchRequests != 2 || ev.TaskID != "task-42" || ev.UnpricedSteps != 0 {
 		t.Fatalf("projected step usage = %+v, want settled=77750000 source=manvi_budget searches=2 task=task-42", ev)
+	}
+}
+
+func TestProjectSuppressesHarnessAssistantPlaceholders(t *testing.T) {
+	placeholder := record(t, session.AssistantMessage, session.MessageData{
+		Origin: session.OriginHarness,
+		Message: llm.Message{
+			Role:    llm.RoleAssistant,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: "[malformed tool call: write_file]"}},
+		},
+	})
+	if got := Project(placeholder); len(got) != 0 {
+		t.Fatalf("harness assistant placeholder projected to %#v, want nil so transcripts do not duplicate malformed notices", got)
+	}
+
+	malformed := Project(record(t, session.MalformedToolCall, session.MalformedCallData{
+		ToolCallID: "c1", Tool: "write_file", Reason: "truncated json",
+	}))
+	if len(malformed) != 1 || malformed[0].Kind != KindDiagnostic {
+		t.Fatalf("MalformedToolCall projected to %#v, want single diagnostic", malformed)
+	}
+
+	bad := session.Event{Seq: 2, Type: session.AssistantMessage, Data: json.RawMessage(`{"origin":`)}
+	if got := Project(bad); len(got) != 1 || got[0].Kind != KindError {
+		t.Fatalf("corrupt AssistantMessage projected to %#v, want single KindError", got)
 	}
 }

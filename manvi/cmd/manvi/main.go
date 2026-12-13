@@ -512,14 +512,14 @@ func run(out, notes io.Writer, args []string) error {
 
 	switch args[0] {
 	case "doctor":
-		return doctorWithState(out, reg, stateRefusal)
+		return doctorWithState(context.Background(), out, reg, stateRefusal)
 	case "gusset-check":
 		return gussetCheck(out)
 	case "flags":
 		_, err := flagsCommand(out, reg, args[1:], surfaceShell)
 		return err
 	case "lease":
-		return lease(out, args[1:])
+		return lease(context.Background(), out, args[1:])
 	case "check":
 		return withGate(out, reg, args[1:], check)
 	case "allow":
@@ -532,9 +532,9 @@ func run(out, notes io.Writer, args []string) error {
 			return err
 		}
 		scrubber := newArmedScrubber(nil)
-		return callTool(out, os.Stderr, scrubber, pipeline, args[1:])
+		return callTool(context.Background(), out, os.Stderr, scrubber, pipeline, args[1:])
 	case "providers":
-		return showProviders(out, reg)
+		return showProviders(context.Background(), out, reg)
 	case "agents":
 		return showAgents(out, reg)
 	case "tiers":
@@ -556,7 +556,7 @@ func run(out, notes io.Writer, args []string) error {
 	case "tui":
 		return runTUI(reg, args[1:])
 	case "map":
-		return mapCommand(out, reg, args[1:])
+		return mapCommand(context.Background(), out, reg, args[1:])
 	case "probe":
 		return probe(context.Background(), out, reg, args[1:])
 	case "acp":

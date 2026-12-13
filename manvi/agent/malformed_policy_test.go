@@ -52,7 +52,7 @@ func assertStrictlyAlternatingRoles(t *testing.T, reqs []llm.Request) {
 // TestMalformedOnlyWithoutUsageBypassesNullResponse verifies that an
 // all-malformed response with zero usage tokens is not swallowed by
 // isNullResponse/retryNullResponse, logs session.MalformedToolCall on the first
-// attempt, and sends strictly alternating coalesced history on retry.
+// attempt, and sends strictly alternating user/assistant/user history on retry.
 func TestMalformedOnlyWithoutUsageBypassesNullResponse(t *testing.T) {
 	if isNullResponse(llm.Response{
 		Message:   llm.Message{Role: llm.RoleAssistant},
@@ -100,8 +100,11 @@ func TestMalformedOnlyWithoutUsageBypassesNullResponse(t *testing.T) {
 	if len(reqs) != 2 {
 		t.Fatalf("requests = %d, want 2", len(reqs))
 	}
-	if len(reqs[1].Messages) != 1 || reqs[1].Messages[0].Role != llm.RoleUser || len(reqs[1].Messages[0].Content) != 2 {
-		t.Fatalf("retry request should carry 1 coalesced user message with 2 blocks, got %+v", reqs[1].Messages)
+	if len(reqs[1].Messages) != 3 ||
+		reqs[1].Messages[0].Role != llm.RoleUser ||
+		reqs[1].Messages[1].Role != llm.RoleAssistant ||
+		reqs[1].Messages[2].Role != llm.RoleUser {
+		t.Fatalf("retry request should carry alternating user/assistant/user messages, got %+v", reqs[1].Messages)
 	}
 }
 

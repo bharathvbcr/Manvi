@@ -253,17 +253,17 @@ func TestStaticToolsPromptKeepsTheFlatRule(t *testing.T) {
 	}
 }
 
-// The shipped local defaults must be the optimized pair. This is the whole of
-// the token claim: a default that has to be turned on is not a default.
+// Local defaults keep the compact guidance router on while declaring the static
+// full tool set by default to avoid KV cache invalidation from tool-list mutation.
 func TestLocalDefaultsAreTheOptimizedPair(t *testing.T) {
 	reg := routerRegistry(t, nil)
-	if !dynamicToolsEnabled(reg, local.Name) {
-		t.Error("dynamic tools are off by default for local")
+	if dynamicToolsEnabled(reg, local.Name) {
+		t.Error("dynamic tools should be off by default for local to preserve KV cache stability")
 	}
 	if !guidanceRouterEnabled(reg, local.Name) {
 		t.Error("the guidance router is off by default for local")
 	}
-	// Dynamic tools now default on (minimal profile) for every provider,
+	// Hosted providers continue to default to dynamic (minimal profile),
 	// while the guidance router remains a local-only optimization.
 	if !dynamicToolsEnabled(reg, "anthropic") {
 		t.Error("dynamic tools (minimal profile) should default on for frontier providers")

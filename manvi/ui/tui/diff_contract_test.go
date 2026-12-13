@@ -356,3 +356,259 @@ func TestDiffContractDeleteAllowMultipleAndTranscriptBaseline(t *testing.T) {
 		t.Fatalf("TabDiffs missing explicit full-file write label for baseline-less write_file:\n%s", frame2)
 	}
 }
+
+func TestDiffContractSideBySideUnicodeWidthAndWrapping(t *testing.T) {
+	leftLong := "oldLongIdentifierAlphaBetaGammaDeltaEpsilonZetaEtaThetaIotaKappaLambda12345"
+	rightLong := "newLongIdentifierOneTwoThreeFourFiveSixSevenEightNineTenElevenTwelve67890"
+	ed := fileEdit{
+		Path:      "wide.go",
+		Tool:      "patch_file",
+		Added:     1,
+		Removed:   1,
+		StartLine: 10,
+		Before:    "ctxStart\n" + leftLong + "\nctxEnd\n",
+		After:     "ctxStart\n" + rightLong + "\nctxEnd\n",
+	}
+
+	const width = 110
+	// Display width of " │ " and " | " is 3, so colW must be (110 - 3) / 2 = 53 in both themes.
+	wantColW := (width - 3) / 2
+
+	asciiTh := unicodeDark()
+	asciiTh.Unicode = false
+
+	for _, tc := range []struct {
+		name string
+		th   Theme
+		sep  string
+	}{
+		{name: "unicode", th: unicodeDark(), sep: " │ "},
+		{name: "ascii", th: asciiTh, sep: " | "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := renderEditDiff(ed, tc.th, width, 0)
+			if len(lines) < 6 {
+				t.Fatalf("expected wrapped side-by-side rows, got %d", len(lines))
+			}
+
+			// Verify every row respects width.
+			for i, l := range lines {
+				if w := l.Width(); w > width {
+					t.Fatalf("row %d overflows width (%d > %d): %q", i, w, width, l.Text())
+				}
+			}
+
+			// Row 1 is the BEFORE │ AFTER header; separator must start at column wantColW.
+			hdr := lines[1].Text()
+			sepIdx := strings.Index(hdr, tc.sep)
+			if sepIdx < 0 {
+				t.Fatalf("header missing separator %q: %q", tc.sep, hdr)
+			}
+			if gotColW := render.StringWidth(hdr[:sepIdx]); gotColW != wantColW {
+				t.Fatalf("side-by-side colW = %d, want %d (header=%q)", gotColW, wantColW, hdr)
+			}
+
+			// Collect left and right column contents across body rows to verify:
+			// 1. Neither long token is truncated.
+			// 2. Context row after the wrapped pair stays aligned on the same row.
+			// 3. Deletion and addition styles persist across continuation rows.
+			var leftJoined, rightJoined strings.Builder
+			foundAlignedEnd := false
+			delContStyled := false
+			addContStyled := false
+			for _, l := range lines[2:] {
+				txt := l.Text()
+				parts := strings.SplitN(txt, tc.sep, 2)
+				if len(parts) != 2 {
+					t.Fatalf("body row missing separator %q: %q", tc.sep, txt)
+				}
+				leftPart, rightPart := parts[0], parts[1]
+				if got := render.StringWidth(leftPart); got != wantColW {
+					t.Fatalf("left column width = %d, want %d in %q", got, wantColW, txt)
+				}
+				if strings.Contains(leftPart, "ctxEnd") && strings.Contains(rightPart, "ctxEnd") {
+					foundAlignedEnd = true
+				}
+				leftJoined.WriteString(strings.TrimSpace(leftPart))
+				rightJoined.WriteString(strings.TrimSpace(rightPart))
+
+				// Continuation rows have blank gutters (leading spaces, no line number or sign).
+				if strings.HasPrefix(leftPart, "      ") && strings.TrimSpace(leftPart) != "" {
+					for _, sp := range l {
+						if strings.Contains(sp.Text, strings.TrimSpace(leftPart)) && sp.Style.Fg == tc.th.Danger {
+							delContStyled = true
+						}
+					}
+				}
+				if strings.HasPrefix(rightPart, "      ") && strings.TrimSpace(rightPart) != "" {
+					for _, sp := range l {
+						if strings.Contains(sp.Text, strings.TrimSpace(rightPart)) && sp.Style.Fg == tc.th.Success {
+							addContStyled = true
+						}
+					}
+				}
+			}
+
+			if !strings.Contains(leftJoined.String(), leftLong) {
+				t.Fatalf("left long token was truncated; left=%q", leftJoined.String())
+			}
+			if !strings.Contains(rightJoined.String(), rightLong) {
+				t.Fatalf("right long token was truncated; right=%q", rightJoined.String())
+			}
+			if !foundAlignedEnd {
+				t.Fatalf("trailing context row ctxEnd lost vertical alignment across panes")
+			}
+			if !delContStyled {
+				t.Fatalf("deletion continuation row did not preserve Danger color")
+			}
+			if !addContStyled {
+				t.Fatalf("addition continuation row did not preserve Success color")
+			}
+		})
+	}
+}
+
+func TestDiffContractMaxLinesCountsVisualRowsAndCapsEntryAndInspector(t *testing.T) {
+	th := unicodeDark()
+
+	// 1. Unified mode: 4 long lines that each wrap to multiple visual rows must stop at maxLines visual rows.
+	longLine := strings.Repeat("abcdefghij", 12) // 120 chars -> wraps to >= 4 visual rows at width 40
+	edWrap := fileEdit{
+		Path:   "wrap_cap.go",
+		Tool:   "write_file",
+		Before: "",
+		After:  strings.Join([]string{longLine, longLine, longLine, longLine}, "\n") + "\n",
+	}
+	const smallCap = 6
+	uLines := renderEditDiff(edWrap, th, 40, smallCap)
+	// Expected: 1 diff header + smallCap visual rows + 1 omitted summary row = smallCap + 2.
+	if len(uLines) != smallCap+2 {
+		t.Fatalf("unified visual-row cap: got %d rows, want %d", len(uLines), smallCap+2)
+	}
+	if !strings.Contains(uLines[len(uLines)-1].Text(), "more diff rows") {
+		t.Fatalf("unified visual-row cap missing omitted indicator, last row=%q", uLines[len(uLines)-1].Text())
+	}
+
+	// 2. Side-by-side mode: wrapped pairs must stop at maxLines visual rows.
+	edWideWrap := fileEdit{
+		Path:   "wide_cap.go",
+		Tool:   "patch_file",
+		Before: strings.Join([]string{"old1_" + longLine, "old2_" + longLine, "old3_" + longLine}, "\n") + "\n",
+		After:  strings.Join([]string{"new1_" + longLine, "new2_" + longLine, "new3_" + longLine}, "\n") + "\n",
+	}
+	sLines := renderEditDiff(edWideWrap, th, 110, smallCap)
+	// Expected: 1 diff header + 1 BEFORE|AFTER header + smallCap visual rows + 1 omitted summary row = smallCap + 3.
+	if len(sLines) != smallCap+3 {
+		t.Fatalf("side-by-side visual-row cap: got %d rows, want %d", len(sLines), smallCap+3)
+	}
+	if !strings.Contains(sLines[len(sLines)-1].Text(), "more diff rows") {
+		t.Fatalf("side-by-side visual-row cap missing omitted indicator, last row=%q", sLines[len(sLines)-1].Text())
+	}
+
+	// 3. Large 2500-line write_file capped in both Entry.build and Inspector.cachedDiffLines,
+	// while formatUnifiedDiffText exports all 2500 lines without truncation.
+	var big strings.Builder
+	for i := 1; i <= 2500; i++ {
+		big.WriteString("line content\n")
+	}
+	bigContent := big.String()
+
+	// Verify formatUnifiedDiffText is NOT capped by renderedMaxLines.
+	exported := formatUnifiedDiffText(fileEdit{
+		Path:   "big.txt",
+		Tool:   "write_file",
+		Before: "",
+		After:  bigContent,
+	})
+	if !strings.Contains(exported, "@@ -0,0 +1,2500 @@\n") {
+		t.Fatalf("formatUnifiedDiffText missing full hunk header for 2500-line write:\n%.200s", exported)
+	}
+	if got := strings.Count(exported, "\n+line content"); got != 2500 {
+		t.Fatalf("formatUnifiedDiffText exported %d lines, want 2500", got)
+	}
+
+	// Verify Entry.build caps the unfolded diff at renderedMaxLines.
+	s := NewScrollback()
+	argsJSON := `{"path":"big.txt","content":` + `"` + strings.ReplaceAll(bigContent, "\n", `\n`) + `"` + `}`
+	s.Append(ui.Event{
+		Kind:      ui.KindToolStart,
+		Tool:      "write_file",
+		Arguments: []byte(argsJSON),
+	})
+	s.Append(ui.Event{
+		Kind: ui.KindToolResult,
+		Tool: "write_file",
+		Text: "wrote big.txt",
+	})
+	s.selected = 1
+	if !s.ToggleFold() {
+		t.Fatal("ToggleFold returned false for large write_file result")
+	}
+	entryRows := s.rows(th, 80)
+	if len(entryRows) > renderedMaxLines+10 {
+		t.Fatalf("Entry.build rendered %d rows for 2500-line write, want <= %d", len(entryRows), renderedMaxLines+10)
+	}
+	foundOmitted := false
+	for _, r := range entryRows {
+		if strings.Contains(r.line.Text(), "more diff rows") {
+			foundOmitted = true
+			break
+		}
+	}
+	if !foundOmitted {
+		t.Fatalf("Entry.build missing omitted-row indicator for 2500-line write")
+	}
+
+	// Verify Inspector.cachedDiffLines caps the diff at renderedMaxLines.
+	ins := NewInspector()
+	eds := inspectorEditsOf(s.Entries())
+	if len(eds) != 1 {
+		t.Fatalf("expected 1 inspector edit, got %d", len(eds))
+	}
+	insLines := ins.cachedDiffLines(eds[0], th, 68)
+	if len(insLines) > renderedMaxLines+5 {
+		t.Fatalf("Inspector.cachedDiffLines rendered %d rows for 2500-line write, want <= %d", len(insLines), renderedMaxLines+5)
+	}
+	if !strings.Contains(insLines[len(insLines)-1].Text(), "more diff rows") {
+		t.Fatalf("Inspector.cachedDiffLines missing omitted-row indicator, last row=%q", insLines[len(insLines)-1].Text())
+	}
+}
+
+func TestDiffContractUnifiedMinWidthAndEmptyExport(t *testing.T) {
+	th := unicodeDark()
+
+	// Empty ops in formatUnifiedDiffText must not panic and must emit no hunk header.
+	emptyDiff := formatUnifiedDiffText(fileEdit{Path: "empty.txt", Tool: "patch_file", Before: "", After: ""})
+	if strings.Contains(emptyDiff, "@@") {
+		t.Fatalf("expected no hunk header for empty ops, got:\n%s", emptyDiff)
+	}
+
+	// Minimum width clamping (width < 20 clamps to 20) must never loop or overflow width 20.
+	ed := fileEdit{
+		Path:   "tiny.go",
+		Tool:   "write_file",
+		Before: "",
+		After:  "abcdefghijklmnopqrstuvwxyz0123456789\n",
+	}
+	lines := renderEditDiff(ed, th, 10, 0)
+	if len(lines) < 3 {
+		t.Fatalf("expected wrapped rows at clamped width 20, got %d", len(lines))
+	}
+	for i, l := range lines {
+		if w := l.Width(); w > 20 {
+			t.Fatalf("row %d overflows clamped width 20 (%d > 20): %q", i, w, l.Text())
+		}
+	}
+	// Continuation rows of an addition must retain Success color.
+	addContStyled := false
+	for _, l := range lines[2:] {
+		for _, sp := range l {
+			if strings.TrimSpace(sp.Text) != "" && sp.Style.Fg == th.Success {
+				addContStyled = true
+			}
+		}
+	}
+	if !addContStyled {
+		t.Fatalf("unified addition continuation row did not preserve Success color")
+	}
+}

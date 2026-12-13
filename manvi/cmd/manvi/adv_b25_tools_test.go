@@ -229,7 +229,7 @@ func TestAdvB25ToolsMalformedListsNeverRunAnyTool(t *testing.T) {
 		} {
 			var ran []string
 			var out, notes bytes.Buffer
-			err := callTool(&out, &notes, nil, advPipeline(t, readOnly, &ran), args)
+			err := callTool(t.Context(), &out, &notes, nil, advPipeline(t, readOnly, &ran), args)
 			if err == nil {
 				t.Errorf("readOnly=%v %q: accepted", readOnly, args)
 			}
@@ -244,7 +244,7 @@ func TestAdvB25ToolsMalformedListsNeverRunAnyTool(t *testing.T) {
 func TestAdvB25ToolsPayloadMustBeAnObject(t *testing.T) {
 	for _, payload := range []string{"[]", "null", "[1]", "\"s\"", "123", "true"} {
 		var ran []string
-		err := callTool(&bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), []string{"t", "--json", payload})
+		err := callTool(t.Context(), &bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), []string{"t", "--json", payload})
 		if err == nil || len(ran) != 0 {
 			t.Errorf("--json %q: err=%v, the write-class tool ran with %q", payload, err, ran)
 		}
@@ -254,7 +254,7 @@ func TestAdvB25ToolsPayloadMustBeAnObject(t *testing.T) {
 func TestAdvB25ToolsPayloadMustBeValidUTF8(t *testing.T) {
 	for _, payload := range []string{"{\"a\":\"\xff\xfe\"}", "{\"a\":\"\xc0\xaf\"}", "{\"\xed\xa0\x80\":1}"} {
 		var ran []string
-		err := callTool(&bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), []string{"t", "--json", payload})
+		err := callTool(t.Context(), &bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), []string{"t", "--json", payload})
 		if err == nil || len(ran) != 0 {
 			t.Errorf("invalid UTF-8 payload %q: err=%v, the tool ran with %q", payload, err, ran)
 		}
@@ -270,7 +270,7 @@ func TestAdvB25ToolsPayloadMustBeValidUTF8(t *testing.T) {
 func TestAdvB25ToolsHugePayloadIsRefusedAndNotEchoed(t *testing.T) {
 	big := "{\"a\":\"" + strings.Repeat("x", 10<<20)
 	var ran []string
-	err := callTool(&bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), []string{"t", "--json", big})
+	err := callTool(t.Context(), &bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), []string{"t", "--json", big})
 	if err == nil || len(ran) != 0 {
 		t.Fatalf("10 MB truncated payload: err=%v, ran %d times", err, len(ran))
 	}
@@ -282,7 +282,7 @@ func TestAdvB25ToolsHugePayloadIsRefusedAndNotEchoed(t *testing.T) {
 func TestAdvB25ToolsInvalidPayloadIsNotEchoedInFull(t *testing.T) {
 	var ran []string
 	bad := strings.Repeat("x", 10<<20)
-	err := callTool(&bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), []string{"t", "--json", bad})
+	err := callTool(t.Context(), &bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), []string{"t", "--json", bad})
 	if err == nil {
 		t.Fatal("garbage payload accepted")
 	}
@@ -299,7 +299,7 @@ func TestAdvB25ToolsAcceptedFormsRunOnce(t *testing.T) {
 		{"t", "--json", `{"a":"\u0000"}`},
 	} {
 		var ran []string
-		if err := callTool(&bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), args); err != nil || len(ran) != 1 {
+		if err := callTool(t.Context(), &bytes.Buffer{}, &bytes.Buffer{}, nil, advPipeline(t, false, &ran), args); err != nil || len(ran) != 1 {
 			t.Errorf("%q: err=%v ran=%d", args, err, len(ran))
 		}
 	}

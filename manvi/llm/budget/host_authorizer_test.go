@@ -231,3 +231,60 @@ func TestHostAuthorizerRetainsOnEarlyClose(t *testing.T) {
 		t.Fatal("expected budget.retain RPC on early stream close")
 	}
 }
+
+func TestHostAuthorizerWireTokenUsageReasoningAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		provider   string
+		wantOutput int64
+	}{
+		{"anthropic", 300},
+		{"bedrock", 300},
+		{"labs-vm", 300},
+		{"BEDROCK", 300},
+		{"Labs-VM", 300},
+		{"xai", 420},
+		{"gemini", 420},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			var gotOutput int64
+			var gotReasoning int64
+			auth := budget.NewHostAuthorizer(func(ctx context.Context, op string, params any, result any) error {
+				raw, err := json.Marshal(params)
+				if err != nil {
+					return err
+				}
+				var payload struct {
+					Usage struct {
+						Output    int64 `json:"output"`
+						Reasoning int64 `json:"reasoning"`
+					} `json:"usage"`
+				}
+				if err := json.Unmarshal(raw, &payload); err != nil {
+					return err
+				}
+				gotOutput = payload.Usage.Output
+				gotReasoning = payload.Usage.Reasoning
+				return json.Unmarshal([]byte(`{"cost_nano_usd":1000}`), result)
+			}, time.Second)
+
+			_, err := auth.Settle(context.Background(), budget.SettleRequest{
+				AttemptID: 1,
+				Provider:  tc.provider,
+				Model:     "test-model",
+				Usage: llm.Usage{
+					InputTokens:     500,
+					OutputTokens:    300,
+					ReasoningTokens: 120,
+				},
+				ChargeNanoUSD: -1,
+			})
+			if err != nil {
+				t.Fatalf("Settle(%s): %v", tc.provider, err)
+			}
+			if gotOutput != tc.wantOutput || gotReasoning != 120 {
+				t.Fatalf("wire usage for %q = (output=%d, reasoning=%d), want (%d, 120)",
+					tc.provider, gotOutput, gotReasoning, tc.wantOutput)
+			}
+		})
+	}
+}

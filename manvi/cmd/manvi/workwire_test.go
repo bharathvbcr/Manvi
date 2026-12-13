@@ -101,16 +101,16 @@ func e2eOffered(req e2eRequest) map[string]bool {
 // manvi run, as the shipped binary: a real process against a scripted model
 // server. The tool schemas on a request are what the model was offered.
 //
-// Three runs, because the local provider's default profile is dynamic: it opens
-// with the core tools and the board tools are Extended, so they are discoverable
-// (devcouncil_search_tools) but not on the first request. With dynamic loading
-// off the whole surface is offered, and that is the run that proves the binary's
-// Registry was built with the board bound. --chat-only offers nothing.
+// Three runs: by default the local provider offers the static full tool surface,
+// proving the binary's Registry was built with the board bound. With
+// MANVI_LLM_LOCAL_DYNAMIC_TOOLS=true it opens with the core tools and the board
+// tools are Extended, so they are discoverable (devcouncil_search_tools) but
+// not on the first request. --chat-only offers nothing.
 func TestHeadlessRunOffersTheWorkToolsAndChatOnlyOffersNone(t *testing.T) {
 	stop := func(int) (map[string]any, string) { return map[string]any{"content": "ok"}, "stop" }
 
 	full := &e2eModel{reply: stop}
-	if out, status := e2eRun(t, e2eRepo(t), full.start(t), "say ok", "MANVI_LLM_LOCAL_DYNAMIC_TOOLS=false"); status != 0 {
+	if out, status := e2eRun(t, e2eRepo(t), full.start(t), "say ok"); status != 0 {
 		t.Fatalf("a turn that completed exited %d\n%s", status, out)
 	}
 	if len(full.seen()) == 0 {
@@ -126,14 +126,14 @@ func TestHeadlessRunOffersTheWorkToolsAndChatOnlyOffersNone(t *testing.T) {
 		}
 	}
 
-	// The default dynamic profile: not on the first request, found by search.
+	// Opt-in dynamic profile: not on the first request, found by search.
 	dynamic := &e2eModel{reply: func(turn int) (map[string]any, string) {
 		if turn == 1 {
 			return toolCall("devcouncil_search_tools", map[string]any{"query": "work_create_item"})
 		}
 		return map[string]any{"content": "ok"}, "stop"
 	}}
-	if out, status := e2eRun(t, e2eRepo(t), dynamic.start(t), "find the board tool"); status != 0 {
+	if out, status := e2eRun(t, e2eRepo(t), dynamic.start(t), "find the board tool", "MANVI_LLM_LOCAL_DYNAMIC_TOOLS=true"); status != 0 {
 		t.Fatalf("a dynamic turn exited %d\n%s", status, out)
 	}
 	seen := dynamic.seen()

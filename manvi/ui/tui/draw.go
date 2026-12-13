@@ -46,8 +46,14 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		a.drawEmpty(b, full)
 	}
 
+	if w >= inspectorMinWidth {
+		if v := a.Current(); v != nil && v.Inspector != nil && v.Inspector.modal {
+			v.Inspector.modal = false
+		}
+	}
 	if a.inspectorModalOpen() {
 		a.drawInspectorModal(b, full)
+		caret = render.Rect{}
 	}
 	if a.mode == ModeSession {
 		if v := a.Current(); v != nil {
@@ -154,6 +160,7 @@ func (a *App) drawApprovalModal(b *render.Buffer, area render.Rect, v *AgentView
 		card.bodyRect = render.Rect{}
 		card.optionRows = card.optionRows[:0]
 		card.reasonRect = render.Rect{}
+		card.reason.ResetViewport()
 		card.controlsClipped = true
 		card.subjectEndPainted = false
 		card.leave()
@@ -173,6 +180,7 @@ func (a *App) drawApprovalModal(b *render.Buffer, area render.Rect, v *AgentView
 		card.bodyRect = render.Rect{}
 		card.optionRows = card.optionRows[:0]
 		card.reasonRect = render.Rect{}
+		card.reason.ResetViewport()
 		card.controlsClipped = true
 		card.subjectEndPainted = false
 		card.leave()

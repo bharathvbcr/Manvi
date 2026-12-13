@@ -169,12 +169,18 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 		t.Fatalf("Diffs tab did not render synthesized edit diff:\n%s", diffFrame)
 	}
 
-	// On narrow terminals (28..115 cols) the Inspector renders as a centered
-	// modal overlay instead of splitting the transcript.
+	// Shrinking below inspectorMinWidth hides the side-by-side drawer without
+	// auto-opening the modal overlay.
 	a.Dispatch(ActionResize{W: 80, H: 24})
 	narrow := drawAt(a, 80, 24)
+	if !a.overlayRect.Empty() || !a.Current().Inspector.rect.Empty() {
+		t.Fatalf("shrinking from 160 to 80 cols must not auto-open modal, overlay=%+v rect=%+v", a.overlayRect, a.Current().Inspector.rect)
+	}
+	// Explicitly pressing Ctrl+B at 80 columns opens the centered modal overlay.
+	key(a, "ctrl+b")
+	narrow = drawAt(a, 80, 24)
 	if a.overlayRect.Empty() || a.Current().Inspector.rect.Empty() {
-		t.Fatalf("inspector should render as modal overlay on 80-col terminal, overlay=%+v rect=%+v", a.overlayRect, a.Current().Inspector.rect)
+		t.Fatalf("explicit ctrl+b should render modal overlay on 80-col terminal, overlay=%+v rect=%+v", a.overlayRect, a.Current().Inspector.rect)
 	}
 	// Below 28 columns it cannot fit even as a modal overlay.
 	a.Dispatch(ActionResize{W: 24, H: 24})
@@ -787,5 +793,204 @@ func TestInspectorLiveThinkScrollPausesAndResumesFollow(t *testing.T) {
 	ins.StepThought(0, 1)
 	if !ins.followThink {
 		t.Fatal("StepThought should re-enable followThink")
+	}
+}
+
+func TestInspectorLiveThinkSingleRowScrollAndStepBackToLatest(t *testing.T) {
+	a, _ := newTestApp()
+	var step1 strings.Builder
+	for i := 1; i <= 30; i++ {
+		step1.WriteString("step1-line-" + itoa(i) + "\n")
+	}
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindReasoning, Text: step1.String(),
+	}})
+	// Settle step 1 with a tool call so a second reasoning step starts.
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolStart, Tool: "read_file", Arguments: []byte(`{"path":"a.go"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, Tool: "read_file", Text: "ok",
+	}})
+
+	var step2 strings.Builder
+	for i := 1; i <= 40; i++ {
+		step2.WriteString("step2-line-" + itoa(i) + "\n")
+	}
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindReasoning, Text: step2.String(),
+	}})
+
+	ins := a.Current().Inspector
+	ins.Toggle()
+	ins.SetTab(TabThink)
+	drawAt(a, 160, 20)
+
+	wantMax := ins.thinkMaxScroll
+	if wantMax <= 1 {
+		t.Fatalf("expected scrollable live think body, thinkMaxScroll=%d", wantMax)
+	}
+	if !ins.followThink || ins.scroll != wantMax {
+		t.Fatalf("expected follow at bottom %d, got scroll=%d follow=%v", wantMax, ins.scroll, ins.followThink)
+	}
+
+	// Scrolling down past the bottom must clamp at thinkMaxScroll so a single
+	// upward row immediately moves up by 1 row from the bottom.
+	ins.ScrollBy(5)
+	if ins.scroll != wantMax || !ins.followThink {
+		t.Fatalf("downward scroll at bottom should clamp at %d and stay following, got scroll=%d follow=%v", wantMax, ins.scroll, ins.followThink)
+	}
+	ins.ScrollBy(-1)
+	if ins.followThink || ins.scroll != wantMax-1 {
+		t.Fatalf("single upward scroll should pause follow at %d, got scroll=%d follow=%v", wantMax-1, ins.scroll, ins.followThink)
+	}
+
+	// Stream more live reasoning lines across redraws: offset stays pinned.
+	for i := 41; i <= 45; i++ {
+		a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+			Kind: ui.KindReasoning, Text: "step2-line-" + itoa(i) + "\n",
+		}})
+		drawAt(a, 160, 20)
+		if ins.scroll != wantMax-1 || ins.followThink {
+			t.Fatalf("delta %d snapped scroll: got scroll=%d follow=%v, want scroll=%d follow=false", i, ins.scroll, ins.followThink, wantMax-1)
+		}
+	}
+
+	// Step to older thought: displays from top (scroll == 0) without follow.
+	ins.StepThought(-1, 2)
+	if ins.thoughtIdx != 0 || ins.scroll != 0 || ins.followThink {
+		t.Fatalf("expected older thought at top, got idx=%d scroll=%d follow=%v", ins.thoughtIdx, ins.scroll, ins.followThink)
+	}
+	frame := rectString(drawAt(a, 160, 20), ins.rect)
+	if !strings.Contains(frame, "step1-line-1") {
+		t.Fatalf("older thought did not start at top:\n%s", frame)
+	}
+
+	// Step back to latest live thought: restores bottom following cleanly.
+	ins.StepThought(1, 2)
+	if ins.thoughtIdx != -1 || !ins.followThink {
+		t.Fatalf("expected return to latest thought with followThink=true, got idx=%d follow=%v", ins.thoughtIdx, ins.followThink)
+	}
+	frame = rectString(drawAt(a, 160, 20), ins.rect)
+	if !strings.Contains(frame, "step2-line-45") {
+		t.Fatalf("stepping back to latest live thought did not resume bottom follow:\n%s", frame)
+	}
+}
+
+func TestNarrowInspectorModalOpenDismissResizeAndApprovalPrecedence(t *testing.T) {
+	a, _ := newTestApp()
+	a.adaptiveWork = true
+	a.Dispatch(ActionResize{W: 160, H: 24})
+	v := a.AddSession("S2", "wide-session")
+	if !v.Inspector.Open || v.Inspector.modal {
+		t.Fatalf("AddSession at 160 cols: open=%v modal=%v, want open=true modal=false", v.Inspector.Open, v.Inspector.modal)
+	}
+	a.Dispatch(ActionTurnStarted{SessionID: "S2"})
+	a.Dispatch(ActionEvent{
+		SessionID: "S2",
+		Event:     ui.Event{Kind: ui.KindReasoning, Text: strings.Repeat("line\n", 15) + "narrow-live-thought"},
+	})
+
+	// 1. Shrinking from 160 -> 80 hides drawer without auto-opening modal and
+	// renders liveThoughtPreview() above the working row.
+	a.Dispatch(ActionResize{W: 80, H: 24})
+	buf := drawAt(a, 80, 24)
+	frame := bufferString(buf)
+	if v.Inspector.modal || !a.overlayRect.Empty() || !v.Inspector.rect.Empty() {
+		t.Fatalf("resize 160->80 must not auto-open modal: modal=%v overlay=%+v ins=%+v", v.Inspector.modal, a.overlayRect, v.Inspector.rect)
+	}
+	if !strings.Contains(frame, "narrow-live-thought") {
+		t.Fatalf("resize 160->80 missing compact liveThoughtPreview:\n%s", frame)
+	}
+
+	// 2. Explicit Ctrl+B at 80 cols opens centered modal and sets v.Focus = CtxInspector.
+	key(a, "ctrl+b")
+	if !v.Inspector.Open || !v.Inspector.modal || v.Focus != CtxInspector {
+		t.Fatalf("ctrl+b at 80 cols: open=%v modal=%v focus=%v, want true/true/CtxInspector", v.Inspector.Open, v.Inspector.modal, v.Focus)
+	}
+	buf = drawAt(a, 80, 24)
+	if a.overlayRect.Empty() || v.Inspector.rect.Empty() || v.Focus != CtxInspector {
+		t.Fatalf("modal draw failed or clobbered focus: overlay=%+v ins=%+v focus=%v", a.overlayRect, v.Inspector.rect, v.Focus)
+	}
+
+	// Wheel inside Inspector.rect scrolls modal; wheel outside is ignored.
+	beforeScroll := v.Inspector.scroll
+	a.Dispatch(ActionScroll{X: 0, Y: 0, Delta: -3})
+	if v.Inspector.scroll != beforeScroll {
+		t.Fatalf("wheel outside modal scrolled inspector from %d to %d", beforeScroll, v.Inspector.scroll)
+	}
+	a.Dispatch(ActionScroll{X: v.Inspector.rect.X + 2, Y: v.Inspector.rect.Y + 3, Delta: -3})
+	if v.Inspector.scroll == beforeScroll {
+		t.Fatalf("wheel inside modal Inspector.rect did not scroll (still %d)", v.Inspector.scroll)
+	}
+
+	// Copy with 'y' emits EffectCopy.
+	effs := a.Dispatch(ActionRune{Runes: []rune{'y'}})
+	var copied bool
+	for _, e := range effs {
+		if c, ok := e.(EffectCopy); ok && strings.Contains(c.Text, "narrow-live-thought") {
+			copied = true
+		}
+	}
+	if !copied {
+		t.Fatalf("'y' in modal Inspector did not emit EffectCopy, got %#v", effs)
+	}
+
+	// 3. Blocking approval card takes visual and input precedence over open modal.
+	reply := make(chan ui.Decision, 1)
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S2",
+		Request:   ui.Request{ID: "req-1", Rule: "exec.write", Reason: "allow write?"},
+		Reply:     reply,
+	})
+	if a.inspectorModalOpen() {
+		t.Fatal("inspectorModalOpen must be false while an approval card is active")
+	}
+	if a.Context() != CtxApproval {
+		t.Fatalf("approval must take precedence over modal: context=%v, want CtxApproval", a.Context())
+	}
+	approvalBuf := drawAt(a, 80, 24)
+	if !a.overlayRect.Empty() || !v.Inspector.rect.Empty() {
+		t.Fatalf("modal Inspector painted over blocking approval card: overlay=%+v ins=%+v", a.overlayRect, v.Inspector.rect)
+	}
+	if !strings.Contains(bufferString(approvalBuf), "allow write?") {
+		t.Fatalf("approval card not visible over modal:\n%s", bufferString(approvalBuf))
+	}
+	// Retire approval and verify modal can be dismissed by Esc, Ctrl+B, and outside click.
+	v.PopApproval()
+	key(a, "esc")
+	if v.Inspector.Open || v.Inspector.modal || v.Focus != CtxPrompt {
+		t.Fatalf("Esc did not dismiss modal and restore CtxPrompt: open=%v modal=%v focus=%v", v.Inspector.Open, v.Inspector.modal, v.Focus)
+	}
+
+	// Re-open via /inspector and dismiss via outside click.
+	a.runCommand("inspector", "")
+	if !v.Inspector.Open || !v.Inspector.modal || v.Focus != CtxInspector {
+		t.Fatalf("/inspector at 80 cols failed: open=%v modal=%v focus=%v", v.Inspector.Open, v.Inspector.modal, v.Focus)
+	}
+	_ = drawAt(a, 80, 24)
+	a.Dispatch(ActionClick{X: 0, Y: 0, Button: 1})
+	if v.Inspector.Open || v.Inspector.modal || v.Focus != CtxPrompt {
+		t.Fatalf("outside click did not dismiss modal: open=%v modal=%v focus=%v", v.Inspector.Open, v.Inspector.modal, v.Focus)
+	}
+
+	// Re-open modal at 80 cols, widen to 120 cols (clears modal, transitions to
+	// drawer), then shrink back to 80 cols (hides drawer without popping modal).
+	key(a, "ctrl+b")
+	if !v.Inspector.modal {
+		t.Fatal("expected modal open at 80 cols")
+	}
+	a.Dispatch(ActionResize{W: 120, H: 24})
+	if v.Inspector.modal || !v.Inspector.Open {
+		t.Fatalf("widening to 120 cols should clear modal and keep drawer open: open=%v modal=%v", v.Inspector.Open, v.Inspector.modal)
+	}
+	_ = drawAt(a, 120, 24)
+	if v.Inspector.rect.Empty() || !a.overlayRect.Empty() {
+		t.Fatalf("expected side-by-side drawer at 120 cols: ins=%+v overlay=%+v", v.Inspector.rect, a.overlayRect)
+	}
+	a.Dispatch(ActionResize{W: 80, H: 24})
+	_ = drawAt(a, 80, 24)
+	if v.Inspector.modal || !a.overlayRect.Empty() || !v.Inspector.rect.Empty() {
+		t.Fatalf("shrinking back 120->80 must not re-open modal: modal=%v overlay=%+v ins=%+v", v.Inspector.modal, a.overlayRect, v.Inspector.rect)
 	}
 }

@@ -138,7 +138,7 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 				cap.running = true
 				cap.runningLabel = doingPhrase(ev)
 			}
-			cap.countTool(ev, e.result != nil && !e.result.Event.IsError)
+			cap.countTool(e, e.result != nil && !e.result.Event.IsError)
 		case ui.KindToolResult:
 			// Unpaired tool result (no paired ToolStart).
 			if e.call == nil && !e.under {
@@ -152,26 +152,17 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 	return cap
 }
 
-func (c *workCapsule) countTool(ev ui.Event, succeeded bool) {
-	name := strings.TrimPrefix(ev.Tool, toolPrefix)
+func (c *workCapsule) countTool(e *Entry, succeeded bool) {
+	name := strings.TrimPrefix(e.Event.Tool, toolPrefix)
 	switch name {
 	case "read_file", "list_dir", "get_diff", "graph_context":
 		c.reads++
 	case "patch_file", "write_file", "delete_file":
 		c.edits++
 		if succeeded {
-			fields := callArgs(ev)
-			switch name {
-			case "patch_file":
-				if a, r, ok := editSize(fields); ok {
-					c.added += a
-					c.removed += r
-				}
-			case "write_file":
-				if content, _ := fields["content"].(string); content != "" {
-					c.added += strings.Count(strings.TrimRight(content, "\n"), "\n") + 1
-				}
-			}
+			added, removed := e.editStats(name)
+			c.added += added
+			c.removed += removed
 		}
 	case "exec_command":
 		c.runs++

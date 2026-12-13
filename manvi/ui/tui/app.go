@@ -114,6 +114,7 @@ type App struct {
 	// whether the run may be described as strict.
 	pending map[string][]ui.Event
 	dropped map[string]int
+	closed  map[string]bool
 }
 
 // Doublepress is the window for confirmations and the double-Escape binding.
@@ -206,6 +207,13 @@ func (a *App) setActive(idx int) {
 
 // showSession makes idx the session on screen.
 func (a *App) showSession(idx int) {
+	if idx < 0 || idx >= len(a.views) {
+		return
+	}
+	if a.views[idx].Closing() {
+		a.setNotice("session "+a.views[idx].Title+" is closing", StatusInfo)
+		return
+	}
 	a.setActive(idx)
 	a.mode = ModeSession
 }
@@ -220,6 +228,7 @@ func (a *App) leaveCurrent() {
 
 // AddSession registers a session and makes it active.
 func (a *App) AddSession(id, title string) *AgentView {
+	delete(a.closed, id)
 	v := NewAgentView(id, title)
 	if a.adaptiveWork {
 		v.Scroll.StackWork = true
@@ -241,7 +250,7 @@ const maxHeld = 512
 
 // hold buffers an event for a session that does not exist yet.
 func (a *App) hold(id string, e ui.Event) {
-	if id == "" {
+	if id == "" || a.closed[id] {
 		return
 	}
 	if a.pending == nil {
@@ -293,13 +302,14 @@ func (a *App) syncCounts() {
 
 // inspectorModalOpen reports whether the Inspector should render and handle
 // input as a centered modal overlay (below inspectorMinWidth, down to
-// inspectorModalMinWidth). A blocking approval card or an overlay outranks it.
+// inspectorModalMinWidth). Modal mode is only entered on explicit operator
+// request (never on resize), and a blocking approval card or overlay outranks it.
 func (a *App) inspectorModalOpen() bool {
 	if a.mode != ModeSession || a.overlay != nil {
 		return false
 	}
 	v := a.Current()
-	if v == nil || v.Inspector == nil || !v.Inspector.Open || v.activeCard() != nil {
+	if v == nil || v.Inspector == nil || !v.Inspector.Open || !v.Inspector.modal || v.activeCard() != nil {
 		return false
 	}
 	return a.width >= inspectorModalMinWidth && a.width < inspectorMinWidth
@@ -314,6 +324,28 @@ func (a *App) toggleInspector() {
 	if v == nil || v.Inspector == nil {
 		return
 	}
+	if a.width > 0 && a.width < inspectorMinWidth {
+		if v.Inspector.Open && v.Inspector.modal {
+			v.Inspector.Open = false
+			v.Inspector.modal = false
+			if v.Focus == CtxInspector {
+				v.Focus = CtxPrompt
+			}
+			a.setNotice("inspector closed", StatusInfo)
+			return
+		}
+		if a.width < inspectorModalMinWidth {
+			a.setNotice("terminal too narrow for inspector (need >= "+itoa(inspectorModalMinWidth)+" cols)", StatusWarn)
+			return
+		}
+		v.Inspector.Open = true
+		v.Inspector.modal = true
+		v.Inspector.scroll = 0
+		v.Inspector.followThink = true
+		v.Focus = CtxInspector
+		a.setNotice("inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
+		return
+	}
 	if v.Inspector.Open {
 		v.Inspector.Toggle()
 		if v.Focus == CtxInspector {
@@ -322,16 +354,9 @@ func (a *App) toggleInspector() {
 		a.setNotice("inspector closed", StatusInfo)
 		return
 	}
-	if a.width > 0 && a.width < inspectorModalMinWidth {
-		a.setNotice("terminal too narrow for inspector (need >= "+itoa(inspectorModalMinWidth)+" cols)", StatusWarn)
-		return
-	}
 	v.Inspector.Toggle()
-	if a.width >= inspectorModalMinWidth && a.width < inspectorMinWidth {
-		a.setNotice("inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
-	} else {
-		a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
-	}
+	v.Inspector.modal = false
+	a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
 }
 
 // Context is where keys are currently being resolved.
@@ -457,8 +482,13 @@ func (a *App) Dispatch(act Action) []Effect {
 			if card := v.activeCard(); card != nil {
 				card.subjectEndPainted = false
 			}
+			if v.Inspector != nil && t.W >= inspectorMinWidth && v.Inspector.modal {
+				v.Inspector.modal = false
+			}
 			if t.W < inspectorMinWidth && v.Focus == CtxInspector {
-				v.Focus = CtxPrompt
+				if v.Inspector == nil || !v.Inspector.modal || t.W < inspectorModalMinWidth {
+					v.Focus = CtxPrompt
+				}
 			}
 		}
 		return nil
@@ -466,6 +496,9 @@ func (a *App) Dispatch(act Action) []Effect {
 	case ActionEvent:
 		if v := a.viewByID(t.SessionID); v != nil {
 			v.Apply(t.Event)
+			return nil
+		}
+		if a.closed[t.SessionID] {
 			return nil
 		}
 		a.hold(t.SessionID, t.Event)
@@ -487,13 +520,26 @@ func (a *App) Dispatch(act Action) []Effect {
 	case actionRemoveSession:
 		if a.deferredLaunch != nil && a.deferredLaunch.ID == t.ID {
 			a.deferredLaunch = nil
-			return nil
 		}
-		a.RemoveSession(t.ID)
+		return a.removeSession(t.ID)
+
+	case actionSessionCloseFailed:
+		msg := "could not close session: turn is still running; lease remains held"
+		if t.Err != nil && t.Err.Error() != "" {
+			msg = t.Err.Error()
+		}
+		a.setNotice(msg, StatusBlock)
+		if v := a.viewByID(t.SessionID); v != nil {
+			v.SetLifecycle(SessionActive)
+			if v.Status.Busy {
+				v.Status.BusyLabel = "cancelling"
+			}
+			v.Apply(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: msg})
+		}
 		return nil
 
 	case ActionTurnStarted:
-		if v := a.viewByID(t.SessionID); v != nil {
+		if v := a.viewByID(t.SessionID); v != nil && !v.Closing() {
 			v.SetBusy(true, "working")
 			v.SetQueuePaused(false)
 		}
@@ -695,7 +741,7 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	if v == nil {
 		return nil
 	}
-	closing := v.Status.BusyLabel == "closing"
+	closing := v.Closing()
 	if !closing {
 		v.SetBusy(false, "")
 	}
@@ -733,6 +779,9 @@ func (a *App) approvalRequested(t ActionApprovalRequest) []Effect {
 		// No view owns this request. Refusing is the only safe answer: an
 		// approval nobody can see must not be granted by absence.
 		return []Effect{denyEffect(t.Reply, "no session is attached to put this to an operator")}
+	}
+	if v.Closing() {
+		return []Effect{denyEffect(t.Reply, "session is closing")}
 	}
 	card := NewApprovalCard(t.Request, t.Reply)
 	card.done = t.Done
@@ -844,6 +893,7 @@ func (a *App) dismiss() []Effect {
 	v := a.Current()
 	if a.inspectorModalOpen() {
 		v.Inspector.Open = false
+		v.Inspector.modal = false
 		if v.Focus == CtxInspector {
 			v.Focus = CtxPrompt
 		}
@@ -900,11 +950,11 @@ func (a *App) cancel() []Effect {
 	if v == nil {
 		return nil
 	}
+	if v.Closing() {
+		a.setNotice("session is already closing", StatusInfo)
+		return nil
+	}
 	if v.Status.Busy {
-		if v.Status.BusyLabel == "closing" {
-			a.setNotice("session is already closing", StatusInfo)
-			return nil
-		}
 		if v.Status.BusyLabel == "cancelling" {
 			v.SetBusy(false, "")
 			v.outcome = outcomeNone
@@ -998,21 +1048,48 @@ func (a *App) closeSelected() []Effect {
 		return nil
 	}
 	v := a.views[a.dashboard.Selected()]
-	if v.Status.BusyLabel == "closing" {
+	if v.Closing() {
 		a.setNotice("session is already closing", StatusInfo)
 		return nil
 	}
+	v.SetLifecycle(SessionClosing)
 	v.SetBusy(true, "closing")
+	v.ClearQueue()
+	effects := v.DenyAllApprovals("session is closing")
 	a.setNotice("closing session "+v.Title+"…", StatusWarn)
-	return []Effect{EffectCloseSession{SessionID: v.ID}}
+	effects = append(effects, EffectCloseSession{SessionID: v.ID})
+	return effects
 }
 
 // RemoveSession drops a session from the view after the host released it.
 func (a *App) RemoveSession(id string) {
+	for _, eff := range a.removeSession(id) {
+		if d, ok := eff.(EffectDecide); ok && d.Reply != nil {
+			select {
+			case d.Reply <- d.Decision:
+			default:
+			}
+		}
+	}
+}
+
+// removeSession drops the view and returns a refusal for every approval card
+// it still held, so no caller blocked on one is left waiting — or granted
+// permission by the view's absence.
+func (a *App) removeSession(id string) []Effect {
+	if id != "" {
+		delete(a.pending, id)
+		delete(a.dropped, id)
+		if a.closed == nil {
+			a.closed = map[string]bool{}
+		}
+		a.closed[id] = true
+	}
 	for i, v := range a.views {
 		if v.ID != id {
 			continue
 		}
+		effects := v.DenyAllApprovals("session closed")
 		if i == a.active {
 			a.leaveCurrent()
 		}
@@ -1031,8 +1108,9 @@ func (a *App) RemoveSession(id string) {
 		a.dashboard.Clamp(len(a.views))
 		a.dashboard.Invalidate()
 		a.syncCounts()
-		return
+		return effects
 	}
+	return nil
 }
 
 func (a *App) submit() []Effect {
@@ -1052,6 +1130,10 @@ func (a *App) forceSubmit() []Effect {
 	if v == nil {
 		return nil
 	}
+	if v.Closing() {
+		a.setNotice("session is closing", StatusWarn)
+		return nil
+	}
 	if draft := strings.TrimSpace(v.Prompt.Value()); a.Host != nil && strings.HasPrefix(draft, "/") {
 		// A name that runs nothing stays in the composer to be corrected: the
 		// refusal is a hint that fades, and clearing the text with it left
@@ -1068,10 +1150,6 @@ func (a *App) forceSubmit() []Effect {
 	if strings.HasPrefix(text, "/") {
 		name, args, _ := strings.Cut(strings.TrimPrefix(text, "/"), " ")
 		return a.runCommand(name, args)
-	}
-	if v.Status.BusyLabel == "closing" {
-		a.setNotice("session is closing", StatusWarn)
-		return nil
 	}
 	if v.Status.Busy {
 		// Queued rather than started. Two concurrent turns on one session would
@@ -1096,7 +1174,7 @@ func (a *App) animating() bool {
 		return a.fxOn() || a.deferredLaunch != nil
 	}
 	for _, v := range a.views {
-		if v.Status.Busy || v.Approval() != nil {
+		if v.Closing() || v.Status.Busy || v.Approval() != nil {
 			return true
 		}
 	}

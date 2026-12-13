@@ -13,9 +13,8 @@ import (
 // --- map ---
 
 // mapCommand builds or reports the repo-navigation index.
-func mapCommand(out io.Writer, reg *flags.Registry, args []string) error {
+func mapCommand(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
 	client := mapClient(projectRoot())
-	ctx := context.Background()
 
 	sub := ""
 	if len(args) > 0 {

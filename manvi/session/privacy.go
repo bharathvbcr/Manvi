@@ -343,7 +343,7 @@ var schemaKeys = collectSchemaKeys(
 	SystemPromptData{}, NullResponseData{}, VerifyReportData{}, PromptAssembledData{}, StepEndData{},
 	ToolActivationData{}, ToolDeactivationData{},
 	MessageData{}, ToolCallData{}, ToolResultData{}, DenialData{}, QualificationData{}, GrantData{},
-	DropData{}, CompactionData{}, MalformedCallData{}, DecodingData{}, OverflowData{},
+	DropData{}, CompactionData{}, MalformedCallData{}, MalformedRecoveryData{}, DecodingData{}, OverflowData{},
 	FrameData{}, NoticeData{}, llm.ToolSchema{},
 	llm.TextBlock{}, llm.ReasoningBlock{}, llm.ImageBlock{}, llm.ToolCallBlock{}, llm.ToolResultBlock{},
 	llm.AssistantProvenance{}, llm.Drop{}, llm.Usage{},

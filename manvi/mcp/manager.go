@@ -148,6 +148,9 @@ func fingerprint(cfg ServerConfig, current bool) string {
 	if current && cfg.TimeoutSeconds != 0 {
 		write("timeout_seconds", strconv.Itoa(cfg.TimeoutSeconds))
 	}
+	if current && cfg.StartupTimeoutSeconds != 0 {
+		write("startup_timeout_seconds", strconv.Itoa(cfg.StartupTimeoutSeconds))
+	}
 	// The cwd is covered where it chooses what runs: when it is relative to the
 	// repository (a clone-independent spelling, so re-checkout does not expire
 	// anything), and when the command is itself a relative path, where the cwd
@@ -755,6 +758,13 @@ type Manager struct {
 	closed bool
 	// flights is the connection in progress for each server name. See Client.
 	flights map[string]*flight
+	// lifeCtx is canceled by CloseAll to abort detached connection flights.
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	// flightWG tracks active detached connection flight goroutines so CloseAll
+	// waits for every in-progress startup to close its child process before
+	// returning.
+	flightWG sync.WaitGroup
 }
 
 // flight is one connection being made. Callers that arrive while it is in
@@ -768,12 +778,15 @@ type flight struct {
 
 // NewManager creates a new MCP & Open Plugin manager.
 func NewManager(root string) *Manager {
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &Manager{
-		configs: make(map[string]ServerConfig),
-		clients: make(map[string]*Client),
-		plugins: make(map[string]*PluginManifest),
-		flights: make(map[string]*flight),
-		root:    root,
+		configs:    make(map[string]ServerConfig),
+		clients:    make(map[string]*Client),
+		plugins:    make(map[string]*PluginManifest),
+		flights:    make(map[string]*flight),
+		root:       root,
+		lifeCtx:    lifeCtx,
+		lifeCancel: lifeCancel,
 	}
 }
 
@@ -830,6 +843,10 @@ const (
 	// maxTimeoutSeconds is the ceiling on a declaration's own call timeout: an
 	// hour. A repository that may set it to a year has set it to "never".
 	maxTimeoutSeconds = 3600
+	// defaultInitTimeout is the default upper bound on a server's initialize
+	// handshake when neither StartupTimeoutSeconds, Timeout, nor TimeoutSeconds
+	// is configured.
+	defaultInitTimeout = 10 * time.Second
 )
 
 // validEnvKey reports whether s is an environment variable name: a letter or
@@ -874,6 +891,10 @@ func (m *Manager) validateDeclaration(cfg ServerConfig) error {
 	if cfg.TimeoutSeconds < 0 || cfg.TimeoutSeconds > maxTimeoutSeconds {
 		return fmt.Errorf("server %q declares timeout_seconds %d; it must be between 0 and %d",
 			cfg.Name, cfg.TimeoutSeconds, maxTimeoutSeconds)
+	}
+	if cfg.StartupTimeoutSeconds < 0 || cfg.StartupTimeoutSeconds > maxTimeoutSeconds {
+		return fmt.Errorf("server %q declares startup_timeout_seconds %d; it must be between 0 and %d",
+			cfg.Name, cfg.StartupTimeoutSeconds, maxTimeoutSeconds)
 	}
 	if hasControlChars(cfg.Cwd) {
 		return fmt.Errorf("server %q declares a cwd containing control characters: %q",
@@ -1277,6 +1298,21 @@ func (m *Manager) Client(ctx context.Context, name string) (*Client, error) {
 	return m.client(ctx, name, access{})
 }
 
+// startupTimeout resolves the startup (initialize) deadline for cfg:
+// StartupTimeoutSeconds, falling back to Timeout, then TimeoutSeconds, and
+// finally defaultInitTimeout.
+func startupTimeout(cfg ServerConfig) time.Duration {
+	switch {
+	case cfg.StartupTimeoutSeconds > 0:
+		return time.Duration(cfg.StartupTimeoutSeconds) * time.Second
+	case cfg.Timeout > 0:
+		return cfg.Timeout
+	case cfg.TimeoutSeconds > 0:
+		return time.Duration(cfg.TimeoutSeconds) * time.Second
+	}
+	return defaultInitTimeout
+}
+
 // serverTimeout resolves the per-operation timeout budget for a registered
 // server: cfg.Timeout, cfg.TimeoutSeconds, or defaultCallTimeout.
 func (m *Manager) serverTimeout(name string) time.Duration {
@@ -1386,59 +1422,67 @@ func (m *Manager) client(ctx context.Context, name string, via access) (*Client,
 		return cachedClient, nil
 	}
 
-	// One connection per name at a time. Callers that arrive while one is being
-	// made wait for it and share it: each used to start its own process, run a
-	// declaration to completion, and close it again when another caller's won,
-	// which is a program an operator authorized once running several times.
-	for {
-		m.mu.Lock()
-		if m.closed {
+	// One connection per name at a time, owned by the manager rather than the
+	// initiating caller. Callers that arrive while a flight is in progress wait
+	// for it and share its outcome; a caller whose context ends leaves with its
+	// own context error without aborting startup for other waiters.
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, errManagerClosed
+	}
+	if current := m.clients[name]; current != nil && current.Alive() {
+		m.mu.Unlock()
+		return current, nil
+	}
+	f := m.flights[name]
+	if f == nil {
+		if err := ctx.Err(); err != nil {
 			m.mu.Unlock()
-			return nil, errManagerClosed
+			return nil, fmt.Errorf("mcp: waiting for %s to connect: %w", name, err)
 		}
-		if current := m.clients[name]; current != nil && current.Alive() {
-			m.mu.Unlock()
-			return current, nil
+		f = &flight{done: make(chan struct{})}
+		m.flights[name] = f
+		m.flightWG.Add(1)
+		flightCtx, flightCancel := context.WithCancel(context.WithoutCancel(ctx))
+		stop := func() bool { return false }
+		if m.lifeCtx != nil {
+			stop = context.AfterFunc(m.lifeCtx, flightCancel)
 		}
-		if f := m.flights[name]; f != nil {
-			m.mu.Unlock()
-			select {
-			case <-f.done:
-			case <-ctx.Done():
-				return nil, fmt.Errorf("mcp: waiting for %s to connect: %w", name, ctx.Err())
+		go func() {
+			defer m.flightWG.Done()
+			defer func() {
+				stop()
+				flightCancel()
+				m.mu.Lock()
+				delete(m.flights, name)
+				m.mu.Unlock()
+				close(f.done)
+			}()
+			// A survey decided from one read, taken before it asked a gate or listed
+			// other servers, and that can be stale by the time a process is about to
+			// start. Starting is the one step that cannot be taken back by a later
+			// check, so it is decided again from a fresh read, once per start. A
+			// caller with no survey just read the list at the top of this call.
+			if via.trust != nil {
+				if err := m.authorize(cfg); err != nil {
+					f.err = err
+					return
+				}
 			}
-			if f.err == nil {
-				return f.client, nil
-			}
-			if ctx.Err() == nil && (errors.Is(f.err, context.Canceled) || errors.Is(f.err, context.DeadlineExceeded)) {
-				// The caller that was connecting gave up; this one did not.
-				continue
-			}
+			f.client, f.err = m.connect(flightCtx, name, cfg)
+		}()
+	}
+	m.mu.Unlock()
+
+	select {
+	case <-f.done:
+		if f.err != nil {
 			return nil, f.err
 		}
-		f := &flight{done: make(chan struct{})}
-		m.flights[name] = f
-		m.mu.Unlock()
-
-		defer func() {
-			m.mu.Lock()
-			delete(m.flights, name)
-			m.mu.Unlock()
-			close(f.done)
-		}()
-		// A survey decided from one read, taken before it asked a gate or listed
-		// other servers, and that can be stale by the time a process is about to
-		// start. Starting is the one step that cannot be taken back by a later
-		// check, so it is decided again from a fresh read, once per start. A
-		// caller with no survey just read the list at the top of this call.
-		if via.trust != nil {
-			if err := m.authorize(cfg); err != nil {
-				f.err = err
-				return nil, f.err
-			}
-		}
-		f.client, f.err = m.connect(ctx, name, cfg)
-		return f.client, f.err
+		return f.client, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("mcp: waiting for %s to connect: %w", name, ctx.Err())
 	}
 }
 
@@ -1505,6 +1549,15 @@ func (m *Manager) spawnCwd(cfg ServerConfig) (string, error) {
 // client. It is Client's body past the authorization and the cache, run by the
 // one caller that holds the name's flight.
 func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		m.mu.RLock()
+		closed := m.closed
+		m.mu.RUnlock()
+		if closed {
+			return nil, errManagerClosed
+		}
+		return nil, fmt.Errorf("mcp: connecting to %s: %w", name, err)
+	}
 	cwd, err := m.spawnCwd(cfg)
 	if err != nil {
 		return nil, err
@@ -1516,7 +1569,7 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 		return nil, fmt.Errorf("mcp: connecting to %s: %w", name, err)
 	}
 
-	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	initCtx, cancel := context.WithTimeout(ctx, startupTimeout(cfg))
 	defer cancel()
 	if _, err := client.Initialize(initCtx); err != nil {
 		_ = client.Close()
@@ -1942,22 +1995,32 @@ func (m *Manager) ReadResource(ctx context.Context, serverName, uri string) ([]R
 	return contents, nil
 }
 
-// CloseAll closes all active MCP client processes.
+// CloseAll closes all active MCP client processes and cancels any in-flight
+// detached connections, waiting for their child processes to be closed before
+// returning.
 //
-// The manager is closed for good: it starts no further server, and a connection
-// that was still handshaking is closed by the Client call that made it.
+// The manager is closed for good: it starts no further server.
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	m.closed = true
 	clients := m.clients
 	m.clients = make(map[string]*Client)
+	cancel := m.lifeCancel
 	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 
 	// Outside the lock: Close waits on a child process, and every other manager
 	// operation queues behind this mutex.
 	for _, client := range clients {
 		_ = client.Close()
 	}
+
+	// Wait for all active detached connection flights to observe the
+	// cancellation and close any child processes they started.
+	m.flightWG.Wait()
 }
 
 // Skipped lists manifests discovery found and could not read.

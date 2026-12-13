@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -62,6 +63,10 @@ const (
 	// audit that summarises a run cannot mistake "no task model here" for "the
 	// rules passed".
 	PostureHost Posture = "host"
+	// RuleBranchPinnedPush is the Hard rule emitted when a git push command
+	// violates an active AllowedPushBranch pin (wrong target branch, force
+	// flags, tag pushes, deletions, or --all/--mirror).
+	RuleBranchPinnedPush = "command.branch_pinned_push"
 )
 
 // ResolvePostureTier maps the serve-plane posture (`host` or `devcouncil`),
@@ -194,6 +199,9 @@ func (s *Server) governanceStatus(raw json.RawMessage) (any, *Error) {
 // turn into allows.
 func (p Posture) demote(d policy.Decision, reason string) policy.Decision {
 	if p != PostureHost || d.Action != policy.Deny || d.Severity != policy.Soft {
+		return d
+	}
+	if d.Rule == RuleBranchPinnedPush {
 		return d
 	}
 	if d.Rule == policy.RuleCommandNotAllowed && isRemotePRMutationCommand(d.Target) {
@@ -418,6 +426,9 @@ func splitShellClauses(command string) [][]string {
 	return clauses
 }
 
+// clauseInvokesRemotePRMutation reports whether one shell clause merges or
+// closes a pull request on the remote: `gh pr merge`, `gh pr close`, or a
+// `gh api` call that does the same through the REST or GraphQL surface.
 func clauseInvokesRemotePRMutation(tokens []string) bool {
 	i := 0
 	for i < len(tokens) {
@@ -443,18 +454,133 @@ func clauseInvokesRemotePRMutation(tokens []string) bool {
 		}
 		break
 	}
-	if i+2 >= len(tokens) {
+	if i >= len(tokens) {
 		return false
 	}
 	prog := commandBasename(tokens[i])
 	if prog != "gh" && prog != "gh.exe" {
 		return false
 	}
-	if tokens[i+1] != "pr" {
+	i++
+	// gh's repository selector may precede the command: `gh -R owner/repo api ...`.
+	for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+		if (tokens[i] == "-R" || tokens[i] == "--repo") && i+1 < len(tokens) {
+			i++
+		}
+		i++
+	}
+	if i >= len(tokens) {
 		return false
 	}
-	sub := tokens[i+2]
-	return sub == "merge" || sub == "close"
+	switch tokens[i] {
+	case "pr":
+		return i+1 < len(tokens) && (tokens[i+1] == "merge" || tokens[i+1] == "close")
+	case "api":
+		return ghAPIMutatesPullRequest(tokens[i+1:])
+	}
+	return false
+}
+
+// ghAPIValueFlags are the `gh api` flags that consume the next token.
+var ghAPIValueFlags = map[string]bool{
+	"-X": true, "--method": true, "-f": true, "-F": true, "--field": true,
+	"--raw-field": true, "-H": true, "--header": true, "--input": true,
+	"-q": true, "--jq": true, "-t": true, "--template": true, "--cache": true,
+	"--hostname": true, "-p": true, "--preview": true,
+}
+
+// pullMergePath and pullPath match the REST endpoints that merge or edit a pull
+// request (and the issue endpoint, which edits a pull request's state too).
+var (
+	pullMergePath = regexp.MustCompile(`(^|/)pulls/[^/]+/merge$`)
+	pullEditPath  = regexp.MustCompile(`(^|/)(pulls|issues)/[^/]+$`)
+)
+
+// graphqlPRMutations are the GraphQL mutations that merge, close or queue the
+// merge of a pull request. Matched case-insensitively against the query text.
+var graphqlPRMutations = []string{"mergepullrequest", "closepullrequest", "enablepullrequestautomerge"}
+
+// ghAPIMutatesPullRequest decides, fail-closed, whether the arguments of a
+// `gh api` call merge or close a pull request. A body the policy cannot read
+// (`--input`, a `@file` field value) on a write-capable request counts as one.
+func ghAPIMutatesPullRequest(args []string) bool {
+	var method, endpoint string
+	var hasBody, unreadable bool
+	fields := map[string]string{}
+	for j := 0; j < len(args); j++ {
+		arg := args[j]
+		if arg == "--" {
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			if endpoint == "" {
+				endpoint = arg
+			}
+			continue
+		}
+		name, value, hasValue := arg, "", false
+		switch {
+		case strings.HasPrefix(arg, "--"):
+			if k, v, ok := strings.Cut(arg, "="); ok {
+				name, value, hasValue = k, v, true
+			}
+		case len(arg) > 2 && ghAPIValueFlags[arg[:2]]:
+			name, value, hasValue = arg[:2], arg[2:], true
+		}
+		if !hasValue && ghAPIValueFlags[name] && j+1 < len(args) {
+			j++
+			value, hasValue = args[j], true
+		}
+		switch name {
+		case "-X", "--method":
+			method = strings.ToUpper(strings.TrimSpace(value))
+		case "-f", "-F", "--field", "--raw-field":
+			hasBody = true
+			key, val, _ := strings.Cut(value, "=")
+			fields[strings.ToLower(strings.TrimSpace(key))] = val
+			if strings.HasPrefix(val, "@") {
+				unreadable = true
+			}
+		case "--input":
+			hasBody, unreadable = true, true
+		}
+	}
+	if method == "" {
+		method = "GET"
+		if hasBody {
+			method = "POST" // gh sends a request with fields or --input as POST
+		}
+	}
+	endpoint = strings.TrimPrefix(endpoint, "https://")
+	endpoint = strings.TrimPrefix(endpoint, "http://")
+	if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
+		endpoint = endpoint[:q]
+	}
+	if slash := strings.Index(endpoint, "/"); slash >= 0 && strings.Contains(endpoint[:slash], ".") {
+		endpoint = endpoint[slash:] // drop the host
+	}
+	endpoint = strings.Trim(endpoint, "/")
+	endpoint = strings.TrimPrefix(endpoint, "api/v3/") // GitHub Enterprise REST prefix
+
+	if endpoint == "graphql" {
+		if unreadable {
+			return true
+		}
+		query := strings.ToLower(fields["query"])
+		for _, m := range graphqlPRMutations {
+			if strings.Contains(query, m) {
+				return true
+			}
+		}
+		return strings.Contains(query, "updatepullrequest") && strings.Contains(query, "closed")
+	}
+	if pullMergePath.MatchString(endpoint) {
+		return true
+	}
+	if pullEditPath.MatchString(endpoint) && method != "GET" && method != "HEAD" {
+		return unreadable || strings.EqualFold(strings.TrimSpace(fields["state"]), "closed")
+	}
+	return false
 }
 
 func isEnvAssignment(token string) bool {
@@ -477,7 +603,7 @@ func isEnvAssignment(token string) bool {
 }
 
 func commandBasename(token string) string {
-	idx := strings.LastIndexAny(token, `/\`)
+	idx := strings.LastIndexAny(token, `/\\`)
 	if idx >= 0 {
 		token = token[idx+1:]
 	}
@@ -654,6 +780,11 @@ type CommandCheckParams struct {
 	// When present and not "clean", checkCommand returns a Hard denial under
 	// policy.RuleSecretPath so desktop and harness policy reporting stay unified.
 	SecretGate *SecretGateReport `json:"secret_gate,omitempty"`
+	// AllowedPushBranch, when set, pins all `git push` commands to
+	// `refs/heads/<AllowedPushBranch>` without force flags, tag pushes,
+	// deletions, or `--all`/`--mirror`, denying all other push targets and
+	// remote PR merge/close commands as `policy.Hard`.
+	AllowedPushBranch string `json:"allowed_push_branch,omitempty"`
 }
 
 // SecretGateReport describes a secret-scan verdict produced by an external
@@ -977,8 +1108,30 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 			return refusal, nil
 		}
 	}
+	if strings.TrimSpace(p.AllowedPushBranch) != "" {
+		// Autonomous PR merging/closing is permanently blocked in branch-pinned auto-fix lanes.
+		if isRemotePRMutationCommand(p.Command) {
+			return policy.Decision{
+				Action:   policy.Deny,
+				Rule:     policy.RuleCommandNotAllowed,
+				Severity: policy.Hard,
+				Reason:   "autonomous pull request merge/close is permanently blocked under branch-pinned push policy",
+				Target:   p.Command,
+				TaskID:   id,
+			}, nil
+		}
+		if refusal, blocked := branchPinnedPushRefusal(p.Command, p.AllowedPushBranch, id); blocked {
+			return refusal, nil
+		}
+	}
 	d := cmdGate.EvaluateCommand(p.Command, scope)
 	s.recordDegraded(d.Degraded)
+
+	// Remote PR mutations (`gh pr merge` / `gh pr close`) that are not explicitly
+	// allowlisted are upgraded to policy.Hard so Posture.demote never relaxes them.
+	if d.Action == policy.Deny && d.Rule == policy.RuleCommandNotAllowed && isRemotePRMutationCommand(d.Target) {
+		d.Severity = policy.Hard
+	}
 
 	// The files this command line redirects into are judged before the
 	// demotion below, for the same reason the harness gate judges them before
@@ -1100,6 +1253,152 @@ func secretGateRefusal(command, taskID string, report *SecretGateReport) (policy
 		Target:   command,
 		TaskID:   taskID,
 	}, true
+}
+
+// branchPinnedPushRefusal evaluates every shell clause (and command
+// substitution) in command against allowedBranch. When any clause invokes
+// `git push`, it is allowed ONLY if it pushes strictly to
+// `refs/heads/<allowedBranch>` with no force flags, tag pushes, deletions, or
+// `--all`/`--mirror`. Every violation is denied as `policy.Hard`.
+func branchPinnedPushRefusal(command, allowedBranch, taskID string) (policy.Decision, bool) {
+	branch := strings.TrimSpace(allowedBranch)
+	if branch == "" || strings.HasPrefix(branch, "-") || strings.HasPrefix(branch, "refs/") ||
+		strings.Contains(branch, "..") || strings.ContainsAny(branch, " \t\r\n\x00~^:?*[\\") {
+		return policy.Decision{
+			Action:   policy.Deny,
+			Rule:     RuleBranchPinnedPush,
+			Severity: policy.Hard,
+			Reason:   fmt.Sprintf("invalid allowed_push_branch %q; failing closed", allowedBranch),
+			Target:   command,
+			TaskID:   taskID,
+		}, true
+	}
+	if reason, blocked := checkBranchPinnedPushRecursive(command, branch); blocked {
+		return policy.Decision{
+			Action:   policy.Deny,
+			Rule:     RuleBranchPinnedPush,
+			Severity: policy.Hard,
+			Reason:   reason,
+			Target:   command,
+			TaskID:   taskID,
+		}, true
+	}
+	return policy.Decision{}, false
+}
+
+func checkBranchPinnedPushRecursive(command, allowedBranch string) (string, bool) {
+	for _, clause := range splitShellClauses(command) {
+		if reason, blocked := checkClauseBranchPinnedPush(clause, allowedBranch); blocked {
+			return reason, true
+		}
+	}
+	for _, sub := range extractCommandSubstitutions(command) {
+		if reason, blocked := checkBranchPinnedPushRecursive(sub, allowedBranch); blocked {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
+func checkClauseBranchPinnedPush(tokens []string, allowedBranch string) (string, bool) {
+	if len(tokens) == 0 {
+		return "", false
+	}
+	i := 0
+	for i < len(tokens) {
+		tok := tokens[i]
+		if tok == "env" || tok == "command" || tok == "builtin" {
+			i++
+			continue
+		}
+		if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "/") {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(tokens) {
+		return "", false
+	}
+	exe := filepath.Base(tokens[i])
+	if exe != "git" {
+		return "", false
+	}
+	i++
+
+	// Skip git global options before the subcommand.
+	for i < len(tokens) {
+		tok := tokens[i]
+		if !strings.HasPrefix(tok, "-") {
+			break
+		}
+		switch tok {
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env":
+			i += 2
+		default:
+			i++
+		}
+	}
+	if i >= len(tokens) || tokens[i] != "push" {
+		return "", false
+	}
+	pushArgs := tokens[i+1:]
+
+	var positionals []string
+	afterDoubleDash := false
+	for j := 0; j < len(pushArgs); j++ {
+		arg := pushArgs[j]
+		if !afterDoubleDash && arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			switch {
+			case arg == "-f", arg == "--force",
+				arg == "--force-with-lease", strings.HasPrefix(arg, "--force-with-lease="),
+				arg == "--force-if-includes":
+				return "branch-pinned push policy blocks force push flags", true
+			case arg == "-d", arg == "--delete":
+				return "branch-pinned push policy blocks remote ref deletion", true
+			case arg == "--tags":
+				return "branch-pinned push policy blocks tag pushes", true
+			case arg == "--all", arg == "--mirror":
+				return "branch-pinned push policy blocks --all and --mirror pushes", true
+			case arg == "--prune":
+				return "branch-pinned push policy blocks --prune pushes", true
+			case arg == "-o", arg == "--push-option", arg == "--repo", arg == "--receive-pack", arg == "--exec":
+				j++ // consume flag value
+				continue
+			case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2:
+				// Combined short flags like -uf or -fd
+				if strings.ContainsAny(arg[1:], "fd") {
+					return fmt.Sprintf("branch-pinned push policy blocks flag bundle %q", arg), true
+				}
+				continue
+			default:
+				continue
+			}
+		}
+		positionals = append(positionals, arg)
+	}
+
+	// Must explicitly specify `<remote> <refspec>` (exactly 1 refspec).
+	if len(positionals) != 2 {
+		return fmt.Sprintf("branch-pinned push requires explicit remote and single refspec refs/heads/%s", allowedBranch), true
+	}
+	refspec := positionals[1]
+	if strings.HasPrefix(refspec, "+") {
+		return "branch-pinned push policy blocks force refspecs (+)", true
+	}
+	if strings.HasPrefix(refspec, ":") || strings.Contains(refspec, "*") {
+		return "branch-pinned push policy blocks deletion or wildcard refspecs", true
+	}
+
+	targetRef := "refs/heads/" + allowedBranch
+	if refspec == targetRef || refspec == "HEAD:"+targetRef || refspec == allowedBranch+":"+targetRef {
+		return "", false
+	}
+	return fmt.Sprintf("branch-pinned push policy only permits pushing to %s (got %q)", targetRef, refspec), true
 }
 
 // parseOperation maps the wire spelling to dc.Operation, refusing anything

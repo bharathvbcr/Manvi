@@ -61,6 +61,7 @@ type SearchBounder interface {
 type ReserveRequest struct {
 	Provider      string
 	Model         string
+	ServiceTier   string
 	AmountNanoUSD int64
 	PromptTokens  int
 	OutputTokens  int
@@ -75,6 +76,7 @@ type SettleRequest struct {
 	AttemptID     uint64
 	Provider      string
 	Model         string
+	ServiceTier   string
 	Usage         llm.Usage
 	ChargeNanoUSD int64
 	SessionID     string
@@ -87,6 +89,7 @@ type RetainRequest struct {
 	AttemptID    uint64
 	Provider     string
 	Model        string
+	ServiceTier  string
 	BoundNanoUSD int64
 	PartialUsage *llm.Usage
 	OutputTokens int
@@ -187,6 +190,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 		id, err := auth.Reserve(ctx, ReserveRequest{
 			Provider:      p.Inner.Name(),
 			Model:         req.Model,
+			ServiceTier:   req.ServiceTier,
 			AmountNanoUSD: amount,
 			PromptTokens:  promptBound,
 			OutputTokens:  limits.output,
@@ -243,6 +247,7 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 		inner:       stream,
 		provider:    p.Inner.Name(),
 		model:       req.Model,
+		serviceTier: req.ServiceTier,
 		prices:      limits.prices,
 		hasPrices:   limits.hasPrices,
 		outputBound: limits.output,
@@ -270,11 +275,12 @@ func (p *Provider) retainAll(ctx context.Context, auth Authorizer, model string,
 
 // requestLimits is what a request to one model is priced at and bounded by.
 type requestLimits struct {
-	prices    Prices
-	hasPrices bool
-	window    int
-	output    int
-	searches  int
+	prices      Prices
+	hasPrices   bool
+	serviceTier string
+	window      int
+	output      int
+	searches    int
 }
 
 // limits resolves the price and bounds of req, refusing a request that could
@@ -319,17 +325,18 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 		return requestLimits{}, fmt.Errorf("budget: %s model %q is sent a web search tool but has no search price; it cannot be metered", p.Inner.Name(), req.Model)
 	}
 	return requestLimits{
-		prices:    prices,
-		hasPrices: hasPrices,
-		window:    capability.ContextWindow,
-		output:    outputBound,
-		searches:  searches,
+		prices:      prices,
+		hasPrices:   hasPrices,
+		serviceTier: req.ServiceTier,
+		window:      capability.ContextWindow,
+		output:      outputBound,
+		searches:    searches,
 	}, nil
 }
 
 // reserve is what one attempt whose body is requestBytes long reserves.
 func (r requestLimits) reserve(requestBytes int) (int64, error) {
-	amount, err := r.prices.Reserve(min(requestBytes+PromptOverheadTokens, r.window), r.output)
+	amount, err := r.prices.ReserveForTier(r.serviceTier, min(requestBytes+PromptOverheadTokens, r.window), r.output)
 	if err != nil {
 		return 0, err
 	}
@@ -383,6 +390,7 @@ type budgetStream struct {
 	inner       llm.Stream
 	provider    string
 	model       string
+	serviceTier string
 	prices      Prices
 	hasPrices   bool
 	outputBound int
@@ -437,12 +445,16 @@ func (s *budgetStream) resolve(usage *llm.Usage) error {
 				AttemptID:    s.id,
 				Provider:     s.provider,
 				Model:        s.model,
+				ServiceTier:  s.serviceTier,
 				BoundNanoUSD: bound,
 				PartialUsage: partial,
 				OutputTokens: s.outputBound,
 				MaxSearches:  s.searches,
 			})
 			return
+		}
+		if usage.ServiceTier == "" && s.serviceTier != "" {
+			usage.ServiceTier = s.serviceTier
 		}
 		charge := int64(-1)
 		if s.hasLocalPrices() {
@@ -455,6 +467,7 @@ func (s *budgetStream) resolve(usage *llm.Usage) error {
 						AttemptID:    s.id,
 						Provider:     s.provider,
 						Model:        s.model,
+						ServiceTier:  s.serviceTier,
 						BoundNanoUSD: -1,
 					}),
 				)
@@ -465,6 +478,7 @@ func (s *budgetStream) resolve(usage *llm.Usage) error {
 			AttemptID:     s.id,
 			Provider:      s.provider,
 			Model:         s.model,
+			ServiceTier:   usage.ServiceTier,
 			Usage:         *usage,
 			ChargeNanoUSD: charge,
 		})

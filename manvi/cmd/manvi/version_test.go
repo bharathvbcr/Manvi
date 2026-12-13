@@ -140,7 +140,7 @@ func TestDoctorNamesTheBuild(t *testing.T) {
 	var out bytes.Buffer
 	// doctor probes the store and the verifier and reports them unavailable
 	// rather than failing; the build line is what this asserts.
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	text := strings.Join(strings.Fields(out.String()), " ")

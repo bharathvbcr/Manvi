@@ -108,9 +108,10 @@ type ManagedRunner struct {
 	// budgetKey and requireBudget configure signed capability budget envelope
 	// verification on Prepare. When budgetKey is set or WAYLODE_BUDGET_KEY_PATH
 	// is configured, Prepare fails closed on missing/invalid/exhausted envelopes.
-	budgetKey     *[32]byte
-	requireBudget bool
-	now           func() time.Time
+	budgetKey        *[32]byte
+	requireBudget    bool
+	creditAuthorizer RelayCreditAuthorizer
+	now              func() time.Time
 	// pool enforces aggregate dollar budgets across grouped managed and Mavi runs.
 	pool *BudgetPool
 	// maviSessions tracks local interactive Mavi sessions hosted behind the
@@ -871,6 +872,9 @@ type ManagedPrepareParams struct {
 	// BudgetEnvelope is the HMAC-signed capability budget envelope (`gpbe_...`)
 	// authorizing this managed spawn and carrying remaining depth/spawn/USD caps.
 	BudgetEnvelope string `json:"budget_envelope,omitempty"`
+	// EstimatedCostNano is the estimated nano-USD cost of this managed spawn
+	// checked against USDCeilingNano and persisted in dc-store.
+	EstimatedCostNano uint64 `json:"estimated_cost_nano,omitempty"`
 }
 
 // SetBudgetKey configures the per-profile HMAC key and requires a verified
@@ -881,6 +885,14 @@ func (r *ManagedRunner) SetBudgetKey(key [32]byte) {
 	k := key
 	r.budgetKey = &k
 	r.requireBudget = true
+}
+
+// SetCreditAuthorizer wires a fail-closed relay credit authorizer consulted
+// during authorizeBudgetEnvelope before spawning a budgeted managed run.
+func (r *ManagedRunner) SetCreditAuthorizer(auth RelayCreditAuthorizer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.creditAuthorizer = auth
 }
 
 // SetHarness gives the runner the means to resolve a harness. Without it an
@@ -1045,7 +1057,13 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		}
 		rawEnvelope = strings.TrimSpace(rawEnvelope)
 	}
-	childEnvelope, err := r.authorizeBudgetEnvelope(ctx, request.RequestID, rawEnvelope)
+	var estimatedCostNano uint64
+	if rawCost, ok := fields["estimated_cost_nano"]; ok && len(rawCost) > 0 && string(rawCost) != "null" {
+		if err := json.Unmarshal(rawCost, &estimatedCostNano); err != nil {
+			return ManagedPrepared{}, errors.New("estimated_cost_nano must be a non-negative integer")
+		}
+	}
+	childEnvelope, err := r.authorizeBudgetEnvelope(ctx, request.RequestID, rawEnvelope, estimatedCostNano)
 	if err != nil {
 		return ManagedPrepared{}, err
 	}

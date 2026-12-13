@@ -84,11 +84,10 @@ type Overlay struct {
 	// what Enter would accept, and conflating them means the highlight jumps
 	// away from a keyboard user's own navigation every time the mouse moves.
 	hover int
-	// listRect and listTop record where the last frame drew the item rows, so
-	// a click or hover is tested against the geometry on screen rather than a
-	// recomputed guess at it.
-	listRect render.Rect
-	listTop  int
+	// list records where the last frame drew the item rows and its scroll
+	// offset, so a click or hover is tested against the geometry on screen
+	// rather than a recomputed guess at it.
+	list viewport
 	// Searchable gives the overlay its own query editor.
 	Searchable bool
 	// navigated records that the operator moved the highlight themselves —
@@ -295,7 +294,7 @@ func (o *Overlay) Move(delta int) {
 // screenful of what is visible. Before a frame has been drawn it falls back
 // to a fixed step rather than doing nothing.
 func (o *Overlay) MovePage(delta int) {
-	page := o.listRect.H
+	page := o.list.Capacity()
 	if page < 1 {
 		page = 8
 	}
@@ -366,10 +365,7 @@ func (o *Overlay) Sel() int { return o.sel }
 // ItemAt maps a screen point to a filtered item's index, or -1 when the point
 // is not on an item row — the border, the title, the query field.
 func (o *Overlay) ItemAt(x, y int) int {
-	if o.listRect.Empty() || !o.listRect.Contains(x, y) {
-		return -1
-	}
-	idx := o.listTop + (y - o.listRect.Y)
+	idx := o.list.HitTest(x, y)
 	if idx < 0 || idx >= len(o.filtered) || o.filtered[idx].Header {
 		return -1
 	}
@@ -422,6 +418,7 @@ func (o *Overlay) Height(max int) int {
 
 // Draw paints the overlay, returning the caret position when it is searchable.
 func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
+	o.list.Reset()
 	fill := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
 	box := render.Box{
 		Border: borderFor(th),
@@ -463,13 +460,9 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	}
 
 	// The window follows the selection, so a long list stays navigable.
-	top := 0
-	if o.sel >= inner.H {
-		top = o.sel - inner.H + 1
-	}
 	// Recorded for the pointer: a click is tested against the rows as they
 	// were drawn, window offset included.
-	o.listRect, o.listTop = inner, top
+	top := o.list.Update(inner, 1, len(o.filtered), o.sel)
 	for i := 0; i < inner.H && top+i < len(o.filtered); i++ {
 		it := o.filtered[top+i]
 		y := inner.Y + i
@@ -639,6 +632,9 @@ func SessionsOverlay(views []*AgentView, active int) *Overlay {
 		status := StatusPass
 		chip := "ready"
 		switch {
+		case v.Closing():
+			status = StatusWarn
+			chip = "closing"
 		case v.Approval() != nil:
 			status = StatusWarn
 			chip = "approval needed"
@@ -1059,14 +1055,11 @@ func (a *App) acceptOverlay() []Effect {
 		}
 		a.overlay = nil
 		if newTitle != "" {
-			if a.mode == ModeDashboard && len(a.views) > 0 {
-				idx := a.dashboard.Selected()
-				if idx >= 0 && idx < len(a.views) {
-					a.views[idx].SetTitle(newTitle)
-				}
-			} else if v := a.Current(); v != nil {
-				v.SetTitle(newTitle)
+			v := a.targetView()
+			if v == nil || v.Closing() {
+				return nil
 			}
+			v.SetTitle(newTitle)
 			a.setNotice("session renamed to "+newTitle, StatusInfo)
 		}
 		return nil

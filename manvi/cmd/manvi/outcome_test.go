@@ -257,6 +257,9 @@ func TestEveryOutcomeFieldIsClassified(t *testing.T) {
 	reportedVia := map[string]string{
 		"NoProgressSteps": "TruncatedBySteps",
 		"BudgetSpent":     "Repeated/Stalled",
+		// Names which cap fired; the MalformedExhausted notice says "consecutive" or
+		// "per-turn total" from it and has no meaning without that flag.
+		"MalformedExhaustedReason": "MalformedExhausted",
 	}
 
 	typ := reflect.TypeOf(agent.Outcome{})
@@ -352,5 +355,32 @@ func TestMalformedExhaustedIsReportedAsDegraded(t *testing.T) {
 	}
 	if !strings.Contains(ns[0].Text, "retry cap") {
 		t.Fatalf("notice does not mention retry cap: %q", ns[0].Text)
+	}
+}
+
+func TestMalformedTotalExhaustedAndToolSurfaceNarrowedNotices(t *testing.T) {
+	ns := outcomeNotices(agent.Outcome{
+		Malformed:                6,
+		MalformedExhausted:       true,
+		MalformedExhaustedReason: "total",
+		ToolSurfaceNarrowed:      true,
+		Steps:                    8,
+	}, 500)
+	text := noticeText(ns)
+	if !strings.Contains(text, "per-turn total") {
+		t.Errorf("notice text = %q, want mention of per-turn total cap", text)
+	}
+	if !strings.Contains(text, "narrowed to core tools") {
+		t.Errorf("notice text = %q, want mention of mid-turn core-tools narrowing", text)
+	}
+
+	// Recovered after narrowing must report the narrowing without marking Degraded
+	// (so exit status stays 0 when the turn finished cleanly).
+	recovered := outcomeNotices(agent.Outcome{
+		ToolSurfaceNarrowed: true,
+		Steps:               3,
+	}, 500)
+	if len(recovered) != 1 || len(recovered[0].Degraded) != 0 {
+		t.Fatalf("recovered narrowed notices = %+v, want single non-degraded notice", recovered)
 	}
 }

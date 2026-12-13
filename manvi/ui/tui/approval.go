@@ -802,6 +802,7 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	c.bodyRect = render.Rect{}
 	c.optionRows = c.optionRows[:0]
 	c.reasonRect = render.Rect{}
+	c.reason.ResetViewport()
 	c.subjectEndPainted = false
 	if inner.Empty() {
 		c.controlsClipped = true
@@ -951,6 +952,7 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 		c.controlsClipped = true
 		c.optionRows = c.optionRows[:0]
 		c.reasonRect = render.Rect{}
+		c.reason.ResetViewport()
 		c.leave()
 		return render.Rect{}
 	}
@@ -975,7 +977,9 @@ func (c *ApprovalCard) Click(x, y int) (accept, handled bool) {
 	if c.stage == stageReason && c.reasonRect.Contains(x, y) {
 		// The editor is live; put its caret where the click landed, the same
 		// courtesy the composer extends.
-		c.reason.SetCursor(c.reason.IndexAt(c.reasonRect.W, y-c.reasonRect.Y, x-c.reasonRect.X))
+		if idx, ok := c.reason.IndexAtPoint(x, y); ok {
+			c.reason.SetCursor(idx)
+		}
 		return false, true
 	}
 	for i, row := range c.optionRows {

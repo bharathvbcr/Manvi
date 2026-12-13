@@ -84,7 +84,7 @@ func (*LedgerUnavailableError) Retryable() bool { return false }
 type Adapter struct {
 	socketPath       string
 	httpClient       *http.Client
-	resolve          func() (credentials.Secret, error)
+	client           *transport.Client
 	DefaultMaxTokens int
 }
 
@@ -155,10 +155,39 @@ func New(socketPath string, resolve func() (credentials.Secret, error)) (*Adapte
 		DisableCompression:  true,
 		ForceAttemptHTTP2:   false,
 	}
+	httpClient := &http.Client{Transport: tr}
+	client := transport.New(Name, proxyHostURL, func() (http.Header, error) {
+		h := http.Header{}
+		h.Set("Accept", "text/event-stream")
+		if resolve != nil {
+			secret, rerr := resolve()
+			if rerr != nil {
+				var missing *credentials.ErrMissing
+				if !errors.As(rerr, &missing) {
+					return nil, fmt.Errorf("%s: resolving session token: %w", Name, rerr)
+				}
+			} else if secret.Present() {
+				token, revErr := secret.Reveal()
+				if revErr != nil {
+					return nil, fmt.Errorf("%s: revealing session token: %w", Name, revErr)
+				}
+				if token != "" {
+					h.Set(SessionTokenHeader, token)
+				}
+			}
+		}
+		return h, nil
+	})
+	client.HTTP = httpClient
+	client.RequestIDHeader = "X-Request-Id"
+	// Do not retry proxy refusals (402 credit exhausted, 503 ledger_unavailable
+	// fail-closed); every attempt still passes through transport.Client's
+	// admission gate.
+	client.Retry = transport.RetryPolicy{MaxAttempts: 1}
 	return &Adapter{
 		socketPath:       clean,
-		httpClient:       &http.Client{Transport: tr},
-		resolve:          resolve,
+		httpClient:       httpClient,
+		client:           client,
 		DefaultMaxTokens: defaultMaxTokens,
 	}, nil
 }
@@ -174,6 +203,21 @@ func (*Adapter) Capability(model string) (llm.Capability, bool) { return Capabil
 
 // PriceOf answers budget.Pricer.
 func (*Adapter) PriceOf(model string) (budget.Prices, bool) { return PriceOf(model) }
+
+// AttemptGateSupported declares that every Labs VM proxy HTTP attempt passes
+// through transport.Client's admission gate.
+func (*Adapter) AttemptGateSupported() bool { return true }
+
+// RejectionUnbilled answers budget.UnbilledRejector: whether an HTTP status
+// proves the request was refused before the model processed it. 500 and 504
+// are excluded because they can fail after processing began.
+func (*Adapter) RejectionUnbilled(status int) bool {
+	switch status {
+	case 400, 401, 402, 403, 404, 413, 429, 503:
+		return true
+	}
+	return false
+}
 
 // AppliedMaxTokens returns the max_tokens bound sent for req.
 func (a *Adapter) AppliedMaxTokens(req llm.Request) int {
@@ -230,60 +274,20 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		return nil, fmt.Errorf("%s: encoding request: %w", Name, err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, proxyHostURL+MessagesPath, bytes.NewReader(bodyBytes))
+	resp, err := a.client.Post(ctx, MessagesPath, json.RawMessage(bodyBytes))
 	if err != nil {
-		return nil, fmt.Errorf("%s: building request: %w", Name, err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "text/event-stream")
-
-	if a.resolve != nil {
-		secret, rerr := a.resolve()
-		if rerr != nil {
-			var missing *credentials.ErrMissing
-			if !errors.As(rerr, &missing) {
-				return nil, fmt.Errorf("%s: resolving session token: %w", Name, rerr)
+		var terr *transport.Error
+		if errors.As(err, &terr) {
+			rawBody := []byte(terr.Body)
+			msg := extractProxyErrorMessage(rawBody)
+			if terr.Status == http.StatusPaymentRequired {
+				return nil, &CreditExhaustedError{Message: msg, Cause: terr}
 			}
-		} else if secret.Present() {
-			token, revErr := secret.Reveal()
-			if revErr != nil {
-				return nil, fmt.Errorf("%s: revealing session token: %w", Name, revErr)
-			}
-			if token != "" {
-				httpReq.Header.Set(SessionTokenHeader, token)
+			if terr.Status == http.StatusServiceUnavailable && isLedgerUnavailable(rawBody) {
+				return nil, &LedgerUnavailableError{Message: msg, Cause: terr}
 			}
 		}
-	}
-
-	resp, err := a.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, &transport.Error{
-			Provider: Name,
-			Status:   0,
-			Attempts: 1,
-			Err:      err,
-		}
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		defer func() { _ = resp.Body.Close() }()
-		rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		bodyText := strings.TrimSpace(string(rawBody))
-		terr := &transport.Error{
-			Provider:  Name,
-			Status:    resp.StatusCode,
-			Body:      bodyText,
-			RequestID: resp.Header.Get("X-Request-Id"),
-			Attempts:  1,
-		}
-		msg := extractProxyErrorMessage(rawBody)
-		if resp.StatusCode == http.StatusPaymentRequired {
-			return nil, &CreditExhaustedError{Message: msg, Cause: terr}
-		}
-		if resp.StatusCode == http.StatusServiceUnavailable && isLedgerUnavailable(rawBody) {
-			return nil, &LedgerUnavailableError{Message: msg, Cause: terr}
-		}
-		return nil, terr
+		return nil, err
 	}
 
 	return newSSEStream(resp.Body, req.Model, a.AppliedMaxTokens(req)), nil
@@ -468,6 +472,7 @@ type sseStream struct {
 	done       bool
 	err        error
 	usage      llm.Usage
+	promptSeen bool
 	stopReason llm.StopReason
 	blocks     map[int]*sseBlockState
 	blockOrder []int
@@ -590,8 +595,10 @@ func (s *sseStream) handleEvent(eventName string, data []byte) error {
 			StopReason  string `json:"stop_reason"`
 		} `json:"delta"`
 		Usage *struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens              int `json:"input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 		Error *struct {
 			Type    string `json:"type"`
@@ -615,6 +622,7 @@ func (s *sseStream) handleEvent(eventName string, data []byte) error {
 			s.usage.OutputTokens = raw.Message.Usage.OutputTokens
 			s.usage.CacheReadTokens = raw.Message.Usage.CacheReadInputTokens
 			s.usage.CacheWriteTokens = raw.Message.Usage.CacheCreationInputTokens
+			s.promptSeen = s.usage.InputTokens+s.usage.CacheReadTokens+s.usage.CacheWriteTokens > 0
 		}
 		return nil
 	case "content_block_start":
@@ -688,6 +696,12 @@ func (s *sseStream) handleEvent(eventName string, data []byte) error {
 			}
 			if raw.Usage.OutputTokens > 0 {
 				s.usage.OutputTokens = raw.Usage.OutputTokens
+			}
+			if raw.Usage.CacheReadInputTokens > 0 {
+				s.usage.CacheReadTokens = raw.Usage.CacheReadInputTokens
+			}
+			if raw.Usage.CacheCreationInputTokens > 0 {
+				s.usage.CacheWriteTokens = raw.Usage.CacheCreationInputTokens
 			}
 		}
 		return nil
@@ -766,9 +780,25 @@ func (s *sseStream) Response() (llm.Response, error) {
 			},
 		},
 		StopReason:       s.stopReason,
-		Usage:            s.usage,
+		Usage:            wholePrompt(s.usage),
 		MaxTokensApplied: s.maxTokens,
 	}, nil
+}
+
+// UsageSoFar reports the usage seen so far, answering budget.UsageReporter.
+// The prompt counts are final once message_start has arrived; the output
+// count is whatever the stream reached, and a caller bounding a cut-short
+// attempt must not treat it as final.
+func (s *sseStream) UsageSoFar() (llm.Usage, bool) {
+	return wholePrompt(s.usage), s.promptSeen
+}
+
+// wholePrompt restates usage in llm.Usage's terms. Anthropic's wire
+// input_tokens counts only uncached input tokens, while llm.Usage.InputTokens
+// is the whole prompt (matching anthropic.wholePrompt).
+func wholePrompt(u llm.Usage) llm.Usage {
+	u.InputTokens += u.CacheReadTokens + u.CacheWriteTokens
+	return u
 }
 
 func (s *sseStream) Close() error {

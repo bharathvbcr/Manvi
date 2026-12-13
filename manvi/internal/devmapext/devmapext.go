@@ -1,5 +1,5 @@
 // Package devmapext consolidates argument validation, CLI flag construction,
-// and bounded subprocess execution for the 9 extended DevMap operations beyond
+// and bounded subprocess execution for the extended DevMap operations beyond
 // DevCouncil's dc/devmap.Client.Advanced kinds.
 package devmapext
 
@@ -35,17 +35,24 @@ const (
 	QueryAPIImpact devmap.QueryKind = "api_impact"
 	QueryCypher    devmap.QueryKind = "cypher"
 	QueryPreview   devmap.QueryKind = "preview"
+	QueryAccess    devmap.QueryKind = "access"
+	QueryWriters   devmap.QueryKind = "writers"
 
 	DefaultMaxOutputBytes  = 1 << 20
 	DefaultMaxStderrBytes  = 32 << 10
 	DefaultMaxPreviewBytes = 512 << 10
 	DefaultTimeout         = 30 * time.Second
+	DefaultProbeTimeout    = 5 * time.Second
 	DefaultMaxDepth        = 64
 	DefaultMaxBudget       = 100000
 	DefaultMaxLimit        = 500
 	DefaultMaxTargets      = 64
 	procWaitDelay          = 5 * time.Second
 )
+
+// ErrSubcommandUnsupported is returned when the installed devmap binary does
+// not support an additive extended subcommand (such as access or writers).
+var ErrSubcommandUnsupported = errors.New("devmap binary does not support subcommand")
 
 // Query carries arguments for the 9 extended DevMap operations beyond
 // dc/devmap's core AdvancedQuery kinds.
@@ -96,12 +103,13 @@ func (b Bounds) withDefaults() Bounds {
 	return b
 }
 
-// IsExtendedKind reports whether kind is one of the 9 extended DevMap
+// IsExtendedKind reports whether kind is one of the extended DevMap
 // operations executed via CLI.
 func IsExtendedKind(kind devmap.QueryKind) bool {
 	switch kind {
 	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
-		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
+		QueryAccess, QueryWriters:
 		return true
 	default:
 		return false
@@ -243,6 +251,20 @@ func Validate(in Query, bounds Bounds) (Query, error) {
 		if q.Content == "" {
 			return Query{}, errors.New("preview requires candidate content")
 		}
+	case QueryAccess:
+		if q.Query == "" {
+			q.Query = q.File
+		}
+		if q.Query == "" {
+			return Query{}, errors.New("access requires query (symbol or file)")
+		}
+	case QueryWriters:
+		if q.Query == "" {
+			q.Query = q.File
+		}
+		if q.Query == "" {
+			return Query{}, errors.New("writers requires query (symbol or field)")
+		}
 	default:
 		return Query{}, fmt.Errorf("unsupported extended query kind %q", q.Kind)
 	}
@@ -318,6 +340,30 @@ func Args(root string, q Query) []string {
 			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'f', -1, 64))
 		}
 		return args
+	case QueryAccess:
+		args := append([]string{"access"}, base...)
+		if q.Depth > 0 {
+			args = append(args, "--depth", strconv.Itoa(q.Depth))
+		}
+		if q.Budget > 0 {
+			args = append(args, "--budget", strconv.Itoa(q.Budget))
+		}
+		if q.Limit > 0 {
+			args = append(args, "--limit", strconv.Itoa(q.Limit))
+		}
+		return append(args, q.Query)
+	case QueryWriters:
+		args := append([]string{"writers"}, base...)
+		if q.Depth > 0 {
+			args = append(args, "--depth", strconv.Itoa(q.Depth))
+		}
+		if q.Budget > 0 {
+			args = append(args, "--budget", strconv.Itoa(q.Budget))
+		}
+		if q.Limit > 0 {
+			args = append(args, "--limit", strconv.Itoa(q.Limit))
+		}
+		return append(args, q.Query)
 	default:
 		return nil
 	}
@@ -370,6 +416,53 @@ func ValidateStatus(status *devmap.Status, kind string) error {
 	return nil
 }
 
+// SupportsSubcommand probes whether client.Binary supports subcmd by running
+// `<devmap> <subcmd> --help` with bounded output and timeout.
+func SupportsSubcommand(ctx context.Context, client *devmap.Client, subcmd string) bool {
+	if client == nil || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(subcmd) == "" {
+		return false
+	}
+	timeout := DefaultProbeTimeout
+	if client.Timeout > 0 && client.Timeout < timeout {
+		timeout = client.Timeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// #nosec G204 -- client.Binary is the operator-configured devmap binary; subcmd is a fixed constant.
+	cmd := exec.CommandContext(runCtx, client.Binary, subcmd, "--help")
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = procWaitDelay
+	cmd.Dir = client.Root
+	cmd.Env = childenv.Inherit()
+	stdout := NewLimitedBuffer(DefaultMaxStderrBytes)
+	stderr := NewLimitedBuffer(DefaultMaxStderrBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	runErr, timedOut := proc.RunBounded(runCtx, func() error {
+		err := cmd.Run()
+		if cmd.Process != nil {
+			proc.KillGroup(cmd.Process.Pid)
+		}
+		return err
+	})
+	if timedOut {
+		return false
+	}
+	if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
+		return false
+	}
+	return true
+}
+
+func isUnsupportedSubcommandDetail(detail string) bool {
+	low := strings.ToLower(detail)
+	return strings.Contains(low, "unrecognized subcommand") ||
+		strings.Contains(low, "unknown subcommand") ||
+		strings.Contains(low, "unknown command")
+}
+
 // Run executes a validated extended DevMap CLI query with bounded stdout/stderr
 // buffers and process-group timeout enforcement, qualified against the current
 // index status.
@@ -384,6 +477,16 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 	args := Args(client.Root, q)
 	if len(args) == 0 {
 		return devmap.AdvancedResult{}, fmt.Errorf("unsupported extended devmap kind %q", q.Kind)
+	}
+	if q.Kind == QueryAccess || q.Kind == QueryWriters {
+		if !SupportsSubcommand(ctx, client, args[0]) {
+			// A cancelled or expired call never learned whether the
+			// subcommand exists; report that, not "unsupported".
+			if err := ctx.Err(); err != nil {
+				return devmap.AdvancedResult{}, err
+			}
+			return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
+		}
 	}
 	timeout := client.Timeout
 	if timeout <= 0 {
@@ -426,6 +529,9 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 		detail := strings.TrimSpace(stderr.String())
 		if detail == "" {
 			detail = strings.TrimSpace(stdout.String())
+		}
+		if (q.Kind == QueryAccess || q.Kind == QueryWriters) && isUnsupportedSubcommandDetail(detail) {
+			return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
 		}
 		if detail != "" {
 			return devmap.AdvancedResult{}, fmt.Errorf("devmap %s: %w: %s", q.Kind, runErr, detail)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/input"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
 func TestCancelDuringTurnWithQueuedPromptsDoesNotAutoSubmit(t *testing.T) {
@@ -371,40 +372,90 @@ func TestCloseSessionCancelsTurnDrainsBeforeReleasingLease(t *testing.T) {
 
 	t.Run("bounded drain timeout on stuck turn", func(t *testing.T) {
 		ignore := make(chan struct{})
-		defer close(ignore)
 		h := &closeSyncHost{
 			closeSessionCalled: make(chan string, 1),
 			ignoreCtx:          ignore,
 		}
+		a := NewApp(Dark(), h)
+		a.AddSession("S1", "session one")
+		a.Dispatch(ActionResize{W: 100, H: 30})
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+
 		r := lifecycleRunner(t, 16, h)
+		r.app = a
 		r.closeDrainTimeout = 80 * time.Millisecond
 		r.runEffect(context.Background(), EffectSubmit{SessionID: "S1", Text: "stuck"})
 		r.runEffect(context.Background(), EffectCloseSession{SessionID: "S1"})
 
-		var sawTimeoutNotice, sawRemove bool
+		var closeFailed *actionSessionCloseFailed
 		deadline := time.After(2 * time.Second)
-		for !sawRemove {
+		for closeFailed == nil {
 			select {
 			case act := <-r.actions:
-				switch a := act.(type) {
-				case ActionNotice:
-					if strings.Contains(a.Text, "timed out") {
-						sawTimeoutNotice = true
-					}
+				switch act := act.(type) {
+				case actionSessionCloseFailed:
+					cp := act
+					closeFailed = &cp
 				case actionRemoveSession:
-					if a.ID == "S1" {
-						sawRemove = true
+					if act.ID == "S1" {
+						t.Fatal("actionRemoveSession must not fire when turn outlives drain timeout")
 					}
 				}
 			case <-deadline:
-				t.Fatal("timed out waiting for bounded close teardown")
+				t.Fatal("timed out waiting for actionSessionCloseFailed")
 			}
 		}
-		if !sawTimeoutNotice {
-			t.Fatal("expected timeout notice when closing a stuck turn")
+		if closeFailed.SessionID != "S1" {
+			t.Fatalf("actionSessionCloseFailed.SessionID = %q, want S1", closeFailed.SessionID)
+		}
+		if closeFailed.Err == nil || !strings.Contains(closeFailed.Err.Error(), "lease remains held") {
+			t.Fatalf("actionSessionCloseFailed.Err = %v, want clear lease-held message", closeFailed.Err)
+		}
+		if h.closeCalled.Load() {
+			t.Fatal("Host.CloseSession must not be called while stuck turn is still running")
+		}
+		if busy := r.Busy(""); len(busy) != 1 || busy[0] != "S1" {
+			t.Fatalf("Runner.Busy = %v, want [S1] while stuck turn is still running", busy)
+		}
+
+		// Dispatching actionSessionCloseFailed keeps the view visible in error state.
+		a.Dispatch(*closeFailed)
+		v := a.viewByID("S1")
+		if v == nil {
+			t.Fatal("session S1 was unexpectedly removed on close failure")
+		}
+		if v.Lifecycle() != SessionActive {
+			t.Fatalf("lifecycle after close failure = %v, want SessionActive", v.Lifecycle())
+		}
+		if v.Error() == "" {
+			t.Fatal("expected view error to be populated after close failure")
+		}
+		notice, kind := a.Notice()
+		if kind != StatusBlock || !strings.Contains(notice, "lease remains held") {
+			t.Fatalf("notice = (%q, %v), want StatusBlock mentioning lease remains held", notice, kind)
+		}
+
+		// Once the stuck turn finally exits, Busy clears and a retry closes cleanly.
+		close(ignore)
+		r.turns.Wait()
+		if busy := r.Busy(""); len(busy) != 0 {
+			t.Fatalf("Runner.Busy after stuck turn exit = %v, want empty", busy)
+		}
+		r.runEffect(context.Background(), EffectCloseSession{SessionID: "S1"})
+		removed := false
+		deadline = time.After(2 * time.Second)
+		for !removed {
+			select {
+			case act := <-r.actions:
+				if rm, ok := act.(actionRemoveSession); ok && rm.ID == "S1" {
+					removed = true
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for actionRemoveSession on retry")
+			}
 		}
 		if !h.closeCalled.Load() {
-			t.Fatal("Host.CloseSession was not called after drain timeout")
+			t.Fatal("Host.CloseSession was not called on retry after turn exited")
 		}
 	})
 }
@@ -561,4 +612,186 @@ func TestBoundedActionDrainDoesNotStarveCtrlCDuring512EventBurst(t *testing.T) {
 			t.Fatalf("drained more than one bounded batch before handling Ctrl+C: remaining=%d", len(r.actions))
 		}
 	})
+}
+
+func TestClosingLifecycleStateDashboardChipAndGuards(t *testing.T) {
+	a, _ := newTestApp()
+	a.AddSession("S2", "session two")
+	a.Dispatch(ActionResize{W: 120, H: 30})
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+
+	s1 := a.viewByID("S1")
+	s1.Queue("queued follow-up")
+
+	// Block S1 on two approval cards (one active, one queued behind it).
+	reply1 := make(chan ui.Decision, 1)
+	reply2 := make(chan ui.Decision, 1)
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   ui.Request{ID: "req-1", Rule: "shell", Subject: "cmd1"},
+		Reply:     reply1,
+	})
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   ui.Request{ID: "req-2", Rule: "shell", Subject: "cmd2"},
+		Reply:     reply2,
+	})
+	if s1.Approval() == nil || s1.PendingApprovals() != 1 {
+		t.Fatalf("expected 1 active and 1 pending approval before close; got active=%v pending=%d",
+			s1.Approval() != nil, s1.PendingApprovals())
+	}
+
+	// Switch to dashboard, select S1 (index 0), and press CmdCloseSession (ctrl+x).
+	key(a, "ctrl+g")
+	a.dashboard.Select(0)
+	effects := key(a, "ctrl+x")
+
+	if s1.Lifecycle() != SessionClosing || !s1.Closing() {
+		t.Fatalf("S1 lifecycle = %v, want SessionClosing", s1.Lifecycle())
+	}
+	if len(s1.Queued()) != 0 {
+		t.Fatalf("S1 queued prompts not cleared on close: %v", s1.Queued())
+	}
+	if s1.Approval() != nil || s1.PendingApprovals() != 0 {
+		t.Fatalf("S1 approvals not drained on close: active=%v pending=%d", s1.Approval() != nil, s1.PendingApprovals())
+	}
+
+	var deniedReplies []chan ui.Decision
+	var closeEffCount int
+	for _, eff := range effects {
+		switch e := eff.(type) {
+		case EffectDecide:
+			if e.Decision.Allow {
+				t.Fatal("closing session granted an approval instead of denying it")
+			}
+			deniedReplies = append(deniedReplies, e.Reply)
+		case EffectCloseSession:
+			if e.SessionID != "S1" {
+				t.Fatalf("EffectCloseSession targeted %q, want S1", e.SessionID)
+			}
+			closeEffCount++
+		}
+	}
+	if len(deniedReplies) != 2 || deniedReplies[0] != reply1 || deniedReplies[1] != reply2 {
+		t.Fatalf("expected both active and queued approvals to be denied, got %d decisions", len(deniedReplies))
+	}
+	if closeEffCount != 1 {
+		t.Fatalf("EffectCloseSession count = %d, want 1", closeEffCount)
+	}
+
+	// Render dashboard and verify the closing chip appears on S1's row.
+	buf := render.NewBuffer(120, 30)
+	a.dashboard.Draw(buf, buf.Bounds(), Dark(), a.Views(), "S2", 1, false)
+	var rendered strings.Builder
+	for y := range buf.H {
+		for x := range buf.W {
+			if r := buf.Cell(x, y).R; r != 0 {
+				rendered.WriteRune(r)
+			}
+		}
+		rendered.WriteByte('\n')
+	}
+	if !strings.Contains(rendered.String(), "closing") {
+		t.Fatalf("dashboard did not render closing chip:\n%s", rendered.String())
+	}
+
+	// Duplicate close is a safe no-op.
+	if dup := key(a, "ctrl+x"); len(dup) != 0 {
+		t.Fatalf("duplicate close emitted effects: %#v", dup)
+	}
+
+	// Opening a closing row from dashboard is a safe no-op.
+	if eff := key(a, "enter"); len(eff) != 0 || a.mode != ModeDashboard {
+		t.Fatalf("Enter on closing row switched mode=%v effects=%#v, want ModeDashboard no-op", a.mode, eff)
+	}
+
+	// Renaming a closing row is a safe no-op (no rename overlay).
+	if eff := a.Dispatch(ActionRune{Runes: []rune{'r'}}); len(eff) != 0 || a.overlay != nil {
+		t.Fatalf("rename on closing row opened overlay=%v effects=%#v, want no-op", a.overlay, eff)
+	}
+
+	// Incoming approval request while SessionClosing is denied immediately.
+	reply3 := make(chan ui.Decision, 1)
+	lateEffects := a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   ui.Request{ID: "req-3", Rule: "shell", Subject: "cmd3"},
+		Reply:     reply3,
+	})
+	if len(lateEffects) != 1 {
+		t.Fatalf("late approval effects = %#v, want 1 denyEffect", lateEffects)
+	}
+	if dec, ok := lateEffects[0].(EffectDecide); !ok || dec.Reply != reply3 || dec.Decision.Allow {
+		t.Fatalf("late approval effect = %#v, want denyEffect for reply3", lateEffects[0])
+	}
+	if s1.Approval() != nil {
+		t.Fatal("late approval was pushed onto closing session view")
+	}
+
+	// Direct submit on a closing view is rejected.
+	a.active = 0
+	a.mode = ModeSession
+	s1.Prompt.SetValue("should not submit")
+	if eff := a.forceSubmit(); len(eff) != 0 {
+		t.Fatalf("forceSubmit on closing view emitted %#v, want nil", eff)
+	}
+}
+
+func TestCloseSessionClearsRunnerBusyBeforeRemoveAndDropsLateEvents(t *testing.T) {
+	h := &closeSyncHost{closeSessionCalled: make(chan string, 1)}
+	r := lifecycleRunner(t, 32, h)
+	a := NewApp(Dark(), h)
+	a.AddSession("S1", "session one")
+	a.AddSession("S2", "session two")
+	r.app = a
+
+	// Seed pending/dropped entries for S1 so we verify RemoveSession cleans them.
+	a.hold("S1", ui.Event{Kind: ui.KindNotice, Text: "pre-existing"})
+	a.dropped["S1"] = 2
+
+	r.runEffect(context.Background(), EffectSubmit{SessionID: "S1", Text: "work"})
+	if busy := r.Busy("S2"); len(busy) != 1 || busy[0] != "S1" {
+		t.Fatalf("Runner.Busy(S2) while S1 running = %v, want [S1]", busy)
+	}
+
+	r.runEffect(context.Background(), EffectCloseSession{SessionID: "S1"})
+
+	// A new turn submitted to S1 while closing is in flight must be rejected by Runner.
+	r.startTurn(context.Background(), "S1", func(context.Context) error {
+		t.Error("startTurn executed work on a closing session")
+		return nil
+	})
+
+	// Wait for actionRemoveSession and assert Runner.Busy("S2") is already empty.
+	removed := false
+	deadline := time.After(2 * time.Second)
+	for !removed {
+		select {
+		case act := <-r.actions:
+			if rm, ok := act.(actionRemoveSession); ok && rm.ID == "S1" {
+				if busy := r.Busy("S2"); len(busy) != 0 {
+					t.Fatalf("Runner.Busy(S2) at actionRemoveSession = %v, want empty", busy)
+				}
+				a.Dispatch(rm)
+				removed = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for actionRemoveSession")
+		}
+	}
+
+	if _, ok := a.pending["S1"]; ok {
+		t.Fatal("App.pending still holds closed session S1")
+	}
+	if _, ok := a.dropped["S1"]; ok {
+		t.Fatal("App.dropped still holds closed session S1")
+	}
+
+	// Late ActionEvent for closed S1 must be dropped immediately without leaking into pending/dropped.
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "late event"}})
+	if _, ok := a.pending["S1"]; ok {
+		t.Fatal("late ActionEvent repopulated App.pending for closed session S1")
+	}
+	if _, ok := a.dropped["S1"]; ok {
+		t.Fatal("late ActionEvent repopulated App.dropped for closed session S1")
+	}
 }

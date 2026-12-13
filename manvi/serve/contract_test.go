@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -29,6 +30,38 @@ import (
 // and lease contracts so a host vendors it the same way.
 const contractPath = "../../contracts/serve.ops.schema.json"
 
+// protocol1BaselinePath is the committed protocol 1 baseline snapshot used to
+// enforce strict additive-only compatibility within protocol version 1.
+const protocol1BaselinePath = "testdata/serve.ops.v1.baseline.json"
+
+// deprecatedDevmapStatusParams preserves the protocol 1 DevmapStatusParams
+// schema declaration until protocol 2. No runtime handler is registered.
+type deprecatedDevmapStatusParams struct {
+	Root string `json:"root"`
+}
+
+// deprecatedDevmapQueryParams preserves the protocol 1 DevmapQueryParams
+// schema declaration until protocol 2. No runtime handler is registered.
+type deprecatedDevmapQueryParams struct {
+	Root          string   `json:"root"`
+	Kind          string   `json:"kind"`
+	Query         string   `json:"query,omitempty"`
+	File          string   `json:"file,omitempty"`
+	To            string   `json:"to,omitempty"`
+	Depth         int      `json:"depth"`
+	Limit         int      `json:"limit,omitempty"`
+	Budget        int      `json:"budget,omitempty"`
+	Route         string   `json:"route,omitempty"`
+	Filter        string   `json:"filter,omitempty"`
+	Exact         bool     `json:"exact,omitempty"`
+	At            string   `json:"at,omitempty"`
+	Since         string   `json:"since,omitempty"`
+	MinConfidence float64  `json:"min_confidence,omitempty"`
+	MinRung       string   `json:"min_rung,omitempty"`
+	Targets       []string `json:"targets,omitempty"`
+	Content       string   `json:"content,omitempty"`
+}
+
 // contractTypes are the wire shapes a host sends or reads, by the name the
 // contract gives them. The map is the only hand-kept part of the contract; the
 // field sets are read from the Go types themselves.
@@ -43,6 +76,8 @@ var contractTypes = map[string]reflect.Type{
 	"HelloParams":        reflect.TypeFor[HelloParams](),
 	"HelloResult":        reflect.TypeFor[HelloResult](),
 	"OpLimit":            reflect.TypeFor[OpLimit](),
+	"DevmapStatusParams": reflect.TypeFor[deprecatedDevmapStatusParams](),
+	"DevmapQueryParams":  reflect.TypeFor[deprecatedDevmapQueryParams](),
 	"FileCheckParams":    reflect.TypeFor[FileCheckParams](),
 	"CommandCheckParams": reflect.TypeFor[CommandCheckParams](),
 	"HostScope":          reflect.TypeFor[HostScope](),
@@ -129,6 +164,9 @@ var contractTypes = map[string]reflect.Type{
 	"PRPlanParams":    reflect.TypeFor[PRPlanParams](),
 	"PRExecuteParams": reflect.TypeFor[PRExecuteParams](),
 	"PRCommandResult": reflect.TypeFor[PRCommandResult](),
+	// Multi-persona PR review plane: work.review.pr.
+	"PRReviewParams": reflect.TypeFor[PRReviewParams](),
+	"PRReviewResult": reflect.TypeFor[PRReviewResult](),
 }
 
 // contractOpSpec binds a served operation to its parameter and result type
@@ -138,12 +176,22 @@ type contractOpSpec struct {
 	Params      string `json:"params,omitempty"`
 	Result      string `json:"result,omitempty"`
 	Passthrough string `json:"passthrough,omitempty"`
+	Deprecated  bool   `json:"deprecated,omitempty"`
 }
 
-// contractOperations maps every served operation in the default contract (all
-// always ops and all Go-owned optional ops) to its parameter and result types.
-// Legacy dc-store work.<crud> passthrough ops are gated behind
-// --legacy-workbench-crud and excluded from the default contract.
+// deprecatedProtocol1Operations preserves schema declarations for optional ops
+// retired at runtime within protocol 1 so protocol 1 consumers remain valid
+// until a major protocol 2 bump. No runtime handlers are registered for them.
+var deprecatedProtocol1Operations = map[string]contractOpSpec{
+	"devmap.query":  {Params: "DevmapQueryParams", Result: "RawJSON", Deprecated: true},
+	"devmap.status": {Params: "DevmapStatusParams", Result: "RawJSON", Deprecated: true},
+}
+
+// contractOperations maps every Go-owned served operation (all always ops and
+// all Go-owned optional ops) to its parameter and result types. The 58 legacy
+// dc-store work.<crud> passthrough ops (gated behind --legacy-workbench-crud at
+// runtime) and retired devmap.* ops are emitted as deprecated optional ops in
+// protocol 1 to preserve additive-only compatibility.
 var contractOperations = map[string]contractOpSpec{
 	// Always ops (10).
 	OpHello:                      {Params: "HelloParams", Result: "HelloResult"},
@@ -197,6 +245,7 @@ var contractOperations = map[string]contractOpSpec{
 	OpPRPlan:                          {Params: "PRPlanParams", Result: "PRCommandResult"},
 	OpPRExecute:                       {Params: "PRExecuteParams", Result: "PRCommandResult"},
 	OpVerifyTask:                      {Params: "VerifyTaskParams", Result: "VerifyResult"},
+	OpWorkReviewPR:                    {Params: "PRReviewParams", Result: "PRReviewResult"},
 }
 
 // contractErrorCodes is the canonical sorted list of all E_* wire error codes
@@ -490,11 +539,18 @@ func currentContract(t *testing.T) serveContract {
 	}
 	t.Cleanup(func() { _ = scan.Close() })
 	full := opsOf(t, Options{Modules: []Module{
-		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}, LegacyCRUDProxy: false},
+		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}, LegacyCRUDProxy: true},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
 		PRModule{Workbench: client},
+		&PRReviewModule{},
 	}})
+	for op := range deprecatedProtocol1Operations {
+		if !slices.Contains(full, op) {
+			full = append(full, op)
+		}
+	}
+	slices.Sort(full)
 	var optional []string
 	for _, op := range full {
 		if !slices.Contains(always, op) {
@@ -503,6 +559,19 @@ func currentContract(t *testing.T) serveContract {
 	}
 	opsMap := make(map[string]contractOpSpec, len(full))
 	for op, spec := range contractOperations {
+		opsMap[op] = spec
+	}
+	for _, method := range legacyWorkbenchCRUDMethods {
+		op := "work." + method
+		if _, exists := opsMap[op]; exists {
+			t.Fatalf("passthrough op %q collides with Go-owned contractOperations entry", op)
+		}
+		opsMap[op] = contractOpSpec{Passthrough: "dc-store", Deprecated: true}
+	}
+	for op, spec := range deprecatedProtocol1Operations {
+		if _, exists := opsMap[op]; exists {
+			t.Fatalf("deprecated protocol 1 op %q collides with active contractOperations entry", op)
+		}
 		opsMap[op] = spec
 	}
 	errs := slices.Clone(contractErrorCodes)
@@ -745,9 +814,9 @@ func TestServeContractDeclaresTheSocketServerOpsAdditively(t *testing.T) {
 		{"ServeStatusResult", "owner_id", true},
 		{"ServeStatusResult", "process_id", true},
 		{"ServeStatusResult", "controller", true},
-		{"ServeStatusResult", "has_controller", true},
-		{"ServeStatusResult", "controller_state", true},
-		{"ServeStatusResult", "waiting_clients", true},
+		{"ServeStatusResult", "has_controller", false},
+		{"ServeStatusResult", "controller_state", false},
+		{"ServeStatusResult", "waiting_clients", false},
 		{"ServeStatusResult", "jobs", true},
 		{"ServeStatusResult", "armed_follows", false},
 		{"ServeStatusResult", "blocked_checkouts", false},
@@ -1212,8 +1281,8 @@ func TestServeContractCoversAllOpsEnvelopesAndErrorCodes(t *testing.T) {
 			t.Errorf("optional op %q references undeclared params type %q", op, spec.Params)
 		}
 	}
-	if passthroughCount != 0 {
-		t.Errorf("dc-store passthrough count = %d, want 0 (legacy CRUD proxies must not appear in default contract)", passthroughCount)
+	if want := len(legacyWorkbenchCRUDMethods); passthroughCount != want {
+		t.Errorf("dc-store passthrough count = %d, want %d (deprecated protocol 1 legacy CRUD proxies must stay in ops.optional)", passthroughCount, want)
 	}
 
 	// Every E_* constant declared in non-test manvi/serve/*.go files must be
@@ -1299,4 +1368,206 @@ func TestServeContractDeclaresHelloNegotiationAdditively(t *testing.T) {
 			t.Errorf("%s.%s required = %t, want %t", c.typ, c.field, typ.Fields[c.field].Required, c.required)
 		}
 	}
+}
+
+// checkProtocol1Additive compares a candidate serveContract against a protocol 1
+// baseline snapshot and returns every backward-incompatible change. Within a
+// major protocol version, contracts are strictly additive: ops and types must
+// not be removed, always ops must not be demoted to optional, field types must
+// not change, existing fields must not be removed or become required, and newly
+// added fields on existing types must be optional (required: false).
+func checkProtocol1Additive(baseline, current serveContract) []string {
+	if current.Protocol != baseline.Protocol {
+		return nil
+	}
+	var violations []string
+
+	currentAlways := make(map[string]bool, len(current.Ops.Always))
+	currentAll := make(map[string]bool, len(current.Ops.Always)+len(current.Ops.Optional))
+	for _, op := range current.Ops.Always {
+		currentAlways[op] = true
+		currentAll[op] = true
+	}
+	for _, op := range current.Ops.Optional {
+		currentAll[op] = true
+	}
+
+	for _, op := range baseline.Ops.Always {
+		if !currentAlways[op] {
+			violations = append(violations, fmt.Sprintf("always op %q removed or demoted from ops.always within protocol %d", op, baseline.Protocol))
+		}
+	}
+	for _, op := range baseline.Ops.Optional {
+		if !currentAll[op] {
+			violations = append(violations, fmt.Sprintf("optional op %q removed from contract within protocol %d (keep as deprecated optional until protocol %d)", op, baseline.Protocol, baseline.Protocol+1))
+		}
+	}
+
+	baselineTypeNames := make([]string, 0, len(baseline.Types))
+	for name := range baseline.Types {
+		baselineTypeNames = append(baselineTypeNames, name)
+	}
+	slices.Sort(baselineTypeNames)
+
+	for _, typeName := range baselineTypeNames {
+		baseType := baseline.Types[typeName]
+		currType, ok := current.Types[typeName]
+		if !ok || currType == nil {
+			violations = append(violations, fmt.Sprintf("type %q removed from contract within protocol %d (keep deprecated schema until protocol %d)", typeName, baseline.Protocol, baseline.Protocol+1))
+			continue
+		}
+		checkFieldAdditive(typeName, baseType, currType, &violations)
+	}
+
+	return violations
+}
+
+func checkFieldAdditive(path string, base, curr *contractField, violations *[]string) {
+	if base == nil || curr == nil {
+		return
+	}
+	if base.Type != curr.Type {
+		*violations = append(*violations, fmt.Sprintf("%s: type changed from %q to %q", path, base.Type, curr.Type))
+		return
+	}
+	if len(base.Fields) > 0 || len(curr.Fields) > 0 {
+		baseNames := make([]string, 0, len(base.Fields))
+		for k := range base.Fields {
+			baseNames = append(baseNames, k)
+		}
+		slices.Sort(baseNames)
+		for _, k := range baseNames {
+			bf := base.Fields[k]
+			cf, ok := curr.Fields[k]
+			if !ok || cf == nil {
+				*violations = append(*violations, fmt.Sprintf("%s.%s: field removed", path, k))
+				continue
+			}
+			if !bf.Required && cf.Required {
+				*violations = append(*violations, fmt.Sprintf("%s.%s: field became required: true (add omitempty or contract:\"optional\")", path, k))
+			}
+			checkFieldAdditive(path+"."+k, bf, cf, violations)
+		}
+
+		currNames := make([]string, 0, len(curr.Fields))
+		for k := range curr.Fields {
+			currNames = append(currNames, k)
+		}
+		slices.Sort(currNames)
+		for _, k := range currNames {
+			if _, existed := base.Fields[k]; !existed && curr.Fields[k] != nil && curr.Fields[k].Required {
+				*violations = append(*violations, fmt.Sprintf("%s.%s: new field is required: true within protocol 1 (add omitempty or contract:\"optional\")", path, k))
+			}
+		}
+	}
+	if base.Items != nil && curr.Items != nil {
+		checkFieldAdditive(path+"[]", base.Items, curr.Items, violations)
+	}
+}
+
+// TestServeContractProtocol1AdditiveOnly fails CI if any op is removed, any
+// type is removed, any field is removed or changes type, or any new/existing
+// field becomes required: true relative to the committed protocol 1 baseline.
+func TestServeContractProtocol1AdditiveOnly(t *testing.T) {
+	raw, err := os.ReadFile(protocol1BaselinePath)
+	if err != nil {
+		t.Fatalf("read protocol 1 baseline %s: %v", protocol1BaselinePath, err)
+	}
+	var baseline serveContract
+	if err := json.Unmarshal(raw, &baseline); err != nil {
+		t.Fatalf("parse protocol 1 baseline %s: %v", protocol1BaselinePath, err)
+	}
+	current := currentContract(t)
+	if violations := checkProtocol1Additive(baseline, current); len(violations) > 0 {
+		t.Fatalf("protocol %d contract is not strictly additive relative to %s:\n  - %s",
+			baseline.Protocol, protocol1BaselinePath, strings.Join(violations, "\n  - "))
+	}
+}
+
+func TestCheckProtocol1AdditiveDetectsBreakingChanges(t *testing.T) {
+	makeBase := func() serveContract {
+		return serveContract{
+			Protocol: 1,
+			Ops: contractOps{
+				Always:   []string{"hello"},
+				Optional: []string{"devmap.status", "work.items.list"},
+			},
+			Types: map[string]*contractField{
+				"HelloResult": {
+					Type: "object",
+					Fields: map[string]*contractField{
+						"protocol":   {Type: "integer", Required: true},
+						"hard_rules": {Type: "boolean", Required: false},
+					},
+				},
+				"DevmapStatusParams": {
+					Type: "object",
+					Fields: map[string]*contractField{
+						"root": {Type: "string", Required: true},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("additive changes pass", func(t *testing.T) {
+		base := makeBase()
+		next := makeBase()
+		next.Ops.Optional = append(next.Ops.Optional, "new.optional.op")
+		next.Types["HelloResult"].Fields["new_optional"] = &contractField{Type: "string", Required: false}
+		next.Types["NewType"] = &contractField{
+			Type:   "object",
+			Fields: map[string]*contractField{"id": {Type: "string", Required: true}},
+		}
+		if v := checkProtocol1Additive(base, next); len(v) != 0 {
+			t.Fatalf("expected additive changes to pass, got violations: %v", v)
+		}
+	})
+
+	t.Run("removed optional op fails", func(t *testing.T) {
+		base := makeBase()
+		next := makeBase()
+		next.Ops.Optional = []string{"devmap.status"}
+		if v := checkProtocol1Additive(base, next); len(v) == 0 {
+			t.Fatal("expected violation for removed optional op")
+		}
+	})
+
+	t.Run("removed type fails", func(t *testing.T) {
+		base := makeBase()
+		next := makeBase()
+		delete(next.Types, "DevmapStatusParams")
+		if v := checkProtocol1Additive(base, next); len(v) == 0 {
+			t.Fatal("expected violation for removed type")
+		}
+	})
+
+	t.Run("new required field fails", func(t *testing.T) {
+		base := makeBase()
+		next := makeBase()
+		next.Types["HelloResult"].Fields["breaking_field"] = &contractField{Type: "string", Required: true}
+		if v := checkProtocol1Additive(base, next); len(v) == 0 {
+			t.Fatal("expected violation for new required field")
+		}
+	})
+
+	t.Run("optional field becoming required fails", func(t *testing.T) {
+		base := makeBase()
+		next := makeBase()
+		next.Types["HelloResult"].Fields["hard_rules"].Required = true
+		if v := checkProtocol1Additive(base, next); len(v) == 0 {
+			t.Fatal("expected violation for optional field becoming required")
+		}
+	})
+
+	t.Run("protocol bump allows breaking changes", func(t *testing.T) {
+		base := makeBase()
+		next := makeBase()
+		next.Protocol = 2
+		next.Ops.Optional = nil
+		delete(next.Types, "DevmapStatusParams")
+		if v := checkProtocol1Additive(base, next); len(v) != 0 {
+			t.Fatalf("expected protocol 2 to bypass protocol 1 baseline guard, got: %v", v)
+		}
+	})
 }

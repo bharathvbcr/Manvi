@@ -1,19 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -71,6 +77,11 @@ func tuiTurn(t *testing.T, p *replay.Provider, set map[string]string) []llm.Requ
 // repository of its own.
 func tuiTurnHost(t *testing.T, p *replay.Provider, set map[string]string) *harnessHost {
 	t.Helper()
+	return tuiTurnHostWithProvider(t, p, "m", set)
+}
+
+func tuiTurnHostWithProvider(t *testing.T, p llm.Provider, model string, set map[string]string) *harnessHost {
+	t.Helper()
 	// The sensor captures a baseline of the working tree, so the turn runs in
 	// a repository of its own, with the native surface production builds.
 	t.Chdir(e2eRepo(t))
@@ -90,7 +101,7 @@ func tuiTurnHost(t *testing.T, p *replay.Provider, set map[string]string) *harne
 		native:   native,
 		pipeline: pipeline,
 		subMeter: &subAgentMeter{},
-		provider: p, registry: models, model: "m",
+		provider: p, registry: models, model: model,
 	}
 	h := &harnessHost{reg: reg, sessions: map[string]*tuiSession{"S1": s}}
 	t.Cleanup(h.Flush)
@@ -137,23 +148,118 @@ func TestTheTUITestRegistryReadsNeitherTheEnvironmentNorAnyFile(t *testing.T) {
 			t.Fatalf("%s resolved from %v (%q); the TUI test helper's registry is not hermetic", key, v.Origin, v.Raw)
 		}
 	}
-	if got := tuiMaxTokens(reg); got != 8192 {
-		t.Fatalf("tuiMaxTokens = %d, want the face's default 8192", got)
+	prov, _, err := reg.String(flags.LLMDefaultProvider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tuiMaxTokens(prov); got != 8192 {
+		t.Fatalf("tuiMaxTokens(%q) = %d, want the face's default 8192", prov, got)
 	}
 }
 
-// TestTheTUIBoundsOutputAtTheLocalCap: with the local provider selected, the
-// operator's local output cap is the bound.
+// TestTheTUIBoundsOutputAtTheLocalCap: with the local provider attached, the
+// TUI leaves MaxTokens at 0 so local.Adapter applies the discovered and clamped
+// output cap (and honours any smaller operator cap in llm.local.max_output_tokens).
 func TestTheTUIBoundsOutputAtTheLocalCap(t *testing.T) {
-	reqs := tuiTurn(t, truncatedThenDone(), map[string]string{
+	p := replay.New(replay.Fixture{
+		Provider: "local",
+		Capabilities: []llm.Capability{{
+			Provider: "local", Model: "m", ContextWindow: 32768,
+			MaxOutputTokens: 16384, SupportsTools: true, SupportsStreaming: true,
+		}},
+		Turns: []replay.Turn{
+			{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "done"}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "done"}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: 100, OutputTokens: 10},
+			},
+		},
+	})
+	reqs := tuiTurn(t, p, map[string]string{
 		"llm.provider.default":        "local",
 		"llm.local.max_output_tokens": "1234",
 	})
 	if len(reqs) == 0 {
 		t.Fatal("the model was never asked")
 	}
-	if got := reqs[0].MaxTokens; got != 1234 {
-		t.Fatalf("TUI request MaxTokens = %d, want the local cap 1234", got)
+	if got := reqs[0].MaxTokens; got != 0 {
+		t.Fatalf("TUI request MaxTokens = %d, want 0 (delegated to local adapter)", got)
+	}
+}
+
+// TestTheTUILocalAdapterClampsOutputToSmallDiscoveredWindow exercises the TUI
+// submit path against a real local.Adapter talking to a server that reports
+// n_ctx: 8192 on /props. With default flags (llm.local.max_output_tokens=16384)
+// the TUI must delegate the cap to local.Adapter so it clamps to 4096 instead
+// of failing Capability.Validate; an explicit smaller cap (1234) is still
+// honoured.
+func TestTheTUILocalAdapterClampsOutputToSmallDiscoveredWindow(t *testing.T) {
+	const model = "qwen-local"
+	tests := []struct {
+		name      string
+		extraFlag map[string]string
+		wantMax   int64
+	}{
+		{
+			name:    "default_flags_clamped_to_half_window",
+			wantMax: 4096,
+		},
+		{
+			name: "explicit_smaller_cap_honored",
+			extraFlag: map[string]string{
+				flags.LLMLocalMaxOutputTokens: "1234",
+			},
+			wantMax: 1234,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var sentMaxTokens atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+				case "/props":
+					_ = json.NewEncoder(w).Encode(map[string]any{"default_generation_settings": map[string]any{"n_ctx": 8192}})
+				case "/v1/chat/completions":
+					var body struct {
+						MaxTokens int `json:"max_tokens"`
+					}
+					_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
+					sentMaxTokens.Store(int64(body.MaxTokens))
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+					_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			set := map[string]string{
+				flags.LLMDefaultProvider: "local",
+				flags.LLMLocalBaseURL:    srv.URL + "/v1",
+			}
+			for k, v := range tc.extraFlag {
+				set[k] = v
+			}
+
+			reg := registryWith(t, set)
+			cfg, err := localConfig(reg)
+			if err != nil {
+				t.Fatalf("localConfig: %v", err)
+			}
+			adapter := local.New(cfg, nil)
+			h := tuiTurnHostWithProvider(t, adapter, model, set)
+			if err := h.Submit(context.Background(), "S1", "answer me"); err != nil {
+				t.Fatalf("Submit: %v", err)
+			}
+			if got := sentMaxTokens.Load(); got != tc.wantMax {
+				t.Fatalf("sent max_tokens = %d, want %d", got, tc.wantMax)
+			}
+		})
 	}
 }
 
@@ -439,7 +545,7 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 	t.Run("flag toggle preserves activations and restores all schemas", func(t *testing.T) {
 		ctx := context.Background()
 		p := simpleProvider("local", 4)
-		h := tuiTurnHost(t, p, nil)
+		h := tuiTurnHost(t, p, map[string]string{flags.LLMLocalDynamicTools: "true"})
 		s := h.sessions["S1"]
 		allCount := len(s.pipeline.Schemas())
 		discoveryCount := discoveryToolCount(s.pipeline)
@@ -534,7 +640,7 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 	t.Run("provider switch to anthropic and back to local", func(t *testing.T) {
 		ctx := context.Background()
 		localProv := simpleProvider("local", 3)
-		h := tuiTurnHost(t, localProv, nil)
+		h := tuiTurnHost(t, localProv, map[string]string{flags.LLMLocalDynamicTools: "true"})
 		s := h.sessions["S1"]
 		// The base pipeline is not dynamic, so ActiveSchemas is every tool a static
 		// turn offers: the discovery-only tools are never part of it.
@@ -629,4 +735,104 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 			t.Fatalf("turn 4: expected narrowed dynamic schemas (< %d), got %d", allCount, len(localReqs[2].Tools))
 		}
 	})
+}
+
+// TestLocalDefaultStaticToolsByteIdenticalAcrossStepsAndTurns verifies that
+// default local sessions start with dynamic mode disabled, declare all
+// registered non-discovery tools on step 1, and send byte-identical serialized
+// tools JSON across multi-step and multi-turn runs.
+func TestLocalDefaultStaticToolsByteIdenticalAcrossStepsAndTurns(t *testing.T) {
+	ctx := context.Background()
+	localProv := replay.New(replay.Fixture{
+		Provider: "local",
+		Capabilities: []llm.Capability{{
+			Provider: "local", Model: "m", ContextWindow: 32768,
+			MaxOutputTokens: 16384, SupportsTools: true, SupportsStreaming: true,
+		}},
+		Turns: []replay.Turn{
+			// Turn 1, Step 1: call an extended tool directly without activating it first.
+			{
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{
+							ID:        "call-1",
+							Name:      "devcouncil_list_artifacts",
+							Arguments: json.RawMessage(`{}`),
+						},
+					},
+				},
+				StopReason: llm.StopToolUse,
+			},
+			// Turn 1, Step 2: finish turn 1 after tool result.
+			{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "turn 1 done"}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "turn 1 done"}}},
+				StopReason: llm.StopEndTurn,
+			},
+			// Turn 2, Step 1: call another tool.
+			{
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{
+							ID:        "call-2",
+							Name:      "devcouncil_git_status",
+							Arguments: json.RawMessage(`{}`),
+						},
+					},
+				},
+				StopReason: llm.StopToolUse,
+			},
+			// Turn 2, Step 2: finish turn 2.
+			{
+				Chunks:     []llm.Chunk{{Kind: llm.ChunkText, Text: "turn 2 done"}},
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "turn 2 done"}}},
+				StopReason: llm.StopEndTurn,
+			},
+		},
+	})
+
+	h := tuiTurnHost(t, localProv, nil)
+	s := h.sessions["S1"]
+	wantCount := len(s.pipeline.ActiveSchemas())
+
+	if err := h.Submit(ctx, "S1", "list artifacts"); err != nil {
+		t.Fatalf("turn 1 Submit: %v", err)
+	}
+	if turnRegistry(s).IsDynamic() {
+		t.Fatal("default local session must start with IsDynamic() == false")
+	}
+
+	if err := h.Submit(ctx, "S1", "check git status"); err != nil {
+		t.Fatalf("turn 2 Submit: %v", err)
+	}
+	if turnRegistry(s).IsDynamic() {
+		t.Fatal("default local session turn 2 must keep IsDynamic() == false")
+	}
+
+	reqs := localProv.Requests()
+	if len(reqs) != 4 {
+		t.Fatalf("got %d requests across 2 multi-step turns, want 4", len(reqs))
+	}
+	if got := len(reqs[0].Tools); got != wantCount {
+		t.Fatalf("step 1 offered %d tools, want all %d static tools", got, wantCount)
+	}
+	if !hasToolSchema(reqs[0].Tools, "devcouncil_list_artifacts") || !hasToolSchema(reqs[0].Tools, "devcouncil_git_status") {
+		t.Fatal("step 1 missing extended tools under default static local mode")
+	}
+
+	firstBytes, err := json.Marshal(reqs[0].Tools)
+	if err != nil {
+		t.Fatalf("marshal step 1 tools: %v", err)
+	}
+	for i := 1; i < len(reqs); i++ {
+		gotBytes, err := json.Marshal(reqs[i].Tools)
+		if err != nil {
+			t.Fatalf("marshal request %d tools: %v", i, err)
+		}
+		if !bytes.Equal(firstBytes, gotBytes) {
+			t.Fatalf("request %d serialized tools JSON differed from step 1 (KV cache invalidation)", i)
+		}
+	}
 }

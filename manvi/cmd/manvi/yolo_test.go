@@ -100,7 +100,7 @@ func TestDoctorPrintsThePostureNotice(t *testing.T) {
 	var out bytes.Buffer
 	// doctor probes the store and the verifier, and reports them unavailable
 	// rather than failing; the posture block above that is what this asserts.
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	text := strings.Join(strings.Fields(out.String()), " ")
@@ -383,7 +383,7 @@ func TestDoctorDoesNotAttributeTheIndexsCountsToTheArtifact(t *testing.T) {
 	t.Setenv("MANVI_GRAPH", graph)
 
 	var out bytes.Buffer
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	text := strings.Join(strings.Fields(out.String()), " ")

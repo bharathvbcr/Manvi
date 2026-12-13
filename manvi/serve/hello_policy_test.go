@@ -92,16 +92,16 @@ func TestHelloExposesPolicyFlags(t *testing.T) {
 			if hello.Posture != tc.wantPosture {
 				t.Errorf("Posture = %q, want %q", hello.Posture, tc.wantPosture)
 			}
-			if hello.HardRules != tc.wantHardRules {
+			if hello.HardRules == nil || *hello.HardRules != tc.wantHardRules {
 				t.Errorf("HardRules = %v, want %v", hello.HardRules, tc.wantHardRules)
 			}
 			if hello.HardRulesOrigin != tc.wantOrigin {
 				t.Errorf("HardRulesOrigin = %q, want %q", hello.HardRulesOrigin, tc.wantOrigin)
 			}
-			if hello.AllowNeighbors != tc.wantNeighbors {
+			if hello.AllowNeighbors == nil || *hello.AllowNeighbors != tc.wantNeighbors {
 				t.Errorf("AllowNeighbors = %v, want %v", hello.AllowNeighbors, tc.wantNeighbors)
 			}
-			if hello.AllowSameDir != tc.wantSameDir {
+			if hello.AllowSameDir == nil || *hello.AllowSameDir != tc.wantSameDir {
 				t.Errorf("AllowSameDir = %v, want %v", hello.AllowSameDir, tc.wantSameDir)
 			}
 			if hello.CommandAllowlistDefault != tc.wantCmdDefault {
@@ -166,10 +166,10 @@ func TestHelloExposesPolicyFlagsOverSocket(t *testing.T) {
 	if err := json.Unmarshal(resp.Result, &hello); err != nil {
 		t.Fatalf("decode hello: %v", err)
 	}
-	if hello.HardRules != false || hello.HardRulesOrigin != "env" {
+	if hello.HardRules == nil || *hello.HardRules != false || hello.HardRulesOrigin != "env" {
 		t.Errorf("hard rules = (%v, %q), want (false, %q)", hello.HardRules, hello.HardRulesOrigin, "env")
 	}
-	if hello.AllowNeighbors != false || hello.AllowSameDir != true {
+	if hello.AllowNeighbors == nil || *hello.AllowNeighbors != false || hello.AllowSameDir == nil || *hello.AllowSameDir != true {
 		t.Errorf("scope flags = (neighbors=%v, same_dir=%v), want (false, true)", hello.AllowNeighbors, hello.AllowSameDir)
 	}
 	if hello.CommandAllowlistDefault != "enforce" {

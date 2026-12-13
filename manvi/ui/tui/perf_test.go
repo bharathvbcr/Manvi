@@ -941,3 +941,157 @@ func TestDashboardPreviewTicksPreserveEntryCacheAndHandleEdgeCases(t *testing.T)
 		t.Fatalf("tail lines not in chronological order: first=%q last=%q", rows[0].Text(), rows[len(rows)-1].Text())
 	}
 }
+
+func TestInspectorThinkCacheReusedAcrossScrollAndInvalidatesOnUnicode(t *testing.T) {
+	a := NewApp(unicodeDark(), &stubHost{})
+	v := a.AddSession("S1", "session one")
+	var sb strings.Builder
+	for i := 1; i <= 40; i++ {
+		sb.WriteString("cached-thought-line-" + itoa(i) + "\n")
+	}
+	v.Apply(ui.Event{Kind: ui.KindReasoning, Text: sb.String()})
+
+	ins := v.Inspector
+	ins.Open = true
+	ins.SetTab(TabThink)
+	drawAt(a, 160, 20)
+
+	if len(ins.cache.thinkLines) == 0 {
+		t.Fatal("expected populated thinkLines cache")
+	}
+	linesPtr := &ins.cache.thinkLines[0]
+
+	// Manual scrolling and idle redraws must reuse cached lines without re-wrapping.
+	for _, delta := range []int{-3, -3, 2, 10} {
+		ins.ScrollBy(delta)
+		drawAt(a, 160, 20)
+		if &ins.cache.thinkLines[0] != linesPtr {
+			t.Fatalf("manual scroll delta %d recomputed cachedThinkLines", delta)
+		}
+	}
+
+	// Changing Theme.Unicode with the same Theme.Name must invalidate the cache.
+	a.Theme.Unicode = !a.Theme.Unicode
+	drawAt(a, 160, 20)
+	if ins.cache.thinkUnicode != a.Theme.Unicode {
+		t.Fatalf("expected cache.thinkUnicode=%v, got %v", a.Theme.Unicode, ins.cache.thinkUnicode)
+	}
+	if &ins.cache.thinkLines[0] == linesPtr {
+		t.Fatal("changing Theme.Unicode failed to invalidate cachedThinkLines")
+	}
+}
+
+func TestWorkCapsuleMemoizesEditStatsAndSkipsLiveReasoningRebuilds(t *testing.T) {
+	s := NewScrollback()
+	s.StackWork = true
+	th := Dark()
+	buf := render.NewBuffer(120, 30)
+	r := buf.Bounds()
+
+	s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "multi-edit turn"})
+
+	// Add 2 patch_file calls, 1 write_file call, and 1 failing exec_command (safety-pinned).
+	patchArgs1 := []byte(`{"path":"a.go","target_content":"old1\nold2\n","replacement_content":"new1\nnew2\nnew3\n"}`)
+	patchArgs2 := []byte(`{"path":"b.go","target_content":"x\n","replacement_content":"y\nz\n"}`)
+	writeArgs := []byte(`{"path":"c.go","content":"line1\nline2\nline3\nline4\n"}`)
+
+	s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "patch_file", Arguments: patchArgs1})
+	patchEntry1 := s.entries[len(s.entries)-1]
+	s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "patch_file", Text: "patched a.go"})
+
+	s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "patch_file", Arguments: patchArgs2})
+	patchEntry2 := s.entries[len(s.entries)-1]
+	s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "patch_file", Text: "patched b.go"})
+
+	s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "write_file", Arguments: writeArgs})
+	writeEntry := s.entries[len(s.entries)-1]
+	s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "write_file", Text: "wrote c.go"})
+
+	// Safety-pinned failing command inside the same work capsule.
+	s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "exec_command", Arguments: []byte(`{"command":"go test"}`)})
+	s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "exec_command", Text: "FAIL: exit status 1", IsError: true})
+
+	// Start a live reasoning step at the tail of the work run.
+	s.Append(ui.Event{Kind: ui.KindReasoning, Text: "initial reasoning "})
+
+	s.Draw(buf, r, th, true)
+
+	// Verify memoized edit stats were computed once and match expected counts:
+	// patch1: +3/-2, patch2: +2/-1, write: +4/-0 => total +9/-3 across 3 edits.
+	if !patchEntry1.editStatsDone || patchEntry1.editAdded != 3 || patchEntry1.editRemoved != 2 {
+		t.Fatalf("patchEntry1 stats = done:%v +%d/-%d, want true +3/-2", patchEntry1.editStatsDone, patchEntry1.editAdded, patchEntry1.editRemoved)
+	}
+	if !patchEntry2.editStatsDone || patchEntry2.editAdded != 2 || patchEntry2.editRemoved != 1 {
+		t.Fatalf("patchEntry2 stats = done:%v +%d/-%d, want true +2/-1", patchEntry2.editStatsDone, patchEntry2.editAdded, patchEntry2.editRemoved)
+	}
+	if !writeEntry.editStatsDone || writeEntry.editAdded != 4 || writeEntry.editRemoved != 0 {
+		t.Fatalf("writeEntry stats = done:%v +%d/-%d, want true +4/-0", writeEntry.editStatsDone, writeEntry.editAdded, writeEntry.editRemoved)
+	}
+
+	// Memoized editStats must perform zero allocations (no json.Unmarshal or strings.Split).
+	if allocs := testing.AllocsPerRun(50, func() {
+		a, rm := patchEntry1.editStats("patch_file")
+		if a != 3 || rm != 2 {
+			t.Fatalf("unexpected memoized patch stats +%d/-%d", a, rm)
+		}
+	}); allocs != 0 {
+		t.Fatalf("memoized patch_file editStats allocated %.1f times, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		a, rm := writeEntry.editStats("write_file")
+		if a != 4 || rm != 0 {
+			t.Fatalf("unexpected memoized write stats +%d/-%d", a, rm)
+		}
+	}); allocs != 0 {
+		t.Fatalf("memoized write_file editStats allocated %.1f times, want 0", allocs)
+	}
+
+	frame := rectString(buf, r)
+	if !strings.Contains(frame, "3 edits") || !strings.Contains(frame, "+9") || !strings.Contains(frame, "-3") {
+		t.Fatalf("expected collapsed capsule header with 3 edits +9 -3:\n%s", frame)
+	}
+	if !strings.Contains(frame, "FAIL: exit status 1") {
+		t.Fatalf("safety-pinned failure row missing beneath collapsed capsule:\n%s", frame)
+	}
+
+	// Record layout slot state before streaming 100 live reasoning deltas.
+	if len(s.layout) == 0 {
+		t.Fatal("expected populated scrollback layout")
+	}
+	rowsPtr := &s.layout[0]
+	entryCount := len(s.entries)
+
+	for i := 0; i < 100; i++ {
+		s.Append(ui.Event{Kind: ui.KindReasoning, Text: "delta-" + itoa(i) + " "})
+		s.Draw(buf, r, th, true)
+		if &s.layout[0] != rowsPtr {
+			t.Fatalf("reasoning delta %d rebuilt collapsed work capsule layout", i)
+		}
+		for k := range s.slots {
+			if s.slots[k].used && s.slots[k].valid != entryCount {
+				t.Fatalf("reasoning delta %d invalidated layout slot %d (valid=%d want=%d)", i, k, s.slots[k].valid, entryCount)
+			}
+		}
+	}
+
+	// Safety-pinned failure row must still be visible after 100 reasoning deltas.
+	if frame = rectString(buf, r); !strings.Contains(frame, "FAIL: exit status 1") {
+		t.Fatalf("safety-pinned row disappeared after reasoning deltas:\n%s", frame)
+	}
+
+	// Starting a new tool call must immediately rebuild and show the running tool.
+	s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "patch_file", Arguments: patchArgs2})
+	s.Draw(buf, r, th, true)
+	frame = rectString(buf, r)
+	if !strings.Contains(frame, "Editing b.go") || !strings.Contains(frame, "4 edits") {
+		t.Fatalf("capsule did not update immediately on new ToolStart:\n%s", frame)
+	}
+
+	// Finishing that tool call with an error must immediately pin the new failure.
+	s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "patch_file", Text: "patch conflict on b.go", IsError: true})
+	s.Draw(buf, r, th, true)
+	frame = rectString(buf, r)
+	if !strings.Contains(frame, "patch conflict on b.go") {
+		t.Fatalf("capsule did not pin failing ToolResult immediately:\n%s", frame)
+	}
+}

@@ -18,6 +18,23 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 		"command gh pr close 12",
 		"echo ok && gh pr merge 12",
 		"echo $(gh pr close 12)",
+		// gh api REST merge
+		"gh api -X PUT repos/acme/gitpulse/pulls/42/merge",
+		"gh api --method=PUT repos/{owner}/{repo}/pulls/42/merge -f merge_method=squash",
+		"gh api https://api.github.com/repos/acme/gitpulse/pulls/42/merge?commit_title=x",
+		"gh -R acme/gitpulse api repos/acme/gitpulse/pulls/42/merge",
+		// gh api REST close
+		"gh api -X PATCH repos/acme/gitpulse/pulls/7 -f state=closed",
+		"gh api --method PATCH repos/{owner}/{repo}/pulls/7 -F state=closed",
+		"gh api -X POST repos/acme/gitpulse/pulls/7 --input close.json",
+		"gh api repos/acme/gitpulse/pulls/7 --input=-",
+		// gh api GraphQL mutations & fail-closed payloads
+		`gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api graphql -F query='mutation { closePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api https://api.github.com/graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		"gh api graphql --input mutation.json",
+		"gh api graphql -F query=@mutation.graphql",
+		"echo $(gh api -X PUT repos/acme/gitpulse/pulls/42/merge)",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command: cmd,
@@ -43,6 +60,11 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndAllowsExplicitAllowlis
 		"gh pr review 7 --approve",
 		"gh pr checkout 7",
 		`echo "gh pr merge 1"`,
+		"gh api repos/acme/gitpulse/pulls/7",
+		"gh api -X GET repos/acme/gitpulse/pulls/7",
+		"gh api repos/acme/gitpulse/issues",
+		"gh api -X PATCH repos/acme/gitpulse/pulls/7 -f title=updated",
+		`gh api graphql -f query='query { viewer { login } }'`,
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command: cmd,
@@ -64,36 +86,94 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndAllowsExplicitAllowlis
 }
 
 func TestPostureDemoteUnitGuard(t *testing.T) {
-	denied := policy.Decision{
-		Action:   policy.Deny,
-		Severity: policy.Soft,
-		Rule:     policy.RuleCommandNotAllowed,
-		Target:   "gh pr merge 1",
-	}
-	got := PostureHost.demote(denied, "host")
-	if got.Action != policy.Deny || got.Demoted != "" {
-		t.Fatalf("PostureHost.demote demoted gh pr merge: %+v", got)
-	}
-
-	deniedClose := policy.Decision{
-		Action:   policy.Deny,
-		Severity: policy.Soft,
-		Rule:     policy.RuleCommandNotAllowed,
-		Target:   "gh pr close 2 --delete-branch",
-	}
-	gotClose := PostureHost.demote(deniedClose, "host")
-	if gotClose.Action != policy.Deny || gotClose.Demoted != "" {
-		t.Fatalf("PostureHost.demote demoted gh pr close: %+v", gotClose)
+	for _, target := range []string{
+		"gh pr merge 1",
+		"gh pr close 2 --delete-branch",
+		"gh api -X PUT repos/acme/gitpulse/pulls/1/merge",
+		"gh api --method=PUT /repos/{owner}/{repo}/pulls/1/merge",
+		"gh api -X PATCH repos/acme/gitpulse/pulls/2 -f state=closed",
+		"gh api /graphql --input payload.json",
+	} {
+		denied := policy.Decision{
+			Action:   policy.Deny,
+			Severity: policy.Soft,
+			Rule:     policy.RuleCommandNotAllowed,
+			Target:   target,
+		}
+		got := PostureHost.demote(denied, "host")
+		if got.Action != policy.Deny || got.Demoted != "" {
+			t.Fatalf("PostureHost.demote demoted %q: %+v", target, got)
+		}
 	}
 
-	deniedOther := policy.Decision{
-		Action:   policy.Deny,
-		Severity: policy.Soft,
-		Rule:     policy.RuleCommandNotAllowed,
-		Target:   "gh pr view 2",
+	for _, target := range []string{
+		"gh pr view 2",
+		"gh api repos/acme/gitpulse/pulls/2",
+		`gh api graphql -f query='query { viewer { login } }'`,
+	} {
+		deniedOther := policy.Decision{
+			Action:   policy.Deny,
+			Severity: policy.Soft,
+			Rule:     policy.RuleCommandNotAllowed,
+			Target:   target,
+		}
+		gotOther := PostureHost.demote(deniedOther, "host")
+		if gotOther.Action != policy.Allow || gotOther.Demoted != "host" {
+			t.Fatalf("PostureHost.demote should still demote %q: %+v", target, gotOther)
+		}
 	}
-	gotOther := PostureHost.demote(deniedOther, "host")
-	if gotOther.Action != policy.Allow || gotOther.Demoted != "host" {
-		t.Fatalf("PostureHost.demote should still demote gh pr view: %+v", gotOther)
+}
+
+func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHost(t *testing.T) {
+	const pinned = "feat/fix-ci-123"
+
+	// Allowed: explicit push strictly to refs/heads/<AllowedPushBranch> with no forbidden flags.
+	for _, cmd := range []string{
+		"git push origin refs/heads/" + pinned,
+		"git push origin HEAD:refs/heads/" + pinned,
+		"git push origin " + pinned + ":refs/heads/" + pinned,
+		"git -c user.name=bot push origin refs/heads/" + pinned,
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:           cmd,
+			AllowedPushBranch: pinned,
+		}))[0])
+		if d.Action != policy.Allow {
+			t.Errorf("allowed branch-pinned push %q: got action=%q rule=%q severity=%q reason=%q, want allow",
+				cmd, d.Action, d.Rule, d.Severity, d.Reason)
+		}
+	}
+
+	// Blocked as policy.Hard even under PostureHost: force flags, main, other branches,
+	// tags, deletions, --all, --mirror, bare push, and gh pr merge/close.
+	for _, cmd := range []string{
+		"git push --force origin refs/heads/" + pinned,
+		"git push -f origin refs/heads/" + pinned,
+		"git push --force-with-lease origin refs/heads/" + pinned,
+		"git push origin +HEAD:refs/heads/" + pinned,
+		"git push origin main",
+		"git push origin refs/heads/main",
+		"git push origin refs/heads/other-branch",
+		"git push origin --tags",
+		"git push origin --all",
+		"git push origin --mirror",
+		"git push origin --delete " + pinned,
+		"git push origin :refs/heads/" + pinned,
+		"git push origin",
+		"git push",
+		"echo ok && git push origin refs/heads/main",
+		"echo $(git push --force origin refs/heads/" + pinned + ")",
+		"gh pr merge 42 --squash",
+		"gh pr close 42",
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:           cmd,
+			AllowedPushBranch: pinned,
+			AllowedCommands:   []string{cmd}, // even if allowlisted, Hard rules must block!
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("blocked command %q: got action=%q severity=%q rule=%q demoted=%q, want Hard deny",
+				cmd, d.Action, d.Severity, d.Rule, d.Demoted)
+		}
 	}
 }

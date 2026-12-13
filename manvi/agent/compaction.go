@@ -2,14 +2,17 @@ package agent
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"net/http"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -351,12 +354,14 @@ func PlanCompactionFor(
 	// the bytes the result holds, so the step's saving is audited in bytes as it
 	// always was.
 	type candidate struct {
-		id         llm.CallID
-		occurrence int
-		text       string
-		images     int
-		size       int
-		tokens     int
+		id               llm.CallID
+		occurrence       int
+		text             string
+		images           int
+		size             int
+		tokens           int
+		inTail           bool
+		alreadyCompacted bool
 	}
 	// shortened is the text the candidate is replaced with at a floor: its text
 	// cut to the floor, then the notice for any images removed with it.
@@ -368,7 +373,7 @@ func PlanCompactionFor(
 		return short
 	}
 	var eligible []candidate
-	var tailEligible []candidate
+	var allCandidates []candidate
 
 	var compacted map[llm.ResultKey]struct{}
 	if len(done) > 0 {
@@ -391,12 +396,9 @@ func PlanCompactionFor(
 			// compacted.
 			seen[tr.ToolCallID]++
 			occurrence := seen[tr.ToolCallID]
-			if _, skip := already[tr.ToolCallID]; skip {
-				continue
-			}
-			if _, skip := compacted[llm.ResultKey{ID: tr.ToolCallID, Occurrence: occurrence}]; skip {
-				continue
-			}
+			_, skipByID := already[tr.ToolCallID]
+			_, skipByKey := compacted[llm.ResultKey{ID: tr.ToolCallID, Occurrence: occurrence}]
+			alreadyCompacted := skipByID || skipByKey
 			var body strings.Builder
 			images, imageTokens, imageBytes := 0, 0, 0
 			for _, inner := range tr.Content {
@@ -419,19 +421,22 @@ func PlanCompactionFor(
 			}
 			cand := candidate{
 				id: tr.ToolCallID, occurrence: occurrence, text: text, images: images,
-				size:   len(text) + imageBytes,
-				tokens: estimate(text) + int(float64(imageTokens)*scale),
+				size:             len(text) + imageBytes,
+				tokens:           estimate(text) + int(float64(imageTokens)*scale),
+				inTail:           i >= cutoff,
+				alreadyCompacted: alreadyCompacted,
 			}
-			if i < cutoff {
+			allCandidates = append(allCandidates, cand)
+			if !alreadyCompacted && !cand.inTail {
 				eligible = append(eligible, cand)
-			} else {
-				tailEligible = append(tailEligible, cand)
 			}
 		}
 	}
 
-	// Pass 1: compact older tool results outside ProtectedTail toward
-	// budget.Target() using compactFloors, preserving the recent working set.
+	// Pass 1 (Tier 1): compact older uncompacted tool results outside
+	// ProtectedTail toward budget.Target() using compactFloors, preserving the
+	// recent working set and prefix cache on normal turns.
+	plannedKeys := make(map[llm.ResultKey]struct{})
 	if len(eligible) > 0 {
 		need := before - budget.Target()
 
@@ -468,6 +473,7 @@ func PlanCompactionFor(
 				continue
 			}
 			saved += gain
+			plannedKeys[llm.ResultKey{ID: c.id, Occurrence: c.occurrence}] = struct{}{}
 			plan.Steps = append(plan.Steps, CompactionStep{
 				ToolCallID: c.id, Occurrence: c.occurrence, Text: short,
 				FromBytes: c.size, ToBytes: len(short),
@@ -476,56 +482,113 @@ func PlanCompactionFor(
 		plan.After = before - saved
 	}
 
-	// Pass 2 (tail-breach fallback): if history still exceeds budget.Threshold()
-	// after Pass 1 (including when Pass 1 had zero eligible candidates), shorten
-	// oversized tool results inside ProtectedTail using the wider tail floor
-	// ladder so the request fits under budget.Threshold().
-	if plan.After > budget.Threshold() && len(tailEligible) > 0 {
-		tailNeed := plan.After - budget.Threshold()
-		tailChosen := tailCompactFloors[len(tailCompactFloors)-1]
-		for _, floor := range tailCompactFloors {
-			total := 0
-			for _, c := range tailEligible {
-				short := shortened(c, floor)
-				gain := c.tokens - estimate(short)
-				if c.images == 0 {
-					if len(short) >= len(c.text) {
-						continue
-					}
-				} else if gain <= 0 {
-					continue
-				}
-				if gain > 0 {
-					total += gain
-				}
-			}
-			if total >= tailNeed {
-				tailChosen = floor
-				break
-			}
+	// Pass 2 (Tier 2 — protected-tail relaxation & re-compaction): when Tier 1
+	// still leaves history over budget.Threshold(), first compact older tool
+	// results inside ProtectedTail and re-compact previously compacted
+	// wide/medium results down to compactFloorTight, oldest first, until
+	// history fits budget.Target(). Only if the newest tool result alone still
+	// keeps the request above budget.Threshold() is it compacted as well.
+	if plan.After > budget.Threshold() && len(allCandidates) > 0 {
+		var newestTail *candidate
+		last := allCandidates[len(allCandidates)-1]
+		if last.inTail {
+			newestTail = &allCandidates[len(allCandidates)-1]
 		}
 
-		tailSaved := 0
-		for _, c := range tailEligible {
-			if tailSaved >= tailNeed {
-				break
+		var tier2Older []candidate
+		for idx := range allCandidates {
+			c := allCandidates[idx]
+			if newestTail != nil && idx == len(allCandidates)-1 {
+				continue
 			}
-			short := shortened(c, tailChosen)
+			if _, doneInTier1 := plannedKeys[llm.ResultKey{ID: c.id, Occurrence: c.occurrence}]; doneInTier1 {
+				continue
+			}
+			// Only already-compacted results (which may be re-compacted down to
+			// compactFloorTight) and uncompacted tail results enter Tier 2a.
+			if !c.alreadyCompacted && !c.inTail {
+				continue
+			}
+			tier2Older = append(tier2Older, c)
+		}
+
+		floorFor := func(c candidate, tailFloor int) int {
+			if c.alreadyCompacted {
+				return compactFloorTight
+			}
+			return tailFloor
+		}
+		candidateShort := func(c candidate, floor int) (string, int, bool) {
+			short := shortened(c, floor)
 			gain := c.tokens - estimate(short)
 			if c.images == 0 {
 				if len(short) >= len(c.text) {
-					continue
+					return "", 0, false
 				}
 			} else if gain <= 0 {
-				continue
+				return "", 0, false
 			}
-			tailSaved += gain
-			plan.Steps = append(plan.Steps, CompactionStep{
-				ToolCallID: c.id, Occurrence: c.occurrence, Text: short,
-				FromBytes: c.size, ToBytes: len(short),
-			})
+			return short, gain, true
 		}
-		plan.After -= tailSaved
+
+		if len(tier2Older) > 0 {
+			tier2Need := plan.After - budget.Target()
+			tier2Chosen := tailCompactFloors[len(tailCompactFloors)-1]
+			for _, floor := range tailCompactFloors {
+				total := 0
+				for _, c := range tier2Older {
+					if _, gain, ok := candidateShort(c, floorFor(c, floor)); ok && gain > 0 {
+						total += gain
+					}
+				}
+				if total >= tier2Need {
+					tier2Chosen = floor
+					break
+				}
+			}
+
+			tier2Saved := 0
+			for _, c := range tier2Older {
+				if tier2Saved >= tier2Need {
+					break
+				}
+				short, gain, ok := candidateShort(c, floorFor(c, tier2Chosen))
+				if !ok {
+					continue
+				}
+				tier2Saved += gain
+				plan.Steps = append(plan.Steps, CompactionStep{
+					ToolCallID: c.id, Occurrence: c.occurrence, Text: short,
+					FromBytes: c.size, ToBytes: len(short),
+				})
+			}
+			plan.After -= tier2Saved
+		}
+
+		// Tier 2b: compact the newest tool result only when it alone keeps the
+		// request above budget.Threshold(), keeping its head, tail, and
+		// CompactionMarker.
+		if plan.After > budget.Threshold() && newestTail != nil {
+			newestNeed := plan.After - budget.Threshold()
+			newestChosen := tailCompactFloors[len(tailCompactFloors)-1]
+			if newestTail.alreadyCompacted {
+				newestChosen = compactFloorTight
+			} else {
+				for _, floor := range tailCompactFloors {
+					if _, gain, ok := candidateShort(*newestTail, floor); ok && gain >= newestNeed {
+						newestChosen = floor
+						break
+					}
+				}
+			}
+			if short, gain, ok := candidateShort(*newestTail, newestChosen); ok {
+				plan.Steps = append(plan.Steps, CompactionStep{
+					ToolCallID: newestTail.id, Occurrence: newestTail.occurrence, Text: short,
+					FromBytes: newestTail.size, ToBytes: len(short),
+				})
+				plan.After -= gain
+			}
+		}
 	}
 
 	plan.Insufficient = plan.After > budget.Threshold()
@@ -797,4 +860,292 @@ func (c *Calibrator) Samples() int {
 		return 0
 	}
 	return c.samples
+}
+
+// Tighten raises the calibration multiplier after a server context-length
+// refusal so emergency compaction assumes a stricter token density. If
+// estimated is below ceiling, the ratio is raised at least to
+// (ceiling / estimated) * 1.15; otherwise it is bumped by 1.25x, clamped to
+// CalibrationMax.
+func (c *Calibrator) Tighten(estimated, ceiling int) {
+	if c == nil {
+		return
+	}
+	current := c.Ratio()
+	next := current * 1.25
+	if estimated > 0 && ceiling > 0 {
+		implied := (float64(ceiling) / float64(estimated)) * 1.15
+		if implied > next {
+			next = implied
+		}
+	}
+	if next > CalibrationMax {
+		next = CalibrationMax
+	}
+	if next < current {
+		next = current
+	}
+	c.ratio = next
+	if c.samples == 0 {
+		c.samples = 1
+	}
+}
+
+// EvictionNotice formats the explicit harness notice inserted in place of
+// evicted exchanges.
+func EvictionNotice(omitted int) string {
+	return fmt.Sprintf("[earlier conversation omitted to fit the context window: %d message(s) evicted]", omitted)
+}
+
+// EvictionPlan is a Tier 3 durable eviction decision.
+type EvictionPlan struct {
+	Evictions    []session.EvictionData
+	Before       int
+	After        int
+	Insufficient bool
+}
+
+// Empty reports whether the eviction plan omits anything.
+func (p EvictionPlan) Empty() bool { return len(p.Evictions) == 0 }
+
+// Apply writes each planned HistoryEvicted event to log.
+func (p EvictionPlan) Apply(log *session.Log) error {
+	for _, ev := range p.Evictions {
+		if _, err := log.Append(session.HistoryEvicted, ev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PlanEvictionFor plans Tier 3 durable exchange eviction when Tier 1 and Tier 2
+// compaction still leave history above budget.Threshold().
+//
+// It preserves:
+//   - the opening user task (first user message),
+//   - the latest active turn prompt (last non-tool-result user message), and
+//   - the newest complete exchange (never splitting a tool call from its
+//     matching tool result).
+func PlanEvictionFor(
+	spans []session.MessageSpan,
+	systemPrompt string,
+	tools []llm.ToolSchema,
+	budget Budget,
+	cal *Calibrator,
+	target CompactionTarget,
+) EvictionPlan {
+	messages := make([]llm.Message, len(spans))
+	for i, s := range spans {
+		messages[i] = s.Message
+	}
+	before := cal.Calibrated(CountRequestTokensFor(systemPrompt, tools, messages, target))
+	plan := EvictionPlan{Before: before, After: before}
+	if before <= budget.Threshold() || len(spans) <= 2 {
+		plan.Insufficient = before > budget.Threshold()
+		return plan
+	}
+
+	scale := cal.Ratio()
+	msgTokens := func(msg llm.Message) int {
+		return int(float64(countMessageBlocks(msg, target)) * scale)
+	}
+
+	// Group spans into atomic exchange units so a ToolCallBlock assistant
+	// message and its matching ToolResultBlock user message(s) are never split.
+	type unit struct {
+		start  int
+		end    int // exclusive
+		tokens int
+	}
+	var units []unit
+	for i := 0; i < len(spans); {
+		j := i + 1
+		if spans[i].Message.Role == llm.RoleAssistant && messageHasToolCall(spans[i].Message) {
+			for j < len(spans) && (messageHasToolResult(spans[j].Message) || spans[j].Message.Role == llm.RoleSystem) {
+				j++
+			}
+		}
+		tok := 0
+		for k := i; k < j; k++ {
+			tok += msgTokens(spans[k].Message)
+		}
+		units = append(units, unit{start: i, end: j, tokens: tok})
+		i = j
+	}
+	if len(units) <= 2 {
+		plan.Insufficient = true
+		return plan
+	}
+
+	// Identify protected anchor units: opening user task, latest active turn
+	// prompt, and newest complete exchange.
+	openingUnit := -1
+	if spans[0].Message.Role == llm.RoleUser && !spans[0].IsEvictionNotice {
+		openingUnit = 0
+	}
+	latestPromptUnit := -1
+	for uIdx := len(units) - 1; uIdx >= 0; uIdx-- {
+		s := spans[units[uIdx].start]
+		if s.Message.Role == llm.RoleUser && !s.IsEvictionNotice && !messageHasToolResult(s.Message) {
+			latestPromptUnit = uIdx
+			break
+		}
+	}
+	lastUnit := len(units) - 1
+
+	// Build contiguous evictable unit regions in oldest-first order.
+	type region struct {
+		from int // inclusive unit index
+		to   int // exclusive unit index
+	}
+	var regions []region
+	startAfterOpening := 0
+	if openingUnit == 0 {
+		startAfterOpening = 1
+	}
+	if latestPromptUnit > startAfterOpening && latestPromptUnit < lastUnit {
+		regions = append(regions, region{from: startAfterOpening, to: latestPromptUnit})
+		if latestPromptUnit+1 < lastUnit {
+			regions = append(regions, region{from: latestPromptUnit + 1, to: lastUnit})
+		}
+	} else {
+		endBeforeLast := lastUnit
+		if latestPromptUnit > openingUnit && latestPromptUnit == lastUnit {
+			endBeforeLast = latestPromptUnit
+		}
+		if startAfterOpening < endBeforeLast {
+			regions = append(regions, region{from: startAfterOpening, to: endBeforeLast})
+		}
+	}
+
+	need := before - budget.Target()
+	totalSaved := 0
+	for _, r := range regions {
+		if totalSaved >= need {
+			break
+		}
+		fromSeq := 0
+		throughSeq := 0
+		omitted := 0
+		newEvicted := 0
+		droppedTokens := 0
+
+		for uIdx := r.from; uIdx < r.to; uIdx++ {
+			u := units[uIdx]
+			for k := u.start; k < u.end; k++ {
+				sp := spans[k]
+				if sp.IsEvictionNotice {
+					if fromSeq == 0 || sp.EvictedFromSeq < fromSeq {
+						fromSeq = sp.EvictedFromSeq
+					}
+					if sp.EvictedThroughSeq > throughSeq {
+						throughSeq = sp.EvictedThroughSeq
+					}
+					omitted += sp.EvictedCount
+				} else {
+					if fromSeq == 0 || sp.FromSeq < fromSeq {
+						fromSeq = sp.FromSeq
+					}
+					if sp.ToSeq > throughSeq {
+						throughSeq = sp.ToSeq
+					}
+					omitted++
+					newEvicted++
+				}
+			}
+			droppedTokens += u.tokens
+			if newEvicted == 0 {
+				continue
+			}
+			notice := EvictionNotice(omitted)
+			noticeTokens := msgTokens(llm.Message{
+				Role:    llm.RoleUser,
+				Content: []llm.ContentBlock{llm.TextBlock{Text: notice}},
+			})
+			netSaved := droppedTokens - noticeTokens
+			if totalSaved+netSaved >= need {
+				break
+			}
+		}
+
+		if newEvicted == 0 || fromSeq <= 0 || throughSeq < fromSeq {
+			continue
+		}
+		notice := EvictionNotice(omitted)
+		noticeTokens := msgTokens(llm.Message{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: notice}},
+		})
+		netSaved := droppedTokens - noticeTokens
+		if netSaved <= 0 {
+			continue
+		}
+		plan.Evictions = append(plan.Evictions, session.EvictionData{
+			FromSeq:         fromSeq,
+			ThroughSeq:      throughSeq,
+			OmittedMessages: omitted,
+			Notice:          notice,
+		})
+		totalSaved += netSaved
+	}
+
+	plan.After = before - totalSaved
+	plan.Insufficient = plan.After > budget.Threshold()
+	return plan
+}
+
+func messageHasToolCall(msg llm.Message) bool {
+	for _, b := range msg.Content {
+		if _, ok := b.(llm.ToolCallBlock); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func messageHasToolResult(msg llm.Message) bool {
+	for _, b := range msg.Content {
+		if _, ok := b.(llm.ToolResultBlock); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isContextLengthError reports whether err is a provider HTTP error indicating
+// the request exceeded the model's context window.
+func isContextLengthError(err error) bool {
+	var te *transport.Error
+	if !errors.As(err, &te) {
+		return false
+	}
+	switch te.Status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+	default:
+		return false
+	}
+	body := strings.ToLower(te.Body)
+	if body == "" && te.Err != nil {
+		body = strings.ToLower(te.Err.Error())
+	}
+	for _, marker := range []string{
+		"context_length_exceeded",
+		"context length",
+		"context window",
+		"maximum context",
+		"max context",
+		"too many tokens",
+		"prompt is too long",
+		"exceeds the available context",
+		"exceeds the context",
+		"n_ctx",
+		"token limit",
+		"input is too long",
+		"request too large",
+	} {
+		if strings.Contains(body, marker) {
+			return true
+		}
+	}
+	return false
 }

@@ -83,7 +83,10 @@ type Dimensions struct {
 	// and offering it as something to run a turn on wastes an operator's time
 	// on a failure whose cause is the model, not their configuration.
 	SupportsCompletion bool
-	CapabilitiesKnown  bool
+	// SupportsEmbedding reports that the server explicitly listed an embedding
+	// capability for this model.
+	SupportsEmbedding bool
+	CapabilitiesKnown bool
 	// ImplausibleWindow and RejectedSource record a window that was read off
 	// the server and refused, so the refusal is reportable rather than silent.
 	// Zero unless Source is SourceDeclaredImplausible.
@@ -103,10 +106,19 @@ type Dimensions struct {
 	TrainingContextWindow int
 }
 
-// Embedding reports a model the server described as embedding-only. False when
-// the server published no capabilities, because unknown is not a negative.
+// Embedding reports a model the server explicitly described as embedding-only.
+// False when the server published no capabilities or when the model supports
+// completion, because unknown is not a negative.
 func (d Dimensions) Embedding() bool {
-	return d.CapabilitiesKnown && !d.SupportsCompletion
+	return d.CapabilitiesKnown && !d.SupportsCompletion && d.SupportsEmbedding
+}
+
+// TextToolFallbackOnly reports a completion model whose server published
+// capabilities without native tool support. Tool-enabled turns run by injecting
+// tool schemas into the system prompt and recovering <tool_call> blocks via
+// TextToolFallback without sending the wire tools array.
+func (d Dimensions) TextToolFallbackOnly() bool {
+	return d.CapabilitiesKnown && d.SupportsCompletion && !d.SupportsTools
 }
 
 // Discovered reports whether the window came from the server rather than a
@@ -448,6 +460,8 @@ func (a *Adapter) probeOllama(ctx context.Context, model string, declared Dimens
 			d.SupportsVision = true
 		case "completion":
 			d.SupportsCompletion = true
+		case "embedding":
+			d.SupportsEmbedding = true
 		}
 	}
 

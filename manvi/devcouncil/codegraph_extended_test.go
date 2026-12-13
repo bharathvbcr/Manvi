@@ -2,6 +2,9 @@ package devcouncil
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -61,7 +64,7 @@ func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
 	}
 	wantExt := []string{
 		"blast", "suspects", "skeleton", "literals", "doc_drift",
-		"routes", "api_impact", "cypher", "preview",
+		"routes", "api_impact", "cypher", "preview", "access", "writers",
 	}
 	for _, k := range wantExt {
 		if !slices.Contains(extSchema.Properties.Kind.Enum, k) {
@@ -95,6 +98,8 @@ func TestExtendedCodeArgsValidatesAndBuildsAll9ExtendedKinds(t *testing.T) {
 		{"api_impact", codeQueryArgs{Kind: "api_impact", Route: "GET /v1"}, "api-impact", "GET /v1"},
 		{"cypher", codeQueryArgs{Kind: "cypher", Query: "MATCH (a)-[:calls]->(b) RETURN a, b", Limit: 5}, "cypher", "--limit"},
 		{"preview", codeQueryArgs{Kind: "preview", File: "a.go", Content: "package a\n"}, "preview", "--content"},
+		{"access", codeQueryArgs{Kind: "access", Query: "pkg/a.go::Counter", Depth: 2}, "access", "pkg/a.go::Counter"},
+		{"writers", codeQueryArgs{Kind: "writers", Query: "pkg/a.go::Counter", Limit: 10}, "writers", "--limit"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -182,6 +187,256 @@ func TestWithholdGraphSourcesSkeletonInheritance(t *testing.T) {
 		}
 		if strings.Contains(text, "func Vault()") || strings.Contains(text, "func NestedSecret()") {
 			t.Errorf("refused child or descendant signature leaked: %s", text)
+		}
+	})
+}
+
+func TestWithholdGraphSourcesRedactsPreviewWas(t *testing.T) {
+	raw := []byte(`{"file_path":"secrets/vault.go","symbols":[` +
+		`{"file_path":"secrets/vault.go","symbol_name":"Open","qualified_name":"secrets/vault.go::Open","kind":"Function","change":"SignatureChanged","was":"func Open(secret string)","now":"func Open(next string)"},` +
+		`{"file_path":"src/public.go","symbol_name":"Pub","qualified_name":"src/public.go::Pub","kind":"Function","change":"SignatureChanged","was":"func Pub(a int)","now":"func Pub(b int)"}` +
+		`]}`)
+	out, withheld, err := withholdGraphSources(raw, refuseSecretsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withheld.excerpts != 1 {
+		t.Fatalf("withheld.excerpts = %d, want 1: %s", withheld.excerpts, out)
+	}
+	text := string(out)
+	if strings.Contains(text, "func Open(secret string)") {
+		t.Errorf("refused preview `was` leaked: %s", text)
+	}
+	if !strings.Contains(text, `"withheld":"path.secret_read"`) {
+		t.Errorf("expected refusal marker in preview output: %s", text)
+	}
+	if !strings.Contains(text, `"was":"func Pub(a int)"`) {
+		t.Errorf("allowed preview `was` was stripped: %s", text)
+	}
+}
+
+func TestCodeQueryLoadsStatusKeyContractAndFallsBack(t *testing.T) {
+	t.Run("status-published keys gate future fields automatically", func(t *testing.T) {
+		f := newFixture(t)
+		s := newStubIndex(t, f, 4, true)
+		s.set(t, "status", `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["source","future_snippet"],"path_keys":["custom_path"]}`)
+		s.set(t, "explore", `{"query":"S","limit":20,"definitions":{"items":[{"custom_path":".env","future_snippet":"TOP_SECRET_VALUE","symbol_name":"S"}],"shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"resolution":"Available"},"blast_radius":{"layers":{"items":[],"shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0,"resolution":"Available"}}}`)
+
+		res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "S"})
+		if res.IsError {
+			t.Fatalf("explore failed: %s", res.Text)
+		}
+		if strings.Contains(res.Text, "TOP_SECRET_VALUE") {
+			t.Fatalf("status-published content key leaked secret: %s", res.Text)
+		}
+		if !strings.Contains(res.Text, "path.secret_read") {
+			t.Fatalf("expected refusal rule on status-published key: %s", res.Text)
+		}
+	})
+
+	t.Run("a published list that omits a compiled-in key does not unprotect it", func(t *testing.T) {
+		f := newFixture(t)
+		s := newStubIndex(t, f, 4, true)
+		// signature and file_path are compiled-in keys this status leaves out.
+		s.set(t, "status", `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["future_snippet"],"path_keys":["custom_path"]}`)
+		s.set(t, "explore", `{"query":"S","limit":20,"definitions":{"items":[{"file_path":".env","signature":"TOP_SECRET_SIGNATURE","symbol_name":"S"}],"shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"resolution":"Available"},"blast_radius":{"layers":{"items":[],"shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0,"resolution":"Available"}}}`)
+
+		res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "S"})
+		if res.IsError {
+			t.Fatalf("explore failed: %s", res.Text)
+		}
+		if strings.Contains(res.Text, "TOP_SECRET_SIGNATURE") {
+			t.Fatalf("a compiled-in content key the status omitted leaked: %s", res.Text)
+		}
+		if !strings.Contains(res.Text, "path.secret_read") {
+			t.Fatalf("expected the refusal rule on the omitted key: %s", res.Text)
+		}
+		keys := f.reg.graphKeyContract(t.Context(), f.reg.deps.Map)
+		if keys.pathKeys[0] != "custom_path" || keys.sourceKeys[0] != "future_snippet" {
+			t.Errorf("published keys must come first: %+v", keys)
+		}
+	})
+
+	t.Run("older status without key lists falls back to defaults including was and file", func(t *testing.T) {
+		f := newFixture(t)
+		s := newStubIndex(t, f, 4, true)
+		_ = s
+		keys := f.reg.graphKeyContract(t.Context(), f.reg.deps.Map)
+		if !slices.Contains(keys.sourceKeys, "was") {
+			t.Errorf("fallback sourceKeys %v missing \"was\"", keys.sourceKeys)
+		}
+		if !slices.Contains(keys.pathKeys, "file") {
+			t.Errorf("fallback pathKeys %v missing \"file\"", keys.pathKeys)
+		}
+	})
+}
+
+func TestCodeQueryPreChecksReadRefusalOnSkeletonAndPreview(t *testing.T) {
+	f := newFixture(t)
+	newStubIndex(t, f, 4, true)
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"skeleton secret", map[string]any{"kind": "skeleton", "file": ".env"}},
+		{"preview secret", map[string]any{"kind": "preview", "file": ".env", "content": "TOKEN=1\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := f.call("devcouncil_code_extended", tc.args)
+			if !res.IsError || !res.Blocked || res.Rule != "path.secret_read" {
+				t.Fatalf("expected blocked path.secret_read refusal, got %+v", res)
+			}
+		})
+	}
+}
+
+// A withheld path is refused before DevMap is asked, however an access or
+// writers query names it: in file, in query, or as the path half of
+// path::symbol. The stand-in binary records every skeleton, preview, access
+// and writers call, so a refusal that arrived only after the query ran would
+// leave a marker.
+func TestCodeQueryPreChecksReadRefusalBeforeDevMapIsAsked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`
+	f := newFixture(t)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "devmap")
+	marker := filepath.Join(dir, "queried")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then\n" +
+		"  printf '%s\\n' '" + statusJSON + "'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$2\" = \"--help\" ]; then echo \"Usage: devmap $1 <SYM>\"; exit 0; fi\n" +
+		"if [ \"$1\" = \"access\" ] || [ \"$1\" = \"writers\" ] || [ \"$1\" = \"skeleton\" ] || [ \"$1\" = \"preview\" ]; then\n" +
+		"  echo \"$@\" >> '" + marker + "'\n" +
+		"  printf '{\"symbol\":\"x\",\"reads\":[],\"writes\":[],\"writers\":[]}\\n'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	f.reg.deps.Map = devmap.New(bin, f.root)
+	f.reopenSession()
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"skeleton", map[string]any{"kind": "skeleton", "file": ".env"}},
+		{"preview", map[string]any{"kind": "preview", "file": ".env", "content": "TOKEN=1\n"}},
+		{"access by file", map[string]any{"kind": "access", "file": ".env"}},
+		{"access by query", map[string]any{"kind": "access", "query": ".env"}},
+		{"access by path and symbol", map[string]any{"kind": "access", "query": ".env::TOKEN"}},
+		{"writers by query", map[string]any{"kind": "writers", "query": ".env"}},
+		{"writers by path and symbol", map[string]any{"kind": "writers", "query": ".env::TOKEN"}},
+		// query is what DevMap receives when both are given, so an allowed
+		// file must not authorize a withheld query.
+		{"access with an allowed file and a withheld query", map[string]any{"kind": "access", "file": "pkg/a.go", "query": ".env::TOKEN"}},
+		{"writers with an allowed file and a withheld query", map[string]any{"kind": "writers", "file": "pkg/a.go", "query": ".env"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := f.call("devcouncil_code_extended", tc.args)
+			if !res.IsError || !res.Blocked || res.Rule != "path.secret_read" {
+				t.Fatalf("expected blocked path.secret_read refusal, got %+v", res)
+			}
+		})
+	}
+	if raw, err := os.ReadFile(marker); err == nil { // #nosec G304 -- test temp file
+		t.Fatalf("DevMap was asked about a withheld path before the refusal:\n%s", raw)
+	}
+
+	// A symbol that is not a withheld path still reaches DevMap.
+	if res := f.call("devcouncil_code_extended", map[string]any{"kind": "access", "query": "pkg/a.go::Counter"}); res.Blocked {
+		t.Fatalf("an ordinary target was refused: %+v", res)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the ordinary access query never reached DevMap: %v", err)
+	}
+}
+
+func TestCodeExtendedAccessAndWritersVerbatimAndFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`
+
+	t.Run("supported binary surfaces truncated and unrecorded_sites verbatim", func(t *testing.T) {
+		f := newFixture(t)
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "devmap")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then\n" +
+			"  printf '%s\\n' '" + statusJSON + "'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"if [ \"$2\" = \"--help\" ]; then echo \"Usage: devmap $1 <SYM>\"; exit 0; fi\n" +
+			"if [ \"$1\" = \"access\" ]; then\n" +
+			"  printf '{\"symbol\":\"pkg/a.go::Counter\",\"reads\":[{\"file_path\":\"pkg/a.go\",\"line\":5}],\"writes\":[],\"truncated\":true,\"unrecorded_sites\":[{\"file_path\":\"pkg/a.go\",\"line\":8}]}\\n'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"if [ \"$1\" = \"writers\" ]; then\n" +
+			"  printf '{\"symbol\":\"pkg/a.go::Counter\",\"writers\":[{\"file_path\":\"pkg/b.go\",\"line\":12}],\"truncated\":false,\"unrecorded_sites\":2}\\n'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		f.reg.deps.Map = devmap.New(bin, f.root)
+		f.reopenSession()
+
+		accRes := f.call("devcouncil_code_extended", map[string]any{"kind": "access", "query": "pkg/a.go::Counter"})
+		if accRes.IsError {
+			t.Fatalf("access failed: %s", accRes.Text)
+		}
+		if !strings.Contains(accRes.Text, `"truncated": true`) || !strings.Contains(accRes.Text, `"unrecorded_sites"`) {
+			t.Fatalf("access response missing truncated or unrecorded_sites:\n%s", accRes.Text)
+		}
+
+		wrRes := f.call("devcouncil_code_extended", map[string]any{"kind": "writers", "query": "pkg/a.go::Counter"})
+		if wrRes.IsError {
+			t.Fatalf("writers failed: %s", wrRes.Text)
+		}
+		if !strings.Contains(wrRes.Text, `"truncated": false`) || !strings.Contains(wrRes.Text, `"unrecorded_sites": 2`) {
+			t.Fatalf("writers response missing truncated or unrecorded_sites:\n%s", wrRes.Text)
+		}
+	})
+
+	t.Run("older binary returns best-effort advisory fallback", func(t *testing.T) {
+		f := newFixture(t)
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "devmap-old")
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then\n" +
+			"  printf '%s\\n' '" + statusJSON + "'\n" +
+			"  exit 0\n" +
+			"fi\n" +
+			"echo \"error: unrecognized subcommand '$1'\" >&2\n" +
+			"exit 2\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		f.reg.deps.Map = devmap.New(bin, f.root)
+		f.reopenSession()
+
+		res := f.call("devcouncil_code_extended", map[string]any{"kind": "writers", "query": "pkg/a.go::Counter"})
+		if res.IsError {
+			t.Fatalf("expected best-effort non-error fallback, got error: %s", res.Text)
+		}
+		if !strings.Contains(res.Text, `"subcommand_unsupported"`) || !strings.Contains(res.Text, `"answer_is_partial": true`) {
+			t.Fatalf("expected structured unsupported fallback, got:\n%s", res.Text)
+		}
+		if len(res.Degraded) == 0 {
+			t.Fatalf("expected degraded note on unsupported fallback: %+v", res)
 		}
 	})
 }

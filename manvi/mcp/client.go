@@ -73,6 +73,12 @@ type ServerConfig struct {
 	// and covered by the authorization fingerprint. It applies when Timeout is
 	// unset.
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
+	// StartupTimeoutSeconds bounds how long server startup (the initialize
+	// handshake) may take, in whole seconds, bounded by maxTimeoutSeconds and
+	// covered by the authorization fingerprint when non-zero. When unset,
+	// startup falls back to Timeout, then TimeoutSeconds, and finally
+	// defaultInitTimeout.
+	StartupTimeoutSeconds int `json:"startup_timeout_seconds,omitempty"`
 	// EnvPassthrough names variables to forward from this process's own
 	// environment, for a declaration that needs a secret it must not carry in
 	// plaintext.
@@ -1047,6 +1053,22 @@ func (c *Client) withCallCeiling(ctx context.Context) (context.Context, context.
 	return context.WithTimeout(ctx, c.callCeiling())
 }
 
+// initCeiling is the upper bound on Initialize for this server. When
+// StartupTimeoutSeconds is configured it governs startup independently of
+// callCeiling so slow cold starts can exceed the per-call timeout.
+func (c *Client) initCeiling() time.Duration {
+	if c.cfg.StartupTimeoutSeconds > 0 {
+		return time.Duration(c.cfg.StartupTimeoutSeconds) * time.Second
+	}
+	return c.callCeiling()
+}
+
+// withInitCeiling caps ctx at initCeiling, keeping the earlier of any parent
+// deadline and initCeiling.
+func (c *Client) withInitCeiling(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, c.initCeiling())
+}
+
 // send registers a pending entry for a new request and writes it. It is the
 // half of Call that does not wait, so the handshake can issue a request whose
 // life is not tied to any one caller's context. ctx only bounds the post-failure
@@ -1321,9 +1343,9 @@ func (f *initFlight) abortNow() { f.abortOnce.Do(func() { close(f.abort) }) }
 //
 //   - A JSON-RPC error reply to our own initialize id is the server's definitive
 //     "no". The flight is cleared and the next call starts a new handshake. The
-//     one exception is -32602 with `data.supported`: handshake sends initialize
-//     once more, on a new id of the same flight, at the newest revision both
-//     sides speak (see handshake).
+//     one exception is -32602 or -32022 with `data.supported`: handshake sends
+//     initialize once more, on a new id of the same flight, at the newest
+//     revision both sides speak (see handshake).
 //   - A transport that ended is already dead: Alive is false and every later
 //     call fails there.
 //   - Anything that leaves the server's view of the session unknown or
@@ -1363,7 +1385,7 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	}
 	c.initMu.Unlock()
 
-	ctx, cancel := c.withCallCeiling(ctx)
+	ctx, cancel := c.withInitCeiling(ctx)
 	defer cancel()
 	select {
 	case <-f.done:
@@ -1408,14 +1430,29 @@ type handshakeEnded struct{ err error }
 func (e *handshakeEnded) Error() string { return e.err.Error() }
 func (e *handshakeEnded) Unwrap() error { return e.err }
 
+// negotiateRevision returns the newest protocol revision present in both
+// supported and handshakeVersions, or ("", false) when there is no overlap.
+func negotiateRevision(supported []string) (string, bool) {
+	var common []string
+	for _, v := range supported {
+		if slices.Contains(handshakeVersions, v) {
+			common = append(common, v)
+		}
+	}
+	if len(common) == 0 {
+		return "", false
+	}
+	return slices.Max(common), true // ISO dates order lexicographically
+}
+
 // handshake sends initialize, waits for its resolution however long that takes,
 // and completes the handshake. A failure is retryable unless it is a
 // *handshakeEnded. See Initialize for which is which.
 //
 // It asks for ProtocolVersionLatest. A server that supports only older revisions
-// may answer with a counter-offer, which is a success reply, or with the error
-// the lifecycle page's own example shows: -32602 with `data.supported`. For
-// that error, and only that error, the request is sent once more with the
+// may answer with a counter-offer, which is a success reply, or with -32602
+// (CodeInvalidParams) or -32022 (CodeUnsupportedProtocol) carrying
+// `data.supported`. For those errors, the request is sent once more with the
 // newest revision both sides speak: one outstanding initialize at a time (the
 // first has been answered), a new request id on the same flight, and
 // notifications/initialized only after the second one succeeds. The second
@@ -1428,7 +1465,8 @@ func (c *Client) handshake(ctx context.Context, f *initFlight) (*InitializeResul
 	res, err := c.initializeAs(ctx, f, ProtocolVersionLatest)
 	var rpcErr *RPCError
 	var end *handshakeEnded
-	if err == nil || errors.As(err, &end) || !errors.As(err, &rpcErr) || rpcErr.Code != CodeInvalidParams {
+	if err == nil || errors.As(err, &end) || !errors.As(err, &rpcErr) ||
+		(rpcErr.Code != CodeInvalidParams && rpcErr.Code != CodeUnsupportedProtocol) {
 		return res, err
 	}
 	var data struct {
@@ -1437,17 +1475,11 @@ func (c *Client) handshake(ctx context.Context, f *initFlight) (*InitializeResul
 	if json.Unmarshal(rpcErr.Data, &data) != nil || len(data.Supported) == 0 {
 		return res, err
 	}
-	var common []string
-	for _, v := range data.Supported {
-		if slices.Contains(handshakeVersions, v) {
-			common = append(common, v)
-		}
-	}
-	if len(common) == 0 {
+	newest, ok := negotiateRevision(data.Supported)
+	if !ok {
 		return nil, fmt.Errorf("mcp: %s supports protocol revision(s) %s and this client speaks %s, so there is no revision to agree on: %w",
 			c.cfg.Name, strings.Join(data.Supported, ", "), strings.Join(handshakeVersions, ", "), err)
 	}
-	newest := slices.Max(common) // ISO dates order lexicographically
 	if newest == ProtocolVersionLatest {
 		// The server lists what it was just asked for and refused it anyway:
 		// nothing a second request would change.
