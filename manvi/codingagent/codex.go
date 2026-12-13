@@ -28,7 +28,10 @@ type Options struct {
 	// handing one provider's stream to another's reader.
 	Provider           string
 	Program, Cwd, Mode string
-	AcknowledgeBypass  bool
+	// Args optionally supplies custom CLI arguments for providers such as the
+	// generic "acp" managed adapter.
+	Args              []string
+	AcknowledgeBypass bool
 	// Resume, when set, continues a provider session this host already
 	// recorded. The new process still accepts exactly one turn. Callers pass
 	// the id the adapter stored, never a value a renderer invented.
@@ -70,7 +73,7 @@ type McpServer struct {
 // ManagedProviders are the providers with a managed adapter in this package.
 // The workbench gates on this list; a provider absent from it has a terminal
 // lane and no managed one.
-var ManagedProviders = []string{"codex", "claude", "agy", "manvi"}
+var ManagedProviders = []string{"codex", "claude", "agy", "manvi", "acp"}
 
 // IsManagedProvider reports whether a stored run's provider has an adapter.
 func IsManagedProvider(provider string) bool {

@@ -35,16 +35,20 @@ const (
 // MaviStartParams starts a local Mavi interactive session behind Manvi's
 // progress-aware supervisor and shared budget pool.
 type MaviStartParams struct {
-	SessionID         string  `json:"session_id"`
-	Provider          string  `json:"provider"`
-	Cwd               string  `json:"cwd"`
-	Mode              string  `json:"mode"`
-	AcknowledgeBypass bool    `json:"acknowledge_bypass,omitempty"`
-	Resume            string  `json:"resume,omitempty"`
-	MaxTurns          int     `json:"max_turns,omitempty"`
-	MaxBudgetUSD      float64 `json:"max_budget_usd,omitempty"`
-	StallLimit        int     `json:"stall_limit,omitempty"`
-	BudgetGroup       string  `json:"budget_group,omitempty"`
+	SessionID         string            `json:"session_id"`
+	Provider          string            `json:"provider"`
+	Cwd               string            `json:"cwd"`
+	Mode              string            `json:"mode"`
+	AcknowledgeBypass bool              `json:"acknowledge_bypass,omitempty"`
+	Resume            string            `json:"resume,omitempty"`
+	MaxTurns          int               `json:"max_turns,omitempty"`
+	MaxBudgetUSD      float64           `json:"max_budget_usd,omitempty"`
+	StallLimit        int               `json:"stall_limit,omitempty"`
+	BudgetGroup       string            `json:"budget_group,omitempty"`
+	Program           string            `json:"program,omitempty"`
+	Args              []string          `json:"args,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	Model             string            `json:"model,omitempty"`
 }
 
 // MaviStartResult is work.mavi.start's answer.
@@ -211,6 +215,26 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 	if err := validateBudgetAmount("max_budget_usd", in.MaxBudgetUSD, true); err != nil {
 		return MaviStartResult{}, err
 	}
+	if in.Provider == "acp" {
+		if strings.TrimSpace(in.Program) == "" || strings.ContainsAny(in.Program, "\x00\r\n") {
+			return MaviStartResult{}, badRequest("work.mavi.start with provider %q requires a valid program", in.Provider)
+		}
+	} else if strings.TrimSpace(in.Program) != "" || len(in.Args) > 0 {
+		return MaviStartResult{}, badRequest("program and args are only supported for provider \"acp\"")
+	}
+	var extraEnv []string
+	if len(in.Env) > 0 {
+		if len(in.Env) > 64 {
+			return MaviStartResult{}, badRequest("work.mavi.start accepts at most 64 env entries")
+		}
+		extraEnv = make([]string, 0, len(in.Env))
+		for k, v := range in.Env {
+			if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=\x00\r\n") || strings.ContainsRune(v, 0) {
+				return MaviStartResult{}, badRequest("work.mavi.start contains an invalid env entry %q", k)
+			}
+			extraEnv = append(extraEnv, k+"="+v)
+		}
+	}
 	if in.BudgetGroup != "" {
 		if err := r.budgetPool().CheckAdmission(in.BudgetGroup); err != nil {
 			return MaviStartResult{}, err
@@ -241,12 +265,16 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 	sessCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	rawProvider, err := r.factory(sessCtx, codingagent.Options{
 		Provider:          in.Provider,
+		Program:           in.Program,
+		Args:              in.Args,
 		Cwd:               in.Cwd,
 		Mode:              in.Mode,
 		AcknowledgeBypass: in.AcknowledgeBypass,
 		Resume:            in.Resume,
 		MaxTurns:          in.MaxTurns,
 		MaxBudgetUSD:      in.MaxBudgetUSD,
+		ExtraEnv:          extraEnv,
+		Model:             in.Model,
 	})
 	if err != nil {
 		cancel()
@@ -659,6 +687,31 @@ func (m MaviModule) Configure(r *Router) error {
 		"turn_and_budget_caps",
 		"mavi_session",
 		"mavi_fingerprint",
+	}
+	if err := r.Register(OpBudgetRegister, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return m.Managed.BudgetRegister(raw)
+	}); err != nil {
+		return err
+	}
+	if err := r.Register(OpBudgetStatus, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return m.Managed.BudgetStatus(raw)
+	}); err != nil {
+		return err
+	}
+	if err := r.Register(OpBudgetRecord, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return m.Managed.BudgetRecord(raw)
+	}); err != nil {
+		return err
+	}
+	if err := r.Register(OpBudgetRelease, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := m.Managed.BudgetRelease(raw); err != nil {
+			return nil, err
+		}
+		return struct {
+			OK bool `json:"ok"`
+		}{true}, nil
+	}); err != nil {
+		return err
 	}
 	return registerMaviOps(r, m.Managed)
 }

@@ -286,3 +286,75 @@ func TestMaviSocketSessionSurvivesReconnectAndPreservesApproval(t *testing.T) {
 		t.Fatalf("unexpected owner_id %q", status.OwnerID)
 	}
 }
+
+func TestMaviStartAcpAdapterForwardsProgramArgsEnvAndRejectsInvalid(t *testing.T) {
+	var captured codingagent.Options
+	provider := newFakeMaviProvider(5151)
+	managed, err := NewMaviManagedRunner(func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+		captured = opts
+		return provider, nil
+	}, func(err error) string { return err.Error() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	// Missing program for provider "acp" must be rejected.
+	badRaw, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-acp-bad",
+		Provider:  "acp",
+		Cwd:       t.TempDir(),
+		Mode:      "ask",
+	})
+	if _, serr := managed.MaviStart(context.Background(), badRaw); serr == nil {
+		t.Fatalf("expected error when acp program is omitted")
+	}
+
+	// Non-acp provider with program/args must be rejected.
+	badClaudeRaw, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-claude-bad",
+		Provider:  "claude",
+		Cwd:       t.TempDir(),
+		Mode:      "ask",
+		Program:   "/usr/bin/custom-acp",
+	})
+	if _, serr := managed.MaviStart(context.Background(), badClaudeRaw); serr == nil {
+		t.Fatalf("expected error when program is supplied for non-acp provider")
+	}
+
+	// Valid ACP session forwards program, args, env, and model to the managed factory.
+	cwd := t.TempDir()
+	okRaw, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-acp-1",
+		Provider:  "acp",
+		Cwd:       cwd,
+		Mode:      "ask",
+		Program:   "/usr/local/bin/custom-acp",
+		Args:      []string{"--stdio", "--profile", "dev"},
+		Env:       map[string]string{"ACP_TRACE": "1"},
+		Model:     "custom-model-1",
+	})
+	res, serr := managed.MaviStart(context.Background(), okRaw)
+	if serr != nil {
+		t.Fatalf("MaviStart acp failed: %+v", serr)
+	}
+	if res.SessionID != "sess-acp-1" || res.PID != 5151 {
+		t.Fatalf("unexpected MaviStartResult: %+v", res)
+	}
+	if captured.Provider != "acp" || captured.Program != "/usr/local/bin/custom-acp" {
+		t.Fatalf("captured provider/program mismatch: %+v", captured)
+	}
+	if len(captured.Args) != 3 || captured.Args[0] != "--stdio" || captured.Args[2] != "dev" {
+		t.Fatalf("captured args mismatch: %+v", captured.Args)
+	}
+	if len(captured.ExtraEnv) != 1 || captured.ExtraEnv[0] != "ACP_TRACE=1" {
+		t.Fatalf("captured extra env mismatch: %+v", captured.ExtraEnv)
+	}
+	if captured.Model != "custom-model-1" {
+		t.Fatalf("captured model = %q, want custom-model-1", captured.Model)
+	}
+	stopRaw, _ := json.Marshal(MaviControlParams{SessionID: "sess-acp-1"})
+	if _, serr := managed.MaviStop(stopRaw); serr != nil {
+		t.Fatalf("MaviStop failed: %+v", serr)
+	}
+}

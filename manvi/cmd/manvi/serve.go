@@ -275,6 +275,19 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 				return nil, err
 			}
 			return session, nil
+		case "acp":
+			options.Program = toolBinary("MANVI_ACP_BINARY", options.Program)
+			if strings.TrimSpace(options.Program) == "" {
+				options.Program = "acp"
+			}
+			if len(options.McpServers) == 0 {
+				options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
+			}
+			session, err := codingagent.StartAcp(ctx, options)
+			if err != nil {
+				return nil, err
+			}
+			return session, nil
 		default:
 			return nil, fmt.Errorf("no managed adapter for provider %q", options.Provider)
 		}
@@ -351,7 +364,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			return err
 		}
 		modules = append(modules, serve.WorkbenchModule{Client: client, Runner: runner, Configuration: &configuration, Managed: managed, Devmap: forRoot, Scan: scan, Verify: verify, LegacyCRUDProxy: legacyWorkbenchCRUD})
-	} else if listenPath != "" {
+	} else if listenPath != "" || posture == serve.PostureHost {
 		scrubber := newArmedScrubber(nil)
 		managed, err = serve.NewMaviManagedRunner(managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })
 		if err != nil {
