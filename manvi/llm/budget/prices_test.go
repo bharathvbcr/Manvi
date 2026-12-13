@@ -187,9 +187,9 @@ func TestTierRatesReserveChargeAndFailClosed(t *testing.T) {
 		if !hasFlex || !hasBatch {
 			t.Fatalf("bedrock model %q missing flex/batch tier_rates: %+v", id, bp.TierRates)
 		}
-		if flex.Input >= bp.Rates.Input || batch.Input >= flex.Input {
+		if flex.Input >= bp.Input || batch.Input >= flex.Input {
 			t.Fatalf("bedrock model %q tier rates not discounted: std=%d flex=%d batch=%d",
-				id, bp.Rates.Input, flex.Input, batch.Input)
+				id, bp.Input, flex.Input, batch.Input)
 		}
 	}
 }

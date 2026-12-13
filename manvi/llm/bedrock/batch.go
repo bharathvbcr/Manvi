@@ -78,12 +78,14 @@ type batchInputRecord struct {
 	ModelInput json.RawMessage `json:"modelInput"`
 }
 
+const maxBatchControlPlaneResponseBytes = 4 << 20
+
 type createBatchJobRequest struct {
-	JobName          string                 `json:"jobName"`
-	ModelID          string                 `json:"modelId"`
-	RoleARN          string                 `json:"roleArn"`
-	InputDataConfig  batchInputDataConfig   `json:"inputDataConfig"`
-	OutputDataConfig batchOutputDataConfig  `json:"outputDataConfig"`
+	JobName          string                `json:"jobName"`
+	ModelID          string                `json:"modelId"`
+	RoleARN          string                `json:"roleArn"`
+	InputDataConfig  batchInputDataConfig  `json:"inputDataConfig"`
+	OutputDataConfig batchOutputDataConfig `json:"outputDataConfig"`
 }
 
 type batchInputDataConfig struct {
@@ -228,7 +230,7 @@ func (a *Adapter) SubmitBatch(ctx context.Context, items []llm.BatchItem) (llm.B
 	}
 	defer func() { _ = cpResp.Body.Close() }()
 
-	raw, err := io.ReadAll(cpResp.Body)
+	raw, err := io.ReadAll(io.LimitReader(cpResp.Body, maxBatchControlPlaneResponseBytes))
 	if err != nil {
 		return llm.BatchJobInfo{}, fmt.Errorf("bedrock: read create job response: %w", err)
 	}
@@ -261,7 +263,7 @@ func (a *Adapter) GetBatchJob(ctx context.Context, jobID string) (llm.BatchJobIn
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBatchControlPlaneResponseBytes))
 	if err != nil {
 		return llm.BatchJobInfo{}, fmt.Errorf("bedrock: read get job response: %w", err)
 	}

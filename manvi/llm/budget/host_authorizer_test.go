@@ -22,8 +22,9 @@ import (
 )
 
 func TestHostAuthorizerForwardsServiceTier(t *testing.T) {
+	const testBedrockModel = "anthropic.claude-3-7-sonnet-20250219-v1:0"
 	var reserveTier, settleTier string
-	auth := budget.NewHostAuthorizer(func(ctx context.Context, op string, params any, result any) error {
+	authorizer := budget.NewHostAuthorizer(func(ctx context.Context, op string, params any, result any) error {
 		raw, err := json.Marshal(params)
 		if err != nil {
 			return err
@@ -42,9 +43,9 @@ func TestHostAuthorizerForwardsServiceTier(t *testing.T) {
 		}
 	}, time.Second)
 
-	id, err := auth.Reserve(context.Background(), budget.ReserveRequest{
+	id, err := authorizer.Reserve(context.Background(), budget.ReserveRequest{
 		Provider:     "bedrock",
-		Model:        "anthropic.claude-3-7-sonnet-20250219-v1:0",
+		Model:        testBedrockModel,
 		ServiceTier:  llm.ServiceTierFlex,
 		PromptTokens: 100,
 		OutputTokens: 50,
@@ -53,10 +54,10 @@ func TestHostAuthorizerForwardsServiceTier(t *testing.T) {
 		t.Fatalf("Reserve = (%d, %v), want (11, nil)", id, err)
 	}
 	u := llm.Usage{InputTokens: 100, OutputTokens: 50, ServiceTier: llm.ServiceTierFlex}
-	cost, err := auth.Settle(context.Background(), budget.SettleRequest{
+	cost, err := authorizer.Settle(context.Background(), budget.SettleRequest{
 		AttemptID:     id,
 		Provider:      "bedrock",
-		Model:         "anthropic.claude-3-7-sonnet-20250219-v1:0",
+		Model:         testBedrockModel,
 		ServiceTier:   llm.ServiceTierFlex,
 		Usage:         u,
 		ChargeNanoUSD: 500,
@@ -67,11 +68,11 @@ func TestHostAuthorizerForwardsServiceTier(t *testing.T) {
 	if reserveTier != "flex" || settleTier != "flex" {
 		t.Fatalf("forwarded tiers = (%q, %q), want (\"flex\", \"flex\")", reserveTier, settleTier)
 	}
-	if got, ok := auth.SettledCost("anthropic.claude-3-7-sonnet-20250219-v1:0", u); !ok || got != 500 {
+	if got, ok := authorizer.SettledCost(testBedrockModel, u); !ok || got != 500 {
 		t.Fatalf("SettledCost(flex) = (%d, %v), want (500, true)", got, ok)
 	}
 	// Different tier must not collide in SettledCost cache.
-	if _, ok := auth.SettledCost("anthropic.claude-3-7-sonnet-20250219-v1:0", llm.Usage{InputTokens: 100, OutputTokens: 50}); ok {
+	if _, ok := authorizer.SettledCost(testBedrockModel, llm.Usage{InputTokens: 100, OutputTokens: 50}); ok {
 		t.Fatal("SettledCost(default) collided with flex tier")
 	}
 }

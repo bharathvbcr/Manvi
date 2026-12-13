@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -392,7 +393,7 @@ func (a *Adapter) ConverseStream(ctx context.Context, req llm.Request) (llm.Stre
 	escapedModel := url.PathEscape(req.Model)
 	path := fmt.Sprintf("/model/%s/converse-stream", escapedModel)
 
-	resp, err := a.client.Post(ctx, path, json.RawMessage(bodyBytes))
+	resp, err := a.client.Post(ctx, path, json.RawMessage(bodyBytes)) //nolint:bodyclose // ownership of resp.Body transfers to converseEventStream.Close
 	if err != nil {
 		return nil, err
 	}
@@ -436,7 +437,7 @@ func (a *Adapter) Converse(ctx context.Context, req llm.Request) (llm.Response, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return llm.Response{}, fmt.Errorf("bedrock: read converse response: %w", err)
 	}
@@ -1647,15 +1648,25 @@ func encodeEventStreamFrameWithHeaders(headers map[string]string, payload []byte
 		sort.Strings(keys)
 		for _, k := range keys {
 			v := headers[k]
-			hdrBuf = append(hdrBuf, byte(len(k)))
+			kLen := len(k)
+			vLen := len(v)
+			if kLen < 0 || kLen > math.MaxUint8 || vLen < 0 || vLen > math.MaxUint16 {
+				panic("bedrock: eventstream header exceeds protocol limits")
+			}
+			hdrBuf = append(hdrBuf, byte(kLen))
 			hdrBuf = append(hdrBuf, k...)
 			hdrBuf = append(hdrBuf, 7) // string header value type
-			hdrBuf = binary.BigEndian.AppendUint16(hdrBuf, uint16(len(v)))
+			hdrBuf = binary.BigEndian.AppendUint16(hdrBuf, uint16(vLen))
 			hdrBuf = append(hdrBuf, v...)
 		}
 	}
-	headersLen := uint32(len(hdrBuf))
-	totalLen := uint32(12 + len(hdrBuf) + len(payload) + 4)
+	hdrLenInt := len(hdrBuf)
+	totalLenInt := 12 + hdrLenInt + len(payload) + 4
+	if hdrLenInt < 0 || hdrLenInt > math.MaxUint32 || totalLenInt < 0 || totalLenInt > math.MaxUint32 {
+		panic("bedrock: eventstream frame exceeds protocol limits")
+	}
+	headersLen := uint32(hdrLenInt)
+	totalLen := uint32(totalLenInt)
 	buf := make([]byte, totalLen)
 	binary.BigEndian.PutUint32(buf[0:4], totalLen)
 	binary.BigEndian.PutUint32(buf[4:8], headersLen)

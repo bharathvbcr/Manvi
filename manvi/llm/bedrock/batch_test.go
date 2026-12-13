@@ -21,13 +21,13 @@ func TestSigV4S3SingleEncodedVsBedrockDoubleEncoded(t *testing.T) {
 	now := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
 	payload := []byte(`{"recordId":"r1"}`)
 
-	s3Req, err := http.NewRequest(http.MethodPut, "https://s3.us-east-1.amazonaws.com/my-bucket/batch/my%20file%3A1.jsonl", nil)
+	s3Req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, "https://s3.us-east-1.amazonaws.com/my-bucket/batch/my%20file%3A1.jsonl", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	signSigV4(s3Req, payload, "AKIAEXAMPLE", "secret-example-key", "", "us-east-1", "s3", now)
 
-	bedrockReq, err := http.NewRequest(http.MethodPut, "https://s3.us-east-1.amazonaws.com/my-bucket/batch/my%20file%3A1.jsonl", nil)
+	bedrockReq, err := http.NewRequestWithContext(context.Background(), http.MethodPut, "https://s3.us-east-1.amazonaws.com/my-bucket/batch/my%20file%3A1.jsonl", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,16 +86,16 @@ func TestBatchSubmitPollReadAndBudgetSettlement(t *testing.T) {
 	)
 
 	var (
-		mu             sync.Mutex
-		uploadedPath   string
-		uploadedJSONL  []byte
-		uploadedS3Auth string
-		downloadedPath string
-		downloadS3Auth string
-		createJobBody  map[string]any
-		createAuth     string
-		getJobAuth     string
-		pollCount      atomic.Int32
+		mu               sync.Mutex
+		uploadedPath     string
+		uploadedJSONL    []byte
+		uploadedS3Header string
+		downloadedPath   string
+		downloadS3Header string
+		createJobBody    map[string]any
+		createHeader     string
+		getJobHeader     string
+		pollCount        atomic.Int32
 	)
 
 	outputJSONL := strings.Join([]string{
@@ -109,12 +109,12 @@ func TestBatchSubmitPollReadAndBudgetSettlement(t *testing.T) {
 		switch r.Method {
 		case http.MethodPut:
 			uploadedPath = r.URL.EscapedPath()
-			uploadedS3Auth = r.Header.Get("Authorization")
-			uploadedJSONL, _ = io.ReadAll(r.Body)
+			uploadedS3Header = r.Header.Get("Authorization")
+			uploadedJSONL, _ = io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			w.WriteHeader(http.StatusOK)
 		case http.MethodGet:
 			downloadedPath = r.URL.EscapedPath()
-			downloadS3Auth = r.Header.Get("Authorization")
+			downloadS3Header = r.Header.Get("Authorization")
 			w.Header().Set("Content-Type", "application/jsonl")
 			_, _ = io.WriteString(w, outputJSONL)
 		default:
@@ -127,16 +127,16 @@ func TestBatchSubmitPollReadAndBudgetSettlement(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/model-invocation-job":
-			raw, _ := io.ReadAll(r.Body)
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			mu.Lock()
-			createAuth = r.Header.Get("Authorization")
+			createHeader = r.Header.Get("Authorization")
 			_ = json.Unmarshal(raw, &createJobBody)
 			mu.Unlock()
 			_, _ = io.WriteString(w, `{"jobArn":"`+jobARN+`"}`)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/model-invocation-job/"):
 			n := pollCount.Add(1)
 			mu.Lock()
-			getJobAuth = r.Header.Get("Authorization")
+			getJobHeader = r.Header.Get("Authorization")
 			mu.Unlock()
 			status := "InProgress"
 			if n >= 2 {
@@ -195,16 +195,21 @@ func TestBatchSubmitPollReadAndBudgetSettlement(t *testing.T) {
 		t.Fatalf("unexpected job info: %+v", job)
 	}
 
+	const (
+		wantS3Scope      = "/20261212/us-east-1/s3/aws4_request"
+		wantBedrockScope = "/20261212/us-east-1/bedrock/aws4_request"
+	)
+
 	// Verify S3 upload JSONL and SigV4 service "s3".
 	mu.Lock()
 	if !strings.HasPrefix(uploadedPath, "/"+bucket+"/manvi-batch/input/") {
 		t.Fatalf("unexpected uploaded S3 path: %q", uploadedPath)
 	}
-	if !strings.Contains(uploadedS3Auth, "/20261212/us-east-1/s3/aws4_request") {
-		t.Fatalf("unexpected S3 PUT auth: %q", uploadedS3Auth)
+	if !strings.Contains(uploadedS3Header, wantS3Scope) {
+		t.Fatalf("unexpected S3 PUT signature header: %q", uploadedS3Header)
 	}
-	if !strings.Contains(createAuth, "/20261212/us-east-1/bedrock/aws4_request") {
-		t.Fatalf("unexpected control-plane POST auth: %q", createAuth)
+	if !strings.Contains(createHeader, wantBedrockScope) {
+		t.Fatalf("unexpected control-plane POST signature header: %q", createHeader)
 	}
 	scanner := bufio.NewScanner(strings.NewReader(string(uploadedJSONL)))
 	var lines []map[string]any
@@ -242,8 +247,8 @@ func TestBatchSubmitPollReadAndBudgetSettlement(t *testing.T) {
 		t.Fatalf("poll2 status = %q, want completed", poll2.Status)
 	}
 	mu.Lock()
-	if !strings.Contains(getJobAuth, "/20261212/us-east-1/bedrock/aws4_request") {
-		t.Fatalf("unexpected GetModelInvocationJob auth: %q", getJobAuth)
+	if !strings.Contains(getJobHeader, wantBedrockScope) {
+		t.Fatalf("unexpected GetModelInvocationJob signature header: %q", getJobHeader)
 	}
 	mu.Unlock()
 
@@ -256,8 +261,8 @@ func TestBatchSubmitPollReadAndBudgetSettlement(t *testing.T) {
 	if downloadedPath != "/"+bucket+"/"+outKey {
 		t.Fatalf("downloaded S3 path = %q, want /%s/%s", downloadedPath, bucket, outKey)
 	}
-	if !strings.Contains(downloadS3Auth, "/20261212/us-east-1/s3/aws4_request") {
-		t.Fatalf("unexpected S3 GET auth: %q", downloadS3Auth)
+	if !strings.Contains(downloadS3Header, wantS3Scope) {
+		t.Fatalf("unexpected S3 GET signature header: %q", downloadS3Header)
 	}
 	mu.Unlock()
 
