@@ -88,16 +88,17 @@ func (r *Registry) codeExtendedTool() tools.Tool {
 				"api_impact (callers+risk for route), cypher (bounded openCypher query), "+
 				"preview (unsaved edit impact for file+content), "+
 				"access (read/write access provenance for symbol or file), "+
-				"and writers (writer set for symbol, field, or global). "+
+				"writers (writer set for symbol, field, or global), "+
+				"and clones (duplicated symbol bodies, optionally only groups touching file). "+
 				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes, unrecorded_sites): "+
 				"an empty list on a truncated answer or non-zero unrecorded_sites is not 'read-only' or 'nothing exists'.",
 			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview","access","writers"]},`+
+				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview","access","writers","clones"]},`+
 				`"query":{"type":"string","description":"symptom, symbol, field, file, literal, route, or Cypher query"},`+
 				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (doc_drift)"},`+
 				`"since":{"type":"string","description":"base revision for blast or suspects"},`+
 				`"at":{"type":"string","description":"path:line or path:start-end for blast"},`+
-				`"file":{"type":"string","description":"repo-relative file path (skeleton, preview)"},`+
+				`"file":{"type":"string","description":"repo-relative file path (skeleton, preview; optional filter for clones)"},`+
 				`"content":{"type":"string","description":"candidate unsaved file content (preview)"},`+
 				`"route":{"type":"string","description":"HTTP route path or VERB /path (api_impact)"},`+
 				`"filter":{"type":"string","description":"optional route filter (routes)"},`+
@@ -121,7 +122,7 @@ func (r *Registry) codeExtendedQuery(ctx context.Context, call tools.Call) tools
 		return tools.Errorf("bad arguments: %v", err)
 	}
 	if !isExtendedCodeKind(args.Kind) {
-		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, or writers; got %q", args.Kind)
+		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, writers, or clones; got %q", args.Kind)
 	}
 	return r.codeQuery(ctx, call)
 }
@@ -153,7 +154,7 @@ type codeQueryArgs struct {
 // query was what ran. A bare symbol matches no path rule and passes.
 func extendedReadTarget(q devmapext.Query) string {
 	switch q.Kind {
-	case devmapext.QuerySkeleton, devmapext.QueryPreview:
+	case devmapext.QuerySkeleton, devmapext.QueryPreview, devmapext.QueryClones:
 		return q.File
 	case devmapext.QueryAccess, devmapext.QueryWriters:
 		operand := q.Query

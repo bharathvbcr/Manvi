@@ -33,6 +33,8 @@ func TestValidateAndArgsAll9Kinds(t *testing.T) {
 		{"preview", Query{Kind: QueryPreview, File: "a.go", Content: "package a\n", MinConfidence: 0.7}, Bounds{}, "preview", "--min-confidence 0.7"},
 		{"access", Query{Kind: QueryAccess, Query: "pkg/a.go::Counter", Depth: 2, Budget: 2000}, Bounds{MaxDepth: 8}, "access", "--depth 2 --budget 2000 pkg/a.go::Counter"},
 		{"writers", Query{Kind: QueryWriters, Query: "pkg/a.go::Counter", Limit: 25}, Bounds{}, "writers", "--limit 25 pkg/a.go::Counter"},
+		{"clones", Query{Kind: QueryClones, File: "pkg/a.go", Budget: 1500}, Bounds{}, "clones", "--json --budget 1500 --path pkg/a.go"},
+		{"clones_whole_repo", Query{Kind: QueryClones}, Bounds{}, "clones", "--root /repo --json"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
