@@ -9,11 +9,10 @@ func TestNilAgentViewAccessorsAreInert(t *testing.T) {
 	var v *AgentView
 	v.SetBusy(true, "x")
 	v.SetTitle("x")
-	v.SetQueuePaused(true)
-	if v.Approval() != nil || v.PendingApprovals() != 0 || v.Queued() != nil || v.QueuePaused() || v.ClearQueue() != 0 {
+	if v.Approval() != nil || v.PendingApprovals() != 0 || v.Queued() != nil || v.ClearQueue() != nil {
 		t.Fatal("a nil view reported state")
 	}
-	if _, ok := v.PopNextQueued(); ok {
+	if _, ok := v.PopLastQueued(); ok {
 		t.Fatal("a nil view popped a queued prompt")
 	}
 }

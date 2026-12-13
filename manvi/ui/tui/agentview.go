@@ -37,8 +37,7 @@ type AgentView struct {
 	retiredSincePaint bool
 
 	// queued holds follow-up prompts typed while a turn was running.
-	queued      []string
-	queuePaused bool
+	queued []string
 
 	// phase is what the running turn was last seen doing, and outcome how the
 	// last turn ended, until the operator has seen it. Both are for the
@@ -395,46 +394,27 @@ func (v *AgentView) Dequeue() (string, bool) {
 	}
 	next := v.queued[0]
 	v.queued = v.queued[1:]
-	if len(v.queued) == 0 {
-		v.queuePaused = false
-	}
 	return next, true
 }
 
-// PopNextQueued removes and returns the next queued follow-up prompt.
-func (v *AgentView) PopNextQueued() (string, bool) {
-	return v.Dequeue()
+// PopLastQueued removes and returns the most recently queued follow-up prompt.
+func (v *AgentView) PopLastQueued() (string, bool) {
+	if v == nil || len(v.queued) == 0 {
+		return "", false
+	}
+	last := v.queued[len(v.queued)-1]
+	v.queued = v.queued[:len(v.queued)-1]
+	return last, true
 }
 
-// ClearQueue discards all queued follow-ups and clears the paused flag.
-func (v *AgentView) ClearQueue() int {
-	if v == nil {
-		return 0
+// ClearQueue removes and returns all queued follow-ups.
+func (v *AgentView) ClearQueue() []string {
+	if v == nil || len(v.queued) == 0 {
+		return nil
 	}
-	n := len(v.queued)
+	cleared := v.queued
 	v.queued = nil
-	v.queuePaused = false
-	return n
-}
-
-// QueuePaused reports whether queued follow-ups are paused awaiting operator action.
-func (v *AgentView) QueuePaused() bool {
-	if v == nil {
-		return false
-	}
-	return v.queuePaused
-}
-
-// SetQueuePaused sets whether queued follow-ups are paused. An empty queue is never paused.
-func (v *AgentView) SetQueuePaused(paused bool) {
-	if v == nil {
-		return
-	}
-	if len(v.queued) == 0 {
-		v.queuePaused = false
-		return
-	}
-	v.queuePaused = paused
+	return cleared
 }
 
 // Queued exposes the pending follow-ups.
@@ -820,13 +800,8 @@ func (v *AgentView) drawQueue(b *render.Buffer, r render.Rect, th Theme) {
 	}
 	b.Fill(r, ' ', th.Base())
 	g := th.Glyphs()
-	header := "queued while busy — sent when this turn ends"
-	headerStyle := th.Subtle()
-	if v.queuePaused {
-		header = "queue paused — /queue send, /queue edit, or /queue clear"
-		headerStyle = th.Status(StatusWarn)
-	}
-	render.Styled(header, headerStyle).
+	header := "queued while busy — sent when this turn ends (alt+up recall · /queue clear)"
+	render.Styled(header, th.Subtle()).
 		DrawIn(b, render.Rect{X: r.X + 1, Y: r.Y, W: r.W - 2, H: 1})
 	itemRows := r.H - 1
 	if itemRows <= 0 {

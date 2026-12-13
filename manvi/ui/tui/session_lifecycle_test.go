@@ -58,8 +58,11 @@ func TestCancelDuringTurnWithQueuedPromptsDoesNotAutoSubmit(t *testing.T) {
 	if v.outcome != outcomeCanceled {
 		t.Fatalf("outcome = %v, want outcomeCanceled", v.outcome)
 	}
-	if len(v.Queued()) != 2 {
-		t.Fatalf("queued prompts were consumed on cancel: got %v", v.Queued())
+	if len(v.Queued()) != 0 {
+		t.Fatalf("queued prompts were not cleared on cancel: got %v", v.Queued())
+	}
+	if got := v.Prompt.Value(); got != "follow-up one" {
+		t.Fatalf("composer = %q, want %q", got, "follow-up one")
 	}
 }
 
@@ -79,8 +82,11 @@ func TestFailedTurnDoesNotAutoSubmitQueuedPrompts(t *testing.T) {
 	if v.outcome != outcomeFailed {
 		t.Fatalf("outcome = %v, want outcomeFailed", v.outcome)
 	}
-	if len(v.Queued()) != 1 {
-		t.Fatalf("queued prompt was consumed on failure: %v", v.Queued())
+	if len(v.Queued()) != 0 {
+		t.Fatalf("queued prompt was not cleared on failure: %v", v.Queued())
+	}
+	if got := v.Prompt.Value(); got != "queued after failure" {
+		t.Fatalf("composer = %q, want %q", got, "queued after failure")
 	}
 }
 
@@ -136,14 +142,14 @@ func TestClearQueueMethodAndKeyBinding(t *testing.T) {
 	v := a.Current()
 	v.Queue("one")
 	v.Queue("two")
-	if n := v.ClearQueue(); n != 2 {
-		t.Fatalf("ClearQueue() = %d, want 2", n)
+	if cleared := v.ClearQueue(); len(cleared) != 2 || cleared[0] != "one" || cleared[1] != "two" {
+		t.Fatalf("ClearQueue() = %v, want [one two]", cleared)
 	}
 	if len(v.Queued()) != 0 {
 		t.Fatalf("Queued() = %v, want empty", v.Queued())
 	}
-	if n := v.ClearQueue(); n != 0 {
-		t.Fatalf("second ClearQueue() = %d, want 0", n)
+	if cleared := v.ClearQueue(); len(cleared) != 0 {
+		t.Fatalf("second ClearQueue() = %v, want empty", cleared)
 	}
 
 	// Test key binding (alt+k -> CmdClearQueue).

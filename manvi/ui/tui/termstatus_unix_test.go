@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strings"
@@ -124,5 +125,39 @@ func TestRunnerKeepsTheTabInStepWithTheFrame(t *testing.T) {
 	// for a run of fifty-two frames.
 	if n := count("\x1b]0;"); n != 5 {
 		t.Fatalf("%d title sequences were written in all, want 5", n)
+	}
+}
+
+func TestCancelledTurnDoesNotEmitNotification(t *testing.T) {
+	master, slave := ptytest.Open(t)
+	ptytest.SetWinsize(t, slave, 100, 30)
+	written := readPTY(master)
+
+	r, err := New(Config{Host: &stubHost{}, In: slave, Out: slave, Title: "manvi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.focused = false
+	if err := r.term.Start(term.Options{AltScreen: true, Title: r.cfg.Title}); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.app.AddSession("S1", "session one")
+
+	ctx := context.Background()
+	r.apply(ctx, ActionTurnStarted{SessionID: "S1"})
+	r.apply(ctx, ActionTurnEnded{SessionID: "S1", Canceled: true})
+	r.apply(ctx, ActionTurnStarted{SessionID: "S1"})
+	r.apply(ctx, ActionTurnEnded{SessionID: "S1"})
+
+	if err := r.term.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	all := gather(written)
+
+	if strings.Contains(all, "Turn Cancelled") {
+		t.Fatalf("cancelled turn unexpectedly emitted a notification: %q", all)
+	}
+	if n := strings.Count(all, "\x1b]777;notify;MANVI: Turn Finished;"); n != 1 {
+		t.Fatalf("Turn Finished notifications = %d, want 1", n)
 	}
 }

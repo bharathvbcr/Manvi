@@ -576,13 +576,10 @@ func (r *Runner) apply(ctx context.Context, act Action) {
 			r.term.Notify("MANVI: Approval Required", t.Request.Rule+" ("+t.Request.SubjectLabel()+")")
 		}
 	case ActionTurnEnded:
-		if !r.focused && !r.ttyPaused {
-			switch {
-			case t.Canceled:
-				r.term.Notify("MANVI: Turn Cancelled", "Session "+t.SessionID+" cancelled")
-			case t.Err != nil:
+		if !r.focused && !r.ttyPaused && !t.Canceled {
+			if t.Err != nil {
 				r.term.Notify("MANVI: Turn Failed", "Session "+t.SessionID+" failed")
-			default:
+			} else {
 				r.term.Notify("MANVI: Turn Finished", "Session "+t.SessionID+" completed")
 			}
 		}

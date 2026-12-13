@@ -77,6 +77,7 @@ const (
 	CmdDeleteToEnd
 	CmdClearDraft
 	CmdClearQueue
+	CmdPopQueued
 	CmdExpandPaste
 	CmdYank
 	CmdUndo
@@ -162,6 +163,7 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+o"}, Cmd: CmdExpandPaste, Ctx: CtxPrompt, Label: "expand paste"},
 	{Keys: []string{"ctrl+r"}, Cmd: CmdHistorySearch, Ctx: CtxPrompt, Label: "history search"},
 	{Keys: []string{"alt+e", "f4"}, Cmd: CmdExternalEditor, Ctx: CtxPrompt, Label: "external editor"},
+	{Keys: []string{"alt+up"}, Cmd: CmdPopQueued, Ctx: CtxPrompt, Label: "recall queued"},
 	{Keys: []string{"esc"}, Cmd: CmdClearDraft, Ctx: CtxPrompt, Label: "clear"},
 
 	// Shared text editing layer — active whenever textTarget() is non-nil
@@ -580,6 +582,8 @@ func (a *App) key(binding string) []Effect {
 		return a.clearDraft()
 	case CmdClearQueue:
 		return a.clearQueue()
+	case CmdPopQueued:
+		return a.popQueued()
 	case CmdCopy:
 		if v := a.Current(); v != nil {
 			if ctx == CtxInspector && v.Inspector != nil {

@@ -495,7 +495,6 @@ func (a *App) Dispatch(act Action) []Effect {
 	case ActionTurnStarted:
 		if v := a.viewByID(t.SessionID); v != nil {
 			v.SetBusy(true, "working")
-			v.SetQueuePaused(false)
 		}
 		return nil
 
@@ -708,7 +707,6 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 		v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: "turn cancelled"})
 	default:
 		v.outcome = outcomeDone
-		v.SetQueuePaused(false)
 		// A follow-up typed during the turn goes now. It is sent rather than
 		// silently dropped, and it is sent one at a time so a queue of three does
 		// not start three concurrent turns on one session.
@@ -720,11 +718,46 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	if closing {
 		return nil
 	}
-	if len(v.queued) > 0 {
-		v.SetQueuePaused(true)
-		a.setNotice("queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusWarn)
-	}
+	a.restoreQueuedPrompts(v)
 	return nil
+}
+
+// restoreQueuedPrompts clears any queued follow-ups on cancel or error,
+// restoring the first into the composer when it is empty and pushing any
+// unplaced prompts into prompt history so no typed text is lost.
+func (a *App) restoreQueuedPrompts(v *AgentView) {
+	cleared := v.ClearQueue()
+	if len(cleared) == 0 {
+		return
+	}
+	if v.Prompt.Empty() {
+		v.Prompt.SetValue(cleared[0])
+		if a.Current() == v {
+			a.refreshCompletion()
+		}
+		extra := cleared[1:]
+		for _, p := range extra {
+			v.Prompt.PushHistory(p)
+		}
+		if len(extra) == 0 {
+			a.setNotice("queue halted — restored queued prompt to composer", StatusWarn)
+			return
+		}
+		unit := "prompts"
+		if len(extra) == 1 {
+			unit = "prompt"
+		}
+		a.setNotice("queue halted — restored 1st prompt; "+itoa(len(extra))+" more "+unit+" saved to history", StatusWarn)
+		return
+	}
+	for _, p := range cleared {
+		v.Prompt.PushHistory(p)
+	}
+	unit := "prompts"
+	if len(cleared) == 1 {
+		unit = "prompt"
+	}
+	a.setNotice("queue halted — "+itoa(len(cleared))+" queued "+unit+" saved to history (draft kept)", StatusWarn)
 }
 
 func (a *App) approvalRequested(t ActionApprovalRequest) []Effect {
@@ -931,7 +964,7 @@ func (a *App) clearQueue() []Effect {
 	if v == nil {
 		return nil
 	}
-	n := v.ClearQueue()
+	n := len(v.ClearQueue())
 	if n == 0 {
 		a.setNotice("no queued prompts to clear", StatusInfo)
 		return nil
@@ -941,6 +974,37 @@ func (a *App) clearQueue() []Effect {
 		unit = "prompts"
 	}
 	a.setNotice("cleared "+itoa(n)+" queued "+unit, StatusInfo)
+	return nil
+}
+
+func (a *App) popQueued() []Effect {
+	v := a.Current()
+	if v == nil {
+		return nil
+	}
+	return a.popQueuedIntoComposer(v, "")
+}
+
+func (a *App) popQueuedIntoComposer(v *AgentView, prefix string) []Effect {
+	if !v.Prompt.Empty() {
+		msg := "the composer has a draft, so it was not replaced; clear it with esc and try again"
+		if prefix != "" {
+			msg = prefix + " — " + msg
+		}
+		a.setNotice(msg, StatusWarn)
+		return nil
+	}
+	last, ok := v.PopLastQueued()
+	if !ok {
+		a.setNotice("queue is empty", StatusInfo)
+		return nil
+	}
+	v.Focus = CtxPrompt
+	v.Prompt.SetValue(last)
+	if a.Current() == v {
+		a.refreshCompletion()
+	}
+	a.setNotice("recalled last queued prompt into composer", StatusInfo)
 	return nil
 }
 

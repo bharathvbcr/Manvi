@@ -714,6 +714,23 @@ func isWordBoundary(r rune) bool {
 	return unicode.IsSpace(r) || strings.ContainsRune("/\\.,;:()[]{}\"'`", r)
 }
 
+// PushHistory appends text to prompt history without modifying the active draft.
+func (p *Prompt) PushHistory(text string) {
+	text = strings.TrimRight(text, " \t\n")
+	if text == "" {
+		return
+	}
+	atEnd := p.histIdx == len(p.history)
+	// Consecutive duplicates are not recorded. History exists to recall
+	// something typed a while ago, and a run of identical retries buries it.
+	if len(p.history) == 0 || p.history[len(p.history)-1] != text {
+		p.history = append(p.history, text)
+	}
+	if atEnd {
+		p.histIdx = len(p.history)
+	}
+}
+
 // Submit records the text in history and clears the buffer.
 func (p *Prompt) Submit() string {
 	text := strings.TrimRight(p.Value(), " \t\n")
@@ -721,11 +738,7 @@ func (p *Prompt) Submit() string {
 		p.Clear()
 		return ""
 	}
-	// Consecutive duplicates are not recorded. History exists to recall
-	// something typed a while ago, and a run of identical retries buries it.
-	if len(p.history) == 0 || p.history[len(p.history)-1] != text {
-		p.history = append(p.history, text)
-	}
+	p.PushHistory(text)
 	p.Clear()
 	return text
 }
