@@ -1,6 +1,7 @@
 package xai
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -33,7 +34,7 @@ func New(baseURL string, resolve func() (credentials.Secret, error)) *Adapter {
 		BaseURL:          baseURL,
 		DefaultBaseURL:   DefaultBaseURL,
 		DefaultMaxTokens: DefaultMaxTokens,
-		Validate:         ValidateRequest,
+		Validate:         func(_ context.Context, req llm.Request) error { return ValidateRequest(req) },
 		// reasoning_effort is documented on some xAI models and refused on
 		// others; the catalogue decides which, and ValidateRequest has already
 		// rejected the impossible combinations by the time a request is built.

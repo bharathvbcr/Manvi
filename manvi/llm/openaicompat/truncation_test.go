@@ -40,7 +40,7 @@ func adapterAt(url string, tune func(*Options)) *Adapter {
 	opts := Options{
 		Name:     "test-provider",
 		BaseURL:  url,
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	}
 	if tune != nil {

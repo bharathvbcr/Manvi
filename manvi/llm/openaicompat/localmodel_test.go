@@ -413,7 +413,7 @@ func sseStream(t *testing.T, frames ...string) *Adapter {
 	return New(Options{
 		Name:     "local",
 		BaseURL:  server.URL,
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 }
@@ -523,7 +523,7 @@ func TestBothOutputCapSpellingsAreSent(t *testing.T) {
 
 	a := New(Options{
 		Name: "local", BaseURL: server.URL,
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 	topK := 20
@@ -566,7 +566,7 @@ func TestUnsetSamplingFieldsAreOmittedEntirely(t *testing.T) {
 
 	a := New(Options{
 		Name: "local", BaseURL: server.URL,
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 	s, err := a.Stream(context.Background(), llm.Request{Model: "qwen"})

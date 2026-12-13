@@ -68,7 +68,7 @@ type Options struct {
 	// before it is sent. Required — a provider that serves anything should say
 	// so with a permissive function rather than by leaving this nil, so the
 	// choice is visible at the call site rather than implied by a zero value.
-	Validate func(llm.Request) error
+	Validate func(context.Context, llm.Request) error
 	// Header builds the per-request headers, including authorisation. It is a
 	// function because a credential must be resolved at request time, not at
 	// construction: a harness that caches one cannot pick up a rotated key.
@@ -295,7 +295,7 @@ type wireCallFunc struct {
 
 // Stream begins a model call.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
-	if err := a.opts.Validate(req); err != nil {
+	if err := a.opts.Validate(ctx, req); err != nil {
 		return nil, err
 	}
 	body, err := a.buildRequest(req)

@@ -304,7 +304,7 @@ func TestOpenAICompatMalformedRecoveryCoalescesUserTurnsAndPreservesInvariant(t 
 		Adapter: openaicompat.New(openaicompat.Options{
 			Name:     "local",
 			BaseURL:  server.URL,
-			Validate: func(req llm.Request) error { return nil },
+			Validate: func(_ context.Context, req llm.Request) error { return nil },
 			Header:   func() (http.Header, error) { return http.Header{}, nil },
 		}),
 		cap: llm.Capability{

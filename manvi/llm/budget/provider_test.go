@@ -547,7 +547,7 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"text","te
 			Name:             "test-oai",
 			BaseURL:          server.URL,
 			DefaultMaxTokens: 100,
-			Validate:         func(llm.Request) error { return nil },
+			Validate:         func(context.Context, llm.Request) error { return nil },
 			Header:           func() (http.Header, error) { return http.Header{}, nil },
 		})}
 		p := &budget.Provider{Inner: inner, Ledger: ledger(t, 1_000_000_000)}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -21,7 +22,7 @@ data: [DONE]
 `
 
 func TestCancelledContextStopsBufferedNextAndResponse(t *testing.T) {
-	opts := Options{Name: "test", Validate: func(llm.Request) error { return nil }}
+	opts := Options{Name: "test", Validate: func(context.Context, llm.Request) error { return nil }}
 
 	t.Run("cancelled before Next drains buffered frames", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -75,4 +76,36 @@ func TestCancelledContextStopsBufferedNextAndResponse(t *testing.T) {
 			t.Fatalf("Response after cancel = %v, want context.Canceled", err)
 		}
 	})
+}
+
+func TestStreamPassesContextToValidate(t *testing.T) {
+	type ctxKey struct{}
+	wantVal := "turn-42"
+	var gotVal any
+	var gotCtxErr error
+
+	a := New(Options{
+		Name:    "test",
+		BaseURL: "http://127.0.0.1:1",
+		Validate: func(ctx context.Context, _ llm.Request) error {
+			gotVal = ctx.Value(ctxKey{})
+			gotCtxErr = ctx.Err()
+			return ctx.Err()
+		},
+		Header: func() (http.Header, error) { return http.Header{}, nil },
+	})
+
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, wantVal))
+	cancel()
+
+	_, err := a.Stream(ctx, llm.Request{Model: "m"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream with cancelled ctx = %v, want context.Canceled", err)
+	}
+	if gotVal != wantVal {
+		t.Fatalf("Validate received ctx value %v, want %v", gotVal, wantVal)
+	}
+	if !errors.Is(gotCtxErr, context.Canceled) {
+		t.Fatalf("Validate saw ctx.Err() = %v, want context.Canceled", gotCtxErr)
+	}
 }

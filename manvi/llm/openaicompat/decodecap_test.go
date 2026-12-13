@@ -1,6 +1,7 @@
 package openaicompat
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +41,7 @@ func TestToolCallBookkeepingCountsAgainstTheDecodeCap(t *testing.T) {
 	body.WriteString("data: [DONE]\n\n")
 
 	s := newStream(io.NopCloser(strings.NewReader(body.String())), "m", nil,
-		Options{Name: "test", Validate: func(llm.Request) error { return nil }}, 0)
+		Options{Name: "test", Validate: func(context.Context, llm.Request) error { return nil }}, 0)
 	defer s.Close()
 
 	var err error
@@ -65,7 +66,7 @@ func TestToolCallBookkeepingCountsAgainstTheDecodeCap(t *testing.T) {
 // carrying real arguments — is nowhere near the ceiling.
 func TestAnOrdinaryToolCallIsNotChargedIntoRefusal(t *testing.T) {
 	s := newStream(io.NopCloser(strings.NewReader("data: [DONE]\n\n")), "m", nil,
-		Options{Name: "test", Validate: func(llm.Request) error { return nil }}, 0)
+		Options{Name: "test", Validate: func(context.Context, llm.Request) error { return nil }}, 0)
 	defer s.Close()
 
 	for i := 0; i < 8; i++ {

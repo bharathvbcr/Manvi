@@ -35,7 +35,7 @@ func TestEveryDeclaredSamplingFieldReachesTheWire(t *testing.T) {
 
 	a := New(Options{
 		Name: "local", BaseURL: srv.URL,
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -97,7 +97,7 @@ func TestAZeroValuedSamplingFieldIsSentRatherThanOmitted(t *testing.T) {
 
 	a := New(Options{
 		Name: "local", BaseURL: srv.URL,
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 	zeroF := 0.0
@@ -161,7 +161,7 @@ func TestTheDeclaredPrefillReachesTheStream(t *testing.T) {
 			a := New(Options{
 				Name: "local", BaseURL: srv.URL,
 				AssumeReasoningPrefill: tc.declared,
-				Validate:               func(llm.Request) error { return nil },
+				Validate:               func(context.Context, llm.Request) error { return nil },
 				Header:                 func() (http.Header, error) { return http.Header{}, nil },
 			})
 			s, err := a.Stream(context.Background(), llm.Request{Model: "qwen"})
@@ -224,7 +224,7 @@ func TestTheDeclaredPrefillReachesTheStream(t *testing.T) {
 // and StallTimeout is negative, honours explicit HeaderTimeout values, and
 // preserves the transport's default (2m hosted, 15m loopback) otherwise.
 func TestHeaderTimeoutRespectsDisabledStallTimeoutAndPreservesHostedDefaults(t *testing.T) {
-	noopValidate := func(llm.Request) error { return nil }
+	noopValidate := func(context.Context, llm.Request) error { return nil }
 	noopHeader := func() (http.Header, error) { return http.Header{}, nil }
 
 	for _, tc := range []struct {

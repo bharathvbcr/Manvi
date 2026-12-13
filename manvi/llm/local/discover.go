@@ -721,6 +721,9 @@ func (a *Adapter) postBoundedAbsolute(ctx context.Context, url string, payload [
 // question — what is this server serving right now — and a model pulled or
 // restarted changes both together.
 func (a *Adapter) dimensionsFor(ctx context.Context, model string) Dimensions {
+	if ctx.Err() != nil {
+		return a.unprobedDimensions()
+	}
 	a.dimMu.Lock()
 	if entry, ok := a.dims[model]; ok && a.now().Sub(entry.at) < entry.ttl(a.cfg.DiscoveryTTL) {
 		a.dimMu.Unlock()
@@ -748,7 +751,9 @@ func (a *Adapter) dimensionsFor(ctx context.Context, model string) Dimensions {
 
 	a.dimMu.Lock()
 	delete(a.dimInflight, model)
-	a.rememberDimensionsLocked(model, d)
+	if ctx.Err() == nil {
+		a.rememberDimensionsLocked(model, d)
+	}
 	a.dimMu.Unlock()
 	return d
 }

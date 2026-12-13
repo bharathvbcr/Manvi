@@ -1,6 +1,7 @@
 package openaicompat
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -23,7 +24,7 @@ func sseFallbackAdapter(t *testing.T, frames ...string) *Adapter {
 		Name:             "local",
 		BaseURL:          srv.URL,
 		TextToolFallback: true,
-		Validate:         func(llm.Request) error { return nil },
+		Validate:         func(context.Context, llm.Request) error { return nil },
 		Header:           func() (http.Header, error) { return http.Header{}, nil },
 	})
 }

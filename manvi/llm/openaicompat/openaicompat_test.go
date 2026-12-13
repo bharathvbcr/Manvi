@@ -34,7 +34,7 @@ func TestOpenAICompatStreamingText(t *testing.T) {
 	adapter := New(Options{
 		Name:     "test-provider",
 		BaseURL:  server.URL,
-		Validate: func(req llm.Request) error { return nil },
+		Validate: func(_ context.Context, req llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -103,7 +103,7 @@ func TestOpenAICompatThinkTagExtraction(t *testing.T) {
 	adapter := New(Options{
 		Name:     "local",
 		BaseURL:  server.URL,
-		Validate: func(req llm.Request) error { return nil },
+		Validate: func(_ context.Context, req llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -182,7 +182,7 @@ func TestOpenAICompatToolCallWithMarkdownSanitizationAndSyntheticID(t *testing.T
 	adapter := New(Options{
 		Name:     "local",
 		BaseURL:  server.URL,
-		Validate: func(req llm.Request) error { return nil },
+		Validate: func(_ context.Context, req llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -250,7 +250,7 @@ func TestOpenAICompatSamplingParametersInWirePayload(t *testing.T) {
 	adapter := New(Options{
 		Name:     "local",
 		BaseURL:  server.URL,
-		Validate: func(req llm.Request) error { return nil },
+		Validate: func(_ context.Context, req llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -299,7 +299,7 @@ func TestKeepAliveIsOmittedUnlessSet(t *testing.T) {
 	adapter := New(Options{
 		Name:     "local",
 		BaseURL:  "http://127.0.0.1:11434/v1",
-		Validate: func(req llm.Request) error { return nil },
+		Validate: func(_ context.Context, req llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 	empty, err := adapter.buildRequest(llm.Request{Model: "qwen"})
@@ -335,7 +335,7 @@ func TestOllamaNumCtxIsGatedByOption(t *testing.T) {
 	plain := New(Options{
 		Name:     "xai",
 		BaseURL:  "https://api.x.ai/v1",
-		Validate: func(req llm.Request) error { return nil },
+		Validate: func(_ context.Context, req llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 	wire, err := plain.buildRequest(llm.Request{Model: "grok", NumCtx: 32768})
@@ -356,7 +356,7 @@ func TestOllamaNumCtxIsGatedByOption(t *testing.T) {
 		Name:             "local",
 		BaseURL:          "http://127.0.0.1:11434/v1",
 		SendOllamaNumCtx: true,
-		Validate:         func(req llm.Request) error { return nil },
+		Validate:         func(_ context.Context, req llm.Request) error { return nil },
 		Header:           func() (http.Header, error) { return http.Header{}, nil },
 	})
 	unset, err := ollama.buildRequest(llm.Request{Model: "qwen"})
@@ -406,7 +406,7 @@ func TestOpenAICompatFragmentedThinkTagStreaming(t *testing.T) {
 	adapter := New(Options{
 		Name:     "local",
 		BaseURL:  server.URL,
-		Validate: func(req llm.Request) error { return nil },
+		Validate: func(_ context.Context, req llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -470,7 +470,7 @@ func TestOpenAICompatFallbackHermesToolCall(t *testing.T) {
 		TextToolFallback: true,
 		Name:             "local",
 		BaseURL:          server.URL,
-		Validate:         func(req llm.Request) error { return nil },
+		Validate:         func(_ context.Context, req llm.Request) error { return nil },
 		Header:           func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -533,7 +533,7 @@ func TestOpenAICompatFallbackMarkdownToolCall(t *testing.T) {
 		TextToolFallback: true,
 		Name:             "local",
 		BaseURL:          server.URL,
-		Validate:         func(req llm.Request) error { return nil },
+		Validate:         func(_ context.Context, req llm.Request) error { return nil },
 		Header:           func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -601,7 +601,7 @@ func TestOpenAICompatFallbackArbitraryToolNameAndPythonLiterals(t *testing.T) {
 		TextToolFallback: true,
 		Name:             "local",
 		BaseURL:          server.URL,
-		Validate:         func(req llm.Request) error { return nil },
+		Validate:         func(_ context.Context, req llm.Request) error { return nil },
 		Header:           func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -675,7 +675,7 @@ func TestOpenAICompatMultipleFallbackToolCalls(t *testing.T) {
 		TextToolFallback: true,
 		Name:             "local",
 		BaseURL:          server.URL,
-		Validate:         func(req llm.Request) error { return nil },
+		Validate:         func(_ context.Context, req llm.Request) error { return nil },
 		Header:           func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -796,7 +796,7 @@ func TestAStringErrorFieldDoesNotAbandonTheStream(t *testing.T) {
 			adapter := New(Options{
 				Name:     "test-provider",
 				BaseURL:  server.URL,
-				Validate: func(req llm.Request) error { return nil },
+				Validate: func(_ context.Context, req llm.Request) error { return nil },
 				Header:   func() (http.Header, error) { return http.Header{}, nil },
 			})
 
@@ -844,7 +844,7 @@ func TestBuildRequestCoalescesConsecutiveUserMessages(t *testing.T) {
 	adapter := New(Options{
 		Name:     "local",
 		BaseURL:  "http://127.0.0.1:0",
-		Validate: func(req llm.Request) error { return nil },
+		Validate: func(_ context.Context, req llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 
@@ -880,7 +880,7 @@ func TestBuildRequestDoesNotMergeNonUserRoles(t *testing.T) {
 	adapter := New(Options{
 		Name:     "local",
 		BaseURL:  "http://127.0.0.1:0",
-		Validate: func(req llm.Request) error { return nil },
+		Validate: func(_ context.Context, req llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 

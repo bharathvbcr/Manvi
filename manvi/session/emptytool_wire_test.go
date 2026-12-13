@@ -79,7 +79,7 @@ func TestAnEmptyReadFileRoundTripsToAValidOpenAICompatRequest(t *testing.T) {
 	server := adaptertest.NewServer(t, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	adapter := openaicompat.New(openaicompat.Options{
 		Name: "test-provider", BaseURL: server.URL,
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 	stream, err := adapter.Stream(context.Background(), llm.Request{Model: "m", Messages: emptyReadFileHistory(t)})

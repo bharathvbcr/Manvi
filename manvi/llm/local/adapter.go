@@ -28,11 +28,12 @@ type Adapter struct {
 	// mu guards the discovery cache. Capability is reached from the agent loop
 	// and from every fan-out sub-agent, so this is genuinely concurrent rather
 	// than defensively locked.
-	mu       sync.Mutex
-	served   map[string]struct{}
-	fetched  time.Time
-	lastErr  error
-	inflight bool
+	mu               sync.Mutex
+	served           map[string]struct{}
+	fetched          time.Time
+	lastErr          error
+	discoverFailures int
+	inflightDone     chan struct{}
 	// now is injected for tests, so TTL behaviour is asserted rather than
 	// slept through.
 	now func() time.Time
@@ -292,11 +293,14 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	// not serve — has no window to ask about: doing it the other way round
 	// contacts the server on behalf of a request that is already refused, and
 	// reports a probe failure in place of the naming error the operator needs.
-	if err := a.validate(req); err != nil {
+	if err := a.validate(ctx, req); err != nil {
 		return nil, err
 	}
 	dims := a.dimensionsFor(ctx, req.Model)
 	cap := a.capabilityFor(ctx, req.Model)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if req.MaxTokens <= 0 {
 		// openaicompat.Options.DefaultMaxTokens is fixed when the adapter is
 		// constructed, from the declared cap, and discovery happens later — so
@@ -342,21 +346,32 @@ func applyLocalKeepAlive(req *llm.Request) {
 
 // validate is the pre-send check. Unlike Capability it distinguishes the two
 // failure modes, because this is where an operator reads the error.
-func (a *Adapter) validate(req llm.Request) error {
+func (a *Adapter) validate(ctx context.Context, req llm.Request) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(req.Model) == "" {
 		return errors.New("local: no model named; set llm.local.model or MANVI_MODEL")
 	}
 	if a.cfg.AssumeModelServed {
-		return a.capabilityFor(context.Background(), req.Model).Validate(req)
+		cap := a.capabilityFor(ctx, req.Model)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return cap.Validate(req)
 	}
-	served, err := a.discover(context.Background())
+	served, err := a.discover(ctx)
 	if err != nil {
 		return err
 	}
 	if _, ok := served[req.Model]; !ok {
 		return &ErrNotServed{BaseURL: a.cfg.BaseURL, Model: req.Model, Served: sortedCopy(served)}
 	}
-	return a.capabilityFor(context.Background(), req.Model).Validate(req)
+	cap := a.capabilityFor(ctx, req.Model)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return cap.Validate(req)
 }
 
 // listenerString neutralises a string a listener chose before anything else
@@ -403,80 +418,137 @@ type modelList struct {
 	} `json:"data"`
 }
 
+// discoverErrorTTL is how long a discovery failure is cached before the next
+// caller retries /v1/models: unprobedRetry on the first failure, doubling on
+// each consecutive failure up to discovery (DiscoveryTTL). The shift is capped
+// well before it could overflow, matching dimEntry.ttl.
+func discoverErrorTTL(failures int, discovery time.Duration) time.Duration {
+	return min(discovery, unprobedRetry<<min(max(failures-1, 0), 20))
+}
+
+func (a *Adapter) cachedDiscoveryLocked() (map[string]struct{}, error, bool) {
+	if a.served == nil && a.lastErr == nil {
+		return nil, nil, false
+	}
+	ttl := a.cfg.DiscoveryTTL
+	if a.lastErr != nil {
+		ttl = discoverErrorTTL(a.discoverFailures, a.cfg.DiscoveryTTL)
+	}
+	if a.now().Sub(a.fetched) >= ttl {
+		return nil, nil, false
+	}
+	return a.served, a.lastErr, true
+}
+
 // discover returns the served model set, refreshing it when the cache is older
 // than the TTL.
 //
-// A failure is cached for the same TTL as a success. Without that, a down
-// server turns every Capability call on a fan-out into its own connection
-// attempt, and the harness spends a turn timing out in parallel instead of
-// failing once.
+// A genuine server failure is cached with bounded exponential backoff starting
+// at unprobedRetry and doubling up to DiscoveryTTL. Without negative caching, a
+// down server turns every Capability call on a fan-out into its own connection
+// attempt; with exponential backoff instead of a flat DiscoveryTTL, a transient
+// restart or 503 recovers promptly while a dead server still avoids stampedes.
+// Caller cancellations are never cached so aborting one turn cannot poison
+// subsequent turns.
 func (a *Adapter) discover(ctx context.Context) (map[string]struct{}, error) {
-	a.mu.Lock()
-	fresh := a.now().Sub(a.fetched) < a.cfg.DiscoveryTTL
-	if fresh && (a.served != nil || a.lastErr != nil) {
-		served, err := a.served, a.lastErr
+	var deadline *time.Timer
+	defer func() {
+		if deadline != nil {
+			deadline.Stop()
+		}
+	}()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		a.mu.Lock()
+		if served, err, ok := a.cachedDiscoveryLocked(); ok {
+			a.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			return served, nil
+		}
+		// Holding the lock across the request would serialise every caller behind
+		// one network round trip, but releasing it lets several racing callers each
+		// issue their own. inflightDone makes the losers wait for the winner's
+		// result instead, which is the point of caching a slow answer.
+		if a.inflightDone != nil {
+			waitCh := a.inflightDone
+			a.mu.Unlock()
+			if deadline == nil {
+				deadline = time.NewTimer(a.cfg.DiscoveryTimeout)
+			}
+			served, err, retry := a.awaitInflight(ctx, waitCh, deadline.C)
+			if !retry {
+				return served, err
+			}
+			continue
+		}
+		doneCh := make(chan struct{})
+		a.inflightDone = doneCh
 		a.mu.Unlock()
+
+		served, err := a.fetchModels(ctx)
+		callerDone := ctx.Err() != nil
+
+		a.mu.Lock()
+		a.inflightDone = nil
+		if err != nil && callerDone {
+			// Leave the cache untouched and wake waiting callers so they can
+			// retry or exit cleanly without seeing a poisoned error.
+			close(doneCh)
+			a.mu.Unlock()
+			return nil, ctx.Err()
+		}
+		a.fetched = a.now()
+		if err != nil {
+			a.served = nil
+			a.lastErr = err
+			a.discoverFailures++
+		} else {
+			a.served = served
+			a.lastErr = nil
+			a.discoverFailures = 0
+		}
+		close(doneCh)
+		a.mu.Unlock()
+
 		if err != nil {
 			return nil, err
 		}
 		return served, nil
 	}
-	// Holding the lock across the request would serialise every caller behind
-	// one network round trip, but releasing it lets several racing callers each
-	// issue their own. inflight makes the losers wait for the winner's result
-	// instead, which is the point of caching a slow answer.
-	if a.inflight {
-		a.mu.Unlock()
-		return a.awaitInflight(ctx)
-	}
-	a.inflight = true
-	a.mu.Unlock()
-
-	served, err := a.fetchModels(ctx)
-
-	a.mu.Lock()
-	a.inflight = false
-	a.fetched = a.now()
-	a.served, a.lastErr = served, err
-	a.mu.Unlock()
-
-	if err != nil {
-		return nil, err
-	}
-	return served, nil
 }
 
 // awaitInflight waits for whichever caller is already discovering, bounded by
 // the caller's context and by the discovery timeout, so a wedged request cannot
-// strand every other goroutine behind it.
-func (a *Adapter) awaitInflight(ctx context.Context) (map[string]struct{}, error) {
-	deadline := time.NewTimer(a.cfg.DiscoveryTimeout)
-	defer deadline.Stop()
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, &ErrUndiscoverable{BaseURL: a.cfg.BaseURL, Err: ctx.Err()}
-		case <-deadline.C:
-			return nil, &ErrUndiscoverable{
-				BaseURL: a.cfg.BaseURL,
-				Err:     fmt.Errorf("timed out after %s waiting for an in-flight model discovery", a.cfg.DiscoveryTimeout),
+// strand every other goroutine behind it. When the leader finishes without
+// populating a fresh cache entry (for example, due to caller cancellation), it
+// returns retry=true so the caller can take over discovery or coalesce onto a
+// new leader.
+func (a *Adapter) awaitInflight(ctx context.Context, waitCh <-chan struct{}, deadline <-chan time.Time) (map[string]struct{}, error, bool) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err(), false
+	case <-deadline:
+		return nil, &ErrUndiscoverable{
+			BaseURL: a.cfg.BaseURL,
+			Err:     fmt.Errorf("timed out after %s waiting for an in-flight model discovery", a.cfg.DiscoveryTimeout),
+		}, false
+	case <-waitCh:
+		a.mu.Lock()
+		served, err, ok := a.cachedDiscoveryLocked()
+		a.mu.Unlock()
+		if ok {
+			if err != nil {
+				return nil, err, false
 			}
-		case <-tick.C:
-			a.mu.Lock()
-			done := !a.inflight
-			served, err := a.served, a.lastErr
-			a.mu.Unlock()
-			if done {
-				if err != nil {
-					return nil, err
-				}
-				if served != nil {
-					return served, nil
-				}
-			}
+			return served, nil, false
 		}
+		return nil, nil, true
 	}
 }
 

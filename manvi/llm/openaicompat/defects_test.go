@@ -1168,7 +1168,7 @@ func TestUnclosedToolCallInsideThinkDoesNotSwallowAnswer(t *testing.T) {
 			Name:             "local",
 			BaseURL:          srv.URL,
 			TextToolFallback: true,
-			Validate:         func(llm.Request) error { return nil },
+			Validate:         func(context.Context, llm.Request) error { return nil },
 			Header:           func() (http.Header, error) { return http.Header{}, nil },
 		})
 		s, err := a.Stream(context.Background(), llm.Request{Model: "qwen", Tools: offered})
@@ -1417,7 +1417,7 @@ func TestDeclaredPrefillDoesNotEatAnAnswerSentBesideReasoningContent(t *testing.
 	a := New(Options{
 		Name: "local", BaseURL: srv.URL,
 		AssumeReasoningPrefill: true, // the operator's declaration, wrong for this server
-		Validate:               func(llm.Request) error { return nil },
+		Validate:               func(context.Context, llm.Request) error { return nil },
 		Header:                 func() (http.Header, error) { return http.Header{}, nil },
 	})
 	s, err := a.Stream(context.Background(), llm.Request{Model: "qwen"})
@@ -1478,7 +1478,7 @@ func TestBothOutOfBandReasoningSpellingsAreRead(t *testing.T) {
 			a := New(Options{
 				Name: "local", BaseURL: srv.URL,
 				AssumeReasoningPrefill: true, // wrong for both of these servers
-				Validate:               func(llm.Request) error { return nil },
+				Validate:               func(context.Context, llm.Request) error { return nil },
 				Header:                 func() (http.Header, error) { return http.Header{}, nil },
 			})
 			s, err := a.Stream(context.Background(), llm.Request{Model: "qwen"})

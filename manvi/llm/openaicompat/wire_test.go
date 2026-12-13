@@ -65,7 +65,7 @@ func TestAnEmptyToolOutputReachesTheServerWithContent(t *testing.T) {
 	defer server.Close()
 	adapter := New(Options{
 		Name: "test-provider", BaseURL: server.URL,
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 	stream, err := adapter.Stream(context.Background(), llm.Request{Model: "m", Messages: []llm.Message{

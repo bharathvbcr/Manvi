@@ -72,7 +72,7 @@ func stallAdapterOn(t *testing.T, baseURL string, stall time.Duration, clock tra
 		Name:         "local",
 		BaseURL:      baseURL,
 		StallTimeout: stall,
-		Validate:     func(llm.Request) error { return nil },
+		Validate:     func(context.Context, llm.Request) error { return nil },
 		Header:       func() (http.Header, error) { return http.Header{}, nil },
 		stallClock:   clock,
 	})
@@ -295,7 +295,7 @@ func TestAnUnsetStallTimeoutMeansTheDocumentedDefault(t *testing.T) {
 	a := New(Options{
 		Name:     "local",
 		BaseURL:  "http://127.0.0.1:1",
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 	if a.opts.StallTimeout != DefaultStallTimeout {
@@ -321,7 +321,7 @@ func TestAnUnsetStallTimeoutMeansTheDocumentedDefault(t *testing.T) {
 	def := New(Options{
 		Name:     "local",
 		BaseURL:  srv.URL,
-		Validate: func(llm.Request) error { return nil },
+		Validate: func(context.Context, llm.Request) error { return nil },
 		Header:   func() (http.Header, error) { return http.Header{}, nil },
 	})
 	s, err := def.Stream(context.Background(), llm.Request{Model: "qwen"})
