@@ -318,3 +318,57 @@ func TestBedrockBudgetProviderFailClosedUnknownModel(t *testing.T) {
 		t.Fatalf("expected fail-closed no price error, got %v", err)
 	}
 }
+
+func TestServiceTierFlexAndBatchRouting(t *testing.T) {
+	if !IsCostTiered(TierFlex) || !IsCostTiered(TierBatch) || IsCostTiered(TierDefault) || IsCostTiered("priority") {
+		t.Fatal("IsCostTiered classification mismatch")
+	}
+
+	for _, tier := range []string{TierFlex, TierBatch} {
+		t.Run(tier, func(t *testing.T) {
+			var gotHeader string
+			var gotBody map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotHeader = r.Header.Get("X-Amzn-Bedrock-Service-Tier")
+				_ = json.NewDecoder(r.Body).Decode(&gotBody)
+				w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+				ev := `{"type":"message_stop"}`
+				env, _ := json.Marshal(map[string]string{
+					"bytes": base64.StdEncoding.EncodeToString([]byte(ev)),
+				})
+				_, _ = w.Write(encodeEventStreamFrame(env))
+			}))
+			defer srv.Close()
+
+			adapter := New(Config{
+				Region:          "us-east-1",
+				Endpoint:        srv.URL,
+				ServiceTier:     tier,
+				AccessKeyID:     "AKIAEXAMPLE",
+				SecretAccessKey: "secret-example-key",
+				HTTPClient:      srv.Client(),
+			}, nil)
+			if adapter.ServiceTier() != tier {
+				t.Fatalf("ServiceTier() = %q, want %q", adapter.ServiceTier(), tier)
+			}
+			stream, err := adapter.Stream(context.Background(), llm.Request{
+				Model: DefaultModel,
+				Messages: []llm.Message{
+					{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "audit"}}},
+				},
+			})
+			if err != nil {
+				t.Fatalf("Stream failed: %v", err)
+			}
+			_ = stream.Close()
+
+			if gotHeader != tier {
+				t.Fatalf("X-Amzn-Bedrock-Service-Tier = %q, want %q", gotHeader, tier)
+			}
+			st, ok := gotBody["service_tier"].(map[string]any)
+			if !ok || st["type"] != tier {
+				t.Fatalf("service_tier body = %#v, want type=%q", gotBody["service_tier"], tier)
+			}
+		})
+	}
+}

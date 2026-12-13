@@ -45,12 +45,33 @@ const DefaultModel = "anthropic.claude-3-7-sonnet-20250219-v1:0"
 // Anthropic Claude models invoked through Bedrock Runtime.
 const AnthropicBedrockVersion = "bedrock-2023-05-31"
 
+// Cost-tiered AWS Bedrock inference tiers. Background PR review and auto-fix
+// workloads must route through TierFlex or TierBatch rather than
+// latency-sensitive on-demand/priority paths.
+const (
+	TierDefault = "default"
+	TierFlex    = "flex"
+	TierBatch   = "batch"
+)
+
+// IsCostTiered reports whether tier is an allowed cost-tiered Bedrock routing
+// mode (`flex` or `batch`).
+func IsCostTiered(tier string) bool {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case TierFlex, TierBatch:
+		return true
+	default:
+		return false
+	}
+}
+
 const defaultMaxTokens = 8192
 
 // Config configures the Bedrock Runtime adapter.
 type Config struct {
 	Region          string
 	Endpoint        string
+	ServiceTier     string
 	AccessKeyID     string
 	SecretAccessKey string
 	SessionToken    string
@@ -222,12 +243,13 @@ func PriceOf(model string) (budget.Prices, bool) {
 
 // Adapter implements llm.Provider for AWS Bedrock Runtime.
 type Adapter struct {
-	region   string
-	endpoint string
-	resolve  func() (credentials.Secret, error)
-	cfg      Config
-	client   *transport.Client
-	now      func() time.Time
+	region      string
+	endpoint    string
+	serviceTier string
+	resolve     func() (credentials.Secret, error)
+	cfg         Config
+	client      *transport.Client
+	now         func() time.Time
 }
 
 // New constructs a Bedrock Runtime adapter for region.
@@ -246,6 +268,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 	if endpoint == "" {
 		endpoint = fmt.Sprintf("https://bedrock-runtime.%s.amazonaws.com", region)
 	}
+	serviceTier := strings.ToLower(strings.TrimSpace(cfg.ServiceTier))
 	now := cfg.Now
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
@@ -253,6 +276,9 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 	client := transport.New(Name, endpoint, func() (http.Header, error) {
 		h := http.Header{}
 		h.Set("Accept", "application/vnd.amazon.eventstream")
+		if serviceTier != "" {
+			h.Set("X-Amzn-Bedrock-Service-Tier", serviceTier)
+		}
 		return h, nil
 	})
 	client.RequestIDHeader = "x-amzn-requestid"
@@ -260,12 +286,13 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		client.HTTP = cfg.HTTPClient
 	}
 	a := &Adapter{
-		region:   region,
-		endpoint: endpoint,
-		resolve:  resolve,
-		cfg:      cfg,
-		client:   client,
-		now:      now,
+		region:      region,
+		endpoint:    endpoint,
+		serviceTier: serviceTier,
+		resolve:     resolve,
+		cfg:         cfg,
+		client:      client,
+		now:         now,
 	}
 	a.client.SignRequest = a.authorizeRequest
 	return a
@@ -276,6 +303,10 @@ func (a *Adapter) Name() string { return Name }
 
 // Region returns the configured AWS region.
 func (a *Adapter) Region() string { return a.region }
+
+// ServiceTier returns the configured AWS Bedrock service tier (e.g. "flex",
+// "batch", or "" for default).
+func (a *Adapter) ServiceTier() string { return a.serviceTier }
 
 // Capability returns the capability descriptor for model.
 func (a *Adapter) Capability(model string) (llm.Capability, bool) {
@@ -320,7 +351,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 
 	maxTokens := a.AppliedMaxTokens(req)
 
-	bodyBytes, err := encodeAnthropicBedrockBody(req, maxTokens)
+	bodyBytes, err := encodeAnthropicBedrockBody(req, maxTokens, a.serviceTier)
 	if err != nil {
 		return nil, fmt.Errorf("bedrock: encode request: %w", err)
 	}
@@ -480,16 +511,21 @@ func hmacSHA256(key []byte, data string) []byte {
 
 // --- Anthropic-on-Bedrock request encoding ---
 
+type bedrockServiceTier struct {
+	Type string `json:"type"`
+}
+
 type bedrockBody struct {
-	AnthropicVersion string           `json:"anthropic_version"`
-	MaxTokens        int              `json:"max_tokens"`
-	System           string           `json:"system,omitempty"`
-	Messages         []bedrockMessage `json:"messages"`
-	Tools            []bedrockTool    `json:"tools,omitempty"`
-	Temperature      *float64         `json:"temperature,omitempty"`
-	TopP             *float64         `json:"top_p,omitempty"`
-	TopK             *int             `json:"top_k,omitempty"`
-	StopSequences    []string         `json:"stop_sequences,omitempty"`
+	AnthropicVersion string              `json:"anthropic_version"`
+	MaxTokens        int                 `json:"max_tokens"`
+	System           string              `json:"system,omitempty"`
+	Messages         []bedrockMessage    `json:"messages"`
+	Tools            []bedrockTool       `json:"tools,omitempty"`
+	Temperature      *float64            `json:"temperature,omitempty"`
+	TopP             *float64            `json:"top_p,omitempty"`
+	TopK             *int                `json:"top_k,omitempty"`
+	StopSequences    []string            `json:"stop_sequences,omitempty"`
+	ServiceTier      *bedrockServiceTier `json:"service_tier,omitempty"`
 }
 
 type bedrockMessage struct {
@@ -503,7 +539,7 @@ type bedrockTool struct {
 	InputSchema json.RawMessage `json:"input_schema"`
 }
 
-func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) {
+func encodeAnthropicBedrockBody(req llm.Request, maxTokens int, serviceTier string) ([]byte, error) {
 	msgs := make([]bedrockMessage, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		role := string(m.Role)
@@ -571,6 +607,10 @@ func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) 
 		}
 	}
 
+	var tier *bedrockServiceTier
+	if serviceTier != "" {
+		tier = &bedrockServiceTier{Type: serviceTier}
+	}
 	body := bedrockBody{
 		AnthropicVersion: AnthropicBedrockVersion,
 		MaxTokens:        maxTokens,
@@ -581,6 +621,7 @@ func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) 
 		TopP:             req.TopP,
 		TopK:             req.TopK,
 		StopSequences:    req.Stop,
+		ServiceTier:      tier,
 	}
 	return json.Marshal(body)
 }

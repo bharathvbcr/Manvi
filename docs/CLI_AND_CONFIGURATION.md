@@ -717,3 +717,30 @@ To disable automatic working-tree modifications, set `MANVI_HARNESS_INIT_ENABLED
 **The native broker.** The Go host starts `manvi-desktop serve` as a child, and its stderr was discarded. It is now copied line by line, bounded and redacted, into the log under `[desktop]`. The log is a diagnostic sink, not evidence: broker stderr still never reaches a tool result, the transcript, the session log or a model, and the log is never read back by the harness. It leaves the machine only if you hand the file over. (No code path in this tree starts the broker yet; `manvi serve` registers the sink so the first caller that does is captured.)
 
 **Filing an issue, or handing the log to an agent.** Run `manvi logs --json --tail 500` and save the output (or attach `manvi.log` itself), and say which host launched `manvi serve`. Redaction is pattern-based and best-effort: read the file before you publish it. DevCouncil keeps its own log (`~/Library/Logs/DevCouncil`, `devcouncil logs`) and so does Waylode (`~/Library/Logs/Waylode`); a failure that crosses products may be in more than one.
+
+---
+
+## Unified PR Review App (`manvi-pr-app`) Environment Variables
+
+`manvi/cmd/manvi-pr-app` hosts the unified Go GitHub App server combining DevCouncil Stage 1 deterministic checks with Manvi Stage 2 multi-persona AWS Bedrock reviews and opt-in verified auto-fix commits. Untrusted git and analysis children receive only the minimal host variables listed in `prreview.subprocessEnvAllowlist` (`PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`).
+
+| Variable | Purpose |
+|---|---|
+| `DEVCOUNCIL_WEBHOOK_SECRET` | GitHub App webhook HMAC-SHA256 secret (required; server fails closed if unset). |
+| `DEVCOUNCIL_APP_ID` | GitHub App ID (`--app-id`). |
+| `DEVCOUNCIL_APP_PRIVATE_KEY_FILE` | Path to the GitHub App RSA private key PEM file (`--private-key-file`). |
+| `DEVCOUNCIL_APP_LISTEN` | HTTP listen address for `manvi-pr-app` (`--listen`, default `127.0.0.1:8080`). |
+| `DEVCOUNCIL_GITHUB_API_BASE` | GitHub REST API base URL override (`--github-api-base`). |
+| `DEVCOUNCIL_RELAY_URL` | GitPulse Relay base URL for private-repo and metered entitlement verification (`--relay-url`). |
+| `GITPULSE_PR_GATE_APP_SECRET` | Shared HMAC secret authenticating `manvi-pr-app` to GitPulse Relay. |
+| `DEVCOUNCIL_RELAY_TOKEN` | Legacy fallback alias for `GITPULSE_PR_GATE_APP_SECRET`. |
+| `DEVCOUNCIL_BIN` | Path to pinned `devcouncil` binary for Stage 1 deterministic `pr-gate` runs (`--devcouncil-bin`). |
+| `DEVMAP_BIN` | Path to pinned `devmap` binary for blast-radius slicing and auto-fix verification (`--devmap-bin`). |
+| `DCVERIFY_BIN` | Path to pinned `dcverify` binary for Stage 1 rigor and auto-fix verification (`--dcverify-bin`). |
+| `DCREDACT_BIN` | Optional path to pinned `dcredact` binary for egress scrubbing (`--dcredact-bin`). |
+| `MANVI_PR_SIGNING_KEY_FILE` | Path to mode-`0600` Ed25519 review signing key JSON file for signing `dc.ReviewRecord` (`--signing-key-file`). |
+| `MANVI_PR_LEDGER_PATH` | Absolute path to the `manvi/llm/budget` ledger file enforcing per-PR and daily spend caps (`--ledger-path`). |
+| `MANVI_PR_BEDROCK_TIER` | AWS Bedrock cost-tiered inference mode (`flex` or `batch`, default `flex`, `--bedrock-tier`). |
+| `MANVI_PR_BEDROCK_MODEL` | AWS Bedrock Claude model ID for reviewer personas (`--bedrock-model`). |
+| `MANVI_PR_AUTOFIX_ENABLED` | Set to `true` to enable opt-in verified auto-fix commits on entitled non-fork PRs (`--auto-fix`). |
+
