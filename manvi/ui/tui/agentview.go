@@ -653,41 +653,10 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		b.Fill(gap, ' ', th.Base())
 	}
 
-	// A blocking approval takes the space above the composer. It is drawn last
-	// in the stack so nothing can overlap it.
+	// Active approvals are rendered by App.Draw as a top-level modal overlay
+	// so they claim the full session viewport instead of competing with the
+	// composer, strict banner, and follow-up queue.
 	var caret render.Rect
-	shortApprovalInPrompt := false
-	if v.approval != nil && area.H > 6 {
-		v.approval.Index = 1
-		v.approval.Total = 1 + v.PendingApprovals()
-		h := v.approval.Height(th, area.W)
-		if h > area.H-2 {
-			h = area.H - 2
-		}
-		var card render.Rect
-		area, card = area.SplitBottom(h)
-		caret = v.approval.Draw(b, card, th, tick, fxOn)
-	} else if v.approval != nil {
-		// Too small to draw the boxed card: disarm and clear hit-test rects so
-		// hidden controls cannot answer keys or clicks, and render a visible
-		// compact pending-approval strip with recovery guidance.
-		v.approval.cardRect = render.Rect{}
-		v.approval.bodyRect = render.Rect{}
-		v.approval.optionRows = v.approval.optionRows[:0]
-		v.approval.reasonRect = render.Rect{}
-		v.approval.controlsClipped = true
-		v.approval.subjectEndPainted = false
-		v.approval.leave()
-		if area.H >= 1 {
-			var strip render.Rect
-			area, strip = area.SplitBottom(1)
-			v.drawCompactApprovalStrip(b, strip, th)
-		} else if !promptRect.Empty() {
-			v.drawCompactApprovalStrip(b, render.Rect{X: promptRect.X, Y: promptRect.Y, W: promptRect.W, H: 1}, th)
-			v.promptRect = render.Rect{}
-			shortApprovalInPrompt = true
-		}
-	}
 
 	v.Scroll.Draw(b, area, th, v.Focus == CtxScrollback)
 
@@ -715,11 +684,9 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		v.Inspector.Draw(b, drawerRect, th, v, v.Focus == CtxInspector)
 	}
 
-	if !shortApprovalInPrompt {
-		promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn)
-		if v.approval == nil {
-			caret = promptCaret
-		}
+	promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn)
+	if v.approval == nil {
+		caret = promptCaret
 	}
 
 	ctx := v.Focus
@@ -778,40 +745,6 @@ func (v *AgentView) liveThoughtPreview() string {
 		text = strings.TrimSpace(text[i+1:])
 	}
 	return ui.OneLine(text)
-}
-
-func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th Theme) {
-	if r.Empty() || v.approval == nil {
-		return
-	}
-	g := th.Glyphs()
-	fg := th.Status(StatusWarn).Fg
-	if v.approval.isQuestion() {
-		fg = th.Info
-	} else if !v.approval.Request.Grantable {
-		fg = th.Danger
-	}
-	st := render.Style{Fg: fg, Bg: th.BgOverlay, Attrs: render.Bold}
-	b.Fill(r, ' ', st)
-
-	total := 1 + v.PendingApprovals()
-	var text string
-	if v.approval.isQuestion() {
-		text = " ? question pending"
-		if total > 1 {
-			text += " (" + itoa(total) + " waiting)"
-		}
-		text += " — resize taller to answer, or press esc to dismiss "
-	} else {
-		text = " " + g.Warn + " approval pending"
-		if total > 1 {
-			text += " (" + itoa(total) + " waiting)"
-		} else if v.approval.Request.Rule != "" {
-			text += " (" + v.approval.Request.Rule + ")"
-		}
-		text += " — resize taller to review, or press esc to deny "
-	}
-	render.Styled(text, st).Truncate(r.W).Draw(b, r.X, r.Y)
 }
 
 func (v *AgentView) drawQueue(b *render.Buffer, r render.Rect, th Theme) {

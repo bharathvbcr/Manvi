@@ -389,6 +389,10 @@ func (a *App) key(binding string) []Effect {
 			}
 			idx := int(binding[0] - '1')
 			if idx < len(card.options()) {
+				if !card.cardRect.Empty() && (idx >= len(card.optionRows) || card.optionRows[idx].Empty()) {
+					a.setNotice(approvalClippedNotice, StatusWarn)
+					return nil
+				}
 				card.option = idx
 				// On a multi-select the digit ticks the row rather than
 				// answering with it. Answering on the first digit would send a

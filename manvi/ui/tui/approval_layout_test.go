@@ -227,11 +227,11 @@ func TestApprovalCardClippedControlsDisarmAndWarn(t *testing.T) {
 	}
 }
 
-// Short panes where area.H <= 6 render a visible compact pending-approval
-// strip with resize and Esc cues, disarm the card, reject 1/2/Enter with a
-// warning, and allow Esc to deny.
+// Terminals shorter than 6 rows render a borderless 1-to-2-row fallback strip
+// with resize and Esc cues, disarm the card, reject 1/2/Enter with a warning,
+// and allow Esc to deny (even when card.guarded is true).
 func TestShortPaneRendersCompactPendingApprovalStrip(t *testing.T) {
-	for _, h := range []int{10, 6} {
+	for _, h := range []int{5, 4, 2, 1} {
 		t.Run(fmt.Sprintf("80x%d", h), func(t *testing.T) {
 			a, _ := newTestApp()
 			clk := newFakeClock(a)
@@ -249,7 +249,7 @@ func TestShortPaneRendersCompactPendingApprovalStrip(t *testing.T) {
 				t.Fatalf("short pane %dx%d should mark controls clipped", 80, h)
 			}
 			if !strings.Contains(frame, "approval pending") || !strings.Contains(frame, "resize") || !strings.Contains(frame, "esc") {
-				t.Fatalf("short pane 80x%d did not show compact pending-approval notice with resize and esc cues:\n%s", h, frame)
+				t.Fatalf("short pane 80x%d did not show borderless fallback strip with resize and esc cues:\n%s", h, frame)
 			}
 
 			clk.advance(2 * approvalQuiet)
@@ -268,15 +268,176 @@ func TestShortPaneRendersCompactPendingApprovalStrip(t *testing.T) {
 				t.Fatalf("expected StatusWarn notice on enter in short pane 80x%d, got %q", h, a.notice)
 			}
 
-			// Esc still denies the unguarded card in a short pane.
+			// Esc still denies even when card.guarded is true on an unpaintable terminal.
+			card.guarded = true
 			effects := key(a, "esc")
 			if len(effects) != 1 {
-				t.Fatalf("expected Esc to deny in short pane 80x%d, got %#v", h, effects)
+				t.Fatalf("expected Esc to deny guarded card in short pane 80x%d, got %#v", h, effects)
 			}
 			if dec, ok := effects[0].(EffectDecide); !ok || dec.Decision.Allow {
 				t.Fatalf("expected deny EffectDecide on Esc, got %#v", effects[0])
 			}
 		})
+	}
+}
+
+// In 6-row to 10-row terminals, the approval modal claims the full viewport
+// without reserving rows for the composer or follow-up queue, staying fully
+// visible and interactive through both choose and reason stages.
+func TestApprovalModal6To10RowsFullyInteractive(t *testing.T) {
+	for _, h := range []int{6, 8, 10} {
+		t.Run(fmt.Sprintf("80x%d", h), func(t *testing.T) {
+			a, _ := newTestApp()
+			clk := newFakeClock(a)
+			v := a.Current()
+			v.Queue("queued follow-up one")
+			v.Queue("queued follow-up two")
+			reply := raiseApprovalCold(a, true)
+
+			frame := renderFullFrame(a, 80, h)
+			card := v.Approval()
+			if card == nil {
+				t.Fatal("expected active approval card")
+			}
+			if card.ControlsClipped() || !card.painted {
+				t.Fatalf("80x%d modal should paint controls and markPainted: clipped=%v painted=%v\n%s",
+					h, card.ControlsClipped(), card.painted, frame)
+			}
+			if card.cardRect.H != h {
+				t.Fatalf("80x%d modal cardRect.H = %d, want full viewport height %d", h, card.cardRect.H, h)
+			}
+			if !strings.Contains(frame, "1. deny") || !strings.Contains(frame, "2. allow once") {
+				t.Fatalf("options missing in 80x%d modal:\n%s", h, frame)
+			}
+
+			// Complete full allow flow: page to subject end if needed -> 2 -> stageReason -> type reason -> Enter.
+			clk.advance(approvalQuiet + time.Millisecond)
+			for i := 0; i < 4 && card.SubjectUnread(); i++ {
+				key(a, "pgdn")
+				renderFullFrame(a, 80, h)
+			}
+			a.Dispatch(ActionRune{Runes: []rune{'2'}})
+			if card.stage != stageReason {
+				t.Fatalf("80x%d: expected stageReason after pressing 2, got %v", h, card.stage)
+			}
+			reasonFrame := renderFullFrame(a, 80, h)
+			if card.ControlsClipped() || card.reasonRect.Empty() {
+				t.Fatalf("80x%d stageReason clipped: clipped=%v reasonRect=%+v\n%s",
+					h, card.ControlsClipped(), card.reasonRect, reasonFrame)
+			}
+			typeText(a, "safe in split pane")
+			effects := key(a, "enter")
+			if len(effects) != 1 {
+				t.Fatalf("80x%d: expected EffectDecide on Enter, got %#v", h, effects)
+			}
+			dec, ok := effects[0].(EffectDecide)
+			if !ok || !dec.Decision.Allow || dec.Reply != reply || dec.Decision.Reason != "safe in split pane" {
+				t.Fatalf("80x%d: unexpected decision: %#v", h, effects[0])
+			}
+		})
+	}
+}
+
+// In an 80x24 terminal with a non-strict session and an expanded diff, the
+// modal claims full viewport height, keeps the non-strict warning pinned in
+// the modal header across scrolling, and swallows clicks outside cardRect.
+func TestApprovalModal80x24NonStrictHeaderAndClickContainment(t *testing.T) {
+	a, _ := newTestApp()
+	clk := newFakeClock(a)
+	v := a.Current()
+	v.Status.Posture = "dev"
+	a.Dispatch(ActionApprovalRequest{SessionID: "S1", Request: diffRequest(40), Reply: make(chan ui.Decision, 1)})
+
+	renderFullFrame(a, 80, 24)
+	clk.advance(approvalQuiet + time.Millisecond)
+	a.Dispatch(ActionRune{Runes: []rune{'v'}})
+	frame := renderFullFrame(a, 80, 24)
+	card := v.Approval()
+
+	if card.cardRect.H != 24 {
+		t.Fatalf("80x24 expanded diff modal cardRect.H = %d, want 24", card.cardRect.H)
+	}
+	if !strings.Contains(frame, "not a strict run:") {
+		t.Fatalf("non-strict warning missing from modal header:\n%s", frame)
+	}
+
+	// Scroll down; non-strict header and pinned options must remain visible.
+	key(a, "pgdn")
+	scrolled := renderFullFrame(a, 80, 24)
+	if !strings.Contains(scrolled, "not a strict run:") {
+		t.Fatalf("non-strict warning scrolled out of modal header:\n%s", scrolled)
+	}
+	if !strings.Contains(scrolled, "1. deny") || !strings.Contains(scrolled, "2. allow once") {
+		t.Fatalf("pinned options disappeared after scrolling:\n%s", scrolled)
+	}
+
+	// Click in the horizontal margin outside cardRect must not leak focus to transcript.
+	v.Focus = CtxPrompt
+	a.Dispatch(ActionClick{X: 0, Y: 10, Button: 1})
+	if v.Focus != CtxPrompt {
+		t.Fatalf("click outside approval modal leaked focus to %v", v.Focus)
+	}
+}
+
+// Utility overlays (help, palette, sessions) render above the approval modal
+// and continue calling noteOverlayInput to reset the approval card gate.
+func TestApprovalModalOverlayRendersAboveAndCallsNoteOverlayInput(t *testing.T) {
+	a, _ := newTestApp()
+	clk := newFakeClock(a)
+	raiseApprovalCold(a, true)
+	renderFullFrame(a, 80, 24)
+	clk.advance(approvalQuiet + time.Millisecond)
+
+	card := a.Current().Approval()
+	if !card.painted {
+		t.Fatal("expected approval card painted")
+	}
+
+	a.overlay = HelpOverlay()
+	frame := renderFullFrame(a, 80, 24)
+	if !strings.Contains(frame, "shortcuts") && !strings.Contains(frame, "help") && !strings.Contains(frame, "Esc") {
+		t.Fatalf("expected help overlay drawn above approval modal:\n%s", frame)
+	}
+
+	// Input while utility overlay is open triggers noteOverlayInput -> card.leave().
+	a.Dispatch(ActionKey{Binding: "down"})
+	if card.painted || !card.returned {
+		t.Fatalf("expected noteOverlayInput to call card.leave(); painted=%v returned=%v", card.painted, card.returned)
+	}
+}
+
+// Digit shortcuts and Accept() refuse to confirm options or a reason editor
+// whose bounds were not painted on the last frame.
+func TestApprovalAcceptAndDigitsGateOnPaintedBounds(t *testing.T) {
+	a, _ := newTestApp()
+	clk := newFakeClock(a)
+	reply := raiseApprovalCold(a, true)
+	renderFullFrame(a, 80, 24)
+	clk.advance(approvalQuiet + time.Millisecond)
+
+	card := a.Current().Approval()
+	// Simulate option 2 (index 1) not painted.
+	card.optionRows = card.optionRows[:1]
+	a.notice = ""
+	if effects := a.Dispatch(ActionRune{Runes: []rune{'2'}}); advDecided(effects, reply) || card.stage == stageReason {
+		t.Fatalf("digit 2 acted on unprinted optionRow: effects=%#v stage=%v", effects, card.stage)
+	}
+	if a.notice == "" || a.noticeKind != StatusWarn {
+		t.Fatalf("expected StatusWarn for unprinted digit 2, got %q", a.notice)
+	}
+
+	card.option = 1
+	if _, done := card.Accept(); done || card.stage == stageReason {
+		t.Fatalf("Accept() acted on unprinted optionRow: done=%v stage=%v", done, card.stage)
+	}
+
+	// Simulate stageReason painted with empty reasonRect.
+	card.stage = stageReason
+	card.paintedStage = stageReason
+	card.reasonRect = render.Rect{}
+	card.reason.SetValue("valid reason")
+	if _, done := card.Accept(); done {
+		t.Fatal("Accept() confirmed stageReason with empty reasonRect")
 	}
 }
 

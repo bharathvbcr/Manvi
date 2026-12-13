@@ -221,6 +221,10 @@ func (r *Registry) decisionPayload(d policy.Decision) map[string]any {
 // for the grant's whole life. What a human authorises is now exactly what
 // executes, and the grant covers exactly what was shown.
 func (r *Registry) escalate(ctx context.Context, decision policy.Decision, subject string) (policy.Decision, bool) {
+	return r.escalateWithDiff(ctx, decision, subject, "")
+}
+
+func (r *Registry) escalateWithDiff(ctx context.Context, decision policy.Decision, subject, diff string) (policy.Decision, bool) {
 	if r.deps.Approver == nil || !decision.Overridable() {
 		return decision, false
 	}
@@ -246,6 +250,7 @@ func (r *Registry) escalate(ctx context.Context, decision policy.Decision, subje
 		Path:      authorised.Target,
 		Subject:   string(policy.SubjectOf(authorised.Rule)),
 		Reason:    authorised.Reason,
+		Diff:      diff,
 		TaskID:    state.TaskID,
 		Grantable: authorised.Overridable(),
 	})

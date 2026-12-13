@@ -649,7 +649,7 @@ func (a *App) keyIsLive(binding string) bool {
 	}
 	if binding == "esc" {
 		if v := a.Current(); v != nil {
-			if card := v.activeCard(); card != nil && card.guarded {
+			if card := v.activeCard(); card != nil && card.guarded && !card.ControlsClipped() {
 				return false
 			}
 		}

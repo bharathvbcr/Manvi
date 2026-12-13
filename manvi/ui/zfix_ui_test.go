@@ -309,16 +309,20 @@ func TestCleanRequestReachesEveryFieldTheCardDraws(t *testing.T) {
 	req := CleanRequest(Request{
 		ID: "A" + bad, Rule: "r" + bad, Severity: "soft" + bad,
 		Path: "p" + bad, Reason: "why" + bad, TaskID: "T" + bad,
+		Diff:    "@@ -1,1 +1,1 @@\n-old" + bad + "\n+new" + bad,
 		Choices: []string{"one" + bad, "two" + bad},
 	}, Sanitize)
 
 	for name, got := range map[string]string{
 		"id": req.ID, "rule": req.Rule, "severity": req.Severity,
 		"path": req.Path, "reason": req.Reason, "task": req.TaskID,
-		"choice 0": req.Choices[0], "choice 1": req.Choices[1],
+		"diff": req.Diff, "choice 0": req.Choices[0], "choice 1": req.Choices[1],
 	} {
 		if strings.ContainsRune(got, 0x1b) {
 			t.Errorf("%s still carries a raw escape: %q", name, got)
 		}
+	}
+	if strings.Count(req.Diff, "\n") != 2 {
+		t.Errorf("CleanRequest stripped newlines from diff: %q", req.Diff)
 	}
 }

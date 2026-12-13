@@ -15,6 +15,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 	a.overlayRect = render.Rect{}
 
 	var caret render.Rect
+	modalArea := full
 	switch {
 	case a.mode == ModeDashboard:
 		a.tabs = nil
@@ -37,6 +38,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 			a.tabs = nil
 			a.tabRow = render.Rect{}
 		}
+		modalArea = area
 		caret = a.Current().Draw(b, area, a.Theme, a.tick, a.series.Values(), a.fxOn())
 	default:
 		a.tabs = nil
@@ -46,6 +48,13 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 
 	if a.inspectorModalOpen() {
 		a.drawInspectorModal(b, full)
+	}
+	if a.mode == ModeSession {
+		if v := a.Current(); v != nil {
+			if card := v.activeCard(); card != nil {
+				caret = a.drawApprovalModal(b, modalArea, v, card)
+			}
+		}
 	}
 	if a.notice != "" {
 		a.drawNotice(b, full)
@@ -133,6 +142,118 @@ func (a *App) drawInspectorModal(b *render.Buffer, r render.Rect) {
 	if inner := box.Draw(b, modal); !inner.Empty() {
 		v.Inspector.Draw(b, inner, th, v, true)
 	}
+}
+
+// drawApprovalModal paints the active blocking approval card as a centered
+// modal overlay sized to the full session viewport below the optional session
+// tab bar. When the viewport is shorter than 6 rows, it switches to a
+// borderless fallback strip (up to 2 rows) that keeps Esc live.
+func (a *App) drawApprovalModal(b *render.Buffer, area render.Rect, v *AgentView, card *ApprovalCard) render.Rect {
+	if area.Empty() {
+		card.cardRect = render.Rect{}
+		card.bodyRect = render.Rect{}
+		card.optionRows = card.optionRows[:0]
+		card.reasonRect = render.Rect{}
+		card.controlsClipped = true
+		card.subjectEndPainted = false
+		card.leave()
+		return render.Rect{}
+	}
+
+	card.Index = 1
+	card.Total = 1 + v.PendingApprovals()
+	if strict, why := v.Status.StrictSummary(); !strict {
+		card.nonStrictWhy = why
+	} else {
+		card.nonStrictWhy = ""
+	}
+
+	if area.H < 6 {
+		card.cardRect = render.Rect{}
+		card.bodyRect = render.Rect{}
+		card.optionRows = card.optionRows[:0]
+		card.reasonRect = render.Rect{}
+		card.controlsClipped = true
+		card.subjectEndPainted = false
+		card.leave()
+		a.drawApprovalFallbackStrip(b, area, card)
+		return render.Rect{}
+	}
+
+	w := area.W
+	if m := sessionMargin(area.W); m > 0 && area.W > 2*m+12 {
+		w = area.W - 2*m
+	}
+	h := card.Height(a.Theme, w)
+	if h > area.H {
+		h = area.H
+	}
+	x := area.X + (area.W-w)/2
+	y := area.Y + (area.H-h)/2
+	modal := render.Rect{X: x, Y: y, W: w, H: h}
+	return card.Draw(b, modal, a.Theme, a.tick, a.fxOn())
+}
+
+// drawApprovalFallbackStrip paints a borderless 1-to-2-row deny-and-resize bar
+// when the viewport is too short (< 6 rows) to frame the approval modal.
+func (a *App) drawApprovalFallbackStrip(b *render.Buffer, area render.Rect, card *ApprovalCard) {
+	th := a.Theme
+	g := th.Glyphs()
+	fg := th.Status(StatusWarn).Fg
+	if card.isQuestion() {
+		fg = th.Info
+	} else if !card.Request.Grantable {
+		fg = th.Danger
+	}
+	st := render.Style{Fg: fg, Bg: th.BgOverlay, Attrs: render.Bold}
+	sub := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
+
+	stripH := min(2, area.H)
+	stripY := area.Y + (area.H-stripH)/2
+	strip := render.Rect{X: area.X, Y: stripY, W: area.W, H: stripH}
+	b.Fill(strip, ' ', sub)
+
+	var head, action string
+	if card.isQuestion() {
+		head = " ? question pending"
+		if card.Total > 1 {
+			head += " (" + itoa(card.Total) + " waiting)"
+		}
+		action = " resize taller (>= 6 rows) to answer, or press esc to dismiss "
+	} else {
+		head = " " + g.Warn + " approval pending"
+		if card.Total > 1 {
+			head += " (" + itoa(card.Total) + " waiting)"
+		} else if card.Request.Rule != "" {
+			head += " (" + card.Request.Rule + ")"
+		}
+		if card.nonStrictWhy != "" {
+			head += " " + g.Dash + " not a strict run: " + card.nonStrictWhy
+		}
+		action = " resize taller (>= 6 rows) to review, or press esc to deny "
+	}
+
+	if stripH == 1 {
+		b.Fill(strip, ' ', st)
+		oneRow := " " + g.Warn + " approval pending"
+		if card.isQuestion() {
+			oneRow = " ? question pending"
+		}
+		if card.Total > 1 {
+			oneRow += " (" + itoa(card.Total) + ")"
+		}
+		if card.isQuestion() {
+			oneRow += " " + g.Dash + " esc to dismiss, resize taller "
+		} else {
+			oneRow += " " + g.Dash + " esc to deny, resize taller "
+		}
+		render.Styled(oneRow, st).Truncate(strip.W).Draw(b, strip.X, strip.Y)
+		return
+	}
+	row0 := render.Rect{X: strip.X, Y: strip.Y, W: strip.W, H: 1}
+	b.Fill(row0, ' ', st)
+	render.Styled(head, st).Truncate(row0.W).Draw(b, row0.X, row0.Y)
+	render.Styled(action, sub).Truncate(strip.W).Draw(b, strip.X, strip.Y+1)
 }
 
 func (a *App) drawNotice(b *render.Buffer, r render.Rect) {

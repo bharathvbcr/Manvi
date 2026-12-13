@@ -387,7 +387,14 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 		return unavailable("policy decision", err)
 	}
 	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, decision.Target)
+		var diffPreview string
+		if r.deps.Approver != nil && decision.Overridable() {
+			fallbackFull, _ := r.resolvePath(args.Path)
+			if before, ok := readForApprovalDiff(pinned, fallbackFull); ok {
+				diffPreview = buildApprovalDiff(decision.Target, before, content, creating, false)
+			}
+		}
+		escalated, ok := r.escalateWithDiff(ctx, decision, decision.Target, diffPreview)
 		if !ok {
 			return r.refusal(decision)
 		}
@@ -510,7 +517,14 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 		return unavailable("policy decision", err)
 	}
 	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, decision.Target)
+		var diffPreview string
+		if r.deps.Approver != nil && decision.Overridable() {
+			fallbackFull, _ := r.resolvePath(args.Path)
+			if before, ok := readForApprovalDiff(pinned, fallbackFull); ok {
+				diffPreview = buildApprovalDiff(decision.Target, before, "", false, true)
+			}
+		}
+		escalated, ok := r.escalateWithDiff(ctx, decision, decision.Target, diffPreview)
 		if !ok {
 			return r.refusal(decision)
 		}
@@ -1605,7 +1619,20 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 		return unavailable("policy decision", err)
 	}
 	if decision.Blocked() {
-		escalated, ok := r.escalate(ctx, decision, decision.Target)
+		var diffPreview string
+		if r.deps.Approver != nil && decision.Overridable() {
+			fallbackFull, _ := r.resolvePath(args.Path)
+			if before, ok := readForApprovalDiff(pinned, fallbackFull); ok {
+				if after, err := applyPatchContent(before, args.Path, args.TargetContent, replacementContent, args.StartLine, args.EndLine, args.AllowMultiple); err == nil {
+					diffPreview = buildApprovalDiff(decision.Target, before, after, false, false)
+				} else {
+					diffPreview = buildApprovalDiff(decision.Target, args.TargetContent, replacementContent, false, false)
+				}
+			} else {
+				diffPreview = buildApprovalDiff(decision.Target, args.TargetContent, replacementContent, false, false)
+			}
+		}
+		escalated, ok := r.escalateWithDiff(ctx, decision, decision.Target, diffPreview)
 		if !ok {
 			return r.refusal(decision)
 		}
@@ -1641,67 +1668,11 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 	seen, wasRead := r.inspected.digest(decision.Target)
 	readBefore := wasRead && seen == sha256.Sum256([]byte(content))
 
-	if args.StartLine > 0 || args.EndLine > 0 {
-		lines := strings.Split(content, "\n")
-		totalLines := len(lines)
-
-		start := args.StartLine
-		if start < 1 {
-			start = 1
-		}
-		end := args.EndLine
-		if end < 1 || end > totalLines {
-			end = totalLines
-		}
-		if start > end || start > totalLines {
-			return tools.Errorf("invalid line range [%d, %d] for file %s with %d lines",
-				args.StartLine, args.EndLine, args.Path, totalLines)
-		}
-
-		chunkLines := lines[start-1 : end]
-		chunk := strings.Join(chunkLines, "\n")
-
-		occurrences := strings.Count(chunk, args.TargetContent)
-		if occurrences == 0 {
-			return tools.Errorf("target_content not found in lines %d-%d of %s", start, end, args.Path)
-		}
-		if occurrences > 1 && !args.AllowMultiple {
-			return tools.Errorf("target_content found %d times in lines %d-%d of %s; narrow the line range or set allow_multiple: true",
-				occurrences, start, end, args.Path)
-		}
-
-		var replacedChunk string
-		if args.AllowMultiple {
-			replacedChunk = strings.ReplaceAll(chunk, args.TargetContent, replacementContent)
-		} else {
-			replacedChunk = strings.Replace(chunk, args.TargetContent, replacementContent, 1)
-		}
-
-		var newLines []string
-		if start > 1 {
-			newLines = append(newLines, lines[:start-1]...)
-		}
-		newLines = append(newLines, replacedChunk)
-		if end < totalLines {
-			newLines = append(newLines, lines[end:]...)
-		}
-		content = strings.Join(newLines, "\n")
-	} else {
-		occurrences := strings.Count(content, args.TargetContent)
-		if occurrences == 0 {
-			return tools.Errorf("target_content not found in %s", args.Path)
-		}
-		if occurrences > 1 && !args.AllowMultiple {
-			return tools.Errorf("target_content found %d times in %s; specify start_line and end_line or set allow_multiple: true",
-				occurrences, args.Path)
-		}
-
-		if args.AllowMultiple {
-			content = strings.ReplaceAll(content, args.TargetContent, replacementContent)
-		} else {
-			content = strings.Replace(content, args.TargetContent, replacementContent, 1)
-		}
+	patched, err := applyPatchContent(content, args.Path, args.TargetContent, replacementContent, args.StartLine, args.EndLine, args.AllowMultiple)
+	if err != nil {
+		return tools.Errorf("%v", err)
 	}
+	content = patched
 
 	if pinned != nil {
 		if err := pinned.Write([]byte(content), 0o644); err != nil {

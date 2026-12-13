@@ -30,7 +30,7 @@ const subjectRowBudget = 8
 // when terminal height allows (still clamped by AgentView.Draw).
 const (
 	maxCardBodyRows     = 10
-	maxExpandedBodyRows = 16
+	maxExpandedBodyRows = 40
 )
 
 // approvalClippedNotice is shown when an operator tries to confirm or pick an
@@ -96,6 +96,10 @@ type ApprovalCard struct {
 	// Index and Total track position in the pending approval queue.
 	Index int
 	Total int
+	// nonStrictWhy carries the session's non-strict posture warning so the
+	// modal header keeps that safety context visible while covering the bottom
+	// strict banner.
+	nonStrictWhy string
 
 	// clock reads the time for the activation gate; the app supplies its own
 	// so a test can move it.
@@ -126,6 +130,7 @@ type ApprovalCard struct {
 	bodyRect        render.Rect
 	optionRows      []render.Rect
 	reasonRect      render.Rect
+	paintedStage    approvalStage
 	controlsClipped bool
 
 	// done is closed when the caller blocked on this card stops waiting, so the
@@ -431,6 +436,14 @@ func (c *ApprovalCard) Accept() (ui.Decision, bool) {
 		// blind confirmation or option choice.
 		return ui.Decision{}, false
 	}
+	if !c.cardRect.Empty() {
+		if c.stage == stageChoose && (c.option < 0 || c.option >= len(c.optionRows) || c.optionRows[c.option].Empty()) {
+			return ui.Decision{}, false
+		}
+		if c.stage == stageReason && c.paintedStage == stageReason && c.reasonRect.Empty() {
+			return ui.Decision{}, false
+		}
+	}
 	if !c.Request.Grantable {
 		return ui.Decision{
 			Allow:  false,
@@ -731,8 +744,12 @@ func (c *ApprovalCard) Height(th Theme, width int) int {
 		// One blank separator row (or scroll indicator row when overflowing).
 		sep = 1
 	}
+	nonStrict := 0
+	if c.nonStrictWhy != "" {
+		nonStrict = 1
+	}
 	// Two rows of frame and one of padding at each end.
-	return bodyH + sep + len(lay.footer) + 4
+	return nonStrict + bodyH + sep + len(lay.footer) + 4
 }
 
 // Draw paints the card and returns the caret position, if the reason editor is
@@ -791,7 +808,18 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 		c.leave()
 		return render.Rect{}
 	}
-	inner = inner.Pad(1, 2, 1, 2)
+	vPad := 1
+	if inner.H >= 4 && inner.H <= 8 {
+		vPad = 0
+	}
+	hPad := 2
+	if inner.W < 24 {
+		hPad = 1
+	}
+	if inner.W < 10 {
+		hPad = 0
+	}
+	inner = inner.Pad(vPad, hPad, vPad, hPad)
 	if inner.Empty() {
 		c.controlsClipped = true
 		c.leave()
@@ -799,6 +827,16 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	}
 
 	lay := c.layout(th, inner.W)
+	nOpts := len(c.options())
+	// On very short terminals (e.g. 6 rows) in stageReason, drop the single
+	// blank spacer row between options and the reason prompt so all controls
+	// remain visible without clipping.
+	if c.stage == stageReason && inner.H == len(lay.footer)-1 && nOpts < len(lay.footer) && len(lay.footer[nOpts]) == 0 {
+		lay.footer = append(lay.footer[:nOpts], lay.footer[nOpts+1:]...)
+		if lay.reasonRow > nOpts {
+			lay.reasonRow--
+		}
+	}
 	footerH := len(lay.footer)
 	if inner.H < footerH {
 		// Cannot fit the pinned footer: disarm, clear hit targets, and show a
@@ -811,6 +849,19 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 			render.Style{Fg: th.Danger, Bg: th.BgOverlay, Attrs: render.Bold}).
 			DrawIn(b, render.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: 1})
 		return render.Rect{}
+	}
+
+	// Keep the non-strict posture warning pinned in the modal header so
+	// covering the bottom strict banner never hides that safety context.
+	if c.nonStrictWhy != "" && inner.H > footerH {
+		warn := th.Status(StatusWarn)
+		warnBold := render.Style{Fg: warn.Fg, Bg: th.BgOverlay, Attrs: render.Bold}
+		warnPlain := render.Style{Fg: warn.Fg, Bg: th.BgOverlay}
+		render.Styled(g.Warn+" not a strict run: ", warnBold).
+			Append(c.nonStrictWhy, warnPlain).
+			Truncate(inner.W).Draw(b, inner.X, inner.Y)
+		inner.Y++
+		inner.H--
 	}
 
 	// Reserve exact footer rows at the bottom of inner before allocating
@@ -870,7 +921,6 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 
 	// Paint the pinned action footer.
 	footerY := inner.Bottom() - footerH
-	nOpts := len(c.options())
 	var caret render.Rect
 	for i, l := range lay.footer {
 		y := footerY + i
@@ -895,6 +945,7 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	// Gate markPainted() on full visibility of active controls.
 	if len(c.optionRows) == nOpts && (c.stage != stageReason || !c.reasonRect.Empty()) {
 		c.controlsClipped = false
+		c.paintedStage = c.stage
 		c.markPainted()
 	} else {
 		c.controlsClipped = true
