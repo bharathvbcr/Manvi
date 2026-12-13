@@ -381,15 +381,19 @@ func TestCloseSessionCancelsTurnDrainsBeforeReleasingLease(t *testing.T) {
 		r.runEffect(context.Background(), EffectSubmit{SessionID: "S1", Text: "stuck"})
 		r.runEffect(context.Background(), EffectCloseSession{SessionID: "S1"})
 
-		var sawTimeoutNotice, sawRemove bool
+		var sawBlockNotice, sawAborted, sawRemove bool
 		deadline := time.After(2 * time.Second)
-		for !sawRemove {
+		for !sawBlockNotice || !sawAborted {
 			select {
 			case act := <-r.actions:
 				switch a := act.(type) {
 				case ActionNotice:
-					if strings.Contains(a.Text, "timed out") {
-						sawTimeoutNotice = true
+					if a.Status == StatusBlock && strings.Contains(a.Text, "did not stop") {
+						sawBlockNotice = true
+					}
+				case actionCloseAborted:
+					if a.ID == "S1" {
+						sawAborted = true
 					}
 				case actionRemoveSession:
 					if a.ID == "S1" {
@@ -397,14 +401,14 @@ func TestCloseSessionCancelsTurnDrainsBeforeReleasingLease(t *testing.T) {
 					}
 				}
 			case <-deadline:
-				t.Fatal("timed out waiting for bounded close teardown")
+				t.Fatal("timed out waiting for bounded close timeout notice")
 			}
 		}
-		if !sawTimeoutNotice {
-			t.Fatal("expected timeout notice when closing a stuck turn")
+		if sawRemove {
+			t.Fatal("actionRemoveSession must not be posted when drain timed out")
 		}
-		if !h.closeCalled.Load() {
-			t.Fatal("Host.CloseSession was not called after drain timeout")
+		if h.closeCalled.Load() {
+			t.Fatal("Host.CloseSession must not be called when turn did not stop before drain timeout")
 		}
 	})
 }

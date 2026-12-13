@@ -385,6 +385,27 @@ func (v *AgentView) PendingApprovals() int {
 	return len(v.pending)
 }
 
+// drainApprovals clears the active and queued approval cards and returns a
+// refusal effect for each one so no blocked caller is ever left waiting or
+// granted permission by absence.
+func (v *AgentView) drainApprovals(why string) []Effect {
+	if v == nil {
+		return nil
+	}
+	var effects []Effect
+	if v.approval != nil {
+		effects = append(effects, denyEffect(v.approval.Reply, why))
+		v.approval = nil
+	}
+	for _, c := range v.pending {
+		if c != nil {
+			effects = append(effects, denyEffect(c.Reply, why))
+		}
+	}
+	v.pending = nil
+	return effects
+}
+
 // Queue adds a follow-up to run when the current turn ends.
 func (v *AgentView) Queue(text string) { v.queued = append(v.queued, text) }
 

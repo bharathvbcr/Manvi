@@ -64,6 +64,7 @@ type Runner struct {
 	mu       sync.Mutex
 	cancels  map[string]context.CancelFunc
 	turnDone map[string]chan struct{}
+	closing  map[string]bool
 	// closeDrainTimeout overrides turnDrainTimeout for EffectCloseSession when
 	// set (used by tests).
 	closeDrainTimeout time.Duration
@@ -108,6 +109,7 @@ func New(cfg Config) (*Runner, error) {
 		actions:  make(chan Action, 512),
 		cancels:  map[string]context.CancelFunc{},
 		turnDone: map[string]chan struct{}{},
+		closing:  map[string]bool{},
 		done:     make(chan struct{}),
 		focused:  true,
 	}, nil
@@ -889,15 +891,28 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 		}()
 
 	case EffectCloseSession:
-		go func() {
-			r.mu.Lock()
-			cancel := r.cancels[t.SessionID]
-			done := r.turnDone[t.SessionID]
+		r.mu.Lock()
+		if r.closing == nil {
+			r.closing = map[string]bool{}
+		}
+		if r.closing[t.SessionID] {
 			r.mu.Unlock()
+			return
+		}
+		r.closing[t.SessionID] = true
+		cancel := r.cancels[t.SessionID]
+		done := r.turnDone[t.SessionID]
+		r.mu.Unlock()
+		go func() {
+			clearClosing := func() {
+				r.mu.Lock()
+				delete(r.closing, t.SessionID)
+				r.mu.Unlock()
+			}
 			if cancel != nil {
 				cancel()
-				r.cfg.Host.Cancel(t.SessionID)
 			}
+			r.cfg.Host.Cancel(t.SessionID)
 			if done != nil {
 				timeout := r.closeDrainTimeout
 				if timeout <= 0 {
@@ -907,12 +922,19 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 				select {
 				case <-done:
 					timer.Stop()
+				case <-r.done:
+					timer.Stop()
+					clearClosing()
+					return
 				case <-timer.C:
+					clearClosing()
+					r.post(actionCloseAborted{ID: t.SessionID})
 					r.post(ActionNotice{
 						SessionID: t.SessionID,
-						Text:      "closing session timed out waiting for running turn to stop",
-						Status:    StatusWarn,
+						Text:      "could not close session: turn did not stop and is still running",
+						Status:    StatusBlock,
 					})
+					return
 				}
 			}
 			// A session's teardown runs on a fresh context. Cancelling the work
@@ -928,6 +950,7 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 					Status:    StatusBlock,
 				})
 			}
+			clearClosing()
 			r.post(actionRemoveSession{ID: t.SessionID})
 		}()
 
@@ -1006,6 +1029,12 @@ type actionRemoveSession struct{ ID string }
 
 func (actionRemoveSession) action() {}
 
+// actionCloseAborted restores a session's UI state when closing timed out
+// waiting for its turn to exit.
+type actionCloseAborted struct{ ID string }
+
+func (actionCloseAborted) action() {}
+
 // startTurn runs work for a session, reporting start and end as actions.
 func (r *Runner) startTurn(parent context.Context, sessionID string, work func(context.Context) error) {
 	ctx, cancel := context.WithCancel(parent)
@@ -1016,6 +1045,16 @@ func (r *Runner) startTurn(parent context.Context, sessionID string, work func(c
 	}
 	if r.turnDone == nil {
 		r.turnDone = map[string]chan struct{}{}
+	}
+	if r.closing[sessionID] {
+		r.mu.Unlock()
+		cancel()
+		r.loopPost(ActionNotice{
+			SessionID: sessionID,
+			Text:      "session is closing — cannot start a new turn",
+			Status:    StatusWarn,
+		})
+		return
 	}
 	if prev := r.cancels[sessionID]; prev != nil {
 		// One turn per session. Two would interleave their writes into one

@@ -114,6 +114,9 @@ type App struct {
 	// whether the run may be described as strict.
 	pending map[string][]ui.Event
 	dropped map[string]int
+	// closed records session IDs that have been removed so late ActionEvent
+	// deliveries are discarded instead of buffered back into pending/dropped.
+	closed map[string]bool
 }
 
 // Doublepress is the window for confirmations and the double-Escape binding.
@@ -220,6 +223,7 @@ func (a *App) leaveCurrent() {
 
 // AddSession registers a session and makes it active.
 func (a *App) AddSession(id, title string) *AgentView {
+	delete(a.closed, id)
 	v := NewAgentView(id, title)
 	if a.adaptiveWork {
 		v.Scroll.StackWork = true
@@ -241,7 +245,7 @@ const maxHeld = 512
 
 // hold buffers an event for a session that does not exist yet.
 func (a *App) hold(id string, e ui.Event) {
-	if id == "" {
+	if id == "" || a.closed[id] {
 		return
 	}
 	if a.pending == nil {
@@ -487,9 +491,20 @@ func (a *App) Dispatch(act Action) []Effect {
 	case actionRemoveSession:
 		if a.deferredLaunch != nil && a.deferredLaunch.ID == t.ID {
 			a.deferredLaunch = nil
+			delete(a.pending, t.ID)
+			delete(a.dropped, t.ID)
+			if a.closed == nil {
+				a.closed = map[string]bool{}
+			}
+			a.closed[t.ID] = true
 			return nil
 		}
-		a.RemoveSession(t.ID)
+		return a.removeSession(t.ID)
+
+	case actionCloseAborted:
+		if v := a.viewByID(t.ID); v != nil && v.Status.BusyLabel == "closing" {
+			v.SetBusy(true, "working")
+		}
 		return nil
 
 	case ActionTurnStarted:
@@ -733,6 +748,9 @@ func (a *App) approvalRequested(t ActionApprovalRequest) []Effect {
 		// No view owns this request. Refusing is the only safe answer: an
 		// approval nobody can see must not be granted by absence.
 		return []Effect{denyEffect(t.Reply, "no session is attached to put this to an operator")}
+	}
+	if v.Status.BusyLabel == "closing" {
+		return []Effect{denyEffect(t.Reply, "session is closing")}
 	}
 	card := NewApprovalCard(t.Request, t.Reply)
 	card.done = t.Done
@@ -1002,17 +1020,40 @@ func (a *App) closeSelected() []Effect {
 		a.setNotice("session is already closing", StatusInfo)
 		return nil
 	}
+	v.ClearQueue()
+	effects := v.drainApprovals("session closed")
 	v.SetBusy(true, "closing")
 	a.setNotice("closing session "+v.Title+"…", StatusWarn)
-	return []Effect{EffectCloseSession{SessionID: v.ID}}
+	effects = append(effects, EffectCloseSession{SessionID: v.ID})
+	return effects
 }
 
 // RemoveSession drops a session from the view after the host released it.
 func (a *App) RemoveSession(id string) {
+	for _, eff := range a.removeSession(id) {
+		if d, ok := eff.(EffectDecide); ok && d.Reply != nil {
+			select {
+			case d.Reply <- d.Decision:
+			default:
+			}
+		}
+	}
+}
+
+func (a *App) removeSession(id string) []Effect {
+	delete(a.pending, id)
+	delete(a.dropped, id)
+	if id != "" {
+		if a.closed == nil {
+			a.closed = map[string]bool{}
+		}
+		a.closed[id] = true
+	}
 	for i, v := range a.views {
 		if v.ID != id {
 			continue
 		}
+		effects := v.drainApprovals("session closed")
 		if i == a.active {
 			a.leaveCurrent()
 		}
@@ -1031,8 +1072,9 @@ func (a *App) RemoveSession(id string) {
 		a.dashboard.Clamp(len(a.views))
 		a.dashboard.Invalidate()
 		a.syncCounts()
-		return
+		return effects
 	}
+	return nil
 }
 
 func (a *App) submit() []Effect {
