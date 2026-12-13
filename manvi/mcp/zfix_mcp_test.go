@@ -100,6 +100,17 @@ func main() {
 				} else {
 					reply(id, map[string]any{"protocolVersion": "2025-03-26"})
 				}
+			case "strict32022":
+				// A server that supports only 2025-03-26 and answers any other
+				// revision with -32022 (CodeUnsupportedProtocol) and data.supported.
+				if params["protocolVersion"] != "2025-03-26" {
+					payload, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{
+						"code": -32022, "message": "unsupported protocol revision",
+						"data": map[string]any{"supported": []string{"2025-03-26"}, "requested": params["protocolVersion"]}}})
+					fmt.Fprintln(os.Stdout, string(payload))
+				} else {
+					reply(id, map[string]any{"protocolVersion": "2025-03-26"})
+				}
 			case "modernonly":
 				// A per-request-era server answering a handshake with its own
 				// revision, which has no handshake.
@@ -905,6 +916,29 @@ func TestInitializeFallsBackToARevisionAStrictServerSupports(t *testing.T) {
 	}
 	if _, err := c.ListTools(ctx); err != nil {
 		t.Fatalf("the session was not usable after the fallback: %v", err)
+	}
+}
+
+// A server that rejects ProtocolVersionLatest with -32022
+// (CodeUnsupportedProtocol) and advertises a shared older revision in
+// data.supported downgrades once and completes initialization.
+func TestInitializeFallsBackOnUnsupportedProtocol32022(t *testing.T) {
+	c, err := NewClient(stubConfig(t, "strict32022", "strict32022", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := c.Initialize(ctx)
+	if err != nil {
+		t.Fatalf("a -32022 server advertising 2025-03-26 failed the handshake: %v", err)
+	}
+	if res.ProtocolVersion != "2025-03-26" {
+		t.Fatalf("negotiated %q, want 2025-03-26", res.ProtocolVersion)
+	}
+	if _, err := c.ListTools(ctx); err != nil {
+		t.Fatalf("the session was not usable after the -32022 fallback: %v", err)
 	}
 }
 

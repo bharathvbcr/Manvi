@@ -29,6 +29,16 @@ func main() {
 	if len(os.Args) > 1 {
 		mode = os.Args[1]
 	}
+	if len(os.Args) > 2 && os.Args[2] != "" {
+		if f, err := os.OpenFile(os.Args[2], os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			_, _ = f.WriteString("spawn\n")
+			_ = f.Close()
+		}
+	}
+	delayMs := 0
+	if len(os.Args) > 3 {
+		delayMs, _ = strconv.Atoi(os.Args[3])
+	}
 	r := bufio.NewReader(os.Stdin)
 	for {
 		line, err := r.ReadString('\n')
@@ -45,6 +55,14 @@ func main() {
 		}
 		method, _ := q["method"].(string)
 		if method == "initialize" {
+			switch mode {
+			case "stall-init":
+				continue
+			case "slow-init":
+				if delayMs > 0 {
+					time.Sleep(time.Duration(delayMs) * time.Millisecond)
+				}
+			}
 			payload, _ := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      id,
@@ -408,4 +426,237 @@ func TestLongerCallerDeadlineIsCappedByServerTimeout(t *testing.T) {
 			t.Errorf("Manager.CallTool took %s; the 50ms budget must cap the 2s caller deadline", elapsed)
 		}
 	})
+}
+
+func waitForFlight(t *testing.T, m *Manager, name string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.mu.RLock()
+		active := m.flights[name] != nil
+		m.mu.RUnlock()
+		if active {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for flight on %q to start", name)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func countSpawnLines(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatalf("reading spawn log %s: %v", path, err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "\n"))
+}
+
+func TestManagerInitTimeoutResolution(t *testing.T) {
+	m := NewManager(t.TempDir())
+	cases := []struct {
+		name string
+		cfg  ServerConfig
+		want time.Duration
+	}{
+		{
+			name: "explicit Timeout",
+			cfg:  ServerConfig{Name: "dur", Timeout: 30 * time.Second, TimeoutSeconds: 5},
+			want: 30 * time.Second,
+		},
+		{
+			name: "explicit TimeoutSeconds",
+			cfg:  ServerConfig{Name: "secs", TimeoutSeconds: 30},
+			want: 30 * time.Second,
+		},
+		{
+			name: "unconfigured defaults to defaultInitTimeout",
+			cfg:  ServerConfig{Name: "default"},
+			want: defaultInitTimeout,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := m.initTimeout(&Client{cfg: tc.cfg}, tc.cfg)
+			if got != tc.want {
+				t.Errorf("initTimeout = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestManagerConnectHonorsConfiguredTimeoutForSlowInit(t *testing.T) {
+	stub := buildTimeoutStub(t)
+
+	t.Run("unconfigured fails fast at defaultInitTimeout", func(t *testing.T) {
+		t.Parallel()
+		m := NewManager(t.TempDir())
+		m.defaultInitTimeout = 100 * time.Millisecond
+		if err := m.RegisterServer(ServerConfig{
+			Name:    "slow-default",
+			Command: stub,
+			Args:    []string{"slow-init", "", "300"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.CloseAll)
+
+		_, err := m.Client(context.Background(), "slow-default")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unconfigured slow server err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("configured Timeout succeeds past defaultInitTimeout", func(t *testing.T) {
+		t.Parallel()
+		m := NewManager(t.TempDir())
+		m.defaultInitTimeout = 100 * time.Millisecond
+		if err := m.RegisterServer(ServerConfig{
+			Name:    "slow-timeout",
+			Command: stub,
+			Args:    []string{"slow-init", "", "300"},
+			Timeout: 2 * time.Second,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.CloseAll)
+
+		c, err := m.Client(context.Background(), "slow-timeout")
+		if err != nil {
+			t.Fatalf("slow server with Timeout failed: %v", err)
+		}
+		if c == nil || !c.Alive() {
+			t.Fatal("expected an alive client")
+		}
+	})
+
+	t.Run("configured TimeoutSeconds succeeds past defaultInitTimeout", func(t *testing.T) {
+		t.Parallel()
+		m := NewManager(t.TempDir())
+		m.defaultInitTimeout = 100 * time.Millisecond
+		if err := m.RegisterServer(ServerConfig{
+			Name:           "slow-timeout-seconds",
+			Command:        stub,
+			Args:           []string{"slow-init", "", "300"},
+			TimeoutSeconds: 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.CloseAll)
+
+		c, err := m.Client(context.Background(), "slow-timeout-seconds")
+		if err != nil {
+			t.Fatalf("slow server with TimeoutSeconds failed: %v", err)
+		}
+		if c == nil || !c.Alive() {
+			t.Fatal("expected an alive client")
+		}
+	})
+}
+
+func TestManagerConcurrentCallersDoNotRespawnOnStartupTimeout(t *testing.T) {
+	stub := buildTimeoutStub(t)
+	spawnLog := filepath.Join(t.TempDir(), "spawns.log")
+
+	m := NewManager(t.TempDir())
+	if err := m.RegisterServer(ServerConfig{
+		Name:    "stalled-init",
+		Command: stub,
+		Args:    []string{"stall-init", spawnLog},
+		Timeout: 150 * time.Millisecond,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.CloseAll)
+
+	const callers = 4
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+
+	// Start the leader first and wait until its flight is active so all
+	// remaining callers deterministically join the same flight.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errs[0] = m.Client(context.Background(), "stalled-init")
+	}()
+	waitForFlight(t, m, "stalled-init")
+
+	for i := 1; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = m.Client(context.Background(), "stalled-init")
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("caller %d err = %v, want context.DeadlineExceeded", i, err)
+		}
+	}
+	if spawns := countSpawnLines(t, spawnLog); spawns != 1 {
+		t.Fatalf("server spawned %d times, want 1", spawns)
+	}
+}
+
+func TestManagerWaiterRetriesWhenLeaderCancels(t *testing.T) {
+	stub := buildTimeoutStub(t)
+	spawnLog := filepath.Join(t.TempDir(), "spawns.log")
+
+	m := NewManager(t.TempDir())
+	if err := m.RegisterServer(ServerConfig{
+		Name:    "slow-cancel",
+		Command: stub,
+		Args:    []string{"slow-init", spawnLog, "250"},
+		Timeout: 5 * time.Second,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.CloseAll)
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := m.Client(leaderCtx, "slow-cancel")
+		leaderErrCh <- err
+	}()
+	waitForFlight(t, m, "slow-cancel")
+
+	type waiterResult struct {
+		client *Client
+		err    error
+	}
+	waiterCh := make(chan waiterResult, 1)
+	go func() {
+		c, err := m.Client(context.Background(), "slow-cancel")
+		waiterCh <- waiterResult{client: c, err: err}
+	}()
+
+	// Let the waiter enter the flight select before canceling the leader.
+	time.Sleep(30 * time.Millisecond)
+	cancelLeader()
+
+	if err := <-leaderErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader err = %v, want context.Canceled", err)
+	}
+	res := <-waiterCh
+	if res.err != nil {
+		t.Fatalf("waiter failed after leader canceled: %v", res.err)
+	}
+	if res.client == nil || !res.client.Alive() {
+		t.Fatal("waiter did not receive an alive client")
+	}
+	if spawns := countSpawnLines(t, spawnLog); spawns != 2 {
+		t.Fatalf("server spawned %d times (leader + waiter retry), want 2", spawns)
+	}
 }

@@ -23,6 +23,8 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- MCP server startup reliability (`manvi/mcp`): `Client.handshake` now negotiates down to a shared older protocol revision on `-32022` (`CodeUnsupportedProtocol`) as well as `-32602` (`CodeInvalidParams`) while preserving wrapped `*RPCError` code and data when no revision overlaps; `Manager.connect` now honors configured `Timeout` / `TimeoutSeconds` (falling back to a 10s `defaultInitTimeout` when unset); and `Manager.client` tags single-flight startup failures with `leaderCanceled` so concurrent waiters fail together on startup timeout instead of respawning sequentially.
+
 - `manvi serve` daemon reliability (`manvi/serve`): consumed armed follow-ups are now deleted immediately after `r.factory` succeeds or fails ambiguously (preventing 128 KiB leaks and lingering `"launching"` state), untaken `r.follows` entries now record `armedAt` and enforce bounded TTL and oldest-first cap eviction, finished jobs now archive compact post-run receipts into a bounded LRU+TTL `r.history` map so `work.runs.managed.continue` retries (including `E_CONTINUE_UNRESOLVED`) and unkept follow-up diagnostics survive unrelated `work.runs.managed.prepare` sweeps without retaining `job.output`, `callbacks`, or `provider` references or blocking `watchIdle`, `work.runs.managed.stop` now consistently returns typed `E_RUN_ENDED` for ended and unknown runs, and `serve.status` additively exposes optional `armed_follows` (omitting message bodies) and `blocked_checkouts` summaries within protocol version 1 (`contracts/serve.ops.schema.json`).
 
 - `serve` assist and enhancement results no longer trust a raw `stop` at the

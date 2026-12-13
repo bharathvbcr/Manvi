@@ -755,15 +755,19 @@ type Manager struct {
 	closed bool
 	// flights is the connection in progress for each server name. See Client.
 	flights map[string]*flight
+	// defaultInitTimeout overrides the package defaultInitTimeout in tests when
+	// non-zero.
+	defaultInitTimeout time.Duration
 }
 
 // flight is one connection being made. Callers that arrive while it is in
 // progress wait for it and share its outcome, so a name is started once however
 // many callers ask at once.
 type flight struct {
-	done   chan struct{}
-	client *Client
-	err    error
+	done           chan struct{}
+	client         *Client
+	err            error
+	leaderCanceled bool
 }
 
 // NewManager creates a new MCP & Open Plugin manager.
@@ -824,12 +828,17 @@ type declarationRefused struct{ reason string }
 
 func (e *declarationRefused) Error() string { return "mcp: " + e.reason }
 
-// maxEnvKeyLen and maxTimeoutSeconds bound what a declaration may name.
+// maxEnvKeyLen, maxTimeoutSeconds, and defaultInitTimeout bound declarations
+// and unconfigured cold-start handshakes.
 const (
 	maxEnvKeyLen = 256
 	// maxTimeoutSeconds is the ceiling on a declaration's own call timeout: an
 	// hour. A repository that may set it to a year has set it to "never".
 	maxTimeoutSeconds = 3600
+	// defaultInitTimeout bounds Manager.connect's initial handshake when a
+	// server configures neither Timeout nor TimeoutSeconds, so unconfigured hung
+	// servers still fail fast.
+	defaultInitTimeout = 10 * time.Second
 )
 
 // validEnvKey reports whether s is an environment variable name: a letter or
@@ -1410,7 +1419,7 @@ func (m *Manager) client(ctx context.Context, name string, via access) (*Client,
 			if f.err == nil {
 				return f.client, nil
 			}
-			if ctx.Err() == nil && (errors.Is(f.err, context.Canceled) || errors.Is(f.err, context.DeadlineExceeded)) {
+			if ctx.Err() == nil && f.leaderCanceled {
 				// The caller that was connecting gave up; this one did not.
 				continue
 			}
@@ -1438,6 +1447,9 @@ func (m *Manager) client(ctx context.Context, name string, via access) (*Client,
 			}
 		}
 		f.client, f.err = m.connect(ctx, name, cfg)
+		if f.err != nil && ctx.Err() != nil {
+			f.leaderCanceled = true
+		}
 		return f.client, f.err
 	}
 }
@@ -1501,6 +1513,20 @@ func (m *Manager) spawnCwd(cfg ServerConfig) (string, error) {
 	return resolved, nil
 }
 
+// initTimeout resolves the initialization deadline for Manager.connect. When
+// the server configures Timeout or TimeoutSeconds, it honors that budget via
+// client.callCeiling(); otherwise it falls back to defaultInitTimeout so
+// unconfigured hung servers still fail fast.
+func (m *Manager) initTimeout(client *Client, cfg ServerConfig) time.Duration {
+	if cfg.Timeout > 0 || cfg.TimeoutSeconds > 0 {
+		return client.callCeiling()
+	}
+	if m.defaultInitTimeout > 0 {
+		return m.defaultInitTimeout
+	}
+	return defaultInitTimeout
+}
+
 // connect starts the server named by cfg, completes its handshake and files the
 // client. It is Client's body past the authorization and the cache, run by the
 // one caller that holds the name's flight.
@@ -1516,7 +1542,7 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 		return nil, fmt.Errorf("mcp: connecting to %s: %w", name, err)
 	}
 
-	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	initCtx, cancel := context.WithTimeout(ctx, m.initTimeout(client, cfg))
 	defer cancel()
 	if _, err := client.Initialize(initCtx); err != nil {
 		_ = client.Close()

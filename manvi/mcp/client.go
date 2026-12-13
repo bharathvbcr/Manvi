@@ -1321,9 +1321,9 @@ func (f *initFlight) abortNow() { f.abortOnce.Do(func() { close(f.abort) }) }
 //
 //   - A JSON-RPC error reply to our own initialize id is the server's definitive
 //     "no". The flight is cleared and the next call starts a new handshake. The
-//     one exception is -32602 with `data.supported`: handshake sends initialize
-//     once more, on a new id of the same flight, at the newest revision both
-//     sides speak (see handshake).
+//     one exception is -32602 or -32022 with `data.supported`: handshake sends
+//     initialize once more, on a new id of the same flight, at the newest
+//     revision both sides speak (see handshake).
 //   - A transport that ended is already dead: Alive is false and every later
 //     call fails there.
 //   - Anything that leaves the server's view of the session unknown or
@@ -1413,13 +1413,13 @@ func (e *handshakeEnded) Unwrap() error { return e.err }
 // *handshakeEnded. See Initialize for which is which.
 //
 // It asks for ProtocolVersionLatest. A server that supports only older revisions
-// may answer with a counter-offer, which is a success reply, or with the error
-// the lifecycle page's own example shows: -32602 with `data.supported`. For
-// that error, and only that error, the request is sent once more with the
-// newest revision both sides speak: one outstanding initialize at a time (the
-// first has been answered), a new request id on the same flight, and
-// notifications/initialized only after the second one succeeds. The second
-// attempt's outcome is final, so this never loops.
+// may answer with a counter-offer, which is a success reply, or with an error
+// carrying `data.supported`: -32602 (the lifecycle page's own example) or
+// -32022 (CodeUnsupportedProtocol). For those errors, and only those errors,
+// the request is sent once more with the newest revision both sides speak: one
+// outstanding initialize at a time (the first has been answered), a new request
+// id on the same flight, and notifications/initialized only after the second
+// one succeeds. The second attempt's outcome is final, so this never loops.
 //
 // Spec: modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle,
 // "Version Negotiation": the server "MUST respond with another protocol version
@@ -1428,7 +1428,8 @@ func (c *Client) handshake(ctx context.Context, f *initFlight) (*InitializeResul
 	res, err := c.initializeAs(ctx, f, ProtocolVersionLatest)
 	var rpcErr *RPCError
 	var end *handshakeEnded
-	if err == nil || errors.As(err, &end) || !errors.As(err, &rpcErr) || rpcErr.Code != CodeInvalidParams {
+	if err == nil || errors.As(err, &end) || !errors.As(err, &rpcErr) ||
+		(rpcErr.Code != CodeInvalidParams && rpcErr.Code != CodeUnsupportedProtocol) {
 		return res, err
 	}
 	var data struct {
