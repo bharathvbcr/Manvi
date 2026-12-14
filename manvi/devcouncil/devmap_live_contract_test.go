@@ -106,12 +106,19 @@ func initLiveDevmapFixture(t *testing.T, devmapBin string) string {
 
 const SentinelLabel = "` + liveDevmapLiteralSentinel + `"
 
+var TotalCalls int
+
+func RecordCall() {
+	TotalCalls++
+}
+
 func ComputeBase(x int) int {
 	return x * 2
 }
 
 func ComputeAnswer(x int) int {
-	return ComputeBase(x)
+	RecordCall()
+	return ComputeBase(x) + TotalCalls*0
 }
 `,
 		"pkg/http.go": `package pkg
@@ -309,7 +316,7 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 		{"core_affected", map[string]any{"kind": "affected", "targets": []string{"pkg/calc.go"}, "depth": 3, "budget": 3000}},
 		{"core_ask_evidence", map[string]any{"kind": "ask_evidence", "query": "how does ComputeAnswer compute its value", "budget": 3000}},
 
-		// 9 extended subcommands
+		// All extended subcommands advertised by devcouncil_code_extended
 		{"ext_blast", map[string]any{"kind": "blast", "since": "HEAD~1", "depth": 2}},
 		{"ext_suspects", map[string]any{"kind": "suspects", "query": "ComputeAnswer", "since": "HEAD~1", "depth": 2}},
 		{"ext_skeleton", map[string]any{"kind": "skeleton", "file": "pkg/lib.rs", "budget": 2000}},
@@ -325,6 +332,36 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 			"budget":         2000,
 			"min_confidence": 0.5,
 		}},
+		{"ext_access", map[string]any{"kind": "access", "query": "TotalCalls", "depth": 2, "budget": 2000, "limit": 50}},
+		{"ext_writers", map[string]any{"kind": "writers", "query": "TotalCalls", "depth": 2, "budget": 2000, "limit": 50}},
+		{"ext_clones", map[string]any{"kind": "clones", "budget": 2000}},
+	}
+
+	// Assert schema enum parity: every kind advertised by devcouncil_code_extended's
+	// JSON schema must be exercised live above.
+	var extSchema struct {
+		Properties struct {
+			Kind struct {
+				Enum []string `json:"enum"`
+			} `json:"kind"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(reg.codeExtendedTool().Schema.InputSchema, &extSchema); err != nil {
+		t.Fatalf("unmarshal devcouncil_code_extended schema: %v", err)
+	}
+	if len(extSchema.Properties.Kind.Enum) == 0 {
+		t.Fatal("devcouncil_code_extended schema declares no kind enum values")
+	}
+	testedKinds := make(map[string]bool, len(cases))
+	for _, tc := range cases {
+		if k, ok := tc.args["kind"].(string); ok {
+			testedKinds[k] = true
+		}
+	}
+	for _, enumKind := range extSchema.Properties.Kind.Enum {
+		if !testedKinds[enumKind] {
+			t.Fatalf("devcouncil_code_extended schema kind %q is not exercised by TestLiveDevmapCoreAndExtendedCodeQueries", enumKind)
+		}
 	}
 
 	for _, tc := range cases {
@@ -421,6 +458,34 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 				}
 				if !foundComputeBase {
 					t.Fatalf("allowed preview missing compute_base symbol: %s", res.Text)
+				}
+			case "ext_access", "ext_writers":
+				if len(res.Degraded) != 0 {
+					t.Fatalf("%s unexpectedly degraded (fallback?): %v\n%s", tc.name, res.Degraded, res.Text)
+				}
+				ansMap, ok := answer.(map[string]any)
+				if !ok {
+					t.Fatalf("%s answer is not a JSON object: %s", tc.name, res.Text)
+				}
+				for _, field := range []string{"writers", "shown", "total", "hidden", "truncated", "walk_incomplete", "unrecorded_sites"} {
+					if _, exists := ansMap[field]; !exists {
+						t.Errorf("%s answer missing required field %q: %s", tc.name, field, res.Text)
+					}
+				}
+				if tc.name == "ext_access" {
+					for _, field := range []string{"reads", "writes"} {
+						if _, exists := ansMap[field]; !exists {
+							t.Errorf("%s answer missing required field %q: %s", tc.name, field, res.Text)
+						}
+					}
+				}
+				if writers, ok := ansMap["writers"].([]any); ok {
+					for i, rawWriter := range writers {
+						w, _ := rawWriter.(map[string]any)
+						if fp, _ := w["file_path"].(string); fp == "" {
+							t.Errorf("%s writers[%d] missing file_path: %v", tc.name, i, w)
+						}
+					}
 				}
 			}
 		})

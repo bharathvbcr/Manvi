@@ -9,6 +9,9 @@
           "null"
         ]
       },
+      "artifacts": {
+        "type": "object"
+      },
       "budget_refused": {
         "type": [
           "object",
@@ -155,7 +158,8 @@
       "budget_refused",
       "edge_resolution_source",
       "edge_confidence_mismatches",
-      "resolution_rate"
+      "resolution_rate",
+      "artifacts"
     ],
     "type": "object"
   },
@@ -171,18 +175,15 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "summary": {
             "default": false,
             "description": "Omit per-file path lists inside coverage_gaps, returning only counts (total, shown: 0, truncated).",
             "type": "boolean"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_status"
@@ -304,12 +305,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "semantic": {
             "default": false,
             "description": "Rank by name similarity instead of FTS prefix matching.",
@@ -317,7 +312,8 @@
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -394,16 +390,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -480,16 +471,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -499,6 +485,21 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "access_modes": {
+            "description": "Filter edges to matching symbol access modes (`read`, `write`, `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage).",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "read_write",
+                "unrecorded"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -528,12 +529,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "target": {
             "description": "File path, symbol name, or `file::symbol` to disambiguate a common name.",
             "maxLength": 4096,
@@ -541,7 +536,8 @@
           }
         },
         "required": [
-          "target"
+          "target",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -551,6 +547,21 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "access_modes": {
+            "description": "Filter edges to matching symbol access modes (`read`, `write`, `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage).",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "read_write",
+                "unrecorded"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -592,12 +603,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "target": {
             "description": "File path, symbol name, or `file::symbol` to disambiguate a common name.",
             "maxLength": 4096,
@@ -605,7 +610,8 @@
           }
         },
         "required": [
-          "target"
+          "target",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -656,12 +662,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "to": {
             "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two.",
             "maxLength": 4096,
@@ -669,7 +669,8 @@
           }
         },
         "required": [
-          "from"
+          "from",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -679,6 +680,21 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "access_modes": {
+            "description": "Filter edges to matching symbol access modes (`read`, `write`, `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage).",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "read_write",
+                "unrecorded"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget **per target, per direction** — not for the answer as a whole. This tool walks callers and callees separately for each target, and spends this budget on each walk, so a call over the maximum 16 targets can return up to 32x the number given (32 x 2000 tokens at the default). Size it by what one target's callers are worth to you, then multiply by 2x the number of targets to predict the total. Every other tool here spends its budget once.",
@@ -715,12 +731,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "targets": {
             "description": "Symbols, file paths, or `file::symbol` IDs to disambiguate common names. More than the maximum is refused, never silently trimmed.",
             "items": {
@@ -733,7 +743,8 @@
           }
         },
         "required": [
-          "targets"
+          "targets",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -750,19 +761,96 @@
             "minimum": 1,
             "type": "integer"
           },
+          "kind": {
+            "description": "One symbol kind, ignoring case. Same as a single entry of kinds.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kinds": {
+            "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass.",
+            "items": {
+              "enum": [
+                "file",
+                "module",
+                "class",
+                "struct",
+                "enum",
+                "interface",
+                "trait",
+                "function",
+                "method",
+                "field",
+                "variable",
+                "route",
+                "endpoint",
+                "eventsubscriber",
+                "markupanchor",
+                "stylerule",
+                "macro",
+                "dependency",
+                "subsystem",
+                "community"
+              ],
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "language": {
+            "description": "One language, as the index labels it. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "languages": {
+            "description": "Restrict the dead-code query to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "path": {
+            "description": "One repository-relative path prefix. Same as a single entry of paths.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "paths": {
+            "description": "Restrict the dead-code query to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_dead_symbols"
@@ -788,16 +876,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "file"
+          "file",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -814,11 +897,32 @@
             "minimum": 1,
             "type": "integer"
           },
+          "cross_file_only": {
+            "default": false,
+            "description": "Return only clone groups whose members span at least two distinct files.",
+            "type": "boolean"
+          },
+          "granularity": {
+            "default": "symbols",
+            "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`).",
+            "enum": [
+              "symbols",
+              "blocks",
+              "all"
+            ],
+            "type": "string"
+          },
+          "include_tests": {
+            "default": false,
+            "description": "Include test files and test fixtures (excluded by default).",
+            "type": "boolean"
+          },
           "kind": {
-            "description": "Restrict to one clone kind. Omit for both.",
+            "description": "Restrict to one clone kind. Omit for all.",
             "enum": [
               "exact",
-              "structural"
+              "structural",
+              "near"
             ],
             "type": "string"
           },
@@ -826,6 +930,13 @@
             "description": "Ignore groups whose members are smaller than this AST node count.",
             "minimum": 1,
             "type": "integer"
+          },
+          "min_similarity": {
+            "default": 0.800000011920929,
+            "description": "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for Type-3 `near` clone groups.",
+            "exclusiveMinimum": 0.0,
+            "maximum": 1.0,
+            "type": "number"
           },
           "path": {
             "description": "Repository-relative file or directory (an absolute path under the indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is under.",
@@ -838,17 +949,149 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_clones"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
           },
-          "root": {
-            "description": "Alias of repo_path.",
+          "min_bytes": {
+            "description": "Override the minimum byte-span threshold for oversized symbols.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_nodes": {
+            "description": "Override the minimum AST body_nodes threshold for oversized symbols.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
-      "name": "devmap_clones"
+      "name": "devmap_bloat"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "Restrict to one intelligence section. Omit for all three.",
+            "enum": [
+              "god_nodes",
+              "circular_imports",
+              "hotspots"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_intel"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "check": {
+            "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`.",
+            "enum": [
+              "dead_symbols",
+              "clones",
+              "graph_health"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`.",
+            "enum": [
+              "exact",
+              "structural"
+            ],
+            "type": "string"
+          },
+          "min_nodes": {
+            "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "check",
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_diagnostics"
     },
     {
       "inputSchema": {
@@ -882,17 +1125,12 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
           "file",
-          "content"
+          "content",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1044,16 +1282,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1086,16 +1319,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1140,17 +1368,49 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_doc_drift"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "config": {
+            "description": "Optional path to a boundaries TOML config file (defaults to .devcouncil/boundaries.toml if present).",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "min_confidence": {
+            "default": 0.9,
+            "description": "Minimum edge confidence to include in subsystem cycle and boundary checks.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "since": {
+            "description": "Optional baseline generation ID to diff against using edge_rows validity ranges.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_arch_check"
     },
     {
       "inputSchema": {
@@ -1192,12 +1452,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "targets": {
             "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the maximum is refused, never silently trimmed.",
             "items": {
@@ -1210,7 +1464,8 @@
           }
         },
         "required": [
-          "targets"
+          "targets",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1233,12 +1488,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "since": {
             "description": "The last known-good revision. Commits after it are the candidates. An empty value is refused rather than read as all of history.",
             "maxLength": 4096,
@@ -1252,7 +1501,8 @@
         },
         "required": [
           "symptom",
-          "since"
+          "since",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1280,18 +1530,15 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "since": {
             "description": "The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both.",
             "maxLength": 4096,
             "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_blast"
@@ -1317,14 +1564,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_routes"
@@ -1339,12 +1583,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "route": {
             "description": "The route path (`/api/users/:id`) or its `VERB /path` id.",
             "maxLength": 4096,
@@ -1353,7 +1591,8 @@
           }
         },
         "required": [
-          "route"
+          "route",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1381,16 +1620,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1418,16 +1652,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
-          "query"
+          "query",
+          "repo_path"
         ],
         "type": "object"
       },
@@ -1449,14 +1678,11 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
-          },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
           }
         },
+        "required": [
+          "repo_path"
+        ],
         "type": "object"
       },
       "name": "devmap_workspace_links"
@@ -1478,12 +1704,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "root": {
-            "description": "Alias of repo_path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
           "source_repo": {
             "description": "The registered repository to treat as the symbol's origin. Absent, every registered repository is searched for definitions.",
             "maxLength": 4096,
@@ -1497,11 +1717,173 @@
           }
         },
         "required": [
-          "symbol"
+          "symbol",
+          "repo_path"
         ],
         "type": "object"
       },
       "name": "devmap_federate_impact"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "depth": {
+            "description": "Maximum directory hierarchy depth to include (0 = top-level areas).",
+            "maximum": 64,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "description": "Restrict to one architectural layer (e.g. 'ui', 'cli', 'api', 'service', 'core', 'data', 'infra', 'tests').",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "subsystem": {
+            "description": "Restrict to one subsystem id or directory prefix (e.g. 'rust/devmap-store').",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_architecture"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "base_ref": {
+            "description": "Optional base commit or ref to diff against (defaults to the indexed generation's HEAD SHA).",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "limit": {
+            "default": 16,
+            "description": "Maximum symbol diagnostic entries returned per category.",
+            "maximum": 128,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target_a": {
+            "description": "First branch/revision name or worktree directory path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target_b": {
+            "description": "Second branch/revision name or worktree directory path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_a",
+          "target_b",
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_semantic_conflicts"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cross_repo_only": {
+            "default": false,
+            "description": "When true, only return clone groups with members in two or more distinct repositories.",
+            "type": "boolean"
+          },
+          "kind": {
+            "description": "Filter by clone kind (`exact` or `structural`). Omit for both.",
+            "enum": [
+              "exact",
+              "structural"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Clone groups to return; `total` still counts all matching groups.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_nodes": {
+            "default": 0,
+            "description": "Minimum AST node count for reported clone groups.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_clones"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 100,
+            "description": "Exported symbols to return across `unused_exports` and `active_exports`; `total` still counts all examined exports.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source_repo": {
+            "description": "Optional registered repository to restrict candidate exported symbols to; every declared repository is still scanned as a consumer.",
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_dead"
     }
   ]
 }
