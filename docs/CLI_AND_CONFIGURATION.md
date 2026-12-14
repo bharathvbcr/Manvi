@@ -230,6 +230,7 @@ there and these programs run outside the gate. Otherwise the program is reported
 | `MANVI_MAP_BINARY` | `devmap` | code graph, neighbour rule, `manvi map` |
 | `MANVI_STORE_BINARY` | `dcstore` | task and lease store, workbench store |
 | `MANVI_VERIFY_BINARY` | `dcverify` | the end-of-turn check, `manvi serve` verification, `manvi doctor` |
+| `MANVI_REDACT_BINARY` | `dcredact` | fail-closed egress secret redaction for `manvi serve` `work.review.pr` (resolved strictly outside the repository checkout) |
 | `MANVI_GREP_BINARY` | `dcgrep` | repository search |
 | `MANVI_WAYLODE_WORKTREE_BINARY` | `waylode-worktree` | the `devcouncil_pr_*` tools and the `pr.*` serve operations (`waylode-worktree pr ... --json`); the resolved path must be absolute, so a relative value or `PATH` entry is refused rather than run from the repository |
 | `MANVI_CLAUDE_BINARY` | `claude` | managed Claude coding-agent runs in `manvi serve`; must be the CLI (native, or a node/bun/deno launcher), not a shell wrapper. Unset, the first launchable `claude` on `PATH` is used, then the highest version under `$XDG_DATA_HOME/claude/versions` or `~/.local/share/claude/versions`; a wrapper is skipped. A release build takes a candidate only from outside the project root and working directory, like every other tool binary |

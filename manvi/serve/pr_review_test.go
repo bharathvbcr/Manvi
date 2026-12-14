@@ -15,12 +15,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -450,4 +453,460 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 	if forkRes.AutoFix == nil || forkRes.AutoFix.Verified || !strings.Contains(forkRes.AutoFix.SkippedReason, "fork") {
 		t.Fatalf("expected fork auto-fix skip, got %+v", forkRes.AutoFix)
 	}
+}
+
+type unarmedTestScrubber struct{}
+
+func (unarmedTestScrubber) Clean(string) string {
+	return credentials.Withheld + ": injected unarmed test scrubber]"
+}
+
+func makeCountingFakeDCRedact(t *testing.T, dir, countFile, awsKey string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	bin := filepath.Join(dir, "dcredact")
+	script := `#!/bin/sh
+printf '1\n' >> ` + countFile + `
+python3 -c '
+import json, sys
+raw = sys.stdin.read()
+req = json.loads(raw)
+text = req["text"]
+redacted = text.replace(sys.argv[1], "[REDACTED:aws-key]")
+out = {
+    "ok": True,
+    "id": "dcredact",
+    "component": "dc-redact",
+    "schema_version": 1,
+    "redaction_ran": True,
+    "text": redacted,
+    "redacted_lines": 1,
+    "redacted_spans": 1,
+    "kinds": ["aws access key id"],
+    "input_bytes": len(text.encode("utf-8")),
+    "output_bytes": len(redacted.encode("utf-8")),
+}
+sys.stdout.write(json.dumps(out))
+' ` + awsKey + `
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func makeFailingFakeDCRedact(t *testing.T, dir string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	bin := filepath.Join(dir, "dcredact")
+	script := "#!/bin/sh\necho 'dcredact internal failure' >&2\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func commitFileInRepo(t *testing.T, repoDir, relPath string, content []byte, msg string) string {
+	t.Helper()
+	fullPath := filepath.Join(repoDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullPath, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("add", relPath)
+	runGit("commit", "-m", msg)
+	return runGit("rev-parse", "HEAD")
+}
+
+func TestBuildPRDiffScopeScrubsSecretsAndWatchedCredentials(t *testing.T) {
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+	// Construct synthetic secrets dynamically so no literal secret tokens live in source.
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	pemKey := "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtestbody\n-----END " + "RSA PRIVATE KEY-----"
+	runtimeCred := "manvi-watched-runtime-credential-0123456789"
+
+	secretFile := "package main\n\nconst k = \"" + awsKey + "\"\nconst pem = `\n" + pemKey + "\n`\nconst rt = \"" + runtimeCred + "\"\n"
+	headSHA := commitFileInRepo(t, repoDir, "secrets.go", []byte(secretFile), "add secrets")
+
+	credScrubber := credentials.NewScrubber()
+	credScrubber.WatchValue(runtimeCred, "TEST_RUNTIME_CRED")
+
+	slicesIn := []PRDevMapSlice{{
+		Path:            "secrets.go",
+		ImpactedSymbols: []string{"k"},
+		Snippet:         "snippet aws=" + awsKey + "\n" + pemKey + "\nrt=" + runtimeCred,
+	}}
+
+	scope, err := buildPRDiffScope(context.Background(), repoDir, baseSHA, headSHA, "", slicesIn, &redact.Scrubber{}, credScrubber)
+	if err != nil {
+		t.Fatalf("buildPRDiffScope failed: %v", err)
+	}
+	for _, secret := range []string{awsKey, "MIIEpAIBAAKCAQEAtestbody", runtimeCred} {
+		if strings.Contains(scope.DiffText, secret) {
+			t.Fatalf("DiffText leaked secret %q: %s", secret, scope.DiffText)
+		}
+		if len(scope.Slices) != 1 || strings.Contains(scope.Slices[0].Snippet, secret) {
+			t.Fatalf("DevMap snippet leaked secret %q: %+v", secret, scope.Slices)
+		}
+	}
+	if !strings.Contains(scope.DiffText, "[REDACTED:aws-key]") || !strings.Contains(scope.DiffText, "[REDACTED:private-key]") || !strings.Contains(scope.DiffText, credentials.Redacted) {
+		t.Fatalf("expected redaction markers in DiffText, got: %s", scope.DiffText)
+	}
+	if !strings.Contains(scope.Slices[0].Snippet, "[REDACTED:aws-key]") || !strings.Contains(scope.Slices[0].Snippet, "[REDACTED:private-key]") || !strings.Contains(scope.Slices[0].Snippet, credentials.Redacted) {
+		t.Fatalf("expected redaction markers in DevMap snippet, got: %s", scope.Slices[0].Snippet)
+	}
+}
+
+func TestPRReviewFailsClosedOnDCRedactErrorAndUnarmedScrubber(t *testing.T) {
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	headSHA := commitFileInRepo(t, repoDir, "leak.go", []byte("package main\nconst key = \""+awsKey+"\"\n"), "add leak")
+
+	t.Run("dcredact_error_blocks_bedrock", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		failBin := makeFailingFakeDCRedact(t, outsideDir)
+		srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+			return `{"summary":"should never run","findings":[]}`
+		})
+		mod := &PRReviewModule{
+			Deps: PRReviewDeps{
+				NewBedrock: func() llm.Provider {
+					return bedrock.New(bedrock.Config{
+						Region:          "us-east-1",
+						Endpoint:        srv.URL,
+						AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+						SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+						HTTPClient:      srv.Client(),
+					}, nil)
+				},
+				RedactBinary: failBin,
+			},
+		}
+		paramsRaw, _ := json.Marshal(PRReviewParams{
+			CheckoutPath:   repoDir,
+			BaseSHA:        baseSHA,
+			HeadSHA:        headSHA,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		})
+		resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "fc-1", Op: OpWorkReviewPR, Params: paramsRaw})
+		if resps[0].OK {
+			t.Fatalf("expected fail-closed error when dcredact fails, got OK")
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("expected 0 Bedrock calls on dcredact failure, got %d", len(*calls))
+		}
+		if strings.Contains(resps[0].Error.Message, awsKey) {
+			t.Fatalf("error message leaked secret: %s", resps[0].Error.Message)
+		}
+	})
+
+	t.Run("dcredact_inside_repo_rejected", func(t *testing.T) {
+		inRepoBin := makeFailingFakeDCRedact(t, repoDir)
+		srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+			return `{"summary":"should never run","findings":[]}`
+		})
+		mod := &PRReviewModule{
+			Deps: PRReviewDeps{
+				NewBedrock: func() llm.Provider {
+					return bedrock.New(bedrock.Config{
+						Region:          "us-east-1",
+						Endpoint:        srv.URL,
+						AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+						SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+						HTTPClient:      srv.Client(),
+					}, nil)
+				},
+				RedactScrubber: &redact.Scrubber{
+					Client:        redact.New(inRepoBin),
+					RequireBinary: true,
+				},
+			},
+		}
+		paramsRaw, _ := json.Marshal(PRReviewParams{
+			CheckoutPath:   repoDir,
+			BaseSHA:        baseSHA,
+			HeadSHA:        headSHA,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		})
+		resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "fc-2", Op: OpWorkReviewPR, Params: paramsRaw})
+		if resps[0].OK {
+			t.Fatalf("expected fail-closed rejection of repo-local dcredact, got OK")
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("expected 0 Bedrock calls when dcredact is inside repo, got %d", len(*calls))
+		}
+	})
+
+	t.Run("unarmed_credential_scrubber_blocks_bedrock", func(t *testing.T) {
+		srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+			return `{"summary":"should never run","findings":[]}`
+		})
+		mod := &PRReviewModule{
+			Deps: PRReviewDeps{
+				NewBedrock: func() llm.Provider {
+					return bedrock.New(bedrock.Config{
+						Region:          "us-east-1",
+						Endpoint:        srv.URL,
+						AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+						SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+						HTTPClient:      srv.Client(),
+					}, nil)
+				},
+				RedactScrubber:     &redact.Scrubber{},
+				CredentialScrubber: unarmedTestScrubber{},
+			},
+		}
+		paramsRaw, _ := json.Marshal(PRReviewParams{
+			CheckoutPath:   repoDir,
+			BaseSHA:        baseSHA,
+			HeadSHA:        headSHA,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		})
+		resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "fc-3", Op: OpWorkReviewPR, Params: paramsRaw})
+		if resps[0].OK {
+			t.Fatalf("expected fail-closed error when credential scrubber is unarmed, got OK")
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("expected 0 Bedrock calls when credential scrubber is unarmed, got %d", len(*calls))
+		}
+		if strings.Contains(resps[0].Error.Message, awsKey) {
+			t.Fatalf("error message leaked secret: %s", resps[0].Error.Message)
+		}
+	})
+}
+
+func TestPRReviewMultiPersonaInvokesDCRedactOncePerScope(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required for counting fake dcredact script")
+	}
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	runtimeCred := "manvi-watched-multi-persona-cred-987654321"
+	headSHA := commitFileInRepo(t, repoDir, "multi.go", []byte("package main\nconst key = \""+awsKey+"\"\nconst rt = \""+runtimeCred+"\"\n"), "add multi")
+
+	outsideDir := t.TempDir()
+	countFile := filepath.Join(outsideDir, "count.txt")
+	fakeBin := makeCountingFakeDCRedact(t, outsideDir, countFile, awsKey)
+
+	credScrubber := credentials.NewScrubber()
+	credScrubber.WatchValue(runtimeCred, "TEST_MULTI_CRED")
+
+	srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+		return `{"summary":"Reviewed","findings":[]}`
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return bedrock.New(bedrock.Config{
+					Region:          "us-east-1",
+					Endpoint:        srv.URL,
+					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+					HTTPClient:      srv.Client(),
+				}, nil)
+			},
+			RedactBinary:       fakeBin,
+			CredentialScrubber: credScrubber,
+		},
+	}
+
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath: repoDir,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		DevMapSlices: []PRDevMapSlice{{
+			Path:    "multi.go",
+			Snippet: "caller uses " + awsKey + " and " + runtimeCred,
+		}},
+		Personas: []PRReviewPersona{
+			{ID: "p1", Persona: "security"},
+			{ID: "p2", Persona: "correctness"},
+			{ID: "p3", Persona: "performance"},
+		},
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+	})
+
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "mp-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	if len(*calls) != 3 {
+		t.Fatalf("expected 3 Bedrock persona calls, got %d", len(*calls))
+	}
+	countBytes, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read dcredact count file: %v", err)
+	}
+	invocations := len(strings.Split(strings.TrimSpace(string(countBytes)), "\n"))
+	if invocations != 1 {
+		t.Fatalf("expected dcredact to run once for shared diff scope, got %d invocations", invocations)
+	}
+	for i, c := range *calls {
+		prompt := c.Messages[0].Content[0].Text
+		if strings.Contains(prompt, awsKey) || strings.Contains(prompt, runtimeCred) {
+			t.Fatalf("persona call %d leaked unredacted secret in prompt", i)
+		}
+		if !strings.Contains(prompt, "[REDACTED:aws-key]") || !strings.Contains(prompt, credentials.Redacted) {
+			t.Fatalf("persona call %d missing redaction markers", i)
+		}
+	}
+}
+
+func TestPRReviewAutoFixBoundedWindowBinaryRejectionAndScrubbing(t *testing.T) {
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	runtimeCred := "manvi-autofix-watched-cred-555555555"
+
+	var big strings.Builder
+	big.WriteString("package main\n")
+	for line := 2; line <= 600; line++ {
+		switch line {
+		case 5:
+			big.WriteString("// TOP_DISTANT_MARKER_LINE_5\n")
+		case 300:
+			big.WriteString("// TARGET_LINE_300 key=" + awsKey + " rt=" + runtimeCred + "\n")
+		case 595:
+			big.WriteString("// BOTTOM_DISTANT_MARKER_LINE_595\n")
+		default:
+			big.WriteString("// filler line " + strings.Repeat("x", 90) + "\n")
+		}
+	}
+	if big.Len() <= maxPRReviewAutoFixFileBytes {
+		t.Fatalf("test fixture must exceed %d bytes, got %d", maxPRReviewAutoFixFileBytes, big.Len())
+	}
+	headSHA := commitFileInRepo(t, repoDir, "big.go", []byte(big.String()), "add large file")
+	binHeadSHA := commitFileInRepo(t, repoDir, "blob.bin", []byte("ELF\x00\x01\x02binary-payload"), "add binary file")
+
+	credScrubber := credentials.NewScrubber()
+	credScrubber.WatchValue(runtimeCred, "TEST_AUTOFIX_CRED")
+
+	t.Run("bounded_window_and_scrubbing", func(t *testing.T) {
+		srv, calls := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
+			if idx < 2 {
+				return `{"summary":"Found issue","findings":[{"id":"f1","severity":"major","path":"big.go","line":300,"summary":"Fix target line 300"}]}`
+			}
+			return "no diff"
+		})
+		mod := &PRReviewModule{
+			Deps: PRReviewDeps{
+				NewBedrock: func() llm.Provider {
+					return bedrock.New(bedrock.Config{
+						Region:          "us-east-1",
+						Endpoint:        srv.URL,
+						AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+						SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+						HTTPClient:      srv.Client(),
+					}, nil)
+				},
+				RedactScrubber:     &redact.Scrubber{},
+				CredentialScrubber: credScrubber,
+			},
+		}
+		paramsRaw, _ := json.Marshal(PRReviewParams{
+			CheckoutPath:   repoDir,
+			BaseSHA:        baseSHA,
+			HeadSHA:        headSHA,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+			AutoFix:        &PRReviewAutoFixConfig{Enabled: true},
+		})
+		resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-big", Op: OpWorkReviewPR, Params: paramsRaw})
+		if !resps[0].OK {
+			t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+		}
+		if len(*calls) != 3 {
+			t.Fatalf("expected 2 persona calls + 1 auto-fix call, got %d", len(*calls))
+		}
+		fixPrompt := (*calls)[2].Messages[0].Content[0].Text
+		if len(fixPrompt) > maxPRReviewAutoFixFileBytes+2048 {
+			t.Fatalf("auto-fix prompt exceeded bounded window ceiling: %d bytes", len(fixPrompt))
+		}
+		if !strings.Contains(fixPrompt, "TARGET_LINE_300") {
+			t.Fatalf("auto-fix prompt missing target line 300 context")
+		}
+		if strings.Contains(fixPrompt, "TOP_DISTANT_MARKER_LINE_5") || strings.Contains(fixPrompt, "BOTTOM_DISTANT_MARKER_LINE_595") {
+			t.Fatalf("auto-fix prompt included distant lines outside bounded window")
+		}
+		if strings.Contains(fixPrompt, awsKey) || strings.Contains(fixPrompt, runtimeCred) {
+			t.Fatalf("auto-fix prompt leaked unredacted secret")
+		}
+		if !strings.Contains(fixPrompt, "[REDACTED:aws-key]") || !strings.Contains(fixPrompt, credentials.Redacted) {
+			t.Fatalf("auto-fix prompt missing redaction markers")
+		}
+	})
+
+	t.Run("binary_file_rejected", func(t *testing.T) {
+		srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+			return "should not be called"
+		})
+		mod := &PRReviewModule{}
+		provider := bedrock.New(bedrock.Config{
+			Region:          "us-east-1",
+			Endpoint:        srv.URL,
+			AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+			SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+			HTTPClient:      srv.Client(),
+		}, nil)
+		afRes, _, _ := mod.runAutoFix(context.Background(), repoDir, PRReviewParams{
+			HeadSHA: binHeadSHA,
+			AutoFix: &PRReviewAutoFixConfig{Enabled: true},
+		}, provider, []PRInlineComment{{Path: "blob.bin", Line: 1, Body: "fix binary"}}, &redact.Scrubber{}, credScrubber)
+		if afRes.Verified {
+			t.Fatalf("expected binary file auto-fix to be rejected")
+		}
+		if !strings.Contains(strings.ToLower(afRes.SkippedReason), "binary") {
+			t.Fatalf("expected binary rejection reason, got %q", afRes.SkippedReason)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("expected 0 Bedrock calls for binary auto-fix target, got %d", len(*calls))
+		}
+	})
+
+	t.Run("autofix_fails_closed_when_unarmed", func(t *testing.T) {
+		srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+			return "should not be called"
+		})
+		mod := &PRReviewModule{}
+		provider := bedrock.New(bedrock.Config{
+			Region:          "us-east-1",
+			Endpoint:        srv.URL,
+			AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+			SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+			HTTPClient:      srv.Client(),
+		}, nil)
+		afRes, _, _ := mod.runAutoFix(context.Background(), repoDir, PRReviewParams{
+			HeadSHA: headSHA,
+			AutoFix: &PRReviewAutoFixConfig{Enabled: true},
+		}, provider, []PRInlineComment{{Path: "big.go", Line: 300, Body: "fix"}}, &redact.Scrubber{}, unarmedTestScrubber{})
+		if afRes.Verified {
+			t.Fatalf("expected auto-fix to fail closed when scrubber is unarmed")
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("expected 0 Bedrock calls when auto-fix scrubber is unarmed, got %d", len(*calls))
+		}
+		if strings.Contains(afRes.SkippedReason, awsKey) || strings.Contains(afRes.SkippedReason, runtimeCred) {
+			t.Fatalf("auto-fix error leaked secret: %s", afRes.SkippedReason)
+		}
+	})
 }

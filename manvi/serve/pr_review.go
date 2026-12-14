@@ -1,6 +1,8 @@
 package serve
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -13,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,6 +23,8 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -35,11 +40,14 @@ const (
 
 	defaultPRReviewRubricPath = ".devcouncil/pr_review_rubric.md"
 	defaultPRReviewRubricBody = "Evaluate correctness, security, blast radius, error handling, and adherence to repository invariants."
-	defaultPRReviewMaxTokens  = 2048
-	maxPRReviewDiffBytes      = 64 << 10
-	maxPRReviewPatchBytes     = 64 << 10
-	maxPRReviewPersonas       = 8
-	defaultPRReviewTimeout    = 3 * time.Minute
+	defaultPRReviewMaxTokens    = 2048
+	maxPRReviewDiffBytes        = 64 << 10
+	maxPRReviewPatchBytes       = 64 << 10
+	maxPRReviewAutoFixFileBytes = 32 << 10
+	defaultAutoFixWindowRadius  = 80
+	autoFixBinaryCheckBytes     = 8 << 10
+	maxPRReviewPersonas         = 8
+	defaultPRReviewTimeout      = 3 * time.Minute
 )
 
 // PRDevMapSlice carries one DevMap call-graph slice for a changed or impacted file.
@@ -149,6 +157,17 @@ type PRReviewDeps struct {
 	NewBedrock func() llm.Provider
 	// VerifierBinary is the pinned dcverify binary for auto-fix verification.
 	VerifierBinary string
+	// RedactBinary is the pinned dcredact binary path resolved strictly outside
+	// the repository checkout via redact.ResolveOutside.
+	RedactBinary string
+	// RedactScrubber overrides the DevCouncil redact.Scrubber used for egress
+	// secret scrubbing. Any configured Client.Binary is still validated strictly
+	// outside the repository checkout via redact.ResolveOutside.
+	RedactScrubber *redact.Scrubber
+	// CredentialScrubber scrubs watched runtime credentials from all outbound
+	// prompt text and error summaries, failing closed if Clean returns
+	// credentials.Withheld. *credentials.Scrubber satisfies this interface.
+	CredentialScrubber interface{ Clean(string) string }
 	// Devmap returns a DevmapClient for a validated worktree root.
 	Devmap func(worktree string) DevmapClient
 	// NewVerifier builds a PathChecker for auto-fix verification.
@@ -303,6 +322,13 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Resolve fail-closed dual-layer egress scrubbers strictly outside the
+	// untrusted repository checkout before reading diffs or calling Bedrock.
+	redactScrubber, credScrubber, scrubInitErr := m.resolveScrubbers(root)
+	if scrubInitErr != nil {
+		return nil, &Error{Code: ErrInternal, Message: scrubErrorSummary(credScrubber, fmt.Errorf("initialize egress redaction: %w", scrubInitErr))}
+	}
+
 	// Set up budget ledger strictly enforcing the per-run spend ceiling.
 	ledgerPath := strings.TrimSpace(params.BudgetEnvelope.LedgerPath)
 	var tempLedgerDir string
@@ -310,14 +336,14 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		var mkErr error
 		tempLedgerDir, mkErr = os.MkdirTemp("", "manvi-pr-review-budget-*")
 		if mkErr != nil {
-			return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("create budget dir: %v", mkErr)}
+			return nil, &Error{Code: ErrInternal, Message: scrubErrorSummary(credScrubber, fmt.Errorf("create budget dir: %w", mkErr))}
 		}
 		defer os.RemoveAll(tempLedgerDir)
 		ledgerPath = filepath.Join(tempLedgerDir, "ledger.json")
 	}
 	ledger, err := budget.Open(runCtx, ledgerPath, params.BudgetEnvelope.MaxSpendNanoUSD)
 	if err != nil {
-		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("open budget ledger: %v", err)}
+		return nil, &Error{Code: ErrInternal, Message: scrubErrorSummary(credScrubber, fmt.Errorf("open budget ledger: %w", err))}
 	}
 
 	var baseProvider llm.Provider
@@ -332,10 +358,10 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		TaskID: params.TaskID,
 	}
 
-	// Compute diff scope (supporting incremental re-push diffing + DevMap slicing).
-	diffScope, err := buildPRDiffScope(runCtx, root, params.BaseSHA, params.HeadSHA, params.LastReviewedSHA, params.DevMapSlices)
+	// Compute and scrub diff scope once (supporting incremental re-push diffing + DevMap slicing).
+	diffScope, err := buildPRDiffScope(runCtx, root, params.BaseSHA, params.HeadSHA, params.LastReviewedSHA, params.DevMapSlices, redactScrubber, credScrubber)
 	if err != nil {
-		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("compute review diff scope: %v", err)}
+		return nil, &Error{Code: ErrInternal, Message: scrubErrorSummary(credScrubber, fmt.Errorf("compute review diff scope: %w", err))}
 	}
 
 	rubric := resolvePRRubric(params.Rubric)
@@ -361,10 +387,18 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	outcomes := make([]personaOutcome, len(personas))
 	var isolationVerified = true
 	for i, persona := range personas {
-		userPrompt := buildIsolatedPersonaPrompt(persona, rubric, params, diffScope)
+		rawUserPrompt := buildIsolatedPersonaPrompt(persona, rubric, params, diffScope)
+		userPrompt, err := cleanCredentialsFailClosed(credScrubber, rawUserPrompt)
+		if err != nil {
+			return nil, &Error{Code: ErrInternal, Message: err.Error()}
+		}
+		systemPrompt, err := cleanCredentialsFailClosed(credScrubber, persona.SystemPrompt)
+		if err != nil {
+			return nil, &Error{Code: ErrInternal, Message: err.Error()}
+		}
 		req := llm.Request{
 			Model:       persona.Model,
-			System:      persona.SystemPrompt,
+			System:      systemPrompt,
 			Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}}},
 			Tools:       nil,
 			MaxTokens:   persona.MaxTokens,
@@ -388,7 +422,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 					Persona: persona.Persona,
 					Model:   persona.Model,
 					Status:  status,
-					Error:   truncateReviewText(callErr.Error(), 512),
+					Error:   truncateReviewText(scrubErrorSummary(credScrubber, callErr), 512),
 				},
 				budgetHit: errors.Is(callErr, budget.ErrExhausted),
 			}
@@ -515,7 +549,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// Optional opt-in auto-fix workflow (never holds GitHub credentials).
 	var autoFixRes *PRAutoFixResult
 	if params.AutoFix != nil && params.AutoFix.Enabled {
-		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, meteredProvider, inlineComments)
+		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, meteredProvider, inlineComments, redactScrubber, credScrubber)
 		totalInTok += afIn
 		totalOutTok += afOut
 		autoFixRes = afRes
@@ -563,7 +597,7 @@ type prDiffScope struct {
 	Slices             []PRDevMapSlice
 }
 
-func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedSHA string, slicesIn []PRDevMapSlice) (prDiffScope, error) {
+func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedSHA string, slicesIn []PRDevMapSlice, redactScrubber *redact.Scrubber, credScrubber interface{ Clean(string) string }) (prDiffScope, error) {
 	allFiles, err := gitChangedFiles(ctx, root, baseSHA, headSHA)
 	if err != nil {
 		return prDiffScope{}, err
@@ -637,6 +671,12 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 		diffText = diffText[:maxPRReviewDiffBytes] + "\n... (diff truncated)\n"
 	}
 
+	// Scrub the shared diff and DevMap snippets once before building per-persona prompts.
+	diffText, filteredSlices, err = scrubPRDiffScope(ctx, diffText, filteredSlices, redactScrubber, credScrubber)
+	if err != nil {
+		return prDiffScope{}, err
+	}
+
 	return prDiffScope{
 		IncrementalFromSHA: incrementalFrom,
 		FilesReviewed:      reviewed,
@@ -644,6 +684,179 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 		DiffText:           diffText,
 		Slices:             filteredSlices,
 	}, nil
+}
+
+func (m *PRReviewModule) resolveScrubbers(root string) (*redact.Scrubber, interface{ Clean(string) string }, error) {
+	credScrubber := m.Deps.CredentialScrubber
+	if credScrubber == nil {
+		s := credentials.NewScrubber()
+		s.WatchAll(credentials.NewResolver())
+		credScrubber = s
+	}
+
+	if m.Deps.RedactScrubber != nil {
+		rs := m.Deps.RedactScrubber
+		if rs.Client != nil && strings.TrimSpace(rs.Client.Binary) != "" {
+			client, err := redact.ResolveOutside(root, strings.TrimSpace(rs.Client.Binary))
+			if err != nil {
+				return nil, credScrubber, fmt.Errorf("resolve dcredact outside checkout: %w", err)
+			}
+			client.Timeout = rs.Client.Timeout
+			return &redact.Scrubber{
+				Client:        client,
+				RequireBinary: rs.RequireBinary,
+			}, credScrubber, nil
+		}
+		return rs, credScrubber, nil
+	}
+
+	explicitBin := strings.TrimSpace(m.Deps.RedactBinary)
+	if explicitBin != "" && explicitBin != redact.ComponentID {
+		client, err := redact.ResolveOutside(root, explicitBin)
+		if err != nil {
+			return nil, credScrubber, fmt.Errorf("resolve dcredact outside checkout: %w", err)
+		}
+		return &redact.Scrubber{
+			Client:        client,
+			RequireBinary: true,
+		}, credScrubber, nil
+	}
+
+	client, err := redact.ResolveOutside(root, "")
+	if err == nil {
+		return &redact.Scrubber{
+			Client:        client,
+			RequireBinary: true,
+		}, credScrubber, nil
+	}
+	if !errors.Is(err, exec.ErrNotFound) {
+		return nil, credScrubber, fmt.Errorf("resolve dcredact outside checkout: %w", err)
+	}
+	// No dcredact binary configured or present outside the checkout: fall back to
+	// DevCouncil's pure-Go fail-closed scrubber rather than skipping redaction.
+	return &redact.Scrubber{}, credScrubber, nil
+}
+
+func cleanCredentialsFailClosed(s interface{ Clean(string) string }, text string) (string, error) {
+	if s == nil {
+		return "", errors.New("egress blocked: credential scrubber is not configured")
+	}
+	cleaned := s.Clean(text)
+	if strings.HasPrefix(cleaned, credentials.Withheld) {
+		return "", errors.New("egress blocked: credential scrubber is not armed")
+	}
+	return cleaned, nil
+}
+
+func scrubErrorSummary(s interface{ Clean(string) string }, err error) string {
+	if err == nil {
+		return ""
+	}
+	if s == nil {
+		return err.Error()
+	}
+	return s.Clean(err.Error())
+}
+
+func scrubDualLayer(ctx context.Context, text string, rs *redact.Scrubber, cs interface{ Clean(string) string }) (string, error) {
+	if rs == nil {
+		return "", errors.New("egress blocked: redact scrubber is not configured")
+	}
+	scrubbed, err := rs.Scrub(ctx, text)
+	if err != nil {
+		return "", fmt.Errorf("egress redaction failed: %w", err)
+	}
+	return cleanCredentialsFailClosed(cs, scrubbed)
+}
+
+func scrubPRDiffScope(ctx context.Context, diffText string, slicesIn []PRDevMapSlice, rs *redact.Scrubber, cs interface{ Clean(string) string }) (string, []PRDevMapSlice, error) {
+	if rs == nil {
+		return "", nil, errors.New("egress blocked: redact scrubber is not configured")
+	}
+	if cs == nil {
+		return "", nil, errors.New("egress blocked: credential scrubber is not configured")
+	}
+
+	outSlices := append([]PRDevMapSlice(nil), slicesIn...)
+	var snippetIdx []int
+	for i := range outSlices {
+		if outSlices[i].Snippet != "" {
+			snippetIdx = append(snippetIdx, i)
+		}
+	}
+
+	var scrubbedDiff string
+	if len(snippetIdx) == 0 {
+		var err error
+		scrubbedDiff, err = rs.Scrub(ctx, diffText)
+		if err != nil {
+			return "", nil, fmt.Errorf("egress redaction failed: %w", err)
+		}
+	} else {
+		// Bundle DiffText and all non-empty DevMap snippets into one dcredact pass
+		// using a unique low-entropy boundary marker that cannot appear in input.
+		marker, err := uniqueRedactMarker(diffText, outSlices, snippetIdx)
+		if err != nil {
+			return "", nil, err
+		}
+		var combined strings.Builder
+		combined.WriteString(diffText)
+		for _, idx := range snippetIdx {
+			combined.WriteString(marker)
+			combined.WriteString(outSlices[idx].Snippet)
+		}
+		scrubbedCombined, err := rs.Scrub(ctx, combined.String())
+		if err != nil {
+			return "", nil, fmt.Errorf("egress redaction failed: %w", err)
+		}
+		parts := strings.Split(scrubbedCombined, marker)
+		if len(parts) != 1+len(snippetIdx) {
+			return "", nil, errors.New("egress redaction failed: redacted scope boundary mismatch")
+		}
+		scrubbedDiff = parts[0]
+		for i, idx := range snippetIdx {
+			outSlices[idx].Snippet = parts[i+1]
+		}
+	}
+
+	var err error
+	scrubbedDiff, err = cleanCredentialsFailClosed(cs, scrubbedDiff)
+	if err != nil {
+		return "", nil, err
+	}
+	for i := range outSlices {
+		if outSlices[i].Snippet != "" {
+			outSlices[i].Snippet, err = cleanCredentialsFailClosed(cs, outSlices[i].Snippet)
+			if err != nil {
+				return "", nil, err
+			}
+		}
+	}
+	return scrubbedDiff, outSlices, nil
+}
+
+func uniqueRedactMarker(diffText string, slicesIn []PRDevMapSlice, snippetIdx []int) (string, error) {
+	var nonce [4]byte
+	for attempt := 0; attempt < 8; attempt++ {
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return "", fmt.Errorf("generate redaction boundary: %w", err)
+		}
+		marker := "\n---MANVI-REDACT-BOUNDARY-" + hex.EncodeToString(nonce[:]) + "---\n"
+		if strings.Contains(diffText, marker) {
+			continue
+		}
+		collided := false
+		for _, idx := range snippetIdx {
+			if strings.Contains(slicesIn[idx].Snippet, marker) {
+				collided = true
+				break
+			}
+		}
+		if !collided {
+			return marker, nil
+		}
+	}
+	return "", errors.New("failed to construct unique redaction boundary")
 }
 
 func gitChangedFiles(ctx context.Context, root, fromSHA, toSHA string) ([]string, error) {
@@ -800,7 +1013,7 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding) {
 	return strings.TrimSpace(parsed.Summary), out
 }
 
-func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, provider llm.Provider, comments []PRInlineComment) (*PRAutoFixResult, int, int) {
+func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, provider llm.Provider, comments []PRInlineComment, redactScrubber *redact.Scrubber, credScrubber interface{ Clean(string) string }) (*PRAutoFixResult, int, int) {
 	res := &PRAutoFixResult{Requested: true}
 	if params.AutoFix.IsFork {
 		res.SkippedReason = "fork pull requests are not eligible for auto-fix"
@@ -823,11 +1036,18 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		return res, 0, 0
 	}
 
-	// Read target file from checkout to provide focused context.
+	// Read a bounded line window centered on target.Line, rejecting binary files
+	// and enforcing a strict per-file byte ceiling.
 	fullPath := filepath.Join(root, filepath.FromSlash(target.Path))
-	fileBytes, err := os.ReadFile(fullPath)
+	fileSlice, startLine, endLine, err := readBoundedAutoFixSlice(fullPath, target.Line, maxPRReviewAutoFixFileBytes, defaultAutoFixWindowRadius)
 	if err != nil {
-		res.SkippedReason = fmt.Sprintf("unable to read target file: %v", err)
+		res.SkippedReason = scrubErrorSummary(credScrubber, fmt.Errorf("unable to read target file window: %w", err))
+		return res, 0, 0
+	}
+
+	scrubbedSlice, err := scrubDualLayer(ctx, fileSlice, redactScrubber, credScrubber)
+	if err != nil {
+		res.SkippedReason = scrubErrorSummary(credScrubber, fmt.Errorf("auto-fix blocked: %w", err))
 		return res, 0, 0
 	}
 
@@ -842,18 +1062,29 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		}
 	}
 
-	fixPrompt := fmt.Sprintf("Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n\nCurrent file:\n%s\n\nReturn ONLY the unified diff.",
-		target.Path, target.Path, target.Path, target.Line, target.Body, string(fileBytes))
+	rawFixPrompt := fmt.Sprintf("Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n\nCurrent file excerpt (lines %d-%d):\n%s\n\nReturn ONLY the unified diff.",
+		target.Path, target.Path, target.Path, target.Line, target.Body, startLine, endLine, scrubbedSlice)
+	fixPrompt, err := scrubDualLayer(ctx, rawFixPrompt, redactScrubber, credScrubber)
+	if err != nil {
+		res.SkippedReason = scrubErrorSummary(credScrubber, fmt.Errorf("auto-fix blocked: %w", err))
+		return res, 0, 0
+	}
+	autoFixSystem, err := cleanCredentialsFailClosed(credScrubber, "You generate minimal, surgical unified git diffs to fix verified code review findings. Output only valid unified diff text.")
+	if err != nil {
+		res.SkippedReason = scrubErrorSummary(credScrubber, fmt.Errorf("auto-fix blocked: %w", err))
+		return res, 0, 0
+	}
+
 	text, usage, err := invokeMeteredReview(ctx, provider, llm.Request{
 		Model:       model,
-		System:      "You generate minimal, surgical unified git diffs to fix verified code review findings. Output only valid unified diff text.",
+		System:      autoFixSystem,
 		Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: fixPrompt}}}},
 		MaxTokens:   defaultPRReviewMaxTokens,
 		NoToolCalls: true,
 		ServiceTier: tier,
 	})
 	if err != nil {
-		res.SkippedReason = fmt.Sprintf("auto-fix generation failed: %v", err)
+		res.SkippedReason = scrubErrorSummary(credScrubber, fmt.Errorf("auto-fix generation failed: %w", err))
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
@@ -866,13 +1097,13 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	// Create an isolated worktree to apply and deterministically verify the patch.
 	wtParent, err := os.MkdirTemp("", "manvi-autofix-wt-*")
 	if err != nil {
-		res.SkippedReason = fmt.Sprintf("create isolated worktree dir: %v", err)
+		res.SkippedReason = scrubErrorSummary(credScrubber, fmt.Errorf("create isolated worktree dir: %w", err))
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 	defer os.RemoveAll(wtParent)
 	wtDir := filepath.Join(wtParent, "wt")
 	if _, err := scanGit(ctx, root, "worktree", "add", "--detach", wtDir, params.HeadSHA); err != nil {
-		res.SkippedReason = fmt.Sprintf("create isolated worktree: %v", err)
+		res.SkippedReason = scrubErrorSummary(credScrubber, fmt.Errorf("create isolated worktree: %w", err))
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 	defer func() {
@@ -880,7 +1111,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}()
 
 	if err := applyGitPatch(ctx, wtDir, patchDiff); err != nil {
-		res.SkippedReason = fmt.Sprintf("candidate patch failed to apply cleanly: %v", err)
+		res.SkippedReason = scrubErrorSummary(credScrubber, fmt.Errorf("candidate patch failed to apply cleanly: %w", err))
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
@@ -901,8 +1132,8 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	// Re-run deterministic dcverify + devmap checks on the patched worktree.
 	verifySummary, verifyErr := m.verifyAutoFixWorktree(ctx, wtDir, changed)
 	if verifyErr != nil {
-		res.SkippedReason = fmt.Sprintf("candidate patch failed deterministic verification: %v", verifyErr)
-		res.VerifySummary = verifySummary
+		res.SkippedReason = scrubErrorSummary(credScrubber, fmt.Errorf("candidate patch failed deterministic verification: %w", verifyErr))
+		res.VerifySummary = scrubErrorSummary(credScrubber, errors.New(verifySummary))
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
@@ -912,6 +1143,149 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	res.CommitMessage = fmt.Sprintf("fix: address PR review finding in %s", target.Path)
 	res.VerifySummary = verifySummary
 	return res, usage.InputTokens, usage.OutputTokens
+}
+
+// readBoundedAutoFixSlice streams fullPath without loading the entire file into
+// memory, rejects binary files (NUL bytes), and returns a line window centered
+// on targetLine bounded by maxBytes.
+func readBoundedAutoFixSlice(fullPath string, targetLine, maxBytes, radius int) (string, int, int, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxPRReviewAutoFixFileBytes
+	}
+	if radius <= 0 {
+		radius = defaultAutoFixWindowRadius
+	}
+	if targetLine <= 0 {
+		targetLine = 1
+	}
+
+	f, err := os.Open(fullPath) //nolint:gosec // fullPath is validated inside canonical repo root
+	if err != nil {
+		return "", 0, 0, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if info.IsDir() {
+		return "", 0, 0, errors.New("target path is a directory")
+	}
+
+	// Reject binary files by inspecting up to the first 8 KiB for NUL bytes.
+	var probe [autoFixBinaryCheckBytes]byte
+	nProbe, probeErr := f.Read(probe[:])
+	if probeErr != nil && !errors.Is(probeErr, io.EOF) {
+		return "", 0, 0, probeErr
+	}
+	if bytes.IndexByte(probe[:nProbe], 0) >= 0 {
+		return "", 0, 0, errors.New("binary files are not eligible for auto-fix")
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", 0, 0, err
+	}
+
+	winStart := targetLine - radius
+	if winStart < 1 {
+		winStart = 1
+	}
+	winEnd := targetLine + radius
+
+	type numberedLine struct {
+		num  int
+		text string
+	}
+	reader := bufio.NewReaderSize(f, 16<<10)
+	var window []numberedLine
+	lineNum := 0
+	for {
+		lineBytes, readErr := readBoundedLine(reader, maxBytes+1)
+		if len(lineBytes) > 0 {
+			lineNum++
+			if bytes.IndexByte(lineBytes, 0) >= 0 {
+				return "", 0, 0, errors.New("binary files are not eligible for auto-fix")
+			}
+			if lineNum >= winStart && lineNum <= winEnd {
+				if len(lineBytes) > maxBytes {
+					lineBytes = lineBytes[:maxBytes]
+				}
+				window = append(window, numberedLine{num: lineNum, text: string(lineBytes)})
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return "", 0, 0, readErr
+		}
+		if lineNum >= winEnd {
+			break
+		}
+	}
+
+	if len(window) == 0 {
+		return "", 0, 0, nil
+	}
+
+	// Enforce the strict maxBytes ceiling by keeping lines closest to targetLine.
+	total := 0
+	for _, l := range window {
+		total += len(l.text)
+	}
+	lo, hi := 0, len(window)-1
+	for total > maxBytes && lo < hi {
+		distLo := targetLine - window[lo].num
+		if distLo < 0 {
+			distLo = -distLo
+		}
+		distHi := window[hi].num - targetLine
+		if distHi < 0 {
+			distHi = -distHi
+		}
+		if distLo >= distHi {
+			total -= len(window[lo].text)
+			lo++
+		} else {
+			total -= len(window[hi].text)
+			hi--
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(min(total, maxBytes))
+	for i := lo; i <= hi; i++ {
+		if b.Len()+len(window[i].text) > maxBytes {
+			rem := maxBytes - b.Len()
+			if rem > 0 {
+				b.WriteString(window[i].text[:rem])
+			}
+			break
+		}
+		b.WriteString(window[i].text)
+	}
+	return b.String(), window[lo].num, window[hi].num, nil
+}
+
+// readBoundedLine reads one line from r up to limit bytes, discarding any tail
+// bytes on the same line beyond limit so single huge lines cannot allocate
+// unbounded memory.
+func readBoundedLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var out []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(out) < limit {
+			take := len(frag)
+			if len(out)+take > limit {
+				take = limit - len(out)
+			}
+			out = append(out, frag[:take]...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return out, err
+	}
 }
 
 func (m *PRReviewModule) verifyAutoFixWorktree(ctx context.Context, wtDir string, changed []string) (string, error) {

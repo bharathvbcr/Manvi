@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -225,12 +226,24 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	defer func() { _ = devmapPool.Close() }()
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
+	prReviewScrubber := newArmedScrubber(nil)
+	redactBin := toolBinary("MANVI_REDACT_BINARY", "dcredact")
+	var prRedactScrubber *redact.Scrubber
+	if filepath.IsAbs(redactBin) {
+		prRedactScrubber = &redact.Scrubber{
+			Client:        redact.New(redactBin),
+			RequireBinary: true,
+		}
+	}
 	modules := []serve.Module{
 		serve.HarnessModule{Resolver: resolver},
 		&serve.PRReviewModule{
 			Deps: serve.PRReviewDeps{
-				VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-				Devmap:         forRoot,
+				VerifierBinary:     toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+				RedactBinary:       redactBin,
+				RedactScrubber:     prRedactScrubber,
+				CredentialScrubber: prReviewScrubber,
+				Devmap:             forRoot,
 			},
 		},
 	}
