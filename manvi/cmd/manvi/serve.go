@@ -85,15 +85,6 @@ SIGHUP and SIGPIPE do not end it, so a closed terminal or a closed stderr pipe
 leaves it running.
 `
 
-func init() {
-	_ = flags.DeclareRuntimeEnv(
-		"MANVI_BEDROCK_BATCH_BUCKET",
-		"MANVI_BEDROCK_BATCH_ROLE_ARN",
-		"MANVI_BEDROCK_BATCH_REGION",
-		"MANVI_BEDROCK_BATCH_STATE_DIR",
-	)
-}
-
 func servePRReviewBatchConfig() batchbedrock.Config {
 	return batchbedrock.Config{
 		Bucket:   strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_BUCKET")),
