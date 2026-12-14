@@ -321,7 +321,7 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 		sort.Strings(keys)
 		caveats = append(caveats, "index coverage gaps: "+strings.Join(keys, ", "))
 	}
-	if writerCaveat := writeImpactWritersCaveat(ctx, client, target); writerCaveat != "" {
+	if writerCaveat := writeImpactWritersCaveat(ctx, client, res.Index, target); writerCaveat != "" {
 		caveats = append(caveats, writerCaveat)
 	}
 	caveatSuffix := ""
@@ -365,8 +365,15 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 // for target and renders a concise advisory caveat when it succeeds. Any
 // failure (including older devmap binaries lacking the writers subcommand)
 // returns "" so writes and impact summaries are never blocked.
-func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target string) string {
+func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, status *devmap.Status, target string) string {
 	if ctx.Err() != nil {
+		return ""
+	}
+	if supported, known := devmapext.CapabilitySupported(status, devmapext.QueryWriters); known {
+		if !supported {
+			return ""
+		}
+	} else if cachedSupported, cached := devmapext.CachedSubcommandSupport(client, "writers"); cached && !cachedSupported {
 		return ""
 	}
 	q, err := devmapext.Validate(devmapext.Query{
@@ -383,25 +390,21 @@ func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target
 		return ""
 	}
 	var payload struct {
-		Writers         jsontext.Value `json:"writers"`
-		Writes          jsontext.Value `json:"writes"`
-		WriterCount     int            `json:"writer_count"`
-		Truncated       bool           `json:"truncated"`
-		WalkIncomplete  jsontext.Value `json:"walk_incomplete"`
-		UnrecordedSites jsontext.Value `json:"unrecorded_sites"`
+		Writers         []jsontext.Value `json:"writers"`
+		WriterCount     int              `json:"writer_count"`
+		Truncated       bool             `json:"truncated"`
+		WalkIncomplete  bool             `json:"walk_incomplete"`
+		UnrecordedSites int              `json:"unrecorded_sites"`
 	}
 	if err := json.Unmarshal(res.Data, &payload); err != nil {
 		return ""
 	}
 	writers := payload.WriterCount
-	if n := countJSONValueItems(payload.Writers); n > writers {
-		writers = n
+	if len(payload.Writers) > writers {
+		writers = len(payload.Writers)
 	}
-	if n := countJSONValueItems(payload.Writes); n > writers {
-		writers = n
-	}
-	unrecorded := countJSONValueItems(payload.UnrecordedSites)
-	partial := payload.Truncated || jsonValueTruthy(payload.WalkIncomplete)
+	unrecorded := payload.UnrecordedSites
+	partial := payload.Truncated || payload.WalkIncomplete
 
 	var parts []string
 	if writers > 0 {
@@ -421,41 +424,6 @@ func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target
 		msg += " (partial)"
 	}
 	return msg
-}
-
-func countJSONValueItems(raw jsontext.Value) int {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return 0
-	}
-	if strings.HasPrefix(trimmed, "[") {
-		var items []jsontext.Value
-		if err := json.Unmarshal(raw, &items); err == nil {
-			return len(items)
-		}
-		return 0
-	}
-	var n int
-	if err := json.Unmarshal(raw, &n); err == nil && n > 0 {
-		return n
-	}
-	return 0
-}
-
-func jsonValueTruthy(raw jsontext.Value) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return false
-	}
-	var b bool
-	if err := json.Unmarshal(raw, &b); err == nil {
-		return b
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return strings.TrimSpace(s) != ""
-	}
-	return false
 }
 
 func truncatedNote(truncated bool) string {

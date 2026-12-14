@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -410,18 +411,77 @@ func ValidateStatus(status *devmap.Status, kind string) error {
 	}
 	if raw, exists := status.Capabilities[kind]; exists {
 		if available, ok := raw.(bool); !ok || !available {
+			if kind == string(QueryAccess) || kind == string(QueryWriters) {
+				return fmt.Errorf("%w: devmap capability %q is disabled; this operation is unavailable", ErrSubcommandUnsupported, kind)
+			}
 			return fmt.Errorf("devmap capability %q is disabled; this operation is unavailable", kind)
 		}
 	}
 	return nil
 }
 
+type subcmdCacheKey struct {
+	binary string
+	subcmd string
+}
+
+var (
+	subcmdCacheMu sync.Mutex
+	subcmdCache   = map[subcmdCacheKey]bool{}
+)
+
+// binaryIdentity names the devmap executable by path, size, and modification
+// time so binary upgrades invalidate cached subcommand probes automatically.
+func binaryIdentity(binary string) string {
+	info, err := os.Stat(binary)
+	if err != nil {
+		return binary
+	}
+	return fmt.Sprintf("%s|%d|%d", binary, info.Size(), info.ModTime().UnixNano())
+}
+
+// CapabilitySupported reports whether status.Capabilities explicitly advertises
+// kind. known is false when the key is absent (older devmap binaries).
+func CapabilitySupported(status *devmap.Status, kind devmap.QueryKind) (supported, known bool) {
+	if status == nil || status.Capabilities == nil {
+		return false, false
+	}
+	raw, exists := status.Capabilities[string(kind)]
+	if !exists {
+		return false, false
+	}
+	available, ok := raw.(bool)
+	return ok && available, true
+}
+
+// CachedSubcommandSupport returns a cached fallback probe result for
+// (client.Binary, subcmd), keyed by binary identity (path, size, mtime).
+func CachedSubcommandSupport(client *devmap.Client, subcmd string) (supported, ok bool) {
+	if client == nil || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(subcmd) == "" {
+		return false, false
+	}
+	key := subcmdCacheKey{binary: binaryIdentity(client.Binary), subcmd: subcmd}
+	subcmdCacheMu.Lock()
+	supported, ok = subcmdCache[key]
+	subcmdCacheMu.Unlock()
+	return supported, ok
+}
+
 // SupportsSubcommand probes whether client.Binary supports subcmd by running
-// `<devmap> <subcmd> --help` with bounded output and timeout.
+// `<devmap> <subcmd> --help` with bounded output and timeout, caching definitive
+// results per binary identity (path, size, and modification time).
 func SupportsSubcommand(ctx context.Context, client *devmap.Client, subcmd string) bool {
 	if client == nil || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(subcmd) == "" {
 		return false
 	}
+	key := subcmdCacheKey{binary: binaryIdentity(client.Binary), subcmd: subcmd}
+	subcmdCacheMu.Lock()
+	if cached, ok := subcmdCache[key]; ok {
+		subcmdCacheMu.Unlock()
+		return cached
+	}
+	subcmdCacheMu.Unlock()
+
 	timeout := DefaultProbeTimeout
 	if client.Timeout > 0 && client.Timeout < timeout {
 		timeout = client.Timeout
@@ -447,13 +507,14 @@ func SupportsSubcommand(ctx context.Context, client *devmap.Client, subcmd strin
 		}
 		return err
 	})
-	if timedOut {
+	if timedOut || ctx.Err() != nil {
 		return false
 	}
-	if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
-		return false
-	}
-	return true
+	supported := runErr == nil || errors.Is(runErr, exec.ErrWaitDelay)
+	subcmdCacheMu.Lock()
+	subcmdCache[key] = supported
+	subcmdCacheMu.Unlock()
+	return supported
 }
 
 func isUnsupportedSubcommandDetail(detail string) bool {
@@ -479,7 +540,11 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 		return devmap.AdvancedResult{}, fmt.Errorf("unsupported extended devmap kind %q", q.Kind)
 	}
 	if q.Kind == QueryAccess || q.Kind == QueryWriters {
-		if !SupportsSubcommand(ctx, client, args[0]) {
+		if supported, known := CapabilitySupported(status, q.Kind); known {
+			if !supported {
+				return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
+			}
+		} else if !SupportsSubcommand(ctx, client, args[0]) {
 			// A cancelled or expired call never learned whether the
 			// subcommand exists; report that, not "unsupported".
 			if err := ctx.Err(); err != nil {

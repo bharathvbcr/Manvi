@@ -213,6 +213,11 @@ func TestLiveDevmapBuildManifestStatusAndStackedSeed(t *testing.T) {
 	if status == nil || status.HostContractVersion <= 0 || !status.QueryReady || !status.IsFresh {
 		t.Fatalf("unexpected status: %+v", status)
 	}
+	for _, capKey := range []string{"access", "writers"} {
+		if status.Capabilities[capKey] != true {
+			t.Fatalf("status.Capabilities[%q] = %v, want true (capabilities=%+v)", capKey, status.Capabilities[capKey], status.Capabilities)
+		}
+	}
 
 	// Verify explicit manifest command writes valid repo_map.json and code_graph.json.
 	outDir := t.TempDir()
@@ -301,7 +306,7 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 		{"core_affected", map[string]any{"kind": "affected", "targets": []string{"pkg/calc.go"}, "depth": 3, "budget": 3000}},
 		{"core_ask_evidence", map[string]any{"kind": "ask_evidence", "query": "how does ComputeAnswer compute its value", "budget": 3000}},
 
-		// 9 extended subcommands
+		// 11 extended subcommands
 		{"ext_blast", map[string]any{"kind": "blast", "since": "HEAD~1", "depth": 2}},
 		{"ext_suspects", map[string]any{"kind": "suspects", "query": "ComputeAnswer", "since": "HEAD~1", "depth": 2}},
 		{"ext_skeleton", map[string]any{"kind": "skeleton", "file": "pkg/lib.rs", "budget": 2000}},
@@ -317,6 +322,32 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 			"budget":         2000,
 			"min_confidence": 0.5,
 		}},
+		{"ext_access", map[string]any{"kind": "access", "query": "ComputeBase", "depth": 2, "budget": 2000, "limit": 25}},
+		{"ext_writers", map[string]any{"kind": "writers", "query": "ComputeBase", "depth": 2, "budget": 2000, "limit": 25}},
+	}
+
+	// Verify that every extended query kind declared in devcouncil_code_extended
+	// is exercised by this live contract suite.
+	var extSchema struct {
+		Properties struct {
+			Kind struct {
+				Enum []string `json:"enum"`
+			} `json:"kind"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(reg.codeExtendedTool().Schema.InputSchema, &extSchema); err != nil {
+		t.Fatalf("unmarshal codeExtendedTool schema: %v", err)
+	}
+	coveredKinds := map[string]bool{}
+	for _, tc := range cases {
+		if k, ok := tc.args["kind"].(string); ok {
+			coveredKinds[k] = true
+		}
+	}
+	for _, declared := range extSchema.Properties.Kind.Enum {
+		if !coveredKinds[declared] {
+			t.Fatalf("declared extended query kind %q is missing from TestLiveDevmapCoreAndExtendedCodeQueries", declared)
+		}
 	}
 
 	for _, tc := range cases {
@@ -413,6 +444,22 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 				}
 				if !foundComputeBase {
 					t.Fatalf("allowed preview missing compute_base symbol: %s", res.Text)
+				}
+			case "ext_access", "ext_writers":
+				if partial, _ := envelope["answer_is_partial"].(bool); partial {
+					t.Fatalf("live %s unexpectedly marked partial (fallback?): %s", tc.name, res.Text)
+				}
+				if len(res.Degraded) != 0 {
+					t.Fatalf("live %s unexpectedly degraded: %v", tc.name, res.Degraded)
+				}
+				ansMap, _ := answer.(map[string]any)
+				if ansMap["reason"] == "subcommand_unsupported" {
+					t.Fatalf("live %s returned unsupported fallback instead of executing: %s", tc.name, res.Text)
+				}
+				for _, field := range []string{"writers", "writer_count", "truncated", "walk_incomplete", "unrecorded_sites"} {
+					if _, ok := ansMap[field]; !ok {
+						t.Fatalf("live %s answer missing required field %q: %s", tc.name, field, res.Text)
+					}
 				}
 			}
 		})
