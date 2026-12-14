@@ -22,6 +22,7 @@ This document provides a complete reference for MANVI's command-line interface, 
 | **Native Tools List** | `manvi tools [--json]` | List all 58 native tools (57 in a repository with no skills) with a read/write class and a one-sentence description. `--json` prints the same list as one JSON array of `{"name": string, "class": "read"\|"write", "description": string}` objects, in the table's order, and exits 0. Any other argument is refused with exit 1. |
 | **Direct Tool Execution** | `manvi tool NAME [--json ARGS]` | Execute a native tool directly over the same dispatch path an agent takes. |
 | **Provider Detection** | `manvi providers` | List supported LLM providers and detect present API keys/credentials in environment. |
+| **Anthropic Account Selector** | `manvi account <which\|list\|doctor\|exec>` | Select an Anthropic account from `~/.anthropic-accounts`, verify Keychain credentials, or exec a command with its Keychain key (also available via the `anthropic-account` Unix symlink). |
 | **Sub-agent Roles** | `manvi agents` | Show each sub-agent role, the tier it runs on, and the model that tier resolves to for the default provider (role → tier → model). |
 | **Hosted Spend** | `manvi budget` | Show hosted provider spend (settled, retained, in flight, daily, per-run, and per-provider totals) against `MANVI_BUDGET_DAILY_USD`, `MANVI_BUDGET_RUN_USD`, and `MANVI_ANTHROPIC_BUDGET_USD`. With any spend cap set, every hosted request (`anthropic`, `gemini`, `xai`) from any project or session draws on one shared ledger, local models remain explicitly zero-cost, and a request whose worst-case cost would pass an active cap is refused before it is sent. The ledger defaults to `<user config dir>/manvi/budget/anthropic.json`; set `MANVI_BUDGET_LEDGER` (or legacy `MANVI_ANTHROPIC_BUDGET_LEDGER`) to an absolute path to move it. Managed Claude agents started by `manvi serve` never inherit `ANTHROPIC_API_KEY`, cap or no cap (see [Child processes](#child-processes)), so spend they could make on it never bypasses the ledger. `manvi budget reconcile` moves attempts left in flight by an exited process into retained spend (still counted against the limit); every reservation does the same before it is admitted. |
 | **Tier Profile** | `manvi tiers` | Print the model and effort each tier runs at — `advisor`, `main`, `heavy`, `lite`, `basic` — the setting and layer each value came from, and the effort ceiling each tier inherits. Runs the same check a session runs at startup, prints the table either way, and exits 1 on a profile a session would refuse. See [Tier profile](#tier-profile). |
@@ -198,7 +199,7 @@ held in the harness's credential store ahead of the environment outranks all of 
 
 | Variable | Provider | Notes |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | `anthropic` | On macOS, when no Anthropic key is in the environment and `~/.anthropic-accounts` exists, manvi reads the key `anthropic-account` keeps in the Keychain (`anthropic-api-key-<name>`) for the account `anthropic-account exec` would choose from the working directory: `ANTHROPIC_ACCOUNT`, then a `.anthropic-account` marker, then the registry's first line; the second listed account is the fallback organisation. The workspace is that account's registry line, never `ANTHROPIC_WORKSPACE_ID`. The key is not sent when `ANTHROPIC_BASE_URL` is set, and a read that takes over 10 s (a locked Keychain) fails. `providers` and `doctor` check the item's presence without reading it. A key in the environment always wins. `MANVI_KEYCHAIN=off` turns the Keychain read off. |
+| `ANTHROPIC_API_KEY` | `anthropic` | On macOS, when no Anthropic key is in the environment and `~/.anthropic-accounts` exists, manvi reads the key `manvi account` (also available via the `anthropic-account` symlink) keeps in the Keychain (`anthropic-api-key-<name>`) for the account `manvi account exec` would choose from the working directory: `ANTHROPIC_ACCOUNT`, then a `.anthropic-account` marker, then the registry's first line; the second listed account is the fallback organisation. The workspace is that account's registry line, never `ANTHROPIC_WORKSPACE_ID`. The key is not sent when `ANTHROPIC_BASE_URL` is set, and a read that takes over 10 s (a locked Keychain) fails. `providers` and `doctor` check the item's presence without reading it. A key in the environment always wins. `MANVI_KEYCHAIN=off` turns the Keychain read off. |
 | `XAI_API_KEY`, `GROK_API_KEY` | `xai` | In that order. |
 | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `gemini` | In that order. A Google Cloud console API key; the same `x-goog-api-key` header either way. |
 | `LOCAL_API_KEY`, `OPENAI_API_KEY` | `local` | Optional: a local server that checks no key needs none. `OPENAI_API_KEY` is honoured only for a base URL on this machine, so a key set for another vendor's service is never sent to an arbitrary host. |
@@ -340,7 +341,7 @@ host that will not put the key in the environment at all uses credential fd v1:
 one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) on an inherited
 pipe descriptor named by `MANVI_CREDENTIAL_FD`; Manvi reads it once at start,
 keeps it in memory only, and exits non-zero without echoing it if it is malformed.
-`anthropic-account exec --no-fallback --credential-fd -- manvi ...` does this.
+`manvi account exec --no-fallback --credential-fd -- manvi ...` (or the `anthropic-account` symlink) does this.
 `manvi/childenv` owns the rule, and `TestNoChildInheritsThisProcessEnvironment`
 fails on any production spawn site that does not assign an environment, or that
 reads `os.Environ()` outside that package.
@@ -743,7 +744,7 @@ or by listing it in MANVI_MCP_TRUST. Read the command above before you do: autho
 <!-- BEGIN GENERATED: repo-auto-preparation -->
 Commands that keep state prepare the repository in which they run, so there is no separate init step: the bare `manvi` face, `tui`, `lease list|acquire|release`, `allow`, `tool`, `watch`, `run`, `reflect`, `map build|rebuild`, and `acp`.
 
-Every other command leaves the working tree exactly as it found it: `doctor`, `gusset-check`, `flags`, `check`, `tools`, `providers`, `agents`, `budget`, `tiers`, `local`, `use`/`global`, `pull`, `push`, `issues`, `map status`, `probe`, `serve`, `logo`, `logs`, `version`, `help`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
+Every other command leaves the working tree exactly as it found it: `doctor`, `gusset-check`, `flags`, `check`, `tools`, `providers`, `account`, `agents`, `budget`, `tiers`, `local`, `use`/`global`, `pull`, `push`, `issues`, `map status`, `probe`, `serve`, `logo`, `logs`, `version`, `help`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
 <!-- END GENERATED: repo-auto-preparation -->
 
 | Step | Behavior |

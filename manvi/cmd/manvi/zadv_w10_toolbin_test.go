@@ -190,6 +190,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"serve/pr.go":                     "same resolution and absolute-path requirement as devcouncil/pr_tools.go, for the pr.* serve operations",
 		"serve/verify_checks.go":          "LookPath of the configured VerifierBinary",
 		"cmd/anthropic-account/main.go":   "lookPath injection for the account tool",
+		"anthropicaccount/cli.go":         "lookPath injection for manvi account exec and anthropic-account alias",
 		"internal/contract/env.go":        "comment",
 		"sandbox/netns_bridge.go":         "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",
 		"ui/tui/trustedtool.go":           "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
