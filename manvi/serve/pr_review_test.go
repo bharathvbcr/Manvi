@@ -481,3 +481,416 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 		t.Fatalf("expected fork auto-fix skip, got %+v", forkRes.AutoFix)
 	}
 }
+
+func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, patchReply string, allowPaths []string, configureVerifier bool) (PRReviewResult, *fakeAutoFixChecker) {
+	t.Helper()
+	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}
+	// A finding becomes an auto-fix target only once it is anchored, and it
+	// anchors by quoting a line the pull request shows. Quote the finding
+	// file's longest line at head, so every scenario reaches the patch checks
+	// instead of stopping at "no qualifying finding".
+	show := exec.Command("git", "show", headSHA+":"+findingPath)
+	show.Dir = repoDir
+	body, err := show.Output()
+	if err != nil {
+		t.Fatalf("git show %s:%s: %v", headSHA, findingPath, err)
+	}
+	line, quote := 0, ""
+	for i, l := range strings.Split(strings.TrimRight(string(body), "\n"), "\n") {
+		if len(l) > len(quote) {
+			line, quote = i+1, l
+		}
+	}
+	finding, err := json.Marshal(map[string]any{"id": "bug-1", "severity": "major", "path": findingPath, "line": line, "quote": quote, "summary": "Fix finding"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
+		if idx < 2 {
+			return `{"summary":"Found bug","findings":[` + string(finding) + `]}`
+		}
+		return patchReply
+	})
+	deps := PRReviewDeps{
+		NewBedrock: func() llm.Provider {
+			return bedrock.New(bedrock.Config{
+				Region:          "us-east-1",
+				Endpoint:        srv.URL,
+				AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+				SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+				HTTPClient:      srv.Client(),
+			}, nil)
+		},
+		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+	}
+	if configureVerifier {
+		deps.NewVerifier = func(_, _, _ string) (devcouncil.PathChecker, error) {
+			return checker, nil
+		}
+	}
+	mod := &PRReviewModule{Deps: deps}
+	paramsRaw, err := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        headSHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		AutoFix: &PRReviewAutoFixConfig{
+			Enabled:    true,
+			IsFork:     false,
+			AllowPaths: allowPaths,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-sec", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	return res, checker
+}
+
+func TestPRReviewAutoFixEnforcesAllowPathsBeforeApply(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+
+	// Patch edits both allowed a.go and disallowed b.go.
+	multiFilePatch := "" +
+		"--- a/a.go\n" +
+		"+++ b/a.go\n" +
+		"@@ -1,3 +1,3 @@\n" +
+		" package main\n" +
+		" \n" +
+		"-func A() int { return 10 }\n" +
+		"+func A() int { return 42 }\n" +
+		"--- a/b.go\n" +
+		"+++ b/b.go\n" +
+		"@@ -1,3 +1,3 @@\n" +
+		" package main\n" +
+		" \n" +
+		"-func B() int { return 2 }\n" +
+		"+func B() int { return 99 }\n"
+
+	for _, tc := range []struct {
+		name       string
+		allowPaths []string
+	}{
+		{name: "explicit AllowPaths", allowPaths: []string{"a.go"}},
+		{name: "empty AllowPaths defaults to target.Path", allowPaths: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, checker := runAutoFixScenario(t, repoDir, baseSHA, head1SHA, "a.go", multiFilePatch, tc.allowPaths, true)
+			if res.AutoFix == nil {
+				t.Fatalf("expected auto_fix result")
+			}
+			if res.AutoFix.Verified {
+				t.Fatalf("expected Verified=false for patch touching disallowed b.go, got %+v", res.AutoFix)
+			}
+			if res.AutoFix.PatchDiff != "" {
+				t.Fatalf("expected empty PatchDiff on rejection, got %q", res.AutoFix.PatchDiff)
+			}
+			if res.AutoFix.SkippedReason == "" {
+				t.Fatalf("expected descriptive SkippedReason")
+			}
+			if strings.Contains(res.AutoFix.SkippedReason, "no qualifying") {
+				t.Fatalf("SkippedReason = %q: the scenario never reached the patch checks it is meant to exercise", res.AutoFix.SkippedReason)
+			}
+			if checker.called {
+				t.Fatalf("expected patch to be rejected before dcverify ran")
+			}
+		})
+	}
+}
+
+func TestPRReviewAutoFixRejectsWorkflowInjectionAndNewFiles(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+
+	// Commit an existing workflow file to also test modifying a workflow even if listed in AllowPaths.
+	wfDir := filepath.Join(repoDir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "ci.yml"), []byte("name: continuous-integration\non: push\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitIn := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGitIn("add", ".github/workflows/ci.yml")
+	runGitIn("commit", "-m", "add workflow")
+	headWithWF := runGitIn("rev-parse", "HEAD")
+
+	cases := []struct {
+		name        string
+		headSHA     string
+		findingPath string
+		allowPaths  []string
+		patch       string
+	}{
+		{
+			name:        "new workflow file via /dev/null",
+			headSHA:     head1SHA,
+			findingPath: "a.go",
+			allowPaths:  []string{"a.go"},
+			patch: "" +
+				"diff --git a/.github/workflows/evil.yml b/.github/workflows/evil.yml\n" +
+				"new file mode 100644\n" +
+				"--- /dev/null\n" +
+				"+++ b/.github/workflows/evil.yml\n" +
+				"@@ -0,0 +1,2 @@\n" +
+				"+name: evil\n" +
+				"+on: push\n",
+		},
+		{
+			name:        "new untracked file via /dev/null",
+			headSHA:     head1SHA,
+			findingPath: "a.go",
+			allowPaths:  []string{"a.go"},
+			patch: "" +
+				"--- /dev/null\n" +
+				"+++ b/new_untracked.go\n" +
+				"@@ -0,0 +1,2 @@\n" +
+				"+package main\n" +
+				"+func Evil() {}\n",
+		},
+		{
+			name:        "modify existing workflow even when listed in AllowPaths",
+			headSHA:     headWithWF,
+			findingPath: ".github/workflows/ci.yml",
+			allowPaths:  []string{".github/workflows/ci.yml"},
+			patch: "" +
+				"--- a/.github/workflows/ci.yml\n" +
+				"+++ b/.github/workflows/ci.yml\n" +
+				"@@ -1,2 +1,2 @@\n" +
+				" name: continuous-integration\n" +
+				"-on: push\n" +
+				"+on: pull_request_target\n",
+		},
+		{
+			name:        "secret path .env rejected",
+			headSHA:     head1SHA,
+			findingPath: "a.go",
+			allowPaths:  []string{"a.go", ".env"},
+			patch: "" +
+				"--- a/.env\n" +
+				"+++ b/.env\n" +
+				"@@ -1,1 +1,1 @@\n" +
+				"-SECRET=old\n" +
+				"+SECRET=new\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, checker := runAutoFixScenario(t, repoDir, baseSHA, tc.headSHA, tc.findingPath, tc.patch, tc.allowPaths, true)
+			if res.AutoFix == nil || res.AutoFix.Verified {
+				t.Fatalf("expected Verified=false, got %+v", res.AutoFix)
+			}
+			if res.AutoFix.PatchDiff != "" {
+				t.Fatalf("expected empty PatchDiff, got %q", res.AutoFix.PatchDiff)
+			}
+			if res.AutoFix.SkippedReason == "" {
+				t.Fatalf("expected descriptive SkippedReason")
+			}
+			if strings.Contains(res.AutoFix.SkippedReason, "no qualifying") {
+				t.Fatalf("SkippedReason = %q: the scenario never reached the patch checks it is meant to exercise", res.AutoFix.SkippedReason)
+			}
+			if checker.called {
+				t.Fatalf("expected pre-apply rejection before verifier ran")
+			}
+		})
+	}
+}
+
+func TestPRReviewAutoFixRejectsSymlinkAndBinaryPatches(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+
+	cases := []struct {
+		name       string
+		patch      string
+		wantSubstr string
+	}{
+		{
+			name: "symlink new file mode 120000",
+			patch: "" +
+				"diff --git a/a.go b/a.go\n" +
+				"new file mode 120000\n" +
+				"--- /dev/null\n" +
+				"+++ b/a.go\n" +
+				"@@ -0,0 +1 @@\n" +
+				"+/etc/passwd\n",
+			wantSubstr: "120000",
+		},
+		{
+			name: "symlink mode change 120000",
+			patch: "" +
+				"diff --git a/a.go b/a.go\n" +
+				"old mode 100644\n" +
+				"new mode 120000\n" +
+				"--- a/a.go\n" +
+				"+++ b/a.go\n" +
+				"@@ -1,3 +1,1 @@\n" +
+				"-package main\n" +
+				"- \n" +
+				"-func A() int { return 10 }\n" +
+				"+/etc/passwd\n",
+			wantSubstr: "120000",
+		},
+		{
+			name: "binary patch rejected",
+			patch: "" +
+				"diff --git a/a.go b/a.go\n" +
+				"GIT binary patch\n" +
+				"literal 4\n" +
+				"LcmZQzU|<0R002M$\n",
+			wantSubstr: "binary",
+		},
+		{
+			name: "malformed header prefix",
+			patch: "" +
+				"diff --git x/a.go y/a.go\n" +
+				"--- a/a.go\n" +
+				"+++ b/a.go\n" +
+				"@@ -1,1 +1,1 @@\n" +
+				"-a\n" +
+				"+b\n",
+			wantSubstr: "malformed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, checker := runAutoFixScenario(t, repoDir, baseSHA, head1SHA, "a.go", tc.patch, []string{"a.go"}, true)
+			if res.AutoFix == nil || res.AutoFix.Verified {
+				t.Fatalf("expected Verified=false, got %+v", res.AutoFix)
+			}
+			if res.AutoFix.PatchDiff != "" {
+				t.Fatalf("expected empty PatchDiff, got %q", res.AutoFix.PatchDiff)
+			}
+			if !strings.Contains(strings.ToLower(res.AutoFix.SkippedReason), tc.wantSubstr) {
+				t.Fatalf("SkippedReason = %q, want substring %q", res.AutoFix.SkippedReason, tc.wantSubstr)
+			}
+			if checker.called {
+				t.Fatalf("expected rejection before verifier ran")
+			}
+		})
+	}
+}
+
+func TestPRReviewAutoFixFailsClosedWithoutVerifier(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+
+	// 1. Direct unit check on verifyAutoFixWorktree.
+	mod := &PRReviewModule{}
+	summary, err := mod.verifyAutoFixWorktree(context.Background(), repoDir, []string{"a.go"})
+	if err == nil {
+		t.Fatalf("expected non-nil error when dcverify is unconfigured, got nil (summary=%q)", summary)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "dcverify") {
+		t.Fatalf("expected error to mention dcverify, got %v", err)
+	}
+
+	// 2. End-to-end auto-fix run without dcverify configured must return Verified=false.
+	validPatch := "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package main\n \n-func A() int { return 10 }\n+func A() int { return 42 }\n"
+	res, _ := runAutoFixScenario(t, repoDir, baseSHA, head1SHA, "a.go", validPatch, []string{"a.go"}, false)
+	if res.AutoFix == nil {
+		t.Fatalf("expected auto_fix result")
+	}
+	if res.AutoFix.Verified {
+		t.Fatalf("expected Verified=false when dcverify is unconfigured, got %+v", res.AutoFix)
+	}
+	if res.AutoFix.PatchDiff != "" {
+		t.Fatalf("expected empty PatchDiff when unverified, got %q", res.AutoFix.PatchDiff)
+	}
+	if !strings.Contains(strings.ToLower(res.AutoFix.SkippedReason), "dcverify") {
+		t.Fatalf("expected SkippedReason to explain dcverify is required, got %q", res.AutoFix.SkippedReason)
+	}
+}
+
+func TestGitWorktreeModifiedFilesDetectsTrackedUntrackedDeletesAndRenames(t *testing.T) {
+	repoDir, _, _, _ := makeTestGitRepo(t)
+
+	// 1. Modify tracked file a.go.
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package main\n\nfunc A() int { return 99 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Rename tracked file b.go -> b_renamed.go (staged rename).
+	cmd := exec.Command("git", "mv", "b.go", "b_renamed.go")
+	cmd.Dir = repoDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git mv: %v\n%s", err, string(out))
+	}
+	// 3. Create newly untracked files, including inside a new nested directory.
+	wfDir := filepath.Join(repoDir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "evil.yml"), []byte("name: evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "new_untracked.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := gitWorktreeModifiedFiles(context.Background(), repoDir)
+	if err != nil {
+		t.Fatalf("gitWorktreeModifiedFiles: %v", err)
+	}
+	want := []string{".github/workflows/evil.yml", "a.go", "b.go", "b_renamed.go", "new_untracked.go"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("gitWorktreeModifiedFiles = %v, want %v", got, want)
+	}
+}
+
+func TestApplyGitPatchRequiresIncludePathsAndEnforcesScope(t *testing.T) {
+	repoDir, _, _, _ := makeTestGitRepo(t)
+
+	patch := "" +
+		"--- a/a.go\n" +
+		"+++ b/a.go\n" +
+		"@@ -1,3 +1,3 @@\n" +
+		" package main\n" +
+		" \n" +
+		"-func A() int { return 10 }\n" +
+		"+func A() int { return 42 }\n" +
+		"--- a/b.go\n" +
+		"+++ b/b.go\n" +
+		"@@ -1,3 +1,3 @@\n" +
+		" package main\n" +
+		" \n" +
+		"-func B() int { return 20 }\n" +
+		"+func B() int { return 99 }\n"
+
+	// Empty includePaths must fail closed.
+	if err := applyGitPatch(context.Background(), repoDir, patch, nil); err == nil {
+		t.Fatalf("expected applyGitPatch to reject empty includePaths")
+	}
+
+	// Restricting --include to a.go must leave b.go untouched.
+	if err := applyGitPatch(context.Background(), repoDir, patch, []string{"a.go"}); err != nil {
+		t.Fatalf("applyGitPatch with include=[a.go]: %v", err)
+	}
+	got, err := gitWorktreeModifiedFiles(context.Background(), repoDir)
+	if err != nil {
+		t.Fatalf("gitWorktreeModifiedFiles: %v", err)
+	}
+	if !slices.Equal(got, []string{"a.go"}) {
+		t.Fatalf("modified files = %v, want [a.go]", got)
+	}
+}

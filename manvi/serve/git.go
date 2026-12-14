@@ -70,12 +70,31 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 }
 
 // applyGitPatch applies an untrusted unified diff, given on stdin, to the
-// worktree at wtDir. It carries the same two pins as runGit (core.hooksPath at
-// the null device, core.fsmonitor=false) and the built, allowlisted
-// environment, because the worktree is one the agent can write.
-func applyGitPatch(ctx context.Context, wtDir, patchDiff string) error {
-	// #nosec G204 -- the binary is the literal "git"; the patch is stdin data.
-	cmd := exec.CommandContext(ctx, "git", "--no-pager", "-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "apply", "--whitespace=nowarn", "-")
+// worktree at wtDir, restricted to includePaths via --include. It carries the
+// same two pins as runGit (core.hooksPath at the null device,
+// core.fsmonitor=false) and the built, allowlisted environment, because the
+// worktree is one the agent can write.
+func applyGitPatch(ctx context.Context, wtDir, patchDiff string, includePaths []string) error {
+	if len(includePaths) == 0 {
+		return fmt.Errorf("git apply: no approved include paths provided")
+	}
+	args := make([]string, 0, 8+len(includePaths))
+	args = append(args,
+		"--no-pager",
+		"-c", "core.hooksPath="+os.DevNull,
+		"-c", "core.fsmonitor=false",
+		"apply",
+		"--whitespace=nowarn",
+	)
+	for _, p := range includePaths {
+		if strings.TrimSpace(p) == "" {
+			return fmt.Errorf("git apply: empty include path")
+		}
+		args = append(args, "--include="+p)
+	}
+	args = append(args, "-")
+	// #nosec G204 -- the binary is the literal "git"; includePaths are pre-validated repo-relative paths and the patch is stdin data.
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = wtDir
 	cmd.Env = childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	cmd.Stdin = strings.NewReader(patchDiff)

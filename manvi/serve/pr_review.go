@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -1441,7 +1444,18 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
-	// Create an isolated worktree to apply and deterministically verify the patch.
+	parsedFiles, err := parseUnifiedDiff(patchDiff)
+	if err != nil {
+		res.SkippedReason = fmt.Sprintf("candidate patch rejected before apply: %v", err)
+		return res, usage.InputTokens, usage.OutputTokens
+	}
+
+	maxFiles := params.AutoFix.MaxFiles
+	if maxFiles <= 0 {
+		maxFiles = 3
+	}
+
+	// Create an isolated worktree to validate, apply, and deterministically verify the patch.
 	wtParent, err := os.MkdirTemp("", "manvi-autofix-wt-*")
 	if err != nil {
 		res.SkippedReason = fmt.Sprintf("create isolated worktree dir: %v", err)
@@ -1457,22 +1471,30 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		_, _ = scanGit(context.Background(), root, "worktree", "remove", "--force", wtDir)
 	}()
 
-	if err := applyGitPatch(ctx, wtDir, patchDiff); err != nil {
+	policyTask := synthesizeAutoFixTask(params, target.Path)
+	approvedPaths, err := validateAutoFixDiffFiles(wtDir, parsedFiles, policyTask, params.AutoFix.AllowPaths, target.Path, maxFiles)
+	if err != nil {
+		res.SkippedReason = fmt.Sprintf("candidate patch rejected by policy gate: %v", err)
+		return res, usage.InputTokens, usage.OutputTokens
+	}
+
+	if err := applyGitPatch(ctx, wtDir, patchDiff, approvedPaths); err != nil {
 		res.SkippedReason = fmt.Sprintf("candidate patch failed to apply cleanly: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
-	changed, err := gitWorktreeModifiedFiles(ctx, wtDir)
-	if err != nil || len(changed) == 0 {
+	wtChanges, err := gitWorktreeStatus(ctx, wtDir)
+	if err != nil {
+		res.SkippedReason = fmt.Sprintf("inspect worktree status: %v", err)
+		return res, usage.InputTokens, usage.OutputTokens
+	}
+	if len(wtChanges) == 0 {
 		res.SkippedReason = "candidate patch made no file changes"
 		return res, usage.InputTokens, usage.OutputTokens
 	}
-	maxFiles := params.AutoFix.MaxFiles
-	if maxFiles <= 0 {
-		maxFiles = 3
-	}
-	if len(changed) > maxFiles {
-		res.SkippedReason = fmt.Sprintf("candidate patch modified %d files (max %d)", len(changed), maxFiles)
+	changed, err := validateAutoFixWorktreeChanges(wtDir, wtChanges, policyTask, params.AutoFix.AllowPaths, target.Path, maxFiles)
+	if err != nil {
+		res.SkippedReason = fmt.Sprintf("candidate patch rejected after worktree audit: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
@@ -1494,42 +1516,629 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 
 func (m *PRReviewModule) verifyAutoFixWorktree(ctx context.Context, wtDir string, changed []string) (string, error) {
 	var notes []string
-	// 1. Deterministic dcverify path-scoped rigor checks.
-	if m.Deps.NewVerifier != nil || strings.TrimSpace(m.Deps.VerifierBinary) != "" {
-		newVerifier := m.Deps.NewVerifier
-		if newVerifier == nil {
-			newVerifier = func(root, bin, cov string) (devcouncil.PathChecker, error) {
-				return devcouncil.NewPathVerifier(root, bin, cov)
-			}
-		}
-		checker, err := newVerifier(wtDir, m.Deps.VerifierBinary, "")
-		if err != nil {
-			return "", fmt.Errorf("init dcverify: %w", err)
-		}
-		res := devcouncil.VerifyPresent(ctx, checker, changed, "", devcouncil.Baseline{})
-		if res.Verdict != devcouncil.VerdictPassed {
-			return fmt.Sprintf("dcverify verdict=%s", res.Verdict), fmt.Errorf("dcverify verdict %s", res.Verdict)
-		}
-		notes = append(notes, "dcverify:passed")
-	} else {
-		// Nothing has checked the patch. Reporting it verified would make an
-		// unexamined patch look like one that passed.
+	// Deterministic dcverify path-scoped rigor checks. Nothing else checks the
+	// patch, so with no verifier configured it is not verified: reporting it
+	// so would make an unexamined patch look like one that passed.
+	if m.Deps.NewVerifier == nil && strings.TrimSpace(m.Deps.VerifierBinary) == "" {
 		return "dcverify:not_configured", errors.New("no dcverify is configured, so nothing checked the patch")
 	}
+	newVerifier := m.Deps.NewVerifier
+	if newVerifier == nil {
+		newVerifier = func(root, bin, cov string) (devcouncil.PathChecker, error) {
+			return devcouncil.NewPathVerifier(root, bin, cov)
+		}
+	}
+	checker, err := newVerifier(wtDir, m.Deps.VerifierBinary, "")
+	if err != nil {
+		return "", fmt.Errorf("init dcverify: %w", err)
+	}
+	if checker == nil {
+		return "", errors.New("init dcverify: verifier constructor returned nil checker")
+	}
+	res := devcouncil.VerifyPresent(ctx, checker, changed, "", devcouncil.Baseline{})
+	if res.Verdict != devcouncil.VerdictPassed {
+		return fmt.Sprintf("dcverify verdict=%s", res.Verdict), fmt.Errorf("dcverify verdict %s", res.Verdict)
+	}
+	notes = append(notes, "dcverify:passed")
 	return strings.Join(notes, ", "), nil
 }
 
-func gitWorktreeModifiedFiles(ctx context.Context, wtDir string) ([]string, error) {
-	out, err := scanGit(ctx, wtDir, "diff", "--name-only")
+type worktreeChange struct {
+	Path      string
+	Op        dc.Operation
+	Untracked bool
+}
+
+func gitWorktreeStatus(ctx context.Context, wtDir string) ([]worktreeChange, error) {
+	out, err := scanGit(ctx, wtDir, "status", "--porcelain=v1", "-z", "--untracked-files=all")
 	if err != nil {
 		return nil, err
 	}
-	var files []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		p := strings.TrimSpace(line)
-		if p != "" && checkPRReviewRepoPath(p) == nil {
-			files = append(files, p)
+	if len(out) == 0 {
+		return nil, nil
+	}
+	entries := bytes.Split(out, []byte{0})
+	var changes []worktreeChange
+	for i := 0; i < len(entries); i++ {
+		rec := entries[i]
+		if len(rec) == 0 {
+			continue
 		}
+		if len(rec) < 4 || rec[2] != ' ' {
+			return nil, fmt.Errorf("malformed git status record %q", string(rec))
+		}
+		x, y := rec[0], rec[1]
+		path := string(rec[3:])
+		switch {
+		case x == '?' && y == '?':
+			changes = append(changes, worktreeChange{Path: path, Op: dc.OpCreate, Untracked: true})
+		case x == 'R' || y == 'R' || x == 'C' || y == 'C':
+			// In porcelain=v1 -z, renames/copies emit XY <to>\0<from>\0.
+			if i+1 >= len(entries) || len(entries[i+1]) == 0 {
+				return nil, fmt.Errorf("malformed git status rename/copy record for %q", path)
+			}
+			fromPath := string(entries[i+1])
+			i++
+			changes = append(changes, worktreeChange{Path: path, Op: dc.OpCreate})
+			if x == 'R' || y == 'R' {
+				changes = append(changes, worktreeChange{Path: fromPath, Op: dc.OpDelete})
+			} else {
+				changes = append(changes, worktreeChange{Path: fromPath, Op: dc.OpModify})
+			}
+		case x == 'D' || y == 'D':
+			changes = append(changes, worktreeChange{Path: path, Op: dc.OpDelete})
+		case x == 'A' || y == 'A':
+			changes = append(changes, worktreeChange{Path: path, Op: dc.OpCreate})
+		default:
+			changes = append(changes, worktreeChange{Path: path, Op: dc.OpModify})
+		}
+	}
+	return changes, nil
+}
+
+func gitWorktreeModifiedFiles(ctx context.Context, wtDir string) ([]string, error) {
+	changes, err := gitWorktreeStatus(ctx, wtDir)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(changes))
+	files := make([]string, 0, len(changes))
+	for _, ch := range changes {
+		if ch.Path == "" {
+			continue
+		}
+		if _, ok := seen[ch.Path]; ok {
+			continue
+		}
+		seen[ch.Path] = struct{}{}
+		files = append(files, ch.Path)
+	}
+	slices.Sort(files)
+	return files, nil
+}
+
+type parsedDiffFile struct {
+	SourcePath string
+	DestPath   string
+	Mode       string
+	Op         dc.Operation
+	IsNewFile  bool
+	IsRename   bool
+	IsCopy     bool
+}
+
+func parseUnifiedDiff(patch string) ([]parsedDiffFile, error) {
+	normalized := strings.ReplaceAll(patch, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	var (
+		files              []parsedDiffFile
+		cur                *parsedDiffFile
+		inHunk             bool
+		oldRem, newRem     int
+		expectPlusPlusPlus bool
+		hasDiffHeader      bool
+		sawMinus, sawPlus  bool
+	)
+
+	flushCurrent := func() error {
+		if cur == nil {
+			return nil
+		}
+		if expectPlusPlusPlus {
+			return errors.New("malformed diff: --- header without matching +++ header")
+		}
+		if inHunk && (oldRem != 0 || newRem != 0) {
+			return errors.New("malformed diff: truncated hunk")
+		}
+		switch {
+		case cur.IsNewFile || cur.IsCopy:
+			cur.Op = dc.OpCreate
+		case cur.DestPath == "":
+			cur.Op = dc.OpDelete
+		default:
+			cur.Op = dc.OpModify
+		}
+		if cur.SourcePath == "" && cur.DestPath == "" {
+			return errors.New("malformed diff: file entry has no path")
+		}
+		files = append(files, *cur)
+		cur = nil
+		inHunk = false
+		oldRem, newRem = 0, 0
+		expectPlusPlusPlus = false
+		hasDiffHeader = false
+		sawMinus, sawPlus = false, false
+		return nil
+	}
+
+	for _, line := range lines {
+		if inHunk {
+			if oldRem == 0 && newRem == 0 {
+				if strings.HasPrefix(line, `\`) {
+					continue
+				}
+				inHunk = false
+			} else {
+				if strings.HasPrefix(line, `\`) {
+					continue
+				}
+				if line == "" {
+					if oldRem > 0 && newRem > 0 {
+						oldRem--
+						newRem--
+						continue
+					}
+					return nil, errors.New("malformed diff: unexpected blank line inside hunk")
+				}
+				switch line[0] {
+				case ' ':
+					if oldRem <= 0 || newRem <= 0 {
+						return nil, errors.New("malformed diff: extra context line inside hunk")
+					}
+					oldRem--
+					newRem--
+				case '-':
+					if oldRem <= 0 {
+						return nil, errors.New("malformed diff: extra deletion line inside hunk")
+					}
+					oldRem--
+				case '+':
+					if newRem <= 0 {
+						return nil, errors.New("malformed diff: extra addition line inside hunk")
+					}
+					newRem--
+				default:
+					return nil, fmt.Errorf("malformed diff: invalid hunk line prefix %q", string(line[0]))
+				}
+				continue
+			}
+		}
+
+		if expectPlusPlusPlus {
+			if !strings.HasPrefix(line, "+++ ") {
+				return nil, errors.New("malformed diff: expected +++ header after --- header")
+			}
+			dst, isDevNull, err := parseUnifiedHeaderPath(line[4:], "b/")
+			if err != nil {
+				return nil, err
+			}
+			if isDevNull {
+				if cur.IsNewFile {
+					return nil, errors.New("malformed diff: both --- and +++ are /dev/null")
+				}
+				cur.DestPath = ""
+			} else {
+				if cur.DestPath != "" && cur.DestPath != dst {
+					return nil, fmt.Errorf("malformed diff: +++ path %q does not match diff header %q", dst, cur.DestPath)
+				}
+				cur.DestPath = dst
+			}
+			expectPlusPlusPlus = false
+			sawPlus = true
+			continue
+		}
+
+		if line == "" {
+			continue
+		}
+
+		if line == "GIT binary patch" || strings.HasPrefix(line, "Binary files ") {
+			return nil, errors.New("binary patches are not permitted")
+		}
+
+		if strings.HasPrefix(line, "diff --git ") {
+			if err := flushCurrent(); err != nil {
+				return nil, err
+			}
+			src, dst, err := parseDiffGitHeader(line)
+			if err != nil {
+				return nil, err
+			}
+			cur = &parsedDiffFile{SourcePath: src, DestPath: dst}
+			hasDiffHeader = true
+			continue
+		}
+
+		if strings.HasPrefix(line, "--- ") {
+			if cur == nil || sawMinus || sawPlus {
+				if err := flushCurrent(); err != nil {
+					return nil, err
+				}
+				cur = &parsedDiffFile{}
+			}
+			src, isDevNull, err := parseUnifiedHeaderPath(line[4:], "a/")
+			if err != nil {
+				return nil, err
+			}
+			if isDevNull {
+				cur.IsNewFile = true
+				cur.SourcePath = ""
+			} else {
+				if cur.SourcePath != "" && cur.SourcePath != src {
+					return nil, fmt.Errorf("malformed diff: --- path %q does not match diff header %q", src, cur.SourcePath)
+				}
+				cur.SourcePath = src
+			}
+			sawMinus = true
+			expectPlusPlusPlus = true
+			continue
+		}
+
+		if strings.HasPrefix(line, "@@ ") {
+			if cur == nil || !sawPlus {
+				return nil, errors.New("malformed diff: hunk header without file headers")
+			}
+			oldCount, newCount, err := parseHunkHeader(line)
+			if err != nil {
+				return nil, err
+			}
+			inHunk = true
+			oldRem = oldCount
+			newRem = newCount
+			continue
+		}
+
+		if cur != nil && hasDiffHeader && !sawMinus {
+			switch {
+			case strings.HasPrefix(line, "new file mode "):
+				mode := strings.TrimSpace(strings.TrimPrefix(line, "new file mode "))
+				if err := validateDiffFileMode(mode); err != nil {
+					return nil, err
+				}
+				cur.IsNewFile = true
+				cur.Mode = mode
+				continue
+			case strings.HasPrefix(line, "deleted file mode "):
+				mode := strings.TrimSpace(strings.TrimPrefix(line, "deleted file mode "))
+				if err := validateDiffFileMode(mode); err != nil {
+					return nil, err
+				}
+				cur.DestPath = ""
+				cur.Mode = mode
+				continue
+			case strings.HasPrefix(line, "old mode "):
+				mode := strings.TrimSpace(strings.TrimPrefix(line, "old mode "))
+				if err := validateDiffFileMode(mode); err != nil {
+					return nil, err
+				}
+				cur.Mode = mode
+				continue
+			case strings.HasPrefix(line, "new mode "):
+				mode := strings.TrimSpace(strings.TrimPrefix(line, "new mode "))
+				if err := validateDiffFileMode(mode); err != nil {
+					return nil, err
+				}
+				cur.Mode = mode
+				continue
+			case strings.HasPrefix(line, "index "):
+				fields := strings.Fields(line)
+				if len(fields) >= 3 {
+					if err := validateDiffFileMode(fields[2]); err != nil {
+						return nil, err
+					}
+					cur.Mode = fields[2]
+				}
+				continue
+			case strings.HasPrefix(line, "rename from "):
+				p := strings.TrimPrefix(line, "rename from ")
+				if err := checkPRReviewRepoPath(p); err != nil {
+					return nil, fmt.Errorf("malformed diff rename source %q: %w", p, err)
+				}
+				if cur.SourcePath != "" && cur.SourcePath != p {
+					return nil, fmt.Errorf("malformed diff: rename from %q does not match header %q", p, cur.SourcePath)
+				}
+				cur.SourcePath = p
+				cur.IsRename = true
+				continue
+			case strings.HasPrefix(line, "rename to "):
+				p := strings.TrimPrefix(line, "rename to ")
+				if err := checkPRReviewRepoPath(p); err != nil {
+					return nil, fmt.Errorf("malformed diff rename destination %q: %w", p, err)
+				}
+				if cur.DestPath != "" && cur.DestPath != p {
+					return nil, fmt.Errorf("malformed diff: rename to %q does not match header %q", p, cur.DestPath)
+				}
+				cur.DestPath = p
+				cur.IsRename = true
+				continue
+			case strings.HasPrefix(line, "copy from "):
+				p := strings.TrimPrefix(line, "copy from ")
+				if err := checkPRReviewRepoPath(p); err != nil {
+					return nil, fmt.Errorf("malformed diff copy source %q: %w", p, err)
+				}
+				cur.SourcePath = p
+				cur.IsCopy = true
+				continue
+			case strings.HasPrefix(line, "copy to "):
+				p := strings.TrimPrefix(line, "copy to ")
+				if err := checkPRReviewRepoPath(p); err != nil {
+					return nil, fmt.Errorf("malformed diff copy destination %q: %w", p, err)
+				}
+				cur.DestPath = p
+				cur.IsCopy = true
+				continue
+			case strings.HasPrefix(line, "similarity index "), strings.HasPrefix(line, "dissimilarity index "):
+				continue
+			}
+		}
+
+		return nil, fmt.Errorf("malformed diff: unexpected line %q", truncateReviewText(line, 80))
+	}
+
+	if err := flushCurrent(); err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, errors.New("malformed diff: no file entries found")
+	}
+	return files, nil
+}
+
+func parseDiffGitHeader(line string) (string, string, error) {
+	rest := strings.TrimPrefix(line, "diff --git ")
+	if strings.ContainsRune(rest, '"') {
+		return "", "", errors.New("malformed diff: quoted paths are not permitted")
+	}
+	fields := strings.Fields(rest)
+	if len(fields) != 2 {
+		return "", "", fmt.Errorf("malformed diff --git header %q", truncateReviewText(line, 80))
+	}
+	if !strings.HasPrefix(fields[0], "a/") || !strings.HasPrefix(fields[1], "b/") {
+		return "", "", fmt.Errorf("malformed diff --git header %q: expected a/ and b/ prefixes", truncateReviewText(line, 80))
+	}
+	src := strings.TrimPrefix(fields[0], "a/")
+	dst := strings.TrimPrefix(fields[1], "b/")
+	if err := checkPRReviewRepoPath(src); err != nil {
+		return "", "", fmt.Errorf("invalid diff source path %q: %w", src, err)
+	}
+	if err := checkPRReviewRepoPath(dst); err != nil {
+		return "", "", fmt.Errorf("invalid diff destination path %q: %w", dst, err)
+	}
+	return src, dst, nil
+}
+
+func parseUnifiedHeaderPath(raw, prefix string) (path string, isDevNull bool, err error) {
+	if idx := strings.IndexByte(raw, '\t'); idx >= 0 {
+		raw = raw[:idx]
+	}
+	if raw == "/dev/null" {
+		return "", true, nil
+	}
+	if strings.HasPrefix(raw, `"`) {
+		return "", false, errors.New("malformed diff: quoted paths are not permitted")
+	}
+	if !strings.HasPrefix(raw, prefix) {
+		return "", false, fmt.Errorf("malformed diff path %q: expected %q prefix", truncateReviewText(raw, 80), prefix)
+	}
+	p := strings.TrimPrefix(raw, prefix)
+	if err := checkPRReviewRepoPath(p); err != nil {
+		return "", false, fmt.Errorf("invalid diff path %q: %w", p, err)
+	}
+	return p, false, nil
+}
+
+func parseHunkHeader(line string) (oldCount, newCount int, err error) {
+	if !strings.HasPrefix(line, "@@ ") {
+		return 0, 0, errors.New("malformed diff: invalid hunk header")
+	}
+	rest := line[3:]
+	end := strings.Index(rest, " @@")
+	if end < 0 {
+		return 0, 0, errors.New("malformed diff: unterminated hunk header")
+	}
+	fields := strings.Fields(rest[:end])
+	if len(fields) != 2 || !strings.HasPrefix(fields[0], "-") || !strings.HasPrefix(fields[1], "+") {
+		return 0, 0, fmt.Errorf("malformed diff: invalid hunk range %q", rest[:end])
+	}
+	oldCount, err = parseHunkRangeCount(fields[0][1:])
+	if err != nil {
+		return 0, 0, err
+	}
+	newCount, err = parseHunkRangeCount(fields[1][1:])
+	if err != nil {
+		return 0, 0, err
+	}
+	return oldCount, newCount, nil
+}
+
+func parseHunkRangeCount(spec string) (int, error) {
+	startStr, countStr, hasCount := strings.Cut(spec, ",")
+	if _, err := strconv.Atoi(startStr); err != nil {
+		return 0, fmt.Errorf("malformed diff: invalid hunk start %q", spec)
+	}
+	if !hasCount {
+		return 1, nil
+	}
+	n, err := strconv.Atoi(countStr)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("malformed diff: invalid hunk count %q", spec)
+	}
+	return n, nil
+}
+
+func validateDiffFileMode(mode string) error {
+	switch mode {
+	case "120000":
+		return errors.New("symlink mode 120000 is not permitted in auto-fix patches")
+	case "100644", "100755":
+		return nil
+	default:
+		return fmt.Errorf("unsupported file mode %q in auto-fix patch", mode)
+	}
+}
+
+func synthesizeAutoFixTask(params PRReviewParams, targetPath string) *dc.Task {
+	taskID := strings.TrimSpace(params.TaskID)
+	if taskID == "" {
+		taskID = "pr-review-autofix"
+	}
+	allowed := params.AutoFix.AllowPaths
+	if len(allowed) == 0 {
+		allowed = []string{targetPath}
+	}
+	planned := make([]dc.PlannedFile, 0, len(allowed))
+	for _, p := range allowed {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		planned = append(planned, dc.PlannedFile{
+			Path:          p,
+			AllowedChange: dc.ChangeModify,
+		})
+	}
+	return &dc.Task{
+		ID:           taskID,
+		Title:        "PR review auto-fix",
+		PlannedFiles: planned,
+		// Workflows are always forbidden for automated patches, even if a caller
+		// lists one in AllowPaths or a review finding targets one.
+		ForbiddenChanges: []string{".github/workflows/", ".github/workflows/*"},
+	}
+}
+
+func autoFixPathAllowed(path string, allowPaths []string, targetPath string) bool {
+	clean := dc.NormalizePlanPath(path)
+	if len(allowPaths) > 0 {
+		for _, allowed := range allowPaths {
+			if dc.NormalizePlanPath(allowed) == clean {
+				return true
+			}
+		}
+		return false
+	}
+	return dc.NormalizePlanPath(targetPath) == clean
+}
+
+func evaluateAutoFixPolicyPath(wtDir, path string, op dc.Operation, task *dc.Task) error {
+	if err := checkPRReviewRepoPath(path); err != nil {
+		return fmt.Errorf("invalid path %q: %w", path, err)
+	}
+	gate := policy.FileGate{
+		Root:           wtDir,
+		AllowNeighbors: false,
+		AllowSameDir:   false,
+		HardRules:      true,
+	}
+	decision := gate.EvaluateFileChange(path, task, op, false)
+	if decision.Blocked() {
+		return fmt.Errorf("policy denied %s on %q (%s): %s", op, path, decision.Rule, decision.Reason)
+	}
+	return nil
+}
+
+func validateAutoFixDiffFiles(wtDir string, parsed []parsedDiffFile, task *dc.Task, allowPaths []string, targetPath string, maxFiles int) ([]string, error) {
+	seen := make(map[string]struct{}, len(parsed))
+	approved := make([]string, 0, len(parsed))
+	for _, f := range parsed {
+		if f.Mode != "" {
+			if err := validateDiffFileMode(f.Mode); err != nil {
+				return nil, err
+			}
+		}
+		if f.IsNewFile || f.IsCopy || f.Op == dc.OpCreate {
+			target := f.DestPath
+			if target == "" {
+				target = f.SourcePath
+			}
+			// Run policy gate first so restricted/secret/workflow reasons surface cleanly.
+			if target != "" {
+				if err := evaluateAutoFixPolicyPath(wtDir, target, dc.OpCreate, task); err != nil {
+					return nil, err
+				}
+			}
+			return nil, fmt.Errorf("new-file hunk for %q is not permitted in auto-fix patches", target)
+		}
+		if f.IsRename || (f.SourcePath != "" && f.DestPath != "" && f.SourcePath != f.DestPath) {
+			if f.SourcePath != "" {
+				if err := evaluateAutoFixPolicyPath(wtDir, f.SourcePath, dc.OpDelete, task); err != nil {
+					return nil, err
+				}
+			}
+			if f.DestPath != "" {
+				if err := evaluateAutoFixPolicyPath(wtDir, f.DestPath, dc.OpCreate, task); err != nil {
+					return nil, err
+				}
+			}
+			return nil, fmt.Errorf("rename from %q to %q is not permitted in auto-fix patches", f.SourcePath, f.DestPath)
+		}
+		for _, p := range []string{f.SourcePath, f.DestPath} {
+			if p == "" {
+				continue
+			}
+			if !autoFixPathAllowed(p, allowPaths, targetPath) {
+				// Still run policy gate so hard-rule denials take precedence when applicable.
+				if err := evaluateAutoFixPolicyPath(wtDir, p, f.Op, task); err != nil {
+					return nil, err
+				}
+				return nil, fmt.Errorf("path %q is outside allowed auto-fix paths", p)
+			}
+			if err := evaluateAutoFixPolicyPath(wtDir, p, f.Op, task); err != nil {
+				return nil, err
+			}
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				approved = append(approved, p)
+			}
+		}
+	}
+	if len(approved) == 0 {
+		return nil, errors.New("candidate patch targets no files")
+	}
+	if len(approved) > maxFiles {
+		return nil, fmt.Errorf("candidate patch targets %d files (max %d)", len(approved), maxFiles)
+	}
+	slices.Sort(approved)
+	return approved, nil
+}
+
+func validateAutoFixWorktreeChanges(wtDir string, changes []worktreeChange, task *dc.Task, allowPaths []string, targetPath string, maxFiles int) ([]string, error) {
+	seen := make(map[string]struct{}, len(changes))
+	files := make([]string, 0, len(changes))
+	for _, ch := range changes {
+		if err := checkPRReviewRepoPath(ch.Path); err != nil {
+			return nil, fmt.Errorf("worktree change %q failed path check: %w", ch.Path, err)
+		}
+		if ch.Untracked {
+			return nil, fmt.Errorf("untracked file %q appeared in auto-fix worktree", ch.Path)
+		}
+		if !autoFixPathAllowed(ch.Path, allowPaths, targetPath) {
+			return nil, fmt.Errorf("worktree modified disallowed path %q", ch.Path)
+		}
+		if err := evaluateAutoFixPolicyPath(wtDir, ch.Path, ch.Op, task); err != nil {
+			return nil, err
+		}
+		if _, ok := seen[ch.Path]; !ok {
+			seen[ch.Path] = struct{}{}
+			files = append(files, ch.Path)
+		}
+	}
+	if len(files) == 0 {
+		return nil, errors.New("candidate patch made no file changes")
+	}
+	if len(files) > maxFiles {
+		return nil, fmt.Errorf("candidate patch modified %d files (max %d)", len(files), maxFiles)
 	}
 	slices.Sort(files)
 	return files, nil
@@ -1546,9 +2155,11 @@ func extractUnifiedDiff(raw string) string {
 		}
 		s = strings.TrimSpace(s)
 	}
-	idx := strings.Index(s, "--- a/")
-	if idx < 0 {
-		idx = strings.Index(s, "diff --git ")
+	idx := -1
+	for _, marker := range []string{"diff --git ", "--- a/", "--- /dev/null"} {
+		if i := strings.Index(s, marker); i >= 0 && (idx < 0 || i < idx) {
+			idx = i
+		}
 	}
 	if idx < 0 {
 		return ""
