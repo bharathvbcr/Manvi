@@ -78,24 +78,31 @@ type Substance struct {
 	Files            []FileSubstance `json:"files"`
 }
 
+// BinaryScanDegradedEntry is one binary file the secret scan could not read.
+type BinaryScanDegradedEntry struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
 // rigorResult is what the verifier returns.
 type rigorResult struct {
-	OK                    bool          `json:"ok"`
-	Error                 string        `json:"error"`
-	SchemaVersion         *int          `json:"schema_version,omitempty"`
-	Files                 int           `json:"files"`
-	StubASTParsedFiles    int           `json:"stub_ast_parsed_files"`
-	RunnerHijackChecked   bool          `json:"runner_hijack_checked"`
-	LeanTCBChecked        bool          `json:"lean_tcb_checked"`
-	InScope               []string      `json:"in_scope"`
-	Orphans               []string      `json:"orphans"`
-	UntouchedPlanned      []string      `json:"untouched_planned"`
-	Findings              []Finding     `json:"findings"`
-	CoverageUnmeasured    []string      `json:"coverage_unmeasured"`
-	CoverageGaps          []CoverageGap `json:"coverage_gaps"`
-	CoverageSkippedByType []string      `json:"coverage_skipped_by_type"`
-	Substance             *Substance    `json:"substance"`
-	StubASTDegraded       []string      `json:"stub_ast_degraded"`
+	OK                    bool                      `json:"ok"`
+	Error                 string                    `json:"error"`
+	SchemaVersion         *int                      `json:"schema_version,omitempty"`
+	Files                 int                       `json:"files"`
+	StubASTParsedFiles    int                       `json:"stub_ast_parsed_files"`
+	RunnerHijackChecked   bool                      `json:"runner_hijack_checked"`
+	LeanTCBChecked        bool                      `json:"lean_tcb_checked"`
+	InScope               []string                  `json:"in_scope"`
+	Orphans               []string                  `json:"orphans"`
+	UntouchedPlanned      []string                  `json:"untouched_planned"`
+	Findings              []Finding                 `json:"findings"`
+	CoverageUnmeasured    []string                  `json:"coverage_unmeasured"`
+	CoverageGaps          []CoverageGap             `json:"coverage_gaps"`
+	CoverageSkippedByType []string                  `json:"coverage_skipped_by_type"`
+	Substance             *Substance                `json:"substance"`
+	StubASTDegraded       []string                  `json:"stub_ast_degraded"`
+	BinaryScanDegraded    []BinaryScanDegradedEntry `json:"binary_scan_degraded"`
 }
 
 // BinaryScanSkippedMarker is what dcverify writes between a path and its
@@ -510,6 +517,11 @@ func validateRigorResult(out *rigorResult, coverageMeasured bool) error {
 			}
 		}
 	}
+	for _, entry := range out.BinaryScanDegraded {
+		if err := safefile.ValidRepoPath(entry.Path); err != nil {
+			return fmt.Errorf("binary-scan degraded path: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -589,7 +601,7 @@ func VerifierAvailable(ctx context.Context, binary string) error {
 
 // rigorSchemaVersion must match dcverify's. A mismatch is refused rather than
 // decoded through the wrong shape.
-const rigorSchemaVersion = 1
+const rigorSchemaVersion = 2
 
 // gapsFrom turns rigor findings into the typed gaps and next actions the rest
 // of the surface already routes on, so an agent does not learn a second

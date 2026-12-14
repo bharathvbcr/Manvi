@@ -256,11 +256,11 @@ func TestRigorValidateAndCapabilityMismatchErrors(t *testing.T) {
 
 	// Health capability check: missing required v1 capability is refused,
 	// while legacy v1 health without capabilities stays accepted.
-	missingCaps := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":1,"capabilities":["stub_ast_degraded"]}`)}
+	missingCaps := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":2,"capabilities":["stub_ast_degraded"]}`)}
 	if err := missingCaps.available(context.Background()); err == nil || !strings.Contains(err.Error(), "missing required v1 capabilities") {
 		t.Errorf("expected capability mismatch error from available(), got %v", err)
 	}
-	legacyHealth := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":1}`)}
+	legacyHealth := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":2}`)}
 	if err := legacyHealth.available(context.Background()); err != nil {
 		t.Errorf("legacy v1 health without capabilities must stay accepted, got %v", err)
 	}

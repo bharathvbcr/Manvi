@@ -313,6 +313,13 @@ func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, 
 		degraded = append(degraded, coverageUnmeasuredNote)
 	}
 	stubDegraded, binaryScanDegraded := SplitDegraded(result.StubASTDegraded)
+	for _, entry := range result.BinaryScanDegraded {
+		if entry.Reason != "" {
+			binaryScanDegraded = append(binaryScanDegraded, fmt.Sprintf("%s%s%s)", entry.Path, BinaryScanSkippedMarker, entry.Reason))
+		} else {
+			binaryScanDegraded = append(binaryScanDegraded, entry.Path)
+		}
+	}
 	if len(stubDegraded) > 0 {
 		degraded = append(degraded, fmt.Sprintf(
 			"stub_detection: syntax tree could not analyse %d file(s), so weaker line checks ran instead: %s",
