@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -806,14 +807,22 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		res.SkippedReason = "fork pull requests are not eligible for auto-fix"
 		return res, 0, 0
 	}
+	allowSet, err := normalizePRReviewAllowPaths(params.AutoFix.AllowPaths)
+	if err != nil {
+		res.SkippedReason = fmt.Sprintf("invalid auto-fix allow_paths: %v", err)
+		return res, 0, 0
+	}
 	var target *PRInlineComment
 	for i := range comments {
 		c := &comments[i]
-		if c.Path == "" || checkPRReviewRepoPath(c.Path) != nil {
+		normPath, err := normalizePRReviewRepoPath(c.Path)
+		if err != nil {
 			continue
 		}
-		if len(params.AutoFix.AllowPaths) > 0 && !slices.Contains(params.AutoFix.AllowPaths, c.Path) {
-			continue
+		if len(allowSet) > 0 {
+			if _, ok := allowSet[normPath]; !ok {
+				continue
+			}
 		}
 		target = c
 		break
@@ -885,9 +894,26 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}
 
 	changed, err := gitWorktreeModifiedFiles(ctx, wtDir)
-	if err != nil || len(changed) == 0 {
+	if err != nil {
+		res.SkippedReason = fmt.Sprintf("inspect candidate patch changes: %v", err)
+		return res, usage.InputTokens, usage.OutputTokens
+	}
+	if len(changed) == 0 {
 		res.SkippedReason = "candidate patch made no file changes"
 		return res, usage.InputTokens, usage.OutputTokens
+	}
+	for _, p := range changed {
+		normPath, err := normalizePRReviewRepoPath(p)
+		if err != nil {
+			res.SkippedReason = fmt.Sprintf("candidate patch modified invalid path %q: %v", p, err)
+			return res, usage.InputTokens, usage.OutputTokens
+		}
+		if len(allowSet) > 0 {
+			if _, ok := allowSet[normPath]; !ok {
+				res.SkippedReason = fmt.Sprintf("candidate patch modified path outside allow_paths: %s", normPath)
+				return res, usage.InputTokens, usage.OutputTokens
+			}
+		}
 	}
 	maxFiles := params.AutoFix.MaxFiles
 	if maxFiles <= 0 {
@@ -917,49 +943,92 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 func (m *PRReviewModule) verifyAutoFixWorktree(ctx context.Context, wtDir string, changed []string) (string, error) {
 	var notes []string
 	// 1. Deterministic dcverify path-scoped rigor checks.
-	if m.Deps.NewVerifier != nil || strings.TrimSpace(m.Deps.VerifierBinary) != "" {
-		newVerifier := m.Deps.NewVerifier
-		if newVerifier == nil {
-			newVerifier = func(root, bin, cov string) (devcouncil.PathChecker, error) {
-				return devcouncil.NewPathVerifier(root, bin, cov)
-			}
-		}
-		checker, err := newVerifier(wtDir, m.Deps.VerifierBinary, "")
-		if err != nil {
-			return "", fmt.Errorf("init dcverify: %w", err)
-		}
-		res := devcouncil.VerifyPresent(ctx, checker, changed, "", devcouncil.Baseline{})
-		if res.Verdict != devcouncil.VerdictPassed {
-			return fmt.Sprintf("dcverify verdict=%s", res.Verdict), fmt.Errorf("dcverify verdict %s", res.Verdict)
-		}
-		notes = append(notes, "dcverify:passed")
-	} else {
-		notes = append(notes, "dcverify:not_configured")
+	if m.Deps.NewVerifier == nil && strings.TrimSpace(m.Deps.VerifierBinary) == "" {
+		return "dcverify:not_configured", errors.New("dcverify verifier is not configured")
 	}
+	newVerifier := m.Deps.NewVerifier
+	if newVerifier == nil {
+		newVerifier = func(root, bin, cov string) (devcouncil.PathChecker, error) {
+			return devcouncil.NewPathVerifier(root, bin, cov)
+		}
+	}
+	checker, err := newVerifier(wtDir, m.Deps.VerifierBinary, "")
+	if err != nil {
+		return "", fmt.Errorf("init dcverify: %w", err)
+	}
+	if checker == nil {
+		return "dcverify:not_configured", errors.New("init dcverify: nil verifier")
+	}
+	res := devcouncil.VerifyPresent(ctx, checker, changed, "", devcouncil.Baseline{})
+	if res.Verdict != devcouncil.VerdictPassed {
+		return fmt.Sprintf("dcverify verdict=%s", res.Verdict), fmt.Errorf("dcverify verdict %s", res.Verdict)
+	}
+	notes = append(notes, "dcverify:passed")
 
-	// 2. Deterministic DevMap check if available.
+	// 2. Deterministic DevMap check if configured.
 	if m.Deps.Devmap != nil {
 		dm := m.Deps.Devmap(wtDir)
-		if dm != nil {
-			if _, err := dm.Status(ctx); err != nil {
-				return strings.Join(notes, ", "), fmt.Errorf("devmap check: %w", err)
-			}
-			notes = append(notes, "devmap:checked")
+		if dm == nil {
+			return strings.Join(notes, ", "), errors.New("devmap check: client unavailable")
 		}
+		st, err := dm.Status(ctx)
+		if err != nil {
+			return strings.Join(notes, ", "), fmt.Errorf("devmap check: %w", err)
+		}
+		if st == nil {
+			return strings.Join(notes, ", "), errors.New("devmap check: status unavailable")
+		}
+		notes = append(notes, "devmap:checked")
 	}
 	return strings.Join(notes, ", "), nil
 }
 
 func gitWorktreeModifiedFiles(ctx context.Context, wtDir string) ([]string, error) {
-	out, err := scanGit(ctx, wtDir, "diff", "--name-only")
+	out, err := scanGit(ctx, wtDir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
 	if err != nil {
 		return nil, err
 	}
+	return parseGitStatusPorcelainZ(out)
+}
+
+func parseGitStatusPorcelainZ(out []byte) ([]string, error) {
+	if len(out) == 0 {
+		return nil, nil
+	}
+	entries := bytes.Split(out, []byte{0})
+	seen := make(map[string]struct{})
 	var files []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		p := strings.TrimSpace(line)
-		if p != "" && checkPRReviewRepoPath(p) == nil {
-			files = append(files, p)
+	addPath := func(raw string) error {
+		norm, err := normalizePRReviewRepoPath(raw)
+		if err != nil {
+			return fmt.Errorf("git status path %q: %w", raw, err)
+		}
+		if _, ok := seen[norm]; !ok {
+			seen[norm] = struct{}{}
+			files = append(files, norm)
+		}
+		return nil
+	}
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if i == len(entries)-1 && len(entry) == 0 {
+			break
+		}
+		if len(entry) < 4 || entry[2] != ' ' {
+			return nil, fmt.Errorf("malformed git status entry %q", string(entry))
+		}
+		x, y := entry[0], entry[1]
+		if err := addPath(string(entry[3:])); err != nil {
+			return nil, err
+		}
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			i++
+			if i >= len(entries) || (i == len(entries)-1 && len(entries[i]) == 0) {
+				return nil, fmt.Errorf("malformed git status rename entry %q: missing original path", string(entry))
+			}
+			if err := addPath(string(entries[i])); err != nil {
+				return nil, err
+			}
 		}
 	}
 	slices.Sort(files)
@@ -1017,4 +1086,26 @@ func checkPRReviewRepoPath(p string) error {
 		return errors.New("path escapes repository")
 	}
 	return nil
+}
+
+func normalizePRReviewRepoPath(p string) (string, error) {
+	if err := checkPRReviewRepoPath(p); err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(filepath.Clean(p)), nil
+}
+
+func normalizePRReviewAllowPaths(paths []string) (map[string]struct{}, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	allowed := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		norm, err := normalizePRReviewRepoPath(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid path %q: %w", p, err)
+		}
+		allowed[norm] = struct{}{}
+	}
+	return allowed, nil
 }

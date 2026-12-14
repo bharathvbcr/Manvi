@@ -23,6 +23,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- PR review opt-in auto-fix (`manvi/serve/pr_review.go`): `verifyAutoFixWorktree` now fails closed when neither `NewVerifier` nor `VerifierBinary` is configured (returning `dcverify:not_configured` with a non-nil error) and when a configured `Devmap` factory returns a `nil` client or `nil` status; `gitWorktreeModifiedFiles` now enumerates all tracked, untracked, ignored, and renamed paths via `git status --porcelain=v1 -z --untracked-files=all --ignored=matching` and fails on invalid paths; and `runAutoFix` enforces normalized `AllowPaths` and `MaxFiles` on every touched or created path before running verification.
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.
 - Empty reasoning-only turns now recover cleanly across all `agent.Loop` callers
   and providers: `closeOrBounce` adds a bounded single empty-answer fallback
