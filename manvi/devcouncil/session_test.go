@@ -259,3 +259,44 @@ func TestAChildIsJudgedAgainstTheTaskItsParentHolds(t *testing.T) {
 		t.Errorf("a write the plan does not reach was allowed for an inheriting child: %v", outside)
 	}
 }
+
+func TestRootSessionLeaseSinkReportsAcquireAndRelease(t *testing.T) {
+	f := newFixture(t)
+	sink := &recordingSink{}
+	f.reg.RootSession().SetLeaseSink(sink)
+
+	if got := f.payload("devcouncil_checkout_task",
+		map[string]any{"task_id": "TASK-001"}); got["acquired"] != true {
+		t.Fatalf("checkout failed: %v", got)
+	}
+	if len(sink.held) != 1 || sink.held[0] != "TASK-001" {
+		t.Fatalf("held = %v, want [TASK-001]", sink.held)
+	}
+
+	if res := f.call("devcouncil_release_task", map[string]any{}); res.IsError {
+		t.Fatalf("release failed: %s", res.Text)
+	}
+	if len(sink.dropped) != 1 || sink.dropped[0] != "TASK-001" {
+		t.Fatalf("dropped = %v, want [TASK-001]", sink.dropped)
+	}
+
+	// Verify Deps.LeaseSink also wires the top-level session at construction time.
+	depsSink := &recordingSink{}
+	reg2, err := New(Deps{
+		Store:     f.reg.deps.Store,
+		Gate:      f.reg.deps.Gate,
+		Root:      f.reg.deps.Root,
+		LeaseSink: depsSink,
+	})
+	if err != nil {
+		t.Fatalf("New with LeaseSink: %v", err)
+	}
+	reg2.RootSession().adopt("TASK-002", "tok-2", "manvi")
+	reg2.RootSession().clear()
+	if len(depsSink.held) != 1 || depsSink.held[0] != "TASK-002" {
+		t.Fatalf("depsSink held = %v, want [TASK-002]", depsSink.held)
+	}
+	if len(depsSink.dropped) != 1 || depsSink.dropped[0] != "TASK-002" {
+		t.Fatalf("depsSink dropped = %v, want [TASK-002]", depsSink.dropped)
+	}
+}

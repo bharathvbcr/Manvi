@@ -83,6 +83,12 @@ type AgentView struct {
 	now func() time.Time
 	// err is the last turn error, shown until the next turn starts.
 	err string
+	// turnStepIn and turnStepOut track parent-agent tokens already folded into
+	// Status from live KindStepUsage events during the current turn, so the
+	// closing KindUsage adds only the remaining unreconciled delta (such as
+	// delegated sub-agent spend) without double-counting.
+	turnStepIn  int
+	turnStepOut int
 }
 
 // compactionWaitGrace suppresses stall warnings during local KV cache
@@ -135,6 +141,23 @@ func NewAgentView(id, title string) *AgentView {
 
 // Apply folds a harness event into the view.
 func (v *AgentView) Apply(ev ui.Event) {
+	// Live parent-agent step usage updates the status counters and sparkline
+	// throughput during a running turn without adding a transcript row or
+	// touching activity/degraded state. Sub-agent steps and no-response steps
+	// are ignored here; delegated spend is reconciled by the turn's KindUsage.
+	if ev.Kind == ui.KindStepUsage {
+		if ev.Agent == "" && !ev.NoResponse {
+			if ev.InputTokens > 0 {
+				v.turnStepIn += ev.InputTokens
+				v.Status.InputTokens += ev.InputTokens
+			}
+			if ev.OutputTokens > 0 {
+				v.turnStepOut += ev.OutputTokens
+				v.Status.OutputTokens += ev.OutputTokens
+			}
+		}
+		return
+	}
 	// Wire-only kinds touch nothing here: not the transcript, not the status
 	// accumulation below, which would otherwise fold a verify.report's Degraded
 	// into the "unrun" chip and flip the session non-strict for a check the
@@ -208,13 +231,20 @@ func (v *AgentView) Apply(ev ui.Event) {
 		if ev.Model != "" {
 			v.Status.Model = ev.Model
 		}
+	case ui.KindTurnStart:
+		v.turnStepIn = 0
+		v.turnStepOut = 0
 	case ui.KindUsage:
-		v.Status.InputTokens += ev.InputTokens
-		v.Status.OutputTokens += ev.OutputTokens
-	case ui.KindLease:
-		if ev.TaskID != "" {
-			v.Status.TaskID = ev.TaskID
+		if deltaIn := ev.InputTokens - v.turnStepIn; deltaIn > 0 {
+			v.Status.InputTokens += deltaIn
 		}
+		if deltaOut := ev.OutputTokens - v.turnStepOut; deltaOut > 0 {
+			v.Status.OutputTokens += deltaOut
+		}
+		v.turnStepIn = 0
+		v.turnStepOut = 0
+	case ui.KindLease:
+		v.Status.TaskID = ev.TaskID
 	case ui.KindError:
 		v.clearWait()
 		v.err = ev.Text
@@ -282,6 +312,12 @@ func (v *AgentView) SetBusy(busy bool, label string) {
 		// bar and on the tab, until its first event arrived.
 		v.lastActivity = now
 		v.err = ""
+	} else {
+		// Reset in-turn step counters when the turn finishes (after any
+		// closing KindUsage has been emitted), so an interrupted turn without
+		// KindUsage retains its live step totals cleanly for the next turn.
+		v.turnStepIn = 0
+		v.turnStepOut = 0
 	}
 }
 

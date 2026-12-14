@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,9 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -263,4 +267,124 @@ func TestHarnessHostCloseSessionSerializesTurnsAndRejectsNewWork(t *testing.T) {
 			}
 		}
 	})
+}
+
+// failAfterStepProvider completes one step (calling onStep) and then returns
+// step2Err on the second step, modelling a mid-turn provider failure or cancel.
+type failAfterStepProvider struct {
+	inner    *replay.Provider
+	step2Err error
+	calls    int
+	onStep1  func()
+}
+
+func (p *failAfterStepProvider) Name() string { return p.inner.Name() }
+func (p *failAfterStepProvider) Capability(model string) (llm.Capability, bool) {
+	return p.inner.Capability(model)
+}
+func (p *failAfterStepProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	p.calls++
+	if p.calls == 1 {
+		if p.onStep1 != nil {
+			p.onStep1()
+		}
+		return p.inner.Stream(ctx, req)
+	}
+	return nil, p.step2Err
+}
+
+func TestSubmitEmitsPartialUsageOnCancelledOrFailedTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		step2Err  error
+		delegated bool
+	}{
+		{name: "canceled after step 1", step2Err: context.Canceled},
+		{name: "provider error after step 1 with delegated spend", step2Err: errors.New("provider 503"), delegated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h *harnessHost
+			prov := &failAfterStepProvider{
+				inner:    truncatedThenDone(),
+				step2Err: tc.step2Err,
+				onStep1: func() {
+					if tc.delegated {
+						h.sessions["S1"].subMeter.add(devcouncil.SubAgentUsage{
+							Model:        "sub-m",
+							InputTokens:  50,
+							OutputTokens: 15,
+						})
+					}
+				},
+			}
+			h = tuiTurnHostWithProvider(t, prov, "m", nil)
+			sink := &capturingSink{}
+			h.sinks = func(string) ui.Sink { return sink }
+
+			err := h.Submit(context.Background(), "S1", "answer me")
+			if !errors.Is(err, tc.step2Err) {
+				t.Fatalf("Submit error = %v, want %v", err, tc.step2Err)
+			}
+
+			var usages []ui.Event
+			for _, ev := range sink.events {
+				if ev.Kind == ui.KindUsage {
+					usages = append(usages, ev)
+				}
+			}
+			if len(usages) != 1 {
+				t.Fatalf("emitted %d KindUsage events on failed turn, want 1 (%+v)", len(usages), sink.events)
+			}
+			wantIn, wantOut := 100, 10
+			if tc.delegated {
+				wantIn += 50
+				wantOut += 15
+			}
+			if usages[0].InputTokens != wantIn || usages[0].OutputTokens != wantOut {
+				t.Errorf("partial KindUsage = %d in / %d out, want %d in / %d out",
+					usages[0].InputTokens, usages[0].OutputTokens, wantIn, wantOut)
+			}
+		})
+	}
+}
+
+func TestSubmitSkipsUsageOnErrorWhenNothingWasSpent(t *testing.T) {
+	prov := &failAfterStepProvider{
+		inner:    truncatedThenDone(),
+		step2Err: errors.New("immediate failure"),
+		calls:    1, // fail immediately on first Stream call
+	}
+	h := tuiTurnHostWithProvider(t, prov, "m", nil)
+	sink := &capturingSink{}
+	h.sinks = func(string) ui.Sink { return sink }
+
+	if err := h.Submit(context.Background(), "S1", "answer me"); err == nil {
+		t.Fatal("expected Submit to fail")
+	}
+	for _, ev := range sink.events {
+		if ev.Kind == ui.KindUsage {
+			t.Fatalf("unexpected KindUsage event when zero tokens were spent: %+v", ev)
+		}
+	}
+}
+
+func TestTUILeaseSinkEmitsKindLeaseWithoutToken(t *testing.T) {
+	sink := &capturingSink{}
+	ls := tuiLeaseSink{sink: sink}
+
+	ls.HoldLease("TASK-99", "secret-lease-token")
+	ls.DropLease("TASK-99")
+
+	if got, want := kinds(sink.events), []ui.Kind{ui.KindLease, ui.KindLease}; !sameKinds(got, want) {
+		t.Fatalf("kinds = %v, want %v", got, want)
+	}
+	if sink.events[0].TaskID != "TASK-99" {
+		t.Errorf("acquire TaskID = %q, want TASK-99", sink.events[0].TaskID)
+	}
+	if strings.Contains(sink.events[0].Text, "secret-lease-token") {
+		t.Errorf("acquire event leaked lease token: %q", sink.events[0].Text)
+	}
+	if sink.events[1].TaskID != "" {
+		t.Errorf("release TaskID = %q, want empty", sink.events[1].TaskID)
+	}
 }

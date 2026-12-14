@@ -69,6 +69,9 @@ type Deps struct {
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.
 	LeaseTTL time.Duration
+	// LeaseSink, when set, is notified when the top-level session acquires or
+	// releases a task lease.
+	LeaseSink LeaseSink
 	// Fetch is the documentation-lookup client. A nil or unconfigured one
 	// removes the fetch tool from the surface entirely.
 	//
@@ -207,7 +210,7 @@ func New(deps Deps) (*Registry, error) {
 	if deps.LeaseTTL <= 0 {
 		deps.LeaseTTL = 15 * time.Minute
 	}
-	return &Registry{deps: deps, session: &Session{}}, nil
+	return &Registry{deps: deps, session: &Session{leases: deps.LeaseSink}}, nil
 }
 
 // Close cancels any in-flight background write-impact lookups and waits for

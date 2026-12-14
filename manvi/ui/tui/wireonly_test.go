@@ -10,13 +10,14 @@ import (
 
 // The transcript has no line for the NDJSON-only kinds. Left to the default
 // path each would become an entry with nothing to draw — a blank row in the
-// scrollback for every step of every turn — and a step.usage must not be added
-// to the status bar's totals either, because turn.usage already is.
+// scrollback for every step of every turn. KindStepUsage updates live status
+// counters during a turn without adding a transcript row and is reconciled
+// against the closing KindUsage without double-counting.
 func TestTheTranscriptDropsWireOnlyKinds(t *testing.T) {
 	events := []ui.Event{
-		{Kind: ui.KindStepUsage, InputTokens: 10, OutputTokens: 2},
-		{Kind: ui.KindVerifyReport, Verdict: "failed", Findings: []string{"boom"}},
-		{Kind: ui.KindDiagnostic, Type: "context/overflow", Data: json.RawMessage(`{}`)},
+		{Kind: ui.KindStepUsage, InputTokens: 10, OutputTokens: 2, Degraded: []string{"step_check"}, Weakened: []string{"step_flag"}},
+		{Kind: ui.KindVerifyReport, Verdict: "failed", Findings: []string{"boom"}, Degraded: []string{"verify_check"}},
+		{Kind: ui.KindDiagnostic, Type: "system/prompt_assembled", Data: json.RawMessage(`{}`), Weakened: []string{"diag_flag"}},
 	}
 
 	s := NewScrollback()
@@ -34,8 +35,21 @@ func TestTheTranscriptDropsWireOnlyKinds(t *testing.T) {
 	if v.Scroll.Len() != 0 {
 		t.Errorf("the agent view holds %d entries for wire-only events, want none", v.Scroll.Len())
 	}
-	if v.Status.InputTokens != 0 || v.Status.OutputTokens != 0 {
-		t.Errorf("status totals = %d in / %d out; step.usage must not be summed beside turn.usage",
+	if v.Status.InputTokens != 10 || v.Status.OutputTokens != 2 {
+		t.Errorf("status totals after step.usage = %d in / %d out, want 10 in / 2 out",
+			v.Status.InputTokens, v.Status.OutputTokens)
+	}
+	if !v.lastActivity.IsZero() {
+		t.Errorf("lastActivity = %v, want zero for wire-only events", v.lastActivity)
+	}
+	if len(v.Status.Degraded) != 0 || len(v.Status.Weakened) != 0 {
+		t.Errorf("wire-only events mutated qualifications: degraded=%v weakened=%v", v.Status.Degraded, v.Status.Weakened)
+	}
+
+	// Reconciling with the closing turn.usage must not double-count the step.
+	v.Apply(ui.Event{Kind: ui.KindUsage, InputTokens: 10, OutputTokens: 2})
+	if v.Status.InputTokens != 10 || v.Status.OutputTokens != 2 {
+		t.Errorf("status totals after turn.usage = %d in / %d out, want 10 in / 2 out (no double-counting)",
 			v.Status.InputTokens, v.Status.OutputTokens)
 	}
 

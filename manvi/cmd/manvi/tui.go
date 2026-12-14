@@ -818,6 +818,9 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	// The face reads the log rather than a stream emitted beside it, so what
 	// the terminal shows is by construction what the model saw.
 	s.log.Observe(ui.ProjectSink(sink))
+	if s.native != nil {
+		s.native.RootSession().SetLeaseSink(tuiLeaseSink{sink: sink})
+	}
 
 	h.mu.Lock()
 	h.sessions[id] = s
@@ -1678,11 +1681,46 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 			Text: "this session is not being saved: " + persistErr.Error(),
 		})
 	}
+	own := turnUsage(at.provider, at.model, outcome)
+	delegated := s.subMeter.Since(before)
 	if err != nil {
+		if own.Any() || len(delegated) > 0 {
+			sink.Emit(usageEvent(own, delegated))
+		}
 		return err
 	}
-	h.reportTurn(sink, turnUsage(at.provider, at.model, outcome), s.subMeter.Since(before), outcome)
+	h.reportTurn(sink, own, delegated, outcome)
 	return nil
+}
+
+// tuiLeaseSink forwards top-level task lease acquisitions and releases to a
+// session's UI event sink as KindLease events without exposing the lease token.
+type tuiLeaseSink struct {
+	sink ui.Sink
+}
+
+func (l tuiLeaseSink) HoldLease(taskID, _ string) {
+	if l.sink == nil {
+		return
+	}
+	l.sink.Emit(ui.Event{
+		Kind:   ui.KindLease,
+		At:     time.Now().UTC(),
+		TaskID: taskID,
+		Text:   "checked out " + taskID,
+	})
+}
+
+func (l tuiLeaseSink) DropLease(taskID string) {
+	if l.sink == nil {
+		return
+	}
+	l.sink.Emit(ui.Event{
+		Kind:   ui.KindLease,
+		At:     time.Now().UTC(),
+		TaskID: "",
+		Text:   "released " + taskID,
+	})
 }
 
 // prepareTurn assembles what one submission's turn runs with — the system

@@ -84,6 +84,17 @@ func (s *Session) State() SessionState {
 	return SessionState{TaskID: s.taskID, Token: s.token, Owner: s.owner, Inherited: s.inherited}
 }
 
+// SetLeaseSink attaches or replaces the LeaseSink notified when this session
+// acquires or releases a task lease.
+func (s *Session) SetLeaseSink(sink LeaseSink) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.leases = sink
+	s.mu.Unlock()
+}
+
 // adopt records a lease this agent has taken, and tells the sink before the
 // agent gets a chance to do anything under it.
 func (s *Session) adopt(taskID, token, owner string) {
