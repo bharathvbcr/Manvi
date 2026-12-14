@@ -123,11 +123,7 @@ func TestAutoFixIsSkippedWhenTheBudgetLeftCannotCarryIt(t *testing.T) {
 	})
 	mod := &PRReviewModule{Deps: PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{
-				Region: "us-east-1", Endpoint: srv.URL,
-				AccessKeyID: "AKIAIOSFODNN7EXAMPLE", SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				HTTPClient: srv.Client(),
-			}, nil)
+			return fakeBedrockProvider(srv)
 		},
 	}, noGateRigor: true}
 	raw, err := json.Marshal(PRReviewParams{

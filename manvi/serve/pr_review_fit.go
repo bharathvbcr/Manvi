@@ -135,7 +135,7 @@ func fitOneCallAllowance(ctx context.Context, ledger *budget.Ledger, provider *b
 		return err == nil && n <= left
 	}
 	if _, err := provider.Estimate(*req); err != nil {
-		return true, nil
+		return true, nil //nolint:nilerr // an unpriced call is not resized here: the ledger reserves for it and judges it
 	}
 	if fits(limit) {
 		return true, nil

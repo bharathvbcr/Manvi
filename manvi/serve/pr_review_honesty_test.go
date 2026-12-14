@@ -8,7 +8,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 )
 
 func moduleAnswering(t *testing.T, stop func(int) string, reply func(int) string) *PRReviewModule {
@@ -16,11 +15,7 @@ func moduleAnswering(t *testing.T, stop func(int) string, reply func(int) string
 	srv, _ := startFakeBedrockStopping(t, stop, func(idx int, _ recordedBedrockCall) string { return reply(idx) })
 	return &PRReviewModule{Deps: PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{
-				Region: "us-east-1", Endpoint: srv.URL,
-				AccessKeyID: "AKIAIOSFODNN7EXAMPLE", SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				HTTPClient: srv.Client(),
-			}, nil)
+			return fakeBedrockProvider(srv)
 		},
 	}, noGateRigor: true}
 }

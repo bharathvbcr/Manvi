@@ -83,8 +83,8 @@ func TestBedrockRatesAreTheRegionalPriceList(t *testing.T) {
 		if err := p.Validate(); err != nil {
 			t.Errorf("%s: %v", c.model, err)
 		}
-		if p.Rates.Input != c.input || p.Rates.Output != c.output {
-			t.Errorf("%s: standard %d/%d, want %d/%d", c.model, p.Rates.Input, p.Rates.Output, c.input, c.output)
+		if p.Input != c.input || p.Output != c.output {
+			t.Errorf("%s: standard %d/%d, want %d/%d", c.model, p.Input, p.Output, c.input, c.output)
 		}
 		flex, err := p.RatesForTier(llm.ServiceTierFlex, 1000)
 		switch {

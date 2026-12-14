@@ -61,19 +61,7 @@ func makeTestGitRepo(t *testing.T) (repoDir, baseSHA, head1SHA, head2SHA string)
 	}
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = resolved
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
+		return gitIn(t, resolved, args...)
 	}
 
 	runGit("init", "--quiet")
@@ -123,6 +111,18 @@ type recordedBedrockCall struct {
 	InferenceConfig struct {
 		MaxTokens int `json:"maxTokens"`
 	} `json:"inferenceConfig"`
+}
+
+// fakeBedrockProvider is a Bedrock client aimed at a fake server. The keys are
+// AWS's own documented example pair, not credentials.
+func fakeBedrockProvider(srv *httptest.Server) llm.Provider {
+	return bedrock.New(bedrock.Config{
+		Region:          "us-east-1",
+		Endpoint:        srv.URL,
+		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",                     //nolint:gosec // G101: AWS's documented example key
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", //nolint:gosec // G101: AWS's documented example secret
+		HTTPClient:      srv.Client(),
+	}, nil)
 }
 
 func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
@@ -229,13 +229,7 @@ func TestPRReviewMultiPersonaSignedAndMetered(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 			SigningKeyID: "test-pr-signer",
 			SigningKey:   priv,
@@ -325,13 +319,7 @@ func TestPRReviewIncrementalDiffSkipsUnchangedFiles(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 		},
 	}
@@ -378,13 +366,7 @@ func TestPRReviewBudgetExhaustedFailsClosed(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 		},
 	}
@@ -420,13 +402,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 			NewVerifier: func(_, _, _ string) (devcouncil.PathChecker, error) {
 				return checker, nil
@@ -491,7 +467,7 @@ func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, pa
 	// anchors by quoting a line the pull request shows. Quote the finding
 	// file's longest line at head, so every scenario reaches the patch checks
 	// instead of stopping at "no qualifying finding".
-	show := exec.Command("git", "show", headSHA+":"+findingPath)
+	show := exec.CommandContext(t.Context(), "git", "show", headSHA+":"+findingPath) //nolint:gosec // G204: literal git; the revision and path are this test's own
 	show.Dir = repoDir
 	body, err := show.Output()
 	if err != nil {
@@ -515,13 +491,7 @@ func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, pa
 	})
 	deps := PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{
-				Region:          "us-east-1",
-				Endpoint:        srv.URL,
-				AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-				SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				HTTPClient:      srv.Client(),
-			}, nil)
+			return fakeBedrockProvider(srv)
 		},
 		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
 	}
@@ -620,19 +590,7 @@ func TestPRReviewAutoFixRejectsWorkflowInjectionAndNewFiles(t *testing.T) {
 	}
 	runGitIn := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repoDir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
+		return gitIn(t, repoDir, args...)
 	}
 	runGitIn("add", ".github/workflows/ci.yml")
 	runGitIn("commit", "-m", "add workflow")
@@ -858,11 +816,7 @@ func TestGitWorktreeStatusDetectsTrackedUntrackedIgnoredDeletesAndRenames(t *tes
 		t.Fatal(err)
 	}
 	// 2. Rename tracked file b.go -> b_renamed.go (staged rename).
-	cmd := exec.Command("git", "mv", "b.go", "b_renamed.go")
-	cmd.Dir = repoDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git mv: %v\n%s", err, string(out))
-	}
+	gitIn(t, repoDir, "mv", "b.go", "b_renamed.go")
 	// 3. Create newly untracked files, including inside a new nested directory.
 	wfDir := filepath.Join(repoDir, ".github", "workflows")
 	if err := os.MkdirAll(wfDir, 0o700); err != nil {
@@ -971,7 +925,7 @@ func (testWithheldCleaner) Clean(_ string) string {
 
 func TestPRReviewScrubsSecretsBeforeBedrockEgress(t *testing.T) {
 	const (
-		leakedAWSKey  = "AKIAIOSFODNN7EXAMPLE"
+		leakedAWSKey  = "AKIAIOSFODNN7EXAMPLE" //nolint:gosec // G101: AWS's documented example key, the secret this test checks never leaves
 		leakedGHToken = "ghp_1234567890abcdefghijklmnopQRSTUV"
 		procSecret    = "manvi-internal-process-secret-424242"
 	)
@@ -984,19 +938,7 @@ func TestPRReviewScrubsSecretsBeforeBedrockEgress(t *testing.T) {
 	}
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repoDir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
+		return gitIn(t, repoDir, args...)
 	}
 	runGit("add", "a.go")
 	runGit("commit", "-m", "leak secrets")
@@ -1011,13 +953,7 @@ func TestPRReviewScrubsSecretsBeforeBedrockEgress(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 			CredentialsScrubber: credScrubber,
 		},
@@ -1057,7 +993,7 @@ func TestPRReviewScrubsSecretsBeforeBedrockEgress(t *testing.T) {
 func TestPRReviewRejectsRepoLocalRedactBinary(t *testing.T) {
 	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
 	planted := filepath.Join(repoDir, "dcredact")
-	if err := os.WriteFile(planted, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	if err := os.WriteFile(planted, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 		t.Fatal(err)
 	}
 
@@ -1067,13 +1003,7 @@ func TestPRReviewRejectsRepoLocalRedactBinary(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 			RedactBinary: planted,
 		},
@@ -1102,13 +1032,7 @@ func TestPRReviewUnarmedCredentialsFailsClosedWithZeroBudget(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 			CredentialsScrubber: testWithheldCleaner{},
 		},
@@ -1154,19 +1078,7 @@ func TestPRReviewAutoFixBoundsFileReadWindow(t *testing.T) {
 	}
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repoDir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
+		return gitIn(t, repoDir, args...)
 	}
 	runGit("add", "a.go")
 	runGit("commit", "-m", "large file")
@@ -1184,13 +1096,7 @@ func TestPRReviewAutoFixBoundsFileReadWindow(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 		},
 	}
@@ -1249,20 +1155,9 @@ func TestPRReviewAutoFixRefusesATargetThatIsNotText(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, args := range [][]string{{"add", name}, {"commit", "-q", "-m", name}} {
-			cmd := exec.Command("git", args...)
-			cmd.Dir = repoDir
-			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@example.com")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %v\n%s", args, err, out)
-			}
+			gitIn(t, repoDir, args...)
 		}
-		rev := exec.Command("git", "rev-parse", "HEAD")
-		rev.Dir = repoDir
-		out, err := rev.Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return strings.TrimSpace(string(out))
+		return gitIn(t, repoDir, "rev-parse", "HEAD")
 	}
 	baseSHA := commit(".gitattributes", "blob.dat diff\n")
 	head := commit("blob.dat", "readable header line here\nbinary\x00tail\n")
@@ -1286,20 +1181,9 @@ func TestPRReviewFindingQuotingARedactedLineStillAnchors(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"add", "a.go"}, {"commit", "-q", "-m", "key"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repoDir
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@example.com")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
+		gitIn(t, repoDir, args...)
 	}
-	rev := exec.Command("git", "rev-parse", "HEAD")
-	rev.Dir = repoDir
-	out, err := rev.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	head := strings.TrimSpace(string(out))
+	head := gitIn(t, repoDir, "rev-parse", "HEAD")
 
 	srv, _ := startFakeBedrock(t, func(_ int, call recordedBedrockCall) string {
 		// Quote the line exactly as this reviewer was sent it.
@@ -1321,8 +1205,7 @@ func TestPRReviewFindingQuotingARedactedLineStillAnchors(t *testing.T) {
 	})
 	mod := &PRReviewModule{Deps: PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{Region: "us-east-1", Endpoint: srv.URL, AccessKeyID: "AKIAIOSFODNN7EXAMPLE",
-				SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", HTTPClient: srv.Client()}, nil)
+			return fakeBedrockProvider(srv)
 		},
 		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
 	}}

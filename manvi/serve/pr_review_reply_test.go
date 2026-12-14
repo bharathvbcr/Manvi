@@ -173,11 +173,7 @@ func TestATimedOutReviewReportsItsDeadlineAndSpend(t *testing.T) {
 	const timeout = 2 * time.Second
 	mod := &PRReviewModule{Deps: PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{
-				Region: "us-east-1", Endpoint: srv.URL,
-				AccessKeyID: "AKIAIOSFODNN7EXAMPLE", SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				HTTPClient: srv.Client(),
-			}, nil)
+			return fakeBedrockProvider(srv)
 		},
 		SigningKeyID: "test-pr-signer",
 		SigningKey:   priv,
@@ -234,11 +230,7 @@ func TestAStalledReviewerDoesNotStarveTheOthers(t *testing.T) {
 	})
 	mod := &PRReviewModule{Deps: PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{
-				Region: "us-east-1", Endpoint: srv.URL,
-				AccessKeyID: "AKIAIOSFODNN7EXAMPLE", SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				HTTPClient: srv.Client(),
-			}, nil)
+			return fakeBedrockProvider(srv)
 		},
 		SigningKeyID: "test-pr-signer",
 		SigningKey:   priv,
@@ -294,11 +286,7 @@ func TestDefaultReviewerOutputIsTheModelsCeiling(t *testing.T) {
 	})
 	mod := &PRReviewModule{Deps: PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{
-				Region: "us-east-1", Endpoint: srv.URL,
-				AccessKeyID: "AKIAIOSFODNN7EXAMPLE", SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				HTTPClient: srv.Client(),
-			}, nil)
+			return fakeBedrockProvider(srv)
 		},
 		SigningKeyID: "test-pr-signer",
 		SigningKey:   priv,
@@ -350,11 +338,7 @@ func TestAReviewOnATierTheModelLacksIsRefusedUpFront(t *testing.T) {
 	})
 	mod := &PRReviewModule{Deps: PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{
-				Region: "us-east-1", Endpoint: srv.URL,
-				AccessKeyID: "AKIAIOSFODNN7EXAMPLE", SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				HTTPClient: srv.Client(),
-			}, nil)
+			return fakeBedrockProvider(srv)
 		},
 	}}
 	model := "us.anthropic.claude-haiku-5-5"
@@ -398,11 +382,7 @@ func TestAnAllowanceAboveTheModelsLimitIsRefusedUpFront(t *testing.T) {
 	})
 	mod := &PRReviewModule{Deps: PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{
-				Region: "us-east-1", Endpoint: srv.URL,
-				AccessKeyID: "AKIAIOSFODNN7EXAMPLE", SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				HTTPClient: srv.Client(),
-			}, nil)
+			return fakeBedrockProvider(srv)
 		},
 	}, noGateRigor: true}
 	model := "deepseek.v3.2"

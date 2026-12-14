@@ -14,7 +14,6 @@ import (
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 )
 
 // fakeBlastDevmap is a DevmapClient that also answers extended queries, the
@@ -118,13 +117,7 @@ func reviewModuleWith(t *testing.T, devmap func(string) DevmapClient) (*PRReview
 	})
 	return &PRReviewModule{Deps: PRReviewDeps{
 		NewBedrock: func() llm.Provider {
-			return bedrock.New(bedrock.Config{
-				Region:          "us-east-1",
-				Endpoint:        srv.URL,
-				AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-				SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-				HTTPClient:      srv.Client(),
-			}, nil)
+			return fakeBedrockProvider(srv)
 		},
 		Devmap: devmap,
 	}, noGateRigor: true}, calls
@@ -381,7 +374,7 @@ func assertWidenedDiffReachesPrompt(t *testing.T, prompt string) {
 	delta := strings.Index(prompt, "+func B() int { return 20 }")
 	widened := strings.Index(prompt, prWidenedDiffHeading)
 	change := strings.Index(prompt, "+func A() int { return 10 }")
-	if delta < 0 || widened < 0 || change < 0 || !(delta < widened && widened < change) {
+	if delta < 0 || widened < 0 || change < 0 || delta >= widened || widened >= change {
 		t.Fatalf("prompt must hold the delta diff, then the widened files' PR diff (delta=%d heading=%d change=%d):\n%s", delta, widened, change, prompt)
 	}
 }

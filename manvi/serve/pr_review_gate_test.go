@@ -28,16 +28,7 @@ func forkedRepo(t *testing.T) (root, baseTip, forkPoint, head string) {
 	}
 	git := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
+		return gitIn(t, dir, args...)
 	}
 	write := func(name, body string) {
 		t.Helper()
@@ -174,16 +165,7 @@ func linearRepo(t *testing.T, newA string) (root, base, head string) {
 	}
 	git := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
+		return gitIn(t, dir, args...)
 	}
 	git("init", "--quiet", "--initial-branch=main")
 	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("package main\n\n// A returns one.\nfunc A() int { return 1 }\n"), 0o600); err != nil {
@@ -253,32 +235,25 @@ func TestPRGateRunsDCVerifyUnderManvisDeadline(t *testing.T) {
 	tools := t.TempDir()
 	stub := func(name string) string {
 		p := filepath.Join(tools, name)
-		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 			t.Fatal(err)
 		}
 		return p
 	}
 	resolved, pinned := stub("dcverify-env"), stub("dcverify-pinned")
 	t.Setenv("MANVI_VERIFY_BINARY", resolved)
-	root, base, head := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
-	gitIn := func(args ...string) string {
+	root, base, _ := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
+	git := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@example.com")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
+		return gitIn(t, root, args...)
 	}
 	if err := os.WriteFile(filepath.Join(root, "Spec.lean"), []byte("theorem t : True := trivial\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gitIn("add", "Spec.lean")
-	gitIn("commit", "-qm", "lean")
-	head = gitIn("rev-parse", "HEAD")
-	diff := gitIn("diff", base, head)
+	git("add", "Spec.lean")
+	git("commit", "-qm", "lean")
+	head := git("rev-parse", "HEAD")
+	diff := git("diff", base, head)
 	want, lean := devcouncil.RigorLeanDeadline(diff)
 	if !lean || want <= 240*time.Second {
 		t.Fatalf("Manvi's deadline for a Lean range is %v; the test needs it past DevCouncil's 240s default", want)
@@ -297,7 +272,7 @@ func TestPRGateRunsDCVerifyUnderManvisDeadline(t *testing.T) {
 			var gotBin string
 			var gotTimeout time.Duration
 			mod.gateRigorSeen = func(b string, d time.Duration) { gotBin, gotTimeout = b, d }
-			mb := gitIn("merge-base", base, head)
+			mb := git("merge-base", base, head)
 			mod.runPRGate(context.Background(), root, base, mb, head, nil, errors.New("no blast"))
 			if gotBin != c.wantBinary || gotTimeout != want {
 				t.Fatalf("gate dcverify = %q under %v, want %q under %v", gotBin, gotTimeout, c.wantBinary, want)
@@ -311,7 +286,7 @@ func TestPRGateRunsDCVerifyUnderManvisDeadline(t *testing.T) {
 func TestPRGateKeepsDevCouncilsDeadlineWithoutLean(t *testing.T) {
 	t.Setenv("DC_VERIFY_LEAN_KERNEL", "")
 	stub := filepath.Join(t.TempDir(), "dcverify")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 		t.Fatal(err)
 	}
 	t.Setenv("MANVI_VERIFY_BINARY", stub)
@@ -338,7 +313,7 @@ func TestPRGatePinnedVerifierWithoutAResolvedClientIsMissing(t *testing.T) {
 	}
 	root, base, head := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
 	pinned := filepath.Join(t.TempDir(), "dcverify")
-	if err := os.WriteFile(pinned, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+	if err := os.WriteFile(pinned, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 		t.Fatal(err)
 	}
 	t.Setenv("MANVI_VERIFY_BINARY", "")

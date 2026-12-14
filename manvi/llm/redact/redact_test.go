@@ -132,17 +132,37 @@ func writeFakeScript(t *testing.T, body string) string {
 		t.Skip("shell script helper requires unix")
 	}
 	p := filepath.Join(t.TempDir(), "dcredact")
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 		t.Fatal(err)
 	}
 	return p
 }
 
+// textOf is b's text, failing the test when b is not a text block.
+func textOf(t *testing.T, b llm.ContentBlock) string {
+	t.Helper()
+	tb, ok := b.(llm.TextBlock)
+	if !ok {
+		t.Fatalf("content block is %T, want llm.TextBlock", b)
+	}
+	return tb.Text
+}
+
+// toolResultOf is b as a tool result, failing the test when it is not one.
+func toolResultOf(t *testing.T, b llm.ContentBlock) llm.ToolResultBlock {
+	t.Helper()
+	tr, ok := b.(llm.ToolResultBlock)
+	if !ok {
+		t.Fatalf("content block is %T, want llm.ToolResultBlock", b)
+	}
+	return tr
+}
+
 func TestStreamScrubsSystemTextAndToolResultsAndPreservesCallerRequest(t *testing.T) {
 	const (
-		awsKey        = "AKIAIOSFODNN7EXAMPLE"
+		awsKey        = "AKIAIOSFODNN7EXAMPLE" //nolint:gosec // G101: AWS's documented example key, the secret this test checks is scrubbed
 		ghToken       = "ghp_1234567890abcdefghijklmnopQRSTUV"
-		processSecret = "manvi-super-secret-process-credential-998877"
+		processSecret = "manvi-super-secret-process-credential-998877" //nolint:gosec // G101: a fake secret this test checks is scrubbed
 	)
 
 	credScrubber := credentials.NewScrubber()
@@ -204,13 +224,13 @@ func TestStreamScrubsSystemTextAndToolResultsAndPreservesCallerRequest(t *testin
 		}
 	}
 
-	gotUserText := got.Messages[0].Content[0].(llm.TextBlock).Text
+	gotUserText := textOf(t, got.Messages[0].Content[0])
 	if strings.Contains(gotUserText, ghToken) {
 		t.Errorf("scrubbed user TextBlock still contains ghToken: %q", gotUserText)
 	}
 
-	gotToolRes := got.Messages[0].Content[1].(llm.ToolResultBlock)
-	gotToolText := gotToolRes.Content[0].(llm.TextBlock).Text
+	gotToolRes := toolResultOf(t, got.Messages[0].Content[1])
+	gotToolText := textOf(t, gotToolRes.Content[0])
 	if strings.Contains(gotToolText, processSecret) {
 		t.Errorf("scrubbed ToolResultBlock still contains processSecret: %q", gotToolText)
 	}
@@ -218,7 +238,7 @@ func TestStreamScrubsSystemTextAndToolResultsAndPreservesCallerRequest(t *testin
 		t.Errorf("expected credentials.Redacted marker in ToolResultBlock: %q", gotToolText)
 	}
 
-	gotNestedText := gotToolRes.Content[1].(llm.ToolResultBlock).Content[0].(llm.TextBlock).Text
+	gotNestedText := textOf(t, toolResultOf(t, gotToolRes.Content[1]).Content[0])
 	if strings.Contains(gotNestedText, awsKey) {
 		t.Errorf("scrubbed nested ToolResultBlock still contains awsKey: %q", gotNestedText)
 	}
@@ -227,17 +247,17 @@ func TestStreamScrubsSystemTextAndToolResultsAndPreservesCallerRequest(t *testin
 	if !strings.Contains(origReq.System, awsKey) || !strings.Contains(origReq.System, processSecret) {
 		t.Errorf("caller origReq.System was mutated: %q", origReq.System)
 	}
-	if !strings.Contains(origReq.Messages[0].Content[0].(llm.TextBlock).Text, ghToken) {
+	if !strings.Contains(textOf(t, origReq.Messages[0].Content[0]), ghToken) {
 		t.Errorf("caller origReq user TextBlock was mutated")
 	}
-	origNested := origReq.Messages[0].Content[1].(llm.ToolResultBlock).Content[1].(llm.ToolResultBlock).Content[0].(llm.TextBlock).Text
+	origNested := textOf(t, toolResultOf(t, toolResultOf(t, origReq.Messages[0].Content[1]).Content[1]).Content[0])
 	if !strings.Contains(origNested, awsKey) {
 		t.Errorf("caller origReq nested ToolResultBlock was mutated")
 	}
 }
 
 func TestStreamFailsClosedWithZeroInnerCallsAndZeroBudgetReservations(t *testing.T) {
-	const rawSecret = "AKIAIOSFODNN7EXAMPLE"
+	const rawSecret = "AKIAIOSFODNN7EXAMPLE" //nolint:gosec // G101: AWS's documented example key, the secret this test checks never leaves
 	const promptFragment = "UNIQUE_DIFF_FRAGMENT_DO_NOT_ECHO"
 
 	newMetered := func(t *testing.T) (*budget.Provider, *budget.Ledger, *recordingProvider) {
@@ -442,7 +462,7 @@ func TestStreamFailsClosedWithZeroInnerCallsAndZeroBudgetReservations(t *testing
 		if len(inner.requests) != 1 {
 			t.Fatalf("expected 1 inner call, got %d", len(inner.requests))
 		}
-		gotText := inner.requests[0].Messages[0].Content[0].(llm.TextBlock).Text
+		gotText := textOf(t, inner.requests[0].Messages[0].Content[0])
 		if strings.Contains(gotText, rawSecret) {
 			t.Fatalf("rawSecret leaked to inner provider: %q", gotText)
 		}
