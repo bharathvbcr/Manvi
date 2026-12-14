@@ -374,6 +374,32 @@ func Project(e session.Event) []Event {
 			return []Event{decodeFailure(e, err)}
 		}
 		return diagnostic(e, base, data)
+
+	case session.LeaseChanged:
+		var data session.LeaseChangedData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		base.Kind = KindLease
+		switch data.Action {
+		case "acquired":
+			base.TaskID = data.TaskID
+			if data.Owner != "" {
+				base.Text = fmt.Sprintf("acquired lease on %s (%s)", data.TaskID, data.Owner)
+			} else {
+				base.Text = fmt.Sprintf("acquired lease on %s", data.TaskID)
+			}
+		case "released":
+			base.TaskID = ""
+			if data.Owner != "" {
+				base.Text = fmt.Sprintf("released lease on %s (%s)", data.TaskID, data.Owner)
+			} else {
+				base.Text = fmt.Sprintf("released lease on %s", data.TaskID)
+			}
+		default:
+			return nil
+		}
+		return []Event{base}
 	}
 	return nil
 }

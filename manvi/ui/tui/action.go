@@ -82,6 +82,12 @@ type (
 	}
 	// ActionTurnStarted marks a session busy.
 	ActionTurnStarted struct{ SessionID string }
+	// ActionLiveUsage carries cumulative in-turn token spend for an active turn.
+	ActionLiveUsage struct {
+		SessionID    string
+		InputTokens  int
+		OutputTokens int
+	}
 	// ActionTurnEnded marks it idle. Err is non-nil if the turn failed.
 	// Canceled is true when the turn ended due to context cancellation.
 	ActionTurnEnded struct {
@@ -116,6 +122,7 @@ func (ActionSetDraft) action()        {}
 func (ActionEvent) action()           {}
 func (ActionApprovalRequest) action() {}
 func (ActionTurnStarted) action()     {}
+func (ActionLiveUsage) action()       {}
 func (ActionTurnEnded) action()       {}
 func (ActionSessionAdded) action()    {}
 func (ActionNotice) action()          {}

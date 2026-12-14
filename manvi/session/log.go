@@ -150,6 +150,9 @@ const (
 	// read-only lookup, tracking consecutive run length without refusing or
 	// altering tool results.
 	SerialLookupObserved Type = "telemetry/serial_lookup"
+	// LeaseChanged records a task lease acquisition or release for the session,
+	// without ever recording the lease token credential.
+	LeaseChanged Type = "lease/changed"
 )
 
 // Event is one durable record.
@@ -212,6 +215,13 @@ type (
 		Tool         string `json:"tool"`
 		Consecutive  int    `json:"consecutive"`
 		BatchOffered bool   `json:"batch_offered"`
+	}
+	// LeaseChangedData records a task lease acquisition or release. The lease
+	// token is a credential and is never stored here.
+	LeaseChangedData struct {
+		TaskID string `json:"task_id"`
+		Action string `json:"action"`
+		Owner  string `json:"owner,omitempty"`
 	}
 	// PromptAssembledData is the account of one system prompt's assembly.
 	PromptAssembledData struct {

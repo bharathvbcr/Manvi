@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -302,6 +303,9 @@ type tuiSession struct {
 	// this face reports is the whole bill rather than the dispatching agent's
 	// share of it.
 	subMeter *subAgentMeter
+	// liveUsage tracks cumulative in-turn token spend from parent StepEnd
+	// records and s.subMeter deltas to post ActionLiveUsage to the TUI runner.
+	liveUsage *liveTurnUsage
 
 	// attachMu guards the resolved-provider block below.
 	//
@@ -714,13 +718,155 @@ func newSessionStateWithLog(reg *flags.Registry, id, storeID string, log *sessio
 		replayToolActivations(log, pipeline)
 	}
 	attachToolActivationLogger(log, pipeline)
+	attachLeaseLogger(log, native)
 	return &tuiSession{
 		id: id, title: "session " + id, storeID: storeID,
 		log:    log,
 		gate:   native.Gate(),
 		native: native, pipeline: pipeline,
-		subMeter: &subAgentMeter{},
+		subMeter:  &subAgentMeter{},
+		liveUsage: &liveTurnUsage{},
 	}, nil
+}
+
+// sessionLeaseSink persists task lease acquisitions and releases to the
+// session log so live sessions and resumed sessions project ui.KindLease.
+// The lease token is a credential and is deliberately never recorded.
+type sessionLeaseSink struct {
+	sess *devcouncil.Session
+	log  *session.Log
+}
+
+func (s sessionLeaseSink) HoldLease(taskID, _ string) {
+	if s.log == nil || taskID == "" {
+		return
+	}
+	owner := ""
+	if s.sess != nil {
+		owner = s.sess.State().Owner
+	}
+	_, _ = s.log.Append(session.LeaseChanged, session.LeaseChangedData{
+		TaskID: taskID,
+		Action: "acquired",
+		Owner:  owner,
+	})
+}
+
+func (s sessionLeaseSink) DropLease(taskID string) {
+	if s.log == nil || taskID == "" {
+		return
+	}
+	owner := ""
+	if s.sess != nil {
+		owner = s.sess.State().Owner
+	}
+	_, _ = s.log.Append(session.LeaseChanged, session.LeaseChangedData{
+		TaskID: taskID,
+		Action: "released",
+		Owner:  owner,
+	})
+}
+
+func attachLeaseLogger(log *session.Log, native *devcouncil.Registry) {
+	if log == nil || native == nil {
+		return
+	}
+	root := native.RootSession()
+	if root == nil {
+		return
+	}
+	root.SetLeaseSink(sessionLeaseSink{sess: root, log: log})
+}
+
+// liveTurnUsage tracks cumulative in-turn token spend across parent StepEnd
+// events and delegated sub-agent completions.
+type liveTurnUsage struct {
+	mu           sync.Mutex
+	parentIn     int
+	parentOut    int
+	subBeforeIn  int
+	subBeforeOut int
+}
+
+func (u *liveTurnUsage) start(subBaseline devcouncil.SubAgentUsage) {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	u.parentIn = 0
+	u.parentOut = 0
+	u.subBeforeIn = subBaseline.InputTokens
+	u.subBeforeOut = subBaseline.OutputTokens
+	u.mu.Unlock()
+}
+
+func (u *liveTurnUsage) addParent(in, out int, subNow devcouncil.SubAgentUsage) (int, int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if in > 0 {
+		u.parentIn += in
+	}
+	if out > 0 {
+		u.parentOut += out
+	}
+	return u.totalsLocked(subNow)
+}
+
+func (u *liveTurnUsage) onSubAgent(subNow devcouncil.SubAgentUsage) (int, int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.totalsLocked(subNow)
+}
+
+func (u *liveTurnUsage) totalsLocked(subNow devcouncil.SubAgentUsage) (int, int) {
+	subIn := subNow.InputTokens - u.subBeforeIn
+	if subIn < 0 {
+		subIn = 0
+	}
+	subOut := subNow.OutputTokens - u.subBeforeOut
+	if subOut < 0 {
+		subOut = 0
+	}
+	return u.parentIn + subIn, u.parentOut + subOut
+}
+
+func attachLiveUsageObserver(s *tuiSession, post func(tui.Action)) {
+	if s == nil || post == nil {
+		return
+	}
+	if s.liveUsage == nil {
+		s.liveUsage = &liveTurnUsage{}
+	}
+	if s.log != nil {
+		s.log.Observe(func(e session.Event) {
+			switch e.Type {
+			case session.TurnStart:
+				s.liveUsage.start(s.subMeter.Total())
+			case session.StepEnd:
+				if len(e.Data) == 0 {
+					return
+				}
+				var data session.StepEndData
+				if err := json.Unmarshal(e.Data, &data); err != nil {
+					return
+				}
+				if data.Usage.InputTokens <= 0 && data.Usage.OutputTokens <= 0 {
+					return
+				}
+				in, out := s.liveUsage.addParent(data.Usage.InputTokens, data.Usage.OutputTokens, s.subMeter.Total())
+				post(tui.ActionLiveUsage{SessionID: s.id, InputTokens: in, OutputTokens: out})
+			}
+		})
+	}
+	if s.subMeter != nil {
+		s.subMeter.SetObserver(func() {
+			in, out := s.liveUsage.onSubAgent(s.subMeter.Total())
+			if in <= 0 && out <= 0 {
+				return
+			}
+			post(tui.ActionLiveUsage{SessionID: s.id, InputTokens: in, OutputTokens: out})
+		})
+	}
 }
 
 // Settings reports the flag catalogue for the settings picker.
@@ -806,18 +952,25 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 			return "", "", fmt.Errorf("this session could not be given a durable identifier: %w", err)
 		}
 	}
-	s, err := newSessionState(h.reg, id, storeID, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+	var s *tuiSession
+	if resumedLog != nil {
+		s, err = newSessionStateWithLog(h.reg, id, storeID, resumedLog, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+	} else {
+		s, err = newSessionState(h.reg, id, storeID, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+	}
 	if err != nil {
 		return "", "", err
-	}
-	if resumedLog != nil {
-		s.log = resumedLog
 	}
 
 	sink := h.sinkFor(id)
 	// The face reads the log rather than a stream emitted beside it, so what
 	// the terminal shows is by construction what the model saw.
 	s.log.Observe(ui.ProjectSink(sink))
+	attachLiveUsageObserver(s, func(a tui.Action) {
+		if h.runner != nil {
+			h.runner.Send(a)
+		}
+	})
 
 	h.mu.Lock()
 	h.sessions[id] = s
@@ -848,6 +1001,16 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 			Text:     provider + " has no usable model: " + unresolved,
 			Degraded: []string{"a turn cannot be sent until a model is set"},
 		})
+	}
+	if resumedLog != nil {
+		for _, e := range resumedLog.Events() {
+			if e.Type != session.LeaseChanged {
+				continue
+			}
+			for _, out := range ui.Project(e) {
+				sink.Emit(out)
+			}
+		}
 	}
 	return s.id, s.title, nil
 }
@@ -1616,6 +1779,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	// Taken before the turn runs, so what it spends on children can be told
 	// apart from what earlier turns of this session already spent.
 	before := s.subMeter.ByModel()
+	s.liveUsage.start(s.subMeter.Total())
 
 	loop, err := newTurnLoop(turnFace{
 		maxTokens: tuiMaxTokens(at.provider.Name()),
@@ -1678,10 +1842,15 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 			Text: "this session is not being saved: " + persistErr.Error(),
 		})
 	}
+	own := turnUsage(at.provider, at.model, outcome)
+	delegated := s.subMeter.Since(before)
 	if err != nil {
+		if own.Any() || len(delegated) > 0 {
+			sink.Emit(usageEvent(own, delegated))
+		}
 		return err
 	}
-	h.reportTurn(sink, turnUsage(at.provider, at.model, outcome), s.subMeter.Since(before), outcome)
+	h.reportTurn(sink, own, delegated, outcome)
 	return nil
 }
 
