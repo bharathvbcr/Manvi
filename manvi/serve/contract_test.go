@@ -1514,7 +1514,7 @@ func TestServeContractUnknownRequestFieldsMatchRuntime(t *testing.T) {
 		Modules: []Module{
 			WorkbenchModule{
 				Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify,
-				Configuration: &EnhancementConfiguration{OK: true, Provider: "local", Model: "test"},
+				Configuration:   &EnhancementConfiguration{OK: true, Provider: "local", Model: "test"},
 				LegacyCRUDProxy: true,
 			},
 			HarnessModule{Resolver: harnessResolver},
@@ -1565,16 +1565,16 @@ func TestServeContractUnknownRequestFieldsMatchRuntime(t *testing.T) {
 	const unknownField = "__manvi_unknown_additive_field"
 	repoRoot := devmapRoot(t)
 	basePayloads := map[string]string{
-		OpHello:              `{"protocol":1,"` + unknownField + `":true}`,
-		OpPolicyCheckFile:    `{"root":` + quote(repoRoot) + `,"path":"a.go","op":"write","` + unknownField + `":true}`,
-		OpPolicyCheckCommand: `{"root":` + quote(repoRoot) + `,"command":"go test ./...","` + unknownField + `":true}`,
-		OpChatForget:         `{"session_id":"s1","` + unknownField + `":true}`,
-		OpServeCancel:        `{"id":"missing","` + unknownField + `":true}`,
-		OpServeStopAll:       `{"wait_ms":1,"` + unknownField + `":true}`,
-		OpHarnessResolve:     `{"session_id":"s1","provider":"local","spec":{"kind":"named","name":"registered"},"` + unknownField + `":true}`,
-		OpWorkReviewPR:       `{"checkout_path":` + quote(repoRoot) + `,"base_sha":"` + strings.Repeat("a", 40) + `","head_sha":"` + strings.Repeat("b", 40) + `","budget_envelope":{"max_spend_nano_usd":1000},"repo":"o/r","pr_number":1,"` + unknownField + `":true}`,
+		OpHello:                     `{"protocol":1,"` + unknownField + `":true}`,
+		OpPolicyCheckFile:           `{"root":` + quote(repoRoot) + `,"path":"a.go","op":"write","` + unknownField + `":true}`,
+		OpPolicyCheckCommand:        `{"root":` + quote(repoRoot) + `,"command":"go test ./...","` + unknownField + `":true}`,
+		OpChatForget:                `{"session_id":"s1","` + unknownField + `":true}`,
+		OpServeCancel:               `{"id":"missing","` + unknownField + `":true}`,
+		OpServeStopAll:              `{"wait_ms":1,"` + unknownField + `":true}`,
+		OpHarnessResolve:            `{"session_id":"s1","provider":"local","spec":{"kind":"named","name":"registered"},"` + unknownField + `":true}`,
+		OpWorkReviewPR:              `{"checkout_path":` + quote(repoRoot) + `,"base_sha":"` + strings.Repeat("a", 40) + `","head_sha":"` + strings.Repeat("b", 40) + `","budget_envelope":{"max_spend_nano_usd":1000},"repo":"o/r","pr_number":1,"` + unknownField + `":true}`,
 		"work.runs.managed.prepare": `{"id":"run-missing","request_id":"req-1","expected_revision":1,"` + unknownField + `":true}`,
-		OpWorkAssistComplete: `{"system":"s","user":"u","max_output_tokens":16,"dry_run":true,"` + unknownField + `":true}`,
+		OpWorkAssistComplete:        `{"system":"s","user":"u","max_output_tokens":16,"dry_run":true,"` + unknownField + `":true}`,
 	}
 
 	isUnknownFieldError := func(e *Error) bool {

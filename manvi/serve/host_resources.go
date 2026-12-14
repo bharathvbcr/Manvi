@@ -429,14 +429,14 @@ type HostResourceSteward struct {
 	sampler HostResourceSampler
 	now     func() time.Time
 
-	mu       sync.RWMutex
-	gov      *resourceGovernor
-	status   HostResourceStatusResult
-	dirs     HostResourceDirectivesResult
-	runMu    sync.Mutex
-	cancel   context.CancelFunc
-	done     chan struct{}
-	running  bool
+	mu      sync.RWMutex
+	gov     *resourceGovernor
+	status  HostResourceStatusResult
+	dirs    HostResourceDirectivesResult
+	runMu   sync.Mutex
+	cancel  context.CancelFunc
+	done    chan struct{}
+	running bool
 }
 
 // NewHostResourceSteward constructs an embedded host resource steward. Unless

@@ -93,14 +93,14 @@ type MaviApprovalRequest struct {
 
 // MaviPollResult returns buffered events, liveness, and supervisor telemetry.
 type MaviPollResult struct {
-	Events           []MaviEvent           `json:"events"`
-	Pending          []MaviApprovalRequest `json:"pending,omitempty"`
-	Ended            bool                  `json:"ended"`
-	ExitError        string                `json:"exit_error,omitempty"`
-	Stalled          bool                  `json:"stalled,omitempty"`
-	NoProgressSteps  int                   `json:"no_progress_steps,omitempty"`
-	Repeated         bool                  `json:"repeated,omitempty"`
-	TruncatedBySteps bool                  `json:"truncated_by_steps,omitempty"`
+	Events             []MaviEvent           `json:"events"`
+	Pending            []MaviApprovalRequest `json:"pending,omitempty"`
+	Ended              bool                  `json:"ended"`
+	ExitError          string                `json:"exit_error,omitempty"`
+	Stalled            bool                  `json:"stalled,omitempty"`
+	NoProgressSteps    int                   `json:"no_progress_steps,omitempty"`
+	Repeated           bool                  `json:"repeated,omitempty"`
+	TruncatedBySteps   bool                  `json:"truncated_by_steps,omitempty"`
 	CostUSD            float64               `json:"cost_usd,omitempty"`
 	BudgetExceeded     bool                  `json:"budget_exceeded,omitempty"`
 	ResourceTier       ResourceTier          `json:"resource_tier,omitempty"`

@@ -26,18 +26,18 @@ type continueReceiptSnapshot struct {
 // once a job ends or is swept from r.jobs. It deliberately drops job.output,
 // callbacks, provider references, and other heavy state.
 type runHistoryEntry struct {
-	id               string
-	recordedAt       time.Time
-	elem             *list.Element
-	hasCont          bool
-	turns            int
-	maxTurns         int
-	unresolved       bool
-	receipts         map[string]continueReceiptSnapshot
-	stalled          bool
-	noProgressSteps  int
-	repeated         bool
-	truncatedBySteps bool
+	id                 string
+	recordedAt         time.Time
+	elem               *list.Element
+	hasCont            bool
+	turns              int
+	maxTurns           int
+	unresolved         bool
+	receipts           map[string]continueReceiptSnapshot
+	stalled            bool
+	noProgressSteps    int
+	repeated           bool
+	truncatedBySteps   bool
 	costUSD            float64
 	budgetExceeded     bool
 	resourceTier       ResourceTier
