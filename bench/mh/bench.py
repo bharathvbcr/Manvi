@@ -475,3 +475,46 @@ def load_tasks(names=None, tasks_dir=TASKS_DIR):
 # (tactics flags, containment backend, worker output for the log). The harness
 # copies it into the episode event; the model never sees it.
 Task.last_record = None
+
+
+def main(argv=None):
+    """Stdlib-only CLI bridge so external runners delegate grading to Task.verify."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="python3 -m mh.bench",
+        description="Run isolated hidden-test verification for a benchmark task.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    vp = sub.add_parser("verify", help="Verify a materialised episode sandbox.")
+    vp.add_argument("--task", required=True, help="Task name under tasks directory.")
+    vp.add_argument("--sandbox", required=True, help="Path to the episode sandbox directory.")
+    vp.add_argument(
+        "--tasks-dir",
+        default=TASKS_DIR,
+        help="Path to the benchmark tasks directory (default: bench/tasks).",
+    )
+    args = parser.parse_args(argv)
+    if args.command == "verify":
+        if not os.path.isdir(args.sandbox):
+            print(f"sandbox directory does not exist: {args.sandbox}", file=sys.stderr)
+            return 2
+        tasks = load_tasks([args.task], tasks_dir=args.tasks_dir)
+        task = tasks[0]
+        passed, output = task.verify(args.sandbox)
+        payload = {
+            "task": task.name,
+            "passed": bool(passed),
+            "output": output,
+            "model_facing": model_facing(passed, output),
+            "record": task.last_record,
+        }
+        json.dump(payload, sys.stdout)
+        sys.stdout.write("\n")
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

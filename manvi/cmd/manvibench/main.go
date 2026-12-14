@@ -1,0 +1,167 @@
+// Command manvibench drives Manvi's production Go agent.Loop in-process
+// against the 19 hidden-test coding tasks in bench/tasks/, enforcing OS
+// containment, delegating hidden-test verification to `python3 -m mh.bench verify`,
+// recording white-box Go telemetry, and writing bench/compare.py-compatible
+// episode and summary.json files.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func main() {
+	if err := runCLI(os.Args[1:]); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "manvibench: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runCLI(args []string) error {
+	fs := flag.NewFlagSet("manvibench", flag.ContinueOnError)
+	var (
+		benchRoot        string
+		tasksDir         string
+		resultsDir       string
+		workDir          string
+		provider         string
+		model            string
+		configName       string
+		tag              string
+		tasksCSV         string
+		repeat           int
+		repOffset        int
+		maxSteps         int
+		timeout          time.Duration
+		effort           string
+		effortCeiling    string
+		coreToolsOnly    bool
+		force            bool
+		shareGPU         bool
+		allowUncontained bool
+		cpuProfile       string
+		memProfile       string
+	)
+	fs.StringVar(&benchRoot, "bench-root", defaultBenchRoot(), "Path to the bench/ directory")
+	fs.StringVar(&tasksDir, "tasks-dir", "", "Path to bench/tasks/ (default: <bench-root>/tasks)")
+	fs.StringVar(&resultsDir, "results-dir", "", "Path to bench/results/ (default: <bench-root>/results)")
+	fs.StringVar(&workDir, "work-dir", "", "Working directory for episode sandboxes")
+	fs.StringVar(&provider, "provider", "", "LLM provider adapter (anthropic, gemini, xai, local, labs, bedrock)")
+	fs.StringVar(&model, "model", "", "Model ID to evaluate")
+	fs.StringVar(&configName, "config", "manvi", "Benchmark cell config name")
+	fs.StringVar(&tag, "tag", "", "Benchmark cell tag (default: UTC timestamp)")
+	fs.StringVar(&tasksCSV, "tasks", "", "Comma-separated subset of task names (default: all 19 tasks)")
+	fs.IntVar(&repeat, "repeat", 1, "Number of repeats per task")
+	fs.IntVar(&repOffset, "rep-offset", 0, "Starting repeat index")
+	fs.IntVar(&maxSteps, "max-steps", 0, "Maximum agent steps per episode (0 uses harness default)")
+	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "Wall-clock timeout per episode")
+	fs.StringVar(&effort, "effort", "", "Initial reasoning effort tier")
+	fs.StringVar(&effortCeiling, "effort-ceiling", "", "Maximum reasoning effort escalation ceiling")
+	fs.BoolVar(&coreToolsOnly, "core-tools-only", false, "Restrict offered tools to the core subset")
+	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
+	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
+	fs.BoolVar(&allowUncontained, "allow-uncontained", false, "Explicitly opt out of OS containment (unsafe)")
+	fs.StringVar(&cpuProfile, "cpuprofile", "", "Write Go CPU profile to this file")
+	fs.StringVar(&memProfile, "memprofile", "", "Write Go heap memory profile to this file")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if cpuProfile != "" {
+		f, err := os.Create(cpuProfile)
+		if err != nil {
+			return fmt.Errorf("create cpuprofile %q: %w", cpuProfile, err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("start cpuprofile: %w", err)
+		}
+		defer func() {
+			pprof.StopCPUProfile()
+			_ = f.Close()
+		}()
+	}
+
+	var taskNames []string
+	if strings.TrimSpace(tasksCSV) != "" {
+		for _, part := range strings.Split(tasksCSV, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				taskNames = append(taskNames, t)
+			}
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := Run(ctx, RunnerConfig{
+		BenchRoot:        benchRoot,
+		TasksDir:         tasksDir,
+		ResultsDir:       resultsDir,
+		WorkDir:          workDir,
+		Provider:         provider,
+		Model:            model,
+		ConfigName:       configName,
+		Tag:              tag,
+		Tasks:            taskNames,
+		Repeat:           repeat,
+		RepOffset:        repOffset,
+		MaxSteps:         maxSteps,
+		Timeout:          timeout,
+		Effort:           effort,
+		EffortCeiling:    effortCeiling,
+		CoreToolsOnly:    coreToolsOnly,
+		Force:            force,
+		ShareGPU:         shareGPU,
+		AllowUncontained: allowUncontained,
+		Out:              os.Stdout,
+		Notes:            os.Stderr,
+	})
+	if err != nil {
+		return err
+	}
+
+	if memProfile != "" {
+		f, err := os.Create(memProfile)
+		if err != nil {
+			return fmt.Errorf("create memprofile %q: %w", memProfile, err)
+		}
+		runtime.GC()
+		if err := pprof.WriteHeapProfile(f); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("write memprofile: %w", err)
+		}
+		_ = f.Close()
+	}
+
+	_, _ = fmt.Fprintf(os.Stdout, "[manvibench] cell %v/%v passed (%v%%)  written=%d kept=%d  -> %s\n",
+		res.Summary["passed"], res.Summary["n"], res.Summary["pass_rate"],
+		res.EpisodesWritten, res.EpisodesKept, res.OutDir)
+	return nil
+}
+
+func defaultBenchRoot() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "bench"
+	}
+	for _, cand := range []string{
+		filepath.Join(cwd, "bench"),
+		filepath.Join(cwd, "..", "bench"),
+	} {
+		if info, err := os.Stat(filepath.Join(cand, "tasks")); err == nil && info.IsDir() {
+			return cand
+		}
+	}
+	return filepath.Join(cwd, "bench")
+}

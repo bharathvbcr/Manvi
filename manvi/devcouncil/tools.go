@@ -63,8 +63,16 @@ type Deps struct {
 	// directories) exempted from secret-file denials under ExecContainment.
 	// Paths outside Root (or Root itself) are rejected.
 	ExecContainmentAllowPaths []string
-	Store                     *store.Client
-	Gate                      *gate.Gate
+	// ExecContainmentDenyPaths names additional host paths (files or
+	// directories, such as benchmark task suites, enclosing .git directories,
+	// or .env files) denied for both read and write under ContainmentWorkspace.
+	ExecContainmentDenyPaths []string
+	// ExecContainmentTmpDir names an optional dedicated per-episode private
+	// temp/state directory permitted for writes under ContainmentWorkspace.
+	// When empty, Linux bwrap uses an ephemeral --tmpfs /tmp.
+	ExecContainmentTmpDir string
+	Store                 *store.Client
+	Gate                  *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.
