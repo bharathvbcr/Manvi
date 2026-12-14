@@ -112,9 +112,14 @@ func encodeConverseBody(req llm.Request, maxTokens int, serviceTier string) ([]b
 				})
 			case llm.ToolResultBlock:
 				var content []any
+				// A tool result carries text and images (a screenshot, say);
+				// Converse takes both inside toolResult, so neither is dropped.
 				for _, tb := range b.Content {
-					if t, ok := tb.(llm.TextBlock); ok {
+					switch t := tb.(type) {
+					case llm.TextBlock:
 						content = append(content, map[string]any{"text": t.Text})
+					case llm.ImageBlock:
+						content = append(content, converseImageBlock(t))
 					}
 				}
 				if len(content) == 0 {
@@ -132,15 +137,7 @@ func encodeConverseBody(req llm.Request, maxTokens int, serviceTier string) ([]b
 					},
 				})
 			case llm.ImageBlock:
-				format := converseImageFormat(b.MediaType)
-				blocks = append(blocks, map[string]any{
-					"image": map[string]any{
-						"format": format,
-						"source": map[string]any{
-							"bytes": base64.StdEncoding.EncodeToString(b.Data),
-						},
-					},
-				})
+				blocks = append(blocks, converseImageBlock(b))
 			}
 		}
 		if len(blocks) == 0 {
@@ -203,6 +200,19 @@ func encodeConverseBody(req llm.Request, maxTokens int, serviceTier string) ([]b
 		AdditionalModelRequestFields: additional,
 	}
 	return json.Marshal(body)
+}
+
+// converseImageBlock is an image as Converse takes it, in a message or inside a
+// tool result.
+func converseImageBlock(b llm.ImageBlock) map[string]any {
+	return map[string]any{
+		"image": map[string]any{
+			"format": converseImageFormat(b.MediaType),
+			"source": map[string]any{
+				"bytes": base64.StdEncoding.EncodeToString(b.Data),
+			},
+		},
+	}
 }
 
 func converseImageFormat(mediaType string) string {

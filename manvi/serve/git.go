@@ -3,14 +3,22 @@ package serve
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
+
+// gitWaitDelay bounds how long a cancelled or finished git is waited for once
+// it has gone: a filter or hook it started can hold its stderr pipe open, and
+// without a bound Wait waits for that child however long it runs.
+const gitWaitDelay = 2 * time.Second
 
 // runGit runs git in dir and reads at most limit bytes of stdout. The read
 // is capped during the copy: a worktree holding an unignored dependency tree
@@ -40,6 +48,11 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	// #nosec G204 -- the binary is the literal "git"; every caller places a
 	// request-supplied revision behind --end-of-options or verifies it first.
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-pager", "-c", "core.quotepath=false", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)...)
+	// Its own process group, so cancelling kills the clean filters and other
+	// programs git started as well as git: killing git alone left a filter
+	// holding a pipe, and the call waiting on it past every deadline.
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = gitWaitDelay
 	cmd.Dir = dir
 	// Built, not inherited: a hook or filter in the repository runs with it.
 	cmd.Env = childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
@@ -55,9 +68,21 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	out, readErr := io.ReadAll(io.LimitReader(pipe, int64(limit)+1))
 	if len(out) > limit {
 		out, truncated = out[:limit], true
+		proc.KillGroup(cmd.Process.Pid)
+		// Where there are no process groups (Windows) KillGroup does nothing;
+		// git itself still has to go, or it blocks writing to a full pipe.
 		_ = cmd.Process.Kill()
 	}
 	waitErr := cmd.Wait()
+	// ErrWaitDelay means git exited 0 and something it started still held
+	// stderr when the wait bound ran out. Git's output is complete; only its
+	// stderr may not be, and that is read only on failure.
+	if errors.Is(waitErr, exec.ErrWaitDelay) {
+		waitErr = nil
+		// Whatever is left holding the pipe is still in git's group, which
+		// keeps the id from being reused while it lives.
+		proc.KillGroup(cmd.Process.Pid)
+	}
 	switch {
 	case ctx.Err() != nil:
 		return nil, false, ctx.Err()
@@ -70,12 +95,31 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 }
 
 // applyGitPatch applies an untrusted unified diff, given on stdin, to the
-// worktree at wtDir. It carries the same two pins as runGit (core.hooksPath at
-// the null device, core.fsmonitor=false) and the built, allowlisted
-// environment, because the worktree is one the agent can write.
-func applyGitPatch(ctx context.Context, wtDir, patchDiff string) error {
-	// #nosec G204 -- the binary is the literal "git"; the patch is stdin data.
-	cmd := exec.CommandContext(ctx, "git", "--no-pager", "-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "apply", "--whitespace=nowarn", "-")
+// worktree at wtDir, restricted to includePaths via --include. It carries the
+// same two pins as runGit (core.hooksPath at the null device,
+// core.fsmonitor=false) and the built, allowlisted environment, because the
+// worktree is one the agent can write.
+func applyGitPatch(ctx context.Context, wtDir, patchDiff string, includePaths []string) error {
+	if len(includePaths) == 0 {
+		return fmt.Errorf("git apply: no approved include paths provided")
+	}
+	args := make([]string, 0, 8+len(includePaths))
+	args = append(args,
+		"--no-pager",
+		"-c", "core.hooksPath="+os.DevNull,
+		"-c", "core.fsmonitor=false",
+		"apply",
+		"--whitespace=nowarn",
+	)
+	for _, p := range includePaths {
+		if strings.TrimSpace(p) == "" {
+			return fmt.Errorf("git apply: empty include path")
+		}
+		args = append(args, "--include="+p)
+	}
+	args = append(args, "-")
+	// #nosec G204 -- the binary is the literal "git"; includePaths are pre-validated repo-relative paths and the patch is stdin data.
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = wtDir
 	cmd.Env = childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	cmd.Stdin = strings.NewReader(patchDiff)
