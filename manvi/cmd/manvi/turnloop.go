@@ -13,13 +13,26 @@ import (
 )
 
 // turnFace is what the faces that run an agent loop deliberately do
-// differently.
+// differently. Each difference is a field here rather than a line one face's
+// copy of the construction happened to have, which is how `manvi run` and the
+// TUI came to name different output bounds without either saying so.
 type turnFace struct {
+	// maxTokens is the output bound the face names. Zero leaves it to the
+	// adapter, which applies the window it discovered — what `manvi run`,
+	// sub-agents, and the TUI with the local provider want. For hosted
+	// providers the TUI names 8192; see tuiMaxTokens.
 	maxTokens int
-	maxSteps  int
-	readOnly  bool
-	check     *sensor
-	chatOnly  bool
+	// maxSteps is the turn's step ceiling.
+	maxSteps int
+	// readOnly offers only non-mutating tools, for a search child.
+	readOnly bool
+	// check is the end-of-turn sensor. Nil runs the loop without one, which
+	// only a sub-agent does: its written paths return to the parent through
+	// SubAgentResult.Wrote, and the parent's check covers them.
+	check *sensor
+	// chatOnly offers the model no tools. The zero value keeps a child
+	// tool-capable. A chat-only parent has no schemas, so it cannot spawn.
+	chatOnly bool
 }
 
 // turnDeps is what every face supplies the same way.

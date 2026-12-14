@@ -39,15 +39,25 @@ const (
 	spawnSubagentsTool = "devcouncil_spawn_subagents"
 )
 
+// warnMaxSteps says once that MaxSteps fell back to the shipped ceiling.
 var warnMaxSteps sync.Once
 
 // TurnFace is what the faces that run an agent loop deliberately configure
 // differently.
 type TurnFace struct {
-	MaxTokens      int
-	MaxSteps       int
-	ReadOnly       bool
-	ChatOnly       bool
+	// MaxTokens is the output bound the face names. Zero leaves it to the
+	// adapter, which applies the window it discovered.
+	MaxTokens int
+	// MaxSteps is the turn's step ceiling.
+	MaxSteps int
+	// ReadOnly offers only non-mutating tools, for a search child.
+	ReadOnly bool
+	// ChatOnly offers the model no tools. A chat-only parent has no schemas,
+	// so it cannot spawn.
+	ChatOnly bool
+	// EndOfTurnCheck tells the loop an end-of-turn sensor is attached (through
+	// AttachBus). Only a sub-agent runs without one: its written paths return
+	// to the parent, whose check covers them.
 	EndOfTurnCheck bool
 	// AttachBus, when non-nil, registers face-specific listeners (such as an
 	// end-of-turn sensor or telemetry observers) onto the exact bus owned by
@@ -81,8 +91,16 @@ type TurnSurface struct {
 
 // NewTurnLoop builds the agent loop for one turn of any face.
 //
-// It owns the bus so compaction and face listeners always attach to the same
-// instance, and nothing from a previous turn survives into this one.
+// It owns the bus. The loop registers compaction on the bus it is given, and
+// the end-of-turn check is attached here to that same instance: a listener on
+// any other bus is a listener that never fires, which is how compaction was
+// nearly shipped inert. One bus per call, so nothing a previous turn
+// registered survives into this one.
+//
+// A check that fails to attach fails the construction rather than being
+// logged. A harness that silently ran without its end-of-turn check would
+// report every turn as finished, which is the exact condition the check was
+// built to make impossible.
 func NewTurnLoop(face TurnFace, deps TurnDeps) (*agent.Loop, error) {
 	loopBus := bus.New()
 	loop, err := agent.NewLoop(agent.Config{
@@ -157,7 +175,12 @@ func NewTurnLoop(face TurnFace, deps TurnDeps) (*agent.Loop, error) {
 
 // StepPrice prices one response's usage from the host-RPC Authorizer's settled
 // cost when available, falling back to the provider's published table or the
-// local fallback catalog for hosted providers.
+// local fallback catalog for hosted providers (Anthropic, Gemini, xAI). It
+// returns nil for providers with no pricing (such as local servers), so the
+// loop counts those steps as unpriced rather than as free.
+//
+// Every face builds its loop here, so the parent's turn and every child's are
+// priced by the same function from the same authority the spend cap uses.
 func StepPrice(provider llm.Provider, model string) func(llm.Usage) (int64, error) {
 	if provider == nil {
 		return nil
@@ -193,8 +216,51 @@ func StepPrice(provider llm.Provider, model string) func(llm.Usage) (int64, erro
 	}
 }
 
-// MaxSteps resolves the configured turn step ceiling from reg, falling back to
-// flags.DefaultMaxSteps when unset or non-positive.
+// MaxSteps bounds a turn. A ceiling in code, not a prompt instruction.
+//
+// 500, and it is a backstop rather than a work budget.
+//
+// 24 was measured wrong, not merely tight: against a local Qwen3.8-27B, turns
+// were repeatedly cut off at exactly 24 steps while still making progress, so
+// the harness was reporting "ran out of steps" for work it had no reason to
+// stop. A real change is locate (5-15 searches) plus read (5-15) plus edit
+// (5-20) plus two or three build-and-fix rounds of a dozen each — over a
+// hundred steps before anything has gone wrong. A ceiling set near the middle
+// of legitimate work is not a safety bound, it is a random failure mode, and
+// the exit-2 that reports it stops meaning anything.
+//
+// 500 is where kon, a comparable harness, sits, and no smaller number can be
+// justified from evidence here: what was measured is that 24 is too low, not
+// where the real distribution ends.
+//
+// The turn is not held together by this number. Context is bounded by the
+// budget and compaction (agent/compaction.go), verbatim churn by RepeatLimit,
+// and near-duplicate churn by NoProgressLimit — and since agent.StallCost
+// charges a step that changed nothing three units instead of one, a turn that
+// never gets anywhere hits the ceiling after about 170 steps rather than 500.
+// This is the last line, for the turn that is bounded by nothing else.
+// MANVI_MAX_STEPS is the escape hatch, and it used to be read here straight
+// from the environment with fmt.Sscanf(v, "%d", &n) — a second, weaker config
+// path standing beside the registry every other setting goes through. Sscanf
+// stops at the first byte it cannot use and reports success for what it
+// consumed, so "12x" became 12 and "1e3" became 1: an operator writing 1e3
+// meaning a thousand got a ceiling of one step, and every turn ended after a
+// single tool call reporting "ran out of steps". Nothing distinguished that
+// from work that genuinely hit the ceiling, and because the key was not in the
+// catalogue, `manvi flags --all` could not show it and Lookup could not say
+// where it came from.
+//
+// It is flags.MaxSteps now, so a malformed value is refused at boot by
+// LoadEnv, a config file can set it, and its origin is reportable.
+//
+// What is left here is the one thing the registry's KindInt validation cannot
+// express: zero and negatives parse as integers perfectly well and would end
+// every turn before it began. Those fall back to the shipped ceiling rather
+// than to something smaller — this is the last line for a turn bounded by
+// nothing else, and no misconfiguration should be able to tighten it. The
+// fallback is said out loud, once: a ceiling that quietly reverted is how the
+// original defect stayed invisible, and the resolved value cannot change while
+// the harness runs, so there is exactly one thing to say.
 func MaxSteps(reg *flags.Registry) int {
 	n, origin, err := reg.Int(flags.MaxSteps)
 	if err != nil || n <= 0 {
@@ -208,7 +274,11 @@ func MaxSteps(reg *flags.Registry) int {
 	return n
 }
 
-// CoreToolsOnly reports whether to offer the reduced core tool surface.
+// CoreToolsOnly reports whether to offer the reduced tool surface. The
+// operator's harness.core_tools_only asks for it on any provider;
+// llm.local.core_tools_only asks for it on the local provider alone, because
+// that setting is about a smaller model choosing from a long list and names
+// that provider for the same reason every other llm.local.* setting does.
 func CoreToolsOnly(reg *flags.Registry, provider string) bool {
 	if regBool(reg, CoreToolsOnlyKey) {
 		return true
@@ -219,27 +289,45 @@ func CoreToolsOnly(reg *flags.Registry, provider string) bool {
 	return regBool(reg, flags.LLMLocalCoreToolsOnly)
 }
 
-// TaskToolsOffered reports whether devcouncil_checkout_task is offered.
+// TaskToolsOffered reports whether the profile this turn will actually offer
+// still contains the task-lifecycle entry point.
+//
+// It asks the registry rather than reading llm.local.core_tools_only, because
+// the flag is a request for a smaller surface, not a statement about what is
+// in it. The prompt used to compute `!coreToolsOnly(...)`, which was a second,
+// hand-maintained copy of devcouncil's profile rule living in a different
+// package from the rule — and it went stale the first time the rule moved.
+// Closing the core profile under its own prerequisites made
+// devcouncil_checkout_task core, so core_tools_only stopped removing it; the
+// prompt went on saying "There is no task to check out here" while the tool
+// sat in the model's list, and `manvi run --task T` held a lease while telling
+// the model there was no task to hold.
+//
+// Derived from the same two inputs agent.Loop uses to pick the set, so the
+// prompt and the offered tools cannot drift apart again without the loop's own
+// selection changing with them.
 func TaskToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return ToolOffered(pipeline, coreOnly, taskCheckoutTool)
 }
 
-// BatchToolOffered reports whether devcouncil_batch is offered.
+// BatchToolOffered reports whether devcouncil_batch is in the profile the
+// model is handed, so the prompt names it only when it can be called.
 func BatchToolOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return ToolOffered(pipeline, coreOnly, tools.BatchToolName)
 }
 
-// ArtifactToolsOffered reports whether artifact tools are offered.
+// ArtifactToolsOffered reports whether the profile offers artifact tools.
 func ArtifactToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return ToolOffered(pipeline, coreOnly, createArtifactTool)
 }
 
-// SubagentToolsOffered reports whether subagent dispatch tools are offered.
+// SubagentToolsOffered reports whether the profile offers subagent dispatch.
 func SubagentToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return ToolOffered(pipeline, coreOnly, spawnSubagentsTool)
 }
 
-// ToolOffered reports whether name is in the schemas the profile offers.
+// ToolOffered reports whether name is in the schemas the profile offers: the
+// whole registry, or its core when core_tools_only narrows it.
 func ToolOffered(pipeline *tools.Registry, coreOnly bool, name string) bool {
 	if pipeline == nil {
 		return false
@@ -266,6 +354,15 @@ func AssertInvariant(reg *flags.Registry) bool {
 // BuildTurnSurface projects a turn-scoped tool registry from base via
 // Registry.Subset so each turn owns its offered surface without mutating the
 // shared session registry.
+//
+// When coreOnly is true, the subset structurally excludes all Extended tools
+// and the discovery tools (devcouncil_search_tools, devcouncil_activate_tools),
+// leaves dynamic mode disabled, and rebuilds devcouncil_batch and
+// description from the remaining batchable tools.
+//
+// When coreOnly is false and dynamicRequested is true, dynamic mode is enabled
+// on the projected copy; if prevDynamic is non-nil and dynamic, its active
+// tools are copied forward so consecutive dynamic turns preserve activations.
 func BuildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, prevDynamic *tools.Registry) TurnSurface {
 	if base == nil {
 		return TurnSurface{}
@@ -293,6 +390,14 @@ func BuildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, pre
 }
 
 // ResolveToolProfile resolves the effective tool profile for provider.
+//
+// Precedence:
+//  1. Explicit harness.tool_profile (minimal, standard, full).
+//  2. Explicit harness.dynamic_tools alias (true -> minimal, false -> full).
+//  3. For the local provider, llm.local.dynamic_tools (default false -> full,
+//     explicit true -> minimal) so local sessions declare the static full tool
+//     set by default and avoid KV cache invalidation from tool-list mutation.
+//  4. Default: minimal (dynamic) for hosted providers.
 func ResolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 	if mode, origin, err := reg.String(ToolProfileKey); err == nil && origin != flags.OriginDefault {
 		switch tools.Profile(mode) {
@@ -321,7 +426,8 @@ func ResolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 	return tools.ProfileMinimal
 }
 
-// ToolIdleTurns returns the configured idle-turn eviction window.
+// ToolIdleTurns returns the configured idle-turn eviction window. Zero or
+// negative values disable idle eviction.
 func ToolIdleTurns(reg *flags.Registry) int {
 	n, _, err := reg.Int(ToolIdleTurnsKey)
 	if err != nil || n <= 0 {
@@ -331,7 +437,9 @@ func ToolIdleTurns(reg *flags.Registry) int {
 }
 
 // DynamicToolsEnabled reports whether tools load on demand under the resolved
-// tool profile.
+// tool profile. core_tools_only takes strict precedence: when it is enabled,
+// dynamic loading is disabled so discovery and activation tools are never
+// offered.
 func DynamicToolsEnabled(reg *flags.Registry, provider string) bool {
 	if CoreToolsOnly(reg, provider) {
 		return false
@@ -340,7 +448,9 @@ func DynamicToolsEnabled(reg *flags.Registry, provider string) bool {
 }
 
 // ReplayToolActivations replays recorded tool activation, deactivation, and
-// extended-tool-use events from log onto pipeline.
+// extended-tool-use events from log onto pipeline. Existing session logs that
+// contain no tool-activation events are a clean no-op and fall back to the
+// bootstrap set.
 func ReplayToolActivations(log *session.Log, pipeline *tools.Registry) {
 	if log == nil || pipeline == nil {
 		return
@@ -368,7 +478,7 @@ func ReplayToolActivations(log *session.Log, pipeline *tools.Registry) {
 }
 
 // AttachToolActivationLogger records dynamic tool activations and
-// deactivations into log.
+// deactivations into log so resumed sessions restore the active working set.
 func AttachToolActivationLogger(log *session.Log, pipeline *tools.Registry) {
 	if log == nil || pipeline == nil {
 		return
@@ -394,7 +504,8 @@ func AttachToolActivationLogger(log *session.Log, pipeline *tools.Registry) {
 }
 
 // PrepareSessionTools synchronizes pipeline to the active profile for provider
-// and evicts idle extended groups before the next user turn starts.
+// and evicts extended groups that have gone unused past the idle turn window
+// before the next user turn starts.
 func PrepareSessionTools(reg *flags.Registry, log *session.Log, pipeline *tools.Registry, provider string) bool {
 	profile := ResolveToolProfile(reg, provider)
 	nextTurn := 1
@@ -407,8 +518,10 @@ func PrepareSessionTools(reg *flags.Registry, log *session.Log, pipeline *tools.
 	return profile.IsDynamic()
 }
 
-// CoreOnlyOverridesDynamicNotice returns a notice when both core_tools_only
-// and dynamic_tools were explicitly set to true for provider.
+// CoreOnlyOverridesDynamicNotice returns an operator-facing notice when both
+// core_tools_only and dynamic_tools were explicitly set to true for provider,
+// or "" when there is no explicit conflict (for example when
+// llm.local.dynamic_tools is merely at its shipped default).
 func CoreOnlyOverridesDynamicNotice(reg *flags.Registry, provider string) string {
 	coreExplicit := explicitBool(reg, CoreToolsOnlyKey) ||
 		(provider == local.Name && explicitBool(reg, flags.LLMLocalCoreToolsOnly))
