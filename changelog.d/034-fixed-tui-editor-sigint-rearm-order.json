@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "After an external editor opened from the TUI exits, Ctrl+C cancellation is re-armed before the edited draft is handed back to the TUI loop, so a Ctrl+C pressed as soon as the draft appears is no longer swallowed by the still-paused interrupt hook.",
+  "pr": 412
+}
