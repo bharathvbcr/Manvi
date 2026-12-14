@@ -454,11 +454,18 @@ def main():
                            "seed": recorded_seed,
                            "passed": False, "steps": 0, "output_tokens": 0,
                            "stop_reason": f"runner_error:{type(e).__name__}",
+                           "tool_errors": 0, "infra_errors": 1,
                            "errors": [str(e)]}
                     break
                 compute = sampler.stop()
                 decode_tok_s = tok_s(res.output_tokens, res.eval_duration_ns)
                 prompt_tok_s = tok_s(res.prompt_tokens, res.prompt_eval_duration_ns)
+                tool_errs = getattr(res, "tool_errors", None)
+                infra_errs = getattr(res, "infra_errors", None)
+                if tool_errs is None:
+                    tool_errs = res.errors
+                if infra_errs is None:
+                    infra_errs = []
                 row = {"task": task.name, "rep": rep, "seed": recorded_seed,
                        "passed": res.passed,
                        "finished": res.finished, "stop_reason": res.stop_reason,
@@ -467,7 +474,8 @@ def main():
                        "model_s": round(res.model_latency_s, 1),
                        "prompt_tokens": res.prompt_tokens,
                        "output_tokens": res.output_tokens,
-                       "tool_errors": len(res.errors),
+                       "tool_errors": len(tool_errs),
+                       "infra_errors": len(infra_errs),
                        "errors": res.errors[:8],
                        "peak_prompt_tokens": res.peak_prompt_tokens,
                        "eval_duration_ns": res.eval_duration_ns,

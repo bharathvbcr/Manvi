@@ -483,7 +483,7 @@ func TestUsageCarriesCacheReuseAndThroughput(t *testing.T) {
 	a := sseStream(t,
 		`data: {"choices":[{"delta":{"content":"ok"}}]}`,
 		`data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":14738,"completion_tokens":12,`+
-			`"prompt_tokens_details":{"cached_tokens":14722}},"timings":{"predicted_per_second":25.87,"prompt_per_second":122.6}}`,
+			`"prompt_tokens_details":{"cached_tokens":14722}},"timings":{"predicted_per_second":25.87,"prompt_per_second":122.6,"prompt_ms":1480.5}}`,
 		`data: [DONE]`,
 	)
 	resp, _ := drain(t, a, llm.Request{Model: "qwen"})
@@ -492,11 +492,54 @@ func TestUsageCarriesCacheReuseAndThroughput(t *testing.T) {
 		t.Errorf("CacheReadTokens = %d; the server reported its prefix-cache hit and it was dropped",
 			resp.Usage.CacheReadTokens)
 	}
-	if resp.Usage.OutputTokensPerSecond == 0 {
-		t.Error("throughput was reported by the server and dropped")
+	if resp.Usage.OutputTokensPerSecond != 25.87 {
+		t.Errorf("OutputTokensPerSecond = %v, want 25.87", resp.Usage.OutputTokensPerSecond)
+	}
+	if resp.Usage.PromptTokensPerSecond != 122.6 {
+		t.Errorf("PromptTokensPerSecond = %v, want 122.6", resp.Usage.PromptTokensPerSecond)
+	}
+	if resp.Usage.PromptEvalMS != 1480.5 {
+		t.Errorf("PromptEvalMS = %v, want 1480.5", resp.Usage.PromptEvalMS)
 	}
 	if reuse := resp.Usage.CacheReuse(); reuse < 0.99 {
 		t.Errorf("CacheReuse = %.3f, want ~1.0", reuse)
+	}
+}
+
+func TestUsageDecodesPromptEvalDurationNanoseconds(t *testing.T) {
+	cases := []struct {
+		name   string
+		frame  string
+		wantMS float64
+	}{
+		{
+			name:   "top-level Ollama prompt_eval_duration",
+			frame:  `data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":512,"completion_tokens":8},"prompt_eval_duration":1500000000}`,
+			wantMS: 1500.0,
+		},
+		{
+			name:   "timings.prompt_eval_duration",
+			frame:  `data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":512,"completion_tokens":8},"timings":{"prompt_eval_duration":250000000,"prompt_per_second":2048.0}}`,
+			wantMS: 250.0,
+		},
+		{
+			name:   "prompt_ms takes precedence over prompt_eval_duration",
+			frame:  `data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":512,"completion_tokens":8},"timings":{"prompt_ms":42.5,"prompt_eval_duration":999000000},"prompt_eval_duration":888000000}`,
+			wantMS: 42.5,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := sseStream(t,
+				`data: {"choices":[{"delta":{"content":"ok"}}]}`,
+				tc.frame,
+				`data: [DONE]`,
+			)
+			resp, _ := drain(t, a, llm.Request{Model: "qwen"})
+			if resp.Usage.PromptEvalMS != tc.wantMS {
+				t.Errorf("PromptEvalMS = %v, want %v", resp.Usage.PromptEvalMS, tc.wantMS)
+			}
+		})
 	}
 }
 
@@ -509,6 +552,15 @@ func TestCacheReuseIsUnknownRatherThanZeroWhenUnreported(t *testing.T) {
 	resp, _ := drain(t, a, llm.Request{Model: "qwen"})
 	if got := resp.Usage.CacheReuse(); got != -1 {
 		t.Fatalf("CacheReuse = %v; a server that said nothing must not read as zero reuse", got)
+	}
+	if resp.Usage.PromptEvalMS != 0 {
+		t.Errorf("PromptEvalMS = %v, want 0 when unreported", resp.Usage.PromptEvalMS)
+	}
+	if resp.Usage.PromptTokensPerSecond != 0 {
+		t.Errorf("PromptTokensPerSecond = %v, want 0 when unreported", resp.Usage.PromptTokensPerSecond)
+	}
+	if resp.Usage.OutputTokensPerSecond != 0 {
+		t.Errorf("OutputTokensPerSecond = %v, want 0 when unreported", resp.Usage.OutputTokensPerSecond)
 	}
 }
 

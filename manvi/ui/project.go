@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -242,6 +243,9 @@ func Project(e session.Event) []Event {
 		base.ReasoningTokens = data.Usage.ReasoningTokens
 		base.CacheReadTokens = data.Usage.CacheReadTokens
 		base.CacheWriteTokens = data.Usage.CacheWriteTokens
+		base.PromptEvalMS = finitePositive(data.Usage.PromptEvalMS)
+		base.PromptTokensPerSecond = finitePositive(data.Usage.PromptTokensPerSecond)
+		base.OutputTokensPerSecond = finitePositive(data.Usage.OutputTokensPerSecond)
 		base.CostNanoUSD = data.CostNanoUSD
 		if data.SettledCostNanoUSD > 0 {
 			base.SettledCostNanoUSD = data.SettledCostNanoUSD
@@ -463,4 +467,11 @@ func ProjectSink(sink Sink) func(session.Event) {
 			sink.Emit(out)
 		}
 	}
+}
+
+func finitePositive(v float64) float64 {
+	if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+		return v
+	}
+	return 0
 }
