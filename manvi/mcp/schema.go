@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,10 +17,10 @@ const maxSchemaDepth = 32
 
 // ValidateToolArguments checks tool call arguments against a cached JSON Schema
 // using only the Go standard library. It recursively validates type, const,
-// enum, required, properties, additionalProperties (boolean and schema, skipped
-// when patternProperties is present), numeric minimum/maximum, string
-// minLength/maxLength, array minItems/maxItems/items, and boolean subschemas up
-// to depth 32. Advanced JSON Schema Draft 2020-12 keywords (such as $ref,
+// enum, required, properties, additionalProperties (boolean and schema, applied
+// to keys that match no declared property and no patternProperties pattern),
+// numeric minimum/maximum, string minLength/maxLength, array
+// minItems/maxItems/items, and boolean subschemas up to depth 32. Advanced JSON Schema Draft 2020-12 keywords (such as $ref,
 // oneOf, anyOf, pattern) are intentionally left to the MCP server.
 func ValidateToolArguments(schemaRaw json.RawMessage, args map[string]any) error {
 	trimmed := bytes.TrimSpace(schemaRaw)
@@ -120,7 +121,7 @@ func validateSchemaObject(schema map[string]any, obj map[string]any, path string
 	}
 	sort.Strings(keys)
 
-	_, hasPatternProps := schema["patternProperties"].(map[string]any)
+	patterns := compilePatternProperties(schema["patternProperties"])
 	addl, hasAddl := schema["additionalProperties"]
 
 	for _, key := range keys {
@@ -134,7 +135,13 @@ func validateSchemaObject(schema map[string]any, obj map[string]any, path string
 			}
 			continue
 		}
-		if hasAddl && !hasPatternProps {
+		// additionalProperties applies only to keys that match neither a
+		// declared property nor any patternProperties pattern. Pattern
+		// subschemas themselves are left to the MCP server.
+		if patterns.mayMatch(key) {
+			continue
+		}
+		if hasAddl {
 			switch ap := addl.(type) {
 			case bool:
 				if !ap {
@@ -151,6 +158,45 @@ func validateSchemaObject(schema map[string]any, obj map[string]any, path string
 		}
 	}
 	return nil
+}
+
+// patternPropertySet holds the compiled patternProperties regexes of one
+// object schema. lenient is set when a pattern is present that Go's RE2
+// engine cannot compile (for example an ECMA-262 lookahead): such a pattern
+// is treated as possibly matching every key, so the client never refuses a
+// call the server would accept.
+type patternPropertySet struct {
+	res     []*regexp.Regexp
+	lenient bool
+}
+
+func compilePatternProperties(raw any) patternPropertySet {
+	var set patternPropertySet
+	pp, ok := raw.(map[string]any)
+	if !ok {
+		return set
+	}
+	for pattern := range pp {
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			set.lenient = true
+			continue
+		}
+		set.res = append(set.res, re)
+	}
+	return set
+}
+
+func (s patternPropertySet) mayMatch(key string) bool {
+	if s.lenient {
+		return true
+	}
+	for _, re := range s.res {
+		if re.MatchString(key) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateSchemaArray(schema map[string]any, arr []any, path string, depth int) error {
