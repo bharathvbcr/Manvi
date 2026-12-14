@@ -664,37 +664,37 @@ func (m MaviModule) Configure(r *Router) error {
 }
 
 func registerMaviOps(r *Router, managed *ManagedRunner) error {
-	if err := r.Register(OpMaviStart, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTypedRaw[MaviStartParams, MaviStartResult](r, OpMaviStart, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		return managed.MaviStart(ctx, raw)
 	}); err != nil {
 		return err
 	}
-	if err := r.Register(OpMaviSend, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTypedRaw[MaviSendParams, okResult](r, OpMaviSend, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		return managed.MaviSend(ctx, raw)
-	}); err != nil {
+	}, WithResultName("OKResult")); err != nil {
 		return err
 	}
-	if err := r.Register(OpMaviPoll, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTypedRaw[MaviPollParams, MaviPollResult](r, OpMaviPoll, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		return managed.MaviPoll(ctx, raw)
 	}); err != nil {
 		return err
 	}
-	if err := r.Register(OpMaviAnswer, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTypedRaw[MaviAnswerParams, okResult](r, OpMaviAnswer, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		return managed.MaviAnswer(ctx, raw)
-	}); err != nil {
+	}, WithResultName("OKResult")); err != nil {
 		return err
 	}
-	if err := r.Register(OpMaviInterrupt, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTypedRaw[MaviControlParams, okResult](r, OpMaviInterrupt, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 		return managed.MaviInterrupt(raw)
-	}); err != nil {
+	}, WithResultName("OKResult")); err != nil {
 		return err
 	}
-	if err := r.Register(OpMaviStop, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTypedRaw[MaviControlParams, okResult](r, OpMaviStop, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 		return managed.MaviStop(raw)
-	}); err != nil {
+	}, WithResultName("OKResult")); err != nil {
 		return err
 	}
-	return r.Register(OpMaviFingerprint, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	return RegisterTypedRaw[MaviFingerprintParams, MaviFingerprintResult](r, OpMaviFingerprint, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		return MaviFingerprint(ctx, raw)
 	})
 }

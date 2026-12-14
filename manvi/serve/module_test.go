@@ -134,3 +134,49 @@ func TestModuleConfigurationPanicBecomesAConfigurationError(t *testing.T) {
 		t.Fatalf("panicking module wrote protocol output: %q", out.String())
 	}
 }
+
+type typedTestParams struct {
+	Value string `json:"value"`
+}
+
+type typedTestResult struct {
+	Echo string `json:"echo"`
+}
+
+type typedTestModule struct{}
+
+func (typedTestModule) Configure(r *Router) error {
+	return RegisterTyped[typedTestParams, typedTestResult](r, "host.echo", func(_ context.Context, p typedTestParams) (typedTestResult, *Error) {
+		return typedTestResult{Echo: p.Value}, nil
+	})
+}
+
+func TestRegisterTypedRecordsMetadataAndDecodesParams(t *testing.T) {
+	srv := New(&strings.Builder{}, Options{Modules: []Module{typedTestModule{}}})
+	if srv.configErr != nil {
+		t.Fatalf("configErr = %v", srv.configErr)
+	}
+	meta := srv.router.Metadata()
+	m, ok := meta["host.echo"]
+	if !ok {
+		t.Fatal("host.echo missing from Router.Metadata()")
+	}
+	if m.ReqType.Name() != "typedTestParams" || m.RespType.Name() != "typedTestResult" {
+		t.Fatalf("unexpected metadata types: req=%v resp=%v", m.ReqType, m.RespType)
+	}
+	resps := roundTrip(t, Options{Modules: []Module{typedTestModule{}}},
+		Request{ID: "1", Op: "host.echo", Params: json.RawMessage(`{"value":"ok"}`)},
+		Request{ID: "2", Op: "host.echo", Params: json.RawMessage(`{"value":123}`)},
+	)
+	if !resps[0].OK {
+		t.Fatalf("valid request failed: %+v", resps[0].Error)
+	}
+	var got typedTestResult
+	if err := json.Unmarshal(resps[0].Result, &got); err != nil || got.Echo != "ok" {
+		t.Fatalf("result = %s, err = %v", string(resps[0].Result), err)
+	}
+	if resps[1].OK || resps[1].Error == nil || resps[1].Error.Code != ErrBadRequest {
+		t.Fatalf("invalid JSON expected E_BAD_REQUEST, got %+v", resps[1])
+	}
+}
+

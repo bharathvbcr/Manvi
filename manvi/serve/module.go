@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -57,9 +58,75 @@ func configureModule(module Module, router *Router) (err error) {
 	return err
 }
 
+// NoParams is the request type for operations that take no parameters.
+type NoParams struct{}
+
+// OpMeta records the Go request and response types registered for an operation,
+// plus optional contract metadata.
+type OpMeta struct {
+	ReqType     reflect.Type
+	RespType    reflect.Type
+	ParamsName  string
+	ResultName  string
+	Passthrough string
+	Deprecated  bool
+}
+
+// TypedOption customizes how RegisterTyped or RegisterTypedRaw decodes
+// requests or names contract types.
+type TypedOption func(*typedConfig)
+
+type typedConfig struct {
+	paramsName        string
+	resultName        string
+	passthrough       string
+	deprecated        bool
+	allowEmptyParams  bool
+	useDecodeParams   bool
+	emptyParamsErrMsg string
+}
+
+// WithParamsName overrides the contract type name emitted for Req.
+func WithParamsName(name string) TypedOption {
+	return func(c *typedConfig) { c.paramsName = name }
+}
+
+// WithResultName overrides the contract type name emitted for Resp.
+func WithResultName(name string) TypedOption {
+	return func(c *typedConfig) { c.resultName = name }
+}
+
+// WithPassthrough marks an operation as an opaque passthrough to a downstream
+// service (such as "dc-store").
+func WithPassthrough(target string) TypedOption {
+	return func(c *typedConfig) { c.passthrough = target }
+}
+
+// WithDeprecated marks an operation as deprecated in the serve contract.
+func WithDeprecated() TypedOption {
+	return func(c *typedConfig) { c.deprecated = true }
+}
+
+// WithAllowEmptyParams permits empty params (treating them as zero-value Req).
+func WithAllowEmptyParams() TypedOption {
+	return func(c *typedConfig) { c.allowEmptyParams = true }
+}
+
+// WithDecodeParams uses decodeParams (UTF-8, single JSON object, no duplicate
+// keys) instead of encoding/json.Unmarshal when decoding Req.
+func WithDecodeParams() TypedOption {
+	return func(c *typedConfig) { c.useDecodeParams = true }
+}
+
+// WithEmptyParamsError rejects blank params with a custom E_BAD_REQUEST message.
+func WithEmptyParamsError(msg string) TypedOption {
+	return func(c *typedConfig) { c.emptyParamsErrMsg = msg }
+}
+
 // Router is the configuration seam for host-plane operations.
 type Router struct {
 	handlers map[string]Handler
+	meta     map[string]OpMeta
 	frozen   bool
 	// managedProviders is the adapter set a configured managed lane owns, kept
 	// here because the router is what `hello` already reads to describe this
@@ -84,6 +151,106 @@ func (r *Router) Register(name string, handler Handler) error {
 	}
 	r.handlers[name] = handler
 	return nil
+}
+
+// RegisterTyped registers a typed operation handler on r, wrapping JSON
+// unmarshaling into Req, invoking handler, and recording Req/Resp reflect.Type
+// metadata on the router for contract generation.
+func RegisterTyped[Req, Resp any](r *Router, name string, handler func(context.Context, Req) (Resp, *Error), opts ...TypedOption) error {
+	if handler == nil {
+		return fmt.Errorf("operation %q has no handler", name)
+	}
+	var cfg typedConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	reqType := reflect.TypeFor[Req]()
+	respType := reflect.TypeFor[Resp]()
+	noParams := reqType == reflect.TypeFor[NoParams]()
+	rawParams := reqType == reflect.TypeFor[json.RawMessage]()
+
+	wrapped := func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		var req Req
+		switch {
+		case noParams:
+			// Parameterless op: invoke with zero NoParams.
+		case rawParams:
+			req = any(raw).(Req)
+		default:
+			if cfg.emptyParamsErrMsg != "" && len(bytes.TrimSpace(raw)) == 0 {
+				return nil, badRequest("%s", cfg.emptyParamsErrMsg)
+			}
+			if !(cfg.allowEmptyParams && len(raw) == 0) {
+				if cfg.useDecodeParams {
+					if e := decodeParams(raw, name, &req); e != nil {
+						return nil, e
+					}
+				} else if err := json.Unmarshal(raw, &req); err != nil {
+					return nil, badRequest("%s params: %v", name, err)
+				}
+			}
+		}
+		resp, err := handler(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
+	}
+	if err := r.Register(name, wrapped); err != nil {
+		return err
+	}
+	r.recordMeta(name, OpMeta{
+		ReqType:     reqType,
+		RespType:    respType,
+		ParamsName:  cfg.paramsName,
+		ResultName:  cfg.resultName,
+		Passthrough: cfg.passthrough,
+		Deprecated:  cfg.deprecated,
+	})
+	return nil
+}
+
+// RegisterTypedRaw registers a raw Handler while recording its Go Req and Resp
+// reflect.Type metadata on the router. Use this for handlers that require
+// custom raw decoding (such as byte-bounded decoders, workbench-specific error
+// codes, or downstream passthroughs).
+func RegisterTypedRaw[Req, Resp any](r *Router, name string, handler Handler, opts ...TypedOption) error {
+	if err := r.Register(name, handler); err != nil {
+		return err
+	}
+	var cfg typedConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	r.recordMeta(name, OpMeta{
+		ReqType:     reflect.TypeFor[Req](),
+		RespType:    reflect.TypeFor[Resp](),
+		ParamsName:  cfg.paramsName,
+		ResultName:  cfg.resultName,
+		Passthrough: cfg.passthrough,
+		Deprecated:  cfg.deprecated,
+	})
+	return nil
+}
+
+func (r *Router) recordMeta(name string, meta OpMeta) {
+	if r.meta == nil {
+		r.meta = map[string]OpMeta{}
+	}
+	r.meta[name] = meta
+}
+
+// Metadata returns a copy of the registered operation type metadata.
+func (r *Router) Metadata() map[string]OpMeta {
+	out := make(map[string]OpMeta, len(r.meta))
+	for k, v := range r.meta {
+		out[k] = v
+	}
+	return out
 }
 
 // Replace swaps an existing operation. It refuses misspellings rather than
