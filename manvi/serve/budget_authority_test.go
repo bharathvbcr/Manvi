@@ -47,6 +47,22 @@ func TestHostRelayCreditAuthorizerReverseRPC(t *testing.T) {
 	go func() {
 		serveDone <- srv.Serve(context.Background(), inR)
 	}()
+	// A reverse RPC is written on the attached session's response stream, and
+	// before Serve attaches there is none (writeHostRequest fails closed with
+	// errStreamClosed). Wait for the attachment rather than racing it.
+	attachDeadline := time.Now().Add(5 * time.Second)
+	for {
+		srv.mu.Lock()
+		attached := srv.writer != nil
+		srv.mu.Unlock()
+		if attached {
+			break
+		}
+		if time.Now().After(attachDeadline) {
+			t.Fatal("server did not attach its response stream within 5s")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	// Mock host responder reading reverse RPC requests from outR and writing
 	// correlated Response frames back to inW.
