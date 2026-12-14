@@ -284,6 +284,15 @@ is still honoured, because naming a root is a deliberate act.
 | `DC_VERIFY_LEAN_KERNEL` | DevCouncil's switch for the Lean kernel check, read here only to size the `dcverify` deadline. `auto` or `require` (any case; the only values `dcverify` accepts, and it fails closed on anything else, `1` and `true` included) raises the default deadline from 30s to the Lean step plus 60s, and at least 240s, so the kernel replay is not cut off. Any other value, or unset, leaves 30s. An explicit timeout always wins. |
 | `DC_LEAN_KERNEL_TIMEOUT_MS` | The Lean step in that sum, in milliseconds, clamped to 50..600000. Unset or not a whole number means 180000. Read only when `DC_VERIFY_LEAN_KERNEL` is on. |
 
+**Agent commands: lease shims and forge-route offload.** Read when `devcouncil_exec_command` runs a command the agent wrote (`manvi/devcouncil/exec_tools.go`, `manvi/devcouncil/forge_offload.go`). Neither widens what a command can reach by default.
+
+| Variable | Effect |
+|---|---|
+| `WAYLODE_LEASE_BIN` | Set by Waylode to its build-lease shim directory (`go`, `cargo` wrappers that take a build slot). It is passed to the command and, when it is an absolute path to an existing directory outside the repository the command runs in, and a single `PATH` entry, that one directory is put first on the command's `PATH` (once; not duplicated if already present). Any other value is passed through as text but adds nothing to `PATH`: a relative or in-repository directory would let a file the agent wrote shadow a real program. `WAYLODE_LEASE_HELD`, `GITPULSE_LEASE_HELD` and `CARGO_SLOT_HELD` are nested-lease markers passed through unchanged. |
+| `GITPULSE_LEASE_BIN` | Legacy name for `WAYLODE_LEASE_BIN` during the rename, read only when `WAYLODE_LEASE_BIN` is unset or empty, under the same rules. |
+| `MANVI_FORGE_OFFLOAD` | Opt-in for sending heavy build and test commands (`go test`, `cargo test`/`clippy`, `verify.sh`, `ci-local`) to the `forge-route` offload router instead of running them locally. Off unless set to `1`, `true`, `on` or `yes`. An offloaded command runs on the executor `forge-route` chooses, outside this process's containment; only the command gate and redirect checks that precede it apply. When `forge-route` cannot start, or exits 78 (its "run it locally" answer), the command runs locally under containment; any other exit is the command's result and nothing is rerun. |
+| `MANVI_FORGE_ROUTE_BIN` | Absolute path of the `forge-route` binary, read only when `MANVI_FORGE_OFFLOAD` is on. `PATH` is never searched: unset, relative, or inside the repository means no offload. `forge-route` receives the command's sanitized environment plus the non-secret routing names on `forgeRouteEnvAllowlist` (`FORGE_HOST`, `FORGE_ACCOUNT`, `FORGE_SCHED_*`, `FORGE_ROUTE_*`, `CLAUDE_CONFIG_DIR`). |
+
 **Claude sandbox (isolation tiers).** Read when Manvi launches Claude Code as a coding agent (`codingagent/claude.go`). All of them are opt-in: with none set, Claude is launched exactly as before and reported as uncontained.
 
 | Variable | Effect |
@@ -348,7 +357,9 @@ reads `os.Environ()` outside that package.
 - A command the agent runs, and an MCP server it starts, receive only the names on
   an allowlist: `childEnvAllowlist` (`manvi/devcouncil/exec_tools.go`, for
   commands) and `baseEnvAllowlist` (`manvi/mcp/client.go`, for MCP servers, plus
-  the names a server's own manifest declares in `EnvPassthrough`).
+  the names a server's own manifest declares in `EnvPassthrough`). An opted-in
+  `forge-route` offload gets the command allowlist plus `forgeRouteEnvAllowlist`
+  (`manvi/devcouncil/forge_offload.go`), which names routing settings only.
 - Git — every git child of `manvi serve`, of the bootstrap and of the agent's git
   tools — receives only the names on `gitAllowlist` (`manvi/childenv/childenv.go`):
   program lookup, home and configuration, locale, temp, commit identity, the SSH

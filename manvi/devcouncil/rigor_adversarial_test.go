@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 )
 
 const advOneFileDiff = `diff --git a/src/a.go b/src/a.go
@@ -26,7 +28,7 @@ func dcverifyStandin(t *testing.T, reply standinReply) string {
 	})
 }
 
-func runRigorStandin(t *testing.T, reply standinReply, planned []string, coverage string) (*rigorResult, error) {
+func runRigorStandin(t *testing.T, reply standinReply, planned []string, coverage string) (*dcverify.Result, error) {
 	t.Helper()
 	client := rigorClient{
 		Binary:  dcverifyStandin(t, reply),
@@ -158,20 +160,10 @@ func TestRigorAdversarialCapsStderrAt512BytesOnRuneBoundary(t *testing.T) {
 	if !strings.Contains(msg, "…") {
 		t.Errorf("truncated stderr preview should end with ellipsis, got %q", msg)
 	}
-
-	// Verify boundedHead directly on the boundary.
-	head := boundedHead([]byte(stderr), rigorStderrEchoLimit)
-	if !utf8.ValidString(head) {
-		t.Fatalf("boundedHead returned invalid UTF-8: %q", head)
-	}
-	trimmed := strings.TrimSuffix(head, "…")
-	if len(trimmed) != 511 {
-		t.Fatalf("boundedHead cut length = %d, want 511 (before 3-byte rune straddling 512)", len(trimmed))
-	}
 }
 
 // TestRigorAdversarialInvalidPostDecodeRepliesAreRefused exercises every
-// invariant enforced by validateRigorResult.
+// invariant enforced by dcverify's post-decode validation.
 func TestRigorAdversarialInvalidPostDecodeRepliesAreRefused(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -366,7 +358,7 @@ func TestRigorAdversarialValidReplyWithAllKnownGatesIsAccepted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid reply must be accepted, got error: %v", err)
 	}
-	if res == nil || len(res.Findings) != 7 || len(res.CoverageGaps) != 1 {
+	if res == nil || len(res.Findings) != 7 || len(res.Coverage().Gaps) != 1 {
 		t.Fatalf("unexpected decoded result: %+v", res)
 	}
 }
@@ -450,13 +442,13 @@ func TestRigorAdversarialHealthProbeRefusesMissingSchemaVersionAndWrongIdentity(
 		},
 		{
 			name: "wrong verifier identity",
-			json: `{"ok":true,"store":"dc-store","schema_version":2}`,
+			json: `{"ok":true,"verifier":"dc-store","schema_version":2}`,
 			want: "identified itself",
 		},
 		{
 			name: "ok false",
 			json: `{"ok":false,"verifier":"dc-verify","schema_version":2}`,
-			want: "identified itself",
+			want: "no reason given",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -470,6 +462,16 @@ func TestRigorAdversarialHealthProbeRefusesMissingSchemaVersionAndWrongIdentity(
 			}
 		})
 	}
+
+	t.Run("valid health reply with nonzero exit", func(t *testing.T) {
+		bin := dcverifyStandin(t, standinReply{
+			Stdout: `{"ok":true,"verifier":"dc-verify","schema_version":2}` + "\n",
+			Exit:   1,
+		})
+		if err := (rigorClient{Binary: bin}).available(t.Context()); err == nil {
+			t.Fatal("health probe must fail closed when process exits nonzero even with valid JSON")
+		}
+	})
 
 	t.Run("valid health reply", func(t *testing.T) {
 		bin := dcverifyStandin(t, standinReply{Stdout: `{"ok":true,"verifier":"dc-verify","schema_version":2}` + "\n"})

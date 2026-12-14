@@ -1,42 +1,34 @@
 package devcouncil
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-// TestRigorWireParityDisallowUnknownFields runs the real dcverify binary from
-// the pinned DevCouncil tree and decodes both `health` and `check` replies with
-// DisallowUnknownFields(). Any new JSON key emitted by dcverify.rs that Manvi's
-// rigorResult, Finding, CoverageGap, Substance, FileSubstance, or rigorHealthReply
-// structs omit will fail CI immediately.
+// TestRigorWireParityDisallowUnknownFields runs the real v2 dcverify binary
+// from the pinned DevCouncil tree through Manvi's rigorClient adapter (backed
+// by DevCouncil's strict-decoding v2 dcverify.Client). Any wire mismatch or
+// unknown JSON key emitted by dcverify.rs fails immediately.
 func TestRigorWireParityDisallowUnknownFields(t *testing.T) {
 	bin := testsupport.DCVerify(t)
 
-	// 1. Health reply parity.
-	healthOut, exit, err := testsupport.RunChild(t, bin, []string{"health"}, "")
-	if err != nil || exit != 0 {
-		t.Fatalf("dcverify health failed (exit=%d, err=%v): %s", exit, err, healthOut)
-	}
-	var health rigorHealthReply
-	hdec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(healthOut)))
-	hdec.DisallowUnknownFields()
-	if err := hdec.Decode(&health); err != nil {
-		t.Fatalf("rigorHealthReply missed a wire field from dcverify health: %v\nraw: %s", err, healthOut)
+	// 1. Health reply parity via v2 client.
+	health, err := (rigorClient{Binary: bin}).client().Health(context.Background())
+	if err != nil {
+		t.Fatalf("rigorClient Health() rejected real dcverify binary: %v", err)
 	}
 	if !health.OK || health.Verifier != "dc-verify" {
 		t.Fatalf("unexpected health reply: %+v", health)
 	}
-	if health.SchemaVersion == nil || *health.SchemaVersion != rigorSchemaVersion {
-		t.Fatalf("health schema_version = %v, want %d", health.SchemaVersion, rigorSchemaVersion)
+	if health.SchemaVersion == nil || *health.SchemaVersion != dcverify.SchemaVersion {
+		t.Fatalf("health schema_version = %v, want %d", health.SchemaVersion, dcverify.SchemaVersion)
 	}
 	if err := (rigorClient{Binary: bin}).available(context.Background()); err != nil {
 		t.Fatalf("rigorClient.available() rejected real dcverify binary: %v", err)
@@ -63,40 +55,30 @@ diff --git a/README.md b/README.md
 @@ -1,0 +1,1 @@
 +docs note
 `
-	args := []string{"check", "--planned", "src/handler.rs", "--coverage", profile, "--root", root}
-	checkOut, exit, err := testsupport.RunChild(t, bin, args, diff)
-	if err != nil || exit != 0 {
-		t.Fatalf("dcverify check failed (exit=%d, err=%v): %s", exit, err, checkOut)
+	out, err := (rigorClient{Binary: bin, Root: root}).run(context.Background(), diff, []string{"src/handler.rs"}, profile)
+	if err != nil {
+		t.Fatalf("rigorClient.run() rejected real dcverify check reply: %v", err)
 	}
-	var out rigorResult
-	cdec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(checkOut)))
-	cdec.DisallowUnknownFields()
-	if err := cdec.Decode(&out); err != nil {
-		t.Fatalf("rigorResult missed a wire field from dcverify check: %v\nraw: %s", err, checkOut)
+	if out.SchemaVersion != dcverify.SchemaVersion {
+		t.Fatalf("check schema_version = %d, want %d", out.SchemaVersion, dcverify.SchemaVersion)
 	}
-	if out.SchemaVersion == nil || *out.SchemaVersion != rigorSchemaVersion {
-		t.Fatalf("check schema_version = %v, want %d", out.SchemaVersion, rigorSchemaVersion)
-	}
-	if out.Substance == nil || len(out.Substance.Files) == 0 {
+	if len(out.Substance.Files) == 0 {
 		t.Fatalf("expected substance with per-file breakdown, got %+v", out.Substance)
 	}
 	if len(out.Findings) == 0 {
-		t.Fatalf("expected findings from planted diff, got none: %s", checkOut)
+		t.Fatalf("expected findings from planted diff, got none")
 	}
 	for _, f := range out.Findings {
 		if f.Strength == "" {
 			t.Errorf("finding missing strength: %+v", f)
 		}
 	}
-	if len(out.CoverageGaps) == 0 || len(out.CoverageSkippedByType) == 0 {
-		t.Fatalf("expected coverage gaps and skipped_by_type, got gaps=%+v skipped=%v",
-			out.CoverageGaps, out.CoverageSkippedByType)
+	cov := out.Coverage()
+	if !cov.Measured || len(cov.Gaps) == 0 || len(cov.SkippedByType) == 0 {
+		t.Fatalf("expected measured coverage gaps and skipped_by_type, got %+v", cov)
 	}
 	if len(out.StubASTDegraded) == 0 {
 		t.Fatalf("expected stub_ast_degraded (missing post-image for src/handler.rs), got empty")
-	}
-	if err := validateRigorResult(&out, true); err != nil {
-		t.Fatalf("real dcverify reply failed validateRigorResult: %v", err)
 	}
 }
 
@@ -146,10 +128,10 @@ Binary files a/blob.bin and b/blob.bin differ
 }
 
 func TestGapsFromReportsLowSubstanceGap(t *testing.T) {
-	gaps, actions := gapsFrom("TASK-SUB", &rigorResult{
+	gaps, actions := gapsFrom("TASK-SUB", &dcverify.Result{
 		OK:    true,
 		Files: 1,
-		Substance: &Substance{
+		Substance: Substance{
 			AddedLines:       40,
 			SubstantiveLines: 2,
 			Trivial:          10,
@@ -173,16 +155,16 @@ func TestGapsFromReportsLowSubstanceGap(t *testing.T) {
 	}
 
 	// Unjudged or substantive diffs produce no substance gap.
-	unjudged, _ := gapsFrom("TASK-SUB2", &rigorResult{
+	unjudged, _ := gapsFrom("TASK-SUB2", &dcverify.Result{
 		OK:        true,
-		Substance: &Substance{AddedLines: 3, SubstantiveLines: 0, Trivial: 3, Judged: false, Low: false},
+		Substance: Substance{AddedLines: 3, SubstantiveLines: 0, Trivial: 3, Judged: false, Low: false},
 	})
 	if len(unjudged) != 0 {
 		t.Fatalf("unjudged diff must not emit low_substance gap: %+v", unjudged)
 	}
 }
 
-func TestRigorValidateAndCapabilityMismatchErrors(t *testing.T) {
+func TestRigorValidateAndSchemaMismatchErrors(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fakes require unix")
 	}
@@ -224,7 +206,7 @@ func TestRigorValidateAndCapabilityMismatchErrors(t *testing.T) {
 		{
 			name: "missing finding strength",
 			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","path":"a.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
-			want: "carries no strength",
+			want: "carries strength",
 		},
 		{
 			name: "unknown gate",
@@ -280,8 +262,8 @@ func TestRigorValidateAndCapabilityMismatchErrors(t *testing.T) {
 	if err := v3Health.available(context.Background()); err == nil || !strings.Contains(err.Error(), "speaks schema 3, this harness speaks 2") {
 		t.Errorf("expected v3 schema mismatch error from available(), got %v", err)
 	}
-	v2Health := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":2}`)}
+	v2Health := rigorClient{Binary: writeFake(t, `{"ok":true,"id":"dcverify","component":"dc-verify","version":"0.2.5","verifier":"dc-verify","schema_version":2,"evidence_schema_versions":[1]}`)}
 	if err := v2Health.available(context.Background()); err != nil {
-		t.Errorf("v2 health reply must be accepted, got %v", err)
+		t.Errorf("valid v2 health must be accepted, got %v", err)
 	}
 }

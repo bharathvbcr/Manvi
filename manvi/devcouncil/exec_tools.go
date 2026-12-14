@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -104,16 +105,20 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	// Containment is built after the gate and before anything runs, and an
-	// argv that could not be contained is never run uncontained.
-	wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
-	if err != nil {
-		return tools.Errorf("%v", err)
-	}
-	defer func() { _ = wrapped.Close() }()
-
 	start := time.Now()
-	outText, exitCode, timedOut, runErr := runArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+	outText, exitCode, timedOut, runErr, offloaded := r.tryForgeOffload(cmdCtx, args.Command)
+	if !offloaded {
+		// Containment is built after the gate and before anything runs, and an
+		// argv that could not be contained is never run uncontained.
+		wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
+		if err != nil {
+			return tools.Errorf("%v", err)
+		}
+		defer func() { _ = wrapped.Close() }()
+
+		start = time.Now()
+		outText, exitCode, timedOut, runErr = runArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+	}
 	elapsed := time.Since(start)
 
 	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
@@ -217,9 +222,38 @@ func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.F
 // cannot execute code outside the command gate.
 func sanitizedEnv(dir string) []string {
 	env := make([]string, 0, len(childEnvAllowlist)+6)
+	pathIdx := -1
 	for _, name := range childEnvAllowlist {
 		if value, ok := os.LookupEnv(name); ok {
+			if name == "PATH" {
+				pathIdx = len(env)
+			}
 			env = append(env, name+"="+value)
+		}
+	}
+	// Preserve Waylode's lease-shim directory ahead of raw toolchain binaries on
+	// PATH so Manvi inherits lease-shim routing without Forge client dependencies.
+	// Only that one directory is added, and only when it is one the operator's
+	// environment could name honestly; see leaseShimDir.
+	if leaseBin := leaseShimDir(dir); leaseBin != "" {
+		if pathIdx >= 0 {
+			curPath := strings.TrimPrefix(env[pathIdx], "PATH=")
+			found := false
+			for _, p := range filepath.SplitList(curPath) {
+				if p == leaseBin {
+					found = true
+					break
+				}
+			}
+			if !found {
+				if curPath == "" {
+					env[pathIdx] = "PATH=" + leaseBin
+				} else {
+					env[pathIdx] = "PATH=" + leaseBin + string(os.PathListSeparator) + curPath
+				}
+			}
+		} else {
+			env = append(env, "PATH="+leaseBin)
 		}
 	}
 	// PWD is the shell's own idea of where it is; leaving the operator's would
@@ -237,6 +271,65 @@ func sanitizedEnv(dir string) []string {
 	return env
 }
 
+// leaseShimDir is the Waylode lease-shim directory sanitizedEnv may put first
+// on a child's PATH, or "" when there is none it should.
+//
+// The directory comes from WAYLODE_LEASE_BIN (GITPULSE_LEASE_BIN during the
+// rename) in this process's environment, which the operator set; a child
+// cannot change it. It is still checked, because putting a directory first on
+// PATH decides which program every bare command name runs:
+//
+//   - It must be absolute. A relative entry resolves against the child's
+//     working directory, which is the agent-writable repository, so "bin"
+//     would let a file the agent wrote shadow git or go.
+//   - It must be a single entry. A value holding the list separator would add
+//     several directories under one variable's name.
+//   - It must be an existing directory.
+//   - It must not be inside dir, the repository the command runs in, for the
+//     same reason a relative entry is refused.
+//
+// A value failing any check is not added; the child's PATH is then exactly the
+// allowlisted PATH it had before.
+func leaseShimDir(dir string) string {
+	leaseBin := os.Getenv("WAYLODE_LEASE_BIN")
+	if leaseBin == "" {
+		leaseBin = os.Getenv("GITPULSE_LEASE_BIN")
+	}
+	if leaseBin == "" || !filepath.IsAbs(leaseBin) || strings.ContainsRune(leaseBin, os.PathListSeparator) {
+		return ""
+	}
+	info, err := os.Stat(leaseBin)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	if dir != "" && pathWithin(dir, leaseBin) {
+		return ""
+	}
+	return leaseBin
+}
+
+// pathWithin reports whether target is root or below it, comparing both the
+// paths as given and, where they resolve, their symlink-free forms, so a link
+// cannot carry a directory inside root past the check.
+func pathWithin(root, target string) bool {
+	within := func(root, target string) bool {
+		rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(target))
+		if err != nil {
+			return false
+		}
+		return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	}
+	if within(root, target) {
+		return true
+	}
+	realRoot, rootErr := filepath.EvalSymlinks(root)
+	realTarget, targetErr := filepath.EvalSymlinks(target)
+	if rootErr != nil || targetErr != nil {
+		return false
+	}
+	return within(realRoot, realTarget)
+}
+
 // childEnvAllowlist is the complete set of variable names passed through to a
 // child process. Adding one is a deliberate decision about what an agent may
 // read; nothing is matched by prefix or pattern, because a pattern is how
@@ -248,6 +341,9 @@ var childEnvAllowlist = []string{
 	"TMPDIR", "TMP", "TEMP",
 	// Text handling and clock, so output is not silently mangled or misdated.
 	"LANG", "LC_ALL", "LC_CTYPE", "TZ",
+	// Waylode build-lease shim routing (PATH directory and nested-lease markers).
+	"WAYLODE_LEASE_BIN", "GITPULSE_LEASE_BIN",
+	"WAYLODE_LEASE_HELD", "GITPULSE_LEASE_HELD", "CARGO_SLOT_HELD",
 	// Toolchain caches and roots. Dropping these does not fail closed, it
 	// fails slow: every command becomes a cold rebuild.
 	"GOROOT", "GOPATH", "GOCACHE", "GOMODCACHE", "GOFLAGS", "GOTMPDIR",
