@@ -1,4 +1,4 @@
-package main
+package anthropicaccount
 
 import (
 	"path/filepath"
@@ -12,12 +12,12 @@ import (
 // gateway, a proxy someone left exported) would carry the key it was never
 // meant to see, so the launcher must not pass it on unless asked.
 func TestChildEnvStripsAnInheritedBaseURL(t *testing.T) {
-	names, err := anthropicEnvNames()
+	names, err := AnthropicEnvNames()
 	if err != nil {
 		t.Fatal(err)
 	}
 	base := []string{"PATH=/usr/bin:/bin", "ANTHROPIC_BASE_URL=https://gateway.invalid"}
-	env := envMap(childEnv(base, names, account{Name: "main"}, "sk-ant-chosen", nil, ""))
+	env := envMap(ChildEnv(base, names, Account{Name: "main"}, "sk-ant-chosen", nil, ""))
 	if v, ok := env["ANTHROPIC_BASE_URL"]; ok {
 		t.Errorf("an inherited ANTHROPIC_BASE_URL survived: %q", v)
 	}
@@ -65,7 +65,7 @@ func findMarkerWithin(t *testing.T, dir, home string, pipes ...string) (path, na
 	}
 	done := make(chan result, 1)
 	go func() {
-		p, n, e := findMarker(dir, home)
+		p, n, e := FindMarker(dir, home)
 		done <- result{p, n, e}
 	}()
 	timer := time.NewTimer(3 * time.Second)
@@ -91,7 +91,7 @@ func TestAMissingRepoDirectoryMeansNoMarker(t *testing.T) {
 	if !strings.Contains(h.stdout.String(), "\"account\":\"main\"") {
 		t.Fatalf("a missing directory did not fall back to the default: %s", h.stdout.String())
 	}
-	write(t, filepath.Join(h.home, "proj", markerName), "alt\n")
+	write(t, filepath.Join(h.home, "proj", MarkerName), "alt\n")
 	if code := h.run("", "which", "--json", "--repo", missing); code != 0 {
 		t.Fatalf("exit %d: %s", code, h.stderr.String())
 	}

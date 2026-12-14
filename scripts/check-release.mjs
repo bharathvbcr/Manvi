@@ -44,7 +44,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 export const NOTES_LIMIT = 100_000;
 
-export const BINARIES = Object.freeze(["manvi", "manvi-desktop"]);
+export const BINARIES = Object.freeze(["manvi", "manvi-desktop", "anthropic-account"]);
 
 export const TARGETS = Object.freeze([
   "darwin-amd64",
@@ -240,7 +240,7 @@ export function assetProblems(dir, tag, opts = {}) {
   }
   expected.forEach((binary, i) => errors.push(...sbomProblems(dir, binary, sboms[i])));
   for (const entry of readdirSync(dir)) {
-    if (entry.startsWith("manvi-") && !expected.includes(entry) && !sboms.includes(entry)) {
+    if (BINARIES.some((name) => entry.startsWith(`${name}-`)) && !expected.includes(entry) && !sboms.includes(entry)) {
       errors.push(`unexpected release file: ${entry}`);
     }
   }
@@ -455,6 +455,9 @@ export function workflowProblems(sources) {
   }
   if (!buildScript.includes("manvi-desktop")) {
     errors.push("release build does not build manvi-desktop");
+  }
+  if (!buildScript.includes("anthropic-account")) {
+    errors.push("release build does not build anthropic-account");
   }
   return errors;
 }

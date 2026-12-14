@@ -168,10 +168,39 @@ if [[ "$goos" == darwin ]]; then
 fi
 "dist/${desktop_out}" probe >/dev/null
 
+# anthropic-account is pure Go and does not link the Gusset Rust engine.
+account_out="anthropic-account-${version}-${goos}-${goarch}"
+if [[ "$goos" == windows ]]; then
+  account_out+=".exe"
+fi
+account_ldflags="-s -w -X main.stampedVersion=${version}"
+CGO_ENABLED=0 go -C manvi build \
+  -trimpath \
+  -ldflags "$account_ldflags" \
+  -o "../dist/${account_out}" \
+  ./cmd/anthropic-account
+test -s "dist/${account_out}"
+if [[ "$goos" == linux ]] && ! file "dist/${account_out}" | grep -q "statically linked"; then
+  echo "dist/${account_out} is not statically linked:" >&2
+  file "dist/${account_out}" >&2
+  exit 1
+fi
+if [[ "$goos" == darwin ]]; then
+  minos="$(otool -l "dist/${account_out}" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
+  echo "dist/${account_out}: minimum macOS ${minos:-unknown} (wanted ${MACOSX_DEPLOYMENT_TARGET})"
+  lowest="$(printf '%s\n%s\n' "${minos:-99}" "$MACOSX_DEPLOYMENT_TARGET" | sort -V | head -1)"
+  if [[ -z "$minos" || "$lowest" != "$minos" ]]; then
+    echo "dist/${account_out} requires macOS ${minos:-unknown}, newer than ${MACOSX_DEPLOYMENT_TARGET}" >&2
+    exit 1
+  fi
+fi
+"dist/${account_out}" version >/dev/null
+
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'artifact=%s\n' "$out" >> "$GITHUB_ENV"
   printf 'rust_triple=%s\n' "${rust_triple:-}" >> "$GITHUB_ENV"
   printf 'desktop_artifact=%s\n' "$desktop_out" >> "$GITHUB_ENV"
   printf 'desktop_rust_target=%s\n' "$desktop_triple" >> "$GITHUB_ENV"
+  printf 'account_artifact=%s\n' "$account_out" >> "$GITHUB_ENV"
 fi
-echo "built dist/${out} and dist/${desktop_out}"
+echo "built dist/${out}, dist/${desktop_out}, and dist/${account_out}"

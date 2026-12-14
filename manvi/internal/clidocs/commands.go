@@ -244,6 +244,22 @@ var commands = []CommandSpec{
 		Prepare: PrepareNever,
 	},
 	{
+		Name: "account",
+		UsageLines: []string{
+			"  manvi account <which|list|doctor|exec|version>",
+			"                                    Select an Anthropic account from ~/.anthropic-accounts or exec with its Keychain key",
+		},
+		DocRows: []CommandDocRow{
+			{
+				Title:       "Anthropic Account Selector",
+				Syntax:      "`manvi account <which\\|list\\|doctor\\|exec\\|version>`",
+				Description: "Select an Anthropic account from `~/.anthropic-accounts`, verify Keychain credentials, or exec a command with its Keychain key. The standalone `anthropic-account` binary runs the same code.",
+			},
+		},
+		Prepare:     PrepareNever,
+		PreDispatch: true,
+	},
+	{
 		Name: "agents",
 		UsageLines: []string{
 			"  manvi agents                      Show sub-agent roles: role → tier → model",

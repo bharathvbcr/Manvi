@@ -1,4 +1,4 @@
-package main
+package anthropicaccount
 
 import (
 	"context"
@@ -31,7 +31,7 @@ func advB26Repo(t *testing.T) (home, repo string) {
 
 func TestAdvB26CredsMarkerThatIsADirectoryIsRefused(t *testing.T) {
 	home, repo := advB26Repo(t)
-	if err := os.Mkdir(filepath.Join(repo, markerName), 0o750); err != nil {
+	if err := os.Mkdir(filepath.Join(repo, MarkerName), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	_, name, err := findMarkerWithin(t, repo, home)
@@ -55,7 +55,7 @@ func TestAdvB26CredsMarkerThatIsASocketIsRefused(t *testing.T) {
 	if err := os.Mkdir(repo, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	l, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", filepath.Join(repo, markerName))
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", filepath.Join(repo, MarkerName))
 	if err != nil {
 		t.Skipf("cannot bind a unix socket here: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestAdvB26CredsMarkerSymlinkLoopAndDanglingAreRefused(t *testing.T) {
 	for _, kind := range []string{"loop", "dangling"} {
 		t.Run(kind, func(t *testing.T) {
 			home, repo := advB26Repo(t)
-			marker := filepath.Join(repo, markerName)
+			marker := filepath.Join(repo, MarkerName)
 			target := marker + ".x"
 			if kind == "dangling" {
 				target = filepath.Join(t.TempDir(), "gone")
@@ -94,7 +94,7 @@ func TestAdvB26CredsMarkerSymlinkLoopAndDanglingAreRefused(t *testing.T) {
 func TestAdvB26CredsMarkerThroughASymlinkedParentIsRefused(t *testing.T) {
 	home, repo := advB26Repo(t)
 	elsewhere := t.TempDir()
-	write(t, filepath.Join(elsewhere, markerName), "alt\n")
+	write(t, filepath.Join(elsewhere, MarkerName), "alt\n")
 	link := filepath.Join(repo, "sub")
 	if err := os.Symlink(elsewhere, link); err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func TestAdvB26CredsMarkerThroughASymlinkedParentIsRefused(t *testing.T) {
 // neither be slurped nor honoured.
 func TestAdvB26CredsOversizedMarkerIsBoundedAndRefused(t *testing.T) {
 	home, repo := advB26Repo(t)
-	marker := filepath.Join(repo, markerName)
+	marker := filepath.Join(repo, MarkerName)
 	// #nosec G304 -- marker is under this test's t.TempDir().
 	f, err := os.Create(marker)
 	if err != nil {
@@ -138,7 +138,7 @@ func TestAdvB26CredsOversizedMarkerIsBoundedAndRefused(t *testing.T) {
 // account or an error, never the symlink's target, and it must never block.
 func TestAdvB26CredsMarkerSwapRaceNeverFollowsOrBlocks(t *testing.T) {
 	home, repo := advB26Repo(t)
-	marker := filepath.Join(repo, markerName)
+	marker := filepath.Join(repo, MarkerName)
 	evil := filepath.Join(t.TempDir(), "evil")
 	write(t, evil, "evil-account\n")
 	good := filepath.Join(repo, "good")
@@ -186,7 +186,7 @@ func TestAdvB26CredsMarkerSwapRaceNeverFollowsOrBlocks(t *testing.T) {
 // ANTHROPIC_BASE_URL (cmd/manvi/providers.go) and no other ANTHROPIC_* endpoint
 // variable; names other CLIs read are logged, not asserted.
 func TestAdvB26CredsStripSetIsExactlyCredentialsPlusBaseURL(t *testing.T) {
-	names, err := anthropicEnvNames()
+	names, err := AnthropicEnvNames()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestAdvB26CredsStripSetIsExactlyCredentialsPlusBaseURL(t *testing.T) {
 		"ANTHROPIC_BEDROCK_BASE_URL=https://b.invalid", "ANTHROPIC_VERTEX_BASE_URL=https://v.invalid",
 		"ANTHROPIC_FOUNDRY_BASE_URL=https://f.invalid", "HTTPS_PROXY=http://proxy.invalid:3128",
 	}
-	env := envMap(childEnv(base, names, account{Name: "main"}, "sk-chosen", nil, ""))
+	env := envMap(ChildEnv(base, names, Account{Name: "main"}, "sk-chosen", nil, ""))
 	for _, gone := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"} {
 		if _, ok := env[gone]; ok {
 			t.Errorf("%s survived", gone)
