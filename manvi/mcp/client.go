@@ -763,6 +763,15 @@ func (c *Client) readLoop() {
 //     The client stays alive; the ids it issues next are fresh, and the
 //     Manager replaces it if the stream really is dead.
 func (c *Client) dispatch(line []byte) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		c.dispatchBatch(trimmed)
+		return
+	}
+	c.dispatchObject(line)
+}
+
+func (c *Client) dispatchObject(line []byte) {
 	resp, method, hasPayload, err := decodeFrame(line)
 	switch {
 	case errors.Is(err, errUnreadableFrame):
@@ -783,10 +792,16 @@ func (c *Client) dispatch(line []byte) {
 		c.answerServerFrame(line, method)
 		return
 	}
-	if !hasPayload && resp.JSONRPC == "" {
-		// A JSON object that is not claiming to be a JSON-RPC reply — a server
-		// logging structured lines to stdout. Not ours to fail calls over.
-		c.recordError("ignored non-JSON-RPC object on stdout: " + truncateForMessage(string(line)))
+	if !hasPayload {
+		if resp.JSONRPC == "" {
+			// A JSON object that is not claiming to be a JSON-RPC reply — a server
+			// logging structured lines to stdout. Not ours to fail calls over.
+			c.recordError("ignored non-JSON-RPC object on stdout: " + truncateForMessage(string(line)))
+			return
+		}
+		reason := fmt.Sprintf("server %s emitted a JSON-RPC frame missing both result and error", c.Name())
+		c.recordError(reason)
+		c.failAllPending(reason)
 		return
 	}
 
@@ -812,6 +827,10 @@ func (c *Client) dispatch(line []byte) {
 		return
 	}
 
+	c.deliverReply(id, resp)
+}
+
+func (c *Client) deliverReply(id int64, resp Response) {
 	c.pendingMu.Lock()
 	ch, waiting := c.pending[id]
 	if waiting {
@@ -824,6 +843,155 @@ func (c *Client) dispatch(line []byte) {
 		return
 	}
 	ch <- &resp
+}
+
+type decodedBatchItem struct {
+	raw        []byte
+	resp       Response
+	method     string
+	hasPayload bool
+	err        error
+}
+
+func (c *Client) negotiatedProtocolVersion() string {
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
+	if c.initResult == nil {
+		return ""
+	}
+	return c.initResult.ProtocolVersion
+}
+
+func (c *Client) batchRepliesAllowed() bool {
+	return c.negotiatedProtocolVersion() == ProtocolVersion20250326
+}
+
+// isRPCBatchItem reports whether one decoded array element claims to be a
+// JSON-RPC object (or is a malformed JSON-RPC-shaped frame). An array with no
+// such elements is plain stdout chatter and is ignored.
+func isRPCBatchItem(item decodedBatchItem) bool {
+	if item.err == nil {
+		return item.method != "" || item.hasPayload || item.resp.JSONRPC != ""
+	}
+	if errors.Is(item.err, errUnreadableFrame) {
+		return bytes.Contains(item.raw, []byte(`"jsonrpc"`))
+	}
+	return looksLikeRPCFrame(item.raw)
+}
+
+// dispatchBatch decodes a '['-prefixed stdout line.
+//
+// Plain non-RPC stdout lines starting with '[' (such as "[INFO] ready",
+// "[1,2,3]", "[]", or structured log arrays without JSON-RPC objects) are
+// ignored without disturbing live calls. When the array carries JSON-RPC
+// elements, it is accepted only under MCP 2025-03-26 (the sole negotiated
+// revision that permits JSON-RPC batching) and only when every element is valid;
+// otherwise every in-flight call is failed immediately so callers never wait
+// until timeout.
+func (c *Client) dispatchBatch(trimmed []byte) {
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
+		if looksLikeRPCBatchPrefix(trimmed) {
+			reason := fmt.Sprintf("server %s emitted a batch frame that is not valid JSON-RPC: %v",
+				c.Name(), err)
+			c.recordError(reason)
+			c.failAllPending(reason)
+			return
+		}
+		c.recordError("ignored non-JSON output on stdout: " + truncateForMessage(string(trimmed)))
+		return
+	}
+	if len(rawItems) == 0 {
+		c.recordError("ignored non-JSON-RPC array on stdout: " + truncateForMessage(string(trimmed)))
+		return
+	}
+
+	items := make([]decodedBatchItem, len(rawItems))
+	hasRPC := false
+	for i, raw := range rawItems {
+		resp, method, hasPayload, err := decodeFrame(raw)
+		items[i] = decodedBatchItem{
+			raw:        raw,
+			resp:       resp,
+			method:     method,
+			hasPayload: hasPayload,
+			err:        err,
+		}
+		if isRPCBatchItem(items[i]) {
+			hasRPC = true
+		}
+	}
+	if !hasRPC {
+		c.recordError("ignored non-JSON-RPC array on stdout: " + truncateForMessage(string(trimmed)))
+		return
+	}
+
+	if !c.batchRepliesAllowed() {
+		version := c.negotiatedProtocolVersion()
+		if version == "" {
+			version = "uninitialized"
+		}
+		reason := fmt.Sprintf("server %s emitted a JSON-RPC batch array under protocol %q; "+
+			"batching is only supported under %s", c.Name(), version, ProtocolVersion20250326)
+		c.recordError(reason)
+		c.failAllPending(reason)
+		return
+	}
+
+	// Phase 1: validate every element before routing any, so a partially invalid
+	// batch fails all pending calls atomically rather than delivering a subset.
+	type routedItem struct {
+		raw    []byte
+		method string
+		id     int64
+		resp   Response
+	}
+	routed := make([]routedItem, 0, len(items))
+	for i, item := range items {
+		if item.err != nil {
+			reason := fmt.Sprintf("server %s emitted a JSON-RPC batch with invalid element %d: %v",
+				c.Name(), i, item.err)
+			c.recordError(reason)
+			c.failAllPending(reason)
+			return
+		}
+		if item.method != "" {
+			routed = append(routed, routedItem{raw: item.raw, method: item.method})
+			continue
+		}
+		if !item.hasPayload {
+			reason := fmt.Sprintf("server %s emitted a JSON-RPC batch with element %d missing both result and error",
+				c.Name(), i)
+			c.recordError(reason)
+			c.failAllPending(reason)
+			return
+		}
+		id, ok := numericID(item.resp.ID)
+		if !ok && item.resp.ID == nil && item.resp.Error != nil {
+			reason := fmt.Sprintf("server %s could not read a request: %s (code %d)",
+				c.Name(), truncateForMessage(item.resp.Error.Message), item.resp.Error.Code)
+			c.recordError(reason)
+			c.failAllPending(reason)
+			return
+		}
+		if !ok {
+			reason := fmt.Sprintf("server %s replied in a batch with an id this client cannot match (%s); "+
+				"every request it issued uses a JSON number", c.Name(), renderID(item.resp.ID))
+			c.recordError(reason)
+			c.failAllPending(reason)
+			return
+		}
+		routed = append(routed, routedItem{id: id, resp: item.resp})
+	}
+
+	// Phase 2: route all validated elements in order using single-frame rules.
+	for _, r := range routed {
+		if r.method != "" {
+			c.answerServerFrame(r.raw, r.method)
+			continue
+		}
+		c.deliverReply(r.id, r.resp)
+	}
 }
 
 // answerServerFrame replies to a frame the server initiated. A notification
@@ -943,11 +1111,32 @@ func (c *Client) failAllPending(reason string) {
 	}
 }
 
-// looksLikeRPCFrame reports whether these bytes opened like a JSON object, and
-// so were a frame this client was meant to parse rather than server chatter.
+// looksLikeRPCFrame reports whether these bytes opened like a JSON-RPC object
+// or JSON-RPC batch array, and so were a frame this client was meant to parse
+// rather than server chatter.
 func looksLikeRPCFrame(line []byte) bool {
-	trimmed := strings.TrimLeft(string(line), " \t\r\n")
-	return strings.HasPrefix(trimmed, "{")
+	trimmed := bytes.TrimLeft(line, " \t\r\n")
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '{' {
+		return true
+	}
+	return looksLikeRPCBatchPrefix(trimmed)
+}
+
+// looksLikeRPCBatchPrefix reports whether trimmed begins like a JSON-RPC batch
+// array (`[{...` containing `"jsonrpc"`), distinguishing truncated or oversized
+// RPC batches from plain stdout chatter such as `[INFO] ...` or `[1, 2]`.
+func looksLikeRPCBatchPrefix(trimmed []byte) bool {
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	rest := bytes.TrimLeft(trimmed[1:], " \t\r\n")
+	if len(rest) == 0 || rest[0] != '{' {
+		return false
+	}
+	return bytes.Contains(rest, []byte(`"jsonrpc"`))
 }
 
 // numericID resolves a JSON-RPC id to the integer this client issued.
@@ -1175,11 +1364,24 @@ func (c *Client) replyResult(method string, resp *Response, ok bool, result any)
 		return fmt.Errorf("mcp: server %s closed connection before replying to %s%s",
 			c.cfg.Name, method, c.diagnosticsSuffix())
 	}
+	trimmedResult := bytes.TrimSpace(resp.Result)
+	if resp.Error != nil && len(trimmedResult) > 0 {
+		return fmt.Errorf("mcp: server %s returned %s response with both result and error",
+			c.cfg.Name, method)
+	}
 	if resp.Error != nil {
 		return &serverError{server: c.cfg.Name, rpc: resp.Error}
 	}
-	if result != nil && len(resp.Result) > 0 {
-		if err := json.Unmarshal(resp.Result, result); err != nil {
+	if len(trimmedResult) == 0 {
+		return fmt.Errorf("mcp: server %s returned %s response without a result",
+			c.cfg.Name, method)
+	}
+	if bytes.Equal(trimmedResult, []byte("null")) {
+		return fmt.Errorf("mcp: server %s returned null result for %s",
+			c.cfg.Name, method)
+	}
+	if result != nil {
+		if err := json.Unmarshal(trimmedResult, result); err != nil {
 			return fmt.Errorf("mcp: unmarshaling %s result from %s: %w", method, c.cfg.Name, err)
 		}
 	}
@@ -1693,10 +1895,11 @@ func (c *Client) paginate(ctx context.Context, method, what string, take func(js
 		if err := c.Call(ctx, method, params, &raw); err != nil {
 			return err
 		}
-		if len(raw) == 0 {
-			raw = json.RawMessage("{}")
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return fmt.Errorf("mcp: server %s returned empty %s page", c.Name(), what)
 		}
-		next, err := take(raw)
+		next, err := take(trimmed)
 		if err != nil {
 			return err
 		}

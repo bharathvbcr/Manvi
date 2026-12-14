@@ -18,6 +18,7 @@ const (
 	// refuses it with -32022), and then "2025-03-26" while the client already
 	// read replies up to 2025-11-25.
 	ProtocolVersionLatest     = "2025-11-25"
+	ProtocolVersion20250326   = "2025-03-26"
 	ProtocolVersionMCP20      = "2.0-stateless"
 	ProtocolVersionLegacy     = "2024-11-05"
 	OpenPluginStandardVersion = "1.0"
@@ -29,7 +30,7 @@ const (
 // answers with anything else — a per-request revision such as 2026-07-28, which
 // has no handshake, or a string nobody defined — has not agreed to a protocol
 // this client speaks, and the specification has the client disconnect.
-var handshakeVersions = []string{"2024-11-05", "2025-03-26", "2025-06-18", ProtocolVersionLatest}
+var handshakeVersions = []string{"2024-11-05", ProtocolVersion20250326, "2025-06-18", ProtocolVersionLatest}
 
 // Request is a JSON-RPC 2.0 / MCP 2.0 request envelope.
 type Request struct {

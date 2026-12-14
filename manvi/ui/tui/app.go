@@ -464,7 +464,11 @@ func (a *App) Dispatch(act Action) []Effect {
 		for _, v := range a.views {
 			total += v.Status.OutputTokens
 		}
-		a.series.Push(float64(total - a.lastOut))
+		delta := total - a.lastOut
+		if delta < 0 {
+			delta = 0
+		}
+		a.series.Push(float64(delta))
 		a.lastOut = total
 		return nil
 
@@ -540,8 +544,15 @@ func (a *App) Dispatch(act Action) []Effect {
 
 	case ActionTurnStarted:
 		if v := a.viewByID(t.SessionID); v != nil && !v.Closing() {
+			v.BeginTurnUsage()
 			v.SetBusy(true, "working")
 			v.SetQueuePaused(false)
+		}
+		return nil
+
+	case ActionLiveUsage:
+		if v := a.viewByID(t.SessionID); v != nil {
+			v.ApplyLiveUsage(t.InputTokens, t.OutputTokens)
 		}
 		return nil
 
@@ -742,6 +753,7 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 		return nil
 	}
 	closing := v.Closing()
+	v.EndTurnUsage()
 	if !closing {
 		v.SetBusy(false, "")
 	}
